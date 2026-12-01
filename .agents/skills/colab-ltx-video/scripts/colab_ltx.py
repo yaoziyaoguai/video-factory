@@ -20,6 +20,7 @@ Supports two execution surfaces sharing the same SQLite ownership ledger:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -33,6 +34,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from typing import Any
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -54,6 +57,10 @@ from ultra_media_common import (  # noqa: E402
 )
 
 WORKER_SCRIPT = SCRIPT_DIR / "ltx25_remote_worker.py"
+DEFAULT_WEB_MODEL_REVISION = "69ecadd4932572caf956135d41cbcdbd697aa442"
+BENCHMARK_UPSTREAM_COMMIT = "c3a7efb18256cba2d76cc32f5b47811d7c9ad642"
+LTX_WEIGHT_FILE_COUNT = 5
+DEFAULT_DRIVE_CACHE_ROOT = "/content/drive/MyDrive/video-factory-cache/ltx-2.5"
 
 PRESETS: dict[str, dict[str, Any]] = {
     "720p": {
@@ -77,7 +84,10 @@ CU_RATES_PER_HOUR: dict[str, float] = {
 }
 
 ENDPOINT_RE = re.compile(r"^\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s+\|\s+Hardware:\s+(?P<hw>\S+)")
-USAGE_BALANCE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:compute units|cu)\b", re.IGNORECASE)
+USAGE_BALANCE_RE = re.compile(
+    r"^\s*(?:\[colab\]\s*)?(?:current balance|available balance|balance)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:compute units|cu)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 BATCH_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS colab_batches (
@@ -126,6 +136,18 @@ class ColabOwnershipError(RuntimeError):
     """Raised when an operation attempts to touch a runtime whose ownership cannot be proven."""
 
 
+class ColabAllocationRefused(RuntimeError):
+    """Every attempted accelerator was explicitly denied before assignment."""
+
+
+class ColabBatchDaemonExited(RuntimeError):
+    """The owned batch runtime is still live but its worker has exited."""
+
+
+class ColabDriveMountError(RuntimeError):
+    """The opted-in Drive volume could not be mounted without interactive consent."""
+
+
 def ensure_batch_schema(db_path: pathlib.Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
@@ -137,15 +159,8 @@ def ensure_batch_schema(db_path: pathlib.Path) -> None:
 
 
 def parse_observed_cu_balance(usage_text: str | None) -> float | None:
-    if not usage_text:
-        return None
-    matches = USAGE_BALANCE_RE.findall(usage_text)
-    if not matches:
-        return None
-    try:
-        return float(matches[0])
-    except ValueError:
-        return None
+    match = USAGE_BALANCE_RE.search(usage_text) if usage_text else None
+    return float(match[1]) if match else None
 
 
 def read_hf_token_secure(args: argparse.Namespace) -> str:
@@ -180,6 +195,7 @@ class ColabCliDriver:
         auth_mode: str | None = None,
         config_path: str | pathlib.Path | None = None,
     ) -> None:
+        self.drive_mount_ms: int | None = None
         raw_bin = colab_bin or os.environ.get("COLAB_CLI_BIN") or "colab"
         self.base_argv = shlex.split(raw_bin)
         if not shutil.which(self.base_argv[0]) and not pathlib.Path(self.base_argv[0]).is_file():
@@ -349,10 +365,10 @@ class ColabCliDriver:
                 candidate = match.groupdict()
                 break
         if candidate is None:
-            for item in self.list_sessions():
-                if item["name"] == session_name:
-                    candidate = item
-                    break
+            live = self.list_sessions()
+            candidate = next((item for item in live if item["name"] == session_name), None)
+            if candidate is None and expected_endpoint and any(item["endpoint"] == expected_endpoint for item in live):
+                raise ColabOwnershipError("Confirmed endpoint is still active without its owned session name.")
         if candidate is None:
             return None
         if expected_endpoint and candidate["endpoint"] != expected_endpoint:
@@ -363,10 +379,11 @@ class ColabCliDriver:
         return candidate
 
     def query_usage_cu(self) -> float | None:
-        proc = self.run(["usage"], timeout_s=30.0, check=False)
-        if proc.returncode != 0:
+        try:
+            proc = self.run(["usage"], timeout_s=15.0, check=False)
+        except ColabCommandError:
             return None
-        return parse_observed_cu_balance(f"{proc.stdout}\n{proc.stderr}")
+        return parse_observed_cu_balance(proc.stdout) if proc.returncode == 0 else None
 
     def stop_owned_session(
         self,
@@ -388,6 +405,8 @@ class ColabCliDriver:
                 f"!= confirmed endpoint {confirmed_endpoint!r}"
             )
         if not matching:
+            if any(s["endpoint"] == confirmed_endpoint for s in live):
+                raise ColabOwnershipError("Confirmed endpoint is still active without its owned session name.")
             return {
                 "session_name": session_name,
                 "confirmed_endpoint": confirmed_endpoint,
@@ -424,6 +443,29 @@ class ColabCliDriver:
             "release_ms": int(round((time.monotonic() - t0) * 1000)),
             "error": None if cleaned else (last_err or "Owned endpoint still visible in `colab sessions`"),
         }
+
+
+def gpu_candidates_for(args: argparse.Namespace, default: list[str]) -> list[str]:
+    if args.gpu_fallbacks is None:
+        return [args.gpu] if args.gpu else default
+    primary = args.gpu if args.gpu else default[0]
+    candidates = list(dict.fromkeys([primary, *(item.strip().upper() for item in args.gpu_fallbacks.split(",") if item.strip())]))
+    if any(gpu not in CU_RATES_PER_HOUR for gpu in candidates):
+        raise ValueError(f"Unsupported Colab GPU list: {candidates}")
+    return candidates
+
+
+def web_cache_dir(args: argparse.Namespace) -> str:
+    if not args.mount_drive:
+        return "/content/models/ltx-2.5"
+    root = pathlib.PurePosixPath(args.drive_cache_dir)
+    if not root.is_relative_to("/content/drive/MyDrive") or ".." in root.parts:
+        raise ValueError("Drive 权重目录必须位于 /content/drive/MyDrive 内。")
+    if args.legacy_drive_cache_path:
+        return str(root)
+    if not re.fullmatch(r"[0-9a-f]{40}", args.model_revision):
+        raise ValueError("版本化 Drive 缓存需要固定的 40 位 Hugging Face 模型提交 SHA。")
+    return str(root)
 
 
 def snap_frames(duration_sec: float, fps: float) -> int:
@@ -492,18 +534,18 @@ def precheck_colab_ready(
         }
     try:
         sessions = driver.list_sessions()
-    except ColabCommandError as exc:
-        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+    except ColabCommandError:
         return {
             "ready": False,
             "error_code": "COLAB_AUTH_UNAVAILABLE",
-            "message": f"Colab CLI 未授权或连接失败：{detail[:400]}",
+            "message": "Colab CLI 未授权或连接失败；请在 Frame 服务器完成同账号 OAuth 并核对网络。",
         }
     usage_before = driver.query_usage_cu()
     return {
         "ready": True,
         "active_sessions_count": len(sessions),
         "usage_before_cu": usage_before,
+        **({"drive_mount": "not_checked"} if mount_drive else {}),
     }
 
 
@@ -524,15 +566,16 @@ def reconcile_interrupted_allocation(
         return task
 
     local_entry = driver.local_store_entry(session_name)
-    live_info = driver.owned_session_info(session_name)
-    confirmed_ep = None
-    confirmed_hw = meta.get("gpu")
-    if local_entry and local_entry.get("endpoint"):
-        confirmed_ep = str(local_entry["endpoint"])
-        confirmed_hw = str(local_entry.get("accelerator") or confirmed_hw or "T4")
-    elif live_info and live_info.get("endpoint"):
-        confirmed_ep = str(live_info["endpoint"])
-        confirmed_hw = str(live_info.get("hw") or confirmed_hw or "T4")
+    confirmed_ep = local_entry["endpoint"] if local_entry is not None else None
+    confirmed_hw = local_entry.get("accelerator") if local_entry is not None else meta.get("gpu")
+    if meta.get("batch_id"):
+        with closing(sqlite3.connect(ledger.db_path)) as conn:
+            owned = conn.execute("SELECT confirmed_endpoint,gpu FROM colab_batches WHERE batch_id=? AND session_name=?",
+                                 (meta["batch_id"], session_name)).fetchone()
+        if owned and owned[0]:
+            if confirmed_ep and confirmed_ep != owned[0]:
+                raise ColabOwnershipError("CLI and batch ledger disagree about the owner endpoint.")
+            confirmed_ep, confirmed_hw = owned
 
     if confirmed_ep:
         provider_tid = make_provider_task_id(session_name, confirmed_ep, task["task_id"])
@@ -547,6 +590,8 @@ def reconcile_interrupted_allocation(
             },
         )
 
+    if task["status"] == "allocation_unconfirmed":
+        return task
     return ledger.update(
         task["task_id"],
         status="allocation_unconfirmed",
@@ -558,81 +603,107 @@ def reconcile_interrupted_allocation(
     )
 
 
+def drive_weight_cache_evidence(remote: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, Any] | None:
+    report = remote.get("weight_cache_report")
+    if not isinstance(report, dict) or report.get("is_drive_cache") is not True:
+        return None
+    cache_dir, revision_dir = report.get("cache_dir"), report.get("revision_cache_dir")
+    revision = report.get("resolved_revision")
+    reused, downloaded = report.get("reused_count"), report.get("downloaded_count")
+    if (not isinstance(cache_dir, str) or not isinstance(revision_dir, str)
+            or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
+            or not str(remote.get("model_revision", "")).endswith("@" + revision)
+            or type(reused) is not int or type(downloaded) is not int
+            or min(reused, downloaded) < 0 or reused + downloaded != LTX_WEIGHT_FILE_COUNT):
+        return None
+    root = pathlib.PurePosixPath(cache_dir)
+    if (not root.is_relative_to("/content/drive/MyDrive") or ".." in root.parts
+            or pathlib.PurePosixPath(revision_dir) != root / "revisions" / revision):
+        return None
+    if policy is not None and (not policy["mount_drive"] or root != pathlib.PurePosixPath(policy["cache_dir"])):
+        return None
+    return {"resolvedRevision": revision, "reusedFiles": reused, "downloadedFiles": downloaded}
+
+
 def build_usage_summary(
-    task: dict[str, Any],
-    *,
-    facts: dict[str, Any] | None = None,
-    remote_meta: dict[str, Any] | None = None,
-    release_ms: int | None = None,
-    observed_delta: float | None = None,
+    task: dict[str, Any], *, facts: dict[str, Any] | None = None, remote_meta: dict[str, Any] | None = None,
+    release_ms: int | None = None, observed_delta: float | None = None,
 ) -> dict[str, Any]:
-    meta = task.get("external_meta") or {}
-    rmeta = remote_meta if remote_meta is not None else (meta.get("remote_meta") or {})
-    mfacts = facts if facts is not None else (meta.get("media_facts") or {})
-    gpu_code = str(meta.get("gpu") or "T4").upper()
-    gpu_name = str(rmeta.get("gpu_name") or meta.get("gpu_name") or gpu_code)
-    stage_raw = dict(rmeta.get("stage_timings_ms") or meta.get("stage_timings_ms") or {})
-    alloc_ms = int(meta.get("queue_alloc_ms") or 0)
-    dl_ms = int(meta.get("download_ms") or 0)
-    rel_ms = int(release_ms if release_ms is not None else (meta.get("release_ms") or 0))
-
-    stage_timings = {
-        "queueAllocMs": max(0, alloc_ms),
-        "envSetupMs": max(0, int(stage_raw.get("envSetupMs") or 0)),
-        "weightFetchMs": max(0, int(stage_raw.get("weightFetchMs") or 0)),
-        "modelLoadMs": max(0, int(stage_raw.get("modelLoadMs") or 0)),
-        "inferenceMs": max(0, int(stage_raw.get("inferenceMs") or 0)),
-        "encodeTransferMs": max(0, int(stage_raw.get("encodeTransferMs") or 0) + dl_ms),
-        "releaseMs": max(0, rel_ms),
-    }
-
-    cache_source = str(
-        meta.get("cache_source")
-        or rmeta.get("cache_source")
-        or ("ephemeral_download")
-    )
-    if cache_source == "sample_replay":
-        est_cu = 0.0
-    else:
-        total_active_ms = (
-            stage_timings["queueAllocMs"]
-            + stage_timings["envSetupMs"]
-            + stage_timings["weightFetchMs"]
-            + stage_timings["modelLoadMs"]
-            + stage_timings["inferenceMs"]
-            + stage_timings["encodeTransferMs"]
-            + stage_timings["releaseMs"]
-        )
-        rate = CU_RATES_PER_HOUR.get(gpu_code, 4.20)
-        est_cu = round((total_active_ms / 3_600_000.0) * rate, 4)
-
-    usage: dict[str, Any] = {
-        "externalUnit": "colab_cu",
-        "estimatedExternalAmount": est_cu,
-        "accelerator": gpu_name,
-        "modelRevision": str(
-            rmeta.get("model_revision")
-            or meta.get("model_revision")
-            or "Lightricks/LTX-2.5@main"
-        ),
-        "cacheSource": cache_source,
-        "stageTimingsMs": stage_timings,
-    }
+    meta = task["external_meta"]
+    remote = remote_meta if remote_meta is not None else meta.get("remote_meta") or {}
+    media = facts if facts is not None else meta.get("media_facts") or {}
+    raw_stages = remote.get("stage_timings_ms") or meta.get("stage_timings_ms") or {}
+    timings: dict[str, int] = {}
+    for key in ("envSetupMs", "weightFetchMs", "modelLoadMs", "inferenceMs", "encodeTransferMs"):
+        value = raw_stages.get(key)
+        if type(value) is int and 0 <= value <= 9007199254740991:
+            timings["encodeMs" if key == "encodeTransferMs" else key] = value
+    for key, source in (("queueAllocMs", "queue_alloc_ms"), ("runtimeSetupMs", "runtime_setup_ms"),
+                        ("driveMountMs", "drive_mount_ms"), ("downloadMs", "download_ms"), ("releaseMs", "release_ms")):
+        value = release_ms if key == "releaseMs" and release_ms is not None else meta.get(source)
+        if type(value) is int and 0 <= value <= 9007199254740991:
+            timings[key] = value
+    evidence: dict[str, Any] = {}
+    policy = task["request"].get("execution")
+    if policy is not None:
+        evidence["requestedGpu"] = policy["gpu_candidates"][0]
+    gpu = meta.get("gpu")
+    if gpu in CU_RATES_PER_HOUR:
+        evidence["assignedGpu"] = gpu
+    if meta.get("allocation_refusals"):
+        evidence["refusals"] = meta["allocation_refusals"]
+    if "driveMountMs" in timings:
+        evidence["driveMounted"] = True
+    if type(remote.get("warm_reuse")) is bool:
+        evidence["warmReuse"] = remote["warm_reuse"]
+    elif isinstance(remote.get("memory_reuse_evidence"), dict) and type(remote["memory_reuse_evidence"].get("proved_memory_reuse")) is bool:
+        evidence["warmReuse"] = remote["memory_reuse_evidence"]["proved_memory_reuse"]
+    elif remote.get("cache_source") == "warm_memory":
+        evidence["warmReuse"] = True
+    gpu_name = remote.get("gpu_name") or meta.get("gpu_name")
+    if meta.get("sample_replay") or remote.get("mock_mode") is True or (gpu_name and re.search(r"mock|simulat", gpu_name, re.I)):
+        evidence["measurementSource"] = "offline_fixture"
+    elif (type(gpu_name) is str and gpu_name and remote.get("upstream_code_commit") == BENCHMARK_UPSTREAM_COMMIT
+          and re.fullmatch(r"\d+\.\d+", str(remote.get("sm_capability")))):
+        evidence["measurementSource"] = "remote_worker"
+    if meta.get("batch_id"):
+        evidence["batchSize"] = meta["batch_total_shots"]
     endpoint = meta.get("confirmed_endpoint")
-    if endpoint:
-        usage["providerReceiptId"] = str(endpoint)
-    if mfacts.get("duration_ms"):
-        usage["mediaDurationMs"] = int(mfacts["duration_ms"])
-    if mfacts.get("width"):
-        usage["width"] = int(mfacts["width"])
-    if mfacts.get("height"):
-        usage["height"] = int(mfacts["height"])
-    req = task.get("request") or {}
-    if req.get("preset"):
-        usage["resolution"] = str(req["preset"])
-    obs = observed_delta if observed_delta is not None else meta.get("observed_balance_delta_cu")
-    if isinstance(obs, (int, float)):
-        usage["observedBalanceDelta"] = round(float(obs), 4)
+    if endpoint and "runtime_cleaned" in meta and not meta.get("sample_replay"):
+        evidence["runtimeReleased"] = meta["runtime_cleaned"]
+    cache_source = remote.get("cache_source") or meta.get("cache_source")
+    if (cache_source in ("drive_cache", "drive_download") and evidence.get("driveMounted") is True
+            and evidence.get("measurementSource") == "remote_worker"):
+        cache = drive_weight_cache_evidence(remote, policy)
+        if cache is not None:
+            evidence["driveWeightCache"] = cache
+            if cache["downloadedFiles"] > 0:
+                cache_source = "drive_download"
+    usage: dict[str, Any] = {"externalUnit": "colab_cu"}
+    if evidence:
+        usage["colab"] = evidence
+    if timings:
+        usage["stageTimingsMs"] = timings
+    for key, value in (
+        ("accelerator", gpu_name),
+        ("modelRevision", remote.get("model_revision") or meta.get("model_revision")),
+        ("cacheSource", cache_source), ("providerReceiptId", endpoint), ("resolution", task["request"].get("preset")),
+        ("mediaDurationMs", media.get("duration_ms")), ("width", media.get("width")), ("height", media.get("height")),
+        ("observedBalanceDelta", observed_delta if observed_delta is not None else meta.get("observed_balance_delta_cu")),
+    ):
+        if value is not None:
+            usage[key] = value
+    if cache_source == "sample_replay":
+        usage["estimatedExternalAmount"] = 0
+    elif (task["status"] == "downloaded" and evidence.get("measurementSource") == "remote_worker"
+          and gpu in CU_RATES_PER_HOUR and gpu_name and re.search(fr"\b{gpu}\b", gpu_name, re.I)):
+        # 按已测阶段估算，不含拒卡前的等待及两镜之间的空闲；Drive 挂载已包含在远端准备。
+        required = ("runtimeSetupMs", "envSetupMs", "weightFetchMs", "modelLoadMs", "inferenceMs", "encodeMs", "downloadMs")
+        if all(key in timings for key in required):
+            active_ms = sum(timings[key] for key in required)
+            if "releaseMs" in timings:
+                active_ms += timings["releaseMs"]
+            usage["estimatedExternalAmount"] = round(active_ms * CU_RATES_PER_HOUR[gpu] / 3_600_000, 4)
     return usage
 
 
@@ -662,55 +733,40 @@ def observe_delta_after_stop(
         return None
     usage_after = driver.query_usage_cu()
     if isinstance(usage_after, (int, float)):
-        return round(abs(float(usage_before) - float(usage_after)), 4)
+        return round(float(usage_before) - float(usage_after), 4)
     return None
 
 
 def build_partial_gpu_usage(
-    task: dict[str, Any],
-    *,
-    release_ms: int | None = None,
-    observed_delta: float | None = None,
+    task: dict[str, Any], *, release_ms: int | None = None, observed_delta: float | None = None,
 ) -> dict[str, Any] | None:
-    """Build partial ProviderUsage for post-allocation failed/cancelled GPU attempts.
-
-    Emits only proven facts (endpoint receipt, accelerator, revision, measured queue/release
-    timings, and account balance delta if observed). Omits `estimatedExternalAmount` when
-    remote worker execution stages were not completed so unknown GPU duration is never
-    misreported as 0 CU.
-    """
-    meta = dict(task.get("external_meta") or {})
-    endpoint = meta.get("confirmed_endpoint")
-    if not endpoint or meta.get("session_name") == "sample-replay" or meta.get("sample_replay"):
+    meta = task["external_meta"]
+    if not (meta.get("confirmed_endpoint") or meta.get("allocation_refusals")) or meta.get("sample_replay"):
         return None
-    gpu_code = str(meta.get("gpu") or "T4").upper()
-    gpu_name = str(meta.get("gpu_name") or gpu_code)
-    alloc_ms = max(0, int(meta.get("queue_alloc_ms") or 0))
-    rel_ms = max(0, int(release_ms if release_ms is not None else (meta.get("release_ms") or 0)))
-    stage_timings: dict[str, int] = {
-        "queueAllocMs": alloc_ms,
-        "releaseMs": rel_ms,
-    }
-    stage_raw = meta.get("stage_timings_ms")
-    if isinstance(stage_raw, dict):
-        for k in ("envSetupMs", "weightFetchMs", "modelLoadMs", "inferenceMs", "encodeTransferMs"):
-            if isinstance(stage_raw.get(k), (int, float)):
-                stage_timings[k] = max(0, int(stage_raw[k]))
+    return build_usage_summary(task, release_ms=release_ms, observed_delta=observed_delta)
 
-    usage: dict[str, Any] = {
-        "externalUnit": "colab_cu",
-        "providerReceiptId": str(endpoint),
-        "accelerator": gpu_name,
-        "modelRevision": str(meta.get("model_revision") or "Lightricks/LTX-2.5@main"),
-        "stageTimingsMs": stage_timings,
-    }
-    req = task.get("request") or {}
-    if req.get("preset"):
-        usage["resolution"] = str(req["preset"])
-    obs = observed_delta if observed_delta is not None else meta.get("observed_balance_delta_cu")
-    if isinstance(obs, (int, float)):
-        usage["observedBalanceDelta"] = round(float(obs), 4)
-    return usage
+
+def mount_authorized_drive(driver: ColabCliDriver, session_name: str, staging: pathlib.Path) -> int:
+    started = time.monotonic()
+    try:
+        proc = driver.run(["drivemount", "-s", session_name, "/content/drive"], timeout_s=55.0, check=False)
+    except ColabCommandError as exc:
+        raise ColabDriveMountError("无法在后台挂载 Drive；请先人工检查同一 Colab 账号的 Drive 授权。") from exc
+    if "Google Drive Authorization needed" in proc.stdout or "Google Drive Authorization needed" in proc.stderr:
+        raise ColabDriveMountError("Drive 尚需用户同意；后台不会请求确认或改用临时缓存。")
+    if proc.returncode != 0:
+        raise ColabDriveMountError("已启用 Drive，但官方 CLI 未能完成挂载。")
+    probe = staging / "probe_drive.py"
+    probe.write_text(
+        "import os\n"
+        "if os.path.ismount('/content/drive') and os.path.isdir('/content/drive/MyDrive'):\n"
+        "    print('frame_drive_mounted')\n",
+        encoding="utf-8",
+    )
+    check = driver.run(["exec", "-s", session_name, "--timeout", "10", "-f", str(probe)], timeout_s=20.0, check=False)
+    if check.returncode != 0 or "frame_drive_mounted" not in check.stdout.splitlines():
+        raise ColabDriveMountError("未确认 /content/drive 已挂载；不会把临时目录当作永久缓存。")
+    return round((time.monotonic() - started) * 1000)
 
 
 def launch_detached_single_job(
@@ -724,9 +780,10 @@ def launch_detached_single_job(
     mount_drive: bool,
     staging: pathlib.Path,
 ) -> None:
-    driver.owned_session_info(session_name, expected_endpoint=confirmed_endpoint)
+    if driver.owned_session_info(session_name, expected_endpoint=confirmed_endpoint) is None:
+        raise ColabOwnershipError("Confirmed Colab session is no longer active.")
     if mount_drive:
-        driver.run(["drivemount", "-s", session_name, "/content/drive"], timeout_s=180.0, check=True)
+        driver.drive_mount_ms = mount_authorized_drive(driver, session_name, staging)
 
     remote_job_dir = str(job_config["remote_job_dir"])
     remote_worker_py = "/content/ltx25-bin/ltx25_remote_worker.py"
@@ -755,30 +812,49 @@ def launch_detached_single_job(
 
     spawn_py = staging / "spawn_single.py"
     spawn_py.write_text(
-        f"""import json, os, pathlib, subprocess, sys, time
+        f"""import fcntl, json, pathlib, subprocess, sys
 job_dir = pathlib.Path({remote_job_dir!r})
 status_path = job_dir / "status.json"
-if status_path.is_file():
-    cur = json.loads(status_path.read_text(encoding="utf-8"))
-    if cur.get("state") in ("running", "succeeded"):
+# 监督进程只在 worker 已退出且未留下终态时补失败收据，不与 worker 抢写状态。
+supervisor = '''import json, pathlib, subprocess, sys, time
+worker, config, status_file = sys.argv[1:]
+status = pathlib.Path(status_file)
+result = subprocess.run([sys.executable, worker, "--job-config", config], stdin=subprocess.DEVNULL, check=False)
+try:
+    state = json.loads(status.read_text(encoding="utf-8")).get("state")
+except (FileNotFoundError, json.JSONDecodeError):
+    state = None
+if state not in ("succeeded", "failed"):
+    payload = dict(state="failed", error="Colab worker exited without a terminal receipt (exit %s)." % result.returncode,
+                   updated_at=time.time())
+    temp = status.with_suffix(".supervisor.tmp")
+    temp.write_text(json.dumps(payload), encoding="utf-8")
+    temp.replace(status)
+'''
+with (job_dir / "launch.lock").open("a") as launch_lock, (job_dir / "worker.log").open("ab") as log_f:
+    try:
+        fcntl.flock(launch_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
         print("already_launched")
         raise SystemExit(0)
-log_f = (job_dir / "worker.log").open("ab")
-proc = subprocess.Popen(
-    [sys.executable, {remote_worker_py!r}, "--job-config", {remote_cfg!r}],
-    stdin=subprocess.DEVNULL,
-    stdout=log_f,
-    stderr=subprocess.STDOUT,
-    start_new_session=True,
-)
-tmp = job_dir / "status.json.tmp"
-tmp.write_text(json.dumps({{"state": "running", "pid": proc.pid, "updated_at": time.time()}}), encoding="utf-8")
-tmp.replace(status_path)
+    if status_path.is_file() and json.loads(status_path.read_text(encoding="utf-8"))["state"] in ("running", "succeeded", "failed"):
+        print("already_launched")
+        raise SystemExit(0)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", supervisor, {remote_worker_py!r}, {remote_cfg!r}, str(status_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        pass_fds=(launch_lock.fileno(),),
+    )
 print(f"spawned:{{proc.pid}}")
 """,
         encoding="utf-8",
     )
-    driver.run(["exec", "-s", session_name, "--timeout", "60", "-f", str(spawn_py)], timeout_s=90.0)
+    response = driver.run(["exec", "-s", session_name, "--timeout", "60", "-f", str(spawn_py)], timeout_s=90.0)
+    if not any(line.startswith("spawned:") or line == "already_launched" for line in response.stdout.splitlines()):
+        raise ColabOwnershipError("Colab worker startup did not return a launch receipt.")
 
 
 def ensure_batch_daemon_and_enqueue(
@@ -802,6 +878,9 @@ def ensure_batch_daemon_and_enqueue(
     job_config: dict[str, Any],
     usage_before_cu: float | None,
     staging: pathlib.Path,
+    on_refusal: Callable[[str, str], None],
+    on_assigned: Callable[[str, str, str, int], None],
+    on_enqueuing: Callable[[str], None],
 ) -> tuple[str, str, str, int, bool]:
     """Allocate or reuse a warm Colab session + in-memory daemon for `batch_id`.
 
@@ -817,10 +896,15 @@ def ensure_batch_daemon_and_enqueue(
     daemon_dir = f"/content/batch_daemons/{re.sub(r'[^a-zA-Z0-9_-]+', '_', batch_id)}"
     remote_worker_py = "/content/ltx25-bin/ltx25_remote_worker.py"
 
-    if row and row["status"] == "active" and row["confirmed_endpoint"]:
+    if row and (row["status"] != "active" or not row["confirmed_endpoint"]):
+        raise ColabOwnershipError("Existing Colab batch is not confirmed active; will not allocate another GPU for it.")
+    if row:
+        if (row["model_revision"], bool(row["mount_drive"]), row["cache_dir"], row["total_shots"]) != (model_revision, mount_drive, cache_dir, total_shots):
+            raise ColabOwnershipError("Cannot change the model or cache policy of a Colab batch.")
         s_name = str(row["session_name"])
         s_ep = str(row["confirmed_endpoint"])
-        s_gpu = str(row["gpu"] or gpu_candidates[0])
+        s_gpu = str(row["gpu"])
+        on_assigned(s_name, s_ep, s_gpu, 0)
         live = driver.owned_session_info(s_name, expected_endpoint=s_ep)
         if live is not None:
             # Enqueue this shot onto the warm daemon!
@@ -840,27 +924,9 @@ def ensure_batch_daemon_and_enqueue(
             shot_cfg.pop("hf_token", None)
             local_q = staging / f"{shot_seq:04d}_{attempt_id}.json"
             local_q.write_text(json.dumps(shot_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            remote_q = f"{daemon_dir}/inbox/{shot_seq:04d}_{attempt_id}.json"
-            driver.run(["upload", "-s", s_name, str(local_q), remote_q], timeout_s=60.0, check=True)
-            # Ensure daemon process is alive (restarts warm daemon if idle timer exited)
-            ensure_daemon_running_remote(
-                driver,
-                session_name=s_name,
-                daemon_dir=daemon_dir,
-                remote_worker_py=remote_worker_py,
-                daemon_cfg={
-                    "cache_dir": cache_dir,
-                    "vae_variant": vae_variant,
-                    "model_revision": model_revision,
-                    "quantization": quantization,
-                    "offload": offload,
-                    "idle_timeout_sec": 600.0,
-                    "hf_token": hf_token,
-                    "mock_inference_mp4": job_config.get("mock_inference_mp4"),
-                },
-                staging=staging,
-            )
+            enqueue_batch_shot(driver, s_name, daemon_dir, str(job_config["remote_job_dir"]), local_q, staging, on_enqueuing)
             return s_name, s_ep, s_gpu, 0, True
+        raise ColabOwnershipError("The original Colab batch runtime is no longer available; will not allocate another one.")
 
     # Allocate dedicated session for this batch
     session_name = sanitize_session_slug(batch_id, "vf-batch")
@@ -874,12 +940,6 @@ def ensure_batch_daemon_and_enqueue(
                 model_revision, mount_drive, cache_dir, status, total_shots,
                 completed_shots, usage_before_cu, alloc_ms, created_at, updated_at
             ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, 'allocating', ?, 0, ?, 0, ?, ?)
-            ON CONFLICT(batch_id) DO UPDATE SET
-                session_name = excluded.session_name,
-                confirmed_endpoint = NULL,
-                status = 'allocating',
-                total_shots = excluded.total_shots,
-                updated_at = excluded.updated_at
             """,
             (
                 batch_id,
@@ -900,7 +960,7 @@ def ensure_batch_daemon_and_enqueue(
 
     t_alloc = time.monotonic()
     allocated_gpu, confirmed_ep = allocate_owned_session(
-        driver, session_name=session_name, gpu_candidates=gpu_candidates, high_mem=high_mem
+        driver, session_name=session_name, gpu_candidates=gpu_candidates, high_mem=high_mem, on_refusal=on_refusal
     )
     alloc_ms = int(round((time.monotonic() - t_alloc) * 1000))
 
@@ -918,8 +978,11 @@ def ensure_batch_daemon_and_enqueue(
     finally:
         conn.close()
 
+    on_assigned(session_name, confirmed_ep, allocated_gpu, alloc_ms)
+    if driver.owned_session_info(session_name, expected_endpoint=confirmed_ep) is None:
+        raise ColabOwnershipError("Confirmed Colab batch session is no longer active.")
     if mount_drive:
-        driver.run(["drivemount", "-s", session_name, "/content/drive"], timeout_s=180.0, check=True)
+        driver.drive_mount_ms = mount_authorized_drive(driver, session_name, staging)
 
     remote_job_dir = str(job_config["remote_job_dir"])
     init_py = staging / "init_batch.py"
@@ -942,9 +1005,6 @@ def ensure_batch_daemon_and_enqueue(
     shot_cfg.pop("hf_token", None)
     local_q = staging / f"{shot_seq:04d}_{attempt_id}.json"
     local_q.write_text(json.dumps(shot_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    remote_q = f"{daemon_dir}/inbox/{shot_seq:04d}_{attempt_id}.json"
-    driver.run(["upload", "-s", session_name, str(local_q), remote_q], timeout_s=60.0, check=True)
-
     ensure_daemon_running_remote(
         driver,
         session_name=session_name,
@@ -962,6 +1022,7 @@ def ensure_batch_daemon_and_enqueue(
         },
         staging=staging,
     )
+    enqueue_batch_shot(driver, session_name, daemon_dir, remote_job_dir, local_q, staging, on_enqueuing)
     return session_name, confirmed_ep, allocated_gpu, alloc_ms, False
 
 
@@ -978,45 +1039,81 @@ def ensure_daemon_running_remote(
     local_dcfg.write_text(json.dumps(daemon_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     os.chmod(local_dcfg, 0o600)
     driver.run(
-        ["upload", "-s", session_name, str(local_dcfg), f"{daemon_dir}/daemon_config.json"],
+        ["upload", "-s", session_name, str(local_dcfg), f"{daemon_dir}/daemon_config.pending"],
         timeout_s=60.0,
         check=True,
     )
     boot_py = staging / "boot_daemon.py"
     boot_py.write_text(
-        f"""import json, os, pathlib, subprocess, sys
-ddir = pathlib.Path({daemon_dir!r})
-st_file = ddir / "daemon_state.json"
-if st_file.is_file():
+        f"""import fcntl, pathlib, subprocess, sys
+root = pathlib.Path({daemon_dir!r})
+supervisor = '''import json, pathlib, subprocess, sys, time
+worker, directory = sys.argv[1:]
+root = pathlib.Path(directory)
+result = subprocess.run([sys.executable, worker, "--batch-daemon", directory], stdin=subprocess.DEVNULL, check=False)
+receipt = root / "daemon_exit.pending"
+receipt.write_text(json.dumps(dict(exit_code=result.returncode, exited_at=time.time())), encoding="utf-8")
+receipt.replace(root / "daemon_exit.json")
+'''
+with (root / "daemon.lock").open("a") as lock, (root / "daemon.log").open("ab") as log:
     try:
-        st = json.loads(st_file.read_text(encoding="utf-8"))
-        pid = int(st.get("pid") or 0)
-        if pid > 0 and st.get("state") in ("starting", "ready", "busy"):
-            os.kill(pid, 0)
-            print(f"daemon_alive:{{pid}}")
-            raise SystemExit(0)
-    except (OSError, ValueError):
-        pass
-(ddir / "STOP").unlink(missing_ok=True)
-log_f = (ddir / "daemon.log").open("ab")
-proc = subprocess.Popen(
-    [sys.executable, {remote_worker_py!r}, "--batch-daemon", str(ddir)],
-    stdin=subprocess.DEVNULL,
-    stdout=log_f,
-    stderr=subprocess.STDOUT,
-    start_new_session=True,
-)
-print(f"daemon_spawned:{{proc.pid}}")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("frame_daemon_started")
+        raise SystemExit(0)
+    if (root / "daemon_started").is_file():
+        print("frame_daemon_start_already_recorded")
+        raise SystemExit(0)
+    (root / "daemon_config.pending").replace(root / "daemon_config.json")
+    (root / "daemon_started").touch()
+    subprocess.Popen([sys.executable, "-c", supervisor, {remote_worker_py!r}, str(root)], stdin=subprocess.DEVNULL,
+                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
+print("frame_daemon_started")
 """,
         encoding="utf-8",
     )
-    driver.run(["exec", "-s", session_name, "--timeout", "60", "-f", str(boot_py)], timeout_s=90.0)
+    proc = driver.run(["exec", "-s", session_name, "--timeout", "60", "-f", str(boot_py)], timeout_s=90.0)
+    if "frame_daemon_started" not in proc.stdout.splitlines():
+        raise ColabOwnershipError("Colab batch daemon startup was not confirmed; will not start another daemon.")
+
+
+def enqueue_batch_shot(
+    driver: ColabCliDriver, session_name: str, daemon_dir: str, remote_job_dir: str,
+    local_q: pathlib.Path, staging: pathlib.Path, on_enqueuing: Callable[[str], None],
+) -> None:
+    entry = local_q.name
+    remote_staged = f"{daemon_dir}/{entry}.pending"
+    driver.run(["upload", "-s", session_name, str(local_q), remote_staged], timeout_s=60.0)
+    enqueue = staging / "enqueue.py"
+    enqueue.write_text(f"""import fcntl, pathlib
+root = pathlib.Path({daemon_dir!r})
+entry = {entry!r}
+queue = root / "inbox" / entry
+with (root / "queue.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if (root / "daemon_exit.json").is_file():
+        print("frame_batch_daemon_exited")
+    else:
+        published = root / (entry + ".published")
+        if not any(p.is_file() for p in (published, queue, root / "processed" / entry,
+                root / "processed" / (entry + ".running"), pathlib.Path({remote_job_dir!r}) / "status.json")):
+            pathlib.Path({remote_staged!r}).replace(queue)
+            published.touch()
+        print("frame_batch_published")
+""", encoding="utf-8")
+    on_enqueuing(entry)
+    proc = driver.run(["exec", "-s", session_name, "--timeout", "30", "-f", str(enqueue)], timeout_s=45.0)
+    if "frame_batch_daemon_exited" in proc.stdout.splitlines():
+        raise ColabBatchDaemonExited("Colab 批次进程已退出，未重复提交该镜头。")
+    if "frame_batch_published" not in proc.stdout.splitlines():
+        raise ColabOwnershipError("Colab 批次入队回执未确认；只核对原队列。")
 
 
 def release_batch_if_owned(
     driver: ColabCliDriver,
     db_path: pathlib.Path,
     batch_id: str,
+    *, expected_endpoint: str | None = None,
 ) -> dict[str, Any]:
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -1025,7 +1122,7 @@ def release_batch_if_owned(
     finally:
         conn.close()
     if not row:
-        return {"batch_id": batch_id, "released": False, "reason": "not_found", "release_ms": 0}
+        return {"batch_id": batch_id, "released": False, "reason": "not_found"}
     s_name = row["session_name"]
     s_ep = row["confirmed_endpoint"]
     if not s_ep:
@@ -1042,8 +1139,10 @@ def release_batch_if_owned(
             conn.commit()
         finally:
             conn.close()
-        return {"batch_id": batch_id, "released": False, "reason": "unconfirmed_endpoint", "release_ms": 0}
+        return {"batch_id": batch_id, "released": False, "reason": "unconfirmed_endpoint"}
 
+    if expected_endpoint is not None and s_ep != expected_endpoint:
+        raise ColabOwnershipError("Saved batch endpoint differs from the attempt's confirmed endpoint.")
     stop_res = driver.stop_owned_session(s_name, s_ep)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
@@ -1063,72 +1162,51 @@ def allocate_owned_session(
     session_name: str,
     gpu_candidates: list[str],
     high_mem: bool,
+    on_refusal: Callable[[str, str], None] | None = None,
 ) -> tuple[str, str]:
-    """Allocate a fresh session named `session_name` and return `(gpu, confirmed_endpoint)`.
-
-    NEVER adopts `[?]` endpoints. If `colab new` fails on a candidate pool without writing a
-    confirmed session for `session_name`, tries the next candidate pool; if `colab_cli` DID
-    write `session_name` to `colab-sessions.json`, binds and returns that exact endpoint.
-    """
-    alloc_errors: list[str] = []
-    for cand_gpu in gpu_candidates:
-        new_args = ["new", "-s", session_name, "--gpu", cand_gpu]
-        if high_mem and cand_gpu not in ("L4",):
+    """Return the tier and endpoint from the exact isolated CLI receipt, never an anonymous assignment."""
+    if driver.local_store_entry(session_name):
+        raise ColabOwnershipError(f"Session {session_name!r} already exists before allocation.")
+    refusals: list[str] = []
+    for gpu in gpu_candidates:
+        new_args = ["new", "-s", session_name, "--gpu", gpu]
+        if high_mem and gpu != "L4":
             new_args.append("--high-mem")
         try:
             driver.run(
                 new_args,
-                timeout_s=420.0,
-                check=True,
-                extra_env={
-                    "COLAB_CLI_REQUEST_TIMEOUT": "120",
-                    "COLAB_CLI_ASSIGN_RETRIES": "2",
-                    "COLAB_CLI_RETRY_BACKOFF": "10",
-                },
+                timeout_s=95.0,
+                extra_env={"COLAB_CLI_REQUEST_TIMEOUT": "40", "COLAB_CLI_ASSIGN_RETRIES": "0"},
             )
         except ColabCommandError as exc:
-            # Check ONLY our isolated local store for exact `session_name` (never `[?]`)
-            local_entry = driver.local_store_entry(session_name)
-            if local_entry and local_entry.get("endpoint"):
-                ep = str(local_entry["endpoint"])
-                hw = str(local_entry.get("accelerator") or cand_gpu).upper()
-                return hw, ep
-            alloc_errors.append(f"{cand_gpu}: {exc}")
-            combined_msg = f"{exc.stdout}\n{exc.stderr}".lower()
-            provable_refusal = (
-                not exc.timed_out
-                and exc.returncode != 124
-                and (
-                    "rejected accelerator" in combined_msg
-                    or "allocation refused (precondition failed)" in combined_msg
-                )
-            )
-            # Only fail over to another GPU pool when backend explicitly refused allocation (HTTP 400/412).
-            # On timeouts, network drops, or exit 124, stop immediately to guarantee zero double-allocation!
-            if not provable_refusal:
-                raise ColabCommandError(
-                    exc.cmd,
-                    exc.returncode,
-                    exc.stdout,
-                    exc.stderr,
-                    timed_out=exc.timed_out or exc.returncode == 124 or "timeout" in combined_msg,
-                ) from exc
+            receipt = driver.local_store_entry(session_name)
+            if receipt is not None:
+                return receipt.get("accelerator", gpu), receipt["endpoint"]
+            # 固定版 CLI 只在分配请求返回 400/412 时打印这两种回执。退出码、卡型和行首都必须匹配。
+            reason = None
+            if not exc.timed_out and exc.returncode == 1:
+                lines = exc.stderr.splitlines()
+                if any(line.casefold().startswith(f"[colab] Backend rejected accelerator '{gpu}'.".casefold()) for line in lines):
+                    reason = "accelerator_rejected"
+                elif any(line.startswith("[colab] Allocation refused (precondition failed).") for line in lines):
+                    reason = "allocation_precondition_failed"
+            if reason is None:
+                raise
+            refusals.append(f"{gpu}: {reason}")
+            if on_refusal is not None:
+                on_refusal(gpu, reason)
             continue
 
+        receipt = driver.local_store_entry(session_name)
+        if receipt is not None:
+            return receipt.get("accelerator", gpu), receipt["endpoint"]
+        # 成功退出后也可核验隔离会话列表中的准确名称，兼容不落本地 store 的 CLI 包装器。
         info = driver.owned_session_info(session_name)
-        local_entry = driver.local_store_entry(session_name)
-        endpoint = (info or {}).get("endpoint") or (local_entry or {}).get("endpoint")
-        if not endpoint:
-            raise ColabOwnershipError(
-                f"`colab new -s {session_name}` exited 0 but no confirmed endpoint was recorded."
-            )
-        hw = str((info or {}).get("hw") or (local_entry or {}).get("accelerator") or cand_gpu).upper()
-        return hw, str(endpoint)
+        if info is None:
+            raise ColabOwnershipError(f"`colab new -s {session_name}` returned no exact session receipt.")
+        return info["hw"], info["endpoint"]
 
-    raise RuntimeError(
-        f"Unable to allocate Colab GPU for {session_name!r} from {gpu_candidates}: "
-        + " | ".join(alloc_errors)
-    )
+    raise ColabAllocationRefused("Colab did not allocate any requested GPU: " + "; ".join(refusals))
 
 
 # --- Web Native Lifecycle Commands (`submit`, `query`, `cancel`, `release-batch`, `preflight`) ---
@@ -1146,13 +1224,8 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
 
     preset_cfg = PRESETS[args.preset]
     dims = preset_cfg[args.aspect]
-    primary_gpu = (args.gpu or preset_cfg["default_gpu"]).upper()
-    gpu_candidates = [primary_gpu]
-    if args.gpu_fallbacks:
-        for cand in args.gpu_fallbacks.split(","):
-            c = cand.strip().upper()
-            if c and c not in gpu_candidates:
-                gpu_candidates.append(c)
+    gpu_candidates = gpu_candidates_for(args, ["A100", "L4"])
+    cache_dir = web_cache_dir(args)
     num_frames = snap_frames(args.duration_sec, args.fps)
 
     first_frame_path = pathlib.Path(args.first_frame).expanduser().resolve()
@@ -1187,6 +1260,8 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
         "fps": args.fps,
         "seed": args.seed,
         "mute_audio": bool(args.mute_audio),
+        "execution": {"gpu_candidates": gpu_candidates, "high_mem": args.high_mem,
+                      "mount_drive": args.mount_drive, "cache_dir": cache_dir},
     }
 
     session_name = (
@@ -1215,8 +1290,14 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
 
     # Idempotent replay / recovery if `submit` was already called for this `attempt_id`
     if not created:
+        if task["task_id"] != attempt_id or task["idempotency_key"] != request_identity:
+            raise ColabOwnershipError("Colab attempt ID and request identity disagree with the original attempt.")
+        if any(request_spec.get(key) != value for key, value in task["request"].items()):
+            raise ColabOwnershipError("Cannot change a frozen Colab attempt.")
         status = task["status"]
         existing_meta = dict(task.get("external_meta") or {})
+        if status == "downloaded" and not final_local_mp4.is_file():
+            return {"ok": False, "state": "failed", "attemptId": attempt_id, "message": "本地 Colab 成品已缺失；没有重新分配。"}
         if status == "downloaded" and final_local_mp4.is_file():
             facts = verify_media_file(final_local_mp4, "video")
             is_sample = bool(
@@ -1234,7 +1315,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 "mediaFacts": facts,
                 "usage": build_usage_summary(task, facts=facts),
             }
-        if status == "allocating":
+        if status in ("allocating", "allocation_unconfirmed"):
             task = reconcile_interrupted_allocation(driver, ledger, task)
             status = task["status"]
             existing_meta = dict(task.get("external_meta") or {})
@@ -1247,7 +1328,10 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 "stableUnknown": True,
                 "message": task.get("error") or "Colab GPU allocation outcome unconfirmed.",
             }
-        if status == "submitted":
+        if status == "batch_enqueuing":
+            return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": task["external_id"],
+                    "message": "Colab 批次入队回执未确认，只核对原队列。", "usage": build_usage_summary(task)}
+        if status in ("submitted", "allocated_unlaunched"):
             return {
                 "ok": True,
                 "state": "running",
@@ -1297,26 +1381,9 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 "session_name": "sample-replay",
                 "confirmed_endpoint": "zero-cu-sample",
                 "sample_replay": True,
-                "gpu": "T4",
-                "gpu_name": "Tesla T4 (Sample Replay)",
                 "cache_source": "sample_replay",
-                "queue_alloc_ms": 0,
-                "download_ms": 0,
-                "release_ms": 0,
                 "runtime_cleaned": True,
                 "media_facts": facts,
-                "remote_meta": {
-                    "gpu_name": "Tesla T4",
-                    "model_revision": f"Lightricks/LTX-2.5@{args.model_revision}",
-                    "cache_source": "sample_replay",
-                    "stage_timings_ms": {
-                        "envSetupMs": 0,
-                        "weightFetchMs": 0,
-                        "modelLoadMs": 0,
-                        "inferenceMs": 0,
-                        "encodeTransferMs": 0,
-                    },
-                },
             },
             error=None,
         )
@@ -1330,7 +1397,14 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
 
     # Real runtime preflight BEFORE touching Colab quota (0 CU on refusal)
     hf_token = read_hf_token_secure(args)
-    precheck = precheck_colab_ready(driver, hf_token=hf_token, mount_drive=bool(args.mount_drive))
+    batch_known = False
+    if args.batch_id:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            batch_known = conn.execute("SELECT 1 FROM colab_batches WHERE batch_id=?", (args.batch_id,)).fetchone() is not None
+    precheck = ({"ready": True, "usage_before_cu": None} if batch_known
+                else precheck_colab_ready(driver, hf_token=hf_token, mount_drive=args.mount_drive))
+    if precheck["ready"] and not batch_known and driver.local_store_entry(session_name) is not None:
+        precheck = {"ready": False, "error_code": "SESSION_NAME_IN_USE", "message": "同名会话已存在，未能证明归属；不接管或分配。"}
     if not precheck["ready"]:
         ledger.update(
             attempt_id,
@@ -1351,7 +1425,6 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
             "message": precheck["message"],
         }
 
-    cache_dir = args.drive_cache_dir if args.mount_drive else "/content/models/ltx-2.5"
     job_config: dict[str, Any] = {
         "task_id": attempt_id,
         "backend": args.backend,
@@ -1391,9 +1464,23 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
         },
     )
 
+    refusals: list[dict[str, str]] = []
+
+    def record_refusal(gpu: str, reason: str) -> None:
+        refusals.append({"gpu": gpu, "reason": reason})
+        ledger.update(attempt_id, meta_patch={"allocation_refusals": refusals})
+
+    def record_batch_allocation(name: str, endpoint: str, gpu: str, alloc_ms: int) -> None:
+        ledger.update(attempt_id, status="allocated_unlaunched", external_id=make_provider_task_id(name, endpoint, attempt_id),
+                      meta_patch={"confirmed_endpoint": endpoint, "session_name": name, "gpu": gpu, "queue_alloc_ms": alloc_ms})
+
+    def record_batch_enqueue(entry: str) -> None:
+        ledger.update(attempt_id, status="batch_enqueuing", meta_patch={"batch_queue_entry": entry})
+
     with tempfile.TemporaryDirectory(prefix="colab-submit-") as staging_str:
         staging = pathlib.Path(staging_str)
         try:
+            t_setup = time.monotonic()
             if args.batch_id and args.batch_total_shots > 1:
                 s_name, confirmed_ep, allocated_gpu, alloc_ms, reused_batch = (
                     ensure_batch_daemon_and_enqueue(
@@ -1416,10 +1503,13 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                         job_config=job_config,
                         usage_before_cu=precheck.get("usage_before_cu"),
                         staging=staging,
+                        on_refusal=record_refusal,
+                        on_assigned=record_batch_allocation,
+                        on_enqueuing=record_batch_enqueue,
                     )
                 )
                 provider_tid = make_provider_task_id(s_name, confirmed_ep, attempt_id)
-                ledger.update(
+                submitted = ledger.update(
                     attempt_id,
                     status="submitted",
                     external_id=provider_tid,
@@ -1429,6 +1519,8 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                         "gpu": allocated_gpu,
                         "queue_alloc_ms": alloc_ms,
                         "reused_warm_batch": reused_batch,
+                        "runtime_setup_ms": max(0, round((time.monotonic() - t_setup) * 1000) - alloc_ms),
+                        "drive_mount_ms": driver.drive_mount_ms,
                         "job_launched": True,
                         "runtime_cleaned": False,
                     },
@@ -1441,12 +1533,13 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                     "providerTaskId": provider_tid,
                     "accelerator": allocated_gpu,
                     "warmBatchReused": reused_batch,
+                    "usage": build_usage_summary(submitted),
                 }
 
             # Single-shot dedicated session
             existing_ep = (ledger.get(attempt_id) or {}).get("external_meta", {}).get("confirmed_endpoint")
             if existing_ep:
-                allocated_gpu = primary_gpu
+                allocated_gpu = ledger.get(attempt_id)["external_meta"]["gpu"]
                 confirmed_ep = str(existing_ep)
                 alloc_ms = 0
             else:
@@ -1456,6 +1549,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                     session_name=session_name,
                     gpu_candidates=gpu_candidates,
                     high_mem=bool(args.high_mem),
+                    on_refusal=record_refusal,
                 )
                 alloc_ms = int(round((time.monotonic() - t_alloc) * 1000))
 
@@ -1473,6 +1567,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 },
             )
 
+            t_setup = time.monotonic()
             try:
                 launch_detached_single_job(
                     driver,
@@ -1499,7 +1594,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 partial_usage = build_partial_gpu_usage(
                     updated_fail,
-                    release_ms=int(stop_res.get("release_ms") or 0),
+                    release_ms=stop_res.get("release_ms"),
                     observed_delta=obs_delta,
                 )
                 return {
@@ -1508,15 +1603,16 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                     "preSubmitRefusal": False,
                     "attemptId": attempt_id,
                     "providerTaskId": provider_tid,
-                    "message": f"Colab 远端作业启动失败并已释放本单 GPU：{launch_exc}",
+                    "message": f"Colab 远端作业启动失败：{launch_exc}",
                     **({"usage": partial_usage} if partial_usage else {}),
                 }
 
-            ledger.update(
+            submitted = ledger.update(
                 attempt_id,
                 status="submitted",
                 external_id=provider_tid,
-                meta_patch={"job_launched": True},
+                meta_patch={"job_launched": True, "drive_mount_ms": driver.drive_mount_ms,
+                            "runtime_setup_ms": round((time.monotonic() - t_setup) * 1000)},
                 error=None,
             )
             return {
@@ -1525,21 +1621,22 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 "attemptId": attempt_id,
                 "providerTaskId": provider_tid,
                 "accelerator": allocated_gpu,
+                "usage": build_usage_summary(submitted),
             }
+        except ColabAllocationRefused as exc:
+            if args.batch_id:
+                with closing(sqlite3.connect(db_path)) as conn, conn:
+                    conn.execute("UPDATE colab_batches SET status='refused' WHERE batch_id=? AND confirmed_endpoint IS NULL", (args.batch_id,))
+            refused = ledger.update(attempt_id, status="failed", meta_patch={"runtime_cleaned": True, "pre_submit_refusal": True}, error=str(exc))
+            return {"ok": False, "state": "failed", "preSubmitRefusal": True, "attemptId": attempt_id,
+                    "message": str(exc), "usage": build_usage_summary(refused)}
         except ColabCommandError as exc:
-            reconciled = reconcile_interrupted_allocation(
-                driver, ledger, ledger.get(attempt_id) or task
-            )
-            combined_msg = f"{exc.stdout}\n{exc.stderr}".lower()
-            synchronous_refusal = (
-                not exc.timed_out
-                and exc.returncode != 124
-                and (
-                    "rejected accelerator" in combined_msg
-                    or "allocation refused (precondition failed)" in combined_msg
-                )
-            )
-            if reconciled["status"] == "allocation_unconfirmed" and not synchronous_refusal:
+            cur = ledger.get(attempt_id) or task
+            if cur["status"] == "batch_enqueuing":
+                return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": cur["external_id"],
+                        "message": "Colab 批次入队回执未确认，只核对原队列。", "usage": build_usage_summary(cur)}
+            reconciled = reconcile_interrupted_allocation(driver, ledger, cur)
+            if reconciled["status"] == "allocation_unconfirmed":
                 return {
                     "ok": True,
                     "state": "unknown",
@@ -1549,11 +1646,12 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 }
             ep = (reconciled.get("external_meta") or {}).get("confirmed_endpoint")
             if ep:
-                stop_res = driver.stop_owned_session(session_name, str(ep))
+                ledger.update(attempt_id, status="allocated_unlaunched", error=str(exc))
+                stop_res = release_batch_if_owned(driver, db_path, args.batch_id, expected_endpoint=str(ep)) if args.batch_id else driver.stop_owned_session(session_name, str(ep))
                 obs_delta = observe_delta_after_stop(
                     driver,
                     runtime_cleaned=bool(stop_res.get("runtime_cleaned")),
-                    usage_before=precheck.get("usage_before_cu"),
+                    usage_before=read_batch_usage_before(db_path, args.batch_id) if args.batch_id else precheck["usage_before_cu"],
                 )
                 updated_fail = ledger.update(
                     attempt_id,
@@ -1563,7 +1661,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 partial_usage = build_partial_gpu_usage(
                     updated_fail,
-                    release_ms=int(stop_res.get("release_ms") or 0),
+                    release_ms=stop_res.get("release_ms"),
                     observed_delta=obs_delta,
                 )
                 return {
@@ -1588,15 +1686,19 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 "attemptId": attempt_id,
                 "message": str(exc),
             }
-        except BaseException as exc:
-            cur = ledger.get(attempt_id) or {}
+        except (ColabBatchDaemonExited, ColabOwnershipError, ColabDriveMountError, OSError) as exc:
+            cur = ledger.get(attempt_id) or task
+            if cur["status"] == "batch_enqueuing" and not isinstance(exc, ColabBatchDaemonExited):
+                return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": cur["external_id"],
+                        "message": str(exc), "usage": build_usage_summary(cur)}
             ep = (cur.get("external_meta") or {}).get("confirmed_endpoint")
             if ep:
-                stop_res = driver.stop_owned_session(session_name, str(ep))
+                ledger.update(attempt_id, status="allocated_unlaunched", error=str(exc))
+                stop_res = release_batch_if_owned(driver, db_path, args.batch_id, expected_endpoint=str(ep)) if args.batch_id else driver.stop_owned_session(session_name, str(ep))
                 obs_delta = observe_delta_after_stop(
                     driver,
                     runtime_cleaned=bool(stop_res.get("runtime_cleaned")),
-                    usage_before=precheck.get("usage_before_cu"),
+                    usage_before=read_batch_usage_before(db_path, args.batch_id) if args.batch_id else precheck["usage_before_cu"],
                 )
                 updated_fail = ledger.update(
                     attempt_id,
@@ -1606,7 +1708,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 partial_usage = build_partial_gpu_usage(
                     updated_fail,
-                    release_ms=int(stop_res.get("release_ms") or 0),
+                    release_ms=stop_res.get("release_ms"),
                     observed_delta=obs_delta,
                 )
                 return {
@@ -1617,22 +1719,6 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                     "providerTaskId": cur.get("external_id"),
                     "message": f"{type(exc).__name__}: {exc}",
                     **({"usage": partial_usage} if partial_usage else {}),
-                }
-            # No confirmed endpoint: check whether backend refused all candidate pools synchronously
-            err_text = str(exc).lower()
-            if "rejected accelerator" in err_text or "allocation refused" in err_text:
-                ledger.update(
-                    attempt_id,
-                    status="failed",
-                    meta_patch={"runtime_cleaned": True, "pre_submit_refusal": True},
-                    error=str(exc),
-                )
-                return {
-                    "ok": False,
-                    "state": "failed",
-                    "preSubmitRefusal": True,
-                    "attemptId": attempt_id,
-                    "message": f"{type(exc).__name__}: {exc}",
                 }
             reconciled = reconcile_interrupted_allocation(driver, ledger, cur or task)
             return {
@@ -1657,8 +1743,8 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
     final_local_mp4 = out_dir / f"{attempt_id}.mp4"
 
     task = ledger.get(attempt_id)
-    if not task and args.request_identity:
-        task = ledger.get_by_key(args.request_identity)
+    if task is not None and (task["kind"] != "colab_ltx_web" or (args.request_identity is not None and args.request_identity != task["idempotency_key"])):
+        raise ColabOwnershipError("Colab attempt identity does not match the saved request.")
     if not task:
         return {
             "ok": True,
@@ -1668,12 +1754,12 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             "message": f"本地 Colab 执行账本中不存在 attempt {attempt_id}；不猜测接管任何远端实例。",
         }
 
-    if task["status"] == "allocating":
+    if task["status"] in ("allocating", "allocation_unconfirmed"):
         task = reconcile_interrupted_allocation(driver, ledger, task)
 
     status = task["status"]
     meta = dict(task.get("external_meta") or {})
-    provider_tid = task.get("external_id") or args.provider_task_id
+    provider_tid = task.get("external_id")
 
     if status == "downloaded":
         local_f = pathlib.Path(task["local_file"]) if task.get("local_file") else final_local_mp4
@@ -1682,25 +1768,21 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             is_sample = bool(
                 meta.get("cache_source") == "sample_replay" or meta.get("sample_replay")
             )
-            rel_ms = int(meta.get("release_ms") or 0)
+            rel_ms = meta.get("release_ms")
             obs_delta: float | None = None
-            if args.release_policy == "release_now" and meta.get("batch_id") and not meta.get("runtime_cleaned"):
-                b_before = read_batch_usage_before(db_path, str(meta["batch_id"]))
-                b_res = release_batch_if_owned(driver, db_path, str(meta["batch_id"]))
-                rel_ms = int(b_res.get("release_ms") or 0)
-                obs_delta = observe_delta_after_stop(
-                    driver,
-                    runtime_cleaned=bool(b_res.get("released")),
-                    usage_before=b_before if b_before is not None else meta.get("usage_before_cu"),
-                )
-                task = ledger.update(
-                    attempt_id,
-                    meta_patch={
-                        "runtime_cleaned": bool(b_res.get("released")),
-                        "release_ms": rel_ms,
-                        **({"observed_balance_delta_cu": obs_delta} if obs_delta is not None else {}),
-                    },
-                )
+            batch_id = meta.get("batch_id")
+            if not is_sample and not meta.get("runtime_cleaned") and (
+                not batch_id or args.release_policy == "release_now" or meta.get("release_pending")
+            ):
+                release = release_batch_if_owned(driver, db_path, batch_id, expected_endpoint=meta["confirmed_endpoint"]) if batch_id else driver.stop_owned_session(meta["session_name"], meta["confirmed_endpoint"])
+                if not release.get("runtime_cleaned"):
+                    return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": provider_tid,
+                            "message": "Colab 成片已取回；GPU 释放尚未确认。"}
+                rel_ms = release.get("release_ms")
+                obs_delta = observe_delta_after_stop(driver, runtime_cleaned=True,
+                    usage_before=read_batch_usage_before(db_path, batch_id) if batch_id else meta.get("usage_before_cu"))
+                task = ledger.update(attempt_id, meta_patch={"runtime_cleaned": True, "release_ms": rel_ms,
+                                     "observed_balance_delta_cu": obs_delta})
             return {
                 "ok": True,
                 "state": "succeeded",
@@ -1729,21 +1811,25 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
         s_ep = str(meta.get("confirmed_endpoint") or "")
         partial_usage = None
         if s_name and s_ep:
-            stop_res = driver.stop_owned_session(s_name, s_ep)
+            batch_id = meta.get("batch_id")
+            stop_res = release_batch_if_owned(driver, db_path, batch_id, expected_endpoint=s_ep) if batch_id else driver.stop_owned_session(s_name, s_ep)
+            if not stop_res.get("runtime_cleaned"):
+                return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": provider_tid,
+                        "message": "已分配的 Colab 实例仍待释放确认。"}
             obs_delta = observe_delta_after_stop(
                 driver,
                 runtime_cleaned=bool(stop_res.get("runtime_cleaned")),
-                usage_before=meta.get("usage_before_cu"),
+                usage_before=read_batch_usage_before(db_path, batch_id) if batch_id else meta.get("usage_before_cu"),
             )
             updated_fail = ledger.update(
                 attempt_id,
                 status="failed",
                 meta_patch={**stop_res, "observed_balance_delta_cu": obs_delta},
-                error="进程在分配 GPU 后、上传作业前中断；已安全释放该实例。",
+                error=task["error"] or "进程在分配 GPU 后、上传作业前中断；已安全释放该实例。",
             )
             partial_usage = build_partial_gpu_usage(
                 updated_fail,
-                release_ms=int(stop_res.get("release_ms") or 0),
+                release_ms=stop_res.get("release_ms"),
                 observed_delta=obs_delta,
             )
         return {
@@ -1752,7 +1838,7 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             "preSubmitRefusal": False,
             "attemptId": attempt_id,
             "providerTaskId": provider_tid,
-            "message": "进程在分配 GPU 后、启动生成前中断；已安全释放本单 GPU。",
+            "message": task["error"] or "进程在分配 GPU 后、启动生成前中断；已安全释放本单 GPU。",
             **({"usage": partial_usage} if partial_usage else {}),
         }
 
@@ -1787,9 +1873,6 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
 
     s_name = str(meta.get("session_name") or "")
     s_ep = str(meta.get("confirmed_endpoint") or "")
-    parsed_s, parsed_ep, _ = parse_provider_task_id(provider_tid)
-    s_name = s_name or (parsed_s or "")
-    s_ep = s_ep or (parsed_ep or "")
     remote_job_dir = str(meta.get("remote_job_dir") or f"/content/jobs/{attempt_id}")
 
     if not s_name or not s_ep:
@@ -1808,7 +1891,7 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
         obs_delta = observe_delta_after_stop(
             driver,
             runtime_cleaned=True,
-            usage_before=u_before if u_before is not None else meta.get("usage_before_cu"),
+            usage_before=u_before if meta.get("batch_id") else meta.get("usage_before_cu"),
         )
         updated_fail = ledger.update(
             attempt_id,
@@ -1842,13 +1925,46 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             except ValueError:
                 remote_status = {}
 
+        batch_id = meta.get("batch_id")
+        if batch_id and remote_status.get("state") not in ("succeeded", "failed"):
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                row = conn.execute("SELECT daemon_dir FROM colab_batches WHERE batch_id=? AND confirmed_endpoint=?",
+                                   (batch_id, s_ep)).fetchone()
+            if row is None:
+                raise ColabOwnershipError("No matching daemon directory for the confirmed batch endpoint.")
+            daemon_dir = row[0]
+            exit_file = tmp / "daemon_exit.json"
+            result = driver.run(["download", "-s", s_name, f"{daemon_dir}/daemon_exit.json", str(exit_file)], timeout_s=30.0, check=False)
+            if result.returncode == 0:
+                exit_code = json.loads(exit_file.read_text(encoding="utf-8"))["exit_code"]
+                # 作业可能在第一次查询后、守护进程退出前刚完成；退出回执不能覆盖已写成片。
+                st_proc = driver.run(["download", "-s", s_name, f"{remote_job_dir}/status.json", str(status_local)], timeout_s=45.0, check=False)
+                remote_status = json.loads(status_local.read_text(encoding="utf-8")) if st_proc.returncode == 0 else {}
+                if remote_status.get("state") not in ("succeeded", "failed"):
+                    remote_status = {"state": "failed", "error": f"Colab 批次守护进程已退出（exit {exit_code}）；该镜头没有终态收据。"}
+            elif status == "batch_enqueuing" and not remote_status:
+                receipt = tmp / "enqueue_check.py"
+                receipt.write_text(f"""from pathlib import Path
+root = Path({daemon_dir!r})
+entry = {meta["batch_queue_entry"]!r}
+if any(p.is_file() for p in (root / (entry + '.published'), root / 'inbox' / entry,
+                            root / 'processed' / entry, root / 'processed' / (entry + '.running'))):
+    print('frame_batch_published')
+""", encoding="utf-8")
+                observed = driver.run(["exec", "-s", s_name, "--timeout", "15", "-f", str(receipt)], timeout_s=25.0, check=False)
+                if "frame_batch_published" not in observed.stdout.splitlines():
+                    return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": provider_tid,
+                            "message": "尚未确认原批次入队，不重复提交。", "usage": build_usage_summary(task)}
+        if status == "batch_enqueuing" and remote_status.get("state") != "failed":
+            task = ledger.update(attempt_id, status="submitted", meta_patch={"job_launched": True}, error=None)
+
         r_state = str(remote_status.get("state") or "running")
         if r_state == "failed":
             err_msg = str(remote_status.get("error") or "远端 LTX-2.5 生成失败。")
             batch_id = meta.get("batch_id")
             u_before = read_batch_usage_before(db_path, str(batch_id)) if batch_id else None
             if batch_id:
-                stop_res = release_batch_if_owned(driver, db_path, str(batch_id))
+                stop_res = release_batch_if_owned(driver, db_path, str(batch_id), expected_endpoint=s_ep)
                 cleaned = bool(stop_res.get("released"))
             else:
                 stop_res = driver.stop_owned_session(s_name, s_ep)
@@ -1856,7 +1972,7 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             obs_delta = observe_delta_after_stop(
                 driver,
                 runtime_cleaned=cleaned,
-                usage_before=u_before if u_before is not None else meta.get("usage_before_cu"),
+                usage_before=u_before if meta.get("batch_id") else meta.get("usage_before_cu"),
             )
             rmeta_fail = remote_status.get("meta") if isinstance(remote_status.get("meta"), dict) else {}
             updated_fail = ledger.update(
@@ -1872,7 +1988,7 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             )
             partial_usage = build_partial_gpu_usage(
                 updated_fail,
-                release_ms=int(stop_res.get("release_ms") or 0),
+                release_ms=stop_res.get("release_ms"),
                 observed_delta=obs_delta,
             )
             return {
@@ -1891,6 +2007,7 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
                 "state": "running",
                 "attemptId": attempt_id,
                 "providerTaskId": provider_tid,
+                "usage": build_usage_summary(task, remote_meta=remote_status.get("meta")),
             }
 
         # Download output.mp4 + meta.json BEFORE releasing GPU
@@ -1923,9 +2040,12 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
                     remote_meta = {}
         dl_ms = int(round((time.monotonic() - t_dl) * 1000))
 
+        task = ledger.update(attempt_id, status="downloaded", local_file=final_local_mp4,
+                             file_sha256=facts["sha256"], meta_patch={"media_facts": facts, "remote_meta": remote_meta,
+                             "download_ms": dl_ms}, error=None)
         # Release policy: single-shot releases immediately; batch releases on last shot or explicit request
         batch_id = meta.get("batch_id")
-        release_ms = 0
+        release_ms = None
         runtime_cleaned = False
         observed_delta: float | None = None
         batch_usage_before: float | None = None
@@ -1935,8 +2055,10 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             conn.row_factory = sqlite3.Row
             try:
                 conn.execute(
-                    "UPDATE colab_batches SET completed_shots = completed_shots + 1, updated_at = ? WHERE batch_id = ?",
-                    (utc_now_iso(), str(batch_id)),
+                    """UPDATE colab_batches SET completed_shots = (SELECT count(DISTINCT json_extract(request_json,'$.shot_seq'))
+                       FROM external_tasks WHERE kind='colab_ltx_web' AND status='downloaded' AND json_extract(external_meta_json,'$.batch_id')=?),
+                       updated_at = ? WHERE batch_id = ?""",
+                    (str(batch_id), utc_now_iso(), str(batch_id)),
                 )
                 conn.commit()
                 b_row = conn.execute(
@@ -1950,18 +2072,17 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
                 b_row is not None and int(b_row["completed_shots"]) >= int(b_row["total_shots"])
             )
             if should_release:
-                b_stop = release_batch_if_owned(driver, db_path, str(batch_id))
-                release_ms = int(b_stop.get("release_ms") or 0)
+                ledger.update(attempt_id, meta_patch={"release_pending": True})
+                b_stop = release_batch_if_owned(driver, db_path, str(batch_id), expected_endpoint=s_ep)
+                release_ms = b_stop.get("release_ms")
                 runtime_cleaned = bool(b_stop.get("released"))
         else:
             stop_res = driver.stop_owned_session(s_name, s_ep)
-            release_ms = int(stop_res.get("release_ms") or 0)
+            release_ms = stop_res.get("release_ms")
             runtime_cleaned = bool(stop_res.get("runtime_cleaned"))
 
         effective_before = (
-            batch_usage_before
-            if batch_usage_before is not None
-            else meta.get("usage_before_cu")
+            batch_usage_before if batch_id else meta.get("usage_before_cu")
         )
         observed_delta = observe_delta_after_stop(
             driver,
@@ -1987,6 +2108,9 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             },
             error=None,
         )
+        if (not batch_id or should_release) and not runtime_cleaned:
+            return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": provider_tid,
+                    "message": "Colab 成片已取回；GPU 释放尚未确认。"}
         return {
             "ok": True,
             "state": "succeeded",
@@ -2011,8 +2135,8 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
     attempt_id = args.attempt_id.strip()
 
     task = ledger.get(attempt_id)
-    if not task and args.request_identity:
-        task = ledger.get_by_key(args.request_identity)
+    if task is not None and (task["kind"] != "colab_ltx_web" or (args.request_identity is not None and args.request_identity != task["idempotency_key"])):
+        raise ColabOwnershipError("Colab attempt identity does not match the saved request.")
     if not task:
         # Never allocated in local ledger -> 0-CU safe cancelled
         return {
@@ -2023,12 +2147,12 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
             "message": "任务尚未向 Colab 发起分配，已直接取消。",
         }
 
-    if task["status"] == "allocating":
+    if task["status"] in ("allocating", "allocation_unconfirmed"):
         task = reconcile_interrupted_allocation(driver, ledger, task)
 
     status = task["status"]
     meta = dict(task.get("external_meta") or {})
-    provider_tid = task.get("external_id") or args.provider_task_id
+    provider_tid = task.get("external_id")
 
     if status == "cancelled":
         partial_usage = build_partial_gpu_usage(task)
@@ -2050,7 +2174,14 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
         if local_f and local_f.is_file():
             # Ensure any warm batch session is still cleaned up if cancel happened mid-batch!
             if meta.get("batch_id") and not meta.get("runtime_cleaned"):
-                release_batch_if_owned(driver, db_path, str(meta["batch_id"]))
+                release = release_batch_if_owned(driver, db_path, str(meta["batch_id"]), expected_endpoint=meta.get("confirmed_endpoint"))
+                if not release["released"]:
+                    return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": provider_tid,
+                            "message": "本批次已取回成片，但 GPU 释放仍待确认。"}
+                observed = observe_delta_after_stop(driver, runtime_cleaned=True,
+                    usage_before=read_batch_usage_before(db_path, meta["batch_id"]))
+                task = ledger.update(attempt_id, meta_patch={"runtime_cleaned": True, "release_ms": release["release_ms"],
+                                     "observed_balance_delta_cu": observed})
             facts = verify_media_file(local_f, "video")
             return {
                 "ok": True,
@@ -2092,9 +2223,6 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
 
     s_name = str(meta.get("session_name") or "")
     s_ep = str(meta.get("confirmed_endpoint") or "")
-    parsed_s, parsed_ep, _ = parse_provider_task_id(provider_tid)
-    s_name = s_name or (parsed_s or "")
-    s_ep = s_ep or (parsed_ep or "")
 
     if s_name == "sample-replay":
         ledger.update(
@@ -2112,8 +2240,8 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
 
     if meta.get("batch_id"):
         u_before = read_batch_usage_before(db_path, str(meta["batch_id"]))
-        b_res = release_batch_if_owned(driver, db_path, str(meta["batch_id"]))
-        cleaned = bool(b_res.get("released")) or b_res.get("reason") == "not_found"
+        b_res = release_batch_if_owned(driver, db_path, str(meta["batch_id"]), expected_endpoint=s_ep if s_ep else None)
+        cleaned = bool(b_res.get("released"))
         if not cleaned:
             return {
                 "ok": True,
@@ -2123,11 +2251,11 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
                 "stableUnknown": True,
                 "message": str(b_res.get("error") or "批次实例释放未确认"),
             }
-        rel_ms = int(b_res.get("release_ms") or 0)
+        rel_ms = b_res.get("release_ms")
         obs_delta = observe_delta_after_stop(
             driver,
             runtime_cleaned=bool(b_res.get("released")),
-            usage_before=u_before if u_before is not None else meta.get("usage_before_cu"),
+            usage_before=u_before if meta.get("batch_id") else meta.get("usage_before_cu"),
         )
         updated_cancel = ledger.update(
             attempt_id,
@@ -2173,7 +2301,7 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
             "message": str(stop_res.get("error") or "停止本单 Colab GPU 未获确认"),
         }
 
-    rel_ms = int(stop_res.get("release_ms") or 0)
+    rel_ms = stop_res.get("release_ms")
     obs_delta = observe_delta_after_stop(
         driver,
         runtime_cleaned=True,
@@ -2199,8 +2327,28 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_release_batch(args: argparse.Namespace) -> dict[str, Any]:
-    state_root, _, driver = resolve_web_driver_and_ledger(args)
-    return release_batch_if_owned(driver, state_root / "tasks.db", args.batch_id.strip())
+    state_root, ledger, driver = resolve_web_driver_and_ledger(args)
+    db_path = state_root / "tasks.db"
+    if not args.attempt_id:
+        return release_batch_if_owned(driver, db_path, args.batch_id.strip())
+    task = ledger.get(args.attempt_id)
+    if task is None or task["kind"] != "colab_ltx_web":
+        raise ColabOwnershipError("Could not find the saved Colab attempt for release.")
+    meta = task["external_meta"]
+    batch_id = meta.get("batch_id")
+    if batch_id != args.batch_id or not meta.get("confirmed_endpoint"):
+        raise ColabOwnershipError("The request does not match the saved Colab release receipt.")
+    if meta.get("runtime_cleaned"):
+        return {"released": True, "usage": build_usage_summary(task)}
+    result = (release_batch_if_owned(driver, db_path, batch_id, expected_endpoint=meta["confirmed_endpoint"]) if batch_id
+              else driver.stop_owned_session(meta["session_name"], meta["confirmed_endpoint"]))
+    if not result.get("runtime_cleaned"):
+        return {"released": False}
+    observed = observe_delta_after_stop(driver, runtime_cleaned=True,
+        usage_before=read_batch_usage_before(db_path, batch_id) if batch_id else meta.get("usage_before_cu"))
+    task = ledger.update(args.attempt_id, meta_patch={"runtime_cleaned": True, "release_ms": result["release_ms"],
+                         "observed_balance_delta_cu": observed})
+    return {"released": True, "usage": build_usage_summary(task)}
 
 
 # --- Manual CLI Commands (`run`, `recover`, `cleanup`, `plan-cu`, `benchmark-compare`) --------
@@ -2668,6 +2816,7 @@ def cmd_plan_cu(args: argparse.Namespace) -> dict[str, Any]:
         live_usage = (proc.stdout or proc.stderr).strip()
 
     return {
+        "assumptions_only": True,
         "monthly_budget_cu": monthly_cu,
         "safety_reserve_cu": reserve_cu,
         "usable_production_cu": usable_cu,
@@ -2678,85 +2827,65 @@ def cmd_plan_cu(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_benchmark_compare(args: argparse.Namespace) -> dict[str, Any]:
-    """Zero-CU GPU comparison report combining measured ledger records & stage-cost modeling."""
-    state_root = (
-        pathlib.Path(args.state_dir).expanduser().resolve() if args.state_dir else DEFAULT_STATE_DIR
-    )
-    ledger = TaskLedger(state_root / "tasks.db")
-    historical: list[dict[str, Any]] = []
-    for item in ledger.list_tasks(limit=50):
-        if item["kind"] not in ("colab_ltx", "colab_ltx_web"):
-            continue
-        meta = item.get("external_meta") or {}
-        rmeta = meta.get("remote_meta") or {}
-        if item["status"] in ("downloaded", "ingested"):
-            historical.append(
-                {
-                    "task_id": item["task_id"],
-                    "gpu": meta.get("gpu") or rmeta.get("gpu_name"),
-                    "gpu_name": rmeta.get("gpu_name") or meta.get("gpu_name"),
-                    "vram_gb": rmeta.get("vram_gb"),
-                    "elapsed_seconds": rmeta.get("elapsed_seconds"),
-                    "cache_source": meta.get("cache_source") or rmeta.get("cache_source") or "ephemeral_download",
-                    "stage_timings_ms": meta.get("stage_timings_ms") or rmeta.get("stage_timings_ms"),
-                    "cu_estimated": meta.get("cu_estimated"),
-                }
-            )
-
-    matrix = [
-        {
-            "gpu": "T4",
-            "architecture": "Turing SM75 (15 GiB VRAM, no native bf16)",
-            "cu_per_hour": CU_RATES_PER_HOUR["T4"],
-            "precision_path": "scaled-FP16 Tensor Core shim + disk/CPU offload",
-            "measured_cold_720p_sec": 3306.34,
-            "measured_cold_cu": round((3306.34 / 3600.0) * CU_RATES_PER_HOUR["T4"], 3),
-            "estimated_drive_warm_720p_sec": 1680,
-            "estimated_warm_batch_shot_sec": 1320,
-            "oom_failure_risk": "medium (14.56 GiB tight VRAM; requires disk offload on standard RAM)",
-            "quality_consistency": "minor shim approximation (scaled FP16 vs native BF16)",
-        },
-        {
-            "gpu": "L4",
-            "architecture": "Ada SM89 (24 GiB VRAM, native BF16 + FP8 Tensor Cores)",
-            "cu_per_hour": CU_RATES_PER_HOUR["L4"],
-            "precision_path": "native BF16 + fp8-cast + CPU offload",
-            "estimated_cold_720p_sec": 840,
-            "estimated_cold_cu": round((840 / 3600.0) * CU_RATES_PER_HOUR["L4"], 3),
-            "estimated_drive_warm_720p_sec": 192,
-            "estimated_drive_warm_cu": round((192 / 3600.0) * CU_RATES_PER_HOUR["L4"], 3),
-            "estimated_warm_batch_shot_sec": 108,
-            "estimated_warm_batch_4shot_cu_per_shot": round(
-                ((120 + 4 * 108) / 3600.0) * CU_RATES_PER_HOUR["L4"] / 4, 3
-            ),
-            "oom_failure_risk": "low (22.5 GiB usable VRAM + native FP8)",
-            "quality_consistency": "reference exact (native BF16/FP8)",
-        },
-        {
-            "gpu": "A100",
-            "architecture": "Ampere SM80 (40/80 GiB VRAM, high HBM bandwidth)",
-            "cu_per_hour": CU_RATES_PER_HOUR["A100"],
-            "precision_path": "native BF16",
-            "estimated_cold_720p_sec": 660,
-            "estimated_cold_cu": round((660 / 3600.0) * CU_RATES_PER_HOUR["A100"], 3),
-            "estimated_drive_warm_720p_sec": 144,
-            "estimated_drive_warm_cu": round((144 / 3600.0) * CU_RATES_PER_HOUR["A100"], 3),
-            "estimated_warm_batch_shot_sec": 66,
-            "estimated_warm_batch_4shot_cu_per_shot": round(
-                ((110 + 4 * 66) / 3600.0) * CU_RATES_PER_HOUR["A100"] / 4, 3
-            ),
-            "oom_failure_risk": "very_low",
-            "quality_consistency": "reference exact (native BF16)",
-        },
-    ]
+    """Compare saved Frame Run responses; never call a provider or treat an offline fixture as a measurement."""
+    results = []
+    cases = {"uncached", "empty-drive", "persistent-first", "warm-three"}
+    for spec in args.run_json:
+        case, sep, file = spec.partition("=")
+        if not sep or case not in cases or not file:
+            raise ValueError("Use --run-json <uncached|empty-drive|persistent-first|warm-three>=<Run.json>")
+        run = json.loads(pathlib.Path(file).read_text(encoding="utf-8"))
+        shots = [op for op in run["operations"] if op.get("usage", {}).get("externalUnit") == "colab_cu"]
+        usage = [op["usage"] for op in shots]
+        timing = run.get("colabTiming", {})
+        playable = bool(usage) and all(
+            op["state"] == "succeeded" and op["media"] is not None
+            and item.get("resolution") == "720p" and (item.get("width"), item.get("height")) in ((1280, 720), (720, 1280))
+            and isinstance(item.get("mediaDurationMs"), int) and 4900 <= item["mediaDurationMs"] <= 5100
+            and item.get("accelerator") and item.get("modelRevision", "").endswith("@" + DEFAULT_WEB_MODEL_REVISION)
+            for op, item in zip(shots, usage)
+        )
+        measured = args.evidence == "frame-web" and run["state"] == "succeeded" and playable and all(
+            item.get("colab", {}).get("measurementSource") == "remote_worker"
+            and item.get("cacheSource") != "sample_replay" and not re.search(r"mock|simulat", item["accelerator"], re.I)
+            for item in usage
+        )
+        first = usage[0] if usage else {}
+        drive = first.get("colab", {})
+        cache = drive.get("driveWeightCache", {})
+        if case == "persistent-first":
+            measured = (measured and len(usage) == 1 and first.get("cacheSource") == "drive_cache"
+                        and drive.get("driveMounted") is True and cache.get("resolvedRevision") == DEFAULT_WEB_MODEL_REVISION
+                        and type(cache.get("reusedFiles")) is int and cache["reusedFiles"] == LTX_WEIGHT_FILE_COUNT
+                        and type(cache.get("downloadedFiles")) is int and cache["downloadedFiles"] == 0)
+        warm = [item for item in usage if item.get("cacheSource") == "warm_memory" and item.get("colab", {}).get("warmReuse") is True]
+        released = [item for item in usage if item.get("colab", {}).get("runtimeReleased") is True]
+        estimate = [item["estimatedExternalAmount"] for item in usage if "estimatedExternalAmount" in item]
+        observed = [item["observedBalanceDelta"] for item in usage if "observedBalanceDelta" in item]
+        result: dict[str, Any] = {
+            "case": case, "run_state": run["state"], "measurements_eligible": measured,
+            "playable_ms": timing, "shots": usage, "confirmed_releases": len(released),
+            **({"estimated_stage_cu": round(sum(estimate), 4)} if usage and len(estimate) == len(usage) else {}),
+            **({"observed_account_balance_deltas_cu": observed} if observed else {}),
+        }
+        if measured and len(released) == 1:
+            if case == "persistent-first" and "firstPlayableMs" in timing:
+                result["target_met"] = timing["firstPlayableMs"] <= 300_000
+            if (case == "warm-three" and len(usage) == 3 and usage[1:] == warm
+                    and all(item["colab"].get("batchSize") == 3 for item in usage)
+                    and len({item["accelerator"] for item in usage}) == 1 and "allShotsPlayableMs" in timing):
+                result["target_met"] = timing.get("finalOutputPlayableMs", timing["allShotsPlayableMs"]) <= 540_000
+        results.append(result)
     return {
-        "zero_cu_analysis": True,
-        "historical_measured_runs": historical,
-        "candidate_comparison": matrix,
-        "live_benchmark_budget_cap_cu": {
-            "single_l4_drive_cache_seed_and_2shot_warm_test": 1.25,
-            "note": "Live GPU benchmark not executed automatically to preserve the remaining 18.90 CU.",
-        },
+        "provider_calls": 0,
+        "evidence_source": args.evidence,
+        "targets_ms": {"persistent_first_playable": 300_000, "warm_three_complete": 540_000},
+        "required_controls": ["same first-frame bytes and prompts", "720p / 5s / 24fps", "same aspect and audio",
+                              "same model and actual GPU for cache comparisons"],
+        "stage_labels": {"modelLoadMs": "管线构造", "inferenceMs": "生成（含按需权重加载）"},
+        "notes": ["首次空缓存单列，不能用于缓存命中门槛。", "账户余额差不是逐笔耗费；缺失不记 0。",
+                  "未提供合格网页证据时留空，不用历史样例、费率或离线测试推断实际速度。"],
+        "runs": results,
     }
 
 
@@ -2767,7 +2896,7 @@ def add_generation_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fps", type=float, default=24.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--gpu", choices=["T4", "L4", "G4", "A100", "H100"])
-    p.add_argument("--gpu-fallbacks", default="L4,T4,A100")
+    p.add_argument("--gpu-fallbacks", help="Comma-separated alternatives after an explicitly refused allocation.")
     p.add_argument("--high-mem", action="store_true", default=False)
     p.add_argument("--backend", choices=["ltx-pipelines", "diffusers"], default="ltx-pipelines")
     p.add_argument("--model-revision", default="main", help="Pinned HF branch/tag/40-char commit SHA.")
@@ -2780,7 +2909,7 @@ def add_generation_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mount-drive", action="store_true")
     p.add_argument(
         "--drive-cache-dir",
-        default="/content/drive/MyDrive/video-factory-cache/ltx-2.5",
+        default=DEFAULT_DRIVE_CACHE_ROOT,
     )
     p.add_argument("--hf-token", help="HuggingFace Read token (prefer --hf-token-stdin for server calls).")
     p.add_argument("--hf-token-stdin", action="store_true", help="Read HF token from stdin (avoids argv exposure).")
@@ -2816,6 +2945,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub_p.add_argument("--replay-sample-mp4", help="Test-only zero-quota sample MP4 injection.")
     sub_p.add_argument("--mock-remote-mp4", help="Test-only remote worker mock MP4 path.")
     add_generation_flags(sub_p)
+    sub_p.add_argument("--legacy-drive-cache-path", action="store_true", help=argparse.SUPPRESS)
+    sub_p.add_argument("--no-high-mem", dest="high_mem", action="store_false", help=argparse.SUPPRESS)
+    sub_p.set_defaults(model_revision=DEFAULT_WEB_MODEL_REVISION, high_mem=True)
 
     qry_p = sub.add_parser("query", parents=[common], help="Query in-flight Colab LTX attempt")
     qry_p.add_argument("--attempt-id", required=True)
@@ -2835,6 +2967,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     rel_p = sub.add_parser("release-batch", parents=[common], help="Release owned warm batch session")
     rel_p.add_argument("--batch-id", required=True)
+    rel_p.add_argument("--attempt-id")
+    release_p = sub.add_parser("release-attempt", parents=[common], help="Release an owned single-shot runtime")
+    release_p.add_argument("--attempt-id", required=True)
+    release_p.set_defaults(batch_id=None)
 
     # Developer CLI Subcommands
     run_p = sub.add_parser("run", parents=[common], help="Generate ~5s LTX-2.5 clip synchronously")
@@ -2842,6 +2978,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--frame-blob-id", help="Fetch first-frame blob from Frame.")
     run_p.add_argument("--prompt", required=True)
     add_generation_flags(run_p)
+    run_p.set_defaults(gpu_fallbacks="L4,T4,A100")
     run_p.add_argument("--idle-timeout-sec", type=float, default=180.0)
     run_p.add_argument("--wall-timeout-sec", type=float, default=2400.0)
     run_p.add_argument("--keep-on-timeout", action="store_true")
@@ -2865,8 +3002,30 @@ def build_parser() -> argparse.ArgumentParser:
     plan_p.add_argument("--batch-shots", type=int, default=8)
     plan_p.add_argument("--query-live", action="store_true")
 
-    sub.add_parser("benchmark-compare", parents=[common], help="Zero-CU T4 vs L4/A100 comparison")
+    bench_p = sub.add_parser("benchmark-compare", help="Compare saved Frame Run evidence offline")
+    bench_p.add_argument("--run-json", action="append", default=[], metavar="CASE=FILE")
+    bench_p.add_argument("--evidence", choices=["offline", "frame-web"], default="offline")
     return parser
+
+
+@contextmanager
+def web_lifecycle_lock(args: argparse.Namespace) -> Iterator[None]:
+    state_root = pathlib.Path(args.state_dir).expanduser().resolve() if args.state_dir else DEFAULT_STATE_DIR
+    lock_dir = state_root / "web-locks"
+    lock_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if args.command == "release-batch" or (args.command == "submit" and args.batch_id):
+        scope = f"batch:{args.batch_id}"
+    else:
+        scope = f"attempt:{args.attempt_id}"
+        if args.command != "submit" and (state_root / "tasks.db").is_file():
+            task = TaskLedger(state_root / "tasks.db").get(args.attempt_id)
+            if task is not None and task["external_meta"].get("batch_id"):
+                scope = f"batch:{task['external_meta']['batch_id']}"
+    lock_name = make_idempotency_key("lock", {"scope": scope}).split(":", 1)[1]
+    # Colab CLI 自己锁 sessions.json；这里序列化同镜/同批的提交与清理，不串行其他 run。
+    with (lock_dir / lock_name).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2879,13 +3038,18 @@ def main(argv: list[str] | None = None) -> int:
             "query": cmd_query,
             "cancel": cmd_cancel,
             "release-batch": cmd_release_batch,
+            "release-attempt": cmd_release_batch,
             "run": cmd_run,
             "recover": cmd_recover,
             "cleanup": cmd_cleanup,
             "plan-cu": cmd_plan_cu,
             "benchmark-compare": cmd_benchmark_compare,
         }
-        result = dispatch[args.command](args)
+        if args.command in ("submit", "query", "cancel", "release-batch", "release-attempt"):
+            with web_lifecycle_lock(args):
+                result = dispatch[args.command](args)
+        else:
+            result = dispatch[args.command](args)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:

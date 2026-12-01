@@ -45,6 +45,7 @@ import {
 import {
   additionalMediaCatalog,
   additionalMediaModelViews,
+  insertAdditionalMediaVersion,
   readAdditionalMediaCurrent,
   resolveColabVideoBinding,
   resolveMinimaxVideoBinding,
@@ -57,6 +58,7 @@ import {
   readProviderConnections,
   saveProviderConnection,
 } from "../src/server/agent/provider-connections.js";
+import { colabVideoBinding } from "../src/server/agent/media-config.js";
 import { initializeTextModelSettings } from "../src/server/agent/text-model-settings.js";
 import { issueSubmitPermit } from "../src/server/agent/submit-permit.js";
 import { finalVideoTarget, seedConfirmedWork } from "./helpers/creative-work-fixture.js";
@@ -228,6 +230,9 @@ if cmd == "new":
     sname = rest[rest.index("-s") + 1]
     gpu = rest[rest.index("--gpu") + 1].upper() if "--gpu" in rest else "T4"
     mode = state.get("newMode", "normal")
+    if mode == "refuse_a100" and gpu == "A100":
+        sys.stderr.write("[colab] Backend rejected accelerator 'A100'.\\n")
+        sys.exit(1)
     if mode == "timeout_unconfirmed":
         sys.stderr.write("ReadTimeout while waiting for Colab assignment\\n")
         sys.exit(124)
@@ -270,10 +275,8 @@ if cmd == "upload":
     src, dst = rest[-2], rest[-1]
     target = map_remote(dst)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_target = target.with_name(target.name + ".uploading")
-    shutil.copyfile(src, tmp_target)
-    if target.suffix == ".json":
-        txt = tmp_target.read_text(encoding="utf-8").replace('"/content/', f'"{REMOTE_ROOT}/content/')
+    if pathlib.Path(src).suffix == ".json":
+        txt = pathlib.Path(src).read_text(encoding="utf-8").replace('"/content/', f'"{REMOTE_ROOT}/content/')
         data = json.loads(txt)
         if isinstance(data, dict):
             data.setdefault("work_root", str(REMOTE_ROOT / "content" / "ltx25-workspace"))
@@ -282,8 +285,9 @@ if cmd == "upload":
             if state.get("mockInferenceMp4"):
                 data.setdefault("mock_inference_mp4", state["mockInferenceMp4"])
             txt = json.dumps(data, ensure_ascii=False, indent=2)
-        tmp_target.write_text(txt, encoding="utf-8")
-    tmp_target.replace(target)
+        target.write_text(txt, encoding="utf-8")
+    else:
+        shutil.copyfile(src, target)
     sys.exit(0)
 
 if cmd == "download":
@@ -870,7 +874,10 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     assert.equal(usage.observedBalanceDelta, undefined);
     assert.equal(usage.width, 1280);
     assert.equal(usage.height, 720);
-    assert.ok(usage.stageTimingsMs);
+    assert.equal(usage.stageTimingsMs, undefined, "回放没有真实的云端阶段计时");
+    assert.equal(finalRun.operations[0].usage.cacheSource, "sample_replay");
+    assert.equal(finalRun.operations[0].usage.colab.measurementSource, "offline_fixture");
+    assert.equal(typeof finalRun.colabTiming.firstPlayableMs, "number");
 
     // Verify artifact revision HTTP endpoint & HTTP byte-range playback for web <video> player
     const mediaContent = JSON.parse(revRows[0]!.content_json) as { blobId: string };
@@ -897,6 +904,32 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     assert.equal(playRes.headers["content-type"], "video/mp4");
     assert.equal(playRes.rawPayload.length, 64);
     assert.equal(playRes.rawPayload.subarray(4, 8).toString("ascii"), "ftyp");
+
+    // 合成 worker 回执走真实 Python 用量映射、已结算尝试和 Run HTTP 投影；不调用提供商。
+    const revision = "69ecadd4932572caf956135d41cbcdbd697aa442";
+    const cacheDir = "/content/drive/MyDrive/isolated-fixture";
+    const counts = [null, [0, 5], [3, 2], [5, 0]] as const;
+    const remoteReceipts = counts.map(pair => ({
+      gpu_name: "NVIDIA A100-SXM4-80GB", sm_capability: "8.0", upstream_code_commit: "c3a7efb18256cba2d76cc32f5b47811d7c9ad642",
+      cache_source: "drive_cache", model_revision: `Lightricks/LTX-2.5@${revision}`,
+      ...(pair ? { weight_cache_report: { is_drive_cache: true, cache_dir: cacheDir, revision_cache_dir: `${cacheDir}/revisions/${revision}`,
+        resolved_revision: revision, reused_count: pair[0], downloaded_count: pair[1] } } : {}),
+    }));
+    const { stdout } = await execFileAsync("python3", ["-c", `import json, runpy, sys
+build = runpy.run_path(sys.argv[1])["build_usage_summary"]
+print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, "external_meta": {"remote_meta": row, "drive_mount_ms": 30}}) for row in json.loads(sys.argv[2])]))`,
+      COLAB_EXECUTOR_PATH, JSON.stringify(remoteReceipts)]);
+    const observations = JSON.parse(stdout) as ProviderUsage[];
+    for (const [i, projected] of observations.entries()) {
+      db.prepare("UPDATE production_attempts SET usage_json=? WHERE run_id=?").run(JSON.stringify(projected), runId);
+      const response = await app.inject({ method: "GET", url: `/api/agent/v1/runs/${runId}` });
+      assert.equal(response.statusCode, 200);
+      const fromWeb = response.json().operations[0].usage;
+      const pair = counts[i];
+      assert.equal(fromWeb.cacheSource, pair && pair[1] > 0 ? "drive_download" : "drive_cache");
+      assert.deepEqual(fromWeb.colab.driveWeightCache, pair ? { resolvedRevision: revision, reusedFiles: pair[0], downloadedFiles: pair[1] } : undefined);
+      assert.ok(!JSON.stringify(fromWeb).includes(cacheDir), "网页只公开版本与计数，不传挂载路径");
+    }
   });
 
   it("COLAB-03 真实运行配置在缺依赖或未授权时返回真实 0 元拒绝状态，绝不静默回退样片", async (t: TestContext) => {
@@ -1089,6 +1122,11 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     });
     const catalog = () => additionalMediaCatalog(db, true);
     const binding = catalog()["video:Lightricks/LTX-2.5-distilled"]!.binding!;
+    const currentColab = resolveColabVideoBinding(db, binding)!;
+    const { execution: _newPolicy, ...oldProfile } = currentColab.profile;
+    const oldColab = { ...oldProfile, modelRevision: "main", mountDrive: false };
+    const oldBinding = colabVideoBinding(oldColab, "old-colab-fixture");
+    insertAdditionalMediaVersion(db, clock(), "colab-video", oldBinding, oldColab, currentColab.apiKey!);
 
     const colabPort = new ColabLtxVideoPort(db, blobs, clock, {
       resolve: b => resolveColabVideoBinding(db, b),
@@ -1117,7 +1155,7 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     db.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES('rev-frame',?)").run(frameBlob.id);
     const work = seedConfirmedWork(db, clock(), { ownerId: "owner", conversationId: "conv" }, "归属验证");
 
-    const makeProposal = async (cmdId: string, title: string) => {
+    const makeProposal = async (cmdId: string, title: string, selected = catalog()["video:Lightricks/LTX-2.5-distilled"]!.binding!) => {
       // Seed request/message pair for applyPrepareProposal via ProductionService/runtime pattern
       const { applyPrepareProposal, rowToProposal } = await import("../src/server/agent/artifact-store.js");
       const { emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq } = await import(
@@ -1167,7 +1205,7 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
               operationId: `shot-${cmdId}`,
               outputSlot: "video",
               kind: "video",
-              model: binding,
+              model: selected,
               inputs: [
                 { kind: "blob", blobId: frameBlob.id, digest: frameBlob.digest },
                 { kind: "text", text: "Camera pans right." },
@@ -1247,13 +1285,13 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     const pB = await makeProposal("caseB", "分配落盘后返回前崩溃并取消");
     const runB = service.accept("owner", pB.id, { commandId: "acc-B", proposalDigest: pB.digest }).run;
     nowIso = "2026-11-25T16:20:20.000Z";
-    await worker.pollOnce(); // Reconciles `gpu-t4-s-owned-1` from isolated `colab-sessions.json` without 2nd `colab new`!
+    await worker.pollOnce(); // Reconciles `gpu-a100-s-owned-1` from isolated `colab-sessions.json` without 2nd `colab new`!
     service.cancel("owner", runB.id, {
       commandId: "cancel-B",
       expectedRevision: service.get("owner", runB.id).revision,
     });
     nowIso = "2026-11-25T16:20:25.000Z";
-    await worker.pollOnce(); // Cancels & releases ONLY `gpu-t4-s-owned-1`!
+    await worker.pollOnce(); // Cancels & releases ONLY `gpu-a100-s-owned-1`!
     const afterB = service.get("owner", runB.id);
     assert.equal(afterB.state, "cancelled");
     assert.equal(afterB.finance?.state, "pending_reconciliation", "真实已分配 GPU 取消后保持待对账，绝不写 CNY 0 权威结清");
@@ -1264,11 +1302,11 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     assert.equal(rowB.billing_final, 0);
     const usageB = JSON.parse(rowB.usage_json!) as ProviderUsage;
     assert.equal(usageB.externalUnit, "colab_cu");
-    assert.equal(usageB.providerReceiptId, "gpu-t4-s-owned-1");
+    assert.equal(usageB.providerReceiptId, "gpu-a100-s-owned-1");
     assert.equal(usageB.observedBalanceDelta, 0.15, "记录释放后观测到的真实账户余额差值");
     assert.equal(usageB.estimatedExternalAmount, undefined, "远端阶段未完成时不虚报 0 CU 估算值");
 
-    // Verify `gpu-t4-s-owned-1` was reconciled from isolated `colab-sessions.json` and immediately released,
+    // Verify `gpu-a100-s-owned-1` was reconciled from isolated `colab-sessions.json` and immediately released,
     // while `[?] gpu-t4-s-orphan-manual` and `gpu-l4-s-other-task` remain untouched!
     const backendAfterB = JSON.parse(readFileSync(fake.backendFile, "utf8"));
     assert.deepEqual(
@@ -1277,39 +1315,60 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
       "仅释放本单已确认归属的 GPU，不碰匿名 [?] 或其他任务 GPU",
     );
 
-    // Also test explicit `submit_started` + `provider_task_id IS NULL` + user cancel when session IS active:
+    // 模拟已观测 unknown 且丢失 Frame 侧 taskId；持久 Python 回执仍可跨重启收回 GPU。
     const stSlow = JSON.parse(readFileSync(fake.backendFile, "utf8"));
     stSlow.newMode = "normal";
     stSlow.slowInferenceSec = 30.0;
     writeFileSync(fake.backendFile, JSON.stringify(stSlow, null, 2));
-    const pC = await makeProposal("caseC", "正常提交后抹去Frame侧taskId再取消");
+    const setCurrent = db.prepare("UPDATE additional_media_settings SET current_configuration_revision_id=? WHERE channel_id='colab-video'");
+    setCurrent.run(oldBinding.configurationRevisionId);
+    const pC = await makeProposal("caseC", "已批准旧绑定在升级后仍按原卡型执行并可取消");
     const runC = service.accept("owner", pC.id, { commandId: "acc-C", proposalDigest: pC.digest }).run;
+    setCurrent.run(binding.configurationRevisionId);
     nowIso = "2026-11-25T16:20:30.000Z";
-    await worker.pollOnce(); // submits & launches slow job on `gpu-t4-s-owned-2`
+    await worker.pollOnce(); // 已批准旧任务仍按旧 T4 / main / 不挂 Drive 提交。
+    const oldNew = readFileSync(fake.callsFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(call => call.cmd === "new").at(-1);
+    assert.equal(oldNew.args[oldNew.args.indexOf("--gpu") + 1], "T4");
+    assert.ok(!oldNew.args.includes("--high-mem"));
     // Simulate Frame crash before `provider_task_id` was saved to `production_attempts`!
     db.prepare(
-      "UPDATE production_attempts SET phase='submit_started', state='unknown', provider_task_id=NULL WHERE run_id=?",
+      "UPDATE production_attempts SET phase='observed', state='unknown', provider_task_id=NULL WHERE run_id=?",
     ).run(runC.id);
     db.prepare("DELETE FROM production_attempt_outputs WHERE attempt_id IN (SELECT id FROM production_attempts WHERE run_id=?)").run(
       runC.id,
     );
-    const attC = (db.prepare("SELECT id FROM production_attempts WHERE run_id=?").get(runC.id) as { id: string }).id;
+    const { id: attC, request_identity: requestC } = db.prepare("SELECT id,request_identity FROM production_attempts WHERE run_id=?").get(runC.id) as { id: string; request_identity: string };
 
     service.cancel("owner", runC.id, {
       commandId: "cancel-C",
       expectedRevision: service.get("owner", runC.id).revision,
     });
     nowIso = "2026-11-25T16:20:35.000Z";
+    setBackendMode("unauthorized");
     await worker.pollOnce();
+    assert.equal(service.get("owner", runC.id).state, "cancel_requested", "暂时核对失败时不停轮询原尝试");
+    const beforeResume = readFileSync(fake.callsFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    assert.equal(beforeResume.filter(call => call.cmd === "new").length, 3);
+    await worker.close();
+    // 旧版把同样的运行提早标成终态；新 worker 启动时仍通过按操作通道用 attemptId 恢复。
+    db.prepare("UPDATE production_runs SET state='cancelled',issue_json=NULL WHERE id=?").run(runC.id);
+    setBackendMode("normal");
+    nowIso = "2026-11-25T16:20:36.000Z";
+    const resumedWorker = new ProductionWorker(db, clock, hub, blobs, gateway, { leaseMs: 1000 });
+    t.after(() => resumedWorker.close());
+    await resumedWorker.pollOnce();
+    const resumedCalls = readFileSync(fake.callsFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    assert.equal(resumedCalls.filter(call => call.cmd === "new").length, 3, "重启只恢复原排队项");
+    assert.equal(resumedCalls.filter(call => call.cmd === "stop").length, 2, "只释放两个已知归属实例");
     // Duplicate cancel call on port is also idempotent and preserves non-zero-settled billing semantics
     const dupCancel = await colabPort.cancel({
       kind: "provider",
       runId: runC.id,
       operationId: `shot-caseC`,
       attemptId: attC,
-      requestIdentity: attC,
+      requestIdentity: requestC,
       providerTaskId: null,
-      accountBinding: binding,
+      accountBinding: oldBinding,
     });
     assert.equal(dupCancel.state, "cancelled");
     assert.equal(dupCancel.billing, null, "已分配 GPU 后取消不得签发 CNY 0 权威结清");
@@ -1350,7 +1409,7 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     const callCountBeforeD = readFileSync(fake.callsFile, "utf8").trim().split("\n").filter(Boolean).length;
 
     nowIso = "2026-11-25T16:20:45.000Z";
-    await worker.pollOnce();
+    await resumedWorker.pollOnce();
     const finalD = service.get("owner", runD.id);
     assert.equal(finalD.state, "succeeded");
     assert.equal(finalD.finance?.state, "pending_reconciliation", "真实下载恢复保持待对账，不写 CNY 0 权威结清");
@@ -1363,6 +1422,9 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     const dir = await mkdtemp(path.join(tmpdir(), "vf-colab-warm-batch-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const fake = writeFakeColabCli(dir);
+    const backend = JSON.parse(readFileSync(fake.backendFile, "utf8"));
+    backend.newMode = "refuse_a100";
+    writeFileSync(fake.backendFile, JSON.stringify(backend));
     const sampleFallback = path.join(dir, "clip.mp4");
     await makeSampleFallbackClip(sampleFallback);
     const clipMp4 = existsSync(VERIFIED_SAMPLE_MP4) ? VERIFIED_SAMPLE_MP4 : sampleFallback;
@@ -1426,6 +1488,7 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     const gateway = new RealMediaGateway(new LocalRenderPort(db, blobs, clock, { workRoot }), {
       resolveProviderPort: b => (resolveColabVideoBinding(db, b) ? colabPort : null),
       clock,
+      closeables: [colabPort],
     });
     const service = new ProductionService(db, clock, hub, catalog, blobs);
     const worker = new ProductionWorker(db, clock, hub, blobs, gateway, { leaseMs: 1000 });
@@ -1584,7 +1647,7 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
       "真实 GPU 已运行任务绝不签发人民币 0 元权威结清，保持 pending_reconciliation 并在 usage 保留 CU 证据",
     );
 
-    // Inspect fake colab invocations: ONLY ONE `colab new` and ONLY ONE `colab stop` for the whole 2-shot batch!
+    // 初始 A100 明确未分配；两镜共享唯一成功分配的 L4。
     const calls = readFileSync(fake.callsFile, "utf8")
       .trim()
       .split("\n")
@@ -1592,7 +1655,9 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
       .map(l => JSON.parse(l));
     const newCalls = calls.filter(c => c.cmd === "new");
     const stopCalls = calls.filter(c => c.cmd === "stop");
-    assert.equal(newCalls.length, 1, "同一 runId 的两镜头只申请一次 Colab GPU");
+    assert.deepEqual(newCalls.map(call => call.args[call.args.indexOf("--gpu") + 1]), ["A100", "L4"]);
+    assert.ok(newCalls[0].args.includes("--high-mem"));
+    assert.ok(!newCalls[1].args.includes("--high-mem"));
     assert.equal(stopCalls.length, 1, "批次最后一镜完成后立即释放该 GPU");
 
     // Inspect per-attempt billing & ProviderUsage:
@@ -1627,15 +1692,21 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     const shot2Usage = JSON.parse(shot2Att.usage_json!) as ProviderUsage;
 
     assert.equal(shot1Usage.externalUnit, "colab_cu");
-    assert.equal(shot1Usage.providerReceiptId, "gpu-t4-s-owned-1");
-    assert.ok((shot1Usage.stageTimingsMs?.modelLoadMs ?? 0) > 0, "首镜记录实际模型加载耗时");
+    assert.equal(shot1Usage.providerReceiptId, "gpu-l4-s-owned-1");
+    assert.ok((shot1Usage.stageTimingsMs?.modelLoadMs ?? 0) > 0, "首镜记录实际管线构造耗时");
+    assert.deepEqual(shot1Usage.colab?.refusals, [{ gpu: "A100", reason: "accelerator_rejected" }]);
+    assert.equal(shot1Usage.colab?.assignedGpu, "L4");
+    assert.equal(completed.operations[0]?.usage?.providerReceiptId, undefined);
+    assert.ok(completed.colabTiming && completed.colabTiming.firstPlayableMs < completed.colabTiming.allShotsPlayableMs!);
+    assert.ok(completed.colabTiming.finalOutputPlayableMs! >= completed.colabTiming.allShotsPlayableMs!);
     assert.equal(shot1Usage.observedBalanceDelta, undefined, "首镜保持批次热实例未释放，不提前伪造释放后余额差");
 
     assert.equal(shot2Usage.externalUnit, "colab_cu");
-    assert.equal(shot2Usage.providerReceiptId, "gpu-t4-s-owned-1");
+    assert.equal(shot2Usage.providerReceiptId, "gpu-l4-s-owned-1");
     assert.equal(shot2Usage.cacheSource, "warm_memory", "第二镜直接复用驻留内存模型（warm_memory）");
     assert.equal(shot2Usage.stageTimingsMs?.queueAllocMs, 0);
-    assert.equal(shot2Usage.stageTimingsMs?.modelLoadMs, 0, "第二镜无需重复加载权重");
+    assert.equal(shot2Usage.stageTimingsMs?.modelLoadMs, 0, "第二镜无需重复构造管线");
+    assert.equal(shot2Usage.colab?.runtimeReleased, true);
     assert.equal(shot2Usage.observedBalanceDelta, 0.15, "释放批次实例后准确记录批次整段账户余额差观测值 0.15 CU");
 
     // Pre-existing `[?]` and other-task sessions remain untouched!
@@ -1702,10 +1773,11 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     const agentDataDir = path.join(dir, "agent-data");
     const origin = `http://127.0.0.1:${port}`;
     let stderrBuf = "";
+    let stdoutTail = "";
     const serverProc = spawn(process.execPath, [mainJs], {
       cwd: path.join(REPO_ROOT, "apps/studio"),
       env: {
-        PATH: `${binDir}:/usr/local/bin:/usr/bin:/bin`,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
         HOME: dir,
         STUDIO_DEV: "1",
         STUDIO_HOST: "127.0.0.1",
@@ -1716,6 +1788,8 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    serverProc.stdout.setEncoding("utf8");
+    serverProc.stdout.on("data", chunk => { stdoutTail = (stdoutTail + chunk).slice(-2500); });
     serverProc.stderr.setEncoding("utf8");
     serverProc.stderr.on("data", chunk => {
       stderrBuf += chunk;
@@ -1738,7 +1812,8 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
 
     // Wait for compiled `main.js` health endpoint
     let healthy = false;
-    for (let i = 0; i < 60; i++) {
+    const healthDeadline = performance.now() + 30_000;
+    while (performance.now() < healthDeadline) {
       if (serverProc.exitCode !== null) {
         assert.fail(`编译版 main.js 提前退出 (${serverProc.exitCode}): ${stderrBuf}`);
       }
@@ -1921,19 +1996,32 @@ describe("Native Colab/LTX-2.5 Video Channel, Ownership, Recovery & Warm Batch R
     assert.equal(accRes.status, 202);
     const runId = ((await accRes.json()) as { run: { id: string } }).run.id;
 
-    let finalRun: any = null;
-    for (let i = 0; i < 60; i++) {
-      const r = (await (await fetch(`${origin}/api/agent/v1/runs/${runId}`)).json()) as any;
-      if (r.state === "succeeded" || r.state === "failed") {
-        finalRun = r;
-        break;
-      }
+    let finalRun: import("../src/shared/agent/generated/contracts.js").Run | undefined;
+    const finishDeadline = performance.now() + 90_000;
+    while (performance.now() < finishDeadline) {
+      if (serverProc.exitCode !== null) assert.fail(`编译版 main.js 提前退出：${stderrBuf}`);
+      const result = await fetch(`${origin}/api/agent/v1/runs/${runId}`);
+      assert.equal(result.status, 200);
+      finalRun = await result.json() as typeof finalRun;
+      if (finalRun?.state === "succeeded" || finalRun?.state === "failed") break;
       await new Promise(res => setTimeout(res, 200));
     }
-    assert.ok(finalRun, "编译版 main.js ProductionWorker 已收敛");
+    const calls = readFileSync(fake.callsFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    assert.ok(finalRun && (finalRun.state === "succeeded" || finalRun.state === "failed"),
+      `编译版 main.js 未收敛：${JSON.stringify(finalRun?.issue ?? finalRun?.state)}；CLI: ${calls.map(call => call.cmd).slice(-15).join(", ")}；${stderrBuf} ${stdoutTail}`);
     assert.equal(finalRun.state, "succeeded", JSON.stringify(finalRun.issue));
-    assert.equal(finalRun.finance.state, "pending_reconciliation");
+    assert.equal(finalRun.finance?.state, "pending_reconciliation");
     assert.equal(finalRun.outputRevisions.length, 1);
+    const newCall = calls.find(call => call.cmd === "new");
+    assert.equal(calls.filter(call => call.cmd === "new").length, 1);
+    assert.equal(calls.filter(call => call.cmd === "stop").length, 1);
+    assert.equal(newCall.args[newCall.args.indexOf("--gpu") + 1], "A100");
+    assert.ok(newCall.args.includes("--high-mem"));
+    const usage = finalRun.operations[0]?.usage;
+    assert.equal(usage?.modelRevision, "Lightricks/LTX-2.5@69ecadd4932572caf956135d41cbcdbd697aa442");
+    assert.equal(usage?.colab?.runtimeReleased, true);
+    assert.equal(typeof finalRun.colabTiming?.firstPlayableMs, "number");
+    assert.equal(usage?.colab?.measurementSource, "offline_fixture");
 
     const outRef = finalRun.outputRevisions[0] as { artifactId: string; revisionId: string };
     const revJson = (await (

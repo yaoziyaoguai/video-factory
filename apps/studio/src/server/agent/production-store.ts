@@ -1,5 +1,5 @@
 import { stmt, type AgentDatabase } from "./db.js";
-import type { BillingFact, ExecutionObservation, Finance, LocalCreationSpec, MediaContent, OperationSpec, ProductionSpec, Run, RunOrigin, RunSegment } from "../../shared/agent/generated/contracts.js";
+import type { BillingFact, ExecutionObservation, Finance, LocalCreationSpec, MediaContent, OperationSpec, ProductionSpec, ProviderUsage, Run, RunOrigin, RunSegment } from "../../shared/agent/generated/contracts.js";
 import { canonicalJson } from "./util.js";
 import { AgentError } from "./errors.js";
 import { productionAudioFacts, type ArtifactRevisionRow } from "./artifact-store.js";
@@ -169,18 +169,44 @@ export function finances(db: AgentDatabase, run: RunRow): Finance {
 // 操作步骤的只读投影：顺序即冻结规格顺序（production_operations 按插入序），
 // media 只在输出落盘（output_blob_id）后给出真实媒体事实，不猜 RevisionRef。
 // mime_type 在写入 production_blobs 时已按合同校验，这里只做类型还原。
-function runOperations(db: AgentDatabase, runId: string): Run["operations"] {
-  const blobs = new Map((stmt(db, "SELECT id, mime_type, duration_ms FROM production_blobs WHERE id IN (SELECT output_blob_id FROM production_operations WHERE run_id=? AND output_blob_id IS NOT NULL)").all(runId) as { id: string; mime_type: string; duration_ms: number | null }[]).map(row => [row.id, row]));
-  return operationsFor(db, runId).map(operation => {
+function runOperations(db: AgentDatabase, run: RunRow, finalOperationId: string): Pick<Run, "operations" | "colabTiming"> {
+  const operations = operationsFor(db, run.id);
+  const blobs = new Map((stmt(db, "SELECT id, mime_type, duration_ms FROM production_blobs WHERE id IN (SELECT output_blob_id FROM production_operations WHERE run_id=? AND output_blob_id IS NOT NULL)").all(run.id) as { id: string; mime_type: string; duration_ms: number | null }[]).map(row => [row.id, row]));
+  const colabIds: string[] = [];
+  const projection = operations.map(operation => {
     const spec = JSON.parse(operation.spec_json) as OperationSpec;
     const blob = operation.output_blob_id ? blobs.get(operation.output_blob_id) : undefined;
+    let usage: ProviderUsage | undefined;
+    if (spec.kind === "video" && spec.model.providerId === "colab") {
+      colabIds.push(operation.id);
+      const json = stmt(db, "SELECT usage_json FROM production_attempts WHERE run_id=? AND operation_id=? ORDER BY ordinal DESC LIMIT 1")
+        .pluck().get(run.id, operation.id) as string | null | undefined;
+      if (json) {
+        const { providerReceiptId: _internal, ...publicUsage } = JSON.parse(json) as ProviderUsage;
+        if (publicUsage.externalUnit === "colab_cu") usage = publicUsage;
+      }
+    }
     return {
       operationId: operation.id,
       kind: spec.kind,
       state: operation.state,
       media: blob ? { format: "media" as const, blobId: blob.id, mimeType: blob.mime_type as MediaContent["mimeType"], durationMs: blob.duration_ms } : null,
+      ...(usage ? { usage } : {}),
     };
   });
+  if (!colabIds.length) return { operations: projection };
+  const published = stmt(db, `SELECT o.id, r.created_at FROM production_operations o
+    JOIN artifact_revisions r ON r.id=o.output_revision_id WHERE o.run_id=?`).all(run.id) as { id: string; created_at: string }[];
+  const elapsed = new Map(published.map(row => [row.id, Date.parse(row.created_at) - Date.parse(run.created_at)] as const)
+    .filter(([, ms]) => Number.isSafeInteger(ms) && ms >= 0));
+  const shotTimes = colabIds.flatMap(id => elapsed.has(id) ? [elapsed.get(id)!] : []);
+  if (!shotTimes.length) return { operations: projection };
+  const finalOutputPlayableMs = elapsed.get(finalOperationId);
+  return { operations: projection, colabTiming: {
+    firstPlayableMs: Math.min(...shotTimes),
+    ...(shotTimes.length === colabIds.length ? { allShotsPlayableMs: Math.max(...shotTimes) } : {}),
+    ...(finalOutputPlayableMs !== undefined ? { finalOutputPlayableMs } : {}),
+  } };
 }
 
 // 运行来源：付费提案或本地免费请求；本地运行 finance 必须为 null。
@@ -210,7 +236,7 @@ export function toRun(db: AgentDatabase, row: RunRow): Run {
     finance: origin.kind === "local_request" ? null : finances(db, row),
     inputRevisions: runInputRevisions(db, row),
     outputRevisions: (stmt(db, "SELECT artifact_id AS artifactId, id AS revisionId FROM artifact_revisions WHERE run_id=? ORDER BY rowid").all(row.id)) as Run["outputRevisions"],
-    operations: runOperations(db, row.id),
+    ...runOperations(db, row, snapshot.spec.finalOutput.operationId),
     segments: runSegments(db, row), ...(audioSummary ? { audioSummary } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at, issue: row.issue_json ? JSON.parse(row.issue_json) as Run["issue"] : null,
     origin, ...(row.remix_of_run_id ? {remixOf:row.remix_of_run_id} : {}),

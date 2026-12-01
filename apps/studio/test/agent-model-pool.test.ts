@@ -425,18 +425,27 @@ async function createPoolFixture(t: TestContext) {
     throw new Error("等待对话回合超时");
   };
 
-  const waitForRun = async (runId: string): Promise<Run> => {
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
+  const waitForRun = async (runId: string, localRender?: { operationId: string; timeoutMs: number }): Promise<Run> => {
+    const routingDeadline = performance.now() + 15_000;
+    let deadline = routingDeadline;
+    let lastRun: Run | undefined;
+    while (performance.now() < deadline) {
       const res = await app.inject({ method: "GET", url: `/api/agent/v1/runs/${runId}` });
       assert.equal(res.statusCode, 200);
       const run = res.json() as Run;
+      lastRun = run;
       if (run.state === "succeeded" || run.state === "failed" || run.state === "cancelled") {
         return run;
       }
+      if (deadline === routingDeadline && localRender) {
+        const render = run.operations.find(op => op.operationId === localRender.operationId);
+        if (render?.kind === "render" && render.state === "running" && run.operations.every(op => op === render || op.state === "succeeded")) {
+          deadline = performance.now() + localRender.timeoutMs;
+        }
+      }
       await new Promise(resolve => setTimeout(resolve, 40));
     }
-    throw new Error(`等待制作运行 ${runId} 超时`);
+    throw new Error(`等待制作运行 ${runId} 超时（${deadline === routingDeadline ? "镜头路由" : "本地合成"}）：${JSON.stringify(lastRun?.operations.map(op => [op.operationId, op.state]))}`);
   };
 
   return {
@@ -1117,14 +1126,22 @@ describe("Model Pool, Deterministic Rebind, Multi-Account Routing & Free Speech 
     assert.equal(adm1.run.id, adm2.run.id, "重复确认命令幂等只受理一次");
     assert.equal(adm2.replayed, true);
 
-    const completed = await fx.waitForRun(adm1.run.id);
-    assert.equal(completed.state, "succeeded");
+    // 十镜均成功且实际进入 50 秒成片的 FFmpeg 重编码后，才启用单独的合成预算。
+    const completed = await fx.waitForRun(adm1.run.id, { operationId: "final-concat", timeoutMs: 60_000 });
+    assert.equal(completed.state, "succeeded", JSON.stringify(completed.issue));
     assert.equal(fx.submissions.length, 10, "10 条镜头各精确提交 1 次");
     const colabSubs = fx.submissions.filter(s => s.channel === "colab");
     const arkSubs = fx.submissions.filter(s => s.channel === "ark");
     assert.deepEqual(colabSubs.map(s => s.operationId), ["shot-2"]);
+    assert.deepEqual(colabSubs[0]?.binding, colabEntry.binding);
     assert.equal(arkSubs.length, 9);
     assert.ok(arkSubs.every(s => s.binding.configurationRevisionId === arkEntry.binding.configurationRevisionId));
+    const final = completed.operations.find(op => op.operationId === "final-concat");
+    assert.ok(final?.media, "校验并发布实际成片后才算通过");
+    assert.equal(final.media.durationMs, 50_000);
+    const range = await fx.app.inject({ method: "GET", url: `/api/agent/v1/blobs/${final.media.blobId}/content`, headers: { range: "bytes=0-63" } });
+    assert.equal(range.statusCode, 206);
+    assert.equal(range.rawPayload.subarray(4, 8).toString("ascii"), "ftyp");
   });
 
   it("MP-06 免费配音同门禁与音色切换：dub_free 直调被 AUTHORIZATION_REQUIRED 拦截，换绑 Edge 免费配音产出词级边界与自动字幕轨", async (t: TestContext) => {

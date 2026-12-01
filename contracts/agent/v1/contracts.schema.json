@@ -4110,6 +4110,10 @@
               "type": "null"
             }
           ]
+        },
+        "usage": {
+          "$ref": "#/$defs/ProviderUsage",
+          "description": "有实测记录时附上供应商用量；缺失不是零。"
         }
       },
       "required": [
@@ -4359,6 +4363,17 @@
           "minItems": 0,
           "maxItems": 24,
           "description": "按冻结规格顺序排列的操作步骤及其真实状态；与 HTTP、SSE 投影和 read_run 共用同一事实。"
+        },
+        "colabTiming": {
+          "type": "object",
+          "description": "从受理到 Frame 可播放（媒体校验并发布）；不包含客户端网络和解码等待。无发布证据的阶段省略。",
+          "properties": {
+            "firstPlayableMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "allShotsPlayableMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "finalOutputPlayableMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+          },
+          "required": ["firstPlayableMs"],
+          "additionalProperties": false
         },
         "segments": {
           "type": "array",
@@ -5707,7 +5722,8 @@
         },
         "usage": {
           "$ref": "#/$defs/ProviderUsage"
-        }
+        },
+        "recoveryExhausted": { "type": "boolean", "const": true, "description": "在缺少远端身份时，取消端口已经核对持久归属且暂时无可操作证据。缺省不等于已核对。" }
       },
       "required": [
         "observationId",
@@ -12638,11 +12654,55 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
-        }
+        },
+        "runtimeSetupMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "挂载（若启用）、上传与远端启动/入队。" },
+        "driveMountMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "runtimeSetupMs 中已确认的 Drive 挂载时间，不可相加。" },
+        "encodeMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "downloadMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
       },
       "required": [],
       "additionalProperties": false
     },
+    "ColabExecutionEvidence": {
+      "type": "object",
+      "properties": {
+        "requestedGpu": { "$ref": "#/$defs/ColabGpuTier" },
+        "assignedGpu": { "$ref": "#/$defs/ColabGpuTier" },
+        "refusals": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "properties": {
+              "gpu": { "$ref": "#/$defs/ColabGpuTier" },
+              "reason": { "enum": ["accelerator_rejected", "allocation_precondition_failed"] }
+            },
+            "required": ["gpu", "reason"],
+            "additionalProperties": false
+          }
+        },
+        "measurementSource": { "enum": ["remote_worker", "offline_fixture"], "description": "来源未知的老任务省略；只有识别为非模拟的固定版本远端 worker 输出才用于网页实测验收。" },
+        "driveMounted": { "const": true, "type": "boolean" },
+        "driveWeightCache": {
+          "type": "object",
+          "description": "从成功挂载的 Drive 版本目录取得的完整权重校验回执，只报告版本和本次初始化计数。老任务未取得回执时省略。",
+          "properties": {
+            "resolvedRevision": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+            "reusedFiles": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "downloadedFiles": { "type": "integer", "minimum": 0, "maximum": 5 }
+          },
+          "required": ["resolvedRevision", "reusedFiles", "downloadedFiles"],
+          "additionalProperties": false
+        },
+        "warmReuse": { "type": "boolean" },
+        "batchSize": { "type": "integer", "minimum": 2, "maximum": 9007199254740991 },
+        "runtimeReleased": { "type": "boolean" }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "ColabGpuTier": { "enum": ["A100", "H100", "G4", "L4", "T4"] },
     "ProviderUsage": {
       "type": "object",
       "properties": {
@@ -12715,12 +12775,17 @@
             "ephemeral_download",
             "ephemeral_warm",
             "drive_cache",
+            "drive_download",
             "warm_memory",
             "sample_replay"
           ]
         },
         "stageTimingsMs": {
           "$ref": "#/$defs/ExecutionStageTimingsMs"
+        },
+        "colab": {
+          "$ref": "#/$defs/ColabExecutionEvidence",
+          "description": "Colab 实例证据。estimatedExternalAmount 是按已测阶段计算的估算，不是账单；observedBalanceDelta 是非归因的账户余额前后差，批次仅在结束时记录。accelerator 是远端实际型号，assignedGpu 仅是 CLI 回执的卡档。"
         }
       },
       "required": [],

@@ -838,7 +838,15 @@ export function wanVideoBinding(profile: WanVideoProfile, connectionId: string):
 // —— Google Colab 原生 LTX-2.5 Distilled 视频通道（与厂商 API 共存；消耗 Colab CU，人民币 API 费用为 0） ——
 
 export const COLAB_VIDEO_MODEL_IDS: ReadonlySet<string> = new Set(["Lightricks/LTX-2.5-distilled"]);
-export const DEFAULT_COLAB_MODEL_REVISION = "main";
+export const DEFAULT_COLAB_MODEL_REVISION = "69ecadd4932572caf956135d41cbcdbd697aa442";
+const COLAB_GPUS = ["T4", "L4", "G4", "A100", "H100"] as const;
+export type ColabGpu = typeof COLAB_GPUS[number];
+
+interface ColabExecutionPolicy {
+  gpuCandidates: [ColabGpu, ...ColabGpu[]];
+  highMemory: boolean;
+  driveCacheRoot?: string;
+}
 
 export interface ColabVideoProfile {
   providerId: "colab";
@@ -846,6 +854,8 @@ export interface ColabVideoProfile {
   baseUrl: string;
   modelRevision: string;
   mountDrive: boolean;
+  // 缺省仅表示新策略上线前保存的不可变绑定。
+  execution?: ColabExecutionPolicy;
   video: RangedVideoCapability;
   quote: RangedVideoQuoteConfig;
 }
@@ -858,14 +868,30 @@ export function isColabBaseUrl(baseUrl: string): boolean {
   } catch { return false; }
 }
 
-export function colabVideoProfile(modelId: string, baseUrl: string): ColabVideoProfile | null {
+export function colabVideoProfile(modelId: string, baseUrl: string, env = process.env): ColabVideoProfile | null {
   if (!isColabBaseUrl(baseUrl) || !COLAB_VIDEO_MODEL_IDS.has(modelId)) return null;
+  const gpuSetting = env.COLAB_LTX_GPU?.trim();
+  const asGpu = (raw: string): ColabGpu => {
+    const gpu = COLAB_GPUS.find(value => value === raw.trim().toUpperCase());
+    if (!gpu) throw new Error(`不支持的 Colab GPU：${raw}`);
+    return gpu;
+  };
+  const primary = gpuSetting ? asGpu(gpuSetting) : "A100";
+  const fallbackSetting = env.COLAB_LTX_GPU_FALLBACKS?.trim();
+  const fallbacks = fallbackSetting ? fallbackSetting.split(",").map(asGpu) : gpuSetting ? [] : ["L4" as const];
+  const mountDrive = env.COLAB_LTX_MOUNT_DRIVE === "1";
+  const driveCacheRoot = env.COLAB_LTX_DRIVE_CACHE_ROOT?.trim();
   return {
     providerId: "colab",
     modelId,
     baseUrl,
     modelRevision: DEFAULT_COLAB_MODEL_REVISION,
-    mountDrive: false,
+    mountDrive,
+    execution: {
+      gpuCandidates: [primary, ...new Set(fallbacks.filter(gpu => gpu !== primary))],
+      highMemory: true,
+      ...(mountDrive && driveCacheRoot ? { driveCacheRoot } : {}),
+    },
     video: { durationSecondsMin: 5, durationSecondsMax: 5, aspectRatio: "16:9", resolution: "720p", audioModes: ["none", "native"] },
     quote: {
       kind: "estimate", perSecondMinor: { "720p": 0 }, perSecondUsd: null, usdCny: null,
@@ -875,10 +901,10 @@ export function colabVideoProfile(modelId: string, baseUrl: string): ColabVideoP
 }
 
 export function colabVideoBinding(profile: ColabVideoProfile, connectionId: string): ModelBinding {
-  const { providerId, modelId, baseUrl, modelRevision, mountDrive, video, quote } = profile;
+  const { providerId, modelId, baseUrl, modelRevision, mountDrive, execution, video, quote } = profile;
   return {
     providerId, modelId, connectionId,
-    configurationRevisionId: `cfg-${digestOf({ providerId, modelId, baseUrl, modelRevision, mountDrive, video, quote, connectionId }).slice(0, 24)}`,
+    configurationRevisionId: `cfg-${digestOf({ providerId, modelId, baseUrl, modelRevision, mountDrive, ...(execution ? { execution } : {}), video, quote, connectionId }).slice(0, 24)}`,
   };
 }
 
@@ -902,7 +928,7 @@ export function colabVideoCatalogEntry(profile: ColabVideoProfile, binding: Mode
     binding, quoteMinor: 0, priceKind: "estimate",
     validate: colabVideoValidator(profile), maxCreateAttempts: 1,
     quoteMinorFor: () => 0,
-    estimateNote: `Colab LTX-2.5 消耗 Google Colab 计算单元（CU），不产生厂商人民币 API 扣费（CNY ¥0.00）；单镜预计约 0.22–1.43 CU（视卡型与缓存而定，模型修订 ${profile.modelRevision}），实际显卡、分阶段耗时与账户余额观测差值记录于尝试用量。`,
+    estimateNote: "Colab LTX-2.5 消耗账户计算单元（CU），不产生人民币 API 扣费；本次 CU 取决于实际显卡、运行时长和缓存，暂无实测范围。阶段估算与账户余额差分开记录。",
   };
 }
 
@@ -913,7 +939,7 @@ export function colabVideoModelView(profile: ColabVideoProfile, binding: ModelBi
     availability: "configured",
     verificationNote: `已核实范围：首帧图生视频、5 秒、${profile.video.resolution}（16:9 或 9:16）、无声或原生音画、固定模型修订 ${profile.modelRevision}。消耗 Google Colab 计算单元（CU），人民币 API 费用 ¥0.00；账户余额差值仅作观测记录。`,
     isDefault: false,
-    costSummary: "¥0.00 + Colab CU（约 0.22–1.43 CU/镜）",
+    costSummary: "¥0.00 API 费用 + Colab CU（无实测范围）",
     externalUnit: "colab_cu",
     capabilitySummary: {
       durationSecondsMin: profile.video.durationSecondsMin,

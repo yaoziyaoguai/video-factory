@@ -841,20 +841,19 @@ class UltraMediaSkillsTest(unittest.TestCase):
         worker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(worker)
 
-        def write_valid_safetensors(dest: pathlib.Path, payload_len: int = 256) -> None:
+        def write_valid_safetensors(
+            dest: pathlib.Path, payload_len: int = 256, *, payload_byte: bytes = b"\x01", rev_tag: str = "default"
+        ) -> None:
             dest.parent.mkdir(parents=True, exist_ok=True)
             header = {
-                "__metadata__": {"format": "pt"},
+                "__metadata__": {"format": "pt", "rev_tag": rev_tag},
                 "weight": {"dtype": "BF16", "shape": [payload_len // 2], "data_offsets": [0, payload_len]},
             }
             h_bytes = json.dumps(header).encode("utf-8")
-            dest.write_bytes(struct.pack("<Q", len(h_bytes)) + h_bytes + (b"\x01" * payload_len))
+            dest.write_bytes(struct.pack("<Q", len(h_bytes)) + h_bytes + (payload_byte * payload_len))
 
         cache_dir = self.root / "model_cache"
         req_files = worker.required_ltx25_files("conv")
-        for rel in req_files.values():
-            write_valid_safetensors(cache_dir / rel, 512)
-
         rev_a = "a" * 40
         rev_b = "b" * 40
         dl_calls: list[tuple[str, str]] = []
@@ -862,11 +861,29 @@ class UltraMediaSkillsTest(unittest.TestCase):
         def fake_downloader(*, repo_id: str, filename: str, revision: str, local_dir: pathlib.Path, token: str | None) -> pathlib.Path:
             dl_calls.append((filename, revision))
             out = pathlib.Path(local_dir) / filename
-            write_valid_safetensors(out, 512)
+            pbyte = b"\xaa" if revision == rev_a else b"\xbb"
+            write_valid_safetensors(out, 512, payload_byte=pbyte, rev_tag=f"rev_{revision[:6]}")
             return out
 
-        # 1) All 5 valid cached weights verified with 0 downloads
-        _, rep1 = worker.verify_or_download_ltx25_weights(
+        # 0) Unprovenanced flat files with no manifest/digest MUST NOT be blindly adopted as rev_a
+        for rel in req_files.values():
+            write_valid_safetensors(cache_dir / rel, 512, payload_byte=b"\x99", rev_tag="unprovenanced_flat")
+
+        paths_a, rep0 = worker.verify_or_download_ltx25_weights(
+            cache_dir,
+            model_revision=rev_a,
+            downloader=fake_downloader,
+            revision_resolver=lambda _r, rev, _t: rev,
+        )
+        self.assertEqual(rep0["downloaded_count"], 5)
+        self.assertEqual(rep0["reused_count"], 0)
+        self.assertIn(f"revisions/{rev_a}", str(paths_a["transformer"]))
+        self.assertIn(b"rev_aaaaaa", paths_a["transformer"].read_bytes())
+        self.assertIn(b"unprovenanced_flat", (cache_dir / req_files["transformer"]).read_bytes())
+
+        # 1) All 5 versioned cached weights for rev_a verified with 0 downloads & 0 full-file SHA256 rescans
+        dl_calls.clear()
+        paths_a_warm, rep1 = worker.verify_or_download_ltx25_weights(
             cache_dir,
             model_revision=rev_a,
             downloader=fake_downloader,
@@ -875,9 +892,11 @@ class UltraMediaSkillsTest(unittest.TestCase):
         self.assertEqual(rep1["downloaded_count"], 0)
         self.assertEqual(rep1["reused_count"], 5)
         self.assertEqual(rep1["cache_source"], "ephemeral_warm")
+        self.assertEqual(rep1["full_sha256_scans"], 0)
+        self.assertEqual(paths_a_warm["transformer"], paths_a["transformer"])
 
-        # 2) Truncate one weight file even though > 1 MiB header claims 2 MiB -> quarantined & re-downloaded!
-        victim = cache_dir / req_files["transformer"]
+        # 2) Truncate one versioned weight file even though > 1 MiB header claims 2 MiB -> quarantined & re-downloaded!
+        victim = paths_a["transformer"]
         bad_hdr = json.dumps(
             {"weight": {"dtype": "BF16", "shape": [1048576], "data_offsets": [0, 2097152]}}
         ).encode("utf-8")
@@ -886,6 +905,7 @@ class UltraMediaSkillsTest(unittest.TestCase):
         with self.assertRaises(worker.SafetensorsIntegrityError):
             worker.verify_safetensors_integrity(victim)
 
+        dl_calls.clear()
         _, rep2 = worker.verify_or_download_ltx25_weights(
             cache_dir,
             model_revision=rev_a,
@@ -894,10 +914,11 @@ class UltraMediaSkillsTest(unittest.TestCase):
         )
         self.assertEqual(rep2["downloaded_count"], 1)
         self.assertEqual(rep2["reused_count"], 4)
+        self.assertEqual(len(rep2["quarantined_files"]), 1)
 
-        # 3) Pinned commit change (rev_a -> rev_b) invalidates stale revision and refreshes all 5 files
+        # 3) Pinned commit change (rev_a -> rev_b) downloads all 5 files into rev_b without overwriting rev_a
         dl_calls.clear()
-        _, rep3 = worker.verify_or_download_ltx25_weights(
+        paths_b, rep3 = worker.verify_or_download_ltx25_weights(
             cache_dir,
             model_revision=rev_b,
             downloader=fake_downloader,
@@ -905,6 +926,20 @@ class UltraMediaSkillsTest(unittest.TestCase):
         )
         self.assertEqual(rep3["downloaded_count"], 5)
         self.assertEqual(len(dl_calls), 5)
+        self.assertNotEqual(paths_b["transformer"], paths_a["transformer"])
+        self.assertIn(b"rev_bbbbbb", paths_b["transformer"].read_bytes())
+        self.assertIn(b"rev_aaaaaa", paths_a["transformer"].read_bytes())
+
+        # Switching back to rev_a confirms rev_a cache remained intact and reusable with 0 downloads
+        dl_calls.clear()
+        _, rep_a_again = worker.verify_or_download_ltx25_weights(
+            cache_dir,
+            model_revision=rev_a,
+            downloader=fake_downloader,
+            revision_resolver=lambda _r, rev, _t: rev,
+        )
+        self.assertEqual(rep_a_again["downloaded_count"], 0)
+        self.assertEqual(rep_a_again["reused_count"], 5)
 
     def test_10_linux_single_account_cloud_preflight_and_distinct_flow_credits(self) -> None:
         cloud_sw_home = self.root / "cloud_sw_home"

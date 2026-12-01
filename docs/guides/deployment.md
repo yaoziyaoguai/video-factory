@@ -71,6 +71,8 @@ python3 -m venv .local/edge-tts
 
 线上启用 Colab `LTX-2.5` 视频通道（`720p`、`5` 秒、单张首帧图、`16:9` 或 `9:16`）前，仅需完成生产环境自身的账号授权：先确认境外出口可达 `colab.research.google.com`、`*.googleapis.com` 与 `huggingface.co`，执行 `docker exec video_factory_prod python3 scripts/ultra_config.py google-auth-url` 并在浏览器完成授权后，运行 `docker exec -it video_factory_prod python3 scripts/ultra_config.py google-auth-code` 按隐藏输入提示粘贴授权码，将刷新令牌以 `0600` 权限写入持久数据卷 `/data/factory/.local/share/python_keyring/keyring_pass.cfg`（后续滚动发布自动沿用）；随后登录网页「模型配置 → 连接配置」添加 `Google Colab (LTX-2.5)` 连接并勾选启用 `Lightricks/LTX-2.5-distilled`，API Key 可直接填入加密存储的 Hugging Face Read Token（`hf_...`）或复用持久卷凭据的 `host` 占位值。模型权重（约 64 GiB）仅在 Colab 云端 GPU 侧下载，不落盘应用服务器；未完成账号授权时，厂商 API 与免费配音照常运行，选中 Colab 会在申请 GPU 前以 `¥0.00` 明确返回未授权提示。Colab 任务按 `CU` 与厂商人民币账单分开展示，真实 GPU 运行保留 `CU` 用量证据，不写入虚假人民币零元账单。
 
+新网页提案使用速度优先的 A100 高内存策略；只有明确拒绝分配才尝试 L4。`COLAB_LTX_GPU` 显式固定卡型，`COLAB_LTX_GPU_FALLBACKS` 可明确列出备选。策略与模型权重 SHA 随不可变绑定保存，旧已批准任务不改写。已取得同账号 Drive 授权才设置 `COLAB_LTX_MOUNT_DRIVE=1`（默认 `0`）；可用 `COLAB_LTX_DRIVE_CACHE_ROOT` 指定 `/content/drive/MyDrive/` 下专用缓存根。普通预检不挂盘，不替用户同意。网页从现有应用服务器执行，无需开启 Mac 或旧 GCP 调度机。见 [离线回归、真实网页路径与测速验收](../../.agents/skills/colab-ltx-video/references/colab-mcp-and-cu-plan.md)。
+
 ## 阿里云出口：按真实目标分流
 
 现有 ECS 的 OpenVPN 隧道在宿主机，容器使用宿主路由。生产环境的 `FRAME_HTTP_PROXY`、`FRAME_HTTPS_PROXY` 默认留空，不把所有请求交给同一个 HTTP 代理。

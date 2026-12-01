@@ -77,18 +77,20 @@ export class ProductionWorker {
     for (const [runId, active] of this.active) {
       if (runRow(this.db, runId).state === "cancel_requested") active.stop.abort();
     }
-    // 终态账务子查询按宿主能力展开：供应商任务接口不是账单接口时，纯账务未核不再触发供应商 GET。
-    const billingPending = this.reconcileTerminalBilling
-      ? `EXISTS(SELECT 1 FROM production_attempts a WHERE a.run_id=r.id AND a.phase<>'prepared' AND (a.billing_final=0 OR a.billing_conflict=1)
-          AND NOT (a.state='unknown' AND a.phase='observed' AND a.provider_task_id IS NULL AND ${this.port.queryRequiresProviderTaskId ? "1" : "0"}))`
-      : `EXISTS(SELECT 1 FROM production_attempts a WHERE a.run_id=r.id AND a.phase<>'prepared' AND (a.billing_final=0 OR a.billing_conflict=1) AND a.state NOT IN ('succeeded','failed','cancelled')
-          AND NOT (a.state='unknown' AND a.phase='observed' AND a.provider_task_id IS NULL AND ${this.port.queryRequiresProviderTaskId ? "1" : "0"}))`;
+    // 有按冻结绑定分发的端口时，SQL 只做候选筛选。nextOperation 再判断是否真有查询渠道，不用网关全局值排除旧 Colab 尝试。
+    const requiresIdForAll = this.port.queryRequiresProviderTaskId && !this.port.queryRequiresProviderTaskIdFor;
+    const idGate = requiresIdForAll ? "AND NOT (a.state='unknown' AND a.provider_task_id IS NULL)" : "";
+    const billingPending = `EXISTS(SELECT 1 FROM production_attempts a WHERE a.run_id=r.id AND a.phase<>'prepared'
+      AND (a.billing_final=0 OR a.billing_conflict=1)
+      ${this.reconcileTerminalBilling ? "" : "AND a.state NOT IN ('succeeded','failed','cancelled')"} ${idGate}
+      AND NOT (a.state='unknown' AND a.provider_task_id IS NULL AND COALESCE((SELECT json_extract(l.observation_json,'$.recoveryExhausted')
+        FROM ledger_observations l WHERE l.attempt_id=a.id AND l.applied=1 ORDER BY l.id DESC LIMIT 1),0)=1))`;
     const candidates = this.db.prepare(`SELECT * FROM production_runs r WHERE
       (r.state NOT IN ('succeeded','failed','cancelled') OR ${billingPending}
         OR EXISTS(SELECT 1 FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id WHERE a.run_id=r.id AND l.applied=0))
       AND (lease_until IS NULL OR lease_until<=?) ORDER BY COALESCE(lease_until,created_at), created_seq LIMIT 32`).all(this.clock()) as RunRow[];
     if (this.started) this.schedule(candidates.length || this.active.size ? (this.options.pollMs ?? 1000) : 30_000);
-    if (!candidates.length) return;
+    if (!candidates.length) { await this.reconcileRunResources(); return; }
     // 本地并发1同时覆盖：本进程在途的渲染、以及跨重启尚未确认退出的本地尝试（收据缺失即占用）。
     // 占用只计“其他 run”：run 自身的未决尝试必须继续被轮询查询，否则永远轮不到发现其退出证据。
     const localHeldRuns = new Set(heldLocalAttemptRuns(this.db).filter(row => !this.active.has(row.runId)).map(row => row.runId));
@@ -113,6 +115,18 @@ export class ProductionWorker {
       started.push(promise);
     }
     await Promise.all(started);
+    await this.reconcileRunResources();
+  }
+  private async reconcileRunResources(): Promise<void> {
+    if (this.stopped || !this.port.reconcileRunResources) return;
+    for (const id of await this.port.reconcileRunResources()) {
+      const run = runRow(this.db, id);
+      this.db.transaction(() => {
+        this.db.prepare("UPDATE production_runs SET revision=revision+1 WHERE id=?").run(id);
+        insertEvent(this.db, this.clock(), { ownerId: run.owner_id, conversationId: run.conversation_id, kind: "run.changed", entityId: id, entityVersion: run.revision + 1 });
+      })();
+      this.hub.notifyCommitted(run.conversation_id);
+    }
   }
   private claim(runId: string): Lease | null {
     return this.db.transaction(() => {
@@ -134,7 +148,6 @@ export class ProductionWorker {
     // 无 taskId 只说明没有远端查询渠道，不等于没有本地结果（M0/R1）：在途 unknown 一律交端口
     // 恢复查询——端口先读本地完成收据与落盘文件，无果时返回幂等的稳定 unknown，不会外呼。
     // 纯账务未核的终态尝试才按渠道判断是否续查，避免无意义的周期查询。
-    const renderIds = renderOperationIds(operations);
     const specByOpId = new Map(operations.map(op => [op.id, JSON.parse(op.spec_json) as OperationSpec]));
     // 操作值得继续处理：还没开始、有在途尝试（unknown 交端口核对）、或按次数与账务仍有重试空间。
     const actionable = (op: OperationRow): boolean => {
@@ -149,7 +162,7 @@ export class ProductionWorker {
         input.kind !== "operation_output" || operations.find(p => p.id === input.producerOperationId)?.output_blob_id));
     if (incomplete) return incomplete;
     // 纯账务未核的终态尝试：宿主不支持终态对账或已无查询渠道时不再作为查询理由。
-    const outstanding = attempts.find(a => this.billingQueryAlive(a, renderIds, specByOpId.get(a.operation_id)));
+    const outstanding = attempts.find(a => this.billingQueryAlive(a, specByOpId.get(a.operation_id)));
     return outstanding ? operations.find(op => op.id === outstanding.operation_id) : undefined;
   }
   private requiresProviderTaskId(spec?: OperationSpec): boolean {
@@ -157,14 +170,23 @@ export class ProductionWorker {
     if (spec && this.port.queryRequiresProviderTaskIdFor) return this.port.queryRequiresProviderTaskIdFor(spec.model);
     return this.port.queryRequiresProviderTaskId ?? false;
   }
+  private canRecoverByAttemptId(spec: OperationSpec): boolean {
+    if (spec.kind === "render") return false;
+    if (this.port.queryRequiresProviderTaskIdFor) return !this.port.queryRequiresProviderTaskIdFor(spec.model);
+    return this.port.queryRequiresProviderTaskId === false;
+  }
+  private recoveryExhausted(attemptId: string): boolean {
+    return this.db.prepare(`SELECT json_extract(observation_json,'$.recoveryExhausted') FROM ledger_observations
+      WHERE attempt_id=? AND applied=1 ORDER BY id DESC LIMIT 1`).pluck().get(attemptId) === 1;
+  }
   // 账务未核且仍有真实查询渠道的尝试（镜像 finances 的待核判定）：不支持终态对账的端口对
   // 终态尝试不再查询；无任务身份且查询必须带身份的 unknown 没有渠道。同一判定既决定 worker
   // 是否继续周期查询，也决定对用户说“费用仍在核对”还是“实际费用未取得”。
-  private billingQueryAlive(a: AttemptRow, renderIds: Set<string>, spec?: OperationSpec): boolean {
+  private billingQueryAlive(a: AttemptRow, spec?: OperationSpec): boolean {
     return a.phase !== "prepared" && (a.billing_final === 0 || a.billing_conflict !== 0)
       && (this.reconcileTerminalBilling || !terminal(a.state))
       && !(a.state === "unknown" && a.provider_task_id === null
-        && !renderIds.has(a.operation_id) && this.requiresProviderTaskId(spec));
+        && spec?.kind !== "render" && (this.requiresProviderTaskId(spec) || this.recoveryExhausted(a.id)));
   }
   private async execute(lease: Lease, signal: AbortSignal): Promise<void> {
     const renewal = setInterval(() => {
@@ -188,8 +210,8 @@ export class ProductionWorker {
       const spec = JSON.parse(operation.spec_json) as OperationSpec;
       let attempt = attemptsFor(this.db, run.id).filter(a => a.operation_id === operation.id).at(-1);
       if (operation.state === "pending" && attempt?.state === "failed" && attempt.billing_final && !attempt.billing_conflict && attempt.ordinal < spec.maxCreateAttempts) attempt = undefined;
-      if (terminal(operation.state)) attempt = attemptsFor(this.db, run.id).find(a => a.operation_id === operation.id && a.phase !== "prepared" && (!a.billing_final || a.billing_conflict)
-        && (this.reconcileTerminalBilling || !terminal(a.state)));
+      if (terminal(operation.state)) attempt = attemptsFor(this.db, run.id).find(a => a.operation_id === operation.id
+        && this.billingQueryAlive(a, spec));
       if (!attempt) {
         if (terminal(run.state) || run.state === "cancel_requested") return;
         attempt = this.prepare(lease, spec);
@@ -224,8 +246,10 @@ export class ProductionWorker {
         this.observe(lease, observation);
       } else {
         const query = this.recoveryQuery(run.id, spec, attempt);
-        const observation = await this.call(attempt.id, () => this.port.query(query));
-        this.observe(lease, observation);
+        const releaseStoppedRun = (run.state === "cancelled" || run.state === "failed")
+          && !terminal(attempt.state) && this.canRecoverByAttemptId(spec);
+        const observation = await this.call(attempt.id, () => releaseStoppedRun ? this.port.cancel(query) : this.port.query(query));
+        this.observe(lease, observation, releaseStoppedRun);
       }
       // submit 已退出后再核对全部已提交尝试；active 是整段 execute，不能拿它阻断自己的收敛。
       if (this.owns(lease) && runRow(this.db, lease.runId).state === "cancel_requested") await this.cancelSubmitted(lease);
@@ -247,7 +271,7 @@ export class ProductionWorker {
       this.observe(lease, observed);
       if (!this.owns(lease)) return;
       const current = attemptsFor(this.db, lease.runId).find(row => row.id === attempt.id)!;
-      if (!terminal(current.state) && !cancelUnsupported
+      if (!terminal(current.state) && (!cancelUnsupported || this.canRecoverByAttemptId(op))
         && (op.kind === "render" || current.provider_task_id !== null || !this.requiresProviderTaskId(op))) {
         this.observe(lease, await this.call(attempt.id, () => this.port.cancel(this.recoveryQuery(lease.runId, op, current))), true);
         if (!this.owns(lease)) return;
@@ -579,9 +603,12 @@ export class ProductionWorker {
       // 无任务身份的 unknown（本端口体系查询不到更多证据，如 OpenAI 单次会话）不再永久阻塞。
       const specOf = new Map(ops.map(o => [o.id, JSON.parse(o.spec_json) as OperationSpec]));
       const renderOps = new Set(ops.filter(o => specOf.get(o.id)!.kind === "render").map(o => o.id));
-      const resolvable = (a: AttemptRow): boolean =>
-        renderOps.has(a.operation_id) || a.provider_task_id !== null
-        || (!this.requiresProviderTaskId(specOf.get(a.operation_id)) && a.phase === "submit_started");
+      const resolvable = (a: AttemptRow): boolean => {
+        if (renderOps.has(a.operation_id) || a.provider_task_id !== null) return true;
+        const spec = specOf.get(a.operation_id)!;
+        return !this.requiresProviderTaskId(spec) && (a.phase === "submit_started"
+          || (this.canRecoverByAttemptId(spec) && !this.recoveryExhausted(a.id)));
+      };
       const inFlight = attempts.some(a => !terminal(a.state) && a.phase !== "prepared" && resolvable(a));
       const unresolvedUnknown = attempts.some(a => a.state === "unknown" && a.phase !== "prepared" && !resolvable(a));
       if (run.state === "cancel_requested") {
@@ -619,7 +646,7 @@ export class ProductionWorker {
       // 本地免费运行没有付费快照与账务，不谈费用。
       const specByOpId = new Map(ops.map(op => [op.id, JSON.parse(op.spec_json) as OperationSpec]));
       const feeNote = run.proposal_id === null || finances(this.db, run).state !== "pending_reconciliation" ? ""
-        : attempts.some(a => this.billingQueryAlive(a, renderOperationIds(ops), specByOpId.get(a.operation_id))) ? "费用仍在核对。" : "实际费用未取得。";
+        : attempts.some(a => this.billingQueryAlive(a, specByOpId.get(a.operation_id))) ? "费用仍在核对。" : "实际费用未取得。";
       insertMessage(this.db, this.clock(), {
         id: newAgentId("msg"), ownerId: run.owner_id, conversationId: run.conversation_id, requestId: null,
         role: "system_notice", kind: "notice", state: "completed", text: `“${run.title}”${state === "succeeded" ? "已完成" : state === "cancelled" ? "已停止" : "未完成"}。${feeNote}反馈保留，不会自动改稿或重做。`,
@@ -627,11 +654,6 @@ export class ProductionWorker {
       });
     }
   }
-}
-
-// render 冻结输入引用的实际 blob（署名用）：ordered 按输入原顺序；narrated 按冻结画面顺序、旁白最后（§10）。
-function renderOperationIds(operations: OperationRow[]): Set<string> {
-  return new Set(operations.filter(o => (JSON.parse(o.spec_json) as OperationSpec).kind === "render").map(o => o.id));
 }
 
 // §11.7 来源1：本操作的直接来源——artifact_revision 数据输入、operation_output 沿 producer 产物

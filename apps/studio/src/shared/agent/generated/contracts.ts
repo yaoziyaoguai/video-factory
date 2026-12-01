@@ -759,6 +759,11 @@ export type AcceptanceBlocker =
  */
 export type RunState = "queued" | "running" | "unknown" | "cancel_requested" | "succeeded" | "failed" | "cancelled";
 /**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ColabGpuTier".
+ */
+export type ColabGpuTier = "A100" | "H100" | "G4" | "L4" | "T4";
+/**
  * 对应本 run 冻结方案 section 的 id。
  */
 export type Id2 = string;
@@ -1346,7 +1351,9 @@ export interface ContractPayloads {
   BudgetPolicies: BudgetPolicies;
   SaveBudgetPolicy: SaveBudgetPolicy;
   ExecutionStageTimingsMs: ExecutionStageTimingsMs;
-  ProviderUsage: ProviderUsage;
+  ColabExecutionEvidence: ColabExecutionEvidence1;
+  ColabGpuTier: ColabGpuTier;
+  ProviderUsage: ProviderUsage1;
   StatementLine: StatementLine;
   UpdateStudioAccount: UpdateStudioAccount;
   BudgetPeriod: BudgetPeriod;
@@ -2936,6 +2943,89 @@ export interface RunOperation {
   kind: "video" | "image" | "speech" | "render";
   state: "pending" | "running" | "succeeded" | "failed" | "cancelled";
   media: MediaContent | null;
+  usage?: ProviderUsage;
+}
+/**
+ * 有实测记录时附上供应商用量；缺失不是零。
+ */
+export interface ProviderUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  characters?: number;
+  mediaDurationMs?: number;
+  width?: number;
+  height?: number;
+  resolution?: string;
+  providerReceiptId?: string;
+  externalUnit?: "colab_cu" | "flow_video_credits" | "flow_music_credits";
+  estimatedExternalAmount?: number;
+  observedBalanceDelta?: number;
+  accelerator?: string;
+  modelRevision?: string;
+  cacheSource?:
+    "ephemeral_download" | "ephemeral_warm" | "drive_cache" | "drive_download" | "warm_memory" | "sample_replay";
+  stageTimingsMs?: ExecutionStageTimingsMs;
+  colab?: ColabExecutionEvidence;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ExecutionStageTimingsMs".
+ */
+export interface ExecutionStageTimingsMs {
+  queueAllocMs?: number;
+  envSetupMs?: number;
+  weightFetchMs?: number;
+  modelLoadMs?: number;
+  inferenceMs?: number;
+  encodeTransferMs?: number;
+  releaseMs?: number;
+  /**
+   * 挂载（若启用）、上传与远端启动/入队。
+   */
+  runtimeSetupMs?: number;
+  /**
+   * runtimeSetupMs 中已确认的 Drive 挂载时间，不可相加。
+   */
+  driveMountMs?: number;
+  encodeMs?: number;
+  downloadMs?: number;
+}
+/**
+ * Colab 实例证据。estimatedExternalAmount 是按已测阶段计算的估算，不是账单；observedBalanceDelta 是非归因的账户余额前后差，批次仅在结束时记录。accelerator 是远端实际型号，assignedGpu 仅是 CLI 回执的卡档。
+ */
+export interface ColabExecutionEvidence {
+  requestedGpu?: ColabGpuTier;
+  assignedGpu?: ColabGpuTier;
+  /**
+   * @minItems 1
+   * @maxItems 5
+   */
+  refusals?: [
+    {
+      gpu: ColabGpuTier;
+      reason: "accelerator_rejected" | "allocation_precondition_failed";
+    },
+    ...{
+      gpu: ColabGpuTier;
+      reason: "accelerator_rejected" | "allocation_precondition_failed";
+    }[]
+  ];
+  /**
+   * 来源未知的老任务省略；只有识别为非模拟的固定版本远端 worker 输出才用于网页实测验收。
+   */
+  measurementSource?: "remote_worker" | "offline_fixture";
+  driveMounted?: true;
+  /**
+   * 从成功挂载的 Drive 版本目录取得的完整权重校验回执，只报告版本和本次初始化计数。老任务未取得回执时省略。
+   */
+  driveWeightCache?: {
+    resolvedRevision: string;
+    reusedFiles: number;
+    downloadedFiles: number;
+  };
+  warmReuse?: boolean;
+  batchSize?: number;
+  runtimeReleased?: boolean;
 }
 /**
  * 三类金额互斥记账；未知从 reserved 转移，不能重复求和。实际超过预算仍完整记录。
@@ -3029,6 +3119,14 @@ export interface Run {
    * @maxItems 24
    */
   operations: RunOperation[];
+  /**
+   * 从受理到 Frame 可播放（媒体校验并发布）；不包含客户端网络和解码等待。无发布证据的阶段省略。
+   */
+  colabTiming?: {
+    firstPlayableMs: number;
+    allShotsPlayableMs?: number;
+    finalOutputPlayableMs?: number;
+  };
   /**
    * 按 finalOutput render 视觉顺序排列的片段事实；render 未带 segmentIds 或无方案来源时为空数组。单项原生视频照常呈现整片。
    *
@@ -3606,13 +3704,17 @@ export interface ExecutionObservation {
    */
   message: string | null;
   billing: BillingFact | null;
-  usage?: ProviderUsage;
+  usage?: ProviderUsage1;
+  /**
+   * 在缺少远端身份时，取消端口已经核对持久归属且暂时无可操作证据。缺省不等于已核对。
+   */
+  recoveryExhausted?: true;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "ProviderUsage".
  */
-export interface ProviderUsage {
+export interface ProviderUsage1 {
   inputTokens?: number;
   outputTokens?: number;
   characters?: number;
@@ -3626,21 +3728,10 @@ export interface ProviderUsage {
   observedBalanceDelta?: number;
   accelerator?: string;
   modelRevision?: string;
-  cacheSource?: "ephemeral_download" | "ephemeral_warm" | "drive_cache" | "warm_memory" | "sample_replay";
+  cacheSource?:
+    "ephemeral_download" | "ephemeral_warm" | "drive_cache" | "drive_download" | "warm_memory" | "sample_replay";
   stageTimingsMs?: ExecutionStageTimingsMs;
-}
-/**
- * This interface was referenced by `ContractPayloads`'s JSON-Schema
- * via the `definition` "ExecutionStageTimingsMs".
- */
-export interface ExecutionStageTimingsMs {
-  queueAllocMs?: number;
-  envSetupMs?: number;
-  weightFetchMs?: number;
-  modelLoadMs?: number;
-  inferenceMs?: number;
-  encodeTransferMs?: number;
-  releaseMs?: number;
+  colab?: ColabExecutionEvidence;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -4564,6 +4655,44 @@ export interface SaveBudgetPolicy {
   conversationLimitMinor: number | null;
   dayLimitMinor: number | null;
   monthLimitMinor: number | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ColabExecutionEvidence".
+ */
+export interface ColabExecutionEvidence1 {
+  requestedGpu?: ColabGpuTier;
+  assignedGpu?: ColabGpuTier;
+  /**
+   * @minItems 1
+   * @maxItems 5
+   */
+  refusals?: [
+    {
+      gpu: ColabGpuTier;
+      reason: "accelerator_rejected" | "allocation_precondition_failed";
+    },
+    ...{
+      gpu: ColabGpuTier;
+      reason: "accelerator_rejected" | "allocation_precondition_failed";
+    }[]
+  ];
+  /**
+   * 来源未知的老任务省略；只有识别为非模拟的固定版本远端 worker 输出才用于网页实测验收。
+   */
+  measurementSource?: "remote_worker" | "offline_fixture";
+  driveMounted?: true;
+  /**
+   * 从成功挂载的 Drive 版本目录取得的完整权重校验回执，只报告版本和本次初始化计数。老任务未取得回执时省略。
+   */
+  driveWeightCache?: {
+    resolvedRevision: string;
+    reusedFiles: number;
+    downloadedFiles: number;
+  };
+  warmReuse?: boolean;
+  batchSize?: number;
+  runtimeReleased?: boolean;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

@@ -95,7 +95,7 @@ const POOL_BOOTSTRAP: Bootstrap = {
       availability: "configured",
       verificationNote: "已配置",
       isDefault: false,
-      costSummary: "¥0.00 + 约 0.08–0.25 Colab CU/镜",
+      costSummary: "¥0.00 API 费用 + Colab CU（无实测范围）",
       externalUnit: "colab_cu",
       capabilitySummary: {
         durationSecondsMin: 5,
@@ -165,7 +165,7 @@ function makePoolProposal(overrides: Partial<Proposal> = {}): Proposal {
         configurationRevisionId: COLAB_VIDEO_BINDING.configurationRevisionId,
         connectionName: "Google Colab",
         modelName: "LTX-2.5 Distilled",
-        costSummary: "¥0.00 + 约 0.08–0.25 Colab CU/镜",
+        costSummary: "¥0.00 API 费用 + Colab CU（无实测范围）",
         externalUnit: "colab_cu",
       },
       {
@@ -576,7 +576,22 @@ describe("Model Pool Settings, Progressive Disclosure ProposalCard & Composer De
     // 收起『调整模型』后，单镜例外与 Colab CU 分开计费提示依然在首屏清晰常显！
     await userEvent.click(screen.getByRole("button", { name: "收起调整" }));
     expect(screen.getByText(/单镜例外：镜头 2 用 Google Colab · LTX-2\.5 Distilled/)).toBeVisible();
-    expect(screen.getByText(/算力分开核算：含 1 镜 Google Colab 计算单元/)).toBeVisible();
+    expect(screen.getByText(/算力分开核算：含 1 镜 Google Colab 计算单元.*按显卡与实际运行时长核算，暂无实测范围/)).toBeVisible();
+    expect(screen.getByText(/每次 ¥0\.00 \+ Colab CU.*按显卡与实际运行时长核算，暂无实测范围/)).toBeInTheDocument();
+    expect(screen.queryByText(/0\.22–1\.43/)).not.toBeInTheDocument();
+  });
+
+  it("纯 Colab 提案的摘要不展示未实测的 CU 区间", () => {
+    const proposal = makePoolProposal();
+    const video = proposal.spec.operations.find(op => op.kind === "video" && op.operationId === "shot-2");
+    if (!video || video.kind !== "video") throw new Error("缺少首帧视频测试规格");
+    render(<ProposalCard proposal={{ ...proposal, spec: { ...proposal.spec,
+      operations: [{ ...video, model: COLAB_VIDEO_BINDING, quotePerAttempt: { currency: "CNY", amountMinor: 0 } }],
+      selectionSources: [{ operationId: video.operationId, source: "card_selected" }],
+    } }} busy={false} artifacts={[]} revisions={{}} works={[]} poolModels={POOL_BOOTSTRAP.models} onOpen={() => {}} />);
+    const summary = screen.getByRole("region", { name: "本次生成模型与费用摘要" });
+    expect(within(summary).getByText("¥0.00 + Colab CU（按显卡与实际运行时长核算，暂无实测范围）")).toBeVisible();
+    expect(within(summary).queryByText(/0\.22–1\.43/)).not.toBeInTheDocument();
   });
 
   it("MODEL_SELECTION_REQUIRED 待选模状态自动展开选择器并禁用确认按钮；换绑在途与网络失败绝不放行旧版本", async () => {

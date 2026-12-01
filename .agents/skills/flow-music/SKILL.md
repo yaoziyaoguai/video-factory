@@ -1,74 +1,84 @@
 ---
 name: flow-music
 description: >-
-  Generate WAV (48kHz) or MP3 soundtrack/songs on Google Flow Music (Lyria 3.5 / Lyria 3 Pro)
-  using StudioWright across two signed-in Google AI Ultra Chrome profiles on a local or
-  SSH-connected Mac, recover timed-out tracks without re-spending credits, and ingest audio
-  into Frame for video mixing.
+  Generate and ingest WAV (48kHz) or MP3 soundtracks from Google Flow Music into Frame. On Frame
+  cloud servers (default P0 path, Mac powered off), use the isolated single-account Linux browser
+  sidecar (`cloud-1`) over a private SSH tunnel with official visible Flow Music web UI (including
+  first-login Google One benefits opt-in), manual quote/receipt confirmation, and controlled HTTP
+  ingestion via `scripts/flow_browser_p0.py` (no private RPCs or dual-account rotation). Retains
+  legacy local-Mac manual tooling as an optional non-default path.
 ---
 
-# Google Flow Music 配乐生成技能（StudioWright 双账号调度 + Frame 入库）
+# Google Flow Music 配乐生成技能（Frame 云端单账号隔离侧车默认入口）
 
-本技能由 Coding Agent 发起，通过 [flow_music.py](./scripts/flow_music.py) 在持有登录态的 Mac 上驱动 **StudioWright (`sw music`)** 生成纯音乐（Instrumental）或人声配乐（Lyria 3.5 / Lyria 3 Pro，每次生成 5 积分），取回 `48kHz WAV` 或 `MP3` 至服务器，并通过 Frame 现成的 `/api/agent/v1/conversations/:id/uploads` 入库（入库后可直接作为 Frame `mixed_concat` 音乐槽素材合成成片）。
+> [!IMPORTANT]
+> **Frame 云端服务默认入口与 P0 边界**
+> - 在 Mac 关机、云端独立运行的前提下，**Frame 云服务默认入口是单账号隔离 Linux 浏览器侧车**（[flow-browser.md](../../../docker/flow-browser.md)、[flow_browser_login.sh](../../../scripts/flow_browser_login.sh)、[flow_browser_p0.py](../../../scripts/flow_browser_p0.py)），固定使用非 root `1002:1002`、`0700` 单账号 `cloud-1` 持久 profile、正常 Chromium sandbox、零公网暴露、零 CDP。
+> - **严禁引导 Frame 网页端或云服务调用旧 StudioWright (`sw music`) 私有 `/__api/*` / `batchexecute` RPC、`navigator.webdriver` 规避路径或双账号（`ultra-1`/`ultra-2`）轮转**。
+> - 当前 P0 阶段 Frame 网页对话**不具备**自动触发 Flow Music 生成的后端执行端口；云端 P0 须由操作员经私有 SSH 隧道进入原生可见网页 `https://www.flowmusic.app/` 完成官方授权登录（首次登录按 [Google 官方帮助](https://support.google.com/flow/answer/17083868?hl=en) 手动勾选启用 **Google One benefits** 才可使用 Ultra 权益）、核实真实会员报价与人工点选生成，再通过受控 HTTP 接口（或网页手动上传附件）将已校验 `48kHz WAV` / `MP3` 送入 Frame 会话参与混音合成。
 
-## 输入（Inputs）
+---
 
-| 参数 | 必填 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `--sound` | 是 | — | 曲风、情绪、配器描述（英文效果最佳，如 `"warm indie acoustic underscore, soft cello, calm pacing"`） |
-| `--lyrics` / `--lyrics-file` | 否 | — | 歌词文本或文件；省略则自动生成纯音乐（Instrumental） |
-| `--format` | 否 | `wav` | `wav`（48kHz 无损，Frame 原生支持直接混音）或 `mp3` |
-| `--length` | 否 | `1:00` | 时长 `1:00`–`3:00`（如 `1:30` 或 `90`） |
-| `--bpm` / `--seed` | 否 | — | 可选速度与随机种子 |
-| `--model` | 否 | `lyria-3.5` | `lyria-3.5` 或 `lyria-3-pro` |
-| `--profile` / `--profiles` | 否 | `auto` / `ultra-1,ultra-2` | 自动在两份 Google AI Ultra 账号间选择未冷却账号执行 |
-| `--mac-host` / `FLOW_MAC_HOST` | 否 | `local` | Mac 的 SSH 地址（登录态留在 Mac） |
-| `--conversation-id` | 否 | — | 传入后自动上传至对应 Frame 会话 |
+## 1. Frame 云服务默认流程（P0 单账号侧车 + 原生可见网页）
 
-## 输出（Outputs）
+完整容器部署、沙箱 seccomp、私有 SSH 登录与主/备 HTTP 回流步骤见 [flow-browser.md](../../../docker/flow-browser.md)。核心操作顺序：
 
-输出 JSON 包含：
-- `task_id`、`external_id`（StudioWright `job_id`）、`external_meta.sw_profile`、`external_meta.song_ids`
-- `external_meta.credits_remaining_before`、`external_meta.plan`
-- `local_file`（本地已校验 `.wav` / `.mp3`）、`file_sha256`、`frame_receipt`（含 `artifactId`、`revisionId`、`blobId`）
+1. **零积分运行态自检**（仅核验隔离与 `0700` profile stat，不等同于自动会员检测）：
+   ```bash
+   docker compose -f docker/flow-browser.compose.yml up -d
+   docker exec frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py preflight
+   ```
+2. **私有 SSH 环回人工登录、首次勾选 Google One benefits 与原生网页核价**（无公网 VNC、无 CDP）：
+   ```bash
+   # 本地电脑建环回隧道：ssh -L 127.0.0.1:5901:127.0.0.1:5901 <user>@<server>
+   # 服务器拉起单持有登录容器，打开原生 https://www.flowmusic.app/
+   bash scripts/flow_browser_login.sh
+   ```
+   - 首次登录 Flow Music 时，按 Google 官方文档 [Flow Music / Google One benefits](https://support.google.com/flow/answer/17083868?hl=en) 手动勾选启用 **Google One benefits**，使 Google AI Ultra 会员权益生效。
+   - 在原生页面人工确认地区支持、会员层级、可用积分余额及最小音频报价（优先导出 `48kHz WAV` 或 `MP3` 供 Frame 直接混音）。
+3. **人工观测门控登记与防重复扣费回执**（`--auth-state`/`--region-state`/`--capability-state` 默认 `unknown` 阻断；积分单位严格记录为 `flow_music_credits`，与视频积分独立记账）：
+   ```bash
+   docker exec frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py begin \
+     --channel flow_music \
+     --prompt "Warm minimal acoustic piano underscore" \
+     --auth-state signed_in --region-state supported --capability-state available \
+     --observed-quote 5 --max-credits 10 --observed-balance 450 --membership-plan "Google AI Ultra" \
+     --mark-submitted --conversation-id "<conv_id>"
+   ```
+   若页面中途断开，必须先用 `record-receipt --task-id <fmus-...> --external-id <页面回执 ID> --status timeout_unknown` 登记回执，禁止重复点击生成。
+4. **受控 HTTP 回流 Frame**（复用既有 Frame 正式 HTTPS `AGENT_UI_ORIGIN` 作为 `FRAME_BASE_URL`/`FRAME_UI_ORIGIN`，先在同一容器内用普通 `/api/health` 确认 `product=frame`，仅按变量名透传已私下导出的凭据环境，严禁把密码写入命令行 argv）：
+   ```bash
+   # 1) 对显式正式 HTTPS 反代做普通只读探活（确认 HTTP 200 且 product=frame）
+   docker exec -e FRAME_BASE_URL frame_flow_browser sh -c 'curl -fsS "${FRAME_BASE_URL}/api/health"'
 
-## 用法（Usage）
+   # 2) 按变量名透传已私下导出的环境回流已校验 WAV/MP3（安全录入与清理步骤见 docker/flow-browser.md 第 4 节）
+   docker exec -e FRAME_BASE_URL -e FRAME_UI_ORIGIN -e FRAME_USERNAME -e FRAME_PASSWORD \
+     frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py ingest \
+     --channel flow_music --task-id "<fmus-...>" \
+     --file /var/lib/frame-flow/downloads/<track>.wav --observed-credits-delta 5
+   ```
 
-### 1. 云端单账号零积分预检与草稿回退（Linux `cloud-1` 默认）
+---
 
-```bash
-# 零积分检查 Chrome、StudioWright、Xvfb、cloud-1 登录态与 Flow Music 页面额外授权状态
-python3 .agents/skills/flow-music/scripts/flow_music.py preflight --init-profile-dir --profiles cloud-1
+## 2. 离线草稿与手动导入兼容（零积分，无浏览器自动化）
 
-# 若自动通路未就绪，先存零积分曲风/歌词草稿，手动导出 WAV/MP3 后校验混音可用性并导回（积分固定为 flow_music_credits）
-python3 .agents/skills/flow-music/scripts/flow_music.py draft --sound "Warm acoustic piano" --format wav --conversation-id conv_xxx
-python3 .agents/skills/flow-music/scripts/flow_music.py ingest-manual --task-id fmus-xxx --file /path/to/track.wav
-```
-
-### 2. 核对 Mac 双账号登录态与 Flow Music 实时积分余额（可选 SSH 模式，零消耗）
-
-```bash
-FLOW_MAC_HOST=your-mac-ssh-alias \
-  python3 .agents/skills/flow-music/scripts/flow_music.py verify
-```
-
-### 2. 生成纯音乐 BGM（WAV）并直接入库 Frame 会话
-
-```bash
-FLOW_MAC_HOST=your-mac-ssh-alias \
-  python3 .agents/skills/flow-music/scripts/flow_music.py run \
-  --sound "Cinematic travel documentary underscore, warm felt piano, light acoustic guitar, uplifting gentle strings" \
-  --bpm 88 \
-  --length 1:15 \
-  --format wav \
-  --conversation-id conv_xxx
-```
-
-### 3. 超时先查曲库恢复（零积分下载已出炉曲目）
+若仅需在本地保存零积分曲风/歌词草稿，并在人工导出 WAV/MP3 后校验混音可用性再导入 Frame，可继续使用 [flow_music.py](./scripts/flow_music.py) 的纯离线子命令：
 
 ```bash
-FLOW_MAC_HOST=your-mac-ssh-alias \
-  python3 .agents/skills/flow-music/scripts/flow_music.py recover --task-id fmus-xxxxxxxxxxxx
+python3 .agents/skills/flow-music/scripts/flow_music.py draft --sound "Warm acoustic piano" --format wav --conversation-id "<conv_id>"
+python3 .agents/skills/flow-music/scripts/flow_music.py ingest-manual --task-id "<fmus-...>" --file /path/to/track.wav
 ```
 
-> 脚本在提交时自动写入可追踪曲名 `vf-<task_id>`（或用户指定的 `--title`）。若网络或等待超时，`recover` 会先检查 Mac 输出目录、`studiowright.db` 与 `sw music list --json`，命中已生成的 `song_id` 后直接调 `sw music download`（0 积分）取回音频。Mac 双账号与远程 SSH 配置细节见 [mac-dual-ultra-setup.md](./references/mac-dual-ultra-setup.md)。
+---
+
+## 3. 可选遗留：本地 Mac 手工脚本（非 Frame 云服务默认路径）
+
+> [!WARNING]
+> **仅限操作员在自有本地 Mac 手动使用，不得作为 Frame 云端服务或网页端执行入口。**
+> 经核查，上游 `umutkocak/studiowright` (`sw music`) 依赖未公开内部接口与 `navigator.webdriver` 规避路径，且仅在 Windows 测试、未获云端生产背书。
+
+保留原有 [flow_music.py](./scripts/flow_music.py) 与历史参考文档 [mac-dual-ultra-setup.md](./references/mac-dual-ultra-setup.md) 仅用于本地 Mac 兼容：
+
+- `--sound`、`--lyrics` / `--lyrics-file`、`--format`（`wav` / `mp3`）、`--length`、`--bpm` / `--seed`、`--model`（`lyria-3.5` / `lyria-3-pro`）、`--conversation-id`
+- 超时严禁直接重交，应先通过 `recover --task-id <fmus-...>` 零积分取回已生成曲目。
+- 输出 JSON 包含 `task_id`、`external_id`、`local_file`、`file_sha256`、`frame_receipt`。

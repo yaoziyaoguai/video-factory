@@ -266,6 +266,13 @@ export class RealMediaGateway implements MediaExecutionPort {
       message: "该尝试绑定的旧媒体通道已退役，结果无法核实；不会重新提交。", billing: null,
     });
   }
+  async reconcileRunResources(): Promise<string[]> {
+    const runs: string[] = [];
+    for (const port of this.options.closeables ?? []) {
+      if (port.reconcileRunResources) runs.push(...await port.reconcileRunResources());
+    }
+    return runs;
+  }
   async close(): Promise<void> {
     await Promise.all([
       this.local.close(),

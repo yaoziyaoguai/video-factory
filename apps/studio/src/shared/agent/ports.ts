@@ -105,6 +105,8 @@ export interface MediaExecutionPort {
   readonly queryRequiresProviderTaskId?: boolean;
   /** 按具体操作绑定判断查询与取消是否必须持有 providerTaskId（如 Colab 本地账本可凭 attemptId 恢复与安全停机）。 */
   queryRequiresProviderTaskIdFor?(binding: import("./generated/contracts.js").ModelBinding): boolean;
+  /** 核对已终结运行仍持有的批次资源；与供应商账单核对无关。 */
+  reconcileRunResources?(): Promise<string[]>;
   /** 异步清理钩子；本地渲染须等待受控进程结束与效果收据落盘后 resolves。 */
   close?(): void | Promise<void>;
 }

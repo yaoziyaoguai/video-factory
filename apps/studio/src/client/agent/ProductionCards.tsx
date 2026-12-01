@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState, type CSSProperties } from "react";
 import type {
   ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, CreativeProjectContent,
   FileContent, InputRef, MediaContent, ModelBinding, OperationSpec, Proposal, ProposalModelLabel,
-  RebindProposal, RenderFitMode, RenderParameters, Run, Work,
+  ProviderUsage, RebindProposal, RenderFitMode, RenderParameters, Run, Work,
 } from "../../shared/agent/generated/contracts.js";
 import { projectFileMime } from "../../shared/agent/project-files.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
@@ -16,6 +16,7 @@ const SubtitleTrackPanel = lazy(() => import("./SubtitleTrackPanel.js").then(mod
 
 export const runEnded = (state: Run["state"]) => ["succeeded", "failed", "cancelled"].includes(state);
 const money = (amount: number) => `¥${(amount / 100).toFixed(2)}`;
+const COLAB_CU_BASIS = "按显卡与实际运行时长核算，暂无实测范围";
 
 const PROPOSAL_STATE_LABEL = {
   ready: "待确认", stale: "需重新准备", expired: "已过期", accepted: "已受理",
@@ -482,7 +483,7 @@ function ProposalScope({
           <strong>{opTitle}</strong><span className="agent-operation-line">{operationSummary(op)}</span>
           <span className="agent-operation-line">
             {isColabOp
-              ? "每次 ¥0.00 + Colab CU（预计约 0.22–1.43 CU，按实际运行时长） · 最多 1 次"
+              ? `每次 ¥0.00 + Colab CU（${COLAB_CU_BASIS}） · 最多 1 次`
               : `每次 ${money(op.quotePerAttempt.amountMinor ?? 0)}（${op.priceKind === "estimate" ? "估价" : "封顶"}） · 最多 ${op.maxCreateAttempts} 次`}
           </span>
           <ol className="agent-operation-inputs" aria-label={`${op.operationId} 的输入`}>{op.inputs.map((ref, index) => <li key={index}>
@@ -520,7 +521,7 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   const zeroLocalRender = proposal.spec.operations.some(op => op.kind === "render" && op.quotePerAttempt.amountMinor === 0);
   return <>
     <p className="agent-proposal-price-headline">{estimated ? "估算" : "报价"} {money(totalMinor)} · 本次授权 {money(proposal.spec.maxSpend.amountMinor)}。{estimated ? "估算不代表实际账单或供应商账单封顶。" : "报价不代表实际账单。"}</p>
-    {colabCount > 0 ? <p className="agent-model-note agent-colab-cu-note">算力分开核算：含 {colabCount} 镜 Google Colab 计算单元（预计约 0.22–1.43 CU/镜，实际用量按运行时长记录，不计入厂商人民币账单）。</p> : null}
+    {colabCount > 0 ? <p className="agent-model-note agent-colab-cu-note">算力分开核算：含 {colabCount} 镜 Google Colab 计算单元（{COLAB_CU_BASIS}；不计入厂商人民币账单）。</p> : null}
     {zeroLocalRender ? <p className="agent-model-note">{speech.length ? `本次新配音 ${money(speechMinor)}；` : ""}本地合成 ¥0.00 仅指该操作无媒体供应商费用，其他制作操作与运行成本需分别核对。</p> : null}
     {simulated ? <p className="agent-model-note">模拟媒体，仅验证流程，不发生真实扣费。</p> : null}
     <details className="agent-scope-details"><summary>费用说明</summary><p>{proposal.priceDisclosure}</p></details>
@@ -727,7 +728,7 @@ export function ProposalCard({
               .reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
             const colabOpsCount = ops.filter(op => op.model.providerId === "colab").length;
             const costText = colabOpsCount === ops.length
-              ? `¥0.00 + Colab CU（${ops.length > 1 ? `${ops.length} 镜，` : ""}预计约 0.22–1.43 CU/镜）`
+              ? `¥0.00 + Colab CU（${ops.length > 1 ? `${ops.length} 镜，` : ""}${COLAB_CU_BASIS}）`
               : colabOpsCount > 0
               ? `${money(cnyMinor)} 估价 + ${colabOpsCount} 镜 Colab CU`
               : primaryOp.model.providerId === "edge-tts"
@@ -938,6 +939,54 @@ export function ProposalCard({
   </div>;
 }
 
+const COLAB_TIMINGS = {
+  queueAllocMs: "调度／分配", runtimeSetupMs: "远端准备", driveMountMs: "其中 Drive 挂载", envSetupMs: "环境准备",
+  weightFetchMs: "权重校验／取回", modelLoadMs: "管线构造", inferenceMs: "生成（含按需权重加载）",
+  encodeMs: "编码", downloadMs: "取回并校验", encodeTransferMs: "编码与传输（旧记录）", releaseMs: "释放",
+} satisfies Record<keyof NonNullable<ProviderUsage["stageTimingsMs"]>, string>;
+const COLAB_CACHES = {
+  drive_cache: "Drive 权重完整命中", drive_download: "Drive 权重下载", warm_memory: "驻留管线复用", ephemeral_warm: "实例本地缓存",
+  ephemeral_download: "冷下载", sample_replay: "离线样片",
+} satisfies Record<NonNullable<ProviderUsage["cacheSource"]>, string>;
+const elapsed = (ms: number) => ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} 秒`;
+
+function ColabRunEvidence({ run }: { run: Run }) {
+  const timing = run.colabTiming;
+  const shots = run.operations.filter(op => op.usage?.externalUnit === "colab_cu");
+  if (!timing && !shots.length) return null;
+  return <details className="agent-run-scope"><summary>Colab 执行证据</summary>
+    {timing ? <p>{`首镜可播放 ${elapsed(timing.firstPlayableMs)}`}
+      {timing.allShotsPlayableMs !== undefined ? ` · 整批镜头 ${elapsed(timing.allShotsPlayableMs)}` : ""}
+      {timing.finalOutputPlayableMs !== undefined && timing.finalOutputPlayableMs !== timing.allShotsPlayableMs
+        ? ` · 成片 ${elapsed(timing.finalOutputPlayableMs)}` : ""}</p> : null}
+    {shots.map(op => {
+      const usage = op.usage!;
+      const evidence = usage.colab;
+      const stages = usage.stageTimingsMs;
+      const allocation = evidence?.requestedGpu ? `请求 ${evidence.requestedGpu}` : null;
+      const gpu = usage.accelerator ?? (evidence?.assignedGpu ? `分配 ${evidence.assignedGpu}` : null);
+      const weightCache = evidence?.driveWeightCache;
+      const cacheLabel = usage.cacheSource === "drive_cache" && !(weightCache?.reusedFiles === 5 && weightCache.downloadedFiles === 0)
+        ? "Drive 权重（未证实完整命中）" : usage.cacheSource && COLAB_CACHES[usage.cacheSource];
+      return <div key={op.operationId}>
+        <p>{[operationLabel(op, run.operations), allocation, gpu, cacheLabel,
+          evidence?.measurementSource === "offline_fixture" && "离线模拟",
+          evidence?.driveMounted && "Drive 已挂载", evidence?.runtimeReleased && "实例已释放"].filter(Boolean).join(" · ")}</p>
+        {weightCache ? <p>权重文件：复用 {weightCache.reusedFiles}，下载 {weightCache.downloadedFiles}</p> : null}
+        {evidence?.refusals?.length ? <p>{evidence.refusals.map(({ gpu, reason }) =>
+          `${gpu}：${reason === "accelerator_rejected" ? "卡型未获分配（400）" : "分配前置条件未通过（412）"}`).join("；")}</p> : null}
+        {stages ? <p>{(Object.keys(COLAB_TIMINGS) as (keyof typeof COLAB_TIMINGS)[]).flatMap(key => {
+          const ms = stages[key];
+          return ms === undefined ? [] : [`${COLAB_TIMINGS[key]} ${elapsed(ms)}`];
+        }).join(" · ")}</p> : null}
+        {usage.estimatedExternalAmount !== undefined ? <p>阶段估算 {usage.estimatedExternalAmount} CU</p> : null}
+        {usage.observedBalanceDelta !== undefined ? <p>账户余额差（{evidence?.batchSize ? "批次" : "实例"}区间，非逐笔）{usage.observedBalanceDelta} CU</p>
+          : evidence?.runtimeReleased && evidence.measurementSource === "remote_worker" ? <p>账户余额差未观测</p> : null}
+      </div>;
+    })}
+  </details>;
+}
+
 export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], artifacts, revisions, works = [], onRetry }: ScopeProps & {
   run: Run; onCancel: (run: Run) => void; onOpen: (id: string, revisionId: string) => void; simulated: boolean; proposals?: Proposal[]; onRetry?: () => void;
 }) {
@@ -956,6 +1005,7 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
     {simulated ? <p className="agent-model-note">模拟执行 · 无真实媒体扣费</p> : null}
     {run.issue ? <p role="status">{run.issue.message}</p> : null}
     {run.audioSummary ? <AudioSummaryView summary={run.audioSummary} title="本次制作的声音" /> : null}
+    <ColabRunEvidence run={run} />
     <p>{run.finance == null ? "本次制作无供应商费用记账。"
       : run.finance.state === "settled" ? `费用已核对 · ${money(run.finance.settledMinor)}`
       : run.finance.state === "pending_reconciliation"

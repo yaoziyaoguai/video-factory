@@ -79,6 +79,7 @@ interface ExecutorResponse {
   message?: string;
   error?: string;
   usage?: ProviderUsage;
+  released?: boolean;
 }
 
 export const COLAB_EXECUTOR_RELATIVE_PATH = ".agents/skills/colab-ltx-video/scripts/colab_ltx.py";
@@ -124,6 +125,7 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
   readonly executorPath: string;
   private readonly observations: PortObservations;
   private readonly pythonBin: string;
+  private resourceSweep: Promise<string[]> | undefined;
 
   constructor(
     private readonly db: AgentDatabase,
@@ -165,6 +167,23 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
     const preset = params.resolution.toLowerCase() === "1080p" ? "1080p" : "720p";
     const batch = this.batchContextFor(input.runId, input.operation.operationId, input.operation.model);
     const hfToken = resolved.apiKey === "host" ? "" : resolved.apiKey;
+    const { execution, mountDrive, modelRevision } = resolved.profile;
+    const executionArgs = execution
+      ? [
+          "--gpu", execution.gpuCandidates[0], "--gpu-fallbacks", execution.gpuCandidates.slice(1).join(","),
+          execution.highMemory ? "--high-mem" : "--no-high-mem",
+          ...(mountDrive ? ["--mount-drive"] : []),
+          ...(execution.driveCacheRoot ? ["--drive-cache-dir", execution.driveCacheRoot] : []),
+        ]
+      : [
+          // 旧版已受理绑定仍用旧卡顺序与原模型/Drive 参数。
+          "--gpu", this.options.gpu ?? (preset === "1080p" ? "L4" : "T4"),
+          "--gpu-fallbacks", this.options.gpuFallbacks ?? "L4,T4,A100",
+          "--no-high-mem",
+          ...((this.options.mountDrive ?? mountDrive) ? ["--mount-drive"] : []),
+          ...(this.options.driveCacheDir ? ["--drive-cache-dir", this.options.driveCacheDir] : []),
+          "--legacy-drive-cache-path",
+        ];
 
     const args = [
       "submit",
@@ -186,15 +205,12 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
       "--duration-sec",
       String(params.durationSeconds),
       "--model-revision",
-      resolved.profile.modelRevision,
+      modelRevision,
+      ...executionArgs,
       ...(params.audioMode === "none" ? ["--mute-audio"] : []),
       ...(batch.totalShots > 1
         ? ["--batch-id", input.runId, "--batch-total-shots", String(batch.totalShots), "--shot-seq", String(batch.shotSeq)]
         : []),
-      ...(this.options.gpu ? ["--gpu", this.options.gpu] : []),
-      ...(this.options.gpuFallbacks ? ["--gpu-fallbacks", this.options.gpuFallbacks] : []),
-      ...(this.options.mountDrive ?? resolved.profile.mountDrive ? ["--mount-drive"] : []),
-      ...(this.options.driveCacheDir ? ["--drive-cache-dir", this.options.driveCacheDir] : []),
       ...(hfToken ? ["--hf-token-stdin"] : []),
       ...(this.options.replaySampleMp4Path ? ["--replay-sample-mp4", this.options.replaySampleMp4Path] : []),
       ...(this.options.mockRemoteMp4Path ? ["--mock-remote-mp4", this.options.mockRemoteMp4Path] : []),
@@ -213,11 +229,11 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
     }
 
     const taskId = typeof resp.providerTaskId === "string" && resp.providerTaskId.trim() ? resp.providerTaskId.trim() : null;
-    if (taskId || resp.usage) {
+    if (taskId || (resp.usage && resp.state !== "running")) {
       this.db.transaction(() =>
         recordAttemptOutput(this.db, this.clock(), input.attemptId, {
           ...(taskId ? { providerTaskId: taskId } : {}),
-          ...(resp.usage ? { usage: resp.usage } : {}),
+          ...(resp.usage && resp.state !== "running" ? { usage: resp.usage } : {}),
         }),
       )();
     }
@@ -269,6 +285,7 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
       observedAt: this.clock(),
       message: "Colab LTX-2.5 作业已启动，正在云端 GPU 生成。",
       billing: null,
+      ...(resp.usage ? { usage: resp.usage } : {}),
     };
   }
 
@@ -345,11 +362,11 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
     const taskId =
       (typeof resp.providerTaskId === "string" && resp.providerTaskId.trim() ? resp.providerTaskId.trim() : null) ??
       effectiveTaskId;
-    if ((taskId && taskId !== receipt?.provider_task_id) || resp.usage) {
+    if ((taskId && taskId !== receipt?.provider_task_id) || (resp.usage && resp.state !== "running")) {
       this.db.transaction(() =>
         recordAttemptOutput(this.db, this.clock(), query.attemptId, {
           ...(taskId ? { providerTaskId: taskId } : {}),
-          ...(resp.usage ? { usage: resp.usage } : {}),
+          ...(resp.usage && resp.state !== "running" ? { usage: resp.usage } : {}),
         }),
       )();
     }
@@ -364,6 +381,7 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
         observedAt: this.clock(),
         message: "Colab LTX-2.5 正在执行生成。",
         billing: null,
+        ...(resp.usage ? { usage: resp.usage } : {}),
       };
     }
     if (resp.state === "failed") {
@@ -468,9 +486,47 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
         : obs;
     }
     const msg = resp.message ?? "尚未确认远端 Colab 会话停止，保留原状态核对。";
-    return resp.stableUnknown
-      ? this.observations.stableUnknown(query.attemptId, msg, taskId)
-      : this.observations.unstableUnknown(query.attemptId, taskId, msg);
+    if (resp.stableUnknown && taskId === null) {
+      return { ...this.observations.stableUnknown(query.attemptId, msg), recoveryExhausted: true };
+    }
+    return this.observations.unstableUnknown(query.attemptId, taskId, msg);
+  }
+
+  async reconcileRunResources(): Promise<string[]> {
+    if (this.resourceSweep) return [];
+    this.resourceSweep = this.releaseFinishedResources();
+    try { return await this.resourceSweep; }
+    finally { this.resourceSweep = undefined; }
+  }
+
+  async close(): Promise<void> {
+    await this.resourceSweep;
+  }
+
+  private async releaseFinishedResources(): Promise<string[]> {
+    // 两镜间取消或后续输入失败时，最后一个 Colab 尝试可能已经终结，必须从同一批次收据回收。
+    const pending = this.db.prepare(`SELECT r.id AS runId, a.id AS attemptId,
+      json_extract(a.usage_json,'$.colab.batchSize') AS batchSize
+      FROM production_runs r JOIN production_attempts a ON a.run_id=r.id
+      WHERE r.state IN ('succeeded','failed','cancelled') AND r.lease_owner IS NULL
+        AND json_extract(a.usage_json,'$.colab.runtimeReleased')=0
+        AND json_extract(a.usage_json,'$.providerReceiptId') IS NOT NULL
+        AND a.rowid=(SELECT max(b.rowid) FROM production_attempts b WHERE b.run_id=r.id
+          AND json_extract(b.usage_json,'$.providerReceiptId')=json_extract(a.usage_json,'$.providerReceiptId'))
+      ORDER BY r.updated_at LIMIT 8`).all() as { runId: string; attemptId: string; batchSize: number | null }[];
+    const runs = new Set<string>();
+    for (const { runId, attemptId, batchSize } of pending) {
+      const args = batchSize === null
+        ? ["release-attempt", ...this.commonArgs(), "--attempt-id", attemptId]
+        : ["release-batch", ...this.commonArgs(), "--batch-id", runId, "--attempt-id", attemptId];
+      let response: ExecutorResponse;
+      try { response = await this.invokeExecutor(args); }
+      catch { continue; } // 下次 worker 轮询继续核对，没有确认时保留原事实。
+      if (!response.released || !response.usage) continue;
+      recordAttemptOutput(this.db, this.clock(), attemptId, { usage: response.usage });
+      runs.add(runId);
+    }
+    return [...runs];
   }
 
   private commonArgs(): string[] {
@@ -640,16 +696,25 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
   }
 
   private invokeExecutor(args: string[], stdinSecret?: string): Promise<ExecutorResponse> {
-    const timeoutMs = this.options.commandTimeoutMs ?? 120_000;
+    // Python 已限制各阶段。最坏 submit：预检 75s + 五次分配 475s + 回执复核 120s + 批次启动 765s
+    // + 原子入队 45s 和失败释放/计量 414s。query：归属 120s + status/MP4/meta 390s
+    // + 退出回执/状态复核 75s 和释放/计量 414s。
+    // 外层只兜底不抢杀合法串行流程；云端推理在单独进程，无需等待这段预算。
+    const timeoutMs = this.options.commandTimeoutMs ?? (args[0] === "submit" ? 2_000_000 : args[0] === "query" ? 1_150_000 : 480_000);
     return new Promise((resolve, reject) => {
       const child = spawn(this.pythonBin, [this.executorPath, ...args], {
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
+        detached: true,
       });
       let stdout = "";
       let stderr = "";
       const timer = setTimeout(() => {
-        child.kill("SIGKILL");
+        try {
+          if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") { reject(error); return; }
+        }
         reject(new Error(`Colab 执行器超时（>${timeoutMs}ms）`));
       }, timeoutMs);
 

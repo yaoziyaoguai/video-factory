@@ -14,7 +14,8 @@
     "studio:start": "npm run start --workspace @video-factory/studio",
     "studio:test": "npm test --workspace @video-factory/studio",
     "typecheck": "npm run typecheck --workspace @video-factory/studio",
-    "test": "npm run typecheck && npm run studio:test && npm run build",
+    "test:ultra": "python3 -m unittest scripts.test_ultra_media_skills scripts.test_colab_web_executor scripts.test_ltx25_remote_worker scripts.test_flow_browser_p0",
+    "test": "npm run typecheck && npm run test:ultra && npm run studio:test && npm run build",
     "perf:frame": "node perf/bench/frame-gate.mjs",
     "contracts:generate": "node contracts/agent/v1/verify.mjs --generate",
     "contracts:check": "node contracts/agent/v1/verify.mjs"

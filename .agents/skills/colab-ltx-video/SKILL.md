@@ -17,7 +17,7 @@ description: >-
 | --- | --- | --- | --- |
 | `--first-frame` / `--frame-blob-id` | 二选一 | — | 本地首帧图路径（PNG/JPG/WebP），或 Frame 会话中的首帧 `blobId` |
 | `--prompt` | 是 | — | 英文/中文镜头动作提示词（建议直接以主体动作开头，含运镜与环境声描述） |
-| `--preset` | 否 | `720p` | `720p`（MVP：`1280x704` 生成并裁切为 `1280x720`，默认 `L4`）或 `1080p`（目标：`1920x1088` 生成并裁切为 `1920x1080`，默认 `A100`） |
+| `--preset` | 否 | `720p` | 手工 `run` 支持 `720p`（`1280x704` 生成并裁切为 `1280x720`，默认 T4）或 `1080p`（`1920x1088` 生成并裁切为 `1920x1080`，默认 L4）。网页新任务固定 720p / 5 秒并首选 A100。 |
 | `--aspect` | 否 | `16:9` | `16:9` 或 `9:16` |
 | `--duration-sec` | 否 | `5.0` | 自动对齐 LTX `8k+1` 因果帧网格（`5.0s` @ `24fps` → `121` 帧） |
 | `--mount-drive` | 否 | `false` | 挂载 Google Drive 缓存 ~64 GiB 权重，避免每次新建运行时重复拉取 HuggingFace |
@@ -88,7 +88,7 @@ python3 .agents/skills/colab-ltx-video/scripts/colab_ltx.py cleanup --session vf
 # 查看每月 2,000 CU 在 720p / 1080p 下的单条耗时与月度镜头容量（加 --query-live 同时查实时余额）
 python3 .agents/skills/colab-ltx-video/scripts/colab_ltx.py plan-cu --query-live
 
-# 零 CU 消耗对比 T4 与候选卡（L4/A100）及同批热复用测算
+# 零 CU：查看验收门槛。用 --run-json CASE=FILE 比较保存的网页运行证据（不启动 GPU）。
 python3 .agents/skills/colab-ltx-video/scripts/colab_ltx.py benchmark-compare
 ```
 
