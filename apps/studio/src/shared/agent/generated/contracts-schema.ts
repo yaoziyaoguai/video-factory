@@ -12780,6 +12780,31 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "runtimeReleased": {
           "type": "boolean"
+        },
+        "vaeVariant": {
+          "enum": [
+            "conv",
+            "diff"
+          ],
+          "description": "远端 worker 实际加载的 VAE；未观测时省略。"
+        },
+        "quantization": {
+          "enum": [
+            "fp8-cast",
+            "fp8-scaled-mm",
+            "none"
+          ],
+          "description": "远端 worker 实际使用的权重量化；none 即 BF16。未观测时省略。"
+        },
+        "vramGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "远端实测单卡显存总量（GiB）；未观测时省略，不按卡档推断。"
+        },
+        "hostRamTotalGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "远端实测主机内存总量（GiB），与显存无关；未观测时省略。"
         }
       },
       "required": [],

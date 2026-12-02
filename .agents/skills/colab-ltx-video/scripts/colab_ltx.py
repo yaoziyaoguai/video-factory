@@ -99,6 +99,9 @@ CREATE TABLE IF NOT EXISTS colab_batches (
     model_revision TEXT NOT NULL,
     mount_drive INTEGER NOT NULL DEFAULT 0,
     cache_dir TEXT NOT NULL,
+    vae_variant TEXT NOT NULL DEFAULT 'conv',
+    quantization TEXT NOT NULL DEFAULT 'fp8-cast',
+    offload TEXT NOT NULL DEFAULT 'auto',
     status TEXT NOT NULL,
     total_shots INTEGER NOT NULL DEFAULT 1,
     completed_shots INTEGER NOT NULL DEFAULT 0,
@@ -108,6 +111,15 @@ CREATE TABLE IF NOT EXISTS colab_batches (
     updated_at TEXT NOT NULL
 );
 """
+
+# 历史 CLI / 旧账本缺省质量字段时的冻结语义，确保旧任务按原语义重放且禁止被静默改写。
+HISTORICAL_REQUEST_QUALITY_DEFAULTS: dict[str, str] = {
+    "vae_variant": "conv",
+    "quantization": "fp8-cast",
+    "offload": "auto",
+}
+OBSERVED_VAE_VARIANTS: tuple[str, ...] = ("conv", "diff")
+OBSERVED_QUANTIZATIONS: tuple[str, ...] = ("fp8-cast", "fp8-scaled-mm", "none")
 
 
 class ColabCommandError(RuntimeError):
@@ -150,12 +162,49 @@ class ColabDriveMountError(RuntimeError):
 
 def ensure_batch_schema(db_path: pathlib.Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    try:
-        conn.executescript(BATCH_TABLE_SQL)
-        conn.commit()
-    finally:
-        conn.close()
+    with closing(sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)) as conn:
+        # 快速只读路径：表与质量列均已就绪时直接返回，避免正常读/查询每次抢写锁。
+        existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(colab_batches)").fetchall()}
+        if existing_cols and all(col in existing_cols for col in HISTORICAL_REQUEST_QUALITY_DEFAULTS):
+            return
+        # 仅在建表或缺失迁移列时以 BEGIN IMMEDIATE 串行化「复检列 + DDL 变更」，由标准 sqlite3 上下文负责提交/回滚。
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(BATCH_TABLE_SQL)
+            existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(colab_batches)").fetchall()}
+            for col, default in HISTORICAL_REQUEST_QUALITY_DEFAULTS.items():
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE colab_batches ADD COLUMN {col} TEXT NOT NULL DEFAULT '{default}'")
+
+
+def batch_policy_matches(
+    row: sqlite3.Row,
+    *,
+    model_revision: str,
+    mount_drive: bool,
+    cache_dir: str,
+    total_shots: int,
+    vae_variant: str,
+    quantization: str,
+    offload: str,
+) -> bool:
+    return (
+        row["model_revision"],
+        bool(row["mount_drive"]),
+        row["cache_dir"],
+        row["total_shots"],
+        row["vae_variant"],
+        row["quantization"],
+        row["offload"],
+    ) == (
+        model_revision,
+        mount_drive,
+        cache_dir,
+        total_shots,
+        vae_variant,
+        quantization,
+        offload,
+    )
 
 
 def parse_observed_cu_balance(usage_text: str | None) -> float | None:
@@ -625,6 +674,12 @@ def drive_weight_cache_evidence(remote: dict[str, Any], policy: dict[str, Any] |
     return {"resolvedRevision": revision, "reusedFiles": reused, "downloadedFiles": downloaded}
 
 
+def _positive_finite_gib(value: Any) -> float | None:
+    if type(value) in (int, float) and math.isfinite(value) and value > 0:
+        return round(float(value), 2)
+    return None
+
+
 def build_usage_summary(
     task: dict[str, Any], *, facts: dict[str, Any] | None = None, remote_meta: dict[str, Any] | None = None,
     release_ms: int | None = None, observed_delta: float | None = None,
@@ -666,6 +721,20 @@ def build_usage_summary(
     elif (type(gpu_name) is str and gpu_name and remote.get("upstream_code_commit") == BENCHMARK_UPSTREAM_COMMIT
           and re.fullmatch(r"\d+\.\d+", str(remote.get("sm_capability")))):
         evidence["measurementSource"] = "remote_worker"
+        if remote.get("failed") is not True:
+            observed_vae = remote.get("vae_variant")
+            if type(observed_vae) is str and observed_vae in OBSERVED_VAE_VARIANTS:
+                evidence["vaeVariant"] = observed_vae
+            observed_quant = remote.get("quantization")
+            if type(observed_quant) is str and observed_quant in OBSERVED_QUANTIZATIONS:
+                evidence["quantization"] = observed_quant
+            # 远端 worker 的 vram_gb 实为 props.total_memory / 1024**3（二进制 GiB），直接映射不做二次换算。
+            observed_vram_gib = _positive_finite_gib(remote.get("vram_gb"))
+            if observed_vram_gib is not None:
+                evidence["vramGiB"] = observed_vram_gib
+            observed_host_ram_gib = _positive_finite_gib(remote.get("host_ram_total_gib"))
+            if observed_host_ram_gib is not None:
+                evidence["hostRamTotalGiB"] = observed_host_ram_gib
     if meta.get("batch_id"):
         evidence["batchSize"] = meta["batch_total_shots"]
     endpoint = meta.get("confirmed_endpoint")
@@ -899,8 +968,17 @@ def ensure_batch_daemon_and_enqueue(
     if row and (row["status"] != "active" or not row["confirmed_endpoint"]):
         raise ColabOwnershipError("Existing Colab batch is not confirmed active; will not allocate another GPU for it.")
     if row:
-        if (row["model_revision"], bool(row["mount_drive"]), row["cache_dir"], row["total_shots"]) != (model_revision, mount_drive, cache_dir, total_shots):
-            raise ColabOwnershipError("Cannot change the model or cache policy of a Colab batch.")
+        if not batch_policy_matches(
+            row,
+            model_revision=model_revision,
+            mount_drive=mount_drive,
+            cache_dir=cache_dir,
+            total_shots=total_shots,
+            vae_variant=vae_variant,
+            quantization=quantization,
+            offload=offload,
+        ):
+            raise ColabOwnershipError("Cannot change the model, quality, or cache policy of a Colab batch.")
         s_name = str(row["session_name"])
         s_ep = str(row["confirmed_endpoint"])
         s_gpu = str(row["gpu"])
@@ -937,9 +1015,9 @@ def ensure_batch_daemon_and_enqueue(
             """
             INSERT INTO colab_batches(
                 batch_id, session_name, confirmed_endpoint, gpu, daemon_dir,
-                model_revision, mount_drive, cache_dir, status, total_shots,
-                completed_shots, usage_before_cu, alloc_ms, created_at, updated_at
-            ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, 'allocating', ?, 0, ?, 0, ?, ?)
+                model_revision, mount_drive, cache_dir, vae_variant, quantization, offload,
+                status, total_shots, completed_shots, usage_before_cu, alloc_ms, created_at, updated_at
+            ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'allocating', ?, 0, ?, 0, ?, ?)
             """,
             (
                 batch_id,
@@ -948,6 +1026,9 @@ def ensure_batch_daemon_and_enqueue(
                 model_revision,
                 1 if mount_drive else 0,
                 cache_dir,
+                vae_variant,
+                quantization,
+                offload,
                 max(1, total_shots),
                 usage_before_cu,
                 now,
@@ -1260,6 +1341,9 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
         "fps": args.fps,
         "seed": args.seed,
         "mute_audio": bool(args.mute_audio),
+        "vae_variant": args.vae_variant,
+        "quantization": args.quantization,
+        "offload": args.offload,
         "execution": {"gpu_candidates": gpu_candidates, "high_mem": args.high_mem,
                       "mount_drive": args.mount_drive, "cache_dir": cache_dir},
     }
@@ -1292,7 +1376,10 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
     if not created:
         if task["task_id"] != attempt_id or task["idempotency_key"] != request_identity:
             raise ColabOwnershipError("Colab attempt ID and request identity disagree with the original attempt.")
-        if any(request_spec.get(key) != value for key, value in task["request"].items()):
+        saved_request = task["request"]
+        if (any(request_spec.get(key) != value for key, value in saved_request.items())
+                or any(request_spec[key] != saved_request.get(key, default)
+                       for key, default in HISTORICAL_REQUEST_QUALITY_DEFAULTS.items())):
             raise ColabOwnershipError("Cannot change a frozen Colab attempt.")
         status = task["status"]
         existing_meta = dict(task.get("external_meta") or {})
@@ -1397,10 +1484,34 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
 
     # Real runtime preflight BEFORE touching Colab quota (0 CU on refusal)
     hf_token = read_hf_token_secure(args)
-    batch_known = False
-    if args.batch_id:
-        with closing(sqlite3.connect(db_path)) as conn, conn:
-            batch_known = conn.execute("SELECT 1 FROM colab_batches WHERE batch_id=?", (args.batch_id,)).fetchone() is not None
+    batch_row = None
+    if args.batch_id and args.batch_total_shots > 1:
+        with closing(sqlite3.connect(db_path, timeout=30.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            batch_row = conn.execute("SELECT * FROM colab_batches WHERE batch_id=?", (args.batch_id,)).fetchone()
+        if batch_row is not None and not batch_policy_matches(
+            batch_row,
+            model_revision=args.model_revision,
+            mount_drive=bool(args.mount_drive),
+            cache_dir=cache_dir,
+            total_shots=args.batch_total_shots,
+            vae_variant=args.vae_variant,
+            quantization=args.quantization,
+            offload=args.offload,
+        ):
+            # 在进入 allocating 之前拦截质量/缓存不一致的后续镜，绝不触碰或误回收同批已有活跃实例。
+            ledger.update(
+                attempt_id,
+                status="precheck_failed",
+                meta_patch={
+                    "error_code": "BATCH_POLICY_MISMATCH",
+                    "pre_submit_refusal": True,
+                    "runtime_cleaned": True,
+                },
+                error="Cannot change the model, quality, or cache policy of a Colab batch.",
+            )
+            raise ColabOwnershipError("Cannot change the model, quality, or cache policy of a Colab batch.")
+    batch_known = batch_row is not None
     precheck = ({"ready": True, "usage_before_cu": None} if batch_known
                 else precheck_colab_ready(driver, hf_token=hf_token, mount_drive=args.mount_drive))
     if precheck["ready"] and not batch_known and driver.local_store_entry(session_name) is not None:
@@ -2487,7 +2598,13 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
             "seed": args.seed,
             "exact_16_9_crop": not args.no_exact_crop,
         }
-        idem_key = args.task_id or make_idempotency_key("colab_ltx", request_spec)
+        # 仅在质量参数偏离历史默认值（conv/fp8-cast/auto）时纳入幂等键，保持旧本地账本命中同时隔离新设置。
+        idem_spec = dict(request_spec)
+        for key, default in HISTORICAL_REQUEST_QUALITY_DEFAULTS.items():
+            val = getattr(args, key)
+            if val != default:
+                idem_spec[key] = val
+        idem_key = args.task_id or make_idempotency_key("colab_ltx", idem_spec)
         task_id = args.task_id or make_task_id("ltx", idem_key)
 
         out_dir = (
@@ -2504,9 +2621,29 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
             task_id=task_id,
             kind="colab_ltx",
             idempotency_key=idem_key,
-            request={**request_spec, "gpu": gpu, "conversation_id": args.conversation_id},
+            request={
+                **request_spec,
+                "vae_variant": args.vae_variant,
+                "quantization": args.quantization,
+                "offload": args.offload,
+                "gpu": gpu,
+                "conversation_id": args.conversation_id,
+            },
             external_meta={"session_name": session_name, "remote_job_dir": remote_job_dir},
         )
+
+        if not created:
+            saved_request = task["request"]
+            mismatched = [
+                f"{key}: saved={saved_request.get(key, default)!r} != requested={getattr(args, key)!r}"
+                for key, default in HISTORICAL_REQUEST_QUALITY_DEFAULTS.items()
+                if getattr(args, key) != saved_request.get(key, default)
+            ]
+            if mismatched:
+                raise ColabOwnershipError(
+                    f"Cannot reuse Colab task {task_id!r} with different quality settings ({', '.join(mismatched)}); "
+                    "use a new --task-id."
+                )
 
         if not created and not args.force_new:
             existing_file = pathlib.Path(task["local_file"]) if task.get("local_file") else final_local_mp4

@@ -14,7 +14,7 @@ import {
   arkVideoCatalogEntry, arkVideoModelEntry, arkVideoUnavailableReason,
   DEFAULT_ARK_VIDEO_PROFILE, mediaBinding, MINIMAX_SPEECH_MODEL_IDS, MINIMAX_VIDEO_MODEL_IDS, WAN_VIDEO_MODEL_IDS, COLAB_VIDEO_MODEL_IDS, minimaxSpeechCatalogEntry, minimaxSpeechModelView,
   isWanMediaBaseUrl, isColabBaseUrl, minimaxRegionOf, minimaxSpeechBinding, minimaxSpeechProfile, minimaxVideoBinding, minimaxVideoProfile, imageBinding, openaiImageProfile, seedreamImageProfile,
-  openaiSpeechBinding, openaiSpeechProfile, OPENAI_IMAGE_MODEL_IDS, OPENAI_SPEECH_MODEL_IDS, wanVideoBinding, wanVideoProfile, colabVideoBinding, colabVideoProfile, colabVideoCatalogEntry, colabVideoModelView,
+  openaiSpeechBinding, openaiSpeechProfile, OPENAI_IMAGE_MODEL_IDS, OPENAI_SPEECH_MODEL_IDS, wanVideoBinding, wanVideoProfile, colabConfigIssue, colabVideoBinding, colabVideoProfile, colabVideoCatalogEntry, colabVideoModelView,
   type MiniMaxSpeechProfile, type MiniMaxVideoProfile, type ImageProfile, type OpenAISpeechProfile, type WanVideoProfile, type ColabVideoProfile, type LocalRenderFacts,
 } from "./media-config.js";
 import {
@@ -82,8 +82,9 @@ function modelUnavailableReason(connection: ProviderConnection, model: Connectio
         ? null : "已登记；此型号的媒体执行参数与报价尚未接入";
     }
     if (connection.protocol === "colab") {
-      return COLAB_VIDEO_MODEL_IDS.has(model.modelId) && colabVideoProfile(model.modelId, baseUrl) !== null
-        ? null : "已登记；此 Colab 视频型号尚未接入执行配置";
+      if (!COLAB_VIDEO_MODEL_IDS.has(model.modelId)) return "已登记；此 Colab 视频型号尚未接入执行配置";
+      return colabConfigIssue() ?? (colabVideoProfile(model.modelId, baseUrl) !== null
+        ? null : "已登记；此 Colab 视频型号尚未接入执行配置");
     }
     // 历史兼容协议连接只读：其视频型号不再接入新执行。
     return "已登记；此型号的媒体执行参数与报价尚未接入";

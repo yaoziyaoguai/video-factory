@@ -842,10 +842,17 @@ export const DEFAULT_COLAB_MODEL_REVISION = "69ecadd4932572caf956135d41cbcdbd697
 const COLAB_GPUS = ["T4", "L4", "G4", "A100", "H100"] as const;
 export type ColabGpu = typeof COLAB_GPUS[number];
 
+export type ColabVaeVariant = "conv" | "diff";
+export type ColabQuantization = "fp8-cast" | "none";
+
 interface ColabExecutionPolicy {
   gpuCandidates: [ColabGpu, ...ColabGpu[]];
+  // 申请高内存主机（host RAM），不是卡上显存。
   highMemory: boolean;
   driveCacheRoot?: string;
+  // 两项同时缺省表示上一代已冻结绑定：远端按 conv VAE + fp8-cast 执行。
+  vaeVariant?: ColabVaeVariant;
+  quantization?: ColabQuantization;
 }
 
 export interface ColabVideoProfile {
@@ -868,17 +875,29 @@ export function isColabBaseUrl(baseUrl: string): boolean {
   } catch { return false; }
 }
 
-export function colabVideoProfile(modelId: string, baseUrl: string, env = process.env): ColabVideoProfile | null {
-  if (!isColabBaseUrl(baseUrl) || !COLAB_VIDEO_MODEL_IDS.has(modelId)) return null;
+function colabGpuCandidates(env: NodeJS.ProcessEnv): [ColabGpu, ...ColabGpu[]] {
   const gpuSetting = env.COLAB_LTX_GPU?.trim();
   const asGpu = (raw: string): ColabGpu => {
     const gpu = COLAB_GPUS.find(value => value === raw.trim().toUpperCase());
     if (!gpu) throw new Error(`不支持的 Colab GPU：${raw}`);
     return gpu;
   };
-  const primary = gpuSetting ? asGpu(gpuSetting) : "A100";
+  const primary = gpuSetting ? asGpu(gpuSetting) : "H100";
   const fallbackSetting = env.COLAB_LTX_GPU_FALLBACKS?.trim();
-  const fallbacks = fallbackSetting ? fallbackSetting.split(",").map(asGpu) : gpuSetting ? [] : ["L4" as const];
+  const fallbacks = fallbackSetting ? fallbackSetting.split(",").map(asGpu) : gpuSetting ? [] : ["A100" as const];
+  return [primary, ...new Set(fallbacks.filter(gpu => gpu !== primary))];
+}
+
+// DiffVAE + BF16 在 SM < 8.0 的 T4 上会被远端 worker 拒绝。只让新配置不可用（0 CU），
+// 不阻断启动，也不改写已冻结版本；用户改掉环境变量后重新投影即恢复。
+export function colabConfigIssue(env = process.env): string | null {
+  return colabGpuCandidates(env).includes("T4")
+    ? "Colab 高质量配置（DiffVAE + BF16）不支持 T4，请从 COLAB_LTX_GPU / COLAB_LTX_GPU_FALLBACKS 中移除后重新保存。"
+    : null;
+}
+
+export function colabVideoProfile(modelId: string, baseUrl: string, env = process.env): ColabVideoProfile | null {
+  if (!isColabBaseUrl(baseUrl) || !COLAB_VIDEO_MODEL_IDS.has(modelId) || colabConfigIssue(env) !== null) return null;
   const mountDrive = env.COLAB_LTX_MOUNT_DRIVE === "1";
   const driveCacheRoot = env.COLAB_LTX_DRIVE_CACHE_ROOT?.trim();
   return {
@@ -888,9 +907,11 @@ export function colabVideoProfile(modelId: string, baseUrl: string, env = proces
     modelRevision: DEFAULT_COLAB_MODEL_REVISION,
     mountDrive,
     execution: {
-      gpuCandidates: [primary, ...new Set(fallbacks.filter(gpu => gpu !== primary))],
+      gpuCandidates: colabGpuCandidates(env),
       highMemory: true,
       ...(mountDrive && driveCacheRoot ? { driveCacheRoot } : {}),
+      vaeVariant: "diff",
+      quantization: "none",
     },
     video: { durationSecondsMin: 5, durationSecondsMax: 5, aspectRatio: "16:9", resolution: "720p", audioModes: ["none", "native"] },
     quote: {

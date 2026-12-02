@@ -230,8 +230,8 @@ if cmd == "new":
     sname = rest[rest.index("-s") + 1]
     gpu = rest[rest.index("--gpu") + 1].upper() if "--gpu" in rest else "T4"
     mode = state.get("newMode", "normal")
-    if mode == "refuse_a100" and gpu == "A100":
-        sys.stderr.write("[colab] Backend rejected accelerator 'A100'.\\n")
+    if mode == "refuse_h100" and gpu == "H100":
+        sys.stderr.write("[colab] Backend rejected accelerator 'H100'.\\n")
         sys.exit(1)
     if mode == "timeout_unconfirmed":
         sys.stderr.write("ReadTimeout while waiting for Colab assignment\\n")
@@ -1285,13 +1285,13 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
     const pB = await makeProposal("caseB", "分配落盘后返回前崩溃并取消");
     const runB = service.accept("owner", pB.id, { commandId: "acc-B", proposalDigest: pB.digest }).run;
     nowIso = "2026-11-25T16:20:20.000Z";
-    await worker.pollOnce(); // Reconciles `gpu-a100-s-owned-1` from isolated `colab-sessions.json` without 2nd `colab new`!
+    await worker.pollOnce(); // Reconciles `gpu-h100-s-owned-1` from isolated `colab-sessions.json` without 2nd `colab new`!
     service.cancel("owner", runB.id, {
       commandId: "cancel-B",
       expectedRevision: service.get("owner", runB.id).revision,
     });
     nowIso = "2026-11-25T16:20:25.000Z";
-    await worker.pollOnce(); // Cancels & releases ONLY `gpu-a100-s-owned-1`!
+    await worker.pollOnce(); // Cancels & releases ONLY `gpu-h100-s-owned-1`!
     const afterB = service.get("owner", runB.id);
     assert.equal(afterB.state, "cancelled");
     assert.equal(afterB.finance?.state, "pending_reconciliation", "真实已分配 GPU 取消后保持待对账，绝不写 CNY 0 权威结清");
@@ -1302,11 +1302,11 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
     assert.equal(rowB.billing_final, 0);
     const usageB = JSON.parse(rowB.usage_json!) as ProviderUsage;
     assert.equal(usageB.externalUnit, "colab_cu");
-    assert.equal(usageB.providerReceiptId, "gpu-a100-s-owned-1");
+    assert.equal(usageB.providerReceiptId, "gpu-h100-s-owned-1");
     assert.equal(usageB.observedBalanceDelta, 0.15, "记录释放后观测到的真实账户余额差值");
     assert.equal(usageB.estimatedExternalAmount, undefined, "远端阶段未完成时不虚报 0 CU 估算值");
 
-    // Verify `gpu-a100-s-owned-1` was reconciled from isolated `colab-sessions.json` and immediately released,
+    // Verify `gpu-h100-s-owned-1` was reconciled from isolated `colab-sessions.json` and immediately released,
     // while `[?] gpu-t4-s-orphan-manual` and `gpu-l4-s-other-task` remain untouched!
     const backendAfterB = JSON.parse(readFileSync(fake.backendFile, "utf8"));
     assert.deepEqual(
@@ -1423,7 +1423,7 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
     t.after(() => rm(dir, { recursive: true, force: true }));
     const fake = writeFakeColabCli(dir);
     const backend = JSON.parse(readFileSync(fake.backendFile, "utf8"));
-    backend.newMode = "refuse_a100";
+    backend.newMode = "refuse_h100";
     writeFileSync(fake.backendFile, JSON.stringify(backend));
     const sampleFallback = path.join(dir, "clip.mp4");
     await makeSampleFallbackClip(sampleFallback);
@@ -1647,7 +1647,7 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
       "真实 GPU 已运行任务绝不签发人民币 0 元权威结清，保持 pending_reconciliation 并在 usage 保留 CU 证据",
     );
 
-    // 初始 A100 明确未分配；两镜共享唯一成功分配的 L4。
+    // 初始 H100 明确未分配；两镜共享唯一成功分配的 A100（高内存主机）。
     const calls = readFileSync(fake.callsFile, "utf8")
       .trim()
       .split("\n")
@@ -1655,9 +1655,9 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
       .map(l => JSON.parse(l));
     const newCalls = calls.filter(c => c.cmd === "new");
     const stopCalls = calls.filter(c => c.cmd === "stop");
-    assert.deepEqual(newCalls.map(call => call.args[call.args.indexOf("--gpu") + 1]), ["A100", "L4"]);
+    assert.deepEqual(newCalls.map(call => call.args[call.args.indexOf("--gpu") + 1]), ["H100", "A100"]);
     assert.ok(newCalls[0].args.includes("--high-mem"));
-    assert.ok(!newCalls[1].args.includes("--high-mem"));
+    assert.ok(newCalls[1].args.includes("--high-mem"));
     assert.equal(stopCalls.length, 1, "批次最后一镜完成后立即释放该 GPU");
 
     // Inspect per-attempt billing & ProviderUsage:
@@ -1692,17 +1692,17 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
     const shot2Usage = JSON.parse(shot2Att.usage_json!) as ProviderUsage;
 
     assert.equal(shot1Usage.externalUnit, "colab_cu");
-    assert.equal(shot1Usage.providerReceiptId, "gpu-l4-s-owned-1");
+    assert.equal(shot1Usage.providerReceiptId, "gpu-a100-s-owned-1");
     assert.ok((shot1Usage.stageTimingsMs?.modelLoadMs ?? 0) > 0, "首镜记录实际管线构造耗时");
-    assert.deepEqual(shot1Usage.colab?.refusals, [{ gpu: "A100", reason: "accelerator_rejected" }]);
-    assert.equal(shot1Usage.colab?.assignedGpu, "L4");
+    assert.deepEqual(shot1Usage.colab?.refusals, [{ gpu: "H100", reason: "accelerator_rejected" }]);
+    assert.equal(shot1Usage.colab?.assignedGpu, "A100");
     assert.equal(completed.operations[0]?.usage?.providerReceiptId, undefined);
     assert.ok(completed.colabTiming && completed.colabTiming.firstPlayableMs < completed.colabTiming.allShotsPlayableMs!);
     assert.ok(completed.colabTiming.finalOutputPlayableMs! >= completed.colabTiming.allShotsPlayableMs!);
     assert.equal(shot1Usage.observedBalanceDelta, undefined, "首镜保持批次热实例未释放，不提前伪造释放后余额差");
 
     assert.equal(shot2Usage.externalUnit, "colab_cu");
-    assert.equal(shot2Usage.providerReceiptId, "gpu-l4-s-owned-1");
+    assert.equal(shot2Usage.providerReceiptId, "gpu-a100-s-owned-1");
     assert.equal(shot2Usage.cacheSource, "warm_memory", "第二镜直接复用驻留内存模型（warm_memory）");
     assert.equal(shot2Usage.stageTimingsMs?.queueAllocMs, 0);
     assert.equal(shot2Usage.stageTimingsMs?.modelLoadMs, 0, "第二镜无需重复构造管线");
@@ -2015,7 +2015,7 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
     const newCall = calls.find(call => call.cmd === "new");
     assert.equal(calls.filter(call => call.cmd === "new").length, 1);
     assert.equal(calls.filter(call => call.cmd === "stop").length, 1);
-    assert.equal(newCall.args[newCall.args.indexOf("--gpu") + 1], "A100");
+    assert.equal(newCall.args[newCall.args.indexOf("--gpu") + 1], "H100");
     assert.ok(newCall.args.includes("--high-mem"));
     const usage = finalRun.operations[0]?.usage;
     assert.equal(usage?.modelRevision, "Lightricks/LTX-2.5@69ecadd4932572caf956135d41cbcdbd697aa442");

@@ -2547,6 +2547,192 @@ class Ltx25RemoteWorkerAcceptanceTest(unittest.TestCase):
                 self.assertEqual(dst_b["exit_code"], 1)
                 self.assertTrue(bool(dst_b.get("error")))
 
+    def test_16_conv_to_diff_drive_cache_and_diff_bf16_runtime_isolation(self) -> None:
+        """Verify conv->diff same-revision Drive cache (4 shared + 1 diff VAE), GiB VRAM unit, 84 GiB BF16 threshold, and quality isolation."""
+        drive_root = self.root / "sim_drive_diff"
+        (drive_root / "MyDrive").mkdir(parents=True, exist_ok=True)
+        drive_cache = drive_root / "MyDrive" / "video-factory-cache" / "ltx-2.5"
+        proc_mounts = self.root / "proc_mounts_diff"
+        proc_mounts.write_text(f"drive {drive_root} fuse.drive rw 0 0\n", encoding="utf-8")
+        rev = WORKER.LTX25_VERIFIED_MODEL_REVISION
+        dl_calls: list[tuple[str, str]] = []
+
+        def fake_dl(*, repo_id: str, filename: str, revision: str, local_dir: pathlib.Path, token: str | None) -> pathlib.Path:
+            dl_calls.append((filename, revision))
+            dest = pathlib.Path(local_dir) / filename
+            if "gemma4" in filename:
+                return write_valid_gemma4_safetensors(dest, payload_byte=b"\x11", rev_tag=revision[:8])
+            pbyte = b"\x22" if filename.endswith("ltx-2.5-video-vae-bf16.safetensors") else b"\x11"
+            return write_safetensors(dest, tensors={"w": 512}, metadata={"format": "pt", "file": filename}, payload_byte=pbyte)
+
+        def drive_verifier(cache_dir: pathlib.Path, *, vae_variant: str = "conv", model_revision: str = rev, hf_token: str | None = None):
+            return WORKER.verify_or_download_ltx25_weights(
+                cache_dir,
+                vae_variant=vae_variant,
+                model_revision=model_revision,
+                hf_token=hf_token,
+                downloader=fake_dl,
+                expected_digests={},
+                drive_mount_root=drive_root,
+                proc_mounts_path=proc_mounts,
+            )
+
+        # 1) 同 revision Drive 缓存：conv 冷填充 -> conv 全命中 -> conv 切 diff 仅下 1 个 DiffVAE -> diff 全命中 -> 切回 conv 全命中
+        dl_calls.clear()
+        _, rep_conv_cold = drive_verifier(drive_cache, vae_variant="conv", model_revision=rev)
+        self.assertEqual((rep_conv_cold["reused_count"], rep_conv_cold["downloaded_count"], rep_conv_cold["cache_source"]), (0, 5, "drive_download"))
+
+        dl_calls.clear()
+        _, rep_conv_warm = drive_verifier(drive_cache, vae_variant="conv", model_revision=rev)
+        self.assertEqual((rep_conv_warm["reused_count"], rep_conv_warm["downloaded_count"], rep_conv_warm["cache_source"]), (5, 0, "drive_cache"))
+        self.assertEqual(rep_conv_warm["full_sha256_scans"], 0)
+
+        dl_calls.clear()
+        paths_diff, rep_conv_to_diff = drive_verifier(drive_cache, vae_variant="diff", model_revision=rev)
+        self.assertEqual((rep_conv_to_diff["reused_count"], rep_conv_to_diff["downloaded_count"], rep_conv_to_diff["cache_source"]), (4, 1, "drive_download"))
+        self.assertEqual(rep_conv_to_diff["full_sha256_scans"], 0)
+        self.assertEqual(dl_calls, [("vae/ltx-2.5-video-vae-bf16.safetensors", rev)])
+        self.assertTrue(str(paths_diff["video_vae"]).endswith("vae/ltx-2.5-video-vae-bf16.safetensors"))
+
+        dl_calls.clear()
+        _, rep_diff_warm = drive_verifier(drive_cache, vae_variant="diff", model_revision=rev)
+        self.assertEqual((rep_diff_warm["reused_count"], rep_diff_warm["downloaded_count"], rep_diff_warm["cache_source"]), (5, 0, "drive_cache"))
+        self.assertEqual(rep_diff_warm["full_sha256_scans"], 0)
+        self.assertEqual(dl_calls, [])
+
+        dl_calls.clear()
+        _, rep_back_conv = drive_verifier(drive_cache, vae_variant="conv", model_revision=rev)
+        self.assertEqual((rep_back_conv["reused_count"], rep_back_conv["downloaded_count"], rep_back_conv["cache_source"]), (5, 0, "drive_cache"))
+        self.assertEqual(rep_back_conv["full_sha256_scans"], 0)
+        self.assertEqual(dl_calls, [])
+
+        # 2) detect_runtime_hardware 的 vram_gb 实为二进制 GiB（total_memory / 1024**3）
+        for total_bytes, expected_gib, name, major, minor in (
+            (42_505_273_344, 39.59, "NVIDIA A100-SXM4-40GB", 8, 0),
+            (85_198_094_336, 79.35, "NVIDIA H100 80GB HBM3", 9, 0),
+        ):
+            fake_torch = types.SimpleNamespace(
+                cuda=types.SimpleNamespace(
+                    is_available=lambda: True,
+                    get_device_properties=lambda _idx, n=name, tb=total_bytes, mj=major, mn=minor: types.SimpleNamespace(
+                        name=n, total_memory=tb, major=mj, minor=mn
+                    ),
+                )
+            )
+            observed_hw = WORKER.detect_runtime_hardware(fake_torch)
+            self.assertEqual(observed_hw["vram_gb"], expected_gib)
+            self.assertEqual(observed_hw["sm_capability"], f"{major}.{minor}")
+
+        # 3) BF16 内存驻留门槛保持 84.0 GiB，不凭估算下调
+        self.assertEqual(WORKER.RETENTION_RAM_THRESHOLD_GIB["none"], 84.0)
+        a100_40_strat = WORKER.resolve_runtime_strategy(
+            requested_offload="auto",
+            quantization="none",
+            hardware={"vram_gb": 39.59, "host_ram_available_gib": 78.0},
+            warm_reuse=True,
+        )
+        self.assertEqual(a100_40_strat["effective_offload"], "cpu")
+        self.assertEqual(a100_40_strat["retention_mode"], "none")
+        h100_strat = WORKER.resolve_runtime_strategy(
+            requested_offload="auto",
+            quantization="none",
+            hardware={"vram_gb": 79.25, "host_ram_available_gib": 150.0},
+            warm_reuse=True,
+        )
+        self.assertEqual(h100_strat["effective_offload"], "none")
+        self.assertEqual(h100_strat["retention_mode"], "cpu_pinned_active")
+
+        # 4) 同进程 daemon 切换 conv/fp8-cast -> diff/none 绝不复用旧管线或谎报 warm_memory；连续 diff/none 才真复用
+        rt, trace = make_fake_v163_runtime(sm_capability=(9, 0))
+        hw_h100 = {
+            "cuda_available": True,
+            "gpu_name": "NVIDIA H100 80GB HBM3",
+            "vram_gb": 79.25,
+            "sm_capability": "9.0",
+            "host_ram_total_gib": 167.0,
+            "host_ram_available_gib": 150.0,
+        }
+        sess = WORKER.Ltx25PipelineSession(
+            warm_reuse=True,
+            runtime_loader=lambda: rt,
+            env_installer=lambda: make_all_pinned_versions(),
+            weight_verifier=drive_verifier,
+            hardware_detector=lambda _t: hw_h100,
+        )
+        base_shot = {
+            "remote_first_frame": str(self.first_frame),
+            "prompt": "DiffVAE BF16 fidelity check",
+            "cache_dir": str(drive_cache),
+            "model_revision": rev,
+            "exact_16_9_crop": False,
+            "offload": "auto",
+        }
+        m_conv = sess.execute_shot({**base_shot, "remote_job_dir": str(self.root / "q_conv"), "vae_variant": "conv", "quantization": "fp8-cast"})
+        m_diff1 = sess.execute_shot({**base_shot, "remote_job_dir": str(self.root / "q_diff1"), "vae_variant": "diff", "quantization": "none"})
+        m_diff2 = sess.execute_shot({**base_shot, "remote_job_dir": str(self.root / "q_diff2"), "vae_variant": "diff", "quantization": "none"})
+        sess.close()
+
+        self.assertEqual(trace["pipeline_inits"], 2)
+        self.assertEqual((m_conv["vae_variant"], m_conv["quantization"]), ("conv", "fp8-cast"))
+        self.assertEqual((m_diff1["vae_variant"], m_diff1["quantization"]), ("diff", "none"))
+        self.assertEqual((m_diff1["vram_gb"], m_diff1["host_ram_total_gib"]), (79.25, 167.0))
+        self.assertFalse(m_diff1["memory_reuse_evidence"]["proved_memory_reuse"])
+        self.assertEqual(m_diff1["cache_source"], "drive_cache")
+        self.assertTrue(trace["model_paths_used"][1].video_vae_path.endswith("vae/ltx-2.5-video-vae-bf16.safetensors"))
+        self.assertIsNone(trace["quant_policies_used"][1])
+        self.assertTrue(m_diff2["memory_reuse_evidence"]["proved_memory_reuse"])
+        self.assertEqual(m_diff2["cache_source"], "warm_memory")
+        self.assertEqual(m_diff2["stage_timings_ms"]["modelLoadMs"], 0)
+
+        # 5) mock_inference_mp4 同进程切换质量参数也不得谎报 warm_memory，且保持 mock 语义不伪造实测硬件/质量
+        mock_mp4 = write_real_mp4(self.root / "mock_iso.mp4", width=1280, height=704, duration=0.4, with_audio=False)
+        msess = WORKER.Ltx25PipelineSession(warm_reuse=True)
+        mm1 = msess.execute_shot({"remote_job_dir": str(self.root / "mm1"), "remote_first_frame": str(self.first_frame),
+                                  "mock_inference_mp4": str(mock_mp4), "exact_16_9_crop": False, "vae_variant": "conv", "quantization": "fp8-cast"})
+        mm2 = msess.execute_shot({"remote_job_dir": str(self.root / "mm2"), "remote_first_frame": str(self.first_frame),
+                                  "mock_inference_mp4": str(mock_mp4), "exact_16_9_crop": False, "vae_variant": "diff", "quantization": "none"})
+        mm3 = msess.execute_shot({"remote_job_dir": str(self.root / "mm3"), "remote_first_frame": str(self.first_frame),
+                                  "mock_inference_mp4": str(mock_mp4), "exact_16_9_crop": False, "vae_variant": "diff", "quantization": "none"})
+        msess.close()
+        self.assertGreater(mm1["stage_timings_ms"]["modelLoadMs"], 0)
+        self.assertGreater(mm2["stage_timings_ms"]["modelLoadMs"], 0)
+        self.assertNotEqual(mm2["cache_source"], "warm_memory")
+        self.assertEqual(mm3["stage_timings_ms"]["modelLoadMs"], 0)
+        self.assertEqual(mm3["cache_source"], "warm_memory")
+        self.assertTrue(mm2["mock_mode"])
+        self.assertEqual(mm2["vram_gb"], 0.0)
+        for omitted in ("vae_variant", "quantization", "host_ram_total_gib"):
+            self.assertNotIn(omitted, mm2)
+
+        # mock 与校验路径对空串/假值/非法质量字段必须显式失败，严禁 truthy `or` 回退吞掉无效值
+        bad_session = WORKER.Ltx25PipelineSession(warm_reuse=True)
+        for bad_quality in (
+            {"vae_variant": ""},
+            {"vae_variant": False},
+            {"vae_variant": "legacy"},
+            {"quantization": ""},
+            {"quantization": 0},
+            {"quantization": "fp8-scaled-mm"},
+            {"quantization": "fp4"},
+            {"offload": ""},
+            {"offload": False},
+            {"offload": "invalid"},
+        ):
+            with self.subTest(bad_mock_quality=bad_quality):
+                with self.assertRaises(ValueError):
+                    WORKER.validate_generation_request(bad_quality)
+                with self.assertRaises(ValueError):
+                    bad_session.execute_shot(
+                        {
+                            "remote_job_dir": str(self.root / "mm_bad"),
+                            "remote_first_frame": str(self.first_frame),
+                            "mock_inference_mp4": str(mock_mp4),
+                            "exact_16_9_crop": False,
+                            **bad_quality,
+                        }
+                    )
+        bad_session.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

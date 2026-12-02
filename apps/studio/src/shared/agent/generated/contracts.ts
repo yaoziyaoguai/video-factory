@@ -3026,6 +3026,22 @@ export interface ColabExecutionEvidence {
   warmReuse?: boolean;
   batchSize?: number;
   runtimeReleased?: boolean;
+  /**
+   * 远端 worker 实际加载的 VAE；未观测时省略。
+   */
+  vaeVariant?: "conv" | "diff";
+  /**
+   * 远端 worker 实际使用的权重量化；none 即 BF16。未观测时省略。
+   */
+  quantization?: "fp8-cast" | "fp8-scaled-mm" | "none";
+  /**
+   * 远端实测单卡显存总量（GiB）；未观测时省略，不按卡档推断。
+   */
+  vramGiB?: number;
+  /**
+   * 远端实测主机内存总量（GiB），与显存无关；未观测时省略。
+   */
+  hostRamTotalGiB?: number;
 }
 /**
  * 三类金额互斥记账；未知从 reserved 转移，不能重复求和。实际超过预算仍完整记录。
@@ -4693,6 +4709,22 @@ export interface ColabExecutionEvidence1 {
   warmReuse?: boolean;
   batchSize?: number;
   runtimeReleased?: boolean;
+  /**
+   * 远端 worker 实际加载的 VAE；未观测时省略。
+   */
+  vaeVariant?: "conv" | "diff";
+  /**
+   * 远端 worker 实际使用的权重量化；none 即 BF16。未观测时省略。
+   */
+  quantization?: "fp8-cast" | "fp8-scaled-mm" | "none";
+  /**
+   * 远端实测单卡显存总量（GiB）；未观测时省略，不按卡档推断。
+   */
+  vramGiB?: number;
+  /**
+   * 远端实测主机内存总量（GiB），与显存无关；未观测时省略。
+   */
+  hostRamTotalGiB?: number;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

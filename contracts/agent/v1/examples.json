@@ -11390,6 +11390,34 @@
     }
   },
   {
+    "name": "Colab 高质量实例实测证据（VAE、量化、显存与主机内存可选）",
+    "schema": "ProviderUsage",
+    "valid": true,
+    "value": {
+      "externalUnit": "colab_cu",
+      "accelerator": "NVIDIA A100-SXM4-40GB",
+      "colab": {
+        "requestedGpu": "H100",
+        "assignedGpu": "A100",
+        "refusals": [{ "gpu": "H100", "reason": "accelerator_rejected" }],
+        "measurementSource": "remote_worker",
+        "vaeVariant": "diff",
+        "quantization": "none",
+        "vramGiB": 39.5,
+        "hostRamTotalGiB": 83.5
+      }
+    }
+  },
+  {
+    "name": "Colab 证据拒绝未知 VAE 与非正显存",
+    "schema": "ProviderUsage",
+    "valid": false,
+    "value": {
+      "externalUnit": "colab_cu",
+      "colab": { "vaeVariant": "bf16", "vramGiB": 0 }
+    }
+  },
+  {
     "name": "未知外部额度单位拒绝",
     "schema": "ProviderUsage",
     "valid": false,

@@ -7,9 +7,11 @@ import os
 import pathlib
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -239,6 +241,131 @@ class BatchLifecycleTest(unittest.TestCase):
         self.assertIn(self.submit(shot=2)["state"], ("unknown", "failed"))
         self.assertEqual(self.driver.new_count, 1, "重复提交和后续镜都不重分配")
 
+    def test_batch_quality_isolation_and_legacy_schema_migration(self) -> None:
+        # 1) 旧版 colab_batches 表（缺质量列）迁移后自动保留历史默认 conv/fp8-cast/auto，并拦截质量变更
+        legacy_db = self.root / "legacy_batches.db"
+        conn = sqlite3.connect(str(legacy_db))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE colab_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    session_name TEXT NOT NULL,
+                    confirmed_endpoint TEXT,
+                    gpu TEXT,
+                    daemon_dir TEXT NOT NULL,
+                    model_revision TEXT NOT NULL,
+                    mount_drive INTEGER NOT NULL DEFAULT 0,
+                    cache_dir TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    total_shots INTEGER NOT NULL DEFAULT 1,
+                    completed_shots INTEGER NOT NULL DEFAULT 0,
+                    usage_before_cu REAL,
+                    alloc_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO colab_batches VALUES (
+                    'legacy-batch', 'vf-batch-legacy', 'owned-ep', 'A100', '/content/batch_daemons/legacy-batch',
+                    ?, 0, '/content/models/ltx-2.5', 'active', 2, 0, NULL, 10, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                )
+                """,
+                (colab.DEFAULT_WEB_MODEL_REVISION,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        colab.ensure_batch_schema(legacy_db)
+        conn = sqlite3.connect(str(legacy_db))
+        conn.row_factory = sqlite3.Row
+        try:
+            migrated = conn.execute("SELECT * FROM colab_batches WHERE batch_id='legacy-batch'").fetchone()
+            self.assertEqual((migrated["vae_variant"], migrated["quantization"], migrated["offload"]), ("conv", "fp8-cast", "auto"))
+        finally:
+            conn.close()
+
+        staging = self.root / "legacy_staging"
+        staging.mkdir()
+        for bad_kwargs in (
+            {"vae_variant": "diff", "quantization": "fp8-cast", "offload": "auto"},
+            {"vae_variant": "conv", "quantization": "none", "offload": "auto"},
+            {"vae_variant": "conv", "quantization": "fp8-cast", "offload": "cpu"},
+        ):
+            with self.subTest(legacy_mismatch=bad_kwargs), self.assertRaises(colab.ColabOwnershipError):
+                colab.ensure_batch_daemon_and_enqueue(
+                    self.driver, legacy_db, batch_id="legacy-batch", total_shots=2, shot_seq=2, attempt_id="att-leg-2",
+                    gpu_candidates=["A100"], high_mem=True, mount_drive=False, cache_dir="/content/models/ltx-2.5",
+                    model_revision=colab.DEFAULT_WEB_MODEL_REVISION, hf_token="hf_local_fixture_only",
+                    local_first_frame=self.frame, job_config={"remote_job_dir": "/content/jobs/att-leg-2"},
+                    usage_before_cu=None, staging=staging, on_refusal=Mock(), on_assigned=Mock(), on_enqueuing=Mock(),
+                    **bad_kwargs,
+                )
+
+        # 2) 新建 diff/none 批次：落库冻结质量参数，后续不同质量镜必须被拒绝且绝不中断/回收首镜实例，同质量镜正常热复用
+        daemon = self.root / "content/batch_daemons/run-batch"
+        def _stop_daemon() -> None:
+            if daemon.is_dir():
+                (daemon / "STOP").write_text("stop", encoding="utf-8")
+                state_path = daemon / "daemon_state.json"
+                if state_path.is_file():
+                    pid = json.loads(state_path.read_text()).get("pid")
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline and not (daemon / "daemon_exit.json").is_file():
+                        time.sleep(0.05)
+                    if pid and not (daemon / "daemon_exit.json").is_file():
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+        self.addCleanup(_stop_daemon)
+
+        shot1 = self.submit("--vae-variant", "diff", "--quantization", "none", "--gpu", "H100", "--gpu-fallbacks", "A100", shot=1)
+        self.assertEqual(shot1["state"], "running", shot1)
+        self.assertEqual(self.driver.new_count, 1)
+        wait_for_json(daemon / "daemon_state.json")
+        daemon_cfg = json.loads((daemon / "daemon_config.json").read_text(encoding="utf-8"))
+        self.assertEqual((daemon_cfg["vae_variant"], daemon_cfg["quantization"], daemon_cfg["offload"]), ("diff", "none", "auto"))
+
+        conn = sqlite3.connect(str(self.ledger.db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT vae_variant, quantization, offload FROM colab_batches WHERE batch_id='run-batch'").fetchone()
+            self.assertEqual((row["vae_variant"], row["quantization"], row["offload"]), ("diff", "none", "auto"))
+        finally:
+            conn.close()
+
+        for idx, mismatch_flags in enumerate((
+            ("--vae-variant", "conv", "--quantization", "fp8-cast"),
+            ("--vae-variant", "conv", "--quantization", "none"),
+            ("--vae-variant", "diff", "--quantization", "fp8-cast"),
+            ("--vae-variant", "diff", "--quantization", "none", "--offload", "cpu"),
+        ), start=10):
+            with self.subTest(mismatch_flags=mismatch_flags):
+                with self.assertRaises(colab.ColabOwnershipError):
+                    colab.cmd_submit(self.parser.parse_args([
+                        "submit", "--attempt-id", f"att-mismatch-{idx}", "--run-id", "run-batch",
+                        "--batch-id", "run-batch", "--batch-total-shots", "2", "--shot-seq", "2",
+                        "--first-frame", str(self.frame), "--prompt", "fixture", "--hf-token", "hf_local_fixture_only",
+                        "--mock-remote-mp4", str(self.frame), *mismatch_flags,
+                    ]))
+                # 查询被拒镜头不得误触首镜仍在运行的 batch GPU
+                queried = colab.cmd_query(self.parser.parse_args(["query", "--attempt-id", f"att-mismatch-{idx}"]))
+                self.assertEqual(queried["state"], "failed")
+                self.assertTrue(queried["preSubmitRefusal"])
+        self.assertEqual(self.driver.new_count, 1)
+        self.assertEqual(self.driver.stops, [])
+        self.assertIn("vf-batch-run-batch", self.driver.sessions)
+
+        shot2 = self.submit("--vae-variant", "diff", "--quantization", "none", "--gpu", "H100", "--gpu-fallbacks", "A100", shot=2)
+        self.assertEqual(shot2["state"], "running", shot2)
+        self.assertTrue(shot2["warmBatchReused"])
+        self.assertEqual(self.driver.new_count, 1)
+
 
 class ColabWebExecutorTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -420,6 +547,442 @@ class ColabWebExecutorTest(unittest.TestCase):
             self.assertFalse(result["runs"][0]["measurements_eligible"])
             self.assertNotIn("target_met", result["runs"][0])
             self.assertNotIn("observed_account_balance_deltas_cu", result["runs"][0])
+
+    def test_cli_defaults_preserved_and_h100_to_a100_fallback_preserves_high_mem(self) -> None:
+        submit_default = self.submit_args()
+        self.assertEqual((submit_default.vae_variant, submit_default.quantization, submit_default.offload), ("conv", "fp8-cast", "auto"))
+        run_default = self.parser.parse_args(["run", "--first-frame", "ignore.png", "--prompt", "fixture"])
+        self.assertEqual((run_default.vae_variant, run_default.quantization, run_default.offload), ("conv", "fp8-cast", "auto"))
+        self.assertFalse(run_default.high_mem)
+
+        web_quality = self.submit_args("--gpu", "H100", "--gpu-fallbacks", "A100", "--vae-variant", "diff", "--quantization", "none")
+        self.assertEqual(colab.gpu_candidates_for(web_quality, ["A100", "L4"]), ["H100", "A100"])
+        self.assertTrue(web_quality.high_mem)
+        self.assertEqual((web_quality.vae_variant, web_quality.quantization, web_quality.model_revision),
+                         ("diff", "none", colab.DEFAULT_WEB_MODEL_REVISION))
+
+        # H100 明确拒卡后才回退 A100，且两侧都保留 --high-mem（主机 RAM）
+        self.driver.reset_mock()
+        self.driver.local_store_entry.side_effect = [None, None, {"endpoint": "own-a100", "accelerator": "A100"}]
+        self.driver.run.side_effect = [
+            colab.ColabCommandError(["new"], 1, "", "[colab] Backend rejected accelerator 'H100'."),
+            completed(),
+        ]
+        refusal = Mock()
+        self.assertEqual(
+            colab.allocate_owned_session(self.driver, session_name="vf-att-hq", gpu_candidates=["H100", "A100"], high_mem=True, on_refusal=refusal),
+            ("A100", "own-a100"),
+        )
+        requests = self.driver.run.call_args_list
+        self.assertEqual([call.args[0][4] for call in requests], ["H100", "A100"])
+        self.assertTrue(all("--high-mem" in call.args[0] for call in requests))
+        refusal.assert_called_once_with("H100", "accelerator_rejected")
+
+        # H100 与 A100 均明确拒卡 -> 0 CU 抛 ColabAllocationRefused，绝不静默重试其他低档卡
+        self.driver.reset_mock()
+        self.driver.local_store_entry.side_effect = [None, None, None]
+        self.driver.run.side_effect = [
+            colab.ColabCommandError(["new"], 1, "", "[colab] Backend rejected accelerator 'H100'."),
+            colab.ColabCommandError(["new"], 1, "", "[colab] Allocation refused (precondition failed)."),
+        ]
+        with self.assertRaises(colab.ColabAllocationRefused):
+            colab.allocate_owned_session(self.driver, session_name="vf-att-hq2", gpu_candidates=["H100", "A100"], high_mem=True)
+        self.assertEqual([call.args[0][4] for call in self.driver.run.call_args_list], ["H100", "A100"])
+
+        # cmd_run 幂等键：默认质量与历史请求一致，非默认质量独立隔离
+        legacy_run_spec = {
+            "model": "Lightricks/LTX-2.5-distilled", "model_revision": "main", "backend": "ltx-pipelines",
+            "prompt": "p", "first_frame_sha256": "abc", "preset": "720p", "aspect": "16:9",
+            "num_frames": 121, "fps": 24.0, "seed": 42, "exact_16_9_crop": True,
+        }
+        self.assertNotEqual(
+            colab.make_idempotency_key("colab_ltx", legacy_run_spec),
+            colab.make_idempotency_key("colab_ltx", {**legacy_run_spec, "vae_variant": "diff", "quantization": "none"}),
+        )
+
+    def test_usage_colab_maps_verified_remote_worker_telemetry_only(self) -> None:
+        base_request = {
+            "preset": "720p",
+            "vae_variant": "diff",
+            "quantization": "none",
+            "offload": "auto",
+            "execution": {"gpu_candidates": ["H100", "A100"], "high_mem": True, "mount_drive": False, "cache_dir": "/content/models/ltx-2.5"},
+        }
+        # 1) 真实远端 worker 观测：原样映射 binary GiB（不做 GB->GiB 二次折算）和实际 CLI 质量值，保留 requestedGpu/assignedGpu/accelerator
+        for assigned_gpu, gpu_name, sm, vram, ram, vae, quant in (
+            ("H100", "NVIDIA H100 80GB HBM3", "9.0", 79.25, 167.0, "diff", "none"),
+            ("A100", "NVIDIA A100-SXM4-40GB", "8.0", 39.59, 83.48, "diff", "none"),
+            ("A100", "NVIDIA A100-SXM4-40GB", "8.0", 39.59, 83.48, "conv", "fp8-cast"),
+            ("H100", "NVIDIA H100 80GB HBM3", "9.0", 79.25, 167.0, "conv", "fp8-scaled-mm"),
+        ):
+            with self.subTest(assigned_gpu=assigned_gpu, vae=vae, quant=quant):
+                task = {
+                    "status": "downloaded",
+                    "request": base_request,
+                    "external_meta": {
+                        "gpu": assigned_gpu,
+                        "confirmed_endpoint": "owned-ep",
+                        "runtime_cleaned": True,
+                        "remote_meta": {
+                            "gpu_name": gpu_name,
+                            "upstream_code_commit": colab.BENCHMARK_UPSTREAM_COMMIT,
+                            "sm_capability": sm,
+                            "vram_gb": vram,
+                            "host_ram_total_gib": ram,
+                            "vae_variant": vae,
+                            "quantization": quant,
+                            "cache_source": "ephemeral_download",
+                        },
+                    },
+                }
+                usage = colab.build_usage_summary(task)
+                self.assertEqual(usage["accelerator"], gpu_name)
+                col = usage["colab"]
+                self.assertEqual(col["requestedGpu"], "H100")
+                self.assertEqual(col["assignedGpu"], assigned_gpu)
+                self.assertEqual(col["measurementSource"], "remote_worker")
+                self.assertEqual(col["vaeVariant"], vae)
+                self.assertEqual(col["quantization"], quant)
+                self.assertEqual(col["vramGiB"], vram)
+                self.assertEqual(col["hostRamTotalGiB"], ram)
+
+        # 2) 缺测/零值/布尔/NaN/Inf/非法枚举：绝不从 task["request"] 借值填充
+        for bad_remote in (
+            {},
+            {"vram_gb": 0.0, "host_ram_total_gib": 0.0, "vae_variant": None, "quantization": None},
+            {"vram_gb": -1.0, "host_ram_total_gib": True, "vae_variant": "legacy", "quantization": "fp4"},
+            {"vram_gb": float("nan"), "host_ram_total_gib": float("inf"), "vae_variant": 123, "quantization": ["none"]},
+            {"vram_gb": "79.25", "host_ram_total_gib": False},
+        ):
+            with self.subTest(bad_remote=bad_remote):
+                task = {
+                    "status": "downloaded",
+                    "request": base_request,
+                    "external_meta": {
+                        "gpu": "A100",
+                        "confirmed_endpoint": "owned-ep",
+                        "runtime_cleaned": True,
+                        "remote_meta": {
+                            "gpu_name": "NVIDIA A100-SXM4-40GB",
+                            "upstream_code_commit": colab.BENCHMARK_UPSTREAM_COMMIT,
+                            "sm_capability": "8.0",
+                            **bad_remote,
+                        },
+                    },
+                }
+                usage = colab.build_usage_summary(task)
+                col = usage["colab"]
+                self.assertEqual(col["requestedGpu"], "H100")
+                self.assertEqual(col["assignedGpu"], "A100")
+                self.assertEqual(col["measurementSource"], "remote_worker")
+                self.assertEqual(usage["accelerator"], "NVIDIA A100-SXM4-40GB")
+                for field in ("vaeVariant", "quantization", "vramGiB", "hostRamTotalGiB"):
+                    self.assertNotIn(field, col)
+
+        # 3) fixture / mock / sample_replay / 未证实现 / failed remote_meta 绝不输出实测遥测字段
+        full_observed = {
+            "gpu_name": "NVIDIA H100 80GB HBM3",
+            "upstream_code_commit": colab.BENCHMARK_UPSTREAM_COMMIT,
+            "sm_capability": "9.0",
+            "vram_gb": 79.25,
+            "host_ram_total_gib": 167.0,
+            "vae_variant": "diff",
+            "quantization": "none",
+        }
+        for label, meta_override, remote_override in (
+            ("mock_mode", {}, {"mock_mode": True}),
+            ("mock_gpu_name", {}, {"gpu_name": "Mock GPU"}),
+            ("sample_replay", {"sample_replay": True}, {}),
+            ("wrong_commit", {}, {"upstream_code_commit": "0" * 40}),
+            ("missing_sm", {}, {"sm_capability": None}),
+            ("failed_remote", {}, {"failed": True}),
+        ):
+            with self.subTest(non_remote_case=label):
+                task = {
+                    "status": "downloaded",
+                    "request": base_request,
+                    "external_meta": {
+                        "gpu": "H100",
+                        "confirmed_endpoint": "owned-ep",
+                        "runtime_cleaned": True,
+                        **meta_override,
+                        "remote_meta": {**full_observed, **remote_override},
+                    },
+                }
+                col = colab.build_usage_summary(task)["colab"]
+                for field in ("vaeVariant", "quantization", "vramGiB", "hostRamTotalGiB"):
+                    self.assertNotIn(field, col)
+
+    def test_frozen_request_spec_isolates_quality_and_preserves_legacy_replay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="frame-colab-freeze-") as directory:
+            root = pathlib.Path(directory)
+            db = root / "tasks.db"
+            colab.ensure_batch_schema(db)
+            ledger = colab.TaskLedger(db)
+            frame = root / "first.png"
+            frame.write_bytes(b"\x89PNG\r\n\x1a\n")
+            sample = root / "sample.mp4"
+            sample.write_bytes(b"ftypmp42")
+            fake_facts = {"sha256": "deadbeef", "width": 1280, "height": 720, "duration_ms": 5000}
+
+            with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, ledger, self.driver)), \
+                 patch.object(colab, "verify_media_file", return_value=fake_facts):
+                base = ["submit", "--attempt-id", "att-freeze-1", "--first-frame", str(frame), "--prompt", "fixture",
+                        "--replay-sample-mp4", str(sample)]
+                first = colab.cmd_submit(self.parser.parse_args([*base, "--vae-variant", "diff", "--quantization", "none", "--offload", "cpu"]))
+                self.assertEqual(first["state"], "running")
+                saved = ledger.get("att-freeze-1")
+                self.assertEqual(
+                    (saved["request"]["vae_variant"], saved["request"]["quantization"], saved["request"]["offload"]),
+                    ("diff", "none", "cpu"),
+                )
+                # 同参数重放成功，变更任一质量参数立刻报 ColabOwnershipError
+                replayed = colab.cmd_submit(self.parser.parse_args([*base, "--vae-variant", "diff", "--quantization", "none", "--offload", "cpu"]))
+                self.assertEqual(replayed["state"], "succeeded")
+                for mutated in (
+                    ("--vae-variant", "conv", "--quantization", "none", "--offload", "cpu"),
+                    ("--vae-variant", "diff", "--quantization", "fp8-cast", "--offload", "cpu"),
+                    ("--vae-variant", "diff", "--quantization", "none", "--offload", "auto"),
+                ):
+                    with self.subTest(mutated=mutated), self.assertRaises(colab.ColabOwnershipError):
+                        colab.cmd_submit(self.parser.parse_args([*base, *mutated]))
+
+                # 预升级旧账本行（request_json 缺 vae_variant/quantization/offload）：历史默认可重放，切 diff/none 必拒
+                legacy_out = root / "outputs" / "colab-ltx" / "att-legacy-replay.mp4"
+                legacy_out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(sample, legacy_out)
+                legacy_req = {
+                    "attempt_id": "att-legacy-replay",
+                    "request_identity": "att-legacy-replay",
+                    "run_id": None,
+                    "batch_id": None,
+                    "batch_total_shots": 1,
+                    "shot_seq": 1,
+                    "model": "Lightricks/LTX-2.5-distilled",
+                    "model_revision": colab.DEFAULT_WEB_MODEL_REVISION,
+                    "prompt": "fixture",
+                    "first_frame_sha256": colab.sha256_file(frame),
+                    "preset": "720p",
+                    "aspect": "16:9",
+                    "duration_sec": 5.0,
+                    "num_frames": 121,
+                    "fps": 24.0,
+                    "seed": 42,
+                    "mute_audio": False,
+                    "execution": {"gpu_candidates": ["A100", "L4"], "high_mem": True,
+                                  "mount_drive": False, "cache_dir": "/content/models/ltx-2.5"},
+                }
+                ledger.create_or_get(
+                    task_id="att-legacy-replay",
+                    kind="colab_ltx_web",
+                    idempotency_key="att-legacy-replay",
+                    request=legacy_req,
+                    external_meta={"session_name": "sample-replay", "confirmed_endpoint": "zero-cu-sample", "sample_replay": True},
+                )
+                ledger.update("att-legacy-replay", status="downloaded", local_file=legacy_out)
+                legacy_base = ["submit", "--attempt-id", "att-legacy-replay", "--first-frame", str(frame), "--prompt", "fixture"]
+                self.assertEqual(colab.cmd_submit(self.parser.parse_args(legacy_base))["state"], "succeeded")
+                for mutated in (("--vae-variant", "diff"), ("--quantization", "none"), ("--offload", "cpu")):
+                    with self.subTest(legacy_mutated=mutated), self.assertRaises(colab.ColabOwnershipError):
+                        colab.cmd_submit(self.parser.parse_args([*legacy_base, *mutated]))
+
+    def test_concurrent_legacy_batch_migration_and_read_fast_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="frame-colab-mig-") as directory:
+            legacy_db = pathlib.Path(directory) / "concurrent_legacy.db"
+            conn = sqlite3.connect(str(legacy_db))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE colab_batches (
+                        batch_id TEXT PRIMARY KEY,
+                        session_name TEXT NOT NULL,
+                        confirmed_endpoint TEXT,
+                        gpu TEXT,
+                        daemon_dir TEXT NOT NULL,
+                        model_revision TEXT NOT NULL,
+                        mount_drive INTEGER NOT NULL DEFAULT 0,
+                        cache_dir TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        total_shots INTEGER NOT NULL DEFAULT 1,
+                        completed_shots INTEGER NOT NULL DEFAULT 0,
+                        usage_before_cu REAL,
+                        alloc_ms INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO colab_batches VALUES (
+                        'legacy-race-batch', 'vf-batch-race', 'owned-ep', 'A100', '/content/batch_daemons/legacy-race-batch',
+                        ?, 0, '/content/models/ltx-2.5', 'active', 2, 0, NULL, 10, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                    )
+                    """,
+                    (colab.DEFAULT_WEB_MODEL_REVISION,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # 预置另一条外部任务记录，验证并发迁移不得破坏无关提交状态
+            other_ledger = colab.TaskLedger(legacy_db)
+            other_ledger.create_or_get(
+                task_id="other-submit-keep",
+                kind="colab_ltx_web",
+                idempotency_key="other-submit-keep",
+                request={"attempt_id": "other-submit-keep"},
+                external_meta={"confirmed_endpoint": "ep-other"},
+            )
+            other_ledger.update("other-submit-keep", status="submitted")
+
+            # 复现双并发首次提交停在读取旧列之后、同时进入迁移写锁的竞态
+            real_connect = sqlite3.connect
+            barrier = threading.Barrier(2)
+
+            def connect_with_barrier(*args: object, **kwargs: object) -> sqlite3.Connection:
+                c = real_connect(*args, **kwargs)
+                synced = False
+
+                def on_sql(sql: str) -> None:
+                    nonlocal synced
+                    if not synced and "BEGIN IMMEDIATE" in sql:
+                        synced = True
+                        barrier.wait(timeout=10.0)
+
+                c.set_trace_callback(on_sql)
+                return c
+
+            errors: list[BaseException] = []
+
+            def worker() -> None:
+                try:
+                    colab.ensure_batch_schema(legacy_db)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            with patch.object(colab.sqlite3, "connect", side_effect=connect_with_barrier):
+                threads = [threading.Thread(target=worker), threading.Thread(target=worker)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=15.0)
+                    self.assertFalse(t.is_alive())
+
+            self.assertEqual(errors, [])
+            # 幂等复查、老行值与另一提交状态均保持完整
+            colab.ensure_batch_schema(legacy_db)
+            conn = sqlite3.connect(str(legacy_db))
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute("SELECT * FROM colab_batches WHERE batch_id='legacy-race-batch'").fetchone()
+                self.assertEqual((row["vae_variant"], row["quantization"], row["offload"], row["status"]), ("conv", "fp8-cast", "auto", "active"))
+            finally:
+                conn.close()
+            other_after = colab.TaskLedger(legacy_db).get("other-submit-keep")
+            self.assertEqual(other_after["status"], "submitted")
+            self.assertEqual(other_after["external_meta"]["confirmed_endpoint"], "ep-other")
+
+            # 已迁移库走只读快路径：另一连接持有 BEGIN IMMEDIATE 写锁时也不阻塞、不发 BEGIN IMMEDIATE
+            executed_sql: list[str] = []
+
+            def connect_with_trace(*args: object, **kwargs: object) -> sqlite3.Connection:
+                c = real_connect(*args, **kwargs)
+                c.set_trace_callback(executed_sql.append)
+                return c
+
+            with colab.closing(sqlite3.connect(str(legacy_db), timeout=5.0, isolation_level=None)) as writer:
+                with writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    writer.execute(
+                        """
+                        INSERT INTO colab_batches(
+                            batch_id, session_name, confirmed_endpoint, gpu, daemon_dir,
+                            model_revision, mount_drive, cache_dir, vae_variant, quantization, offload,
+                            status, total_shots, completed_shots, usage_before_cu, alloc_ms, created_at, updated_at
+                        ) VALUES ('writer-batch', 'vf-batch-w', 'ep-w', 'H100', '/content/batch_daemons/writer-batch',
+                                  ?, 0, '/content/models/ltx-2.5', 'diff', 'none', 'auto',
+                                  'active', 2, 0, NULL, 5, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+                        """,
+                        (colab.DEFAULT_WEB_MODEL_REVISION,),
+                    )
+                    with patch.object(colab.sqlite3, "connect", side_effect=connect_with_trace):
+                        colab.ensure_batch_schema(legacy_db)
+
+            self.assertFalse(any("BEGIN IMMEDIATE" in sql for sql in executed_sql))
+            self.assertFalse(any("ALTER TABLE" in sql for sql in executed_sql))
+            conn = sqlite3.connect(str(legacy_db))
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM colab_batches WHERE batch_id='writer-batch'").fetchone()[0], 1)
+            finally:
+                conn.close()
+
+    def test_cmd_run_explicit_task_id_isolates_quality_and_preserves_legacy_replay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="frame-colab-run-id-") as directory:
+            root = pathlib.Path(directory)
+            db = root / "tasks.db"
+            colab.ensure_batch_schema(db)
+            ledger = colab.TaskLedger(db)
+            frame = root / "first.png"
+            frame.write_bytes(b"\x89PNG\r\n\x1a\n")
+            out_dir = root / "outputs" / "colab-ltx"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            fake_facts = {"sha256": "deadbeef", "width": 1280, "height": 720, "duration_ms": 5000}
+
+            # 1) 已落盘低精度显式 --task-id：默认可重放；换 diff/none 或改 offload 必须明确失败，绝不返回旧成片
+            low_mp4 = out_dir / "explicit-conv-1.mp4"
+            low_mp4.write_bytes(b"ftypmp42")
+            ledger.create_or_get(
+                task_id="explicit-conv-1",
+                kind="colab_ltx",
+                idempotency_key="explicit-conv-1",
+                request={"model": "Lightricks/LTX-2.5-distilled", "vae_variant": "conv", "quantization": "fp8-cast", "offload": "auto"},
+                external_meta={"session_name": "vf-ltx-explicit-conv-1"},
+            )
+            ledger.update("explicit-conv-1", status="downloaded", local_file=low_mp4)
+
+            def run_cli(*extra: str) -> dict:
+                args = self.parser.parse_args([
+                    "run", "--state-dir", str(root), "--first-frame", str(frame), "--prompt", "fixture", *extra,
+                ])
+                with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, ledger, self.driver)), \
+                     patch.object(colab, "verify_media_file", return_value=fake_facts):
+                    return colab.cmd_run(args)
+
+            replayed = run_cli("--task-id", "explicit-conv-1")
+            self.assertTrue(replayed["replayed"])
+            self.assertEqual(replayed["local_file"], str(low_mp4))
+            for bad_flags in (
+                ("--task-id", "explicit-conv-1", "--vae-variant", "diff", "--quantization", "none"),
+                ("--task-id", "explicit-conv-1", "--vae-variant", "diff", "--quantization", "none", "--force-new"),
+                ("--task-id", "explicit-conv-1", "--vae-variant", "diff"),
+                ("--task-id", "explicit-conv-1", "--quantization", "none"),
+                ("--task-id", "explicit-conv-1", "--offload", "cpu"),
+            ):
+                with self.subTest(cmd_run_mismatch=bad_flags), self.assertRaises(colab.ColabOwnershipError):
+                    run_cli(*bad_flags)
+            self.driver.run.assert_not_called()
+
+            # 2) 旧版账本行（request 缺省质量字段）：历史默认 conv/fp8-cast/auto 兼容重放，传 diff/none 仍拒绝
+            legacy_mp4 = out_dir / "legacy-explicit-1.mp4"
+            legacy_mp4.write_bytes(b"ftypmp42")
+            ledger.create_or_get(
+                task_id="legacy-explicit-1",
+                kind="colab_ltx",
+                idempotency_key="legacy-explicit-1",
+                request={"model": "Lightricks/LTX-2.5-distilled", "prompt": "legacy"},
+                external_meta={"session_name": "vf-ltx-legacy-explicit-1"},
+            )
+            ledger.update("legacy-explicit-1", status="downloaded", local_file=legacy_mp4)
+
+            self.assertTrue(run_cli("--task-id", "legacy-explicit-1")["replayed"])
+            for bad_flags in (
+                ("--task-id", "legacy-explicit-1", "--vae-variant", "diff", "--quantization", "none"),
+                ("--task-id", "legacy-explicit-1", "--offload", "disk"),
+            ):
+                with self.subTest(legacy_cmd_run_mismatch=bad_flags), self.assertRaises(colab.ColabOwnershipError):
+                    run_cli(*bad_flags)
+            self.driver.run.assert_not_called()
 
 
 if __name__ == "__main__":

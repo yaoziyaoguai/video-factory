@@ -168,12 +168,18 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
     const batch = this.batchContextFor(input.runId, input.operation.operationId, input.operation.model);
     const hfToken = resolved.apiKey === "host" ? "" : resolved.apiKey;
     const { execution, mountDrive, modelRevision } = resolved.profile;
+    // 质量参数始终显式传给执行器：执行器默认值变化不得改写已冻结绑定；上一代绑定缺省即 conv + fp8-cast。
+    const qualityArgs = [
+      "--vae-variant", execution?.vaeVariant ?? "conv",
+      "--quantization", execution?.quantization ?? "fp8-cast",
+    ];
     const executionArgs = execution
       ? [
           "--gpu", execution.gpuCandidates[0], "--gpu-fallbacks", execution.gpuCandidates.slice(1).join(","),
           execution.highMemory ? "--high-mem" : "--no-high-mem",
           ...(mountDrive ? ["--mount-drive"] : []),
           ...(execution.driveCacheRoot ? ["--drive-cache-dir", execution.driveCacheRoot] : []),
+          ...qualityArgs,
         ]
       : [
           // 旧版已受理绑定仍用旧卡顺序与原模型/Drive 参数。
@@ -183,6 +189,7 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
           ...((this.options.mountDrive ?? mountDrive) ? ["--mount-drive"] : []),
           ...(this.options.driveCacheDir ? ["--drive-cache-dir", this.options.driveCacheDir] : []),
           "--legacy-drive-cache-path",
+          ...qualityArgs,
         ];
 
     const args = [

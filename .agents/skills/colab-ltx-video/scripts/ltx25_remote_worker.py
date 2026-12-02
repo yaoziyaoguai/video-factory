@@ -966,6 +966,7 @@ def detect_runtime_hardware(torch_mod: Any | None = None) -> dict[str, Any]:
             {
                 "cuda_available": True,
                 "gpu_name": str(props.name),
+                # 保留历史字段名 vram_gb，实际按 1024**3 换算为二进制 GiB（对应上层 usage.colab.vramGiB）。
                 "vram_gb": round(float(props.total_memory) / (1024.0**3), 2),
                 "sm_capability": f"{props.major}.{props.minor}",
             }
@@ -993,24 +994,45 @@ def require_cuda_hardware(
     return hw
 
 
-def validate_generation_request(cfg: dict[str, Any]) -> None:
-    backend = str(cfg.get("backend") or "ltx-pipelines")
-    if backend != "ltx-pipelines":
-        raise ValueError(f"Unsupported backend={backend!r}; only official LTX-2 {LTX2_CODE_VERSION} 'ltx-pipelines' is supported.")
-    quantization = str(cfg.get("quantization") or "fp8-cast")
-    if quantization == "fp8-scaled-mm":
+def _parse_quality_settings(cfg: dict[str, Any]) -> tuple[str, str, str]:
+    """显式解析并校验质量字段：仅 `None`/缺省采用历史默认值，空串/非法类型/非法枚举立即失败。"""
+    raw_vae = cfg.get("vae_variant")
+    if raw_vae is None:
+        vae_variant = "conv"
+    elif isinstance(raw_vae, str) and raw_vae in LTX25_VIDEO_VAE_BY_VARIANT:
+        vae_variant = raw_vae
+    else:
+        raise ValueError(f"Unsupported vae_variant={raw_vae!r}; expected 'conv' or 'diff'.")
+
+    raw_quant = cfg.get("quantization")
+    if raw_quant is None:
+        quantization = "fp8-cast"
+    elif raw_quant == "fp8-scaled-mm":
         raise ValueError(
             "quantization='fp8-scaled-mm' requires pre-quantized F8_E4M3 weights with .weight_scale tensors; "
             "Lightricks/LTX-2.5 BF16 checkpoints require 'fp8-cast' or 'none'."
         )
-    if quantization not in ("fp8-cast", "none"):
-        raise ValueError(f"Unsupported quantization={quantization!r}; expected 'fp8-cast' or 'none'.")
-    offload = str(cfg.get("offload") or "auto")
-    if offload not in ("auto", "none", "cpu", "disk"):
-        raise ValueError(f"Unsupported offload={offload!r}; expected auto/none/cpu/disk.")
-    vae_variant = str(cfg.get("vae_variant") or "conv")
-    if vae_variant not in LTX25_VIDEO_VAE_BY_VARIANT:
-        raise ValueError(f"Unsupported vae_variant={vae_variant!r}; expected 'conv' or 'diff'.")
+    elif isinstance(raw_quant, str) and raw_quant in ("fp8-cast", "none"):
+        quantization = raw_quant
+    else:
+        raise ValueError(f"Unsupported quantization={raw_quant!r}; expected 'fp8-cast' or 'none'.")
+
+    raw_offload = cfg.get("offload")
+    if raw_offload is None:
+        offload = "auto"
+    elif isinstance(raw_offload, str) and raw_offload in ("auto", "none", "cpu", "disk"):
+        offload = raw_offload
+    else:
+        raise ValueError(f"Unsupported offload={raw_offload!r}; expected auto/none/cpu/disk.")
+
+    return vae_variant, quantization, offload
+
+
+def validate_generation_request(cfg: dict[str, Any]) -> None:
+    backend = str(cfg.get("backend") or "ltx-pipelines")
+    if backend != "ltx-pipelines":
+        raise ValueError(f"Unsupported backend={backend!r}; only official LTX-2 {LTX2_CODE_VERSION} 'ltx-pipelines' is supported.")
+    _parse_quality_settings(cfg)
     if bool(cfg.get("enhance_prompt")) and not cfg.get("prompt_enhancer_gemma_root"):
         raise ValueError("enhance_prompt=True on LTX-2.5 (Gemma 4) requires prompt_enhancer_gemma_root in LTX-2 v1.6.3.")
 
@@ -1386,6 +1408,7 @@ class Ltx25PipelineSession:
         self._pipeline: Any = None
         self._pre_ampere_shim_enabled = False
         self._mock_loaded = False
+        self._mock_bound_key: tuple[str, str, str, str, str] | None = None
         self._shots_executed = 0
 
     @property
@@ -1396,6 +1419,8 @@ class Ltx25PipelineSession:
         if self._registry is not None:
             self._registry.clear()
         self._pipeline = self._registry = self._bound_key = None
+        self._mock_loaded = False
+        self._mock_bound_key = None
         gc.collect()
         if self._rt is not None and self._rt["torch"].cuda.is_available():
             self._rt["torch"].cuda.empty_cache()
@@ -1539,14 +1564,20 @@ class Ltx25PipelineSession:
         if not first_frame.is_file():
             raise MissingRequiredAssetError(f"remote_first_frame not found: {first_frame}")
 
+        req_rev = normalize_model_revision(cfg.get("model_revision"))
+        cache_dir = pathlib.Path(str(cfg.get("cache_dir") or "/content/models/ltx-2.5"))
+        vae_variant, quantization, requested_offload = _parse_quality_settings(cfg)
+        mock_key = (str(cache_dir), vae_variant, req_rev, quantization, requested_offload)
+
         self._shots_executed += 1
-        was_warm = self._mock_loaded
+        was_warm = self.warm_reuse and self._mock_loaded and self._mock_bound_key == mock_key
         stage_cb("loading_pipeline")
-        if not self._mock_loaded:
+        if not was_warm:
             t_l0 = time.monotonic()
             time.sleep(0.01)
             model_load_ms = max(1, int(round((time.monotonic() - t_l0) * 1000.0)))
             self._mock_loaded = True
+            self._mock_bound_key = mock_key
         else:
             model_load_ms = 0
 
@@ -1572,8 +1603,6 @@ class Ltx25PipelineSession:
             expected_width=target_w if exact_crop else None,
             expected_height=target_h if exact_crop else None,
         )
-        req_rev = normalize_model_revision(cfg.get("model_revision"))
-        cache_dir = pathlib.Path(str(cfg.get("cache_dir") or "/content/models/ltx-2.5"))
         cache_source = "warm_memory" if was_warm else ("drive_cache" if is_drive_cache_path(cache_dir) else "ephemeral_download")
         return {
             "worker_version": WORKER_VERSION,
@@ -1629,10 +1658,8 @@ class Ltx25PipelineSession:
         env_setup_ms = self._prepare_env()
 
         cache_dir = pathlib.Path(str(cfg.get("cache_dir") or "/content/models/ltx-2.5"))
-        vae_variant = str(cfg.get("vae_variant") or "conv")
+        vae_variant, quantization, requested_offload = _parse_quality_settings(cfg)
         model_revision = normalize_model_revision(cfg.get("model_revision"))
-        quantization = str(cfg.get("quantization") or "fp8-cast")
-        requested_offload = str(cfg.get("offload") or "auto")
         prompt_enhancer_gemma_root = cfg.get("prompt_enhancer_gemma_root")
         token = hf_token if hf_token is not None else cfg.get("hf_token")
 
