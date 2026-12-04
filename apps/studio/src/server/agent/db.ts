@@ -909,6 +909,34 @@ export const MIGRATIONS: readonly {
     `ALTER TABLE additional_media_versions_v35 RENAME TO additional_media_versions`,
     `CREATE INDEX additional_media_versions_binding ON additional_media_versions(binding_json)`,
   ] },
+  { version: 36, statements: [
+    // Google Flow 云端浏览器视频与音乐通道：仅扩展 additional_media 两表 CHECK，
+    // 保留所有历史版本与现有通道，api_key 保持可空（flow-browser 不使用 API Key）。
+    `CREATE TABLE additional_media_settings_v36(
+      channel_id TEXT PRIMARY KEY CHECK (channel_id IN ('openai-image','ark-image','openai-speech','minimax-speech','minimax-video','wan-video','colab-video','flow-video','flow-music')),
+      revision INTEGER NOT NULL CHECK (revision >= 0),
+      display_name TEXT NOT NULL,
+      current_configuration_revision_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `INSERT INTO additional_media_settings_v36(channel_id,revision,display_name,current_configuration_revision_id,updated_at)
+      SELECT channel_id,revision,display_name,current_configuration_revision_id,updated_at FROM additional_media_settings`,
+    `DROP TABLE additional_media_settings`,
+    `ALTER TABLE additional_media_settings_v36 RENAME TO additional_media_settings`,
+    `CREATE TABLE additional_media_versions_v36(
+      configuration_revision_id TEXT PRIMARY KEY,
+      channel_id TEXT NOT NULL CHECK (channel_id IN ('ark-image','minimax-speech','openai-image','openai-speech','minimax-video','wan-video','colab-video','flow-video','flow-music')),
+      binding_json TEXT NOT NULL,
+      profile_json TEXT NOT NULL,
+      api_key TEXT,
+      created_at TEXT NOT NULL
+    )`,
+    `INSERT INTO additional_media_versions_v36(configuration_revision_id,channel_id,binding_json,profile_json,api_key,created_at)
+      SELECT configuration_revision_id,channel_id,binding_json,profile_json,api_key,created_at FROM additional_media_versions`,
+    `DROP TABLE additional_media_versions`,
+    `ALTER TABLE additional_media_versions_v36 RENAME TO additional_media_versions`,
+    `CREATE INDEX additional_media_versions_binding ON additional_media_versions(binding_json)`,
+  ] },
 ];
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {

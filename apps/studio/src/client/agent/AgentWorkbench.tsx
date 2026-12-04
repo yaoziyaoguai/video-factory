@@ -1456,10 +1456,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               </div>
               {canSend ? <div className="agent-composer-footer-meta">
                 {mediaPoolModels.length > 0 ? <span className="agent-composer-default-models" aria-label="当前配置默认模型">
-                  当前配置默认：{(["video", "image", "speech"] as const)
+                  当前配置默认：{(["video", "music", "image", "speech"] as const)
                     .filter(k => mediaPoolModels.some(m => m.kind === k))
                     .map(k => {
-                      const label = { video: "视频", image: "图片", speech: "配音" }[k];
+                      const label = { video: "视频", music: "音乐", image: "图片", speech: "配音" }[k];
                       const def = mediaPoolModels.find(m => m.kind === k && m.isDefault);
                       return `${label} ${def ? `${def.connectionName ? `${def.connectionName}·` : ""}${def.name}` : "每次手动选"}`;
                     })

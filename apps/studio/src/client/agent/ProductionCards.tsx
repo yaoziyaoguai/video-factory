@@ -27,7 +27,7 @@ const RUN_STATE_LABEL = {
   succeeded: "已完成", failed: "未完成", cancelled: "已停止",
 } as const;
 
-const KINDS = { video: "视频", image: "图片", speech: "配音", render: "合成" };
+const KINDS = { video: "视频", music: "音乐", image: "图片", speech: "配音", render: "合成" };
 const FIT_LABEL = { contain_pad: "完整画面留边", cover_crop: "居中裁切", blur_backdrop: "模糊背景" } satisfies Record<RenderFitMode, string>;
 const MOTION_LABEL = { zoom_in: "推近", zoom_out: "拉远", pan: "平移" };
 const OP_STATE_LABEL = { pending: "等待中", running: "进行中", succeeded: "已完成", failed: "未完成", cancelled: "已停止" } as const;
@@ -127,7 +127,22 @@ function renderSummary(parameters: RenderParameters): string {
       : `${parameters.assembly === "narrated_concat" ? "旁白成片" : "旁白定时成片"} · 旁白替换原声`}`;
 }
 function operationSummary(op: OperationSpec): string {
-  if (op.kind === "video") return `${op.parameters.durationSeconds} 秒 · ${op.parameters.aspectRatio} · ${op.parameters.resolution} · ${op.parameters.audioMode === "none" ? "无声" : "原生音频"}`;
+  if (op.kind === "video") {
+    const outputCount = op.externalQuote?.outputCount ?? op.parameters.outputCount;
+    const countLabel = outputCount !== undefined
+      ? (outputCount > 1 ? ` · 页面产出 ${outputCount} 条（取 1 条入库）` : " · 单次产出 1 条")
+      : "";
+    return `${op.parameters.durationSeconds} 秒 · ${op.parameters.aspectRatio} · ${op.parameters.resolution} · ${op.parameters.audioMode === "none" ? "无声" : "原生音频"}${countLabel}`;
+  }
+  if (op.kind === "music") {
+    const outputCount = op.externalQuote?.outputCount ?? op.parameters.outputCount ?? 1;
+    return [
+      op.parameters.format.toUpperCase(),
+      op.parameters.instrumental ? "纯音乐" : undefined,
+      op.parameters.durationSeconds !== undefined ? `${op.parameters.durationSeconds} 秒` : undefined,
+      outputCount > 1 ? `页面产出 ${outputCount} 首（取 1 首入库）` : "单次产出 1 首",
+    ].filter(Boolean).join(" · ");
+  }
   if (op.kind === "render") return renderSummary(op.parameters);
   if (op.kind === "image") return `${op.parameters.aspectRatio} · ${op.parameters.resolution}`;
   return `${op.parameters.voiceId} · ${op.parameters.format}`;
@@ -196,11 +211,11 @@ function VideoAnchors({ spec, works, artifacts, revisions, onOpen }: {
   });
 }
 
-type MediaKind = "image" | "video" | "speech";
+type MediaKind = "image" | "video" | "music" | "speech";
 type MediaOperationSpec = Exclude<OperationSpec, { kind: "render" }>;
 type PoolModelEntry = Bootstrap["models"][number];
 
-const MEDIA_KIND_ORDER: readonly MediaKind[] = ["video", "image", "speech"];
+const MEDIA_KIND_ORDER: readonly MediaKind[] = ["video", "music", "image", "speech"];
 
 function sameBinding(a: ModelBinding | null | undefined, b: ModelBinding | null | undefined): boolean {
   if (!a || !b) return false;
@@ -223,6 +238,7 @@ function modelLabelOf(
   const connectionName = fromSpec?.connectionName ?? fromPool?.connectionName ?? (
     binding.providerId === "ark" ? "火山方舟"
       : binding.providerId === "colab" ? "Google Colab"
+      : binding.providerId === "flow-browser" ? "Google Flow"
       : binding.providerId === "minimax" ? "MiniMax"
       : binding.providerId === "wan" ? "万相"
       : binding.providerId === "openai" ? "OpenAI"
@@ -302,6 +318,9 @@ function operationCompatibilityReason(entry: PoolModelEntry, op: MediaOperationS
   }
   if (op.kind === "image" && cap.aspectRatios?.length && !cap.aspectRatios.includes(op.parameters.aspectRatio)) {
     return `不支持 ${op.parameters.aspectRatio} 画幅 — 请回对话调整`;
+  }
+  if (op.kind === "music" && cap.formats?.length && !cap.formats.includes(op.parameters.format)) {
+    return `仅支持 ${cap.formats.map(f => f.toUpperCase()).join("/")}（当前 ${op.parameters.format.toUpperCase()}）— 请回对话调整`;
   }
   return null;
 }
@@ -479,10 +498,13 @@ function ProposalScope({
         const kindPool = op.kind !== "render" ? poolModels.filter(m => m.kind === op.kind && m.availability === "configured") : [];
         const modelInfo = op.model ? modelLabelOf(op.model, spec, poolModels) : null;
         const isColabOp = op.model?.providerId === "colab" || modelInfo?.externalUnit === "colab_cu";
+        const flowQuote = (op.kind === "video" || op.kind === "music") ? op.externalQuote : undefined;
         return <li key={op.operationId}>
           <strong>{opTitle}</strong><span className="agent-operation-line">{operationSummary(op)}</span>
           <span className="agent-operation-line">
-            {isColabOp
+            {flowQuote
+              ? `本次实时总价 ${flowQuote.credits} ${flowQuote.unit}（页面产出 ${flowQuote.outputCount} ${op.kind === "video" ? "条" : "首"}${flowQuote.outputCount > 1 ? "，只提交 1 次并取 1 份成品" : ""} · 人民币 API ¥0.00） · 最多 1 次`
+              : isColabOp
               ? `每次 ¥0.00 + Colab CU（${COLAB_CU_BASIS}） · 最多 1 次`
               : `每次 ${money(op.quotePerAttempt.amountMinor ?? 0)}（${op.priceKind === "estimate" ? "估价" : "封顶"}） · 最多 ${op.maxCreateAttempts} 次`}
           </span>
@@ -518,9 +540,21 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   const speech = proposal.spec.operations.filter(op => op.kind === "speech");
   const speechMinor = speech.reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
   const colabCount = proposal.spec.operations.filter(op => op.model?.providerId === "colab").length;
+  const flowVideoOps = proposal.spec.operations.filter(
+    (op): op is Extract<OperationSpec, { kind: "video" }> => op.kind === "video" && op.externalQuote?.unit === "flow_video_credits",
+  );
+  const flowVideoCredits = flowVideoOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
+  const flowVideoOutputs = flowVideoOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
+  const flowMusicOps = proposal.spec.operations.filter(
+    (op): op is Extract<OperationSpec, { kind: "music" }> => op.kind === "music" && op.externalQuote?.unit === "flow_music_credits",
+  );
+  const flowMusicCredits = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
+  const flowMusicOutputs = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
   const zeroLocalRender = proposal.spec.operations.some(op => op.kind === "render" && op.quotePerAttempt.amountMinor === 0);
   return <>
     <p className="agent-proposal-price-headline">{estimated ? "估算" : "报价"} {money(totalMinor)} · 本次授权 {money(proposal.spec.maxSpend.amountMinor)}。{estimated ? "估算不代表实际账单或供应商账单封顶。" : "报价不代表实际账单。"}</p>
+    {flowVideoOps.length > 0 ? <p className="agent-model-note agent-flow-video-quote-note">Flow 视频会员实时总报价：{flowVideoCredits} flow_video_credits（{flowVideoOps.length} 次操作，页面产出 {flowVideoOutputs} 条；与音乐积分独立核算，不计入人民币 API 账单）。</p> : null}
+    {flowMusicOps.length > 0 ? <p className="agent-model-note agent-flow-music-quote-note">Flow Music 会员实时总报价：{flowMusicCredits} flow_music_credits（{flowMusicOps.length} 次操作，页面产出 {flowMusicOutputs} 首；与视频积分独立核算，不计入人民币 API 账单）。</p> : null}
     {colabCount > 0 ? <p className="agent-model-note agent-colab-cu-note">算力分开核算：含 {colabCount} 镜 Google Colab 计算单元（{COLAB_CU_BASIS}；不计入厂商人民币账单）。</p> : null}
     {zeroLocalRender ? <p className="agent-model-note">{speech.length ? `本次新配音 ${money(speechMinor)}；` : ""}本地合成 ¥0.00 仅指该操作无媒体供应商费用，其他制作操作与运行成本需分别核对。</p> : null}
     {simulated ? <p className="agent-model-note">模拟媒体，仅验证流程，不发生真实扣费。</p> : null}
@@ -724,16 +758,38 @@ export function ProposalCard({
             const kindPending = ops.some(op => sourceMapHasPending(op.operationId));
             const kindAllDefault = hasPoolSnapshot && ops.every(isOpMatchingDefault);
             const cnyMinor = ops
-              .filter(op => op.model.providerId !== "colab")
+              .filter(op => op.model.providerId !== "colab" && op.model.providerId !== "flow-browser")
               .reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
             const colabOpsCount = ops.filter(op => op.model.providerId === "colab").length;
-            const costText = colabOpsCount === ops.length
-              ? `¥0.00 + Colab CU（${ops.length > 1 ? `${ops.length} 镜，` : ""}${COLAB_CU_BASIS}）`
-              : colabOpsCount > 0
-              ? `${money(cnyMinor)} 估价 + ${colabOpsCount} 镜 Colab CU`
-              : primaryOp.model.providerId === "edge-tts"
-              ? "¥0.00 免费配音"
-              : `${money(cnyMinor)}${ops.some(op => op.priceKind === "estimate") ? " 估价" : ""}`;
+            const flowOps = ops.filter(
+              (op): op is Extract<MediaOperationSpec, { kind: "video" | "music" }> =>
+                (op.kind === "video" || op.kind === "music") && op.model.providerId === "flow-browser" && Boolean(op.externalQuote),
+            );
+            const flowCredits = flowOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
+            const flowOutputs = flowOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
+            const flowUnit = flowOps[0]?.externalQuote?.unit;
+            const costParts: string[] = [];
+            if (cnyMinor > 0 || (colabOpsCount === 0 && flowOps.length === 0)) {
+              costParts.push(
+                primaryOp.model.providerId === "edge-tts" && ops.every(op => op.model.providerId === "edge-tts")
+                  ? "¥0.00 免费配音"
+                  : `${money(cnyMinor)}${ops.some(op => op.model.providerId !== "colab" && op.model.providerId !== "flow-browser" && op.priceKind === "estimate") ? " 估价" : ""}`,
+              );
+            }
+            if (flowOps.length > 0 && flowUnit) {
+              const unitNoun = kind === "video" ? "条" : "首";
+              costParts.push(`${flowCredits} ${flowUnit}（实时网页总价，产出 ${flowOutputs} ${unitNoun}）`);
+            }
+            if (colabOpsCount > 0) {
+              costParts.push(
+                colabOpsCount === ops.length
+                  ? `¥0.00 + Colab CU（${ops.length > 1 ? `${ops.length} 镜，` : ""}${COLAB_CU_BASIS}）`
+                  : `${colabOpsCount} 镜 Colab CU`,
+              );
+            }
+            const costText = flowOps.length === ops.length && flowUnit
+              ? `¥0.00 + ${costParts.join(" + ")}`
+              : costParts.join(" + ");
 
             // 统计同类多镜中的逐镜例外，收起态也常显每个例外的具体连接与型号。
             const baseRev = choosePrimaryRevision(ops, selectionSources, defBinding);
@@ -987,6 +1043,36 @@ function ColabRunEvidence({ run }: { run: Run }) {
   </details>;
 }
 
+function FlowRunEvidence({ run }: { run: Run }) {
+  const ops = run.operations.filter(
+    op => op.usage?.externalUnit === "flow_video_credits" || op.usage?.externalUnit === "flow_music_credits",
+  );
+  if (!ops.length) return null;
+  const videoOps = ops.filter(op => op.usage?.externalUnit === "flow_video_credits");
+  const musicOps = ops.filter(op => op.usage?.externalUnit === "flow_music_credits");
+  return <details className="agent-run-scope"><summary>Flow 会员积分执行证据</summary>
+    {videoOps.length > 0 ? <p>Flow 视频（flow_video_credits）：{videoOps.length} 项操作，与音乐积分独立核算。</p> : null}
+    {musicOps.length > 0 ? <p>Flow Music（flow_music_credits）：{musicOps.length} 项操作，与视频积分独立核算。</p> : null}
+    {ops.map(op => {
+      const usage = op.usage!;
+      const unit = usage.externalUnit!;
+      const flow = usage.flow;
+      const channelLabel = flow?.channel === "flow_music" || unit === "flow_music_credits" ? "Flow Music" : "Flow 视频";
+      const countLabel = flow ? `页面产出 ${flow.outputCount} ${flow.channel === "flow_music" ? "首" : "条"}` : null;
+      // 已持久化的旧操作可能带有推算的 creditsSpent，当前协议没有逐单账单凭证。
+      const quoted = flow ? `确认总报价 ${flow.creditsQuoted} ${unit}` : usage.estimatedExternalAmount !== undefined ? `估算 ${usage.estimatedExternalAmount} ${unit}` : null;
+      const delta = usage.observedBalanceDelta !== undefined ? `观测余额差 ${usage.observedBalanceDelta} ${unit}` : null;
+      const media = usage.mediaDurationMs !== undefined
+        ? `${(usage.mediaDurationMs / 1000).toFixed(1)} 秒${usage.resolution ? ` · ${usage.resolution}` : ""}`
+        : null;
+      return <div key={op.operationId}>
+        <p>{[operationLabel(op, run.operations), channelLabel, countLabel, media].filter(Boolean).join(" · ")}</p>
+        <p>{[quoted, "实扣未知", delta].filter(Boolean).join(" · ")}</p>
+      </div>;
+    })}
+  </details>;
+}
+
 export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], artifacts, revisions, works = [], onRetry }: ScopeProps & {
   run: Run; onCancel: (run: Run) => void; onOpen: (id: string, revisionId: string) => void; simulated: boolean; proposals?: Proposal[]; onRetry?: () => void;
 }) {
@@ -1006,6 +1092,7 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
     {run.issue ? <p role="status">{run.issue.message}</p> : null}
     {run.audioSummary ? <AudioSummaryView summary={run.audioSummary} title="本次制作的声音" /> : null}
     <ColabRunEvidence run={run} />
+    <FlowRunEvidence run={run} />
     <p>{run.finance == null ? "本次制作无供应商费用记账。"
       : run.finance.state === "settled" ? `费用已核对 · ${money(run.finance.settledMinor)}`
       : run.finance.state === "pending_reconciliation"
@@ -1051,7 +1138,7 @@ export function MediaPreview({ content, simulated, onTimeUpdate, initialTime, re
       : content.mimeType.startsWith("image/") ? <img src={url} alt={content.upload?.fileName ?? "图片产出"} onLoad={event => {
         const image = event.currentTarget;
         setDimensions({ blobId: content.blobId, width: image.naturalWidth, height: image.naturalHeight });
-      }} /> : <audio key={url} controls preload="metadata" src={url} aria-label={content.upload || !content.sources?.length ? "音频预览" : "音乐预览"}
+      }} /> : <audio key={url} controls preload="metadata" src={url} aria-label={content.dub ? "配音预览" : content.upload || !content.sources?.length ? "音频预览" : "音乐预览"}
         onTimeUpdate={event => onTimeUpdate?.(event.currentTarget.currentTime)} onLoadedMetadata={event => { if (initialTime) event.currentTarget.currentTime = Math.min(initialTime, event.currentTarget.duration); }} />}
     {content.mimeType.startsWith("image/") && dimensions?.blobId === content.blobId && dimensions.width > 0 && dimensions.height > 0
       ? <span className="agent-stage-muted">实际尺寸 {dimensions.width}×{dimensions.height}</span> : null}

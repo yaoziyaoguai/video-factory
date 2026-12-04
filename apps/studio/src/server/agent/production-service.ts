@@ -91,7 +91,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       | import("../../shared/agent/generated/contracts.js").LegacyProductionSpec;
     // 受理前置条件与投影同一推导（G1-1）：能力/报价漂移、输入漂移、必要认可缺口在此拒绝；
     // blob 存在性、预算复核与目标冻结仍属本受理事务。
-    const blocker = acceptanceBlockerFor(this.db, ownerId, proposal, this.catalog());
+    const blocker = acceptanceBlockerFor(this.db, ownerId, proposal, this.catalog(), now);
     if (blocker) throw new AgentError("PROPOSAL_STALE", blocker.message);
     const modern = "type" in spec;
     const final = spec.operations.find(op => op.operationId === spec.finalOutput.operationId && op.outputSlot === spec.finalOutput.outputSlot);

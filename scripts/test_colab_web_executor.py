@@ -984,6 +984,210 @@ class ColabWebExecutorTest(unittest.TestCase):
                     run_cli(*bad_flags)
             self.driver.run.assert_not_called()
 
+    def test_allocation_unconfirmed_preserves_sanitized_503_timeout_refusal_across_query_and_restart(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="frame-colab-unconfirmed-") as directory:
+            root = pathlib.Path(directory)
+            db_path = root / "tasks.db"
+            colab.ensure_batch_schema(db_path)
+            ledger = colab.TaskLedger(db_path)
+            frame = root / "first.png"
+            frame.write_bytes(b"\x89PNG\r\n\x1a\n")
+            fake_facts = {"sha256": "deadbeef", "width": 1280, "height": 720, "duration_ms": 5000}
+
+            # 1) 真实 H100 400 拒卡后 A100 POST 503（含 Rich 折行与敏感 query/token/cookie/header 混入）
+            secret_token = "hf_SecretTokenShouldNeverLeak987654"
+            secret_oauth = "ya29.a0FakeSecretOAuthTokenDoNotStore"
+            secret_cookie = "SID=FakeCookieSecretValue12345"
+            secret_nbh = "SECRET_NBH_QUERY_PARAM_999"
+            rich_503_stderr = (
+                f"Authorization: Bearer {secret_oauth}\n"
+                f"Cookie: {secret_cookie}\n"
+                "╭───────────────────── Traceback (most recent call last) ──────────────────────╮\n"
+                "│ in new:167                                                                   │\n"
+                "╰──────────────────────────────────────────────────────────────────────────────╯\n"
+                "ColabRequestError: Failed to issue request POST \n"
+                f"https://colab.research.google.com/tun/m/assign?nbh={secret_nbh}&token={secret_token}&variant=GPU&accelerator=\n"
+                "A100&shape=hm: Service Unavailable\n"
+            )
+
+            drv_503 = Mock(spec=colab.ColabCliDriver)
+            drv_503.binary_exists.return_value = True
+            drv_503.list_sessions.return_value = []
+            drv_503.query_usage_cu.return_value = 2535.67
+            drv_503.local_store_entry.return_value = None
+            drv_503.run.side_effect = [
+                colab.ColabCommandError(["new"], 1, "", "[colab] Backend rejected accelerator 'H100'."),
+                colab.ColabCommandError(["new"], 1, "", rich_503_stderr),
+            ]
+
+            submit_argv = [
+                "submit", "--attempt-id", "att-503-1", "--request-identity", "req-503-1",
+                "--run-id", "run-503-batch", "--batch-id", "run-503-batch", "--batch-total-shots", "3", "--shot-seq", "1",
+                "--gpu", "H100", "--gpu-fallbacks", "A100", "--vae-variant", "diff", "--quantization", "none",
+                "--first-frame", str(frame), "--prompt", "fixture", "--hf-token", secret_token,
+            ]
+            with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, ledger, drv_503)), \
+                 patch.object(colab, "verify_media_file", return_value=fake_facts):
+                first = colab.cmd_submit(self.parser.parse_args(submit_argv))
+
+            self.assertEqual(first["state"], "unknown", first)
+            self.assertTrue(first["stableUnknown"])
+            self.assertIsNone(first["providerTaskId"])
+            self.assertEqual(first["allocationError"], {"gpu": "A100", "http_status": 503, "http_method": "POST", "timed_out": False})
+            self.assertIn("A100", first["message"])
+            self.assertIn("HTTP 503", first["message"])
+            self.assertIn("POST", first["message"])
+            self.assertIn("H100（400）", first["message"])
+            self.assertEqual(first["usage"]["externalUnit"], "colab_cu")
+            self.assertEqual(first["usage"]["colab"]["requestedGpu"], "H100")
+            self.assertEqual(first["usage"]["colab"]["refusals"], [{"gpu": "H100", "reason": "accelerator_rejected"}])
+            self.assertEqual(first["usage"]["colab"]["batchSize"], 3)
+            self.assertEqual(drv_503.run.call_count, 2)
+            self.assertTrue(all(call.kwargs["extra_env"]["COLAB_CLI_ASSIGN_RETRIES"] == "0" for call in drv_503.run.call_args_list))
+
+            # 严禁将任何 stderr/URL/query/cookie/token 原文写入账本或返回 JSON
+            raw_db_dump = json.dumps(ledger.get("att-503-1"), ensure_ascii=False) + json.dumps(first, ensure_ascii=False)
+            for forbidden in (secret_token, secret_oauth, secret_cookie, secret_nbh, "https://", "colab.research.google.com", "Traceback", "Service Unavailable"):
+                self.assertNotIn(forbidden, raw_db_dump)
+
+            # 模拟进程重启（全新 TaskLedger 与空活跃实例列表）：正常 query、同任务重放 submit、cancel 必须保持原诊断，
+            # 绝不因 0 活跃实例擅自标 failed，也绝不新增任何分配调用
+            drv_503.run.reset_mock()
+            drv_503.run.side_effect = AssertionError("must not invoke colab new again")
+            restarted_ledger = colab.TaskLedger(db_path)
+            with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, restarted_ledger, drv_503)), \
+                 patch.object(colab, "verify_media_file", return_value=fake_facts):
+                queried = colab.cmd_query(self.parser.parse_args(["query", "--attempt-id", "att-503-1", "--request-identity", "req-503-1"]))
+                replayed = colab.cmd_submit(self.parser.parse_args(submit_argv))
+                cancelled = colab.cmd_cancel(self.parser.parse_args(["cancel", "--attempt-id", "att-503-1", "--request-identity", "req-503-1"]))
+            for obs in (queried, replayed, cancelled):
+                self.assertEqual(obs["state"], "unknown", obs)
+                self.assertTrue(obs["stableUnknown"])
+                self.assertEqual(obs["message"], first["message"])
+                self.assertEqual(obs["allocationError"], first["allocationError"])
+                self.assertEqual(obs["usage"]["colab"]["refusals"], [{"gpu": "H100", "reason": "accelerator_rejected"}])
+            drv_503.run.assert_not_called()
+
+            # 2) 标准 requests.HTTPError（含 503 但无 HTTP 方法，含 Rich 折行与敏感 query）：保留 A100 + 503，不写方法
+            std_http_503_stderr = (
+                "╭───────────────────── Traceback (most recent call last) ──────────────────────╮\n"
+                "│ in assign:446                                                                │\n"
+                "╰──────────────────────────────────────────────────────────────────────────────╯\n"
+                "requests.exceptions.HTTPError: 503 Server Error: Service Unavailable for url: \n"
+                f"https://colab.research.google.com/tun/m/assign?nbh={secret_nbh}&token={secret_token}&accelerator=\n"
+                "A100&shape=hm\n"
+            )
+            drv_nomethod = Mock(spec=colab.ColabCliDriver)
+            drv_nomethod.binary_exists.return_value = True
+            drv_nomethod.list_sessions.return_value = []
+            drv_nomethod.query_usage_cu.return_value = 2535.67
+            drv_nomethod.local_store_entry.return_value = None
+            drv_nomethod.run.side_effect = [
+                colab.ColabCommandError(["new"], 1, "", std_http_503_stderr),
+            ]
+            with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, restarted_ledger, drv_nomethod)), \
+                 patch.object(colab, "verify_media_file", return_value=fake_facts):
+                nomethod_res = colab.cmd_submit(self.parser.parse_args([
+                    "submit", "--attempt-id", "att-503-nomethod", "--gpu", "A100",
+                    "--first-frame", str(frame), "--prompt", "fixture", "--hf-token", secret_token,
+                ]))
+            self.assertEqual(nomethod_res["state"], "unknown")
+            self.assertEqual(nomethod_res["allocationError"], {"gpu": "A100", "http_status": 503, "timed_out": False})
+            self.assertNotIn("http_method", nomethod_res["allocationError"])
+            self.assertIn("A100 分配返回 HTTP 503", nomethod_res["message"])
+            self.assertNotIn("POST", nomethod_res["message"])
+            self.assertNotIn("GET", nomethod_res["message"])
+            for forbidden in (secret_token, secret_nbh, "https://", "Service Unavailable"):
+                self.assertNotIn(forbidden, json.dumps(nomethod_res, ensure_ascii=False))
+
+            # 3) 只有超时（外层子进程超时与终端 ReadTimeout）：精确记录 timed_out=True，不含 http_status/http_method，跨查询保持
+            for att_id, timeout_exc in (
+                ("att-timeout-subproc", colab.ColabCommandError(["new"], 124, "", "", timed_out=True)),
+                ("att-timeout-read", colab.ColabCommandError(
+                    ["new"], 1, "",
+                    "╭───────────────────── Traceback (most recent call last) ──────────────────────╮\n"
+                    "│ in new:167                                                                   │\n"
+                    "╰──────────────────────────────────────────────────────────────────────────────╯\n"
+                    "ReadTimeout: HTTPSConnectionPool(host='colab.research.google.com', port=443): \n"
+                    "Read timed out. (read timeout=40.0)\n",
+                )),
+            ):
+                with self.subTest(timeout_case=att_id):
+                    drv_to = Mock(spec=colab.ColabCliDriver)
+                    drv_to.binary_exists.return_value = True
+                    drv_to.list_sessions.return_value = []
+                    drv_to.query_usage_cu.return_value = 2535.67
+                    drv_to.local_store_entry.return_value = None
+                    drv_to.run.side_effect = [timeout_exc]
+                    with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, restarted_ledger, drv_to)), \
+                         patch.object(colab, "verify_media_file", return_value=fake_facts):
+                        to_res = colab.cmd_submit(self.parser.parse_args([
+                            "submit", "--attempt-id", att_id, "--gpu", "A100",
+                            "--first-frame", str(frame), "--prompt", "fixture", "--hf-token", secret_token,
+                        ]))
+                    self.assertEqual(to_res["state"], "unknown")
+                    self.assertEqual(to_res["allocationError"], {"gpu": "A100", "timed_out": True})
+                    self.assertNotIn("http_status", to_res["allocationError"])
+                    self.assertNotIn("http_method", to_res["allocationError"])
+                    self.assertIn("A100 分配超时", to_res["message"])
+                    drv_to.run.reset_mock()
+                    drv_to.run.side_effect = AssertionError("must not allocate again on query")
+                    with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, colab.TaskLedger(db_path), drv_to)):
+                        to_q = colab.cmd_query(self.parser.parse_args(["query", "--attempt-id", att_id]))
+                    self.assertEqual(to_q["state"], "unknown")
+                    self.assertEqual(to_q["message"], to_res["message"])
+                    self.assertEqual(to_q["allocationError"], to_res["allocationError"])
+                    drv_to.run.assert_not_called()
+
+            # 4) 故意将 503/ReadTimeout 放入查询参数、敏感头、不相关日志行或其它服务 URL：绝不误判状态码/超时，永不存原文
+            for label, bad_stderr in (
+                ("query_param_503", f"ConnectionError: https://colab.research.google.com/tun/m/assign?nbh={secret_nbh}&status=503&reason=Service+Unavailable&timeout=ReadTimeout\n"),
+                ("unrelated_header_and_log_503", f"Authorization: Bearer {secret_oauth} HTTP 503\nCookie: {secret_cookie}; err=503 Service Unavailable\nDEBUG upstream returned 503 Service Unavailable\n"),
+                ("other_service_colab_req_err", "ColabRequestError: Failed to issue request POST https://other.example.com/tun/m/assign: Service Unavailable\n"),
+                ("other_service_http_err", "requests.exceptions.HTTPError: 503 Server Error: Service Unavailable for url: https://other.example.com/api\n"),
+                ("earlier_503_before_other_terminal", "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Service Unavailable\n\nConnectionError: connection reset\n"),
+            ):
+                with self.subTest(non_match=label):
+                    diag = colab.extract_allocation_boundary_diagnostic(
+                        colab.ColabCommandError(["new"], 1, "", bad_stderr),
+                        gpu="A100",
+                    )
+                    self.assertEqual(diag, {"gpu": "A100", "timed_out": False})
+                    self.assertNotIn("http_status", diag)
+                    self.assertNotIn("http_method", diag)
+                    dumped = json.dumps(diag, ensure_ascii=False)
+                    for forbidden in (secret_token, secret_oauth, secret_cookie, secret_nbh, "https://", "Cookie"):
+                        self.assertNotIn(forbidden, dumped)
+
+            # 5) 崩溃后隔离会话库已有归属回执：按原机制恢复而不覆盖/不重分配，且保留已知 H100 拒卡证据
+            rec_ledger = colab.TaskLedger(db_path)
+            rec_ledger.create_or_get(
+                task_id="att-recover-owned",
+                kind="colab_ltx_web",
+                idempotency_key="req-recover-owned",
+                request={"preset": "720p", "execution": {"gpu_candidates": ["H100", "A100"], "high_mem": True, "mount_drive": False, "cache_dir": "/content/models/ltx-2.5"}},
+                external_meta={
+                    "session_name": "vf-att-recover-owned",
+                    "confirmed_endpoint": None,
+                    "allocation_refusals": [{"gpu": "H100", "reason": "accelerator_rejected"}],
+                    "job_launched": False,
+                },
+            )
+            rec_ledger.update("att-recover-owned", status="allocating")
+            drv_rec = Mock(spec=colab.ColabCliDriver)
+            drv_rec.local_store_entry.return_value = {"endpoint": "own-a100-rec", "accelerator": "A100"}
+            recovered = colab.reconcile_interrupted_allocation(
+                drv_rec,
+                rec_ledger,
+                rec_ledger.get("att-recover-owned"),
+                allocation_error={"gpu": "A100", "http_status": 503, "http_method": "POST", "timed_out": False},
+            )
+            self.assertEqual(recovered["status"], "allocated_unlaunched")
+            self.assertEqual(recovered["external_meta"]["confirmed_endpoint"], "own-a100-rec")
+            self.assertEqual(recovered["external_meta"]["gpu"], "A100")
+            self.assertEqual(recovered["external_meta"]["allocation_refusals"], [{"gpu": "H100", "reason": "accelerator_rejected"}])
+            drv_rec.run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

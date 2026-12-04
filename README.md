@@ -25,7 +25,7 @@ Node.js 22 · TypeScript · Fastify · SQLite · React · Pi · FFmpeg · Docker
 
 1. **对话与多版本草稿。** 给出目标，和 Agent 讨论内容。每一步产出的脚本、画面与声音方案、首帧、片段或成片都先进入草稿区，保留 `v1 / v2` 修订供对比和提意见。
 2. **分项认可，不自动扣费。** 只有你点过「认可」的具体版本进入确认区；认可只是保留成果，可以暂不制作，后续改稿也不会覆盖这一版。
-3. **服务端直执与外部调用分流。** 免外部模型计费的服务端剪辑与隔离代码渲染（均在云端 Frame 服务端执行 FFmpeg 与渲染环境，无需打开个人电脑上的剪辑软件）按你明确提出的范围直接执行；凡涉及新生成图片、视频或配音（含免费配音），先在制作提案卡里展示具体连接、型号、音色与分列费用（厂商人民币估价、Google Colab `CU` 或 `¥0.00` 免费配音），你可一键沿用默认，也可在卡内整批或逐镜切换型号后再授权执行。
+3. **服务端直执与外部调用分流。** 免外部模型计费的服务端剪辑与隔离代码渲染（均在云端 Frame 服务端执行 FFmpeg 与渲染环境，无需打开个人电脑上的剪辑软件）按你明确提出的范围直接执行；凡涉及新生成图片、视频、独立音乐或配音（含免费配音），先在制作提案卡里展示具体连接、型号、音色、产出数量与分列费用（厂商人民币估价、Google Colab `CU`、Google Flow 实时网页积分 `flow_video_credits` / `flow_music_credits` 或 `¥0.00` 免费配音），你可一键沿用默认，也可在卡内整批或逐镜切换型号后再授权执行。
 4. **冻结运行与定稿入库。** 受理时锁定本版输入与模型连接修订，继续聊天或改默认都不会改写这次任务。生成的视频先回到草稿区供审片，满意后明确「定稿并入库」，成片、对应文稿、实际采用的素材版本与制作工程包一起归档，随时可带回新对话复用。
 
 ![从对话构思、草稿审阅、认可保留到服务端直执或提案确认门、后台冻结制作与定稿入库的完整闭环](docs/images/readme/creative-workflow.svg)
@@ -71,7 +71,7 @@ Frame 服务端是一个 Node.js 应用：Fastify 负责 HTTP 与 SSE，SQLite �
 | Pi 运行时与工具 | 上下文管理、Skill 加载、把业务能力交给模型调用 | `pi-runtime.ts`、`pi-tools.ts` |
 | 领域与授权服务 | 草稿修订、认可、提案、确定性换绑重算、授权冻结、作品库 | `artifact-store.ts`、`creative-work.ts`、`production-service.ts` |
 | ProductionWorker | 外部通道请求、异步轮询、账单与算力事实登记 | `production-worker.ts`、`production-store.ts` |
-| 媒体执行网关 | 图片、视频、配音各自的请求与回执解析 | `image-generation.ts`、`ark-media.ts`、`wan-video.ts`、`minimax-video.ts`、`colab-ltx-video.ts`、`minimax-speech.ts`、`openai-speech.ts`、`edge-speech.ts` |
+| 媒体执行网关 | 图片、视频、音乐、配音各自的请求与回执解析 | `image-generation.ts`、`ark-media.ts`、`wan-video.ts`、`minimax-video.ts`、`colab-ltx-video.ts`、`flow-browser-media.ts`、`minimax-speech.ts`、`openai-speech.ts`、`edge-speech.ts` |
 | 服务端媒体合成 | 云端容器内 FFmpeg 渲染、离线字幕识别 | `local-render.ts`、`subtitle-service.ts` |
 | 免费服务与素材 | 免费配音设置、公开授权素材、音乐与选题检索 | `free-service-settings.ts`、`stock-providers.ts` |
 | 隔离执行客户端 | 经 Unix 域套接字调用宿主机创作宿主 | `creative-runner.ts` |
@@ -148,19 +148,26 @@ npm run studio:build
 STUDIO_DEV=1 STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 npm run studio:start
 ```
 
-浏览器打开 [本机工作台](http://127.0.0.1:4478/agent)。首次在「模型配置」填写你自己的连接，为文本选择「当前使用」型号，为图片、视频、配音启用模型池并按需设置默认值。可在「免费服务」启用免费配音、素材、音乐和选题来源，在「Skill 管理」查看内置的 `video-generation`、`colab-ltx-video`、`travel-prompt-kit` 或安装扩展。聊天需要已配置的文本模型；新生成媒体需要池内可用型号并经提案确认。空数据库不会带入任何人的密钥、会话或素材。
+浏览器打开 [本机工作台](http://127.0.0.1:4478/agent)。首次在「模型配置」填写你自己的连接，为文本选择「当前使用」型号，为图片、视频、配音启用模型池并按需设置默认值。可在「免费服务」启用免费配音、素材、音乐和选题来源，在「Skill 管理」查看内置的 `video-generation`、`colab-ltx-video`、`flow-video`、`flow-music`、`travel-prompt-kit` 或安装扩展。聊天需要已配置的文本模型；新生成媒体需要池内可用型号并经提案确认。空数据库不会带入任何人的密钥、会话或素材。
 
 ### 媒体模型池、默认值与制作前确认
 
 1. **在「模型配置」管理模型池与默认值**
    - **文本模型**：保留单个「当前使用」型号，对话回合直接调用。
-   - **图片 / 视频 / 配音模型池**：同一类别可同时启用多个连接与型号进入池中（同型号多账号按连接名称独立区分，不互相覆盖）。每类至多设一个**默认模型**（新提案自动预填），也可点击「取消默认」留空（新提案进入待选态，选定后方可开始）。
+   - **媒体模型池（图片 / 视频 / 音乐 / 配音）**：同一类别可同时启用多个连接与型号进入池中（同型号多账号按连接名称独立区分，不互相覆盖）。每类至多设一个**默认模型**（新提案自动预填），也可点击「取消默认」留空（新提案进入待选态，选定后方可开始）。独立音乐模型位于独立的「**音乐模型**」池，生成 `music` 独立音频并可直接播放或接入 `mixed_concat` 混音，不混入配音与旁白字幕管线。
    - **配音池与免费配音三态互通**：在「免费服务」开启 `Edge 免费配音` 后，它会与已启用的 OpenAI / MiniMax 付费语音并列出现在配音池中，可在「付费默认 ↔ Edge 免费默认 ↔ 无默认」之间直接切换。
-   - **接入可选的 Google Colab（`LTX-2.5`）视频通道**：在「模型配置 → 连接配置」新建协议为 `Google Colab (LTX-2.5)` 的连接并勾选启用 `Lightricks/LTX-2.5-distilled`（当前已适配规格：**单张冻结首帧图 + 动作提示词、`720p`、固定 `5` 秒、`16:9` 或 `9:16`、`native` 或 `none` 音频**；同一提案内多个 Colab 镜头自动驻留内存热复用，末镜完成或取消时释放实例）。API Key 可填写已同意 [`Lightricks/LTX-2.5`](https://huggingface.co/Lightricks/LTX-2.5) 门控协议的 Hugging Face Read Token（`hf_...`，服务端静态加密保存），或在运行环境已存有宿主凭据时填非敏感占位值 `host`。实际执行需服务端环境安装官方 [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)（`colab`，可通过 `COLAB_CLI_BIN` 指定路径）并完成一次 Google Colab OAuth 授权（可运行 `python3 scripts/ultra_config.py setup` 按提示用浏览器完成远程授权）；未安装或未授权时，厂商 API 与免费配音不受影响，选中 Colab 会在申请 GPU 前以 `¥0.00` 明确返回缺失原因。
+   - **三类 Google 会员/算力网页通道（均需经提案卡显式确认，与人民币 API 账单严格分列，均不自动回退公开付费 API）**：
+     1. **Google Colab（`LTX-2.5` 视频）**：在「模型配置 → 连接配置」新建协议为 `Google Colab (LTX-2.5)` 的连接并勾选启用 `Lightricks/LTX-2.5-distilled`（适配规格：**单张冻结首帧图 + 动作提示词、`720p`、固定 `5` 秒、`16:9` 或 `9:16`、`native` 或 `none` 音频**；同批多镜热复用实例，结束或取消时释放）。按显卡与实际运行时长消耗 Colab 计算单元（`CU`），人民币 API 费用为 `¥0.00`。API Key 填已同意 [`Lightricks/LTX-2.5`](https://huggingface.co/Lightricks/LTX-2.5) 门控协议的 Hugging Face Read Token（`hf_...`），或填非敏感占位值 `host` 复用宿主机凭据。
+     2. **Google Flow 视频（`omni-flash-1.2`）**：在「模型配置 → 连接配置」新建 `Google Flow (云端浏览器)` 连接，无需填写 API Key，再在「视频模型」启用 `Omni Flash 1.2`。北京入口单步支持原生 `720p`、固定 8 秒，画幅可选 `16:9` 或 `9:16`；`1080p` 需另行放大。纯文本可用。当前无法核实网页槽位是否收到指定图片，含首帧、尾帧或参考图的请求会在提交前被拦截。默认示例为 `720p`、8 秒、`16:9`、1 份，北京页面一次实时报价为 **24 网页积分**。每次提交前，确认卡按所选型号和参数展示网页当次总价（`flow_video_credits`）与实际份数。若网页固定返回多份，只提交一次，从中选取一份成片。人民币 API 费用为 `¥0.00`。
+     3. **Google Flow Music（`flow-lyria`，北京隔离云端浏览器 UDS 通道）**：复用同一条 `Google Flow (云端浏览器)` 连接，在「音乐模型」勾选启用 `Google Flow Music (Lyria)`（`flow-lyria`，支持 `WAV` / `MP3`、可选纯音乐与目标时长）。实时总报价独立按 `flow_music_credits` 展示，与 `flow_video_credits` 严格分开核算，只有官方网页可读到本次总价时才能创建提案。`MEMBER` 仅表示会员身份，套餐估算和事后余额差均不能作为下次报价。只有用户单独明确授权一次金额未知的原生网页试曲时，才可执行该次试曲。下载音频后，可通过常规外部音频上传导入同一 Frame 对话，来源显示为 `user_upload`。后续订单须重新核价并取得授权。生成的音频为标准 `audio` 产物（支持 HTTP Range 206 播放与混音合成），绝不走 `speech` 配音或字幕管线。
+   - **需要登录或核查 Google 账号时的操作**：
+     - **Colab OAuth 过期或未授权**：不发起 GPU 申请，按下方容器内 `ultra_config.py` 命令重新完成本人浏览器授权即可。
+     - **Flow 视频恢复**：已提交的视频沿原任务号查询。即使完成卡改名，也须在原项目中唯一核对成片，再下载、校验并回传 MP4。匹配有歧义时保持待核对（`unknown`），不重新提交。
+     - **Flow 登录与报价**：北京隔离浏览器复用持久资料卷中的登录状态。首次登录、会话过期或 Google 要求核验时，账号持有人按运维说明用 `scripts/flow_browser_login.sh attach` 接入已有窗口，完成后执行 `detach`。Mac 断开后，北京浏览器仍可独立运行。遇到 `AUTH_REQUIRED` 或 `QUOTE_UNAVAILABLE` 时，Frame 阻止新提案，不扣费。[Flow 浏览器运维说明](docker/flow-browser.md)
 
 2. **在对话与制作确认卡选择厂商或具体 Colab 模型**
    - **提前查看与对话点名**：对话输入框底部常驻只读「当前配置默认」摘要；你在消息中明确点名连接名、厂商或选用 `colab-ltx-video` 技能时，提案会优先绑定对应通道（若该通道未启用或缺少单张首帧等必要条件，Agent 会如实说明并列出池内可用项，绝不暗自替换成其他厂商）。
-   - **一键沿用默认**：收到制作提案卡后，首屏无展开下拉框，直接展示本次涉及类别的 `连接名 · 型号名`、`默认` 标识、配音音色以及分开核算的费用（厂商人民币估价、Google Colab `CU` 或 `¥0.00` 免费配音），核对无误点一次「**使用默认模型并开始制作**」即可启动。
+   - **一键沿用默认**：收到制作提案卡后，首屏无展开下拉框，直接展示本次涉及类别的 `连接名 · 型号名`、`默认` 标识、配音音色、产出数量以及分开核算的费用（厂商人民币估价、Google Colab `CU`、Google Flow 实时网页积分 `flow_video_credits` / `flow_music_credits` 或 `¥0.00` 免费配音），核对无误点一次「**使用默认模型并开始制作**」即可启动。
    - **按类或单镜临时换型**：点击「**调整模型**」可整批切换某类别的连接/型号或配音音色；展开「**查看制作范围**」可针对单个镜头独立改用具体 Colab 连接或其他厂商（不满足该镜参数边界的型号会置灰注明原因，收起后仍常显单镜例外与「方案原默认」）。每次调整由服务端确定性重算报价并刷新按钮为「**按本次选择开始制作**」，也可随时点「**恢复本方案默认**」。
 
 3. **线上服务器（Docker 容器）使用前需要的配置**
@@ -173,6 +180,9 @@ STUDIO_DEV=1 STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 npm run studio:start
         docker exec -it video_factory_prod python3 scripts/ultra_config.py google-auth-code
         ```
      2. 登录网页「模型配置 → 连接配置」新建 `Google Colab (LTX-2.5)` 连接并勾选启用 `Lightricks/LTX-2.5-distilled`，API Key 填入已同意门控协议的 Hugging Face Read Token（`hf_...`，服务端加密存储；也可经 `docker exec -i video_factory_prod python3 scripts/ultra_config.py set-hf --stdin` 写入持久卷后在网页填 `host`）。未完成账号授权前，线上厂商 API 与免费配音完全不受影响，仅在选中 Colab 时于申请 GPU 前以 `¥0.00` 明确提示未授权。
+   - **线上启用可选的 Google Flow（视频 + 音乐）云端浏览器侧车**：主站 [`docker/docker-compose.prod.yml`](docker/docker-compose.prod.yml) 默认将 `AGENT_FLOW_BROWSER_SOCKET` 留空，未启用侧车的普通部署可照常启动且不受影响。需要接入时，按 [`docker/flow-browser.md`](docker/flow-browser.md) 启动独立的北京隔离浏览器侧车，将仅含受限 UDS 套接字的共享卷 `frame_flow_browser_api`（与浏览器配置卷 `flow_profile`、人工登录卷 `flow_vnc` 彻底隔离，零公网/TCP 端口）以只读 `:ro` 挂入主站 `/run/frame-flow-api`，并在主站环境变量配置 `AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock`；随后在网页「模型配置」添加 `Google Flow (云端浏览器)` 连接（不填 API Key）并分别在「视频模型」「音乐模型」勾选启用即可。
+
+     侧车默认使用 Docker 的 DNS。需要使用既有 VPN 的解析器时，在侧车发布环境设置 `FLOW_BROWSER_DNS`，每次发布都在基础文件之后加载 `docker/flow-browser.dns.compose.yml`。[侧车 DNS 的启用、检查与回滚](docker/flow-browser.md#可选侧车-dns)
 
 想看最近适合拍什么，可在「免费服务 → 视频选题」配置国内平台榜单：填入可访问的 NewsNow 地址，选用抖音、快手和 B 站预设并保存。自托管本机联调榜单服务时，先启动 Docker，再运行 `make setup-local-trends`，本机 Frame 可使用 `http://127.0.0.1:4444`（私网地址需 `STUDIO_DEV=1` 或 `NEWSNOW_ALLOW_PRIVATE_NETWORK=1` 显式放行）。只聊选题不会开始制作。
 
@@ -181,6 +191,7 @@ STUDIO_DEV=1 STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 npm run studio:start
 服务端相关环境变量：
 
 - `AGENT_EDGE_TTS_PYTHON`：免费配音客户端的 Python 解释器命令，默认 `python3`；容器镜像内已指向专用虚拟环境。
+- `AGENT_FLOW_BROWSER_SOCKET`：可选；指向北京隔离 Google Flow 云端浏览器侧车的本机 Unix Domain Socket 绝对路径（如 `/run/frame-flow-api/flow.sock`）。默认留空，未配置时普通部署照常运行，Flow 通道不可用且绝不回退公开计费 API。
 - `COLAB_CLI_BIN` / `COLAB_CLI_AUTH`：可选；生产镜像默认指向 `/opt/frame-colab/venv/bin/colab`，裸机自托管时可指定其他路径或认证模式（如 `oauth2`、`adc`）。
 - `NEWSNOW_ALLOW_PRIVATE_NETWORK=1`：允许 NewsNow 地址指向环回或私网段（仅本机联调使用）。
 - `STUDIO_DEV=1`：开发模式，放行上述私网地址并启用本机开发入口行为。

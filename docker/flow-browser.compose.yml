@@ -1,6 +1,8 @@
 # 独立的隔离 Linux Flow 浏览器服务（P0）。
 # 独立于主站 docker-compose.prod.yml 与禁网创作 runner，不挂载 /data/factory、Docker socket 或创作 socket。
-# 常态服务零对外端口（无公网 VNC、无公共 CDP、无绕地区代理）；私有人工登录由 scripts/flow_browser_login.sh 按需经 SSH 环回隧道拉起。
+# 常驻同一个原生 Chromium，零对外端口、零 TCP 监听（无公网 VNC、无公共 CDP、无绕地区代理）；
+# 人工接入经 scripts/flow_browser_login.sh attach/detach 轮换一次性口令，再用 SSH 转发宿主机上的 VNC Unix socket。
+# 首次部署前在宿主机生成卷外密钥环口令文件（属主 1002、0400），见 docker/flow-browser.md。
 services:
   flow-browser:
     build:
@@ -10,7 +12,7 @@ services:
         DEBIAN_MIRROR: ${DEBIAN_MIRROR:-}
         FLOW_BROWSER_CHANNEL: ${FLOW_BROWSER_CHANNEL:-chromium}
     image: ${FLOW_BROWSER_IMAGE:-frame-flow-browser:p0}
-    container_name: frame_flow_browser
+    container_name: ${FLOW_BROWSER_CONTAINER:-frame_flow_browser}
     restart: unless-stopped
     init: true
     user: "1002:1002"
@@ -19,12 +21,31 @@ services:
       FLOW_PROFILE: ${FLOW_PROFILE:-cloud-1}
       FLOW_BROWSER_CHANNEL: ${FLOW_BROWSER_CHANNEL:-chromium}
       ULTRA_MEDIA_STATE_DIR: /var/lib/frame-flow/state
+      FLOW_BROWSER_API_SOCKET: /run/frame-flow-api/flow.sock
+      FLOW_BROWSER_API_SOCKET_MODE: ${FLOW_BROWSER_API_SOCKET_MODE:-0666}
       DISPLAY: ":99"
       # 可选：人工下载后通过 Frame 正式 HTTP API 导入（不挂载 Frame 数据库或密文目录）
       FRAME_BASE_URL: ${FRAME_BASE_URL:-}
       FRAME_UI_ORIGIN: ${FRAME_UI_ORIGIN:-}
     volumes:
-      - flow_profile:/var/lib/frame-flow
+      - type: volume
+        source: flow_profile
+        target: /var/lib/frame-flow
+      # VNC 只在该卷内的 Unix socket 上；宿主机路径由 flow_browser_login.sh attach 打印，供 ssh -L 转发。
+      - type: volume
+        source: flow_vnc
+        target: /run/flow-vnc
+      # Frame 主站受限 UDS 执行桥独立卷（主站只读挂入 /run/frame-flow-api:ro，与 flow_profile / flow_vnc 彻底分离）。
+      - type: volume
+        source: flow_api
+        target: /run/frame-flow-api
+      # gnome-keyring 解锁口令：卷外宿主机文件只读挂入；显式禁止 create_host_path，防止缺失文件时静默创建同名目录。
+      - type: bind
+        source: ${FLOW_KEYRING_SECRET_FILE:-/etc/frame-flow-browser/keyring.secret}
+        target: /run/secrets/flow-keyring
+        read_only: true
+        bind:
+          create_host_path: false
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=256m,mode=1777
@@ -42,7 +63,7 @@ services:
     mem_limit: 1536m
     cpus: "1.5"
     pids_limit: 512
-    stop_grace_period: 20s
+    stop_grace_period: 25s
     logging:
       driver: json-file
       options:
@@ -51,4 +72,8 @@ services:
 
 volumes:
   flow_profile:
-    name: frame_flow_browser_profile
+    name: ${FLOW_PROFILE_VOLUME:-frame_flow_browser_profile}
+  flow_vnc:
+    name: ${FLOW_VNC_VOLUME:-frame_flow_browser_vnc}
+  flow_api:
+    name: ${FLOW_BROWSER_API_VOLUME:-frame_flow_browser_api}

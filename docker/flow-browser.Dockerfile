@@ -12,20 +12,27 @@ RUN set -eux; \
     fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
+        at-spi2-core \
         ca-certificates \
         curl \
+        dbus-bin \
+        dbus-daemon \
         dbus-x11 \
         ffmpeg \
         fonts-liberation \
         fonts-wqy-microhei \
+        gnome-keyring \
         gnupg \
+        libsecret-1-0 \
         openbox \
         procps \
+        python3-pyatspi \
         tigervnc-standalone-server \
         tigervnc-tools \
         util-linux \
         x11-utils \
-        xvfb; \
+        xclip \
+        xdotool; \
     rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
@@ -49,10 +56,12 @@ RUN set -eux; \
         echo "Unsupported FLOW_BROWSER_CHANNEL=${FLOW_BROWSER_CHANNEL} (expected chromium or chrome)" >&2; \
         exit 1; \
     fi; \
-    command -v Xvnc vncpasswd Xvfb openbox flock ffprobe xdpyinfo >/dev/null; \
+    command -v Xvnc vncpasswd vncconfig openbox flock ffprobe xdpyinfo dbus-daemon dbus-send gnome-keyring-daemon xdotool xclip /usr/bin/python3 >/dev/null; \
+    /usr/bin/python3 -c "import pyatspi"; \
     rm -rf /var/lib/apt/lists/*
 
-# 专用非 root 身份（UID/GID 1002，与 Frame 主站 1001 和创作 runner 彻底隔离）
+# 专用非 root 身份（UID/GID 1002，与 Frame 主站 1001 和创作 runner 彻底隔离）；
+# /run/frame-flow-api 为 0755 独立 UDS 卷挂载点，供主站 1001 只读挂入连接 flow.sock（与 profile/vnc 卷彻底分离）。
 RUN groupadd -g 1002 flowbrowser \
     && useradd -u 1002 -g flowbrowser -d /var/lib/frame-flow/home -s /usr/sbin/nologin flowbrowser \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /var/lib/frame-flow \
@@ -63,19 +72,38 @@ RUN groupadd -g 1002 flowbrowser \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /var/lib/frame-flow/home \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /var/lib/frame-flow/xdg \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /var/lib/frame-flow/xdg/config \
-    && install -d -o flowbrowser -g flowbrowser -m 0700 /run/flow-browser
+    && install -d -o flowbrowser -g flowbrowser -m 0700 /run/flow-browser \
+    && install -d -o flowbrowser -g flowbrowser -m 0700 /run/flow-vnc \
+    && install -d -o flowbrowser -g flowbrowser -m 0755 /run/frame-flow-api
 
 COPY docker/flow-browser-entrypoint.sh /opt/frame-flow/entrypoint.sh
-COPY scripts/ultra_media_common.py scripts/flow_browser_p0.py /opt/frame-flow/scripts/
-RUN chmod 0555 /opt/frame-flow/entrypoint.sh /opt/frame-flow/scripts/flow_browser_p0.py \
-    && chmod 0444 /opt/frame-flow/scripts/ultra_media_common.py
+COPY scripts/ultra_media_common.py \
+     scripts/flow_browser_contract.py \
+     scripts/flow_browser_p0.py \
+     scripts/flow_browser_api.py \
+     scripts/flow_browser_ui.py \
+     /opt/frame-flow/scripts/
+RUN chmod 0555 /opt/frame-flow/entrypoint.sh \
+               /opt/frame-flow/scripts/flow_browser_p0.py \
+               /opt/frame-flow/scripts/flow_browser_api.py \
+    && chmod 0444 /opt/frame-flow/scripts/ultra_media_common.py \
+                  /opt/frame-flow/scripts/flow_browser_contract.py \
+                  /opt/frame-flow/scripts/flow_browser_ui.py
+
+# 关闭 Debian Chromium 浏览器级账号同步与 DICE（避免无 Google OAuth 密钥时重启触发 AccountReconcilor /Logout 清空 GAIA Cookie）；
+# 仅写入 Debian chromium 受管策略路径，保留网页端正常 Google 登录 Cookie（Gaia cookies state: Allowed）。
+RUN install -d -m 0755 /etc/chromium/policies/managed
+COPY docker/flow-browser-policy.json /etc/chromium/policies/managed/frame-flow.json
+RUN chmod 0644 /etc/chromium/policies/managed/frame-flow.json
 
 ENV PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/frame-flow:/opt/frame-flow/scripts \
     LANG=C.UTF-8 \
     STUDIOWRIGHT_HOME=/var/lib/frame-flow \
     FLOW_PROFILE=cloud-1 \
     FLOW_BROWSER_CHANNEL="${FLOW_BROWSER_CHANNEL}" \
     ULTRA_MEDIA_STATE_DIR=/var/lib/frame-flow/state \
+    FLOW_BROWSER_API_SOCKET=/run/frame-flow-api/flow.sock \
     HOME=/var/lib/frame-flow/home \
     XDG_CONFIG_HOME=/var/lib/frame-flow/xdg/config \
     XDG_CACHE_HOME=/tmp/flow-browser-cache \

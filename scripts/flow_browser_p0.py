@@ -23,6 +23,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -284,6 +285,136 @@ def inspect_runtime(
     }
 
 
+def _proc_is_non_zombie(pid_dir: pathlib.Path) -> bool:
+    try:
+        for line in (pid_dir / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("State:"):
+                state = line.split(":", 1)[1].strip()[:1]
+                return bool(state) and state != "Z"
+    except OSError:
+        return False
+    return False
+
+
+def browser_main_pids(profile_dir: pathlib.Path) -> list[int]:
+    """PIDs of live (non-zombie) browser main processes on `profile_dir` (child processes carry `--type=`)."""
+    proc_root = pathlib.Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    marker = f"--user-data-dir={profile_dir}"
+    pids: list[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit() or not _proc_is_non_zombie(entry):
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        # Linux Chromium 会用空格重写 /proc/<pid>/cmdline，统一将 NUL 与空白切分为独立参数并排除 crashpad/辅助壳。
+        tokens = raw.replace(b"\0", b" ").decode("utf-8", errors="replace").split()
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0]).lower()
+        if ("chrom" in exe) and ("crashpad" not in exe) and marker in tokens and not any(
+            tok.startswith("--type=") for tok in tokens
+        ):
+            pids.append(int(entry.name))
+    return sorted(pids)
+
+
+def browser_profile_pids(profile_dir: pathlib.Path) -> list[int]:
+    """All live (non-zombie) Chromium processes bound to `profile_dir` (main + NetworkService + StorageService + renderers)."""
+    proc_root = pathlib.Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    marker = f"--user-data-dir={profile_dir}"
+    pids: list[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit() or not _proc_is_non_zombie(entry):
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        tokens = raw.replace(b"\0", b" ").decode("utf-8", errors="replace").split()
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0]).lower()
+        if "chrom" in exe and marker in tokens:
+            pids.append(int(entry.name))
+    return sorted(pids)
+
+
+def graceful_close_browser(*, profile_dir: pathlib.Path, timeout_s: float = 15.0) -> dict[str, Any]:
+    """Send SIGHUP to Chromium main process and wait for main + NetworkService/StorageService exit.
+
+    Upstream `chrome/browser/chrome_browser_main_posix.cc` routes SIGHUP to `chrome::AttemptExit()`
+    (normal shutdown + SQLite Cookie flush, `exit_type = "Normal"`), whereas SIGTERM triggers
+    `chrome::SessionEnding()` fast-exit and loses uncommitted cookies (<30s).
+    """
+    initial = browser_profile_pids(profile_dir)
+    if not initial:
+        return {
+            "ok": True,
+            "clean_exit": True,
+            "forced_kill": False,
+            "already_stopped": True,
+            "signal": "SIGHUP",
+            "signaled_pids": [],
+            "elapsed_s": 0.0,
+        }
+
+    t0 = time.monotonic()
+    signaled: set[int] = set()
+    while time.monotonic() - t0 < timeout_s:
+        remaining = browser_profile_pids(profile_dir)
+        if not remaining:
+            elapsed = round(time.monotonic() - t0, 3)
+            prefs_path = profile_dir / "Default" / "Preferences"
+            exit_type: str | None = None
+            if prefs_path.is_file():
+                try:
+                    prefs_obj = json.loads(prefs_path.read_text(encoding="utf-8"))
+                    prof_obj = prefs_obj.get("profile") if isinstance(prefs_obj, dict) else None
+                    raw_exit = prof_obj.get("exit_type") if isinstance(prof_obj, dict) else None
+                    exit_type = raw_exit if isinstance(raw_exit, str) else None
+                except (OSError, ValueError):
+                    exit_type = None
+            clean = exit_type in (None, "Normal")
+            return {
+                "ok": clean,
+                "clean_exit": clean,
+                "forced_kill": False,
+                "signal": "SIGHUP",
+                "signaled_pids": sorted(signaled),
+                "exit_type": exit_type,
+                "elapsed_s": elapsed,
+            }
+        for pid in browser_main_pids(profile_dir):
+            if pid not in signaled:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGHUP)
+                signaled.add(pid)
+        time.sleep(0.05)
+
+    lingering = browser_profile_pids(profile_dir)
+    for pid in lingering:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline and browser_profile_pids(profile_dir):
+        time.sleep(0.05)
+    return {
+        "ok": False,
+        "clean_exit": False,
+        "forced_kill": True,
+        "signal": "SIGHUP",
+        "signaled_pids": sorted(signaled),
+        "killed_pids": lingering,
+        "elapsed_s": round(time.monotonic() - t0, 3),
+    }
+
+
 def probe_public_homepage(url: str, timeout_s: float = 15.0) -> dict[str, Any]:
     """Unauthenticated HTTP status check only; 200 does NOT prove account eligibility or pricing."""
     req = urllib.request.Request(url, method="GET", headers={"User-Agent": "Frame-Flow-P0-Preflight/1.0"})
@@ -375,7 +506,7 @@ def begin_p0_attempt(
     if auth_state != "signed_in":
         raise FlowStopGate(
             "AUTH_REQUIRED",
-            f"Account state is {auth_state!r}; complete private SSH login via scripts/flow_browser_login.sh and pass --auth-state signed_in only after visual confirmation.",
+            f"Account state is {auth_state!r}; sign in via `scripts/flow_browser_login.sh attach` over the private SSH tunnel and pass --auth-state signed_in only after visual confirmation.",
             details={"channel": channel, "auth_state": auth_state, "verification_source": "manual_operator_observation"},
         )
     if region_state == "blocked":
@@ -763,6 +894,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     st = sub.add_parser("status", parents=[common], help="List P0 video/music ledger tasks by credit unit")
     st.add_argument("--limit", type=int, default=20)
+
+    gc = sub.add_parser(
+        "graceful-close-browser",
+        parents=[common],
+        help="Send SIGHUP to Chromium main process and wait for NetworkService/StorageService exit",
+    )
+    gc.add_argument("--timeout", type=float, default=15.0)
     return parser
 
 
@@ -777,10 +915,31 @@ def main(argv: list[str] | None = None) -> int:
             if args.state_dir is not None
             else DEFAULT_STATE_DIR
         )
+        if args.command == "graceful-close-browser":
+            pdir = resolve_profile_dir(args.profile, args.studiowright_home)
+            res = graceful_close_browser(profile_dir=pdir, timeout_s=args.timeout)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if (res["clean_exit"] and not res["forced_kill"]) else 1
         if args.command == "healthcheck":
             rt = inspect_runtime(profile=args.profile, home_override=args.studiowright_home, channel=args.browser_channel)
-            print(json.dumps({"ok": rt["local_runtime_ready"], "runtime": rt}, ensure_ascii=False, indent=2))
-            return 0 if rt["local_runtime_ready"] else 1
+            # 常驻侧车必须恰好有一个使用该 profile 的浏览器主进程，且若启用了 UDS 入口则 socket 必须就绪。
+            main_pids = browser_main_pids(pathlib.Path(rt["profile_dir"]))
+            api_sock_raw = (os.environ.get("FLOW_BROWSER_API_SOCKET") or "").strip()
+            api_sock_ready = pathlib.Path(api_sock_raw).is_socket() if api_sock_raw else True
+            ok = rt["local_runtime_ready"] and len(main_pids) == 1 and api_sock_ready
+            print(
+                json.dumps(
+                    {
+                        "ok": ok,
+                        "runtime": rt,
+                        "browser_main_pids": main_pids,
+                        "api_socket_ready": api_sock_ready,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0 if ok else 1
         if args.command == "preflight":
             rt = inspect_runtime(
                 profile=args.profile,
@@ -802,7 +961,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.require_login and not rt["profile_has_browser_state"]:
                 raise FlowStopGate(
                     "AUTH_REQUIRED",
-                    "Persistent cloud-1 profile has no login state; run `bash scripts/flow_browser_login.sh` over private SSH tunnel.",
+                    "Persistent cloud-1 profile has no login state; run `bash scripts/flow_browser_login.sh attach` and sign in over the private SSH tunnel.",
                     details=rt,
                 )
             print(

@@ -498,6 +498,7 @@ export type OperationSpec =
       kind: "video";
       model: ModelBinding;
       parameters: VideoParameters;
+      externalQuote?: ExternalMembershipQuote;
     }
   | {
       operationId: Id;
@@ -547,6 +548,22 @@ export type OperationSpec =
       model: null;
       parameters: RenderParameters;
       musicSource?: MediaProvenance1;
+    }
+  | {
+      operationId: Id;
+      outputSlot: Id;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      inputs: [InputRef, ...InputRef[]];
+      maxCreateAttempts: number;
+      quotePerAttempt: Money;
+      priceKind: "bounded" | "estimate";
+      kind: "music";
+      model: ModelBinding;
+      parameters: MusicParameters;
+      externalQuote?: ExternalMembershipQuote;
     };
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -659,6 +676,20 @@ export type OperationRequest =
       kind: "render";
       model: null;
       parameters: RenderInputParameters;
+    }
+  | {
+      operationId: Id;
+      outputSlot: Id;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      inputs: [InputRef, ...InputRef[]];
+      maxCreateAttempts: number;
+      kind: "music";
+      model: ModelBinding;
+      modelSource?: "default" | "user_named";
+      parameters: MusicParameters;
     };
 /**
  * 可省略成对画幅，读取视觉素材主画幅。可省略帧率，沿用 24fps。冻结操作必含宽、高与帧率。
@@ -884,6 +915,19 @@ export type ToolOperationRequest =
       kind: "render";
       model: null;
       parameters: RenderInputParameters;
+    }
+  | {
+      operationId: Id;
+      outputSlot: Id;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      inputs: [InputRef, ...InputRef[]];
+      kind: "music";
+      model: ModelBinding;
+      modelSource?: "default" | "user_named";
+      parameters: MusicParameters;
     };
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -1359,6 +1403,9 @@ export interface ContractPayloads {
   BudgetPeriod: BudgetPeriod;
   BudgetUsage: BudgetUsage;
   BudgetSummary: BudgetSummary;
+  MusicParameters: MusicParameters;
+  ExternalMembershipQuote: ExternalMembershipQuote;
+  FlowExecutionEvidence: FlowExecutionEvidence1;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2316,7 +2363,7 @@ export interface ModelBinding {
 export interface ModelEntry {
   binding: ModelBinding;
   name: string;
-  kind: "text" | "image" | "video" | "speech";
+  kind: "text" | "image" | "video" | "speech" | "music";
   /**
    * @minItems 0
    * @maxItems 12
@@ -2369,6 +2416,11 @@ export interface ModelEntry {
      * @maxItems 2
      */
     audioModes?: ["none" | "native", ...("none" | "native")[]];
+    /**
+     * @minItems 1
+     * @maxItems 4
+     */
+    formats?: ["wav" | "mp3", ...("wav" | "mp3")[]];
   };
 }
 /**
@@ -2598,6 +2650,10 @@ export interface VideoParameters {
    * @maxItems 30
    */
   referenceImageSlots?: [number, ...number[]];
+  /**
+   * 单次操作官方页面产出数量（优先 1；官方页固定一次返回多份时记录真实数量，单次提交并选取其中一份成品）。
+   */
+  outputCount?: number;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2649,6 +2705,24 @@ export interface MixedConcatNarration {
   gain: number;
 }
 /**
+ * 由真实云端浏览器公开网页实时核得的会员积分报价（冻结在提案快照内并随摘要绑定，不含临时网页令牌）。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ExternalMembershipQuote".
+ */
+export interface ExternalMembershipQuote {
+  channel: "flow_video" | "flow_music";
+  quoteId: string;
+  credits: number;
+  maxCredits: number;
+  unit: "flow_video_credits" | "flow_music_credits";
+  outputCount: number;
+  observedBalance?: number;
+  expiresAt?: Time;
+  quotedAt?: Time;
+  inputDigest: Digest;
+}
+/**
  * 只读：prepare按music.candidateId与音频blob准确绑定首次采用事实，在digest前冻结；工具及OperationRequest不接受提交。
  */
 export interface MediaProvenance1 {
@@ -2664,6 +2738,21 @@ export interface MediaProvenance1 {
   attributionText?: string;
   usageScope?: string;
   licenseVersion?: string | null;
+}
+/**
+ * 独立音乐生成参数；与配音（speech）严格分开，不进入旁白字幕管线。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MusicParameters".
+ */
+export interface MusicParameters {
+  format: "wav" | "mp3";
+  instrumental?: boolean;
+  durationSeconds?: number;
+  /**
+   * 单次操作官方页面产出数量（优先 1；官方页固定一次返回多份时记录真实数量）。
+   */
+  outputCount?: number;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2739,6 +2828,7 @@ export interface ProposalDefaultsSnapshot {
   image?: ModelBinding | null;
   video?: ModelBinding | null;
   speech?: ModelBinding | null;
+  music?: ModelBinding | null;
 }
 /**
  * 提案涉及的 configurationRevisionId 对应的脱敏可读展示快照。
@@ -2940,7 +3030,7 @@ export interface RebindProposal {
  */
 export interface RunOperation {
   operationId: Id;
-  kind: "video" | "image" | "speech" | "render";
+  kind: "video" | "image" | "speech" | "render" | "music";
   state: "pending" | "running" | "succeeded" | "failed" | "cancelled";
   media: MediaContent | null;
   usage?: ProviderUsage;
@@ -2966,6 +3056,7 @@ export interface ProviderUsage {
     "ephemeral_download" | "ephemeral_warm" | "drive_cache" | "drive_download" | "warm_memory" | "sample_replay";
   stageTimingsMs?: ExecutionStageTimingsMs;
   colab?: ColabExecutionEvidence;
+  flow?: FlowExecutionEvidence;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -3042,6 +3133,16 @@ export interface ColabExecutionEvidence {
    * 远端实测主机内存总量（GiB），与显存无关；未观测时省略。
    */
   hostRamTotalGiB?: number;
+}
+/**
+ * Flow 会员执行证据；视频（flow_video_credits）与音乐（flow_music_credits）严格分开核算。
+ */
+export interface FlowExecutionEvidence {
+  channel: "flow_video" | "flow_music";
+  quoteId: string;
+  creditsQuoted: number;
+  creditsSpent?: number;
+  outputCount: number;
 }
 /**
  * 三类金额互斥记账；未知从 reserved 转移，不能重复求和。实际超过预算仍完整记录。
@@ -3748,6 +3849,7 @@ export interface ProviderUsage1 {
     "ephemeral_download" | "ephemeral_warm" | "drive_cache" | "drive_download" | "warm_memory" | "sample_replay";
   stageTimingsMs?: ExecutionStageTimingsMs;
   colab?: ColabExecutionEvidence;
+  flow?: FlowExecutionEvidence;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -3825,7 +3927,7 @@ export interface ImportedConfiguration {
  */
 export interface ConnectionModel {
   id: string;
-  kind: "text" | "image" | "video" | "speech";
+  kind: "text" | "image" | "video" | "speech" | "music";
   name: string;
   modelId: string;
   features: string[];
@@ -3850,16 +3952,17 @@ export interface ProviderConnection {
   id: string;
   name: string;
   /**
-   * OpenAI Responses、OpenAI 兼容 Chat Completions 和 Anthropic Messages 可承载文本。方舟支持文本、图片、视频，MiniMax 支持文本、配音、视频，万相和 Google Colab（LTX-2.5）沿媒体执行端口承载视频。具体用途以已实现的协议适配器为准。
+   * OpenAI Responses、OpenAI 兼容 Chat Completions 和 Anthropic Messages 可承载文本。方舟支持文本、图片、视频，MiniMax 支持文本、配音、视频，万相和 Google Colab（LTX-2.5）沿媒体执行端口承载视频，Google Flow 云端浏览器（flow-browser）经本机受限 Unix Socket 承载视频与音乐。具体用途以已实现的协议适配器为准。
    */
-  protocol: "openai" | "openai-chat-completions" | "anthropic-messages" | "ark" | "minimax" | "wan" | "colab";
+  protocol:
+    "openai" | "openai-chat-completions" | "anthropic-messages" | "ark" | "minimax" | "wan" | "colab" | "flow-browser";
   baseUrl: string;
   /**
    * 读取时恒为 null，不回传明文 Key；保存时 null 表示保留已存 Key。
    */
   apiKey: string | null;
   /**
-   * 读取时表示是否已保存凭据；保存时由服务端按生效 Key 重算，客户端传值被忽略。
+   * 读取时表示凭据或托管连接是否就绪（普通连接为是否已保存 API Key，flow-browser 为服务端已绑定本机 UDS 云端浏览器侧车）；保存时由服务端重算，客户端传值被忽略。
    */
   credentialConfigured: boolean;
   enabled: boolean;
@@ -3920,7 +4023,7 @@ export interface AvailableProviderModels {
 export interface ProviderDirectoryModel {
   id: string;
   name: string;
-  kinds: ("text" | "image" | "video" | "speech")[];
+  kinds: ("text" | "image" | "video" | "speech" | "music")[];
   status: "listed" | "retiring" | "retired";
   contextWindowTokens: number | null;
   maxOutputTokens: number | null;
@@ -4766,4 +4869,17 @@ export interface BudgetSummary {
   personal: BudgetUsage;
   workspace: BudgetUsage;
   effectiveRemainingMinor: number | null;
+}
+/**
+ * Google Flow 云端浏览器执行证据：记录真实网页实时报价、扣费与产出数，不含临时网页令牌。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "FlowExecutionEvidence".
+ */
+export interface FlowExecutionEvidence1 {
+  channel: "flow_video" | "flow_music";
+  quoteId: string;
+  creditsQuoted: number;
+  creditsSpent?: number;
+  outputCount: number;
 }

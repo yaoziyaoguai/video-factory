@@ -71,7 +71,11 @@ python3 -m venv .local/edge-tts
 
 线上启用 Colab `LTX-2.5` 视频通道（`720p`、`5` 秒、单张首帧图、`16:9` 或 `9:16`）前，仅需完成生产环境自身的账号授权：先确认境外出口可达 `colab.research.google.com`、`*.googleapis.com` 与 `huggingface.co`，执行 `docker exec video_factory_prod python3 scripts/ultra_config.py google-auth-url` 并在浏览器完成授权后，运行 `docker exec -it video_factory_prod python3 scripts/ultra_config.py google-auth-code` 按隐藏输入提示粘贴授权码，将刷新令牌以 `0600` 权限写入持久数据卷 `/data/factory/.local/share/python_keyring/keyring_pass.cfg`（后续滚动发布自动沿用）；随后登录网页「模型配置 → 连接配置」添加 `Google Colab (LTX-2.5)` 连接并勾选启用 `Lightricks/LTX-2.5-distilled`，API Key 可直接填入加密存储的 Hugging Face Read Token（`hf_...`）或复用持久卷凭据的 `host` 占位值。模型权重（约 64 GiB）仅在 Colab 云端 GPU 侧下载，不落盘应用服务器；未完成账号授权时，厂商 API 与免费配音照常运行，选中 Colab 会在申请 GPU 前以 `¥0.00` 明确返回未授权提示。Colab 任务按 `CU` 与厂商人民币账单分开展示，真实 GPU 运行保留 `CU` 用量证据，不写入虚假人民币零元账单。
 
-新网页提案使用 H100 高内存主机（主机 RAM，非显存）+ DiffVAE + BF16 的高质量策略；只有明确拒绝分配才尝试 A100，不降精度。`COLAB_LTX_GPU` 显式固定卡型，`COLAB_LTX_GPU_FALLBACKS` 可明确列出备选；T4 不支持该配置，列入时配置期报错。策略、质量参数与模型权重 SHA 随不可变绑定保存，旧已批准任务不改写。已取得同账号 Drive 授权才设置 `COLAB_LTX_MOUNT_DRIVE=1`（默认 `0`）；可用 `COLAB_LTX_DRIVE_CACHE_ROOT` 指定 `/content/drive/MyDrive/` 下专用缓存根。普通预检不挂盘，不替用户同意。网页从现有应用服务器执行，无需开启 Mac 或旧 GCP 调度机。见 [离线回归、真实网页路径与测速验收](../../.agents/skills/colab-ltx-video/references/colab-mcp-and-cu-plan.md)。
+新网页提案使用 H100 高内存主机（主机 RAM，非显存）+ DiffVAE + BF16 的高质量策略；只有明确拒绝分配才尝试 A100，不降精度。`COLAB_LTX_GPU` 显式固定卡型，`COLAB_LTX_GPU_FALLBACKS` 可明确列出备选；T4 不支持该配置，列入时配置期报错。策略、质量参数与模型权重 SHA 随不可变绑定保存，旧已批准任务不改写。已取得同账号 Drive 授权才设置 `COLAB_LTX_MOUNT_DRIVE=1`（默认 `0`）；可用 `COLAB_LTX_DRIVE_CACHE_ROOT` 指定 `/content/drive/MyDrive/` 下专用缓存根。普通预检不挂盘，不替用户同意。网页从现有应用服务器执行，无需开启 Mac 或旧 GCP 调度机；当前北京两轮独立实测均因 Colab 上游分配返回 A100 503、未获分配实例（0 实例），故此处不宣称已实测提速数据。见 [离线回归、真实网页路径与测速验收](../../.agents/skills/colab-ltx-video/references/colab-mcp-and-cu-plan.md)。
+
+### Google Flow（视频 + 音乐）可选云端浏览器通道
+
+主站 [生产 Compose](../../docker/docker-compose.prod.yml) 预留可选环境变量 `AGENT_FLOW_BROWSER_SOCKET`（默认留空，未开启 Flow 的部署照常启动）以及与浏览器配置卷、VNC 卷彻底分离的只读 UDS 卷挂点 `flow_api:/run/frame-flow-api:ro`（默认卷名 `frame_flow_browser_api`，可通过 `FLOW_BROWSER_API_VOLUME` 覆盖）。开启时先按 [Flow 隔离浏览器手册](../../docker/flow-browser.md) 在北京宿主启动独立侧车，在 `.env.docker.prod` 设置 `AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock`，并在网页「模型配置」添加 `Google Flow (云端浏览器)` 连接（不填 API Key）显式启用 `Omni Flash 1.2`（`omni-flash-1.2`，原生 `720p`，`flow_video_credits`）与 `Flow Music (Lyria)`（`flow-lyria`，`flow_music_credits`）。需要 Google 登录或权益核查时，使用 [`scripts/flow_browser_login.sh`](../../scripts/flow_browser_login.sh) 经本机 VNC Unix socket 临时接入完成登录并及时断开，Mac 断开后由北京服务端独立持有任务；遇未登录或无明确网页报价时直接阻断，不回退公开计费 API。
 
 ## 阿里云出口：按真实目标分流
 
@@ -81,7 +85,7 @@ python3 -m venv .local/edge-tts
 
 | 实际目的地 | 路径 |
 | --- | --- |
-| OpenAI API（文本、图片、语音、Web Search）、Google Colab 控制面（`colab.research.google.com`、`*.googleapis.com`）、Hugging Face（`huggingface.co`）、Pexels、Wikimedia、FreeToUse、Incompetech | 境外出口。OpenAI 的流式请求及语音 WebSocket 使用同一 API 域名；Colab 权重由云端 GPU 实例拉取，应用侧仅传输控制指令、首帧图与成片 MP4。 |
+| OpenAI API（文本、图片、语音、Web Search）、Google Colab 控制面（`colab.research.google.com`、`*.googleapis.com`）、Google Flow 云端浏览器（`flow.google.com`、`www.flowmusic.app`，仅隔离侧车访问）、Hugging Face（`huggingface.co`）、Pexels、Wikimedia、FreeToUse、Incompetech | 境外出口。OpenAI 的流式请求及语音 WebSocket 使用同一 API 域名；Colab 权重由云端 GPU 实例拉取，应用侧仅传输控制指令、首帧图与成片 MP4；Flow 仅经本机 UDS 与隔离浏览器侧车通信。 |
 | 火山方舟北京、百炼大陆、MiniMax 中国站，以及已核实的国内媒体下载域名 | 阿里云物理出口直连。不要把同一品牌的国际站一起归为国内。 |
 | 同机 NewsNow 等热点服务 | `video-factory-trends` 内网，用配置的服务地址。 |
 | 抖音与 TikTok 榜单 | 按实际榜源路由：Frame 访问 DataXAPI 和 Kabo；中文榜单不表示请求一定发往国内平台服务器。 |

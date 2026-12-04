@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Frame Agent first increment",
-    "version": "0.1.61",
+    "version": "0.1.62",
     "description": "Frame Agent HTTP contract; payloads derive from one local JSON Schema authority."
   },
   "servers": [
@@ -1779,38 +1779,6 @@
               }
             }
           },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "416": {
-            "description": "Unsatisfiable range",
-            "headers": {
-              "X-Content-Type-Options": {
-                "schema": {
-                  "type": "string",
-                  "const": "nosniff"
-                }
-              },
-              "Content-Security-Policy": {
-                "schema": {
-                  "type": "string",
-                  "const": "default-src 'none'; sandbox"
-                }
-              }
-            }
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
           "304": {
             "description": "媒体摘要与客户端缓存一致。",
             "headers": {
@@ -1838,6 +1806,18 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
           "410": {
             "description": "历史媒体已按保留策略归档。",
             "content": {
@@ -1847,6 +1827,26 @@
                 }
               }
             }
+          },
+          "416": {
+            "description": "Unsatisfiable range",
+            "headers": {
+              "X-Content-Type-Options": {
+                "schema": {
+                  "type": "string",
+                  "const": "nosniff"
+                }
+              },
+              "Content-Security-Policy": {
+                "schema": {
+                  "type": "string",
+                  "const": "default-src 'none'; sandbox"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
           }
         }
       }
@@ -3103,6 +3103,16 @@
         "operationId": "uploadConversationMedia",
         "description": "流式登记一件用户有权使用的图片、视频或音频。命令身份包含实际文件摘要。返回当前会话准确素材修订。",
         "responses": {
+          "201": {
+            "description": "Accepted or replayed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/UploadReceipt"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3123,16 +3133,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "201": {
-            "description": "Accepted or replayed result",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/UploadReceipt"
-                }
-              }
-            }
           }
         },
         "parameters": [
@@ -3180,6 +3180,16 @@
         "operationId": "createSubtitleTrack",
         "description": "从已登记音视频的词边界或离线语音转写生成字幕初稿。",
         "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SubtitleReceipt"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3200,16 +3210,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "201": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/SubtitleReceipt"
-                }
-              }
-            }
           }
         },
         "parameters": [
@@ -3248,6 +3248,16 @@
         "operationId": "saveSubtitleRevision",
         "description": "校对当前字幕并交付同一事项的新版本。",
         "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SubtitleReceipt"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3268,16 +3278,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "201": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/SubtitleReceipt"
-                }
-              }
-            }
           }
         },
         "parameters": [
@@ -3316,24 +3316,6 @@
         "operationId": "downloadSubtitles",
         "description": "字幕稿使用源媒体时钟，成片使用实际剪辑后的时间线。",
         "responses": {
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
           "200": {
             "description": "字幕文件",
             "content": {
@@ -3362,6 +3344,24 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
           }
         },
         "parameters": [
@@ -3401,6 +3401,16 @@
         "operationId": "getRemixTimeline",
         "description": "读取所审成片和源素材就绪状况。",
         "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/RemixTimeline"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3418,16 +3428,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/RemixTimeline"
-                }
-              }
-            }
           }
         },
         "parameters": [
@@ -3455,6 +3455,16 @@
         "operationId": "remixRun",
         "description": "复用冻结输入与成片审阅项，直接提交零供应商费用的本地重合成。",
         "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/LocalCreationReceipt"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3475,16 +3485,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "201": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/LocalCreationReceipt"
-                }
-              }
-            }
           }
         },
         "parameters": [
@@ -3523,6 +3523,16 @@
         "operationId": "listStudioAccounts",
         "description": "读取团队账号，限管理员。",
         "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/StudioAccounts"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3540,16 +3550,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/StudioAccounts"
-                }
-              }
-            }
           }
         },
         "parameters": []
@@ -3558,6 +3558,16 @@
         "operationId": "createStudioAccount",
         "description": "创建账号并分配独立空间。",
         "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/StudioAccounts"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3578,16 +3588,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "201": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/StudioAccounts"
-                }
-              }
-            }
           }
         },
         "parameters": [
@@ -3618,6 +3618,16 @@
         "operationId": "listBudgetPolicies",
         "description": "读取已配置的预算。",
         "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/BudgetPolicies"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3635,16 +3645,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/BudgetPolicies"
-                }
-              }
-            }
           }
         },
         "parameters": []
@@ -3653,6 +3653,16 @@
         "operationId": "saveBudgetPolicy",
         "description": "更新一个账号或共享空间的预算。",
         "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/BudgetPolicy"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3673,16 +3683,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/BudgetPolicy"
-                }
-              }
-            }
           }
         },
         "parameters": [
@@ -3713,24 +3713,6 @@
         "operationId": "downloadFrozenProject",
         "description": "流式下载冻结文件与记录的媒体。",
         "responses": {
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
           "200": {
             "description": "ZIP archive",
             "content": {
@@ -3755,6 +3737,24 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
           }
         },
         "parameters": [
@@ -3790,24 +3790,6 @@
         "operationId": "exportEditingTimeline",
         "description": "流式下载冻结文件与记录的媒体。",
         "responses": {
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
           "200": {
             "description": "ZIP archive",
             "content": {
@@ -3832,6 +3814,24 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
           }
         },
         "parameters": [
@@ -3872,6 +3872,16 @@
         "operationId": "updateStudioAccount",
         "description": "管理员更新成员角色、账号启停或密码。工作空间至少保留一名可用管理员。",
         "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/StudioAccounts"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -3892,16 +3902,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Error503"
-          },
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./contracts.schema.json#/$defs/StudioAccounts"
-                }
-              }
-            }
           }
         },
         "parameters": [
@@ -3942,24 +3942,6 @@
         "operationId": "readBudgetSummary",
         "description": "读取自己及共享空间的预算用量。提供会话 ID 时限制为当前登录者拥有的会话。已结算按空间自然日和月归属，在途金额跨期保留。",
         "responses": {
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
           "200": {
             "description": "Success",
             "content": {
@@ -3977,6 +3959,24 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
           }
         },
         "parameters": [

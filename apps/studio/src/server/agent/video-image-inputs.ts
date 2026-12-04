@@ -39,6 +39,7 @@ const profiles = {
   },
   wan: { minSide: 240, maxSide: 8000, maxAspect: 8, maxBytes: 20_000_000, refs: 10, lastOnly: false, bodyLimit: null },
   colab: { minSide: 256, maxSide: 6000, maxAspect: 2.5, maxBytes: 30_000_000, refs: 0, lastOnly: false, bodyLimit: null },
+  flow: { minSide: 256, maxSide: 6000, maxAspect: 2.5, maxBytes: 20_000_000, refs: 3, lastOnly: false, bodyLimit: null },
 } as const;
 const supported = new Map<string, keyof typeof profiles>([
   ["doubao-seedance-2-5-260628", "ark"],
@@ -47,6 +48,7 @@ const supported = new Map<string, keyof typeof profiles>([
   ["wan3.0-video", "wan"],
   ["wan3.0-video-prime", "wan"],
   ["Lightricks/LTX-2.5-distilled", "colab"],
+  ["omni-flash-1.2", "flow"],
 ]);
 export function videoImageFeatures(model: string): string[] {
   const provider = supported.get(model);

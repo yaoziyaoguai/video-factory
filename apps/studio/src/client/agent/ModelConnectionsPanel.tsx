@@ -1,6 +1,6 @@
 import { providerAdapters } from "../../shared/agent/provider-capabilities.js";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { AudioLines, Check, ChevronDown, Cpu, Film, Image, KeyRound, Plus, RefreshCw, Settings2, Trash2, X } from "lucide-react";
+import { AudioLines, Check, ChevronDown, Cpu, Film, Image, KeyRound, Music, Plus, RefreshCw, Settings2, Trash2, X } from "lucide-react";
 import type { AvailableProviderModels, Bootstrap, ConnectionModel, ProviderConnection, ProviderConnectionSettings, SaveProviderConnection, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
 import type { FramePage } from "./frame-pages.js";
 import { agentApi, AgentApiError } from "./api.js";
@@ -9,8 +9,8 @@ import { agentApi, AgentApiError } from "./api.js";
 // 选择器先连接再型号、应用才写库；备选管理与目录同步独立，同步只更新可选目录。
 // 全部事实来自 ProviderConnectionSettings；能力/适配状态如实展示，不自动选第一个。
 
-const kinds = [{ id: "text", label: "文本大模型", icon: Cpu }, { id: "image", label: "图片模型", icon: Image }, { id: "video", label: "视频模型", icon: Film }, { id: "speech", label: "配音模型", icon: AudioLines }] as const;
-const protocols = { openai: "OpenAI", "openai-chat-completions": "OpenAI 兼容", "anthropic-messages": "Anthropic", ark: "火山方舟", minimax: "MiniMax", wan: "万相", colab: "Google Colab (LTX-2.5)" } as const;
+const kinds = [{ id: "text", label: "文本大模型", icon: Cpu }, { id: "image", label: "图片模型", icon: Image }, { id: "video", label: "视频模型", icon: Film }, { id: "music", label: "音乐模型", icon: Music }, { id: "speech", label: "配音模型", icon: AudioLines }] as const;
+const protocols = { openai: "OpenAI", "openai-chat-completions": "OpenAI 兼容", "anthropic-messages": "Anthropic", ark: "火山方舟", minimax: "MiniMax", wan: "万相", colab: "Google Colab (LTX-2.5)", "flow-browser": "Google Flow (云端浏览器)" } as const;
 // OpenAI 文本/图片/配音的工程初始输出上限（A2）；保存边界按该型号实际上限核对。
 const OPENAI_DEFAULT_MAX_OUTPUT_TOKENS = 16384;
 const thinkingLabels: Record<ThinkingLevel, string> = { off: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" };
@@ -177,7 +177,7 @@ export function ModelConnectionsPanel({
       if (!active.current) return;
       setDirectories(state => ({ ...state, [connectionId]: { models, loading: false, error: "" } }));
       const protocol = settings?.connections.find(item => item.id === connectionId)?.protocol;
-      setNotice(protocol === "minimax" || protocol === "wan" || protocol === "colab"
+      setNotice(protocol === "minimax" || protocol === "wan" || protocol === "colab" || protocol === "flow-browser"
         ? "本地适配目录已刷新，账户可用性尚未验证；当前模型与备选保持不变。"
         : "目录已刷新，当前模型与备选保持不变。");
     } catch (fault) {
@@ -385,7 +385,7 @@ export function ModelConnectionsPanel({
         {directoryConnection && (() => {
           const connection = directoryConnection;
           const directory = directories[connection.id];
-          const localDirectory = connection.protocol === "minimax" || connection.protocol === "wan" || connection.protocol === "colab";
+          const localDirectory = connection.protocol === "minimax" || connection.protocol === "wan" || connection.protocol === "colab" || connection.protocol === "flow-browser";
           const listing = directory?.models ?? null;
           const registered = modelsOfKind(connection);
           const entryOf = (id: string) => listing?.models.find(item => item.id === id) ?? null;
@@ -437,12 +437,12 @@ export function ModelConnectionsPanel({
       </fieldset> : null}
       {settings.connections.length === 0 ? <div className="agent-settings-empty">
         <Cpu aria-hidden="true" /><h3>添加你的第一个模型连接</h3>
-        <p>添加供应商连接后，即可为文本、图片、配音或视频选择型号。</p>
+        <p>添加供应商连接后，即可为文本、图片、视频、音乐或配音选择型号。</p>
         <button type="button" className="agent-model-config-button" onClick={event => openEditor(event.currentTarget, { mode: "connection", connectionId: null, modelId: null })}><Plus aria-hidden="true" />添加连接</button>
       </div> : null}
       {settings.connections.length > 0 && kindConnections.length === 0 ? <div className="agent-settings-empty">
-        <Cpu aria-hidden="true" /><h3>{kind === "video" ? "还没有视频供应商连接" : kind === "speech" ? "还没有配音供应商连接" : kind === "image" ? "还没有图片供应商连接" : "还没有 OpenAI 连接"}</h3>
-        <p>{kind === "video" ? "添加火山方舟、MiniMax、万相或 Google Colab 连接。" : kind === "speech" ? "添加 OpenAI 或 MiniMax 连接。" : kind === "image" ? "配置 OpenAI 或火山方舟连接。"  : "配置文本模型连接。"}</p>
+        <Cpu aria-hidden="true" /><h3>{kind === "video" ? "还没有视频供应商连接" : kind === "music" ? "还没有音乐供应商连接" : kind === "speech" ? "还没有配音供应商连接" : kind === "image" ? "还没有图片供应商连接" : "还没有 OpenAI 连接"}</h3>
+        <p>{kind === "video" ? "添加火山方舟、MiniMax、万相、Google Colab 或 Google Flow 连接。" : kind === "music" ? "添加 Google Flow (云端浏览器) 连接（无需 API Key，由服务端本机 UDS 侧车驱动）。" : kind === "speech" ? "添加 OpenAI 或 MiniMax 连接。" : kind === "image" ? "配置 OpenAI 或火山方舟连接。" : "配置文本模型连接。"}</p>
         <button type="button" className="agent-model-config-button" onClick={event => openEditor(event.currentTarget, { mode: "connection", connectionId: null, modelId: null })}><Plus aria-hidden="true" />添加连接</button>
       </div> : null}
       <p className="agent-service-footnote">连接共用 Key。切换当前模型只影响新的请求与方案，正在制作的版本不变。</p>
@@ -543,7 +543,8 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
   };
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}><div className="agent-modal agent-config-dialog" role="dialog" aria-modal="true" aria-labelledby="connection-editor-title" ref={dialog} onKeyDown={keys}>
     <header className="agent-modal-header"><div><h3 id="connection-editor-title">{mode === "model" ? "配置型号" : creating ? "添加连接" : "连接配置"}</h3>
-      {mode === "model" ? <p>共用 {connection.name} 的 Key</p> : <p>同一连接的型号共用 Key · 保存不发起调用</p>}</div>
+      {mode === "model" ? <p>{connection.protocol === "flow-browser" ? `${connection.name} · 云端浏览器 UDS 通道` : `共用 ${connection.name} 的 Key`}</p>
+        : <p>{connection.protocol === "flow-browser" ? "云端浏览器本机 UDS 绑定 · 无需 API Key" : "同一连接的型号共用 Key · 保存不发起调用"}</p>}</div>
       <button className="agent-icon-button" aria-label="关闭配置" disabled={busy} onClick={close}><X aria-hidden="true" /></button></header>
     <form onSubmit={event => { event.preventDefault(); void submit(); }}><fieldset disabled={busy || conflict || probing || pending !== null} className="agent-connection-fields">
       {mode === "model" && model ? <>
@@ -572,10 +573,13 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
           change({
             protocol: nextProtocol,
             ...(nextProtocol === "colab" && !connection.baseUrl ? { baseUrl: "https://colab.research.google.com" } : {}),
+            ...(nextProtocol === "flow-browser" ? { baseUrl: connection.baseUrl || "https://flow.google.com", apiKey: null } : {}),
           });
         }}>{(Object.keys(providerAdapters) as ProviderConnection["protocol"][]).map(id => <option key={id} value={id}>{protocols[id]}</option>)}</select></label>
-        <label className="agent-config-field">接口地址<input required type="url" value={connection.baseUrl} onChange={event => change({ baseUrl: event.target.value })} placeholder={connection.protocol === "openai" ? "https://api.openai.com/v1" : connection.protocol === "ark" ? "https://ark.cn-beijing.volces.com/api/v3" : connection.protocol === "minimax" ? "https://api.minimax.cn" : connection.protocol === "wan" ? "https://ws.cn-beijing.maas.aliyuncs.com" : connection.protocol === "colab" ? "https://colab.research.google.com" : "https://供应商地址"} /></label>
-        <label className="agent-config-field">API Key<input type="text" value={connection.apiKey ?? ""} onChange={event => change({ apiKey: event.target.value || null })} autoComplete="off" spellCheck={false} placeholder={connection.credentialConfigured ? "已保存，不回显；留空保持不变" : connection.protocol === "colab" ? "填写 Hugging Face Read Token（hf_...），或填 host 复用宿主机凭据" : "填写一次，所有已选型号共用"} /></label>
+        <label className="agent-config-field">接口地址<input required type="url" value={connection.baseUrl} onChange={event => change({ baseUrl: event.target.value })} placeholder={connection.protocol === "openai" ? "https://api.openai.com/v1" : connection.protocol === "ark" ? "https://ark.cn-beijing.volces.com/api/v3" : connection.protocol === "minimax" ? "https://api.minimax.cn" : connection.protocol === "wan" ? "https://ws.cn-beijing.maas.aliyuncs.com" : connection.protocol === "colab" ? "https://colab.research.google.com" : connection.protocol === "flow-browser" ? "https://flow.google.com" : "https://供应商地址"} /></label>
+        {connection.protocol === "flow-browser"
+          ? <p className="agent-config-note">Google Flow 通过北京隔离云端浏览器本机 Unix Socket 驱动，无需也不接受 API Key；提交前向官方网页实时核价（flow_video_credits 与 flow_music_credits 严格独立），绝不回退公开计费 API。</p>
+          : <label className="agent-config-field">API Key<input type="text" value={connection.apiKey ?? ""} onChange={event => change({ apiKey: event.target.value || null })} autoComplete="off" spellCheck={false} placeholder={connection.credentialConfigured ? "已保存，不回显；留空保持不变" : connection.protocol === "colab" ? "填写 Hugging Face Read Token（hf_...），或填 host 复用宿主机凭据" : "填写一次，所有已选型号共用"} /></label>}
         {connection.protocol === "colab" ? <p className="agent-config-note">Google Colab 原生通道按实例时长消耗计算单元（CU），与厂商 API 视频型号共存，不产生人民币 API 扣费。</p> : null}
         {connection.protocol === "openai" ? <p className="agent-config-note">OpenAI 连接承载文本、图片、配音，三类共用这一份 Key；视频不在此连接。文本容量与推理档位来自 Pi 精确目录，不需要手填。</p> : null}
         {!creating && connection.credentialConfigured && providerAdapters[connection.protocol].accountDirectory && <button type="button" className="agent-secondary-button" disabled={dirty || probing} onClick={() => void probe()}>{probing ? "测试中…" : "测试连接"}</button>}

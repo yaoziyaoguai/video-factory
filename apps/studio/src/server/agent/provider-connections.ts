@@ -12,10 +12,11 @@ import { findNativeTextModel, resolveThinkingLevel, thinkingCapabilityOf } from 
 import { readArkVideoCurrent, arkVideoCatalog, arkVideoModelView } from "./ark-video-settings.js";
 import {
   arkVideoCatalogEntry, arkVideoModelEntry, arkVideoUnavailableReason,
-  DEFAULT_ARK_VIDEO_PROFILE, mediaBinding, MINIMAX_SPEECH_MODEL_IDS, MINIMAX_VIDEO_MODEL_IDS, WAN_VIDEO_MODEL_IDS, COLAB_VIDEO_MODEL_IDS, minimaxSpeechCatalogEntry, minimaxSpeechModelView,
-  isWanMediaBaseUrl, isColabBaseUrl, minimaxRegionOf, minimaxSpeechBinding, minimaxSpeechProfile, minimaxVideoBinding, minimaxVideoProfile, imageBinding, openaiImageProfile, seedreamImageProfile,
+  DEFAULT_ARK_VIDEO_PROFILE, mediaBinding, MINIMAX_SPEECH_MODEL_IDS, MINIMAX_VIDEO_MODEL_IDS, WAN_VIDEO_MODEL_IDS, COLAB_VIDEO_MODEL_IDS, FLOW_VIDEO_MODEL_IDS, FLOW_MUSIC_MODEL_IDS, minimaxSpeechCatalogEntry, minimaxSpeechModelView,
+  isWanMediaBaseUrl, isColabBaseUrl, isFlowBrowserBaseUrl, flowBrowserSocketPath, flowConfigIssue, minimaxRegionOf, minimaxSpeechBinding, minimaxSpeechProfile, minimaxVideoBinding, minimaxVideoProfile, imageBinding, openaiImageProfile, seedreamImageProfile,
   openaiSpeechBinding, openaiSpeechProfile, OPENAI_IMAGE_MODEL_IDS, OPENAI_SPEECH_MODEL_IDS, wanVideoBinding, wanVideoProfile, colabConfigIssue, colabVideoBinding, colabVideoProfile, colabVideoCatalogEntry, colabVideoModelView,
-  type MiniMaxSpeechProfile, type MiniMaxVideoProfile, type ImageProfile, type OpenAISpeechProfile, type WanVideoProfile, type ColabVideoProfile, type LocalRenderFacts,
+  flowVideoBinding, flowVideoProfile, flowMusicBinding, flowMusicProfile,
+  type MiniMaxSpeechProfile, type MiniMaxVideoProfile, type ImageProfile, type OpenAISpeechProfile, type WanVideoProfile, type ColabVideoProfile, type FlowVideoProfile, type FlowMusicProfile, type LocalRenderFacts,
 } from "./media-config.js";
 import {
   ADDITIONAL_MEDIA_CHANNEL_KIND, additionalChannelCatalogEntry, additionalChannelModelView, additionalMediaCatalog, additionalMediaModelViews,
@@ -29,8 +30,15 @@ import type { QuoteCatalog } from "./artifact-store.js";
 // credentialConfigured 是 apiKey 的派生只读投影，读取时重算，兼容不含该字段的历史行。
 export function readProviderConnections(db: AgentDatabase): ProviderConnectionSettings {
   const row = db.prepare("SELECT revision FROM provider_connection_settings WHERE id=1").get() as { revision: number };
+  const flowReady = flowBrowserSocketPath() !== null;
   const connections = (db.prepare("SELECT json_set(configuration_json,'$.apiKey',frame_open(json_extract(configuration_json,'$.apiKey'))) AS configuration_json FROM provider_connections ORDER BY rowid").all() as { configuration_json: string }[])
-    .map(item => { const connection = JSON.parse(item.configuration_json) as ProviderConnection; return { ...connection, credentialConfigured: connection.apiKey != null }; });
+    .map(item => {
+      const connection = JSON.parse(item.configuration_json) as ProviderConnection;
+      return {
+        ...connection,
+        credentialConfigured: connection.protocol === "flow-browser" ? flowReady : connection.apiKey != null,
+      };
+    });
   return { revision: row.revision, connections, modelStatuses: connections.flatMap(connection => connection.models.map(model => ({
     modelEntryId: model.id,
     unavailableReason: modelUnavailableReason(connection, model),
@@ -52,6 +60,9 @@ function providerEndpointReason(protocol: ProviderConnection["protocol"], baseUr
   if (protocol === "colab" && !isColabBaseUrl(baseUrl)) {
     return "Google Colab 接口地址应固定为 https://colab.research.google.com。";
   }
+  if (protocol === "flow-browser" && !isFlowBrowserBaseUrl(baseUrl)) {
+    return "Google Flow 云端浏览器地址应为官方主页 https://flow.google.com 或 https://www.flowmusic.app。";
+  }
   return null;
 }
 
@@ -62,12 +73,12 @@ function nativeModel(connection: ProviderConnection, model: ConnectionModel) {
 function modelUnavailableReason(connection: ProviderConnection, model: ConnectionModel): string | null {
   if (!connection.enabled) return "连接已停用";
   if (!model.enabled) return "型号已停用";
-  if (!connection.apiKey) return "尚未配置 API Key";
+  if (connection.protocol !== "flow-browser" && !connection.apiKey) return "尚未配置 API Key";
   const baseUrl = model.baseUrl ?? connection.baseUrl;
   const endpointReason = providerEndpointReason(connection.protocol, baseUrl);
   if (endpointReason) return endpointReason;
   if (model.kind === "video") {
-    // OpenAI 视频服务已官方停用，不为 /models 残留名称接入；视频按协议分发到三家供应商。
+    // OpenAI 视频服务已官方停用，不为 /models 残留名称接入；视频按协议分发到已适配供应商。
     if (connection.protocol === "openai") return "OpenAI 连接不承载视频；视频保留原供应商连接。";
     if (connection.protocol === "ark") {
       return model.modelId === DEFAULT_ARK_VIDEO_PROFILE.modelId && baseUrl === DEFAULT_ARK_VIDEO_PROFILE.baseUrl
@@ -86,8 +97,19 @@ function modelUnavailableReason(connection: ProviderConnection, model: Connectio
       return colabConfigIssue() ?? (colabVideoProfile(model.modelId, baseUrl) !== null
         ? null : "已登记；此 Colab 视频型号尚未接入执行配置");
     }
+    if (connection.protocol === "flow-browser") {
+      if (!FLOW_VIDEO_MODEL_IDS.has(model.modelId)) return "已登记；此 Flow 视频型号尚未接入执行配置";
+      return flowConfigIssue() ?? (flowVideoProfile(model.modelId, baseUrl) !== null
+        ? null : "已登记；此 Flow 视频型号尚未接入执行配置");
+    }
     // 历史兼容协议连接只读：其视频型号不再接入新执行。
     return "已登记；此型号的媒体执行参数与报价尚未接入";
+  }
+  if (model.kind === "music") {
+    if (connection.protocol !== "flow-browser") return "音乐型号仅支持配置在 Google Flow 云端浏览器连接。";
+    if (!FLOW_MUSIC_MODEL_IDS.has(model.modelId)) return "已登记；此 Flow 音乐型号尚未接入执行配置";
+    return flowConfigIssue() ?? (flowMusicProfile(model.modelId, baseUrl) !== null
+      ? null : "已登记；此 Flow 音乐型号尚未接入执行配置");
   }
   if (model.kind === "image" && connection.protocol === "ark") {
     return seedreamImageProfile(model.modelId, baseUrl) ? null : "此火山图片型号或接口地址尚未接入。";
@@ -125,7 +147,7 @@ export function connectedTextModels(db: AgentDatabase) {
   return textModelsView(db).filter(model => ids.includes(model.binding.configurationRevisionId));
 }
 
-export function connectedMediaEnabled(db: AgentDatabase, kind: "video" | "image" | "speech"): boolean {
+export function connectedMediaEnabled(db: AgentDatabase, kind: "video" | "image" | "speech" | "music"): boolean {
   if (kind === "speech" && captureEdgeTtsConfig(db) !== null) return true;
   return readProviderConnections(db).connections.some(connection =>
     connection.models.some(model => model.kind === kind && modelUnavailableReason(connection, model) === null));
@@ -134,7 +156,7 @@ export function connectedMediaEnabled(db: AgentDatabase, kind: "video" | "image"
 export interface ConnectedMediaPool {
   catalog: QuoteCatalog;
   models: Bootstrap["models"];
-  defaultsByKind: Record<"image" | "video" | "speech", ModelBinding | null>;
+  defaultsByKind: Record<"image" | "video" | "speech" | "music", ModelBinding | null>;
 }
 
 // 多活媒体模型池投影（0.1.61）：同类别所有已启用且适配的连接×型号并列进入目录，最多一项标默认；
@@ -142,10 +164,11 @@ export interface ConnectedMediaPool {
 export function connectedMediaPool(db: AgentDatabase, render: LocalRenderFacts): ConnectedMediaPool {
   const catalog: QuoteCatalog = { ...arkVideoCatalog(null, render) };
   const models: Bootstrap["models"] = [];
-  const defaultsByKind: Record<"image" | "video" | "speech", ModelBinding | null> = {
+  const defaultsByKind: Record<"image" | "video" | "speech" | "music", ModelBinding | null> = {
     image: null,
     video: null,
     speech: null,
+    music: null,
   };
   if (!render.probeAvailable) return { catalog, models, defaultsByKind };
 
@@ -178,7 +201,7 @@ export function connectedMediaPool(db: AgentDatabase, render: LocalRenderFacts):
     }
     const extraCatalog = additionalMediaCatalog(db, true);
     for (const view of additionalMediaModelViews(db, true)) {
-      const mediaKind = view.kind as "image" | "video" | "speech";
+      const mediaKind = view.kind as "image" | "video" | "speech" | "music";
       view.isDefault = true;
       defaultsByKind[mediaKind] = view.binding;
       if (mediaKind === "speech") paidSpeechCount += 1;
@@ -208,14 +231,15 @@ export function connectedMediaPool(db: AgentDatabase, render: LocalRenderFacts):
           `SELECT json_set(configuration_json,'$.apiKey',frame_open(json_extract(configuration_json,'$.apiKey'))) AS configuration_json
            FROM provider_connections
            WHERE json_extract(configuration_json,'$.enabled')=1
-             AND json_extract(configuration_json,'$.apiKey') IS NOT NULL
+             AND (json_extract(configuration_json,'$.apiKey') IS NOT NULL
+                  OR json_extract(configuration_json,'$.protocol')='flow-browser')
            ORDER BY rowid`,
         )
         .all() as { configuration_json: string }[]
     ).map(row => JSON.parse(row.configuration_json) as ProviderConnection);
 
     for (const connection of connections) {
-      if (!connection.enabled || !connection.apiKey) continue;
+      if (!connection.enabled || (connection.protocol !== "flow-browser" && !connection.apiKey)) continue;
       for (const model of connection.models) {
         if (model.kind === "text" || !model.enabled) continue;
         if (modelUnavailableReason(connection, model) !== null) continue;
@@ -267,19 +291,24 @@ export function connectedMediaPool(db: AgentDatabase, render: LocalRenderFacts):
                   ? minimaxVideoProfile(model.modelId, baseUrl)
                   : channel === "colab-video"
                     ? colabVideoProfile(model.modelId, baseUrl)
-                    : wanVideoProfile(model.modelId, baseUrl);
+                    : channel === "flow-video"
+                      ? flowVideoProfile(model.modelId, baseUrl)
+                      : channel === "flow-music"
+                        ? flowMusicProfile(model.modelId, baseUrl)
+                        : wanVideoProfile(model.modelId, baseUrl);
         if (!profile) continue;
+        const storedKey = connection.protocol === "flow-browser" ? null : connection.apiKey;
         const version = db
           .prepare(
             "SELECT binding_json FROM additional_media_versions WHERE channel_id=? AND profile_json=? AND frame_open(api_key) IS ? ORDER BY created_at DESC LIMIT 1",
           )
-          .get(channel, canonicalJson(profile), connection.apiKey) as { binding_json: string } | undefined;
+          .get(channel, canonicalJson(profile), storedKey) as { binding_json: string } | undefined;
         if (!version) continue;
         const binding = JSON.parse(version.binding_json) as ModelBinding;
         const view = additionalChannelModelView(channel, profile, binding, model.name);
         view.isDefault = model.isDefault;
         view.connectionName = connection.name;
-        const kindCn = mediaKind === "image" ? "图片" : mediaKind === "video" ? "视频" : "配音";
+        const kindCn = mediaKind === "image" ? "图片" : mediaKind === "video" ? "视频" : mediaKind === "music" ? "音乐" : "配音";
         view.features.push(model.isDefault ? `当前默认${kindCn}` : "可按本次选择");
         const entry = {
           ...additionalChannelCatalogEntry(channel, profile, binding),
@@ -482,15 +511,19 @@ function additionalChannelOf(connection: ProviderConnection, model: ConnectionMo
     if (connection.protocol === "openai") return "openai-speech";
     return connection.protocol === "minimax" ? "minimax-speech" : null;
   }
+  if (model.kind === "music") {
+    return connection.protocol === "flow-browser" ? "flow-music" : null;
+  }
   if (model.kind === "video") {
     if (connection.protocol === "minimax") return "minimax-video";
     if (connection.protocol === "colab") return "colab-video";
+    if (connection.protocol === "flow-browser") return "flow-video";
     return connection.protocol === "wan" ? "wan-video" : null;
   }
   return null;
 }
 
-// 图片/配音/追加视频执行投影（B2/M1）：每个可用型号按冻结 profile 建不可变版本（profile/Key/地址不变则复用）；
+// 图片/配音/追加视频/音乐执行投影（B2/M1/Flow）：每个可用型号按冻结 profile 建不可变版本（profile/Key/地址不变则复用）；
 // 默认型号写 additional_media_settings 当前行，无默认删当前行；版本历史保留，不原地改名。
 // 各用途的通道由 additionalChannelOf 决定；每条执行绑定保留供应商与具体型号。
 function projectAdditionalMedia(db: AgentDatabase, connection: ProviderConnection, model: ConnectionModel, channel: AdditionalMediaChannel, now: string): void {
@@ -500,19 +533,24 @@ function projectAdditionalMedia(db: AgentDatabase, connection: ProviderConnectio
     : model.kind === "speech" ? (channel === "minimax-speech" ? minimaxSpeechProfile(model.modelId, baseUrl) : openaiSpeechProfile(model.modelId, baseUrl))
     : channel === "minimax-video" ? minimaxVideoProfile(model.modelId, baseUrl)
     : channel === "colab-video" ? colabVideoProfile(model.modelId, baseUrl)
+    : channel === "flow-video" ? flowVideoProfile(model.modelId, baseUrl)
+    : channel === "flow-music" ? flowMusicProfile(model.modelId, baseUrl)
     : channel === "wan-video" ? wanVideoProfile(model.modelId, baseUrl) : null;
   if (!profile) return; // 非已核实站点/型号组合：modelUnavailableReason 已拦截，防御不再投影。
   const profileJson = canonicalJson(profile);
+  const storedKey = connection.protocol === "flow-browser" ? null : connection.apiKey;
   const existing = db.prepare("SELECT configuration_revision_id, binding_json FROM additional_media_versions WHERE channel_id=? AND profile_json=? AND frame_open(api_key) IS ? ORDER BY created_at DESC LIMIT 1")
-    .get(channel, profileJson, connection.apiKey) as { configuration_revision_id: string; binding_json: string } | undefined;
+    .get(channel, profileJson, storedKey) as { configuration_revision_id: string; binding_json: string } | undefined;
   const binding = existing
     ? JSON.parse(existing.binding_json) as ModelBinding
     : model.kind === "image" ? imageBinding(profile as ImageProfile, newAgentId("conn"))
     : model.kind === "speech" ? (channel === "minimax-speech" ? minimaxSpeechBinding(profile as MiniMaxSpeechProfile, newAgentId("conn")) : openaiSpeechBinding(profile as OpenAISpeechProfile, newAgentId("conn")))
     : channel === "minimax-video" ? minimaxVideoBinding(profile as MiniMaxVideoProfile, newAgentId("conn"))
     : channel === "colab-video" ? colabVideoBinding(profile as ColabVideoProfile, newAgentId("conn"))
+    : channel === "flow-video" ? flowVideoBinding(profile as FlowVideoProfile, newAgentId("conn"))
+    : channel === "flow-music" ? flowMusicBinding(profile as FlowMusicProfile, newAgentId("conn"))
     : wanVideoBinding(profile as WanVideoProfile, newAgentId("conn"));
-  if (!existing) insertAdditionalMediaVersion(db, now, channel, binding, profile, connection.apiKey!);
+  if (!existing) insertAdditionalMediaVersion(db, now, channel, binding, profile, storedKey);
   if (!model.isDefault) return;
   // 名称与当前版本都没变时不递增 revision（与视频投影同一约定）。
   db.prepare(`INSERT INTO additional_media_settings(channel_id,revision,display_name,current_configuration_revision_id,updated_at) VALUES(?,0,?,?,?)
@@ -648,9 +686,21 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
     const state = readProviderConnections(db);
     if (body.expectedRevision !== state.revision) throw new AgentError("STALE_REVISION", "配置已更新，请重新读取后再保存。");
     const old = state.connections.find(item => item.id === body.connection.id);
-    const resolvedApiKey = body.connection.apiKey === null ? old?.apiKey ?? null : normalizeApiKey(body.connection.apiKey);
-    // credentialConfigured 由服务端按生效 Key 重算；客户端传值只用于回显，不作为凭据事实。
-    const connection: ProviderConnection = { ...body.connection, name: body.connection.name.trim(), baseUrl: normalizeBaseUrl(body.connection.baseUrl), apiKey: resolvedApiKey, credentialConfigured: resolvedApiKey != null, models: body.connection.models.map(model => ({ ...model, baseUrl: model.baseUrl ? normalizeBaseUrl(model.baseUrl) : null, name: model.name.trim(), modelId: model.modelId.trim(), features: model.features.map(item => item.trim()).filter(Boolean) })) };
+    if (body.connection.protocol === "flow-browser" && body.connection.apiKey !== null && body.connection.apiKey.trim() !== "") {
+      throw new AgentError("INVALID_INPUT", "Google Flow 云端浏览器通过北京本机受限 Unix Socket 绑定会话，不允许填写或伪造 API Key。");
+    }
+    const resolvedApiKey = body.connection.protocol === "flow-browser"
+      ? null
+      : body.connection.apiKey === null ? old?.apiKey ?? null : normalizeApiKey(body.connection.apiKey);
+    // credentialConfigured 由服务端按生效凭据（或 flow-browser 本机 UDS 绑定状态）重算；客户端传值只用于回显，不作为事实。
+    const connection: ProviderConnection = {
+      ...body.connection,
+      name: body.connection.name.trim(),
+      baseUrl: normalizeBaseUrl(body.connection.baseUrl),
+      apiKey: resolvedApiKey,
+      credentialConfigured: body.connection.protocol === "flow-browser" ? flowBrowserSocketPath() !== null : resolvedApiKey != null,
+      models: body.connection.models.map(model => ({ ...model, baseUrl: model.baseUrl ? normalizeBaseUrl(model.baseUrl) : null, name: model.name.trim(), modelId: model.modelId.trim(), features: model.features.map(item => item.trim()).filter(Boolean) })),
+    };
     if (!connection.name || connection.models.some(model => !model.name || !model.modelId)) throw new AgentError("INVALID_INPUT", "连接名称、型号名称与型号 ID 不能为空。");
     for (const baseUrl of new Set([connection.baseUrl, ...connection.models.flatMap(model => model.baseUrl ? [model.baseUrl] : [])])) {
       const reason = providerEndpointReason(connection.protocol, baseUrl);
@@ -662,6 +712,10 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
       const existing = state.connections.find(item => item.id !== connection.id && item.protocol === "openai");
       if (existing) throw new AgentError("INVALID_INPUT", `已存在 OpenAI 连接「${existing.name}」；更换 Key 请在该连接里编辑，不能新建第二个。`);
       if (connection.models.some(model => model.kind === "video")) throw new AgentError("INVALID_INPUT", "OpenAI 连接不承载视频；视频保留原供应商连接。");
+    }
+    if (connection.protocol === "flow-browser") {
+      const existing = state.connections.find(item => item.id !== connection.id && item.protocol === "flow-browser");
+      if (existing) throw new AgentError("INVALID_INPUT", `已存在 Google Flow 云端浏览器连接「${existing.name}」；单账号云端浏览器请在该连接里编辑，不能新建第二个。`);
     }
     for (const model of connection.models) {
       if (providerAdapters[connection.protocol].supportedKinds.includes(model.kind)) continue;
@@ -737,7 +791,7 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
 function requireSavedConnection(db: AgentDatabase, connectionId: string) {
   const connection = readProviderConnections(db).connections.find(item => item.id === connectionId);
   if (!connection) throw new AgentError("NOT_FOUND", "连接不存在。");
-  if (!connection.apiKey) throw new AgentError("INVALID_INPUT", "请先保存 API Key。");
+  if (connection.protocol !== "flow-browser" && !connection.apiKey) throw new AgentError("INVALID_INPUT", "请先保存 API Key。");
   return connection;
 }
 

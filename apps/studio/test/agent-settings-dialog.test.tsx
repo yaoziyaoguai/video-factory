@@ -372,22 +372,36 @@ it("工作台状态刷新失败不再写配置", async () => {
 it("R4 模型页页签支持方向键/Home/End 与 roving tabindex，tabpanel 与选中页签互相关联", async () => {
   routes(); page();
   await screen.findByText("型号甲");
-  const tabs = screen.getAllByRole("tab");
-  expect(tabs.map(tab => tab.getAttribute("tabindex"))).toEqual(["0", "-1", "-1", "-1"]);
-  expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "model-tab-text");
-  await userEvent.click(tabs[0]!);
-  await userEvent.keyboard("{ArrowRight}");
-  expect(screen.getByRole("tab", { name: /图片模型/ })).toHaveAttribute("aria-selected", "true");
-  expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "model-tab-image");
-  expect(document.activeElement).toBe(screen.getByRole("tab", { name: /图片模型/ }));
+  const tablist = within(screen.getByRole("tablist", { name: "模型用途" }));
+  const names = ["文本大模型", "图片模型", "视频模型", "音乐模型", "配音模型"];
+  const tabs = names.map(name => tablist.getByRole("tab", { name }));
+  expect(tablist.getAllByRole("tab")).toEqual(tabs);
+
+  function expectSelection(name: string) {
+    const selected = tablist.getByRole("tab", { name, selected: true });
+    const panel = screen.getByRole("tabpanel", { name });
+    expect(panel).toHaveAttribute("aria-labelledby", selected.id);
+    for (const tab of tabs) {
+      expect(tab).toHaveAttribute("aria-controls", panel.id);
+      expect(tab).toHaveAttribute("aria-selected", String(tab === selected));
+      expect(tab.tabIndex).toBe(tab === selected ? 0 : -1);
+    }
+    return selected;
+  }
+
+  await userEvent.click(expectSelection("文本大模型"));
+  for (const name of [...names.slice(1), "文本大模型"]) {
+    await userEvent.keyboard("{ArrowRight}");
+    expect(expectSelection(name)).toHaveFocus();
+  }
+  for (const name of [...names].reverse()) {
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(expectSelection(name)).toHaveFocus();
+  }
   await userEvent.keyboard("{End}");
-  expect(screen.getByRole("tab", { name: /配音模型/ })).toHaveAttribute("aria-selected", "true");
-  expect(document.activeElement).toBe(screen.getByRole("tab", { name: /配音模型/ }));
+  expect(expectSelection("配音模型")).toHaveFocus();
   await userEvent.keyboard("{Home}");
-  expect(screen.getByRole("tab", { name: /文本大模型/ })).toHaveAttribute("aria-selected", "true");
-  await userEvent.keyboard("{ArrowLeft}"); // 第一项向左回绕到最后一项
-  expect(screen.getByRole("tab", { name: /配音模型/ })).toHaveAttribute("aria-selected", "true");
-  expect(document.activeElement).toBe(screen.getByRole("tab", { name: /配音模型/ }));
+  expect(expectSelection("文本大模型")).toHaveFocus();
 });
 
 it("个人设置显示真实分类用量，响应中断后以同一清理命令取回结果", async () => {

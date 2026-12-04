@@ -1,6 +1,6 @@
 # Frame Agent v1 接口索引
 
-工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.61**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
+工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.62**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -71,3 +71,5 @@
 0.1.59 新增 `GET /settings/services` 目录快照：一条响应按固定顺序返回全部 15 项免费服务的当前配置，设置页挂载单次读取；单服务读取保留给重试与保存后回读。
 
 0.1.61 新增 `POST /proposals/{proposalId}/rebind`（`RebindProposal`）、`ProposalDefaultsSnapshot`、`ProposalModelLabel`、`OperationSelectionSource` 与 `AcceptanceBlocker` 的 `MODEL_SELECTION_REQUIRED` 分支，`ModelEntry` 可选携带连接别名、音色清单、计费口径与能力摘要。
+
+0.1.62 新增 `ProviderConnection.protocol=flow-browser`、`kind=music`、`MusicParameters`、`ExternalMembershipQuote` 与 `FlowExecutionEvidence`；`flow_video_credits` 与 `flow_music_credits` 实时网页核价冻结进提案摘要且严格独立，音乐与配音分离。

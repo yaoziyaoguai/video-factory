@@ -43,6 +43,7 @@ import {
   type QuoteCatalog, type RenderFileProbe,
 } from "./artifact-store.js";
 import { probeRenderInputs } from "./media-probe.js";
+import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
 import { getWorkRow, listWorkPageRows, listWorkRows, parseCreationState, recordReviewConfirmation, requireWork, withStandaloneApproval, withStandaloneApprovals, workInFlight, workProjection } from "./creative-work.js";
 import { adoptPreview } from "./preview-adoption.js";
 import { openCandidateVideo, listMaterialBatches, readMaterialBatch as readMaterialBatchRow } from "./material-store.js";
@@ -93,6 +94,8 @@ export interface AgentServiceOptions {
   textModels?: () => Bootstrap["models"];
   /** 当前媒体目录条目；Bootstrap 合并静态与动态部分。 */
   mediaModels?: () => Bootstrap["models"];
+  /** 可选北京云端 Flow 浏览器 UDS 实时核价客户端。 */
+  flowClient?: FlowBrowserClient;
   retention?: MediaRetention;
   stockFetch?: typeof fetch;
   refreshMediaModels?: () => void;
@@ -210,10 +213,17 @@ export class AgentService {
 
   readProviderConnections() {
     if (!this.options.providerConnections) throw new AgentError("CAPABILITY_UNAVAILABLE", "当前入口未启用供应商连接设置。");
-    // 对外读取不回传明文 Key：apiKey 恒为 null，是否已配置改由 credentialConfigured 表达；
+    // 对外读取不回传明文 Key：apiKey 恒为 null，是否就绪由 credentialConfigured 表达（flow-browser 为本机 UDS 绑定状态）；
     // 保存时 null 表示保留已存 Key。内部执行路径仍直接读库取真实凭据。
     const view = readProviderConnections(this.options.db);
-    return { ...view, connections: view.connections.map(connection => ({ ...connection, apiKey: null, credentialConfigured: connection.apiKey != null })) };
+    return {
+      ...view,
+      connections: view.connections.map(connection => ({
+        ...connection,
+        apiKey: null,
+        credentialConfigured: connection.protocol === "flow-browser" ? connection.credentialConfigured : connection.apiKey != null,
+      })),
+    };
   }
 
   saveProviderConnection(ownerId: string, input: unknown) {
@@ -649,7 +659,7 @@ export class AgentService {
     const rows = fetched.slice(0, pageSize);
     const watermark = cursor === undefined ? maxEventSeq(this.options.db, conversationId) : decodeListCursor(cursor, conversationId, "proposals").w;
     return {
-      items: rows.map(row => rowToProposal(row, this.options.db, this.options.catalog())),
+      items: rows.map(row => rowToProposal(row, this.options.db, this.options.catalog(), this.options.clock())),
       nextCursor: pageCursor(fetched, pageSize, { v: 1, c: conversationId, k: "proposals", w: watermark }),
       watermark: encodeEventCursor(conversationId, watermark),
     };
@@ -1119,6 +1129,7 @@ export class AgentService {
       if (!this.options.production) throw new AgentError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
       probes = await probeRenderInputs(this.options.db, this.options.production.blobs, { ownerId, conversationId }, intent);
     }
+    const flowQuotes = await quoteFlowOperations(this.options.db, { ownerId, conversationId }, intent, this.options.flowClient, this.options.clock);
     const result = this.options.db.transaction(() => {
       const replay = checkCommandReceipt<Proposal>(this.options.db, key, input);
       if (replay.kind === "replay") return { proposal: replay.receipt, replayed: true };
@@ -1127,7 +1138,7 @@ export class AgentService {
       const now = this.options.clock(), requestId = newAgentId("req"), messageId = newAgentId("msg");
       const { proposal } = applyPrepareProposal(this.options.db, now, {
         ownerId, conversationId,
-      }, intent, this.options.catalog(), { requestId, messageId }, probes, input.replacesProposal);
+      }, intent, this.options.catalog(), { requestId, messageId }, probes, input.replacesProposal, undefined, flowQuotes);
       insertMessage(this.options.db, now, {
         id: messageId, conversationId, ownerId, requestId,
         role: "system_notice", kind: "notice", state: "completed",
@@ -1141,7 +1152,7 @@ export class AgentService {
         queueSeq: nextQueueSeq(this.options.db, conversationId), messageId,
       });
       this.options.db.prepare("UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
-      const payload = rowToProposal(proposal, this.options.db, this.options.catalog());
+      const payload = rowToProposal(proposal, this.options.db, this.options.catalog(), now);
       storeCommandReceipt(this.options.db, now, key, input, payload);
       touchConversation(this.options.db, now, conversationId);
       return { proposal: payload, replayed: false };
@@ -1153,7 +1164,7 @@ export class AgentService {
   readProposal(ownerId: string, proposalId: string): Proposal {
     const row = getProposalRow(this.options.db, ownerId, proposalId);
     if (!row) throw new AgentError("NOT_FOUND", "没有找到这个提案。");
-    return rowToProposal(row, this.options.db, this.options.catalog());
+    return rowToProposal(row, this.options.db, this.options.catalog(), this.options.clock());
   }
 
   async rebindProposal(ownerId: string, proposalId: string, input: RebindProposal): Promise<{ proposal: Proposal; replayed: boolean }> {
@@ -1165,6 +1176,9 @@ export class AgentService {
     const prior = checkCommandReceipt<Proposal>(this.options.db, key, input);
     if (prior.kind === "replay") return { proposal: prior.receipt, replayed: true };
 
+    if (existing.digest !== input.expectedDigest) {
+      throw new AgentError("PROPOSAL_STALE", "提案内容或摘要已更新，请基于最新报价再调整。");
+    }
     const catalog = this.options.catalog();
     const spec = JSON.parse(existing.spec_json) as ProductionSpec;
     let probes: Map<string, RenderFileProbe> | undefined;
@@ -1180,6 +1194,25 @@ export class AgentService {
         probes = await probeRenderInputs(this.options.db, blobs, { ownerId, conversationId: existing.conversation_id }, spec);
       }
     }
+    // 事务外向 Flow UDS 侧车为本次改选为 flow-browser 的操作重新核得实时网页会员报价。
+    const rebindChangeByOp = new Map(input.changes.map(c => [c.operationId, c]));
+    const changedFlowOps = "type" in spec
+      ? spec.operations.flatMap(op => {
+        if (op.kind !== "video" && op.kind !== "music") return [];
+        const change = rebindChangeByOp.get(op.operationId);
+        if (!change || change.model.providerId !== "flow-browser") return [];
+        const resolution = op.kind === "video" && op.parameters.resolution.toLowerCase() === "720p"
+          ? "720p"
+          : op.kind === "video" ? op.parameters.resolution : undefined;
+        return [op.kind === "video"
+          ? { ...op, model: change.model, parameters: { ...op.parameters, resolution: resolution! } }
+          : { ...op, model: change.model }];
+      })
+      : [];
+    const flowQuotes = await quoteFlowOperations(
+      this.options.db, { ownerId, conversationId: existing.conversation_id },
+      { inputSources: spec.inputSources, operations: changedFlowOps }, this.options.flowClient, this.options.clock,
+    );
 
     const result = this.options.db.transaction(() => {
       const replay = checkCommandReceipt<Proposal>(this.options.db, key, input);
@@ -1198,8 +1231,9 @@ export class AgentService {
         input.changes,
         this.options.catalog(),
         probes,
+        flowQuotes,
       );
-      const payload = rowToProposal(updated, this.options.db, this.options.catalog());
+      const payload = rowToProposal(updated, this.options.db, this.options.catalog(), now);
       storeCommandReceipt(this.options.db, now, key, input, payload);
       touchConversation(this.options.db, now, fresh.conversation_id);
       return { proposal: payload, replayed: false };

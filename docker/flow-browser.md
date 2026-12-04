@@ -1,21 +1,21 @@
-# Frame 隔离 Linux Flow 浏览器容器与 P0 实测验证指南
+# Frame 隔离 Linux Flow 浏览器侧车与受限 UDS 执行桥指南
 
-本指南对应 **E3_P0_SCOPE** 最小交付：在 Mac 关机、GCP 下线的前提下，为现有 Frame 服务器提供**独立于主站应用与禁网创作 runner 的单账号隔离 Linux 浏览器容器**与最小 P0 验证入口，待现场合规网络出口稳定且账号/会员条件具备后，经私有 SSH 隧道供操作员一次登录、原生页面核实会员报价、按最小额度完成 1 次视频 + 1 次音乐并防重回流 Frame。
+本指南说明北京云端**单账号隔离 Linux 浏览器侧车**与 **Frame 正式网页受限 UDS 执行桥**的部署、持久登录、按需人工接入及故障恢复流程。在 Mac 关机、无桌面常驻的前提下，侧车在北京服务端独立持有同一个原生 Chromium 会话（`1002:1002`、正常 sandbox、`0700` `cloud-1` profile、会话 D-Bus + `gnome-keyring` Secret Service 加密落盘、零公网/TCP 监听），并通过隔离卷上的本机 Unix Domain Socket（`/run/frame-flow-api/flow.sock`）为 Frame 主站提供实时网页核价、按 `attemptId` 幂等单次生成、原回执查询及成品流回传。
 
 > [!IMPORTANT]
-> **本地验证与远端实测的边界（保留真实登录与会员/报价 P0 门槛）**
-> - 本工作树内可跑并已实测的是：离线单测、Compose/Dockerfile 安全与 tmpfs 契约、真实 Linux Docker 容器启动、非 root 1002 可写 tmpfs、Chromium 正常 sandbox、单持有 `flock` 互斥、私有 `127.0.0.1` `Xvnc` 有头窗口与 `0700` `cloud-1` profile 重启持久化。
-> - 主控已在北京 ECS 1 核 / 2 GiB 零卷零端口受限临时容器内使用本仓 [flow-browser-seccomp.json](./flow-browser-seccomp.json) 实测真实 Chromium 156：`chrome://sandbox` 显示 `Layer 1 Namespace` / `PID namespaces Yes` / `Network namespaces Yes` / `Seccomp-BPF Yes / TSYNC Yes` / `adequately sandboxed`，并经既有 `tun0` 免登录打开 Flow 视频主页（3.7s）与 Flow Music 主页（18.1s，显示 `Log in / Get started`）；本交付不新增代理、不指定外部网络、不改 VPN。
-> - **Mock、本地容器验证与免登录网页打开均不等于线上付费实测**。Google 账号登录、会员资格、真实页面报价及最小扣费出片仍作为未过门的远端 P0 门槛，由主控在条件具备后协调实测。
+> **生命周期解耦与真实网页边界**
+> - **登录态与 Mac 完全解耦**：远端 Chromium 由北京侧车常驻守护持有；关闭本机屏幕共享、断开 SSH 隧道或 Mac 关机均**不会**退出远端 Chromium，只有侧车容器停机时才由入口脚本向 Chromium 主进程发送 `SIGHUP`（触发上游 `chrome::AttemptExit()` 正常刷盘退出，`exit_type: "Normal"`）后再关闭密钥环与虚拟显示。
+> - **何时需要本人人工接入验证**：仅在首次部署登录、Google 要求本人二次验证/人机核验（返回 `AUTH_REQUIRED`），或首次在 Flow Music 勾选启用 **Google One benefits** 时，才需通过 `attach` 或双击助手临时接入现有窗口；侧车绝不自动点击登录挑战、绝不规避风控或复制外部 Cookie。
+> - **仅走官方可见控件与真实总价**：视频与音乐生成仅通过官方可见页面（`https://flow.google.com/`、`https://www.flowmusic.app/`）及其提示框设置弹层完成模型核实（如视频经两级「选择模型系列」菜单显式选中 `Omni 1.2 Flash`，关菜单后核验存在 `720p` 分辨率 radio、无「N 秒」时长 radio 且固定显示 `时长`/`8 秒` 文本，北京实测 `x1 = 24 个点数`，拒绝退役的 `Veo 3.1`/`Omni 1.1` 及 `Lite`/停用标记冒充；音乐核实当前 `Lyria` 模型）与整次操作实时总积分读取（严禁用套餐“约 6000 首”折算单价；无明确总价返回 `QUOTE_UNAVAILABLE`）。当页面因网络原因出现 reCAPTCHA 服务断连横幅时，核价（`POST /quote`）与提交（`POST /tasks`）均不预先拦截，正常点击「开始生成」由官方 Flow 决定成败（仅在本机 `ui_attempts` 与 `stderr` 记录 `flow_submit_recaptcha_unreachable=1`，绝不经 UDS 泄露网页原文）；若点击后新卡片或页面新增报错提示出现验证失败/生成失败，则如实归类为 `failed`（`PROVIDER_REJECTED`/`GENERATION_FAILED`），不伪造 `creditsSpent`。
 
 ---
 
 ## 1. 上游 `umutkocak/studiowright` 审计结论（`v0.2.13` / `4f260a1`）
 
 - **经内部私有端点（是）**：`src/studiowright/studio.py:63-83,186-210` 与 `src/studiowright/flow/batchexecute.py:17-66` 提取 `WIZ_global_data` CSRF 并直接发送未公开 `batchexecute` RPC `jHPbke`；其余生成/下载解析内部 `batchexecute` 与 `flowmusic.app /__api/*` 载荷。
-- **依赖规避服务保护（是）**：`src/studiowright/chrome.py:3-11` 与 `docs/notes/flow.md:9-12,26-28` 避开 Playwright 正常启动、以外部 Chrome + 环回 `--remote-debugging-port` 附着，专门保持 `navigator.webdriver=false` 以应对 reCAPTCHA Enterprise。
-- **平台限制**：`README.md:616-617` 仅在 Windows 11 测试；Linux 仅查找 `google-chrome`/`google-chrome-stable`（忽略 Debian `chromium`），且吞掉 Chrome stderr。
-- **P0 处理**：不安装、不扩展 `studiowright` 的私有 RPC 或 `navigator.webdriver` 规避路径，不在未见真实页面前编写猜测性 DOM 自动化；仅复用仓库单账号目录规范（`$STUDIOWRIGHT_HOME/profiles/cloud-1`，`0700`）与 [ultra_media_common.py](../scripts/ultra_media_common.py)。
+- **依赖规避服务保护（是）**：`src/studiowright/chrome.py:3-11` 与 `docs/notes/flow.md:9-12,26-28` 避开正常自动化接口、以外部 Chrome + 环回 `--remote-debugging-port` 附着规避检测。
+- **平台限制**：仅在 Windows 11 测试；Linux 忽略 Debian `chromium` 且吞掉浏览器错误输出。
+- **本项目处理**：严禁安装或调用 `studiowright` 的私有 RPC、CDP 端口或规避脚本；侧车仅使用原生有头 Chromium + Linux AT-SPI2 无障碍树与 X11 可见控件驱动真实页面，并复用 [ultra_media_common.py](../scripts/ultra_media_common.py) 做账本与 `ffprobe` 校验。
 
 ---
 
@@ -23,83 +23,144 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| [flow-browser.Dockerfile](./flow-browser.Dockerfile) | Debian 13 + 原生 `chromium`（`amd64` 可选 `chrome`）+ `tigervnc-standalone-server` + `openbox` + `ffmpeg` + 非 root `1002:1002`（无 Playwright/StudioWright） |
-| [flow-browser-seccomp.json](./flow-browser-seccomp.json) | 仅容器范围的最小 seccomp（基于 Moby `v27.5.1/profiles/seccomp/default.json`，保留 `SCMP_ACT_ERRNO` 默认拒绝与 `mount`/`bpf`/`ptrace`/`reboot` 拦截，仅放行 Chromium 非特权 userns 沙箱在 `--cap-drop=ALL` 下所需的 `chroot`/`clone`/`clone3`/`setns`/`unshare`） |
-| [flow-browser.compose.yml](./flow-browser.compose.yml) | 独立单容器编排：零 `ports:`、`ipc: private`、`shm_size: 512m`、`/run/flow-browser` tmpfs 显式 `uid=1002,gid=1002,mode=0700`、`mem_limit: 1536m`（适配北京 4 核 / 4.3 GiB 可用内存）、保留正常 Chromium sandbox（不新增代理或指定外部网络） |
-| [flow-browser-entrypoint.sh](./flow-browser-entrypoint.sh) | 非 root 校验、tmpfs 实际可写检查、持久卷 `flock` 单持有互斥、`daemon`（零 TCP 监听）与 `login`（一次性随机密码私有 `Xvnc` + 原生无 CDP Chromium） |
-| [flow_browser_login.sh](../scripts/flow_browser_login.sh) | 私有 SSH 环回登录助手：先停常态容器释放 `cloud-1` 锁，加载同一 [flow-browser-seccomp.json](./flow-browser-seccomp.json) 与 `--ipc=private`，仅绑 `127.0.0.1:5901:5900` 拉起 `login` 容器，关窗即销毁并恢复常态容器 |
-| [flow_browser_p0.py](../scripts/flow_browser_p0.py) | 极简纯标准库 P0 CLI：`healthcheck`、`preflight`、`audit-upstream`、`begin`（门控+报价+防重复扣费）、`record-receipt`、`ingest`（复用 `FrameClient`，有会话导入时要求显式 `--frame-url`/`FRAME_BASE_URL`，拒绝静默回退 `localhost:4318`）、`status` |
-| [test_flow_browser_p0.py](../scripts/test_flow_browser_p0.py) | 专用离线测试（隔离契约、seccomp/私有 IPC、未认证/缺条件停住、回执防重与 Frame 导入） |
-| [smoke-flow-browser-container.py](../scripts/smoke-flow-browser-container.py) | 真实 Linux Docker 容器、tmpfs 属主、单锁互斥、私有 `Xvnc` 有头窗口与正常 sandbox Chromium 启动验证 |
+| [flow-browser.Dockerfile](./flow-browser.Dockerfile) | Debian 13 + 原生 `chromium`（`amd64` 可选 `chrome`）+ `tigervnc-standalone-server` + `dbus-daemon` + `gnome-keyring` + `libsecret-1-0` + `at-spi2-core` + `python3-pyatspi` + `xdotool` + `xclip` + `openbox` + `ffmpeg` + 非 root `1002:1002` |
+| [flow-browser-seccomp.json](./flow-browser-seccomp.json) | 仅容器范围的最小 seccomp（基于 Moby `v27.5.1/profiles/seccomp/default.json`，保留 `SCMP_ACT_ERRNO` 默认拒绝与 `mount`/`bpf`/`ptrace`/`reboot` 拦截，仅放行 Chromium 非特权 userns 沙箱所需的 `chroot`/`clone`/`clone3`/`setns`/`unshare`） |
+| [flow-browser.compose.yml](./flow-browser.compose.yml) | 独立单容器编排：零 `ports:`、零 TCP 监听；分离挂载 `flow_profile`（`/var/lib/frame-flow`）、`flow_vnc`（`/run/flow-vnc`）、`flow_api`（`/run/frame-flow-api`）及长语法只读绑定宿主机密钥环口令（`create_host_path: false` 防缺失文件静默创建同名目录） |
+| [flow-browser-entrypoint.sh](./flow-browser-entrypoint.sh) | 非 root 校验、单持有 `flock` 互斥、会话 D-Bus + 解锁 `gnome-keyring` Secret Service（严禁 `basic`）、启动本机受限 UDS 服务、常驻 Chromium（`--force-renderer-accessibility`）、停机先关 UDS 再向 Chromium 发 `SIGHUP` 等待 `NetworkService` 刷盘退出（超时强杀明确报 `FORCED_KILL` 并返回非零） |
+| [flow_browser_login.sh](../scripts/flow_browser_login.sh) | 宿主机 `init-host` 原子幂等密钥初始化（已有非空密钥原样保留绝不覆盖）与 `attach` / `detach` 按需私有 VNC Unix socket 接入助手（不停远端 Chromium） |
+| [flow_browser_api.py](../scripts/flow_browser_api.py) | 本机受限 UDS HTTP/1.1 服务（`GET /health`、`POST /quote`、`POST /tasks`、`GET /tasks/{attemptId}`、`POST /tasks/{attemptId}/cancel`、`GET /tasks/{attemptId}/media`），含双渠道单账号串行锁、点击前 `submitting` 落账与防双扣幂等恢复 |
+| [flow_browser_ui.py](../scripts/flow_browser_ui.py) | 官方可见网页驱动：经 AT-SPI2 + X11 操作提示框 `Settings` 核实模型与实时总价、单次点击生成、按原回执 `card_id`/`task_id` 独立归入 `req.output_dir` 下载校验（绝不用 `~/Downloads` 最近文件代替原回执） |
+| [flow_browser_p0.py](../scripts/flow_browser_p0.py) | 运行态健康检查（`healthcheck`、`preflight`、`graceful-close-browser`）及人工观测兜底回流 CLI（`begin`、`record-receipt`、`ingest`、`status`） |
+| [test_flow_browser_p0.py](../scripts/test_flow_browser_p0.py) | 侧车隔离契约、`SIGHUP` 优雅退出/`FORCED_KILL` 区分、驱动类型契约统一、模型/报价门控与回执绑定离线单测 |
+| [smoke-flow-browser-container.py](../scripts/smoke-flow-browser-container.py) | 真实 Linux Docker 生命周期验证（幂等宿主密钥、VncAuth 握手、断线同 PID、快停/长停 `v11` 加密持久 Cookie 跨容器保持及自控网页端到端 UDS 回归） |
 
-不挂载 `/data/factory`、`/var/run/docker.sock`、`/run/frame-creative/runner.sock`，不改动 Colab、共享 `package.json`、`scripts/test_ultra_media_skills.py` 或主站契约/UI。
+不挂载 `/data/factory`、`/var/run/docker.sock`、`/run/frame-creative/runner.sock`；Frame 主站仅以只读方式挂载独立卷 `frame_flow_browser_api`（`/run/frame-flow-api:ro`），与浏览器 profile 和 VNC socket 彻底隔离。
 
 ---
 
-## 3. 构建、启动与私有 SSH 登录（北京 ECS）
+## 3. 部署、持久密钥初始化与按需人工接入（北京 ECS）
 
-### 3.1 构建镜像与启动常态容器
+### 3.1 宿主机密钥安全初始化与侧车启动
 
 ```bash
-# 默认 Debian 13 chromium（amd64/arm64 通用；国内主机可传 DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn）
-docker build -f docker/flow-browser.Dockerfile -t frame-flow-browser:p0 .
+# 1) 构建侧车镜像（北京阿里云主机可传 DEBIAN_MIRROR=mirrors.cloud.aliyuncs.com）
+docker build -f docker/flow-browser.Dockerfile \
+  --build-arg DEBIAN_MIRROR=mirrors.cloud.aliyuncs.com \
+  --build-arg FLOW_BROWSER_CHANNEL=chromium \
+  -t frame-flow-browser:p0 .
 
-# 若生产 amd64 需官方 Google Chrome Stable：
-docker build -f docker/flow-browser.Dockerfile --build-arg FLOW_BROWSER_CHANNEL=chrome -t frame-flow-browser:p0 .
+# 2) 安全幂等初始化卷外密钥环口令（属主 1002:1002、权限 0400；若文件已存在且非空则原样保留，绝不覆盖现有密钥；若误为目录或空文件则以退出码 2 拒绝）
+sudo bash scripts/flow_browser_login.sh init-host
 
-# 启动独立常态容器（零公网/环回端口暴露、ipc: private、挂载仅容器范围最小 seccomp）
+# 3) 启动常驻侧车容器（0 TCP 端口；VNC 与 Frame API 均仅监听各自独立卷内的 Unix socket）
 docker compose -f docker/flow-browser.compose.yml up -d
+docker exec frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py healthcheck
 docker exec frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py preflight
 ```
 
-> [!NOTE]
-> **容器级最小沙箱 seccomp 说明（不关 sandbox、不加 `--privileged`、不改宿主机）**
-> - Docker 默认 seccomp 在 `--cap-drop=ALL` + `no-new-privileges:true` 下会以 `EPERM` 拦截 `unshare`/`clone(CLONE_NEWUSER)`/`chroot`，导致非 root Chromium 156 报 `No usable sandbox`。
-> - Playwright 官方 `v1.64.1/utils/docker/seccomp_profile.json`（`sha256=cc3e61ca...`）把 `chroot` 绑定在 `CAP_SYS_CHROOT` 能力上，在 `--cap-drop=ALL` 下会触发 Zygote `Check failed: sys_chroot("/proc/self/fdinfo/") == 0`（退出码 `134`）。
-> - [flow-browser-seccomp.json](./flow-browser-seccomp.json)（`sha256=2470be2f73612a76df7f4ccf033e253f1f8ece025de8d8b4540467e6517131d5`）基于 Moby `v27.5.1/profiles/seccomp/default.json` 保留 `SCMP_ACT_ERRNO` 默认拒绝策略，仅放行非特权 userns 沙箱所需的 `chroot`/`clone`/`clone3`/`setns`/`unshare`（`mount`/`umount2`/`bpf`/`ptrace`/`init_module`/`reboot` 仍被拦截）。北京 ECS 已实测 `chrome://sandbox`：`Layer 1 Namespace`、`PID namespaces Yes`、`Network namespaces Yes`、`Seccomp-BPF Yes / TSYNC Yes`、`adequately sandboxed`。
+#### 可选侧车 DNS
 
-### 3.2 私有 SSH 可视人工登录 / 会话失效恢复
+北京现场用同一镜像、经既有 `tun0` 取同一份 Google 官方公开 JS，默认 DNS 下 TLS 握手超时，使用 VPN 提供的 DNS 后通过系统证书校验并取回文件。基础 Compose 默认使用 Docker 的 DNS。可选覆盖只设置 `flow-browser` 的 DNS 上游，出口与代理由既有部署管理，主站和 runner 使用各自的网络配置。账号验证与使用资格由 Google 判定。
 
-无需 XQuartz，无公网端口暴露：
+等侧车空闲后，在原发布目录的 Bash 中沿用现有侧车配置。若使用自定义容器名，确认 `FLOW_BROWSER_CONTAINER` 是现役容器名。输入侧车可达的单个 VPN DNS IP。
 
-1. 在本地电脑建环回 SSH 隧道登录北京 ECS：
+```bash
+read -r -p 'VPN DNS IP> ' FLOW_BROWSER_DNS
+export FLOW_BROWSER_DNS
+sidecar=${FLOW_BROWSER_CONTAINER:-frame_flow_browser}
+project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$sidecar")
+running_id=$(docker inspect -f '{{.Image}}' "$sidecar")
+FLOW_BROWSER_IMAGE=$(docker inspect -f '{{.Config.Image}}' "$sidecar")
+export FLOW_BROWSER_IMAGE
+# 如原发布还有其他 Compose 参数，按原顺序保留在 base 数组中。
+base=(docker compose -p "${project:?缺少现役侧车的 Compose 项目名}" -f docker/flow-browser.compose.yml)
+with_dns=("${base[@]}" -f docker/flow-browser.dns.compose.yml)
+
+docker inspect -f 'dns={{json .HostConfig.Dns}} mounts={{json .Mounts}}' "$sidecar"
+"${with_dns[@]}" config
+```
+
+核对 `config` 中 `flow_profile`、`flow_vnc`、`flow_api` 的实际卷名及密钥文件的绑定路径。它们分别由 `FLOW_PROFILE_VOLUME`、`FLOW_VNC_VOLUME`、`FLOW_BROWSER_API_VOLUME` 和 `FLOW_KEYRING_SECRET_FILE` 选择，应与现役挂载逐项一致。下面的命令仅在本地镜像引用仍指向运行中的镜像 ID 时重建侧车。若标签已移动，先把 `FLOW_BROWSER_IMAGE` 设为本地仍指向该 ID 的标签或仓库摘要。
+
+```bash
+test "$(docker image inspect -f '{{.Id}}' "$FLOW_BROWSER_IMAGE")" = "$running_id" &&
+  "${with_dns[@]}" up -d --no-deps --no-build --pull never --force-recreate flow-browser
+```
+
+**检查**时，核对镜像 ID、项目名和 `HostConfig.Dns`。容器内的 `resolv.conf` 可能显示 Docker 内置解析器。待侧车健康后，用同一个公开 JS 做 HTTPS GET。预期 `curl` 以 0 退出且显示 `HTTP 200 TLS 0`，其中 `TLS 0` 表示系统证书校验通过。
+
+```bash
+docker inspect -f 'image={{.Image}} project={{index .Config.Labels "com.docker.compose.project"}} dns={{json .HostConfig.Dns}}' "$sidecar"
+docker exec "$sidecar" python3 /opt/frame-flow/scripts/flow_browser_p0.py healthcheck
+read -rp '输入现场对照使用的官方公开 JS 完整 HTTPS URL：' js_url
+docker exec "$sidecar" curl -q --proto '=https' --cacert /etc/ssl/certs/ca-certificates.crt -fsS --max-time 20 -o /dev/null \
+  -w 'HTTP %{http_code} TLS %{ssl_verify_result}\n' "$js_url"
+```
+
+**后续发布**时，在侧车发布命令中保留同一项目名、部署环境和卷，按基础文件在前、DNS 覆盖在后的顺序传入两个 `-f`，镜像按当次发布版本选择。**回滚 DNS** 时，从发布命令移除 DNS 覆盖。若已换版，先按上文重新核对当前镜像、项目和卷。重建后确认 `dns` 恢复为启用前的值（仅使用基础文件时为空），并复查健康状态。
+
+```bash
+test "$(docker image inspect -f '{{.Id}}' "$FLOW_BROWSER_IMAGE")" = "$running_id" &&
+  "${base[@]}" up -d --no-deps --no-build --pull never --force-recreate flow-browser
+docker inspect -f 'dns={{json .HostConfig.Dns}}' "$sidecar"
+docker exec "$sidecar" python3 /opt/frame-flow/scripts/flow_browser_p0.py healthcheck
+```
+
+### 3.2 按需人工登录 / 验证接入与断开（关闭查看器不会退出远端 Chromium）
+
+当且仅当首次登录或 Frame 网页提示 `AUTH_REQUIRED`（账号掉线、Google 本人核验、首次开启 Flow Music 的 Google One benefits）时接入：
+
+1. **方式 A：Mac 双击助手（推荐）**
+   双击运行新版 `北京-Flow-登录.command`：自动在本机选取空闲端口 `15901` 或 `15902` 建立 `-o ControlMaster=no -o ControlPath=none` 的 SSH Unix socket 隧道（一次性口令仅驻留内存与剪贴板，不写盘、不写日志），直达北京现有 Chromium 窗口。完成验证后直接关闭「屏幕共享」并按回车结束脚本，脚本自动执行远端 `detach` 作废一次性口令，**远端 Chromium 继续常驻运行**。
+2. **方式 B：命令行手动 `attach` / `detach`**
    ```bash
-   ssh -L 127.0.0.1:5901:127.0.0.1:5901 <user>@<ecs>
+   # 在北京服务器轮换一次性 VNC 口令并打印宿主机 VNC Unix socket 路径
+   bash scripts/flow_browser_login.sh attach
+
+   # 在本地 Mac 转发远端 Unix socket（15901 被占用时改用 15902）并打开屏幕共享
+   ssh -N -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes \
+     -L 127.0.0.1:15901:/var/lib/docker/volumes/frame_flow_browser_vnc/_data/vnc.sock <user>@<ecs>
+   open vnc://127.0.0.1:15901
+
+   # 核验完后直接关掉本地屏幕共享窗口（切勿关闭远端 Chromium 窗口），并在服务器作废口令：
+   bash scripts/flow_browser_login.sh detach
    ```
-2. 在 ECS 仓库目录运行私有登录入口（会自动暂停常态容器释放 `cloud-1` 锁）：
-   ```bash
-   bash scripts/flow_browser_login.sh
-   ```
-   终端会打印**一次性随机 VNC 口令**（仅存容器私有 `0600` tmpfs，退出即毁）。
-3. 在本地电脑连接 `127.0.0.1:5901`（macOS 直接 `open vnc://127.0.0.1:5901`，Linux/Windows 用任意 VNC 客户端），输入一次性口令：
-   - 在原生无 CDP Chromium 窗口完成单账号 Google 登录；
-   - 分别打开 `https://flow.google.com/` 与 `https://www.flowmusic.app/`：**首次登录 Flow Music 时，按 Google 官方帮助 [Flow Music / Google One benefits](https://support.google.com/flow/answer/17083868?hl=en) 手动勾选启用 Google One benefits，才可使用 Google AI Ultra 会员权益**；随后核实地区状态、会员层级、可用积分余额及最小视频/音乐真实页面报价；
-   - 若直接进行 P0 最小生成，下载文件落在持久卷（`/var/lib/frame-flow/downloads` 或 `/var/lib/frame-flow/home/Downloads`）；完成后关闭 Chromium 窗口，登录容器自动销毁、常态容器自动恢复。
+   首次使用 Flow Music 须按 [Google 官方说明](https://support.google.com/flow/answer/17083868?hl=en) 在页面中勾选启用 **Google One benefits**，并在 Flow 视频提示框设置弹层（参考 [Flow 模型与积分说明](https://support.google.com/flow/answer/16526234?hl=en)）确认「选择模型系列」中可选中 `Omni 1.2 Flash`（固定 `8 秒`、`720p`，实测 `x1 = 24 个点数`）及可见实时点数。
 
 ---
 
-## 4. P0 最小视频 + 音乐核价、防重回执与受控 HTTP 回流 Frame
+## 4. Frame 正式网页入口（默认路径：本机受限 UDS）
 
-操作员在原生浏览器页面看到真实会员状态与页面报价后，用极简 P0 CLI 登记门控/防重账本并回流 Frame（`--auth-state`/`--region-state`/`--capability-state` 默认均为 `unknown`，缺失或未达标、缺报价或超额均以退出码 `2` 明确停住；成功登记的结果显式标注 `verification_source=manual_operator_observation` 与 `automated_entitlement_check=false`，与未登录 `preflight` 明确区分）。
+Frame 主站（`docker/docker-compose.prod.yml`）通过只读挂载 `flow_api:/run/frame-flow-api:ro` 并设置环境变量：
 
-> [!NOTE]
-> **P0 边界与受控 HTTP 回传路径（复用既有 Frame 正式 HTTPS 反代，不新增端口/网络/密钥读取）**
-> - 当前 P0 阶段 Frame 网页端不具备 Flow 自动生成端口（未接入 `MediaExecutionPort`）；Flow 积分账本留在 sidecar `tasks.db`，回流后作为对话上传附件参与网页端合成。
-> - 独立 sidecar 位于隔离默认网桥，容器内 `localhost:4318` 不可连 Frame；当 `ingest` 需要向会话执行 HTTP 导入时，必须显式传入 `--frame-url` 或环境变量 `FRAME_BASE_URL`（设为既有 Frame 正式 HTTPS `AGENT_UI_ORIGIN`，配套 `FRAME_UI_ORIGIN` 同值；非环回仅允许 `https://`），缺失则以 `FRAME_URL_REQUIRED`（退出码 `2`）明确失败。
-> - 仅做本地校验落盘（不传 `--conversation-id` 且任务未绑定会话）或直接经 Frame 网页对话手工上传附件均照常兼容。
+```text
+AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock
+```
+
+启用网页端独立执行链路（Mac 关机可独立运行，未配置该变量时旧部署照常启动）：
+
+1. **提案准备（实时核价 `POST /quote`）**：用户在 Frame 网页对话发起 Flow 视频（`flow_video_credits`，`Omni 1.2 Flash` 原生 `720p`、固定 `8 秒`，实测 `x1 = 24 个点数`，请求非 8 秒时长返回 `422 CAPABILITY_UNAVAILABLE`）或 Flow Music（`flow_music_credits`，当前 `Lyria` 模型 WAV/MP3）需求时，Frame 经本机 UDS 请求侧车在真实可见网页读取同次操作总积分、真实产出份数与账号面板余额（若页面一次固定产出多份，确认卡如实冻结总价与份数；缺明确总价报 `QUOTE_UNAVAILABLE`，需登录核查报 `AUTH_REQUIRED`；仅 reCAPTCHA 服务断连时核价仍可返回真实点数与余额）。
+   - Flow Music 的 Frame 提案须读取本次网页总价。`MEMBER` 仅表示会员身份，套餐估算和事后余额差均不能作为下次报价。只有用户单独明确授权一次金额未知的原生网页试曲时，才可执行该次试曲。下载音频后，可通过常规外部音频上传导入同一 Frame 对话，来源显示为 `user_upload`。后续订单须重新核价并取得授权。
+2. **确认后单次幂等执行（`POST /tasks` + `GET /tasks/{attemptId}`）**：侧车在点击生成按钮前再次核实两级模型菜单、实时总价不高于已批准上限与余额充足，先将 `attemptId` 原子写入 `tasks.db`（`submitting`）与本机尝试记录（含点击前文本快照用于识别点击后新增报错），再正常点击「开始生成」（若页面存在 reCAPTCHA 断连横幅，仅在 `stderr` 记 `flow_submit_recaptcha_unreachable=1` 并在本机 meta 标记，由 Flow 自行裁决）；双渠道同账号由文件锁与线程锁严格串行；遇断连或超时绝不重发点击，仅通过 `GET /tasks/{attemptId}` 查询原回执卡或点击后新增失败提示。
+3. **原回执成品流回传（`GET /tasks/{attemptId}/media`）**：仅从绑定的原回执卡片触发下载并归入任务专属 `raw/` 目录，经 `ffprobe` 解码与全量 SHA-256 校验后流式交回 Frame 登记为当前会话 `ProductionBlobs` 成品，直接用于网页播放与混音合成。
+
+若生成中的卡片在完成后改名，恢复时只读检查同项目新增卡片的 `flow-editor-history-panel`，在内存中核对原始完整提示。只有唯一匹配时才可重新绑定并选择「720p 原始尺寸」下载；缺少原提示或匹配有歧义时保持 `unknown`，不重发生成或点击收费高清选项。
+
+---
+
+## 5. 备用人工 CLI 回流路径（兼容无 UDS 环境的手工校验导回）
+
+若在未启用 `AGENT_FLOW_BROWSER_SOCKET` 的独立排障场景下需将人工生成的本地媒体通过 Frame 正式 HTTPS 反代导回会话，仍可使用 [flow_browser_p0.py](../scripts/flow_browser_p0.py)（显式要求 `FRAME_BASE_URL` 指向正式 HTTPS `AGENT_UI_ORIGIN` 并配套 `FRAME_UI_ORIGIN`，先用 `/api/health` 核对 `product=frame`，严禁把密码写入命令行参数）：
 
 ```bash
-# 0) 在操作者本地终端私下录入既有 Frame 正式 HTTPS 地址（AGENT_UI_ORIGIN）与凭据（绝不把密码写进命令行 argv）
 read -r -p "Frame Base URL (AGENT_UI_ORIGIN, https://...): " FRAME_BASE_URL
 FRAME_UI_ORIGIN="${FRAME_BASE_URL}"
 read -r -p "Frame Username: " FRAME_USERNAME
 read -r -s -p "Frame Password: " FRAME_PASSWORD; echo
 export FRAME_BASE_URL FRAME_UI_ORIGIN FRAME_USERNAME FRAME_PASSWORD
 
-# 在同一 sidecar 容器内先对显式正式 HTTPS 做一次普通只读 /api/health 探活（核对 HTTP 200 且 product=frame）
 docker exec -e FRAME_BASE_URL frame_flow_browser sh -c 'curl -fsS "${FRAME_BASE_URL}/api/health"'
 
-# 1) 登记一次最小视频报价与提交（若已提交未完成，重复执行会以 RECEIPT_PENDING_RECOVERY 拦住防重复扣费）
 docker exec frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py begin \
   --channel flow_video \
   --prompt "Slow push-in on sunlit ceramic mug" \
@@ -107,29 +168,10 @@ docker exec frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.p
   --observed-quote 12 --max-credits 15 --observed-balance 980 --membership-plan "Google AI Ultra" \
   --mark-submitted --conversation-id "<conv_id>"
 
-# （若中途断开，记录页面已生成的 media/project 回执，禁止二次点击生成）
-docker exec frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py record-receipt \
-  --task-id "<fvid-...>" --external-id "<页面回执 ID>" --status timeout_unknown
-
-# 2) 下载 MP4 后校验完整性并经既有正式 HTTPS 反代回流 Frame（仅按变量名透传已导出环境，自动按 commandId 幂等并处理 409 重试）
 docker exec -e FRAME_BASE_URL -e FRAME_UI_ORIGIN -e FRAME_USERNAME -e FRAME_PASSWORD \
   frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py ingest \
   --channel flow_video --task-id "<fvid-...>" \
   --file /var/lib/frame-flow/downloads/<clip>.mp4 --observed-credits-delta 12
 
-# 3) 对一次最小 Flow Music（WAV 48kHz 或 MP3）重复同样步骤（credit_unit 严格记为 flow_music_credits）
-docker exec frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py begin \
-  --channel flow_music \
-  --prompt "Warm minimal acoustic piano underscore" \
-  --auth-state signed_in --region-state supported --capability-state available \
-  --observed-quote 5 --max-credits 10 --observed-balance 450 --membership-plan "Google AI Ultra" \
-  --mark-submitted --conversation-id "<conv_id>"
-
-docker exec -e FRAME_BASE_URL -e FRAME_UI_ORIGIN -e FRAME_USERNAME -e FRAME_PASSWORD \
-  frame_flow_browser python3 /opt/frame-flow/scripts/flow_browser_p0.py ingest \
-  --channel flow_music --task-id "<fmus-...>" \
-  --file /var/lib/frame-flow/downloads/<track>.wav --observed-credits-delta 5
-
-# 4) 回流结束后立即清理当前终端会话中的凭据环境变量
 unset FRAME_PASSWORD FRAME_USERNAME FRAME_UI_ORIGIN FRAME_BASE_URL
 ```

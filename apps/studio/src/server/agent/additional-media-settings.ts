@@ -5,20 +5,22 @@ import {
   MINIMAX_SPEECH_MODEL_IDS, minimaxSpeechCatalogEntry, minimaxSpeechModelView, minimaxSpeechProfile, minimaxVideoProfile,
   imageCatalogEntry, imageModelView, openaiSpeechCatalogEntry, openaiSpeechModelView,
   rangedVideoCatalogEntry, rangedVideoModelView, wanVideoProfile, colabVideoCatalogEntry, colabVideoModelView,
+  flowVideoCatalogEntry, flowVideoModelView, flowMusicCatalogEntry, flowMusicModelView, flowBrowserSocketPath,
   type MiniMaxSpeechProfile, type MiniMaxVideoProfile, type ImageProfile, type OpenAISpeechProfile, type WanVideoProfile, type ColabVideoProfile,
+  type FlowVideoProfile, type FlowMusicProfile,
 } from "./media-config.js";
 import type { QuoteCatalog } from "./artifact-store.js";
 
 // 当前选择和不可变执行版本分开保存。旧火山图片和 MiniMax 配音快照按原身份只读。
-export type AdditionalMediaChannel = "ark-image" | "openai-image" | "openai-speech" | "minimax-speech" | "minimax-video" | "wan-video" | "colab-video";
+export type AdditionalMediaChannel = "ark-image" | "openai-image" | "openai-speech" | "minimax-speech" | "minimax-video" | "wan-video" | "colab-video" | "flow-video" | "flow-music";
 
 /** channel → 操作类别（供当前绑定收集与投影清理按类别对齐）。 */
-export const ADDITIONAL_MEDIA_CHANNEL_KIND: Record<AdditionalMediaChannel, "image" | "speech" | "video"> = {
-  "ark-image": "image", "openai-image": "image", "openai-speech": "speech", "minimax-speech": "speech", "minimax-video": "video", "wan-video": "video", "colab-video": "video",
+export const ADDITIONAL_MEDIA_CHANNEL_KIND: Record<AdditionalMediaChannel, "image" | "speech" | "video" | "music"> = {
+  "ark-image": "image", "openai-image": "image", "openai-speech": "speech", "minimax-speech": "speech", "minimax-video": "video", "wan-video": "video", "colab-video": "video", "flow-video": "video", "flow-music": "music",
 };
 
-// 追加通道的当前目录/型号视图：按 channel 当前行的 profile 形状分发生成（M2 三家新通道 + Colab 原生通道）。
-type AdditionalMediaView = ReturnType<typeof imageModelView> | ReturnType<typeof minimaxSpeechModelView> | ReturnType<typeof rangedVideoModelView> | ReturnType<typeof colabVideoModelView>;
+// 追加通道的当前目录/型号视图：按 channel 当前行的 profile 形状分发生成（M2 三家新通道 + Colab + Flow 云端浏览器）。
+type AdditionalMediaView = ReturnType<typeof imageModelView> | ReturnType<typeof minimaxSpeechModelView> | ReturnType<typeof rangedVideoModelView> | ReturnType<typeof colabVideoModelView> | ReturnType<typeof flowVideoModelView> | ReturnType<typeof flowMusicModelView>;
 
 export function additionalChannelCatalogEntry(channel: AdditionalMediaChannel, profile: unknown, binding: ModelBinding): QuoteCatalog[string] {
   switch (channel) {
@@ -31,6 +33,8 @@ export function additionalChannelCatalogEntry(channel: AdditionalMediaChannel, p
       return rangedVideoCatalogEntry(binding, video.video, video.quote, "MiniMax H3");
     }
     case "colab-video": return colabVideoCatalogEntry(profile as ColabVideoProfile, binding);
+    case "flow-video": return flowVideoCatalogEntry(profile as FlowVideoProfile, binding);
+    case "flow-music": return flowMusicCatalogEntry(profile as FlowMusicProfile, binding);
     default: {
       const video = profile as WanVideoProfile;
       return rangedVideoCatalogEntry(binding, video.video, video.quote, "万相");
@@ -49,6 +53,8 @@ export function additionalChannelModelView(channel: AdditionalMediaChannel, prof
       return rangedVideoModelView(binding, displayName, video.video, video.quote, "MiniMax H3");
     }
     case "colab-video": return colabVideoModelView(profile as ColabVideoProfile, binding, displayName);
+    case "flow-video": return flowVideoModelView(profile as FlowVideoProfile, binding, displayName);
+    case "flow-music": return flowMusicModelView(profile as FlowMusicProfile, binding, displayName);
     default: {
       const video = profile as WanVideoProfile;
       return rangedVideoModelView(binding, displayName, video.video, video.quote, "万相");
@@ -82,7 +88,7 @@ export function readAdditionalMediaCurrent(db: AgentDatabase, channelId: Additio
 }
 
 export function insertAdditionalMediaVersion(db: AgentDatabase, now: string,
-  channelId: AdditionalMediaChannel, binding: ModelBinding, profile: unknown, apiKey: string): AdditionalMediaVersionRow {
+  channelId: AdditionalMediaChannel, binding: ModelBinding, profile: unknown, apiKey: string | null): AdditionalMediaVersionRow {
   const version: AdditionalMediaVersionRow = {
     configuration_revision_id: binding.configurationRevisionId,
     channel_id: channelId,
@@ -153,31 +159,50 @@ export function resolveColabVideoBinding(db: AgentDatabase, binding: ModelBindin
   return profile.providerId === "colab" ? { profile, apiKey: row.apiKey } : null;
 }
 
-/** 当前 channel 通道的活跃身份（目录条目与 Bootstrap 型号视图共用）；Key 未配置时没有可执行条目。 */
-export function activeAdditionalMediaBinding(db: AgentDatabase, channelId: AdditionalMediaChannel): { profile: unknown; binding: ModelBinding } | null {
+export function resolveFlowVideoBinding(db: AgentDatabase, binding: ModelBinding): { profile: FlowVideoProfile } | null {
+  const row = resolveAdditionalMediaBinding(db, binding);
+  if (row?.channelId !== "flow-video") return null;
+  const profile = JSON.parse(row.profileJson) as FlowVideoProfile;
+  return profile.providerId === "flow-browser" && profile.channel === "flow_video" ? { profile } : null;
+}
+
+export function resolveFlowMusicBinding(db: AgentDatabase, binding: ModelBinding): { profile: FlowMusicProfile } | null {
+  const row = resolveAdditionalMediaBinding(db, binding);
+  if (row?.channelId !== "flow-music") return null;
+  const profile = JSON.parse(row.profileJson) as FlowMusicProfile;
+  return profile.providerId === "flow-browser" && profile.channel === "flow_music" ? { profile } : null;
+}
+
+/** 当前 channel 通道的活跃身份（目录条目与 Bootstrap 型号视图共用）；Key 或托管侧车未配置时没有可执行条目。 */
+export function activeAdditionalMediaBinding(db: AgentDatabase, channelId: AdditionalMediaChannel, flowSocketConfigured = flowBrowserSocketPath() !== null): { profile: unknown; binding: ModelBinding } | null {
   const current = readAdditionalMediaCurrent(db, channelId);
-  if (!current?.version.api_key) return null;
+  if (!current) return null;
+  if (channelId === "flow-video" || channelId === "flow-music") {
+    if (!flowSocketConfigured) return null;
+  } else if (!current.version.api_key) {
+    return null;
+  }
   return { profile: JSON.parse(current.version.profile_json), binding: JSON.parse(current.version.binding_json) as ModelBinding };
 }
 
 // Bootstrap/每回合 context/prepare/admit 共用的当前目录：凭据与探测均就绪才注册各媒体通道；
 // 探测能力由装配层核实后传入（与视频通道同一判定）。
-export function additionalMediaCatalog(db: AgentDatabase, probeAvailable: boolean): QuoteCatalog {
+export function additionalMediaCatalog(db: AgentDatabase, probeAvailable: boolean, flowSocketConfigured = flowBrowserSocketPath() !== null): QuoteCatalog {
   const catalog: QuoteCatalog = {};
   if (!probeAvailable) return catalog;
   for (const channel of Object.keys(ADDITIONAL_MEDIA_CHANNEL_KIND) as AdditionalMediaChannel[]) {
-    const active = activeAdditionalMediaBinding(db, channel);
+    const active = activeAdditionalMediaBinding(db, channel, flowSocketConfigured);
     if (!active) continue;
     catalog[`${ADDITIONAL_MEDIA_CHANNEL_KIND[channel]}:${active.binding.modelId}`] = additionalChannelCatalogEntry(channel, active.profile, active.binding);
   }
   return catalog;
 }
 
-export function additionalMediaModelViews(db: AgentDatabase, probeAvailable: boolean): AdditionalMediaView[] {
+export function additionalMediaModelViews(db: AgentDatabase, probeAvailable: boolean, flowSocketConfigured = flowBrowserSocketPath() !== null): AdditionalMediaView[] {
   const views: AdditionalMediaView[] = [];
   if (!probeAvailable) return views;
   for (const channel of Object.keys(ADDITIONAL_MEDIA_CHANNEL_KIND) as AdditionalMediaChannel[]) {
-    const active = activeAdditionalMediaBinding(db, channel);
+    const active = activeAdditionalMediaBinding(db, channel, flowSocketConfigured);
     if (!active) continue;
     views.push(additionalChannelModelView(channel, active.profile, active.binding,
       channel === "ark-image" ? `火山 Seedream（${active.binding.modelId}）`
@@ -186,6 +211,8 @@ export function additionalMediaModelViews(db: AgentDatabase, probeAvailable: boo
         : channel === "minimax-speech" ? `MiniMax 配音（${active.binding.modelId}）`
         : channel === "minimax-video" ? `MiniMax 视频（${active.binding.modelId}）`
         : channel === "colab-video" ? `Colab 视频（${active.binding.modelId}）`
+        : channel === "flow-video" ? `Flow 视频（${active.binding.modelId}）`
+        : channel === "flow-music" ? `Flow Music（${active.binding.modelId}）`
         : `万相视频（${active.binding.modelId}）`));
   }
   return views;

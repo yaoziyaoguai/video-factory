@@ -18,6 +18,9 @@ services:
       COLAB_LTX_GPU_FALLBACKS: ${COLAB_LTX_GPU_FALLBACKS:-}
       COLAB_LTX_MOUNT_DRIVE: ${COLAB_LTX_MOUNT_DRIVE:-0}
       COLAB_LTX_DRIVE_CACHE_ROOT: ${COLAB_LTX_DRIVE_CACHE_ROOT:-}
+      # 可选：北京隔离 Google Flow 云端浏览器侧车的本机 Unix Domain Socket；
+      # 默认留空以保证未开启 Flow 的普通部署照常启动。
+      AGENT_FLOW_BROWSER_SOCKET: ${AGENT_FLOW_BROWSER_SOCKET:-}
       VIDEO_FACTORY_AUTH_USERNAME: ${VIDEO_FACTORY_AUTH_USERNAME:?set username}
       VIDEO_FACTORY_AUTH_PASSWORD_HASH: ${VIDEO_FACTORY_AUTH_PASSWORD_HASH:?set password hash}
       VIDEO_FACTORY_AUTH_SESSION_SECRET: ${VIDEO_FACTORY_AUTH_SESSION_SECRET:?set session secret}
@@ -36,6 +39,8 @@ services:
       - "127.0.0.1:4317:4317"
     volumes:
       - workspace:/data/factory
+      # 仅只读挂入独立的 Flow API UDS 目录，与 flow_profile / flow_vnc 彻底分离。
+      - flow_api:/run/frame-flow-api:ro
     networks: [trend-services]
     read_only: true
     tmpfs:
@@ -52,6 +57,8 @@ volumes:
   workspace:
     external: true
     name: video-factory_video_factory_workspace
+  flow_api:
+    name: ${FLOW_BROWSER_API_VOLUME:-frame_flow_browser_api}
 networks:
   trend-services:
     external: true

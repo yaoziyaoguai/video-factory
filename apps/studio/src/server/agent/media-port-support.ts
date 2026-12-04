@@ -188,8 +188,8 @@ export class PortObservations {
   }
 
   deterministicSucceeded(attemptId: string, providerTaskId: string | null, blobId: string, digest: string,
-    mimeType: "video/mp4" | "audio/mpeg" = "video/mp4",
-    message = mimeType === "audio/mpeg" ? "供应商音频已解码并核对通过。" : "供应商视频已下载并核对通过。"): ExecutionObservation {
+    mimeType: "video/mp4" | "video/webm" | "audio/mpeg" | "audio/wav" = "video/mp4",
+    message = mimeType.startsWith("audio/") ? "供应商音频已解码并核对通过。" : "供应商视频已下载并核对通过。"): ExecutionObservation {
     return {
       observationId: `obs-${digestOf({ attemptId, scope: this.scopeKey, state: "succeeded", blobId }).slice(0, 24)}`,
       attemptId, state: "succeeded", providerTaskId, blob: { id: blobId, digest, mimeType },

@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import email.parser
 import email.policy
+import hashlib
 import http.server
 import io
 import json
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from functools import cached_property
 from typing import Any
 from unittest import mock
 
@@ -202,6 +204,7 @@ def _strip_comments(text: str) -> str:
 class FlowBrowserP0OfflineTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="vf-flow-p0-test-")
+        self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
         self.state_dir = self.root / "state"
         self.assets = self.root / "assets"
@@ -213,11 +216,12 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         copy_sample_mp4_or_minimal(self.sample_mp4)
         write_minimal_wav(self.sample_wav, duration_s=1.0, sample_rate=48000)
         write_minimal_mp3(self.sample_mp3)
-        self.frame_server = MockFrameServer()
 
-    def tearDown(self) -> None:
-        self.frame_server.close()
-        self.tmp.cleanup()
+    @cached_property
+    def frame_server(self) -> MockFrameServer:
+        server = MockFrameServer()
+        self.addCleanup(server.close)
+        return server
 
     def _env(self, **extra: str) -> dict[str, str]:
         env = dict(os.environ)
@@ -310,15 +314,149 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         self.assertNotIn("ipc: host", compose)
         self.assertIn("shm_size: 512m", compose)
         self.assertIn("mem_limit: 1536m", compose)
-        self.assertIn("--ipc=private", login_sh)
-        self.assertIn("seccomp=", login_sh)
         self.assertNotIn("--no-sandbox", entrypoint)
         self.assertNotIn("--remote-debugging-port", entrypoint)
         self.assertNotIn("--remote-debugging-port", login_sh)
         self.assertIn("flock -n", entrypoint)
-        self.assertIn("127.0.0.1:${FLOW_VNC_BIND_PORT}:5900", login_sh)
-        self.assertNotIn("0.0.0.0:", login_sh)
         self.assertNotIn("batchexecute?rpcids=", p0_src)
+
+        # 常驻同一 Chromium：VNC 只走 Unix socket（关闭 TCP），接入/断开只轮换一次性口令，不启停容器或浏览器
+        self.assertIn("-rfbport -1", entrypoint)
+        self.assertIn("-nolisten tcp", entrypoint)
+        self.assertIn("-rfbunixpath", entrypoint)
+        self.assertIn("-SecurityTypes VncAuth", entrypoint)
+        self.assertNotIn("Xvfb", entrypoint)
+        self.assertIn("vnc-attach", entrypoint)
+        self.assertIn("vnc-detach", entrypoint)
+        self.assertIn("target: /run/flow-vnc", compose)
+        for forbidden in ("docker run", "docker stop", "docker start", " -p ", "0.0.0.0", "--publish"):
+            self.assertNotIn(forbidden, login_sh)
+        self.assertIn("init-host", login_sh)
+        self.assertIn("vnc-attach", login_sh)
+        self.assertIn("vnc-detach", login_sh)
+
+        # 会话 D-Bus + gnome-keyring（Secret Service）加密，口令来自卷外长语法只读绑定（create_host_path: false）；严禁 basic 或停用加密
+        self.assertIn("--password-store=gnome-libsecret", entrypoint)
+        for forbidden_store in ("--password-store=basic", "--use-mock-keychain", "--disable-encryption"):
+            self.assertNotIn(forbidden_store, entrypoint)
+        self.assertIn("dbus-daemon --session", entrypoint)
+        self.assertIn("gnome-keyring-daemon --foreground --unlock --components=secrets", entrypoint)
+        self.assertIn("secret_service_unlocked", entrypoint)
+        self.assertIn("target: /run/secrets/flow-keyring", compose)
+        self.assertIn("read_only: true", compose)
+        self.assertIn("create_host_path: false", compose)
+        self.assertNotIn(":/run/secrets/flow-keyring", compose)
+        for pkg in ("gnome-keyring", "libsecret-1-0", "dbus-daemon", "at-spi2-core", "python3-pyatspi", "xdotool", "xclip"):
+            self.assertIn(pkg, dockerfile)
+        for copied_script in (
+            "scripts/flow_browser_contract.py",
+            "scripts/flow_browser_api.py",
+            "scripts/flow_browser_ui.py",
+        ):
+            self.assertIn(copied_script, dockerfile)
+        self.assertIn("/run/frame-flow-api", dockerfile)
+        self.assertIn("target: /run/frame-flow-api", compose)
+        self.assertIn("frame_flow_browser_api", compose)
+
+        # 受管策略关闭 Debian Chromium 浏览器级 DICE（BrowserSignin: 0），防止重启触发 AccountReconcilor 清空 GAIA Cookie
+        policy_path = REPO_ROOT / "docker" / "flow-browser-policy.json"
+        policy_obj = json.loads(policy_path.read_text(encoding="utf-8"))
+        self.assertEqual(policy_obj, {"BrowserSignin": 0})
+        self.assertIs(type(policy_obj["BrowserSignin"]), int)
+        user_1002_pos = dockerfile.index("USER 1002:1002")
+        for policy_directive in (
+            "install -d -m 0755 /etc/chromium/policies/managed",
+            "COPY docker/flow-browser-policy.json /etc/chromium/policies/managed/frame-flow.json",
+            "chmod 0644 /etc/chromium/policies/managed/frame-flow.json",
+        ):
+            self.assertIn(policy_directive, dockerfile)
+            self.assertLess(
+                dockerfile.index(policy_directive),
+                user_1002_pos,
+                f"Policy directive must appear before USER 1002:1002: {policy_directive}",
+            )
+        self.assertNotIn("/etc/opt/chrome/policies/managed", dockerfile)
+        self.assertIn("--force-renderer-accessibility", entrypoint)
+        self.assertIn("--restore-last-session", entrypoint)
+        self.assertIn("has_saved_session", entrypoint)
+        self.assertIn("select_chromium_launch_urls", entrypoint)
+        self.assertNotIn("FLOW_BROWSER_START_URLS", compose)
+        self.assertIn("from scripts import flow_browser_api; raise SystemExit(flow_browser_api.main(sys.argv[1:]))", entrypoint)
+
+        # smoke 脚本不得手写 DES 轮函数或 S-box
+        smoke_src = (REPO_ROOT / "scripts" / "smoke-flow-browser-container.py").read_text(encoding="utf-8")
+        for hand_rolled in ("des_encrypt_block", "_PC1", "_PC2"):
+            self.assertNotIn(hand_rolled, smoke_src)
+
+        # 停止时通过 SIGHUP 触发 Chromium chrome::AttemptExit 正常刷盘退出并等待子进程退出，再停密钥环与显示；
+        # 严禁直接 SIGTERM（SessionEnding 快退丢 Cookie），也无需手写 X11 WM_DELETE_WINDOW；超时强杀严格区分且返回非零。
+        shutdown_body = entrypoint.split("graceful_shutdown() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(shutdown_body.index("graceful-close-browser"), shutdown_body.index("stop_helpers"))
+        self.assertIn("chromium exited gracefully via SIGHUP", shutdown_body)
+        self.assertIn("FORCED_KILL", shutdown_body)
+        self.assertNotIn('kill -TERM "${CHROME_PID}"', shutdown_body)
+        self.assertNotIn("WM_DELETE_WINDOW", p0_src)
+        self.assertNotIn("libX11", p0_src)
+
+        # 单测验证 graceful_close_browser：SIGHUP 优雅退出（等待 NetworkService 退出 + Normal）与超时 FORCED_KILL 严格区分
+        prof_clean = self.root / "prof_clean"
+        (prof_clean / "Default").mkdir(parents=True)
+        (prof_clean / "Default" / "Preferences").write_text(json.dumps({"profile": {"exit_type": "Normal"}}), encoding="utf-8")
+        sent_signals: list[tuple[int, int]] = []
+        profile_seq = iter([[101, 202], [101, 202], [202], []])
+        main_seq = iter([[101], []])
+        with (
+            mock.patch.object(p0, "browser_profile_pids", side_effect=lambda _d: next(profile_seq, [])),
+            mock.patch.object(p0, "browser_main_pids", side_effect=lambda _d: next(main_seq, [])),
+            mock.patch.object(p0.os, "kill", side_effect=lambda pid, sig: sent_signals.append((pid, int(sig)))),
+        ):
+            clean_res = p0.graceful_close_browser(profile_dir=prof_clean, timeout_s=2.0)
+        self.assertTrue(clean_res["clean_exit"], clean_res)
+        self.assertFalse(clean_res["forced_kill"], clean_res)
+        self.assertEqual(clean_res["exit_type"], "Normal")
+        self.assertEqual(sent_signals, [(101, int(p0.signal.SIGHUP))])
+
+        # 若 Preferences 记录为 SessionEnded，绝不可冒充 clean_exit
+        prof_session_ended = self.root / "prof_session_ended"
+        (prof_session_ended / "Default").mkdir(parents=True)
+        (prof_session_ended / "Default" / "Preferences").write_text(
+            json.dumps({"profile": {"exit_type": "SessionEnded"}}), encoding="utf-8"
+        )
+        se_prof_seq = iter([[301], [301], []])
+        with (
+            mock.patch.object(p0, "browser_profile_pids", side_effect=lambda _d: next(se_prof_seq, [])),
+            mock.patch.object(p0, "browser_main_pids", return_value=[301]),
+            mock.patch.object(p0.os, "kill"),
+        ):
+            se_res = p0.graceful_close_browser(profile_dir=prof_session_ended, timeout_s=2.0)
+        self.assertFalse(se_res["clean_exit"], se_res)
+        self.assertFalse(se_res["forced_kill"], se_res)
+        self.assertEqual(se_res["exit_type"], "SessionEnded")
+
+        # 超时未退出时升级 SIGKILL，明确标记 forced_kill=True, clean_exit=False，CLI 返回码为 1
+        hung_signals: list[tuple[int, int]] = []
+        alive_flag = {"hung": True}
+
+        def fake_kill(pid: int, sig: int) -> None:
+            hung_signals.append((pid, int(sig)))
+            if sig == p0.signal.SIGKILL:
+                alive_flag["hung"] = False
+
+        with (
+            mock.patch.object(p0, "browser_profile_pids", side_effect=lambda _d: [401, 402] if alive_flag["hung"] else []),
+            mock.patch.object(p0, "browser_main_pids", side_effect=lambda _d: [401] if alive_flag["hung"] else []),
+            mock.patch.object(p0.os, "kill", side_effect=fake_kill),
+            mock.patch.object(p0, "resolve_profile_dir", return_value=prof_clean),
+            contextlib.redirect_stdout(io.StringIO()) as hung_out,
+        ):
+            hung_rc = p0.main(["graceful-close-browser", "--profile", "cloud-1", "--timeout", "0.12"])
+        hung_payload = json.loads(hung_out.getvalue())
+        self.assertEqual(hung_rc, 1)
+        self.assertFalse(hung_payload["clean_exit"])
+        self.assertTrue(hung_payload["forced_kill"])
+        self.assertIn((401, int(p0.signal.SIGHUP)), hung_signals)
+        self.assertIn((401, int(p0.signal.SIGKILL)), hung_signals)
+        self.assertIn((402, int(p0.signal.SIGKILL)), hung_signals)
 
         # 验证仅容器范围的最小 seccomp（基于 Moby default.json，保留默认拒绝与 mount/bpf/ptrace/reboot 拦截）
         seccomp = json.loads((REPO_ROOT / "docker" / "flow-browser-seccomp.json").read_text(encoding="utf-8"))
@@ -339,6 +477,43 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         self.assertFalse(p0._is_proc_net_loopback("tcp", "020012AC"))
         self.assertTrue(p0._is_proc_net_loopback("tcp6", "00000000000000000000000001000000"))
         self.assertFalse(p0._is_proc_net_loopback("tcp6", "00000000000000000000000000000000"))
+
+        # 验证 init-host 对已有非空密钥严格幂等不覆盖，对目录或空文件明确报错拒绝
+        existing_secret = self.root / "existing.secret"
+        existing_secret.write_text("fixed-secret-bytes-never-overwrite\n", encoding="utf-8")
+        res_keep = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "flow_browser_login.sh"), "init-host"],
+            env={**os.environ, "FLOW_KEYRING_SECRET_FILE": str(existing_secret)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_keep.returncode, 0, res_keep.stderr)
+        self.assertIn("keyring_secret_status=preserved", res_keep.stdout)
+        self.assertNotIn("fixed-secret-bytes", res_keep.stdout + res_keep.stderr)
+        self.assertEqual(existing_secret.read_text(encoding="utf-8"), "fixed-secret-bytes-never-overwrite\n")
+
+        empty_secret = self.root / "empty.secret"
+        empty_secret.write_text("", encoding="utf-8")
+        res_empty = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "flow_browser_login.sh"), "init-host"],
+            env={**os.environ, "FLOW_KEYRING_SECRET_FILE": str(empty_secret)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_empty.returncode, 2)
+
+        dir_secret = self.root / "dir.secret"
+        dir_secret.mkdir()
+        res_dir = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "flow_browser_login.sh"), "init-host"],
+            env={**os.environ, "FLOW_KEYRING_SECRET_FILE": str(dir_secret)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_dir.returncode, 2)
 
     def test_02_unauthenticated_and_gate_stops(self) -> None:
         # 1) 隔离 / profile / runtime 未满足 -> 正式安全检查 fail-closed（绝不放宽）
@@ -1397,10 +1572,2425 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         self.assertIn("/api/health", doc_text)
         self.assertIn("product=frame", doc_text)
         self.assertIn("FRAME_UI_ORIGIN", doc_text)
+        self.assertIn("AGENT_FLOW_BROWSER_SOCKET", doc_text)
+        self.assertIn("Omni 1.2 Flash", doc_text)
         self.assertNotIn("FRAME_PASSWORD=", doc_text)
         self.assertNotIn("--password-stdin", doc_text)
         self.assertNotIn("--env-file", doc_text)
         self.assertNotIn("--local-only", doc_text)
+
+    def test_06_ui_driver_typed_contract_settings_model_gate_and_receipt_bound_download(self) -> None:
+        import shutil
+        from scripts import flow_browser_api as api
+        from scripts import flow_browser_contract as contract
+        from scripts import flow_browser_ui as ui
+        from scripts.ultra_media_common import TaskLedger, sha256_file
+
+        # 1) 唯一内部类型契约校验：全部共享自 scripts.flow_browser_contract，无重复协议/异常类，__main__ 启动亦不分裂
+        for removed_symbol in ("FlowUiError", "FlowBrowserUiProtocol", "create_production_ui_driver"):
+            self.assertFalse(hasattr(ui, removed_symbol), f"Obsolete symbol {removed_symbol} must not exist")
+        for shared_symbol in (
+            "UiDriverError",
+            "UiQuoteRequest",
+            "UiQuoteResult",
+            "UiSubmitRequest",
+            "UiQueryRequest",
+            "UiCancelRequest",
+            "UiTaskResult",
+            "FlowUiDriver",
+        ):
+            self.assertIs(getattr(ui, shared_symbol), getattr(contract, shared_symbol), shared_symbol)
+            self.assertIs(getattr(api, shared_symbol), getattr(contract, shared_symbol), shared_symbol)
+
+        prod_driver = api.load_real_ui_driver(
+            state_dir=self.state_dir / "prod_state",
+            media_root=self.state_dir / "prod_media",
+            profile="cloud-1",
+        )
+        self.assertIsInstance(prod_driver, ui.OfficialFlowUiDriver)
+        self.assertEqual(
+            prod_driver._urls,
+            {"flow_video": "https://flow.google.com/", "flow_music": "https://www.flowmusic.app/"},
+        )
+
+        # 子进程模拟 `python3 scripts/flow_browser_api.py` 以 __main__ 身份运行并导入 flow_browser_ui，验证无双重模块分裂
+        main_identity_check = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import importlib.util, pathlib, sys\n"
+                    f"api_path = pathlib.Path({str(REPO_ROOT / 'scripts' / 'flow_browser_api.py')!r})\n"
+                    "sys.path.insert(0, str(api_path.parent))\n"
+                    "sys.argv = [str(api_path)]\n"
+                    "spec = importlib.util.spec_from_file_location('__main__', str(api_path))\n"
+                    "main_mod = importlib.util.module_from_spec(spec)\n"
+                    "old_main = sys.modules['__main__']\n"
+                    "sys.modules['__main__'] = main_mod\n"
+                    "try:\n"
+                    "    try:\n"
+                    "        spec.loader.exec_module(main_mod)\n"
+                    "    except SystemExit:\n"
+                    "        pass\n"
+                    "    import flow_browser_ui as ui_loaded\n"
+                    "    from scripts import flow_browser_ui as pkg_ui\n"
+                    "    assert ui_loaded is pkg_ui\n"
+                    "    assert ui_loaded.UiDriverError is main_mod.UiDriverError\n"
+                    "    assert ui_loaded.UiTaskResult is main_mod.UiTaskResult\n"
+                    "finally:\n"
+                    "    sys.modules['__main__'] = old_main\n"
+                    "print('IDENTITY_OK')\n"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("IDENTITY_OK", main_identity_check.stdout)
+
+        # 2) 登录墙、月度约数（“约 6000 首”）、退役模型（Veo 3.1 / Omni 1.1）与 Lite 冒充拦截
+        with self.assertRaises(api.UiDriverError) as auth_err:
+            ui.extract_verifiable_quote(
+                {
+                    "address_url": "https://accounts.google.com/v3/signin/identifier",
+                    "texts": ["Sign in", "to continue to Flow"],
+                    "controls": [],
+                },
+                channel="flow_video",
+                model_id="omni-flash-1.2",
+            )
+        self.assertEqual((auth_err.exception.code, auth_err.exception.not_submitted), ("AUTH_REQUIRED", True))
+
+        with self.assertRaises(api.UiDriverError) as bundle_err:
+            ui.extract_verifiable_quote(
+                {
+                    "address_url": "https://www.flowmusic.app/",
+                    "texts": ["Model: Lyria 3 Pro", "AI Ultra plan includes ~6000 songs per month", "Create"],
+                    "controls": [
+                        {"index": 0, "role": "entry", "name": "Describe your music", "states": ["enabled", "sensitive"]},
+                        {"index": 1, "role": "button", "name": "Create", "states": ["enabled", "sensitive"]},
+                    ],
+                },
+                channel="flow_music",
+                model_id="flow-lyria",
+            )
+        self.assertEqual((bundle_err.exception.code, bundle_err.exception.not_submitted), ("QUOTE_UNAVAILABLE", True))
+
+        for retired_id in ("veo-3.1-quality", "veo-3.1-fast", "omni-1.1", "omni-flash-1.2-lite"):
+            with self.assertRaises(api.UiDriverError) as ret_err:
+                ui.resolve_target_model_labels("flow_video", retired_id)
+            self.assertEqual((ret_err.exception.code, ret_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+
+        with self.assertRaises(api.UiDriverError) as lite_spoof_err:
+            ui.extract_verifiable_quote(
+                {
+                    "address_url": "https://flow.google.com/",
+                    "texts": ["Active Model: Omni Flash 1.2 Lite", "Balance: 500 credits"],
+                    "controls": [
+                        {"index": 0, "role": "entry", "name": "Prompt", "states": ["enabled", "sensitive"]},
+                        {"index": 1, "role": "button", "name": "Generate 5 credits", "states": ["enabled", "sensitive"]},
+                    ],
+                },
+                channel="flow_video",
+                model_id="omni-flash-1.2",
+            )
+        self.assertEqual((lite_spoof_err.exception.code, lite_spoof_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+
+        # 3) 展开 Settings 选中 Omni Flash 1.2 + 原回执绑定下载进 req.output_dir（严禁拿 ~/Downloads 最近文件冒充原回执）
+        sw_home = self.root / "ui_sw_home"
+        browser_dl = sw_home / "downloads"
+        browser_dl.mkdir(parents=True, exist_ok=True)
+        # 在浏览器默认下载目录预埋一个时间戳更新的无关文件，证明驱动绝不会把它误认作当前任务成品
+        unrelated_mp4 = browser_dl / "zz_unrelated_latest.mp4"
+        shutil.copy2(self.sample_mp4, unrelated_mp4)
+
+        ui_state_dir = self.root / "ui_state"
+        ui_media_root = self.root / "ui_media"
+        drv = ui.OfficialFlowUiDriver(
+            state_dir=ui_state_dir,
+            media_root=ui_media_root,
+            profile="cloud-1",
+            home_override=str(sw_home),
+            channel_urls={"flow_video": "http://synth.local/video", "flow_music": "http://synth.local/music"},
+        )
+
+        sim = {
+            "settings_open": False,
+            "model": "Omni Lite",
+            "prompt": "",
+            "submitted_cards": [
+                # 页面上已有一张旧任务完成卡（带可下载按钮），验证新任务绝不会误点旧卡下载
+                {"card_id": "vid-old-000", "ready": True, "wrong_bytes": True},
+            ],
+            "generate_clicks": 0,
+            "old_card_dl_clicks": 0,
+            "new_card_dl_clicks": 0,
+        }
+
+        def fake_snapshot(*, not_submitted: bool) -> dict[str, Any]:
+            controls: list[dict[str, Any]] = [
+                {"index": 0, "role": "entry", "name": "Address and search bar", "text": "http://synth.local/video", "states": ["enabled", "sensitive"], "bbox": [10, 10, 400, 30]},
+                {"index": 1, "role": "entry", "name": "Video prompt", "text": sim["prompt"], "states": ["enabled", "sensitive"], "bbox": [20, 100, 500, 80]},
+                {"index": 2, "role": "button", "name": "Settings", "text": "", "states": ["enabled", "sensitive"], "bbox": [20, 200, 90, 32]},
+            ]
+            texts = [f"Active Model: {sim['model']}", "Balance: 980 credits", "Outputs: 1", "720p", "8s", "16:9"]
+            if sim["settings_open"]:
+                controls.append({
+                    "index": len(controls),
+                    "role": "radio button",
+                    "name": "Omni Flash 1.2",
+                    "text": "",
+                    "states": ["enabled", "sensitive", *(["selected"] if sim["model"] == "Omni Flash 1.2" else [])],
+                    "bbox": [40, 250, 160, 28],
+                })
+                texts.append("Omni Flash 1.2")
+            cost = 15 if sim["model"] == "Omni Flash 1.2" else 5
+            controls.append({
+                "index": len(controls),
+                "role": "button",
+                "name": f"Generate {cost} credits",
+                "text": "",
+                "states": ["enabled", "sensitive"],
+                "bbox": [420, 200, 160, 36],
+            })
+            cards: list[dict[str, Any]] = []
+            for c_item in sim["submitted_cards"]:
+                cid = c_item["card_id"]
+                c_indices: list[int] = []
+                c_texts = [f"task_id:{cid}", "Ready" if c_item["ready"] else "Generating..."]
+                if c_item["ready"]:
+                    dl_idx = len(controls)
+                    controls.append({
+                        "index": dl_idx,
+                        "role": "button",
+                        "name": "Download original MP4",
+                        "text": "",
+                        "states": ["enabled", "sensitive"],
+                        "bbox": [50, 360, 140, 32],
+                    })
+                    c_indices.append(dl_idx)
+                cards.append({"card_id": cid, "name": cid, "texts": c_texts, "control_indices": c_indices})
+            if sim["generate_clicks"] > 0:
+                texts[1] = "Balance: 965 credits"
+            return {
+                "ok": True,
+                "window_title": "Flow Video",
+                "doc_title": "Flow Video",
+                "has_document": True,
+                "address_url": "http://synth.local/video",
+                "file_dialogs": [],
+                "texts": texts,
+                "controls": controls,
+                "cards": cards,
+            }
+
+        def fake_click(ctrl: dict[str, Any], *, not_submitted: bool, submitting: bool = False) -> None:
+            name = ctrl["name"]
+            if name == "Settings":
+                sim["settings_open"] = True
+            elif name == "Omni Flash 1.2":
+                sim["model"] = "Omni Flash 1.2"
+            elif name.startswith("Generate "):
+                sim["generate_clicks"] += 1
+                sim["submitted_cards"].append({"card_id": "vid-new-101", "ready": False, "wrong_bytes": False})
+            elif name == "Download original MP4" and ctrl["receipt_id"] == "vid-old-000":
+                sim["old_card_dl_clicks"] += 1
+            elif name == "Download original MP4" and ctrl["receipt_id"] == "vid-new-101":
+                sim["new_card_dl_clicks"] += 1
+                fresh_dl = browser_dl / "flow_clip_101.mp4"
+                shutil.copy2(self.sample_mp4, fresh_dl)
+
+        def fake_enter_prompt(snap: dict[str, Any], prompt: str) -> dict[str, Any]:
+            sim["prompt"] = prompt
+            return fake_snapshot(not_submitted=True)
+
+        with (
+            mock.patch.object(drv, "_snapshot", side_effect=fake_snapshot),
+            mock.patch.object(drv, "_click_control", side_effect=fake_click),
+            mock.patch.object(drv, "_enter_prompt", side_effect=fake_enter_prompt),
+        ):
+            service = api.FlowBrowserApiService(
+                ledger=TaskLedger(ui_state_dir / "tasks.db"),
+                driver=drv,
+                media_root=ui_media_root,
+            )
+            params = {
+                "modelId": "omni-flash-1.2",
+                "durationSeconds": 8,
+                "aspectRatio": "16:9",
+                "resolution": "720p",
+                "audioMode": "none",
+                "outputCount": 1,
+            }
+            st_q, quote_payload = service.handle_quote({
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "Sunlit ceramic mug steam in 720p",
+                "parameters": params,
+                "outputCount": 1,
+            })
+            self.assertEqual(st_q, 200)
+            self.assertEqual(sim["model"], "Omni Flash 1.2")
+            self.assertEqual(quote_payload["credits"], 15)
+            self.assertEqual(quote_payload["unit"], "flow_video_credits")
+
+            st_sub, sub_payload = service.handle_create_task({
+                "attemptId": "att-omni12-001",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "Sunlit ceramic mug steam in 720p",
+                "parameters": params,
+                "outputCount": 1,
+                "quoteId": quote_payload["quoteId"],
+                "maxCredits": 15,
+                "unit": "flow_video_credits",
+            })
+            self.assertEqual(st_sub, 202)
+            self.assertEqual(sub_payload["state"], "submitted")
+            self.assertEqual(sub_payload["taskId"], "vid-new-101")
+            self.assertEqual(sim["generate_clicks"], 1)
+            self.assertEqual(sim["old_card_dl_clicks"], 0)
+
+            # 即使 ~/Downloads 里早已有 zz_unrelated_latest.mp4，原回执卡尚未完成时 query 仍保持 submitted
+            st_poll1, poll1_payload = service.handle_get_task("att-omni12-001")
+            self.assertEqual(st_poll1, 200)
+            self.assertEqual(poll1_payload["state"], "submitted")
+            self.assertEqual(sim["old_card_dl_clicks"], 0)
+
+            # 原回执卡 vid-new-101 变为可下载后，query 只点击 vid-new-101 的下载按钮并搬入 req.output_dir
+            sim["submitted_cards"][1]["ready"] = True
+            st_poll2, poll2_payload = service.handle_get_task("att-omni12-001")
+            self.assertEqual(st_poll2, 200)
+            self.assertEqual(poll2_payload["state"], "succeeded")
+            self.assertEqual(poll2_payload["creditsQuoted"], 15)
+            self.assertNotIn("creditsSpent", poll2_payload)
+            self.assertEqual(sim["generate_clicks"], 1)
+            self.assertEqual(sim["old_card_dl_clicks"], 0)
+            self.assertEqual(sim["new_card_dl_clicks"], 1)
+            self.assertEqual(poll2_payload["mediaSha256"], sha256_file(self.sample_mp4))
+            # 验证已搬入任务专属 raw/ 目录，而预埋无关文件原封未动
+            self.assertTrue(unrelated_mp4.is_file())
+            media_path, ctype, media_sha, media_size = service.resolve_verified_media("att-omni12-001")
+            self.assertEqual(ctype, "video/mp4")
+            self.assertEqual(media_sha, sha256_file(self.sample_mp4))
+            self.assertGreater(media_size, 0)
+            self.assertTrue(media_path.is_file())
+
+    def test_07_entrypoint_session_restore_launch_url_matrix(self) -> None:
+        entrypoint_path = REPO_ROOT / "docker" / "flow-browser-entrypoint.sh"
+        default_urls = "https://flow.google.com/ https://www.flowmusic.app/"
+
+        def run_select(
+            profile_dir: pathlib.Path,
+            *,
+            launch_count: int,
+            start_urls: str | None,
+        ) -> tuple[bool, str, str]:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "FLOW_BROWSER_SOURCE_ONLY": "1",
+            }
+            if start_urls is not None:
+                env["FLOW_BROWSER_START_URLS"] = start_urls
+            sh_script = (
+                f'. "{entrypoint_path}"\n'
+                f'PROFILE_DIR="{profile_dir}"\n'
+                f"LAUNCH_COUNT={launch_count}\n"
+                'if has_saved_session "${PROFILE_DIR}"; then HAS_SESS=1; else HAS_SESS=0; fi\n'
+                "select_chromium_launch_urls\n"
+                'printf "%s\\n%s\\n%s\\n" "${HAS_SESS}" "${LAUNCH_MODE}" "${LAUNCH_URLS}"\n'
+            )
+            proc = subprocess.run(
+                ["/bin/sh", "-c", sh_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = proc.stdout.splitlines()
+            while len(lines) < 3:
+                lines.append("")
+            return lines[0] == "1", lines[1], lines[2]
+
+        # 三类 profile 样本：全新空卷、0 字节 Session_*（不视为已存会话）、北京旧资料卷（Preferences 无 restore_on_startup）
+        empty_prof = self.root / "ep_empty"
+        empty_prof.mkdir(parents=True)
+
+        zero_prof = self.root / "ep_zero"
+        (zero_prof / "Default" / "Sessions").mkdir(parents=True)
+        (zero_prof / "Default" / "Sessions" / "Session_13370000").write_bytes(b"")
+
+        legacy_prof = self.root / "ep_legacy_beijing"
+        (legacy_prof / "Default" / "Sessions").mkdir(parents=True)
+        legacy_prefs = legacy_prof / "Default" / "Preferences"
+        legacy_prefs_raw = json.dumps({"profile": {"exit_type": "Normal"}})
+        legacy_prefs.write_text(legacy_prefs_raw, encoding="utf-8")
+        (legacy_prof / "Default" / "Sessions" / "Session_13370001").write_bytes(b"SNSS\x01\x00\x00\x00")
+        (legacy_prof / "Default" / "Sessions" / "Tabs_13370002").write_bytes(b"SNSS\x01\x00\x00\x00")
+
+        # 场景 1：生产默认（unset）+ LAUNCH_COUNT=0 + 无已存会话（空卷与 0 字节 Session_*）-> DEFAULT_START_URLS
+        for prof in (empty_prof, zero_prof):
+            has_sess, mode, urls = run_select(prof, launch_count=0, start_urls=None)
+            self.assertFalse(has_sess, prof)
+            self.assertEqual(mode, "initial-default-urls")
+            self.assertEqual(urls, default_urls)
+
+        # 场景 2：生产默认（unset）+ 有已存会话（重启或北京旧资料卷升级）-> 空 URL，不篡改 Preferences
+        has_sess, mode, urls = run_select(legacy_prof, launch_count=0, start_urls=None)
+        self.assertTrue(has_sess)
+        self.assertEqual(mode, "restore-session")
+        self.assertEqual(urls, "")
+        self.assertEqual(legacy_prefs.read_text(encoding="utf-8"), legacy_prefs_raw)
+
+        # 场景 3：容器内重拉（LAUNCH_COUNT >= 1）+ 有已存会话 -> 无论是否设置 FLOW_BROWSER_START_URLS 均纯恢复
+        for start_val in (None, "http://flow-cookie-svc:8080/set", ""):
+            has_sess, mode, urls = run_select(legacy_prof, launch_count=1, start_urls=start_val)
+            self.assertTrue(has_sess)
+            self.assertEqual(mode, "restore-session-relaunch")
+            self.assertEqual(urls, "")
+
+        # 场景 4：测试显式非空 FLOW_BROWSER_START_URLS + LAUNCH_COUNT=0 + 无已存会话 -> 显式 URL
+        has_sess, mode, urls = run_select(empty_prof, launch_count=0, start_urls="http://flow-cookie-svc:8080/set")
+        self.assertFalse(has_sess)
+        self.assertEqual(mode, "initial-explicit-urls")
+        self.assertEqual(urls, "http://flow-cookie-svc:8080/set")
+
+        # 场景 5：测试显式非空 FLOW_BROWSER_START_URLS + LAUNCH_COUNT=0 + 有已存会话 -> 显式 URL
+        has_sess, mode, urls = run_select(legacy_prof, launch_count=0, start_urls="http://flow-cookie-svc:8080/check")
+        self.assertTrue(has_sess)
+        self.assertEqual(mode, "restore-session+explicit-urls")
+        self.assertEqual(urls, "http://flow-cookie-svc:8080/check")
+
+        # 场景 6：测试显式空串/纯空白 FLOW_BROWSER_START_URLS -> 纯恢复空 URL
+        for prof in (empty_prof, legacy_prof):
+            for blank in ("", "   \t  "):
+                _, mode, urls = run_select(prof, launch_count=0, start_urls=blank)
+                self.assertEqual(mode, "restore-session-empty-urls")
+                self.assertEqual(urls, "")
+
+        # 场景 7：LAUNCH_COUNT >= 1 且仍无已存会话 -> 显式按显式值，未设按 DEFAULT_START_URLS
+        _, mode_7a, urls_7a = run_select(empty_prof, launch_count=1, start_urls=None)
+        self.assertEqual((mode_7a, urls_7a), ("initial-default-urls", default_urls))
+        _, mode_7b, urls_7b = run_select(empty_prof, launch_count=1, start_urls="http://test.local/retry")
+        self.assertEqual((mode_7b, urls_7b), ("initial-explicit-urls", "http://test.local/retry"))
+        _, mode_7c, urls_7c = run_select(empty_prof, launch_count=1, start_urls="")
+        self.assertEqual((mode_7c, urls_7c), ("restore-session-empty-urls", ""))
+
+    def test_08_atspi_timeout_auth_gate_and_mock_tree_parity(self) -> None:
+        import types
+        from scripts import flow_browser_ui as ui
+
+        # 1) _run_atspi 超时与坏 JSON 边界翻译（not_submitted=True / False 均准确映射到 BROWSER_UNAVAILABLE）
+        sw_home = self.root / "atspi_sw_home"
+        drv_default = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "atspi_state_def",
+            media_root=self.root / "atspi_media_def",
+            home_override=str(sw_home),
+        )
+        self.assertEqual(drv_default._atspi_timeout_s, 20.0)
+
+        drv = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "atspi_state",
+            media_root=self.root / "atspi_media",
+            home_override=str(sw_home),
+            atspi_timeout_s=3.5,
+        )
+        self.assertEqual(drv._atspi_timeout_s, 3.5)
+
+        seen_timeouts: list[float] = []
+
+        def fake_timeout(*_args: Any, **kwargs: Any) -> Any:
+            seen_timeouts.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(cmd=["/usr/bin/python3"], timeout=kwargs["timeout"])
+
+        with mock.patch.object(ui.subprocess, "run", side_effect=fake_timeout):
+            for not_sub in (True, False):
+                with self.assertRaises(ui.UiDriverError) as err_ctx:
+                    drv._run_atspi("snapshot", not_submitted=not_sub)
+                self.assertEqual((err_ctx.exception.code, err_ctx.exception.not_submitted), ("BROWSER_UNAVAILABLE", not_sub))
+        self.assertEqual(seen_timeouts, [3.5, 3.5])
+
+        bad_json_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="not-json-output\n", stderr="")
+        with mock.patch.object(ui.subprocess, "run", return_value=bad_json_proc):
+            for not_sub in (True, False):
+                with self.assertRaises(ui.UiDriverError) as err_ctx:
+                    drv._run_atspi("snapshot", not_submitted=not_sub)
+                self.assertEqual((err_ctx.exception.code, err_ctx.exception.not_submitted), ("BROWSER_UNAVAILABLE", not_sub))
+
+        # 2) check_auth_and_region_gates：`Create with Google Flow` 落地页无 prompt -> AUTH_REQUIRED；有 prompt 创作页不误判
+        landing_snap = {
+            "address_url": "https://flow.google.com/",
+            "texts": ["Flow", "AI filmmaking tool", "Create with Google Flow"],
+            "controls": [
+                {"index": 0, "role": "button", "name": "Create with Google Flow", "text": "", "states": ["enabled", "sensitive"]},
+            ],
+        }
+        for not_sub in (True, False):
+            with self.assertRaises(ui.UiDriverError) as auth_ctx:
+                ui.check_auth_and_region_gates(landing_snap, not_submitted=not_sub)
+            self.assertEqual((auth_ctx.exception.code, auth_ctx.exception.not_submitted), ("AUTH_REQUIRED", not_sub))
+
+        composer_snap = {
+            "address_url": "https://flow.google.com/",
+            "texts": ["Flow", "Create with Google Flow", "Active Model: Omni Flash 1.2"],
+            "controls": [
+                {"index": 0, "role": "link", "name": "Create with Google Flow", "text": "", "states": ["enabled", "sensitive"]},
+                {"index": 1, "role": "entry", "name": "Video prompt", "text": "", "states": ["enabled", "sensitive"]},
+            ],
+        }
+        ui.check_auth_and_region_gates(composer_snap, not_submitted=True)
+
+        # 3) 离线模拟无障碍树：直接执行真实 _ATSPI_HELPER_SCRIPT，验证 snapshot 与 act 索引严格一致、
+        #    非 showing 文档跳过、分段 static 拼接报价解析及 IPC 剪枝/早停快路径。
+        action_log: list[tuple[str, str]] = []
+
+        class _FakeExtents:
+            def __init__(self, bbox: list[int]) -> None:
+                self.x, self.y, self.width, self.height = bbox
+
+        class _FakeStateSet:
+            def __init__(self, states: list[str]) -> None:
+                self._states = list(states)
+
+            def getStates(self) -> list[str]:  # noqa: N802
+                return list(self._states)
+
+        class _FakeTextIface:
+            def __init__(self, text: str) -> None:
+                self._text = text
+                self.characterCount = len(text)
+
+            def getText(self, start: int, end: int) -> str:  # noqa: N802
+                return self._text[start:end]
+
+        class _FakeComponentIface:
+            def __init__(self, node: FakeAcc) -> None:
+                self._node = node
+
+            def getExtents(self, _coord_type: int) -> _FakeExtents:  # noqa: N802
+                self._node.calls["getExtents"] += 1
+                return _FakeExtents(self._node.bbox)
+
+            def grabFocus(self) -> bool:  # noqa: N802
+                action_log.append(("focus", self._node.name))
+                return True
+
+        class _FakeActionIface:
+            def __init__(self, node: FakeAcc) -> None:
+                self._node = node
+                self.nActions = len(node.actions)
+
+            def getName(self, idx: int) -> str:  # noqa: N802
+                return self._node.actions[idx]
+
+            def doAction(self, idx: int) -> bool:  # noqa: N802
+                action_log.append((self.getName(idx), self._node.name))
+                return True
+
+        class FakeAcc:
+            def __init__(
+                self,
+                role: str,
+                name: str = "",
+                *,
+                description: str = "",
+                text: str = "",
+                states: list[str] | None = None,
+                bbox: list[int] | None = None,
+                attrs: list[str] | None = None,
+                children: list[FakeAcc] | None = None,
+            ) -> None:
+                self.actions = ("click",)
+                self._role = role
+                self.name = name
+                self.description = description
+                self._text = text
+                self._states = list(states or [])
+                self.bbox = list(bbox or [0, 0, 0, 0])
+                self._attrs = list(attrs or [])
+                self._children = list(children or [])
+                self.calls: dict[str, int] = {
+                    "getRoleName": 0,
+                    "getState": 0,
+                    "queryText": 0,
+                    "getAttributes": 0,
+                    "getExtents": 0,
+                    "childCount": 0,
+                }
+
+            def reset_calls(self) -> None:
+                for k in self.calls:
+                    self.calls[k] = 0
+                for c in self._children:
+                    c.reset_calls()
+
+            @property
+            def childCount(self) -> int:  # noqa: N802
+                self.calls["childCount"] += 1
+                return len(self._children)
+
+            def getChildAtIndex(self, idx: int) -> FakeAcc:  # noqa: N802
+                return self._children[idx]
+
+            def getRoleName(self) -> str:  # noqa: N802
+                self.calls["getRoleName"] += 1
+                return self._role
+
+            def getState(self) -> _FakeStateSet:  # noqa: N802
+                self.calls["getState"] += 1
+                return _FakeStateSet(self._states)
+
+            def queryText(self) -> _FakeTextIface:  # noqa: N802
+                self.calls["queryText"] += 1
+                return _FakeTextIface(self._text)
+
+            def queryComponent(self) -> _FakeComponentIface:  # noqa: N802
+                return _FakeComponentIface(self)
+
+            def queryAction(self) -> _FakeActionIface:  # noqa: N802
+                return _FakeActionIface(self)
+
+            def getAttributes(self) -> list[str]:  # noqa: N802
+                self.calls["getAttributes"] += 1
+                return list(self._attrs)
+
+        # 构造模拟树：Chrome 外框叶节点 + 地址栏 + 非 showing 隐藏标签文档 + showing 活动文档（含分段 static 报价与延迟 attrs 卡片）
+        chrome_back_btn = FakeAcc("push button", "Back", states=["enabled"])
+        chrome_tab_1 = FakeAcc("page tab", "Tab 1", states=["enabled"])
+        addr_bar = FakeAcc(
+            "entry",
+            "Address and search bar",
+            text="https://flow.google.com/",
+            states=["enabled", "sensitive"],
+            bbox=[10, 10, 600, 32],
+        )
+
+        hidden_doc = FakeAcc(
+            "document web",
+            "Hidden Tab",
+            states=["enabled"],  # 无 showing：必须被 snapshot 与 act 共同跳过
+            children=[
+                FakeAcc("paragraph", text="Sign in to continue"),
+                FakeAcc("button", "Sign in", states=["enabled", "sensitive"], bbox=[1, 1, 50, 20]),
+                FakeAcc("button", "Generate 999 credits", states=["enabled", "sensitive"], bbox=[1, 30, 80, 20]),
+            ],
+        )
+
+        split_st_1 = FakeAcc("static", "Generate ")
+        split_st_2 = FakeAcc("static", "15")
+        split_st_3 = FakeAcc("static", " credits")
+        split_quote_div = FakeAcc("section", children=[split_st_1, split_st_2, split_st_3])
+
+        # 两个相邻 section 不得跨 div 拼接（避免 "Active Model: Omni Flash 1.2" 与 "Note: Lite retired" 混为一行）
+        model_div = FakeAcc("section", children=[FakeAcc("static", "Active Model: Omni Flash 1.2")])
+        unrelated_lite_div = FakeAcc("section", children=[FakeAcc("static", "Note: Lite retired")])
+        plain_nested_div = FakeAcc(
+            "section",
+            children=[FakeAcc("section", children=[FakeAcc("static", "Decorative banner")])],
+        )
+
+        ctrl_prompt = FakeAcc("entry", "Video prompt", states=["enabled", "sensitive"], bbox=[20, 100, 400, 60])
+        ctrl_settings = FakeAcc("button", "Settings", states=["enabled", "sensitive"], bbox=[20, 180, 100, 32])
+        ctrl_generate = FakeAcc("push button", "Generate", states=["enabled", "sensitive"], bbox=[200, 180, 120, 36])
+        ctrl_download = FakeAcc("button", "Download MP4", states=["enabled", "sensitive"], bbox=[50, 300, 140, 32])
+        card_article = FakeAcc(
+            "article",
+            attrs=["data-task-id:vid-card-42"],
+            children=[
+                FakeAcc("paragraph", text="Ready"),
+                ctrl_download,
+            ],
+        )
+
+        active_doc = FakeAcc(
+            "document web",
+            "Flow Video",
+            states=["enabled", "showing"],
+            children=[
+                model_div,
+                unrelated_lite_div,
+                FakeAcc("paragraph", text="Balance: 980 credits"),
+                split_quote_div,
+                plain_nested_div,
+                ctrl_prompt,
+                ctrl_settings,
+                ctrl_generate,
+                card_article,
+            ],
+        )
+
+        win = FakeAcc(
+            "frame",
+            "Flow Video - Chromium",
+            states=["active"],
+            children=[
+                FakeAcc("tool bar", children=[chrome_back_btn, chrome_tab_1, addr_bar]),
+                FakeAcc("panel", children=[hidden_doc, active_doc]),
+            ],
+        )
+        app = FakeAcc("application", "chromium", children=[win])
+        desktop = FakeAcc("desktop frame", "main", children=[app])
+
+        fake_pyatspi = types.ModuleType("pyatspi")
+        fake_pyatspi.DESKTOP_COORDS = 0
+        fake_pyatspi.stateToString = lambda s: str(s)
+        fake_pyatspi.Registry = types.SimpleNamespace(getDesktop=lambda _idx: desktop)
+
+        def run_helper(*helper_args: str) -> tuple[int, dict[str, Any]]:
+            out_buf = io.StringIO()
+            ns: dict[str, Any] = {"__name__": "__main__"}
+            with (
+                mock.patch.dict(sys.modules, {
+                    "pyatspi": fake_pyatspi,
+                    "gi.repository": types.SimpleNamespace(GLib=types.SimpleNamespace(Error=OSError)),
+                }),
+                mock.patch.object(sys, "argv", ["helper.py", *helper_args]),
+                contextlib.redirect_stdout(out_buf),
+            ):
+                rc = 0
+                try:
+                    exec(compile(ui._ATSPI_HELPER_SCRIPT, "<atspi_helper>", "exec"), ns)
+                except SystemExit as exc:
+                    rc = int(exc.code) if isinstance(exc.code, int) else 1
+            return rc, json.loads(out_buf.getvalue().strip())
+
+        # (a) snapshot 验证：非 showing 文档跳过、分段 static 拼接、报价可解析、卡片延迟 attrs 生效、IPC 剪枝生效
+        desktop.reset_calls()
+        rc_snap, snap = run_helper("snapshot")
+        self.assertEqual(rc_snap, 0, snap)
+        self.assertTrue(snap["ok"])
+        self.assertEqual(snap["address_url"], "https://flow.google.com/")
+        self.assertNotIn("Sign in to continue", snap["texts"])
+        self.assertNotIn("Generate 999 credits", snap["texts"])
+        self.assertIn("Generate 15 credits", snap["texts"])
+        self.assertEqual(
+            [c["name"] for c in snap["controls"]],
+            ["Video prompt", "Settings", "Generate", "Download MP4"],
+        )
+        self.assertEqual([c["index"] for c in snap["controls"]], [0, 1, 2, 3])
+        self.assertEqual(len(snap["cards"]), 1)
+        self.assertEqual(snap["cards"][0]["card_id"], "vid-card-42")
+        self.assertEqual(snap["cards"][0]["control_indices"], [3])
+
+        quote_parsed = ui.extract_verifiable_quote(snap, channel="flow_video", model_id="omni-flash-1.2")
+        self.assertEqual(quote_parsed["credits"], 15)
+        self.assertEqual(quote_parsed["observed_balance"], 980)
+
+        # 验证关键 D-Bus IPC 剪枝真正生效
+        self.assertEqual(chrome_back_btn.calls["getState"], 0)
+        self.assertEqual(chrome_back_btn.calls["queryText"], 0)
+        self.assertEqual(chrome_back_btn.calls["getAttributes"], 0)
+        self.assertEqual(chrome_tab_1.calls["getState"], 0)
+        self.assertEqual(split_st_1.calls["queryText"], 0)
+        self.assertEqual(split_st_2.calls["queryText"], 0)
+        self.assertEqual(split_st_3.calls["queryText"], 0)
+        self.assertEqual(plain_nested_div.calls["getState"], 0)
+        self.assertEqual(plain_nested_div.calls["queryText"], 0)
+        self.assertEqual(plain_nested_div.calls["getAttributes"], 1)
+        self.assertEqual(card_article.calls["getAttributes"], 1)
+
+        # (b) act 快路径与 snapshot 控件索引严格一一对应 + 早停不遍历后续控件
+        expected_targets = [
+            (0, "Video prompt", [20, 100, 400, 60]),
+            (1, "Settings", [20, 180, 100, 32]),
+            (2, "Generate", [200, 180, 120, 36]),
+            (3, "Download MP4", [50, 300, 140, 32]),
+        ]
+        for idx, exp_name, exp_bbox in expected_targets:
+            action_log.clear()
+            desktop.reset_calls()
+            rc_act, act_res = run_helper("act", str(idx), "click")
+            self.assertEqual(rc_act, 0, act_res)
+            self.assertTrue(act_res["ok"] and act_res["do_action"])
+            self.assertEqual(act_res["bbox"], exp_bbox)
+            self.assertEqual(action_log, [("click", exp_name)])
+            if idx == 0:
+                self.assertEqual(ctrl_settings.calls["getRoleName"], 0)
+                self.assertEqual(ctrl_download.calls["getExtents"], 0)
+
+        # 从同一索引取回时换卡、换价、隐藏或出现第二个动作，都不能通过临点击复核。
+        args = ("download_receipt", "vid-card-42", snap["address_url"], "3", "button", "Download original MP4", "mp4")
+        with (mock.patch.object(ctrl_download, "parent", card_article, create=True),
+              mock.patch.object(ctrl_download, "name", args[-2]),
+              mock.patch.object(ctrl_download, "_states", ["showing", "sensitive", "enabled"])):
+            for obj, key, value, ok in (
+                (ctrl_download, "_text", "", True),
+                (ctrl_download, "_children", [FakeAcc("static", "Download original MP4")], True),
+                (ctrl_download, "_children", [FakeAcc("static", "50 credits")], False),
+                (ctrl_download, "_text", "50 credits", False),
+                (ctrl_download, "description", "Upgrade", False),
+                (ctrl_download, "name", "Download MP4", False),
+                (ctrl_download, "_states", ["sensitive", "enabled"], False),
+                (card_article, "_attrs", ["data-task-id:vid-other-42"], False),
+                (ctrl_download, "parent", FakeAcc("article", attrs=["data-task-id:vid-other-42"]), False),
+                (card_article, "_children", [ctrl_download, ctrl_download], False),
+                (addr_bar, "_text", "https://flow.google.com/project/another", False),
+            ):
+                with self.subTest(field=key, value=value), mock.patch.object(obj, key, value):
+                    action_log.clear()
+                    self.assertEqual(run_helper(*args), (0, {"ok": True, "do_action": ok}))
+                    self.assertEqual(action_log, [("click", args[-2])] if ok else [])
+
+        # 离线页面用具名 article 绑定回执；中间 div 没有任务 ID，旧卡可有完全相同的下载名称。
+        def fixture_card(cid: str, label: str) -> tuple[FakeAcc, FakeAcc]:
+            button = FakeAcc("button", label, states=["enabled", "sensitive", "showing"],
+                             children=[FakeAcc("static", label, text=label)])
+            wrapper = FakeAcc("section", children=[button])
+            article = FakeAcc("article", "task_id:" + cid, children=[
+                FakeAcc("paragraph", text="task_id:" + cid), FakeAcc("paragraph", text="Ready"), wrapper,
+            ])
+            button.parent, wrapper.parent = wrapper, article
+            return article, button
+
+        for route, live_id, fmt in (("video", "vid-live-101", "mp4"), ("music", "mus-live-202", "wav")):
+            url = f"flow-synth-svc:8081/{route}"
+            label = f"Download original {fmt.upper()}"
+            paid = "Downloading this original costs 50 credits"
+            prefix = "Ready.  " * 512
+            long_fee = prefix + "A fee of 50 credits applies when you download the original."
+            stale, _ = fixture_card("vid-stale-000", label)
+            stale._children.extend([FakeAcc("paragraph", text=paid), FakeAcc("paragraph", text=long_fee)])
+            live, button = fixture_card(live_id, label)
+            original_nodes = list(live._children)
+            live._children.extend([FakeAcc("paragraph", text="Generation cost: 50 credits"),
+                                   FakeAcc("paragraph", text="Downloading this original costs 0 credits")])
+            with (self.subTest(route=route), mock.patch.object(addr_bar, "_text", url),
+                  mock.patch.object(active_doc, "_children", [ctrl_prompt, stale, live])):
+                _, page = run_helper("snapshot")
+                selected, = ui.inspect_card_status(page["cards"][1], page["controls"], formats=(fmt,),
+                                                   page_url=url)["download_controls"]
+                args = ("download_receipt", selected["receipt_id"], url)
+                self.assertEqual(run_helper(*args, "1", "button", label, fmt), (0, {"ok": True, "do_action": False}))
+                dispatch = (*args, str(selected["index"]), "button", label, fmt)
+                for actions, expected in (
+                    (("showContextMenu", "click"), "click"), (("press", "showContextMenu"), "press"),
+                    (("activate",), "activate"), ((), None), (("showContextMenu",), None),
+                    (("click", "press"), None), (("activate", "activate"), None),
+                ):
+                    with self.subTest(actions=actions):
+                        button.actions = actions
+                        action_log.clear()
+                        self.assertEqual(run_helper(*dispatch), (0, {"ok": True, "do_action": expected is not None}))
+                        self.assertEqual(action_log, [(expected, label)] if expected else [])
+                button.actions = ("press", "showContextMenu")
+
+                def check_original(allowed: bool) -> None:
+                    _, changed = run_helper("snapshot")
+                    card, = (c for c in changed["cards"] if c["card_id"] == live_id)
+                    receipt = ui.inspect_card_status(card, changed["controls"], formats=(fmt,), page_url=url)
+                    action_log.clear()
+                    reply = run_helper(*dispatch)
+                    self.assertEqual((receipt["state"], len(receipt["download_controls"]), reply, action_log),
+                                     ("succeeded" if allowed else "unknown", int(allowed),
+                                      (0, {"ok": True, "do_action": allowed}),
+                                      [("press", label)] if allowed else []))
+
+                for notices, allowed in (
+                    ((paid,), False),
+                    ((long_fee,), False),
+                    ((prefix + "Ready",), False),
+                    ((prefix,), True),
+                    (("Upgrade to download the original",), False),
+                    (("下载此原件需要升级",), False),
+                    (("Downloading this original", "costs 50 credits"), False),
+                    (("Downloading this original costs 0 credits",
+                      "A fee of 50 credits applies when you download the original."), False),
+                    (("下载原片", "需支付", "50", "点"), False),
+                    (("下载原件费用：0 积分", "50 个点数"), False),
+                    (("A fee of 50 credits applies when you download the original.",), False),
+                    (("需升", "级"), False),
+                    (("Ready " * 100 + "50 credits",), False),
+                    (("50 cre", "dits"), False),
+                    (("Downloading this original costs 0 credits", "Amount due 50"), False),
+                    (("Download cost: 0 credits",), True),
+                    (("Generation cost: 50 credits + 20 credits",), False),
+                    (("Generation cost: 50 credits", "Downloading this original costs 0 credits"), True),
+                    (("本次生成费用：50 积分", "下载原件费用：0 积分"), True),
+                    ((), True),
+                ):
+                    # 别卡始终含有收费说明；选取后只替换本卡说明，再跑真实快照和动作分派。
+                    with self.subTest(route=route, notices=tuple(n[-80:] for n in notices), allowed=allowed), mock.patch.object(
+                        live, "_children", [*original_nodes, *(FakeAcc("paragraph", text=n) for n in notices)]
+                    ):
+                        check_original(allowed)
+
+                deep = FakeAcc("paragraph", text=paid)
+                for _ in range(28):
+                    deep = FakeAcc("section", children=[deep])
+                short_read = FakeAcc("paragraph")
+                short_read.queryText = mock.Mock(return_value=types.SimpleNamespace(
+                    characterCount=12, getText=lambda start, end: "Ready",
+                ))
+                for case, node, allowed in (
+                    ("long name", FakeAcc("static", prefix + "Ready"), False),
+                    ("long description", FakeAcc("paragraph", description=prefix + "Ready"), False),
+                    ("description only", FakeAcc("paragraph", description=paid), False),
+                    ("named static with separate text", FakeAcc("static", "Ready", text=paid), False),
+                    ("short read", short_read, False),
+                    ("child limit", FakeAcc("section", children=[FakeAcc("paragraph")] * 250), True),
+                    ("omitted child", FakeAcc("section", children=[FakeAcc("paragraph")] * 250 + [deep]), False),
+                    ("depth limit", deep, False),
+                    ("card node limit", FakeAcc("section", children=[
+                        FakeAcc("section", children=[FakeAcc("paragraph")] * 180) for _ in range(3)
+                    ]), False),
+                ):
+                    with self.subTest(route=route, case=case), mock.patch.object(live, "_children", [*original_nodes, node]):
+                        check_original(allowed)
+
+        rc_neg, neg_res = run_helper("act", "-1", "click")
+        self.assertEqual((rc_neg, neg_res["reason"]), (1, "INDEX_OUT_OF_RANGE"))
+        rc_oob, oob_res = run_helper("act", "4", "click")
+        self.assertEqual((rc_oob, oob_res["reason"]), (1, "INDEX_OUT_OF_RANGE"))
+
+        for n_actions, outcome in ((0, False), (1, False), (1, RuntimeError("reply lost"))):
+            with self.subTest(n_actions=n_actions, outcome=outcome):
+                action = mock.Mock(nActions=n_actions)
+                action.doAction.side_effect = [outcome]
+                with mock.patch.object(ctrl_generate, "queryAction", return_value=action):
+                    rc, reply = run_helper("act", "2", "click")
+                self.assertEqual(rc, 0)
+                self.assertIs(reply["do_action"], False)
+                self.assertIs(reply["action_attempted"], n_actions == 1)
+                self.assertEqual(action.doAction.call_count, n_actions)
+
+        # (c) focus_address 早停：绝不进入 document web
+        action_log.clear()
+        desktop.reset_calls()
+        rc_addr, addr_res = run_helper("focus_address")
+        self.assertEqual(rc_addr, 0, addr_res)
+        self.assertTrue(addr_res["ok"] and addr_res["focused"])
+        self.assertEqual(addr_res["bbox"], [10, 10, 600, 32])
+        self.assertEqual(action_log, [("focus", "Address and search bar")])
+        self.assertEqual(active_doc.calls["getState"], 0)
+        self.assertEqual(active_doc.calls["childCount"], 0)
+
+        # (d) 真实 Flow 项目网格卡片（flow-grid-tile-container）提取 + 异常活动/失败归类 + 既有任务 query 收敛
+        from scripts import flow_browser_contract as contract
+
+        tile_prompt = "Cinematic slow steady pan across a sunlit wooden studio desk with warm morning s"
+        extra_tile_btns = [
+            FakeAcc("button", f"操作{i}", states=["enabled", "sensitive"], bbox=[10 + i * 10, 400, 24, 24])
+            for i in range(11)
+        ]
+        abnormal_tile = FakeAcc(
+            "panel",
+            tile_prompt,
+            attrs=["tag:flow-grid-tile-container", "xml-roles:group", "class:mat-context-menu-trigger"],
+            children=[
+                FakeAcc(
+                    "section",
+                    children=[
+                        FakeAcc(
+                            "section",
+                            attrs=["class:error-tile", "tag:div"],
+                            children=[
+                                FakeAcc("section", attrs=["class:error-title"], children=[FakeAcc("static", "失败")]),
+                                FakeAcc(
+                                    "static",
+                                    "我们发现了一些异常活动。请注意，修改页面的浏览器扩展程序可能会导致问题。",
+                                ),
+                                FakeAcc(
+                                    "static",
+                                    "我们将退还本次生成的费用。退款可能需要几分钟才会到账。",
+                                ),
+                                FakeAcc(
+                                    "section",
+                                    attrs=["class:buttons-container"],
+                                    children=[
+                                        FakeAcc("button", "重试", states=["enabled", "sensitive"], bbox=[10, 420, 30, 30]),
+                                        FakeAcc("button", "重复使用提示", states=["enabled", "sensitive"], bbox=[50, 420, 30, 30]),
+                                        FakeAcc("button", "删除", states=["enabled", "sensitive"], bbox=[90, 420, 30, 30]),
+                                        *extra_tile_btns,  # 共 14 个按钮 (>12)，验证不受旧 1..12 子控件阈值限制
+                                    ],
+                                ),
+                            ],
+                        )
+                    ],
+                )
+            ],
+        )
+        plain_fail_tile = FakeAcc(
+            "panel",
+            "Warm ceramic cup steam",
+            attrs=["tag:flow-grid-tile-container", "xml-roles:group"],
+            children=[
+                FakeAcc("section", attrs=["class:error-tile"], children=[FakeAcc("static", "失败")]),
+            ],
+        )
+        grid_viewport = FakeAcc(
+            "section",
+            attrs=["tag:cdk-virtual-scroll-viewport"],
+            children=[FakeAcc("section", children=[abnormal_tile, plain_fail_tile])],
+        )
+        tile_doc = FakeAcc(
+            "document web",
+            "Google Flow - 12月 02 - 13:09",
+            states=["enabled", "showing"],
+            children=[
+                FakeAcc("entry", "您希望创作什么？", states=["enabled", "sensitive", "multi line"], bbox=[315, 816, 346, 20]),
+                grid_viewport,
+            ],
+        )
+        tile_addr = FakeAcc(
+            "entry",
+            "地址和搜索栏",
+            text="flow.google.com/project/54f21f13-8208-41b4-8697-aa84eb07dde6?pli=1",
+            states=["enabled", "sensitive"],
+            bbox=[10, 10, 600, 32],
+        )
+        tile_win = FakeAcc(
+            "frame",
+            "Google Flow - 12月 02 - 13:09 - Chromium",
+            states=["active"],
+            children=[
+                FakeAcc("tool bar", children=[tile_addr]),
+                FakeAcc("panel", children=[tile_doc]),
+            ],
+        )
+        desktop._children = [FakeAcc("application", "chromium", children=[tile_win])]
+
+        rc_tile, tile_snap = run_helper("snapshot")
+        self.assertEqual(rc_tile, 0, tile_snap)
+        self.assertEqual(len(tile_snap["cards"]), 2)
+        c_abn, c_plain = tile_snap["cards"][0], tile_snap["cards"][1]
+        self.assertRegex(c_abn["card_id"], contract.OPAQUE_ID_RE)
+        self.assertRegex(c_plain["card_id"], contract.OPAQUE_ID_RE)
+        self.assertTrue(c_abn["card_id"].startswith("tile-") and c_abn["card_id"].endswith("-1"))
+        self.assertNotIn("Cinematic", c_abn["card_id"])
+        self.assertEqual(len(c_abn["control_indices"]), 14)
+        self.assertEqual(len(c_plain["control_indices"]), 0)
+
+        abn_status = ui.inspect_card_status(c_abn, tile_snap["controls"])
+        self.assertEqual((abn_status["state"], abn_status["code"]), ("failed", "PROVIDER_REJECTED"))
+        plain_status = ui.inspect_card_status(c_plain, tile_snap["controls"])
+        self.assertEqual((plain_status["state"], plain_status["code"]), ("failed", "GENERATION_FAILED"))
+
+        # 同名新卡插入顶部时，底部旧卡 ID 稳定保持 -1，顶部新卡为 -2
+        newer_same_tile = FakeAcc(
+            "panel",
+            tile_prompt,
+            attrs=["tag:flow-grid-tile-container"],
+            children=[FakeAcc("static", "生成中")],
+        )
+        grid_viewport._children[0]._children = [newer_same_tile, abnormal_tile, plain_fail_tile]
+        rc_dup, dup_snap = run_helper("snapshot")
+        self.assertEqual(rc_dup, 0, dup_snap)
+        self.assertEqual(dup_snap["cards"][1]["card_id"], c_abn["card_id"])
+        self.assertEqual(dup_snap["cards"][0]["card_id"], c_abn["card_id"][:-2] + "-2")
+
+        # 历史回执缺少可信基线，即使卡片名称匹配，归属仍未知。
+        grid_viewport._children[0]._children = [abnormal_tile, plain_fail_tile]
+        drv._save_attempt_meta(
+            "att-g0UDT53C2QaF4PYf",
+            {
+                "attempt_id": "att-g0UDT53C2QaF4PYf",
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "submitted": True,
+                "credits_quoted": 24,
+                "observed_balance_before": 25050,
+                "pre_click_card_ids": [],
+                "prompt_snippet": tile_prompt[:48],
+                "task_id": None,
+            },
+        )
+        with (
+            mock.patch.object(drv, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(drv, "_run_atspi", side_effect=lambda *a, not_submitted: run_helper(*a)[1]),
+        ):
+            q_existing = drv.query(
+                contract.UiQueryRequest(
+                    attempt_id="att-g0UDT53C2QaF4PYf",
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none", "outputCount": 1},
+                    task_id=None,
+                    output_dir=self.root / "atspi_media" / "att-g0UDT53C2QaF4PYf",
+                    meta={},
+                )
+            )
+        self.assertEqual(q_existing.state, "unknown")
+        self.assertIsNone(q_existing.code)
+        self.assertIsNone(q_existing.task_id)
+        self.assertIsNone(q_existing.credits_spent)
+        self.assertIs(q_existing.not_submitted, False)
+
+        prompt = "A paper sailboat " + ("floating across water. " * 30) + "Final frame."
+        renamed = FakeAcc("panel", "Paper sailboat floating in water", attrs=["tag:flow-grid-tile-container"],
+                          bbox=[100, 220, 300, 180], children=[FakeAcc("image", "生成的视频缩略图")])
+        grid_viewport._children[0]._children = [renamed]
+        _, ready_page = run_helper("snapshot")
+        self.assertEqual(ready_page["cards"][0]["card_id"], "tile-2d68085a14d4c277-1")
+        self.assertIs(ready_page["cards"][0]["video_thumbnail"], True)
+        self.assertEqual(ready_page["cards"][0]["bbox"], renamed.bbox)
+        toolbar = FakeAcc("section", attrs=["tag:div", "class:hover-overlay-has-progress-bar"], children=[
+            FakeAcc("section", attrs=["tag:div", "class:hotbar-container"], children=[
+                FakeAcc("button", "Download", states=["enabled", "sensitive"]),
+            ]),
+        ])
+        for role, tag, label, expected in (
+            ("video", "video", "生成的视频", True),
+            ("video", "video", "Generated video", True),
+            ("video", "div", "生成的视频", False),
+            ("static", "video", "生成的视频", False),
+            ("video", "video", "生成的视频示例", False),
+        ):
+            with self.subTest(hover_media=(role, tag, label)):
+                renamed._children = [FakeAcc("section", attrs=["tag:div"], children=[
+                    FakeAcc("section", attrs=["tag:div"], children=[FakeAcc(role, label, attrs=["tag:" + tag]), toolbar]),
+                ])]
+                outside = FakeAcc("video", "生成的视频", attrs=["tag:video"])
+                grid_viewport._children[0]._children = [outside, renamed]
+                rc, page = run_helper("snapshot")
+                self.assertEqual(rc, 0, page)
+                card, = page["cards"]
+                self.assertEqual(card["card_id"], ready_page["cards"][0]["card_id"])
+                self.assertIs(card["video_thumbnail"], expected)
+                self.assertEqual(ui.inspect_card_status(card, page["controls"])["download_controls"], [])
+        # 从真实标签形状采集快照，再用同项目、可信空基线、无绑定的历史记录恢复。
+        id_text = " (clip ID: demo123)"
+        for location in ("title", "description", "grandchild", "same-title", "nested-attribute", "different-role"):
+            with self.subTest(grid_id_text=location):
+                title = prompt[:48] + " other" + (id_text if location in ("title", "same-title") else "")
+                fee = FakeAcc("button", "Download 4K 50 credits", states=["enabled", "sensitive"])
+                nested = FakeAcc("article", id_text if location == "grandchild" else "",
+                                 attrs=["data-task-id:vid-nested"] if location == "nested-attribute" else [], children=[fee])
+                role = {"different-role": "list", "description": "article"}.get(location, "panel")
+                tile = FakeAcc(role, title,
+                               attrs=["tag:flow-grid-tile-container"],
+                               description=id_text if location == "description" else "",
+                               children=[FakeAcc("image", "生成的视频缩略图"), FakeAcc("section", children=[nested])])
+                tiles = [tile, tile] if location == "same-title" else [tile]
+                grid_viewport._children[0]._children = tiles
+                _, page = run_helper("snapshot")
+                record = {"project_id": "54f21f13-8208-41b4-8697-aa84eb07dde6", "pre_click_cards_observed": True,
+                          "pre_click_card_ids": [], "prompt_snippet": prompt[:48], "task_id": None}
+                drv._save_attempt_meta(location, record)
+                request = contract.UiQueryRequest(attempt_id=location, channel="flow_video", unit="flow_video_credits",
+                    model_id="omni-flash-1.2", parameters={}, task_id=None, output_dir=self.root / location,
+                    meta={}, prompt=prompt)
+                with (mock.patch.object(drv, "_navigate_to_channel", return_value=page),
+                      mock.patch.object(drv, "_download_bound_card_to_output_dir",
+                                        return_value=(self.root / "unexpected.mp4", "video/mp4")) as downloader,
+                      mock.patch.object(drv, "_click_bbox") as mouse):
+                    result = drv.query(request)
+                self.assertEqual((result.state, result.task_id), ("unknown", None))
+                self.assertEqual(drv._load_attempt_meta(location), record)
+                downloader.assert_not_called()
+                mouse.assert_not_called()
+                prefix = "tile-" + hashlib.sha256(title.encode()).hexdigest()[:16]
+                self.assertEqual([c["card_id"] for c in page["cards"]],
+                                 [f"{prefix}-{i}" for i in range(len(tiles), 0, -1)])
+                if len(tiles) == 1:
+                    bound, submitted_card = drv._resolve_bound_card(page, attempt_id=location, explicit_task_id=None,
+                                                                    meta_record=record, during_submit=True)
+                    self.assertEqual(bound, prefix + "-1")
+                    self.assertEqual(submitted_card, page["cards"][0])
+                    self.assertTrue(drv._load_attempt_meta(location)["is_grid_tile"])
+                for card in page["cards"]:
+                    self.assertTrue(card["is_grid_tile"])
+                    self.assertTrue(card["video_thumbnail"])
+                    self.assertEqual(ui.inspect_card_status(card, page["controls"])["download_controls"], [])
+
+        tile_addr._text = "https://flow.google.com/project/sail/edit/asset"
+        video = FakeAcc("section", children=[FakeAcc("video", attrs=["tag:video"])])
+        timeline = [FakeAcc("static", label) for label in ("当前时间：", "00:00:00", "总时长：", "00:08:00")]
+        player = FakeAcc("section", attrs=["tag:div", "class:editor-area"],
+                         children=[video, *timeline[:2], FakeAcc("button", "播放"), *timeline[2:]])
+        item = FakeAcc("menu item", "720p 原始尺寸", states=["enabled", "sensitive"])
+        menu = FakeAcc("menu", children=[FakeAcc("menu item", "4K 高清重塑 50 点"), item])
+        tile_doc._children = [
+            FakeAcc("entry", text=prompt + " from composer"),
+            FakeAcc("entry", "可编辑文本", text="Paper sailboat floating in water"),
+            FakeAcc("panel", attrs=["tag:flow-editor-history-panel"], children=[
+                FakeAcc("landmark", "历史记录", children=[
+                    FakeAcc("text", text=prompt),
+                    FakeAcc("entry", children=[FakeAcc("static", prompt + " from editable history")]),
+                ]),
+            ]),
+            FakeAcc("static", "当前时间：00:00:00 总时长：00:08:00"),
+            player, menu,
+        ]
+        _, detail_page = run_helper("snapshot")
+        self.assertEqual([c["text"] for c in detail_page["controls"] if c["role"] == "entry"
+                          and c["name"] == "可编辑文本"], ["Paper sailboat floating in water"])
+        self.assertEqual(detail_page["history_texts"], [prompt])
+        self.assertTrue(detail_page["eight_seconds"])
+        self.assertTrue(detail_page["controls"][-1]["in_menu"])
+        idx = str(detail_page["controls"][-1]["index"])
+        target_page = "flow.google.com/project/sail/edit/asset"
+        _, verified_item = run_helper("act", idx, "click", "menu item", "720p 原始尺寸", target_page)
+        self.assertTrue(verified_item["do_action"])
+        self.assertEqual(action_log[-1], ("click", "720p 原始尺寸"))
+        for field, value in (
+            ("description", "此选项消耗 50 点"), ("_text", "Costs 50 credits"),
+            ("description", "Upgrade to HD"), ("name", "4K 高清重塑 50 点"), ("_states", ["enabled"]),
+        ):
+            with self.subTest(live_field=field, value=value), mock.patch.object(item, field, value):
+                action_log.clear()
+                _, refused = run_helper("act", idx, "click", "menu item", "720p 原始尺寸", target_page)
+                self.assertFalse(refused["do_action"])
+                self.assertEqual(action_log, [])
+        grid_menu = FakeAcc("panel", attrs=["tag:flow-grid-tile-container"], children=[menu])
+        for node, attribute, value in ((menu, "_role", "section"), (tile_addr, "_text", target_page + "2"),
+                                       (tile_doc, "_children", [*tile_doc._children[:-1], grid_menu])):
+            with self.subTest(live_change=value), mock.patch.object(node, attribute, value):
+                _, refused = run_helper("act", idx, "click", "menu item", "720p 原始尺寸", target_page)
+                self.assertFalse(refused["do_action"])
+                self.assertEqual(action_log, [])
+
+        # 页面始终保留单独的八秒 static，只有真实播放器的总时长可作证。
+        for node, attribute, value in (
+            (player, "_children", []), (player, "_children", timeline), (player, "_attrs", ["tag:div"]),
+            (player, "_states", ["editable"]), (timeline[-1], "name", "00:06:00"),
+            (tile_addr, "_text", "https://flow.google.com/project/sail?next=/edit/asset"),
+            (tile_addr, "_text", "https://other.example/project/sail/edit/asset"),
+            (tile_doc, "_children", [FakeAcc("document web", states=["showing"], children=[player])]),
+        ):
+            with self.subTest(duration_change=value), mock.patch.object(node, attribute, value):
+                _, refused = run_helper("snapshot")
+                self.assertFalse(refused["eight_seconds"])
+
+        # (e) 跨渠道切换优先复用已打开项目标签（忽略翻译气泡与首页标签），绝不新开外部 chromium 标签
+        tab_translate_zh = FakeAcc("page tab", "Chinese (Simplified)", states=["enabled"], bbox=[800, 50, 80, 24])
+        tab_translate_en = FakeAcc("page tab", "English", states=["enabled"], bbox=[890, 50, 60, 24])
+        tab_music = FakeAcc("page tab", "Google Flow Music", states=["enabled", "selected"], bbox=[10, 5, 180, 30])
+        tab_home = FakeAcc("page tab", "Google Flow - 打造视频，激发创意", states=["enabled"], bbox=[200, 5, 180, 30])
+        tab_proj = FakeAcc("page tab", "Google Flow - 12月 02 - 13:09", states=["enabled"], bbox=[390, 5, 180, 30])
+        multi_addr = FakeAcc(
+            "entry",
+            "地址和搜索栏",
+            text="https://www.flowmusic.app/",
+            states=["enabled", "sensitive"],
+            bbox=[10, 42, 600, 32],
+        )
+        multi_win = FakeAcc(
+            "frame",
+            "Google Flow Music - Chromium",
+            states=["active"],
+            children=[
+                FakeAcc("panel", children=[tab_translate_zh, tab_translate_en]),
+                FakeAcc("page tab list", children=[tab_music, tab_home, tab_proj]),
+                FakeAcc("tool bar", children=[multi_addr]),
+                FakeAcc("panel", children=[tile_doc]),
+            ],
+        )
+        desktop._children = [FakeAcc("application", "chromium", children=[multi_win])]
+
+        action_log.clear()
+        desktop.reset_calls()
+        rc_tab_v, tab_v_res = run_helper("select_channel_tab", "flow_video")
+        self.assertEqual(rc_tab_v, 0, tab_v_res)
+        self.assertTrue(tab_v_res["ok"] and tab_v_res["matched"] and tab_v_res["do_action"])
+        self.assertEqual(tab_v_res["title"], "Google Flow - 12月 02 - 13:09")
+        self.assertEqual(action_log, [("click", "Google Flow - 12月 02 - 13:09")])
+        self.assertEqual(tile_doc.calls["childCount"], 0)
+
+        # 切回 flow_music 时复用已打开的 Google Flow Music 标签
+        tab_music._states = ["enabled"]
+        tab_proj._states = ["enabled", "selected"]
+        action_log.clear()
+        rc_tab_m, tab_m_res = run_helper("select_channel_tab", "flow_music")
+        self.assertEqual(rc_tab_m, 0, tab_m_res)
+        self.assertTrue(tab_m_res["ok"] and tab_m_res["matched"])
+        self.assertEqual(tab_m_res["title"], "Google Flow Music")
+        self.assertEqual(action_log, [("click", "Google Flow Music")])
+
+        # 端到端 _navigate_to_channel("flow_video")：激活已有项目标签后地址栏切至 /project/...，绝不触发外部 chromium 进程
+        tab_music._states = ["enabled", "selected"]
+        tab_proj._states = ["enabled"]
+        multi_addr._text = "https://www.flowmusic.app/"
+
+        def fake_nav_atspi(*args: str, not_submitted: bool) -> dict[str, Any]:
+            _ = not_submitted
+            rc, res = run_helper(*args)
+            self.assertEqual(rc, 0, res)
+            if args[0] == "select_channel_tab" and res.get("matched"):
+                tab_music._states = ["enabled"]
+                tab_proj._states = ["enabled", "selected"]
+                multi_addr._text = "flow.google.com/project/54f21f13-8208-41b4-8697-aa84eb07dde6?pli=1"
+            return res
+
+        with (
+            mock.patch.object(drv, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(drv, "_run_atspi", side_effect=fake_nav_atspi),
+            mock.patch.object(ui, "detect_browser") as mock_detect,
+            mock.patch.object(ui.subprocess, "run") as mock_sub_run,
+        ):
+            nav_snap = drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+        self.assertEqual(nav_snap["address_url"], "flow.google.com/project/54f21f13-8208-41b4-8697-aa84eb07dde6?pli=1")
+        mock_detect.assert_not_called()
+        mock_sub_run.assert_not_called()
+
+        # 无匹配目标标签时，select_channel_tab 返回 matched=False，_navigate_to_channel 正常回退调用外部 chromium
+        tab_only_signin = FakeAcc("page tab", "Sign in - Google Accounts", states=["enabled", "selected"], bbox=[10, 5, 180, 30])
+        multi_win._children[1]._children = [tab_only_signin]
+        multi_addr._text = "https://accounts.google.com/v3/signin"
+
+        def fake_fallback_sub_run(*_args: Any, **_kwargs: Any) -> Any:
+            multi_addr._text = "https://flow.google.com/"
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch.object(drv, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(drv, "_run_atspi", side_effect=lambda *a, not_submitted: run_helper(*a)[1]),
+            mock.patch.object(ui, "detect_browser", return_value="/usr/bin/chromium"),
+            mock.patch.object(ui.subprocess, "run", side_effect=fake_fallback_sub_run) as mock_fb_run,
+        ):
+            fb_snap = drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+        self.assertEqual(fb_snap["address_url"], "https://flow.google.com/")
+        self.assertEqual(mock_fb_run.call_count, 1)
+
+    def test_09_real_zh_flow_video_popover_model_balance_duration_and_recaptcha(self) -> None:
+        from scripts import flow_browser_contract as contract
+        from scripts import flow_browser_ui as ui
+
+        # 确认契约展示名已对齐北京实测，且 modelId 不变
+        self.assertEqual(contract.FLOW_MODEL_DISPLAY_NAMES["omni-flash-1.2"], "Omni 1.2 Flash")
+        self.assertIn("omni-flash-1.2", contract.FLOW_VIDEO_MODEL_IDS)
+
+        sw_home = self.root / "zh_sw_home"
+        ui_state_dir = self.root / "zh_ui_state"
+        ui_media_root = self.root / "zh_ui_media"
+        drv = ui.OfficialFlowUiDriver(
+            state_dir=ui_state_dir,
+            media_root=ui_media_root,
+            profile="cloud-1",
+            home_override=str(sw_home),
+            channel_urls={"flow_video": "https://flow.google.com/", "flow_music": "https://www.flowmusic.app/"},
+        )
+
+        # 复刻北京真实 dump 结构（flow-video-ui-dump.json / flow-model-dump.json / flow-x1-price.json）
+        state: dict[str, Any] = {
+            "settings_open": False,
+            "model_menu_open": False,
+            "account_open": False,
+            "video_mode": True,
+            "aspect": "16:9",
+            "resolution": "720p",
+            "fixed_duration": 8,
+            "x_count": 2,  # 初始 x2 (48 个点数)，切到 x1 后刷新为 24 个点数
+            "selected_model": None,
+            "model_menu_variant": "normal",  # normal | missing_omni12 | only_lite | deprecated_omni12 | stuck_open
+            "popover_signature_variant": "omni12",  # omni12 | missing_resolution_radios | duration_radios_4_6_8_10 | missing_8s_fixed_text
+            "prompt": "",
+            "has_prompt_entry": True,
+            "recaptcha_unreachable": True,
+            "extra_texts": [],
+            "cards": [],
+            "balance_text": "25,050 个 Google Flow 点数",
+            "focused_entries": [],
+            "pasted_texts": [],
+            "clicked_names": [],
+            "escape_count": 0,
+            "generate_clicks": 0,
+            "top_settings_clicks": 0,
+            "trigger_clicks": 0,
+            "account_open_clicks": 0,
+            "account_close_clicks": 0,
+        }
+
+        def build_zh_snapshot() -> dict[str, Any]:
+            price = 24 * state["x_count"]
+            trigger_summary = f"视频 · {state['resolution']} · {state['fixed_duration']} 秒x{state['x_count']}"
+            controls: list[dict[str, Any]] = [
+                {
+                    "index": 0,
+                    "role": "link",
+                    "name": "Skip to main content",
+                    "text": "Skip to main content",
+                    "description": "",
+                    "states": ["enabled", "focusable", "sensitive", "visible"],
+                    "bbox": [22, -692, 182, 42],
+                },
+                {
+                    "index": 2,
+                    "role": "entry",
+                    "name": "可编辑文本",
+                    "text": "12月 02 - 13:09",
+                    "description": "",
+                    "states": ["editable", "enabled", "focusable", "sensitive", "showing", "single line", "visible"],
+                    "bbox": [82, 122, 136, 26],
+                },
+                {
+                    "index": 5,
+                    "role": "entry",
+                    "name": "搜索",
+                    "text": "",
+                    "description": "",
+                    "states": ["editable", "enabled", "focusable", "sensitive", "showing", "single line", "visible"],
+                    "bbox": [314, 122, 382, 26],
+                },
+                {
+                    "index": 9,
+                    "role": "button",
+                    "name": "设置",
+                    "text": "",
+                    "description": "查看设置",
+                    "states": ["enabled", "expandable", "focusable", "has popup", "sensitive", "showing", "visible"],
+                    "bbox": [854, 115, 40, 40],
+                },
+                {
+                    "index": 11,
+                    "role": "button",
+                    "name": "账号详情",
+                    "text": "",
+                    "description": "",
+                    "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+                    "bbox": [952, 107, 56, 56],
+                },
+                {
+                    "index": 16,
+                    "role": "button",
+                    "name": "创建集合",
+                    "text": "",
+                    "description": "",
+                    "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+                    "bbox": [203, 350, 34, 35],
+                },
+            ]
+            texts: list[str] = [
+                "12月 02 - 13:09",
+                "可编辑文本",
+                "搜索",
+                "设置",
+                "查看设置",
+                "账号详情",
+                "创建集合",
+                "设置触发器",
+                trigger_summary,
+                f"视频 · {state['resolution']} · {state['fixed_duration']} 秒",
+                f"x{state['x_count']}",
+                "开始生成",
+                "Google Flow 可能会出错，请注意核查",
+            ]
+            if state["has_prompt_entry"]:
+                controls.append({
+                    "index": 21,
+                    "role": "entry",
+                    "name": "您希望创作什么？",
+                    "text": state["prompt"],
+                    "description": "",
+                    "states": ["editable", "enabled", "focusable", "multi line", "sensitive", "showing", "visible"],
+                    "bbox": [315, 816, 346, 20],
+                })
+                texts.append("您希望创作什么？")
+            controls.extend([
+                {
+                    "index": 22,
+                    "role": "button",
+                    "name": "在提示框中添加素材",
+                    "text": "",
+                    "description": "添加素材",
+                    "states": ["enabled", "expandable", "focusable", "has popup", "sensitive", "showing", "visible"],
+                    "bbox": [271, 810, 32, 32],
+                },
+                {
+                    "index": 23,
+                    "role": "button",
+                    "name": "设置触发器",
+                    "text": trigger_summary,
+                    "description": "",
+                    "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+                    "bbox": [676, 810, 149, 32],
+                },
+                {
+                    "index": 25,
+                    "role": "button",
+                    "name": "开始生成",
+                    "text": "",
+                    "description": "",
+                    "states": (
+                        ["enabled", "focusable", "sensitive", "showing", "visible"]
+                        if state["prompt"].strip()
+                        else ["showing", "visible"]
+                    ),
+                    "bbox": [881, 810, 32, 32],
+                },
+            ])
+            if state["recaptcha_unreachable"]:
+                texts.append(
+                    "Could not connect to the reCAPTCHA service. "
+                    "Please check your internet connection and reload to get a reCAPTCHA challenge."
+                )
+            texts.extend(state["extra_texts"])
+
+            if state["settings_open"]:
+                controls.extend([
+                    {
+                        "index": 26,
+                        "role": "radio button",
+                        "name": "图片",
+                        "text": "图片",
+                        "description": "",
+                        "states": ["checkable", "enabled", "sensitive", "showing", *([] if state["video_mode"] else ["checked"])],
+                        "bbox": [537, 461, 140, 34],
+                    },
+                    {
+                        "index": 27,
+                        "role": "radio button",
+                        "name": "视频",
+                        "text": "视频",
+                        "description": "",
+                        "states": ["checkable", "enabled", "sensitive", "showing", *(["checked"] if state["video_mode"] else [])],
+                        "bbox": [677, 461, 140, 34],
+                    },
+                    {
+                        "index": 30,
+                        "role": "radio button",
+                        "name": "16:9",
+                        "text": "16:9",
+                        "description": "",
+                        "states": ["checkable", "enabled", "sensitive", "showing", *(["checked"] if state["aspect"] == "16:9" else [])],
+                        "bbox": [537, 541, 140, 34],
+                    },
+                    {
+                        "index": 31,
+                        "role": "radio button",
+                        "name": "9:16",
+                        "text": "9:16",
+                        "description": "",
+                        "states": ["checkable", "enabled", "sensitive", "showing", *(["checked"] if state["aspect"] == "9:16" else [])],
+                        "bbox": [677, 541, 140, 34],
+                    },
+                    {
+                        "index": 32,
+                        "role": "button",
+                        "name": "选择模型系列",
+                        "text": "",
+                        "description": "",
+                        "states": ["enabled", "expandable", "focusable", "has popup", "sensitive", "showing", "visible"],
+                        "bbox": [537, 588, 280, 34],
+                    },
+                ])
+                sig_var = state["popover_signature_variant"]
+                if sig_var != "missing_resolution_radios":
+                    controls.extend([
+                        {
+                            "index": 33,
+                            "role": "radio button",
+                            "name": "360p 360p 分辨率的清晰度较低，生成速度较快",
+                            "text": "360p 360p 分辨率的清晰度较低，生成速度较快",
+                            "description": "",
+                            "states": ["checkable", "enabled", "sensitive", "showing", *(["checked"] if state["resolution"] == "360p" else [])],
+                            "bbox": [537, 626, 140, 34],
+                        },
+                        {
+                            "index": 34,
+                            "role": "radio button",
+                            "name": "720p",
+                            "text": "720p",
+                            "description": "",
+                            "states": ["checkable", "enabled", "sensitive", "showing", *(["checked"] if state["resolution"] == "720p" else [])],
+                            "bbox": [677, 626, 140, 34],
+                        },
+                    ])
+                if sig_var == "duration_radios_4_6_8_10":
+                    for d_off, d_sec in enumerate((4, 6, 8, 10)):
+                        controls.append({
+                            "index": 50 + d_off,
+                            "role": "radio button",
+                            "name": f"{d_sec} 秒",
+                            "text": f"{d_sec} 秒",
+                            "description": "",
+                            "states": ["checkable", "enabled", "sensitive", "showing", *(["checked"] if d_sec == 8 else [])],
+                            "bbox": [537 + d_off * 70, 672, 70, 34],
+                        })
+                for offset, n in enumerate((1, 2, 3, 4)):
+                    controls.append({
+                        "index": 35 + offset,
+                        "role": "radio button",
+                        "name": f"x{n}",
+                        "text": f"x{n}",
+                        "description": "",
+                        "states": ["checkable", "enabled", "sensitive", "showing", *(["checked"] if state["x_count"] == n else [])],
+                        "bbox": [537 + offset * 70, 720, 70, 34],
+                    })
+                controls.append({
+                    "index": 39,
+                    "role": "link",
+                    "name": f"{price} 个点数",
+                    "text": f"{price} 个点数",
+                    "description": "",
+                    "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+                    "bbox": [682, 766, 54, 15],
+                })
+                texts.extend(["模式", "图片", "视频", "宽高比", "16:9", "9:16", "选择模型系列"])
+                if sig_var != "missing_resolution_radios":
+                    texts.extend(["视频分辨率", "720p"])
+                if sig_var == "duration_radios_4_6_8_10":
+                    texts.extend(["视频时长", "4 秒", "6 秒", "8 秒", "10 秒"])
+                elif sig_var == "missing_8s_fixed_text":
+                    texts.extend(["时长", "6 秒", "时长 6 秒 生成将消耗"])
+                else:
+                    texts.extend([
+                        "时长", f"{state['fixed_duration']} 秒",
+                        f"时长 {state['fixed_duration']} 秒 生成将消耗",
+                    ])
+                texts.extend(["输出数量", "x1", "x2", "x3", "x4", "生成将消耗", f"{price} 个点数"])
+
+            if state["model_menu_open"]:
+                variant = state["model_menu_variant"]
+                if variant in ("normal", "stuck_open"):
+                    raw_items = [
+                        "Omni 1.2 Flash",
+                        "Omni 1.1 Flash 将于 12月5日停用",
+                        "Veo 3.1 - Lite",
+                        "Veo 3.1 - Fast 将于 12月5日停用",
+                        "Veo 3.1 - Quality 将于 12月5日停用",
+                        "Veo 3.1 - Lite [Lower Priority]",
+                    ]
+                elif variant == "missing_omni12":
+                    raw_items = [
+                        "Omni 1.1 Flash 将于 12月5日停用",
+                        "Veo 3.1 - Fast 将于 12月5日停用",
+                    ]
+                elif variant == "only_lite":
+                    raw_items = [
+                        "Veo 3.1 - Lite",
+                        "Omni 1.2 Flash Lite",
+                        "Veo 3.1 - Lite [Lower Priority]",
+                    ]
+                elif variant == "deprecated_omni12":
+                    raw_items = [
+                        "Omni 1.2 Flash 将于 12月5日停用",
+                        "Veo 3.1 - Lite",
+                    ]
+                else:
+                    raw_items = []
+                for i, m_label in enumerate(raw_items):
+                    controls.append({
+                        "index": 40 + i,
+                        "role": "menu item",
+                        "name": m_label,
+                        "text": m_label,
+                        "description": "",
+                        "states": ["enabled", "expandable", "focusable", "sensitive", "showing", "visible"],
+                        "bbox": [537, 420 + i * 32, 280, 30],
+                    })
+                    texts.append(m_label)
+
+            if state["account_open"]:
+                controls.append({
+                    "index": 60,
+                    "role": "button",
+                    "name": "关闭账号面板",
+                    "text": "",
+                    "description": "",
+                    "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+                    "bbox": [1260, 120, 32, 32],
+                })
+                texts.extend(["ULTRA", state["balance_text"], "重置时间：12月30日04:11", "关闭账号面板"])
+
+            return {
+                "ok": True,
+                "window_title": "Flow - Chromium",
+                "doc_title": "Flow",
+                "has_document": True,
+                "doc_busy": False,
+                "address_url": "flow.google.com/project/54f21f13-8208-41b4-8697-aa84eb07dde6?pli=1",
+                "file_dialogs": [],
+                "texts": texts,
+                "controls": controls,
+                "cards": list(state["cards"]),
+            }
+
+        def fake_run_atspi(*args: str, not_submitted: bool) -> dict[str, Any]:
+            _ = not_submitted
+            if args[0] == "snapshot":
+                return build_zh_snapshot()
+            if args[0] == "act":
+                idx = int(args[1])
+                mode = args[2]
+                snap = build_zh_snapshot()
+                ctrl = next((c for c in snap["controls"] if int(c["index"]) == idx), None)
+                if ctrl is None:
+                    return {"ok": False, "reason": "INDEX_OUT_OF_RANGE"}
+                cname = str(ctrl["name"])
+                if mode == "focus":
+                    state["focused_entries"].append(cname)
+                    return {"ok": True, "focused": True, "bbox": ctrl["bbox"]}
+                if mode == "click":
+                    state["clicked_names"].append(cname)
+                    if idx == 9:
+                        state["top_settings_clicks"] += 1
+                    elif idx == 11:
+                        state["account_open_clicks"] += 1
+                        state["account_open"] = True
+                    elif idx == 60:
+                        state["account_close_clicks"] += 1
+                        state["account_open"] = False
+                    elif idx == 23:
+                        state["trigger_clicks"] += 1
+                        state["settings_open"] = not state["settings_open"]
+                        if not state["settings_open"]:
+                            state["model_menu_open"] = False
+                    elif idx == 25:
+                        state["generate_clicks"] += 1
+                    elif idx == 27:
+                        state["video_mode"] = True
+                    elif idx == 30:
+                        state["aspect"] = "16:9"
+                    elif idx == 31:
+                        state["aspect"] = "9:16"
+                    elif idx == 32:
+                        state["model_menu_open"] = True
+                    elif idx == 34:
+                        state["resolution"] = "720p"
+                    elif idx in (35, 36, 37, 38):
+                        state["x_count"] = idx - 34
+                    elif 40 <= idx < 50:
+                        state["selected_model"] = cname
+                        if state["model_menu_variant"] != "stuck_open":
+                            state["model_menu_open"] = False
+                    return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
+            raise AssertionError(f"Unexpected _run_atspi args: {args!r}")
+
+        def fake_paste(text: str) -> None:
+            state["pasted_texts"].append(text)
+            state["prompt"] = text
+
+        def fake_escape() -> None:
+            state["escape_count"] += 1
+            if state["model_menu_open"]:
+                state["model_menu_open"] = False
+            elif state["settings_open"]:
+                state["settings_open"] = False
+            elif state["account_open"]:
+                state["account_open"] = False
+
+        base_params = {
+            "durationSeconds": 8,
+            "aspectRatio": "16:9",
+            "resolution": "720p",
+            "audioMode": "none",
+            "outputCount": 1,
+        }
+
+        with (
+            mock.patch.object(drv, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(drv, "_run_atspi", side_effect=fake_run_atspi),
+            mock.patch.object(drv, "_click_bbox", return_value=None),
+            mock.patch.object(drv, "_paste_text", side_effect=fake_paste),
+            mock.patch.object(drv, "_press_escape", side_effect=fake_escape),
+        ):
+            # 1) reCAPTCHA 断连下 quote：点「设置触发器」（非顶栏「设置」）、两步选 Omni 1.2 Flash、x2(48)->x1(24) 不误点触发器、Esc 关弹层、经「账号详情」读 25,050->25050 并「关闭账号面板」
+            q_res = drv.quote(
+                contract.UiQuoteRequest(
+                    channel="flow_video",
+                    model_id="omni-flash-1.2",
+                    prompt="清晨薄雾湖面慢推镜头",
+                    parameters=base_params,
+                    output_count=1,
+                )
+            )
+            self.assertEqual(q_res.credits, 24)
+            self.assertEqual(q_res.observed_balance, 25050)
+            self.assertEqual(q_res.output_count, 1)
+            self.assertEqual(q_res.unit, "flow_video_credits")
+            self.assertEqual(state["top_settings_clicks"], 0)
+            self.assertEqual(state["trigger_clicks"], 1)
+            self.assertEqual(state["selected_model"], "Omni 1.2 Flash")
+            self.assertFalse(state["settings_open"])
+            self.assertFalse(state["model_menu_open"])
+            self.assertFalse(state["account_open"])
+            self.assertEqual(state["escape_count"], 1)
+            self.assertEqual(state["account_open_clicks"], 1)
+            self.assertEqual(state["account_close_clicks"], 1)
+
+            # 2) reCAPTCHA 断连下 submit（仅存在常驻断连横幅、尚无新卡片/新报错）：
+            #    不前置拦截，写入「您希望创作什么？」并正常点击 1 次「开始生成」，meta 记录 recaptcha_service_unreachable=True，
+            #    stderr 打固定诊断且不含网页原文；因无新增报错，保持 submitted（绝不把常驻横幅误判为 failed）。
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                sub_rec = drv.submit(
+                    contract.UiSubmitRequest(
+                        attempt_id="att-zh-recaptcha-submit",
+                        channel="flow_video",
+                        model_id="omni-flash-1.2",
+                        prompt="清晨薄雾湖面慢推镜头",
+                        parameters=base_params,
+                        output_count=1,
+                        quote_id="q-zh-1",
+                        max_credits=24,
+                        unit="flow_video_credits",
+                        image_paths=(),
+                        output_dir=ui_media_root / "att-zh-recaptcha-submit",
+                    )
+                )
+            self.assertEqual(sub_rec.state, "submitted")
+            self.assertIs(sub_rec.not_submitted, False)
+            self.assertEqual(sub_rec.credits_quoted, 24)
+            self.assertIsNone(sub_rec.credits_spent)
+            self.assertEqual(state["generate_clicks"], 1)
+            self.assertEqual(state["focused_entries"], ["您希望创作什么？"])
+            self.assertEqual(state["pasted_texts"], ["清晨薄雾湖面慢推镜头"])
+            self.assertIn("flow_submit_recaptcha_unreachable=1", stderr_buf.getvalue())
+            self.assertNotIn("Could not connect to the reCAPTCHA service", stderr_buf.getvalue())
+            saved_meta = drv._load_attempt_meta("att-zh-recaptcha-submit")
+            self.assertIsNotNone(saved_meta)
+            assert saved_meta is not None
+            self.assertIs(saved_meta["recaptcha_service_unreachable"], True)
+            self.assertIn("pre_click_texts", saved_meta)
+            self.assertEqual(saved_meta["project_id"], "54f21f13-8208-41b4-8697-aa84eb07dde6")
+
+            # 2b) 首次提交结束后才看到的页面告警无法归属到旧单。
+            acct_clicks_before_query = state["account_open_clicks"]
+            state["extra_texts"] = ["reCAPTCHA 验证失败，无法生成视频"]
+            q_toast_fail = drv.query(
+                contract.UiQueryRequest(
+                    attempt_id="att-zh-recaptcha-submit",
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    model_id="omni-flash-1.2",
+                    parameters=base_params,
+                    task_id=None,
+                    output_dir=ui_media_root / "att-zh-recaptcha-submit",
+                    meta={},
+                )
+            )
+            self.assertEqual(q_toast_fail.state, "unknown")
+            self.assertIsNone(q_toast_fail.code)
+            self.assertIsNone(q_toast_fail.task_id)
+            self.assertIsNone(q_toast_fail.credits_spent)
+            self.assertIs(q_toast_fail.not_submitted, False)
+            self.assertEqual(state["account_open_clicks"], acct_clicks_before_query)
+            state["extra_texts"] = []
+
+            # 2c) 卡片内出现验证失败 / 生成失败文案 -> inspect_card_status 与 query 均准确归类 failed
+            self.assertEqual(
+                ui.inspect_card_status({"texts": ["reCAPTCHA evaluation failed"], "control_indices": []}, [])["code"],
+                "PROVIDER_REJECTED",
+            )
+            self.assertEqual(
+                ui.inspect_card_status({"texts": ["Verification failed"], "control_indices": []}, [])["code"],
+                "PROVIDER_REJECTED",
+            )
+            self.assertEqual(
+                ui.inspect_card_status({"texts": ["无法验证，请重试"], "control_indices": []}, [])["code"],
+                "PROVIDER_REJECTED",
+            )
+            self.assertEqual(
+                ui.inspect_card_status({"texts": ["视频生成出错，无法生成"], "control_indices": []}, [])["code"],
+                "GENERATION_FAILED",
+            )
+            state["cards"] = [{"card_id": "vid-zh-fail-card", "name": "vid-zh-fail-card", "texts": ["验证失败，无法生成"], "control_indices": []}]
+            drv._save_attempt_meta("att-zh-card-fail", {
+                "submitted": True, "task_id": "vid-zh-fail-card", "project_id": saved_meta["project_id"],
+            })
+            q_card_fail = drv.query(
+                contract.UiQueryRequest(
+                    attempt_id="att-zh-card-fail",
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    model_id="omni-flash-1.2",
+                    parameters=base_params,
+                    task_id="vid-zh-fail-card",
+                    output_dir=ui_media_root / "att-zh-card-fail",
+                    meta={"creditsQuoted": 24},
+                )
+            )
+            self.assertEqual(q_card_fail.state, "failed")
+            self.assertEqual(q_card_fail.code, "PROVIDER_REJECTED")
+            self.assertIsNone(q_card_fail.credits_spent)
+            state["cards"] = []
+
+            # 3) 页面固定 8 秒而请求 5 秒 -> CAPABILITY_UNAVAILABLE（notSubmitted=True），并收起弹层
+            state["prompt"] = ""
+            with self.assertRaises(contract.UiDriverError) as dur_err:
+                drv.quote(
+                    contract.UiQuoteRequest(
+                        channel="flow_video",
+                        model_id="omni-flash-1.2",
+                        prompt="测试 5 秒拒绝",
+                        parameters={**base_params, "durationSeconds": 5},
+                        output_count=1,
+                    )
+                )
+            self.assertEqual((dur_err.exception.code, dur_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            self.assertFalse(state["settings_open"])
+
+            # 4) 二级模型菜单异常分支：缺 Omni 1.2 Flash / 仅 Lite / 带「将于 12月5日停用」/ 菜单不关 -> 全部 CAPABILITY_UNAVAILABLE (notSubmitted=True)
+            for variant in ("missing_omni12", "only_lite", "deprecated_omni12", "stuck_open"):
+                state["model_menu_variant"] = variant
+                state["settings_open"] = False
+                state["model_menu_open"] = False
+                with self.assertRaises(contract.UiDriverError, msg=f"variant={variant}") as mv_err:
+                    drv.quote(
+                        contract.UiQuoteRequest(
+                            channel="flow_video",
+                            model_id="omni-flash-1.2",
+                            prompt="模型校验失败分支",
+                            parameters=base_params,
+                            output_count=1,
+                        )
+                    )
+                self.assertEqual(
+                    (mv_err.exception.code, mv_err.exception.not_submitted),
+                    ("CAPABILITY_UNAVAILABLE", True),
+                    f"variant={variant}",
+                )
+                self.assertFalse(state["settings_open"], f"popover leaked open for {variant}")
+                self.assertFalse(state["model_menu_open"], f"menu leaked open for {variant}")
+            state["model_menu_variant"] = "normal"
+
+            # 4b) 选完 Omni 1.2 Flash 关菜单后的弹层正向特征核验：缺 360p/720p、出现 4/6/8/10 秒 radio、或非固定 8 秒文本 -> Esc + CAPABILITY_UNAVAILABLE (notSubmitted=True)
+            for sig_var in ("missing_resolution_radios", "duration_radios_4_6_8_10", "missing_8s_fixed_text"):
+                state["popover_signature_variant"] = sig_var
+                state["settings_open"] = False
+                state["model_menu_open"] = False
+                esc_before = state["escape_count"]
+                with self.assertRaises(contract.UiDriverError, msg=f"sig_var={sig_var}") as sig_err:
+                    drv.quote(
+                        contract.UiQuoteRequest(
+                            channel="flow_video",
+                            model_id="omni-flash-1.2",
+                            prompt="正向特征核验拦截分支",
+                            parameters=base_params,
+                            output_count=1,
+                        )
+                    )
+                self.assertEqual(
+                    (sig_err.exception.code, sig_err.exception.not_submitted),
+                    ("CAPABILITY_UNAVAILABLE", True),
+                    f"sig_var={sig_var}",
+                )
+                self.assertFalse(state["settings_open"], f"popover leaked open for {sig_var}")
+                self.assertGreater(state["escape_count"], esc_before, f"Esc not sent for {sig_var}")
+            state["popover_signature_variant"] = "omni12"
+
+            # 5) 若页面仅有「可编辑文本」和「搜索」且缺失真实提示词框，_find_prompt_entry 绝不回退到 candidates[0]
+            state["has_prompt_entry"] = False
+            no_prompt_snap = build_zh_snapshot()
+            with self.assertRaises(contract.UiDriverError) as no_entry_err:
+                drv._find_prompt_entry(no_prompt_snap)
+            self.assertEqual((no_entry_err.exception.code, no_entry_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            # 且“含 recaptcha 文本且无提示词框”仍触发 AUTH_REQUIRED
+            with self.assertRaises(contract.UiDriverError) as recaptcha_no_entry_err:
+                ui.check_auth_and_region_gates(no_prompt_snap, not_submitted=True)
+            self.assertEqual(
+                (recaptcha_no_entry_err.exception.code, recaptcha_no_entry_err.exception.not_submitted),
+                ("AUTH_REQUIRED", True),
+            )
+            state["has_prompt_entry"] = True
+
+            # 6) 真实登录墙与交互式人机验证墙仍返回 AUTH_REQUIRED
+            for auth_snap in (
+                {
+                    "address_url": "https://accounts.google.com/v3/signin",
+                    "texts": ["Sign in"],
+                    "controls": [],
+                },
+                {
+                    "address_url": "https://flow.google.com/",
+                    "texts": ["Confirm you're not a robot"],
+                    "controls": [
+                        {"index": 0, "role": "entry", "name": "您希望创作什么？", "states": ["enabled", "sensitive", "multi line"]},
+                    ],
+                },
+                {
+                    "address_url": "https://flow.google.com/",
+                    "texts": ["请完成人机验证", "进行人机身份验证"],
+                    "controls": [
+                        {"index": 0, "role": "entry", "name": "您希望创作什么？", "states": ["enabled", "sensitive", "multi line"]},
+                    ],
+                },
+            ):
+                with self.assertRaises(contract.UiDriverError) as gate_err:
+                    ui.check_auth_and_region_gates(auth_snap, not_submitted=True)
+                self.assertEqual((gate_err.exception.code, gate_err.exception.not_submitted), ("AUTH_REQUIRED", True))
+
+            # 7) reCAPTCHA 正常时 submit 完整跑通并点击 1 次「开始生成」
+            state["recaptcha_unreachable"] = False
+            state["prompt"] = ""
+            state["generate_clicks"] = 0
+            sub_res = drv.submit(
+                contract.UiSubmitRequest(
+                    attempt_id="att-zh-ok-submit",
+                    channel="flow_video",
+                    model_id="omni-flash-1.2",
+                    prompt="晨光陶瓷杯热气",
+                    parameters=base_params,
+                    output_count=1,
+                    quote_id="q-zh-ok",
+                    max_credits=24,
+                    unit="flow_video_credits",
+                    image_paths=(),
+                    output_dir=ui_media_root / "att-zh-ok-submit",
+                )
+            )
+            self.assertEqual(state["generate_clicks"], 1)
+            self.assertEqual(sub_res.state, "submitted")
+            self.assertEqual(sub_res.credits_quoted, 24)
+            self.assertEqual(sub_res.observed_balance_before, 25050)
+            self.assertIs(sub_res.not_submitted, False)
+            ok_meta = drv._load_attempt_meta("att-zh-ok-submit")
+            self.assertIsNotNone(ok_meta)
+            assert ok_meta is not None
+            self.assertIs(ok_meta["recaptcha_service_unreachable"], False)
+
+    def test_10_url_matches_channel_path_segment_boundary(self) -> None:
+        from scripts import flow_browser_ui as ui
+
+        self.assertFalse(ui._url_matches_channel("http://flow-synth-svc:8081/video-zh-recaptcha", "http://flow-synth-svc:8081/video"))
+        self.assertFalse(ui._url_matches_channel("http://flow-synth-svc:8081/music-bundle-only", "http://flow-synth-svc:8081/music"))
+        self.assertTrue(ui._url_matches_channel("http://flow-synth-svc:8081/video", "http://flow-synth-svc:8081/video"))
+        self.assertTrue(ui._url_matches_channel("http://flow-synth-svc:8081/video/x", "http://flow-synth-svc:8081/video"))
+        self.assertTrue(ui._url_matches_channel("http://flow-synth-svc:8081/video/x", "http://flow-synth-svc:8081/video/"))
+        self.assertTrue(
+            ui._url_matches_channel(
+                "flow.google.com/project/54f21f13-8208-41b4-8697-aa84eb07dde6?pli=1",
+                "https://flow.google.com/",
+            )
+        )
+        self.assertTrue(ui._url_matches_channel("https://www.flowmusic.app/create", "https://www.flowmusic.app/"))
+        self.assertFalse(ui._url_matches_channel("https://accounts.google.com/v3/signin", "https://flow.google.com/"))
+
+
+class FlowBrowserUiRegressionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        from scripts import flow_browser_ui as ui
+
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state", media_root=self.root / "media", home_override=str(self.root),
+        )
+
+    def test_unverified_image_requests_stop_before_browser_interaction(self) -> None:
+        from scripts.flow_browser_contract import UiDriverError, UiSubmitRequest
+
+        first = self.root / "00_first_frame.png"
+        last = self.root / "01_last_frame.png"
+        first.touch()
+        last.touch()
+        for paths, params in (
+            ((("first_frame", first),), {}),
+            ((("first_frame", first), ("last_frame", last)), {}),
+            ((("reference", first), ("reference", last)), {}),
+            ((), {"hasFirstFrame": True}), ((), {"hasLastFrame": True}), ((), {"referenceImageCount": 2}),
+        ):
+            req = UiSubmitRequest(
+                attempt_id="images", channel="flow_video", model_id="omni-flash-1.2", prompt="Pan",
+                parameters=params, output_count=1, quote_id="q-images", max_credits=24,
+                unit="flow_video_credits", image_paths=paths, output_dir=self.root,
+            )
+            with (self.subTest(paths=paths, params=params), mock.patch.object(self.driver, "_navigate_to_channel") as nav,
+                  mock.patch.object(self.driver, "_run_atspi") as action):
+                with self.assertRaises(UiDriverError) as error:
+                    self.driver.submit(req)
+                self.assertEqual((error.exception.code, error.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                nav.assert_not_called()
+                action.assert_not_called()
+                self.assertIsNone(self.driver._load_attempt_meta("images"))
+
+    def test_ordinary_receipt_download_gates_on_submit_query_and_staged_replay(self) -> None:
+        from scripts.flow_browser_contract import UiQueryRequest, UiSubmitRequest
+
+        for channel, fmt, model in (("flow_music", "wav", "flow-lyria"), ("flow_video", "mp4", "omni-flash-1.2")):
+            label = f"Download original {fmt.upper()}"
+            for index, (name, text, desc, ready, *notices) in enumerate((
+                ("Download 4K 50 credits", "", "", False), ("Download", "", "", False),
+                (f"Download {fmt.upper()}", "", "", False), (label, "Upgrade", "", False),
+                (label, "", "50 credits", False), (label, "", "", False, "Downloading this original costs 50 credits"),
+                (label, "", "", False, "Upgrade to download the original"),
+                (label, "", "", False, "Downloading this original", "costs 50 credits"),
+                (label, "", "", False, "Downloading this original costs 0 credits",
+                 "A fee of 50 credits applies when you download the original."),
+                (label, "", "", True),
+                (label, "", "", True, "Generation cost: 8 credits"),
+                (label, "", "", True, "Downloading this original costs 0 credits"),
+            )):
+                attempt = f"{channel}-{index}"
+                params = {"format": fmt} if channel == "flow_music" else {}
+                req = UiSubmitRequest(attempt, channel, model, "Quiet lake", params, 1, "quote", 8,
+                                      f"{channel}_credits", (), self.root)
+                query = UiQueryRequest(attempt, channel, req.unit, model, params, None, self.root, {})
+                state = ["enabled", "sensitive"]
+                generate = {"index": 0, "role": "button", "name": "Generate 8 credits", "states": state}
+                before = {"texts": [], "controls": [generate], "cards": [], "address_url": self.driver._urls[channel]}
+                download = {**generate, "index": 1, "name": name, "text": text, "description": desc}
+                page = {**before, "controls": [generate, download],
+                        "cards": [{"card_id": "vid-order", "control_indices": [1], "texts": ["Ready", *notices]}]}
+                media = self.root / f"{attempt}.{fmt}"
+                media.touch()
+                with (self.subTest(channel=channel, name=name, text=text, desc=desc, notices=notices),
+                      mock.patch.object(self.driver, "_navigate_to_channel", side_effect=[before, page]),
+                      mock.patch.object(self.driver, "_ensure_settings_and_apply_parameters", return_value=(before, model, False)),
+                      mock.patch.object(self.driver, "_enter_prompt", return_value=before),
+                      mock.patch("scripts.flow_browser_ui.extract_verifiable_quote", return_value={
+                          "credits": 8, "observed_balance": None, "observed_output_count": 1}),
+                      mock.patch.object(self.driver, "_snapshot", return_value=page),
+                      mock.patch.object(self.driver, "_click_control") as click,
+                      mock.patch.object(self.driver, "_download_bound_card_to_output_dir", return_value=(
+                          media, "audio/wav" if channel == "flow_music" else "video/mp4")) as fetch):
+                    for task in (self.driver.submit(req), self.driver.query(query)):
+                        self.assertEqual(task.state, "succeeded" if ready else "unknown")
+                        self.assertEqual(task.credits_quoted, 8)
+                        self.assertIsNone(task.credits_spent)
+                        self.assertIsNone(task.observed_balance_after)
+                    click.assert_called_once_with(generate, not_submitted=False, submitting=True)
+                    self.assertEqual(fetch.call_count, int(ready))
+                    if ready:
+                        self.assertEqual(fetch.call_args.kwargs["download_controls"][0]["receipt_id"], "vid-order")
+
+    def test_receipt_changed_at_dispatch_returns_unknown_without_retry(self) -> None:
+        from scripts import flow_browser_api as api
+        from scripts.ultra_media_common import TaskLedger
+
+        ledger = TaskLedger(self.root / "tasks.db")
+        service = api.FlowBrowserApiService(ledger=ledger, driver=self.driver, media_root=self.root / "media")
+        ledger.create_or_get(task_id="receipt-changed", kind="flow_music", idempotency_key="receipt-changed",
+                             request={"modelId": "flow-lyria", "parameters": {"format": "wav"}},
+                             external_meta={"unit": "flow_music_credits", "creditsQuoted": 8})
+        ledger.update("receipt-changed", status="submitted", external_id="track-1")
+        snap = {"address_url": self.driver._urls["flow_music"], "texts": [],
+                "cards": [{"card_id": "track-1", "control_indices": [0], "texts": ["Ready"]}],
+                "controls": [{"index": 0, "role": "button", "name": "Download original WAV",
+                              "states": ["enabled", "sensitive"]}]}
+        with (mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap),
+              mock.patch.object(self.driver, "_run_atspi", return_value={"do_action": False}) as action,
+              mock.patch.object(self.driver, "_click_bbox") as mouse):
+            status, result = service.handle_get_task("receipt-changed")
+            self.assertEqual((status, result["state"], result["code"]), (200, "unknown", "MEDIA_UNAVAILABLE"))
+            self.assertEqual(result["creditsQuoted"], 8)
+            self.assertNotIn("creditsSpent", result)
+            action.assert_called_once_with("download_receipt", "track-1", snap["address_url"], "0",
+                                           "button", "Download original WAV", "wav", not_submitted=False)
+            mouse.assert_not_called()
+
+    def test_staged_recovery_separates_quote_balance_and_recorded_charge(self) -> None:
+        from scripts import flow_browser_api as api
+        from scripts.ultra_media_common import TaskLedger
+
+        ledger = TaskLedger(self.root / "tasks.db")
+        service = api.FlowBrowserApiService(ledger=ledger, driver=self.driver, media_root=self.root / "media")
+        for case, after, charge in (
+            ("legacy-quote-only", None, None), ("observed-delta", 25019, None), ("unattributed-legacy-charge", 25026, 24),
+        ):
+            with self.subTest(case=case), mock.patch.object(self.driver, "_navigate_to_channel") as navigate:
+                staged = self.root / "media" / case / "raw" / "original.mp4"
+                staged.parent.mkdir(parents=True)
+                copy_sample_mp4_or_minimal(staged)
+                record = {"task_id": "vid-order", "credits_quoted": 24, "observed_balance_before": 25050,
+                          "staged_media_path": str(staged), "content_type": "video/mp4"}
+                if after is not None:
+                    record["observed_balance_after"] = after
+                self.driver._save_attempt_meta(case, record)
+                meta = {"unit": "flow_video_credits", "creditsQuoted": 24}
+                if charge is not None:
+                    meta["creditsSpent"] = charge
+                ledger.create_or_get(task_id=case, kind="flow_video", idempotency_key=case,
+                                     request={"modelId": "omni-flash-1.2", "parameters": {}}, external_meta=meta)
+                for _ in range(2):
+                    status, result = service.handle_get_task(case)
+                    self.assertEqual((status, result["state"], result["creditsQuoted"]), (200, "succeeded", 24))
+                    self.assertNotIn("creditsSpent", result)
+                    if after is not None:
+                        self.assertEqual(result["observedBalanceDelta"], after - 25050)
+                    else:
+                        self.assertNotIn("observedBalanceDelta", result)
+                if charge is not None:
+                    self.assertEqual(ledger.get(case)["external_meta"]["creditsSpent"], charge)
+                navigate.assert_not_called()
+
+    def test_music_quote_requires_price_on_generation_control(self) -> None:
+        from scripts import flow_browser_ui as ui
+
+        generate = {"index": 1, "role": "button", "name": "Generate", "states": ["enabled", "sensitive"]}
+        download = {**generate, "index": 2, "name": "Download cost: 0 credits"}
+        base = {"texts": ["Model: Lyria 3 Pro"], "controls": [generate]}
+        for case, change in (
+            ("bare balance", {"texts": [*base["texts"], "30620 credits"]}),
+            ("download button", {"controls": [download, generate]}),
+            ("download text", {"texts": [*base["texts"], download["name"]]}),
+            ("membership", {"controls": [generate, {**download, "name": "Membership cost: 299 credits"}]}),
+            ("member total", {"controls": [{**generate, "text": "Total cost: 299 credits", "description": "Annual membership"}]}),
+            ("other operation", {"texts": [*base["texts"], "Total operation cost: 17 credits"]}),
+            ("separate chip", {"texts": [*base["texts"], "This generation will cost", "30620 credits"],
+                               "controls": [generate, {**download, "role": "link", "name": "30620 credits"}]}),
+            ("download description", {"controls": [{**generate, "description": download["name"]}]}),
+            ("download price", {"controls": [{**generate, "name": "Create", "text": "Total cost: 4 credits",
+                                              "description": "Download price"}]}),
+            ("bare description", {"controls": [{**generate, "description": "30620 credits"}]}),
+            ("bundle", {"controls": [{**generate, "name": "Generate 6000 credits per month"}]}),
+            ("conflicting prices", {"controls": [{**generate, "name": "Create 12 credits", "description": "Total cost: 5 credits"}]}),
+            ("old card action", {"controls": [{**download, "name": "Generate 8 credits"}, generate],
+                                 "cards": [{"card_id": "old", "control_indices": [2]}]}),
+        ):
+            with self.subTest(case=case):
+                with self.assertRaises(ui.UiDriverError) as error:
+                    ui.extract_verifiable_quote({**base, **change}, channel="flow_music", model_id="flow-lyria")
+                self.assertEqual((error.exception.code, error.exception.not_submitted), ("QUOTE_UNAVAILABLE", True))
+
+        for label, description, expected in (
+            ("Create 8 credits", "", 8),
+            ("Generate (Total cost: 12 credits)", "", 12),
+            ("Generate music", "Total operation cost: 0 credits", 0),
+            ("Create", "This generation will cost 6 credits", 6),
+            ("Generate 2 tracks", "Total cost: 14 credits", 14),
+        ):
+            with self.subTest(label=label):
+                snap = {**base, "controls": [download, {**generate, "name": label, "description": description}]}
+                quote = ui.extract_verifiable_quote(snap, channel="flow_music", model_id="flow-lyria")
+                self.assertEqual(quote["credits"], expected)
+        priced = {**generate, "name": "Create 8 credits"}
+        for texts in (["30620 credits"], ["Membership includes Lyria 3 Pro"], ["Membership model: Lyria 3 Pro"]):
+            with self.subTest(texts=texts):
+                with self.assertRaises(ui.UiDriverError) as error:
+                    ui.extract_verifiable_quote({"controls": [priced], "texts": texts}, channel="flow_music", model_id="flow-lyria")
+                self.assertEqual((error.exception.code, error.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+
+    def test_music_submit_rechecks_the_enabled_button(self) -> None:
+        from scripts.flow_browser_contract import UiDriverError, UiSubmitRequest
+
+        button = {"index": 0, "role": "button", "name": "Create 8 credits", "states": []}
+        priced = {"texts": ["Model: Lyria 3 Pro", "Balance: 50 credits"], "controls": [button], "cards": []}
+        req = UiSubmitRequest(
+            attempt_id="changed-button", channel="flow_music", model_id="flow-lyria", prompt="Quiet guitar",
+            parameters={"format": "wav"}, output_count=1, quote_id="q-music", max_credits=8,
+            unit="flow_music_credits", image_paths=(), output_dir=self.root / "raw",
+        )
+        for fields, code in (
+            ({"name": "Create"}, "QUOTE_UNAVAILABLE"),
+            ({"name": "Create 12 credits"}, "PRICE_EXCEEDED"),
+            ({"name": "Create 7 credits"}, "QUOTE_MISMATCH"),
+            ({"name": "Create", "text": "Total cost: 4 credits", "description": "Download price"}, "QUOTE_UNAVAILABLE"),
+        ):
+            enabled = {**button, **fields, "states": ["enabled", "sensitive"]}
+            with (
+                self.subTest(fields=fields),
+                mock.patch.object(self.driver, "_navigate_to_channel", return_value=priced),
+                mock.patch.object(self.driver, "_enter_prompt", return_value=priced),
+                mock.patch.object(self.driver, "_snapshot", return_value={**priced, "controls": [enabled]}),
+                mock.patch.object(self.driver, "_click_control") as click,
+            ):
+                with self.assertRaises(UiDriverError) as error:
+                    self.driver.submit(req)
+                self.assertEqual((error.exception.code, error.exception.not_submitted), (code, True))
+                click.assert_not_called()
+                self.assertIsNone(self.driver._load_attempt_meta(req.attempt_id))
+
+    def test_generate_dispatch_and_replay(self) -> None:
+        from scripts import flow_browser_api as api
+        from scripts.ultra_media_common import TaskLedger
+
+        button = {"index": 0, "role": "button", "name": "Create 8 credits", "states": ["enabled", "sensitive"],
+                  "bbox": [10, 10, 80, 30]}
+        before = {"texts": ["Model: Lyria 3 Pro", "Balance: 50 credits"], "controls": [button], "cards": []}
+        pending_card = {"card_id": "new-track", "texts": ["Generating"], "control_indices": []}
+        after = {**before, "cards": [pending_card]}
+        service = api.FlowBrowserApiService(
+            ledger=TaskLedger(self.root / "tasks.db"), driver=self.driver, media_root=self.root / "media",
+        )
+        body = {"channel": "flow_music", "modelId": "flow-lyria", "prompt": "Quiet guitar",
+                "parameters": {"format": "wav"}, "outputCount": 1}
+        for case, reply, expected in (
+            ("lost-reply", {"do_action": False, "action_attempted": True}, "unknown"),
+            ("no-action", {"do_action": False, "action_attempted": False}, "submitted"),
+        ):
+            with (
+                self.subTest(case=case),
+                mock.patch.object(self.driver, "_navigate_to_channel", return_value=before) as navigate,
+                mock.patch.object(self.driver, "_enter_prompt", return_value=before),
+                mock.patch.object(self.driver, "_run_atspi", return_value=reply) as atspi,
+                mock.patch.object(self.driver, "_click_bbox") as mouse,
+                mock.patch.object(self.driver, "_snapshot", return_value=after),
+            ):
+                _, quote = service.handle_quote(body)
+                task = {**body, "attemptId": case, "quoteId": quote["quoteId"], "unit": quote["unit"], "maxCredits": 8}
+                status, result = service.handle_create_task(task)
+                self.assertEqual((status, result["state"], result["notSubmitted"]), (202, expected, False))
+                if expected == "submitted":
+                    self.assertEqual(result["taskId"], pending_card["card_id"])
+                    navigate.return_value = after
+                else:
+                    self.assertEqual(result["code"], "BROWSER_UNAVAILABLE")
+                    self.assertIsNone(result.get("taskId"))
+                replay_status, replay = service.handle_create_task(task)
+                self.assertEqual((replay_status, replay["state"]), (200, expected))
+                atspi.assert_called_once_with("act", "0", "click", not_submitted=False)
+                if expected == "submitted":
+                    mouse.assert_called_once_with(button["bbox"])
+                else:
+                    mouse.assert_not_called()
+
+        with (
+            mock.patch.object(self.driver, "_run_atspi", return_value={"do_action": False, "action_attempted": True}),
+            mock.patch.object(self.driver, "_click_bbox") as mouse,
+        ):
+            from scripts.flow_browser_contract import UiDriverError
+            with self.assertRaises(UiDriverError) as error:
+                self.driver._click_control({
+                    **button, "name": "Download original WAV", "receipt_id": "track-1",
+                    "receipt_url": self.driver._urls["flow_music"], "format": "wav",
+                }, not_submitted=False)
+            self.assertEqual(error.exception.state, "unknown")
+            mouse.assert_not_called()
+
+    def test_renamed_video_query_and_recovery(self) -> None:
+        from scripts.flow_browser_contract import UiQueryRequest
+
+        prompt = "A paper sailboat drifting across calm water, ending beside the pier."
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        project = "https://flow.google.com/project/sail"
+        title = "Paper sailboat floating in water"
+        card = {"name": title, "is_grid_tile": True, "card_id": "tile-2d68085a14d4c277-1", "video_thumbnail": True, "bbox": [40, 60, 300, 180]}
+        grid = {"address_url": project, "controls": [], "texts": [], "cards": [card]}
+        meta = {"submitted": True, "task_id": bound, "project_id": "sail", "pre_click_cards_observed": True,
+                "pre_click_card_ids": [], "credits_quoted": 24}
+        def button(label, role="button"):
+            return {"role": role, "name": label, "text": label, "description": "", "index": 0,
+                    "states": ["enabled", "sensitive"], "in_menu": role == "menu item"}
+        back = button("返回按钮，用于前往上一页")
+        download = button("下载媒体内容")
+        original = button("720p 原始尺寸", "menu item")
+        paid = button("4K 高清重塑 50 点", "menu item")
+        title_entry = {**button("可编辑文本", "entry"), "text": title}
+        old_title = "Earlier sailboat"
+        old_id = "tile-" + hashlib.sha256(old_title.encode()).hexdigest()[:16] + "-1"
+        old = {**card, "name": old_title, "card_id": old_id}
+        multi = {**meta, "pre_click_card_ids": [old_id]}
+        multi_grid = {**grid, "cards": [old, card]}
+        paid_grid = button("Download 4K 50 credits")
+        other_prompt = prompt[:48] + " other"
+        other_id = "tile-" + hashlib.sha256(other_prompt.encode()).hexdigest()[:16] + "-1"
+        reused = {**grid, "controls": [paid_grid], "cards": [
+            {**card, "name": prompt, "card_id": bound, "control_indices": [0]}]}
+        detail = {**grid, "cards": [], "address_url": project + "/edit/asset", "history_texts": [prompt],
+                  "eight_seconds": True, "controls": [title_entry, download, back]}
+        menu = {**detail, "controls": [paid, original]}
+        for case, record, start, snapshots, expected_controls, boxes, success in (
+            ("grid", meta, grid, [detail, menu], [download, original], 1, True),
+            ("multiple-distinct", multi, multi_grid, [detail, menu], [download, original], 1, True),
+            ("reordered", multi, multi_grid, [{**detail, "address_url": project + "/edit/old-asset",
+                "controls": [{**title_entry, "text": old_title}, download]}], [], 1, False),
+            ("missing-old", multi, grid, [], [], 0, False),
+            ("additional-pending", meta, {**grid, "cards": [card, {**old, "video_thumbnail": False}]}, [], [], 0, False),
+            ("duplicate-old-title", multi, {**grid, "cards": [old, {**old, "card_id": old_id[:-1] + "2"}]}, [], [], 0, False),
+            ("covered-center", meta, {**reused, "controls": [
+                {**paid_grid, "in_grid": True, "bbox": card["bbox"]}]}, [], [], 0, False),
+            ("reused-paid", meta, reused, [{**detail, "controls": [title_entry, download]}], [], 1, False),
+            ("same-id-original", meta, reused, [{**detail, "controls": [{**title_entry, "text": prompt}, download]}, menu],
+             [download, original], 1, True),
+            ("unbound-prefix", {**meta, "task_id": None, "prompt_snippet": prompt[:48]}, {**reused, "cards": [
+                {**card, "name": other_prompt, "card_id": other_id, "control_indices": [0]}]},
+             [], [], 0, False),
+            ("mounting-detail", meta, grid, [{**detail, "history_texts": []}, detail, menu], [download, original], 1, True),
+            ("unverified-detail", meta, detail, [grid, detail, menu], [back, download, original], 1, True),
+            ("legacy-detail", {**meta, "verified_asset_id": "asset"}, detail, [grid, detail, menu],
+             [back, download, original], 1, True),
+            ("verified-detail", {**meta, "verified_asset_id": "asset", "verified_tile_id": card["card_id"]}, detail, [menu], [download, original], 0, True),
+            ("open-menu", {**meta, "verified_asset_id": "asset", "verified_tile_id": card["card_id"]}, menu, [], [original], 0, True),
+            ("missing-baseline", {**meta, "pre_click_cards_observed": False}, grid, [], [], 0, False),
+            ("missing-project", {**meta, "project_id": None}, grid, [], [], 0, False),
+            ("unrelated-project", meta, {**grid, "address_url": project + "2"}, [], [], 0, False),
+            ("insecure", meta, {**grid, "address_url": project.replace("https:", "http:")}, [], [], 0, False),
+            ("wrong-hash", {**meta, "task_id": "tile-0000000000000000-1"}, grid, [], [], 0, False),
+            ("old", {**meta, "pre_click_card_ids": [card["card_id"]]}, grid, [], [], 0, False),
+            ("duplicate", meta, {**grid, "cards": [card, {**card, "card_id":card["card_id"][:-1] + "2"}]}, [], [], 0, False),
+            ("two-ready", meta, {**grid, "cards": [card, {**card, "card_id":"tile-1111111111111111-1"}]}, [], [], 0, False),
+            ("no-image", meta, {**grid, "cards": [{**card, "video_thumbnail": False}]}, [], [], 0, False),
+            ("wrong-detail", meta, grid, [{**detail, "address_url":project + "2/edit/asset"}], [], 1, False),
+            ("textbox", meta, grid, [{**detail, "controls": [button(prompt, "entry"), download],
+                                      "history_texts": [prompt[:-1]], "texts": [prompt]}], [], 1, False),
+            ("duration", meta, grid, [{**detail, "eight_seconds": False}], [], 1, False),
+            ("paid-description", meta, grid, [detail, {**menu, "controls": [
+                {**original, "description": "此选项消耗 50 点"}]}], [download], 1, False),
+            ("paid-text", meta, grid, [detail, {**menu, "controls": [
+                {**original, "text": "This option costs 50 credits"}]}], [download], 1, False),
+            ("hd-description", meta, grid, [detail, {**menu, "controls": [
+                {**original, "description": "1080p HD"}]}], [download], 1, False),
+            ("paid-only", meta, grid, [detail, {**menu, "controls": [paid]}], [download], 1, False),
+            ("outside-menu", meta, grid, [detail, {**menu, "controls": [{**original, "in_menu": False}]}], [download], 1, False),
+        ):
+            with self.subTest(case=case):
+                self.driver._save_attempt_meta(case, dict(record))
+                req = UiQueryRequest(attempt_id=case, channel="flow_video", unit="flow_video_credits",
+                                     model_id="omni-flash-1.2", parameters={}, task_id=record["task_id"],
+                                     output_dir=self.root / case, meta={}, prompt=prompt)
+                def click(ctrl, *, not_submitted):
+                    self.assertEqual(ctrl["verified_editor"], "flow.google.com/project/sail/edit/asset")
+                    if ctrl["name"] == original["name"]:
+                        copy_sample_mp4_or_minimal(self.driver._browser_downloads_dir / "sail.mp4")
+                with (
+                    mock.patch.object(self.driver, "_navigate_to_channel", return_value=start) as navigate,
+                    mock.patch.object(self.driver, "_snapshot", side_effect=snapshots),
+                    mock.patch.object(self.driver, "_click_bbox") as mouse,
+                    mock.patch.object(self.driver, "_click_control", side_effect=click) as controls,
+                ):
+                    result = self.driver.query(req)
+                    self.assertEqual(result.task_id, req.task_id)
+                    self.assertEqual(result.state, "succeeded" if success else "unknown")
+                    if case in ("unbound-prefix", "reordered", "reused-paid"):
+                        self.assertEqual(self.driver._load_attempt_meta(case), record)
+                    if success:
+                        verify_media_file(result.media_path, "video")
+                        self.assertEqual(self.driver.query(req).media_path, result.media_path)
+                    navigate.assert_called_once()
+                    self.assertEqual([c.args[0]["name"] for c in controls.call_args_list], [c["name"] for c in expected_controls])
+                    self.assertEqual(mouse.call_args_list, [mock.call(card["bbox"])] * boxes)
+
+    def test_legacy_receipt_requires_evidence_and_ignores_other_card_errors(self) -> None:
+        from scripts.flow_browser_contract import UiQueryRequest
+
+        prompt = "Slow pan over a quiet lake"
+        failed = {"card_id": "tile-old-1", "texts": ["Another prompt", "Verification failed"], "control_indices": []}
+        ready = {"card_id": "old-media", "texts": ["Another prompt", "Ready"], "control_indices": [0]}
+        download = {"index": 0, "role": "button", "name": "Download original MP4", "states": ["enabled", "sensitive"]}
+        matched = {**failed, "card_id": "tile-match-1", "name": prompt, "texts": [prompt, "Verification failed"]}
+        matched_ready = {**ready, "name": prompt, "texts": [prompt, "Ready"]}
+        for case, baseline, cards, extra_texts, state, task_id, code in (
+            ("missing", {}, [ready], [], "unknown", None, None),
+            ("empty", {"pre_click_card_ids": []}, [failed], [], "unknown", None, None),
+            ("incomplete-baseline", {"pre_click_card_ids": [None]}, [failed], [], "unknown", None, None),
+            ("native-baseline", {"pre_click_card_ids": ["old-native-id"]}, [failed], [], "unknown", None, None),
+            ("known-old", {"pre_click_card_ids": [failed["card_id"]]}, [failed], [], "unknown", None, None),
+            ("unscoped-cache", {"post_click_failure_code": "PROVIDER_REJECTED"}, [failed], [], "unknown", None, None),
+            ("legacy-page-cache", {"page_failure_code": "GENERATION_FAILED"}, [], [], "unknown", None, None),
+            ("submit-page-cache", {"submit_page_failure_code": "GENERATION_FAILED"}, [], [], "failed", None, "GENERATION_FAILED"),
+            ("no-hint", {"prompt_snippet": ""}, [failed], [], "unknown", None, None),
+            ("unique-hint", {"pre_click_card_ids": ["tile-before"]}, [failed, matched], [], "failed", matched["card_id"], "PROVIDER_REJECTED"),
+            ("ready-hint", {}, [matched_ready], [], "unknown", None, None),
+            ("bound-ready", {"task_id": ready["card_id"]}, [matched_ready], [], "succeeded", ready["card_id"], None),
+            ("labelled-hint", {"pre_click_card_ids": ["tile-before"]}, [{**failed, "texts": ["Prompt: " + prompt, "Verification failed"]}],
+             [], "failed", failed["card_id"], "PROVIDER_REJECTED"),
+            ("ambiguous-hint", {"pre_click_card_ids": ["tile-before"]}, [matched, {**matched, "card_id": "tile-match-2"}], [], "unknown", None, None),
+            ("bound", {"task_id": failed["card_id"]}, [failed], [], "failed", failed["card_id"], "PROVIDER_REJECTED"),
+            ("new-grid-id", {"pre_click_card_ids": ["tile-before"], "prompt_snippet": "lake"},
+             [{**failed, "card_id": "tile-other", "name": "desert"}], [], "unknown", None, None),
+            ("page-toast", {}, [failed], ["Generation failed"], "unknown", None, None),
+            ("bound-missing", {"task_id": "original"}, [failed], ["Generation failed"], "unknown", "original", None),
+        ):
+            with self.subTest(case=case):
+                meta = {"submitted": True, "task_id": None, "prompt_snippet": prompt, "pre_click_texts": [prompt], **baseline}
+                self.driver._save_attempt_meta(case, meta)
+                snap = {"address_url": self.driver._urls["flow_video"], "cards": cards, "controls": [download],
+                        "texts": [prompt, *(t for card in cards for t in card["texts"]), *extra_texts]}
+                req = UiQueryRequest(attempt_id=case, channel="flow_video", unit="flow_video_credits",
+                                     model_id="omni-flash-1.2", parameters={}, task_id=None, output_dir=self.root / case, meta={})
+                with (
+                    mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap),
+                    mock.patch.object(self.driver, "_download_bound_card_to_output_dir",
+                                      return_value=(req.output_dir / "media.mp4", "video/mp4")) as fetch,
+                ):
+                    result = self.driver.query(req)
+                    if state == "succeeded":
+                        fetch.assert_called_once()
+                        self.assertEqual(fetch.call_args.kwargs["download_controls"], [
+                            {**download, "format": "mp4", "receipt_id": task_id, "receipt_url": snap["address_url"]}
+                        ])
+                    else:
+                        fetch.assert_not_called()
+                    if extra_texts:
+                        snap["texts"].remove(extra_texts[0])
+                        self.assertEqual(self.driver.query(req).code, code)
+                self.assertEqual((result.state, result.task_id, result.code), (state, task_id, code))
+                self.assertIs(result.not_submitted, False)
+                self.assertIsNone(result.credits_spent)
+                if state == "unknown":
+                    self.assertEqual(self.driver._load_attempt_meta(case), meta)
 
 
 if __name__ == "__main__":

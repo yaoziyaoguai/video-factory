@@ -1,0 +1,3289 @@
+#!/usr/bin/env python3
+"""Official visible web UI driver for Frame's isolated Linux Flow sidecar (`cloud-1`).
+
+Implements the single canonical typed contract (`FlowUiDriver`, `UiQuoteRequest`, `UiQuoteResult`,
+`UiSubmitRequest`, `UiQueryRequest`, `UiCancelRequest`, `UiTaskResult`, `UiDriverError`) from
+`scripts/flow_browser_contract.py`, avoiding duplicate protocol/error classes and preventing
+`__main__` dual-module identity splits.
+
+Strict architectural invariants:
+- Drives ONLY official visible web pages (`https://flow.google.com/` and `https://www.flowmusic.app/`)
+  inside the persistent non-root (`1002:1002`) Chromium instance on X11 `DISPLAY=:99` via Linux
+  AT-SPI2 accessibility + X11 clipboard/input tools.
+- Verifies & selects real active models in the prompt-box Settings panel (`Omni Flash 1.2` for video;
+  current `Lyria` model for music), rejecting retired models (`Veo 3.1`, `Omni 1.1`) and refusing
+  unverified defaults or `Lite` model spoofing.
+- Zero static/fake quotes and zero monthly bundle division (e.g. never dividing "~6000 songs").
+- Binds every submission to its concrete page receipt (`card_id` / `task_id`) and stages downloaded
+  files strictly into `req.output_dir` via explicit click-triggered capture (NEVER substituting an
+  arbitrary "latest file" from `~/Downloads` for the original receipt).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import hashlib
+import inspect
+import json
+import math
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+from typing import Any
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+for _p in (str(REPO_ROOT), str(SCRIPT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from scripts.flow_browser_contract import (  # noqa: E402
+    CHANNEL_TO_UNIT,
+    FLOW_MODEL_DISPLAY_NAMES,
+    FLOW_MUSIC_MODEL_IDS,
+    FLOW_VIDEO_MODEL_IDS,
+    OPAQUE_ID_RE,
+    VALID_ERROR_CODES,
+    VALID_TASK_STATES,
+    FlowUiDriver,
+    UiCancelRequest,
+    UiDriverError,
+    UiQueryRequest,
+    UiQuoteRequest,
+    UiQuoteResult,
+    UiSubmitRequest,
+    UiTaskResult,
+)
+from scripts.flow_browser_p0 import (  # noqa: E402
+    DEFAULT_PROFILE,
+    FLOW_MUSIC_URL,
+    FLOW_VIDEO_URL,
+    browser_main_pids,
+    detect_browser,
+    resolve_home,
+    resolve_profile_dir,
+    verify_mix_ready_audio,
+)
+from scripts.ultra_media_common import (  # noqa: E402
+    MediaValidationError,
+    verify_media_file,
+)
+
+PRODUCTION_CHANNEL_URLS: dict[str, str] = {
+    "flow_video": FLOW_VIDEO_URL,
+    "flow_music": FLOW_MUSIC_URL,
+}
+
+# 2026-12-05 起退役的旧视频模型（显式拒绝，禁止静默回退到其他模型或 Lite）
+_RETIRED_MODEL_PATTERNS: tuple[str, ...] = (
+    "veo-3.1",
+    "veo 3.1",
+    "omni-1.1",
+    "omni 1.1",
+    "omni-flash-1.1",
+    "omni flash 1.1",
+)
+_DISALLOWED_MODEL_LABEL_MARKERS: tuple[str, ...] = (
+    "lite",
+    "lower priority",
+    "停用",
+    "将于",
+    "retir",
+    "deprecat",
+    *_RETIRED_MODEL_PATTERNS,
+)
+
+# Frame modelId（与 scripts/flow_browser_contract.py 严格一致）到官方可见 Settings 模型标签的精确映射（禁止 Lite 或泛化占位冒充）
+_VIDEO_MODEL_DISPLAY_TARGETS: dict[str, tuple[str, ...]] = {
+    "omni-flash-1.2": ("omni 1.2 flash", "omni flash 1.2"),
+}
+_MUSIC_MODEL_DISPLAY_TARGETS: dict[str, tuple[str, ...]] = {
+    "flow-lyria": ("lyria 3 pro", "lyria 3.5", "lyria 3", "lyria 2", "lyria"),
+}
+
+_EXCLUDED_ENTRY_NAMES: tuple[str, ...] = (
+    "address and search bar",
+    "地址和搜索栏",
+    "可编辑文本",
+    "搜索",
+    "search",
+)
+_PROMPT_ENTRY_KEYWORDS: tuple[str, ...] = (
+    "您希望创作什么",
+    "what would you like to create",
+    "prompt",
+    "describe",
+    "sound",
+    "music",
+    "video",
+    "提示词",
+    "描述",
+)
+_RECAPTCHA_UNREACHABLE_MARKERS: tuple[str, ...] = (
+    "could not connect to the recaptcha service",
+    "cannot contact recaptcha",
+    "unable to connect to recaptcha",
+    "无法连接到 recaptcha 服务",
+    "无法连接 recaptcha",
+)
+_BENIGN_DISCLAIMER_MARKERS: tuple[str, ...] = (
+    "可能会出错",
+    "may make mistakes",
+    "请注意核查",
+    "check important info",
+    "protected by recaptcha",
+    "受 recaptcha 保护",
+    "recaptcha 隐私",
+    "recaptcha privacy",
+)
+_POLICY_BLOCKED_MARKERS: tuple[str, ...] = (
+    "violates our policy",
+    "policy violation",
+    "blocked by safety",
+    "违反政策",
+    "内容受限",
+)
+_RATE_LIMITED_MARKERS: tuple[str, ...] = (
+    "rate limit",
+    "too many requests",
+    "try again later",
+    "请求过于频繁",
+)
+_VERIFICATION_REJECTED_MARKERS: tuple[str, ...] = (
+    "recaptcha evaluation failed",
+    "recaptcha failed",
+    "verification failed",
+    "failed to verify",
+    "recaptcha",
+    "验证失败",
+    "无法验证",
+    "验证未通过",
+    "人机验证失败",
+    "我们发现了一些异常活动",
+    "异常活动",
+    "退还本次生成的费用",
+)
+_GENERATION_FAILED_MARKERS: tuple[str, ...] = (
+    "generation failed",
+    "failed to generate",
+    "unable to generate",
+    "couldn't generate",
+    "could not generate",
+    "something went wrong",
+    "failed",
+    "生成失败",
+    "无法生成",
+    "出错",
+)
+_COST_CONTEXT_MARKERS: tuple[str, ...] = (
+    "生成将消耗",
+    "this generation will cost",
+    "generation will cost",
+    "will cost",
+)
+_BALANCE_EXCLUDE_MARKERS: tuple[str, ...] = (
+    "balance",
+    "remaining",
+    "available credits",
+    "google flow",
+    "余额",
+    "剩余积分",
+    "可用积分",
+    "重置时间",
+)
+
+_APPROX_BUNDLE_MARKERS: tuple[str, ...] = (
+    "~",
+    "约",
+    "about ",
+    "up to ",
+    "/mo",
+    "per month",
+    "monthly",
+    "每月",
+    "songs/month",
+    "6,000 songs",
+    "6000 songs",
+    "6000 首",
+    "6,000 首",
+)
+
+_GENERATE_COST_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:generate|create|render|生成|制作)[^0-9~\n]{0,28}?(\d[\d,]*(?:\.\d+)?)\s*(?:个?点数|积分|(?:credits?|pts)\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:total(?:\s+cost)?|operation\s+cost|generation\s+cost|cost|credits\s+required)\s*[:：]?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:个?点数|积分|credits?\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:本次(?:消耗|总价|积分|生成)|整次(?:总价|积分)|消耗积分|生成将消耗)\s*[:：]?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:个?点数|credits?|积分)?",
+        re.IGNORECASE,
+    ),
+)
+_CONTEXT_COST_CHIP_RE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*(?:个?点数|credits?|积分)\s*$", re.IGNORECASE)
+_STANDALONE_CREDIT_CHIP_RE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*(?:credits?|积分)\s*$", re.IGNORECASE)
+_MUSIC_GENERATE_ACTION_RE = re.compile(
+    r"(?:(?:generate|create)\b(?:\s+(?:(?:a|[1-8])\s+)?(?:music|songs?|tracks?))?(?:\s+for\b)?"
+    r"|(?:开始)?(?:生成|制作)(?:音乐|歌曲)?)",
+    re.IGNORECASE,
+)
+_MUSIC_OPERATION_COST_RE = re.compile(
+    r"(?:(?P<label>total(?:\s+(?:operation|generation))?(?:\s+cost)?|(?:operation|generation)\s+cost|"
+    r"(?:this\s+)?generation\s+will\s+cost|cost|credits\s+required|本次(?:消耗|总价|积分)|整次(?:总价|积分)|消耗积分|将消耗)"
+    r"\s*[:：]?\s*)?"
+    r"(?P<credits>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:credits?|pts|个?点数|积分)",
+    re.IGNORECASE,
+)
+_MUSIC_NON_OPERATION_MARKERS = (
+    *_APPROX_BUNDLE_MARKERS, *_BALANCE_EXCLUDE_MARKERS, "membership", "subscription", "会员", "订阅",
+)
+_PROMPT_SNIPPET_LENGTH = 48
+_GRID_TILE_ID = re.compile(r"tile-([0-9a-f]{16})-([1-9][0-9]*)")
+_BALANCE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:available\s+credits?|remaining\s+credits?|credit\s+balance|balance)\s*[:：]?\s*(\d[\d,]*(?:\.\d+)?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:可用积分|剩余积分|积分余额|当前余额)\s*[:：]?\s*(\d[\d,]*(?:\.\d+)?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(\d[\d,]*(?:\.\d+)?)\s*(?:个\s*)?google\s+flow\s*(?:点数|积分|credits?)",
+        re.IGNORECASE,
+    ),
+)
+_EXACT_OUTPUT_X_RE = re.compile(r"^\s*x([1-8])\s*$", re.IGNORECASE)
+_TRIGGER_SUMMARY_OUTPUT_RE = re.compile(r"(?:\d+\s*秒|\d+s)\s*x([1-8])\b", re.IGNORECASE)
+_TRIGGER_MODE_SUMMARY_RE = re.compile(
+    r"(?:视频|图片|video|image|720p|360p|16:9|9:16).*(?:x[1-8]\b|\d+\s*(?:秒|s\b))",
+    re.IGNORECASE,
+)
+_DURATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:时长|duration)\s*[:：]?\s*(\d{1,2})\s*(?:秒|s\b)", re.IGNORECASE),
+    re.compile(r"(?:·|\b)(\d{1,2})\s*(?:秒|s)(?:\s*x[1-8]\b|\b)", re.IGNORECASE),
+    re.compile(r"^\s*(\d{1,2})\s*(?:秒|s)\s*$", re.IGNORECASE),
+)
+_DURATION_RADIO_NAME_RE = re.compile(r"^\d+\s*(?:秒|s|sec|secs|seconds?)$", re.IGNORECASE)
+_OMNI12_DURATION_LABEL_RE = re.compile(r"(?<!视频)时长|(?<!video\s)\bduration\b", re.IGNORECASE)
+_OMNI12_EIGHT_SEC_RE = re.compile(r"(?<!\d)8\s*(?:秒|(?:s|sec|seconds?)(?![a-z]))", re.IGNORECASE)
+_OUTPUT_COUNT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\boutputs?\s*[:：=]?\s*([1-8])\b", re.IGNORECASE),
+    re.compile(r"\b([1-8])\s*(?:outputs?|variations?|videos?|tracks?)\b", re.IGNORECASE),
+    re.compile(r"(?:产出数量|生成份数|单次产出)\s*[:：]?\s*([1-8])\b"),
+)
+_CARD_TASK_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:task|job|generation|receipt|clip|track)[_-]?id\s*[:：=#]?\s*([A-Za-z0-9][A-Za-z0-9._:-]{2,95})\b", re.IGNORECASE),
+    re.compile(r"^card[:_-]([A-Za-z0-9][A-Za-z0-9._:-]{2,95})$", re.IGNORECASE),
+)
+
+_CONTENT_TYPE_BY_EXT: dict[tuple[str, str], str] = {
+    ("flow_video", ".mp4"): "video/mp4",
+    ("flow_video", ".webm"): "video/webm",
+    ("flow_music", ".wav"): "audio/wav",
+    ("flow_music", ".mp3"): "audio/mpeg",
+}
+
+_ORIGINAL_LABELS = ("720p 原始尺寸", "720p original size", "720p original resolution", "720p original")
+# 仅接受原片与免费标签；陌生说明可能包含新定价。
+_ORIGINAL_FIELDS = (*_ORIGINAL_LABELS, "", "720p", "原始尺寸", "original size", "original resolution",
+                    "免费", "free", "0 点", "0 credits")
+
+# 普通回执只接受同时声明“下载原件”和媒体格式的完整动作名称。
+_RECEIPT_LABELS = {
+    fmt: (f"download original {fmt}", f"下载原始 {fmt}")
+    for fmt in ("mp4", "webm", "wav", "mp3")
+}
+
+# 只为完整节点的已知历史生成价或免费原件说明免检。相邻节点不能替彼此证明费用归属。
+_RECEIPT_UNIT = r"(?:credits?|pts?|points?|个?\s*点(?:数)?|积分)"
+_RECEIPT_FORMAT = r"(?:mp4|webm|wav|mp3)"
+_RECEIPT_ORIGINAL = (
+    rf"(?:download(?:ing)?\s+(?:(?:this|the)\s+)?original(?:\s+{_RECEIPT_FORMAT})?"
+    rf"|下载(?:此|该)?(?:原件|原片|原始文件)(?:\s*{_RECEIPT_FORMAT})?)"
+)
+_KNOWN_RECEIPT_PRICE = re.compile(
+    rf"(?:(?:generation\s+cost|(?:本次|历史)?生成(?:成本|费用|消耗))\s*[:：]?\s*"
+    rf"\d+(?:,\d{{3}})*(?:\.\d+)?\s*{_RECEIPT_UNIT}"
+    rf"|(?:{_RECEIPT_ORIGINAL}|download|下载)\s*(?:costs?|fee|price|费用|消耗)?\s*[:：]?\s*0(?:\.0+)?\s*{_RECEIPT_UNIT}"
+    rf"|{_RECEIPT_ORIGINAL}\s*(?:is\s+free|免费)|免费下载(?:此|该)?(?:原件|原片))\s*[.。]?",
+    re.IGNORECASE,
+)
+
+# AT-SPI 可能把一个词拆到相邻文本节点。换行保留节点边界，也允许在词内跨过边界。
+_RECEIPT_FEE_WORDS = (
+    "cost costs fee fees surcharge charge charges charged credit credits pt pts point points "
+    "upgrade upgrades paid payment purchase subscribe subscription premium membership pay price pricing "
+    "usd eur gbp cny rmb dollar dollars yuan tokens coins billing 收费 付费 费用 消耗 扣费 扣除 支付 花费 "
+    "点数 积分 升级 订阅 会员 价格 售价 金额 充值 购买"
+).split()
+_RECEIPT_FEE_HINT = re.compile(
+    "|".join(
+        (r"(?<![a-z])" if word.isascii() else "") + r"\n*".join(word)
+        + (r"(?![a-z])" if word.isascii() else "")
+        for word in _RECEIPT_FEE_WORDS
+    ) + r"|[$€£¥￥]|\d\s*(?:个\s*)?[点元圆块]|(?<![a-z0-9_-])\d+(?![a-z0-9_-])",
+    re.IGNORECASE,
+)
+
+
+def _receipt_has_unassigned_fee(texts: list[str]) -> bool:
+    remaining = "\n".join(
+        "" if _KNOWN_RECEIPT_PRICE.fullmatch(text.strip()) else text.strip() for text in texts
+    )
+    return bool(_RECEIPT_FEE_HINT.search(remaining))
+
+
+# 容器内由系统 /usr/bin/python3 (含 apt python3-pyatspi) 运行的无障碍树快照与真实可见控件点击桥。
+_ATSPI_HELPER_SCRIPT = r"""
+import hashlib
+import json
+import re
+import sys
+import pyatspi
+from gi.repository import GLib
+
+ORIGINAL_FIELDS = """ + repr(_ORIGINAL_FIELDS) + r"""
+ORIGINAL_LABELS = """ + repr(_ORIGINAL_LABELS) + r"""
+
+RECEIPT_LABELS = """ + repr(_RECEIPT_LABELS) + r"""
+_KNOWN_RECEIPT_PRICE = re.compile(""" + repr(_KNOWN_RECEIPT_PRICE.pattern) + r""", re.IGNORECASE)
+_RECEIPT_FEE_HINT = re.compile(""" + repr(_RECEIPT_FEE_HINT.pattern) + r""", re.IGNORECASE)
+""" + inspect.getsource(_receipt_has_unassigned_fee) + r"""
+
+INTERACTIVE_ROLES = {
+    "button",
+    "push button",
+    "toggle button",
+    "radio button",
+    "check box",
+    "combo box",
+    "menu item",
+    "list item",
+    "page tab",
+    "entry",
+    "password text",
+    "spin button",
+    "link",
+}
+CHROME_LEAF_SKIP_ROLES = {
+    "push button",
+    "button",
+    "toggle button",
+    "menu item",
+    "page tab",
+    "separator",
+    "image",
+    "icon",
+    "label",
+    "static",
+    "check box",
+    "combo box",
+    "scroll bar",
+}
+TEXT_FETCH_ROLES = {"paragraph", "heading", "label", "status bar", "alert"}
+JOIN_CONTAINER_ROLES = {"section", "panel", "grouping", "table cell"}
+CARD_ROLES = {"article", "document frame", "section", "region", "landmark", "panel", "grouping", "list item"}
+CARD_DIRECT_ATTR_ROLES = {"article", "list item"}
+CARD_CONTAINER_ATTR_ROLES = {"section", "panel", "grouping", "region", "landmark", "document frame"}
+ADDRESS_BAR_NAMES = ("Address and search bar", "地址和搜索栏")
+TRANSLATE_BUBBLE_TAB_NAMES = {
+    "chinese (simplified)",
+    "chinese (traditional)",
+    "english",
+    "中文（简体）",
+    "中文(简体)",
+    "中文（繁体）",
+    "中文(繁体)",
+    "英语",
+    "英文",
+}
+FLOW_VIDEO_HOME_TAB_MARKERS = (
+    "打造视频",
+    "creative studio",
+    "ai filmmaking",
+    "filmmaking tool",
+)
+CARD_ID_RE = re.compile(
+    r"(?:(?:task|job|generation|receipt|clip|track|card)[_ -]?id\s*[:=#]?\s*|^card[:_-])([A-Za-z0-9][A-Za-z0-9._:-]{2,95})",
+    re.IGNORECASE,
+)
+
+def node_states(acc):
+    try:
+        st = acc.getState()
+        return sorted({pyatspi.stateToString(s) for s in st.getStates()})
+    except Exception:
+        return []
+
+TEXT_SAMPLE_LIMIT = 4096
+CHILD_SAMPLE_LIMIT = 250
+RECEIPT_NODE_LIMIT = 512
+
+def node_text(acc, full=False):
+    try:
+        ti = acc.queryText()
+        if ti.characterCount > 0:
+            return ti.getText(0, ti.characterCount if full else min(ti.characterCount, TEXT_SAMPLE_LIMIT))
+    except Exception:
+        pass
+    return ""
+
+def node_bbox(acc):
+    try:
+        ext = acc.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+        return [int(ext.x), int(ext.y), int(ext.width), int(ext.height)]
+    except Exception:
+        return [0, 0, 0, 0]
+
+def node_attrs(acc):
+    try:
+        raw = acc.getAttributes() or []
+        out = {}
+        for item in raw:
+            if ":" in item:
+                k, v = item.split(":", 1)
+                out[k.strip()] = v.strip()
+        return out
+    except Exception:
+        return {}
+
+def find_chromium_frames():
+    desktop = pyatspi.Registry.getDesktop(0)
+    frames = []
+    for i in range(desktop.childCount):
+        try:
+            app = desktop.getChildAtIndex(i)
+        except Exception:
+            continue
+        if app is None:
+            continue
+        app_name = (app.name or "").lower()
+        if "chrom" not in app_name and "google chrome" not in app_name:
+            continue
+        for j in range(app.childCount):
+            try:
+                win = app.getChildAtIndex(j)
+            except Exception:
+                continue
+            if win is not None:
+                frames.append(win)
+    return frames
+
+def select_target_frame():
+    frames = find_chromium_frames()
+    if not frames:
+        return None, []
+    target = frames[0]
+    for win in frames:
+        if "active" in node_states(win):
+            target = win
+            break
+    return target, frames
+
+def extract_card_id(name, desc, attrs, texts):
+    for key in ("id", "data-task-id", "data-receipt-id"):
+        val = attrs.get(key, "")
+        if val:
+            m = CARD_ID_RE.search(val)
+            if m:
+                return m.group(1)
+            if val.startswith("task-") or val.startswith("gen-") or val.startswith("mus-") or val.startswith("vid-"):
+                return val
+    for s in [name, desc, *texts]:
+        if not s:
+            continue
+        m = CARD_ID_RE.search(s)
+        if m:
+            return m.group(1)
+    return None
+
+def receipt_texts(root, depth_left, nested_cards):
+    # 普通回执的动作证据按原始字符数核对；页面采样和兄弟卡不占本卡的审阅预算。
+    texts = {}
+    pending = [(root, depth_left)]
+    visited = 0
+    try:
+        while pending:
+            node, depth = pending.pop()
+            if node is None:
+                return None
+            if node in nested_cards:
+                continue
+            visited += 1
+            name = node.name or ""
+            desc = node.description or ""
+            if max(len(name), len(desc)) > TEXT_SAMPLE_LIMIT:
+                return None
+            raw_text = ""
+            try:
+                interface = node.queryText()
+            except NotImplementedError:
+                pass
+            else:
+                length = interface.characterCount
+                if not 0 <= length <= TEXT_SAMPLE_LIMIT:
+                    return None
+                if length:
+                    raw_text = interface.getText(0, length)
+                    if raw_text is None or len(raw_text) != length:
+                        return None
+            for value in (name, raw_text, desc):
+                piece = value.strip()
+                if piece:
+                    texts[piece] = None
+            count = node.childCount
+            if not 0 <= count <= CHILD_SAMPLE_LIMIT or (count and depth == 0):
+                return None
+            if visited + len(pending) + count > RECEIPT_NODE_LIMIT:
+                return None
+            pending.extend((node.getChildAtIndex(i), depth - 1) for i in reversed(range(count)))
+    except (GLib.Error, RuntimeError, IndexError):
+        return None
+    return list(texts)
+
+def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_cards, address_holder, in_doc, history="", editable=False, in_menu=False, edit_document=False, inside_grid=False):
+    # 后序聚合 DOM 子树并剪枝非必要 D-Bus IPC，既保障重页快照速度，又避免内层 div 抢走卡片按钮或外层合并兄弟卡片。
+    if acc is None or depth > max_depth:
+        return [], [], False, ""
+    try:
+        role = acc.getRoleName()
+    except Exception:
+        return [], [], False, ""
+
+    now_in_doc = in_doc
+    if not in_doc:
+        if role in CHROME_LEAF_SKIP_ROLES:
+            return [], [], False, ""
+        if role == "entry":
+            if not address_holder["addr_found"]:
+                try:
+                    entry_name = (acc.name or "").strip()
+                except Exception:
+                    entry_name = ""
+                if entry_name in ADDRESS_BAR_NAMES:
+                    address_holder["url"] = node_text(acc).strip()
+                    address_holder["addr_found"] = True
+                    address_holder["addr_bbox"] = node_bbox(acc)
+            return [], [], False, ""
+        if role == "document web":
+            states = node_states(acc)
+            if "showing" not in states:
+                return [], [], False, ""
+            now_in_doc = True
+            address_holder["has_doc"] = True
+            address_holder["doc_busy"] = "busy" in states
+            if not address_holder["doc_title"]:
+                try:
+                    doc_name = (acc.name or "").strip()
+                except Exception:
+                    doc_name = ""
+                if doc_name:
+                    address_holder["doc_title"] = doc_name
+        else:
+            if depth < max_depth:
+                try:
+                    count = min(acc.childCount, CHILD_SAMPLE_LIMIT)
+                except Exception:
+                    count = 0
+                for i in range(count):
+                    try:
+                        child = acc.getChildAtIndex(i)
+                    except Exception:
+                        continue
+                    walk(
+                        child,
+                        depth + 1,
+                        max_depth,
+                        out_texts,
+                        out_texts_set,
+                        out_controls,
+                        out_cards,
+                        address_holder,
+                        False,
+                    )
+            return [], [], False, ""
+    elif role == "document web":
+        states = node_states(acc)
+        if "showing" not in states:
+            return [], [], False, ""
+
+    if role == "document web":
+        edit_document = not in_doc and re.fullmatch(
+            r"(?:https://)?flow\.google\.com/project/[A-Za-z0-9_-]+/edit/[A-Za-z0-9_-]+/?(?:[?#][^\s]*)?",
+            address_holder["url"],
+        ) is not None
+
+    sub_texts = []
+    sub_texts_set = set()
+    sub_controls = []
+    sub_controls_set = set()
+    name = ""
+    desc = ""
+    txt = ""
+
+    try:
+        count = min(acc.childCount, CHILD_SAMPLE_LIMIT)
+    except Exception:
+        count = 0
+
+    attrs = node_attrs(acc) if not inside_grid and (count or role in CARD_ROLES or role in INTERACTIVE_ROLES) else {}
+    is_grid_tile = attrs.get("tag") == "flow-grid-tile-container"
+    in_grid = inside_grid or is_grid_tile
+    thumbnails_before = address_holder["thumbnail_count"]
+    if role != "document web":
+        try:
+            raw_name = acc.name or ""
+            name = raw_name.strip()
+        except Exception:
+            raw_name = name = ""
+        if role in INTERACTIVE_ROLES or role in CARD_DIRECT_ATTR_ROLES or role == "slider":
+            try:
+                desc = (acc.description or "").strip()
+            except Exception:
+                desc = ""
+        if role == "static" and name:
+            txt = ""
+        elif role in INTERACTIVE_ROLES or role in TEXT_FETCH_ROLES or (count == 0 and not name):
+            txt = node_text(acc, full=role == "menu item").strip()
+        states = node_states(acc) if role in INTERACTIVE_ROLES else []
+
+        if (role == "image" and name.casefold() in ("生成的视频缩略图", "generated video thumbnail")) or (
+            inside_grid and role == "video" and name.casefold() in ("生成的视频", "generated video")
+            and node_attrs(acc).get("tag") == "video"
+        ):
+            address_holder["thumbnail_count"] += 1
+        if not in_grid and "/edit/" in address_holder["url"]:
+            editable = editable or role in ("entry", "password text") or "editable" in node_states(acc)
+            if not editable:
+                if role in CARD_CONTAINER_ATTR_ROLES and attrs.get("tag") == "flow-editor-history-panel":
+                    history = "panel"
+                if history == "panel" and role == "landmark" and name.casefold() in ("历史记录", "history"):
+                    history = "landmark"
+                if history == "landmark" and role in ("static", "text", "paragraph"):
+                    ti_text = node_text(acc, full=True)
+                    address_holder["history_texts"].append(ti_text if ti_text else raw_name)
+                if edit_document and not history and role == "video" and node_attrs(acc).get("tag") == "video":
+                    address_holder["player_video_count"] += 1
+            in_menu = edit_document and (in_menu or role in ("menu", "popup menu"))
+
+        for piece in (name, txt, desc):
+            if piece:
+                if len(piece) <= 512 and piece not in out_texts_set:
+                    out_texts_set.add(piece)
+                    out_texts.append(piece)
+                if piece not in sub_texts_set:
+                    sub_texts_set.add(piece)
+                    sub_texts.append(piece)
+
+        if role in INTERACTIVE_ROLES:
+            idx = len(out_controls)
+            if address_holder.get("live_controls") is not None:
+                address_holder["live_controls"].append(acc)
+            out_controls.append({
+                "in_menu": in_menu and not in_grid,
+                "in_grid": in_grid,
+                "index": idx,
+                "role": role,
+                "name": name,
+                "text": txt,
+                "description": desc,
+                "states": states,
+                "bbox": node_bbox(acc),
+            })
+            sub_controls_set.add(idx)
+            sub_controls.append(idx)
+
+    player_videos_before = address_holder["player_video_count"]
+    first_nested_card = len(out_cards)
+    child_emitted = False
+    direct_static_texts = []
+    if depth < max_depth:
+        for i in range(count):
+            try:
+                child = acc.getChildAtIndex(i)
+            except Exception:
+                continue
+            c_texts, c_ctrls, c_emit, c_leaf = walk(
+                child,
+                depth + 1,
+                max_depth,
+                out_texts,
+                out_texts_set,
+                out_controls,
+                out_cards,
+                address_holder,
+                now_in_doc, history, editable, in_menu, edit_document, in_grid,
+            )
+            if c_leaf:
+                direct_static_texts.append(c_leaf)
+            if c_emit:
+                child_emitted = True
+            else:
+                for pt in c_texts:
+                    if pt not in sub_texts_set:
+                        sub_texts_set.add(pt)
+                        sub_texts.append(pt)
+                for ci in c_ctrls:
+                    if ci not in sub_controls_set:
+                        sub_controls_set.add(ci)
+                        sub_controls.append(ci)
+
+    if role in JOIN_CONTAINER_ROLES and len(direct_static_texts) >= 2:
+        joined = " ".join(direct_static_texts)
+        if (edit_document and not history and not editable and role == "section"
+                and address_holder["player_video_count"] > player_videos_before
+                and "editor-area" in attrs.get("class", "").split()
+                and re.fullmatch(
+                    r"(?:当前时间[：:]\s*\d{2}:\d{2}:\d{2}\s+总时长[：:]|Current time:\s*\d{2}:\d{2}:\d{2}\s+Total duration:)\s*00:08:00",
+                    joined, re.I,
+                )):
+            address_holder["eight_seconds"] = True
+        if len(joined) <= 256:
+            if joined not in out_texts_set:
+                out_texts_set.add(joined)
+                out_texts.append(joined)
+            if joined not in sub_texts_set:
+                sub_texts_set.add(joined)
+                sub_texts.append(joined)
+
+    if is_grid_tile or (role in CARD_ROLES and not inside_grid):
+        if is_grid_tile:
+            cid = "tile-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+        else:
+            card_attrs = attrs if (role in CARD_DIRECT_ATTR_ROLES or (
+                not child_emitted and ((role == "panel" and name) or 1 <= len(sub_controls) <= 12)
+            )) else {}
+            cid = extract_card_id(name, desc, card_attrs, [] if child_emitted else sub_texts)
+        if cid:
+            card_obj = {
+                "card_id": cid,
+                "name": name or cid,
+                "texts": sub_texts,
+                "control_indices": sub_controls,
+            }
+            if is_grid_tile:
+                card_obj["is_grid_tile"] = True
+                card_obj["video_thumbnail"] = address_holder["thumbnail_count"] > thumbnails_before
+                card_obj["bbox"] = node_bbox(acc)
+            else:
+                reviewed = receipt_texts(acc, max_depth - depth, address_holder["card_roots"][first_nested_card:])
+                if reviewed is None:
+                    card_obj["receipt_incomplete"] = True
+                else:
+                    card_obj["texts"] = list(dict.fromkeys([*reviewed, *sub_texts]))
+            address_holder["card_roots"].append(acc)
+            out_cards.append(card_obj)
+            return [], [], True, ""
+
+    leaf_text = ""
+    if role == "static":
+        leaf_text = name or txt or (" ".join(direct_static_texts) if direct_static_texts else "")
+    return sub_texts, sub_controls, child_emitted, leaf_text
+
+def find_address_bar(acc, depth, max_depth):
+    if acc is None or depth > max_depth:
+        return None
+    try:
+        role = acc.getRoleName()
+    except Exception:
+        return None
+    if role == "document web" or role in CHROME_LEAF_SKIP_ROLES:
+        return None
+    if role == "entry":
+        try:
+            entry_name = (acc.name or "").strip()
+        except Exception:
+            entry_name = ""
+        if entry_name in ADDRESS_BAR_NAMES:
+            return acc
+        return None
+    if depth >= max_depth:
+        return None
+    try:
+        count = min(acc.childCount, 250)
+    except Exception:
+        count = 0
+    for i in range(count):
+        try:
+            child = acc.getChildAtIndex(i)
+        except Exception:
+            continue
+        found = find_address_bar(child, depth + 1, max_depth)
+        if found is not None:
+            return found
+    return None
+
+def find_control_by_index(acc, depth, max_depth, in_doc, target_idx, counter, require_menu=False, in_menu=False, verified_editor=False):
+    if acc is None or depth > max_depth:
+        return None
+    try:
+        role = acc.getRoleName()
+    except Exception:
+        return None
+    now_in_doc = in_doc
+    if not in_doc:
+        if role in CHROME_LEAF_SKIP_ROLES or role == "entry":
+            return None
+        if role == "document web":
+            if "showing" not in node_states(acc):
+                return None
+            now_in_doc = True
+    elif role == "document web":
+        if "showing" not in node_states(acc):
+            return None
+
+        # 嵌套文档仍参与全局索引计数，但其菜单不属于当前资产详情。
+        in_menu = None
+    if verified_editor and now_in_doc and in_menu is not None and node_attrs(acc).get("tag") == "flow-grid-tile-container":
+        in_menu = None
+    if now_in_doc and in_menu is not None and role in ("menu", "popup menu"):
+        in_menu = True
+    if now_in_doc and role != "document web" and role in INTERACTIVE_ROLES:
+        counter[0] += 1
+        if counter[0] - 1 == target_idx:
+            return acc if (not verified_editor or in_menu is not None) and (not require_menu or in_menu) else None
+
+    if depth >= max_depth:
+        return None
+    try:
+        count = min(acc.childCount, 250)
+    except Exception:
+        count = 0
+    for i in range(count):
+        try:
+            child = acc.getChildAtIndex(i)
+        except Exception:
+            continue
+        found = find_control_by_index(child, depth + 1, max_depth, now_in_doc, target_idx, counter, require_menu, in_menu, verified_editor)
+        if found is not None:
+            return found
+    return None
+
+def original_receipt_label(acc, expected_name):
+    if acc.name != expected_name or (acc.description or "").strip().casefold() not in ("", expected_name.casefold()):
+        return False
+    try:
+        text = acc.queryText()
+        if text.getText(0, text.characterCount).strip().casefold() not in ("", expected_name.casefold()):
+            return False
+    except NotImplementedError:
+        pass
+    if acc.childCount == 0:
+        return True
+    if acc.childCount != 1:
+        return False
+    child = acc.getChildAtIndex(0)
+    return child.getRoleName() == "static" and child.childCount == 0 and original_receipt_label(child, expected_name)
+
+def receipt_ancestor_matches(acc, card_id):
+    parent = acc.parent
+    while parent is not None:
+        role = parent.getRoleName()
+        if role == "document web":
+            return False
+        attrs = node_attrs(parent)
+        if attrs.get("tag") == "flow-grid-tile-container":
+            return False
+        if role in CARD_ROLES:
+            cid = extract_card_id("", "", attrs, [])
+            if cid:
+                return cid == card_id
+            named = CARD_ID_RE.fullmatch((parent.name or "").strip())
+            if named:
+                return named.group(1) == card_id
+        parent = parent.parent
+    return False
+
+def activate_receipt(card_id, expected_url, idx_arg, expected_role, expected_name, fmt):
+    idx = int(idx_arg)
+    live_controls = []
+    page = collect(live_controls)
+    if not page or not expected_url or page["address_url"] != expected_url:
+        return False
+    cards = [card for card in page["cards"] if card["card_id"] == card_id]
+    if len(cards) != 1:
+        return False
+    card = cards[0]
+    if card.get("is_grid_tile") or card.get("receipt_incomplete") or _receipt_has_unassigned_fee(card["texts"]):
+        return False
+    labels = RECEIPT_LABELS[fmt]
+    matches = [i for i in card["control_indices"] if page["controls"][i]["name"].casefold() in labels]
+    if matches != [idx] or page["controls"][idx]["in_grid"]:
+        return False
+    acc = live_controls[idx]
+    if (expected_role not in ("button", "push button", "link", "menu item")
+            or expected_name.casefold() not in labels or acc.getRoleName() != expected_role
+            or not receipt_ancestor_matches(acc, card_id)
+            or not {"enabled", "sensitive", "showing"} <= set(node_states(acc))
+            or not original_receipt_label(acc, expected_name)):
+        return False
+    action = acc.queryAction()
+    activation = [i for i in range(action.nActions) if action.getName(i) in ("click", "press", "activate")]
+    return len(activation) == 1 and bool(action.doAction(activation[0]))
+
+def collect(live_controls=None):
+    target, frames = select_target_frame()
+    if target is None:
+        return None
+    # 同时记录是否存在打开的文件选择对话框窗口（用于首尾帧/参考图本地文件选择）
+    dialog_titles = [
+        (w.name or "").strip()
+        for w in frames
+        if w is not target and any(k in (w.name or "").lower() for k in ("open", "file", "upload", "打开", "选择"))
+    ]
+    texts, texts_set, controls, cards = [], set(), [], []
+    holder = {"url": "", "doc_title": "", "has_doc": False, "doc_busy": False, "addr_found": False, "addr_bbox": [0, 0, 0, 0]}
+    holder.update(card_roots=[], live_controls=live_controls, thumbnail_count=0, history_texts=[], eight_seconds=False, player_video_count=0)
+    walk(target, 0, 28, texts, texts_set, controls, cards, holder, False)
+    # 真实 Flow 项目网格新卡插入在顶部，倒序按同名提示词哈希分配递增序号，保证旧卡 ID 稳定不漂移且不泄露原文。
+    tile_counts = {}
+    for card in reversed(cards):
+        if card.get("is_grid_tile"):
+            prefix = card["card_id"]
+            occ = tile_counts.get(prefix, 0) + 1
+            tile_counts[prefix] = occ
+            card["card_id"] = f"{prefix}-{occ}"
+    return {
+        "window_title": (target.name or "").strip(),
+        "doc_title": holder["doc_title"],
+        "has_document": holder["has_doc"],
+        "doc_busy": holder["doc_busy"],
+        "address_url": holder["url"],
+        "address_bbox": holder["addr_bbox"],
+        "file_dialogs": dialog_titles,
+        "texts": texts,
+        "controls": controls,
+        "cards": cards,
+        "history_texts": holder["history_texts"],
+        "eight_seconds": holder["eight_seconds"],
+    }
+
+def collect_browser_tabs(acc, depth, max_depth, tabs):
+    if acc is None or depth > max_depth:
+        return
+    try:
+        role = acc.getRoleName()
+    except Exception:
+        return
+    if role == "document web":
+        return
+    if role == "page tab":
+        try:
+            title = (acc.name or "").strip()
+        except Exception:
+            title = ""
+        if title and title.lower() not in TRANSLATE_BUBBLE_TAB_NAMES:
+            tabs.append((acc, title, node_states(acc)))
+        return
+    if role in CHROME_LEAF_SKIP_ROLES:
+        return
+    if depth >= max_depth:
+        return
+    try:
+        count = min(acc.childCount, 250)
+    except Exception:
+        count = 0
+    for i in range(count):
+        try:
+            child = acc.getChildAtIndex(i)
+        except Exception:
+            continue
+        collect_browser_tabs(child, depth + 1, max_depth, tabs)
+
+def match_channel_tab_rank(channel, title):
+    low = title.lower()
+    if channel == "flow_music":
+        if "flow music" in low or "flowmusic" in low:
+            return 0
+        return None
+    if channel == "flow_video":
+        if "music" in low:
+            return None
+        is_video_tab = (
+            "google flow" in low
+            or low == "flow"
+            or low.startswith("flow -")
+            or low.startswith("flow video")
+        )
+        if not is_video_tab:
+            return None
+        if any(mk in low for mk in FLOW_VIDEO_HOME_TAB_MARKERS):
+            return 3
+        if "google flow" in low and any(sep in title for sep in ("-", "—", "·", "|", ":")):
+            return 0
+        if low not in ("google flow", "flow"):
+            return 1
+        return 2
+    return None
+
+def main():
+    cmd = sys.argv[1]
+    if cmd == "snapshot":
+        snap = collect()
+        if snap is None:
+            print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
+            return 1
+        snap["ok"] = True
+        print(json.dumps(snap, ensure_ascii=False))
+        return 0
+    if cmd == "select_channel_tab":
+        channel = sys.argv[2]
+        target, _ = select_target_frame()
+        if target is None:
+            print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
+            return 1
+        tabs = []
+        collect_browser_tabs(target, 0, 16, tabs)
+        candidates = []
+        for idx_ord, (acc, title, states) in enumerate(tabs):
+            if "selected" in states:
+                continue
+            rank = match_channel_tab_rank(channel, title)
+            if rank is not None:
+                candidates.append((rank, idx_ord, acc, title))
+        if not candidates:
+            print(json.dumps({"ok": True, "matched": False}))
+            return 0
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        _, _, chosen_acc, chosen_title = candidates[0]
+        bbox = node_bbox(chosen_acc)
+        acted = False
+        try:
+            act = chosen_acc.queryAction()
+            if act.nActions > 0:
+                acted = bool(act.doAction(0))
+        except Exception:
+            acted = False
+        print(
+            json.dumps(
+                {"ok": True, "matched": True, "do_action": acted, "bbox": bbox, "title": chosen_title},
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if cmd == "focus_address":
+        target, _ = select_target_frame()
+        if target is None:
+            print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
+            return 1
+        addr = find_address_bar(target, 0, 28)
+        if addr is None:
+            print(json.dumps({"ok": False, "reason": "NO_ADDRESS_BAR"}))
+            return 1
+        bbox = node_bbox(addr)
+        focused = False
+        try:
+            focused = bool(addr.queryComponent().grabFocus())
+        except Exception:
+            focused = False
+        print(json.dumps({"ok": True, "focused": focused, "bbox": bbox}))
+        return 0
+    if cmd == "download_receipt":
+        print(json.dumps({"ok": True, "do_action": activate_receipt(*sys.argv[2:])}))
+        return 0
+    if cmd == "act":
+        idx = int(sys.argv[2])
+        mode = sys.argv[3]
+        target, _ = select_target_frame()
+        if target is None:
+            print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
+            return 1
+        verified_editor = mode == "click" and len(sys.argv) == 7
+        original_click = verified_editor and sys.argv[4] == "menu item"
+        acc = None if idx < 0 else find_control_by_index(target, 0, 28, False, idx, [0], original_click, verified_editor=verified_editor)
+        if verified_editor and acc is None:
+            print(json.dumps({"ok": True, "do_action": False}))
+            return 0
+        if acc is None:
+            print(json.dumps({"ok": False, "reason": "INDEX_OUT_OF_RANGE"}))
+            return 1
+        bbox = node_bbox(acc)
+        if mode == "focus":
+            focused = False
+            try:
+                focused = bool(acc.queryComponent().grabFocus())
+            except Exception:
+                focused = False
+            print(json.dumps({"ok": True, "focused": focused, "bbox": bbox}))
+            return 0
+        if mode == "click":
+            if len(sys.argv) == 7:
+                addr = find_address_bar(target, 0, 28)
+                url = node_text(addr).strip() if addr is not None else ""
+                page = re.split(r"[?#]", url, maxsplit=1)[0].removeprefix("https://").rstrip("/")
+                if page != sys.argv[6] or (acc.getRoleName(), acc.name) != tuple(sys.argv[4:6]):
+                    print(json.dumps({"ok": True, "do_action": False}))
+                    return 0
+            if original_click and (
+                acc.name.casefold() not in ORIGINAL_LABELS
+                or not {"enabled", "sensitive"} <= set(node_states(acc))
+                or any(value.strip().casefold() not in ORIGINAL_FIELDS
+                       for value in (node_text(acc, full=True), acc.description or ""))
+            ):
+                print(json.dumps({"ok": True, "do_action": False}))
+                return 0
+            acted = False
+            action_attempted = False
+            try:
+                act = acc.queryAction()
+                if act.nActions > 0:
+                    action_attempted = True
+                    acted = bool(act.doAction(0))
+            except Exception:
+                acted = False
+            print(json.dumps({"ok": True, "do_action": acted, "action_attempted": action_attempted, "bbox": bbox}))
+            return 0
+    print(json.dumps({"ok": False, "reason": "UNKNOWN_CMD"}))
+    return 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+def _normalize_number(value: float) -> int | float:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"Invalid credit value: {value}")
+    as_int = int(round(value))
+    if abs(value - as_int) < 1e-9:
+        return as_int
+    return round(value, 4)
+
+
+def _parse_credit_number(raw: str) -> int | float:
+    return _normalize_number(float(raw.replace(",", "").strip()))
+
+
+def _is_disallowed_model_label(label: str) -> bool:
+    low = label.lower()
+    return any(bad in low for bad in _DISALLOWED_MODEL_LABEL_MARKERS)
+
+
+def _find_matching_prompt_entries(controls: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    matched: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        if ctrl.get("role") != "entry":
+            continue
+        if "sensitive" not in ctrl.get("states", []):
+            continue
+        name = str(ctrl.get("name", "")).strip()
+        name_low = name.lower()
+        if name_low in _EXCLUDED_ENTRY_NAMES or any(bad in name_low for bad in ("可编辑文本", "搜索", "search bar")):
+            continue
+        label = f"{name} {ctrl.get('description', '')}".strip().lower()
+        if any(kw in label for kw in _PROMPT_ENTRY_KEYWORDS):
+            matched.append(ctrl)
+    # 真实 Flow 主提示词框带 multi line；项目名/搜索框为 single line
+    matched.sort(key=lambda c: 0 if "multi line" in c.get("states", []) else 1)
+    return matched
+
+
+def _find_model_family_button(controls: list[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    for ctrl in controls:
+        if ctrl.get("role") not in ("button", "push button", "combo box"):
+            continue
+        if "enabled" not in ctrl.get("states", []):
+            continue
+        label = f"{ctrl.get('name', '')} {ctrl.get('text', '')} {ctrl.get('description', '')}".strip().lower()
+        if any(kw in label for kw in ("选择模型系列", "select model", "model family", "choose model")):
+            return ctrl
+    return None
+
+
+def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Mapping[str, Any] | None, bool]:
+    # 1) 优先匹配主提示框设置弹层触发器，排除顶栏“设置/查看设置”和账号入口
+    for ctrl in controls:
+        if ctrl.get("role") not in ("button", "push button", "toggle button"):
+            continue
+        states = set(ctrl.get("states", []))
+        if "enabled" not in states:
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        text_raw = str(ctrl.get("text", "")).strip()
+        desc_low = str(ctrl.get("description", "")).strip().lower()
+        label_low = f"{name_low} {text_raw.lower()}"
+        if any(bad in desc_low for bad in ("查看设置", "view settings", "account", "账号")):
+            continue
+        if any(bad in label_low for bad in ("generate", "create", "download", "chrome", "开始生成")):
+            continue
+        if "设置触发器" in name_low or "settings trigger" in name_low:
+            return ctrl, True
+        if ({"has popup", "expandable"} & states) and _TRIGGER_MODE_SUMMARY_RE.search(text_raw):
+            return ctrl, True
+
+    # 2) 兼容内联合成页的 Settings 展开按钮
+    for ctrl in controls:
+        if ctrl.get("role") not in ("button", "push button", "toggle button"):
+            continue
+        if "enabled" not in ctrl.get("states", []):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        text_low = str(ctrl.get("text", "")).strip().lower()
+        desc_low = str(ctrl.get("description", "")).strip().lower()
+        label_low = f"{name_low} {text_low} {desc_low}"
+        if any(bad in desc_low for bad in ("查看设置", "view settings", "account", "账号", "添加素材", "更多选项")):
+            continue
+        if any(
+            bad in f"{name_low} {text_low}"
+            for bad in ("generate", "create", "download", "chrome", "开始生成", "过滤", "排序", "更多", "添加", "账号", "选择模型系列")
+        ):
+            continue
+        if any(kw in label_low for kw in ("settings", "model", "tune", "options", "设置", "参数", "模型")):
+            return ctrl, False
+    return None, False
+
+
+def _is_settings_popover_open(snap: Mapping[str, Any]) -> bool:
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    if _find_model_family_button(controls) is not None:
+        return True
+    return any(
+        c.get("role") in ("radio button", "toggle button")
+        and _EXACT_OUTPUT_X_RE.match(str(c.get("name", "")).strip()) is not None
+        for c in controls
+    )
+
+
+def _extract_observed_video_duration_seconds(snap: Mapping[str, Any]) -> int | None:
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    # 优先检查已选中的时长单选或设置触发器摘要文本
+    for ctrl in controls:
+        states = set(ctrl.get("states", []))
+        if ctrl.get("role") in ("radio button", "toggle button") and ({"selected", "checked", "pressed"} & states):
+            label = f"{ctrl.get('name', '')} {ctrl.get('text', '')}".strip()
+            for pat in _DURATION_PATTERNS:
+                m = pat.search(label)
+                if m:
+                    return int(m.group(1))
+    for ctrl in controls:
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        if "设置触发器" in name_low or "settings trigger" in name_low:
+            txt = str(ctrl.get("text", "")).strip()
+            for pat in _DURATION_PATTERNS:
+                m = pat.search(txt)
+                if m:
+                    return int(m.group(1))
+    for text in snap.get("texts", []):
+        if not isinstance(text, str):
+            continue
+        for pat in _DURATION_PATTERNS:
+            m = pat.search(text)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def _matches_omni_12_flash_popover_signature(snap: Mapping[str, Any]) -> bool:
+    """正向核验设置弹层特征确实对应 Omni 1.2 Flash（排除 Omni 1.1 Flash 与 Veo 3.1 系列）。
+
+    依据北京实测：Omni 1.2 Flash 分辨率区存在 720p radio、时长区无任何「N 秒」radio，
+    且弹层文本同时出现「时长」（非仅「视频时长」）与固定「8 秒」。
+    """
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    has_720p_radio = False
+    for ctrl in controls:
+        if ctrl.get("role") not in ("radio button", "toggle button"):
+            continue
+        name_raw = str(ctrl.get("name", "")).strip()
+        text_raw = str(ctrl.get("text", "")).strip()
+        name_low = name_raw.lower()
+        if name_low == "720p" or name_low.startswith("720p "):
+            has_720p_radio = True
+        for cand in (name_raw, text_raw):
+            if cand and _DURATION_RADIO_NAME_RE.match(cand):
+                return False
+    if not has_720p_radio:
+        return False
+
+    has_duration_label = False
+    has_eight_sec_text = False
+    for raw in snap.get("texts", []):
+        if not isinstance(raw, str):
+            continue
+        stripped = raw.strip()
+        if not stripped or "·" in stripped:
+            continue
+        if _OMNI12_DURATION_LABEL_RE.search(stripped):
+            has_duration_label = True
+        if _OMNI12_EIGHT_SEC_RE.search(stripped):
+            has_eight_sec_text = True
+    return has_duration_label and has_eight_sec_text
+
+
+def has_recaptcha_service_unreachable(snapshot: Mapping[str, Any]) -> bool:
+    texts = [str(t) for t in snapshot.get("texts", []) if isinstance(t, str)]
+    joined_lower = "\n".join(texts).lower()
+    return any(tok in joined_lower for tok in _RECAPTCHA_UNREACHABLE_MARKERS)
+
+
+def _project_route(snap: Mapping[str, Any]) -> tuple[str, str | None] | None:
+    # Chromium 的地址栏会省略 HTTPS，显式 HTTP 与非官方路径均不能作为归属证据。
+    route = re.fullmatch(
+        r"(?:https://)?flow\.google\.com/project/([A-Za-z0-9_-]+)(?:/edit/([A-Za-z0-9_-]+))?/?(?:[?#][^\s]*)?",
+        snap.get("address_url", ""),
+    )
+    return (route[1], route[2]) if route else None
+
+
+def _url_matches_channel(current_url: str, target_url: str) -> bool:
+    raw = current_url.strip()
+    if not raw:
+        return False
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    cur = urllib.parse.urlsplit(raw)
+    tgt = urllib.parse.urlsplit(target_url)
+    if cur.netloc.lower() != tgt.netloc.lower():
+        return False
+    tgt_path = tgt.path.rstrip("/")
+    if not tgt_path:
+        return True
+    return cur.path == tgt_path or cur.path.startswith(f"{tgt_path}/")
+
+
+def _is_google_auth_url(current_url: str) -> bool:
+    raw = current_url.strip()
+    if not raw:
+        return False
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    parsed = urllib.parse.urlsplit(raw)
+    host = parsed.netloc.lower()
+    path = parsed.path.lower()
+    return (
+        host == "accounts.google.com"
+        or host.endswith(".accounts.google.com")
+        or "/servicelogin" in path
+        or "/signin" in path
+    )
+
+
+def resolve_target_model_labels(channel: str, model_id: str) -> tuple[str, ...]:
+    """Validate requested `model_id` against retired models and return required visible UI labels."""
+    norm = model_id.strip().lower()
+    if not norm:
+        raise UiDriverError("INVALID_INPUT", not_submitted=True)
+    if any(ret in norm for ret in _RETIRED_MODEL_PATTERNS):
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+    if "lite" in norm:
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    if channel == "flow_video":
+        if norm not in FLOW_VIDEO_MODEL_IDS:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        return _VIDEO_MODEL_DISPLAY_TARGETS[norm]
+    if channel == "flow_music":
+        if norm not in FLOW_MUSIC_MODEL_IDS:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        return _MUSIC_MODEL_DISPLAY_TARGETS[norm]
+    raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
+
+def verify_active_model_in_snapshot(
+    snapshot: Mapping[str, Any],
+    *,
+    channel: str,
+    model_id: str,
+) -> str:
+    """Verify the visible Settings / composer active model matches `model_id` and is NEVER a `Lite` substitute."""
+    acceptable = resolve_target_model_labels(channel, model_id)
+    controls = [c for c in snapshot.get("controls", []) if isinstance(c, Mapping)]
+    texts = [str(t) for t in snapshot.get("texts", []) if isinstance(t, str)]
+
+    # 1) 检查处于选中态的模型选项控件：若当前选中的是 Lite 或已退役/即将停用模型，立即拦截
+    for ctrl in controls:
+        states = set(ctrl.get("states", []))
+        if not ({"selected", "checked", "pressed"} & states):
+            continue
+        label = f"{ctrl.get('name', '')} {ctrl.get('text', '')}".strip()
+        low = label.lower()
+        if any(k in low for k in ("omni", "veo", "lyria")):
+            if _is_disallowed_model_label(low):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            for want in acceptable:
+                if want in low:
+                    return label
+
+    # 2) 检查提示框 / Settings 按钮或状态栏上的当前活动模型标识（如 "Model: Omni 1.2 Flash"）
+    candidates = [
+        *[f"{c.get('name', '')} {c.get('text', '')}".strip() for c in controls if c.get("role") in ("button", "push button", "combo box")],
+        *texts,
+    ]
+    for line in candidates:
+        low = line.lower()
+        if not any(k in low for k in ("omni", "veo", "lyria", "model")):
+            continue
+        if any(
+            marker in low
+            for marker in ("active model", "current model", "selected model", "model:", "模型:", "模型：")
+        ):
+            if _is_disallowed_model_label(low):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        if channel == "flow_music" and not re.match(
+            r"^(?:(?:(?:active|current|selected)\s+)?model|(?:当前|已选)?模型)(?:\s*[:：]\s*|\s+)lyria\b", low
+        ):
+            continue
+        for want in acceptable:
+            if want in low and not _is_disallowed_model_label(low):
+                return line
+
+    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+
+def check_auth_and_region_gates(snapshot: Mapping[str, Any], *, not_submitted: bool) -> None:
+    """Fail-fast on Google sign-in walls, account chooser, interactive CAPTCHAs, Google One opt-in, or region blocks."""
+    address_url = str(snapshot.get("address_url") or "")
+    if _is_google_auth_url(address_url):
+        raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+
+    texts = [str(t) for t in snapshot.get("texts", []) if isinstance(t, str)]
+    controls = [c for c in snapshot.get("controls", []) if isinstance(c, Mapping)]
+    joined_lower = "\n".join(texts).lower()
+
+    auth_triggers = (
+        "signed out",
+        "choose an account",
+        "verify it's you",
+        "confirm you're not a robot",
+        "i'm not a robot",
+        "complete the captcha",
+        "solve the captcha",
+        "security check",
+        "enable google one benefits",
+        "opt in to google one benefits",
+        "sign in to continue",
+        "log in to continue",
+        "账号已退出",
+        "请先登录",
+        "进行人机身份验证",
+        "验证您不是机器人",
+    )
+    if any(tok in joined_lower for tok in auth_triggers):
+        raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+
+    has_prompt_entry = bool(_find_matching_prompt_entries(controls))
+    if "recaptcha" in joined_lower and not has_prompt_entry:
+        raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+
+    has_login_cta = any(
+        c.get("role") in ("button", "push button", "link")
+        and any(
+            kw in f"{c.get('name', '')} {c.get('text', '')}".lower()
+            for kw in ("sign in", "log in", "sign in with google", "get started", "create with google flow", "登录")
+        )
+        for c in controls
+    )
+    if has_login_cta and not has_prompt_entry:
+        raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+
+    region_triggers = (
+        "not available in your country",
+        "isn't available in your country",
+        "not available in your region",
+        "unsupported region",
+        "当前地区不支持",
+        "所在地区暂不可用",
+    )
+    if any(tok in joined_lower for tok in region_triggers):
+        raise UiDriverError("REGION_UNSUPPORTED", not_submitted=not_submitted)
+
+
+def _find_generate_control(snapshot: Mapping[str, Any], *, allow_disabled: bool = False) -> Mapping[str, Any] | None:
+    card_controls = {i for card in snapshot.get("cards", []) for i in card.get("control_indices", [])}
+    fallback = None
+    for ctrl in snapshot.get("controls", []):
+        if not isinstance(ctrl, Mapping) or ctrl.get("role") not in ("button", "push button"):
+            continue
+        if ctrl.get("index") in card_controls:
+            continue
+        if not allow_disabled and not {"enabled", "sensitive"}.issubset(ctrl.get("states", [])):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        label = f"{name_low} {ctrl.get('text', '')}".strip().lower()
+        if any(bad in label for bad in ("download", "创建集合", "创建工具", "create with google flow", "设置触发器")):
+            continue
+        if name_low == "开始生成":
+            return ctrl
+        if fallback is None and any(kw in label for kw in ("generate", "create", "生成", "制作")):
+            fallback = ctrl
+    return fallback
+
+
+def _music_generation_credits(button: Mapping[str, Any]) -> int | float | None:
+    prices = set()
+    generation_action = False
+    excluded_markers = (*_MUSIC_NON_OPERATION_MARKERS, "download price", "download cost", "download fee",
+                        "下载价格", "下载费用", "下载成本", "下载消耗")
+    for field in ("name", "text", "description"):
+        label = str(button.get(field, "")).strip().lower()
+        if any(marker in label for marker in excluded_markers):
+            return None
+        action = _MUSIC_GENERATE_ACTION_RE.match(label)
+        cost_text = label[action.end():] if action else label
+        cost_text = cost_text.strip().removeprefix("- ").strip(" \t\n:：·—–|()（）")
+        cost = _MUSIC_OPERATION_COST_RE.fullmatch(cost_text)
+        if field != "description" and action and (not cost_text or cost):
+            generation_action = True
+        if cost and (action or cost["label"]):
+            prices.add(_parse_credit_number(cost["credits"]))
+    return prices.pop() if generation_action and len(prices) == 1 else None
+
+
+def _video_generation_credits(
+    texts: list[str], controls: list[Mapping[str, Any]], observed_balance: int | float | None,
+) -> int | float | None:
+    has_cost_context = any(any(mk in t.lower() for mk in _COST_CONTEXT_MARKERS) for t in texts)
+
+    credits: int | float | None = None
+    for ctrl in controls:
+        if ctrl.get("role") not in ("button", "push button"):
+            continue
+        label = f"{ctrl.get('name', '')} {ctrl.get('text', '')} {ctrl.get('description', '')}".strip()
+        low = label.lower()
+        if any(bad in low for bad in _APPROX_BUNDLE_MARKERS) or any(bal in low for bal in _BALANCE_EXCLUDE_MARKERS):
+            continue
+        for pat in _GENERATE_COST_PATTERNS:
+            m = pat.search(label)
+            if m:
+                credits = _parse_credit_number(m.group(1))
+                break
+        if credits is not None:
+            break
+
+    # 真实 Flow 设置弹层：在「生成将消耗」/「This generation will cost」语境下读取 link/button 的点数标签（如 `24 个点数`）
+    if credits is None and has_cost_context:
+        for ctrl in controls:
+            if ctrl.get("role") not in ("link", "button", "push button"):
+                continue
+            for cand in (str(ctrl.get("name", "")).strip(), str(ctrl.get("text", "")).strip()):
+                if not cand:
+                    continue
+                low = cand.lower()
+                if any(bad in low for bad in _APPROX_BUNDLE_MARKERS) or any(bal in low for bal in _BALANCE_EXCLUDE_MARKERS):
+                    continue
+                m = _CONTEXT_COST_CHIP_RE.match(cand)
+                if m:
+                    val = _parse_credit_number(m.group(1))
+                    if observed_balance is None or val != observed_balance:
+                        credits = val
+                        break
+            if credits is not None:
+                break
+
+    if credits is None:
+        for text in texts:
+            low = text.lower()
+            if any(bad in low for bad in _APPROX_BUNDLE_MARKERS):
+                continue
+            if any(bal_kw in low for bal_kw in _BALANCE_EXCLUDE_MARKERS):
+                continue
+            for pat in _GENERATE_COST_PATTERNS:
+                m = pat.search(text)
+                if m:
+                    credits = _parse_credit_number(m.group(1))
+                    break
+            if credits is not None:
+                break
+
+    if credits is None:
+        chip_re = _CONTEXT_COST_CHIP_RE if has_cost_context else _STANDALONE_CREDIT_CHIP_RE
+        for text in texts:
+            low = text.lower()
+            if any(bad in low for bad in _APPROX_BUNDLE_MARKERS) or any(bal in low for bal in _BALANCE_EXCLUDE_MARKERS):
+                continue
+            m = chip_re.match(text)
+            if m:
+                val = _parse_credit_number(m.group(1))
+                if observed_balance is None or val != observed_balance:
+                    credits = val
+                    break
+
+    return credits
+
+
+def extract_verifiable_quote(
+    snapshot: Mapping[str, Any],
+    *,
+    channel: str,
+    model_id: str,
+    verified_model_label: str | None = None,
+) -> dict[str, Any]:
+    """Parse real total operation credits, active model, balance, and output count from visible UI.
+
+    Strictly rejects approximate/monthly plan strings (e.g. "~6000 songs") and Lite/retired model spoofing.
+    """
+    check_auth_and_region_gates(snapshot, not_submitted=True)
+    texts = [str(t) for t in snapshot.get("texts", []) if isinstance(t, str)]
+    controls = [c for c in snapshot.get("controls", []) if isinstance(c, Mapping)]
+
+    if verified_model_label is None:
+        verified_model = verify_active_model_in_snapshot(snapshot, channel=channel, model_id=model_id)
+    else:
+        resolve_target_model_labels(channel, model_id)
+        if _is_disallowed_model_label(verified_model_label):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        for ctrl in controls:
+            states = set(ctrl.get("states", []))
+            if not ({"selected", "checked", "pressed"} & states):
+                continue
+            label = f"{ctrl.get('name', '')} {ctrl.get('text', '')}".strip()
+            low = label.lower()
+            if any(k in low for k in ("omni", "veo", "lyria")) and _is_disallowed_model_label(low):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        verified_model = verified_model_label
+
+    observed_balance = _extract_observed_balance(snapshot)
+    if channel == "flow_music":
+        button = _find_generate_control(snapshot)
+        if button is None:
+            # 空提示框的生成按钮可能尚未启用，但按钮上的明确总价仍可用于报价。
+            button = _find_generate_control(snapshot, allow_disabled=True)
+        credits = _music_generation_credits(button) if button is not None else None
+    else:
+        credits = _video_generation_credits(texts, controls, observed_balance)
+    if credits is None:
+        raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+
+    observed_outputs: int | None = None
+    for ctrl in controls:
+        states = set(ctrl.get("states", []))
+        if ({"selected", "checked", "pressed"} & states) and ctrl.get("role") in (
+            "radio button",
+            "toggle button",
+            "menu item",
+            "list item",
+            "page tab",
+            "button",
+            "push button",
+        ):
+            name_str = str(ctrl.get("name", "")).strip()
+            text_str = str(ctrl.get("text", "")).strip()
+            for cand in (name_str, text_str):
+                xm = _EXACT_OUTPUT_X_RE.match(cand)
+                if xm:
+                    observed_outputs = int(xm.group(1))
+                    break
+            if observed_outputs is not None:
+                break
+            label = f"{name_str} {text_str}"
+            for pat in _OUTPUT_COUNT_PATTERNS:
+                m = pat.search(label)
+                if m:
+                    observed_outputs = int(m.group(1))
+                    break
+        if observed_outputs is not None:
+            break
+
+    # 兜底：从设置触发器摘要 `(\d+\s*秒|\d+s)\s*x([1-8])` 读取当前输出份数
+    if observed_outputs is None:
+        for ctrl in controls:
+            name_low = str(ctrl.get("name", "")).strip().lower()
+            if "设置触发器" in name_low or "settings trigger" in name_low:
+                m = _TRIGGER_SUMMARY_OUTPUT_RE.search(str(ctrl.get("text", "")))
+                if m:
+                    observed_outputs = int(m.group(1))
+                    break
+
+    if observed_outputs is None:
+        for text in texts:
+            tm = _TRIGGER_SUMMARY_OUTPUT_RE.search(text)
+            if tm:
+                observed_outputs = int(tm.group(1))
+                break
+            for pat in _OUTPUT_COUNT_PATTERNS:
+                m = pat.search(text)
+                if m:
+                    observed_outputs = int(m.group(1))
+                    break
+            if observed_outputs is not None:
+                break
+
+    return {
+        "credits": credits,
+        "observed_balance": observed_balance,
+        "observed_output_count": observed_outputs,
+        "verified_model_label": verified_model,
+    }
+
+
+def _classify_failure_code(texts: list[str], *, exclude_unreachable_banner: bool = False) -> str | None:
+    filtered: list[str] = []
+    for raw in texts:
+        low = raw.strip().lower()
+        if not low:
+            continue
+        if any(benign in low for benign in _BENIGN_DISCLAIMER_MARKERS):
+            continue
+        if exclude_unreachable_banner and any(banner in low for banner in _RECAPTCHA_UNREACHABLE_MARKERS):
+            continue
+        filtered.append(low)
+    if not filtered:
+        return None
+    joined_lower = "\n".join(filtered)
+    if any(tok in joined_lower for tok in _POLICY_BLOCKED_MARKERS):
+        return "POLICY_BLOCKED"
+    if any(tok in joined_lower for tok in _RATE_LIMITED_MARKERS):
+        return "RATE_LIMITED"
+    if any(tok in joined_lower for tok in _VERIFICATION_REJECTED_MARKERS):
+        return "PROVIDER_REJECTED"
+    if any(tok in joined_lower for tok in _GENERATION_FAILED_MARKERS):
+        return "GENERATION_FAILED"
+    return None
+
+
+def _detect_post_click_page_failure(
+    snap: Mapping[str, Any],
+    meta_record: Mapping[str, Any] | None,
+) -> str | None:
+    """Detect newly appeared page-level failure toast/alert after click when no receipt card exists.
+
+    Strictly compares against local `pre_click_texts` and excludes the persistent reCAPTCHA-unreachable
+    banner so slow card rendering or the pre-existing banner alone never false-fails a submitted attempt.
+    """
+    if meta_record is None:
+        return None
+    pre_raw = meta_record.get("pre_click_texts")
+    if not isinstance(pre_raw, list):
+        return None
+    pre_set = {str(t).strip() for t in pre_raw if isinstance(t, str) and t.strip()}
+    if not pre_set:
+        return None
+    card_texts = {
+        t.strip() for card in snap.get("cards", [])
+        for t in (card.get("name", ""), *card.get("texts", [])) if isinstance(t, str)
+    }
+    prompt_raw = meta_record.get("prompt_snippet")
+    prompt_snippet = prompt_raw.strip() if isinstance(prompt_raw, str) else ""
+    new_texts = [
+        t.strip()
+        for t in snap.get("texts", [])
+        if isinstance(t, str)
+        and t.strip()
+        and t.strip() not in pre_set
+        and t.strip() not in card_texts
+        and (not prompt_snippet or t.strip() != prompt_snippet)
+    ]
+    return _classify_failure_code(new_texts, exclude_unreachable_banner=True)
+
+
+def inspect_card_status(
+    card: Mapping[str, Any],
+    all_controls: list[Mapping[str, Any]],
+    *,
+    formats: tuple[str, ...] = (),
+    page_url: str = "",
+) -> dict[str, Any]:
+    """Classify status strictly within ONE bound receipt card (never mixing across unrelated cards)."""
+    if card.get("receipt_incomplete"):
+        return {"state": "unknown", "code": None, "download_controls": []}
+    texts = [str(t) for t in card.get("texts", []) if isinstance(t, str)]
+    joined_lower = "\n".join(texts).lower()
+    indices = [int(i) for i in card.get("control_indices", []) if isinstance(i, int) and 0 <= int(i) < len(all_controls)]
+    card_controls = [all_controls[i] for i in indices]
+
+    fail_code = _classify_failure_code(texts, exclude_unreachable_banner=False)
+    if fail_code is None and any(t.strip().lower() in ("失败", "failed") for t in texts):
+        fail_code = "GENERATION_FAILED"
+    if fail_code is not None:
+        return {"state": "failed", "code": fail_code, "download_controls": []}
+
+    if _receipt_has_unassigned_fee(texts):
+        return {"state": "unknown", "code": None, "download_controls": []}
+
+    dl_controls = []
+    if not card.get("is_grid_tile") and page_url:
+        for ctrl in card_controls:
+            name = ctrl.get("name", "").casefold()
+            for fmt in formats:
+                if (name in _RECEIPT_LABELS[fmt] and not ctrl.get("in_grid")
+                        and ctrl.get("role") in ("button", "push button", "link", "menu item")
+                        and {"enabled", "sensitive"} <= set(ctrl["states"])
+                        and all(ctrl.get(key, "").strip().casefold() in ("", name) for key in ("text", "description"))):
+                    dl_controls.append({**ctrl, "receipt_id": card["card_id"], "receipt_url": page_url, "format": fmt})
+    if len(dl_controls) == 1:
+        return {"state": "succeeded", "code": None, "download_controls": dl_controls}
+
+    if any(
+        tok in joined_lower
+        for tok in ("generating", "creating", "queued", "rendering", "in progress", "submitted", "生成中", "排队中", "渲染中")
+    ):
+        return {"state": "submitted", "code": None, "download_controls": []}
+
+    return {"state": "unknown", "code": None, "download_controls": []}
+
+
+def _card_matches_prompt(card: Mapping[str, Any], snippet: str) -> bool:
+    name = card.get("name", "")
+    labels = (name, *card.get("texts", []))
+    if card.get("is_grid_tile"):
+        labels = (name,)  # 网格卡的名称就是该卡的提示，卡内错误和按钮文案不属于提示。
+    wanted = snippet.strip().casefold()
+    for label in labels:
+        prompt = re.sub(r"^(?:prompt|提示词)\s*[:：]\s*", "", label.strip().casefold())
+        if prompt == wanted or (len(snippet) == _PROMPT_SNIPPET_LENGTH and prompt.startswith(wanted)):
+            return True
+    return False
+
+
+def _extract_observed_balance(snapshot: Mapping[str, Any]) -> int | float | None:
+    for text in snapshot.get("texts", []):
+        if not isinstance(text, str) or any(bad in text.lower() for bad in _APPROX_BUNDLE_MARKERS):
+            continue
+        for pat in _BALANCE_PATTERNS:
+            m = pat.search(text)
+            if m:
+                return _parse_credit_number(m.group(1))
+    return None
+
+
+class OfficialFlowUiDriver:
+    """Drives the persistent Chromium sidecar through visible X11 + AT-SPI2 controls only."""
+
+    def __init__(
+        self,
+        *,
+        state_dir: pathlib.Path,
+        media_root: pathlib.Path,
+        profile: str = DEFAULT_PROFILE,
+        home_override: str | None = None,
+        channel_urls: Mapping[str, str] | None = None,
+        atspi_python: str = "/usr/bin/python3",
+        page_ready_timeout_s: float = 25.0,
+        download_timeout_s: float = 60.0,
+        atspi_timeout_s: float = 20.0,
+    ) -> None:
+        self._home = resolve_home(home_override)
+        self._profile = profile
+        self._profile_dir = resolve_profile_dir(profile, home_override)
+        self._browser_downloads_dir = self._home / "downloads"
+        self._state_dir = state_dir.resolve()
+        self._media_root = media_root.resolve()
+        self._attempts_dir = self._state_dir / "ui_attempts"
+        self._attempts_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self._attempts_dir, 0o700)
+        self._urls: dict[str, str] = dict(PRODUCTION_CHANNEL_URLS if channel_urls is None else channel_urls)
+        if set(self._urls.keys()) != {"flow_video", "flow_music"}:
+            raise ValueError("channel_urls must define exactly flow_video and flow_music")
+        self._atspi_python = atspi_python
+        self._page_ready_timeout_s = page_ready_timeout_s
+        self._download_timeout_s = download_timeout_s
+        self._atspi_timeout_s = atspi_timeout_s
+
+    def _channel_url(self, channel: str) -> str:
+        if channel not in self._urls:
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+        return self._urls[channel]
+
+    def _attempt_meta_path(self, attempt_id: str) -> pathlib.Path:
+        digest = hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()[:28]
+        return self._attempts_dir / f"{digest}.json"
+
+    def _load_attempt_meta(self, attempt_id: str) -> dict[str, Any] | None:
+        path = self._attempt_meta_path(attempt_id)
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _save_attempt_meta(self, attempt_id: str, payload: dict[str, Any]) -> None:
+        path = self._attempt_meta_path(attempt_id)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+
+    def _ui_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":99")
+        runtime_dir = env.get("XDG_RUNTIME_DIR") or "/run/flow-browser"
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime_dir}/bus")
+        return env
+
+    def _ensure_browser_alive(self, *, not_submitted: bool) -> None:
+        if not browser_main_pids(self._profile_dir):
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+
+    def _run_atspi(self, *args: str, not_submitted: bool) -> dict[str, Any]:
+        try:
+            proc = subprocess.run(
+                [self._atspi_python, "-c", _ATSPI_HELPER_SCRIPT, *args],
+                capture_output=True,
+                text=True,
+                env=self._ui_env(),
+                timeout=self._atspi_timeout_s,
+                check=False,
+            )
+            raw = proc.stdout.strip()
+            if not raw:
+                raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+            data = json.loads(raw.splitlines()[-1])
+        except (subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
+        if not data.get("ok"):
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+        return data
+
+    def _snapshot(self, *, not_submitted: bool) -> dict[str, Any]:
+        self._ensure_browser_alive(not_submitted=not_submitted)
+        return self._run_atspi("snapshot", not_submitted=not_submitted)
+
+    def _paste_text(self, text: str) -> None:
+        env = self._ui_env()
+        subprocess.run(
+            ["xclip", "-selection", "clipboard"],
+            input=text.encode("utf-8"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=5,
+            check=True,
+        )
+        subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", "ctrl+a", "BackSpace", "ctrl+v"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=5,
+            check=True,
+        )
+
+    def _click_bbox(self, bbox: list[Any]) -> None:
+        cx = int(bbox[0]) + int(bbox[2]) // 2
+        cy = int(bbox[1]) + int(bbox[3]) // 2
+        subprocess.run(
+            ["xdotool", "mousemove", str(cx), str(cy), "click", "1"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=self._ui_env(),
+            timeout=5,
+            check=True,
+        )
+
+    def _press_escape(self) -> None:
+        subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", "Escape"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=self._ui_env(),
+            timeout=5,
+            check=True,
+        )
+
+    def _click_control(self, ctrl: Mapping[str, Any], *, not_submitted: bool, submitting: bool = False) -> None:
+        if "receipt_id" in ctrl:
+            res = self._run_atspi(
+                "download_receipt", ctrl["receipt_id"], ctrl["receipt_url"], str(ctrl["index"]),
+                ctrl["role"], ctrl["name"], ctrl["format"], not_submitted=False,
+            )
+            if not res.get("do_action"):
+                raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+            return
+        if "verified_editor" in ctrl:
+            res = self._run_atspi(
+                "act", str(ctrl["index"]), "click", ctrl["role"], ctrl["name"], ctrl["verified_editor"],
+                not_submitted=False,
+            )
+            if not res.get("do_action"):
+                raise UiDriverError("BROWSER_UNAVAILABLE", state="unknown", not_submitted=False)
+            return
+        res = self._run_atspi("act", str(int(ctrl["index"])), "click", not_submitted=not_submitted)
+        if res.get("do_action"):
+            return
+        if submitting and res.get("action_attempted") is not False:
+            # doAction 已调用时，False 或丢失的回执都不能证明页面没有收到输入。
+            raise UiDriverError("BROWSER_UNAVAILABLE", state="unknown", not_submitted=False)
+        bbox = ctrl.get("bbox")
+        if isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0:
+            self._click_bbox(bbox)
+            return
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+
+    def _close_settings_popover(self, snap: dict[str, Any], *, not_submitted: bool) -> dict[str, Any]:
+        if not _is_settings_popover_open(snap):
+            return snap
+        self._press_escape()
+        deadline = time.monotonic() + 1.5
+        first_poll = True
+        while True:
+            if not first_poll:
+                time.sleep(0.15)
+            first_poll = False
+            snap = self._snapshot(not_submitted=not_submitted)
+            if not _is_settings_popover_open(snap) or time.monotonic() >= deadline:
+                return snap
+
+    def _click_radio_and_wait_checked(
+        self,
+        snap: dict[str, Any],
+        matcher: Any,
+        *,
+        wait_price_refresh: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        target = next((c for c in controls if matcher(c)), None)
+        if target is None:
+            return snap, False
+        if {"selected", "checked", "pressed"} & set(target.get("states", [])):
+            return snap, True
+        self._click_control(target, not_submitted=True)
+        deadline = time.monotonic() + 1.5
+        first_poll = True
+        while True:
+            if not first_poll:
+                time.sleep(0.15)
+            first_poll = False
+            snap = self._snapshot(not_submitted=True)
+            cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+            cur_target = next((c for c in cur_controls if matcher(c)), None)
+            if cur_target is not None and ({"selected", "checked", "pressed"} & set(cur_target.get("states", []))):
+                if wait_price_refresh:
+                    time.sleep(0.2)
+                    snap = self._snapshot(not_submitted=True)
+                return snap, True
+            if time.monotonic() >= deadline:
+                break
+        self._close_settings_popover(snap, not_submitted=True)
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _select_model_from_family_menu(
+        self,
+        snap: dict[str, Any],
+        *,
+        acceptable_models: tuple[str, ...],
+    ) -> tuple[dict[str, Any], str]:
+        # 前置拦截：若弹层内已有选中态模型控件命中 Lite 或停用/退役标签，立即关闭弹层并拒绝
+        for ctrl in snap.get("controls", []):
+            if not isinstance(ctrl, Mapping):
+                continue
+            states = set(ctrl.get("states", []))
+            if not ({"selected", "checked", "pressed"} & states):
+                continue
+            label = f"{ctrl.get('name', '')} {ctrl.get('text', '')}".strip()
+            low = label.lower()
+            if any(k in low for k in ("omni", "veo", "lyria")) and _is_disallowed_model_label(low):
+                self._close_settings_popover(snap, not_submitted=True)
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        model_btn = _find_model_family_button([c for c in snap.get("controls", []) if isinstance(c, Mapping)])
+        if model_btn is None:
+            self._close_settings_popover(snap, not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        self._click_control(model_btn, not_submitted=True)
+
+        def _model_menu_items(cur_snap: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+            items: list[Mapping[str, Any]] = []
+            for c in cur_snap.get("controls", []):
+                if not isinstance(c, Mapping) or c.get("role") != "menu item":
+                    continue
+                low = f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
+                if any(k in low for k in ("omni", "veo", "lyria")):
+                    items.append(c)
+            return items
+
+        menu_items: list[Mapping[str, Any]] = []
+        deadline = time.monotonic() + 1.5
+        first_poll = True
+        while True:
+            if not first_poll:
+                time.sleep(0.15)
+            first_poll = False
+            snap = self._snapshot(not_submitted=True)
+            menu_items = _model_menu_items(snap)
+            if menu_items or time.monotonic() >= deadline:
+                break
+
+        if not menu_items:
+            self._close_settings_popover(snap, not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        valid_matches: list[Mapping[str, Any]] = []
+        for item in menu_items:
+            states = set(item.get("states", []))
+            if "enabled" not in states or "showing" not in states:
+                continue
+            label = f"{item.get('name', '')} {item.get('text', '')}".strip()
+            low = label.lower()
+            if _is_disallowed_model_label(low):
+                continue
+            if any(want in low for want in acceptable_models):
+                valid_matches.append(item)
+
+        if len(valid_matches) != 1:
+            self._press_escape()
+            snap = self._snapshot(not_submitted=True)
+            self._close_settings_popover(snap, not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        target_item = valid_matches[0]
+        verified_label = str(target_item.get("name") or target_item.get("text") or "").strip()
+        self._click_control(target_item, not_submitted=True)
+
+        # 点击后确认二级菜单已关闭且设置弹层仍在，否则 Esc + CAPABILITY_UNAVAILABLE
+        close_deadline = time.monotonic() + 1.5
+        first_close = True
+        menu_closed = False
+        while True:
+            if not first_close:
+                time.sleep(0.15)
+            first_close = False
+            snap = self._snapshot(not_submitted=True)
+            if not _model_menu_items(snap) and _is_settings_popover_open(snap):
+                menu_closed = True
+                break
+            if time.monotonic() >= close_deadline:
+                break
+
+        if not menu_closed:
+            self._press_escape()
+            snap = self._snapshot(not_submitted=True)
+            self._close_settings_popover(snap, not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        return snap, verified_label
+
+    def _read_balance_from_account_panel(
+        self,
+        snap: dict[str, Any],
+        *,
+        not_submitted: bool,
+    ) -> tuple[int | float | None, dict[str, Any]]:
+        direct_bal = _extract_observed_balance(snap)
+        if direct_bal is not None:
+            return direct_bal, snap
+
+        controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        acct_btn = next(
+            (
+                c
+                for c in controls
+                if c.get("role") in ("button", "push button")
+                and "enabled" in c.get("states", [])
+                and any(
+                    kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
+                    for kw in ("账号详情", "account details", "google account")
+                )
+            ),
+            None,
+        )
+        if acct_btn is None:
+            return None, snap
+
+        self._click_control(acct_btn, not_submitted=not_submitted)
+        panel_snap = snap
+        bal: int | float | None = None
+        try:
+            deadline = time.monotonic() + 1.5
+            first_poll = True
+            while True:
+                if not first_poll:
+                    time.sleep(0.15)
+                first_poll = False
+                panel_snap = self._snapshot(not_submitted=not_submitted)
+                bal = _extract_observed_balance(panel_snap)
+                if bal is not None or time.monotonic() >= deadline:
+                    break
+        finally:
+            panel_controls = [c for c in panel_snap.get("controls", []) if isinstance(c, Mapping)]
+            close_btn = next(
+                (
+                    c
+                    for c in panel_controls
+                    if c.get("role") in ("button", "push button")
+                    and "enabled" in c.get("states", [])
+                    and any(
+                        kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
+                        for kw in ("关闭账号面板", "close account", "关闭账号")
+                    )
+                ),
+                None,
+            )
+            if close_btn is not None:
+                self._click_control(close_btn, not_submitted=not_submitted)
+            else:
+                self._press_escape()
+            snap = self._snapshot(not_submitted=not_submitted)
+        return bal, snap
+
+    def _navigate_to_channel(
+        self,
+        channel: str,
+        *,
+        preserve_if_same_origin: bool,
+        not_submitted: bool,
+    ) -> dict[str, Any]:
+        target_url = self._channel_url(channel)
+        snap = self._snapshot(not_submitted=not_submitted)
+        raw_cur = snap.get("address_url")
+        current_url = raw_cur if isinstance(raw_cur, str) else ""
+        if preserve_if_same_origin and _url_matches_channel(current_url, target_url) and snap.get("has_document"):
+            return snap
+
+        # 跨渠道切换优先复用已打开的目标渠道标签（如已有项目页标签），避免重复新开首页标签
+        if preserve_if_same_origin:
+            tab_res = self._run_atspi("select_channel_tab", channel, not_submitted=not_submitted)
+            if tab_res.get("matched"):
+                bbox = tab_res.get("bbox")
+                has_valid_bbox = isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0
+                clicked_bbox = False
+                if not tab_res.get("do_action") and has_valid_bbox:
+                    self._click_bbox(bbox)
+                    clicked_bbox = True
+                tab_start = time.monotonic()
+                tab_deadline = tab_start + 3.0
+                while time.monotonic() < tab_deadline:
+                    time.sleep(0.2)
+                    tab_snap = self._snapshot(not_submitted=not_submitted)
+                    raw_tab_url = tab_snap.get("address_url")
+                    cur = raw_tab_url if isinstance(raw_tab_url, str) else ""
+                    if (
+                        tab_snap.get("has_document")
+                        and not tab_snap.get("doc_busy")
+                        and _url_matches_channel(cur, target_url)
+                    ):
+                        return tab_snap
+                    if not clicked_bbox and has_valid_bbox and (time.monotonic() - tab_start) >= 0.6:
+                        self._click_bbox(bbox)
+                        clicked_bbox = True
+
+        browser_bin = detect_browser(os.environ.get("FLOW_BROWSER_CHANNEL"))
+        if not browser_bin:
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+
+        # 通过 Chromium 原生 ProcessSingleton 在同一常驻实例的前台标签页打开目标官方 URL（无 CDP，不依赖窗口焦点状态）
+        subprocess.run(
+            [browser_bin, f"--user-data-dir={self._profile_dir}", target_url],
+            env=self._ui_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+
+        deadline = time.monotonic() + self._page_ready_timeout_s
+        last_snap = snap
+        while time.monotonic() < deadline:
+            time.sleep(0.35)
+            last_snap = self._snapshot(not_submitted=not_submitted)
+            raw_last_url = last_snap.get("address_url")
+            cur = raw_last_url if isinstance(raw_last_url, str) else ""
+            if (
+                last_snap.get("has_document")
+                and not last_snap.get("doc_busy")
+                and (_url_matches_channel(cur, target_url) or _is_google_auth_url(cur))
+            ):
+                if len(last_snap.get("texts", [])) >= 1 or _is_google_auth_url(cur):
+                    return last_snap
+        return last_snap
+
+    def _ensure_settings_and_apply_parameters(
+        self,
+        snap: dict[str, Any],
+        *,
+        channel: str,
+        model_id: str,
+        parameters: Mapping[str, Any],
+        output_count: int,
+    ) -> tuple[dict[str, Any], str, bool]:
+        """Open prompt-box Settings if needed, explicitly select target model & parameters, and verify active model.
+
+        Returns `(snapshot, verified_model_label, is_popover)` so callers close popovers with Esc only on
+        popover-style official pages (never sending Esc on inline synthetic pages).
+        """
+        acceptable_models = resolve_target_model_labels(channel, model_id)
+        check_auth_and_region_gates(snap, not_submitted=True)
+
+        def has_model_option(cur_snap: Mapping[str, Any]) -> bool:
+            all_text = "\n".join(str(t).lower() for t in cur_snap.get("texts", []))
+            return any(want in all_text for want in acceptable_models)
+
+        controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        is_popover = _is_settings_popover_open(snap)
+        if not is_popover:
+            settings_btn, is_popover_trigger = _find_settings_trigger_button(controls)
+            if is_popover_trigger and settings_btn is not None:
+                is_popover = True
+                self._click_control(settings_btn, not_submitted=True)
+                deadline = time.monotonic() + 1.6
+                first_poll = True
+                while True:
+                    if not first_poll:
+                        time.sleep(0.15)
+                    first_poll = False
+                    snap = self._snapshot(not_submitted=True)
+                    if _is_settings_popover_open(snap) or time.monotonic() >= deadline:
+                        break
+                if not _is_settings_popover_open(snap):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            elif not has_model_option(snap) and settings_btn is not None:
+                self._click_control(settings_btn, not_submitted=True)
+                for i in range(8):
+                    if i > 0:
+                        time.sleep(0.2)
+                    snap = self._snapshot(not_submitted=True)
+                    if has_model_option(snap) or _is_settings_popover_open(snap):
+                        break
+                if _is_settings_popover_open(snap):
+                    is_popover = True
+
+        # 真实中文/多级弹层路径：先确保视频模式，再经两级「选择模型系列」核实唯一目标模型，再精确应用参数并核对固定时长
+        if is_popover:
+            if channel == "flow_video":
+                snap, _ = self._click_radio_and_wait_checked(
+                    snap,
+                    lambda c: c.get("role") in ("radio button", "toggle button")
+                    and "enabled" in c.get("states", [])
+                    and str(c.get("name", "")).strip().lower() in ("视频", "video"),
+                )
+
+            cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+            if _find_model_family_button(cur_controls) is not None:
+                snap, verified_model_label = self._select_model_from_family_menu(
+                    snap,
+                    acceptable_models=acceptable_models,
+                )
+                if channel == "flow_video" and model_id == "omni-flash-1.2":
+                    sig_deadline = time.monotonic() + 0.9
+                    while not _matches_omni_12_flash_popover_signature(snap):
+                        if time.monotonic() >= sig_deadline:
+                            self._close_settings_popover(snap, not_submitted=True)
+                            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                        time.sleep(0.15)
+                        snap = self._snapshot(not_submitted=True)
+            else:
+                verified_model_label = verify_active_model_in_snapshot(snap, channel=channel, model_id=model_id)
+
+            if channel == "flow_video":
+                aspect = parameters.get("aspectRatio")
+                if isinstance(aspect, str) and aspect.strip():
+                    aspect_low = aspect.strip().lower()
+                    cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+                    has_aspect_group = any(
+                        c.get("role") in ("radio button", "toggle button")
+                        and str(c.get("name", "")).strip() in ("16:9", "9:16")
+                        for c in cur_controls
+                    )
+                    snap, matched_aspect = self._click_radio_and_wait_checked(
+                        snap,
+                        lambda c: c.get("role") in ("radio button", "toggle button")
+                        and "enabled" in c.get("states", [])
+                        and str(c.get("name", "")).strip().lower() == aspect_low,
+                    )
+                    if has_aspect_group and not matched_aspect:
+                        self._close_settings_popover(snap, not_submitted=True)
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+                res_val = parameters.get("resolution")
+                if isinstance(res_val, str) and res_val.strip():
+                    res_low = res_val.strip().lower()
+                    cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+                    has_res_group = any(
+                        c.get("role") in ("radio button", "toggle button")
+                        and any(
+                            str(c.get("name", "")).strip().lower() == r
+                            or str(c.get("name", "")).strip().lower().startswith(f"{r} ")
+                            for r in ("360p", "720p", "1080p")
+                        )
+                        for c in cur_controls
+                    )
+                    snap, matched_res = self._click_radio_and_wait_checked(
+                        snap,
+                        lambda c: c.get("role") in ("radio button", "toggle button")
+                        and "enabled" in c.get("states", [])
+                        and (
+                            str(c.get("name", "")).strip().lower() == res_low
+                            or str(c.get("name", "")).strip().lower().startswith(f"{res_low} ")
+                        ),
+                    )
+                    if has_res_group and not matched_res:
+                        self._close_settings_popover(snap, not_submitted=True)
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            # 输出份数：仅在 radio/toggle 上精确匹配 ^x([1-8])$，绝不命中「设置触发器」摘要
+            cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+            has_x_group = any(
+                c.get("role") in ("radio button", "toggle button")
+                and _EXACT_OUTPUT_X_RE.match(str(c.get("name", "")).strip()) is not None
+                for c in cur_controls
+            )
+            if has_x_group:
+                def _match_output_x(ctrl: Mapping[str, Any]) -> bool:
+                    if ctrl.get("role") not in ("radio button", "toggle button") or "enabled" not in ctrl.get("states", []):
+                        return False
+                    m = _EXACT_OUTPUT_X_RE.match(str(ctrl.get("name", "")).strip())
+                    return m is not None and int(m.group(1)) == output_count
+
+                snap, matched_x = self._click_radio_and_wait_checked(
+                    snap,
+                    _match_output_x,
+                    wait_price_refresh=True,
+                )
+                if not matched_x:
+                    self._close_settings_popover(snap, not_submitted=True)
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            # 页面固定时长核对：若页面可见时长与请求 durationSeconds 不一致，绝不静默降级
+            if channel == "flow_video" and parameters.get("durationSeconds") is not None:
+                req_dur = int(parameters["durationSeconds"])
+                snap, _ = self._click_radio_and_wait_checked(
+                    snap,
+                    lambda c: c.get("role") in ("radio button", "toggle button")
+                    and "enabled" in c.get("states", [])
+                    and str(c.get("name", "")).strip().lower() in (f"{req_dur}s", f"{req_dur} 秒", f"{req_dur}秒"),
+                )
+                obs_dur = _extract_observed_video_duration_seconds(snap)
+                if obs_dur is not None and obs_dur != req_dur:
+                    self._close_settings_popover(snap, not_submitted=True)
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            return snap, verified_model_label, True
+
+        # 内联合成页 / Flow Music 路径：精确选择目标模型（拒绝任何带 Lite 或退役标记的条目）
+        for want in acceptable_models:
+            model_ctrl = next(
+                (
+                    c
+                    for c in snap.get("controls", [])
+                    if c.get("role") in ("radio button", "toggle button", "menu item", "list item", "button", "push button", "page tab")
+                    and "enabled" in c.get("states", [])
+                    and not ({"selected", "checked", "pressed"} & set(c.get("states", [])))
+                    and want in f"{c.get('name', '')} {c.get('text', '')}".lower()
+                    and not _is_disallowed_model_label(f"{c.get('name', '')} {c.get('text', '')}")
+                    and not any(
+                        gen_kw in f"{c.get('name', '')} {c.get('text', '')}".lower()
+                        for gen_kw in ("generate", "create", "download")
+                    )
+                ),
+                None,
+            )
+            if model_ctrl is not None:
+                self._click_control(model_ctrl, not_submitted=True)
+                activated = False
+                for i in range(8):
+                    if i > 0:
+                        time.sleep(0.2)
+                    snap = self._snapshot(not_submitted=True)
+                    try:
+                        verify_active_model_in_snapshot(snap, channel=channel, model_id=model_id)
+                        activated = True
+                        break
+                    except UiDriverError:
+                        continue
+                if not activated:
+                    bbox = model_ctrl.get("bbox")
+                    if isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0:
+                        self._click_bbox(bbox)
+                        for i in range(6):
+                            if i > 0:
+                                time.sleep(0.2)
+                            snap = self._snapshot(not_submitted=True)
+                            try:
+                                verify_active_model_in_snapshot(snap, channel=channel, model_id=model_id)
+                                break
+                            except UiDriverError:
+                                continue
+                break
+
+        desired_tokens: list[str] = [f"{output_count} output", f"outputs: {output_count}"]
+        if channel == "flow_video":
+            if "aspectRatio" in parameters and parameters["aspectRatio"]:
+                desired_tokens.append(str(parameters["aspectRatio"]).lower())
+            if "durationSeconds" in parameters and parameters["durationSeconds"] is not None:
+                desired_tokens.append(f"{int(parameters['durationSeconds'])}s")
+            if "resolution" in parameters and parameters["resolution"]:
+                desired_tokens.append(str(parameters["resolution"]).lower())
+            if parameters.get("audioMode") == "none":
+                desired_tokens.append("no audio")
+            elif parameters.get("audioMode") == "native":
+                desired_tokens.append("native audio")
+        elif channel == "flow_music":
+            if "format" in parameters and parameters["format"]:
+                desired_tokens.append(str(parameters["format"]).lower())
+            if parameters.get("instrumental") is True:
+                desired_tokens.append("instrumental")
+
+        for token in desired_tokens:
+            match = next(
+                (
+                    c
+                    for c in snap.get("controls", [])
+                    if c.get("role") in ("radio button", "toggle button", "menu item", "list item", "button", "push button", "page tab")
+                    and "enabled" in c.get("states", [])
+                    and not ({"selected", "checked", "pressed"} & set(c.get("states", [])))
+                    and token in f"{c.get('name', '')} {c.get('text', '')}".lower()
+                    and not any(
+                        gen_kw in f"{c.get('name', '')} {c.get('text', '')}".lower()
+                        for gen_kw in ("generate", "create", "download", "设置触发器", "settings trigger")
+                    )
+                ),
+                None,
+            )
+            if match is not None:
+                self._click_control(match, not_submitted=True)
+                time.sleep(0.15)
+                snap = self._snapshot(not_submitted=True)
+
+        if channel == "flow_video" and parameters.get("durationSeconds") is not None:
+            req_dur = int(parameters["durationSeconds"])
+            obs_dur = _extract_observed_video_duration_seconds(snap)
+            if obs_dur is not None and obs_dur != req_dur:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        verified_model_label = verify_active_model_in_snapshot(snap, channel=channel, model_id=model_id)
+        return snap, verified_model_label, False
+
+    def _find_prompt_entry(self, snap: Mapping[str, Any]) -> Mapping[str, Any]:
+        controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        matched = _find_matching_prompt_entries(controls)
+        if not matched:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        return matched[0]
+
+    def _find_generate_button(self, snap: Mapping[str, Any]) -> Mapping[str, Any]:
+        ctrl = _find_generate_control(snap)
+        if ctrl is None:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        return ctrl
+
+    def _wait_for_generate_button(
+        self, snap: dict[str, Any], *, timeout_s: float = 2.5
+    ) -> tuple[Mapping[str, Any], dict[str, Any]]:
+        deadline = time.monotonic() + timeout_s
+        first_poll = True
+        while True:
+            if not first_poll:
+                time.sleep(0.15)
+                snap = self._snapshot(not_submitted=True)
+            first_poll = False
+            btn = _find_generate_control(snap)
+            if btn is not None:
+                return btn, snap
+            if time.monotonic() >= deadline:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _enter_prompt(self, snap: Mapping[str, Any], prompt: str) -> dict[str, Any]:
+        entry = self._find_prompt_entry(snap)
+        self._run_atspi("act", str(int(entry["index"])), "focus", not_submitted=True)
+        bbox = entry.get("bbox")
+        if isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0:
+            self._click_bbox(bbox)
+        self._paste_text(prompt)
+        time.sleep(0.15)
+        return self._snapshot(not_submitted=True)
+
+    def _receipt_status(
+        self, card: Mapping[str, Any], snap: Mapping[str, Any], channel: str, parameters: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        url = snap.get("address_url", "")
+        formats = ("mp4", "webm") if channel == "flow_video" else (parameters.get("format"),)
+        expected_url = self._urls[channel]
+        same_scheme = "://" not in url or urllib.parse.urlsplit(url).scheme == urllib.parse.urlsplit(expected_url).scheme
+        return inspect_card_status(
+            card, snap["controls"], formats=tuple(fmt for fmt in formats if fmt in _RECEIPT_LABELS),
+            page_url=url if same_scheme and _url_matches_channel(url, expected_url) else "",
+        )
+
+    def _snapshot_browser_downloads(self) -> dict[str, tuple[int, int, int]]:
+        self._browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+        out: dict[str, tuple[int, int, int]] = {}
+        for entry in self._browser_downloads_dir.iterdir():
+            if not entry.is_file():
+                continue
+            st = entry.stat()
+            out[entry.name] = (st.st_ino, st.st_size, st.st_mtime_ns)
+        return out
+
+    def _download_bound_card_to_output_dir(
+        self,
+        *,
+        download_controls: list[Mapping[str, Any]],
+        output_dir: pathlib.Path,
+        attempt_id: str,
+        channel: str,
+    ) -> tuple[pathlib.Path, str]:
+        """Trigger download strictly from the bound card's control and move the resulting file into `output_dir`."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(output_dir, 0o700)
+
+        (chosen,) = download_controls
+        if "receipt_id" not in chosen and "verified_editor" not in chosen:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        before = self._snapshot_browser_downloads()
+        self._click_control(chosen, not_submitted=False)
+
+        allowed_exts = ("." + chosen["format"],) if "receipt_id" in chosen else (".mp4", ".webm")
+        captured: pathlib.Path | None = None
+        deadline = time.monotonic() + self._download_timeout_s
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            after = self._snapshot_browser_downloads()
+            # 只考察本次点击之后新增或重写的非临时文件
+            changed: list[pathlib.Path] = []
+            for fname, sig in after.items():
+                if fname.startswith(".") or fname.endswith((".crdownload", ".part", ".tmp")):
+                    continue
+                if pathlib.Path(fname).suffix.lower() not in allowed_exts:
+                    continue
+                if fname not in before or before[fname] != sig:
+                    changed.append(self._browser_downloads_dir / fname)
+            if len(changed) > 1:
+                raise UiDriverError("CONFLICT", not_submitted=False)
+            if len(changed) == 1:
+                cand = changed[0]
+                s1 = cand.stat().st_size
+                time.sleep(0.15)
+                if cand.is_file():
+                    s2 = cand.stat().st_size
+                    if s1 > 0 and s1 == s2:
+                        captured = cand
+                        break
+
+        if captured is None or not captured.is_file():
+            raise UiDriverError("MEDIA_UNAVAILABLE", not_submitted=False)
+
+        ext = captured.suffix.lower()
+        content_type = _CONTENT_TYPE_BY_EXT.get((channel, ext))
+        if content_type is None:
+            raise UiDriverError("MEDIA_UNAVAILABLE", not_submitted=False)
+
+        staged = output_dir / f"receipt_{attempt_id}{ext}"
+        tmp_staged = output_dir / f".receipt_{attempt_id}{ext}.tmp"
+        shutil.move(str(captured), str(tmp_staged))
+        os.chmod(tmp_staged, 0o600)
+        tmp_staged.replace(staged)
+
+        try:
+            if channel == "flow_video":
+                verify_media_file(staged, "video")
+            else:
+                verify_mix_ready_audio(staged)
+        except MediaValidationError as exc:
+            staged.unlink(missing_ok=True)
+            raise UiDriverError("MEDIA_UNAVAILABLE", not_submitted=False) from exc
+
+        return staged, content_type
+
+    def _resolve_bound_card(
+        self,
+        snap: Mapping[str, Any],
+        *,
+        attempt_id: str,
+        explicit_task_id: str | None,
+        meta_record: dict[str, Any] | None,
+        during_submit: bool = False,
+    ) -> tuple[str | None, Mapping[str, Any] | None]:
+        """Locate ONLY the receipt card bound to `attempt_id` (never falling back to latest unrelated card)."""
+        cards = [c for c in snap.get("cards", []) if isinstance(c, Mapping) and isinstance(c.get("card_id"), str)]
+        bound_id: str | None = explicit_task_id
+        if not bound_id and meta_record is not None and isinstance(meta_record.get("task_id"), str):
+            bound_id = meta_record["task_id"]
+
+        if bound_id:
+            for card in cards:
+                if card["card_id"] == bound_id:
+                    return bound_id, card
+            return bound_id, None
+
+        if meta_record is None:
+            return None, None
+        before = meta_record.get("pre_click_card_ids")
+        if not isinstance(before, list) or not all(
+            isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in before
+        ):
+            return None, None
+        pre_ids = set(before)
+        observed = meta_record.get("pre_click_cards_observed") is True
+        # 旧快照缺少采集标记，只能证明当时可见同类 ID。
+        prior_kinds = {_GRID_TILE_ID.fullmatch(cid) is not None for cid in pre_ids}
+        new_cards = [
+            card for card in cards
+            if OPAQUE_ID_RE.fullmatch(card["card_id"]) and card["card_id"] not in pre_ids
+            and (during_submit or not card.get("is_grid_tile"))
+            and (observed or bool(card.get("is_grid_tile")) in prior_kinds)
+        ]
+        if not new_cards:
+            return None, None
+        # 只有在首次提交的点击后轮询中，才可凭唯一新增卡直接绑定。
+        if not during_submit or len(new_cards) != 1:
+            raw_prompt = meta_record.get("prompt_snippet")
+            if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+                return None, None
+            new_cards = [card for card in new_cards if _card_matches_prompt(card, raw_prompt)]
+        if len(new_cards) != 1:
+            return None, None
+        card = new_cards[0]
+        cid = card["card_id"]
+        meta_record["is_grid_tile"] = bool(card.get("is_grid_tile"))
+        meta_record["task_id"] = cid
+        self._save_attempt_meta(attempt_id, meta_record)
+        return cid, card
+
+    # --- FlowUiDriver 4-Method Contract -------------------------------------------------------
+
+    def quote(self, req: UiQuoteRequest) -> UiQuoteResult:
+        if req.channel not in CHANNEL_TO_UNIT or not (1 <= req.output_count <= 8) or not req.prompt.strip():
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
+        snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=True)
+        snap, verified_model_label, is_popover = self._ensure_settings_and_apply_parameters(
+            snap,
+            channel=req.channel,
+            model_id=req.model_id,
+            parameters=req.parameters,
+            output_count=req.output_count,
+        )
+        try:
+            parsed = extract_verifiable_quote(
+                snap,
+                channel=req.channel,
+                model_id=req.model_id,
+                verified_model_label=verified_model_label,
+            )
+        finally:
+            if is_popover:
+                snap = self._close_settings_popover(snap, not_submitted=True)
+
+        actual_outputs = parsed["observed_output_count"] if parsed["observed_output_count"] is not None else req.output_count
+        if not (1 <= actual_outputs <= 8):
+            raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+
+        obs_bal = parsed["observed_balance"]
+        if obs_bal is None:
+            obs_bal, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
+        if obs_bal is not None and obs_bal < parsed["credits"]:
+            raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+
+        # 严格保持调用方核心参数键集合，仅回填真实 outputCount，确保 compute_input_digest 一致
+        out_params = dict(req.parameters)
+        out_params["outputCount"] = actual_outputs
+        return UiQuoteResult(
+            channel=req.channel,
+            credits=parsed["credits"],
+            unit=CHANNEL_TO_UNIT[req.channel],
+            output_count=actual_outputs,
+            parameters=out_params,
+            observed_balance=obs_bal,
+        )
+
+    def submit(self, req: UiSubmitRequest) -> UiTaskResult:
+        existing_meta = self._load_attempt_meta(req.attempt_id)
+        if existing_meta is not None and existing_meta.get("submitted"):
+            # 防双扣硬约束：若同一 attempt_id 已执行过点击，绝不再次点击，直接转只读 query
+            return self.query(
+                UiQueryRequest(
+                    attempt_id=req.attempt_id,
+                    channel=req.channel,
+                    unit=req.unit,
+                    model_id=req.model_id,
+                    parameters=req.parameters,
+                    task_id=existing_meta.get("task_id"),
+                    prompt=req.prompt,
+                    output_dir=req.output_dir,
+                    meta={},
+                )
+            )
+
+        # 尚无官方可见证据能把每个所选文件与实名槽位对应，拒绝在该草稿上上传或生成。
+        if (req.image_paths or req.parameters.get("hasFirstFrame") or req.parameters.get("hasLastFrame")
+                or req.parameters.get("referenceImageCount")):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=True)
+        snap, verified_model_label, is_popover = self._ensure_settings_and_apply_parameters(
+            snap,
+            channel=req.channel,
+            model_id=req.model_id,
+            parameters=req.parameters,
+            output_count=req.output_count,
+        )
+        if is_popover:
+            try:
+                live_quote = extract_verifiable_quote(
+                    snap,
+                    channel=req.channel,
+                    model_id=req.model_id,
+                    verified_model_label=verified_model_label,
+                )
+            finally:
+                snap = self._close_settings_popover(snap, not_submitted=True)
+            live_credits = live_quote["credits"]
+            actual_outputs = (
+                live_quote["observed_output_count"]
+                if live_quote["observed_output_count"] is not None
+                else req.output_count
+            )
+            if actual_outputs != req.output_count:
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+            if float(live_credits) > float(req.max_credits):
+                raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
+            obs_before = live_quote["observed_balance"]
+            if obs_before is None:
+                obs_before, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
+            if obs_before is not None and float(obs_before) < float(live_credits):
+                raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+            snap = self._enter_prompt(snap, req.prompt)
+        else:
+            snap = self._enter_prompt(snap, req.prompt)
+            live_quote = extract_verifiable_quote(
+                snap,
+                channel=req.channel,
+                model_id=req.model_id,
+                verified_model_label=verified_model_label,
+            )
+            live_credits = live_quote["credits"]
+            obs_before = live_quote["observed_balance"]
+            actual_outputs = (
+                live_quote["observed_output_count"]
+                if live_quote["observed_output_count"] is not None
+                else req.output_count
+            )
+            if actual_outputs != req.output_count:
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+            if float(live_credits) > float(req.max_credits):
+                raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
+            if obs_before is not None and float(obs_before) < float(live_credits):
+                raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+
+        gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=2.5)
+        if req.channel == "flow_music":
+            # 输入提示或等待按钮启用可能刷新控件，最终点击的按钮也必须明示同一总价。
+            button_credits = _music_generation_credits(gen_btn)
+            if button_credits is None:
+                raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+            if button_credits > req.max_credits:
+                raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
+            if button_credits != live_credits:
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+        recaptcha_unreachable = has_recaptcha_service_unreachable(snap)
+        if recaptcha_unreachable:
+            print("flow_submit_recaptcha_unreachable=1", file=sys.stderr, flush=True)
+
+        pre_click_card_ids = [
+            str(c["card_id"])
+            for c in snap["cards"]
+            if isinstance(c, Mapping) and isinstance(c.get("card_id"), str)
+        ]
+        # 仅存本机 ui_attempts 用于点击后新增告警文本差分，绝不经 UDS 回传网页原文
+        pre_click_texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
+
+        meta_record: dict[str, Any] = {
+            "attempt_id": req.attempt_id,
+            "channel": req.channel,
+            "model_id": req.model_id,
+            "requested_format": req.parameters.get("format") if req.channel == "flow_music" else None,
+            "submitted": True,
+            "clicked_at_ns": time.time_ns(),
+            "credits_quoted": live_credits,
+            "observed_balance_before": obs_before,
+            "pre_click_card_ids": pre_click_card_ids,
+            "pre_click_cards_observed": True,
+            "pre_click_texts": pre_click_texts,
+            "recaptcha_service_unreachable": recaptcha_unreachable,
+            "prompt_snippet": req.prompt.strip()[:_PROMPT_SNIPPET_LENGTH],
+            "task_id": None,
+            "staged_media_path": None,
+            "content_type": None,
+        }
+        project = _project_route(snap)
+        if project and project[1] is None:
+            meta_record["project_id"] = project[0]
+        # 点击前先持久化尝试状态：一旦发出点击，任何异常都绝不再返回 not_submitted=True
+        self._save_attempt_meta(req.attempt_id, meta_record)
+        self._click_control(gen_btn, not_submitted=False, submitting=True)
+
+        bound_id: str | None = None
+        target_card: Mapping[str, Any] | None = None
+        post_snap: dict[str, Any] | None = None
+        observed_page_fail: str | None = None
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            time.sleep(0.3)
+            post_snap = self._snapshot(not_submitted=False)
+            bound_id, target_card = self._resolve_bound_card(
+                post_snap,
+                attempt_id=req.attempt_id,
+                explicit_task_id=None,
+                meta_record=meta_record,
+                during_submit=True,
+            )
+            if bound_id is not None:
+                break
+            page_fail = _detect_post_click_page_failure(post_snap, meta_record)
+            if page_fail is not None:
+                observed_page_fail = page_fail
+                break
+
+        if post_snap is None:
+            return UiTaskResult(
+                state="unknown",
+                credits_quoted=live_credits,
+                observed_balance_before=obs_before,
+                code="BROWSER_UNAVAILABLE",
+                not_submitted=False,
+            )
+
+        obs_after = _extract_observed_balance(post_snap)
+        if target_card is None:
+            if observed_page_fail is not None:
+                meta_record["submit_page_failure_code"] = observed_page_fail
+                self._save_attempt_meta(req.attempt_id, meta_record)
+                return UiTaskResult(
+                    state="failed",
+                    task_id=bound_id,
+                    credits_quoted=live_credits,
+                    observed_balance_before=obs_before,
+                    observed_balance_after=obs_after,
+                    code=observed_page_fail,
+                    not_submitted=False,
+                )
+            return UiTaskResult(
+                state="submitted",
+                task_id=bound_id,
+                credits_quoted=live_credits,
+                observed_balance_before=obs_before,
+                observed_balance_after=obs_after,
+                not_submitted=False,
+            )
+
+        c_status = self._receipt_status(target_card, post_snap, req.channel, req.parameters)
+        if c_status["state"] == "succeeded" and c_status["download_controls"]:
+            staged_path, content_type = self._download_bound_card_to_output_dir(
+                download_controls=c_status["download_controls"],
+                output_dir=req.output_dir,
+                attempt_id=req.attempt_id,
+                channel=req.channel,
+            )
+            meta_record["staged_media_path"] = str(staged_path)
+            meta_record["observed_balance_after"] = obs_after
+            meta_record["content_type"] = content_type
+            self._save_attempt_meta(req.attempt_id, meta_record)
+            return UiTaskResult(
+                state="succeeded",
+                task_id=bound_id,
+                credits_quoted=live_credits,
+                observed_balance_before=obs_before,
+                observed_balance_after=obs_after,
+                media_path=staged_path,
+                content_type=content_type,
+                not_submitted=False,
+            )
+
+        state = c_status["state"]
+        if state == "unknown" and target_card.get("is_grid_tile"):
+            state = "submitted"
+        return UiTaskResult(
+            state=state,
+            task_id=bound_id,
+            credits_quoted=live_credits,
+            observed_balance_before=obs_before,
+            observed_balance_after=obs_after,
+            code=c_status["code"],
+            not_submitted=False,
+        )
+
+    def _renamed_video_download(
+        self, req: UiQueryRequest, snap: Mapping[str, Any], meta: dict[str, Any], bound_id: str,
+    ) -> Mapping[str, Any] | None:
+        prompt = req.prompt
+        if prompt is None or not prompt.strip() or meta.get("pre_click_cards_observed") is not True:
+            return None
+        prefix = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+        before = meta.get("pre_click_card_ids")
+        if (
+            bound_id != f"tile-{prefix}-1"
+            or bound_id != meta.get("task_id")
+            or not isinstance(before, list)
+            or not all(isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in before)
+            or any(cid.startswith(f"tile-{prefix}-") for cid in before)
+        ):
+            return None
+        project = meta.get("project_id")
+        route = _project_route(snap)
+        if not project or not route or route[0] != project:
+            return None
+
+        def control(
+            page: Mapping[str, Any], roles: tuple[str, ...], labels: tuple[str, ...],
+        ) -> dict[str, Any] | None:
+            matches = [
+                ctrl for ctrl in page["controls"] if not ctrl.get("in_grid") and ctrl["role"] in roles
+                and ctrl["name"].casefold() in labels and {"enabled", "sensitive"} <= set(ctrl["states"])
+                and ("menu item" not in roles or (
+                    ctrl["in_menu"] and all(ctrl[key].strip().casefold() in _ORIGINAL_FIELDS
+                                            for key in ("text", "description"))
+                ))
+            ]
+            if len(matches) != 1:
+                return None
+            return {**matches[0], "verified_editor": f"flow.google.com/project/{project}/edit/{route[1]}"}
+
+        buttons = ("button", "push button")
+        # 旧版本只记录详情 ID，首次恢复时仍需从网格核实标题。
+        if route[1] and (route[1] != meta.get("verified_asset_id") or not meta.get("verified_tile_id")):
+            back = control(snap, buttons, ("返回按钮，用于前往上一页", "back", "go back"))
+            if not back:
+                return None
+            self._click_control(back, not_submitted=False)
+            snap = self._snapshot(not_submitted=False)
+            if _project_route(snap) != (project, None):
+                return None
+            route = (project, None)
+
+        selected_tile_id = None
+        if route[1] is None:
+            cards = snap["cards"]
+            ids = [card["card_id"] for card in cards]
+            if len(ids) != len(before) + 1 or len(set(ids)) != len(ids) or not set(before) <= set(ids):
+                return None
+            candidates = [card for card in cards if card["card_id"] not in before]
+            if len(candidates) != 1 or not candidates[0].get("is_grid_tile") or not candidates[0].get("video_thumbnail"):
+                return None
+            card = candidates[0]
+            title = card["name"]
+            title_hash = hashlib.sha256(title.encode()).hexdigest()[:16]
+            if (not title or card["card_id"] != f"tile-{title_hash}-1"
+                    or any(cid.startswith(f"tile-{title_hash}-") for cid in before)
+                    or sum(c["name"] == title for c in cards) != 1):
+                return None
+            bbox = card["bbox"]
+            if min(bbox[:2]) < 0 or min(bbox[2:]) <= 0:
+                return None
+            # 打开卡片详情的中心点可能被卡内菜单或收费按钮覆盖。
+            cx, cy = bbox[0] + bbox[2] // 2, bbox[1] + bbox[3] // 2
+            for ctrl in snap["controls"]:
+                if ctrl.get("in_grid"):
+                    x, y, width, height = ctrl["bbox"]
+                    if x <= cx < x + width and y <= cy < y + height:
+                        return None
+            self._click_bbox(bbox)
+            deadline = time.monotonic() + 3
+            while True:
+                snap = self._snapshot(not_submitted=False)
+                route = _project_route(snap)
+                if not route or route[0] != project or time.monotonic() >= deadline:
+                    break
+                if route[1] and snap["history_texts"]:
+                    break
+                time.sleep(0.2)
+            if not route or route[0] != project or not route[1]:
+                return None
+
+            titles = [c["text"] for c in snap["controls"] if c["role"] == "entry"
+                      and c["name"].casefold() in ("可编辑文本", "editable text")]
+            if titles != [title]:
+                return None
+            selected_tile_id = card["card_id"]
+
+        if meta.get("verified_asset_id") not in (None, route[1]):
+            return None
+        if prompt not in snap["history_texts"] or not snap["eight_seconds"]:
+            return None
+        if selected_tile_id is not None:
+            meta["verified_asset_id"] = route[1]
+            meta["verified_tile_id"] = selected_tile_id
+            self._save_attempt_meta(req.attempt_id, meta)
+
+        original = control(snap, ("menu item",), _ORIGINAL_LABELS)
+        if original:
+            return original
+        if any(c.get("in_menu") for c in snap["controls"]):
+            return None
+        download = control(snap, buttons, ("下载媒体内容", "download media"))
+        if not download:
+            return None
+        self._click_control(download, not_submitted=False)
+        menu = self._snapshot(not_submitted=False)
+        if _project_route(menu) != route:
+            return None
+        return control(menu, ("menu item",), _ORIGINAL_LABELS)
+
+    def query(self, req: UiQueryRequest) -> UiTaskResult:
+        meta_record = self._load_attempt_meta(req.attempt_id)
+        if meta_record is not None and isinstance(meta_record.get("staged_media_path"), str):
+            staged = pathlib.Path(meta_record["staged_media_path"])
+            if staged.is_file():
+                return UiTaskResult(
+                    state="succeeded",
+                    task_id=req.task_id or meta_record.get("task_id"),
+                    credits_quoted=meta_record.get("credits_quoted"),
+                    observed_balance_after=meta_record.get("observed_balance_after"),
+                    observed_balance_before=meta_record.get("observed_balance_before"),
+                    media_path=staged,
+                    content_type=meta_record.get("content_type"),
+                    not_submitted=False,
+                )
+
+        snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=False)
+        check_auth_and_region_gates(snap, not_submitted=False)
+        obs_after = _extract_observed_balance(snap)
+
+        route = _project_route(snap)
+        project_id = meta_record.get("project_id") if meta_record else None
+        task_id = req.task_id or (meta_record.get("task_id") if meta_record else None)
+        if req.channel == "flow_video" and project_id != (route[0] if route else None):
+            return UiTaskResult(state="unknown", task_id=task_id, not_submitted=False)
+        bound_id, target_card = self._resolve_bound_card(
+            snap,
+            attempt_id=req.attempt_id,
+            explicit_task_id=req.task_id,
+            meta_record=meta_record,
+        )
+        obs_before = meta_record.get("observed_balance_before") if meta_record is not None else req.meta.get("observedBalanceBefore")
+        credits_quoted = meta_record.get("credits_quoted") if meta_record is not None else req.meta.get("creditsQuoted")
+        c_status = self._receipt_status(target_card, snap, req.channel, req.parameters) if target_card is not None else None
+        # 卡改名后，旧记录只能通过原 pending ID 的格式进入详情核验。
+        grid_binding = meta_record.get("is_grid_tile") if meta_record else None
+        if target_card is None and grid_binding is None and bound_id:
+            grid_binding = _GRID_TILE_ID.fullmatch(bound_id) is not None
+        if req.channel == "flow_video" and not project_id and (
+            grid_binding or (target_card and target_card.get("is_grid_tile"))
+        ):
+            return UiTaskResult(state="unknown", task_id=bound_id, not_submitted=False)
+        if target_card is not None:
+            if grid_binding and not target_card.get("is_grid_tile"):
+                return UiTaskResult(state="unknown", task_id=bound_id, not_submitted=False)
+            grid_binding = target_card.get("is_grid_tile") and target_card.get("video_thumbnail")
+        if req.channel == "flow_video" and bound_id and grid_binding:
+            original = self._renamed_video_download(req, snap, meta_record, bound_id) if meta_record else None
+            c_status = {"state": "succeeded", "code": None, "download_controls": [original]} if original else None
+        if c_status is None:
+            # 历史查询看到的页面告警可能来自其他提交。
+            page_fail = meta_record.get("submit_page_failure_code") if meta_record is not None else None
+            if isinstance(page_fail, str):
+                return UiTaskResult(
+                    state="failed",
+                    task_id=bound_id,
+                    credits_quoted=credits_quoted,
+                    observed_balance_before=obs_before,
+                    observed_balance_after=obs_after,
+                    code=page_fail,
+                    not_submitted=False,
+                )
+            return UiTaskResult(
+                state="unknown",
+                task_id=bound_id,
+                observed_balance_after=obs_after,
+                not_submitted=False,
+            )
+
+        if c_status["state"] == "succeeded" and c_status["download_controls"]:
+            staged_path, content_type = self._download_bound_card_to_output_dir(
+                download_controls=c_status["download_controls"],
+                output_dir=req.output_dir,
+                attempt_id=req.attempt_id,
+                channel=req.channel,
+            )
+            if meta_record is not None:
+                meta_record["staged_media_path"] = str(staged_path)
+                meta_record["observed_balance_after"] = obs_after
+                meta_record["content_type"] = content_type
+                self._save_attempt_meta(req.attempt_id, meta_record)
+            return UiTaskResult(
+                state="succeeded",
+                task_id=bound_id,
+                credits_quoted=credits_quoted,
+                observed_balance_before=obs_before,
+                observed_balance_after=obs_after,
+                media_path=staged_path,
+                content_type=content_type,
+                not_submitted=False,
+            )
+
+        return UiTaskResult(
+            state=c_status["state"],
+            task_id=bound_id,
+            credits_quoted=credits_quoted,
+            observed_balance_before=obs_before,
+            observed_balance_after=obs_after,
+            code=c_status["code"],
+            not_submitted=False,
+        )
+
+    def cancel(self, req: UiCancelRequest) -> UiTaskResult:
+        """Attempt provably safe cancellation only; never re-submit and never claim post-submit refund."""
+        meta_record = self._load_attempt_meta(req.attempt_id)
+        output_dir = self._media_root / req.attempt_id / "raw"
+        raw_params = req.meta.get("parameters")
+        parameters: dict[str, Any] = dict(raw_params) if isinstance(raw_params, dict) else {}
+        if (
+            req.channel == "flow_music"
+            and "format" not in parameters
+            and meta_record is not None
+            and isinstance(meta_record.get("requested_format"), str)
+        ):
+            parameters["format"] = meta_record["requested_format"]
+
+        snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=False)
+        check_auth_and_region_gates(snap, not_submitted=False)
+        bound_id, target_card = self._resolve_bound_card(
+            snap,
+            attempt_id=req.attempt_id,
+            explicit_task_id=req.task_id,
+            meta_record=meta_record,
+        )
+        if target_card is not None:
+            c_status = self._receipt_status(target_card, snap, req.channel, parameters)
+            if c_status["state"] == "succeeded" and c_status["download_controls"]:
+                staged_path, content_type = self._download_bound_card_to_output_dir(
+                    download_controls=c_status["download_controls"],
+                    output_dir=output_dir,
+                    attempt_id=req.attempt_id,
+                    channel=req.channel,
+                )
+                return UiTaskResult(
+                    state="succeeded",
+                    task_id=bound_id,
+                    media_path=staged_path,
+                    content_type=content_type,
+                    not_submitted=False,
+                )
+            if c_status["state"] == "failed":
+                return UiTaskResult(
+                    state="failed",
+                    task_id=bound_id,
+                    code=c_status["code"],
+                    not_submitted=False,
+                )
+            return UiTaskResult(
+                state=c_status["state"],
+                task_id=bound_id,
+                code="CANCEL_UNSAFE",
+                not_submitted=False,
+            )
+
+        return UiTaskResult(
+            state="unknown",
+            task_id=bound_id,
+            code="CANCEL_UNSAFE",
+            not_submitted=False,
+        )
+
+
+def create_driver(
+    *,
+    state_dir: pathlib.Path,
+    media_root: pathlib.Path,
+    profile: str = DEFAULT_PROFILE,
+) -> FlowUiDriver:
+    """Production driver factory loaded by `scripts/flow_browser_api.py` (`load_real_ui_driver`).
+
+    Strictly binds official Google Flow (`https://flow.google.com/`) and Flow Music
+    (`https://www.flowmusic.app/`) with zero env/request URL overrides.
+    """
+    return OfficialFlowUiDriver(
+        state_dir=state_dir,
+        media_root=media_root,
+        profile=profile,
+        channel_urls=PRODUCTION_CHANNEL_URLS,
+    )
+
+
+sys.modules.setdefault("scripts.flow_browser_ui", sys.modules[__name__])
+sys.modules.setdefault("flow_browser_ui", sys.modules[__name__])

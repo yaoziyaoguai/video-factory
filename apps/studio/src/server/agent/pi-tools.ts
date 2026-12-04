@@ -32,6 +32,7 @@ import {
   type ArtifactRow, type ProposalRow, type QuoteCatalog, type RenderFileProbe,
 } from "./artifact-store.js";
 import { extractVideoFrames, probeAudioFile, probeRenderInputs, probeVideoFile, InvalidAudioFile } from "./media-probe.js";
+import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
 import { captureEdgeTtsConfig, captureNewsNowConfig, captureStockConfigs, FREE_SERVICE_LABELS, readFreeServiceSettings } from "./free-service-settings.js";
 import { insertEvent } from "./event-log.js";
 import { importMaterial, persistSearchBatch, readMaterialBatch } from "./material-store.js";
@@ -115,6 +116,8 @@ export class BusinessTools implements PiBusinessTools {
     private readonly creative?: CreativeToolsOptions,
     /** 生产装配开启：新生成配音（含免费配音）须走 prepare_production 用户确认门。 */
     private readonly requireSpeechConfirmation = false,
+    /** 可选北京云端 Flow 浏览器 UDS 实时核价客户端。 */
+    private readonly flowClient?: FlowBrowserClient,
   ) {}
 
   async readArtifact(context: RequestContext, input: ToolReadArtifact): Promise<ArtifactRevision> {
@@ -418,6 +421,25 @@ export class BusinessTools implements PiBusinessTools {
         "本轮已指定 colab-ltx-video 技能，video 操作必须绑定 Google Colab（providerId=\"colab\"）；当前若未启用 Colab，请如实指引用户前往「模型配置 → 连接配置」开启或由用户改选其他模型，不能提交其他视频厂商提案。",
       );
     }
+    if (
+      request.skill_id === "flow-video" &&
+      input.spec.operations.some(op => op.kind === "video" && op.model.providerId !== "flow-browser")
+    ) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        "本轮已指定 flow-video 技能，video 操作必须绑定 Google Flow 云端浏览器（providerId=\"flow-browser\"）；不可降级或替换为其他外部 API 厂商。",
+      );
+    }
+    if (
+      request.skill_id === "flow-music" &&
+      (input.spec.operations.some(op => op.kind === "music" && op.model.providerId !== "flow-browser")
+        || input.spec.operations.some(op => op.kind === "speech"))
+    ) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        "本轮已指定 flow-music 技能，音乐生成必须使用 kind=\"music\" 并绑定 Google Flow 云端浏览器（providerId=\"flow-browser\"），不能改走 speech 配音或外部计费 API。",
+      );
+    }
     const register = this.db.transaction(() =>
       registerInvocation(this.db, this.clock(), {
         ownerId: context.actorId, requestId: context.requestId, toolCallId: context.toolCallId,
@@ -453,6 +475,7 @@ export class BusinessTools implements PiBusinessTools {
       if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
       probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, intent);
     }
+    const flowQuotes = await quoteFlowOperations(this.db, { ownerId: context.actorId, conversationId: context.conversationId }, intent, this.flowClient, this.clock);
 
     const apply = this.db.transaction((): Proposal => {
       const request = this.requireRunningRequest(context);
@@ -460,15 +483,16 @@ export class BusinessTools implements PiBusinessTools {
         // A-18：交付关闭本请求的一切变更出口，提案也不例外。
         throw new AgentError("DELIVERY_CLOSED", "本请求已完成正式交付，不能在同一请求里再准备提案。");
       }
-      const { proposal } = applyPrepareProposal(this.db, this.clock(), {
+      const now = this.clock();
+      const { proposal } = applyPrepareProposal(this.db, now, {
         ownerId: context.actorId, conversationId: context.conversationId,
-      }, intent, catalog, { requestId: context.requestId, messageId: context.actionSourceMessageId }, probes, input.replacesProposal, request.skill_id);
+      }, intent, catalog, { requestId: context.requestId, messageId: context.actionSourceMessageId }, probes, input.replacesProposal, request.skill_id, flowQuotes);
       const result = { proposalId: proposal.id, digest: proposal.digest, state: proposal.state, expiresAt: proposal.expires_at };
-      commitInvocationResult(this.db, this.clock(), {
+      commitInvocationResult(this.db, now, {
         ownerId: context.actorId, requestId: context.requestId, toolCallId: context.toolCallId,
       }, result, proposal.id);
-      saveAssistantMessage(this.db, this.clock(), request, "", "running");
-      return rowToProposal(proposal, this.db, this.catalog());
+      saveAssistantMessage(this.db, now, request, "", "running");
+      return rowToProposal(proposal, this.db, this.catalog(), now);
     });
     const proposal = apply();
     this.crashPoint("after-prepare-commit");
@@ -1172,6 +1196,8 @@ export function inlineSchema(defName: string): TSchema {
       if (!name || stack.includes(name)) throw new Error(`契约定义循环引用：${name}`);
       const target = defs[name] as Record<string, unknown> | undefined;
       if (!target) throw new Error(`契约缺少定义：${name}`);
+      // 提案的每个操作分支都引用同一个多态输入。工具内共享完整定义，避免逐分支重放。
+      if (defName === "ToolPrepareProposal" && name === "InputRef") return { $ref: ref };
       return resolve(target, [...stack, name], field);
     }
     const result: Record<string, unknown> = {};
@@ -1187,5 +1213,8 @@ export function inlineSchema(defName: string): TSchema {
     }
     return result;
   };
-  return resolve(defs[defName], [defName]) as TSchema;
+  const schema = resolve(defs[defName], [defName]) as TSchema;
+  return defName === "ToolPrepareProposal"
+    ? { ...schema, $defs: { InputRef: inlineSchema("InputRef") } } as TSchema
+    : schema;
 }

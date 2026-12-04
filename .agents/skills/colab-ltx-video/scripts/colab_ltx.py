@@ -36,6 +36,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from http import HTTPStatus
 from typing import Any
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -121,6 +122,118 @@ HISTORICAL_REQUEST_QUALITY_DEFAULTS: dict[str, str] = {
 OBSERVED_VAE_VARIANTS: tuple[str, ...] = ("conv", "diff")
 OBSERVED_QUANTIZATIONS: tuple[str, ...] = ("fp8-cast", "fp8-scaled-mm", "none")
 
+# 仅从本次 `colab new` 终端异常提取白名单状态码/方法/超时；绝不扫任意日志或保存 stderr/URL/凭据原文。
+ALLOWED_ASSIGN_HTTP_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 408, 412, 429, 500, 502, 503, 504})
+_HTTP_PHRASE_TO_STATUS: dict[str, int] = {
+    HTTPStatus(code).phrase.casefold(): code for code in ALLOWED_ASSIGN_HTTP_STATUSES
+}
+_TERMINAL_EXC_HEAD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Timeout):")
+_ASSIGN_ENDPOINT_PATTERN = (
+    r"https://(?:colab\.research\.google\.com/tun/m/assign|colaboratory\.googleapis\.com/v1beta/runtimes)"
+    r"(?:[/?#]\S*)?"
+)
+_COLAB_REQUEST_ERR_RE = re.compile(
+    rf"^ColabRequestError:\s+Failed to issue request\s+(?P<method>GET|POST)\s+"
+    rf"{_ASSIGN_ENDPOINT_PATTERN}:\s+(?P<phrase>[A-Za-z][A-Za-z \-]{{1,40}})(?:\s*\(|$)",
+    re.IGNORECASE,
+)
+_STANDARD_HTTP_ERR_RE = re.compile(
+    rf"^(?:requests\.exceptions\.)?HTTPError:\s+(?P<code>\d{{3}})\s+(?:Client|Server)\s+Error:\s+"
+    rf"(?P<phrase>[A-Za-z][A-Za-z \-]{{1,40}})\s+for\s+url:\s+{_ASSIGN_ENDPOINT_PATTERN}$",
+    re.IGNORECASE,
+)
+_TIMEOUT_EXC_RE = re.compile(r"^(?:requests\.exceptions\.)?(?:ReadTimeout|ConnectTimeout|TimeoutError):")
+
+
+def _terminal_exception_text(stderr: str) -> str:
+    """只截取 stderr 末尾单一终端异常块并展开 Rich 80 列折行，忽略其它日志行。"""
+    lines = [line for line in stderr.replace("\r\n", "\n").splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return ""
+    start: int | None = None
+    for idx in range(len(lines) - 1, max(-1, len(lines) - 13), -1):
+        line = lines[idx]
+        if not line.strip() or line.lstrip().startswith(("╰", "│", "╭", "Traceback (", 'File "')):
+            break
+        if _TERMINAL_EXC_HEAD_RE.match(line):
+            start = idx
+            break
+    if start is None:
+        return ""
+    joined = lines[start]
+    for nxt in lines[start + 1 :]:
+        in_url = "https://" in joined and " " not in joined[joined.rfind("https://") :]
+        if joined.endswith(" ") or (in_url and not joined.endswith(":")) or (
+            joined.endswith(":") and (nxt.startswith("/") or (bool(nxt) and nxt[0].isdigit()))
+        ):
+            joined += nxt
+        else:
+            joined += " " + nxt.lstrip()
+    return joined.strip()
+
+
+def extract_allocation_boundary_diagnostic(
+    exc: "ColabCommandError",
+    *,
+    gpu: str | None = None,
+) -> dict[str, Any]:
+    """在子进程异常边界一次性解析允许的机型、状态码、方法与超时；无法确定即省略。"""
+    terminal = _terminal_exception_text(exc.stderr)
+    diag: dict[str, Any] = {"timed_out": exc.timed_out or bool(_TIMEOUT_EXC_RE.match(terminal))}
+    if gpu in CU_RATES_PER_HOUR:
+        diag["gpu"] = gpu
+
+    m = _COLAB_REQUEST_ERR_RE.match(terminal)
+    if m:
+        code = _HTTP_PHRASE_TO_STATUS.get(m.group("phrase").strip().casefold())
+        if code is not None:
+            diag["http_status"] = code
+            diag["http_method"] = m.group("method").upper()
+            return diag
+
+    hm = _STANDARD_HTTP_ERR_RE.match(terminal)
+    if hm:
+        code = int(hm.group("code"))
+        if code in ALLOWED_ASSIGN_HTTP_STATUSES and hm.group("phrase").strip().casefold() == HTTPStatus(code).phrase.casefold():
+            diag["http_status"] = code
+    return diag
+
+
+def format_allocation_unconfirmed_message(
+    meta: dict[str, Any],
+    allocation_error: dict[str, Any] | None = None,
+) -> str:
+    """仅由已解析的边界诊断与已知拒卡组装说明，永不拼接原始 stderr。"""
+    diag = allocation_error if allocation_error is not None else meta.get("allocation_error")
+    refusal_parts = [
+        f"{item['gpu']}（{'400' if item['reason'] == 'accelerator_rejected' else '412'}）"
+        for item in meta.get("allocation_refusals", ())
+        if item["reason"] in ("accelerator_rejected", "allocation_precondition_failed")
+    ]
+    detail_parts: list[str] = []
+    if diag:
+        gpu_prefix = f"{diag['gpu']} " if "gpu" in diag else ""
+        if "http_status" in diag:
+            method_part = f" {diag['http_method']} " if "http_method" in diag else ""
+            detail_parts.append(f"{gpu_prefix}分配{method_part}返回 HTTP {diag['http_status']}")
+        elif diag["timed_out"]:
+            detail_parts.append(f"{gpu_prefix}分配超时")
+        elif gpu_prefix:
+            detail_parts.append(f"{diag['gpu']} 分配在收到确认回执前中断")
+    if refusal_parts:
+        detail_parts.append("此前拒卡：" + "、".join(refusal_parts))
+    if detail_parts:
+        return (
+            f"Colab GPU 分配结果未确认（{'；'.join(detail_parts)}），"
+            "隔离会话库中无该任务的已确认实例；按零重复分配与严格归属策略不重发分配，也不接管匿名会话。"
+        )
+    return (
+        "Colab GPU 分配在收到确认回执前中断，隔离会话库中无该任务的已确认实例；"
+        "按零重复分配与严格归属策略不重发分配，也不接管匿名会话。"
+    )
+
 
 class ColabCommandError(RuntimeError):
     def __init__(
@@ -130,6 +243,7 @@ class ColabCommandError(RuntimeError):
         stdout: str,
         stderr: str,
         timed_out: bool = False,
+        allocation_diagnostic: dict[str, Any] | None = None,
     ) -> None:
         msg = (
             f"Colab command timed out: {' '.join(cmd)}"
@@ -142,6 +256,7 @@ class ColabCommandError(RuntimeError):
         self.stdout = stdout
         self.stderr = stderr
         self.timed_out = timed_out
+        self.allocation_diagnostic = allocation_diagnostic
 
 
 class ColabOwnershipError(RuntimeError):
@@ -602,6 +717,8 @@ def reconcile_interrupted_allocation(
     driver: ColabCliDriver,
     ledger: TaskLedger,
     task: dict[str, Any],
+    *,
+    allocation_error: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """If a process crashed during `colab new`, inspect isolated `colab-sessions.json` once.
 
@@ -641,15 +758,32 @@ def reconcile_interrupted_allocation(
 
     if task["status"] == "allocation_unconfirmed":
         return task
+    diag = allocation_error if allocation_error is not None else meta.get("allocation_error")
+    meta_patch: dict[str, Any] = {"allocation_reconciled_at": utc_now_iso()}
+    if diag is not None:
+        meta_patch["allocation_error"] = diag
     return ledger.update(
         task["task_id"],
         status="allocation_unconfirmed",
-        meta_patch={"allocation_reconciled_at": utc_now_iso()},
-        error=(
-            "Colab GPU 分配在收到确认回执前中断，隔离会话库中无该任务的已确认实例；"
-            "按零重复分配与严格归属策略不重发分配，也不接管匿名会话。"
-        ),
+        meta_patch=meta_patch,
+        error=format_allocation_unconfirmed_message(meta, diag),
     )
+
+
+def _allocation_unconfirmed_response(task: dict[str, Any]) -> dict[str, Any]:
+    meta = task["external_meta"]
+    diag = meta.get("allocation_error")
+    partial_usage = build_partial_gpu_usage(task)
+    return {
+        "ok": True,
+        "state": "unknown",
+        "attemptId": task["task_id"],
+        "providerTaskId": task["external_id"],
+        "stableUnknown": True,
+        "message": task["error"] if task["error"] is not None else format_allocation_unconfirmed_message(meta, diag),
+        **({"allocationError": diag} if diag else {}),
+        **({"usage": partial_usage} if partial_usage else {}),
+    }
 
 
 def drive_weight_cache_evidence(remote: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1272,6 +1406,7 @@ def allocate_owned_session(
                 elif any(line.startswith("[colab] Allocation refused (precondition failed).") for line in lines):
                     reason = "allocation_precondition_failed"
             if reason is None:
+                exc.allocation_diagnostic = extract_allocation_boundary_diagnostic(exc, gpu=gpu)
                 raise
             refusals.append(f"{gpu}: {reason}")
             if on_refusal is not None:
@@ -1407,14 +1542,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
             status = task["status"]
             existing_meta = dict(task.get("external_meta") or {})
         if status == "allocation_unconfirmed":
-            return {
-                "ok": True,
-                "state": "unknown",
-                "attemptId": attempt_id,
-                "providerTaskId": task.get("external_id"),
-                "stableUnknown": True,
-                "message": task.get("error") or "Colab GPU allocation outcome unconfirmed.",
-            }
+            return _allocation_unconfirmed_response(task)
         if status == "batch_enqueuing":
             return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": task["external_id"],
                     "message": "Colab 批次入队回执未确认，只核对原队列。", "usage": build_usage_summary(task)}
@@ -1746,15 +1874,14 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
             if cur["status"] == "batch_enqueuing":
                 return {"ok": True, "state": "unknown", "attemptId": attempt_id, "providerTaskId": cur["external_id"],
                         "message": "Colab 批次入队回执未确认，只核对原队列。", "usage": build_usage_summary(cur)}
-            reconciled = reconcile_interrupted_allocation(driver, ledger, cur)
+            reconciled = reconcile_interrupted_allocation(
+                driver,
+                ledger,
+                cur,
+                allocation_error=exc.allocation_diagnostic,
+            )
             if reconciled["status"] == "allocation_unconfirmed":
-                return {
-                    "ok": True,
-                    "state": "unknown",
-                    "attemptId": attempt_id,
-                    "stableUnknown": True,
-                    "message": reconciled.get("error") or str(exc),
-                }
+                return _allocation_unconfirmed_response(reconciled)
             ep = (reconciled.get("external_meta") or {}).get("confirmed_endpoint")
             if ep:
                 ledger.update(attempt_id, status="allocated_unlaunched", error=str(exc))
@@ -1832,6 +1959,8 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                     **({"usage": partial_usage} if partial_usage else {}),
                 }
             reconciled = reconcile_interrupted_allocation(driver, ledger, cur or task)
+            if reconciled["status"] == "allocation_unconfirmed":
+                return _allocation_unconfirmed_response(reconciled)
             return {
                 "ok": True,
                 "state": "unknown",
@@ -1908,14 +2037,7 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
             }
 
     if status == "allocation_unconfirmed":
-        return {
-            "ok": True,
-            "state": "unknown",
-            "attemptId": attempt_id,
-            "providerTaskId": provider_tid,
-            "stableUnknown": True,
-            "message": task.get("error") or "Colab GPU 分配状态未确认。",
-        }
+        return _allocation_unconfirmed_response(task)
 
     if status == "allocated_unlaunched":
         s_name = str(meta.get("session_name") or "")
@@ -2308,14 +2430,7 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
             }
 
     if status == "allocation_unconfirmed":
-        return {
-            "ok": True,
-            "state": "unknown",
-            "attemptId": attempt_id,
-            "providerTaskId": provider_tid,
-            "stableUnknown": True,
-            "message": task.get("error") or "分配确认前中断，无归属凭证可停止远端会话。",
-        }
+        return _allocation_unconfirmed_response(task)
 
     if status in ("prepared", "precheck_failed"):
         ledger.update(

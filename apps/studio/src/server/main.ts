@@ -12,6 +12,8 @@ import { MiniMaxSpeechPort } from "./agent/minimax-speech.js";
 import { MiniMaxVideoPort } from "./agent/minimax-video.js";
 import { WanVideoPort } from "./agent/wan-video.js";
 import { COLAB_EXECUTOR_RELATIVE_PATH, ColabLtxVideoPort } from "./agent/colab-ltx-video.js";
+import { FlowBrowserUdsClient, FlowMediaPort } from "./agent/flow-browser-media.js";
+import { flowBrowserSocketPath } from "./agent/media-config.js";
 import { localRenderAvailability, LocalRenderPort } from "./agent/local-render.js";
 import {
   initializeArkVideoSettings,
@@ -20,6 +22,7 @@ import {
 import {
   resolveMinimaxSpeechBinding, resolveMinimaxVideoBinding,
   resolveImageBinding, resolveOpenAISpeechBinding, resolveWanVideoBinding, resolveColabVideoBinding,
+  resolveFlowVideoBinding, resolveFlowMusicBinding,
 } from "./agent/additional-media-settings.js";
 import { ImageGenerationPort } from "./agent/image-generation.js";
 import { OpenAISpeechPort } from "./agent/openai-speech.js";
@@ -63,7 +66,8 @@ const workRoot = path.join(agentDataDir, "media-work");
 // 隔离创作环境（原生创作工具与 code_project 执行）经宿主 UDS 入口装配；未提供时相关工具如实不可用。
 const creativeSocket = process.env.AGENT_CREATIVE_RUNNER_SOCKET?.trim();
 const creativeRunner = creativeSocket ? new CreativeRunner({ socketPath: creativeSocket }) : undefined;
-console.log(`[frame] 媒体通道：视频 Ark Seedance/MiniMax/万相/Google Colab(LTX-2.5)，图片 OpenAI/火山 Seedream，配音 OpenAI/MiniMax（当前能力由统一连接选择）；旧配置${legacyConfigFile ? "已指定，是否导入由数据库资格和凭据授权决定" : "未提供"}；本地拼接${render.available ? `可用${render.aacAvailable ? "" : "（无声；缺少 AAC 编码器，有声拼接未启用）"}` : `不可用：${render.reason}`}；隔离创作环境${creativeSocket ? `已接入（${creativeSocket}）` : "未装配（code_project 与原生创作工具不可用）"}`);
+const flowBrowserSocket = flowBrowserSocketPath();
+console.log(`[frame] 媒体通道：视频 Ark Seedance/MiniMax/万相/Google Colab(LTX-2.5)/Google Flow，音乐 Google Flow Music，图片 OpenAI/火山 Seedream，配音 OpenAI/MiniMax（当前能力由统一连接选择）；旧配置${legacyConfigFile ? "已指定，是否导入由数据库资格和凭据授权决定" : "未提供"}；本地拼接${render.available ? `可用${render.aacAvailable ? "" : "（无声；缺少 AAC 编码器，有声拼接未启用）"}` : `不可用：${render.reason}`}；隔离创作环境${creativeSocket ? `已接入（${creativeSocket}）` : "未装配（code_project 与原生创作工具不可用）"}；Flow 云端浏览器侧车${flowBrowserSocket ? `已接入（${flowBrowserSocket}）` : "未配置（非 Flow 部署照常运行）"}`);
 const runtime = await createAgentRuntime({
   dataDir: agentDataDir,
   providerConnections: true,
@@ -101,8 +105,18 @@ const runtime = await createAgentRuntime({
         executorScriptPath: path.join(repositoryRoot, COLAB_EXECUTOR_RELATIVE_PATH),
       });
       const edgeSpeechPort = new EdgeSpeechPort(db, blobs, systemClock, { workRoot });
+      const flowClient = flowBrowserSocket ? new FlowBrowserUdsClient({ socketPath: flowBrowserSocket }) : undefined;
+      const flowPort = flowClient
+        ? new FlowMediaPort(db, blobs, systemClock, {
+          client: flowClient,
+          resolveVideo: binding => resolveFlowVideoBinding(db, binding),
+          resolveMusic: binding => resolveFlowMusicBinding(db, binding),
+          workRoot,
+        })
+        : undefined;
       return {
         requireSpeechConfirmation: true,
+        ...(flowClient ? { flowClient } : {}),
         port: new RealMediaGateway(
           new LocalRenderPort(db, blobs, systemClock, { workRoot }, creativeRunner),
           {
@@ -114,6 +128,7 @@ const runtime = await createAgentRuntime({
               if (resolveMinimaxVideoBinding(db, binding)) return minimaxVideoPort;
               if (resolveWanVideoBinding(db, binding)) return wanVideoPort;
               if (resolveColabVideoBinding(db, binding)) return colabVideoPort;
+              if (resolveFlowVideoBinding(db, binding) || resolveFlowMusicBinding(db, binding)) return flowPort ?? null;
               if (resolveArkBinding(db, binding)) return arkPort;
               return null;
             },

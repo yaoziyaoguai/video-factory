@@ -1019,3 +1019,212 @@ export function rangedVideoModelView(binding: ModelBinding, displayName: string,
     },
   };
 }
+
+// —— Google Flow 云端浏览器视频与音乐通道（本机受限 UDS 侧车；真实网页实时核价，绝不造 API Key 或静态假报价） ——
+
+// 显式冻结当前有效且已核对的模型 ID（Veo 3.1 Quality/Fast 与 Omni 1.1 将于 12 月 5 日退役，
+// 禁止用泛化占位标签代表网页任意当前模型）。
+export const FLOW_VIDEO_MODEL_IDS: ReadonlySet<string> = new Set(["omni-flash-1.2"]);
+export const FLOW_MUSIC_MODEL_IDS: ReadonlySet<string> = new Set(["flow-lyria"]);
+export const FLOW_VIDEO_BASE_URL = "https://flow.google.com";
+export const FLOW_MUSIC_BASE_URL = "https://www.flowmusic.app";
+
+export interface FlowVideoProfile {
+  providerId: "flow-browser";
+  channel: "flow_video";
+  modelId: string;
+  baseUrl: string;
+  externalUnit: "flow_video_credits";
+  video: {
+    durationSecondsMin: number;
+    durationSecondsMax: number;
+    aspectRatios: ReadonlyArray<"16:9" | "9:16">;
+    resolutions: ReadonlyArray<"720p">;
+    audioModes: ReadonlyArray<"none" | "native">;
+  };
+}
+
+export interface FlowMusicProfile {
+  providerId: "flow-browser";
+  channel: "flow_music";
+  modelId: string;
+  baseUrl: string;
+  externalUnit: "flow_music_credits";
+  music: {
+    formats: ReadonlyArray<"wav" | "mp3">;
+    durationSecondsMin: number;
+    durationSecondsMax: number;
+  };
+}
+
+export function isFlowBrowserBaseUrl(baseUrl: string): boolean {
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === "https:"
+      && (url.hostname === "flow.google.com" || url.hostname === "www.flowmusic.app")
+      && url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password;
+  } catch { return false; }
+}
+
+/** 受控本机 Unix Socket 路径：仅来自部署环境变量 AGENT_FLOW_BROWSER_SOCKET（绝对路径），不接受任意 URL 或客户端传参。 */
+export function flowBrowserSocketPath(env = process.env): string | null {
+  const raw = env.AGENT_FLOW_BROWSER_SOCKET?.trim();
+  if (!raw || !raw.startsWith("/") || raw.includes("\0")) return null;
+  return raw;
+}
+
+export function flowConfigIssue(env = process.env): string | null {
+  return flowBrowserSocketPath(env) === null
+    ? "当前部署未接入云端 Flow 浏览器侧车（未配置 AGENT_FLOW_BROWSER_SOCKET）。"
+    : null;
+}
+
+export function flowVideoProfile(modelId: string, baseUrl: string): FlowVideoProfile | null {
+  if (!isFlowBrowserBaseUrl(baseUrl) || !FLOW_VIDEO_MODEL_IDS.has(modelId)) return null;
+  return {
+    providerId: "flow-browser",
+    channel: "flow_video",
+    modelId,
+    baseUrl: FLOW_VIDEO_BASE_URL,
+    externalUnit: "flow_video_credits",
+    video: {
+      // 真实 Flow 页面 Omni 1.2 Flash 时长固定 8 秒（无 5 秒可选）。
+      durationSecondsMin: 8,
+      durationSecondsMax: 8,
+      aspectRatios: ["16:9", "9:16"],
+      resolutions: ["720p"],
+      audioModes: ["none", "native"],
+    },
+  };
+}
+
+export function flowMusicProfile(modelId: string, baseUrl: string): FlowMusicProfile | null {
+  if (!isFlowBrowserBaseUrl(baseUrl) || !FLOW_MUSIC_MODEL_IDS.has(modelId)) return null;
+  return {
+    providerId: "flow-browser",
+    channel: "flow_music",
+    modelId,
+    baseUrl: FLOW_MUSIC_BASE_URL,
+    externalUnit: "flow_music_credits",
+    music: {
+      formats: ["wav", "mp3"],
+      durationSecondsMin: 5,
+      durationSecondsMax: 300,
+    },
+  };
+}
+
+export function flowVideoBinding(profile: FlowVideoProfile, connectionId: string): ModelBinding {
+  const { providerId, channel, modelId, baseUrl, externalUnit, video } = profile;
+  return {
+    providerId, modelId, connectionId,
+    configurationRevisionId: `cfg-${digestOf({ providerId, channel, modelId, baseUrl, externalUnit, video, connectionId }).slice(0, 24)}`,
+  };
+}
+
+export function flowMusicBinding(profile: FlowMusicProfile, connectionId: string): ModelBinding {
+  const { providerId, channel, modelId, baseUrl, externalUnit, music } = profile;
+  return {
+    providerId, modelId, connectionId,
+    configurationRevisionId: `cfg-${digestOf({ providerId, channel, modelId, baseUrl, externalUnit, music, connectionId }).slice(0, 24)}`,
+  };
+}
+
+export function flowVideoValidator(profile: FlowVideoProfile): NonNullable<QuoteCatalogEntry["validate"]> {
+  return (op, inputs, context): void => {
+    if (op.kind !== "video") throw new AgentError("CAPABILITY_UNAVAILABLE", "该目录条目只支持 video 操作。");
+    if (op.maxCreateAttempts !== 1) throw new AgentError("INVALID_INPUT", "Flow 视频通道每个操作只允许一次创建尝试。");
+    const withImages = validateVideoImages(profile.modelId, op, inputs, context);
+    if (!withImages) requireSingleTextInput(op, inputs);
+    const p = op.parameters;
+    if (p.durationSeconds !== profile.video.durationSecondsMin) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 视频时长仅支持 8 秒。");
+    }
+    if (!profile.video.aspectRatios.includes(p.aspectRatio as "16:9" | "9:16")) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频只支持 ${profile.video.aspectRatios.join(" / ")} 画幅。`);
+    }
+    if (!profile.video.resolutions.includes(p.resolution.toLowerCase() as "720p")) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频单步生成仅支持 ${profile.video.resolutions.join(" / ")}（1080p 另需独立放大，不可混作一步）。`);
+    }
+    if (!profile.video.audioModes.includes(p.audioMode)) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频不支持 ${p.audioMode} 音频模式。`);
+    }
+    if (p.outputCount !== undefined && (!Number.isInteger(p.outputCount) || p.outputCount < 1 || p.outputCount > 8)) {
+      throw new AgentError("INVALID_INPUT", "单次 Flow 视频操作的产出数量须为 1–8 的整数。");
+    }
+  };
+}
+
+export function flowMusicValidator(profile: FlowMusicProfile): NonNullable<QuoteCatalogEntry["validate"]> {
+  return (op, inputs): void => {
+    if (op.kind !== "music") throw new AgentError("CAPABILITY_UNAVAILABLE", "该目录条目只支持 music 独立音乐操作，不能冒充配音。");
+    if (op.maxCreateAttempts !== 1) throw new AgentError("INVALID_INPUT", "Flow Music 通道每个操作只允许一次创建尝试。");
+    requireSingleTextInput(op, inputs);
+    const p = op.parameters;
+    if (!profile.music.formats.includes(p.format)) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow Music 只支持 ${profile.music.formats.join(" / ")} 音频格式。`);
+    }
+    if (p.durationSeconds !== undefined && (!Number.isInteger(p.durationSeconds)
+      || p.durationSeconds < profile.music.durationSecondsMin || p.durationSeconds > profile.music.durationSecondsMax)) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow Music 时长须为 ${profile.music.durationSecondsMin}–${profile.music.durationSecondsMax} 的整数秒。`);
+    }
+    if (p.outputCount !== undefined && (!Number.isInteger(p.outputCount) || p.outputCount < 1 || p.outputCount > 8)) {
+      throw new AgentError("INVALID_INPUT", "单次 Flow Music 操作的产出数量须为 1–8 的整数。");
+    }
+  };
+}
+
+export function flowVideoCatalogEntry(profile: FlowVideoProfile, binding: ModelBinding): QuoteCatalogEntry {
+  return {
+    binding, quoteMinor: 0, priceKind: "estimate",
+    validate: flowVideoValidator(profile), maxCreateAttempts: 1,
+    quoteMinorFor: () => 0,
+    estimateNote: "Flow 视频经北京云端浏览器执行，按官方页面实时会员积分（flow_video_credits）核算，与 Flow Music 积分严格独立，人民币 API 费用为 ¥0.00。",
+  };
+}
+
+export function flowMusicCatalogEntry(profile: FlowMusicProfile, binding: ModelBinding): QuoteCatalogEntry {
+  return {
+    binding, quoteMinor: 0, priceKind: "estimate",
+    validate: flowMusicValidator(profile), maxCreateAttempts: 1,
+    quoteMinorFor: () => 0,
+    outputDurationBoundMs: profile.music.durationSecondsMax * 1000,
+    estimateNote: "Flow Music 经北京云端浏览器执行，按官方页面实时会员积分（flow_music_credits）核算，与 Flow 视频积分严格独立，产出为独立音乐文件（不进入配音/旁白字幕通道），人民币 API 费用为 ¥0.00。",
+  };
+}
+
+export function flowVideoModelView(profile: FlowVideoProfile, binding: ModelBinding, displayName: string): Bootstrap["models"][number] {
+  return {
+    binding, name: displayName, kind: "video",
+    features: ["云端浏览器", "文生/图生视频", `${profile.video.durationSecondsMin}s`, "720p", "flow_video_credits"],
+    availability: "configured",
+    verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；准备提案时向真实官方页面实时核价（flow_video_credits），不使用静态假报价或公开计费 API，人民币 API 费用 ¥0.00。",
+    isDefault: false,
+    costSummary: "实时页面报价（flow_video_credits · 人民币 API ¥0.00）",
+    externalUnit: "flow_video_credits",
+    capabilitySummary: {
+      durationSecondsMin: profile.video.durationSecondsMin,
+      durationSecondsMax: profile.video.durationSecondsMax,
+      resolutions: [...profile.video.resolutions] as [string, ...string[]],
+      aspectRatios: [...profile.video.aspectRatios] as ["16:9" | "9:16" | "1:1", ...("16:9" | "9:16" | "1:1")[]],
+      requiresFirstFrame: false,
+      supportsReferenceImages: true,
+      audioModes: [...profile.video.audioModes] as ["none" | "native", ...("none" | "native")[]],
+    },
+  };
+}
+
+export function flowMusicModelView(profile: FlowMusicProfile, binding: ModelBinding, displayName: string): Bootstrap["models"][number] {
+  return {
+    binding, name: displayName, kind: "music",
+    features: ["云端浏览器", "独立配乐（非配音）", "WAV / MP3", "flow_music_credits"],
+    availability: "configured",
+    verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；准备提案时向真实官方页面实时核价（flow_music_credits，与视频积分独立），产出可播放与混音的独立音乐音频，不走旁白字幕。",
+    isDefault: false,
+    costSummary: "实时页面报价（flow_music_credits · 人民币 API ¥0.00）",
+    externalUnit: "flow_music_credits",
+    capabilitySummary: {
+      formats: [...profile.music.formats] as ["wav" | "mp3", ...("wav" | "mp3")[]],
+    },
+  };
+}

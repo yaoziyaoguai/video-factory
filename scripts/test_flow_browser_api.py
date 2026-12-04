@@ -1,0 +1,1289 @@
+#!/usr/bin/env python3
+"""Offline unit & local-UDS integration tests for `scripts/flow_browser_api.py`.
+
+Zero network calls, zero real Chromium, zero credit spend. Verifies:
+- Real local Unix Domain Socket HTTP/1.1 transport (0 TCP listeners)
+- Live quote persistence, multi-output total credits, strict credit-unit separation, and quote-unavailable / auth_required gates
+- Single-account serialization across `flow_video` and `flow_music`
+- Pre-click durable write (`submitting`) + idempotent `POST /tasks` + crash/disconnect recovery via `GET /tasks/{attemptId}` ONLY (never double-clicks)
+- Safe cancel without resubmission or false refund claim
+- Media verification via `ultra_media_common.verify_media_file`, SHA-256 `X-Media-Sha256` streaming, tamper detection, and path-traversal protection
+- Zero leakage of raw upstream error text, signed URLs, or non-opaque task IDs
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import pathlib
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import scripts.flow_browser_api as api  # noqa: E402
+import scripts.flow_browser_contract as contract  # noqa: E402
+from scripts.ultra_media_common import TaskLedger, sha256_bytes, sha256_file  # noqa: E402
+
+
+class _UnixHttpConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: pathlib.Path, timeout: float = 30.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = str(socket_path)
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def uds_request(
+    socket_path: pathlib.Path,
+    method: str,
+    route: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = _UnixHttpConnection(socket_path, timeout=timeout)
+    try:
+        headers: dict[str, str] = {"Accept": "application/json"}
+        payload: bytes | None = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(payload))
+        conn.request(method, route, body=payload, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, data
+    finally:
+        conn.close()
+
+
+def make_test_mp4(dest: pathlib.Path) -> pathlib.Path:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=teal:s=320x180:r=12:d=1",
+                "-f", "lavfi", "-i", "sine=frequency=330:duration=1",
+                "-map", "0:v", "-map", "1:a",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                str(dest),
+            ],
+            check=True,
+        )
+    else:
+        dest.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64)
+    return dest
+
+
+def make_test_wav(dest: pathlib.Path) -> pathlib.Path:
+    # Minimal valid 48kHz stereo 16-bit PCM RIFF WAVE (0.2s) — passes both magic check and ffprobe.
+    sample_rate = 48000
+    channels = 2
+    bits_per_sample = 16
+    num_samples = 9600
+    pcm = b"\x00\x00" * (num_samples * channels)
+    byte_rate = sample_rate * channels * (bits_per_sample // 8)
+    block_align = channels * (bits_per_sample // 8)
+    riff_size = 36 + len(pcm)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", riff_size, b"WAVE",
+        b"fmt ", 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample,
+        b"data", len(pcm),
+    )
+    dest.write_bytes(header + pcm)
+    return dest
+
+
+def make_test_png(dest: pathlib.Path) -> pathlib.Path:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=navy:s=64x64:d=1",
+                "-frames:v", "1", str(dest),
+            ],
+            check=True,
+        )
+    else:
+        dest.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48)
+    return dest
+
+
+class FakeUiDriver:
+    """Controllable in-memory test double implementing `api.FlowUiDriver`."""
+
+    def __init__(self, video_src: pathlib.Path, wav_src: pathlib.Path) -> None:
+        self.video_src = video_src
+        self.wav_src = wav_src
+        self.quote_calls: list[api.UiQuoteRequest] = []
+        self.submit_calls: list[api.UiSubmitRequest] = []
+        self.query_calls: list[api.UiQueryRequest] = []
+        self.cancel_calls: list[api.UiCancelRequest] = []
+        self.active_driver_ops = 0
+        self.max_concurrent_driver_ops = 0
+        self._guard = threading.Lock()
+        self.quote_handler: Any = None
+        self.submit_handler: Any = None
+        self.query_handler: Any = None
+        self.cancel_handler: Any = None
+
+    def _enter(self) -> None:
+        with self._guard:
+            self.active_driver_ops += 1
+            if self.active_driver_ops > self.max_concurrent_driver_ops:
+                self.max_concurrent_driver_ops = self.active_driver_ops
+
+    def _leave(self) -> None:
+        with self._guard:
+            self.active_driver_ops -= 1
+
+    def quote(self, req: api.UiQuoteRequest) -> api.UiQuoteResult:
+        self._enter()
+        try:
+            self.quote_calls.append(req)
+            if self.quote_handler:
+                return self.quote_handler(req)
+            is_video = req.channel == "flow_video"
+            return api.UiQuoteResult(
+                channel=req.channel,
+                credits=20 if is_video else 10,
+                unit=api.VIDEO_CREDIT_UNIT if is_video else api.MUSIC_CREDIT_UNIT,
+                output_count=req.output_count,
+                parameters={**req.parameters, "outputCount": req.output_count},
+                observed_balance=1000 if is_video else 600,
+                expires_at="2026-12-03T18:00:00Z",
+            )
+        finally:
+            self._leave()
+
+    def submit(self, req: api.UiSubmitRequest) -> api.UiTaskResult:
+        self._enter()
+        try:
+            self.submit_calls.append(req)
+            if self.submit_handler:
+                return self.submit_handler(req)
+            src = self.video_src if req.channel == "flow_video" else self.wav_src
+            ext = ".mp4" if req.channel == "flow_video" else ".wav"
+            dest = req.output_dir / f"raw{ext}"
+            shutil.copy2(src, dest)
+            return api.UiTaskResult(
+                state="succeeded",
+                task_id=f"ui-{req.attempt_id}",
+                credits_quoted=req.max_credits,
+                credits_spent=req.max_credits,
+                observed_balance_before=1000 if req.channel == "flow_video" else 600,
+                observed_balance_after=(1000 if req.channel == "flow_video" else 600) - req.max_credits,
+                media_path=dest,
+            )
+        finally:
+            self._leave()
+
+    def query(self, req: api.UiQueryRequest) -> api.UiTaskResult:
+        self._enter()
+        try:
+            self.query_calls.append(req)
+            if self.query_handler:
+                return self.query_handler(req)
+            src = self.video_src if req.channel == "flow_video" else self.wav_src
+            ext = ".mp4" if req.channel == "flow_video" else ".wav"
+            dest = req.output_dir / f"recovered{ext}"
+            shutil.copy2(src, dest)
+            return api.UiTaskResult(
+                state="succeeded",
+                task_id=req.task_id or f"ui-{req.attempt_id}",
+                credits_spent=20 if req.channel == "flow_video" else 10,
+                media_path=dest,
+            )
+        finally:
+            self._leave()
+
+    def cancel(self, req: api.UiCancelRequest) -> api.UiTaskResult:
+        self._enter()
+        try:
+            self.cancel_calls.append(req)
+            if self.cancel_handler:
+                return self.cancel_handler(req)
+            return api.UiTaskResult(
+                state="cancelled",
+                task_id=req.task_id,
+                code="CANCEL_UNSAFE",
+                not_submitted=False,
+            )
+        finally:
+            self._leave()
+
+
+class FlowLegacyBillingTests(unittest.TestCase):
+    def test_terminal_get_preserves_legacy_ledger_bytes(self) -> None:
+        # 纸帆船成功单的费用字段；旧 staged 恢复只留下了生成前余额。
+        for label, spent, balances in (
+            ("paper-sailboat", 24, {"observedBalanceBefore": 25050}),
+            ("quote-only", 24, {}),
+            ("different-spend", 7, {"observedBalanceBefore": 25050, "observedBalanceAfter": 25043,
+                                    "observedBalanceDelta": -7}),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                media = make_test_mp4(root / "output.mp4")
+                ledger = TaskLedger(root / "tasks.db")
+                driver = FakeUiDriver(media, root / "unused.wav")
+                service = api.FlowBrowserApiService(ledger=ledger, driver=driver, media_root=root / "media")
+                ledger.create_or_get(
+                    task_id=label, kind="flow_video", idempotency_key=f"flow-attempt:{label}",
+                    request={}, external_meta={"unit": api.VIDEO_CREDIT_UNIT, "notSubmitted": False,
+                                               "creditsQuoted": 24, "creditsSpent": spent, **balances},
+                )
+                digest = sha256_file(media)
+                ledger.update(label, status="succeeded", external_id="tile-1", local_file=media, file_sha256=digest)
+                original = ledger.db_path.read_bytes()
+                for _ in range(2):
+                    self.assertEqual(service.handle_get_task(label), (200, {
+                        "state": "succeeded", "channel": "flow_video", "unit": api.VIDEO_CREDIT_UNIT,
+                        "attemptId": label, "taskId": "tile-1", "mediaSha256": digest,
+                        "notSubmitted": False, "creditsQuoted": 24, **balances,
+                    }))
+                self.assertEqual(ledger.db_path.read_bytes(), original)
+                self.assertEqual(driver.query_calls, [])
+                self.assertEqual(driver.submit_calls, [])
+
+    def test_recovery_does_not_persist_unattributed_driver_spend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            driver = FakeUiDriver(make_test_mp4(root / "sample.mp4"), root / "unused.wav")
+            ledger = TaskLedger(root / "tasks.db")
+            for attempt, historical_cost in (("quote-only", {}), ("dirty", {"creditsSpent": 24})):
+                ledger.create_or_get(
+                    task_id=attempt, kind="flow_video", idempotency_key=f"flow-attempt:{attempt}",
+                    request={"modelId": "omni-flash-1.2", "parameters": {}},
+                    external_meta={"unit": api.VIDEO_CREDIT_UNIT, "creditsQuoted": 24, **historical_cost},
+                )
+                ledger.update(attempt, status="unknown")
+                service = api.FlowBrowserApiService(ledger=ledger, driver=driver, media_root=root / "media")
+                status, reply = service.handle_get_task(attempt)
+                self.assertEqual((status, reply["state"], reply["creditsQuoted"]), (200, "succeeded", 24))
+                self.assertNotIn("creditsSpent", reply)
+                self.assertEqual(service.handle_get_task(attempt), (status, reply))
+                meta = ledger.get(attempt)["external_meta"]
+                if historical_cost:
+                    self.assertEqual(meta["creditsSpent"], 24)
+                else:
+                    self.assertNotIn("creditsSpent", meta)
+            self.assertEqual([req.attempt_id for req in driver.query_calls], ["quote-only", "dirty"])
+            self.assertEqual(driver.submit_calls, [])
+
+
+class FlowBrowserApiTests(unittest.TestCase):
+    _shared_tmp: pathlib.Path
+    _shared_video: pathlib.Path
+    _shared_wav: pathlib.Path
+    _shared_png: pathlib.Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._shared_tmp = pathlib.Path(tempfile.mkdtemp(prefix="flow-api-fixtures-"))
+        cls._shared_video = make_test_mp4(cls._shared_tmp / "sample.mp4")
+        cls._shared_wav = make_test_wav(cls._shared_tmp / "sample.wav")
+        cls._shared_png = make_test_png(cls._shared_tmp / "first-frame.png")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls._shared_tmp, ignore_errors=True)
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="flow-api-test-"))
+        self.video_file = self._shared_video
+        self.wav_file = self._shared_wav
+        self.png_file = self._shared_png
+
+        self.now = "2026-12-03T14:00:00Z"
+        self.state_dir = self.tmp / "state"
+        self.media_root = self.state_dir / "media"
+        self.socket_path = self.tmp / "flow.sock"
+        self.ledger = TaskLedger(self.state_dir / "tasks.db")
+        self.driver = FakeUiDriver(self.video_file, self.wav_file)
+        self.service = api.FlowBrowserApiService(
+            ledger=self.ledger,
+            driver=self.driver,
+            media_root=self.media_root,
+            clock=lambda: self.now,
+        )
+        self.server = api.FlowBrowserUdsServer(
+            socket_path=self.socket_path,
+            service=self.service,
+            socket_mode=0o600,
+        )
+        self.server.start_background()
+
+    def tearDown(self) -> None:
+        self.server.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_health_and_unknown_routes_rejected(self) -> None:
+        status, _, body = uds_request(self.socket_path, "GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"status": "ok", "transport": "unix"})
+
+        # 不提供任意 URL/脚本/浏览器控制接口
+        for bad_route in ("/eval", "/navigate", "/cdp", "/tasks/att-1/eval"):
+            status, _, body = uds_request(self.socket_path, "POST", bad_route, {"url": "https://example.com"})
+            self.assertEqual(status, 404)
+            self.assertEqual(json.loads(body)["code"], "INVALID_INPUT")
+
+    def test_unknown_route_drains_body_before_404_without_broken_pipe(self) -> None:
+        # 回归：404 前未读完请求体就关闭 UDS，macOS 客户端写入时偶发 BrokenPipeError（Errno 32）
+        padded = {"url": "https://example.com", "pad": "x" * (48 * 1024)}
+        for _ in range(30):
+            for bad_route in ("/eval", "/navigate", "/cdp", "/tasks/att-1/eval"):
+                status, _, body = uds_request(self.socket_path, "POST", bad_route, padded)
+                self.assertEqual(status, 404)
+                self.assertEqual(json.loads(body)["code"], "INVALID_INPUT")
+
+        # 超出排空上限：不读请求体，直接 413 并关闭连接
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10.0)
+            sock.connect(str(self.socket_path))
+            oversized = api.MAX_UNKNOWN_ROUTE_BODY_BYTES + 1
+            sock.sendall(f"POST /eval HTTP/1.1\r\nHost: localhost\r\nContent-Length: {oversized}\r\n\r\n".encode("ascii"))
+            resp = http.client.HTTPResponse(sock)
+            resp.begin()
+            self.assertEqual(resp.status, 413)
+            self.assertEqual(json.loads(resp.read())["code"], "INVALID_INPUT")
+            self.assertEqual(resp.getheader("Connection"), "close")
+
+    def test_video_duration_fixed_eight_seconds(self) -> None:
+        def video_body(duration: Any) -> dict[str, Any]:
+            return {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "海岸夕阳",
+                "parameters": {"durationSeconds": duration, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            }
+
+        # 合法整数但页面不提供（含 5 秒）-> 422 CAPABILITY_UNAVAILABLE，零驱动调用
+        for duration in (5, 10, 7):
+            status, _, raw = uds_request(self.socket_path, "POST", "/quote", video_body(duration))
+            self.assertEqual(status, 422, msg=f"durationSeconds={duration!r}")
+            err = json.loads(raw)
+            self.assertEqual(err["code"], "CAPABILITY_UNAVAILABLE")
+            self.assertIs(err["notSubmitted"], True)
+
+        # 类型非法或非正数 -> 400 INVALID_INPUT
+        for duration in (0, -8, "8", 8.0, True, None):
+            status, _, raw = uds_request(self.socket_path, "POST", "/quote", video_body(duration))
+            self.assertEqual(status, 400, msg=f"durationSeconds={duration!r}")
+            err = json.loads(raw)
+            self.assertEqual(err["code"], "INVALID_INPUT")
+            self.assertIs(err["notSubmitted"], True)
+        self.assertEqual(len(self.driver.quote_calls), 0)
+
+        # 提交路径同样前置拦截 5 秒，绝不调用 driver.submit
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                **video_body(5),
+                "attemptId": "att-five-seconds",
+                "quoteId": "qt-five-seconds",
+                "maxCredits": 24,
+                "unit": api.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(status, 422)
+        err = json.loads(raw)
+        self.assertEqual(err["code"], "CAPABILITY_UNAVAILABLE")
+        self.assertIs(err["notSubmitted"], True)
+        self.assertEqual(len(self.driver.submit_calls), 0)
+
+        # 8 秒正例照常核价
+        status, _, raw = uds_request(self.socket_path, "POST", "/quote", video_body(8))
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["parameters"]["durationSeconds"], 8)
+        self.assertEqual(len(self.driver.quote_calls), 1)
+
+    def test_quote_gates_multi_output_and_no_raw_error_leakage(self) -> None:
+        # 0. 已退役/泛化占位模型 `flow-veo` 与单步 `1080p` 必须直接前置拦截，零驱动调用
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "flow-veo",
+                "prompt": "海岸夕阳",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(status, 422)
+        retired_err = json.loads(raw)
+        self.assertEqual(retired_err["code"], "CAPABILITY_UNAVAILABLE")
+        self.assertIs(retired_err["notSubmitted"], True)
+        self.assertEqual(len(self.driver.quote_calls), 0)
+
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "海岸夕阳",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "1080p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(status, 400)
+        res_err = json.loads(raw)
+        self.assertEqual(res_err["code"], "INVALID_INPUT")
+        self.assertIs(res_err["notSubmitted"], True)
+        self.assertEqual(len(self.driver.quote_calls), 0)
+
+        # 1. AUTH_REQUIRED -> 401 + auth_required，且绝不泄露内部文本
+        def fail_auth(_req: api.UiQuoteRequest) -> api.UiQuoteResult:
+            raise api.UiDriverError("AUTH_REQUIRED", not_submitted=True)
+
+        self.driver.quote_handler = fail_auth
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "海岸夕阳",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(status, 401)
+        data = json.loads(raw)
+        self.assertEqual(data["code"], "AUTH_REQUIRED")
+        self.assertEqual(data["state"], "auth_required")
+        self.assertNotIn("message", data)
+
+        # 2. QUOTE_UNAVAILABLE（音乐套餐约数不可折算）-> 422 + quote_unavailable
+        def fail_quote_unavailable(_req: api.UiQuoteRequest) -> api.UiQuoteResult:
+            raise api.UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+
+        self.driver.quote_handler = fail_quote_unavailable
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "温暖钢琴纯音乐",
+                "parameters": {"format": "wav", "instrumental": True},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(status, 422)
+        data = json.loads(raw)
+        self.assertEqual(data["code"], "QUOTE_UNAVAILABLE")
+        self.assertEqual(data["state"], "quote_unavailable")
+
+        # 3. 驱动意外抛带签名 URL 的普通异常 -> 只映射为固定 BROWSER_UNAVAILABLE，零原文泄漏
+        def boom_with_secret(_req: api.UiQuoteRequest) -> api.UiQuoteResult:
+            raise RuntimeError("https://storage.googleapis.com/x?X-Goog-Signature=TOPSECRET_LEAK")
+
+        self.driver.quote_handler = boom_with_secret
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "海岸夕阳",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"TOPSECRET_LEAK", raw)
+        self.assertNotIn(b"storage.googleapis.com", raw)
+        self.assertEqual(json.loads(raw)["code"], "BROWSER_UNAVAILABLE")
+
+        # 4. 官方页面一次固定返回 2 份、总价 40 flow_video_credits -> 如实返回 outputCount=2 & credits=40
+        def fixed_pair(req: api.UiQuoteRequest) -> api.UiQuoteResult:
+            return api.UiQuoteResult(
+                channel=req.channel,
+                credits=40,
+                unit=api.VIDEO_CREDIT_UNIT,
+                output_count=2,
+                parameters={**req.parameters, "outputCount": 2},
+                observed_balance=880,
+                expires_at="2026-12-03T14:15:00Z",
+            )
+
+        self.driver.quote_handler = fixed_pair
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "山谷云海",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(status, 200)
+        q = json.loads(raw)
+        self.assertEqual(q["credits"], 40)
+        self.assertEqual(q["outputCount"], 2)
+        self.assertEqual(q["parameters"]["outputCount"], 2)
+        self.assertEqual(q["unit"], api.VIDEO_CREDIT_UNIT)
+
+        # 用高于实价上限外的 maxCredits=30 提交 -> PRICE_EXCEEDED + notSubmitted=true，不调用 driver.submit
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-over-price",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "山谷云海",
+                "parameters": q["parameters"],
+                "outputCount": 2,
+                "quoteId": q["quoteId"],
+                "maxCredits": 30,
+                "unit": api.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(status, 422)
+        err = json.loads(raw)
+        self.assertEqual(err["code"], "PRICE_EXCEEDED")
+        self.assertIs(err["notSubmitted"], True)
+        self.assertEqual(len(self.driver.submit_calls), 0)
+
+        # 报价过期后提交 -> QUOTE_EXPIRED + notSubmitted=true
+        self.now = "2026-12-03T14:20:00Z"
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-expired-q",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "山谷云海",
+                "parameters": q["parameters"],
+                "outputCount": 2,
+                "quoteId": q["quoteId"],
+                "maxCredits": 40,
+                "unit": api.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(status, 422)
+        self.assertEqual(json.loads(raw)["code"], "QUOTE_EXPIRED")
+        self.assertEqual(len(self.driver.submit_calls), 0)
+
+    def test_video_and_music_end_to_end_with_verified_media_streaming_and_reference_image(self) -> None:
+        # 1. 视频核价 + 带首帧参考图提交 + 全量 SHA-256 媒体流下载
+        status, _, qv_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "城市夜景光轨",
+                "parameters": {
+                    "durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                    "hasFirstFrame": True,
+                },
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(status, 200)
+        qv = json.loads(qv_raw)
+
+        png_b64 = base64.b64encode(self.png_file.read_bytes()).decode("ascii")
+        status, _, tv_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-video-1",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "城市夜景光轨",
+                "parameters": qv["parameters"],
+                "outputCount": 1,
+                "quoteId": qv["quoteId"],
+                "maxCredits": qv["credits"],
+                "unit": api.VIDEO_CREDIT_UNIT,
+                "images": [{"role": "first_frame", "mimeType": "image/png", "dataBase64": png_b64}],
+            },
+        )
+        self.assertEqual(status, 200)
+        tv = json.loads(tv_raw)
+        self.assertEqual(tv["state"], "succeeded")
+        self.assertEqual(tv["unit"], api.VIDEO_CREDIT_UNIT)
+        self.assertNotIn("creditsSpent", tv)
+        self.assertEqual(tv["observedBalanceDelta"], -20)
+        self.assertEqual(tv["mediaSha256"], sha256_file(self.video_file))
+        # 验证参考图已经落地并传给驱动
+        self.assertEqual(len(self.driver.submit_calls[0].image_paths), 1)
+        self.assertEqual(self.driver.submit_calls[0].image_paths[0][0], "first_frame")
+        self.assertTrue(self.driver.submit_calls[0].image_paths[0][1].is_file())
+
+        m_status, m_headers, m_bytes = uds_request(self.socket_path, "GET", "/tasks/att-video-1/media")
+        self.assertEqual(m_status, 200)
+        self.assertEqual(m_headers["content-type"], "video/mp4")
+        self.assertEqual(m_headers["x-media-sha256"], sha256_file(self.video_file))
+        self.assertEqual(sha256_bytes(m_bytes), sha256_file(self.video_file))
+
+        # 2. 音乐核价 + WAV 提交 + 独立 flow_music_credits 与 audio/wav 媒体流
+        status, _, qm_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "氛围合成器纯音乐",
+                "parameters": {"format": "wav", "instrumental": True, "durationSeconds": 30},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(status, 200)
+        qm = json.loads(qm_raw)
+        self.assertEqual(qm["unit"], api.MUSIC_CREDIT_UNIT)
+
+        status, _, tm_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-music-1",
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "氛围合成器纯音乐",
+                "parameters": qm["parameters"],
+                "outputCount": 1,
+                "quoteId": qm["quoteId"],
+                "maxCredits": qm["credits"],
+                "unit": api.MUSIC_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(status, 200)
+        tm = json.loads(tm_raw)
+        self.assertEqual(tm["state"], "succeeded")
+        self.assertEqual(tm["unit"], api.MUSIC_CREDIT_UNIT)
+        self.assertEqual(tm["mediaSha256"], sha256_file(self.wav_file))
+
+        m_status, m_headers, m_bytes = uds_request(self.socket_path, "GET", "/tasks/att-music-1/media")
+        self.assertEqual(m_status, 200)
+        self.assertEqual(m_headers["content-type"], "audio/wav")
+        self.assertEqual(m_headers["x-media-sha256"], sha256_file(self.wav_file))
+        self.assertEqual(sha256_bytes(m_bytes), sha256_file(self.wav_file))
+
+    def test_pre_click_persistence_crash_recovery_idempotency_and_opaque_task_id(self) -> None:
+        _, _, q_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "海浪慢推",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        q = json.loads(q_raw)
+
+        # 验证驱动调用 submit 时，TaskLedger 已经提前落账 `submitting`！
+        seen_status_before_click: list[str] = []
+
+        def crash_mid_click(req: api.UiSubmitRequest) -> api.UiTaskResult:
+            row = self.ledger.get(req.attempt_id)
+            assert row is not None
+            seen_status_before_click.append(row["status"])
+            raise RuntimeError("browser crashed after click https://signed.url/?token=SECRET")
+
+        self.driver.submit_handler = crash_mid_click
+        task_payload = {
+            "attemptId": "att-crash-1",
+            "channel": "flow_video",
+            "modelId": "omni-flash-1.2",
+            "prompt": "海浪慢推",
+            "parameters": q["parameters"],
+            "outputCount": 1,
+            "quoteId": q["quoteId"],
+            "maxCredits": q["credits"],
+            "unit": api.VIDEO_CREDIT_UNIT,
+        }
+        status, _, raw = uds_request(self.socket_path, "POST", "/tasks", task_payload)
+        self.assertEqual(seen_status_before_click, ["submitting"])
+        self.assertEqual(status, 202)
+        res = json.loads(raw)
+        self.assertEqual(res["state"], "unknown")
+        self.assertIs(res["notSubmitted"], False)
+        self.assertNotIn(b"SECRET", raw)
+        self.assertEqual(len(self.driver.submit_calls), 1)
+
+        # 模拟重启：新建指向同一 tasks.db 的 FlowBrowserApiService，再次重复 POST 同一 attemptId -> 绝不再调用 driver.submit()！
+        restarted_driver = FakeUiDriver(self.video_file, self.wav_file)
+
+        def query_with_bad_task_id(req: api.UiQueryRequest) -> api.UiTaskResult:
+            dest = req.output_dir / "rec.mp4"
+            shutil.copy2(self.video_file, dest)
+            return api.UiTaskResult(
+                state="succeeded",
+                task_id="https://evil.example/?cookie=BAD",  # 非不透明 URL ID 必须被剥离
+                credits_spent=20,
+                media_path=dest,
+            )
+
+        restarted_driver.query_handler = query_with_bad_task_id
+        restarted_service = api.FlowBrowserApiService(
+            ledger=TaskLedger(self.state_dir / "tasks.db"),
+            driver=restarted_driver,
+            media_root=self.media_root,
+            clock=lambda: self.now,
+        )
+        replay_status, replay_body = restarted_service.handle_create_task(task_payload)
+        self.assertEqual(replay_status, 200)
+        self.assertEqual(replay_body["state"], "succeeded")
+        self.assertNotIn("creditsSpent", replay_body)
+        self.assertNotIn("creditsSpent", self.ledger.get("att-crash-1")["external_meta"])
+        self.assertNotIn("taskId", replay_body)  # 非法 URL 标识被丢弃
+        self.assertEqual(len(restarted_driver.submit_calls), 0, "重复 POST 绝不允许再次点击生成")
+        self.assertEqual(len(restarted_driver.query_calls), 1)
+
+        # 终态后再 GET 不重复惊动浏览器
+        get_status, get_body = restarted_service.handle_get_task("att-crash-1")
+        self.assertEqual(get_status, 200)
+        self.assertEqual(get_body, replay_body)
+        self.assertEqual(len(restarted_driver.query_calls), 1)
+
+    def test_query_passes_private_prompt_and_preserves_missing_history(self) -> None:
+        self.driver.query_handler = lambda req: api.UiTaskResult(state="unknown")
+        prompt = "海浪慢推\n保留第二行及标点。"
+        for attempt_id, evidence in (("current", {"prompt": prompt}), ("legacy", {})):
+            with self.subTest(attempt_id=attempt_id):
+                self.ledger.create_or_get(
+                    task_id=attempt_id,
+                    kind="flow_video",
+                    idempotency_key=f"flow-attempt:{attempt_id}",
+                    request={"modelId": "omni-flash-1.2", "parameters": {}, **evidence},
+                    external_meta={
+                        "unit": api.VIDEO_CREDIT_UNIT,
+                        "projectUrl": "https://example.test/private-project",
+                        "assetUrl": "https://example.test/private-asset",
+                    },
+                )
+                self.ledger.update(attempt_id, status="unknown")
+                status, _, raw = uds_request(self.socket_path, "GET", f"/tasks/{attempt_id}")
+                self.assertEqual(status, 200)
+                self.assertEqual(self.driver.query_calls[-1].prompt, evidence.get("prompt"))
+                self.assertEqual(json.loads(raw), {
+                    "attemptId": attempt_id, "channel": "flow_video",
+                    "state": "unknown", "unit": api.VIDEO_CREDIT_UNIT,
+                })
+        self.assertEqual(self.driver.submit_calls, [])
+
+    def test_single_account_serialization_across_video_and_music(self) -> None:
+        def slow_quote(req: api.UiQuoteRequest) -> api.UiQuoteResult:
+            time.sleep(0.08)
+            is_video = req.channel == "flow_video"
+            return api.UiQuoteResult(
+                channel=req.channel,
+                credits=20 if is_video else 10,
+                unit=api.VIDEO_CREDIT_UNIT if is_video else api.MUSIC_CREDIT_UNIT,
+                output_count=1,
+                parameters={**req.parameters, "outputCount": 1},
+            )
+
+        self.driver.quote_handler = slow_quote
+        results: list[int] = []
+        errors: list[BaseException] = []
+
+        def run_call(body: dict[str, Any]) -> None:
+            try:
+                status, _, _ = uds_request(self.socket_path, "POST", "/quote", body)
+                results.append(status)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t1 = threading.Thread(
+            target=run_call,
+            args=({
+                "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "镜头 1",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },),
+        )
+        t2 = threading.Thread(
+            target=run_call,
+            args=({
+                "channel": "flow_music", "modelId": "flow-lyria", "prompt": "配乐 1",
+                "parameters": {"format": "wav", "instrumental": True},
+                "outputCount": 1,
+            },),
+        )
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [200, 200])
+        self.assertEqual(self.driver.max_concurrent_driver_ops, 1, "双渠道同账号必须严格串行")
+
+    def test_safe_cancel_and_media_tamper_rejection(self) -> None:
+        _, _, q_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_music", "modelId": "flow-lyria", "prompt": "轻音乐",
+                "parameters": {"format": "wav", "instrumental": True},
+                "outputCount": 1,
+            },
+        )
+        q = json.loads(q_raw)
+
+        self.driver.submit_handler = lambda req: api.UiTaskResult(
+            state="submitted", task_id="ui-cancel-1", credits_quoted=10, not_submitted=False
+        )
+        status, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-cancel-1",
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "轻音乐",
+                "parameters": q["parameters"],
+                "outputCount": 1,
+                "quoteId": q["quoteId"],
+                "maxCredits": q["credits"],
+                "unit": api.MUSIC_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(status, 202)
+        c_status, _, c_raw = uds_request(self.socket_path, "POST", "/tasks/att-cancel-1/cancel", {})
+        self.assertEqual(c_status, 200)
+        c_body = json.loads(c_raw)
+        self.assertEqual(c_body["state"], "cancelled")
+        self.assertIs(c_body["notSubmitted"], False)
+        self.assertEqual(c_body["code"], "CANCEL_UNSAFE")
+        self.assertEqual(len(self.driver.submit_calls), 1)
+        self.assertEqual(len(self.driver.cancel_calls), 1)
+
+        # 驱动返回媒体路径越权（逃逸 media_root）-> 拒绝入库，标 failed + MEDIA_UNAVAILABLE
+        _, _, q2_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_music", "modelId": "flow-lyria", "prompt": "越权测试",
+                "parameters": {"format": "wav", "instrumental": True},
+                "outputCount": 1,
+            },
+        )
+        q2 = json.loads(q2_raw)
+        self.driver.submit_handler = lambda _req: api.UiTaskResult(
+            state="succeeded", task_id="ui-escape-1", media_path=self.wav_file  # 在 fixtures 目录而非 attempt 目录！
+        )
+        status, _, raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-escape-1",
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "越权测试",
+                "parameters": q2["parameters"],
+                "outputCount": 1,
+                "quoteId": q2["quoteId"],
+                "maxCredits": q2["credits"],
+                "unit": api.MUSIC_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(status, 200)
+        esc = json.loads(raw)
+        self.assertEqual(esc["state"], "failed")
+        self.assertEqual(esc["code"], "MEDIA_UNAVAILABLE")
+        m_status, _, _ = uds_request(self.socket_path, "GET", "/tasks/att-escape-1/media")
+        self.assertEqual(m_status, 404)
+
+    def test_on_disk_media_tamper_rejected(self) -> None:
+        _, _, q_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_music", "modelId": "flow-lyria", "prompt": "校验防篡改",
+                "parameters": {"format": "wav", "instrumental": True},
+                "outputCount": 1,
+            },
+        )
+        q = json.loads(q_raw)
+        status, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-tamper-1",
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "校验防篡改",
+                "parameters": q["parameters"],
+                "outputCount": 1,
+                "quoteId": q["quoteId"],
+                "maxCredits": q["credits"],
+                "unit": api.MUSIC_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(status, 200)
+        # 故意篡改已入库磁盘文件中的 1 个字节 -> GET /media 必须拒发（500 MEDIA_UNAVAILABLE）
+        stored_file = self.media_root / "att-tamper-1" / "output.wav"
+        data = bytearray(stored_file.read_bytes())
+        data[-1] ^= 0xFF
+        stored_file.write_bytes(bytes(data))
+        m_status, _, m_body = uds_request(self.socket_path, "GET", "/tasks/att-tamper-1/media")
+        self.assertEqual(m_status, 500)
+        self.assertEqual(json.loads(m_body)["code"], "MEDIA_UNAVAILABLE")
+
+    def test_real_factory_create_driver_end_to_end_over_uds_controlled_page(self) -> None:
+        """普通 CI 路径直接调用生产 factory `load_real_ui_driver` -> `scripts.flow_browser_ui.create_driver`，
+        在零 Google 网络消耗的受控页面上从 UDS 端到端跑通 video (`omni-flash-1.2` 720p) 与 music (`flow-lyria`)，
+        并验证跨模块唯一异常/契约类身份与 Lite 模型冒充拦截。
+        """
+        import scripts.flow_browser_ui as ui_mod
+
+        # 1. 验证 contract / api / ui 三处导入指向严格同一份类对象（防止 `__main__` 二次加载失配）
+        self.assertIs(contract.UiDriverError, api.UiDriverError)
+        self.assertIs(contract.UiDriverError, ui_mod.UiDriverError)
+        self.assertIs(contract.UiQuoteRequest, api.UiQuoteRequest)
+        self.assertIs(contract.UiQuoteRequest, ui_mod.UiQuoteRequest)
+
+        # 验证子进程以脚本路径直接运行入口时，异常类身份依然严格一致
+        sub_check = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import runpy, scripts.flow_browser_contract as c, scripts.flow_browser_ui as u; "
+                    "ns = runpy.run_path('scripts/flow_browser_api.py', run_name='flow_browser_api_entry_test'); "
+                    "assert ns['UiDriverError'] is c.UiDriverError is u.UiDriverError; "
+                    "assert ns['UiTaskResult'] is c.UiTaskResult is u.UiTaskResult"
+                ),
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(sub_check.returncode, 0, msg=sub_check.stderr)
+
+        # 2. 通过真实生产工厂创建真实 OfficialFlowUiDriver，并核对固定官方入口 URL（无环境覆写）
+        real_state = self.tmp / "real_factory_state"
+        real_media = real_state / "media"
+        real_downloads = self.tmp / "controlled_downloads"
+        real_downloads.mkdir(parents=True, exist_ok=True)
+        real_socket = self.tmp / "real-flow.sock"
+
+        real_driver = api.load_real_ui_driver(state_dir=real_state, media_root=real_media, profile="cloud-1")
+        self.assertIsInstance(real_driver, ui_mod.OfficialFlowUiDriver)
+        self.assertEqual(real_driver._urls, ui_mod.PRODUCTION_CHANNEL_URLS)  # type: ignore[attr-defined]
+        real_driver._browser_downloads_dir = real_downloads  # type: ignore[attr-defined]
+        real_driver._download_timeout_s = 10.0  # type: ignore[attr-defined]
+
+        # 3. 仅在 OS/X11/AT-SPI 边界接入零消耗受控页面状态机（不碰真实浏览器或外网）
+        page_state: dict[str, Any] = {
+            "mode": "video",  # "video" | "music" | "video_lite"
+            "video_balance": 1000,
+            "music_balance": 600,
+            "video_card_status": None,  # None | "generating" | "ready"
+            "music_card_status": None,  # None | "ready"
+            "generate_clicks": {"video": 0, "music": 0},
+            "pasted_prompts": [],
+        }
+
+        def build_controlled_snapshot() -> dict[str, Any]:
+            mode = page_state["mode"]
+            if mode == "video_lite":
+                return {
+                    "ok": True,
+                    "has_document": True,
+                    "address_url": ui_mod.PRODUCTION_CHANNEL_URLS["flow_video"],
+                    "texts": [
+                        "Model: Omni Flash 1.2 Lite",
+                        "1 output",
+                        "Balance: 1000",
+                        "SECRET_PAGE_MARKER_DO_NOT_LEAK",
+                    ],
+                    "controls": [
+                        {"index": 0, "role": "entry", "name": "Prompt", "text": "", "states": ["enabled", "sensitive"]},
+                        {"index": 1, "role": "radio button", "name": "Omni Flash 1.2 Lite", "text": "", "states": ["enabled", "selected"]},
+                        {"index": 2, "role": "button", "name": "Generate 15 credits", "text": "", "states": ["enabled", "sensitive"]},
+                    ],
+                    "cards": [],
+                    "file_dialogs": [],
+                }
+            if mode == "video":
+                controls: list[dict[str, Any]] = [
+                    {"index": 0, "role": "entry", "name": "Prompt", "text": "", "states": ["enabled", "sensitive"]},
+                    {"index": 1, "role": "radio button", "name": "Omni Flash 1.2", "text": "", "states": ["enabled", "selected"]},
+                    {"index": 2, "role": "radio button", "name": "1 output", "text": "", "states": ["enabled", "selected"]},
+                    {"index": 3, "role": "button", "name": "Generate 15 credits", "text": "", "states": ["enabled", "sensitive"]},
+                ]
+                cards: list[dict[str, Any]] = []
+                if page_state["video_card_status"] == "generating":
+                    cards.append({"card_id": "card:omni-001", "texts": ["Generating..."], "control_indices": []})
+                elif page_state["video_card_status"] == "ready":
+                    controls.append(
+                        {"index": 4, "role": "button", "name": "Download original MP4", "text": "", "states": ["enabled", "sensitive"]}
+                    )
+                    cards.append({"card_id": "card:omni-001", "texts": ["Ready"], "control_indices": [4]})
+                return {
+                    "ok": True,
+                    "has_document": True,
+                    "address_url": ui_mod.PRODUCTION_CHANNEL_URLS["flow_video"],
+                    "texts": ["Model: Omni Flash 1.2", "1 output", f"Balance: {page_state['video_balance']}"],
+                    "controls": controls,
+                    "cards": cards,
+                    "file_dialogs": [],
+                }
+            # music
+            controls = [
+                {"index": 0, "role": "entry", "name": "Prompt music", "text": "", "states": ["enabled", "sensitive"]},
+                {"index": 1, "role": "radio button", "name": "Lyria 3 Pro", "text": "", "states": ["enabled", "selected"]},
+                {"index": 2, "role": "radio button", "name": "1 output", "text": "", "states": ["enabled", "selected"]},
+                {"index": 3, "role": "button", "name": "Generate 10 credits", "text": "", "states": ["enabled", "sensitive"]},
+            ]
+            cards = []
+            if page_state["music_card_status"] == "ready":
+                controls.append(
+                    {"index": 4, "role": "button", "name": "Download original WAV", "text": "", "states": ["enabled", "sensitive"]}
+                )
+                cards.append({"card_id": "card:lyria-001", "texts": ["Ready"], "control_indices": [4]})
+            return {
+                "ok": True,
+                "has_document": True,
+                "address_url": ui_mod.PRODUCTION_CHANNEL_URLS["flow_music"],
+                "texts": ["Model: Lyria 3 Pro", "1 output", f"Balance: {page_state['music_balance']}"],
+                "controls": controls,
+                "cards": cards,
+                "file_dialogs": [],
+            }
+
+        def fake_run_atspi(*args: str, not_submitted: bool) -> dict[str, Any]:
+            _ = not_submitted
+            if args[0] == "snapshot":
+                return build_controlled_snapshot()
+            if args[0] == "download_receipt":
+                mode = page_state["mode"]
+                cid, ext = ("omni-001", "mp4") if mode == "video" else ("lyria-001", "wav")
+                self.assertEqual(args[1:], (
+                    f"card:{cid}", ui_mod.PRODUCTION_CHANNEL_URLS[f"flow_{mode}"], "4",
+                    "button", f"Download original {ext.upper()}", ext,
+                ))
+                shutil.copy2(self.video_file if mode == "video" else self.wav_file, real_downloads / f"receipt.{ext}")
+                return {"ok": True, "do_action": True}
+            if args[0] == "act":
+                idx = int(args[1])
+                action = args[2]
+                if action == "focus":
+                    return {"ok": True, "focused": True}
+                if action == "click":
+                    if page_state["mode"] == "video" and idx == 3:
+                        page_state["generate_clicks"]["video"] += 1
+                        page_state["video_balance"] -= 15
+                        page_state["video_card_status"] = "generating"
+                        return {"ok": True, "do_action": True}
+                    if page_state["mode"] == "music" and idx == 3:
+                        page_state["generate_clicks"]["music"] += 1
+                        page_state["music_balance"] -= 10
+                        page_state["music_card_status"] = "ready"
+                        return {"ok": True, "do_action": True}
+                    return {"ok": True, "do_action": True}
+            raise AssertionError(f"Unexpected AT-SPI call: {args!r}")
+
+        real_driver._ensure_browser_alive = lambda *, not_submitted: None  # type: ignore[method-assign]
+        real_driver._run_atspi = fake_run_atspi  # type: ignore[method-assign]
+        real_driver._paste_text = lambda text: page_state["pasted_prompts"].append(text)  # type: ignore[method-assign]
+
+        real_service = api.FlowBrowserApiService(
+            ledger=TaskLedger(real_state / "tasks.db"),
+            driver=real_driver,
+            media_root=real_media,
+            clock=lambda: self.now,
+        )
+        real_server = api.FlowBrowserUdsServer(
+            socket_path=real_socket,
+            service=real_service,
+            socket_mode=0o600,
+        )
+        real_server.start_background()
+        try:
+            # 3a. 受控页面误选 Omni Flash 1.2 Lite -> 真实驱动抛 CAPABILITY_UNAVAILABLE 且零页面原文泄漏
+            page_state["mode"] = "video_lite"
+            st, _, raw = uds_request(
+                real_socket,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "清晨薄雾湖面",
+                    "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st, 422)
+            lite_err = json.loads(raw)
+            self.assertEqual(lite_err["code"], "CAPABILITY_UNAVAILABLE")
+            self.assertIs(lite_err["notSubmitted"], True)
+            self.assertNotIn(b"SECRET_PAGE_MARKER_DO_NOT_LEAK", raw)
+
+            # 3b. 视频通道端到端：POST /quote -> POST /tasks (submitted) -> 重复 POST (不二点) -> GET /tasks -> GET /media
+            page_state["mode"] = "video"
+            st, _, qv_raw = uds_request(
+                real_socket,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "清晨薄雾湖面",
+                    "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st, 200, msg=qv_raw.decode("utf-8", errors="replace"))
+            qv = json.loads(qv_raw)
+            self.assertEqual(qv["credits"], 15)
+            self.assertEqual(qv["outputCount"], 1)
+            self.assertEqual(qv["unit"], api.VIDEO_CREDIT_UNIT)
+
+            video_submit_payload = {
+                "attemptId": "att-real-video-1",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "清晨薄雾湖面",
+                "parameters": qv["parameters"],
+                "outputCount": 1,
+                "quoteId": qv["quoteId"],
+                "maxCredits": 15,
+                "unit": api.VIDEO_CREDIT_UNIT,
+            }
+            st, _, tv_raw = uds_request(real_socket, "POST", "/tasks", video_submit_payload)
+            self.assertEqual(st, 202, msg=tv_raw.decode("utf-8", errors="replace"))
+            tv = json.loads(tv_raw)
+            self.assertEqual(tv["state"], "submitted")
+            self.assertEqual(tv["taskId"], "card:omni-001")
+            self.assertEqual(page_state["generate_clicks"]["video"], 1)
+
+            # 重复 POST 同一 attemptId：必须转只读 query，绝不再点 Generate！
+            st, _, replay_raw = uds_request(real_socket, "POST", "/tasks", video_submit_payload)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(replay_raw)["state"], "submitted")
+            self.assertEqual(page_state["generate_clicks"]["video"], 1)
+
+            # 受控页面完成后，GET /tasks/{attemptId} 触发绑定卡片下载并全量校验落库
+            page_state["video_card_status"] = "ready"
+            st, _, done_raw = uds_request(real_socket, "GET", "/tasks/att-real-video-1")
+            self.assertEqual(st, 200, msg=done_raw.decode("utf-8", errors="replace"))
+            done = json.loads(done_raw)
+            self.assertEqual(done["state"], "succeeded")
+            self.assertEqual(done["taskId"], "card:omni-001")
+            self.assertEqual(done["creditsQuoted"], 15)
+            self.assertNotIn("creditsSpent", done)
+            self.assertEqual(done["observedBalanceDelta"], -15)
+            self.assertEqual(done["mediaSha256"], sha256_file(self.video_file))
+
+            m_st, m_hdrs, m_bytes = uds_request(real_socket, "GET", "/tasks/att-real-video-1/media")
+            self.assertEqual(m_st, 200)
+            self.assertEqual(m_hdrs["content-type"], "video/mp4")
+            self.assertEqual(m_hdrs["x-media-sha256"], sha256_file(self.video_file))
+            self.assertEqual(sha256_bytes(m_bytes), sha256_file(self.video_file))
+
+            # 3c. 音乐通道端到端：POST /quote -> POST /tasks -> GET /media (独立 flow_music_credits)
+            page_state["mode"] = "music"
+            st, _, qm_raw = uds_request(
+                real_socket,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_music",
+                    "modelId": "flow-lyria",
+                    "prompt": "宁静木吉他纯音乐",
+                    "parameters": {"format": "wav", "instrumental": True, "durationSeconds": 30},
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st, 200, msg=qm_raw.decode("utf-8", errors="replace"))
+            qm = json.loads(qm_raw)
+            self.assertEqual(qm["credits"], 10)
+            self.assertEqual(qm["unit"], api.MUSIC_CREDIT_UNIT)
+
+            st, _, tm_raw = uds_request(
+                real_socket,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": "att-real-music-1",
+                    "channel": "flow_music",
+                    "modelId": "flow-lyria",
+                    "prompt": "宁静木吉他纯音乐",
+                    "parameters": qm["parameters"],
+                    "outputCount": 1,
+                    "quoteId": qm["quoteId"],
+                    "maxCredits": 10,
+                    "unit": api.MUSIC_CREDIT_UNIT,
+                },
+            )
+            self.assertEqual(st, 200, msg=tm_raw.decode("utf-8", errors="replace"))
+            tm = json.loads(tm_raw)
+            self.assertEqual(tm["state"], "succeeded")
+            self.assertEqual(tm["taskId"], "card:lyria-001")
+            self.assertEqual(tm["unit"], api.MUSIC_CREDIT_UNIT)
+            self.assertEqual(tm["creditsQuoted"], 10)
+            self.assertNotIn("creditsSpent", tm)
+            self.assertEqual(tm["observedBalanceDelta"], -10)
+            self.assertEqual(tm["mediaSha256"], sha256_file(self.wav_file))
+
+            mm_st, mm_hdrs, mm_bytes = uds_request(real_socket, "GET", "/tasks/att-real-music-1/media")
+            self.assertEqual(mm_st, 200)
+            self.assertEqual(mm_hdrs["content-type"], "audio/wav")
+            self.assertEqual(mm_hdrs["x-media-sha256"], sha256_file(self.wav_file))
+            self.assertEqual(sha256_bytes(mm_bytes), sha256_file(self.wav_file))
+            self.assertEqual(page_state["generate_clicks"], {"video": 1, "music": 1})
+        finally:
+            real_server.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

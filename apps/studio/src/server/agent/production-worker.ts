@@ -386,7 +386,7 @@ export class ProductionWorker {
           // code_project 的期望输出类型按冻结参数核对；其余 render 仍以视频为准。
           const expected = op.kind === "render" && op.parameters.assembly === "code_project"
             ? op.parameters.expectedMediaKind === "image" ? "image/" : op.parameters.expectedMediaKind === "audio" ? "audio/" : "video/"
-            : op.kind === "render" || op.kind === "video" ? "video/" : op.kind === "speech" ? "audio/" : "image/";
+            : op.kind === "render" || op.kind === "video" ? "video/" : op.kind === "speech" || op.kind === "music" ? "audio/" : "image/";
           if (!blob.mime_type.startsWith(expected)) throw new AgentError("INVALID_INPUT", "输出类型不匹配。");
           this.blobs.verify(blob);
           // 业务错误会在外层转成 unknown，发布写入须先由保存点整体撤回。
@@ -431,12 +431,12 @@ export class ProductionWorker {
     // 不把整条 run 的 inputSources 复制到每个产物；工程链去重后随 projectRevisions 留存。
     const sources = operationSources(this.db, run, op);
     const final = snapshot.spec.finalOutput.operationId === op.operationId;
-    const kindLabel = op.kind === "speech" ? "配音" : op.kind === "image" ? "图片" : op.kind === "video" ? "视频片段"
+    const kindLabel = op.kind === "speech" ? "配音" : op.kind === "music" ? "音乐" : op.kind === "image" ? "图片" : op.kind === "video" ? "视频片段"
       : op.kind === "render" && op.parameters.assembly === "code_project"
         ? { image: "图片", audio: "音频", video: "合成视频" }[op.parameters.expectedMediaKind]
       : "合成视频";
     const title = final ? run.title : `${run.title} · ${kindLabel} ${snapshot.spec.operations.filter(item => item.kind === op.kind).findIndex(item => item.operationId === op.operationId) + 1}`;
-    const artifactKind = op.kind === "speech" ? "audio" : op.kind === "image" ? "image" : op.kind === "video" ? "video"
+    const artifactKind = op.kind === "speech" || op.kind === "music" ? "audio" : op.kind === "image" ? "image" : op.kind === "video" ? "video"
       : op.kind === "render" && op.parameters.assembly === "code_project" ? op.parameters.expectedMediaKind
       : "video";
     const content: MediaContent = { format: "media", blobId: blob.id, mimeType: blob.mime_type as MediaContent["mimeType"], durationMs: blob.duration_ms };

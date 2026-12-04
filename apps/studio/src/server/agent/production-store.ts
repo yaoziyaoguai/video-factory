@@ -177,13 +177,18 @@ function runOperations(db: AgentDatabase, run: RunRow, finalOperationId: string)
     const spec = JSON.parse(operation.spec_json) as OperationSpec;
     const blob = operation.output_blob_id ? blobs.get(operation.output_blob_id) : undefined;
     let usage: ProviderUsage | undefined;
-    if (spec.kind === "video" && spec.model.providerId === "colab") {
-      colabIds.push(operation.id);
+    if ((spec.kind === "video" && (spec.model.providerId === "colab" || spec.model.providerId === "flow-browser"))
+      || (spec.kind === "music" && spec.model.providerId === "flow-browser")) {
+      if (spec.kind === "video" && spec.model.providerId === "colab") colabIds.push(operation.id);
       const json = stmt(db, "SELECT usage_json FROM production_attempts WHERE run_id=? AND operation_id=? ORDER BY ordinal DESC LIMIT 1")
         .pluck().get(run.id, operation.id) as string | null | undefined;
       if (json) {
         const { providerReceiptId: _internal, ...publicUsage } = JSON.parse(json) as ProviderUsage;
-        if (publicUsage.externalUnit === "colab_cu") usage = publicUsage;
+        if (publicUsage.externalUnit === "colab_cu"
+          || publicUsage.externalUnit === "flow_video_credits"
+          || publicUsage.externalUnit === "flow_music_credits") {
+          usage = publicUsage;
+        }
       }
     }
     return {

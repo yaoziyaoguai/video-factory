@@ -1,0 +1,1360 @@
+#!/usr/bin/env python3
+"""Local Unix-domain-socket HTTP/JSON API server for the isolated Beijing Google Flow browser sidecar.
+
+Strict security & anti-double-spend invariants:
+- Pure Python 3.12 stdlib + reuses `scripts/ultra_media_common.py` (`TaskLedger`, `verify_media_file`).
+- Binds ONLY to a local Unix Domain Socket (ZERO TCP ports, ZERO public listeners, ZERO arbitrary
+  URL/script/browser-control endpoints).
+- Serializes `flow_video` and `flow_music` single-account actions via an in-process lock + cross-process
+  `fcntl.flock` on `<state_dir>/flow-account.lock`.
+- Persists live webpage quotes (`flow_quotes`) bound to input digest and real `outputCount` (`1..8`).
+- Persists `status="submitting"` in `TaskLedger` BEFORE invoking `driver.submit()`, preventing duplicate
+  credit spend across retries, disconnects, restarts, or cancellations.
+- NEVER forwards arbitrary upstream exception messages, webpage text, signed URLs, or credentials over
+  UDS; maps strictly to the fixed shared error code enum and opaque identifiers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import contextlib
+import datetime as dt
+import fcntl
+import http.server
+import importlib
+import json
+import math
+import os
+import pathlib
+import re
+import shutil
+import signal
+import socketserver
+import sqlite3
+import stat
+import sys
+import threading
+import urllib.parse
+from typing import Any, Iterator
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.flow_browser_contract import (  # noqa: E402
+    CHANNEL_TO_MEDIA_KIND,
+    CHANNEL_TO_UNIT,
+    FLOW_MODEL_DISPLAY_NAMES,
+    FLOW_MUSIC_MODEL_IDS,
+    FLOW_VIDEO_MODEL_IDS,
+    MUSIC_CREDIT_UNIT,
+    OPAQUE_ID_RE,
+    TERMINAL_TASK_STATES,
+    VALID_ERROR_CODES,
+    VALID_TASK_STATES,
+    VIDEO_CREDIT_UNIT,
+    FlowUiDriver,
+    UiCancelRequest,
+    UiDriverError,
+    UiQueryRequest,
+    UiQuoteRequest,
+    UiQuoteResult,
+    UiSubmitRequest,
+    UiTaskResult,
+)
+from scripts.ultra_media_common import (  # noqa: E402
+    DEFAULT_STATE_DIR,
+    MediaValidationError,
+    TaskLedger,
+    canonical_json,
+    sha256_bytes,
+    sha256_file,
+    utc_now_iso,
+    verify_media_file,
+)
+
+# 提前注册模块别名，确保以 `python3 scripts/flow_browser_api.py serve` 启动时在 `main()` 前生效。
+sys.modules.setdefault("scripts.flow_browser_api", sys.modules[__name__])
+sys.modules.setdefault("flow_browser_api", sys.modules[__name__])
+
+ALLOWED_MEDIA_CONTENT_TYPES: dict[str, set[str]] = {
+    "flow_video": {"video/mp4", "video/webm"},
+    "flow_music": {"audio/wav", "audio/mpeg"},
+}
+CONTENT_TYPE_TO_EXT: dict[str, str] = {
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "audio/wav": ".wav",
+    "audio/mpeg": ".mp3",
+}
+ALLOWED_IMAGE_ROLES = frozenset({"first_frame", "last_frame", "reference"})
+ALLOWED_IMAGE_MIMES: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+}
+
+PRE_SUBMIT_ERROR_STATUS: dict[str, int] = {
+    "AUTH_REQUIRED": 401,
+    "REGION_UNSUPPORTED": 403,
+    "QUOTE_UNAVAILABLE": 422,
+    "PRICE_UNAVAILABLE": 422,
+    "PRICE_EXCEEDED": 422,
+    "QUOTE_MISMATCH": 422,
+    "QUOTE_EXPIRED": 422,
+    "CAPABILITY_UNAVAILABLE": 422,
+    "INSUFFICIENT_CREDITS": 422,
+    "INVALID_INPUT": 400,
+    "POLICY_BLOCKED": 422,
+    "CONFLICT": 409,
+    "RATE_LIMITED": 429,
+    "BROWSER_UNAVAILABLE": 503,
+    "TASK_NOT_FOUND": 404,
+    "MEDIA_UNAVAILABLE": 404,
+}
+
+MAX_QUOTE_BODY_BYTES = 256 * 1024
+MAX_TASK_BODY_BYTES = 64 * 1024 * 1024
+# 未知路由仅为保持连接干净而排空请求体，不需要容纳大体积上传。
+MAX_UNKNOWN_ROUTE_BODY_BYTES = 64 * 1024
+MAX_IMAGES_PER_TASK = 5
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+DEFAULT_QUOTE_TTL_SECONDS = 900
+FLOW_VIDEO_DURATION_SECONDS = 8
+
+QUOTES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS flow_quotes (
+    quote_id TEXT PRIMARY KEY,
+    channel TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    parameters_json TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    output_count INTEGER NOT NULL,
+    credits REAL NOT NULL,
+    observed_balance REAL,
+    quoted_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_by_attempt_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_flow_quotes_channel_quoted
+    ON flow_quotes(channel, quoted_at DESC);
+"""
+
+
+# --- Validation & Helper Utilities ----------------------------------------------------------
+
+
+class ApiHttpError(Exception):
+    """Structured UDS HTTP error carrying ONLY fixed codes and safe states (zero raw text)."""
+
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        *,
+        state: str | None = None,
+        not_submitted: bool | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        self.status = status
+        self.code = code if code in VALID_ERROR_CODES else "INTERNAL_ERROR"
+        self.state = state
+        self.not_submitted = not_submitted
+        self.extra = extra or {}
+        super().__init__(self.code)
+
+    def to_body(self) -> dict[str, Any]:
+        body: dict[str, Any] = {"code": self.code, **self.extra}
+        if self.state is not None:
+            body["state"] = self.state
+        if self.not_submitted is not None:
+            body["notSubmitted"] = self.not_submitted
+        return body
+
+
+def _parse_opaque_id(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    return trimmed if OPAQUE_ID_RE.match(trimmed) else None
+
+
+def _parse_finite_non_neg(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _parse_finite_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    return value
+
+
+def _parse_output_count(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1 <= value <= 8 else None
+
+
+def _parse_iso_utc(value: Any) -> dt.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _normalize_code(code: Any) -> str | None:
+    if not isinstance(code, str):
+        return None
+    normalized = code.strip().upper()
+    return normalized if normalized in VALID_ERROR_CODES else None
+
+
+def compute_input_digest(
+    *,
+    channel: str,
+    model_id: str,
+    prompt: str,
+    parameters: dict[str, Any],
+) -> str:
+    """Stable digest binding quote & submission inputs (excluding official fixed `outputCount`)."""
+    core_params = {k: v for k, v in parameters.items() if k != "outputCount"}
+    payload = {
+        "channel": channel,
+        "modelId": model_id,
+        "prompt": prompt,
+        "parameters": core_params,
+    }
+    return sha256_bytes(canonical_json(payload).encode("utf-8"))
+
+
+def _ensure_dir(path: pathlib.Path, mode: int = 0o700) -> pathlib.Path:
+    path.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path, mode)
+    return path
+
+
+def _path_within(root: pathlib.Path, candidate: pathlib.Path) -> bool:
+    try:
+        candidate.resolve(strict=False).relative_to(root.resolve(strict=False))
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_channel_model(channel: str, model_id: Any) -> str:
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+    cleaned = model_id.strip()
+    allowed = FLOW_VIDEO_MODEL_IDS if channel == "flow_video" else FLOW_MUSIC_MODEL_IDS
+    if cleaned not in allowed:
+        raise ApiHttpError(422, "CAPABILITY_UNAVAILABLE", not_submitted=True)
+    return cleaned
+
+
+def _validate_channel_parameters(channel: str, parameters: Any) -> dict[str, Any]:
+    if not isinstance(parameters, dict):
+        raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+    if channel == "flow_video":
+        duration = parameters.get("durationSeconds")
+        aspect = parameters.get("aspectRatio")
+        resolution = parameters.get("resolution")
+        audio_mode = parameters.get("audioMode")
+        if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        # 真实页面 Omni 1.2 Flash 时长固定 8 秒：合法但不支持的时长（如 5 秒）属能力不可用，而非输入非法。
+        if duration != FLOW_VIDEO_DURATION_SECONDS:
+            raise ApiHttpError(422, "CAPABILITY_UNAVAILABLE", not_submitted=True)
+        # 仅放行已核实单步能力：Omni 1.2 Flash 原生 720p（1080p 另需放大步骤，不混作一步）。
+        if (
+            aspect not in ("16:9", "9:16")
+            or not isinstance(resolution, str)
+            or resolution.lower() != "720p"
+            or audio_mode not in ("none", "native")
+        ):
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        normalized = dict(parameters)
+        normalized["resolution"] = "720p"
+        return normalized
+    if channel == "flow_music":
+        fmt = parameters.get("format")
+        if fmt not in ("wav", "mp3"):
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        duration = parameters.get("durationSeconds")
+        if duration is not None and (
+            isinstance(duration, bool) or not isinstance(duration, int) or not (5 <= duration <= 300)
+        ):
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        instrumental = parameters.get("instrumental")
+        if instrumental is not None and not isinstance(instrumental, bool):
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        return dict(parameters)
+    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+
+
+# --- Core Stateful Service (Reuses TaskLedger + Single-Account Lock) ------------------------
+
+
+class FlowBrowserApiService:
+    """Transactional coordinator bridging local UDS HTTP endpoints to `FlowUiDriver`."""
+
+    def __init__(
+        self,
+        *,
+        ledger: TaskLedger,
+        driver: FlowUiDriver,
+        media_root: pathlib.Path,
+        lock_path: pathlib.Path | None = None,
+        clock: Any = utc_now_iso,
+        quote_ttl_seconds: int = DEFAULT_QUOTE_TTL_SECONDS,
+    ) -> None:
+        self.ledger = ledger
+        self.driver = driver
+        self.media_root = _ensure_dir(media_root.resolve(), 0o700)
+        self.lock_path = lock_path or (ledger.db_path.parent / "flow-account.lock")
+        self.clock = clock
+        self.quote_ttl_seconds = quote_ttl_seconds
+        self._thread_lock = threading.Lock()
+        self._init_quotes_table()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.ledger.db_path), timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_quotes_table(self) -> None:
+        conn = self._connect()
+        try:
+            conn.executescript(QUOTES_SCHEMA)
+        finally:
+            conn.close()
+
+    @contextlib.contextmanager
+    def _account_lock(self) -> Iterator[None]:
+        """Serialize both Flow video and Flow music on the single Chromium Google account."""
+        _ensure_dir(self.lock_path.parent, 0o700)
+        with self._thread_lock:
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    # -- POST /quote --
+
+    def handle_quote(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        channel = body.get("channel")
+        if channel not in CHANNEL_TO_UNIT:
+            raise ApiHttpError(400, "INVALID_INPUT")
+        expected_unit = CHANNEL_TO_UNIT[channel]
+        model_id = _validate_channel_model(channel, body.get("modelId"))
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20_000:
+            raise ApiHttpError(400, "INVALID_INPUT")
+        prompt = prompt.strip()
+        parameters = _validate_channel_parameters(channel, body.get("parameters"))
+        parameters["modelId"] = model_id
+        raw_count = body.get("outputCount", parameters.get("outputCount", 1))
+        output_count = _parse_output_count(raw_count)
+        if output_count is None:
+            raise ApiHttpError(400, "INVALID_INPUT")
+        parameters["outputCount"] = output_count
+
+        req = UiQuoteRequest(
+            channel=channel,
+            model_id=model_id,
+            prompt=prompt,
+            parameters=dict(parameters),
+            output_count=output_count,
+        )
+        with self._account_lock():
+            try:
+                result = self.driver.quote(req)
+            except UiDriverError as err:
+                status = PRE_SUBMIT_ERROR_STATUS.get(err.code, 503)
+                state = (
+                    "auth_required"
+                    if err.code == "AUTH_REQUIRED"
+                    else "quote_unavailable"
+                    if err.code in ("QUOTE_UNAVAILABLE", "PRICE_UNAVAILABLE")
+                    else None
+                )
+                raise ApiHttpError(status, err.code, state=state, not_submitted=True) from err
+            except Exception as err:
+                raise ApiHttpError(503, "BROWSER_UNAVAILABLE", not_submitted=True) from err
+
+        credits = _parse_finite_non_neg(result.credits)
+        real_count = _parse_output_count(result.output_count)
+        if result.channel != channel or result.unit != expected_unit or credits is None or real_count is None:
+            raise ApiHttpError(422, "QUOTE_UNAVAILABLE", state="quote_unavailable", not_submitted=True)
+
+        now_iso = str(self.clock())
+        now_dt = _parse_iso_utc(now_iso) or dt.datetime.now(dt.timezone.utc)
+        expires_dt = _parse_iso_utc(result.expires_at) if result.expires_at is not None else None
+        if expires_dt is None:
+            expires_dt = now_dt + dt.timedelta(seconds=self.quote_ttl_seconds)
+        expires_iso = expires_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+        observed_balance = _parse_finite_non_neg(result.observed_balance)
+        final_params = dict(parameters)
+        if isinstance(result.parameters, dict):
+            final_params.update(result.parameters)
+        final_params["outputCount"] = real_count
+        input_digest = compute_input_digest(
+            channel=channel, model_id=model_id, prompt=prompt, parameters=final_params
+        )
+
+        quote_id = _parse_opaque_id(result.quote_id)
+        if quote_id is None:
+            nonce = sha256_bytes(f"{channel}:{input_digest}:{now_iso}:{os.urandom(8).hex()}".encode("utf-8"))[:16]
+            quote_id = f"qt-{nonce}"
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO flow_quotes(
+                    quote_id, channel, unit, model_id, prompt, parameters_json,
+                    input_digest, output_count, credits, observed_balance,
+                    quoted_at, expires_at, used_by_attempt_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    quote_id,
+                    channel,
+                    expected_unit,
+                    model_id,
+                    prompt,
+                    canonical_json(final_params),
+                    input_digest,
+                    real_count,
+                    float(credits),
+                    float(observed_balance) if observed_balance is not None else None,
+                    now_iso,
+                    expires_iso,
+                ),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        payload: dict[str, Any] = {
+            "channel": channel,
+            "quoteId": quote_id,
+            "credits": credits,
+            "unit": expected_unit,
+            "outputCount": real_count,
+            "parameters": final_params,
+            "expiresAt": expires_iso,
+        }
+        if observed_balance is not None:
+            payload["observedBalance"] = observed_balance
+        return 200, payload
+
+    # -- POST /tasks --
+
+    def handle_create_task(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        attempt_id = _parse_opaque_id(body.get("attemptId"))
+        channel = body.get("channel")
+        if not attempt_id or channel not in CHANNEL_TO_UNIT:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        expected_unit = CHANNEL_TO_UNIT[channel]
+        if body.get("unit") != expected_unit:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+
+        model_id = _validate_channel_model(channel, body.get("modelId"))
+        prompt = body.get("prompt")
+        quote_id = _parse_opaque_id(body.get("quoteId"))
+        max_credits = _parse_finite_non_neg(body.get("maxCredits"))
+        if (
+            not isinstance(prompt, str)
+            or not prompt.strip()
+            or len(prompt) > 20_000
+            or not quote_id
+            or max_credits is None
+        ):
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        prompt = prompt.strip()
+        parameters = _validate_channel_parameters(channel, body.get("parameters"))
+        parameters["modelId"] = model_id
+        output_count = _parse_output_count(body.get("outputCount", parameters.get("outputCount", 1)))
+        if output_count is None:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        parameters["outputCount"] = output_count
+        input_digest = compute_input_digest(
+            channel=channel, model_id=model_id, prompt=prompt, parameters=parameters
+        )
+
+        # 1. 先检查账本幂等键（attemptId）：已有记录绝不再触发第二次点击生成！
+        existing = self.ledger.get(attempt_id)
+        if existing is not None:
+            return self._replay_existing_task(
+                existing,
+                channel=channel,
+                unit=expected_unit,
+                quote_id=quote_id,
+                input_digest=input_digest,
+                output_count=output_count,
+            )
+
+        # 2. 解码并校验可选参考图（仅允许 video 渠道的合法 PNG/JPEG/WebP）
+        raw_images = body.get("images")
+        decoded_images: list[tuple[str, str, bytes]] = []
+        if raw_images is not None:
+            if channel != "flow_video" or not isinstance(raw_images, list) or len(raw_images) > MAX_IMAGES_PER_TASK:
+                raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+            for item in raw_images:
+                if not isinstance(item, dict):
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+                role = item.get("role")
+                mime = item.get("mimeType")
+                b64 = item.get("dataBase64")
+                if (
+                    role not in ALLOWED_IMAGE_ROLES
+                    or mime not in ALLOWED_IMAGE_MIMES
+                    or not isinstance(b64, str)
+                    or not b64
+                ):
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+                try:
+                    raw_bytes = base64.b64decode(b64, validate=True)
+                except (binascii.Error, ValueError) as err:
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
+                if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+                decoded_images.append((role, mime, raw_bytes))
+
+        # 3. 串行锁内复核报价归属 + 真实点击前原子落账 `submitting`
+        with self._account_lock():
+            existing = self.ledger.get(attempt_id)
+            if existing is not None:
+                return self._replay_existing_task_locked(
+                    existing,
+                    channel=channel,
+                    unit=expected_unit,
+                    quote_id=quote_id,
+                    input_digest=input_digest,
+                    output_count=output_count,
+                )
+
+            quote_row = self._claim_quote_for_attempt(
+                quote_id=quote_id,
+                attempt_id=attempt_id,
+                channel=channel,
+                unit=expected_unit,
+                model_id=model_id,
+                input_digest=input_digest,
+                output_count=output_count,
+                max_credits=max_credits,
+            )
+
+            attempt_dir = _ensure_dir(self.media_root / attempt_id, 0o700)
+            input_dir = _ensure_dir(attempt_dir / "inputs", 0o700)
+            raw_output_dir = _ensure_dir(attempt_dir / "raw", 0o700)
+            image_paths: list[tuple[str, pathlib.Path]] = []
+            for idx, (role, mime, raw_bytes) in enumerate(decoded_images):
+                img_path = input_dir / f"{idx:02d}_{role}{ALLOWED_IMAGE_MIMES[mime]}"
+                img_path.write_bytes(raw_bytes)
+                try:
+                    verify_media_file(img_path, "image")
+                except MediaValidationError as err:
+                    self._release_unused_quote(quote_id, attempt_id)
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
+                image_paths.append((role, img_path))
+
+            # 实际点击前先原子写入 TaskLedger（status="submitting"），断电/崩溃重启绝不双扣。
+            quoted_credits = quote_row["credits"]
+            task_row, created = self.ledger.create_or_get(
+                task_id=attempt_id,
+                kind=channel,
+                idempotency_key=f"flow-attempt:{attempt_id}",
+                request={
+                    "attemptId": attempt_id,
+                    "channel": channel,
+                    "unit": expected_unit,
+                    "modelId": model_id,
+                    "prompt": prompt,
+                    "parameters": parameters,
+                    "outputCount": output_count,
+                    "quoteId": quote_id,
+                    "maxCredits": max_credits,
+                    "inputDigest": input_digest,
+                },
+                external_meta={
+                    "channel": channel,
+                    "unit": expected_unit,
+                    "quoteId": quote_id,
+                    "outputCount": output_count,
+                    "creditsQuoted": quoted_credits,
+                    "observedBalanceBefore": quote_row["observed_balance"],
+                    "notSubmitted": False,
+                },
+            )
+            if not created:
+                return self._replay_existing_task_locked(
+                    task_row,
+                    channel=channel,
+                    unit=expected_unit,
+                    quote_id=quote_id,
+                    input_digest=input_digest,
+                    output_count=output_count,
+                )
+            task_row = self.ledger.update(attempt_id, status="submitting")
+
+            submit_req = UiSubmitRequest(
+                attempt_id=attempt_id,
+                channel=channel,
+                model_id=model_id,
+                prompt=prompt,
+                parameters=dict(parameters),
+                output_count=output_count,
+                quote_id=quote_id,
+                max_credits=max_credits,
+                unit=expected_unit,
+                image_paths=tuple(image_paths),
+                output_dir=raw_output_dir,
+            )
+            try:
+                result = self.driver.submit(submit_req)
+            except UiDriverError as err:
+                if err.not_submitted:
+                    self.ledger.update(
+                        attempt_id,
+                        status="failed",
+                        meta_patch={"code": err.code, "notSubmitted": True},
+                        error=err.code,
+                    )
+                    http_status = PRE_SUBMIT_ERROR_STATUS.get(err.code, 422)
+                    state = "auth_required" if err.code == "AUTH_REQUIRED" else "failed"
+                    raise ApiHttpError(
+                        http_status,
+                        err.code,
+                        state=state,
+                        not_submitted=True,
+                        extra={"attemptId": attempt_id, "channel": channel, "unit": expected_unit},
+                    ) from err
+                updated = self.ledger.update(
+                    attempt_id,
+                    status="unknown",
+                    meta_patch={"code": err.code, "notSubmitted": False},
+                    error=err.code,
+                )
+                return 202, self._serialize_task(updated)
+            except Exception:
+                # 驱动在点击期间发生未知异常：可能已触发官方生成，必须置 unknown，绝不标记未提交！
+                updated = self.ledger.update(
+                    attempt_id,
+                    status="unknown",
+                    meta_patch={"code": "INTERNAL_ERROR", "notSubmitted": False},
+                    error="INTERNAL_ERROR",
+                )
+                return 202, self._serialize_task(updated)
+
+            updated = self._apply_driver_result(task_row, result, raw_output_dir)
+            http_status = 200 if updated["status"] in TERMINAL_TASK_STATES else 202
+            return http_status, self._serialize_task(updated)
+
+    # -- GET /tasks/{attemptId} --
+
+    def handle_get_task(self, attempt_id: str) -> tuple[int, dict[str, Any]]:
+        valid_id = _parse_opaque_id(attempt_id)
+        if not valid_id:
+            raise ApiHttpError(400, "INVALID_INPUT")
+        row = self.ledger.get(valid_id)
+        if row is None:
+            raise ApiHttpError(404, "TASK_NOT_FOUND")
+        if self._is_settled_terminal(row):
+            return 200, self._serialize_task(row)
+        with self._account_lock():
+            fresh = self.ledger.get(valid_id)
+            if fresh is None:
+                raise ApiHttpError(404, "TASK_NOT_FOUND")
+            if self._is_settled_terminal(fresh):
+                return 200, self._serialize_task(fresh)
+            return 200, self._query_driver_locked(fresh)
+
+    # -- POST /tasks/{attemptId}/cancel --
+
+    def handle_cancel_task(self, attempt_id: str) -> tuple[int, dict[str, Any]]:
+        valid_id = _parse_opaque_id(attempt_id)
+        if not valid_id:
+            raise ApiHttpError(400, "INVALID_INPUT")
+        row = self.ledger.get(valid_id)
+        if row is None:
+            raise ApiHttpError(404, "TASK_NOT_FOUND")
+        if self._is_settled_terminal(row):
+            return 200, self._serialize_task(row)
+        with self._account_lock():
+            fresh = self.ledger.get(valid_id)
+            if fresh is None:
+                raise ApiHttpError(404, "TASK_NOT_FOUND")
+            if self._is_settled_terminal(fresh):
+                return 200, self._serialize_task(fresh)
+            req_data = fresh["request"]
+            meta = dict(fresh["external_meta"])
+            meta["parameters"] = dict(req_data["parameters"])
+            cancel_req = UiCancelRequest(
+                attempt_id=fresh["task_id"],
+                channel=fresh["kind"],
+                unit=meta["unit"],
+                task_id=fresh["external_id"],
+                meta=meta,
+            )
+            raw_output_dir = _ensure_dir(self.media_root / fresh["task_id"] / "raw", 0o700)
+            try:
+                result = self.driver.cancel(cancel_req)
+            except UiDriverError as err:
+                updated = self.ledger.update(
+                    fresh["task_id"],
+                    meta_patch={"code": err.code},
+                    error=err.code,
+                )
+                return 200, self._serialize_task(updated)
+            except Exception:
+                updated = self.ledger.update(
+                    fresh["task_id"],
+                    status="unknown" if fresh["status"] == "submitting" else fresh["status"],
+                    meta_patch={"code": "INTERNAL_ERROR"},
+                    error="INTERNAL_ERROR",
+                )
+                return 200, self._serialize_task(updated)
+
+            # 即使取消期间驱动发现已经生成出成品，也诚实按真实状态入库，绝不丢弃或重发。
+            _ = req_data
+            updated = self._apply_driver_result(fresh, result, raw_output_dir)
+            return 200, self._serialize_task(updated)
+
+    # -- GET /tasks/{attemptId}/media --
+
+    def resolve_verified_media(self, attempt_id: str) -> tuple[pathlib.Path, str, str, int]:
+        valid_id = _parse_opaque_id(attempt_id)
+        if not valid_id:
+            raise ApiHttpError(400, "INVALID_INPUT")
+        row = self.ledger.get(valid_id)
+        if row is None:
+            raise ApiHttpError(404, "TASK_NOT_FOUND")
+        if row["status"] != "succeeded" or not row["local_file"] or not row["file_sha256"]:
+            raise ApiHttpError(404, "MEDIA_UNAVAILABLE")
+        media_path = pathlib.Path(row["local_file"])
+        if not _path_within(self.media_root, media_path) or not media_path.is_file():
+            raise ApiHttpError(404, "MEDIA_UNAVAILABLE")
+        content_type = row["external_meta"].get("contentType")
+        if content_type not in ALLOWED_MEDIA_CONTENT_TYPES.get(row["kind"], set()):
+            raise ApiHttpError(404, "MEDIA_UNAVAILABLE")
+        actual_sha = sha256_file(media_path)
+        if actual_sha != row["file_sha256"]:
+            raise ApiHttpError(500, "MEDIA_UNAVAILABLE")
+        return media_path, content_type, actual_sha, media_path.stat().st_size
+
+    # -- Internal helpers --
+
+    def _claim_quote_for_attempt(
+        self,
+        *,
+        quote_id: str,
+        attempt_id: str,
+        channel: str,
+        unit: str,
+        model_id: str,
+        input_digest: str,
+        output_count: int,
+        max_credits: int | float,
+    ) -> dict[str, Any]:
+        now_dt = _parse_iso_utc(str(self.clock())) or dt.datetime.now(dt.timezone.utc)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM flow_quotes WHERE quote_id = ?", (quote_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                raise ApiHttpError(422, "QUOTE_MISMATCH", not_submitted=True)
+            if (
+                row["channel"] != channel
+                or row["unit"] != unit
+                or row["model_id"] != model_id
+                or row["input_digest"] != input_digest
+                or int(row["output_count"]) != output_count
+            ):
+                conn.execute("ROLLBACK")
+                raise ApiHttpError(422, "QUOTE_MISMATCH", not_submitted=True)
+            expires_dt = _parse_iso_utc(row["expires_at"])
+            if expires_dt is None or expires_dt <= now_dt:
+                conn.execute("ROLLBACK")
+                raise ApiHttpError(422, "QUOTE_EXPIRED", not_submitted=True)
+            if float(row["credits"]) > float(max_credits):
+                conn.execute("ROLLBACK")
+                raise ApiHttpError(422, "PRICE_EXCEEDED", not_submitted=True)
+            used_by = row["used_by_attempt_id"]
+            if used_by is not None and used_by != attempt_id:
+                conn.execute("ROLLBACK")
+                raise ApiHttpError(409, "CONFLICT", not_submitted=True)
+            conn.execute(
+                "UPDATE flow_quotes SET used_by_attempt_id = ? WHERE quote_id = ?",
+                (attempt_id, quote_id),
+            )
+            conn.execute("COMMIT")
+            return dict(row)
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def _release_unused_quote(self, quote_id: str, attempt_id: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE flow_quotes SET used_by_attempt_id = NULL WHERE quote_id = ? AND used_by_attempt_id = ?",
+                (quote_id, attempt_id),
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def _replay_existing_task(
+        self,
+        existing: dict[str, Any],
+        *,
+        channel: str,
+        unit: str,
+        quote_id: str,
+        input_digest: str,
+        output_count: int,
+    ) -> tuple[int, dict[str, Any]]:
+        self._assert_replay_matches(
+            existing,
+            channel=channel,
+            unit=unit,
+            quote_id=quote_id,
+            input_digest=input_digest,
+            output_count=output_count,
+        )
+        if self._is_settled_terminal(existing):
+            return 200, self._serialize_task(existing)
+        with self._account_lock():
+            fresh = self.ledger.get(existing["task_id"])
+            assert fresh is not None
+            return self._replay_existing_task_locked(
+                fresh,
+                channel=channel,
+                unit=unit,
+                quote_id=quote_id,
+                input_digest=input_digest,
+                output_count=output_count,
+            )
+
+    def _replay_existing_task_locked(
+        self,
+        existing: dict[str, Any],
+        *,
+        channel: str,
+        unit: str,
+        quote_id: str,
+        input_digest: str,
+        output_count: int,
+    ) -> tuple[int, dict[str, Any]]:
+        self._assert_replay_matches(
+            existing,
+            channel=channel,
+            unit=unit,
+            quote_id=quote_id,
+            input_digest=input_digest,
+            output_count=output_count,
+        )
+        if self._is_settled_terminal(existing):
+            return 200, self._serialize_task(existing)
+        # 已有 attemptId 正在执行或处于 submitting/unknown：绝不再次调用 driver.submit()，仅只读查询！
+        return 200, self._query_driver_locked(existing)
+
+    @staticmethod
+    def _assert_replay_matches(
+        existing: dict[str, Any],
+        *,
+        channel: str,
+        unit: str,
+        quote_id: str,
+        input_digest: str,
+        output_count: int,
+    ) -> None:
+        req = existing["request"]
+        if (
+            existing["kind"] != channel
+            or req.get("unit") != unit
+            or req.get("quoteId") != quote_id
+            or req.get("inputDigest") != input_digest
+            or req.get("outputCount") != output_count
+        ):
+            raise ApiHttpError(409, "CONFLICT", not_submitted=False)
+
+    def _is_settled_terminal(self, row: dict[str, Any]) -> bool:
+        status = row["status"]
+        if status in ("failed", "cancelled"):
+            return True
+        if status == "succeeded":
+            return bool(row["local_file"] and row["file_sha256"] and pathlib.Path(row["local_file"]).is_file())
+        return False
+
+    def _query_driver_locked(self, row: dict[str, Any]) -> dict[str, Any]:
+        req_data = row["request"]
+        meta = dict(row["external_meta"])
+        raw_output_dir = _ensure_dir(self.media_root / row["task_id"] / "raw", 0o700)
+        query_req = UiQueryRequest(
+            attempt_id=row["task_id"],
+            channel=row["kind"],
+            unit=meta["unit"],
+            model_id=str(req_data["modelId"]),
+            parameters=dict(req_data["parameters"]),
+            task_id=row["external_id"],
+            output_dir=raw_output_dir,
+            meta=meta,
+            prompt=req_data.get("prompt"),
+        )
+        try:
+            result = self.driver.query(query_req)
+        except UiDriverError as err:
+            next_status = "auth_required" if err.code == "AUTH_REQUIRED" else (
+                "unknown" if row["status"] == "submitting" or err.state == "unknown" else row["status"]
+            )
+            updated = self.ledger.update(
+                row["task_id"],
+                status=next_status,
+                meta_patch={"code": err.code},
+                error=err.code,
+            )
+            return self._serialize_task(updated)
+        except Exception:
+            next_status = "unknown" if row["status"] == "submitting" else row["status"]
+            updated = self.ledger.update(
+                row["task_id"],
+                status=next_status,
+                meta_patch={"code": "INTERNAL_ERROR"},
+                error="INTERNAL_ERROR",
+            )
+            return self._serialize_task(updated)
+
+        updated = self._apply_driver_result(row, result, raw_output_dir)
+        return self._serialize_task(updated)
+
+    def _apply_driver_result(
+        self,
+        row: dict[str, Any],
+        result: UiTaskResult,
+        raw_output_dir: pathlib.Path,
+    ) -> dict[str, Any]:
+        attempt_id = row["task_id"]
+        channel = row["kind"]
+        state = result.state if result.state in VALID_TASK_STATES else "unknown"
+        opaque_task_id = _parse_opaque_id(result.task_id)
+        code = _normalize_code(result.code)
+
+        meta_patch: dict[str, Any] = {}
+        if code is not None:
+            meta_patch["code"] = code
+        elif state in ("queued", "submitted", "succeeded"):
+            meta_patch["code"] = None
+        if result.not_submitted is not None:
+            meta_patch["notSubmitted"] = bool(result.not_submitted)
+
+        for field_name, key in (
+            ("credits_quoted", "creditsQuoted"),
+            ("observed_balance_before", "observedBalanceBefore"),
+            ("observed_balance_after", "observedBalanceAfter"),
+        ):
+            val = _parse_finite_non_neg(getattr(result, field_name))
+            if val is not None:
+                meta_patch[key] = val
+
+        delta = _parse_finite_number(result.observed_balance_delta)
+        if delta is not None:
+            meta_patch["observedBalanceDelta"] = delta
+        else:
+            before = meta_patch.get("observedBalanceBefore", row["external_meta"].get("observedBalanceBefore"))
+            after = meta_patch.get("observedBalanceAfter", row["external_meta"].get("observedBalanceAfter"))
+            if isinstance(before, (int, float)) and isinstance(after, (int, float)):
+                meta_patch["observedBalanceDelta"] = round(after - before, 6)
+
+        local_file: pathlib.Path | None = None
+        file_sha256: str | None = None
+        if state == "succeeded":
+            if result.media_path is None:
+                # 驱动宣称 succeeded 但未交付本地文件：降为 unknown，等待后续只读查询取回。
+                state = "unknown"
+                meta_patch["code"] = "MEDIA_UNAVAILABLE"
+            else:
+                try:
+                    local_file, content_type, file_sha256 = self._ingest_verified_media(
+                        attempt_id=attempt_id,
+                        channel=channel,
+                        parameters=row["request"]["parameters"],
+                        source_path=pathlib.Path(result.media_path),
+                        allowed_source_dir=raw_output_dir,
+                    )
+                    meta_patch["contentType"] = content_type
+                except MediaValidationError:
+                    state = "failed"
+                    meta_patch["code"] = "MEDIA_UNAVAILABLE"
+
+        return self.ledger.update(
+            attempt_id,
+            status=state,
+            external_id=opaque_task_id,
+            meta_patch=meta_patch,
+            local_file=local_file,
+            file_sha256=file_sha256,
+            error=meta_patch.get("code") if state in ("failed", "unknown", "auth_required") else None,
+        )
+
+    def _ingest_verified_media(
+        self,
+        *,
+        attempt_id: str,
+        channel: str,
+        parameters: dict[str, Any],
+        source_path: pathlib.Path,
+        allowed_source_dir: pathlib.Path,
+    ) -> tuple[pathlib.Path, str, str]:
+        resolved = source_path.resolve()
+        if not resolved.is_file():
+            raise MediaValidationError("Driver media_path does not exist")
+        # 仅接受驱动落在该任务受控目录或媒体根目录内的文件，防止任意路径穿越读取宿主文件。
+        if not (_path_within(allowed_source_dir, resolved) or _path_within(self.media_root / attempt_id, resolved)):
+            raise MediaValidationError("Driver media_path escapes attempt media root")
+
+        expected_kind = CHANNEL_TO_MEDIA_KIND[channel]
+        facts = verify_media_file(resolved, expected_kind)
+        mime_type = str(facts["mime_type"])
+        if mime_type not in ALLOWED_MEDIA_CONTENT_TYPES[channel]:
+            raise MediaValidationError(f"Unsupported MIME type for {channel}: {mime_type}")
+        if channel == "flow_music":
+            requested_fmt = parameters.get("format")
+            expected_mime = "audio/wav" if requested_fmt == "wav" else "audio/mpeg"
+            if mime_type != expected_mime:
+                raise MediaValidationError(f"Music format mismatch: expected {expected_mime}, got {mime_type}")
+
+        ext = CONTENT_TYPE_TO_EXT[mime_type]
+        dest_dir = _ensure_dir(self.media_root / attempt_id, 0o700)
+        dest_path = dest_dir / f"output{ext}"
+        tmp_path = dest_dir / f"output{ext}.tmp"
+        if resolved != dest_path:
+            shutil.copy2(resolved, tmp_path)
+            os.chmod(tmp_path, 0o600)
+            tmp_path.replace(dest_path)
+        actual_sha = sha256_file(dest_path)
+        if actual_sha != facts["sha256"]:
+            raise MediaValidationError("Post-copy SHA-256 mismatch")
+        return dest_path, mime_type, actual_sha
+
+    @staticmethod
+    def _serialize_task(row: dict[str, Any]) -> dict[str, Any]:
+        meta = row["external_meta"]
+        raw_status = row["status"]
+        # `submitting` / `prepared` 是侧车内部落账态，对外一律映射为 `unknown`（绝不向 Frame 暴露未落定细节）
+        public_state = raw_status if raw_status in VALID_TASK_STATES else "unknown"
+        payload: dict[str, Any] = {
+            "attemptId": row["task_id"],
+            "channel": row["kind"],
+            "state": public_state,
+            "unit": meta["unit"],
+        }
+        opaque_task_id = _parse_opaque_id(row["external_id"])
+        if opaque_task_id is not None:
+            payload["taskId"] = opaque_task_id
+        # 旧驱动会把报价或账户余额差写进 creditsSpent；现有账本没有逐单扣费来源。
+        for key in (
+            "creditsQuoted",
+            "observedBalanceBefore",
+            "observedBalanceAfter",
+            "observedBalanceDelta",
+            "contentType",
+            "notSubmitted",
+        ):
+            val = meta.get(key)
+            if val is not None:
+                payload[key] = val
+        code = _normalize_code(meta.get("code"))
+        if code is not None:
+            payload["code"] = code
+        if row["status"] == "succeeded" and row["file_sha256"]:
+            payload["mediaSha256"] = row["file_sha256"]
+        return payload
+
+
+# --- Local Unix Domain Socket HTTP/1.1 Server -----------------------------------------------
+
+
+class _FlowUdsHttpServer(socketserver.ThreadingUnixStreamServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        socket_path: pathlib.Path,
+        service: FlowBrowserApiService,
+        socket_mode: int = 0o666,
+    ) -> None:
+        self.socket_path = socket_path
+        self.service = service
+        _ensure_dir(socket_path.parent, 0o755)
+        if socket_path.exists():
+            st = socket_path.lstat()
+            if not stat.S_ISSOCK(st.st_mode):
+                raise RuntimeError(f"Refusing to overwrite non-socket path: {socket_path}")
+            socket_path.unlink()
+        super().__init__(str(socket_path), _FlowUdsRequestHandler)
+        os.chmod(socket_path, socket_mode)
+
+    def server_close(self) -> None:
+        super().server_close()
+        with contextlib.suppress(OSError):
+            if self.socket_path.exists() and stat.S_ISSOCK(self.socket_path.lstat().st_mode):
+                self.socket_path.unlink()
+
+
+class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _FlowUdsHttpServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        # 禁止打印可能含业务参数的请求日志，保持静默。
+        return
+
+    def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _content_length(self, max_bytes: int) -> int:
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            return 0
+        try:
+            length = int(length_header)
+        except ValueError as err:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
+        if length < 0 or length > max_bytes:
+            raise ApiHttpError(413, "INVALID_INPUT", not_submitted=True)
+        return length
+
+    def _read_json(self, max_bytes: int) -> dict[str, Any]:
+        length = self._content_length(max_bytes)
+        raw = self.rfile.read(length) if length > 0 else b""
+        if not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
+        if not isinstance(parsed, dict):
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        return parsed
+
+    def _dispatch(self, method: str) -> None:
+        parsed_url = urllib.parse.urlsplit(self.path)
+        route = parsed_url.path
+        try:
+            if method == "GET" and route == "/health":
+                self._send_json(200, {"status": "ok", "transport": "unix"})
+                return
+            if method == "POST" and route == "/quote":
+                body = self._read_json(MAX_QUOTE_BODY_BYTES)
+                status, reply = self.server.service.handle_quote(body)
+                self._send_json(status, reply)
+                return
+            if method == "POST" and route == "/tasks":
+                body = self._read_json(MAX_TASK_BODY_BYTES)
+                status, reply = self.server.service.handle_create_task(body)
+                self._send_json(status, reply)
+                return
+
+            cancel_match = re.fullmatch(r"/tasks/([^/]+)/cancel", route)
+            if method == "POST" and cancel_match:
+                self._read_json(MAX_QUOTE_BODY_BYTES)
+                attempt_id = urllib.parse.unquote(cancel_match.group(1))
+                status, reply = self.server.service.handle_cancel_task(attempt_id)
+                self._send_json(status, reply)
+                return
+
+            media_match = re.fullmatch(r"/tasks/([^/]+)/media", route)
+            if method == "GET" and media_match:
+                attempt_id = urllib.parse.unquote(media_match.group(1))
+                media_path, content_type, sha_hex, size_bytes = self.server.service.resolve_verified_media(attempt_id)
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(size_bytes))
+                self.send_header("X-Media-Sha256", sha_hex)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                with media_path.open("rb") as fh:
+                    while chunk := fh.read(65536):
+                        self.wfile.write(chunk)
+                return
+
+            get_match = re.fullmatch(r"/tasks/([^/]+)", route)
+            if method == "GET" and get_match:
+                attempt_id = urllib.parse.unquote(get_match.group(1))
+                status, reply = self.server.service.handle_get_task(attempt_id)
+                self._send_json(status, reply)
+                return
+
+            # 先按 Content-Length 排空请求体再回 404：带未读数据关闭 UDS 会令客户端写入时 BrokenPipe；
+            # 超限则由 _content_length 抛 413 并直接关闭连接。
+            length = self._content_length(MAX_UNKNOWN_ROUTE_BODY_BYTES)
+            if length > 0:
+                self.rfile.read(length)
+            self._send_json(404, {"code": "INVALID_INPUT"})
+        except ApiHttpError as err:
+            self._send_json(err.status, err.to_body())
+        except Exception:
+            self._send_json(500, {"code": "INTERNAL_ERROR"})
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+
+class FlowBrowserUdsServer:
+    """Lifecycle wrapper for `_FlowUdsHttpServer` (used by CLI & unit tests)."""
+
+    def __init__(
+        self,
+        *,
+        socket_path: pathlib.Path,
+        service: FlowBrowserApiService,
+        socket_mode: int = 0o666,
+    ) -> None:
+        self.socket_path = socket_path
+        self.service = service
+        self._httpd = _FlowUdsHttpServer(socket_path, service, socket_mode=socket_mode)
+        self._thread: threading.Thread | None = None
+
+    def start_background(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        self._thread.start()
+
+    def serve_forever(self) -> None:
+        self._httpd.serve_forever(poll_interval=0.2)
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+
+# --- Production CLI Entrypoint (Fail-Fast Named Import of `flow_browser_ui`) ----------------
+
+
+def load_real_ui_driver(*, state_dir: pathlib.Path, media_root: pathlib.Path, profile: str = "cloud-1") -> FlowUiDriver:
+    """Import exec-2's real visible-webpage driver (`scripts/flow_browser_ui.py`) fail-fast."""
+    mod = importlib.import_module("scripts.flow_browser_ui")
+    factory = getattr(mod, "create_driver", None)
+    if not callable(factory):
+        raise RuntimeError("scripts.flow_browser_ui.create_driver(state_dir=..., media_root=..., profile=...) is required")
+    return factory(state_dir=state_dir, media_root=media_root, profile=profile)
+
+
+def _parse_octal_mode(raw: str) -> int:
+    value = int(raw, 8)
+    if value <= 0 or value > 0o777:
+        raise argparse.ArgumentTypeError(f"Invalid octal file mode: {raw!r}")
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Local UDS HTTP/JSON API for isolated Google Flow browser sidecar")
+    sub = parser.add_subparsers(dest="command", required=True)
+    serve = sub.add_parser("serve", help="Run the local Unix-domain-socket API server (zero TCP ports)")
+    serve.add_argument(
+        "--socket",
+        default=os.environ.get("FLOW_BROWSER_API_SOCKET", "/run/frame-flow-api/flow.sock"),
+        help="Unix domain socket path to bind",
+    )
+    serve.add_argument(
+        "--socket-mode",
+        type=_parse_octal_mode,
+        default=_parse_octal_mode(os.environ.get("FLOW_BROWSER_API_SOCKET_MODE", "0666")),
+        help="Octal permissions for the Unix domain socket (default 0666 inside isolated volume)",
+    )
+    serve.add_argument(
+        "--state-dir",
+        default=str(DEFAULT_STATE_DIR),
+        help="Directory holding tasks.db and flow-account.lock",
+    )
+    serve.add_argument(
+        "--media-dir",
+        default=os.environ.get("FLOW_BROWSER_MEDIA_DIR", ""),
+        help="Directory holding verified input/output media (default: <state-dir>/media)",
+    )
+    serve.add_argument(
+        "--profile",
+        default=os.environ.get("FLOW_PROFILE", "cloud-1"),
+        help="Flow browser profile name",
+    )
+    args = parser.parse_args(argv)
+
+    if args.command == "serve":
+        state_dir = pathlib.Path(args.state_dir).expanduser().resolve()
+        media_root = pathlib.Path(args.media_dir).expanduser().resolve() if args.media_dir else (state_dir / "media")
+        socket_path = pathlib.Path(args.socket).expanduser().resolve()
+        ledger = TaskLedger(state_dir / "tasks.db")
+        driver = load_real_ui_driver(state_dir=state_dir, media_root=media_root, profile=args.profile)
+        service = FlowBrowserApiService(ledger=ledger, driver=driver, media_root=media_root)
+        server = FlowBrowserUdsServer(socket_path=socket_path, service=service, socket_mode=args.socket_mode)
+
+        def _stop(_signum: int, _frame: Any) -> None:
+            threading.Thread(target=server.close, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+        print(
+            f"[flow-browser-api] listening on unix://{socket_path} state={state_dir} media={media_root} (0 TCP ports)",
+            flush=True,
+        )
+        try:
+            server.serve_forever()
+        finally:
+            server.close()
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

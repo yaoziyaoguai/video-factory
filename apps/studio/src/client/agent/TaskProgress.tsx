@@ -87,7 +87,7 @@ export function TaskProgress({ submission, activeRequestId, messages, progress, 
       const completed = run.operations.filter(operation => operation.state === "succeeded").length;
       const operation = run.operations.find(item => item.state === "running");
       const phase = run.state === "unknown" ? "执行结果待核实" : run.state === "cancel_requested" ? "正在确认停止结果"
-        : run.state === "queued" ? "等待制作" : operation ? { video: "正在生成视频", image: "正在生成图片", speech: "正在生成配音", render: "正在渲染成片" }[operation.kind] : "制作中";
+        : run.state === "queued" ? "等待制作" : operation ? { video: "正在生成视频", music: "正在生成音乐", image: "正在生成图片", speech: "正在生成配音", render: "正在渲染成片" }[operation.kind] : "制作中";
       return <div className="agent-task-run" key={run.id}>
         <button type="button" onClick={() => onOpenRun(run.id)}>{run.title}<ChevronRight /></button><span>{phase}</span>
         {run.operations.length ? <><progress value={completed} max={run.operations.length} aria-label={`${run.title}已完成步骤`} /><small>{completed}/{run.operations.length} 步骤</small></> : null}

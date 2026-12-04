@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.61",
+  "title": "Frame contract payloads 0.1.62",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -2269,7 +2269,8 @@
             "text",
             "image",
             "video",
-            "speech"
+            "speech",
+            "music"
           ]
         },
         "features": {
@@ -2399,6 +2400,18 @@
                 "enum": [
                   "none",
                   "native"
+                ]
+              }
+            },
+            "formats": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "wav",
+                  "mp3"
                 ]
               }
             }
@@ -3120,6 +3133,12 @@
           "minItems": 1,
           "maxItems": 30,
           "uniqueItems": true
+        },
+        "outputCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "单次操作官方页面产出数量（优先 1；官方页固定一次返回多份时记录真实数量，单次提交并选取其中一份成品）。"
         }
       },
       "required": [
@@ -3457,6 +3476,9 @@
             },
             "parameters": {
               "$ref": "#/$defs/VideoParameters"
+            },
+            "externalQuote": {
+              "$ref": "#/$defs/ExternalMembershipQuote"
             }
           },
           "required": [
@@ -3640,6 +3662,65 @@
             "musicSource": {
               "$ref": "#/$defs/MediaProvenance",
               "description": "只读：prepare按music.candidateId与音频blob准确绑定首次采用事实，在digest前冻结；工具及OperationRequest不接受提交。"
+            }
+          },
+          "required": [
+            "operationId",
+            "outputSlot",
+            "inputs",
+            "maxCreateAttempts",
+            "quotePerAttempt",
+            "priceKind",
+            "kind",
+            "model",
+            "parameters"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "outputSlot": {
+              "$ref": "#/$defs/Id"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/InputRef"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "maxCreateAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "quotePerAttempt": {
+              "$ref": "#/$defs/Money"
+            },
+            "priceKind": {
+              "type": "string",
+              "enum": [
+                "bounded",
+                "estimate"
+              ]
+            },
+            "kind": {
+              "const": "music",
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            "parameters": {
+              "$ref": "#/$defs/MusicParameters"
+            },
+            "externalQuote": {
+              "$ref": "#/$defs/ExternalMembershipQuote"
             }
           },
           "required": [
@@ -3947,6 +4028,16 @@
               "type": "null"
             }
           ]
+        },
+        "music": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -4088,7 +4179,8 @@
             "video",
             "image",
             "speech",
-            "render"
+            "render",
+            "music"
           ]
         },
         "state": {
@@ -4368,11 +4460,25 @@
           "type": "object",
           "description": "从受理到 Frame 可播放（媒体校验并发布）；不包含客户端网络和解码等待。无发布证据的阶段省略。",
           "properties": {
-            "firstPlayableMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
-            "allShotsPlayableMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
-            "finalOutputPlayableMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+            "firstPlayableMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "allShotsPlayableMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "finalOutputPlayableMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
           },
-          "required": ["firstPlayableMs"],
+          "required": [
+            "firstPlayableMs"
+          ],
           "additionalProperties": false
         },
         "segments": {
@@ -5723,7 +5829,11 @@
         "usage": {
           "$ref": "#/$defs/ProviderUsage"
         },
-        "recoveryExhausted": { "type": "boolean", "const": true, "description": "在缺少远端身份时，取消端口已经核对持久归属且暂时无可操作证据。缺省不等于已核对。" }
+        "recoveryExhausted": {
+          "type": "boolean",
+          "const": true,
+          "description": "在缺少远端身份时，取消端口已经核对持久归属且暂时无可操作证据。缺省不等于已核对。"
+        }
       },
       "required": [
         "observationId",
@@ -5927,6 +6037,57 @@
             },
             "parameters": {
               "$ref": "#/$defs/RenderInputParameters"
+            }
+          },
+          "required": [
+            "operationId",
+            "outputSlot",
+            "inputs",
+            "maxCreateAttempts",
+            "kind",
+            "model",
+            "parameters"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "outputSlot": {
+              "$ref": "#/$defs/Id"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/InputRef"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "maxCreateAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "kind": {
+              "const": "music",
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            "modelSource": {
+              "type": "string",
+              "enum": [
+                "default",
+                "user_named"
+              ]
+            },
+            "parameters": {
+              "$ref": "#/$defs/MusicParameters"
             }
           },
           "required": [
@@ -6557,7 +6718,8 @@
             "text",
             "image",
             "video",
-            "speech"
+            "speech",
+            "music"
           ]
         },
         "name": {
@@ -6642,7 +6804,7 @@
           "maxLength": 100
         },
         "protocol": {
-          "description": "OpenAI Responses、OpenAI 兼容 Chat Completions 和 Anthropic Messages 可承载文本。方舟支持文本、图片、视频，MiniMax 支持文本、配音、视频，万相和 Google Colab（LTX-2.5）沿媒体执行端口承载视频。具体用途以已实现的协议适配器为准。",
+          "description": "OpenAI Responses、OpenAI 兼容 Chat Completions 和 Anthropic Messages 可承载文本。方舟支持文本、图片、视频，MiniMax 支持文本、配音、视频，万相和 Google Colab（LTX-2.5）沿媒体执行端口承载视频，Google Flow 云端浏览器（flow-browser）经本机受限 Unix Socket 承载视频与音乐。具体用途以已实现的协议适配器为准。",
           "enum": [
             "openai",
             "openai-chat-completions",
@@ -6650,7 +6812,8 @@
             "ark",
             "minimax",
             "wan",
-            "colab"
+            "colab",
+            "flow-browser"
           ]
         },
         "baseUrl": {
@@ -6666,7 +6829,7 @@
         },
         "credentialConfigured": {
           "type": "boolean",
-          "description": "读取时表示是否已保存凭据；保存时由服务端按生效 Key 重算，客户端传值被忽略。"
+          "description": "读取时表示凭据或托管连接是否就绪（普通连接为是否已保存 API Key，flow-browser 为服务端已绑定本机 UDS 云端浏览器侧车）；保存时由服务端重算，客户端传值被忽略。"
         },
         "enabled": {
           "type": "boolean"
@@ -6842,7 +7005,8 @@
               "text",
               "image",
               "video",
-              "speech"
+              "speech",
+              "music"
             ]
           },
           "uniqueItems": true
@@ -7775,6 +7939,51 @@
             },
             "parameters": {
               "$ref": "#/$defs/RenderInputParameters"
+            }
+          },
+          "required": [
+            "operationId",
+            "outputSlot",
+            "inputs",
+            "kind",
+            "model",
+            "parameters"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "outputSlot": {
+              "$ref": "#/$defs/Id"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/InputRef"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "kind": {
+              "const": "music",
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            "modelSource": {
+              "type": "string",
+              "enum": [
+                "default",
+                "user_named"
+              ]
+            },
+            "parameters": {
+              "$ref": "#/$defs/MusicParameters"
             }
           },
           "required": [
@@ -12655,10 +12864,28 @@
           "minimum": 0,
           "maximum": 9007199254740991
         },
-        "runtimeSetupMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "挂载（若启用）、上传与远端启动/入队。" },
-        "driveMountMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "runtimeSetupMs 中已确认的 Drive 挂载时间，不可相加。" },
-        "encodeMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
-        "downloadMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+        "runtimeSetupMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "挂载（若启用）、上传与远端启动/入队。"
+        },
+        "driveMountMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "runtimeSetupMs 中已确认的 Drive 挂载时间，不可相加。"
+        },
+        "encodeMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "downloadMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
       },
       "required": [],
       "additionalProperties": false
@@ -12666,8 +12893,12 @@
     "ColabExecutionEvidence": {
       "type": "object",
       "properties": {
-        "requestedGpu": { "$ref": "#/$defs/ColabGpuTier" },
-        "assignedGpu": { "$ref": "#/$defs/ColabGpuTier" },
+        "requestedGpu": {
+          "$ref": "#/$defs/ColabGpuTier"
+        },
+        "assignedGpu": {
+          "$ref": "#/$defs/ColabGpuTier"
+        },
         "refusals": {
           "type": "array",
           "minItems": 1,
@@ -12675,38 +12906,109 @@
           "items": {
             "type": "object",
             "properties": {
-              "gpu": { "$ref": "#/$defs/ColabGpuTier" },
-              "reason": { "enum": ["accelerator_rejected", "allocation_precondition_failed"] }
+              "gpu": {
+                "$ref": "#/$defs/ColabGpuTier"
+              },
+              "reason": {
+                "enum": [
+                  "accelerator_rejected",
+                  "allocation_precondition_failed"
+                ]
+              }
             },
-            "required": ["gpu", "reason"],
+            "required": [
+              "gpu",
+              "reason"
+            ],
             "additionalProperties": false
           }
         },
-        "measurementSource": { "enum": ["remote_worker", "offline_fixture"], "description": "来源未知的老任务省略；只有识别为非模拟的固定版本远端 worker 输出才用于网页实测验收。" },
-        "driveMounted": { "const": true, "type": "boolean" },
+        "measurementSource": {
+          "enum": [
+            "remote_worker",
+            "offline_fixture"
+          ],
+          "description": "来源未知的老任务省略；只有识别为非模拟的固定版本远端 worker 输出才用于网页实测验收。"
+        },
+        "driveMounted": {
+          "const": true,
+          "type": "boolean"
+        },
         "driveWeightCache": {
           "type": "object",
           "description": "从成功挂载的 Drive 版本目录取得的完整权重校验回执，只报告版本和本次初始化计数。老任务未取得回执时省略。",
           "properties": {
-            "resolvedRevision": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
-            "reusedFiles": { "type": "integer", "minimum": 0, "maximum": 5 },
-            "downloadedFiles": { "type": "integer", "minimum": 0, "maximum": 5 }
+            "resolvedRevision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "reusedFiles": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5
+            },
+            "downloadedFiles": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5
+            }
           },
-          "required": ["resolvedRevision", "reusedFiles", "downloadedFiles"],
+          "required": [
+            "resolvedRevision",
+            "reusedFiles",
+            "downloadedFiles"
+          ],
           "additionalProperties": false
         },
-        "warmReuse": { "type": "boolean" },
-        "batchSize": { "type": "integer", "minimum": 2, "maximum": 9007199254740991 },
-        "runtimeReleased": { "type": "boolean" },
-        "vaeVariant": { "enum": ["conv", "diff"], "description": "远端 worker 实际加载的 VAE；未观测时省略。" },
-        "quantization": { "enum": ["fp8-cast", "fp8-scaled-mm", "none"], "description": "远端 worker 实际使用的权重量化；none 即 BF16。未观测时省略。" },
-        "vramGiB": { "type": "number", "exclusiveMinimum": 0, "description": "远端实测单卡显存总量（GiB）；未观测时省略，不按卡档推断。" },
-        "hostRamTotalGiB": { "type": "number", "exclusiveMinimum": 0, "description": "远端实测主机内存总量（GiB），与显存无关；未观测时省略。" }
+        "warmReuse": {
+          "type": "boolean"
+        },
+        "batchSize": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        },
+        "runtimeReleased": {
+          "type": "boolean"
+        },
+        "vaeVariant": {
+          "enum": [
+            "conv",
+            "diff"
+          ],
+          "description": "远端 worker 实际加载的 VAE；未观测时省略。"
+        },
+        "quantization": {
+          "enum": [
+            "fp8-cast",
+            "fp8-scaled-mm",
+            "none"
+          ],
+          "description": "远端 worker 实际使用的权重量化；none 即 BF16。未观测时省略。"
+        },
+        "vramGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "远端实测单卡显存总量（GiB）；未观测时省略，不按卡档推断。"
+        },
+        "hostRamTotalGiB": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "远端实测主机内存总量（GiB），与显存无关；未观测时省略。"
+        }
       },
       "required": [],
       "additionalProperties": false
     },
-    "ColabGpuTier": { "enum": ["A100", "H100", "G4", "L4", "T4"] },
+    "ColabGpuTier": {
+      "enum": [
+        "A100",
+        "H100",
+        "G4",
+        "L4",
+        "T4"
+      ]
+    },
     "ProviderUsage": {
       "type": "object",
       "properties": {
@@ -12790,6 +13092,10 @@
         "colab": {
           "$ref": "#/$defs/ColabExecutionEvidence",
           "description": "Colab 实例证据。estimatedExternalAmount 是按已测阶段计算的估算，不是账单；observedBalanceDelta 是非归因的账户余额前后差，批次仅在结束时记录。accelerator 是远端实际型号，assignedGpu 仅是 CLI 回执的卡档。"
+        },
+        "flow": {
+          "$ref": "#/$defs/FlowExecutionEvidence",
+          "description": "Flow 会员执行证据；视频（flow_video_credits）与音乐（flow_music_credits）严格分开核算。"
         }
       },
       "required": [],
@@ -13069,6 +13375,176 @@
         "personal",
         "workspace",
         "effectiveRemainingMinor"
+      ],
+      "additionalProperties": false
+    },
+    "MusicParameters": {
+      "type": "object",
+      "description": "独立音乐生成参数；与配音（speech）严格分开，不进入旁白字幕管线。",
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": [
+            "wav",
+            "mp3"
+          ]
+        },
+        "instrumental": {
+          "type": "boolean"
+        },
+        "durationSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "outputCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "单次操作官方页面产出数量（优先 1；官方页固定一次返回多份时记录真实数量）。"
+        }
+      },
+      "required": [
+        "format"
+      ],
+      "additionalProperties": false
+    },
+    "ExternalMembershipQuote": {
+      "type": "object",
+      "description": "由真实云端浏览器公开网页实时核得的会员积分报价（冻结在提案快照内并随摘要绑定，不含临时网页令牌）。",
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": [
+            "flow_video",
+            "flow_music"
+          ]
+        },
+        "quoteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "credits": {
+          "type": "number",
+          "minimum": 0
+        },
+        "maxCredits": {
+          "type": "number",
+          "minimum": 0
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "flow_video_credits",
+            "flow_music_credits"
+          ]
+        },
+        "outputCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "observedBalance": {
+          "type": "number",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "quotedAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "inputDigest": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "channel",
+        "quoteId",
+        "credits",
+        "maxCredits",
+        "unit",
+        "outputCount",
+        "inputDigest"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "channel": {
+                "const": "flow_video"
+              }
+            },
+            "required": [
+              "channel"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "flow_video_credits"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "channel": {
+                "const": "flow_music"
+              }
+            },
+            "required": [
+              "channel"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "flow_music_credits"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "FlowExecutionEvidence": {
+      "type": "object",
+      "description": "Google Flow 云端浏览器执行证据：记录真实网页实时报价、扣费与产出数，不含临时网页令牌。",
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": [
+            "flow_video",
+            "flow_music"
+          ]
+        },
+        "quoteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "creditsQuoted": {
+          "type": "number",
+          "minimum": 0
+        },
+        "creditsSpent": {
+          "type": "number",
+          "minimum": 0
+        },
+        "outputCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        }
+      },
+      "required": [
+        "channel",
+        "quoteId",
+        "creditsQuoted",
+        "outputCount"
       ],
       "additionalProperties": false
     }

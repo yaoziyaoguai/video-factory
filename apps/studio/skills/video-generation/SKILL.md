@@ -1,6 +1,6 @@
 ---
 name: video-generation
-description: 通用视频镜头生成与提案准备技能：基于当前模型池（火山方舟 Seedance、MiniMax H3、阿里万相 3.0 与 Google Colab LTX-2.5 等已启用渠道）规划分镜提示词、核对参数边界与费用口径，并经提案卡片交由用户确认。
+description: 通用视频镜头生成与提案准备技能：基于当前模型池（火山方舟 Seedance、MiniMax H3、阿里万相 3.0、Google Colab LTX-2.5 与 Google Flow 等已启用渠道）规划分镜提示词、核对参数边界与费用口径，并经提案卡片交由用户确认。
 ---
 
 # 通用视频生成技能
@@ -21,6 +21,7 @@ description: 通用视频镜头生成与提案准备技能：基于当前模型�
 - **阿里万相 3.0**：`2–30` 整数秒、`720P`、`16:9`（支持最多 10 张参考图），支持 `none` / `native` 音频，按秒估算人民币费用。
 - **MiniMax H3 / H3-Max**：`4–15` 秒（H3-Max 为 `5–15` 秒）、`768P`、原生音画（`audioMode: "native"`），最多 9 张参考图，按秒估算人民币费用。
 - **Google Colab（Lightricks/LTX-2.5-distilled）**：固定 `5` 秒、`720p`、`16:9` 或 `9:16`，**必须提供单张冻结首帧图（`firstFrameSlot`）+ 连续动作提示词**，支持 `none` / `native` 音频；消耗 Google Colab 计算单元（`CU`），人民币 API 扣费为 `¥0.00`（同批多镜自动热复用 GPU 实例）。
+- **Google Flow（`Omni Flash 1.2` / `omni-flash-1.2`，云端浏览器 UDS 通道）**：固定 `8` 秒、原生 **`720p`**（`1080p` 另需放大步骤，不混作一步）、`16:9` 或 `9:16`，支持 `none` / `native` 音频。纯文本可用。当前无法核实网页槽位是否收到指定图片，含首帧、尾帧或参考图的请求会在提交前被拦截。准备提案时向北京隔离云端浏览器获取官方网页实时总报价（`flow_video_credits`，报价与确认卡绑定具体型号，与 `flow_music_credits` 独立核算，人民币 API 扣费为 `¥0.00`），无明确报价或需核查登录时拒绝生成且绝不回退其他厂商。若需独立生成背景音乐，请选用 `flow-music` 技能（`kind: "music"`，绝不走 `speech` 配音）。
 
 ## 镜头提示词与确认门
 

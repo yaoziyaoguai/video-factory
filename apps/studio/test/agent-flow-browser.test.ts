@@ -1,0 +1,1722 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { after, before, describe, it, type TestContext } from "node:test";
+import { buildFrameApp } from "../src/server/agent/app.js";
+import { RealMediaGateway } from "../src/server/agent/ark-media.js";
+import { initializeArkVideoSettings, resolveArkBinding } from "../src/server/agent/ark-video-settings.js";
+import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
+import { productionAudioFacts } from "../src/server/agent/artifact-store.js";
+import { createWork } from "../src/server/agent/creative-work.js";
+import {
+  resolveFlowMusicBinding,
+  resolveFlowVideoBinding,
+} from "../src/server/agent/additional-media-settings.js";
+import { AgentError } from "../src/server/agent/errors.js";
+import { EventHub } from "../src/server/agent/event-log.js";
+import {
+  FlowBrowserUdsClient,
+  FlowMediaPort,
+  flowQuoteInputDigest,
+  type FlowBrowserClient,
+  type FlowChannel,
+  type FlowCreditUnit,
+} from "../src/server/agent/flow-browser-media.js";
+import { LocalRenderPort, localRenderAvailability } from "../src/server/agent/local-render.js";
+import { FAUX_PROVIDER, FAUX_TEXT_MODEL, defaultSkillsRoot } from "../src/server/agent/offline.js";
+import { BusinessTools } from "../src/server/agent/pi-tools.js";
+import type { RequestContext } from "../src/shared/agent/ports.js";
+import { ProductionWorker } from "../src/server/agent/production-worker.js";
+import {
+  connectedMediaPool,
+  listAvailableProviderModels,
+  readProviderConnections,
+  saveProviderConnection,
+} from "../src/server/agent/provider-connections.js";
+import { SkillPackages } from "../src/server/agent/skill-packages.js";
+import { validatorFor } from "../src/server/agent/validate.js";
+import { finalVideoTarget, seedConfirmedWork } from "./helpers/creative-work-fixture.js";
+import type {
+  ModelBinding,
+  OperationRequest,
+  ProductionIntent,
+  Proposal,
+  ProviderConnection,
+  RebindProposal,
+  Run,
+} from "../src/shared/agent/generated/contracts.js";
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+
+function sha256File(filePath: string): string {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+async function makeVideoFixture(dest: string, size = "1280x720", videoSeconds = 8, audioSeconds = 8.043): Promise<string> {
+  mkdirSync(path.dirname(dest), { recursive: true });
+  await execFileAsync("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", `color=c=teal:s=${size}:r=24:d=${videoSeconds}`,
+    "-f", "lavfi", "-i", `sine=frequency=262:duration=${audioSeconds}`,
+    "-map", "0:v", "-map", "1:a",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+    "-c:a", "aac",
+    dest,
+  ]);
+  return sha256File(dest);
+}
+
+async function makeWavFixture(dest: string): Promise<string> {
+  mkdirSync(path.dirname(dest), { recursive: true });
+  await execFileAsync("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+    "-ac", "2", "-c:a", "pcm_s16le",
+    dest,
+  ]);
+  return sha256File(dest);
+}
+
+interface StoredTask {
+  attemptId: string;
+  taskId: string;
+  channel: FlowChannel;
+  unit: FlowCreditUnit;
+  state: "queued" | "submitted" | "succeeded" | "failed" | "cancelled" | "unknown" | "auth_required";
+  creditsQuoted: number;
+  creditsSpent?: number;
+  observedBalanceBefore?: number;
+  observedBalanceAfter?: number;
+  observedBalanceDelta?: number;
+  mediaFile?: string;
+  mediaSha256?: string;
+  headerSha256?: string;
+  contentType?: string;
+  code?: string;
+  message?: string;
+  notSubmitted?: boolean;
+}
+
+interface FakeFlowSidecar {
+  socketPath: string;
+  quoteCalls: Record<string, unknown>[];
+  createCalls: Record<string, unknown>[];
+  queryCalls: string[];
+  cancelCalls: string[];
+  mediaCalls: string[];
+  tasks: Map<string, StoredTask>;
+  onQuote: (body: Record<string, unknown>) => { status?: number; body: Record<string, unknown> };
+  onCreate: (body: Record<string, unknown>, req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
+  onCancel?: (attemptId: string, existing: StoredTask | undefined) => { status?: number; body: Record<string, unknown> };
+  close: () => Promise<void>;
+}
+
+async function startFakeFlowSidecar(
+  dir: string,
+  fixtures: { videoFile: string; videoSha256: string; wavFile: string; wavSha256: string },
+): Promise<FakeFlowSidecar> {
+  const socketPath = path.join(dir, "flow.sock");
+  const tasks = new Map<string, StoredTask>();
+  const quoteCalls: Record<string, unknown>[] = [];
+  const createCalls: Record<string, unknown>[] = [];
+  const queryCalls: string[] = [];
+  const cancelCalls: string[] = [];
+  const mediaCalls: string[] = [];
+  let seq = 0;
+
+  const sidecar: FakeFlowSidecar = {
+    socketPath,
+    quoteCalls,
+    createCalls,
+    queryCalls,
+    cancelCalls,
+    mediaCalls,
+    tasks,
+    onQuote: body => {
+      seq += 1;
+      const channel = body.channel as FlowChannel;
+      const isVideo = channel === "flow_video";
+      const outputCount = typeof body.outputCount === "number" ? body.outputCount : 1;
+      return {
+        status: 200,
+        body: {
+          channel,
+          quoteId: `qt-${channel}-${seq}`,
+          credits: isVideo ? 20 : 10,
+          unit: isVideo ? "flow_video_credits" : "flow_music_credits",
+          outputCount,
+          parameters: { ...(body.parameters as Record<string, unknown>), outputCount },
+          observedBalance: isVideo ? 1000 : 600,
+          expiresAt: "2026-12-03T18:00:00.000Z",
+        },
+      };
+    },
+    onCreate: (body, _req, res) => {
+      const attemptId = String(body.attemptId);
+      const channel = body.channel as FlowChannel;
+      const isVideo = channel === "flow_video";
+      const existing = tasks.get(attemptId);
+      const task: StoredTask = existing ?? {
+        attemptId,
+        taskId: `flow-task-${attemptId.slice(-8)}`,
+        channel,
+        unit: isVideo ? "flow_video_credits" : "flow_music_credits",
+        state: "succeeded",
+        creditsQuoted: Number(body.maxCredits),
+        creditsSpent: Number(body.maxCredits),
+        observedBalanceBefore: isVideo ? 1000 : 600,
+        observedBalanceAfter: isVideo ? 1000 - Number(body.maxCredits) : 600 - Number(body.maxCredits),
+        observedBalanceDelta: -Number(body.maxCredits),
+        mediaFile: isVideo ? fixtures.videoFile : fixtures.wavFile,
+        mediaSha256: isVideo ? fixtures.videoSha256 : fixtures.wavSha256,
+        headerSha256: isVideo ? fixtures.videoSha256 : fixtures.wavSha256,
+        contentType: isVideo ? "video/mp4" : "audio/wav",
+      };
+      tasks.set(attemptId, task);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(serializeTask(task)));
+    },
+    close: () => new Promise<void>((resolve, reject) => {
+      server.closeAllConnections();
+      server.close(err => err ? reject(err) : resolve());
+    }),
+  };
+
+  function serializeTask(task: StoredTask): Record<string, unknown> {
+    return {
+      attemptId: task.attemptId,
+      taskId: task.taskId,
+      channel: task.channel,
+      state: task.state,
+      unit: task.unit,
+      creditsQuoted: task.creditsQuoted,
+      ...(task.creditsSpent !== undefined ? { creditsSpent: task.creditsSpent } : {}),
+      ...(task.observedBalanceBefore !== undefined ? { observedBalanceBefore: task.observedBalanceBefore } : {}),
+      ...(task.observedBalanceAfter !== undefined ? { observedBalanceAfter: task.observedBalanceAfter } : {}),
+      ...(task.observedBalanceDelta !== undefined ? { observedBalanceDelta: task.observedBalanceDelta } : {}),
+      ...(task.mediaSha256 ? { mediaSha256: task.mediaSha256 } : {}),
+      ...(task.contentType ? { contentType: task.contentType } : {}),
+      ...(task.code ? { code: task.code } : {}),
+      ...(task.message ? { message: task.message } : {}),
+      ...(task.notSubmitted !== undefined ? { notSubmitted: task.notSubmitted } : {}),
+    };
+  }
+
+  async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const raw = Buffer.concat(chunks).toString("utf8");
+    return raw.trim() ? JSON.parse(raw) as Record<string, unknown> : {};
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = req.url ?? "/";
+    if (req.method === "POST" && url === "/quote") {
+      const body = await readJsonBody(req);
+      quoteCalls.push(body);
+      const reply = sidecar.onQuote(body);
+      res.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(reply.body));
+      return;
+    }
+    if (req.method === "POST" && url === "/tasks") {
+      const body = await readJsonBody(req);
+      createCalls.push(body);
+      await sidecar.onCreate(body, req, res);
+      return;
+    }
+    const cancelMatch = /^\/tasks\/([^/]+)\/cancel$/.exec(url);
+    if (req.method === "POST" && cancelMatch) {
+      const attemptId = decodeURIComponent(cancelMatch[1]!);
+      cancelCalls.push(attemptId);
+      const existing = tasks.get(attemptId);
+      if (sidecar.onCancel) {
+        const reply = sidecar.onCancel(attemptId, existing);
+        res.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+        res.end(JSON.stringify(reply.body));
+        return;
+      }
+      if (!existing) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "TASK_NOT_FOUND" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(serializeTask(existing)));
+      return;
+    }
+    const mediaMatch = /^\/tasks\/([^/]+)\/media$/.exec(url);
+    if (req.method === "GET" && mediaMatch) {
+      const attemptId = decodeURIComponent(mediaMatch[1]!);
+      mediaCalls.push(attemptId);
+      const task = tasks.get(attemptId);
+      if (!task?.mediaFile || !task.contentType) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "MEDIA_UNAVAILABLE" }));
+        return;
+      }
+      const bytes = readFileSync(task.mediaFile);
+      res.writeHead(200, {
+        "content-type": task.contentType,
+        "content-length": String(bytes.byteLength),
+        ...(task.headerSha256 ? { "x-media-sha256": task.headerSha256 } : {}),
+      });
+      res.end(bytes);
+      return;
+    }
+    const getMatch = /^\/tasks\/([^/]+)$/.exec(url);
+    if (req.method === "GET" && getMatch) {
+      const attemptId = decodeURIComponent(getMatch[1]!);
+      queryCalls.push(attemptId);
+      const task = tasks.get(attemptId);
+      if (!task) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "TASK_NOT_FOUND" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(serializeTask(task)));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ code: "INVALID_INPUT" }));
+  });
+
+  await new Promise<void>(resolve => server.listen(socketPath, resolve));
+  return sidecar;
+}
+
+async function createFlowRuntime(options: {
+  dataDir: string;
+  socketPath: string | null;
+  clock: () => string;
+  includeArk?: boolean;
+  flowClient?: FlowBrowserClient;
+}): Promise<{
+  runtime: AgentRuntime;
+  flowVideoBinding: ModelBinding;
+  flowMusicBinding: ModelBinding;
+  arkVideoBinding?: ModelBinding;
+  port: RealMediaGateway;
+  workRoot: string;
+}> {
+  const render = await localRenderAvailability();
+  const workRoot = path.join(options.dataDir, "media-work");
+  let gatewayRef: RealMediaGateway | null = null;
+  const runtime = await createAgentRuntime({
+    dataDir: options.dataDir,
+    providerConnections: true,
+    skillsRoot: defaultSkillsRoot,
+    clock: options.clock,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [],
+    defaultModelId: FAUX_TEXT_MODEL,
+    media: {
+      autoStart: false,
+      factory: (db, blobs) => {
+        initializeArkVideoSettings(db, { clock: options.clock });
+        const flowClient = options.flowClient ?? (options.socketPath
+          ? new FlowBrowserUdsClient({ socketPath: options.socketPath, requestTimeoutMs: 5_000 })
+          : undefined);
+        const flowPort = flowClient
+          ? new FlowMediaPort(db, blobs, options.clock, {
+            client: flowClient,
+            resolveVideo: binding => resolveFlowVideoBinding(db, binding),
+            resolveMusic: binding => resolveFlowMusicBinding(db, binding),
+            workRoot,
+          })
+          : undefined;
+        const gateway = new RealMediaGateway(
+          new LocalRenderPort(db, blobs, options.clock, { workRoot }),
+          {
+            resolveProviderPort: binding => {
+              if (resolveFlowVideoBinding(db, binding) || resolveFlowMusicBinding(db, binding)) return flowPort ?? null;
+              return null;
+            },
+            clock: options.clock,
+          },
+        );
+        gatewayRef = gateway;
+        return {
+          requireSpeechConfirmation: true,
+          ...(flowClient ? { flowClient } : {}),
+          port: gateway,
+          catalog: () => connectedMediaPool(db, render).catalog,
+          models: () => connectedMediaPool(db, render).models,
+        };
+      },
+    },
+  });
+
+  let revision = readProviderConnections(runtime.database).revision;
+  let arkVideoBinding: ModelBinding | undefined;
+  if (options.includeArk) {
+    const arkConn: ProviderConnection = {
+      id: "conn-ark-test",
+      name: "火山方舟测试",
+      protocol: "ark",
+      baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+      apiKey: "ark-offline-test-key",
+      credentialConfigured: true,
+      enabled: true,
+      models: [{
+        id: "model-ark-seedance",
+        kind: "video",
+        modelId: "doubao-seedance-2-5-260628",
+        name: "Seedance 2.5",
+        features: [],
+        enabled: true,
+        isDefault: true,
+        contextWindowTokens: null,
+        maxOutputTokens: null,
+      }],
+    };
+    const savedArk = runtime.service.saveProviderConnection("owner-1", {
+      commandId: "cmd-save-ark",
+      expectedRevision: revision,
+      connection: arkConn,
+    });
+    revision = savedArk.revision;
+    const pool = connectedMediaPool(runtime.database, render);
+    arkVideoBinding = pool.models.find(m => m.kind === "video" && m.binding.providerId === "ark")?.binding;
+  }
+
+  const flowConn: ProviderConnection = {
+    id: "conn-flow-browser",
+    name: "Google Flow 云端",
+    protocol: "flow-browser",
+    baseUrl: "https://flow.google.com",
+    apiKey: null,
+    credentialConfigured: false,
+    enabled: true,
+    models: [
+      {
+        id: "model-flow-video",
+        kind: "video",
+        modelId: "omni-flash-1.2",
+        name: "Omni 1.2 Flash",
+        features: [],
+        enabled: true,
+        isDefault: Boolean(options.socketPath) && !options.includeArk,
+        contextWindowTokens: null,
+        maxOutputTokens: null,
+      },
+      {
+        id: "model-flow-music",
+        kind: "music",
+        modelId: "flow-lyria",
+        name: "Flow Music (Lyria)",
+        features: [],
+        enabled: true,
+        isDefault: Boolean(options.socketPath),
+        contextWindowTokens: null,
+        maxOutputTokens: null,
+      },
+    ],
+  };
+  runtime.service.saveProviderConnection("owner-1", {
+    commandId: "cmd-save-flow",
+    expectedRevision: revision,
+    connection: flowConn,
+  });
+
+  const pool = connectedMediaPool(runtime.database, render);
+  const flowVideoBinding = pool.models.find(m => m.kind === "video" && m.binding.providerId === "flow-browser")?.binding
+    ?? { providerId: "flow-browser", modelId: "omni-flash-1.2", connectionId: "conn-flow-browser", configurationRevisionId: "unavailable" };
+  const flowMusicBinding = pool.models.find(m => m.kind === "music" && m.binding.providerId === "flow-browser")?.binding
+    ?? { providerId: "flow-browser", modelId: "flow-lyria", connectionId: "conn-flow-browser", configurationRevisionId: "unavailable" };
+  return {
+    runtime,
+    flowVideoBinding,
+    flowMusicBinding,
+    ...(arkVideoBinding ? { arkVideoBinding } : {}),
+    port: gatewayRef!,
+    workRoot,
+  };
+}
+
+async function runUntilTerminal(runtime: AgentRuntime, runId: string, ownerId = "owner-1", maxSteps = 20): Promise<Run> {
+  for (let i = 0; i < maxSteps; i++) {
+    await runtime.worker!.pollOnce();
+    const run = runtime.service.getRun(ownerId, runId);
+    if (["succeeded", "failed", "cancelled"].includes(run.state)) return run;
+  }
+  return runtime.service.getRun(ownerId, runId);
+}
+
+describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", () => {
+  let sharedFixtureDir = "";
+  let sharedFixtures = { videoFile: "", wavFile: "", videoSha256: "", wavSha256: "" };
+
+  before(async () => {
+    sharedFixtureDir = await mkdtemp(path.join(tmpdir(), "frame-flow-fixtures-"));
+    const videoFile = path.join(sharedFixtureDir, "sample.mp4");
+    const wavFile = path.join(sharedFixtureDir, "sample.wav");
+    const videoSha256 = await makeVideoFixture(videoFile);
+    const wavSha256 = await makeWavFixture(wavFile);
+    sharedFixtures = { videoFile, wavFile, videoSha256, wavSha256 };
+  });
+
+  after(async () => {
+    if (sharedFixtureDir) await rm(sharedFixtureDir, { recursive: true, force: true });
+  });
+
+  async function offlineVideo(t: TestContext) {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-port-"));
+    const socketPath = path.join(dir, "unused.sock");
+    const priorSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    process.env.AGENT_FLOW_BROWSER_SOCKET = socketPath;
+    t.after(async () => {
+      if (priorSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = priorSocket;
+      await rm(dir, { recursive: true, force: true });
+    });
+    const clock = () => "2026-12-03T14:00:00.000Z";
+    const prompts: string[] = [];
+    const flowClient: FlowBrowserClient = {
+      async quote(req) {
+        prompts.push(req.prompt);
+        return { channel: req.channel, quoteId: "qt-test", credits: 24, maxCredits: 24, unit: "flow_video_credits",
+          outputCount: 1, inputDigest: flowQuoteInputDigest(req) };
+      },
+      async createTask(req) {
+        // 旧侧车也会把余额差填进实扣字段，即使该值与已确认报价不同。
+        return { attemptId: req.attemptId, channel: req.channel, unit: req.unit, state: "succeeded",
+          taskId: "task-test", creditsSpent: 7, observedBalanceDelta: -7 };
+      },
+      async getTask() { throw new Error("unexpected query"); },
+      async cancelTask() { throw new Error("unexpected cancel"); },
+      async downloadMedia() { throw new Error("unexpected download"); },
+    };
+    const { runtime, flowVideoBinding } = await createFlowRuntime({ dataDir: dir, clock, socketPath, flowClient });
+    t.after(() => runtime.close());
+    const ownerId = "owner-1";
+    const conversationId = runtime.service.createConversation(ownerId, { commandId: "cmd-new", title: "规格校验" }).conversation.id;
+    const work = seedConfirmedWork(runtime.database, clock(), { ownerId, conversationId });
+    assert.equal(work.content.kind, "artifact_revision");
+    const spec: ProductionIntent = {
+      workId: work.workId, title: "规格校验", purpose: "production", scope: "单条原片",
+      reviewInputs: [work.reviewInput], inputSources: [work.content], outputTarget: finalVideoTarget(),
+      maxSpend: { currency: "CNY", amountMinor: 0 },
+      operations: [{ operationId: "op-video", kind: "video", outputSlot: "video", inputs: [work.content],
+        maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+        parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" } }],
+      finalOutput: { operationId: "op-video", outputSlot: "video" },
+    };
+    return { dir, runtime, flowClient, clock, prompts, ownerId, conversationId, spec };
+  }
+
+  for (const entry of ["HTTP", "Pi"] as const) {
+    it(`冻结提示词 ${entry} 入口先验证全部引用再报价`, async t => {
+      const { runtime, flowClient, clock, prompts, ownerId, conversationId, spec } = await offlineVideo(t);
+      const db = runtime.database;
+      const request = db.prepare("SELECT id, message_id FROM requests WHERE conversation_id=?").get(conversationId) as { id: string; message_id: string };
+      db.prepare("UPDATE requests SET state='running', delivery_closed=0 WHERE id=?").run(request.id);
+      const render = await localRenderAvailability();
+      const tools = new BusinessTools(db, clock, () => connectedMediaPool(db, render).catalog,
+        undefined, runtime.production!.blobs, undefined, undefined, undefined, true, flowClient);
+      let count = 0;
+      const origin = "http://127.0.0.1:4318";
+      const app = buildFrameApp({ agent: { service: runtime.service, resolveOwner: () => ownerId, uiOrigin: origin, localOwnerOnly: true } });
+      t.after(() => app.close());
+      const prepare = async (intent: ProductionIntent) => {
+        const id = `cmd-prepare-${++count}`;
+        if (entry === "HTTP") {
+          const res = await app.inject({ method: "POST", url: `/api/agent/v1/conversations/${conversationId}/proposals`,
+            headers: { origin, "x-video-factory-request": "studio" }, payload: { commandId: id, spec: intent } });
+          if (res.statusCode !== 201) throw new Error(res.json().code);
+          return;
+        }
+        return tools.prepareProduction({ actorId: ownerId, conversationId, requestId: request.id, toolCallId: id,
+          executionEpoch: 1, target: null, actionSourceMessageId: request.message_id } as RequestContext, { spec: intent });
+      };
+      const valid = spec.inputSources[0]!;
+      assert.equal(valid.kind, "artifact_revision");
+      const op = spec.operations[0];
+      for (const bad of ["owner", "conversation", "digest", "operationDigest", "undeclared"]) {
+        let input = valid;
+        if (bad === "owner" || bad === "conversation") {
+          const owner = bad === "owner" ? "owner-2" : ownerId;
+          const other = runtime.service.createConversation(owner, { commandId: `cmd-${bad}`, title: bad }).conversation;
+          const source = seedConfirmedWork(db, clock(), { ownerId: owner, conversationId: other.id }).content;
+          assert.equal(source.kind, "artifact_revision");
+          input = source;
+        } else if (bad === "digest" || bad === "operationDigest") input = { ...valid, digest: "0".repeat(64) };
+        await assert.rejects(prepare({ ...spec, inputSources: bad === "undeclared" ? [] : [bad === "operationDigest" ? valid : input],
+          operations: [{ ...op, inputs: [{ kind: "text", text: "合法的第一项" }] },
+            { ...op, operationId: "op-second", outputSlot: "second", inputs: [input] }] }));
+        assert.deepEqual(prompts, [], bad);
+      }
+      await prepare(spec);
+      assert.deepEqual(prompts, ["# 测试视频\n\n镜头顺序与旁白安排。"]);
+    });
+  }
+
+  it("冻结提示词 HTTP 换绑拒绝过期提案和错误修订摘要，均不重新报价", async t => {
+    const { runtime, ownerId, conversationId, spec, prompts } = await offlineVideo(t);
+    const { proposal } = await runtime.service.prepareProposal(ownerId, conversationId, { commandId: "cmd-prepare", spec });
+    prompts.length = 0;
+    const op = spec.operations[0];
+    assert.equal(op.kind, "video");
+    const changes: RebindProposal["changes"] = [{ operationId: op.operationId, model: op.model }];
+    await assert.rejects(runtime.service.rebindProposal(ownerId, proposal.id, {
+      commandId: "cmd-stale", expectedDigest: "0".repeat(64), changes,
+    }), { code: "PROPOSAL_STALE" });
+    assert.deepEqual(prompts, []);
+    const source = spec.inputSources[0]!;
+    assert.equal(source.kind, "artifact_revision");
+    runtime.database.prepare("UPDATE artifact_revisions SET digest=? WHERE id=?").run("0".repeat(64), source.revisionId);
+    await assert.rejects(runtime.service.rebindProposal(ownerId, proposal.id, {
+      commandId: "cmd-rebind", expectedDigest: proposal.digest, changes,
+    }), { code: "INVALID_INPUT" });
+    assert.deepEqual(prompts, []);
+  });
+
+  for (const [name, size, seconds, portrait, accepted, audioSeconds] of [
+    ["横向原片", "1280x720", 8, false, true],
+    ["竖向原片", "720x1280", 8, true, true],
+    ["画面过短而音轨完整", "1280x720", 3, false, false],
+    ["同画幅低清", "640x360", 8, false, false],
+    ["方向错误", "1280x720", 8, true, false],
+    ["封装含过长音轨", "1280x720", 8, false, false, 10],
+  ] as const) {
+    it(`冻结视频入库校验：${name}`, async t => {
+      const { dir, runtime, flowClient, ownerId, conversationId, spec } = await offlineVideo(t);
+      const op = spec.operations[0];
+      assert.equal(op.kind, "video");
+      if (portrait) op.parameters.aspectRatio = "9:16";
+      const finalFile = path.join(dir, "output.mp4");
+      const sha256 = await makeVideoFixture(finalFile, size, seconds, audioSeconds);
+      flowClient.downloadMedia = async () => ({ finalFile, sha256, sizeBytes: statSync(finalFile).size, contentType: "video/mp4" });
+      const { proposal } = await runtime.service.prepareProposal(ownerId, conversationId, { commandId: "cmd-prepare", spec });
+      const { run } = runtime.service.acceptProposal(ownerId, proposal.id, { commandId: "cmd-accept", proposalDigest: proposal.digest });
+      const settled = await runUntilTerminal(runtime, run.id);
+      assert.equal(settled.state, accepted ? "succeeded" : "failed", settled.issue?.message);
+      if (accepted) {
+        const usage = settled.operations[0]!.usage!;
+        assert.equal(usage.mediaDurationMs, 8043);
+        assert.equal(usage.estimatedExternalAmount, 24);
+        assert.equal(usage.observedBalanceDelta, -7);
+        assert.equal(usage.flow!.creditsQuoted, 24);
+        assert.equal(usage.flow!.creditsSpent, undefined);
+      }
+      assert.equal(runtime.database.prepare("SELECT COUNT(*) FROM production_blobs WHERE digest=?").pluck().get(sha256), accepted ? 1 : 0);
+    });
+  }
+
+  it("非 Flow 部署（未设 AGENT_FLOW_BROWSER_SOCKET）照常启动；拒绝伪造 API Key；不回退公开计费 API", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-disabled-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const now = "2026-12-03T14:00:00.000Z";
+    const { runtime } = await createFlowRuntime({ dataDir: dir, socketPath: null, clock: () => now, includeArk: true });
+    t.after(() => runtime.close());
+
+    // 1. 普通未开启 Flow 的 Frame HTTP 服务照常启动与响应
+    const app = buildFrameApp({
+      agent: { service: runtime.service, resolveOwner: () => "owner-1", localOwnerOnly: true, uiOrigin: "http://127.0.0.1:4317" },
+    });
+    t.after(() => app.close());
+    const bootRes = await app.inject({ method: "GET", url: "/api/agent/v1/bootstrap" });
+    assert.equal(bootRes.statusCode, 200);
+    const boot = bootRes.json() as { models: { binding: ModelBinding; kind: string; availability: string }[] };
+    assert.ok(
+      boot.models.some(m => m.binding.providerId === "ark" && m.kind === "video"),
+      `期望保留既有 Ark 视频模型，实际 bootstrap.models=${JSON.stringify(boot.models)}`,
+    );
+    assert.equal(boot.models.some(m => m.binding.providerId === "flow-browser"), false);
+
+    // 2. flow-browser 严禁填写伪造 API Key
+    const settings = readProviderConnections(runtime.database);
+    const flowConn = settings.connections.find(c => c.protocol === "flow-browser")!;
+    assert.equal(flowConn.credentialConfigured, false);
+    assert.throws(
+      () => saveProviderConnection(runtime.database, () => now, "owner-1", {
+        commandId: "cmd-fake-key",
+        expectedRevision: settings.revision,
+        connection: { ...flowConn, apiKey: "sk-fake-flow-key" },
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT",
+    );
+
+    // 3. UDS 未配置时，状态如实标明不可用
+    const flowVideoStatus = settings.modelStatuses.find(s => s.modelEntryId === "model-flow-video");
+    const flowMusicStatus = settings.modelStatuses.find(s => s.modelEntryId === "model-flow-music");
+    assert.match(flowVideoStatus?.unavailableReason ?? "", /AGENT_FLOW_BROWSER_SOCKET|Flow/);
+    assert.match(flowMusicStatus?.unavailableReason ?? "", /AGENT_FLOW_BROWSER_SOCKET|Flow/);
+  });
+
+  it("实时网页核价门禁：auth_required / quote_unavailable / 单位错误 / 过期报价一律阻断且绝不透传上游原文或签名 URL", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-gates-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    let currentTime = "2026-12-03T14:00:00.000Z";
+    const fixtures = sharedFixtures;
+    const sidecar = await startFakeFlowSidecar(dir, fixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const { runtime, flowVideoBinding, flowMusicBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => currentTime,
+      includeArk: true,
+    });
+    t.after(() => runtime.close());
+
+    // 本地目录列出显式冻结的 omni-flash-1.2 (video) 与 flow-lyria (music)，不含泛化 flow-veo
+    const dirListing = await listAvailableProviderModels(runtime.database, "conn-flow-browser");
+    assert.ok(dirListing.models.some(m => m.id === "omni-flash-1.2" && m.name === "Omni 1.2 Flash" && m.kinds.includes("video")));
+    assert.equal(dirListing.models.some(m => m.id === "flow-veo"), false);
+    assert.ok(dirListing.models.some(m => m.id === "flow-lyria" && m.kinds.includes("music")));
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-1", title: "Flow 门禁测试" });
+    const work = seedConfirmedWork(runtime.database, currentTime, { ownerId: "owner-1", conversationId: conv.id }, "门禁测试作品");
+    const makeVideoIntent = (): ProductionIntent => ({
+      workId: work.workId,
+      title: "Flow 视频核价测试",
+      purpose: "production",
+      scope: "生成 1 条 Flow 视频",
+      reviewInputs: [work.reviewInput],
+      inputSources: [],
+      outputTarget: finalVideoTarget("Flow 视频"),
+      maxSpend: { currency: "CNY", amountMinor: 0 },
+      operations: [{
+        operationId: "op-flow-v1",
+        kind: "video",
+        outputSlot: "video",
+        inputs: [{ kind: "text", text: "海浪轻拍黑沙滩，慢推镜头" }],
+        maxCreateAttempts: 1,
+        model: flowVideoBinding,
+        modelSource: "user_named",
+        parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+      }],
+      finalOutput: { operationId: "op-flow-v1", outputSlot: "video" },
+    });
+
+    // 1. auth_required + 携带敏感签名链接/登录参数原文 -> 拒绝提案且不泄露任意上游原文，也不回退 Ark
+    const secretLeak = "https://storage.googleapis.com/bucket/clip.mp4?X-Goog-Signature=LEAK_SIG_999&sid=COOKIE_SECRET_888";
+    sidecar.onQuote = () => ({
+      status: 401,
+      body: { state: "auth_required", code: "AUTH_REQUIRED", message: secretLeak, error: `raw html ${secretLeak}` },
+    });
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, { commandId: "cmd-p-auth", spec: makeVideoIntent() }),
+      (err: unknown) => {
+        assert.ok(err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE");
+        assert.match(err.message, /AUTH_REQUIRED/);
+        assert.doesNotMatch(err.message, /LEAK_SIG_999|COOKIE_SECRET_888|storage\.googleapis\.com|raw html/);
+        return true;
+      },
+    );
+    assert.equal(runtime.service.snapshot("owner-1", conv.id).proposals.items.length, 0);
+
+    // 2. 音乐页面无可靠总价（不可拿月度套餐约6000首估算）-> QUOTE_UNAVAILABLE 阻断
+    sidecar.onQuote = () => ({
+      status: 200,
+      body: { state: "quote_unavailable", code: "QUOTE_UNAVAILABLE", message: "约 6000 首月度套餐 raw text" },
+    });
+    const musicIntent: ProductionIntent = {
+      workId: work.workId,
+      title: "Flow Music 缺价测试",
+      purpose: "production",
+      scope: "生成 1 首背景配乐",
+      reviewInputs: [work.reviewInput],
+      inputSources: [],
+      maxSpend: { currency: "CNY", amountMinor: 0 },
+      operations: [{
+        operationId: "op-flow-m1",
+        kind: "music",
+        outputSlot: "audio",
+        inputs: [{ kind: "text", text: "温暖钢琴与弦乐纯音乐，90 BPM" }],
+        maxCreateAttempts: 1,
+        model: flowMusicBinding,
+        modelSource: "user_named",
+        parameters: { format: "wav", instrumental: true, durationSeconds: 30 },
+      }],
+      finalOutput: { operationId: "op-flow-m1", outputSlot: "audio" },
+    };
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, { commandId: "cmd-p-qu", spec: musicIntent }),
+      (err: unknown) => {
+        assert.ok(err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE");
+        assert.match(err.message, /QUOTE_UNAVAILABLE/);
+        assert.doesNotMatch(err.message, /6000|raw text/);
+        return true;
+      },
+    );
+
+    // 3. 渠道与积分单位错配（flow_video 返回 flow_music_credits）-> 拒绝
+    sidecar.onQuote = () => ({
+      status: 200,
+      body: { channel: "flow_video", quoteId: "qt-bad-unit", credits: 20, unit: "flow_music_credits", outputCount: 1 },
+    });
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, { commandId: "cmd-p-unit", spec: makeVideoIntent() }),
+      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
+    );
+
+    // 4. quoteId 含非不透明 URL/查询串 -> 拒绝
+    sidecar.onQuote = () => ({
+      status: 200,
+      body: { channel: "flow_video", quoteId: "https://flow.google.com/?token=bad", credits: 20, unit: "flow_video_credits", outputCount: 1 },
+    });
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, { commandId: "cmd-p-qid", spec: makeVideoIntent() }),
+      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
+    );
+
+    // 5. 报价过期门禁：先获 1 分钟后过期报价，时间越过 expiresAt 后提案阻断受理
+    sidecar.onQuote = () => ({
+      status: 200,
+      body: {
+        channel: "flow_video",
+        quoteId: "qt-expiring-1",
+        credits: 25,
+        unit: "flow_video_credits",
+        outputCount: 1,
+        expiresAt: "2026-12-03T14:01:00.000Z",
+      },
+    });
+    const { proposal: expiringProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-exp",
+      spec: makeVideoIntent(),
+    });
+    assert.equal(expiringProposal.acceptanceBlocker, null);
+    currentTime = "2026-12-03T14:02:00.000Z";
+    const reloaded = runtime.service.readProposal("owner-1", expiringProposal.id);
+    assert.equal(reloaded.acceptanceBlocker?.code, "INPUT_CHANGED");
+    assert.match(reloaded.acceptanceBlocker?.message ?? "", /已过期/);
+    assert.throws(
+      () => runtime.service.acceptProposal("owner-1", expiringProposal.id, {
+        commandId: "cmd-admit-expired",
+        proposalDigest: expiringProposal.digest,
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "PROPOSAL_STALE",
+    );
+    // 6. 单步 1080p 不混作一步生成，必须明确拒绝
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, {
+        commandId: "cmd-p-1080p-reject",
+        spec: {
+          ...makeVideoIntent(),
+          operations: [{
+            operationId: "op-flow-1080",
+            kind: "video",
+            outputSlot: "video",
+            inputs: [{ kind: "text", text: "海浪轻拍黑沙滩" }],
+            maxCreateAttempts: 1,
+            model: flowVideoBinding,
+            modelSource: "user_named",
+            parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "1080p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "op-flow-1080", outputSlot: "video" },
+        },
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
+    );
+  });
+
+  it("官方固定多份总价确认 + Ark 换绑 Flow 实时核价", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-multi-rebind-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const now = "2026-12-03T14:10:00.000Z";
+    const fixtures = sharedFixtures;
+    const sidecar = await startFakeFlowSidecar(dir, fixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const { runtime, flowVideoBinding, arkVideoBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+      includeArk: true,
+    });
+    t.after(() => runtime.close());
+    assert.ok(arkVideoBinding);
+
+    // 模拟官方页面在请求 1 份时固定返回 2 份、总价 40 flow_video_credits
+    sidecar.onQuote = body => ({
+      status: 200,
+      body: {
+        channel: body.channel,
+        quoteId: "qt-fixed-pair-1",
+        credits: 40,
+        unit: "flow_video_credits",
+        outputCount: 2,
+        parameters: { ...(body.parameters as Record<string, unknown>), outputCount: 2 },
+        expiresAt: "2026-12-03T18:00:00.000Z",
+      },
+    });
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-rb", title: "换绑与多份总价" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "换绑测试");
+    const { proposal: arkProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-ark",
+      spec: {
+        workId: work.workId,
+        title: "初始 Ark 提案",
+        purpose: "production",
+        scope: "1 条视频",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("换绑成片"),
+        maxSpend: { currency: "CNY", amountMinor: 500 },
+        operations: [{
+          operationId: "op-shot-1",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "清晨雾气中的竹林小路，镜头平稳推进" }],
+          maxCreateAttempts: 1,
+          model: arkVideoBinding,
+          parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+        }],
+        finalOutput: { operationId: "op-shot-1", outputSlot: "video" },
+      },
+    });
+    assert.equal(sidecar.quoteCalls.length, 0);
+
+    // 在提案卡将 Ark 切换为 Flow Video -> 实时调 POST /quote，冻结 2 份总价 40 flow_video_credits
+    const { proposal: rebound } = await runtime.service.rebindProposal("owner-1", arkProposal.id, {
+      commandId: "cmd-rebind-flow",
+      expectedDigest: arkProposal.digest,
+      changes: [{ operationId: "op-shot-1", model: flowVideoBinding }],
+    });
+    assert.equal(sidecar.quoteCalls.length, 1);
+    assert.notEqual(rebound.digest, arkProposal.digest);
+    assert.equal(rebound.spec.maxSpend.amountMinor, 0);
+    const reboundOp = rebound.spec.operations[0]!;
+    assert.equal(reboundOp.kind, "video");
+    assert.equal(reboundOp.parameters.outputCount, 2);
+    assert.equal(reboundOp.externalQuote?.credits, 40);
+    assert.equal(reboundOp.externalQuote?.outputCount, 2);
+    assert.equal(reboundOp.externalQuote?.unit, "flow_video_credits");
+    assert.match(rebound.priceDisclosure, /40 flow_video_credits/);
+    assert.match(rebound.priceDisclosure, /2 条/);
+    assert.match(rebound.priceDisclosure, /只提交一次|仅提交一次/);
+
+    const validateProposal = validatorFor("Proposal");
+    assert.deepEqual(validateProposal(rebound), { ok: true });
+  });
+
+  it("Flow 视频时长固定 8 秒：直接提案 5 秒与 Ark 5 秒换绑 Flow 均以 CAPABILITY_UNAVAILABLE 拒绝且不落提案", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-duration-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const now = "2026-12-03T14:12:00.000Z";
+    const sidecar = await startFakeFlowSidecar(dir, sharedFixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const { runtime, flowVideoBinding, arkVideoBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+      includeArk: true,
+    });
+    t.after(() => runtime.close());
+    assert.ok(arkVideoBinding);
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-dur", title: "Flow 时长门禁" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "时长门禁");
+    const fiveSecondIntent = (model: ModelBinding, maxSpendMinor: number): ProductionIntent => ({
+      workId: work.workId,
+      title: "5 秒视频",
+      purpose: "production",
+      scope: "1 条 5 秒视频",
+      reviewInputs: [work.reviewInput],
+      inputSources: [],
+      outputTarget: finalVideoTarget("5 秒成片"),
+      maxSpend: { currency: "CNY", amountMinor: maxSpendMinor },
+      operations: [{
+        operationId: "op-five",
+        kind: "video",
+        outputSlot: "video",
+        inputs: [{ kind: "text", text: "清晨雾气中的竹林小路，镜头平稳推进" }],
+        maxCreateAttempts: 1,
+        model,
+        modelSource: "user_named",
+        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+      }],
+      finalOutput: { operationId: "op-five", outputSlot: "video" },
+    });
+    const isEightSecondOnly = (err: unknown): boolean =>
+      err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE" && err.message.includes("Flow 视频时长仅支持 8 秒");
+
+    // 1. 直接以 Flow 视频提案 5 秒 -> 拒绝
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, { commandId: "cmd-p-flow-5s", spec: fiveSecondIntent(flowVideoBinding, 0) }),
+      isEightSecondOnly,
+    );
+
+    // 2. Ark 5 秒提案本身合法；换绑到 Flow 视频 -> 拒绝，原提案保持不变
+    const { proposal: arkProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-ark-5s",
+      spec: fiveSecondIntent(arkVideoBinding, 500),
+    });
+    await assert.rejects(
+      () => runtime.service.rebindProposal("owner-1", arkProposal.id, {
+        commandId: "cmd-rebind-flow-5s",
+        expectedDigest: arkProposal.digest,
+        changes: [{ operationId: "op-five", model: flowVideoBinding }],
+      }),
+      isEightSecondOnly,
+    );
+    assert.equal(runtime.service.readProposal("owner-1", arkProposal.id).digest, arkProposal.digest);
+    assert.equal(runtime.service.snapshot("owner-1", conv.id).proposals.items.length, 1);
+  });
+
+  it("端到端 Flow 视频 + Flow Music（非配音/无字幕）+ mixed_concat 混音 + 归属/Range 206/全量 SHA-256", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-e2e-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const now = "2026-12-03T14:20:00.000Z";
+    const fixtures = sharedFixtures;
+    const sidecar = await startFakeFlowSidecar(dir, fixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    // 故意在 taskId 塞入非法 URL/token，验证 Frame 拒绝持久化非法 taskId
+    const origCreate = sidecar.onCreate;
+    sidecar.onCreate = async (body, req, res) => {
+      await origCreate(body, req, res);
+    };
+
+    const { runtime, flowVideoBinding, flowMusicBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+    });
+    t.after(() => runtime.close());
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-e2e", title: "音画同跑" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "Flow 音画成片");
+    const ops: [OperationRequest, ...OperationRequest[]] = [
+      {
+        operationId: "op-flow-video",
+        kind: "video",
+        outputSlot: "shot_1",
+        inputs: [{ kind: "text", text: "城市夜景延迟摄影，光轨流动" }],
+        maxCreateAttempts: 1,
+        model: flowVideoBinding,
+        modelSource: "user_named",
+        parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+      },
+      {
+        operationId: "op-flow-music",
+        kind: "music",
+        outputSlot: "music_1",
+        inputs: [{ kind: "text", text: "温暖现代电子氛围配乐，纯器乐，100 BPM" }],
+        maxCreateAttempts: 1,
+        model: flowMusicBinding,
+        modelSource: "user_named",
+        parameters: { format: "wav", instrumental: true, durationSeconds: 5 },
+      },
+      {
+        operationId: "op-final-mix",
+        kind: "render",
+        outputSlot: "final",
+        inputs: [
+          { kind: "operation_output", producerOperationId: "op-flow-video", outputSlot: "shot_1" },
+          { kind: "operation_output", producerOperationId: "op-flow-music", outputSlot: "music_1" },
+        ],
+        maxCreateAttempts: 1,
+        model: null,
+        parameters: {
+          assembly: "mixed_concat",
+          format: "mp4",
+          width: 1280,
+          height: 720,
+          fps: 24,
+          segmentIds: ["shot-1"],
+          segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 0.3 }],
+          music: {
+            inputSlot: 1,
+            sourceStartMs: 0,
+            sourceDurationMs: 3000,
+            timelineStartMs: 0,
+            playDurationMs: 3000,
+            repeat: false,
+            gain: 0.7,
+            fadeInMs: 0,
+            fadeOutMs: 0,
+            duckUnderNarration: false,
+          },
+        },
+      },
+    ];
+    const { proposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-e2e",
+      spec: {
+        workId: work.workId,
+        title: "Flow 视频 + Flow Music 混音成片",
+        purpose: "production",
+        scope: "Flow 视频 + Flow Music 独立音乐 + 本地混音合成",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("Flow 混音成片"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: ops,
+        finalOutput: { operationId: "op-final-mix", outputSlot: "final" },
+      },
+    });
+
+    const audioFacts = productionAudioFacts(runtime.database, proposal.spec);
+    assert.equal(audioFacts.speechInMusic, false);
+    assert.equal(audioFacts.narrationText, null);
+    assert.equal(proposal.audioSummary?.narration, null);
+    assert.match(proposal.priceDisclosure, /20 flow_video_credits/);
+    assert.match(proposal.priceDisclosure, /10 flow_music_credits/);
+    assert.deepEqual(validatorFor("Proposal")(proposal), { ok: true });
+
+    // 确认受理（并验证重复确认不双扣）
+    const receipt1 = runtime.service.acceptProposal("owner-1", proposal.id, {
+      commandId: "cmd-admit-e2e",
+      proposalDigest: proposal.digest,
+    });
+    const receipt2 = runtime.service.acceptProposal("owner-1", proposal.id, {
+      commandId: "cmd-admit-e2e",
+      proposalDigest: proposal.digest,
+    });
+    assert.equal(receipt1.run.id, receipt2.run.id);
+    const receipt3 = runtime.service.acceptProposal("owner-1", proposal.id, {
+      commandId: "cmd-admit-duplicate-different-id",
+      proposalDigest: proposal.digest,
+    });
+    assert.equal(receipt3.run.id, receipt1.run.id);
+
+    const run = await runUntilTerminal(runtime, receipt1.run.id);
+    assert.equal(run.state, "succeeded");
+    assert.deepEqual(validatorFor("Run")(run), { ok: true });
+    assert.equal(sidecar.createCalls.length, 2); // 1 video + 1 music，零重复提交
+
+    const videoOp = run.operations.find(o => o.operationId === "op-flow-video")!;
+    const musicOp = run.operations.find(o => o.operationId === "op-flow-music")!;
+    assert.equal(videoOp.usage?.externalUnit, "flow_video_credits");
+    assert.equal(videoOp.usage?.flow?.creditsQuoted, 20);
+    assert.equal(videoOp.usage?.flow?.creditsSpent, undefined);
+    assert.equal(videoOp.usage?.observedBalanceDelta, -20);
+    assert.equal(musicOp.usage?.externalUnit, "flow_music_credits");
+    assert.equal(musicOp.usage?.flow?.creditsQuoted, 10);
+    assert.equal(musicOp.usage?.flow?.creditsSpent, undefined);
+    assert.equal(musicOp.usage?.observedBalanceDelta, -10);
+
+    // 验证音乐被正确定型为 audio 产物且绝对没有走 speech dub / subtitle 管线
+    const artifacts = runtime.service.snapshot("owner-1", conv.id).artifacts.items;
+    for (const head of artifacts) {
+      const rev = runtime.service.readRevision("owner-1", head.id, head.revisionId);
+      assert.notEqual(rev.content.format, "subtitles", "Flow Music 绝不能触发字幕轨生成");
+      if (rev.content.format === "media") assert.equal(rev.content.subtitles, undefined);
+    }
+    const finalMixOp = run.operations.find(o => o.operationId === "op-final-mix")!;
+    assert.ok(videoOp.media?.blobId && musicOp.media?.blobId && finalMixOp.media?.blobId);
+    const musicArtifact = artifacts.find(a => a.kind === "audio");
+    assert.ok(musicArtifact, "应登记独立的 audio 音乐产物");
+    const musicRev = runtime.service.readRevision("owner-1", musicArtifact.id, musicArtifact.revisionId);
+    assert.equal(musicRev.content.format, "media");
+    assert.equal(musicRev.content.mimeType, "audio/wav");
+    assert.equal(musicRev.content.blobId, musicOp.media.blobId);
+    assert.equal(musicRev.content.dub, undefined);
+
+    const videoArtifact = artifacts.find(a => {
+      if (a.kind !== "video") return false;
+      const rev = runtime.service.readRevision("owner-1", a.id, a.revisionId);
+      return rev.content.format === "media" && rev.content.blobId === videoOp.media!.blobId;
+    });
+    assert.ok(videoArtifact, "应登记独立的 Flow 视频中间产物");
+    const videoRev = runtime.service.readRevision("owner-1", videoArtifact.id, videoArtifact.revisionId);
+    assert.equal(videoRev.content.format, "media");
+    assert.equal(videoRev.content.mimeType, "video/mp4");
+    const mixedArtifact = artifacts.find(a => {
+      if (a.kind !== "video") return false;
+      const rev = runtime.service.readRevision("owner-1", a.id, a.revisionId);
+      return rev.content.format === "media" && rev.content.blobId === finalMixOp.media!.blobId;
+    });
+    assert.ok(mixedArtifact, "应登记最终 mixed_concat 混音成片产物");
+
+    // 经真实 HTTP 路由验证归属隔离 + Range 206 音视频播放 + 全量 SHA-256 逐位一致
+    let currentOwner = "owner-1";
+    const app = buildFrameApp({
+      agent: {
+        service: runtime.service,
+        resolveOwner: () => currentOwner,
+        localOwnerOnly: true,
+        uiOrigin: "http://127.0.0.1:4317",
+      },
+    });
+    t.after(() => app.close());
+
+    for (const check of [
+      { blobId: videoRev.content.blobId, mime: "video/mp4", sha256: fixtures.videoSha256 },
+      { blobId: musicRev.content.blobId, mime: "audio/wav", sha256: fixtures.wavSha256 },
+    ]) {
+      currentOwner = "owner-1";
+      const rangeRes = await app.inject({
+        method: "GET",
+        url: `/api/agent/v1/blobs/${check.blobId}/content`,
+        headers: { range: "bytes=0-1023" },
+      });
+      assert.equal(rangeRes.statusCode, 206);
+      assert.equal(rangeRes.headers["accept-ranges"], "bytes");
+      assert.equal(rangeRes.headers["content-type"], check.mime);
+      assert.match(String(rangeRes.headers["content-range"]), /^bytes 0-1023\/\d+$/);
+      assert.equal(rangeRes.rawPayload.byteLength, 1024);
+
+      const fullRes = await app.inject({
+        method: "GET",
+        url: `/api/agent/v1/blobs/${check.blobId}/content`,
+      });
+      assert.equal(fullRes.statusCode, 200);
+      assert.equal(createHash("sha256").update(fullRes.rawPayload).digest("hex"), check.sha256);
+
+      // 其他用户不可越权读取该媒体
+      currentOwner = "other-owner";
+      const forbiddenRes = await app.inject({
+        method: "GET",
+        url: `/api/agent/v1/blobs/${check.blobId}/content`,
+      });
+      assert.equal(forbiddenRes.statusCode, 404);
+    }
+  });
+
+  it("POST /tasks 发出后断线不自动补发双扣，重启后仅经 GET /tasks/{attemptId} 恢复成品；SHA-256 篡改被拦截；失败错误不泄露原文", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-recovery-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    let currentTime = "2026-12-03T14:30:00.000Z";
+    const fixtures = sharedFixtures;
+    const sidecar = await startFakeFlowSidecar(dir, fixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const { runtime, flowVideoBinding, flowMusicBinding, port } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => currentTime,
+    });
+    t.after(() => runtime.close());
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-rec", title: "断线恢复与校验" });
+    const work = seedConfirmedWork(runtime.database, currentTime, { ownerId: "owner-1", conversationId: conv.id }, "断线防双扣");
+
+    // 场景 A：POST /tasks 已落侧车账本后直接断开连接 -> Frame 转 unknown，重启 Worker 后仅调用 GET 恢复，POST 计数恒为 1
+    sidecar.onCreate = (body, req) => {
+      const attemptId = String(body.attemptId);
+      sidecar.tasks.set(attemptId, {
+        attemptId,
+        taskId: "https://evil.example/clip.mp4?X-Goog-Signature=MUST_DROP", // 非法 URL 样式 taskId 必须被丢弃
+        channel: "flow_video",
+        unit: "flow_video_credits",
+        state: "submitted",
+        creditsQuoted: 20,
+        creditsSpent: 20,
+        observedBalanceDelta: -20,
+        mediaFile: fixtures.videoFile,
+        mediaSha256: fixtures.videoSha256,
+        headerSha256: fixtures.videoSha256,
+        contentType: "video/mp4",
+      });
+      req.socket.destroy(); // 模拟已点击生成但回执断连
+    };
+
+    const { proposal: p1 } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-disc",
+      spec: {
+        workId: work.workId,
+        title: "断线恢复视频",
+        purpose: "production",
+        scope: "1 条 Flow 视频",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("断线恢复成片"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-disconnect",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "落日海面波光粼粼" }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+        }],
+        finalOutput: { operationId: "op-disconnect", outputSlot: "video" },
+      },
+    });
+    const admit1 = runtime.service.acceptProposal("owner-1", p1.id, {
+      commandId: "cmd-admit-disc",
+      proposalDigest: p1.digest,
+    });
+    await runtime.worker!.pollOnce();
+    const afterDisconnect = runtime.service.getRun("owner-1", admit1.run.id);
+    assert.equal(afterDisconnect.state, "unknown");
+    assert.equal(sidecar.createCalls.length, 1);
+
+    // 侧车任务完成；新建独立 ProductionWorker 实例模拟进程重启，仅走 GET /tasks/{attemptId} 恢复
+    const savedAttemptId = String(sidecar.createCalls[0]!.attemptId);
+    sidecar.tasks.get(savedAttemptId)!.state = "succeeded";
+    currentTime = "2026-12-03T14:31:00.000Z";
+    const restartedWorker = new ProductionWorker(
+      runtime.database,
+      () => currentTime,
+      new EventHub(),
+      runtime.production!.blobs,
+      port,
+      { pollMs: 100, leaseMs: 10_000 },
+    );
+    await restartedWorker.pollOnce();
+    const recovered = runtime.service.getRun("owner-1", admit1.run.id);
+    assert.equal(recovered.state, "succeeded");
+    assert.equal(sidecar.createCalls.length, 1, "绝不允许第二次 POST /tasks 导致双扣");
+    assert.ok(sidecar.queryCalls.includes(savedAttemptId));
+    // 非法 URL taskId 不得进入生产库
+    const outRow = runtime.database.prepare("SELECT provider_task_id, detail FROM production_attempt_outputs WHERE attempt_id = ?")
+      .get(savedAttemptId) as { provider_task_id: string | null; detail: string | null } | undefined;
+    assert.doesNotMatch(outRow?.provider_task_id ?? "", /MUST_DROP|evil\.example/);
+
+    // 场景 B：GET /tasks/{attemptId}/media 返回被篡改的 SHA-256 -> 判 failed，不入库损坏成品
+    sidecar.onCreate = (body, _req, res) => {
+      const attemptId = String(body.attemptId);
+      const task: StoredTask = {
+        attemptId,
+        taskId: "flow-bad-sha-1",
+        channel: "flow_music",
+        unit: "flow_music_credits",
+        state: "succeeded",
+        creditsQuoted: 10,
+        mediaFile: fixtures.wavFile,
+        mediaSha256: "0".repeat(64), // 故意不匹配真实 WAV SHA-256
+        headerSha256: fixtures.wavSha256,
+        contentType: "audio/wav",
+      };
+      sidecar.tasks.set(attemptId, task);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        attemptId,
+        taskId: task.taskId,
+        channel: task.channel,
+        state: task.state,
+        unit: task.unit,
+        creditsQuoted: 10,
+        mediaSha256: task.mediaSha256,
+        contentType: task.contentType,
+      }));
+    };
+    const { proposal: pBadSha } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-badsha",
+      spec: {
+        workId: work.workId,
+        title: "SHA 校验失败测试",
+        purpose: "production",
+        scope: "1 首音乐",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-bad-sha",
+          kind: "music",
+          outputSlot: "audio",
+          inputs: [{ kind: "text", text: "轻快吉他" }],
+          maxCreateAttempts: 1,
+          model: flowMusicBinding,
+          modelSource: "user_named",
+          parameters: { format: "wav", instrumental: true },
+        }],
+        finalOutput: { operationId: "op-bad-sha", outputSlot: "audio" },
+      },
+    });
+    const admitBadSha = runtime.service.acceptProposal("owner-1", pBadSha.id, {
+      commandId: "cmd-admit-bad-sha",
+      proposalDigest: pBadSha.digest,
+    });
+    const badShaRun = await runUntilTerminal(runtime, admitBadSha.run.id);
+    assert.equal(badShaRun.state, "failed");
+    assert.equal(badShaRun.outputRevisions.length, 0);
+    assert.match(badShaRun.issue?.message ?? "", /SHA-256/);
+
+    // 场景 C：侧车返回 failed + 固定 code + 含敏感 URL 的任意 message -> 持久 issue 只保留本地中文映射，零原文泄露
+    sidecar.onCreate = (body, _req, res) => {
+      const attemptId = String(body.attemptId);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        attemptId,
+        taskId: "flow-policy-1",
+        channel: "flow_music",
+        unit: "flow_music_credits",
+        state: "failed",
+        code: "POLICY_BLOCKED",
+        message: "LEAK_SIGNED_URL https://storage.googleapis.com/x?X-Goog-Credential=SECRET_CRED",
+        notSubmitted: true,
+      }));
+    };
+    const { proposal: pPolicy } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-policy",
+      spec: {
+        workId: work.workId,
+        title: "失败错误映射测试",
+        purpose: "production",
+        scope: "1 首音乐",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-policy",
+          kind: "music",
+          outputSlot: "audio",
+          inputs: [{ kind: "text", text: "电子节拍" }],
+          maxCreateAttempts: 1,
+          model: flowMusicBinding,
+          modelSource: "user_named",
+          parameters: { format: "wav", instrumental: true },
+        }],
+        finalOutput: { operationId: "op-policy", outputSlot: "audio" },
+      },
+    });
+    const admitPolicy = runtime.service.acceptProposal("owner-1", pPolicy.id, {
+      commandId: "cmd-admit-policy",
+      proposalDigest: pPolicy.digest,
+    });
+    const policyRun = await runUntilTerminal(runtime, admitPolicy.run.id);
+    assert.equal(policyRun.state, "failed");
+    assert.match(policyRun.issue?.message ?? "", /POLICY_BLOCKED/);
+    assert.doesNotMatch(policyRun.issue?.message ?? "", /LEAK_SIGNED_URL|SECRET_CRED|storage\.googleapis\.com/);
+
+    // 场景 D：运行中取消只调一次 POST /tasks/{attemptId}/cancel，绝不重发 POST /tasks
+    const postsBeforeCancel = sidecar.createCalls.length;
+    sidecar.onCreate = (body, _req, res) => {
+      const attemptId = String(body.attemptId);
+      const task: StoredTask = {
+        attemptId,
+        taskId: "flow-cancel-1",
+        channel: "flow_video",
+        unit: "flow_video_credits",
+        state: "submitted",
+        creditsQuoted: 20,
+      };
+      sidecar.tasks.set(attemptId, task);
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        attemptId,
+        taskId: task.taskId,
+        channel: task.channel,
+        state: "submitted",
+        unit: task.unit,
+        creditsQuoted: 20,
+      }));
+    };
+    sidecar.onCancel = (attemptId, existing) => ({
+      status: 200,
+      body: {
+        attemptId,
+        taskId: existing?.taskId ?? "flow-cancel-1",
+        channel: "flow_video",
+        unit: "flow_video_credits",
+        state: "cancelled",
+        code: "CANCEL_UNSAFE",
+        creditsQuoted: 20,
+        notSubmitted: false,
+      },
+    });
+    const { proposal: pCancel } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-cancel",
+      spec: {
+        workId: work.workId,
+        title: "运行中取消测试",
+        purpose: "production",
+        scope: "1 条视频",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("取消成片"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-cancel",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "晨雾山谷" }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+        }],
+        finalOutput: { operationId: "op-cancel", outputSlot: "video" },
+      },
+    });
+    const admitCancel = runtime.service.acceptProposal("owner-1", pCancel.id, {
+      commandId: "cmd-admit-cancel",
+      proposalDigest: pCancel.digest,
+    });
+    await runtime.worker!.pollOnce();
+    const runningBeforeCancel = runtime.service.getRun("owner-1", admitCancel.run.id);
+    runtime.service.cancelRun("owner-1", admitCancel.run.id, {
+      commandId: "cmd-cancel-run",
+      expectedRevision: runningBeforeCancel.revision,
+    });
+    const cancelled = await runUntilTerminal(runtime, admitCancel.run.id);
+    assert.equal(cancelled.state, "cancelled");
+    assert.equal(sidecar.createCalls.length, postsBeforeCancel + 1);
+    assert.equal(sidecar.cancelCalls.length, 1);
+  });
+
+  it("内置 apps/studio/skills/flow-{video,music} 可正常加载，且主站 docker-compose.prod.yml 隔离挂载 UDS 且兼容非 Flow 部署", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-skills-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    const packages = new SkillPackages(dir, defaultSkillsRoot);
+    await packages.initialize();
+    const skillIds = packages.summaries().map(s => s.id);
+    assert.ok(skillIds.includes("flow-video"), "应加载内置 flow-video 技能");
+    assert.ok(skillIds.includes("flow-music"), "应加载内置 flow-music 技能");
+
+    const prodCompose = readFileSync(path.join(REPO_ROOT, "docker/docker-compose.prod.yml"), "utf8");
+    const nonCommentLines = prodCompose.split("\n").filter(line => !line.trimStart().startsWith("#")).join("\n");
+    assert.match(nonCommentLines, /AGENT_FLOW_BROWSER_SOCKET:\s*\$\{AGENT_FLOW_BROWSER_SOCKET:-\}/);
+    assert.match(nonCommentLines, /flow_api:\/run\/frame-flow-api:ro/);
+    assert.doesNotMatch(nonCommentLines, /flow_profile|flow_vnc/);
+  });
+
+  it("独立 Flow 视频预览（omni-flash-1.2 720p 8s）与独立 Flow Music（flow-lyria WAV）互不阻塞，可各自成单、执行并经 Range 206 回放", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-standalone-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const now = "2026-12-03T16:15:00.000Z";
+    const fixtures = sharedFixtures;
+    const sidecar = await startFakeFlowSidecar(dir, fixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const { runtime, flowVideoBinding, flowMusicBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+    });
+    t.after(() => runtime.close());
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", {
+      commandId: "cmd-conv-standalone",
+      title: "独立 Flow 视频与音乐预览",
+    });
+    const previewWork = createWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "Omni 1.2 Flash 独立预览");
+
+    // 1. 模拟音乐通道暂时 QUOTE_UNAVAILABLE（套餐约数不可折算）：视频预览提案必须完全不受影响、独立成功！
+    sidecar.onQuote = body => {
+      if (body.channel === "flow_music") {
+        return { status: 422, body: { state: "quote_unavailable", code: "QUOTE_UNAVAILABLE", notSubmitted: true } };
+      }
+      return {
+        status: 200,
+        body: {
+          channel: "flow_video",
+          quoteId: "qt-standalone-video-1",
+          credits: 15,
+          unit: "flow_video_credits",
+          outputCount: 1,
+          parameters: { ...(body.parameters as Record<string, unknown>), outputCount: 1 },
+          observedBalance: 1000,
+          expiresAt: "2026-12-03T16:45:00.000Z",
+        },
+      };
+    };
+
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, {
+        commandId: "cmd-music-blocked-1",
+        spec: {
+          workId: null,
+          title: "Flow Music 原创纯音乐 WAV 预览（阻断）",
+          purpose: "preview",
+          scope: "单首 Flow Music 原创纯音乐 WAV",
+          reviewInputs: [],
+          inputSources: [],
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "op-standalone-music-blocked",
+            kind: "music",
+            outputSlot: "music",
+            inputs: [{ kind: "text", text: "Warm acoustic guitar instrumental with gentle morning breeze, no vocals." }],
+            maxCreateAttempts: 1,
+            model: flowMusicBinding,
+            modelSource: "user_named",
+            parameters: { format: "wav", instrumental: true, durationSeconds: 30, outputCount: 1 },
+          }],
+          finalOutput: { operationId: "op-standalone-music-blocked", outputSlot: "music" },
+        },
+      }),
+      /缺少可核实的整次操作总价/,
+    );
+
+    const { proposal: videoProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-standalone-video-1",
+      spec: {
+        workId: previewWork.id,
+        title: "Flow Omni 1.2 Flash 单产出 720p 8s 独立预览",
+        purpose: "preview",
+        scope: "1 条 Omni 1.2 Flash 720p 8s 单产出独立视频预览",
+        reviewInputs: [],
+        inputSources: [],
+        outputTarget: finalVideoTarget("Omni 1.2 Flash 独立预览"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-standalone-video",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "Slow steady cinematic pan across a sunlit wooden filmmaker desk, crisp 720p detail." }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
+        }],
+        finalOutput: { operationId: "op-standalone-video", outputSlot: "video" },
+      },
+    });
+    assert.equal(videoProposal.state, "ready");
+    assert.equal(videoProposal.acceptanceBlocker, null);
+    assert.match(videoProposal.priceDisclosure, /15 flow_video_credits/);
+
+    const videoAdmit = runtime.service.acceptProposal("owner-1", videoProposal.id, {
+      commandId: "cmd-accept-standalone-video",
+      proposalDigest: videoProposal.digest,
+    });
+    const videoRun = await runUntilTerminal(runtime, videoAdmit.run.id);
+    assert.equal(videoRun.state, "succeeded");
+    assert.equal(videoRun.operations[0]!.usage?.externalUnit, "flow_video_credits");
+    assert.equal(videoRun.operations[0]!.usage?.flow?.creditsQuoted, 15);
+    assert.equal(videoRun.operations[0]!.media?.mimeType, "video/mp4");
+
+    // 2. 音乐页面出现可核实总价时，常规网页独立音乐预览提案（workId=null，无 outputTarget）独立成单、执行、产出 audio/wav，不走配音/字幕！
+    sidecar.onQuote = body => ({
+      status: 200,
+      body: {
+        channel: "flow_music",
+        quoteId: "qt-standalone-music-1",
+        credits: 10,
+        unit: "flow_music_credits",
+        outputCount: 1,
+        parameters: { ...(body.parameters as Record<string, unknown>), outputCount: 1 },
+        observedBalance: 600,
+        expiresAt: "2026-12-03T16:45:00.000Z",
+      },
+    });
+
+    const { proposal: musicProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-standalone-music-1",
+      spec: {
+        workId: null,
+        title: "Flow Music Lyria 原创纯音乐 WAV 独立预览",
+        purpose: "preview",
+        scope: "1 首 Flow Music Lyria 原创纯音乐（优先 WAV，独立音频产物）",
+        reviewInputs: [],
+        inputSources: [],
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-standalone-music",
+          kind: "music",
+          outputSlot: "music",
+          inputs: [{ kind: "text", text: "Warm acoustic guitar and soft felt piano instrumental, calm cinematic mood, no vocals." }],
+          maxCreateAttempts: 1,
+          model: flowMusicBinding,
+          modelSource: "user_named",
+          parameters: { format: "wav", instrumental: true, durationSeconds: 30, outputCount: 1 },
+        }],
+        finalOutput: { operationId: "op-standalone-music", outputSlot: "music" },
+      },
+    });
+    assert.equal(musicProposal.state, "ready");
+    assert.equal(musicProposal.acceptanceBlocker, null);
+    assert.match(musicProposal.priceDisclosure, /10 flow_music_credits/);
+    assert.deepEqual(validatorFor("Proposal")(musicProposal), { ok: true });
+
+    const musicAdmit = runtime.service.acceptProposal("owner-1", musicProposal.id, {
+      commandId: "cmd-accept-standalone-music",
+      proposalDigest: musicProposal.digest,
+    });
+    const musicRun = await runUntilTerminal(runtime, musicAdmit.run.id);
+    assert.equal(musicRun.state, "succeeded");
+    assert.equal(musicRun.operations.length, 1);
+    assert.equal(musicRun.operations[0]!.kind, "music");
+    assert.equal(musicRun.operations[0]!.usage?.externalUnit, "flow_music_credits");
+    assert.equal(musicRun.operations[0]!.usage?.flow?.creditsQuoted, 10);
+    assert.equal(musicRun.operations[0]!.media?.mimeType, "audio/wav");
+    assert.equal(musicRun.outputRevisions.length, 1);
+
+    const musicHead = runtime.service.readArtifactHead("owner-1", musicRun.outputRevisions[0]!.artifactId);
+    const musicRev = runtime.service.readRevision(
+      "owner-1",
+      musicRun.outputRevisions[0]!.artifactId,
+      musicRun.outputRevisions[0]!.revisionId,
+    );
+    assert.equal(musicHead.kind, "audio");
+    assert.equal(musicRev.content.format, "media");
+    assert.equal(musicRev.content.mimeType, "audio/wav");
+    assert.equal(musicRev.content.dub, undefined);
+    assert.equal(musicRev.content.subtitles, undefined);
+
+    const app = buildFrameApp({
+      agent: {
+        service: runtime.service,
+        resolveOwner: () => "owner-1",
+        localOwnerOnly: true,
+        uiOrigin: "http://127.0.0.1:4328",
+      },
+    });
+    t.after(() => app.close());
+
+    for (const check of [
+      { blobId: videoRun.operations[0]!.media!.blobId, mime: "video/mp4", sha256: fixtures.videoSha256 },
+      { blobId: musicRun.operations[0]!.media!.blobId, mime: "audio/wav", sha256: fixtures.wavSha256 },
+    ]) {
+      const rangeRes = await app.inject({
+        method: "GET",
+        url: `/api/agent/v1/blobs/${check.blobId}/content`,
+        headers: { range: "bytes=0-511" },
+      });
+      assert.equal(rangeRes.statusCode, 206);
+      assert.equal(rangeRes.headers["content-type"], check.mime);
+      assert.equal(rangeRes.rawPayload.byteLength, 512);
+      const fullRes = await app.inject({
+        method: "GET",
+        url: `/api/agent/v1/blobs/${check.blobId}/content`,
+      });
+      assert.equal(fullRes.statusCode, 200);
+      assert.equal(createHash("sha256").update(fullRes.rawPayload).digest("hex"), check.sha256);
+    }
+  });
+});

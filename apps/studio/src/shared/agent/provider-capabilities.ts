@@ -11,6 +11,7 @@ export const providerAdapters: Record<ProviderConnection["protocol"], Adapter> =
   minimax: { supportedKinds: ["text", "video", "speech"], textApi: "openai-completions", accountDirectory: false },
   wan: { supportedKinds: ["video"], textApi: null, accountDirectory: false },
   colab: { supportedKinds: ["video"], textApi: null, accountDirectory: false },
+  "flow-browser": { supportedKinds: ["video", "music"], textApi: null, accountDirectory: false },
 };
 
 export function textBaseUrl(protocol: ProviderConnection["protocol"], baseUrl: string): string {

@@ -2,7 +2,7 @@
 export const contractsSchema: Record<string, unknown> = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.61",
+  "title": "Frame contract payloads 0.1.62",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -2270,7 +2270,8 @@ export const contractsSchema: Record<string, unknown> = {
             "text",
             "image",
             "video",
-            "speech"
+            "speech",
+            "music"
           ]
         },
         "features": {
@@ -2400,6 +2401,18 @@ export const contractsSchema: Record<string, unknown> = {
                 "enum": [
                   "none",
                   "native"
+                ]
+              }
+            },
+            "formats": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "wav",
+                  "mp3"
                 ]
               }
             }
@@ -3121,6 +3134,12 @@ export const contractsSchema: Record<string, unknown> = {
           "minItems": 1,
           "maxItems": 30,
           "uniqueItems": true
+        },
+        "outputCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "单次操作官方页面产出数量（优先 1；官方页固定一次返回多份时记录真实数量，单次提交并选取其中一份成品）。"
         }
       },
       "required": [
@@ -3458,6 +3477,9 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "parameters": {
               "$ref": "#/$defs/VideoParameters"
+            },
+            "externalQuote": {
+              "$ref": "#/$defs/ExternalMembershipQuote"
             }
           },
           "required": [
@@ -3641,6 +3663,65 @@ export const contractsSchema: Record<string, unknown> = {
             "musicSource": {
               "$ref": "#/$defs/MediaProvenance",
               "description": "只读：prepare按music.candidateId与音频blob准确绑定首次采用事实，在digest前冻结；工具及OperationRequest不接受提交。"
+            }
+          },
+          "required": [
+            "operationId",
+            "outputSlot",
+            "inputs",
+            "maxCreateAttempts",
+            "quotePerAttempt",
+            "priceKind",
+            "kind",
+            "model",
+            "parameters"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "outputSlot": {
+              "$ref": "#/$defs/Id"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/InputRef"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "maxCreateAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "quotePerAttempt": {
+              "$ref": "#/$defs/Money"
+            },
+            "priceKind": {
+              "type": "string",
+              "enum": [
+                "bounded",
+                "estimate"
+              ]
+            },
+            "kind": {
+              "const": "music",
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            "parameters": {
+              "$ref": "#/$defs/MusicParameters"
+            },
+            "externalQuote": {
+              "$ref": "#/$defs/ExternalMembershipQuote"
             }
           },
           "required": [
@@ -3948,6 +4029,16 @@ export const contractsSchema: Record<string, unknown> = {
               "type": "null"
             }
           ]
+        },
+        "music": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -4089,7 +4180,8 @@ export const contractsSchema: Record<string, unknown> = {
             "video",
             "image",
             "speech",
-            "render"
+            "render",
+            "music"
           ]
         },
         "state": {
@@ -5958,6 +6050,57 @@ export const contractsSchema: Record<string, unknown> = {
             "parameters"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "outputSlot": {
+              "$ref": "#/$defs/Id"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/InputRef"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "maxCreateAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "kind": {
+              "const": "music",
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            "modelSource": {
+              "type": "string",
+              "enum": [
+                "default",
+                "user_named"
+              ]
+            },
+            "parameters": {
+              "$ref": "#/$defs/MusicParameters"
+            }
+          },
+          "required": [
+            "operationId",
+            "outputSlot",
+            "inputs",
+            "maxCreateAttempts",
+            "kind",
+            "model",
+            "parameters"
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -6576,7 +6719,8 @@ export const contractsSchema: Record<string, unknown> = {
             "text",
             "image",
             "video",
-            "speech"
+            "speech",
+            "music"
           ]
         },
         "name": {
@@ -6661,7 +6805,7 @@ export const contractsSchema: Record<string, unknown> = {
           "maxLength": 100
         },
         "protocol": {
-          "description": "OpenAI Responses、OpenAI 兼容 Chat Completions 和 Anthropic Messages 可承载文本。方舟支持文本、图片、视频，MiniMax 支持文本、配音、视频，万相和 Google Colab（LTX-2.5）沿媒体执行端口承载视频。具体用途以已实现的协议适配器为准。",
+          "description": "OpenAI Responses、OpenAI 兼容 Chat Completions 和 Anthropic Messages 可承载文本。方舟支持文本、图片、视频，MiniMax 支持文本、配音、视频，万相和 Google Colab（LTX-2.5）沿媒体执行端口承载视频，Google Flow 云端浏览器（flow-browser）经本机受限 Unix Socket 承载视频与音乐。具体用途以已实现的协议适配器为准。",
           "enum": [
             "openai",
             "openai-chat-completions",
@@ -6669,7 +6813,8 @@ export const contractsSchema: Record<string, unknown> = {
             "ark",
             "minimax",
             "wan",
-            "colab"
+            "colab",
+            "flow-browser"
           ]
         },
         "baseUrl": {
@@ -6685,7 +6830,7 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "credentialConfigured": {
           "type": "boolean",
-          "description": "读取时表示是否已保存凭据；保存时由服务端按生效 Key 重算，客户端传值被忽略。"
+          "description": "读取时表示凭据或托管连接是否就绪（普通连接为是否已保存 API Key，flow-browser 为服务端已绑定本机 UDS 云端浏览器侧车）；保存时由服务端重算，客户端传值被忽略。"
         },
         "enabled": {
           "type": "boolean"
@@ -6861,7 +7006,8 @@ export const contractsSchema: Record<string, unknown> = {
               "text",
               "image",
               "video",
-              "speech"
+              "speech",
+              "music"
             ]
           },
           "uniqueItems": true
@@ -7794,6 +7940,51 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "parameters": {
               "$ref": "#/$defs/RenderInputParameters"
+            }
+          },
+          "required": [
+            "operationId",
+            "outputSlot",
+            "inputs",
+            "kind",
+            "model",
+            "parameters"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "outputSlot": {
+              "$ref": "#/$defs/Id"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/InputRef"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "kind": {
+              "const": "music",
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            "modelSource": {
+              "type": "string",
+              "enum": [
+                "default",
+                "user_named"
+              ]
+            },
+            "parameters": {
+              "$ref": "#/$defs/MusicParameters"
             }
           },
           "required": [
@@ -12902,6 +13093,10 @@ export const contractsSchema: Record<string, unknown> = {
         "colab": {
           "$ref": "#/$defs/ColabExecutionEvidence",
           "description": "Colab 实例证据。estimatedExternalAmount 是按已测阶段计算的估算，不是账单；observedBalanceDelta 是非归因的账户余额前后差，批次仅在结束时记录。accelerator 是远端实际型号，assignedGpu 仅是 CLI 回执的卡档。"
+        },
+        "flow": {
+          "$ref": "#/$defs/FlowExecutionEvidence",
+          "description": "Flow 会员执行证据；视频（flow_video_credits）与音乐（flow_music_credits）严格分开核算。"
         }
       },
       "required": [],
@@ -13181,6 +13376,176 @@ export const contractsSchema: Record<string, unknown> = {
         "personal",
         "workspace",
         "effectiveRemainingMinor"
+      ],
+      "additionalProperties": false
+    },
+    "MusicParameters": {
+      "type": "object",
+      "description": "独立音乐生成参数；与配音（speech）严格分开，不进入旁白字幕管线。",
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": [
+            "wav",
+            "mp3"
+          ]
+        },
+        "instrumental": {
+          "type": "boolean"
+        },
+        "durationSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "outputCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "单次操作官方页面产出数量（优先 1；官方页固定一次返回多份时记录真实数量）。"
+        }
+      },
+      "required": [
+        "format"
+      ],
+      "additionalProperties": false
+    },
+    "ExternalMembershipQuote": {
+      "type": "object",
+      "description": "由真实云端浏览器公开网页实时核得的会员积分报价（冻结在提案快照内并随摘要绑定，不含临时网页令牌）。",
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": [
+            "flow_video",
+            "flow_music"
+          ]
+        },
+        "quoteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "credits": {
+          "type": "number",
+          "minimum": 0
+        },
+        "maxCredits": {
+          "type": "number",
+          "minimum": 0
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "flow_video_credits",
+            "flow_music_credits"
+          ]
+        },
+        "outputCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "observedBalance": {
+          "type": "number",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "quotedAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "inputDigest": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "channel",
+        "quoteId",
+        "credits",
+        "maxCredits",
+        "unit",
+        "outputCount",
+        "inputDigest"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "channel": {
+                "const": "flow_video"
+              }
+            },
+            "required": [
+              "channel"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "flow_video_credits"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "channel": {
+                "const": "flow_music"
+              }
+            },
+            "required": [
+              "channel"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "flow_music_credits"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "FlowExecutionEvidence": {
+      "type": "object",
+      "description": "Google Flow 云端浏览器执行证据：记录真实网页实时报价、扣费与产出数，不含临时网页令牌。",
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": [
+            "flow_video",
+            "flow_music"
+          ]
+        },
+        "quoteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "creditsQuoted": {
+          "type": "number",
+          "minimum": 0
+        },
+        "creditsSpent": {
+          "type": "number",
+          "minimum": 0
+        },
+        "outputCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        }
+      },
+      "required": [
+        "channel",
+        "quoteId",
+        "creditsQuoted",
+        "outputCount"
       ],
       "additionalProperties": false
     }

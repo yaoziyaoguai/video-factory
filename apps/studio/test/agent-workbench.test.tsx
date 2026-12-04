@@ -1941,7 +1941,10 @@ it("Frame 三个设置入口独立，往返保留预览、目标和草稿，不�
   await userEvent.click(await screen.findByRole("button", { name: "提意见" }));
   await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "结尾再安静一点");
   await userEvent.click(screen.getByRole("button", { name: "打开模型配置" }));
-  expect(screen.getAllByRole("tab")).toHaveLength(4);
+  const modelTabs = within(screen.getByRole("tablist", { name: "模型用途" }));
+  expect(screen.getAllByRole("tab")).toEqual(
+    ["文本大模型", "图片模型", "视频模型", "音乐模型", "配音模型"].map(name => modelTabs.getByRole("tab", { name })),
+  );
   await userEvent.click(screen.getByRole("button", { name: "打开免费服务" }));
   expect(screen.getByRole("tab", { name: "视频选题" })).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "打开个人设置" }));

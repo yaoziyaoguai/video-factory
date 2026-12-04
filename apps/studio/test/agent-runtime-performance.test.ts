@@ -139,7 +139,7 @@ test("OPT-02 二十件作品十次工具调用在真实 Pi context 钩子内逐�
     };
     return open(...args);
   });
-  let completedReads = 0;
+  const readWorkIds: string[] = [];
   let coldUsage: number | undefined;
   const responses: FauxResponseStep[] = works.slice(0,10).map((w,i) =>
     context => {
@@ -150,10 +150,18 @@ test("OPT-02 二十件作品十次工具调用在真实 Pi context 钩子内逐�
         assert.ok(previous?.role === "assistant");
         coldUsage = previous.usage.totalTokens;
       }
-      completedReads++;
       return fauxAssistantMessage(fauxToolCall("read_work", { workId: w.id }, { id: `work-read-${i}` }));
     });
-  responses.push(fauxAssistantMessage("已核对十件作品。"));
+  responses.push(context => {
+    for (const result of context.messages) {
+      if (result.role !== "toolResult" || result.toolName !== "read_work") continue;
+      assert.equal(result.isError, false, result.toolCallId);
+      const block = result.content[0];
+      assert.ok(block?.type === "text");
+      readWorkIds.push(JSON.parse(block.text).id);
+    }
+    return fauxAssistantMessage("已核对十件作品。");
+  });
   app.faux!.setResponses(responses);
   const reply = await app.service.sendMessage(owner, id, { commandId:"long-context-read", text:"逐件读取十件作品", target:null, skillId:null,
     proposalRef:null, mode:"new", steerRequestId:null });
@@ -163,10 +171,10 @@ test("OPT-02 二十件作品十次工具调用在真实 Pi context 钩子内逐�
     assert.ok(performance.now()-started < 30_000, "长会话没有到达终态"); await delay(10);
   }
   assert.equal(state.get(reply.receipt.requestId), "completed");
-  assert.equal(completedReads, 10);
+  assert.deepEqual(readWorkIds, works.slice(0, 10).map(work => work.id));
   assert.equal(counts.length, 11);
   assert.ok(counts.every(n => n > 0 && n <= 6));
-  t.diagnostic(JSON.stringify({ works: works.length, perModelStep: counts, coldUsage }));
+  t.diagnostic(JSON.stringify({ works: works.length, completedReads: readWorkIds.length, perModelStep: counts, coldUsage }));
 });
 
 test("OPT-03 空队列一天只执行 2880 次巡检查询", async t => {

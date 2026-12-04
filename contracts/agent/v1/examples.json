@@ -11399,7 +11399,12 @@
       "colab": {
         "requestedGpu": "H100",
         "assignedGpu": "A100",
-        "refusals": [{ "gpu": "H100", "reason": "accelerator_rejected" }],
+        "refusals": [
+          {
+            "gpu": "H100",
+            "reason": "accelerator_rejected"
+          }
+        ],
         "measurementSource": "remote_worker",
         "vaeVariant": "diff",
         "quantization": "none",
@@ -11414,7 +11419,10 @@
     "valid": false,
     "value": {
       "externalUnit": "colab_cu",
-      "colab": { "vaeVariant": "bf16", "vramGiB": 0 }
+      "colab": {
+        "vaeVariant": "bf16",
+        "vramGiB": 0
+      }
     }
   },
   {
@@ -11625,7 +11633,10 @@
       },
       "name": "Edge 免费配音",
       "kind": "speech",
-      "features": ["text-to-speech", "词级时间边界"],
+      "features": [
+        "text-to-speech",
+        "词级时间边界"
+      ],
       "availability": "configured",
       "verificationNote": "免费配音，生成 MP3 与词级时间边界。",
       "isDefault": false,
@@ -11633,9 +11644,151 @@
       "costSummary": "¥0.00 免费配音",
       "defaultVoiceId": "zh-CN-XiaoxiaoNeural",
       "voices": [
-        { "id": "zh-CN-XiaoxiaoNeural", "label": "晓晓 · 中文女声" },
-        { "id": "zh-CN-YunxiNeural", "label": "云希 · 中文男声" }
+        {
+          "id": "zh-CN-XiaoxiaoNeural",
+          "label": "晓晓 · 中文女声"
+        },
+        {
+          "id": "zh-CN-YunxiNeural",
+          "label": "云希 · 中文男声"
+        }
       ]
+    }
+  },
+  {
+    "name": "Google Flow 云端浏览器连接（无 API Key，同时承载视频与音乐）",
+    "schema": "ProviderConnection",
+    "valid": true,
+    "value": {
+      "id": "provider-flow-1",
+      "name": "Google Flow 云端浏览器",
+      "protocol": "flow-browser",
+      "baseUrl": "https://flow.google.com",
+      "apiKey": null,
+      "credentialConfigured": true,
+      "enabled": true,
+      "models": [
+        {
+          "id": "model-flow-vid",
+          "kind": "video",
+          "name": "Omni Flash 1.2",
+          "modelId": "omni-flash-1.2",
+          "features": [
+            "Flow 云端浏览器",
+            "flow_video_credits"
+          ],
+          "contextWindowTokens": null,
+          "maxOutputTokens": null,
+          "enabled": true,
+          "isDefault": false
+        },
+        {
+          "id": "model-flow-mus",
+          "kind": "music",
+          "name": "Flow Music（Lyria）",
+          "modelId": "flow-lyria",
+          "features": [
+            "Flow 云端浏览器",
+            "flow_music_credits"
+          ],
+          "contextWindowTokens": null,
+          "maxOutputTokens": null,
+          "enabled": true,
+          "isDefault": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "Flow 实时会员报价（视频单位）",
+    "schema": "ExternalMembershipQuote",
+    "valid": true,
+    "value": {
+      "channel": "flow_video",
+      "quoteId": "fq-vid-001",
+      "credits": 20,
+      "maxCredits": 20,
+      "unit": "flow_video_credits",
+      "outputCount": 1,
+      "observedBalance": 980,
+      "expiresAt": "2026-12-03T12:30:00Z",
+      "quotedAt": "2026-12-03T12:00:00Z",
+      "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  {
+    "name": "Flow 实时会员报价拒绝跨单位混用（视频带音乐单位）",
+    "schema": "ExternalMembershipQuote",
+    "valid": false,
+    "value": {
+      "channel": "flow_video",
+      "quoteId": "fq-bad-001",
+      "credits": 20,
+      "maxCredits": 20,
+      "unit": "flow_music_credits",
+      "outputCount": 1,
+      "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  {
+    "name": "独立音乐生成操作规格（带 Flow 实时报价，与配音分开）",
+    "schema": "OperationSpec",
+    "valid": true,
+    "value": {
+      "operationId": "music-1",
+      "outputSlot": "track-1",
+      "inputs": [
+        {
+          "kind": "text",
+          "text": "Warm minimal acoustic piano underscore"
+        }
+      ],
+      "maxCreateAttempts": 1,
+      "quotePerAttempt": {
+        "currency": "CNY",
+        "amountMinor": 0
+      },
+      "priceKind": "estimate",
+      "kind": "music",
+      "model": {
+        "providerId": "flow-browser",
+        "modelId": "flow-lyria",
+        "connectionId": "conn-flow-1",
+        "configurationRevisionId": "cfg-flow-mus-1"
+      },
+      "parameters": {
+        "format": "wav",
+        "instrumental": true,
+        "outputCount": 1
+      },
+      "externalQuote": {
+        "channel": "flow_music",
+        "quoteId": "fq-mus-001",
+        "credits": 5,
+        "maxCredits": 5,
+        "unit": "flow_music_credits",
+        "outputCount": 1,
+        "observedBalance": 450,
+        "inputDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    }
+  },
+  {
+    "name": "Flow 音乐会员积分用量证据",
+    "schema": "ProviderUsage",
+    "valid": true,
+    "value": {
+      "mediaDurationMs": 30000,
+      "externalUnit": "flow_music_credits",
+      "estimatedExternalAmount": 5,
+      "observedBalanceDelta": 5,
+      "flow": {
+        "channel": "flow_music",
+        "quoteId": "fq-mus-001",
+        "creditsQuoted": 5,
+        "creditsSpent": 5,
+        "outputCount": 1
+      }
     }
   }
 ]

@@ -1,0 +1,4 @@
+services:
+  flow-browser:
+    dns:
+      - "${FLOW_BROWSER_DNS:?请将 FLOW_BROWSER_DNS 设为 VPN 提供的单个 DNS 服务器 IP}"

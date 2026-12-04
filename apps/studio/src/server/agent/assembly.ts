@@ -15,6 +15,7 @@ import type { ModelBinding, Bootstrap, ImportedSettings } from "../../shared/age
 import type { PiTextRegistration } from "./text-model-settings.js";
 import type { QuoteCatalog } from "./artifact-store.js";
 import type { MediaExecutionPort } from "../../shared/agent/ports.js";
+import type { FlowBrowserClient } from "./flow-browser-media.js";
 import { ProductionBlobs } from "./production-blobs.js";
 import { ProductionService } from "./production-service.js";
 import { ProductionWorker, type ProductionWorkerOptions } from "./production-worker.js";
@@ -65,6 +66,8 @@ export interface MediaChannel {
   models: () => Bootstrap["models"];
   /** 生产装配开启：新生成的免费配音也须经 prepare_production 提案确认门受理。 */
   requireSpeechConfirmation?: boolean;
+  /** 可选北京云端 Flow 浏览器 UDS 实时核价客户端（普通未配置部署省略）。 */
+  flowClient?: FlowBrowserClient;
 }
 
 /** 工厂返回的文本接线：动态目录、新请求默认绑定与冻结绑定解析、设置读写。 */
@@ -126,7 +129,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     // Pixabay 服务条款要求缓存 API 响应 24h；缓存放在数据目录，不进用户媒体库。
     cacheRoot: options.materials?.cacheRoot ?? path.join(options.dataDir, "stock-cache"),
     ...(options.materials?.stockFetch ? { stockFetch: options.materials.stockFetch } : {}),
-  }, production, options.creative ? { runner: options.creative.runner, workspace: editingWorkspace } : undefined, channel?.requireSpeechConfirmation ?? false);
+  }, production, options.creative ? { runner: options.creative.runner, workspace: editingWorkspace } : undefined, channel?.requireSpeechConfirmation ?? false, channel?.flowClient);
   // §11.7 来源6/7：作品明确后把已发送选材原字节准备到该作品输入位置；与 BusinessTools 同一 runner/blobs 边界。
   const prepareLibraryInputs = options.creative
     ? (ownerId: string, conversationId: string, workId: string) =>
@@ -161,6 +164,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       ?? (() => options.models.find(model => model.kind === "text" && model.availability === "configured" && model.binding.modelId === options.defaultModelId)?.binding ?? null),
     ...(textChannel ? { textModels: textChannel.models } : {}),
     ...(channel ? { mediaModels: () => modelView, refreshMediaModels } : {}),
+    ...(channel?.flowClient ? { flowClient: channel.flowClient } : {}),
     skills: () => skillPackages.summaries(),
     skillPackages,
     displayName: options.displayName ?? "本地创作者",
