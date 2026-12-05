@@ -36,6 +36,8 @@ import sqlite3
 import stat
 import sys
 import threading
+import time
+import traceback
 import urllib.parse
 from typing import Any, Iterator
 
@@ -46,15 +48,12 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.flow_browser_contract import (  # noqa: E402
     CHANNEL_TO_MEDIA_KIND,
     CHANNEL_TO_UNIT,
-    FLOW_MODEL_DISPLAY_NAMES,
     FLOW_MUSIC_MODEL_IDS,
     FLOW_VIDEO_MODEL_IDS,
-    MUSIC_CREDIT_UNIT,
     OPAQUE_ID_RE,
     TERMINAL_TASK_STATES,
     VALID_ERROR_CODES,
     VALID_TASK_STATES,
-    VIDEO_CREDIT_UNIT,
     FlowUiDriver,
     UiCancelRequest,
     UiDriverError,
@@ -123,6 +122,10 @@ MAX_IMAGES_PER_TASK = 5
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 DEFAULT_QUOTE_TTL_SECONDS = 900
 FLOW_VIDEO_DURATION_SECONDS = 8
+DEFAULT_ARTIFACT_RETENTION_DAYS = 7
+ARTIFACT_CLEANUP_INTERVAL_SECONDS = 6 * 3600
+MAX_CONCURRENT_UDS_CONNECTIONS = 16
+UDS_REQUEST_TIMEOUT_SECONDS = 30
 
 QUOTES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS flow_quotes (
@@ -245,6 +248,19 @@ def compute_input_digest(
     return sha256_bytes(canonical_json(payload).encode("utf-8"))
 
 
+def _log_sanitized_exception(context: str, err: BaseException) -> None:
+    """Emit ONLY exception class name and short frame summary to stderr (never message/prompt/URL/token)."""
+    frames = traceback.extract_tb(err.__traceback__) if err.__traceback__ is not None else []
+    trace_summary = " -> ".join(
+        f"{os.path.basename(frame.filename)}:{frame.lineno}:{frame.name}" for frame in frames[-5:]
+    )
+    print(
+        f"[flow-browser-api] error context={context} exc={type(err).__name__} trace={trace_summary}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def _ensure_dir(path: pathlib.Path, mode: int = 0o700) -> pathlib.Path:
     path.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
@@ -333,11 +349,16 @@ class FlowBrowserApiService:
         self.clock = clock
         self.quote_ttl_seconds = quote_ttl_seconds
         self._thread_lock = threading.Lock()
+        self._last_cleanup_monotonic = time.monotonic()
         self._init_quotes_table()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.ledger.db_path), timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     def _init_quotes_table(self) -> None:
@@ -403,6 +424,7 @@ class FlowBrowserApiService:
                 )
                 raise ApiHttpError(status, err.code, state=state, not_submitted=True) from err
             except Exception as err:
+                _log_sanitized_exception("handle_quote", err)
                 raise ApiHttpError(503, "BROWSER_UNAVAILABLE", not_submitted=True) from err
 
         credits = _parse_finite_non_neg(result.credits)
@@ -412,6 +434,7 @@ class FlowBrowserApiService:
 
         now_iso = str(self.clock())
         now_dt = _parse_iso_utc(now_iso) or dt.datetime.now(dt.timezone.utc)
+        now_utc_iso = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
         expires_dt = _parse_iso_utc(result.expires_at) if result.expires_at is not None else None
         if expires_dt is None:
             expires_dt = now_dt + dt.timedelta(seconds=self.quote_ttl_seconds)
@@ -434,6 +457,10 @@ class FlowBrowserApiService:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM flow_quotes WHERE used_by_attempt_id IS NULL AND expires_at < ?",
+                (now_utc_iso,),
+            )
             conn.execute(
                 """
                 INSERT INTO flow_quotes(
@@ -464,6 +491,8 @@ class FlowBrowserApiService:
             raise
         finally:
             conn.close()
+
+        self._maybe_cleanup_expired_artifacts()
 
         payload: dict[str, Any] = {
             "channel": channel,
@@ -586,6 +615,7 @@ class FlowBrowserApiService:
                     verify_media_file(img_path, "image")
                 except MediaValidationError as err:
                     self._release_unused_quote(quote_id, attempt_id)
+                    shutil.rmtree(input_dir, ignore_errors=True)
                     raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
                 image_paths.append((role, img_path))
 
@@ -645,6 +675,7 @@ class FlowBrowserApiService:
                 result = self.driver.submit(submit_req)
             except UiDriverError as err:
                 if err.not_submitted:
+                    shutil.rmtree(input_dir, ignore_errors=True)
                     self.ledger.update(
                         attempt_id,
                         status="failed",
@@ -667,8 +698,9 @@ class FlowBrowserApiService:
                     error=err.code,
                 )
                 return 202, self._serialize_task(updated)
-            except Exception:
+            except Exception as err:
                 # 驱动在点击期间发生未知异常：可能已触发官方生成，必须置 unknown，绝不标记未提交！
+                _log_sanitized_exception("handle_create_task", err)
                 updated = self.ledger.update(
                     attempt_id,
                     status="unknown",
@@ -737,7 +769,8 @@ class FlowBrowserApiService:
                     error=err.code,
                 )
                 return 200, self._serialize_task(updated)
-            except Exception:
+            except Exception as err:
+                _log_sanitized_exception("handle_cancel_task", err)
                 updated = self.ledger.update(
                     fresh["task_id"],
                     status="unknown" if fresh["status"] == "submitting" else fresh["status"],
@@ -951,7 +984,8 @@ class FlowBrowserApiService:
                 error=err.code,
             )
             return self._serialize_task(updated)
-        except Exception:
+        except Exception as err:
+            _log_sanitized_exception("query_driver", err)
             next_status = "unknown" if row["status"] == "submitting" else row["status"]
             updated = self.ledger.update(
                 row["task_id"],
@@ -1065,13 +1099,81 @@ class FlowBrowserApiService:
         dest_path = dest_dir / f"output{ext}"
         tmp_path = dest_dir / f"output{ext}.tmp"
         if resolved != dest_path:
-            shutil.copy2(resolved, tmp_path)
-            os.chmod(tmp_path, 0o600)
-            tmp_path.replace(dest_path)
+            try:
+                tmp_path.unlink(missing_ok=True)
+                same_device = resolved.stat().st_dev == dest_dir.stat().st_dev
+                if same_device:
+                    try:
+                        # 同卷优先硬链接 + 原子替换，避免长期占用双份视频磁盘空间且不破坏原 staged 路径。
+                        os.link(resolved, tmp_path)
+                    except OSError:
+                        shutil.copy2(resolved, tmp_path)
+                else:
+                    shutil.copy2(resolved, tmp_path)
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, dest_path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
         actual_sha = sha256_file(dest_path)
         if actual_sha != facts["sha256"]:
+            dest_path.unlink(missing_ok=True)
             raise MediaValidationError("Post-copy SHA-256 mismatch")
         return dest_path, mime_type, actual_sha
+
+    def cleanup_expired_artifacts(
+        self,
+        *,
+        retention_days: int = DEFAULT_ARTIFACT_RETENTION_DAYS,
+    ) -> dict[str, int]:
+        """Remove `media/<attempt_id>` and `ui_attempts/*.json` for terminal tasks older than `retention_days`.
+
+        Preserves `tasks.db` ledger rows intact for anti-double-spend and audit history.
+        """
+        if retention_days < 0:
+            raise ValueError(f"retention_days must be >= 0, got {retention_days!r}")
+        now_dt = _parse_iso_utc(str(self.clock())) or dt.datetime.now(dt.timezone.utc)
+        cutoff_dt = now_dt - dt.timedelta(days=retention_days)
+        attempts_dir = (self.ledger.db_path.parent / "ui_attempts").resolve()
+        removed_media_dirs = 0
+        removed_attempt_files = 0
+
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT task_id, updated_at FROM external_tasks WHERE status IN ('succeeded', 'failed', 'cancelled')"
+            ).fetchall()
+        finally:
+            conn.close()
+
+        for row in rows:
+            updated_dt = _parse_iso_utc(row["updated_at"])
+            if updated_dt is None or updated_dt > cutoff_dt:
+                continue
+            attempt_id = _parse_opaque_id(row["task_id"])
+            if attempt_id is None:
+                continue
+            media_dir = self.media_root / attempt_id
+            if _path_within(self.media_root, media_dir) and media_dir.is_dir():
+                shutil.rmtree(media_dir, ignore_errors=True)
+                removed_media_dirs += 1
+            digest = sha256_bytes(attempt_id.encode("utf-8"))[:28]
+            meta_file = attempts_dir / f"{digest}.json"
+            if _path_within(attempts_dir, meta_file) and meta_file.is_file():
+                with contextlib.suppress(OSError):
+                    meta_file.unlink()
+                    removed_attempt_files += 1
+
+        self._last_cleanup_monotonic = time.monotonic()
+        return {
+            "removed_media_dirs": removed_media_dirs,
+            "removed_attempt_files": removed_attempt_files,
+        }
+
+    def _maybe_cleanup_expired_artifacts(self) -> None:
+        if time.monotonic() - self._last_cleanup_monotonic < ARTIFACT_CLEANUP_INTERVAL_SECONDS:
+            return
+        self.cleanup_expired_artifacts()
 
     @staticmethod
     def _serialize_task(row: dict[str, Any]) -> dict[str, Any]:
@@ -1120,9 +1222,11 @@ class _FlowUdsHttpServer(socketserver.ThreadingUnixStreamServer):
         socket_path: pathlib.Path,
         service: FlowBrowserApiService,
         socket_mode: int = 0o666,
+        max_concurrent_connections: int = MAX_CONCURRENT_UDS_CONNECTIONS,
     ) -> None:
         self.socket_path = socket_path
         self.service = service
+        self._conn_semaphore = threading.BoundedSemaphore(max(1, int(max_concurrent_connections)))
         _ensure_dir(socket_path.parent, 0o755)
         if socket_path.exists():
             st = socket_path.lstat()
@@ -1131,6 +1235,22 @@ class _FlowUdsHttpServer(socketserver.ThreadingUnixStreamServer):
             socket_path.unlink()
         super().__init__(str(socket_path), _FlowUdsRequestHandler)
         os.chmod(socket_path, socket_mode)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_semaphore.acquire(timeout=5.0):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_semaphore.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
 
     def server_close(self) -> None:
         super().server_close()
@@ -1141,6 +1261,7 @@ class _FlowUdsHttpServer(socketserver.ThreadingUnixStreamServer):
 
 class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = UDS_REQUEST_TIMEOUT_SECONDS
     server: _FlowUdsHttpServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1237,7 +1358,8 @@ class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"code": "INVALID_INPUT"})
         except ApiHttpError as err:
             self._send_json(err.status, err.to_body())
-        except Exception:
+        except Exception as err:
+            _log_sanitized_exception("http_dispatch", err)
             self._send_json(500, {"code": "INTERNAL_ERROR"})
 
     def do_GET(self) -> None:  # noqa: N802
@@ -1337,6 +1459,7 @@ def main(argv: list[str] | None = None) -> int:
         ledger = TaskLedger(state_dir / "tasks.db")
         driver = load_real_ui_driver(state_dir=state_dir, media_root=media_root, profile=args.profile)
         service = FlowBrowserApiService(ledger=ledger, driver=driver, media_root=media_root)
+        service.cleanup_expired_artifacts()
         server = FlowBrowserUdsServer(socket_path=socket_path, service=service, socket_mode=args.socket_mode)
 
         def _stop(_signum: int, _frame: Any) -> None:

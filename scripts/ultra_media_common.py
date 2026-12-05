@@ -153,6 +153,11 @@ class TaskLedger:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        # 先设 busy_timeout 再启用 WAL 与 FULL 落盘，防止并发锁竞争与容器异常断电导致账本回退双扣。
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
         try:
             yield conn
         finally:
@@ -331,13 +336,19 @@ def verify_media_file(path: pathlib.Path, expected_kind: str) -> dict[str, Any]:
     size = path.stat().st_size
     if size < 32:
         raise MediaValidationError(f"Media file is empty or truncated ({size} bytes): {path}")
-    head = path.read_bytes()[:64]
+    with path.open("rb") as fh:
+        head = fh.read(64)
     ext = path.suffix.lower()
 
     if expected_kind == "video":
-        if len(head) < 12 or head[4:8] != b"ftyp":
-            raise MediaValidationError(f"File is not a valid MP4 (missing ftyp box): {path}")
-        mime_type = "video/mp4"
+        if ext == ".webm" or head[:4] == b"\x1a\x45\xdf\xa3":
+            if head[:4] != b"\x1a\x45\xdf\xa3":
+                raise MediaValidationError(f"File is not a valid WebM/EBML container: {path}")
+            mime_type = "video/webm"
+        elif len(head) >= 12 and head[4:8] == b"ftyp":
+            mime_type = "video/mp4"
+        else:
+            raise MediaValidationError(f"File is not a valid MP4 or WebM video container: {path}")
     elif expected_kind == "audio":
         if ext == ".wav" or head[:4] == b"RIFF":
             if head[:4] != b"RIFF" or head[8:12] != b"WAVE":

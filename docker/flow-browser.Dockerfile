@@ -72,6 +72,7 @@ RUN groupadd -g 1002 flowbrowser \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /var/lib/frame-flow/home \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /var/lib/frame-flow/xdg \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /var/lib/frame-flow/xdg/config \
+    && install -d -o flowbrowser -g flowbrowser -m 0700 /var/lib/frame-flow/cache \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /run/flow-browser \
     && install -d -o flowbrowser -g flowbrowser -m 0700 /run/flow-vnc \
     && install -d -o flowbrowser -g flowbrowser -m 0755 /run/frame-flow-api
@@ -106,7 +107,7 @@ ENV PYTHONUNBUFFERED=1 \
     FLOW_BROWSER_API_SOCKET=/run/frame-flow-api/flow.sock \
     HOME=/var/lib/frame-flow/home \
     XDG_CONFIG_HOME=/var/lib/frame-flow/xdg/config \
-    XDG_CACHE_HOME=/tmp/flow-browser-cache \
+    XDG_CACHE_HOME=/var/lib/frame-flow/cache \
     XDG_RUNTIME_DIR=/run/flow-browser \
     DISPLAY=:99
 

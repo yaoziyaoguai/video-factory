@@ -52,7 +52,7 @@ jobs:
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run contracts:check && python contracts/agent/v1/verify-openapi.py
       - run: npm test
-      - run: bash -n scripts/deploy-frame.sh && bash -n scripts/smoke-frame-release.sh && bash -n scripts/acr-pull-frame.sh && node --check scripts/smoke-creative-container.mjs
+      - run: bash -n scripts/deploy-frame.sh && bash -n scripts/smoke-frame-release.sh && bash -n scripts/acr-pull-frame.sh && bash -n docker/flow-browser-entrypoint.sh && bash -n scripts/flow_browser_login.sh && node --check scripts/smoke-creative-container.mjs
       - name: Free runner disk space for multi-image build
         # GitHub 官方托管 Runner 惯例：移除预装但本流水线用不到的大目录，为首次
         # 冷构建 3GB frame-base + 双发布镜像 + 演练旧镜像腾出 ~18GB，不影响构建工具链。
@@ -190,15 +190,16 @@ jobs:
             mv frame-images.tar.gz "frame-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
           fi
       # 密码不进入 ssh-action 的 envs（会以 export 形式落进远端命令行 argv）：
-      # 先在工作目录落 0600 文件（scp 的 source 相对工作目录选取），经 scp 传到 ECS，
-      # 远端脚本以 /tmp/frame-acr-password 路径引用；绝不进入 artifact、控制台或命令参数。
+      # 先在工作目录落 0600 唯一名文件（scp 的 source 相对工作目录选取），经 scp 传到 ECS，
+      # 远端脚本以 /tmp/frame-acr-password-${DEPLOY_RUN} 引用并在 trap 中清理；绝不进入 artifact、控制台或命令参数。
       - name: Stage the registry password file
         if: steps.latest.outputs.current == 'true' && needs.verify.outputs.transport == 'acr'
         env:
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
-          install -m 600 /dev/null "frame-acr-password"
-          printf '%s' "$ACR_PASSWORD" > "frame-acr-password"
+          pw_file="frame-acr-password-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          install -m 600 /dev/null "$pw_file"
+          printf '%s' "$ACR_PASSWORD" > "$pw_file"
       - uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
         if: steps.latest.outputs.current == 'true'
         with:
@@ -225,7 +226,7 @@ jobs:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: "frame-acr-password"
+          source: "frame-acr-password-${{ github.run_id }}-${{ github.run_attempt }}"
           target: /tmp
           command_timeout: 5m
       - uses: appleboy/ssh-action@2ead5e36573f08b82fbfce1504f1a4b05a647c6f
@@ -238,7 +239,7 @@ jobs:
           ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
           ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD_FILE: /tmp/frame-acr-password
+          ACR_PASSWORD_FILE: /tmp/frame-acr-password-${{ github.run_id }}-${{ github.run_attempt }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
@@ -251,7 +252,7 @@ jobs:
             bundle_path="/tmp/video-factory-release-${DEPLOY_RUN}.bundle"
             image="/tmp/frame-${DEPLOY_RUN}.tar.gz"
             export RELEASE_MANIFEST="/tmp/frame-release-${DEPLOY_RUN}.json"
-            acr_password_file="${ACR_PASSWORD_FILE:-/nonexistent}"
+            acr_password_file="${ACR_PASSWORD_FILE:-/tmp/frame-acr-password-${DEPLOY_RUN}}"
             trap 'rm -f "$bundle_path" "$image" "$RELEASE_MANIFEST" "$acr_password_file"' EXIT
             exec 9>/var/lock/video-factory-deploy.lock
             flock -w 2400 9

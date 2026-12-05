@@ -44,12 +44,9 @@ for _p in (str(REPO_ROOT), str(SCRIPT_DIR)):
 
 from scripts.flow_browser_contract import (  # noqa: E402
     CHANNEL_TO_UNIT,
-    FLOW_MODEL_DISPLAY_NAMES,
     FLOW_MUSIC_MODEL_IDS,
     FLOW_VIDEO_MODEL_IDS,
     OPAQUE_ID_RE,
-    VALID_ERROR_CODES,
-    VALID_TASK_STATES,
     FlowUiDriver,
     UiCancelRequest,
     UiDriverError,
@@ -278,10 +275,6 @@ _OUTPUT_COUNT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\boutputs?\s*[:：=]?\s*([1-8])\b", re.IGNORECASE),
     re.compile(r"\b([1-8])\s*(?:outputs?|variations?|videos?|tracks?)\b", re.IGNORECASE),
     re.compile(r"(?:产出数量|生成份数|单次产出)\s*[:：]?\s*([1-8])\b"),
-)
-_CARD_TASK_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:task|job|generation|receipt|clip|track)[_-]?id\s*[:：=#]?\s*([A-Za-z0-9][A-Za-z0-9._:-]{2,95})\b", re.IGNORECASE),
-    re.compile(r"^card[:_-]([A-Za-z0-9][A-Za-z0-9._:-]{2,95})$", re.IGNORECASE),
 )
 
 _CONTENT_TYPE_BY_EXT: dict[tuple[str, str], str] = {
@@ -1844,6 +1837,22 @@ def _extract_observed_balance(snapshot: Mapping[str, Any]) -> int | float | None
     return None
 
 
+_STDERR_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_STDERR_SECRET_RE = re.compile(
+    r"(?:cookie|token|secret|password|authorization|signature)\s*[:=]\s*\S+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_stderr_snippet(raw: str, limit: int = 240) -> str:
+    cleaned = _STDERR_URL_RE.sub("<redacted-url>", raw)
+    cleaned = _STDERR_SECRET_RE.sub("<redacted>", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > limit:
+        return cleaned[:limit] + "..."
+    return cleaned
+
+
 class OfficialFlowUiDriver:
     """Drives the persistent Chromium sidecar through visible X11 + AT-SPI2 controls only."""
 
@@ -1876,6 +1885,7 @@ class OfficialFlowUiDriver:
         self._page_ready_timeout_s = page_ready_timeout_s
         self._download_timeout_s = download_timeout_s
         self._atspi_timeout_s = atspi_timeout_s
+        self._cached_chrome_pid: int | None = None
 
     def _channel_url(self, channel: str) -> str:
         if channel not in self._urls:
@@ -1906,9 +1916,40 @@ class OfficialFlowUiDriver:
         env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime_dir}/bus")
         return env
 
+    def _is_cached_chrome_pid_alive(self, pid: int) -> bool:
+        pid_dir = pathlib.Path("/proc") / str(pid)
+        try:
+            status_text = (pid_dir / "status").read_text(encoding="utf-8", errors="replace")
+            state = ""
+            for line in status_text.splitlines():
+                if line.startswith("State:"):
+                    state = line.split(":", 1)[1].strip()[:1]
+                    break
+            if not state or state == "Z":
+                return False
+            raw = (pid_dir / "cmdline").read_bytes()
+        except OSError:
+            return False
+        tokens = raw.replace(b"\0", b" ").decode("utf-8", errors="replace").split()
+        if not tokens:
+            return False
+        exe = os.path.basename(tokens[0]).lower()
+        marker = f"--user-data-dir={self._profile_dir}"
+        return (
+            "chrom" in exe
+            and "crashpad" not in exe
+            and marker in tokens
+            and not any(tok.startswith("--type=") for tok in tokens)
+        )
+
     def _ensure_browser_alive(self, *, not_submitted: bool) -> None:
-        if not browser_main_pids(self._profile_dir):
+        if self._cached_chrome_pid is not None and self._is_cached_chrome_pid_alive(self._cached_chrome_pid):
+            return
+        pids = browser_main_pids(self._profile_dir)
+        if not pids:
+            self._cached_chrome_pid = None
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+        self._cached_chrome_pid = pids[0]
 
     def _run_atspi(self, *args: str, not_submitted: bool) -> dict[str, Any]:
         try:
@@ -1920,13 +1961,22 @@ class OfficialFlowUiDriver:
                 timeout=self._atspi_timeout_s,
                 check=False,
             )
+            if proc.returncode != 0:
+                snippet = _sanitize_stderr_snippet(proc.stderr or "")
+                if snippet:
+                    cmd_name = args[0] if args else "unknown"
+                    print(
+                        f"[flow-browser-ui] atspi_failed cmd={cmd_name} rc={proc.returncode} stderr={snippet}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             raw = proc.stdout.strip()
             if not raw:
                 raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
             data = json.loads(raw.splitlines()[-1])
-        except (subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
-        if not data.get("ok"):
+        if proc.returncode != 0 or not data.get("ok"):
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
         return data
 
@@ -1934,47 +1984,69 @@ class OfficialFlowUiDriver:
         self._ensure_browser_alive(not_submitted=not_submitted)
         return self._run_atspi("snapshot", not_submitted=not_submitted)
 
-    def _paste_text(self, text: str) -> None:
+    def _paste_text(self, text: str, *, not_submitted: bool = True) -> None:
         env = self._ui_env()
-        subprocess.run(
-            ["xclip", "-selection", "clipboard"],
-            input=text.encode("utf-8"),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            timeout=5,
-            check=True,
-        )
-        subprocess.run(
-            ["xdotool", "key", "--clearmodifiers", "ctrl+a", "BackSpace", "ctrl+v"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            timeout=5,
-            check=True,
-        )
+        try:
+            subprocess.run(
+                ["xclip", "-selection", "clipboard"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=5,
+                check=True,
+            )
+            subprocess.run(
+                ["xdotool", "key", "--clearmodifiers", "ctrl+a", "BackSpace", "ctrl+v"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=5,
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
 
-    def _click_bbox(self, bbox: list[Any]) -> None:
+    def _move_mouse(self, x: int, y: int, *, not_submitted: bool = True) -> None:
+        try:
+            subprocess.run(
+                ["xdotool", "mousemove", str(int(x)), str(int(y))],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=self._ui_env(),
+                timeout=5,
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
+
+    def _click_bbox(self, bbox: list[Any], *, not_submitted: bool = True) -> None:
         cx = int(bbox[0]) + int(bbox[2]) // 2
         cy = int(bbox[1]) + int(bbox[3]) // 2
-        subprocess.run(
-            ["xdotool", "mousemove", str(cx), str(cy), "click", "1"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=self._ui_env(),
-            timeout=5,
-            check=True,
-        )
+        try:
+            subprocess.run(
+                ["xdotool", "mousemove", str(cx), str(cy), "click", "1"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=self._ui_env(),
+                timeout=5,
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
 
-    def _press_escape(self) -> None:
-        subprocess.run(
-            ["xdotool", "key", "--clearmodifiers", "Escape"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=self._ui_env(),
-            timeout=5,
-            check=True,
-        )
+    def _press_escape(self, *, not_submitted: bool = True) -> None:
+        try:
+            subprocess.run(
+                ["xdotool", "key", "--clearmodifiers", "Escape"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=self._ui_env(),
+                timeout=5,
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
 
     def _click_control(self, ctrl: Mapping[str, Any], *, not_submitted: bool, submitting: bool = False) -> None:
         if "receipt_id" in ctrl:
@@ -2001,14 +2073,14 @@ class OfficialFlowUiDriver:
             raise UiDriverError("BROWSER_UNAVAILABLE", state="unknown", not_submitted=False)
         bbox = ctrl.get("bbox")
         if isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0:
-            self._click_bbox(bbox)
+            self._click_bbox(bbox, not_submitted=not_submitted)
             return
         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
 
     def _close_settings_popover(self, snap: dict[str, Any], *, not_submitted: bool) -> dict[str, Any]:
         if not _is_settings_popover_open(snap):
             return snap
-        self._press_escape()
+        self._press_escape(not_submitted=not_submitted)
         deadline = time.monotonic() + 1.5
         first_poll = True
         while True:
@@ -2117,7 +2189,7 @@ class OfficialFlowUiDriver:
                 valid_matches.append(item)
 
         if len(valid_matches) != 1:
-            self._press_escape()
+            self._press_escape(not_submitted=True)
             snap = self._snapshot(not_submitted=True)
             self._close_settings_popover(snap, not_submitted=True)
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
@@ -2142,7 +2214,7 @@ class OfficialFlowUiDriver:
                 break
 
         if not menu_closed:
-            self._press_escape()
+            self._press_escape(not_submitted=True)
             snap = self._snapshot(not_submitted=True)
             self._close_settings_popover(snap, not_submitted=True)
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
@@ -2154,31 +2226,45 @@ class OfficialFlowUiDriver:
         snap: dict[str, Any],
         *,
         not_submitted: bool,
+        refresh_before_click: bool = False,
     ) -> tuple[int | float | None, dict[str, Any]]:
         direct_bal = _extract_observed_balance(snap)
         if direct_bal is not None:
             return direct_bal, snap
 
-        controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
-        acct_btn = next(
-            (
-                c
-                for c in controls
-                if c.get("role") in ("button", "push button")
-                and "enabled" in c.get("states", [])
-                and any(
-                    kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
-                    for kw in ("账号详情", "account details", "google account")
-                )
-            ),
-            None,
-        )
+        def _find_acct_btn(cur_snap: Mapping[str, Any]) -> Mapping[str, Any] | None:
+            cur_controls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
+            return next(
+                (
+                    c
+                    for c in cur_controls
+                    if c.get("role") in ("button", "push button")
+                    and "enabled" in c.get("states", [])
+                    and any(
+                        kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
+                        for kw in ("账号详情", "account details", "google account")
+                    )
+                ),
+                None,
+            )
+
+        acct_btn = _find_acct_btn(snap)
         if acct_btn is None:
             return None, snap
+        if refresh_before_click:
+            # 下载等页面交互后会改变无障碍树索引，点击账号按钮前先刷新一次快照避免误点。
+            snap = self._snapshot(not_submitted=not_submitted)
+            direct_bal = _extract_observed_balance(snap)
+            if direct_bal is not None:
+                return direct_bal, snap
+            acct_btn = _find_acct_btn(snap)
+            if acct_btn is None:
+                return None, snap
 
         self._click_control(acct_btn, not_submitted=not_submitted)
         panel_snap = snap
         bal: int | float | None = None
+        outer_failed = False
         try:
             deadline = time.monotonic() + 1.5
             first_poll = True
@@ -2190,26 +2276,34 @@ class OfficialFlowUiDriver:
                 bal = _extract_observed_balance(panel_snap)
                 if bal is not None or time.monotonic() >= deadline:
                     break
+        except BaseException:
+            outer_failed = True
+            raise
         finally:
-            panel_controls = [c for c in panel_snap.get("controls", []) if isinstance(c, Mapping)]
-            close_btn = next(
-                (
-                    c
-                    for c in panel_controls
-                    if c.get("role") in ("button", "push button")
-                    and "enabled" in c.get("states", [])
-                    and any(
-                        kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
-                        for kw in ("关闭账号面板", "close account", "关闭账号")
-                    )
-                ),
-                None,
-            )
-            if close_btn is not None:
-                self._click_control(close_btn, not_submitted=not_submitted)
-            else:
-                self._press_escape()
-            snap = self._snapshot(not_submitted=not_submitted)
+            try:
+                panel_controls = [c for c in panel_snap.get("controls", []) if isinstance(c, Mapping)]
+                close_btn = next(
+                    (
+                        c
+                        for c in panel_controls
+                        if c.get("role") in ("button", "push button")
+                        and "enabled" in c.get("states", [])
+                        and any(
+                            kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
+                            for kw in ("关闭账号面板", "close account", "关闭账号")
+                        )
+                    ),
+                    None,
+                )
+                if close_btn is not None:
+                    self._click_control(close_btn, not_submitted=not_submitted)
+                else:
+                    self._press_escape(not_submitted=not_submitted)
+                snap = self._snapshot(not_submitted=not_submitted)
+            except UiDriverError:
+                # 外层已因浏览器/AT-SPI 异常中断时，关闭面板引发的二次异常不可覆盖原始异常。
+                if not outer_failed:
+                    raise
         return bal, snap
 
     def _navigate_to_channel(
@@ -2218,12 +2312,34 @@ class OfficialFlowUiDriver:
         *,
         preserve_if_same_origin: bool,
         not_submitted: bool,
+        expected_project_id: str | None = None,
     ) -> dict[str, Any]:
-        target_url = self._channel_url(channel)
+        base_url = self._channel_url(channel)
+        valid_project_id = (
+            expected_project_id
+            if channel == "flow_video"
+            and isinstance(expected_project_id, str)
+            and re.fullmatch(r"[A-Za-z0-9_-]+", expected_project_id)
+            else None
+        )
+        target_url = (
+            urllib.parse.urljoin(base_url, f"project/{valid_project_id}")
+            if valid_project_id is not None
+            else base_url
+        )
+
+        def _snap_on_target(cur_snap: Mapping[str, Any]) -> bool:
+            raw = cur_snap.get("address_url")
+            cur = raw if isinstance(raw, str) else ""
+            if not cur_snap.get("has_document"):
+                return False
+            if valid_project_id is not None:
+                route = _project_route(cur_snap)
+                return route is not None and route[0] == valid_project_id
+            return _url_matches_channel(cur, base_url)
+
         snap = self._snapshot(not_submitted=not_submitted)
-        raw_cur = snap.get("address_url")
-        current_url = raw_cur if isinstance(raw_cur, str) else ""
-        if preserve_if_same_origin and _url_matches_channel(current_url, target_url) and snap.get("has_document"):
+        if preserve_if_same_origin and _snap_on_target(snap) and not snap.get("doc_busy"):
             return snap
 
         # 跨渠道切换优先复用已打开的目标渠道标签（如已有项目页标签），避免重复新开首页标签
@@ -2234,23 +2350,17 @@ class OfficialFlowUiDriver:
                 has_valid_bbox = isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0
                 clicked_bbox = False
                 if not tab_res.get("do_action") and has_valid_bbox:
-                    self._click_bbox(bbox)
+                    self._click_bbox(bbox, not_submitted=not_submitted)
                     clicked_bbox = True
                 tab_start = time.monotonic()
                 tab_deadline = tab_start + 3.0
                 while time.monotonic() < tab_deadline:
                     time.sleep(0.2)
                     tab_snap = self._snapshot(not_submitted=not_submitted)
-                    raw_tab_url = tab_snap.get("address_url")
-                    cur = raw_tab_url if isinstance(raw_tab_url, str) else ""
-                    if (
-                        tab_snap.get("has_document")
-                        and not tab_snap.get("doc_busy")
-                        and _url_matches_channel(cur, target_url)
-                    ):
+                    if _snap_on_target(tab_snap) and not tab_snap.get("doc_busy"):
                         return tab_snap
                     if not clicked_bbox and has_valid_bbox and (time.monotonic() - tab_start) >= 0.6:
-                        self._click_bbox(bbox)
+                        self._click_bbox(bbox, not_submitted=not_submitted)
                         clicked_bbox = True
 
         browser_bin = detect_browser(os.environ.get("FLOW_BROWSER_CHANNEL"))
@@ -2258,14 +2368,17 @@ class OfficialFlowUiDriver:
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
 
         # 通过 Chromium 原生 ProcessSingleton 在同一常驻实例的前台标签页打开目标官方 URL（无 CDP，不依赖窗口焦点状态）
-        subprocess.run(
-            [browser_bin, f"--user-data-dir={self._profile_dir}", target_url],
-            env=self._ui_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                [browser_bin, f"--user-data-dir={self._profile_dir}", target_url],
+                env=self._ui_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
 
         deadline = time.monotonic() + self._page_ready_timeout_s
         last_snap = snap
@@ -2277,10 +2390,18 @@ class OfficialFlowUiDriver:
             if (
                 last_snap.get("has_document")
                 and not last_snap.get("doc_busy")
-                and (_url_matches_channel(cur, target_url) or _is_google_auth_url(cur))
+                and (_snap_on_target(last_snap) or _is_google_auth_url(cur))
             ):
                 if len(last_snap.get("texts", [])) >= 1 or _is_google_auth_url(cur):
                     return last_snap
+        raw_final_url = last_snap.get("address_url")
+        final_url = raw_final_url if isinstance(raw_final_url, str) else ""
+        if (
+            not last_snap.get("has_document")
+            or last_snap.get("doc_busy")
+            or not (_snap_on_target(last_snap) or _is_google_auth_url(final_url))
+        ):
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
         return last_snap
 
     def _ensure_settings_and_apply_parameters(
@@ -2479,7 +2600,7 @@ class OfficialFlowUiDriver:
                 if not activated:
                     bbox = model_ctrl.get("bbox")
                     if isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0:
-                        self._click_bbox(bbox)
+                        self._click_bbox(bbox, not_submitted=True)
                         for i in range(6):
                             if i > 0:
                                 time.sleep(0.2)
@@ -2546,12 +2667,6 @@ class OfficialFlowUiDriver:
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
         return matched[0]
 
-    def _find_generate_button(self, snap: Mapping[str, Any]) -> Mapping[str, Any]:
-        ctrl = _find_generate_control(snap)
-        if ctrl is None:
-            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-        return ctrl
-
     def _wait_for_generate_button(
         self, snap: dict[str, Any], *, timeout_s: float = 2.5
     ) -> tuple[Mapping[str, Any], dict[str, Any]]:
@@ -2573,8 +2688,8 @@ class OfficialFlowUiDriver:
         self._run_atspi("act", str(int(entry["index"])), "focus", not_submitted=True)
         bbox = entry.get("bbox")
         if isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0:
-            self._click_bbox(bbox)
-        self._paste_text(prompt)
+            self._click_bbox(bbox, not_submitted=True)
+        self._paste_text(prompt, not_submitted=True)
         time.sleep(0.15)
         return self._snapshot(not_submitted=True)
 
@@ -2848,6 +2963,8 @@ class OfficialFlowUiDriver:
                 raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
             if float(live_credits) > float(req.max_credits):
                 raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
+            if obs_before is None:
+                obs_before, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
             if obs_before is not None and float(obs_before) < float(live_credits):
                 raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
 
@@ -2906,6 +3023,11 @@ class OfficialFlowUiDriver:
         while time.monotonic() < deadline:
             time.sleep(0.3)
             post_snap = self._snapshot(not_submitted=False)
+            if req.channel == "flow_video" and not meta_record.get("project_id"):
+                post_project = _project_route(post_snap)
+                if post_project:
+                    meta_record["project_id"] = post_project[0]
+                    self._save_attempt_meta(req.attempt_id, meta_record)
             bound_id, target_card = self._resolve_bound_card(
                 post_snap,
                 attempt_id=req.attempt_id,
@@ -2932,7 +3054,11 @@ class OfficialFlowUiDriver:
         obs_after = _extract_observed_balance(post_snap)
         if target_card is None:
             if observed_page_fail is not None:
+                if obs_after is None:
+                    obs_after, post_snap = self._read_balance_from_account_panel(post_snap, not_submitted=False)
                 meta_record["submit_page_failure_code"] = observed_page_fail
+                if obs_after is not None:
+                    meta_record["observed_balance_after"] = obs_after
                 self._save_attempt_meta(req.attempt_id, meta_record)
                 return UiTaskResult(
                     state="failed",
@@ -2961,9 +3087,16 @@ class OfficialFlowUiDriver:
                 channel=req.channel,
             )
             meta_record["staged_media_path"] = str(staged_path)
-            meta_record["observed_balance_after"] = obs_after
             meta_record["content_type"] = content_type
+            meta_record["observed_balance_after"] = obs_after
             self._save_attempt_meta(req.attempt_id, meta_record)
+            if obs_after is None:
+                obs_after, post_snap = self._read_balance_from_account_panel(
+                    post_snap, not_submitted=False, refresh_before_click=True
+                )
+                if obs_after is not None:
+                    meta_record["observed_balance_after"] = obs_after
+                    self._save_attempt_meta(req.attempt_id, meta_record)
             return UiTaskResult(
                 state="succeeded",
                 task_id=bound_id,
@@ -2976,6 +3109,12 @@ class OfficialFlowUiDriver:
             )
 
         state = c_status["state"]
+        if state == "failed":
+            if obs_after is None:
+                obs_after, post_snap = self._read_balance_from_account_panel(post_snap, not_submitted=False)
+            if obs_after is not None:
+                meta_record["observed_balance_after"] = obs_after
+                self._save_attempt_meta(req.attempt_id, meta_record)
         if state == "unknown" and target_card.get("is_grid_tile"):
             state = "submitted"
         return UiTaskResult(
@@ -2989,11 +3128,11 @@ class OfficialFlowUiDriver:
         )
 
     def _renamed_video_download(
-        self, req: UiQueryRequest, snap: Mapping[str, Any], meta: dict[str, Any], bound_id: str,
-    ) -> Mapping[str, Any] | None:
+        self, req: UiQueryRequest, snap: dict[str, Any], meta: dict[str, Any], bound_id: str,
+    ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
         prompt = req.prompt
         if prompt is None or not prompt.strip() or meta.get("pre_click_cards_observed") is not True:
-            return None
+            return None, snap
         prefix = hashlib.sha256(prompt.encode()).hexdigest()[:16]
         before = meta.get("pre_click_card_ids")
         if (
@@ -3003,11 +3142,11 @@ class OfficialFlowUiDriver:
             or not all(isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in before)
             or any(cid.startswith(f"tile-{prefix}-") for cid in before)
         ):
-            return None
+            return None, snap
         project = meta.get("project_id")
         route = _project_route(snap)
         if not project or not route or route[0] != project:
-            return None
+            return None, snap
 
         def control(
             page: Mapping[str, Any], roles: tuple[str, ...], labels: tuple[str, ...],
@@ -3029,40 +3168,62 @@ class OfficialFlowUiDriver:
         if route[1] and (route[1] != meta.get("verified_asset_id") or not meta.get("verified_tile_id")):
             back = control(snap, buttons, ("返回按钮，用于前往上一页", "back", "go back"))
             if not back:
-                return None
+                return None, snap
             self._click_control(back, not_submitted=False)
             snap = self._snapshot(not_submitted=False)
             if _project_route(snap) != (project, None):
-                return None
+                return None, snap
             route = (project, None)
 
         selected_tile_id = None
         if route[1] is None:
+            before_set = set(before)
+            downloaded_set = set(meta.get("downloaded_tile_ids") or ())
             cards = snap["cards"]
             ids = [card["card_id"] for card in cards]
-            if len(ids) != len(before) + 1 or len(set(ids)) != len(ids) or not set(before) <= set(ids):
-                return None
-            candidates = [card for card in cards if card["card_id"] not in before]
-            if len(candidates) != 1 or not candidates[0].get("is_grid_tile") or not candidates[0].get("video_thumbnail"):
-                return None
+            if len(set(ids)) != len(ids):
+                return None, snap
+            # 追踪差集以兼容虚拟滚动移除旧卡与多产出/同项目并发新卡；后续进入详情页仍逐项核验完整 prompt 与 8 秒时长。
+            new_ids = [cid for cid in ids if cid not in before_set and cid not in downloaded_set]
+            if not new_ids:
+                return None, snap
+            new_id_set = set(new_ids)
+            candidates = [
+                card for card in cards
+                if card["card_id"] in new_id_set
+                and card.get("is_grid_tile")
+                and card.get("video_thumbnail")
+            ]
+            if not candidates:
+                return None, snap
             card = candidates[0]
             title = card["name"]
             title_hash = hashlib.sha256(title.encode()).hexdigest()[:16]
             if (not title or card["card_id"] != f"tile-{title_hash}-1"
                     or any(cid.startswith(f"tile-{title_hash}-") for cid in before)
                     or sum(c["name"] == title for c in cards) != 1):
-                return None
+                return None, snap
             bbox = card["bbox"]
             if min(bbox[:2]) < 0 or min(bbox[2:]) <= 0:
-                return None
-            # 打开卡片详情的中心点可能被卡内菜单或收费按钮覆盖。
+                return None, snap
             cx, cy = bbox[0] + bbox[2] // 2, bbox[1] + bbox[3] // 2
-            for ctrl in snap["controls"]:
-                if ctrl.get("in_grid"):
-                    x, y, width, height = ctrl["bbox"]
-                    if x <= cx < x + width and y <= cy < y + height:
-                        return None
-            self._click_bbox(bbox)
+
+            def _center_covered(page: Mapping[str, Any]) -> bool:
+                for ctrl in page["controls"]:
+                    if ctrl.get("in_grid"):
+                        x, y, width, height = ctrl["bbox"]
+                        if x <= cx < x + width and y <= cy < y + height:
+                            return True
+                return False
+
+            # 点击前先移至安全空白角 (4, 4) 消除残留 hover 浮层自锁；若中心此前被遮挡则重采一次确认是否已退去。
+            self._move_mouse(4, 4, not_submitted=False)
+            if _center_covered(snap):
+                time.sleep(0.15)
+                snap = self._snapshot(not_submitted=False)
+                if _project_route(snap) != (project, None) or _center_covered(snap):
+                    return None, snap
+            self._click_bbox(bbox, not_submitted=False)
             deadline = time.monotonic() + 3
             while True:
                 snap = self._snapshot(not_submitted=False)
@@ -3073,18 +3234,18 @@ class OfficialFlowUiDriver:
                     break
                 time.sleep(0.2)
             if not route or route[0] != project or not route[1]:
-                return None
+                return None, snap
 
             titles = [c["text"] for c in snap["controls"] if c["role"] == "entry"
                       and c["name"].casefold() in ("可编辑文本", "editable text")]
             if titles != [title]:
-                return None
+                return None, snap
             selected_tile_id = card["card_id"]
 
         if meta.get("verified_asset_id") not in (None, route[1]):
-            return None
+            return None, snap
         if prompt not in snap["history_texts"] or not snap["eight_seconds"]:
-            return None
+            return None, snap
         if selected_tile_id is not None:
             meta["verified_asset_id"] = route[1]
             meta["verified_tile_id"] = selected_tile_id
@@ -3092,17 +3253,17 @@ class OfficialFlowUiDriver:
 
         original = control(snap, ("menu item",), _ORIGINAL_LABELS)
         if original:
-            return original
+            return original, snap
         if any(c.get("in_menu") for c in snap["controls"]):
-            return None
+            return None, snap
         download = control(snap, buttons, ("下载媒体内容", "download media"))
         if not download:
-            return None
+            return None, snap
         self._click_control(download, not_submitted=False)
         menu = self._snapshot(not_submitted=False)
         if _project_route(menu) != route:
-            return None
-        return control(menu, ("menu item",), _ORIGINAL_LABELS)
+            return None, menu
+        return control(menu, ("menu item",), _ORIGINAL_LABELS), menu
 
     def query(self, req: UiQueryRequest) -> UiTaskResult:
         meta_record = self._load_attempt_meta(req.attempt_id)
@@ -3113,6 +3274,7 @@ class OfficialFlowUiDriver:
                     state="succeeded",
                     task_id=req.task_id or meta_record.get("task_id"),
                     credits_quoted=meta_record.get("credits_quoted"),
+                    credits_spent=meta_record.get("credits_spent"),
                     observed_balance_after=meta_record.get("observed_balance_after"),
                     observed_balance_before=meta_record.get("observed_balance_before"),
                     media_path=staged,
@@ -3120,12 +3282,17 @@ class OfficialFlowUiDriver:
                     not_submitted=False,
                 )
 
-        snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=False)
+        project_id = meta_record.get("project_id") if meta_record else None
+        snap = self._navigate_to_channel(
+            req.channel,
+            preserve_if_same_origin=True,
+            not_submitted=False,
+            expected_project_id=project_id if req.channel == "flow_video" else None,
+        )
         check_auth_and_region_gates(snap, not_submitted=False)
         obs_after = _extract_observed_balance(snap)
 
         route = _project_route(snap)
-        project_id = meta_record.get("project_id") if meta_record else None
         task_id = req.task_id or (meta_record.get("task_id") if meta_record else None)
         if req.channel == "flow_video" and project_id != (route[0] if route else None):
             return UiTaskResult(state="unknown", task_id=task_id, not_submitted=False)
@@ -3151,12 +3318,22 @@ class OfficialFlowUiDriver:
                 return UiTaskResult(state="unknown", task_id=bound_id, not_submitted=False)
             grid_binding = target_card.get("is_grid_tile") and target_card.get("video_thumbnail")
         if req.channel == "flow_video" and bound_id and grid_binding:
-            original = self._renamed_video_download(req, snap, meta_record, bound_id) if meta_record else None
+            if meta_record:
+                original, snap = self._renamed_video_download(req, snap, meta_record, bound_id)
+                if obs_after is None:
+                    obs_after = _extract_observed_balance(snap)
+            else:
+                original = None
             c_status = {"state": "succeeded", "code": None, "download_controls": [original]} if original else None
         if c_status is None:
             # 历史查询看到的页面告警可能来自其他提交。
             page_fail = meta_record.get("submit_page_failure_code") if meta_record is not None else None
             if isinstance(page_fail, str):
+                if obs_after is None:
+                    obs_after, snap = self._read_balance_from_account_panel(snap, not_submitted=False)
+                if meta_record is not None and obs_after is not None:
+                    meta_record["observed_balance_after"] = obs_after
+                    self._save_attempt_meta(req.attempt_id, meta_record)
                 return UiTaskResult(
                     state="failed",
                     task_id=bound_id,
@@ -3182,9 +3359,22 @@ class OfficialFlowUiDriver:
             )
             if meta_record is not None:
                 meta_record["staged_media_path"] = str(staged_path)
-                meta_record["observed_balance_after"] = obs_after
                 meta_record["content_type"] = content_type
+                verified_tile = meta_record.get("verified_tile_id")
+                if isinstance(verified_tile, str) and verified_tile:
+                    downloaded_tiles = list(meta_record.get("downloaded_tile_ids") or ())
+                    if verified_tile not in downloaded_tiles:
+                        downloaded_tiles.append(verified_tile)
+                    meta_record["downloaded_tile_ids"] = downloaded_tiles
+                meta_record["observed_balance_after"] = obs_after
                 self._save_attempt_meta(req.attempt_id, meta_record)
+            if obs_after is None:
+                obs_after, snap = self._read_balance_from_account_panel(
+                    snap, not_submitted=False, refresh_before_click=True
+                )
+                if meta_record is not None and obs_after is not None:
+                    meta_record["observed_balance_after"] = obs_after
+                    self._save_attempt_meta(req.attempt_id, meta_record)
             return UiTaskResult(
                 state="succeeded",
                 task_id=bound_id,
@@ -3195,6 +3385,13 @@ class OfficialFlowUiDriver:
                 content_type=content_type,
                 not_submitted=False,
             )
+
+        if c_status["state"] == "failed":
+            if obs_after is None:
+                obs_after, snap = self._read_balance_from_account_panel(snap, not_submitted=False)
+            if meta_record is not None and obs_after is not None:
+                meta_record["observed_balance_after"] = obs_after
+                self._save_attempt_meta(req.attempt_id, meta_record)
 
         return UiTaskResult(
             state=c_status["state"],
@@ -3220,8 +3417,17 @@ class OfficialFlowUiDriver:
         ):
             parameters["format"] = meta_record["requested_format"]
 
-        snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=False)
+        project_id = meta_record.get("project_id") if meta_record else None
+        snap = self._navigate_to_channel(
+            req.channel,
+            preserve_if_same_origin=True,
+            not_submitted=False,
+            expected_project_id=project_id if req.channel == "flow_video" else None,
+        )
         check_auth_and_region_gates(snap, not_submitted=False)
+        obs_after = _extract_observed_balance(snap)
+        obs_before = meta_record.get("observed_balance_before") if meta_record is not None else req.meta.get("observedBalanceBefore")
+        credits_quoted = meta_record.get("credits_quoted") if meta_record is not None else req.meta.get("creditsQuoted")
         bound_id, target_card = self._resolve_bound_card(
             snap,
             attempt_id=req.attempt_id,
@@ -3237,23 +3443,53 @@ class OfficialFlowUiDriver:
                     attempt_id=req.attempt_id,
                     channel=req.channel,
                 )
+                if meta_record is not None:
+                    meta_record["staged_media_path"] = str(staged_path)
+                    meta_record["content_type"] = content_type
+                    if credits_quoted is not None and meta_record.get("credits_quoted") is None:
+                        meta_record["credits_quoted"] = credits_quoted
+                    if obs_before is not None and meta_record.get("observed_balance_before") is None:
+                        meta_record["observed_balance_before"] = obs_before
+                    meta_record["observed_balance_after"] = obs_after
+                    self._save_attempt_meta(req.attempt_id, meta_record)
+                if obs_after is None:
+                    obs_after, snap = self._read_balance_from_account_panel(
+                        snap, not_submitted=False, refresh_before_click=True
+                    )
+                    if meta_record is not None and obs_after is not None:
+                        meta_record["observed_balance_after"] = obs_after
+                        self._save_attempt_meta(req.attempt_id, meta_record)
                 return UiTaskResult(
                     state="succeeded",
                     task_id=bound_id,
+                    credits_quoted=credits_quoted,
+                    observed_balance_before=obs_before,
+                    observed_balance_after=obs_after,
                     media_path=staged_path,
                     content_type=content_type,
                     not_submitted=False,
                 )
             if c_status["state"] == "failed":
+                if obs_after is None:
+                    obs_after, snap = self._read_balance_from_account_panel(snap, not_submitted=False)
+                if meta_record is not None and obs_after is not None:
+                    meta_record["observed_balance_after"] = obs_after
+                    self._save_attempt_meta(req.attempt_id, meta_record)
                 return UiTaskResult(
                     state="failed",
                     task_id=bound_id,
+                    credits_quoted=credits_quoted,
+                    observed_balance_before=obs_before,
+                    observed_balance_after=obs_after,
                     code=c_status["code"],
                     not_submitted=False,
                 )
             return UiTaskResult(
                 state=c_status["state"],
                 task_id=bound_id,
+                credits_quoted=credits_quoted,
+                observed_balance_before=obs_before,
+                observed_balance_after=obs_after,
                 code="CANCEL_UNSAFE",
                 not_submitted=False,
             )
@@ -3261,6 +3497,9 @@ class OfficialFlowUiDriver:
         return UiTaskResult(
             state="unknown",
             task_id=bound_id,
+            credits_quoted=credits_quoted,
+            observed_balance_before=obs_before,
+            observed_balance_after=obs_after,
             code="CANCEL_UNSAFE",
             not_submitted=False,
         )

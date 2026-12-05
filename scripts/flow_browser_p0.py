@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import http.client
 import ipaddress
 import json
 import math
@@ -24,6 +25,7 @@ import pathlib
 import re
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -413,6 +415,28 @@ def graceful_close_browser(*, profile_dir: pathlib.Path, timeout_s: float = 15.0
         "killed_pids": lingering,
         "elapsed_s": round(time.monotonic() - t0, 3),
     }
+
+
+def probe_uds_health(socket_path: pathlib.Path, *, timeout_s: float = 2.0) -> bool:
+    """Probe local UDS API socket via `GET /health` within `timeout_s` (0 TCP)."""
+    if not socket_path.is_socket():
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect(str(socket_path))
+        sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        resp = http.client.HTTPResponse(sock)
+        resp.begin()
+        if resp.status != 200:
+            return False
+        raw = resp.read(4096)
+        payload = json.loads(raw.decode("utf-8"))
+        return isinstance(payload, dict) and payload.get("status") == "ok"
+    except (OSError, http.client.HTTPException, ValueError, UnicodeDecodeError):
+        return False
+    finally:
+        sock.close()
 
 
 def probe_public_homepage(url: str, timeout_s: float = 15.0) -> dict[str, Any]:
@@ -922,10 +946,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if (res["clean_exit"] and not res["forced_kill"]) else 1
         if args.command == "healthcheck":
             rt = inspect_runtime(profile=args.profile, home_override=args.studiowright_home, channel=args.browser_channel)
-            # 常驻侧车必须恰好有一个使用该 profile 的浏览器主进程，且若启用了 UDS 入口则 socket 必须就绪。
+            # 常驻侧车必须恰好有一个使用该 profile 的浏览器主进程，且若启用了 UDS 入口则必须真实响应 /health。
             main_pids = browser_main_pids(pathlib.Path(rt["profile_dir"]))
             api_sock_raw = (os.environ.get("FLOW_BROWSER_API_SOCKET") or "").strip()
-            api_sock_ready = pathlib.Path(api_sock_raw).is_socket() if api_sock_raw else True
+            api_sock_ready = probe_uds_health(pathlib.Path(api_sock_raw), timeout_s=2.0) if api_sock_raw else True
             ok = rt["local_runtime_ready"] and len(main_pids) == 1 and api_sock_ready
             print(
                 json.dumps(

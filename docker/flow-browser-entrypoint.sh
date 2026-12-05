@@ -11,7 +11,7 @@ export FLOW_PROFILE="${FLOW_PROFILE:-cloud-1}"
 export ULTRA_MEDIA_STATE_DIR="${ULTRA_MEDIA_STATE_DIR:-${STUDIOWRIGHT_HOME}/state}"
 export HOME="${HOME:-${STUDIOWRIGHT_HOME}/home}"
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${STUDIOWRIGHT_HOME}/xdg/config}"
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/flow-browser-cache}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${STUDIOWRIGHT_HOME}/cache}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/flow-browser}"
 export DISPLAY="${DISPLAY:-:99}"
 
@@ -46,7 +46,13 @@ prepare_dirs() {
   done
 
   mkdir -p "${FLOW_API_DIR}"
-  chmod 0755 "${FLOW_API_DIR}"
+  if ! chmod 0755 "${FLOW_API_DIR}" 2>/dev/null; then
+    _api_mode="$(stat -c '%a' "${FLOW_API_DIR}" 2>/dev/null || stat -f '%Lp' "${FLOW_API_DIR}" 2>/dev/null || true)"
+    if [ "${_api_mode}" != "755" ] || [ ! -w "${FLOW_API_DIR}" ]; then
+      echo "[flow-browser] ${FLOW_API_DIR} must be mode 0755 and writable by uid=$(id -u) (mode=${_api_mode:-unknown}); run 'sudo bash scripts/flow_browser_login.sh init-host'." >&2
+      exit 1
+    fi
+  fi
 
   # 统一 Chromium 默认下载目录到持久卷 downloads（若旧卷已有目录则原样保留，绝不覆盖用户历史文件）。
   if [ ! -e "${HOME}/Downloads" ] && [ ! -L "${HOME}/Downloads" ]; then
@@ -185,10 +191,28 @@ write_vnc_password() {
   mv -f "${tmp}" "${VNC_PASS_FILE}"
 }
 
-# 进程存在且不是僵尸（子进程尚未被 wait 回收时 kill -0 仍会成功）。
+# 进程存在且不是僵尸（子进程尚未被 wait 回收时 kill -0 仍会成功）；纯 POSIX 读取避免守护循环高频 fork。
 process_alive() {
-  state="$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$1/status" 2>/dev/null || true)"
-  [ -n "${state}" ] && [ "${state}" != "Z" ]
+  _pa_status="${2:-/proc/$1/status}"
+  [ -r "${_pa_status}" ] || return 1
+  while IFS= read -r _pa_line; do
+    case "${_pa_line}" in
+      State:*)
+        _pa_val="${_pa_line#State:}"
+        while :; do
+          case "${_pa_val}" in
+            " "*|"	"*) _pa_val="${_pa_val#?}" ;;
+            *) break ;;
+          esac
+        done
+        case "${_pa_val}" in
+          ""|Z*) return 1 ;;
+          *) return 0 ;;
+        esac
+        ;;
+    esac
+  done < "${_pa_status}"
+  return 1
 }
 
 wait_until() {
@@ -280,6 +304,17 @@ run_daemon() {
   acquire_profile_lock
   BROWSER_BIN="$(resolve_browser_bin)"
   cleanup_stale_chrome_locks
+
+  # 每次常驻启动先清理持久卷旧缓存再重建 0700 目录，避免磁盘膨胀并节省 RAM tmpfs。
+  if [ -d "${XDG_CACHE_HOME}" ]; then
+    for _cache_entry in "${XDG_CACHE_HOME}"/* "${XDG_CACHE_HOME}"/.[!.]* "${XDG_CACHE_HOME}"/..?*; do
+      if [ -e "${_cache_entry}" ] || [ -L "${_cache_entry}" ]; then
+        rm -rf -- "${_cache_entry}"
+      fi
+    done
+  fi
+  mkdir -p "${XDG_CACHE_HOME}"
+  chmod 0700 "${XDG_CACHE_HOME}"
 
   if [ -d "${KEYRING_SECRET_FILE}" ] || [ ! -f "${KEYRING_SECRET_FILE}" ] || [ ! -r "${KEYRING_SECRET_FILE}" ] || [ ! -s "${KEYRING_SECRET_FILE}" ]; then
     echo "[flow-browser] keyring secret ${KEYRING_SECRET_FILE} is missing, a directory, unreadable or empty; run 'bash scripts/flow_browser_login.sh init-host' first (no basic password store fallback)." >&2
@@ -380,7 +415,15 @@ run_daemon() {
       --no-default-browser-check \
       --password-store=gnome-libsecret \
       --restore-last-session \
-      --force-renderer-accessibility
+      --force-renderer-accessibility \
+      --disk-cache-size=33554432 \
+      --media-cache-size=16777216 \
+      --disable-extensions \
+      --disable-background-networking \
+      --disable-component-update \
+      --disable-sync \
+      --metrics-recording-only \
+      --no-pings
     if [ -n "${LAUNCH_URLS}" ]; then
       set -f
       # shellcheck disable=SC2086
@@ -399,7 +442,7 @@ run_daemon() {
           exit 1
         fi
       done
-      sleep 0.5 &
+      sleep 2 &
       SLEEP_PID=$!
       wait "${SLEEP_PID}" 2>/dev/null || true
     done

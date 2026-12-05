@@ -218,6 +218,9 @@ restore() {
 }
 trap restore EXIT
 
+# 切 503 维护页前先做一次只读在途队列预检，避免有任务在跑时引发全站 503 闪断；切 503 后仍保留最终复检。
+docker exec "$container" node -e "$queue_check"
+
 # 正式配置长期监听同一文件。先装好恢复 trap，再切换入口。
 sh "$repo/scripts/frame-release-entry.sh" close
 entry_changed=1
@@ -290,7 +293,119 @@ cmp "$repo/scripts/creative-runner-host.mjs" "$host_script"
 clean_probe_volumes
 printf '%s\n' "$RELEASE_SHA" > "$PROJECT_PATH/.last-successful-release.partial"
 mv "$PROJECT_PATH/.last-successful-release.partial" "$PROJECT_PATH/.last-successful-release"
+cleanup_stale_release_artifacts() {
+  # 仅清理 Frame 自身历史发布遗留容器/备份/未引用旧版 release 镜像，绝不触碰其他项目容器、frame_flow_browser 或任何数据卷。
+  python3 - "$RELEASE_SHA" "$previous" "$backup" "$app_id" "$creative_id" "$old_image" "$old_runner" "$alias" <<'PY'
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+release_sha, cur_previous, cur_backup, app_id, creative_id, old_image, old_runner, creative_alias = sys.argv[1:9]
+
+def docker_out(*args: str) -> str:
+    return subprocess.check_output(["docker", *args], text=True).strip()
+
+all_names = [line.strip() for line in docker_out("ps", "-a", "--format", "{{.Names}}").splitlines() if line.strip()]
+before_candidates: list[tuple[str, str]] = []
+failed_candidates: list[str] = []
+for name in all_names:
+    if name.startswith("video_factory_before_") or name.startswith("video_factory_failed_"):
+        info = json.loads(docker_out("inspect", name))[0]
+        if info.get("State", {}).get("Running"):
+            continue
+        if name.startswith("video_factory_before_"):
+            before_candidates.append((str(info.get("Created") or ""), name))
+        else:
+            failed_candidates.append(name)
+
+# 保留最近 2 个 video_factory_before_*（且必定保留本次切换前的 previous）
+before_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+kept_before: set[str] = {cur_previous}
+for _, name in before_candidates:
+    if len(kept_before) >= 2:
+        break
+    kept_before.add(name)
+for _, name in before_candidates:
+    if name not in kept_before:
+        subprocess.run(["docker", "rm", name], stdout=subprocess.DEVNULL, check=False)
+
+# 清理所有已退出的 video_factory_failed_*
+for name in failed_candidates:
+    subprocess.run(["docker", "rm", name], stdout=subprocess.DEVNULL, check=False)
+
+# 仅保留最近 5 份 /var/backups/video-factory/frame-* 备份目录（必定保留本次 backup）
+backup_root = pathlib.Path("/var/backups/video-factory")
+if backup_root.is_dir():
+    backup_dirs = [
+        entry
+        for entry in backup_root.iterdir()
+        if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("frame-")
+    ]
+    backup_dirs.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    cur_backup_resolved = pathlib.Path(cur_backup).resolve()
+    kept_backups: set[pathlib.Path] = {cur_backup_resolved}
+    for entry in backup_dirs:
+        if len(kept_backups) >= 5:
+            break
+        kept_backups.add(entry.resolve())
+    for entry in backup_dirs:
+        if entry.resolve() not in kept_backups:
+            shutil.rmtree(entry, ignore_errors=True)
+
+# 收集当前仍被任意容器引用的镜像 ID 及受保护 ID，绝不删除在用镜像
+used_image_ids: set[str] = set()
+container_ids = [line.strip() for line in docker_out("ps", "-aq").splitlines() if line.strip()]
+if container_ids:
+    for img_id in docker_out("inspect", "--format", "{{.Image}}", *container_ids).splitlines():
+        if img_id.strip():
+            used_image_ids.add(img_id.strip())
+
+protected_ids: set[str] = {x for x in (app_id, creative_id, old_image, old_runner) if x}
+alias_proc = subprocess.run(
+    ["docker", "image", "inspect", "--format", "{{.Id}}", creative_alias],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+if alias_proc.returncode == 0 and alias_proc.stdout.strip():
+    protected_ids.add(alias_proc.stdout.strip())
+
+# 每个发布仓库保留当前 + 前 2 版（共 3 版），清理更早且不被任何容器引用的 release-* 镜像
+for repo in ("video-factory", "frame-creative"):
+    pattern = re.compile(rf"^{re.escape(repo)}:release-[a-f0-9]{{40}}$")
+    current_ref = f"{repo}:release-{release_sha}"
+    rows = docker_out("images", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}", repo).splitlines()
+    release_refs: list[tuple[str, str, str]] = []
+    seen_refs: set[str] = set()
+    for row in rows:
+        if "\t" not in row:
+            continue
+        ref, img_id = row.split("\t", 1)
+        ref = ref.strip()
+        img_id = img_id.strip()
+        if ref in seen_refs or not pattern.match(ref):
+            continue
+        seen_refs.add(ref)
+        created = docker_out("image", "inspect", "--format", "{{.Created}}", ref)
+        release_refs.append((created, ref, img_id))
+    release_refs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_refs: set[str] = {current_ref}
+    for _, ref, _ in release_refs:
+        if len(kept_refs) >= 3:
+            break
+        kept_refs.add(ref)
+    for _, ref, img_id in release_refs:
+        if ref in kept_refs or img_id in used_image_ids or img_id in protected_ids:
+            continue
+        subprocess.run(["docker", "image", "rm", ref], stdout=subprocess.DEVNULL, check=False)
+PY
+}
+
 committed=1
 restore_entry
 trap - EXIT
+cleanup_stale_release_artifacts || printf 'Warning: stale release artifact cleanup failed; release %s remains active.\n' "$RELEASE_SHA" >&2
 printf 'Frame %s verified with app=%s creative=%s; schema=%s; backup=%s; previous=%s.\n' "$RELEASE_SHA" "$app_id" "$creative_id" "$schema" "$backup" "$previous"

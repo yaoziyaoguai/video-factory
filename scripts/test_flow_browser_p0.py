@@ -458,17 +458,49 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         self.assertIn((401, int(p0.signal.SIGKILL)), hung_signals)
         self.assertIn((402, int(p0.signal.SIGKILL)), hung_signals)
 
-        # 验证仅容器范围的最小 seccomp（基于 Moby default.json，保留默认拒绝与 mount/bpf/ptrace/reboot 拦截）
+        # 验证仅容器范围的最小 seccomp（保留默认拒绝；遍历全部 SCMP_ACT_ALLOW 规则，无论是否带 includes 均彻底封禁高危 syscall）
         seccomp = json.loads((REPO_ROOT / "docker" / "flow-browser-seccomp.json").read_text(encoding="utf-8"))
         self.assertEqual(seccomp["defaultAction"], "SCMP_ACT_ERRNO")
         unconditional_allow: set[str] = set()
+        all_allowed: set[str] = set()
         for rule in seccomp["syscalls"]:
-            if rule.get("action") == "SCMP_ACT_ALLOW" and not rule.get("includes"):
-                unconditional_allow.update(rule.get("names", []))
+            if rule.get("action") == "SCMP_ACT_ALLOW":
+                all_allowed.update(rule.get("names", []))
+                if not rule.get("includes"):
+                    unconditional_allow.update(rule.get("names", []))
         for needed in ("chroot", "clone", "clone3", "setns", "unshare"):
             self.assertIn(needed, unconditional_allow)
-        for still_blocked in ("mount", "umount2", "bpf", "ptrace", "init_module", "reboot"):
-            self.assertNotIn(still_blocked, unconditional_allow)
+        for still_blocked in (
+            "ptrace",
+            "process_vm_readv",
+            "process_vm_writev",
+            "mount",
+            "umount2",
+            "bpf",
+            "init_module",
+            "reboot",
+        ):
+            self.assertNotIn(still_blocked, all_allowed)
+
+        # 验证缓存移至持久卷、省内存合规参数与零 fork 守护循环
+        self.assertIn("XDG_CACHE_HOME=/var/lib/frame-flow/cache", dockerfile)
+        self.assertIn("/var/lib/frame-flow/cache", dockerfile)
+        self.assertIn("${STUDIOWRIGHT_HOME}/cache", entrypoint)
+        for flag in (
+            "--disk-cache-size=33554432",
+            "--media-cache-size=16777216",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--metrics-recording-only",
+            "--no-pings",
+        ):
+            self.assertIn(flag, entrypoint)
+        self.assertIn("sleep 2 &", entrypoint)
+        process_alive_body = entrypoint.split("process_alive() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("while IFS= read -r", process_alive_body)
+        self.assertNotIn("sed", process_alive_body)
 
         # 验证 /proc/net/tcp{,6} 环回判定兼容 Docker 内置 DNS 127.0.0.11，同时拦截 0.0.0.0 与容器网桥地址
         self.assertTrue(p0._is_proc_net_loopback("tcp", "0100007F"))
@@ -3248,11 +3280,13 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
                     return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
             raise AssertionError(f"Unexpected _run_atspi args: {args!r}")
 
-        def fake_paste(text: str) -> None:
+        def fake_paste(text: str, *, not_submitted: bool = True) -> None:
+            _ = not_submitted
             state["pasted_texts"].append(text)
             state["prompt"] = text
 
-        def fake_escape() -> None:
+        def fake_escape(*, not_submitted: bool = True) -> None:
+            _ = not_submitted
             state["escape_count"] += 1
             if state["model_menu_open"]:
                 state["model_menu_open"] = False
@@ -3812,7 +3846,7 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 self.assertEqual((replay_status, replay["state"]), (200, expected))
                 atspi.assert_called_once_with("act", "0", "click", not_submitted=False)
                 if expected == "submitted":
-                    mouse.assert_called_once_with(button["bbox"])
+                    mouse.assert_called_once_with(button["bbox"], not_submitted=False)
                 else:
                     mouse.assert_not_called()
 
@@ -3861,16 +3895,22 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         detail = {**grid, "cards": [], "address_url": project + "/edit/asset", "history_texts": [prompt],
                   "eight_seconds": True, "controls": [title_entry, download, back]}
         menu = {**detail, "controls": [paid, original]}
+        covered_grid = {**reused, "controls": [{**paid_grid, "in_grid": True, "bbox": card["bbox"]}]}
+        hover_grid = {**grid, "controls": [{**paid_grid, "in_grid": True, "bbox": card["bbox"]}]}
+        second_title = "Another distinct sailboat"
+        second_id = "tile-" + hashlib.sha256(second_title.encode()).hexdigest()[:16] + "-1"
+        second_ready = {**card, "name": second_title, "card_id": second_id}
         for case, record, start, snapshots, expected_controls, boxes, success in (
             ("grid", meta, grid, [detail, menu], [download, original], 1, True),
             ("multiple-distinct", multi, multi_grid, [detail, menu], [download, original], 1, True),
             ("reordered", multi, multi_grid, [{**detail, "address_url": project + "/edit/old-asset",
                 "controls": [{**title_entry, "text": old_title}, download]}], [], 1, False),
-            ("missing-old", multi, grid, [], [], 0, False),
-            ("additional-pending", meta, {**grid, "cards": [card, {**old, "video_thumbnail": False}]}, [], [], 0, False),
+            ("missing-old", multi, grid, [detail, menu], [download, original], 1, True),
+            ("additional-pending", meta, {**grid, "cards": [card, {**old, "video_thumbnail": False}]}, [detail, menu], [download, original], 1, True),
+            ("multi-output-distinct", multi, {**grid, "cards": [card, second_ready, old]}, [detail, menu], [download, original], 1, True),
             ("duplicate-old-title", multi, {**grid, "cards": [old, {**old, "card_id": old_id[:-1] + "2"}]}, [], [], 0, False),
-            ("covered-center", meta, {**reused, "controls": [
-                {**paid_grid, "in_grid": True, "bbox": card["bbox"]}]}, [], [], 0, False),
+            ("covered-center", meta, covered_grid, [covered_grid], [], 0, False),
+            ("hover-cleared", meta, hover_grid, [grid, detail, menu], [download, original], 1, True),
             ("reused-paid", meta, reused, [{**detail, "controls": [title_entry, download]}], [], 1, False),
             ("same-id-original", meta, reused, [{**detail, "controls": [{**title_entry, "text": prompt}, download]}, menu],
              [download, original], 1, True),
@@ -3917,6 +3957,7 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 with (
                     mock.patch.object(self.driver, "_navigate_to_channel", return_value=start) as navigate,
                     mock.patch.object(self.driver, "_snapshot", side_effect=snapshots),
+                    mock.patch.object(self.driver, "_move_mouse") as move_mouse,
                     mock.patch.object(self.driver, "_click_bbox") as mouse,
                     mock.patch.object(self.driver, "_click_control", side_effect=click) as controls,
                 ):
@@ -3930,7 +3971,9 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                         self.assertEqual(self.driver.query(req).media_path, result.media_path)
                     navigate.assert_called_once()
                     self.assertEqual([c.args[0]["name"] for c in controls.call_args_list], [c["name"] for c in expected_controls])
-                    self.assertEqual(mouse.call_args_list, [mock.call(card["bbox"])] * boxes)
+                    self.assertEqual(mouse.call_args_list, [mock.call(card["bbox"], not_submitted=False)] * boxes)
+                    if boxes or case == "covered-center":
+                        move_mouse.assert_called_once_with(4, 4, not_submitted=False)
 
     def test_legacy_receipt_requires_evidence_and_ignores_other_card_errors(self) -> None:
         from scripts.flow_browser_contract import UiQueryRequest
@@ -3991,6 +4034,368 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 self.assertIsNone(result.credits_spent)
                 if state == "unknown":
                     self.assertEqual(self.driver._load_attempt_meta(case), meta)
+
+    def test_verify_media_file_webm_and_64b_head_read_and_ledger_wal(self) -> None:
+        from ultra_media_common import MediaValidationError, TaskLedger
+
+        # 1) verify_media_file 放行 EBML/WebM 且绝不整文件 read_bytes（仅读前 64B 防大视频 OOM）
+        webm = self.root / "clip.webm"
+        webm.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 60)
+        bad_webm = self.root / "bad.webm"
+        bad_webm.write_bytes(b"NOT_EBML_HEADER" + b"\x00" * 40)
+
+        with (
+            mock.patch("ultra_media_common.shutil.which", return_value=None),
+            mock.patch.object(pathlib.Path, "read_bytes", side_effect=AssertionError("must not read whole file into RAM")),
+        ):
+            facts = verify_media_file(webm, "video")
+            self.assertEqual(facts["mime_type"], "video/webm")
+            self.assertEqual(facts["size_bytes"], 64)
+            with self.assertRaises(MediaValidationError):
+                verify_media_file(bad_webm, "video")
+
+        # 2) TaskLedger._connect 启用 WAL + synchronous=FULL + foreign_keys=ON + busy_timeout=10000
+        ledger = TaskLedger(self.root / "wal_ledger" / "tasks.db")
+        with ledger._connect() as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
+
+    def test_entrypoint_zero_fork_process_alive_posix(self) -> None:
+        entrypoint_path = REPO_ROOT / "docker" / "flow-browser-entrypoint.sh"
+        sleeping = self.root / "status_s"
+        sleeping.write_text("Name:\tchromium\nState:\tS (sleeping)\nPid:\t123\n", encoding="utf-8")
+        running = self.root / "status_r"
+        running.write_text("Name:\tchromium\nState:   R (running)\n", encoding="utf-8")
+        zombie = self.root / "status_z"
+        zombie.write_text("Name:\tchromium\nState:\tZ (zombie)\n", encoding="utf-8")
+        empty_state = self.root / "status_empty"
+        empty_state.write_text("Name:\tchromium\nState:\t\n", encoding="utf-8")
+        missing = self.root / "status_missing"
+
+        for target, expected_rc in (
+            (sleeping, 0),
+            (running, 0),
+            (zombie, 1),
+            (empty_state, 1),
+            (missing, 1),
+        ):
+            with self.subTest(target=target.name):
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", f'. "{entrypoint_path}"\nprocess_alive 123 "{target}"\n'],
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "FLOW_BROWSER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, expected_rc, proc.stderr)
+
+    def test_healthcheck_uds_probe_real_and_stale_socket(self) -> None:
+        import socket as sock_mod
+        from scripts import flow_browser_api as api
+        from ultra_media_common import TaskLedger
+
+        sock_path = self.root / "api.sock"
+        service = api.FlowBrowserApiService(
+            ledger=TaskLedger(self.root / "hc" / "tasks.db"),
+            driver=self.driver,
+            media_root=self.root / "hc" / "media",
+        )
+        server = api.FlowBrowserUdsServer(socket_path=sock_path, service=service, socket_mode=0o600)
+        server.start_background()
+        try:
+            self.assertTrue(p0.probe_uds_health(sock_path, timeout_s=2.0))
+            fake_rt = {"local_runtime_ready": True, "profile_dir": str(self.root / "prof")}
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"FLOW_BROWSER_API_SOCKET": str(sock_path)}),
+                mock.patch.object(p0, "inspect_runtime", return_value=fake_rt),
+                mock.patch.object(p0, "browser_main_pids", return_value=[1234]),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = p0.main(["healthcheck"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["api_socket_ready"])
+        finally:
+            server.close()
+
+        # 残留无监听 socket 文件必须判为不健康
+        stale_sock_path = self.root / "stale.sock"
+        raw_sock = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        raw_sock.bind(str(stale_sock_path))
+        raw_sock.close()
+        self.assertTrue(stale_sock_path.is_socket())
+        self.assertFalse(p0.probe_uds_health(stale_sock_path, timeout_s=0.5))
+
+    def test_terminal_query_and_cancel_sample_account_panel_and_compute_delta(self) -> None:
+        from scripts import flow_browser_api as api
+        from scripts.flow_browser_contract import UiCancelRequest, UiQueryRequest, UiSubmitRequest
+        from ultra_media_common import TaskLedger
+
+        # 1) 非 popover submit 缺失内联余额时回退账号面板读取 observed_balance_before
+        acct_btn = {"index": 0, "role": "button", "name": "账号详情", "text": "", "states": ["enabled", "sensitive"]}
+        gen_btn = {"index": 1, "role": "button", "name": "Create 8 credits", "text": "", "states": ["enabled", "sensitive"]}
+        snap_no_bal = {
+            "address_url": self.driver._urls["flow_music"],
+            "has_document": True,
+            "texts": ["Model: Lyria 3 Pro"],
+            "controls": [acct_btn, gen_btn],
+            "cards": [],
+        }
+        req_sub = UiSubmitRequest(
+            attempt_id="nonpop-bal", channel="flow_music", model_id="flow-lyria", prompt="Warm piano",
+            parameters={"format": "wav"}, output_count=1, quote_id="q-np", max_credits=8,
+            unit="flow_music_credits", image_paths=(), output_dir=self.root / "raw_np",
+        )
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap_no_bal),
+            mock.patch.object(self.driver, "_ensure_settings_and_apply_parameters", return_value=(snap_no_bal, "Lyria 3 Pro", False)),
+            mock.patch.object(self.driver, "_enter_prompt", return_value=snap_no_bal),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(500, snap_no_bal)) as read_bal,
+            mock.patch.object(self.driver, "_click_control"),
+            mock.patch.object(self.driver, "_snapshot", return_value={**snap_no_bal, "cards": [{"card_id": "mus-1", "texts": ["Generating"], "control_indices": []}]}),
+        ):
+            sub_res = self.driver.submit(req_sub)
+        self.assertEqual(sub_res.observed_balance_before, 500)
+        read_bal.assert_called_once_with(snap_no_bal, not_submitted=True)
+
+        # 2) 终态 query(succeeded) 与 staged 缓存回放：通过账号面板采回 observed_balance_after -> 计算 observedBalanceDelta
+        ledger = TaskLedger(self.root / "delta_state" / "tasks.db")
+        service = api.FlowBrowserApiService(ledger=ledger, driver=self.driver, media_root=self.root / "media")
+        ledger.create_or_get(
+            task_id="att-delta-q",
+            kind="flow_video",
+            idempotency_key="flow-attempt:att-delta-q",
+            request={"modelId": "omni-flash-1.2", "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none", "outputCount": 1}},
+            external_meta={"unit": "flow_video_credits", "creditsQuoted": 24, "observedBalanceBefore": 25050},
+        )
+        ledger.update("att-delta-q", status="submitted", external_id="vid-delta-1")
+        self.driver._save_attempt_meta("att-delta-q", {
+            "attempt_id": "att-delta-q",
+            "channel": "flow_video",
+            "submitted": True,
+            "task_id": "vid-delta-1",
+            "credits_quoted": 24,
+            "observed_balance_before": 25050,
+            "credits_spent": 24,
+        })
+        dl_btn = {"index": 1, "role": "button", "name": "Download original MP4", "text": "", "description": "", "states": ["enabled", "sensitive"]}
+        ready_snap = {
+            "address_url": self.driver._urls["flow_video"],
+            "has_document": True,
+            "texts": ["Ready"],
+            "controls": [acct_btn, dl_btn],
+            "cards": [{"card_id": "vid-delta-1", "texts": ["Ready"], "control_indices": [1]}],
+        }
+        staged_mp4 = self.root / "media" / "att-delta-q" / "raw" / "receipt_att-delta-q.mp4"
+        staged_mp4.parent.mkdir(parents=True, exist_ok=True)
+        copy_sample_mp4_or_minimal(staged_mp4)
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=ready_snap),
+            mock.patch.object(self.driver, "_download_bound_card_to_output_dir", return_value=(staged_mp4, "video/mp4")),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(25026, ready_snap)) as q_bal,
+        ):
+            st_q, body_q = service.handle_get_task("att-delta-q")
+        self.assertEqual(st_q, 200)
+        self.assertEqual(body_q["state"], "succeeded")
+        self.assertEqual(body_q["observedBalanceBefore"], 25050)
+        self.assertEqual(body_q["observedBalanceAfter"], 25026)
+        self.assertEqual(body_q["observedBalanceDelta"], -24)
+        q_bal.assert_called_once_with(ready_snap, not_submitted=False, refresh_before_click=True)
+
+        # 命中 staged_media_path 缓存早退时一并返回已保存的 observed_balance_after 与 credits_spent
+        cached_res = self.driver.query(UiQueryRequest(
+            attempt_id="att-delta-q", channel="flow_video", unit="flow_video_credits",
+            model_id="omni-flash-1.2", parameters={}, task_id="vid-delta-1",
+            output_dir=staged_mp4.parent, meta={},
+        ))
+        self.assertEqual(cached_res.observed_balance_after, 25026)
+        self.assertEqual(cached_res.credits_spent, 24)
+
+        # 3) cancel() 发现已完成卡片时采样账号面板余额、持久化 staged_media_path/content_type/余额并返回完整字段
+        self.driver._save_attempt_meta("att-cancel-done", {
+            "attempt_id": "att-cancel-done",
+            "channel": "flow_video",
+            "submitted": True,
+            "task_id": "vid-cancel-1",
+            "credits_quoted": 24,
+            "observed_balance_before": 25026,
+        })
+        cancel_snap = {
+            **ready_snap,
+            "cards": [{"card_id": "vid-cancel-1", "texts": ["Ready"], "control_indices": [1]}],
+        }
+        cancel_mp4 = self.root / "media" / "att-cancel-done" / "raw" / "receipt_att-cancel-done.mp4"
+        cancel_mp4.parent.mkdir(parents=True, exist_ok=True)
+        copy_sample_mp4_or_minimal(cancel_mp4)
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=cancel_snap),
+            mock.patch.object(self.driver, "_download_bound_card_to_output_dir", return_value=(cancel_mp4, "video/mp4")),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(25002, cancel_snap)) as c_bal,
+        ):
+            c_res = self.driver.cancel(UiCancelRequest(
+                attempt_id="att-cancel-done", channel="flow_video", unit="flow_video_credits",
+                task_id="vid-cancel-1", meta={"creditsQuoted": 24, "observedBalanceBefore": 25026},
+            ))
+        self.assertEqual(c_res.state, "succeeded")
+        self.assertEqual(c_res.observed_balance_before, 25026)
+        self.assertEqual(c_res.observed_balance_after, 25002)
+        self.assertEqual(c_res.credits_quoted, 24)
+        self.assertEqual(c_res.content_type, "video/mp4")
+        c_bal.assert_called_once_with(cancel_snap, not_submitted=False, refresh_before_click=True)
+        saved_cancel = self.driver._load_attempt_meta("att-cancel-done")
+        assert saved_cancel is not None
+        self.assertEqual(saved_cancel["staged_media_path"], str(cancel_mp4))
+        self.assertEqual(saved_cancel["content_type"], "video/mp4")
+        self.assertEqual(saved_cancel["observed_balance_after"], 25002)
+
+    def test_submit_captures_project_id_redirect_and_query_navigates_back(self) -> None:
+        from scripts import flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiQueryRequest, UiSubmitRequest
+
+        gen_btn = {"index": 0, "role": "button", "name": "Generate 24 credits", "text": "", "states": ["enabled", "sensitive"]}
+        home_snap = {
+            "address_url": "https://flow.google.com/",
+            "has_document": True,
+            "texts": ["Model: Omni 1.2 Flash", "Balance: 1000"],
+            "controls": [gen_btn],
+            "cards": [],
+        }
+        redirected_snap = {
+            "address_url": "https://flow.google.com/project/proj-new-777",
+            "has_document": True,
+            "texts": ["Model: Omni 1.2 Flash", "Balance: 976"],
+            "controls": [gen_btn],
+            "cards": [{"card_id": "tile-redirect-1", "is_grid_tile": True, "texts": ["Generating"], "control_indices": []}],
+        }
+        req_sub = UiSubmitRequest(
+            attempt_id="att-proj-redir", channel="flow_video", model_id="omni-flash-1.2", prompt="Desert sunrise",
+            parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none", "outputCount": 1},
+            output_count=1, quote_id="q-redir", max_credits=24, unit="flow_video_credits",
+            image_paths=(), output_dir=self.root / "redir_raw",
+        )
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=home_snap),
+            mock.patch.object(self.driver, "_ensure_settings_and_apply_parameters", return_value=(home_snap, "Omni 1.2 Flash", False)),
+            mock.patch.object(self.driver, "_enter_prompt", return_value=home_snap),
+            mock.patch.object(self.driver, "_click_control"),
+            mock.patch.object(self.driver, "_snapshot", return_value=redirected_snap),
+        ):
+            sub_res = self.driver.submit(req_sub)
+        self.assertEqual(sub_res.task_id, "tile-redirect-1")
+        saved = self.driver._load_attempt_meta("att-proj-redir")
+        assert saved is not None
+        self.assertEqual(saved["project_id"], "proj-new-777")
+
+        # 当浏览器停留在另一项目页时，query 通过 _navigate_to_channel 主动导航回 https://flow.google.com/project/proj-new-777
+        wrong_proj_snap = {
+            "address_url": "https://flow.google.com/project/other-proj",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Other project"],
+            "controls": [],
+            "cards": [],
+        }
+        nav_cmds: list[list[str]] = []
+        snaps_iter = iter([wrong_proj_snap, redirected_snap])
+
+        def fake_sub_run(cmd: list[str], **_kwargs: Any) -> Any:
+            nav_cmds.append(list(cmd))
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted: next(snaps_iter)),
+            mock.patch.object(self.driver, "_run_atspi", return_value={"ok": True, "matched": False}),
+            mock.patch.object(ui, "detect_browser", return_value="/usr/bin/chromium"),
+            mock.patch.object(ui.subprocess, "run", side_effect=fake_sub_run),
+        ):
+            q_res = self.driver.query(UiQueryRequest(
+                attempt_id="att-proj-redir", channel="flow_video", unit="flow_video_credits",
+                model_id="omni-flash-1.2", parameters={}, task_id="tile-redirect-1",
+                output_dir=self.root / "redir_raw", meta={},
+            ))
+        self.assertEqual(q_res.state, "submitted")
+        self.assertEqual(len(nav_cmds), 1)
+        self.assertEqual(nav_cmds[0][-1], "https://flow.google.com/project/proj-new-777")
+
+    def test_pre_submit_subprocess_translation_atspi_stderr_finally_and_pid_cache(self) -> None:
+        from scripts import flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiDriverError
+
+        # 1) _paste_text / _click_bbox / _press_escape / _move_mouse / _run_atspi 均将 SubprocessError/OSError 精准转译并保留 not_submitted
+        for fn_call in (
+            lambda ns: self.driver._paste_text("hello", not_submitted=ns),
+            lambda ns: self.driver._click_bbox([10, 10, 20, 20], not_submitted=ns),
+            lambda ns: self.driver._press_escape(not_submitted=ns),
+            lambda ns: self.driver._move_mouse(4, 4, not_submitted=ns),
+            lambda ns: self.driver._run_atspi("snapshot", not_submitted=ns),
+        ):
+            for err_obj in (subprocess.CalledProcessError(1, ["xdotool"]), OSError("missing binary")):
+                with mock.patch.object(ui.subprocess, "run", side_effect=err_obj):
+                    for not_sub in (True, False):
+                        with self.assertRaises(UiDriverError) as ctx:
+                            fn_call(not_sub)
+                        self.assertEqual((ctx.exception.code, ctx.exception.not_submitted), ("BROWSER_UNAVAILABLE", not_sub))
+
+        # 2) _run_atspi 非零 returncode 时将截断脱敏后的 stderr 输出到 sys.stderr
+        bad_proc = subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout='{"ok": false, "reason": "NO_CHROMIUM_WINDOW"}\n',
+            stderr="pyatspi error https://example.com/?token=SECRET_VAL cookie=RAW_COOKIE " + ("x" * 300),
+        )
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(ui.subprocess, "run", return_value=bad_proc),
+            contextlib.redirect_stderr(stderr_buf),
+            self.assertRaises(UiDriverError),
+        ):
+            self.driver._run_atspi("snapshot", not_submitted=True)
+        logged = stderr_buf.getvalue()
+        self.assertIn("atspi_failed cmd=snapshot rc=1", logged)
+        self.assertNotIn("SECRET_VAL", logged)
+        self.assertNotIn("RAW_COOKIE", logged)
+        self.assertIn("<redacted-url>", logged)
+
+        # 3) _read_balance_from_account_panel 的 finally 在外层异常时不覆盖原异常
+        acct_snap = {
+            "texts": [],
+            "controls": [{"index": 0, "role": "button", "name": "账号详情", "text": "", "states": ["enabled"]}],
+        }
+        with (
+            mock.patch.object(self.driver, "_click_control"),
+            mock.patch.object(self.driver, "_snapshot", side_effect=RuntimeError("outer_boom")),
+            mock.patch.object(self.driver, "_press_escape", side_effect=UiDriverError("BROWSER_UNAVAILABLE", not_submitted=True)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "outer_boom"):
+                self.driver._read_balance_from_account_panel(acct_snap, not_submitted=True)
+
+        # 4) _navigate_to_channel 超时且页面未到目标页或仍 doc_busy 时抛 BROWSER_UNAVAILABLE
+        self.driver._page_ready_timeout_s = 0.05
+        busy_snap = {"address_url": "https://flow.google.com/", "has_document": True, "doc_busy": True, "texts": ["loading"]}
+        with (
+            mock.patch.object(self.driver, "_snapshot", return_value=busy_snap),
+            mock.patch.object(self.driver, "_run_atspi", return_value={"ok": True, "matched": False}),
+            mock.patch.object(ui, "detect_browser", return_value="/usr/bin/chromium"),
+            mock.patch.object(ui.subprocess, "run", return_value=mock.Mock(returncode=0)),
+        ):
+            with self.assertRaises(UiDriverError) as nav_err:
+                self.driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+            self.assertEqual((nav_err.exception.code, nav_err.exception.not_submitted), ("BROWSER_UNAVAILABLE", True))
+
+        # 5) _ensure_browser_alive 命中缓存 PID 时 O(1) 返回不重复全扫 /proc
+        with (
+            mock.patch.object(ui, "browser_main_pids", return_value=[4242]) as scan_pids,
+            mock.patch.object(self.driver, "_is_cached_chrome_pid_alive", side_effect=[True, False]),
+        ):
+            self.driver._ensure_browser_alive(not_submitted=True)
+            self.assertEqual(self.driver._cached_chrome_pid, 4242)
+            self.assertEqual(scan_pids.call_count, 1)
+            self.driver._ensure_browser_alive(not_submitted=True)
+            self.assertEqual(scan_pids.call_count, 1)
+            self.driver._ensure_browser_alive(not_submitted=True)
+            self.assertEqual(scan_pids.call_count, 2)
 
 
 if __name__ == "__main__":

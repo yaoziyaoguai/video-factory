@@ -166,7 +166,7 @@ class FakeUiDriver:
             return api.UiQuoteResult(
                 channel=req.channel,
                 credits=20 if is_video else 10,
-                unit=api.VIDEO_CREDIT_UNIT if is_video else api.MUSIC_CREDIT_UNIT,
+                unit=contract.VIDEO_CREDIT_UNIT if is_video else contract.MUSIC_CREDIT_UNIT,
                 output_count=req.output_count,
                 parameters={**req.parameters, "outputCount": req.output_count},
                 observed_balance=1000 if is_video else 600,
@@ -249,7 +249,7 @@ class FlowLegacyBillingTests(unittest.TestCase):
                 service = api.FlowBrowserApiService(ledger=ledger, driver=driver, media_root=root / "media")
                 ledger.create_or_get(
                     task_id=label, kind="flow_video", idempotency_key=f"flow-attempt:{label}",
-                    request={}, external_meta={"unit": api.VIDEO_CREDIT_UNIT, "notSubmitted": False,
+                    request={}, external_meta={"unit": contract.VIDEO_CREDIT_UNIT, "notSubmitted": False,
                                                "creditsQuoted": 24, "creditsSpent": spent, **balances},
                 )
                 digest = sha256_file(media)
@@ -257,7 +257,7 @@ class FlowLegacyBillingTests(unittest.TestCase):
                 original = ledger.db_path.read_bytes()
                 for _ in range(2):
                     self.assertEqual(service.handle_get_task(label), (200, {
-                        "state": "succeeded", "channel": "flow_video", "unit": api.VIDEO_CREDIT_UNIT,
+                        "state": "succeeded", "channel": "flow_video", "unit": contract.VIDEO_CREDIT_UNIT,
                         "attemptId": label, "taskId": "tile-1", "mediaSha256": digest,
                         "notSubmitted": False, "creditsQuoted": 24, **balances,
                     }))
@@ -274,7 +274,7 @@ class FlowLegacyBillingTests(unittest.TestCase):
                 ledger.create_or_get(
                     task_id=attempt, kind="flow_video", idempotency_key=f"flow-attempt:{attempt}",
                     request={"modelId": "omni-flash-1.2", "parameters": {}},
-                    external_meta={"unit": api.VIDEO_CREDIT_UNIT, "creditsQuoted": 24, **historical_cost},
+                    external_meta={"unit": contract.VIDEO_CREDIT_UNIT, "creditsQuoted": 24, **historical_cost},
                 )
                 ledger.update(attempt, status="unknown")
                 service = api.FlowBrowserApiService(ledger=ledger, driver=driver, media_root=root / "media")
@@ -406,7 +406,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "attemptId": "att-five-seconds",
                 "quoteId": "qt-five-seconds",
                 "maxCredits": 24,
-                "unit": api.VIDEO_CREDIT_UNIT,
+                "unit": contract.VIDEO_CREDIT_UNIT,
             },
         )
         self.assertEqual(status, 422)
@@ -531,7 +531,7 @@ class FlowBrowserApiTests(unittest.TestCase):
             return api.UiQuoteResult(
                 channel=req.channel,
                 credits=40,
-                unit=api.VIDEO_CREDIT_UNIT,
+                unit=contract.VIDEO_CREDIT_UNIT,
                 output_count=2,
                 parameters={**req.parameters, "outputCount": 2},
                 observed_balance=880,
@@ -556,7 +556,7 @@ class FlowBrowserApiTests(unittest.TestCase):
         self.assertEqual(q["credits"], 40)
         self.assertEqual(q["outputCount"], 2)
         self.assertEqual(q["parameters"]["outputCount"], 2)
-        self.assertEqual(q["unit"], api.VIDEO_CREDIT_UNIT)
+        self.assertEqual(q["unit"], contract.VIDEO_CREDIT_UNIT)
 
         # 用高于实价上限外的 maxCredits=30 提交 -> PRICE_EXCEEDED + notSubmitted=true，不调用 driver.submit
         status, _, raw = uds_request(
@@ -572,7 +572,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 2,
                 "quoteId": q["quoteId"],
                 "maxCredits": 30,
-                "unit": api.VIDEO_CREDIT_UNIT,
+                "unit": contract.VIDEO_CREDIT_UNIT,
             },
         )
         self.assertEqual(status, 422)
@@ -596,7 +596,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 2,
                 "quoteId": q["quoteId"],
                 "maxCredits": 40,
-                "unit": api.VIDEO_CREDIT_UNIT,
+                "unit": contract.VIDEO_CREDIT_UNIT,
             },
         )
         self.assertEqual(status, 422)
@@ -637,14 +637,14 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 1,
                 "quoteId": qv["quoteId"],
                 "maxCredits": qv["credits"],
-                "unit": api.VIDEO_CREDIT_UNIT,
+                "unit": contract.VIDEO_CREDIT_UNIT,
                 "images": [{"role": "first_frame", "mimeType": "image/png", "dataBase64": png_b64}],
             },
         )
         self.assertEqual(status, 200)
         tv = json.loads(tv_raw)
         self.assertEqual(tv["state"], "succeeded")
-        self.assertEqual(tv["unit"], api.VIDEO_CREDIT_UNIT)
+        self.assertEqual(tv["unit"], contract.VIDEO_CREDIT_UNIT)
         self.assertNotIn("creditsSpent", tv)
         self.assertEqual(tv["observedBalanceDelta"], -20)
         self.assertEqual(tv["mediaSha256"], sha256_file(self.video_file))
@@ -674,7 +674,7 @@ class FlowBrowserApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         qm = json.loads(qm_raw)
-        self.assertEqual(qm["unit"], api.MUSIC_CREDIT_UNIT)
+        self.assertEqual(qm["unit"], contract.MUSIC_CREDIT_UNIT)
 
         status, _, tm_raw = uds_request(
             self.socket_path,
@@ -689,13 +689,13 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 1,
                 "quoteId": qm["quoteId"],
                 "maxCredits": qm["credits"],
-                "unit": api.MUSIC_CREDIT_UNIT,
+                "unit": contract.MUSIC_CREDIT_UNIT,
             },
         )
         self.assertEqual(status, 200)
         tm = json.loads(tm_raw)
         self.assertEqual(tm["state"], "succeeded")
-        self.assertEqual(tm["unit"], api.MUSIC_CREDIT_UNIT)
+        self.assertEqual(tm["unit"], contract.MUSIC_CREDIT_UNIT)
         self.assertEqual(tm["mediaSha256"], sha256_file(self.wav_file))
 
         m_status, m_headers, m_bytes = uds_request(self.socket_path, "GET", "/tasks/att-music-1/media")
@@ -738,7 +738,7 @@ class FlowBrowserApiTests(unittest.TestCase):
             "outputCount": 1,
             "quoteId": q["quoteId"],
             "maxCredits": q["credits"],
-            "unit": api.VIDEO_CREDIT_UNIT,
+            "unit": contract.VIDEO_CREDIT_UNIT,
         }
         status, _, raw = uds_request(self.socket_path, "POST", "/tasks", task_payload)
         self.assertEqual(seen_status_before_click, ["submitting"])
@@ -795,7 +795,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                     idempotency_key=f"flow-attempt:{attempt_id}",
                     request={"modelId": "omni-flash-1.2", "parameters": {}, **evidence},
                     external_meta={
-                        "unit": api.VIDEO_CREDIT_UNIT,
+                        "unit": contract.VIDEO_CREDIT_UNIT,
                         "projectUrl": "https://example.test/private-project",
                         "assetUrl": "https://example.test/private-asset",
                     },
@@ -806,7 +806,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 self.assertEqual(self.driver.query_calls[-1].prompt, evidence.get("prompt"))
                 self.assertEqual(json.loads(raw), {
                     "attemptId": attempt_id, "channel": "flow_video",
-                    "state": "unknown", "unit": api.VIDEO_CREDIT_UNIT,
+                    "state": "unknown", "unit": contract.VIDEO_CREDIT_UNIT,
                 })
         self.assertEqual(self.driver.submit_calls, [])
 
@@ -817,7 +817,7 @@ class FlowBrowserApiTests(unittest.TestCase):
             return api.UiQuoteResult(
                 channel=req.channel,
                 credits=20 if is_video else 10,
-                unit=api.VIDEO_CREDIT_UNIT if is_video else api.MUSIC_CREDIT_UNIT,
+                unit=contract.VIDEO_CREDIT_UNIT if is_video else contract.MUSIC_CREDIT_UNIT,
                 output_count=1,
                 parameters={**req.parameters, "outputCount": 1},
             )
@@ -886,7 +886,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 1,
                 "quoteId": q["quoteId"],
                 "maxCredits": q["credits"],
-                "unit": api.MUSIC_CREDIT_UNIT,
+                "unit": contract.MUSIC_CREDIT_UNIT,
             },
         )
         self.assertEqual(status, 202)
@@ -927,7 +927,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 1,
                 "quoteId": q2["quoteId"],
                 "maxCredits": q2["credits"],
-                "unit": api.MUSIC_CREDIT_UNIT,
+                "unit": contract.MUSIC_CREDIT_UNIT,
             },
         )
         self.assertEqual(status, 200)
@@ -962,7 +962,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 1,
                 "quoteId": q["quoteId"],
                 "maxCredits": q["credits"],
-                "unit": api.MUSIC_CREDIT_UNIT,
+                "unit": contract.MUSIC_CREDIT_UNIT,
             },
         )
         self.assertEqual(status, 200)
@@ -1133,7 +1133,7 @@ class FlowBrowserApiTests(unittest.TestCase):
 
         real_driver._ensure_browser_alive = lambda *, not_submitted: None  # type: ignore[method-assign]
         real_driver._run_atspi = fake_run_atspi  # type: ignore[method-assign]
-        real_driver._paste_text = lambda text: page_state["pasted_prompts"].append(text)  # type: ignore[method-assign]
+        real_driver._paste_text = lambda text, *, not_submitted=True: page_state["pasted_prompts"].append(text)  # type: ignore[method-assign]
 
         real_service = api.FlowBrowserApiService(
             ledger=TaskLedger(real_state / "tasks.db"),
@@ -1186,7 +1186,7 @@ class FlowBrowserApiTests(unittest.TestCase):
             qv = json.loads(qv_raw)
             self.assertEqual(qv["credits"], 15)
             self.assertEqual(qv["outputCount"], 1)
-            self.assertEqual(qv["unit"], api.VIDEO_CREDIT_UNIT)
+            self.assertEqual(qv["unit"], contract.VIDEO_CREDIT_UNIT)
 
             video_submit_payload = {
                 "attemptId": "att-real-video-1",
@@ -1197,7 +1197,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 1,
                 "quoteId": qv["quoteId"],
                 "maxCredits": 15,
-                "unit": api.VIDEO_CREDIT_UNIT,
+                "unit": contract.VIDEO_CREDIT_UNIT,
             }
             st, _, tv_raw = uds_request(real_socket, "POST", "/tasks", video_submit_payload)
             self.assertEqual(st, 202, msg=tv_raw.decode("utf-8", errors="replace"))
@@ -1247,7 +1247,7 @@ class FlowBrowserApiTests(unittest.TestCase):
             self.assertEqual(st, 200, msg=qm_raw.decode("utf-8", errors="replace"))
             qm = json.loads(qm_raw)
             self.assertEqual(qm["credits"], 10)
-            self.assertEqual(qm["unit"], api.MUSIC_CREDIT_UNIT)
+            self.assertEqual(qm["unit"], contract.MUSIC_CREDIT_UNIT)
 
             st, _, tm_raw = uds_request(
                 real_socket,
@@ -1262,14 +1262,14 @@ class FlowBrowserApiTests(unittest.TestCase):
                     "outputCount": 1,
                     "quoteId": qm["quoteId"],
                     "maxCredits": 10,
-                    "unit": api.MUSIC_CREDIT_UNIT,
+                    "unit": contract.MUSIC_CREDIT_UNIT,
                 },
             )
             self.assertEqual(st, 200, msg=tm_raw.decode("utf-8", errors="replace"))
             tm = json.loads(tm_raw)
             self.assertEqual(tm["state"], "succeeded")
             self.assertEqual(tm["taskId"], "card:lyria-001")
-            self.assertEqual(tm["unit"], api.MUSIC_CREDIT_UNIT)
+            self.assertEqual(tm["unit"], contract.MUSIC_CREDIT_UNIT)
             self.assertEqual(tm["creditsQuoted"], 10)
             self.assertNotIn("creditsSpent", tm)
             self.assertEqual(tm["observedBalanceDelta"], -10)
@@ -1283,6 +1283,215 @@ class FlowBrowserApiTests(unittest.TestCase):
             self.assertEqual(page_state["generate_clicks"], {"video": 1, "music": 1})
         finally:
             real_server.close()
+
+    def test_pre_submit_input_cleanup_hardlink_ingest_expired_quotes_and_retention(self) -> None:
+        import contextlib
+        import io
+
+        # 1) SQLite PRAGMA 检查：WAL + synchronous=FULL + foreign_keys=ON + busy_timeout=10000
+        conn = self.service._connect()
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
+        finally:
+            conn.close()
+
+        # 2) 过期未消费报价在下次 quote 写入时自动清扫
+        _, _, q_old_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "过期报价清扫测试",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        q_old = json.loads(q_old_raw)
+        self.now = "2026-12-03T19:00:00Z"  # 超过 q_old 的 expires_at (18:00:00Z)
+        _, _, q_new_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "新报价触发清理",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        q_new = json.loads(q_new_raw)
+        conn = self.service._connect()
+        try:
+            old_row = conn.execute("SELECT quote_id FROM flow_quotes WHERE quote_id = ?", (q_old["quoteId"],)).fetchone()
+            new_row = conn.execute("SELECT quote_id FROM flow_quotes WHERE quote_id = ?", (q_new["quoteId"],)).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNone(old_row)
+        self.assertIsNotNone(new_row)
+
+        # 3) 预提交失败（非法图片与驱动 not_submitted=True 拒绝）必须清理 attempt_dir/inputs
+        self.now = "2026-12-03T14:00:00Z"
+        _, _, q_bad_img_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "坏图清理",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        q_bad_img = json.loads(q_bad_img_raw)
+        bad_b64 = base64.b64encode(b"not-a-valid-png-file-at-all-0123456789").decode("ascii")
+        st_bad, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-bad-img-clean",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "坏图清理",
+                "parameters": q_bad_img["parameters"],
+                "outputCount": 1,
+                "quoteId": q_bad_img["quoteId"],
+                "maxCredits": 20,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+                "images": [{"role": "first_frame", "mimeType": "image/png", "dataBase64": bad_b64}],
+            },
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertFalse((self.media_root / "att-bad-img-clean" / "inputs").exists())
+
+        png_b64 = base64.b64encode(self.png_file.read_bytes()).decode("ascii")
+        self.driver.submit_handler = lambda _req: (_ for _ in ()).throw(
+            api.UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        )
+        st_pre, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-presubmit-clean",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "坏图清理",
+                "parameters": q_bad_img["parameters"],
+                "outputCount": 1,
+                "quoteId": q_bad_img["quoteId"],
+                "maxCredits": 20,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+                "images": [{"role": "first_frame", "mimeType": "image/png", "dataBase64": png_b64}],
+            },
+        )
+        self.assertEqual(st_pre, 422)
+        self.assertFalse((self.media_root / "att-presubmit-clean" / "inputs").exists())
+        self.driver.submit_handler = None
+
+        # 4) 同卷 _ingest_verified_media 优先硬链接（共享 inode，零双份副本）
+        _, _, q_hl_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "硬链接入库测试",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        q_hl = json.loads(q_hl_raw)
+        st_hl, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-hardlink-1",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "硬链接入库测试",
+                "parameters": q_hl["parameters"],
+                "outputCount": 1,
+                "quoteId": q_hl["quoteId"],
+                "maxCredits": 20,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_hl, 200)
+        raw_mp4 = self.media_root / "att-hardlink-1" / "raw" / "raw.mp4"
+        out_mp4 = self.media_root / "att-hardlink-1" / "output.mp4"
+        self.assertEqual(raw_mp4.stat().st_ino, out_mp4.stat().st_ino)
+
+        # 5) 7 天过期媒体/尝试清扫：清理超期终态文件，保留未超期、非终态及全部 tasks.db 账本行
+        attempts_dir = self.state_dir / "ui_attempts"
+        attempts_dir.mkdir(parents=True, exist_ok=True)
+        for aid, status, updated_at in (
+            ("att-expired-term", "succeeded", "2026-11-20T00:00:00Z"),
+            ("att-expired-unknown", "unknown", "2026-11-20T00:00:00Z"),
+            ("att-recent-term", "failed", "2026-12-01T00:00:00Z"),
+        ):
+            self.ledger.create_or_get(
+                task_id=aid,
+                kind="flow_video",
+                idempotency_key=f"flow-attempt:{aid}",
+                request={"parameters": {}},
+                external_meta={"unit": contract.VIDEO_CREDIT_UNIT},
+            )
+            self.ledger.update(aid, status=status)
+            conn = self.service._connect()
+            try:
+                conn.execute("UPDATE external_tasks SET updated_at = ? WHERE task_id = ?", (updated_at, aid))
+            finally:
+                conn.close()
+            mdir = self.media_root / aid
+            mdir.mkdir(parents=True, exist_ok=True)
+            (mdir / "output.mp4").write_bytes(b"placeholder")
+            digest = sha256_bytes(aid.encode("utf-8"))[:28]
+            (attempts_dir / f"{digest}.json").write_text("{}", encoding="utf-8")
+
+        cleaned = self.service.cleanup_expired_artifacts(retention_days=7)
+        self.assertEqual(cleaned, {"removed_media_dirs": 1, "removed_attempt_files": 1})
+        self.assertFalse((self.media_root / "att-expired-term").exists())
+        self.assertFalse((attempts_dir / f"{sha256_bytes(b'att-expired-term')[:28]}.json").exists())
+        self.assertTrue((self.media_root / "att-expired-unknown").is_dir())
+        self.assertTrue((self.media_root / "att-recent-term").is_dir())
+        self.assertIsNotNone(self.ledger.get("att-expired-term"))
+
+        # 6) except Exception 边界向 stderr 输出脱敏异常类型与简短 trace，严禁泄露签名 URL/token/prompt；handler timeout=30
+        self.assertEqual(api._FlowUdsRequestHandler.timeout, 30)
+        self.driver.quote_handler = lambda _req: (_ for _ in ()).throw(
+            RuntimeError("https://storage.googleapis.com/secret?X-Goog-Signature=LEAK_999 prompt=TOPSECRET")
+        )
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            st_err, _, _ = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "异常脱敏日志",
+                    "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                    "outputCount": 1,
+                },
+            )
+        self.assertEqual(st_err, 503)
+        logged = stderr_buf.getvalue()
+        self.assertIn("context=handle_quote", logged)
+        self.assertIn("exc=RuntimeError", logged)
+        self.assertNotIn("LEAK_999", logged)
+        self.assertNotIn("TOPSECRET", logged)
+        self.assertNotIn("storage.googleapis.com", logged)
 
 
 if __name__ == "__main__":

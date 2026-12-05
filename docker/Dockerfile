@@ -44,5 +44,5 @@ COPY --chown=frame:frame scripts/ultra_media_common.py scripts/ultra_config.py s
 COPY --chown=frame:frame scripts/rotate-frame-credentials.mjs scripts/rotate-frame-credentials.mjs
 USER frame
 EXPOSE 4317
-HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=4 CMD node -e "fetch('http://127.0.0.1:4317/api/health').then(async r=>{if(!r.ok||(await r.json()).product!=='frame')process.exit(1)}).catch(()=>process.exit(1))"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=4 CMD node -e "fetch('http://127.0.0.1:4317/api/health').then(async r=>{if(!r.ok||(await r.json()).product!=='frame')process.exit(1)}).catch(()=>process.exit(1))"
 CMD ["node","apps/studio/dist/server/server/main.js"]

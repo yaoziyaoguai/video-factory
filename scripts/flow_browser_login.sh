@@ -11,6 +11,7 @@ set -euo pipefail
 FLOW_BROWSER_CONTAINER="${FLOW_BROWSER_CONTAINER:-frame_flow_browser}"
 FLOW_VNC_LOCAL_PORT="${FLOW_VNC_LOCAL_PORT:-15901}"
 FLOW_KEYRING_SECRET_FILE="${FLOW_KEYRING_SECRET_FILE:-/etc/frame-flow-browser/keyring.secret}"
+FLOW_BROWSER_API_VOLUME="${FLOW_BROWSER_API_VOLUME:-frame_flow_browser_api}"
 FLOW_CONTAINER_UID="${FLOW_CONTAINER_UID:-1002}"
 FLOW_CONTAINER_GID="${FLOW_CONTAINER_GID:-1002}"
 
@@ -73,10 +74,29 @@ init_host_secret() {
   exit 1
 }
 
+ensure_api_volume_ownership() {
+  if ! command -v docker >/dev/null 2>&1; then
+    return 0
+  fi
+  local api_mount
+  api_mount="$(docker volume inspect -f '{{.Mountpoint}}' "${FLOW_BROWSER_API_VOLUME}" 2>/dev/null || true)"
+  if [ -z "${api_mount}" ] || [ ! -d "${api_mount}" ]; then
+    return 0
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    chown "${FLOW_CONTAINER_UID}:${FLOW_CONTAINER_GID}" "${api_mount}"
+    chmod 0755 "${api_mount}"
+    echo "api_volume_status=aligned volume=${FLOW_BROWSER_API_VOLUME} owner=${FLOW_CONTAINER_UID}:${FLOW_CONTAINER_GID} mode=0755"
+  else
+    echo "[flow-login] hint: run as root if Docker volume '${FLOW_BROWSER_API_VOLUME}' (${api_mount}) needs chown ${FLOW_CONTAINER_UID}:${FLOW_CONTAINER_GID} && chmod 0755."
+  fi
+}
+
 action="${1:-attach}"
 case "${action}" in
   init-host)
     init_host_secret
+    ensure_api_volume_ownership
     exit 0
     ;;
   https://*|http://*)
