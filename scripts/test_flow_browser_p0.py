@@ -4398,6 +4398,13 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             self.assertEqual(scan_pids.call_count, 2)
 
     def test_hydrated_doc_busy_spa_and_whats_new_modal_dismissal(self) -> None:
+        from scripts import flow_browser_ui as ui
+
+        # 0) Chromium 地址栏省略 www. 时仍必须命中官方渠道（flowmusic.app <-> https://www.flowmusic.app/）
+        self.assertTrue(ui._url_matches_channel("flowmusic.app", "https://www.flowmusic.app/"))
+        self.assertTrue(ui._url_matches_channel("flowmusic.app/sessions/abc", "https://www.flowmusic.app/"))
+        self.assertFalse(ui._url_matches_channel("evilflowmusic.app", "https://www.flowmusic.app/"))
+
         # 1) Flow Music 等长连接 SPA 即使 doc_busy=True，只要已水合（texts>=3 且 controls>=3）即直接放行
         music_hydrated = {
             "address_url": self.driver._urls["flow_music"],

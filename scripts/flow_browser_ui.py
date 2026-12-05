@@ -1334,7 +1334,8 @@ def _url_matches_channel(current_url: str, target_url: str) -> bool:
         raw = f"https://{raw}"
     cur = urllib.parse.urlsplit(raw)
     tgt = urllib.parse.urlsplit(target_url)
-    if cur.netloc.lower() != tgt.netloc.lower():
+    # Chromium 地址栏会省略前导 https:// 与 www.（例如 https://www.flowmusic.app/ 在无障碍树里显示为 flowmusic.app）。
+    if cur.netloc.lower().removeprefix("www.") != tgt.netloc.lower().removeprefix("www."):
         return False
     tgt_path = tgt.path.rstrip("/")
     if not tgt_path:
