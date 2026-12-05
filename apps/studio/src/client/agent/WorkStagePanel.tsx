@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Columns2, Ellipsis, Pencil, X } from "lucide-react";
 import { LastReviewFeedback } from "./LastReviewFeedback.js";
 import { ReviewApprovalHistory } from "./ReviewApprovalHistory.js";
@@ -157,7 +157,7 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
   </details>;
 }
 
-export function WorkStagePanel({
+export const WorkStagePanel = memo(function WorkStagePanel({
   conversationId, storageOwner, works, selectedWorkId, revisions, runs, materialBatches,
   onConfirmReview, onContinueReview, reviewBusyKeys, reviewRequests = {}, canContinueText, onOpenRun, onEnsureRun, referenceErrors, feedback, simulated, openBatchId,
   navigation, onOpenReview, buffers, onOpenSource, active = true, onAdoptMaterial, adoptDisabled, onRevisionLoaded, onAdoptPreview, queueHint, onBindChatTarget,
@@ -183,6 +183,7 @@ export function WorkStagePanel({
   const [shownRevisions, setShownRevisions] = useState(storedReading.revisionByItem);
   const playbackPositions = useRef(new Map<string, number>());
   const [expandedBatch, setExpandedBatch] = useState<string | null>(storedReading.batchId);
+  const [materialsOpen, setMaterialsOpen] = useState(() => Boolean(storedReading.batchId));
   const [feedbackSegments, setFeedbackSegments] = useState<Record<string, { runId: string; segmentId: string } | null>>({});
   const group = work?.reviewGroups.find(candidate => candidate.id === shownGroups[work.id])
     ?? work?.reviewGroups.find(candidate => candidate.items.some(item => item.draft && !approvedCurrent(item)))
@@ -206,7 +207,7 @@ export function WorkStagePanel({
   useEffect(() => {
     saveStageReading(conversationId, { groupByWork: shownGroups, itemByGroup: shownItems, revisionByItem: shownRevisions, batchId: expandedBatch }, storageOwner);
   }, [conversationId, storageOwner, shownGroups, shownItems, shownRevisions, expandedBatch]);
-  useEffect(() => { if (openBatchId) setExpandedBatch(openBatchId); }, [openBatchId]);
+  useEffect(() => { if (openBatchId) { setExpandedBatch(openBatchId); setMaterialsOpen(true); } }, [openBatchId]);
   useEffect(() => {
     if (!active || !navigation) return;
     const frame = requestAnimationFrame(() => document.getElementById(`review-item-${navigation.workId}-${navigation.groupId}-${navigation.itemId}`)?.focus({ preventScroll: true }));
@@ -277,7 +278,9 @@ export function WorkStagePanel({
             {!confirmed.length ? <p className="agent-index-empty">认可后的内容会保留在这里</p> : null}
           </div>
         </section>
-        {materialBatches.length || openBatchId ? <details className="agent-draft-materials" open={Boolean(expandedBatch)}><summary>会话参考素材</summary>
+        {materialBatches.length || openBatchId ? <details className="agent-draft-materials" open={materialsOpen} onToggle={event => {
+          if (event.target === event.currentTarget) setMaterialsOpen(event.currentTarget.open);
+        }}><summary>会话参考素材</summary>
           <div>{materialBatches.map(batch => <MaterialBatchCard key={batch.batchId} batchId={batch.batchId} summary={batch} works={works} active={active}
             open={expandedBatch === batch.batchId} onAdopt={onAdoptMaterial} adoptDisabled={adoptDisabled} onToggle={open => setExpandedBatch(open ? batch.batchId : null)} />)}
           {openBatchId && !materialBatches.some(batch => batch.batchId === openBatchId) ? <MaterialBatchCard batchId={openBatchId} summary={null} works={works} active={active} open onAdopt={onAdoptMaterial} adoptDisabled={adoptDisabled} onToggle={open => setExpandedBatch(open ? openBatchId : null)} /> : null}</div>
@@ -285,7 +288,7 @@ export function WorkStagePanel({
       </aside>
     </div>
   </section>;
-}
+});
 
 function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker, revisions, runs, simulated, feedback, active, playbackPositions,
   feedbackSegment: selectedSegment, onPickSegment, referenceErrors, onEnsureRun, onOpenRun, onConfirmReview, onAdoptPreview, groupBusy,
@@ -361,8 +364,8 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
   const cutPlayer = (older: boolean) => currentStage.current?.querySelector<HTMLMediaElement>(
     older ? '[data-cut="previous"] :is(video,audio)' : '[data-cut="current"] :is(video,audio)');
   const restoreCut = (player: HTMLMediaElement, position: { time: number; playing: boolean }) => {
-    const time = Math.min(position.time, player.duration);
-    if (Math.abs(player.currentTime - time) > 0.001) player.currentTime = time;
+    const time = Number.isFinite(player.duration) ? Math.min(position.time, player.duration) : position.time;
+    if (Number.isFinite(time) && Math.abs(player.currentTime - time) > 0.001) player.currentTime = time;
     if (position.playing) void player.play().catch(() => { /* 浏览器要求手势时保留原生播放键。 */ });
   };
   const switchCut = (older: boolean) => {
@@ -509,7 +512,19 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
         <RevisionBody key={previous.revision.revisionId} revision={previous.revision} simulated={simulated} initialTime={playbackTime.current} />
       </div> : null}
       {displayedSource?.kind === "artifact_revision"
-        ? revision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody key={revision.revisionId} revision={revision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision } : undefined} simulated={simulated} initialTime={playbackPositions.get(playbackKey)} onTimeUpdate={time => { if (!hearingPrevious) { playbackTime.current = time; playbackPositions.set(playbackKey, time); } }} /></div>
+        ? revision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody key={revision.revisionId} revision={revision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision } : undefined} simulated={simulated} initialTime={playbackPositions.get(playbackKey)} onTimeUpdate={time => {
+            if (!hearingPrevious) {
+              playbackTime.current = time;
+              if (playbackKey) {
+                playbackPositions.delete(playbackKey);
+                playbackPositions.set(playbackKey, time);
+                if (playbackPositions.size > 100) {
+                  const oldest = playbackPositions.keys().next().value;
+                  if (oldest !== undefined) playbackPositions.delete(oldest);
+                }
+              }
+            }
+          }} /></div>
           : read.error
             ? <div role="status">草稿读取失败。<button type="button" onClick={read.retry}>重试读取草稿</button></div>
             : <div className="agent-stage-loading">正在读取…</div>
@@ -549,7 +564,7 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
     </div> : null}
     </div>
     <footer className="agent-review-footer">
-      {feedbackTarget ? <div className="agent-work-feedback" onKeyDown={event => { if (event.key === "Escape" && feedbackOpen) closeFeedback(); }}>
+      {feedbackTarget ? <div className="agent-work-feedback" onKeyDown={event => { if (event.key === "Escape" && feedbackOpen) { event.stopPropagation(); closeFeedback(); } }}>
         <button type="button" className="agent-close-note" onClick={closeFeedback} aria-label="收起意见编辑"><X /></button>
         {feedbackSegment ? <span className="agent-target-chip">针对：片段 {feedbackSegmentIndex >= 0 ? feedbackSegmentIndex + 1 : ""}{feedbackSegmentTitle ? `「${feedbackSegmentTitle}」` : ""}<button type="button" onClick={() => pickFeedbackSegment(null)} aria-label="取消针对该片段"><X /></button></span> : null}
         <label>{hearingPrevious
@@ -565,8 +580,8 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
         const player = cutPlayer(hearingPrevious);
         const seconds = Math.floor(player?.currentTime ?? playbackTime.current);
         const stamp = `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
-        pickFeedbackSegment(null);
-        const prior = feedback.forTarget(feedbackTarget).text;
+        onPickSegment(null);
+        const prior = feedbackText;
         feedback.edit(feedbackTarget, `${prior}${prior.trim() ? "\n\n" : ""}[${stamp}${hearingPrevious ? ` 对照 v${previous.revision!.revisionNumber}` : ""}] `);
         if (!feedbackOpen) onToggleFeedback(); else feedbackInput.current?.focus();
       }}><Pencil />对此时刻提意见</button> : null}
@@ -617,7 +632,7 @@ function SegmentCard({ segment, index, selected, onSelect }: {
   const endMs = segment.startMs != null && segment.durationMs != null ? segment.startMs + segment.durationMs : null;
   const visual = url && segment.media?.mimeType.startsWith("video/")
     ? <video controls preload="none" src={url} aria-label={`片段 ${index + 1} 预览`}
-      onLoadedMetadata={event => { if (segment.startMs != null) event.currentTarget.currentTime = segment.startMs / 1000; }}
+      onLoadedMetadata={event => { if (segment.startMs != null && Number.isFinite(event.currentTarget.duration)) event.currentTarget.currentTime = Math.min(segment.startMs / 1000, event.currentTarget.duration); }}
       onTimeUpdate={event => { if (endMs != null && event.currentTarget.currentTime * 1000 >= endMs) event.currentTarget.pause(); }} />
     : url && segment.media?.mimeType.startsWith("image/") ? <img src={url} alt={`片段 ${index + 1} 画面`} loading="lazy" />
     : <div className="agent-segment-placeholder">{segment.state === "succeeded" ? "画面暂不可读" : SEGMENT_STATE_LABEL[segment.state]}</div>;

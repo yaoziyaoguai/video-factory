@@ -62,7 +62,7 @@ function yuan(minor: number | null) {
   const cents = BigInt(minor);
   return (cents / 100n).toString() + "." + (cents % 100n).toString().padStart(2, "0");
 }
-function BudgetForm({ policy, onSaved, onRefresh }: { policy: BudgetPolicy; onRefresh: () => void; onSaved: (p: BudgetPolicy) => void }) {
+function BudgetForm({ policy, onSaved, onRefresh, onEdit }: { policy: BudgetPolicy; onRefresh: () => void; onSaved: (p: BudgetPolicy) => void; onEdit?: () => void }) {
   const initial = { conversationLimitMinor: yuan(policy.conversationLimitMinor), dayLimitMinor: yuan(policy.dayLimitMinor), monthLimitMinor: yuan(policy.monthLimitMinor) };
   const [limits, setLimits] = useState(initial), [validation, setValidation] = useState("");
   const command = useRevisionCommand<BudgetPolicy>();
@@ -86,22 +86,22 @@ function BudgetForm({ policy, onSaved, onRefresh }: { policy: BudgetPolicy; onRe
   return <form className="frame-admin-form" onSubmit={event => { event.preventDefault(); void save(); }}>
     <fieldset disabled={command.busy}><p id="frame-budget-unit" className="agent-stage-muted">单位为人民币元。留空表示不限额，0 表示停止新增付费制作。</p>
       <div className="frame-budget-limits">{limitFields.map(([key, name]) => <label key={key}>{name}<input inputMode="decimal" maxLength={20} aria-describedby="frame-budget-unit" value={limits[key]} placeholder="不限额" onChange={e => {
-        setValidation(""); command.clearReceipt(); setLimits({ ...limits, [key]: e.target.value });
+        setValidation(""); command.clearReceipt(); onEdit?.(); setLimits({ ...limits, [key]: e.target.value });
       }} /></label>)}</div>
       <button className="agent-primary-button" type="submit" disabled={!changed}>{command.busy ? "正在保存…" : "保存预算"}</button>
     </fieldset>{validation || command.error ? <p className="agent-field-error" role="alert">{validation || command.error}{command.error ? <> <button type="button" onClick={onRefresh}>重新读取最新设置</button></> : null}</p> : null}
-    {command.receipt ? <p className="agent-stage-muted" role="status">预算已保存。</p> : null}
   </form>;
 }
 
 export function TeamSettings() {
   const [accounts, setAccounts] = useState<StudioAccounts | null>(null), [budgets, setBudgets] = useState<BudgetPolicies | null>(null);
   const [error, setError] = useState(""), [attempt, setAttempt] = useState(0), [creating, setCreating] = useState(false), [notice, setNotice] = useState("");
+  const [budgetNotice, setBudgetNotice] = useState("");
   const [target, setTarget] = useState("workspace");
   const [editing, setEditing] = useState<string | null>(null);
   const applyAccounts = (next: StudioAccounts) => setAccounts(current =>
     current && current.revision > next.revision ? current : next);
-  const refresh = () => setAttempt(n => n + 1);
+  const refresh = () => { setBudgetNotice(""); setAttempt(n => n + 1); };
   useEffect(() => {
     let current = true; setError("");
     Promise.all([agentApi.studioAccounts(), agentApi.budgetPolicies()]).then(([team, limits]) => { if (current) { applyAccounts(team); setBudgets(limits); } },
@@ -112,7 +112,10 @@ export function TeamSettings() {
   if (!accounts || !budgets) return <p className="agent-stage-muted">正在读取成员与预算…</p>;
   const scope = target === "workspace" ? "workspace" : "user", subjectId = scope === "workspace" ? "default" : target.slice(5);
   const policy = budgets.policies.find(p => p.scope === scope && p.subjectId === subjectId) ?? { scope, subjectId, revision: 0, conversationLimitMinor: null, dayLimitMinor: null, monthLimitMinor: null };
-  const savePolicy = (next: BudgetPolicy) => setBudgets({ ...budgets, policies: [...budgets.policies.filter(p => p.scope !== next.scope || p.subjectId !== next.subjectId), next] });
+  const savePolicy = (next: BudgetPolicy) => {
+    setBudgets({ ...budgets, policies: [...budgets.policies.filter(p => p.scope !== next.scope || p.subjectId !== next.subjectId), next] });
+    setBudgetNotice("预算已保存。");
+  };
   return <div className="frame-team-settings">
     <section className="agent-profile-card"><header><h2>成员</h2>{!creating ? <button type="button" className="agent-secondary-button" onClick={() => { setCreating(true); setEditing(null); setNotice(""); }}>新建账号</button> : null}</header>
       {creating ? <AccountForm onRefresh={refresh} accounts={accounts} onSaved={next => { applyAccounts(next); setCreating(false); setNotice("账号已创建。"); }} onCancel={() => setCreating(false)} /> : null}
@@ -128,8 +131,9 @@ export function TeamSettings() {
       </li>)}</ul>
     </section>
     <section className="agent-profile-card"><header><h2>制作预算</h2></header>
-      <label className="frame-budget-scope">适用范围<select aria-label="预算适用范围" value={target} onChange={e => setTarget(e.target.value)}><option value="workspace">全体成员共用</option>{accounts.accounts.map(account => <option key={account.id} value={"user:" + account.id}>{account.username}</option>)}</select></label>
-      <BudgetForm onRefresh={refresh} key={target} policy={policy} onSaved={savePolicy} />
+      <label className="frame-budget-scope">适用范围<select aria-label="预算适用范围" value={target} onChange={e => { setTarget(e.target.value); setBudgetNotice(""); }}><option value="workspace">全体成员共用</option>{accounts.accounts.map(account => <option key={account.id} value={"user:" + account.id}>{account.username}</option>)}</select></label>
+      <BudgetForm onRefresh={refresh} key={`${target}:${policy.revision}`} policy={policy} onSaved={savePolicy} onEdit={() => setBudgetNotice("")} />
+      {budgetNotice ? <p className="agent-stage-muted" role="status">{budgetNotice}</p> : null}
     </section>
   </div>;
 }

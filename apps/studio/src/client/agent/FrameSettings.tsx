@@ -31,7 +31,7 @@ export function FrameSettings({ page, bootstrap, conversations, onConversation, 
   useEffect(() => { if (page === "skills") setSkillsVisited(true); }, [page]);
   return <section className="agent-settings-page" aria-label={framePageTitle[page]} hidden={page === "chat"} data-page={page}><div className="agent-settings-content">
     <header className="agent-settings-heading"><h1>{framePageTitle[page]}</h1><button type="button" className="agent-settings-back" onClick={() => onPage("chat")}><ArrowLeft aria-hidden="true" />返回对话</button></header>
-    {canManage && page === "team" ? <TeamSettings /> : canManage && page === "models" ? <ModelConnectionsPanel bootstrap={bootstrap} onPage={onPage} onCatalogRefresh={onCatalogRefresh} /> : canManage && page === "services" ? <ServicesDirectory />
+    {canManage && page === "team" ? <TeamSettings /> : canManage && page === "models" ? <ModelConnectionsPanel bootstrap={bootstrap} onPage={onPage} onCatalogRefresh={onCatalogRefresh} /> : canManage && page === "services" ? <ServicesDirectory onCatalogRefresh={onCatalogRefresh} />
       : page === "library" && onLibraryBringIn ? <WorkLibrary onBringIn={onLibraryBringIn} bringTarget={libraryBringTarget ?? "new"} /> : page === "profile" ? <ProfileEditor onStorageCleaned={onStorageCleaned} bootstrap={bootstrap} conversations={conversations} onConversation={onConversation} onPage={onPage} onLogout={onLogout} onCatalogRefresh={onCatalogRefresh} budgetPanel={onBudgetRetry ? <ProfileBudget value={budget} issue={budgetIssue} onRetry={onBudgetRetry} /> : null} /> : null}
     {canManage && (skillsVisited || page === "skills") ? <div hidden={page !== "skills"}><SkillPackagesPanel visible={page === "skills"} onCatalogRefresh={onCatalogRefresh} onMutationChange={onSkillMutationChange} /></div> : null}
   </div></section>;
@@ -71,7 +71,7 @@ type KeyedServiceSettings = PexelsSettings | KeyedMaterialSettings;
 
 interface ServiceLoad { phase: "loading" | "ready" | "loadFailed"; settings: FreeServiceSettings | null }
 
-function ServicesDirectory() {
+function ServicesDirectory({ onCatalogRefresh }: { onCatalogRefresh: () => Promise<void> }) {
   const [group, setGroup] = useState<ServiceGroup>("image");
   const [query, setQuery] = useState("");
   const [loads, setLoads] = useState<Partial<Record<ServiceId, ServiceLoad>>>({});
@@ -154,20 +154,26 @@ function ServicesDirectory() {
     setToggleSaving(true);
     try {
       const receipt = await agentApi.saveFreeServiceSettings(request.row.id, request.body);
+      if (!mounted.current) return;
       setLoads(prev => ({ ...prev, [request.row.id]: { phase: "ready", settings: receipt.settings } }));
       setTogglePending(null); setNotice("");
+      if (request.row.id === "edge-tts") {
+        try { await onCatalogRefresh(); } catch { if (mounted.current) setNotice("配置已保存，但工作台目录刷新失败，请刷新页面。"); }
+      }
     } catch (error) {
+      if (!mounted.current) return;
       if (error instanceof AgentApiError) {
         setTogglePending(null);
         if (error.payload.code === "STALE_REVISION") {
           const loaded = await loadService(row.id);
+          if (!mounted.current) return;
           setNotice(loaded ? "设置已被其他页面修改，已重新读取最新状态；请再次操作。" : "设置已被其他页面修改，最新状态读取失败，请重试读取。");
         } else setNotice(error.payload.message);
       } else {
         setTogglePending(request);
         setNotice("保存结果未知，请重试同一命令或读取当前状态。");
       }
-    } finally { setToggleSaving(false); }
+    } finally { if (mounted.current) setToggleSaving(false); }
   };
 
   const openConfig = (row: ServiceRow, trigger: HTMLButtonElement) => {
@@ -246,7 +252,12 @@ function ServicesDirectory() {
     <p className="agent-service-footnote">{group === "trend" ? <>海外选题参考：<a href={TIKTOK_CREATIVE_CENTER} target="_blank" rel="noreferrer">TikTok 热门标签与视频 ↗</a>{" · "}<a href={GOOGLE_TRENDS} target="_blank" rel="noreferrer">Google 地区搜索热度 ↗</a></> : catalog.footnote}</p>
     </div>
     {configTarget?.kind === "newsnow" ? <NewsNowConfigDialog onClose={closeConfig} onSaved={settings => setLoads(prev => ({ ...prev, newsnow: { phase: "ready", settings } }))} /> : null}
-    {configTarget?.kind === "edgetts" ? <EdgeTtsConfigDialog onClose={closeConfig} onSaved={settings => setLoads(prev => ({ ...prev, "edge-tts": { phase: "ready", settings } }))} /> : null}
+    {configTarget?.kind === "edgetts" ? <EdgeTtsConfigDialog onClose={closeConfig} onSaved={settings => {
+      setLoads(prev => ({ ...prev, "edge-tts": { phase: "ready", settings } }));
+      void onCatalogRefresh().catch(() => {
+        if (mounted.current) setNotice("配置已保存，但工作台目录刷新失败，请刷新页面。");
+      });
+    }} /> : null}
     {configTarget?.kind === "keyed" ? <KeyedServiceConfigDialog row={configTarget} onClose={closeConfig} onSaved={() => void loadService(configTarget.id)} /> : null}
   </>;
 }
@@ -290,13 +301,14 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
   // Key 只写不回显：输入框相对“空”的差异即视为有新 Key 待保存。
   const dirty = phase === "editing" && settings !== null && (enabled !== settings.enabled || apiKey !== "");
   const requestClose = () => {
-    if (!saving && !pending && dirty) { setConfirmDiscard(true); setNotice(""); return; }
+    if (saving) return;
+    if (!pending && dirty) { setConfirmDiscard(true); setNotice(""); return; }
     close();
   };
   const onKeyDown = (event: ReactKeyboardEvent) => {
-    if (event.key === "Escape") { event.preventDefault(); if (confirmDiscard) setConfirmDiscard(false); else requestClose(); return; }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (saving) return; if (confirmDiscard) setConfirmDiscard(false); else requestClose(); return; }
     if (event.key !== "Tab") return;
-    const focusables = dialog.current?.querySelectorAll<HTMLElement>('button:not([disabled]),input:not([disabled])');
+    const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
     const first = focusables[0]!, last = focusables[focusables.length - 1]!;
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
@@ -341,7 +353,7 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
     <div className="agent-modal agent-config-dialog" role="dialog" aria-modal="true" aria-labelledby={`${row.id}-config-title`} ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id={`${row.id}-config-title`}>配置 {row.name}</h3><p>Key 只写不回显，留空保持已保存的 Key · 保存不发起调用</p></div>
-        <button type="button" className="agent-icon-button" aria-label="关闭配置" onClick={requestClose}><X aria-hidden="true" /></button>
+        <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={requestClose}><X aria-hidden="true" /></button>
       </header>
       {phase === "loading" ? <p className="agent-config-note">正在读取配置…</p> : phase === "loadFailed" ? <div className="agent-config-note">
         <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load()}>重试读取</button>
@@ -366,7 +378,7 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
           <button type="button" disabled={saving} onClick={() => setConfirmDiscard(false)}>继续编辑</button>
         </p> : null}
         <footer className="agent-modal-actions">
-          <button type="button" className="agent-secondary-button" onClick={requestClose}>取消</button>
+          <button type="button" className="agent-secondary-button" disabled={saving} onClick={requestClose}>取消</button>
           <button type="submit" className="agent-primary-button" disabled={saving || conflictReadFailed}>{pending ? "重试保存" : saving ? "保存中…" : "保存"}</button>
         </footer>
       </form>}
@@ -410,11 +422,11 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   // 编辑表单挂载后聚焦首字段；microtask 会在 React 提交前执行而取不到 ref。
   useEffect(() => { if (phase === "editing") endpointInput.current?.focus(); }, [phase]);
 
-  const close = () => { active.current = false; setPending(null); onClose(); };
+  const close = () => { if (saving) return; active.current = false; setPending(null); onClose(); };
   const onKeyDown = (event: ReactKeyboardEvent) => {
-    if (event.key === "Escape") { event.preventDefault(); close(); return; }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
     if (event.key !== "Tab") return;
-    const focusables = dialog.current?.querySelectorAll<HTMLElement>('button:not([disabled]),input:not([disabled])');
+    const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
     const first = focusables[0]!, last = focusables[focusables.length - 1]!;
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
@@ -482,7 +494,7 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     <div className="agent-modal agent-config-dialog" role="dialog" aria-modal="true" aria-labelledby="newsnow-config-title" ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id="newsnow-config-title">配置 国内平台榜单</h3><p>通过 NewsNow 读取所选榜单，保存时不会抓取。</p></div>
-        <button type="button" className="agent-icon-button" aria-label="关闭配置" onClick={close}><X aria-hidden="true" /></button>
+        <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={close}><X aria-hidden="true" /></button>
       </header>
       {phase === "loading" ? <p className="agent-config-note">正在读取配置…</p> : phase === "loadFailed" ? <div className="agent-config-note">
         <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load()}>重试读取</button>
@@ -510,7 +522,7 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
         {conflict && !conflictReadFailed ? <aside className="agent-config-note" aria-label="当前已保存 NewsNow 配置"><strong>当前已保存</strong><p>{settings?.enabled ? "已选用" : "已停用"} · {settings?.endpoint ?? "未配置地址"}</p><p>来源：{settings?.sourceIds.join("、") || "未配置"}</p><p>主题：{settings?.topics.join("、") || "未设置"}</p></aside> : null}
         {conflictReadFailed ? <button type="button" onClick={() => void readConflict()}>重试读取最新配置</button> : null}
         <footer className="agent-modal-actions">
-          <button type="button" className="agent-secondary-button" onClick={close}>取消</button>
+          <button type="button" className="agent-secondary-button" disabled={saving} onClick={close}>取消</button>
           <button type="submit" className="agent-primary-button" disabled={saving || conflictReadFailed}>{pending ? "重试保存" : saving ? "保存中…" : "保存"}</button>
         </footer>
       </form>}
@@ -557,11 +569,11 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { if (phase === "editing") voiceInput.current?.focus(); }, [phase]);
 
-  const close = () => { active.current = false; setPending(null); onClose(); };
+  const close = () => { if (saving) return; active.current = false; setPending(null); onClose(); };
   const onKeyDown = (event: ReactKeyboardEvent) => {
-    if (event.key === "Escape") { event.preventDefault(); close(); return; }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
     if (event.key !== "Tab") return;
-    const focusables = dialog.current?.querySelectorAll<HTMLElement>('button:not([disabled]),input:not([disabled])');
+    const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
     const first = focusables[0]!, last = focusables[focusables.length - 1]!;
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
@@ -610,7 +622,7 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     <div className="agent-modal agent-config-dialog" role="dialog" aria-modal="true" aria-labelledby="edgetts-config-title" ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id="edgetts-config-title">配置 Edge 免费配音</h3><p>保存后生效，保存时不会发起配音。</p></div>
-        <button type="button" className="agent-icon-button" aria-label="关闭配置" onClick={close}><X aria-hidden="true" /></button>
+        <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={close}><X aria-hidden="true" /></button>
       </header>
       {phase === "loading" ? <p className="agent-config-note">正在读取配置…</p> : phase === "loadFailed" ? <div className="agent-config-note">
         <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load()}>重试读取</button>
@@ -627,7 +639,7 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
         {conflict && !conflictReadFailed ? <aside className="agent-config-note" aria-label="当前已保存免费配音配置"><strong>当前已保存</strong><p>{settings?.enabled ? "已选用" : "已停用"} · {settings?.voice}</p></aside> : null}
         {conflictReadFailed ? <button type="button" onClick={() => void readConflict()}>重试读取最新配置</button> : null}
         <footer className="agent-modal-actions">
-          <button type="button" className="agent-secondary-button" onClick={close}>取消</button>
+          <button type="button" className="agent-secondary-button" disabled={saving} onClick={close}>取消</button>
           <button type="submit" className="agent-primary-button" disabled={saving || conflictReadFailed}>{pending ? "重试保存" : saving ? "保存中…" : "保存"}</button>
         </footer>
       </form>}
@@ -707,7 +719,8 @@ function ProfileEditor({ bootstrap, conversations, onConversation, onPage, onLog
   const [name, setName] = useState("");
   const [bio, setBio] = useState("");
   const [nameError, setNameError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [savedNotice, setSavedNotice] = useState("");
   const [pending, setPending] = useState<SaveUserProfile | null>(null);
   const [conflict, setConflict] = useState(false);
   const [conflictReadFailed, setConflictReadFailed] = useState(false);
@@ -716,7 +729,7 @@ function ProfileEditor({ bootstrap, conversations, onConversation, onPage, onLog
   const nameInput = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async () => {
-    setPhase("loading"); setNotice(""); setPending(null);
+    setPhase("loading"); setError(""); setSavedNotice(""); setPending(null);
     try {
       const value = await agentApi.readUserProfile();
       setProfile(value); setName(value.displayName); setBio(value.bio); setNameError("");
@@ -730,40 +743,43 @@ function ProfileEditor({ bootstrap, conversations, onConversation, onPage, onLog
   const readConflict = async () => {
     try {
       setProfile(await agentApi.readUserProfile()); setConflictReadFailed(false);
-      setNotice("资料已被其他页面修改；你的输入已保留，请对照当前资料后再次保存。");
-    } catch { setConflictReadFailed(true); setNotice("资料已被其他页面修改，但最新状态读取失败。"); }
+      setError("资料已被其他页面修改；你的输入已保留，请对照当前资料后再次保存。");
+      setSavedNotice("");
+    } catch { setConflictReadFailed(true); setError("资料已被其他页面修改，但最新状态读取失败。"); setSavedNotice(""); }
   };
   const refreshProfileDisplay = async () => {
     try { await onCatalogRefresh(); setCatalogRefreshFailed(false); }
     catch { setCatalogRefreshFailed(true); }
   };
 
-  const editName = (value: string) => { setName(value); setPending(null); setNotice(""); };
-  const editBio = (value: string) => { setBio(value); setPending(null); setNotice(""); };
+  const editName = (value: string) => { setName(value); setNameError(""); setPending(null); setError(""); setSavedNotice(""); };
+  const editBio = (value: string) => { setBio(value); setPending(null); setError(""); setSavedNotice(""); };
 
   const submit = async (retry: SaveUserProfile | null) => {
     if (!profile || saving || conflictReadFailed || catalogRefreshFailed) return;
     const trimmedName = name.trim();
     if (!trimmedName) { setNameError("请填写显示名称。"); return; }
     if (trimmedName.length > 80) { setNameError("显示名称最多 80 个字符。"); return; }
-    if (bio.length > 500) { setNotice("个人简介最多 500 个字符。"); return; }
+    if (bio.length > 500) { setError("个人简介最多 500 个字符。"); setSavedNotice(""); return; }
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: profile.revision, displayName: trimmedName, bio };
     setSaving(true);
     try {
       const receipt = await agentApi.saveUserProfile(body);
       setProfile(receipt.profile); setPending(null); setConflict(false);
-      setNotice("个人资料已保存。");
+      setError("");
+      setSavedNotice("个人资料已保存。");
       await refreshProfileDisplay();
-    } catch (error) {
-      if (error instanceof AgentApiError) {
+    } catch (fault) {
+      setSavedNotice("");
+      if (fault instanceof AgentApiError) {
         setPending(null);
-        if (error.payload.code === "STALE_REVISION") {
+        if (fault.payload.code === "STALE_REVISION") {
           setConflict(true);
           await readConflict();
-        } else setNotice(error.payload.message);
+        } else setError(fault.payload.message);
       } else {
         setPending(body);
-        setNotice("保存结果未知，可重试同一命令；修改表单将生成新命令。");
+        setError("保存结果未知，可重试同一命令；修改表单将生成新命令。");
       }
     } finally { setSaving(false); }
   };
@@ -777,7 +793,8 @@ function ProfileEditor({ bootstrap, conversations, onConversation, onPage, onLog
           {nameError ? <span className="agent-field-error" id="profile-name-error" role="alert">{nameError}</span> : null}
           <label htmlFor="profile-bio">个人简介<textarea disabled={saving} id="profile-bio" value={bio} onChange={event => editBio(event.target.value)} rows={4} maxLength={500} placeholder="一句话介绍你自己，只显示在用户页" /></label>
           <p className="agent-category-context">显示名称同步到侧栏；简介只在用户页，不进入模型上下文。</p>
-          {notice ? <p className="agent-field-error" role="alert">{notice}</p> : null}
+          {error ? <p className="agent-field-error" role="alert">{error}</p> : null}
+          {savedNotice ? <p className="agent-stage-muted" role="status">{savedNotice}</p> : null}
           {conflict && !conflictReadFailed ? <aside className="agent-config-note" aria-label="当前已保存资料"><strong>当前已保存</strong><p>{profile?.displayName}</p><p>{profile?.bio || "未填写简介"}</p></aside> : null}
           {conflictReadFailed ? <button type="button" onClick={() => void readConflict()}>重试读取最新资料</button> : null}
           {catalogRefreshFailed ? <p className="agent-config-note" role="status">资料已保存，侧栏刷新失败。<button type="button" onClick={() => void refreshProfileDisplay()}>重试读取</button></p> : null}

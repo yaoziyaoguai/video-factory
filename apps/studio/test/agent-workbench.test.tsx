@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
-import { agentApi } from "../src/client/agent/api.js";
+import { agentApi, AgentApiError } from "../src/client/agent/api.js";
 import { ProposalCard } from "../src/client/agent/AgentWorkbench.js";
 import { MarkdownText } from "../src/client/agent/markdown.js";
 import { FilePreview, MediaPreview, ProjectPreview, RunCard } from "../src/client/agent/ProductionCards.js";
@@ -1795,7 +1795,7 @@ it("DG-R1 库中 3 个 raw 视频与旧修订可分别预览下载选择，刷�
     const row = within(screen.getByRole("checkbox", { name: new RegExp(label!) }).closest("li")!);
     await userEvent.click(row.getByText("预览与下载"));
     await waitFor(() => expect(row.getByLabelText("视频预览")).toHaveAttribute("src", `/api/agent/v1/blobs/${blob}/content`));
-    expect(row.getByRole("link", { name: "下载文件" })).toHaveAttribute("href", `/api/agent/v1/blobs/${blob}/content`);
+    expect(row.getByRole("link", { name: "下载文件" })).toHaveAttribute("href", `/api/agent/v1/blobs/${blob}/content?download=1`);
   }
   await userEvent.click(screen.getByRole("checkbox", { name: /原始片段二/ }));
   expect(screen.getByRole("checkbox", { name: /原始片段一/ })).not.toBeChecked();
@@ -2716,7 +2716,7 @@ describe("本地素材与冻结画面参考", () => {
     await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "B 的草稿");
     await act(async () => reply({ conversation: { ...a, revision: 2 }, attachment }));
     expect(screen.queryByText(attachment.facts.fileName)).toBeNull();
-    expect(loadDraft(b.id)?.text).toBe("B 的草稿");
+    await waitFor(() => expect(loadDraft(b.id)?.text).toBe("B 的草稿"));
     expect(loadDraft(a.id)?.uploads).toEqual([attachment]);
     await userEvent.click(screen.getByRole("button", { name: a.title }));
     await screen.findByRole("heading", { name: a.title });
@@ -2777,7 +2777,7 @@ describe("本地素材与冻结画面参考", () => {
     const consent = await screen.findByRole("button", { name: /确认拥有或获准使用/ });
     await userEvent.click(consent); await screen.findByText("上传响应丢失");
     a.revision = 2;
-    await userEvent.click(screen.getByRole("button", { name: /确认拥有或获准使用/ }));
+    await userEvent.click(screen.getByRole("button", { name: "重试上传 1 个失败文件" }));
     await waitFor(() => expect(loadDraft(a.id)?.uploads).toHaveLength(1));
     expect(upload.mock.calls[0]![1]).toEqual(upload.mock.calls[1]![1]);
     await userEvent.click(screen.getByRole("button", { name: "移除 实拍.mp4" }));
@@ -2868,5 +2868,192 @@ it("UIUX-06 窄窗抽屉收起期间的新回复点亮未读：暗栏圆点与�
   source().emit("business", { eventId: "reply-2", kind: "message.changed", entityId: "msg-reply", entityVersion: 2 });
   await waitFor(() => expect(screen.getByText("初剪好了，请回到对话确认。")).toBeVisible());
   expect(screen.queryAllByRole("button", { name: "展开对话（有新回复）" })).toHaveLength(0);
+});
+
+it("P0-4 回归：发送遇到目标过期早退或建会话失败均不锁死发送按钮，清除目标后可正常发送", async () => {
+  const conv = conversationFixture("conv-early", "目标过期恢复");
+  const staleHead = artifactFixture("art-stale", "旧目标", "rev-2", 2);
+  const snap = snapshotFixture(conv);
+  snap.artifacts.items = [staleHead];
+  saveDraft(conv.id, { text: "针对旧版修改", targetArtifactId: staleHead.id, targetRevisionId: "rev-1" });
+  const calls = installWorkbenchRoutes({
+    conversations: [conv],
+    snapshots: { [conv.id]: snap },
+    onRequest: (url, call) => {
+      if (url.endsWith("/messages") && call.method === "POST") {
+        return { status: 202, body: { requestId: "req-ok", messageId: "msg-ok", state: "completed", replayed: false, runId: null } };
+      }
+      if (url.endsWith("/messages/msg-ok")) {
+        return { status: 200, body: messageFixture({ id: "msg-ok", role: "user", text: "针对旧版修改" }) };
+      }
+      return null;
+    },
+  });
+  renderAt(`/agent/${conv.id}`);
+  await screen.findByRole("heading", { name: conv.title });
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  expect(await screen.findByText(/绑定的修改目标已过期/)).toBeVisible();
+  expect(calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(0);
+  // 早退后 sendingNow 未锁死：清除过期目标后可直接发送
+  await userEvent.click(screen.getByRole("button", { name: "清除修改目标" }));
+  const sendBtn = screen.getByRole("button", { name: "发送" });
+  expect(sendBtn).toBeEnabled();
+  await userEvent.click(sendBtn);
+  await waitFor(() => expect(calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(1));
+});
+
+it("P0-3 回归：rebindProposal 跨双卡片互斥、5xx 复用 commandId 幂等重试、4xx 清缓存并刷新快照", async () => {
+  const conv = conversationFixture("conv-rebind", "换模竞态");
+  const modelA = { providerId: "ark", modelId: "seedance-a", connectionId: "conn-a", configurationRevisionId: "cfg-a" };
+  const modelB = { providerId: "ark", modelId: "seedance-b", connectionId: "conn-b", configurationRevisionId: "cfg-b" };
+  const bootstrapWithPool: Bootstrap = {
+    ...BOOTSTRAP,
+    models: [
+      ...BOOTSTRAP.models,
+      { binding: modelA, name: "模型甲", connectionName: "方舟", kind: "video", features: [], availability: "configured", verificationNote: "ok", isDefault: true, costSummary: "¥1.00" },
+      { binding: modelB, name: "模型乙", connectionName: "方舟", kind: "video", features: [], availability: "configured", verificationNote: "ok", isDefault: false, costSummary: "¥2.00" },
+    ],
+  };
+  let proposal: Proposal = {
+    id: "prop-race",
+    conversationId: conv.id,
+    revision: 1,
+    state: "ready",
+    digest: "digest-v1",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    acceptedRunId: null,
+    acceptanceBlocker: null,
+    priceDisclosure: "报价 ¥1.00",
+    spec: {
+      type: "paid_production",
+      requestSource: { requestId: "req-1", messageId: "msg-p1" },
+      workId: null,
+      title: "换模测试提案",
+      purpose: "production",
+      scope: "生成 1 条视频",
+      reviewInputs: [],
+      inputSources: [],
+      defaultsAtPrepare: { video: modelA },
+      selectionSources: [{ operationId: "op-v1", source: "default" }],
+      operations: [{
+        operationId: "op-v1",
+        outputSlot: "video",
+        kind: "video",
+        model: modelA,
+        inputs: [{ kind: "text", text: "海浪" }],
+        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+        maxCreateAttempts: 1,
+        quotePerAttempt: { currency: "CNY", amountMinor: 100 },
+        priceKind: "estimate",
+      }],
+      finalOutput: { operationId: "op-v1", outputSlot: "video" },
+      maxSpend: { currency: "CNY", amountMinor: 100 },
+    },
+  };
+  const snap = snapshotFixture(conv);
+  snap.messages.items = [messageFixture({ id: "msg-p1", role: "assistant", text: "请确认方案", references: { artifacts: [], proposalIds: [proposal.id], runIds: [], materialBatchIds: [] } })];
+  snap.proposals.items = [proposal];
+
+  const rebindBodies: Array<{ commandId: string; expectedDigest: string }> = [];
+  let snapshotReads = 0;
+  let mode: "hold" | "503" | "409" | "ok" = "hold";
+  let releaseHold!: (res: RouteResult) => void;
+  installWorkbenchRoutes({
+    conversations: [conv],
+    snapshots: { [conv.id]: snap },
+    onRequest: (url, call) => {
+      if (url.endsWith("/bootstrap")) return { status: 200, body: bootstrapWithPool };
+      if (url.endsWith(`/conversations/${conv.id}/snapshot`)) {
+        snapshotReads += 1;
+        return { status: 200, body: { ...snap, proposals: { items: [proposal], nextCursor: null } } };
+      }
+      if (url.endsWith(`/proposals/${proposal.id}/rebind`) && call.method === "POST") {
+        rebindBodies.push(call.body as { commandId: string; expectedDigest: string });
+        if (mode === "hold") {
+          return new Promise<RouteResult>(resolve => { releaseHold = resolve; });
+        }
+        if (mode === "503") {
+          return { status: 503, body: { code: "TEMPORARILY_UNAVAILABLE", message: "核价服务繁忙", requestId: "r-503", retryAction: "wait", currentRevisionId: null } };
+        }
+        if (mode === "409") {
+          proposal = { ...proposal, revision: proposal.revision + 1, digest: "digest-server-v2" };
+          return { status: 409, body: { code: "STALE_PROPOSAL", message: "提案已更新", requestId: "r-409", retryAction: "refresh", currentRevisionId: null } };
+        }
+        proposal = {
+          ...proposal,
+          revision: proposal.revision + 1,
+          digest: "digest-v3",
+          spec: { ...proposal.spec, operations: [{ ...proposal.spec.operations[0]!, model: modelB } as never] },
+        };
+        return { status: 200, body: proposal };
+      }
+      return null;
+    },
+  });
+
+  renderAt(`/agent/${conv.id}`);
+  // 同时展开右侧「制作提案」面板，保证页面上存在同一提案的两个 ProposalCard 实例
+  await userEvent.click(await screen.findByText("制作提案 · 1"));
+  const adjustButtons = screen.getAllByRole("button", { name: "调整模型" });
+  expect(adjustButtons).toHaveLength(2);
+  await userEvent.click(adjustButtons[0]!);
+  await userEvent.click(adjustButtons[1]!);
+
+  const selects = screen.getAllByLabelText("选择本次视频模型");
+  expect(selects).toHaveLength(2);
+
+  // 1) 左侧卡片发起换绑在途时，右侧卡片也被 rebindingIds 同步禁用
+  await userEvent.selectOptions(selects[0]!, modelB.configurationRevisionId);
+  await waitFor(() => {
+    expect(selects[0]).toBeDisabled();
+    expect(selects[1]).toBeDisabled();
+  });
+  // 返回 503，重试应复用同一 commandId
+  await act(async () => releaseHold({ status: 503, body: { code: "TEMPORARILY_UNAVAILABLE", message: "核价服务繁忙", requestId: "r-503", retryAction: "wait", currentRevisionId: null } }));
+  const retryBtn = await screen.findByRole("button", { name: "重试更新报价" });
+  mode = "503";
+  await userEvent.click(retryBtn);
+  await waitFor(() => expect(rebindBodies).toHaveLength(2));
+  expect(rebindBodies[1]!.commandId).toBe(rebindBodies[0]!.commandId);
+
+  // 2) 返回 409 时清缓存并刷新快照（新 digest 到达后自动清除旧错误条）
+  const readsBefore409 = snapshotReads;
+  mode = "409";
+  await userEvent.click(screen.getByRole("button", { name: "重试更新报价" }));
+  await waitFor(() => expect(snapshotReads).toBeGreaterThan(readsBefore409));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "重试更新报价" })).toBeNull());
+  expect(rebindBodies).toHaveLength(3);
+  expect(rebindBodies[2]!.commandId).toBe(rebindBodies[0]!.commandId);
+
+  // 3) 刷新到新 digest 后再次选择模型乙，应生成全新 commandId 并携带新 digest
+  mode = "ok";
+  await userEvent.selectOptions(screen.getAllByLabelText("选择本次视频模型")[0]!, modelB.configurationRevisionId);
+  await waitFor(() => expect(rebindBodies).toHaveLength(4));
+  expect(rebindBodies[3]!.expectedDigest).toBe("digest-server-v2");
+  expect(rebindBodies[3]!.commandId).not.toBe(rebindBodies[0]!.commandId);
+});
+
+it("P1-5 / P1-9 回归：requestJson 收到非 JSON 502 抛出规范 AgentApiError；bootError 横幅支持重试与关闭", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>502 Bad Gateway</html>", { status: 502, headers: { "content-type": "text/html" } })));
+  await expect(agentApi.bootstrap()).rejects.toSatisfy((err: unknown) =>
+    err instanceof AgentApiError && err.payload.status === 502 && err.payload.message.includes("502"));
+
+  let failBootstrap = true;
+  installWorkbenchRoutes({
+    conversations: [],
+    onRequest: url => {
+      if (url.endsWith("/bootstrap")) {
+        if (failBootstrap) return { status: 503, body: { code: "TEMPORARILY_UNAVAILABLE", message: "服务启动中", requestId: "r-boot", retryAction: "wait", currentRevisionId: null } };
+        return { status: 200, body: BOOTSTRAP };
+      }
+      return null;
+    },
+  });
+  renderAt("/agent");
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("服务启动中");
+  failBootstrap = false;
+  await userEvent.click(within(alert).getByRole("button", { name: "重试" }));
+  await waitFor(() => expect(screen.queryByText("服务启动中")).toBeNull());
 });
 

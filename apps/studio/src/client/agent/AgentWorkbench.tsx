@@ -236,7 +236,53 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [streamDisconnected, setStreamDisconnected] = useState(false);
   const [accepting, setAccepting] = useState<string[]>([]);
   const acceptanceInFlight = useRef(new Set<string>());
+  const [rebindingIds, setRebindingIds] = useState<string[]>([]);
+  const rebindInFlight = useRef(new Set<string>());
+  const rebindCommands = useRef(new Map<string, string>());
   const cancelCommands = useRef(new Map<string, CancelRun>());
+  const pendingDraftSaves = useRef(new Map<string, { draft: DraftState; ownerId: string | undefined; timer: number }>());
+  const flushDraftSaves = useCallback((targetId?: string) => {
+    if (targetId !== undefined) {
+      const pending = pendingDraftSaves.current.get(targetId);
+      if (!pending) return;
+      window.clearTimeout(pending.timer);
+      pendingDraftSaves.current.delete(targetId);
+      saveDraft(targetId, pending.draft, pending.ownerId);
+      return;
+    }
+    for (const [id, pending] of pendingDraftSaves.current) {
+      window.clearTimeout(pending.timer);
+      saveDraft(id, pending.draft, pending.ownerId);
+    }
+    pendingDraftSaves.current.clear();
+  }, []);
+  const cancelDraftSave = useCallback((id: string) => {
+    const pending = pendingDraftSaves.current.get(id);
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    pendingDraftSaves.current.delete(id);
+  }, []);
+  const scheduleDraftSave = useCallback((id: string, draft: DraftState) => {
+    cancelDraftSave(id);
+    const timer = window.setTimeout(() => {
+      pendingDraftSaves.current.delete(id);
+      saveDraft(id, draft, storageOwner);
+    }, 300);
+    pendingDraftSaves.current.set(id, { draft, ownerId: storageOwner, timer });
+  }, [cancelDraftSave, storageOwner]);
+  useEffect(() => {
+    if (page !== "chat") flushDraftSaves();
+  }, [page, flushDraftSaves]);
+  useEffect(() => {
+    const flushAll = () => flushDraftSaves();
+    window.addEventListener("beforeunload", flushAll);
+    window.addEventListener("pagehide", flushAll);
+    return () => {
+      window.removeEventListener("beforeunload", flushAll);
+      window.removeEventListener("pagehide", flushAll);
+      flushDraftSaves();
+    };
+  }, [flushDraftSaves]);
   const chatScroll = useRef<HTMLDivElement | null>(null);
   const pinnedBottom = useRef(true);
   const [unseenMessages, setUnseenMessages] = useState(false);
@@ -263,7 +309,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
 
   const refreshBootstrap = useCallback(async () => {
     const value = await agentApi.bootstrap();
-    if (mounted.current) setBootstrap(value);
+    if (mounted.current) { setBootstrap(value); setBootError(""); }
   }, []);
 
   useEffect(() => {
@@ -514,9 +560,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
 
   // 一条当前 SSE；离开的在途会话按事实轮询，避免几十条 EventSource 占满浏览器连接。
   // 同一会话合并在途补读（finally 释放）：慢响应不再每 tick 叠加新请求，也就不会被更新的序号丢弃（R3）。
+  // 标签页隐藏时暂停轮询，切回前台时立即补读一次。
   useEffect(() => {
     const inFlight = new Set<string>();
-    const timer = window.setInterval(() => {
+    const tick = () => {
+      if (document.visibilityState === "hidden") return;
       for (const [id, item] of cache.current) {
         if (inFlight.has(id)) continue;
         const hasOffPageRequests = item.queuedOffPage.length > 0;
@@ -534,11 +582,29 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           }
         })().finally(() => { inFlight.delete(id); });
       }
-    }, 2000);
-    return () => window.clearInterval(timer);
+    };
+    let timer: number | undefined;
+    const syncTimer = () => {
+      if (document.visibilityState === "hidden") {
+        if (timer !== undefined) { window.clearInterval(timer); timer = undefined; }
+        return;
+      }
+      if (timer === undefined) timer = window.setInterval(tick, 2000);
+    };
+    const onVisibility = () => {
+      syncTimer();
+      if (document.visibilityState !== "hidden") tick();
+    };
+    syncTimer();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (timer !== undefined) window.clearInterval(timer);
+    };
   }, [refreshSnapshot, readEventEntity]);
 
   useEffect(() => {
+    flushDraftSaves();
     cache.current.activate(conversationId);
     setRevisionCache(revisionStore.activate(conversationId));
     setView(conversationId ? cache.current.get(conversationId) ?? EMPTY_VIEW : EMPTY_VIEW);
@@ -600,6 +666,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       onBusiness: event => {
         if (disposed || disconnected || activeId.current !== id || seen.has(event.eventId)) return;
         seen.add(event.eventId);
+        if (seen.size > 2000) {
+          let removeCount = seen.size - 1000;
+          for (const oldId of seen) {
+            seen.delete(oldId);
+            if (--removeCount <= 0) break;
+          }
+        }
         if (event.kind === "artifact.delivered" && event.notification === "new_output") setNotices(current => appendNotice(current, id, event.entityId));
         if (event.kind !== "message.changed") { void readEventEntity(id, event, { readHead }); return; }
         // 同一条消息的 GET 和引用补读一起完成。若新事件超过实际返回的 revision，再读一次。
@@ -718,15 +791,28 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     finally { renameBusy.current = false; }
   };
 
-  const updateDraftFor = (id: string, update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState>)) => {
+  const updateDraftFor = (
+    id: string,
+    update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null),
+    immediate = true,
+  ) => {
     setDrafts(current => {
       const base = current[id] ?? loadDraft(id, storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null };
-      const next = { ...base, ...(typeof update === "function" ? update(base) : update) };
-      saveDraft(id, next, storageOwner); return { ...current, [id]: next };
+      const patch = typeof update === "function" ? update(base) : update;
+      if (patch === null) return current;
+      const next = { ...base, ...patch };
+      if (immediate) {
+        cancelDraftSave(id);
+        saveDraft(id, next, storageOwner);
+      } else {
+        scheduleDraftSave(id, next);
+      }
+      return { ...current, [id]: next };
     });
   };
   const draftId = conversationId ?? "new";
-  const updateDraft = (update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState>)) => updateDraftFor(draftId, update);
+  const updateDraft = (update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null), immediate = true) =>
+    updateDraftFor(draftId, update, immediate);
   const pendingFiles = uploads.entries.filter(job => job.owner === draftId);
   const attachFiles = (files: File[]) => {
     if (sending.current.has(draftId) || files.length === 0) return;
@@ -740,6 +826,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const created = await agentApi.createConversation("新的会话");
     setDrafts(current => {
       const draft = current.new;
+      cancelDraftSave("new"); cancelDraftSave(created.id);
       saveDraft(created.id, draft, storageOwner); clearDraft("new", storageOwner);
       return { ...current, [created.id]: draft, new: { text: "", targetArtifactId: null, targetRevisionId: null } };
     });
@@ -759,7 +846,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         if (activeId.current === conversation.id) setView(next);
       }
     });
-  const updateDraftText = (text: string) => updateDraft({ text });
+  const updateDraftText = (text: string) => updateDraft({ text }, false);
   const unbindTarget = () => updateDraft({ targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null });
   const removeLibrarySelection = (index: number) => updateDraft({ librarySelections: currentDraft.librarySelections?.filter((_, i) => i !== index) ?? [] });
   // §11.7 来源9：库选材并入当前会话草稿后回该会话；无当前会话时并入“新对话”草稿
@@ -803,27 +890,55 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       localStorage.removeItem(key);
       await refreshSnapshot(proposal.conversationId);
     } catch (error) {
-      if (error instanceof AgentApiError && error.payload.status < 500) localStorage.removeItem(key);
+      if (error instanceof AgentApiError && error.payload.status < 500) {
+        localStorage.removeItem(key);
+        void refreshSnapshot(proposal.conversationId);
+      }
       if (activeId.current === proposal.conversationId) setActionError(error instanceof Error ? error.message : "确认结果未返回，可用原请求重试。");
     } finally { acceptanceInFlight.current.delete(proposal.id); setAccepting([...acceptanceInFlight.current]); }
   };
   const rebindProposal = async (proposal: Proposal, changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"]): Promise<Proposal> => {
-    const updated = await agentApi.rebindProposal(proposal.id, {
-      commandId: agentApi.newCommandId(),
-      expectedDigest: proposal.digest,
-      changes,
-    });
-    const prior = cache.current.get(proposal.conversationId);
-    if (prior) {
-      const next = { ...prior, proposals: mergeProposals(prior.proposals, [updated]) };
-      cache.current.set(proposal.conversationId, next);
-      if (activeId.current === proposal.conversationId) setView(next);
+    if (rebindInFlight.current.has(proposal.id)) {
+      throw new Error("正在更新该提案的报价，请稍候。");
     }
-    if (currentDraft.proposalId === proposal.id) {
-      updateDraft({ proposalDigest: updated.digest });
+    const changesKey = JSON.stringify(changes);
+    const cmdKey = `${proposal.id}:${proposal.digest}:${changesKey}`;
+    const commandId = rebindCommands.current.get(cmdKey) ?? agentApi.newCommandId();
+    rebindCommands.current.set(cmdKey, commandId);
+    rebindInFlight.current.add(proposal.id);
+    setRebindingIds([...rebindInFlight.current]);
+    try {
+      const updated = await agentApi.rebindProposal(proposal.id, {
+        commandId,
+        expectedDigest: proposal.digest,
+        changes,
+      });
+      for (const key of [...rebindCommands.current.keys()]) {
+        if (key.startsWith(`${proposal.id}:`)) rebindCommands.current.delete(key);
+      }
+      const prior = cache.current.get(proposal.conversationId);
+      if (prior) {
+        const next = { ...prior, proposals: mergeProposals(prior.proposals, [updated]) };
+        cache.current.set(proposal.conversationId, next);
+        if (activeId.current === proposal.conversationId) setView(next);
+      }
+      updateDraftFor(
+        proposal.conversationId,
+        draft => (draft.proposalId === proposal.id ? { proposalDigest: updated.digest } : null),
+        true,
+      );
+      setBudgetAttempt(n => n + 1);
+      return updated;
+    } catch (error) {
+      if (error instanceof AgentApiError && error.payload.status < 500) {
+        rebindCommands.current.delete(cmdKey);
+        void refreshSnapshot(proposal.conversationId);
+      }
+      throw error;
+    } finally {
+      rebindInFlight.current.delete(proposal.id);
+      setRebindingIds([...rebindInFlight.current]);
     }
-    setBudgetAttempt(n => n + 1);
-    return updated;
   };
   const cancelProduction = async (run: Run) => {
     const command = cancelCommands.current.get(run.id) ?? { commandId: agentApi.newCommandId(), expectedRevision: run.revision };
@@ -925,11 +1040,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (!retry && mode === "new" && target) {
       const head = view.artifacts.find(artifact => artifact.id === target.artifactId);
       if (head && head.revisionId !== target.revisionId) {
-        setActionError("绑定的修改目标已过期，请查看最新版本，再决定是否修改。"); return;
+        setActionError("绑定的修改目标已过期，请查看最新版本，再决定是否修改。"); setSendingNow(false); return;
       }
     }
     if (!retry && mode === "steer" && target && (activeMessage?.target?.artifactId !== target.artifactId || activeMessage.target.revisionId !== target.revisionId)) {
-      setActionError("这份草稿针对另一份产物，请正常发送为新请求，或先清除修改目标。"); return;
+      setActionError("这份草稿针对另一份产物，请正常发送为新请求，或先清除修改目标。"); setSendingNow(false); return;
     }
     const command = retry ? pendingSend[id]! : {
       ...messageInput(draft.text.trim(), mode === "steer" ? activeMessage?.target ?? null : target),
@@ -969,6 +1084,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         const keepPicks = command.mode === "new" ? [] : pending.librarySelections ?? [];
         const keepUploads = command.mode === "steer" ? pending.uploads : undefined;
         const reset: DraftState = { text: "", targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, librarySelections: keepPicks, ...(keepUploads?.length ? { uploads: keepUploads } : {}) };
+        cancelDraftSave(id);
         if (keepPicks.length || keepUploads?.length) saveDraft(id, reset, storageOwner); else clearDraft(id, storageOwner);
         return { ...current, [id]: reset };
       });
@@ -1288,8 +1404,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onReply: (proposal: Proposal) => { messageCallbacks.current.replyToProposal(proposal); composerInput.current?.focus(); },
     onRetry: () => void messageCallbacks.current.retryReferences(),
   }), []);
-  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={view.proposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} revisions={revisionCache} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
-    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, view.proposals, view.runs, view.materialBatches, accepting, revisionCache, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings]);
+  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={view.proposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
+    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, view.proposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
@@ -1389,7 +1505,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       {settingsVisited ? <Suspense fallback={null}><FrameSettings budget={budget?.value ?? null} budgetIssue={budget?.issue ?? ''} onBudgetRetry={() => setBudgetAttempt(n => n + 1)} onStorageCleaned={invalidateArchivedMedia} page={page} bootstrap={bootstrap} conversations={conversations} onConversation={openConversation} onPage={setPage} onLogout={onLogout} onCatalogRefresh={refreshBootstrap} onSkillMutationChange={setSkillMutation} onLibraryBringIn={bringLibraryPicks} libraryBringTarget={conversationId ? "current" : "new"} /></Suspense> : null}
       <div ref={chatWorkspace} className="agent-chat-workspace" hidden={page !== "chat"}>
       {connectionState ? <div role="status" className="agent-connection-state">{connectionState}<button type="button" onClick={() => conversationId && void refreshSnapshot(conversationId, true)}>重新连接</button></div> : null}
-      {actionError || bootError ? <div className="agent-action-error" role="alert">{actionError || bootError}<button type="button" onClick={() => setActionError("")}>知道了</button></div> : null}
+      {bootError ? <div className="agent-action-error" role="alert"><span>{bootError}</span><button type="button" onClick={() => {
+        setBootError("");
+        void refreshBootstrap().catch(error => {
+          if (mounted.current) setBootError(error instanceof Error ? error.message : "无法连接工作台服务。");
+        });
+      }}>重试</button><button type="button" onClick={() => setBootError("")}>关闭</button></div> : null}
+      {actionError ? <div className="agent-action-error" role="alert"><span>{actionError}</span><button type="button" onClick={() => setActionError("")}>知道了</button></div> : null}
       {focusPreview && !workMode ? progressCard(true) : null}
       <Group className="agent-main" orientation="horizontal" id="vf-agent-panels" onLayoutChanged={layout => { if (!compactWork && layout["agent-chat"]) savePanelLayout(layout); }} defaultLayout={panelLayout ?? undefined}>
         <Panel id="agent-chat" defaultSize="27%" minSize="23%" maxSize="42%" collapsible panelRef={chatPanel} onResize={size => { if (!compactWork) setFocusPreview(size.asPercentage === 0); }}>
@@ -1548,7 +1670,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 simulated={isSimulated} openBatchId={openBatchId}
                 onRevisionLoaded={cacheRevision}
               /></WorkCenter></div> : null}
-              {view.proposals.length || view.proposalCursor ? <details className="agent-proposals-list" open={proposalsOpen} onToggle={event => setProposalsOpen(event.currentTarget.open)}><summary>制作提案 · {view.proposals.length}</summary>{proposalsOpen ? <>{view.proposals.map(proposal => <ProposalCard key={proposal.id} budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onRebind={rebindProposal} onOpenModelsSettings={canManage ? openModelsSettings : undefined} proposal={proposal} onAccept={p => void acceptProposal(p)} onReply={replyToProposal} busy={accepting.includes(proposal.id)} artifacts={view.artifacts} revisions={revisionCache} works={view.works} onOpen={openArtifact} onOpenRun={runId => void openRun(runId)} />)}{view.proposalCursor ? <button type="button" onClick={() => void loadMoreOutputs("proposals")}>更多提案</button> : null}</> : null}</details> : null}
+              {view.proposals.length || view.proposalCursor ? <details className="agent-proposals-list" open={proposalsOpen} onToggle={event => setProposalsOpen(event.currentTarget.open)}><summary>制作提案 · {view.proposals.length}</summary>{proposalsOpen ? <>{view.proposals.map(proposal => <ProposalCard key={proposal.id} budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onRebind={rebindProposal} onOpenModelsSettings={canManage ? openModelsSettings : undefined} proposal={proposal} onAccept={p => void acceptProposal(p)} onReply={replyToProposal} busy={accepting.includes(proposal.id)} rebinding={rebindingIds.includes(proposal.id)} artifacts={view.artifacts} revisions={revisionCache} works={view.works} onOpen={openArtifact} onOpenRun={runId => void openRun(runId)} />)}{view.proposalCursor ? <button type="button" onClick={() => void loadMoreOutputs("proposals")}>更多提案</button> : null}</> : null}</details> : null}
             </div>
           </section>
         </Panel>
@@ -1566,6 +1688,7 @@ type MessageRowProps = {
   onRebind?: ((proposal: Proposal, changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"]) => Promise<Proposal>) | undefined;
   onOpenModelsSettings?: (() => void) | undefined;
   onAccept?: ((proposal: Proposal) => void) | undefined; onReply: (proposal: Proposal) => void; accepting: string[];
+  rebindingIds?: readonly string[] | undefined;
   revisions: Record<string, ArtifactRevision>; errors: Record<string, string>; onRetry: () => void;
 };
 
@@ -1603,13 +1726,13 @@ function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): 
     || prev.onAccept !== next.onAccept || prev.onRebind !== next.onRebind || prev.onOpenModelsSettings !== next.onOpenModelsSettings
     || prev.onReply !== next.onReply || prev.onRetry !== next.onRetry) return false;
   if (next.message.references.proposalIds.length) {
-    for (const key of ["works", "artifacts", "proposals", "runs", "materialBatches", "revisions", "errors", "accepting", "budgetRemaining", "poolModels"] as const) if (prev[key] !== next[key]) return false;
+    for (const key of ["works", "artifacts", "proposals", "runs", "materialBatches", "revisions", "errors", "accepting", "rebindingIds", "budgetRemaining", "poolModels"] as const) if (prev[key] !== next[key]) return false;
     return true;
   }
   return messageRowSignature(prev) === messageRowSignature(next);
 }
 
-export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, anchored, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, revisions, errors, onRetry }: MessageRowProps) {
+export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, anchored, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, errors, onRetry }: MessageRowProps) {
   const isUser = message.role === "user", notice = message.role === "system_notice";
   const targetTitle = message.feedback?.workId ? works.find(work => work.id === message.feedback?.workId)?.title ?? "已选创作"
     : message.target ? artifacts.find(artifact => artifact.id === message.target?.artifactId)?.title ?? "已选作品" : null;
@@ -1653,7 +1776,7 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
       })}</div>
       {message.references.proposalIds.map(id => {
         const proposal = proposals.find(item => item.id === id);
-        return proposal ? <ProposalCard key={id} budgetRemaining={budgetRemaining} poolModels={poolModels} onRebind={onRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAccept} onReply={onReply} busy={accepting.includes(id)} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} /> : unavailable(`proposal:${id}`, "制作提案");
+        return proposal ? <ProposalCard key={id} budgetRemaining={budgetRemaining} poolModels={poolModels} onRebind={onRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAccept} onReply={onReply} busy={accepting.includes(id)} rebinding={rebindingIds?.includes(id) ?? false} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} /> : unavailable(`proposal:${id}`, "制作提案");
       })}
     </div>
   </div>;

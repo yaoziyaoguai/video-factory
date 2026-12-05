@@ -61,7 +61,7 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
     );
   }
   if (!session) {
-    return <main className="auth-stage"><LoaderCircle className="auth-spinner" aria-label="正在检查登录状态" /></main>;
+    return <main className="auth-stage"><span role="status" aria-label="正在检查登录状态"><LoaderCircle className="auth-spinner" aria-hidden="true" /></span></main>;
   }
   if (session.enabled && !session.authenticated) {
     return <LoginPanel notice={logoutNotice} onAuthenticated={authenticated => { setLogoutNotice(""); acceptSession(authenticated); }} />;

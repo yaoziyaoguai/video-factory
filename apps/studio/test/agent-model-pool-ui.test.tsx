@@ -737,4 +737,49 @@ describe("Model Pool Settings, Progressive Disclosure ProposalCard & Composer De
     // 整批下拉当前值应指向主选 Seedance（代表未单改的 shot-2），而非刚单改的 Colab shot-1
     expect(batchVideoSelect.value).toBe(ARK_VIDEO_BINDING.configurationRevisionId);
   });
+
+  it("P1-2 回归：强制展开选模抽屉时隐藏无反应的『调整模型』开关；失效态且池为空时显式给出『当前无可用模型』与『前往模型配置』", async () => {
+    const blocked = makePoolProposal({
+      acceptanceBlocker: {
+        code: "MODEL_SELECTION_REQUIRED",
+        message: "当前视频尚未设置默认模型，请先在卡片中选择具体模型。",
+        action: "select_model",
+      },
+    });
+    const ui = render(
+      <ProposalCard
+        proposal={blocked}
+        busy={false}
+        artifacts={[]}
+        revisions={{}}
+        works={[]}
+        poolModels={POOL_BOOTSTRAP.models}
+        onRebind={async p => p}
+        onOpen={() => {}}
+        onAccept={() => {}}
+      />,
+    );
+    expect(screen.getByLabelText("整批视频模型")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "调整模型" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "收起调整" })).toBeNull();
+
+    const onOpenModelsSettings = vi.fn();
+    ui.rerender(
+      <ProposalCard
+        proposal={makePoolProposal({ state: "stale" })}
+        busy={false}
+        artifacts={[]}
+        revisions={{}}
+        works={[]}
+        poolModels={[]}
+        onRebind={async p => p}
+        onOpenModelsSettings={onOpenModelsSettings}
+        onOpen={() => {}}
+        onAccept={() => {}}
+      />,
+    );
+    expect(screen.getByText(/当前无可用模型/)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "前往模型配置" }));
+    expect(onOpenModelsSettings).toHaveBeenCalledTimes(1);
+  });
 });

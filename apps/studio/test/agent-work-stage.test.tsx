@@ -1423,7 +1423,12 @@ describe("E1 片段阅读身份（AUD-01）", () => {
     // 第二版成片到达：整片与片段的阅读身份仍是 v1 修订绑定的 run-1。
     harness.snapshot.works[0] = workFixture({ id: "work-1", title: "片段阅读", stage: "video", revision: 2, video: { draft: v2 } });
     harness.snapshot.runs.items = [run1, run2];
-    FakeEventSource.instances.find(source => !source.closed)!.emit("business", { eventId: "v2-done", kind: "work.changed", entityId: "work-1", entityVersion: 2 });
+    const source = await waitFor(() => {
+      const current = FakeEventSource.instances.find(item => !item.closed);
+      expect(current).toBeDefined();
+      return current!;
+    });
+    source.emit("business", { eventId: "v2-done", kind: "work.changed", entityId: "work-1", entityVersion: 2 });
     await screen.findByText("正在看旧版本，不能在这里确认；请回到最新稿。");
     expect(screen.queryByRole("button", { name: /新版片段/ })).not.toBeInTheDocument();
     expect(document.querySelector(".agent-stage-body video")?.getAttribute("src")).toContain("whole-1");
@@ -2717,4 +2722,47 @@ it("双击认可不会跨到另一个待审事项，须单独点击审阅下一�
   expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(1);
   await userEvent.click(next);
   expect(await findCanvasText("需要单独查看的另一项")).toBeVisible();
+});
+
+it("P1-8 回归：针对片段写完意见再点『对此时刻提意见』保留原意见文字并追加时间码", async () => {
+  const video = { kind: "artifact_revision" as const, artifactId: "seg-video", revisionId: "seg-rev-1", digest: "seg-v1" };
+  const run = runFixture("run-seg", "分镜成片", video.artifactId, video.revisionId, [
+    segmentFixture("s1", "第一镜开场", null, "succeeded"),
+  ]);
+  const harness = installStageRoutes({
+    works: [workFixture({ id: "seg-work", title: "片段意见保留", stage: "video", video: { draft: video } })],
+    onRequest: url => url.endsWith("/revisions/seg-rev-1")
+      ? { status: 200, body: { ...videoRevisionFixture(video.artifactId, video.revisionId, run.id, "seg-blob-1") } } : null,
+  });
+  harness.snapshot.runs.items = [run];
+  renderAt("/agent/conv-w");
+  const player = await screen.findByLabelText<HTMLVideoElement>("视频预览");
+  await userEvent.click(screen.getByText(/声音与片段/));
+  await userEvent.click(await screen.findByRole("button", { name: /第一镜开场/ }));
+  const textarea = screen.getByRole("textbox", { name: "意见" });
+  await userEvent.type(textarea, "开场镜头曝光偏暗");
+  act(() => { player.currentTime = 12; player.dispatchEvent(new Event("timeupdate", { bubbles: true })); });
+  await userEvent.click(screen.getByRole("button", { name: "对此时刻提意见" }));
+  expect(textarea).toHaveValue("开场镜头曝光偏暗\n\n[00:12] ");
+});
+
+it("P2-6 回归：收起单个素材批次不会联动关闭外层『会话参考素材』折叠区", async () => {
+  const work = workFixture({ id: "mat-work", title: "参考素材折叠", content: { draft: { kind: "message_text", messageId: "m1", text: "正文", author: "assistant" } } });
+  const batch = batchFixture("batch-outer-1", "海边灯塔", []);
+  installStageRoutes({
+    works: [work],
+    materialBatches: [batchIndexFixture("batch-outer-1", "海边灯塔", "video", 0)],
+    batchDetails: { "batch-outer-1": batch },
+  });
+  renderAt("/agent/conv-w");
+  const outerSummary = await screen.findByText("会话参考素材");
+  const outerDetails = outerSummary.closest("details")!;
+  await userEvent.click(outerSummary);
+  expect(outerDetails.open).toBe(true);
+  const innerSummary = screen.getByText("海边灯塔");
+  await userEvent.click(innerSummary);
+  await screen.findByText("这次搜索没有结果，批次仍保留在这里。");
+  // 收起内层批次后，外层「会话参考素材」仍保持展开
+  await userEvent.click(innerSummary);
+  expect(outerDetails.open).toBe(true);
 });

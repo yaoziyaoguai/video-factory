@@ -515,3 +515,43 @@ it("Colab 原生视频连接在设置面板与厂商连接共存，自动填充�
   expect(api.posts[0]!.connection.protocol).toBe("colab");
   expect(api.posts[0]!.connection.models[0]!.isDefault).toBe(true);
 });
+
+it("P1-1: 未就绪或已停用的 Flow 连接在视频与音乐页签仍可见并可直达编辑，不误报无连接", async () => {
+  const settings = fixture();
+  settings.connections.push({
+    id: "provider-flow-unready",
+    name: "北京 Flow",
+    protocol: "flow-browser",
+    baseUrl: "https://flow.google.com",
+    apiKey: null,
+    credentialConfigured: false,
+    enabled: true,
+    models: [
+      { id: "flow-m1", name: "Flow Music (Lyria)", modelId: "flow-lyria", kind: "music", features: [], contextWindowTokens: null, maxOutputTokens: null, enabled: true, isDefault: false },
+    ],
+  });
+  routes({ settings });
+  page();
+  await screen.findByText("型号甲");
+
+  await userEvent.click(screen.getByRole("tab", { name: /音乐模型/ }));
+  expect(screen.queryByText("还没有音乐供应商连接")).toBeNull();
+  const inactiveRegion = screen.getByLabelText("未启用或未就绪的连接");
+  expect(within(inactiveRegion).getByText("北京 Flow")).toBeVisible();
+  expect(within(inactiveRegion).getByText(/未就绪/)).toBeVisible();
+
+  await userEvent.click(within(inactiveRegion).getByRole("button", { name: "编辑连接" }));
+  const dialog = screen.getByRole("dialog", { name: "连接配置" });
+  expect((within(dialog).getByLabelText("连接名称") as HTMLInputElement).value).toBe("北京 Flow");
+  expect(dialog.textContent).not.toContain("Unix Socket");
+  expect(dialog.textContent).not.toContain("UDS");
+
+  // 切到新建空白连接后直接切回其他连接，不误报未保存更改
+  await userEvent.selectOptions(within(dialog).getByLabelText("使用连接"), "__new__");
+  await userEvent.selectOptions(within(dialog).getByLabelText("使用连接"), "provider-openai");
+  expect(within(dialog).queryByText(/当前连接有未保存的更改/)).toBeNull();
+
+  // 切换协议到 flow-browser 时重置不合法的 OpenAI baseUrl
+  await userEvent.selectOptions(within(dialog).getByLabelText("接口协议"), "flow-browser");
+  expect((within(dialog).getByLabelText("接口地址") as HTMLInputElement).value).toBe("https://flow.google.com");
+});

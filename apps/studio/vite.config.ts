@@ -52,5 +52,30 @@ export default defineConfig({
   build: {
     outDir: "dist/client",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (
+            id.includes("/node_modules/react/")
+            || id.includes("/node_modules/react-dom/")
+            || id.includes("/node_modules/react-router/")
+            || id.includes("/node_modules/react-router-dom/")
+            || id.includes("/node_modules/scheduler/")
+          ) {
+            return "vendor-react";
+          }
+          if (
+            id.includes("/node_modules/lucide-react/")
+            || id.includes("/node_modules/react-resizable-panels/")
+            || id.includes("/node_modules/motion/")
+            || id.includes("/node_modules/framer-motion/")
+          ) {
+            return "vendor-ui";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

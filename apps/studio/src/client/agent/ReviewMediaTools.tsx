@@ -54,13 +54,14 @@ function RemixEditor({ timeline, runId, work, buffers, onRun, revisions }: {
     const invalid = segments.findIndex(cut => { const source = timeline.segments.find(s => s.id === cut.id)!;
       return cut.durationMs < 1 || cut.startMs < 0 || (source.sourceDurationMs !== null && source.kind === "video" && cut.startMs + cut.durationMs > source.sourceDurationMs); });
     if (invalid >= 0) { setIssue(`第 ${invalid + 1} 个镜头的切点超出源素材，请缩短时长或提前进点。`); return; }
-    await command.submit(input, body => agentApi.remixRun(runId, body));
+    const created = await command.submit(input, body => agentApi.remixRun(runId, body));
+    if (created) edit.clear();
   };
   return <details className="frame-refinement frame-remix"><summary>微调时间线与混音</summary>
     <form onSubmit={e => { e.preventDefault(); void submit(); }}><fieldset disabled={command.busy}>
       <ol className="frame-remix-cuts" aria-label="剪辑时间线">{value.cuts.map((cut, index) => {
         const source = timeline.segments.find(s => s.id === cut.id)!;
-        const availableDuration = source.kind === "video" && source.sourceDurationMs !== null ? Math.min(120000, source.sourceDurationMs - Number(cut.startMs)) : 120000;
+        const availableDuration = source.kind === "video" && source.sourceDurationMs !== null ? Math.max(1000, Math.min(120000, source.sourceDurationMs - Number(cut.startMs))) : 120000;
         return <li key={cut.id} onDragOver={e => { if (drag !== null) e.preventDefault(); }} onDrop={e => { if (drag !== null) { e.preventDefault(); move(value.cuts.findIndex(c => c.id === drag), index); setDrag(null); } }}>
           <header><span draggable onDragStart={e => { setDrag(cut.id); e.dataTransfer.setData("text/plain", cut.id); e.dataTransfer.effectAllowed = "move"; }} onDragEnd={() => setDrag(null)} title="拖动调整顺序"><GripVertical /></span>
             <strong>{index + 1}. {source.label}</strong><button type="button" aria-label={`上移 ${source.label}`} disabled={index === 0} onClick={() => move(index, index - 1)}><ArrowUp /></button>
@@ -99,6 +100,8 @@ export function ReviewMediaTools({ work, source, runId, buffers, onOpen, onRun, 
   const [style, setStyle] = useState<SubtitleStyle>("clean_bottom"), generate = useRevisionCommand<SubtitleReceipt>();
   const [timeline, setTimeline] = useState<RemixTimeline | null>(null), [error, setError] = useState(""), [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    setTimeline(null);
+    setError("");
     if (!runId) return;
     let current = true;
     void agentApi.remixTimeline(runId, source.revisionId).then(value => { if (current) setTimeline(value); })
@@ -107,7 +110,7 @@ export function ReviewMediaTools({ work, source, runId, buffers, onOpen, onRun, 
   }, [runId, source.revisionId, attempt]);
   return <div className="frame-review-tools">
     <details className="frame-refinement"><summary>生成字幕</summary><div className="frame-caption-generate">
-      <StylePicker value={style} onChange={setStyle} /><button type="button" className="frame-edit-primary" disabled={generate.busy || !!generate.receipt}
+      <StylePicker value={style} onChange={next => { setStyle(next); generate.clearReceipt(); }} /><button type="button" className="frame-edit-primary" disabled={generate.busy || !!generate.receipt}
         onClick={() => void generate.submit({ expectedRevision: work.revision, source, stylePreset: style }, input => agentApi.createSubtitleTrack(work.id, input))}>{generate.busy ? "正在对齐原声…" : "生成字幕初稿"}</button>
       {generate.receipt ? <button type="button" onClick={() => onOpen(generate.receipt!.artifact)}>审阅字幕 v{generate.receipt.revisionNumber}</button> : null}
       {generate.error ? <p role="alert">{generate.error}</p> : null}

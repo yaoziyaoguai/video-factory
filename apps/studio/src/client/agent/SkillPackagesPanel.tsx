@@ -66,7 +66,7 @@ export function SkillPackagesPanel({ visible, onCatalogRefresh, onMutationChange
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setDialog(null); return; }
     if (event.key !== "Tab") return;
-    const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(":is(button,input):not(:disabled)")];
+    const controls = [...event.currentTarget.querySelectorAll<HTMLElement>("a[href], summary, :is(button, input, select, textarea):not(:disabled)")];
     const first = controls[0], last = controls[controls.length - 1];
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }

@@ -59,10 +59,17 @@ export class RevisionCache {
   }
 
   private trim() {
-    const inactive = [...this.owners].filter(([, owner]) => owner !== this.active);
-    if (inactive.length <= 200) return this.values;
+    const active: string[] = [];
+    const inactive: string[] = [];
+    for (const [key, owner] of this.owners) {
+      if (owner === this.active) active.push(key);
+      else inactive.push(key);
+    }
+    const evictActive = active.length > 400 ? active.slice(0, active.length - 400) : [];
+    const evictInactive = inactive.length > 200 ? inactive.slice(0, inactive.length - 200) : [];
+    if (!evictActive.length && !evictInactive.length) return this.values;
     const retained = { ...this.values };
-    for (const [key] of inactive.slice(0, inactive.length - 200)) {
+    for (const key of [...evictActive, ...evictInactive]) {
       this.owners.delete(key);
       delete retained[key];
     }

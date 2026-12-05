@@ -43,19 +43,41 @@ async function requestJson<T>(method: string, url: string, body?: unknown, cache
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }).catch(() => { throw new Error("连接暂不可用，请检查服务后重试。"); });
   notifyAuthenticationLoss(url, response.status);
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   const text = await response.text();
-  const parsed = text ? JSON.parse(text) : null;
+  let decoded: unknown = null;
+  let parsed: Record<string, unknown> | null = null;
+  let parsedJson = !text;
+  if (text && (!contentType || contentType.includes("json") || contentType.startsWith("text/plain"))) {
+    try {
+      decoded = JSON.parse(text);
+      parsed = decoded && typeof decoded === "object" ? decoded as Record<string, unknown> : null;
+      parsedJson = true;
+    } catch {
+      parsedJson = false;
+    }
+  }
   if (!response.ok) {
     throw new AgentApiError({
-      code: parsed?.code ?? "TEMPORARILY_UNAVAILABLE",
-      message: parsed?.message ?? "请求失败。",
-      requestId: parsed?.requestId ?? "",
-      retryAction: parsed?.retryAction ?? "wait",
-      currentRevisionId: parsed?.currentRevisionId ?? null,
+      code: typeof parsed?.code === "string" ? parsed.code as ContractError["code"] : "TEMPORARILY_UNAVAILABLE",
+      message: typeof parsed?.message === "string" ? parsed.message : `请求失败（HTTP ${response.status}）`,
+      requestId: typeof parsed?.requestId === "string" ? parsed.requestId : "",
+      retryAction: typeof parsed?.retryAction === "string" ? parsed.retryAction as ContractError["retryAction"] : "wait",
+      currentRevisionId: typeof parsed?.currentRevisionId === "string" ? parsed.currentRevisionId : null,
       status: response.status,
     });
   }
-  return parsed as T;
+  if (!parsedJson) {
+    throw new AgentApiError({
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: `请求失败（HTTP ${response.status}）`,
+      requestId: "",
+      retryAction: "wait",
+      currentRevisionId: null,
+      status: response.status,
+    });
+  }
+  return decoded as T;
 }
 
 function newCommandId(): string {

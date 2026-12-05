@@ -98,9 +98,9 @@ export function TaskProgress({ submission, activeRequestId, messages, progress, 
     </details>
     <div className="agent-task-footer"><div className="agent-task-time">{active ? <span>已用时 <time>{elapsed(active.createdAt, now)}</time></span> : null}
       {current ? <span>最近进展 <time>{elapsed(current.updatedAt, now)}</time> 前</span> : null}
-      {queued.length ? <span>{queued.length} 条排队</span> : null}
+      {queued.length ? <span className="agent-task-queued-count">{queued.length} 条排队</span> : null}
     </div>
-    {activeRequestId ? <button type="button" className="agent-stop" disabled={stopping} onClick={async () => {
+    {activeRequestId ? <button type="button" className="agent-stop" title={stopping ? "正在停止本轮" : "停止本轮"} disabled={stopping} onClick={async () => {
       setStopping(true);
       if (!await onStop()) setStopping(false);
     }}><Square />{stopping ? "正在停止…" : "停止本轮"}</button> : null}</div>

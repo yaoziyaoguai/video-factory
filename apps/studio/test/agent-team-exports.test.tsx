@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ArtifactRevision, StudioAccounts } from "../src/shared/agent/generated/contracts.js";
 import { useRevisionCommand } from "../src/client/agent/useRevisionCommand.js";
 import { TeamSettings } from "../src/client/agent/TeamSettings.js";
-import { agentApi } from "../src/client/agent/api.js";
+import { agentApi, AgentApiError } from "../src/client/agent/api.js";
 import { RevisionExports } from "../src/client/agent/RevisionExports.js";
 
 const project = { artifactId:"project", revisionId:"project-old" };
@@ -17,7 +17,7 @@ afterEach(()=>vi.restoreAllMocks());
 it("媒体、字幕、三种时间线、主工程与来源工程指向当前准确修订",async()=>{
   const view=render(<RevisionExports revision={historical} />);
   await userEvent.click(screen.getByText("导出"));
-  expect(screen.getByRole("link",{name:"下载 MP4 成片"})).toHaveAttribute("href","/api/agent/v1/blobs/frozen-c2/content");
+  expect(screen.getByRole("link",{name:"下载 MP4 成片"})).toHaveAttribute("href","/api/agent/v1/blobs/frozen-c2/content?download=1");
   expect(screen.getByRole("link",{name:"下载 SRT"})).toHaveAttribute("href","/api/agent/v1/artifacts/video/revisions/video-v2/subtitles?format=srt");
   for(const [name,format] of [["Final Cut Pro XML","fcpxml"],["剪映草稿","jianying"],["OpenTimelineIO","otio"]]){
     expect(screen.getByRole("link",{name:name+" 工程包"})).toHaveAttribute("href","/api/agent/v1/runs/render-two/export?format="+format+"&revisionId=video-v2");
@@ -79,5 +79,17 @@ it("已收到回执后再次保存相同金额会以当前修订重新提交", a
   await act(async () => { await result.current.submit({ expectedRevision: 1, dayLimitMinor: 99 }, save); });
   await act(async () => { await result.current.submit({ expectedRevision: 3, dayLimitMinor: 99 }, save); });
   expect(save.mock.calls.map(([body]) => body.expectedRevision)).toEqual([1, 3]);
+  expect(save.mock.calls[0]![0].commandId).not.toBe(save.mock.calls[1]![0].commandId);
+});
+
+it("P1-6 useRevisionCommand 收到任意 4xx 均清理缓存 commandId，重试生成新命令", async () => {
+  const { result } = renderHook(() => useRevisionCommand<number>());
+  const save = vi.fn()
+    .mockRejectedValueOnce(new AgentApiError({ code: "INVALID_INPUT", message: "参数非法", requestId: "r1", retryAction: "none", currentRevisionId: null, status: 400 }))
+    .mockResolvedValueOnce(2);
+  await act(async () => { await result.current.submit({ expectedRevision: 1, dayLimitMinor: 99 }, save); });
+  expect(result.current.error).toBe("参数非法");
+  await act(async () => { await result.current.submit({ expectedRevision: 2, dayLimitMinor: 99 }, save); });
+  expect(save.mock.calls.map(([body]) => body.expectedRevision)).toEqual([1, 2]);
   expect(save.mock.calls[0]![0].commandId).not.toBe(save.mock.calls[1]![0].commandId);
 });

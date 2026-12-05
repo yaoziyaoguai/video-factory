@@ -56,9 +56,14 @@ describe("用户页资料 (T2-08/T2-10)", () => {
     expect(calls.filter(call => call.method === "PATCH")).toHaveLength(0);
 
     await userEvent.type(screen.getByLabelText("显示名称"), "  山中创作者  ");
+    // 编辑名称时即时清除 nameError
+    expect(screen.queryByText("请填写显示名称。")).toBeNull();
     await userEvent.type(screen.getByLabelText("个人简介"), "第一行\n第二行");
     await userEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(await screen.findByText("个人资料已保存。")).toBeVisible();
+    const savedMsg = await screen.findByText("个人资料已保存。");
+    expect(savedMsg).toBeVisible();
+    expect(savedMsg).toHaveAttribute("role", "status");
+    expect(savedMsg).not.toHaveClass("agent-field-error");
     expect(onCatalogRefresh).toHaveBeenCalledTimes(1);
     const sent = calls.filter(call => call.method === "PATCH").at(-1)!.body as { commandId: string; expectedRevision: number; displayName: string; bio: string };
     expect(sent).toEqual({ commandId: sent.commandId, expectedRevision: 2, displayName: "山中创作者", bio: "第一行\n第二行" });

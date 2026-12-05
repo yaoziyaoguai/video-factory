@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type CSSProperties } from "react";
+import { lazy, memo, Suspense, useEffect, useState, type CSSProperties } from "react";
 import type {
   ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, CreativeProjectContent,
   FileContent, InputRef, MediaContent, ModelBinding, OperationSpec, Proposal, ProposalModelLabel,
@@ -28,6 +28,11 @@ const RUN_STATE_LABEL = {
 } as const;
 
 const KINDS = { video: "视频", music: "音乐", image: "图片", speech: "配音", render: "合成" };
+const FLOW_UNIT_LABEL = {
+  flow_video_credits: "Flow 视频积分",
+  flow_music_credits: "Flow Music 积分",
+} as const;
+const flowUnitLabel = (unit: keyof typeof FLOW_UNIT_LABEL) => FLOW_UNIT_LABEL[unit];
 const FIT_LABEL = { contain_pad: "完整画面留边", cover_crop: "居中裁切", blur_backdrop: "模糊背景" } satisfies Record<RenderFitMode, string>;
 const MOTION_LABEL = { zoom_in: "推近", zoom_out: "拉远", pan: "平移" };
 const OP_STATE_LABEL = { pending: "等待中", running: "进行中", succeeded: "已完成", failed: "未完成", cancelled: "已停止" } as const;
@@ -498,14 +503,17 @@ function ProposalScope({
         const kindPool = op.kind !== "render" ? poolModels.filter(m => m.kind === op.kind && m.availability === "configured") : [];
         const modelInfo = op.model ? modelLabelOf(op.model, spec, poolModels) : null;
         const isColabOp = op.model?.providerId === "colab" || modelInfo?.externalUnit === "colab_cu";
+        const isFlowOp = op.model?.providerId === "flow-browser";
         const flowQuote = (op.kind === "video" || op.kind === "music") ? op.externalQuote : undefined;
         return <li key={op.operationId}>
           <strong>{opTitle}</strong><span className="agent-operation-line">{operationSummary(op)}</span>
           <span className="agent-operation-line">
             {flowQuote
-              ? `本次实时总价 ${flowQuote.credits} ${flowQuote.unit}（页面产出 ${flowQuote.outputCount} ${op.kind === "video" ? "条" : "首"}${flowQuote.outputCount > 1 ? "，只提交 1 次并取 1 份成品" : ""} · 人民币 API ¥0.00） · 最多 1 次`
+              ? `本次实时总价 ${flowQuote.credits} ${flowUnitLabel(flowQuote.unit)}（页面产出 ${flowQuote.outputCount} ${op.kind === "video" ? "条" : "首"}${flowQuote.outputCount > 1 ? "，取 1 份入库" : ""}） · 最多 ${op.maxCreateAttempts} 次`
+              : isFlowOp
+              ? `实时积分报价缺失 · 最多 ${op.maxCreateAttempts} 次`
               : isColabOp
-              ? `每次 ¥0.00 + Colab CU（${COLAB_CU_BASIS}） · 最多 1 次`
+              ? `每次 ¥0.00 + Colab CU（${COLAB_CU_BASIS}） · 最多 ${op.maxCreateAttempts} 次`
               : `每次 ${money(op.quotePerAttempt.amountMinor ?? 0)}（${op.priceKind === "estimate" ? "估价" : "封顶"}） · 最多 ${op.maxCreateAttempts} 次`}
           </span>
           <ol className="agent-operation-inputs" aria-label={`${op.operationId} 的输入`}>{op.inputs.map((ref, index) => <li key={index}>
@@ -540,6 +548,7 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   const speech = proposal.spec.operations.filter(op => op.kind === "speech");
   const speechMinor = speech.reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
   const colabCount = proposal.spec.operations.filter(op => op.model?.providerId === "colab").length;
+  const allFlowOps = proposal.spec.operations.filter(op => op.model?.providerId === "flow-browser");
   const flowVideoOps = proposal.spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "video" }> => op.kind === "video" && op.externalQuote?.unit === "flow_video_credits",
   );
@@ -550,24 +559,56 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   );
   const flowMusicCredits = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
   const flowMusicOutputs = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
+  const observedBalanceOf = (ops: readonly Extract<OperationSpec, { kind: "video" | "music" }>[]) => {
+    const balances = ops.map(op => op.externalQuote?.observedBalance).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+    return balances.length ? Math.min(...balances) : undefined;
+  };
+  const flowVideoBalance = observedBalanceOf(flowVideoOps);
+  const flowMusicBalance = observedBalanceOf(flowMusicOps);
+  const flowVideoInsufficient = flowVideoBalance !== undefined && flowVideoCredits > flowVideoBalance;
+  const flowMusicInsufficient = flowMusicBalance !== undefined && flowMusicCredits > flowMusicBalance;
+  const flowMissingQuote = allFlowOps.some(op => (op.kind !== "video" && op.kind !== "music") || !op.externalQuote);
+  const hasCnyPaidOps = proposal.spec.maxSpend.amountMinor > 0 || proposal.spec.operations.some(
+    op => op.model?.providerId !== "flow-browser" && op.model?.providerId !== "colab" && (op.quotePerAttempt.amountMinor ?? 0) > 0,
+  );
+  const pureFlowProposal = allFlowOps.length > 0 && !hasCnyPaidOps && colabCount === 0;
   const zeroLocalRender = proposal.spec.operations.some(op => op.kind === "render" && op.quotePerAttempt.amountMinor === 0);
   return <>
-    <p className="agent-proposal-price-headline">{estimated ? "估算" : "报价"} {money(totalMinor)} · 本次授权 {money(proposal.spec.maxSpend.amountMinor)}。{estimated ? "估算不代表实际账单或供应商账单封顶。" : "报价不代表实际账单。"}</p>
-    {flowVideoOps.length > 0 ? <p className="agent-model-note agent-flow-video-quote-note">Flow 视频会员实时总报价：{flowVideoCredits} flow_video_credits（{flowVideoOps.length} 次操作，页面产出 {flowVideoOutputs} 条；与音乐积分独立核算，不计入人民币 API 账单）。</p> : null}
-    {flowMusicOps.length > 0 ? <p className="agent-model-note agent-flow-music-quote-note">Flow Music 会员实时总报价：{flowMusicCredits} flow_music_credits（{flowMusicOps.length} 次操作，页面产出 {flowMusicOutputs} 首；与视频积分独立核算，不计入人民币 API 账单）。</p> : null}
+    {!pureFlowProposal ? (
+      <p className="agent-proposal-price-headline">{estimated ? "估算" : "报价"} {money(totalMinor)} · 本次授权 {money(proposal.spec.maxSpend.amountMinor)}。{estimated ? "估算不代表实际账单或供应商账单封顶。" : "报价不代表实际账单。"}</p>
+    ) : null}
+    {flowVideoOps.length > 0 ? <p className={`agent-model-note agent-flow-video-quote-note${pureFlowProposal ? " agent-proposal-price-headline" : ""}`}>
+      Flow 视频实时总价：{flowVideoCredits} Flow 视频积分（页面产出 {flowVideoOutputs} 条）
+      {flowVideoBalance !== undefined ? ` · 账户余额 ${flowVideoBalance} 积分` : ""}
+    </p> : null}
+    {flowVideoInsufficient ? <p className="agent-field-error agent-flow-balance-warning" role="alert">
+      Flow 视频积分余额不足（需 {flowVideoCredits}，当前余额 {flowVideoBalance}）。
+    </p> : null}
+    {flowMusicOps.length > 0 ? <p className={`agent-model-note agent-flow-music-quote-note${pureFlowProposal ? " agent-proposal-price-headline" : ""}`}>
+      Flow Music 实时总价：{flowMusicCredits} Flow Music 积分（页面产出 {flowMusicOutputs} 首）
+      {flowMusicBalance !== undefined ? ` · 账户余额 ${flowMusicBalance} 积分` : ""}
+    </p> : null}
+    {flowMusicInsufficient ? <p className="agent-field-error agent-flow-balance-warning" role="alert">
+      Flow Music 积分余额不足（需 {flowMusicCredits}，当前余额 {flowMusicBalance}）。
+    </p> : null}
+    {flowMissingQuote ? <p className="agent-field-error" role="status">部分 Flow 操作缺少实时积分报价，请刷新实时报价或重新准备。</p> : null}
     {colabCount > 0 ? <p className="agent-model-note agent-colab-cu-note">算力分开核算：含 {colabCount} 镜 Google Colab 计算单元（{COLAB_CU_BASIS}；不计入厂商人民币账单）。</p> : null}
     {zeroLocalRender ? <p className="agent-model-note">{speech.length ? `本次新配音 ${money(speechMinor)}；` : ""}本地合成 ¥0.00 仅指该操作无媒体供应商费用，其他制作操作与运行成本需分别核对。</p> : null}
     {simulated ? <p className="agent-model-note">模拟媒体，仅验证流程，不发生真实扣费。</p> : null}
-    <details className="agent-scope-details"><summary>费用说明</summary><p>{proposal.priceDisclosure}</p></details>
+    <details className="agent-scope-details"><summary>费用说明</summary>
+      <p>{proposal.priceDisclosure}</p>
+      {allFlowOps.length > 0 ? <p className="agent-stage-muted">Flow 视频积分与 Flow Music 积分独立核算，不计入人民币 API 账单；页面多份产出仅提交 1 次并取 1 份入库。</p> : null}
+    </details>
   </>;
 }
 
-export function ProposalCard({
+export const ProposalCard = memo(function ProposalCard({
   proposal,
   budgetRemaining,
   onAccept,
   onReply,
   busy = false,
+  rebinding: externalRebinding = false,
   artifacts,
   revisions,
   works = [],
@@ -582,6 +623,7 @@ export function ProposalCard({
   onReply?: (proposal: Proposal) => void;
   budgetRemaining?: number | null | undefined;
   busy?: boolean;
+  rebinding?: boolean | undefined;
   onOpenRun?: ((runId: string) => void) | undefined;
   poolModels?: readonly PoolModelEntry[] | undefined;
   onRebind?: ((proposal: Proposal, changes: RebindProposal["changes"]) => Promise<Proposal>) | undefined;
@@ -589,21 +631,45 @@ export function ProposalCard({
 }) {
   const [now, setNow] = useState(Date.now);
   const [editingModels, setEditingModels] = useState(false);
-  const [rebinding, setRebinding] = useState(false);
+  const [localRebinding, setLocalRebinding] = useState(false);
   const [rebindError, setRebindError] = useState("");
   const [failedChanges, setFailedChanges] = useState<RebindProposal["changes"] | null>(null);
+  const rebinding = Boolean(externalRebinding || localRebinding);
+
+  const flowOpsInSpec = proposal.spec.operations.filter(
+    (op): op is Extract<OperationSpec, { kind: "video" | "music" }> =>
+      (op.kind === "video" || op.kind === "music") && op.model.providerId === "flow-browser",
+  );
+  const quoteExpiries = flowOpsInSpec
+    .map(op => op.externalQuote?.expiresAt ? Date.parse(op.externalQuote.expiresAt) : Number.NaN)
+    .filter(Number.isFinite);
+  const earliestQuoteExpiry = quoteExpiries.length ? Math.min(...quoteExpiries) : null;
+
+  // 同时监控提案总有效期与 Flow 实时报价最早过期时间，先到期先刷新状态。
+  useEffect(() => {
+    const currentNow = Date.now();
+    const deadlines = [Date.parse(proposal.expiresAt), ...(earliestQuoteExpiry !== null ? [earliestQuoteExpiry] : [])]
+      .filter(Number.isFinite);
+    const nextDeadline = deadlines.filter(ts => ts > currentNow).sort((a, b) => a - b)[0];
+    if (nextDeadline === undefined) {
+      if (deadlines.some(ts => ts <= currentNow && ts > now)) setNow(currentNow);
+      return;
+    }
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(nextDeadline - currentNow + 50, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [proposal.expiresAt, earliestQuoteExpiry, now]);
 
   useEffect(() => {
-    const delay = Date.parse(proposal.expiresAt) - Date.now();
-    if (delay <= 0) { setNow(Date.now()); return; }
-    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(delay + 50, 2_147_483_647));
-    return () => window.clearTimeout(timer);
-  }, [proposal.expiresAt]);
+    setRebindError("");
+    setFailedChanges(null);
+  }, [proposal.digest]);
 
   const expired = Date.parse(proposal.expiresAt) <= now && proposal.state !== "accepted";
+  const quoteExpired = earliestQuoteExpiry !== null && earliestQuoteExpiry <= now && !expired && proposal.state !== "accepted";
   const ready = proposal.state === "ready" && !expired;
   const mediaOps = proposal.spec.operations.filter((op): op is MediaOperationSpec => op.kind !== "render");
   const involvedKinds = MEDIA_KIND_ORDER.filter(kind => mediaOps.some(op => op.kind === kind));
+  const emptyPoolKinds = involvedKinds.filter(kind => poolModels.filter(m => m.kind === kind && m.availability === "configured").length === 0);
   const modernSpec = "type" in proposal.spec ? proposal.spec : null;
   const hasPoolSnapshot = Boolean(modernSpec?.defaultsAtPrepare);
   const defaultsAtPrepare = modernSpec?.defaultsAtPrepare;
@@ -626,7 +692,8 @@ export function ProposalCard({
   );
 
   const needsInitialSelection = proposal.acceptanceBlocker?.code === "MODEL_SELECTION_REQUIRED";
-  const drawerOpen = editingModels || (canEditModels && (needsInitialSelection || hasDisabledBoundModel));
+  const drawerForcedOpen = canEditModels && (needsInitialSelection || hasDisabledBoundModel);
+  const drawerOpen = editingModels || drawerForcedOpen;
 
   const isOpMatchingDefault = (op: MediaOperationSpec): boolean => {
     if (!defaultsAtPrepare) return true;
@@ -654,7 +721,7 @@ export function ProposalCard({
 
   const submitRebind = async (changes: RebindProposal["changes"]) => {
     if (!onRebind || rebinding || !changes.length) return;
-    setRebinding(true);
+    setLocalRebinding(true);
     setRebindError("");
     setFailedChanges(changes);
     try {
@@ -663,8 +730,15 @@ export function ProposalCard({
     } catch (error) {
       setRebindError(error instanceof Error ? error.message : "报价更新失败，原选择已保留，请重试。");
     } finally {
-      setRebinding(false);
+      setLocalRebinding(false);
     }
+  };
+
+  const refreshFlowQuotes = () => {
+    if (!flowOpsInSpec.length) return;
+    void submitRebind(
+      flowOpsInSpec.map(op => ({ operationId: op.operationId, model: op.model })) as RebindProposal["changes"],
+    );
   };
 
   const restoreProposalDefaults = () => {
@@ -685,8 +759,8 @@ export function ProposalCard({
     }
   };
 
-  // 受理门以服务端推导的 blocker 为准；换绑请求在途期间禁用确认防止提交旧 digest。
-  const startable = ready && proposal.acceptanceBlocker === null && !rebinding;
+  // 受理门以服务端推导的 blocker 为准；换绑在途或实时报价过期期间禁用确认。
+  const startable = ready && !quoteExpired && proposal.acceptanceBlocker === null && !rebinding;
   const confirmButtonLabel = proposal.state === "accepted"
     ? "已受理"
     : rebinding
@@ -701,10 +775,18 @@ export function ProposalCard({
       : "按本次选择开始制作"
     : "确认制作";
 
-  const showPrimaryButton = startable || proposal.state === "accepted" || rebinding || (ready && needsInitialSelection);
+  const showPrimaryButton = startable || proposal.state === "accepted" || rebinding || (ready && (needsInitialSelection || quoteExpired));
+  const showRefreshQuoteButton = Boolean(
+    onRebind
+    && flowOpsInSpec.length > 0
+    && proposal.acceptedRunId === null
+    && proposal.state !== "accepted"
+    && !expired
+    && quoteExpired,
+  );
 
   return <div className="frame-production-proposal" data-state={proposal.state}>
-    <header><strong>{proposal.spec.title}</strong><span>{expired && proposal.state !== "accepted" ? "已过期" : PROPOSAL_STATE_LABEL[proposal.state]}</span></header>
+    <header><strong>{proposal.spec.title}</strong><span>{expired && proposal.state !== "accepted" ? "已过期" : quoteExpired ? "报价已过期" : PROPOSAL_STATE_LABEL[proposal.state]}</span></header>
     <ProposalScope
       spec={proposal.spec}
       audioSummary={proposal.audioSummary}
@@ -733,7 +815,7 @@ export function ProposalCard({
                 恢复本方案默认
               </button>
             ) : null}
-            {canEditModels ? (
+            {canEditModels && !drawerForcedOpen ? (
               <button
                 type="button"
                 className="agent-proposal-adjust-btn"
@@ -741,7 +823,7 @@ export function ProposalCard({
                 disabled={rebinding || busy}
                 onClick={() => { setEditingModels(open => !open); setRebindError(""); }}
               >
-                {drawerOpen && !needsInitialSelection && !hasDisabledBoundModel ? "收起调整" : "调整模型"}
+                {drawerOpen ? "收起调整" : "调整模型"}
               </button>
             ) : null}
           </div>
@@ -761,15 +843,17 @@ export function ProposalCard({
               .filter(op => op.model.providerId !== "colab" && op.model.providerId !== "flow-browser")
               .reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
             const colabOpsCount = ops.filter(op => op.model.providerId === "colab").length;
-            const flowOps = ops.filter(
+            const allFlowOpsOfKind = ops.filter(op => op.model.providerId === "flow-browser");
+            const flowOps = allFlowOpsOfKind.filter(
               (op): op is Extract<MediaOperationSpec, { kind: "video" | "music" }> =>
-                (op.kind === "video" || op.kind === "music") && op.model.providerId === "flow-browser" && Boolean(op.externalQuote),
+                (op.kind === "video" || op.kind === "music") && Boolean(op.externalQuote),
             );
+            const flowMissingQuoteCount = allFlowOpsOfKind.length - flowOps.length;
             const flowCredits = flowOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
             const flowOutputs = flowOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
             const flowUnit = flowOps[0]?.externalQuote?.unit;
             const costParts: string[] = [];
-            if (cnyMinor > 0 || (colabOpsCount === 0 && flowOps.length === 0)) {
+            if (cnyMinor > 0 || (colabOpsCount === 0 && allFlowOpsOfKind.length === 0)) {
               costParts.push(
                 primaryOp.model.providerId === "edge-tts" && ops.every(op => op.model.providerId === "edge-tts")
                   ? "¥0.00 免费配音"
@@ -778,7 +862,10 @@ export function ProposalCard({
             }
             if (flowOps.length > 0 && flowUnit) {
               const unitNoun = kind === "video" ? "条" : "首";
-              costParts.push(`${flowCredits} ${flowUnit}（实时网页总价，产出 ${flowOutputs} ${unitNoun}）`);
+              costParts.push(`${flowCredits} ${flowUnitLabel(flowUnit)}（产出 ${flowOutputs} ${unitNoun}）`);
+            }
+            if (flowMissingQuoteCount > 0) {
+              costParts.push("实时积分报价缺失");
             }
             if (colabOpsCount > 0) {
               costParts.push(
@@ -787,9 +874,7 @@ export function ProposalCard({
                   : `${colabOpsCount} 镜 Colab CU`,
               );
             }
-            const costText = flowOps.length === ops.length && flowUnit
-              ? `¥0.00 + ${costParts.join(" + ")}`
-              : costParts.join(" + ");
+            const costText = costParts.join(" + ");
 
             // 统计同类多镜中的逐镜例外，收起态也常显每个例外的具体连接与型号。
             const baseRev = choosePrimaryRevision(ops, selectionSources, defBinding);
@@ -798,11 +883,13 @@ export function ProposalCard({
             const exceptionOps = distinctRevs.length > 1
               ? ops.filter(op => op.model.configurationRevisionId !== baseRev)
               : [];
+            const unitKindNoun = kind === "video" ? "镜" : "项";
+            const unitItemLabel = kind === "video" ? "镜头" : KINDS[kind];
 
             return <li key={kind} className="agent-proposal-model-row">
               <div className="agent-proposal-model-main">
                 <span className="agent-proposal-kind-pill">
-                  {KINDS[kind]}{ops.length > 1 ? ` · ${ops.length} ${kind === "video" ? "镜" : "项"}` : ""}
+                  {KINDS[kind]}{ops.length > 1 ? ` · ${ops.length} ${unitKindNoun}` : ""}
                 </span>
                 <span className="agent-proposal-model-identity">
                   {kindPending ? (
@@ -820,9 +907,9 @@ export function ProposalCard({
                     <>
                       <strong>主选：{baseInfo.full}</strong>
                       <span className="agent-proposal-shot-exceptions">
-                        单镜例外：{exceptionOps.map(ex => {
+                        {kind === "video" ? "单镜例外" : "单项例外"}：{exceptionOps.map(ex => {
                           const idx = ops.indexOf(ex) + 1;
-                          return `镜头 ${idx} 用 ${modelLabelOf(ex.model, proposal.spec, poolModels).full}`;
+                          return `${unitItemLabel} ${idx} 用 ${modelLabelOf(ex.model, proposal.spec, poolModels).full}`;
                         }).join("；")}
                       </span>
                     </>
@@ -869,10 +956,12 @@ export function ProposalCard({
               const unifyChosen = kindPool.find(m => sameBinding(m.binding, representativeOp.model));
               const unifyReason = unifyChosen ? batchCompatibilityReason(unifyChosen, ops) : "当前型号不可用";
               const hasIncompatibleOption = kindPool.some(entry => batchCompatibilityReason(entry, batchTargetOps) !== null);
+              const unitShort = kind === "video" ? "镜" : "项";
+              const unitNoun = kind === "video" ? "镜头" : "项目";
 
               if (kindPool.length === 0) {
                 return <div key={kind} className="agent-proposal-empty-pool">
-                  <span>当前没有已启用的{KINDS[kind]}模型。</span>
+                  <span>当前无可用模型（{KINDS[kind]}）。</span>
                   {onOpenModelsSettings ? <button type="button" className="agent-text-link" onClick={onOpenModelsSettings}>前往模型配置</button> : null}
                 </div>;
               }
@@ -900,7 +989,7 @@ export function ProposalCard({
                 />
                 {ops.length > 1 && counts.size > 1 ? (
                   <div className="agent-proposal-batch-note">
-                    <span>已保留 {ops.length - batchTargetOps.length} 个单独调整的镜头；</span>
+                    <span>已保留 {ops.length - batchTargetOps.length} 个单独调整的{unitNoun}；</span>
                     <button
                       type="button"
                       className="agent-text-link"
@@ -917,12 +1006,12 @@ export function ProposalCard({
                         );
                       }}
                     >
-                      全部 {ops.length} 镜统一为此型号
+                      全部 {ops.length} {unitShort}统一为此型号
                     </button>
                     {unifyReason ? <small className="agent-proposal-editor-hint">（不可统一：{unifyReason}）</small> : null}
                   </div>
                 ) : ops.length > 1 ? (
-                  <small className="agent-proposal-editor-hint">只需改单镜？展开上方「查看制作范围」可在指定镜头旁单独更换。</small>
+                  <small className="agent-proposal-editor-hint">只需改单{unitShort}？展开上方「查看制作范围」可在指定{unitNoun}旁单独更换。</small>
                 ) : null}
                 {kind === "speech" && representativeOp.kind === "speech" && speechEntry?.voices && speechEntry.voices.length > 0 ? (
                   <label className="agent-pool-select-field" htmlFor={`proposal-${proposal.id}-voice`}>
@@ -974,9 +1063,16 @@ export function ProposalCard({
     {ready && proposal.spec.maxSpend.amountMinor > 0 && budgetRemaining !== undefined
       ? <p className="agent-model-note">{budgetRemaining === null ? "当前未设额度上限" : "当前可用额度 " + money(budgetRemaining)}</p> : null}
     {ready && startable ? <p className="agent-model-note">确认后锁定本次输入，意见留给下一版。</p> : null}
-    {ready && !startable && proposal.acceptanceBlocker ? <p className="agent-model-note" role="status">{proposal.acceptanceBlocker.message}</p> : null}
+    {quoteExpired ? <p className="agent-model-note agent-flow-quote-expired" role="status">实时报价已过期，请刷新实时报价后再确认制作。</p> : null}
+    {ready && !startable && !quoteExpired && proposal.acceptanceBlocker ? <p className="agent-model-note" role="status">{proposal.acceptanceBlocker.message}</p> : null}
     {hasDisabledBoundModel && !ready && canEditModels ? (
       <p className="agent-model-note" role="status">原选模型已停用，请在上方改选池内其他可用模型以更新报价。</p>
+    ) : null}
+    {proposal.state === "stale" && !expired && emptyPoolKinds.length > 0 && !(drawerOpen && canEditModels) ? (
+      <div className="agent-proposal-empty-pool" role="status">
+        <span>当前无可用模型（{emptyPoolKinds.map(k => KINDS[k]).join("、")}）。</span>
+        {onOpenModelsSettings ? <button type="button" className="agent-text-link" onClick={onOpenModelsSettings}>前往模型配置</button> : null}
+      </div>
     ) : null}
     <div className="agent-production-actions">
       {showPrimaryButton ? (
@@ -989,11 +1085,21 @@ export function ProposalCard({
           {confirmButtonLabel}
         </button>
       ) : null}
+      {showRefreshQuoteButton ? (
+        <button
+          type="button"
+          className="agent-flow-refresh-quote-btn"
+          disabled={rebinding || busy}
+          onClick={refreshFlowQuotes}
+        >
+          {rebinding ? "正在刷新报价…" : "刷新实时报价"}
+        </button>
+      ) : null}
       {proposal.acceptedRunId && onOpenRun ? <button type="button" onClick={() => onOpenRun(proposal.acceptedRunId!)}>查看制作记录</button> : null}
       {(ready || (canEditModels && !expired)) && onReply ? <button type="button" onClick={() => onReply(proposal)}>回复这份提案</button> : null}
     </div>
   </div>;
-}
+});
 
 const COLAB_TIMINGS = {
   queueAllocMs: "调度／分配", runtimeSetupMs: "远端准备", driveMountMs: "其中 Drive 挂载", envSetupMs: "环境准备",
@@ -1050,18 +1156,22 @@ function FlowRunEvidence({ run }: { run: Run }) {
   if (!ops.length) return null;
   const videoOps = ops.filter(op => op.usage?.externalUnit === "flow_video_credits");
   const musicOps = ops.filter(op => op.usage?.externalUnit === "flow_music_credits");
+  const terminal = runEnded(run.state);
   return <details className="agent-run-scope"><summary>Flow 会员积分执行证据</summary>
-    {videoOps.length > 0 ? <p>Flow 视频（flow_video_credits）：{videoOps.length} 项操作，与音乐积分独立核算。</p> : null}
-    {musicOps.length > 0 ? <p>Flow Music（flow_music_credits）：{musicOps.length} 项操作，与视频积分独立核算。</p> : null}
+    {videoOps.length > 0 ? <p>Flow 视频积分：{videoOps.length} 项操作（与音乐积分独立核算）。</p> : null}
+    {musicOps.length > 0 ? <p>Flow Music 积分：{musicOps.length} 项操作（与视频积分独立核算）。</p> : null}
     {ops.map(op => {
       const usage = op.usage!;
-      const unit = usage.externalUnit!;
+      const unit = usage.externalUnit as keyof typeof FLOW_UNIT_LABEL;
+      const unitLabel = flowUnitLabel(unit);
       const flow = usage.flow;
       const channelLabel = flow?.channel === "flow_music" || unit === "flow_music_credits" ? "Flow Music" : "Flow 视频";
       const countLabel = flow ? `页面产出 ${flow.outputCount} ${flow.channel === "flow_music" ? "首" : "条"}` : null;
       // 已持久化的旧操作可能带有推算的 creditsSpent，当前协议没有逐单账单凭证。
-      const quoted = flow ? `确认总报价 ${flow.creditsQuoted} ${unit}` : usage.estimatedExternalAmount !== undefined ? `估算 ${usage.estimatedExternalAmount} ${unit}` : null;
-      const delta = usage.observedBalanceDelta !== undefined ? `观测余额差 ${usage.observedBalanceDelta} ${unit}` : null;
+      const quoted = flow ? `确认总报价 ${flow.creditsQuoted} ${unitLabel}` : usage.estimatedExternalAmount !== undefined ? `估算 ${usage.estimatedExternalAmount} ${unitLabel}` : null;
+      const delta = usage.observedBalanceDelta !== undefined
+        ? `观测余额差 ${usage.observedBalanceDelta} ${unitLabel}`
+        : terminal ? "余额差未采集" : null;
       const media = usage.mediaDurationMs !== undefined
         ? `${(usage.mediaDurationMs / 1000).toFixed(1)} 秒${usage.resolution ? ` · ${usage.resolution}` : ""}`
         : null;
@@ -1133,19 +1243,19 @@ export function MediaPreview({ content, simulated, onTimeUpdate, initialTime, re
       onLoadedMetadata={event => {
         const video = event.currentTarget;
         if (video.videoWidth && video.videoHeight) setDimensions({ blobId: content.blobId, width: video.videoWidth, height: video.videoHeight });
-        if (initialTime) video.currentTime = Math.min(initialTime, video.duration);
+        if (initialTime && Number.isFinite(video.duration)) video.currentTime = Math.min(initialTime, video.duration);
       }}>{revision && content.subtitles?.mode === "soft" ? <track default kind="captions" label="作品字幕" src={subtitleDownloadUrl(revision, "vtt")} /> : null}</video>
       : content.mimeType.startsWith("image/") ? <img src={url} alt={content.upload?.fileName ?? "图片产出"} onLoad={event => {
         const image = event.currentTarget;
         setDimensions({ blobId: content.blobId, width: image.naturalWidth, height: image.naturalHeight });
       }} /> : <audio key={url} controls preload="metadata" src={url} aria-label={content.dub ? "配音预览" : content.upload || !content.sources?.length ? "音频预览" : "音乐预览"}
-        onTimeUpdate={event => onTimeUpdate?.(event.currentTarget.currentTime)} onLoadedMetadata={event => { if (initialTime) event.currentTarget.currentTime = Math.min(initialTime, event.currentTarget.duration); }} />}
+        onTimeUpdate={event => onTimeUpdate?.(event.currentTarget.currentTime)} onLoadedMetadata={event => { if (initialTime && Number.isFinite(event.currentTarget.duration)) event.currentTarget.currentTime = Math.min(initialTime, event.currentTarget.duration); }} />}
     {content.mimeType.startsWith("image/") && dimensions?.blobId === content.blobId && dimensions.width > 0 && dimensions.height > 0
       ? <span className="agent-stage-muted">实际尺寸 {dimensions.width}×{dimensions.height}</span> : null}
     {/* B13-POLISH-02 放映信息托条：连接说明/导出/来源收进同一条带，舞台内呈现为暖灰托盘（见 review-workspace.css）。 */}
     <div className="agent-stage-plinth">
       {simulated && !content.upload ? <small className="agent-stage-muted">模拟媒体连接</small> : null}
-      {revision ? <RevisionExports key={revision.revisionId} revision={revision} mainProject={mainProject} projects={projects} finalized={finalized} /> : <a href={url} download>下载文件</a>}
+      {revision ? <RevisionExports key={revision.revisionId} revision={revision} mainProject={mainProject} projects={projects} finalized={finalized} /> : <a href={`${url}?download=1`} download>下载文件</a>}
       <MediaSources sources={content.sources} />
     </div>
   </div>;

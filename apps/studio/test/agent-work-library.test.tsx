@@ -184,3 +184,38 @@ test("ISS-06 两个冻结工程的同名文件分别读回原修订，展开预�
       ["/api/agent/v1/blobs/frozen-a/content", "bytes=0-262144"], ["/api/agent/v1/blobs/frozen-b/content", "bytes=0-262144"] ]);
   } finally { sourceFetch.mockRestore(); }
 });
+
+test("P1-7 展开『采用的文稿』在父级重渲染后不被强关，返回列表复用已缓存视频修订，翻页失败给出提示", async () => {
+  const entry: LibraryVideo = {
+    title: "文稿定稿", finalizedAt: at, conversationId: "synthetic", workId: "work-1", originMessageId: null,
+    video, materials: [], projectFiles: [], project: null, narrationText: null,
+    content: { kind: "message_text", messageId: "msg-script", text: "这是采用的原始文稿正文", author: "assistant" },
+    plan: null, provenanceStatus: "recorded", reviewSources: [],
+  };
+  api.list.mockResolvedValueOnce({ items: [entry], nextCursor: "page-2" }).mockRejectedValueOnce(new Error("分页服务暂不可用"));
+  api.read.mockResolvedValue(revision(video.artifactId, video.revisionId, 1, { format: "media", blobId: "final-doc", mimeType: "video/mp4", durationMs: 1000 }));
+
+  const ui = render(library("current"));
+  await userEvent.click(await screen.findByRole("button", { name: "更早的定稿" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("分页服务暂不可用");
+
+  await userEvent.click(screen.getByRole("button", { name: /文稿定稿/ }));
+  await screen.findByLabelText("定稿视频");
+  const docSummary = screen.getByText("采用的文稿");
+  const docDetails = docSummary.closest("details")!;
+  expect(docDetails.open).toBe(false);
+  await userEvent.click(docSummary);
+  expect(docDetails.open).toBe(true);
+  expect(within(docDetails).getByText("这是采用的原始文稿正文")).toBeVisible();
+
+  // 父级重渲染不应把已展开的文稿 details 强关
+  ui.rerender(library("new"));
+  expect(docDetails.open).toBe(true);
+  expect(within(docDetails).getByText("这是采用的原始文稿正文")).toBeVisible();
+
+  // 返回列表后复用列表层 revisionCache，不再重复请求同一视频修订
+  const readsBeforeBack = api.read.mock.calls.length;
+  await userEvent.click(screen.getByRole("button", { name: "返回作品库" }));
+  await screen.findByRole("button", { name: /文稿定稿/ });
+  expect(api.read.mock.calls.length).toBe(readsBeforeBack);
+});

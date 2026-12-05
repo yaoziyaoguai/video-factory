@@ -66,7 +66,13 @@ function mergeLibraryPages(current: LibraryVideo[], incoming: LibraryVideo[]): L
 export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: LibraryPick[]) => void; bringTarget: "current" | "new" }) {
   const [load, setLoad] = useState<LoadState>({ phase: "loading", items: [], nextCursor: null });
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState("");
   const [openRevisionId, setOpenRevisionId] = useState<string | null>(null);
+  const [revisionCache, setRevisionCache] = useState<Record<string, ArtifactRevision>>({});
+  const cacheRevision = useCallback((revision: ArtifactRevision) => {
+    const key = `${revision.artifactId}:${revision.revisionId}`;
+    setRevisionCache(current => current[key] ? current : { ...current, [key]: revision });
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -79,51 +85,68 @@ export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: Lib
   const loadMore = async () => {
     if (!load.nextCursor || loadingMore) return;
     setLoadingMore(true);
+    setLoadMoreError("");
     try {
       const page = await agentApi.listLibraryVideos(load.nextCursor);
       setLoad(current => ({ phase: "ready", items: mergeLibraryPages(current.items, page.items), nextCursor: page.nextCursor }));
-    } catch { /* 下一页读取失败保留当前列表，重试由用户再次触发。 */ }
+    } catch (error) {
+      setLoadMoreError(error instanceof Error ? error.message : "更早的定稿读取失败，请重试。");
+    }
     finally { setLoadingMore(false); }
   };
 
   const open = load.items.find(item => item.video.revisionId === openRevisionId) ?? null;
-  if (open) return <LibraryDetail entry={open} bringTarget={bringTarget} onBringIn={onBringIn} onBack={() => setOpenRevisionId(null)} />;
+  if (open) return <LibraryDetail entry={open} bringTarget={bringTarget} onBringIn={onBringIn} onBack={() => setOpenRevisionId(null)} revisions={revisionCache} onRevisionLoaded={cacheRevision} />;
 
   return <div className="agent-library">
     {load.phase === "loading" ? <p className="agent-stage-muted">正在读取作品库…</p> : null}
     {load.phase === "failed" ? <p className="agent-field-error" role="alert">作品库读取失败，请刷新页面重试。</p> : null}
     {load.phase === "ready" && !load.items.length
       ? <p className="agent-stage-muted">还没有定稿的视频。在对话里以某一版成片定稿后，它会出现在这里。</p> : null}
-    <div className="agent-library-shelf">{load.items.map(entry => <LibraryRow key={entry.video.revisionId} entry={entry} onOpen={() => setOpenRevisionId(entry.video.revisionId)} />)}</div>
+    <div className="agent-library-shelf">{load.items.map(entry => <LibraryRow key={entry.video.revisionId} entry={entry} revisions={revisionCache} onRevisionLoaded={cacheRevision} onOpen={() => setOpenRevisionId(entry.video.revisionId)} />)}</div>
+    {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
     {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "更早的定稿"}</button> : null}
   </div>;
 }
 
-function LibraryRow({ entry, onOpen }: { entry: LibraryVideo; onOpen: () => void }) {
+function LibraryRow({ entry, revisions, onRevisionLoaded, onOpen }: {
+  entry: LibraryVideo; revisions: Record<string, ArtifactRevision>;
+  onRevisionLoaded: (revision: ArtifactRevision) => void; onOpen: () => void;
+}) {
   const [element, visible] = useNearViewport<HTMLButtonElement>();
-  const { revision, error } = useStageRevision(visible ? entry.video : null, {});
+  const { revision, error } = useStageRevision(visible ? entry.video : null, revisions, onRevisionLoaded);
   return <button ref={element} type="button" className="agent-library-item" onClick={onOpen}>
     <span className="agent-library-thumb"><RevisionCover revision={revision} unavailable={Boolean(error)} /></span>
     <span className="agent-library-meta"><strong>{entry.title}</strong><small>{revision ? `v${revision.revisionNumber} · ` : ""}定稿于 {formatFinalized(entry.finalizedAt)}</small><ArrowUpRight /></span>
   </button>;
 }
 
-function LibraryDetail({ entry, bringTarget, onBringIn, onBack }: { entry: LibraryVideo; bringTarget: "current" | "new"; onBringIn: (picks: LibraryPick[]) => void; onBack: () => void }) {
+function LibraryDetail({ entry, bringTarget, onBringIn, onBack, revisions, onRevisionLoaded }: {
+  entry: LibraryVideo; bringTarget: "current" | "new"; onBringIn: (picks: LibraryPick[]) => void; onBack: () => void;
+  revisions: Record<string, ArtifactRevision>; onRevisionLoaded: (revision: ArtifactRevision) => void;
+}) {
   const navigate = useNavigate();
-  const [video, setVideo] = useState<{ revision: ArtifactRevision | null; failed: boolean }>({ revision: null, failed: false });
+  const cachedVideo = revisions[`${entry.video.artifactId}:${entry.video.revisionId}`] ?? null;
+  const [video, setVideo] = useState<{ revision: ArtifactRevision | null; failed: boolean }>(() => ({ revision: cachedVideo, failed: false }));
   const [plan, setPlan] = useState<{ revision: ArtifactRevision | null; state: "loading" | "ready" | "missing" | "failed" }>({ revision: null, state: "loading" });
   const [content, setContent] = useState<{ source: ContentSource | null; revision: ArtifactRevision | null; state: "loading" | "ready" | "missing" | "failed" }>({ source: null, revision: null, state: "loading" });
   const [planExpanded, setPlanExpanded] = useState(false);
   const [reviewSourcesExpanded, setReviewSourcesExpanded] = useState(false);
+  const onRevisionLoadedRef = useRef(onRevisionLoaded);
+  onRevisionLoadedRef.current = onRevisionLoaded;
 
   useEffect(() => {
+    if (cachedVideo) { setVideo({ revision: cachedVideo, failed: false }); return; }
     let disposed = false;
     setVideo({ revision: null, failed: false });
     agentApi.readRevision(entry.video.artifactId, entry.video.revisionId)
-      .then(revision => { if (!disposed) setVideo({ revision, failed: false }); })
+      .then(revision => {
+        onRevisionLoadedRef.current(revision);
+        if (!disposed) setVideo({ revision, failed: false });
+      })
       .catch(() => { if (!disposed) setVideo({ revision: null, failed: true }); });
     return () => { disposed = true; };
-  }, [entry.video.artifactId, entry.video.revisionId]);
+  }, [entry.video.artifactId, entry.video.revisionId, cachedVideo]);
 
   useEffect(() => {
     let disposed = false;
@@ -176,7 +199,7 @@ function LibraryDetail({ entry, bringTarget, onBringIn, onBack }: { entry: Libra
           ? "这次制作没有需要逐项认可的制作依据。"
           : "这条定稿没有记录制作依据。"}</p>)}
       </details>
-      <details className="agent-library-source" open={false}>
+      <details className="agent-library-source">
         <summary>采用的文稿{content.state === "missing" ? " · 未记录" : ""}</summary>
         {content.state === "ready" && content.source?.kind === "message_text"
           ? <div className="agent-library-text"><span className="agent-stage-muted">来自聊天原文</span><MarkdownText text={content.source.text} /></div>
@@ -258,7 +281,7 @@ function LibraryMaterialPreview({ material }: { material: LibraryMaterial }) {
       {material.kind === "video" ? <video controls preload="metadata" src={blobUrl(source.blobId)} poster={blobUrl(source.blobId, "poster")} aria-label="视频预览" />
         : material.kind === "image" ? <img src={blobUrl(source.blobId)} alt={material.label} loading="lazy" />
         : material.kind === "audio" ? <audio controls preload="metadata" src={blobUrl(source.blobId)} aria-label="音频预览" /> : null}
-      <a href={blobUrl(source.blobId)} download>下载文件</a>
+      <a href={`${blobUrl(source.blobId)}?download=1`} download>下载文件</a>
     </div> : read.revision ? <RevisionBody revision={read.revision} simulated={false} />
       : read.failed ? <p role="status">素材读取失败。<button type="button" onClick={() => setAttempt(value => value + 1)}>重试读取素材</button></p>
       : <p className="agent-stage-muted">正在读取…</p> : null}
@@ -302,11 +325,14 @@ function LibraryReviewSource({ input, ordinal }: { input: ReviewInput; ordinal: 
 // 取消不发送、不导航，正文与阅读位置不动。
 export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => void; onConfirm: (picks: LibraryPick[]) => void }) {
   const [load, setLoad] = useState<LoadState>({ phase: "loading", items: [], nextCursor: null });
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState("");
   const [openRevisionId, setOpenRevisionId] = useState<string | null>(null);
   const [pickedKeys, setPickedKeys] = useState<string[]>([]);
   const dialog = useRef<HTMLDivElement>(null);
   const loadList = useCallback(async () => {
     setLoad({ phase: "loading", items: [], nextCursor: null });
+    setLoadMoreError("");
     try {
       const page = await agentApi.listLibraryVideos();
       setLoad({ phase: "ready", items: page.items, nextCursor: page.nextCursor });
@@ -314,19 +340,25 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
   }, []);
   useEffect(() => { void loadList(); }, [loadList]);
   const loadMore = async () => {
-    if (!load.nextCursor) return;
+    if (!load.nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setLoadMoreError("");
     try {
       const page = await agentApi.listLibraryVideos(load.nextCursor);
       setLoad(current => ({ phase: "ready", items: mergeLibraryPages(current.items, page.items), nextCursor: page.nextCursor }));
-    } catch { /* 翻页失败保留当前列表，重试由用户再次触发。 */ }
+    } catch (error) {
+      setLoadMoreError(error instanceof Error ? error.message : "更早的定稿读取失败，请重试。");
+    } finally {
+      setLoadingMore(false);
+    }
   };
   const entry = load.items.find(item => item.video.revisionId === openRevisionId) ?? null;
   const picks = entry ? buildLibraryPicks(entry, pickedKeys) : [];
   const togglePick = (key: string) => setPickedKeys(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]);
   const onKeyDown = (event: ReactKeyboardEvent) => {
-    if (event.key === "Escape") { event.preventDefault(); onClose(); return; }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); return; }
     if (event.key !== "Tab") return;
-    const focusables = dialog.current?.querySelectorAll<HTMLElement>('button:not([disabled]),input:not([disabled])');
+    const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
     const first = focusables[0]!, last = focusables[focusables.length - 1]!;
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
@@ -351,7 +383,8 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
             <strong>{item.title}</strong><small>定稿于 {formatFinalized(item.finalizedAt)} · {item.materials.length} 项素材 · {item.projectFiles.length} 个制作文件</small>
           </button></li>)}
         </ul> : <p className="agent-stage-muted">还没有定稿的视频，暂时没有可带入的素材。</p>}
-        {load.nextCursor ? <button type="button" className="agent-load-older" onClick={() => void loadMore()}>更早的定稿</button> : null}
+        {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
+        {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "更早的定稿"}</button> : null}
       </div>
       : load.phase === "loading" ? <p className="agent-config-note">正在读取作品库…</p>
       : <div className="agent-config-note"><p>作品库读取失败。</p><button type="button" onClick={() => void loadList()}>重试读取</button></div>}

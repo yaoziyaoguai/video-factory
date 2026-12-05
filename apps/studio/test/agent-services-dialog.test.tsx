@@ -109,9 +109,10 @@ function defaultRoute(state: ServiceState, service: ServiceId, call: FetchCall) 
   return { status: 200, body: { settings: published, replayed: false } satisfies SaveFreeServiceSettingsReceipt };
 }
 
-function renderServicesPage() {
-  return render(<FrameSettings page="services" bootstrap={BOOTSTRAP} conversations={[]} onConversation={() => {}}
-    onPage={() => {}} onCatalogRefresh={vi.fn(async () => {})} />);
+function renderServicesPage(onCatalogRefresh = vi.fn(async () => {})) {
+  const result = render(<FrameSettings page="services" bootstrap={BOOTSTRAP} conversations={[]} onConversation={() => {}}
+    onPage={() => {}} onCatalogRefresh={onCatalogRefresh} />);
+  return { ...result, onCatalogRefresh };
 }
 
 const patches = (calls: FetchCall[]) => calls.filter(call => call.method === "PATCH");
@@ -260,15 +261,16 @@ describe("T3 免费服务列表与配置面板", () => {
     expect(patch.body).toEqual({ commandId: expect.any(String), expectedRevision: 3, enabled: false, endpoint: "https://news.example", sourceIds: ["zhihu", "weibo"], topics: ["科技"] });
   });
 
-  it("配音页只显示语音；解释器命令由服务端配置，不出现在设置界面", async () => {
+  it("配音页只显示语音；解释器命令由服务端配置，不出现在设置界面；Edge TTS 启停与保存刷新目录", async () => {
     const { calls } = installRoutes();
-    renderServicesPage();
+    const { onCatalogRefresh } = renderServicesPage();
     await userEvent.click(screen.getByRole("tab", { name: "配音" }));
     const toggle = await screen.findByRole("switch", { name: "允许 Agent 使用 Edge 免费配音" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     // 未配置时读取形状也带缺省语音，开关直接保存启用（无 Key 门槛，也不携带解释器命令）
     await userEvent.click(toggle);
     await waitFor(() => expect(screen.getByText("已选用 · 未验证")).toBeVisible());
+    expect(onCatalogRefresh).toHaveBeenCalledTimes(1);
     const firstPatch = patches(calls).find(call => call.url.endsWith("/settings/services/edge-tts"))!;
     expect(firstPatch.body).toEqual({ commandId: expect.any(String), expectedRevision: 0, enabled: true, voice: "zh-CN-XiaoxiaoNeural" });
 
@@ -286,6 +288,7 @@ describe("T3 免费服务列表与配置面板", () => {
     await userEvent.type(voice, "zh-CN-XiaoyiNeural");
     await userEvent.click(within(dialog).getByRole("button", { name: "保存" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onCatalogRefresh).toHaveBeenCalledTimes(2);
     const patchesForDub = patches(calls).filter(call => call.url.endsWith("/settings/services/edge-tts"));
     expect(patchesForDub[patchesForDub.length - 1]!.body).toEqual({
       commandId: expect.any(String), expectedRevision: 1, enabled: true, voice: "zh-CN-XiaoyiNeural",

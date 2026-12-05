@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Check, ChevronRight, FileText, Search, X } from "lucide-react";
 import type { ArtifactHead, ArtifactRevision, ContentSource, ReviewGroup, ReviewItem, ReviewRole, Work } from "../../shared/agent/generated/contracts.js";
 import { sameSource, useNearViewport, useStageRevision } from "./review-content.js";
@@ -30,7 +30,7 @@ function WorkRowCover({ source, revisions, onRevisionLoaded, active }: {
   return <RevisionCover ref={coverRef} revision={revision} source={source} unavailable={error} />;
 }
 
-export function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, revisions, onRevisionLoaded, artifacts, onOpenArtifact, hasMoreArtifacts = false, onMoreArtifacts, hasMoreWorks = false, onMoreWorks, active = true, children, toolbar }: {
+export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, revisions, onRevisionLoaded, artifacts, onOpenArtifact, hasMoreArtifacts = false, onMoreArtifacts, hasMoreWorks = false, onMoreWorks, active = true, children, toolbar }: {
   works: Work[]; selectedWorkId: string | null; onSelectWork: (id: string | null) => void;
   onOpenReview: (target: ReviewNavigation) => void; revisions: Record<string, ArtifactRevision>;
   onRevisionLoaded: (revision: ArtifactRevision) => void; artifacts: ArtifactHead[];
@@ -44,12 +44,38 @@ export function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, 
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [expandedLanes, setExpandedLanes] = useState<Record<string, boolean>>({});
   const needle = query.trim().toLocaleLowerCase();
-  const matching = works.filter(work => (filter === "all" || (filter === "pending" ? counts(work).pending > 0 : counts(work).approved > 0))
-    && (!needle || [work.title, ...work.reviewGroups.flatMap(group => [group.title, ...group.items.map(item => item.label)])].some(text => text.toLocaleLowerCase().includes(needle))));
-  const visible = matching.slice(0, limit);
-  const totals = matching.reduce((sum, work) => { const value = counts(work); return { pending: sum.pending + value.pending, approved: sum.approved + value.approved }; }, { pending: 0, approved: 0 });
-  const bound = new Set(works.flatMap(work => work.reviewGroups.flatMap(group => group.items.flatMap(item => [item.draft, item.approved].flatMap(source => source?.kind === "artifact_revision" ? [source.artifactId] : [])))));
-  const independent = artifacts.filter(artifact => !bound.has(artifact.id));
+  const countsByWork = useMemo(() => new Map(works.map(work => [work.id, counts(work)])), [works]);
+  const matching = useMemo(
+    () => works.filter(work => {
+      const value = countsByWork.get(work.id)!;
+      return (filter === "all" || (filter === "pending" ? value.pending > 0 : value.approved > 0))
+        && (!needle || [work.title, ...work.reviewGroups.flatMap(group => [group.title, ...group.items.map(item => item.label)])].some(text => text.toLocaleLowerCase().includes(needle)));
+    }),
+    [works, countsByWork, filter, needle],
+  );
+  const visible = useMemo(() => matching.slice(0, limit), [matching, limit]);
+  const totals = useMemo(
+    () => matching.reduce((sum, work) => { const value = countsByWork.get(work.id)!; return { pending: sum.pending + value.pending, approved: sum.approved + value.approved }; }, { pending: 0, approved: 0 }),
+    [matching, countsByWork],
+  );
+  const independent = useMemo(() => {
+    const bound = new Set(works.flatMap(work => work.reviewGroups.flatMap(group => group.items.flatMap(item => [item.draft, item.approved].flatMap(source => source?.kind === "artifact_revision" ? [source.artifactId] : [])))));
+    return artifacts.filter(artifact => !bound.has(artifact.id));
+  }, [works, artifacts]);
+  const visibleRows = useMemo(() => visible.map(work => {
+    const cover = work.reviewGroups.flatMap(group => group.items)
+      .filter(item => (item.draft ?? item.approved) !== null)
+      .sort((a, b) => COVER_ROLE_RANK[b.role] - COVER_ROLE_RANK[a.role])[0] ?? null;
+    const coverSource = cover?.draft ?? cover?.approved ?? null;
+    const progress = countsByWork.get(work.id)!;
+    const lanes = {
+      pending: work.reviewGroups.flatMap(group => group.items.filter(isPending).map(item => ({ group, item })))
+        .sort((a, b) => Number(b.item.role === "video") - Number(a.item.role === "video")),
+      approved: work.reviewGroups.flatMap(group => group.items.filter(item => item.approved !== null).map(item => ({ group, item })))
+        .sort((a, b) => Number(b.item.role === "video") - Number(a.item.role === "video")),
+    };
+    return { work, coverSource, progress, lanes };
+  }), [visible, countsByWork]);
   const selected = works.find(work => work.id === selectedWorkId);
   const visited = useRef(false);
   if (selected) visited.current = true;
@@ -89,12 +115,7 @@ export function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, 
       </div>
       <div className="agent-board-scroll">
         {!matching.length ? <div className="agent-center-empty" role="status"><Search /><h3>{hasMoreWorks ? "已载作品里没有符合条件的" : "没有符合条件的作品"}</h3>{hasMoreWorks ? <button type="button" onClick={() => onMoreWorks?.()}>在更早的作品中搜索</button> : null}<button type="button" onClick={() => { setQuery(""); setFilter("all"); setLimit(PAGE_SIZE); }}>显示全部作品</button></div> : null}
-        {visible.map(work => {
-          const cover = work.reviewGroups.flatMap(group => group.items)
-            .filter(item => (item.draft ?? item.approved) !== null)
-            .sort((a, b) => COVER_ROLE_RANK[b.role] - COVER_ROLE_RANK[a.role])[0] ?? null;
-          const coverSource = cover?.draft ?? cover?.approved ?? null;
-          const progress = counts(work);
+        {visibleRows.map(({ work, coverSource, progress, lanes }) => {
           return <section key={work.id} className="agent-work-row" aria-label={work.title}>
           <h4><button type="button" aria-label={`审阅${work.title}`} onClick={() => onSelectWork(work.id)}>
             <WorkRowCover source={coverSource} revisions={revisions} onRevisionLoaded={onRevisionLoaded} active={active} />
@@ -102,8 +123,7 @@ export function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, 
             <span className="agent-row-progress">{progress.pending > 0 ? `${progress.pending} 项待确认` : progress.approved > 0 ? "全部已确认" : "暂无交付内容"}</span></button></h4>
           <div className="agent-work-row-content">
             {(["pending", "approved"] as const).map(kind => {
-              const items = work.reviewGroups.flatMap(group => group.items.filter(item => kind === "pending" ? isPending(item) : item.approved !== null).map(item => ({ group, item })))
-                .sort((a, b) => Number(b.item.role === "video") - Number(a.item.role === "video"));
+              const items = lanes[kind];
               return <section key={kind} className={`agent-work-deliveries ${kind}`} aria-label={`${work.title} · ${kind === "pending" ? "未确认" : "已确认"}`}>
                 <div className="agent-delivery-grid">{(expandedLanes[`${work.id}:${kind}`] ? items : items.slice(0, 2)).map(({ group, item }) => <ReviewContentSummary key={`${group.id}:${item.id}`} active={active} item={item} group={group} source={(kind === "pending" ? item.draft : item.approved)!} approved={kind === "approved"} revisions={revisions} onRevisionLoaded={onRevisionLoaded} rowCover={coverSource} onOpen={source => openItem(work, group, item, source)} />)}</div>
                 {!items.length ? <p className="agent-lane-empty">{kind === "pending" ? "暂无待确认内容" : "认可后的内容会留在这里"}</p> : null}
@@ -119,4 +139,4 @@ export function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, 
       </div>
     </div> : null}
   </div>;
-}
+});

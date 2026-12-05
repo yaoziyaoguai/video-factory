@@ -46,6 +46,7 @@ export function UploadChips({ attachments = [], pending = [], onOpen, onRemove, 
   onRemove?: (attachment: UploadAttachment) => void; onCancel?: (id: string) => void; onConfirm?: () => void;
 }) {
   const busy = pending.some(job => job.phase === "uploading" || job.phase === "queued");
+  const allFailed = pending.length > 0 && pending.every(job => job.phase === "failed");
   return <div className="agent-uploads">
     <ul aria-label={onConfirm ? "待发送附件" : "消息附件"}>{attachments.map(attachment => {
       const { source, facts, mimeType, blobId, durationMs } = attachment;
@@ -60,7 +61,9 @@ export function UploadChips({ attachments = [], pending = [], onOpen, onRemove, 
       </div></li>;
     })}{pending.map(job => <PendingChip key={job.id} job={job} onRemove={() => onCancel!(job.id)} />)}</ul>
     {onConfirm && pending.length && !busy ? <button type="button" className="agent-upload-consent" onClick={onConfirm}>
-      确认拥有或获准使用，上传{pending.length > 1 ? ` ${pending.length} 个文件` : ""}
+      {allFailed
+        ? `重试上传 ${pending.length} 个失败文件`
+        : `确认拥有或获准使用，上传${pending.length > 1 ? ` ${pending.length} 个文件` : ""}`}
     </button> : null}
   </div>;
 }

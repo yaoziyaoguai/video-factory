@@ -18,7 +18,7 @@ export function useRevisionCommand<R>() {
       command.current = null;
       if (mounted.current) { setReceipt(result); return result; }
     } catch (failure) {
-      if (failure instanceof AgentApiError && failure.payload.code === "STALE_REVISION") command.current = null;
+      if (failure instanceof AgentApiError && failure.payload.status < 500) command.current = null;
       if (mounted.current) setError((failure as Error).message);
     } finally {
       inFlight.current = false;
