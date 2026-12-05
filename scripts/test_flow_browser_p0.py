@@ -4397,6 +4397,79 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             self.driver._ensure_browser_alive(not_submitted=True)
             self.assertEqual(scan_pids.call_count, 2)
 
+    def test_hydrated_doc_busy_spa_and_whats_new_modal_dismissal(self) -> None:
+        # 1) Flow Music 等长连接 SPA 即使 doc_busy=True，只要已水合（texts>=3 且 controls>=3）即直接放行
+        music_hydrated = {
+            "address_url": self.driver._urls["flow_music"],
+            "has_document": True,
+            "doc_busy": True,
+            "texts": ["Google Flow Music", "MEMBER", "Sessions"],
+            "controls": [
+                {"index": 0, "role": "button", "name": "New session", "text": "", "states": ["enabled"]},
+                {"index": 1, "role": "button", "name": "Settings menu", "text": "", "states": ["enabled"]},
+                {"index": 2, "role": "entry", "name": "Chat message", "text": "", "states": ["enabled", "editable"]},
+            ],
+        }
+        with mock.patch.object(self.driver, "_snapshot", return_value=music_hydrated):
+            got = self.driver._navigate_to_channel("flow_music", preserve_if_same_origin=True, not_submitted=True)
+        self.assertIs(got, music_hydrated)
+
+        # 2) Flow Video 多页“最新资讯 / 更新日志”公告弹窗自动依次点击 Next -> 开始使用关闭
+        slide1 = {
+            "address_url": "https://flow.google.com/project/p1",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["最新资讯", "更新日志", "Next", "查看所有更新日志", "开始使用"],
+            "controls": [
+                {"index": 5, "role": "button", "name": "Next", "text": "", "states": ["enabled"], "bbox": [533, 690, 290, 37]},
+                {"index": 7, "role": "button", "name": "开始使用", "text": "开始使用", "states": ["showing"], "bbox": [758, 757, 73, 35]},
+            ],
+        }
+        slide2 = {
+            "address_url": "https://flow.google.com/project/p1",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["最新资讯", "更新日志", "Back", "查看所有更新日志", "开始使用"],
+            "controls": [
+                {"index": 5, "role": "button", "name": "Back", "text": "", "states": ["enabled"], "bbox": [231, 690, 290, 37]},
+                {"index": 7, "role": "button", "name": "开始使用", "text": "开始使用", "states": ["enabled"], "bbox": [758, 757, 73, 35]},
+            ],
+        }
+        workspace = {
+            "address_url": "https://flow.google.com/project/p1",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Flow", "视频"],
+            "controls": [{"index": 0, "role": "entry", "name": "输入提示词", "text": "", "states": ["enabled", "editable"]}],
+        }
+        clicks: list[list[int]] = []
+        snaps = iter([slide1, slide2, workspace])
+        with (
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted: next(snaps)),
+            mock.patch.object(self.driver, "_click_bbox", side_effect=lambda bbox, *, not_submitted: clicks.append(list(bbox))),
+        ):
+            got_ws = self.driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+        self.assertIs(got_ws, workspace)
+        self.assertEqual(clicks, [[533, 690, 290, 37], [758, 757, 73, 35]])
+
+        # 3) 含计费/订阅/登录关键词的弹窗绝不自动点击关闭
+        billing_modal = {
+            "address_url": "https://flow.google.com/project/p1",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["最新资讯", "更新日志", "确认订阅付款"],
+            "controls": [
+                {"index": 7, "role": "button", "name": "开始使用", "text": "开始使用", "states": ["enabled"], "bbox": [758, 757, 73, 35]},
+            ],
+        }
+        with (
+            mock.patch.object(self.driver, "_snapshot", return_value=billing_modal),
+            mock.patch.object(self.driver, "_click_bbox") as no_click,
+        ):
+            got_billing = self.driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+        self.assertIs(got_billing, billing_modal)
+        no_click.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

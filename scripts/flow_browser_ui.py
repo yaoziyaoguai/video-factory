@@ -2306,6 +2306,91 @@ class OfficialFlowUiDriver:
                     raise
         return bal, snap
 
+    def _dismiss_whats_new_modal(
+        self,
+        snap: dict[str, Any],
+        *,
+        channel: str,
+        not_submitted: bool,
+    ) -> dict[str, Any]:
+        """Dismiss strictly informational Google Flow '最新资讯 / 更新日志' (What's New) overlays."""
+        if channel != "flow_video":
+            return snap
+
+        def _is_whats_new_modal(cur_snap: Mapping[str, Any]) -> bool:
+            raw_texts = [t.strip().lower() for t in cur_snap.get("texts", []) if isinstance(t, str) and t.strip()]
+            text_set = set(raw_texts)
+            has_zh = "最新资讯" in text_set and "更新日志" in text_set
+            has_en = "what's new" in text_set and "changelog" in text_set
+            if not (has_zh or has_en):
+                return False
+            joined = " ".join(raw_texts)
+            if any(
+                kw in joined
+                for kw in (
+                    "sign in", "password", "payment", "billing", "subscribe",
+                    "terms of service", "登录", "密码", "付款", "订阅", "购买", "服务条款",
+                )
+            ):
+                return False
+            controls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
+            # 若工作台输入区已可直接编辑，说明当前并非阻塞性公告浮层。
+            if any(c.get("role") in ("entry", "text") and "editable" in c.get("states", []) for c in controls):
+                return False
+            return True
+
+        def _click_modal_btn(ctrl: Mapping[str, Any]) -> None:
+            bbox = ctrl.get("bbox")
+            if isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0:
+                self._click_bbox(bbox, not_submitted=not_submitted)
+                return
+            self._click_control(ctrl, not_submitted=not_submitted)
+
+        for _ in range(6):
+            if not _is_whats_new_modal(snap):
+                return snap
+            buttons = [
+                c
+                for c in snap.get("controls", [])
+                if isinstance(c, Mapping)
+                and c.get("role") in ("button", "push button")
+                and "enabled" in c.get("states", [])
+            ]
+            label_of = lambda c: " ".join(
+                part for part in (str(c.get("name") or "").strip(), str(c.get("text") or "").strip()) if part
+            ).lower()
+            finish_btn = next(
+                (
+                    c
+                    for c in buttons
+                    if label_of(c) in (
+                        "开始使用", "开始使用 开始使用", "get started", "get started get started",
+                        "got it", "got it got it", "done", "done done", "知道了", "知道了 知道了",
+                    )
+                ),
+                None,
+            )
+            if finish_btn is not None:
+                _click_modal_btn(finish_btn)
+                time.sleep(0.4)
+                snap = self._snapshot(not_submitted=not_submitted)
+                continue
+            next_btn = next(
+                (
+                    c
+                    for c in buttons
+                    if label_of(c) in ("next", "next next", "下一步", "下一步 下一步")
+                ),
+                None,
+            )
+            if next_btn is not None:
+                _click_modal_btn(next_btn)
+                time.sleep(0.4)
+                snap = self._snapshot(not_submitted=not_submitted)
+                continue
+            break
+        return snap
+
     def _navigate_to_channel(
         self,
         channel: str,
@@ -2338,9 +2423,16 @@ class OfficialFlowUiDriver:
                 return route is not None and route[0] == valid_project_id
             return _url_matches_channel(cur, base_url)
 
+        def _snap_ready(cur_snap: Mapping[str, Any]) -> bool:
+            if not cur_snap.get("doc_busy"):
+                return True
+            # Flow Music 等长连接 SPA 在完全渲染后仍可能持续上报 doc_busy=True；
+            # 仅当同时具备正文与可交互控件时视作已水合，空白或 loading 页仍继续等待。
+            return len(cur_snap.get("texts", [])) >= 3 and len(cur_snap.get("controls", [])) >= 3
+
         snap = self._snapshot(not_submitted=not_submitted)
-        if preserve_if_same_origin and _snap_on_target(snap) and not snap.get("doc_busy"):
-            return snap
+        if preserve_if_same_origin and _snap_on_target(snap) and _snap_ready(snap):
+            return self._dismiss_whats_new_modal(snap, channel=channel, not_submitted=not_submitted)
 
         # 跨渠道切换优先复用已打开的目标渠道标签（如已有项目页标签），避免重复新开首页标签
         if preserve_if_same_origin:
@@ -2357,8 +2449,8 @@ class OfficialFlowUiDriver:
                 while time.monotonic() < tab_deadline:
                     time.sleep(0.2)
                     tab_snap = self._snapshot(not_submitted=not_submitted)
-                    if _snap_on_target(tab_snap) and not tab_snap.get("doc_busy"):
-                        return tab_snap
+                    if _snap_on_target(tab_snap) and _snap_ready(tab_snap):
+                        return self._dismiss_whats_new_modal(tab_snap, channel=channel, not_submitted=not_submitted)
                     if not clicked_bbox and has_valid_bbox and (time.monotonic() - tab_start) >= 0.6:
                         self._click_bbox(bbox, not_submitted=not_submitted)
                         clicked_bbox = True
@@ -2380,7 +2472,8 @@ class OfficialFlowUiDriver:
         except (subprocess.SubprocessError, OSError) as exc:
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
 
-        deadline = time.monotonic() + self._page_ready_timeout_s
+        nav_start = time.monotonic()
+        deadline = nav_start + self._page_ready_timeout_s
         last_snap = snap
         while time.monotonic() < deadline:
             time.sleep(0.35)
@@ -2389,20 +2482,21 @@ class OfficialFlowUiDriver:
             cur = raw_last_url if isinstance(raw_last_url, str) else ""
             if (
                 last_snap.get("has_document")
-                and not last_snap.get("doc_busy")
                 and (_snap_on_target(last_snap) or _is_google_auth_url(cur))
             ):
-                if len(last_snap.get("texts", [])) >= 1 or _is_google_auth_url(cur):
-                    return last_snap
+                if not last_snap.get("doc_busy") and (len(last_snap.get("texts", [])) >= 1 or _is_google_auth_url(cur)):
+                    return self._dismiss_whats_new_modal(last_snap, channel=channel, not_submitted=not_submitted)
+                if (time.monotonic() - nav_start) >= 1.5 and _snap_ready(last_snap):
+                    return self._dismiss_whats_new_modal(last_snap, channel=channel, not_submitted=not_submitted)
         raw_final_url = last_snap.get("address_url")
         final_url = raw_final_url if isinstance(raw_final_url, str) else ""
         if (
             not last_snap.get("has_document")
-            or last_snap.get("doc_busy")
+            or not _snap_ready(last_snap)
             or not (_snap_on_target(last_snap) or _is_google_auth_url(final_url))
         ):
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
-        return last_snap
+        return self._dismiss_whats_new_modal(last_snap, channel=channel, not_submitted=not_submitted)
 
     def _ensure_settings_and_apply_parameters(
         self,
