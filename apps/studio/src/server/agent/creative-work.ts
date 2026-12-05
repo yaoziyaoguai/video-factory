@@ -528,13 +528,39 @@ export function workProjection(db: AgentDatabase, row: WorkRow): Work {
 
 type FinalizedItem = { item_id: string; subject_json: string };
 
-export function batchWorkProjections(db: AgentDatabase, ownerId: string, conversationId: string, limit: number): Work[] {
+export function batchWorkProjections(db: AgentDatabase, rows: readonly WorkRow[]): Work[];
+export function batchWorkProjections(db: AgentDatabase, ownerId: string, conversationId: string, limit: number): Work[];
+export function batchWorkProjections(
+  db: AgentDatabase,
+  rowsOrOwnerId: readonly WorkRow[] | string,
+  conversationId?: string,
+  limit?: number,
+): Work[] {
+  if (Array.isArray(rowsOrOwnerId)) {
+    const rows = rowsOrOwnerId as readonly WorkRow[];
+    if (rows.length === 0) return [];
+    const finalizedRows = db.prepare(
+      `SELECT work_id, owner_id, item_id, subject_json FROM work_review_confirmations
+       WHERE work_id IN (SELECT value FROM json_each(?))
+         AND subject_scope = 'work_item' AND action = 'finalize_video'
+       ORDER BY created_at ASC, rowid ASC`,
+    ).all(JSON.stringify(rows.map(row => row.id))) as { work_id: string; owner_id: string; item_id: string; subject_json: string }[];
+    const byWork = new Map<string, FinalizedItem[]>();
+    for (const row of finalizedRows) {
+      const key = `${row.owner_id}\0${row.work_id}`;
+      let list = byWork.get(key);
+      if (!list) { list = []; byWork.set(key, list); }
+      list.push({ item_id: row.item_id, subject_json: row.subject_json });
+    }
+    return rows.map(row => projectWork(row, byWork.get(`${row.owner_id}\0${row.id}`) ?? []));
+  }
+  const ownerId = rowsOrOwnerId as string;
   const rows = db.prepare(`SELECT w.*,
     (SELECT json_group_array(json_object('item_id',item_id,'subject_json',subject_json) ORDER BY created_at,rowid)
      FROM work_review_confirmations WHERE owner_id=w.owner_id AND work_id=w.id
        AND subject_scope='work_item' AND action='finalize_video') AS finalized
     FROM works w WHERE w.owner_id=? AND w.conversation_id=? AND w.creation_state_json IS NOT NULL
-    ORDER BY w.rowid DESC LIMIT ?`).all(ownerId, conversationId, limit) as (WorkRow & { finalized: string })[];
+    ORDER BY w.rowid DESC LIMIT ?`).all(ownerId, conversationId!, limit!) as (WorkRow & { finalized: string })[];
   return rows.reverse().map(row => projectWork(row, JSON.parse(row.finalized) as FinalizedItem[]));
 }
 

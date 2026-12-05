@@ -10,7 +10,8 @@ import { initializeTextModelSettings, defaultTextBindingOf, readTextModelView, r
 import { initializeArkVideoSettings, readArkVideoCurrent, readLegacyArkConfig, resolveArkBinding } from "../src/server/agent/ark-video-settings.js";
 import { additionalMediaCatalog, additionalMediaModelViews, readAdditionalMediaCurrent, resolveAdditionalMediaBinding, resolveMinimaxSpeechBinding } from "../src/server/agent/additional-media-settings.js";
 import { connectedMediaEnabled, connectedSpeechChoices, connectedTextModels, initializeProviderConnections, listAvailableProviderModels, readProviderConnections, saveProviderConnection } from "../src/server/agent/provider-connections.js";
-import { DEFAULT_ARK_VIDEO_PROFILE, MINIMAX_SPEECH_VOICE } from "../src/server/agent/media-config.js";
+import { DEFAULT_ARK_VIDEO_PROFILE, MINIMAX_SPEECH_VOICE, flowVideoBinding, flowVideoModelView, flowVideoProfile, minimaxVideoBinding, minimaxVideoProfile, rangedVideoModelView, wanVideoBinding, wanVideoProfile } from "../src/server/agent/media-config.js";
+import { probeAccountModels, readProviderDirectory } from "../src/server/agent/provider-directory.js";
 import { applyPrepareProposal } from "../src/server/agent/artifact-store.js";
 import { ProductionService } from "../src/server/agent/production-service.js";
 import { ProductionBlobs } from "../src/server/agent/production-blobs.js";
@@ -319,9 +320,9 @@ test("v11 迁移：旧通道退役、连接只留视频、退役协议不可执�
     legacy.prepare(`INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,title,state,revision,created_seq,created_at,updated_at)
       VALUES('run-v11','owner','conv-v11','work-v11','snap-v11','prop-inflight','在途','queued',1,1,?,?)`).run(now, now);
     legacy.prepare("INSERT INTO production_operations(run_id,id,spec_json) VALUES('run-v11','op-1',?)")
-      .run(JSON.stringify({ operations: [{ op: "render", model: retiredMediaBinding("cfg-old-image-inflight") }] }));
+      .run(JSON.stringify({ operationId: "op-1", kind: "image", model: retiredMediaBinding("cfg-old-image-inflight") }));
     legacy.prepare("INSERT INTO production_operations(run_id,id,spec_json) VALUES('run-v11','op-2',?)")
-      .run(JSON.stringify({ operations: [{ op: "render", model: retiredBinding("cfg-inflight", "claude-haiku-4-5") }] }));
+      .run(JSON.stringify({ operationId: "op-2", kind: "video", model: retiredBinding("cfg-inflight", "claude-haiku-4-5") }));
     legacy.close();
 
     // 打开当前 migrations：v11 在旧形状库上执行收敛。
@@ -724,4 +725,46 @@ test("ISS-16 手动探活读取真实协议的账户目录；失败不修改已�
   await assert.rejects(probeProviderConnection(db, connection.id, async () => new Response(null,{status:401})), /401/);
   await assert.rejects(probeProviderConnection(db, connection.id, async () => Response.json({data:{}})), /格式/);
   assert.deepEqual(readProviderConnections(db), before);
+});
+
+test("目录同步与探活拦截私网 IP 字面量及解析到内网的自定义地址", async () => {
+  const privateLiteral: ProviderConnection = {
+    ...openai([]),
+    protocol: "openai-chat-completions",
+    baseUrl: "http://169.254.169.254/latest",
+  };
+  let calls = 0;
+  const mockFetch: typeof fetch = async () => { calls += 1; return Response.json({ data: [] }); };
+  await assert.rejects(readProviderDirectory(privateLiteral, mockFetch), { code: "FORBIDDEN" });
+  await assert.rejects(probeAccountModels(privateLiteral, mockFetch), { code: "FORBIDDEN" });
+  assert.equal(calls, 0);
+
+  const rebindHost: ProviderConnection = {
+    ...openai([]),
+    protocol: "openai-chat-completions",
+    baseUrl: "https://internal.example.test/v1",
+  };
+  await assert.rejects(
+    readProviderDirectory(rebindHost, mockFetch, async () => [{ address: "10.0.0.5" }]),
+    { code: "FORBIDDEN" },
+  );
+  assert.equal(calls, 0);
+});
+
+test("视频模型参考图能力声明：方舟/MiniMax/万相支持参考图与尾帧，Flow 如实标为不支持", () => {
+  const mm = minimaxVideoProfile("MiniMax-H3", "https://api.minimax.cn")!;
+  const mmView = rangedVideoModelView(minimaxVideoBinding(mm, "conn-mm"), "MiniMax H3", mm.video, mm.quote, "MiniMax");
+  assert.equal(mmView.capabilitySummary?.supportsReferenceImages, true);
+
+  const wan = wanVideoProfile("wan3.0-video", "https://ws.cn-beijing.maas.aliyuncs.com")!;
+  const wanView = rangedVideoModelView(wanVideoBinding(wan, "conn-wan"), "万相", wan.video, wan.quote, "万相");
+  assert.equal(wanView.capabilitySummary?.supportsReferenceImages, true);
+
+  const arkBinding = { providerId: "ark", modelId: "doubao-seedance-2-5-260628", connectionId: "conn-ark", configurationRevisionId: "cfg-ark" };
+  const arkView = rangedVideoModelView(arkBinding, "Seedance 2.5", mm.video, mm.quote, "火山方舟");
+  assert.equal(arkView.capabilitySummary?.supportsReferenceImages, true);
+
+  const flow = flowVideoProfile("omni-flash-1.2", "https://flow.google.com")!;
+  const flowView = flowVideoModelView(flow, flowVideoBinding(flow, "conn-flow"), "Omni 1.2 Flash");
+  assert.equal(flowView.capabilitySummary?.supportsReferenceImages, false);
 });

@@ -53,7 +53,7 @@ export function buildFrameApp(options: { agent: AgentPluginOptions; auth?: Studi
     },isAdmin:ownerId=>!auth || options.agent.service.accounts.isAdmin(ownerId), localOwnerOnly: !auth,
     sessionAuthorization: auth ? { expiresAtMs: request => auth.sessionExpiryMs(request.headers.cookie), nowMs: () => auth.nowMs() } : undefined,
   });
-  app.get("/api/health", async (_request, reply) => {
+  app.get("/api/health", { logLevel: "silent" }, async (_request, reply) => {
     const health = await options.agent.service.health();
     return reply.code(health.status === "ok" ? 200 : 503).send(health);
   });

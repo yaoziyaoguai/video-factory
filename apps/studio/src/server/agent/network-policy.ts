@@ -82,24 +82,33 @@ function ipv6ToBytes(host: string): Uint8Array | null {
 export function isPrivateIpAddress(host: string): boolean {
   const v4 = ipv4ToBytes(host);
   if (v4) {
-    const [a, b] = [v4[0]!, v4[1]!];
+    const [a, b, c] = [v4[0]!, v4[1]!, v4[2]!];
     return a === 0                    // 0.0.0.0/8 未指定
       || a === 10                     // 10/8 内网
       || a === 127                    // 环回
       || (a === 100 && b >= 64 && b <= 127) // 100.64/10 CGNAT 与云元数据（100.100.100.200）
       || (a === 169 && b === 254)     // 链路本地与云元数据（169.254.169.254）
       || (a === 172 && b >= 16 && b <= 31) // 172.16/12 内网
+      || (a === 192 && b === 0 && c === 0) // 192.0.0.0/24 IETF 协议保留段
       || (a === 192 && b === 168)     // 192.168/16 内网
-      || a === 255;                   // 255/8 保留
+      || (a === 198 && (b === 18 || b === 19)) // 198.18.0.0/15 基准测试保留段
+      || a >= 224;                    // 224.0.0.0/4 组播与 240.0.0.0/4（含 255/8）保留段
   }
   const v6 = ipv6ToBytes(host);
   if (!v6) return false;
-  if (v6.every(byte => byte === 0)) return true; // :: 未指定
-  if (v6[15] === 1 && v6.slice(0, 15).every(byte => byte === 0)) return true; // ::1 环回
+  if (v6.slice(0, 12).every(byte => byte === 0)) return true; // ::/96 含 :: 未指定、::1 环回及已弃用 IPv4 兼容段
   if (v6.slice(0, 10).every(byte => byte === 0) && v6[10] === 0xff && v6[11] === 0xff) {
     return isPrivateIpAddress(`${v6[12]}.${v6[13]}.${v6[14]}.${v6[15]}`); // ::ffff:v4 映射
   }
+  if (v6[0] === 0x00 && v6[1] === 0x64 && v6[2] === 0xff && v6[3] === 0x9b && v6.slice(4, 12).every(byte => byte === 0)) {
+    return isPrivateIpAddress(`${v6[12]}.${v6[13]}.${v6[14]}.${v6[15]}`); // 64:ff9b::/96 NAT64 内嵌 IPv4
+  }
+  if (v6[0] === 0x20 && v6[1] === 0x02) {
+    return isPrivateIpAddress(`${v6[2]}.${v6[3]}.${v6[4]}.${v6[5]}`); // 2002::/16 6to4 内嵌 IPv4
+  }
+  if (v6[0] === 0xff) return true; // ff00::/8 组播
   if ((v6[0]! & 0xfe) === 0xfc) return true; // fc00::/7 ULA
+  if (v6[0] === 0xfe && (v6[1]! & 0xc0) === 0xc0) return true; // fec0::/10 已弃用站点本地
   return v6[0] === 0xfe && (v6[1]! & 0xc0) === 0x80; // fe80::/10 链路本地
 }
 

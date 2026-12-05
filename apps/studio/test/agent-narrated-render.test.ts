@@ -217,6 +217,9 @@ interface GraphStubState {
   downloads: number;
 }
 
+const STUB_CDN_ORIGIN = "https://cdn.example.test";
+const STUB_SPEECH_BASE = "https://speech.example.test";
+
 async function startGraphStub(video: Buffer): Promise<{ server: http.Server; base: string; state: GraphStubState }> {
   const state: GraphStubState = { arkPosts: [], arkGets: 0, downloads: 0 };
   const server = http.createServer((request, response) => {
@@ -237,7 +240,7 @@ async function startGraphStub(video: Buffer): Promise<{ server: http.Server; bas
       state.arkGets += 1;
       const base = { id: "task-t6", model: "doubao-seedance-2-5-260628" };
       const body = state.arkGets >= 2
-        ? { ...base, status: "succeeded", content: { video_url: `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/dl/good.mp4` }, usage: { completion_tokens: 108000 } }
+        ? { ...base, status: "succeeded", content: { video_url: `${STUB_CDN_ORIGIN}/dl/good.mp4` }, usage: { completion_tokens: 108000 } }
         : { ...base, status: "running" };
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify(body));
@@ -260,11 +263,11 @@ const arkConfigOf = (base: string): AgentMediaConfig => ({
 });
 
 let initSequence = 0;
-function initSpeechChannel(db: AgentDatabase, base: string, apiKey: string): void {
+function initSpeechChannel(db: AgentDatabase, _base: string, apiKey: string): void {
   // 统一连接保存是唯一配置入口；测试直接按 projectAdditionalMedia 的落库形状建版本与当前行。
   // 已有当前行（重启同一数据目录）时保留原配置，不重复初始化。
   if (db.prepare("SELECT 1 FROM additional_media_settings WHERE channel_id='openai-speech'").get()) return;
-  const profile = openaiSpeechProfile("gpt-realtime-2.1-mini", `${base}/v1`);
+  const profile = openaiSpeechProfile("gpt-realtime-2.1-mini", `${STUB_SPEECH_BASE}/v1`);
   const binding = openaiSpeechBinding(profile, newAgentId(`conn-${++initSequence}`));
   insertAdditionalMediaVersion(db, staticClock(), "openai-speech", binding, profile, apiKey);
   db.prepare("INSERT INTO additional_media_settings(channel_id,revision,display_name,current_configuration_revision_id,updated_at) VALUES('openai-speech',0,?,?,?)")
@@ -287,7 +290,14 @@ function buildGraphRuntime(directory: string, base: string, hub: FakeRealtimeHub
         resolve: binding => resolveOpenAISpeechBinding(db, binding), workRoot, transportFactory: hub.factory,
         ...(speech?.sessionTimeoutMs !== undefined ? { sessionTimeoutMs: speech.sessionTimeoutMs } : {}),
       });
-      const arkPort = new ArkMediaPort(db, blobs, staticClock, { resolve: binding => resolveArkBinding(db, binding), workRoot });
+      const arkPort = new ArkMediaPort(db, blobs, staticClock, {
+        resolve: binding => resolveArkBinding(db, binding),
+        workRoot,
+        fetchImpl: (input, init) => {
+          const url = new URL(String(input));
+          return fetch(url.origin === STUB_CDN_ORIGIN ? `${base}${url.pathname}${url.search}` : input, init);
+        },
+      });
       return {
         port: new RealMediaGateway(
           new LocalRenderPort(db, blobs, staticClock, { workRoot }),

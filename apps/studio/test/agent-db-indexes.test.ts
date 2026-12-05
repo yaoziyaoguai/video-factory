@@ -263,3 +263,41 @@ test("ISS-12 v27 历史导入、工具与显式交付的来源按修订身份回
   assert.deepEqual(JSON.parse(db.prepare("SELECT references_json FROM messages WHERE id='user'").pluck().get() as string).artifacts, [refs[0]]);
   assert.match(plans(db, "SELECT id FROM artifact_revisions WHERE request_id=? AND origin_kind IN ('delivered','production_output') ORDER BY rowid", ["req-1"]), /artifact_revisions_request/);
 });
+
+test("v37 迁移建立 8 个二级与部分索引，并被热查询命中", async t => {
+  const { db, directory } = await seeded();
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }); });
+  const existing = new Set(
+    (db.prepare("SELECT name FROM sqlite_master WHERE type='index'").pluck().all() as string[]),
+  );
+  const expectedIndexes = [
+    "idx_works_conv",
+    "idx_works_owner",
+    "idx_prod_ops_output_blob",
+    "idx_revision_blob_links_blob",
+    "idx_material_candidates_blob",
+    "idx_prod_runs_active",
+    "idx_ledger_obs_unapplied",
+    "idx_proposals_ready_expires",
+  ] as const;
+  for (const name of expectedIndexes) {
+    assert.ok(existing.has(name), `缺少索引 ${name}`);
+  }
+  const now = "2026-11-20T00:00:00.000Z";
+  for (const [sql, args, index] of [
+    ["SELECT id FROM works WHERE conversation_id=?", ["conv-1"], "idx_works_conv"],
+    ["SELECT id FROM works WHERE owner_id=?", ["owner-1"], "idx_works_owner"],
+    ["SELECT run_id FROM production_operations WHERE output_blob_id=?", ["blob-1"], "idx_prod_ops_output_blob"],
+    ["SELECT revision_id FROM revision_blob_links WHERE blob_id=?", ["blob-1"], "idx_revision_blob_links_blob"],
+    ["SELECT id FROM material_candidates WHERE imported_blob_id=?", ["blob-1"], "idx_material_candidates_blob"],
+    ["SELECT id FROM production_runs WHERE state NOT IN ('succeeded','failed','cancelled') AND (lease_until IS NULL OR lease_until<=?)", [now], "idx_prod_runs_active"],
+    ["SELECT attempt_id FROM ledger_observations WHERE applied=0", [], "idx_ledger_obs_unapplied"],
+    ["SELECT id FROM proposals WHERE state='ready' AND expires_at<=?", [now], "idx_proposals_ready_expires"],
+  ] as const) {
+    const plan = plans(db, sql, [...args]);
+    assert.ok(plan.includes(index), `${sql} 应命中 ${index}，实际计划：\n${plan}`);
+  }
+  assert.equal(db.pragma("synchronous", { simple: true }), 2, "保留 synchronous = FULL");
+  assert.equal(db.pragma("temp_store", { simple: true }), 2, "temp_store = MEMORY");
+  assert.equal(db.pragma("cache_size", { simple: true }), -16000, "cache_size = -16000");
+});

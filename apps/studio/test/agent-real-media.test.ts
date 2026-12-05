@@ -52,7 +52,9 @@ interface StubState {
   downloadAuths: (string | undefined)[];
 }
 
-async function startStub(goodClip: Buffer, badClip: Buffer): Promise<{ server: http.Server; baseUrl: string; state: StubState }> {
+const STUB_CDN_ORIGIN = "https://cdn.example.test";
+
+async function startStub(goodClip: Buffer, badClip: Buffer, videoOrigin = STUB_CDN_ORIGIN): Promise<{ server: http.Server; baseUrl: string; state: StubState }> {
   const state: StubState = { createMode: "ok", taskStatus: "running", videoUrlPath: "/dl/good.mp4", posts: [], gets: 0, getAuths: [], redirects: 0, downloads: 0, downloadAuths: [] };
   const server = http.createServer((request, response) => {
     const url = request.url ?? "";
@@ -90,7 +92,7 @@ async function startStub(goodClip: Buffer, badClip: Buffer): Promise<{ server: h
       }
       const base = { id: "task-001", model: "doubao-seedance-2-5-260628" };
       const body = state.taskStatus === "succeeded"
-        ? { ...base, status: "succeeded", content: { video_url: `http://127.0.0.1:${(server.address() as AddressInfo).port}${state.videoUrlPath}` }, usage: { completion_tokens: 108000 } }
+        ? { ...base, status: "succeeded", content: { video_url: `${videoOrigin}${state.videoUrlPath}` }, usage: { completion_tokens: 108000 } }
         : { ...base, status: state.taskStatus };
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify(body));
@@ -154,8 +156,13 @@ async function buildRealRuntime(directory: string, config: AgentMediaConfig, opt
         ...(options.requestTimeoutMs ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
         fetchImpl: (input, init) => {
           const url = new URL(String(input));
-          return fetch(url.origin === new URL(DEFAULT_ARK_VIDEO_PROFILE.baseUrl).origin
-            ? `${new URL(config.baseUrl).origin}${url.pathname.replace(/^\/api/, "")}${url.search}` : input, init);
+          if (url.origin === new URL(DEFAULT_ARK_VIDEO_PROFILE.baseUrl).origin) {
+            return fetch(`${new URL(config.baseUrl).origin}${url.pathname.replace(/^\/api/, "")}${url.search}`, init);
+          }
+          if (url.origin === STUB_CDN_ORIGIN) {
+            return fetch(`${new URL(config.baseUrl).origin}${url.pathname}${url.search}`, init);
+          }
+          return fetch(input, init);
         } });
       return {
         port: new RealMediaGateway(
@@ -532,9 +539,7 @@ it("C1-03：下载暂时失败保留任务身份继续下载；换配置重启�
 
 it("C1-03：成片地址 302 换到签名链接时逐跳跟随并发布，下载请求不带凭据；跳向内网则 failed 并说明原因", async () => {
   await withClips(async good => {
-    // 桩监听 127.0.0.1，跳转目标要过私网边界：这一段显式打开联调放行开关（生产不开），用完即还原。
-    const previous = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
-    process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = "1";
+    // 正常公网 CDN 域名经 302 换到带签名的正式地址，逐跳跟随并发布。
     const stub = await startStub(good, good);
     stub.state.taskStatus = "succeeded";
     stub.state.videoUrlPath = "/dl/redirect";
@@ -552,8 +557,6 @@ it("C1-03：成片地址 302 换到签名链接时逐跳跟随并发布，下载
       assert.deepEqual([stub.state.redirects, stub.state.downloads, stub.state.posts.length], [1, 1, 1]);
       assert.deepEqual(stub.state.downloadAuths, [undefined], "成片下载请求不携带供应商凭据");
     } finally {
-      if (previous === undefined) delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
-      else process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = previous;
       if (runtime) await runtime.close();
       await rm(directory, { recursive: true, force: true });
       stub.server.closeAllConnections(); stub.server.close();

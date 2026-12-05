@@ -224,7 +224,7 @@ it("T7-06 场景④：素材正式交付后下一请求准备有声提案，一�
     models: [FAUX_TEXT_ENTRY], defaultModelId: FAUX_TEXT_MODEL, clock: staticClock,
     media: { autoStart: false, factory: (db, blobs: ProductionBlobs) => {
       // 桩地址版 profile 直接按统一连接保存的落库形状建版本与当前行（不触真实官方域）。
-      const profile = openaiSpeechProfile("gpt-realtime-2.1-mini", "http://127.0.0.1:9/v1");
+      const profile = openaiSpeechProfile("gpt-realtime-2.1-mini", "https://speech.example.test/v1");
       const binding = openaiSpeechBinding(profile, newAgentId("conn"));
       insertAdditionalMediaVersion(db, staticClock(), "openai-speech", binding, profile, "t7-speech-key");
       db.prepare("INSERT INTO additional_media_settings(channel_id,revision,display_name,current_configuration_revision_id,updated_at) VALUES('openai-speech',0,?,?,?)")

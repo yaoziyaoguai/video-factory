@@ -215,12 +215,33 @@ export class StudioAccountsStore {
 }
 
 const dayMs = 86_400_000;
+const MAX_BUDGET_CACHE_ENTRIES = 128;
+const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
+const budgetWindowCache = new Map<string, { timeZone: string; dayStart: string; dayEnd: string; monthStart: string; monthEnd: string }>();
+
+function budgetDateFormatter(timeZone: string): Intl.DateTimeFormat {
+  let formatter = dateFormatCache.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en", {
+      timeZone, calendar: "iso8601", numberingSystem: "latn",
+      year: "numeric", month: "2-digit", day: "2-digit",
+    });
+    if (dateFormatCache.size >= MAX_BUDGET_CACHE_ENTRIES) {
+      dateFormatCache.delete(dateFormatCache.keys().next().value!);
+    }
+    dateFormatCache.set(timeZone, formatter);
+  }
+  return formatter;
+}
 
 export function budgetWindowUtc(now: string, timeZone = process.env.FRAME_BUDGET_TZ ?? "Asia/Shanghai") {
-  const dates = new Intl.DateTimeFormat("en", { timeZone, calendar: "iso8601",
-    numberingSystem: "latn", year: "numeric", month: "2-digit", day: "2-digit" });
+  const dates = budgetDateFormatter(timeZone);
   const localParts = (ms: number) => Object.fromEntries(dates.formatToParts(ms).map(part => [part.type, part.value]));
   const { year, month, day } = localParts(Date.parse(now));
+  const resolvedTz = dates.resolvedOptions().timeZone;
+  const cacheKey = `${resolvedTz}|${year}-${month}-${day}`;
+  const cached = budgetWindowCache.get(cacheKey);
+  if (cached) return cached;
   function startOfLocalDate(calendarDate: number) {
     // 以本地日历日期找首个对应的 UTC 毫秒，覆盖时区的 23/25 小时自然日与午夜跳变。
     const target = new Date(calendarDate).toISOString().slice(0, 10);
@@ -235,13 +256,18 @@ export function budgetWindowUtc(now: string, timeZone = process.env.FRAME_BUDGET
     }
     return new Date(first).toISOString();
   }
-  return {
-    timeZone: dates.resolvedOptions().timeZone,
+  const result = {
+    timeZone: resolvedTz,
     dayStart: startOfLocalDate(Date.UTC(Number(year), Number(month) - 1, Number(day))),
     dayEnd: startOfLocalDate(Date.UTC(Number(year), Number(month) - 1, Number(day) + 1)),
     monthStart: startOfLocalDate(Date.UTC(Number(year), Number(month) - 1, 1)),
     monthEnd: startOfLocalDate(Date.UTC(Number(year), Number(month), 1)),
   };
+  if (budgetWindowCache.size >= MAX_BUDGET_CACHE_ENTRIES) {
+    budgetWindowCache.delete(budgetWindowCache.keys().next().value!);
+  }
+  budgetWindowCache.set(cacheKey, result);
+  return result;
 }
 
 function applicablePolicies(db: AgentDatabase, ownerId: string) {
@@ -252,13 +278,25 @@ function applicablePolicies(db: AgentDatabase, ownerId: string) {
 
 function budgetUsage(db: AgentDatabase, scope: BudgetPolicy["scope"], ownerId: string, conversationId: string | null,
   window: ReturnType<typeof budgetWindowUtc>, policy: BudgetPolicy | undefined): BudgetUsage {
+  // 在途运行不分窗口（钱可能已经花出去）；终态运行的已结与待核费用都只归到创建它的日/月窗口，
+  // 没有外部账单时待核费用不会永久占住之后每一天、每一月的额度。
+  // 拆成三路 UNION 分别走 conversation 唯一索引、idx_prod_runs_active 与 production_runs_budget_owner。
+  const ownerFilter = scope === "user" ? " AND owner_id=@ownerId" : "";
+  const branches = [
+    ...(conversationId !== null
+      ? [`SELECT id FROM production_runs WHERE proposal_id IS NOT NULL${ownerFilter} AND conversation_id=@conversationId`]
+      : []),
+    `SELECT id FROM production_runs WHERE state NOT IN ('succeeded','failed','cancelled') AND proposal_id IS NOT NULL${ownerFilter}`,
+    `SELECT id FROM production_runs WHERE proposal_id IS NOT NULL${ownerFilter} AND created_at>=@monthStart AND created_at<@monthEnd`,
+  ];
   const runs = db.prepare(
-    "SELECT r.* FROM production_runs r WHERE r.proposal_id IS NOT NULL" +
-    (scope === "user" ? " AND r.owner_id=?" : "") +
-    // 在途运行不分窗口（钱可能已经花出去）；终态运行的已结与待核费用都只归到创建它的日/月窗口，
-    // 没有外部账单时待核费用不会永久占住之后每一天、每一月的额度。
-    " AND (r.conversation_id=? OR r.state NOT IN ('succeeded','failed','cancelled') OR (r.created_at>=? AND r.created_at<?))",
-  ).all(...(scope === "user" ? [ownerId] : []), conversationId, window.monthStart, window.monthEnd) as RunRow[];
+    `SELECT r.* FROM production_runs r WHERE r.id IN (${branches.join(" UNION ")})`,
+  ).all({
+    ...(scope === "user" ? { ownerId } : {}),
+    ...(conversationId !== null ? { conversationId } : {}),
+    monthStart: window.monthStart,
+    monthEnd: window.monthEnd,
+  }) as RunRow[];
   let conversation = 0, day = 0, month = 0;
   for (const run of runs) {
     const f = finances(db, run);

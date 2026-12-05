@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
 import type { ExecutionInput, ExecutionObservation, InputRef, MarkdownContent, ModelBinding, RecoveryQuery } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
+import { AgentError } from "./errors.js";
+import { assertPublicResolvedHost, isPrivateIpAddress, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
 import { attemptOutput, completedUsage, recordAttemptOutput, runRow } from "./production-store.js";
@@ -52,6 +54,7 @@ export interface OpenAISpeechPortOptions {
   /** 尝试工作目录（确定性位置：<workRoot>/<attemptId>/narration.pcm、speech.mp3）。 */
   workRoot: string;
   transportFactory?: RealtimeTransportFactory;
+  resolveHost?: HostResolver;
   ffmpegPath?: string;
   sessionTimeoutMs?: number;
   handshakeTimeoutMs?: number;
@@ -99,6 +102,24 @@ export class OpenAISpeechPort implements MediaExecutionPort {
     const ref = input.operation.inputs[0] as Extract<InputRef, { kind: "text" | "artifact_revision" }>;
     const text = ref.kind === "text" ? ref.text : speechText(JSON.parse(getRevisionRow(this.db, ref.artifactId, ref.revisionId)!.content_json) as MarkdownContent);
     const { apiKey, profile } = resolved;
+    const targetUrl = new URL(realtimeUrl(profile));
+    const bareHost = targetUrl.hostname.replace(/^\[|\]$/g, "");
+    try {
+      if (this.transportFactory === defaultTransportFactory || this.options.resolveHost) {
+        await assertPublicResolvedHost(targetUrl.hostname, this.options.resolveHost);
+      } else if (!privateNetworkAllowed() && isPrivateIpAddress(bareHost)) {
+        throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
+      }
+    } catch (error) {
+      if (error instanceof AgentError && error.code === "FORBIDDEN") {
+        return this.preRefusal(input.attemptId, error.message);
+      }
+      const code = (error as NodeJS.ErrnoException).code;
+      if (typeof code === "string" && ["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_NODATA"].includes(code)) {
+        return this.preRefusal(input.attemptId, `生成请求未发出（${code}）；供应商未收到任何生成指令。`);
+      }
+      throw error;
+    }
     return this.blobs.withStagingDirectory(async directory => {
       const pcmFile = path.join(directory, "narration.pcm");
       const handle = await open(pcmFile, "wx", 0o600);

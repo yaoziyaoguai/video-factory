@@ -305,19 +305,20 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
     const priorUsage = completedUsage(this.db, query.attemptId).usage;
 
     if (receipt?.blob_id && receipt.digest) {
-      const run = runRow(this.db, query.runId);
-      const blob = this.blobs.get(run.owner_id, receipt.blob_id);
-      if (blob.digest === receipt.digest) {
-        try {
+      try {
+        const run = runRow(this.db, query.runId);
+        const blob = this.blobs.get(run.owner_id, receipt.blob_id);
+        if (blob.digest === receipt.digest) {
           this.blobs.verify(blob);
           const obs = this.withUsage(
             this.observations.deterministicSucceeded(query.attemptId, effectiveTaskId, blob.id, blob.digest),
             priorUsage,
           );
           return this.isSampleReplay(effectiveTaskId, priorUsage) ? withZeroCostBilling(obs) : obs;
-        } catch {
-          // 成品缺失时继续从本地下载目录或执行器账本恢复
         }
+      } catch (error) {
+        // 成品已归档或缺失时继续从本地下载目录或执行器账本恢复
+        if (!(error instanceof AgentError)) throw error;
       }
     }
     if (receipt?.exit_kind === "failed") {

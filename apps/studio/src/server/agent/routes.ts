@@ -7,7 +7,7 @@ import { decodeEventCursor } from "./paging.js";
 import { maxEventSeq, minEventSeq } from "./event-log.js";
 import { requireConversation } from "./conversation-store.js";
 import { newAgentId } from "./util.js";
-import { createReadStream } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
 import { extractVideoFrames, InvalidVideoFile } from "./media-probe.js";
 
 // /api/agent/v1 的路由与传输层：自鉴权（不依赖旧 app.ts 的 {error} 钩子）、
@@ -34,6 +34,7 @@ export interface AgentPluginOptions {
 
 const HEARTBEAT_MS = 15_000;
 const POLL_MS = 5_000;
+const AUTH_RECHECK_MS = 5_000;
 const inlineMedia = new Map([
   ["video/mp4", "mp4"], ["video/webm", "webm"], ["audio/mpeg", "mp3"], ["audio/wav", "wav"],
   ["image/png", "png"], ["image/jpeg", "jpg"], ["image/webp", "webp"],
@@ -59,12 +60,18 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   // 同一个不可变媒体只抽一次，小图逐个生成以给实际渲染留出 CPU。
   let posterQueue = Promise.resolve();
   app.addHook("preClose", async () => { for (const close of [...streams]) close(); });
-  const requireOwner = (request: FastifyRequest): string => {
+  const resolveFreshOwner = (request: FastifyRequest): string => {
     const ownerId = options.resolveOwner(request);
     if (!ownerId) throw new AgentError("UNAUTHENTICATED", "请先完成认证再使用工作台。");
     if (options.localOwnerOnly && !isLoopback(request.ip)) {
       throw new AgentError("FORBIDDEN", "本地单用户模式只允许本机访问。");
     }
+    return ownerId;
+  };
+  const requireOwner = (request: FastifyRequest): string => {
+    if (request.agentOwnerId !== undefined) return request.agentOwnerId;
+    const ownerId = resolveFreshOwner(request);
+    request.agentOwnerId = ownerId;
     return ownerId;
   };
 
@@ -117,8 +124,9 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     const admin=options.isAdmin ? options.isAdmin(owner) : true;
     return {...info,accountRole:admin?"admin":"creator",models:admin?info.models:info.models.filter(model=>model.availability==="configured")};
   });
+  // 异步密码派生与长连接 SSE 复核必须绕过单请求缓存，及时感知吊销/停用。
   const stillAdmin = (request: FastifyRequest, ownerId: string) =>
-    () => requireOwner(request) === ownerId && (!options.isAdmin || options.isAdmin(ownerId));
+    () => resolveFreshOwner(request) === ownerId && (!options.isAdmin || options.isAdmin(ownerId));
   app.get("/settings/accounts", async (_request, reply) =>
     reply.header("cache-control", "private, no-store").send(service.accounts.list()));
   app.post("/settings/accounts", async (request, reply) => {
@@ -130,7 +138,8 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     return reply.header("cache-control", "private, no-store")
       .send(await service.accounts.update(owner, request.params.username, body(request), stillAdmin(request, owner)));
   });
-  app.get("/settings/budgets",async()=>service.accounts.budgets());
+  app.get("/settings/budgets", async (_request, reply) =>
+    reply.header("cache-control", "private, no-store").send(service.accounts.budgets()));
   app.post("/settings/budgets",async(request)=>service.accounts.saveBudget(requireOwner(request),body(request)));
   app.get<{ Querystring: { conversationId?: string } }>("/profile/budget", async (request, reply) => {
     const owner = requireOwner(request), { conversationId } = request.query;
@@ -374,10 +383,14 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     const blob = service.readBlob(requireOwner(request), (request.params as { blobId: string }).blobId);
     if (!blob.mime_type.startsWith("video/")) throw new AgentError("NOT_FOUND", "这份媒体没有视频封面。");
     const etag = `"poster-1-${blob.digest}"`;
-    reply.header("cache-control", "private, no-cache").header("etag", etag);
+    reply.header("cache-control", "private, max-age=86400, immutable").header("etag", etag);
     if (request.headers["if-none-match"] === etag) return reply.code(304).send();
     let frame = posters.get(blob.digest);
-    if (!frame) {
+    if (frame) {
+      // 命中刷新 Map 插入序实现真 LRU。
+      posters.delete(blob.digest);
+      posters.set(blob.digest, frame);
+    } else {
       let pending = pendingPosters.get(blob.digest);
       if (!pending) {
         pending = posterQueue.then(async () => {
@@ -406,6 +419,15 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     const blob = service.readBlob(requireOwner(request), params.blobId);
     const download = (request.query as { download?: string }).download;
     if (download !== undefined && download !== "1") throw new AgentError("INVALID_INPUT", "下载参数只接受 1。");
+    let actualSize: number;
+    try {
+      actualSize = statSync(blob.path).size;
+    } catch {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "媒体文件缺失或内容校验失败。");
+    }
+    if (actualSize !== blob.size_bytes) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "媒体文件缺失或内容校验失败。");
+    }
     const mime = blob.mime_type.split(";", 1)[0]!.trim().toLowerCase();
     const extension = inlineMedia.get(mime);
     const script = /(?:java|ecma)script$/.test(mime) || mime === "text/html" || mime === "image/svg+xml";
@@ -415,16 +437,23 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
       ? `inline; filename="${blob.id}.${extension}"` : "attachment");
     const etag = `"${blob.digest}"`;
     reply.header("accept-ranges", "bytes").header("etag", etag);
-    if (extension) reply.header("cache-control", "private, max-age=86400, immutable");
+    if (extension) reply.header("cache-control", "private, max-age=60, must-revalidate");
     const matches = request.headers["if-none-match"]?.split(",").some(value => value.trim() === "*" || value.trim().replace(/^W\//, "") === etag);
     if (matches) return reply.code(304).send();
     const range = !request.headers["if-range"] || request.headers["if-range"] === etag ? request.headers.range : undefined;
     if (range) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-      const start = match?.[1] ? Number(match[1]) : Math.max(0, blob.size_bytes - Number(match?.[2]));
-      const end = match?.[1] && match[2] ? Math.min(Number(match[2]), blob.size_bytes - 1) : blob.size_bytes - 1;
-      if (!match || (!match[1] && !match[2]) || !Number.isSafeInteger(start) || start < 0 || start > end || start >= blob.size_bytes) return reply.code(416).header("content-range", `bytes */${blob.size_bytes}`).send();
-      return reply.code(206).header("content-range", `bytes ${start}-${end}/${blob.size_bytes}`).header("content-length", end - start + 1).send(createReadStream(blob.path, { start, end }));
+      const trimmed = range.trim();
+      // RFC 9110：未知单位或多段 Range 回退完整 200；仅对单段 bytes= 范围返回 206 或 416。
+      if (trimmed.startsWith("bytes=") && !trimmed.includes(",")) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(trimmed);
+        const suffixZero = Boolean(match && !match[1] && match[2] && Number(match[2]) === 0);
+        const start = match?.[1] ? Number(match[1]) : Math.max(0, blob.size_bytes - Number(match?.[2]));
+        const end = match?.[1] && match[2] ? Math.min(Number(match[2]), blob.size_bytes - 1) : blob.size_bytes - 1;
+        if (!match || (!match[1] && !match[2]) || suffixZero || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= blob.size_bytes) {
+          return reply.code(416).header("content-range", `bytes */${blob.size_bytes}`).send();
+        }
+        return reply.code(206).header("content-range", `bytes ${start}-${end}/${blob.size_bytes}`).header("content-length", end - start + 1).send(createReadStream(blob.path, { start, end }));
+      }
     }
     return reply.header("content-length", blob.size_bytes).send(createReadStream(blob.path));
   });
@@ -470,7 +499,7 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     const cursorParam = request.headers["last-event-id"] as string | undefined ?? (request.query as { cursor?: string }).cursor;
     if (!cursorParam) throw new AgentError("INVALID_INPUT", "缺少 cursor 查询参数。");
     return streamEvents(service, ownerId, params.conversationId, cursorParam, request, reply,
-      () => requireOwner(request) === ownerId, streams,
+      () => resolveFreshOwner(request) === ownerId, streams,
       options.sessionAuthorization ? options.sessionAuthorization.expiresAtMs(request) : null,
       options.sessionAuthorization?.nowMs ?? (() => Date.now()));
   });
@@ -538,7 +567,7 @@ async function streamEvents(
   const authorizedRecently = (): boolean => {
     if (sessionExpired()) return false;
     const currentMs = nowMs();
-    if (currentMs - authorizationCheckedAt >= POLL_MS) {
+    if (currentMs - authorizationCheckedAt >= AUTH_RECHECK_MS) {
       authorizationCheckedAt = currentMs;
       try { authorizationValid = authorized(); } catch { authorizationValid = false; }
     }
@@ -566,7 +595,7 @@ async function streamEvents(
       const currentSeq = decodeEventCursor(current, conversationId);
       if (currentSeq > 0 && minimumNow !== null && minimumNow > currentSeq + 1) {
         write(`event: reset_required\ndata: ${JSON.stringify({ reason: "cursor_expired" })}\n\n`);
-        raw.end();
+        closeStream();
         return;
       }
       const batch = service.eventsAfter(ownerId, conversationId, current, 200);
@@ -578,7 +607,7 @@ async function streamEvents(
         current = event.cursor;
       }
       if (batch.events.length === 200) queueMicrotask(pump);
-    } catch { raw.end(); }
+    } catch { closeStream(); }
   };
 
   const unsubscribeDeltas = hub.subscribeDeltas(conversationId, delta => {
@@ -597,7 +626,9 @@ async function streamEvents(
   });
   const unsubscribe = hub.subscribe(conversationId, pump);
   const poll = setInterval(pump, POLL_MS);
-  const heartbeat = setInterval(() => write(`: heartbeat ${Date.now()}\n\n`), HEARTBEAT_MS);
+  const heartbeat = setInterval(() => {
+    if (!write(`: heartbeat ${Date.now()}\n\n`)) closeStream();
+  }, HEARTBEAT_MS);
 
   const shutdown = (): void => {
     if (closed) return;

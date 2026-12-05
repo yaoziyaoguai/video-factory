@@ -78,17 +78,24 @@ export class ProductionWorker {
       if (runRow(this.db, runId).state === "cancel_requested") active.stop.abort();
     }
     // 有按冻结绑定分发的端口时，SQL 只做候选筛选。nextOperation 再判断是否真有查询渠道，不用网关全局值排除旧 Colab 尝试。
+    // 拆分 OR EXISTS 为走部分索引（idx_prod_runs_active / idx_ledger_obs_unapplied）的 UNION，避免扫描历史终态行。
     const requiresIdForAll = this.port.queryRequiresProviderTaskId && !this.port.queryRequiresProviderTaskIdFor;
     const idGate = requiresIdForAll ? "AND NOT (a.state='unknown' AND a.provider_task_id IS NULL)" : "";
-    const billingPending = `EXISTS(SELECT 1 FROM production_attempts a WHERE a.run_id=r.id AND a.phase<>'prepared'
-      AND (a.billing_final=0 OR a.billing_conflict=1)
-      ${this.reconcileTerminalBilling ? "" : "AND a.state NOT IN ('succeeded','failed','cancelled')"} ${idGate}
-      AND NOT (a.state='unknown' AND a.provider_task_id IS NULL AND COALESCE((SELECT json_extract(l.observation_json,'$.recoveryExhausted')
-        FROM ledger_observations l WHERE l.attempt_id=a.id AND l.applied=1 ORDER BY l.id DESC LIMIT 1),0)=1))`;
-    const candidates = this.db.prepare(`SELECT * FROM production_runs r WHERE
-      (r.state NOT IN ('succeeded','failed','cancelled') OR ${billingPending}
-        OR EXISTS(SELECT 1 FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id WHERE a.run_id=r.id AND l.applied=0))
-      AND (lease_until IS NULL OR lease_until<=?) ORDER BY COALESCE(lease_until,created_at), created_seq LIMIT 32`).all(this.clock()) as RunRow[];
+    const candidates = this.db.prepare(`SELECT r.* FROM production_runs r WHERE r.id IN (
+      SELECT id FROM production_runs
+      WHERE state NOT IN ('succeeded','failed','cancelled') AND (lease_until IS NULL OR lease_until<=@now)
+      UNION
+      SELECT a.run_id FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id
+      WHERE l.applied=0
+      UNION
+      SELECT a.run_id FROM production_attempts a
+      WHERE a.phase<>'prepared'
+        AND (a.billing_final=0 OR a.billing_conflict=1)
+        ${this.reconcileTerminalBilling ? "" : "AND a.state NOT IN ('succeeded','failed','cancelled')"} ${idGate}
+        AND NOT (a.state='unknown' AND a.provider_task_id IS NULL AND COALESCE((SELECT json_extract(l.observation_json,'$.recoveryExhausted')
+          FROM ledger_observations l WHERE l.attempt_id=a.id AND l.applied=1 ORDER BY l.id DESC LIMIT 1),0)=1)
+    ) AND (r.lease_until IS NULL OR r.lease_until<=@now)
+    ORDER BY COALESCE(r.lease_until,r.created_at), r.created_seq LIMIT 32`).all({ now: this.clock() }) as RunRow[];
     if (this.started) this.schedule(candidates.length || this.active.size ? (this.options.pollMs ?? 1000) : 30_000);
     if (!candidates.length) { await this.reconcileRunResources(); return; }
     // 本地并发1同时覆盖：本进程在途的渲染、以及跨重启尚未确认退出的本地尝试（收据缺失即占用）。
@@ -124,7 +131,7 @@ export class ProductionWorker {
       this.db.transaction(() => {
         this.db.prepare("UPDATE production_runs SET revision=revision+1 WHERE id=?").run(id);
         insertEvent(this.db, this.clock(), { ownerId: run.owner_id, conversationId: run.conversation_id, kind: "run.changed", entityId: id, entityVersion: run.revision + 1 });
-      })();
+      }).immediate();
       this.hub.notifyCommitted(run.conversation_id);
     }
   }
@@ -134,7 +141,7 @@ export class ProductionWorker {
       const changed = this.db.prepare("UPDATE production_runs SET lease_owner=?, execution_epoch=execution_epoch+1, lease_until=? WHERE id=? AND (lease_until IS NULL OR lease_until<=?)")
         .run(this.identity, this.expires(), runId, now);
       return changed.changes ? { runId, epoch: runRow(this.db, runId).execution_epoch } : null;
-    })();
+    }).immediate();
   }
   private expires(): string { return new Date(Date.parse(this.clock()) + this.leaseMs).toISOString(); }
   private owns(lease: Lease): boolean {
@@ -196,14 +203,14 @@ export class ProductionWorker {
     renewal.unref();
     try {
       // 旧 epoch 的迟到结果先作为观测保留，新持有者负责应用。
-      const saved = this.db.prepare("SELECT observation_json FROM ledger_observations WHERE applied=0 AND attempt_id IN (SELECT id FROM production_attempts WHERE run_id=?) ORDER BY id").all(lease.runId) as { observation_json: string }[];
-      for (const row of saved) this.observe(lease, JSON.parse(row.observation_json) as ExecutionObservation);
+      const saved = this.db.prepare("SELECT id, observation_json FROM ledger_observations WHERE applied=0 AND attempt_id IN (SELECT id FROM production_attempts WHERE run_id=?) ORDER BY id").all(lease.runId) as { id: number; observation_json: string }[];
+      for (const row of saved) this.observe(lease, JSON.parse(row.observation_json) as ExecutionObservation, false, row.id);
       if (!this.owns(lease)) return;
       if (runRow(this.db, lease.runId).state === "cancel_requested") {
         await this.cancelSubmitted(lease);
         return;
       }
-      this.db.transaction(() => this.refresh(lease.runId))();
+      this.db.transaction(() => this.refresh(lease.runId)).immediate();
       let run = runRow(this.db, lease.runId);
       const operation = this.nextOperation(run);
       if (!operation) return;
@@ -228,7 +235,7 @@ export class ProductionWorker {
           this.db.transaction(() => {
             this.db.prepare("UPDATE production_attempts SET state='cancelled' WHERE id=?").run(attempt!.id);
             this.fail(run.id, "INPUT_UNAVAILABLE", error.message);
-          })(); return;
+          }).immediate(); return;
         }
         const permitted = this.db.transaction(() => {
           if (!this.owns(lease) || runRow(this.db, run.id).state === "cancel_requested") return false;
@@ -238,7 +245,7 @@ export class ProductionWorker {
           this.db.prepare("UPDATE production_operations SET state='running' WHERE run_id=? AND id=?").run(run.id, spec.operationId);
           this.refresh(run.id, undefined, false, attempt!.id);
           return true;
-        })();
+        }).immediate();
         if (!permitted) return;
         this.hub.notifyCommitted(run.conversation_id);
         this.crash("after-submit-started");
@@ -277,7 +284,7 @@ export class ProductionWorker {
         if (!this.owns(lease)) return;
       }
     }
-    this.db.transaction(() => this.refresh(lease.runId, undefined, true))();
+    this.db.transaction(() => this.refresh(lease.runId, undefined, true)).immediate();
   }
   private async call(attemptId: string, action: () => Promise<ExecutionObservation>): Promise<ExecutionObservation> {
     try {
@@ -307,7 +314,7 @@ export class ProductionWorker {
         .run(id, run.id, op.operationId, previous.length + 1, newAgentId("submit"), reserve);
       this.refresh(run.id);
       return attemptsFor(this.db, run.id).find(a => a.id === id);
-    })();
+    }).immediate();
   }
   private withinBudget(run: RunRow, additionalReserve = 0): boolean {
     const snapshot = snapshotFor(this.db, run);
@@ -364,20 +371,42 @@ export class ProductionWorker {
   }
 
   // 可供接收迟到的适配器观测；epoch 不匹配只登记证据，不能改运行或再提交。
-  observe(lease: Lease, observation: ExecutionObservation, cancelling = false): void {
+  observe(lease: Lease, observation: ExecutionObservation, cancelling = false, existingRowId?: number): void {
     this.db.transaction(() => {
       const run = runRow(this.db, lease.runId);
       const attempt = attemptsFor(this.db, run.id).find(a => a.id === observation.attemptId);
       if (!attempt) throw new AgentError("NOT_FOUND", "观测不属于这个运行。");
       const hash = digestOf(observation);
-      this.db.prepare("INSERT OR IGNORE INTO ledger_observations(attempt_id,digest,observation_json) VALUES(?,?,?)").run(attempt.id, hash, canonicalJson(observation));
+      if (existingRowId === undefined) {
+        this.db.prepare("INSERT OR IGNORE INTO ledger_observations(attempt_id,digest,observation_json) VALUES(?,?,?)").run(attempt.id, hash, canonicalJson(observation));
+      }
       if (!this.owns(lease)) return;
-      const record = this.db.prepare("SELECT applied FROM ledger_observations WHERE attempt_id=? AND digest=?").get(attempt.id, hash) as { applied: number };
-      if (record.applied) return;
+      const record = existingRowId !== undefined
+        ? this.db.prepare("SELECT applied FROM ledger_observations WHERE id=?").get(existingRowId) as { applied: number } | undefined
+        : this.db.prepare("SELECT applied FROM ledger_observations WHERE attempt_id=? AND digest=?").get(attempt.id, hash) as { applied: number };
+      if (!record) return;
+      const markApplied = () => {
+        if (existingRowId !== undefined) this.db.prepare("UPDATE ledger_observations SET applied=1 WHERE id=?").run(existingRowId);
+        else this.db.prepare("UPDATE ledger_observations SET applied=1 WHERE attempt_id=? AND digest=?").run(attempt.id, hash);
+      };
+      // 确定性 observationId 的 succeeded 观测若因上次 publish() 抛 AgentError 降为 unknown，
+      // 后续只读 query 重放同一观测时允许重试发布，避免因 applied=1 永不收敛。
+      const retryUnpublishedSuccess = record.applied === 1 && existingRowId === undefined
+        && observation.state === "succeeded" && !terminal(attempt.state);
+      if (record.applied && !retryUnpublishedSuccess) return;
       const previous = toRun(this.db, run);
       const op = JSON.parse(operationsFor(this.db, run.id).find(o => o.id === attempt.operation_id)!.spec_json) as OperationSpec;
-      if (observation.providerTaskId && attempt.provider_task_id && observation.providerTaskId !== attempt.provider_task_id) throw new AgentError("INVALID_INPUT", "观测的供应商任务身份冲突。");
+      if (observation.providerTaskId && attempt.provider_task_id && observation.providerTaskId !== attempt.provider_task_id) {
+        // 冲突任务身份的观测直接隔离（标 applied=1），防止 applied=0 毒丸在每次 pollOnce 无限回滚。
+        markApplied();
+        if (!terminal(attempt.state)) {
+          this.db.prepare("UPDATE production_attempts SET phase='observed',state='unknown' WHERE id=?").run(attempt.id);
+        }
+        this.refresh(run.id, previous, false, undefined, "观测的供应商任务身份冲突，已隔离该异常观测并保留原任务身份。");
+        return;
+      }
       let state = terminal(attempt.state) ? attempt.state : observation.state;
+      let publishIssueMessage: string | undefined;
       if (state === "succeeded" && !terminal(attempt.state)) {
         try {
           if (!observation.blob) throw new AgentError("CAPABILITY_UNAVAILABLE", "输出尚未落盘。");
@@ -394,6 +423,7 @@ export class ProductionWorker {
         } catch (error) {
           if (!(error instanceof AgentError)) throw error;
           state = "unknown";
+          publishIssueMessage = error.message;
         }
       }
       this.db.prepare("UPDATE production_attempts SET phase='observed',state=?,provider_task_id=COALESCE(provider_task_id,?) WHERE id=?")
@@ -409,10 +439,10 @@ export class ProductionWorker {
       }
       if (cancelling && !terminal(state)) this.db.prepare("UPDATE production_runs SET issue_json=? WHERE id=?")
         .run(canonicalJson({ code: "CANCEL_UNSUPPORTED", message: "尚未确认取消，已停止后续步骤，继续核对已提交任务。" }), run.id);
-      this.db.prepare("UPDATE ledger_observations SET applied=1 WHERE attempt_id=? AND digest=?").run(attempt.id, hash);
-      this.refresh(run.id, previous);
+      markApplied();
+      this.refresh(run.id, previous, false, undefined, publishIssueMessage);
       this.crash("before-result-commit");
-    })();
+    }).immediate();
     this.crash("after-result-commit");
   }
   private publish(run: RunRow, op: OperationSpec, blob: BlobRow): void {
@@ -585,7 +615,7 @@ export class ProductionWorker {
     this.db.prepare("UPDATE production_runs SET state='failed',issue_json=? WHERE id=?").run(canonicalJson({ code, message }), runId);
     this.refresh(runId, previous);
   }
-  private refresh(runId: string, prior?: Run, submittedConsumed = false, submittingAttemptId?: string): void {
+  private refresh(runId: string, prior?: Run, submittedConsumed = false, submittingAttemptId?: string, unknownMessageOverride?: string): void {
     let run = runRow(this.db, runId);
     const before = prior ?? toRun(this.db, run);
     if (run.state === "cancel_requested" || terminal(run.state)) {
@@ -623,7 +653,7 @@ export class ProductionWorker {
         }
       } else if (unknown) {
         state = "unknown";
-        issue = canonicalJson({ code: "PROVIDER_UNKNOWN", message: this.unknownIssueMessage(runId, ops, attempts) });
+        issue = canonicalJson({ code: "PROVIDER_UNKNOWN", message: unknownMessageOverride ?? this.unknownIssueMessage(runId, ops, attempts) });
       } else if (ops.some(o => o.state === "failed" || o.state === "cancelled")) {
         state = "failed";
         issue = canonicalJson({ code: "PROVIDER_FAILED", message: this.failureIssueMessage(ops, attempts) });

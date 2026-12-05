@@ -145,8 +145,8 @@ export function mergeBilling(db: AgentDatabase, attempt: AttemptRow, billing: Bi
     .run(canonicalJson(billing), billing.final ? billing.netAmount.amountMinor : attempt.billed_minor, Number(billing.final), Number(!!identityConflict), attempt.id);
 }
 
-export function finances(db: AgentDatabase, run: RunRow): Finance {
-  const spec = specFor(db, run), attempts = attemptsFor(db, run.id);
+export function finances(db: AgentDatabase, run: RunRow, preloadedSpec?: ProductionSpec): Finance {
+  const spec = preloadedSpec ?? specFor(db, run), attempts = attemptsFor(db, run.id);
   const settled = attempts.reduce((sum, a) => sum + a.billed_minor, 0);
   let reserved = 0, unknown = 0, needsReconciliation = false;
   for (const a of attempts) {
@@ -169,8 +169,8 @@ export function finances(db: AgentDatabase, run: RunRow): Finance {
 // 操作步骤的只读投影：顺序即冻结规格顺序（production_operations 按插入序），
 // media 只在输出落盘（output_blob_id）后给出真实媒体事实，不猜 RevisionRef。
 // mime_type 在写入 production_blobs 时已按合同校验，这里只做类型还原。
-function runOperations(db: AgentDatabase, run: RunRow, finalOperationId: string): Pick<Run, "operations" | "colabTiming"> {
-  const operations = operationsFor(db, run.id);
+function runOperations(db: AgentDatabase, run: RunRow, finalOperationId: string, preloadedOperations?: OperationRow[]): Pick<Run, "operations" | "colabTiming"> {
+  const operations = preloadedOperations ?? operationsFor(db, run.id);
   const blobs = new Map((stmt(db, "SELECT id, mime_type, duration_ms FROM production_blobs WHERE id IN (SELECT output_blob_id FROM production_operations WHERE run_id=? AND output_blob_id IS NOT NULL)").all(run.id) as { id: string; mime_type: string; duration_ms: number | null }[]).map(row => [row.id, row]));
   const colabIds: string[] = [];
   const projection = operations.map(operation => {
@@ -222,8 +222,10 @@ export function runOrigin(row: RunRow): RunOrigin {
 }
 
 // 快照里的实际输入修订：新付费 spec 取 inputSources 的 artifact_revision，旧快照读 inputRevisions。
-export function runInputRevisions(db: AgentDatabase, run: RunRow): Run["inputRevisions"] {
-  const raw = JSON.parse((stmt(db, "SELECT spec_json FROM production_snapshots WHERE id=?").get(run.snapshot_id) as { spec_json: string }).spec_json) as ProductionSpec | { inputRevisions: Run["inputRevisions"] };
+export function runInputRevisions(db: AgentDatabase, run: RunRow, preloadedSnapshot?: RunSnapshot): Run["inputRevisions"] {
+  const raw = preloadedSnapshot
+    ? preloadedSnapshot.spec as ProductionSpec | { inputRevisions: Run["inputRevisions"] }
+    : JSON.parse((stmt(db, "SELECT spec_json FROM production_snapshots WHERE id=?").get(run.snapshot_id) as { spec_json: string }).spec_json) as ProductionSpec | { inputRevisions: Run["inputRevisions"] };
   if ("type" in raw) {
     return raw.inputSources.flatMap(source => source.kind === "artifact_revision" ? [{ artifactId: source.artifactId, revisionId: source.revisionId }] : []);
   }
@@ -233,16 +235,17 @@ export function runInputRevisions(db: AgentDatabase, run: RunRow): Run["inputRev
 export function toRun(db: AgentDatabase, row: RunRow): Run {
   const runOrder = (stmt(db, "SELECT rowid AS ordinal FROM production_runs WHERE id=?").get(row.id) as { ordinal: number }).ordinal;
   const snapshot = snapshotFor(db, row);
+  const operations = operationsFor(db, row.id);
   const origin = runOrigin(row);
   const audioSummary = productionAudioFacts(db, snapshot.spec, runOrder).audioSummary;
   return {
     id: row.id, conversationId: row.conversation_id, workId: row.work_id, snapshotId: row.snapshot_id,
     title: row.title, revision: row.revision, state: row.state,
-    finance: origin.kind === "local_request" ? null : finances(db, row),
-    inputRevisions: runInputRevisions(db, row),
+    finance: origin.kind === "local_request" ? null : finances(db, row, snapshot.kind === "paid" ? snapshot.spec : undefined),
+    inputRevisions: runInputRevisions(db, row, snapshot),
     outputRevisions: (stmt(db, "SELECT artifact_id AS artifactId, id AS revisionId FROM artifact_revisions WHERE run_id=? ORDER BY rowid").all(row.id)) as Run["outputRevisions"],
-    ...runOperations(db, row, snapshot.spec.finalOutput.operationId),
-    segments: runSegments(db, row), ...(audioSummary ? { audioSummary } : {}),
+    ...runOperations(db, row, snapshot.spec.finalOutput.operationId, operations),
+    segments: runSegments(db, row, snapshot, operations), ...(audioSummary ? { audioSummary } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at, issue: row.issue_json ? JSON.parse(row.issue_json) as Run["issue"] : null,
     origin, ...(row.remix_of_run_id ? {remixOf:row.remix_of_run_id} : {}),
   };
@@ -252,8 +255,8 @@ export function toRun(db: AgentDatabase, row: RunRow): Run {
 // 准确 plan section→内容 section。范围以 finalOutput render 的视觉输入为准；render 未带
 // segmentIds 或提案无方案来源时为空数组，不虚构联动。输入是另一项 render 结果时作为一个整体
 // 片段（operation_output 解析到那项 render 的输出 blob），不递归展开。
-export function runSegments(db: AgentDatabase, row: RunRow): RunSegment[] {
-  const snapshot = snapshotFor(db, row);
+export function runSegments(db: AgentDatabase, row: RunRow, preloadedSnapshot?: RunSnapshot, preloadedOperations?: OperationRow[]): RunSegment[] {
+  const snapshot = preloadedSnapshot ?? snapshotFor(db, row);
   const spec = snapshot.spec;
   const finalOperation = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
   if (!finalOperation || finalOperation.kind !== "render") return [];
@@ -295,7 +298,7 @@ export function runSegments(db: AgentDatabase, row: RunRow): RunSegment[] {
       }
     : null;
   const sectionsById = new Map(planContent.sections.map(section => [section.id, section]));
-  const operationsById = new Map(operationsFor(db, row.id).map(operation => [operation.id, operation]));
+  const operationsById = new Map((preloadedOperations ?? operationsFor(db, row.id)).map(operation => [operation.id, operation]));
   const blobFacts = (blobId: string): { mime_type: string; duration_ms: number | null } | undefined =>
     stmt(db, "SELECT mime_type, duration_ms FROM production_blobs WHERE id = ?").get(blobId) as { mime_type: string; duration_ms: number | null } | undefined;
 

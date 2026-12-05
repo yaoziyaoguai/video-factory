@@ -243,7 +243,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       throw new Error("Flow 侧车 socketPath 必须是合法的绝对路径。");
     }
     this.socketPath = options.socketPath;
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 95_000;
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
     this.maxDownloadBytes = options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
   }
@@ -339,6 +339,18 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
             `Flow 官方页面当前缺少可核实的整次操作总价（${error.message}）；不以套餐约数折算，未创建提案。`,
           );
         }
+        if (error.code === "INVALID_INPUT") {
+          throw new AgentError(
+            "INVALID_INPUT",
+            `Flow 核价拒绝了本次输入参数（${error.message}）；未创建提案。`,
+          );
+        }
+        if (error.code === "RATE_LIMITED" || error.code === "BROWSER_UNAVAILABLE") {
+          throw new AgentError(
+            "TEMPORARILY_UNAVAILABLE",
+            `Flow 云端浏览器暂时不可用（${error.message}）；未创建提案，请稍后重试。`,
+          );
+        }
         throw new AgentError(
           "CAPABILITY_UNAVAILABLE",
           `Flow 网页未给出有效实时报价（${error.message}）；按规则无明确网页报价时不能生成，未创建提案。`,
@@ -362,6 +374,18 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       throw new AgentError(
         "CAPABILITY_UNAVAILABLE",
         `${FLOW_CODE_MESSAGES.QUOTE_UNAVAILABLE}（${bodyCode ?? "QUOTE_UNAVAILABLE"}）；未创建提案，也未回退公开计费 API。`,
+      );
+    }
+    if (bodyCode === "INVALID_INPUT") {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `${FLOW_CODE_MESSAGES.INVALID_INPUT}（INVALID_INPUT）；未创建提案。`,
+      );
+    }
+    if (bodyCode === "RATE_LIMITED" || bodyCode === "BROWSER_UNAVAILABLE") {
+      throw new AgentError(
+        "TEMPORARILY_UNAVAILABLE",
+        `${FLOW_CODE_MESSAGES[bodyCode]}（${bodyCode}）；未创建提案，请稍后重试。`,
       );
     }
     const expectedUnit = expectedUnitForChannel(req.channel);
@@ -477,8 +501,38 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
           res => {
             const status = res.statusCode ?? 0;
             if (status !== 200) {
-              res.resume();
-              reject(new FlowSidecarHttpError("media", status, status === 404 ? "MEDIA_UNAVAILABLE" : null, null, undefined));
+              // 非 200 响应解析受控 JSON 错码（如 500 MEDIA_UNAVAILABLE），保留阶段与固定错码，绝不透传原文。
+              const errChunks: Buffer[] = [];
+              let errBytes = 0;
+              const MAX_ERR_BYTES = 64 * 1024;
+              res.on("data", (chunk: Buffer) => {
+                if (errBytes < MAX_ERR_BYTES) {
+                  errChunks.push(chunk.subarray(0, MAX_ERR_BYTES - errBytes));
+                  errBytes += chunk.byteLength;
+                }
+              });
+              res.on("error", () => {
+                reject(new FlowSidecarHttpError("media", status, status === 404 ? "MEDIA_UNAVAILABLE" : null, null, undefined));
+              });
+              res.on("end", () => {
+                let code: FlowSidecarCode | null = null;
+                let state: string | null = null;
+                let notSubmitted: boolean | undefined;
+                const text = Buffer.concat(errChunks).toString("utf8").trim();
+                if (text) {
+                  try {
+                    const parsed = JSON.parse(text) as unknown;
+                    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+                      const record = parsed as Record<string, unknown>;
+                      code = parseSidecarCode(record.code);
+                      const rawState = typeof record.state === "string" ? record.state.trim() : "";
+                      if (ALLOWED_STATES.has(rawState) || ALLOWED_QUOTE_STATES.has(rawState)) state = rawState;
+                      if (typeof record.notSubmitted === "boolean") notSubmitted = record.notSubmitted;
+                    }
+                  } catch { /* 非 JSON 错误体按 HTTP 状态处理 */ }
+                }
+                reject(new FlowSidecarHttpError("media", status, code ?? (status === 404 ? "MEDIA_UNAVAILABLE" : null), state, notSubmitted));
+              });
               return;
             }
             const rawContentType = (res.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase();
@@ -857,7 +911,7 @@ export class FlowMediaPort implements MediaExecutionPort {
         operationId: op.operationId,
         attemptId: input.attemptId,
         requestIdentity: input.requestIdentity,
-        providerTaskId: reply.taskId ?? input.attemptId,
+        providerTaskId: reply.taskId ?? null,
         accountBinding: op.model,
       },
       op,
@@ -871,10 +925,10 @@ export class FlowMediaPort implements MediaExecutionPort {
     const receipt = attemptOutput(this.db, query.attemptId);
     const effectiveTaskId = query.providerTaskId ?? receipt?.provider_task_id ?? null;
     if (receipt?.blob_id && receipt.digest) {
-      const run = runRow(this.db, query.runId);
-      const blob = this.blobs.get(run.owner_id, receipt.blob_id);
-      if (blob.digest === receipt.digest) {
-        try {
+      try {
+        const run = runRow(this.db, query.runId);
+        const blob = this.blobs.get(run.owner_id, receipt.blob_id);
+        if (blob.digest === receipt.digest) {
           this.blobs.verify(blob);
           return {
             ...this.observations.deterministicSucceeded(
@@ -886,11 +940,17 @@ export class FlowMediaPort implements MediaExecutionPort {
             ),
             ...completedUsage(this.db, query.attemptId),
           };
-        } catch { /* 成品文件缺失时回退到只读查询下载 */ }
+        }
+      } catch (error) {
+        // 成品已归档或物理文件缺失时回退到只读查询下载
+        if (!(error instanceof AgentError)) throw error;
       }
     }
     if (receipt?.exit_kind === "failed") {
-      return this.observations.deterministic(query.attemptId, "failed", effectiveTaskId, receipt.detail ?? "已取得的输出不满足冻结参数。");
+      return {
+        ...this.observations.deterministic(query.attemptId, "failed", effectiveTaskId, receipt.detail ?? "已取得的输出不满足冻结参数。"),
+        ...completedUsage(this.db, query.attemptId),
+      };
     }
 
     const resolved = this.resolveBinding(query.accountBinding);
@@ -930,7 +990,7 @@ export class FlowMediaPort implements MediaExecutionPort {
       );
     }
 
-    return this.handleTaskReply({ ...query, providerTaskId: reply.taskId ?? effectiveTaskId ?? query.attemptId }, op, quote, reply);
+    return this.handleTaskReply({ ...query, providerTaskId: reply.taskId ?? effectiveTaskId }, op, quote, reply);
   }
 
   async cancel(query: RecoveryQuery): Promise<ExecutionObservation> {
@@ -967,7 +1027,7 @@ export class FlowMediaPort implements MediaExecutionPort {
       );
     }
 
-    return this.handleTaskReply({ ...query, providerTaskId: reply.taskId ?? effectiveTaskId ?? query.attemptId }, op, quote, reply);
+    return this.handleTaskReply({ ...query, providerTaskId: reply.taskId ?? effectiveTaskId }, op, quote, reply);
   }
 
   private async handleTaskReply(
@@ -985,13 +1045,15 @@ export class FlowMediaPort implements MediaExecutionPort {
         query.providerTaskId,
       );
     }
-    const taskId = reply.taskId ?? query.providerTaskId ?? query.attemptId;
+    const taskId = reply.taskId ?? query.providerTaskId ?? null;
     const partialUsage = flowUsageFrom(expectedChannel, quote, reply);
 
     if (reply.state === "queued" || reply.state === "submitted") {
-      this.db.transaction(() =>
-        recordAttemptOutput(this.db, this.clock(), query.attemptId, { providerTaskId: taskId }),
-      )();
+      if (taskId) {
+        this.db.transaction(() =>
+          recordAttemptOutput(this.db, this.clock(), query.attemptId, { providerTaskId: taskId }),
+        )();
+      }
       return {
         observationId: `obs-${digestOf({ attemptId: query.attemptId, scope: `flow-${reply.state}`, taskId, at: this.clock() }).slice(0, 24)}`,
         attemptId: query.attemptId,
@@ -1022,7 +1084,10 @@ export class FlowMediaPort implements MediaExecutionPort {
 
     if (reply.state === "cancelled") {
       this.db.transaction(() =>
-        recordAttemptOutput(this.db, this.clock(), query.attemptId, { providerTaskId: taskId, usage: partialUsage }),
+        recordAttemptOutput(this.db, this.clock(), query.attemptId, {
+          ...(taskId ? { providerTaskId: taskId } : {}),
+          usage: partialUsage,
+        }),
       )();
       const obs = {
         ...this.observations.deterministic(query.attemptId, "cancelled", taskId, codeDetail ? `Flow 任务已停止（${codeDetail}）。` : "Flow 任务已安全取消。"),
@@ -1037,7 +1102,10 @@ export class FlowMediaPort implements MediaExecutionPort {
         return this.preRefusal(query.attemptId, detail);
       }
       this.db.transaction(() =>
-        recordAttemptOutput(this.db, this.clock(), query.attemptId, { providerTaskId: taskId, usage: partialUsage }),
+        recordAttemptOutput(this.db, this.clock(), query.attemptId, {
+          ...(taskId ? { providerTaskId: taskId } : {}),
+          usage: partialUsage,
+        }),
       )();
       return {
         ...this.observations.deterministic(query.attemptId, "failed", taskId, detail),
@@ -1056,19 +1124,60 @@ export class FlowMediaPort implements MediaExecutionPort {
     reply: FlowTaskReply,
   ): Promise<ExecutionObservation> {
     const attemptDir = path.join(this.options.workRoot, query.attemptId);
+    const expectedChannel: FlowChannel = op.kind === "video" ? "flow_video" : "flow_music";
+    const partialUsage = flowUsageFrom(expectedChannel, quote, reply);
+    const failNonCompliant = (reason: string): ExecutionObservation =>
+      this.db.transaction(() => {
+        const obs = this.observations.nonCompliant(query.attemptId, query.providerTaskId, reason);
+        recordAttemptOutput(this.db, this.clock(), query.attemptId, {
+          ...(query.providerTaskId ? { providerTaskId: query.providerTaskId } : {}),
+          usage: partialUsage,
+        });
+        return { ...obs, usage: partialUsage };
+      }).immediate();
     return withAttemptFiles(this.db, this.options.workRoot, query.attemptId, async () => {
-      let downloaded: FlowDownloadedMedia;
-      try {
-        downloaded = await this.options.client.downloadMedia(query.attemptId, attemptDir, reply.mediaSha256 ?? null);
-      } catch (error) {
-        if (error instanceof NonCompliantOutput) {
-          return this.observations.nonCompliant(query.attemptId, query.providerTaskId, error.message);
+      // 崩溃恢复或探测重试时优先复用 attemptDir 下 SHA-256 与回执一致的完整下载文件，避免重复拉流。
+      let downloaded: FlowDownloadedMedia | null = null;
+      if (reply.mediaSha256) {
+        const expectedSha = reply.mediaSha256.toLowerCase();
+        const candidates: readonly { ext: string; contentType: string }[] = op.kind === "video"
+          ? [{ ext: ".mp4", contentType: "video/mp4" }, { ext: ".webm", contentType: "video/webm" }]
+          : [{ ext: ".wav", contentType: "audio/wav" }, { ext: ".mp3", contentType: "audio/mpeg" }];
+        for (const candidate of candidates) {
+          const filePath = path.join(attemptDir, `download${candidate.ext}`);
+          if (!existsSync(filePath)) continue;
+          const prepared = await this.blobs.prepareFile(filePath);
+          if (prepared.sizeBytes > 0 && prepared.digest === expectedSha) {
+            downloaded = {
+              finalFile: filePath,
+              sha256: prepared.digest,
+              contentType: reply.contentType ?? candidate.contentType,
+              sizeBytes: prepared.sizeBytes,
+            };
+            break;
+          }
         }
-        return this.observations.unstableUnknown(
-          query.attemptId,
-          query.providerTaskId,
-          `Flow 任务已完成，但媒体流取回暂时失败（${error instanceof FlowSidecarHttpError ? error.message : "UDS 传输中断"}）；保留原任务身份继续核对，不重新生成。`,
-        );
+      }
+      if (!downloaded) {
+        try {
+          downloaded = await this.options.client.downloadMedia(query.attemptId, attemptDir, reply.mediaSha256 ?? null);
+        } catch (error) {
+          if (error instanceof NonCompliantOutput) {
+            return failNonCompliant(error.message);
+          }
+          if (error instanceof FlowSidecarHttpError && error.status === 500 && error.code === "MEDIA_UNAVAILABLE") {
+            return this.observations.stableUnknown(
+              query.attemptId,
+              `Flow 任务已完成，但侧车成品媒体不可取回（${error.message}）；已停止高频重试并保留原任务身份待核查，绝不重新生成。`,
+              query.providerTaskId,
+            );
+          }
+          return this.observations.unstableUnknown(
+            query.attemptId,
+            query.providerTaskId,
+            `Flow 任务已完成，但媒体流取回暂时失败（${error instanceof FlowSidecarHttpError ? error.message : "UDS 传输中断"}）；保留原任务身份继续核对，不重新生成。`,
+          );
+        }
       }
 
       if (!existsSync(downloaded.finalFile)) {
@@ -1087,19 +1196,19 @@ export class FlowMediaPort implements MediaExecutionPort {
           if (resolution.toLowerCase() !== "720p" || (aspectRatio !== "16:9" && aspectRatio !== "9:16")
             || facts.width !== width || facts.height !== height
             || (facts.displayWidth ?? facts.width) !== width || (facts.displayHeight ?? facts.height) !== height) {
-            return this.observations.nonCompliant(query.attemptId, query.providerTaskId,
+            return failNonCompliant(
               `输出尺寸或显示方向与冻结规格 ${resolution} ${aspectRatio} 不符（编码尺寸 ${facts.width}×${facts.height}）。`);
           }
           const durationIssue = durationMismatch(facts, durationSeconds);
-          if (durationIssue) return this.observations.nonCompliant(query.attemptId, query.providerTaskId, durationIssue);
-          // AAC 封装可比画面略长（真实 8 秒原片为 8.043 秒）。
-          if (Math.abs(facts.durationMs - durationSeconds * 1000) > 50) {
-            return this.observations.nonCompliant(query.attemptId, query.providerTaskId,
+          if (durationIssue) return failNonCompliant(durationIssue);
+          // AAC 封装可比画面略长（真实 8 秒原片常见 8.043–8.2 秒），视频轨已由 durationMismatch 严格核对。
+          if (Math.abs(facts.durationMs - durationSeconds * 1000) > 250) {
+            return failNonCompliant(
               `容器时长 ${facts.durationMs} ms 与冻结时长 ${durationSeconds} 秒不符。`);
           }
           if (op.parameters.audioMode === "native") {
             const audioIssue = audioModeMismatch(facts, "native");
-            if (audioIssue) return this.observations.nonCompliant(query.attemptId, query.providerTaskId, audioIssue);
+            if (audioIssue) return failNonCompliant(audioIssue);
           }
           mimeType = facts.mimeType;
           durationMs = facts.durationMs;
@@ -1113,9 +1222,7 @@ export class FlowMediaPort implements MediaExecutionPort {
           const facts = await probeAudioOutputFile(downloaded.finalFile);
           const expectedMime = op.parameters.format === "wav" ? "audio/wav" : "audio/mpeg";
           if (facts.mimeType !== expectedMime) {
-            return this.observations.nonCompliant(
-              query.attemptId,
-              query.providerTaskId,
+            return failNonCompliant(
               `冻结音乐格式为 ${op.parameters.format.toUpperCase()}，但实际音频为 ${facts.mimeType}。`,
             );
           }
@@ -1125,17 +1232,16 @@ export class FlowMediaPort implements MediaExecutionPort {
         }
       } catch (error) {
         if (error instanceof InvalidVideoFile || error instanceof InvalidAudioOutput) {
-          return this.observations.nonCompliant(query.attemptId, query.providerTaskId, error.message);
+          return failNonCompliant(error.message);
         }
         return this.observations.unstableUnknown(query.attemptId, query.providerTaskId, "本地媒体探测暂时失败，保留已取回文件继续核对。");
       }
 
       const prepared = await this.blobs.prepareFile(downloaded.finalFile);
       if (prepared.digest !== downloaded.sha256) {
-        return this.observations.nonCompliant(query.attemptId, query.providerTaskId, "落盘文件全量 SHA-256 复验不一致。");
+        return failNonCompliant("落盘文件全量 SHA-256 复验不一致。");
       }
 
-      const expectedChannel: FlowChannel = op.kind === "video" ? "flow_video" : "flow_music";
       const usage = flowUsageFrom(expectedChannel, quote, reply, usageMediaFacts);
       const run = runRow(this.db, query.runId);
       const blob = this.blobs.withRegistration(run.owner_id, run.conversation_id, register => {

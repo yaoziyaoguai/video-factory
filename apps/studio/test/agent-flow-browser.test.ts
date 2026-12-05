@@ -1719,4 +1719,339 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
       assert.equal(createHash("sha256").update(fullRes.rawPayload).digest("hex"), check.sha256);
     }
   });
+
+  it("Flow 延迟绑卡不冲突、nonCompliant 保留积分用量、500 MEDIA_UNAVAILABLE 稳定 unknown、下载复用、quote 错码映射与换绑剥离 outputCount", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-hardening-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    let currentTime = "2026-12-03T15:00:00.000Z";
+    const sidecar = await startFakeFlowSidecar(dir, sharedFixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const { runtime, flowVideoBinding, flowMusicBinding, arkVideoBinding, workRoot } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => currentTime,
+      includeArk: true,
+    });
+    t.after(() => runtime.close());
+    assert.ok(arkVideoBinding);
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-h", title: "Flow 加固回归" });
+    const work = seedConfirmedWork(runtime.database, currentTime, { ownerId: "owner-1", conversationId: conv.id }, "Flow 加固作品");
+
+    // 1. quote() 精确错码映射：INVALID_INPUT -> INVALID_INPUT，RATE_LIMITED / BROWSER_UNAVAILABLE -> TEMPORARILY_UNAVAILABLE
+    const makeVideoIntent = (opId = "op-v"): ProductionIntent => ({
+      workId: work.workId,
+      title: "Flow 核价错码测试",
+      purpose: "production",
+      scope: "1 条视频",
+      reviewInputs: [work.reviewInput],
+      inputSources: [],
+      outputTarget: finalVideoTarget("加固成片"),
+      maxSpend: { currency: "CNY", amountMinor: 0 },
+      operations: [{
+        operationId: opId,
+        kind: "video",
+        outputSlot: "video",
+        inputs: [{ kind: "text", text: "海浪慢推镜头" }],
+        maxCreateAttempts: 1,
+        model: flowVideoBinding,
+        modelSource: "user_named",
+        parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+      }],
+      finalOutput: { operationId: opId, outputSlot: "video" },
+    });
+
+    sidecar.onQuote = () => ({ status: 400, body: { code: "INVALID_INPUT" } });
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, { commandId: "cmd-q-invalid", spec: makeVideoIntent() }),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT",
+    );
+    for (const code of ["RATE_LIMITED", "BROWSER_UNAVAILABLE"] as const) {
+      sidecar.onQuote = () => ({ status: 503, body: { code } });
+      await assert.rejects(
+        () => runtime.service.prepareProposal("owner-1", conv.id, { commandId: `cmd-q-${code}`, spec: makeVideoIntent() }),
+        (err: unknown) => err instanceof AgentError && err.code === "TEMPORARILY_UNAVAILABLE",
+      );
+    }
+
+    // 2. 建卡 TTL 夹取为 min(now + 30m, quote.expiresAt) + 换绑前置校验 + 换绑到 Ark 剥离 Flow 专用 outputCount
+    sidecar.onQuote = body => ({
+      status: 200,
+      body: {
+        channel: body.channel,
+        quoteId: "qt-ttl-clamp-1",
+        credits: 30,
+        unit: "flow_video_credits",
+        outputCount: 2,
+        parameters: { ...(body.parameters as Record<string, unknown>), outputCount: 2 },
+        expiresAt: "2026-12-03T15:05:00.000Z", // 早于 now + 30m (15:30)
+      },
+    });
+    const { proposal: clampedProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-clamp",
+      spec: makeVideoIntent("op-clamp"),
+    });
+    assert.equal(clampedProposal.expiresAt, "2026-12-03T15:05:00.000Z", "proposals.expires_at 应夹取为 Flow 报价过期时间");
+    assert.equal(clampedProposal.spec.operations[0]!.kind, "video");
+    assert.equal(clampedProposal.spec.operations[0]!.parameters.outputCount, 2);
+
+    // 重复 operationId 必须在调 Flow UDS 前被拒绝
+    const quotesBeforeDup = sidecar.quoteCalls.length;
+    await assert.rejects(
+      () => runtime.service.rebindProposal("owner-1", clampedProposal.id, {
+        commandId: "cmd-rebind-dup",
+        expectedDigest: clampedProposal.digest,
+        changes: [
+          { operationId: "op-clamp", model: flowVideoBinding },
+          { operationId: "op-clamp", model: flowVideoBinding },
+        ],
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT",
+    );
+    assert.equal(sidecar.quoteCalls.length, quotesBeforeDup, "重复 operationId 不应触发 UDS 核价");
+
+    // 换绑到非 flow-browser 模型（Ark）必须剥离 Flow 专用 parameters.outputCount
+    const { proposal: reboundArk } = await runtime.service.rebindProposal("owner-1", clampedProposal.id, {
+      commandId: "cmd-rebind-to-ark",
+      expectedDigest: clampedProposal.digest,
+      changes: [{ operationId: "op-clamp", model: arkVideoBinding }],
+    });
+    const arkOp = reboundArk.spec.operations[0]!;
+    assert.equal(arkOp.kind, "video");
+    assert.equal(arkOp.model.providerId, "ark");
+    assert.equal("outputCount" in arkOp.parameters, false, "换绑到非 flow-browser 模型时应剥离 parameters.outputCount");
+
+    // 3. 换绑保留未改的 Flow 操作且其旧报价已过期 -> 自动一并重报价，更新 expiresAt
+    let multiQuoteSeq = 0;
+    sidecar.onQuote = body => {
+      multiQuoteSeq += 1;
+      const isVideo = body.channel === "flow_video";
+      return {
+        status: 200,
+        body: {
+          channel: body.channel,
+          quoteId: `qt-multi-${multiQuoteSeq}`,
+          credits: isVideo ? 20 : 10,
+          unit: isVideo ? "flow_video_credits" : "flow_music_credits",
+          outputCount: 1,
+          parameters: { ...(body.parameters as Record<string, unknown>), outputCount: 1 },
+          expiresAt: multiQuoteSeq <= 1 ? "2026-12-03T15:02:00.000Z" : "2026-12-03T15:25:00.000Z",
+        },
+      };
+    };
+    const { proposal: dualProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-dual",
+      spec: {
+        workId: null,
+        title: "双操作换绑重报价",
+        purpose: "preview",
+        scope: "Ark 视频 + Flow 音乐",
+        reviewInputs: [],
+        inputSources: [],
+        maxSpend: { currency: "CNY", amountMinor: 1000 },
+        operations: [
+          {
+            operationId: "op-music-kept",
+            kind: "music",
+            outputSlot: "music",
+            inputs: [{ kind: "text", text: "柔和钢琴曲" }],
+            maxCreateAttempts: 1,
+            model: flowMusicBinding,
+            modelSource: "user_named",
+            parameters: { format: "wav", instrumental: true, durationSeconds: 10 },
+          },
+          {
+            operationId: "op-video-swap",
+            kind: "video",
+            outputSlot: "video",
+            inputs: [{ kind: "text", text: "山谷微风" }],
+            maxCreateAttempts: 1,
+            model: arkVideoBinding,
+            parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          },
+        ],
+        finalOutput: { operationId: "op-music-kept", outputSlot: "music" },
+      },
+    });
+    // 故意拉长提案自身 expires_at（模拟提案未过期但其中保留的 Flow 报价已过期）
+    runtime.database.prepare("UPDATE proposals SET expires_at = '2026-12-03T15:30:00.000Z' WHERE id = ?").run(dualProposal.id);
+    currentTime = "2026-12-03T15:03:00.000Z";
+    const quotesBeforeRebindDual = sidecar.quoteCalls.length;
+    const { proposal: reboundDual } = await runtime.service.rebindProposal("owner-1", dualProposal.id, {
+      commandId: "cmd-rebind-dual",
+      expectedDigest: dualProposal.digest,
+      changes: [{ operationId: "op-video-swap", model: arkVideoBinding }],
+    });
+    assert.equal(sidecar.quoteCalls.length, quotesBeforeRebindDual + 1, "保留但旧报价已过期的 Flow 操作应在换绑时一并重报价");
+    assert.equal(reboundDual.expiresAt, "2026-12-03T15:25:00.000Z");
+    const keptOp = reboundDual.spec.operations[0]!;
+    assert.equal(keptOp.kind, "music");
+    assert.equal(keptOp.externalQuote?.quoteId, "qt-multi-2");
+
+    // 4. 延迟绑卡：POST /tasks 返回 submitted 且不带 taskId -> provider_task_id 保持 null；
+    //    随后 GET /tasks/{attemptId} 带真实 taskId + succeeded -> 顺利入库，不发生身份冲突死锁！
+    currentTime = "2026-12-03T15:10:00.000Z";
+    sidecar.onQuote = body => ({
+      status: 200,
+      body: {
+        channel: body.channel,
+        quoteId: "qt-delayed-bind",
+        credits: 20,
+        unit: "flow_video_credits",
+        outputCount: 1,
+        parameters: { ...(body.parameters as Record<string, unknown>), outputCount: 1 },
+        expiresAt: "2026-12-03T16:00:00.000Z",
+      },
+    });
+    let delayedAttemptId = "";
+    sidecar.onCreate = (body, _req, res) => {
+      delayedAttemptId = String(body.attemptId);
+      sidecar.tasks.set(delayedAttemptId, {
+        attemptId: delayedAttemptId,
+        taskId: "", // 首轮尚未绑卡，不含 taskId
+        channel: "flow_video",
+        unit: "flow_video_credits",
+        state: "submitted",
+        creditsQuoted: 20,
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        attemptId: delayedAttemptId,
+        channel: "flow_video",
+        state: "submitted",
+        unit: "flow_video_credits",
+        creditsQuoted: 20,
+      }));
+    };
+    const { proposal: pDelayed } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-delayed",
+      spec: makeVideoIntent("op-delayed"),
+    });
+    const admitDelayed = runtime.service.acceptProposal("owner-1", pDelayed.id, {
+      commandId: "cmd-admit-delayed",
+      proposalDigest: pDelayed.digest,
+    });
+    await runtime.worker!.pollOnce();
+    const midAttempt = runtime.database.prepare("SELECT state, provider_task_id FROM production_attempts WHERE id = ?")
+      .get(delayedAttemptId) as { state: string; provider_task_id: string | null };
+    assert.equal(midAttempt.state, "running");
+    assert.equal(midAttempt.provider_task_id, null, "延迟绑卡前绝不用 attemptId 伪造 provider_task_id");
+
+    // 侧车补齐真实 taskId 与成品；同时提前在 attemptDir 放入匹配的 download.mp4 验证复用不重下载
+    const attemptDir = path.join(workRoot, delayedAttemptId);
+    mkdirSync(attemptDir, { recursive: true });
+    const { copyFileSync } = await import("node:fs");
+    copyFileSync(sharedFixtures.videoFile, path.join(attemptDir, "download.mp4"));
+    const mediaCallsBeforeReuse = sidecar.mediaCalls.length;
+    sidecar.tasks.set(delayedAttemptId, {
+      attemptId: delayedAttemptId,
+      taskId: "flow-real-card-7788",
+      channel: "flow_video",
+      unit: "flow_video_credits",
+      state: "succeeded",
+      creditsQuoted: 20,
+      observedBalanceDelta: -20,
+      mediaFile: sharedFixtures.videoFile,
+      mediaSha256: sharedFixtures.videoSha256,
+      headerSha256: sharedFixtures.videoSha256,
+      contentType: "video/mp4",
+    });
+    currentTime = "2026-12-03T15:11:00.000Z";
+    const settledDelayed = await runUntilTerminal(runtime, admitDelayed.run.id);
+    assert.equal(settledDelayed.state, "succeeded", settledDelayed.issue?.message);
+    assert.equal(sidecar.mediaCalls.length, mediaCallsBeforeReuse, "attemptDir 已有 SHA-256 匹配的下载文件应直接复用，不重复拉流");
+    const finalAttempt = runtime.database.prepare("SELECT provider_task_id FROM production_attempts WHERE id = ?")
+      .get(delayedAttemptId) as { provider_task_id: string | null };
+    assert.equal(finalAttempt.provider_task_id, "flow-real-card-7788");
+
+    // 5. nonCompliant 成品落盘并保留 creditsQuoted 与 observedBalanceDelta，绝不丢弃积分扣费证据
+    const badClip = path.join(dir, "bad-640x360.mp4");
+    const badSha = await makeVideoFixture(badClip, "640x360", 8, 8.043);
+    sidecar.onCreate = (body, _req, res) => {
+      const attId = String(body.attemptId);
+      const task: StoredTask = {
+        attemptId: attId,
+        taskId: "flow-noncompliant-1",
+        channel: "flow_video",
+        unit: "flow_video_credits",
+        state: "succeeded",
+        creditsQuoted: 20,
+        observedBalanceDelta: -20,
+        mediaFile: badClip,
+        mediaSha256: badSha,
+        headerSha256: badSha,
+        contentType: "video/mp4",
+      };
+      sidecar.tasks.set(attId, task);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        attemptId: attId, taskId: task.taskId, channel: task.channel, state: task.state,
+        unit: task.unit, creditsQuoted: 20, observedBalanceDelta: -20, mediaSha256: badSha, contentType: "video/mp4",
+      }));
+    };
+    const { proposal: pNc } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-nc",
+      spec: makeVideoIntent("op-nc"),
+    });
+    const admitNc = runtime.service.acceptProposal("owner-1", pNc.id, {
+      commandId: "cmd-admit-nc",
+      proposalDigest: pNc.digest,
+    });
+    const ncRun = await runUntilTerminal(runtime, admitNc.run.id);
+    assert.equal(ncRun.state, "failed");
+    assert.equal(ncRun.operations[0]!.usage?.estimatedExternalAmount, 20);
+    assert.equal(ncRun.operations[0]!.usage?.observedBalanceDelta, -20);
+    assert.equal(ncRun.operations[0]!.usage?.flow?.creditsQuoted, 20);
+
+    // 6. downloadMedia 收到 500 MEDIA_UNAVAILABLE -> 转为 stableUnknown，重复轮询不再刷爆 ledger_observations
+    const { FlowBrowserUdsClient: UdsClient } = await import("../src/server/agent/flow-browser-media.js");
+    const errSock = path.join(dir, "media-500.sock");
+    const errServer = http.createServer((req, res) => {
+      if (req.url?.endsWith("/media")) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "MEDIA_UNAVAILABLE" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        attemptId: "att-500",
+        taskId: "flow-500",
+        channel: "flow_video",
+        state: "succeeded",
+        unit: "flow_video_credits",
+        creditsQuoted: 20,
+      }));
+    });
+    await new Promise<void>(resolve => errServer.listen(errSock, resolve));
+    t.after(() => new Promise<void>(resolve => errServer.close(() => resolve())));
+    const errClient = new UdsClient({ socketPath: errSock, requestTimeoutMs: 5_000 });
+    const errPort = new FlowMediaPort(runtime.database, runtime.production!.blobs, () => currentTime, {
+      client: errClient,
+      resolveVideo: binding => resolveFlowVideoBinding(runtime.database, binding),
+      resolveMusic: binding => resolveFlowMusicBinding(runtime.database, binding),
+      workRoot,
+    });
+    // 复用 ncRun 的 op spec 验证确定性 500 MEDIA_UNAVAILABLE 返回稳定 observationId
+    const obsA = await errPort.query({
+      kind: "provider", runId: ncRun.id, operationId: "op-nc",
+      attemptId: "att-500-probe", requestIdentity: "req-500-probe",
+      providerTaskId: "flow-500", accountBinding: flowVideoBinding,
+    });
+    currentTime = "2026-12-03T15:12:00.000Z";
+    const obsB = await errPort.query({
+      kind: "provider", runId: ncRun.id, operationId: "op-nc",
+      attemptId: "att-500-probe", requestIdentity: "req-500-probe",
+      providerTaskId: "flow-500", accountBinding: flowVideoBinding,
+    });
+    assert.equal(obsA.state, "unknown");
+    assert.equal(obsA.observationId, obsB.observationId, "500 MEDIA_UNAVAILABLE 应转为 stableUnknown 产出稳定 observationId");
+    assert.match(obsA.message ?? "", /MEDIA_UNAVAILABLE/);
+  });
 });

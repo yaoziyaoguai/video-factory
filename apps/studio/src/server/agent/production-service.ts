@@ -327,7 +327,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       const run = runRow(this.db, runId);
       return { run: toRun(this.db, run),
         reviewTargets: operations.map(op => ({ operationId: op.operationId, groupId: op.target.groupId, itemId: op.target.itemId })) as LocalCreationReceipt["reviewTargets"] };
-    })();
+    }).immediate();
     this.emit("work");
     this.hub.notifyCommitted(conversationId);
     return receipt;
@@ -373,7 +373,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       const result: CancelReceipt = { receiptId: newAgentId("rcp"), replayed: false, run: this.get(ownerId, id), cancellation: ended ? "already_terminal" : "requested" };
       storeCommandReceipt(this.db, this.clock(), key, input, result);
       return result;
-    })();
+    }).immediate();
     if (!receipt.replayed) this.emit("work");
     this.hub.notifyCommitted(receipt.run.conversationId);
     return receipt;

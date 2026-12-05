@@ -135,13 +135,37 @@ it("跳转目标是内网、云元数据地址或非 HTTP(S) 地址时拒绝跟�
     assert.equal(literal.urls.length, 1, location);
   }
 
-  // 域名解析到内网同样拒绝。
+  // 域名解析到内网同样拒绝：首跳 cdn.example.test 放行公网，跳转后的 edge.example.net 解析到内网被拦截。
   const resolved = recordingFetch(url => url.pathname === "/start" ? redirect("https://edge.example.net/file.mp4") : new Response("leak"));
   await assert.rejects(
-    downloadToFile(resolved.fetchImpl, new URL("https://cdn.example.test/start"), dir, path.join(dir, "download.mp4"), { resolveHost: async () => [{ address: "10.0.0.8" }] }),
+    downloadToFile(resolved.fetchImpl, new URL("https://cdn.example.test/start"), dir, path.join(dir, "download.mp4"), {
+      resolveHost: async host => [{ address: host === "cdn.example.test" ? "93.184.216.34" : "10.0.0.8" }],
+    }),
     { code: "FORBIDDEN", message: "目标地址解析到内网 IP（10.0.0.8），已拒绝请求。" },
   );
   assert.equal(resolved.urls.length, 1);
+  await assert.rejects(readFile(path.join(dir, "download.mp4")));
+});
+
+it("首跳地址本身是私网 IP 或解析到私网 IP 时直接拒绝，零出网请求、不落文件", async t => {
+  const dir = await workDir(t);
+  for (const directUrl of ["http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8080/secret.mp4", "http://[::1]:8080/secret.mp4"]) {
+    const literal = recordingFetch(() => new Response("leak"));
+    await assert.rejects(
+      downloadToFile(literal.fetchImpl, new URL(directUrl), dir, path.join(dir, "download.mp4")),
+      { code: "FORBIDDEN", message: "请求目标属于内网地址，已拒绝。" },
+      directUrl,
+    );
+    assert.equal(literal.urls.length, 0, directUrl);
+  }
+  const resolved = recordingFetch(() => new Response("leak"));
+  await assert.rejects(
+    downloadToFile(resolved.fetchImpl, new URL("https://evil.example.test/start"), dir, path.join(dir, "download.mp4"), {
+      resolveHost: async () => [{ address: "10.0.0.8" }],
+    }),
+    { code: "FORBIDDEN", message: "目标地址解析到内网 IP（10.0.0.8），已拒绝请求。" },
+  );
+  assert.equal(resolved.urls.length, 0);
   await assert.rejects(readFile(path.join(dir, "download.mp4")));
 });
 

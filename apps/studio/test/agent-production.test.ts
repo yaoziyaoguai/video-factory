@@ -956,3 +956,75 @@ it("B：目标归属与窄替换：别work拒绝无残留；旧ready缺目标补
     assert.equal(f.app.service.readProposal("local-owner", withTarget.id).state, "stale");
   } finally { await f.close(); }
 });
+
+it("Worker 毒丸防护：applied=0 冲突 providerTaskId 被隔离不阻断 pollOnce；publish 临时失败后确定性 observationId 可恢复收敛", async () => {
+  const f = await setup({ delayMs: 1000 });
+  try {
+    const r = f.accept(await f.proposal()).run;
+    await f.app.worker!.pollOnce(); // submit -> running, provider_task_id 已绑定
+    const attempt = attemptsFor(f.app.database, r.id)[0]!;
+    assert.ok(attempt.provider_task_id, "已绑定原供应商任务身份");
+
+    // 1. 注入一条 applied=0 且携带冲突 providerTaskId 的毒丸观测：pollOnce 必须隔离它（applied=1），
+    //    保留原 provider_task_id 且不抛错阻断后续轮询。
+    const poison: ExecutionObservation = {
+      observationId: "obs-poison-conflict",
+      attemptId: attempt.id,
+      state: "failed",
+      providerTaskId: "conflicting-task-999",
+      blob: null,
+      observedAt: f.clock(),
+      message: "bad task",
+      billing: null,
+    };
+    f.app.database.prepare("INSERT INTO ledger_observations(attempt_id,digest,observation_json,applied) VALUES(?,?,?,0)")
+      .run(attempt.id, digestOf(poison), canonicalJson(poison));
+    await f.app.worker!.pollOnce();
+    assert.equal(
+      f.app.database.prepare("SELECT applied FROM ledger_observations WHERE digest=?").pluck().get(digestOf(poison)),
+      1,
+      "冲突任务身份的毒丸应标记 applied=1 隔离",
+    );
+    assert.equal(attemptsFor(f.app.database, r.id)[0]!.provider_task_id, attempt.provider_task_id, "原任务身份不被篡改");
+
+    // 2. 确定性 succeeded 观测首次因 blob 临时不可验（publish 抛 AgentError）转 unknown 并标 applied=1；
+    //    条件恢复后再次收到同一确定性 observationId 时，必须重新 publish 并收敛为 succeeded。
+    const { writeFileSync, unlinkSync, readFileSync } = await import("node:fs");
+    const blob = f.app.production!.blobs.persist("local-owner", f.conversation.id, Buffer.from("recovered-mp4-bytes"), "video/mp4", 5000);
+    const blobFile = f.app.production!.blobs.filePath(blob.digest);
+    const savedBytes = readFileSync(blobFile);
+    unlinkSync(blobFile); // 制造临时文件缺失，触发 blobs.verify 抛 AgentError
+
+    const deterministicSuccess: ExecutionObservation = {
+      observationId: "obs-deterministic-recover-1",
+      attemptId: attempt.id,
+      state: "succeeded",
+      providerTaskId: attempt.provider_task_id,
+      blob: { id: blob.id, digest: blob.digest, mimeType: "video/mp4" },
+      observedAt: f.clock(),
+      message: "成品已就绪",
+      billing: null,
+    };
+    const replayWorker = new ProductionWorker(f.app.database, f.clock, new EventHub(), f.app.production!.blobs, {
+      submit: async () => { throw new Error("must not submit"); },
+      query: async () => deterministicSuccess,
+      cancel: async () => deterministicSuccess,
+    });
+    try {
+      f.advance();
+      await replayWorker.pollOnce();
+      assert.equal(f.app.service.getRun("local-owner", r.id).state, "unknown");
+      assert.equal(
+        f.app.database.prepare("SELECT applied FROM ledger_observations WHERE digest=?").pluck().get(digestOf(deterministicSuccess)),
+        1,
+      );
+
+      // 恢复物理文件后再次 pollOnce：同一确定性 observationId 必须重试 publish 并收敛成功！
+      writeFileSync(blobFile, savedBytes);
+      f.advance();
+      await replayWorker.pollOnce();
+      assert.equal(f.app.service.getRun("local-owner", r.id).state, "succeeded");
+      assert.equal(f.app.service.getRun("local-owner", r.id).outputRevisions.length, 1);
+    } finally { await replayWorker.close(); }
+  } finally { await f.close(); }
+});

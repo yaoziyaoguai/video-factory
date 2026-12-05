@@ -554,7 +554,7 @@ test("视频封面返回 JPEG、按不可变媒体重验证且权限先于缓存
   assert.equal(first!.headers["content-type"], "image/jpeg");
   assert.equal(first!.rawPayload.readUInt16BE(0), 0xffd8);
   assert.deepEqual(first!.rawPayload, concurrent!.rawPayload);
-  assert.equal(first!.headers["cache-control"], "private, no-cache");
+  assert.equal(first!.headers["cache-control"], "private, max-age=86400, immutable");
   const headers = { "if-none-match": String(first!.headers.etag) };
   assert.equal((await app.app.inject({ url: endpoint(video.id), headers })).statusCode, 304);
   const other = app.service.createConversation("other-owner", { commandId: "other-start", title: "独立测试会话" }).conversation;
@@ -576,7 +576,7 @@ test("ISS-03 受控媒体支持私有强缓存、鉴权条件请求、单段 Ran
     assert.deepEqual(full.rawPayload, content);
     assert.match(String(full.headers["content-disposition"]), /^inline/);
     assert.equal(full.headers.etag, '"' + blob.digest + '"');
-    assert.equal(full.headers["cache-control"], "private, max-age=86400, immutable");
+    assert.equal(full.headers["cache-control"], "private, max-age=60, must-revalidate");
     assert.equal(full.headers.vary, "Cookie");
     const conditional = await app.app.inject({ url, headers: { "if-none-match": "W/" + full.headers.etag } });
     assert.equal(conditional.statusCode, 304);
@@ -589,6 +589,13 @@ test("ISS-03 受控媒体支持私有强缓存、鉴权条件请求、单段 Ran
     assert.equal((await app.app.inject({ url: url + "?download=1" })).headers["content-disposition"], "attachment");
     const invalid = await app.app.inject({ url, headers: { range: "bytes=999999-" } });
     assert.equal(invalid.statusCode, 416);
+    // RFC 9110：未知单位或多段 Range 回退完整 200，而非 416。
+    const unknownUnit = await app.app.inject({ url, headers: { range: "items=0-3" } });
+    assert.equal(unknownUnit.statusCode, 200);
+    assert.deepEqual(unknownUnit.rawPayload, content);
+    const multipartRange = await app.app.inject({ url, headers: { range: "bytes=0-1, 3-4" } });
+    assert.equal(multipartRange.statusCode, 200);
+    assert.deepEqual(multipartRange.rawPayload, content);
     const foreign = blobs.persist("other-owner", other, content, mime, null);
     const denied = await app.app.inject({ url: "/api/agent/v1/blobs/" + foreign.id + "/content", headers: { "if-none-match": String(full.headers.etag) } });
     assert.equal(denied.statusCode, 404);

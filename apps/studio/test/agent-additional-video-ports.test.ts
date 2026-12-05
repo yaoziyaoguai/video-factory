@@ -105,7 +105,21 @@ function seedProviderAttempt(db: AgentDatabase, operation: OperationSpec, bindin
 
 interface PortFixture { db: AgentDatabase; blobs: ProductionBlobs; workRoot: string }
 
+// 本文件对本地 127.0.0.1 HTTP 供应商桩测试下载链路：显式打开联调放行开关，引用计数归零后还原，避免影响其他用例。
+let privateStubDepth = 0;
+let savedPrivateNetworkEnv: string | undefined;
+
 async function openFixture(t: TestContext, prefix: string): Promise<PortFixture> {
+  if (privateStubDepth === 0) savedPrivateNetworkEnv = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+  privateStubDepth += 1;
+  process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = "1";
+  t.after(() => {
+    privateStubDepth -= 1;
+    if (privateStubDepth === 0) {
+      if (savedPrivateNetworkEnv === undefined) delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+      else process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = savedPrivateNetworkEnv;
+    }
+  });
   const directory = await mkdtemp(path.join(tmpdir(), prefix));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const db = openAgentDatabase(directory);

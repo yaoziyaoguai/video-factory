@@ -5,6 +5,8 @@ import path from "node:path";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
 import type { ExecutionInput, ExecutionObservation, InputRef, MarkdownContent, ModelBinding, RecoveryQuery } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
+import { AgentError } from "./errors.js";
+import { assertPublicResolvedHost, isPrivateIpAddress, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
 import { attemptOutput, completedUsage, recordAttemptOutput, runRow } from "./production-store.js";
@@ -28,6 +30,7 @@ export interface ImageGenerationPortOptions {
   /** 尝试工作目录（确定性完成位置：<workRoot>/<attemptId>/image.png 或 image.jpeg）。 */
   workRoot: string;
   fetchImpl?: typeof fetch;
+  resolveHost?: HostResolver;
   requestTimeoutMs?: number;
   maxResponseBytes?: number;
 }
@@ -69,6 +72,9 @@ export class ImageGenerationPort implements MediaExecutionPort {
         if(Object.keys(usage).length)recordAttemptOutput(this.db,this.clock(),input.attemptId,{usage});
       }
     } catch (error) {
+      if (error instanceof AgentError && error.code === "FORBIDDEN") {
+        return this.preRefusal(input.attemptId, error.message);
+      }
       if (error instanceof ImageRejection) {
         return this.preRefusal(input.attemptId, `供应商明确拒绝创建图片：${error.message}`);
       }
@@ -185,8 +191,15 @@ export class ImageGenerationPort implements MediaExecutionPort {
     const onStop = () => controller.abort();
     signal?.addEventListener("abort", onStop, { once: true });
     try {
+      const targetUrl = new URL(`${profile.baseUrl}/images/generations`);
+      const bareHost = targetUrl.hostname.replace(/^\[|\]$/g, "");
+      if (this.fetchImpl === fetch || this.options.resolveHost) {
+        await assertPublicResolvedHost(targetUrl.hostname, this.options.resolveHost);
+      } else if (!privateNetworkAllowed() && isPrivateIpAddress(bareHost)) {
+        throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
+      }
       // 两家都返回一张 base64 图片，方舟和 OpenAI 各自使用其原生参数。
-      const response = await this.fetchImpl(new URL(`${profile.baseUrl}/images/generations`), {
+      const response = await this.fetchImpl(targetUrl, {
         method: "POST", signal: controller.signal,
         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify({

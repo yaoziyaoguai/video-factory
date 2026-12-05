@@ -437,17 +437,17 @@ export const MIGRATIONS: readonly {
     `UPDATE additional_media_versions SET api_key = NULL
       WHERE channel_id IN ('ark-image','minimax-speech') AND api_key IS NOT NULL
       AND json_extract(binding_json, '$.providerId') NOT IN (
-        SELECT DISTINCT json_extract(op.value, '$.model.providerId') FROM production_runs r
-          JOIN production_operations po ON po.run_id = r.id, json_each(po.spec_json, '$.operations') op
+        SELECT DISTINCT json_extract(po.spec_json, '$.model.providerId') FROM production_runs r
+          JOIN production_operations po ON po.run_id = r.id
         WHERE r.state IN ('queued','running','unknown','cancel_requested')
-          AND json_extract(op.value, '$.model.providerId') IS NOT NULL)`,
+          AND json_extract(po.spec_json, '$.model.providerId') IS NOT NULL)`,
     `UPDATE text_model_versions SET api_key = NULL
       WHERE api_key IS NOT NULL AND json_extract(configuration_json, '$.protocol') <> 'openai-responses'
       AND json_extract(binding_json, '$.providerId') NOT IN (
-        SELECT DISTINCT json_extract(op.value, '$.model.providerId') FROM production_runs r
-          JOIN production_operations po ON po.run_id = r.id, json_each(po.spec_json, '$.operations') op
+        SELECT DISTINCT json_extract(po.spec_json, '$.model.providerId') FROM production_runs r
+          JOIN production_operations po ON po.run_id = r.id
         WHERE r.state IN ('queued','running','unknown','cancel_requested')
-          AND json_extract(op.value, '$.model.providerId') IS NOT NULL)`,
+          AND json_extract(po.spec_json, '$.model.providerId') IS NOT NULL)`,
   ] },
   { version: 12, statements: [
     // 提案与方案主稿的准确关系（执行包 §10.1）：proposals 增私有可空 plan_source_json，
@@ -937,6 +937,17 @@ export const MIGRATIONS: readonly {
     `ALTER TABLE additional_media_versions_v36 RENAME TO additional_media_versions`,
     `CREATE INDEX additional_media_versions_binding ON additional_media_versions(binding_json)`,
   ] },
+  { version: 37, statements: [
+    // 高频只读分页、归档引用反查与 Worker 轮询的二级/部分索引。
+    `CREATE INDEX IF NOT EXISTS idx_works_conv ON works(conversation_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_works_owner ON works(owner_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_prod_ops_output_blob ON production_operations(output_blob_id) WHERE output_blob_id IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_revision_blob_links_blob ON revision_blob_links(blob_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_material_candidates_blob ON material_candidates(imported_blob_id) WHERE imported_blob_id IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_prod_runs_active ON production_runs(lease_until, created_seq) WHERE state NOT IN ('succeeded','failed','cancelled')`,
+    `CREATE INDEX IF NOT EXISTS idx_ledger_obs_unapplied ON ledger_observations(attempt_id) WHERE applied = 0`,
+    `CREATE INDEX IF NOT EXISTS idx_proposals_ready_expires ON proposals(expires_at) WHERE state = 'ready'`,
+  ] },
 ];
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {
@@ -947,6 +958,8 @@ export function openAgentDatabase(dataDir: string): AgentDatabase {
   db.pragma("foreign_keys = ON");
   db.pragma("busy_timeout = 5000");
   db.pragma("secure_delete = ON");
+  db.pragma("temp_store = MEMORY");
+  db.pragma("cache_size = -16000");
   let opened = false;
   try {
     migrate(db);
@@ -976,7 +989,7 @@ function migrate(db: AgentDatabase): void {
       insert.run(migration.version, new Date().toISOString());
     });
     try {
-      run();
+      run.immediate();
     } finally {
       if (migration.foreignKeys === "off") db.pragma("foreign_keys = ON");
     }

@@ -121,16 +121,27 @@ const runtime = await createAgentRuntime({
           new LocalRenderPort(db, blobs, systemClock, { workRoot }, creativeRunner),
           {
             resolveProviderPort: binding => {
-              if (isEdgeSpeechBinding(binding)) return edgeSpeechPort;
-              if (resolveImageBinding(db, binding)) return imagePort;
-              if (resolveOpenAISpeechBinding(db, binding)) return openaiSpeechPort;
-              if (resolveMinimaxSpeechBinding(db, binding)) return minimaxSpeechPort;
-              if (resolveMinimaxVideoBinding(db, binding)) return minimaxVideoPort;
-              if (resolveWanVideoBinding(db, binding)) return wanVideoPort;
-              if (resolveColabVideoBinding(db, binding)) return colabVideoPort;
-              if (resolveFlowVideoBinding(db, binding) || resolveFlowMusicBinding(db, binding)) return flowPort ?? null;
-              if (resolveArkBinding(db, binding)) return arkPort;
-              return null;
+              switch (binding.providerId) {
+                case "edge-tts": return isEdgeSpeechBinding(binding) ? edgeSpeechPort : null;
+                case "openai":
+                  if (resolveImageBinding(db, binding)) return imagePort;
+                  if (resolveOpenAISpeechBinding(db, binding)) return openaiSpeechPort;
+                  return null;
+                case "minimax":
+                  if (resolveMinimaxSpeechBinding(db, binding)) return minimaxSpeechPort;
+                  if (resolveMinimaxVideoBinding(db, binding)) return minimaxVideoPort;
+                  return null;
+                case "wan": return resolveWanVideoBinding(db, binding) ? wanVideoPort : null;
+                case "colab": return resolveColabVideoBinding(db, binding) ? colabVideoPort : null;
+                case "flow-browser":
+                  return (resolveFlowVideoBinding(db, binding) || resolveFlowMusicBinding(db, binding)) ? (flowPort ?? null) : null;
+                case "ark":
+                  if (resolveImageBinding(db, binding)) return imagePort;
+                  if (resolveArkBinding(db, binding)) return arkPort;
+                  return null;
+                default:
+                  return resolveArkBinding(db, binding) ? arkPort : null;
+              }
             },
             clock: systemClock,
             closeables: [colabVideoPort],
@@ -148,8 +159,8 @@ const app = buildFrameApp({ logger: true, ...(auth ? { auth } : {}),
     uiOrigin: process.env.AGENT_UI_ORIGIN ?? `http://127.0.0.1:${port}`,
   },
 });
-app.addHook("onClose", runtime.close);
 // 审计第三阶段：定期裁剪事件与回执，防止 agent.db 无界增长（规则见 history-trim.ts）。
+// 定时任务清理钩子必须先于 runtime.close 注册，避免关库瞬间后台定时器再触已关闭句柄。
 const stopHistoryTrim = scheduleHistoryTrim(runtime.database, {
   info: message => app.log.info(message),
   warn: message => app.log.warn(message),
@@ -175,9 +186,20 @@ if (draftBlobs) {
   draftSweepTimer.unref();
   app.addHook("onClose", () => { clearTimeout(firstSweep); clearInterval(draftSweepTimer); });
 }
+app.addHook("onClose", runtime.close);
 const distDir = path.join(repositoryRoot, "apps/studio/dist/client");
 if (existsSync(distDir)) {
-  await app.register(fastifyStatic, { root: distDir, wildcard: false, preCompressed: true });
+  const assetsPrefix = path.join(distDir, "assets") + path.sep;
+  await app.register(fastifyStatic, {
+    root: distDir,
+    wildcard: false,
+    preCompressed: true,
+    setHeaders: (reply, filePath) => {
+      if (filePath.startsWith(assetsPrefix)) {
+        reply.header("Cache-Control", "public, max-age=31536000, immutable");
+      }
+    },
+  });
   app.setNotFoundHandler((request, reply) => {
     if (request.method !== "GET" || request.url.startsWith("/api/")) return reply.code(404).send({ error: "未找到资源。" });
     return reply.sendFile("index.html");

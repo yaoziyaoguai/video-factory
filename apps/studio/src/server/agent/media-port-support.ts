@@ -10,7 +10,7 @@ import type { ProductionBlobs } from "./production-blobs.js";
 import { attemptOutput, completedUsage, recordAttemptOutput, runRow } from "./production-store.js";
 import { InvalidVideoFile, probeVideoFile, type VideoFileFacts } from "./media-probe.js";
 import { AgentError } from "./errors.js";
-import { assertPublicResolvedHost, type HostResolver } from "./network-policy.js";
+import { assertPublicResolvedHost, isPrivateIpAddress, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
 import { digestOf, type AgentClock } from "./util.js";
 
 // 供应商媒体端口共用的一次性收尾件：受控 HTTP、确定性下载与观测/收据工厂。
@@ -126,9 +126,18 @@ export async function downloadToFile(fetchImpl: typeof fetch, url: URL, attemptD
   let received = 0;
   const timer = setTimeout(() => controller.abort(), options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS);
   try {
+    const checkDownloadHost = async (hostname: string): Promise<void> => {
+      const bare = hostname.replace(/^\[|\]$/g, "");
+      if (fetchImpl === fetch || options.resolveHost) {
+        await assertPublicResolvedHost(hostname, options.resolveHost);
+      } else if (!privateNetworkAllowed() && isPrivateIpAddress(bare)) {
+        throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
+      }
+    };
     let current = url;
+    // 首跳与每次 3xx 跳转统一过安全边界，防止被控或自定义供应商直接返回内网/云元数据地址。
+    await checkDownloadHost(current.hostname);
     let response = await fetchImpl(current, { signal: controller.signal, redirect: "manual" });
-    // 起始地址是供应商接口给出的签名链接，沿用原样；只约束跳转目标。
     for (let hop = 0; REDIRECT_STATUSES.has(response.status); hop += 1) {
       const location = response.headers.get("location");
       await response.body?.cancel();
@@ -139,7 +148,7 @@ export async function downloadToFile(fetchImpl: typeof fetch, url: URL, attemptD
         throw new AgentError("FORBIDDEN", "下载跳转地址不是有效的 HTTP(S) 地址，已拒绝跟随。");
       }
       current = target;
-      await assertPublicResolvedHost(current.hostname, options.resolveHost);
+      await checkDownloadHost(current.hostname);
       response = await fetchImpl(current, { signal: controller.signal, redirect: "manual" });
     }
     if (!response.ok || !response.body) throw new Error(`下载失败：HTTP ${response.status}`);

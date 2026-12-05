@@ -39,12 +39,12 @@ import {
 import {
   feedbackNote, getArtifactRow, getProposalRow, getRevisionRow, insertRevision, listArtifactRows, listProposalRows,
   maxArtifactSeq, maxProposalSeq, rowToArtifactHead, rowToArtifactRevision, rowToProposal, productionAudioFacts,
-  bindReviewedVideoImages, applyPrepareProposal, applyRebindProposal, requirePaidProduction, sweepExpiredProposals, invalidateLegacyNarrationProposals, hasProductionLock, NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
+  bindReviewedVideoImages, applyPrepareProposal, applyRebindProposal, assertRebindPreconditions, requirePaidProduction, sweepExpiredProposals, invalidateLegacyNarrationProposals, hasProductionLock, NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
   type QuoteCatalog, type RenderFileProbe,
 } from "./artifact-store.js";
 import { probeRenderInputs } from "./media-probe.js";
 import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
-import { getWorkRow, listWorkPageRows, listWorkRows, parseCreationState, recordReviewConfirmation, requireWork, withStandaloneApproval, withStandaloneApprovals, workInFlight, workProjection } from "./creative-work.js";
+import { batchWorkProjections, getWorkRow, listWorkPageRows, listWorkRows, parseCreationState, recordReviewConfirmation, requireWork, withStandaloneApproval, withStandaloneApprovals, workInFlight, workProjection } from "./creative-work.js";
 import { adoptPreview } from "./preview-adoption.js";
 import { openCandidateVideo, listMaterialBatches, readMaterialBatch as readMaterialBatchRow } from "./material-store.js";
 import { ConversationRunnerRegistry, recoverInterruptedRequests } from "./executor.js";
@@ -658,8 +658,10 @@ export class AgentService {
     const fetched = listProposalRows(this.options.db, conversationId, pageSize + 1, beforeSeq);
     const rows = fetched.slice(0, pageSize);
     const watermark = cursor === undefined ? maxEventSeq(this.options.db, conversationId) : decodeListCursor(cursor, conversationId, "proposals").w;
+    const catalog = rows.length ? this.options.catalog() : undefined;
+    const now = rows.length ? this.options.clock() : undefined;
     return {
-      items: rows.map(row => rowToProposal(row, this.options.db, this.options.catalog(), this.options.clock())),
+      items: rows.map(row => rowToProposal(row, this.options.db, catalog, now)),
       nextCursor: pageCursor(fetched, pageSize, { v: 1, c: conversationId, k: "proposals", w: watermark }),
       watermark: encodeEventCursor(conversationId, watermark),
     };
@@ -683,7 +685,7 @@ export class AgentService {
     const watermark = cursor === undefined ? maxEventSeq(this.options.db, conversationId) : decodeListCursor(cursor, conversationId, "works").w;
     const { rows, nextBeforeRowid } = listWorkPageRows(this.options.db, conversationId, limit, before);
     return {
-      items: rows.map(row => workProjection(this.options.db, row)),
+      items: batchWorkProjections(this.options.db, rows),
       nextCursor: nextBeforeRowid === null ? null : encodeListCursor({ v: 1, c: conversationId, k: "works", p: nextBeforeRowid, w: watermark }),
       watermark: encodeEventCursor(conversationId, watermark),
     };
@@ -1180,38 +1182,51 @@ export class AgentService {
       throw new AgentError("PROPOSAL_STALE", "提案内容或摘要已更新，请基于最新报价再调整。");
     }
     const catalog = this.options.catalog();
-    const spec = JSON.parse(existing.spec_json) as ProductionSpec;
+    const nowBeforeQuote = this.options.clock();
+    // 事务外前置校验提案状态、过期时间与重复/无效 operationId，避免无效换绑白打真实 Flow UDS。
+    const { previous: spec, changeByOpId: rebindChangeByOp } = assertRebindPreconditions(
+      this.options.db,
+      nowBeforeQuote,
+      { ownerId, conversationId: existing.conversation_id },
+      existing,
+      input.changes,
+      catalog,
+    );
     let probes: Map<string, RenderFileProbe> | undefined;
-    if ("type" in spec && (
+    if (
       spec.operations.some(op => op.kind === "video" && videoImageSlots(op.parameters).length)
       || catalog[RENDER_CATALOG_KEY]?.probeRenderInputs
       || catalog[NARRATED_CATALOG_KEY]?.probeRenderInputs
       || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs
       || catalog["render:mixed_concat"]?.probeRenderInputs
-    )) {
+    ) {
       const blobs = this.options.production?.blobs ?? this.options.blobs;
       if (blobs) {
         probes = await probeRenderInputs(this.options.db, blobs, { ownerId, conversationId: existing.conversation_id }, spec);
       }
     }
-    // 事务外向 Flow UDS 侧车为本次改选为 flow-browser 的操作重新核得实时网页会员报价。
-    const rebindChangeByOp = new Map(input.changes.map(c => [c.operationId, c]));
-    const changedFlowOps = "type" in spec
-      ? spec.operations.flatMap(op => {
-        if (op.kind !== "video" && op.kind !== "music") return [];
-        const change = rebindChangeByOp.get(op.operationId);
-        if (!change || change.model.providerId !== "flow-browser") return [];
+    // 事务外向 Flow UDS 侧车为本次改选为 flow-browser 的操作、以及保留但旧报价已过期的 Flow 操作一并重核实时网页报价。
+    const flowOpsToQuote = spec.operations.flatMap(op => {
+      if (op.kind !== "video" && op.kind !== "music") return [];
+      const change = rebindChangeByOp.get(op.operationId);
+      if (change) {
+        if (change.model.providerId !== "flow-browser") return [];
         const resolution = op.kind === "video" && op.parameters.resolution.toLowerCase() === "720p"
           ? "720p"
           : op.kind === "video" ? op.parameters.resolution : undefined;
         return [op.kind === "video"
           ? { ...op, model: change.model, parameters: { ...op.parameters, resolution: resolution! } }
           : { ...op, model: change.model }];
-      })
-      : [];
+      }
+      if (op.model.providerId === "flow-browser") {
+        const quote = op.externalQuote;
+        if (!quote || (quote.expiresAt && quote.expiresAt <= nowBeforeQuote)) return [op];
+      }
+      return [];
+    });
     const flowQuotes = await quoteFlowOperations(
       this.options.db, { ownerId, conversationId: existing.conversation_id },
-      { inputSources: spec.inputSources, operations: changedFlowOps }, this.options.flowClient, this.options.clock,
+      { inputSources: spec.inputSources, operations: flowOpsToQuote }, this.options.flowClient, this.options.clock,
     );
 
     const result = this.options.db.transaction(() => {

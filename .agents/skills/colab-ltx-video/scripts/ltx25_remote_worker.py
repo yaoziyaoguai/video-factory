@@ -1583,6 +1583,9 @@ class Ltx25PipelineSession:
 
         stage_cb("inferring")
         t_i0 = time.monotonic()
+        mock_sleep = float(cfg.get("mock_infer_sleep_sec") or 0.0)
+        if mock_sleep > 0:
+            time.sleep(mock_sleep)
         raw_mp4 = job_dir / "raw_mock.mp4"
         shutil.copyfile(mock_src, raw_mp4)
         inference_ms = max(1, int(round((time.monotonic() - t_i0) * 1000.0)))

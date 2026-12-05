@@ -107,7 +107,10 @@ export class ProductionBlobs {
     } finally {
       if (!committed && linked.size) this.db.transaction(() => {
         const retained = this.db.prepare("SELECT 1 FROM production_blobs WHERE digest=? AND purged_at IS NULL LIMIT 1");
-        for (const digest of linked) if (!retained.get(digest)) unlinkSync(this.filePath(digest));
+        for (const digest of linked) if (!retained.get(digest)) {
+          try { unlinkSync(this.filePath(digest)); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        }
         this.syncDirectory();
       }).immediate();
     }

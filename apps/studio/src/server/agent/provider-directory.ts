@@ -2,6 +2,7 @@ import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capab
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { AvailableProviderModels, ProviderConnection, ProviderDirectoryModel } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
+import { assertPublicResolvedHost, isPrivateIpAddress, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
 import { findNativeTextModel, openaiChatCatalog } from "./text-model.js";
 import { SEEDREAM_IMAGES, OPENAI_IMAGE_MODEL_IDS, OPENAI_SPEECH_MODEL_IDS, MINIMAX_SPEECH_MODEL_IDS, MINIMAX_VIDEO_MODEL_IDS, WAN_VIDEO_MODEL_IDS, COLAB_VIDEO_MODEL_IDS, FLOW_VIDEO_MODEL_IDS, FLOW_MUSIC_MODEL_IDS } from "./media-config.js";
 
@@ -31,7 +32,7 @@ const validatePage = new Ajv2020().compile<{ data: DirectoryItem[]; has_more?: b
 // 同步是用户动作：更新可选列表，不自动选第一个、不改当前选择或冻结版本。
 // MiniMax/万相没有已核实的账号级型号列表端点：不猜 /models 地址，同步返回本地已适配的
 // 可执行型号目录（与 modelUnavailableReason 同一冻结集合），不把静态目录说成账号实时可见。
-export async function readProviderDirectory(connection: ProviderConnection, fetcher: typeof fetch = fetch): Promise<AvailableProviderModels> {
+export async function readProviderDirectory(connection: ProviderConnection, fetcher: typeof fetch = fetch, resolveHost?: HostResolver): Promise<AvailableProviderModels> {
   if (connection.protocol === "minimax" || connection.protocol === "wan" || connection.protocol === "colab" || connection.protocol === "flow-browser") {
     const entries: { id: string; name?: string; kind: ProviderDirectoryModel["kinds"][number] }[] = [];
     if (connection.protocol === "minimax") {
@@ -52,7 +53,7 @@ export async function readProviderDirectory(connection: ProviderConnection, fetc
       hasMore: false, syncedAt: new Date().toISOString(),
     };
   }
-  const payload = await fetchAccountModels(connection, fetcher, false);
+  const payload = await fetchAccountModels(connection, fetcher, false, resolveHost);
   const models = new Map<string, ProviderDirectoryModel>();
   for (const item of payload.data) {
     models.set(item.id, connection.protocol === "openai"
@@ -62,7 +63,7 @@ export async function readProviderDirectory(connection: ProviderConnection, fetc
   return { models: [...models.values()], hasMore: payload.has_more ?? false, syncedAt: new Date().toISOString() };
 }
 
-async function fetchAccountModels(connection: ProviderConnection, fetcher: typeof fetch, probe: boolean) {
+async function fetchAccountModels(connection: ProviderConnection, fetcher: typeof fetch, probe: boolean, resolveHost?: HostResolver) {
   if (!providerAdapters[connection.protocol].accountDirectory) throw new AgentError("CAPABILITY_UNAVAILABLE", "此供应商未提供已接入的账户型号探测接口。");
   let payload: unknown;
   try {
@@ -70,6 +71,12 @@ async function fetchAccountModels(connection: ProviderConnection, fetcher: typeo
     const url = new URL(connection.baseUrl + (anthropic ? "/v1/models" : "/models"));
     if (probe && anthropic) url.searchParams.set("limit", "1");
     if (!connection.apiKey) throw new AgentError("INVALID_INPUT", "请先保存 API Key。");
+    const bareHost = url.hostname.replace(/^\[|\]$/g, "");
+    if (fetcher === fetch || resolveHost) {
+      await assertPublicResolvedHost(url.hostname, resolveHost);
+    } else if (!privateNetworkAllowed() && isPrivateIpAddress(bareHost)) {
+      throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
+    }
     const headers: Record<string, string> = anthropic
       ? { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01" }
       : { authorization: `Bearer ${connection.apiKey}` };
@@ -80,15 +87,18 @@ async function fetchAccountModels(connection: ProviderConnection, fetcher: typeo
     if (!response.ok) throw new AgentError("TEMPORARILY_UNAVAILABLE", `供应商未返回型号列表（HTTP ${response.status}），请检查连接后重试。`);
     payload = await response.json();
   } catch (error) {
-    if (!(error instanceof TypeError || error instanceof SyntaxError || error instanceof DOMException)) throw error;
+    if (error instanceof AgentError) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    const dnsFailure = typeof code === "string" && ["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_NODATA"].includes(code);
+    if (!(error instanceof TypeError || error instanceof SyntaxError || error instanceof DOMException || dnsFailure)) throw error;
     throw new AgentError("TEMPORARILY_UNAVAILABLE", "同步型号失败，请检查地址与 Key；已选型号未改动。");
   }
   if (!validatePage(payload)) throw new AgentError("TEMPORARILY_UNAVAILABLE", "供应商的型号列表格式不受支持；已选型号未改动。");
   return payload;
 }
 
-export async function probeAccountModels(connection: ProviderConnection, fetcher: typeof fetch) {
-  await fetchAccountModels(connection, fetcher, true);
+export async function probeAccountModels(connection: ProviderConnection, fetcher: typeof fetch, resolveHost?: HostResolver) {
+  await fetchAccountModels(connection, fetcher, true, resolveHost);
   return { checkedAt: new Date().toISOString() };
 }
 

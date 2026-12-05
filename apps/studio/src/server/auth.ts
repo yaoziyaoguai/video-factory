@@ -15,6 +15,8 @@ const HASH_PREFIX = "scrypt:v1";
 const DEFAULT_SESSION_TTL_SECONDS = 12 * 60 * 60;
 const DEFAULT_LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_LOGIN_ATTEMPT_LIMIT = 5;
+const DEFAULT_MAX_LOGIN_WINDOWS = 10_000;
+const DEFAULT_MAX_REVOKED_SESSIONS = 10_000;
 
 interface SessionAccount {
   id: string;
@@ -31,6 +33,8 @@ export interface StudioAuthOptions {
   sessionTtlSeconds?: number;
   loginWindowMs?: number;
   loginAttemptLimit?: number;
+  maxLoginWindows?: number;
+  maxRevokedSessions?: number;
   now?: () => number;
 }
 
@@ -78,6 +82,8 @@ export class StudioAuthenticator {
   private readonly sessionTtlSeconds: number;
   private readonly loginWindowMs: number;
   private readonly loginAttemptLimit: number;
+  private readonly maxLoginWindows: number;
+  private readonly maxRevokedSessions: number;
   private readonly now: () => number;
   private readonly loginWindows = new Map<string, LoginWindow>();
   private readonly revokedSessions = new Map<string, number>();
@@ -89,6 +95,8 @@ export class StudioAuthenticator {
     this.sessionTtlSeconds = positiveInteger(options.sessionTtlSeconds ?? DEFAULT_SESSION_TTL_SECONDS, "session TTL");
     this.loginWindowMs = positiveInteger(options.loginWindowMs ?? DEFAULT_LOGIN_WINDOW_MS, "login window");
     this.loginAttemptLimit = positiveInteger(options.loginAttemptLimit ?? DEFAULT_LOGIN_ATTEMPT_LIMIT, "login attempt limit");
+    this.maxLoginWindows = positiveInteger(options.maxLoginWindows ?? DEFAULT_MAX_LOGIN_WINDOWS, "max login windows");
+    this.maxRevokedSessions = positiveInteger(options.maxRevokedSessions ?? DEFAULT_MAX_REVOKED_SESSIONS, "max revoked sessions");
     this.now = options.now ?? Date.now;
   }
 
@@ -143,9 +151,17 @@ export class StudioAuthenticator {
     try {
       const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as Partial<SessionPayload>;
       if (payload.version !== 1 || typeof payload.nonce !== "string" || typeof payload.expiresAt !== "number") return;
-      if (payload.expiresAt <= this.now()) return;
+      const now = this.now();
+      if (payload.expiresAt <= now) return;
+      this.purgeRevokedSessions(now);
+      if (!this.revokedSessions.has(payload.nonce)) {
+        while (this.revokedSessions.size >= this.maxRevokedSessions) {
+          const oldestNonce = this.revokedSessions.keys().next().value;
+          if (oldestNonce === undefined) break;
+          this.revokedSessions.delete(oldestNonce);
+        }
+      }
       this.revokedSessions.set(payload.nonce, payload.expiresAt);
-      this.purgeRevokedSessions(this.now());
     } catch { /* 无法解析的 Cookie 无需吊销。 */ }
   }
 
@@ -200,9 +216,15 @@ export class StudioAuthenticator {
   private currentLoginWindow(clientId: string, now: number): LoginWindow {
     const current = this.loginWindows.get(clientId);
     if (current && now - current.startedAt < this.loginWindowMs) return current;
-    // 顺带清理过期窗口，避免未成功登录的 clientId 长期累积占用内存。
+    if (current) this.loginWindows.delete(clientId);
+    // 顺带清理过期窗口；若活跃伪造来源仍达到容量上限，按插入序淘汰最老条目防止内存耗尽。
     for (const [key, window] of this.loginWindows) {
       if (now - window.startedAt >= this.loginWindowMs) this.loginWindows.delete(key);
+    }
+    while (this.loginWindows.size >= this.maxLoginWindows) {
+      const oldestKey = this.loginWindows.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.loginWindows.delete(oldestKey);
     }
     const next = { attempts: 0, startedAt: now };
     this.loginWindows.set(clientId, next);

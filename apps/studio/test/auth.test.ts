@@ -110,4 +110,44 @@ describe("studio authentication", () => {
     const fresh = auth.createSessionCookie();
     assert.equal(auth.authenticatedAccount(fresh)?.username, "owner");
   });
+
+  it("caps loginWindows and revokedSessions maps by evicting expired then oldest entries", async () => {
+    let now = 1_000;
+    const auth = new StudioAuthenticator({
+      username: "owner",
+      passwordHash: createPasswordHash("correct password", Buffer.from("test-salt")),
+      sessionSecret: "a-session-secret-with-at-least-32-characters",
+      secureCookie: false,
+      loginAttemptLimit: 1,
+      loginWindowMs: 60_000,
+      sessionTtlSeconds: 600,
+      maxLoginWindows: 2,
+      maxRevokedSessions: 2,
+      now: () => now,
+    });
+
+    // loginWindows 上限为 2：插入第 3 个伪造来源时淘汰最老条目（c1），总大小受限于上限。
+    assert.equal(await auth.authenticate("owner", "wrong", "c1"), "rejected");
+    assert.equal(await auth.authenticate("owner", "wrong", "c1"), "limited");
+    assert.equal(await auth.authenticate("owner", "wrong", "c2"), "rejected");
+    assert.equal(await auth.authenticate("owner", "wrong", "c3"), "rejected");
+    assert.equal(await auth.authenticate("owner", "wrong", "c2"), "limited");
+    assert.equal(await auth.authenticate("owner", "wrong", "c3"), "limited");
+    // c1 已被最老淘汰，因此再次尝试不会被原窗口阻断。
+    assert.equal(await auth.authenticate("owner", "wrong", "c1"), "rejected");
+
+    // revokedSessions 上限为 2：先淘汰过期，再淘汰最老条目。
+    const s1 = auth.createSessionCookie();
+    const s2 = auth.createSessionCookie();
+    const s3 = auth.createSessionCookie();
+    auth.revokeSession(s1);
+    auth.revokeSession(s2);
+    assert.equal(auth.authenticatedAccount(s1), undefined);
+    assert.equal(auth.authenticatedAccount(s2), undefined);
+    auth.revokeSession(s3);
+    assert.equal(auth.authenticatedAccount(s3), undefined);
+    assert.equal(auth.authenticatedAccount(s2), undefined);
+    // s1 被最老淘汰（验证容量上限生效，不无限增长）。
+    assert.equal(auth.authenticatedAccount(s1)?.username, "owner");
+  });
 });

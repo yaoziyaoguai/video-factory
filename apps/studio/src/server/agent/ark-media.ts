@@ -129,13 +129,16 @@ export class ArkMediaPort implements MediaExecutionPort {
     query = { ...query, providerTaskId: query.providerTaskId ?? receipt?.provider_task_id ?? null };
     // 已有有效成品收据：直接复用，避免重启后重复下载与重复发布。
     if (receipt?.blob_id && receipt.digest) {
-      const run = runRow(this.db, query.runId);
-      const blob = this.blobs.get(run.owner_id, receipt.blob_id);
-      if (blob.digest === receipt.digest) {
-        try {
+      try {
+        const run = runRow(this.db, query.runId);
+        const blob = this.blobs.get(run.owner_id, receipt.blob_id);
+        if (blob.digest === receipt.digest) {
           this.blobs.verify(blob);
           return this.observations.deterministicSucceeded(query.attemptId, query.providerTaskId, blob.id, blob.digest);
-        } catch { /* 成品文件缺失：继续走查询/下载路径 */ }
+        }
+      } catch (error) {
+        // 成品已归档或物理文件缺失：继续走查询/下载路径
+        if (!(error instanceof AgentError)) throw error;
       }
     }
     if (receipt?.exit_kind === "failed") {

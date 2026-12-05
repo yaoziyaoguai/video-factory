@@ -127,8 +127,21 @@ function speechOperation(binding: ModelBinding, text = SPEECH_TEXT): OperationSp
   };
 }
 
+let privateStubDepth = 0;
+let savedPrivateNetworkEnv: string | undefined;
+
 async function imageCase(t: { after: (fn: () => Promise<void> | void) => void }, mode: ImageStubMode, art: { goodPng: Buffer; smallPng: Buffer; jpeg: Buffer },
   policy: "ok" | "drift" | "no-key" = "ok") {
+  if (privateStubDepth === 0) savedPrivateNetworkEnv = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+  privateStubDepth += 1;
+  process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = "1";
+  t.after(() => {
+    privateStubDepth -= 1;
+    if (privateStubDepth === 0) {
+      if (savedPrivateNetworkEnv === undefined) delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+      else process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = savedPrivateNetworkEnv;
+    }
+  });
   const directory = await mkdtemp(path.join(tmpdir(), "openai-image-port-"));
   const stub = await startImageStub(mode, art.goodPng, art.smallPng, art.jpeg);
   t.after(async () => {
@@ -748,4 +761,48 @@ it("gateway: 旧供应商绑定的查询走退役稳定 unknown，不触 Ark、�
   assert.equal(observation.providerTaskId, null);
   assert.equal(observation.observationId, again.observationId);
   assert.equal(resolveCalls, 2);
+});
+
+it("SSRF 防护：ImageGenerationPort 与 OpenAISpeechPort 拦截私网基地址及内网 DNS 解析且零出网", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "openai-ssrf-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const db = openAgentDatabase(directory);
+  t.after(() => db.close());
+  const blobs = new ProductionBlobs(db, directory, staticClock);
+
+  let fetchCalls = 0;
+  const imgProfile = openaiImageProfile(IMAGE_MODEL, "http://169.254.169.254/v1");
+  const imgBinding = imageBinding(imgProfile, "conn-ssrf-img");
+  const imgPort = new ImageGenerationPort(db, blobs, staticClock, {
+    resolve: () => ({ profile: imgProfile, apiKey: "sk-ssrf" }),
+    workRoot: path.join(directory, "work"),
+    fetchImpl: async () => { fetchCalls += 1; return Response.json({ data: [] }); },
+  });
+  const { input: imgInput } = seedProviderAttempt(db, imageOperation(imgBinding), imgBinding);
+  const imgObs = await imgPort.submit(imgInput, issueSubmitPermit("attempt", 1));
+  assert.equal(imgObs.state, "failed");
+  assert.match(imgObs.message ?? "", /内网地址/);
+  assert.deepEqual(imgObs.billing, zeroCost(imgObs));
+  assert.equal(fetchCalls, 0);
+
+  let wsCalls = 0;
+  const speechProfile = openaiSpeechProfile(SPEECH_MODEL, "https://internal.example.test/v1");
+  const speechBinding = openaiSpeechBinding(speechProfile, "conn-ssrf-speech");
+  const speechPort = new OpenAISpeechPort(db, blobs, staticClock, {
+    resolve: () => ({ profile: speechProfile, apiKey: "sk-ssrf" }),
+    workRoot: path.join(directory, "work-speech"),
+    resolveHost: async () => [{ address: "10.0.0.9" }],
+    transportFactory: () => { wsCalls += 1; throw new Error("must not connect"); },
+  });
+  const speechOp = speechOperation(speechBinding);
+  db.prepare("INSERT INTO production_operations(run_id,id,spec_json,state) VALUES('run',?,?,'pending')").run(speechOp.operationId, JSON.stringify(speechOp));
+  db.prepare("INSERT INTO production_attempts(id,run_id,operation_id,ordinal,request_identity,phase,state,reserve_minor) VALUES('att-speech','run',?,1,'req-speech','submit_started','running',0)").run(speechOp.operationId);
+  const speechObs = await speechPort.submit(
+    { runId: "run", snapshotId: "snapshot", operationId: speechOp.operationId, attemptId: "att-speech", requestIdentity: "req-speech", operation: speechOp, resolvedInputs: [] },
+    issueSubmitPermit("att-speech", 1),
+  );
+  assert.equal(speechObs.state, "failed");
+  assert.match(speechObs.message ?? "", /内网 IP/);
+  assert.deepEqual(speechObs.billing, zeroCost(speechObs));
+  assert.equal(wsCalls, 0);
 });

@@ -1944,7 +1944,8 @@ export function applyPrepareProposal(
     }
   }
   // 命令/工具调用层已经保证幂等。新的明确准备产生新提案，不能被过期的同内容提案吸收。
-  const expiresAt = new Date(new Date(now).getTime() + PROPOSAL_TTL_MS).toISOString();
+  // 含 Flow 操作时夹取提案 TTL 不超过最早过期报价，防止已过期报价在提案表长期滞留 ready。
+  const expiresAt = clampedProposalExpiresAt(now, spec.operations);
   const proposalId = newAgentId("prp");
   const seq = maxProposalSeq(db, scope.conversationId) + 1;
   // 生成类型把 render 分支的 amountMinor 标成可选（const 0 叠加索引签名的产物）；
@@ -2163,18 +2164,27 @@ export function resolveSpec(
   };
 }
 
-// 提案内确定性换绑与重报价（0.1.61）：不经过文本大模型，按原提案摘要锁定作品、输入修订、未改镜头与交付目标；
-// 仅允许更新用户明确指定的媒体操作绑定与配音音色，在同一事务内重算精确报价与新 digest。
-export function applyRebindProposal(
+/** 计算提案有效期：默认 now + PROPOSAL_TTL_MS；若含带 expiresAt 的 Flow 实时报价则取更早者。 */
+function clampedProposalExpiresAt(now: string, operations: readonly OperationSpec[]): string {
+  let minMs = new Date(now).getTime() + PROPOSAL_TTL_MS;
+  for (const op of operations) {
+    if ((op.kind === "video" || op.kind === "music") && op.model.providerId === "flow-browser" && op.externalQuote?.expiresAt) {
+      const quoteMs = Date.parse(op.externalQuote.expiresAt);
+      if (Number.isFinite(quoteMs) && quoteMs < minMs) minMs = quoteMs;
+    }
+  }
+  return new Date(minMs).toISOString();
+}
+
+/** 换绑前置校验（事务外与事务内共用）：拒绝已受理/过期/不可换绑状态、旧格式、重复或无效 operationId，避免白打 Flow UDS。 */
+export function assertRebindPreconditions(
   db: AgentDatabase,
   now: string,
   scope: { ownerId: string; conversationId: string },
   proposal: ProposalRow,
   changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"],
   catalog: QuoteCatalog,
-  probes?: Map<string, RenderFileProbe>,
-  flowQuotes?: Map<string, ExternalMembershipQuote>,
-): ProposalRow {
+): { previous: ProductionSpec; changeByOpId: Map<string, (typeof changes)[number]> } {
   if (proposal.accepted_run_id || proposal.state === "accepted") {
     throw new AgentError("PROPOSAL_STALE", "提案已受理执行，不能再更换本次模型。");
   }
@@ -2218,6 +2228,22 @@ export function applyRebindProposal(
     if (!existing) throw new AgentError("INVALID_INPUT", `提案中不存在操作 ${operationId}。`);
     if (existing.kind === "render") throw new AgentError("INVALID_INPUT", "本地合成操作不能绑定生成模型。");
   }
+  return { previous, changeByOpId };
+}
+
+// 提案内确定性换绑与重报价（0.1.61）：不经过文本大模型，按原提案摘要锁定作品、输入修订、未改镜头与交付目标；
+// 仅允许更新用户明确指定的媒体操作绑定与配音音色，在同一事务内重算精确报价与新 digest。
+export function applyRebindProposal(
+  db: AgentDatabase,
+  now: string,
+  scope: { ownerId: string; conversationId: string },
+  proposal: ProposalRow,
+  changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"],
+  catalog: QuoteCatalog,
+  probes?: Map<string, RenderFileProbe>,
+  flowQuotes?: Map<string, ExternalMembershipQuote>,
+): ProposalRow {
+  const { previous, changeByOpId } = assertRebindPreconditions(db, now, scope, proposal, changes, catalog);
 
   const preservedFlowQuotes = new Map<string, ExternalMembershipQuote>(flowQuotes);
   const requestedOperations: OperationRequest[] = previous.operations.map((op): OperationRequest => {
@@ -2255,10 +2281,12 @@ export function applyRebindProposal(
     }
     if (mediaOp.kind === "music") {
       if (change.voiceId !== undefined) throw new AgentError("INVALID_INPUT", "音乐操作不接受配音音色参数。");
+      const { outputCount: _outputCount, ...musicParams } = mediaOp.parameters;
       return {
         ...mediaOp,
         model: change.model,
         maxCreateAttempts,
+        parameters: change.model.providerId === "flow-browser" ? mediaOp.parameters : musicParams,
       };
     }
     if (mediaOp.kind === "video") {
@@ -2268,11 +2296,14 @@ export function applyRebindProposal(
       if (resolution.toLowerCase() === "720p") {
         resolution = change.model.providerId === "wan" ? "720P" : "720p";
       }
+      const { outputCount: _outputCount, ...videoParams } = mediaOp.parameters;
       return {
         ...mediaOp,
         model: change.model,
         maxCreateAttempts,
-        parameters: { ...mediaOp.parameters, resolution },
+        parameters: change.model.providerId === "flow-browser"
+          ? { ...mediaOp.parameters, resolution }
+          : { ...videoParams, resolution },
       };
     }
     if (change.voiceId !== undefined) throw new AgentError("INVALID_INPUT", "图片操作不接受音色参数。");
@@ -2372,8 +2403,17 @@ export function applyRebindProposal(
     requestSource: value.requestSource,
     operations: value.operations.map(op => {
       if (!changeByOpId.has(op.operationId)) {
-        const { quotePerAttempt: _q, priceKind: _p, ...untouched } = op;
-        return untouched;
+        const { quotePerAttempt: _q, priceKind: _p, ...rest } = op;
+        // 未改的 Flow 操作若旧报价过期被一并刷新，externalQuote 与页面返回的 outputCount 属于报价元数据而非范围变更。
+        if (rest.kind === "video" || rest.kind === "music") {
+          const { externalQuote: _eq, ...mediaUntouched } = rest;
+          if (rest.model.providerId === "flow-browser") {
+            const { outputCount: _oc, ...params } = mediaUntouched.parameters;
+            return { ...mediaUntouched, parameters: params };
+          }
+          return mediaUntouched;
+        }
+        return rest;
       }
       return {
         operationId: op.operationId,
@@ -2407,9 +2447,11 @@ export function applyRebindProposal(
   const disclosure = buildPriceDisclosure(resolved, catalog, durationBounds, durationVerified);
   const nextDigest = digestOf(resolved);
   const nextRevision = proposal.revision + 1;
+  const hasFlowOp = resolved.operations.some(op => (op.kind === "video" || op.kind === "music") && op.model.providerId === "flow-browser");
+  const nextExpiresAt = hasFlowOp ? clampedProposalExpiresAt(now, resolved.operations) : proposal.expires_at;
   db.prepare(
-    "UPDATE proposals SET digest = ?, spec_json = ?, state = 'ready', price_disclosure = ?, revision = ?, updated_at = ? WHERE id = ?",
-  ).run(nextDigest, canonicalJson(resolved), disclosure, nextRevision, now, proposal.id);
+    "UPDATE proposals SET digest = ?, spec_json = ?, state = 'ready', price_disclosure = ?, expires_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+  ).run(nextDigest, canonicalJson(resolved), disclosure, nextExpiresAt, nextRevision, now, proposal.id);
   insertEvent(db, now, {
     conversationId: scope.conversationId,
     ownerId: scope.ownerId,

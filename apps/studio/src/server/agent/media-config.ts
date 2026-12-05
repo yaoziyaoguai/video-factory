@@ -1014,7 +1014,7 @@ export function rangedVideoModelView(binding: ModelBinding, displayName: string,
       resolutions: [video.resolution],
       aspectRatios: imageFeats.length > 0 ? ["16:9", "9:16", "1:1"] : [video.aspectRatio],
       requiresFirstFrame: false,
-      supportsReferenceImages: imageFeats.includes("reference-images"),
+      supportsReferenceImages: imageFeats.includes("subject-ref") || imageFeats.includes("first-last-frame"),
       audioModes: [...video.audioModes] as ["none" | "native", ...("none" | "native")[]],
     },
   };
@@ -1208,7 +1208,8 @@ export function flowVideoModelView(profile: FlowVideoProfile, binding: ModelBind
       resolutions: [...profile.video.resolutions] as [string, ...string[]],
       aspectRatios: [...profile.video.aspectRatios] as ["16:9" | "9:16" | "1:1", ...("16:9" | "9:16" | "1:1")[]],
       requiresFirstFrame: false,
-      supportsReferenceImages: true,
+      // flow_browser_ui.py 提交阶段尚不支持实名参考图/首尾帧槽位上传，如实标 false 避免前端误放行。
+      supportsReferenceImages: false,
       audioModes: [...profile.video.audioModes] as ["none" | "native", ...("none" | "native")[]],
     },
   };

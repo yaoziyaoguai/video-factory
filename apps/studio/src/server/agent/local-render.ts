@@ -9,6 +9,7 @@ import path from "node:path";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
 import type { CodeProjectParameters, CreativeProjectContent, ExecutionInput, ExecutionObservation, MediaContent, RecoveryQuery } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
+import { AgentError } from "./errors.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import type { CreativeRunner } from "./creative-runner.js";
 import { assertCreativeFileFits, codeProjectInputPath } from "./creative-runner.js";
@@ -607,10 +608,15 @@ export class LocalRenderPort implements MediaExecutionPort {
     const run = runRow(this.db, query.runId);
     const receipt = attemptOutput(this.db, query.attemptId);
     if (receipt?.blob_id && receipt.digest) {
-      const blob = this.blobs.get(run.owner_id, receipt.blob_id);
-      if (blob.digest === receipt.digest) {
-        try { this.blobs.verify(blob); return this.succeeded(query.attemptId, blob.id, blob.digest, blob.mime_type); }
-        catch { /* 成品文件缺失：如实返回未知，等待人工核对。 */ }
+      try {
+        const blob = this.blobs.get(run.owner_id, receipt.blob_id);
+        if (blob.digest === receipt.digest) {
+          this.blobs.verify(blob);
+          return this.succeeded(query.attemptId, blob.id, blob.digest, blob.mime_type);
+        }
+      } catch (error) {
+        // 成品已归档或物理文件缺失：如实继续恢复/返回未知，等待人工核对。
+        if (!(error instanceof AgentError)) throw error;
       }
     }
     if (receipt?.exit_kind === "failed") return this.terminal(query.attemptId, "failed", receipt.detail ?? "本地渲染未成功。");
@@ -657,8 +663,12 @@ export class LocalRenderPort implements MediaExecutionPort {
     const receipt = attemptOutput(this.db, query.attemptId);
     if (receipt?.exit_kind === "terminated") return this.terminal(query.attemptId, "cancelled", "本地渲染进程已停止。");
     if (receipt?.exit_kind === "completed" && receipt.blob_id && receipt.digest) {
-      const blob = this.blobs.get(runRow(this.db, query.runId).owner_id, receipt.blob_id);
-      return this.succeeded(query.attemptId, receipt.blob_id, receipt.digest, blob.mime_type);
+      try {
+        const blob = this.blobs.get(runRow(this.db, query.runId).owner_id, receipt.blob_id);
+        return this.succeeded(query.attemptId, receipt.blob_id, receipt.digest, blob.mime_type);
+      } catch (error) {
+        if (!(error instanceof AgentError)) throw error;
+      }
     }
     return this.stableUnknown(query.attemptId, "本地渲染已发出停止信号，结果尚未核实。");
   }
