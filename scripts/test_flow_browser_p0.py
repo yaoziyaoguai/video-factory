@@ -4669,6 +4669,83 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         self.assertEqual(quote_res.credits, 5)
         self.assertEqual(quote_res.observed_balance, 30650)
 
+    def test_quote_flow_video_exits_stranded_asset_detail_route(self) -> None:
+        from scripts.flow_browser_contract import UiQuoteRequest
+
+        project = "flow.google.com/project/sail"
+        detail_url = f"{project}/edit/asset123"
+        back = {"index": 1, "role": "button", "name": "返回按钮，用于前往上一页", "text": "", "states": ["enabled", "sensitive"]}
+        settings_trigger = {"index": 2, "role": "button", "name": "设置触发器", "text": "视频 · 720p · 8 秒x1", "states": ["enabled", "sensitive"]}
+        video_radio = {"index": 3, "role": "radio button", "name": "视频", "text": "视频", "states": ["enabled", "checked"]}
+        aspect_radio = {"index": 4, "role": "radio button", "name": "16:9", "text": "16:9", "states": ["enabled", "checked"]}
+        res_radio = {"index": 5, "role": "radio button", "name": "720p", "text": "720p", "states": ["enabled", "checked"]}
+        count_radio = {"index": 6, "role": "radio button", "name": "x1", "text": "x1", "states": ["enabled", "checked"]}
+        model_btn = {"index": 7, "role": "button", "name": "选择模型系列", "text": "Omni 1.2 Flash", "states": ["enabled", "sensitive", "showing"]}
+        model_opt = {"index": 8, "role": "menu item", "name": "Omni 1.2 Flash", "text": "Omni 1.2 Flash", "states": ["enabled", "sensitive", "showing", "visible"], "in_menu": True}
+        account = {"index": 9, "role": "button", "name": "账号详情", "text": "", "states": ["enabled", "sensitive"]}
+        close_acct = {"index": 10, "role": "button", "name": "关闭账号面板", "text": "", "states": ["enabled", "sensitive"]}
+
+        stranded_detail = {
+            "address_url": detail_url,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["返回按钮，用于前往上一页", "完成场景编辑", "描述如何编辑此视频…"],
+            "cards": [],
+            "controls": [back],
+        }
+        grid_home = {
+            "address_url": project,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Flow", "视频 · 720p · 8 秒x1"],
+            "cards": [],
+            "controls": [settings_trigger, account],
+        }
+        popover_open = {
+            "address_url": project,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["模式", "视频", "模型", "Omni 1.2 Flash", "视频分辨率", "720p", "时长", "8 秒", "时长 8 秒 生成将消耗", "生成将消耗", "24 个点数", "x1"],
+            "cards": [],
+            "controls": [video_radio, model_btn, aspect_radio, res_radio, count_radio, account],
+        }
+        family_menu_open = {
+            "address_url": project,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Omni 1.2 Flash"],
+            "cards": [],
+            "controls": [video_radio, model_btn, model_opt],
+        }
+        acct_open = {
+            "address_url": project,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["账号详情", "AI 积分余额", "25,050 个 Google Flow 点数"],
+            "cards": [],
+            "controls": [close_acct],
+        }
+
+        clicked: list[str] = []
+        snaps = iter([stranded_detail, grid_home, popover_open, family_menu_open, popover_open, grid_home, acct_open, grid_home])
+        req = UiQuoteRequest(
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt="Calm sunlit mountain lake",
+            parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none"},
+            output_count=1,
+        )
+        with (
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted: next(snaps)),
+            mock.patch.object(self.driver, "_click_control", side_effect=lambda ctrl, *, not_submitted: clicked.append(str(ctrl.get("name", "")))),
+            mock.patch.object(self.driver, "_press_escape"),
+        ):
+            res = self.driver.quote(req)
+
+        self.assertEqual(res.credits, 24)
+        self.assertEqual(res.observed_balance, 25050)
+        self.assertEqual(clicked[0], "返回按钮，用于前往上一页")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

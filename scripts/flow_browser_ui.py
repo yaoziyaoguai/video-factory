@@ -2430,11 +2430,19 @@ class OfficialFlowUiDriver:
 
         # 1) 通过 Chat settings -> Instrument 核实或切换目标 Lyria 模型（拒绝 Lite/退役型号）
         chat_settings_btn = _ctrl_by_name(snap, "chat settings", ("button", "push button"))
+        if (
+            chat_settings_btn is None
+            and _ctrl_by_name(snap, "toggle compose panel", ("button", "push button", "toggle button")) is not None
+        ):
+            # 冷切到 Flow Music 标签时 Producer 底部栏可能晚于顶栏水合，短暂重试一次再读。
+            time.sleep(0.4)
+            snap = self._snapshot(not_submitted=True)
+            chat_settings_btn = _ctrl_by_name(snap, "chat settings", ("button", "push button"))
         if chat_settings_btn is not None:
             self._click_control(chat_settings_btn, not_submitted=True)
             menu_snap = snap
             inst_item: Mapping[str, Any] | None = None
-            deadline = time.monotonic() + 1.4
+            deadline = time.monotonic() + 2.5
             while True:
                 time.sleep(0.15)
                 menu_snap = self._snapshot(not_submitted=True)
@@ -2451,7 +2459,7 @@ class OfficialFlowUiDriver:
                             break
                 if verified_model_label is None:
                     self._click_control(inst_item, not_submitted=True)
-                    sub_deadline = time.monotonic() + 1.4
+                    sub_deadline = time.monotonic() + 2.5
                     sub_snap = menu_snap
                     target_opt: Mapping[str, Any] | None = None
                     while True:
@@ -2652,9 +2660,19 @@ class OfficialFlowUiDriver:
             # 仅当同时具备正文与可交互控件时视作已水合，空白或 loading 页仍继续等待。
             return len(cur_snap.get("texts", [])) >= 3 and len(cur_snap.get("controls", [])) >= 3
 
+        def _exit_detail_if_needed(cur_snap: dict[str, Any]) -> dict[str, Any]:
+            # 若上轮或人工操作将 Flow 视频标签留在 `/project/<pid>/edit/<aid>` 场景编辑页，自动点返回回到项目主网格后再核价/提交。
+            if channel == "flow_video" and valid_project_id is None:
+                route = _project_route(cur_snap)
+                if route is not None and route[1]:
+                    cur_snap = self._return_from_asset_detail_to_project_grid(
+                        cur_snap, project_id=route[0], not_submitted=not_submitted
+                    )
+            return cur_snap
+
         snap = self._snapshot(not_submitted=not_submitted)
         if preserve_if_same_origin and _snap_on_target(snap) and _snap_ready(snap):
-            return self._dismiss_whats_new_modal(snap, channel=channel, not_submitted=not_submitted)
+            return self._dismiss_whats_new_modal(_exit_detail_if_needed(snap), channel=channel, not_submitted=not_submitted)
 
         # 跨渠道切换优先复用已打开的目标渠道标签（如已有项目页标签），避免重复新开首页标签
         if preserve_if_same_origin:
@@ -2672,7 +2690,9 @@ class OfficialFlowUiDriver:
                     time.sleep(0.2)
                     tab_snap = self._snapshot(not_submitted=not_submitted)
                     if _snap_on_target(tab_snap) and _snap_ready(tab_snap):
-                        return self._dismiss_whats_new_modal(tab_snap, channel=channel, not_submitted=not_submitted)
+                        return self._dismiss_whats_new_modal(
+                            _exit_detail_if_needed(tab_snap), channel=channel, not_submitted=not_submitted
+                        )
                     if not clicked_bbox and has_valid_bbox and (time.monotonic() - tab_start) >= 0.6:
                         self._click_bbox(bbox, not_submitted=not_submitted)
                         clicked_bbox = True
@@ -2707,9 +2727,13 @@ class OfficialFlowUiDriver:
                 and (_snap_on_target(last_snap) or _is_google_auth_url(cur))
             ):
                 if not last_snap.get("doc_busy") and (len(last_snap.get("texts", [])) >= 1 or _is_google_auth_url(cur)):
-                    return self._dismiss_whats_new_modal(last_snap, channel=channel, not_submitted=not_submitted)
+                    return self._dismiss_whats_new_modal(
+                        _exit_detail_if_needed(last_snap), channel=channel, not_submitted=not_submitted
+                    )
                 if (time.monotonic() - nav_start) >= 1.5 and _snap_ready(last_snap):
-                    return self._dismiss_whats_new_modal(last_snap, channel=channel, not_submitted=not_submitted)
+                    return self._dismiss_whats_new_modal(
+                        _exit_detail_if_needed(last_snap), channel=channel, not_submitted=not_submitted
+                    )
         raw_final_url = last_snap.get("address_url")
         final_url = raw_final_url if isinstance(raw_final_url, str) else ""
         if (
@@ -2718,7 +2742,9 @@ class OfficialFlowUiDriver:
             or not (_snap_on_target(last_snap) or _is_google_auth_url(final_url))
         ):
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
-        return self._dismiss_whats_new_modal(last_snap, channel=channel, not_submitted=not_submitted)
+        return self._dismiss_whats_new_modal(
+            _exit_detail_if_needed(last_snap), channel=channel, not_submitted=not_submitted
+        )
 
     def _ensure_settings_and_apply_parameters(
         self,
