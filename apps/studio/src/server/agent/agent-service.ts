@@ -23,7 +23,7 @@ import type {
   FreeServiceSettings, FreeServiceSettingsDirectory, SaveFreeServiceSettingsReceipt, ImportedSettings, ProductionSpec,
   CreationBinding, ReviewApprovalHistoryPage, ReviewApprovalHistoryItem,
 } from "../../shared/agent/generated/contracts.js";
-import type { AgentDatabase } from "./db.js";
+import { stmt, type AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { type EventHub, insertEvent, maxEventSeq, readEventsAfter, toBusinessEventPayload } from "./event-log.js";
 import { decodeEventCursor, decodeListCursor, decodePhasedPos, encodeEventCursor, encodeListCursor, encodePhasedPos } from "./paging.js";
@@ -37,8 +37,8 @@ import {
   stopQueuedRequest, storeCommandReceipt, touchConversation, type RequestRow,
 } from "./conversation-store.js";
 import {
-  feedbackNote, getArtifactRow, getProposalRow, getRevisionRow, insertRevision, listArtifactRows, listProposalRows,
-  maxArtifactSeq, maxProposalSeq, rowToArtifactHead, rowToArtifactRevision, rowToProposal, productionAudioFacts,
+  acceptanceBlockerFor, feedbackNote, getArtifactRow, getProposalRow, getRevisionRow, insertRevision, listArtifactRows, listProposalRows,
+  maxArtifactSeq, maxProposalSeq, projectProposal, rowToArtifactHead, rowToArtifactRevision, rowToProposal, productionAudioFacts,
   bindReviewedVideoImages, applyPrepareProposal, applyRebindProposal, assertRebindPreconditions, requirePaidProduction, sweepExpiredProposals, invalidateLegacyNarrationProposals, hasProductionLock, NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
   type QuoteCatalog, type RenderFileProbe,
 } from "./artifact-store.js";
@@ -58,7 +58,7 @@ import {
   saveNewsNowServiceSettings, saveEdgeTtsServiceSettings,
 } from "./free-service-settings.js";
 import type { CleanupStorage, FrameHealth, SaveEdgeTtsSettings, SaveKeylessServiceSettings, SaveNewsNowSettings, SavePexelsSettings } from "../../shared/agent/generated/contracts.js";
-import { runRow, toRun, runSegments, type RunRow } from "./production-store.js";
+import { batchToRuns, runRow, runSegments, type RunRow } from "./production-store.js";
 import { getScopedRunRow } from "./production-index.js";
 import { retainedVideoMaterials } from "./library-materials.js";
 
@@ -182,7 +182,7 @@ export class AgentService {
   private async mutateSkillPackage(action: "install" | "remove", value: string) {
     const packages = this.options.skillPackages;
     if (!packages) throw new AgentError("CAPABILITY_UNAVAILABLE", "当前入口没有 Skill 包管理能力。");
-    if (packages.mutation || packages.refreshing || this.options.db.prepare("SELECT 1 FROM requests WHERE state IN ('queued','running') LIMIT 1").get()) {
+    if (packages.mutation || packages.refreshing || stmt(this.options.db, "SELECT 1 FROM requests WHERE state IN ('queued','running') LIMIT 1").get()) {
       throw new AgentError("RUN_BUSY", "当前对话还在处理，完成后再操作 Skill。", { retryAction: "wait" });
     }
     const source = action === "install" ? value : packages.configuredPackage(value)?.source ?? value;
@@ -371,17 +371,18 @@ export class AgentService {
   snapshot(ownerId: string, conversationId: string): Snapshot {
     return this.options.db.transaction(() => {
       const conversation = rowToConversation(requireConversation(this.options.db, ownerId, conversationId));
-      const messages = this.messagePage(ownerId, conversationId, undefined, PAGE_SIZE);
-      const artifacts = this.artifactPage(ownerId, conversationId, undefined, PAGE_SIZE);
-      const proposals = this.proposalPage(ownerId, conversationId, undefined, PAGE_SIZE);
+      const watermarkSeq = maxEventSeq(this.options.db, conversationId);
+      const messages = this.messagePage(ownerId, conversationId, undefined, PAGE_SIZE, watermarkSeq);
+      const artifacts = this.artifactPage(ownerId, conversationId, undefined, PAGE_SIZE, watermarkSeq);
+      const proposals = this.proposalPage(ownerId, conversationId, undefined, PAGE_SIZE, watermarkSeq);
       // 作品首页与翻页共用 workPage：快照返回最新 50 件 + worksNextCursor，更早的按需续拉，
       // 而不是把 50 当作总数——长会话里最早的作品（搜索目标）仍可达。
-      const works = this.workPage(conversationId, undefined, 50);
+      const works = this.workPage(conversationId, undefined, 50, watermarkSeq);
       return {
         conversation,
-        eventCursor: encodeEventCursor(conversationId, maxEventSeq(this.options.db, conversationId)),
+        eventCursor: encodeEventCursor(conversationId, watermarkSeq),
         messages, artifacts, proposals,
-        runs: this.runPage(conversationId, undefined, PAGE_SIZE),
+        runs: this.runPage(conversationId, undefined, PAGE_SIZE, watermarkSeq),
         activeRequestId: activeRequestId(this.options.db, conversationId),
         works: works.items,
         worksNextCursor: works.nextCursor,
@@ -413,7 +414,7 @@ export class AgentService {
     if (!work || !item) throw new AgentError("NOT_FOUND", "没有找到这个审阅事项。");
     const sources = [item.draft, item.approved].filter(source => source !== null);
     // 意见可能早已翻出聊天窗口。按原始绑定查整条历史；旧修订没有绑定时用该事项的稿件或聊天来源。
-    const latest = this.options.db.prepare(`SELECT m.id FROM messages m
+    const latest = stmt(this.options.db, `SELECT m.id FROM messages m
       LEFT JOIN artifact_revisions r ON r.id = json_extract(m.target_json, '$.revisionId')
       WHERE m.conversation_id = ? AND m.owner_id = ? AND m.feedback_json IS NOT NULL
         AND COALESCE(json_extract(m.feedback_json, '$.workId'), json_extract(m.target_json, '$.workId'), json_extract(r.creation_binding_json, '$.workId')) = ?
@@ -435,8 +436,8 @@ export class AgentService {
     const page = cursor === undefined ? null : decodeListCursor(cursor, scope, "review_approvals");
     const filter = "owner_id = ? AND subject_scope = 'work_item' AND work_id = ? AND group_id = ? AND item_id = ?";
     const args = [ownerId, workId, groupId, itemId];
-    const watermark = page?.w ?? (this.options.db.prepare(`SELECT COALESCE(MAX(rowid),0) AS seq FROM work_review_confirmations WHERE ${filter}`).get(...args) as { seq: number }).seq;
-    const rows = this.options.db.prepare(`SELECT rowid AS seq, id, subject_json, action, created_at,
+    const watermark = page?.w ?? (stmt(this.options.db, `SELECT COALESCE(MAX(rowid),0) AS seq FROM work_review_confirmations WHERE ${filter}`).get(...args) as { seq: number }).seq;
+    const rows = stmt(this.options.db, `SELECT rowid AS seq, id, subject_json, action, created_at,
       (SELECT revision_number FROM artifact_revisions WHERE id = json_extract(subject_json, '$.revisionId')
         AND artifact_id = json_extract(subject_json, '$.artifactId')) AS revision_number FROM work_review_confirmations
       WHERE ${filter} AND rowid <= ? AND rowid < ? ORDER BY rowid DESC LIMIT 21`).all(...args, watermark, page?.p ?? watermark + 1) as {
@@ -478,12 +479,12 @@ export class AgentService {
     return this.workPage(conversationId, cursor, boundedPageSize(limit));
   }
 
-  private messagePage(ownerId: string, conversationId: string, cursor: string | undefined, pageSize: number): MessagePage {
+  private messagePage(ownerId: string, conversationId: string, cursor: string | undefined, pageSize: number, preloadedWatermark?: number): MessagePage {
     void ownerId;
-    const beforeSeq = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "messages").p;
-    const fetched = listMessageRows(this.options.db, conversationId, pageSize + 1, beforeSeq);
+    const decoded = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "messages");
+    const fetched = listMessageRows(this.options.db, conversationId, pageSize + 1, decoded?.p);
     const rows = fetched.slice(0, pageSize);
-    const watermark = cursor === undefined ? maxEventSeq(this.options.db, conversationId) : decodeListCursor(cursor, conversationId, "messages").w;
+    const watermark = decoded !== undefined ? decoded.w : (preloadedWatermark ?? maxEventSeq(this.options.db, conversationId));
     return {
       items: rows.map(rowToMessage),
       nextCursor: pageCursor(fetched, pageSize, { v: 1, c: conversationId, k: "messages", w: watermark }),
@@ -514,7 +515,7 @@ export class AgentService {
     const newPos = before === null ? null : before.phase === 0 ? before.rowId : 0;
     const legacyPos = before?.phase === 1 ? before.rowId : null;
     const db = this.options.db;
-    const fetched = db.prepare(`
+    const fetched = stmt(db, `
       SELECT * FROM (
         SELECT 0 AS src, rowid AS pos, conversation_id, work_id, subject_json, source_id, created_at
         FROM work_review_confirmations
@@ -574,7 +575,7 @@ export class AgentService {
     const retained = retainedVideoMaterials(db, ownerId, subject);
     const producer = retained.producer;
     if (producer) {
-      const run = db.prepare("SELECT id, proposal_id FROM production_runs WHERE id = ? AND owner_id = ?")
+      const run = stmt(db, "SELECT id, proposal_id FROM production_runs WHERE id = ? AND owner_id = ?")
         .get(producer.runId, ownerId) as { id: string; proposal_id: string | null } | undefined;
       if (run) {
         const audio = productionAudioFacts(db, { ...producer.spec,
@@ -591,7 +592,7 @@ export class AgentService {
             if (binding?.source) content = binding.source;
           }
         }
-        originMessageId = (db.prepare(`
+        originMessageId = (stmt(db, `
           SELECT m.id FROM messages m
           WHERE m.owner_id = ? AND m.conversation_id = ? AND m.role = 'system_notice'
             AND EXISTS (SELECT 1 FROM json_each(m.references_json, '$.runIds') je WHERE je.value = ?)
@@ -620,7 +621,7 @@ export class AgentService {
         const content = projectRevision ? JSON.parse(projectRevision.content_json) as { format?: string; files?: { relativePath: string; blobId: string }[] } : null;
         if (content?.format !== "project") continue;
         for (const file of content.files ?? []) {
-          const blob = db.prepare("SELECT mime_type, size_bytes FROM production_blobs WHERE id=? AND owner_id=?")
+          const blob = stmt(db, "SELECT mime_type, size_bytes FROM production_blobs WHERE id=? AND owner_id=?")
             .get(file.blobId, ownerId) as { mime_type: string; size_bytes: number } | undefined;
           if (blob) projectFiles.push({ project: { artifactId: projectRef.artifactId, revisionId: projectRef.revisionId },
             relativePath: file.relativePath, mimeType: blob.mime_type, blobId: file.blobId, sizeBytes: blob.size_bytes });
@@ -639,12 +640,12 @@ export class AgentService {
     };
   }
 
-  private artifactPage(ownerId: string, conversationId: string, cursor: string | undefined, pageSize: number) {
+  private artifactPage(ownerId: string, conversationId: string, cursor: string | undefined, pageSize: number, preloadedWatermark?: number) {
     void ownerId;
-    const beforeSeq = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "artifacts").p;
-    const fetched = listArtifactRows(this.options.db, conversationId, pageSize + 1, beforeSeq);
+    const decoded = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "artifacts");
+    const fetched = listArtifactRows(this.options.db, conversationId, pageSize + 1, decoded?.p);
     const rows = fetched.slice(0, pageSize);
-    const watermark = cursor === undefined ? maxEventSeq(this.options.db, conversationId) : decodeListCursor(cursor, conversationId, "artifacts").w;
+    const watermark = decoded !== undefined ? decoded.w : (preloadedWatermark ?? maxEventSeq(this.options.db, conversationId));
     return {
       items: withStandaloneApprovals(this.options.db, rows.map(rowToArtifactHead)),
       nextCursor: pageCursor(fetched, pageSize, { v: 1, c: conversationId, k: "artifacts", w: watermark }),
@@ -652,38 +653,72 @@ export class AgentService {
     };
   }
 
-  private proposalPage(ownerId: string, conversationId: string, cursor: string | undefined, pageSize: number): ProposalPage {
+  private proposalPage(ownerId: string, conversationId: string, cursor: string | undefined, pageSize: number, preloadedWatermark?: number): ProposalPage {
     void ownerId;
-    const beforeSeq = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "proposals").p;
-    const fetched = listProposalRows(this.options.db, conversationId, pageSize + 1, beforeSeq);
+    const decoded = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "proposals");
+    const fetched = listProposalRows(this.options.db, conversationId, pageSize + 1, decoded?.p);
     const rows = fetched.slice(0, pageSize);
-    const watermark = cursor === undefined ? maxEventSeq(this.options.db, conversationId) : decodeListCursor(cursor, conversationId, "proposals").w;
+    const watermark = decoded !== undefined ? decoded.w : (preloadedWatermark ?? maxEventSeq(this.options.db, conversationId));
     const catalog = rows.length ? this.options.catalog() : undefined;
     const now = rows.length ? this.options.clock() : undefined;
+    const parsed = rows.map(row => ({ row, spec: JSON.parse(row.spec_json) as ProductionSpec }));
+    const audioRunIds: string[] = [];
+    for (const { row, spec } of parsed) {
+      const finalOp = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
+      if (finalOp?.kind === "render" && finalOp.parameters.assembly === "mixed_concat" && row.accepted_run_id) {
+        audioRunIds.push(row.accepted_run_id);
+      }
+    }
+    const runOrderById = new Map<string, number>();
+    if (audioRunIds.length > 0) {
+      for (const entry of stmt(this.options.db, "SELECT id, rowid AS ordinal FROM production_runs WHERE id IN (SELECT value FROM json_each(?))")
+        .all(JSON.stringify([...new Set(audioRunIds)])) as { id: string; ordinal: number }[]) {
+        runOrderById.set(entry.id, entry.ordinal);
+      }
+    }
+    const items = parsed.map(({ row, spec }) => {
+      const finalOp = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
+      let audioSummary: Proposal["audioSummary"];
+      if (finalOp?.kind === "render" && finalOp.parameters.assembly === "mixed_concat") {
+        let runOrder = Number.MAX_SAFE_INTEGER;
+        if (row.accepted_run_id) {
+          const ordinal = runOrderById.get(row.accepted_run_id);
+          if (ordinal === undefined) throw new Error(`Missing production_run ${row.accepted_run_id} for proposal ${row.id}`);
+          runOrder = ordinal;
+        }
+        audioSummary = productionAudioFacts(this.options.db, spec, runOrder).audioSummary;
+      }
+      const blocker = catalog && row.state === "ready"
+        ? acceptanceBlockerFor(this.options.db, row.owner_id, row, catalog, now)
+        : null;
+      return projectProposal(row, spec, audioSummary, blocker);
+    });
     return {
-      items: rows.map(row => rowToProposal(row, this.options.db, catalog, now)),
+      items,
       nextCursor: pageCursor(fetched, pageSize, { v: 1, c: conversationId, k: "proposals", w: watermark }),
       watermark: encodeEventCursor(conversationId, watermark),
     };
   }
 
-  private runPage(conversationId: string, cursor: string | undefined, limit: number): RunPage {
-    const before = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "runs").p;
+  private runPage(conversationId: string, cursor: string | undefined, limit: number, preloadedWatermark?: number): RunPage {
+    const decoded = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "runs");
+    const before = decoded?.p;
     const rows = (before === undefined
-      ? this.options.db.prepare("SELECT * FROM production_runs WHERE conversation_id=? ORDER BY created_seq DESC LIMIT ?").all(conversationId, limit + 1)
-      : this.options.db.prepare("SELECT * FROM production_runs WHERE conversation_id=? AND created_seq<? ORDER BY created_seq DESC LIMIT ?").all(conversationId, before, limit + 1)) as RunRow[];
+      ? stmt(this.options.db, "SELECT rowid AS _rowid, * FROM production_runs WHERE conversation_id=? ORDER BY created_seq DESC LIMIT ?").all(conversationId, limit + 1)
+      : stmt(this.options.db, "SELECT rowid AS _rowid, * FROM production_runs WHERE conversation_id=? AND created_seq<? ORDER BY created_seq DESC LIMIT ?").all(conversationId, before, limit + 1)) as (RunRow & { _rowid: number })[];
+    const watermark = decoded !== undefined ? decoded.w : (preloadedWatermark ?? maxEventSeq(this.options.db, conversationId));
     return {
-      items: rows.slice(0, limit).map(row => toRun(this.options.db, row)),
-      nextCursor: pageCursor(rows, limit, { v: 1, c: conversationId, k: "runs", w: maxEventSeq(this.options.db, conversationId) }),
-      watermark: encodeEventCursor(conversationId, maxEventSeq(this.options.db, conversationId)),
+      items: batchToRuns(this.options.db, rows.slice(0, limit)),
+      nextCursor: pageCursor(rows, limit, { v: 1, c: conversationId, k: "runs", w: watermark }),
+      watermark: encodeEventCursor(conversationId, watermark),
     };
   }
 
   // works 页位置是插入序 rowid（表没有 created_seq），游标单独构造；watermark 语义与其他集合一致。
-  private workPage(conversationId: string, cursor: string | undefined, limit: number): WorkPage {
-    const before = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "works").p;
-    const watermark = cursor === undefined ? maxEventSeq(this.options.db, conversationId) : decodeListCursor(cursor, conversationId, "works").w;
-    const { rows, nextBeforeRowid } = listWorkPageRows(this.options.db, conversationId, limit, before);
+  private workPage(conversationId: string, cursor: string | undefined, limit: number, preloadedWatermark?: number): WorkPage {
+    const decoded = cursor === undefined ? undefined : decodeListCursor(cursor, conversationId, "works");
+    const watermark = decoded !== undefined ? decoded.w : (preloadedWatermark ?? maxEventSeq(this.options.db, conversationId));
+    const { rows, nextBeforeRowid } = listWorkPageRows(this.options.db, conversationId, limit, decoded?.p);
     return {
       items: batchWorkProjections(this.options.db, rows),
       nextCursor: nextBeforeRowid === null ? null : encodeListCursor({ v: 1, c: conversationId, k: "works", p: nextBeforeRowid, w: watermark }),
@@ -782,8 +817,8 @@ export class AgentService {
         target: null, skillId: queues ? input.skillId : null, modelId: binding?.modelId ?? null,
         queueSeq: nextQueueSeq(this.options.db, conversationId), messageId,
       });
-      if (binding) this.options.db.prepare("UPDATE requests SET model_binding_json=? WHERE id=?").run(JSON.stringify(binding), requestId);
-      else this.options.db.prepare("UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
+      if (binding) stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(JSON.stringify(binding), requestId);
+      else stmt(this.options.db, "UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
       const scope = { ownerId, conversationId }, origin = { kind: "user_message" as const, messageId };
       if ("kind" in confirmation) {
         if (confirmation.kind === "adopt_preview") adoptPreview(this.options.db, now, scope, confirmation, origin);
@@ -849,7 +884,7 @@ export class AgentService {
         queueSeq: nextQueueSeq(this.options.db, conversationId),
         messageId,
       });
-      this.options.db.prepare("UPDATE requests SET model_binding_json=? WHERE id=?").run(JSON.stringify(binding), requestId);
+      stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(JSON.stringify(binding), requestId);
       const row = getRequestRow(this.options.db, ownerId, requestId)!;
       const receipt = requestReceipt(row, false);
       storeCommandReceipt(this.options.db, now, {
@@ -874,7 +909,7 @@ export class AgentService {
     for (const selection of selections) {
       const videoArtifact = getArtifactRow(db, ownerId, selection.sourceVideo.artifactId);
       if (!videoArtifact) throw new AgentError("NOT_FOUND", "没有找到这件作品库视频。");
-      const confirmed = db.prepare(`
+      const confirmed = stmt(db, `
         SELECT 1 AS ok FROM (
           SELECT subject_json FROM work_review_confirmations WHERE owner_id=? AND action='finalize_video'
           UNION ALL
@@ -921,7 +956,7 @@ export class AgentService {
         const content = revision ? JSON.parse(revision.content_json) as { format?: string; files?: { relativePath: string; blobId: string }[] } : null;
         const file = content?.format === "project" ? content.files?.find(item => item.relativePath === picked.relativePath) : undefined;
         if (!file) throw new AgentError("INVALID_INPUT", "所选文件不在定稿封存工程清单里。");
-        const blob = db.prepare("SELECT digest, mime_type, duration_ms FROM production_blobs WHERE id=? AND owner_id=?")
+        const blob = stmt(db, "SELECT digest, mime_type, duration_ms FROM production_blobs WHERE id=? AND owner_id=?")
           .get(file.blobId, ownerId) as { digest: string; mime_type: string; duration_ms: number | null } | undefined;
         if (!blob) throw new AgentError("INVALID_INPUT", "所选工程文件已不存在。");
         if (blob.mime_type === "video/mp4" || blob.mime_type === "video/webm" || blob.mime_type === "image/png"
@@ -949,7 +984,7 @@ export class AgentService {
     const refs: MessageReferences["artifacts"] = [];
     for (const item of plan) {
       const artifactId = newAgentId("art");
-      this.options.db.prepare(
+      stmt(this.options.db,
         `INSERT INTO artifacts(id, conversation_id, owner_id, title, kind, work_id, head_revision_id, head_revision_number, created_seq, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?)`,
       ).run(artifactId, conversationId, ownerId, item.title, item.kind,
@@ -1016,7 +1051,7 @@ export class AgentService {
         ownerId, operation: "stopRequest", targetId: requestId, commandId: input.commandId,
       }, input);
       if (replay.kind === "replay") return replay.receipt;
-      const row = this.options.db.prepare("SELECT * FROM requests WHERE id = ? AND owner_id = ?")
+      const row = stmt(this.options.db, "SELECT * FROM requests WHERE id = ? AND owner_id = ?")
         .get(requestId, ownerId) as RequestRow | undefined;
       if (!row) throw new AgentError("NOT_FOUND", "没有找到这个请求。");
       if (row.state !== "queued" && row.state !== "running") {
@@ -1062,7 +1097,7 @@ export class AgentService {
     const ids = view.content.format === "project" ? view.content.files.map(file => file.blobId)
       : (view.content.format === "markdown" || view.content.format === "subtitles") ? [] : [view.content.blobId];
     if (ids.length) {
-      const archived = this.options.db.prepare("SELECT max(purged_at) FROM production_blobs WHERE owner_id=? AND id IN (SELECT value FROM json_each(?))")
+      const archived = stmt(this.options.db, "SELECT max(purged_at) FROM production_blobs WHERE owner_id=? AND id IN (SELECT value FROM json_each(?))")
         .pluck().get(ownerId, JSON.stringify(ids)) as string | null;
       if (archived) view.archivedAt = archived;
     }
@@ -1153,7 +1188,7 @@ export class AgentService {
         target: null, skillId: null, modelId: null,
         queueSeq: nextQueueSeq(this.options.db, conversationId), messageId,
       });
-      this.options.db.prepare("UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
+      stmt(this.options.db, "UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
       const payload = rowToProposal(proposal, this.options.db, this.options.catalog(), now);
       storeCommandReceipt(this.options.db, now, key, input, payload);
       touchConversation(this.options.db, now, conversationId);
@@ -1324,9 +1359,9 @@ export class AgentService {
       const now=clock(),requestId=newAgentId("req"),messageId=newAgentId("msg");
       insertMessage(db,now,{id:messageId,conversationId,ownerId,requestId,role:"system_notice",kind:"notice",state:"completed",text:"已提交本地时间线微调。",target:null,createdSeq:nextSeq(db,"messages",conversationId),references:emptyReferences()});
       insertQueuedRequest(db,now,{id:requestId,conversationId,ownerId,commandId:input.commandId,text:"",target:null,skillId:null,modelId:null,queueSeq:nextQueueSeq(db,conversationId),messageId});
-      db.prepare("UPDATE requests SET state='completed',delivery_closed=1 WHERE id=?").run(requestId);
+      stmt(db, "UPDATE requests SET state='completed',delivery_closed=1 WHERE id=?").run(requestId);
       const result=production.admitLocalRender(ownerId,conversationId,{requestId,messageId},intent,probes);
-      db.prepare("UPDATE production_runs SET remix_of_run_id=? WHERE id=?").run(runId,result.run.id);
+      stmt(db, "UPDATE production_runs SET remix_of_run_id=? WHERE id=?").run(runId,result.run.id);
       result.run.remixOf=runId;
       storeCommandReceipt(db,now,key,input,result);
       touchConversation(db,now,conversationId);

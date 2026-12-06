@@ -948,6 +948,13 @@ export const MIGRATIONS: readonly {
     `CREATE INDEX IF NOT EXISTS idx_ledger_obs_unapplied ON ledger_observations(attempt_id) WHERE applied = 0`,
     `CREATE INDEX IF NOT EXISTS idx_proposals_ready_expires ON proposals(expires_at) WHERE state = 'ready'`,
   ] },
+  { version: 38, statements: [
+    // 运行批量投影、尝试/操作按 run_id 有序回读与作品定稿反查的覆盖/部分索引。
+    `CREATE INDEX IF NOT EXISTS idx_artifact_revisions_run ON artifact_revisions(run_id) WHERE run_id IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_production_attempts_run_ord ON production_attempts(run_id, ordinal)`,
+    `CREATE INDEX IF NOT EXISTS idx_production_operations_run ON production_operations(run_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_work_confirmations_finalize ON work_review_confirmations(work_id, owner_id, created_at) WHERE subject_scope = 'work_item' AND action = 'finalize_video'`,
+  ] },
 ];
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {
@@ -960,6 +967,7 @@ export function openAgentDatabase(dataDir: string): AgentDatabase {
   db.pragma("secure_delete = ON");
   db.pragma("temp_store = MEMORY");
   db.pragma("cache_size = -16000");
+  db.pragma("mmap_size = 67108864");
   let opened = false;
   try {
     migrate(db);
