@@ -1,6 +1,6 @@
 import { LoaderCircle } from "lucide-react";
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
-import { authApi, AuthRequestError, subscribeToAuthenticationLoss, type StudioAuthSession } from "../auth-api.js";
+import { authApi, AuthRequestError, clearInitialBootstrap, subscribeToAuthenticationLoss, type StudioAuthSession } from "../auth-api.js";
 
 const LoginScreen = lazy(() => import("./LoginScreen.js"));
 
@@ -27,6 +27,9 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
   const [logoutNotice, setLogoutNotice] = useState("");
 
   const acceptSession = (next: StudioAuthSession) => {
+    if (!next.authenticated) {
+      clearInitialBootstrap();
+    }
     if (next.enabled) {
       if (!next.authenticated) clearStudioLocalCache();
       else if (window.localStorage.getItem(LAST_AUTH_OWNER) !== next.ownerId) {
@@ -41,6 +44,7 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
     try {
       acceptSession(await authApi.authSession());
     } catch (error) {
+      clearInitialBootstrap();
       setLoadError(error instanceof Error ? error.message : "无法检查登录状态。");
     }
   };
@@ -68,7 +72,7 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
   if (session.enabled && !session.authenticated) {
     return (
       <Suspense fallback={<main className="auth-stage"><span role="status" aria-label="正在检查登录状态"><LoaderCircle className="auth-spinner" aria-hidden="true" /></span></main>}>
-        <LoginScreen notice={logoutNotice} onAuthenticated={authenticated => { setLogoutNotice(""); acceptSession(authenticated); }} />
+        <LoginScreen notice={logoutNotice} onAuthenticated={authenticated => { if (!authenticated.authenticated || !authenticated.bootstrap) clearInitialBootstrap(); setLogoutNotice(""); acceptSession(authenticated); }} />
       </Suspense>
     );
   }
@@ -77,6 +81,7 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
     username: session.username,
     ownerId: session.ownerId,
     logout: async () => {
+      clearInitialBootstrap();
       try {
         await authApi.logout();
       } catch (error) {

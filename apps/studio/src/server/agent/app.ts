@@ -2,6 +2,10 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { StudioAuthenticator, type StudioAuthOptions } from "../auth.js";
 import { agentRoutes, mutationOriginError, type AgentPluginOptions } from "./routes.js";
 
+function isLoopback(ip: string | undefined): boolean {
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
 export function buildFrameApp(options: { agent: AgentPluginOptions; auth?: StudioAuthOptions; logger?: boolean }) {
   // 反代场景只信任显式配置的代理追加的 X-Forwarded-For，使 request.ip 是真实客户端地址，
   // 避免外部扫描者用伪造头把管理员锁出登录限流。默认按裸机/systemd 直反代取环回；
@@ -11,10 +15,27 @@ export function buildFrameApp(options: { agent: AgentPluginOptions; auth?: Studi
   const accounts=options.agent.service.accounts;
   if(options.auth) accounts.bootstrap(options.auth.username,options.auth.passwordHash);
   const auth=options.auth ? new StudioAuthenticator({...options.auth,findAccount:name=>accounts.find(name)}) : undefined;
-  app.get("/api/auth/session", async request => {
-    if (!auth) return { enabled: false, authenticated: true };
+  const readBootstrap = (ownerId: string) => {
+    const info = options.agent.service.bootstrap(ownerId);
+    const admin = !auth || options.agent.service.accounts.isAdmin(ownerId);
+    return {
+      ...info,
+      accountRole: admin ? ("admin" as const) : ("creator" as const),
+      models: admin ? info.models : info.models.filter(model => model.availability === "configured"),
+    };
+  };
+  app.get("/api/auth/session", async (request, reply) => {
+    reply.header("cache-control", "private, no-store");
+    if (!auth) {
+      // 本地单用户模式仅向环回请求附带 bootstrap，避免把本地配置暴露到非环回来源。
+      const ownerId = isLoopback(request.ip) ? options.agent.resolveOwner(request) : undefined;
+      return ownerId
+        ? { enabled: false, authenticated: true, bootstrap: readBootstrap(ownerId) }
+        : { enabled: false, authenticated: true };
+    }
     const account = auth.authenticatedAccount(request.headers.cookie);
-    return account ? { enabled: true, authenticated: true, username: account.username, ownerId: account.id }
+    return account
+      ? { enabled: true, authenticated: true, username: account.username, ownerId: account.id, bootstrap: readBootstrap(account.id) }
       : { enabled: true, authenticated: false };
   });
   const publicUrl = new URL(options.agent.uiOrigin);

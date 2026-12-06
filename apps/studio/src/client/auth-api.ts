@@ -1,8 +1,26 @@
+import type { Bootstrap } from "../shared/agent/generated/contracts.js";
+
 const AUTHENTICATION_LOST_EVENT = "video-factory:authentication-lost";
+const INITIAL_BOOTSTRAP_TTL_MS = 5_000;
+
 export type StudioAuthSession =
-  | { enabled: false; authenticated: true }
+  | { enabled: false; authenticated: true; bootstrap?: Bootstrap }
   | { enabled: true; authenticated: false }
-  | { enabled: true; authenticated: true; username: string; ownerId: string };
+  | { enabled: true; authenticated: true; username: string; ownerId: string; bootstrap?: Bootstrap };
+
+// 冷启动单 RTT 交接槽：authSession 附带的 bootstrap 仅在短窗口内消费一次，登出或鉴权失效立即作废。
+let initialBootstrap: { bootstrap: Bootstrap; expiresAt: number } | null = null;
+
+export function takeInitialBootstrap(): Bootstrap | null {
+  const entry = initialBootstrap;
+  initialBootstrap = null;
+  if (!entry || performance.now() > entry.expiresAt) return null;
+  return entry.bootstrap;
+}
+
+export function clearInitialBootstrap(): void {
+  initialBootstrap = null;
+}
 
 export function subscribeToAuthenticationLoss(listener: () => void): () => void {
   globalThis.addEventListener?.(AUTHENTICATION_LOST_EVENT, listener);
@@ -10,6 +28,7 @@ export function subscribeToAuthenticationLoss(listener: () => void): () => void 
 }
 export function notifyAuthenticationLoss(url: string, status: number): void {
   if (status !== 401 || url === "/api/auth/login") return;
+  clearInitialBootstrap();
   globalThis.dispatchEvent?.(new Event(AUTHENTICATION_LOST_EVENT));
 }
 export class AuthRequestError extends Error {
@@ -29,7 +48,21 @@ async function authRequest<T>(url: string, body?: object): Promise<T> {
   return (text ? JSON.parse(text) : undefined) as T;
 }
 export const authApi = {
-  authSession: () => authRequest<StudioAuthSession>("/api/auth/session"),
-  login: (username: string, password: string) => authRequest<StudioAuthSession>("/api/auth/login", { username, password }),
-  logout: () => authRequest<void>("/api/auth/logout", {}),
+  authSession: async (): Promise<StudioAuthSession> => {
+    const session = await authRequest<StudioAuthSession>("/api/auth/session");
+    if (session.authenticated && session.bootstrap) {
+      initialBootstrap = { bootstrap: session.bootstrap, expiresAt: performance.now() + INITIAL_BOOTSTRAP_TTL_MS };
+    } else {
+      clearInitialBootstrap();
+    }
+    return session;
+  },
+  login: async (username: string, password: string): Promise<StudioAuthSession> => {
+    clearInitialBootstrap();
+    return authRequest<StudioAuthSession>("/api/auth/login", { username, password });
+  },
+  logout: async (): Promise<void> => {
+    clearInitialBootstrap();
+    await authRequest<void>("/api/auth/logout", {});
+  },
 };
