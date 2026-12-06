@@ -533,10 +533,9 @@ async function streamEvents(
   // 打开连接前做归属与游标检查；保留缺口返回 410 CURSOR_EXPIRED。
   // 归属核对走 requireConversation 轻量查询——此前这里调 snapshot() 全量组装
   // （P1 重连事件流重复读取作品状态：客户端已取快照，握手又逐作品查 50 次定稿）。
-  decodeEventCursor(cursorParam, conversationId);
+  const afterSeq = decodeEventCursor(cursorParam, conversationId);
   const db = service.database();
   requireConversation(db, ownerId, conversationId);
-  const afterSeq = decodeEventCursor(cursorParam, conversationId);
   const minimum = minEventSeq(db, conversationId);
   if (afterSeq > 0 && minimum !== null && minimum > afterSeq + 1) {
     throw new AgentError("CURSOR_EXPIRED", "事件保留缺口，请重新获取快照。");
@@ -544,6 +543,8 @@ async function streamEvents(
 
   reply.hijack();
   const raw = reply.raw;
+  // 关闭 TCP Nagle 合并，避免小 SSE 帧被延迟；inject 环境的虚拟 socket 无此方法。
+  raw.socket?.setNoDelay?.(true);
   raw.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
     "cache-control": "no-cache, no-transform",
