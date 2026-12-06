@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { loadReadingView, saveReadingView } from "../src/client/agent/workspace-state.js";
 import { MarkdownText } from "../src/client/agent/markdown.js";
@@ -285,6 +285,11 @@ function renderAt(path: string) {
     </MemoryRouter>,
   );
 }
+
+beforeAll(async () => {
+  // 预热懒加载分块的 Vitest 转译，避免多文件并行执行时首条用例触发 Testing Library 1s findBy 超时。
+  await import("../src/client/agent/WorkStageSurface.js");
+});
 
 beforeEach(() => {
   FakeEventSource.instances = [];
