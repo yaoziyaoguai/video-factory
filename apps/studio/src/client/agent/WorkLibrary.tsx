@@ -32,13 +32,22 @@ const materialPickKey = (source: LibraryMaterial["source"]) => "kind" in source
   ? `r:${source.runId}:${source.operationId}:${source.inputIndex}:${source.blobId}`
   : `m:${source.artifactId}:${source.revisionId}`;
 
+function formatMaterialChipLabel(material: LibraryMaterial): string {
+  // 去掉服务端来源串尾部冗余的“（现名）（提供给工程）”括号堆叠，仅保留清晰名称 + 类型标签。
+  const base = material.label
+    .replace(/（现名）（提供给工程）$/, "")
+    .replace(/（提供给工程）$/, "")
+    .trim();
+  return `${base || material.label}（${MATERIAL_KIND_LABEL[material.kind]}）`;
+}
+
 function buildLibraryPicks(entry: LibraryVideo, pickedKeys: string[]): LibraryPick[] {
   const fileGroups = libraryFileGroups(entry);
   return [
     ...entry.materials
       .filter(material => pickedKeys.includes(materialPickKey(material.source)))
       .map(material => ({
-        label: `${material.label}（${MATERIAL_KIND_LABEL[material.kind]}）`,
+        label: formatMaterialChipLabel(material),
         selection: { sourceVideo: entry.video, source: "kind" in material.source ? material.source
           : { kind: "artifact_revision" as const, artifactId: material.source.artifactId, revisionId: material.source.revisionId } },
       })),
@@ -103,20 +112,22 @@ export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: Lib
     {load.phase === "failed" ? <p className="agent-field-error" role="alert">作品库读取失败，请刷新页面重试。</p> : null}
     {load.phase === "ready" && !load.items.length
       ? <p className="agent-stage-muted">还没有定稿的视频。在对话里以某一版成片定稿后，它会出现在这里。</p> : null}
-    <div className="agent-library-shelf">{load.items.map(entry => <LibraryRow key={entry.video.revisionId} entry={entry} revisions={revisionCache} onRevisionLoaded={cacheRevision} onOpen={() => setOpenRevisionId(entry.video.revisionId)} />)}</div>
+    <div className="agent-library-shelf">{load.items.map((entry, index) => <LibraryRow key={entry.video.revisionId} index={index} entry={entry} revisions={revisionCache} onRevisionLoaded={cacheRevision} onOpen={() => setOpenRevisionId(entry.video.revisionId)} />)}</div>
     {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
     {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "更早的定稿"}</button> : null}
   </div>;
 }
 
-function LibraryRow({ entry, revisions, onRevisionLoaded, onOpen }: {
-  entry: LibraryVideo; revisions: Record<string, ArtifactRevision>;
+function LibraryRow({ entry, index, revisions, onRevisionLoaded, onOpen }: {
+  entry: LibraryVideo; index: number; revisions: Record<string, ArtifactRevision>;
   onRevisionLoaded: (revision: ArtifactRevision) => void; onOpen: () => void;
 }) {
   const [element, visible] = useNearViewport<HTMLButtonElement>();
-  const { revision, error } = useStageRevision(visible ? entry.video : null, revisions, onRevisionLoaded);
+  const eager = index < 9;
+  const { revision, error } = useStageRevision(eager || visible ? entry.video : null, revisions, onRevisionLoaded);
+  const coverSource: ContentSource = { kind: "artifact_revision", artifactId: entry.video.artifactId, revisionId: entry.video.revisionId, digest: "" };
   return <button ref={element} type="button" className="agent-library-item" onClick={onOpen}>
-    <span className="agent-library-thumb"><RevisionCover revision={revision} unavailable={Boolean(error)} /></span>
+    <span className="agent-library-thumb"><RevisionCover revision={revision} source={coverSource} eager={eager} unavailable={Boolean(error)} /></span>
     <span className="agent-library-meta"><strong>{entry.title}</strong><small>{revision ? `v${revision.revisionNumber} · ` : ""}定稿于 {formatFinalized(entry.finalizedAt)}</small><ArrowUpRight /></span>
   </button>;
 }

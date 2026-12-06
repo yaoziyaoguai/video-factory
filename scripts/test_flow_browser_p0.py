@@ -4477,6 +4477,198 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         self.assertIs(got_billing, billing_modal)
         no_click.assert_not_called()
 
+    def test_detail_download_returns_to_project_grid_for_balance_after(self) -> None:
+        from scripts.flow_browser_contract import UiQueryRequest
+        from scripts.test_flow_browser_p0 import copy_sample_mp4_or_minimal
+
+        project = "https://flow.google.com/project/sail"
+        prompt = "Paper sailboat drifts across a calm dawn pond"
+        title = "Paper sailboat dawn"
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+
+        def btn(label: str, role: str = "button") -> dict[str, object]:
+            return {
+                "role": role,
+                "name": label,
+                "text": label,
+                "description": "",
+                "index": 0,
+                "states": ["enabled", "sensitive"],
+                "in_menu": role == "menu item",
+            }
+
+        back = btn("返回按钮，用于前往上一页")
+        download = btn("下载媒体内容")
+        original = btn("720p 原始尺寸", "menu item")
+        account = btn("账号详情")
+        close_acct = btn("关闭账号面板")
+        title_entry = {**btn("可编辑文本", "entry"), "text": title}
+
+        detail = {
+            "address_url": project + "/edit/asset",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": [prompt],
+            "history_texts": [prompt],
+            "eight_seconds": True,
+            "cards": [],
+            "controls": [title_entry, download, back],
+        }
+        menu = {**detail, "controls": [original]}
+        grid_after = {
+            "address_url": project,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Flow"],
+            "cards": [],
+            "controls": [account],
+        }
+        acct_open = {
+            "address_url": project,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["账号详情", "AI 积分余额", "25,026 个 Google Flow 点数"],
+            "cards": [],
+            "controls": [close_acct],
+        }
+        meta = {
+            "submitted": True,
+            "task_id": bound,
+            "project_id": "sail",
+            "verified_asset_id": "asset",
+            "verified_tile_id": bound,
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": [],
+            "credits_quoted": 24,
+            "observed_balance_before": 25050,
+        }
+        self.driver._save_attempt_meta("detail-balance-after", dict(meta))
+        req = UiQueryRequest(
+            attempt_id="detail-balance-after",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={},
+            task_id=bound,
+            output_dir=self.root / "detail-balance-after",
+            meta={},
+            prompt=prompt,
+        )
+        clicked: list[str] = []
+
+        def fake_click(ctrl, *, not_submitted):
+            clicked.append(str(ctrl.get("name", "")))
+            if ctrl.get("name") == original["name"]:
+                copy_sample_mp4_or_minimal(self.driver._browser_downloads_dir / "sail-bal.mp4")
+
+        snaps = iter([detail, grid_after, grid_after, acct_open, grid_after])
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=menu),
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted: next(snaps)),
+            mock.patch.object(self.driver, "_click_control", side_effect=fake_click),
+        ):
+            res = self.driver.query(req)
+
+        self.assertEqual(res.state, "succeeded")
+        self.assertEqual(res.observed_balance_before, 25050)
+        self.assertEqual(res.observed_balance_after, 25026)
+        self.assertEqual(
+            clicked,
+            ["720p 原始尺寸", "返回按钮，用于前往上一页", "账号详情", "关闭账号面板"],
+        )
+
+    def test_flow_music_producer_ui_model_verification_and_settings_menu_exclusion(self) -> None:
+        from scripts import flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiDriverError, UiQuoteRequest
+
+        # 1) _find_settings_trigger_button 不得误点 flowmusic.app 左下角 Settings menu
+        music_controls = [
+            {"index": 1, "role": "button", "name": "Settings menu", "text": "", "description": "", "states": ["enabled"]},
+            {"index": 2, "role": "button", "name": "Account settings", "text": "", "description": "", "states": ["enabled"]},
+            {"index": 3, "role": "button", "name": "Chat settings", "text": "", "description": "", "states": ["enabled"]},
+        ]
+        self.assertEqual(ui._find_settings_trigger_button(music_controls), (None, False))
+
+        # 2) 新版 Producer UI：Chat settings -> Instrument (Lyria 3.5) -> Toggle compose panel；
+        #    无价格标签时严格返回 QUOTE_UNAVAILABLE（绝不编造）；有明确价格时返回完整报价与余额 30650。
+        base_controls = [
+            {"index": 1, "role": "button", "name": "Settings menu", "text": "", "states": ["enabled", "sensitive"], "bbox": [22, 794, 232, 44]},
+            {"index": 2, "role": "button", "name": "Toggle compose panel", "text": "", "states": ["enabled", "sensitive"], "bbox": [882, 121, 40, 40]},
+            {"index": 3, "role": "button", "name": "Chat settings", "text": "", "states": ["enabled", "sensitive"], "bbox": [342, 726, 34, 34]},
+            {"index": 4, "role": "entry", "name": "Sound description", "text": "", "states": ["editable", "enabled", "sensitive"], "bbox": [2130, 673, 0, 4968]},
+            {"index": 5, "role": "toggle button", "name": "Toggle instrumental mode", "text": "", "states": ["enabled", "sensitive"], "bbox": [1147, 276, 45, 24]},
+            {"index": 6, "role": "button", "name": "Generate", "text": "Generate", "states": ["enabled", "sensitive"], "bbox": [1120, 754, 118, 32]},
+        ]
+        session_collapsed = {
+            "address_url": "https://www.flowmusic.app/session/abc",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Google Flow Music", "Compose"],
+            "controls": base_controls,
+        }
+        chat_settings_open = {
+            "address_url": "https://www.flowmusic.app/session/abc",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Google Flow Music", "Chat settings", "Instrument", "Lyria 3.5"],
+            "controls": [
+                {"index": 10, "role": "menu item", "name": "Instrument Frontier music models Lyria 3.5", "text": "", "states": ["enabled", "sensitive"]},
+            ],
+        }
+        compose_open_unpriced = {
+            **session_collapsed,
+            "controls": [
+                *base_controls[:3],
+                {"index": 4, "role": "entry", "name": "Sound description", "text": "", "states": ["editable", "enabled", "sensitive"], "bbox": [838, 385, 163, 312]},
+                {"index": 5, "role": "toggle button", "name": "Toggle instrumental mode", "text": "", "states": ["enabled", "sensitive", "checked"], "bbox": [957, 276, 44, 24]},
+                {"index": 6, "role": "button", "name": "Generate", "text": "Generate", "states": ["enabled", "sensitive"], "bbox": [902, 754, 118, 32]},
+            ],
+        }
+        req = UiQuoteRequest(
+            channel="flow_music",
+            model_id="flow-lyria",
+            prompt="Warm felt piano miniature",
+            parameters={"format": "mp3", "instrumental": True},
+            output_count=1,
+        )
+        snaps_unpriced = iter([chat_settings_open, session_collapsed, compose_open_unpriced])
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=session_collapsed),
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted: next(snaps_unpriced)),
+            mock.patch.object(self.driver, "_click_control"),
+            mock.patch.object(self.driver, "_press_escape"),
+        ):
+            with self.assertRaises(UiDriverError) as err:
+                self.driver.quote(req)
+        self.assertEqual((err.exception.code, err.exception.not_submitted), ("QUOTE_UNAVAILABLE", True))
+
+        # 若官方 Generate 按钮展示明确单次积分，则通过 Settings menu 采回余额并成功报价
+        compose_open_priced = {
+            **compose_open_unpriced,
+            "controls": [
+                *compose_open_unpriced["controls"][:-1],
+                {"index": 6, "role": "button", "name": "Generate - 5 credits", "text": "Generate - 5 credits", "states": ["enabled", "sensitive"], "bbox": [902, 754, 118, 32]},
+            ],
+        }
+        settings_menu_open = {
+            "address_url": "https://www.flowmusic.app/session/abc",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Google Flow Music", "30650 credits"],
+            "controls": [{"index": 20, "role": "link", "name": "30650 credits", "text": "", "states": ["enabled"]}],
+        }
+        snaps_priced = iter([chat_settings_open, session_collapsed, compose_open_priced, settings_menu_open, compose_open_priced])
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=session_collapsed),
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted: next(snaps_priced)),
+            mock.patch.object(self.driver, "_click_control"),
+            mock.patch.object(self.driver, "_press_escape"),
+        ):
+            quote_res = self.driver.quote(req)
+        self.assertEqual(quote_res.credits, 5)
+        self.assertEqual(quote_res.observed_balance, 30650)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

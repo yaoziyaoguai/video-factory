@@ -108,8 +108,14 @@ export function ReviewMediaTools({ work, source, runId, buffers, onOpen, onRun, 
       .catch((failure: Error) => { if (current) setError(failure.message); });
     return () => { current = false; };
   }, [runId, source.revisionId, attempt]);
+  const existingSubtitles = work.reviewGroups.flatMap(group => group.items)
+    .filter(item => item.role === "subtitle")
+    .map(item => ({ item, ref: item.draft ?? item.approved }))
+    .filter((entry): entry is { item: typeof entry.item; ref: Extract<NonNullable<typeof entry.ref>, { kind: "artifact_revision" }> } => entry.ref?.kind === "artifact_revision");
+  const primarySubtitle = existingSubtitles.find(entry => entry.item.approved !== null) ?? existingSubtitles[0] ?? null;
   return <div className="frame-review-tools">
     <details className="frame-refinement"><summary>生成字幕</summary><div className="frame-caption-generate">
+      {primarySubtitle ? <button type="button" onClick={() => onOpen({ artifactId: primarySubtitle.ref.artifactId, revisionId: primarySubtitle.ref.revisionId })}>打开已有字幕（{primarySubtitle.item.label}）</button> : null}
       <StylePicker value={style} onChange={next => { setStyle(next); generate.clearReceipt(); }} /><button type="button" className="frame-edit-primary" disabled={generate.busy || !!generate.receipt}
         onClick={() => void generate.submit({ expectedRevision: work.revision, source, stylePreset: style }, input => agentApi.createSubtitleTrack(work.id, input))}>{generate.busy ? "正在对齐原声…" : "生成字幕初稿"}</button>
       {generate.receipt ? <button type="button" onClick={() => onOpen(generate.receipt!.artifact)}>审阅字幕 v{generate.receipt.revisionNumber}</button> : null}

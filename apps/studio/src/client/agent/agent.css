@@ -57,6 +57,9 @@
 .agent-message p { margin:0 0 8px; }
 .agent-message p:last-child { margin-bottom:0; }
 .agent-message.notice { font-size:11px; color:var(--frame-muted); text-align:center; }
+.agent-notice-actions { display:flex; justify-content:center; flex-wrap:wrap; gap:8px; margin-top:8px; }
+.agent-root .agent-notice-actions button { padding:4px 10px; border:1px solid var(--frame-line); border-radius:6px; background:#fff; color:var(--frame-green); font-size:12px; }
+.agent-root .agent-notice-actions button:hover:not(:disabled) { background:var(--frame-green-tint); border-color:var(--frame-green); }
 .agent-message-target,.agent-message-state,.agent-feedback-tag { display:block; color:var(--frame-muted); font-size:11px; margin-bottom:5px; }
 .agent-message-state { margin-top:8px; }
 .agent-references { display:flex; flex-direction:column; gap:8px; margin-top:14px; }
@@ -92,6 +95,7 @@
 .agent-activity>span,.agent-root .agent-activity>button { display:flex; gap:7px; align-items:center; min-width:0; padding:2px 0; font-size:11px; text-align:left; }
 .agent-activity svg { width:12px; height:12px; }
 .agent-new-messages-anchor { position:relative; height:0; flex-shrink:0; }
+.agent-chat:has(.agent-new-messages-anchor) .agent-messages { padding-bottom:48px; }
 .agent-root .agent-new-messages { position:absolute; bottom:16px; left:50%; transform:translateX(-50%); z-index:4; white-space:nowrap; padding:5px 13px; background:rgba(255,255,255,0.94); backdrop-filter:blur(6px); border:1px solid #cfc9bc; border-radius:20px; color:var(--frame-ink); font-size:11px; font-weight:500; box-shadow:0 6px 18px #1e201c1f; }
 .agent-connection-state,.agent-action-error { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 16px; font-size:12px; background:#fff8e8; border-bottom:1px solid #eae0c7; }
 .agent-connection-state button,.agent-action-error button { flex:none; font-size:12px; color:var(--frame-green); text-decoration:underline; text-underline-offset:3px; padding:2px 4px; }
@@ -249,7 +253,7 @@
 .agent-welcome { padding:32px 6px; }
 .agent-intro-mark { width:34px; height:34px; background:var(--frame-soft); color:var(--frame-green); border-radius:9px; display:grid; place-items:center; margin-bottom:24px; }
 .agent-eyebrow { font-size:11px; color:var(--frame-muted); letter-spacing:0.14em; }
-.agent-welcome h2 { font:400 clamp(22px,2vw,26px)/1.45 var(--font-editorial); margin:8px 0 16px; color:var(--frame-ink); }
+.agent-welcome h2 { font:400 clamp(22px,2vw,26px)/1.45 var(--font-editorial); margin:8px 0 16px; color:var(--frame-ink); text-wrap:balance; }
 .agent-welcome>p { font-size:13px; line-height:2; color:var(--frame-muted); }
 .agent-examples { margin-top:28px; display:flex; flex-direction:column; gap:9px; }
 /* 编号选题签：纸面签 + 悬停点亮左侧赤陶边并微移，替代千篇一律的文档图标。 */
@@ -381,13 +385,15 @@
 .agent-root .agent-stage-secondary { display:inline-flex; align-items:center; gap:6px; background:var(--frame-soft); border:1px solid var(--frame-green); border-radius:6px; color:var(--frame-green); font-size:12px; padding:8px 12px; }
 .agent-root .agent-stage-secondary svg { width:13px; height:13px; }
 .agent-batch { border:1px solid var(--frame-line); border-radius:7px; margin-bottom:10px; background:#fbfaf6; }
-.agent-batch>summary { cursor:pointer; display:flex; justify-content:space-between; align-items:baseline; gap:10px; padding:9px 12px; font-size:12px; color:var(--frame-ink); }
-.agent-batch-results { margin:0; padding:4px 12px 12px 28px; }
+.agent-batch>summary { cursor:pointer; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 8px; padding:9px 12px; font-size:12px; color:var(--frame-ink); }
+.agent-batch>summary>span { min-width:0; overflow-wrap:anywhere; }
+.agent-batch-results { margin:0; padding:4px 12px 12px 24px; }
 .agent-batch-results li { margin:9px 0; }
-.agent-batch-results img { display:block; width:104px; height:auto; border-radius:5px; margin-bottom:6px; border:1px solid var(--frame-line); }
+.agent-batch-results img { display:block; width:min(100%,140px); min-height:64px; aspect-ratio:16/10; object-fit:cover; background:var(--frame-soft); border-radius:5px; margin-bottom:6px; border:1px solid var(--frame-line); }
 .agent-batch-results video { display:block; width:min(100%,320px); max-height:220px; border-radius:5px; margin:0 0 6px; background:#171c1e; }
 .agent-batch-results audio { display:block; width:100%; min-width:0; max-width:100%; margin:8px 0; }
 .agent-root .agent-batch-adopt { margin-top:9px; border:1px solid var(--frame-line); background:var(--frame-soft); color:var(--frame-green); font-size:12px; }
+.agent-root .agent-batch-adopt[data-adopted] { background:var(--frame-green-tint); border-color:var(--frame-green); color:var(--frame-green); opacity:1; }
 .agent-batch-results strong { display:block; font-size:12px; font-weight:500; color:var(--frame-ink); overflow-wrap:anywhere; }
 .agent-batch-results small { display:block; font-size:11px; color:var(--frame-muted); margin-top:2px; }
 .agent-batch-source { display:flex; flex-wrap:wrap; gap:8px; font-size:11px; color:var(--frame-muted); margin-top:3px; }

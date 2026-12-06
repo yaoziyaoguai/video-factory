@@ -1226,7 +1226,22 @@ def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Ma
             continue
         if any(
             bad in f"{name_low} {text_low}"
-            for bad in ("generate", "create", "download", "chrome", "开始生成", "过滤", "排序", "更多", "添加", "账号", "选择模型系列")
+            for bad in (
+                "generate",
+                "create",
+                "download",
+                "chrome",
+                "开始生成",
+                "过滤",
+                "排序",
+                "更多",
+                "添加",
+                "账号",
+                "选择模型系列",
+                "settings menu",
+                "account settings",
+                "chat settings",
+            )
         ):
             continue
         if any(kw in label_low for kw in ("settings", "model", "tune", "options", "设置", "参数", "模型")):
@@ -2233,8 +2248,17 @@ class OfficialFlowUiDriver:
         if direct_bal is not None:
             return direct_bal, snap
 
+        def _is_flow_music_snap(cur_snap: Mapping[str, Any]) -> bool:
+            return (
+                "flowmusic" in str(cur_snap.get("address_url", "")).lower()
+                or any("google flow music" in str(t).lower() for t in cur_snap.get("texts", []))
+            )
+
         def _find_acct_btn(cur_snap: Mapping[str, Any]) -> Mapping[str, Any] | None:
             cur_controls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
+            account_keywords = ("账号详情", "account details", "google account")
+            if _is_flow_music_snap(cur_snap):
+                account_keywords = (*account_keywords, "settings menu")
             return next(
                 (
                     c
@@ -2243,7 +2267,7 @@ class OfficialFlowUiDriver:
                     and "enabled" in c.get("states", [])
                     and any(
                         kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
-                        for kw in ("账号详情", "account details", "google account")
+                        for kw in account_keywords
                     )
                 ),
                 None,
@@ -2262,6 +2286,10 @@ class OfficialFlowUiDriver:
             if acct_btn is None:
                 return None, snap
 
+        opened_music_settings_menu = (
+            _is_flow_music_snap(snap)
+            and "settings menu" in str(acct_btn.get("name", "")).strip().lower()
+        )
         self._click_control(acct_btn, not_submitted=not_submitted)
         panel_snap = snap
         bal: int | float | None = None
@@ -2275,6 +2303,19 @@ class OfficialFlowUiDriver:
                 first_poll = False
                 panel_snap = self._snapshot(not_submitted=not_submitted)
                 bal = _extract_observed_balance(panel_snap)
+                if bal is None and opened_music_settings_menu:
+                    # flowmusic.app 的 Settings menu 将余额渲染为独立的 `<N> credits` 链接/菜单项。
+                    for ctrl in panel_snap.get("controls", []):
+                        if not isinstance(ctrl, Mapping) or ctrl.get("role") not in ("link", "menu item"):
+                            continue
+                        m = re.fullmatch(
+                            r"\s*(\d[\d,]*(?:\.\d+)?)\s*credits?\s*",
+                            str(ctrl.get("name", "")),
+                            re.IGNORECASE,
+                        )
+                        if m:
+                            bal = _parse_credit_number(m.group(1))
+                            break
                 if bal is not None or time.monotonic() >= deadline:
                     break
         except BaseException:
@@ -2306,6 +2347,186 @@ class OfficialFlowUiDriver:
                 if not outer_failed:
                     raise
         return bal, snap
+
+    def _return_from_asset_detail_to_project_grid(
+        self,
+        snap: dict[str, Any],
+        *,
+        project_id: str,
+        not_submitted: bool,
+    ) -> dict[str, Any]:
+        """Return from `/project/<pid>/edit/<aid>` to `/project/<pid>` so the account avatar button is visible."""
+        route = _project_route(snap)
+        if not route or route[0] != project_id or not route[1]:
+            return snap
+
+        def _find_back_btn(cur_snap: Mapping[str, Any]) -> Mapping[str, Any] | None:
+            cur_controls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
+            return next(
+                (
+                    c
+                    for c in cur_controls
+                    if c.get("role") in ("button", "push button", "link")
+                    and "enabled" in c.get("states", [])
+                    and any(
+                        kw in f"{c.get('name', '')} {c.get('text', '')} {c.get('description', '')}".strip().lower()
+                        for kw in ("返回按钮", "返回上一页", "go back", "back to project", "返回")
+                    )
+                    and not any(
+                        bad in f"{c.get('name', '')} {c.get('text', '')} {c.get('description', '')}".strip().lower()
+                        for bad in ("feedback", "playback", "反馈", "回放", "倒退")
+                    )
+                ),
+                None,
+            )
+
+        back_btn = _find_back_btn(snap)
+        if back_btn is None and any(
+            isinstance(c, Mapping) and c.get("in_menu") for c in snap.get("controls", [])
+        ):
+            # 仅当上一步停留在下载菜单快照（in_menu=True）时，刷新一次以取回详情页返回按钮。
+            snap = self._snapshot(not_submitted=not_submitted)
+            route = _project_route(snap)
+            if not route or route[0] != project_id or not route[1]:
+                return snap
+            back_btn = _find_back_btn(snap)
+
+        if back_btn is None:
+            return snap
+
+        self._click_control(back_btn, not_submitted=not_submitted)
+        deadline = time.monotonic() + 2.5
+        while True:
+            time.sleep(0.2)
+            cur = self._snapshot(not_submitted=not_submitted)
+            cur_route = _project_route(cur)
+            if cur_route is not None and cur_route[0] == project_id and cur_route[1] is None:
+                return cur
+            if _extract_observed_balance(cur) is not None:
+                return cur
+            if time.monotonic() >= deadline:
+                return cur
+
+    def _prepare_flow_music_producer_ui(
+        self,
+        snap: dict[str, Any],
+        *,
+        model_id: str,
+        parameters: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        """Handle redesigned flowmusic.app Producer/Compose layout (`Chat settings` -> `Instrument`, `Toggle compose panel`)."""
+        acceptable_models = resolve_target_model_labels("flow_music", model_id)
+        verified_model_label: str | None = None
+
+        def _ctrl_by_name(cur_snap: Mapping[str, Any], name_sub: str, roles: tuple[str, ...]) -> Mapping[str, Any] | None:
+            for c in cur_snap.get("controls", []):
+                if not isinstance(c, Mapping) or c.get("role") not in roles:
+                    continue
+                if "enabled" not in c.get("states", []):
+                    continue
+                if name_sub in str(c.get("name", "")).strip().lower():
+                    return c
+            return None
+
+        # 1) 通过 Chat settings -> Instrument 核实或切换目标 Lyria 模型（拒绝 Lite/退役型号）
+        chat_settings_btn = _ctrl_by_name(snap, "chat settings", ("button", "push button"))
+        if chat_settings_btn is not None:
+            self._click_control(chat_settings_btn, not_submitted=True)
+            menu_snap = snap
+            inst_item: Mapping[str, Any] | None = None
+            deadline = time.monotonic() + 1.4
+            while True:
+                time.sleep(0.15)
+                menu_snap = self._snapshot(not_submitted=True)
+                inst_item = _ctrl_by_name(menu_snap, "instrument", ("menu item", "button", "push button"))
+                if inst_item is not None or time.monotonic() >= deadline:
+                    break
+            if inst_item is not None:
+                inst_label = str(inst_item.get("name", "")).strip()
+                inst_low = inst_label.lower()
+                if not _is_disallowed_model_label(inst_low):
+                    for want in acceptable_models:
+                        if want in inst_low:
+                            verified_model_label = want
+                            break
+                if verified_model_label is None:
+                    self._click_control(inst_item, not_submitted=True)
+                    sub_deadline = time.monotonic() + 1.4
+                    sub_snap = menu_snap
+                    target_opt: Mapping[str, Any] | None = None
+                    while True:
+                        time.sleep(0.15)
+                        sub_snap = self._snapshot(not_submitted=True)
+                        for want in acceptable_models:
+                            cand = next(
+                                (
+                                    c
+                                    for c in sub_snap.get("controls", [])
+                                    if isinstance(c, Mapping)
+                                    and c.get("role") in ("menu item", "radio button", "button", "push button", "list item")
+                                    and "enabled" in c.get("states", [])
+                                    and want in str(c.get("name", "")).strip().lower()
+                                    and "instrument" not in str(c.get("name", "")).strip().lower()
+                                    and not _is_disallowed_model_label(str(c.get("name", "")))
+                                ),
+                                None,
+                            )
+                            if cand is not None:
+                                target_opt = cand
+                                verified_model_label = want
+                                break
+                        if target_opt is not None or time.monotonic() >= sub_deadline:
+                            break
+                    if target_opt is not None:
+                        self._click_control(target_opt, not_submitted=True)
+                        time.sleep(0.2)
+            # 无论是否命中菜单项，统一关闭 Chat settings 弹层，保持页面整洁。
+            self._press_escape(not_submitted=True)
+            time.sleep(0.15)
+            snap = self._snapshot(not_submitted=True)
+            if _ctrl_by_name(snap, "instrument", ("menu item",)) is not None:
+                self._press_escape(not_submitted=True)
+                time.sleep(0.15)
+                snap = self._snapshot(not_submitted=True)
+
+        if verified_model_label is None:
+            verified_model_label = verify_active_model_in_snapshot(snap, channel="flow_music", model_id=model_id)
+
+        # 2) 若 Compose 侧栏折叠在屏外（width<=0 或 x>=1200），点 Toggle compose panel 展开。
+        def _compose_visible(cur_snap: Mapping[str, Any]) -> bool:
+            for c in cur_snap.get("controls", []):
+                if not isinstance(c, Mapping):
+                    continue
+                cname = str(c.get("name", "")).strip().lower()
+                if cname in ("sound description", "generate"):
+                    bbox = c.get("bbox")
+                    if isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[0]) < 1200:
+                        return True
+            return False
+
+        if not _compose_visible(snap):
+            toggle_btn = _ctrl_by_name(snap, "toggle compose panel", ("button", "push button", "toggle button"))
+            if toggle_btn is not None:
+                self._click_control(toggle_btn, not_submitted=True)
+                deadline = time.monotonic() + 1.4
+                while True:
+                    time.sleep(0.15)
+                    snap = self._snapshot(not_submitted=True)
+                    if _compose_visible(snap) or time.monotonic() >= deadline:
+                        break
+
+        # 3) 按请求同步纯音乐开关（Toggle instrumental mode）
+        if parameters.get("instrumental") is not None:
+            want_inst = bool(parameters["instrumental"])
+            inst_toggle = _ctrl_by_name(snap, "toggle instrumental mode", ("toggle button", "check box", "button"))
+            if inst_toggle is not None:
+                is_checked = "checked" in inst_toggle.get("states", []) or "pressed" in inst_toggle.get("states", [])
+                if is_checked != want_inst:
+                    self._click_control(inst_toggle, not_submitted=True)
+                    time.sleep(0.2)
+                    snap = self._snapshot(not_submitted=True)
+
+        return snap, verified_model_label
 
     def _dismiss_whats_new_modal(
         self,
@@ -2521,6 +2742,19 @@ class OfficialFlowUiDriver:
             return any(want in all_text for want in acceptable_models)
 
         controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        if channel == "flow_music" and any(
+            c.get("role") in ("button", "push button", "toggle button")
+            and "enabled" in c.get("states", [])
+            and str(c.get("name", "")).strip().lower() in ("chat settings", "toggle compose panel")
+            for c in controls
+        ):
+            snap, verified_model_label = self._prepare_flow_music_producer_ui(
+                snap,
+                model_id=model_id,
+                parameters=parameters,
+            )
+            return snap, verified_model_label, False
+
         is_popover = _is_settings_popover_open(snap)
         if not is_popover:
             settings_btn, is_popover_trigger = _find_settings_trigger_button(controls)
@@ -3464,6 +3698,11 @@ class OfficialFlowUiDriver:
                 meta_record["observed_balance_after"] = obs_after
                 self._save_attempt_meta(req.attempt_id, meta_record)
             if obs_after is None:
+                route_after = _project_route(snap)
+                if req.channel == "flow_video" and obs_before is not None and route_after is not None and route_after[1]:
+                    snap = self._return_from_asset_detail_to_project_grid(
+                        snap, project_id=route_after[0], not_submitted=False
+                    )
                 obs_after, snap = self._read_balance_from_account_panel(
                     snap, not_submitted=False, refresh_before_click=True
                 )
@@ -3548,6 +3787,11 @@ class OfficialFlowUiDriver:
                     meta_record["observed_balance_after"] = obs_after
                     self._save_attempt_meta(req.attempt_id, meta_record)
                 if obs_after is None:
+                    route_after = _project_route(snap)
+                    if req.channel == "flow_video" and obs_before is not None and route_after is not None and route_after[1]:
+                        snap = self._return_from_asset_detail_to_project_grid(
+                            snap, project_id=route_after[0], not_submitted=False
+                        )
                     obs_after, snap = self._read_balance_from_account_panel(
                         snap, not_submitted=False, refresh_before_click=True
                     )

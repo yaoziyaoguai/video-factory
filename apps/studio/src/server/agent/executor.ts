@@ -491,6 +491,7 @@ export class ConversationRunner {
             this.endEarly("timeout");
           }
         }, this.options.limits.turnMs) : undefined;
+        let thrownErrorMessage: string | undefined;
         try {
           const skill = before.skill_id ? (await this.options.host.listSkills()).find(item => item.id === before.skill_id) : null;
           if (before.skill_id && !skill) throw new Error("指定 Skill 已不可用");
@@ -527,17 +528,18 @@ export class ConversationRunner {
             assistantText = end.text;
             if (!selfAborted && (end.stopReason === "error" || end.stopReason === "length")) {
               outcome = "failed";
-              // stopReason=error 可能来自模型、运行时或回调。只记录 SDK 的已知固定文本。
+              // stopReason=error 可能来自模型、运行时或回调。只记录 SDK 固定文本或脱敏分类标签。
               process.emitWarning(`agent turn ${request.id} 失败: ${end.stopReason === "length" ? "输出长度超限" : safeErrorText(end.errorMessage)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, end.durationMs)}`);
             }
           }
         } catch (error) {
           // prompt 抛出时上面的赋值未到达，这里按当前回合状态直接判定。
           assistantText = (this.assistantEnd as { text: string } | null)?.text ?? "";
+          thrownErrorMessage = error instanceof Error ? error.message : undefined;
           const aborted = this.current?.requestId === request.id && this.current.abortReason !== null;
           if (!aborted) {
             outcome = "failed";
-            process.emitWarning(`agent turn ${request.id} 失败: ${safeErrorText(error instanceof Error ? error.message : undefined)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, undefined, error)}`);
+            process.emitWarning(`agent turn ${request.id} 失败: ${safeErrorText(thrownErrorMessage)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, undefined, error)}`);
           }
         } finally {
           clearTimeout(timer);
@@ -548,6 +550,10 @@ export class ConversationRunner {
         else if (outcome !== "failed" && (abortReason === "timeout" || abortReason === "tool_limit")) {
           // 超限保存已发生事实并结束本回合；不自动新开回合补做。
           outcome = "completed";
+        }
+        const finalEnd = this.assistantEnd as { errorMessage?: string } | null;
+        if (outcome === "failed" && failureNotice === null && !finalEnd?.errorMessage && thrownErrorMessage) {
+          failureNotice = noticeFor(outcome, abortReason, thrownErrorMessage);
         }
       }
     } catch (error) {
@@ -694,21 +700,70 @@ function userMessageText(message: { content: unknown }): string {
     .map(block => block.text).join("");
 }
 
-function noticeFor(outcome: "completed" | "stopped" | "failed", abortReason: AbortReason, providerError: string | undefined): string | null {
+export interface ClassifiedProviderFailure {
+  category: "quota_exceeded" | "rate_limited" | "auth_failed" | "model_not_found" | "upstream_unavailable";
+  notice: string;
+}
+
+// 供应商正文和回调错误都可能回显凭据或私有内容。日志只放行 SDK 固定错误文本或脱敏分类标签。
+const SAFE_ERROR_TEXTS = new Set(["Request timed out.", "Connection error.", "Request was aborted."]);
+
+// 脱敏分类上游文本模型失败原因：不回显任何原文、凭据、URL 或提示词，只映射为固定分类与可操作提示。
+export function classifyProviderFailure(providerError: string | undefined): ClassifiedProviderFailure | null {
+  if (!providerError) return null;
+  const text = providerError.trim();
+  if (!text || SAFE_ERROR_TEXTS.has(text)) return null;
+  if (/(?:^|\D)429(?:\D|$)|RESOURCE_EXHAUSTED|rate[_\s-]?limit|too many requests|quota/i.test(text)) {
+    if (/free[_\s-]?tier|exceeded your current quota|billing|insufficient[_\s-]?quota|limit:\s*0/i.test(text)) {
+      return {
+        category: "quota_exceeded",
+        notice: "本回合执行失败（当前文本模型配额耗尽或仍处于免费层 HTTP 429），已提交的内容保持不变；请在供应商后台绑定计费额度，或在模型配置中切换文本模型。",
+      };
+    }
+    return {
+      category: "rate_limited",
+      notice: "本回合执行失败（文本模型触发请求速率限制 HTTP 429），已提交的内容保持不变；请稍后重试，或在模型配置中切换备选模型。",
+    };
+  }
+  if (/(?:^|\D)(?:401|403)(?:\D|$)|UNAUTHENTICATED|PERMISSION_DENIED|invalid[_\s-]?api[_\s-]?key|API key not valid|authentication failed|incorrect api key/i.test(text)) {
+    return {
+      category: "auth_failed",
+      notice: "本回合执行失败（文本模型鉴权未通过 HTTP 401/403），已提交的内容保持不变；请前往模型配置检查 API Key 或服务权限。",
+    };
+  }
+  if (/(?:^|\D)404(?:\D|$)|NOT_FOUND|model[_\s-]?not[_\s-]?found|does not exist|not found for API version/i.test(text)) {
+    return {
+      category: "model_not_found",
+      notice: "本回合执行失败（文本模型不存在或当前账号不可用 HTTP 404），已提交的内容保持不变；请前往模型配置核对型号。",
+    };
+  }
+  if (/(?:^|\D)(?:500|502|503|504)(?:\D|$)|UNAVAILABLE|overloaded|internal error|bad gateway|service unavailable/i.test(text)) {
+    return {
+      category: "upstream_unavailable",
+      notice: "本回合执行失败（文本模型上游服务暂时不可用 HTTP 5xx），已提交的内容保持不变；请稍后重试或切换备选模型。",
+    };
+  }
+  return null;
+}
+
+export function noticeFor(outcome: "completed" | "stopped" | "failed", abortReason: AbortReason, providerError: string | undefined): string | null {
   if (outcome === "stopped") return "本回合已停止；停止前已完成的事实保持不变。";
   if (abortReason === "tool_limit") return "本回合达到工具调用上限，已提前结束；已完成的交付与提案保持不变，可继续发起新请求。";
   if (abortReason === "timeout") return "本回合超过时间上限，已提前结束；已完成的交付与提案保持不变，可继续发起新请求。";
   if (outcome === "failed" && providerError === "Request timed out.") return "文本模型请求超时，消息已保留；请稍后重试，或检查网络与代理。";
-  if (outcome === "failed") return providerError === "Connection error."
-    ? "暂时无法连接文本模型，消息已保留；请稍后重试。"
-    : "本回合执行失败，已提交的内容保持不变；请稍后重试。";
+  if (outcome === "failed") {
+    if (providerError === "Connection error.") return "暂时无法连接文本模型，消息已保留；请稍后重试。";
+    const classified = classifyProviderFailure(providerError);
+    if (classified) return classified.notice;
+    return "本回合执行失败，已提交的内容保持不变；请稍后重试。";
+  }
   return null;
 }
 
-// 供应商正文和回调错误都可能回显凭据或私有内容。日志只放行 SDK 固定错误文本。
-const SAFE_ERROR_TEXTS = new Set(["Request timed out.", "Connection error.", "Request was aborted."]);
-function safeErrorText(message: string | undefined): string {
-  return message !== undefined && SAFE_ERROR_TEXTS.has(message) ? message : "本回合执行失败";
+export function safeErrorText(message: string | undefined): string {
+  if (message !== undefined && SAFE_ERROR_TEXTS.has(message)) return message;
+  const classified = classifyProviderFailure(message);
+  return classified ? `本回合执行失败 [category=${classified.category}]` : "本回合执行失败";
 }
 
 function turnFailureDetail(epoch: number, turnElapsedMs: number | null, lastBoundary: { type: string; at: number } | null, assistantDurationMs?: number, error?: unknown): string {

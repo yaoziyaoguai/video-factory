@@ -28,11 +28,14 @@ export function FrameSettings({ page, bootstrap, conversations, onConversation, 
 }) {
   const canManage = bootstrap?.accountRole !== "creator";
   const [skillsVisited, setSkillsVisited] = useState(page === "skills");
+  const [servicesVisited, setServicesVisited] = useState(page === "services");
   useEffect(() => { if (page === "skills") setSkillsVisited(true); }, [page]);
+  useEffect(() => { if (page === "services") setServicesVisited(true); }, [page]);
   return <section className="agent-settings-page" aria-label={framePageTitle[page]} hidden={page === "chat"} data-page={page}><div className="agent-settings-content">
     <header className="agent-settings-heading"><h1>{framePageTitle[page]}</h1><button type="button" className="agent-settings-back" onClick={() => onPage("chat")}><ArrowLeft aria-hidden="true" />返回对话</button></header>
-    {canManage && page === "team" ? <TeamSettings /> : canManage && page === "models" ? <ModelConnectionsPanel bootstrap={bootstrap} onPage={onPage} onCatalogRefresh={onCatalogRefresh} /> : canManage && page === "services" ? <ServicesDirectory onCatalogRefresh={onCatalogRefresh} />
+    {canManage && page === "team" ? <TeamSettings /> : canManage && page === "models" ? <ModelConnectionsPanel bootstrap={bootstrap} onPage={onPage} onCatalogRefresh={onCatalogRefresh} />
       : page === "library" && onLibraryBringIn ? <WorkLibrary onBringIn={onLibraryBringIn} bringTarget={libraryBringTarget ?? "new"} /> : page === "profile" ? <ProfileEditor onStorageCleaned={onStorageCleaned} bootstrap={bootstrap} conversations={conversations} onConversation={onConversation} onPage={onPage} onLogout={onLogout} onCatalogRefresh={onCatalogRefresh} budgetPanel={onBudgetRetry ? <ProfileBudget value={budget} issue={budgetIssue} onRetry={onBudgetRetry} /> : null} /> : null}
+    {canManage && (servicesVisited || page === "services") ? <div hidden={page !== "services"}><ServicesDirectory visible={page === "services"} onCatalogRefresh={onCatalogRefresh} /></div> : null}
     {canManage && (skillsVisited || page === "skills") ? <div hidden={page !== "skills"}><SkillPackagesPanel visible={page === "skills"} onCatalogRefresh={onCatalogRefresh} onMutationChange={onSkillMutationChange} /></div> : null}
   </div></section>;
 }
@@ -71,7 +74,7 @@ type KeyedServiceSettings = PexelsSettings | KeyedMaterialSettings;
 
 interface ServiceLoad { phase: "loading" | "ready" | "loadFailed"; settings: FreeServiceSettings | null }
 
-function ServicesDirectory({ onCatalogRefresh }: { onCatalogRefresh: () => Promise<void> }) {
+function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; onCatalogRefresh: () => Promise<void> }) {
   const [group, setGroup] = useState<ServiceGroup>("image");
   const [query, setQuery] = useState("");
   const [loads, setLoads] = useState<Partial<Record<ServiceId, ServiceLoad>>>({});
@@ -82,6 +85,7 @@ function ServicesDirectory({ onCatalogRefresh }: { onCatalogRefresh: () => Promi
   const mounted = useRef(true);
   const [toggleSaving, setToggleSaving] = useState(false);
   const [togglePending, setTogglePending] = useState<{ row: ServiceRow; body: SaveFreeServiceSettingsInput } | null>(null);
+  useEffect(() => { if (!visible) setConfigTarget(null); }, [visible]);
 
   const loadService = useCallback(async (id: ServiceId): Promise<boolean> => {
     setLoads(prev => ({ ...prev, [id]: { phase: "loading", settings: null } }));
@@ -258,13 +262,16 @@ function ServicesDirectory({ onCatalogRefresh }: { onCatalogRefresh: () => Promi
         if (mounted.current) setNotice("配置已保存，但工作台目录刷新失败，请刷新页面。");
       });
     }} /> : null}
-    {configTarget?.kind === "keyed" ? <KeyedServiceConfigDialog row={configTarget} onClose={closeConfig} onSaved={() => void loadService(configTarget.id)} /> : null}
+    {configTarget?.kind === "keyed" ? <KeyedServiceConfigDialog row={configTarget} onClose={closeConfig} onSaved={saved => {
+      if (saved) setLoads(prev => ({ ...prev, [configTarget.id]: { phase: "ready", settings: saved } }));
+      else void loadService(configTarget.id);
+    }} /> : null}
   </>;
 }
 
 // Keyed 素材来源配置面板：只编辑启用与 Key；endpoint 仅 Pexels 且固定只读。读取失败不出表单；
 // 冲突重读不覆盖输入；响应不明同命令重试；关闭清 Key。
-function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; onClose: () => void; onSaved: () => void }) {
+function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; onClose: () => void; onSaved: (settings?: KeyedServiceSettings) => void }) {
   const [phase, setPhase] = useState<"loading" | "loadFailed" | "editing">("loading");
   const [settings, setSettings] = useState<KeyedServiceSettings | null>(null);
   const [enabled, setEnabled] = useState(false);
@@ -289,9 +296,10 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
     setPhase("loading"); setNotice(""); setPending(null);
     try {
       const value = await agentApi.readFreeServiceSettings(row.id) as KeyedServiceSettings;
+      if (!active.current) return;
       setSettings(value); setEnabled(value.enabled); setApiKey(""); setKeyError("");
       setPhase("editing");
-    } catch { setPhase("loadFailed"); }
+    } catch { if (active.current) setPhase("loadFailed"); }
   }, [row.id]);
   useEffect(() => { void load(); }, [load]);
   // 编辑表单挂载后聚焦首字段；microtask 会在 React 提交前执行而取不到 ref。
@@ -305,8 +313,25 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
     if (!pending && dirty) { setConfirmDiscard(true); setNotice(""); return; }
     close();
   };
+  const escapeRef = useRef<() => void>(() => {});
+  escapeRef.current = () => {
+    if (saving) return;
+    if (confirmDiscard) setConfirmDiscard(false);
+    else requestClose();
+  };
+  // 全局监听 Escape：避免焦点停在弹窗外或加载态时 Esc 失效。
+  useEffect(() => {
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      escapeRef.current();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown, true);
+  }, []);
   const onKeyDown = (event: ReactKeyboardEvent) => {
-    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (saving) return; if (confirmDiscard) setConfirmDiscard(false); else requestClose(); return; }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); escapeRef.current(); return; }
     if (event.key !== "Tab") return;
     const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
@@ -331,10 +356,10 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
     setSaving(true);
     dialog.current?.querySelector<HTMLButtonElement>('button[aria-label="关闭配置"]')?.focus();
     try {
-      await agentApi.saveFreeServiceSettings(row.id, body);
+      const receipt = await agentApi.saveFreeServiceSettings(row.id, body);
       if (!active.current) return;
       setPending(null); setApiKey("");
-      onSaved();
+      onSaved(receipt.settings as KeyedServiceSettings);
       onClose();
     } catch (error) {
       if (!active.current) return;
@@ -413,16 +438,29 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     setPhase("loading"); setNotice(""); setPending(null);
     try {
       const value = await agentApi.readFreeServiceSettings("newsnow") as NewsNowSettings;
+      if (!active.current) return;
       setSettings(value); setEnabled(value.enabled);
       setEndpoint(value.endpoint ?? ""); setSourceIds(value.sourceIds.join("、")); setTopics(value.topics.join("、")); setErrors({});
       setPhase("editing");
-    } catch { setPhase("loadFailed"); }
+    } catch { if (active.current) setPhase("loadFailed"); }
   }, []);
   useEffect(() => { void load(); }, [load]);
   // 编辑表单挂载后聚焦首字段；microtask 会在 React 提交前执行而取不到 ref。
   useEffect(() => { if (phase === "editing") endpointInput.current?.focus(); }, [phase]);
 
   const close = () => { if (saving) return; active.current = false; setPending(null); onClose(); };
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeRef.current();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown, true);
+  }, []);
   const onKeyDown = (event: ReactKeyboardEvent) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
     if (event.key !== "Tab") return;
@@ -561,15 +599,28 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     setPhase("loading"); setNotice(""); setPending(null);
     try {
       const value = await agentApi.readFreeServiceSettings("edge-tts") as EdgeTtsSettings;
+      if (!active.current) return;
       setSettings(value); setEnabled(value.enabled);
       setVoice(value.voice); setErrors({});
       setPhase("editing");
-    } catch { setPhase("loadFailed"); }
+    } catch { if (active.current) setPhase("loadFailed"); }
   }, []);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { if (phase === "editing") voiceInput.current?.focus(); }, [phase]);
 
   const close = () => { if (saving) return; active.current = false; setPending(null); onClose(); };
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeRef.current();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown, true);
+  }, []);
   const onKeyDown = (event: ReactKeyboardEvent) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
     if (event.key !== "Tab") return;

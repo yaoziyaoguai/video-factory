@@ -334,6 +334,12 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
           );
         }
         if (error.state === "quote_unavailable" || error.code === "QUOTE_UNAVAILABLE" || error.code === "PRICE_UNAVAILABLE") {
+          if (req.channel === "flow_music") {
+            throw new AgentError(
+              "CAPABILITY_UNAVAILABLE",
+              `Google Flow Music 当前新版网页缺少可核实的整次操作总价（${error.message}）；不以套餐约数折算，未创建提案。可改用内置免费曲库（FreeToUse / Incompetech / Wikimedia）。`,
+            );
+          }
           throw new AgentError(
             "CAPABILITY_UNAVAILABLE",
             `Flow 官方页面当前缺少可核实的整次操作总价（${error.message}）；不以套餐约数折算，未创建提案。`,
@@ -371,6 +377,12 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       );
     }
     if (raw.state === "quote_unavailable" || bodyCode === "QUOTE_UNAVAILABLE" || bodyCode === "PRICE_UNAVAILABLE") {
+      if (req.channel === "flow_music") {
+        throw new AgentError(
+          "CAPABILITY_UNAVAILABLE",
+          `Google Flow Music 当前新版网页未在生成按钮公开单次积分报价（${bodyCode ?? "QUOTE_UNAVAILABLE"}）；按零编造原则不能盲目扣费，未创建提案。可改用内置免费曲库（FreeToUse / Incompetech / Wikimedia）。`,
+        );
+      }
       throw new AgentError(
         "CAPABILITY_UNAVAILABLE",
         `${FLOW_CODE_MESSAGES.QUOTE_UNAVAILABLE}（${bodyCode ?? "QUOTE_UNAVAILABLE"}）；未创建提案，也未回退公开计费 API。`,

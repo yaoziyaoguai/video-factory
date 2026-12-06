@@ -922,7 +922,7 @@ export function buildAgentTools(
   const prepareProduction: ToolDefinition = {
     name: "prepare_production",
     label: "准备制作提案",
-    description: "用户明确委托准备付费制作后，创建待确认的提案（含服务端报价与有效期）；本工具不能批准执行。纯本地拼接、混音或代码渲染直接用 render_project；含付费媒体的整批操作一次提案，不拆出部分先执行。"
+    description: "用户明确委托准备付费制作后，创建待确认的提案（含服务端报价与有效期）；本工具不能批准执行。纯本地拼接、混音或代码渲染（尤其是 code_project）直接用 render_project，不要把 code_project 放进 prepare_production 的 render 操作；含付费媒体的整批操作一次提案（仅可内联受目录支持的 ordered_concat / narrated_concat / timed_narrated_concat / mixed_concat），不拆出部分先执行。"
       + "对话文字可直接用 spec.inputSources 的 message_text 分支（真实 messageId 加逐字原文），没有作品引用时 inputSources 留空，不要为此先创建 Prompt 作品。"
       + "模型与启用参数取自 frame-current-state.mediaModels；render 为本地合成，model:null。按本次需要安排操作，不额外增加步骤；创建次数由通道固定，不要自行加重试。"
       + "正式整片（purpose=production）的成片必须带 workId，且方案等必要依据已通过 confirm_review 认可；受理依据放 reviewInputs（引用 read_work 返回的准确 confirmationId 与事项），实际生成输入放 inputSources，两者不要混同。已认可的方案修订直接作为 inputSources 引用，不复制、不追加报价到正文、不让用户重新认可同一稿。"

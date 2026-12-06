@@ -1175,9 +1175,10 @@ function FlowRunEvidence({ run }: { run: Run }) {
       const media = usage.mediaDurationMs !== undefined
         ? `${(usage.mediaDurationMs / 1000).toFixed(1)} 秒${usage.resolution ? ` · ${usage.resolution}` : ""}`
         : null;
+      const receipt = usage.providerReceiptId ? `回执 ${usage.providerReceiptId}` : null;
       return <div key={op.operationId}>
         <p>{[operationLabel(op, run.operations), channelLabel, countLabel, media].filter(Boolean).join(" · ")}</p>
-        <p>{[quoted, "实扣未知", delta].filter(Boolean).join(" · ")}</p>
+        <p>{[quoted, "实扣未知", delta, receipt].filter(Boolean).join(" · ")}</p>
       </div>;
     })}
   </details>;

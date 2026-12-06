@@ -2108,16 +2108,26 @@ export function resolveSpec(
       // render 目录键按冻结 assembly 分支路由（§10）：prepare 与 accept 必须落到同一条目。
       const entry = lookupCatalogEntry(catalog, op);
       if (!entry) {
+        if (op.kind === "render") {
+          const assemblyMode = "assembly" in op.parameters && typeof op.parameters.assembly === "string"
+            ? op.parameters.assembly
+            : "未知模式";
+          throw new AgentError(
+            "CAPABILITY_UNAVAILABLE",
+            `操作 ${op.operationId}（render · ${assemblyMode}）该能力没有本地可信目录条目，不能准备制作提案；代码工程（code_project）本地合成请先完成图片/配音提案，再单独调用 render_project（¥0.00），或改用受目录支持的拼接模式（如 timed_narrated_concat / mixed_concat）。`,
+          );
+        }
         const hasSameModelDifferentBinding =
           op.model !== null &&
           Object.entries(catalog).some(
             ([key, candidate]) => key.startsWith(`${op.kind}:`) && candidate.binding?.modelId === op.model!.modelId,
           );
+        const opIdentity = `操作 ${op.operationId}（${op.kind}${op.model ? ` · ${op.model.providerId}/${op.model.modelId}` : ""}）`;
         throw new AgentError(
           "CAPABILITY_UNAVAILABLE",
           hasSameModelDifferentBinding
-            ? "模型绑定与本地目录不一致，不能准备制作提案。"
-            : "该能力没有本地可信目录条目，不能准备制作提案。",
+            ? `${opIdentity}模型绑定与本地目录不一致，不能准备制作提案。`
+            : `${opIdentity}该能力没有本地可信目录条目，不能准备制作提案。`,
         );
       }
       if (op.model === null ? entry.binding !== null : !entry.binding || canonicalJson(entry.binding) !== canonicalJson(op.model)) {

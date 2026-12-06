@@ -3057,3 +3057,112 @@ it("P1-5 / P1-9 回归：requestJson 收到非 JSON 502 抛出规范 AgentApiErr
   await waitFor(() => expect(screen.queryByText("服务启动中")).toBeNull());
 });
 
+it("P0-1 / P2-5 / P2-6 回归：失败通知重试与切模型；侧栏当前会话原地改名即时同步；新会话上传保留 Skill", async () => {
+  let conv = conversationFixture("conv-dogfood", "新的会话", 1);
+  const sentBodies: Record<string, unknown>[] = [];
+  const snap = snapshotFixture(conv, {
+    messages: [
+      messageFixture({ id: "msg-u1", requestId: "req-fail-1", role: "user", text: "你好，请开始创作", state: "failed" }),
+      messageFixture({
+        id: "ntc-fail-1",
+        requestId: "req-fail-1",
+        role: "system_notice",
+        kind: "notice",
+        text: "本回合执行失败（当前文本模型配额耗尽或仍处于免费层 HTTP 429），已提交的内容保持不变；请在供应商后台绑定计费额度，或在模型配置中切换文本模型。",
+      }),
+    ],
+  });
+  installWorkbenchRoutes({
+    conversations: [conv],
+    snapshots: { "conv-dogfood": snap },
+    onRequest: (url, call) => {
+      if (url.endsWith("/conversations/conv-dogfood/messages") && call.method === "POST") {
+        sentBodies.push(call.body as Record<string, unknown>);
+        return { status: 201, body: { requestId: "req-retry-2", messageId: "msg-u2" } };
+      }
+      if (url.endsWith("/messages/msg-u2")) {
+        return { status: 200, body: messageFixture({ id: "msg-u2", requestId: "req-retry-2", role: "user", text: "你好，请开始创作", state: "completed" }) };
+      }
+      if (url.endsWith("/conversations/conv-dogfood") && call.method === "PATCH") {
+        const body = call.body as { title: string };
+        conv = { ...conv, title: body.title, revision: conv.revision + 1 };
+        snap.conversation = conv;
+        return { status: 200, body: conv };
+      }
+      if (url.endsWith("/conversations") && call.method === "GET") {
+        return { status: 200, body: { items: [conv], nextCursor: null } };
+      }
+      return null;
+    },
+  });
+  renderAt("/agent/conv-dogfood");
+  const retryBtn = await screen.findByRole("button", { name: "重试本轮" });
+  expect(screen.getByRole("button", { name: "切换文本模型" })).toBeVisible();
+  await userEvent.click(retryBtn);
+  await waitFor(() => expect(sentBodies).toHaveLength(1));
+  expect(sentBodies[0]!.text).toBe("你好，请开始创作");
+
+  // 侧栏展开后点击当前会话的「改名」：输入框落在侧栏内部，回车后顶栏与侧栏即时同步新标题
+  await userEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+  const sideNav = screen.getByRole("navigation", { name: "会话列表" });
+  await userEvent.click(within(sideNav).getByRole("button", { name: "改名" }));
+  const sideInput = within(sideNav).getByRole("textbox", { name: "会话名称" });
+  expect(sideInput).toHaveFocus();
+  await userEvent.clear(sideInput);
+  await userEvent.type(sideInput, "Dogfood 复核会话{enter}");
+  await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "Dogfood 复核会话" })).toBeVisible());
+  expect(within(sideNav).getByText("Dogfood 复核会话")).toBeVisible();
+});
+
+it("P2-6 回归：在 /agent 先选 Skill 再确认上传素材创建新会话后保留所选 Skill", async () => {
+  const created = conversationFixture("conv-upload-skill", "新的会话", 1);
+  const createdSnap = snapshotFixture(created);
+  installWorkbenchRoutes({
+    conversations: [],
+    snapshots: { "conv-upload-skill": createdSnap },
+    onCreate: () => ({ status: 201, body: created }),
+    onRequest: url => {
+      if (url.endsWith("/bootstrap")) {
+        return {
+          status: 200,
+          body: {
+            ...BOOTSTRAP,
+            skills: [{ id: "video-generation", name: "video-generation", description: "视频创作" }],
+          },
+        };
+      }
+      return null;
+    },
+  });
+  vi.spyOn(agentApi, "uploadFile").mockResolvedValue({
+    conversation: { ...created, revision: 2 },
+    attachment: {
+      source: { artifactId: "art-up-1", revisionId: "rev-up-1" },
+      blobId: "blob-up-1",
+      mimeType: "image/png",
+      durationMs: null,
+      facts: {
+        fileName: "ref.png",
+        sizeBytes: 128,
+        rights: "owned_or_licensed",
+        width: 256,
+        height: 144,
+      },
+    },
+  });
+  renderAt("/agent");
+  await screen.findByRole("option", { name: "video-generation" });
+  const skillSelect = screen.getByRole("combobox", { name: "指定 Skill" });
+  await userEvent.selectOptions(skillSelect, "video-generation");
+  expect(skillSelect).toHaveValue("video-generation");
+
+  const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][aria-label="选择本地素材"]')!;
+  const file = new File([new Uint8Array([137, 80, 78, 71])], "ref.png", { type: "image/png" });
+  await userEvent.upload(fileInput, file);
+  await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+
+  await waitFor(() => expect(screen.getByText("ref.png")).toBeVisible());
+  expect(screen.getByRole("combobox", { name: "指定 Skill" })).toHaveValue("video-generation");
+});
+
+

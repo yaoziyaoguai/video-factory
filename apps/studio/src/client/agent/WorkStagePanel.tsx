@@ -85,7 +85,7 @@ interface BatchState {
 
 // 单个素材批次的可复现显示：按 batchId 读取详情，索引项只用于摘要标题；
 // 索引外批次（历史消息点开）直接按所读详情渲染，不重发搜索。组审阅与无事项视图共用。
-type AdoptMaterial = (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number) => void;
+type AdoptMaterial = (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number) => void | Promise<boolean>;
 
 export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, adoptDisabled = false, works, active = true }: {
   batchId: string;
@@ -100,6 +100,13 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
   const [state, setState] = useState<BatchState>({ batch: null, error: null });
   const [attempt, setAttempt] = useState(0);
   const [previewErrors, setPreviewErrors] = useState<Record<string, boolean>>({});
+  const [adoptedIds, setAdoptedIds] = useState<Record<string, boolean>>({});
+  const [adoptingId, setAdoptingId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   useEffect(() => {
     if (!active || !open || (state.batch?.batchId === batchId && !state.error)) return;
     let disposed = false;
@@ -125,8 +132,12 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
     {state.error ? <div className="agent-batch-error">{state.error}<button type="button" onClick={() => setAttempt(value => value + 1)}>重试</button></div>
       : !detail ? <div className="agent-batch-loading">正在读取…</div>
       : detail.results.length === 0 ? <div className="agent-batch-empty">这次搜索没有结果，批次仍保留在这里。</div>
-      : <ol className="agent-batch-results">{detail.results.map((candidate, index) => <li key={candidate.candidateId}>
-        {candidate.kind === "image" && candidate.previewUrl ? <img src={candidate.previewUrl} alt="" loading="lazy" /> : null}
+      : <ol className="agent-batch-results">{detail.results.map((candidate, index) => {
+        const adopted = Boolean(adoptedIds[candidate.candidateId]);
+        const adopting = adoptingId === candidate.candidateId;
+        const aspect = candidate.width && candidate.height ? `${candidate.width} / ${candidate.height}` : undefined;
+        return <li key={candidate.candidateId}>
+        {candidate.kind === "image" && candidate.previewUrl ? <img src={candidate.previewUrl} alt="" loading="lazy" style={aspect ? { aspectRatio: aspect } : undefined} /> : null}
         {candidate.kind === "video" && open ? <video controls preload="none" poster={candidate.previewUrl ?? undefined}
           src={`/api/agent/v1/material-batches/${encodeURIComponent(batchId)}/candidates/${encodeURIComponent(candidate.candidateId)}/preview`}
           aria-label={`预览 ${candidate.title || `第 ${index + 1} 段视频`}`}
@@ -150,10 +161,22 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
             </span>
             {candidate.kind === "video" && previewErrors[candidate.candidateId] ? <p className="agent-field-error" role="status">视频预览加载失败，可打开原素材查看。</p> : null}
           </>}
-          <button type="button" className="agent-batch-adopt" aria-label={`采用「${candidate.title || `第 ${index + 1} ${MATERIAL_UNITS[candidate.kind]}`}」`} disabled={!onAdopt || adoptDisabled}
-            onClick={() => onAdopt?.(detail, candidate, index)}>采用这{MATERIAL_UNITS[candidate.kind]}</button>
+          <button type="button" className="agent-batch-adopt" data-adopted={adopted || undefined} aria-label={adopted ? `已采用「${candidate.title || `第 ${index + 1} ${MATERIAL_UNITS[candidate.kind]}`}」` : `采用「${candidate.title || `第 ${index + 1} ${MATERIAL_UNITS[candidate.kind]}`}」`} disabled={!onAdopt || adoptDisabled || adopting || adopted}
+            onClick={() => {
+              if (!onAdopt || adopting || adopted) return;
+              const result = onAdopt(detail, candidate, index);
+              if (result && typeof (result as Promise<boolean>).then === "function") {
+                setAdoptingId(candidate.candidateId);
+                void (result as Promise<boolean>).then(ok => {
+                  if (!mountedRef.current) return;
+                  setAdoptingId(cur => cur === candidate.candidateId ? null : cur);
+                  if (ok) setAdoptedIds(cur => ({ ...cur, [candidate.candidateId]: true }));
+                });
+              }
+            }}>{adopted ? "✓ 已提交采用" : adopting ? "正在提交采用…" : `采用这${MATERIAL_UNITS[candidate.kind]}`}</button>
         </div>
-      </li>)}</ol>}
+      </li>; })}
+      </ol>}
   </details>;
 }
 

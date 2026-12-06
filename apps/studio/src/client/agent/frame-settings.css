@@ -104,8 +104,8 @@
 .agent-current-model > code { display:block; overflow-wrap:anywhere; font-size:12px; color:var(--frame-muted); }
 .agent-current-model > p { margin:8px 0 0; font-size:12px; color:var(--frame-muted); line-height:1.7; }
 .agent-model-picker { display:flex; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-top:16px; padding-top:16px; border-top:1px dashed var(--frame-line); }
-.agent-model-picker label { flex:1 1 200px; font-size:12px; color:var(--frame-muted); }
-.agent-model-picker select { display:block; width:100%; margin-top:4px; border:1px solid var(--frame-line); border-radius:6px; padding:8px 10px; font-size:13px; color:var(--frame-ink); background:#fff; }
+.agent-model-picker label { flex:1 1 200px; display:grid; gap:4px; font-size:12px; color:var(--frame-muted); }
+.agent-model-picker select { width:100%; min-width:0; border:1px solid var(--frame-line); border-radius:6px; padding:8px 10px; font-size:13px; color:var(--frame-ink); background:#fff; }
 .agent-model-picker .agent-primary-button { flex-shrink:0; }
 .agent-current-reasoning { display:flex; align-items:center; gap:10px; margin-top:12px; font-size:12px; color:var(--frame-muted); }
 .agent-current-reasoning select { border:1px solid var(--frame-line); border-radius:6px; padding:6px 10px; font-size:13px; color:var(--frame-ink); background:#fff; }
@@ -208,12 +208,13 @@
 /* —— 设置面板专属的说明条与表单字段（仅 FrameSettings 子树渲染；modal/按钮基元在 work-library.css 共享块）。 —— */
 .agent-settings-note { margin:-16px 0 18px; color:var(--frame-green); font-size:12px; }
 .agent-root .agent-model-config-button { background:#fff; border:1px solid #d8d5cb; color:var(--frame-green); font-size:12px; padding:4px 12px; border-radius:6px; }
-.agent-config-field { display:block; margin-bottom:12px; font-size:12px; color:var(--frame-muted); }
-.agent-config-field input,.agent-config-field select,.agent-config-field textarea { display:block; width:100%; margin-top:4px; border:1px solid var(--frame-line); border-radius:6px; padding:8px 10px; font-size:13px; color:var(--frame-ink); background:#fff; }
+.agent-config-field { display:grid; gap:4px; margin-bottom:12px; font-size:12px; color:var(--frame-muted); }
+.agent-config-field input,.agent-config-field select,.agent-config-field textarea { width:100%; min-width:0; border:1px solid var(--frame-line); border-radius:6px; padding:8px 10px; font-size:13px; color:var(--frame-ink); background:#fff; }
 .agent-config-field textarea { resize:vertical; }
 .agent-config-summary { margin:2px 0 12px; padding:9px 12px; border:1px dashed var(--frame-line); border-radius:8px; color:var(--frame-muted); font-size:12px; line-height:1.8; }
 @media (max-width:820px) {
   .agent-profile-layout { grid-template-columns:1fr; }
+  .frame-team-settings { grid-template-columns:1fr; }
   .agent-service-heading { display:none; }
   .agent-service-row { grid-template-columns:minmax(0,1fr) auto; row-gap:10px; padding:14px 16px; min-height:0; }
   .agent-service-identity { grid-column:1 / -1; }

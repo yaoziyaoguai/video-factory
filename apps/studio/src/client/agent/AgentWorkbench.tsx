@@ -86,7 +86,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [sidebarHidden, setSidebarHidden] = useState(true);
   const chatPanel = usePanelRef();
   const [focusPreview, setFocusPreview] = useState(false);
-  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width:1060px)").matches);
+  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width:960px)").matches);
   const [chatDrawer, setChatDrawer] = useState(false);
   // UIUX-06 抽屉收起或聚焦审片期间收到 Frame 新回复：点亮未读，回对话即清除。
   const [chatUnread, setChatUnread] = useState(false);
@@ -94,7 +94,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const chatHiddenRef = useRef(false);
   const chatToggle = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    const query = window.matchMedia("(max-width:1060px)");
+    const query = window.matchMedia("(max-width:960px)");
     const change = () => { setNarrow(query.matches); setChatDrawer(false); setChatUnread(false); };
     query.addEventListener("change", change);
     return () => query.removeEventListener("change", change);
@@ -172,7 +172,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [requestProgress, setRequestProgress] = useState<RequestProgress | null>(null);
   const [notices, setNotices] = useState<OutputNotices>({ byConversation: new Map() });
   const [actionError, setActionError] = useState("");
-  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
+  const [renaming, setRenaming] = useState<{ id: string; title: string; location: "side" | "topbar" } | null>(null);
   // 面板布局只在挂载时读取一次作为初始值；拖动后仅写回存储，不反向驱动渲染。
   const [panelLayout] = useState<PanelLayout | null>(loadPanelLayout);
 
@@ -191,6 +191,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [selection, setSelection] = useState<{ artifactId: string; revisionId: string } | null>(null);
   const selectionRef = useRef(selection); selectionRef.current = selection;
   const [skillId, setSkillId] = useState<string | null>(null);
+  // 首次上传附件在 /agent 自动建会话跳转时保留用户预先选好的 Skill，不静默清空。
+  const preserveSkillOnDraftCreate = useRef(false);
   const [skillNotice, setSkillNotice] = useState("");
   const [skillMutation, setSkillMutation] = useState<SkillPackageMutation | null>(null);
   // §11.7 来源8：输入框旁的作品库选择弹层；关闭时焦点回到触发按钮，正文与阅读位置不动。
@@ -612,7 +614,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     userArtifactOpens.current = 0;
     setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setStreamingRequest(null); setStreamCursor(null); setActionError("");
     setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setReviewReceipts({}); setConnectionState(""); setStreamDisconnected(false);
-    setSkillId(null); setUnseenMessages(false); pinnedBottom.current = true;
+    if (preserveSkillOnDraftCreate.current) preserveSkillOnDraftCreate.current = false;
+    else setSkillId(null);
+    setUnseenMessages(false); pinnedBottom.current = true;
     setSelectedWorkId(null); lastSelectedWork.current = null; setOpenBatchId(null);
     if (!conversationId) return;
     const stored = loadDraft(conversationId, storageOwner);
@@ -786,7 +790,18 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const commitRename = async (id: string, title: string, expectedRevision: number) => {
     if (renameBusy.current || !renaming) return;
     renameBusy.current = true; setRenaming(null);
-    try { await agentApi.renameConversation(id, title, expectedRevision); await refreshConversations(); if (id === activeId.current) await refreshSnapshot(id); }
+    try {
+      const updated = await agentApi.renameConversation(id, title, expectedRevision);
+      setConversations(current => current.map(item => item.id === id ? updated : item));
+      const prior = cache.current.get(id);
+      if (prior && updated.revision >= prior.conversation.revision) {
+        const next = { ...prior, conversation: updated };
+        cache.current.set(id, next);
+        if (activeId.current === id) setView(next);
+      }
+      await refreshConversations();
+      if (id === activeId.current) await refreshSnapshot(id);
+    }
     catch (error) { setActionError(error instanceof Error ? error.message : "改名失败。"); await refreshConversations(); }
     finally { renameBusy.current = false; }
   };
@@ -830,7 +845,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       saveDraft(created.id, draft, storageOwner); clearDraft("new", storageOwner);
       return { ...current, [created.id]: draft, new: { text: "", targetArtifactId: null, targetRevisionId: null } };
     });
-    if (!activeId.current) { activeId.current = created.id; navigate(`/agent/${created.id}`); }
+    if (!activeId.current) {
+      preserveSkillOnDraftCreate.current = true;
+      activeId.current = created.id;
+      navigate(`/agent/${created.id}`);
+    }
     void refreshConversations();
     return created;
   };
@@ -1098,9 +1117,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   };
 
   // 候选采用沿用普通会话请求；准确引用藏在可读链接里，独立命令不消费输入框或 Skill 草稿。
-  const adoptMaterial = async (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number) => {
+  const adoptMaterial = async (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number): Promise<boolean> => {
     const id = view.conversation.id;
-    if (!id || materialAdoptDisabled || sending.current.has(id)) return;
+    if (!id || materialAdoptDisabled || sending.current.has(id)) return false;
     const work = view.works.find(item => item.id === batch.workId);
     // 采用素材的默认对象：优先方案稿，其次内容稿（与旧阶段语义一致，来源改为审阅组事项）。
     const workItems = work ? work.reviewGroups.flatMap(group => group.items) : [];
@@ -1125,11 +1144,36 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       const receipt = await agentApi.sendMessages(id, command);
       try { localStorage.removeItem(storageKey); } catch { /* 回执已明确，不改变用户草稿。 */ }
       await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
+      return true;
     } catch (error) {
       if (error instanceof AgentApiError && error.payload.status < 500) {
         try { localStorage.removeItem(storageKey); } catch { /* 拒绝原因仍按原样显示。 */ }
       }
       if (activeId.current === id) setActionError(error instanceof Error ? error.message : "采用请求结果未确认，可再次点击同一候选重试。");
+      return false;
+    } finally { sending.current.delete(id); setSendingNow(false); }
+  };
+
+  // 失败回合一键重试：按原 requestId 找到对应用户消息并重新发送，不改写当前输入框草稿。
+  const retryFailedTurn = async (failedRequestId: string | null) => {
+    const id = view.conversation.id;
+    if (!id || !failedRequestId || !canSend || sendingNow || sending.current.has(id) || view.activeRequestId) return;
+    const failedUserMsg = [...view.messages].reverse().find(item => item.role === "user" && item.requestId === failedRequestId);
+    if (!failedUserMsg) return;
+    const command: MessageInput = {
+      ...messageInput(failedUserMsg.text, failedUserMsg.target ?? null),
+      ...(failedUserMsg.librarySelections.length ? { librarySelections: failedUserMsg.librarySelections } : {}),
+      ...(failedUserMsg.uploads?.length ? { uploads: failedUserMsg.uploads.map(item => item.source) } : {}),
+      skillId: null,
+      mode: "new",
+      steerRequestId: null,
+    };
+    setActionError(""); sending.current.add(id); setSendingNow(true);
+    try {
+      const receipt = await agentApi.sendMessages(id, command);
+      await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
+    } catch (error) {
+      if (activeId.current === id) setActionError(error instanceof Error ? error.message : "重试本轮失败，请稍后再试。");
     } finally { sending.current.delete(id); setSendingNow(false); }
   };
 
@@ -1392,8 +1436,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const selectWork = (id: string | null) => { backToWork(); setReviewNavigation(null); setSelectedWorkId(id); };
   const openReview = (target: ReviewNavigation) => { setChatDrawer(false); backToWork(); setSelectedWorkId(target.workId); setReviewNavigation(target); };
   const openModelsSettings = useCallback(() => setPage("models"), []);
-  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences });
-  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences };
+  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn });
+  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn };
   const messageActions = useMemo(() => ({
     onOpenArtifact: (id: string, rev?: string) => messageCallbacks.current.openArtifact(id, rev),
     onOpenRun: (id: string) => void messageCallbacks.current.openRun(id),
@@ -1403,9 +1447,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       messageCallbacks.current.rebindProposal(proposal, changes),
     onReply: (proposal: Proposal) => { messageCallbacks.current.replyToProposal(proposal); composerInput.current?.focus(); },
     onRetry: () => void messageCallbacks.current.retryReferences(),
+    onRetryTurn: (requestId: string | null) => void messageCallbacks.current.retryFailedTurn(requestId),
   }), []);
-  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={view.proposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
-    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, view.proposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings]);
+  const canRetryTurn = canSend && !sendingNow && !view.activeRequestId;
+  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={view.proposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
+    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, view.proposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
@@ -1434,7 +1480,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const focusButton = hasWorkspaceContent || focusPreview ? <button type="button" className="agent-focus-toggle" aria-label={focusPreview ? "展开对话" : "展开作品区"}
     onClick={() => { if (focusPreview) chatPanel.current?.expand(); else chatPanel.current?.collapse(); setFocusPreview(!focusPreview); }}>
     {focusPreview ? <PanelLeftOpen /> : <Maximize2 />}{focusPreview ? "展开对话" : "聚焦审片"}</button> : null;
-  const title = view.conversation.title || "新的对话";
+  const listedTitle = conversationId ? conversations.find(item => item.id === conversationId)?.title ?? "" : "";
+  const title = view.conversation.title || listedTitle || (conversationId ? "…" : "新的对话");
   const discussArtifact = () => {
     if (!openArtifactHead) return;
     bindTarget(openArtifactHead);
@@ -1491,12 +1538,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       <nav className="agent-conversation-list" aria-label="会话列表">{conversations.map(conversation => {
         const notice = notices.byConversation.get(conversation.id);
         return <div key={conversation.id} className={`agent-conversation${conversation.id === conversationId && page === "chat" ? " active" : ""}`}>
-          {renaming?.id === conversation.id && conversation.id !== conversationId ? <input autoFocus className="agent-rename-input" value={renaming.title}
-            onChange={event => setRenaming({ id: conversation.id, title: event.target.value })}
+          {renaming?.id === conversation.id && renaming.location === "side" ? <input autoFocus className="agent-rename-input" value={renaming.title}
+            onChange={event => setRenaming({ id: conversation.id, title: event.target.value, location: "side" })}
             onBlur={() => void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision)}
-            onKeyDown={event => { if (event.key === "Enter") void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision); if (event.key === "Escape") setRenaming(null); }} aria-label="会话名称" />
+            onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision); } if (event.key === "Escape") setRenaming(null); }} aria-label="会话名称" />
             : <button type="button" className="agent-conversation-open" onClick={() => openConversation(conversation.id)}><MessageSquare /><span className="agent-conversation-title">{conversation.title}</span>{notice?.length ? <span className="agent-notice-dot" aria-label="有新产出" title="有新产出" /> : null}</button>}
-          <button type="button" className="agent-conversation-rename" aria-label="改名" onClick={() => setRenaming({ id: conversation.id, title: conversation.title })}><Pencil /></button>
+          <button type="button" className="agent-conversation-rename" aria-label="改名" onClick={() => setRenaming({ id: conversation.id, title: conversation.title, location: "side" })}><Pencil /></button>
         </div>;
       })}{conversationCursor ? <button type="button" onClick={() => void loadMoreConversations()}>更多会话</button> : null}</nav>
     </aside>
@@ -1514,12 +1561,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       {actionError ? <div className="agent-action-error" role="alert"><span>{actionError}</span><button type="button" onClick={() => setActionError("")}>知道了</button></div> : null}
       {focusPreview && !workMode ? progressCard(true) : null}
       <Group className="agent-main" orientation="horizontal" id="vf-agent-panels" onLayoutChanged={layout => { if (!compactWork && layout["agent-chat"]) savePanelLayout(layout); }} defaultLayout={panelLayout ?? undefined}>
-        <Panel id="agent-chat" defaultSize="27%" minSize="23%" maxSize="42%" collapsible panelRef={chatPanel} onResize={size => { if (!compactWork) setFocusPreview(size.asPercentage === 0); }}>
+        <Panel id="agent-chat" defaultSize="29%" minSize="25%" maxSize="42%" collapsible panelRef={chatPanel} onResize={size => { if (!compactWork) setFocusPreview(size.asPercentage === 0); }}>
           <section className="agent-chat" inert={chatHidden}>
 <header className="agent-topbar agent-conversation-heading">
         <button type="button" className="agent-icon-button" aria-label="切换侧栏" aria-expanded={!sidebarHidden} onClick={() => setSidebarHidden(value => !value)}><PanelLeft /></button>
-        <div className="agent-topbar-title">{renaming?.id === conversationId && conversationId ? <input autoFocus className="agent-rename-input" aria-label="会话名称" value={renaming.title} onChange={event => setRenaming({ id: conversationId, title: event.target.value })} onBlur={() => void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision)} onKeyDown={event => { if (event.key === "Enter") void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision); if (event.key === "Escape") setRenaming(null); }} /> : <h1 onDoubleClick={() => conversationId && setRenaming({ id: conversationId, title })}>{page === "chat" ? title : framePageTitle[page]}</h1>}</div>
-        <button type="button" className="agent-title-rename" aria-label="重命名当前对话" hidden={page !== "chat" || !conversationId} onClick={() => conversationId && setRenaming({ id: conversationId, title })}><Pencil /></button>
+        <div className="agent-topbar-title">{renaming?.id === conversationId && renaming.location === "topbar" && conversationId ? <input autoFocus className="agent-rename-input" aria-label="会话名称" value={renaming.title} onChange={event => setRenaming({ id: conversationId, title: event.target.value, location: "topbar" })} onBlur={() => void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision)} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision); } if (event.key === "Escape") setRenaming(null); }} /> : <h1 onDoubleClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}>{page === "chat" ? title : framePageTitle[page]}</h1>}</div>
+        <button type="button" className="agent-title-rename" aria-label="重命名当前对话" hidden={page !== "chat" || !conversationId} onClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}><Pencil /></button>
         {compactWork && chatDrawer ? <button type="button" className="agent-icon-button" aria-label="关闭对话" onClick={closeChat}><X /></button> : null}
         <span className="agent-runtime-label agent-sr-only">{model?.availability === "configured" ? `${model.name}${isSimulated ? " · 模拟媒体" : ""}` : "文本模型待配置"}</span>
       </header>
@@ -1598,7 +1645,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           </section>
         </Panel>
         <Separator className="agent-resizer" aria-label="调整对话与预览的宽度" title="拖动或用左右方向键调整宽度" />
-        <Panel id="agent-preview" minSize="58%">
+        <Panel id="agent-preview" minSize="55%">
           <section className="agent-preview">
             {!workMode ? <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{view.runs.length ? <button type="button" onClick={() => void openRun(view.runs[0]!.id)}>制作记录 · {view.runs.length}</button> : null}{focusButton}</div> : null}
             {!workMode && view.artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{view.artifacts.map(artifact => <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={!inspectedRun && selection?.artifactId === artifact.id} onClick={() => openArtifact(artifact.id)}><span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{stageOwnedLabel(view.works, artifact)}就绪</small></span>{notices.byConversation.get(conversationId ?? "")?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>)}{view.artifactCursor ? <button type="button" onClick={() => void loadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
@@ -1687,6 +1734,8 @@ type MessageRowProps = {
   poolModels?: Bootstrap["models"] | undefined;
   onRebind?: ((proposal: Proposal, changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"]) => Promise<Proposal>) | undefined;
   onOpenModelsSettings?: (() => void) | undefined;
+  canRetryTurn?: boolean | undefined;
+  onRetryTurn?: ((requestId: string | null) => void) | undefined;
   onAccept?: ((proposal: Proposal) => void) | undefined; onReply: (proposal: Proposal) => void; accepting: string[];
   rebindingIds?: readonly string[] | undefined;
   revisions: Record<string, ArtifactRevision>; errors: Record<string, string>; onRetry: () => void;
@@ -1720,11 +1769,11 @@ function messageRowSignature({ works, message, artifacts, runs, materialBatches,
 }
 
 function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): boolean {
-  if (prev.message !== next.message || prev.anchored !== next.anchored) return false;
+  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.canRetryTurn !== next.canRetryTurn) return false;
   // 回调经 messageActions 的 ref 转发是稳定引用，出现新引用即视为行为变化。
   if (prev.onOpenArtifact !== next.onOpenArtifact || prev.onOpenRun !== next.onOpenRun || prev.onOpenBatch !== next.onOpenBatch
     || prev.onAccept !== next.onAccept || prev.onRebind !== next.onRebind || prev.onOpenModelsSettings !== next.onOpenModelsSettings
-    || prev.onReply !== next.onReply || prev.onRetry !== next.onRetry) return false;
+    || prev.onReply !== next.onReply || prev.onRetry !== next.onRetry || prev.onRetryTurn !== next.onRetryTurn) return false;
   if (next.message.references.proposalIds.length) {
     for (const key of ["works", "artifacts", "proposals", "runs", "materialBatches", "revisions", "errors", "accepting", "rebindingIds", "budgetRemaining", "poolModels"] as const) if (prev[key] !== next[key]) return false;
     return true;
@@ -1732,8 +1781,13 @@ function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): 
   return messageRowSignature(prev) === messageRowSignature(next);
 }
 
-export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, anchored, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, errors, onRetry }: MessageRowProps) {
+export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, canRetryTurn, onRetryTurn, anchored, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, errors, onRetry }: MessageRowProps) {
   const isUser = message.role === "user", notice = message.role === "system_notice";
+  const isTurnFailureNotice = notice && (
+    message.text.startsWith("本回合执行失败")
+    || message.text.startsWith("文本模型请求超时")
+    || message.text.startsWith("暂时无法连接文本模型")
+  );
   const targetTitle = message.feedback?.workId ? works.find(work => work.id === message.feedback?.workId)?.title ?? "已选创作"
     : message.target ? artifacts.find(artifact => artifact.id === message.target?.artifactId)?.title ?? "已选作品" : null;
   // 片段针对（B1）：按 runId+segmentId 找回该次运行里的片段标题；找不到就说明段已不在，不猜。
@@ -1751,6 +1805,10 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
       {message.feedback ? <span className="agent-feedback-tag">{message.feedback.disposition === "next_version" ? "意见（留给下一版）" : "修改意见"}</span> : null}
       {targetTitle ? <span className="agent-message-target">针对：{targetTitle}{segment ? ` · 片段「${segmentTitle ?? "已不在当前版本"}」` : ""}</span> : null}
       <MarkdownText text={message.text} />
+      {isTurnFailureNotice && (onRetryTurn || onOpenModelsSettings) ? <div className="agent-notice-actions">
+        {onRetryTurn && message.requestId ? <button type="button" disabled={!canRetryTurn} onClick={() => onRetryTurn(message.requestId)}>重试本轮</button> : null}
+        {onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
+      </div> : null}
       {message.uploads?.length ? <Suspense fallback={null}><UploadChips attachments={message.uploads} onOpen={onOpenArtifact} /></Suspense> : null}
       {message.librarySelections.length ? <div className="agent-library-chips">
         {message.librarySelections.map((selection, index) => <span className="agent-library-chip" key={index}>作品库 · {selection.source.kind === "project_file" ? selection.source.relativePath : "素材"}</span>)}

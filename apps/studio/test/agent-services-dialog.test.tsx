@@ -555,3 +555,14 @@ it("素材 Key 不回显：行内只显示配置状态，配置面板留空表�
   expect(screen.queryByText("RSSHub")).toBeNull();
   expect(screen.queryByLabelText("RSSHub API Key")).toBeNull();
 });
+
+it("P2-2 回归：配置 Pexels 弹窗在焦点离开输入框（落到 body）时按 Escape 仍可关闭", async () => {
+  installRoutes();
+  renderServicesPage();
+  await userEvent.click(await screen.findByRole("button", { name: /配置 Pexels/ }));
+  expect(await screen.findByRole("dialog", { name: "配置 Pexels" })).toBeVisible();
+  (document.activeElement as HTMLElement | null)?.blur();
+  document.body.focus();
+  fireEvent.keyDown(window, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "配置 Pexels" })).toBeNull());
+});

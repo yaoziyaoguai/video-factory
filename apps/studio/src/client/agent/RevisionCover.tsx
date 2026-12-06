@@ -17,8 +17,8 @@ export function revisionExcerpt(revision?: ArtifactRevision | null, source?: Con
 }
 
 // 封面、时长和文稿摘录来自所指的同一修订。长列表不创建视频播放器。
-export function RevisionCover({ revision, source, unavailable = false, ref }: {
-  revision?: ArtifactRevision | null | undefined; source?: ContentSource | null | undefined; unavailable?: boolean; ref?: Ref<HTMLSpanElement>;
+export function RevisionCover({ revision, source, unavailable = false, eager = false, ref }: {
+  revision?: ArtifactRevision | null | undefined; source?: ContentSource | null | undefined; unavailable?: boolean; eager?: boolean; ref?: Ref<HTMLSpanElement>;
 }) {
   const content = revision?.content;
   const media = content?.format === "media" ? content : null;
@@ -26,7 +26,7 @@ export function RevisionCover({ revision, source, unavailable = false, ref }: {
   const url = media?.mimeType.startsWith("video/") ? blobUrl(media.blobId, "poster") : media?.mimeType.startsWith("image/") ? blobUrl(media.blobId) : "";
   const excerpt = revisionExcerpt(revision, source);
   return <span ref={ref} className="agent-revision-cover">
-    {url && failed !== url ? <img src={url} alt="" loading="lazy" decoding="async" onError={() => setFailed(url)} />
+    {url && failed !== url ? <img src={url} alt="" loading={eager ? "eager" : "lazy"} decoding="async" onError={() => setFailed(url)} />
       : media?.mimeType.startsWith("audio/") ? <span className="agent-cover-excerpt"><Music2 />音频</span>
       : excerpt ? <span className="agent-cover-excerpt"><FileText /><span>{excerpt.slice(0, 82)}</span></span>
       : <span className="agent-cover-placeholder">{Boolean(url && failed === url) || unavailable ? <><ImageOff />封面暂不可用</> : revision || !source ? <FileText /> : "读取中…"}</span>}

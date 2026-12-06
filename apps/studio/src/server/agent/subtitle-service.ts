@@ -264,6 +264,64 @@ export function reviewedNarration(
   return spoken;
 }
 
+function linkedTtsNarration(
+  db: AgentDatabase,
+  scope: Scope,
+  workId: string,
+  videoRef: RevisionRef,
+  videoRow: { creation_binding_json: string | null; run_id: string | null },
+  videoDurationMs: number,
+): MediaContent | null {
+  const candidateRefs: RevisionRef[] = [];
+  const seen = new Set<string>();
+  const addRef = (ref: RevisionRef) => {
+    const key = `${ref.artifactId}:${ref.revisionId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidateRefs.push({ artifactId: ref.artifactId, revisionId: ref.revisionId });
+  };
+  const binding = videoRow.creation_binding_json
+    ? (JSON.parse(videoRow.creation_binding_json) as CreationBinding)
+    : null;
+  if (binding) {
+    for (const source of binding.inputSources) {
+      if (source.kind === "artifact_revision") addRef(source);
+    }
+  }
+  const runId = videoRow.run_id ?? binding?.runId ?? null;
+  if (runId) {
+    const run = db
+      .prepare("SELECT input_revisions_json FROM production_runs WHERE id = ? AND owner_id = ?")
+      .get(runId, scope.ownerId) as { input_revisions_json: string } | undefined;
+    if (run) {
+      for (const ref of JSON.parse(run.input_revisions_json) as RevisionRef[]) addRef(ref);
+    }
+  }
+  const ttsAudios: MediaContent[] = [];
+  for (const ref of candidateRefs) {
+    if (ref.artifactId === videoRef.artifactId && ref.revisionId === videoRef.revisionId) continue;
+    const artifact = getArtifactRow(db, scope.ownerId, ref.artifactId);
+    if (!artifact || artifact.conversation_id !== scope.conversationId) continue;
+    if (artifact.work_id !== null && artifact.work_id !== workId) continue;
+    const row = getRevisionRow(db, ref.artifactId, ref.revisionId);
+    if (!row) continue;
+    const content = rowToArtifactRevision(row).content;
+    if (
+      content.format === "media" &&
+      content.mimeType.startsWith("audio/") &&
+      content.durationMs !== null &&
+      content.dub?.boundaries.length
+    ) {
+      ttsAudios.push(content);
+    }
+  }
+  // 只有当该成片明确绑定了唯一一条带词边界的 TTS 配音，且配音时长不超过成片时长（含轻量容器尾差）时直接复用。
+  if (ttsAudios.length !== 1) return null;
+  const audio = ttsAudios[0]!;
+  if (audio.durationMs! > videoDurationMs + 1500) return null;
+  return audio;
+}
+
 export function registerSubtitle(
   db: AgentDatabase,
   now: string,
@@ -283,6 +341,70 @@ export function registerSubtitle(
       ),
     id = newAgentId("art");
   const state = work ? parseCreationState(work) : null;
+  // 若该作品已有一条未认可的字幕审阅项，且来自同一媒体源或同为 TTS 词边界且文本一致，则升版复用而非产生重复字幕项。
+  if (work && state) {
+    const existingGroup = state.groups.find(
+      (g) => g.title === "字幕" && g.items.every((item) => item.role === "subtitle"),
+    );
+    const sameTrack = (existingContent: SubtitleTrack) =>
+      (existingContent.source.artifactId === source.artifactId &&
+        existingContent.source.revisionId === source.revisionId) ||
+      (track.alignment === "tts_word" &&
+        existingContent.alignment === "tts_word" &&
+        existingContent.cues.map((c) => c.text).join("\n") ===
+          track.cues.map((c) => c.text).join("\n"));
+    const reusable = existingGroup?.items.find((item) => {
+      if (item.approved !== null || item.draft?.kind !== "artifact_revision") return false;
+      const art = getArtifactRow(db, scope.ownerId, item.draft.artifactId);
+      const rev = art ? getRevisionRow(db, item.draft.artifactId, item.draft.revisionId) : undefined;
+      if (!art || !rev) return false;
+      const parsed = rowToArtifactRevision(rev).content;
+      return parsed.format === "subtitles" && sameTrack(parsed);
+    });
+    if (reusable && reusable.draft?.kind === "artifact_revision") {
+      const existingArt = getArtifactRow(db, scope.ownerId, reusable.draft.artifactId)!;
+      const existingRev = getRevisionRow(db, reusable.draft.artifactId, reusable.draft.revisionId)!;
+      const reuseBinding: CreationBinding = {
+        workId: work.id,
+        groupId: existingGroup!.id,
+        itemId: reusable.id,
+        inputSources: [
+          { kind: "artifact_revision", ...source, digest: media.row.digest },
+        ],
+        reviewInputs: [],
+        purpose: "draft",
+      };
+      const nextRev = insertRevision(
+        db,
+        now,
+        existingArt,
+        existingRev.id,
+        { kind: "script", title: existingArt.title, content: track },
+        requestId,
+        "tool_auxiliary",
+        reuseBinding,
+      );
+      reusable.draft = {
+        kind: "artifact_revision",
+        artifactId: existingArt.id,
+        revisionId: nextRev.id,
+        digest: nextRev.digest,
+      };
+      writeWorkState(db, now, work, state);
+      insertEvent(db, now, {
+        ...scope,
+        kind: "artifact.delivered",
+        entityId: existingArt.id,
+        entityVersion: nextRev.revision_number,
+        notification: "new_output",
+      });
+      return {
+        artifact: { artifactId: existingArt.id, revisionId: nextRev.id },
+        revisionNumber: nextRev.revision_number,
+        workId: work.id,
+      };
+    }
+  }
   let binding: CreationBinding | null = null;
   if (work && state) {
     const group = {
@@ -408,12 +530,17 @@ export async function createSubtitle(
   const media = subtitleMedia(db, scope, input.source);
   const blob = blobs.get(ownerId, media.content.blobId);
   blobs.verify(blob);
+  const inheritedTts =
+    media.content.mimeType.startsWith("video/") && !media.content.dub?.boundaries.length
+      ? linkedTtsNarration(db, scope, workId, input.source, media.row, media.duration)
+      : null;
+  const alignmentMedia = inheritedTts ?? media.content;
   const timing = await alignMedia(
     blobs.filePath(blob.digest),
-    media.content,
+    alignmentMedia,
     media.duration,
-    media.content.dub
-      ? reviewedNarration(db, work, media.content.dub.text)
+    alignmentMedia.dub
+      ? reviewedNarration(db, work, alignmentMedia.dub.text)
       : undefined,
     signal,
   );

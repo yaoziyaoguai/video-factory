@@ -13,16 +13,16 @@
 .agent-root .agent-task-footer>.agent-stop { font-size:0; padding:5px; min-width:32px; min-height:32px; justify-content:center; }
 .agent-stop svg { width:12px; height:12px; }
 .agent-composer { padding-inline:14px; }
-.agent-composer-tools { gap:4px; justify-content:flex-start; }
-.agent-composer-pickers { display:flex; gap:4px; }
+.agent-composer-tools { gap:4px; justify-content:flex-start; flex-wrap:nowrap; }
+.agent-composer-pickers { display:flex; gap:4px; flex-shrink:0; }
 .agent-composer[data-file-drop] .agent-composer-card { outline:2px dashed var(--frame-green); outline-offset:-2px; background:#f1f6ef; }
 .agent-video-anchors { display:grid; gap:4px; margin-block:8px; }
 .agent-video-anchors>button,.agent-video-anchors>span { display:flex; align-items:center; gap:8px; text-align:left; }
 .agent-video-anchors>button { color:var(--frame-green); text-decoration:underline; text-underline-offset:3px; }
 .agent-video-anchors img { object-fit:contain; width:46px; height:32px; border-radius:3px; background:var(--frame-soft); }
-.agent-skill-selector { flex:0 1 144px; min-width:min(100%,128px); }
+.agent-skill-selector { flex:0 1 168px; min-width:min(100%,96px); }
 .agent-skill-selector svg { flex-shrink:0; }
-.agent-skill-selector select { min-width:0; }
+.agent-skill-selector select { width:100%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .agent-send-actions { min-width:0; }
 .agent-send-actions>button:first-child:not(.agent-send) { max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .agent-composer-hint { font-size:11px; }
@@ -52,6 +52,9 @@
 .agent-execution-work { display:block; margin-top:3px; font-size:11px; overflow-wrap:anywhere; }
 .agent-execution-record>p { margin:8px 0 0; font-size:11px; }
 
+@container (max-width:340px) {
+  .agent-composer-tools { flex-wrap:wrap; }
+}
 @container (max-width:300px) {
   .agent-skill-selector { max-width:calc(100% - 36px); }
   .agent-skill-selector select { min-width:0; max-width:100%; }
@@ -197,7 +200,7 @@
 .agent-review-more>summary { list-style:none; padding:5px; }
 .agent-review-more>summary::-webkit-details-marker { display:none; }
 .agent-review-more>div { top:100%; bottom:auto; z-index:5; min-width:175px; }
-.agent-review-content.agent-work-draft-scroll,.agent-root.review-focused .agent-review-content.agent-work-draft-scroll { container-type:size; flex:1; min-height:0; overflow:auto; padding:0 var(--desk-pad) 6px; }
+.agent-review-content.agent-work-draft-scroll,.agent-root.review-focused .agent-review-content.agent-work-draft-scroll { container-type:size; flex:1; min-height:0; overflow:auto; padding:0 var(--desk-pad) 24px; }
 .agent-stage-body { font-size:14px; line-height:1.8; }
 /* AESTH-03 放映暗场托盘：影像沉入深炭托盘还原影调；导出行与来源信息仍留在纸面。 */
 .agent-stage-body .agent-preview-media video,.agent-stage-body .agent-preview-media img { display:block; width:100%; max-height:100cqh; object-fit:contain; border-radius:10px; padding:10px; background:#161816; box-shadow:inset 0 1px 0 rgba(255,255,255,0.06),0 8px 24px rgba(22,24,22,0.08); }
@@ -235,7 +238,7 @@
 .agent-cut-switch [aria-pressed=true] { background:var(--frame-soft); font-weight:600; }
 .agent-cut-hint { flex-basis:100%; color:var(--frame-muted); }
 .agent-review-footer { position:relative; flex:none; padding:0; }
-.agent-review-item .agent-work-feedback { position:relative; margin:8px var(--desk-pad) 12px; padding:9px 12px 4px; border:1px solid var(--frame-line); border-radius:6px; background:white; }
+.agent-review-item .agent-work-feedback { position:relative; margin:8px var(--desk-pad) 12px; padding:9px 12px 4px; border:1px solid var(--frame-line); border-radius:6px; background:white; max-height:min(32vh,220px); overflow-y:auto; }
 .agent-work-feedback label { font-size:12px; color:var(--frame-muted); }
 .agent-work-feedback textarea { display:block; width:100%; height:46px; min-height:32px; max-height:85px; font-size:14px; margin:4px 0 0; padding:3px 0; resize:vertical; border:0; background:none; }
 .agent-feedback-tools,.agent-review-actions { display:flex; align-items:center; gap:8px; }
@@ -318,7 +321,7 @@
 /* B13-POLISH-05 抽屉遮罩：压暗退后的工作台突出对话抽屉；点外收起仍由根级 onPointerDownCapture 承接。 */
 .agent-root[data-chat-drawer] .agent-main>[id=agent-preview] { position:relative; }
 .agent-root[data-chat-drawer] .agent-main>[id=agent-preview]::after { content:""; position:absolute; inset:0; z-index:8; background:rgba(36,37,34,0.18); backdrop-filter:blur(1px); pointer-events:none; }
-@media (max-width:1060px), (max-height:600px) {
+@media (max-width:960px), (max-height:600px) {
   .agent-review-item:not([data-compact-feedback]) .agent-work-feedback { display:none; }
   .agent-review-item[data-compact-feedback] .agent-work-feedback { position:absolute; bottom:100%; left:8px; right:8px; z-index:6; margin:0; max-height:45vh; overflow:auto; padding:9px 12px; box-shadow:0 5px 22px #1b241b24; }
   .agent-root .agent-note-trigger { display:inline-flex; align-items:center; gap:4px; font-size:12px; white-space:nowrap; padding:6px 10px; border-radius:6px; background:#fff; border:1px solid #d4d0c5; color:var(--frame-ink); }

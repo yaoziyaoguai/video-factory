@@ -29,10 +29,12 @@ export function SkillPackagesPanel({ visible, onCatalogRefresh, onMutationChange
   const mutation = localMutation ?? view?.mutation ?? null;
   useEffect(() => { onMutationChange?.(mutation); }, [mutation, onMutationChange]);
   const blocked = !view || loading || Boolean(loadError || catalogError || mutation || needsRefresh);
+  const onCatalogRefreshRef = useRef(onCatalogRefresh);
+  onCatalogRefreshRef.current = onCatalogRefresh;
   const refreshCatalog = useCallback(async () => {
-    try { await onCatalogRefresh(); if (active.current) setCatalogError(""); }
+    try { await onCatalogRefreshRef.current(); if (active.current) setCatalogError(""); }
     catch { if (active.current) setCatalogError("目录已读取，但对话 Skill 列表刷新失败。请刷新列表后再使用。"); }
-  }, [onCatalogRefresh]);
+  }, []);
   const load = useCallback(async () => {
     const sequence = ++readSequence.current;
     setLoading(true); setLoadError("");
@@ -116,7 +118,7 @@ export function SkillPackagesPanel({ visible, onCatalogRefresh, onMutationChange
     <div className="agent-settings-toolbar agent-skills-toolbar">
       <p className="agent-config-note">安装后即可在原对话选择 Skill，默认仍为自动选择。</p>
       <div className="agent-inline-actions">
-        <button type="button" className="agent-model-config-button" ref={refreshButton} disabled={loading} onClick={() => void load()}><RefreshCw aria-hidden="true" />{loading ? "读取中…" : "刷新列表"}</button>
+        <button type="button" className="agent-model-config-button" ref={refreshButton} disabled={loading} onClick={() => void load()}><RefreshCw aria-hidden="true" />{loading && view ? "刷新中…" : "刷新列表"}</button>
         <button type="button" className="agent-primary-button" disabled={blocked} onClick={event => open("install", event.currentTarget)}><Plus aria-hidden="true" />安装 Skill</button>
       </div>
     </div>
