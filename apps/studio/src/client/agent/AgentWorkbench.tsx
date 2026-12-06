@@ -15,23 +15,32 @@ import {
   mergeDraftFrames, saveDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
 } from "./workspace-state.js";
 import type { MessageInput, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary } from "../../shared/agent/generated/contracts.js";
-import { RevisionBody, ProposalCard, RunCard, runEnded } from "./ProductionCards.js";
+import { ProposalCard, runEnded } from "./ProductionCards.js";
 export { ProposalCard } from "./ProductionCards.js";
-import { WorkStagePanel, MaterialBatchCard, StandaloneScriptApproval, type AdoptPreview, type ReviewAction, type ReviewEntry, type ReviewNavigation } from "./WorkStagePanel.js";
+import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
 import { MATERIAL_DEFAULT_TITLES, MATERIAL_UNITS } from "./material-labels.js";
 import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Sparkles, UserRound, X } from "lucide-react";
 import { ArtifactIcon, stageOwnedLabel, FrameEmptyPreview, FrameWelcome } from "./FramePresentation.js";
 import { adminPage, framePageTitle, type FramePage } from "./frame-pages.js";
 import { hydrateReferences } from "./references.js";
-import { WorkCenter } from "./WorkCenter.js";
 import { ExecutionRecord, TaskProgress } from "./TaskProgress.js";
 import "./agent.css";
-import "./review-workspace.css";
 
-// 设置面板与作品库弹层懒加载：首屏聊天不打包模型连接/Skill/服务配置等设置页代码（审计第三阶段拆包）。
+// 设置面板、作品库弹层与审阅工作台均按需懒加载：空会话 /agent 首屏不拉取 review-workspace.css 与审阅舞台代码。
 const FrameSettings = lazy(() => import("./FrameSettings.js").then(module => ({ default: module.FrameSettings })));
 const LibraryPickerDialog = lazy(() => import("./WorkLibrary.js").then(module => ({ default: module.LibraryPickerDialog })));
 const UploadChips = lazy(() => import("./UploadChips.js").then(module => ({ default: module.UploadChips })));
+let workStageModulePromise: Promise<{ default: typeof import("./WorkStageSurface.js").WorkStageSurface }> | null = null;
+const loadWorkStageSurface = () => (
+  workStageModulePromise ??= import("./WorkStageSurface.js")
+    .then(module => ({ default: module.WorkStageSurface }))
+    .catch(error => {
+      workStageModulePromise = null;
+      throw error;
+    })
+);
+const preloadWorkStageSurface = () => { void loadWorkStageSurface(); };
+const WorkStageSurface = lazy(loadWorkStageSurface);
 
 // 增量 A 工作台：会话列表 | 对话 | 产物预览 三栏（后两栏可拖动）。
 // 业务事实只来自 API；事件按 id+版本合并；新产出只提示不抢占预览与输入目标。
@@ -92,7 +101,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [chatUnread, setChatUnread] = useState(false);
   // readEventEntity/refreshSnapshot 是 useCallback，读取渲染期的 chatHidden 需走 ref，避免依赖变化重订阅 SSE。
   const chatHiddenRef = useRef(false);
+  const chatFocusFrame = useRef<number | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
+  const sidebarToggle = useRef<HTMLButtonElement>(null);
+  const sidebarTriggerRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     const query = window.matchMedia("(max-width:960px)");
     const change = () => { setNarrow(query.matches); setChatDrawer(false); setChatUnread(false); };
@@ -290,7 +303,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [unseenMessages, setUnseenMessages] = useState(false);
   const [streamCursor, setStreamCursor] = useState<{ id: string; cursor: string; generation: number } | null>(null);
   const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (chatFocusFrame.current !== null) { cancelAnimationFrame(chatFocusFrame.current); chatFocusFrame.current = null; }
+    };
+  }, []);
   const currentDraft = drafts[conversationId ?? "new"] ?? { text: "", targetArtifactId: null, targetRevisionId: null };
 
 
@@ -619,6 +638,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setUnseenMessages(false); pinnedBottom.current = true;
     setSelectedWorkId(null); lastSelectedWork.current = null; setOpenBatchId(null);
     if (!conversationId) return;
+    preloadWorkStageSurface();
     const stored = loadDraft(conversationId, storageOwner);
     setDrafts(current => ({ ...current, [conversationId]: current[conversationId] ?? stored ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
     try {
@@ -783,6 +803,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   }, [conversationId, view.conversation.id, view.works.length, selection, inspectedRun, selectedWorkId, openBatchId]);
 
   const createConversation = async () => {
+    preloadWorkStageSurface();
     try { const created = await agentApi.createConversation("新的会话"); await refreshConversations(); navigate(`/agent/${created.id}`); }
     catch (error) { setActionError(error instanceof Error ? error.message : "创建会话失败。"); }
   };
@@ -834,6 +855,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if ((currentDraft.uploads?.length ?? 0) + pendingFiles.length + files.length > 24) {
       setActionError("每条消息最多附带 24 个上传素材，请减少文件数量。"); return;
     }
+    preloadWorkStageSurface();
     setActionError("");
     uploads.stage(draftId, files);
   };
@@ -853,18 +875,21 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     void refreshConversations();
     return created;
   };
-  const confirmUploads = () => uploads.upload(draftId,
-    () => conversationId ? agentApi.readConversation(conversationId) : createDraftConversation(),
-    ({ conversation, attachment }) => {
-      updateDraftFor(conversation.id, draft => ({ uploads: [...(draft.uploads ?? []), attachment] }));
-      setConversations(current => mergeConversations(current, [conversation]));
-      const prior = cache.current.get(conversation.id);
-      if (prior && conversation.revision >= prior.conversation.revision) {
-        const next = { ...prior, conversation };
-        cache.current.set(conversation.id, next);
-        if (activeId.current === conversation.id) setView(next);
-      }
-    });
+  const confirmUploads = () => {
+    preloadWorkStageSurface();
+    return uploads.upload(draftId,
+      () => conversationId ? agentApi.readConversation(conversationId) : createDraftConversation(),
+      ({ conversation, attachment }) => {
+        updateDraftFor(conversation.id, draft => ({ uploads: [...(draft.uploads ?? []), attachment] }));
+        setConversations(current => mergeConversations(current, [conversation]));
+        const prior = cache.current.get(conversation.id);
+        if (prior && conversation.revision >= prior.conversation.revision) {
+          const next = { ...prior, conversation };
+          cache.current.set(conversation.id, next);
+          if (activeId.current === conversation.id) setView(next);
+        }
+      });
+  };
   const updateDraftText = (text: string) => updateDraft({ text }, false);
   const unbindTarget = () => updateDraft({ targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null });
   const removeLibrarySelection = (index: number) => updateDraft({ librarySelections: currentDraft.librarySelections?.filter((_, i) => i !== index) ?? [] });
@@ -1041,6 +1066,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const draft = currentDraft;
     if (!retry && ((!draft.text.trim() && !(mode === "new" && draft.uploads?.length))
       || (mode === "new" && pendingFiles.length) || (conversationId && pendingSend[conversationId]))) return;
+    // 用户提交瞬间预热审阅舞台与 review-workspace.css，不阻塞首屏 /agent 打开，但在首个交付前就绪。
+    preloadWorkStageSurface();
     let id = conversationId;
     if (!id) {
       sending.current.add("new"); setSendingNow(true);
@@ -1275,14 +1302,52 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const updateFeedback = (text: string) => { if (feedbackTarget) feedback.edit(feedbackTarget, text); };
   const saveFeedback = () => { if (feedbackTarget) return feedback.submit(feedbackTarget); };
 
+  // 零多余回流的输入区自适应高度：文本/行数未变化或短单行未曾撑高时不读 scrollHeight、不写 style.height。
+  const composerMetrics = useRef<{ text: string; lineCount: number; height: number }>({ text: "", lineCount: 1, height: 0 });
+  useEffect(() => {
+    const element = composerInput.current;
+    const text = currentDraft.text;
+    const prev = composerMetrics.current;
+    if (!element || text === prev.text) return;
+    const lineCount = text.length === 0 ? 1 : text.split("\n").length;
+    if (text.length === 0) {
+      if (prev.height !== 0) element.style.height = "";
+      composerMetrics.current = { text: "", lineCount: 1, height: 0 };
+      return;
+    }
+    if (lineCount === 1 && text.length < 48 && prev.height === 0) {
+      composerMetrics.current = { text, lineCount: 1, height: 0 };
+      return;
+    }
+    const shrinking = lineCount < prev.lineCount || text.length < prev.text.length;
+    if (!shrinking && lineCount === prev.lineCount && prev.height > 0 && Math.abs(text.length - prev.text.length) < 12) {
+      composerMetrics.current = { text, lineCount, height: prev.height };
+      return;
+    }
+    if (shrinking) element.style.height = "auto";
+    const scrollHeight = element.scrollHeight;
+    const nextHeight = scrollHeight > 62 ? Math.min(160, scrollHeight) : 0;
+    if (nextHeight !== prev.height || shrinking) {
+      const nextStyle = nextHeight === 0 ? "" : `${nextHeight}px`;
+      if (element.style.height !== nextStyle) element.style.height = nextStyle;
+    }
+    composerMetrics.current = { text, lineCount, height: nextHeight };
+  }, [currentDraft.text]);
+
   // 钉底滚动：消息列表变化在父级处理；流式文本增长由子组件经 onGrow 通知（状态已下沉）。
   // 空会话钉顶不滚底：480px 矮窗下滚到底会把欢迎标题与选题签切出视口（B13-POLISH-05）。
   const messageCount = view.messages.length;
   const keepChatPinned = useCallback(() => {
     const element = chatScroll.current;
     if (!element) return;
-    if (!messageCount && !streamingId.current) { element.scrollTop = 0; return; }
-    if (pinnedBottom.current) element.scrollTop = element.scrollHeight;
+    if (!messageCount && !streamingId.current) {
+      if (element.scrollTop !== 0) element.scrollTop = 0;
+      return;
+    }
+    if (pinnedBottom.current) {
+      const targetTop = element.scrollHeight - element.clientHeight;
+      if (targetTop > 0 && Math.abs(element.scrollTop - targetTop) > 1) element.scrollTop = element.scrollHeight;
+    }
   }, [messageCount]);
   useEffect(() => { keepChatPinned(); }, [view.messages, draftPanels, contextNote, keepChatPinned]);
   const onChatScroll = () => {
@@ -1412,7 +1477,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(conversationId && pendingSend[conversationId]) || Boolean(view.activeRequestId);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
-  const openConversation = (id: string) => { setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
+  const openConversation = (id: string) => { preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
   const activeRuns = view.runs.filter(run => !runEnded(run.state));
   const activeMessage = view.requestMessages.find(message => message.requestId === view.activeRequestId && message.role === "user");
   const activeWorkId = requestProgress?.requestId === view.activeRequestId ? requestProgress.workId : activeMessage?.reviewContext?.workId;
@@ -1462,12 +1527,86 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const compactWork = narrow && (workMode || Boolean(openArtifactHead) || Boolean(inspectedRun) || Boolean(openBatchId));
   const chatHidden = compactWork ? !chatDrawer : focusPreview;
   chatHiddenRef.current = chatHidden;
+  const cancelPendingChatFocus = () => {
+    if (chatFocusFrame.current !== null) {
+      cancelAnimationFrame(chatFocusFrame.current);
+      chatFocusFrame.current = null;
+    }
+  };
+  const scheduleComposerFocus = () => {
+    cancelPendingChatFocus();
+    chatFocusFrame.current = requestAnimationFrame(() => {
+      chatFocusFrame.current = null;
+      if (!chatHiddenRef.current) composerInput.current?.focus({ preventScroll: true });
+    });
+  };
   const showChat = () => {
     setChatUnread(false);
-    if (compactWork) { setChatDrawer(true); requestAnimationFrame(() => composerInput.current?.focus({ preventScroll: true })); }
+    if (compactWork) { setChatDrawer(true); scheduleComposerFocus(); }
     else { chatPanel.current?.expand(); setFocusPreview(false); }
   };
-  const closeChat = () => { setChatDrawer(false); chatToggle.current?.focus(); };
+  const closeChat = () => { cancelPendingChatFocus(); setChatDrawer(false); chatToggle.current?.focus(); };
+  const closeSidebar = () => {
+    setSidebarHidden(true);
+    const trigger = sidebarTriggerRef.current;
+    if (trigger && trigger.isConnected && !trigger.closest("[inert]")) {
+      trigger.focus();
+      return;
+    }
+    const topbarToggle = sidebarToggle.current;
+    if (topbarToggle && !topbarToggle.closest("[inert]")) {
+      topbarToggle.focus();
+      return;
+    }
+    chatToggle.current?.focus();
+  };
+  const toggleSidebar = (trigger: HTMLButtonElement | null) => {
+    if (sidebarHidden) {
+      sidebarTriggerRef.current = trigger;
+      setSidebarHidden(false);
+    } else {
+      closeSidebar();
+    }
+  };
+  const keyboardState = useRef({ page, libraryPickerOpen, workMode, selectedWorkId, compactWork, chatDrawer, sidebarHidden, chatHidden, showChat, closeChat, closeSidebar });
+  keyboardState.current = { page, libraryPickerOpen, workMode, selectedWorkId, compactWork, chatDrawer, sidebarHidden, chatHidden, showChat, closeChat, closeSidebar };
+  useEffect(() => {
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      const state = keyboardState.current;
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+        if (state.page !== "chat" || state.libraryPickerOpen) return;
+        event.preventDefault();
+        if (state.workMode && !state.selectedWorkId) {
+          const workSearch = chatWorkspace.current?.querySelector<HTMLInputElement>('input[aria-label="搜索作品和交付内容"]');
+          if (workSearch && !workSearch.closest("[hidden]")) {
+            workSearch.focus();
+            workSearch.select();
+            return;
+          }
+        }
+        if (state.chatHidden) {
+          state.showChat();
+          scheduleComposerFocus();
+          return;
+        }
+        composerInput.current?.focus();
+        return;
+      }
+      if (event.key === "Escape" && state.page === "chat" && !state.libraryPickerOpen) {
+        if (event.target instanceof Node && rootRef.current?.contains(event.target)) return;
+        if (!state.sidebarHidden) {
+          event.preventDefault();
+          state.closeSidebar();
+        } else if (state.compactWork && state.chatDrawer) {
+          event.preventDefault();
+          state.closeChat();
+        }
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, []);
   const submission = sendingNow && sending.current.has(conversationId ?? "new")
     ? conversationId ? "正在提交请求" : "正在创建会话"
     : reviewBusyKeys.some(key => (selectedWorkId && key.startsWith(`${selectedWorkId}:`)) || (openArtifactHead && key === `standalone:${openArtifactHead.id}`))
@@ -1506,17 +1645,39 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     cancelled: "上下文压缩已取消。",
   } as const)[visibleContextNote.phase] : null;
 
-  return <div className={`agent-root${sidebarHidden || focusPreview ? " sidebar-hidden" : ""}${focusPreview ? " review-focused" : ""}`}
+  const needsWorkStage = conversationId !== null
+    || view.works.length > 0
+    || view.artifacts.length > 0
+    || view.materialBatches.length > 0
+    || view.runs.length > 0
+    || view.proposals.length > 0
+    || Object.keys(draftPanels).length > 0
+    || sendingNow
+    || Boolean(openBatchId)
+    || Boolean(inspectedRun)
+    || Boolean(selection);
+  const prepareSimulatedProposal = (artifact: ArtifactHead, revisionId: string) => {
+    if (currentDraft.text.trim()) { setActionError("输入框还有草稿，请先处理这条消息，再准备制作提案。"); return; }
+    updateDraft({ text: "按这份准备制作提案，先不要开始", targetArtifactId: artifact.id, targetRevisionId: revisionId, proposalId: null, proposalDigest: null });
+    composerInput.current?.focus();
+  };
+
+  return <div ref={rootRef} className={`agent-root${sidebarHidden || focusPreview ? " sidebar-hidden" : ""}${focusPreview ? " review-focused" : ""}`}
     data-compact-workspace={compactWork || undefined} data-chat-drawer={compactWork && chatDrawer || undefined}
     onPointerDownCapture={event => {
       if (compactWork && chatDrawer && event.target instanceof Element && !event.target.closest(".agent-chat,.agent-side,.agent-rail")) setChatDrawer(false);
       if (!sidebarHidden && event.target instanceof Element && !event.target.closest(".agent-side,.agent-rail,[aria-label='切换侧栏']")) setSidebarHidden(true);
     }}
     onKeyDown={event => {
-      if (event.key === "Escape" && compactWork && chatDrawer && sidebarHidden) closeChat();
+      if (event.defaultPrevented || event.nativeEvent.isComposing) return;
       if (event.key === "Escape" && !sidebarHidden) {
-        setSidebarHidden(true);
-        event.currentTarget.querySelector<HTMLButtonElement>("[aria-label='切换侧栏']")?.focus();
+        event.preventDefault();
+        closeSidebar();
+        return;
+      }
+      if (event.key === "Escape" && compactWork && chatDrawer && sidebarHidden) {
+        event.preventDefault();
+        closeChat();
       }
     }}>
     <nav className="agent-rail" aria-label="主导航">
@@ -1524,7 +1685,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       <button type="button" aria-label="新建对话" title="新建对话" onClick={() => void createConversation()}><Plus /><span className="agent-rail-label">新建</span></button>
       <button type="button" ref={chatToggle} aria-label={page === "chat" && compactWork ? (chatDrawer ? "收起对话" : chatUnread ? "展开对话（有新回复）" : "展开对话") : page === "chat" ? (sidebarHidden || focusPreview ? "展开会话列表" : "收起会话列表") : "返回当前对话"} title={page === "chat" ? "会话列表" : "返回当前对话"}
         aria-current={page === "chat" ? "page" : undefined} aria-expanded={compactWork ? chatDrawer : !sidebarHidden && !focusPreview}
-        onClick={() => { if (page === "chat" && compactWork) { if (chatDrawer) closeChat(); else showChat(); } else if (page !== "chat" || focusPreview) { setPage("chat"); chatPanel.current?.expand(); setFocusPreview(false); } else setSidebarHidden(value => !value); }}><MessageSquare />{chatUnread && chatHidden ? <span className="agent-rail-dot" aria-hidden="true" /> : null}<span className="agent-rail-label">对话</span></button>
+        onClick={() => { if (page === "chat" && compactWork) { if (chatDrawer) closeChat(); else showChat(); } else if (page !== "chat" || focusPreview) { setPage("chat"); chatPanel.current?.expand(); setFocusPreview(false); } else toggleSidebar(chatToggle.current); }}><MessageSquare />{chatUnread && chatHidden ? <span className="agent-rail-dot" aria-hidden="true" /> : null}<span className="agent-rail-label">对话</span></button>
       <button type="button" aria-label="打开作品库" title="作品库" aria-current={page === "library" ? "page" : undefined} onClick={() => setPage("library")}><Film /><span className="agent-rail-label">作品库</span></button>
       <div className="agent-rail-bottom">{canManage ? <><button type="button" aria-label="打开模型配置" title="模型配置" aria-current={page === "models" ? "page" : undefined} onClick={() => setPage("models")}><Cpu /><span className="agent-rail-label">模型</span></button>
         <button type="button" aria-label="打开免费服务" title="免费服务" aria-current={page === "services" ? "page" : undefined} onClick={() => setPage("services")}><PlugZap /><span className="agent-rail-label">免费服务</span></button>
@@ -1541,7 +1702,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           {renaming?.id === conversation.id && renaming.location === "side" ? <input autoFocus className="agent-rename-input" value={renaming.title}
             onChange={event => setRenaming({ id: conversation.id, title: event.target.value, location: "side" })}
             onBlur={() => void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision)}
-            onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision); } if (event.key === "Escape") setRenaming(null); }} aria-label="会话名称" />
+            onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} aria-label="会话名称" />
             : <button type="button" className="agent-conversation-open" onClick={() => openConversation(conversation.id)}><MessageSquare /><span className="agent-conversation-title">{conversation.title}</span>{notice?.length ? <span className="agent-notice-dot" aria-label="有新产出" title="有新产出" /> : null}</button>}
           <button type="button" className="agent-conversation-rename" aria-label="改名" onClick={() => setRenaming({ id: conversation.id, title: conversation.title, location: "side" })}><Pencil /></button>
         </div>;
@@ -1564,8 +1725,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         <Panel id="agent-chat" defaultSize="29%" minSize="25%" maxSize="42%" collapsible panelRef={chatPanel} onResize={size => { if (!compactWork) setFocusPreview(size.asPercentage === 0); }}>
           <section className="agent-chat" inert={chatHidden}>
 <header className="agent-topbar agent-conversation-heading">
-        <button type="button" className="agent-icon-button" aria-label="切换侧栏" aria-expanded={!sidebarHidden} onClick={() => setSidebarHidden(value => !value)}><PanelLeft /></button>
-        <div className="agent-topbar-title">{renaming?.id === conversationId && renaming.location === "topbar" && conversationId ? <input autoFocus className="agent-rename-input" aria-label="会话名称" value={renaming.title} onChange={event => setRenaming({ id: conversationId, title: event.target.value, location: "topbar" })} onBlur={() => void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision)} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision); } if (event.key === "Escape") setRenaming(null); }} /> : <h1 onDoubleClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}>{page === "chat" ? title : framePageTitle[page]}</h1>}</div>
+        <button type="button" ref={sidebarToggle} className="agent-icon-button" aria-label="切换侧栏" aria-expanded={!sidebarHidden} onClick={() => toggleSidebar(sidebarToggle.current)}><PanelLeft /></button>
+        <div className="agent-topbar-title">{renaming?.id === conversationId && renaming.location === "topbar" && conversationId ? <input autoFocus className="agent-rename-input" aria-label="会话名称" value={renaming.title} onChange={event => setRenaming({ id: conversationId, title: event.target.value, location: "topbar" })} onBlur={() => void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision)} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} /> : <h1 onDoubleClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}>{page === "chat" ? title : framePageTitle[page]}</h1>}</div>
         <button type="button" className="agent-title-rename" aria-label="重命名当前对话" hidden={page !== "chat" || !conversationId} onClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}><Pencil /></button>
         {compactWork && chatDrawer ? <button type="button" className="agent-icon-button" aria-label="关闭对话" onClick={closeChat}><X /></button> : null}
         <span className="agent-runtime-label agent-sr-only">{model?.availability === "configured" ? `${model.name}${isSimulated ? " · 模拟媒体" : ""}` : "文本模型待配置"}</span>
@@ -1647,78 +1808,96 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         <Separator className="agent-resizer" aria-label="调整对话与预览的宽度" title="拖动或用左右方向键调整宽度" />
         <Panel id="agent-preview" minSize="55%">
           <section className="agent-preview">
-            {!workMode ? <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{view.runs.length ? <button type="button" onClick={() => void openRun(view.runs[0]!.id)}>制作记录 · {view.runs.length}</button> : null}{focusButton}</div> : null}
-            {!workMode && view.artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{view.artifacts.map(artifact => <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={!inspectedRun && selection?.artifactId === artifact.id} onClick={() => openArtifact(artifact.id)}><span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{stageOwnedLabel(view.works, artifact)}就绪</small></span>{notices.byConversation.get(conversationId ?? "")?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>)}{view.artifactCursor ? <button type="button" onClick={() => void loadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
-            <div className="agent-workspace-scroll" data-mode={workMode ? "work" : undefined} data-proposals-open={workMode && proposalsOpen || undefined}>
-              {selectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={() => { openIntent.current++; setInspectedRun(null); }}>回到作品</button></header><RunCard key={selectedRun.id} run={selectedRun} onCancel={r => void cancelProduction(r)} onOpen={openArtifact} simulated={isSimulated} proposals={view.proposals} artifacts={view.artifacts} revisions={revisionCache} works={view.works} onRetry={() => void retryReferences()} />
-                {view.runs.length > 1 || view.runCursor ? <details className="agent-run-history"><summary>其他制作记录</summary><div className="agent-production-actions">{view.runs.filter(run => run.id !== selectedRun.id).map(run => <button key={run.id} type="button" onClick={() => void openRun(run.id)}>{run.title}</button>)}{view.runCursor ? <button type="button" onClick={() => void loadMoreOutputs("runs")}>更早的制作</button> : null}</div></details> : null}</article>
-              : inspectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={backToWork}>回到作品</button></header><div className="agent-preview-body" role="status">{referenceErrors[`run:${inspectedRun}`] ? <>制作记录读取失败。<button type="button" onClick={() => setRunReadAttempt(value => value + 1)}>重试读取制作记录</button></> : "正在恢复制作记录…"}</div></article>
-              : openArtifactHead ? <article className="agent-paper">
-                <header className="agent-preview-header"><h2>{openArtifactHead.title}</h2><div className="agent-paper-tools">{view.works.length ? <button className="agent-text-link" type="button" onClick={backToWork}>← 返回作品总览</button> : null}<details className="agent-version-picker"><summary>{stageOwnedLabel(view.works, openArtifactHead)} v{openRevision?.revisionNumber ?? "…"}</summary><div>{openRevision?.baseRevisionId ? <button type="button" onClick={() => openArtifact(openArtifactHead.id, openRevision.baseRevisionId!)}>上一版</button> : null}{selection?.revisionId !== openArtifactHead.revisionId ? <button type="button" onClick={() => openArtifact(openArtifactHead.id)}>查看最新 v{openArtifactHead.revisionNumber}</button> : <span>当前最新版本</span>}</div></details>{previewReadOnly
-                  ? <span className="agent-stage-muted">{unresolvedVideo ? "未定位审阅事项 · 只读" : "历史版本仅阅读"}</span>
-                  : <button className="agent-feedback-trigger" type="button" disabled={lockedArtifacts.has(openArtifactHead.id)} onClick={discussArtifact}><Pencil />{lockedArtifacts.has(openArtifactHead.id) ? "制作中 · 输入已锁定" : "提意见"}</button>}</div></header>
-                <div className={standaloneScript ? "agent-standalone-script" : undefined}>
-                <section aria-label={standaloneScript ? "草稿与修改" : undefined}>
-                {standaloneScript ? <div className="agent-work-pane-title"><h3>草稿与修改</h3>{openRevision ? <span>v{openRevision.revisionNumber}</span> : null}</div> : null}
-                <div className="agent-preview-body">{openRevision ? <RevisionBody revision={openRevision} simulated={isSimulated} /> : <div className="agent-preview-loading">正在读取…</div>}</div>
-                <footer className="agent-preview-actions">
-                  {standaloneScript && !viewingOldRevision && openRevision ? openArtifactHead.standaloneApproval?.revisionId === openRevision.revisionId
-                    ? <span className="agent-stage-muted">这一版已认可。</span>
-                    : <button type="button" className="agent-stage-secondary" disabled={reviewBusyKeys.includes(`standalone:${openArtifactHead.id}`)}
-                        onClick={() => void approveStandalone(openArtifactHead, openRevision)}>认可 v{openRevision.revisionNumber}</button> : null}
-                  {previewReadOnly ? <><span className="agent-stage-muted">{unresolvedVideo ? "未能唯一定位这版视频的审阅事项，当前仅供查看。请从作品中选择要讨论的事项。" : "正在看历史版本，意见和修改请回到最新稿。"}</span>{feedbackDraft ? <label>旧稿的未发送意见<textarea aria-label="意见" readOnly value={feedbackDraft} /></label> : null}</> : <>
-                    <button className="agent-text-link" type="button" onClick={() => setFeedbackOpen(value => !value)}>{lockedArtifacts.has(openArtifactHead.id) ? "留下下一版意见" : "只记录意见"}</button>
-                    {isSimulated && openRevision?.content.format === "markdown" ? <button className="agent-text-link" type="button" disabled={lockedArtifacts.has(openArtifactHead.id)} onClick={() => { if (currentDraft.text.trim()) { setActionError("输入框还有草稿，请先处理这条消息，再准备制作提案。"); return; } updateDraft({ text: "按这份准备制作提案，先不要开始", targetArtifactId: openArtifactHead.id, targetRevisionId: selection!.revisionId, proposalId: null, proposalDigest: null }); composerInput.current?.focus(); }}>准备模拟提案</button> : null}
-                    {feedbackOpen ? <div className="agent-feedback-box"><label>这条意见只记录，不会自动改稿<textarea value={feedbackDraft} onChange={event => updateFeedback(event.target.value)} placeholder="留给这一版的意见…" aria-label="意见" /></label><button type="button" onClick={() => void saveFeedback()} disabled={!feedbackDraft.trim() || savingFeedback}>记录意见</button></div> : null}
-                  </>}
-                  {feedbackSaved ? <span role="status" className="agent-feedback-saved">{feedbackSaved}</span> : null}
-                </footer>
-                </section>
-                {standaloneScript ? <StandaloneScriptApproval artifact={openArtifactHead} revisions={revisionCache}
-                  onRevisionLoaded={cacheRevision} /> : null}
-                </div>
-              </article>
-              : openBatchId ? <article className="agent-paper" data-testid="standalone-batch">
-                <header className="agent-preview-header"><h2>素材批次</h2><button type="button" className="agent-text-link" onClick={() => { openIntent.current++; setOpenBatchId(null); }}>返回</button></header>
-                <div className="agent-preview-body">
-                  <MaterialBatchCard batchId={openBatchId} summary={view.materialBatches.find(batch => batch.batchId === openBatchId) ?? null} works={view.works} open onToggle={() => {}}
-                    onAdopt={adoptMaterial} adoptDisabled={materialAdoptDisabled} />
-                </div>
-              </article>
-              : !view.works.length ? <FrameEmptyPreview /> : null}
-              {view.works.length ? <div style={{ display: "contents" }} hidden={!workMode}><WorkCenter key={conversationId} active={page === "chat" && workMode}
-                toolbar={<div className="agent-center-tools">
-                  {chatHidden ? progressCard(true) : null}
-                  {view.runs.length ? <button type="button" className="agent-open-runs" title="制作记录" aria-label={`制作记录 · ${view.runs.length}`} onClick={() => void openRun(view.runs[0]!.id)}><Film /></button> : null}
-                  {compactWork && chatHidden ? <button type="button" className="agent-open-chat" aria-label={chatUnread ? "展开对话（有新回复）" : undefined} onClick={showChat}><MessageSquare />对话{chatUnread ? <span className="agent-chat-dot" aria-hidden="true" /> : null}</button> : null}
-                  {!compactWork ? focusButton : null}
-                </div>}
-                works={view.works} selectedWorkId={selectedWorkId} onSelectWork={selectWork} onOpenReview={openReview}
-                revisions={revisionCache} onRevisionLoaded={cacheRevision} artifacts={view.artifacts} onOpenArtifact={openArtifact}
-                hasMoreArtifacts={Boolean(view.artifactCursor)} onMoreArtifacts={() => void loadMoreOutputs("artifacts")}
-                hasMoreWorks={Boolean(view.workCursor)} onMoreWorks={() => void loadMoreWorks()}>
-              <WorkStagePanel key={conversationId} storageOwner={storageOwner}
-                active={page === "chat" && workMode && selectedWorkId !== null} onOpenReview={openReview}
-                onBindChatTarget={bindStageTarget}
-                conversationId={conversationId!}
-                works={view.works} selectedWorkId={selectedWorkId ?? lastSelectedWork.current}
-                navigation={reviewNavigation} buffers={reviewBuffers} onOpenSource={ref => openArtifact(ref.artifactId, ref.revisionId)}
-                revisions={revisionCache}
-                runs={view.runs} materialBatches={view.materialBatches}
-                onAdoptMaterial={adoptMaterial} adoptDisabled={materialAdoptDisabled}
-                onConfirmReview={(work, group, action, entries, label) => confirmReview(work, group, action, entries, label)}
-                onContinueReview={(work, group, label) => continueReview(work, group, label)}
-                onAdoptPreview={adoptPreview}
-                reviewBusyKeys={reviewBusyKeys} reviewRequests={reviewRequests} canContinueText={canSend}
-                queueHint={view.activeRequestId ? activeWork ? `「${activeWork.title}」正在处理` : "当前请求正在处理" : undefined}
-                onOpenRun={runId => void openRun(runId)}
-                onEnsureRun={runId => void ensureRun(runId)} referenceErrors={referenceErrors}
-                feedback={feedback}
-                simulated={isSimulated} openBatchId={openBatchId}
-                onRevisionLoaded={cacheRevision}
-              /></WorkCenter></div> : null}
-              {view.proposals.length || view.proposalCursor ? <details className="agent-proposals-list" open={proposalsOpen} onToggle={event => setProposalsOpen(event.currentTarget.open)}><summary>制作提案 · {view.proposals.length}</summary>{proposalsOpen ? <>{view.proposals.map(proposal => <ProposalCard key={proposal.id} budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onRebind={rebindProposal} onOpenModelsSettings={canManage ? openModelsSettings : undefined} proposal={proposal} onAccept={p => void acceptProposal(p)} onReply={replyToProposal} busy={accepting.includes(proposal.id)} rebinding={rebindingIds.includes(proposal.id)} artifacts={view.artifacts} revisions={revisionCache} works={view.works} onOpen={openArtifact} onOpenRun={runId => void openRun(runId)} />)}{view.proposalCursor ? <button type="button" onClick={() => void loadMoreOutputs("proposals")}>更多提案</button> : null}</> : null}</details> : null}
-            </div>
+            {needsWorkStage ? <Suspense fallback={null}><WorkStageSurface
+              page={page}
+              conversationId={conversationId}
+              storageOwner={storageOwner}
+              workMode={workMode}
+              focusPreview={focusPreview}
+              focusButton={focusButton}
+              compactWork={compactWork}
+              chatHidden={chatHidden}
+              chatUnread={chatUnread}
+              compactProgress={chatHidden ? progressCard(true) : null}
+              works={view.works}
+              artifacts={view.artifacts}
+              runs={view.runs}
+              proposals={view.proposals}
+              materialBatches={view.materialBatches}
+              artifactCursor={view.artifactCursor}
+              proposalCursor={view.proposalCursor}
+              runCursor={view.runCursor}
+              workCursor={view.workCursor}
+              activeRequestId={view.activeRequestId}
+              activeWork={activeWork}
+              selectedRun={selectedRun}
+              inspectedRun={inspectedRun}
+              openArtifactHead={openArtifactHead}
+              openRevision={openRevision}
+              selection={selection}
+              standaloneScript={standaloneScript}
+              viewingOldRevision={viewingOldRevision}
+              previewReadOnly={previewReadOnly}
+              unresolvedVideo={unresolvedVideo}
+              lockedArtifacts={lockedArtifacts}
+              openBatchId={openBatchId}
+              selectedWorkId={selectedWorkId}
+              lastSelectedWorkId={lastSelectedWork.current}
+              reviewNavigation={reviewNavigation}
+              reviewBuffers={reviewBuffers}
+              revisionCache={revisionCache}
+              referenceErrors={referenceErrors}
+              unreadArtifactIds={notices.byConversation.get(conversationId ?? "")}
+              proposalsOpen={proposalsOpen}
+              onProposalsOpenChange={setProposalsOpen}
+              budgetRemaining={budgetRemaining}
+              mediaPoolModels={mediaPoolModels}
+              accepting={accepting}
+              rebindingIds={rebindingIds}
+              canSend={canSend}
+              isSimulated={isSimulated}
+              materialAdoptDisabled={materialAdoptDisabled}
+              reviewBusyKeys={reviewBusyKeys}
+              reviewRequests={reviewRequests}
+              feedback={feedback}
+              feedbackOpen={feedbackOpen}
+              onToggleFeedbackOpen={() => setFeedbackOpen(value => !value)}
+              feedbackDraft={feedbackDraft}
+              feedbackSaved={feedbackSaved}
+              savingFeedback={savingFeedback}
+              onUpdateFeedback={updateFeedback}
+              onSaveFeedback={() => void saveFeedback()}
+              onOpenRun={runId => void openRun(runId)}
+              onCloseRun={() => { openIntent.current++; setInspectedRun(null); }}
+              onRetryRunRead={() => setRunReadAttempt(value => value + 1)}
+              onCancelRun={r => void cancelProduction(r)}
+              onOpenArtifact={openArtifact}
+              onLoadMoreOutputs={kind => void loadMoreOutputs(kind)}
+              onLoadMoreWorks={() => void loadMoreWorks()}
+              onBackToWork={backToWork}
+              onDiscussArtifact={discussArtifact}
+              onApproveStandalone={(artifact, revision) => void approveStandalone(artifact, revision)}
+              onPrepareSimulatedProposal={prepareSimulatedProposal}
+              onCloseBatch={() => { openIntent.current++; setOpenBatchId(null); }}
+              onAdoptMaterial={adoptMaterial}
+              onShowChat={showChat}
+              onSelectWork={selectWork}
+              onOpenReview={openReview}
+              onCacheRevision={cacheRevision}
+              onBindStageTarget={bindStageTarget}
+              onConfirmReview={(work, group, action, entries, label) => confirmReview(work, group, action, entries, label)}
+              onContinueReview={(work, group, label) => continueReview(work, group, label)}
+              onAdoptPreview={adoptPreview}
+              onEnsureRun={runId => void ensureRun(runId)}
+              onRetryReferences={() => void retryReferences()}
+              onAcceptProposal={p => void acceptProposal(p)}
+              onRebindProposal={rebindProposal}
+              onReplyProposal={replyToProposal}
+              onOpenModelsSettings={canManage ? openModelsSettings : undefined}
+            /></Suspense> : <>
+              <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{focusButton}</div>
+              <div className="agent-workspace-scroll"><FrameEmptyPreview /></div>
+            </>}
           </section>
         </Panel>
       </Group>

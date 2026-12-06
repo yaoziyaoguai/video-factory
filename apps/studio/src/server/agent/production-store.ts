@@ -2,7 +2,7 @@ import { stmt, type AgentDatabase } from "./db.js";
 import type { BillingFact, ExecutionObservation, Finance, LocalCreationSpec, MediaContent, OperationSpec, ProductionSpec, ProviderUsage, Run, RunOrigin, RunSegment } from "../../shared/agent/generated/contracts.js";
 import { canonicalJson } from "./util.js";
 import { AgentError } from "./errors.js";
-import { productionAudioFacts, type ArtifactRevisionRow } from "./artifact-store.js";
+import { productionAudioFacts, type ArtifactRevisionRow, type AudioInputs } from "./artifact-store.js";
 
 export interface RunRow {
   id: string; owner_id: string; conversation_id: string; work_id: string; snapshot_id: string;
@@ -23,6 +23,7 @@ export interface AttemptRow {
   state: "prepared" | ExecutionObservation["state"];
   provider_task_id: string | null; reserve_minor: number; billing_json: string | null;
   billed_minor: number; billing_final: number; billing_conflict: number;
+  usage_json?: string | null;
 }
 export const terminal = (state: string): boolean => ["succeeded", "failed", "cancelled"].includes(state);
 export const quoteMinor = (op: OperationSpec): number => op.quotePerAttempt.amountMinor ?? 0;
@@ -33,10 +34,13 @@ export function runRow(db: AgentDatabase, id: string): RunRow {
 }
 // 快照双形状读取：旧付费快照无 type（按 paid_production 读）；本地运行是 local_creation。
 export type RunSnapshot = { kind: "paid"; spec: ProductionSpec } | { kind: "local"; spec: LocalCreationSpec };
-export function snapshotFor(db: AgentDatabase, run: RunRow): RunSnapshot {
-  const raw = JSON.parse((stmt(db, "SELECT spec_json FROM production_snapshots WHERE id=?").get(run.snapshot_id) as { spec_json: string }).spec_json);
+function parseRunSnapshot(specJson: string): RunSnapshot {
+  const raw = JSON.parse(specJson);
   if (raw.type === "local_creation") return { kind: "local", spec: raw as LocalCreationSpec };
   return { kind: "paid", spec: raw as ProductionSpec };
+}
+export function snapshotFor(db: AgentDatabase, run: RunRow): RunSnapshot {
+  return parseRunSnapshot((stmt(db, "SELECT spec_json FROM production_snapshots WHERE id=?").get(run.snapshot_id) as { spec_json: string }).spec_json);
 }
 export function specFor(db: AgentDatabase, run: RunRow): ProductionSpec {
   const snapshot = snapshotFor(db, run);
@@ -86,7 +90,7 @@ export function recordAttemptOutput(
     exitCode?: number; exitKind?: "completed" | "failed" | "terminated"; detail?: string;
   },
 ): void {
-  if(patch.usage) db.prepare("UPDATE production_attempts SET usage_json=json_patch(COALESCE(usage_json,'{}'),?) WHERE id=?").run(canonicalJson(patch.usage),attemptId);
+  if(patch.usage) stmt(db,"UPDATE production_attempts SET usage_json=json_patch(COALESCE(usage_json,'{}'),?) WHERE id=?").run(canonicalJson(patch.usage),attemptId);
   stmt(db,
     `INSERT INTO production_attempt_outputs(attempt_id, provider_task_id, blob_id, digest, exit_code, exit_kind, detail, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -145,8 +149,19 @@ export function mergeBilling(db: AgentDatabase, attempt: AttemptRow, billing: Bi
     .run(canonicalJson(billing), billing.final ? billing.netAmount.amountMinor : attempt.billed_minor, Number(billing.final), Number(!!identityConflict), attempt.id);
 }
 
-export function finances(db: AgentDatabase, run: RunRow, preloadedSpec?: ProductionSpec): Finance {
-  const spec = preloadedSpec ?? specFor(db, run), attempts = attemptsFor(db, run.id);
+type BlobFacts = { id: string; mime_type: string; duration_ms: number | null };
+type SegmentRevisionFacts = { artifact_id: string; content_json: string; creation_binding_json: string | null };
+interface RunBatchContext {
+  blobs?: ReadonlyMap<string, BlobFacts>;
+  attempts?: readonly AttemptRow[];
+  revisionCreatedAt?: ReadonlyMap<string, string>;
+  proposals?: ReadonlyMap<string, string | null>;
+  revisions?: ReadonlyMap<string, SegmentRevisionFacts>;
+  audioInputs?: AudioInputs;
+}
+
+export function finances(db: AgentDatabase, run: RunRow, preloadedSpec?: ProductionSpec, preloadedAttempts?: readonly AttemptRow[]): Finance {
+  const spec = preloadedSpec ?? specFor(db, run), attempts = preloadedAttempts ?? attemptsFor(db, run.id);
   const settled = attempts.reduce((sum, a) => sum + a.billed_minor, 0);
   let reserved = 0, unknown = 0, needsReconciliation = false;
   for (const a of attempts) {
@@ -169,9 +184,17 @@ export function finances(db: AgentDatabase, run: RunRow, preloadedSpec?: Product
 // 操作步骤的只读投影：顺序即冻结规格顺序（production_operations 按插入序），
 // media 只在输出落盘（output_blob_id）后给出真实媒体事实，不猜 RevisionRef。
 // mime_type 在写入 production_blobs 时已按合同校验，这里只做类型还原。
-function runOperations(db: AgentDatabase, run: RunRow, finalOperationId: string, preloadedOperations?: OperationRow[]): Pick<Run, "operations" | "colabTiming"> {
+function runOperations(
+  db: AgentDatabase,
+  run: RunRow,
+  finalOperationId: string,
+  preloadedOperations?: OperationRow[],
+  batch?: RunBatchContext,
+): Pick<Run, "operations" | "colabTiming"> {
   const operations = preloadedOperations ?? operationsFor(db, run.id);
-  const blobs = new Map((stmt(db, "SELECT id, mime_type, duration_ms FROM production_blobs WHERE id IN (SELECT output_blob_id FROM production_operations WHERE run_id=? AND output_blob_id IS NOT NULL)").all(run.id) as { id: string; mime_type: string; duration_ms: number | null }[]).map(row => [row.id, row]));
+  const blobs = batch?.blobs ?? (operations.some(op => op.output_blob_id !== null)
+    ? new Map((stmt(db, "SELECT id, mime_type, duration_ms FROM production_blobs WHERE id IN (SELECT output_blob_id FROM production_operations WHERE run_id=? AND output_blob_id IS NOT NULL)").all(run.id) as BlobFacts[]).map(row => [row.id, row]))
+    : new Map<string, BlobFacts>());
   const colabIds: string[] = [];
   const projection = operations.map(operation => {
     const spec = JSON.parse(operation.spec_json) as OperationSpec;
@@ -180,8 +203,20 @@ function runOperations(db: AgentDatabase, run: RunRow, finalOperationId: string,
     if ((spec.kind === "video" && (spec.model.providerId === "colab" || spec.model.providerId === "flow-browser"))
       || (spec.kind === "music" && spec.model.providerId === "flow-browser")) {
       if (spec.kind === "video" && spec.model.providerId === "colab") colabIds.push(operation.id);
-      const json = stmt(db, "SELECT usage_json FROM production_attempts WHERE run_id=? AND operation_id=? ORDER BY ordinal DESC LIMIT 1")
-        .pluck().get(run.id, operation.id) as string | null | undefined;
+      let json: string | null | undefined;
+      if (batch?.attempts !== undefined) {
+        // batch.attempts 按 ordinal, rowid 升序；倒序首条即 ordinal 最大的一条尝试。
+        for (let i = batch.attempts.length - 1; i >= 0; i--) {
+          const candidate = batch.attempts[i]!;
+          if (candidate.operation_id === operation.id) {
+            json = candidate.usage_json;
+            break;
+          }
+        }
+      } else {
+        json = stmt(db, "SELECT usage_json FROM production_attempts WHERE run_id=? AND operation_id=? ORDER BY ordinal DESC LIMIT 1")
+          .pluck().get(run.id, operation.id) as string | null | undefined;
+      }
       if (json) {
         const { providerReceiptId: _internal, ...publicUsage } = JSON.parse(json) as ProviderUsage;
         if (publicUsage.externalUnit === "colab_cu"
@@ -200,8 +235,14 @@ function runOperations(db: AgentDatabase, run: RunRow, finalOperationId: string,
     };
   });
   if (!colabIds.length) return { operations: projection };
-  const published = stmt(db, `SELECT o.id, r.created_at FROM production_operations o
-    JOIN artifact_revisions r ON r.id=o.output_revision_id WHERE o.run_id=?`).all(run.id) as { id: string; created_at: string }[];
+  const published = batch?.revisionCreatedAt !== undefined
+    ? operations.flatMap(op => {
+      if (!op.output_revision_id) return [];
+      const createdAt = batch.revisionCreatedAt!.get(op.output_revision_id);
+      return createdAt !== undefined ? [{ id: op.id, created_at: createdAt }] : [];
+    })
+    : stmt(db, `SELECT o.id, r.created_at FROM production_operations o
+      JOIN artifact_revisions r ON r.id=o.output_revision_id WHERE o.run_id=?`).all(run.id) as { id: string; created_at: string }[];
   const elapsed = new Map(published.map(row => [row.id, Date.parse(row.created_at) - Date.parse(run.created_at)] as const)
     .filter(([, ms]) => Number.isSafeInteger(ms) && ms >= 0));
   const shotTimes = colabIds.flatMap(id => elapsed.has(id) ? [elapsed.get(id)!] : []);
@@ -232,30 +273,224 @@ export function runInputRevisions(db: AgentDatabase, run: RunRow, preloadedSnaps
   return raw.inputRevisions;
 }
 
-export function toRun(db: AgentDatabase, row: RunRow): Run {
-  const runOrder = (stmt(db, "SELECT rowid AS ordinal FROM production_runs WHERE id=?").get(row.id) as { ordinal: number }).ordinal;
-  const snapshot = snapshotFor(db, row);
-  const operations = operationsFor(db, row.id);
+// productionAudioFacts 仅在终产物为 mixed_concat 渲染时产出 audioSummary。
+function needsAudioSummary(spec: ProductionSpec | LocalCreationSpec): boolean {
+  const finalOp = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
+  return finalOp?.kind === "render" && finalOp.parameters.assembly === "mixed_concat";
+}
+
+function cachedAudioInputs(db: AgentDatabase): AudioInputs {
+  const revisions = new Map<string, Pick<ArtifactRevisionRow, "content_json" | "run_id"> | undefined>();
+  const producers = new Map<string, { id: string; run_order: number; spec_json: string }[]>();
+  const durations = new Map<string, number | null>();
+  return {
+    revision: (artifactId, revisionId) => {
+      const key = `${artifactId}\0${revisionId}`;
+      if (!revisions.has(key)) {
+        revisions.set(key, stmt(db, "SELECT content_json, run_id FROM artifact_revisions WHERE artifact_id=? AND id=?")
+          .get(artifactId, revisionId) as Pick<ArtifactRevisionRow, "content_json" | "run_id"> | undefined);
+      }
+      return revisions.get(key);
+    },
+    producers: (blobId, before, runId) => {
+      const key = `${blobId}\0${before}\0${runId ?? ""}`;
+      let cached = producers.get(key);
+      if (!cached) {
+        cached = stmt(db, `SELECT o.id,r.rowid AS run_order,s.spec_json FROM production_operations o
+          JOIN production_runs r ON r.id=o.run_id JOIN production_snapshots s ON s.id=r.snapshot_id
+          WHERE o.output_blob_id=? AND r.rowid<? AND (? IS NULL OR r.id=?)`).all(blobId, before, runId, runId) as { id: string; run_order: number; spec_json: string }[];
+        producers.set(key, cached);
+      }
+      return cached;
+    },
+    duration: blobId => {
+      if (!durations.has(blobId)) {
+        const row = stmt(db, "SELECT duration_ms FROM production_blobs WHERE id=?").get(blobId) as { duration_ms: number | null } | undefined;
+        durations.set(blobId, row?.duration_ms ?? null);
+      }
+      return durations.get(blobId)!;
+    },
+  };
+}
+
+function assembleRun(
+  db: AgentDatabase,
+  row: RunRow & { _rowid?: number },
+  snapshot: RunSnapshot,
+  operations: OperationRow[],
+  outputRevisions: Run["outputRevisions"],
+  batch?: RunBatchContext,
+): Run {
   const origin = runOrigin(row);
-  const audioSummary = productionAudioFacts(db, snapshot.spec, runOrder).audioSummary;
+  let audioSummary: Run["audioSummary"];
+  if (needsAudioSummary(snapshot.spec)) {
+    const runOrder = row._rowid ?? (stmt(db, "SELECT rowid AS ordinal FROM production_runs WHERE id=?").get(row.id) as { ordinal: number }).ordinal;
+    audioSummary = productionAudioFacts(db, snapshot.spec, runOrder, batch?.audioInputs).audioSummary;
+  }
   return {
     id: row.id, conversationId: row.conversation_id, workId: row.work_id, snapshotId: row.snapshot_id,
     title: row.title, revision: row.revision, state: row.state,
-    finance: origin.kind === "local_request" ? null : finances(db, row, snapshot.kind === "paid" ? snapshot.spec : undefined),
+    finance: origin.kind === "local_request" ? null : finances(db, row, snapshot.kind === "paid" ? snapshot.spec : undefined, batch?.attempts),
     inputRevisions: runInputRevisions(db, row, snapshot),
-    outputRevisions: (stmt(db, "SELECT artifact_id AS artifactId, id AS revisionId FROM artifact_revisions WHERE run_id=? ORDER BY rowid").all(row.id)) as Run["outputRevisions"],
-    ...runOperations(db, row, snapshot.spec.finalOutput.operationId, operations),
-    segments: runSegments(db, row, snapshot, operations), ...(audioSummary ? { audioSummary } : {}),
+    outputRevisions,
+    ...runOperations(db, row, snapshot.spec.finalOutput.operationId, operations, batch),
+    segments: runSegments(db, row, snapshot, operations, batch), ...(audioSummary ? { audioSummary } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at, issue: row.issue_json ? JSON.parse(row.issue_json) as Run["issue"] : null,
-    origin, ...(row.remix_of_run_id ? {remixOf:row.remix_of_run_id} : {}),
+    origin, ...(row.remix_of_run_id ? { remixOf: row.remix_of_run_id } : {}),
   };
+}
+
+export function toRun(db: AgentDatabase, row: RunRow): Run {
+  const snapshot = snapshotFor(db, row);
+  const operations = operationsFor(db, row.id);
+  const outputRevisions = stmt(db, "SELECT artifact_id AS artifactId, id AS revisionId FROM artifact_revisions WHERE run_id=? ORDER BY rowid").all(row.id) as Run["outputRevisions"];
+  return assembleRun(db, row, snapshot, operations, outputRevisions);
+}
+
+// 批量投影多条运行：以常数次 SQLite 批量查询替代逐 run 的 N+1 读取，结果与 rows.map(r => toRun(db, r)) 逐字节一致。
+export function batchToRuns(db: AgentDatabase, rows: readonly (RunRow & { _rowid?: number })[]): Run[] {
+  if (rows.length === 0) return [];
+  const runIdsJson = JSON.stringify(rows.map(row => row.id));
+  const snapshotIdsJson = JSON.stringify([...new Set(rows.map(row => row.snapshot_id))]);
+
+  const snapshotById = new Map<string, RunSnapshot>();
+  for (const s of stmt(db, "SELECT id, spec_json FROM production_snapshots WHERE id IN (SELECT value FROM json_each(?))").all(snapshotIdsJson) as { id: string; spec_json: string }[]) {
+    snapshotById.set(s.id, parseRunSnapshot(s.spec_json));
+  }
+
+  const opsByRun = new Map<string, OperationRow[]>();
+  const attemptsByRun = new Map<string, AttemptRow[]>();
+  const outputsByRun = new Map<string, Run["outputRevisions"]>();
+  for (const row of rows) {
+    if (!opsByRun.has(row.id)) opsByRun.set(row.id, []);
+    if (!attemptsByRun.has(row.id)) attemptsByRun.set(row.id, []);
+    if (!outputsByRun.has(row.id)) outputsByRun.set(row.id, []);
+  }
+
+  const blobIds = new Set<string>();
+  for (const op of stmt(db, "SELECT * FROM production_operations WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid").all(runIdsJson) as OperationRow[]) {
+    opsByRun.get(op.run_id)!.push(op);
+    if (op.output_blob_id) blobIds.add(op.output_blob_id);
+  }
+  for (const attempt of stmt(db, "SELECT * FROM production_attempts WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY ordinal, rowid").all(runIdsJson) as AttemptRow[]) {
+    attemptsByRun.get(attempt.run_id)!.push(attempt);
+  }
+  for (const rev of stmt(db, "SELECT run_id, artifact_id AS artifactId, id AS revisionId FROM artifact_revisions WHERE run_id IS NOT NULL AND run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid").all(runIdsJson) as { run_id: string; artifactId: string; revisionId: string }[]) {
+    outputsByRun.get(rev.run_id)!.push({ artifactId: rev.artifactId, revisionId: rev.revisionId });
+  }
+
+  const colabRunIds = new Set<string>();
+  const legacyProposalIds = new Set<string>();
+  const segmentRevisionIds = new Set<string>();
+  const missingRowidRunIds = new Set<string>();
+  let anyMixedConcat = false;
+
+  for (const row of rows) {
+    const snapshot = snapshotById.get(row.snapshot_id);
+    if (!snapshot) throw new Error(`Missing production_snapshot ${row.snapshot_id} for run ${row.id}`);
+    const spec = snapshot.spec;
+    for (const op of spec.operations) {
+      if (op.kind === "video" && op.model.providerId === "colab") {
+        colabRunIds.add(row.id);
+        break;
+      }
+    }
+    const finalOp = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
+    if (finalOp?.kind === "render") {
+      if (finalOp.parameters.assembly === "mixed_concat") {
+        anyMixedConcat = true;
+        if (row._rowid === undefined) missingRowidRunIds.add(row.id);
+      }
+      if (finalOp.parameters.assembly !== "code_project" && finalOp.parameters.segmentIds) {
+        if ("type" in spec) {
+          for (const input of spec.reviewInputs) {
+            if (input.source.kind === "artifact_revision") segmentRevisionIds.add(input.source.revisionId);
+          }
+        } else if (row.proposal_id) {
+          legacyProposalIds.add(row.proposal_id);
+        }
+        for (const input of finalOp.inputs) {
+          if (input.kind === "artifact_revision") segmentRevisionIds.add(input.revisionId);
+          else if (input.kind === "blob") blobIds.add(input.blobId);
+        }
+      }
+    }
+  }
+
+  const proposalsMap = new Map<string, string | null>();
+  if (legacyProposalIds.size > 0) {
+    for (const p of stmt(db, "SELECT id, plan_source_json FROM proposals WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...legacyProposalIds])) as { id: string; plan_source_json: string | null }[]) {
+      proposalsMap.set(p.id, p.plan_source_json);
+      if (p.plan_source_json) {
+        const parsed = JSON.parse(p.plan_source_json) as { kind?: string; revisionId?: string };
+        if (parsed.kind === "artifact_revision" && parsed.revisionId) segmentRevisionIds.add(parsed.revisionId);
+      }
+    }
+  }
+
+  const blobsMap = new Map<string, BlobFacts>();
+  if (blobIds.size > 0) {
+    for (const b of stmt(db, "SELECT id, mime_type, duration_ms FROM production_blobs WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...blobIds])) as BlobFacts[]) {
+      blobsMap.set(b.id, b);
+    }
+  }
+
+  const colabRevisionIds = new Set<string>();
+  for (const runId of colabRunIds) {
+    for (const op of opsByRun.get(runId)!) {
+      if (op.output_revision_id) colabRevisionIds.add(op.output_revision_id);
+    }
+  }
+  const revisionCreatedAt = new Map<string, string>();
+  if (colabRevisionIds.size > 0) {
+    for (const r of stmt(db, "SELECT id, created_at FROM artifact_revisions WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...colabRevisionIds])) as { id: string; created_at: string }[]) {
+      revisionCreatedAt.set(r.id, r.created_at);
+    }
+  }
+
+  const segmentRevisionsMap = new Map<string, SegmentRevisionFacts>();
+  if (segmentRevisionIds.size > 0) {
+    for (const r of stmt(db, "SELECT id, artifact_id, content_json, creation_binding_json FROM artifact_revisions WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...segmentRevisionIds])) as ({ id: string } & SegmentRevisionFacts)[]) {
+      segmentRevisionsMap.set(r.id, { artifact_id: r.artifact_id, content_json: r.content_json, creation_binding_json: r.creation_binding_json });
+    }
+  }
+
+  const rowidByRun = new Map<string, number>();
+  if (missingRowidRunIds.size > 0) {
+    for (const r of stmt(db, "SELECT id, rowid AS _rowid FROM production_runs WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...missingRowidRunIds])) as { id: string; _rowid: number }[]) {
+      rowidByRun.set(r.id, r._rowid);
+    }
+  }
+
+  const audioInputs = anyMixedConcat ? cachedAudioInputs(db) : undefined;
+
+  return rows.map(row => {
+    const snapshot = snapshotById.get(row.snapshot_id)!;
+    const rowWithOrder = row._rowid !== undefined || !rowidByRun.has(row.id)
+      ? row
+      : { ...row, _rowid: rowidByRun.get(row.id)! };
+    return assembleRun(db, rowWithOrder, snapshot, opsByRun.get(row.id)!, outputsByRun.get(row.id)!, {
+      blobs: blobsMap,
+      attempts: attemptsByRun.get(row.id)!,
+      revisionCreatedAt,
+      proposals: proposalsMap,
+      revisions: segmentRevisionsMap,
+      ...(audioInputs ? { audioInputs } : {}),
+    });
+  });
 }
 
 // 片段只读投影（B2.4）：实际片段→冻结 render 输入槽→operation_output 或既有 blob/修订→
 // 准确 plan section→内容 section。范围以 finalOutput render 的视觉输入为准；render 未带
 // segmentIds 或提案无方案来源时为空数组，不虚构联动。输入是另一项 render 结果时作为一个整体
 // 片段（operation_output 解析到那项 render 的输出 blob），不递归展开。
-export function runSegments(db: AgentDatabase, row: RunRow, preloadedSnapshot?: RunSnapshot, preloadedOperations?: OperationRow[]): RunSegment[] {
+export function runSegments(
+  db: AgentDatabase,
+  row: RunRow,
+  preloadedSnapshot?: RunSnapshot,
+  preloadedOperations?: OperationRow[],
+  batch?: RunBatchContext,
+): RunSegment[] {
   const snapshot = preloadedSnapshot ?? snapshotFor(db, row);
   const spec = snapshot.spec;
   const finalOperation = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
@@ -264,13 +499,20 @@ export function runSegments(db: AgentDatabase, row: RunRow, preloadedSnapshot?: 
   if (parameters.assembly === "code_project") return [];
   const segmentIds = parameters.segmentIds;
   if (!segmentIds) return [];
+  const readRevision = (artifactId: string, revisionId: string): SegmentRevisionFacts | undefined => {
+    if (batch?.revisions !== undefined) {
+      const rev = batch.revisions.get(revisionId);
+      return rev && rev.artifact_id === artifactId ? rev : undefined;
+    }
+    return stmt(db, "SELECT artifact_id, content_json, creation_binding_json FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
+      .get(artifactId, revisionId) as SegmentRevisionFacts | undefined;
+  };
   // 方案来源：新快照取 reviewInputs 里的分段文稿修订；旧付费提案读 plan_source_json。
   let planRef: { artifactId: string; revisionId: string } | null = null;
   if ("type" in spec) {
     for (const input of spec.reviewInputs) {
       if (input.source.kind !== "artifact_revision") continue;
-      const revisionRow0 = stmt(db, "SELECT content_json FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
-        .get(input.source.artifactId, input.source.revisionId) as { content_json: string } | undefined;
+      const revisionRow0 = readRevision(input.source.artifactId, input.source.revisionId);
       const content = revisionRow0 ? JSON.parse(revisionRow0.content_json) as { format?: string; sections?: unknown[] } : undefined;
       if (content?.format === "markdown" && Array.isArray(content.sections)) {
         planRef = { artifactId: input.source.artifactId, revisionId: input.source.revisionId };
@@ -278,15 +520,16 @@ export function runSegments(db: AgentDatabase, row: RunRow, preloadedSnapshot?: 
       }
     }
   } else if (row.proposal_id) {
-    const proposal = stmt(db, "SELECT plan_source_json FROM proposals WHERE id = ?").get(row.proposal_id) as { plan_source_json: string | null } | undefined;
-    const planSource = proposal?.plan_source_json ? JSON.parse(proposal.plan_source_json) as { kind: string; artifactId?: string; revisionId?: string } : null;
+    const planSourceJson = batch?.proposals !== undefined
+      ? (batch.proposals.get(row.proposal_id) ?? null)
+      : ((stmt(db, "SELECT plan_source_json FROM proposals WHERE id = ?").get(row.proposal_id) as { plan_source_json: string | null } | undefined)?.plan_source_json ?? null);
+    const planSource = planSourceJson ? JSON.parse(planSourceJson) as { kind: string; artifactId?: string; revisionId?: string } : null;
     if (planSource?.kind === "artifact_revision" && planSource.artifactId && planSource.revisionId) {
       planRef = { artifactId: planSource.artifactId, revisionId: planSource.revisionId };
     }
   }
   if (!planRef) return [];
-  const planRevision = stmt(db, "SELECT content_json, creation_binding_json FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
-    .get(planRef.artifactId, planRef.revisionId) as { content_json: string; creation_binding_json: string | null } | undefined;
+  const planRevision = readRevision(planRef.artifactId, planRef.revisionId);
   if (!planRevision) return [];
   const planContent = JSON.parse(planRevision.content_json) as { format?: string; sections?: { id: string; title: string; sourceSectionIds?: string[] }[] };
   if (planContent.format !== "markdown" || !planContent.sections) return [];
@@ -300,7 +543,9 @@ export function runSegments(db: AgentDatabase, row: RunRow, preloadedSnapshot?: 
   const sectionsById = new Map(planContent.sections.map(section => [section.id, section]));
   const operationsById = new Map((preloadedOperations ?? operationsFor(db, row.id)).map(operation => [operation.id, operation]));
   const blobFacts = (blobId: string): { mime_type: string; duration_ms: number | null } | undefined =>
-    stmt(db, "SELECT mime_type, duration_ms FROM production_blobs WHERE id = ?").get(blobId) as { mime_type: string; duration_ms: number | null } | undefined;
+    batch?.blobs !== undefined
+      ? batch.blobs.get(blobId)
+      : stmt(db, "SELECT mime_type, duration_ms FROM production_blobs WHERE id = ?").get(blobId) as { mime_type: string; duration_ms: number | null } | undefined;
 
   // 视觉时间线与 renderSlotRole 同一事实来源：ordered=inputs 顺序；narrated=videoInputSlots；timed=segments。
   type SlotEntry = { slot: number; startMs: number | null; durationMs: number | null };
@@ -338,8 +583,7 @@ export function runSegments(db: AgentDatabase, row: RunRow, preloadedSnapshot?: 
       }
     } else if (input.kind === "artifact_revision") {
       revision = { artifactId: input.artifactId, revisionId: input.revisionId };
-      const revisionRow = stmt(db, "SELECT content_json FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
-        .get(input.artifactId, input.revisionId) as { content_json: string } | undefined;
+      const revisionRow = readRevision(input.artifactId, input.revisionId);
       const content = revisionRow ? JSON.parse(revisionRow.content_json) as { format?: string; blobId?: string; mimeType?: string; durationMs?: number | null } : undefined;
       if (content?.format === "media" && content.blobId) {
         media = { format: "media", blobId: content.blobId, mimeType: content.mimeType as MediaContent["mimeType"], durationMs: content.durationMs ?? null };

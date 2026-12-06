@@ -68,8 +68,6 @@ export default defineConfig({
           if (
             id.includes("/node_modules/lucide-react/")
             || id.includes("/node_modules/react-resizable-panels/")
-            || id.includes("/node_modules/motion/")
-            || id.includes("/node_modules/framer-motion/")
           ) {
             return "vendor-ui";
           }

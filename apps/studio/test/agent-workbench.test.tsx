@@ -2843,6 +2843,7 @@ it("UIUX-06 窄窗抽屉收起期间的新回复点亮未读：暗栏圆点与�
   const openChat = await screen.findByRole("button", { name: "对话" });
   expect(document.querySelector(".agent-root")!.hasAttribute("data-chat-drawer")).toBe(false);
   const source = () => FakeEventSource.instances.find(item => !item.closed)!;
+  await waitFor(() => expect(source()).toBeDefined());
   // 用户自己的回显不点亮未读。
   messages["msg-echo"] = messageFixture({ id: "msg-echo", role: "user", text: "尽快给我初剪" });
   source().emit("business", { eventId: "echo", kind: "message.changed", entityId: "msg-echo", entityVersion: 1 });
@@ -3164,5 +3165,55 @@ it("P2-6 回归：在 /agent 先选 Skill 再确认上传素材创建新会话�
   await waitFor(() => expect(screen.getByText("ref.png")).toBeVisible());
   expect(screen.getByRole("combobox", { name: "指定 Skill" })).toHaveValue("video-generation");
 });
+
+it("快捷键 Cmd/Ctrl+K 按视图跳转焦点（忽略 IME 合成），Escape 收起抽屉与侧栏并归还焦点", async () => {
+  const conv = conversationFixture("conv-kbd", "快捷键体验");
+  const work: Work = {
+    id: "work-kbd",
+    title: "夜景延时",
+    revision: 1,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    reviewGroups: [{ id: "grp-kbd", title: "脚本", revision: 1, nextIntent: null, items: [] }],
+  };
+  const snap = { ...snapshotFixture(conv), works: [work] };
+  installWorkbenchRoutes({ conversations: [conv], snapshots: { [conv.id]: snap } });
+
+  // 1) 空 /agent 视图：Ctrl/Meta+K 跳到对话输入框；IME 合成态忽略。
+  const emptyRender = renderAt("/agent");
+  const emptyComposer = screen.getByRole("textbox", { name: "消息输入" });
+  const sidebarBtn = screen.getByRole("button", { name: "切换侧栏" });
+  sidebarBtn.focus();
+  expect(sidebarBtn).toHaveFocus();
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true, isComposing: true });
+  expect(sidebarBtn).toHaveFocus();
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+  expect(emptyComposer).toHaveFocus();
+
+  // 打开浮层侧栏后按 Escape 关闭并把焦点还给触发按钮。
+  await userEvent.click(sidebarBtn);
+  expect(document.querySelector(".agent-root")!.classList.contains("sidebar-hidden")).toBe(false);
+  fireEvent.keyDown(document.querySelector(".agent-root")!, { key: "Escape" });
+  await waitFor(() => expect(document.querySelector(".agent-root")!.classList.contains("sidebar-hidden")).toBe(true));
+  expect(sidebarBtn).toHaveFocus();
+  emptyRender.unmount();
+
+  // 2) 多作品总览 + 窄屏抽屉：Meta+K 跳到作品搜索框；抽屉打开后按 Escape 收起并把焦点还给抽屉切换键。
+  vi.stubGlobal("innerWidth", 960);
+  renderAt(`/agent/${conv.id}`);
+  const workSearch = await screen.findByRole("textbox", { name: "搜索作品和交付内容" });
+  const railChatToggle = screen.getByRole("button", { name: "展开对话" });
+  railChatToggle.focus();
+  expect(railChatToggle).toHaveFocus();
+  fireEvent.keyDown(window, { key: "k", metaKey: true });
+  expect(workSearch).toHaveFocus();
+
+  await userEvent.click(railChatToggle);
+  await waitFor(() => expect(document.querySelector(".agent-root")!.hasAttribute("data-chat-drawer")).toBe(true));
+  fireEvent.keyDown(document.querySelector(".agent-root")!, { key: "Escape" });
+  await waitFor(() => expect(document.querySelector(".agent-root")!.hasAttribute("data-chat-drawer")).toBe(false));
+  expect(screen.getByRole("button", { name: "展开对话" })).toHaveFocus();
+});
+
 
 

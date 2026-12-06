@@ -301,3 +301,60 @@ test("v37 迁移建立 8 个二级与部分索引，并被热查询命中", asyn
   assert.equal(db.pragma("temp_store", { simple: true }), 2, "temp_store = MEMORY");
   assert.equal(db.pragma("cache_size", { simple: true }), -16000, "cache_size = -16000");
 });
+
+test("v38 迁移建立运行批量与定稿覆盖索引、启用 mmap_size，并消除 run_id 全表扫描与排序", async t => {
+  const { db, directory } = await seeded();
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }); });
+  const existing = new Set(
+    (db.prepare("SELECT name FROM sqlite_master WHERE type='index'").pluck().all() as string[]),
+  );
+  const expectedIndexes = [
+    "idx_artifact_revisions_run",
+    "idx_production_attempts_run_ord",
+    "idx_production_operations_run",
+    "idx_work_confirmations_finalize",
+  ] as const;
+  for (const name of expectedIndexes) {
+    assert.ok(existing.has(name), `缺少 v38 索引 ${name}`);
+  }
+  assert.equal(
+    db.prepare("SELECT COUNT(*) FROM agent_schema_migrations WHERE version = 38").pluck().get(),
+    1,
+    "已记录迁移版本 v38",
+  );
+
+  const singleRevPlan = plans(db, "SELECT artifact_id, id FROM artifact_revisions WHERE run_id=?", ["run-1"]);
+  assert.ok(singleRevPlan.includes("idx_artifact_revisions_run"), `单 run 修订查询应命中 idx_artifact_revisions_run：\n${singleRevPlan}`);
+  assert.ok(!singleRevPlan.includes("SCAN artifact_revisions"), `不应全表扫描 artifact_revisions：\n${singleRevPlan}`);
+
+  const batchRevPlan = plans(
+    db,
+    "SELECT run_id, artifact_id, id FROM artifact_revisions WHERE run_id IS NOT NULL AND run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+    [JSON.stringify(["run-1", "run-2"])],
+  );
+  assert.ok(batchRevPlan.includes("idx_artifact_revisions_run"), `批量修订查询应命中 idx_artifact_revisions_run：\n${batchRevPlan}`);
+  assert.ok(!batchRevPlan.includes("SCAN artifact_revisions"), `批量查询不应全表扫描 artifact_revisions：\n${batchRevPlan}`);
+
+  const attemptsPlan = plans(db, "SELECT * FROM production_attempts WHERE run_id=? ORDER BY ordinal, rowid", ["run-1"]);
+  assert.ok(attemptsPlan.includes("idx_production_attempts_run_ord"), `尝试查询应命中 idx_production_attempts_run_ord：\n${attemptsPlan}`);
+  assert.ok(!attemptsPlan.includes("USE TEMP B-TREE FOR ORDER BY"), `尝试查询不应触发临时排序：\n${attemptsPlan}`);
+
+  const opsPlan = plans(db, "SELECT * FROM production_operations WHERE run_id=? ORDER BY rowid", ["run-1"]);
+  assert.ok(opsPlan.includes("idx_production_operations_run"), `操作查询应命中 idx_production_operations_run：\n${opsPlan}`);
+  assert.ok(!opsPlan.includes("USE TEMP B-TREE FOR ORDER BY"), `操作查询不应触发临时排序：\n${opsPlan}`);
+
+  const finalizePlan = plans(
+    db,
+    "SELECT item_id, subject_json FROM work_review_confirmations WHERE owner_id=? AND subject_scope='work_item' AND work_id=? AND action='finalize_video' ORDER BY created_at ASC, rowid ASC",
+    ["owner-1", "work-1"],
+  );
+  assert.ok(finalizePlan.includes("idx_work_confirmations_finalize"), `作品定稿查询应命中 idx_work_confirmations_finalize：\n${finalizePlan}`);
+  assert.ok(!finalizePlan.includes("USE TEMP B-TREE FOR ORDER BY"), `作品定稿查询不应触发临时排序：\n${finalizePlan}`);
+
+  assert.equal(db.pragma("journal_mode", { simple: true }), "wal", "保留 WAL");
+  assert.equal(db.pragma("synchronous", { simple: true }), 2, "保留 synchronous = FULL");
+  assert.equal(db.pragma("foreign_keys", { simple: true }), 1, "保留 foreign_keys = ON");
+  assert.equal(db.pragma("temp_store", { simple: true }), 2, "保留 temp_store = MEMORY");
+  assert.equal(db.pragma("cache_size", { simple: true }), -16000, "保留 cache_size = -16000");
+  assert.equal(db.pragma("mmap_size", { simple: true }), 67108864, "启用 64 MiB mmap_size");
+});

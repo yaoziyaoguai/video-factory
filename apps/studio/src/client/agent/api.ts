@@ -1,5 +1,5 @@
 import type { ProviderConnectionProbe, ProviderConnectionSettings, SaveProviderConnection, SaveProviderConnectionReceipt, AvailableProviderModels } from "../../shared/agent/generated/contracts.js";
-import { notifyAuthenticationLoss } from "../auth-api.js";
+import { notifyAuthenticationLoss, takeInitialBootstrap } from "../auth-api.js";
 import type {
   ArtifactDraft, ArtifactHead, ArtifactRevision, Bootstrap, Conversation, ConversationPage, FeedbackInput, FeedbackReceipt,
   Message, MessageInput, MessagePage, Proposal, RequestReceipt, Snapshot, Target, ContextStatus, RequestProgress,
@@ -128,6 +128,42 @@ function readRevision(artifactId: string, revisionId: string): Promise<ArtifactR
   return pending;
 }
 
+// 启动与切换路径的在途读去重：避免 StrictMode 双副作用或快速重挂发出重复 GET，结清后立即释放。
+const bootstrapReads = new Map<string, Promise<Bootstrap>>();
+function readBootstrap(): Promise<Bootstrap> {
+  const initial = takeInitialBootstrap();
+  if (initial) return Promise.resolve(initial);
+  const existing = bootstrapReads.get("current");
+  if (existing) return existing;
+  const pending = requestJson<Bootstrap>("GET", "/api/agent/v1/bootstrap")
+    .finally(() => { bootstrapReads.delete("current"); });
+  bootstrapReads.set("current", pending);
+  return pending;
+}
+
+const conversationFirstPageReads = new Map<string, Promise<ConversationPage>>();
+function listConversations(cursor?: string): Promise<ConversationPage> {
+  if (cursor) {
+    return requestJson<ConversationPage>("GET", `/api/agent/v1/conversations?cursor=${encodeURIComponent(cursor)}`);
+  }
+  const existing = conversationFirstPageReads.get("first");
+  if (existing) return existing;
+  const pending = requestJson<ConversationPage>("GET", "/api/agent/v1/conversations")
+    .finally(() => { conversationFirstPageReads.delete("first"); });
+  conversationFirstPageReads.set("first", pending);
+  return pending;
+}
+
+const snapshotReads = new Map<string, Promise<Snapshot>>();
+function readSnapshot(conversationId: string): Promise<Snapshot> {
+  const existing = snapshotReads.get(conversationId);
+  if (existing) return existing;
+  const pending = requestJson<Snapshot>("GET", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/snapshot`)
+    .finally(() => { snapshotReads.delete(conversationId); });
+  snapshotReads.set(conversationId, pending);
+  return pending;
+}
+
 export const agentApi = {
   newCommandId,
   uploadFile,
@@ -154,7 +190,7 @@ export const agentApi = {
   probeProviderConnection: (id: string) => requestJson<ProviderConnectionProbe>("GET", `/api/agent/v1/settings/model-connections/${encodeURIComponent(id)}/probe`),
   listAvailableProviderModels: (id: string) => requestJson<AvailableProviderModels>("GET", `/api/agent/v1/settings/model-connections/${encodeURIComponent(id)}/models`),
 
-  bootstrap: () => requestJson<Bootstrap>("GET", "/api/agent/v1/bootstrap"),
+  bootstrap: readBootstrap,
 
   readSkillPackages: () => requestJson<SkillPackagesView>("GET", "/api/agent/v1/settings/skills", undefined, "no-store"),
   installSkillPackage: (input: InstallSkillPackage) => requestJson<SkillPackagesView>("POST", "/api/agent/v1/settings/skills/install", input, "no-store"),
@@ -177,8 +213,7 @@ export const agentApi = {
   saveUserProfile: (input: SaveUserProfile) =>
     requestJson<SaveUserProfileReceipt>("PATCH", "/api/agent/v1/profile", input),
 
-  listConversations: (cursor?: string) =>
-    requestJson<ConversationPage>("GET", `/api/agent/v1/conversations${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+  listConversations,
 
   createConversation: (title: string) =>
     requestJson<Conversation>("POST", "/api/agent/v1/conversations", { commandId: newCommandId(), title }),
@@ -189,8 +224,7 @@ export const agentApi = {
     }),
 
   readConversation: (id: string) => requestJson<Conversation>("GET", `/api/agent/v1/conversations/${encodeURIComponent(id)}`),
-  snapshot: (conversationId: string) =>
-    requestJson<Snapshot>("GET", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/snapshot`),
+  snapshot: readSnapshot,
 
   sendMessages: (conversationId: string, input: MessageInput) =>
     requestJson<RequestReceipt>("POST", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/messages`, input),

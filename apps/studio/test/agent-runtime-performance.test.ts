@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import http from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,8 +10,13 @@ import { fauxAssistantMessage, fauxToolCall, parseStreamingJson, type FauxRespon
 import type Database from "better-sqlite3";
 import { ArtifactDraftStream } from "../src/server/agent/artifact-drafts.js";
 import { HistoryImageCache, resizeImageForModel } from "../src/server/agent/image-projection.js";
-import { assembleOfflineAgent } from "../src/server/agent/offline.js";
+import { assembleOfflineAgent, OFFLINE_QUOTE_CATALOG } from "../src/server/agent/offline.js";
+import { applyPrepareProposal, listProposalRows, rowToProposal } from "../src/server/agent/artifact-store.js";
+import { emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq } from "../src/server/agent/conversation-store.js";
 import { createWork } from "../src/server/agent/creative-work.js";
+import { toRun, type RunRow } from "../src/server/agent/production-store.js";
+import { canonicalJson, digestOf, newAgentId } from "../src/server/agent/util.js";
+import { finalVideoTarget, seedConfirmedWork } from "./helpers/creative-work-fixture.js";
 import { productionHarness } from "./helpers/production-harness.js";
 import type { ArtifactDraft } from "../src/shared/agent/generated/contracts.js";
 
@@ -200,4 +206,154 @@ test("OPT-03 提案合法受理提交后立即唤醒生产端口", async t => {
   h.accept(); acceptAt = performance.now();
   while (!submitAt) { assert.ok(performance.now()-acceptAt < 500); await delay(1); }
   t.diagnostic(JSON.stringify({ confirmToSubmitMs: submitAt - acceptAt })); assert.ok(submitAt - acceptAt < 20);
+});
+
+test("v38 快照批量投影：20 作品 + 20 运行与 toRun 逐字节一致且 SQLite 读取为常数阶", async t => {
+  const root = await directory(t);
+  const time = new Date().toISOString();
+  const app = await assembleOfflineAgent({
+    dataDir: root,
+    uiOrigin: "http://127.0.0.1:4399",
+    media: { autoStart: false, delayMs: 0 },
+    clock: () => time,
+  });
+  t.after(() => app.close());
+
+  const db = app.database;
+  const owner = "local-owner";
+  const convId = app.service.createConversation(owner, { commandId: "batch-snap-conv", title: "二十运行快照" }).conversation.id;
+  const scope = { ownerId: owner, conversationId: convId };
+  const content = { format: "markdown", text: "批量快照验证文稿" };
+  const artId = "art-batch-seed";
+  const revId = "rev-batch-seed";
+  db.transaction(() => {
+    db.prepare(`INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,head_revision_id,head_revision_number,created_seq,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,1,1,?,?)`).run(artId, convId, owner, "输入", "prompt", revId, time, time);
+    db.prepare("INSERT INTO artifact_revisions(id,artifact_id,revision_number,digest,content_json,created_at) VALUES(?,?,1,?,?,?)")
+      .run(revId, artId, digestOf(content), canonicalJson(content), time);
+  })();
+
+  const addRunForWork = (index: number) => {
+    const work = seedConfirmedWork(db, time, scope, `作品 ${index}`);
+    const reqId = newAgentId("req");
+    const msgId = newAgentId("msg");
+    const { proposal } = db.transaction(() => {
+      insertMessage(db, time, {
+        id: msgId, conversationId: convId, ownerId: owner, requestId: reqId,
+        role: "system_notice", kind: "notice", state: "completed", text: "准备提案",
+        target: null, createdSeq: nextSeq(db, "messages", convId), references: emptyReferences(),
+      });
+      insertQueuedRequest(db, time, {
+        id: reqId, conversationId: convId, ownerId: owner, commandId: reqId,
+        text: "", target: null, skillId: null, modelId: null, queueSeq: nextQueueSeq(db, convId), messageId: msgId,
+      });
+      db.prepare("UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(reqId);
+      return applyPrepareProposal(db, time, scope, {
+        workId: work.workId, title: `制作 ${index}`,
+        inputSources: [{ kind: "artifact_revision", artifactId: artId, revisionId: revId, digest: digestOf(content) }],
+        reviewInputs: [work.reviewInput], purpose: "production", scope: `作品 ${index}`,
+        operations: [{
+          operationId: "video", outputSlot: "clip", kind: "video",
+          model: OFFLINE_QUOTE_CATALOG["video:faux-video"].binding,
+          inputs: [{ kind: "artifact_revision", artifactId: artId, revisionId: revId, digest: digestOf(content) }],
+          maxCreateAttempts: 1,
+          parameters: { durationSeconds: 3, aspectRatio: "16:9", resolution: "640x360", audioMode: "none" },
+        }],
+        finalOutput: { operationId: "video", outputSlot: "clip" },
+        outputTarget: finalVideoTarget(),
+        maxSpend: { currency: "CNY", amountMinor: 1200 },
+      }, OFFLINE_QUOTE_CATALOG, { requestId: reqId, messageId: msgId });
+    })();
+    return app.service.acceptProposal(owner, proposal.id, { commandId: `accept-batch-${index}`, proposalDigest: proposal.digest }).run.id;
+  };
+
+  for (let i = 0; i < 5; i++) addRunForWork(i);
+  // 跑完前 3 条运行，使批次同时覆盖已产出 blob/revision/attempt 的终态运行与排队运行。
+  for (let step = 0; step < 12; step++) await app.worker!.pollOnce();
+  const completedBefore = db.prepare("SELECT COUNT(*) FROM production_runs WHERE conversation_id=? AND state='succeeded'").pluck().get(convId) as number;
+  assert.ok(completedBefore >= 1, "应至少有 1 条运行完成并写入输出 blob 与修订");
+
+  let counting = false;
+  let reads = 0;
+  let maxEventSeqReads = 0;
+  countReads(t, db, sql => {
+    if (!counting) return;
+    reads++;
+    if (sql.includes("SELECT MAX(seq) AS seq FROM events")) maxEventSeqReads++;
+  });
+
+  counting = true;
+  const snap5 = app.service.snapshot(owner, convId);
+  counting = false;
+  const readsAt5 = reads;
+  assert.equal(snap5.works.length, 5);
+  assert.equal(snap5.runs.items.length, 5);
+  assert.equal(maxEventSeqReads, 1, "snapshot 事务内 maxEventSeq 只应查询 1 次");
+
+  for (let i = 5; i < 20; i++) addRunForWork(i);
+  reads = 0;
+  maxEventSeqReads = 0;
+  counting = true;
+  const snap20 = app.service.snapshot(owner, convId);
+  counting = false;
+  const readsAt20 = reads;
+
+  assert.equal(snap20.works.length, 20);
+  assert.equal(snap20.runs.items.length, 20);
+  assert.equal(maxEventSeqReads, 1, "20 作品 + 20 运行的 snapshot 中 maxEventSeq 仍只查 1 次");
+  // 5 运行与 20 运行读取次数应完全相同（O(1) 常数阶，且远低于 N+1 的 150+ 次）。
+  assert.equal(readsAt20, readsAt5, `SQLite 读取次数应与运行数量无关：5 runs=${readsAt5}, 20 runs=${readsAt20}`);
+  assert.ok(readsAt20 <= 18, `20 作品 + 20 运行 snapshot 应保持常数阶读取，实际 ${readsAt20} 次`);
+
+  // 逐字节等价校验：batchToRuns 与单条 toRun 完全一致；proposalPage 与 rowToProposal 完全一致。
+  const runRows = db.prepare("SELECT * FROM production_runs WHERE conversation_id=? ORDER BY created_seq DESC LIMIT 50").all(convId) as RunRow[];
+  const expectedRuns = runRows.map(row => toRun(db, row));
+  assert.deepEqual(snap20.runs.items, expectedRuns);
+  assert.equal(JSON.stringify(snap20.runs.items), JSON.stringify(expectedRuns));
+
+  const proposalRows = listProposalRows(db, convId, 50);
+  const expectedProposals = proposalRows.map(row => rowToProposal(row, db, OFFLINE_QUOTE_CATALOG, time));
+  assert.deepEqual(snap20.proposals.items, expectedProposals);
+  assert.equal(JSON.stringify(snap20.proposals.items), JSON.stringify(expectedProposals));
+
+  t.diagnostic(JSON.stringify({ completedRuns: completedBefore, readsAt5, readsAt20 }));
+});
+
+test("v38 SSE 事件流在真实 TCP 套接字上关闭 Nagle 延迟", async t => {
+  const root = await directory(t);
+  const assembly = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://127.0.0.1:4399" });
+  t.after(() => assembly.close());
+
+  const noDelayCalls: (boolean | undefined)[] = [];
+  assembly.app.addHook("onRequest", async (request, reply) => {
+    if (!request.url.includes("/events?")) return;
+    const socket = reply.raw.socket;
+    assert.ok(socket, "真实 TCP 请求应携带 socket");
+    const original = socket.setNoDelay.bind(socket);
+    socket.setNoDelay = (enable?: boolean) => {
+      noDelayCalls.push(enable);
+      return original(enable);
+    };
+  });
+
+  const address = await assembly.app.listen({ port: 0, host: "127.0.0.1" });
+  const convId = assembly.service.createConversation("local-owner", { commandId: "sse-nodelay", title: "SSE" }).conversation.id;
+  const snap = assembly.service.snapshot("local-owner", convId);
+
+  const firstChunk = await new Promise<string>((resolve, reject) => {
+    const req = http.get(`${address}/api/agent/v1/conversations/${convId}/events?cursor=${encodeURIComponent(snap.eventCursor)}`, res => {
+      assert.equal(res.statusCode, 200);
+      res.setEncoding("utf8");
+      res.once("data", chunk => {
+        req.destroy();
+        resolve(String(chunk));
+      });
+    });
+    req.on("error", err => {
+      if ((err as NodeJS.ErrnoException).code !== "ECONNRESET") reject(err);
+    });
+  });
+
+  assert.ok(firstChunk.includes("retry: 3000"), `首帧应包含 retry 指令，实际：${firstChunk}`);
+  assert.ok(noDelayCalls.includes(true), `SSE 握手应调用 socket.setNoDelay(true)，实际调用：${JSON.stringify(noDelayCalls)}`);
 });

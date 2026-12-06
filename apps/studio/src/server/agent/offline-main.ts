@@ -18,7 +18,17 @@ const distDir = process.env.AGENT_DIST_DIR ?? path.join(studioRoot, "dist", "cli
 const assembly = await assembleOfflineAgent({ dataDir, uiOrigin, fauxScenario: true, media: {} });
 
 if (existsSync(distDir)) {
-  await assembly.app.register(fastifyStatic, { root: distDir, wildcard: false, preCompressed: true });
+  const assetsPrefix = path.join(path.resolve(distDir), "assets") + path.sep;
+  await assembly.app.register(fastifyStatic, {
+    root: distDir,
+    wildcard: false,
+    preCompressed: true,
+    setHeaders: (reply, filePath) => {
+      if (filePath.startsWith(assetsPrefix)) {
+        reply.header("Cache-Control", "public, max-age=31536000, immutable");
+      }
+    },
+  });
   assembly.app.setNotFoundHandler((request: FastifyRequest, reply: FastifyReply) => {
     if (request.method !== "GET" || request.url.startsWith("/api/")) {
       return reply.code(404).send({ error: "未找到资源。" });

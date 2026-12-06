@@ -1,8 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Navigate, Route, Routes } from "react-router-dom";
-import "@fontsource-variable/noto-sans-sc";
-import "@fontsource-variable/noto-serif-sc";
 import "../../frame-base.css";
 import { AgentWorkbench } from "../AgentWorkbench.js";
 import { installMockBackend } from "./mock-backend.js";
