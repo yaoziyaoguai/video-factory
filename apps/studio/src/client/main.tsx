@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { App } from "./App.js";
 import "./frame-base.css";
-import "./auth.css";
+import "./auth-shell.css";
 
 const root = document.getElementById("root");
 if (!root) {

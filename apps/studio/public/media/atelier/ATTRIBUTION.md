@@ -1,10 +1,7 @@
-# 创作工作室装饰摄影
+# 创作工作室装饰视觉
 
-- 文件：`projector.webp`（1400 × 933，约 230 KiB）
-- 摄影：Jeremy Yap
-- 作品：[Turned on projector](https://unsplash.com/photos/turned-on-projector-J39X2xX_8CQ)
-- 下载：[Unsplash CDN](https://images.unsplash.com/photo-1478720568477-152d9b164e26?auto=format&fit=crop&fm=webp&q=80&w=1400)
-- 许可：[Unsplash License](https://unsplash.com/license)，2026-10-16 核对作品页免费许可与许可页。允许下载和商用；不出售原图、不构建图库。
-- 用途：导航侧栏的品牌氛围、登录页。照片是装饰，不表示用户作品或生产结果。使用 CSS 裁切和遮罩；运行时只读取本地文件。
+- 文件：`projector.webp`（1400 × 933，暗房 35mm 胶片放映机光束）、`grading-desk.webp`（1400 × 933，暗房审片与调色台）
+- 来源：Frame 项目使用 Gemini 图像生成定制创作的暗房工作室视觉静帧，随仓库静态打包，运行时仅读取本地文件，无外部图片请求。
+- 用途：登录页（`AuthGate` / `LoginFilm`）双场景暗房片头装饰。视觉静帧仅作工作台氛围呈现，不表示用户作品或生产结果。
 
 本轮继续保留 `home/`、`collections/`、`creation/` 的全部摄影与原归因。

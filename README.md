@@ -1,6 +1,6 @@
 # 帧间 Frame · Video Agent
 
-![帧间 Frame：浏览器里的云端视频创作工作台，展示三支真实成片取帧与先看稿、过确认门、冻结制作并定稿入库的创作脉络](docs/images/readme/hero-showcase.png)
+![帧间 Frame：浏览器里的云端视频创作工作台，展示三支真实成片取帧与先看稿、过确认门、冻结制作并定稿入库的创作脉络](docs/images/readme/hero-showcase.jpg)
 
 帧间（Frame）是一个在浏览器里使用的云端视频创作工作台（也可在本机或自有服务器自托管）。你可以先聊选题、改脚本、找素材，在同一段对话里并行推进几条不同题材的视频；明确开始创作后，Frame 把多厂商模型生成镜头、禁网代码排版渲染、实拍素材剪辑与专业剪辑线导出放进同一套审阅与费用门禁里完成交付。
 
@@ -21,7 +21,7 @@ Node.js 22 · TypeScript · Fastify · SQLite · React · Pi · FFmpeg · Docker
 
 ![创作者在环工作流概念图：从对话构思与分镜草稿、绿色审阅确认门到多轨成片与音轨交付](docs/images/readme/creator-loop-banner.jpg)
 
-![阿里云正式环境产出的三类真实成片：模型生成镜头、代码排版渲染与实拍素材剪辑](docs/images/readme/real-works-triptych.png)
+![阿里云正式环境产出的三类真实成片：模型生成镜头、代码排版渲染与实拍素材剪辑](docs/images/readme/real-works-triptych.jpg)
 
 *上图成片及第三方素材出处：《5 秒咖啡特写》（0.6 秒与 4.15 秒取帧，Frame 经火山方舟 `Seedance 2.5` 生成）；《我们真正看见的宇宙》（31.5 秒与 83 秒取帧，Frame 渲染章节标题与字幕，观测素材署名 [NASA/JPL-Caltech PIA25406](https://images.nasa.gov/details/PIA25406) 及 [NASA ISS 4K Crew Earth Observations / Wikimedia Commons](https://commons.wikimedia.org/wiki/File:ISS_4K_Crew_Earth_Observations.webm)）；《从土壤到餐桌》（5 秒与 8.3 秒取帧，Frame 服务端编排剪辑，实拍素材署名 [adege / Pixabay](https://pixabay.com/videos/id-22983/) 及 [David Roberts / Pexels](https://www.pexels.com/video/time-lapse-of-seedlings-8522207/)）。*
 
@@ -43,7 +43,7 @@ Node.js 22 · TypeScript · Fastify · SQLite · React · Pi · FFmpeg · Docker
 3. **服务端直执与外部调用分流。** 免外部模型计费的服务端剪辑与隔离代码渲染（均在云端 Frame 服务端执行 FFmpeg 与渲染环境，无需打开个人电脑上的剪辑软件）按你明确提出的范围直接执行；凡涉及新生成图片、视频、独立音乐或配音（含免费配音），先在制作提案卡里展示具体连接、型号、音色、产出数量与分列费用（厂商人民币估价、Google Colab `CU`、Google Flow 实时网页积分 `flow_video_credits` / `flow_music_credits` 或 `¥0.00` 免费配音），你可一键沿用默认，也可在卡内整批或逐镜切换型号后再授权执行。
 4. **冻结运行、智能字幕与定稿入库。** 受理时锁定本版输入与模型连接修订，继续聊天或改默认都不会改写这次任务。生成的视频先回到草稿区供审片；若成片绑定了唯一带词边界的 TTS 配音，生成字幕直接复用词级时间戳（无需重复跑 Whisper ASR）并防止产生重复未确认字幕项。满意后明确「定稿并入库」，成片、对应文稿、实际采用的素材版本与制作工程包一起归档，随时可带回新对话复用。
 
-![从对话构思、草稿审阅、认可保留到服务端直执或提案确认门、后台冻结制作与定稿入库的完整闭环](docs/images/readme/creative-workflow.svg)
+![从对话构思、草稿审阅、认可保留到服务端直执或提案确认门、后台冻结制作与定稿入库的完整闭环](docs/images/readme/creative-workflow.jpg)
 
 以仍为当前稿的同类产物为基准，再次由服务端合成会在同一事项中接续版本。旧稿、认可和定稿记录仍可查看。代码工程的已知输入文件过大时，会在开工前提示换用较小文件。
 
@@ -51,33 +51,37 @@ Node.js 22 · TypeScript · Fastify · SQLite · React · Pi · FFmpeg · Docker
 
 ### 多作品与模型池
 
+**暗房双片头登录入口（线上实机）。** 采用定制暗房胶片放映机与审片调色台双场景视觉静帧（随应用静态打包，零外部图片请求），支持 `01 / 02` 片头场景切换、静音缓动播放控制、密码显隐切换与移动端自适应排版。
+
+![暗房双片头登录入口：投影试片与调色台双场景切换（桌面与移动端实机界面）](docs/images/readme/login-atelier-showcase.jpg)
+
 **作品总览（演示环境）。** 同一段对话里的多支作品按行对齐「未确认」与「已确认」，输入框底部常驻当前配置的默认模型摘要，点「审阅」逐项看稿。
 
-![本次对话的多作品对齐总览](docs/images/readme/works-overview.png)
+![本次对话的多作品对齐总览](docs/images/readme/works-overview.jpg)
 
 **五栏媒体模型池配置（线上实机）。** 文本保持单个当前型号；图片、视频、音乐、配音四类独立组池，同一类别可并存厂商 API、Google Colab（`LTX-2.5`）与 Google Flow 云端浏览器连接，每类至多设一个默认或取消默认。未接入报价/执行参数的已登记型号会如实标注而不盲目放行。
 
-![五栏媒体模型池与默认模型配置实机界面：文本大模型、图片模型、视频模型、音乐模型、配音模型](docs/images/readme/model-pool-settings.png)
+![五栏媒体模型池与默认模型配置实机界面：文本大模型、图片模型、视频模型、音乐模型、配音模型](docs/images/readme/model-pool-settings.jpg)
 
 **制作前确认与按镜换模（演示环境）。** 提案卡常显本次涉及的连接、型号、音色与分列费用；以真实初帧发起多镜试拍提案时，既可一键沿用默认，也可只将单个镜头切换为池内的 Google Colab `LTX-2.5`（`CU` 与人民币估价分开核算）。
 
-![制作提案确认与单镜切换模型演示](docs/images/readme/proposal-model-confirm.png)
+![制作提案确认与单镜切换模型演示](docs/images/readme/proposal-model-confirm.jpg)
 
 ### 审片、作品库与专业交付
 
 **审片与定稿工作台（演示环境）。** 左侧继续对话，中间按时间码播放并审阅成片版本，右侧常驻未确认与已确认双区；认可后可直接审阅下一项，或以当前认可版本定稿并入库。
 
-![审片工作台：左侧对话，中间播放成片，右侧并列展示未确认与已确认及定稿入口](docs/images/readme/workbench-review.png)
+![审片工作台：左侧对话，中间播放成片，右侧并列展示未确认与已确认及定稿入口](docs/images/readme/workbench-review.jpg)
 
 **作品库真实封面墙（线上实机）。** 已定稿成片按真实首帧封面与时长角标网格呈现，支持按准确修订版本一键带回新对话继续二创，并保留完整素材来源与许可清单。
 
-![作品库真实视频封面墙：展示已定稿成片的真实首帧缩略图、版本号与时长角标](docs/images/readme/work-library-posters.png)
+![作品库真实视频封面墙：展示已定稿成片的真实首帧缩略图、版本号与时长角标](docs/images/readme/work-library-posters.jpg)
 
 **多格式专业剪辑线与可复现工程交付。** 审阅或定稿成片支持浏览器原生一键下载多类后期文件：带精确词级/ASR 时间轴的 `SRT / VTT` 字幕、面向专业非编软件的 `Final Cut Pro XML (.fcpxml)` 与 `OpenTimelineIO (.otio)`、剪映草稿包，以及含 `README-RUN.md` 与 `ATTRIBUTION.txt` 的离线可复现工程 `ZIP`。
 
 ![专业后期交付生态示意：母版成片分流导出 SRT/VTT 字幕、FCPXML/OTIO 多轨剪辑线、剪映草稿包与离线可复现工程 ZIP](docs/images/readme/delivery-ecosystem-banner.jpg)
 
-> 上述「作品总览 / 提案确认 / 审片工作台」截自隔离演示环境（载入三支真实成片帧与合成模型池以展示交互，不发起外部扣费）；「五栏模型池配置」与「作品库真实封面墙」截自生产版本实机界面（不含任何密钥或个人凭据）。
+> 上述「作品总览 / 提案确认 / 审片工作台」截自隔离演示环境（载入三支真实成片帧与合成模型池以展示交互，不发起外部扣费）；「暗房双片头登录入口」「五栏模型池配置」与「作品库真实封面墙」截自生产版本实机界面（不含任何密钥或个人凭据）。
 
 ## 架构
 
@@ -85,7 +89,7 @@ Frame 服务端是一个 Node.js 应用：Fastify 负责 HTTP 与 SSE，SQLite �
 
 ### 系统总览
 
-![云端浏览器工作台、Pi 对话草稿侧、创作者确认冻结门与授权后 ProductionWorker 执行侧的架构边界](docs/images/readme/system-architecture.svg)
+![云端浏览器工作台、Pi 对话草稿侧、创作者确认冻结门与授权后 ProductionWorker 执行侧的架构边界](docs/images/readme/system-architecture.jpg)
 
 - **对话与草稿侧**：承接聊天推理（Gemini 4、OpenAI GPT-6 等）、免费实拍与热点检索（Pexels、Pixabay、Unsplash、Wikimedia Commons、NASA、The Met、Cleveland、Internet Archive、FreeToUse、Incompetech、NewsNow），并通过宿主机窄接口调用禁网创作沙盒运行自定义渲染代码。
 - **确认与冻结门**：校验用户明确授权，在同一数据库事务内锁定输入修订、四字段 `ModelBinding` 与预算占用。
@@ -116,7 +120,7 @@ Frame 服务端是一个 Node.js 应用：Fastify 负责 HTTP 与 SSE，SQLite �
 
 新生成媒体的制作从一份 `ready` 提案开始。设置页切换或清空全局默认只影响后续新提案，只要池内所用连接仍启用，已生成的待确认提案保持有效；仅当输入修订变化、所用连接停用或更换密钥，或提案超时，旧提案才转为 `stale / expired` 作废。在提案卡内整批或按单镜切换型号、调整音色时，服务端通过 `/rebind` 确定性重算报价并刷新摘要，无需重新唤醒文本大模型。
 
-![提案卡换模重算、受理双冻结与五路如实结算流程](docs/images/readme/proposal-and-settlement.svg)
+![提案卡换模重算、受理双冻结与五路如实结算流程](docs/images/readme/proposal-and-settlement.jpg)
 
 确认开始后，运行拆成具体操作与逐次尝试（`Attempt`）；当供应商状态暂不可知时记为 `unknown` 留存原尝试，查明后再恢复或进入终态（`succeeded`、`failed`、`cancelled`），不把超时当作免费重发依据。费用、算力与会员积分按真实凭据分五路结算：
 
@@ -139,7 +143,7 @@ Skill 中的自定义排版、数据动画与素材处理代码不在主应用�
 
 可选的 Google Flow（视频 + 音乐）通道运行在完全独立的容器 `frame_flow_browser` 中，与主站 `video_factory_prod` 和禁网创作沙盒实行进程、用户与卷级三层硬隔离：
 
-![Google Flow 隔离浏览器侧车与三卷安全边界：主站 uid 1001 仅经只读 UDS flow.sock 通信，侧车 uid 1002 零 TCP 监听、三卷分离](docs/images/readme/flow-sidecar-isolation.svg)
+![Google Flow 隔离浏览器侧车与三卷安全边界：主站 uid 1001 仅经只读 UDS flow.sock 通信，侧车 uid 1002 零 TCP 监听、三卷分离](docs/images/readme/flow-sidecar-isolation.jpg)
 
 - **身份与权限分离**：侧车使用独立非 root 身份（`uid 1002`、`cap_drop: ALL`、`read_only: true`、最小 `userns` seccomp 策略），零公网端口、零 TCP 监听、零 CDP 端口。
 - **三卷物理分离**：`flow_profile`（`0700`，配合会话 D-Bus + `gnome-keyring` 加密落盘 Cookie，口令由卷外宿主机 `0400 :ro` 挂载）、`flow_vnc`（仅在人工首次登录或二次核验时由 `scripts/flow_browser_login.sh attach` 经一次性口令 + SSH 转发接入）、`flow_api`（主站仅以 `:ro` 挂入 `/run/frame-flow-api/flow.sock`，彻底接触不到登录态与 VNC）。
@@ -239,7 +243,7 @@ STUDIO_DEV=1 STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 npm run studio:start
 
 ### 生产拓扑与原子切换
 
-![云服务器最小权限三平面隔离拓扑、国内外目标分流出网与零强杀加密备份切换门](docs/images/readme/production-deployment.svg)
+![云服务器最小权限三平面隔离拓扑、国内外目标分流出网与零强杀加密备份切换门](docs/images/readme/production-deployment.jpg)
 
 面向 `main` 的 PR 仅跑契约、测试与隔离恢复预演；[合入或推送 `main`](.github/workflows/ci-cd.yml) 后，GitHub Actions 基于内容哈希复用的 `frame-base` 构建同一提交的 `video-factory` 与 `frame-creative` 双镜像，经阿里云 ACR 按层增量传输至 ECS（未配置仓库凭据时自动回退归档传输），线上服务器零重新编译。
 

@@ -1,0 +1,37 @@
+.auth-stage {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  background: var(--frame-paper);
+  color: var(--frame-ink);
+}
+.auth-stage :focus-visible {
+  outline: 2px solid var(--frame-accent);
+  outline-offset: 3px;
+}
+.auth-error-panel {
+  max-width: 480px;
+  padding: 32px;
+  text-align: center;
+}
+.auth-error-panel .auth-mark {
+  display: block;
+  margin: 0 0 20px;
+  font: italic 700 42px / 1 Georgia, serif;
+  letter-spacing: -0.07em;
+  color: var(--frame-accent);
+  background: transparent;
+}
+.auth-error-panel .button {
+  margin-top: 20px;
+}
+.auth-spinner {
+  color: var(--frame-accent);
+}
+@keyframes auth-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .auth-spinner, .auth-spinner-inline { animation: auth-spin 0.8s linear infinite; }
+}

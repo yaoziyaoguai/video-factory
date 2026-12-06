@@ -21,8 +21,21 @@ describe("AuthGate", () => {
 
     expect(await screen.findByRole("heading", { name: "回到创作现场" })).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "暗房里投影机映出的光束" })).toHaveAttribute("src", "/media/atelier/projector.webp");
+
+    const passwordInput = screen.getByLabelText("密码");
+    expect(passwordInput).toHaveAttribute("type", "password");
+    await user.click(screen.getByRole("button", { name: "显示密码" }));
+    expect(passwordInput).toHaveAttribute("type", "text");
+    await user.click(screen.getByRole("button", { name: "隐藏密码" }));
+    expect(passwordInput).toHaveAttribute("type", "password");
+
+    await user.click(screen.getByRole("button", { name: "切换到片头 02：成片定剪" }));
+    expect(screen.getByRole("img", { name: "调色台上的胶片底片与监视器微光" })).toHaveAttribute("src", "/media/atelier/grading-desk.webp");
+    await user.click(screen.getByRole("button", { name: "切换到片头 01：放映之前" }));
+    expect(screen.getByRole("img", { name: "暗房里投影机映出的光束" })).toHaveAttribute("src", "/media/atelier/projector.webp");
+
     await user.type(screen.getByLabelText("用户名"), "owner");
-    await user.type(screen.getByLabelText("密码"), "correct password");
+    await user.type(passwordInput, "correct password");
     await user.click(screen.getByRole("button", { name: "进入工作台" }));
 
     expect(login).toHaveBeenCalledWith("owner", "correct password");
