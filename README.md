@@ -2,7 +2,7 @@
 
 ![帧间 Frame：浏览器里的云端视频创作工作台，展示三支真实成片取帧与先看稿、过确认门、冻结制作并定稿入库的创作脉络](docs/images/readme/hero-showcase.png)
 
-帧间（Frame）是一个在浏览器里使用的云端视频创作工作台（也可在本机或自有服务器自托管）。你可以先聊选题、改脚本、找素材，在同一段对话里并行推进几条不同题材的视频；明确开始创作后，Frame 把模型生成镜头、代码排版渲染与实拍素材剪辑放进同一套审阅与费用门禁里完成交付。
+帧间（Frame）是一个在浏览器里使用的云端视频创作工作台（也可在本机或自有服务器自托管）。你可以先聊选题、改脚本、找素材，在同一段对话里并行推进几条不同题材的视频；明确开始创作后，Frame 把多厂商模型生成镜头、禁网代码排版渲染、实拍素材剪辑与专业剪辑线导出放进同一套审阅与费用门禁里完成交付。
 
 Node.js 22 · TypeScript · Fastify · SQLite · React · Pi · FFmpeg · Docker
 
@@ -10,23 +10,38 @@ Node.js 22 · TypeScript · Fastify · SQLite · React · Pi · FFmpeg · Docker
 
 ## 目录
 
-- [它能做什么](#它能做什么)
-- [界面一览](#界面一览)
-- [架构](#架构)：[系统总览](#系统总览) · [一次对话的生命周期](#一次对话的生命周期) · [从认可到成片](#从认可到成片) · [代码执行隔离](#代码执行隔离) · [数据模型](#数据模型) · [仓库结构](#仓库结构)
+- [它能做什么](#它能做什么)：[四大创作引擎](#四大创作引擎) · [创作与确认闭环](#创作与确认闭环)
+- [界面一览](#界面一览)：[多作品与模型池](#多作品与模型池) · [审片、作品库与专业交付](#审片作品库与专业交付)
+- [架构](#架构)：[系统总览](#系统总览) · [一次对话的生命周期](#一次对话的生命周期) · [从认可到成片（五路如实结算）](#从认可到成片五路如实结算) · [代码执行隔离](#代码执行隔离) · [云端浏览器侧车隔离](#云端浏览器侧车隔离) · [数据模型](#数据模型) · [仓库结构](#仓库结构)
 - [自托管与本地运行](#自托管与本地运行)：[媒体模型池、默认值与制作前确认](#媒体模型池默认值与制作前确认)
 - [发布与部署](#发布与部署)：[生产拓扑与原子切换](#生产拓扑与原子切换) · [备份与恢复](#备份与恢复)
 - [文档与验证](#文档与验证)
 
 ## 它能做什么
 
+![创作者在环工作流概念图：从对话构思与分镜草稿、绿色审阅确认门到多轨成片与音轨交付](docs/images/readme/creator-loop-banner.jpg)
+
 ![阿里云正式环境产出的三类真实成片：模型生成镜头、代码排版渲染与实拍素材剪辑](docs/images/readme/real-works-triptych.png)
 
 *上图成片及第三方素材出处：《5 秒咖啡特写》（0.6 秒与 4.15 秒取帧，Frame 经火山方舟 `Seedance 2.5` 生成）；《我们真正看见的宇宙》（31.5 秒与 83 秒取帧，Frame 渲染章节标题与字幕，观测素材署名 [NASA/JPL-Caltech PIA25406](https://images.nasa.gov/details/PIA25406) 及 [NASA ISS 4K Crew Earth Observations / Wikimedia Commons](https://commons.wikimedia.org/wiki/File:ISS_4K_Crew_Earth_Observations.webm)）；《从土壤到餐桌》（5 秒与 8.3 秒取帧，Frame 服务端编排剪辑，实拍素材署名 [adege / Pixabay](https://pixabay.com/videos/id-22983/) 及 [David Roberts / Pexels](https://www.pexels.com/video/time-lapse-of-seedlings-8522207/)）。*
 
-1. **对话与多版本草稿。** 给出目标，和 Agent 讨论内容。每一步产出的脚本、画面与声音方案、首帧、片段或成片都先进入草稿区，保留 `v1 / v2` 修订供对比和提意见。
+### 四大创作引擎
+
+![Frame 四大异构创作引擎与统一时间线：01 AI 多源生图生视频生音乐、02 禁网代码排版动画、03 开放版权实拍与曲库热榜、04 明确确认门与成片归档](docs/images/readme/multimodal-channels-banner.jpg)
+
+| 引擎 | 核心能力 | 典型接入 |
+| --- | --- | --- |
+| **01 · 多源 AI 媒体池** | 文本对话保持单个当前模型；图片、视频、音乐、配音四类独立组池，支持全局默认与卡内按镜切换 | Gemini 4、OpenAI（GPT-6 / Image / Realtime）、火山方舟、阿里云百炼、MiniMax、Google Colab（`LTX-2.5`）、Google Flow（`Omni 1.2 Flash` / `Lyria`） |
+| **02 · 禁网代码渲染** | 用自定义脚本绘制数据图表、片头字幕、动效转场，在无外网、无密钥的隔离容器中渲染输出 | `frame-creative` 温热池 + 一次性容器（`--network none`、只读根、1 GB / 2 核） |
+| **03 · 开放素材与免付费服务** | 检索高清实拍、馆藏公版影像、免费背景音乐、热点选题与免外部计费中文配音，采用时保留作者与许可信息 | Pexels、Pixabay、Unsplash、Wikimedia Commons、NASA、The Met、Cleveland Museum、Internet Archive、FreeToUse、Incompetech、NewsNow、Edge 免费配音 |
+| **04 · 确认门与专业交付** | 任何新生成媒体必须先经提案确认与预算锁定；成片支持词级字幕直出与主流非编工程导出 | `MP4`、`SRT / VTT`（优先复用 TTS 词级边界，回退离线 Whisper ASR）、`FCPXML`、`OTIO`、剪映草稿包、离线可复现工程 `ZIP` |
+
+### 创作与确认闭环
+
+1. **对话与多版本草稿。** 给出目标，和 Agent 讨论内容。每一步产出的脚本、画面与声音方案、首帧、片段或成片都先进入草稿区，保留 `v1 / v2` 修订供对比和按时间码提意见；文本模型遇到上游 `HTTP 429 / 401 / 404 / 5xx` 异常时给出明确脱敏分类提示，并在消息下方提供原地「重试本轮」与「切换文本模型」入口。
 2. **分项认可，不自动扣费。** 只有你点过「认可」的具体版本进入确认区；认可只是保留成果，可以暂不制作，后续改稿也不会覆盖这一版。
 3. **服务端直执与外部调用分流。** 免外部模型计费的服务端剪辑与隔离代码渲染（均在云端 Frame 服务端执行 FFmpeg 与渲染环境，无需打开个人电脑上的剪辑软件）按你明确提出的范围直接执行；凡涉及新生成图片、视频、独立音乐或配音（含免费配音），先在制作提案卡里展示具体连接、型号、音色、产出数量与分列费用（厂商人民币估价、Google Colab `CU`、Google Flow 实时网页积分 `flow_video_credits` / `flow_music_credits` 或 `¥0.00` 免费配音），你可一键沿用默认，也可在卡内整批或逐镜切换型号后再授权执行。
-4. **冻结运行与定稿入库。** 受理时锁定本版输入与模型连接修订，继续聊天或改默认都不会改写这次任务。生成的视频先回到草稿区供审片，满意后明确「定稿并入库」，成片、对应文稿、实际采用的素材版本与制作工程包一起归档，随时可带回新对话复用。
+4. **冻结运行、智能字幕与定稿入库。** 受理时锁定本版输入与模型连接修订，继续聊天或改默认都不会改写这次任务。生成的视频先回到草稿区供审片；若成片绑定了唯一带词边界的 TTS 配音，生成字幕直接复用词级时间戳（无需重复跑 Whisper ASR）并防止产生重复未确认字幕项。满意后明确「定稿并入库」，成片、对应文稿、实际采用的素材版本与制作工程包一起归档，随时可带回新对话复用。
 
 ![从对话构思、草稿审阅、认可保留到服务端直执或提案确认门、后台冻结制作与定稿入库的完整闭环](docs/images/readme/creative-workflow.svg)
 
@@ -34,23 +49,35 @@ Node.js 22 · TypeScript · Fastify · SQLite · React · Pi · FFmpeg · Docker
 
 ## 界面一览
 
-以下工作台界面截自隔离演示环境：载入上述三支真实成片帧与合成模型池配置以演示多作品审阅、按镜换模和认可定稿交互；界面内的认可、试拍提案与选模状态仅为交互演示，不代表线上生产记录，也未发起真实外部扣费或 Colab 调用。
+### 多作品与模型池
 
-**作品总览。** 同一段对话里的多支作品按行对齐「未确认」与「已确认」，输入框底部常驻当前配置的默认模型摘要，点「审阅」逐项看稿。
+**作品总览（演示环境）。** 同一段对话里的多支作品按行对齐「未确认」与「已确认」，输入框底部常驻当前配置的默认模型摘要，点「审阅」逐项看稿。
 
 ![本次对话的多作品对齐总览](docs/images/readme/works-overview.png)
 
-**媒体模型池配置。** 文本保持单个当前型号；图片、视频、配音可同时启用多个厂商连接与 Google Colab（`LTX-2.5`）进入模型池，每类至多设一个默认或取消默认。
+**五栏媒体模型池配置（线上实机）。** 文本保持单个当前型号；图片、视频、音乐、配音四类独立组池，同一类别可并存厂商 API、Google Colab（`LTX-2.5`）与 Google Flow 云端浏览器连接，每类至多设一个默认或取消默认。未接入报价/执行参数的已登记型号会如实标注而不盲目放行。
 
-![媒体模型池与默认模型配置](docs/images/readme/model-pool-settings.png)
+![五栏媒体模型池与默认模型配置实机界面：文本大模型、图片模型、视频模型、音乐模型、配音模型](docs/images/readme/model-pool-settings.png)
 
-**制作前确认与按镜换模（界面演示）。** 提案卡常显本次涉及的连接、型号、音色与分列费用；以真实初帧发起多镜试拍提案时，既可一键沿用默认，也可只将单个镜头切换为池内的 Google Colab `LTX-2.5`（`CU` 与人民币估价分开核算）。
+**制作前确认与按镜换模（演示环境）。** 提案卡常显本次涉及的连接、型号、音色与分列费用；以真实初帧发起多镜试拍提案时，既可一键沿用默认，也可只将单个镜头切换为池内的 Google Colab `LTX-2.5`（`CU` 与人民币估价分开核算）。
 
 ![制作提案确认与单镜切换模型演示](docs/images/readme/proposal-model-confirm.png)
 
-**审片与定稿工作台。** 左侧继续对话，中间按时间码播放并审阅成片版本，右侧常驻未确认与已确认双区；认可后可直接审阅下一项，或以当前认可版本定稿并入库。
+### 审片、作品库与专业交付
+
+**审片与定稿工作台（演示环境）。** 左侧继续对话，中间按时间码播放并审阅成片版本，右侧常驻未确认与已确认双区；认可后可直接审阅下一项，或以当前认可版本定稿并入库。
 
 ![审片工作台：左侧对话，中间播放成片，右侧并列展示未确认与已确认及定稿入口](docs/images/readme/workbench-review.png)
+
+**作品库真实封面墙（线上实机）。** 已定稿成片按真实首帧封面与时长角标网格呈现，支持按准确修订版本一键带回新对话继续二创，并保留完整素材来源与许可清单。
+
+![作品库真实视频封面墙：展示已定稿成片的真实首帧缩略图、版本号与时长角标](docs/images/readme/work-library-posters.png)
+
+**多格式专业剪辑线与可复现工程交付。** 审阅或定稿成片支持浏览器原生一键下载多类后期文件：带精确词级/ASR 时间轴的 `SRT / VTT` 字幕、面向专业非编软件的 `Final Cut Pro XML (.fcpxml)` 与 `OpenTimelineIO (.otio)`、剪映草稿包，以及含 `README-RUN.md` 与 `ATTRIBUTION.txt` 的离线可复现工程 `ZIP`。
+
+![专业后期交付生态示意：母版成片分流导出 SRT/VTT 字幕、FCPXML/OTIO 多轨剪辑线、剪映草稿包与离线可复现工程 ZIP](docs/images/readme/delivery-ecosystem-banner.jpg)
+
+> 上述「作品总览 / 提案确认 / 审片工作台」截自隔离演示环境（载入三支真实成片帧与合成模型池以展示交互，不发起外部扣费）；「五栏模型池配置」与「作品库真实封面墙」截自生产版本实机界面（不含任何密钥或个人凭据）。
 
 ## 架构
 
@@ -60,19 +87,19 @@ Frame 服务端是一个 Node.js 应用：Fastify 负责 HTTP 与 SSE，SQLite �
 
 ![云端浏览器工作台、Pi 对话草稿侧、创作者确认冻结门与授权后 ProductionWorker 执行侧的架构边界](docs/images/readme/system-architecture.svg)
 
-- **对话与草稿侧**：承接聊天推理、免费实拍与热点检索（Pexels、Pixabay、Unsplash、Wikimedia Commons、Incompetech、NewsNow），并通过宿主机窄接口调用禁网创作沙盒运行自定义渲染代码。
+- **对话与草稿侧**：承接聊天推理（Gemini 4、OpenAI GPT-6 等）、免费实拍与热点检索（Pexels、Pixabay、Unsplash、Wikimedia Commons、NASA、The Met、Cleveland、Internet Archive、FreeToUse、Incompetech、NewsNow），并通过宿主机窄接口调用禁网创作沙盒运行自定义渲染代码。
 - **确认与冻结门**：校验用户明确授权，在同一数据库事务内锁定输入修订、四字段 `ModelBinding` 与预算占用。
-- **授权后制作执行侧**：`ProductionWorker` 独立轮询并拆解镜头操作，经媒体执行网关调用厂商 API（OpenAI、火山方舟、阿里云百炼、MiniMax）或 Google Colab（`Lightricks/LTX-2.5-distilled`，按 `CU` 独立记账），以及在云端应用容器内执行服务端媒体合成（FFmpeg 混剪、离线语音转字幕、受确认门保护的 Edge 免费配音）。即使关闭浏览器页面，后台制作仍会完整跑完并交付新草稿。
+- **授权后制作执行侧**：`ProductionWorker` 独立轮询并拆解镜头操作，经媒体执行网关调用厂商 API（OpenAI、火山方舟、阿里云百炼、MiniMax）、Google Colab（`Lightricks/LTX-2.5-distilled`，按 `CU` 独立记账）或 Google Flow 隔离浏览器侧车（`Omni 1.2 Flash` / `Lyria`，经只读 UDS 实时核价与回执取片），以及在云端应用容器内执行服务端媒体合成（FFmpeg 混剪、TTS 词级边界直出字幕 / 离线 Whisper ASR、受确认门保护的 Edge 免费配音）。即使关闭浏览器页面，后台制作仍会完整跑完并交付新草稿。
 
 | 组件 | 职责 | 主要文件（`apps/studio/src/server/agent/`） |
 | --- | --- | --- |
 | HTTP 路由 | 鉴权、载荷校验、快照与 SSE | `routes.ts` |
-| AgentService | 受理、会话串行排队、随时停止、命令回执 | `agent-service.ts`、`executor.ts` |
+| AgentService 与执行器 | 受理、会话串行排队、随时停止、上游错误脱敏分类与回执 | `agent-service.ts`、`executor.ts` |
 | Pi 运行时与工具 | 上下文管理、Skill 加载、把业务能力交给模型调用 | `pi-runtime.ts`、`pi-tools.ts` |
 | 领域与授权服务 | 草稿修订、认可、提案、确定性换绑重算、授权冻结、作品库 | `artifact-store.ts`、`creative-work.ts`、`production-service.ts` |
-| ProductionWorker | 外部通道请求、异步轮询、账单与算力事实登记 | `production-worker.ts`、`production-store.ts` |
-| 媒体执行网关 | 图片、视频、音乐、配音各自的请求与回执解析 | `image-generation.ts`、`ark-media.ts`、`wan-video.ts`、`minimax-video.ts`、`colab-ltx-video.ts`、`flow-browser-media.ts`、`minimax-speech.ts`、`openai-speech.ts`、`edge-speech.ts` |
-| 服务端媒体合成 | 云端容器内 FFmpeg 渲染、离线字幕识别 | `local-render.ts`、`subtitle-service.ts` |
+| ProductionWorker | 外部通道请求、异步轮询、五路账单与算力/积分事实登记 | `production-worker.ts`、`production-store.ts` |
+| 媒体执行网关 | 图片、视频、音乐、配音各自的请求、实时核价与回执解析 | `image-generation.ts`、`ark-media.ts`、`wan-video.ts`、`minimax-video.ts`、`colab-ltx-video.ts`、`flow-browser-media.ts`、`minimax-speech.ts`、`openai-speech.ts`、`edge-speech.ts` |
+| 服务端媒体合成与导出 | 云端容器内 FFmpeg 渲染、TTS 词级/ASR 字幕、FCPXML/OTIO/剪映/工程包导出 | `local-render.ts`、`subtitle-service.ts`、`export-bundle.ts` |
 | 免费服务与素材 | 免费配音设置、公开授权素材、音乐与选题检索 | `free-service-settings.ts`、`stock-providers.ts` |
 | 隔离执行客户端 | 经 Unix 域套接字调用宿主机创作宿主 | `creative-runner.ts` |
 | 数据库 | 表结构与迁移 | `db.ts` |
@@ -83,20 +110,21 @@ Frame 服务端是一个 Node.js 应用：Fastify 负责 HTTP 与 SSE，SQLite �
 
 - **写命令可重放。** 创建会话、发消息、停止请求、换绑提案、受理制作、取消运行均携带幂等 `commandId`，重复提交返回同一张回执；基于过期修订号的操作返回 `409 STALE_REVISION`。
 - **事件不丢不重。** 每次状态写入在同一事务内追加一条有序事件（`message.changed`、`artifact.delivered`、`proposal.changed`、`run.changed`、`conversation.changed`）。页面重连先读完整快照，再按游标续订增量流。
-- **随时可停。** 进行中的模型回合可随时中断；排队或运行中的制作任务可随时发起取消，进入 `cancel_requested` 由 Worker 安全收尾。
+- **随时可停与清晰故障恢复。** 进行中的模型回合可随时中断；排队或运行中的制作任务可随时发起取消，进入 `cancel_requested` 由 Worker 安全收尾。上游文本模型若发生 `429`（区分免费层未开结算与频率限流）、`401/403`、`404` 或 `5xx`，前端直接展示分类建议并提供原地重试与模型切换入口。
 
-### 从认可到成片
+### 从认可到成片（五路如实结算）
 
 新生成媒体的制作从一份 `ready` 提案开始。设置页切换或清空全局默认只影响后续新提案，只要池内所用连接仍启用，已生成的待确认提案保持有效；仅当输入修订变化、所用连接停用或更换密钥，或提案超时，旧提案才转为 `stale / expired` 作废。在提案卡内整批或按单镜切换型号、调整音色时，服务端通过 `/rebind` 确定性重算报价并刷新摘要，无需重新唤醒文本大模型。
 
-![提案卡换模重算、受理双冻结与四路如实结算流程](docs/images/readme/proposal-and-settlement.svg)
+![提案卡换模重算、受理双冻结与五路如实结算流程](docs/images/readme/proposal-and-settlement.svg)
 
-确认开始后，运行拆成具体操作与逐次尝试（`Attempt`）；当供应商状态暂不可知时记为 `unknown` 留存原尝试，查明后再恢复或进入终态（`succeeded`、`failed`、`cancelled`），不把超时当作免费重发依据。费用与异构算力按真实凭据分四路结算：
+确认开始后，运行拆成具体操作与逐次尝试（`Attempt`）；当供应商状态暂不可知时记为 `unknown` 留存原尝试，查明后再恢复或进入终态（`succeeded`、`failed`、`cancelled`），不把超时当作免费重发依据。费用、算力与会员积分按真实凭据分五路结算：
 
 - **人民币权威结算**：逐笔外部账单明细匹配冻结连接与任务号，按实际净额结算。
 - **未核实暂占额度**：厂商随结果先报用量而逐笔账单未到（或仅有无法对应单笔任务的汇总账单）时，继续跨期占用人民币额度并标为「待对账」，Worker 轮询账单核销后转为权威结算。
 - **Colab 算力独立留证**：已实际发起云端 GPU 分配或运行的尝试记录卡型与 `CU` 用量证据，与厂商人民币账单分列披露，绝不伪造零元人民币账单。
-- **零元当场释放**：申请 GPU 前因缺凭据/参数被拦截，或采用免外部计费的 Edge 免费配音时，当场记零元结算并释放预占额度。
+- **Google Flow 网页积分独立核验**：提交前实时读取官方页面总价（`flow_video_credits` / `flow_music_credits` 严格分列，无明确总价直接报 `QUOTE_UNAVAILABLE` 拒单），完成后在项目主网格采回前后余额与原回执号（`providerReceiptId`），人民币 API 费用记 `¥0.00`。
+- **零元当场释放**：申请 GPU 前因缺凭据/参数被拦截，或采用免外部计费的 Edge 免费配音及本地合成时，当场记零元结算并释放预占额度。
 
 额度以人民币「分」保存，每次受理同时核对会话、自然日、自然月三个上限；管理员在「我的 → 成员与预算」管理团队成员与额度。
 
@@ -106,6 +134,16 @@ Skill 中的自定义排版、数据动画与素材处理代码不在主应用�
 
 - **温热容器池**（默认最多 4 个，空闲 60 秒回收）承接读文件、列目录等轻量操作；**一次性容器**承接代码执行、导入导出与 Skill 同步，用完即删。
 - 所有创作容器统一启用硬隔离：**禁网（`--network none`）、只读根文件系统、丢弃全部 capability、禁止提权、1 GB 内存 / 2 核 / 128 进程上限**。容器内没有模型密钥、业务数据库与宿主控制接口，仅挂载当前工程命名卷（7 天未用自动回收）。
+
+### 云端浏览器侧车隔离
+
+可选的 Google Flow（视频 + 音乐）通道运行在完全独立的容器 `frame_flow_browser` 中，与主站 `video_factory_prod` 和禁网创作沙盒实行进程、用户与卷级三层硬隔离：
+
+![Google Flow 隔离浏览器侧车与三卷安全边界：主站 uid 1001 仅经只读 UDS flow.sock 通信，侧车 uid 1002 零 TCP 监听、三卷分离](docs/images/readme/flow-sidecar-isolation.svg)
+
+- **身份与权限分离**：侧车使用独立非 root 身份（`uid 1002`、`cap_drop: ALL`、`read_only: true`、最小 `userns` seccomp 策略），零公网端口、零 TCP 监听、零 CDP 端口。
+- **三卷物理分离**：`flow_profile`（`0700`，配合会话 D-Bus + `gnome-keyring` 加密落盘 Cookie，口令由卷外宿主机 `0400 :ro` 挂载）、`flow_vnc`（仅在人工首次登录或二次核验时由 `scripts/flow_browser_login.sh attach` 经一次性口令 + SSH 转发接入）、`flow_api`（主站仅以 `:ro` 挂入 `/run/frame-flow-api/flow.sock`，彻底接触不到登录态与 VNC）。
+- **幂等防双扣与滞留自愈**：所有提交按 `attemptId` 串行落账，点击后断线不重发；视频下载完自动退出详情页回到项目主网格采集扣后余额，即便旧会话停在 `/edit/<asset_id>` 场景页也会在下次核价前自动退回主工作台。
 
 ### 数据模型
 
@@ -131,11 +169,11 @@ Skill 中的自定义排版、数据动画与素材处理代码不在主应用�
 | `apps/studio/src/shared` | 由契约生成的类型与校验代码 |
 | `apps/studio/test` | 服务端与界面测试；全部使用替身，不需要真实凭据 |
 | `contracts/agent/v1` | HTTP、事件流与工具契约：OpenAPI、JSON Schema、样例和离线校验 |
-| `docker/` | 基础镜像、应用镜像、创作镜像、生产 Compose、创作宿主的 systemd 单元 |
+| `docker/` | 基础镜像、应用镜像、创作镜像、Flow 浏览器侧车、生产 Compose 与 systemd 单元 |
 | `deploy/` | Nginx 站点模板、安全响应头、出口路由相关配置 |
-| `scripts/` | 发布脚本与预演、创作宿主、备份与凭据轮换、出口路由刷新、离线识别安装 |
+| `scripts/` | 发布脚本与预演、创作宿主、Flow 浏览器驱动与 UDS API、备份与凭据轮换、离线识别安装 |
 | `perf/bench` | 首屏与发送性能的采样和棘轮 |
-| `docs/` | 架构、产品设计、部署手册、执行进度 |
+| `docs/` | 架构、产品设计、部署手册、执行进度与 README 图集 |
 | `examples/briefs` | 示例创作简报 |
 
 ## 自托管与本地运行
@@ -148,25 +186,25 @@ npm run studio:build
 STUDIO_DEV=1 STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 npm run studio:start
 ```
 
-浏览器打开 [本机工作台](http://127.0.0.1:4478/agent)。首次在「模型配置」填写你自己的连接，为文本选择「当前使用」型号，为图片、视频、配音启用模型池并按需设置默认值。可在「免费服务」启用免费配音、素材、音乐和选题来源，在「Skill 管理」查看内置的 `video-generation`、`colab-ltx-video`、`flow-video`、`flow-music`、`travel-prompt-kit` 或安装扩展。聊天需要已配置的文本模型；新生成媒体需要池内可用型号并经提案确认。空数据库不会带入任何人的密钥、会话或素材。
+浏览器打开 [本机工作台](http://127.0.0.1:4478/agent)。首次在「模型配置」填写你自己的连接，为文本选择「当前使用」型号，为图片、视频、音乐、配音启用模型池并按需设置默认值。可在「免费服务」启用免费配音、素材、音乐和选题来源，在「Skill 管理」查看内置的 `video-generation`、`colab-ltx-video`、`flow-video`、`flow-music`、`travel-prompt-kit` 或安装扩展。聊天需要已配置的文本模型；新生成媒体需要池内可用型号并经提案确认。空数据库不会带入任何人的密钥、会话或素材。
 
 ### 媒体模型池、默认值与制作前确认
 
 1. **在「模型配置」管理模型池与默认值**
-   - **文本模型**：保留单个「当前使用」型号，对话回合直接调用。
+   - **文本模型**：保留单个「当前使用」型号，对话回合直接调用（支持 OpenAI、Gemini、Anthropic 兼容及各大模型聚合网关；如使用 Google AI Ultra / ChatGPT Pro 附带的 API 月度抵扣金，只需在对应平台将赠金绑定到 API Key 所属的 Paid Project / Organization 后填入连接即可）。
    - **媒体模型池（图片 / 视频 / 音乐 / 配音）**：同一类别可同时启用多个连接与型号进入池中（同型号多账号按连接名称独立区分，不互相覆盖）。每类至多设一个**默认模型**（新提案自动预填），也可点击「取消默认」留空（新提案进入待选态，选定后方可开始）。独立音乐模型位于独立的「**音乐模型**」池，生成 `music` 独立音频并可直接播放或接入 `mixed_concat` 混音，不混入配音与旁白字幕管线。
    - **配音池与免费配音三态互通**：在「免费服务」开启 `Edge 免费配音` 后，它会与已启用的 OpenAI / MiniMax 付费语音并列出现在配音池中，可在「付费默认 ↔ Edge 免费默认 ↔ 无默认」之间直接切换。
    - **三类 Google 会员/算力网页通道（均需经提案卡显式确认，与人民币 API 账单严格分列，均不自动回退公开付费 API）**：
      1. **Google Colab（`LTX-2.5` 视频）**：在「模型配置 → 连接配置」新建协议为 `Google Colab (LTX-2.5)` 的连接并勾选启用 `Lightricks/LTX-2.5-distilled`（适配规格：**单张冻结首帧图 + 动作提示词、`720p`、固定 `5` 秒、`16:9` 或 `9:16`、`native` 或 `none` 音频**；同批多镜热复用实例，结束或取消时释放）。按显卡与实际运行时长消耗 Colab 计算单元（`CU`），人民币 API 费用为 `¥0.00`。API Key 填已同意 [`Lightricks/LTX-2.5`](https://huggingface.co/Lightricks/LTX-2.5) 门控协议的 Hugging Face Read Token（`hf_...`），或填非敏感占位值 `host` 复用宿主机凭据。
-     2. **Google Flow 视频（`omni-flash-1.2`）**：在「模型配置 → 连接配置」新建 `Google Flow (云端浏览器)` 连接，无需填写 API Key，再在「视频模型」启用 `Omni Flash 1.2`。北京入口单步支持原生 `720p`、固定 8 秒，画幅可选 `16:9` 或 `9:16`；`1080p` 需另行放大。纯文本可用。当前无法核实网页槽位是否收到指定图片，含首帧、尾帧或参考图的请求会在提交前被拦截。默认示例为 `720p`、8 秒、`16:9`、1 份，北京页面一次实时报价为 **24 网页积分**。每次提交前，确认卡按所选型号和参数展示网页当次总价（`flow_video_credits`）与实际份数。若网页固定返回多份，只提交一次，从中选取一份成片。人民币 API 费用为 `¥0.00`。
-     3. **Google Flow Music（`flow-lyria`，北京隔离云端浏览器 UDS 通道）**：复用同一条 `Google Flow (云端浏览器)` 连接，在「音乐模型」勾选启用 `Google Flow Music (Lyria)`（`flow-lyria`，支持 `WAV` / `MP3`、可选纯音乐与目标时长）。实时总报价独立按 `flow_music_credits` 展示，与 `flow_video_credits` 严格分开核算，只有官方网页可读到本次总价时才能创建提案。`MEMBER` 仅表示会员身份，套餐估算和事后余额差均不能作为下次报价。只有用户单独明确授权一次金额未知的原生网页试曲时，才可执行该次试曲。下载音频后，可通过常规外部音频上传导入同一 Frame 对话，来源显示为 `user_upload`。后续订单须重新核价并取得授权。生成的音频为标准 `audio` 产物（支持 HTTP Range 206 播放与混音合成），绝不走 `speech` 配音或字幕管线。
+     2. **Google Flow 视频（`omni-flash-1.2`）**：在「模型配置 → 连接配置」新建 `Google Flow (云端浏览器)` 连接，无需填写 API Key，再在「视频模型」启用 `Omni Flash 1.2`。单步支持原生 `720p`、固定 8 秒，画幅可选 `16:9` 或 `9:16`；`1080p` 需另行放大。纯文本可用；当前无法核实网页槽位是否收到指定图片，含首帧、尾帧或参考图的请求会在提交前被拦截。默认示例为 `720p`、8 秒、`16:9`、1 份，页面一次实时报价为 **24 网页积分**。每次提交前，确认卡按所选型号和参数展示网页当次总价（`flow_video_credits`）与实际份数，人民币 API 费用为 `¥0.00`。
+     3. **Google Flow Music（`flow-lyria`，隔离云端浏览器 UDS 通道）**：复用同一条 `Google Flow (云端浏览器)` 连接，在「音乐模型」勾选启用 `Google Flow Music (Lyria)`（`flow-lyria`，支持 `WAV` / `MP3`、可选纯音乐与目标时长）。实时总报价独立按 `flow_music_credits` 展示，与 `flow_video_credits` 严格分开核算，只有官方网页可读到本次总价时才能创建提案；新版网页未在生成按钮公开单次积分时，按零编造原则快速返回 `QUOTE_UNAVAILABLE` 并推荐内置免费曲库（FreeToUse / Incompetech / Wikimedia）。生成的音频为标准 `audio` 产物（支持 HTTP Range 206 播放与混音合成），绝不走 `speech` 配音或字幕管线。
    - **需要登录或核查 Google 账号时的操作**：
      - **Colab OAuth 过期或未授权**：不发起 GPU 申请，按下方容器内 `ultra_config.py` 命令重新完成本人浏览器授权即可。
      - **Flow 视频恢复**：已提交的视频沿原任务号查询。即使完成卡改名，也须在原项目中唯一核对成片，再下载、校验并回传 MP4。匹配有歧义时保持待核对（`unknown`），不重新提交。
-     - **Flow 登录与报价**：北京隔离浏览器复用持久资料卷中的登录状态。首次登录、会话过期或 Google 要求核验时，账号持有人按运维说明用 `scripts/flow_browser_login.sh attach` 接入已有窗口，完成后执行 `detach`。Mac 断开后，北京浏览器仍可独立运行。遇到 `AUTH_REQUIRED` 或 `QUOTE_UNAVAILABLE` 时，Frame 阻止新提案，不扣费。[Flow 浏览器运维说明](docker/flow-browser.md)
+     - **Flow 登录与报价**：隔离浏览器复用持久资料卷中的登录状态。首次登录、会话过期或 Google 要求核验时，账号持有人按运维说明用 `scripts/flow_browser_login.sh attach` 接入已有窗口，完成后执行 `detach`。本机断开后，云端浏览器仍可独立运行。遇到 `AUTH_REQUIRED` 或 `QUOTE_UNAVAILABLE` 时，Frame 阻止新提案，不扣费。[Flow 浏览器运维说明](docker/flow-browser.md)
 
-2. **在对话与制作确认卡选择厂商或具体 Colab 模型**
-   - **提前查看与对话点名**：对话输入框底部常驻只读「当前配置默认」摘要；你在消息中明确点名连接名、厂商或选用 `colab-ltx-video` 技能时，提案会优先绑定对应通道（若该通道未启用或缺少单张首帧等必要条件，Agent 会如实说明并列出池内可用项，绝不暗自替换成其他厂商）。
+2. **在对话与制作确认卡选择厂商或具体模型**
+   - **提前查看与对话点名**：对话输入框底部常驻只读「当前配置默认」摘要；你在消息中明确点名连接名、厂商或选用 `colab-ltx-video` / `flow-video` 等技能时，提案会优先绑定对应通道（若该通道未启用或缺少单张首帧等必要条件，Agent 会如实说明并列出池内可用项，绝不暗自替换成其他厂商）。
    - **一键沿用默认**：收到制作提案卡后，首屏无展开下拉框，直接展示本次涉及类别的 `连接名 · 型号名`、`默认` 标识、配音音色、产出数量以及分开核算的费用（厂商人民币估价、Google Colab `CU`、Google Flow 实时网页积分 `flow_video_credits` / `flow_music_credits` 或 `¥0.00` 免费配音），核对无误点一次「**使用默认模型并开始制作**」即可启动。
    - **按类或单镜临时换型**：点击「**调整模型**」可整批切换某类别的连接/型号或配音音色；展开「**查看制作范围**」可针对单个镜头独立改用具体 Colab 连接或其他厂商（不满足该镜参数边界的型号会置灰注明原因，收起后仍常显单镜例外与「方案原默认」）。每次调整由服务端确定性重算报价并刷新按钮为「**按本次选择开始制作**」，也可随时点「**恢复本方案默认**」。
 
@@ -180,7 +218,7 @@ STUDIO_DEV=1 STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 npm run studio:start
         docker exec -it video_factory_prod python3 scripts/ultra_config.py google-auth-code
         ```
      2. 登录网页「模型配置 → 连接配置」新建 `Google Colab (LTX-2.5)` 连接并勾选启用 `Lightricks/LTX-2.5-distilled`，API Key 填入已同意门控协议的 Hugging Face Read Token（`hf_...`，服务端加密存储；也可经 `docker exec -i video_factory_prod python3 scripts/ultra_config.py set-hf --stdin` 写入持久卷后在网页填 `host`）。未完成账号授权前，线上厂商 API 与免费配音完全不受影响，仅在选中 Colab 时于申请 GPU 前以 `¥0.00` 明确提示未授权。
-   - **线上启用可选的 Google Flow（视频 + 音乐）云端浏览器侧车**：主站 [`docker/docker-compose.prod.yml`](docker/docker-compose.prod.yml) 默认将 `AGENT_FLOW_BROWSER_SOCKET` 留空，未启用侧车的普通部署可照常启动且不受影响。需要接入时，按 [`docker/flow-browser.md`](docker/flow-browser.md) 启动独立的北京隔离浏览器侧车，将仅含受限 UDS 套接字的共享卷 `frame_flow_browser_api`（与浏览器配置卷 `flow_profile`、人工登录卷 `flow_vnc` 彻底隔离，零公网/TCP 端口）以只读 `:ro` 挂入主站 `/run/frame-flow-api`，并在主站环境变量配置 `AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock`；随后在网页「模型配置」添加 `Google Flow (云端浏览器)` 连接（不填 API Key）并分别在「视频模型」「音乐模型」勾选启用即可。
+   - **线上启用可选的 Google Flow（视频 + 音乐）云端浏览器侧车**：主站 [`docker/docker-compose.prod.yml`](docker/docker-compose.prod.yml) 默认将 `AGENT_FLOW_BROWSER_SOCKET` 留空，未启用侧车的普通部署可照常启动且不受影响。需要接入时，按 [`docker/flow-browser.md`](docker/flow-browser.md) 启动独立的隔离浏览器侧车，将仅含受限 UDS 套接字的共享卷 `frame_flow_browser_api`（与浏览器配置卷 `flow_profile`、人工登录卷 `flow_vnc` 彻底隔离，零公网/TCP 端口）以只读 `:ro` 挂入主站 `/run/frame-flow-api`，并在主站环境变量配置 `AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock`；随后在网页「模型配置」添加 `Google Flow (云端浏览器)` 连接（不填 API Key）并分别在「视频模型」「音乐模型」勾选启用即可。
 
      侧车默认使用 Docker 的 DNS。需要使用既有 VPN 的解析器时，在侧车发布环境设置 `FLOW_BROWSER_DNS`，每次发布都在基础文件之后加载 `docker/flow-browser.dns.compose.yml`。[侧车 DNS 的启用、检查与回滚](docker/flow-browser.md#可选侧车-dns)
 
@@ -191,7 +229,7 @@ STUDIO_DEV=1 STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 npm run studio:start
 服务端相关环境变量：
 
 - `AGENT_EDGE_TTS_PYTHON`：免费配音客户端的 Python 解释器命令，默认 `python3`；容器镜像内已指向专用虚拟环境。
-- `AGENT_FLOW_BROWSER_SOCKET`：可选；指向北京隔离 Google Flow 云端浏览器侧车的本机 Unix Domain Socket 绝对路径（如 `/run/frame-flow-api/flow.sock`）。默认留空，未配置时普通部署照常运行，Flow 通道不可用且绝不回退公开计费 API。
+- `AGENT_FLOW_BROWSER_SOCKET`：可选；指向隔离 Google Flow 云端浏览器侧车的本机 Unix Domain Socket 绝对路径（如 `/run/frame-flow-api/flow.sock`）。默认留空，未配置时普通部署照常运行，Flow 通道不可用且绝不回退公开计费 API。
 - `COLAB_CLI_BIN` / `COLAB_CLI_AUTH`：可选；生产镜像默认指向 `/opt/frame-colab/venv/bin/colab`，裸机自托管时可指定其他路径或认证模式（如 `oauth2`、`adc`）。
 - `NEWSNOW_ALLOW_PRIVATE_NETWORK=1`：允许 NewsNow 地址指向环回或私网段（仅本机联调使用）。
 - `STUDIO_DEV=1`：开发模式，放行上述私网地址并启用本机开发入口行为。
@@ -201,11 +239,11 @@ STUDIO_DEV=1 STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 npm run studio:start
 
 ### 生产拓扑与原子切换
 
-![云服务器最小权限拓扑、国内外目标分流出网与零强杀加密备份切换门](docs/images/readme/production-deployment.svg)
+![云服务器最小权限三平面隔离拓扑、国内外目标分流出网与零强杀加密备份切换门](docs/images/readme/production-deployment.svg)
 
 面向 `main` 的 PR 仅跑契约、测试与隔离恢复预演；[合入或推送 `main`](.github/workflows/ci-cd.yml) 后，GitHub Actions 基于内容哈希复用的 `frame-base` 构建同一提交的 `video-factory` 与 `frame-creative` 双镜像，经阿里云 ACR 按层增量传输至 ECS（未配置仓库凭据时自动回退归档传输），线上服务器零重新编译。
 
-ECS 对外只暴露 Nginx HTTPS 入口，主应用绑定 `127.0.0.1:4317`，以只读根文件系统与非 root 身份运行。出网由宿主路由按真实目标分流：火山方舟、百炼、MiniMax 等国内服务物理直连，OpenAI、Google Colab 控制面与 Hugging Face 走境外隧道。
+ECS 对外只暴露 Nginx HTTPS 入口，主应用绑定 `127.0.0.1:4317`，以只读根文件系统与非 root 身份（`uid 1001`）运行；可选的 `frame_flow_browser` 侧车（`uid 1002`）独立部署并仅通过只读 UDS 向主站供桥，主站滚动发布时绝不触碰侧车与任何数据卷。出网由宿主路由按真实目标分流：火山方舟、百炼、MiniMax 等国内服务物理直连，OpenAI、Gemini、Google Colab、Google Flow 与 Hugging Face 走境外隧道。
 
 ### 备份与恢复
 
@@ -224,11 +262,12 @@ docker ps --filter name=video_factory_prod
 | --- | --- |
 | 对话、草稿、确认与作品库如何配合 | [产品与交互设计](docs/agent/product-design.md) · [界面规范](DESIGN.md) |
 | Pi 与业务服务的职责、存储和制作流程 | [架构设计](docs/agent/architecture.md) |
+| Google Flow 云端浏览器侧车部署与登录维护 | [Flow 浏览器运维说明](docker/flow-browser.md) |
 | HTTP、事件流、类型和工具边界 | [接口索引](contracts/agent/v1/IMPORT.md) · [OpenAPI](contracts/agent/v1/openapi.json) · [JSON Schema](contracts/agent/v1/contracts.schema.json) |
 | GitHub Actions、生产配置、备份与回滚 | [部署手册](docs/guides/deployment.md) |
 | 历次修复的取舍与门禁结果 | [执行进度](docs/agent/audit-execution-progress.md) |
 | 查询已退役的 Video Factory 架构 | [历史架构存档](https://github.com/yaoziyaoguai/video-factory/tree/74a4580eff12e3a62ad78f8613cfb8efa0f4ee83/docs/过期文档) |
 
-`npm run contracts:check` 离线检查接口、样例与生成类型。`npm test` 运行仓库测试；只验工作台可在构建后运行 `npm run test:agent --workspace @video-factory/studio`。这些测试不需要真实模型凭据。
+`npm run contracts:check` 离线检查接口、样例与生成类型。`npm test` 运行仓库测试（含 `typecheck`、Python 侧车与 Colab 套件 `test:ultra`、Vitest 界面测试、服务端集成测试与生产构建）；只验工作台可在构建后运行 `npm run test:agent --workspace @video-factory/studio`。这些测试不需要真实模型凭据。
 
 构建后运行 `npm run perf:frame` 可在环回离线服务上对原始与 Brotli 静态资源交替采样首屏（10 对）与发送性能（40 对），结果与截图保存在 `perf/.local/`。

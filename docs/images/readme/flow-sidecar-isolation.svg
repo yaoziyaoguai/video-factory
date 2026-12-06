@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 894 336" width="894" height="336" role="img" aria-label="主站与 Google Flow 隔离浏览器侧车通过只读 UDS 与三卷硬隔离解耦，零公网端口">
+
+  <style>
+    .canvas { fill: #FAF9F5; stroke: #DEDBD2; stroke-width: 1.25; }
+    .topbar { fill: #F2F1EB; }
+    .topline { stroke: #E2DFD7; stroke-width: 1; }
+    .kicker { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 11px; font-weight: 700; fill: #60645E; letter-spacing: 0.08em; }
+    .heading { font-family: "Songti SC", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", serif; font-size: 16.5px; font-weight: 700; fill: #242522; }
+    .plane-chat { fill: #F4F3EE; stroke: #D8D5CB; stroke-width: 1.2; }
+    .plane-exec { fill: #EEF4F0; stroke: #B8D0C2; stroke-width: 1.25; }
+    .plane-amber { fill: #FBF6EC; stroke: #E2CCA5; stroke-width: 1.25; }
+    .plane-title { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 13.5px; font-weight: 700; fill: #242522; }
+    .plane-caption { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 11.5px; font-weight: 500; fill: #5C6059; }
+    .node { fill: #FFFFFF; stroke: #D8D5CB; stroke-width: 1.2; }
+    .node-green { fill: #FFFFFF; stroke: #90B8A1; stroke-width: 1.35; }
+    .node-amber { fill: #FFFFFF; stroke: #D6B882; stroke-width: 1.35; }
+    .node-terra { fill: #FFFFFF; stroke: #D49E8B; stroke-width: 1.35; }
+    .node-dark { fill: #242522; stroke: #242522; stroke-width: 1.2; }
+    .node-soft { fill: #F5F4EE; stroke: #D8D5CB; stroke-width: 1.15; }
+    .n-title { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 13.5px; font-weight: 700; fill: #242522; }
+    .n-title-inv { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 13.5px; font-weight: 700; fill: #FAF9F5; }
+    .n-sub { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 11.5px; font-weight: 400; fill: #5C6059; }
+    .n-sub-inv { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 11px; font-weight: 400; fill: #D8D6CE; }
+    .tag-green { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 11px; font-weight: 700; fill: #2F5D44; }
+    .tag-amber { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 11px; font-weight: 700; fill: #7D5318; }
+    .tag-terra { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 11px; font-weight: 700; fill: #98442D; }
+    .tag-ink { font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 11px; font-weight: 600; fill: #3E413C; }
+    .pill-green { fill: #EEF4F0; stroke: #A6C6B3; stroke-width: 1; }
+    .pill-amber { fill: #FBF6EC; stroke: #DFC492; stroke-width: 1; }
+    .pill-terra { fill: #FBF3EE; stroke: #DDB09E; stroke-width: 1; }
+    .pill-ink { fill: #ECEAE2; stroke: #D2CFC5; stroke-width: 1; }
+    .line-green { fill: none; stroke: #2F5D44; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+    .line-amber { fill: none; stroke: #7D5318; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <defs>
+    <marker id="m-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2F5D44"/>
+    </marker>
+    <marker id="m-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7D5318"/>
+    </marker>
+    <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3.5" flood-color="#242522" flood-opacity="0.05"/>
+    </filter>
+  </defs>
+
+  <rect x="1" y="1" width="892" height="334" rx="14" class="canvas"/>
+  <path d="M 1 15 Q 1 1 15 1 L 879 1 Q 893 1 893 15 L 893 58 L 1 58 Z" class="topbar"/>
+  <line x1="1" y1="58" x2="893" y2="58" class="topline"/>
+  <circle cx="26" cy="29" r="5" fill="#2F5D44"/>
+  <text x="40" y="24" class="kicker">SIDECAR SECURITY · GOOGLE FLOW 隔离侧车与三卷边界</text>
+  <text x="40" y="45" class="heading">主站仅经只读 UDS 核价与取片，零公网端口、零明文 Cookie 暴露</text>
+  <rect x="686" y="17" width="184" height="25" rx="12.5" class="pill-ink"/>
+  <text x="778" y="33.5" text-anchor="middle" class="tag-ink">uid 1001 ↔ uid 1002 硬隔离</text>
+
+  <!-- LEFT: Frame Main App -->
+  <rect x="26" y="74" width="218" height="240" rx="14" class="plane-chat"/>
+  <text x="42" y="99" class="plane-title">Frame 主站容器</text>
+  <text x="42" y="117" class="plane-caption">uid 1001 · 非 root · 只读根</text>
+
+  <g filter="url(#cardShadow)" data-box="42,130,186,102">
+    <rect x="42" y="130" width="186" height="102" rx="10" class="node-green"/>
+    <rect x="42" y="130" width="186" height="5" rx="2.5" fill="#2F5D44"/>
+    <text x="56" y="158" class="n-title">FlowBrowserUdsClient</text>
+    <text x="56" y="179" class="n-sub">仅挂 flow_api 卷 (:ro)</text>
+    <text x="56" y="198" class="n-sub">无权触碰 profile / VNC</text>
+    <text x="56" y="218" class="tag-terra">✕ 绝不回退公开付费 API</text>
+  </g>
+
+  <g filter="url(#cardShadow)" data-box="42,246,186,52">
+    <rect x="42" y="246" width="186" height="52" rx="9" class="node-soft"/>
+    <text x="56" y="268" class="tag-green">✓ 零编造门禁</text>
+    <text x="56" y="287" class="n-sub">无明确总价即阻断建单</text>
+  </g>
+
+  <!-- CENTER: Restricted UDS Bridge -->
+  <g filter="url(#cardShadow)" data-box="256,126,182,134">
+    <rect x="256" y="126" width="182" height="134" rx="12" class="node-dark"/>
+    <text x="347" y="152" text-anchor="middle" class="n-title-inv">受限 UDS 执行桥</text>
+    <rect x="266" y="162" width="162" height="22" rx="6" fill="#353833"/>
+    <text x="347" y="176" text-anchor="middle" style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.8px; fill: #D8D6CE;">/run/frame-flow-api/flow.sock</text>
+    <text x="272" y="204" class="n-sub-inv">• POST /quote 实时核价</text>
+    <text x="272" y="222" class="n-sub-inv">• POST /tasks 幂等提交</text>
+    <text x="272" y="240" class="n-sub-inv">• GET /media 校验回传</text>
+  </g>
+
+  <line x1="228" y1="181" x2="254" y2="181" class="line-green" marker-end="url(#m-green)"/>
+  <line x1="438" y1="181" x2="452" y2="181" class="line-green" marker-end="url(#m-green)"/>
+
+  <!-- RIGHT: Isolated Flow Browser Sidecar -->
+  <rect x="454" y="74" width="414" height="240" rx="14" class="plane-exec"/>
+  <text x="470" y="99" class="plane-title">隔离浏览器侧车（uid 1002）</text>
+  <rect x="744" y="83" width="110" height="22" rx="11" class="pill-terra"/>
+  <text x="799" y="98" text-anchor="middle" class="tag-terra">0 TCP / 0 CDP</text>
+
+  <g filter="url(#cardShadow)" data-box="468,116,386,96">
+    <rect x="468" y="116" width="386" height="96" rx="10" class="node-amber"/>
+    <text x="484" y="141" class="n-title">原生有头 Chromium + AT-SPI2 / X11 可见控件</text>
+    <text x="484" y="162" class="n-sub">• flow_video：Omni 1.2 Flash 720p 8s 核价与回执取片</text>
+    <text x="484" y="181" class="n-sub">• flow_music：Lyria Producer 核验（无总价诚实拒单）</text>
+    <text x="484" y="200" class="tag-amber">最小 userns seccomp · cap_drop ALL · SIGHUP 刷盘</text>
+  </g>
+
+  <!-- 3 Isolated Volumes -->
+  <g filter="url(#cardShadow)" data-box="468,224,132,76">
+    <rect x="468" y="224" width="132" height="76" rx="9" class="node"/>
+    <text x="480" y="247" class="tag-green">flow_profile</text>
+    <text x="480" y="266" class="n-sub">0700 独立资料卷</text>
+    <text x="480" y="284" class="n-sub">keyring 加密 Cookie</text>
+  </g>
+
+  <g filter="url(#cardShadow)" data-box="610,224,122,76">
+    <rect x="610" y="224" width="122" height="76" rx="9" class="node"/>
+    <text x="622" y="247" class="tag-amber">flow_vnc</text>
+    <text x="622" y="266" class="n-sub">仅 SSH 转发接入</text>
+    <text x="622" y="284" class="n-sub">一次性口令 attach</text>
+  </g>
+
+  <g filter="url(#cardShadow)" data-box="742,224,112,76">
+    <rect x="742" y="224" width="112" height="76" rx="9" class="node-soft"/>
+    <text x="754" y="247" class="tag-ink">keyring.secret</text>
+    <text x="754" y="266" class="n-sub">宿主机 0400 :ro</text>
+    <text x="754" y="284" class="n-sub">卷外密钥环口令</text>
+  </g>
+
+</svg>
