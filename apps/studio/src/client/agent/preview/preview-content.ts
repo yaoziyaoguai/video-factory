@@ -71,7 +71,21 @@ export const initialSkills: SampleSkill[] = [
   {
     id: "story",
     name: "旅行叙事",
-    description: "从感受出发，梳理短片的叙事与镜头。",
+    description: "从感受出发，梳理短片的叙事节奏、镜头情绪与旁白结构。",
+    source: "内置示例",
+    builtin: true,
+  },
+  {
+    id: "multichannel-storyboard",
+    name: "多通道分镜制片",
+    description: "按 Colab LTX-2.5、Flow Veo 与 Seedance 的能力边界拆分镜头与报价方案。",
+    source: "内置示例",
+    builtin: true,
+  },
+  {
+    id: "voice-rhythm",
+    name: "短视频口播节奏",
+    description: "结合 Edge 免费配音词级边界与 MiniMax 声线把控停顿、字幕和画面切换。",
     source: "内置示例",
     builtin: true,
   },
