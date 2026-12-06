@@ -1,0 +1,195 @@
+import "./review-workspace.css";
+import type { ReactNode } from "react";
+import { Film, MessageSquare, Pencil } from "lucide-react";
+import type {
+  ArtifactHead, ArtifactRevision, Bootstrap, MaterialBatch, MaterialBatchIndexItem,
+  Proposal, RebindProposal, ReviewGroup, Run, Work,
+} from "../../shared/agent/generated/contracts.js";
+import type { FramePage } from "./frame-pages.js";
+import type { ReviewBuffers } from "./review-edits.js";
+import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
+import { ArtifactIcon, FrameEmptyPreview, stageOwnedLabel } from "./FramePresentation.js";
+import { ProposalCard, RevisionBody, RunCard } from "./ProductionCards.js";
+import { WorkCenter } from "./WorkCenter.js";
+import {
+  MaterialBatchCard, StandaloneScriptApproval, WorkStagePanel,
+  type AdoptPreview, type ReviewAction, type ReviewEntry, type ReviewNavigation,
+} from "./WorkStagePanel.js";
+
+export interface WorkStageSurfaceProps {
+  page: FramePage;
+  conversationId: string | null;
+  storageOwner?: string | undefined;
+  workMode: boolean;
+  focusPreview: boolean;
+  focusButton: ReactNode;
+  compactWork: boolean;
+  chatHidden: boolean;
+  chatUnread: boolean;
+  compactProgress: ReactNode;
+  works: Work[];
+  artifacts: ArtifactHead[];
+  runs: Run[];
+  proposals: Proposal[];
+  materialBatches: MaterialBatchIndexItem[];
+  artifactCursor: string | null;
+  proposalCursor: string | null;
+  runCursor: string | null;
+  workCursor: string | null;
+  activeRequestId: string | null;
+  activeWork: Work | undefined;
+  selectedRun: Run | undefined;
+  inspectedRun: string | null;
+  openArtifactHead: ArtifactHead | null;
+  openRevision: ArtifactRevision | null;
+  selection: { artifactId: string; revisionId: string } | null;
+  standaloneScript: boolean;
+  viewingOldRevision: boolean;
+  previewReadOnly: boolean;
+  unresolvedVideo: boolean;
+  lockedArtifacts: Set<string>;
+  openBatchId: string | null;
+  selectedWorkId: string | null;
+  lastSelectedWorkId: string | null;
+  reviewNavigation: ReviewNavigation | null;
+  reviewBuffers: ReviewBuffers;
+  revisionCache: Record<string, ArtifactRevision>;
+  referenceErrors: Record<string, string>;
+  unreadArtifactIds: readonly string[] | undefined;
+  proposalsOpen: boolean;
+  onProposalsOpenChange: (open: boolean) => void;
+  budgetRemaining: number | null | undefined;
+  mediaPoolModels: Bootstrap["models"];
+  accepting: string[];
+  rebindingIds: string[];
+  canSend: boolean;
+  isSimulated: boolean;
+  materialAdoptDisabled: boolean;
+  reviewBusyKeys: string[];
+  reviewRequests: Record<string, "queued" | "running">;
+  feedback: FeedbackDrafts;
+  feedbackOpen: boolean;
+  onToggleFeedbackOpen: () => void;
+  feedbackDraft: string;
+  feedbackSaved: string;
+  savingFeedback: boolean;
+  onUpdateFeedback: (text: string) => void;
+  onSaveFeedback: () => void;
+  onOpenRun: (runId: string) => void;
+  onCloseRun: () => void;
+  onRetryRunRead: () => void;
+  onCancelRun: (run: Run) => void;
+  onOpenArtifact: (artifactId: string, revisionId?: string) => void;
+  onLoadMoreOutputs: (kind: "artifacts" | "proposals" | "runs") => void;
+  onLoadMoreWorks: () => void;
+  onBackToWork: () => void;
+  onDiscussArtifact: () => void;
+  onApproveStandalone: (artifact: ArtifactHead, revision: ArtifactRevision) => void;
+  onPrepareSimulatedProposal: (artifact: ArtifactHead, revisionId: string) => void;
+  onCloseBatch: () => void;
+  onAdoptMaterial: (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number) => Promise<boolean>;
+  onShowChat: () => void;
+  onSelectWork: (id: string | null) => void;
+  onOpenReview: (target: ReviewNavigation) => void;
+  onCacheRevision: (revision: ArtifactRevision) => void;
+  onBindStageTarget: (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => void;
+  onConfirmReview: (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string) => Promise<boolean>;
+  onContinueReview: (work: Work, group: ReviewGroup, label: string) => Promise<boolean>;
+  onAdoptPreview: AdoptPreview;
+  onEnsureRun: (runId: string) => void;
+  onRetryReferences: () => void;
+  onAcceptProposal: (proposal: Proposal) => void;
+  onRebindProposal: (proposal: Proposal, changes: RebindProposal["changes"]) => Promise<Proposal>;
+  onReplyProposal: (proposal: Proposal) => void;
+  onOpenModelsSettings: (() => void) | undefined;
+}
+
+export function WorkStageSurface({
+  page, conversationId, storageOwner, workMode, focusPreview, focusButton, compactWork, chatHidden, chatUnread, compactProgress,
+  works, artifacts, runs, proposals, materialBatches, artifactCursor, proposalCursor, runCursor, workCursor,
+  activeRequestId, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, selection, standaloneScript,
+  viewingOldRevision, previewReadOnly, unresolvedVideo, lockedArtifacts, openBatchId, selectedWorkId, lastSelectedWorkId,
+  reviewNavigation, reviewBuffers, revisionCache, referenceErrors, unreadArtifactIds, proposalsOpen, onProposalsOpenChange,
+  budgetRemaining, mediaPoolModels, accepting, rebindingIds, canSend, isSimulated, materialAdoptDisabled, reviewBusyKeys,
+  reviewRequests, feedback, feedbackOpen, onToggleFeedbackOpen, feedbackDraft, feedbackSaved, savingFeedback,
+  onUpdateFeedback, onSaveFeedback, onOpenRun, onCloseRun, onRetryRunRead, onCancelRun, onOpenArtifact,
+  onLoadMoreOutputs, onLoadMoreWorks, onBackToWork, onDiscussArtifact, onApproveStandalone, onPrepareSimulatedProposal,
+  onCloseBatch, onAdoptMaterial, onShowChat, onSelectWork, onOpenReview, onCacheRevision, onBindStageTarget,
+  onConfirmReview, onContinueReview, onAdoptPreview, onEnsureRun, onRetryReferences, onAcceptProposal,
+  onRebindProposal, onReplyProposal, onOpenModelsSettings,
+}: WorkStageSurfaceProps) {
+  return <>
+    {!workMode ? <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{runs.length ? <button type="button" onClick={() => onOpenRun(runs[0]!.id)}>制作记录 · {runs.length}</button> : null}{focusButton}</div> : null}
+    {!workMode && artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{artifacts.map(artifact => <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={!inspectedRun && selection?.artifactId === artifact.id} onClick={() => onOpenArtifact(artifact.id)}><span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{stageOwnedLabel(works, artifact)}就绪</small></span>{unreadArtifactIds?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>)}{artifactCursor ? <button type="button" onClick={() => onLoadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
+    <div className="agent-workspace-scroll" data-mode={workMode ? "work" : undefined} data-proposals-open={workMode && proposalsOpen || undefined}>
+      {selectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onCloseRun}>回到作品</button></header><RunCard key={selectedRun.id} run={selectedRun} onCancel={onCancelRun} onOpen={onOpenArtifact} simulated={isSimulated} proposals={proposals} artifacts={artifacts} revisions={revisionCache} works={works} onRetry={onRetryReferences} />
+        {runs.length > 1 || runCursor ? <details className="agent-run-history"><summary>其他制作记录</summary><div className="agent-production-actions">{runs.filter(run => run.id !== selectedRun.id).map(run => <button key={run.id} type="button" onClick={() => onOpenRun(run.id)}>{run.title}</button>)}{runCursor ? <button type="button" onClick={() => onLoadMoreOutputs("runs")}>更早的制作</button> : null}</div></details> : null}</article>
+      : inspectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onBackToWork}>回到作品</button></header><div className="agent-preview-body" role="status">{referenceErrors[`run:${inspectedRun}`] ? <>制作记录读取失败。<button type="button" onClick={onRetryRunRead}>重试读取制作记录</button></> : "正在恢复制作记录…"}</div></article>
+      : openArtifactHead ? <article className="agent-paper">
+        <header className="agent-preview-header"><h2>{openArtifactHead.title}</h2><div className="agent-paper-tools">{works.length ? <button className="agent-text-link" type="button" onClick={onBackToWork}>← 返回作品总览</button> : null}<details className="agent-version-picker"><summary>{stageOwnedLabel(works, openArtifactHead)} v{openRevision?.revisionNumber ?? "…"}</summary><div>{openRevision?.baseRevisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id, openRevision.baseRevisionId!)}>上一版</button> : null}{selection?.revisionId !== openArtifactHead.revisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id)}>查看最新 v{openArtifactHead.revisionNumber}</button> : <span>当前最新版本</span>}</div></details>{previewReadOnly
+          ? <span className="agent-stage-muted">{unresolvedVideo ? "未定位审阅事项 · 只读" : "历史版本仅阅读"}</span>
+          : <button className="agent-feedback-trigger" type="button" disabled={lockedArtifacts.has(openArtifactHead.id)} onClick={onDiscussArtifact}><Pencil />{lockedArtifacts.has(openArtifactHead.id) ? "制作中 · 输入已锁定" : "提意见"}</button>}</div></header>
+        <div className={standaloneScript ? "agent-standalone-script" : undefined}>
+        <section aria-label={standaloneScript ? "草稿与修改" : undefined}>
+        {standaloneScript ? <div className="agent-work-pane-title"><h3>草稿与修改</h3>{openRevision ? <span>v{openRevision.revisionNumber}</span> : null}</div> : null}
+        <div className="agent-preview-body">{openRevision ? <RevisionBody revision={openRevision} simulated={isSimulated} /> : <div className="agent-preview-loading">正在读取…</div>}</div>
+        <footer className="agent-preview-actions">
+          {standaloneScript && !viewingOldRevision && openRevision ? openArtifactHead.standaloneApproval?.revisionId === openRevision.revisionId
+            ? <span className="agent-stage-muted">这一版已认可。</span>
+            : <button type="button" className="agent-stage-secondary" disabled={reviewBusyKeys.includes(`standalone:${openArtifactHead.id}`)}
+                onClick={() => onApproveStandalone(openArtifactHead, openRevision)}>认可 v{openRevision.revisionNumber}</button> : null}
+          {previewReadOnly ? <><span className="agent-stage-muted">{unresolvedVideo ? "未能唯一定位这版视频的审阅事项，当前仅供查看。请从作品中选择要讨论的事项。" : "正在看历史版本，意见和修改请回到最新稿。"}</span>{feedbackDraft ? <label>旧稿的未发送意见<textarea aria-label="意见" readOnly value={feedbackDraft} /></label> : null}</> : <>
+            <button className="agent-text-link" type="button" onClick={onToggleFeedbackOpen}>{lockedArtifacts.has(openArtifactHead.id) ? "留下下一版意见" : "只记录意见"}</button>
+            {isSimulated && openRevision?.content.format === "markdown" && selection ? <button className="agent-text-link" type="button" disabled={lockedArtifacts.has(openArtifactHead.id)} onClick={() => onPrepareSimulatedProposal(openArtifactHead, selection.revisionId)}>准备模拟提案</button> : null}
+            {feedbackOpen ? <div className="agent-feedback-box"><label>这条意见只记录，不会自动改稿<textarea value={feedbackDraft} onChange={event => onUpdateFeedback(event.target.value)} placeholder="留给这一版的意见…" aria-label="意见" /></label><button type="button" onClick={onSaveFeedback} disabled={!feedbackDraft.trim() || savingFeedback}>记录意见</button></div> : null}
+          </>}
+          {feedbackSaved ? <span role="status" className="agent-feedback-saved">{feedbackSaved}</span> : null}
+        </footer>
+        </section>
+        {standaloneScript ? <StandaloneScriptApproval artifact={openArtifactHead} revisions={revisionCache}
+          onRevisionLoaded={onCacheRevision} /> : null}
+        </div>
+      </article>
+      : openBatchId ? <article className="agent-paper" data-testid="standalone-batch">
+        <header className="agent-preview-header"><h2>素材批次</h2><button type="button" className="agent-text-link" onClick={onCloseBatch}>返回</button></header>
+        <div className="agent-preview-body">
+          <MaterialBatchCard batchId={openBatchId} summary={materialBatches.find(batch => batch.batchId === openBatchId) ?? null} works={works} open onToggle={() => {}}
+            onAdopt={onAdoptMaterial} adoptDisabled={materialAdoptDisabled} />
+        </div>
+      </article>
+      : !works.length ? <FrameEmptyPreview /> : null}
+      {works.length ? <div style={{ display: "contents" }} hidden={!workMode}><WorkCenter key={conversationId} active={page === "chat" && workMode}
+        toolbar={<div className="agent-center-tools">
+          {compactProgress}
+          {runs.length ? <button type="button" className="agent-open-runs" title="制作记录" aria-label={`制作记录 · ${runs.length}`} onClick={() => onOpenRun(runs[0]!.id)}><Film /></button> : null}
+          {compactWork && chatHidden ? <button type="button" className="agent-open-chat" aria-label={chatUnread ? "展开对话（有新回复）" : undefined} onClick={onShowChat}><MessageSquare />对话{chatUnread ? <span className="agent-chat-dot" aria-hidden="true" /> : null}</button> : null}
+          {!compactWork ? focusButton : null}
+        </div>}
+        works={works} selectedWorkId={selectedWorkId} onSelectWork={onSelectWork} onOpenReview={onOpenReview}
+        revisions={revisionCache} onRevisionLoaded={onCacheRevision} artifacts={artifacts} onOpenArtifact={onOpenArtifact}
+        hasMoreArtifacts={Boolean(artifactCursor)} onMoreArtifacts={() => onLoadMoreOutputs("artifacts")}
+        hasMoreWorks={Boolean(workCursor)} onMoreWorks={onLoadMoreWorks}>
+      <WorkStagePanel key={conversationId} storageOwner={storageOwner}
+        active={page === "chat" && workMode && selectedWorkId !== null} onOpenReview={onOpenReview}
+        onBindChatTarget={onBindStageTarget}
+        conversationId={conversationId!}
+        works={works} selectedWorkId={selectedWorkId ?? lastSelectedWorkId}
+        navigation={reviewNavigation} buffers={reviewBuffers} onOpenSource={ref => onOpenArtifact(ref.artifactId, ref.revisionId)}
+        revisions={revisionCache}
+        runs={runs} materialBatches={materialBatches}
+        onAdoptMaterial={onAdoptMaterial} adoptDisabled={materialAdoptDisabled}
+        onConfirmReview={onConfirmReview}
+        onContinueReview={onContinueReview}
+        onAdoptPreview={onAdoptPreview}
+        reviewBusyKeys={reviewBusyKeys} reviewRequests={reviewRequests} canContinueText={canSend}
+        queueHint={activeRequestId ? activeWork ? `「${activeWork.title}」正在处理` : "当前请求正在处理" : undefined}
+        onOpenRun={onOpenRun}
+        onEnsureRun={onEnsureRun} referenceErrors={referenceErrors}
+        feedback={feedback}
+        simulated={isSimulated} openBatchId={openBatchId}
+        onRevisionLoaded={onCacheRevision}
+      /></WorkCenter></div> : null}
+      {proposals.length || proposalCursor ? <details className="agent-proposals-list" open={proposalsOpen} onToggle={event => onProposalsOpenChange(event.currentTarget.open)}><summary>制作提案 · {proposals.length}</summary>{proposalsOpen ? <>{proposals.map(proposal => <ProposalCard key={proposal.id} budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onRebind={onRebindProposal} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAcceptProposal} onReply={onReplyProposal} busy={accepting.includes(proposal.id)} rebinding={rebindingIds.includes(proposal.id)} artifacts={artifacts} revisions={revisionCache} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} />)}{proposalCursor ? <button type="button" onClick={() => onLoadMoreOutputs("proposals")}>更多提案</button> : null}</> : null}</details> : null}
+    </div>
+  </>;
+}
