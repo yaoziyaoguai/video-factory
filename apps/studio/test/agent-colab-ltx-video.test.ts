@@ -1656,7 +1656,7 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
     const newCalls = calls.filter(c => c.cmd === "new");
     const stopCalls = calls.filter(c => c.cmd === "stop");
     assert.deepEqual(newCalls.map(call => call.args[call.args.indexOf("--gpu") + 1]), ["H100", "A100"]);
-    assert.ok(newCalls[0].args.includes("--high-mem"));
+    assert.ok(!newCalls[0].args.includes("--high-mem"));
     assert.ok(newCalls[1].args.includes("--high-mem"));
     assert.equal(stopCalls.length, 1, "批次最后一镜完成后立即释放该 GPU");
 
@@ -2016,7 +2016,7 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
     assert.equal(calls.filter(call => call.cmd === "new").length, 1);
     assert.equal(calls.filter(call => call.cmd === "stop").length, 1);
     assert.equal(newCall.args[newCall.args.indexOf("--gpu") + 1], "H100");
-    assert.ok(newCall.args.includes("--high-mem"));
+    assert.ok(!newCall.args.includes("--high-mem"));
     const usage = finalRun.operations[0]?.usage;
     assert.equal(usage?.modelRevision, "Lightricks/LTX-2.5@69ecadd4932572caf956135d41cbcdbd697aa442");
     assert.equal(usage?.colab?.runtimeReleased, true);
