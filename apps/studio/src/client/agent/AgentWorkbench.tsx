@@ -122,6 +122,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [proposalsOpen, setProposalsOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissedText, setSlashDismissedText] = useState<string | null>(null);
+  // 部分浏览器/合成按键在 keydown preventDefault 后仍会紧跟触发一次 Enter 换行输入，确认斜杠项后屏蔽该次残留换行。
+  const suppressNextNewline = useRef(false);
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const [reviewBuffers] = useState(() => new Map<string, unknown>());
@@ -1745,7 +1747,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         .slice(0, 6)
     : [];
   const activeSlashIndex = matchedSlashSkills.length ? Math.min(slashIndex, matchedSlashSkills.length - 1) : 0;
-  const selectSlashSkill = (selectedSkillId: string) => {
+  const selectSlashSkill = (selectedSkillId: string, viaEnterKey = false) => {
+    suppressNextNewline.current = viaEnterKey;
     setSkillId(selectedSkillId);
     setSkillNotice("");
     setSlashIndex(0);
@@ -1885,12 +1888,28 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 </button>)}
               </motion.div> : null}
               <div className="agent-composer-card">
-                <textarea ref={composerInput} value={currentDraft.text} onChange={event => { setSlashIndex(0); setSlashDismissedText(null); updateDraftText(event.target.value); }} onKeyDown={event => {
+                <textarea ref={composerInput} value={currentDraft.text} onBeforeInput={event => {
+                  const native = event.nativeEvent as InputEvent;
+                  if (suppressNextNewline.current && (native.inputType === "insertLineBreak" || native.data === "\n" || native.data === "\r")) {
+                    event.preventDefault();
+                    suppressNextNewline.current = false;
+                  }
+                }} onChange={event => {
+                  if (suppressNextNewline.current && event.target.value === "\n") {
+                    suppressNextNewline.current = false;
+                    return;
+                  }
+                  suppressNextNewline.current = false;
+                  setSlashIndex(0);
+                  setSlashDismissedText(null);
+                  updateDraftText(event.target.value);
+                }} onKeyDown={event => {
+                  suppressNextNewline.current = false;
                   if (event.nativeEvent.isComposing) return;
                   if (matchedSlashSkills.length > 0) {
                     if (event.key === "ArrowDown") { event.preventDefault(); setSlashIndex((activeSlashIndex + 1) % matchedSlashSkills.length); return; }
                     if (event.key === "ArrowUp") { event.preventDefault(); setSlashIndex((activeSlashIndex - 1 + matchedSlashSkills.length) % matchedSlashSkills.length); return; }
-                    if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") { event.preventDefault(); selectSlashSkill(matchedSlashSkills[activeSlashIndex]!.id); return; }
+                    if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") { event.preventDefault(); selectSlashSkill(matchedSlashSkills[activeSlashIndex]!.id, event.key === "Enter"); return; }
                     if (event.key === "Escape") { event.preventDefault(); setSlashDismissedText(currentDraft.text); return; }
                   }
                   if (canSend && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }

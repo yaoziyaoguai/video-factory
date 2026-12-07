@@ -211,3 +211,17 @@ test("BUG-06 FRAME_NO_PROXY 默认值：example 与 prod compose 一致，并让
     assert.ok(entries.includes(suffix), `默认 NO_PROXY 应包含 ${suffix}`);
   }
 });
+
+test("CSP-01 入口 HTML 禁止内联 <script>（生产网关启用 script-src 'self'），主题防闪通过外链 /theme-init.js 加载", () => {
+  const themeInitJs = read("../public/theme-init.js");
+  assert.ok(themeInitJs.includes("vf:studio-theme") && themeInitJs.includes("theme-color"));
+  for (const file of ["../index.html", "../preview.html"]) {
+    const html = read(file);
+    assert.ok(html.includes('<script src="/theme-init.js"></script>'), `${file} 应通过外链加载 /theme-init.js`);
+    for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+      const attrs = match[1]!;
+      const body = match[2]!.trim();
+      assert.ok(/\bsrc=/.test(attrs) && body.length === 0, `${file} 不得包含内联脚本（会触发 CSP script-src 'self' 拦截）`);
+    }
+  }
+});

@@ -29,7 +29,7 @@
   --frame-soft: #1e2026;
   --frame-active: #262931;
   --frame-plinth: #020203;
-  --frame-floating: rgba(20, 22, 27, 0.88);
+  --frame-floating: rgba(17, 19, 24, 0.96);
   --frame-backdrop: rgba(3, 4, 6, 0.66);
 
   /* 单一发丝边界（Draw each border once） */
@@ -114,7 +114,7 @@ html[data-theme="light"] {
   --frame-soft: #eff1f5;
   --frame-active: #e4e7ee;
   --frame-plinth: #090a0d;
-  --frame-floating: rgba(255, 255, 255, 0.92);
+  --frame-floating: rgba(255, 255, 255, 0.96);
   --frame-backdrop: rgba(15, 23, 42, 0.38);
 
   --frame-line: #e4e7ec;
