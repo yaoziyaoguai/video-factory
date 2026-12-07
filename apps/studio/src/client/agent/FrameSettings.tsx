@@ -11,6 +11,7 @@ import type { SkillPackageMutation, CleanupStorage, StorageUsage, BudgetSummary 
 import type { LibraryPick } from "./workspace-state.js";
 import { SavedConfigurationDetails } from "./SavedConfigurationDetails.js";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { motion } from "motion/react";
 import { ArrowLeft, Check, ChevronRight, Cpu, Film, PlugZap, Image, Mic, Music2, Search, Sparkles, TrendingUp, Users, X } from "lucide-react";
 import { agentApi, AgentApiError, type UserProfile, type PexelsSettings, type NewsNowSettings, type KeyedMaterialSettings, type EdgeTtsSettings, type SavePexelsSettings, type SaveNewsNowSettings, type SaveEdgeTtsSettings, type FreeServiceSettings, type SaveFreeServiceSettingsInput } from "./api.js";
 import type { Bootstrap, Conversation, SaveUserProfile } from "./api.js";
@@ -228,7 +229,7 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
       <button type="button" onClick={() => void loadDirectory()}>重试读取目录</button>
     </div> : null}
     <div className="agent-settings-toolbar agent-services-toolbar">
-      <div className="agent-settings-tabs" role="tablist" aria-label="服务类型" onKeyDown={onTabsKeyDown}>{SERVICE_GROUPS.map(item => <button type="button" role="tab" aria-selected={group === item.id} key={item.id} id={`service-tab-${item.id}`} aria-controls="service-panel" tabIndex={group === item.id ? 0 : -1} ref={element => { tabRefs.current[item.id] = element; }} onClick={() => { setGroup(item.id); setQuery(""); }}><item.icon aria-hidden="true" />{item.label}</button>)}</div>
+      <div className="agent-settings-tabs" role="tablist" aria-label="服务类型" onKeyDown={onTabsKeyDown}>{SERVICE_GROUPS.map(item => <button type="button" role="tab" aria-selected={group === item.id} key={item.id} id={`service-tab-${item.id}`} aria-controls="service-panel" tabIndex={group === item.id ? 0 : -1} ref={element => { tabRefs.current[item.id] = element; }} onClick={() => { setGroup(item.id); setQuery(""); }}>{group === item.id ? <motion.span layoutId="service-group-tab-pill" className="agent-settings-tab-pill" transition={{ type: "spring", stiffness: 520, damping: 38 }} aria-hidden="true" /> : null}<item.icon aria-hidden="true" />{item.label}</button>)}</div>
       <label className="agent-settings-search"><Search aria-hidden="true" /><input aria-label="搜索服务" placeholder="搜索名称或用途" value={query} onChange={event => setQuery(event.target.value)} /></label>
     </div>
     <div id="service-panel" role="tabpanel" aria-labelledby={`service-tab-${group}`}>
@@ -378,7 +379,7 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
   };
 
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) requestClose(); }}>
-    <div className="agent-modal agent-config-dialog" role="dialog" aria-modal="true" aria-labelledby={`${row.id}-config-title`} ref={dialog} onKeyDown={onKeyDown}>
+    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby={`${row.id}-config-title`} ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id={`${row.id}-config-title`}>配置 {row.name}</h3><p>Key 只写不回显，留空保持已保存的 Key · 保存不发起调用</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={requestClose}><X aria-hidden="true" /></button>
@@ -410,7 +411,7 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
           <button type="submit" className="agent-primary-button" disabled={saving || conflictReadFailed}>{pending ? "重试保存" : saving ? "保存中…" : "保存"}</button>
         </footer>
       </form>}
-    </div>
+    </motion.div>
   </div>;
 }
 
@@ -532,7 +533,7 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   };
 
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
-    <div className="agent-modal agent-config-dialog" role="dialog" aria-modal="true" aria-labelledby="newsnow-config-title" ref={dialog} onKeyDown={onKeyDown}>
+    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="newsnow-config-title" ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id="newsnow-config-title">配置 国内平台榜单</h3><p>通过 NewsNow 读取所选榜单，保存时不会抓取。</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={close}><X aria-hidden="true" /></button>
@@ -567,7 +568,7 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
           <button type="submit" className="agent-primary-button" disabled={saving || conflictReadFailed}>{pending ? "重试保存" : saving ? "保存中…" : "保存"}</button>
         </footer>
       </form>}
-    </div>
+    </motion.div>
   </div>;
 }
 
@@ -673,7 +674,7 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   };
 
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
-    <div className="agent-modal agent-config-dialog" role="dialog" aria-modal="true" aria-labelledby="edgetts-config-title" ref={dialog} onKeyDown={onKeyDown}>
+    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="edgetts-config-title" ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id="edgetts-config-title">配置 Edge 免费配音</h3><p>保存后生效，保存时不会发起配音。</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={close}><X aria-hidden="true" /></button>
@@ -697,7 +698,7 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
           <button type="submit" className="agent-primary-button" disabled={saving || conflictReadFailed}>{pending ? "重试保存" : saving ? "保存中…" : "保存"}</button>
         </footer>
       </form>}
-    </div>
+    </motion.div>
   </div>;
 }
 function ProfileStorage({ visible, onCleaned }: { visible: boolean; onCleaned?: (() => void) | undefined }) {

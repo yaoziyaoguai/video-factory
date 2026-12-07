@@ -3,31 +3,68 @@
   min-height: 100dvh;
   display: grid;
   place-items: center;
-  background: var(--frame-paper);
+  background: var(--frame-canvas);
   color: var(--frame-ink);
 }
 .auth-stage :focus-visible {
   outline: 2px solid var(--frame-accent);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 .auth-error-panel {
-  max-width: 480px;
-  padding: 32px;
+  width: min(440px, calc(100vw - 32px));
+  padding: 32px 28px;
   text-align: center;
+  background: var(--frame-surface);
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--frame-top-highlight);
 }
-.auth-error-panel .auth-mark {
-  display: block;
-  margin: 0 0 20px;
-  font: italic 700 42px / 1 Georgia, serif;
-  letter-spacing: -0.07em;
-  color: var(--frame-accent);
-  background: transparent;
+.auth-error-panel h1 {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  margin: 0 0 10px;
+}
+.auth-error-panel p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--frame-muted);
+  line-height: 1.6;
+}
+.auth-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin: 0 auto 18px;
+  border-radius: 10px;
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  font: 800 16px / 1 var(--font-body);
+  letter-spacing: -0.04em;
 }
 .auth-error-panel .button {
-  margin-top: 20px;
+  margin-top: 22px;
+  height: 38px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  font-size: 13px;
+  font-weight: 600;
+  transition: background-color 140ms ease, transform 90ms var(--ease-spring);
+}
+.auth-error-panel .button:hover {
+  background: var(--frame-cta-hover);
+}
+.auth-error-panel .button:active {
+  transform: scale(0.975);
 }
 .auth-spinner {
-  color: var(--frame-accent);
+  color: var(--frame-ink);
+  width: 22px;
+  height: 22px;
 }
 @keyframes auth-spin {
   to { transform: rotate(360deg); }

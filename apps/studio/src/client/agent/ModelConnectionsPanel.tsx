@@ -1,5 +1,6 @@
 import { providerAdapters } from "../../shared/agent/provider-capabilities.js";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { motion } from "motion/react";
 import { AudioLines, Check, ChevronDown, Cpu, Film, Image, KeyRound, Music, Plus, RefreshCw, Settings2, Trash2, X } from "lucide-react";
 import type { AvailableProviderModels, Bootstrap, ConnectionModel, ProviderConnection, ProviderConnectionSettings, SaveProviderConnection, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
 import type { FramePage } from "./frame-pages.js";
@@ -267,6 +268,7 @@ export function ModelConnectionsPanel({
     </div>
     <div className="agent-settings-tabs agent-model-tabs" role="tablist" aria-label="模型用途" onKeyDown={onTabsKeyDown}>
       {kinds.map(item => <button key={item.id} type="button" role="tab" aria-selected={kind === item.id} id={`model-tab-${item.id}`} aria-controls="model-panel" tabIndex={kind === item.id ? 0 : -1} ref={element => { tabRefs.current[item.id] = element; }} onClick={() => switchKind(item.id)}>
+        {kind === item.id ? <motion.span layoutId="model-kind-tab-pill" className="agent-settings-tab-pill" transition={{ type: "spring", stiffness: 520, damping: 38 }} aria-hidden="true" /> : null}
         <item.icon aria-hidden="true" />{item.label}
       </button>)}
     </div>
@@ -593,7 +595,7 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
       else { setPending(body); setNotice("保存结果未知，请重试同一命令。"); }
     } finally { if (active.current) setBusy(false); }
   };
-  return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}><div className="agent-modal agent-config-dialog" role="dialog" aria-modal="true" aria-labelledby="connection-editor-title" ref={dialog} onKeyDown={keys}>
+  return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}><motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="connection-editor-title" ref={dialog} onKeyDown={keys}>
     <header className="agent-modal-header"><div><h3 id="connection-editor-title">{mode === "model" ? "配置型号" : creating ? "添加连接" : "连接配置"}</h3>
       {mode === "model" ? <p>{connection.protocol === "flow-browser" ? `${connection.name} · 云端浏览器` : `共用 ${connection.name} 的 Key`}</p>
         : <p>{connection.protocol === "flow-browser" ? "云端浏览器连接 · 无需 API Key" : "同一连接的型号共用 Key · 保存不发起调用"}</p>}</div>
@@ -653,5 +655,5 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
       {onRemoveCurrent && <button type="button" className="agent-text-link" disabled={busy || conflict || pending !== null} onClick={onRemoveCurrent}>移除当前型号</button>}
       <button type="button" className="agent-secondary-button" disabled={busy} onClick={close}>取消</button><button type="submit" className="agent-primary-button" disabled={busy || conflict}>{busy ? "保存中…" : pending ? "重试保存" : "保存"}</button></footer>
     </form>
-  </div></div>;
+  </motion.div></div>;
 }

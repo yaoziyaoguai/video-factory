@@ -1,20 +1,22 @@
-import { ArrowRight, Eye, EyeOff, LoaderCircle, Pause, Play, RotateCcw } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, LoaderCircle, Moon, Pause, Play, RotateCcw, Sun } from "lucide-react";
+import { motion } from "motion/react";
 import { useEffect, useState, type FormEvent } from "react";
 import { authApi, type StudioAuthSession } from "../auth-api.js";
+import { useStudioTheme } from "../theme.js";
 import "../auth.css";
 
 const LOGIN_REELS = [
   {
     code: "01",
     title: "放映之前",
-    meta: "01 · 暗房试片",
+    meta: "01 · AI DIRECTOR · 暗房试片",
     src: "/media/atelier/projector.webp",
     alt: "暗房里投影机映出的光束",
   },
   {
     code: "02",
     title: "成片定剪",
-    meta: "02 · 审片调色台",
+    meta: "02 · FRAME REVIEW · 审片调色台",
     src: "/media/atelier/grading-desk.webp",
     alt: "调色台上的胶片底片与监视器微光",
   },
@@ -24,6 +26,7 @@ export default function LoginScreen({ onAuthenticated, notice }: { notice: strin
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [theme, toggleTheme] = useStudioTheme();
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -60,8 +63,27 @@ export default function LoginScreen({ onAuthenticated, notice }: { notice: strin
     <div className="auth-layout">
       <LoginFilm />
       <section className="auth-panel" aria-labelledby="auth-title">
-        <div className="auth-sheet">
+        <button
+          type="button"
+          className="auth-theme-switch"
+          aria-label={theme === "dark" ? "切换到亮色模式" : "切换到深色模式"}
+          onClick={toggleTheme}
+        >
+          {theme === "dark" ? <Sun aria-hidden="true" size={14} /> : <Moon aria-hidden="true" size={14} />}
+          <span>{theme === "dark" ? "Geist Light" : "Carbon Dark"}</span>
+        </button>
+        <motion.div
+          className="auth-sheet"
+          initial={{ y: 8 }}
+          animate={{ y: 0 }}
+          transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <div className="auth-eyebrow" aria-hidden="true">
+            <span className="auth-eyebrow-mark">F</span>
+            <span>FRAME STUDIO</span>
+          </div>
           <h1 id="auth-title">回到创作现场</h1>
+          <p className="auth-subtitle">使用你的工作台账号进入对话编导与审片舞台</p>
           {notice && <p className="auth-error" role="status">{notice}</p>}
           <form className="auth-form" noValidate onSubmit={event => void submit(event)}>
             <div className="auth-field">
@@ -79,17 +101,17 @@ export default function LoginScreen({ onAuthenticated, notice }: { notice: strin
                   aria-pressed={showPassword}
                   onClick={() => setShowPassword(visible => !visible)}
                 >
-                  {showPassword ? <EyeOff aria-hidden="true" size={17} /> : <Eye aria-hidden="true" size={17} />}
+                  {showPassword ? <EyeOff aria-hidden="true" size={16} /> : <Eye aria-hidden="true" size={16} />}
                 </button>
               </div>
             </div>
             {error ? <p className="auth-error" role="alert">{error}</p> : null}
             <button className="auth-submit" type="submit" disabled={pending}>
               <span>{pending ? "正在进入" : "进入工作台"}</span>
-              {pending ? <LoaderCircle className="auth-spinner-inline" aria-hidden="true" size={18} /> : <ArrowRight className="auth-submit-arrow" aria-hidden="true" size={18} />}
+              {pending ? <LoaderCircle className="auth-spinner-inline" aria-hidden="true" size={17} /> : <ArrowRight className="auth-submit-arrow" aria-hidden="true" size={17} />}
             </button>
           </form>
-        </div>
+        </motion.div>
       </section>
     </div>
   </main>;
@@ -126,8 +148,8 @@ function LoginFilm() {
         onAnimationEnd={() => setEnded(true)}
       />
       <div className="auth-frame-top">
-        <div className="auth-brand"><span aria-hidden="true">f.</span> 帧间 Frame</div>
-        <span className="auth-reel-code" aria-hidden="true">{reel.code} / 0{LOGIN_REELS.length}</span>
+        <div className="auth-brand"><span className="auth-brand-glyph" aria-hidden="true">F</span> 帧间 Frame</div>
+        <span className="auth-reel-code" aria-hidden="true">REEL {reel.code} / 0{LOGIN_REELS.length} · 24FPS</span>
       </div>
       <figcaption>
         <div className="auth-caption-copy">
@@ -145,6 +167,13 @@ function LoginFilm() {
                 aria-pressed={index === reelIndex}
                 onClick={() => selectReel(index)}
               >
+                {index === reelIndex ? (
+                  <motion.span
+                    layoutId="auth-reel-pill"
+                    className="auth-reel-pill"
+                    transition={{ type: "spring", stiffness: 460, damping: 34 }}
+                  />
+                ) : null}
                 <span aria-hidden="true">{item.code}</span>
               </button>
             ))}

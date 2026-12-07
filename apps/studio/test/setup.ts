@@ -2,6 +2,67 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
 
+// Node 25/26 在未传 --localstorage-file 时会暴露无实现的实验性全局 Web Storage 描述符，
+// 覆盖 jsdom 自身的 window.localStorage / sessionStorage；测试基座补齐内存级标准 Storage。
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  const methods: Storage = {
+    get length() { return store.size; },
+    clear() { store.clear(); },
+    getItem(key: string) { return store.has(String(key)) ? store.get(String(key))! : null; },
+    key(index: number) { return [...store.keys()][index] ?? null; },
+    removeItem(key: string) { store.delete(String(key)); },
+    setItem(key: string, value: string) { store.set(String(key), String(value)); },
+  };
+  return new Proxy(methods, {
+    get(target, prop, receiver) {
+      if (typeof prop === "string" && prop in target) {
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      }
+      if (typeof prop === "string" && store.has(prop)) return store.get(prop);
+      return Reflect.get(target, prop, receiver);
+    },
+    set(target, prop, value) {
+      if (typeof prop === "string" && !(prop in target)) {
+        store.set(prop, String(value));
+        return true;
+      }
+      return Reflect.set(target, prop, value);
+    },
+    deleteProperty(_target, prop) {
+      if (typeof prop === "string") store.delete(prop);
+      return true;
+    },
+    has(target, prop) {
+      return (typeof prop === "string" && store.has(prop)) || prop in target;
+    },
+    ownKeys() {
+      return [...store.keys()];
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (typeof prop === "string" && !(prop in target) && store.has(prop)) {
+        return { value: store.get(prop), enumerable: true, configurable: true, writable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
+}
+
+for (const name of ["localStorage", "sessionStorage"] as const) {
+  let usable = false;
+  try {
+    usable = typeof window[name]?.getItem === "function" && typeof window[name]?.clear === "function";
+  } catch {
+    usable = false;
+  }
+  if (!usable) {
+    const storage = createMemoryStorage();
+    Object.defineProperty(window, name, { value: storage, configurable: true, writable: true });
+    Object.defineProperty(globalThis, name, { value: storage, configurable: true, writable: true });
+  }
+}
+
 Object.defineProperty(window, "scrollTo", { value: () => undefined, writable: true });
 Object.defineProperty(Element.prototype, "scrollIntoView", { value: () => undefined, writable: true, configurable: true });
 

@@ -1,26 +1,185 @@
-@font-face { font-family:"Frame Brand"; font-style:normal; font-weight:200 900; font-display:swap; src:url("@fontsource-variable/noto-serif-sc/files/noto-serif-sc-latin-wght-normal.woff2") format("woff2"); unicode-range:U+0000-00FF; }
-:root { color-scheme:light; --bg:#f4f3ee; --surface:#fff; --text:#272825; --muted:#60645e; --border:#dcdad2; --accent:#2f5d44; --shadow:0 16px 56px #233d2910; --radius-lg:14px; --font-body:"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei UI","Source Han Sans SC","Noto Sans SC","Noto Sans CJK SC",system-ui,sans-serif;
-  /* 创作台色彩系统的唯一声明处：纸色 78 / 架与软色 14 / 语义绿与琥珀 5 / 赤陶强调 3。
-     其余样式表只消费 var()，不得重复声明同名 token（agent-static-contracts 校验）。 */
-  --frame-ink:#242522; --frame-muted:#5c6059; --frame-green:#2f5d44; --frame-green-tint:#eef4f0; --frame-soft:#eceae2;
-  --frame-amber:#7d5318; --frame-paper:#faf9f5; --frame-shelf:#f2f1eb; --frame-line:#dedbd2; --frame-accent:#98442d;
-  --frame-disabled-bg:#e2dfd7; --frame-disabled-ink:#6b6e67; }
-* { box-sizing:border-box; }
-body { margin:0; font-family:var(--font-body); color:var(--text); background:white; }
-button,input,textarea,select { font:inherit; }
-input,textarea { caret-color:var(--frame-accent); }
-a { text-underline-offset:3px; }
-button { cursor:pointer; }
-button:disabled { cursor:default; }
-button:focus-visible,a:focus-visible,input:focus-visible { outline:2px solid #98442d; outline-offset:3px; }
-#root { min-height:100dvh; }
-
-:root { --ink:var(--text); --canvas:var(--bg); --canvas-grid:#e6e4da; --paper:var(--surface); --line:var(--border); --shadow-raised:var(--shadow); --font-editorial:"Songti SC","Noto Serif SC","Source Han Serif SC","STZhongsong","FangSong",serif; --control-border:var(--border); --field-radius:6px; --field-shadow:none; --focus:#98442d; --focus-soft:#eceae2; --action:var(--accent); --action-ink:#fff; --action-hover:#2b503e; --red:#a64545; }
-/* 版本号与计时读数固定等宽数字：限定语义计时元素，正文的中英混排字宽不受影响。 */
-time, output { font-variant-numeric: tabular-nums; }
-/* AESTH-05 动效总闸：用户偏好减少动效时，关闭全部过渡与动画（含一次性显影）。 */
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+@font-face {
+  font-family: "Manrope Variable";
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("@fontsource-variable/manrope/files/manrope-latin-wght-normal.woff2") format("woff2");
+  unicode-range:U+0000-00FF;
 }
-.auth-mark { background:#2f5d44; }
-.auth-error-panel .button { padding:10px 16px; border:1px solid #c9c6ba; border-radius:6px; color:#98442d; background:#eceae2; }
+
+/* ==========================================================================
+   Frame Studio 2026 Design Tokens（全局唯一色彩与表面海拔声明处）
+   默认采用 Carbon Cinema Dark（Runway / Frame.io V4 / Linear 零色偏无彩色碳黑阶梯 + 钛白反转主行动）；
+   [data-theme="light"] 切换为 Geist Monochrome Light（纯净冷白 + 曜石黑胶囊）。
+   其余样式表只消费 var()，严禁重复声明同名 --frame-* 色彩 token（由 agent-static-contracts 强校验）。
+   ========================================================================== */
+:root {
+  color-scheme: dark;
+
+  --font-body: "Manrope Variable", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Source Han Sans SC", "Noto Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-editorial: "Manrope Variable", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Source Han Sans SC", "Noto Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+
+  /* 4 阶无彩色碳黑表面阶梯（零泛黄、零紫蓝偏色） */
+  --frame-canvas: #08090a;
+  --frame-rail: #050506;
+  --frame-paper: #0f1012;
+  --frame-shelf: #131418;
+  --frame-surface: #17181c;
+  --frame-soft: #1e2026;
+  --frame-active: #262931;
+  --frame-plinth: #020203;
+  --frame-floating: rgba(20, 22, 27, 0.88);
+  --frame-backdrop: rgba(3, 4, 6, 0.66);
+
+  /* 单一发丝边界（Draw each border once） */
+  --frame-line: #24262d;
+  --frame-line-strong: #363943;
+  --frame-top-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+
+  /* 文字与黑白胶囊反转主行动（WCAG AA >= 4.5:1 全承载面达标） */
+  --frame-ink: #f4f5f8;
+  --frame-muted: #989fab;
+  --frame-subtle: #6f7684;
+  --frame-cta-bg: #f4f5f8;
+  --frame-cta-ink: #08090a;
+  --frame-cta-hover: #ffffff;
+
+  /* 语义状态信号色（仅表达系统状态与焦点，绝不做装饰色块） */
+  --frame-green: #34d399;
+  --frame-green-tint: #0d2820;
+  --frame-green-border: #1b4d3c;
+
+  --frame-amber: #fbbf24;
+  --frame-amber-tint: #291f09;
+  --frame-amber-border: #573f12;
+
+  --frame-accent: #60a5fa;
+  --frame-accent-tint: #10203b;
+  --frame-accent-border: #1f4278;
+
+  --frame-danger: #fb7185;
+  --frame-danger-tint: #2c1219;
+  --frame-danger-border: #5c2231;
+
+  --frame-disabled-bg: #1a1c21;
+  --frame-disabled-ink: #7e8593;
+
+  /* 圆角、阴影与物理弹簧动效 Token */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-pill: 9999px;
+
+  --shadow-card: none;
+  --shadow-float: 0 20px 52px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --focus-ring: 0 0 0 2px rgba(96, 165, 250, 0.42);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* 兼容基础别名映射 */
+  --bg: var(--frame-canvas);
+  --surface: var(--frame-surface);
+  --text: var(--frame-ink);
+  --muted: var(--frame-muted);
+  --border: var(--frame-line);
+  --accent: var(--frame-accent);
+  --shadow: var(--shadow-float);
+  --ink: var(--frame-ink);
+  --canvas: var(--frame-canvas);
+  --paper: var(--frame-surface);
+  --line: var(--frame-line);
+  --shadow-raised: var(--shadow-float);
+  --control-border: var(--frame-line);
+  --field-radius: var(--radius-sm);
+  --field-shadow: none;
+  --focus: var(--frame-accent);
+  --focus-soft: var(--frame-soft);
+  --action: var(--frame-cta-bg);
+  --action-ink: var(--frame-cta-ink);
+  --action-hover: var(--frame-cta-hover);
+  --red: var(--frame-danger);
+}
+
+/* Geist Monochrome Light — 纯净无偏色冷白工作台（一键明暗切换） */
+html[data-theme="light"] {
+  color-scheme: light;
+
+  --frame-canvas: #fafafa;
+  --frame-rail: #f3f4f6;
+  --frame-paper: #ffffff;
+  --frame-shelf: #f6f7f9;
+  --frame-surface: #ffffff;
+  --frame-soft: #eff1f5;
+  --frame-active: #e4e7ee;
+  --frame-plinth: #090a0d;
+  --frame-floating: rgba(255, 255, 255, 0.92);
+  --frame-backdrop: rgba(15, 23, 42, 0.38);
+
+  --frame-line: #e4e7ec;
+  --frame-line-strong: #cbd0da;
+  --frame-top-highlight: none;
+
+  --frame-ink: #111318;
+  --frame-muted: #525866;
+  --frame-subtle: #717887;
+  --frame-cta-bg: #111318;
+  --frame-cta-ink: #ffffff;
+  --frame-cta-hover: #262932;
+
+  --frame-green: #047857;
+  --frame-green-tint: #ecfdf5;
+  --frame-green-border: #a7f3d0;
+
+  --frame-amber: #9a4406;
+  --frame-amber-tint: #fffbeb;
+  --frame-amber-border: #fcd34d;
+
+  --frame-accent: #1d4ed8;
+  --frame-accent-tint: #eff6ff;
+  --frame-accent-border: #bfdbfe;
+
+  --frame-danger: #be123c;
+  --frame-danger-tint: #fff1f2;
+  --frame-danger-border: #fecdd3;
+
+  --frame-disabled-bg: #e6e8ee;
+  --frame-disabled-ink: #5c6370;
+
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-float: 0 18px 46px -8px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.07);
+  --focus-ring: 0 0 0 2px rgba(29, 78, 216, 0.28);
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  font-family: var(--font-body);
+  color: var(--frame-ink);
+  background: var(--frame-canvas);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+input, textarea { caret-color: var(--frame-accent); }
+a { text-underline-offset: 3px; color: var(--frame-accent); }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--frame-accent);
+  outline-offset: 2px;
+}
+#root { min-height: 100dvh; }
+
+/* 版本号、时间码、时长与读数固定等宽数字 */
+time, output { font-variant-numeric: tabular-nums; }
+
+/* AESTH-05 动效总闸：用户偏好减少动效时关闭全部过渡与动画 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}

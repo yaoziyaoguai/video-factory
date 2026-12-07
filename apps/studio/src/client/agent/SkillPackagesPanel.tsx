@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { motion } from "motion/react";
 import { Plus, RefreshCw, Sparkles, X } from "lucide-react";
 import type { SkillPackage, SkillPackageMutation, SkillPackagesView } from "../../shared/agent/generated/contracts.js";
 import { agentApi, AgentApiError } from "./api.js";
@@ -141,7 +142,7 @@ export function SkillPackagesPanel({ visible, onCatalogRefresh, onMutationChange
       {item.diagnostics.length ? <ul className="agent-skill-diagnostics" aria-label={`${item.name} 诊断`}>{item.diagnostics.map((diagnostic, index) => <li key={index}>{diagnostic}</li>)}</ul> : null}
     </article>)}</div>
     {view?.packages.length === 0 ? <div className="agent-settings-empty"><Sparkles aria-hidden="true" /><h3>还没有 Skill 包</h3><p>从 npm、Git 仓库或服务器本机包目录安装。</p><button type="button" className="agent-model-config-button" disabled={blocked} onClick={event => open("install", event.currentTarget)}>安装第一个 Skill</button></div> : null}
-    {dialog ? <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setDialog(null); }}><div className="agent-modal agent-skill-dialog" role="dialog" aria-modal="true" aria-labelledby="skill-package-dialog-title" ref={modal} onKeyDown={keys}>
+    {dialog ? <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setDialog(null); }}><motion.div className="agent-modal agent-skill-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="skill-package-dialog-title" ref={modal} onKeyDown={keys}>
       <header className="agent-modal-header"><div><h3 id="skill-package-dialog-title">{dialog === "install" ? "安装 Skill" : "卸载 Skill 包"}</h3></div><button type="button" className="agent-icon-button" aria-label="关闭 Skill 面板" onClick={() => setDialog(null)}><X aria-hidden="true" /></button></header>
       <form onSubmit={event => { event.preventDefault(); void submit(); }}>
         {dialog === "install" ? <>
@@ -159,6 +160,6 @@ export function SkillPackagesPanel({ visible, onCatalogRefresh, onMutationChange
         <footer className="agent-modal-actions"><button type="button" className="agent-secondary-button" data-initial-focus={removal ? true : undefined} onClick={() => setDialog(null)}>关闭</button>
           <button type="submit" className="agent-primary-button" disabled={blocked}>{localMutation ? localMutation.action === "install" ? "安装中…" : "卸载中…" : dialog === "install" ? "安装" : "确认卸载"}</button></footer>
       </form>
-    </div></div> : null}
+    </motion.div></div> : null}
   </>;
 }

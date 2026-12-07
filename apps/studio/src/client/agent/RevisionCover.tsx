@@ -16,20 +16,28 @@ export function revisionExcerpt(revision?: ArtifactRevision | null, source?: Con
   return [content.text, ...(content.sections ?? []).slice(0, 2).map(section => section.text)].join("\n").trim().replace(/^#{1,6}\s/gm, "");
 }
 
-// 封面、时长和文稿摘录来自所指的同一修订。长列表不创建视频播放器。
-export function RevisionCover({ revision, source, unavailable = false, eager = false, ref }: {
-  revision?: ArtifactRevision | null | undefined; source?: ContentSource | null | undefined; unavailable?: boolean; eager?: boolean; ref?: Ref<HTMLSpanElement>;
+// 封面、时长和文稿摘录来自所指的同一修订。长列表默认不创建视频播放器；仅在画廊悬停态（hoverPreview）按需挂载静音预览。
+export function RevisionCover({ revision, source, unavailable = false, eager = false, hoverPreview = false, ref }: {
+  revision?: ArtifactRevision | null | undefined;
+  source?: ContentSource | null | undefined;
+  unavailable?: boolean;
+  eager?: boolean;
+  hoverPreview?: boolean;
+  ref?: Ref<HTMLSpanElement>;
 }) {
   const content = revision?.content;
   const media = content?.format === "media" ? content : null;
   const [failed, setFailed] = useState("");
-  const url = media?.mimeType.startsWith("video/") ? blobUrl(media.blobId, "poster") : media?.mimeType.startsWith("image/") ? blobUrl(media.blobId) : "";
+  const isVideo = Boolean(media?.mimeType.startsWith("video/"));
+  const url = isVideo ? blobUrl(media!.blobId, "poster") : media?.mimeType.startsWith("image/") ? blobUrl(media.blobId) : "";
+  const liveVideoUrl = hoverPreview && isVideo && !revision?.archivedAt ? blobUrl(media!.blobId) : "";
   const excerpt = revisionExcerpt(revision, source);
   return <span ref={ref} className="agent-revision-cover">
     {url && failed !== url ? <img src={url} alt="" loading={eager ? "eager" : "lazy"} decoding="async" onError={() => setFailed(url)} />
       : media?.mimeType.startsWith("audio/") ? <span className="agent-cover-excerpt"><Music2 />音频</span>
       : excerpt ? <span className="agent-cover-excerpt"><FileText /><span>{excerpt.slice(0, 82)}</span></span>
       : <span className="agent-cover-placeholder">{Boolean(url && failed === url) || unavailable ? <><ImageOff />封面暂不可用</> : revision || !source ? <FileText /> : "读取中…"}</span>}
+    {liveVideoUrl ? <video className="agent-cover-hover-video" src={liveVideoUrl} muted loop playsInline autoPlay preload="metadata" aria-hidden="true" /> : null}
     {media?.durationMs != null ? <small className="agent-cover-duration">{mediaDuration(media.durationMs)}</small> : null}
   </span>;
 }

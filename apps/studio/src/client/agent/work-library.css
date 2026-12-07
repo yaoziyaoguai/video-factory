@@ -1,100 +1,329 @@
-/* —— 作品库专属样式（DECISION-04 迁出同步入口） ——
-   本文件只被 WorkLibrary.tsx 引用：WorkLibrary 位于懒加载分块（设置页经 FrameSettings 同步挂载、
-   聊天输入框经 LibraryPickerDialog 动态挂载），两条路径加载分块时 Vite 先注入本 CSS 再执行模块。
-   输入框同步所需的 .agent-library-chips / .agent-library-chip / .agent-library-picker-trigger
-   仍留在 agent.css，不在此处。规则顺序维持原 agent.css 基础 → review-workspace.css 覆写的级联。 */
+/* ==========================================================================
+   Frame Studio — 成片作品库画廊与共享模态弹层基元
+   彻底清理旧版列表→网格双重覆写补丁，统一为 Runway / Krea 16:9 影院画廊卡片 + 毛玻璃弹簧弹层。
+   ========================================================================== */
 
-/* —— 作品库（§6） —— 只收定稿视频：列表缩略图/标题/定稿时间，详情播放与采用稿。 */
-.agent-library { display:flex; flex-direction:column; gap:16px; }
-.agent-library-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-.agent-library-count { font-size:12.5px; color:var(--frame-muted); font-variant-numeric:tabular-nums; }
-.agent-library-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-.agent-library-search { display:inline-flex; align-items:center; gap:6px; height:34px; padding:0 10px; border:1px solid var(--frame-line); border-radius:7px; background:#fff; color:var(--frame-muted); min-width:190px; transition:border-color 140ms ease,box-shadow 140ms ease; }
-.agent-library-search:focus-within { border-color:var(--frame-green); box-shadow:0 0 0 2px var(--frame-soft); }
-.agent-library-search svg { width:14px; height:14px; flex-shrink:0; }
-.agent-library-search input { flex:1; min-width:0; border:0; outline:none; background:transparent; font-size:12.5px; color:var(--frame-ink); }
-.agent-library-search input:focus-visible { outline:none; }
-.agent-root .agent-library-search button { padding:2px; display:grid; place-items:center; color:var(--frame-muted); }
-.agent-library-controls select { height:34px; padding:0 10px; border:1px solid var(--frame-line); border-radius:7px; background:#fff; font-size:12.5px; color:var(--frame-ink); }
-.agent-picker-search { width:100%; margin-bottom:10px; }
-.agent-root .agent-library-item { display:flex; align-items:center; gap:16px; text-align:left; background:white; border:1px solid var(--frame-line); border-radius:9px; padding:12px 16px; min-height:72px; }
-.agent-root .agent-library-item:hover { background:var(--frame-soft); }
-.agent-library-thumb { width:96px; height:54px; flex-shrink:0; border-radius:6px; overflow:hidden; background:var(--frame-soft); display:grid; place-items:center; }
-.agent-library-thumb video { width:100%; height:100%; object-fit:cover; display:block; }
-.agent-library-meta { display:flex; flex-direction:column; gap:3px; min-width:0; }
-.agent-library-meta strong { font-size:14px; font-weight:500; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-.agent-library-meta small { font-size:11px; color:var(--frame-muted); }
-.agent-library-finalized { font-size:11px; color:var(--frame-muted); margin-bottom:14px; }
-.agent-library-source { border:1px solid var(--frame-line); border-radius:8px; background:#fbfaf6; margin-top:16px; }
-.agent-library-source summary { cursor:pointer; padding:11px 14px; font-size:13px; color:var(--frame-ink); border-radius:7px; }
-.agent-library-source summary:focus-visible { outline-offset:-2px; }
-.agent-library-source[open] > summary { border-bottom:1px solid var(--frame-line); border-radius:7px 7px 0 0; }
-.agent-library-text { padding:10px 16px 14px; font-size:13px; max-height:340px; overflow:auto; }
-.agent-library-review-sources { list-style:none; margin:0; padding:6px 14px 12px; display:grid; gap:10px; }
-.agent-library-review-sources > li > .agent-stage-muted { font-size:11px; margin:0 0 2px; }
-.agent-library-review-sources > li > .agent-library-text { padding:2px 0 0; max-height:220px; }
-.agent-root .agent-library-back { background:var(--frame-green); color:white; padding:8px 18px; font-size:13px; }
-.agent-root .agent-library-back:hover { background:#2b503e; }
-.agent-root .agent-library-back:disabled { background:#b5b3a6; cursor:default; }
-
-/* G4-2 详情勾选区（弹层与详情共用）：勾选只随下一条消息带入，不是采用清单。 */
-.agent-library-select { border:1px solid var(--frame-line); border-radius:8px; background:#fbfaf6; margin-top:16px; padding:11px 14px 13px; }
-.agent-library-select h4 { font-size:13px; font-weight:500; color:var(--frame-ink); }
-.agent-library-select p { font-size:11px; margin:2px 0 6px; }
-.agent-library-select ul { list-style:none; margin:0; padding:0; display:grid; gap:2px; }
-.agent-library-select li.agent-library-project-group { font-size:11px; color:var(--frame-muted); padding-top:4px; }
-.agent-library-select label { display:flex; align-items:center; gap:8px; font-size:13px; padding:4px 0; cursor:pointer; }
-.agent-library-select small { font-size:11px; color:var(--frame-muted); }
-.agent-library-material-preview { margin:0 0 8px 24px; font-size:12px; }
-.agent-library-material-preview summary { cursor:pointer; color:var(--frame-green); font-size:11px; }
-.agent-library-material-preview .agent-preview-media { margin-top:8px; }
-.agent-library-material-preview :is(video,img) { max-height:220px; object-fit:contain; }
-.agent-library-material-preview audio { max-width:100%; }
-.agent-library-select .agent-project-file { margin-inline-start:24px; }
-.agent-library-select .agent-project-file>summary { padding:0 0 5px; font-size:11px; color:var(--frame-green); }
-
-/* §11.7 来源5/8：作品库选择弹层的列表体。 */
-.agent-library-picker-body h4 { margin:10px 0 2px; font-size:13px; font-weight:500; color:var(--frame-ink); }
-.agent-library-picker-list { list-style:none; margin:0; padding:0; display:grid; gap:6px; }
-.agent-library-picker-list button { display:grid; gap:2px; width:100%; text-align:left; border:1px solid var(--frame-line); border-radius:7px; background:#fbfaf6; padding:9px 12px; }
-.agent-library-picker-list button:hover { background:var(--frame-soft); }
-.agent-library-picker-list strong { font-size:13px; color:var(--frame-ink); font-weight:500; }
-.agent-library-picker-list small { font-size:11px; color:var(--frame-muted); }
-
-/* —— 设置页作品库视图覆写（原 review-workspace.css）—— */
-.agent-library-shelf { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:clamp(16px,2.2vw,34px); }
-.agent-root .agent-library-item { display:block; min-width:0; min-height:0; min-inline-size:0; padding:0 0 8px; border:0; background:none; border-radius:8px; transition:transform 160ms ease; }
-.agent-root .agent-library-item:hover { background:transparent; }
-.agent-root .agent-library-item:hover .agent-library-thumb { box-shadow:0 10px 24px rgba(28,30,26,0.14); transform:translateY(-2px); }
-.agent-root .agent-library-item:hover .agent-library-meta strong { color:var(--frame-accent); }
-.agent-library-thumb { display:block; width:100%; height:auto; aspect-ratio:1.62; border-radius:8px; border:1px solid rgba(36,37,34,0.08); box-shadow:0 2px 8px rgba(28,30,26,0.06); transition:transform 160ms ease,box-shadow 160ms ease; }
-.agent-library-thumb .agent-revision-cover { width:100%; aspect-ratio:1.62; height:auto; background:#e6e4da; border-radius:7px; }
-.agent-library-meta { position:relative; margin-top:10px; padding-right:22px; }
-.agent-library-meta strong { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; white-space:normal; font:600 clamp(16px,1.45vw,21px)/1.38 var(--frame-serif); color:var(--frame-ink); transition:color 140ms ease; }
-.agent-library-meta small,.agent-library-finalized { font-size:12.5px; color:var(--frame-muted); font-variant-numeric:tabular-nums; margin-top:3px; }
-.agent-library-meta>svg { position:absolute; right:2px; top:4px; color:var(--frame-accent); width:16px; height:16px; }
-@media (max-width:960px) {
-  .agent-library-shelf { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.agent-library { display: flex; flex-direction: column; gap: 20px; }
+.agent-library-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
-@media (max-width:560px) {
-  .agent-library-shelf { grid-template-columns:1fr; gap:20px; }
-  .agent-library-search { min-width:0; flex:1 1 160px; }
-  .agent-library-controls { width:100%; }
+.agent-library-count {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--frame-muted);
+  font-variant-numeric: tabular-nums;
+}
+.agent-library-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.agent-library-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-sm);
+  background: var(--frame-surface);
+  color: var(--frame-muted);
+  min-width: 210px;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.agent-library-search:focus-within {
+  border-color: var(--frame-accent);
+  box-shadow: var(--focus-ring);
+}
+.agent-library-search svg { width: 14px; height: 14px; flex-shrink: 0; }
+.agent-library-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--frame-ink);
+}
+.agent-library-search input::placeholder { color: var(--frame-muted); }
+.agent-library-search input:focus-visible { outline: none; }
+.agent-root .agent-library-search button { padding: 2px; display: grid; place-items: center; color: var(--frame-muted); }
+.agent-library-controls select {
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-sm);
+  background: var(--frame-surface);
+  font-size: 12.5px;
+  color: var(--frame-ink);
+}
+.agent-picker-search { width: 100%; margin-bottom: 10px; }
+
+/* —— 16:9 沉浸画廊网格（支持悬停动态视频预览） —— */
+.agent-library-shelf {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(16px, 2vw, 26px);
+}
+.agent-root .agent-library-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 10px;
+  text-align: left;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-lg);
+  background: var(--frame-surface);
+  box-shadow: var(--frame-top-highlight), var(--shadow-card);
+  transition: border-color 160ms var(--ease-spring), background 160ms var(--ease-spring), transform 160ms var(--ease-spring);
+}
+.agent-root .agent-library-item:hover {
+  background: var(--frame-soft);
+  border-color: var(--frame-line-strong);
+  transform: translateY(-2px);
+}
+.agent-library-thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--frame-plinth);
+  border: 1px solid var(--frame-line);
+}
+.agent-library-thumb .agent-revision-cover {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 16 / 9;
+  border: 0;
+  border-radius: 0;
+  background: var(--frame-plinth);
+}
+.agent-library-meta {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  margin-top: 11px;
+  padding: 0 24px 2px 2px;
+}
+.agent-library-meta strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  font: 650 clamp(14.5px, 1.15vw, 16.5px)/1.38 var(--font-editorial);
+  letter-spacing: -0.015em;
+  color: var(--frame-ink);
+  transition: color 140ms ease;
+}
+.agent-root .agent-library-item:hover .agent-library-meta strong { color: var(--frame-ink); }
+.agent-library-meta small, .agent-library-finalized {
+  font-size: 11.5px;
+  color: var(--frame-muted);
+  font-variant-numeric: tabular-nums;
+}
+.agent-library-meta > svg {
+  position: absolute;
+  right: 2px;
+  top: 2px;
+  color: var(--frame-muted);
+  width: 15px;
+  height: 15px;
+  transition: transform 160ms var(--ease-spring), color 160ms ease;
+}
+.agent-root .agent-library-item:hover .agent-library-meta > svg {
+  color: var(--frame-ink);
+  transform: translate(2px, -2px);
 }
 
-/* —— 共享弹窗/按钮基元：WorkLibrary 与 FrameSettings（含模型配置、Skill、成员面板）两个懒入口都渲染，
-   FrameSettings 静态 import 本模块，故放在这个共享块里可保证先于两处 DOM 就位。 —— */
-.agent-modal-backdrop { position:fixed; inset:0; z-index:60; display:flex; align-items:center; justify-content:center; padding:24px; background:rgba(24,38,28,.29); backdrop-filter:blur(3px); }
-.agent-modal { width:100%; max-width:440px; max-height:calc(100dvh - 48px); overflow-y:auto; padding:22px 24px; background:#fff; border:1px solid var(--frame-line); border-radius:12px; box-shadow:0 18px 50px rgba(20,35,28,.18); }
-.agent-modal-header { display:flex; align-items:flex-start; justify-content:space-between; gap:18px; margin-bottom:16px; }
-.agent-modal-header h3 { color:var(--frame-ink); font-size:16px; font-weight:600; line-height:1.6; }
-.agent-modal-header p { margin-top:4px; color:var(--frame-muted); font-size:11px; line-height:1.8; }
-.agent-modal-actions { display:flex; justify-content:flex-end; gap:9px; margin-top:16px; padding-top:14px; border-top:1px solid var(--frame-line); }
-.agent-root .agent-secondary-button { background:var(--frame-soft); border:1px solid var(--frame-line); }
-.agent-root .agent-primary-button { background:var(--frame-green); color:#fff; }
-.agent-root .agent-primary-button:hover { background:#2b503e; }
-@media (max-width:760px) {
-  .agent-modal-backdrop { align-items:flex-end; padding:0; }
-  .agent-modal { max-width:100%; border-radius:16px 16px 0 0; }
-  .agent-modal-actions .agent-primary-button { min-width:120px; min-height:40px; }
+/* —— 作品详情与制作溯源折叠卡 —— */
+.agent-library-finalized { margin-bottom: 14px; }
+.agent-library-source {
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-md);
+  background: var(--frame-shelf);
+  margin-top: 14px;
+}
+.agent-library-source summary {
+  cursor: pointer;
+  padding: 11px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--frame-ink);
+  border-radius: var(--radius-md);
+}
+.agent-library-source summary:hover { background: var(--frame-soft); }
+.agent-library-source summary:focus-visible { outline-offset: -2px; }
+.agent-library-source[open] > summary {
+  border-bottom: 1px solid var(--frame-line);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+.agent-library-text { padding: 12px 16px 14px; font-size: 13px; max-height: 340px; overflow: auto; }
+.agent-library-review-sources { list-style: none; margin: 0; padding: 8px 14px 12px; display: grid; gap: 10px; }
+.agent-library-review-sources > li > .agent-stage-muted { font-size: 11px; margin: 0 0 2px; }
+.agent-library-review-sources > li > .agent-library-text { padding: 2px 0 0; max-height: 220px; }
+
+.agent-root .agent-library-back {
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  border-radius: var(--radius-sm);
+  padding: 7px 16px;
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.agent-root .agent-library-back:hover:not(:disabled) {
+  background: var(--frame-cta-hover);
+  color: var(--frame-cta-ink);
+}
+.agent-root .agent-library-back + .agent-library-back {
+  background: var(--frame-surface);
+  color: var(--frame-ink);
+  border: 1px solid var(--frame-line-strong);
+}
+.agent-root .agent-library-back + .agent-library-back:hover:not(:disabled) {
+  background: var(--frame-soft);
+}
+.agent-root .agent-library-back:disabled {
+  background: var(--frame-disabled-bg);
+  color: var(--frame-disabled-ink);
+  opacity: 1;
+  cursor: default;
+}
+
+/* —— 带入对话的素材勾选清单 —— */
+.agent-library-select {
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-md);
+  background: var(--frame-shelf);
+  margin-top: 16px;
+  padding: 12px 14px 14px;
+}
+.agent-library-select h4 { font-size: 13px; font-weight: 650; color: var(--frame-ink); }
+.agent-library-select p { font-size: 11.5px; margin: 3px 0 8px; }
+.agent-library-select ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
+.agent-library-select li.agent-library-project-group { font-size: 11px; font-weight: 600; color: var(--frame-muted); padding-top: 6px; }
+.agent-library-select label { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 4px 0; cursor: pointer; }
+.agent-library-select label input { accent-color: var(--frame-accent); }
+.agent-library-select small { font-size: 11px; color: var(--frame-muted); }
+.agent-library-material-preview { margin: 0 0 8px 24px; font-size: 12px; }
+.agent-library-material-preview summary { cursor: pointer; color: var(--frame-accent); font-size: 11.5px; font-weight: 550; }
+.agent-library-material-preview .agent-preview-media { margin-top: 8px; }
+.agent-library-material-preview :is(video, img) { max-height: 220px; object-fit: contain; }
+.agent-library-material-preview audio { max-width: 100%; }
+.agent-library-select .agent-project-file { margin-inline-start: 24px; }
+.agent-library-select .agent-project-file > summary { padding: 0 0 5px; font-size: 11.5px; color: var(--frame-accent); }
+
+/* —— 作品库选择弹层列表体 —— */
+.agent-library-picker-body h4 { margin: 10px 0 4px; font-size: 13.5px; font-weight: 650; color: var(--frame-ink); }
+.agent-library-picker-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 52vh; overflow: auto; }
+.agent-library-picker-list button {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-md);
+  background: var(--frame-shelf);
+  padding: 10px 12px;
+}
+.agent-library-picker-list button:hover {
+  background: var(--frame-soft);
+  border-color: var(--frame-line-strong);
+}
+.agent-library-picker-list strong { font-size: 13px; color: var(--frame-ink); font-weight: 600; }
+.agent-library-picker-list small { font-size: 11px; color: var(--frame-muted); font-variant-numeric: tabular-nums; }
+
+@media (max-width: 960px) {
+  .agent-library-shelf { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .agent-library-shelf { grid-template-columns: 1fr; gap: 16px; }
+  .agent-library-search { min-width: 0; flex: 1 1 160px; }
+  .agent-library-controls { width: 100%; }
+}
+
+/* —— 共享弹窗与主次按钮基元（WorkLibrary + FrameSettings + 模型/技能弹窗共用） —— */
+.agent-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--frame-backdrop);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.agent-modal {
+  width: 100%;
+  max-width: 460px;
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  padding: 22px 24px;
+  background: var(--frame-surface);
+  border: 1px solid var(--frame-line-strong);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--frame-top-highlight), var(--shadow-float);
+  color: var(--frame-ink);
+}
+.agent-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.agent-modal-header h3 { color: var(--frame-ink); font-size: 16px; font-weight: 650; letter-spacing: -0.015em; line-height: 1.4; }
+.agent-modal-header p { margin-top: 4px; color: var(--frame-muted); font-size: 12px; line-height: 1.6; }
+.agent-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--frame-line);
+}
+.agent-root .agent-secondary-button {
+  background: var(--frame-soft);
+  border: 1px solid var(--frame-line-strong);
+  color: var(--frame-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 7px 13px;
+  border-radius: var(--radius-sm);
+}
+.agent-root .agent-secondary-button:hover:not(:disabled) {
+  background: var(--frame-active);
+}
+.agent-root .agent-primary-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  border: 1px solid var(--frame-cta-bg);
+  font-size: 12.5px;
+  font-weight: 650;
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+}
+.agent-root .agent-primary-button:hover:not(:disabled) {
+  background: var(--frame-cta-hover);
+  color: var(--frame-cta-ink);
+}
+.agent-root .agent-primary-button:disabled {
+  background: var(--frame-disabled-bg);
+  border-color: var(--frame-line);
+  color: var(--frame-disabled-ink);
+  opacity: 1;
+}
+@media (max-width: 760px) {
+  .agent-modal-backdrop { align-items: flex-end; padding: 0; }
+  .agent-modal { max-width: 100%; border-radius: 18px 18px 0 0; }
+  .agent-modal-actions .agent-primary-button { min-width: 120px; min-height: 40px; }
 }

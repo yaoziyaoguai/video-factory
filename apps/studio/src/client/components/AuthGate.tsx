@@ -2,7 +2,9 @@ import { LoaderCircle } from "lucide-react";
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { authApi, AuthRequestError, clearInitialBootstrap, subscribeToAuthenticationLoss, type StudioAuthSession } from "../auth-api.js";
 
-const LoginScreen = lazy(() => import("./LoginScreen.js"));
+const loadLoginScreen = () => import("./LoginScreen.js");
+const LoginScreen = lazy(loadLoginScreen);
+if (import.meta.env.MODE === "test") void loadLoginScreen();
 
 interface AuthenticatedStudio {
   username?: string;
@@ -63,7 +65,7 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
     return (
       <main className="auth-stage">
         <section className="auth-panel auth-error-panel">
-          <span className="auth-mark">f.</span>
+          <span className="auth-mark">F</span>
           <h1>暂时无法进入创作台</h1>
           <p>{loadError}</p>
           <button className="button button-primary" type="button" onClick={() => void load()}>重新连接</button>

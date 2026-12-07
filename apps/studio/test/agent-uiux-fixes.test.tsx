@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authApi, clearInitialBootstrap } from "../src/client/auth-api.js";
+import { setStudioTheme } from "../src/client/theme.js";
 import LoginScreen from "../src/client/components/LoginScreen.js";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { WorkLibrary } from "../src/client/agent/WorkLibrary.js";
@@ -244,5 +245,75 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
     await user.type(screen.getByRole("searchbox", { name: "搜索作品库" }), "竹林");
     expect(screen.getByText("显示 1 / 2 件")).toBeVisible();
     expect(screen.queryByText("阿尔卑斯日出")).toBeNull();
+  });
+
+  it("斜杠 `/` Skill 菜单支持键盘方向键与 Enter 选中而不误发消息，Esc 关闭后可正常发送", async () => {
+    const user = userEvent.setup();
+    const conv = makeConv("cnv-slash", "斜杠技能测试");
+    const bootstrapWithSkills: Bootstrap = {
+      ...BOOTSTRAP,
+      skills: [
+        { id: "storyboard", name: "分镜脚本", description: "拆解分镜" },
+        { id: "short-drama", name: "情感短剧", description: "编排短剧" },
+      ],
+    };
+    const postedMessages: string[] = [];
+
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/agent/v1/bootstrap")) return Promise.resolve(jsonResponse(bootstrapWithSkills));
+      if (url.endsWith("/api/agent/v1/conversations") && method === "GET") return Promise.resolve(jsonResponse({ items: [conv], nextCursor: null, watermark: "w" }));
+      if (url.includes("/conversations/cnv-slash/snapshot")) return Promise.resolve(jsonResponse(makeSnapshot(conv)));
+      if (url.includes("/conversations/cnv-slash/messages") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+        postedMessages.push(body.text ?? "");
+        return Promise.resolve(jsonResponse({ requestId: "req-1", messageId: "msg-1", queued: false }, 202));
+      }
+      return Promise.resolve(jsonResponse({}));
+    }));
+
+    render(
+      <MemoryRouter initialEntries={["/agent/cnv-slash"]}>
+        <Routes>
+          <Route path="/agent/:conversationId" element={<AgentWorkbench />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const textarea = await screen.findByRole("textbox", { name: "消息输入" });
+    await user.type(textarea, "/");
+    expect(screen.getByRole("listbox", { name: "快捷选择 Skill" })).toBeVisible();
+
+    // 方向键下移到第二项并按 Enter 确认：应选中 Skill 且清空输入框，不触发 POST /messages
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(screen.getByRole("combobox", { name: "指定 Skill" })).toHaveValue("short-drama");
+    expect(textarea).toHaveValue("");
+    expect(postedMessages).toEqual([]);
+
+    // Esc 关闭弹层后，按 Enter 可正常发送文本
+    await user.type(textarea, "/story");
+    expect(screen.getByRole("listbox", { name: "快捷选择 Skill" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox", { name: "快捷选择 Skill" })).toBeNull();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(postedMessages).toEqual(["/story"]));
+  });
+
+  it("双主题切换同步更新 data-theme 与 meta[name=theme-color]", () => {
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (!meta) {
+      meta = document.createElement("meta");
+      meta.name = "theme-color";
+      meta.content = "#08090a";
+      document.head.appendChild(meta);
+    }
+    setStudioTheme("light");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+    expect(meta.getAttribute("content")).toBe("#fafafa");
+
+    setStudioTheme("dark");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    expect(meta.getAttribute("content")).toBe("#08090a");
   });
 });

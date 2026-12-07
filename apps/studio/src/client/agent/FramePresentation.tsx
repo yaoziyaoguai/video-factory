@@ -41,7 +41,7 @@ export function FrameWelcome({ simulated = false, onChoose }: { simulated?: bool
   </div>;
 }
 
-// 切换已有会话快照未落定前的轻量纸面骨架：避免短暂误闪欢迎页或空作品中心。
+// 切换已有会话快照未落定前的轻量骨架：避免短暂误闪欢迎页或空作品中心。
 export function ConversationSkeleton() {
   return <div className="agent-skeleton-thread" role="status" aria-label="正在加载会话内容">
     <span className="agent-skeleton-line w-40" />
@@ -59,33 +59,29 @@ export function StageSkeleton() {
   </div>;
 }
 
-// 空态是编辑部接触印相单：三帧分别隐喻"脚本结构线 → 画面构图景别 → 时间线声画成片"。
-// 纯装饰 SVG（≤35 节点、零位图），点阵与图注排版由 CSS 承担。
+// 空态时间线监视舱：三帧现代分镜与音画波形示意（零点阵背景、零复古纸边）。
 export function FrameEmptyPreview() {
   return <div className="agent-empty-workspace">
     <div className="agent-empty-visual" aria-hidden="true">
       <svg className="agent-contact-sheet" viewBox="0 0 360 118">
-        <rect className="sheet-base" x="2" y="2" width="356" height="114" rx="10" />
+        <rect className="sheet-base" x="2" y="2" width="356" height="114" rx="12" />
         <g className="sheet-frame">
-          <rect x="16" y="16" width="100" height="56" rx="3" />
-          <path className="sheet-glyph" d="M26 30h80M26 42h62M26 54h70" />
-          <text x="16" y="86">FRAME 01A</text>
+          <rect x="16" y="18" width="100" height="56" rx="5" />
+          <path className="sheet-glyph" d="M26 32h72M26 44h52M26 56h64" />
+          <text x="16" y="92">01 · SCRIPT</text>
         </g>
         <g className="sheet-frame">
-          <rect x="130" y="16" width="100" height="56" rx="3" />
-          <path className="sheet-glyph" d="M130 54h100" />
-          <circle className="sheet-glyph" cx="208" cy="30" r="5" />
-          <rect className="sheet-subject" x="150" y="34" width="24" height="16" rx="2" />
-          <text x="130" y="86">FRAME 02A</text>
+          <rect x="130" y="18" width="100" height="56" rx="5" />
+          <path className="sheet-glyph" d="M130 56h100" />
+          <circle className="sheet-glyph" cx="208" cy="32" r="5" />
+          <rect className="sheet-subject" x="148" y="34" width="28" height="18" rx="3" />
+          <text x="130" y="92">02 · SCENE</text>
         </g>
         <g className="sheet-frame">
-          <rect x="244" y="16" width="100" height="56" rx="3" />
-          <path className="sheet-glyph" d="M254 56V40h8v16h8V30h8v26h8V44h8v12h8V28h8v28h8V42h8v14h8V34h8v22" />
-          <text x="244" y="86">FRAME 03A</text>
+          <rect x="244" y="18" width="100" height="56" rx="5" />
+          <path className="sheet-glyph" d="M254 58V42h7v16h7V32h7v26h7V45h7v13h7V30h7v28h7V43h7v15h7V36h7v22" />
+          <text x="244" y="92">03 · TIMELINE</text>
         </g>
-        <path className="sheet-mark" d="M14 8v12M8 14h12M346 8v12M340 14h12M14 98v12M8 104h12M346 98v12M340 104h12" />
-        {/* B13-POLISH-06 胶片齿孔：单条 path 双子路径 + dasharray 零 DOM 成本还原片基穿孔。 */}
-        <path className="sheet-sprocket" d="M28 8h304M28 110h304" strokeDasharray="7 9" />
       </svg>
     </div>
     <span className="agent-empty-divider" aria-hidden="true" />

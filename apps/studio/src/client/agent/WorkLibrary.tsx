@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
+import { motion } from "motion/react";
 import { ArrowLeft, ArrowUpRight, Search, X } from "lucide-react";
 import { agentApi, type ArtifactRevision, type LibraryVideo } from "./api.js";
 import type { ContentSource, LibraryMaterial, LibraryProjectFile, ReviewInput } from "../../shared/agent/generated/contracts.js";
@@ -148,11 +149,32 @@ function LibraryRow({ entry, index, revisions, onRevisionLoaded, onOpen }: {
   onRevisionLoaded: (revision: ArtifactRevision) => void; onOpen: () => void;
 }) {
   const [element, visible] = useNearViewport<HTMLButtonElement>();
+  const [hovered, setHovered] = useState(false);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimer.current !== null) {
+      clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+  }, []);
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
   const eager = index < 9;
   const { revision, error } = useStageRevision(eager || visible ? entry.video : null, revisions, onRevisionLoaded);
   const coverSource: ContentSource = { kind: "artifact_revision", artifactId: entry.video.artifactId, revisionId: entry.video.revisionId, digest: "" };
-  return <button ref={element} type="button" className="agent-library-item" onClick={onOpen}>
-    <span className="agent-library-thumb"><RevisionCover revision={revision} source={coverSource} eager={eager} unavailable={Boolean(error)} /></span>
+  return <button
+    ref={element}
+    type="button"
+    className="agent-library-item"
+    onPointerEnter={event => {
+      // 仅桌面鼠标悬停超过 220ms 才挂载视频预览，避免快速扫过列表或触屏点击并发拉取大量 MP4。
+      if (event.pointerType !== "mouse") return;
+      clearHoverTimer();
+      hoverTimer.current = setTimeout(() => { hoverTimer.current = null; setHovered(true); }, 220);
+    }}
+    onPointerLeave={() => { clearHoverTimer(); setHovered(false); }}
+    onClick={onOpen}
+  >
+    <span className="agent-library-thumb"><RevisionCover revision={revision} source={coverSource} eager={eager} unavailable={Boolean(error)} hoverPreview={hovered} /></span>
     <span className="agent-library-meta"><strong>{entry.title}</strong><small>{revision ? `v${revision.revisionNumber} · ` : ""}定稿于 {formatFinalized(entry.finalizedAt)}</small><ArrowUpRight /></span>
   </button>;
 }
@@ -402,7 +424,7 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   };
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <div className="agent-modal agent-library-picker" role="dialog" aria-modal="true" aria-labelledby="agent-library-picker-title" ref={dialog} onKeyDown={onKeyDown}>
+    <motion.div className="agent-modal agent-library-picker" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="agent-library-picker-title" ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id="agent-library-picker-title">从作品库选择</h3><p>勾选只加入当前输入草稿，随下一条消息带入，不会自动发送</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭作品库选择" autoFocus onClick={onClose}><X aria-hidden="true" /></button>
@@ -434,6 +456,6 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
         <button type="button" className="agent-secondary-button" onClick={onClose}>取消</button>
         <button type="button" className="agent-primary-button" disabled={!picks.length} onClick={() => { onConfirm(picks); onClose(); }}>加入输入框{picks.length ? `（${picks.length}）` : ""}</button>
       </footer>
-    </div>
+    </motion.div>
   </div>;
 }
