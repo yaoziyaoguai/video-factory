@@ -2,9 +2,7 @@ import { LoaderCircle } from "lucide-react";
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { authApi, AuthRequestError, clearInitialBootstrap, subscribeToAuthenticationLoss, type StudioAuthSession } from "../auth-api.js";
 
-const loadLoginScreen = () => import("./LoginScreen.js");
-const LoginScreen = lazy(loadLoginScreen);
-if (import.meta.env.MODE === "test") void loadLoginScreen();
+const LoginScreen = lazy(() => import("./LoginScreen.js"));
 
 interface AuthenticatedStudio {
   username?: string;

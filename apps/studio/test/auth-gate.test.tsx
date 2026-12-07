@@ -1,12 +1,17 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { authApi, clearInitialBootstrap, notifyAuthenticationLoss, takeInitialBootstrap } from "../src/client/auth-api.js";
 import { agentApi, type Bootstrap } from "../src/client/agent/api.js";
 import { AuthGate } from "../src/client/components/AuthGate.js";
 import { loadDraft, saveDraft } from "../src/client/agent/workspace-state.js";
 
 describe("AuthGate", () => {
+  // 预热懒加载 LoginScreen（含 motion/react），避免高并发 Vitest 下首条 findByRole 在 1s 默认超时前仍停在 Suspense fallback。
+  beforeAll(async () => {
+    await import("../src/client/components/LoginScreen.js");
+  });
+
   afterEach(() => {
     clearInitialBootstrap();
     vi.useRealTimers();

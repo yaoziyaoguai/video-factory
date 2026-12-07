@@ -154,8 +154,8 @@
   inset: 0 auto 0 var(--rail-width);
   width: min(276px, 74vw);
   background: var(--frame-floating);
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
   border-right: 1px solid var(--frame-line);
   padding: 16px 12px;
   display: flex;

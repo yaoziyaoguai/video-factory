@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -285,8 +285,10 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
     await user.type(textarea, "/");
     expect(screen.getByRole("listbox", { name: "快捷选择 Skill" })).toBeVisible();
 
-    // 方向键下移到第二项并按 Enter 确认：应选中 Skill 且清空输入框，不触发 POST /messages
+    // 方向键下移到第二项并按 Enter 确认：应选中 Skill 且清空输入框，不触发 POST /messages；
+    // 即使浏览器随后紧跟补发一次残留换行输入，也必须被屏蔽，紧接着再键入 / 仍可重新唤起菜单。
     await user.keyboard("{ArrowDown}{Enter}");
+    fireEvent.change(textarea, { target: { value: "\n" } });
     expect(screen.getByRole("combobox", { name: "指定 Skill" })).toHaveValue("short-drama");
     expect(textarea).toHaveValue("");
     expect(postedMessages).toEqual([]);
