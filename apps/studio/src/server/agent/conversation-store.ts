@@ -17,6 +17,7 @@ export interface ConversationRow {
   pi_session_id: string;
   pi_checkpoint_json: string | null;
   pi_needs_recovery: number;
+  archived_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -149,21 +150,47 @@ export function renameConversationRow(
   return getConversation(db, ownerId, conversationId)!;
 }
 
+export function archiveConversationRow(
+  db: AgentDatabase,
+  now: string,
+  ownerId: string,
+  conversationId: string,
+): ConversationRow {
+  const conversation = requireConversation(db, ownerId, conversationId);
+  if (conversation.archived_at) return conversation;
+  const activeReq = stmt(
+    db,
+    "SELECT 1 FROM requests WHERE conversation_id = ? AND state IN ('queued', 'running') LIMIT 1",
+  ).get(conversationId);
+  const activeRun = stmt(
+    db,
+    "SELECT 1 FROM production_runs WHERE conversation_id = ? AND state NOT IN ('succeeded', 'failed', 'cancelled') LIMIT 1",
+  ).get(conversationId);
+  if (activeReq || activeRun) {
+    throw new AgentError("RUN_BUSY", "这个会话还有进行中的请求或制作，请先停止后再删除。");
+  }
+  stmt(
+    db,
+    "UPDATE conversations SET archived_at = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND owner_id = ?",
+  ).run(now, now, conversationId, ownerId);
+  return getConversation(db, ownerId, conversationId)!;
+}
+
 export function touchConversation(db: AgentDatabase, now: string, conversationId: string): void {
   stmt(db, "UPDATE conversations SET updated_at = ? WHERE id = ?").run(now, conversationId);
 }
 
 export function listConversations(db: AgentDatabase, ownerId: string, limit: number, beforeSeq?: number): ConversationRow[] {
   const sql = beforeSeq === undefined
-    ? "SELECT * FROM conversations WHERE owner_id = ? ORDER BY created_seq DESC LIMIT ?"
-    : "SELECT * FROM conversations WHERE owner_id = ? AND created_seq < ? ORDER BY created_seq DESC LIMIT ?";
+    ? "SELECT * FROM conversations WHERE owner_id = ? AND archived_at IS NULL ORDER BY created_seq DESC LIMIT ?"
+    : "SELECT * FROM conversations WHERE owner_id = ? AND archived_at IS NULL AND created_seq < ? ORDER BY created_seq DESC LIMIT ?";
   return (beforeSeq === undefined
     ? stmt(db, sql).all(ownerId, limit)
     : stmt(db, sql).all(ownerId, beforeSeq, limit)) as ConversationRow[];
 }
 
 export function maxConversationSeq(db: AgentDatabase, ownerId: string): number {
-  const row = stmt(db, "SELECT COALESCE(MAX(created_seq), 0) AS seq FROM conversations WHERE owner_id = ?").get(ownerId) as { seq: number };
+  const row = stmt(db, "SELECT COALESCE(MAX(created_seq), 0) AS seq FROM conversations WHERE owner_id = ? AND archived_at IS NULL").get(ownerId) as { seq: number };
   return row.seq;
 }
 

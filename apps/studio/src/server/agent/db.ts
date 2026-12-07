@@ -955,6 +955,14 @@ export const MIGRATIONS: readonly {
     `CREATE INDEX IF NOT EXISTS idx_production_operations_run ON production_operations(run_id)`,
     `CREATE INDEX IF NOT EXISTS idx_work_confirmations_finalize ON work_review_confirmations(work_id, owner_id, created_at) WHERE subject_scope = 'work_item' AND action = 'finalize_video'`,
   ] },
+  { version: 39, statements: [], data: db => {
+    // 会话软归档：从侧栏列表隐藏无用/测试会话，同时保留作品库定稿溯源与账单外键完整。
+    const columns = db.prepare("PRAGMA table_info(conversations)").all() as { name: string }[];
+    if (!columns.some(column => column.name === "archived_at")) {
+      db.exec("ALTER TABLE conversations ADD COLUMN archived_at TEXT");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_owner_active ON conversations(owner_id, created_seq DESC) WHERE archived_at IS NULL");
+  } },
 ];
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {

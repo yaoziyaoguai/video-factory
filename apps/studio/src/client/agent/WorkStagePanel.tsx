@@ -365,6 +365,27 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
   useEffect(() => { setCompareOpen(false); playbackTime.current = playbackPositions.get(playbackKey) ?? 0; }, [playbackKey, playbackPositions]);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const feedbackTrigger = useRef<HTMLButtonElement>(null);
+  const moreMenuRef = useRef<HTMLDetailsElement>(null);
+  const closeMoreMenu = () => { if (moreMenuRef.current) moreMenuRef.current.open = false; };
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      const menu = moreMenuRef.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && moreMenuRef.current?.open) {
+        event.stopPropagation();
+        moreMenuRef.current.open = false;
+        moreMenuRef.current.querySelector("summary")?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
   const onToggleFeedback = () => { setFeedbackOpen(true); requestAnimationFrame(() => feedbackInput.current?.focus()); };
   const closeFeedback = () => { setFeedbackOpen(false); feedbackTrigger.current?.focus(); };
   const [previousSelected, setPreviousSelected] = useState(false);
@@ -487,26 +508,31 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
     onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
     onClick={event => { if (event.detail < 2) void confirmItem("finalize_video", `以这版「${item.label}」定稿。`); }}>{revision ? `以 v${revision.revisionNumber} 定稿并入库` : "定稿并入库"}</button> : null;
 
+  const feedbackVersionTag = revision && !item.label.includes(`v${revision.revisionNumber}`) ? ` v${revision.revisionNumber}` : "";
+
   return <article className="agent-review-item" id={`review-item-${work.id}-${group.id}-${item.id}`} tabIndex={-1} data-compact-feedback={feedbackOpen || undefined} data-approved={draftApproved || undefined} data-pending={!draftApproved && draft != null || undefined} data-settling={approvalSettling || undefined}>
     <header>
       <h4>{item.label}</h4>
       {displayedSource?.kind === "artifact_revision" ? <span className="agent-review-version">v{shown?.revisionNumber ?? "…"}</span> : null}
       <span className="agent-stage-state">{hearingPrevious ? "上一版 · 对照试听" : statusLabel}</span>
       {groupPicker}
-      {revision?.baseRevisionId ? <button type="button" className="agent-version-compare-toggle" aria-expanded={compareOpen} onClick={() => { if (hearingPrevious) switchCut(false); setCompareOpen(value => !value); }}><Columns2 />{compareOpen ? "收起对比" : "比较版本"}</button> : null}
-      <details className="agent-review-more"><summary aria-label="更多审阅操作"><Ellipsis /></summary><div>
-        {draft && item.role === "video" && !finalizedCurrent ? <button type="button" disabled={groupBusy || approvalSettling || viewingOld || !currentRead} aria-label={`以这版「${item.label}」定稿并入库`} onClick={() => void confirmItem("finalize_video", `以这版「${item.label}」定稿。`)}>定稿并入库</button> : null}
-        {item.role === "clip" && !viewingOld && draft?.kind === "artifact_revision" && revision?.content.format === "media" && revision.content.mimeType.startsWith("video/") ? <button type="button" disabled={groupBusy || hearingPrevious} aria-label={`以这版「${item.label}」定稿并入库`} onClick={() => void onAdoptPreview(work, group, item, { artifactId: draft.artifactId, revisionId: draft.revisionId })}>以这版定稿并入库</button> : null}
-        {revision?.baseRevisionId ? <button type="button" onClick={() => onViewingRevision({ artifactId: revision.artifactId, revisionId: revision.baseRevisionId! })}>看上一版</button> : null}
-        {hasGroupEntries ? <button type="button" disabled={groupBusy || hearingPrevious || approvalSettling || Boolean(groupUnread.length)} onClick={async () => {
-          setApprovalSettling(true);
-          if (!await onApproveGroup()) { setApprovalSettling(false); return; }
-          approvalCompletedAt.current = performance.now();
-          approvalTimer.current = setTimeout(() => setApprovalSettling(false), 500);
-        }}>认可整组</button> : null}
-        {groupUnread.length ? <span className="agent-stage-muted">{groupUnread.join("；")}</span> : null}
-        <span className="agent-stage-muted">认可、继续与定稿分别操作</span>
-      </div></details>
+      <div className="agent-review-header-tools">
+        {revision?.baseRevisionId ? <button type="button" className="agent-version-compare-toggle" aria-expanded={compareOpen} onClick={() => { if (hearingPrevious) switchCut(false); setCompareOpen(value => !value); }}><Columns2 />{compareOpen ? "收起对比" : "比较版本"}</button> : null}
+        <details className="agent-review-more" ref={moreMenuRef}><summary aria-label="更多审阅操作"><Ellipsis /></summary><div>
+          {draft && item.role === "video" && !finalizedCurrent ? <button type="button" disabled={groupBusy || approvalSettling || viewingOld || !currentRead} aria-label={`以这版「${item.label}」定稿并入库`} onClick={() => { closeMoreMenu(); void confirmItem("finalize_video", `以这版「${item.label}」定稿。`); }}>定稿并入库</button> : null}
+          {item.role === "clip" && !viewingOld && draft?.kind === "artifact_revision" && revision?.content.format === "media" && revision.content.mimeType.startsWith("video/") ? <button type="button" disabled={groupBusy || hearingPrevious} aria-label={`以这版「${item.label}」定稿并入库`} onClick={() => { closeMoreMenu(); void onAdoptPreview(work, group, item, { artifactId: draft.artifactId, revisionId: draft.revisionId }); }}>以这版定稿并入库</button> : null}
+          {revision?.baseRevisionId ? <button type="button" onClick={() => { closeMoreMenu(); onViewingRevision({ artifactId: revision.artifactId, revisionId: revision.baseRevisionId! }); }}>看上一版</button> : null}
+          {hasGroupEntries ? <button type="button" disabled={groupBusy || hearingPrevious || approvalSettling || Boolean(groupUnread.length)} onClick={async () => {
+            closeMoreMenu();
+            setApprovalSettling(true);
+            if (!await onApproveGroup()) { setApprovalSettling(false); return; }
+            approvalCompletedAt.current = performance.now();
+            approvalTimer.current = setTimeout(() => setApprovalSettling(false), 500);
+          }}>认可整组</button> : null}
+          {groupUnread.length ? <span className="agent-stage-muted">{groupUnread.join("；")}</span> : null}
+          <span className="agent-stage-muted">认可、继续与定稿分别操作</span>
+        </div></details>
+      </div>
     </header>
     <div className="agent-review-content agent-work-draft-scroll" data-synced={synced || undefined} data-history={viewingOld || undefined}>
     {!draft ? <div className="agent-stage-empty">等待 Frame 交付这份内容。</div> : <>
@@ -594,7 +620,7 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
           ? `正在对照 v${previous.revision?.revisionNumber ?? "…"} 试听，意见将绑定到当前版 v${revision?.revisionNumber ?? "…"}`
           : viewingOld && feedbackSegment
           ? `正在查看 v${revision?.revisionNumber ?? "…"} 的片段，意见记录到「${work.title}」${item.label}的当前${draftRef && revisions[`${draftRef.artifactId}:${draftRef.revisionId}`] ? ` v${revisions[`${draftRef.artifactId}:${draftRef.revisionId}`]!.revisionNumber}` : "稿"}`
-          : `给「${work.title}」${item.label}${revision ? ` v${revision.revisionNumber}` : ""}提意见`}
+          : `给「${work.title}」${item.label}${feedbackVersionTag} 提意见`}
           <textarea ref={feedbackInput} readOnly={feedbackReadOnly} value={feedbackText} onChange={event => { if (feedbackSubmitTarget && !feedbackReadOnly) feedback.edit(feedbackSubmitTarget, event.target.value); }} placeholder="写下这版需要调整的地方…" aria-label="意见" />
         </label>
         {feedbackReadOnly ? <p>旧稿意见仅供查看，可以复制后继续讨论。</p> : feedbackText.trim() ? <p>意见尚未发送；认可和继续不会提交这份草稿。</p> : null}

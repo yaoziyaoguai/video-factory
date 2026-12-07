@@ -32,13 +32,30 @@ export function FrameWelcome({ simulated = false, onChoose }: { simulated?: bool
     "我想做一条视频，先一起聊聊想法", "帮我写三种不同方向的 Prompt，先不要制作", "聊聊今天感兴趣的事"];
   return <div className="agent-welcome">
     <span className="agent-intro-mark"><Sparkles aria-hidden="true" /></span>
-    <span className="agent-eyebrow">FRAME STUDIO · 创作对话</span>
     <h2>今天，想一起做些什么？</h2>
     <p>聊想法、看作品、改一改。<br />事情可以一件件来，也可以交错着做。</p>
     <div className="agent-examples">{examples.map((text, index) => <button type="button" key={text} onClick={() => onChoose(text)}>
       <span className="agent-example-index" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
       <span>{text}</span><ChevronRight aria-hidden="true" />
     </button>)}</div>
+  </div>;
+}
+
+// 切换已有会话快照未落定前的轻量纸面骨架：避免短暂误闪欢迎页或空作品中心。
+export function ConversationSkeleton() {
+  return <div className="agent-skeleton-thread" role="status" aria-label="正在加载会话内容">
+    <span className="agent-skeleton-line w-40" />
+    <span className="agent-skeleton-bubble" />
+    <span className="agent-skeleton-line w-75" />
+    <span className="agent-skeleton-line w-60" />
+  </div>;
+}
+
+export function StageSkeleton() {
+  return <div className="agent-skeleton-stage" role="status" aria-label="正在加载作品区">
+    <div className="agent-skeleton-bar" />
+    <div className="agent-skeleton-card" />
+    <div className="agent-skeleton-card short" />
   </div>;
 }
 

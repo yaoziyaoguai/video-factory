@@ -27,11 +27,28 @@ export default function LoginScreen({ onAuthenticated, notice }: { notice: strin
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const username = String(form.get("username") ?? "").trim();
+    const password = String(form.get("password") ?? "");
+    if (!username && !password) {
+      setError("请输入用户名和密码。");
+      event.currentTarget.querySelector<HTMLInputElement>("#auth-username")?.focus();
+      return;
+    }
+    if (!username) {
+      setError("请输入用户名。");
+      event.currentTarget.querySelector<HTMLInputElement>("#auth-username")?.focus();
+      return;
+    }
+    if (!password) {
+      setError("请输入密码。");
+      event.currentTarget.querySelector<HTMLInputElement>("#auth-password")?.focus();
+      return;
+    }
     setPending(true);
     setError("");
-    const form = new FormData(event.currentTarget);
     try {
-      onAuthenticated(await authApi.login(String(form.get("username") ?? ""), String(form.get("password") ?? "")));
+      onAuthenticated(await authApi.login(username, password));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "登录失败，请重试。");
     } finally {
@@ -44,13 +61,9 @@ export default function LoginScreen({ onAuthenticated, notice }: { notice: strin
       <LoginFilm />
       <section className="auth-panel" aria-labelledby="auth-title">
         <div className="auth-sheet">
-          <div className="auth-kicker" aria-hidden="true">
-            <span className="auth-kicker-dot" />
-            <span>FRAME ATELIER</span>
-          </div>
           <h1 id="auth-title">回到创作现场</h1>
           {notice && <p className="auth-error" role="status">{notice}</p>}
-          <form className="auth-form" onSubmit={event => void submit(event)}>
+          <form className="auth-form" noValidate onSubmit={event => void submit(event)}>
             <div className="auth-field">
               <label htmlFor="auth-username">用户名</label>
               <input id="auth-username" name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} required autoFocus />

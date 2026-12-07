@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, ArrowUpRight, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Search, X } from "lucide-react";
 import { agentApi, type ArtifactRevision, type LibraryVideo } from "./api.js";
 import type { ContentSource, LibraryMaterial, LibraryProjectFile, ReviewInput } from "../../shared/agent/generated/contracts.js";
 import type { LibraryPick } from "./workspace-state.js";
@@ -77,6 +77,8 @@ export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: Lib
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState("");
   const [openRevisionId, setOpenRevisionId] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [sortBy, setSortBy] = useState<"recent" | "title">("recent");
   const [revisionCache, setRevisionCache] = useState<Record<string, ArtifactRevision>>({});
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
@@ -104,15 +106,38 @@ export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: Lib
     finally { setLoadingMore(false); }
   };
 
+  const filteredItems = useMemo(() => {
+    const needle = query.trim().toLocaleLowerCase();
+    const matched = needle
+      ? load.items.filter(item => item.title.toLocaleLowerCase().includes(needle))
+      : load.items;
+    if (sortBy === "title") {
+      return [...matched].sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
+    }
+    return matched;
+  }, [load.items, query, sortBy]);
+
   const open = load.items.find(item => item.video.revisionId === openRevisionId) ?? null;
   if (open) return <LibraryDetail entry={open} bringTarget={bringTarget} onBringIn={onBringIn} onBack={() => setOpenRevisionId(null)} revisions={revisionCache} onRevisionLoaded={cacheRevision} />;
 
   return <div className="agent-library">
+    {load.phase === "ready" && load.items.length > 0 ? <div className="agent-library-toolbar">
+      <span className="agent-library-count">{filteredItems.length === load.items.length ? `${load.items.length} 件定稿作品` : `显示 ${filteredItems.length} / ${load.items.length} 件`}</span>
+      <div className="agent-library-controls">
+        <label className="agent-library-search"><Search aria-hidden="true" /><input type="search" aria-label="搜索作品库" placeholder="搜索作品标题…" value={query} onChange={event => setQuery(event.target.value)} />{query ? <button type="button" aria-label="清除作品搜索" onClick={() => setQuery("")}><X /></button> : null}</label>
+        <select aria-label="排序方式" value={sortBy} onChange={event => setSortBy(event.target.value as "recent" | "title")}>
+          <option value="recent">按定稿时间</option>
+          <option value="title">按标题排序</option>
+        </select>
+      </div>
+    </div> : null}
     {load.phase === "loading" ? <p className="agent-stage-muted">正在读取作品库…</p> : null}
     {load.phase === "failed" ? <p className="agent-field-error" role="alert">作品库读取失败，请刷新页面重试。</p> : null}
     {load.phase === "ready" && !load.items.length
       ? <p className="agent-stage-muted">还没有定稿的视频。在对话里以某一版成片定稿后，它会出现在这里。</p> : null}
-    <div className="agent-library-shelf">{load.items.map((entry, index) => <LibraryRow key={entry.video.revisionId} index={index} entry={entry} revisions={revisionCache} onRevisionLoaded={cacheRevision} onOpen={() => setOpenRevisionId(entry.video.revisionId)} />)}</div>
+    {load.phase === "ready" && load.items.length > 0 && !filteredItems.length
+      ? <div className="agent-settings-empty"><Search aria-hidden="true" /><h3>没有匹配的定稿作品</h3><button type="button" className="agent-secondary-button" onClick={() => setQuery("")}>清除搜索</button></div> : null}
+    <div className="agent-library-shelf">{filteredItems.map((entry, index) => <LibraryRow key={entry.video.revisionId} index={index} entry={entry} revisions={revisionCache} onRevisionLoaded={cacheRevision} onOpen={() => setOpenRevisionId(entry.video.revisionId)} />)}</div>
     {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
     {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "更早的定稿"}</button> : null}
   </div>;
@@ -340,6 +365,7 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
   const [loadMoreError, setLoadMoreError] = useState("");
   const [openRevisionId, setOpenRevisionId] = useState<string | null>(null);
   const [pickedKeys, setPickedKeys] = useState<string[]>([]);
+  const [pickerQuery, setPickerQuery] = useState("");
   const dialog = useRef<HTMLDivElement>(null);
   const loadList = useCallback(async () => {
     setLoad({ phase: "loading", items: [], nextCursor: null });
@@ -389,11 +415,16 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
           : <p className="agent-stage-muted">这条定稿没有留存的素材或制作文件。</p>}
       </div>
       : load.phase === "ready" ? <div className="agent-library-picker-body">
-        {load.items.length ? <ul className="agent-library-picker-list">
-          {load.items.map(item => <li key={item.video.revisionId}><button type="button" onClick={() => setOpenRevisionId(item.video.revisionId)}>
-            <strong>{item.title}</strong><small>定稿于 {formatFinalized(item.finalizedAt)} · {item.materials.length} 项素材 · {item.projectFiles.length} 个制作文件</small>
-          </button></li>)}
-        </ul> : <p className="agent-stage-muted">还没有定稿的视频，暂时没有可带入的素材。</p>}
+        {load.items.length > 3 ? <label className="agent-library-search agent-picker-search"><Search aria-hidden="true" /><input type="search" aria-label="筛选定稿视频" placeholder="搜索定稿作品…" value={pickerQuery} onChange={event => setPickerQuery(event.target.value)} />{pickerQuery ? <button type="button" aria-label="清除搜索" onClick={() => setPickerQuery("")}><X /></button> : null}</label> : null}
+        {load.items.length ? (() => {
+          const needle = pickerQuery.trim().toLocaleLowerCase();
+          const rows = needle ? load.items.filter(item => item.title.toLocaleLowerCase().includes(needle)) : load.items;
+          return rows.length ? <ul className="agent-library-picker-list">
+            {rows.map(item => <li key={item.video.revisionId}><button type="button" onClick={() => setOpenRevisionId(item.video.revisionId)}>
+              <strong>{item.title}</strong><small>定稿于 {formatFinalized(item.finalizedAt)} · {item.materials.length} 项素材 · {item.projectFiles.length} 个制作文件</small>
+            </button></li>)}
+          </ul> : <p className="agent-stage-muted">没有匹配的定稿作品。</p>;
+        })() : <p className="agent-stage-muted">还没有定稿的视频，暂时没有可带入的素材。</p>}
         {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
         {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "更早的定稿"}</button> : null}
       </div>

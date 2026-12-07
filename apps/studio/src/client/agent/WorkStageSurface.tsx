@@ -8,7 +8,7 @@ import type {
 import type { FramePage } from "./frame-pages.js";
 import type { ReviewBuffers } from "./review-edits.js";
 import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
-import { ArtifactIcon, FrameEmptyPreview, stageOwnedLabel } from "./FramePresentation.js";
+import { ArtifactIcon, FrameEmptyPreview, StageSkeleton, stageOwnedLabel } from "./FramePresentation.js";
 import { ProposalCard, RevisionBody, RunCard } from "./ProductionCards.js";
 import { WorkCenter } from "./WorkCenter.js";
 import {
@@ -19,6 +19,7 @@ import {
 export interface WorkStageSurfaceProps {
   page: FramePage;
   conversationId: string | null;
+  conversationLoading?: boolean | undefined;
   storageOwner?: string | undefined;
   workMode: boolean;
   focusPreview: boolean;
@@ -105,7 +106,7 @@ export interface WorkStageSurfaceProps {
 }
 
 export function WorkStageSurface({
-  page, conversationId, storageOwner, workMode, focusPreview, focusButton, compactWork, chatHidden, chatUnread, compactProgress,
+  page, conversationId, conversationLoading = false, storageOwner, workMode, focusPreview, focusButton, compactWork, chatHidden, chatUnread, compactProgress,
   works, artifacts, runs, proposals, materialBatches, artifactCursor, proposalCursor, runCursor, workCursor,
   activeRequestId, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, selection, standaloneScript,
   viewingOldRevision, previewReadOnly, unresolvedVideo, lockedArtifacts, openBatchId, selectedWorkId, lastSelectedWorkId,
@@ -157,11 +158,11 @@ export function WorkStageSurface({
             onAdopt={onAdoptMaterial} adoptDisabled={materialAdoptDisabled} />
         </div>
       </article>
-      : !works.length ? <FrameEmptyPreview /> : null}
+      : !works.length ? (conversationLoading ? <StageSkeleton /> : <FrameEmptyPreview />) : null}
       {works.length ? <div style={{ display: "contents" }} hidden={!workMode}><WorkCenter key={conversationId} active={page === "chat" && workMode}
         toolbar={<div className="agent-center-tools">
           {compactProgress}
-          {runs.length ? <button type="button" className="agent-open-runs" title="制作记录" aria-label={`制作记录 · ${runs.length}`} onClick={() => onOpenRun(runs[0]!.id)}><Film /></button> : null}
+          {runs.length ? <button type="button" className="agent-open-runs" title={`制作记录 · ${runs.length}`} aria-label={`制作记录 · ${runs.length}`} onClick={() => onOpenRun(runs[0]!.id)}><Film /><span className="agent-open-runs-label">制作记录</span></button> : null}
           {compactWork && chatHidden ? <button type="button" className="agent-open-chat" aria-label={chatUnread ? "展开对话（有新回复）" : undefined} onClick={onShowChat}><MessageSquare />对话{chatUnread ? <span className="agent-chat-dot" aria-hidden="true" /> : null}</button> : null}
           {!compactWork ? focusButton : null}
         </div>}

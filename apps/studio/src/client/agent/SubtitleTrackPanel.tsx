@@ -71,8 +71,8 @@ export function SubtitleTrackPanel({ revision, track, editor }: { revision: Arti
             <div className="frame-caption-actions"><button type="button" disabled={edits.value.cues.length >= 10000} onClick={() => split(i)}><Scissors />在光标处断句</button>
               {next && next.speaker === cue.speaker ? <button type="button" onClick={() => merge(i)}>合并下一句</button> : null}</div></li>;
         })}</ol>
-        <div className="frame-caption-actions"><button type="submit" className="frame-edit-primary" disabled={!edits.dirty}>{command.busy ? "正在保存…" : "保存为新版本"}</button>
-          <button type="button" onClick={() => { setEditing(false); setPage(0); setProblem(""); }}>收起校对</button></div>
+        <div className="frame-caption-actions frame-caption-submit"><button type="submit" className="frame-edit-primary" disabled={!edits.dirty}>{command.busy ? "正在保存…" : "保存为新版本"}</button>
+          <button type="button" className="frame-caption-cancel" onClick={() => { setEditing(false); setPage(0); setProblem(""); }}>收起校对</button></div>
       </fieldset>
       {problem || command.error ? <p role="alert">{problem || command.error}</p> : null}
     </form> : <><div className="frame-caption-meta"><span>{subtitleStyles[track.stylePreset]}</span>{editor ? <button type="button" onClick={() => { setPage(0); setEditing(true); }}>{edits.dirty ? "继续校对字幕" : "校对字幕"}</button> : null}</div>
