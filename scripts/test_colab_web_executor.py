@@ -1196,6 +1196,48 @@ class ColabWebExecutorTest(unittest.TestCase):
             self.assertEqual(recovered["external_meta"]["allocation_refusals"], [{"gpu": "H100", "reason": "accelerator_rejected"}])
             drv_rec.run.assert_not_called()
 
+    def test_cmd_cancel_single_job_downloaded_releases_uncleaned_gpu(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="frame-colab-cancel-dl-") as directory:
+            root = pathlib.Path(directory)
+            db_path = root / "tasks.db"
+            colab.ensure_batch_schema(db_path)
+            ledger = colab.TaskLedger(db_path)
+            mp4 = root / "outputs" / "colab-ltx" / "att-dl-leak.mp4"
+            mp4.parent.mkdir(parents=True, exist_ok=True)
+            mp4.write_bytes(b"ftypmp42")
+            ledger.create_or_get(
+                task_id="att-dl-leak",
+                kind="colab_ltx_web",
+                idempotency_key="req-dl-leak",
+                request={"attempt_id": "att-dl-leak", "preset": "720p"},
+                external_meta={
+                    "session_name": "vf-single-dl",
+                    "confirmed_endpoint": "ep-single-dl",
+                    "runtime_cleaned": False,
+                    "gpu": "L4",
+                },
+            )
+            ledger.update("att-dl-leak", status="downloaded", local_file=mp4)
+
+            args = self.parser.parse_args(["cancel", "--state-dir", str(root), "--attempt-id", "att-dl-leak"])
+            drv = Mock(spec=colab.ColabCliDriver)
+            drv.stop_owned_session.return_value = {"runtime_cleaned": False, "error": "still stopping"}
+            with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, ledger, drv)):
+                unconfirmed = colab.cmd_cancel(args)
+            self.assertEqual(unconfirmed["state"], "unknown")
+            drv.stop_owned_session.assert_called_once_with("vf-single-dl", "ep-single-dl")
+
+            drv.reset_mock()
+            drv.stop_owned_session.return_value = {"runtime_cleaned": True, "release_ms": 42}
+            fake_facts = {"sha256": "deadbeef", "width": 1280, "height": 720, "duration_ms": 5000}
+            with patch.object(colab, "resolve_web_driver_and_ledger", return_value=(root, ledger, drv)), \
+                 patch.object(colab, "observe_delta_after_stop", return_value=0.05), \
+                 patch.object(colab, "verify_media_file", return_value=fake_facts):
+                settled = colab.cmd_cancel(args)
+            self.assertEqual(settled["state"], "succeeded")
+            drv.stop_owned_session.assert_called_once_with("vf-single-dl", "ep-single-dl")
+            self.assertTrue(ledger.get("att-dl-leak")["external_meta"]["runtime_cleaned"])
+
 
 if __name__ == "__main__":
     unittest.main()

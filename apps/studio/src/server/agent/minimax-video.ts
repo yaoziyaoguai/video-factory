@@ -12,7 +12,7 @@ import { attemptOutput, recordAttemptOutput, runRow } from "./production-store.j
 import { digestOf, type AgentClock } from "./util.js";
 import type { MiniMaxVideoProfile } from "./media-config.js";
 import {
-  aspectRatioMismatch, audioModeMismatch, durationMismatch, PortObservations, ProviderHttpError, providerRequestJson, settleDownloadedVideo, validateHttpUrl,
+  aspectRatioMismatch, audioModeMismatch, durationMismatch, PortObservations, ProviderHttpError, providerRequestJson, settleDownloadedVideo,
   withZeroCostBilling,
 } from "./media-port-support.js";
 
@@ -170,7 +170,7 @@ export class MiniMaxVideoPort implements MediaExecutionPort {
       db: this.db, blobs: this.blobs, observations: this.observations,
       attemptId: query.attemptId, runId: query.runId, operationId: query.operationId, providerTaskId: query.providerTaskId,
       attemptDir, finalFile: path.join(attemptDir, "download.mp4"),
-      ...(task ? { download: { url: validateHttpUrl(content?.url), fetchImpl: this.fetchImpl,
+      ...(task ? { download: { url: content?.url, fetchImpl: this.fetchImpl,
         downloadTimeoutMs: this.options.downloadTimeoutMs, maxDownloadBytes: this.options.maxDownloadBytes } } : {}),
       // 精确像素规格待账户样本核实；冻结的 16:9 比例仍必须在文件边界验收。
       validate: (facts, op) => aspectRatioMismatch(facts, op.parameters.aspectRatio)

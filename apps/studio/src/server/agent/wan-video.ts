@@ -12,7 +12,7 @@ import { attemptOutput, recordAttemptOutput, runRow } from "./production-store.j
 import { digestOf, type AgentClock } from "./util.js";
 import type { WanVideoProfile } from "./media-config.js";
 import {
-  aspectRatioMismatch, audioModeMismatch, durationMismatch, PortObservations, ProviderHttpError, providerRequestJson, settleDownloadedVideo, validateHttpUrl,
+  aspectRatioMismatch, audioModeMismatch, durationMismatch, PortObservations, ProviderHttpError, providerRequestJson, settleDownloadedVideo,
   withZeroCostBilling,
 } from "./media-port-support.js";
 
@@ -183,7 +183,7 @@ export class WanVideoPort implements MediaExecutionPort {
       db: this.db, blobs: this.blobs, observations: this.observations,
       attemptId: query.attemptId, runId: query.runId, operationId: query.operationId, providerTaskId: query.providerTaskId,
       attemptDir, finalFile: path.join(attemptDir, "download.mp4"),
-      ...(output ? { download: { url: validateHttpUrl(output.video_url), fetchImpl: this.fetchImpl,
+      ...(output ? { download: { url: output.video_url, fetchImpl: this.fetchImpl,
         downloadTimeoutMs: this.options.downloadTimeoutMs, maxDownloadBytes: this.options.maxDownloadBytes } } : {}),
       // 不猜 720P 的精确像素；冻结的画幅比例与新下载/完整文件恢复共用验收。
       validate: (facts, op) => aspectRatioMismatch(facts, op.parameters.aspectRatio)

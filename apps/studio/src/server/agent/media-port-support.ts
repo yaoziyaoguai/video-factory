@@ -10,7 +10,7 @@ import type { ProductionBlobs } from "./production-blobs.js";
 import { attemptOutput, completedUsage, recordAttemptOutput, runRow } from "./production-store.js";
 import { InvalidVideoFile, probeVideoFile, type VideoFileFacts } from "./media-probe.js";
 import { AgentError } from "./errors.js";
-import { assertPublicResolvedHost, isPrivateIpAddress, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
+import { openPinnedPublicDispatcher, type HostResolver } from "./network-policy.js";
 import { digestOf, type AgentClock } from "./util.js";
 
 // 供应商媒体端口共用的一次性收尾件：受控 HTTP、确定性下载与观测/收据工厂。
@@ -68,7 +68,7 @@ export async function providerRequestJson(method: "POST" | "GET", url: URL, apiK
   const timer = setTimeout(() => controller.abort(), options.requestTimeoutMs ?? 30_000);
   try {
     const response = await (options.fetchImpl ?? fetch)(url, {
-      method, signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
+      method, redirect: "error", signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
       headers: {
         Authorization: `Bearer ${apiKey}`,
         ...(body ? { "Content-Type": "application/json" } : {}),
@@ -124,20 +124,22 @@ export async function downloadToFile(fetchImpl: typeof fetch, url: URL, attemptD
   const controller = new AbortController();
   const limit = options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
   let received = 0;
+  const pinnedClosers: (() => Promise<void>)[] = [];
   const timer = setTimeout(() => controller.abort(), options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS);
   try {
-    const checkDownloadHost = async (hostname: string): Promise<void> => {
-      const bare = hostname.replace(/^\[|\]$/g, "");
-      if (fetchImpl === fetch || options.resolveHost) {
-        await assertPublicResolvedHost(hostname, options.resolveHost);
-      } else if (!privateNetworkAllowed() && isPrivateIpAddress(bare)) {
-        throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
-      }
+    const fetchPinned = async (targetUrl: URL): Promise<Response> => {
+      const pinned = await openPinnedPublicDispatcher(targetUrl, fetchImpl, { resolveHost: options.resolveHost });
+      pinnedClosers.push(pinned.close);
+      const init = {
+        signal: controller.signal,
+        redirect: "manual" as const,
+        ...(pinned.dispatcher ? { dispatcher: pinned.dispatcher } : {}),
+      };
+      return fetchImpl(targetUrl, init);
     };
     let current = url;
-    // 首跳与每次 3xx 跳转统一过安全边界，防止被控或自定义供应商直接返回内网/云元数据地址。
-    await checkDownloadHost(current.hostname);
-    let response = await fetchImpl(current, { signal: controller.signal, redirect: "manual" });
+    // 首跳与每次 3xx 跳转统一过安全边界并固定已核验 IP，防止被控或自定义供应商直接返回内网/云元数据地址或 DNS 重绑定。
+    let response = await fetchPinned(current);
     for (let hop = 0; REDIRECT_STATUSES.has(response.status); hop += 1) {
       const location = response.headers.get("location");
       await response.body?.cancel();
@@ -148,12 +150,15 @@ export async function downloadToFile(fetchImpl: typeof fetch, url: URL, attemptD
         throw new AgentError("FORBIDDEN", "下载跳转地址不是有效的 HTTP(S) 地址，已拒绝跟随。");
       }
       current = target;
-      await checkDownloadHost(current.hostname);
-      response = await fetchImpl(current, { signal: controller.signal, redirect: "manual" });
+      response = await fetchPinned(current);
     }
-    if (!response.ok || !response.body) throw new Error(`下载失败：HTTP ${response.status}`);
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error(`下载失败：HTTP ${response.status}`);
+    }
     const declared = Number(response.headers.get("content-length") ?? Number.NaN);
     if (Number.isSafeInteger(declared) && declared > limit) {
+      await response.body.cancel();
       throw new NonCompliantOutput(`文件超过大小上限（${declared} 字节）`);
     }
     const capped = Readable.fromWeb(response.body as import("node:stream/web").ReadableStream);
@@ -168,14 +173,24 @@ export async function downloadToFile(fetchImpl: typeof fetch, url: URL, attemptD
     throw error;
   } finally {
     clearTimeout(timer);
+    await Promise.allSettled(pinnedClosers.map(close => close()));
     await rm(temporary, { force: true });
   }
 }
 
 export function validateHttpUrl(value: unknown): URL {
-  const url = typeof value === "string" ? new URL(value) : null;
+  if (value instanceof URL) {
+    if (value.protocol !== "https:" && value.protocol !== "http:") {
+      throw new NonCompliantOutput("供应商返回的下载地址不是合法的 HTTP(S) URL");
+    }
+    return value;
+  }
+  let url: URL | null = null;
+  if (typeof value === "string") {
+    try { url = new URL(value); } catch { url = null; }
+  }
   if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
-    throw new Error("供应商返回的下载地址不是合法的 HTTP(S) URL");
+    throw new NonCompliantOutput("供应商返回的下载地址不是合法的 HTTP(S) URL");
   }
   return url;
 }
@@ -289,8 +304,8 @@ export interface SettleVideoParams {
   /** 确定性成品位置；与 attemptDir 配合恢复已下载文件。 */
   attemptDir: string;
   finalFile: string;
-  /** 供应商刚返回的下载地址；恢复已有文件时不传。 */
-  download?: { url: URL; fetchImpl: typeof fetch } & DownloadOptions;
+  /** 供应商刚返回的下载地址（支持直接传入原始值，在收尾边界按 NonCompliantOutput 校验）；恢复已有文件时不传。 */
+  download?: { url: unknown; fetchImpl: typeof fetch } & DownloadOptions;
   /** 冻结参数校验：返回不合规原因（完整文件已取得，判 failed），null 表示通过。 */
   validate: (facts: VideoFileFacts, op: Extract<OperationSpec, { kind: "video" }>) => string | null;
   /** 下载/探测暂时失败时保留任务与文件的 running 文案。 */
@@ -302,7 +317,8 @@ export async function settleDownloadedVideo(params: SettleVideoParams): Promise<
   const { db, blobs, observations } = params;
   try {
     if (params.download) {
-      await downloadToFile(params.download.fetchImpl, params.download.url, params.attemptDir, params.finalFile, params.download);
+      const validatedUrl = validateHttpUrl(params.download.url);
+      await downloadToFile(params.download.fetchImpl, validatedUrl, params.attemptDir, params.finalFile, params.download);
     }
     const facts = await probeVideoFile(params.finalFile);
     const row = db.prepare("SELECT spec_json FROM production_operations WHERE run_id=? AND id=?")

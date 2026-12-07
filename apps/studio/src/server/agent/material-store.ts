@@ -202,6 +202,14 @@ function provenanceOf(metadata: CandidateMetadata, acquiredAt: string): MediaPro
   };
 }
 
+function activeImportedBlob(
+  db: AgentDatabase,
+  blobId: string,
+): { digest: string; mime_type: MediaContent["mimeType"]; duration_ms: number | null } | undefined {
+  return db.prepare("SELECT digest, mime_type, duration_ms FROM production_blobs WHERE id=? AND purged_at IS NULL").get(blobId) as
+    { digest: string; mime_type: MediaContent["mimeType"]; duration_ms: number | null } | undefined;
+}
+
 function importResultOf(
   db: AgentDatabase, blobId: string, provenance: MediaProvenance, dimensions?: MaterialImportResult["dimensions"],
 ): MaterialImportResult {
@@ -239,7 +247,7 @@ export async function importMaterial(
     if (!source) throw new AgentError("NOT_FOUND", "没有找到这个素材的采用来源。");
     return source;
   };
-  if (row.imported_blob_id) {
+  if (row.imported_blob_id && activeImportedBlob(db, row.imported_blob_id)) {
     return importResultOf(db, row.imported_blob_id, adoptedSource(row.imported_blob_id), metadata.dimensions);
   }
   // 能力以候选行记录的来源为准：搜索时可用不代表采用时仍然启用。
@@ -272,7 +280,7 @@ export async function importMaterial(
     return blobs.withRegistration(scope.ownerId, scope.conversationId, (register): MaterialImportResult => {
       requireActive();
       const current = getCandidate(db, scope, candidateId);
-      if (current?.imported_blob_id) {
+      if (current?.imported_blob_id && activeImportedBlob(db, current.imported_blob_id)) {
         const adoptedMetadata = JSON.parse(current.metadata_json) as CandidateMetadata;
         return importResultOf(db, current.imported_blob_id, adoptedSource(current.imported_blob_id, adoptedMetadata), adoptedMetadata.dimensions);
       }

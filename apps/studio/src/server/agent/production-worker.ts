@@ -81,7 +81,7 @@ export class ProductionWorker {
     // 拆分 OR EXISTS 为走部分索引（idx_prod_runs_active / idx_ledger_obs_unapplied）的 UNION，避免扫描历史终态行。
     const requiresIdForAll = this.port.queryRequiresProviderTaskId && !this.port.queryRequiresProviderTaskIdFor;
     const idGate = requiresIdForAll ? "AND NOT (a.state='unknown' AND a.provider_task_id IS NULL)" : "";
-    const candidates = this.db.prepare(`SELECT r.* FROM production_runs r WHERE r.id IN (
+    const rawCandidates = this.db.prepare(`SELECT r.* FROM production_runs r WHERE r.id IN (
       SELECT id FROM production_runs
       WHERE state NOT IN ('succeeded','failed','cancelled') AND (lease_until IS NULL OR lease_until<=@now)
       UNION
@@ -95,7 +95,17 @@ export class ProductionWorker {
         AND NOT (a.state='unknown' AND a.provider_task_id IS NULL AND COALESCE((SELECT json_extract(l.observation_json,'$.recoveryExhausted')
           FROM ledger_observations l WHERE l.attempt_id=a.id AND l.applied=1 ORDER BY l.id DESC LIMIT 1),0)=1)
     ) AND (r.lease_until IS NULL OR r.lease_until<=@now)
-    ORDER BY COALESCE(r.lease_until,r.created_at), r.created_seq LIMIT 32`).all({ now: this.clock() }) as RunRow[];
+    ORDER BY CASE WHEN r.state NOT IN ('succeeded','failed','cancelled') THEN 0 ELSE 1 END, COALESCE(r.lease_until,r.created_at), r.created_seq LIMIT 32`).all({ now: this.clock() }) as RunRow[];
+    // 按冻结绑定过滤掉已终结且不再具备真实查询渠道的候选，避免多通道网关下对无解终态尝试触发 1Hz 空转与无效 epoch 递增。
+    const unappliedRunIds = rawCandidates.some(run => terminal(run.state))
+      ? new Set(
+          this.db.prepare("SELECT DISTINCT a.run_id FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id WHERE l.applied=0")
+            .pluck().all() as string[],
+        )
+      : null;
+    const candidates = rawCandidates.filter(run =>
+      !terminal(run.state) || (unappliedRunIds?.has(run.id) ?? false) || this.nextOperation(run) !== undefined,
+    );
     if (this.started) this.schedule(candidates.length || this.active.size ? (this.options.pollMs ?? 1000) : 30_000);
     if (!candidates.length) { await this.reconcileRunResources(); return; }
     // 本地并发1同时覆盖：本进程在途的渲染、以及跨重启尚未确认退出的本地尝试（收据缺失即占用）。

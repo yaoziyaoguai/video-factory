@@ -2416,6 +2416,31 @@ def cmd_cancel(args: argparse.Namespace) -> dict[str, Any]:
                     usage_before=read_batch_usage_before(db_path, meta["batch_id"]))
                 task = ledger.update(attempt_id, meta_patch={"runtime_cleaned": True, "release_ms": release["release_ms"],
                                      "observed_balance_delta_cu": observed})
+            elif not meta.get("runtime_cleaned") and str(meta.get("session_name") or "") != "sample-replay":
+                # 单镜任务下载后在释放前触发取消或崩溃：必须确认停掉归属 GPU 实例，避免泄露计费。
+                s_name = str(meta.get("session_name") or "")
+                s_ep = str(meta.get("confirmed_endpoint") or "")
+                if s_name and s_ep:
+                    stop_res = driver.stop_owned_session(s_name, s_ep)
+                    if not stop_res["runtime_cleaned"]:
+                        ledger.update(attempt_id, meta_patch=stop_res)
+                        return {
+                            "ok": True,
+                            "state": "unknown",
+                            "attemptId": attempt_id,
+                            "providerTaskId": provider_tid,
+                            "stableUnknown": True,
+                            "message": str(stop_res.get("error") or "本单已取回成片，但 GPU 释放仍待确认。"),
+                        }
+                    observed = observe_delta_after_stop(
+                        driver,
+                        runtime_cleaned=True,
+                        usage_before=meta.get("usage_before_cu"),
+                    )
+                    task = ledger.update(
+                        attempt_id,
+                        meta_patch={**stop_res, "observed_balance_delta_cu": observed},
+                    )
             facts = verify_media_file(local_f, "video")
             return {
                 "ok": True,
