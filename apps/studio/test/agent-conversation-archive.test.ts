@@ -120,4 +120,48 @@ test("Migration v39 与会话软归档：隐藏已归档会话、保持幂等、
     .pluck()
     .get(localConv.id);
   assert.equal(rowCount, 1);
+
+  // 回归：归档该用户最新（最大 created_seq）甚至全部会话后，再新建会话不得触发 UNIQUE(owner_id, created_seq) 冲突
+  const createAfterArchive = await runtime.app.inject({
+    method: "POST",
+    url: "/api/agent/v1/conversations",
+    headers: {
+      origin: "http://localhost:5173",
+      "x-video-factory-request": "studio",
+      "content-type": "application/json",
+    },
+    payload: { commandId: "cmd-local-after-archive", title: "归档后新建" },
+  });
+  assert.equal(createAfterArchive.statusCode, 201);
+  const recreated = createAfterArchive.json() as { id: string; title: string };
+  assert.equal(recreated.title, "归档后新建");
+
+  const localSeqs = runtime.database
+    .prepare("SELECT id, created_seq, archived_at FROM conversations WHERE owner_id = ? ORDER BY created_seq ASC")
+    .all("local-owner") as { id: string; created_seq: number; archived_at: string | null }[];
+  assert.deepEqual(
+    localSeqs.map(row => ({ id: row.id, seq: row.created_seq, archived: row.archived_at !== null })),
+    [
+      { id: localConv.id, seq: 1, archived: true },
+      { id: recreated.id, seq: 2, archived: false },
+    ],
+  );
+
+  // 回归：归档中间会话后，基于 created_seq 游标翻页仍保持有序不漏项
+  const pageOwner = "owner-paginate";
+  const p1 = runtime.service.createConversation(pageOwner, { commandId: "cmd-p1", title: "第一条" }).conversation;
+  const p2 = runtime.service.createConversation(pageOwner, { commandId: "cmd-p2", title: "第二条" }).conversation;
+  const p3 = runtime.service.createConversation(pageOwner, { commandId: "cmd-p3", title: "第三条" }).conversation;
+  runtime.service.archiveConversation(pageOwner, p3.id);
+  const p4 = runtime.service.createConversation(pageOwner, { commandId: "cmd-p4", title: "第四条" }).conversation;
+  runtime.service.archiveConversation(pageOwner, p2.id);
+
+  const collected: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = runtime.service.listConversations(pageOwner, cursor, 1);
+    collected.push(...page.items.map(item => item.id));
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  assert.deepEqual(collected, [p4.id, p1.id]);
 });
