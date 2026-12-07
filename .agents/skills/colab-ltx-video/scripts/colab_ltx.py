@@ -1385,8 +1385,8 @@ def allocate_owned_session(
     refusals: list[str] = []
     for gpu in gpu_candidates:
         new_args = ["new", "-s", session_name, "--gpu", gpu]
-        # L4 与 H100 在 Colab 后端仅有单一高内存机型，附带 --high-mem（shape=hm）会被 /tun/m/assign 400 拒卡。
-        if high_mem and gpu not in ("L4", "H100"):
+        # L4、G4 与 H100 在 Colab 后端仅有单一高内存机型，附带 --high-mem（shape=hm）会被 /tun/m/assign 400 拒卡。
+        if high_mem and gpu not in ("L4", "G4", "H100"):
             new_args.append("--high-mem")
         try:
             driver.run(
