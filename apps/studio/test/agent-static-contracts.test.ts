@@ -10,6 +10,7 @@ const agentCss = read("../src/client/agent/agent.css");
 const reviewCss = read("../src/client/agent/review-workspace.css");
 const baseCss = read("../src/client/frame-base.css");
 const settingsCss = read("../src/client/agent/frame-settings.css");
+const libraryCss = read("../src/client/agent/work-library.css");
 const settingsSource = read("../src/client/agent/FrameSettings.tsx");
 const workbenchSource = read("../src/client/agent/AgentWorkbench.tsx");
 const designDoc = read("../../../DESIGN.md");
@@ -25,19 +26,19 @@ test("UIUX-06 对话入口与切换作品热区样式契约：select 透明覆�
   assert.match(reviewCss, /\.agent-work-switch\s*\{[^}]*min-height:36px;/);
   assert.match(reviewCss, /\.agent-work-switch select\s*\{[^}]*position:absolute;[^}]*inset:0;[^}]*opacity:0;/);
   assert.match(agentCss, /\.agent-rail button\s*\{[^}]*position:relative;/);
-  assert.match(agentCss, /\.agent-rail-dot\s*\{[^}]*border-radius:50%;[^}]*background:#d07a52;/);
+  assert.match(agentCss, /\.agent-rail-dot\s*\{[^}]*border-radius:\s*50%;[^}]*background:\s*var\(--frame-amber\);/);
 });
 
-test("UIUX-07 正文与衬线字体栈都不含低清点阵或老旧字体", () => {
+test("UIUX-07 正文与标题字体栈全面升级现代无衬线：严禁低清点阵或复古宋体回流", () => {
   const bodyStack = /--font-body:([^;]+);/.exec(baseCss)![1]!;
   const editorialStack = /--font-editorial:([^;]+);/.exec(baseCss)![1]!;
-  assert.doesNotMatch(bodyStack, /SimSun|SimHei|STSong/i);
-  assert.doesNotMatch(editorialStack, /SimSun|SimHei|STSong/i);
-  // 跨平台现代回退齐备：macOS / HarmonyOS / Windows / 开源 Noto 系。
+  assert.doesNotMatch(bodyStack, /SimSun|SimHei|STSong|Songti SC|FangSong/i);
+  assert.doesNotMatch(editorialStack, /SimSun|SimHei|STSong|Songti SC|FangSong/i);
+  // 跨平台现代无衬线回退齐备：Manrope Variable + macOS / HarmonyOS / Windows / 开源 Noto 系。
+  assert.ok(bodyStack.includes('"Manrope Variable"'), bodyStack);
+  assert.ok(editorialStack.includes('"Manrope Variable"'), editorialStack);
   for (const family of ["PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Source Han Sans SC", "Noto Sans SC", "Noto Sans CJK SC"]) {
     assert.ok(bodyStack.includes(`"${family}"`), bodyStack);
-  }
-  for (const family of ["Songti SC", "Noto Serif SC", "Source Han Serif SC", "STZhongsong", "FangSong"]) {
     assert.ok(editorialStack.includes(`"${family}"`), editorialStack);
   }
 });
@@ -59,22 +60,23 @@ test("UIUX-07 DESIGN.md 字体说明与实际加载策略一致", () => {
   assert.ok(designDoc.includes("容器内渲染统一使用预装的 Noto Sans/Serif CJK SC"));
 });
 
-test("UIUX-03 冷绿清场：已扫除的十六进制不得回流三份样式表", () => {
-  // 覆盖三类来源：低对比灰绿正文/图标、冷绿链接与选中态、冷绿边框与浅底。
+test("UIUX-03 冷绿与泛黄纸色清场：历史低对比绿灰与暖黄纸色不得回流核心样式表", () => {
+  // 覆盖历史遗留：低对比灰绿正文/图标、冷绿浅底、泛黄纸色与复古赤陶字面量。
   const denylist = [
     "#9aa79b", "#98a69c", "#8aa392", "#72937b", "#396e54", "#43836a", "#7a8d7b",
     "#477358", "#4c6b55", "#5a8260", "#648365", "#738b73", "#7b947c", "#91ad99",
     "#365e43", "#293a32", "#249359", "#8a6a52",
     "#ceded1", "#dbeadf", "#deebe2", "#dce6df", "#9eb1a4", "#dbe3de", "#e8eee9",
+    "#faf9f5", "#f4f3ee", "#fffef9", "#d07a52",
   ];
   for (const hex of denylist) {
-    for (const [name, css] of [["agent.css", agentCss], ["frame-settings.css", settingsCss], ["frame-base.css", baseCss]] as const) {
+    for (const [name, css] of [["agent.css", agentCss], ["review-workspace.css", reviewCss], ["frame-settings.css", settingsCss], ["work-library.css", libraryCss], ["frame-base.css", baseCss]] as const) {
       assert.ok(!css.includes(hex), `${name} 不应再包含 ${hex}`);
     }
   }
 });
 
-// WCAG 相对亮度与对比度：颜色值来自样式表 token/字面量，背景取真实承载面。
+// WCAG 相对亮度与对比度：颜色值来自样式表 token，背景取真实承载面。
 const channel = (value: number) => {
   const s = value / 255;
   return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
@@ -88,51 +90,68 @@ const contrast = (foreground: string, background: string) => {
   return (light + 0.05) / (dark + 0.05);
 };
 
-test("UIUX-03 WCAG 对比度：token 与语义色在真实背景上达标", () => {
-  // 色彩 token 单源：只在 frame-base.css :root 声明；其余样式表重复声明同名色彩 token 即失败，防止两套值漂移。
-  const tokens = new Map<string, string>();
-  for (const match of baseCss.matchAll(/--frame-([a-z-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)) {
-    tokens.set(match[1]!, match[2]!);
+const parseThemeTokens = (block: string) => {
+  const map = new Map<string, string>();
+  for (const match of block.matchAll(/--frame-([a-z-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)) {
+    map.set(match[1]!, match[2]!);
   }
-  for (const name of ["paper", "shelf", "soft", "ink", "muted", "line", "green", "green-tint", "amber", "accent", "disabled-bg", "disabled-ink"]) {
-    assert.ok(tokens.has(name), `frame-base.css 缺少 --frame-${name}`);
+  return map;
+};
+
+test("UIUX-03 WCAG 对比度：Carbon Dark 与 Geist Light 双主题 token 单源且全承载面达标", () => {
+  // 色彩 token 单源：只在 frame-base.css (:root 与 html[data-theme="light"]) 声明；其余样式表严禁重复声明。
+  const rootBlock = /:root\s*\{([^}]*)\}/.exec(baseCss)?.[1] ?? "";
+  const lightBlock = /html\[data-theme="light"\]\s*\{([^}]*)\}/.exec(baseCss)?.[1] ?? "";
+  const darkTokens = parseThemeTokens(rootBlock);
+  const lightTokens = parseThemeTokens(lightBlock);
+
+  const requiredTokens = [
+    "canvas", "rail", "paper", "shelf", "surface", "soft", "active", "plinth",
+    "ink", "muted", "line", "line-strong", "cta-bg", "cta-ink",
+    "green", "green-tint", "amber", "amber-tint", "accent", "accent-tint",
+    "danger", "danger-tint", "disabled-bg", "disabled-ink",
+  ] as const;
+
+  for (const name of requiredTokens) {
+    assert.ok(darkTokens.has(name), `frame-base.css :root 缺少 --frame-${name}`);
+    assert.ok(lightTokens.has(name), `frame-base.css [data-theme="light"] 缺少 --frame-${name}`);
   }
-  for (const [file, css] of [["agent.css", agentCss], ["review-workspace.css", reviewCss], ["frame-settings.css", settingsCss]] as const) {
-    for (const match of css.matchAll(/--frame-(?:paper|shelf|soft|ink|muted|line|green|green-tint|amber|accent|disabled-bg|disabled-ink):\s*#/g)) {
+  for (const [file, css] of [["agent.css", agentCss], ["review-workspace.css", reviewCss], ["frame-settings.css", settingsCss], ["work-library.css", libraryCss]] as const) {
+    for (const match of css.matchAll(/--frame-(?:canvas|rail|paper|shelf|surface|soft|ink|muted|line|green|green-tint|amber|accent|danger|disabled-bg|disabled-ink):\s*#/g)) {
       assert.fail(`${file} 重复声明了色彩 token（唯一来源是 frame-base.css）：${match[0]}`);
     }
   }
 
-  // 普通文字 ≥4.5：正文/链接/语义状态色 × 实际承载背景（纸面、架面、soft 底、白卡、深栏）。
-  const textPairs: Array<[string, string, string]> = [
-    ...(["ink", "muted", "green", "amber", "accent"] as const).flatMap(name => ([
-      [tokens.get(name)!, tokens.get("paper")!, `--frame-${name} on paper`],
-      [tokens.get(name)!, tokens.get("shelf")!, `--frame-${name} on shelf`],
-      [tokens.get(name)!, tokens.get("soft")!, `--frame-${name} on soft`],
-      [tokens.get(name)!, "#ffffff", `--frame-${name} on white`],
-    ] as Array<[string, string, string]>)),
-    ["#7a6541", "#faf6ea", "inline-note 琥珀 on #faf6ea"],
-    [tokens.get("green")!, tokens.get("green-tint")!, "总览已认可胶囊 on green-tint"],
-    ["#254b36", "#e6efe9", "认可印章 hover on #e6efe9"],
-    ["#7a5c3e", "#ffffff", "connection-unavailable on 白卡"],
-    ["#96513d", "#f2f1eb", "batch-error on 对话底"],
-    ["#7b5419", "#fff4de", "pending 计数 on #fff4de"],
-    ["#84644e", "#f8f2ec", "failed/cancelled on #f8f2ec"],
-    ["#cbd0c8", "#222724", "rail 文本 on 深栏"],
-  ];
-  for (const [foreground, background, label] of textPairs) {
-    assert.ok(contrast(foreground, background) >= 4.5, `${label}: ${contrast(foreground, background).toFixed(2)} < 4.5`);
-  }
+  for (const [themeName, tokens] of [["Carbon Dark", darkTokens], ["Geist Light", lightTokens]] as const) {
+    // 普通文字 ≥4.5：正文/次级/语义状态色 × 五级表面承载底板 + 语义胶囊底板 + 主行动胶囊 + 禁用态。
+    const textPairs: Array<[string, string, string]> = [
+      ...(["ink", "muted", "green", "amber", "accent", "danger"] as const).flatMap(fg =>
+        (["canvas", "paper", "shelf", "surface", "soft"] as const).map(
+          bg => [tokens.get(fg)!, tokens.get(bg)!, `${themeName}: --frame-${fg} on --frame-${bg}`] as [string, string, string],
+        ),
+      ),
+      [tokens.get("ink")!, tokens.get("rail")!, `${themeName}: --frame-ink on --frame-rail`],
+      [tokens.get("muted")!, tokens.get("rail")!, `${themeName}: --frame-muted on --frame-rail`],
+      [tokens.get("cta-ink")!, tokens.get("cta-bg")!, `${themeName}: --frame-cta-ink on --frame-cta-bg`],
+      [tokens.get("green")!, tokens.get("green-tint")!, `${themeName}: --frame-green on --frame-green-tint`],
+      [tokens.get("amber")!, tokens.get("amber-tint")!, `${themeName}: --frame-amber on --frame-amber-tint`],
+      [tokens.get("accent")!, tokens.get("accent-tint")!, `${themeName}: --frame-accent on --frame-accent-tint`],
+      [tokens.get("danger")!, tokens.get("danger-tint")!, `${themeName}: --frame-danger on --frame-danger-tint`],
+      [tokens.get("disabled-ink")!, tokens.get("disabled-bg")!, `${themeName}: --frame-disabled-ink on --frame-disabled-bg`],
+    ];
+    for (const [foreground, background, label] of textPairs) {
+      assert.ok(contrast(foreground, background) >= 4.5, `${label}: ${contrast(foreground, background).toFixed(2)} < 4.5`);
+    }
 
-  // 图形/指示 ≥3：未读圆点、滚动条与选中边框。
-  const graphicsPairs: Array<[string, string, string]> = [
-    ["#d07a52", "#222724", "rail 未读圆点 on rw 栏底"],
-    ["#d07a52", "#1e2523", "rail 未读圆点 on 栏底"],
-    ["#66776e", "#1e2523", "rail 滚动条 on 栏底"],
-    [tokens.get("green")!, tokens.get("paper")!, "选中/聚焦边框 on paper"],
-  ];
-  for (const [foreground, background, label] of graphicsPairs) {
-    assert.ok(contrast(foreground, background) >= 3, `${label}: ${contrast(foreground, background).toFixed(2)} < 3`);
+    // 图形与焦点指示 ≥3：未读圆点、语义边框与焦点高亮。
+    const graphicsPairs: Array<[string, string, string]> = [
+      [tokens.get("amber")!, tokens.get("rail")!, `${themeName}: rail 未读圆点 on rail`],
+      [tokens.get("green")!, tokens.get("paper")!, `${themeName}: 认可状态指示 on paper`],
+      [tokens.get("accent")!, tokens.get("paper")!, `${themeName}: 焦点环 on paper`],
+    ];
+    for (const [foreground, background, label] of graphicsPairs) {
+      assert.ok(contrast(foreground, background) >= 3, `${label}: ${contrast(foreground, background).toFixed(2)} < 3`);
+    }
   }
 });
 

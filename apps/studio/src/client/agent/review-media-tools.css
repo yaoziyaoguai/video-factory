@@ -1,38 +1,167 @@
-.frame-review-tools,.frame-caption-track { color:var(--frame-ink); font-size:13px; line-height:1.55; }
-.frame-review-tools { margin:12px 0; }
-.frame-refinement { border-block-start:1px solid var(--frame-line); }
-.frame-refinement>summary { padding:9px 2px; color:var(--frame-green); font-weight:600; cursor:pointer; }
-.frame-caption-track header,.frame-caption-meta,.frame-caption-actions,.frame-caption-generate,.frame-caption-track nav,.frame-remix-subtitles { display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px; }
-.frame-caption-track header { justify-content:space-between; }
-.frame-caption-track header>span,.frame-caption-actions button { display:inline-flex;align-items:center;gap:5px; }
-.frame-caption-track svg,.frame-remix svg { width:14px;height:14px;flex:none; }
-.frame-caption-downloads { display:inline-flex;gap:8px; }
-.frame-caption-downloads a,.frame-caption-meta button,.frame-caption-track nav button,.frame-refinement p button,.frame-caption-generate button:not(.frame-edit-primary) { color:var(--frame-green);text-decoration:underline;text-underline-offset:3px; }
-.agent-root .frame-caption-actions button:not(.frame-edit-primary) { padding:5px 10px;border:1px solid var(--frame-line);border-radius:6px;background:#fff;color:var(--frame-ink);font-size:12px;text-decoration:none; }
-.agent-root .frame-caption-actions button:not(.frame-edit-primary):hover:not(:disabled) { border-color:var(--frame-green);background:var(--frame-green-tint);color:var(--frame-green); }
-.frame-caption-submit { position:sticky;bottom:0;z-index:2;margin:10px 0 0;padding:10px 0 4px;border-top:1px solid var(--frame-line);background:var(--frame-paper); }
-.frame-caption-style,.frame-remix-subtitles label { display:flex;gap:7px;align-items:center; }
-.frame-caption-track select,.frame-refinement select,.frame-caption-track input,.frame-cut-control input[type=number] { background:white;border:1px solid var(--frame-line);border-radius:4px;padding:3px 5px;color:inherit; }
-.frame-caption-meta,.frame-caption-actions,.frame-caption-track nav,.frame-remix-subtitles { margin-block:8px; }
-.frame-caption-read,.frame-caption-cues,.frame-remix-cuts { list-style:none;margin:8px 0;padding:0; }
-.frame-caption-read>li { display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 12px;border-block-start:1px solid var(--frame-line);padding:5px 0; }
-.frame-caption-read time,.frame-cut-control label,.frame-remix-gain output { font-variant-numeric:tabular-nums;color:var(--frame-muted);font-size:12px; }
-.frame-caption-read span { white-space:pre-wrap;overflow-wrap:anywhere; }
-.frame-caption-track fieldset,.frame-remix fieldset { min-width:0;margin:0;padding:0;border:0; }
-.frame-caption-cues>li,.frame-remix-cuts>li { border:1px solid var(--frame-line);border-radius:8px;background:#fff;padding:10px 12px;margin-bottom:8px; }
-.frame-caption-timing,.frame-remix-cuts header { display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px; }
-.frame-caption-timing input { width:82px;margin-left:4px;font-variant-numeric:tabular-nums; }
-.frame-caption-cues textarea { display:block;width:100%;resize:vertical;min-height:48px;padding:7px 9px;border:1px solid var(--frame-line);border-radius:6px;margin-top:7px;background:#fbfaf6;line-height:1.6; }
-.frame-caption-cues textarea:focus { background:#fff;border-color:var(--frame-green); }
-.frame-caption-generate { padding:3px 0 10px; }
-.agent-root .frame-edit-primary { background:var(--frame-green);color:white;border:1px solid var(--frame-green);border-radius:6px;padding:6px 13px;font-weight:600; }
-.agent-root .frame-edit-primary:hover:not(:disabled) { background:#254b36; }
-.frame-refinement [role=alert],.frame-caption-track [role=alert] { color:var(--frame-accent); }
-.frame-remix-cuts header strong { flex:1;min-width:0; }
-.frame-remix-cuts header>span { cursor:grab; }
-.frame-remix-cuts header button { display:grid;place-items:center;width:24px;height:24px; }
-.frame-cut-control,.frame-remix-gain { display:grid;grid-template-columns:auto minmax(38px,1fr) auto;align-items:center;gap:8px; }
-.frame-cut-control input[type=number] { width:75px; }
-.frame-cut-control input[type=range],.frame-remix-gain input[type=range] { width:100%;accent-color:var(--frame-green); }
-.frame-remix-mix { display:grid;gap:4px; }
-.frame-remix-gain output { width:40px;text-align:right; }
+/* ==========================================================================
+   Frame Studio — 媒体精修与文档式字幕轨道（Descript / Frame.io V4 风格）
+   ========================================================================== */
+.frame-review-tools, .frame-caption-track {
+  color: var(--frame-ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.frame-review-tools { margin: 10px 0; }
+.frame-refinement { border-block-start: 1px solid var(--frame-line); }
+.frame-refinement > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-surface);
+  color: var(--frame-ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.frame-refinement > summary::-webkit-details-marker { display: none; }
+.frame-refinement > summary:hover { background: var(--frame-soft); border-color: var(--frame-line-strong); }
+
+.frame-caption-track header,
+.frame-caption-meta,
+.frame-caption-actions,
+.frame-caption-generate,
+.frame-caption-track nav,
+.frame-remix-subtitles {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.frame-caption-track header { justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid var(--frame-line); }
+.frame-caption-track header > span, .frame-caption-actions button { display: inline-flex; align-items: center; gap: 5px; }
+.frame-caption-track svg, .frame-remix svg { width: 14px; height: 14px; flex: none; }
+.frame-caption-downloads { display: inline-flex; gap: 8px; }
+.frame-caption-downloads a,
+.frame-caption-meta button,
+.frame-caption-track nav button,
+.frame-refinement p button,
+.frame-caption-generate button:not(.frame-edit-primary) {
+  color: var(--frame-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-size: 12px;
+}
+.agent-root .frame-caption-actions button:not(.frame-edit-primary) {
+  padding: 5px 10px;
+  border: 1px solid var(--frame-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--frame-surface);
+  color: var(--frame-ink);
+  font-size: 12px;
+  font-weight: 550;
+  text-decoration: none;
+}
+.agent-root .frame-caption-actions button:not(.frame-edit-primary):hover:not(:disabled) {
+  border-color: var(--frame-ink);
+  background: var(--frame-soft);
+}
+
+.frame-caption-submit {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin: 10px 0 0;
+  padding: 10px 0 4px;
+  border-top: 1px solid var(--frame-line);
+  background: var(--frame-paper);
+}
+.frame-caption-style, .frame-remix-subtitles label { display: flex; gap: 7px; align-items: center; font-size: 12px; color: var(--frame-muted); }
+.frame-caption-track select,
+.frame-refinement select,
+.frame-caption-track input,
+.frame-cut-control input[type=number] {
+  background: var(--frame-surface);
+  border: 1px solid var(--frame-line-strong);
+  border-radius: var(--radius-xs);
+  padding: 4px 7px;
+  color: var(--frame-ink);
+  font-size: 12px;
+}
+.frame-caption-meta, .frame-caption-actions, .frame-caption-track nav, .frame-remix-subtitles { margin-block: 8px; }
+
+/* Descript 文档式时间码字幕列表 */
+.frame-caption-read, .frame-caption-cues, .frame-remix-cuts { list-style: none; margin: 8px 0; padding: 0; }
+.frame-caption-read > li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px 14px;
+  border-block-start: 1px solid var(--frame-line);
+  padding: 7px 4px;
+  transition: background 120ms ease;
+}
+.frame-caption-read > li:first-child { border-block-start: 0; }
+.frame-caption-read > li:hover { background: var(--frame-shelf); border-radius: var(--radius-xs); }
+.frame-caption-read time, .frame-cut-control label, .frame-remix-gain output {
+  font: 550 11.5px/1.4 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--frame-muted);
+}
+.frame-caption-read span { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--frame-ink); }
+
+.frame-caption-track fieldset, .frame-remix fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.frame-caption-cues > li, .frame-remix-cuts > li {
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-md);
+  background: var(--frame-surface);
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+.frame-caption-timing, .frame-remix-cuts header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 11.5px; color: var(--frame-muted); }
+.frame-caption-timing input {
+  width: 84px;
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.frame-caption-cues textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  min-height: 46px;
+  padding: 7px 10px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-sm);
+  margin-top: 7px;
+  background: var(--frame-shelf);
+  color: var(--frame-ink);
+  line-height: 1.6;
+}
+.frame-caption-cues textarea:focus {
+  background: var(--frame-surface);
+  border-color: var(--frame-accent);
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.frame-caption-generate { padding: 4px 0 10px; }
+.agent-root .frame-edit-primary {
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  border: 1px solid var(--frame-cta-bg);
+  border-radius: var(--radius-sm);
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 650;
+}
+.agent-root .frame-edit-primary:hover:not(:disabled) {
+  background: var(--frame-cta-hover);
+  color: var(--frame-cta-ink);
+}
+.frame-refinement [role=alert], .frame-caption-track [role=alert] { color: var(--frame-danger); font-size: 12px; }
+.frame-remix-cuts header strong { flex: 1; min-width: 0; color: var(--frame-ink); font-weight: 600; }
+.frame-remix-cuts header > span { cursor: grab; color: var(--frame-muted); }
+.frame-remix-cuts header button { display: grid; place-items: center; width: 24px; height: 24px; }
+.frame-cut-control, .frame-remix-gain { display: grid; grid-template-columns: auto minmax(38px, 1fr) auto; align-items: center; gap: 8px; }
+.frame-cut-control input[type=number] { width: 76px; font-family: var(--font-mono); }
+.frame-cut-control input[type=range], .frame-remix-gain input[type=range] { width: 100%; accent-color: var(--frame-accent); }
+.frame-remix-mix { display: grid; gap: 6px; margin-top: 8px; }
+.frame-remix-gain output { width: 42px; text-align: right; }

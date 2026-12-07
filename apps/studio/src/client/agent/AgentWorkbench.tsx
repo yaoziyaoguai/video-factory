@@ -19,7 +19,9 @@ import { ProposalCard, runEnded } from "./ProductionCards.js";
 export { ProposalCard } from "./ProductionCards.js";
 import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
 import { MATERIAL_DEFAULT_TITLES, MATERIAL_UNITS } from "./material-labels.js";
-import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Sparkles, Trash2, UserRound, X } from "lucide-react";
+import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, Moon, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Sparkles, Sun, Trash2, UserRound, X } from "lucide-react";
+import { motion } from "motion/react";
+import { useStudioTheme } from "../theme.js";
 import { ArtifactIcon, ConversationSkeleton, stageOwnedLabel, FrameEmptyPreview, FrameWelcome } from "./FramePresentation.js";
 import { adminPage, framePageTitle, type FramePage } from "./frame-pages.js";
 import { hydrateReferences } from "./references.js";
@@ -75,6 +77,7 @@ const EMPTY_VIEW: ConversationView = {
 export function AgentWorkbench({ onLogout, storageOwner }: {
   onLogout?: (() => Promise<void>) | undefined; storageOwner?: string | undefined;
 } = {}) {
+  const [theme, toggleTheme] = useStudioTheme();
   const { conversationId: routeConversationId } = useParams();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -117,6 +120,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [inspectedRun, setInspectedRun] = useState<string | null>(null);
   const [runReadAttempt, setRunReadAttempt] = useState(0);
   const [proposalsOpen, setProposalsOpen] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissedText, setSlashDismissedText] = useState<string | null>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const [reviewBuffers] = useState(() => new Map<string, unknown>());
@@ -1730,6 +1735,25 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     composerInput.current?.focus();
   };
 
+  const slashMatch = !currentDraft.proposalId && !skillMutation && bootstrap?.skills.length
+    ? /^\/([^\s]*)$/.exec(currentDraft.text)
+    : null;
+  const slashQuery = slashMatch ? slashMatch[1]!.toLowerCase() : null;
+  const matchedSlashSkills = slashQuery !== null && slashDismissedText !== currentDraft.text
+    ? bootstrap!.skills
+        .filter(skill => !slashQuery || skill.name.toLowerCase().includes(slashQuery) || skill.id.toLowerCase().includes(slashQuery))
+        .slice(0, 6)
+    : [];
+  const activeSlashIndex = matchedSlashSkills.length ? Math.min(slashIndex, matchedSlashSkills.length - 1) : 0;
+  const selectSlashSkill = (selectedSkillId: string) => {
+    setSkillId(selectedSkillId);
+    setSkillNotice("");
+    setSlashIndex(0);
+    setSlashDismissedText(null);
+    updateDraftText("");
+    composerInput.current?.focus();
+  };
+
   return <div ref={rootRef} className={`agent-root${sidebarHidden || focusPreview ? " sidebar-hidden" : ""}${focusPreview ? " review-focused" : ""}`}
     data-compact-workspace={compactWork || undefined} data-chat-drawer={compactWork && chatDrawer || undefined}
     onPointerDownCapture={event => {
@@ -1749,19 +1773,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       }
     }}>
     <nav className="agent-rail" aria-label="主导航">
-      <button type="button" className="agent-rail-brand" aria-label="Frame 新对话" title="Frame · 新对话" onClick={() => void createConversation()}>f.</button>
+      <button type="button" className="agent-rail-brand" aria-label="Frame 新对话" title="Frame · 新对话" onClick={() => void createConversation()}><span className="agent-rail-brand-glyph" aria-hidden="true">F</span></button>
       <button type="button" aria-label="新建对话" title="新建对话" onClick={() => void createConversation()}><Plus /><span className="agent-rail-label">新建</span></button>
       <button type="button" ref={chatToggle} aria-label={page === "chat" && compactWork ? (chatDrawer ? "收起对话" : chatUnread ? "展开对话（有新回复）" : "展开对话") : page === "chat" ? (sidebarHidden || focusPreview ? "展开会话列表" : "收起会话列表") : "返回当前对话"} title={page === "chat" ? "会话列表" : "返回当前对话"}
         aria-current={page === "chat" ? "page" : undefined} aria-expanded={compactWork ? chatDrawer : !sidebarHidden && !focusPreview}
-        onClick={() => { if (page === "chat" && compactWork) { if (chatDrawer) closeChat(); else showChat(); } else if (page !== "chat" || focusPreview) { setPage("chat"); chatPanel.current?.expand(); setFocusPreview(false); } else toggleSidebar(chatToggle.current); }}><MessageSquare />{chatUnread && chatHidden ? <span className="agent-rail-dot" aria-hidden="true" /> : null}<span className="agent-rail-label">对话</span></button>
-      <button type="button" aria-label="打开作品库" title="作品库" aria-current={page === "library" ? "page" : undefined} onClick={() => setPage("library")}><Film /><span className="agent-rail-label">作品库</span></button>
-      <div className="agent-rail-bottom">{canManage ? <><button type="button" aria-label="打开模型配置" title="模型配置" aria-current={page === "models" ? "page" : undefined} onClick={() => setPage("models")}><Cpu /><span className="agent-rail-label">模型</span></button>
-        <button type="button" aria-label="打开免费服务" title="免费服务" aria-current={page === "services" ? "page" : undefined} onClick={() => setPage("services")}><PlugZap /><span className="agent-rail-label">免费服务</span></button>
-        <button type="button" aria-label="打开 Skill 管理" title="Skill 管理" aria-current={page === "skills" ? "page" : undefined} onClick={() => setPage("skills")}><Sparkles /><span className="agent-rail-label">技能</span></button></> : null}
-        <button type="button" aria-label="打开个人设置" title="个人设置" aria-current={page === "profile" ? "page" : undefined} onClick={() => setPage("profile")}><UserRound /><span className="agent-rail-label">我的</span></button></div>
+        onClick={() => { if (page === "chat" && compactWork) { if (chatDrawer) closeChat(); else showChat(); } else if (page !== "chat" || focusPreview) { setPage("chat"); chatPanel.current?.expand(); setFocusPreview(false); } else toggleSidebar(chatToggle.current); }}>{page === "chat" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<MessageSquare />{chatUnread && chatHidden ? <span className="agent-rail-dot" aria-hidden="true" /> : null}<span className="agent-rail-label">对话</span></button>
+      <button type="button" aria-label="打开作品库" title="作品库" aria-current={page === "library" ? "page" : undefined} onClick={() => setPage("library")}>{page === "library" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<Film /><span className="agent-rail-label">作品库</span></button>
+      <div className="agent-rail-bottom">{canManage ? <><button type="button" aria-label="打开模型配置" title="模型配置" aria-current={page === "models" ? "page" : undefined} onClick={() => setPage("models")}>{page === "models" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<Cpu /><span className="agent-rail-label">模型</span></button>
+        <button type="button" aria-label="打开免费服务" title="免费服务" aria-current={page === "services" ? "page" : undefined} onClick={() => setPage("services")}>{page === "services" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<PlugZap /><span className="agent-rail-label">免费服务</span></button>
+        <button type="button" aria-label="打开 Skill 管理" title="Skill 管理" aria-current={page === "skills" ? "page" : undefined} onClick={() => setPage("skills")}>{page === "skills" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<Sparkles /><span className="agent-rail-label">技能</span></button></> : null}
+        <button type="button" className="agent-theme-toggle" aria-label={theme === "dark" ? "切换到亮色模式" : "切换到深色模式"} title={theme === "dark" ? "切换到亮色模式" : "切换到深色模式"} onClick={toggleTheme}>{theme === "dark" ? <Sun /> : <Moon />}<span className="agent-rail-label">{theme === "dark" ? "亮色" : "暗房"}</span></button>
+        <button type="button" aria-label="打开个人设置" title="个人设置" aria-current={page === "profile" ? "page" : undefined} onClick={() => setPage("profile")}>{page === "profile" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<UserRound /><span className="agent-rail-label">我的</span></button></div>
     </nav>
     <aside className="agent-side">
-      <div className="agent-brand"><span className="agent-brand-mark">f.</span><div><span className="agent-brand-name">帧间 <em>Frame</em></span><span className="agent-brand-caption">YOUR VIDEO AGENT</span></div></div>
+      <div className="agent-brand"><span className="agent-brand-mark">F</span><div><span className="agent-brand-name">帧间 <em>Frame</em></span><span className="agent-brand-caption">AI VIDEO STUDIO</span></div></div>
       <button className="agent-new-chat" type="button" aria-label="＋ 新的会话" onClick={() => void createConversation()}><Plus />新对话</button>
       <label className="agent-side-search"><Search aria-hidden="true" /><input type="search" aria-label="搜索对话" placeholder="搜索对话…" value={conversationQuery} onChange={event => setConversationQuery(event.target.value)} />{conversationQuery ? <button type="button" aria-label="清除对话搜索" onClick={() => setConversationQuery("")}><X /></button> : null}</label>
       <span className="agent-nav-label">对话{conversations.length ? ` · ${conversations.length}` : ""}</span>
@@ -1821,7 +1846,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {historyRows}
               {visibleContextNote ? <div className="agent-context-note" role="status" data-phase={visibleContextNote.phase} data-testid="context-status">{contextNoteText}</div> : null}
               {visibleDrafts.map(visibleDraft => <div key={visibleDraft.draftId} className="agent-message assistant draft" data-testid="artifact-draft" aria-live="polite">
-                <span className="agent-assistant-avatar">f·</span>
+                <span className="agent-assistant-avatar">F</span>
                 <div className="agent-message-content">
                   <span className="agent-author">Frame · 正在写</span>
                   {visibleDraft.items.length === 0 ? <span className="agent-draft-empty">正在准备交付内容…</span> : visibleDraft.items.map(item => <div className="agent-draft-item" key={item.itemIndex} data-kind={item.kind ?? "unknown"}>
@@ -1853,8 +1878,23 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   onRemove={attachment => updateDraft(draft => ({ uploads: draft.uploads!.filter(item => item.source.revisionId !== attachment.source.revisionId) }))}
                   onCancel={uploads.remove} onConfirm={() => void confirmUploads()} />
               </Suspense> : null}
+              {matchedSlashSkills.length ? <motion.div className="agent-slash-menu" role="listbox" aria-label="快捷选择 Skill" initial={{ y: 6, scale: 0.985 }} animate={{ y: 0, scale: 1 }} transition={{ type: "spring", stiffness: 520, damping: 36 }}>
+                <div className="agent-slash-header"><span>指定本轮 Skill</span><small>↑↓ 选择 · Enter 确认 · Esc 关闭</small></div>
+                {matchedSlashSkills.map((skill, index) => <button key={skill.id} type="button" role="option" aria-selected={index === activeSlashIndex} className={`agent-slash-option${skillId === skill.id ? " active" : ""}${index === activeSlashIndex ? " highlighted" : ""}`} onMouseEnter={() => setSlashIndex(index)} onMouseDown={event => event.preventDefault()} onClick={() => selectSlashSkill(skill.id)}>
+                  <Sparkles aria-hidden="true" /><strong>{skill.name}</strong><small>{skill.id}</small>
+                </button>)}
+              </motion.div> : null}
               <div className="agent-composer-card">
-                <textarea ref={composerInput} value={currentDraft.text} onChange={event => updateDraftText(event.target.value)} onKeyDown={event => { if (canSend && event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendMessage(); } }} placeholder="继续聊，或开始一件新作品…" aria-label="消息输入" aria-describedby="agent-composer-hint" />
+                <textarea ref={composerInput} value={currentDraft.text} onChange={event => { setSlashIndex(0); setSlashDismissedText(null); updateDraftText(event.target.value); }} onKeyDown={event => {
+                  if (event.nativeEvent.isComposing) return;
+                  if (matchedSlashSkills.length > 0) {
+                    if (event.key === "ArrowDown") { event.preventDefault(); setSlashIndex((activeSlashIndex + 1) % matchedSlashSkills.length); return; }
+                    if (event.key === "ArrowUp") { event.preventDefault(); setSlashIndex((activeSlashIndex - 1 + matchedSlashSkills.length) % matchedSlashSkills.length); return; }
+                    if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") { event.preventDefault(); selectSlashSkill(matchedSlashSkills[activeSlashIndex]!.id); return; }
+                    if (event.key === "Escape") { event.preventDefault(); setSlashDismissedText(currentDraft.text); return; }
+                  }
+                  if (canSend && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
+                }} placeholder="输入创作想法，或键入 / 快速指定 Skill…" aria-label="消息输入" aria-describedby="agent-composer-hint" />
                 <div className="agent-composer-tools"><label className="agent-skill-selector"><Sparkles /><select aria-label="指定 Skill" disabled={!!currentDraft.proposalId || Boolean(skillMutation)} value={skillId ?? ""} onChange={event => { setSkillId(event.target.value || null); setSkillNotice(""); }}><option value="">Skill · 自动选择</option>{bootstrap?.skills.map(skill => <option key={skill.id} value={skill.id}>{skill.name}</option>)}</select></label>
                   <div className="agent-composer-pickers"><button type="button" className="agent-library-picker-trigger" aria-label="从作品库选择" title="从作品库选择素材或制作文件" disabled={Boolean(skillMutation)} ref={libraryPickerTrigger} onClick={() => { setSkillNotice(""); setLibraryPickerOpen(true); }}><Film aria-hidden="true" />作品库</button>
                   <input type="file" ref={filePicker} hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.webm,.mp3,.wav" aria-label="选择本地素材"
@@ -2072,7 +2112,7 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
     <span>{label} · {errors[key] ? "暂不可读" : "正在读取"}</span><button type="button" onClick={onRetry}>重试读取</button>
   </div>;
   return <div className={`agent-message ${notice ? "notice" : isUser ? "user" : "assistant"}`} data-message-id={message.id} data-state={message.state} data-kind={message.kind} data-anchor={anchored || undefined}>
-    {!isUser && !notice ? <span className="agent-assistant-avatar">f·</span> : null}
+    {!isUser && !notice ? <span className="agent-assistant-avatar">F</span> : null}
     <div className="agent-message-content">
       {!isUser && !notice ? <span className="agent-author">Frame</span> : null}
       {message.feedback ? <span className="agent-feedback-tag">{message.feedback.disposition === "next_version" ? "意见（留给下一版）" : "修改意见"}</span> : null}
@@ -2126,5 +2166,5 @@ function StreamingMessage({ bind, onGrow }: { bind: (sink: StreamingSink) => () 
   }), [bind]);
   useEffect(() => { if (state) onGrow(); }, [state, onGrow]);
   if (!state) return null;
-  return <div className="agent-message assistant streaming" data-testid="streaming-message"><span className="agent-assistant-avatar">f·</span><div className="agent-message-content"><span className="agent-author">Frame</span><MarkdownText text={state.text || "正在想…"} /></div></div>;
+  return <div className="agent-message assistant streaming" data-testid="streaming-message"><span className="agent-assistant-avatar">F</span><div className="agent-message-content"><span className="agent-author">Frame</span><MarkdownText text={state.text || "正在想…"} /></div></div>;
 }

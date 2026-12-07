@@ -1,5 +1,6 @@
 import { lazy, memo, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Columns2, Ellipsis, Pencil, X } from "lucide-react";
+import { motion } from "motion/react";
 import { LastReviewFeedback } from "./LastReviewFeedback.js";
 import { ReviewApprovalHistory } from "./ReviewApprovalHistory.js";
 import { ReviewContentSummary } from "./ReviewContentSummary.js";
@@ -540,8 +541,8 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
       {displayedSource?.kind === "message_text" ? <div className="agent-stage-meta"><span>聊天原文 · {displayedSource.author === "user" ? "用户消息" : "Frame 消息"}</span></div> : null}
       {synced ? <div className="agent-cut-switch" role="group" aria-label="在同一时间码比较版本">
         <span>同一时间码</span>
-        <button type="button" aria-pressed={hearingPrevious} onClick={() => { if (!hearingPrevious) switchCut(true); }}>上一版 v{previous.revision!.revisionNumber}（{cutDurationLabel(previous.revision)}）</button>
-        <button type="button" aria-pressed={!hearingPrevious} onClick={() => { if (hearingPrevious) switchCut(false); }}>当前版 v{revision!.revisionNumber}（{cutDurationLabel(revision)}）</button>
+        <button type="button" aria-pressed={hearingPrevious} onClick={() => { if (!hearingPrevious) switchCut(true); }}>{hearingPrevious ? <motion.span layoutId={`agent-cut-pill-${item.id}`} className="agent-cut-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}上一版 v{previous.revision!.revisionNumber}（{cutDurationLabel(previous.revision)}）</button>
+        <button type="button" aria-pressed={!hearingPrevious} onClick={() => { if (hearingPrevious) switchCut(false); }}>{!hearingPrevious ? <motion.span layoutId={`agent-cut-pill-${item.id}`} className="agent-cut-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}当前版 v{revision!.revisionNumber}（{cutDurationLabel(revision)}）</button>
         {cutDurationDiff ? <span className="agent-cut-hint">两版片长有调整，同一时间码未必对应同一画面。</span>
           : cutRunDiff ? <span className="agent-cut-hint">两版由不同制作生成，同一时间码可能对应不同画面。</span> : null}
       </div> : null}

@@ -1,7 +1,9 @@
 import { useEffect, useState, type ComponentProps } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { LoaderCircle } from "lucide-react";
+import { MotionConfig } from "motion/react";
 import { AuthGate } from "./components/AuthGate.js";
+import "./theme.js";
 
 type AgentWorkbenchComponent = typeof import("./agent/AgentWorkbench.js").AgentWorkbench;
 
@@ -56,7 +58,7 @@ function AgentWorkbenchSlot(props: ComponentProps<AgentWorkbenchComponent>) {
     return (
       <main className="auth-stage">
         <section className="auth-panel auth-error-panel">
-          <span className="auth-mark">f.</span>
+          <span className="auth-mark" aria-hidden="true">F</span>
           <h1>暂时无法加载工作台</h1>
           <p>{loadError.message}</p>
           <button
@@ -76,11 +78,11 @@ function AgentWorkbenchSlot(props: ComponentProps<AgentWorkbenchComponent>) {
   return <Component {...props} />;
 }
 
-// Frame 是新的产品入口；旧页面不再决定导航、对话或制作过程。
+// Frame 是新的产品入口；MotionConfig 全局服从系统 prefers-reduced-motion 偏好。
 export function App() {
-  return <AuthGate>{({ logout, ownerId }) => <Routes key={ownerId}>
+  return <MotionConfig reducedMotion="user"><AuthGate>{({ logout, ownerId }) => <Routes key={ownerId}>
     <Route path="/agent" element={<AgentWorkbenchSlot onLogout={logout} storageOwner={ownerId} />} />
     <Route path="/agent/:conversationId" element={<AgentWorkbenchSlot onLogout={logout} storageOwner={ownerId} />} />
     <Route path="*" element={<Navigate to="/agent" replace />} />
-  </Routes>}</AuthGate>;
+  </Routes>}</AuthGate></MotionConfig>;
 }
