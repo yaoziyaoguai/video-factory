@@ -62,6 +62,27 @@ export function SkillPackagesPanel({ visible, onCatalogRefresh, onMutationChange
     wasOpen.current = dialog !== null;
   }, [dialog, visible]);
 
+  useEffect(() => {
+    if (!dialog) return;
+    const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setDialog(null);
+        return;
+      }
+      if (event.key === "Tab" && modal.current && !modal.current.contains(document.activeElement)) {
+        const controls = [...modal.current.querySelectorAll<HTMLElement>("a[href], summary, :is(button, input, select, textarea):not(:disabled)")];
+        if (controls.length) {
+          event.preventDefault();
+          (event.shiftKey ? controls[controls.length - 1] : controls[0])?.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown, true);
+  }, [dialog]);
+
   const open = (next: "install" | SkillPackage, button: HTMLButtonElement) => {
     trigger.current = button; setDialog(next); setSourceError("");
     if (!needsRefresh) { setOperationError(""); setNotice(""); }
@@ -71,8 +92,8 @@ export function SkillPackagesPanel({ visible, onCatalogRefresh, onMutationChange
     if (event.key !== "Tab") return;
     const controls = [...event.currentTarget.querySelectorAll<HTMLElement>("a[href], summary, :is(button, input, select, textarea):not(:disabled)")];
     const first = controls[0], last = controls[controls.length - 1];
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === modal.current)) { event.preventDefault(); last?.focus(); }
+    else if (!event.shiftKey && (document.activeElement === last || document.activeElement === modal.current)) { event.preventDefault(); first?.focus(); }
   };
 
   const submit = async () => {
@@ -142,7 +163,7 @@ export function SkillPackagesPanel({ visible, onCatalogRefresh, onMutationChange
       {item.diagnostics.length ? <ul className="agent-skill-diagnostics" aria-label={`${item.name} 诊断`}>{item.diagnostics.map((diagnostic, index) => <li key={index}>{diagnostic}</li>)}</ul> : null}
     </article>)}</div>
     {view?.packages.length === 0 ? <div className="agent-settings-empty"><Sparkles aria-hidden="true" /><h3>还没有 Skill 包</h3><p>从 npm、Git 仓库或服务器本机包目录安装。</p><button type="button" className="agent-model-config-button" disabled={blocked} onClick={event => open("install", event.currentTarget)}>安装第一个 Skill</button></div> : null}
-    {dialog ? <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setDialog(null); }}><motion.div className="agent-modal agent-skill-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="skill-package-dialog-title" ref={modal} onKeyDown={keys}>
+    {dialog ? <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setDialog(null); }}><motion.div className="agent-modal agent-skill-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="skill-package-dialog-title" tabIndex={-1} ref={modal} onKeyDown={keys}>
       <header className="agent-modal-header"><div><h3 id="skill-package-dialog-title">{dialog === "install" ? "安装 Skill" : "卸载 Skill 包"}</h3></div><button type="button" className="agent-icon-button" aria-label="关闭 Skill 面板" onClick={() => setDialog(null)}><X aria-hidden="true" /></button></header>
       <form onSubmit={event => { event.preventDefault(); void submit(); }}>
         {dialog === "install" ? <>

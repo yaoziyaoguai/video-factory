@@ -339,7 +339,11 @@ export function saveEdgeTtsServiceSettings(db: AgentDatabase, clock: AgentClock,
   if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
   const key = { ownerId, operation: "saveFreeServiceSettings", targetId: "edge-tts", commandId: input.commandId };
   return db.transaction(() => {
+    // 幂等摘要仅绑定请求入参，避免后续其他操作改写 isDefault 后引发同命令重放假 409 冲突。
+    const replay = checkCommandReceipt<SaveFreeServiceSettingsReceipt>(db, key, input);
+    if (replay.kind === "replay") return { ...replay.receipt, replayed: true };
     const row = readRow(db, "edge-tts");
+    requireRevision(row?.revision ?? 0, input.expectedRevision);
     const existing = row ? JSON.parse(row.config_json) as { isDefault?: boolean } : {};
     const effectiveDefault = !input.enabled
       ? (typeof existing.isDefault === "boolean" || typeof input.isDefault === "boolean" ? false : undefined)
@@ -351,16 +355,13 @@ export function saveEdgeTtsServiceSettings(db: AgentDatabase, clock: AgentClock,
       voice: input.voice,
       ...(typeof effectiveDefault === "boolean" ? { isDefault: effectiveDefault } : {}),
     };
-    const replay = checkCommandReceipt<SaveFreeServiceSettingsReceipt>(db, key, { ...input, ...normalized });
-    if (replay.kind === "replay") return { ...replay.receipt, replayed: true };
-    requireRevision(row?.revision ?? 0, input.expectedRevision);
     const now = clock();
     const configJson = canonicalJson(normalized);
     // 旧配置可能仍含 pythonCommand 字段；与规范化结果比较不一致即重写一次，自然清理历史字段。
     const changed = !row || canonicalJson(JSON.parse(row.config_json)) !== configJson;
     if (changed) upsertConfig(db, "edge-tts", row?.revision ?? 0, configJson, null, now);
     const payload: SaveFreeServiceSettingsReceipt = { settings: readFreeServiceSettings(db, "edge-tts"), replayed: false };
-    storeCommandReceipt(db, now, key, { ...input, ...normalized }, payload);
+    storeCommandReceipt(db, now, key, input, payload);
     return payload;
   })();
 }

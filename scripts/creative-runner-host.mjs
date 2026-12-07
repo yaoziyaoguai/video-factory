@@ -339,6 +339,21 @@ export async function createCreativeRunnerHost({
   });
 
   const active = new Set();
+  const cleanups = new Set();
+  const forceRemoveContainer = name => {
+    let resolveDone;
+    const task = new Promise(resolve => { resolveDone = resolve; });
+    cleanups.add(task);
+    const cleanup = docker(["rm", "--force", name]);
+    const finish = () => { cleanups.delete(task); resolveDone(); };
+    cleanup.on("error", error => {
+      process.stderr.write(`creative cleanup: ${error.message}\n`);
+      finish();
+    });
+    cleanup.on("close", finish);
+    cleanup.stderr.resume(); cleanup.stdout.resume(); cleanup.stdin.end();
+    return task;
+  };
   const server = http.createServer(async (request, response) => {
     const reply = value => { if (!response.destroyed) response.end(JSON.stringify(value) + "\n"); };
     try {
@@ -458,12 +473,15 @@ export async function createCreativeRunnerHost({
         if (input.inputAliases?.length) args.push("/usr/bin/python3", "-I", "-c", launchWithInputs, JSON.stringify(input.inputAliases));
         args.push(...(input.argv ?? ["/bin/bash", "--noprofile", "--norc", "-c", input.command]));
         const child = docker(args);
-        let cancelled = false; let timeout;
+        let cancelled = false; let timeout; let killTimer;
         const stop = () => {
           if (cancelled) return; cancelled = true;
-          const cleanup = docker(["rm", "--force", name]);
-          cleanup.on("error", error => process.stderr.write(`creative cleanup: ${error.message}\n`));
-          cleanup.stderr.resume(); cleanup.stdout.resume(); cleanup.stdin.end();
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+          killTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          }, 3_000);
+          killTimer.unref();
+          forceRemoveContainer(name);
         };
         active.add(stop);
         response.on("close", () => { if (!response.writableEnded) stop(); });
@@ -472,11 +490,16 @@ export async function createCreativeRunnerHost({
         child.stderr.on("data", data => { if (!response.destroyed) response.write(JSON.stringify({ output: data.toString("base64") }) + "\n"); });
         child.stdin.on("error", error => { if (error.code !== "EPIPE") child.emit("error", error); });
         child.stdin.end("");
-        child.on("error", error => { clearTimeout(timeout); active.delete(stop); reply({ error: error.message }); });
+        child.on("error", error => { clearTimeout(timeout); clearTimeout(killTimer); active.delete(stop); reply({ error: error.message }); });
         child.on("close", code => {
-          clearTimeout(timeout); active.delete(stop);
+          clearTimeout(timeout); clearTimeout(killTimer); active.delete(stop);
           touchVolumes([projectVolume, skillsVolume]);
-          if (cancelled) { reply({ error: input.timeout === undefined ? "aborted" : `timeout:${input.timeout}` }); return; }
+          if (cancelled) {
+            // 补偿清理：防止首次 stop 时容器尚未被 dockerd 登记而漏删。
+            forceRemoveContainer(name);
+            reply({ error: input.timeout === undefined ? "aborted" : `timeout:${input.timeout}` });
+            return;
+          }
           reply({ exitCode: code });
         });
         return;
@@ -499,6 +522,7 @@ export async function createCreativeRunnerHost({
       clearInterval(gcTimer);
       await (sweeping ?? null); // 等在途扫尾收束，避免关闭后仍有 docker 调用漂出。
       for (const stop of active) stop();
+      await Promise.allSettled([...cleanups]);
       closing = true;
       for (const next of waiting.splice(0)) next.reject(new Error("创作宿主已关闭。"));
       await Promise.all(pool.map(entry => entry.shutdown()));

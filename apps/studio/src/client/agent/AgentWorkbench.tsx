@@ -22,6 +22,7 @@ import { MATERIAL_DEFAULT_TITLES, MATERIAL_UNITS } from "./material-labels.js";
 import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, Moon, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Sparkles, Sun, Trash2, UserRound, X } from "lucide-react";
 import { motion } from "motion/react";
 import { useStudioTheme } from "../theme.js";
+import { subscribeToAuthenticationLoss } from "../auth-api.js";
 import { ArtifactIcon, ConversationSkeleton, stageOwnedLabel, FrameEmptyPreview, FrameWelcome } from "./FramePresentation.js";
 import { adminPage, framePageTitle, type FramePage } from "./frame-pages.js";
 import { hydrateReferences } from "./references.js";
@@ -268,7 +269,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const rebindCommands = useRef(new Map<string, string>());
   const cancelCommands = useRef(new Map<string, CancelRun>());
   const pendingDraftSaves = useRef(new Map<string, { draft: DraftState; ownerId: string | undefined; timer: number }>());
+  const authLostRef = useRef(false);
+  const archivedIds = useRef(new Set<string>());
+  const [revisionReadAttempt, setRevisionReadAttempt] = useState(0);
+  const cancelAllDraftSaves = useCallback(() => {
+    for (const pending of pendingDraftSaves.current.values()) {
+      window.clearTimeout(pending.timer);
+    }
+    pendingDraftSaves.current.clear();
+  }, []);
   const flushDraftSaves = useCallback((targetId?: string) => {
+    if (authLostRef.current) {
+      cancelAllDraftSaves();
+      return;
+    }
     if (targetId !== undefined) {
       const pending = pendingDraftSaves.current.get(targetId);
       if (!pending) return;
@@ -282,7 +296,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       saveDraft(id, pending.draft, pending.ownerId);
     }
     pendingDraftSaves.current.clear();
-  }, []);
+  }, [cancelAllDraftSaves]);
+  useEffect(() => subscribeToAuthenticationLoss(() => {
+    authLostRef.current = true;
+    cancelAllDraftSaves();
+  }), [cancelAllDraftSaves]);
+  const handleLogout = useMemo(() => (
+    onLogout
+      ? async () => {
+          authLostRef.current = true;
+          cancelAllDraftSaves();
+          await onLogout();
+        }
+      : undefined
+  ), [onLogout, cancelAllDraftSaves]);
   const cancelDraftSave = useCallback((id: string) => {
     const pending = pendingDraftSaves.current.get(id);
     if (!pending) return;
@@ -331,7 +358,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     try {
       const page = await agentApi.listConversations();
       if (mounted.current) {
-        setConversations(current => mergeConversations(current, page.items));
+        const activeItems = page.items.filter(item => !archivedIds.current.has(item.id));
+        setConversations(current => mergeConversations(current, activeItems));
         if (!conversationPageLoaded.current) setConversationCursor(page.nextCursor);
         conversationPageLoaded.current = true;
       }
@@ -778,10 +806,17 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     // 刷新恢复的旧作品可能不在首页；会话快照先就绪，补读才有可合并的位置。
     if (page !== "chat" || !selection || !conversationId || view.conversation.id !== conversationId) return;
     const key = `${selection.artifactId}:${selection.revisionId}`;
+    const errKey = `revision:${key}`;
     const generation = viewGeneration.current.token;
     let disposed = false;
     // 打开制作记录不取消原作品读取；返回时仍使用这份固定修订。
     const current = () => !disposed && mounted.current && viewGeneration.current.token === generation;
+    setReferenceErrors(existing => {
+      if (!(errKey in existing)) return existing;
+      const next = { ...existing };
+      delete next[errKey];
+      return next;
+    });
     void Promise.all([
       !view.artifacts.some(item => item.id === selection.artifactId) ? agentApi.readArtifactHead(selection.artifactId).then(head => {
         if (!current()) return;
@@ -792,10 +827,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       !selectedRevision ? agentApi.readRevision(selection.artifactId, selection.revisionId).then(revision => {
         if (current()) rememberRevisions(conversationId, { [key]: revision });
       }) : Promise.resolve(),
-    ]).catch(error => { if (current()) setActionError(error instanceof Error ? error.message : "无法读取产物。"); });
+    ]).catch(error => {
+      if (!current()) return;
+      const msg = error instanceof Error ? error.message : "无法读取产物。";
+      setReferenceErrors(existing => ({ ...existing, [errKey]: msg }));
+      setActionError(msg);
+    });
 
     return () => { disposed = true; };
-  }, [selection, conversationId, view.conversation.id, page]);
+  }, [selection, conversationId, view.conversation.id, page, revisionReadAttempt]);
 
   // 总览保持多作品入口；修订由可见卡片及单件审阅按需读取，不随快照批量拉取。
 
@@ -867,10 +907,18 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     try {
       await agentApi.archiveConversation(id);
       if (!mounted.current) return;
+      archivedIds.current.add(id);
       setConfirmArchiveId(null);
       setConversations(current => current.filter(item => item.id !== id));
       cache.current.delete(id);
+      cancelDraftSave(id);
       clearDraft(id, storageOwner);
+      setDrafts(current => {
+        if (!(id in current)) return current;
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
       clearReadingView(id, storageOwner);
       if (activeId.current === id) {
         setSidebarHidden(true);
@@ -1259,13 +1307,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   // 失败回合一键重试：按原 requestId 找到对应用户消息并重新发送，不改写当前输入框草稿。
   const retryFailedTurn = async (failedRequestId: string | null) => {
     const id = view.conversation.id;
-    if (!id || !failedRequestId || !canSend || sendingNow || sending.current.has(id) || view.activeRequestId) return;
+    if (!id || !failedRequestId || !canSend || sendingNow || sending.current.has(id) || view.activeRequestId || pendingSend[id]) return;
     const failedUserMsg = [...view.messages].reverse().find(item => item.role === "user" && item.requestId === failedRequestId);
     if (!failedUserMsg) return;
     const command: MessageInput = {
       ...messageInput(failedUserMsg.text, failedUserMsg.target ?? null),
       ...(failedUserMsg.librarySelections.length ? { librarySelections: failedUserMsg.librarySelections } : {}),
       ...(failedUserMsg.uploads?.length ? { uploads: failedUserMsg.uploads.map(item => item.source) } : {}),
+      ...(!failedUserMsg.target && failedUserMsg.reviewContext != null ? { reviewContext: failedUserMsg.reviewContext } : {}),
       skillId: null,
       mode: "new",
       steerRequestId: null,
@@ -1758,7 +1807,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   };
 
   return <div ref={rootRef} className={`agent-root${sidebarHidden || focusPreview ? " sidebar-hidden" : ""}${focusPreview ? " review-focused" : ""}`}
-    data-compact-workspace={compactWork || undefined} data-chat-drawer={compactWork && chatDrawer || undefined}
+    data-compact-workspace={compactWork || undefined} data-narrow-chat={narrow && !compactWork || undefined} data-chat-drawer={compactWork && chatDrawer || undefined}
     onPointerDownCapture={event => {
       if (compactWork && chatDrawer && event.target instanceof Element && !event.target.closest(".agent-chat,.agent-side,.agent-rail")) setChatDrawer(false);
       if (!sidebarHidden && event.target instanceof Element && !event.target.closest(".agent-side,.agent-rail,[aria-label='切换侧栏']")) setSidebarHidden(true);
@@ -1802,7 +1851,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           {renaming?.id === conversation.id && renaming.location === "side" ? <input autoFocus className="agent-rename-input" value={renaming.title}
             onChange={event => setRenaming({ id: conversation.id, title: event.target.value, location: "side" })}
             onBlur={() => void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision)}
-            onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} aria-label="会话名称" />
+            onKeyDown={event => { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === "Enter") { event.preventDefault(); void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} aria-label="会话名称" />
             : confirming ? <div className="agent-conversation-confirm" role="group" aria-label={`确认删除「${conversation.title}」`}>
               <span>删除此对话？</span>
               <button type="button" className="agent-conversation-confirm-yes" disabled={archivingId === conversation.id} onClick={() => void archiveConversation(conversation.id)}>{archivingId === conversation.id ? "删除中…" : "确认"}</button>
@@ -1818,7 +1867,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     </aside>
     <main className="agent-frame">
 
-      {settingsVisited ? <Suspense fallback={null}><FrameSettings budget={budget?.value ?? null} budgetIssue={budget?.issue ?? ''} onBudgetRetry={() => setBudgetAttempt(n => n + 1)} onStorageCleaned={invalidateArchivedMedia} page={page} bootstrap={bootstrap} conversations={conversations} onConversation={openConversation} onPage={setPage} onLogout={onLogout} onCatalogRefresh={refreshBootstrap} onSkillMutationChange={setSkillMutation} onLibraryBringIn={bringLibraryPicks} libraryBringTarget={conversationId ? "current" : "new"} /></Suspense> : null}
+      {settingsVisited ? <Suspense fallback={null}><FrameSettings budget={budget?.value ?? null} budgetIssue={budget?.issue ?? ''} onBudgetRetry={() => setBudgetAttempt(n => n + 1)} onStorageCleaned={invalidateArchivedMedia} page={page} bootstrap={bootstrap} conversations={conversations} onConversation={openConversation} onPage={setPage} onLogout={handleLogout} onCatalogRefresh={refreshBootstrap} onSkillMutationChange={setSkillMutation} onLibraryBringIn={bringLibraryPicks} libraryBringTarget={conversationId ? "current" : "new"} /></Suspense> : null}
       <div ref={chatWorkspace} className="agent-chat-workspace" hidden={page !== "chat"}>
       {connectionState ? <div role="status" className="agent-connection-state">{connectionState}<button type="button" onClick={() => conversationId && void refreshSnapshot(conversationId, true)}>重新连接</button></div> : null}
       {bootError ? <div className="agent-action-error" role="alert"><span>{bootError}</span><button type="button" onClick={() => {
@@ -1829,13 +1878,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       }}>重试</button><button type="button" onClick={() => setBootError("")}>关闭</button></div> : null}
       {actionError ? <div className="agent-action-error" role="alert"><span>{actionError}</span><button type="button" onClick={() => setActionError("")}>知道了</button></div> : null}
       {focusPreview && !workMode ? progressCard(true) : null}
-      <Group className="agent-main" orientation="horizontal" id="vf-agent-panels" onLayoutChanged={layout => { if (!compactWork && layout["agent-chat"]) savePanelLayout(layout); }} defaultLayout={panelLayout ?? undefined}>
-        <Panel id="agent-chat" defaultSize="29%" minSize="25%" maxSize="42%" collapsible panelRef={chatPanel} onResize={size => { if (!compactWork) setFocusPreview(size.asPercentage === 0); }}>
+      <Group className="agent-main" orientation="horizontal" id="vf-agent-panels" onLayoutChanged={layout => { if (!compactWork && !narrow && layout["agent-chat"]) savePanelLayout(layout); }} defaultLayout={panelLayout ?? undefined}>
+        <Panel id="agent-chat" defaultSize="29%" minSize="25%" maxSize="42%" collapsible panelRef={chatPanel} onResize={size => { if (!compactWork && !narrow) setFocusPreview(size.asPercentage === 0); }}>
           <section className="agent-chat" inert={chatHidden}>
 <header className="agent-topbar agent-conversation-heading">
         <button type="button" ref={sidebarToggle} className="agent-icon-button" aria-label="切换侧栏" aria-expanded={!sidebarHidden} onClick={() => toggleSidebar(sidebarToggle.current)}><PanelLeft /></button>
-        <div className="agent-topbar-title">{renaming?.id === conversationId && renaming.location === "topbar" && conversationId ? <input autoFocus className="agent-rename-input" aria-label="会话名称" value={renaming.title} onChange={event => setRenaming({ id: conversationId, title: event.target.value, location: "topbar" })} onBlur={() => void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision)} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} /> : <h1 onDoubleClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}>{page === "chat" ? title : framePageTitle[page]}</h1>}</div>
-        <button type="button" className="agent-title-rename" aria-label="重命名当前对话" hidden={page !== "chat" || !conversationId} onClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}><Pencil /></button>
+        <div className="agent-topbar-title">{renaming?.id === conversationId && renaming.location === "topbar" && conversationId ? <input autoFocus className="agent-rename-input" aria-label="会话名称" value={renaming.title} onChange={event => setRenaming({ id: conversationId, title: event.target.value, location: "topbar" })} onBlur={() => void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision)} onKeyDown={event => { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === "Enter") { event.preventDefault(); void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} /> : <h1 onDoubleClick={() => !conversationLoading && conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}>{page === "chat" ? title : framePageTitle[page]}</h1>}</div>
+        <button type="button" className="agent-title-rename" aria-label="重命名当前对话" hidden={page !== "chat" || !conversationId} disabled={conversationLoading} onClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}><Pencil /></button>
         {compactWork && chatDrawer ? <button type="button" className="agent-icon-button" aria-label="关闭对话" onClick={closeChat}><X /></button> : null}
         <span className="agent-runtime-label agent-sr-only">{model?.availability === "configured" ? `${model.name}${isSimulated ? " · 模拟媒体" : ""}` : "文本模型待配置"}</span>
       </header>
@@ -1942,9 +1991,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               </div> : <div id="agent-composer-hint" className="agent-config-note" role="status">{canManage ? <>可以先写草稿，发送前请<button className="agent-text-link" type="button" onClick={() => setPage("models")}>配置文本模型</button>。</> : bootstrap ? "可以先写草稿，请联系管理员配置文本模型后发送。" : "可以先写草稿。"}</div>}
               {conversationId && pendingSend[conversationId] && !sendingNow ? <button type="button" className="agent-retry-send" onClick={() => void sendMessage("new", true)}>重试上次发送（保留原请求）</button> : null}
             </footer>
-            {libraryPickerOpen ? <Suspense fallback={null}><LibraryPickerDialog
-              onClose={() => { setLibraryPickerOpen(false); libraryPickerTrigger.current?.focus(); }}
-              onConfirm={picks => updateDraft(draft => ({ librarySelections: mergeLibraryPicks(draft.librarySelections, picks) }))} /></Suspense> : null}
           </section>
         </Panel>
         <Separator className="agent-resizer" aria-label="调整对话与预览的宽度" title="拖动或用左右方向键调整宽度" />
@@ -2013,6 +2059,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onOpenRun={runId => void openRun(runId)}
               onCloseRun={() => { openIntent.current++; setInspectedRun(null); }}
               onRetryRunRead={() => setRunReadAttempt(value => value + 1)}
+              onRetryRevisionRead={() => setRevisionReadAttempt(value => value + 1)}
               onCancelRun={r => void cancelProduction(r)}
               onOpenArtifact={openArtifact}
               onLoadMoreOutputs={kind => void loadMoreOutputs(kind)}
@@ -2046,6 +2093,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       </Group>
       </div>
     </main>
+    {libraryPickerOpen ? <Suspense fallback={null}><LibraryPickerDialog
+      onClose={() => { setLibraryPickerOpen(false); libraryPickerTrigger.current?.focus(); }}
+      onConfirm={picks => updateDraft(draft => ({ librarySelections: mergeLibraryPicks(draft.librarySelections, picks) }))} /></Suspense> : null}
   </div>;
 }
 

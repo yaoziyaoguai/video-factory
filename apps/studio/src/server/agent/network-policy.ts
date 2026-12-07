@@ -1,14 +1,20 @@
 import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { Agent } from "undici";
 import { AgentError } from "./errors.js";
 
-// 对外 HTTP 出网（目前是 NewsNow 自托管实例）的私网边界：
-// 保存配置时同步拦截 IP 字面量，发起请求前异步核对 DNS 解析结果，
+// 对外 HTTP 出网的私网边界：
+// 保存配置时同步拦截 IP 字面量，发起请求前异步核对 DNS 解析结果并固定已核验 IP，
 // 防止 Web 进程被配置成探针去访问内网服务或云元数据端点（如 169.254.169.254、100.100.100.200）。
-// 本机联调（README 的 127.0.0.1:4444 榜单服务）用 STUDIO_DEV=1 或 NEWSNOW_ALLOW_PRIVATE_NETWORK=1 显式放行。
+// STUDIO_DEV=1 为本机开发全局放行；NEWSNOW_ALLOW_PRIVATE_NETWORK=1 仅放行 NewsNow 榜单实例，不得外溢到其他出网路径。
 // 同网部署（Docker 网络内的 http://vf-newsnow:4444）按 origin 精确放行，见 newsNowOriginAllowed。
 
+export function devPrivateNetworkAllowed(environment: NodeJS.ProcessEnv = process.env): boolean {
+  return environment.STUDIO_DEV === "1";
+}
+
 export function privateNetworkAllowed(environment: NodeJS.ProcessEnv = process.env): boolean {
-  return environment.STUDIO_DEV === "1" || environment.NEWSNOW_ALLOW_PRIVATE_NETWORK === "1";
+  return devPrivateNetworkAllowed(environment) || environment.NEWSNOW_ALLOW_PRIVATE_NETWORK === "1";
 }
 
 /**
@@ -120,19 +126,91 @@ export function assertPublicEndpointLiteral(host: string): void {
   }
 }
 
-export type HostResolver = (host: string) => Promise<{ address: string }[]>;
+export type HostResolver = (host: string) => Promise<{ address: string; family?: number }[]>;
+export interface PinnedAddress { address: string; family: number }
 
 const defaultResolveHost: HostResolver = host => lookup(host, { all: true, verbatim: true });
 
-/** 请求前解析目标主机并核对全部记录；任一记录落在私网即拒绝，覆盖多值 DNS 与 rebinding 到内网的常见形态。 */
-export async function assertPublicResolvedHost(host: string, resolveHost: HostResolver = defaultResolveHost, allowPrivate = privateNetworkAllowed()): Promise<void> {
-  if (allowPrivate) return;
+/** 请求前解析目标主机并核对全部记录；任一记录落在私网即拒绝，并返回已核验的地址列表供连接固定使用。 */
+export async function resolvePublicHost(
+  host: string,
+  resolveHost: HostResolver = defaultResolveHost,
+  allowPrivate = devPrivateNetworkAllowed(),
+): Promise<PinnedAddress[] | null> {
+  if (allowPrivate) return null;
   const bare = host.replace(/^\[|\]$/g, "");
   if (isPrivateIpAddress(bare)) throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
+  const literalFamily = isIP(bare);
+  if (literalFamily !== 0) return [{ address: bare, family: literalFamily }];
   const records = await resolveHost(bare);
+  const pinned: PinnedAddress[] = [];
   for (const record of records) {
     if (isPrivateIpAddress(record.address)) {
       throw new AgentError("FORBIDDEN", `目标地址解析到内网 IP（${record.address}），已拒绝请求。`);
     }
+    const family = record.family ?? (record.address.includes(":") ? 6 : 4);
+    pinned.push({ address: record.address, family });
   }
+  return pinned;
+}
+
+/** 请求前解析目标主机并核对全部记录；默认仅 STUDIO_DEV=1 放行私网（NewsNow 需显式传入 privateNetworkAllowed()）。 */
+export async function assertPublicResolvedHost(
+  host: string,
+  resolveHost: HostResolver = defaultResolveHost,
+  allowPrivate = devPrivateNetworkAllowed(),
+): Promise<void> {
+  await resolvePublicHost(host, resolveHost, allowPrivate);
+}
+
+function envProxyApplies(url: URL, environment: NodeJS.ProcessEnv = process.env): boolean {
+  const proxy = url.protocol === "https:"
+    ? (environment.HTTPS_PROXY ?? environment.https_proxy ?? environment.HTTP_PROXY ?? environment.http_proxy)
+    : (environment.HTTP_PROXY ?? environment.http_proxy);
+  if (!proxy) return false;
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const rawNoProxy = environment.NO_PROXY ?? environment.no_proxy ?? "";
+  if (!rawNoProxy.trim()) return true;
+  return !rawNoProxy
+    .split(",")
+    .map(entry => entry.trim().toLowerCase())
+    .filter(Boolean)
+    .some(entry => {
+      if (entry === "*") return true;
+      const bareEntry = entry.replace(/:\d+$/, "");
+      return hostname === bareEntry || hostname.endsWith(bareEntry.startsWith(".") ? bareEntry : `.${bareEntry}`);
+    });
+}
+
+/**
+ * 核验目标地址不落入私网，并在直连真实 fetch 时固定已核验的 DNS 解析结果，消除校验与连接之间的 DNS Rebinding 窗口。
+ * 若运维配置了出网代理（HTTP(S)_PROXY）且目标未命中 NO_PROXY，则保留全局代理分发器，不绕开代理。
+ */
+export async function openPinnedPublicDispatcher(
+  url: URL,
+  fetchImpl: typeof fetch,
+  options: { resolveHost?: HostResolver | undefined; allowPrivate?: boolean | undefined } = {},
+): Promise<{ dispatcher?: Agent; close: () => Promise<void> }> {
+  const allowPrivate = options.allowPrivate ?? devPrivateNetworkAllowed();
+  if (allowPrivate) return { close: async () => {} };
+  const bare = url.hostname.replace(/^\[|\]$/g, "");
+  if (fetchImpl === fetch || options.resolveHost) {
+    const addresses = await resolvePublicHost(url.hostname, options.resolveHost, false);
+    if (fetchImpl === fetch && addresses && addresses.length > 0 && !envProxyApplies(url)) {
+      const dispatcher = new Agent({
+        connect: {
+          lookup(_hostname, lookupOptions, callback) {
+            if (lookupOptions.all) callback(null, addresses);
+            else callback(null, addresses[0]!.address, addresses[0]!.family);
+          },
+        },
+      });
+      return { dispatcher, close: () => dispatcher.destroy() };
+    }
+    return { close: async () => {} };
+  }
+  if (isPrivateIpAddress(bare)) {
+    throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
+  }
+  return { close: async () => {} };
 }

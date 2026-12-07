@@ -104,6 +104,8 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
   const [adoptedIds, setAdoptedIds] = useState<Record<string, boolean>>({});
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const batchIdRef = useRef(batchId);
+  batchIdRef.current = batchId;
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -165,11 +167,12 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
           <button type="button" className="agent-batch-adopt" data-adopted={adopted || undefined} aria-label={adopted ? `已采用「${candidate.title || `第 ${index + 1} ${MATERIAL_UNITS[candidate.kind]}`}」` : `采用「${candidate.title || `第 ${index + 1} ${MATERIAL_UNITS[candidate.kind]}`}」`} disabled={!onAdopt || adoptDisabled || adopting || adopted}
             onClick={() => {
               if (!onAdopt || adopting || adopted) return;
+              const targetBatchId = batchId;
               const result = onAdopt(detail, candidate, index);
               if (result && typeof (result as Promise<boolean>).then === "function") {
                 setAdoptingId(candidate.candidateId);
                 void (result as Promise<boolean>).then(ok => {
-                  if (!mountedRef.current) return;
+                  if (!mountedRef.current || batchIdRef.current !== targetBatchId) return;
                   setAdoptingId(cur => cur === candidate.candidateId ? null : cur);
                   if (ok) setAdoptedIds(cur => ({ ...cur, [candidate.candidateId]: true }));
                 });

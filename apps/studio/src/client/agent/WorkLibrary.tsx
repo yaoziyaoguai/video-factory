@@ -414,17 +414,44 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
   const entry = load.items.find(item => item.video.revisionId === openRevisionId) ?? null;
   const picks = entry ? buildLibraryPicks(entry, pickedKeys) : [];
   const togglePick = (key: string) => setPickedKeys(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === "Tab" && dialog.current && !dialog.current.contains(document.activeElement)) {
+        const focusables = dialog.current.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
+        if (focusables.length) {
+          event.preventDefault();
+          (event.shiftKey ? focusables[focusables.length - 1] : focusables[0])?.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown, true);
+  }, []);
+  useEffect(() => {
+    // 切换视频条目后原点击按钮被卸载：若焦点回落到 body，立即拉回弹窗容器以保持键盘焦点陷阱与 Esc 可用。
+    if (dialog.current && !dialog.current.contains(document.activeElement)) {
+      dialog.current.focus();
+    }
+  }, [openRevisionId, load.phase]);
   const onKeyDown = (event: ReactKeyboardEvent) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); return; }
     if (event.key !== "Tab") return;
     const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
     const first = focusables[0]!, last = focusables[focusables.length - 1]!;
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog.current)) { event.preventDefault(); first.focus(); }
   };
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <motion.div className="agent-modal agent-library-picker" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="agent-library-picker-title" ref={dialog} onKeyDown={onKeyDown}>
+    <motion.div className="agent-modal agent-library-picker" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="agent-library-picker-title" tabIndex={-1} ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id="agent-library-picker-title">从作品库选择</h3><p>勾选只加入当前输入草稿，随下一条消息带入，不会自动发送</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭作品库选择" autoFocus onClick={onClose}><X aria-hidden="true" /></button>

@@ -981,11 +981,12 @@ export class FlowMediaPort implements MediaExecutionPort {
     } catch (error) {
       if (error instanceof FlowSidecarHttpError) {
         if (error.status === 404) {
-          return this.observations.stableUnknown(
+          const obs = this.observations.stableUnknown(
             query.attemptId,
             "Flow 云端浏览器侧车未查到该原任务记录，无法证明是否已提交；按防双扣策略保持未知，绝不自动重发。",
             effectiveTaskId,
           );
+          return effectiveTaskId === null ? { ...obs, recoveryExhausted: true } : obs;
         }
         if (error.state === "auth_required" || error.status === 401 || error.status === 403) {
           return this.observations.stableUnknown(
@@ -1026,11 +1027,12 @@ export class FlowMediaPort implements MediaExecutionPort {
       reply = await this.options.client.cancelTask(query.attemptId);
     } catch (error) {
       if (error instanceof FlowSidecarHttpError && error.status === 404) {
-        return this.observations.stableUnknown(
+        const obs = this.observations.stableUnknown(
           query.attemptId,
           "Flow 侧车未查到该任务记录，无法确认是否已扣费或取消；按防双扣策略保持未知，不补发。",
           effectiveTaskId,
         );
+        return effectiveTaskId === null ? { ...obs, recoveryExhausted: true } : obs;
       }
       return this.observations.unstableUnknown(
         query.attemptId,

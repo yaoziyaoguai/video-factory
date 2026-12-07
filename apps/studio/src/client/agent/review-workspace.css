@@ -665,6 +665,7 @@
   min-width: 0;
 }
 .agent-batch > summary:hover { background: var(--frame-soft); }
+.agent-batch > summary:focus-visible { outline-offset: -2px; }
 .agent-batch > summary > span { min-width: 0; overflow-wrap: anywhere; }
 .agent-batch-results { margin: 0; padding: 4px 11px 11px 22px; border-top: 1px solid var(--frame-line); }
 .agent-batch-results li { margin: 10px 0; min-width: 0; overflow-wrap: anywhere; }
@@ -944,6 +945,7 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
   border-radius: var(--radius-sm);
 }
 .agent-root .agent-delivery-open:hover { background: var(--frame-soft); }
+.agent-root .agent-delivery-open:focus-visible { outline-offset: -2px; }
 .agent-delivery-title { min-width: 0; display: flex; gap: 6px; align-items: center; }
 .agent-delivery-title strong {
   font-size: 13.5px;
@@ -1172,7 +1174,7 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
   top: calc(100% + 5px);
   bottom: auto;
   right: 0;
-  z-index: 15;
+  z-index: 7;
   min-width: 192px;
   padding: 6px;
   border: 1px solid var(--frame-line-strong);
@@ -1438,8 +1440,8 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
   font-size: 12.5px;
   font-weight: 650;
 }
-.agent-root .agent-stage-primary:hover:not(:disabled),
-.agent-root .agent-stage-primary:focus-visible {
+.agent-root .agent-stage-primary:not(.agent-stage-finalize):hover:not(:disabled),
+.agent-root .agent-stage-primary:not(.agent-stage-finalize):focus-visible {
   background: var(--frame-cta-hover);
   color: var(--frame-cta-ink);
 }
@@ -1449,14 +1451,20 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
   border-color: var(--frame-line);
   opacity: 1;
 }
-.agent-review-actions .agent-stage-primary.agent-stage-finalize {
+.agent-review-actions .agent-stage-primary.agent-stage-finalize:not(:disabled) {
   background: var(--frame-green);
   border-color: var(--frame-green);
   color: #08090a;
 }
-html[data-theme="light"] .agent-review-actions .agent-stage-primary.agent-stage-finalize { color: #ffffff; }
+html[data-theme="light"] .agent-review-actions .agent-stage-primary.agent-stage-finalize:not(:disabled) { color: #ffffff; }
+.agent-review-actions .agent-stage-primary.agent-stage-finalize:disabled {
+  background: var(--frame-disabled-bg);
+  border-color: var(--frame-line);
+  color: var(--frame-disabled-ink);
+  opacity: 1;
+}
 .agent-root .agent-stage-primary.agent-stage-finalize:hover:not(:disabled),
-.agent-root .agent-stage-primary.agent-stage-finalize:focus-visible {
+.agent-root .agent-stage-primary.agent-stage-finalize:focus-visible:not(:disabled) {
   filter: brightness(1.06);
 }
 .agent-review-actions .agent-stage-approve {

@@ -318,4 +318,66 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
     expect(meta.getAttribute("content")).toBe("#08090a");
   });
+
+  it("窄屏空对话设置 data-narrow-chat 占满全宽；作品库选材弹层挂载在 chat 外且点选条目后 Esc 仍可关闭", async () => {
+    const user = userEvent.setup();
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn((query: string) => ({
+        matches: /max-width:\s*960px/.test(query),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    try {
+      const conv = makeConv("cnv-mobile", "移动端对话");
+      const libItems: LibraryVideo[] = [
+        {
+          conversationId: "c1", workId: "w1", title: "雨夜街角", finalizedAt: "2026-12-06T12:00:00.000Z",
+          video: { artifactId: "a1", revisionId: "r1" }, plan: null, content: null, originMessageId: null,
+          narrationText: null, materials: [], project: null, projectFiles: [],
+          reviewSources: [], provenanceStatus: "not_recorded",
+        },
+      ];
+      vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/agent/v1/bootstrap")) return Promise.resolve(jsonResponse(BOOTSTRAP));
+        if (url.endsWith("/api/agent/v1/conversations")) return Promise.resolve(jsonResponse({ items: [conv], nextCursor: null, watermark: "w" }));
+        if (url.includes("/conversations/cnv-mobile/snapshot")) return Promise.resolve(jsonResponse(makeSnapshot(conv)));
+        if (url.includes("/api/agent/v1/library/videos")) return Promise.resolve(jsonResponse({ items: libItems, nextCursor: null }));
+        return Promise.resolve(jsonResponse({}));
+      }));
+
+      const { container } = render(
+        <MemoryRouter initialEntries={["/agent/cnv-mobile"]}>
+          <Routes>
+            <Route path="/agent/:conversationId" element={<AgentWorkbench />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+
+      await screen.findByRole("textbox", { name: "消息输入" });
+      const root = container.querySelector(".agent-root");
+      expect(root).toHaveAttribute("data-narrow-chat", "true");
+
+      // 打开作品库选材弹窗：不能被困在 .agent-chat 层叠上下文内。
+      await user.click(screen.getByRole("button", { name: "从作品库选择" }));
+      const dialog = await screen.findByRole("dialog", { name: "从作品库选择" });
+      expect(dialog.closest(".agent-chat")).toBeNull();
+
+      // 点击条目触发列表按钮卸载后，按 Escape 仍必须关闭弹窗。
+      await user.click(await screen.findByRole("button", { name: /雨夜街角/ }));
+      expect(await screen.findByRole("button", { name: "换一个视频" })).toBeVisible();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "从作品库选择" })).toBeNull());
+    } finally {
+      Object.defineProperty(window, "matchMedia", { writable: true, value: originalMatchMedia });
+    }
+  });
 });

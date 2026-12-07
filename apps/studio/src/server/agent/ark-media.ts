@@ -14,7 +14,7 @@ import type { ArkVideoProfile } from "./media-config.js";
 import { LocalRenderPort } from "./local-render.js";
 import {
   aspectRatioMismatch, audioModeMismatch, durationMismatch, PortObservations, ProviderHttpError, providerRequestJson, settleDownloadedVideo,
-  validateHttpUrl, withZeroCostBilling,
+  withZeroCostBilling,
 } from "./media-port-support.js";
 
 // Ark Seedance 薄适配：submit 只等创建回执并立即保存 task ID；query 只 GET 原任务；
@@ -206,7 +206,7 @@ export class ArkMediaPort implements MediaExecutionPort {
       attemptId: query.attemptId, runId: query.runId, operationId: query.operationId, providerTaskId: query.providerTaskId,
       attemptDir, finalFile: path.join(attemptDir, "download.mp4"),
       ...(typeof (task?.usage as {completion_tokens?:unknown})?.completion_tokens==="number" ? {usage:{outputTokens:(task!.usage as {completion_tokens:number}).completion_tokens}} : {}),
-      ...(task ? { download: { url: validateHttpUrl(content?.video_url), fetchImpl: this.fetchImpl,
+      ...(task ? { download: { url: content?.video_url, fetchImpl: this.fetchImpl,
         downloadTimeoutMs: this.options.downloadTimeoutMs, maxDownloadBytes: this.options.maxDownloadBytes } } : {}),
       validate: (facts, op) => arkOutputMismatch(facts, op.parameters)
         ?? durationMismatch(facts, op.parameters.durationSeconds) ?? audioModeMismatch(facts, op.parameters.audioMode),

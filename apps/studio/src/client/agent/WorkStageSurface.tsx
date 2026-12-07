@@ -80,6 +80,7 @@ export interface WorkStageSurfaceProps {
   onOpenRun: (runId: string) => void;
   onCloseRun: () => void;
   onRetryRunRead: () => void;
+  onRetryRevisionRead?: () => void;
   onCancelRun: (run: Run) => void;
   onOpenArtifact: (artifactId: string, revisionId?: string) => void;
   onLoadMoreOutputs: (kind: "artifacts" | "proposals" | "runs") => void;
@@ -114,7 +115,7 @@ export function WorkStageSurface({
   reviewNavigation, reviewBuffers, revisionCache, referenceErrors, unreadArtifactIds, proposalsOpen, onProposalsOpenChange,
   budgetRemaining, mediaPoolModels, accepting, rebindingIds, canSend, isSimulated, materialAdoptDisabled, reviewBusyKeys,
   reviewRequests, feedback, feedbackOpen, onToggleFeedbackOpen, feedbackDraft, feedbackSaved, savingFeedback,
-  onUpdateFeedback, onSaveFeedback, onOpenRun, onCloseRun, onRetryRunRead, onCancelRun, onOpenArtifact,
+  onUpdateFeedback, onSaveFeedback, onOpenRun, onCloseRun, onRetryRunRead, onRetryRevisionRead, onCancelRun, onOpenArtifact,
   onLoadMoreOutputs, onLoadMoreWorks, onBackToWork, onDiscussArtifact, onApproveStandalone, onPrepareSimulatedProposal,
   onCloseBatch, onAdoptMaterial, onShowChat, onSelectWork, onOpenReview, onCacheRevision, onBindStageTarget,
   onConfirmReview, onContinueReview, onAdoptPreview, onEnsureRun, onRetryReferences, onAcceptProposal,
@@ -134,7 +135,11 @@ export function WorkStageSurface({
         <div className={standaloneScript ? "agent-standalone-script" : undefined}>
         <section aria-label={standaloneScript ? "草稿与修改" : undefined}>
         {standaloneScript ? <div className="agent-work-pane-title"><h3>草稿与修改</h3>{openRevision ? <span>v{openRevision.revisionNumber}</span> : null}</div> : null}
-        <div className="agent-preview-body">{openRevision ? <RevisionBody revision={openRevision} simulated={isSimulated} /> : <div className="agent-preview-loading">正在读取…</div>}</div>
+        <div className="agent-preview-body">{openRevision
+          ? <RevisionBody revision={openRevision} simulated={isSimulated} />
+          : selection && referenceErrors[`revision:${selection.artifactId}:${selection.revisionId}`]
+            ? <div className="agent-preview-loading" role="alert">产物修订读取失败。{onRetryRevisionRead ? <button type="button" onClick={onRetryRevisionRead}>重试读取</button> : null}</div>
+            : <div className="agent-preview-loading">正在读取…</div>}</div>
         <footer className="agent-preview-actions">
           {standaloneScript && !viewingOldRevision && openRevision ? openArtifactHead.standaloneApproval?.revisionId === openRevision.revisionId
             ? <span className="agent-stage-muted">这一版已认可。</span>
@@ -155,7 +160,7 @@ export function WorkStageSurface({
       : openBatchId ? <article className="agent-paper" data-testid="standalone-batch">
         <header className="agent-preview-header"><h2>素材批次</h2><button type="button" className="agent-text-link" onClick={onCloseBatch}>返回</button></header>
         <div className="agent-preview-body">
-          <MaterialBatchCard batchId={openBatchId} summary={materialBatches.find(batch => batch.batchId === openBatchId) ?? null} works={works} open onToggle={() => {}}
+          <MaterialBatchCard key={openBatchId} batchId={openBatchId} summary={materialBatches.find(batch => batch.batchId === openBatchId) ?? null} works={works} open onToggle={() => {}}
             onAdopt={onAdoptMaterial} adoptDisabled={materialAdoptDisabled} />
         </div>
       </article>

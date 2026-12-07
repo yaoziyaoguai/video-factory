@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   ExecutionInput,
@@ -247,11 +247,13 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
 
     if (resp.state === "failed") {
       const msg = redactToken(resp.message ?? resp.error ?? "Colab 任务提交失败。", resolved.apiKey);
+      await this.cleanupAttemptDir(input.attemptId);
       if (resp.preSubmitRefusal) return this.preRefusal(input.attemptId, msg);
       const obs = this.withUsage(this.observations.deterministic(input.attemptId, "failed", taskId, msg), resp.usage);
       return this.isSampleReplay(taskId, resp.usage, resp.sampleReplay) ? withZeroCostBilling(obs) : obs;
     }
     if (resp.state === "cancelled") {
+      await this.cleanupAttemptDir(input.attemptId);
       const obs = this.withUsage(
         this.observations.deterministic(input.attemptId, "cancelled", taskId, resp.message ?? "任务已取消。"),
         resp.usage,
@@ -394,11 +396,13 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
     }
     if (resp.state === "failed") {
       const msg = resp.message ?? resp.error ?? "Colab 视频生成失败。";
+      await this.cleanupAttemptDir(query.attemptId);
       if (resp.preSubmitRefusal) return this.preRefusal(query.attemptId, msg);
       const obs = this.withUsage(this.observations.deterministic(query.attemptId, "failed", taskId, msg), resp.usage);
       return this.isSampleReplay(taskId, resp.usage, resp.sampleReplay) ? withZeroCostBilling(obs) : obs;
     }
     if (resp.state === "cancelled") {
+      await this.cleanupAttemptDir(query.attemptId);
       const obs = this.withUsage(
         this.observations.deterministic(
           query.attemptId,
@@ -480,6 +484,7 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
       );
     }
     if (resp.state === "cancelled") {
+      await this.cleanupAttemptDir(query.attemptId);
       const obs = this.withUsage(
         this.observations.deterministic(
           query.attemptId,
@@ -768,6 +773,10 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
       if (stdinSecret) child.stdin.write(stdinSecret);
       child.stdin.end();
     });
+  }
+
+  private async cleanupAttemptDir(attemptId: string): Promise<void> {
+    await rm(path.join(this.options.workRoot, attemptId), { recursive: true, force: true });
   }
 
   private preRefusal(attemptId: string, message: string): ExecutionObservation {

@@ -936,7 +936,7 @@ html[data-theme="light"] .agent-root .agent-conversation-confirm-yes { color: #f
 }
 .agent-window-banner {
   position: sticky;
-  top: -20px;
+  top: 0;
   z-index: 3;
   display: flex;
   align-items: center;
@@ -1580,6 +1580,11 @@ html[data-theme="light"] .agent-root .agent-conversation-confirm-yes { color: #f
 .frame-export-links a { padding: 5px 4px; color: var(--frame-ink); font-size: 12px; text-underline-offset: 3px; }
 .frame-export-links a:hover { color: var(--frame-accent); }
 .frame-export-links small { padding: 4px; color: var(--frame-muted); max-width: 30ch; font-size: 11px; }
+
+/* —— 窄屏无审片对象时全宽对话（新对话/纯文字对话避免被 29% 分栏压扁） —— */
+.agent-root[data-narrow-chat] .agent-resizer,
+.agent-root[data-narrow-chat] .agent-main > [id=agent-preview] { display: none; }
+.agent-root[data-narrow-chat] #agent-chat { flex: 1 1 100% !important; max-width: 100% !important; width: 100% !important; }
 
 /* —— 窄屏抽屉式对话 —— */
 .agent-root[data-compact-workspace] #agent-chat {

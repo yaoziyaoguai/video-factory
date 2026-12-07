@@ -16,7 +16,7 @@ import {
   parseCreationState, requireWork, resolveContentSource, workInFlight, writeWorkState,
   type StoredReviewGroup, type StoredReviewItem,
 } from "./creative-work.js";
-import { checkCommandReceipt, emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq, requireConversation, storeCommandReceipt, touchConversation } from "./conversation-store.js";
+import { checkCommandReceipt, emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq, requireActiveConversation, storeCommandReceipt, touchConversation } from "./conversation-store.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js";
 import { validatorFor } from "./validate.js";
 import { ProductionBlobs } from "./production-blobs.js";
@@ -53,7 +53,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
 
   acceptMessage(ownerId: string, conversationId: string, input: MessageInput): RequestReceipt {
     const result = this.db.transaction(() => {
-      requireConversation(this.db, ownerId, conversationId);
+      requireActiveConversation(this.db, ownerId, conversationId);
       const proposal = this.requireProposal(ownerId, input.proposalRef!.proposalId);
       if (proposal.conversation_id !== conversationId) throw new AgentError("NOT_FOUND", "当前会话中没有这个提案。");
       const key = { ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId };
@@ -82,6 +82,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
   // 两种可信用户入口共用这个事务内核。Pi 只有 prepare 工具，拿不到此受理入口。
   private admit(ownerId: string, proposalId: string, digest: string, source: string, action: unknown): { run: RunRow; replayed: boolean } {
     const proposal = this.requireProposal(ownerId, proposalId);
+    requireActiveConversation(this.db, ownerId, proposal.conversation_id);
     if (proposal.digest !== digest) throw new AgentError("PROPOSAL_STALE", "提案内容不一致，请重新查看。");
     if (proposal.accepted_run_id) return { run: this.requireRun(ownerId, proposal.accepted_run_id), replayed: true };
     if (!this.enabled) throw new AgentError("CAPABILITY_UNAVAILABLE", "制作能力尚未接入，暂不能受理这份提案。");
@@ -202,7 +203,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
   admitLocalRender(ownerId: string, conversationId: string, request: { requestId: string; messageId: string }, intent: ToolRenderProject, probes?: Map<string, RenderFileProbe>): LocalCreationReceipt {
     if (!this.enabled) throw new AgentError("CAPABILITY_UNAVAILABLE", "制作能力尚未接入，暂不能受理这次本地制作。");
     const receipt = this.db.transaction(() => {
-      requireConversation(this.db, ownerId, conversationId);
+      requireActiveConversation(this.db, ownerId, conversationId);
       const work = requireWork(this.db, ownerId, conversationId, intent.workId);
       if (workInFlight(this.db, work.id)) throw new AgentError("RUN_BUSY", "这件作品已经在制作中。");
       const scope = { ownerId, conversationId };

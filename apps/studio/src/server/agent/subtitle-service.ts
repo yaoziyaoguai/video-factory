@@ -2,6 +2,7 @@ import { execFile, type ExecFileException } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type {
+  ContentSource,
   CreateSubtitleTrack,
   CreationBinding,
   MediaContent,
@@ -21,6 +22,7 @@ import {
 import {
   checkCommandReceipt,
   nextSeq,
+  requireActiveConversation,
   storeCommandReceipt,
 } from "./conversation-store.js";
 import {
@@ -290,11 +292,37 @@ function linkedTtsNarration(
   }
   const runId = videoRow.run_id ?? binding?.runId ?? null;
   if (runId) {
-    const run = db
-      .prepare("SELECT input_revisions_json FROM production_runs WHERE id = ? AND owner_id = ?")
-      .get(runId, scope.ownerId) as { input_revisions_json: string } | undefined;
-    if (run) {
-      for (const ref of JSON.parse(run.input_revisions_json) as RevisionRef[]) addRef(ref);
+    // 运行冻结输入保存在 production_snapshots.spec_json；同轮产出的配音修订保存在 production_operations.output_revision_id。
+    const snap = db
+      .prepare(
+        "SELECT s.spec_json FROM production_runs r JOIN production_snapshots s ON s.id = r.snapshot_id WHERE r.id = ? AND r.owner_id = ?",
+      )
+      .get(runId, scope.ownerId) as { spec_json: string } | undefined;
+    if (snap) {
+      const spec = JSON.parse(snap.spec_json) as {
+        inputSources?: ContentSource[];
+        inputRevisions?: RevisionRef[];
+        operations?: { inputs?: { kind: string; artifactId?: string; revisionId?: string }[] }[];
+      };
+      for (const source of spec.inputSources ?? []) {
+        if (source.kind === "artifact_revision") addRef(source);
+      }
+      for (const ref of spec.inputRevisions ?? []) addRef(ref);
+      for (const op of spec.operations ?? []) {
+        for (const input of op.inputs ?? []) {
+          if (input.kind === "artifact_revision" && input.artifactId && input.revisionId) {
+            addRef({ artifactId: input.artifactId, revisionId: input.revisionId });
+          }
+        }
+      }
+    }
+    const produced = db
+      .prepare(
+        "SELECT ar.artifact_id, ar.id AS revision_id FROM production_operations o JOIN artifact_revisions ar ON ar.id = o.output_revision_id WHERE o.run_id = ? AND o.output_revision_id IS NOT NULL",
+      )
+      .all(runId) as { artifact_id: string; revision_id: string }[];
+    for (const row of produced) {
+      addRef({ artifactId: row.artifact_id, revisionId: row.revision_id });
     }
   }
   const ttsAudios: MediaContent[] = [];
@@ -518,6 +546,7 @@ export async function createSubtitle(
   const prior = checkCommandReceipt<SubtitleReceipt>(db, key, commandBody);
   if (prior.kind === "replay") return prior.receipt;
   const current = () => {
+    requireActiveConversation(db, ownerId, work.conversation_id);
     const live = requireWork(db, ownerId, work.conversation_id, workId);
     if (live.revision !== input.expectedRevision)
       throw new AgentError(
@@ -587,16 +616,20 @@ export function editSubtitles(
   return db.transaction(() => {
     const replay = checkCommandReceipt<SubtitleReceipt>(db, key, input);
     if (replay.kind === "replay") return replay.receipt;
+    // 在写事务内重读最新 artifact 头修订并校验活跃会话，避免跨并发编辑使用事务前过期快照破坏 CAS。
+    const currentArtifact = getArtifactRow(db, scope.ownerId, artifact.id);
+    if (!currentArtifact) throw new AgentError("NOT_FOUND", "没有找到字幕稿。");
+    requireActiveConversation(db, scope.ownerId, currentArtifact.conversation_id);
     if (
-      artifact.head_revision_number !== input.expectedRevision ||
-      artifact.head_revision_id !== input.baseRevisionId
+      currentArtifact.head_revision_number !== input.expectedRevision ||
+      currentArtifact.head_revision_id !== input.baseRevisionId
     )
       throw new AgentError(
         "STALE_REVISION",
         "字幕已有后继稿，请基于当前版本校对。",
       );
     const { row, content } = scopedRevision(db, scope, {
-      artifactId: artifact.id,
+      artifactId: currentArtifact.id,
       revisionId: input.baseRevisionId,
     });
     if (content.format !== "subtitles")
@@ -609,10 +642,10 @@ export function editSubtitles(
       revision = insertRevision(
         db,
         now,
-        artifact,
+        currentArtifact,
         row.id,
         {
-          title: artifact.title,
+          title: currentArtifact.title,
           kind: "script",
           content: {
             ...content,
@@ -632,7 +665,7 @@ export function editSubtitles(
         binding,
         {
           kind: "artifact_revision",
-          artifactId: artifact.id,
+          artifactId: currentArtifact.id,
           revisionId: revision.id,
           digest: revision.digest,
         },
@@ -640,16 +673,16 @@ export function editSubtitles(
     insertEvent(db, now, {
       ...scope,
       kind: "artifact.delivered",
-      entityId: artifact.id,
+      entityId: currentArtifact.id,
       entityVersion: revision.revision_number,
       notification: "new_output",
     });
     const receipt = {
-      artifact: { artifactId: artifact.id, revisionId: revision.id },
+      artifact: { artifactId: currentArtifact.id, revisionId: revision.id },
       revisionNumber: revision.revision_number,
-      workId: artifact.work_id,
+      workId: currentArtifact.work_id,
     };
     storeCommandReceipt(db, now, key, input, receipt);
     return receipt;
-  })();
+  }).immediate();
 }

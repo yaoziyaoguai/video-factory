@@ -86,6 +86,7 @@ export class StudioAuthenticator {
   private readonly maxRevokedSessions: number;
   private readonly now: () => number;
   private readonly loginWindows = new Map<string, LoginWindow>();
+  private readonly accountLoginWindows = new Map<string, LoginWindow>();
   private readonly revokedSessions = new Map<string, number>();
 
   constructor(private readonly options: StudioAuthOptions) {
@@ -103,17 +104,25 @@ export class StudioAuthenticator {
   // 异步校验：scrypt 派生是数十毫秒级计算，同步变体会阻塞事件循环（登录风暴时放大）。
   async authenticate(username: string, password: string, clientId: string): Promise<SessionAccount | "rejected" | "limited"> {
     const now = this.now();
-    const window = this.currentLoginWindow(clientId, now);
-    if (window.attempts >= this.loginAttemptLimit) return "limited";
+    const accountKey = `${clientId}\0${username.trim().toLowerCase()}`;
+    const ipWindow = this.currentWindow(this.loginWindows, clientId, now);
+    if (ipWindow.attempts >= this.loginAttemptLimit) return "limited";
+    const accountWindow = this.currentWindow(this.accountLoginWindows, accountKey, now);
+    if (accountWindow.attempts >= this.loginAttemptLimit) return "limited";
 
     // 先计数、后异步校验：scrypt 让出事件循环期间，并发请求不得越过单窗口尝试上限。
-    // 上限本就只统计失败尝试，登录成功时作废整个窗口。
-    window.attempts += 1;
+    // 登录成功时只回退本次预计数并清理该账号窗口，不清空同 IP 下对其他账号的既有失败累计，防止跨账号登录绕过限流。
+    ipWindow.attempts += 1;
+    accountWindow.attempts += 1;
     const account = this.findAccount(username);
     // 对不存在及停用的账号同样进行原有的密码派生，避免通过耗时枚举成员。
     const validPassword = await verifyPassword(password, account?.passwordHash ?? this.options.passwordHash);
     if (!account || account.disabledAt !== null || !validPassword) return "rejected";
-    this.loginWindows.delete(clientId);
+    ipWindow.attempts = Math.max(0, ipWindow.attempts - 1);
+    if (ipWindow.attempts === 0 && this.loginWindows.get(clientId) === ipWindow) {
+      this.loginWindows.delete(clientId);
+    }
+    this.accountLoginWindows.delete(accountKey);
     return { id: account.id, username: account.username, sessionVersion: account.sessionVersion };
   }
 
@@ -213,21 +222,21 @@ export class StudioAuthenticator {
     return createHmac("sha256", this.options.sessionSecret).update(value).digest("base64url");
   }
 
-  private currentLoginWindow(clientId: string, now: number): LoginWindow {
-    const current = this.loginWindows.get(clientId);
+  private currentWindow(windows: Map<string, LoginWindow>, key: string, now: number): LoginWindow {
+    const current = windows.get(key);
     if (current && now - current.startedAt < this.loginWindowMs) return current;
-    if (current) this.loginWindows.delete(clientId);
+    if (current) windows.delete(key);
     // 顺带清理过期窗口；若活跃伪造来源仍达到容量上限，按插入序淘汰最老条目防止内存耗尽。
-    for (const [key, window] of this.loginWindows) {
-      if (now - window.startedAt >= this.loginWindowMs) this.loginWindows.delete(key);
+    for (const [entryKey, window] of windows) {
+      if (now - window.startedAt >= this.loginWindowMs) windows.delete(entryKey);
     }
-    while (this.loginWindows.size >= this.maxLoginWindows) {
-      const oldestKey = this.loginWindows.keys().next().value;
+    while (windows.size >= this.maxLoginWindows) {
+      const oldestKey = windows.keys().next().value;
       if (oldestKey === undefined) break;
-      this.loginWindows.delete(oldestKey);
+      windows.delete(oldestKey);
     }
     const next = { attempts: 0, startedAt: now };
-    this.loginWindows.set(clientId, next);
+    windows.set(key, next);
     return next;
   }
 

@@ -40,7 +40,7 @@ export interface LocalRenderOptions {
   timeoutMs?: number;
 }
 
-interface TrackedChild { child: ChildProcess; done: Promise<void> }
+interface TrackedChild { child: ChildProcess; done: Promise<void>; markCancelled: () => void }
 
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const run = promisify(execFile);
@@ -111,7 +111,12 @@ export class LocalRenderPort implements MediaExecutionPort {
       filesBySlot.set(resolved.slot, file);
     }
     // 输入按 OperationSpec.inputs 的数组顺序进入 ffmpeg；不排序、不去重，[A,B,A] 保留三段。
-    const ordered = input.operation.inputs.map((_, slot) => filesBySlot.get(slot)!);
+    const ordered: { path: string; facts: VideoFileFacts }[] = [];
+    for (let slot = 0; slot < input.operation.inputs.length; slot += 1) {
+      const file = filesBySlot.get(slot);
+      if (!file) return this.terminal(input.attemptId, "failed", `渲染输入槽位 ${slot} 缺失，未生成成片。`);
+      ordered.push(file);
+    }
     // 省略 audioMode 保持历史行为：输出无声（有声输入整条去原声）；preserve 按画面时段保留原声、无声段补等长静音。
     const preserveAudio = (parameters.audioMode ?? "none") === "preserve";
     const attemptDir = path.join(this.options.workRoot, input.attemptId);
@@ -193,9 +198,15 @@ export class LocalRenderPort implements MediaExecutionPort {
       }
       videosBySlot.set(resolved.slot, file);
     }
-    const ordered = parameters.videoInputSlots.map(slot => videosBySlot.get(slot)!);
+    if (!narration) return this.terminal(input.attemptId, "failed", "缺少旁白输入，未生成有声成片。");
+    const ordered: { path: string; facts: VideoFileFacts }[] = [];
+    for (const slot of parameters.videoInputSlots) {
+      const file = videosBySlot.get(slot);
+      if (!file) return this.terminal(input.attemptId, "failed", `缺少视频画面槽位 ${slot}，未生成有声成片。`);
+      ordered.push(file);
+    }
     const videoTotalMs = ordered.reduce((sum, file) => sum + file.facts.videoDurationMs, 0);
-    const targetMs = Math.max(videoTotalMs, narration!.durationMs);
+    const targetMs = Math.max(videoTotalMs, narration.durationMs);
     // 上游生成结果现在才有真实时长；prepare 的冻结能力上界不能代替这次文件事实。
     if (targetMs > 120_000) {
       return this.terminal(input.attemptId, "failed", "实际画面或旁白超过本配置 120s 上限；未裁剪，也未生成有声成片。");
@@ -315,17 +326,17 @@ export class LocalRenderPort implements MediaExecutionPort {
         `旁白约 ${(narration.durationMs / 1000).toFixed(1)}s，超过画面总长 ${(targetMs / 1000).toFixed(1)}s；本策略不加速、不剪词、不延长画面，请修改方案后重新准备。`);
     }
     const segmentFilters: string[] = [];
-    parameters.segments.forEach((segment, order) => {
+    for (const [order, segment] of parameters.segments.entries()) {
       const file = files.get(segment.inputSlot);
-      if (!file) throw new Error("片段输入缺失。");
+      if (!file) return this.terminal(input.attemptId, "failed", "片段输入缺失。");
       if (segment.kind === "video" && file.facts && file.facts.videoDurationMs < segment.startMs + segment.durationMs) {
-        throw new Error("片段裁切范围超出源视频时长。");
+        return this.terminal(input.attemptId, "failed", "片段裁切范围超出源视频时长。");
       }
       const trim = segment.kind === "video"
         ? `trim=start=${(segment.startMs / 1000).toFixed(3)}:duration=${(segment.durationMs / 1000).toFixed(3)},setpts=PTS-STARTPTS`
         : `trim=duration=${(segment.durationMs / 1000).toFixed(3)},setpts=PTS-STARTPTS`;
       segmentFilters.push(buildVisualNormalizeFilter(`${file.index}:v`, `s${order}`, trim, parameters, segment));
-    });
+    }
     const targetSeconds = targetMs / 1000;
     const filter = segmentFilters.concat([
       `${parameters.segments.map((_, order) => `[s${order}]`).join("")}concat=n=${parameters.segments.length}:v=1:a=0[vout]`,
@@ -341,8 +352,13 @@ export class LocalRenderPort implements MediaExecutionPort {
       "-movflags", "+faststart", "-t", String(targetSeconds), "-f", "mp4", temporary];
     await mkdir(attemptDir, { recursive: true, mode: 0o700 });
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
-    await this.writeCaptions(input,run,parameters,args,inputArgs.length,attemptDir);
-    const outcome = await this.runFfmpeg(input.attemptId, args, signal,attemptDir);
+    try {
+      await this.writeCaptions(input, run, parameters, args, inputArgs.length, attemptDir);
+    } catch (error) {
+      // 启动 ffmpeg 前的字幕封装失败必须落明确 failed 收据以释放本地唯一并发槽位，不可上抛变成无收据 unknown 死锁。
+      return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
+    }
+    const outcome = await this.runFfmpeg(input.attemptId, args, signal, attemptDir);
     if (outcome.kind !== "completed") {
       return this.terminal(input.attemptId, outcome.kind === "terminated" ? "cancelled" : "failed", outcome.detail ?? "本地渲染进程未成功结束。");
     }
@@ -473,8 +489,13 @@ export class LocalRenderPort implements MediaExecutionPort {
       "-movflags", "+faststart", "-t", String(targetSeconds), "-f", "mp4", temporary];
     await mkdir(attemptDir, { recursive: true, mode: 0o700 });
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
-    await this.writeCaptions(input,run,parameters,args,inputArgs.length,attemptDir);
-    const outcome = await this.runFfmpeg(input.attemptId, args, signal,attemptDir);
+    try {
+      await this.writeCaptions(input, run, parameters, args, inputArgs.length, attemptDir);
+    } catch (error) {
+      // 启动 ffmpeg 前的字幕封装失败必须落明确 failed 收据以释放本地唯一并发槽位，不可上抛变成无收据 unknown 死锁。
+      return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
+    }
+    const outcome = await this.runFfmpeg(input.attemptId, args, signal, attemptDir);
     if (outcome.kind !== "completed") {
       return this.terminal(input.attemptId, outcome.kind === "terminated" ? "cancelled" : "failed", outcome.detail ?? "本地渲染进程未成功结束。");
     }
@@ -658,8 +679,20 @@ export class LocalRenderPort implements MediaExecutionPort {
   async cancel(query: RecoveryQuery): Promise<ExecutionObservation> {
     const tracked = this.tracked.get(query.attemptId);
     if (!tracked) return this.stableUnknown(query.attemptId, "没有仍在运行的本地渲染进程，尚未确认取消。");
+    tracked.markCancelled();
     tracked.child.kill("SIGTERM");
-    await tracked.done;
+    // SIGTERM 未响应时 5 秒后升级 SIGKILL，防止僵死 ffmpeg 永久占住唯一本地槽位。
+    const forceKill = setTimeout(() => {
+      if (tracked.child.exitCode === null && tracked.child.signalCode === null) {
+        tracked.child.kill("SIGKILL");
+      }
+    }, 5_000);
+    forceKill.unref();
+    try {
+      await tracked.done;
+    } finally {
+      clearTimeout(forceKill);
+    }
     const receipt = attemptOutput(this.db, query.attemptId);
     if (receipt?.exit_kind === "terminated") return this.terminal(query.attemptId, "cancelled", "本地渲染进程已停止。");
     if (receipt?.exit_kind === "completed" && receipt.blob_id && receipt.digest) {
@@ -679,29 +712,59 @@ export class LocalRenderPort implements MediaExecutionPort {
 
   // —— 内部 ——
 
-  private async runFfmpeg(attemptId: string, args: string[], signal?: AbortSignal,cwd?: string): Promise<{ kind: "completed" } | { kind: "failed" | "terminated"; detail?: string }> {
-    const child = spawn(this.options.ffmpegPath ?? "ffmpeg", args, { cwd,stdio: ["ignore", "ignore", "pipe"] });
-    const stop = () => { child.kill("SIGTERM"); };
+  private async runFfmpeg(attemptId: string, args: string[], signal?: AbortSignal, cwd?: string): Promise<{ kind: "completed" } | { kind: "failed" | "terminated"; detail?: string }> {
+    const child = spawn(this.options.ffmpegPath ?? "ffmpeg", args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
+    let cancelledByCaller = false;
+    let stopKillTimer: NodeJS.Timeout | undefined;
+    const stop = () => {
+      cancelledByCaller = true;
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      if (!stopKillTimer) {
+        stopKillTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, 5_000);
+        stopKillTimer.unref();
+      }
+    };
     signal?.addEventListener("abort", stop, { once: true });
     let stderr = "";
+    let spawnError: Error | null = null;
     child.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 8192) stderr += chunk.toString("utf8"); });
-    const done = new Promise<void>(resolve => child.once("exit", resolve));
-    this.tracked.set(attemptId, { child, done });
+    const done = new Promise<void>(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      child.once("exit", finish);
+      child.once("error", error => {
+        spawnError = error;
+        finish();
+      });
+    });
+    this.tracked.set(attemptId, { child, done, markCancelled: () => { cancelledByCaller = true; } });
+    // 检查真实退出态而非 child.killed（发送 SIGTERM 后 child.killed 即为 true，会导致超时 SIGKILL 失效）。
     const timeout = setTimeout(() => {
-      if (!child.killed) child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }, this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     try {
       await done;
     } finally {
       clearTimeout(timeout);
+      if (stopKillTimer) clearTimeout(stopKillTimer);
       signal?.removeEventListener("abort", stop);
       this.tracked.delete(attemptId);
+    }
+    if (spawnError) {
+      const err = spawnError as NodeJS.ErrnoException;
+      return { kind: "failed", detail: `本地渲染进程启动失败（${err.code ?? "SPAWN_ERROR"}）：${err.message}` };
     }
     const exitCode = child.exitCode;
     const exitSignal = child.signalCode;
     if (exitCode === 0) return { kind: "completed" };
-    // 只有 cancel() 发出的 SIGTERM 是用户停止；超时 SIGKILL 归为失败。
-    const terminated = exitSignal === "SIGTERM";
+    // 用户主动取消（含 SIGTERM 或升级 SIGKILL）记 terminated；单纯超时 SIGKILL 归为 failed。
+    const terminated = cancelledByCaller || exitSignal === "SIGTERM";
     const detail = `本地渲染进程退出异常（exit=${exitCode ?? "null"} signal=${exitSignal ?? "null"}）：${stderr.trim().slice(0, 400) || "无 stderr 输出"}。`;
     return { kind: terminated ? "terminated" : "failed", detail };
   }

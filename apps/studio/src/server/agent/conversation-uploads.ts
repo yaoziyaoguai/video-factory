@@ -19,7 +19,7 @@ import { getArtifactRow, insertRevision } from "./artifact-store.js";
 import {
   checkCommandReceipt,
   nextSeq,
-  requireConversation,
+  requireActiveConversation,
   rowToConversation,
   storeCommandReceipt,
 } from "./conversation-store.js";
@@ -151,7 +151,7 @@ export async function uploadConversationMedia(
   parts: AsyncIterableIterator<Multipart>,
   signal: AbortSignal,
 ): Promise<UploadReceipt> {
-  requireConversation(db, ownerId, conversationId);
+  requireActiveConversation(db, ownerId, conversationId);
   const result = await blobs.withStagingDirectory(async (directory) => {
     const file = path.join(directory, "original");
     const { fileName, mimeType, form } = await receiveFile(parts, file, signal);
@@ -160,7 +160,7 @@ export async function uploadConversationMedia(
     const body = { ...form, mimeType, sizeBytes: prepared.sizeBytes, digest: prepared.digest };
     const prior = checkCommandReceipt<UploadReceipt>(db, key, body);
     if (prior.kind === "replay") return prior.receipt;
-    if (requireConversation(db, ownerId, conversationId).revision !== form.expectedRevision)
+    if (requireActiveConversation(db, ownerId, conversationId).revision !== form.expectedRevision)
       throw new AgentError("STALE_REVISION", "会话版本已更新，请重试上传。");
     const detected = await inspectUpload(file, mimeType, signal);
     if (
@@ -182,7 +182,7 @@ export async function uploadConversationMedia(
     return blobs.withRegistration(ownerId, conversationId, (register) => {
       const replay = checkCommandReceipt<UploadReceipt>(db, key, body);
       if (replay.kind === "replay") return replay.receipt;
-      const current = requireConversation(db, ownerId, conversationId);
+      const current = requireActiveConversation(db, ownerId, conversationId);
       if (current.revision !== form.expectedRevision)
         throw new AgentError("STALE_REVISION", "会话版本已更新，请重试上传。");
       const now = clock();
@@ -242,7 +242,7 @@ export async function uploadConversationMedia(
         "user_upload",
       );
       db.prepare("UPDATE conversations SET revision=revision+1,updated_at=? WHERE id=?").run(now, conversationId);
-      const conversation = rowToConversation(requireConversation(db, ownerId, conversationId));
+      const conversation = rowToConversation(requireActiveConversation(db, ownerId, conversationId));
       insertEvent(db, now, {
         ownerId,
         conversationId,

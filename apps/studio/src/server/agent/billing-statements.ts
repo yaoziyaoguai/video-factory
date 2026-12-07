@@ -155,7 +155,7 @@ export class BillingStatements {
           .all(value, line.providerId, line.connectionId) as AttemptRow[];
         if (candidates.length !== 1) return null;
         const a = candidates[0]!;
-        if (line.providerTaskId && a.provider_task_id !== line.providerTaskId)
+        if (line.providerTaskId && a.provider_task_id !== null && a.provider_task_id !== line.providerTaskId)
           return null;
         const fact = line.fact,
           hash = digestOf({ attemptId: a.id, statement: fact });
@@ -165,16 +165,22 @@ export class BillingStatements {
           )
           .get(a.id, hash);
         if (applied) return null;
+        const resolvedTaskId = a.provider_task_id ?? line.providerTaskId ?? null;
         const obs: ExecutionObservation = {
           observationId: "inv-" + hash.slice(0, 32),
           attemptId: a.id,
           state: a.state === "prepared" ? "unknown" : a.state,
-          providerTaskId: a.provider_task_id,
+          providerTaskId: resolvedTaskId,
           blob: null,
           observedAt: now,
           message: "已取得可逐笔匹配的供应商账单。",
           billing: fact,
         };
+        if (a.provider_task_id === null && resolvedTaskId !== null) {
+          this.db
+            .prepare("UPDATE production_attempts SET provider_task_id=? WHERE id=? AND provider_task_id IS NULL")
+            .run(resolvedTaskId, a.id);
+        }
         this.db
           .prepare(
             "INSERT INTO ledger_observations(attempt_id,digest,observation_json,applied) VALUES(?,?,?,1)",

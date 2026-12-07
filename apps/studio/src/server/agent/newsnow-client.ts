@@ -2,7 +2,7 @@ import { orderedResults } from "./ordered-results.js";
 import type { TrendSnapshot } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
 import type { CapturedNewsNowConfig } from "./free-service-settings.js";
-import { assertPublicResolvedHost, newsNowOriginAllowed, type HostResolver } from "./network-policy.js";
+import { newsNowOriginAllowed, openPinnedPublicDispatcher, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
 
 // NewsNow 自托管实例的边界适配：固定 /api/s?id= 路径，按来源顺序读取。
 // 上游真实形状是 {status,id,updatedTime,items:[...]}；数值时间只按已明确的毫秒处理，
@@ -34,14 +34,19 @@ export class NewsNowClient {
 
   private async readOne(sourceId: string, limit: number, signal: AbortSignal | undefined): Promise<TrendSnapshot> {
     const timeout = AbortSignal.timeout(SOURCE_TIMEOUT_MS);
+    let closePinned: (() => Promise<void>) | undefined;
     try {
       const target = new URL(this.config.endpoint);
-      if (!newsNowOriginAllowed(target)) await assertPublicResolvedHost(target.hostname, this.resolveHost);
-      const response = await this.fetchImpl(`${this.config.endpoint}/api/s?id=${encodeURIComponent(sourceId)}`, {
+      const allowPrivate = newsNowOriginAllowed(target) || privateNetworkAllowed();
+      const pinned = await openPinnedPublicDispatcher(target, this.fetchImpl, { resolveHost: this.resolveHost, allowPrivate });
+      closePinned = pinned.close;
+      const init = {
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        redirect: "manual",
+        redirect: "manual" as const,
         headers: { accept: "application/json" },
-      });
+        ...(pinned.dispatcher ? { dispatcher: pinned.dispatcher } : {}),
+      };
+      const response = await this.fetchImpl(`${this.config.endpoint}/api/s?id=${encodeURIComponent(sourceId)}`, init);
       if (!response.ok) {
         return unavailable(sourceId, `来源返回 HTTP ${response.status}。`);
       }
@@ -67,6 +72,8 @@ export class NewsNowClient {
     } catch (error) {
       if (signal?.aborted || error instanceof AgentError) throw error;
       return unavailable(sourceId, "来源暂时不可用。");
+    } finally {
+      await closePinned?.();
     }
   }
 }

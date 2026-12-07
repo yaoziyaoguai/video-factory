@@ -164,4 +164,28 @@ test("Migration v39 与会话软归档：隐藏已归档会话、保持幂等、
     cursor = page.nextCursor ?? undefined;
   } while (cursor);
   assert.deepEqual(collected, [p4.id, p1.id]);
+
+  // 回归：已归档会话拒绝一切写操作（改名、发消息等），仅保留只读溯源。
+  assert.throws(
+    () => runtime.service.renameConversation("local-owner", localConv.id, {
+      commandId: "cmd-rename-archived",
+      title: "归档后试图改名",
+      expectedRevision: 2,
+    }),
+    error => error instanceof AgentError && error.code === "NOT_FOUND",
+  );
+  assert.throws(
+    () => runtime.service.sendMessage("local-owner", localConv.id, {
+      commandId: "cmd-send-archived",
+      text: "归档后试图发言",
+      mode: "new",
+      target: null,
+      skillId: null,
+      proposalRef: null,
+      steerRequestId: null,
+    }),
+    error => error instanceof AgentError && error.code === "NOT_FOUND",
+  );
+  // 只读快照仍可供作品库与历史溯源访问。
+  assert.equal(runtime.service.readConversation("local-owner", localConv.id).id, localConv.id);
 });

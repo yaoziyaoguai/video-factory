@@ -349,4 +349,34 @@ describe("studio authentication", () => {
     assert.equal(emptyOwner.headers["cache-control"], "private, no-store");
     assert.deepEqual(emptyOwner.json(), { enabled: false, authenticated: true });
   });
+
+  it("does not allow a valid login on another account from the same IP to reset failed-login rate limiting", async () => {
+    const adminHash = createPasswordHash("admin-secret", Buffer.from("salt-admin"));
+    const creatorHash = createPasswordHash("creator-secret", Buffer.from("salt-creator"));
+    const accounts = new Map([
+      ["admin", { id: "u-admin", username: "admin", sessionVersion: 0, disabledAt: null, passwordHash: adminHash }],
+      ["creator", { id: "u-creator", username: "creator", sessionVersion: 0, disabledAt: null, passwordHash: creatorHash }],
+    ]);
+    const auth = new StudioAuthenticator({
+      username: "admin",
+      passwordHash: adminHash,
+      sessionSecret: "a-session-secret-with-at-least-32-characters",
+      secureCookie: false,
+      loginAttemptLimit: 3,
+      loginWindowMs: 60_000,
+      findAccount: name => accounts.get(name),
+      now: () => 1_000,
+    });
+
+    assert.equal(await auth.authenticate("admin", "wrong-1", "10.0.0.9"), "rejected");
+    assert.equal(await auth.authenticate("admin", "wrong-2", "10.0.0.9"), "rejected");
+    // 同 IP 用另一个合法账号登录成功，不得清零对 admin 的失败计数。
+    assert.deepEqual(await auth.authenticate("creator", "creator-secret", "10.0.0.9"), {
+      id: "u-creator",
+      username: "creator",
+      sessionVersion: 0,
+    });
+    assert.equal(await auth.authenticate("admin", "wrong-3", "10.0.0.9"), "rejected");
+    assert.equal(await auth.authenticate("admin", "admin-secret", "10.0.0.9"), "limited");
+  });
 });

@@ -2,7 +2,7 @@ import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capab
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { AvailableProviderModels, ProviderConnection, ProviderDirectoryModel } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
-import { assertPublicResolvedHost, isPrivateIpAddress, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
+import { openPinnedPublicDispatcher, type HostResolver } from "./network-policy.js";
 import { findNativeTextModel, openaiChatCatalog } from "./text-model.js";
 import { SEEDREAM_IMAGES, OPENAI_IMAGE_MODEL_IDS, OPENAI_SPEECH_MODEL_IDS, MINIMAX_SPEECH_MODEL_IDS, MINIMAX_VIDEO_MODEL_IDS, WAN_VIDEO_MODEL_IDS, COLAB_VIDEO_MODEL_IDS, FLOW_VIDEO_MODEL_IDS, FLOW_MUSIC_MODEL_IDS } from "./media-config.js";
 
@@ -66,24 +66,23 @@ export async function readProviderDirectory(connection: ProviderConnection, fetc
 async function fetchAccountModels(connection: ProviderConnection, fetcher: typeof fetch, probe: boolean, resolveHost?: HostResolver) {
   if (!providerAdapters[connection.protocol].accountDirectory) throw new AgentError("CAPABILITY_UNAVAILABLE", "此供应商未提供已接入的账户型号探测接口。");
   let payload: unknown;
+  let closePinned: (() => Promise<void>) | undefined;
   try {
     const anthropic = connection.protocol === "anthropic-messages";
     const url = new URL(connection.baseUrl + (anthropic ? "/v1/models" : "/models"));
     if (probe && anthropic) url.searchParams.set("limit", "1");
     if (!connection.apiKey) throw new AgentError("INVALID_INPUT", "请先保存 API Key。");
-    const bareHost = url.hostname.replace(/^\[|\]$/g, "");
-    if (fetcher === fetch || resolveHost) {
-      await assertPublicResolvedHost(url.hostname, resolveHost);
-    } else if (!privateNetworkAllowed() && isPrivateIpAddress(bareHost)) {
-      throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
-    }
+    const pinned = await openPinnedPublicDispatcher(url, fetcher, { resolveHost });
+    closePinned = pinned.close;
     const headers: Record<string, string> = anthropic
       ? { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01" }
       : { authorization: `Bearer ${connection.apiKey}` };
-    const response = await fetcher(url.href, {
+    const init = {
       headers,
-      redirect: "error", signal: AbortSignal.timeout(15_000),
-    });
+      redirect: "error" as const, signal: AbortSignal.timeout(15_000),
+      ...(pinned.dispatcher ? { dispatcher: pinned.dispatcher } : {}),
+    };
+    const response = await fetcher(url.href, init);
     if (!response.ok) throw new AgentError("TEMPORARILY_UNAVAILABLE", `供应商未返回型号列表（HTTP ${response.status}），请检查连接后重试。`);
     payload = await response.json();
   } catch (error) {
@@ -92,6 +91,8 @@ async function fetchAccountModels(connection: ProviderConnection, fetcher: typeo
     const dnsFailure = typeof code === "string" && ["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_NODATA"].includes(code);
     if (!(error instanceof TypeError || error instanceof SyntaxError || error instanceof DOMException || dnsFailure)) throw error;
     throw new AgentError("TEMPORARILY_UNAVAILABLE", "同步型号失败，请检查地址与 Key；已选型号未改动。");
+  } finally {
+    await closePinned?.();
   }
   if (!validatePage(payload)) throw new AgentError("TEMPORARILY_UNAVAILABLE", "供应商的型号列表格式不受支持；已选型号未改动。");
   return payload;

@@ -24,7 +24,11 @@ export class ArtifactDraftStream {
 
   accept(event: AgentSessionEvent): void {
     if (this.closed) return;
-    if (event.type === "message_start" && event.message.role === "assistant") this.blocks.clear();
+    if (event.type === "message_start" && event.message.role === "assistant") {
+      // 上一次尝试若在 tool_execution_end 前异常结束并进入重试，先清空遗留草稿与定时器，防止脏预览混入新回复。
+      for (const stream of [...this.open]) this.clear(stream);
+      this.blocks.clear();
+    }
     if (event.type === "tool_execution_end" && event.toolName === "deliver_artifacts") {
       for (const stream of this.open) if (stream.toolCallId === event.toolCallId) this.clear(stream);
     }

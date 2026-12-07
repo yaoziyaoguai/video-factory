@@ -89,6 +89,9 @@ export class ConversationRunner {
   private subscribed = false;
   private closing = false;
   private kickPending = false;
+  private pendingSkillReload = false;
+  private pendingSessionInvalidate = false;
+  private reloadingSkills: Promise<void> | null = null;
   private readonly steering = new Map<string, Promise<"applied" | "not_running">>();
 
   constructor(
@@ -101,9 +104,9 @@ export class ConversationRunner {
     return this.sessionHandle?.session ?? null;
   }
 
-  /** 本轮执行中（含领取循环未退出）的 Runner 不参与空闲回收。 */
+  /** 本轮执行中（含领取循环未退出或正在刷新技能）的 Runner 不参与空闲回收。 */
   get busy(): boolean {
-    return this.current !== null || this.loopPromise !== null;
+    return this.current !== null || this.loopPromise !== null || this.reloadingSkills !== null;
   }
 
   kick(): void {
@@ -121,6 +124,8 @@ export class ConversationRunner {
 
   private async loop(): Promise<void> {
     while (!this.closing) {
+      if (this.reloadingSkills) await this.reloadingSkills;
+      await this.applyDeferredSessionUpdates();
       const claimedAt = this.options.clock();
       const claimed = this.options.db.transaction(() =>
         claimNextRequest(this.options.db, claimedAt, this.conversationId))();
@@ -128,6 +133,41 @@ export class ConversationRunner {
       // 崩溃窗口：领取已提交、检查点尚未写入。
       this.options.crashPoint?.("after-claim");
       await this.runTurn(claimed.row, claimed.epoch, claimedAt);
+      await this.applyDeferredSessionUpdates();
+    }
+  }
+
+  private disposeSessionHandle(): void {
+    this.sessionHandle?.session.dispose();
+    this.sessionHandle = null;
+    this.subscribed = false;
+  }
+
+  private async performSkillReload(): Promise<void> {
+    const session = this.session;
+    if (!session) return;
+    // 就地暂存原生会话当前的模型与档位：reload 会清除 applyOverrides，恢复后下一条请求
+    // 再按自己的冻结绑定解析；不新增 runner 长期配置缓存，也不读当前默认。
+    const selection = session.model ? { model: session.model, thinkingLevel: session.thinkingLevel } : null;
+    await session.reload();
+    if (selection) await this.options.host.applySessionModel(session, selection);
+  }
+
+  private async applyDeferredSessionUpdates(): Promise<void> {
+    if (this.pendingSessionInvalidate) {
+      this.pendingSessionInvalidate = false;
+      this.pendingSkillReload = false;
+      this.disposeSessionHandle();
+      return;
+    }
+    if (this.pendingSkillReload) {
+      this.pendingSkillReload = false;
+      try {
+        await this.performSkillReload();
+      } catch (error) {
+        process.emitWarning(`agent runner ${this.conversationId} 延迟刷新 Skill 失败: ${String(error)}`);
+        this.disposeSessionHandle();
+      }
     }
   }
 
@@ -307,8 +347,13 @@ export class ConversationRunner {
     void this.abortSession();
   }
 
+  private currentAbortReason(): AbortReason {
+    return this.current?.abortReason ?? null;
+  }
+
   private sleepRetry(delayMs: number): Promise<boolean> {
-    if (delayMs <= 0) return Promise.resolve(!this.current?.abortReason);
+    if (this.currentAbortReason()) return Promise.resolve(false);
+    if (delayMs <= 0) return Promise.resolve(true);
     return new Promise(resolve => {
       const controller = new AbortController();
       this.retryAbort = controller;
@@ -525,6 +570,8 @@ export class ConversationRunner {
           }
         }, this.options.limits.turnMs) : undefined;
         let thrownErrorMessage: string | undefined;
+        let preOutputRetryTimedOut = false;
+        let preOutputRetryError: string | undefined;
         try {
           const skill = before.skill_id ? (await this.options.host.listSkills()).find(item => item.id === before.skill_id) : null;
           if (before.skill_id && !skill) throw new Error("指定 Skill 已不可用");
@@ -565,7 +612,10 @@ export class ConversationRunner {
                 const stopRequested = Boolean(this.freshRequest(request.id)?.stop_requested);
                 const hadSideEffects = (this.toolCallCounts.get(request.id) ?? 0) > 0
                   || this.streamedText
-                  || Boolean(end?.text.trim());
+                  || Boolean(end?.text.trim())
+                  || this.pendingSteerSources.length > 0
+                  || this.steering.size > 0
+                  || this.holder.current?.actionSourceMessageId !== request.message_id;
                 const rawError = end?.stopReason === "error" ? end.errorMessage : thrownErrorMessage;
                 const transientCategory = !selfAborted && !stopRequested && !hadSideEffects
                   ? classifyProviderFailure(rawError)?.category
@@ -574,6 +624,11 @@ export class ConversationRunner {
                 if (isRetryableTransient) {
                   // 零输出且零工具调用的瞬时上游故障：先把失败尝试从 Pi 会话树回卷，避免污染重试与后续上下文。
                   await rewindPreOutputAttempt(session, leafBeforePrompt);
+                  if (this.currentAbortReason() === "timeout") {
+                    preOutputRetryTimedOut = true;
+                    preOutputRetryError = rawError;
+                    break;
+                  }
                   if (attempt < retryPolicy.maxRetries) {
                     const delayMs = retryPolicy.delaysMs[Math.min(attempt, retryPolicy.delaysMs.length - 1)] ?? 2000;
                     const waitSec = Math.max(1, Math.round(delayMs / 1000));
@@ -582,7 +637,13 @@ export class ConversationRunner {
                     this.reportModelProgress(`${reasonLabel}，${waitSec} 秒后自动重试（第 ${attempt + 1}/${retryPolicy.maxRetries} 次）`);
                     process.emitWarning(`agent turn ${request.id} 上游瞬时不可用 [category=${transientCategory}]，${delayMs}ms 后自动重试 (${attempt + 1}/${retryPolicy.maxRetries})`);
                     const waited = await this.sleepRetry(delayMs);
-                    if (!waited || this.current?.abortReason || this.freshRequest(request.id)?.stop_requested) break;
+                    if (!waited || this.currentAbortReason() || this.freshRequest(request.id)?.stop_requested) {
+                      if (this.currentAbortReason() === "timeout") {
+                        preOutputRetryTimedOut = true;
+                        preOutputRetryError = rawError;
+                      }
+                      break;
+                    }
                     this.assistantEnd = null;
                     this.streamedText = false;
                     this.replaceDelta = true;
@@ -603,7 +664,11 @@ export class ConversationRunner {
           const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
           // 自身超限/停止引发的中止可能以 error stopReason 收尾，不算供应商失败；结局由下方 abortReason 归类。
           const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
-          if (end) {
+          if (preOutputRetryTimedOut) {
+            // 零输出瞬时上游失败后在回卷/退避窗口内触达超时：如实落 failed 并保留上游失败提示，不可误判 completed。
+            outcome = "failed";
+            failureNotice = noticeFor("failed", null, preOutputRetryError);
+          } else if (end) {
             assistantText = end.text;
             if (!selfAborted && (end.stopReason === "error" || end.stopReason === "length")) {
               outcome = "failed";
@@ -744,19 +809,28 @@ export class ConversationRunner {
   }
 
   async reloadSkills(): Promise<void> {
-    const session = this.session;
-    if (!session) return;
-    // 就地暂存原生会话当前的模型与档位：reload 会清除 applyOverrides，恢复后下一条请求
-    // 再按自己的冻结绑定解析；不新增 runner 长期配置缓存，也不读当前默认。
-    const selection = session.model ? { model: session.model, thinkingLevel: session.thinkingLevel } : null;
-    await session.reload();
-    if (selection) await this.options.host.applySessionModel(session, selection);
+    if (this.current !== null || this.loopPromise !== null) {
+      this.pendingSkillReload = true;
+      return;
+    }
+    if (this.reloadingSkills) {
+      await this.reloadingSkills;
+      return;
+    }
+    if (!this.session) return;
+    const task = this.performSkillReload().finally(() => {
+      if (this.reloadingSkills === task) this.reloadingSkills = null;
+    });
+    this.reloadingSkills = task;
+    await task;
   }
 
   invalidateSession(): void {
-    this.sessionHandle?.session.dispose();
-    this.sessionHandle = null;
-    this.subscribed = false;
+    if (this.current !== null || this.loopPromise !== null || this.reloadingSkills !== null) {
+      this.pendingSessionInvalidate = true;
+      return;
+    }
+    this.disposeSessionHandle();
   }
 
   async dispose(): Promise<void> {
@@ -935,6 +1009,17 @@ export class ConversationRunnerRegistry {
       "SELECT DISTINCT conversation_id FROM requests WHERE state = 'queued'",
     ).all() as { conversation_id: string }[];
     for (const row of rows) this.kick(row.conversation_id);
+  }
+
+  /** 归档会话后及时释放闲置 Runner，避免已归档会话长期占住 Pi 内存句柄。 */
+  evictIfIdle(conversationId: string): void {
+    const runner = this.runners.get(conversationId);
+    if (!runner || runner.busy) return;
+    this.runners.delete(conversationId);
+    this.lastActivity.delete(runner);
+    void runner.dispose().catch(error => {
+      process.emitWarning(`agent runner ${conversationId} 归档释放异常: ${String(error)}`);
+    });
   }
 
   async reloadIdleSkills(): Promise<void> {

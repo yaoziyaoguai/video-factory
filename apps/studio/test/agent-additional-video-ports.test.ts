@@ -110,14 +110,14 @@ let privateStubDepth = 0;
 let savedPrivateNetworkEnv: string | undefined;
 
 async function openFixture(t: TestContext, prefix: string): Promise<PortFixture> {
-  if (privateStubDepth === 0) savedPrivateNetworkEnv = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+  if (privateStubDepth === 0) savedPrivateNetworkEnv = process.env.STUDIO_DEV;
   privateStubDepth += 1;
-  process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = "1";
+  process.env.STUDIO_DEV = "1";
   t.after(() => {
     privateStubDepth -= 1;
     if (privateStubDepth === 0) {
-      if (savedPrivateNetworkEnv === undefined) delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
-      else process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = savedPrivateNetworkEnv;
+      if (savedPrivateNetworkEnv === undefined) delete process.env.STUDIO_DEV;
+      else process.env.STUDIO_DEV = savedPrivateNetworkEnv;
     }
   });
   const directory = await mkdtemp(path.join(tmpdir(), prefix));

@@ -340,8 +340,8 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
     const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
     const first = focusables[0]!, last = focusables[focusables.length - 1]!;
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog.current)) { event.preventDefault(); first.focus(); }
   };
 
   const editKey = (value: string) => { setApiKey(value); setPending(null); setNotice(""); setKeyError(""); setConfirmDiscard(false); };
@@ -358,7 +358,7 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
     if (enabled && !settings.credentialConfigured && !apiKey.trim()) { setKeyError(`首次启用 ${row.name} 必须填写 ${row.access}。`); return; }
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, enabled, apiKey: apiKey.trim() || null };
     setSaving(true);
-    dialog.current?.querySelector<HTMLButtonElement>('button[aria-label="关闭配置"]')?.focus();
+    dialog.current?.focus();
     try {
       const receipt = await agentApi.saveFreeServiceSettings(row.id, body);
       if (!active.current) return;
@@ -379,7 +379,7 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
   };
 
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) requestClose(); }}>
-    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby={`${row.id}-config-title`} ref={dialog} onKeyDown={onKeyDown}>
+    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby={`${row.id}-config-title`} tabIndex={-1} ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id={`${row.id}-config-title`}>配置 {row.name}</h3><p>Key 只写不回显，留空保持已保存的 Key · 保存不发起调用</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={requestClose}><X aria-hidden="true" /></button>
@@ -471,8 +471,8 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
     const first = focusables[0]!, last = focusables[focusables.length - 1]!;
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog.current)) { event.preventDefault(); first.focus(); }
   };
 
   const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setPending(null); setNotice(""); };
@@ -512,7 +512,7 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     if (Object.keys(fieldErrors).length) return;
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, enabled, endpoint: trimmedEndpoint, sourceIds: parsedSources, topics: parsedTopics };
     setSaving(true);
-    dialog.current?.querySelector<HTMLButtonElement>('button[aria-label="关闭配置"]')?.focus();
+    dialog.current?.focus();
     try {
       const receipt = await agentApi.saveFreeServiceSettings("newsnow", body);
       if (!active.current) return;
@@ -533,7 +533,7 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   };
 
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
-    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="newsnow-config-title" ref={dialog} onKeyDown={onKeyDown}>
+    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="newsnow-config-title" tabIndex={-1} ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id="newsnow-config-title">配置 国内平台榜单</h3><p>通过 NewsNow 读取所选榜单，保存时不会抓取。</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={close}><X aria-hidden="true" /></button>
@@ -631,8 +631,8 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     const focusables = dialog.current?.querySelectorAll<HTMLElement>('a[href], summary, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables?.length) return;
     const first = focusables[0]!, last = focusables[focusables.length - 1]!;
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog.current)) { event.preventDefault(); first.focus(); }
   };
 
   const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setPending(null); setNotice(""); };
@@ -653,7 +653,7 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     if (Object.keys(fieldErrors).length) return;
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, enabled, voice: trimmedVoice };
     setSaving(true);
-    dialog.current?.querySelector<HTMLButtonElement>('button[aria-label="关闭配置"]')?.focus();
+    dialog.current?.focus();
     try {
       const receipt = await agentApi.saveFreeServiceSettings("edge-tts", body);
       if (!active.current) return;
@@ -674,7 +674,7 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   };
 
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
-    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="edgetts-config-title" ref={dialog} onKeyDown={onKeyDown}>
+    <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="edgetts-config-title" tabIndex={-1} ref={dialog} onKeyDown={onKeyDown}>
       <header className="agent-modal-header">
         <div><h3 id="edgetts-config-title">配置 Edge 免费配音</h3><p>保存后生效，保存时不会发起配音。</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={close}><X aria-hidden="true" /></button>

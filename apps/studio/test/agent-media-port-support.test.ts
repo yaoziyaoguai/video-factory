@@ -169,14 +169,25 @@ it("首跳地址本身是私网 IP 或解析到私网 IP 时直接拒绝，零�
   await assert.rejects(readFile(path.join(dir, "download.mp4")));
 });
 
-it("显式放行内网的联调环境下，跳到本机地址的重定向照常下载", async t => {
-  const previous = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+it("NEWSNOW_ALLOW_PRIVATE_NETWORK=1 不外溢到媒体下载，仅 STUDIO_DEV=1 允许跳转本机联调地址", async t => {
+  const prevNewsNow = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+  const prevDev = process.env.STUDIO_DEV;
   process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = "1";
+  delete process.env.STUDIO_DEV;
   t.after(() => {
-    if (previous === undefined) delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
-    else process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = previous;
+    if (prevNewsNow === undefined) delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+    else process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = prevNewsNow;
+    if (prevDev === undefined) delete process.env.STUDIO_DEV;
+    else process.env.STUDIO_DEV = prevDev;
   });
   const dir = await workDir(t);
+  const blocked = recordingFetch(url => url.pathname === "/start" ? redirect("http://127.0.0.1:4444/signed.mp4?X-Tos-Signature=abc") : new Response(new Uint8Array([9, 9, 9])));
+  await assert.rejects(
+    downloadToFile(blocked.fetchImpl, new URL("https://cdn.example.test/start"), dir, path.join(dir, "blocked.mp4")),
+    { code: "FORBIDDEN" },
+  );
+
+  process.env.STUDIO_DEV = "1";
   const local = recordingFetch(url => url.pathname === "/start" ? redirect("http://127.0.0.1:4444/signed.mp4?X-Tos-Signature=abc") : new Response(new Uint8Array([9, 9, 9])));
   await downloadToFile(local.fetchImpl, new URL("https://cdn.example.test/start"), dir, path.join(dir, "download.mp4"));
   assert.deepEqual(local.urls, ["https://cdn.example.test/start", "http://127.0.0.1:4444/signed.mp4?X-Tos-Signature=abc"]);
