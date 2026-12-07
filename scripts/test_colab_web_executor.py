@@ -561,23 +561,30 @@ class ColabWebExecutorTest(unittest.TestCase):
         self.assertEqual((web_quality.vae_variant, web_quality.quantization, web_quality.model_revision),
                          ("diff", "none", colab.DEFAULT_WEB_MODEL_REVISION))
 
-        # H100 为单一高内存机型不传 --high-mem（避免 shape=hm 400 拒卡），明确拒卡后回退 A100 并保留 --high-mem（主机 RAM）
+        # H100 / G4 / L4 为单一高内存机型不传 --high-mem（避免 shape=hm 400 拒卡），明确拒卡后回退 A100 时保留 --high-mem（主机 RAM）
         self.driver.reset_mock()
-        self.driver.local_store_entry.side_effect = [None, None, {"endpoint": "own-a100", "accelerator": "A100"}]
+        self.driver.local_store_entry.side_effect = [None, None, None, {"endpoint": "own-a100", "accelerator": "A100"}]
         self.driver.run.side_effect = [
             colab.ColabCommandError(["new"], 1, "", "[colab] Backend rejected accelerator 'H100'."),
+            colab.ColabCommandError(["new"], 1, "", "[colab] Backend rejected accelerator 'G4'."),
             completed(),
         ]
         refusal = Mock()
         self.assertEqual(
-            colab.allocate_owned_session(self.driver, session_name="vf-att-hq", gpu_candidates=["H100", "A100"], high_mem=True, on_refusal=refusal),
+            colab.allocate_owned_session(
+                self.driver, session_name="vf-att-hq", gpu_candidates=["H100", "G4", "A100", "L4"], high_mem=True, on_refusal=refusal
+            ),
             ("A100", "own-a100"),
         )
         requests = self.driver.run.call_args_list
-        self.assertEqual([call.args[0][4] for call in requests], ["H100", "A100"])
+        self.assertEqual([call.args[0][4] for call in requests], ["H100", "G4", "A100"])
         self.assertNotIn("--high-mem", requests[0].args[0])
-        self.assertIn("--high-mem", requests[1].args[0])
-        refusal.assert_called_once_with("H100", "accelerator_rejected")
+        self.assertNotIn("--high-mem", requests[1].args[0])
+        self.assertIn("--high-mem", requests[2].args[0])
+        self.assertEqual(
+            [call.args for call in refusal.call_args_list],
+            [("H100", "accelerator_rejected"), ("G4", "accelerator_rejected")],
+        )
 
         # H100 与 A100 均明确拒卡 -> 0 CU 抛 ColabAllocationRefused，绝不静默重试其他低档卡
         self.driver.reset_mock()
