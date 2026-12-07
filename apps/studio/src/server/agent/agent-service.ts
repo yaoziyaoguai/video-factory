@@ -30,7 +30,7 @@ import { decodeEventCursor, decodeListCursor, decodePhasedPos, encodeEventCursor
 import { validatorFor } from "./validate.js";
 import { canonicalJson, newAgentId, type AgentClock } from "./util.js";
 import {
-  activeRequestId, checkCommandReceipt, emptyReferences, getConversation, getMessageRow, getRequestRow,
+  activeRequestId, archiveConversationRow, checkCommandReceipt, emptyReferences, getConversation, getMessageRow, getRequestRow,
   insertConversation, insertMessage, insertQueuedRequest, listConversations, listMessageRows, listMessageRowsThrough,
   markStopRequested, maxConversationSeq, maxMessageSeq, nextQueueSeq, nextSeq, pendingRequestCount, pendingReviewRequest,
   renameConversationRow, requestReceipt, requireConversation, rowToConversation, rowToMessage,
@@ -359,6 +359,13 @@ export class AgentService {
         ownerId, operation: "renameConversation", targetId: conversationId, commandId: input.commandId,
       }, input, conversation);
       return conversation;
+    })();
+  }
+
+  archiveConversation(ownerId: string, conversationId: string): { id: string; archivedAt: string } {
+    return this.options.db.transaction(() => {
+      const archived = archiveConversationRow(this.options.db, this.options.clock(), ownerId, conversationId);
+      return { id: archived.id, archivedAt: archived.archived_at! };
     })();
   }
 

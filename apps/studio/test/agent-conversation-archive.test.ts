@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { assembleOfflineAgent } from "../src/server/agent/offline.js";
+import { emptyReferences, insertMessage, insertQueuedRequest } from "../src/server/agent/conversation-store.js";
+import { AgentError } from "../src/server/agent/errors.js";
+
+test("Migration v39 与会话软归档：隐藏已归档会话、保持幂等、隔离越权并拒绝活跃请求删除", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-conv-archive-"));
+  const runtime = await assembleOfflineAgent({ dataDir, uiOrigin: "http://localhost:5173" });
+  t.after(async () => {
+    await runtime.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  // 确认 v39 迁移与活跃会话部分索引已落地
+  assert.equal(
+    runtime.database.prepare("SELECT COUNT(*) FROM agent_schema_migrations WHERE version = 39").pluck().get(),
+    1,
+  );
+
+  const owner = "owner-archive";
+  const a = runtime.service.createConversation(owner, { commandId: "cmd-a", title: "保留会话" }).conversation;
+  const b = runtime.service.createConversation(owner, { commandId: "cmd-b", title: "待清理会话" }).conversation;
+  const c = runtime.service.createConversation(owner, { commandId: "cmd-c", title: "在途会话" }).conversation;
+
+  assert.deepEqual(
+    runtime.service.listConversations(owner, undefined, 20).items.map(item => item.id),
+    [c.id, b.id, a.id],
+  );
+
+  // 越权归档返回 404 NOT_FOUND，不泄漏存在性
+  assert.throws(
+    () => runtime.service.archiveConversation("stranger", b.id),
+    error => error instanceof AgentError && error.code === "NOT_FOUND",
+  );
+
+  // 活跃请求阻断归档（409 RUN_BUSY）
+  const now = "2026-12-07T05:00:00.000Z";
+  insertMessage(runtime.database, now, {
+    id: "msg-busy",
+    conversationId: c.id,
+    ownerId: owner,
+    requestId: "req-busy",
+    role: "user",
+    kind: "chat",
+    state: "running",
+    text: "正在处理中",
+    target: null,
+    references: emptyReferences(),
+    createdSeq: 1,
+  });
+  insertQueuedRequest(runtime.database, now, {
+    id: "req-busy",
+    conversationId: c.id,
+    ownerId: owner,
+    commandId: "cmd-busy",
+    text: "正在处理中",
+    target: null,
+    skillId: null,
+    modelId: null,
+    queueSeq: 1,
+    messageId: "msg-busy",
+  });
+  assert.throws(
+    () => runtime.service.archiveConversation(owner, c.id),
+    error => error instanceof AgentError && error.code === "RUN_BUSY",
+  );
+
+  // HTTP 路由归档成功，并保持幂等
+  const res1 = await runtime.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/conversations/${b.id}/archive`,
+    headers: {
+      origin: "http://localhost:5173",
+      "x-video-factory-request": "studio",
+      "content-type": "application/json",
+    },
+    payload: {},
+  });
+  // offline-agent 的 resolveOwner 默认绑定 local-owner，先验证本 owner 的直接 service 调用与路由
+  assert.equal(res1.statusCode, 404);
+
+  const localConv = runtime.service.createConversation("local-owner", { commandId: "cmd-local", title: "测试可删" }).conversation;
+  const res2 = await runtime.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/conversations/${localConv.id}/archive`,
+    headers: {
+      origin: "http://localhost:5173",
+      "x-video-factory-request": "studio",
+      "content-type": "application/json",
+    },
+    payload: {},
+  });
+  assert.equal(res2.statusCode, 200);
+  const body2 = res2.json() as { id: string; archivedAt: string };
+  assert.equal(body2.id, localConv.id);
+  assert.ok(typeof body2.archivedAt === "string" && body2.archivedAt.length > 0);
+
+  // 重复归档幂等返回原 archivedAt
+  const res3 = await runtime.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/conversations/${localConv.id}/archive`,
+    headers: {
+      origin: "http://localhost:5173",
+      "x-video-factory-request": "studio",
+      "content-type": "application/json",
+    },
+    payload: {},
+  });
+  assert.equal(res3.statusCode, 200);
+  assert.equal((res3.json() as { archivedAt: string }).archivedAt, body2.archivedAt);
+
+  // 列表中不再出现已归档会话，但数据库记录保留以维护外键完整性
+  assert.deepEqual(runtime.service.listConversations("local-owner", undefined, 20).items, []);
+  const rowCount = runtime.database
+    .prepare("SELECT COUNT(*) FROM conversations WHERE id = ? AND archived_at IS NOT NULL")
+    .pluck()
+    .get(localConv.id);
+  assert.equal(rowCount, 1);
+});

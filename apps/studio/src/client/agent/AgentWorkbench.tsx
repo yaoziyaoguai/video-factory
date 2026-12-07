@@ -19,8 +19,8 @@ import { ProposalCard, runEnded } from "./ProductionCards.js";
 export { ProposalCard } from "./ProductionCards.js";
 import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
 import { MATERIAL_DEFAULT_TITLES, MATERIAL_UNITS } from "./material-labels.js";
-import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Sparkles, UserRound, X } from "lucide-react";
-import { ArtifactIcon, stageOwnedLabel, FrameEmptyPreview, FrameWelcome } from "./FramePresentation.js";
+import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Sparkles, Trash2, UserRound, X } from "lucide-react";
+import { ArtifactIcon, ConversationSkeleton, stageOwnedLabel, FrameEmptyPreview, FrameWelcome } from "./FramePresentation.js";
 import { adminPage, framePageTitle, type FramePage } from "./frame-pages.js";
 import { hydrateReferences } from "./references.js";
 import { ExecutionRecord, TaskProgress } from "./TaskProgress.js";
@@ -137,6 +137,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [storedView, setView] = useState<ConversationView>(EMPTY_VIEW);
   const view = storedView.conversation.id === conversationId ? storedView : EMPTY_VIEW;
+  const conversationLoading = Boolean(conversationId && view.conversation.id !== conversationId);
   const needsBudget = page === "profile" || view.proposals.some(proposal =>
     proposal.state === "ready" && proposal.spec.maxSpend.amountMinor > 0);
   const [budgetRead, setBudgetRead] = useState<{ id: string | null; value: BudgetSummary | null; issue: string } | null>(null);
@@ -186,6 +187,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [notices, setNotices] = useState<OutputNotices>({ byConversation: new Map() });
   const [actionError, setActionError] = useState("");
   const [renaming, setRenaming] = useState<{ id: string; title: string; location: "side" | "topbar" } | null>(null);
+  const [conversationQuery, setConversationQuery] = useState("");
+  const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
+  const creatingConversation = useRef(false);
   // 面板布局只在挂载时读取一次作为初始值；拖动后仅写回存储，不反向驱动渲染。
   const [panelLayout] = useState<PanelLayout | null>(loadPanelLayout);
 
@@ -311,6 +316,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     };
   }, []);
   const currentDraft = drafts[conversationId ?? "new"] ?? { text: "", targetArtifactId: null, targetRevisionId: null };
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
 
 
   const refreshConversations = useCallback(async () => {
@@ -803,9 +810,70 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   }, [conversationId, view.conversation.id, view.works.length, selection, inspectedRun, selectedWorkId, openBatchId]);
 
   const createConversation = async () => {
+    if (creatingConversation.current) return;
+    creatingConversation.current = true;
     preloadWorkStageSurface();
-    try { const created = await agentApi.createConversation("新的会话"); await refreshConversations(); navigate(`/agent/${created.id}`); }
-    catch (error) { setActionError(error instanceof Error ? error.message : "创建会话失败。"); }
+    const originOwner = activeId.current ?? "new";
+    const originTextAtStart = draftsRef.current[originOwner]?.text ?? "";
+    try {
+      const created = await agentApi.createConversation("新的会话");
+      if (!mounted.current) return;
+      // 若用户在建会话请求在途时已提前在输入框敲字，自动把新增草稿带入新建会话，避免跳转清空输入。
+      const latestOriginDraft = draftsRef.current[originOwner];
+      const typedDuringCreate = latestOriginDraft && latestOriginDraft.text !== originTextAtStart && latestOriginDraft.text.trim().length > 0;
+      const carryFromNew = originOwner === "new" && latestOriginDraft && (
+        latestOriginDraft.text.trim().length > 0
+        || Boolean(latestOriginDraft.uploads?.length)
+        || Boolean(latestOriginDraft.librarySelections?.length)
+      );
+      if (typedDuringCreate || carryFromNew) {
+        const carried: DraftState = originOwner === "new"
+          ? latestOriginDraft!
+          : { text: latestOriginDraft!.text.slice(originTextAtStart.length).trimStart() || latestOriginDraft!.text, targetArtifactId: null, targetRevisionId: null };
+        setDrafts(current => {
+          cancelDraftSave(created.id);
+          saveDraft(created.id, carried, storageOwner);
+          if (originOwner === "new") {
+            cancelDraftSave("new");
+            clearDraft("new", storageOwner);
+            return { ...current, [created.id]: carried, new: { text: "", targetArtifactId: null, targetRevisionId: null } };
+          }
+          const restored: DraftState = { ...(current[originOwner] ?? { text: "", targetArtifactId: null, targetRevisionId: null }), text: originTextAtStart };
+          saveDraft(originOwner, restored, storageOwner);
+          return { ...current, [originOwner]: restored, [created.id]: carried };
+        });
+      }
+      setConversations(current => mergeConversations(current, [created]));
+      setSidebarHidden(true);
+      setConfirmArchiveId(null);
+      navigate(`/agent/${created.id}`);
+      void refreshConversations();
+      requestAnimationFrame(() => composerInput.current?.focus({ preventScroll: true }));
+    }
+    catch (error) { if (mounted.current) setActionError(error instanceof Error ? error.message : "创建会话失败。"); }
+    finally { creatingConversation.current = false; }
+  };
+  const archiveConversation = async (id: string) => {
+    if (archivingId) return;
+    setArchivingId(id);
+    setActionError("");
+    try {
+      await agentApi.archiveConversation(id);
+      if (!mounted.current) return;
+      setConfirmArchiveId(null);
+      setConversations(current => current.filter(item => item.id !== id));
+      cache.current.delete(id);
+      clearDraft(id, storageOwner);
+      clearReadingView(id, storageOwner);
+      if (activeId.current === id) {
+        setSidebarHidden(true);
+        navigate("/agent");
+      }
+    } catch (error) {
+      if (mounted.current) setActionError(error instanceof Error ? error.message : "删除会话失败。");
+    } finally {
+      if (mounted.current) setArchivingId(null);
+    }
   };
   const renameBusy = useRef(false);
   const commitRename = async (id: string, title: string, expectedRevision: number) => {
@@ -1695,18 +1763,30 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     <aside className="agent-side">
       <div className="agent-brand"><span className="agent-brand-mark">f.</span><div><span className="agent-brand-name">帧间 <em>Frame</em></span><span className="agent-brand-caption">YOUR VIDEO AGENT</span></div></div>
       <button className="agent-new-chat" type="button" aria-label="＋ 新的会话" onClick={() => void createConversation()}><Plus />新对话</button>
-      <span className="agent-nav-label">对话</span>
-      <nav className="agent-conversation-list" aria-label="会话列表">{conversations.map(conversation => {
+      <label className="agent-side-search"><Search aria-hidden="true" /><input type="search" aria-label="搜索对话" placeholder="搜索对话…" value={conversationQuery} onChange={event => setConversationQuery(event.target.value)} />{conversationQuery ? <button type="button" aria-label="清除对话搜索" onClick={() => setConversationQuery("")}><X /></button> : null}</label>
+      <span className="agent-nav-label">对话{conversations.length ? ` · ${conversations.length}` : ""}</span>
+      <nav className="agent-conversation-list" aria-label="会话列表">{conversations
+        .filter(conversation => !conversationQuery.trim() || conversation.title.toLowerCase().includes(conversationQuery.trim().toLowerCase()))
+        .map(conversation => {
         const notice = notices.byConversation.get(conversation.id);
-        return <div key={conversation.id} className={`agent-conversation${conversation.id === conversationId && page === "chat" ? " active" : ""}`}>
+        const confirming = confirmArchiveId === conversation.id;
+        return <div key={conversation.id} className={`agent-conversation${conversation.id === conversationId && page === "chat" ? " active" : ""}${confirming ? " confirming" : ""}`}>
           {renaming?.id === conversation.id && renaming.location === "side" ? <input autoFocus className="agent-rename-input" value={renaming.title}
             onChange={event => setRenaming({ id: conversation.id, title: event.target.value, location: "side" })}
             onBlur={() => void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision)}
             onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void commitRename(conversation.id, renaming.title.trim() || conversation.title, conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} aria-label="会话名称" />
-            : <button type="button" className="agent-conversation-open" onClick={() => openConversation(conversation.id)}><MessageSquare /><span className="agent-conversation-title">{conversation.title}</span>{notice?.length ? <span className="agent-notice-dot" aria-label="有新产出" title="有新产出" /> : null}</button>}
-          <button type="button" className="agent-conversation-rename" aria-label="改名" onClick={() => setRenaming({ id: conversation.id, title: conversation.title, location: "side" })}><Pencil /></button>
+            : confirming ? <div className="agent-conversation-confirm" role="group" aria-label={`确认删除「${conversation.title}」`}>
+              <span>删除此对话？</span>
+              <button type="button" className="agent-conversation-confirm-yes" disabled={archivingId === conversation.id} onClick={() => void archiveConversation(conversation.id)}>{archivingId === conversation.id ? "删除中…" : "确认"}</button>
+              <button type="button" className="agent-conversation-confirm-no" disabled={archivingId === conversation.id} onClick={() => setConfirmArchiveId(null)}>取消</button>
+            </div>
+            : <><button type="button" className="agent-conversation-open" aria-label={conversation.title} onClick={() => { setConfirmArchiveId(null); openConversation(conversation.id); }}><MessageSquare /><span className="agent-conversation-meta"><span className="agent-conversation-title">{conversation.title}</span>{conversation.updatedAt ? <span className="agent-conversation-time" aria-hidden="true">{formatConversationTime(conversation.updatedAt)}</span> : null}</span>{notice?.length ? <span className="agent-notice-dot" aria-label="有新产出" title="有新产出" /> : null}</button>
+              <div className="agent-conversation-actions">
+                <button type="button" className="agent-conversation-rename" aria-label="改名" title="重命名" onClick={() => { setConfirmArchiveId(null); setRenaming({ id: conversation.id, title: conversation.title, location: "side" }); }}><Pencil /></button>
+                <button type="button" className="agent-conversation-delete" aria-label="删除会话" title="删除会话" onClick={() => setConfirmArchiveId(conversation.id)}><Trash2 /></button>
+              </div></>}
         </div>;
-      })}{conversationCursor ? <button type="button" onClick={() => void loadMoreConversations()}>更多会话</button> : null}</nav>
+      })}{conversationQuery.trim() && !conversations.some(c => c.title.toLowerCase().includes(conversationQuery.trim().toLowerCase())) ? <p className="agent-side-empty">没有匹配的对话</p> : null}{conversationCursor && !conversationQuery.trim() ? <button type="button" className="agent-side-more" onClick={() => void loadMoreConversations()}>更多会话</button> : null}</nav>
     </aside>
     <main className="agent-frame">
 
@@ -1737,7 +1817,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 <button type="button" onClick={() => navigate(`/agent/${encodeURIComponent(conversationId!)}`)}>回到最新消息</button>
               </div> : null}
               {view.olderCursor ? <button className="agent-load-older" type="button" onClick={() => void loadOlder()}>加载更早的消息</button> : null}
-              {!sortedMessages.length ? <FrameWelcome simulated={isSimulated} onChoose={text => { updateDraftText(text); composerInput.current?.focus(); }} /> : null}
+              {!sortedMessages.length ? (conversationLoading ? <ConversationSkeleton /> : <FrameWelcome simulated={isSimulated} onChoose={text => { updateDraftText(text); composerInput.current?.focus(); }} />) : null}
               {historyRows}
               {visibleContextNote ? <div className="agent-context-note" role="status" data-phase={visibleContextNote.phase} data-testid="context-status">{contextNoteText}</div> : null}
               {visibleDrafts.map(visibleDraft => <div key={visibleDraft.draftId} className="agent-message assistant draft" data-testid="artifact-draft" aria-live="polite">
@@ -1785,17 +1865,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 </div>
               </div>
               {canSend ? <div className="agent-composer-footer-meta">
-                {mediaPoolModels.length > 0 ? <span className="agent-composer-default-models" aria-label="当前配置默认模型">
-                  当前配置默认：{(["video", "music", "image", "speech"] as const)
+                {mediaPoolModels.length > 0 ? (() => {
+                  const defaultModelsSummary = `当前配置默认：${(["video", "music", "image", "speech"] as const)
                     .filter(k => mediaPoolModels.some(m => m.kind === k))
                     .map(k => {
                       const label = { video: "视频", music: "音乐", image: "图片", speech: "配音" }[k];
                       const def = mediaPoolModels.find(m => m.kind === k && m.isDefault);
                       return `${label} ${def ? `${def.connectionName ? `${def.connectionName}·` : ""}${def.name}` : "每次手动选"}`;
                     })
-                    .join(" · ")}
-                  {canManage ? <button type="button" className="agent-text-link" onClick={() => setPage("models")}>模型配置</button> : null}
-                </span> : null}
+                    .join(" · ")}`;
+                  return <div className="agent-composer-default-models" aria-label="当前配置默认模型">
+                    <span className="agent-composer-models-summary" title={defaultModelsSummary}>{defaultModelsSummary}</span>
+                    {canManage ? <button type="button" className="agent-text-link agent-composer-models-link" onClick={() => setPage("models")}>模型配置</button> : null}
+                  </div>;
+                })() : null}
                 <span id="agent-composer-hint" className="agent-composer-hint">Enter {view.activeRequestId ? "排队发送" : "发送"} · Shift + Enter 换行</span>
               </div> : <div id="agent-composer-hint" className="agent-config-note" role="status">{canManage ? <>可以先写草稿，发送前请<button className="agent-text-link" type="button" onClick={() => setPage("models")}>配置文本模型</button>。</> : bootstrap ? "可以先写草稿，请联系管理员配置文本模型后发送。" : "可以先写草稿。"}</div>}
               {conversationId && pendingSend[conversationId] && !sendingNow ? <button type="button" className="agent-retry-send" onClick={() => void sendMessage("new", true)}>重试上次发送（保留原请求）</button> : null}
@@ -1811,6 +1894,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
             {needsWorkStage ? <Suspense fallback={null}><WorkStageSurface
               page={page}
               conversationId={conversationId}
+              conversationLoading={conversationLoading}
               storageOwner={storageOwner}
               workMode={workMode}
               focusPreview={focusPreview}
@@ -1904,6 +1988,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       </div>
     </main>
   </div>;
+}
+
+function formatConversationTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  const sameDay = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+  if (sameDay) return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  if (date.getFullYear() === now.getFullYear()) return `${String(date.getMonth() + 1).padStart(2, "0")}/${String(date.getDate()).padStart(2, "0")}`;
+  return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, "0")}`;
 }
 
 type MessageRowProps = {

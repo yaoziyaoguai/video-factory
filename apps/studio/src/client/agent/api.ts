@@ -164,6 +164,41 @@ function readSnapshot(conversationId: string): Promise<Snapshot> {
   return pending;
 }
 
+const profileReads = new Map<string, Promise<UserProfile>>();
+function readUserProfile(): Promise<UserProfile> {
+  const existing = profileReads.get("current");
+  if (existing) return existing;
+  const pending = requestJson<UserProfile>("GET", "/api/agent/v1/profile")
+    .finally(() => { profileReads.delete("current"); });
+  profileReads.set("current", pending);
+  return pending;
+}
+
+const storageReads = new Map<string, Promise<StorageUsage>>();
+function readStorageUsage(): Promise<StorageUsage> {
+  const existing = storageReads.get("current");
+  if (existing) return existing;
+  const pending = requestJson<StorageUsage>("GET", "/api/agent/v1/storage")
+    .finally(() => { storageReads.delete("current"); });
+  storageReads.set("current", pending);
+  return pending;
+}
+
+const budgetReads = new Map<string, Promise<BudgetSummary>>();
+function readBudgetSummary(conversationId: string | null): Promise<BudgetSummary> {
+  const key = conversationId ?? "__global__";
+  const existing = budgetReads.get(key);
+  if (existing) return existing;
+  const pending = requestJson<BudgetSummary>(
+    "GET",
+    "/api/agent/v1/profile/budget" + (conversationId === null ? "" : "?conversationId=" + encodeURIComponent(conversationId)),
+    undefined,
+    "no-store",
+  ).finally(() => { budgetReads.delete(key); });
+  budgetReads.set(key, pending);
+  return pending;
+}
+
 export const agentApi = {
   newCommandId,
   uploadFile,
@@ -181,10 +216,7 @@ export const agentApi = {
     requestJson<StudioAccounts>("PATCH", "/api/agent/v1/settings/accounts/" + encodeURIComponent(username), input),
   budgetPolicies: () => requestJson<BudgetPolicies>("GET", "/api/agent/v1/settings/budgets", undefined, "no-store"),
   saveBudgetPolicy: (input: SaveBudgetPolicy) => requestJson<BudgetPolicy>("POST", "/api/agent/v1/settings/budgets", input),
-  readBudgetSummary: (conversationId: string | null) => requestJson<BudgetSummary>(
-    "GET", "/api/agent/v1/profile/budget" + (conversationId === null ? "" : "?conversationId=" + encodeURIComponent(conversationId)),
-    undefined, "no-store",
-  ),
+  readBudgetSummary,
   readProviderConnections: () => requestJson<ProviderConnectionSettings>("GET", "/api/agent/v1/settings/model-connections"),
   saveProviderConnection: (input: SaveProviderConnection) => requestJson<SaveProviderConnectionReceipt>("POST", "/api/agent/v1/settings/model-connections", input),
   probeProviderConnection: (id: string) => requestJson<ProviderConnectionProbe>("GET", `/api/agent/v1/settings/model-connections/${encodeURIComponent(id)}/probe`),
@@ -205,10 +237,10 @@ export const agentApi = {
   saveFreeServiceSettings: (serviceId: FreeServiceId, input: SaveFreeServiceSettingsInput) =>
     requestJson<SaveFreeServiceSettingsReceipt>("PATCH", `/api/agent/v1/settings/services/${serviceId}`, input),
 
-  storageUsage: () => requestJson<StorageUsage>("GET", "/api/agent/v1/storage"),
+  storageUsage: readStorageUsage,
   cleanupStorage: (input: CleanupStorage) => requestJson<StorageCleanupReceipt>("POST", "/api/agent/v1/storage/cleanup", input),
 
-  readUserProfile: () => requestJson<UserProfile>("GET", "/api/agent/v1/profile"),
+  readUserProfile,
 
   saveUserProfile: (input: SaveUserProfile) =>
     requestJson<SaveUserProfileReceipt>("PATCH", "/api/agent/v1/profile", input),
@@ -222,6 +254,9 @@ export const agentApi = {
     requestJson<Conversation>("PATCH", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}`, {
       commandId: newCommandId(), title, expectedRevision,
     }),
+
+  archiveConversation: (conversationId: string) =>
+    requestJson<{ id: string; archivedAt: string }>("POST", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/archive`, {}),
 
   readConversation: (id: string) => requestJson<Conversation>("GET", `/api/agent/v1/conversations/${encodeURIComponent(id)}`),
   snapshot: readSnapshot,

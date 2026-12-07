@@ -243,6 +243,11 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     return reply.send(service.renameConversation(requireOwner(request), params.conversationId, body(request)));
   });
 
+  app.post("/conversations/:conversationId/archive", async (request, reply) => {
+    const params = request.params as { conversationId: string };
+    return reply.send(service.archiveConversation(requireOwner(request), params.conversationId));
+  });
+
   app.get<{ Params: { conversationId: string } }>("/conversations/:conversationId", async request =>
     service.readConversation(requireOwner(request), request.params.conversationId));
 

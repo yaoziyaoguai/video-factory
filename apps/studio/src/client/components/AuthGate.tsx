@@ -39,16 +39,21 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
     }
     setSession(next);
   };
-  const load = async () => {
+  const load = async (isActive?: () => boolean) => {
     setLoadError("");
     try {
-      acceptSession(await authApi.authSession());
+      const next = await authApi.authSession();
+      if (!isActive || isActive()) acceptSession(next);
     } catch (error) {
       clearInitialBootstrap();
-      setLoadError(error instanceof Error ? error.message : "无法检查登录状态。");
+      if (!isActive || isActive()) setLoadError(error instanceof Error ? error.message : "无法检查登录状态。");
     }
   };
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    let active = true;
+    void load(() => active);
+    return () => { active = false; };
+  }, []);
   useEffect(() => subscribeToAuthenticationLoss(() => {
     setLoadError("");
     acceptSession({ enabled: true, authenticated: false });

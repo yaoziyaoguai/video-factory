@@ -10,6 +10,8 @@ export type StudioAuthSession =
 
 // 冷启动单 RTT 交接槽：authSession 附带的 bootstrap 仅在短窗口内消费一次，登出或鉴权失效立即作废。
 let initialBootstrap: { bootstrap: Bootstrap; expiresAt: number } | null = null;
+// 在途会话检查去重：防止 StrictMode 双挂载或并发调用发出两条 /api/auth/session 并在首屏触发 ERR_ABORTED。
+let pendingSessionRead: Promise<StudioAuthSession> | null = null;
 
 export function takeInitialBootstrap(): Bootstrap | null {
   const entry = initialBootstrap;
@@ -20,6 +22,7 @@ export function takeInitialBootstrap(): Bootstrap | null {
 
 export function clearInitialBootstrap(): void {
   initialBootstrap = null;
+  pendingSessionRead = null;
 }
 
 export function subscribeToAuthenticationLoss(listener: () => void): () => void {
@@ -48,14 +51,22 @@ async function authRequest<T>(url: string, body?: object): Promise<T> {
   return (text ? JSON.parse(text) : undefined) as T;
 }
 export const authApi = {
-  authSession: async (): Promise<StudioAuthSession> => {
-    const session = await authRequest<StudioAuthSession>("/api/auth/session");
-    if (session.authenticated && session.bootstrap) {
-      initialBootstrap = { bootstrap: session.bootstrap, expiresAt: performance.now() + INITIAL_BOOTSTRAP_TTL_MS };
-    } else {
-      clearInitialBootstrap();
-    }
-    return session;
+  authSession: (): Promise<StudioAuthSession> => {
+    if (pendingSessionRead) return pendingSessionRead;
+    const request = authRequest<StudioAuthSession>("/api/auth/session")
+      .then(session => {
+        if (session.authenticated && session.bootstrap) {
+          initialBootstrap = { bootstrap: session.bootstrap, expiresAt: performance.now() + INITIAL_BOOTSTRAP_TTL_MS };
+        } else {
+          initialBootstrap = null;
+        }
+        return session;
+      })
+      .finally(() => {
+        if (pendingSessionRead === request) pendingSessionRead = null;
+      });
+    pendingSessionRead = request;
+    return request;
   },
   login: async (username: string, password: string): Promise<StudioAuthSession> => {
     clearInitialBootstrap();

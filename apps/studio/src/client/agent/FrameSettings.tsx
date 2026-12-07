@@ -29,12 +29,15 @@ export function FrameSettings({ page, bootstrap, conversations, onConversation, 
   const canManage = bootstrap?.accountRole !== "creator";
   const [skillsVisited, setSkillsVisited] = useState(page === "skills");
   const [servicesVisited, setServicesVisited] = useState(page === "services");
+  const [profileVisited, setProfileVisited] = useState(page === "profile");
   useEffect(() => { if (page === "skills") setSkillsVisited(true); }, [page]);
   useEffect(() => { if (page === "services") setServicesVisited(true); }, [page]);
+  useEffect(() => { if (page === "profile") setProfileVisited(true); }, [page]);
   return <section className="agent-settings-page" aria-label={framePageTitle[page]} hidden={page === "chat"} data-page={page}><div className="agent-settings-content">
     <header className="agent-settings-heading"><h1>{framePageTitle[page]}</h1><button type="button" className="agent-settings-back" onClick={() => onPage("chat")}><ArrowLeft aria-hidden="true" />返回对话</button></header>
     {canManage && page === "team" ? <TeamSettings /> : canManage && page === "models" ? <ModelConnectionsPanel bootstrap={bootstrap} onPage={onPage} onCatalogRefresh={onCatalogRefresh} />
-      : page === "library" && onLibraryBringIn ? <WorkLibrary onBringIn={onLibraryBringIn} bringTarget={libraryBringTarget ?? "new"} /> : page === "profile" ? <ProfileEditor onStorageCleaned={onStorageCleaned} bootstrap={bootstrap} conversations={conversations} onConversation={onConversation} onPage={onPage} onLogout={onLogout} onCatalogRefresh={onCatalogRefresh} budgetPanel={onBudgetRetry ? <ProfileBudget value={budget} issue={budgetIssue} onRetry={onBudgetRetry} /> : null} /> : null}
+      : page === "library" && onLibraryBringIn ? <WorkLibrary onBringIn={onLibraryBringIn} bringTarget={libraryBringTarget ?? "new"} /> : null}
+    {profileVisited || page === "profile" ? <div hidden={page !== "profile"}><ProfileEditor visible={page === "profile"} onStorageCleaned={onStorageCleaned} bootstrap={bootstrap} conversations={conversations} onConversation={onConversation} onPage={onPage} onLogout={onLogout} onCatalogRefresh={onCatalogRefresh} budgetPanel={onBudgetRetry ? <ProfileBudget value={budget} issue={budgetIssue} onRetry={onBudgetRetry} /> : null} /></div> : null}
     {canManage && (servicesVisited || page === "services") ? <div hidden={page !== "services"}><ServicesDirectory visible={page === "services"} onCatalogRefresh={onCatalogRefresh} /></div> : null}
     {canManage && (skillsVisited || page === "skills") ? <div hidden={page !== "skills"}><SkillPackagesPanel visible={page === "skills"} onCatalogRefresh={onCatalogRefresh} onMutationChange={onSkillMutationChange} /></div> : null}
   </div></section>;
@@ -697,18 +700,26 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     </div>
   </div>;
 }
-function ProfileStorage({ onCleaned }: { onCleaned?: (() => void) | undefined }) {
+function ProfileStorage({ visible, onCleaned }: { visible: boolean; onCleaned?: (() => void) | undefined }) {
   const [usage, setUsage] = useState<StorageUsage | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<CleanupStorage | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const load = useCallback(async () => {
     setBusy(true);
-    try { setUsage(await agentApi.storageUsage()); setNotice(""); }
-    catch { setNotice("存储用量读取失败。"); }
-    finally { setBusy(false); }
+    try {
+      const next = await agentApi.storageUsage();
+      if (!mounted.current) return;
+      setUsage(next); setNotice("");
+    } catch {
+      if (mounted.current) setNotice("存储用量读取失败。");
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
   }, []);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { if (visible) void load(); }, [visible, load]);
 
   async function clean() {
     if (!usage || busy) return;
@@ -716,25 +727,35 @@ function ProfileStorage({ onCleaned }: { onCleaned?: (() => void) | undefined })
     setPending(command); setBusy(true);
     try {
       const result = await agentApi.cleanupStorage(command);
+      if (!mounted.current) return;
       setUsage(result.usage); setPending(null);
       onCleaned?.();
       setNotice(`已清理 ${result.freedFiles} 个文件，释放 ${formatBytes(result.freedBytes)}。`);
     } catch (error) {
+      if (!mounted.current) return;
       if (error instanceof AgentApiError) {
         setPending(null);
         if (error.payload.code === "STALE_REVISION") await load();
         setNotice(error.payload.message);
       } else setNotice("尚未收到清理结果，可重试本次清理。");
-    } finally { setBusy(false); }
+    } finally { if (mounted.current) setBusy(false); }
   }
+
+  const totalBytes = usage ? Math.max(1, usage.finalBytes + usage.draftBytes) : 1;
+  const finalPct = usage ? Math.min(100, Math.round((usage.finalBytes / totalBytes) * 100)) : 0;
 
   return <section className="agent-profile-storage" aria-label="媒体存储">
     <h3>媒体存储</h3>
-    {usage ? <><dl>{([["定稿作品", usage.finalBytes], ["会话草稿", usage.draftBytes], ["可清理的过期草稿", usage.reclaimableBytes]] as const)
-      .map(([name, bytes]) => <div key={name}><dt>{name}</dt><dd>{formatBytes(bytes)}</dd></div>)}</dl>
-      <button type="button" className="agent-secondary-button" onClick={() => void clean()} disabled={busy || usage.reclaimableBytes === 0}>
+    {usage ? <>
+      <div className="agent-storage-meter" aria-hidden="true">
+        <span className="agent-storage-meter-final" style={{ width: `${finalPct}%` }} />
+      </div>
+      <dl>{([["定稿作品", usage.finalBytes], ["会话草稿", usage.draftBytes], ["可清理的过期草稿", usage.reclaimableBytes]] as const)
+        .map(([name, bytes]) => <div key={name}><dt>{name}</dt><dd>{formatBytes(bytes)}</dd></div>)}</dl>
+      <button type="button" className="agent-secondary-button agent-storage-clean-btn" onClick={() => void clean()} disabled={busy || usage.reclaimableBytes === 0}>
         {busy ? "正在处理…" : pending ? "重试本次清理" : "清理过期草稿"}</button></>
-      : busy ? <p>正在读取用量…</p> : <button type="button" onClick={() => void load()}>重新读取存储用量</button>}
+      : busy ? <div className="agent-profile-skeleton" role="status" aria-label="正在读取用量"><span /><span /></div>
+        : <button type="button" className="agent-secondary-button" onClick={() => void load()}>重新读取存储用量</button>}
     <p role="status">{notice}</p>
   </section>;
 }
@@ -759,7 +780,8 @@ function ProfileBudget({ value, issue, onRetry }: { value: BudgetSummary | null;
   </section>;
 }
 
-function ProfileEditor({ bootstrap, conversations, onConversation, onPage, onLogout, onCatalogRefresh, onStorageCleaned, budgetPanel }: {
+function ProfileEditor({ visible, bootstrap, conversations, onConversation, onPage, onLogout, onCatalogRefresh, onStorageCleaned, budgetPanel }: {
+  visible: boolean;
   onStorageCleaned?: (() => void) | undefined;
   budgetPanel: React.ReactNode;
   bootstrap: Bootstrap | null; conversations: Conversation[]; onConversation: (id: string) => void;
@@ -778,18 +800,21 @@ function ProfileEditor({ bootstrap, conversations, onConversation, onPage, onLog
   const [catalogRefreshFailed, setCatalogRefreshFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const nameInput = useRef<HTMLInputElement | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   const load = useCallback(async () => {
     setPhase("loading"); setError(""); setSavedNotice(""); setPending(null);
     try {
       const value = await agentApi.readUserProfile();
+      if (!mounted.current) return;
       setProfile(value); setName(value.displayName); setBio(value.bio); setNameError("");
       setPhase("editing");
-    } catch { setPhase("loadFailed"); }
+    } catch { if (mounted.current) setPhase("loadFailed"); }
   }, []);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { if (visible && phase === "loading" && !profile) void load(); }, [visible, phase, profile, load]);
   // 编辑表单挂载后聚焦首字段；microtask 会在 React 提交前执行而取不到 ref。
-  useEffect(() => { if (phase === "editing") nameInput.current?.focus(); }, [phase]);
+  useEffect(() => { if (visible && phase === "editing") nameInput.current?.focus(); }, [visible, phase]);
 
   const readConflict = async () => {
     try {
@@ -835,10 +860,21 @@ function ProfileEditor({ bootstrap, conversations, onConversation, onPage, onLog
     } finally { setSaving(false); }
   };
 
+  const roleLabel = bootstrap?.accountRole === "creator" ? "创作者" : "管理员";
+
   return <div className="agent-profile-layout">
     <article className="agent-profile-card">
-      <div className="agent-profile-heading"><span className="agent-profile-avatar">{(name.trim() || bootstrap?.displayName || "创").slice(0, 1)}</span><div><h3>{name.trim() || bootstrap?.displayName || "创作者"}</h3><p>你的创作空间</p></div></div>
-      {phase === "loading" ? <p className="agent-settings-note">正在读取资料…</p> : phase === "loadFailed" ? <div className="agent-config-note"><p>资料读取失败，无法编辑。</p><button type="button" onClick={() => void load()}>重试读取</button></div>
+      <div className="agent-profile-heading">
+        <span className="agent-profile-avatar">{(name.trim() || bootstrap?.displayName || "创").slice(0, 1)}</span>
+        <div className="agent-profile-identity">
+          <div className="agent-profile-title-row">
+            <h3>{name.trim() || bootstrap?.displayName || "创作者"}</h3>
+            {bootstrap?.accountRole ? <span className="agent-profile-role">{roleLabel}</span> : null}
+          </div>
+          <p>你的创作空间</p>
+        </div>
+      </div>
+      {phase === "loading" ? <div className="agent-profile-skeleton" role="status" aria-label="正在读取资料"><span /><span /><span /></div> : phase === "loadFailed" ? <div className="agent-config-note"><p>资料读取失败，无法编辑。</p><button type="button" className="agent-secondary-button" onClick={() => void load()}>重试读取</button></div>
         : <form onSubmit={event => { event.preventDefault(); void submit(pending); }}>
           <label htmlFor="profile-name">显示名称<input disabled={saving} id="profile-name" value={name} onChange={event => editName(event.target.value)} ref={nameInput} maxLength={80} autoComplete="off" aria-invalid={Boolean(nameError)} aria-describedby={nameError ? "profile-name-error" : undefined} /></label>
           {nameError ? <span className="agent-field-error" id="profile-name-error" role="alert">{nameError}</span> : null}
@@ -849,12 +885,29 @@ function ProfileEditor({ bootstrap, conversations, onConversation, onPage, onLog
           {conflict && !conflictReadFailed ? <aside className="agent-config-note" aria-label="当前已保存资料"><strong>当前已保存</strong><p>{profile?.displayName}</p><p>{profile?.bio || "未填写简介"}</p></aside> : null}
           {conflictReadFailed ? <button type="button" onClick={() => void readConflict()}>重试读取最新资料</button> : null}
           {catalogRefreshFailed ? <p className="agent-config-note" role="status">资料已保存，侧栏刷新失败。<button type="button" onClick={() => void refreshProfileDisplay()}>重试读取</button></p> : null}
-          <footer className="agent-modal-actions">
+          <footer className="agent-profile-form-actions">
+            {onLogout ? <button className="agent-secondary-button agent-logout-button" type="button" onClick={() => void onLogout()}>退出登录</button> : null}
             <button type="submit" className="agent-primary-button" disabled={saving || conflictReadFailed || catalogRefreshFailed}>{pending ? "重试保存" : saving ? "保存中…" : "保存"}</button>
           </footer>
         </form>}
-      {onLogout ? <button className="agent-secondary-button" type="button" onClick={() => void onLogout()}>退出登录</button> : null}
+      {phase !== "editing" && onLogout ? <footer className="agent-profile-form-actions"><button className="agent-secondary-button agent-logout-button" type="button" onClick={() => void onLogout()}>退出登录</button></footer> : null}
     </article>
-    <div className="agent-profile-overview">{budgetPanel}<ProfileStorage onCleaned={onStorageCleaned} /><h3>接着聊</h3>{conversations.slice(0, 3).map(conversation => <button type="button" key={conversation.id} onClick={() => onConversation(conversation.id)}>{conversation.title}<ChevronRight aria-hidden="true" /></button>)}{bootstrap?.accountRole !== "creator" ? <><button type="button" onClick={() => onPage("team")}><Users aria-hidden="true" />成员与预算<ChevronRight aria-hidden="true" /></button><button type="button" onClick={() => onPage("models")}><Cpu aria-hidden="true" />模型配置<ChevronRight aria-hidden="true" /></button><button type="button" onClick={() => onPage("services")}><PlugZap aria-hidden="true" />免费服务<ChevronRight aria-hidden="true" /></button><button type="button" onClick={() => onPage("skills")}><Sparkles aria-hidden="true" />Skill 管理<ChevronRight aria-hidden="true" /></button></> : null}</div>
+    <div className="agent-profile-overview">
+      {budgetPanel}
+      <ProfileStorage visible={visible} onCleaned={onStorageCleaned} />
+      {bootstrap?.accountRole !== "creator" ? <section className="agent-profile-manage" aria-label="工作空间管理">
+        <h3>工作空间管理</h3>
+        <div className="agent-profile-manage-grid">
+          <button type="button" onClick={() => onPage("team")}><Users aria-hidden="true" /><span>成员与预算</span><ChevronRight aria-hidden="true" /></button>
+          <button type="button" onClick={() => onPage("models")}><Cpu aria-hidden="true" /><span>模型配置</span><ChevronRight aria-hidden="true" /></button>
+          <button type="button" onClick={() => onPage("services")}><PlugZap aria-hidden="true" /><span>免费服务</span><ChevronRight aria-hidden="true" /></button>
+          <button type="button" onClick={() => onPage("skills")}><Sparkles aria-hidden="true" /><span>Skill 管理</span><ChevronRight aria-hidden="true" /></button>
+        </div>
+      </section> : null}
+      {conversations.length ? <section className="agent-profile-recent" aria-label="接着聊">
+        <h3>接着聊</h3>
+        {conversations.slice(0, 3).map(conversation => <button type="button" key={conversation.id} onClick={() => onConversation(conversation.id)}><span>{conversation.title}</span><ChevronRight aria-hidden="true" /></button>)}
+      </section> : null}
+    </div>
   </div>;
 }

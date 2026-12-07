@@ -5,7 +5,18 @@
    仍留在 agent.css，不在此处。规则顺序维持原 agent.css 基础 → review-workspace.css 覆写的级联。 */
 
 /* —— 作品库（§6） —— 只收定稿视频：列表缩略图/标题/定稿时间，详情播放与采用稿。 */
-.agent-library { display:flex; flex-direction:column; gap:12px; }
+.agent-library { display:flex; flex-direction:column; gap:16px; }
+.agent-library-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.agent-library-count { font-size:12.5px; color:var(--frame-muted); font-variant-numeric:tabular-nums; }
+.agent-library-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.agent-library-search { display:inline-flex; align-items:center; gap:6px; height:34px; padding:0 10px; border:1px solid var(--frame-line); border-radius:7px; background:#fff; color:var(--frame-muted); min-width:190px; transition:border-color 140ms ease,box-shadow 140ms ease; }
+.agent-library-search:focus-within { border-color:var(--frame-green); box-shadow:0 0 0 2px var(--frame-soft); }
+.agent-library-search svg { width:14px; height:14px; flex-shrink:0; }
+.agent-library-search input { flex:1; min-width:0; border:0; outline:none; background:transparent; font-size:12.5px; color:var(--frame-ink); }
+.agent-library-search input:focus-visible { outline:none; }
+.agent-root .agent-library-search button { padding:2px; display:grid; place-items:center; color:var(--frame-muted); }
+.agent-library-controls select { height:34px; padding:0 10px; border:1px solid var(--frame-line); border-radius:7px; background:#fff; font-size:12.5px; color:var(--frame-ink); }
+.agent-picker-search { width:100%; margin-bottom:10px; }
 .agent-root .agent-library-item { display:flex; align-items:center; gap:16px; text-align:left; background:white; border:1px solid var(--frame-line); border-radius:9px; padding:12px 16px; min-height:72px; }
 .agent-root .agent-library-item:hover { background:var(--frame-soft); }
 .agent-library-thumb { width:96px; height:54px; flex-shrink:0; border-radius:6px; overflow:hidden; background:var(--frame-soft); display:grid; place-items:center; }
@@ -51,17 +62,24 @@
 .agent-library-picker-list small { font-size:11px; color:var(--frame-muted); }
 
 /* —— 设置页作品库视图覆写（原 review-workspace.css）—— */
-.agent-library-shelf { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:clamp(14px,2.2vw,38px); }
-.agent-root .agent-library-item { display:block; min-width:0; min-height:0; min-inline-size:0; padding:0 0 6px; border:0; background:none; border-radius:4px; }
-.agent-root .agent-library-item:hover { background:#efede6; }
-.agent-library-thumb { display:block; width:100%; height:auto; aspect-ratio:1.62; border-radius:4px; }
-.agent-library-thumb .agent-revision-cover { width:100%; aspect-ratio:1.62; height:auto; background:#e6e4da; }
-.agent-library-meta { position:relative; margin-top:9px; padding-right:22px; }
-.agent-library-meta strong { font:600 clamp(18px,1.7vw,25px)/1.45 var(--frame-serif); }
-.agent-library-meta small,.agent-library-finalized { font-size:13px; color:var(--frame-muted); }
-.agent-library-meta>svg { position:absolute; right:2px; top:5px; color:var(--frame-accent); }
-@media (max-width:760px) {
+.agent-library-shelf { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:clamp(16px,2.2vw,34px); }
+.agent-root .agent-library-item { display:block; min-width:0; min-height:0; min-inline-size:0; padding:0 0 8px; border:0; background:none; border-radius:8px; transition:transform 160ms ease; }
+.agent-root .agent-library-item:hover { background:transparent; }
+.agent-root .agent-library-item:hover .agent-library-thumb { box-shadow:0 10px 24px rgba(28,30,26,0.14); transform:translateY(-2px); }
+.agent-root .agent-library-item:hover .agent-library-meta strong { color:var(--frame-accent); }
+.agent-library-thumb { display:block; width:100%; height:auto; aspect-ratio:1.62; border-radius:8px; border:1px solid rgba(36,37,34,0.08); box-shadow:0 2px 8px rgba(28,30,26,0.06); transition:transform 160ms ease,box-shadow 160ms ease; }
+.agent-library-thumb .agent-revision-cover { width:100%; aspect-ratio:1.62; height:auto; background:#e6e4da; border-radius:7px; }
+.agent-library-meta { position:relative; margin-top:10px; padding-right:22px; }
+.agent-library-meta strong { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; white-space:normal; font:600 clamp(16px,1.45vw,21px)/1.38 var(--frame-serif); color:var(--frame-ink); transition:color 140ms ease; }
+.agent-library-meta small,.agent-library-finalized { font-size:12.5px; color:var(--frame-muted); font-variant-numeric:tabular-nums; margin-top:3px; }
+.agent-library-meta>svg { position:absolute; right:2px; top:4px; color:var(--frame-accent); width:16px; height:16px; }
+@media (max-width:960px) {
   .agent-library-shelf { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:560px) {
+  .agent-library-shelf { grid-template-columns:1fr; gap:20px; }
+  .agent-library-search { min-width:0; flex:1 1 160px; }
+  .agent-library-controls { width:100%; }
 }
 
 /* —— 共享弹窗/按钮基元：WorkLibrary 与 FrameSettings（含模型配置、Skill、成员面板）两个懒入口都渲染，
@@ -78,5 +96,5 @@
 @media (max-width:760px) {
   .agent-modal-backdrop { align-items:flex-end; padding:0; }
   .agent-modal { max-width:100%; border-radius:16px 16px 0 0; }
-  .agent-modal-actions .agent-primary-button { flex:1; min-height:42px; }
+  .agent-modal-actions .agent-primary-button { min-width:120px; min-height:40px; }
 }
