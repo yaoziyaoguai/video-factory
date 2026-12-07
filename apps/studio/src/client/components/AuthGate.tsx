@@ -58,6 +58,10 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
     setLoadError("");
     acceptSession({ enabled: true, authenticated: false });
   }), []);
+  // 子工作台卸载完成后再兜底清理一次本地草稿缓存，防止防抖草稿定时器在卸载阶段回写。
+  useEffect(() => {
+    if (session?.enabled && !session.authenticated) clearStudioLocalCache();
+  }, [session]);
 
   if (loadError) {
     return (

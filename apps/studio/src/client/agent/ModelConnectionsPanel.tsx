@@ -576,18 +576,40 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
     } finally { if (active.current) setProbing(false); }
   };
   const close = () => { if (!busy) onClose(); };
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRef.current();
+        return;
+      }
+      if (event.key === "Tab" && dialog.current && !dialog.current.contains(document.activeElement)) {
+        const controls = [...dialog.current.querySelectorAll<HTMLElement>('a[href], summary, :is(button, input, select, textarea):not(:disabled)')];
+        if (controls.length) {
+          event.preventDefault();
+          (event.shiftKey ? controls[controls.length - 1] : controls[0])?.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown, true);
+  }, []);
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") { event.stopPropagation(); close(); }
     if (event.key !== "Tab") return;
     const controls = [...event.currentTarget.querySelectorAll<HTMLElement>('a[href], summary, :is(button, input, select, textarea):not(:disabled)')];
     const first = controls[0], last = controls[controls.length - 1];
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-    if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { event.preventDefault(); last?.focus(); }
+    else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog.current)) { event.preventDefault(); first?.focus(); }
   };
   const submit = async () => {
     if (busy || conflict) return;
     const body = pending ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, connection };
     setBusy(true); setNotice("");
+    dialog.current?.focus();
     try { await agentApi.saveProviderConnection(body); if (active.current) await onSaved(); }
     catch (fault) {
       if (!active.current) return;
@@ -595,7 +617,7 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
       else { setPending(body); setNotice("保存结果未知，请重试同一命令。"); }
     } finally { if (active.current) setBusy(false); }
   };
-  return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}><motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="connection-editor-title" ref={dialog} onKeyDown={keys}>
+  return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}><motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="connection-editor-title" tabIndex={-1} ref={dialog} onKeyDown={keys}>
     <header className="agent-modal-header"><div><h3 id="connection-editor-title">{mode === "model" ? "配置型号" : creating ? "添加连接" : "连接配置"}</h3>
       {mode === "model" ? <p>{connection.protocol === "flow-browser" ? `${connection.name} · 云端浏览器` : `共用 ${connection.name} 的 Key`}</p>
         : <p>{connection.protocol === "flow-browser" ? "云端浏览器连接 · 无需 API Key" : "同一连接的型号共用 Key · 保存不发起调用"}</p>}</div>
