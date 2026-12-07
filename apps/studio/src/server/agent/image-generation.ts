@@ -6,7 +6,7 @@ import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.
 import type { ExecutionInput, ExecutionObservation, InputRef, MarkdownContent, ModelBinding, RecoveryQuery } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
-import { assertPublicResolvedHost, isPrivateIpAddress, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
+import { openPinnedPublicDispatcher, type HostResolver } from "./network-policy.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
 import { attemptOutput, completedUsage, recordAttemptOutput, runRow } from "./production-store.js";
@@ -190,17 +190,14 @@ export class ImageGenerationPort implements MediaExecutionPort {
     const timer = setTimeout(() => controller.abort(), this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
     const onStop = () => controller.abort();
     signal?.addEventListener("abort", onStop, { once: true });
+    let closePinned: (() => Promise<void>) | undefined;
     try {
       const targetUrl = new URL(`${profile.baseUrl}/images/generations`);
-      const bareHost = targetUrl.hostname.replace(/^\[|\]$/g, "");
-      if (this.fetchImpl === fetch || this.options.resolveHost) {
-        await assertPublicResolvedHost(targetUrl.hostname, this.options.resolveHost);
-      } else if (!privateNetworkAllowed() && isPrivateIpAddress(bareHost)) {
-        throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
-      }
+      const pinned = await openPinnedPublicDispatcher(targetUrl, this.fetchImpl, { resolveHost: this.options.resolveHost });
+      closePinned = pinned.close;
       // 两家都返回一张 base64 图片，方舟和 OpenAI 各自使用其原生参数。
-      const response = await this.fetchImpl(targetUrl, {
-        method: "POST", signal: controller.signal,
+      const init = {
+        method: "POST", redirect: "error" as const, signal: controller.signal,
         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify({
           model: profile.modelId,
@@ -211,7 +208,9 @@ export class ImageGenerationPort implements MediaExecutionPort {
                 ? { sequential_image_generation: "disabled" } : { output_format: "jpeg" }) }
             : { n: 1, quality: profile.image.quality, output_format: profile.image.format }),
         }),
-      });
+        ...(pinned.dispatcher ? { dispatcher: pinned.dispatcher } : {}),
+      };
+      const response = await this.fetchImpl(targetUrl, init);
       const body = await this.readCapped(response);
       let parsed: unknown;
       try { parsed = body ? JSON.parse(body) : {}; } catch { throw new IncompleteResponse("响应不是有效 JSON。"); }
@@ -238,6 +237,7 @@ export class ImageGenerationPort implements MediaExecutionPort {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onStop);
       controller.abort(); // 完整读取后无影响；超限或解析失败时释放仍在传输的响应。
+      await closePinned?.();
     }
   }
 

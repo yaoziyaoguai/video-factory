@@ -33,7 +33,7 @@ import {
   activeRequestId, archiveConversationRow, checkCommandReceipt, emptyReferences, getConversation, getMessageRow, getRequestRow,
   insertConversation, insertMessage, insertQueuedRequest, listConversations, listMessageRows, listMessageRowsThrough,
   markStopRequested, maxConversationSeq, maxMessageSeq, nextQueueSeq, nextSeq, pendingRequestCount, pendingReviewRequest,
-  renameConversationRow, requestReceipt, requireConversation, rowToConversation, rowToMessage,
+  renameConversationRow, requestReceipt, requireActiveConversation, requireConversation, rowToConversation, rowToMessage,
   stopQueuedRequest, storeCommandReceipt, touchConversation, type RequestRow,
 } from "./conversation-store.js";
 import {
@@ -269,14 +269,17 @@ export class AgentService {
       const before = currentMediaBindings(this.options.db);
       const { receipt, changed } = this.options.db.transaction(() => {
         const saved = saveEdgeTtsServiceSettings(this.options.db, this.options.clock, ownerId, input as SaveEdgeTtsSettings);
+        if (saved.replayed) return { receipt: saved, changed: [] as string[] };
         if (saved.settings.serviceId === "edge-tts" && saved.settings.enabled && saved.settings.isDefault === true) {
           clearSpeechProviderDefault(this.options.db, this.options.clock());
         }
         const invalidated = invalidateRemovedMediaBindings(this.options.db, this.options.clock(), before);
         return { receipt: saved, changed: invalidated };
       })();
-      this.options.refreshMediaModels?.();
-      for (const convId of changed) this.options.hub.notifyCommitted(convId);
+      if (!receipt.replayed) {
+        this.options.refreshMediaModels?.();
+        for (const convId of changed) this.options.hub.notifyCommitted(convId);
+      }
       return receipt;
     }
     if (id === "pexels" || id === "pixabay" || id === "unsplash" || id === "coverr") {
@@ -349,24 +352,28 @@ export class AgentService {
   renameConversation(ownerId: string, conversationId: string, input: RenameConversation): Conversation {
     const verdict = validatorFor("RenameConversation")(input);
     if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
-    return this.options.db.transaction(() => {
+    const { conversation, replayed } = this.options.db.transaction(() => {
       const replay = checkCommandReceipt<Conversation>(this.options.db, {
         ownerId, operation: "renameConversation", targetId: conversationId, commandId: input.commandId,
       }, input);
-      if (replay.kind === "replay") return replay.receipt;
-      const conversation = rowToConversation(renameConversationRow(this.options.db, this.options.clock(), ownerId, conversationId, input.title, input.expectedRevision));
+      if (replay.kind === "replay") return { conversation: replay.receipt, replayed: true };
+      const updated = rowToConversation(renameConversationRow(this.options.db, this.options.clock(), ownerId, conversationId, input.title, input.expectedRevision));
       storeCommandReceipt(this.options.db, this.options.clock(), {
         ownerId, operation: "renameConversation", targetId: conversationId, commandId: input.commandId,
-      }, input, conversation);
-      return conversation;
+      }, input, updated);
+      return { conversation: updated, replayed: false };
     })();
+    if (!replayed) this.options.hub.notifyCommitted(conversationId);
+    return conversation;
   }
 
   archiveConversation(ownerId: string, conversationId: string): { id: string; archivedAt: string } {
-    return this.options.db.transaction(() => {
+    const result = this.options.db.transaction(() => {
       const archived = archiveConversationRow(this.options.db, this.options.clock(), ownerId, conversationId);
       return { id: archived.id, archivedAt: archived.archived_at! };
     })();
+    this.options.registry.evictIfIdle(conversationId);
+    return result;
   }
 
   // —— 快照与列表 ——
@@ -738,7 +745,7 @@ export class AgentService {
   sendMessage(ownerId: string, conversationId: string, input: MessageInput): Promise<{ status: 202; receipt: RequestReceipt }> | { status: 202; receipt: RequestReceipt } {
     const verdict = validatorFor("MessageInput")(input);
     if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
-    requireConversation(this.options.db, ownerId, conversationId);
+    requireActiveConversation(this.options.db, ownerId, conversationId);
 
     const replay = this.options.db.transaction(() =>
       checkCommandReceipt<RequestReceipt>(this.options.db, {
@@ -780,8 +787,12 @@ export class AgentService {
   private sendReviewConfirmation(ownerId: string, conversationId: string, input: MessageInput): { status: 202; receipt: RequestReceipt } {
     const confirmation = input.reviewConfirmation!;
     const queues = confirmation.action === "approve_and_continue";
+    if (queues && (this.options.skillPackages?.mutation || this.options.skillPackages?.refreshing)) {
+      throw new AgentError("RUN_BUSY", "正在管理或读取 Skill，请完成后再发送；输入内容已保留。", { retryAction: "wait" });
+    }
     if (queues) this.options.skillPackages?.resources();
     const receipt = this.options.db.transaction(() => {
+      requireActiveConversation(this.options.db, ownerId, conversationId);
       if (queues && !("kind" in confirmation)) {
         const pending = pendingReviewRequest(this.options.db, ownerId, conversationId, confirmation.workId, confirmation.groupId);
         if (pending) {
@@ -848,6 +859,7 @@ export class AgentService {
     // G4-2：作品库选材的入口验证在事务外完成（对冻结工程修订与 blob 行的读取，publishProject 同模式）。
     const libraryPlan = input.librarySelections?.length ? this.planLibrarySelections(ownerId, input.librarySelections) : null;
     const receipt = this.options.db.transaction(() => {
+      requireActiveConversation(this.options.db, ownerId, conversationId);
       if (input.reviewContext?.intent === "continue") {
         const pending = pendingReviewRequest(this.options.db, ownerId, conversationId, input.reviewContext.workId, input.reviewContext.groupId);
         if (pending) {
@@ -1007,7 +1019,13 @@ export class AgentService {
 
   private async sendSteer(ownerId: string, conversationId: string, input: MessageInput): Promise<{ status: 202; receipt: RequestReceipt }> {
     const requestId = input.steerRequestId!;
+    const key = { ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId };
+    const checkReplay = (): RequestReceipt | null => {
+      const replay = checkCommandReceipt<RequestReceipt>(this.options.db, key, input);
+      return replay.kind === "replay" ? { ...replay.receipt, replayed: true } : null;
+    };
     const requireRunning = () => {
+      requireActiveConversation(this.options.db, ownerId, conversationId);
       const row = getRequestRow(this.options.db, ownerId, requestId);
       if (!row || row.conversation_id !== conversationId) throw new AgentError("NOT_FOUND", "没有找到这个请求。");
       if (row.state !== "running" || row.stop_requested) throw new AgentError("REQUEST_NOT_RUNNING", "请求已结束，steer 必须绑定正在运行的回合。");
@@ -1016,11 +1034,18 @@ export class AgentService {
       }
       return row;
     };
-    requireRunning();
+    try {
+      requireRunning();
+    } catch (error) {
+      if (error instanceof AgentError && error.code === "REQUEST_NOT_RUNNING") {
+        const replayed = checkReplay();
+        if (replayed) return { status: 202, receipt: replayed };
+      }
+      throw error;
+    }
 
     const runner = this.options.registry.for(conversationId);
     let receipt: RequestReceipt | undefined;
-    const key = { ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId };
     const applied = await runner.steerActive(requestId, input.commandId, input.text, () => {
       receipt = this.options.db.transaction(() => {
         const request = requireRunning();
@@ -1038,12 +1063,14 @@ export class AgentService {
       }).immediate();
       return receipt.messageId;
     }, () => {
-      const replay = checkCommandReceipt<RequestReceipt>(this.options.db, key, input);
-      if (replay.kind !== "replay") return false;
-      receipt = { ...replay.receipt, replayed: true };
+      const replayed = checkReplay();
+      if (!replayed) return false;
+      receipt = replayed;
       return true;
     });
     if (applied !== "applied" || !receipt) {
+      const replayed = checkReplay();
+      if (replayed) return { status: 202, receipt: replayed };
       throw new AgentError("REQUEST_NOT_RUNNING", "请求刚好已结束，干预未生效，请作为新消息发送。");
     }
     this.options.hub.notifyCommitted(conversationId);
@@ -1118,7 +1145,7 @@ export class AgentService {
     if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
     let replayed = false;
     const receipt = this.options.db.transaction(() => {
-      requireConversation(this.options.db, ownerId, conversationId);
+      requireActiveConversation(this.options.db, ownerId, conversationId);
       const replay = checkCommandReceipt<FeedbackReceipt>(this.options.db, {
         ownerId, operation: "addFeedback", targetId: input.target.artifactId, commandId: input.commandId,
       }, input);
@@ -1160,7 +1187,7 @@ export class AgentService {
   async prepareProposal(ownerId: string, conversationId: string, input: PrepareProposal): Promise<{ status: 201; proposal: Proposal; replayed: boolean }> {
     const verdict = validatorFor("PrepareProposal")(input);
     if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
-    requireConversation(this.options.db, ownerId, conversationId);
+    requireActiveConversation(this.options.db, ownerId, conversationId);
     const key = { ownerId, operation: "prepareProposal", targetId: conversationId, commandId: input.commandId };
     const prior = checkCommandReceipt<Proposal>(this.options.db, key, input);
     if (prior.kind === "replay") return { status: 201, proposal: prior.receipt, replayed: true };
@@ -1177,6 +1204,7 @@ export class AgentService {
     const result = this.options.db.transaction(() => {
       const replay = checkCommandReceipt<Proposal>(this.options.db, key, input);
       if (replay.kind === "replay") return { proposal: replay.receipt, replayed: true };
+      requireActiveConversation(this.options.db, ownerId, conversationId);
       // HTTP 没有在途 Pi 请求：按纯命令记法预生成一对真实闭合的请求与系统通知作为
       // requestSource 事实（requests.message_id 非空，与 Pi 路径同形），不排队、不进文本模型。
       const now = this.options.clock(), requestId = newAgentId("req"), messageId = newAgentId("msg");
@@ -1216,6 +1244,7 @@ export class AgentService {
     if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
     const existing = getProposalRow(this.options.db, ownerId, proposalId);
     if (!existing) throw new AgentError("NOT_FOUND", "没有找到这个提案。");
+    requireActiveConversation(this.options.db, ownerId, existing.conversation_id);
     const key = { ownerId, operation: "rebindProposal", targetId: proposalId, commandId: input.commandId };
     const prior = checkCommandReceipt<Proposal>(this.options.db, key, input);
     if (prior.kind === "replay") return { proposal: prior.receipt, replayed: true };
@@ -1276,6 +1305,7 @@ export class AgentService {
       if (replay.kind === "replay") return { proposal: replay.receipt, replayed: true };
       const fresh = getProposalRow(this.options.db, ownerId, proposalId);
       if (!fresh) throw new AgentError("NOT_FOUND", "没有找到这个提案。");
+      requireActiveConversation(this.options.db, ownerId, fresh.conversation_id);
       if (fresh.digest !== input.expectedDigest) {
         throw new AgentError("PROPOSAL_STALE", "提案内容或摘要已更新，请基于最新报价再调整。");
       }
@@ -1358,10 +1388,12 @@ export class AgentService {
     const edit=frozenEdit(db,production.blobs,ownerId,runId,input.baseRevisionId);
     if(!edit) throw new AgentError("INVALID_INPUT","这版成片无法微调时间线。");
     const intent=remixIntent(edit,input), conversationId=edit.scope.conversationId;
+    requireActiveConversation(db,ownerId,conversationId);
     const probes=await probeRenderInputs(db,production.blobs,edit.scope,intent);
     const receipt=db.transaction(()=>{
       const replay=checkCommandReceipt<LocalCreationReceipt>(db,key,input);
       if(replay.kind==="replay") return replay.receipt;
+      requireActiveConversation(db,ownerId,conversationId);
       if(runRow(db,runId).revision!==input.expectedRevision) throw new AgentError("STALE_REVISION","原制作已变化。");
       const now=clock(),requestId=newAgentId("req"),messageId=newAgentId("msg");
       insertMessage(db,now,{id:messageId,conversationId,ownerId,requestId,role:"system_notice",kind:"notice",state:"completed",text:"已提交本地时间线微调。",target:null,createdSeq:nextSeq(db,"messages",conversationId),references:emptyReferences()});

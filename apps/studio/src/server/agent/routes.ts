@@ -589,8 +589,13 @@ async function streamEvents(
   const write = (chunk: string): boolean => {
     if (closed || !flowing) return false;
     if (!authorizedRecently()) { closeStream(); return false; }
-    if (!raw.write(chunk)) flowing = false;
-    return true;
+    try {
+      if (!raw.write(chunk)) flowing = false;
+      return true;
+    } catch {
+      shutdown();
+      return false;
+    }
   };
 
   const pump = (): void => {
@@ -648,7 +653,7 @@ async function streamEvents(
     unsubscribeProgress();
     streams.delete(closeStream);
   };
-  const closeStream = (): void => { shutdown(); raw.end(); };
+  const closeStream = (): void => { shutdown(); if (!raw.destroyed) raw.end(); };
   streams.add(closeStream);
   raw.once("close", shutdown);
 

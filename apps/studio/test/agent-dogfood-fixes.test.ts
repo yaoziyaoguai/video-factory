@@ -217,6 +217,53 @@ test("P2-8 回归：成片绑定单条 TTS 词边界配音时直接复用词级�
   assert.equal(second.revisionNumber, 2);
   const subtitleGroup = parseCreationState(requireWork(db, owner, conversationId, workId)).groups.find(g => g.title === "字幕");
   assert.equal(subtitleGroup?.items.length, 1);
+
+  // 回归：当成片仅通过 run_id 关联 production_snapshots（无 creation_binding_json）时，
+  // linkedTtsNarration 必须从 production_snapshots.spec_json 找回配音，不再查询不存在的 input_revisions_json 列。
+  db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)").run(
+    "snp-sub-run",
+    JSON.stringify({
+      type: "local_creation",
+      inputSources: [{ kind: "artifact_revision", artifactId: "art-dub", revisionId: dubRev.id, digest: dubRev.digest }],
+      operations: [],
+    }),
+    "digest-snp-sub-run",
+    now,
+  );
+  db.prepare(
+    "INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,source_request_id,title,frozen_target_json,state,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,NULL,NULL,?,NULL,'succeeded',1,?,?)",
+  ).run("run-sub-snap", owner, conversationId, workId, "snp-sub-run", "6秒成片渲染", now, now);
+  db.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?)",
+  ).run("art-video-run", conversationId, owner, "6秒成片（run关联）", "video", workId, nextSeq(db, "artifacts", conversationId), now, now);
+  const runVideoRev = insertRevision(
+    db,
+    now,
+    getArtifactRow(db, owner, "art-video-run")!,
+    null,
+    {
+      title: "6秒成片（run关联）",
+      kind: "video",
+      content: { format: "media", blobId: videoBlob.id, mimeType: "video/mp4", durationMs: 6000 },
+    },
+    null,
+    "delivered",
+    null,
+    "run-sub-snap",
+  );
+  const third = await createSubtitle(db, runtime.production!.blobs, clock, owner, workId, {
+    commandId: "cmd-sub-3",
+    expectedRevision: requireWork(db, owner, conversationId, workId).revision,
+    source: { artifactId: "art-video-run", revisionId: runVideoRev.id },
+    stylePreset: "clean_bottom",
+  });
+  const thirdRevRow = db.prepare("SELECT * FROM artifact_revisions WHERE id = ?").get(third.artifact.revisionId) as Parameters<typeof rowToArtifactRevision>[0];
+  const thirdContent = rowToArtifactRevision(thirdRevRow).content;
+  assert.equal(thirdContent.format, "subtitles");
+  if (thirdContent.format === "subtitles") {
+    assert.equal(thirdContent.alignment, "tts_word");
+    assert.equal(thirdContent.cues.map(c => c.text).join(""), "日落，慢饮。");
+  }
 });
 
 async function waitUntil(check: () => Promise<boolean>, timeoutMs = 15_000): Promise<void> {
@@ -414,4 +461,86 @@ test("上游 503 退避等待期间收到停止指令：立即中断等待并落
   assert.ok(Date.now() - stopStarted < 2000, "退避等待期间停止必须立即生效，不能死等 10 秒");
   assert.equal(calls, 1);
   assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqId) as { state: string }).state, "stopped");
+});
+
+test("审计回归：503 退避等待期间触发回合超时，必须如实落为 failed 并保留上游失败提示", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-503-timeout-"));
+  const assembly = await assembleOfflineAgent({
+    dataDir,
+    uiOrigin: "http://localhost:5173",
+    limits: { turnMs: 120, maxToolCalls: 8 },
+    transientRetry: { maxRetries: 2, delaysMs: [5_000, 5_000] },
+  });
+  t.after(async () => {
+    await assembly.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const headers = {
+    origin: "http://localhost:5173",
+    "x-video-factory-request": "studio",
+    "content-type": "application/json",
+  };
+  const convId = ((await assembly.app.inject({
+    method: "POST", url: "/api/agent/v1/conversations", headers, payload: { commandId: "cmd-to-c", title: "退避超时" },
+  })).json() as { id: string }).id;
+
+  assembly.faux!.setResponses([
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 UNAVAILABLE: overloaded" }),
+  ]);
+  const sendRes = await assembly.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/conversations/${convId}/messages`,
+    headers,
+    payload: { commandId: "cmd-to-m", text: "超时测试", mode: "new", target: null, skillId: null, proposalRef: null, steerRequestId: null },
+  });
+  assert.equal(sendRes.statusCode, 202);
+  const reqId = (sendRes.json() as { requestId: string }).requestId;
+
+  await waitUntil(async () => {
+    const snap = (await assembly.app.inject({ method: "GET", url: `/api/agent/v1/conversations/${convId}/snapshot`, headers })).json() as { activeRequestId: string | null };
+    return snap.activeRequestId === null;
+  });
+  const snap = (await assembly.app.inject({ method: "GET", url: `/api/agent/v1/conversations/${convId}/snapshot`, headers })).json() as {
+    messages: { items: { role: string; text: string }[] };
+  };
+  assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqId) as { state: string }).state, "failed");
+  assert.ok(snap.messages.items.some(m => m.role === "system_notice" && m.text.includes("HTTP 5xx")));
+});
+
+test("审计回归：saveEdgeTtsServiceSettings 幂等重放不受后续 isDefault 变动影响", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-edge-idem-"));
+  const assembly = await assembleOfflineAgent({ dataDir, uiOrigin: "http://localhost:5173" });
+  t.after(async () => {
+    await assembly.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const cmd = { commandId: "cmd-edge-1", expectedRevision: 0, enabled: true, voice: "zh-CN-XiaoxiaoNeural", isDefault: true };
+  const first = assembly.service.saveFreeServiceSettings("local-owner", "edge-tts", cmd);
+  assert.equal(first.replayed, false);
+  assert.equal(first.settings.serviceId, "edge-tts");
+  assert.equal(first.settings.isDefault, true);
+
+  // 后续其他操作把 edge-tts.isDefault 改为 false（例如切回付费配音）。
+  const second = assembly.service.saveFreeServiceSettings("local-owner", "edge-tts", {
+    commandId: "cmd-edge-2",
+    expectedRevision: first.settings.revision,
+    enabled: true,
+    voice: "zh-CN-XiaoxiaoNeural",
+    isDefault: false,
+  });
+  assert.equal(second.replayed, false);
+  assert.equal(second.settings.serviceId, "edge-tts");
+  assert.equal(second.settings.isDefault, false);
+
+  // 重放第一条命令必须幂等返回原回执，不得因当前库内 isDefault 已变化而误抛 409 IDEMPOTENCY_CONFLICT。
+  const replayed = assembly.service.saveFreeServiceSettings("local-owner", "edge-tts", cmd);
+  assert.equal(replayed.replayed, true);
+  assert.equal(replayed.settings.serviceId, "edge-tts");
+  assert.equal(replayed.settings.isDefault, true);
+  // 重放也不得改写当前库中已生效的 isDefault=false。
+  const current = assembly.service.readFreeServiceSettingsRow("local-owner", "edge-tts");
+  assert.equal(current.serviceId, "edge-tts");
+  assert.equal(current.isDefault, false);
 });

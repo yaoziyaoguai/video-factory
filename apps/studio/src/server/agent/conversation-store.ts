@@ -109,6 +109,13 @@ export function requireConversation(db: AgentDatabase, ownerId: string, conversa
   return row;
 }
 
+// 写操作入口必须确认会话未归档；只读溯源（作品库、历史附件下载等）继续使用 requireConversation。
+export function requireActiveConversation(db: AgentDatabase, ownerId: string, conversationId: string): ConversationRow {
+  const row = requireConversation(db, ownerId, conversationId);
+  if (row.archived_at) throw new AgentError("NOT_FOUND", "没有找到这个会话。");
+  return row;
+}
+
 export function nextSeq(db: AgentDatabase, table: "messages" | "artifacts" | "proposals" | "conversations", conversationId?: string): number {
   if (table === "conversations") {
     const row = stmt(db, "SELECT COALESCE(MAX(created_seq), 0) AS seq FROM conversations WHERE owner_id = ?").get(conversationId!) as { seq: number };
@@ -137,7 +144,7 @@ export function renameConversationRow(
   title: string,
   expectedRevision: number,
 ): ConversationRow {
-  const conversation = requireConversation(db, ownerId, conversationId);
+  const conversation = requireActiveConversation(db, ownerId, conversationId);
   if (conversation.revision !== expectedRevision) {
     throw new AgentError("STALE_REVISION", "会话已更新，请刷新后重试。", { currentRevisionId: null });
   }

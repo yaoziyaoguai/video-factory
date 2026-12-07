@@ -10,7 +10,7 @@ import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.
 import type { ExecutionInput, ExecutionObservation, InputRef, MarkdownContent, ModelBinding, RecoveryQuery } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
-import { assertPublicResolvedHost, isPrivateIpAddress, privateNetworkAllowed, type HostResolver } from "./network-policy.js";
+import { assertPublicResolvedHost, devPrivateNetworkAllowed, isPrivateIpAddress, type HostResolver } from "./network-policy.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
 import { attemptOutput, completedUsage, recordAttemptOutput, runRow } from "./production-store.js";
@@ -107,7 +107,7 @@ export class OpenAISpeechPort implements MediaExecutionPort {
     try {
       if (this.transportFactory === defaultTransportFactory || this.options.resolveHost) {
         await assertPublicResolvedHost(targetUrl.hostname, this.options.resolveHost);
-      } else if (!privateNetworkAllowed() && isPrivateIpAddress(bareHost)) {
+      } else if (!devPrivateNetworkAllowed() && isPrivateIpAddress(bareHost)) {
         throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
       }
     } catch (error) {

@@ -85,23 +85,37 @@ test("assertPublicResolvedHost：字面量直接判定；多值 DNS 任一私网
   );
 });
 
-test("逃生门：STUDIO_DEV=1 或 NEWSNOW_ALLOW_PRIVATE_NETWORK=1 显式放行，不做解析", async t => {
+test("逃生门：NEWSNOW_ALLOW_PRIVATE_NETWORK=1 仅作用于 NewsNow，默认 assertPublicResolvedHost 仅接受 STUDIO_DEV=1", async t => {
   assert.equal(privateNetworkAllowed({}), false);
   assert.equal(privateNetworkAllowed({ STUDIO_DEV: "1" }), true);
   assert.equal(privateNetworkAllowed({ NEWSNOW_ALLOW_PRIVATE_NETWORK: "1" }), true);
   assert.equal(privateNetworkAllowed({ NEWSNOW_ALLOW_PRIVATE_NETWORK: "0" }), false);
 
-  const previous = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+  const prevNewsNow = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+  const prevDev = process.env.STUDIO_DEV;
   process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = "1";
+  delete process.env.STUDIO_DEV;
   t.after(() => {
-    if (previous === undefined) delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
-    else process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = previous;
+    if (prevNewsNow === undefined) delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+    else process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK = prevNewsNow;
+    if (prevDev === undefined) delete process.env.STUDIO_DEV;
+    else process.env.STUDIO_DEV = prevDev;
   });
   const failIfResolved: HostResolver = async () => {
     throw new Error("放行时不应再解析");
   };
-  await assertPublicResolvedHost("169.254.169.254", failIfResolved);
+  // NewsNow 开关不得绕开通用私网校验（如媒体下载/供应商探测）。
+  await assert.rejects(
+    assertPublicResolvedHost("169.254.169.254", failIfResolved),
+    (error: unknown) => error instanceof AgentError && error.code === "FORBIDDEN",
+  );
+  // NewsNow 自身入口显式传 privateNetworkAllowed() 才放行。
+  await assertPublicResolvedHost("169.254.169.254", failIfResolved, privateNetworkAllowed());
   assertPublicEndpointLiteral("127.0.0.1");
+
+  // STUDIO_DEV=1 放行通用本机联调。
+  process.env.STUDIO_DEV = "1";
+  await assertPublicResolvedHost("169.254.169.254", failIfResolved);
 });
 
 test("C1 newsNowOriginAllowed：origin 精确匹配，端口/协议/路径不一致都不放行，坏条目直接报错", () => {
