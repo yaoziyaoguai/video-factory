@@ -10,6 +10,7 @@ import type { ImportedSettings } from "../../shared/agent/generated/contracts.js
 import { offlineScenarioFactory, type DemoMediaAccess } from "./offline-scenario.js";
 import { seedDemoMedia, type DemoMediaSeeds } from "./offline-demo-media.js";
 import { PiRuntimeHost } from "./pi-runtime.js";
+import { type TransientRetryPolicy } from "./executor.js";
 import { type CrashPointHook } from "./pi-tools.js";
 import { AgentService } from "./agent-service.js";
 import { type AgentClock } from "./util.js";
@@ -46,6 +47,7 @@ export const OFFLINE_QUOTE_CATALOG = {
 
 export interface OfflineAgentOptions {
   limits?: { turnMs: number; maxToolCalls: number };
+  transientRetry?: TransientRetryPolicy;
   dataDir: string;
   uiOrigin: string;
   skillsRoot?: string;
@@ -97,6 +99,7 @@ export async function assembleOfflineAgent(options: OfflineAgentOptions): Promis
       verificationNote: "离线 Faux 模型，仅用于流程验证；不读取真实凭据，不发起真实调用。", isDefault: true }],
     defaultModelId: FAUX_TEXT_MODEL, catalog: () => OFFLINE_QUOTE_CATALOG,
     ...(options.clock ? { clock: options.clock } : {}), ...(options.limits ? { limits: options.limits } : {}),
+    ...(options.transientRetry ? { transientRetry: options.transientRetry } : {}),
     ...(options.crashPoint ? { crashPoint: options.crashPoint } : {}),
     ...(options.stockFetch ? { materials: { stockFetch: options.stockFetch } } : {}),
     ...(options.media ? { media: {

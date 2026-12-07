@@ -26,6 +26,16 @@ import { NativeTurnTiming, turnDiagnostics, type TurnDiagnostic } from "./turn-d
 // 防止“旧 steer 留给下个话题”（SDK 的 steer 在非流式时会排入下一次回合）。
 // 模型按每条请求的冻结绑定解析：编辑配置不影响已接收请求，缺版本如实失败。
 
+export interface TransientRetryPolicy {
+  maxRetries: number;
+  delaysMs: readonly number[];
+}
+
+const DEFAULT_TRANSIENT_RETRY: TransientRetryPolicy = {
+  maxRetries: 3,
+  delaysMs: [1500, 3000, 5000],
+};
+
 export interface ExecutorOptions {
   blobs?: ProductionBlobs;
   db: AgentDatabase;
@@ -41,6 +51,8 @@ export interface ExecutorOptions {
   /** 作品库选材输入准备（§11.7 来源6/7）：回合开始且动作来源消息明确指向作品时触发；不提供时无输入准备。 */
   prepareLibraryInputs?: (ownerId: string, conversationId: string, workId: string) => Promise<void>;
   limits?: { turnMs: number; maxToolCalls: number };
+  /** 上游零输出瞬时 5xx / 限流自动退避策略；仅在零工具调用、零输出文本时触发。 */
+  transientRetry?: TransientRetryPolicy;
   /** 崩溃窗口注入（SIGKILL 测试）；after-claim / before-finalize 等点位见 runTurn。 */
   crashPoint?: CrashPointHook;
 }
@@ -219,6 +231,7 @@ export class ConversationRunner {
       this.reportProgress(event.type === "tool_execution_start" ? "tool_running" : event.isError ? "tool_failed" : "tool_completed", label, workId);
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta" && !current.abortReason) {
+      if (event.assistantMessageEvent.delta.length > 0) this.streamedText = true;
       this.options.hub.emitDelta(this.conversationId, {
         requestId, messageId: `msg-${requestId.slice(4)}`,
         sequence: this.deltaSequences.get(requestId) ?? 0, text: event.assistantMessageEvent.delta,
@@ -274,12 +287,14 @@ export class ConversationRunner {
     this.options.hub.emitProgress(this.conversationId, progress);
   }
   private compactionFailed = false;
+  private streamedText = false;
   private assistantEnd: { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null = null;
   /** 本回合最近一次原生边界事件（失败归因用；见 onSessionEvent 顶部说明）。 */
   private lastNativeBoundary: { type: string; at: number } | null = null;
   private nativeTiming: NativeTurnTiming | null = null;
   private readonly deltaSequences = new Map<string, number>();
   private readonly toolCallCounts = new Map<string, number>();
+  private retryAbort: AbortController | null = null;
   /** Pi 可能在 steer 的 Promise 返回前消费消息，以同一受理动作绑定确切的用户来源。 */
   private readonly pendingSteerSources: { text: string; accept: () => string }[] = [];
 
@@ -288,7 +303,25 @@ export class ConversationRunner {
     this.current.abortReason = reason;
     this.draftStream?.close();
     this.holder.current = null;
+    this.retryAbort?.abort();
     void this.abortSession();
+  }
+
+  private sleepRetry(delayMs: number): Promise<boolean> {
+    if (delayMs <= 0) return Promise.resolve(!this.current?.abortReason);
+    return new Promise(resolve => {
+      const controller = new AbortController();
+      this.retryAbort = controller;
+      const done = (completed: boolean) => {
+        if (this.retryAbort === controller) this.retryAbort = null;
+        resolve(completed);
+      };
+      const timer = setTimeout(() => done(true), delayMs);
+      controller.signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        done(false);
+      }, { once: true });
+    });
   }
 
   private async abortSession(): Promise<void> {
@@ -420,7 +453,7 @@ export class ConversationRunner {
   private async runTurn(request: RequestRow, epoch: number, claimedAt: string): Promise<void> {
     const conversation = getConversation(this.options.db, request.owner_id, this.conversationId)!;
     this.current = { requestId: request.id, epoch, abortReason: null };
-    this.assistantEnd = null; this.contextSequence = 0; this.compactionFailed = false;
+    this.assistantEnd = null; this.contextSequence = 0; this.compactionFailed = false; this.streamedText = false;
     this.progressSequence = 0; this.progressSteps = []; this.replaceDelta = true;
     this.lastNativeBoundary = null;
     const timing = this.nativeTiming = turnDiagnostics.hasSubscribers ? new NativeTurnTiming() : null;
@@ -505,16 +538,62 @@ export class ConversationRunner {
             if (uploads.length && !this.options.blobs) throw new Error("上传素材存储未装配。");
             const images = uploads.length ? await imagesForUploads(this.options.blobs!, ready.owner_id, uploads) : [];
             if (this.current?.abortReason) throw new AgentError("REQUEST_NOT_RUNNING", "该请求已停止。");
+            const leafBeforePrompt = session.sessionManager.getLeafId();
+            const promptText = skill ? `/skill:${skill.name} ${prompt}` : prompt;
+            const promptOptions = images.length ? { images } : undefined;
+            const retryPolicy = this.options.transientRetry ?? DEFAULT_TRANSIENT_RETRY;
             this.options.db.prepare("UPDATE conversations SET pi_checkpoint_json=?, pi_needs_recovery=0 WHERE id=?")
               .run(JSON.stringify({
-                leafId: session.sessionManager.getLeafId(),
+                leafId: leafBeforePrompt,
                 requestId: request.id, executionEpoch: epoch, conversationId: this.conversationId,
                 sessionSeq: conversation.pi_session_id, queueSeq: request.queue_seq,
               }), this.conversationId);
             const promptStarted = performance.now();
             timing?.startPrompt(promptStarted);
             try {
-              await session.prompt(skill ? `/skill:${skill.name} ${prompt}` : prompt, images.length ? { images } : undefined);
+              for (let attempt = 0; ; attempt += 1) {
+                thrownErrorMessage = undefined;
+                let thrownError: unknown = null;
+                try {
+                  await session.prompt(promptText, promptOptions);
+                } catch (error) {
+                  thrownError = error;
+                  thrownErrorMessage = error instanceof Error ? error.message : undefined;
+                }
+                const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
+                const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
+                const stopRequested = Boolean(this.freshRequest(request.id)?.stop_requested);
+                const hadSideEffects = (this.toolCallCounts.get(request.id) ?? 0) > 0
+                  || this.streamedText
+                  || Boolean(end?.text.trim());
+                const rawError = end?.stopReason === "error" ? end.errorMessage : thrownErrorMessage;
+                const transientCategory = !selfAborted && !stopRequested && !hadSideEffects
+                  ? classifyProviderFailure(rawError)?.category
+                  : undefined;
+                const isRetryableTransient = transientCategory === "upstream_unavailable" || transientCategory === "rate_limited";
+                if (isRetryableTransient) {
+                  // 零输出且零工具调用的瞬时上游故障：先把失败尝试从 Pi 会话树回卷，避免污染重试与后续上下文。
+                  await rewindPreOutputAttempt(session, leafBeforePrompt);
+                  if (attempt < retryPolicy.maxRetries) {
+                    const delayMs = retryPolicy.delaysMs[Math.min(attempt, retryPolicy.delaysMs.length - 1)] ?? 2000;
+                    const waitSec = Math.max(1, Math.round(delayMs / 1000));
+                    const reasonLabel = transientCategory === "rate_limited" ? "文本模型触发限流" : "文本模型上游繁忙";
+                    this.modelProgressLabel = null;
+                    this.reportModelProgress(`${reasonLabel}，${waitSec} 秒后自动重试（第 ${attempt + 1}/${retryPolicy.maxRetries} 次）`);
+                    process.emitWarning(`agent turn ${request.id} 上游瞬时不可用 [category=${transientCategory}]，${delayMs}ms 后自动重试 (${attempt + 1}/${retryPolicy.maxRetries})`);
+                    const waited = await this.sleepRetry(delayMs);
+                    if (!waited || this.current?.abortReason || this.freshRequest(request.id)?.stop_requested) break;
+                    this.assistantEnd = null;
+                    this.streamedText = false;
+                    this.replaceDelta = true;
+                    this.modelProgressLabel = null;
+                    this.reportModelProgress(`正在自动重试（第 ${attempt + 1}/${retryPolicy.maxRetries} 次）`);
+                    continue;
+                  }
+                }
+                if (thrownError !== null) throw thrownError;
+                break;
+              }
             } finally {
               turnElapsedMs = Math.round(performance.now() - promptStarted);
             }
@@ -690,6 +769,19 @@ export class ConversationRunner {
   }
 }
 
+// 零输出且零工具调用的瞬时上游失败后，将本轮追加的 user -> assistant(error) 分支回卷到 prompt 前的叶节点。
+async function rewindPreOutputAttempt(session: AgentSession, leafBeforePrompt: string | null): Promise<void> {
+  if (session.isStreaming || session.isCompacting) return;
+  const branch = session.sessionManager.getBranch();
+  const startIdx = leafBeforePrompt === null
+    ? 0
+    : branch.findIndex(entry => entry.id === leafBeforePrompt) + 1;
+  if (leafBeforePrompt !== null && startIdx === 0) return;
+  const addedUser = branch.slice(startIdx).find(entry => entry.type === "message" && entry.message.role === "user");
+  if (!addedUser) return;
+  await session.navigateTree(addedUser.id);
+}
+
 // 原生用户消息的文本形状（string 或内容块）；只用于把 steering 文本匹配回已持久化消息。
 function userMessageText(message: { content: unknown }): string {
   const content = message.content;
@@ -737,7 +829,7 @@ export function classifyProviderFailure(providerError: string | undefined): Clas
       notice: "本回合执行失败（文本模型不存在或当前账号不可用 HTTP 404），已提交的内容保持不变；请前往模型配置核对型号。",
     };
   }
-  if (/(?:^|\D)(?:500|502|503|504)(?:\D|$)|UNAVAILABLE|overloaded|internal error|bad gateway|service unavailable/i.test(text)) {
+  if (/(?:^|\D)(?:500|502|503|504)(?:\D|$)|UNAVAILABLE|overloaded|high demand|at capacity|server_busy|internal error|bad gateway|service unavailable/i.test(text)) {
     return {
       category: "upstream_unavailable",
       notice: "本回合执行失败（文本模型上游服务暂时不可用 HTTP 5xx），已提交的内容保持不变；请稍后重试或切换备选模型。",

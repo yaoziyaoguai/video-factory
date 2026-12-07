@@ -9,7 +9,7 @@ import { EventHub } from "./event-log.js";
 import { PiRuntimeHost, type PiHostOptions } from "./pi-runtime.js";
 import { BusinessTools, buildAgentTools, type CrashPointHook } from "./pi-tools.js";
 import { AgentService } from "./agent-service.js";
-import { ConversationRunnerRegistry } from "./executor.js";
+import { ConversationRunnerRegistry, type TransientRetryPolicy } from "./executor.js";
 import { systemClock, type AgentClock } from "./util.js";
 import type { ModelBinding, Bootstrap, ImportedSettings } from "../../shared/agent/generated/contracts.js";
 import type { PiTextRegistration } from "./text-model-settings.js";
@@ -37,6 +37,8 @@ export interface AgentRuntimeOptions {
   clock?: AgentClock;
   crashPoint?: CrashPointHook;
   limits?: { turnMs: number; maxToolCalls: number };
+  /** 上游零输出瞬时 5xx / 限流自动退避策略；仅测试覆盖退避时长。 */
+  transientRetry?: TransientRetryPolicy;
   /** 免费素材替身 fetch 注入口；仅测试用于完整 Pi 链的可控回源。 */
   materials?: { stockFetch?: typeof fetch; cacheRoot?: string | null };
   /** 隔离创作环境（原生创作工具与 publish_project）；缺省时两者不可用。 */
@@ -149,6 +151,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     ...(options.creative ? { creativeSkills: () => skillPackages.resources().skills.map(skill => ({ id: skill.name, directory: skill.baseDir })) } : {}),
     ...(prepareLibraryInputs ? { prepareLibraryInputs } : {}),
     ...(options.limits ? { limits: options.limits } : {}),
+    ...(options.transientRetry ? { transientRetry: options.transientRetry } : {}),
     ...(options.crashPoint ? { crashPoint: options.crashPoint } : {}),
   });
 

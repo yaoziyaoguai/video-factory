@@ -12,6 +12,8 @@ import {
 } from "../src/server/agent/artifact-store.js";
 import { nextSeq } from "../src/server/agent/conversation-store.js";
 import { parseCreationState, requireWork } from "../src/server/agent/creative-work.js";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { assembleOfflineAgent } from "../src/server/agent/offline.js";
 import { classifyProviderFailure, noticeFor, safeErrorText } from "../src/server/agent/executor.js";
 import { createSubtitle } from "../src/server/agent/subtitle-service.js";
 import { seedConfirmedWork } from "./helpers/creative-work-fixture.js";
@@ -215,4 +217,201 @@ test("P2-8 回归：成片绑定单条 TTS 词边界配音时直接复用词级�
   assert.equal(second.revisionNumber, 2);
   const subtitleGroup = parseCreationState(requireWork(db, owner, conversationId, workId)).groups.find(g => g.title === "字幕");
   assert.equal(subtitleGroup?.items.length, 1);
+});
+
+async function waitUntil(check: () => Promise<boolean>, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error("waitUntil timed out");
+}
+
+test("上游 503 高负载零输出瞬时故障：自动退避重试成功、零重复用户消息且支持中途停止与副作用后不重发", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-503-retry-"));
+  const assembly = await assembleOfflineAgent({
+    dataDir,
+    uiOrigin: "http://localhost:5173",
+    transientRetry: { maxRetries: 2, delaysMs: [15, 25] },
+  });
+  t.after(async () => {
+    await assembly.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const headers = {
+    origin: "http://localhost:5173",
+    "x-video-factory-request": "studio",
+    "content-type": "application/json",
+  };
+  const createConv = async (cmd: string, title: string) => {
+    const res = await assembly.app.inject({ method: "POST", url: "/api/agent/v1/conversations", headers, payload: { commandId: cmd, title } });
+    assert.equal(res.statusCode, 201);
+    return (res.json() as { id: string }).id;
+  };
+  const sendTurn = async (convId: string, cmd: string, text: string) => {
+    const res = await assembly.app.inject({
+      method: "POST",
+      url: `/api/agent/v1/conversations/${convId}/messages`,
+      headers,
+      payload: { commandId: cmd, text, mode: "new", target: null, skillId: null, proposalRef: null, steerRequestId: null },
+    });
+    assert.equal(res.statusCode, 202, res.body);
+    return (res.json() as { requestId: string }).requestId;
+  };
+  const snapshotOf = async (convId: string) => {
+    const res = await assembly.app.inject({ method: "GET", url: `/api/agent/v1/conversations/${convId}/snapshot`, headers });
+    assert.equal(res.statusCode, 200);
+    return res.json() as {
+      activeRequestId: string | null;
+      messages: { items: { role: string; state: string; text: string }[] };
+      artifacts: { items: { id: string; title: string }[] };
+    };
+  };
+
+  const google503 = '503 [{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}]';
+  assert.equal(classifyProviderFailure("This model is currently experiencing high demand")?.category, "upstream_unavailable");
+
+  // 场景 1：前两次命中 Google 503 UNAVAILABLE，第 3 次成功；用户只看到 1 条用户消息 + 1 条正常答复，无报错卡片。
+  const convOk = await createConv("cmd-503-c1", "瞬时 503 自动恢复");
+  assembly.faux!.setResponses([
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: google503 }),
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: google503 }),
+    fauxAssistantMessage("民国战乱题材可以从一封未寄出的家书切入。"),
+  ]);
+  const reqOk = await sendTurn(convOk, "cmd-503-m1", "想做民国情侣主题短片");
+  await waitUntil(async () => (await snapshotOf(convOk)).activeRequestId === null);
+
+  const snapOk = await snapshotOf(convOk);
+  const reqOkRow = assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqOk) as { state: string };
+  assert.equal(reqOkRow.state, "completed");
+  assert.equal(snapOk.messages.items.filter(m => m.role === "user").length, 1);
+  assert.equal(snapOk.messages.items.filter(m => m.role === "system_notice").length, 0);
+  assert.ok(snapOk.messages.items.some(m => m.role === "assistant" && m.text.includes("未寄出的家书")));
+
+  // 场景 2：超过最大重试次数（3 次连续 503）后如实失败；随后恢复正常，续聊不受脏分支影响。
+  const convExhausted = await createConv("cmd-503-c2", "503 耗尽后恢复");
+  assembly.faux!.setResponses([
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: google503 }),
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: google503 }),
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: google503 }),
+  ]);
+  const reqFail = await sendTurn(convExhausted, "cmd-503-m2", "连续 503 测试");
+  await waitUntil(async () => (await snapshotOf(convExhausted)).activeRequestId === null);
+
+  const snapFail = await snapshotOf(convExhausted);
+  assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqFail) as { state: string }).state, "failed");
+  assert.ok(snapFail.messages.items.some(m => m.role === "system_notice" && m.text.includes("HTTP 5xx")));
+  assert.equal(snapFail.messages.items.filter(m => m.role === "assistant").length, 0);
+
+  assembly.faux!.setResponses([fauxAssistantMessage("已恢复正常。"),]);
+  await sendTurn(convExhausted, "cmd-503-m2b", "恢复后再试");
+  await waitUntil(async () => (await snapshotOf(convExhausted)).activeRequestId === null);
+  assert.ok((await snapshotOf(convExhausted)).messages.items.some(m => m.role === "assistant" && m.text.includes("已恢复正常")));
+
+  // 场景 3：已经执行过业务工具后的后续 503 不得自动重发整轮，避免重复副作用。
+  const convTool = await createConv("cmd-503-c3", "工具副作用后不重发");
+  let callCount = 0;
+  assembly.faux!.setResponses([
+    () => {
+      callCount += 1;
+      return fauxAssistantMessage([
+        fauxToolCall("deliver_artifacts", {
+          items: [{ mode: "create", kind: "script", title: "初版脚本", content: { format: "markdown", text: "# 脚本内容" } }],
+        }),
+      ], { stopReason: "toolUse" });
+    },
+    () => {
+      callCount += 1;
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: google503 });
+    },
+    () => {
+      callCount += 1;
+      return fauxAssistantMessage("不该被重试调用到");
+    },
+  ]);
+  const reqTool = await sendTurn(convTool, "cmd-503-m3", "先写一版脚本");
+  await waitUntil(async () => (await snapshotOf(convTool)).activeRequestId === null);
+  assert.equal(callCount, 2, "已有工具调用副作用后，后续 503 不得自动重试整轮");
+  assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqTool) as { state: string }).state, "failed");
+  assert.equal((await snapshotOf(convTool)).artifacts.items.length, 1);
+
+  // 场景 4：429 免费层配额耗尽（quota_exceeded）属于不可恢复配置问题，不得自动重试。
+  const convQuota = await createConv("cmd-503-c4", "配额耗尽不重试");
+  let quotaCalls = 0;
+  assembly.faux!.setResponses([
+    () => {
+      quotaCalls += 1;
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 You exceeded your current quota, limit: 0" });
+    },
+    () => {
+      quotaCalls += 1;
+      return fauxAssistantMessage("不该被调用");
+    },
+  ]);
+  await sendTurn(convQuota, "cmd-503-m4", "配额检查");
+  await waitUntil(async () => (await snapshotOf(convQuota)).activeRequestId === null);
+  assert.equal(quotaCalls, 1);
+});
+
+test("上游 503 退避等待期间收到停止指令：立即中断等待并落为 stopped", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-503-stop-"));
+  const assembly = await assembleOfflineAgent({
+    dataDir,
+    uiOrigin: "http://localhost:5173",
+    transientRetry: { maxRetries: 2, delaysMs: [10_000, 10_000] },
+  });
+  t.after(async () => {
+    await assembly.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const headers = {
+    origin: "http://localhost:5173",
+    "x-video-factory-request": "studio",
+    "content-type": "application/json",
+  };
+  const convId = ((await assembly.app.inject({
+    method: "POST", url: "/api/agent/v1/conversations", headers, payload: { commandId: "cmd-stop-c", title: "停止退避" },
+  })).json() as { id: string }).id;
+
+  let calls = 0;
+  assembly.faux!.setResponses([
+    () => {
+      calls += 1;
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 UNAVAILABLE: overloaded" });
+    },
+    () => {
+      calls += 1;
+      return fauxAssistantMessage("不该执行到第二次");
+    },
+  ]);
+  const sendRes = await assembly.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/conversations/${convId}/messages`,
+    headers,
+    payload: { commandId: "cmd-stop-m", text: "等会停掉", mode: "new", target: null, skillId: null, proposalRef: null, steerRequestId: null },
+  });
+  assert.equal(sendRes.statusCode, 202, sendRes.body);
+  const reqId = (sendRes.json() as { requestId: string }).requestId;
+
+  // 等第一次 503 触发进入退避睡眠后立刻停止
+  await waitUntil(async () => calls === 1);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const stopStarted = Date.now();
+  const stopRes = await assembly.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/requests/${reqId}/stop`,
+    headers,
+    payload: { commandId: "cmd-stop-req" },
+  });
+  assert.equal(stopRes.statusCode, 200);
+  await waitUntil(async () => {
+    const snap = (await assembly.app.inject({ method: "GET", url: `/api/agent/v1/conversations/${convId}/snapshot`, headers })).json() as { activeRequestId: string | null };
+    return snap.activeRequestId === null;
+  });
+  assert.ok(Date.now() - stopStarted < 2000, "退避等待期间停止必须立即生效，不能死等 10 秒");
+  assert.equal(calls, 1);
+  assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqId) as { state: string }).state, "stopped");
 });
