@@ -189,8 +189,9 @@ export function listConversations(db: AgentDatabase, ownerId: string, limit: num
     : stmt(db, sql).all(ownerId, beforeSeq, limit)) as ConversationRow[];
 }
 
+// created_seq 受全表 UNIQUE(owner_id, created_seq) 约束，分配新序号与分页水位必须覆盖已归档行，防止归档最新会话后新建冲突。
 export function maxConversationSeq(db: AgentDatabase, ownerId: string): number {
-  const row = stmt(db, "SELECT COALESCE(MAX(created_seq), 0) AS seq FROM conversations WHERE owner_id = ? AND archived_at IS NULL").get(ownerId) as { seq: number };
+  const row = stmt(db, "SELECT COALESCE(MAX(created_seq), 0) AS seq FROM conversations WHERE owner_id = ?").get(ownerId) as { seq: number };
   return row.seq;
 }
 
