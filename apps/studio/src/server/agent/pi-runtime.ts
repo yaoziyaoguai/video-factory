@@ -158,37 +158,51 @@ export class PiRuntimeHost {
     if (!resolve) throw new Error(`模型绑定无法解析: ${binding.providerId}`);
     const registration = resolve(binding);
     if (!registration) throw new Error("请求绑定的文本模型版本已不存在或缺少密钥，不能执行；请重新发送消息。");
-    await this.ensureTextProvider(registration);
+    const effectiveThinkingLevel = await this.ensureTextProvider(registration);
     const model = this.runtime.getModel(registration.providerId, binding.modelId);
     if (!model) throw new Error(`模型不存在: ${binding.modelId}`);
-    return { model: model as Model<string>, thinkingLevel: registration.thinkingLevel };
+    return { model: model as Model<string>, thinkingLevel: effectiveThinkingLevel };
   }
 
   // 注册是可重复的同一不可变配置：同一修订只注册一次，不广播、不同步其他进程。
-  private async ensureTextProvider(registration: PiTextRegistration): Promise<void> {
+  private async ensureTextProvider(registration: PiTextRegistration): Promise<ThinkingLevel> {
     if (!this.runtime) throw new Error("PiRuntimeHost 未初始化");
-    if (this.textProviders.has(registration.providerId)) return;
     const known = findNativeTextModel(registration.protocol, registration.modelId, registration.baseUrl);
+    const upgradedGoogle = known?.api === "google-generative-ai" && registration.protocol === "openai-completions";
+    const capability = thinkingCapabilityOf(known);
+    // 历史经 OpenAI 兼容层保存的 Google Gemini 绑定当时被迫落成 off；透明升级到原生 Gemini 协议后
+    // 自动夹取到该型号的原生默认档位（如 medium），避免旧配置与历史默认条目失效。
+    const effectiveThinkingLevel = upgradedGoogle && capability && !capability.levels.includes(registration.thinkingLevel)
+      ? capability.defaultLevel
+      : registration.thinkingLevel;
     // 已知型号的冻结档位必须是其原生支持列表之一；旧“全局 off”快照在必须推理的型号上
     // 如实失败并提示重发，不借 clamp 偷开用户未选的收费档位。
-    if (known && !thinkingCapabilityOf(known)!.levels.includes(registration.thinkingLevel)) {
+    if (capability && !capability.levels.includes(effectiveThinkingLevel)) {
       throw new AgentError("INVALID_INPUT", `请求冻结的型号“${registration.modelId}”不支持“${registration.thinkingLevel}”推理档位（旧配置）；请重新发送消息使用当前推理设置。`);
     }
+    if (this.textProviders.has(registration.providerId)) return effectiveThinkingLevel;
+    const effectiveApi = upgradedGoogle ? "google-generative-ai" : registration.protocol;
+    const effectiveBaseUrl = upgradedGoogle ? known.baseUrl : registration.baseUrl;
     // 协议序列化、工具交互及型号能力均交给 Pi 原生适配器。
     this.runtime.registerProvider(registration.providerId, {
-      baseUrl: registration.baseUrl,
-      api: registration.protocol,
+      baseUrl: effectiveBaseUrl,
+      api: effectiveApi,
       models: [{ id: registration.modelId, name: registration.modelId, input: known?.input ?? ["text"], reasoning: known?.reasoning ?? false,
         ...(known?.thinkingLevelMap ? { thinkingLevelMap: known.thinkingLevelMap } : {}),
         ...(known?.inputLimits ? { inputLimits: known.inputLimits } : {}),
         contextWindow: registration.contextWindowTokens, maxTokens: registration.maxOutputTokens,
         // 精确官方型号保留 Pi 原生估价（含缓存/分档）；未知路由的 SDK 缺省值不表示免费。
         cost: known?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        ...(known?.compat ? { compat: known.compat } : registration.protocol !== "anthropic-messages" ? { compat: { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false } } : {}),
+        ...(known && "compat" in known && known.compat
+          ? { compat: known.compat }
+          : effectiveApi !== "anthropic-messages" && effectiveApi !== "google-generative-ai"
+            ? { compat: { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false } }
+            : {}),
       }],
     });
     await this.runtime.setRuntimeApiKey(registration.providerId, registration.apiKey);
     this.textProviders.add(registration.providerId);
+    return effectiveThinkingLevel;
   }
 
   // 空闲切换会话模型与推理档位：保留会话文件、历史、摘要、Skill 与工具白名单；
@@ -214,13 +228,38 @@ export class PiRuntimeHost {
       ...(this.options.skillPackages ? { skillsOverride: () => this.options.skillPackages!.resources() } : { additionalSkillPaths: [this.options.skillsRoot] }),
       // 只改本次 provider 投影；不向原生消息树写入业务状态，工具续轮前重新取当前事实。
       extensionFactories: [pi => {
-        // 原生 Responses 托管搜索：仍由 Pi 驱动会话/工具续轮，不另开搜索 Agent。
+        // 原生 Responses 托管搜索与 Google 历史无签名工具调用迁移兜底：仍由 Pi 驱动会话/工具续轮。
         pi.on("before_provider_request", (event, ctx) => {
-          if (ctx.model?.api !== "openai-responses") return;
-          const payload = event.payload as { tools?: unknown[]; reasoning?: { effort?: string } };
-          // OpenAI 的 GPT-5 在 minimal 档不接受联网工具，保留用户选择的推理档位。
-          if (ctx.model.id === "gpt-5" && payload.reasoning?.effort === "minimal") return;
-          return { ...payload, tools: [...(payload.tools ?? []), { type: "web_search" }] };
+          if (ctx.model?.api === "openai-responses") {
+            const payload = event.payload as { tools?: unknown[]; reasoning?: { effort?: string } };
+            // OpenAI 的 GPT-5 在 minimal 档不接受联网工具，保留用户选择的推理档位。
+            if (ctx.model.id === "gpt-5" && payload.reasoning?.effort === "minimal") return;
+            return { ...payload, tools: [...(payload.tools ?? []), { type: "web_search" }] };
+          }
+          if (ctx.model?.api === "google-generative-ai") {
+            // 仅对跨模型或旧兼容层遗留的无签名历史 functionCall 补 Google 官方哨兵值；
+            // 并行工具调用按 Google 规范仅首条携带签名，该 model 回合已有任一真实签名时原样保留。
+            const payload = event.payload as {
+              contents?: Array<{ role?: string; parts?: Array<{ functionCall?: unknown; thoughtSignature?: string }> }>;
+            };
+            if (!Array.isArray(payload.contents)) return;
+            let patched = false;
+            const contents = payload.contents.map(content => {
+              if (content?.role !== "model" || !Array.isArray(content.parts)) return content;
+              const isFunctionCallPart = (part: { functionCall?: unknown; thoughtSignature?: string } | undefined) =>
+                Boolean(part && typeof part === "object" && "functionCall" in part && part.functionCall);
+              const firstFcIndex = content.parts.findIndex(isFunctionCallPart);
+              if (firstFcIndex === -1) return content;
+              const alreadySigned = content.parts.some(part => isFunctionCallPart(part) && Boolean(part.thoughtSignature));
+              if (alreadySigned) return content;
+              patched = true;
+              const parts = content.parts.map((part, index) =>
+                index === firstFcIndex ? { ...part, thoughtSignature: "skip_thought_signature_validator" } : part,
+              );
+              return { ...content, parts };
+            });
+            if (patched) return { ...payload, contents };
+          }
         });
         pi.on("context", async event => {
           const messages: typeof event.messages = [];

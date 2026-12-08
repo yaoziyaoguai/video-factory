@@ -750,7 +750,7 @@ export class ConversationRunner {
       saveAssistantMessage(this.options.db, now, request, assistantText, outcome);
       markRequestTerminal(this.options.db, now, request, outcome, completionReason);
       finalizeRequestMessages(this.options.db, now, request, outcome);
-      const notice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
+      const notice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
       if (notice) {
         insertMessage(this.options.db, now, {
           id: `ntc-${request.id.slice(4)}`, conversationId: this.conversationId, ownerId: request.owner_id,
@@ -867,7 +867,16 @@ function userMessageText(message: { content: unknown }): string {
 }
 
 export interface ClassifiedProviderFailure {
-  category: "quota_exceeded" | "rate_limited" | "auth_failed" | "model_not_found" | "upstream_unavailable";
+  category:
+    | "quota_exceeded"
+    | "rate_limited"
+    | "auth_failed"
+    | "model_not_found"
+    | "upstream_unavailable"
+    | "context_too_long"
+    | "content_filtered"
+    | "bad_request"
+    | "network_interrupted";
   notice: string;
 }
 
@@ -903,19 +912,55 @@ export function classifyProviderFailure(providerError: string | undefined): Clas
       notice: "本回合执行失败（文本模型不存在或当前账号不可用 HTTP 404），已提交的内容保持不变；请前往模型配置核对型号。",
     };
   }
+  if (/(?:^|\D)413(?:\D|$)|context[_\s-]?length[_\s-]?exceeded|maximum context length|too many tokens|token count exceeds|payload too large/i.test(text)) {
+    return {
+      category: "context_too_long",
+      notice: "本回合执行失败（会话上下文超出文本模型上限），已提交的内容保持不变；请新建会话或切换更大窗口的文本模型。",
+    };
+  }
+  if (/content[_\s-]?filter|PROHIBITED_CONTENT|content[_\s-]?policy|finish_reason:\s*content_filter|stopped with:\s*(?:SAFETY|PROHIBITED_CONTENT|BLOCKLIST)/i.test(text)) {
+    return {
+      category: "content_filtered",
+      notice: "本回合执行失败（内容触发上游模型安全策略拦截），已提交的内容保持不变；请调整表述后重试。",
+    };
+  }
+  if (/(?:^|\D)400(?:\D|$)|INVALID_ARGUMENT|invalid[_\s-]?request|bad[_\s-]?request|thought_signature|reasoning_content/i.test(text)) {
+    if (/thought_signature/i.test(text)) {
+      return {
+        category: "bad_request",
+        notice: "本回合执行失败（文本模型工具调用缺少推理签名 HTTP 400），已提交的内容保持不变；请重试或切换文本模型。",
+      };
+    }
+    return {
+      category: "bad_request",
+      notice: "本回合执行失败（文本模型拒绝了当前请求参数 HTTP 400），已提交的内容保持不变；请重试或切换备选文本模型。",
+    };
+  }
   if (/(?:^|\D)(?:500|502|503|504)(?:\D|$)|UNAVAILABLE|overloaded|high demand|at capacity|server_busy|internal error|bad gateway|service unavailable/i.test(text)) {
     return {
       category: "upstream_unavailable",
       notice: "本回合执行失败（文本模型上游服务暂时不可用 HTTP 5xx），已提交的内容保持不变；请稍后重试或切换备选模型。",
     };
   }
+  if (/ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|ended before message_stop|ended without a finish reason|finish_reason:\s*network_error|other side closed/i.test(text)) {
+    return {
+      category: "network_interrupted",
+      notice: "本回合执行失败（文本模型流式连接中途断开），已提交的内容保持不变；请稍后重试。",
+    };
+  }
   return null;
 }
 
-export function noticeFor(outcome: "completed" | "stopped" | "failed", abortReason: AbortReason, providerError: string | undefined): string | null {
+export function noticeFor(
+  outcome: "completed" | "stopped" | "failed",
+  abortReason: AbortReason,
+  providerError: string | undefined,
+  stopReason?: string,
+): string | null {
   if (outcome === "stopped") return "本回合已停止；停止前已完成的事实保持不变。";
   if (abortReason === "tool_limit") return "本回合达到工具调用上限，已提前结束；已完成的交付与提案保持不变，可继续发起新请求。";
   if (abortReason === "timeout") return "本回合超过时间上限，已提前结束；已完成的交付与提案保持不变，可继续发起新请求。";
+  if (outcome === "failed" && stopReason === "length") return "本回合输出长度达到上限，已提交的内容保持不变；请拆分任务或调大最大输出长度后重试。";
   if (outcome === "failed" && providerError === "Request timed out.") return "文本模型请求超时，消息已保留；请稍后重试，或检查网络与代理。";
   if (outcome === "failed") {
     if (providerError === "Connection error.") return "暂时无法连接文本模型，消息已保留；请稍后重试。";
