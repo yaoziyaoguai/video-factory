@@ -1458,6 +1458,27 @@ html[data-theme="light"] .agent-root .agent-conversation-confirm-yes { color: #f
 .agent-field-error { display: block; margin-top: 4px; color: var(--frame-danger); font-size: 12px; }
 .agent-config-note { color: var(--frame-muted); font-size: 12px; line-height: 1.7; }
 .agent-config-note button { margin-top: 4px; background: var(--frame-soft); border: 1px solid var(--frame-line); font-size: 12px; }
+.agent-autosend-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-xs);
+  background: var(--frame-accent-tint);
+  color: var(--frame-accent);
+  line-height: 1.4;
+}
+.agent-autosend-note button {
+  margin-top: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font-weight: 600;
+}
 .agent-preview-file { font-size: 12.5px; }
 .agent-file-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; color: var(--frame-ink); font-size: 13px; }
 .agent-file-facts small { font-size: 11.5px; color: var(--frame-muted); overflow-wrap: anywhere; }

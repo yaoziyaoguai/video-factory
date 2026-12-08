@@ -2785,6 +2785,78 @@ describe("本地素材与冻结画面参考", () => {
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
   });
 
+  it("上传中可展示速率、慢代理提示并预约上传完成后自动发送；取消或失败会安全撤回预约", async () => {
+    const a = conversationFixture("u-autosend", "大视频上传"), snap = snapshotFixture(a);
+    const message = messageFixture({ id: "msg-auto", role: "user", text: "把这个视频里的水印去掉", uploads: [attachment] });
+    const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snap }, onRequest: (url, call) => {
+      if (url.endsWith("/messages") && call.method === "POST") return { status: 202, body: { messageId: message.id, requestId: "req-auto" } };
+      if (url.endsWith("/messages/msg-auto")) return { status: 200, body: message };
+      return null;
+    } });
+    let reply!: (receipt: UploadReceipt) => void;
+    let notifyProgress!: (fraction: number, metrics?: { loadedBytes: number; totalBytes: number; bytesPerSecond: number | null }) => void;
+    const upload = vi.spyOn(agentApi, "uploadFile").mockImplementation((_id, _form, _signal, onProgress) => {
+      notifyProgress = onProgress;
+      return new Promise(resolve => { reply = resolve; });
+    });
+    const bigFile = new File(["x"], "谷歌_Antigravity___swarm.mp4", { type: "video/mp4" });
+    Object.defineProperty(bigFile, "size", { value: 100 * 1024 * 1024 });
+
+    renderAt("/agent/u-autosend");
+    await screen.findByRole("heading", { name: a.title });
+    const composer = screen.getByRole("textbox", { name: "消息输入" });
+    fireEvent.drop(composer, { dataTransfer: { files: [bigFile] } });
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+
+    // 上报 28% 低速进度（模拟系统代理绕路），应展示字节数、速率和直连提示。
+    const realNow = Date.now;
+    const baseNow = realNow();
+    vi.spyOn(Date, "now").mockReturnValue(baseNow + 10_000);
+    try {
+      act(() => notifyProgress(0.28, { loadedBytes: 28 * 1024 * 1024, totalBytes: 100 * 1024 * 1024, bytesPerSecond: 68 * 1024 }));
+      expect(screen.getByText(/正在上传 28%.*68 KB\/s/)).toBeVisible();
+      expect(screen.getByText(/上传速度偏慢.*直连规则/)).toBeVisible();
+    } finally {
+      vi.spyOn(Date, "now").mockRestore();
+    }
+
+    // 上传中输入文字并按 Enter 预约自动发送，上传结束前不应发出请求。
+    await userEvent.type(composer, "把这个视频里的水印去掉");
+    const autoSendBtn = screen.getByRole("button", { name: "上传完成后自动发送" });
+    expect(autoSendBtn).toBeEnabled();
+    await userEvent.click(autoSendBtn);
+    expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+    expect(calls.some(call => call.method === "POST" && call.url.endsWith("/messages"))).toBe(false);
+
+    // 上传完成后自动带文本和附件发送。
+    await act(async () => reply({ conversation: { ...a, revision: 2 }, attachment }));
+    await waitFor(() => {
+      const sent = calls.find(call => call.method === "POST" && call.url.endsWith("/messages"));
+      expect(sent?.body).toMatchObject({ mode: "new", text: "把这个视频里的水印去掉", uploads: [attachment.source] });
+    });
+
+    // 安全验证：上传失败时自动撤回预约，绝不丢掉附件只发纯文字，且允许一键移除失败文件并清理服务端分片会话。
+    const cancelSpy = vi.spyOn(agentApi, "cancelUploadSession").mockImplementation(() => {});
+    let failUpload!: (err: Error) => void;
+    upload.mockImplementationOnce((_id, _form, _signal, onProgress) => {
+      onProgress(0.25, { loadedBytes: 4 * 1024 * 1024, totalBytes: 16 * 1024 * 1024, bytesPerSecond: null, uploadId: "d".repeat(32) });
+      return new Promise((_resolve, reject) => { failUpload = reject; });
+    });
+    fireEvent.drop(composer, { dataTransfer: { files: [new File(["y"], "retry.mp4", { type: "video/mp4" })] } });
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+    await userEvent.type(composer, "这段需要附件");
+    await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+    await act(async () => failUpload(new Error("分片上传长时间无进展")));
+    await screen.findByText("分片上传长时间无进展");
+    expect(screen.queryByText("已预约：素材上传完成后自动发送本条消息。")).toBeNull();
+    expect(calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "移除失败文件" }));
+    expect(cancelSpy).toHaveBeenCalledWith(a.id, "d".repeat(32));
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+  });
+
   it("首帧和角色取自绑定的 v1，尾帧与上游生成如实展示，编辑中 v3 不替换缩略图", async () => {
     const f = productionFixture(conversationFixture("i2v", "图片参考"));
     const source = { kind: "artifact_revision" as const, artifactId: "art-board", revisionId: "rev-1", digest: "a".repeat(64) };

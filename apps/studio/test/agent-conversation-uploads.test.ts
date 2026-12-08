@@ -493,4 +493,225 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
       { code: "CAPABILITY_UNAVAILABLE" },
     );
   });
+
+  it("大视频并发分片上传支持断点续传、过期版本秒级重提交、取消清理与跨会话隔离", async () => {
+    // 构造超过 512 KiB 的真实 MP4，确保按 256 KiB 分片切成至少 3 片并验证中文文件名与逐字节完整还原。
+    const largeMp4 = path.join(dir, "chunk-source.mp4");
+    await run("ffmpeg", [
+      "-y", "-nostdin", "-loglevel", "error",
+      "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=4",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-b:a", "128k",
+      largeMp4,
+    ]);
+    const rawBytes = await readFile(largeMp4);
+    assert.ok(rawBytes.length > 512 * 1024, `expected >512KiB fixture, got ${rawBytes.length}`);
+    const chunkSize = 256 * 1024;
+    const fileName = "谷歌_Antigravity___swarm.mp4";
+    const jsonHeaders = {
+      "content-type": "application/json",
+      origin,
+      "x-video-factory-request": "studio",
+    };
+
+    // 1. 超过 512 MiB 上限在 init 阶段即 0 字节拦截。
+    const tooLarge = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: "chunk-too-large",
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName,
+        mimeType: "video/mp4",
+        sizeBytes: 512 * 1024 * 1024 + 1,
+        chunkSize,
+      }),
+    });
+    assert.equal(tooLarge.status, 400);
+
+    // 2. 初始化分片会话，先传第 0 片再重复 init 验证断点续传返回 uploadedChunks: [0]。
+    const cmdId = "chunk-resume-cmd";
+    const initRes = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: cmdId,
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName,
+        mimeType: "video/mp4",
+        sizeBytes: rawBytes.length,
+        chunkSize,
+      }),
+    });
+    assert.equal(initRes.status, 201);
+    const session = (await initRes.json()) as {
+      uploadId: string;
+      chunkSize: number;
+      totalChunks: number;
+      uploadedChunks: number[];
+    };
+    assert.ok(session.totalChunks >= 3);
+    assert.deepEqual(session.uploadedChunks, []);
+
+    // 错误来源或长度不符的分片必须被拒绝。
+    const badOriginChunk = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session.uploadId}/chunks/0`,
+      {
+        method: "PUT",
+        headers: {
+          "content-type": "application/octet-stream",
+          origin: "https://evil.invalid",
+          "x-video-factory-request": "studio",
+        },
+        body: rawBytes.subarray(0, chunkSize),
+      },
+    );
+    assert.equal(badOriginChunk.status, 403);
+
+    const shortChunk = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session.uploadId}/chunks/0`,
+      {
+        method: "PUT",
+        headers: {
+          "content-type": "application/octet-stream",
+          origin,
+          "x-video-factory-request": "studio",
+        },
+        body: rawBytes.subarray(0, 128),
+      },
+    );
+    assert.equal(shortChunk.status, 400);
+
+    // 跨会话无法操作此 uploadId。
+    const otherConv = runtime.service.createConversation(owner, {
+      commandId: "chunk-other-conv",
+      title: "隔离会话",
+    }).conversation;
+    const crossConvRes = await fetch(
+      `${base}/api/agent/v1/conversations/${otherConv.id}/upload-sessions/${session.uploadId}/chunks/0`,
+      {
+        method: "PUT",
+        headers: {
+          "content-type": "application/octet-stream",
+          origin,
+          "x-video-factory-request": "studio",
+        },
+        body: rawBytes.subarray(0, chunkSize),
+      },
+    );
+    assert.equal(crossConvRes.status, 404);
+
+    // 正常上传第 0 片。
+    const putChunk = (index: number) =>
+      fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session.uploadId}/chunks/${index}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/octet-stream",
+          origin,
+          "x-video-factory-request": "studio",
+        },
+        body: rawBytes.subarray(index * chunkSize, Math.min(rawBytes.length, (index + 1) * chunkSize)),
+      });
+    assert.equal((await putChunk(0)).status, 200);
+
+    // 相同 commandId 再次 init 返回已上传分片 [0]；换不同文件尺寸报 409 冲突。
+    const resumed = (await (
+      await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          commandId: cmdId,
+          expectedRevision: revision,
+          rights: "owned_or_licensed",
+          fileName,
+          mimeType: "video/mp4",
+          sizeBytes: rawBytes.length,
+          chunkSize,
+        }),
+      })
+    ).json()) as { uploadedChunks: number[] };
+    assert.deepEqual(resumed.uploadedChunks, [0]);
+
+    const conflict = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: cmdId,
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName: "other.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: rawBytes.length,
+        chunkSize,
+      }),
+    });
+    assert.equal(conflict.status, 409);
+
+    // 并发上传剩余全部分片（乱序/并行）。
+    const restIndices = Array.from({ length: session.totalChunks - 1 }, (_, i) => i + 1).reverse();
+    const restResponses = await Promise.all(restIndices.map((idx) => putChunk(idx)));
+    assert.ok(restResponses.every((res) => res.status === 200));
+
+    // 3. 模拟会话版本过期：complete 返回 409 STALE_REVISION，且分片保留，刷新版本后无需重传直接完成。
+    const staleComplete = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session.uploadId}/complete`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ expectedRevision: Math.max(1, revision - 1) }),
+      },
+    );
+    if (revision > 1) {
+      assert.equal(staleComplete.status, 409);
+      assert.equal(((await staleComplete.json()) as { code: string }).code, "STALE_REVISION");
+    }
+
+    const currentRev = runtime.service.snapshot(owner, conversationId).conversation.revision;
+    const completedRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session.uploadId}/complete`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ expectedRevision: currentRev }),
+      },
+    );
+    const receipt = (await completedRes.json()) as UploadReceipt;
+    assert.equal(completedRes.status, 201, JSON.stringify(receipt));
+    assert.equal(receipt.attachment.facts.fileName, fileName);
+    assert.equal(receipt.attachment.facts.sizeBytes, rawBytes.length);
+    assert.equal(receipt.attachment.mimeType, "video/mp4");
+    assert.equal(receipt.attachment.facts.firstFrame?.width, 1280);
+    assert.equal(receipt.attachment.facts.firstFrame?.height, 720);
+    const downloaded = await fetch(`${base}/api/agent/v1/blobs/${receipt.attachment.blobId}/content`);
+    assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), rawBytes);
+    assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+    revision = receipt.conversation.revision;
+
+    // 4. 取消分片会话立即清理 staging 目录。
+    const cancelInit = (await (
+      await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          commandId: "chunk-cancel-cmd",
+          expectedRevision: revision,
+          rights: "owned_or_licensed",
+          fileName,
+          mimeType: "video/mp4",
+          sizeBytes: rawBytes.length,
+          chunkSize,
+        }),
+      })
+    ).json()) as { uploadId: string };
+    assert.ok((await readdir(runtime.production!.blobs.stagingRoot)).includes(`chunk-${cancelInit.uploadId}`));
+    const cancelRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${cancelInit.uploadId}`,
+      { method: "DELETE", headers: { origin, "x-video-factory-request": "studio" } },
+    );
+    assert.equal(cancelRes.status, 204);
+    assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+  });
 });

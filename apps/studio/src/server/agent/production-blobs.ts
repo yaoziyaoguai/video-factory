@@ -51,7 +51,7 @@ export class ProductionBlobs {
 
   async sweepStaging(): Promise<void> {
     const cutoff = Date.now() - 86400_000;
-    for (const [root, names] of [[this.stagingRoot, /^tmp-[a-z0-9_-]+$/i], [this.transferRoot, /^[a-f0-9]{64}-(?:inputs|[a-f0-9-]{36})$/]] as const) {
+    for (const [root, names] of [[this.stagingRoot, /^(?:tmp|chunk)-[a-z0-9_-]+$/i], [this.transferRoot, /^[a-f0-9]{64}-(?:inputs|[a-f0-9-]{36})$/]] as const) {
       let entries;
       try { entries = await readdir(root); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
