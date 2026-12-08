@@ -5,6 +5,9 @@ import type { ThinkingLevel } from "../../shared/agent/generated/contracts.js";
 
 // 型号能力取自 Pi 锁定目录，并严格匹配协议、地址与型号 ID。
 
+/** Pi 运行时实际可用的文本协议：Google 官方 OpenAI 兼容端点透明升级为原生 google-generative-ai。 */
+export type ResolvedTextApi = NativeTextApi | "google-generative-ai";
+
 /** 精确型号的推理能力；只读投影，不进入保存命令或当前连接 JSON。 */
 export interface TextThinkingCapability {
   levels: [ThinkingLevel, ...ThinkingLevel[]];
@@ -22,6 +25,12 @@ const chatCatalog: ReadonlyMap<string, OpenAIChatModel> = new Map(
   builtinProviders().find(provider => provider.id === "openai")!.getModels()
     .filter(model => model.api === "openai-responses" && !model.id.startsWith("gpt-realtime-") && !model.id.includes("codex"))
     .map(model => [model.id, model as OpenAIChatModel]),
+);
+
+const googleCatalog: ReadonlyMap<string, Model<"google-generative-ai">> = new Map(
+  (builtinProviders().find(provider => provider.id === "google")?.getModels() ?? [])
+    .filter(model => model.api === "google-generative-ai")
+    .map(model => [model.id, model as Model<"google-generative-ai">]),
 );
 
 /** 供目录同步使用的候选文本型号（Pi 精确事实，不含账号可见性）。 */
@@ -45,13 +54,62 @@ for (const provider of builtinProviders()) {
   }
 }
 
-export function findNativeTextModel(api: NativeTextApi | null, modelId: string, baseUrl: string): Model<NativeTextApi> | null {
+/** 识别 Google Gemini 官方端点（含 /v1beta/openai 兼容地址），统一映射到原生 REST 根路径。 */
+export function googleGeminiNativeBaseUrl(baseUrl: string): string | null {
+  let url: URL;
+  try { url = new URL(baseUrl); } catch { return null; }
+  if (url.protocol !== "https:" || url.hostname.toLowerCase() !== "generativelanguage.googleapis.com") return null;
+  const match = /^\/(v1beta|v1)(?:\/openai)?\/?$/i.exec(url.pathname);
+  return match ? `https://generativelanguage.googleapis.com/${match[1]!.toLowerCase()}` : null;
+}
+
+/**
+ * Google Gemini 官方端点经 OpenAI 兼容层在多轮工具调用时会丢失 thought_signature 且剥离多模态工具帧；
+ * 命中官方地址的 Gemini/Gemma 型号直接映射为 Pi 原生 google-generative-ai 能力描述。
+ */
+export function findGoogleGeminiModel(modelId: string, baseUrl: string): Model<"google-generative-ai"> | null {
+  const nativeBase = googleGeminiNativeBaseUrl(baseUrl);
+  if (!nativeBase) return null;
+  const exact = googleCatalog.get(modelId);
+  if (exact) return { ...exact, baseUrl: nativeBase };
+  if (!/^(?:gemini-(?:[2-9]|[1-9]\d)|gemma-?4)/i.test(modelId)) return null;
+  if (/(?:^|-)(?:tts|image|embedding|native-audio|live|robotics)(?:-|$)/i.test(modelId)) return null;
+  const lower = modelId.toLowerCase();
+  const isGemma4 = /^gemma-?4/.test(lower);
+  const reasoning = !/^gemini-2\.0/.test(lower);
+  const thinkingLevelMap = /^gemini-(?:[4-9]|[1-9]\d)|^gemini-3(?:\.\d+)?-pro/.test(lower)
+    ? { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null } as const
+    : /^gemini-3(?:\.\d+)?-flash/.test(lower)
+      ? { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null } as const
+      : isGemma4
+        ? { off: null, minimal: "minimal", low: null, medium: null, high: "high", xhigh: null, max: null } as const
+        : undefined;
+  return {
+    id: modelId,
+    name: modelId,
+    api: "google-generative-ai",
+    provider: "google",
+    baseUrl: nativeBase,
+    reasoning,
+    input: ["text", "image"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: isGemma4 ? 262_144 : 1_048_576,
+    maxTokens: isGemma4 ? 32_768 : 65_536,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+  };
+}
+
+export function findNativeTextModel(api: NativeTextApi | null, modelId: string, baseUrl: string): Model<ResolvedTextApi> | null {
   if (api === "openai-responses") return findOpenAIChatModel(modelId, baseUrl);
+  if (api === "openai-completions") {
+    const google = findGoogleGeminiModel(modelId, baseUrl);
+    if (google) return google;
+  }
   return nativeCatalog.get(JSON.stringify([api, baseUrl.replace(/\/$/, ""), modelId])) ?? null;
 }
 
 // 已知型号给 Pi 实际支持列表与原生默认有效档位；未知身份返回 null，不冒充“不支持推理”。
-export function thinkingCapabilityOf(known: Model<NativeTextApi> | null): TextThinkingCapability | null {
+export function thinkingCapabilityOf(known: Model<ResolvedTextApi> | null): TextThinkingCapability | null {
   if (!known) return null;
   if (!known.reasoning) return { levels: ["off"], defaultLevel: "off" };
   // Pi 对 reasoning 型号至少保留一个原生档位（off 或更高），合同要求非空列表。
@@ -63,7 +121,7 @@ export function thinkingCapabilityOf(known: Model<NativeTextApi> | null): TextTh
 
 /** 配置档位转本请求实际档位：default 走 Pi 原生夹取；未知型号只能落到 off。 */
 export function resolveThinkingLevel(
-  known: Model<NativeTextApi> | null,
+  known: Model<ResolvedTextApi> | null,
   requested: ThinkingLevel | "default" | undefined,
 ): ThinkingLevel {
   if (requested !== undefined && requested !== "default") return requested;

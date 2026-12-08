@@ -46,6 +46,38 @@ test("P0-1 回归：上游 429/401/404/5xx 分类提示与脱敏日志标签不�
   assert.equal(classifyProviderFailure(upstream503)?.category, "upstream_unavailable");
   assert.equal(safeErrorText(upstream503), "本回合执行失败 [category=upstream_unavailable]");
 
+  // 新增分类：HTTP 400 thought_signature / 通用 400 / 上下文超长 / 安全策略拦截 / 流中断 / 输出长度上限
+  const thoughtSig400 =
+    '400 [{"error":{"code":400,"message":"Function call is missing a thought_signature in functionCall parts. secret=sk-400-leak","status":"INVALID_ARGUMENT"}}]';
+  assert.equal(classifyProviderFailure(thoughtSig400)?.category, "bad_request");
+  const sigNotice = noticeFor("failed", null, thoughtSig400)!;
+  assert.match(sigNotice, /推理签名|HTTP 400/);
+  assert.doesNotMatch(sigNotice, /sk-400-leak/);
+  assert.equal(safeErrorText(thoughtSig400), "本回合执行失败 [category=bad_request]");
+
+  const generic400 = "400 INVALID_ARGUMENT: Invalid JSON payload received (token=secret-payload)";
+  assert.equal(classifyProviderFailure(generic400)?.category, "bad_request");
+  assert.match(noticeFor("failed", null, generic400)!, /拒绝了当前请求参数 HTTP 400/);
+  assert.doesNotMatch(noticeFor("failed", null, generic400)!, /secret-payload/);
+
+  const context413 = "413 context_length_exceeded: maximum context length is 128000 tokens";
+  assert.equal(classifyProviderFailure(context413)?.category, "context_too_long");
+  assert.match(noticeFor("failed", null, context413)!, /上下文超出文本模型上限/);
+  assert.equal(safeErrorText(context413), "本回合执行失败 [category=context_too_long]");
+
+  const safetyStop = "Provider stopped with: PROHIBITED_CONTENT";
+  assert.equal(classifyProviderFailure(safetyStop)?.category, "content_filtered");
+  assert.match(noticeFor("failed", null, safetyStop)!, /安全策略拦截/);
+  assert.equal(safeErrorText(safetyStop), "本回合执行失败 [category=content_filtered]");
+
+  const streamDrop = "Google stream ended without a finish reason";
+  assert.equal(classifyProviderFailure(streamDrop)?.category, "network_interrupted");
+  assert.match(noticeFor("failed", null, streamDrop)!, /流式连接中途断开/);
+  assert.equal(safeErrorText(streamDrop), "本回合执行失败 [category=network_interrupted]");
+
+  const lengthNotice = noticeFor("failed", null, undefined, "length")!;
+  assert.match(lengthNotice, /输出长度达到上限/);
+
   // 未知文本保持原通用兜底与零泄漏行为
   assert.equal(classifyProviderFailure("unexpected internal blob"), null);
   assert.equal(noticeFor("failed", null, "unexpected internal blob"), "本回合执行失败，已提交的内容保持不变；请稍后重试。");

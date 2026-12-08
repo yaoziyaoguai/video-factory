@@ -1,0 +1,500 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { Type } from "@earendil-works/pi-ai";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { openAgentDatabase } from "../src/server/agent/db.js";
+import {
+  findGoogleGeminiModel,
+  findNativeTextModel,
+  googleGeminiNativeBaseUrl,
+  resolveThinkingLevel,
+  thinkingCapabilityOf,
+} from "../src/server/agent/text-model.js";
+import {
+  defaultTextBindingOf,
+  initializeTextModelSettings,
+  textRegistrationOf,
+} from "../src/server/agent/text-model-settings.js";
+import { initializeArkVideoSettings } from "../src/server/agent/ark-video-settings.js";
+import {
+  connectedTextModels,
+  initializeProviderConnections,
+  readProviderConnections,
+  saveProviderConnection,
+} from "../src/server/agent/provider-connections.js";
+import { PiRuntimeHost } from "../src/server/agent/pi-runtime.js";
+import type { ModelBinding, ProviderConnection } from "../src/shared/agent/generated/contracts.js";
+
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=";
+
+function sseResponse(chunks: unknown[]): Response {
+  const body = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("");
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8" },
+  });
+}
+
+test("Google Gemini 官方端点解析与原生能力映射：支持 /v1beta/openai 透明升级，不误伤第三方网关与非对话模型", () => {
+  assert.equal(
+    googleGeminiNativeBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai"),
+    "https://generativelanguage.googleapis.com/v1beta",
+  );
+  assert.equal(
+    googleGeminiNativeBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai/"),
+    "https://generativelanguage.googleapis.com/v1beta",
+  );
+  assert.equal(
+    googleGeminiNativeBaseUrl("https://generativelanguage.googleapis.com/v1/openai"),
+    "https://generativelanguage.googleapis.com/v1",
+  );
+  assert.equal(googleGeminiNativeBaseUrl("http://generativelanguage.googleapis.com/v1beta/openai"), null);
+  assert.equal(googleGeminiNativeBaseUrl("https://proxy.example.test/v1beta/openai"), null);
+
+  // 未收录在锁定目录的新 Gemini 4 型号（如 gemini-4-neon / gemini-4-carbon）透明升级为原生协议
+  const neon = findNativeTextModel(
+    "openai-completions",
+    "gemini-4-neon",
+    "https://generativelanguage.googleapis.com/v1beta/openai",
+  );
+  assert.ok(neon);
+  assert.equal(neon.api, "google-generative-ai");
+  assert.equal(neon.baseUrl, "https://generativelanguage.googleapis.com/v1beta");
+  assert.deepEqual(neon.input, ["text", "image"]);
+  assert.equal(neon.reasoning, true);
+  assert.equal(neon.maxTokens, 65_536);
+  const cap = thinkingCapabilityOf(neon);
+  assert.deepEqual(cap, { levels: ["low", "medium", "high"], defaultLevel: "medium" });
+  assert.equal(resolveThinkingLevel(neon, "default"), "medium");
+
+  // Pi 目录中已收录的精确 Gemini 型号保留原目录事实并归一化 baseUrl
+  const argon = findGoogleGeminiModel("gemini-4-argon", "https://generativelanguage.googleapis.com/v1beta/openai");
+  assert.ok(argon);
+  assert.equal(argon.api, "google-generative-ai");
+  assert.equal(argon.baseUrl, "https://generativelanguage.googleapis.com/v1beta");
+  assert.equal(argon.maxTokens, 32_768);
+
+  // 非文本对话后缀（TTS / Image / Embedding / Native Audio / Live）不误判为文本对话型号
+  assert.equal(findGoogleGeminiModel("gemini-2.5-flash-preview-tts", "https://generativelanguage.googleapis.com/v1beta/openai"), null);
+  assert.equal(findGoogleGeminiModel("gemini-2.5-flash-image-preview", "https://generativelanguage.googleapis.com/v1beta/openai"), null);
+  assert.equal(findGoogleGeminiModel("gemini-2.5-flash-native-audio-dialog", "https://generativelanguage.googleapis.com/v1beta/openai"), null);
+  assert.equal(findGoogleGeminiModel("gemini-2.0-flash-live-001", "https://generativelanguage.googleapis.com/v1beta/openai"), null);
+
+  // 第三方兼容网关不升级，保持原 openai-completions 路径
+  assert.equal(
+    findNativeTextModel("openai-completions", "gemini-4-neon", "https://gateway.example.test/v1"),
+    null,
+  );
+});
+
+test("Gemini 兼容连接保存与重启投影：保留默认文本模型并解析为 medium 推理档位", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "frame-gemini-conn-"));
+  const clock = () => "2026-12-08T15:00:00.000Z";
+  try {
+    const db = openAgentDatabase(dir);
+    try {
+      initializeTextModelSettings(db, clock);
+      initializeArkVideoSettings(db, { clock });
+      initializeProviderConnections(db, [], clock);
+
+      const connection: ProviderConnection = {
+        id: "provider-gemini",
+        name: "Gemini",
+        protocol: "openai-chat-completions",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        apiKey: "AIza-synthetic-test-key",
+        credentialConfigured: true,
+        enabled: true,
+        models: [
+          {
+            id: "model-carbon",
+            kind: "text",
+            name: "Gemini 4 Carbon",
+            modelId: "gemini-4-carbon",
+            features: [],
+            contextWindowTokens: 1_048_576,
+            maxOutputTokens: 32_768,
+            enabled: true,
+            isDefault: false,
+            thinkingLevel: "default",
+          },
+          {
+            id: "model-neon",
+            kind: "text",
+            name: "gemini 4 neon",
+            modelId: "gemini-4-neon",
+            features: [],
+            contextWindowTokens: 1_048_576,
+            maxOutputTokens: 32_768,
+            enabled: true,
+            isDefault: true,
+            thinkingLevel: "default",
+          },
+        ],
+      };
+
+      saveProviderConnection(db, clock, "owner", {
+        commandId: "cmd-save-gemini",
+        expectedRevision: readProviderConnections(db).revision,
+        connection,
+      });
+
+      const view = readProviderConnections(db);
+      const neonStatus = view.modelStatuses.find(item => item.modelEntryId === "model-neon");
+      assert.equal(neonStatus?.unavailableReason, null);
+      assert.deepEqual(neonStatus?.thinking, { levels: ["low", "medium", "high"], defaultLevel: "medium" });
+
+      const defaultBinding = defaultTextBindingOf(db);
+      assert.equal(defaultBinding?.modelId, "gemini-4-neon");
+      assert.equal(textRegistrationOf(db, defaultBinding!)?.thinkingLevel, "medium");
+      assert.equal(connectedTextModels(db).length, 2);
+
+      // 模拟服务重启后执行启动投影：默认文本模型与可用状态保持不变
+      initializeProviderConnections(db, [], clock);
+      assert.equal(defaultTextBindingOf(db)?.modelId, "gemini-4-neon");
+      assert.equal(connectedTextModels(db).length, 2);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PiRuntimeHost 端到端回归：旧 openai-completions 冻结绑定透明升级为原生 Gemini，保留并行 thoughtSignature 与多模态工具帧", async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "frame-gemini-pi-"));
+  const skillsRoot = path.join(dir, "skills");
+  mkdirSync(skillsRoot, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const realSig = "c2lnLXJlYWwtY3J5cHRvLXRva2VuLTEyMzQ1Njc4OTA=";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const rawBody = typeof init?.body === "string" ? init.body : "{}";
+    const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+    requests.push({ url, body: parsed });
+
+    if (requests.length === 1) {
+      // Call #1: 返回思考块 + 两条并行 functionCall（按 Google 规范仅首条携带 thoughtSignature）
+      return sseResponse([
+        {
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [
+                  { thought: true, text: "先查看视频帧再核对尺寸" },
+                  {
+                    functionCall: { id: "fc-inspect-1", name: "inspect_frame", args: { index: 1 } },
+                    thoughtSignature: realSig,
+                  },
+                  {
+                    functionCall: { id: "fc-inspect-2", name: "inspect_frame", args: { index: 2 } },
+                  },
+                ],
+              },
+              finishReason: "STOP",
+            },
+          ],
+          usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 30, thoughtsTokenCount: 20, totalTokenCount: 170 },
+        },
+      ]);
+    }
+
+    // Call #2: 工具结果回传后给出最终答复
+    return sseResponse([
+      {
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [{ text: "已定位右下角 NotebookLM 水印并完成处理。" }],
+            },
+            finishReason: "STOP",
+          },
+        ],
+        usageMetadata: { promptTokenCount: 260, candidatesTokenCount: 24, totalTokenCount: 284 },
+      },
+    ]);
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const binding: ModelBinding = {
+    providerId: "conn-legacy-gemini",
+    connectionId: "conn-legacy-gemini",
+    modelId: "gemini-4-neon",
+    configurationRevisionId: "cfg-legacy-1",
+  };
+  const host = new PiRuntimeHost({
+    dataDir: dir,
+    skillsRoot,
+    textVersions: requested =>
+      requested.providerId === binding.providerId
+        ? {
+            providerId: binding.providerId,
+            protocol: "openai-completions",
+            baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+            modelId: "gemini-4-neon",
+            apiKey: "AIza-synthetic-e2e",
+            contextWindowTokens: 1_048_576,
+            maxOutputTokens: 32_768,
+            // 模拟升级前冻结在 DB 中的旧 thinkingLevel="off"
+            thinkingLevel: "off",
+          }
+        : null,
+  });
+  await host.init();
+
+  const selection = await host.modelForBinding(binding);
+  assert.equal(selection.model.api, "google-generative-ai");
+  assert.equal(selection.model.baseUrl, "https://generativelanguage.googleapis.com/v1beta");
+  assert.ok(selection.model.input.includes("image"));
+  assert.equal(selection.thinkingLevel, "medium");
+
+  const inspectTool: ToolDefinition = {
+    name: "inspect_frame",
+    label: "Inspect Frame",
+    description: "返回视频采样帧",
+    parameters: Type.Object({ index: Type.Number() }),
+    execute: async (_id, params) => ({
+      content: [
+        { type: "text", text: `帧 #${(params as { index: number }).index}` },
+        { type: "image", mimeType: "image/png", data: TINY_PNG_BASE64 },
+      ],
+      details: {},
+    }),
+  };
+
+  const handle = await host.openConversationSession(
+    "conv-gemini-fresh",
+    "s1",
+    [inspectTool],
+    ["inspect_frame"],
+    selection,
+  );
+  t.after(() => handle.session.dispose());
+
+  await handle.session.prompt("检查视频里的 NotebookLM 水印");
+
+  assert.equal(requests.length, 2);
+  assert.equal(
+    requests[0]!.url,
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+  );
+  const firstGenConfig = requests[0]!.body.generationConfig as { thinkingConfig?: { includeThoughts?: boolean; thinkingLevel?: string } };
+  assert.equal(firstGenConfig.thinkingConfig?.includeThoughts, true);
+  assert.equal(firstGenConfig.thinkingConfig?.thinkingLevel, "MEDIUM");
+
+  // Call #2 必须原样回传首条真实 thoughtSignature，不得给第二条并行 functionCall 伪造哨兵，且须携带多模态图像帧
+  const secondContents = requests[1]!.body.contents as Array<{
+    role: string;
+    parts: Array<{
+      functionCall?: { name: string };
+      thoughtSignature?: string;
+      functionResponse?: { name: string; parts?: Array<{ inlineData?: { mimeType: string; data: string } }> };
+    }>;
+  }>;
+  const modelTurn = secondContents.find(item => item.role === "model");
+  assert.ok(modelTurn);
+  const fcParts = modelTurn.parts.filter(part => Boolean(part.functionCall));
+  assert.equal(fcParts.length, 2);
+  assert.equal(fcParts[0]!.thoughtSignature, realSig);
+  assert.equal(fcParts[1]!.thoughtSignature, undefined, "同回合已有真实签名时不得给并行第二条伪造哨兵");
+
+  const userToolTurn = secondContents.find(
+    item => item.role === "user" && item.parts.some(part => Boolean(part.functionResponse)),
+  );
+  assert.ok(userToolTurn);
+  const frParts = userToolTurn.parts.filter(part => Boolean(part.functionResponse));
+  assert.equal(frParts.length, 2);
+  assert.equal(frParts[0]!.functionResponse?.parts?.[0]?.inlineData?.mimeType, "image/png");
+  assert.equal(frParts[0]!.functionResponse?.parts?.[0]?.inlineData?.data, TINY_PNG_BASE64);
+});
+
+test("PiRuntimeHost 历史迁移回归：续接旧 openai-completions 无签名工具历史时仅对历史首条补 skip_thought_signature_validator", async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "frame-gemini-legacy-"));
+  const skillsRoot = path.join(dir, "skills");
+  mkdirSync(skillsRoot, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 预置一条与线上故障完全同构的 Pi JSONL：旧 openai-completions 产生的无签名 functionCall + toolResult
+  const sessionDir = path.join(dir, "pi-sessions", "conv-legacy-resume", "s1");
+  const workspaceDir = path.join(dir, "workspaces", "conv-legacy-resume");
+  mkdirSync(sessionDir, { recursive: true });
+  mkdirSync(workspaceDir, { recursive: true });
+  const legacyEntries = [
+    { type: "session", version: 3, id: "sess-legacy", timestamp: "2026-12-08T14:41:24.885Z", cwd: workspaceDir },
+    {
+      type: "message",
+      id: "m1",
+      parentId: null,
+      timestamp: "2026-12-08T14:41:25.000Z",
+      message: { role: "user", content: [{ type: "text", text: "去掉 NotebookLM 水印" }], timestamp: 1796740885000 },
+    },
+    {
+      type: "message",
+      id: "m2",
+      parentId: "m1",
+      timestamp: "2026-12-08T14:41:28.000Z",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "call_legacy_1", name: "ping_tool", arguments: { step: 1 } },
+          { type: "toolCall", id: "call_legacy_2", name: "ping_tool", arguments: { step: 2 } },
+        ],
+        api: "openai-completions",
+        provider: "conn-old-compat",
+        model: "gemini-4-neon",
+        usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 110, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "toolUse",
+        timestamp: 1796740888000,
+      },
+    },
+    {
+      type: "message",
+      id: "m3",
+      parentId: "m2",
+      timestamp: "2026-12-08T14:41:29.000Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "call_legacy_1",
+        toolName: "ping_tool",
+        content: [{ type: "text", text: "ok-1" }],
+        isError: false,
+        timestamp: 1796740889000,
+      },
+    },
+    {
+      type: "message",
+      id: "m4",
+      parentId: "m3",
+      timestamp: "2026-12-08T14:41:29.500Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "call_legacy_2",
+        toolName: "ping_tool",
+        content: [{ type: "text", text: "ok-2" }],
+        isError: false,
+        timestamp: 1796740889500,
+      },
+    },
+  ];
+  writeFileSync(
+    path.join(sessionDir, "2026-12-08T14-41-24-885Z_legacy.jsonl"),
+    legacyEntries.map(entry => JSON.stringify(entry)).join("\n") + "\n",
+    "utf8",
+  );
+
+  const capturedPayloads: Array<Record<string, unknown>> = [];
+  const freshRealSig = "bmV3LXJlYWwtZ2VtaW5pLXNpZ25hdHVyZS0xMjM0NTY=";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    capturedPayloads.push(JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>);
+    if (capturedPayloads.length === 1) {
+      return sseResponse([
+        {
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [
+                  {
+                    functionCall: { id: "fc-new-1", name: "ping_tool", args: { step: 3 } },
+                    thoughtSignature: freshRealSig,
+                  },
+                ],
+              },
+              finishReason: "STOP",
+            },
+          ],
+          usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 15, totalTokenCount: 215 },
+        },
+      ]);
+    }
+    return sseResponse([
+      {
+        candidates: [
+          {
+            content: { role: "model", parts: [{ text: "续接成功。" }] },
+            finishReason: "STOP",
+          },
+        ],
+        usageMetadata: { promptTokenCount: 240, candidatesTokenCount: 12, totalTokenCount: 252 },
+      },
+    ]);
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const binding: ModelBinding = {
+    providerId: "conn-new-gemini",
+    connectionId: "conn-new-gemini",
+    modelId: "gemini-4-neon",
+    configurationRevisionId: "cfg-new-1",
+  };
+  const host = new PiRuntimeHost({
+    dataDir: dir,
+    skillsRoot,
+    textVersions: () => ({
+      providerId: binding.providerId,
+      protocol: "openai-completions",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      modelId: "gemini-4-neon",
+      apiKey: "AIza-synthetic-resume",
+      contextWindowTokens: 1_048_576,
+      maxOutputTokens: 32_768,
+      thinkingLevel: "medium",
+    }),
+  });
+  await host.init();
+  const selection = await host.modelForBinding(binding);
+
+  const pingTool: ToolDefinition = {
+    name: "ping_tool",
+    label: "Ping",
+    description: "测试工具",
+    parameters: Type.Object({ step: Type.Number() }),
+    execute: async (_id, params) => ({
+      content: [{ type: "text", text: `pong-${(params as { step: number }).step}` }],
+      details: {},
+    }),
+  };
+
+  const handle = await host.openConversationSession(
+    "conv-legacy-resume",
+    "s1",
+    [pingTool],
+    ["ping_tool"],
+    selection,
+  );
+  t.after(() => handle.session.dispose());
+
+  await handle.session.prompt("继续重试");
+
+  assert.equal(capturedPayloads.length, 2);
+
+  // Call #1：历史无签名 model 回合仅首条 functionCall 补官方哨兵值
+  const firstContents = capturedPayloads[0]!.contents as Array<{
+    role: string;
+    parts: Array<{ functionCall?: { name: string }; thoughtSignature?: string }>;
+  }>;
+  const legacyModelTurn = firstContents.find(item => item.role === "model");
+  assert.ok(legacyModelTurn);
+  assert.equal(legacyModelTurn.parts[0]!.thoughtSignature, "skip_thought_signature_validator");
+  assert.equal(legacyModelTurn.parts[1]!.thoughtSignature, undefined);
+
+  // Call #2：历史回合保持哨兵值，而本轮原生返回的新 functionCall 完整保留真实加密签名
+  const secondContents = capturedPayloads[1]!.contents as Array<{
+    role: string;
+    parts: Array<{ functionCall?: { name: string }; thoughtSignature?: string }>;
+  }>;
+  const modelTurns = secondContents.filter(item => item.role === "model");
+  assert.equal(modelTurns.length, 2);
+  assert.equal(modelTurns[0]!.parts[0]!.thoughtSignature, "skip_thought_signature_validator");
+  assert.equal(modelTurns[1]!.parts[0]!.thoughtSignature, freshRealSig);
+});
