@@ -31,17 +31,21 @@ export class AgentApiError extends Error {
   }
 }
 
-async function requestJson<T>(method: string, url: string, body?: unknown, cache?: RequestCache): Promise<T> {
+async function requestJson<T>(method: string, url: string, body?: unknown, cache?: RequestCache, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, {
     method,
     ...(cache ? { cache } : {}),
+    ...(signal ? { signal } : {}),
     // GET/HEAD 不需要也不带安全头；变更必须可识别来源。
     headers: {
       ...(body === undefined ? {} : { "content-type": "application/json" }),
       ...(method === "GET" || method === "HEAD" ? {} : { "x-video-factory-request": "studio" }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  }).catch(() => { throw new Error("连接暂不可用，请检查服务后重试。"); });
+  }).catch(error => {
+    if (signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) throw abortError();
+    throw new Error("连接暂不可用，请检查服务后重试。");
+  });
   notifyAuthenticationLoss(url, response.status);
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   const text = await response.text();
@@ -85,24 +89,146 @@ function newCommandId(): string {
   return `cmd-${Date.now().toString(36)}-${random}`;
 }
 
-function uploadFile(conversationId: string, input: Omit<UploadForm, "file"> & { file: File },
-  signal: AbortSignal, onProgress: (fraction: number) => void): Promise<UploadReceipt> {
+export interface UploadProgressMetrics {
+  loadedBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number | null;
+  resumedBytes?: number;
+  uploadId?: string;
+}
+
+function cancelUploadSession(conversationId: string, uploadId: string): void {
+  const url = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/upload-sessions/${encodeURIComponent(uploadId)}`;
+  void fetch(url, {
+    method: "DELETE",
+    headers: { "x-video-factory-request": "studio" },
+    keepalive: true,
+  }).catch(() => undefined);
+}
+
+interface UploadSessionInitReceipt {
+  uploadId: string;
+  chunkSize: number;
+  totalChunks: number;
+  uploadedChunks: number[];
+}
+
+const CHUNK_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+const CHUNK_CONCURRENCY = 3;
+const CHUNK_MAX_ATTEMPTS = 3;
+const UPLOAD_STALL_TIMEOUT_MS = 45_000;
+const SINGLE_UPLOAD_STALL_TIMEOUT_MS = 60_000;
+const PROGRESS_EMIT_INTERVAL_MS = 120;
+
+class UploadSpeedMeter {
+  private readonly samples: Array<{ at: number; bytes: number }> = [];
+  private baseBytes: number;
+
+  constructor(initialBytes = 0) {
+    this.baseBytes = initialBytes;
+  }
+
+  sample(totalLoadedBytes: number, now = performance.now()): number | null {
+    const freshBytes = Math.max(0, totalLoadedBytes - this.baseBytes);
+    this.samples.push({ at: now, bytes: freshBytes });
+    const cutoff = now - 4000;
+    while (this.samples.length > 2 && this.samples[0]!.at < cutoff) {
+      this.samples.shift();
+    }
+    const oldest = this.samples[0]!;
+    const elapsedMs = now - oldest.at;
+    if (elapsedMs < 400 || freshBytes <= oldest.bytes) return null;
+    return ((freshBytes - oldest.bytes) * 1000) / elapsedMs;
+  }
+}
+
+function abortError(): DOMException {
+  return new DOMException("已取消上传", "AbortError");
+}
+
+function waitRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(abortError()); return; }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isRetryableChunkError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === "AbortError") return false;
+  if (error instanceof AgentApiError) {
+    const status = error.payload.status;
+    return status === 408 || status === 429 || status >= 500;
+  }
+  return true;
+}
+
+function uploadSingleFile(
+  conversationId: string,
+  input: Omit<UploadForm, "file"> & { file: File },
+  signal: AbortSignal,
+  onProgress: (fraction: number, metrics?: UploadProgressMetrics) => void,
+): Promise<UploadReceipt> {
   const url = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/uploads`;
   const form = new FormData();
   form.append("commandId", input.commandId);
   form.append("expectedRevision", String(input.expectedRevision));
   form.append("rights", input.rights);
   form.append("file", input.file);
+  const meter = new UploadSpeedMeter(0);
+  const totalBytes = input.file.size;
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const xhr = new XMLHttpRequest();
-    const abort = () => xhr.abort();
+    let stalled = false;
+    let lastLoaded = 0;
+    let lastEmitAt = 0;
+    let stallTimer: number | undefined;
+    const clearStall = () => {
+      if (stallTimer !== undefined) { window.clearTimeout(stallTimer); stallTimer = undefined; }
+    };
+    const armStall = () => {
+      clearStall();
+      stallTimer = window.setTimeout(() => {
+        stalled = true;
+        xhr.abort();
+      }, SINGLE_UPLOAD_STALL_TIMEOUT_MS);
+    };
+    const abort = () => { clearStall(); xhr.abort(); };
     signal.addEventListener("abort", abort, { once: true });
-    xhr.onloadend = () => signal.removeEventListener("abort", abort);
-    xhr.upload.onprogress = event => { if (event.lengthComputable && event.total > 0) onProgress(event.loaded / event.total); };
-    xhr.upload.onload = () => onProgress(1);
+    xhr.onloadend = () => { clearStall(); signal.removeEventListener("abort", abort); };
+    xhr.upload.onprogress = event => {
+      if (event.loaded > lastLoaded) {
+        lastLoaded = event.loaded;
+        armStall();
+      }
+      if (!event.lengthComputable || event.total <= 0) return;
+      const now = performance.now();
+      const fraction = Math.min(0.999, event.loaded / event.total);
+      if (lastEmitAt === 0 || now - lastEmitAt >= PROGRESS_EMIT_INTERVAL_MS) {
+        lastEmitAt = now;
+        const scaledLoaded = totalBytes > 0 ? Math.min(totalBytes, Math.round(fraction * totalBytes)) : event.loaded;
+        onProgress(fraction, { loadedBytes: scaledLoaded, totalBytes: totalBytes || event.total, bytesPerSecond: meter.sample(scaledLoaded, now) });
+      }
+    };
+    // 正文全部送出后进入服务端 FFmpeg 探测与抽帧，解除传输停滞计时器，避免误杀慢速解码。
+    xhr.upload.onload = () => {
+      clearStall();
+      onProgress(1, { loadedBytes: totalBytes, totalBytes, bytesPerSecond: null });
+    };
     xhr.onerror = () => reject(new Error("上传连接中断，可重试这份素材。"));
-    xhr.onabort = () => reject(new DOMException("已取消上传", "AbortError"));
+    xhr.onabort = () => {
+      if (stalled && !signal.aborted) reject(new Error("上传连接长时间无进展，请检查网络或代理设置后重试。"));
+      else reject(abortError());
+    };
     xhr.onload = () => {
       notifyAuthenticationLoss(url, xhr.status);
       if (xhr.status === 201) resolve(xhr.response as UploadReceipt);
@@ -112,8 +238,217 @@ function uploadFile(conversationId: string, input: Omit<UploadForm, "file"> & { 
     xhr.open("POST", url);
     xhr.responseType = "json";
     xhr.setRequestHeader("x-video-factory-request", "studio");
+    armStall();
     xhr.send(form);
   });
+}
+
+function uploadChunkBlob(
+  url: string,
+  chunk: Blob,
+  signal: AbortSignal,
+  onLoaded: (loaded: number) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(abortError()); return; }
+    const xhr = new XMLHttpRequest();
+    let stalled = false;
+    let lastLoaded = 0;
+    let stallTimer: number | undefined;
+    const clearStall = () => {
+      if (stallTimer !== undefined) { window.clearTimeout(stallTimer); stallTimer = undefined; }
+    };
+    const armStall = () => {
+      clearStall();
+      stallTimer = window.setTimeout(() => {
+        stalled = true;
+        xhr.abort();
+      }, UPLOAD_STALL_TIMEOUT_MS);
+    };
+    const abort = () => { clearStall(); xhr.abort(); };
+    signal.addEventListener("abort", abort, { once: true });
+    xhr.onloadend = () => { clearStall(); signal.removeEventListener("abort", abort); };
+    xhr.upload.onprogress = event => {
+      if (event.loaded > lastLoaded) {
+        lastLoaded = event.loaded;
+        armStall();
+        onLoaded(Math.min(chunk.size, event.loaded));
+      }
+    };
+    xhr.upload.onload = () => {
+      armStall();
+      onLoaded(chunk.size);
+    };
+    xhr.onerror = () => reject(new Error("分片连接中断，正在重试。"));
+    xhr.onabort = () => {
+      if (stalled && !signal.aborted) reject(new Error("分片上传长时间无进展，请检查网络或代理设置后重试。"));
+      else reject(abortError());
+    };
+    xhr.onload = () => {
+      notifyAuthenticationLoss(url, xhr.status);
+      if (xhr.status === 200 || xhr.status === 201) {
+        resolve();
+        return;
+      }
+      if (xhr.response?.message) {
+        reject(new AgentApiError({ ...xhr.response, status: xhr.status }));
+      } else {
+        reject(new AgentApiError({
+          code: "TEMPORARILY_UNAVAILABLE",
+          message: `分片上传失败（HTTP ${xhr.status}）。`,
+          requestId: "",
+          retryAction: "wait",
+          currentRevisionId: null,
+          status: xhr.status,
+        }));
+      }
+    };
+    xhr.open("PUT", url);
+    xhr.responseType = "json";
+    xhr.setRequestHeader("content-type", "application/octet-stream");
+    xhr.setRequestHeader("x-video-factory-request", "studio");
+    armStall();
+    xhr.send(chunk);
+  });
+}
+
+async function uploadChunkedFile(
+  conversationId: string,
+  input: Omit<UploadForm, "file"> & { file: File },
+  signal: AbortSignal,
+  onProgress: (fraction: number, metrics?: UploadProgressMetrics) => void,
+): Promise<UploadReceipt> {
+  signal.throwIfAborted();
+  const base = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/upload-sessions`;
+  const session = await requestJson<UploadSessionInitReceipt>("POST", base, {
+    commandId: input.commandId,
+    expectedRevision: input.expectedRevision,
+    rights: input.rights,
+    fileName: input.file.name,
+    mimeType: input.file.type || "application/octet-stream",
+    sizeBytes: input.file.size,
+    chunkSize: CHUNK_SIZE_BYTES,
+  }, undefined, signal);
+  const sessionUrl = `${base}/${encodeURIComponent(session.uploadId)}`;
+  // 若 init 在途时用户恰好取消，拿到 uploadId 后立即通知服务端清盘再抛出中止。
+  if (signal.aborted) {
+    cancelUploadSession(conversationId, session.uploadId);
+    throw abortError();
+  }
+  const cleanupOnAbort = () => cancelUploadSession(conversationId, session.uploadId);
+  signal.addEventListener("abort", cleanupOnAbort, { once: true });
+
+  const totalBytes = input.file.size;
+  const doneSet = new Set(session.uploadedChunks);
+  const chunkLoaded = new Array<number>(session.totalChunks).fill(0);
+  const chunkSizeOf = (index: number) =>
+    index === session.totalChunks - 1 ? totalBytes - index * session.chunkSize : session.chunkSize;
+  let resumedBytes = 0;
+  for (const index of doneSet) {
+    if (index >= 0 && index < session.totalChunks) {
+      const len = chunkSizeOf(index);
+      chunkLoaded[index] = len;
+      resumedBytes += len;
+    }
+  }
+  const meter = new UploadSpeedMeter(resumedBytes);
+  let lastEmitAt = 0;
+  const emitProgress = (force = false) => {
+    const now = performance.now();
+    if (!force && lastEmitAt > 0 && now - lastEmitAt < PROGRESS_EMIT_INTERVAL_MS) return;
+    lastEmitAt = now;
+    let loadedBytes = 0;
+    for (let i = 0; i < chunkLoaded.length; i++) loadedBytes += chunkLoaded[i]!;
+    loadedBytes = Math.min(totalBytes, loadedBytes);
+    const fraction = totalBytes > 0 ? Math.min(0.999, loadedBytes / totalBytes) : 0;
+    onProgress(fraction, {
+      loadedBytes,
+      totalBytes,
+      bytesPerSecond: meter.sample(loadedBytes, now),
+      uploadId: session.uploadId,
+      ...(resumedBytes > 0 ? { resumedBytes } : {}),
+    });
+  };
+  emitProgress(true);
+
+  const pendingIndices: number[] = [];
+  for (let index = 0; index < session.totalChunks; index++) {
+    if (!doneSet.has(index)) pendingIndices.push(index);
+  }
+
+  // 某个分片遭遇不可重试错误（如 401/403/400）时尽快终止同批其余并发分片。
+  const batchController = new AbortController();
+  const propagateAbort = () => batchController.abort();
+  signal.addEventListener("abort", propagateAbort, { once: true });
+
+  let cursor = 0;
+  let fatalError: unknown = null;
+  const worker = async () => {
+    while (cursor < pendingIndices.length) {
+      if (batchController.signal.aborted || fatalError) return;
+      const index = pendingIndices[cursor++]!;
+      const start = index * session.chunkSize;
+      const end = Math.min(totalBytes, start + session.chunkSize);
+      const blob = input.file.slice(start, end);
+      const url = `${sessionUrl}/chunks/${index}`;
+      let attempt = 0;
+      for (;;) {
+        attempt += 1;
+        chunkLoaded[index] = 0;
+        try {
+          await uploadChunkBlob(url, blob, batchController.signal, loaded => {
+            chunkLoaded[index] = loaded;
+            emitProgress(false);
+          });
+          chunkLoaded[index] = blob.size;
+          emitProgress(true);
+          break;
+        } catch (error) {
+          chunkLoaded[index] = 0;
+          if (signal.aborted) throw abortError();
+          // 兄弟 worker 触发 batchController.abort() 后，不得用本地 AbortError 覆盖首个真实致命错误。
+          if (batchController.signal.aborted && fatalError) throw fatalError;
+          if (attempt >= CHUNK_MAX_ATTEMPTS || !isRetryableChunkError(error)) {
+            fatalError ??= error;
+            batchController.abort();
+            throw fatalError;
+          }
+          emitProgress(true);
+          await waitRetryDelay(attempt === 1 ? 1000 : 2500, batchController.signal);
+        }
+      }
+    }
+  };
+
+  try {
+    const workerCount = Math.min(CHUNK_CONCURRENCY, pendingIndices.length);
+    if (workerCount > 0) {
+      const results = await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
+      if (fatalError) throw fatalError;
+      const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (rejected) throw rejected.reason;
+    }
+    signal.throwIfAborted();
+    onProgress(1, { loadedBytes: totalBytes, totalBytes, bytesPerSecond: null, uploadId: session.uploadId });
+    return await requestJson<UploadReceipt>("POST", `${sessionUrl}/complete`, {
+      expectedRevision: input.expectedRevision,
+    }, undefined, signal);
+  } finally {
+    signal.removeEventListener("abort", propagateAbort);
+    signal.removeEventListener("abort", cleanupOnAbort);
+  }
+}
+
+function uploadFile(
+  conversationId: string,
+  input: Omit<UploadForm, "file"> & { file: File },
+  signal: AbortSignal,
+  onProgress: (fraction: number, metrics?: UploadProgressMetrics) => void,
+): Promise<UploadReceipt> {
+  if (input.file.size > CHUNK_UPLOAD_THRESHOLD_BYTES) {
+    return uploadChunkedFile(conversationId, input, signal, onProgress);
+  }
+  return uploadSingleFile(conversationId, input, signal, onProgress);
 }
 
 // 多处预览共用同一条在途读取；成功内容仍由工作台按准确修订保存，失败后可重新请求。
@@ -202,6 +537,7 @@ function readBudgetSummary(conversationId: string | null): Promise<BudgetSummary
 export const agentApi = {
   newCommandId,
   uploadFile,
+  cancelUploadSession,
   createSubtitleTrack: (workId: string, input: CreateSubtitleTrack) =>
     requestJson<SubtitleReceipt>("POST", `/api/agent/v1/works/${encodeURIComponent(workId)}/subtitle-tracks`, input),
   saveSubtitleRevision: (artifactId: string, input: SaveSubtitleRevision) =>

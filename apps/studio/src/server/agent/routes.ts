@@ -8,6 +8,7 @@ import { maxEventSeq, minEventSeq } from "./event-log.js";
 import { requireConversation } from "./conversation-store.js";
 import { newAgentId } from "./util.js";
 import { createReadStream, statSync } from "node:fs";
+import type { Readable } from "node:stream";
 import { extractVideoFrames, InvalidVideoFile } from "./media-probe.js";
 
 // /api/agent/v1 的路由与传输层：自鉴权（不依赖旧 app.ts 的 {error} 钩子）、
@@ -41,7 +42,11 @@ const inlineMedia = new Map([
 ]);
 
 declare module "fastify" {
-  interface FastifyContextConfig { frameUpload?: boolean }
+  interface FastifyContextConfig {
+    frameUpload?: boolean;
+    frameUploadChunk?: boolean;
+    frameUploadDelete?: boolean;
+  }
   interface FastifyRequest {
     agentOwnerId?: string;
   }
@@ -54,6 +59,8 @@ export function mutationOriginError(request: FastifyRequest, uiOrigin: string): 
 
 export async function agentRoutes(app: FastifyInstance, options: AgentPluginOptions): Promise<void> {
   await app.register(multipart, { limits: uploadLimits });
+  // 分片二进制直通流式写盘，不经内存整包缓冲；仅 frameUploadChunk 路由在 onRequest 放行该 MIME。
+  app.addContentTypeParser("application/octet-stream", (_request, payload, done) => done(null, payload));
   const streams = new Set<() => void>();
   const posters = new Map<string, Buffer>();
   const pendingPosters = new Map<string, Promise<Buffer>>();
@@ -76,8 +83,14 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   };
 
   const guardMutation = (request: FastifyRequest): void => {
-    const type = request.routeOptions.config.frameUpload ? "multipart/form-data" : "application/json";
-    if (request.headers["content-type"]?.split(";")[0]?.trim() !== type) throw new AgentError("INVALID_INPUT", `请使用 ${type} 请求正文。`);
+    if (!request.routeOptions.config.frameUploadDelete) {
+      const type = request.routeOptions.config.frameUpload
+        ? "multipart/form-data"
+        : request.routeOptions.config.frameUploadChunk
+          ? "application/octet-stream"
+          : "application/json";
+      if (request.headers["content-type"]?.split(";")[0]?.trim() !== type) throw new AgentError("INVALID_INPUT", `请使用 ${type} 请求正文。`);
+    }
     const rejection = mutationOriginError(request, options.uiOrigin);
     if (rejection) throw rejection;
   };
@@ -98,14 +111,15 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   });
 
   app.setErrorHandler((error, request, reply) => {
-    if (request.routeOptions.config.frameUpload && (request.raw.aborted || reply.raw.destroyed)) return reply.hijack();
+    const isUploadStream = Boolean(request.routeOptions.config.frameUpload || request.routeOptions.config.frameUploadChunk);
+    if (isUploadStream && (request.raw.aborted || reply.raw.destroyed)) return reply.hijack();
     const requestId = newAgentId("req");
     if (error instanceof AgentError) {
       return reply.code(error.statusCode).send({ ...error.toPayload(), requestId });
     }
     const status = error instanceof Error && "statusCode" in error ? error.statusCode : undefined;
     if (status === 400 || status === 413 || status === 415) {
-      return reply.code(400).send({ ...new AgentError("INVALID_INPUT", request.routeOptions.config.frameUpload ? "上传字段或文件超出允许范围。" : "请求正文不是有效的 JSON 或超过允许大小。").toPayload(), requestId });
+      return reply.code(400).send({ ...new AgentError("INVALID_INPUT", isUploadStream ? "上传字段或文件超出允许范围。" : "请求正文不是有效的 JSON 或超过允许大小。").toPayload(), requestId });
     }
     request.log.error(error, "agent route failure");
     return reply.code(503).send({
@@ -296,6 +310,60 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
       return reply.code(201).send(receipt);
     } finally { reply.raw.off("close", close); }
   });
+
+  app.post<{ Params: { conversationId: string } }>("/conversations/:conversationId/upload-sessions", async (request, reply) => {
+    const session = await service.initUploadSession(requireOwner(request), request.params.conversationId, body(request));
+    return reply.code(201).send(session);
+  });
+
+  app.put<{ Params: { conversationId: string; uploadId: string; chunkIndex: string } }>(
+    "/conversations/:conversationId/upload-sessions/:uploadId/chunks/:chunkIndex",
+    { config: { frameUploadChunk: true } },
+    async (request, reply) => {
+      const controller = new AbortController();
+      const close = () => { if (!reply.raw.writableEnded) controller.abort(); };
+      reply.raw.once("close", close);
+      try {
+        const result = await service.uploadSessionChunk(
+          requireOwner(request),
+          request.params.conversationId,
+          request.params.uploadId,
+          request.params.chunkIndex,
+          request.body as Readable,
+          controller.signal,
+        );
+        return reply.code(200).send(result);
+      } finally { reply.raw.off("close", close); }
+    },
+  );
+
+  app.post<{ Params: { conversationId: string; uploadId: string } }>(
+    "/conversations/:conversationId/upload-sessions/:uploadId/complete",
+    async (request, reply) => {
+      const controller = new AbortController();
+      const close = () => { if (!reply.raw.writableEnded) controller.abort(); };
+      reply.raw.once("close", close);
+      try {
+        const receipt = await service.completeUploadSession(
+          requireOwner(request),
+          request.params.conversationId,
+          request.params.uploadId,
+          body(request),
+          controller.signal,
+        );
+        return reply.code(201).send(receipt);
+      } finally { reply.raw.off("close", close); }
+    },
+  );
+
+  app.delete<{ Params: { conversationId: string; uploadId: string } }>(
+    "/conversations/:conversationId/upload-sessions/:uploadId",
+    { config: { frameUploadDelete: true } },
+    async (request, reply) => {
+      await service.cancelUploadSession(requireOwner(request), request.params.conversationId, request.params.uploadId);
+      return reply.code(204).send();
+    },
+  );
 
   app.post("/requests/:requestId/stop", async (request, reply) => {
     const params = request.params as { requestId: string };

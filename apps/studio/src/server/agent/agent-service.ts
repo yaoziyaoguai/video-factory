@@ -6,9 +6,17 @@ import {subtitleText} from "./subtitle-track.js";
 import {frozenEdit,readTimeline,remixIntent} from "./remix.js";
 import type {CreateSubtitleTrack,SaveSubtitleRevision,RemixCommand,LocalCreationReceipt} from "../../shared/agent/generated/contracts.js";
 import { videoImageSlots } from "./video-image-inputs.js";
+import type { Readable } from "node:stream";
 import type { Multipart } from "@fastify/multipart";
 import type { ProductionBlobs } from "./production-blobs.js";
-import { uploadConversationMedia, resolveUploads } from "./conversation-uploads.js";
+import {
+  cancelUploadSession,
+  completeUploadSession,
+  initUploadSession,
+  resolveUploads,
+  uploadConversationMedia,
+  uploadSessionChunk,
+} from "./conversation-uploads.js";
 import type { MediaRetention } from "./media-retention.js";
 import {
   readProviderConnections, saveProviderConnection, listAvailableProviderModels, probeProviderConnection,
@@ -1425,6 +1433,26 @@ export class AgentService {
   uploadMedia(ownerId: string, conversationId: string, parts: AsyncIterableIterator<Multipart>, signal: AbortSignal) {
     if (!this.options.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "本入口未配置素材存储。");
     return uploadConversationMedia(this.options.db, this.options.blobs, this.options.clock, this.options.hub, ownerId, conversationId, parts, signal);
+  }
+
+  initUploadSession(ownerId: string, conversationId: string, input: unknown) {
+    if (!this.options.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "本入口未配置素材存储。");
+    return initUploadSession(this.options.db, this.options.blobs, this.options.clock, ownerId, conversationId, input);
+  }
+
+  uploadSessionChunk(ownerId: string, conversationId: string, uploadId: string, chunkIndex: string, stream: Readable, signal: AbortSignal) {
+    if (!this.options.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "本入口未配置素材存储。");
+    return uploadSessionChunk(this.options.db, this.options.blobs, ownerId, conversationId, uploadId, chunkIndex, stream, signal);
+  }
+
+  completeUploadSession(ownerId: string, conversationId: string, uploadId: string, input: unknown, signal: AbortSignal) {
+    if (!this.options.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "本入口未配置素材存储。");
+    return completeUploadSession(this.options.db, this.options.blobs, this.options.clock, this.options.hub, ownerId, conversationId, uploadId, input, signal);
+  }
+
+  cancelUploadSession(ownerId: string, conversationId: string, uploadId: string) {
+    if (!this.options.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "本入口未配置素材存储。");
+    return cancelUploadSession(this.options.blobs, ownerId, conversationId, uploadId);
   }
 
   readBlob(ownerId: string, blobId: string) {

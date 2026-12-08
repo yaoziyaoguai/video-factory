@@ -170,6 +170,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setRevisionCache(revisionStore.remember(id, revisions));
   }, [revisionStore]);
   const [drafts, setDrafts] = useState<Record<string, DraftState> & { new: DraftState }>(() => ({ new: loadDraft("new", storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
+  // 素材上传中允许用户先按发送/Enter 预约「上传完成后自动发送」，按会话隔离。
+  const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, boolean>>({});
   // 流式文本下沉（审计第三阶段）：父级只跟踪回合身份（每回合至多两次状态变更），
   // 增量文本经 sink 进子组件，避免每个 delta 重渲染整个工作台。
   const [streamingRequestId, setStreamingRequestId] = useState<string | null>(null);
@@ -973,6 +975,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const updateDraft = (update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null), immediate = true) =>
     updateDraftFor(draftId, update, immediate);
   const pendingFiles = uploads.entries.filter(job => job.owner === draftId);
+  const hasSelectedFiles = pendingFiles.some(job => job.phase === "selected");
+  const hasFailedFiles = pendingFiles.some(job => job.phase === "failed");
+  const onlyUploadingPending = pendingFiles.length > 0 && pendingFiles.every(job => job.phase === "uploading" || job.phase === "queued");
+  const autoSendArmed = Boolean(autoSendDrafts[draftId]);
+  const disarmAutoSend = (id: string) => setAutoSendDrafts(current => {
+    if (!current[id]) return current;
+    const next = { ...current };
+    delete next[id];
+    return next;
+  });
   const attachFiles = (files: File[]) => {
     if (sending.current.has(draftId) || files.length === 0) return;
     if ((currentDraft.uploads?.length ?? 0) + pendingFiles.length + files.length > 24) {
@@ -989,6 +1001,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       cancelDraftSave("new"); cancelDraftSave(created.id);
       saveDraft(created.id, draft, storageOwner); clearDraft("new", storageOwner);
       return { ...current, [created.id]: draft, new: { text: "", targetArtifactId: null, targetRevisionId: null } };
+    });
+    setAutoSendDrafts(current => {
+      if (!current.new) return current;
+      const next = { ...current, [created.id]: true };
+      delete next.new;
+      return next;
     });
     if (!activeId.current) {
       preserveSkillOnDraftCreate.current = true;
@@ -1187,8 +1205,21 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (sendingNow || sending.current.has(conversationId ?? "new")) return;
     if (skillMutation) { setActionError("Skill 目录正在更新，完成后再发送。聊天草稿已保留。"); return; }
     const draft = currentDraft;
+    if (!retry && mode === "new" && pendingFiles.length > 0) {
+      if (onlyUploadingPending && (draft.text.trim() || draft.uploads?.length) && !(conversationId && pendingSend[conversationId])) {
+        setActionError("");
+        setAutoSendDrafts(current => (current[draftId] ? current : { ...current, [draftId]: true }));
+        return;
+      }
+      if (hasSelectedFiles && draft.text.trim()) {
+        setActionError("有待确认上传的素材：请先点击上方「确认拥有或获准使用，上传」，或移除素材后再发送。");
+      } else if (hasFailedFiles && draft.text.trim()) {
+        setActionError("有上传失败的素材：请点击上方「重试上传」或「移除失败文件」后再发送。");
+      }
+      return;
+    }
     if (!retry && ((!draft.text.trim() && !(mode === "new" && draft.uploads?.length))
-      || (mode === "new" && pendingFiles.length) || (conversationId && pendingSend[conversationId]))) return;
+      || (conversationId && pendingSend[conversationId]))) return;
     // 用户提交瞬间预热审阅舞台与 review-workspace.css，不阻塞首屏 /agent 打开，但在首个交付前就绪。
     preloadWorkStageSurface();
     let id = conversationId;
@@ -1265,6 +1296,24 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (activeId.current === id) setActionError(error instanceof Error ? error.message : "发送结果未确认，请重试上次发送。");
     } finally { sending.current.delete(id); setSendingNow(false); }
   };
+
+  // 任一会话出现上传失败或新增未确认文件时撤回自动发送预约，避免丢掉视频附件只发纯文字。
+  useEffect(() => {
+    setAutoSendDrafts(current => {
+      const armedIds = Object.keys(current);
+      if (!armedIds.length) return current;
+      let changed = false;
+      const next = { ...current };
+      for (const id of armedIds) {
+        const jobs = uploads.entries.filter(job => job.owner === id);
+        if (jobs.some(job => job.phase === "failed" || job.phase === "selected")) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [uploads.entries]);
 
   // 候选采用沿用普通会话请求；准确引用藏在可读链接里，独立命令不消费输入框或 Skill 草稿。
   const adoptMaterial = async (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number): Promise<boolean> => {
@@ -1598,6 +1647,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     });
   }, [conversationId, selection, openRevision, openArtifactHead?.revisionId, page, inspectedRun]);
   const canSend = model?.availability === "configured";
+  // 预约了「上传完成后自动发送」的当前会话，在待上传队列清零且全部入库后自动触发发送。
+  useEffect(() => {
+    if (!autoSendArmed || pendingFiles.length > 0) return;
+    if (!canSend || Boolean(skillMutation) || sendingNow || (conversationId && pendingSend[conversationId])) return;
+    disarmAutoSend(draftId);
+    if (currentDraft.text.trim() || currentDraft.uploads?.length) {
+      void sendMessage("new");
+    }
+  }, [autoSendArmed, pendingFiles.length, draftId, canSend, skillMutation, sendingNow, conversationId, pendingSend, currentDraft.text, currentDraft.uploads?.length]);
   const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(conversationId && pendingSend[conversationId]) || Boolean(view.activeRequestId);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
@@ -1928,8 +1986,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {currentDraft.uploads?.length || pendingFiles.length ? <Suspense fallback={null}>
                 <UploadChips attachments={currentDraft.uploads} pending={pendingFiles}
                   onRemove={attachment => updateDraft(draft => ({ uploads: draft.uploads!.filter(item => item.source.revisionId !== attachment.source.revisionId) }))}
-                  onCancel={uploads.remove} onConfirm={() => void confirmUploads()} />
+                  onCancel={id => { disarmAutoSend(draftId); uploads.remove(id); }}
+                  onClearFailed={() => { disarmAutoSend(draftId); uploads.removeFailed(draftId); }}
+                  onConfirm={() => void confirmUploads()} />
               </Suspense> : null}
+              {autoSendArmed && onlyUploadingPending ? <div className="agent-config-note agent-autosend-note" role="status">
+                <span>已预约：素材上传完成后自动发送本条消息。</span>
+                <button type="button" className="agent-text-link" onClick={() => disarmAutoSend(draftId)}>取消自动发送</button>
+              </div> : null}
               {matchedSlashSkills.length ? <motion.div className="agent-slash-menu" role="listbox" aria-label="快捷选择 Skill" initial={{ y: 6, scale: 0.985 }} animate={{ y: 0, scale: 1 }} transition={{ type: "spring", stiffness: 520, damping: 36 }}>
                 <div className="agent-slash-header"><span>指定本轮 Skill</span><small>↑↓ 选择 · Enter 确认 · Esc 关闭</small></div>
                 {matchedSlashSkills.map((skill, index) => <button key={skill.id} type="button" role="option" aria-selected={index === activeSlashIndex} className={`agent-slash-option${skillId === skill.id ? " active" : ""}${index === activeSlashIndex ? " highlighted" : ""}`} onMouseEnter={() => setSlashIndex(index)} onMouseDown={event => event.preventDefault()} onClick={() => selectSlashSkill(skill.id)}>
@@ -1969,7 +2033,23 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     onChange={event => { if (event.target.files) attachFiles(Array.from(event.target.files)); event.target.value = ""; }} />
                   <button type="button" className="agent-library-picker-trigger" aria-label="上传素材" title="上传素材，也可拖入文件或粘贴截图"
                     disabled={sendingNow} onClick={() => filePicker.current?.click()}><Paperclip aria-hidden="true" />上传素材</button></div>
-                  <div className="agent-send-actions">{view.activeRequestId ? <button type="button" disabled={!!currentDraft.proposalId || Boolean(skillMutation) || !currentDraft.text.trim() || sendingNow || !!pendingSend[conversationId!]} onClick={() => void sendMessage("steer")} title={activeWork ? `补充正在处理的「${activeWork.title}」` : "补充当前正在处理的请求"}>{activeWork ? `补充「${activeWork.title}」` : "补充当前请求"}</button> : null}<button className="agent-send" data-queued={Boolean(view.activeRequestId) || undefined} type="button" aria-label={view.activeRequestId ? "排队发送" : "发送"} title={view.activeRequestId ? "等待当前请求完成后处理" : "发送"} onClick={() => void sendMessage()} disabled={!canSend || Boolean(skillMutation) || (!currentDraft.text.trim() && !currentDraft.uploads?.length) || pendingFiles.length > 0 || sendingNow || !!pendingSend[conversationId!]}>{view.activeRequestId ? <span>排队</span> : null}<ArrowUp /></button></div>
+                  {(() => {
+                    const canAutoSendWhileUploading = onlyUploadingPending && Boolean(currentDraft.text.trim() || currentDraft.uploads?.length);
+                    const sendLabel = canAutoSendWhileUploading
+                      ? (autoSendArmed ? "已预约上传后自动发送" : "上传完成后自动发送")
+                      : view.activeRequestId ? "排队发送" : "发送";
+                    const sendTitle = canAutoSendWhileUploading
+                      ? (autoSendArmed ? "素材上传完成后将自动发送" : "先预约，素材上传完成后自动发送")
+                      : view.activeRequestId ? "等待当前请求完成后处理" : "发送";
+                    const sendDisabled = !canSend
+                      || Boolean(skillMutation)
+                      || (!currentDraft.text.trim() && !currentDraft.uploads?.length)
+                      || (pendingFiles.length > 0 && !canAutoSendWhileUploading)
+                      || (canAutoSendWhileUploading && autoSendArmed)
+                      || sendingNow
+                      || !!pendingSend[conversationId!];
+                    return <div className="agent-send-actions">{view.activeRequestId ? <button type="button" disabled={!!currentDraft.proposalId || Boolean(skillMutation) || !currentDraft.text.trim() || sendingNow || !!pendingSend[conversationId!]} onClick={() => void sendMessage("steer")} title={activeWork ? `补充正在处理的「${activeWork.title}」` : "补充当前正在处理的请求"}>{activeWork ? `补充「${activeWork.title}」` : "补充当前请求"}</button> : null}<button className="agent-send" data-queued={Boolean(view.activeRequestId || canAutoSendWhileUploading) || undefined} type="button" aria-label={sendLabel} title={sendTitle} onClick={() => void sendMessage()} disabled={sendDisabled}>{canAutoSendWhileUploading ? <span>{autoSendArmed ? "待上传" : "传完发"}</span> : view.activeRequestId ? <span>排队</span> : null}<ArrowUp /></button></div>;
+                  })()}
                 </div>
               </div>
               {canSend ? <div className="agent-composer-footer-meta">
@@ -1987,7 +2067,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     {canManage ? <button type="button" className="agent-text-link agent-composer-models-link" onClick={() => setPage("models")}>模型配置</button> : null}
                   </div>;
                 })() : null}
-                <span id="agent-composer-hint" className="agent-composer-hint">Enter {view.activeRequestId ? "排队发送" : "发送"} · Shift + Enter 换行</span>
+                <span id="agent-composer-hint" className="agent-composer-hint">{onlyUploadingPending ? (autoSendArmed ? "素材上传完成后自动发送 · Shift + Enter 换行" : "素材上传中 · Enter 传完后自动发送 · Shift + Enter 换行") : `Enter ${view.activeRequestId ? "排队发送" : "发送"} · Shift + Enter 换行`}</span>
               </div> : <div id="agent-composer-hint" className="agent-config-note" role="status">{canManage ? <>可以先写草稿，发送前请<button className="agent-text-link" type="button" onClick={() => setPage("models")}>配置文本模型</button>。</> : bootstrap ? "可以先写草稿，请联系管理员配置文本模型后发送。" : "可以先写草稿。"}</div>}
               {conversationId && pendingSend[conversationId] && !sendingNow ? <button type="button" className="agent-retry-send" onClick={() => void sendMessage("new", true)}>重试上次发送（保留原请求）</button> : null}
             </footer>

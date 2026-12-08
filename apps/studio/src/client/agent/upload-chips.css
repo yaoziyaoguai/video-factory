@@ -67,6 +67,7 @@
 .agent-upload-caption small {
   color: var(--frame-muted);
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 .agent-upload-remove {
   margin-left: auto;
@@ -93,8 +94,23 @@
   margin-top: 4px;
   accent-color: var(--frame-accent);
 }
-.agent-uploads .agent-upload-consent {
+.agent-upload-slow-hint {
+  margin: 4px 0 0;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--frame-amber-tint);
+  color: var(--frame-amber);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.agent-upload-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   margin-top: 6px;
+}
+.agent-uploads .agent-upload-consent {
   padding: 5px 10px;
   border-radius: var(--radius-xs);
   background: var(--frame-cta-bg);
@@ -105,6 +121,18 @@
 }
 .agent-uploads .agent-upload-consent:hover {
   background: var(--frame-cta-hover);
+}
+.agent-uploads .agent-upload-secondary {
+  padding: 5px 10px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-xs);
+  background: var(--frame-soft);
+  color: var(--frame-ink);
+  font-size: 12px;
+  font-weight: 500;
+}
+.agent-uploads .agent-upload-secondary:hover {
+  background: var(--frame-active);
 }
 .agent-uploads [data-upload-state="failed"] small {
   color: var(--frame-danger);
