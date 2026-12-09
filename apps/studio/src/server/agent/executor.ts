@@ -247,7 +247,11 @@ export class ConversationRunner {
       this.modelProgressLabel = null;
       this.reportModelProgress("等待模型响应");
     }
-    if (event.type === "message_start" && event.message.role === "assistant") this.replaceDelta = true;
+    if (event.type === "message_start" && event.message.role === "assistant") {
+      this.replaceDelta = true;
+      this.stepStreamedText = false;
+      this.stepToolCalls = 0;
+    }
     if (event.type === "message_update" && !current.abortReason) {
       const delta = event.assistantMessageEvent;
       if (delta.type === "thinking_start") this.reportModelProgress("分析下一步");
@@ -255,6 +259,7 @@ export class ConversationRunner {
       if (delta.type === "toolcall_start") this.reportModelProgress("准备工具操作");
     }
     if (!current.abortReason && (event.type === "tool_execution_start" || event.type === "tool_execution_end")) {
+      if (event.type === "tool_execution_start") this.stepToolCalls += 1;
       const label = toolLabel!;
       const prior = this.progressSteps.find(step => step.id === event.toolCallId);
       const candidate: unknown = event.type === "tool_execution_start"
@@ -271,7 +276,10 @@ export class ConversationRunner {
       this.reportProgress(event.type === "tool_execution_start" ? "tool_running" : event.isError ? "tool_failed" : "tool_completed", label, workId);
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta" && !current.abortReason) {
-      if (event.assistantMessageEvent.delta.length > 0) this.streamedText = true;
+      if (event.assistantMessageEvent.delta.length > 0) {
+        this.streamedText = true;
+        this.stepStreamedText = true;
+      }
       this.options.hub.emitDelta(this.conversationId, {
         requestId, messageId: `msg-${requestId.slice(4)}`,
         sequence: this.deltaSequences.get(requestId) ?? 0, text: event.assistantMessageEvent.delta,
@@ -328,6 +336,8 @@ export class ConversationRunner {
   }
   private compactionFailed = false;
   private streamedText = false;
+  private stepStreamedText = false;
+  private stepToolCalls = 0;
   private assistantEnd: { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null = null;
   /** 本回合最近一次原生边界事件（失败归因用；见 onSessionEvent 顶部说明）。 */
   private lastNativeBoundary: { type: string; at: number } | null = null;
@@ -499,6 +509,7 @@ export class ConversationRunner {
     const conversation = getConversation(this.options.db, request.owner_id, this.conversationId)!;
     this.current = { requestId: request.id, epoch, abortReason: null };
     this.assistantEnd = null; this.contextSequence = 0; this.compactionFailed = false; this.streamedText = false;
+    this.stepStreamedText = false; this.stepToolCalls = 0;
     this.progressSequence = 0; this.progressSteps = []; this.replaceDelta = true;
     this.lastNativeBoundary = null;
     const timing = this.nativeTiming = turnDiagnostics.hasSubscribers ? new NativeTurnTiming() : null;
@@ -598,44 +609,94 @@ export class ConversationRunner {
             const promptStarted = performance.now();
             timing?.startPrompt(promptStarted);
             try {
-              for (let attempt = 0; ; attempt += 1) {
+              let useContinuation = false;
+              let stepRetryCount = 0;
+              let lastStepToolCount = 0;
+              let totalRecoveries = 0;
+              const maxTotalRecoveries = retryPolicy.maxRetries + 3;
+              for (;;) {
                 thrownErrorMessage = undefined;
                 let thrownError: unknown = null;
+                this.stepStreamedText = false;
+                this.stepToolCalls = 0;
                 try {
-                  await session.prompt(promptText, promptOptions);
+                  if (useContinuation) {
+                    await session.agent.continue();
+                  } else {
+                    await session.prompt(promptText, promptOptions);
+                  }
                 } catch (error) {
                   thrownError = error;
                   thrownErrorMessage = error instanceof Error ? error.message : undefined;
                 }
+                const currentToolCount = this.toolCallCounts.get(request.id) ?? 0;
+                if (currentToolCount > lastStepToolCount) {
+                  lastStepToolCount = currentToolCount;
+                  stepRetryCount = 0;
+                }
                 const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
                 const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
                 const stopRequested = Boolean(this.freshRequest(request.id)?.stop_requested);
-                const hadSideEffects = (this.toolCallCounts.get(request.id) ?? 0) > 0
+                const noPendingSteer = this.pendingSteerSources.length === 0
+                  && this.steering.size === 0
+                  && this.holder.current?.actionSourceMessageId === request.message_id;
+                const hadSideEffects = currentToolCount > 0
                   || this.streamedText
                   || Boolean(end?.text.trim())
-                  || this.pendingSteerSources.length > 0
-                  || this.steering.size > 0
-                  || this.holder.current?.actionSourceMessageId !== request.message_id;
+                  || !noPendingSteer;
+                const stepHadNoOutput = this.stepToolCalls === 0 && !this.stepStreamedText;
                 const rawError = end?.stopReason === "error" ? end.errorMessage : thrownErrorMessage;
-                const transientCategory = !selfAborted && !stopRequested && !hadSideEffects
+                const failureCategory = !selfAborted && !stopRequested
                   ? classifyProviderFailure(rawError)?.category
                   : undefined;
-                const isRetryableTransient = transientCategory === "upstream_unavailable" || transientCategory === "rate_limited";
-                if (isRetryableTransient) {
-                  // 零输出且零工具调用的瞬时上游故障：先把失败尝试从 Pi 会话树回卷，避免污染重试与后续上下文。
-                  await rewindPreOutputAttempt(session, leafBeforePrompt);
+                const isRecoverableCategory = failureCategory === "upstream_unavailable"
+                  || failureCategory === "rate_limited"
+                  || failureCategory === "network_interrupted"
+                  || failureCategory === "malformed_tool_call";
+                const maxStepRetries = failureCategory === "malformed_tool_call"
+                  ? Math.min(2, retryPolicy.maxRetries)
+                  : retryPolicy.maxRetries;
+                const canRetryPreOutput = !hadSideEffects && isRecoverableCategory;
+                const canContinueMidTurn = hadSideEffects
+                  && noPendingSteer
+                  && stepHadNoOutput
+                  && isRecoverableCategory
+                  && (
+                    failureCategory === "malformed_tool_call"
+                    || failureCategory === "network_interrupted"
+                    || ((failureCategory === "upstream_unavailable" || failureCategory === "rate_limited")
+                      && this.freshRequest(request.id)?.delivery_closed === 0)
+                  );
+                if (canRetryPreOutput || canContinueMidTurn) {
+                  const rewound = canRetryPreOutput
+                    ? (await rewindPreOutputAttempt(session, leafBeforePrompt), true)
+                    : await rewindTrailingFailedStep(session, leafBeforePrompt);
                   if (this.currentAbortReason() === "timeout") {
                     preOutputRetryTimedOut = true;
                     preOutputRetryError = rawError;
                     break;
                   }
-                  if (attempt < retryPolicy.maxRetries) {
-                    const delayMs = retryPolicy.delaysMs[Math.min(attempt, retryPolicy.delaysMs.length - 1)] ?? 2000;
+                  if (rewound && stepRetryCount < maxStepRetries && totalRecoveries < maxTotalRecoveries) {
+                    const baseDelayMs = retryPolicy.delaysMs[Math.min(stepRetryCount, retryPolicy.delaysMs.length - 1)] ?? 2000;
+                    const delayMs = failureCategory === "malformed_tool_call" ? Math.min(baseDelayMs, 800) : baseDelayMs;
+                    stepRetryCount += 1;
+                    totalRecoveries += 1;
                     const waitSec = Math.max(1, Math.round(delayMs / 1000));
-                    const reasonLabel = transientCategory === "rate_limited" ? "文本模型触发限流" : "文本模型上游繁忙";
+                    const reasonLabel = failureCategory === "malformed_tool_call"
+                      ? "模型工具调用格式异常"
+                      : failureCategory === "network_interrupted"
+                        ? "文本模型连接中途断开"
+                        : failureCategory === "rate_limited"
+                          ? "文本模型触发限流"
+                          : "文本模型上游繁忙";
+                    const actionLabel = canContinueMidTurn ? "自动继续" : "自动重试";
                     this.modelProgressLabel = null;
-                    this.reportModelProgress(`${reasonLabel}，${waitSec} 秒后自动重试（第 ${attempt + 1}/${retryPolicy.maxRetries} 次）`);
-                    process.emitWarning(`agent turn ${request.id} 上游瞬时不可用 [category=${transientCategory}]，${delayMs}ms 后自动重试 (${attempt + 1}/${retryPolicy.maxRetries})`);
+                    this.reportModelProgress(
+                      delayMs >= 1000
+                        ? `${reasonLabel}，${waitSec} 秒后${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`
+                        : `${reasonLabel}，正在${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`,
+                    );
+                    process.emitWarning(`agent turn ${request.id} ${canContinueMidTurn ? "步骤" : "上游"}瞬时异常 [category=${failureCategory}]，${delayMs}ms 后${actionLabel} (${stepRetryCount}/${maxStepRetries})`);
                     const waited = await this.sleepRetry(delayMs);
                     if (!waited || this.currentAbortReason() || this.freshRequest(request.id)?.stop_requested) {
                       if (this.currentAbortReason() === "timeout") {
@@ -644,11 +705,18 @@ export class ConversationRunner {
                       }
                       break;
                     }
-                    this.assistantEnd = null;
-                    this.streamedText = false;
+                    if (canContinueMidTurn) {
+                      const priorText = end?.text ?? "";
+                      this.assistantEnd = priorText ? { text: priorText, stopReason: "toolUse" } : null;
+                      useContinuation = true;
+                    } else {
+                      this.assistantEnd = null;
+                      this.streamedText = false;
+                      useContinuation = false;
+                    }
                     this.replaceDelta = true;
                     this.modelProgressLabel = null;
-                    this.reportModelProgress(`正在自动重试（第 ${attempt + 1}/${retryPolicy.maxRetries} 次）`);
+                    this.reportModelProgress(`正在${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`);
                     continue;
                   }
                 }
@@ -775,7 +843,8 @@ export class ConversationRunner {
       return replay() ? "applied" : "not_running";
     }
     const session = this.session;
-    const live = () => this.current?.requestId === requestId && !this.current.abortReason && session?.isStreaming === true;
+    const live = () => this.current?.requestId === requestId && !this.current.abortReason
+      && (session?.isStreaming === true || session?.agent.state.isStreaming === true);
     if (!session || !live()) return "not_running";
     const admit = async (): Promise<"applied" | "not_running"> => {
       let messageId: string | undefined;
@@ -856,6 +925,28 @@ async function rewindPreOutputAttempt(session: AgentSession, leafBeforePrompt: s
   await session.navigateTree(addedUser.id);
 }
 
+// 工具续轮中某次模型调用在零输出、零新工具调用时失败（如 MALFORMED_FUNCTION_CALL / 流中断 / 503）：
+// 仅回卷末尾这条失败的 assistant(error) 节点到紧邻的 toolResult，绝不重跑已提交的前序工具。
+async function rewindTrailingFailedStep(session: AgentSession, leafBeforePrompt: string | null): Promise<boolean> {
+  if (session.isStreaming || session.agent.state.isStreaming || session.isCompacting) return false;
+  const branch = session.sessionManager.getBranch();
+  const startIdx = leafBeforePrompt === null
+    ? 0
+    : branch.findIndex(entry => entry.id === leafBeforePrompt) + 1;
+  if (leafBeforePrompt !== null && startIdx === 0) return false;
+  if (branch.length <= startIdx) return false;
+  const leaf = branch[branch.length - 1];
+  if (!leaf || leaf.type !== "message" || leaf.message.role !== "assistant" || leaf.message.stopReason !== "error") return false;
+  const hasVisibleOutputOrTool = leaf.message.content.some(block =>
+    block.type === "toolCall" || (block.type === "text" && block.text.trim().length > 0),
+  );
+  if (hasVisibleOutputOrTool || !leaf.parentId) return false;
+  const parent = session.sessionManager.getEntry(leaf.parentId);
+  if (!parent || parent.type !== "message" || parent.message.role !== "toolResult") return false;
+  const result = await session.navigateTree(parent.id);
+  return !result.cancelled;
+}
+
 // 原生用户消息的文本形状（string 或内容块）；只用于把 steering 文本匹配回已持久化消息。
 function userMessageText(message: { content: unknown }): string {
   const content = message.content;
@@ -875,6 +966,7 @@ export interface ClassifiedProviderFailure {
     | "upstream_unavailable"
     | "context_too_long"
     | "content_filtered"
+    | "malformed_tool_call"
     | "bad_request"
     | "network_interrupted";
   notice: string;
@@ -922,6 +1014,12 @@ export function classifyProviderFailure(providerError: string | undefined): Clas
     return {
       category: "content_filtered",
       notice: "本回合执行失败（内容触发上游模型安全策略拦截），已提交的内容保持不变；请调整表述后重试。",
+    };
+  }
+  if (/MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL|TOO_MANY_TOOL_CALLS/i.test(text)) {
+    return {
+      category: "malformed_tool_call",
+      notice: "本回合执行失败（文本模型生成的工具调用格式异常），已提交的内容保持不变；请重试本轮或切换备选文本模型。",
     };
   }
   if (/(?:^|\D)400(?:\D|$)|INVALID_ARGUMENT|invalid[_\s-]?request|bad[_\s-]?request|thought_signature|reasoning_content/i.test(text)) {

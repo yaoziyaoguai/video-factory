@@ -237,28 +237,7 @@ export class PiRuntimeHost {
             return { ...payload, tools: [...(payload.tools ?? []), { type: "web_search" }] };
           }
           if (ctx.model?.api === "google-generative-ai") {
-            // 仅对跨模型或旧兼容层遗留的无签名历史 functionCall 补 Google 官方哨兵值；
-            // 并行工具调用按 Google 规范仅首条携带签名，该 model 回合已有任一真实签名时原样保留。
-            const payload = event.payload as {
-              contents?: Array<{ role?: string; parts?: Array<{ functionCall?: unknown; thoughtSignature?: string }> }>;
-            };
-            if (!Array.isArray(payload.contents)) return;
-            let patched = false;
-            const contents = payload.contents.map(content => {
-              if (content?.role !== "model" || !Array.isArray(content.parts)) return content;
-              const isFunctionCallPart = (part: { functionCall?: unknown; thoughtSignature?: string } | undefined) =>
-                Boolean(part && typeof part === "object" && "functionCall" in part && part.functionCall);
-              const firstFcIndex = content.parts.findIndex(isFunctionCallPart);
-              if (firstFcIndex === -1) return content;
-              const alreadySigned = content.parts.some(part => isFunctionCallPart(part) && Boolean(part.thoughtSignature));
-              if (alreadySigned) return content;
-              patched = true;
-              const parts = content.parts.map((part, index) =>
-                index === firstFcIndex ? { ...part, thoughtSignature: "skip_thought_signature_validator" } : part,
-              );
-              return { ...content, parts };
-            });
-            if (patched) return { ...payload, contents };
+            return patchGoogleProviderPayload(event.payload as Record<string, unknown>);
           }
         });
         pi.on("context", async event => {
@@ -435,4 +414,180 @@ export class PiRuntimeHost {
     this.textProviders.clear();
     this.runtime = null;
   }
+}
+
+const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
+  "$schema",
+  "$id",
+  "$defs",
+  "definitions",
+  "allOf",
+  "if",
+  "then",
+  "else",
+  "not",
+  "dependentRequired",
+  "dependentSchemas",
+  "dependencies",
+  "pattern",
+  "format",
+  "minLength",
+  "maxLength",
+  "unevaluatedProperties",
+  "propertyNames",
+]);
+
+function jsonSchemaScalarType(value: unknown): "string" | "number" | "integer" | "boolean" | "null" | null {
+  if (value === null) return "null";
+  if (typeof value === "string") return "string";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "number") return Number.isInteger(value) ? "integer" : "number";
+  return null;
+}
+
+/**
+ * 将 Draft-2020-12 工具 Schema 净化为 Google Gemini 原生函数调用支持的子集：
+ * 展开本地 $ref、补齐 const/enum 缺失的 type、将 oneOf 归一为 anyOf，
+ * 并移除 allOf/if/then/else/not/dependentRequired/pattern 等易触发 MALFORMED_FUNCTION_CALL 的关键字；
+ * 本地严格契约校验仍由 beforeToolCall 与 BusinessTools 全量执行。
+ */
+export function sanitizeGeminiToolSchema(schema: unknown): unknown {
+  const rootDefs = schema && typeof schema === "object" && !Array.isArray(schema)
+    ? ((schema as Record<string, unknown>).$defs as Record<string, unknown> | undefined)
+    : undefined;
+
+  const visit = (node: unknown, stack: readonly string[]): unknown => {
+    if (Array.isArray(node)) return node.map(item => visit(item, stack));
+    if (node === null || typeof node !== "object") return node;
+    const record = node as Record<string, unknown>;
+    if (typeof record.$ref === "string") {
+      const match = /^#\/\$defs\/([A-Za-z0-9_]+)$/.exec(record.$ref);
+      const targetName = match?.[1];
+      if (targetName && rootDefs && Object.hasOwn(rootDefs, targetName) && !stack.includes(targetName)) {
+        return visit(rootDefs[targetName], [...stack, targetName]);
+      }
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (GEMINI_UNSUPPORTED_SCHEMA_KEYS.has(key) || key === "$ref") continue;
+      if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
+        // properties 的键是业务字段名（如 content.format），不是 JSON Schema 关键字，必须原样保留。
+        const props: Record<string, unknown> = {};
+        for (const [propName, propSchema] of Object.entries(value as Record<string, unknown>)) {
+          props[propName] = visit(propSchema, stack);
+        }
+        out.properties = props;
+        continue;
+      }
+      if (key === "const") {
+        const scalar = jsonSchemaScalarType(value);
+        if (scalar === "null") {
+          out.type = "null";
+        } else {
+          if (scalar && out.type === undefined) out.type = scalar;
+          out.enum = [value];
+        }
+        continue;
+      }
+      if ((key === "oneOf" || key === "anyOf") && Array.isArray(value)) {
+        const converted = value.map(item => visit(item, stack));
+        out.anyOf = Array.isArray(out.anyOf) ? [...out.anyOf, ...converted] : converted;
+        continue;
+      }
+      out[key] = visit(value, stack);
+    }
+    if (Array.isArray(out.enum) && out.enum.length > 0 && out.type === undefined) {
+      const firstType = jsonSchemaScalarType(out.enum[0]);
+      if (firstType && firstType !== "null" && out.enum.every(item => {
+        const itemType = jsonSchemaScalarType(item);
+        return itemType === firstType || (firstType === "integer" && itemType === "number") || (firstType === "number" && itemType === "integer");
+      })) {
+        out.type = out.enum.every(item => jsonSchemaScalarType(item) === "integer") ? "integer" : firstType === "integer" ? "number" : firstType;
+      }
+    }
+    return out;
+  };
+
+  return visit(schema, []);
+}
+
+function hasStructuredUnion(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasStructuredUnion);
+  if (node === null || typeof node !== "object") return false;
+  const record = node as Record<string, unknown>;
+  if (Array.isArray(record.anyOf) && record.anyOf.some(variant => {
+    if (!variant || typeof variant !== "object" || Array.isArray(variant)) return false;
+    const item = variant as Record<string, unknown>;
+    return item.type === "object" || item.type === "array" || item.properties !== undefined || item.items !== undefined;
+  })) {
+    return true;
+  }
+  return Object.values(record).some(hasStructuredUnion);
+}
+
+/**
+ * Google Gemini 原生请求发出前的线协议修正：
+ * 1) 为跨模型或旧兼容层遗留的无签名历史 functionCall 仅首条补 skip_thought_signature_validator（绝不覆盖真实签名）；
+ * 2) 净化工具 parametersJsonSchema 为 Gemini 兼容子集；
+ * 3) 当工具集含多分支对象联合（deliver_artifacts/prepare_production/render_project）时，
+ *    将 Pi 因个别原生工具误抬升的全局 VALIDATED 模式降回 AUTO，避免受限解码器触发 MALFORMED_FUNCTION_CALL。
+ */
+export function patchGoogleProviderPayload(payload: Record<string, unknown>): Record<string, unknown> | undefined {
+  let changed = false;
+  let nextContents = payload.contents;
+  if (Array.isArray(payload.contents)) {
+    const contents = (payload.contents as Array<{ role?: string; parts?: Array<{ functionCall?: unknown; thoughtSignature?: string }> }>).map(content => {
+      if (content?.role !== "model" || !Array.isArray(content.parts)) return content;
+      const isFunctionCallPart = (part: { functionCall?: unknown; thoughtSignature?: string } | undefined) =>
+        Boolean(part && typeof part === "object" && "functionCall" in part && part.functionCall);
+      const firstFcIndex = content.parts.findIndex(isFunctionCallPart);
+      if (firstFcIndex === -1) return content;
+      const alreadySigned = content.parts.some(part => isFunctionCallPart(part) && Boolean(part.thoughtSignature));
+      if (alreadySigned) return content;
+      changed = true;
+      const parts = content.parts.map((part, index) =>
+        index === firstFcIndex ? { ...part, thoughtSignature: "skip_thought_signature_validator" } : part,
+      );
+      return { ...content, parts };
+    });
+    if (changed) nextContents = contents;
+  }
+
+  let nextConfig = payload.config as Record<string, unknown> | undefined;
+  if (nextConfig && typeof nextConfig === "object" && !Array.isArray(nextConfig) && Array.isArray(nextConfig.tools)) {
+    let toolsChanged = false;
+    let containsStructuredUnion = false;
+    const tools = (nextConfig.tools as Array<Record<string, unknown>>).map(group => {
+      if (!group || typeof group !== "object" || !Array.isArray(group.functionDeclarations)) return group;
+      const functionDeclarations = (group.functionDeclarations as Array<Record<string, unknown>>).map(decl => {
+        if (!decl || typeof decl !== "object" || !("parametersJsonSchema" in decl) || decl.parametersJsonSchema === undefined) {
+          return decl;
+        }
+        const sanitized = sanitizeGeminiToolSchema(decl.parametersJsonSchema);
+        if (hasStructuredUnion(sanitized)) containsStructuredUnion = true;
+        toolsChanged = true;
+        return { ...decl, parametersJsonSchema: sanitized };
+      });
+      return { ...group, functionDeclarations };
+    });
+    const toolConfig = nextConfig.toolConfig as { functionCallingConfig?: { mode?: unknown } } | undefined;
+    const downgradeValidated = containsStructuredUnion && toolConfig?.functionCallingConfig?.mode === "VALIDATED";
+    if (toolsChanged || downgradeValidated) {
+      changed = true;
+      nextConfig = {
+        ...nextConfig,
+        ...(toolsChanged ? { tools } : {}),
+        ...(downgradeValidated
+          ? { toolConfig: { ...toolConfig, functionCallingConfig: { ...toolConfig!.functionCallingConfig, mode: "AUTO" } } }
+          : {}),
+      };
+    }
+  }
+
+  if (!changed) return undefined;
+  return {
+    ...payload,
+    ...(nextContents !== payload.contents ? { contents: nextContents } : {}),
+    ...(nextConfig !== payload.config ? { config: nextConfig } : {}),
+  };
 }
