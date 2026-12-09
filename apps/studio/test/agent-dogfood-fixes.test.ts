@@ -80,6 +80,10 @@ test("P0-1 回归：上游 429/401/404/5xx 分类提示与脱敏日志标签不�
   assert.match(noticeFor("failed", null, malformedCall)!, /工具调用格式异常/);
   assert.equal(safeErrorText(malformedCall), "本回合执行失败 [category=malformed_tool_call]");
 
+  // 随机十六进制串/ID 内嵌 429/500 不得误判为 HTTP 状态码
+  assert.equal(classifyProviderFailure("500 invalid api key sk-marker-a429f rejected")?.category, "auth_failed");
+  assert.equal(classifyProviderFailure("unexpected blob id=req429abc503xyz"), null);
+
   const lengthNotice = noticeFor("failed", null, undefined, "length")!;
   assert.match(lengthNotice, /输出长度达到上限/);
 

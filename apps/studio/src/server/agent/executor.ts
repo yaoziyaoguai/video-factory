@@ -980,7 +980,7 @@ export function classifyProviderFailure(providerError: string | undefined): Clas
   if (!providerError) return null;
   const text = providerError.trim();
   if (!text || SAFE_ERROR_TEXTS.has(text)) return null;
-  if (/(?:^|\D)429(?:\D|$)|RESOURCE_EXHAUSTED|rate[_\s-]?limit|too many requests|quota/i.test(text)) {
+  if (/(?<![a-z0-9])429(?![a-z0-9])|RESOURCE_EXHAUSTED|rate[_\s-]?limit|too many requests|quota/i.test(text)) {
     if (/free[_\s-]?tier|exceeded your current quota|billing|insufficient[_\s-]?quota|limit:\s*0/i.test(text)) {
       return {
         category: "quota_exceeded",
@@ -992,19 +992,19 @@ export function classifyProviderFailure(providerError: string | undefined): Clas
       notice: "本回合执行失败（文本模型触发请求速率限制 HTTP 429），已提交的内容保持不变；请稍后重试，或在模型配置中切换备选模型。",
     };
   }
-  if (/(?:^|\D)(?:401|403)(?:\D|$)|UNAUTHENTICATED|PERMISSION_DENIED|invalid[_\s-]?api[_\s-]?key|API key not valid|authentication failed|incorrect api key/i.test(text)) {
+  if (/(?<![a-z0-9])(?:401|403)(?![a-z0-9])|UNAUTHENTICATED|PERMISSION_DENIED|invalid[_\s-]?api[_\s-]?key|API key not valid|authentication failed|incorrect api key/i.test(text)) {
     return {
       category: "auth_failed",
       notice: "本回合执行失败（文本模型鉴权未通过 HTTP 401/403），已提交的内容保持不变；请前往模型配置检查 API Key 或服务权限。",
     };
   }
-  if (/(?:^|\D)404(?:\D|$)|NOT_FOUND|model[_\s-]?not[_\s-]?found|does not exist|not found for API version/i.test(text)) {
+  if (/(?<![a-z0-9])404(?![a-z0-9])|NOT_FOUND|model[_\s-]?not[_\s-]?found|does not exist|not found for API version/i.test(text)) {
     return {
       category: "model_not_found",
       notice: "本回合执行失败（文本模型不存在或当前账号不可用 HTTP 404），已提交的内容保持不变；请前往模型配置核对型号。",
     };
   }
-  if (/(?:^|\D)413(?:\D|$)|context[_\s-]?length[_\s-]?exceeded|maximum context length|too many tokens|token count exceeds|payload too large/i.test(text)) {
+  if (/(?<![a-z0-9])413(?![a-z0-9])|context[_\s-]?length[_\s-]?exceeded|maximum context length|too many tokens|token count exceeds|payload too large/i.test(text)) {
     return {
       category: "context_too_long",
       notice: "本回合执行失败（会话上下文超出文本模型上限），已提交的内容保持不变；请新建会话或切换更大窗口的文本模型。",
@@ -1022,7 +1022,7 @@ export function classifyProviderFailure(providerError: string | undefined): Clas
       notice: "本回合执行失败（文本模型生成的工具调用格式异常），已提交的内容保持不变；请重试本轮或切换备选文本模型。",
     };
   }
-  if (/(?:^|\D)400(?:\D|$)|INVALID_ARGUMENT|invalid[_\s-]?request|bad[_\s-]?request|thought_signature|reasoning_content/i.test(text)) {
+  if (/(?<![a-z0-9])400(?![a-z0-9])|INVALID_ARGUMENT|invalid[_\s-]?request|bad[_\s-]?request|thought_signature|reasoning_content/i.test(text)) {
     if (/thought_signature/i.test(text)) {
       return {
         category: "bad_request",
@@ -1034,7 +1034,7 @@ export function classifyProviderFailure(providerError: string | undefined): Clas
       notice: "本回合执行失败（文本模型拒绝了当前请求参数 HTTP 400），已提交的内容保持不变；请重试或切换备选文本模型。",
     };
   }
-  if (/(?:^|\D)(?:500|502|503|504)(?:\D|$)|UNAVAILABLE|overloaded|high demand|at capacity|server_busy|internal error|bad gateway|service unavailable/i.test(text)) {
+  if (/(?<![a-z0-9])(?:500|502|503|504)(?![a-z0-9])|UNAVAILABLE|overloaded|high demand|at capacity|server_busy|internal error|bad gateway|service unavailable/i.test(text)) {
     return {
       category: "upstream_unavailable",
       notice: "本回合执行失败（文本模型上游服务暂时不可用 HTTP 5xx），已提交的内容保持不变；请稍后重试或切换备选模型。",
