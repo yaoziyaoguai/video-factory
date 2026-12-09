@@ -25,7 +25,8 @@ import {
   readProviderConnections,
   saveProviderConnection,
 } from "../src/server/agent/provider-connections.js";
-import { PiRuntimeHost } from "../src/server/agent/pi-runtime.js";
+import { PiRuntimeHost, patchGoogleProviderPayload, sanitizeGeminiToolSchema } from "../src/server/agent/pi-runtime.js";
+import { inlineSchema } from "../src/server/agent/pi-tools.js";
 import type { ModelBinding, ProviderConnection } from "../src/shared/agent/generated/contracts.js";
 
 const TINY_PNG_BASE64 =
@@ -498,3 +499,101 @@ test("PiRuntimeHost 历史迁移回归：续接旧 openai-completions 无签名�
   assert.equal(modelTurns[0]!.parts[0]!.thoughtSignature, "skip_thought_signature_validator");
   assert.equal(modelTurns[1]!.parts[0]!.thoughtSignature, freshRealSig);
 });
+
+test("Google Gemini 工具 Schema 净化与 VALIDATED 降级：全量 18 个业务工具零禁用关键字且不误伤纯严格工具", () => {
+  const toolDefs = [
+    "ToolReadArtifact", "ToolDelivery", "ToolPrepareProposal", "ToolPublishProject", "ToolRenderProject",
+    "ToolReadProposal", "ToolReadRun", "ToolListProduction", "ToolSearchMaterials", "ToolReadMaterialBatch",
+    "ToolReadTrends", "ToolImportMaterial", "ToolDubFree", "ToolCreateSubtitles", "ToolStartWork",
+    "ToolReadWork", "ToolConfirmReview", "ToolRecordWorkFeedback",
+  ];
+  const forbiddenKeys = new Set([
+    "$schema", "$id", "$defs", "$ref", "definitions", "allOf", "if", "then", "else", "not",
+    "oneOf", "const", "dependentRequired", "dependentSchemas", "dependencies", "pattern", "format",
+    "minLength", "maxLength",
+  ]);
+
+  const assertClean = (node: unknown, pathLabel: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((item, idx) => assertClean(item, `${pathLabel}[${idx}]`));
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const rec = node as Record<string, unknown>;
+    for (const [key, val] of Object.entries(rec)) {
+      assert.equal(forbiddenKeys.has(key), false, `${pathLabel}.${key} 不应出现在 Gemini 工具 Schema 中`);
+      if (key === "properties" && val && typeof val === "object" && !Array.isArray(val)) {
+        for (const [propName, propSchema] of Object.entries(val as Record<string, unknown>)) {
+          assertClean(propSchema, `${pathLabel}.properties.${propName}`);
+        }
+        continue;
+      }
+      assertClean(val, `${pathLabel}.${key}`);
+    }
+    if (Array.isArray(rec.enum) && rec.enum.length > 0) {
+      assert.ok(typeof rec.type === "string", `${pathLabel} 的 enum 必须显式携带 type`);
+    }
+  };
+
+  for (const name of toolDefs) {
+    const sanitized = sanitizeGeminiToolSchema(inlineSchema(name));
+    assertClean(sanitized, name);
+  }
+
+  // ToolDelivery 的 content.format 字段名绝不能被当作 JSON Schema format 关键字误删
+  const deliverySanitized = JSON.stringify(sanitizeGeminiToolSchema(inlineSchema("ToolDelivery")));
+  assert.match(deliverySanitized, /"format":\{"type":"string","enum":\["markdown"\]\}/);
+
+  // ToolPrepareProposal 的 #/$defs/InputRef 必须被展开保留且字段 format 完整保留
+  const proposalSanitized = JSON.stringify(sanitizeGeminiToolSchema(inlineSchema("ToolPrepareProposal")));
+  assert.match(proposalSanitized, /"artifact_revision"/);
+  assert.match(proposalSanitized, /"operation_output"/);
+  assert.match(proposalSanitized, /"format":\{"enum":\["mp3","wav"\],"type":"string"\}/);
+  assert.match(proposalSanitized, /"format":\{"type":"string","enum":\["mp4"\]\}/);
+
+  // 含复杂对象联合工具（ToolDelivery）时，将 Pi 误抬升的全局 VALIDATED 降回 AUTO
+  const mixedPayload = patchGoogleProviderPayload({
+    contents: [],
+    config: {
+      toolConfig: { functionCallingConfig: { mode: "VALIDATED" } },
+      tools: [{
+        functionDeclarations: [
+          { name: "bash", parametersJsonSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"], additionalProperties: false } },
+          { name: "deliver_artifacts", parametersJsonSchema: inlineSchema("ToolDelivery") },
+        ],
+      }],
+    },
+  });
+  assert.ok(mixedPayload);
+  const mixedConfig = mixedPayload.config as { toolConfig?: { functionCallingConfig?: { mode?: string } }; tools?: Array<{ functionDeclarations?: Array<{ name: string; parametersJsonSchema: unknown }> }> };
+  assert.equal(mixedConfig.toolConfig?.functionCallingConfig?.mode, "AUTO");
+  assertClean(mixedConfig.tools?.[0]?.functionDeclarations?.[1]?.parametersJsonSchema, "deliver_artifacts");
+
+  // 仅含简单严格工具（无结构化对象联合）时，VALIDATED 保持原样；显式 ANY 也保持原样
+  const simplePayload = patchGoogleProviderPayload({
+    contents: [],
+    config: {
+      toolConfig: { functionCallingConfig: { mode: "VALIDATED" } },
+      tools: [{
+        functionDeclarations: [
+          { name: "bash", parametersJsonSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"], additionalProperties: false } },
+        ],
+      }],
+    },
+  });
+  assert.equal((simplePayload?.config as { toolConfig?: { functionCallingConfig?: { mode?: string } } })?.toolConfig?.functionCallingConfig?.mode, "VALIDATED");
+
+  const forcedAnyPayload = patchGoogleProviderPayload({
+    contents: [],
+    config: {
+      toolConfig: { functionCallingConfig: { mode: "ANY" } },
+      tools: [{
+        functionDeclarations: [
+          { name: "deliver_artifacts", parametersJsonSchema: inlineSchema("ToolDelivery") },
+        ],
+      }],
+    },
+  });
+  assert.equal((forcedAnyPayload?.config as { toolConfig?: { functionCallingConfig?: { mode?: string } } })?.toolConfig?.functionCallingConfig?.mode, "ANY");
+});
+

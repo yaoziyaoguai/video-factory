@@ -75,6 +75,11 @@ test("P0-1 回归：上游 429/401/404/5xx 分类提示与脱敏日志标签不�
   assert.match(noticeFor("failed", null, streamDrop)!, /流式连接中途断开/);
   assert.equal(safeErrorText(streamDrop), "本回合执行失败 [category=network_interrupted]");
 
+  const malformedCall = "Provider stopped with: MALFORMED_FUNCTION_CALL";
+  assert.equal(classifyProviderFailure(malformedCall)?.category, "malformed_tool_call");
+  assert.match(noticeFor("failed", null, malformedCall)!, /工具调用格式异常/);
+  assert.equal(safeErrorText(malformedCall), "本回合执行失败 [category=malformed_tool_call]");
+
   const lengthNotice = noticeFor("failed", null, undefined, "length")!;
   assert.match(lengthNotice, /输出长度达到上限/);
 
@@ -432,6 +437,128 @@ test("上游 503 高负载零输出瞬时故障：自动退避重试成功、零
   await sendTurn(convQuota, "cmd-503-m4", "配额检查");
   await waitUntil(async () => (await snapshotOf(convQuota)).activeRequestId === null);
   assert.equal(quotaCalls, 1);
+});
+
+test("中段步骤自动恢复：start_work 成功后遇到 MALFORMED_FUNCTION_CALL 或 503 仅续接失败步骤，绝不重复建作品", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-midturn-recover-"));
+  const assembly = await assembleOfflineAgent({
+    dataDir,
+    uiOrigin: "http://localhost:5173",
+    transientRetry: { maxRetries: 2, delaysMs: [15, 25] },
+  });
+  t.after(async () => {
+    await assembly.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const headers = {
+    origin: "http://localhost:5173",
+    "x-video-factory-request": "studio",
+    "content-type": "application/json",
+  };
+  const createConv = async (cmd: string, title: string) => {
+    const res = await assembly.app.inject({ method: "POST", url: "/api/agent/v1/conversations", headers, payload: { commandId: cmd, title } });
+    assert.equal(res.statusCode, 201);
+    return (res.json() as { id: string }).id;
+  };
+  const sendTurn = async (convId: string, cmd: string, text: string) => {
+    const res = await assembly.app.inject({
+      method: "POST",
+      url: `/api/agent/v1/conversations/${convId}/messages`,
+      headers,
+      payload: { commandId: cmd, text, mode: "new", target: null, skillId: null, proposalRef: null, steerRequestId: null },
+    });
+    assert.equal(res.statusCode, 202, res.body);
+    return (res.json() as { requestId: string }).requestId;
+  };
+  const snapshotOf = async (convId: string) => {
+    const res = await assembly.app.inject({ method: "GET", url: `/api/agent/v1/conversations/${convId}/snapshot`, headers });
+    assert.equal(res.statusCode, 200);
+    return res.json() as {
+      activeRequestId: string | null;
+      messages: { items: { role: string; state: string; text: string }[] };
+      artifacts: { items: { id: string; title: string }[] };
+      works: { id: string; title: string }[];
+    };
+  };
+
+  // 场景 A：Call #1 start_work 成功 -> Call #2 命中 MALFORMED_FUNCTION_CALL -> 仅回卷 Call #2 后自动续跑 deliver_artifacts 并完成
+  const convMalformed = await createConv("cmd-mfc-c1", "中段 MALFORMED_FUNCTION_CALL 恢复");
+  let workIdFromCall1 = "";
+  assembly.faux!.setResponses([
+    () => fauxAssistantMessage([
+      fauxToolCall("start_work", { title: "AI 基本原理科普视频" }),
+    ], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "Provider stopped with: MALFORMED_FUNCTION_CALL" }),
+    () => {
+      const workRow = assembly.database.prepare("SELECT id FROM works WHERE conversation_id = ?").get(convMalformed) as { id: string } | undefined;
+      workIdFromCall1 = workRow?.id ?? "";
+      return fauxAssistantMessage([
+        fauxToolCall("deliver_artifacts", {
+          items: [{
+            mode: "create",
+            kind: "script",
+            title: "AI 科普脚本初稿",
+            content: { format: "markdown", text: "# AI 基本原理\n\n从数据、模型到训练闭环。" },
+          }],
+          reviewGroups: [{
+            workId: workIdFromCall1,
+            group: { mode: "create", key: "content", title: "内容", nextIntent: null },
+            items: [{
+              item: { mode: "create", key: "script", label: "脚本", role: "content", required: true },
+              itemIndex: 0,
+              inputSources: [],
+              reviewInputs: [],
+              purpose: "draft",
+            }],
+          }],
+        }),
+      ], { stopReason: "toolUse" });
+    },
+    () => fauxAssistantMessage("已为您建立《AI 基本原理科普视频》并交付脚本初稿，请审阅。"),
+  ]);
+
+  const reqA = await sendTurn(convMalformed, "cmd-mfc-m1", "帮我做一个 AI 科普视频");
+  await waitUntil(async () => (await snapshotOf(convMalformed)).activeRequestId === null);
+
+  const snapA = await snapshotOf(convMalformed);
+  assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqA) as { state: string }).state, "completed");
+  assert.equal(snapA.works.length, 1, "start_work 只能执行一次，不得重复建作品");
+  assert.equal(snapA.artifacts.items.length, 1, "续接后应成功交付脚本草稿");
+  assert.equal(snapA.messages.items.filter(m => m.role === "user").length, 1);
+  assert.equal(snapA.messages.items.filter(m => m.role === "system_notice").length, 0);
+  assert.ok(snapA.messages.items.some(m => m.role === "assistant" && m.text.includes("脚本初稿")));
+
+  // 场景 B：start_work 后（delivery_closed=0）遇到上游 503 UNAVAILABLE -> 仅续接失败步骤，绝不重复建作品
+  const convMid503 = await createConv("cmd-mfc-c1b", "中段 503 自动继续");
+  assembly.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "中段 503 恢复作品" })], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 UNAVAILABLE: The model is overloaded" }),
+    () => fauxAssistantMessage("作品已建立，现在可以继续完善分镜。"),
+  ]);
+  const reqMid503 = await sendTurn(convMid503, "cmd-mfc-m1b", "先帮我建立作品");
+  await waitUntil(async () => (await snapshotOf(convMid503)).activeRequestId === null);
+  const snapMid503 = await snapshotOf(convMid503);
+  assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqMid503) as { state: string }).state, "completed");
+  assert.equal(snapMid503.works.length, 1, "中段 503 续接不得重复建作品");
+  assert.equal(snapMid503.messages.items.filter(m => m.role === "system_notice").length, 0);
+  assert.ok(snapMid503.messages.items.some(m => m.role === "assistant" && m.text.includes("作品已建立")));
+
+  // 场景 C：start_work 后连续耗尽 MALFORMED_FUNCTION_CALL 重试 -> 如实落 failed 并给出明确脱敏分类提示
+  const convExhaust = await createConv("cmd-mfc-c2", "MALFORMED_FUNCTION_CALL 耗尽");
+  assembly.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "耗尽测试作品" })], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "Provider stopped with: MALFORMED_FUNCTION_CALL" }),
+    () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "Provider stopped with: MALFORMED_FUNCTION_CALL" }),
+    () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "Provider stopped with: MALFORMED_FUNCTION_CALL" }),
+  ]);
+  const reqB = await sendTurn(convExhaust, "cmd-mfc-m2", "继续测试");
+  await waitUntil(async () => (await snapshotOf(convExhaust)).activeRequestId === null);
+
+  const snapB = await snapshotOf(convExhaust);
+  assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqB) as { state: string }).state, "failed");
+  assert.equal(snapB.works.length, 1);
+  assert.ok(snapB.messages.items.some(m => m.role === "system_notice" && m.text.includes("工具调用格式异常")));
 });
 
 test("上游 503 退避等待期间收到停止指令：立即中断等待并落为 stopped", async t => {
