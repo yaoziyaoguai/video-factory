@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Conversation, UploadReceipt } from "../../shared/agent/generated/contracts.js";
 import { agentApi, AgentApiError, type UploadProgressMetrics } from "./api.js";
-import type { PendingUploadIntent } from "./workspace-state.js";
+import type { HashedUploadIntent, PendingUploadIntent } from "./draft-uploads.js";
 
 export interface PendingUpload {
   id: string;
@@ -17,13 +17,14 @@ export interface PendingUpload {
   expectedRevision?: number | undefined;
   uploadSession?: { conversationId: string; uploadId: string } | undefined;
   controller: AbortController;
+  confirmedAt: number | null;
 }
 
-type OnIntent = (draftId: string, intent: PendingUploadIntent, beforeTransfer?: boolean) => void;
-type OnReceipt = (receipt: UploadReceipt, intent: PendingUploadIntent, conversationId: string) => void;
+type OnIntent = (draftId: string, intent: PendingUploadIntent) => boolean;
+type OnReceipt = (receipt: UploadReceipt, intent: HashedUploadIntent, conversationId: string) => void;
+type OnConfirmBatch = (draftId: string, intents: PendingUploadIntent[]) => boolean;
 
-// 本地 File 只在工作台内存里；上传命令与文件摘要在传输前先写入草稿，
-// 刷新后凭原命令向服务端核对回执，已入库就零正文恢复，未入库保留待核对状态。
+// File 只在当前页内存里；权利确认一整批后立刻保存元数据，摘要和回执再逐项补齐。
 export function useComposerUploads() {
   const jobs = useRef(new Map<string, PendingUpload>());
   const [entries, setEntries] = useState<PendingUpload[]>([]);
@@ -58,22 +59,10 @@ export function useComposerUploads() {
       publish();
     }
   };
-  const removeFailed = (owner: string) => {
-    let changed = false;
-    for (const [id, job] of jobs.current.entries()) {
-      if (job.owner === owner && job.phase === "failed") {
-        job.controller.abort();
-        cleanupSession(job);
-        jobs.current.delete(id);
-        changed = true;
-      }
-    }
-    if (changed) publish();
-  };
   const stage = (owner: string, files: File[]) => {
     for (const file of files) {
       const id = agentApi.newCommandId();
-      jobs.current.set(id, { id, owner, file, phase: "selected", progress: null, controller: new AbortController() });
+      jobs.current.set(id, { id, owner, file, phase: "selected", progress: null, controller: new AbortController(), confirmedAt: null });
     }
     publish();
   };
@@ -82,33 +71,34 @@ export function useComposerUploads() {
     getConversation: () => Promise<Conversation>,
     onReceipt: OnReceipt,
     onIntent?: OnIntent,
+    confirmBatch?: OnConfirmBatch,
     onlyCommandId?: string,
   ) => {
     const selection = [...jobs.current.values()].filter(job => job.owner === owner && (onlyCommandId === undefined || job.id === onlyCommandId));
     if (!selection.length || selection.some(job => job.phase === "queued" || job.phase === "uploading")) return;
+    const confirmedAt = Date.now();
+    const metadata = (job: PendingUpload): PendingUploadIntent => ({
+      commandId: job.id, fileName: job.file.name, mimeType: job.file.type || "application/octet-stream", sizeBytes: job.file.size,
+      rights: "owned_or_licensed", createdAt: job.confirmedAt ?? confirmedAt,
+    });
+    const choices = selection.filter(job => job.confirmedAt === null).map(metadata);
+    if (choices.length && confirmBatch?.(owner, choices) === false) return;
     for (const job of selection) {
-      update(job.id, { phase: "queued", progress: null, loadedBytes: undefined, totalBytes: job.file.size, bytesPerSecond: null, error: undefined });
+      update(job.id, { confirmedAt: metadata(job).createdAt, phase: "queued", progress: null, loadedBytes: undefined,
+        totalBytes: job.file.size, bytesPerSecond: null, error: undefined });
     }
-    // 传输前先把命令身份与摘要写入草稿：此后任意刷新都能凭原命令找回服务端回执。
-    const intents = new Map<string, PendingUploadIntent>();
+    const intents = new Map<string, HashedUploadIntent>();
     for (const job of selection) {
       if (job.controller.signal.aborted) continue;
       try {
         const digest = await agentApi.hashFile(job.file, job.controller.signal);
         job.controller.signal.throwIfAborted();
-        const intent: PendingUploadIntent = {
-          commandId: job.id,
-          fileName: job.file.name,
-          mimeType: job.file.type || "application/octet-stream",
-          sizeBytes: job.file.size,
-          digest,
-          rights: "owned_or_licensed",
+        const intent = { ...metadata(job), digest,
           ...(job.expectedRevision !== undefined ? { expectedRevision: job.expectedRevision } : {}),
           ...(job.uploadSession ? { uploadId: job.uploadSession.uploadId } : {}),
-          createdAt: Date.now(),
         };
+        if (onIntent?.(job.owner, intent) === false) { jobs.current.delete(job.id); publish(); continue; }
         intents.set(job.id, intent);
-        onIntent?.(job.owner, intent);
       } catch (error) {
         if (!job.controller.signal.aborted) update(job.id, { phase: "failed", error: (error as Error).message });
       }
@@ -141,9 +131,9 @@ export function useComposerUploads() {
           ? conversation.revision
           : (await agentApi.readConversation(conversation.id, signal)).revision);
         signal.throwIfAborted();
-        let bound: PendingUploadIntent = { ...intent, expectedRevision };
+        let bound: HashedUploadIntent = { ...intent, expectedRevision };
         intent = bound;
-        onIntent?.(conversation.id, bound, true);
+        if (onIntent?.(conversation.id, bound) === false) { jobs.current.delete(job.id); publish(); continue; }
         update(job.id, { phase: "uploading", expectedRevision, startedAt: Date.now(), bytesPerSecond: null });
         const receipt = await agentApi.uploadFile(conversation.id, {
           commandId: job.id, expectedRevision, rights: bound.rights, file: job.file,
@@ -199,9 +189,9 @@ export function useComposerUploads() {
       id: intent.commandId, owner, file, phase: "selected", progress: null,
       expectedRevision: intent.expectedRevision,
       ...(intent.uploadId ? { uploadSession: { conversationId: owner, uploadId: intent.uploadId } } : {}),
-      controller: new AbortController(),
+      controller: new AbortController(), confirmedAt: intent.createdAt,
     });
-    return upload(owner, getConversation, onReceipt, onIntent, intent.commandId);
+    return upload(owner, getConversation, onReceipt, onIntent, undefined, intent.commandId);
   };
-  return { entries, stage, remove, removeFailed, upload, resume };
+  return { entries, stage, remove, upload, resume };
 }

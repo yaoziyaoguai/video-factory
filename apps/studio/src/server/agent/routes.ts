@@ -10,6 +10,7 @@ import { newAgentId } from "./util.js";
 import { createReadStream, statSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { extractVideoFrames, InvalidVideoFile } from "./media-probe.js";
+import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
 
 // /api/agent/v1 的路由与传输层：自鉴权（不依赖旧 app.ts 的 {error} 钩子）、
 // 契约 Error 形状、Origin/安全头校验、SSE 事件流。所有策略都在 AgentService。
@@ -23,6 +24,8 @@ export interface AgentPluginOptions {
   /** 显式本地单用户模式：仅允许环回地址访问。 */
   localOwnerOnly?: boolean;
   isAdmin?: (ownerId:string)=>boolean;
+  /** 切换后，旧版页面在消息入口仅可重放已受理的原命令。 */
+  requireDraftSendVersion?: () => boolean;
   /**
    * 已验签会话的过期信息。SSE 握手由 requireOwner 全量验签后，逐帧只做过期时间戳
    * 比对（时钟与会话判定共用），吊销仍由周期性全量复核收敛。本地模式无会话则缺省。
@@ -276,7 +279,8 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
 
   app.post("/conversations/:conversationId/messages", async (request, reply) => {
     const params = request.params as { conversationId: string };
-    const result = await service.sendMessage(requireOwner(request), params.conversationId, body(request));
+    const replayOnly = options.requireDraftSendVersion?.() === true && request.headers[DRAFT_SEND_HEADER] !== DRAFT_SEND_VERSION;
+    const result = await service.sendMessage(requireOwner(request), params.conversationId, body(request), replayOnly);
     return reply.code(result.status).send(result.receipt);
   });
 

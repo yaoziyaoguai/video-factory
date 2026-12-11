@@ -157,6 +157,7 @@ const runtime = await createAgentRuntime({
 const app = buildFrameApp({ logger: true, ...(auth ? { auth } : {}),
   agent: {
     service: runtime.service, resolveOwner: () => "local-owner", localOwnerOnly: !auth,
+    requireDraftSendVersion: () => !development,
     uiOrigin: process.env.AGENT_UI_ORIGIN ?? `http://127.0.0.1:${port}`,
   },
 });

@@ -1,6 +1,7 @@
 import type { ProviderConnectionProbe, ProviderConnectionSettings, SaveProviderConnection, SaveProviderConnectionReceipt, AvailableProviderModels } from "../../shared/agent/generated/contracts.js";
 import { notifyAuthenticationLoss, takeInitialBootstrap } from "../auth-api.js";
 import { hashBlobSha256 } from "./sha256.js";
+import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
 import type {
   ArtifactDraft, ArtifactHead, ArtifactRevision, Bootstrap, Conversation, ConversationPage, FeedbackInput, FeedbackReceipt,
   Message, MessageInput, MessagePage, Proposal, RequestReceipt, Snapshot, Target, ContextStatus, RequestProgress,
@@ -32,13 +33,14 @@ export class AgentApiError extends Error {
   }
 }
 
-async function requestJson<T>(method: string, url: string, body?: unknown, cache?: RequestCache, signal?: AbortSignal): Promise<T> {
+async function requestJson<T>(method: string, url: string, body?: unknown, cache?: RequestCache, signal?: AbortSignal, headers?: Record<string, string>): Promise<T> {
   const response = await fetch(url, {
     method,
     ...(cache ? { cache } : {}),
     ...(signal ? { signal } : {}),
     // GET/HEAD 不需要也不带安全头；变更必须可识别来源。
     headers: {
+      ...headers,
       ...(body === undefined ? {} : { "content-type": "application/json" }),
       ...(method === "GET" || method === "HEAD" ? {} : { "x-video-factory-request": "studio" }),
     },
@@ -635,8 +637,8 @@ export const agentApi = {
 
   listConversations,
 
-  createConversation: (title: string) =>
-    requestJson<Conversation>("POST", "/api/agent/v1/conversations", { commandId: newCommandId(), title }),
+  createConversation: (title: string, commandId = newCommandId()) =>
+    requestJson<Conversation>("POST", "/api/agent/v1/conversations", { commandId, title }),
 
   renameConversation: (conversationId: string, title: string, expectedRevision: number) =>
     requestJson<Conversation>("PATCH", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}`, {
@@ -651,7 +653,8 @@ export const agentApi = {
   snapshot: readSnapshot,
 
   sendMessages: (conversationId: string, input: MessageInput) =>
-    requestJson<RequestReceipt>("POST", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/messages`, input),
+    requestJson<RequestReceipt>("POST", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/messages`, input,
+      undefined, undefined, { [DRAFT_SEND_HEADER]: DRAFT_SEND_VERSION }),
 
   stopRequest: (requestId: string) =>
     requestJson<RequestReceipt>("POST", `/api/agent/v1/requests/${encodeURIComponent(requestId)}/stop`, { commandId: newCommandId() }),
@@ -742,7 +745,7 @@ export function subscribeEvents(
     onOpen?: () => void;
     onBusiness: (event: BusinessEvent) => void;
     onDelta: (delta: TextDelta) => void;
-    onReset: () => void;
+    onReset: (reason: "cursor" | "transport" | "offline") => void;
     /** 暂态交付草稿；不持久，断流即失。 */
     onDraft?: (draft: ArtifactDraft) => void;
     /** 暂态上下文压缩状态；不持久，断流即失。 */
@@ -759,13 +762,14 @@ export function subscribeEvents(
   if (handlers.onContextStatus) source.addEventListener("context.status", event => handlers.onContextStatus!(JSON.parse((event as MessageEvent).data as string) as ContextStatus));
   if (handlers.onProgress) source.addEventListener("request.progress", event => handlers.onProgress!(JSON.parse((event as MessageEvent).data as string) as RequestProgress));
   let closed = false;
-  const close = () => { closed = true; window.removeEventListener("offline", reset); source.close(); };
-  const reset = () => { if (!closed) { close(); handlers.onReset(); } };
-  source.addEventListener("reset_required", reset);
-  source.onerror = reset;
+  const close = () => { closed = true; window.removeEventListener("offline", offline); source.close(); };
+  const reset = (reason: "cursor" | "transport" | "offline") => { if (!closed) { close(); handlers.onReset(reason); } };
+  const offline = () => reset("offline");
+  source.addEventListener("reset_required", () => reset("cursor"));
+  source.onerror = () => reset(navigator.onLine ? "transport" : "offline");
   // 浏览器离线时现有 SSE 不一定立即报错，主动结束它才能及时呈现失联状态。
-  window.addEventListener("offline", reset);
-  if (!navigator.onLine) queueMicrotask(reset);
+  window.addEventListener("offline", offline);
+  if (!navigator.onLine) queueMicrotask(offline);
   return { close };
 }
 

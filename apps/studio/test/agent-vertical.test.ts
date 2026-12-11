@@ -6,6 +6,8 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { assembleOfflineAgent, type OfflineAgentAssembly } from "../src/server/agent/offline.js";
+import { buildFrameApp } from "../src/server/agent/app.js";
+import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../src/shared/agent/draft-send-protocol.js";
 
 // 纵向路径：真实 HTTP + SQLite + Pi SDK 1.4.0；Faux 只替换模型响应。
 // 覆盖 A-01（对话可聊任意话题）、A-02/A-03（排队/执行/完成）、A-04（整批交付）、
@@ -181,6 +183,42 @@ describe("agent vertical (HTTP + SQLite + Pi Faux)", () => {
       method: "POST", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify(payload),
     });
     assert.equal(noHeader.status, 403);
+  });
+
+  it("版本门槛开启后旧页只能重放切换前已受理的消息，新版可有意同文再发", async () => {
+    let cutover = false;
+    const app = buildFrameApp({ agent: {
+      service: assembly.service, uiOrigin: baseUrl, resolveOwner: () => "local-owner",
+      requireDraftSendVersion: () => cutover,
+    } });
+    try {
+      const created = assembly.service.createConversation("local-owner", { commandId: "cutover-create", title: "发布切换" }).conversation;
+      const url = `/api/agent/v1/conversations/${created.id}/messages`;
+      const original = { commandId: "old-send", text: "先交本轮分镜", target: null, skillId: null, proposalRef: null, mode: "new", steerRequestId: null };
+      const faux = assembly.faux!;
+      const before = faux.state.callCount;
+      faux.setResponses([fauxAssistantMessage("旧单完成"), fauxAssistantMessage("新版新单完成")]);
+      const accepted = await app.inject({ method: "POST", url, headers, payload: original });
+      assert.equal(accepted.statusCode, 202, accepted.body);
+      cutover = true;
+      const blocked = await app.inject({ method: "POST", url, headers, payload: { ...original, commandId: "old-duplicate" } });
+      assert.equal(blocked.statusCode, 409);
+      assert.equal(blocked.json().retryAction, "reload");
+      assert.match(blocked.json().message, /刷新页面.*草稿仍然保留/);
+      const replay = await app.inject({ method: "POST", url, headers, payload: original });
+      assert.equal(replay.statusCode, 202);
+      assert.equal(replay.json().replayed, true);
+      assert.equal(replay.json().requestId, accepted.json().requestId);
+      const read = await app.inject({ method: "GET", url });
+      assert.equal(read.statusCode, 200);
+      assert.equal(read.json().items.filter((message: { role: string }) => message.role === "user").length, 1);
+      const fresh = await app.inject({ method: "POST", url, headers: { ...headers, [DRAFT_SEND_HEADER]: DRAFT_SEND_VERSION },
+        payload: { ...original, commandId: "new-deliberate" } });
+      assert.equal(fresh.statusCode, 202, fresh.body);
+      const completed = assembly.database.prepare("SELECT count(*) FROM requests WHERE conversation_id=? AND state='completed'").pluck();
+      await waitFor(async () => completed.get(created.id) === 2);
+      assert.equal(faux.state.callCount - before, 2);
+    } finally { await app.close(); }
   });
 
   let deliveryRequestId = "";

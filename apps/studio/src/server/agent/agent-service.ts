@@ -760,7 +760,7 @@ export class AgentService {
 
   // —— 发送 / 停止 ——
 
-  sendMessage(ownerId: string, conversationId: string, input: MessageInput): Promise<{ status: 202; receipt: RequestReceipt }> | { status: 202; receipt: RequestReceipt } {
+  sendMessage(ownerId: string, conversationId: string, input: MessageInput, replayOnly = false): Promise<{ status: 202; receipt: RequestReceipt }> | { status: 202; receipt: RequestReceipt } {
     const verdict = validatorFor("MessageInput")(input);
     if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
     requireActiveConversation(this.options.db, ownerId, conversationId);
@@ -770,6 +770,7 @@ export class AgentService {
         ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
       }, input))();
     if (replay.kind === "replay") return { status: 202, receipt: { ...replay.receipt, replayed: true } };
+    if (replayOnly) throw new AgentError("STALE_REVISION", "工作台已更新。请刷新页面后继续，草稿仍然保留。", { retryAction: "reload" });
 
     // 消息明确指向的组审阅上下文（C2/F05）：与确认/提案/目标的互斥已由 MessageInput 契约
     // 在上方校验一次；这里只核对指向真实存在，避免双作品会话里继续到错误对象。

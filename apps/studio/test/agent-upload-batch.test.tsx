@@ -30,7 +30,8 @@ it.each(["成功后丢回执", "丢回执期间另一标签改名", "合并摘�
   const cancelledBeforeCommit = scenario === "取消上传";
   const cancelled = cancelledBeforeCommit || scenario === "提交后取消上传";
   const firstCommitted = replyLost || scenario === "提交后取消上传";
-  let firstReady = false;
+  let markFirstReady!: () => void;
+  const firstReady = new Promise<void>(resolve => { markFirstReady = resolve; });
   let drop!: () => void;
   const dropFirstReply = new Promise<void>(resolve => { drop = resolve; });
   try {
@@ -47,7 +48,7 @@ it.each(["成功后丢回执", "丢回执期间另一标签改名", "合并摘�
       const firstComplete = completing && completeCalls.length === 0;
       if (completing) completeCalls.push({ url, expectedRevision: JSON.parse(payload!).expectedRevision });
       if (firstComplete && cancelledBeforeCommit) {
-        firstReady = true;
+        markFirstReady();
         await dropFirstReply;
         init!.signal!.throwIfAborted();
       }
@@ -62,7 +63,7 @@ it.each(["成功后丢回执", "丢回执期间另一标签改名", "合并摘�
           completeResults.push({ status: res.statusCode, code: res.json().code });
         }
         if (firstComplete) {
-          firstReady = true;
+          markFirstReady();
           await dropFirstReply;
           init!.signal!.throwIfAborted();
           if (replyLost) throw new TypeError("complete response lost");
@@ -112,7 +113,8 @@ it.each(["成功后丢回执", "丢回执期间另一标签改名", "合并摘�
     fireEvent.drop(composer, { dataTransfer: { files } });
     await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
     await userEvent.click(await screen.findByRole("button", { name: "上传完成后自动发送" }));
-    await waitFor(() => expect(firstReady).toBe(true));
+    // 等首个真实 complete 请求到达闸门，不用 DOM 的默认轮询时限约束媒体处理。
+    await firstReady;
     expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
     expect(messages).toHaveLength(0);
     const revisionAfterFirst = conversation.revision + Number(firstCommitted);

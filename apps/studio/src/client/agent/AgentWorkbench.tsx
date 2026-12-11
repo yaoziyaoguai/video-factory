@@ -1,6 +1,5 @@
 import { ConversationCache, RevisionCache } from "./reading-cache.js";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import {
@@ -12,10 +11,12 @@ import { useFeedbackDrafts } from "./useFeedbackDrafts.js";
 import { useComposerUploads } from "./useComposerUploads.js";
 import { hasReadableMarkdownText, MarkdownText } from "./markdown.js";
 import {
-  agentStorageKey, appendNotice, clearDraft, clearReadingView, loadDraft, loadPanelLayout, loadReadingView, mergeArtifacts, mergeConversations, mergeLibraryPicks, mergeMaterialBatches, mergeMessages, mergeProposals, mergeRuns, mergeWorks,
-  mergeDraftFrames, saveDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type PendingUploadIntent, type ReadingView,
+  agentStorageKey, appendNotice, clearDraft, clearReadingView, loadDraftText, loadEditableDraft, loadPanelLayout, loadReadingView, mergeArtifacts, mergeConversations, mergeLibraryPicks, mergeMaterialBatches, mergeMessages, mergeProposals, mergeRuns, mergeWorks,
+  mergeDraftFrames, saveComposerDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
 } from "./workspace-state.js";
-import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadReceipt } from "../../shared/agent/generated/contracts.js";
+import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, moveDraftUploads, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch, type HashedUploadIntent, type PendingUploadIntent } from "./draft-uploads.js";
+import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
+import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt } from "../../shared/agent/generated/contracts.js";
 import { ProposalCard, runEnded } from "./ProductionCards.js";
 export { ProposalCard } from "./ProductionCards.js";
 import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
@@ -142,7 +143,17 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const filePicker = useRef<HTMLInputElement>(null);
   const recoveryFilePicker = useRef<HTMLInputElement>(null);
   const recoveryIntentRef = useRef<{ draftId: string; intent: PendingUploadIntent } | null>(null);
+  const [reselectedFile, setReselectedFile] = useState<{ draftId: string; commandId: string; file: File } | null>(null);
   const resumeChecks = useRef(new Map<string, AbortController>());
+  const [attachmentVersion, setAttachmentVersion] = useState(0);
+  const refreshDraftUploads = useCallback(() => setAttachmentVersion(version => version + 1), []);
+  useEffect(() => {
+    const changed = (event: StorageEvent) => {
+      if (isDraftUploadStorageEvent(event.key, storageOwner) || isDraftSendStorageEvent(event.key, storageOwner)) refreshDraftUploads();
+    };
+    window.addEventListener("storage", changed);
+    return () => window.removeEventListener("storage", changed);
+  }, [refreshDraftUploads, storageOwner]);
   const [reviewBuffers] = useState(() => new Map<string, unknown>());
   const uploads = useComposerUploads();
   const [fileHover, setFileHover] = useState(false);
@@ -185,11 +196,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const rememberRevisions = useCallback((id: string, revisions: Record<string, ArtifactRevision>) => {
     setRevisionCache(revisionStore.remember(id, revisions));
   }, [revisionStore]);
-  const [drafts, setDrafts] = useState<Record<string, DraftState> & { new: DraftState }>(() => ({ new: loadDraft("new", storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
+  const [drafts, setDrafts] = useState<Record<string, DraftState> & { new: DraftState }>(() => ({ new: loadEditableDraft("new", storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
   // 预约按会话隔离。离页或断流后仍可履行预约，null 表示原点击已不能用于本页计时。
-  const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, UploadSendReservation | null>>({});
+  const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, { timing: UploadSendReservation | null; selectionKeys: string[] }>>({});
   const forgetAutoSendTiming = useCallback((id: string) => {
-    setAutoSendDrafts(current => current[id] ? { ...current, [id]: null } : current);
+    setAutoSendDrafts(current => current[id]?.timing ? { ...current, [id]: { ...current[id], timing: null } } : current);
   }, []);
   // 流式文本下沉（审计第三阶段）：父级只跟踪回合身份（每回合至多两次状态变更），
   // 增量文本经 sink 进子组件，避免每个 delta 重渲染整个工作台。
@@ -294,7 +305,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       setSkillNotice("已选 Skill 已不在当前目录，已恢复自动选择。聊天草稿已保留。");
     }
   }, [bootstrap, skillId]);
-  const [pendingSend, setPendingSend] = useState<Record<string, MessageInput>>({});
+  const [pendingSend, setPendingSend] = useState<Record<string, PendingDraftSend>>({});
   const sending = useRef(new Set<string>());
   const [sendingNow, setSendingNow] = useState(false);
   const [connectionState, setConnectionState] = useState("");
@@ -325,12 +336,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (!pending) return;
       window.clearTimeout(pending.timer);
       pendingDraftSaves.current.delete(targetId);
-      saveDraft(targetId, pending.draft, pending.ownerId);
+      saveComposerDraft(targetId, pending.draft, pending.ownerId);
       return;
     }
     for (const [id, pending] of pendingDraftSaves.current) {
       window.clearTimeout(pending.timer);
-      saveDraft(id, pending.draft, pending.ownerId);
+      saveComposerDraft(id, pending.draft, pending.ownerId);
     }
     pendingDraftSaves.current.clear();
   }, [cancelAllDraftSaves]);
@@ -357,7 +368,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     cancelDraftSave(id);
     const timer = window.setTimeout(() => {
       pendingDraftSaves.current.delete(id);
-      saveDraft(id, draft, storageOwner);
+      saveComposerDraft(id, draft, storageOwner);
     }, 300);
     pendingDraftSaves.current.set(id, { draft, ownerId: storageOwner, timer });
   }, [cancelDraftSave, storageOwner]);
@@ -378,6 +389,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const pinnedBottom = useRef(true);
   const [unseenMessages, setUnseenMessages] = useState(false);
   const [streamCursor, setStreamCursor] = useState<{ id: string; cursor: string; generation: number } | null>(null);
+  const streamFailures = useRef<{ id: string; count: number } | null>(null);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -393,7 +405,52 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (chatFocusFrame.current !== null) { cancelAnimationFrame(chatFocusFrame.current); chatFocusFrame.current = null; }
     };
   }, [timingTracker, forgetAutoSendTiming]);
-  const currentDraft = drafts[conversationId ?? "new"] ?? { text: "", targetArtifactId: null, targetRevisionId: null };
+  const draftId = conversationId ?? "new";
+  const currentDraft = drafts[draftId] ?? { text: "", targetArtifactId: null, targetRevisionId: null };
+  const visibleDraftSendId = currentDraft.draftSendId ?? legacyDraftSendId;
+  const observedSends = useMemo(() => {
+    try {
+      const scope = draftSendScope(draftId, visibleDraftSendId, storageOwner);
+      const current = readDraftSend(scope, visibleDraftSendId, storageOwner);
+      const legacy = conversationId ? readLegacySend(conversationId, storageOwner) : null;
+      const previous = pendingDraftSends(draftId, storageOwner)[0];
+      return { current, retry: current?.state === "pending" ? { command: current.command, draftSendId: visibleDraftSendId, draftScope: scope }
+        : legacy ? { command: legacy } : previous };
+    } catch { return { current: null, retry: undefined }; }
+  }, [conversationId, draftId, visibleDraftSendId, storageOwner, attachmentVersion]);
+  const pendingForComposer = pendingSend[draftId] ?? observedSends.retry;
+  const blocksCurrentDraft = Boolean(pendingForComposer && (pendingForComposer.draftSendId === visibleDraftSendId
+    || (pendingForComposer.draftSendId === undefined && visibleDraftSendId.startsWith(legacyDraftSendId))));
+  const consumeAcceptedDraft = useCallback((id: string, submittedId: string) => {
+    setPendingSend(current => {
+      if (current[id]?.draftSendId !== submittedId) return current;
+      const next = { ...current }; delete next[id]; return next;
+    });
+    setDrafts(current => {
+      const local = current[id];
+      if (!local || (local.draftSendId ?? legacyDraftSendId) !== submittedId) return current;
+      cancelDraftSave(id);
+      return { ...current, [id]: loadEditableDraft(id, storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null } };
+    });
+  }, [cancelDraftSave, storageOwner]);
+  useEffect(() => {
+    if (observedSends.current?.state === "accepted") consumeAcceptedDraft(draftId, visibleDraftSendId);
+  }, [draftId, observedSends.current?.state, visibleDraftSendId, consumeAcceptedDraft]);
+  const readDraftUploads = useCallback((id: string) => {
+    try { return draftUploads(id, storageOwner); }
+    catch { return null; }
+  }, [storageOwner]);
+  const choices = useMemo(() => readDraftUploads(draftId), [draftId, readDraftUploads, attachmentVersion]);
+  const legacyUploadsNeedSelection = useMemo(() => {
+    try { return hasUnclaimedLegacyUploads(draftId, storageOwner); }
+    catch { return false; }
+  }, [draftId, storageOwner, attachmentVersion]);
+  useEffect(() => {
+    if (!choices) return;
+    try { if (sealObservedLegacyUploads(choices)) refreshDraftUploads(); }
+    catch { setActionError("无法保存旧版附件的核对状态，请恢复浏览器本地存储后重试。"); }
+  }, [choices, refreshDraftUploads]);
+  const readyUploads = choices?.flatMap(choice => choice.attachment ? [choice.attachment] : []) ?? [];
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
   const uploadsEntriesRef = useRef(uploads.entries);
@@ -736,6 +793,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
 
   useEffect(() => {
     flushDraftSaves();
+    if (streamFailures.current?.id !== conversationId) streamFailures.current = null;
     cache.current.activate(conversationId);
     setRevisionCache(revisionStore.activate(conversationId));
     setView(conversationId ? cache.current.get(conversationId) ?? EMPTY_VIEW : EMPTY_VIEW);
@@ -749,7 +807,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setSelectedWorkId(null); lastSelectedWork.current = null; setOpenBatchId(null);
     if (!conversationId) return;
     preloadWorkStageSurface();
-    const stored = loadDraft(conversationId, storageOwner);
+    const stored = loadEditableDraft(conversationId, storageOwner);
     setDrafts(current => ({ ...current, [conversationId]: current[conversationId] ?? stored ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
     try {
       // 恢复上次真实视图（阶段工作台/独立产物/素材详情/制作记录）；旧格式只有产物选择，按产物视图解释。
@@ -758,8 +816,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       else if (reading?.entry === "run" && reading.runId) setInspectedRun(reading.runId);
       if (reading?.workId) setSelectedWorkId(reading.workId);
       if (reading?.batchId) setOpenBatchId(reading.batchId);
-      const pending = localStorage.getItem(agentStorageKey("send", conversationId, storageOwner));
-      if (pending) setPendingSend(current => ({ ...current, [conversationId]: JSON.parse(pending) as MessageInput }));
     } catch { /* 本地草稿不可用时仍可继续访问持久业务数据。 */ }
     // 锚点参数决定进入哪种窗口：有 anchor=定位窗口（作品库回到对话），没有=最新窗口。
     const batch = snapshotBatch.current;
@@ -773,6 +829,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   useEffect(() => {
     if (!streamCursor || streamCursor.id !== conversationId) return;
     let stopRecovery: (() => void) | undefined;
+    let reconnectTimer: number | undefined;
+    let stableTimer: number | undefined;
     let disposed = false;
     let disconnected = false;
     let deltaTimer: number | undefined;
@@ -799,7 +857,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const activeOnSubscribe = cache.current.get(id)?.activeRequestId ?? null;
     const subscription = subscribeEvents(id, streamCursor.cursor, {
       onOpen: () => {
-        if (!disposed && !disconnected && activeId.current === id) timingTracker.markStreamSubscribed(id, activeOnSubscribe);
+        if (disposed || disconnected || activeId.current !== id) return;
+        timingTracker.markStreamSubscribed(id, activeOnSubscribe);
+        window.clearTimeout(stableTimer);
+        stableTimer = window.setTimeout(() => {
+          if (streamFailures.current?.id === id) streamFailures.current = null;
+        }, 1500);
       },
       onBusiness: event => {
         if (disposed || disconnected || activeId.current !== id || seen.has(event.eventId)) return;
@@ -870,23 +933,34 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         if (disposed || disconnected || activeId.current !== id || !live(progress.requestId)) return;
         setRequestProgress(current => current?.requestId === progress.requestId && current.sequence >= progress.sequence ? current : progress);
       },
-      onReset: () => {
+      onReset: reason => {
         if (disposed || disconnected || activeId.current !== id) return;
         disconnected = true;
         setStreamDisconnected(true);
+        window.clearTimeout(stableTimer);
         window.clearTimeout(deltaTimer);
         deltaTimer = undefined;
         timingTracker.handleStreamReset(id);
         forgetAutoSendTiming(id);
         setStreamingRequest(null); setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setConnectionState("连接已中断，正在重新同步…");
-        stopRecovery = recoverSnapshot(() => refreshSnapshot(id, true),
-          () => setConnectionState("连接尚未恢复，当前阅读和草稿已保留。可手动重连；网络恢复后也会再试。"));
+        const recover = () => {
+          if (disposed || activeId.current !== id) return;
+          stopRecovery = recoverSnapshot(() => refreshSnapshot(id, true),
+            () => setConnectionState("连接尚未恢复，当前阅读和草稿已保留。可手动重连；网络恢复后也会再试。"));
+        };
+        const failures = streamFailures.current?.id === id ? streamFailures.current.count : 0;
+        if (reason !== "offline") streamFailures.current = { id, count: failures + 1 };
+        // 快照可用不代表 SSE 恢复；新订阅稳定前，同一会话继续沿用失败次数。
+        if (reason === "offline" || (reason === "cursor" && failures === 0)) recover();
+        else reconnectTimer = window.setTimeout(recover, 300 * 2 ** Math.min(failures, 4));
       },
     });
     return () => {
       disposed = true;
       subscription.close();
       stopRecovery?.();
+      window.clearTimeout(reconnectTimer);
+      window.clearTimeout(stableTimer);
       window.clearTimeout(deltaTimer);
       if (!disconnected) timingTracker.abandonConversation(id);
     };
@@ -962,23 +1036,24 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       const typedDuringCreate = latestOriginDraft && latestOriginDraft.text !== originTextAtStart && latestOriginDraft.text.trim().length > 0;
       const carryFromNew = originOwner === "new" && latestOriginDraft && (
         latestOriginDraft.text.trim().length > 0
-        || Boolean(latestOriginDraft.uploads?.length)
+        || Boolean(readDraftUploads("new")?.length)
         || Boolean(latestOriginDraft.librarySelections?.length)
       );
+      if (originOwner === "new") { moveDraftUploads("new", created.id, storageOwner); refreshDraftUploads(); }
       if (typedDuringCreate || carryFromNew) {
         const carried: DraftState = originOwner === "new"
           ? latestOriginDraft!
           : { text: latestOriginDraft!.text.slice(originTextAtStart.length).trimStart() || latestOriginDraft!.text, targetArtifactId: null, targetRevisionId: null };
         setDrafts(current => {
           cancelDraftSave(created.id);
-          saveDraft(created.id, carried, storageOwner);
+          saveComposerDraft(created.id, carried, storageOwner);
           if (originOwner === "new") {
             cancelDraftSave("new");
             clearDraft("new", storageOwner);
             return { ...current, [created.id]: carried, new: { text: "", targetArtifactId: null, targetRevisionId: null } };
           }
           const restored: DraftState = { ...(current[originOwner] ?? { text: "", targetArtifactId: null, targetRevisionId: null }), text: originTextAtStart };
-          saveDraft(originOwner, restored, storageOwner);
+          saveComposerDraft(originOwner, restored, storageOwner);
           return { ...current, [originOwner]: restored, [created.id]: carried };
         });
       }
@@ -1004,7 +1079,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       setConversations(current => current.filter(item => item.id !== id));
       cache.current.delete(id);
       cancelDraftSave(id);
+      const storedUploads = readDraftUploads(id);
+      if (storedUploads) retireUploadRecords(storedUploads);
       clearDraft(id, storageOwner);
+      refreshDraftUploads();
       setDrafts(current => {
         if (!(id in current)) return current;
         const next = { ...current };
@@ -1047,26 +1125,25 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null),
     immediate = true,
   ) => {
+    const draftSendId = agentApi.newCommandId();
     setDrafts(current => {
-      const base = current[id] ?? loadDraft(id, storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null };
+      const base = current[id] ?? loadDraftText(id, storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null };
       const patch = typeof update === "function" ? update(base) : update;
       if (patch === null) return current;
-      const next = { ...base, ...patch };
+      const next = { ...base, ...patch, draftSendId };
       if (immediate) {
         cancelDraftSave(id);
-        saveDraft(id, next, storageOwner);
+        saveComposerDraft(id, next, storageOwner);
       } else {
         scheduleDraftSave(id, next);
       }
       return { ...current, [id]: next };
     });
   }, [cancelDraftSave, scheduleDraftSave, storageOwner]);
-  const draftId = conversationId ?? "new";
   const updateDraft = (update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null), immediate = true) =>
     updateDraftFor(draftId, update, immediate);
-  const pendingFiles = uploads.entries.filter(job => job.owner === draftId);
-  const hasSelectedFiles = pendingFiles.some(job => job.phase === "selected");
-  const hasFailedFiles = pendingFiles.some(job => job.phase === "failed");
+  const pendingFiles = uploads.entries.filter(job => job.owner === draftId && (job.confirmedAt === null || choices === null
+    || choices.some(choice => choice.intent?.commandId === job.id)));
   const onlyUploadingPending = pendingFiles.length > 0 && pendingFiles.every(job => job.phase === "uploading" || job.phase === "queued");
   const autoSendReservation = autoSendDrafts[draftId];
   const autoSendArmed = autoSendReservation !== undefined;
@@ -1077,48 +1154,45 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     return next;
   });
   // 刷新后没有内存 job、只剩草稿意图的上传：结果未核对清零前禁止发送，避免附件被静默丢弃。
-  const orphanIntents = (currentDraft.pendingUploads ?? []).filter(intent => !pendingFiles.some(job => job.id === intent.commandId));
+  const orphanIntents = choices?.flatMap(({ intent }) => intent && !pendingFiles.some(job => job.id === intent.commandId) ? [intent] : []) ?? [];
   const hasPendingRecovery = orphanIntents.length > 0;
-  const upsertPendingIntent = (id: string, intent: PendingUploadIntent, beforeTransfer?: boolean) => {
-    const persist = () => updateDraftFor(id, draft => ({
-      pendingUploads: [...(draft.pendingUploads ?? []).filter(item => item.commandId !== intent.commandId), intent],
-    }));
-    // 文件请求可能在页面刷新后才返回，发请求前先提交已绑定会话的草稿。
-    if (beforeTransfer) flushSync(persist);
-    else persist();
-  };
+  const changeDraftUploads = useCallback((change: () => boolean | void) => {
+    try { return change() !== false; }
+    catch {
+      setActionError("无法在此浏览器保存附件草稿。请恢复本地存储后重试，或移除未确认文件。");
+      return false;
+    } finally { refreshDraftUploads(); }
+  }, [refreshDraftUploads]);
+  const confirmUploadBatch = (id: string, intents: PendingUploadIntent[]) => changeDraftUploads(() => {
+    const confirmed = writeUploadBatch(id, intents, storageOwner);
+    if (confirmed) {
+      flushDraftSaves(id);
+      if (!draftsRef.current[id]?.draftSendId) updateDraftFor(id, {});
+    }
+    return confirmed;
+  });
+  const patchUploadIntent = useCallback((id: string, intent: PendingUploadIntent) =>
+    changeDraftUploads(() => updateUploadIntent(id, intent, storageOwner)), [changeDraftUploads, storageOwner]);
   const removePendingIntent = (id: string, commandId: string) => {
-    updateDraftFor(id, draft => draft.pendingUploads?.some(item => item.commandId === commandId)
-      ? { pendingUploads: draft.pendingUploads.filter(item => item.commandId !== commandId) }
-      : null);
-    resumeChecks.current.get(commandId)?.abort();
+    const removed = changeDraftUploads(() => {
+      if (choices) sealObservedLegacyUploads(choices);
+      retireUploadRecords(draftUploads(id, storageOwner).filter(record => "intent" in record.seed && record.seed.intent.commandId === commandId));
+    });
+    if (removed) resumeChecks.current.get(commandId)?.abort();
+    return removed;
   };
   const markUploadRecoveryError = useCallback((id: string, intent: PendingUploadIntent, error: string) => {
-    updateDraftFor(id, draft => {
-      const pending = draft.pendingUploads;
-      const current = pending?.find(item => item.commandId === intent.commandId && item.digest === intent.digest);
-      return pending && current && current.error !== error
-        ? { pendingUploads: pending.map(item => item === current ? { ...current, error } : item) }
-        : null;
-    });
-  }, [updateDraftFor]);
-  const applyUploadReceipt = useCallback((receipt: UploadReceipt, intent: PendingUploadIntent, id: string) => {
+    const stored = readDraftUploads(id)?.find(record => record.intent?.commandId === intent.commandId)?.intent;
+    if (stored && stored.digest === intent.digest && stored.error !== error) patchUploadIntent(id, { ...stored, error });
+  }, [patchUploadIntent, readDraftUploads]);
+  const applyUploadReceipt = useCallback((receipt: UploadReceipt, intent: HashedUploadIntent, id: string) => {
     if (!mounted.current) return;
     const { conversation, attachment } = receipt;
     if (conversation.id !== id) {
       markUploadRecoveryError(id, intent, "上传回执与当前对话不一致，请重新核对。");
       return;
     }
-    updateDraftFor(id, draft => {
-      // 回执到达时核对最新草稿，用户可能已移除该意图，或已发送并开始下一条消息。
-      const pending = draft.pendingUploads;
-      if (!pending?.some(item => item.commandId === intent.commandId && item.digest === intent.digest)) return null;
-      const attachments = draft.uploads ?? [];
-      return {
-        uploads: attachments.some(item => item.source.revisionId === attachment.source.revisionId) ? attachments : [...attachments, attachment],
-        pendingUploads: pending.filter(item => item.commandId !== intent.commandId),
-      };
-    });
+    changeDraftUploads(() => storeUploadReceipt(id, intent, attachment, storageOwner));
     setConversations(current => mergeConversations(current, [conversation]));
     const prior = cache.current.get(id);
     if (prior && conversation.revision >= prior.conversation.revision) {
@@ -1126,33 +1200,43 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       cache.current.set(id, next);
       if (activeId.current === id) setView(next);
     }
-  }, [updateDraftFor, markUploadRecoveryError]);
+  }, [changeDraftUploads, markUploadRecoveryError, storageOwner]);
   const attachFiles = (files: File[]) => {
     if (sending.current.has(draftId) || files.length === 0) return;
+    if (choices === null) { setActionError("无法读取附件草稿，请恢复本地存储后重试。"); return; }
     if (hasPendingRecovery) {
       setActionError("有上次上传结果待核对的素材：请先选择原文件继续或移除，再添加新素材。"); return;
     }
-    if ((currentDraft.uploads?.length ?? 0) + pendingFiles.length + files.length > 24) {
+    if (readyUploads.length + pendingFiles.length + files.length > 24) {
       setActionError("每条消息最多附带 24 个上传素材，请减少文件数量。"); return;
     }
     preloadWorkStageSurface();
     setActionError("");
     uploads.stage(draftId, files);
   };
-  const createDraftConversation = async () => {
-    const created = await agentApi.createConversation("新的会话");
-    setDrafts(current => {
-      const draft = current.new;
-      cancelDraftSave("new"); cancelDraftSave(created.id);
-      saveDraft(created.id, draft, storageOwner); clearDraft("new", storageOwner);
-      return { ...current, [created.id]: draft, new: { text: "", targetArtifactId: null, targetRevisionId: null } };
-    });
-    setAutoSendDrafts(current => {
-      if (current.new === undefined) return current;
-      const next = { ...current, [created.id]: current.new };
-      delete next.new;
-      return next;
-    });
+  const createDraftConversation = async (sendId: string) => {
+    const linked = welcomeConversation(sendId, storageOwner);
+    const created = linked === null ? await agentApi.createConversation("新的会话", sendId) : await agentApi.readConversation(linked);
+    const savedWelcome = loadEditableDraft("new", storageOwner);
+    const localMatches = (draftsRef.current.new.draftSendId ?? legacyDraftSendId) === sendId;
+    const move = localMatches && (savedWelcome === null || savedWelcome.draftSendId === sendId);
+    bindWelcomeConversation(sendId, created.id, storageOwner);
+    if (move) {
+      moveDraftUploads("new", created.id, storageOwner);
+      cancelDraftSave("new");
+      const draft = { ...draftsRef.current.new, draftSendId: sendId };
+      const existing = loadEditableDraft(created.id, storageOwner);
+      if (!existing && readDraftSend("new", sendId, storageOwner)?.state !== "accepted") saveComposerDraft(created.id, draft, storageOwner);
+      setDrafts(current => ({ ...current, [created.id]: current[created.id] ?? existing ?? draft,
+        new: { text: "", targetArtifactId: null, targetRevisionId: null } }));
+      setAutoSendDrafts(current => {
+        if (current.new === undefined) return current;
+        const next = { ...current, [created.id]: current.new };
+        delete next.new;
+        return next;
+      });
+    }
+    refreshDraftUploads();
     if (!activeId.current) {
       preserveSkillOnDraftCreate.current = true;
       activeId.current = created.id;
@@ -1161,10 +1245,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     void refreshConversations();
     return created;
   };
-  const getUploadConversation = () => conversationId ? agentApi.readConversation(conversationId) : createDraftConversation();
+  const getUploadConversation = () => conversationId ? agentApi.readConversation(conversationId)
+    : createDraftConversation(draftsRef.current.new.draftSendId ?? legacyDraftSendId);
   const confirmUploads = () => {
     preloadWorkStageSurface();
-    return uploads.upload(draftId, getUploadConversation, applyUploadReceipt, upsertPendingIntent);
+    return uploads.upload(draftId, getUploadConversation, applyUploadReceipt, patchUploadIntent, confirmUploadBatch);
   };
   useEffect(() => {
     if (!conversationId || !hasPendingRecovery) return;
@@ -1172,13 +1257,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const { signal } = controller;
     const inFlight = new Set<string>();
     const reconcile = () => {
-      for (const intent of draftsRef.current[conversationId]?.pendingUploads ?? []) {
+      for (const { intent } of readDraftUploads(conversationId) ?? []) {
+        if (intent?.digest === undefined) continue;
         const { commandId, digest } = intent;
         if (inFlight.has(commandId) || resumeChecks.current.has(commandId)
           || uploadsEntriesRef.current.some(job => job.owner === conversationId && job.id === commandId)) continue;
         inFlight.add(commandId);
         void agentApi.readUploadReceipt(conversationId, commandId, digest, signal).then(receipt => {
-          if (!signal.aborted && !resumeChecks.current.has(commandId)) applyUploadReceipt(receipt, intent, conversationId);
+          if (!signal.aborted && !resumeChecks.current.has(commandId)) applyUploadReceipt(receipt, { ...intent, digest }, conversationId);
         }, error => {
           if (!signal.aborted && error instanceof AgentApiError && error.payload.status === 409) {
             markUploadRecoveryError(conversationId, intent, error.message);
@@ -1197,7 +1283,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       window.removeEventListener("online", reconcile);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [conversationId, hasPendingRecovery, applyUploadReceipt, markUploadRecoveryError]);
+  }, [conversationId, hasPendingRecovery, applyUploadReceipt, markUploadRecoveryError, readDraftUploads]);
   const resumeRecovering = (intent: PendingUploadIntent) => {
     recoveryIntentRef.current = { draftId, intent };
     recoveryFilePicker.current?.click();
@@ -1206,15 +1292,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const picked = recoveryIntentRef.current;
     recoveryIntentRef.current = null;
     if (!picked || picked.draftId !== draftId) return;
-    const { intent } = picked;
-    const { commandId, digest } = intent;
-    if (resumeChecks.current.has(commandId)) return;
+    const { commandId } = picked.intent;
+    const intent = readDraftUploads(draftId)?.find(record => record.intent?.commandId === commandId)?.intent;
+    if (!intent || resumeChecks.current.has(commandId)) return;
+    const { digest } = intent;
+    if (digest === undefined) {
+      setReselectedFile({ draftId, commandId, file });
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     const currentIntent = () => mounted.current && !signal.aborted
-      ? draftsRef.current[draftId]?.pendingUploads?.find(item => item.commandId === commandId && item.digest === digest)
+      ? readDraftUploads(draftId)?.find(record => record.intent?.commandId === commandId && record.intent.digest === digest)?.intent
       : undefined;
-    if (!currentIntent()) return;
     resumeChecks.current.set(commandId, controller);
     setActionError("");
     preloadWorkStageSurface();
@@ -1229,22 +1319,36 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (conversationId) {
         try {
           const receipt = await agentApi.readUploadReceipt(conversationId, commandId, digest, signal);
-          if (!signal.aborted) applyUploadReceipt(receipt, intent, conversationId);
+          if (!signal.aborted) applyUploadReceipt(receipt, { ...intent, digest }, conversationId);
           return;
         } catch (error) {
           if (!(error instanceof AgentApiError && error.payload.status === 404)) throw error;
         }
       }
       const pending = currentIntent();
-      if (pending) await uploads.resume(draftId, pending, original, getUploadConversation, applyUploadReceipt, upsertPendingIntent);
+      if (pending) await uploads.resume(draftId, pending, original, getUploadConversation, applyUploadReceipt, patchUploadIntent);
     } catch (error) {
       if (currentIntent() && error instanceof Error) markUploadRecoveryError(draftId, intent, error.message);
     } finally {
       resumeChecks.current.delete(commandId);
     }
   };
+  const confirmReselectedFile = () => {
+    if (reselectedFile?.draftId !== draftId) return;
+    const { file, commandId } = reselectedFile;
+    const replacement: PendingUploadIntent = {
+      commandId: agentApi.newCommandId(), fileName: file.name, mimeType: file.type || "application/octet-stream",
+      sizeBytes: file.size, rights: "owned_or_licensed", createdAt: Date.now(),
+    };
+    if (!changeDraftUploads(() => writeUploadBatch(draftId, [replacement], storageOwner, commandId))) return;
+    setReselectedFile(null);
+    disarmAutoSend(draftId);
+    setActionError("");
+    void uploads.resume(draftId, replacement, file, getUploadConversation, applyUploadReceipt, patchUploadIntent);
+  };
   const removeRecoveringIntent = (intent: PendingUploadIntent) => {
-    removePendingIntent(draftId, intent.commandId);
+    if (!removePendingIntent(draftId, intent.commandId)) return;
+    if (reselectedFile?.commandId === intent.commandId) setReselectedFile(null);
     disarmAutoSend(draftId);
     if (intent.uploadId && conversationId) agentApi.cancelUploadSession(conversationId, intent.uploadId);
   };
@@ -1423,73 +1527,152 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       { kind: "standalone_artifact", artifactId: artifact.id, revisionId: revision.revisionId, action: "approve" },
       "认可结果未确认，可重试。");
 
+  const matchesReservation = (records: readonly { key: string }[], selectionKeys: readonly string[]) =>
+    records.length === selectionKeys.length && records.every((record, index) => record.key === selectionKeys[index]);
+  const reservationChanged = "素材选择已变更，自动发送已取消。请核对附件后重新发送。";
   const sendMessage = async (mode: "new" | "steer" = "new", retry = false,
-    attachmentTiming?: { clickedAt: number; readyAt: number } | null) => {
+    attachmentTiming?: { clickedAt: number; readyAt: number } | null, reservedChoices?: readonly string[]) => {
     if (sendingNow || sending.current.has(conversationId ?? "new")) return;
     if (skillMutation) { setActionError("Skill 目录正在更新，完成后再发送。聊天草稿已保留。"); return; }
     const draft = currentDraft;
-    if (!retry && mode === "new" && hasPendingRecovery) {
-      setActionError("有上次上传结果待核对的素材：请先选择原文件继续或移除，再发送。"); return;
+    let previous = retry ? pendingForComposer : undefined;
+    if (!retry && mode === "new") {
+      // 另一页可能已认领，storage 通知还没投递。普通发送也先核对这份草稿的原命令。
+      try {
+        const scope = draftSendScope(draftId, visibleDraftSendId, storageOwner);
+        const shared = readDraftSend(scope, visibleDraftSendId, storageOwner);
+        if (shared?.state === "accepted") { consumeAcceptedDraft(draftId, visibleDraftSendId); return; }
+        if (shared?.state === "pending") {
+          if (reservedChoices) return;
+          previous = { command: shared.command, draftSendId: visibleDraftSendId, draftScope: scope };
+        } else if (conversationId && visibleDraftSendId.startsWith(legacyDraftSendId) && readLegacySend(conversationId, storageOwner)) {
+          refreshDraftUploads();
+          setActionError("旧版页面有待核对的发送，请先重试上次发送。当前草稿已保留。");
+          return;
+        }
+      } catch { setActionError("无法核对这份草稿的发送状态，请恢复本地存储后重试。"); return; }
     }
-    if (!retry && mode === "new" && pendingFiles.length > 0) {
-      if (onlyUploadingPending && (draft.text.trim() || draft.uploads?.length) && !(conversationId && pendingSend[conversationId])) {
-        setActionError("");
-        const reservation = streamDisconnected ? null : { clickedAt: performance.now(), readyAt: null };
-        setAutoSendDrafts(current => current[draftId] === undefined ? { ...current, [draftId]: reservation } : current);
+    if (retry && !previous) return;
+    const reusing = previous !== undefined;
+    let selectedUploads: UploadAttachment[] = [];
+    if (!reusing && mode === "new") {
+      // storage 通知可晚于点击。发送本身读共享选择，不使用渲染时已过期的附件。
+      const latest = readDraftUploads(draftId);
+      if (!latest) { setActionError("无法读取附件草稿，请恢复本地存储后重试。"); return; }
+      const jobs = uploadsEntriesRef.current.filter(job => job.owner === draftId
+        && (job.confirmedAt === null || latest.some(choice => choice.intent?.commandId === job.id)));
+      if (latest.some(({ intent }) => intent && !jobs.some(job => job.id === intent.commandId))) {
+        setActionError("有上次上传结果待核对的素材：请先选择原文件继续或移除，再发送。"); return;
+      }
+      if (reservedChoices && !matchesReservation(latest, reservedChoices)) { setActionError(reservationChanged); return; }
+      selectedUploads = latest.flatMap(choice => choice.attachment ? [choice.attachment] : []);
+      if (jobs.length > 0) {
+        if (jobs.every(job => job.phase === "queued" || job.phase === "uploading")
+          && (draft.text.trim() || selectedUploads.length) && !pendingForComposer) {
+          setActionError("");
+          const timing = streamDisconnected ? null : { clickedAt: performance.now(), readyAt: null };
+          const reservation = { timing, selectionKeys: latest.map(choice => choice.key) };
+          setAutoSendDrafts(current => current[draftId] === undefined ? { ...current, [draftId]: reservation } : current);
+        } else if (jobs.some(job => job.phase === "selected") && draft.text.trim()) {
+          setActionError("有待确认上传的素材：请先点击上方「确认拥有或获准使用，上传」，或移除素材后再发送。");
+        } else if (jobs.some(job => job.phase === "failed") && draft.text.trim()) {
+          setActionError("有上传失败的素材：请点击上方「重试上传」或「移除失败文件」后再发送。");
+        }
         return;
       }
-      if (hasSelectedFiles && draft.text.trim()) {
-        setActionError("有待确认上传的素材：请先点击上方「确认拥有或获准使用，上传」，或移除素材后再发送。");
-      } else if (hasFailedFiles && draft.text.trim()) {
-        setActionError("有上传失败的素材：请点击上方「重试上传」或「移除失败文件」后再发送。");
-      }
-      return;
     }
-    if (!retry && ((!draft.text.trim() && !(mode === "new" && draft.uploads?.length))
-      || (conversationId && pendingSend[conversationId]))) return;
+    if (!reusing && ((!draft.text.trim() && selectedUploads.length === 0) || blocksCurrentDraft)) return;
     const submitAt = performance.now();
     const originGeneration = viewGeneration.current.token;
     // 用户提交瞬间预热审阅舞台与 review-workspace.css，不阻塞首屏 /agent 打开，但在首个交付前就绪。
     preloadWorkStageSurface();
-    let id = conversationId;
-    if (!id) {
-      sending.current.add("new"); setSendingNow(true);
-      try {
-        const created = await createDraftConversation();
-        id = created.id;
-      } catch (error) {
-        setActionError(error instanceof Error ? error.message : "创建会话失败。");
-        setSendingNow(false); return;
-      } finally { sending.current.delete("new"); }
-    }
     const activeMessage = view.messages.find(message => message.role === "user" && message.requestId === view.activeRequestId);
     const target = draft.targetArtifactId && draft.targetRevisionId
       ? { artifactId: draft.targetArtifactId, revisionId: draft.targetRevisionId, workId: draft.targetWorkId ?? null, ...(draft.targetSegment ? { segment: draft.targetSegment } : {}) }
       : null;
-    if (!retry && mode === "new" && target) {
+    if (!reusing && mode === "new" && target) {
       const head = view.artifacts.find(artifact => artifact.id === target.artifactId);
       if (head && head.revisionId !== target.revisionId) {
         setActionError("绑定的修改目标已过期，请查看最新版本，再决定是否修改。"); setSendingNow(false); return;
       }
     }
-    if (!retry && mode === "steer" && target && (activeMessage?.target?.artifactId !== target.artifactId || activeMessage.target.revisionId !== target.revisionId)) {
+    if (!reusing && mode === "steer" && target && (activeMessage?.target?.artifactId !== target.artifactId || activeMessage.target.revisionId !== target.revisionId)) {
       setActionError("这份草稿针对另一份产物，请正常发送为新请求，或先清除修改目标。"); setSendingNow(false); return;
     }
-    const command = retry ? pendingSend[id]! : {
+    let command: MessageInput = previous?.command ?? {
       ...messageInput(draft.text.trim(), mode === "steer" ? activeMessage?.target ?? null : target),
       proposalRef: draft.proposalId && draft.proposalDigest ? { proposalId: draft.proposalId, digest: draft.proposalDigest } : null,
       // G4-2：作品库选材只随 new 请求携带（steer 是对在途请求的补充说明）；重试沿用原命令。
       ...(mode === "new" && draft.librarySelections?.length ? { librarySelections: draft.librarySelections.map(pick => pick.selection) } : {}),
-      ...(mode === "new" && draft.uploads?.length ? { uploads: draft.uploads.map(item => item.source) } : {}),
+      ...(mode === "new" && selectedUploads.length ? { uploads: selectedUploads.map(item => item.source) } : {}),
       skillId: mode === "steer" ? null : skillId, mode, steerRequestId: mode === "steer" ? view.activeRequestId : null,
     };
+    const sharedId = previous ? previous.draftSendId : mode === "new" ? visibleDraftSendId : undefined;
+    let sharedScope = draftId;
+    if (sharedId !== undefined) {
+      try {
+        sharedScope = previous?.draftScope ?? draftSendScope(draftId, sharedId, storageOwner);
+        if (!reusing) {
+          flushDraftSaves(draftId);
+          const saved = loadDraftText(draftId, storageOwner);
+          if (saved && saved.draftSendId === undefined && sharedId.startsWith(legacyDraftSendId)) {
+            const { draftSendId: _draftSendId, ...observed } = draft;
+            if (JSON.stringify(saved) !== JSON.stringify(observed)) {
+              setActionError("旧版页面更新了草稿，请重新核对后发送。"); return;
+            }
+            saveComposerDraft(draftId, { ...saved, draftSendId: sharedId }, storageOwner);
+          }
+        }
+        const claimed = claimDraftSend(sharedScope, sharedId, command, storageOwner);
+        if (claimed.state === "accepted") { consumeAcceptedDraft(draftId, sharedId); return; }
+        command = claimed.command;
+      } catch {
+        setActionError("无法保存共享的发送命令，消息未发出。请恢复浏览器本地存储后重试。");
+        return;
+      }
+    }
+    const sendingRecord: PendingDraftSend = sharedId === undefined ? { command } : { command, draftSendId: sharedId, draftScope: sharedScope };
+    let id = conversationId;
+    if (id === null) {
+      if (sharedId === undefined) return;
+      setActionError(""); sending.current.add("new"); setSendingNow(true);
+      setPendingSend(current => ({ ...current, new: sendingRecord }));
+      refreshDraftUploads();
+      try {
+        id = (await createDraftConversation(sharedId)).id;
+        if (reservedChoices) {
+          const latest = readDraftUploads(id);
+          if (!latest || !matchesReservation(latest, reservedChoices) || latest.some(choice => choice.intent)) {
+            setActionError(reservationChanged); setSendingNow(false); return;
+          }
+        }
+      } catch (error) {
+        setActionError(error instanceof Error ? error.message : "创建会话结果未确认，可重试原命令。");
+        setSendingNow(false); return;
+      } finally { sending.current.delete("new"); }
+    }
+    if (sharedId === undefined && !reusing) {
+      try { localStorage.setItem(agentStorageKey("send", id, storageOwner), JSON.stringify(command)); } catch { /* 内存保留原 commandId。 */ }
+    }
     setActionError(""); sending.current.add(id); setSendingNow(true);
-    setPendingSend(current => ({ ...current, [id]: command }));
-    try { localStorage.setItem(agentStorageKey("send", id, storageOwner), JSON.stringify(command)); } catch { /* 内存保留原 commandId。 */ }
+    setPendingSend(current => {
+      const next = { ...current, [id]: sendingRecord };
+      if (next.new?.command.commandId === command.commandId) delete next.new;
+      return next;
+    });
     const forget = () => {
-      setPendingSend(current => { const next = { ...current }; delete next[id]; return next; });
-      try { localStorage.removeItem(agentStorageKey("send", id, storageOwner)); } catch { /* 缓存清理不改变服务端回执。 */ }
+      setPendingSend(current => {
+        if (current[id]?.command.commandId !== command.commandId) return current;
+        const next = { ...current }; delete next[id]; return next;
+      });
+      if (sharedId === undefined) {
+        try {
+          if (readLegacySend(id, storageOwner)?.commandId === command.commandId) localStorage.removeItem(agentStorageKey("send", id, storageOwner));
+        } catch { /* 缓存清理不改变服务端回执。 */ }
+        refreshDraftUploads();
+      }
     };
+    const storedTextAtSubmit = loadDraftText(id, storageOwner)?.text;
     try {
       // 欢迎页建会话也是本次等待的一部分。若期间已转去其他会话，旧点击失效。
       if (command.mode === "new" && attachmentTiming !== null && mounted.current && activeId.current === id &&
@@ -1499,14 +1682,28 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       }
       const receipt = await agentApi.sendMessages(id, command);
       if (command.mode === "new") bindSubmittedTurnTiming(command.commandId, id, receipt);
+      if (sharedId !== undefined) {
+        try { acceptDraftSend(sharedScope, sharedId, storageOwner); } catch { /* 已受理；存储失败时仍可凭原命令向服务端核对。 */ }
+        refreshDraftUploads();
+      }
       forget();
       // 原型约定：指定 Skill 只用于下一条请求。new 被服务端明确接收后恢复自动选择；
       // 结果未知或明确未受理时不消费（原请求仍带当时 skillId），steer 不携带也不消费。
-      if (command.mode === "new") setSkillId(null);
-      setDrafts(current => {
+      if (command.mode === "new") {
+        setSkillId(null);
+        if (command.uploads?.length) {
+          changeDraftUploads(() => retireUploadRecords(draftUploads(id, storageOwner).filter(({ attachment }) => attachment
+            && command.uploads!.some(ref => ref.artifactId === attachment.source.artifactId && ref.revisionId === attachment.source.revisionId))));
+        }
+      }
+      if (sharedId !== undefined) consumeAcceptedDraft(id, sharedId);
+      else setDrafts(current => {
         const pending = current[id];
-        // 首次干预可继承正在执行的目标；重试只能依据原 command，不能借用重试时的新绑定。
-        const submittedTarget = retry ? command.target : target;
+        const saved = loadDraftText(id, storageOwner);
+        // 旧命令没有草稿身份，不消费其他页后来保存的带版本草稿。
+        if (reusing && command.mode === "new" && saved?.draftSendId !== undefined) return current;
+        // 首次干预可继承正在执行的目标；旧格式重试只能依据原 command。
+        const submittedTarget = reusing ? command.target : target;
         if (pending?.text.trim() !== command.text
           || pending.targetArtifactId !== (submittedTarget?.artifactId ?? null)
           || pending.targetRevisionId !== (submittedTarget?.revisionId ?? null)
@@ -1514,17 +1711,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           || JSON.stringify(pending.targetSegment ?? null) !== JSON.stringify(submittedTarget?.segment ?? null)
           || (pending.proposalId ?? null) !== (command.proposalRef?.proposalId ?? null)
           || (pending.proposalDigest ?? null) !== (command.proposalRef?.digest ?? null)
-          || (command.mode === "new" && (pending.pendingUploads?.length
-            || JSON.stringify(pending.uploads?.map(item => item.source) ?? []) !== JSON.stringify(command.uploads ?? [])))
           || JSON.stringify(pending.librarySelections ?? []) !== JSON.stringify(draft.librarySelections ?? [])) return current;
-        // steer 只发送文本，保留下一条消息的待核对附件和库选材。
+        // 上传选择分开消费；steer 只发文本，不修改下一条消息的附件或库选材。
         const keepPicks = command.mode === "new" ? [] : pending.librarySelections ?? [];
-        const keepUploads = command.mode === "steer" ? pending.uploads : undefined;
-        const keepPending = command.mode === "steer" ? pending.pendingUploads : undefined;
-        const reset: DraftState = { text: "", targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, librarySelections: keepPicks,
-          ...(keepUploads?.length ? { uploads: keepUploads } : {}), ...(keepPending?.length ? { pendingUploads: keepPending } : {}) };
+        const reset: DraftState = { text: "", targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, librarySelections: keepPicks };
         cancelDraftSave(id);
-        if (keepPicks.length || keepUploads?.length || keepPending?.length) saveDraft(id, reset, storageOwner); else clearDraft(id, storageOwner);
+        if (saved && saved.text !== storedTextAtSubmit && saved.text.trim() !== command.text) return { ...current, [id]: saved };
+        if (keepPicks.length || readDraftUploads(id)?.length) saveComposerDraft(id, reset, storageOwner); else clearDraft(id, storageOwner);
         return { ...current, [id]: reset };
       });
       await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
@@ -1532,12 +1725,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (view.windowAnchor && activeId.current === id) navigate(`/agent/${encodeURIComponent(id)}`);
     } catch (error) {
       if (command.mode === "new") timingTracker.forgetCommand(command.commandId);
-      if (error instanceof AgentApiError && error.payload.status < 500) forget();
+      if (error instanceof AgentApiError && error.payload.status < 500 && (sharedId === undefined || error.payload.code !== "IDEMPOTENCY_CONFLICT")) {
+        if (sharedId !== undefined) {
+          try { releaseDraftSend(sharedScope, sharedId, storageOwner); } catch { /* 下次仍用同一命令核对。 */ }
+          refreshDraftUploads();
+        }
+        forget();
+      }
       if (activeId.current === id) setActionError(error instanceof Error ? error.message : "发送结果未确认，请重试上次发送。");
     } finally { sending.current.delete(id); setSendingNow(false); }
   };
 
-  // 任一会话出现上传失败或新增未确认文件时撤回自动发送预约，避免丢掉视频附件只发纯文字。
+  const activeReservationChanged = Boolean(autoSendReservation && choices && !matchesReservation(choices, autoSendReservation.selectionKeys));
+  useEffect(() => {
+    if (activeReservationChanged) setActionError(reservationChanged);
+  }, [draftId, activeReservationChanged]);
+  // 摘要、进度、回执仍属同一选择；新增、移除、重选或换序都要重新确认发送。
   useEffect(() => {
     setAutoSendDrafts(current => {
       const armedIds = Object.keys(current);
@@ -1546,16 +1749,17 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       const next = { ...current };
       for (const id of armedIds) {
         const jobs = uploads.entries.filter(job => job.owner === id);
-        const recovering = (draftsRef.current[id]?.pendingUploads ?? [])
-          .some(intent => !jobs.some(job => job.id === intent.commandId));
-        if (recovering || jobs.some(job => job.phase === "failed" || job.phase === "selected")) {
+        const latest = readDraftUploads(id);
+        const invalidated = !latest || !matchesReservation(latest, next[id]!.selectionKeys)
+          || latest.some(({ intent }) => intent && !jobs.some(job => job.id === intent.commandId));
+        if (invalidated || jobs.some(job => job.phase === "failed" || job.phase === "selected")) {
           delete next[id];
           changed = true;
         }
       }
       return changed ? next : current;
     });
-  }, [uploads.entries]);
+  }, [uploads.entries, attachmentVersion, readDraftUploads]);
 
   // 候选采用沿用普通会话请求；准确引用藏在可读链接里，独立命令不消费输入框或 Skill 草稿。
   const adoptMaterial = async (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number): Promise<boolean> => {
@@ -1601,7 +1805,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   // 失败回合一键重试：按原 requestId 找到对应用户消息并重新发送，不改写当前输入框草稿。
   const retryFailedTurn = async (failedRequestId: string | null) => {
     const id = view.conversation.id;
-    if (!id || !failedRequestId || !canSend || sendingNow || sending.current.has(id) || view.activeRequestId || pendingSend[id]) return;
+    if (!id || !failedRequestId || !canSend || sendingNow || sending.current.has(id) || view.activeRequestId || pendingForComposer) return;
     const failedUserMsg = [...view.messages].reverse().find(item => item.role === "user" && item.requestId === failedRequestId);
     if (!failedUserMsg) return;
     const command: MessageInput = {
@@ -1897,22 +2101,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const canSend = model?.availability === "configured";
   // 预约了「上传完成后自动发送」的当前会话，在待上传队列清零且全部入库后自动触发发送。
   useEffect(() => {
-    if (autoSendReservation === undefined || pendingFiles.length > 0 || hasPendingRecovery) return;
-    const attachmentTiming = autoSendReservation === null ? null : {
-      clickedAt: autoSendReservation.clickedAt, readyAt: autoSendReservation.readyAt ?? performance.now(),
-    };
-    if (!canSend || Boolean(skillMutation) || sendingNow || (conversationId && pendingSend[conversationId])) {
-      if (attachmentTiming && autoSendReservation?.readyAt === null) {
-        setAutoSendDrafts(current => current[draftId] === autoSendReservation ? { ...current, [draftId]: attachmentTiming } : current);
+    if (!autoSendReservation || pendingFiles.length > 0 || hasPendingRecovery) return;
+    const { timing, selectionKeys } = autoSendReservation;
+    const attachmentTiming = timing === null ? null : { clickedAt: timing.clickedAt, readyAt: timing.readyAt ?? performance.now() };
+    if (!canSend || Boolean(skillMutation) || sendingNow || pendingForComposer) {
+      if (attachmentTiming && timing?.readyAt === null) {
+        setAutoSendDrafts(current => current[draftId] === autoSendReservation
+          ? { ...current, [draftId]: { timing: attachmentTiming, selectionKeys } } : current);
       }
       return;
     }
     disarmAutoSend(draftId);
-    if (currentDraft.text.trim() || currentDraft.uploads?.length) {
-      void sendMessage("new", false, page === "chat" ? attachmentTiming : null);
+    if (currentDraft.text.trim() || readyUploads.length) {
+      void sendMessage("new", false, page === "chat" ? attachmentTiming : null, selectionKeys);
     }
-  }, [autoSendReservation, pendingFiles.length, hasPendingRecovery, draftId, canSend, skillMutation, sendingNow, conversationId, pendingSend, currentDraft.text, currentDraft.uploads?.length, page]);
-  const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(conversationId && pendingSend[conversationId]) || Boolean(view.activeRequestId);
+  }, [autoSendReservation, pendingFiles.length, hasPendingRecovery, draftId, canSend, skillMutation, sendingNow, conversationId, pendingForComposer, currentDraft.text, readyUploads.length, page]);
+  const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(pendingForComposer) || Boolean(view.activeRequestId);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
   const openConversation = (id: string) => { preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
@@ -2252,20 +2456,28 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {currentDraft.librarySelections?.length ? <div className="agent-library-chips">
                 {currentDraft.librarySelections.map((pick, index) => <span className="agent-library-chip" key={index}>作品库 · {pick.label}<button type="button" onClick={() => removeLibrarySelection(index)} aria-label={`移除 ${pick.label}`}><X /></button></span>)}
               </div> : null}
-              {currentDraft.uploads?.length || pendingFiles.length || orphanIntents.length ? <Suspense fallback={null}>
-                <UploadChips attachments={currentDraft.uploads} pending={pendingFiles} recovering={orphanIntents}
-                  onRemove={attachment => updateDraft(draft => ({ uploads: draft.uploads!.filter(item => item.source.revisionId !== attachment.source.revisionId) }))}
-                  onCancel={id => { disarmAutoSend(draftId); uploads.remove(id); removePendingIntent(draftId, id); }}
+              {readyUploads.length || pendingFiles.length || orphanIntents.length ? <Suspense fallback={null}>
+                <UploadChips attachments={readyUploads} pending={pendingFiles} recovering={orphanIntents}
+                  reselection={reselectedFile?.draftId === draftId ? reselectedFile : null}
+                  onConfirmReselection={confirmReselectedFile}
+                  onRemove={attachment => {
+                    if (changeDraftUploads(() => retireUploadRecords(draftUploads(draftId, storageOwner).filter(record => record.attachment?.source.revisionId === attachment.source.revisionId)))) disarmAutoSend(draftId);
+                  }}
+                  onCancel={id => {
+                    const job = pendingFiles.find(entry => entry.id === id)!;
+                    if (job.confirmedAt === null || removePendingIntent(draftId, id)) { disarmAutoSend(draftId); uploads.remove(id); }
+                  }}
                   onClearFailed={() => {
                     disarmAutoSend(draftId);
-                    const failedIds = pendingFiles.filter(job => job.phase === "failed").map(job => job.id);
-                    uploads.removeFailed(draftId);
-                    for (const id of failedIds) removePendingIntent(draftId, id);
+                    for (const job of pendingFiles.filter(job => job.phase === "failed")) {
+                      if (removePendingIntent(draftId, job.id)) uploads.remove(job.id);
+                    }
                   }}
                   onConfirm={() => void confirmUploads()}
                   onResumeRecovering={resumeRecovering}
                   onRemoveRecovering={removeRecoveringIntent} />
               </Suspense> : null}
+              {legacyUploadsNeedSelection ? <p className="agent-config-note" role="status">旧版页面更新了附件，本页不会自动带入。需要使用时请在本页重新选择。</p> : null}
               {autoSendArmed && onlyUploadingPending ? <div className="agent-config-note agent-autosend-note" role="status">
                 <span>已预约：素材上传完成后自动发送本条消息。</span>
                 <button type="button" className="agent-text-link" onClick={() => disarmAutoSend(draftId)}>取消自动发送</button>
@@ -2312,7 +2524,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   <button type="button" className="agent-library-picker-trigger" aria-label="上传素材" title="上传素材，也可拖入文件或粘贴截图"
                     disabled={sendingNow} onClick={() => filePicker.current?.click()}><Paperclip aria-hidden="true" />上传素材</button></div>
                   {(() => {
-                    const canAutoSendWhileUploading = onlyUploadingPending && Boolean(currentDraft.text.trim() || currentDraft.uploads?.length);
+                    const canAutoSendWhileUploading = onlyUploadingPending && Boolean(currentDraft.text.trim() || readyUploads.length);
                     const sendLabel = canAutoSendWhileUploading
                       ? (autoSendArmed ? "已预约上传后自动发送" : "上传完成后自动发送")
                       : view.activeRequestId ? "排队发送" : "发送";
@@ -2321,13 +2533,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                       : view.activeRequestId ? "等待当前请求完成后处理" : "发送";
                     const sendDisabled = !canSend
                       || Boolean(skillMutation)
+                      || choices === null
                       || hasPendingRecovery
-                      || (!currentDraft.text.trim() && !currentDraft.uploads?.length)
+                      || (!currentDraft.text.trim() && readyUploads.length === 0)
                       || (pendingFiles.length > 0 && !canAutoSendWhileUploading)
                       || (canAutoSendWhileUploading && autoSendArmed)
                       || sendingNow
-                      || !!pendingSend[conversationId!];
-                    return <div className="agent-send-actions">{view.activeRequestId ? <button type="button" disabled={!!currentDraft.proposalId || Boolean(skillMutation) || !currentDraft.text.trim() || sendingNow || !!pendingSend[conversationId!]} onClick={() => void sendMessage("steer")} title={activeWork ? `补充正在处理的「${activeWork.title}」` : "补充当前正在处理的请求"}>{activeWork ? `补充「${activeWork.title}」` : "补充当前请求"}</button> : null}<button className="agent-send" data-queued={Boolean(view.activeRequestId || canAutoSendWhileUploading) || undefined} type="button" aria-label={sendLabel} title={sendTitle} onClick={() => void sendMessage()} disabled={sendDisabled}>{canAutoSendWhileUploading ? <span>{autoSendArmed ? "待上传" : "传完发"}</span> : view.activeRequestId ? <span>排队</span> : null}<ArrowUp /></button></div>;
+                      || blocksCurrentDraft;
+                    return <div className="agent-send-actions">{view.activeRequestId ? <button type="button" disabled={!!currentDraft.proposalId || Boolean(skillMutation) || !currentDraft.text.trim() || sendingNow || Boolean(pendingForComposer)} onClick={() => void sendMessage("steer")} title={activeWork ? `补充正在处理的「${activeWork.title}」` : "补充当前正在处理的请求"}>{activeWork ? `补充「${activeWork.title}」` : "补充当前请求"}</button> : null}<button className="agent-send" data-queued={Boolean(view.activeRequestId || canAutoSendWhileUploading) || undefined} type="button" aria-label={sendLabel} title={sendTitle} onClick={() => void sendMessage()} disabled={sendDisabled}>{canAutoSendWhileUploading ? <span>{autoSendArmed ? "待上传" : "传完发"}</span> : view.activeRequestId ? <span>排队</span> : null}<ArrowUp /></button></div>;
                   })()}
                 </div>
               </div>
@@ -2346,9 +2559,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     {canManage ? <button type="button" className="agent-text-link agent-composer-models-link" onClick={() => setPage("models")}>模型配置</button> : null}
                   </div>;
                 })() : null}
-                <span id="agent-composer-hint" className="agent-composer-hint">{hasPendingRecovery ? "有待核对的上传素材 · 选择原文件继续或移除后发送 · Shift + Enter 换行" : onlyUploadingPending ? (autoSendArmed ? "素材上传完成后自动发送 · Shift + Enter 换行" : "素材上传中 · Enter 传完后自动发送 · Shift + Enter 换行") : `Enter ${view.activeRequestId ? "排队发送" : "发送"} · Shift + Enter 换行`}</span>
+                <span id="agent-composer-hint" className="agent-composer-hint">{choices === null ? "无法读取附件草稿 · 请恢复浏览器本地存储后重试" : hasPendingRecovery ? "有待核对的上传素材 · 选择原文件继续或移除后发送 · Shift + Enter 换行" : onlyUploadingPending ? (autoSendArmed ? "素材上传完成后自动发送 · Shift + Enter 换行" : "素材上传中 · Enter 传完后自动发送 · Shift + Enter 换行") : `Enter ${view.activeRequestId ? "排队发送" : "发送"} · Shift + Enter 换行`}</span>
               </div> : <div id="agent-composer-hint" className="agent-config-note" role="status">{canManage ? <>可以先写草稿，发送前请<button className="agent-text-link" type="button" onClick={() => setPage("models")}>配置文本模型</button>。</> : bootstrap ? "可以先写草稿，请联系管理员配置文本模型后发送。" : "可以先写草稿。"}</div>}
-              {conversationId && pendingSend[conversationId] && !sendingNow ? <button type="button" className="agent-retry-send" onClick={() => void sendMessage("new", true)}>重试上次发送（保留原请求）</button> : null}
+              {pendingForComposer && !sendingNow ? <button type="button" className="agent-retry-send" onClick={() => void sendMessage("new", true)}>重试上次发送（保留原请求）</button> : null}
             </footer>
           </section>
         </Panel>

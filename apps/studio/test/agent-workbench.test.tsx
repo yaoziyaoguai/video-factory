@@ -10,9 +10,11 @@ import { ProposalCard } from "../src/client/agent/AgentWorkbench.js";
 import { MarkdownText } from "../src/client/agent/markdown.js";
 import { FilePreview, MediaPreview, ProjectPreview, RunCard } from "../src/client/agent/ProductionCards.js";
 import {
-  appendNotice, clearDraft, draftStorageKey, loadDraft, loadPanelLayout, mergeArtifacts, mergeLibraryPicks, mergeMessages, mergeProposals, saveDraft, savePanelLayout,
+  appendNotice, clearDraft, draftStorageKey, loadDraft, loadPanelLayout, mergeArtifacts, mergeLibraryPicks, mergeMessages, mergeProposals, saveComposerDraft, saveDraft, savePanelLayout,
   type LibraryPick,
 } from "../src/client/agent/workspace-state.js";
+import { draftUploads, moveDraftUploads, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch } from "../src/client/agent/draft-uploads.js";
+import { acceptDraftSend, claimDraftSend, readDraftSend, releaseDraftSend } from "../src/client/agent/draft-send.js";
 import type {
   ArtifactDraft, ArtifactHead, ArtifactRevision, Bootstrap, Conversation, LegacyProductionSpec, LibraryVideo, MaterialBatch, Message, MessageInput, ProductionSpec, Snapshot, Proposal, Run, SkillPackagesView, UploadAttachment, UploadReceipt, Work,
 } from "../src/shared/agent/generated/contracts.js";
@@ -1506,6 +1508,207 @@ it("S1-08 恢复首页外旧修订时，不能丢弃快于快照的 head 读取"
   expect(screen.getByText("查看最新 v3")).toBeInTheDocument();
 });
 
+it.each([false, true])("同一份共享草稿在通知前点击发送也只能沿用原请求；原请求已确认=%s", async accepted => {
+  const a = conversationFixture("shared-send", "共享消息意图");
+  const text = "这条草稿只发送一次";
+  const draftSendId = "cmd-shared-draft";
+  saveDraft(a.id, { text, draftSendId, targetArtifactId: null, targetRevisionId: null });
+  const message = messageFixture({ id: "msg-shared-draft", role: "user", text });
+  const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snapshotFixture(a) }, onRequest: (url, call) => {
+    if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { requestId: "req-shared", messageId: message.id, replayed: true } };
+    if (url.endsWith(`/messages/${message.id}`)) return { status: 200, body: message };
+    return null;
+  } });
+  renderAt(`/agent/${a.id}`);
+  await screen.findByRole("heading", { name: a.title });
+  const original: MessageInput = { commandId: draftSendId, text, target: null, skillId: null, steerRequestId: null, proposalRef: null, mode: "new" };
+  claimDraftSend(a.id, draftSendId, original);
+  if (accepted) acceptDraftSend(a.id, draftSendId);
+  // 不派发 storage 事件，旧画面仍显示普通发送。
+  await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue(""));
+  const posts = () => calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+  expect(posts().map(call => call.body)).toEqual(accepted ? [] : [original]);
+  // 用户明确重新输入完全相同的文字，得到另一份草稿和另一个命令。
+  await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), text);
+  await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+  expect(posts()).toHaveLength(accepted ? 1 : 2);
+  expect(posts().at(-1)?.body).toMatchObject({ text });
+  expect((posts().at(-1)?.body as MessageInput).commandId).not.toBe(draftSendId);
+});
+
+it("并发认领同一草稿的两页共用命令；明确拒绝后仍可重新尝试，不串到另一会话", () => {
+  const id = "simultaneous-send", token = "cmd-same-edit";
+  const plan: MessageInput = { commandId: "first-local", text: "正式发送", target: null, mode: "new", skillId: null, proposalRef: null, steerRequestId: null };
+  const write = Storage.prototype.setItem;
+  let inBetween: ReturnType<typeof claimDraftSend> | undefined;
+  const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+    if (key.endsWith(`:${id}:${token}`) && !inBetween) {
+      spy.mockRestore();
+      inBetween = claimDraftSend(id, token, { ...plan, commandId: "second-local" });
+    }
+    write.call(this, key, value);
+  });
+  const first = claimDraftSend(id, token, plan);
+  expect(first).toEqual({ state: "pending", command: { ...plan, commandId: token } });
+  expect(inBetween).toEqual(first);
+  releaseDraftSend(id, token);
+  expect(readDraftSend(id, token)).toBeNull();
+  expect(claimDraftSend(id, token, plan)).toEqual(first);
+  acceptDraftSend(id, token);
+  expect(claimDraftSend(id, token, plan)).toEqual({ state: "accepted" });
+  expect(readDraftSend("another-conversation", token)).toBeNull();
+});
+
+it("已打开的另一页可编辑成新草稿，旧发送被确认时不清除它", async () => {
+  const a = conversationFixture("shared-new-edit", "保留后续草稿");
+  const token = "cmd-original-only";
+  const original: MessageInput = { commandId: token, text: "旧草稿", target: null, mode: "new", skillId: null, proposalRef: null, steerRequestId: null };
+  saveDraft(a.id, { text: original.text, draftSendId: token, targetArtifactId: null, targetRevisionId: null });
+  claimDraftSend(a.id, token, original);
+  const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snapshotFixture(a) }, onRequest: (url, call) => {
+    if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { requestId: "req-next", messageId: "next-msg", replayed: false } };
+    return null;
+  } });
+  renderAt(`/agent/${a.id}`);
+  await screen.findByRole("button", { name: /重试上次发送/ });
+  const composer = screen.getByRole("textbox", { name: "消息输入" });
+  fireEvent.change(composer, { target: { value: "B 已编辑的后续草稿" } });
+  acceptDraftSend(a.id, token);
+  act(() => window.dispatchEvent(new StorageEvent("storage", { key: `vf:agent-draft-send:${a.id}:${token}/accepted` })));
+  expect(composer).toHaveValue("B 已编辑的后续草稿");
+  expect(screen.queryByRole("button", { name: /重试上次发送/ })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+  const [post] = calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+  expect(post?.body).toMatchObject({ text: "B 已编辑的后续草稿" });
+  expect((post?.body as MessageInput).commandId).not.toBe(token);
+});
+
+it("事件流失败对成功快照也退避；短暂 open 不清零，稳定后恢复首档且切页取消重连", async () => {
+  const a = conversationFixture("sse-paced", "断流退避"), b = conversationFixture("sse-next", "另一会话");
+  let snapshots = 0;
+  const reply = messageFixture({ id: "sse-recovered", role: "assistant", text: "断流期间已经完成" });
+  installWorkbenchRoutes({ conversations: [a, b], snapshots: { [a.id]: snapshotFixture(a), [b.id]: snapshotFixture(b) }, onRequest: url => {
+    if (!url.endsWith(`/${a.id}/snapshot`)) return null;
+    snapshots++;
+    return { status: 200, body: { ...snapshotFixture(a, snapshots > 1 ? { messages: [reply] } : {}), eventCursor: `cursor-paced-${snapshots}` } };
+  } });
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const last = () => FakeEventSource.instances.at(-1)!;
+  const fail = () => act(() => last().onerror?.());
+  vi.useFakeTimers();
+  try {
+    renderAt(`/agent/${a.id}`);
+    await advance(0);
+    expect(snapshots).toBe(1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    fail();
+    await advance(299);
+    expect(snapshots).toBe(1);
+    await advance(1);
+    expect(snapshots).toBe(2);
+    expect(last().url).toContain("cursor-paced-2");
+    expect(screen.getAllByText(reply.text)).toHaveLength(1);
+    last().emit("open", null);
+    await advance(800);
+    fail();
+    await advance(599);
+    expect(snapshots).toBe(2);
+    await advance(1);
+    expect(snapshots).toBe(3);
+    expect(last().url).toContain("cursor-paced-3");
+    last().emit("open", null);
+    await advance(1500);
+    fail();
+    await advance(300);
+    expect(snapshots).toBe(4);
+    expect(screen.getAllByText(reply.text)).toHaveLength(1);
+    expect(FakeEventSource.instances.filter(source => !source.closed)).toEqual([last()]);
+    fail();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: b.title })); });
+    await advance(5000);
+    expect(snapshots).toBe(4);
+    expect(last().url).toContain(b.id);
+    expect(FakeEventSource.instances.filter(source => !source.closed)).toEqual([last()]);
+  } finally { vi.useRealTimers(); }
+});
+
+it("欢迎页创建回执丢失，刷新后重试同一创建与发送身份", async () => {
+  const a = conversationFixture("conv-replayed-welcome", "原来的欢迎页会话");
+  let creates = 0;
+  const calls = installWorkbenchRoutes({ conversations: [], snapshots: { [a.id]: snapshotFixture(a) }, onRequest: (url, call) => {
+    if (call.method === "POST" && url.endsWith("/conversations")) {
+      return ++creates === 1 ? { status: 503, body: { code: "UNAVAILABLE", message: "创建回执未到" } } : { status: 201, body: a };
+    }
+    if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { requestId: "req-welcome-replay", messageId: "msg-welcome-replay", replayed: false } };
+    return null;
+  } });
+  const first = renderAt("/agent");
+  const text = "从欢迎页开始一件作品";
+  fireEvent.change(await screen.findByRole("textbox", { name: "消息输入" }), { target: { value: text } });
+  await userEvent.click(await screen.findByRole("button", { name: /^发送$/ }));
+  await screen.findByRole("button", { name: /重试上次发送/ });
+  first.unmount();
+  renderAt("/agent");
+  await userEvent.click(await screen.findByRole("button", { name: /重试上次发送/ }));
+  const created = calls.filter(call => call.method === "POST" && call.url.endsWith("/conversations"));
+  const sent = calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+  expect(created).toHaveLength(2);
+  expect(created[0]!.body).toEqual(created[1]!.body);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.url).toContain(a.id);
+  expect(sent[0]!.body).toMatchObject({ commandId: (created[0]!.body as { commandId: string }).commandId, text });
+});
+
+it("原发送结果未知时编辑下一稿并刷新，仍可恢复原命令且不消费下一稿", async () => {
+  const a = conversationFixture("pending-after-reload", "核对原单并保留下一稿");
+  let posts = 0;
+  const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snapshotFixture(a) }, onRequest: (url, call) => {
+    if (call.method !== "POST" || !url.endsWith("/messages")) return null;
+    if (++posts === 1) return { status: 503, body: { code: "UNAVAILABLE", message: "首条结果未知" } };
+    return { status: 202, body: { requestId: "req-original", messageId: "msg-original", replayed: false } };
+  } });
+  const first = renderAt(`/agent/${a.id}`);
+  await screen.findByRole("heading", { name: a.title });
+  const text = screen.getByRole("textbox", { name: "消息输入" });
+  fireEvent.change(text, { target: { value: "第一条创作请求" } });
+  await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+  await screen.findByRole("button", { name: /重试上次发送/ });
+  fireEvent.change(text, { target: { value: "未发送的下一稿" } });
+  first.unmount();
+  renderAt(`/agent/${a.id}`);
+  const next = screen.getByRole("textbox", { name: "消息输入" });
+  expect(next).toHaveValue("未发送的下一稿");
+  await userEvent.click(await screen.findByRole("button", { name: /重试上次发送/ }));
+  const requests = calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+  expect(requests).toHaveLength(2);
+  expect(requests[0]!.body).toEqual(requests[1]!.body);
+  expect(requests[1]!.body).toMatchObject({ text: "第一条创作请求" });
+  expect(next).toHaveValue("未发送的下一稿");
+});
+
+it("消费一份旧草稿后仍能恢复旧页后来写入的无版本新文字", async () => {
+  const a = conversationFixture("later-legacy-edit", "恢复旧页的新文字");
+  const initial = { text: "旧写第一稿", targetArtifactId: null, targetRevisionId: null };
+  saveDraft(a.id, initial);
+  const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snapshotFixture(a) }, onRequest: (url, call) => {
+    if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { requestId: "req-legacy-consumed", messageId: "msg-legacy-consumed", replayed: false } };
+    return null;
+  } });
+  const first = renderAt(`/agent/${a.id}`);
+  await screen.findByRole("heading", { name: a.title });
+  await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue(""));
+  // d9ab8df 保存的是没有 draftSendId 的草稿，即使先前已被新版认领过。
+  const later = "旧页面后来另写的未发送文字";
+  saveDraft(a.id, { ...initial, text: later });
+  first.unmount();
+  renderAt(`/agent/${a.id}`);
+  expect(await screen.findByRole("textbox", { name: "消息输入" })).toHaveValue(later);
+  await waitFor(() => expect(screen.getByRole("button", { name: /^发送$/ })).toBeEnabled());
+  expect(calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(1);
+});
+
 it("A-10 HTTP 回执丢失重试原 commandId，保留后来输入的草稿", async () => {
   const a = conversationFixture("a", "重试讨论"); let posts = 0;
   const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { a: snapshotFixture(a) }, onRequest: (url, call) => {
@@ -2904,6 +3107,259 @@ describe("本地素材与冻结画面参考", () => {
     await userEvent.click(screen.getByRole("button", { name: "发送" }));
     const sent = calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
     expect(sent.map(call => (call.body as MessageInput).uploads)).toEqual([[attachment.source, committed.source, resumed.source]]);
+  });
+
+  it.each([
+    { count: 1, remove: false }, { count: 1, remove: true },
+    { count: 3, remove: false }, { count: 3, remove: true },
+  ])("整批先确认落盘后才算摘要：$count 份，是否移除一项 $remove", async ({ count, remove }) => {
+    const a = conversationFixture("upload-hashing", "确认过的录音");
+    const prompt = "保留我确认的录音";
+    const message = messageFixture({ id: "msg-hash-intake", role: "user", text: prompt });
+    const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snapshotFixture(a) }, onRequest: (url, call) => {
+      if (call.method === "GET" && url.includes("/uploads/")) return { status: 404, body: { code: "NOT_FOUND", message: "尚未入库" } };
+      if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { messageId: message.id, requestId: "req-hash-intake" } };
+      if (url.endsWith(`/messages/${message.id}`)) return { status: 200, body: message };
+      return null;
+    } });
+    const files = Array.from({ length: count }, (_, index) => new File([`wav-${index}`], `录音-${index}.wav`, { type: "audio/wav" }));
+    const digests = await Promise.all(files.map(file => agentApi.hashFile(file)));
+    let resolveHash!: (digest: string) => void;
+    const delayed = new Promise<string>(resolve => { resolveHash = resolve; });
+    const hashing = vi.spyOn(agentApi, "hashFile").mockImplementation(file => {
+      expect(loadDraft(a.id)?.pendingUploads?.map(intent => intent.fileName)).toEqual(files.map(item => item.name));
+      return count === 3 && file === files[0] ? Promise.resolve(digests[0]!) : delayed;
+    });
+    const uploaded: UploadAttachment[] = [];
+    const upload = vi.spyOn(agentApi, "uploadFile").mockImplementation(async (_id, form) => {
+      const n = files.findIndex(file => file.name === form.file.name);
+      expect(n).toBeGreaterThanOrEqual(0);
+      expect(await agentApi.hashFile(form.file)).toBe(digests[n]);
+      expect(loadDraft(a.id)?.pendingUploads?.find(intent => intent.commandId === form.commandId)?.digest).toBe(digests[n]);
+      const audio = { ...attachment, source: { artifactId: `audio-${n}`, revisionId: `audio-rev-${n}` },
+        mimeType: "audio/wav" as const, facts: { fileName: form.file.name, sizeBytes: form.file.size, rights: "owned_or_licensed" as const } };
+      uploaded.push(audio);
+      return { conversation: { ...a, revision: a.revision + n + 1 }, attachment: audio };
+    });
+    const firstPage = renderAt(`/agent/${a.id}`);
+    await screen.findByRole("heading", { name: a.title });
+    fireEvent.change(screen.getByRole("textbox", { name: "消息输入" }), { target: { value: prompt } });
+    fireEvent.change(screen.getByLabelText("选择本地素材"), { target: { files } });
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+    await waitFor(() => expect(hashing).toHaveBeenCalledTimes(count === 3 ? 2 : 1));
+    const saved = loadDraft(a.id)!.pendingUploads!;
+    expect(saved.map(intent => intent.digest)).toEqual(count === 3 ? [digests[0], undefined, undefined] : [undefined]);
+    expect(upload).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    firstPage.unmount();
+    await act(async () => resolveHash(digests.at(-1)!));
+    hashing.mockRestore();
+
+    renderAt(`/agent/${a.id}`);
+    await screen.findByRole("heading", { name: a.title });
+    expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue(prompt);
+    const send = () => screen.getByRole("button", { name: /^发送$/ });
+    const sent = () => calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+    const chip = (file: File) => screen.getByText(file.name, { exact: true }).closest("li")!;
+    const assertBlocked = () => {
+      expect(send()).toBeDisabled();
+      fireEvent.click(send());
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "消息输入" }), { key: "Enter" });
+      expect(sent()).toHaveLength(0);
+    };
+    await screen.findByText(files.at(-1)!.name, { exact: true });
+    expect(within(screen.getByRole("list", { name: "待发送附件" })).getAllByRole("listitem")).toHaveLength(count);
+    assertBlocked();
+    const removed = remove ? (count === 3 ? 1 : 0) : -1;
+    for (const [n, file] of files.entries()) {
+      if (n === removed) {
+        await userEvent.click(within(chip(file)).getByRole("button", { name: `移除 ${file.name}` }));
+      } else {
+        const hasDigest = count === 3 && n === 0;
+        await userEvent.click(within(chip(file)).getByRole("button", { name: hasDigest ? "选择原文件继续" : "重新选择文件" }));
+        fireEvent.change(screen.getByLabelText("选择原文件继续上传"), { target: { files: [file] } });
+        if (!hasDigest) {
+          expect(upload).toHaveBeenCalledTimes(uploaded.length);
+          assertBlocked();
+          await userEvent.click(within(chip(file)).getByRole("button", { name: "确认使用这个文件" }));
+        }
+        await waitFor(() => expect(loadDraft(a.id)?.uploads?.some(item => item.facts.fileName === file.name)).toBe(true));
+        const commandId = upload.mock.calls.at(-1)![1].commandId;
+        if (hasDigest) expect(commandId).toBe(saved[n]!.commandId);
+        else expect(commandId).not.toBe(saved[n]!.commandId);
+      }
+      if (n < files.length - 1) assertBlocked();
+    }
+    expect(sent()).toHaveLength(0);
+    expect(send()).toBeEnabled();
+    await userEvent.click(send());
+    const expected = files.flatMap((_, n) => n === removed ? [] : [{ artifactId: `audio-${n}`, revisionId: `audio-rev-${n}` }]);
+    expect(sent()).toHaveLength(1);
+    expect((sent()[0]!.body as MessageInput).uploads ?? []).toEqual(expected);
+  });
+
+  it("本地存储写不了确认批次时提示，并且不开始摘要或上传", async () => {
+    const a = conversationFixture("upload-quota", "存储写入失败");
+    installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snapshotFixture(a) } });
+    saveDraft(a.id, { text: "保留文字", targetArtifactId: null, targetRevisionId: null });
+    const write = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key.includes("upload-batch")) throw new DOMException("quota", "QuotaExceededError");
+      write.call(this, key, value);
+    });
+    const hashing = vi.spyOn(agentApi, "hashFile");
+    const upload = vi.spyOn(agentApi, "uploadFile");
+    renderAt(`/agent/${a.id}`);
+    await screen.findByRole("heading", { name: a.title });
+    stage();
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+    expect(await screen.findByText(/无法在此浏览器保存附件草稿/)).toBeVisible();
+    expect(hashing).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "移除 实拍.mp4" }));
+    expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("保留文字");
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+  });
+
+  it.each([false, true])("回执已读取选择、另一标签随后撤销：是否保留同批的其他选择 %s", keep => {
+    const id = "late-receipt-draft", owner = "owner-one";
+    const old = { commandId: "cmd-old", fileName: "声.wav", sizeBytes: 8, mimeType: "audio/wav", digest: "a".repeat(64),
+      rights: "owned_or_licensed" as const, createdAt: 1 };
+    const unrelated = { ...old, commandId: "cmd-keep", fileName: "保留.wav" };
+    const pickedAgain = { ...old, commandId: "cmd-new", createdAt: 2 };
+    const newerAttachment = { ...attachment, source: { artifactId: "new-source", revisionId: "new-revision" } };
+    saveDraft(id, { text: "A 的旧文字", targetArtifactId: null, targetRevisionId: null }, owner);
+    writeUploadBatch(id, keep ? [old, unrelated] : [old], owner);
+    writeUploadBatch("other", [old], owner);
+    writeUploadBatch(id, [old], "owner-two");
+    const stale = loadDraft(id, owner)!;
+    const writer = Storage.prototype.setItem;
+    let interleaved = false;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (!interleaved && key.endsWith("/cmd-old/receipt")) {
+        interleaved = true;
+        retireUploadRecords(draftUploads(id, owner).filter(record => record.intent?.commandId === old.commandId));
+        saveComposerDraft(id, { ...stale, text: "B 的新文字" }, owner);
+        writeUploadBatch(id, [pickedAgain], owner);
+        storeUploadReceipt(id, pickedAgain, newerAttachment, owner);
+      }
+      writer.call(this, key, value);
+    });
+    storeUploadReceipt(id, old, attachment, owner);
+    expect(interleaved).toBe(true);
+    expect(loadDraft(id, owner)).toMatchObject({ text: "B 的新文字", uploads: [newerAttachment] });
+    saveComposerDraft(id, { ...stale, text: "A 延迟保存的文字" }, owner);
+    expect(updateUploadIntent(id, { ...old, error: "晚到错误" }, owner)).toBe(false);
+    expect(loadDraft(id, owner)?.uploads).toEqual([newerAttachment]);
+    expect(loadDraft(id, owner)?.pendingUploads?.map(intent => intent.commandId) ?? []).toEqual(keep ? [unrelated.commandId] : []);
+    expect(loadDraft("other", owner)?.pendingUploads).toEqual([old]);
+    expect(loadDraft(id, "owner-two")?.pendingUploads).toEqual([old]);
+  });
+
+  it("新会话迁移后，旧草稿收到迟回执不能把已撤销的选择带回来", () => {
+    const first = { commandId: "cmd-first", fileName: "最初.wav", sizeBytes: 8, mimeType: "audio/wav", digest: "a".repeat(64),
+      rights: "owned_or_licensed" as const, createdAt: 1 };
+    const second = { ...first, commandId: "cmd-second", fileName: "保留.wav" };
+    writeUploadBatch("new", [first, second]);
+    const old = draftUploads("new")[0]!;
+    moveDraftUploads("new", "resulting-conversation");
+    retireUploadRecords([old]);
+    expect(storeUploadReceipt("new", first, attachment)).toBe(false);
+    expect(storeUploadReceipt("resulting-conversation", first, attachment)).toBe(false);
+    expect(draftUploads("new")).toEqual([]);
+    expect(loadDraft("resulting-conversation")?.pendingUploads).toEqual([second]);
+  });
+
+  it.each([false, true])("另一个标签撤销后，即使没有 storage 通知，旧页也不会随消息带上附件，预约=%s", async armed => {
+    const a = conversationFixture("tab-revoked-workbench", "另一个标签已移除");
+    const message = messageFixture({ id: "msg-other-tab", role: "user", text: "只发文字" });
+    const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snapshotFixture(a) }, onRequest: (url, call) => {
+      if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { messageId: message.id, requestId: "req-tab-revoked" } };
+      if (url.endsWith(`/messages/${message.id}`)) return { status: 200, body: message };
+      return null;
+    } });
+    let resolveReply!: (receipt: UploadReceipt) => void;
+    const reply = new Promise<UploadReceipt>(resolve => { resolveReply = resolve; });
+    const upload = vi.spyOn(agentApi, "uploadFile").mockImplementation(() => reply);
+    saveDraft(a.id, { text: "只发文字", targetArtifactId: null, targetRevisionId: null });
+    renderAt(`/agent/${a.id}`);
+    await screen.findByRole("heading", { name: a.title });
+    stage();
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+    await waitFor(() => expect(upload).toHaveBeenCalledOnce());
+    if (armed) await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    else await act(async () => resolveReply({ conversation: { ...a, revision: 2 }, attachment }));
+    const beforeRemoval = draftUploads(a.id);
+    expect(beforeRemoval).toHaveLength(1);
+    retireUploadRecords(beforeRemoval);
+    const sent = () => calls.filter(call => call.method === "POST" && call.url.endsWith("/messages")).map(call => call.body as MessageInput);
+    if (armed) await act(async () => resolveReply({ conversation: { ...a, revision: 2 }, attachment }));
+    else expect(screen.getByRole("list", { name: "待发送附件" })).toHaveTextContent("实拍.mp4");
+    expect(sent()).toHaveLength(0);
+    await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue(""));
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]!.uploads).toBeUndefined();
+    expect(loadDraft(a.id)?.uploads).toBeUndefined();
+    await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "下一条独立消息");
+    await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+    expect(sent().map(command => [command.text, command.uploads ?? []])).toEqual([["只发文字", []], ["下一条独立消息", []]]);
+  });
+
+  it("另一窗口在预约后确认同名不同内容的文件，旧窗口取消预约并保留两个选择", async () => {
+    const a = conversationFixture("u-changed-reservation", "跨页追加附件");
+    const calls = installWorkbenchRoutes({ conversations: [a], snapshots: { [a.id]: snapshotFixture(a) }, onRequest: (url, call) => {
+      if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { messageId: "sent-two", requestId: "req-two" } };
+      return null;
+    } });
+    let finish!: (receipt: UploadReceipt) => void;
+    const upload = vi.spyOn(agentApi, "uploadFile").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    renderAt(`/agent/${a.id}`);
+    await screen.findByRole("heading", { name: a.title });
+    fireEvent.change(screen.getByRole("textbox", { name: "消息输入" }), { target: { value: "读我确认的素材" } });
+    stage();
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+    await waitFor(() => expect(upload).toHaveBeenCalledOnce());
+    await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    const otherIntent = { commandId: "cmd-added-other", fileName: attachment.facts.fileName, mimeType: attachment.mimeType,
+      sizeBytes: attachment.facts.sizeBytes, digest: "b".repeat(64), rights: "owned_or_licensed" as const, createdAt: Date.now() + 1 };
+    const other = { ...attachment, source: { artifactId: "art-other", revisionId: "rev-other" }, blobId: "blob-other" };
+    writeUploadBatch(a.id, [otherIntent]);
+    storeUploadReceipt(a.id, otherIntent, other);
+    // A 直到收到自己的回执前都不知情；最终组装仍必须比较完整身份集合。
+    await act(async () => finish({ conversation: a, attachment }));
+    const sent = () => calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+    expect(sent()).toHaveLength(0);
+    expect(await screen.findByText(/素材选择已变更，自动发送已取消/)).toBeVisible();
+    expect(loadDraft(a.id)?.uploads?.map(item => item.source)).toEqual([attachment.source, other.source]);
+    await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+    expect(sent().map(call => (call.body as MessageInput).uploads)).toEqual([[attachment.source, other.source]]);
+  });
+
+  it("新版认领旧格式后，d9ab8df 把原 pending 改写为 ready 也不能越过其撤销", () => {
+    const draftId = "mixed-release";
+    const intent = { commandId: "cmd-old", fileName: attachment.facts.fileName, sizeBytes: 6, mimeType: attachment.mimeType,
+      rights: "owned_or_licensed" as const, createdAt: 1, digest: "a".repeat(64) };
+    const independent = { ...attachment, source: { artifactId: "keep", revisionId: "rev-keep" } };
+    const legacy = { text: "保留草稿", targetArtifactId: null, targetRevisionId: null };
+    saveDraft(draftId, { ...legacy, uploads: [independent], pendingUploads: [intent] });
+    saveDraft("other-conversation", { ...legacy, uploads: [attachment] });
+    const seen = draftUploads(draftId);
+    expect(sealObservedLegacyUploads(seen)).toBe(true);
+    expect(loadDraft(draftId)?.pendingUploads).toEqual([intent]);
+    retireUploadRecords(seen.filter(record => record.intent?.commandId === intent.commandId));
+    // 这正是已打开的 d9ab8df 页面收到 201 后写回的形状，不再有旧 commandId。
+    saveDraft(draftId, { ...legacy, uploads: [independent, attachment] });
+    expect(loadDraft(draftId)?.uploads).toEqual([independent]);
+    expect(loadDraft(draftId)?.pendingUploads).toBeUndefined();
+    expect(storeUploadReceipt(draftId, intent, attachment)).toBe(false);
+    const chosenAgain = { ...intent, commandId: "cmd-new", createdAt: 2 };
+    const replacement = { ...attachment, source: { artifactId: "new-file", revisionId: "rev-new-file" } };
+    writeUploadBatch(draftId, [chosenAgain]);
+    storeUploadReceipt(draftId, chosenAgain, replacement);
+    expect(loadDraft(draftId)?.uploads).toEqual([independent, replacement]);
+    expect(loadDraft("other-conversation")?.uploads).toEqual([attachment]);
   });
 
   it("上传中可展示速率、慢代理提示并预约上传完成后自动发送；取消或失败会安全撤回预约", async () => {

@@ -1,4 +1,7 @@
 import type { ArtifactDraft, ArtifactHead, ContentSource, Conversation, FeedbackInput, LibrarySelection, MaterialBatchIndexItem, Message, Proposal, RevisionRef, Run, UploadAttachment, Work } from "../../shared/agent/generated/contracts.js";
+import { agentStorageKey, draftUploads, readLegacyAttachments, type PendingUploadIntent } from "./draft-uploads.js";
+import { draftSendScope, nextLegacyDraftSendId, wasDraftAccepted, welcomeConversation } from "./draft-send.js";
+export { agentStorageKey, type PendingUploadIntent } from "./draft-uploads.js";
 
 // 工作台状态合并规则（纯函数，可独立测试）：
 // - 一律按 id + 实体版本合并，旧版本不覆盖新版本（旧页晚到、重复乱序事件都吸收）；
@@ -11,22 +14,10 @@ export interface LibraryPick {
   selection: LibrarySelection;
 }
 
-/** 上传开始时就落盘的意图：刷新后凭 commandId + 文件摘要向服务端核对回执，不靠文件名猜。 */
-export interface PendingUploadIntent {
-  commandId: string;
-  fileName: string;
-  mimeType: string;
-  sizeBytes: number;
-  digest: string;
-  rights: "owned_or_licensed";
-  expectedRevision?: number;
-  uploadId?: string;
-  createdAt: number;
-  error?: string;
-}
-
 export interface DraftState {
   text: string;
+  /** 每次明确编辑产生新身份；同文不代表同一发送意图。 */
+  draftSendId?: string;
   targetArtifactId: string | null;
   targetRevisionId: string | null;
   /** DECISION-01：舞台「在对话中改这版」带入的作品与片段上下文；仅预填聊天草稿，非确认动作。 */
@@ -152,11 +143,6 @@ export function savePanelLayout(layout: PanelLayout): void {
 
 // —— 草稿 —— 按会话持久；绑定目标随草稿一起保存，切换会话/刷新不丢（A-07）。
 
-export function agentStorageKey(section: string, id: string, ownerId?: string): string {
-  return ownerId === undefined ? "vf:agent-" + section + ":" + id
-    : "vf:agent:" + encodeURIComponent(ownerId) + ":" + section + ":" + id;
-}
-
 // G4-2 作品库“带入对话”可能连续触发（同一会话多次选材）：同一来源定稿下的同一素材/工程文件只保留一份。
 const libraryPickKey = ({ selection: { source, sourceVideo } }: LibraryPick) => JSON.stringify([
   sourceVideo.artifactId, sourceVideo.revisionId,
@@ -182,50 +168,34 @@ export function saveDraft(conversationId: string, draft: DraftState, ownerId?: s
   }
 }
 
-export function loadDraft(conversationId: string, ownerId?: string): DraftState | null {
+// 延迟保存或卸载只能写文字字段。旧格式的附件在共享记录退役前仍可读取，但不能从页面内存复制回去。
+export function saveComposerDraft(conversationId: string, draft: DraftState, ownerId?: string): void {
+  try {
+    const { uploads: _uploads, pendingUploads: _pending, ...text } = draft;
+    const { uploads, pendingUploads } = readLegacyAttachments(conversationId, ownerId);
+    saveDraft(conversationId, {
+      ...text, ...(uploads.length ? { uploads } : {}), ...(pendingUploads.length ? { pendingUploads } : {}),
+    }, ownerId);
+  } catch {
+    // 浏览器禁用本地存储时，文字仍留在当前页面内存中。
+  }
+}
+
+export function loadDraftText(conversationId: string, ownerId?: string): DraftState | null {
   try {
     const raw = window.localStorage.getItem(draftStorageKey(conversationId, ownerId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<DraftState>;
     if (typeof parsed.text !== "string") return null;
+    const draftSendId = typeof parsed.draftSendId === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(parsed.draftSendId) ? parsed.draftSendId : undefined;
+    if (draftSendId !== undefined && (wasDraftAccepted(draftSendScope(conversationId, draftSendId, ownerId), draftSendId, ownerId)
+      || (conversationId === "new" && welcomeConversation(draftSendId, ownerId) !== null))) return null;
     const picks = Array.isArray(parsed.librarySelections)
       ? parsed.librarySelections.filter(pick => typeof pick?.label === "string" && !!pick.selection?.source && !!pick.selection?.sourceVideo)
       : [];
-    const uploads = Array.isArray(parsed.uploads) ? parsed.uploads.filter(item => item?.source?.artifactId && item.source.revisionId
-      && typeof item.blobId === "string" && typeof item.mimeType === "string" && typeof item.facts?.fileName === "string"
-      && typeof item.facts.sizeBytes === "number" && item.facts.rights === "owned_or_licensed") : [];
-    const pendingUploads: PendingUploadIntent[] = [];
-    if (Array.isArray(parsed.pendingUploads)) {
-      const seenCommands = new Set<string>();
-      for (const item of parsed.pendingUploads) {
-        if (!item || typeof item !== "object") continue;
-        const intent = item as Partial<PendingUploadIntent>;
-        if (typeof intent.commandId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(intent.commandId)) continue;
-        if (seenCommands.has(intent.commandId)) continue;
-        if (typeof intent.fileName !== "string" || !intent.fileName) continue;
-        if (typeof intent.mimeType !== "string" || !intent.mimeType) continue;
-        if (typeof intent.sizeBytes !== "number" || !Number.isSafeInteger(intent.sizeBytes) || intent.sizeBytes <= 0) continue;
-        if (typeof intent.digest !== "string" || !/^[a-f0-9]{64}$/.test(intent.digest)) continue;
-        if (intent.rights !== "owned_or_licensed") continue;
-        if (intent.expectedRevision !== undefined && (typeof intent.expectedRevision !== "number" || !Number.isSafeInteger(intent.expectedRevision) || intent.expectedRevision < 0)) continue;
-        if (intent.uploadId !== undefined && (typeof intent.uploadId !== "string" || !/^[a-f0-9]{32}$/.test(intent.uploadId))) continue;
-        seenCommands.add(intent.commandId);
-        pendingUploads.push({
-          commandId: intent.commandId,
-          fileName: intent.fileName,
-          mimeType: intent.mimeType,
-          sizeBytes: intent.sizeBytes,
-          digest: intent.digest,
-          rights: intent.rights,
-          ...(typeof intent.expectedRevision === "number" ? { expectedRevision: intent.expectedRevision } : {}),
-          ...(typeof intent.uploadId === "string" ? { uploadId: intent.uploadId } : {}),
-          createdAt: typeof intent.createdAt === "number" && Number.isFinite(intent.createdAt) ? intent.createdAt : 0,
-          ...(typeof intent.error === "string" && intent.error ? { error: intent.error } : {}),
-        });
-      }
-    }
     return {
       text: parsed.text,
+      ...(draftSendId ? { draftSendId } : {}),
       targetArtifactId: typeof parsed.targetArtifactId === "string" ? parsed.targetArtifactId : null,
       targetRevisionId: typeof parsed.targetRevisionId === "string" ? parsed.targetRevisionId : null,
       targetWorkId: typeof parsed.targetWorkId === "string" ? parsed.targetWorkId : null,
@@ -234,11 +204,31 @@ export function loadDraft(conversationId: string, ownerId?: string): DraftState 
         ? { runId: parsed.targetSegment.runId, segmentId: parsed.targetSegment.segmentId } : null,
       ...(typeof parsed.proposalId === "string" && typeof parsed.proposalDigest === "string" ? { proposalId: parsed.proposalId, proposalDigest: parsed.proposalDigest } : {}),
       ...(picks.length ? { librarySelections: picks } : {}),
-      ...(uploads.length ? { uploads } : {}),
-      ...(pendingUploads.length ? { pendingUploads } : {}),
     };
   } catch {
     return null;
+  }
+}
+
+export function loadEditableDraft(conversationId: string, ownerId?: string): DraftState | null {
+  const draft = loadDraftText(conversationId, ownerId);
+  return draft && draft.draftSendId === undefined
+    ? { ...draft, draftSendId: nextLegacyDraftSendId(conversationId, ownerId) } : draft;
+}
+
+export function loadDraft(conversationId: string, ownerId?: string): DraftState | null {
+  const text = loadDraftText(conversationId, ownerId);
+  try {
+    const records = draftUploads(conversationId, ownerId);
+    if (records.length === 0) return text;
+    const uploads = records.flatMap(record => record.attachment ? [record.attachment] : []);
+    const pendingUploads = records.flatMap(record => record.intent ? [record.intent] : []);
+    return {
+      ...(text ?? { text: "", targetArtifactId: null, targetRevisionId: null }),
+      ...(uploads.length ? { uploads } : {}), ...(pendingUploads.length ? { pendingUploads } : {}),
+    };
+  } catch {
+    return text;
   }
 }
 
