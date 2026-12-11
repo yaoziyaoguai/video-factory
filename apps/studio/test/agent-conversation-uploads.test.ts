@@ -789,6 +789,8 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
     assert.equal(session1.totalChunks, 5);
     assert.deepEqual(session1.uploadedChunks, []);
     assert.equal(session1.completedReceipt, undefined);
+    const receiptUrl = `${base}/api/agent/v1/conversations/${conversationId}/uploads/${t31Cmd}`;
+    assert.equal((await fetch(`${receiptUrl}?digest=${digestA}`)).status, 404);
 
     let round1Chunks = 0;
     let round1BodyBytes = 0;
@@ -834,6 +836,18 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
     const eventsAfterRound1 = countRows("events");
     assert.equal(artifactsAfterRound1, artifactsBeforeT31 + 1);
     assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+
+    const lookedUp = await fetch(`${receiptUrl}?digest=${digestA}`);
+    assert.equal(lookedUp.status, 200);
+    assert.equal(lookedUp.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(await lookedUp.json(), receipt1);
+    const wrongFile = await fetch(`${receiptUrl}?digest=${digestB}`);
+    assert.equal(wrongFile.status, 409);
+    assert.equal((await wrongFile.json() as { code: string }).code, "IDEMPOTENCY_CONFLICT");
+    assert.equal((await fetch(`${receiptUrl}?digest=invalid`)).status, 400);
+    assert.equal(countRows("artifacts"), artifactsAfterRound1);
+    assert.equal(countRows("events"), eventsAfterRound1);
+    assert.equal(runtime.service.snapshot(owner, conversationId).conversation.revision, receipt1.conversation.revision);
 
     // 模拟浏览器丢失上述 /complete 响应后，以同一 commandId、原 expectedRevision 与同一文件重试：
     let round2Chunks = 0;

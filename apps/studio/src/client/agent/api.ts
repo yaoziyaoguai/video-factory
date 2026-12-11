@@ -120,6 +120,28 @@ const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 const CHUNK_CONCURRENCY = 3;
 const CHUNK_MAX_ATTEMPTS = 3;
 const fileDigests = new WeakMap<File, string>();
+
+// 文件摘要按 File 对象缓存：上传本身与刷新恢复核对共用同一计算结果。
+async function hashFile(file: File, signal?: AbortSignal): Promise<string> {
+  const cached = fileDigests.get(file);
+  if (cached !== undefined) return cached;
+  const digest = await hashBlobSha256(file, signal).catch(error => {
+    if (signal?.aborted) throw abortError();
+    throw error;
+  });
+  fileDigests.set(file, digest);
+  return digest;
+}
+
+function readUploadReceipt(conversationId: string, commandId: string, digest: string, signal?: AbortSignal): Promise<UploadReceipt> {
+  return requestJson<UploadReceipt>(
+    "GET",
+    `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/uploads/${encodeURIComponent(commandId)}?digest=${encodeURIComponent(digest)}`,
+    undefined,
+    "no-store",
+    signal,
+  );
+}
 const UPLOAD_STALL_TIMEOUT_MS = 45_000;
 const SINGLE_UPLOAD_STALL_TIMEOUT_MS = 60_000;
 const PROGRESS_EMIT_INTERVAL_MS = 120;
@@ -322,14 +344,7 @@ async function uploadChunkedFile(
   onProgress: (fraction: number, metrics?: UploadProgressMetrics) => void,
 ): Promise<UploadReceipt> {
   if (signal.aborted) throw abortError();
-  let digest = fileDigests.get(input.file);
-  if (digest === undefined) {
-    digest = await hashBlobSha256(input.file, signal).catch(error => {
-      if (signal.aborted) throw abortError();
-      throw error;
-    });
-    fileDigests.set(input.file, digest);
-  }
+  const digest = await hashFile(input.file, signal);
   const base = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/upload-sessions`;
   const session = await requestJson<UploadSessionInitReceipt>("POST", base, {
     commandId: input.commandId,
@@ -572,6 +587,8 @@ function readBudgetSummary(conversationId: string | null): Promise<BudgetSummary
 export const agentApi = {
   newCommandId,
   uploadFile,
+  hashFile,
+  readUploadReceipt,
   cancelUploadSession,
   createSubtitleTrack: (workId: string, input: CreateSubtitleTrack) =>
     requestJson<SubtitleReceipt>("POST", `/api/agent/v1/works/${encodeURIComponent(workId)}/subtitle-tracks`, input),
@@ -733,7 +750,7 @@ export function subscribeEvents(
     onProgress?: (progress: RequestProgress) => void;
   },
 ): EventSubscription {
-  const url = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/events?cursor=${encodeURIComponent(cursor)}`;
+  const url = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/events?cursor=${encodeURIComponent(cursor)}&deltaReplay=continuation`;
   const source = new EventSource(url);
   if (handlers.onOpen) source.addEventListener("open", handlers.onOpen);
   source.addEventListener("business", event => handlers.onBusiness(JSON.parse((event as MessageEvent).data as string) as BusinessEvent));

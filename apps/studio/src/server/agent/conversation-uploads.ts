@@ -146,6 +146,28 @@ function readCompletedUpload(
   return digest === undefined ? undefined : receipt;
 }
 
+// 刷新恢复只按命令和摘要取回执，不比对文件名：跨标签改名后同内容仍可认领，异内容必须 409。
+export function readUploadReceipt(
+  db: AgentDatabase,
+  ownerId: string,
+  conversationId: string,
+  commandId: string,
+  input: unknown,
+): UploadReceipt {
+  requireActiveConversation(db, ownerId, conversationId);
+  if (!validatorFor("Id")(commandId).ok) throw new AgentError("INVALID_INPUT", "上传命令 ID 无效。");
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new AgentError("INVALID_INPUT", "查询参数无效。");
+  }
+  const { digest } = input as { digest?: unknown };
+  if (typeof digest !== "string" || !SHA256_HEX_PATTERN.test(digest)) {
+    throw new AgentError("INVALID_INPUT", "文件摘要格式无效。");
+  }
+  const receipt = readCompletedUpload(db, ownerId, conversationId, commandId, digest);
+  if (!receipt) throw new AgentError("NOT_FOUND", "上传结果尚未入库或不存在。");
+  return receipt;
+}
+
 function sizeLimitForMime(mimeType: UploadMime): number {
   return (mimeType.startsWith("image/") ? 30 : mimeType.startsWith("audio/") ? 100 : 512) * MiB;
 }

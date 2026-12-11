@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { AudioLines, FileImage, Film, Paperclip, X } from "lucide-react";
 import type { UploadAttachment } from "../../shared/agent/generated/contracts.js";
 import type { PendingUpload } from "./useComposerUploads.js";
+import type { PendingUploadIntent } from "./workspace-state.js";
 import { blobUrl } from "./review-content.js";
 import { mediaDuration } from "./RevisionCover.js";
 import { formatBytes } from "./format-bytes.js";
@@ -88,9 +89,22 @@ function PendingChip({ job, onRemove }: { job: PendingUpload; onRemove: () => vo
   </li>;
 }
 
-export function UploadChips({ attachments = [], pending = [], onOpen, onRemove, onCancel, onClearFailed, onConfirm }: {
-  attachments?: UploadAttachment[] | undefined; pending?: PendingUpload[]; onOpen?: (id: string, revision: string) => void;
+function RecoveringChip({ intent, onResume, onRemove }: { intent: PendingUploadIntent; onResume: () => void; onRemove: () => void }) {
+  const detail = intent.error
+    ? `${formatBytes(intent.sizeBytes)} · ${intent.error}`
+    : `${formatBytes(intent.sizeBytes)} · 上次上传结果待核对`;
+  return <li data-upload-state="recovering"><div className="agent-upload-chip">
+    <ChipBody name={intent.fileName} type={intent.mimeType} thumbnail={null} detail={detail} announce={Boolean(intent.error)} />
+    <button type="button" className="agent-upload-secondary agent-upload-resume" onClick={onResume}>选择原文件继续</button>
+    <RemoveUpload name={intent.fileName} onRemove={onRemove} /></div>
+  </li>;
+}
+
+export function UploadChips({ attachments = [], pending = [], recovering = [], onOpen, onRemove, onCancel, onClearFailed, onConfirm, onResumeRecovering, onRemoveRecovering }: {
+  attachments?: UploadAttachment[] | undefined; pending?: PendingUpload[]; recovering?: PendingUploadIntent[];
+  onOpen?: (id: string, revision: string) => void;
   onRemove?: (attachment: UploadAttachment) => void; onCancel?: (id: string) => void; onClearFailed?: () => void; onConfirm?: () => void;
+  onResumeRecovering?: (intent: PendingUploadIntent) => void; onRemoveRecovering?: (intent: PendingUploadIntent) => void;
 }) {
   const busy = pending.some(job => job.phase === "uploading" || job.phase === "queued");
   const allFailed = pending.length > 0 && pending.every(job => job.phase === "failed");
@@ -106,7 +120,9 @@ export function UploadChips({ attachments = [], pending = [], onOpen, onRemove, 
           onClick={() => onOpen(source.artifactId, source.revisionId)}>{body}</button> : body}
         {onRemove ? <RemoveUpload name={facts.fileName} onRemove={() => onRemove(attachment)} /> : null}
       </div></li>;
-    })}{pending.map(job => <PendingChip key={job.id} job={job} onRemove={() => onCancel!(job.id)} />)}</ul>
+    })}{pending.map(job => <PendingChip key={job.id} job={job} onRemove={() => onCancel!(job.id)} />)}
+    {recovering.map(intent => <RecoveringChip key={intent.commandId} intent={intent}
+      onResume={() => onResumeRecovering!(intent)} onRemove={() => onRemoveRecovering!(intent)} />)}</ul>
     {onConfirm && pending.length && !busy ? <div className="agent-upload-actions">
       <button type="button" className="agent-upload-consent" onClick={onConfirm}>
         {allFailed

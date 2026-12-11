@@ -11,6 +11,20 @@ export interface LibraryPick {
   selection: LibrarySelection;
 }
 
+/** 上传开始时就落盘的意图：刷新后凭 commandId + 文件摘要向服务端核对回执，不靠文件名猜。 */
+export interface PendingUploadIntent {
+  commandId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  digest: string;
+  rights: "owned_or_licensed";
+  expectedRevision?: number;
+  uploadId?: string;
+  createdAt: number;
+  error?: string;
+}
+
 export interface DraftState {
   text: string;
   targetArtifactId: string | null;
@@ -23,6 +37,7 @@ export interface DraftState {
   /** G4-2：随下一条 new 请求携带的作品库选材；steer 不携带。 */
   librarySelections?: LibraryPick[];
   uploads?: UploadAttachment[];
+  pendingUploads?: PendingUploadIntent[];
 }
 
 export interface OutputNotices {
@@ -179,6 +194,36 @@ export function loadDraft(conversationId: string, ownerId?: string): DraftState 
     const uploads = Array.isArray(parsed.uploads) ? parsed.uploads.filter(item => item?.source?.artifactId && item.source.revisionId
       && typeof item.blobId === "string" && typeof item.mimeType === "string" && typeof item.facts?.fileName === "string"
       && typeof item.facts.sizeBytes === "number" && item.facts.rights === "owned_or_licensed") : [];
+    const pendingUploads: PendingUploadIntent[] = [];
+    if (Array.isArray(parsed.pendingUploads)) {
+      const seenCommands = new Set<string>();
+      for (const item of parsed.pendingUploads) {
+        if (!item || typeof item !== "object") continue;
+        const intent = item as Partial<PendingUploadIntent>;
+        if (typeof intent.commandId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(intent.commandId)) continue;
+        if (seenCommands.has(intent.commandId)) continue;
+        if (typeof intent.fileName !== "string" || !intent.fileName) continue;
+        if (typeof intent.mimeType !== "string" || !intent.mimeType) continue;
+        if (typeof intent.sizeBytes !== "number" || !Number.isSafeInteger(intent.sizeBytes) || intent.sizeBytes <= 0) continue;
+        if (typeof intent.digest !== "string" || !/^[a-f0-9]{64}$/.test(intent.digest)) continue;
+        if (intent.rights !== "owned_or_licensed") continue;
+        if (intent.expectedRevision !== undefined && (typeof intent.expectedRevision !== "number" || !Number.isSafeInteger(intent.expectedRevision) || intent.expectedRevision < 0)) continue;
+        if (intent.uploadId !== undefined && (typeof intent.uploadId !== "string" || !/^[a-f0-9]{32}$/.test(intent.uploadId))) continue;
+        seenCommands.add(intent.commandId);
+        pendingUploads.push({
+          commandId: intent.commandId,
+          fileName: intent.fileName,
+          mimeType: intent.mimeType,
+          sizeBytes: intent.sizeBytes,
+          digest: intent.digest,
+          rights: intent.rights,
+          ...(typeof intent.expectedRevision === "number" ? { expectedRevision: intent.expectedRevision } : {}),
+          ...(typeof intent.uploadId === "string" ? { uploadId: intent.uploadId } : {}),
+          createdAt: typeof intent.createdAt === "number" && Number.isFinite(intent.createdAt) ? intent.createdAt : 0,
+          ...(typeof intent.error === "string" && intent.error ? { error: intent.error } : {}),
+        });
+      }
+    }
     return {
       text: parsed.text,
       targetArtifactId: typeof parsed.targetArtifactId === "string" ? parsed.targetArtifactId : null,
@@ -190,6 +235,7 @@ export function loadDraft(conversationId: string, ownerId?: string): DraftState 
       ...(typeof parsed.proposalId === "string" && typeof parsed.proposalDigest === "string" ? { proposalId: parsed.proposalId, proposalDigest: parsed.proposalDigest } : {}),
       ...(picks.length ? { librarySelections: picks } : {}),
       ...(uploads.length ? { uploads } : {}),
+      ...(pendingUploads.length ? { pendingUploads } : {}),
     };
   } catch {
     return null;

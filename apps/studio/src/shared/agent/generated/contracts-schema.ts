@@ -4975,6 +4975,10 @@ export const contractsSchema: Record<string, unknown> = {
         "replace": {
           "type": "boolean",
           "description": "本回合新的助手答复开始；替换上一段暂态答复，避免把工具前后的文字拼成一份最终正文。"
+        },
+        "continuation": {
+          "type": "boolean",
+          "description": "慢连接回放时同一逻辑增量的后续小片：与首片同序号，客户端仅在序号等于当前尾帧时追加。"
         }
       },
       "required": [

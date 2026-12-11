@@ -315,6 +315,19 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     } finally { reply.raw.off("close", close); }
   });
 
+  app.get<{ Params: { conversationId: string; commandId: string }; Querystring: { digest?: string } }>(
+    "/conversations/:conversationId/uploads/:commandId",
+    async (request, reply) => {
+      reply.header("cache-control", "private, no-store");
+      return reply.send(service.readUploadReceipt(
+        requireOwner(request),
+        request.params.conversationId,
+        request.params.commandId,
+        request.query,
+      ));
+    },
+  );
+
   app.post<{ Params: { conversationId: string } }>("/conversations/:conversationId/upload-sessions", async (request, reply) => {
     const session = await service.initUploadSession(requireOwner(request), request.params.conversationId, body(request));
     return reply.code(201).send(session);
@@ -580,12 +593,13 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     return service.readMessage(requireOwner(request), params.messageId);
   });
 
-  app.get("/conversations/:conversationId/events", async (request, reply) => {
-    const params = request.params as { conversationId: string };
+  app.get<{ Params: { conversationId: string }; Querystring: { cursor?: string; deltaReplay?: string } }>(
+    "/conversations/:conversationId/events", async (request, reply) => {
     const ownerId = requireOwner(request);
-    const cursorParam = request.headers["last-event-id"] as string | undefined ?? (request.query as { cursor?: string }).cursor;
+    const { cursor, deltaReplay } = request.query;
+    const cursorParam = request.headers["last-event-id"] as string | undefined ?? cursor;
     if (!cursorParam) throw new AgentError("INVALID_INPUT", "缺少 cursor 查询参数。");
-    return streamEvents(service, ownerId, params.conversationId, cursorParam, request, reply,
+    return streamEvents(service, ownerId, request.params.conversationId, cursorParam, deltaReplay === "continuation", reply,
       () => resolveFreshOwner(request) === ownerId, streams,
       options.sessionAuthorization ? options.sessionAuthorization.expiresAtMs(request) : null,
       options.sessionAuthorization?.nowMs ?? (() => Date.now()));
@@ -613,8 +627,8 @@ function isLoopback(ip: string | undefined): boolean {
 // —— SSE ——
 
 async function streamEvents(
-  service: AgentService, ownerId: string, conversationId: string, cursorParam: string,
-  request: FastifyRequest, reply: FastifyReply, authorized: () => boolean, streams: Set<() => void>,
+  service: AgentService, ownerId: string, conversationId: string, cursorParam: string, deltaContinuation: boolean,
+  reply: FastifyReply, authorized: () => boolean, streams: Set<() => void>,
   sessionExpiresAtMs: number | null, nowMs: () => number,
 ): Promise<FastifyReply> {
   // 打开连接前做归属与游标检查；保留缺口返回 410 CURSOR_EXPIRED。
@@ -644,7 +658,7 @@ async function streamEvents(
   let current = cursorParam;
   let closed = false;
   const hub = service.hub();
-  let replay: ReturnType<typeof hub.replayDeltas> | null = hub.replayDeltas(conversationId);
+  let replay: ReturnType<typeof hub.replayDeltas> | null = hub.replayDeltas(conversationId, deltaContinuation);
   let replayFrame: { bytes: Buffer; offset: number } | null = null;
   let blockedReplayWrite: { flushed: boolean } | null = null;
   let lastReplayProgressAt = performance.now();

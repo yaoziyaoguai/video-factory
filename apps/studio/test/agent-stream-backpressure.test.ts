@@ -135,6 +135,43 @@ async function startReplayTurn() {
   return { app, service, owner, id, receipt, messageId, emit, started, releaseModel, close };
 }
 
+test("回放续片须由客户端声明，单个源序号仍可分片并续接实时帧", { timeout: 10_000 }, async t => {
+  const { app, service, owner, id, emit, started, close } = await startReplayTurn();
+  t.after(close);
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+  await started;
+  const prefix = `${"甲".repeat(1023)}🧪\n${"乙".repeat(12000)}末尾`;
+  emit(0, prefix, true);
+  const url = `${origin}/api/agent/v1/conversations/${id}/events?cursor=${encodeURIComponent(service.snapshot(owner, id).eventCursor)}`;
+  const open = (url: string) => {
+    let wire = "";
+    const request = http.get(url, res => {
+      assert.equal(res.statusCode, 200);
+      res.setEncoding("utf8").on("data", part => { wire += part; });
+    });
+    t.after(() => request.destroy());
+    return () => [...wire.matchAll(/event: text\.delta\ndata: ([^\n]+)\n\n/g)].map(match => JSON.parse(match[1]!) as TextDelta);
+  };
+  const legacy = open(url);
+  const capable = open(`${url}&deltaReplay=continuation`);
+  await t.waitFor(() => assert.equal(capable().map(frame => frame.text).join(""), prefix));
+  await t.waitFor(() => assert.equal(legacy()[0]?.text, prefix));
+  assert.equal(legacy().length, 1);
+  assert.equal(legacy()[0]!.continuation, undefined);
+  assert.equal(capable()[0]!.text.length, 1023, "首片在 emoji 前结束");
+  assert.equal(capable()[0]!.replace, true);
+  assert.ok(capable().slice(1).every(frame => frame.sequence === 0 && frame.continuation && !frame.replace));
+  assert.ok(capable()[1]!.text.startsWith("🧪\n"));
+
+  emit(1, "实时尾帧");
+  for (const frames of [legacy, capable]) {
+    await t.waitFor(() => assert.equal(frames().at(-1)?.text, "实时尾帧"));
+    assert.equal(frames().at(-1)?.sequence, 1);
+    assert.equal(frames().at(-1)?.continuation, undefined);
+    assert.equal(frames().map(frame => frame.text).join(""), prefix + "实时尾帧");
+  }
+});
+
 for (const scenario of ["普通读者", "暂停后追加", "暂停后换段", "暂停中空换段", "暂停中工具草稿", "草稿排空前正文继续追加", "暂停中上下文整理", "暂停中回合完成", "等待中关闭"] as const) {
   test(`HTTP 回放五万中文码元 · ${scenario}`, { timeout: 10_000 }, async t => {
     const { app, service, owner, id, receipt, messageId, emit, started, releaseModel, close } = await startReplayTurn();

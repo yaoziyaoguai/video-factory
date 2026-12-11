@@ -137,3 +137,10 @@
 .agent-uploads [data-upload-state="failed"] small {
   color: var(--frame-danger);
 }
+.agent-uploads [data-upload-state="recovering"] small {
+  color: var(--frame-amber);
+}
+.agent-upload-resume {
+  flex: none;
+  white-space: nowrap;
+}

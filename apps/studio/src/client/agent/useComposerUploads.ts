@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Conversation, UploadReceipt } from "../../shared/agent/generated/contracts.js";
 import { agentApi, AgentApiError, type UploadProgressMetrics } from "./api.js";
+import type { PendingUploadIntent } from "./workspace-state.js";
 
 export interface PendingUpload {
   id: string;
@@ -18,7 +19,11 @@ export interface PendingUpload {
   controller: AbortController;
 }
 
-// 本地 File 只在工作台内存里，只有服务端探测并返回的准确修订才进入可恢复草稿。
+type OnIntent = (draftId: string, intent: PendingUploadIntent, beforeTransfer?: boolean) => void;
+type OnReceipt = (receipt: UploadReceipt, intent: PendingUploadIntent, conversationId: string) => void;
+
+// 本地 File 只在工作台内存里；上传命令与文件摘要在传输前先写入草稿，
+// 刷新后凭原命令向服务端核对回执，已入库就零正文恢复，未入库保留待核对状态。
 export function useComposerUploads() {
   const jobs = useRef(new Map<string, PendingUpload>());
   const [entries, setEntries] = useState<PendingUpload[]>([]);
@@ -72,17 +77,53 @@ export function useComposerUploads() {
     }
     publish();
   };
-  const upload = async (owner: string, getConversation: () => Promise<Conversation>, onReceipt: (receipt: UploadReceipt) => void) => {
-    const selection = [...jobs.current.values()].filter(job => job.owner === owner);
+  const upload = async (
+    owner: string,
+    getConversation: () => Promise<Conversation>,
+    onReceipt: OnReceipt,
+    onIntent?: OnIntent,
+    onlyCommandId?: string,
+  ) => {
+    const selection = [...jobs.current.values()].filter(job => job.owner === owner && (onlyCommandId === undefined || job.id === onlyCommandId));
     if (!selection.length || selection.some(job => job.phase === "queued" || job.phase === "uploading")) return;
     for (const job of selection) {
       update(job.id, { phase: "queued", progress: null, loadedBytes: undefined, totalBytes: job.file.size, bytesPerSecond: null, error: undefined });
     }
+    // 传输前先把命令身份与摘要写入草稿：此后任意刷新都能凭原命令找回服务端回执。
+    const intents = new Map<string, PendingUploadIntent>();
+    for (const job of selection) {
+      if (job.controller.signal.aborted) continue;
+      try {
+        const digest = await agentApi.hashFile(job.file, job.controller.signal);
+        job.controller.signal.throwIfAborted();
+        const intent: PendingUploadIntent = {
+          commandId: job.id,
+          fileName: job.file.name,
+          mimeType: job.file.type || "application/octet-stream",
+          sizeBytes: job.file.size,
+          digest,
+          rights: "owned_or_licensed",
+          ...(job.expectedRevision !== undefined ? { expectedRevision: job.expectedRevision } : {}),
+          ...(job.uploadSession ? { uploadId: job.uploadSession.uploadId } : {}),
+          createdAt: Date.now(),
+        };
+        intents.set(job.id, intent);
+        onIntent?.(job.owner, intent);
+      } catch (error) {
+        if (!job.controller.signal.aborted) update(job.id, { phase: "failed", error: (error as Error).message });
+      }
+    }
+    if (!selection.some(job => intents.has(job.id) && !job.controller.signal.aborted)) return;
     let conversation: Conversation;
     try {
       conversation = await getConversation();
     } catch (error) {
-      for (const job of selection) update(job.id, { phase: "failed", error: (error as Error).message });
+      for (const job of selection) {
+        if (job.controller.signal.aborted) continue;
+        update(job.id, { phase: "failed", error: (error as Error).message });
+        const intent = intents.get(job.id);
+        if (intent) onIntent?.(job.owner, { ...intent, error: (error as Error).message });
+      }
       return;
     }
     if (owner === "new") {
@@ -91,6 +132,8 @@ export function useComposerUploads() {
     for (const [index, job] of selection.entries()) {
       const { signal } = job.controller;
       if (signal.aborted) continue;
+      let intent = intents.get(job.id);
+      if (!intent) continue;
       try {
         // 前件回执可能是历史记录，取消也可能发生在提交后。后件首次绑定版本时以服务端当前会话为准。
         // 已尝试的命令保留原版本，直到服务端明确拒绝该版本。
@@ -98,34 +141,67 @@ export function useComposerUploads() {
           ? conversation.revision
           : (await agentApi.readConversation(conversation.id, signal)).revision);
         signal.throwIfAborted();
+        let bound: PendingUploadIntent = { ...intent, expectedRevision };
+        intent = bound;
+        onIntent?.(conversation.id, bound, true);
         update(job.id, { phase: "uploading", expectedRevision, startedAt: Date.now(), bytesPerSecond: null });
         const receipt = await agentApi.uploadFile(conversation.id, {
-          commandId: job.id, expectedRevision, rights: "owned_or_licensed", file: job.file,
-        }, signal, (progress, metrics?: UploadProgressMetrics) => update(job.id, {
-          progress,
-          ...(metrics ? {
-            loadedBytes: metrics.loadedBytes,
-            totalBytes: metrics.totalBytes,
-            bytesPerSecond: metrics.bytesPerSecond,
-            ...(metrics.uploadId
-              ? { uploadSession: { conversationId: conversation.id, uploadId: metrics.uploadId } }
-              : progress === 1
-                ? { uploadSession: undefined }
-                : {}),
-          } : {}),
-        }));
-        if (signal.aborted) {
-          update(job.id, { uploadSession: undefined });
-          continue;
-        }
-        onReceipt(receipt);
+          commandId: job.id, expectedRevision, rights: bound.rights, file: job.file,
+        }, signal, (progress, metrics?: UploadProgressMetrics) => {
+          if (signal.aborted) return;
+          update(job.id, {
+            progress,
+            ...(metrics ? {
+              loadedBytes: metrics.loadedBytes,
+              totalBytes: metrics.totalBytes,
+              bytesPerSecond: metrics.bytesPerSecond,
+              ...(metrics.uploadId
+                ? { uploadSession: { conversationId: conversation.id, uploadId: metrics.uploadId } }
+                : progress === 1
+                  ? { uploadSession: undefined }
+                  : {}),
+            } : {}),
+          });
+          if (metrics?.uploadId && metrics.uploadId !== bound.uploadId) {
+            bound = { ...bound, uploadId: metrics.uploadId };
+            intent = bound;
+            onIntent?.(conversation.id, bound);
+          }
+        });
+        if (signal.aborted) continue;
+        onReceipt(receipt, bound, conversation.id);
         jobs.current.delete(job.id);
         publish();
       } catch (error) {
-        if (!signal.aborted) update(job.id, { phase: "failed", bytesPerSecond: null, error: (error as Error).message,
-          ...(error instanceof AgentApiError && error.payload.code === "STALE_REVISION" ? { expectedRevision: undefined } : {}) });
+        if (!signal.aborted) {
+          const staleRevision = error instanceof AgentApiError && error.payload.code === "STALE_REVISION";
+          update(job.id, { phase: "failed", bytesPerSecond: null, error: (error as Error).message,
+            ...(staleRevision ? { expectedRevision: undefined } : {}) });
+          const { expectedRevision: _expectedRevision, ...unbound } = intent;
+          onIntent?.(conversation.id, {
+            ...(staleRevision ? unbound : intent),
+            error: (error as Error).message,
+          });
+        }
       }
     }
   };
-  return { entries, stage, remove, removeFailed, upload };
+  // 工作台核对过摘要后才建立可重试任务，File 始终是原命令绑定的内容。
+  const resume = (
+    owner: string,
+    intent: PendingUploadIntent,
+    file: File,
+    getConversation: () => Promise<Conversation>,
+    onReceipt: OnReceipt,
+    onIntent: OnIntent,
+  ) => {
+    jobs.current.set(intent.commandId, {
+      id: intent.commandId, owner, file, phase: "selected", progress: null,
+      expectedRevision: intent.expectedRevision,
+      ...(intent.uploadId ? { uploadSession: { conversationId: owner, uploadId: intent.uploadId } } : {}),
+      controller: new AbortController(),
+    });
+    return upload(owner, getConversation, onReceipt, onIntent, intent.commandId);
+  };
+  return { entries, stage, remove, removeFailed, upload, resume };
 }

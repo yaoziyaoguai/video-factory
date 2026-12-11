@@ -3501,6 +3501,10 @@ export interface TextDelta {
    * 本回合新的助手答复开始；替换上一段暂态答复，避免把工具前后的文字拼成一份最终正文。
    */
   replace?: boolean;
+  /**
+   * 慢连接回放时同一逻辑增量的后续小片：与首片同序号，客户端仅在序号等于当前尾帧时追加。
+   */
+  continuation?: boolean;
 }
 /**
  * 暂态内容草稿快照：draftId 是流关联键，不是 artifactId/revisionId；cleared 只结束预览，不证明成功或失败。

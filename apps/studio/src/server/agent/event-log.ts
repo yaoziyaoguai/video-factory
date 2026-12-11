@@ -171,32 +171,38 @@ export class EventHub {
     for (const listener of this.deltaListeners.get(conversationId) ?? []) listener(delta);
   }
 
-  // 追到当前尾部时暂停，握手补发状态遇到背压后仍能接着读期间追加的正文。
-  *replayDeltas(conversationId: string): Generator<TransientDelta | undefined, void> {
+  // 支持续片的页面用小帧尽早显示正文。同段共享接管时的尾序号，给实时增量保留原序号空间。
+  *replayDeltas(conversationId: string, continuation = false): Generator<TransientDelta | undefined, void> {
     let segment: ActiveDeltaSegment | undefined;
+    let segmentSequence = 0;
+    let sentSegmentStart: boolean = false;
     let offset = 0;
     for (;;) {
       const active = this.activeSegments.get(conversationId);
       if (!active) { yield undefined; continue; }
       if (active !== segment) {
-        const clearPrefix = offset > 0 && active.text.length === 0;
+        const clearPrefix: boolean = sentSegmentStart && active.text.length === 0;
         segment = active;
+        segmentSequence = active.lastSequence;
+        sentSegmentStart = clearPrefix;
         offset = 0;
         if (clearPrefix) {
-          yield { requestId: active.requestId, messageId: active.messageId, sequence: active.lastSequence, replace: true, text: "" };
+          yield { requestId: active.requestId, messageId: active.messageId, sequence: segmentSequence, replace: true, text: "" };
           continue;
         }
       }
       if (offset === active.text.length) { yield undefined; continue; }
-      const chunks = splitUtf16Safe(active.text.slice(offset));
-      const startSequence = Math.max(0, active.lastSequence - chunks.length + 1);
+      const chunks = splitUtf16Safe(active.text.slice(offset), continuation ? 1024 : 16_000);
+      const legacyStart = Math.max(0, active.lastSequence - chunks.length + 1);
       for (const [index, text] of chunks.entries()) {
-        // drain 期间可能换段或终态清空。追加仍在同一对象，只需从已接受的码元之后续读。
+        // drain 期间同段可继续追加；换段或完成时丢弃上一段未写出的正文。
         if (this.activeSegments.get(conversationId) !== active) break;
-        const replace = offset === 0;
+        const first = !sentSegmentStart;
+        sentSegmentStart = true;
         offset += text.length;
-        yield { requestId: active.requestId, messageId: active.messageId, sequence: startSequence + index, text,
-          ...(replace ? { replace: true } : {}) };
+        yield { requestId: active.requestId, messageId: active.messageId,
+          sequence: continuation ? segmentSequence : legacyStart + index, text,
+          ...(first ? { replace: true } : continuation ? { continuation: true } : {}) };
       }
     }
   }

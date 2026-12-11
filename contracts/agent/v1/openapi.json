@@ -1649,6 +1649,15 @@
             "schema": {
               "$ref": "./contracts.schema.json#/$defs/Cursor"
             }
+          },
+          {
+            "name": "deltaReplay",
+            "in": "query",
+            "description": "声明页面支持 TextDelta.continuation。同段续片与首片同序号。省略时沿用严格递增的序号。",
+            "schema": {
+              "type": "string",
+              "enum": ["continuation"]
+            }
           }
         ]
       }
@@ -3173,6 +3182,71 @@
             }
           }
         }
+      }
+    },
+    "/conversations/{conversationId}/uploads/{commandId}": {
+      "get": {
+        "operationId": "readUploadReceipt",
+        "description": "按原上传命令取回已经入库的回执，用于刷新后恢复附件。摘要不一致返回 409，尚未入库返回 404。",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/UploadReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "commandId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "digest",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Digest"
+            }
+          }
+        ]
       }
     },
     "/works/{workId}/subtitle-tracks": {

@@ -13,6 +13,7 @@ import {
   cancelUploadSession,
   completeUploadSession,
   initUploadSession,
+  readUploadReceipt,
   resolveUploads,
   uploadConversationMedia,
   uploadSessionChunk,
@@ -1447,6 +1448,10 @@ export class AgentService {
   initUploadSession(ownerId: string, conversationId: string, input: unknown) {
     if (!this.options.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "本入口未配置素材存储。");
     return initUploadSession(this.options.db, this.options.blobs, this.options.clock, ownerId, conversationId, input);
+  }
+
+  readUploadReceipt(ownerId: string, conversationId: string, commandId: string, input: unknown) {
+    return readUploadReceipt(this.options.db, ownerId, conversationId, commandId, input);
   }
 
   uploadSessionChunk(ownerId: string, conversationId: string, uploadId: string, chunkIndex: string, stream: Readable, signal: AbortSignal) {
