@@ -56,6 +56,14 @@ import { batchWorkProjections, getWorkRow, listWorkPageRows, listWorkRows, parse
 import { adoptPreview } from "./preview-adoption.js";
 import { openCandidateVideo, listMaterialBatches, readMaterialBatch as readMaterialBatchRow } from "./material-store.js";
 import { ConversationRunnerRegistry, recoverInterruptedRequests } from "./executor.js";
+import {
+  formatTurnDiagnostic,
+  parseClientFirstDisplayTiming,
+  publishTurnDiagnostic,
+  readTurnDiagnosticRecord,
+  saveClientTurnTiming,
+  type TurnDiagnostic,
+} from "./turn-diagnostics.js";
 import type { PiRuntimeHost } from "./pi-runtime.js";
 import type { SkillPackages } from "./skill-packages.js";
 import type { CrashPointHook } from "./pi-tools.js";
@@ -111,6 +119,7 @@ export interface AgentServiceOptions {
   skills: () => Bootstrap["skills"];
   skillPackages?: SkillPackages;
   displayName: string;
+  diagnosticLog?: ((line: string) => void) | undefined;
   crashPoint?: CrashPointHook | undefined;
   production?: ProductionService;
 }
@@ -1462,6 +1471,34 @@ export class AgentService {
       return { ...blob, path: blobs.filePath(blob.digest) };
     }
     throw new AgentError("NOT_FOUND", "没有找到这个媒体对象。");
+  }
+
+  recordClientTiming(ownerId: string, requestId: string, raw: unknown): { recorded: true } {
+    const request = getRequestRow(this.options.db, ownerId, requestId);
+    if (!request) {
+      throw new AgentError("NOT_FOUND", "没有找到这个请求。");
+    }
+    const timing = parseClientFirstDisplayTiming(raw);
+    const merged = saveClientTurnTiming(
+      this.options.db,
+      this.options.clock(),
+      { requestId: request.id, conversationId: request.conversation_id, ownerId },
+      timing,
+    );
+    if (merged) publishTurnDiagnostic(merged, "client_update", this.options.diagnosticLog);
+    return { recorded: true };
+  }
+
+  readRequestDiagnostics(ownerId: string, requestId: string): { diagnostic: TurnDiagnostic; readable: string } {
+    const request = getRequestRow(this.options.db, ownerId, requestId);
+    if (!request) {
+      throw new AgentError("NOT_FOUND", "没有找到这个请求。");
+    }
+    const diagnostic = readTurnDiagnosticRecord(this.options.db, request.id);
+    if (!diagnostic) {
+      throw new AgentError("NOT_FOUND", "该请求尚无已落库的回合诊断记录。");
+    }
+    return { diagnostic, readable: formatTurnDiagnostic(diagnostic) };
   }
 
   // —— 事件（SSE 数据源）——

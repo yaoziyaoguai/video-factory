@@ -59,9 +59,10 @@ describe("agent read & recovery", () => {
   };
 
   // 读取一条 SSE 流，直到满足条件或超时；返回原始文本。
-  const readStream = async (url: string, until: (chunk: string) => boolean, timeoutMs: number): Promise<string> => {
+  const readStream = async (url: string, until: (chunk: string) => boolean, timeoutMs: number, opened?: () => void): Promise<string> => {
     const response = await fetch(url);
     assert.equal(response.status, 200);
+    opened?.();
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
     let text = "";
@@ -131,9 +132,13 @@ describe("agent read & recovery", () => {
       return snap.body.messages.items.some((item: any) => item.role === "assistant" && item.text.includes("缺口交付"));
     });
 
+    const totalAfter = assembly.database.prepare(
+      "SELECT COUNT(*) AS n FROM events WHERE conversation_id = ?",
+    ).get(conversationId) as { n: number };
+    const gapSize = totalAfter.n - eventCountAtCursor.n;
     const stream = await readStream(
       `${baseUrl}/api/agent/v1/conversations/${conversationId}/events?cursor=${encodeURIComponent(cursor)}`,
-      text => text.split("event: business").length - 1 >= 4, 10_000,
+      text => [...text.matchAll(/^event: business\ndata: [^\n]+\n\n/gm)].length >= gapSize, 10_000,
     );
     const events = [...stream.matchAll(/^data: (.+)$/gm)]
       .map(match => JSON.parse(match[1]!) as { eventId: string; cursor: string; kind: string; notification: string })
@@ -146,10 +151,7 @@ describe("agent read & recovery", () => {
     const ids = events.map(event => event.eventId);
     assert.equal(new Set(ids).size, ids.length, "事件 ID 不重复");
     // 快照时已有的事件计数 = SSE 只补快照之后的。
-    const totalAfter = assembly.database.prepare(
-      "SELECT COUNT(*) AS n FROM events WHERE conversation_id = ?",
-    ).get(conversationId) as { n: number };
-    assert.equal(events.length, totalAfter.n - eventCountAtCursor.n, "补齐数量恰好等于缺口");
+    assert.equal(events.length, gapSize, "补齐数量恰好等于缺口");
     assert.ok(events.some(event => event.kind === "artifact.delivered" && event.notification === "new_output"));
   });
 
@@ -163,7 +165,7 @@ describe("agent read & recovery", () => {
     await json("POST", `/api/agent/v1/conversations/${conversationId}/messages`, messageInput("cmd-h1", "建立事件"));
     await waitFor(async () => {
       const snap = await json("GET", `/api/agent/v1/conversations/${conversationId}/snapshot`);
-      return snap.body.messages.items.some((item: any) => item.role === "assistant");
+      return snap.body.activeRequestId === null && snap.body.messages.items.some((item: any) => item.text === "缺口前交付。");
     });
     const snapshot = await json("GET", `/api/agent/v1/conversations/${conversationId}/snapshot`);
     const cursor = snapshot.body.eventCursor;
@@ -183,15 +185,14 @@ describe("agent read & recovery", () => {
     // 流中缺口：以当前最新游标连接（此时仍连续），随后把最低水位抬到游标之上 → reset_required。
     const fresh = await json("GET", `/api/agent/v1/conversations/${conversationId}/snapshot`);
     const freshCursor = fresh.body.eventCursor;
-    const streamPromise = readStream(
-      `${baseUrl}/api/agent/v1/conversations/${conversationId}/events?cursor=${encodeURIComponent(freshCursor)}`,
-      text => text.includes("event: reset_required"), 12_000,
-    );
-    await new Promise(resolve => setTimeout(resolve, 300));
     const freshSeq = JSON.parse(Buffer.from(freshCursor, "base64url").toString("utf8")).s as number;
-    insertEvent(freshSeq + 4);
-    assembly.database.prepare("DELETE FROM events WHERE conversation_id = ? AND seq <= ?").run(conversationId, freshSeq);
-    const stream = await streamPromise;
+    const stream = await readStream(
+      `${baseUrl}/api/agent/v1/conversations/${conversationId}/events?cursor=${encodeURIComponent(freshCursor)}`,
+      text => text.includes("event: reset_required"), 12_000, () => {
+        insertEvent(freshSeq + 4);
+        assembly.database.prepare("DELETE FROM events WHERE conversation_id = ? AND seq <= ?").run(conversationId, freshSeq);
+      },
+    );
     assert.ok(stream.includes("event: reset_required"), "缺口在流中被明确重置而不是静默跳过");
   });
 

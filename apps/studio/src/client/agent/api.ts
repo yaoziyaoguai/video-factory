@@ -1,5 +1,6 @@
 import type { ProviderConnectionProbe, ProviderConnectionSettings, SaveProviderConnection, SaveProviderConnectionReceipt, AvailableProviderModels } from "../../shared/agent/generated/contracts.js";
 import { notifyAuthenticationLoss, takeInitialBootstrap } from "../auth-api.js";
+import { hashBlobSha256 } from "./sha256.js";
 import type {
   ArtifactDraft, ArtifactHead, ArtifactRevision, Bootstrap, Conversation, ConversationPage, FeedbackInput, FeedbackReceipt,
   Message, MessageInput, MessagePage, Proposal, RequestReceipt, Snapshot, Target, ContextStatus, RequestProgress,
@@ -111,12 +112,14 @@ interface UploadSessionInitReceipt {
   chunkSize: number;
   totalChunks: number;
   uploadedChunks: number[];
+  completedReceipt?: UploadReceipt;
 }
 
 const CHUNK_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 const CHUNK_CONCURRENCY = 3;
 const CHUNK_MAX_ATTEMPTS = 3;
+const fileDigests = new WeakMap<File, string>();
 const UPLOAD_STALL_TIMEOUT_MS = 45_000;
 const SINGLE_UPLOAD_STALL_TIMEOUT_MS = 60_000;
 const PROGRESS_EMIT_INTERVAL_MS = 120;
@@ -162,7 +165,7 @@ function waitRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function isRetryableChunkError(error: unknown): boolean {
+function isRetryableUploadError(error: unknown): boolean {
   if (error instanceof DOMException && error.name === "AbortError") return false;
   if (error instanceof AgentApiError) {
     const status = error.payload.status;
@@ -318,7 +321,15 @@ async function uploadChunkedFile(
   signal: AbortSignal,
   onProgress: (fraction: number, metrics?: UploadProgressMetrics) => void,
 ): Promise<UploadReceipt> {
-  signal.throwIfAborted();
+  if (signal.aborted) throw abortError();
+  let digest = fileDigests.get(input.file);
+  if (digest === undefined) {
+    digest = await hashBlobSha256(input.file, signal).catch(error => {
+      if (signal.aborted) throw abortError();
+      throw error;
+    });
+    fileDigests.set(input.file, digest);
+  }
   const base = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/upload-sessions`;
   const session = await requestJson<UploadSessionInitReceipt>("POST", base, {
     commandId: input.commandId,
@@ -328,7 +339,20 @@ async function uploadChunkedFile(
     mimeType: input.file.type || "application/octet-stream",
     sizeBytes: input.file.size,
     chunkSize: CHUNK_SIZE_BYTES,
+    digest,
   }, undefined, signal);
+  const totalBytes = input.file.size;
+  if (session.completedReceipt) {
+    if (signal.aborted) throw abortError();
+    // 已由服务端回执确认入库：不传 uploadId，避免给 job 绑定已清理的分片会话。
+    onProgress(1, {
+      loadedBytes: totalBytes,
+      totalBytes,
+      bytesPerSecond: null,
+      resumedBytes: totalBytes,
+    });
+    return session.completedReceipt;
+  }
   const sessionUrl = `${base}/${encodeURIComponent(session.uploadId)}`;
   // 若 init 在途时用户恰好取消，拿到 uploadId 后立即通知服务端清盘再抛出中止。
   if (signal.aborted) {
@@ -338,7 +362,6 @@ async function uploadChunkedFile(
   const cleanupOnAbort = () => cancelUploadSession(conversationId, session.uploadId);
   signal.addEventListener("abort", cleanupOnAbort, { once: true });
 
-  const totalBytes = input.file.size;
   const doneSet = new Set(session.uploadedChunks);
   const chunkLoaded = new Array<number>(session.totalChunks).fill(0);
   const chunkSizeOf = (index: number) =>
@@ -408,7 +431,7 @@ async function uploadChunkedFile(
           if (signal.aborted) throw abortError();
           // 兄弟 worker 触发 batchController.abort() 后，不得用本地 AbortError 覆盖首个真实致命错误。
           if (batchController.signal.aborted && fatalError) throw fatalError;
-          if (attempt >= CHUNK_MAX_ATTEMPTS || !isRetryableChunkError(error)) {
+          if (attempt >= CHUNK_MAX_ATTEMPTS || !isRetryableUploadError(error)) {
             fatalError ??= error;
             batchController.abort();
             throw fatalError;
@@ -430,9 +453,21 @@ async function uploadChunkedFile(
     }
     signal.throwIfAborted();
     onProgress(1, { loadedBytes: totalBytes, totalBytes, bytesPerSecond: null, uploadId: session.uploadId });
-    return await requestJson<UploadReceipt>("POST", `${sessionUrl}/complete`, {
-      expectedRevision: input.expectedRevision,
-    }, undefined, signal);
+    const complete = async () => {
+      const receipt = await requestJson<UploadReceipt | null>("POST", `${sessionUrl}/complete`, {
+        commandId: input.commandId, expectedRevision: input.expectedRevision, digest,
+      }, undefined, signal);
+      if (receipt === null) throw new Error("未收到上传回执，请重试。");
+      return receipt;
+    };
+    try {
+      return await complete();
+    } catch (error) {
+      // 连接中断或成功响应被截断时，事务可能已提交。只补发一次相同的 JSON，不重传分片。
+      const unreadableSuccess = error instanceof AgentApiError && error.payload.status >= 200 && error.payload.status < 300;
+      if (signal.aborted || (!unreadableSuccess && !isRetryableUploadError(error))) throw error;
+      return await complete();
+    }
   } finally {
     signal.removeEventListener("abort", propagateAbort);
     signal.removeEventListener("abort", cleanupOnAbort);
@@ -594,7 +629,8 @@ export const agentApi = {
   archiveConversation: (conversationId: string) =>
     requestJson<{ id: string; archivedAt: string }>("POST", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/archive`, {}),
 
-  readConversation: (id: string) => requestJson<Conversation>("GET", `/api/agent/v1/conversations/${encodeURIComponent(id)}`),
+  readConversation: (id: string, signal?: AbortSignal) =>
+    requestJson<Conversation>("GET", `/api/agent/v1/conversations/${encodeURIComponent(id)}`, undefined, "no-store", signal),
   snapshot: readSnapshot,
 
   sendMessages: (conversationId: string, input: MessageInput) =>
@@ -686,6 +722,7 @@ export function subscribeEvents(
   conversationId: string,
   cursor: string,
   handlers: {
+    onOpen?: () => void;
     onBusiness: (event: BusinessEvent) => void;
     onDelta: (delta: TextDelta) => void;
     onReset: () => void;
@@ -698,6 +735,7 @@ export function subscribeEvents(
 ): EventSubscription {
   const url = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/events?cursor=${encodeURIComponent(cursor)}`;
   const source = new EventSource(url);
+  if (handlers.onOpen) source.addEventListener("open", handlers.onOpen);
   source.addEventListener("business", event => handlers.onBusiness(JSON.parse((event as MessageEvent).data as string) as BusinessEvent));
   source.addEventListener("text.delta", event => handlers.onDelta(JSON.parse((event as MessageEvent).data as string) as TextDelta));
   if (handlers.onDraft) source.addEventListener("artifact.draft", event => handlers.onDraft!(JSON.parse((event as MessageEvent).data as string) as ArtifactDraft));

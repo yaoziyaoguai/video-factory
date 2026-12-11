@@ -94,11 +94,40 @@ type RequestProgress = import("../../shared/agent/generated/contracts.js").Reque
 export type TransientDraft = import("../../shared/agent/generated/contracts.js").ArtifactDraft;
 export type TransientContextStatus = import("../../shared/agent/generated/contracts.js").ContextStatus;
 
+interface ActiveDeltaSegment {
+  requestId: string;
+  messageId: string;
+  lastSequence: number;
+  text: string;
+}
+
+// 按 UTF-16 码元上限切分长文本，且绝不在高低代理项（0xD800..0xDBFF / 0xDC00..0xDFFF）之间切断。
+export function splitUtf16Safe(text: string, maxUnits = 16_000): string[] {
+  if (text.length === 0) return [];
+  if (text.length <= maxUnits) return [text];
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < text.length) {
+    let end = Math.min(offset + maxUnits, text.length);
+    if (end < text.length && end > offset + 1) {
+      const prev = text.charCodeAt(end - 1);
+      const next = text.charCodeAt(end);
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        end -= 1;
+      }
+    }
+    chunks.push(text.slice(offset, end));
+    offset = end;
+  }
+  return chunks;
+}
+
 // 进程内广播器：DB 是事件权威，这里只负责“提交后尽快推送”与暂态通道。
 // SSE 连接同时依赖低频轮询兜底，hub 丢失不丢业务事实。
 export class EventHub {
   private readonly subscribers = new Map<string, Set<() => void>>();
   private readonly deltaListeners = new Map<string, Set<(delta: TransientDelta) => void>>();
+  private readonly activeSegments = new Map<string, ActiveDeltaSegment>();
   private readonly draftListeners = new Map<string, Set<(draft: TransientDraft) => void>>();
   private readonly contextListeners = new Map<string, Set<(status: TransientContextStatus) => void>>();
   private readonly progressListeners = new Map<string, Set<(progress: RequestProgress) => void>>();
@@ -124,10 +153,61 @@ export class EventHub {
   // 暂态增量没有持久 ID；只分发给订阅 delta 的连接，不触发持久事件轮询。
   emitDelta(conversationId: string, delta: TransientDelta): void {
     if (this.closed) return;
+    const existing = this.activeSegments.get(conversationId);
+    if (delta.replace === true || !existing || existing.requestId !== delta.requestId) {
+      if (delta.text.length > 0 || delta.replace === true) {
+        this.activeSegments.set(conversationId, {
+          requestId: delta.requestId,
+          messageId: delta.messageId,
+          lastSequence: delta.sequence,
+          text: delta.text,
+        });
+      }
+    } else if (delta.text.length > 0 && delta.sequence > existing.lastSequence) {
+      existing.text += delta.text;
+      existing.lastSequence = delta.sequence;
+      existing.messageId = delta.messageId;
+    }
     for (const listener of this.deltaListeners.get(conversationId) ?? []) listener(delta);
   }
 
-  subscribeDeltas(conversationId: string, listener: (delta: TransientDelta) => void): () => void {
+  // 追到当前尾部时暂停，握手补发状态遇到背压后仍能接着读期间追加的正文。
+  *replayDeltas(conversationId: string): Generator<TransientDelta | undefined, void> {
+    let segment: ActiveDeltaSegment | undefined;
+    let offset = 0;
+    for (;;) {
+      const active = this.activeSegments.get(conversationId);
+      if (!active) { yield undefined; continue; }
+      if (active !== segment) {
+        const clearPrefix = offset > 0 && active.text.length === 0;
+        segment = active;
+        offset = 0;
+        if (clearPrefix) {
+          yield { requestId: active.requestId, messageId: active.messageId, sequence: active.lastSequence, replace: true, text: "" };
+          continue;
+        }
+      }
+      if (offset === active.text.length) { yield undefined; continue; }
+      const chunks = splitUtf16Safe(active.text.slice(offset));
+      const startSequence = Math.max(0, active.lastSequence - chunks.length + 1);
+      for (const [index, text] of chunks.entries()) {
+        // drain 期间可能换段或终态清空。追加仍在同一对象，只需从已接受的码元之后续读。
+        if (this.activeSegments.get(conversationId) !== active) break;
+        const replace = offset === 0;
+        offset += text.length;
+        yield { requestId: active.requestId, messageId: active.messageId, sequence: startSequence + index, text,
+          ...(replace ? { replace: true } : {}) };
+      }
+    }
+  }
+
+  subscribeDeltas(conversationId: string, listener: (delta: TransientDelta) => void, replay = true): () => void {
+    if (replay) {
+      for (const delta of this.replayDeltas(conversationId)) {
+        if (delta === undefined) break;
+        listener(delta);
+      }
+    }
     const set = this.deltaListeners.get(conversationId) ?? new Set();
     set.add(listener);
     this.deltaListeners.set(conversationId, set);
@@ -135,6 +215,12 @@ export class EventHub {
       set.delete(listener);
       if (set.size === 0) this.deltaListeners.delete(conversationId);
     };
+  }
+
+  clearDeltas(conversationId: string, requestId: string): void {
+    if (this.activeSegments.get(conversationId)?.requestId === requestId) {
+      this.activeSegments.delete(conversationId);
+    }
   }
 
   emitDraft(conversationId: string, draft: TransientDraft): void {
@@ -177,6 +263,10 @@ export class EventHub {
     if (this.progress.get(conversationId)?.requestId === requestId) this.progress.delete(conversationId);
   }
 
+  currentProgress(conversationId: string): RequestProgress | undefined {
+    return this.progress.get(conversationId);
+  }
+
   subscribeProgress(conversationId: string, listener: (progress: RequestProgress) => void): () => void {
     const set = this.progressListeners.get(conversationId) ?? new Set();
     set.add(listener);
@@ -194,6 +284,7 @@ export class EventHub {
     this.closed = true;
     this.subscribers.clear();
     this.deltaListeners.clear();
+    this.activeSegments.clear();
     this.draftListeners.clear();
     this.contextListeners.clear();
     this.progressListeners.clear();

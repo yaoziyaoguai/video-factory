@@ -8,9 +8,11 @@ import { test } from "node:test";
 import Database from "better-sqlite3";
 import { MIGRATIONS, openAgentDatabase, type AgentDatabase } from "../src/server/agent/db.js";
 import { assembleOfflineAgent } from "../src/server/agent/offline.js";
-import {productionHarness} from "./helpers/production-harness.js";
+import { productionHarness } from "./helpers/production-harness.js";
 import { ProductionBlobs } from "../src/server/agent/production-blobs.js";
-import { getRequestRow, insertQueuedRequest, saveAssistantMessage, storeCommandReceipt } from "../src/server/agent/conversation-store.js";
+import {
+  emptyReferences, getRequestRow, insertMessage, insertQueuedRequest, saveAssistantMessage, storeCommandReceipt,
+} from "../src/server/agent/conversation-store.js";
 import { withStandaloneApproval } from "../src/server/agent/creative-work.js";
 import { StudioAccountsStore } from "../src/server/agent/studio-accounts.js";
 import { createPasswordHash } from "../src/server/auth.js";
@@ -25,6 +27,20 @@ async function seeded(): Promise<{ db: AgentDatabase; directory: string }> {
 
 function plans(db: AgentDatabase, sql: string, args: unknown[] = []): string {
   return (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as { detail: string }[]).map(row => row.detail).join("\n");
+}
+
+function applyHistoricalMigrations(db: AgentDatabase, throughVersion: number, appliedAt: string): void {
+  db.exec("CREATE TABLE agent_schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+  const record = db.prepare("INSERT INTO agent_schema_migrations(version, applied_at) VALUES (?, ?)");
+  for (const migration of MIGRATIONS.filter(m => m.version <= throughVersion)) {
+    if (migration.foreignKeys === "off") db.pragma("foreign_keys = OFF");
+    db.transaction(() => {
+      for (const statement of migration.statements) db.exec(statement);
+      migration.data?.(db);
+      record.run(migration.version, appliedAt);
+    })();
+    if (migration.foreignKeys === "off") db.pragma("foreign_keys = ON");
+  }
 }
 
 test("NEW-02/06 v33 账号身份、修订与原命令回执迁移到 v34", async t => {
@@ -59,35 +75,62 @@ test("NEW-02/06 v33 账号身份、修订与原命令回执迁移到 v34", async
   await assert.rejects(store.create("admin", { ...metadata, password: "updated-account-fixture" }, () => true), { code: "IDEMPOTENCY_CONFLICT" });
 });
 
-test("CAP-07 v32 迁移只把未结算的供应商尝试排队，并命中三个索引", async t=>{
-  const directory=await mkdtemp(path.join(tmpdir(),"frame-ledger-v32-")),time="2026-11-01T12:00:00.000Z";
-  t.after(()=>rm(directory,{recursive:true,force:true}));
-  const pending=productionHarness(directory,time,undefined,false,{owner:"creator-1",conversation:"invoice-1",billing:null});
-  const settled=productionHarness(directory,time,undefined,false,{owner:"creator-2",conversation:"invoice-2"});
-  let keep="";
-  try {
-    for(const h of [settled,pending]){
-      const id=h.accept().run.id;
-      if(h===pending)keep=id;
-      for(let i=0;i<6 && h.db.prepare("SELECT state FROM production_runs WHERE id=?").pluck().get(id)!=="succeeded";i++)await h.worker.pollOnce();
+test("CAP-07 v32 迁移只把未结算的供应商尝试排队，并命中三个索引（仅重放 v33、v34）", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "frame-ledger-v32-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const time = "2026-11-01T12:00:00.000Z";
+  async function finishRun(harness: ReturnType<typeof productionHarness>) {
+    try {
+      const runId = harness.accept().run.id;
+      const state = harness.db.prepare("SELECT state FROM production_runs WHERE id=?").pluck();
+      for (let i = 0; i < 6 && state.get(runId) !== "succeeded"; i++) await harness.worker.pollOnce();
+      assert.equal(state.get(runId), "succeeded");
+      const attempts = harness.db.prepare("SELECT id FROM production_attempts WHERE run_id=?").pluck().all(runId);
+      assert.equal(attempts.length, 1);
+      return { run_id: runId, attempt_id: attempts[0] };
+    } finally {
+      await harness.close();
     }
-  }finally{await settled.close();await pending.close();}
-  const old=new Database(path.join(directory,"agent.db"));
-  assert.deepEqual(old.prepare("SELECT a.run_id FROM pending_reconciliation q JOIN production_attempts a ON a.id=q.attempt_id").pluck().all(),[keep]);
-  old.transaction(()=>{
-    old.exec("DROP INDEX production_attempts_provider_task; DROP INDEX production_runs_budget_owner; DROP TABLE pending_reconciliation; DROP TABLE budget_policies; DROP TABLE studio_account_settings; DROP TABLE studio_users; ALTER TABLE production_attempts DROP COLUMN usage_json");
-    old.prepare("DELETE FROM agent_schema_migrations WHERE version>=33").run();
-  })();
-  old.close();
-  const db=openAgentDatabase(directory);t.after(()=>db.close());
-  assert.deepEqual(db.prepare("SELECT a.run_id FROM pending_reconciliation q JOIN production_attempts a ON a.id=q.attempt_id").pluck().all(),[keep]);
-  assert.deepEqual(db.prepare("SELECT owner_id FROM conversations ORDER BY rowid").pluck().all(),["creator-1","creator-2"]);
-  for(const [sql,params,index] of [
-    ["SELECT attempt_id FROM pending_reconciliation WHERE due_at<=? ORDER BY due_at", [time],"pending_reconciliation_due"],
-    ["SELECT id FROM production_attempts WHERE provider_task_id=?",["task"],"production_attempts_provider_task"],
-    ["SELECT id FROM production_runs WHERE owner_id=? AND proposal_id IS NOT NULL AND created_at>=?",["creator-1",time],"production_runs_budget_owner"]
-  ] as const){
-    const plan=plans(db,sql,[...params]);assert.ok(plan.includes(index),plan);t.diagnostic(plan);
+  }
+  const settled = await finishRun(productionHarness(directory, time, undefined, false, { owner: "creator-2", conversation: "invoice-2" }));
+  const pending = await finishRun(productionHarness(directory, time, undefined, false, { owner: "creator-1", conversation: "invoice-1", billing: null }));
+  const queueSql = "SELECT q.attempt_id, a.run_id FROM pending_reconciliation q LEFT JOIN production_attempts a ON a.id=q.attempt_id";
+  const old = new Database(path.join(directory, "agent.db"));
+  try {
+    assert.deepEqual(old.prepare(queueSql).all(), [pending]);
+    // 两条运行由当前 worker 写入。夹具只撤销 v33、v34 的对象，后续版本的迁移记录须保留。
+    old.transaction(() => old.exec(`
+      DROP INDEX production_attempts_provider_task;
+      DROP INDEX production_runs_budget_owner;
+      DROP TABLE pending_reconciliation;
+      DROP TABLE budget_policies;
+      DROP TABLE studio_account_settings;
+      DROP TABLE studio_users;
+      ALTER TABLE production_attempts DROP COLUMN usage_json;
+      DELETE FROM agent_schema_migrations WHERE version IN (33, 34);
+    `))();
+  } finally {
+    old.close();
+  }
+  const db = openAgentDatabase(directory);
+  t.after(() => db.close());
+  assert.deepEqual(db.prepare(queueSql).all(), [pending]);
+  assert.deepEqual(db.prepare("SELECT id, owner_id FROM conversations ORDER BY id").all(), [
+    { id: "invoice-1", owner_id: "creator-1" }, { id: "invoice-2", owner_id: "creator-2" },
+  ]);
+  assert.deepEqual(db.prepare(`SELECT r.id AS run_id, a.id AS attempt_id, r.owner_id, r.conversation_id, r.state, a.billing_final
+    FROM production_runs r LEFT JOIN production_attempts a ON a.run_id=r.id ORDER BY r.conversation_id`).all(), [
+    { ...pending, owner_id: "creator-1", conversation_id: "invoice-1", state: "succeeded", billing_final: 0 },
+    { ...settled, owner_id: "creator-2", conversation_id: "invoice-2", state: "succeeded", billing_final: 1 },
+  ]);
+  for (const [sql, params, index] of [
+    ["SELECT attempt_id FROM pending_reconciliation WHERE due_at<=? ORDER BY due_at", [time], "pending_reconciliation_due"],
+    ["SELECT id FROM production_attempts WHERE provider_task_id=?", ["task"], "production_attempts_provider_task"],
+    ["SELECT id FROM production_runs WHERE owner_id=? AND proposal_id IS NOT NULL AND created_at>=?", ["creator-1", time], "production_runs_budget_owner"],
+  ] as const) {
+    const plan = plans(db, sql, [...params]);
+    assert.match(plan, new RegExp(`SEARCH .* USING (?:COVERING )?INDEX ${index}\\b`), plan);
+    t.diagnostic(plan);
   }
 });
 
@@ -229,12 +272,7 @@ test("ISS-12 v27 历史导入、工具与显式交付的来源按修订身份回
   t.after(() => rm(directory, { recursive: true, force: true }));
   const old = new Database(path.join(directory, "agent.db"));
   const now = "2026-11-22T00:00:00.000Z";
-  old.exec("CREATE TABLE agent_schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
-  for (const migration of MIGRATIONS.filter(m => m.version <= 27)) old.transaction(() => {
-    for (const statement of migration.statements) old.exec(statement);
-    migration.data?.(old);
-    old.prepare("INSERT INTO agent_schema_migrations VALUES (?,?)").run(migration.version, now);
-  })();
+  applyHistoricalMigrations(old, 27, now);
   old.prepare("INSERT INTO conversations(id,owner_id,title,created_seq,pi_session_id,created_at,updated_at) VALUES ('c','o','旧稿',1,'pi',?,?)").run(now, now);
   insertQueuedRequest(old, now, { id: "req-1", ownerId: "o", conversationId: "c", commandId: "cmd", text: "旧稿",
     skillId: null, target: null, modelId: null, queueSeq: 1, messageId: "user" });
@@ -357,4 +395,50 @@ test("v38 迁移建立运行批量与定稿覆盖索引、启用 mmap_size，并
   assert.equal(db.pragma("temp_store", { simple: true }), 2, "保留 temp_store = MEMORY");
   assert.equal(db.pragma("cache_size", { simple: true }), -16000, "保留 cache_size = -16000");
   assert.equal(db.pragma("mmap_size", { simple: true }), 67108864, "启用 64 MiB mmap_size");
+});
+
+test("v39 旧库升级 v40 后可为原请求保存回合诊断，重开仍可读取", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "frame-diagnostics-v39-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = "2026-11-22T00:00:00.000Z";
+  const old = new Database(path.join(directory, "agent.db"));
+  try {
+    applyHistoricalMigrations(old, 39, now);
+    assert.equal(old.prepare("SELECT MAX(version) FROM agent_schema_migrations").pluck().get(), 39);
+    assert.deepEqual(old.prepare("SELECT name FROM sqlite_master WHERE name='turn_diagnostics'").all(), []);
+    old.prepare(`INSERT INTO conversations(id, owner_id, title, created_seq, pi_session_id, created_at, updated_at)
+      VALUES ('conv-39', 'owner-39', '旧会话', 1, 'pi-39', ?, ?)`).run(now, now);
+    const input = { conversationId: "conv-39", ownerId: "owner-39", text: "旧请求", target: null };
+    insertMessage(old, now, { ...input, id: "msg-39", requestId: "req-39", role: "user", kind: "chat",
+      state: "queued", createdSeq: 1, references: emptyReferences() });
+    insertQueuedRequest(old, now, { ...input, id: "req-39", commandId: "cmd-39", messageId: "msg-39",
+      skillId: null, modelId: null, queueSeq: 1 });
+  } finally {
+    old.close();
+  }
+
+  const clientJson = JSON.stringify({ source: "submitted", clientTtftMs: 12, submitToAckMs: 2, ackToFirstDeltaMs: 8,
+    streamOpenToFirstDeltaMs: 8, deltaToPaintMs: 2, firstBatchChars: 1 });
+  const upgraded = openAgentDatabase(directory);
+  try {
+    assert.equal(upgraded.prepare("SELECT count(*) FROM agent_schema_migrations WHERE version=40").pluck().get(), 1,
+      "升级后应有一条 v40 迁移记录");
+    upgraded.prepare(`INSERT INTO turn_diagnostics(request_id, conversation_id, owner_id, client_json, created_at, updated_at)
+      SELECT id, conversation_id, owner_id, ?, ?, ? FROM requests WHERE id='req-39'`).run(clientJson, now, now);
+  } finally {
+    upgraded.close();
+  }
+
+  const db = openAgentDatabase(directory);
+  try {
+    assert.deepEqual(db.prepare(`SELECT c.title, r.text, m.text AS message_text, d.client_json FROM turn_diagnostics d
+      JOIN requests r ON r.id=d.request_id JOIN conversations c ON c.id=d.conversation_id
+      JOIN messages m ON m.id=r.message_id AND m.request_id=r.id
+      WHERE d.request_id='req-39' AND d.conversation_id='conv-39' AND d.owner_id='owner-39'`).get(),
+      { title: "旧会话", text: "旧请求", message_text: "旧请求", client_json: clientJson });
+    assert.match(plans(db, "SELECT request_id FROM turn_diagnostics WHERE conversation_id=? ORDER BY created_at DESC", ["conv-39"]),
+      /\bidx_turn_diagnostics_conv_created\b/);
+  } finally {
+    db.close();
+  }
 });

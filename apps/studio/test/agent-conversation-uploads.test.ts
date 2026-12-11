@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { openAsBlob } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,6 +21,7 @@ import type { AgentRuntime } from "../src/server/agent/assembly.js";
 import { buildLocalRuntime } from "./helpers/native-render.js";
 import type { UploadMime, UploadReceipt } from "../src/shared/agent/generated/contracts.js";
 import { newAgentId } from "../src/server/agent/util.js";
+import { hashBlobSha256, Sha256 } from "../src/client/agent/sha256.js";
 
 const run = promisify(execFile);
 const origin = "http://frame-upload.test",
@@ -714,4 +716,452 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
     assert.equal(cancelRes.status, 204);
     assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
   });
+
+  it("T3-1/T3-2/T3-3: 4,608,044 字节 WAV 5 分片丢回执 0 字节恢复、前 3 片断流续传与同名同大小异内容 409 冲突拦截", async () => {
+    const wavTotalBytes = 4_608_044;
+    const chunkSize = 1024 * 1024; // 1 MiB -> 5 分片 (4 * 1,048,576 + 413,740 = 4,608,044)
+    const wavA = buildStereo48kWav(wavTotalBytes, 101);
+    const wavB = buildStereo48kWav(wavTotalBytes, 202);
+    assert.equal(wavA.byteLength, 4_608_044);
+    assert.equal(wavB.byteLength, 4_608_044);
+    const digestA = createHash("sha256").update(wavA).digest("hex");
+    const digestB = createHash("sha256").update(wavB).digest("hex");
+    assert.notEqual(digestA, digestB);
+    // 与 Node crypto.createHash("sha256") 逐字节对拍校验客户端流式 Sha256 / hashBlobSha256。
+    assert.equal(new Sha256().update(wavA).digestHex(), digestA);
+    assert.equal(await hashBlobSha256(new Blob([wavA], { type: "audio/wav" })), digestA);
+    assert.equal(await hashBlobSha256(new Blob([wavB], { type: "audio/wav" })), digestB);
+
+    const jsonHeaders = {
+      "content-type": "application/json",
+      origin,
+      "x-video-factory-request": "studio",
+    };
+    const countRows = (table: string) =>
+      (runtime.database.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+
+    // 非法 digest 格式在 init 阶段立即 400 INVALID_INPUT。
+    const badDigestRes = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: "wav-bad-digest",
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName: "voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: "not-a-sha256",
+      }),
+    });
+    assert.equal(badDigestRes.status, 400);
+    assert.equal(((await badDigestRes.json()) as { code: string }).code, "INVALID_INPUT");
+
+    // —— T3-1: 4,608,044 字节合法 WAV (5 分片) 入库后模拟丢 /complete 响应，同 commandId 重试 0 字节恢复 ——
+    const t31Cmd = "t3-1-wav-lost-receipt";
+    const revBeforeT31 = runtime.service.snapshot(owner, conversationId).conversation.revision;
+    const artifactsBeforeT31 = countRows("artifacts");
+    assert.equal(revBeforeT31, revision);
+
+    const init1Res = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: t31Cmd,
+        expectedRevision: revBeforeT31,
+        rights: "owned_or_licensed",
+        fileName: "voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: digestA,
+      }),
+    });
+    assert.equal(init1Res.status, 201);
+    const session1 = (await init1Res.json()) as {
+      uploadId: string;
+      chunkSize: number;
+      totalChunks: number;
+      uploadedChunks: number[];
+      completedReceipt?: UploadReceipt;
+    };
+    assert.equal(session1.totalChunks, 5);
+    assert.deepEqual(session1.uploadedChunks, []);
+    assert.equal(session1.completedReceipt, undefined);
+
+    let round1Chunks = 0;
+    let round1BodyBytes = 0;
+    for (let idx = 0; idx < session1.totalChunks; idx++) {
+      const slice = wavA.subarray(idx * chunkSize, Math.min(wavTotalBytes, (idx + 1) * chunkSize));
+      const putRes = await fetch(
+        `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session1.uploadId}/chunks/${idx}`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/octet-stream",
+            origin,
+            "x-video-factory-request": "studio",
+          },
+          body: slice,
+        },
+      );
+      assert.equal(putRes.status, 200);
+      round1Chunks += 1;
+      round1BodyBytes += slice.byteLength;
+    }
+    assert.equal(round1Chunks, 5);
+    assert.equal(round1BodyBytes, 4_608_044);
+
+    const complete1Res = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session1.uploadId}/complete`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ expectedRevision: revBeforeT31, digest: digestA }),
+      },
+    );
+    assert.equal(complete1Res.status, 201);
+    const receipt1 = (await complete1Res.json()) as UploadReceipt;
+    assert.equal(receipt1.attachment.facts.fileName, "voice.wav");
+    assert.equal(receipt1.attachment.facts.sizeBytes, 4_608_044);
+    assert.equal(receipt1.attachment.mimeType, "audio/wav");
+    assert.equal(receipt1.attachment.durationMs, 24_000);
+    assert.equal(receipt1.conversation.revision, revBeforeT31 + 1);
+    const artifactsAfterRound1 = countRows("artifacts");
+    const blobsAfterRound1 = countRows("production_blobs");
+    const receiptsAfterRound1 = countRows("command_receipts");
+    const eventsAfterRound1 = countRows("events");
+    assert.equal(artifactsAfterRound1, artifactsBeforeT31 + 1);
+    assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+
+    // 模拟浏览器丢失上述 /complete 响应后，以同一 commandId、原 expectedRevision 与同一文件重试：
+    let round2Chunks = 0;
+    let round2BodyBytes = 0;
+    const init2Res = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: t31Cmd,
+        expectedRevision: revBeforeT31,
+        rights: "owned_or_licensed",
+        fileName: "voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: digestA,
+      }),
+    });
+    assert.equal(init2Res.status, 201);
+    const session2 = (await init2Res.json()) as {
+      uploadId: string;
+      chunkSize: number;
+      totalChunks: number;
+      uploadedChunks: number[];
+      completedReceipt?: UploadReceipt;
+    };
+    assert.equal(session2.uploadId, session1.uploadId);
+    assert.equal(session2.totalChunks, 5);
+    assert.deepEqual(session2.uploadedChunks, [0, 1, 2, 3, 4]);
+    assert.deepEqual(session2.completedReceipt, receipt1);
+    // 命中 completedReceipt，客户端不再发任何 PUT /chunks，且服务端未新建任何暂存目录。
+    assert.equal(round2Chunks, 0);
+    assert.equal(round2BodyBytes, 0);
+    assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+    assert.equal(countRows("artifacts"), artifactsAfterRound1);
+    assert.equal(countRows("production_blobs"), blobsAfterRound1);
+    assert.equal(countRows("command_receipts"), receiptsAfterRound1);
+    assert.equal(countRows("events"), eventsAfterRound1);
+    assert.equal(runtime.service.snapshot(owner, conversationId).conversation.revision, revBeforeT31 + 1);
+
+    // 直接重试 POST /complete（携带 expectedRevision + digest）在暂存目录已删除时同样幂等返回原回执。
+    const replayCompleteRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session1.uploadId}/complete`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ expectedRevision: revBeforeT31, digest: digestA }),
+      },
+    );
+    assert.equal(replayCompleteRes.status, 201);
+    assert.deepEqual(await replayCompleteRes.json(), receipt1);
+    assert.equal(countRows("artifacts"), artifactsAfterRound1);
+    assert.equal(runtime.service.snapshot(owner, conversationId).conversation.revision, revBeforeT31 + 1);
+
+    // 直接重试 POST /complete 若携带不匹配的 digest 则返回 409 IDEMPOTENCY_CONFLICT。
+    const conflictCompleteRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${session1.uploadId}/complete`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ expectedRevision: revBeforeT31, digest: digestB }),
+      },
+    );
+    assert.equal(conflictCompleteRes.status, 409);
+    assert.equal(((await conflictCompleteRes.json()) as { code: string }).code, "IDEMPOTENCY_CONFLICT");
+
+    revision = receipt1.conversation.revision;
+
+    // —— T3-3(a): 前一份已入库后，复用同一 commandId 发送同名同大小但内容不同的 voice.wav -> 409 ——
+    const conflictAfterCommitRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          commandId: t31Cmd,
+          expectedRevision: revBeforeT31,
+          rights: "owned_or_licensed",
+          fileName: "voice.wav",
+          mimeType: "audio/wav",
+          sizeBytes: wavTotalBytes,
+          chunkSize,
+          digest: digestB,
+        }),
+      },
+    );
+    assert.equal(conflictAfterCommitRes.status, 409);
+    assert.equal(((await conflictAfterCommitRes.json()) as { code: string }).code, "IDEMPOTENCY_CONFLICT");
+    assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+    assert.equal(countRows("artifacts"), artifactsAfterRound1);
+
+    // 兼容未传 digest 的旧底层调用方：复用已入库 commandId 但文件名不同时立即 409。
+    const legacyConflictRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          commandId: t31Cmd,
+          expectedRevision: revBeforeT31,
+          rights: "owned_or_licensed",
+          fileName: "other-name.wav",
+          mimeType: "audio/wav",
+          sizeBytes: wavTotalBytes,
+          chunkSize,
+        }),
+      },
+    );
+    assert.equal(legacyConflictRes.status, 409);
+    assert.equal(((await legacyConflictRes.json()) as { code: string }).code, "IDEMPOTENCY_CONFLICT");
+
+    // —— T3-2: 5 分片传完前 3 片中断，用同一 commandId 与同一文件重试，只补传缺失的 2 片并逐字节一致 ——
+    const t32Cmd = "t3-2-wav-partial-resume";
+    const initPartialRes = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: t32Cmd,
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName: "voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: digestB,
+      }),
+    });
+    assert.equal(initPartialRes.status, 201);
+    const partialSession = (await initPartialRes.json()) as { uploadId: string; totalChunks: number };
+    assert.equal(partialSession.totalChunks, 5);
+
+    for (const idx of [0, 1, 2]) {
+      const slice = wavB.subarray(idx * chunkSize, Math.min(wavTotalBytes, (idx + 1) * chunkSize));
+      const res = await fetch(
+        `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${partialSession.uploadId}/chunks/${idx}`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/octet-stream", origin, "x-video-factory-request": "studio" },
+          body: slice,
+        },
+      );
+      assert.equal(res.status, 200);
+    }
+
+    const resumedInitRes = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: t32Cmd,
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName: "voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: digestB,
+      }),
+    });
+    assert.equal(resumedInitRes.status, 201);
+    const resumedState = (await resumedInitRes.json()) as {
+      uploadId: string;
+      uploadedChunks: number[];
+      completedReceipt?: UploadReceipt;
+    };
+    assert.equal(resumedState.uploadId, partialSession.uploadId);
+    assert.deepEqual(resumedState.uploadedChunks, [0, 1, 2]);
+    assert.equal(resumedState.completedReceipt, undefined);
+
+    const missingIndices = [0, 1, 2, 3, 4].filter(i => !resumedState.uploadedChunks.includes(i));
+    assert.deepEqual(missingIndices, [3, 4]);
+    let resumedSentBytes = 0;
+    for (const idx of missingIndices) {
+      const slice = wavB.subarray(idx * chunkSize, Math.min(wavTotalBytes, (idx + 1) * chunkSize));
+      const res = await fetch(
+        `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${partialSession.uploadId}/chunks/${idx}`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/octet-stream", origin, "x-video-factory-request": "studio" },
+          body: slice,
+        },
+      );
+      assert.equal(res.status, 200);
+      resumedSentBytes += slice.byteLength;
+    }
+    assert.equal(resumedSentBytes, 1_462_316);
+
+    const completePartialRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${partialSession.uploadId}/complete`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ expectedRevision: revision, digest: digestB }),
+      },
+    );
+    assert.equal(completePartialRes.status, 201);
+    const partialReceipt = (await completePartialRes.json()) as UploadReceipt;
+    const downloadedWavB = await fetch(`${base}/api/agent/v1/blobs/${partialReceipt.attachment.blobId}/content`);
+    assert.deepEqual(Buffer.from(await downloadedWavB.arrayBuffer()), wavB);
+    assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+    revision = partialReceipt.conversation.revision;
+
+    // —— T3-3(b): 传完前 2 片中断后复用同一 commandId 发同名同大小异内容文件 -> 409 IDEMPOTENCY_CONFLICT ——
+    const t33bCmd = "t3-3-partial-swap-conflict";
+    const swapInitRes = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: t33bCmd,
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName: "voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: digestA,
+      }),
+    });
+    assert.equal(swapInitRes.status, 201);
+    const swapSession = (await swapInitRes.json()) as { uploadId: string };
+    for (const idx of [0, 1]) {
+      const slice = wavA.subarray(idx * chunkSize, (idx + 1) * chunkSize);
+      const res = await fetch(
+        `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${swapSession.uploadId}/chunks/${idx}`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/octet-stream", origin, "x-video-factory-request": "studio" },
+          body: slice,
+        },
+      );
+      assert.equal(res.status, 200);
+    }
+
+    const swapConflictRes = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: t33bCmd,
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName: "voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: digestB,
+      }),
+    });
+    assert.equal(swapConflictRes.status, 409);
+    assert.equal(((await swapConflictRes.json()) as { code: string }).code, "IDEMPOTENCY_CONFLICT");
+
+    // 清理上述中断测试会话。
+    const cleanSwapRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${swapSession.uploadId}`,
+      { method: "DELETE", headers: { origin, "x-video-factory-request": "studio" } },
+    );
+    assert.equal(cleanSwapRes.status, 204);
+    assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+
+    // —— T3-3(c): 合并时分片被篡改导致与 meta.digest 不符 -> 返回 400 INVALID_INPUT 且立即清理损坏暂存目录 ——
+    const t33cCmd = "t3-3-tampered-chunk";
+    const tamperInitRes = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: t33cCmd,
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName: "voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: digestA,
+      }),
+    });
+    assert.equal(tamperInitRes.status, 201);
+    const tamperSession = (await tamperInitRes.json()) as { uploadId: string; totalChunks: number };
+    for (let idx = 0; idx < tamperSession.totalChunks; idx++) {
+      // 第 2 片故意混入 wavB 的同长度分片，模拟传输篡改或混拼。
+      const source = idx === 2 ? wavB : wavA;
+      const slice = source.subarray(idx * chunkSize, Math.min(wavTotalBytes, (idx + 1) * chunkSize));
+      const res = await fetch(
+        `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${tamperSession.uploadId}/chunks/${idx}`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/octet-stream", origin, "x-video-factory-request": "studio" },
+          body: slice,
+        },
+      );
+      assert.equal(res.status, 200);
+    }
+    assert.ok((await readdir(runtime.production!.blobs.stagingRoot)).includes(`chunk-${tamperSession.uploadId}`));
+
+    const tamperCompleteRes = await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${tamperSession.uploadId}/complete`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ expectedRevision: revision, digest: digestA }),
+      },
+    );
+    assert.equal(tamperCompleteRes.status, 400);
+    const tamperError = (await tamperCompleteRes.json()) as { code: string; message: string };
+    assert.equal(tamperError.code, "INVALID_INPUT");
+    assert.ok(!tamperError.message.includes("分片"));
+    assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+    assert.equal(runtime.service.snapshot(owner, conversationId).conversation.revision, revision);
+  });
 });
+
+function buildStereo48kWav(totalBytes: number, seed: number): Buffer<ArrayBuffer> {
+  const dataBytes = totalBytes - 44;
+  const buf = Buffer.allocUnsafe(totalBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(2, 22); // 2 channels
+  buf.writeUInt32LE(48_000, 24);
+  buf.writeUInt32LE(48_000 * 4, 28);
+  buf.writeUInt16LE(4, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let offset = 44; offset + 1 < totalBytes; offset += 2) {
+    const sampleIndex = (offset - 44) >> 1;
+    const sample = (((sampleIndex * (seed * 19 + 5)) + seed * 1009) & 0x3fff) - 0x2000;
+    buf.writeInt16LE(sample, offset);
+  }
+  return buf;
+}

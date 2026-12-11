@@ -39,6 +39,8 @@ export interface AgentRuntimeOptions {
   limits?: { turnMs: number; maxToolCalls: number };
   /** 上游零输出瞬时 5xx / 限流自动退避策略；仅测试覆盖退避时长。 */
   transientRetry?: TransientRetryPolicy;
+  /** 实例级单行脱敏诊断日志回调；默认不输出，避免测试刷屏。 */
+  diagnosticLog?: (line: string) => void;
   /** 免费素材替身 fetch 注入口；仅测试用于完整 Pi 链的可控回源。 */
   materials?: { stockFetch?: typeof fetch; cacheRoot?: string | null };
   /** 隔离创作环境（原生创作工具与 publish_project）；缺省时两者不可用。 */
@@ -152,12 +154,14 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     ...(prepareLibraryInputs ? { prepareLibraryInputs } : {}),
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.transientRetry ? { transientRetry: options.transientRetry } : {}),
+    ...(options.diagnosticLog ? { diagnosticLog: options.diagnosticLog } : {}),
     ...(options.crashPoint ? { crashPoint: options.crashPoint } : {}),
   });
 
   const service = new AgentService({
     ...(options.materials?.stockFetch ? { stockFetch: options.materials.stockFetch } : {}),
     ...(options.creative ? { runnerReachable: () => options.creative!.runner.reachable() } : {}),
+    ...(options.diagnosticLog ? { diagnosticLog: options.diagnosticLog } : {}),
     providerConnections: options.providerConnections ?? false,
     importedSettings: options.importedSettings ?? [], retention,
     db, clock, hub, host, blobs, registry,

@@ -4,8 +4,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AgentService } from "./agent-service.js";
 import { AgentError } from "./errors.js";
 import { decodeEventCursor } from "./paging.js";
-import { maxEventSeq, minEventSeq } from "./event-log.js";
-import { requireConversation } from "./conversation-store.js";
+import { maxEventSeq, minEventSeq, type TransientDraft, type TransientContextStatus } from "./event-log.js";
+import { activeRequestId, requireConversation } from "./conversation-store.js";
 import { newAgentId } from "./util.js";
 import { createReadStream, statSync } from "node:fs";
 import type { Readable } from "node:stream";
@@ -36,6 +36,10 @@ export interface AgentPluginOptions {
 const HEARTBEAT_MS = 15_000;
 const POLL_MS = 5_000;
 const AUTH_RECHECK_MS = 5_000;
+const REPLAY_STALL_MS = 15_000;
+const REPLAY_WRITE_BYTES = 4_096;
+// 常规回合最多执行 32 次工具。握手期间只保留有限个草稿身份的最新状态。
+const MAX_REPLAY_DRAFTS = 32;
 const inlineMedia = new Map([
   ["video/mp4", "mp4"], ["video/webm", "webm"], ["audio/mpeg", "mp3"], ["audio/wav", "wav"],
   ["image/png", "png"], ["image/jpeg", "jpg"], ["image/webp", "webp"],
@@ -370,6 +374,16 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     return reply.send(service.stopRequest(requireOwner(request), params.requestId, body(request)));
   });
 
+  app.post<{ Params: { requestId: string } }>("/requests/:requestId/client-timing", async (request, reply) => {
+    reply.header("cache-control", "private, no-store");
+    return reply.send(service.recordClientTiming(requireOwner(request), request.params.requestId, body(request)));
+  });
+
+  app.get<{ Params: { requestId: string } }>("/requests/:requestId/diagnostics", async (request, reply) => {
+    reply.header("cache-control", "private, no-store");
+    return reply.send(service.readRequestDiagnostics(requireOwner(request), request.params.requestId));
+  });
+
   app.get("/artifacts/:artifactId/revisions/:revisionId", async request => {
     const params = request.params as { artifactId: string; revisionId: string };
     return service.readRevision(requireOwner(request), params.artifactId, params.revisionId);
@@ -625,11 +639,21 @@ async function streamEvents(
     "x-accel-buffering": "no",
     "x-content-type-options": "nosniff",
   });
-  raw.write("retry: 3000\n\n");
+  let flowing = true;
 
   let current = cursorParam;
   let closed = false;
   const hub = service.hub();
+  let replay: ReturnType<typeof hub.replayDeltas> | null = hub.replayDeltas(conversationId);
+  let replayFrame: { bytes: Buffer; offset: number } | null = null;
+  let blockedReplayWrite: { flushed: boolean } | null = null;
+  let lastReplayProgressAt = performance.now();
+  let replayState: {
+    requestId: string;
+    drafts: Map<string, { latest: TransientDraft; sentSequence: number | null }>;
+    context: TransientContextStatus | null;
+    sentContextSequence: number | null;
+  } | null = null;
 
   // 审计第二阶段：帧写路径不再每帧重做 Cookie HMAC 验签与 JSON 解析。
   // 握手由路由层 requireOwner 全量验签后，这里取已验签负载中的过期时间戳逐帧比对
@@ -648,28 +672,55 @@ async function streamEvents(
     return authorizationValid;
   };
 
-  // 背压：raw.write 返回 false 后套接字缓冲已过高位线，继续写会在内存里无界堆积。
-  // 持久事件由游标重传，遇背压立即收流，客户端按 Last-Event-ID 重连补齐；暂态帧
-  // （delta/草稿/进度）没有持久 id，丢失即无法重传——同样收流而不是静默丢帧：
-  // 客户端重连后取新快照恢复，进行中预览按序列守卫失效重建，绝不拼接缺字的文字。
-  let flowing = true;
-  raw.on("drain", () => { flowing = true; });
-  const write = (chunk: string): boolean => {
+  // write(false) 已接受当前块。实时推送遇到不可写的下一帧仍按 R6 收流。
+  const write = (chunk: string | Buffer, onWritten?: (error?: Error | null) => void): boolean => {
     if (closed || !flowing) return false;
     if (!authorizedRecently()) { closeStream(); return false; }
     try {
-      if (!raw.write(chunk)) flowing = false;
+      flowing = raw.write(chunk, onWritten);
       return true;
     } catch {
-      shutdown();
+      closeStream();
       return false;
     }
+  };
+
+  const flushReplayFrame = (): void => {
+    // 按 UTF-8 字节分块，每次写完当前 SSE 帧再取下一帧，避免与暂态或业务事件交织。
+    while (replayFrame && flowing) {
+      const { bytes, offset } = replayFrame;
+      const end = Math.min(offset + REPLAY_WRITE_BYTES, bytes.length);
+      replayFrame.offset = end;
+      if (end === bytes.length) replayFrame = null;
+      const attempt = { flushed: false };
+      const accepted = write(bytes.subarray(offset, end), error => {
+        // 等 write 返回后认领背压；旧回调仍计入进展，但不能恢复另一块的写入。
+        queueMicrotask(() => {
+          if (closed) return;
+          if (error) { closeStream(); return; }
+          lastReplayProgressAt = performance.now();
+          if (blockedReplayWrite !== attempt) return;
+          attempt.flushed = true;
+          resumeIfReplayFlushed();
+        });
+      });
+      if (accepted && !flowing) blockedReplayWrite = attempt;
+    }
+  };
+  const writeReplayFrame = (chunk: string): void => {
+    replayFrame = { bytes: Buffer.from(chunk), offset: 0 };
+    flushReplayFrame();
   };
 
   const pump = (): void => {
     if (closed) return;
     try {
       if (!authorizedRecently()) { closeStream(); return; }
+      if (replay) {
+        if (flowing) resumeReplay();
+        else resumeIfReplayFlushed();
+        return;
+      }
       const minimumNow = minEventSeq(db, conversationId);
       const currentSeq = decodeEventCursor(current, conversationId);
       if (currentSeq > 0 && minimumNow !== null && minimumNow > currentSeq + 1) {
@@ -689,29 +740,15 @@ async function streamEvents(
     } catch { closeStream(); }
   };
 
-  const unsubscribeDeltas = hub.subscribeDeltas(conversationId, delta => {
-    if (!write(`event: text.delta\ndata: ${JSON.stringify(delta)}\n\n`)) closeStream();
-  });
-  // 暂态事件没有持久 id，也不推进游标；断线重连后自然消失。写不进（背压/收流）时
-  // 立即收流，让客户端重连取新快照，而不是留下一段拼错的实时预览。
-  const unsubscribeDrafts = hub.subscribeDrafts(conversationId, draft => {
-    if (!write(`event: artifact.draft\ndata: ${JSON.stringify(draft)}\n\n`)) closeStream();
-  });
-  const unsubscribeContext = hub.subscribeContextStatus(conversationId, status => {
-    if (!write(`event: context.status\ndata: ${JSON.stringify(status)}\n\n`)) closeStream();
-  });
-  const unsubscribeProgress = hub.subscribeProgress(conversationId, progress => {
-    if (!write(`event: request.progress\ndata: ${JSON.stringify(progress)}\n\n`)) closeStream();
-  });
-  const unsubscribe = hub.subscribe(conversationId, pump);
-  const poll = setInterval(pump, POLL_MS);
-  const heartbeat = setInterval(() => {
-    if (!write(`: heartbeat ${Date.now()}\n\n`)) closeStream();
-  }, HEARTBEAT_MS);
-
   const shutdown = (): void => {
     if (closed) return;
     closed = true;
+    replay = null;
+    replayFrame = null;
+    blockedReplayWrite = null;
+    replayState = null;
+    raw.off("close", shutdown);
+    raw.off("drain", resumeWrites);
     clearInterval(poll);
     clearInterval(heartbeat);
     unsubscribe();
@@ -721,10 +758,126 @@ async function streamEvents(
     unsubscribeProgress();
     streams.delete(closeStream);
   };
-  const closeStream = (): void => { shutdown(); if (!raw.destroyed) raw.end(); };
+  const closeStream = (): void => {
+    if (closed) return;
+    const abortReplay = replay !== null;
+    shutdown();
+    if (raw.destroyed) return;
+    // 停止回放时直接释放传输，end() 仍需等停读连接排空缓冲。
+    if (abortReplay) raw.destroy();
+    else raw.end();
+  };
+  const sendFrame = (event: string, payload: unknown): void => {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    if (replay) writeReplayFrame(frame);
+    else if (!write(frame)) closeStream();
+  };
+  const replayStateFor = (requestId: string) => {
+    if (replayState?.requestId === requestId) return replayState;
+    if (activeRequestId(db, conversationId) !== requestId) return null;
+    replayState = { requestId, drafts: new Map(), context: null, sentContextSequence: null };
+    return replayState;
+  };
+  const flushReplayStates = (): void => {
+    if (replayState === null) return;
+    if (activeRequestId(db, conversationId) !== replayState.requestId) { replayState = null; return; }
+    for (const draft of replayState.drafts.values()) {
+      const { latest, sentSequence } = draft;
+      if (latest.sequence === sentSequence || (latest.state === "cleared" && sentSequence === null)) continue;
+      draft.sentSequence = latest.sequence;
+      sendFrame("artifact.draft", latest);
+      if (!flowing || closed) return;
+    }
+    const context = replayState.context;
+    if (context && context.sequence !== replayState.sentContextSequence) {
+      replayState.sentContextSequence = context.sequence;
+      sendFrame("context.status", context);
+    }
+  };
+  let sentProgress: ReturnType<typeof hub.currentProgress>;
+  const resumeReplay = (): void => {
+    flushReplayFrame();
+    if (!replay || !flowing) return;
+    const progress = hub.currentProgress(conversationId);
+    if (progress && progress !== sentProgress) {
+      sentProgress = progress;
+      sendFrame("request.progress", progress);
+    }
+    while (replay && flowing) {
+      const delta = replay.next().value;
+      if (!delta) {
+        flushReplayStates();
+        if (!flowing || closed) return;
+        replay = null;
+        replayState = null;
+        pump();
+        return;
+      }
+      sendFrame("text.delta", delta);
+    }
+  };
+  const resumeWrites = (): void => {
+    blockedReplayWrite = null;
+    flowing = true;
+    if (replay) pump();
+  };
+  const resumeIfReplayFlushed = (): void => {
+    if (!blockedReplayWrite?.flushed) return;
+    const socket = raw.socket;
+    // Node 22 的 ServerResponse.uncork() 可能刷空 HTTP 分块后仍保留 writableNeedDrain。
+    if (socket?.writable && !raw.writableEnded &&
+        raw.writableCorked === 0 && raw.writableLength === 0 &&
+        socket.writableCorked === 0 && socket.writableLength === 0 && !socket.writableNeedDrain) {
+      resumeWrites();
+    }
+  };
+
+  const unsubscribeDeltas = hub.subscribeDeltas(conversationId, delta => {
+    if (!replay) sendFrame("text.delta", delta);
+  }, false);
+  // 握手先补齐正文，草稿与上下文仅合并仍有效的快照。转入实时流后仍按 R6 收流。
+  const unsubscribeDrafts = hub.subscribeDrafts(conversationId, draft => {
+    if (!replay) { sendFrame("artifact.draft", draft); return; }
+    const state = replayStateFor(draft.requestId);
+    if (!state) return;
+    const drafts = state.drafts;
+    const prior = drafts.get(draft.draftId);
+    if (prior) {
+      if (prior.latest.state !== "cleared" && prior.latest.sequence < draft.sequence) prior.latest = draft;
+      return;
+    }
+    if (drafts.size === MAX_REPLAY_DRAFTS) {
+      // 优先淘汰从未发出的草稿，已发出的身份保留到能送出清除帧。
+      for (const [id, entry] of drafts) {
+        if (entry.sentSequence !== null && (entry.latest.state !== "cleared" || entry.sentSequence !== entry.latest.sequence)) continue;
+        drafts.delete(id);
+        break;
+      }
+      if (drafts.size === MAX_REPLAY_DRAFTS) return;
+    }
+    drafts.set(draft.draftId, { latest: draft, sentSequence: null });
+  });
+  const unsubscribeContext = hub.subscribeContextStatus(conversationId, status => {
+    if (!replay) { sendFrame("context.status", status); return; }
+    const state = replayStateFor(status.requestId);
+    if (state && (state.context === null || state.context.sequence < status.sequence)) state.context = status;
+  });
+  const unsubscribeProgress = hub.subscribeProgress(conversationId, progress => {
+    if (!replay) sendFrame("request.progress", progress);
+  });
+  const unsubscribe = hub.subscribe(conversationId, pump);
+  const poll = setInterval(() => {
+    if (replay && performance.now() - lastReplayProgressAt >= REPLAY_STALL_MS) closeStream();
+    else pump();
+  }, POLL_MS);
+  const heartbeat = setInterval(() => {
+    if (!replay && !write(`: heartbeat ${Date.now()}\n\n`)) closeStream();
+  }, HEARTBEAT_MS);
+
   streams.add(closeStream);
   raw.once("close", shutdown);
-
+  raw.on("drain", resumeWrites);
+  writeReplayFrame("retry: 3000\n\n");
   pump();
   return reply;
 }

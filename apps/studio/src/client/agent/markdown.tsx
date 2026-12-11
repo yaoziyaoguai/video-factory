@@ -1,4 +1,4 @@
-import { Fragment, memo, type ReactNode } from "react";
+import { Fragment, isValidElement, memo, type ReactNode } from "react";
 import type { MarkdownContent } from "../../shared/agent/generated/contracts.js";
 
 // 极小 Markdown 渲染：只输出 React 文本节点，不经过 innerHTML，结构上排除脚本注入。
@@ -141,6 +141,21 @@ function parseBlocks(text: string): Block[] {
     blocks.push({ kind: "p", lines: paragraph });
   }
   return blocks;
+}
+
+function hasReadableTextNode(node: ReactNode): boolean {
+  if (typeof node === "string") return /[^\s\p{Default_Ignorable_Code_Point}]/u.test(node);
+  if (Array.isArray(node)) return node.some(hasReadableTextNode);
+  return isValidElement<{ children?: ReactNode }>(node) && hasReadableTextNode(node.props.children);
+}
+
+export function hasReadableMarkdownText(text: string): boolean {
+  // 复用正文的解析和行内渲染。分隔线、代码语言标签和图片自身没有正文字符。
+  return hasReadableTextNode(text) && parseBlocks(text).some(block => {
+    if (block.kind === "pre") return block.lines.some(hasReadableTextNode);
+    const lines = block.kind === "table" ? block.lines.flatMap(splitRow) : block.lines;
+    return lines.some(line => renderInline(line, "").some(hasReadableTextNode));
+  });
 }
 
 export const MarkdownText = memo(function MarkdownText({ text }: { text: string }): ReactNode {

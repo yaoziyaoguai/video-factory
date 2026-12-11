@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { agentApi, AgentApiError } from "../src/client/agent/api.js";
+import { TurnClientTimingTracker, reportClientTurnTiming, type ClientFirstDisplayTiming } from "../src/client/agent/turn-timing.js";
 import { ProposalCard } from "../src/client/agent/AgentWorkbench.js";
 import { MarkdownText } from "../src/client/agent/markdown.js";
 import { FilePreview, MediaPreview, ProjectPreview, RunCard } from "../src/client/agent/ProductionCards.js";
@@ -494,6 +495,8 @@ function installWorkbenchRoutes(options: {
     }
     const revisionMatch = /\/api\/agent\/v1\/artifacts\/([^/]+)\/revisions\/([^/]+)$/.exec(url);
     if (call.method === "GET" && revisionMatch) return { status: 200, body: REVISION_FIXTURE };
+    const clientTimingMatch = /\/api\/agent\/v1\/requests\/([^/]+)\/client-timing$/.exec(url);
+    if (call.method === "POST" && clientTimingMatch) return { status: 200, body: { recorded: true } };
     return null;
   });
   return calls;
@@ -2857,6 +2860,90 @@ describe("本地素材与冻结画面参考", () => {
     expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
   });
 
+  it.each(["预约", "普通", "预约后断线", "预约后离页", "取消预约后手动发送"] as const)("消息首字使用本页有效的点击时间 · %s", async scenario => {
+    const conversation = conversationFixture("conv-upload-time", "附件等待计时");
+    const other = conversationFixture("conv-upload-time-away", "另一条对话");
+    const requestId = "req-upload-time";
+    const user = messageFixture({ id: "msg-upload-time", role: "user", requestId, text: "请看素材", state: "running" });
+    const snapshot = snapshotFixture(conversation);
+    let finishUpload!: (receipt: UploadReceipt) => void;
+    let acknowledge!: () => void;
+    let now = 100;
+    let postedAt: number | undefined;
+    const upload = vi.spyOn(agentApi, "uploadFile").mockImplementation(() => new Promise(resolve => { finishUpload = resolve; }));
+    const calls = installWorkbenchRoutes({ conversations: [conversation, other], snapshots: { [conversation.id]: snapshot }, onRequest: async (url, call) => {
+      if (call.method === "POST" && url.endsWith(`/${conversation.id}/messages`)) {
+        postedAt = now;
+        await new Promise<void>(resolve => { acknowledge = resolve; });
+        return { status: 202, body: { requestId, messageId: user.id, state: "running", replayed: false } };
+      }
+      if (url.endsWith(`/messages/${user.id}`)) return { status: 200, body: user };
+      return null;
+    } });
+    const reports = () => calls.filter(call => call.url.endsWith(`/${requestId}/client-timing`));
+    const activeStream = () => FakeEventSource.instances.find(stream => !stream.closed)!;
+    const visit = async (title: string) => {
+      fireEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+      fireEvent.click(within(screen.getByRole("navigation", { name: "会话列表" })).getByRole("button", { name: title }));
+      await screen.findByRole("heading", { name: title });
+    };
+    renderAt(`/agent/${conversation.id}`);
+    await screen.findByRole("heading", { name: conversation.title });
+    const composer = screen.getByRole("textbox", { name: "消息输入" });
+    if (scenario !== "普通") {
+      stage();
+      await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+      await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    }
+    fireEvent.change(composer, { target: { value: user.text } });
+    activeStream().emit("open", {});
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: scenario === "普通" ? "发送" : "上传完成后自动发送" }));
+      if (scenario !== "普通") {
+        expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+        expect(postedAt).toBeUndefined();
+        if (scenario === "预约后断线") {
+          const original = activeStream();
+          await act(async () => original.onerror?.());
+          await waitFor(() => expect(activeStream()).toBeDefined());
+          expect(activeStream()).not.toBe(original);
+          activeStream().emit("open", {});
+        }
+        if (scenario === "预约后离页") {
+          await visit(other.title);
+          await visit(conversation.title);
+        }
+        if (scenario === "取消预约后手动发送") fireEvent.click(screen.getByRole("button", { name: "取消自动发送" }));
+        now = 940;
+        await act(async () => finishUpload({ conversation: { ...conversation, revision: 2 }, attachment }));
+        if (scenario === "取消预约后手动发送") {
+          expect(postedAt).toBeUndefined();
+          fireEvent.click(screen.getByRole("button", { name: "发送" }));
+        }
+        expect(calls.find(call => call.method === "POST" && call.url.endsWith("/messages"))?.body).toMatchObject({ uploads: [attachment.source] });
+      }
+      expect(postedAt).toBe(now);
+      now += 10;
+      await act(async () => acknowledge());
+      await screen.findByText(user.text);
+      now += 220;
+      activeStream().emit("text.delta", { requestId, messageId: "msg-upload-reply", sequence: 0, text: "收" });
+      await screen.findByText("收");
+      await waitFor(() => expect(reports()).toHaveLength(1));
+      const timing = reports()[0]!.body as ClientFirstDisplayTiming;
+      if (scenario === "预约后断线" || scenario === "预约后离页") {
+        expect(timing).toMatchObject({ source: "reconnected", clientTtftMs: null, submitToAckMs: null, ackToFirstDeltaMs: null });
+        expect(timing).not.toHaveProperty("attachmentWaitMs");
+      } else {
+        expect(timing).toMatchObject({ source: "submitted", clientTtftMs: now - (scenario === "取消预约后手动发送" ? 940 : 100),
+          submitToAckMs: 10, ackToFirstDeltaMs: 220 });
+        if (scenario === "预约") expect(timing).toHaveProperty("attachmentWaitMs", 840);
+        else expect(timing).not.toHaveProperty("attachmentWaitMs");
+      }
+    } finally { clock.mockRestore(); }
+  });
+
   it("首帧和角色取自绑定的 v1，尾帧与上游生成如实展示，编辑中 v3 不替换缩略图", async () => {
     const f = productionFixture(conversationFixture("i2v", "图片参考"));
     const source = { kind: "artifact_revision" as const, artifactId: "art-board", revisionId: "rev-1", digest: "a".repeat(64) };
@@ -3287,5 +3374,831 @@ it("快捷键 Cmd/Ctrl+K 按视图跳转焦点（忽略 IME 合成），Escape �
   expect(screen.getByRole("button", { name: "展开对话" })).toHaveFocus();
 });
 
+it("T1-4 前端首字上屏双路径计时：覆盖流式气泡首次绘制、<80ms 极快落库消息绘制、重连 clientTtftMs=null 与历史快照零误报", async () => {
+  // 1) 单调钟算术与 LRU 上限确定性核对
+  let fakeNow = 1_000;
+  const unitReports: Array<{ requestId: string; timing: ClientFirstDisplayTiming }> = [];
+  const tracker = new TurnClientTimingTracker({
+    now: () => fakeNow,
+    report: (requestId, timing) => { unitReports.push({ requestId, timing }); },
+  });
+  tracker.markStreamSubscribed("conv-unit", null);
+  fakeNow = 1_010;
+  tracker.markSubmitStart("cmd-unit-1", "conv-unit");
+  fakeNow = 1_022;
+  tracker.bindRequest("cmd-unit-1", "conv-unit", "req-unit-1");
+  fakeNow = 1_050;
+  tracker.markFirstVisibleArrival("conv-unit", "req-unit-1", 8, "delta");
+  fakeNow = 1_138;
+  tracker.markFirstPainted("req-unit-1");
+  // 重复触发绘制不二次上报
+  fakeNow = 1_300;
+  tracker.markFirstPainted("req-unit-1");
+  expect(unitReports).toEqual([{
+    requestId: "req-unit-1",
+    timing: {
+      source: "submitted",
+      clientTtftMs: 128,
+      submitToAckMs: 12,
+      ackToFirstDeltaMs: 28,
+      streamOpenToFirstDeltaMs: null,
+      deltaToPaintMs: 88,
+      firstBatchChars: 8,
+    },
+  }]);
 
+  // 2) 真实 AgentWorkbench 双路径与历史快照零误报验收
+  const conv = conversationFixture("conv-ttft", "首字计时验收");
+  const historyUser = messageFixture({ id: "msg-hist-u", requestId: "req-hist-0", role: "user", text: "历史老问题", state: "completed" });
+  const historyAssistant = messageFixture({ id: "msg-hist-a", requestId: "req-hist-0", role: "assistant", text: "历史老回答（绝不能误报计时）", state: "completed" });
+  const midFlightUser = messageFixture({ id: "msg-mid-u", requestId: "req-mid-1", role: "user", text: "中途打开的请求", state: "running" });
 
+  const snap = snapshotFixture(conv, { messages: [historyUser, historyAssistant, midFlightUser] });
+  snap.activeRequestId = "req-mid-1";
+
+  const timingReports: Array<{ requestId: string; body: ClientFirstDisplayTiming }> = [];
+  let submitCount = 0;
+  const dynamicMessages = new Map<string, Message>([
+    [historyUser.id, historyUser],
+    [historyAssistant.id, historyAssistant],
+    [midFlightUser.id, midFlightUser],
+  ]);
+
+  installWorkbenchRoutes({
+    conversations: [conv],
+    snapshots: { [conv.id]: snap },
+    onRequest: (url, call) => {
+      const timingMatch = /\/api\/agent\/v1\/requests\/([^/]+)\/client-timing$/.exec(url);
+      if (call.method === "POST" && timingMatch) {
+        timingReports.push({ requestId: decodeURIComponent(timingMatch[1]!), body: call.body as ClientFirstDisplayTiming });
+        return { status: 200, body: { recorded: true } };
+      }
+      if (call.method === "POST" && url.endsWith(`/conversations/${conv.id}/messages`)) {
+        submitCount += 1;
+        const reqId = submitCount === 1 ? "req-stream-2" : "req-fast-3";
+        const msgId = submitCount === 1 ? "msg-u-stream-2" : "msg-u-fast-3";
+        const userMsg = messageFixture({
+          id: msgId,
+          requestId: reqId,
+          role: "user",
+          text: (call.body as MessageInput).text,
+          state: "running",
+        });
+        dynamicMessages.set(msgId, userMsg);
+        snap.messages.items = [...snap.messages.items, userMsg];
+        snap.activeRequestId = reqId;
+        return {
+          status: 202,
+          body: { receiptId: `rcp-${submitCount}`, requestId: reqId, messageId: msgId, state: "running", replayed: false, runId: null },
+        };
+      }
+      const msgMatch = /\/api\/agent\/v1\/messages\/([^/]+)$/.exec(url);
+      if (call.method === "GET" && msgMatch) {
+        const found = dynamicMessages.get(decodeURIComponent(msgMatch[1]!));
+        return found ? { status: 200, body: found } : { status: 404, body: { message: "not found" } };
+      }
+      return null;
+    },
+  });
+
+  renderAt(`/agent/${conv.id}`);
+  await screen.findByText("历史老回答（绝不能误报计时）");
+  await waitFor(() => expect(FakeEventSource.instances.some(s => !s.closed)).toBe(true));
+  // 等待至少两帧 rAF，确认打开带历史消息的会话 0 次误报
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+  expect(timingReports).toHaveLength(0);
+
+  const stream = FakeEventSource.instances.find(s => !s.closed)!;
+
+  // (A) 重连/中途打开的活跃请求收到回放帧：上报 source="reconnected" 且 clientTtftMs === null
+  stream.emit("text.delta", { requestId: "req-mid-1", messageId: "msg-a-mid-1", sequence: 2, text: "中途重连恢复文字", replace: true });
+  expect(await screen.findByText("中途重连恢复文字")).toBeInTheDocument();
+  await waitFor(() => expect(timingReports.some(r => r.requestId === "req-mid-1")).toBe(true));
+  const midReport = timingReports.find(r => r.requestId === "req-mid-1")!.body;
+  expect(midReport.source).toBe("reconnected");
+  expect(midReport.clientTtftMs).toBeNull();
+  expect(midReport.submitToAckMs).toBeNull();
+  expect(midReport.ackToFirstDeltaMs).toBeNull();
+  expect(midReport.deltaToPaintMs).toBeGreaterThanOrEqual(0);
+  expect(midReport.firstBatchChars).toBe("中途重连恢复文字".length);
+
+  // 结束 req-mid-1 以便发起当前标签页主动提交
+  const midDoneUser = { ...midFlightUser, state: "completed" as const, revision: 2 };
+  const midDoneAssistant = messageFixture({ id: "msg-a-mid-1", requestId: "req-mid-1", role: "assistant", text: "中途重连恢复文字", state: "completed" });
+  dynamicMessages.set(midDoneUser.id, midDoneUser);
+  dynamicMessages.set(midDoneAssistant.id, midDoneAssistant);
+  snap.activeRequestId = null;
+  stream.emit("business", { eventId: "ev-mid-a", kind: "message.changed", entityId: midDoneAssistant.id, entityVersion: 1 });
+  stream.emit("business", { eventId: "ev-mid-u", kind: "message.changed", entityId: midDoneUser.id, entityVersion: 2 });
+  await waitFor(() => expect(screen.queryByTestId("streaming-message")).toBeNull());
+
+  // (B) 路径 1：当前标签页主动提交 -> 流式气泡首次非空绘制上报，后续正式消息落库不重复上报
+  const input = screen.getByRole("textbox", { name: "消息输入" });
+  await userEvent.type(input, "测试流式首字计时");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(submitCount).toBe(1));
+
+  stream.emit("text.delta", { requestId: "req-stream-2", messageId: "msg-a-stream-2", sequence: 0, text: "流式首段", replace: true });
+  stream.emit("text.delta", { requestId: "req-stream-2", messageId: "msg-a-stream-2", sequence: 1, text: "继续追加" });
+  expect(await screen.findByText("流式首段继续追加")).toBeInTheDocument();
+  await waitFor(() => expect(timingReports.filter(r => r.requestId === "req-stream-2")).toHaveLength(1));
+  const streamReport = timingReports.find(r => r.requestId === "req-stream-2")!.body;
+  expect(streamReport.source).toBe("submitted");
+  expect(streamReport.clientTtftMs).toEqual(expect.any(Number));
+  expect(streamReport.submitToAckMs).toEqual(expect.any(Number));
+  expect(streamReport.ackToFirstDeltaMs).toEqual(expect.any(Number));
+  expect(streamReport.firstBatchChars).toBe("流式首段".length);
+
+  const streamDoneAssistant = messageFixture({ id: "msg-a-stream-2", requestId: "req-stream-2", role: "assistant", text: "流式首段继续追加", state: "completed" });
+  const streamDoneUser = { ...dynamicMessages.get("msg-u-stream-2")!, state: "completed" as const, revision: 2 };
+  dynamicMessages.set(streamDoneAssistant.id, streamDoneAssistant);
+  dynamicMessages.set(streamDoneUser.id, streamDoneUser);
+  snap.activeRequestId = null;
+  stream.emit("business", { eventId: "ev-s2-a", kind: "message.changed", entityId: streamDoneAssistant.id, entityVersion: 1 });
+  stream.emit("business", { eventId: "ev-s2-u", kind: "message.changed", entityId: streamDoneUser.id, entityVersion: 2 });
+  await waitFor(() => expect(screen.queryByTestId("streaming-message")).toBeNull());
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+  expect(timingReports.filter(r => r.requestId === "req-stream-2")).toHaveLength(1);
+
+  // (C) 路径 2：<80ms 极快完成，StreamingMessage 未挂载直接由落库 assistant 消息触发首字上报
+  await userEvent.type(input, "测试极快落库首字计时");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(submitCount).toBe(2));
+
+  const fastAssistant = messageFixture({ id: "msg-a-fast-3", requestId: "req-fast-3", role: "assistant", text: "极快直达正式消息", state: "completed" });
+  const fastUser = { ...dynamicMessages.get("msg-u-fast-3")!, state: "completed" as const, revision: 2 };
+  dynamicMessages.set(fastAssistant.id, fastAssistant);
+  dynamicMessages.set(fastUser.id, fastUser);
+  snap.activeRequestId = null;
+  stream.emit("business", { eventId: "ev-f3-a", kind: "message.changed", entityId: fastAssistant.id, entityVersion: 1 });
+  stream.emit("business", { eventId: "ev-f3-u", kind: "message.changed", entityId: fastUser.id, entityVersion: 2 });
+
+  expect(await screen.findByText("极快直达正式消息")).toBeInTheDocument();
+  expect(screen.queryByTestId("streaming-message")).toBeNull();
+  await waitFor(() => expect(timingReports.filter(r => r.requestId === "req-fast-3")).toHaveLength(1));
+  const fastReport = timingReports.find(r => r.requestId === "req-fast-3")!.body;
+  expect(fastReport.source).toBe("submitted");
+  expect(fastReport.clientTtftMs).toEqual(expect.any(Number));
+  expect(fastReport.firstBatchChars).toBe("极快直达正式消息".length);
+  expect(timingReports.some(r => r.requestId === "req-hist-0")).toBe(false);
+});
+
+it("T2-1..T2-4 前端流式重连、跨会话往返不串文、工具后新段 replace、旧连接迟到隔离与终态即时收起气泡", async () => {
+  const convA = conversationFixture("conv-stream-a", "流式会话甲");
+  const convB = conversationFixture("conv-stream-b", "流式会话乙");
+  const userA = messageFixture({ id: "msg-ua", requestId: "req-a1", role: "user", text: "甲的创作指令", state: "running" });
+  const userB = messageFixture({ id: "msg-ub", requestId: "req-b1", role: "user", text: "乙的独立指令", state: "running" });
+
+  const snapA = snapshotFixture(convA, { messages: [userA] });
+  snapA.activeRequestId = "req-a1";
+  const snapB = snapshotFixture(convB, { messages: [userB] });
+  snapB.activeRequestId = "req-b1";
+
+  let releaseUserARead!: (res: RouteResult) => void;
+  const delayedUserARead = new Promise<RouteResult>(resolve => { releaseUserARead = resolve; });
+  const assistantAFinal = messageFixture({
+    id: "msg-aa",
+    requestId: "req-a1",
+    role: "assistant",
+    text: "第二段工具后正式定稿结论。",
+    state: "completed",
+  });
+
+  installWorkbenchRoutes({
+    conversations: [convA, convB],
+    snapshots: { [convA.id]: snapA, [convB.id]: snapB },
+    onRequest: url => {
+      if (url.endsWith("/messages/msg-aa")) return { status: 200, body: assistantAFinal };
+      if (url.endsWith("/messages/msg-ua")) return delayedUserARead;
+      return null;
+    },
+  });
+
+  renderAt(`/agent/${convA.id}`);
+  await screen.findByRole("heading", { name: "流式会话甲" });
+  await waitFor(() => expect(FakeEventSource.instances.filter(s => !s.closed)).toHaveLength(1));
+
+  // 1) 首次中途打开：收到带 replace=true 的活跃段回放并继续拼接实时帧
+  const sseA1 = FakeEventSource.instances.find(s => !s.closed)!;
+  sseA1.emit("text.delta", { requestId: "req-a1", messageId: "msg-aa", sequence: 2, text: "甲前半段回放，", replace: true });
+  sseA1.emit("text.delta", { requestId: "req-a1", messageId: "msg-aa", sequence: 3, text: "实时追加1；" });
+  expect(await screen.findByText("甲前半段回放，实时追加1；")).toBeInTheDocument();
+
+  // 2) 断线重连 + 已关闭旧连接迟到事件不覆盖新连接内容
+  act(() => sseA1.onerror?.());
+  await waitFor(() => expect(FakeEventSource.instances.filter(s => !s.closed)).toHaveLength(1));
+  const sseA2 = FakeEventSource.instances.find(s => !s.closed)!;
+  expect(sseA2).not.toBe(sseA1);
+
+  sseA2.emit("text.delta", { requestId: "req-a1", messageId: "msg-aa", sequence: 4, text: "甲前半段回放，实时追加1；断流期生成，", replace: true });
+  // 旧连接 sseA1 迟到脏帧：必须被 disposed/disconnected 守卫完全丢弃
+  sseA1.emit("text.delta", { requestId: "req-a1", messageId: "msg-aa", sequence: 5, text: "【旧连接脏数据】", replace: true });
+  sseA2.emit("text.delta", { requestId: "req-a1", messageId: "msg-aa", sequence: 5, text: "重连后续接。" });
+  expect(await screen.findByText("甲前半段回放，实时追加1；断流期生成，重连后续接。")).toBeInTheDocument();
+  expect(screen.queryByText(/旧连接脏数据/)).toBeNull();
+
+  // 3) 切换到会话乙再切回会话甲：乙不串入甲的残影，切回甲立即恢复工具后第 2 段（replace=true）
+  await userEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+  await userEvent.click(within(screen.getByRole("navigation", { name: "会话列表" })).getByRole("button", { name: "流式会话乙" }));
+  await screen.findByRole("heading", { name: "流式会话乙" });
+  expect(screen.queryByText(/甲前半段回放/)).toBeNull();
+  expect(screen.queryByTestId("streaming-message")).toBeNull();
+
+  await waitFor(() => expect(FakeEventSource.instances.some(s => !s.closed && s.url.includes("conv-stream-b"))).toBe(true));
+  const sseB = FakeEventSource.instances.find(s => !s.closed && s.url.includes("conv-stream-b"))!;
+  sseB.emit("text.delta", { requestId: "req-b1", messageId: "msg-ab", sequence: 0, text: "会话乙独立流式内容", replace: true });
+  expect(await screen.findByText("会话乙独立流式内容")).toBeInTheDocument();
+  expect(screen.queryByText(/甲前半段回放/)).toBeNull();
+
+  // 切回会话甲：甲此时已完成工具调用并进入第 2 段生成
+  await userEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+  await userEvent.click(within(screen.getByRole("navigation", { name: "会话列表" })).getByRole("button", { name: "流式会话甲" }));
+  await screen.findByRole("heading", { name: "流式会话甲" });
+  expect(screen.queryByText(/会话乙独立流式内容/)).toBeNull();
+
+  await waitFor(() => expect(FakeEventSource.instances.some(s => !s.closed && s.url.includes("conv-stream-a"))).toBe(true));
+  const sseA3 = FakeEventSource.instances.find(s => !s.closed && s.url.includes("conv-stream-a"))!;
+  sseA3.emit("text.delta", { requestId: "req-a1", messageId: "msg-aa", sequence: 7, text: "第二段工具后", replace: true });
+  sseA3.emit("text.delta", { requestId: "req-a1", messageId: "msg-aa", sequence: 8, text: "正式定稿结论。" });
+  expect(await screen.findByText("第二段工具后正式定稿结论。")).toBeInTheDocument();
+  expect(screen.getByTestId("streaming-message")).toBeInTheDocument();
+
+  // 4) 终态 assistant 消息先于 user 消息回读落地时，流式气泡立即收起，绝不与正式消息并存双显
+  sseA3.emit("business", { eventId: "ev-aa-done", kind: "message.changed", entityId: "msg-aa", entityVersion: 1 });
+  sseA3.emit("business", { eventId: "ev-ua-done", kind: "message.changed", entityId: "msg-ua", entityVersion: 2 });
+
+  await waitFor(() => expect(screen.queryByTestId("streaming-message")).toBeNull());
+  expect(screen.getAllByText("第二段工具后正式定稿结论。")).toHaveLength(1);
+
+  // 释放 user 消息终态回读，状态彻底收敛
+  await act(async () => {
+    releaseUserARead({ status: 200, body: { ...userA, state: "completed", revision: 2 } });
+  });
+  expect(screen.queryByTestId("streaming-message")).toBeNull();
+  expect(screen.getAllByText("第二段工具后正式定稿结论。")).toHaveLength(1);
+});
+
+it("审计回归 1：发送后首字前切去会话 B 再切回会话 A——已落库不误报离页耗时，仍在生成按 reconnected(clientTtftMs=null) 上报", async () => {
+  const convA = conversationFixture("conv-leave-a", "原会话甲");
+  const convB = conversationFixture("conv-leave-b", "停留会话乙");
+  const snapA = snapshotFixture(convA);
+  const snapB = snapshotFixture(convB);
+  const dynamicMessages = new Map<string, Message>();
+  const timingReports: Array<{ requestId: string; body: ClientFirstDisplayTiming }> = [];
+  let postSeq = 0;
+  let releaseAck!: () => void;
+
+  installWorkbenchRoutes({
+    conversations: [convA, convB],
+    snapshots: { [convA.id]: snapA, [convB.id]: snapB },
+    onRequest: async (url, call) => {
+      const timingMatch = /\/api\/agent\/v1\/requests\/([^/]+)\/client-timing$/.exec(url);
+      if (call.method === "POST" && timingMatch) {
+        timingReports.push({ requestId: decodeURIComponent(timingMatch[1]!), body: call.body as ClientFirstDisplayTiming });
+        return { status: 200, body: { recorded: true } };
+      }
+      if (call.method === "POST" && url.endsWith(`/conversations/${convA.id}/messages`)) {
+        postSeq += 1;
+        const reqId = postSeq === 1 ? "req-leave-finished" : "req-leave-streaming";
+        const msgId = `msg-u-leave-${postSeq}`;
+        const userMsg = messageFixture({ id: msgId, requestId: reqId, role: "user", text: (call.body as MessageInput).text, state: "running" });
+        dynamicMessages.set(msgId, userMsg);
+        snapA.messages.items = [...snapA.messages.items, userMsg];
+        snapA.activeRequestId = reqId;
+        if (postSeq === 2) await new Promise<void>(resolve => { releaseAck = resolve; });
+        return {
+          status: 202,
+          body: { receiptId: `rcp-leave-${postSeq}`, requestId: reqId, messageId: msgId, state: "running", replayed: false, runId: null },
+        };
+      }
+      const msgMatch = /\/api\/agent\/v1\/messages\/([^/]+)$/.exec(url);
+      if (call.method === "GET" && msgMatch) {
+        const found = dynamicMessages.get(decodeURIComponent(msgMatch[1]!));
+        return found ? { status: 200, body: found } : { status: 404, body: { message: "not found" } };
+      }
+      return null;
+    },
+  });
+
+  renderAt(`/agent/${convA.id}`);
+  await screen.findByRole("heading", { name: "原会话甲" });
+
+  // 场景 1a：发送后首字尚未到达前切去会话 B；离页期间会话 A 请求已完结落库 -> 切回 A 必须 0 次误报
+  await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "切走期间会完成的提问");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(postSeq).toBe(1));
+
+  await userEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+  await userEvent.click(within(screen.getByRole("navigation", { name: "会话列表" })).getByRole("button", { name: "停留会话乙" }));
+  await screen.findByRole("heading", { name: "停留会话乙" });
+
+  // 模拟离页停留期间 req-leave-finished 已在服务端落库完结
+  const doneUser1 = { ...dynamicMessages.get("msg-u-leave-1")!, state: "completed" as const, revision: 2 };
+  const doneAssistant1 = messageFixture({
+    id: "msg-a-leave-1",
+    requestId: "req-leave-finished",
+    role: "assistant",
+    text: "离页期间已完成落库的答复",
+    state: "completed",
+  });
+  dynamicMessages.set(doneUser1.id, doneUser1);
+  dynamicMessages.set(doneAssistant1.id, doneAssistant1);
+  snapA.messages.items = [doneUser1, doneAssistant1];
+  snapA.activeRequestId = null;
+
+  await userEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+  await userEvent.click(within(screen.getByRole("navigation", { name: "会话列表" })).getByRole("button", { name: "原会话甲" }));
+  expect(await screen.findByText("离页期间已完成落库的答复")).toBeInTheDocument();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+  expect(timingReports).toHaveLength(0);
+
+  // 场景 1b：第二次发送后同样在首字前切去会话 B，切回会话 A 时仍在流式回放 -> 按 reconnected (clientTtftMs=null) 真实记录
+  await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "切走后仍在流式生成的提问");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(postSeq).toBe(2));
+
+  await userEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+  await userEvent.click(within(screen.getByRole("navigation", { name: "会话列表" })).getByRole("button", { name: "停留会话乙" }));
+  await screen.findByRole("heading", { name: "停留会话乙" });
+
+  await userEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+  await userEvent.click(within(screen.getByRole("navigation", { name: "会话列表" })).getByRole("button", { name: "原会话甲" }));
+  await screen.findByRole("heading", { name: "原会话甲" });
+  await waitFor(() => expect(FakeEventSource.instances.some(s => !s.closed && s.url.includes(convA.id))).toBe(true));
+
+  await act(async () => releaseAck());
+  const latestSseA = FakeEventSource.instances.filter(s => !s.closed && s.url.includes(convA.id)).at(-1)!;
+  latestSseA.emit("text.delta", {
+    requestId: "req-leave-streaming",
+    messageId: "msg-a-leave-2",
+    sequence: 2,
+    text: "切回时仍在生成的流式正文",
+    replace: true,
+  });
+  expect(await screen.findByText("切回时仍在生成的流式正文")).toBeInTheDocument();
+  await waitFor(() => expect(timingReports).toHaveLength(1));
+  expect(timingReports[0]!.requestId).toBe("req-leave-streaming");
+  expect(timingReports[0]!.body.source).toBe("reconnected");
+  expect(timingReports[0]!.body.clientTtftMs).toBeNull();
+  expect(timingReports[0]!.body.submitToAckMs).toBeNull();
+  expect(timingReports[0]!.body.ackToFirstDeltaMs).toBeNull();
+});
+
+it.each([false, true])("审计回归 2：收到首帧 delta 后 80ms 节流未触发前发生 SSE onReset，重连后绘制的 deltaToPaintMs 不包含断网空窗（ACK 在恢复后=%s）", async lateAck => {
+  const conv = conversationFixture("conv-reset-80", "节流窗口断流回归");
+  const snap = snapshotFixture(conv);
+  const dynamicMessages = new Map<string, Message>();
+  const timingReports: Array<{ requestId: string; body: ClientFirstDisplayTiming }> = [];
+  let releaseAck!: () => void;
+  let holdNextSnapshot = false;
+  let releaseHeldSnapshot: (() => void) | null = null;
+
+  installWorkbenchRoutes({
+    conversations: [conv],
+    snapshots: { [conv.id]: snap },
+    onRequest: async (url, call) => {
+      const timingMatch = /\/api\/agent\/v1\/requests\/([^/]+)\/client-timing$/.exec(url);
+      if (call.method === "POST" && timingMatch) {
+        timingReports.push({ requestId: decodeURIComponent(timingMatch[1]!), body: call.body as ClientFirstDisplayTiming });
+        return { status: 200, body: { recorded: true } };
+      }
+      if (call.method === "GET" && url.endsWith(`/conversations/${conv.id}/snapshot`) && holdNextSnapshot) {
+        holdNextSnapshot = false;
+        await new Promise<void>(resolve => { releaseHeldSnapshot = resolve; });
+        return { status: 200, body: snap };
+      }
+      if (call.method === "POST" && url.endsWith(`/conversations/${conv.id}/messages`)) {
+        const userMsg = messageFixture({
+          id: "msg-u-r80",
+          requestId: "req-r80",
+          role: "user",
+          text: (call.body as MessageInput).text,
+          state: "running",
+        });
+        dynamicMessages.set(userMsg.id, userMsg);
+        snap.messages.items = [userMsg];
+        snap.activeRequestId = "req-r80";
+        if (lateAck) await new Promise<void>(resolve => { releaseAck = resolve; });
+        return {
+          status: 202,
+          body: { receiptId: "rcp-r80", requestId: "req-r80", messageId: userMsg.id, state: "running", replayed: false, runId: null },
+        };
+      }
+      const msgMatch = /\/api\/agent\/v1\/messages\/([^/]+)$/.exec(url);
+      if (call.method === "GET" && msgMatch) {
+        const found = dynamicMessages.get(decodeURIComponent(msgMatch[1]!));
+        return found ? { status: 200, body: found } : { status: 404, body: { message: "not found" } };
+      }
+      return null;
+    },
+  });
+
+  renderAt(`/agent/${conv.id}`);
+  await screen.findByRole("heading", { name: "节流窗口断流回归" });
+  await waitFor(() => expect(FakeEventSource.instances.some(s => !s.closed)).toBe(true));
+  const sse1 = FakeEventSource.instances.find(s => !s.closed)!;
+
+  await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "80ms 内断线测试");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(snap.activeRequestId).toBe("req-r80"));
+
+  // 首帧 delta 抵达后立即（<80ms 节流尚未触发、尚未挂载绘制）触发 SSE 断线，并让断网空窗持续 ~350ms
+  sse1.emit("text.delta", { requestId: "req-r80", messageId: "msg-a-r80", sequence: 0, text: "未上屏旧帧", replace: true });
+  expect(screen.queryByTestId("streaming-message")).toBeNull();
+  holdNextSnapshot = true;
+  act(() => sse1.onerror?.());
+
+  await waitFor(() => expect(releaseHeldSnapshot).not.toBeNull());
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+  act(() => { releaseHeldSnapshot!(); });
+
+  await waitFor(() => expect(FakeEventSource.instances.filter(s => !s.closed)).toHaveLength(1));
+  const sse2 = FakeEventSource.instances.find(s => !s.closed)!;
+  expect(sse2).not.toBe(sse1);
+
+  sse2.emit("open", {});
+  if (lateAck) await act(async () => releaseAck());
+  sse2.emit("text.delta", { requestId: "req-r80", messageId: "msg-a-r80", sequence: 1, text: "重连后真正上屏帧", replace: true });
+  expect(await screen.findByText("重连后真正上屏帧")).toBeInTheDocument();
+
+  await waitFor(() => expect(timingReports).toHaveLength(1));
+  const reported = timingReports[0]!.body;
+  expect(reported.source).toBe("reconnected");
+  expect(reported.clientTtftMs).toBeNull();
+  expect(reported.submitToAckMs).toBeNull();
+  expect(reported.ackToFirstDeltaMs).toBeNull();
+  // rAF 时点只包含恢复后首帧的前端等待。
+  expect(reported.streamOpenToFirstDeltaMs).toEqual(expect.any(Number));
+  expect(reported.deltaToPaintMs).toBeLessThan(260);
+  expect(reported.firstBatchChars).toBe("重连后真正上屏帧".length);
+});
+
+it("审计回归 3：提交返回 replayed=true 或即时 completed 回执时不绑定重试点击时间、不误报假 clientTtftMs", async () => {
+  const conv = conversationFixture("conv-replay-filter", "幂等与即时完结过滤");
+  const snap = snapshotFixture(conv);
+  const dynamicMessages = new Map<string, Message>();
+  const timingReports: Array<{ requestId: string; body: ClientFirstDisplayTiming }> = [];
+  let postAttempt = 0;
+
+  installWorkbenchRoutes({
+    conversations: [conv],
+    snapshots: { [conv.id]: snap },
+    onRequest: (url, call) => {
+      const timingMatch = /\/api\/agent\/v1\/requests\/([^/]+)\/client-timing$/.exec(url);
+      if (call.method === "POST" && timingMatch) {
+        timingReports.push({ requestId: decodeURIComponent(timingMatch[1]!), body: call.body as ClientFirstDisplayTiming });
+        return { status: 200, body: { recorded: true } };
+      }
+      if (call.method === "POST" && url.endsWith(`/conversations/${conv.id}/messages`)) {
+        postAttempt += 1;
+        if (postAttempt === 1) {
+          // 模拟首次发送网络丢响应（服务端其实已受理），触发前端保留原 commandId 重试按钮
+          throw new TypeError("response lost");
+        }
+        if (postAttempt === 2) {
+          // 用户点击重试上次发送：服务端返回 replayed: true（请求在服务端仍在运行）
+          const uMsg = messageFixture({ id: "msg-u-rep", requestId: "req-replayed-live", role: "user", text: (call.body as MessageInput).text, state: "running" });
+          dynamicMessages.set(uMsg.id, uMsg);
+          snap.messages.items = [uMsg];
+          snap.activeRequestId = "req-replayed-live";
+          return {
+            status: 200,
+            body: { receiptId: "rcp-rep", requestId: "req-replayed-live", messageId: uMsg.id, state: "running", replayed: true, runId: null },
+          };
+        }
+        // 第 3 次提交：模拟即时完结（state: "completed", replayed: false）回执
+        const uImm = messageFixture({ id: "msg-u-imm", requestId: "req-immediate-done", role: "user", text: (call.body as MessageInput).text, state: "completed" });
+        const aImm = messageFixture({ id: "msg-a-imm", requestId: "req-immediate-done", role: "assistant", text: "即时完成无模型回合", state: "completed" });
+        dynamicMessages.set(uImm.id, uImm);
+        dynamicMessages.set(aImm.id, aImm);
+        snap.messages.items = [...snap.messages.items, uImm, aImm];
+        snap.activeRequestId = null;
+        return {
+          status: 202,
+          body: { receiptId: "rcp-imm", requestId: "req-immediate-done", messageId: uImm.id, state: "completed", replayed: false, runId: null },
+        };
+      }
+      const msgMatch = /\/api\/agent\/v1\/messages\/([^/]+)$/.exec(url);
+      if (call.method === "GET" && msgMatch) {
+        const found = dynamicMessages.get(decodeURIComponent(msgMatch[1]!));
+        return found ? { status: 200, body: found } : { status: 404, body: { message: "not found" } };
+      }
+      return null;
+    },
+  });
+
+  renderAt(`/agent/${conv.id}`);
+  await screen.findByRole("heading", { name: "幂等与即时完结过滤" });
+  await waitFor(() => expect(FakeEventSource.instances.some(s => !s.closed)).toBe(true));
+  const stream = FakeEventSource.instances.find(s => !s.closed)!;
+
+  // 1) 首次发送丢响应 -> 点击重试收到 replayed: true -> 随后收到流式 delta：不得以重试点击时刻伪造 submitted clientTtftMs
+  await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "首次丢响应的请求");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  const retryBtn = await screen.findByRole("button", { name: "重试上次发送（保留原请求）" });
+  await userEvent.click(retryBtn);
+  await waitFor(() => expect(postAttempt).toBe(2));
+
+  stream.emit("text.delta", { requestId: "req-replayed-live", messageId: "msg-a-rep", sequence: 1, text: "重放回执后的流式输出", replace: true });
+  expect(await screen.findByText("重放回执后的流式输出")).toBeInTheDocument();
+  await waitFor(() => expect(timingReports.some(r => r.requestId === "req-replayed-live")).toBe(true));
+  const replayReport = timingReports.find(r => r.requestId === "req-replayed-live")!.body;
+  expect(replayReport.source).toBe("reconnected");
+  expect(replayReport.clientTtftMs).toBeNull();
+
+  // 结束 req-replayed-live
+  const doneRepUser = { ...dynamicMessages.get("msg-u-rep")!, state: "completed" as const, revision: 2 };
+  const doneRepAssistant = messageFixture({ id: "msg-a-rep", requestId: "req-replayed-live", role: "assistant", text: "重放回执后的流式输出", state: "completed" });
+  dynamicMessages.set(doneRepUser.id, doneRepUser);
+  dynamicMessages.set(doneRepAssistant.id, doneRepAssistant);
+  snap.activeRequestId = null;
+  stream.emit("business", { eventId: "ev-rep-a", kind: "message.changed", entityId: doneRepAssistant.id, entityVersion: 1 });
+  stream.emit("business", { eventId: "ev-rep-u", kind: "message.changed", entityId: doneRepUser.id, entityVersion: 2 });
+  await waitFor(() => expect(screen.queryByTestId("streaming-message")).toBeNull());
+
+  // 2) 发送收到 state="completed" 的即时完结回执：即使存在关联 assistant 消息，也不得上报 client-timing
+  await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "即时完结操作");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(postAttempt).toBe(3));
+  stream.emit("business", { eventId: "ev-imm-a", kind: "message.changed", entityId: "msg-a-imm", entityVersion: 1 });
+  expect(await screen.findByText("即时完成无模型回合")).toBeInTheDocument();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+  expect(timingReports.some(r => r.requestId === "req-immediate-done")).toBe(false);
+});
+
+it("欢迎页首发计入建会话等待，首字渲染早于 ACK 仍归属本次发送", async () => {
+  const conv = conversationFixture("conv-welcome-time", "首发计时");
+  const user = messageFixture({ id: "first-user", requestId: "first-turn", role: "user", text: "你好", state: "running" });
+  let finishCreate!: () => void, finishAck!: () => void;
+  const calls = installWorkbenchRoutes({ conversations: [conv], onRequest: async (url, call) => {
+    if (call.method === "POST" && url.endsWith("/conversations")) {
+      await new Promise<void>(resolve => { finishCreate = resolve; });
+      return { status: 201, body: conv };
+    }
+    if (call.method === "POST" && url.endsWith(`/${conv.id}/messages`)) {
+      await new Promise<void>(resolve => { finishAck = resolve; });
+      return { status: 202, body: { requestId: user.requestId, messageId: user.id, state: "queued", replayed: false } };
+    }
+    if (url.endsWith("/messages/first-user")) return { status: 200, body: user };
+    return null;
+  } });
+  renderAt("/agent");
+  const input = screen.getByRole("textbox", { name: "消息输入" });
+  await waitFor(() => expect(input).toBeEnabled());
+  fireEvent.change(input, { target: { value: "你好" } });
+  let now = 100;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(finishCreate).toBeTypeOf("function"));
+    now = 600;
+    await act(async () => finishCreate());
+    await waitFor(() => expect(finishAck).toBeTypeOf("function"));
+    await waitFor(() => expect(FakeEventSource.instances.some(stream => !stream.closed && stream.url.includes(conv.id))).toBe(true));
+    const sse = FakeEventSource.instances.find(stream => !stream.closed && stream.url.includes(conv.id))!;
+    sse.emit("open", {});
+    now = 650;
+    sse.emit("text.delta", { requestId: user.requestId, messageId: "first-reply", sequence: 0, text: "好" });
+    await screen.findByText("好");
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+    const reports = () => calls.filter(call => call.url.endsWith("/first-turn/client-timing"));
+    expect(reports()).toHaveLength(0);
+    now = 900;
+    await act(async () => finishAck());
+    await waitFor(() => expect(reports()).toHaveLength(1));
+    expect(reports()[0]!.body).toEqual({
+      source: "submitted", clientTtftMs: 550, submitToAckMs: 800, ackToFirstDeltaMs: null,
+      streamOpenToFirstDeltaMs: 50, deltaToPaintMs: 0, firstBatchChars: 1,
+    });
+  } finally { clock.mockRestore(); }
+});
+
+it.each([
+  ["流式", "隐藏"], ["快照", "隐藏"], ["流式", "空正文"], ["快照", "空正文"],
+] as const)("首字以可读正文的渲染机会为准 · %s/%s", async (via, scenario) => {
+  const conversation = conversationFixture("visible-reply", "查看首字");
+  const requestId = "req-visible-reply";
+  const user = messageFixture({ id: "visible-user", requestId, role: "user", text: "请回复", state: "running" });
+  const oldReply = messageFixture({ id: "historical-reply", requestId: "historical-turn", role: "assistant", text: "以前的回答" });
+  const reply = messageFixture({ id: "visible-reply", requestId, role: "assistant", text: "" });
+  const snapshot = snapshotFixture(conversation, { messages: [oldReply] });
+  const hidden = scenario === "隐藏";
+  if (hidden) {
+    vi.stubGlobal("innerWidth", 960);
+    snapshot.works = [{ id: "review-work", title: "分镜", revision: 1, createdAt: conversation.updatedAt, updatedAt: conversation.updatedAt,
+      reviewGroups: [{ id: "review-work-script", title: "脚本", revision: 1, nextIntent: null, items: [] }] }];
+  }
+  const calls = installWorkbenchRoutes({ conversations: [conversation], snapshots: { [conversation.id]: snapshot }, onRequest: (url, call) => {
+    if (call.method === "POST" && url.endsWith(`/${conversation.id}/messages`)) {
+      return { status: 202, body: { requestId, messageId: user.id, state: "running", replayed: false } };
+    }
+    if (url.endsWith(`/messages/${user.id}`)) return { status: 200, body: user };
+    // 单消息暂不可读时走生产代码的快照补读，保持本次发送与原 SSE。
+    if (url.endsWith(`/messages/${reply.id}`)) return { status: 503, body: { code: "UNAVAILABLE", message: "请稍后重读" } };
+    return null;
+  } });
+  renderAt(`/agent/${conversation.id}`);
+  await screen.findByText(oldReply.text);
+  if (hidden) fireEvent.click(await screen.findByRole("button", { name: "展开对话" }));
+  const composer = screen.getByRole("textbox", { name: "消息输入" });
+  const stream = FakeEventSource.instances.find(item => !item.closed)!;
+  const reports = () => calls.filter(call => call.url.endsWith("/client-timing"));
+  const frameOpportunity = () => act(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+  let sequence = 0;
+  let now = 100;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  const deliver = (text: string) => {
+    if (via === "流式") {
+      stream.emit("text.delta", { requestId, messageId: reply.id, sequence: sequence++, text });
+    } else {
+      const latest = { ...reply, revision: ++sequence, text };
+      snapshot.messages.items = [oldReply, { ...user, revision: 2, state: "completed" }, latest];
+      stream.emit("business", { eventId: `visible-reply-${sequence}`, kind: "message.changed", entityId: reply.id, entityVersion: sequence });
+    }
+  };
+  try {
+    fireEvent.change(composer, { target: { value: user.text } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByText(user.text);
+    if (hidden) {
+      fireEvent.click(screen.getByRole("button", { name: "关闭对话" }));
+      expect(document.querySelector(".agent-chat")).toHaveAttribute("inert");
+      now = 150;
+      deliver("收");
+      await screen.findByText("收");
+      await frameOpportunity();
+      expect(reports()).toHaveLength(0);
+      now = 500;
+      fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: /展开对话/ }));
+      expect(document.querySelector(".agent-chat")).not.toHaveAttribute("inert");
+      expect(reports()).toHaveLength(0);
+    } else {
+      now = 150;
+      deliver("\n \t\n");
+      if (via === "流式") await screen.findByTestId("streaming-message");
+      else await waitFor(() => expect(document.querySelector(`[data-message-id="${reply.id}"]`)).toBeInTheDocument());
+      await frameOpportunity();
+      expect(reports()).toHaveLength(0);
+      now = 200;
+      deliver("---\n\n```md\n```\n\n> \n\n");
+      await screen.findByText("md", { selector: ".agent-code-language" });
+      await frameOpportunity();
+      expect(reports()).toHaveLength(0);
+      now = 500;
+      deliver("收");
+    }
+    expect(await screen.findByText("收")).toBeInTheDocument();
+    await waitFor(() => expect(reports()).toHaveLength(1));
+    expect(reports()[0]!.url).toContain(requestId);
+    expect(reports()[0]!.body).toMatchObject({ source: "submitted", clientTtftMs: 400, ackToFirstDeltaMs: hidden ? 50 : 400,
+      deltaToPaintMs: hidden ? 350 : 0, firstBatchChars: 1 });
+    deliver(via === "流式" ? "到" : "收到");
+    await screen.findByText("收到");
+    await frameOpportunity();
+    expect(reports()).toHaveLength(1);
+  } finally { clock.mockRestore(); }
+});
+
+it.each(["已保存本次成果。", "好"])("工具占位先落库，只有后到的正式答复「%s」获得首字计时", async finalText => {
+  const conv = conversationFixture("conv-tool-then-text", "工具与首字");
+  const head = artifactFixture("tool-artifact", "工具结果", "rev-tool", 1);
+  const user = messageFixture({ id: "tool-user", requestId: "tool-turn", role: "user", text: "生成", state: "running" });
+  const assistant = messageFixture({ id: "tool-answer", requestId: user.requestId, role: "assistant", text: "已保存本次成果。", state: "running",
+    references: { artifacts: [{ artifactId: head.id, revisionId: head.revisionId }], proposalIds: [], runIds: [], materialBatchIds: [] } });
+  let ack!: () => void;
+  const calls = installWorkbenchRoutes({ conversations: [conv], snapshots: { [conv.id]: snapshotFixture(conv, { artifacts: [head] }) },
+    onRequest: async (url, call) => {
+      if (call.method === "POST" && url.endsWith(`/${conv.id}/messages`)) {
+        await new Promise<void>(resolve => { ack = resolve; });
+        return { status: 202, body: { requestId: user.requestId, messageId: user.id, state: "running", replayed: false } };
+      }
+      if (url.endsWith("/messages/tool-user")) return { status: 200, body: user };
+      if (url.endsWith("/messages/tool-answer")) return { status: 200, body: assistant };
+      if (url.endsWith("/artifacts/tool-artifact")) return { status: 200, body: head };
+      return null;
+    } });
+  renderAt(`/agent/${conv.id}`);
+  await screen.findByRole("heading", { name: conv.title });
+  await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "生成");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  const stream = FakeEventSource.instances.find(s => !s.closed)!;
+  const emit = () => stream.emit("business", { eventId: `tool-ev-${assistant.revision}`, kind: "message.changed", entityId: assistant.id, entityVersion: assistant.revision });
+  let now = performance.now() + 10;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    emit();
+    await screen.findByText("已保存本次成果。");
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+    now += 2000;
+    assistant.revision++;
+    assistant.state = "completed";
+    assistant.text = finalText;
+    emit();
+    await waitFor(() => expect(document.querySelector('[data-message-id="tool-answer"]')).toHaveAttribute("data-state", "completed"));
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+    now += 10;
+    await act(async () => ack());
+    const reports = calls.filter(call => call.url.endsWith("/tool-turn/client-timing"));
+    expect(reports).toHaveLength(1);
+    const timing = reports[0]!.body as ClientFirstDisplayTiming;
+    expect(timing).toMatchObject({ source: "submitted", firstBatchChars: finalText.length, ackToFirstDeltaMs: null, deltaToPaintMs: 0 });
+    expect(timing.clientTtftMs).toBeGreaterThanOrEqual(2000);
+    expect(timing.submitToAckMs! - timing.clientTtftMs!).toBe(10);
+  } finally { clock.mockRestore(); }
+});
+
+it.each(["replayed", "completed", "error"] as const)("先到的流式渲染不会认领 %s 回执的点击", async kind => {
+  const conv = conversationFixture("conv-unclaimed", "回执归属");
+  let release!: () => void;
+  const calls = installWorkbenchRoutes({ conversations: [conv], snapshots: { [conv.id]: snapshotFixture(conv) }, onRequest: async (url, call) => {
+    if (call.method === "POST" && url.endsWith(`/${conv.id}/messages`)) {
+      await new Promise<void>(resolve => { release = resolve; });
+      if (kind === "error") throw new TypeError("response lost");
+      return { status: 200, body: { requestId: "running-turn", messageId: "user-old", state: kind === "completed" ? "completed" : "running", replayed: kind === "replayed" } };
+    }
+    if (url.endsWith("/messages/user-old")) return { status: 200, body: messageFixture({ id: "user-old", requestId: "running-turn", role: "user", text: "上次请求" }) };
+    return null;
+  } });
+  renderAt(`/agent/${conv.id}`);
+  await screen.findByRole("heading", { name: conv.title });
+  await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "当前点击");
+  await userEvent.click(screen.getByRole("button", { name: "发送" }));
+  const stream = FakeEventSource.instances.find(s => !s.closed)!;
+  stream.emit("text.delta", { requestId: "running-turn", messageId: "old-reply", sequence: 3, replace: true, text: "已有回复" });
+  await screen.findByText("已有回复");
+  await act(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+  await act(async () => release());
+  const reports = calls.filter(call => call.url.endsWith("/running-turn/client-timing"));
+  expect(reports).toHaveLength(1);
+  expect(reports[0]!.body).toMatchObject({ source: "reconnected", clientTtftMs: null, submitToAckMs: null, ackToFirstDeltaMs: null });
+});
+
+it.each([
+  ["503 后成功", [503, 200]], ["网络错误后成功", ["network", 200]], ["持续 503", [503, 503]], ["永久 4xx", [403]],
+] as const)("首字上报有界重试 · %s", async (_case, statuses) => {
+  const sample: ClientFirstDisplayTiming = { source: "reconnected", clientTtftMs: null, submitToAckMs: null, ackToFirstDeltaMs: null,
+    streamOpenToFirstDeltaMs: 10, deltaToPaintMs: 15, firstBatchChars: 1 };
+  let attempt = 0;
+  const calls = installFetch(() => {
+    const status = statuses[attempt++];
+    if (status === "network") throw new TypeError("network");
+    expect(status).toBeDefined();
+    return { status: status!, body: {} };
+  });
+  await reportClientTurnTiming("retry-sample", sample);
+  expect(calls.map(call => call.body)).toEqual(statuses.map(() => sample));
+});
+
+it("首帧先于 ACK、渲染晚于 ACK 时保留真实回执耗时，复用旧流排除阅读时间", () => {
+  let now = 0;
+  const reports = vi.fn();
+  const tracker = new TurnClientTimingTracker({ now: () => now, report: reports });
+  tracker.markStreamSubscribed("conv", null);
+  now = 10_000;
+  tracker.markSubmitStart("cmd", "conv");
+  now += 30;
+  tracker.markFirstVisibleArrival("conv", "req", 1, "delta");
+  now += 20;
+  tracker.bindRequest("cmd", "conv", "req");
+  now += 10;
+  tracker.markFirstPainted("req");
+  expect(reports).toHaveBeenCalledExactlyOnceWith("req", {
+    source: "submitted", clientTtftMs: 60, submitToAckMs: 50, ackToFirstDeltaMs: null,
+    streamOpenToFirstDeltaMs: null, deltaToPaintMs: 30, firstBatchChars: 1,
+  });
+});
+
+it("两秒断流跨过未确认命令，恢复样本只计重开到首字与下一帧", () => {
+  let now = 0;
+  const reports = vi.fn();
+  const tracker = new TurnClientTimingTracker({ now: () => now, report: reports });
+  tracker.markStreamSubscribed("conv", null);
+  tracker.markSubmitStart("cmd", "conv");
+  tracker.handleStreamReset("conv");
+  now = 2000;
+  tracker.markStreamSubscribed("conv", "req");
+  now += 10;
+  tracker.markFirstVisibleArrival("conv", "req", 2, "delta");
+  tracker.bindRequest("cmd", "conv", "req");
+  now += 20;
+  tracker.markFirstPainted("req");
+  expect(reports).toHaveBeenCalledExactlyOnceWith("req", {
+    source: "reconnected", clientTtftMs: null, submitToAckMs: null, ackToFirstDeltaMs: null,
+    streamOpenToFirstDeltaMs: 10, deltaToPaintMs: 20, firstBatchChars: 2,
+  });
+});
+
+it("首字上报暂时失败后离页会取消待发重试", async () => {
+  vi.useFakeTimers();
+  try {
+    const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 503 }));
+    vi.stubGlobal("fetch", fetch);
+    const tracker = new TurnClientTimingTracker();
+    tracker.markFirstVisibleArrival("conv", "req", 1, "delta");
+    tracker.markFirstPainted("req");
+    await vi.advanceTimersByTimeAsync(1);
+    tracker.endPage();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally { vi.useRealTimers(); }
+});

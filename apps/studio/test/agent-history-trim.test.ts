@@ -148,3 +148,73 @@ test("ISS-01 v26 残存事件精确回填，跨过裁剪边界后同毫秒写入
   db.prepare(msgSql).run("last", 3, time, time);
   check("r3", "last");
 });
+
+test("turn_diagnostics 按时间窗与每会话 perConversationDiagnostics 保底条数并集保留", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "frame-trim-diag-"));
+  const db = openAgentDatabase(directory);
+  t.after(async () => { db.close(); await rm(directory, { recursive: true, force: true }); });
+
+  insertConversation(db, "conv-diag-hot");
+  insertConversation(db, "conv-diag-cold");
+  insertConversation(db, "conv-diag-busy");
+
+  let queueSeq = 0;
+  const insertDiagnostic = (conversationId: string, requestId: string, createdAt: string): string => {
+    queueSeq += 1;
+    db.prepare(
+      `INSERT INTO requests(id, conversation_id, owner_id, command_id, text, mode, queue_seq, state, message_id, created_at, updated_at)
+       VALUES (?, ?, 'owner-1', ?, 'q', 'new', ?, 'completed', ?, ?, ?)`,
+    ).run(requestId, conversationId, `cmd-${requestId}`, queueSeq, `msg-${requestId}`, createdAt, createdAt);
+    db.prepare(
+      `INSERT INTO turn_diagnostics(request_id, conversation_id, owner_id, server_json, client_json, created_at, updated_at)
+       VALUES (?, ?, 'owner-1', '{}', NULL, ?, ?)`,
+    ).run(requestId, conversationId, createdAt, createdAt);
+    return requestId;
+  };
+
+  // conv-diag-hot：时间窗内 4 条，即使超过 perConversationDiagnostics=2 也应全部保留
+  const hotKept = [
+    insertDiagnostic("conv-diag-hot", "req-hot-1", daysAgo(1)),
+    insertDiagnostic("conv-diag-hot", "req-hot-2", daysAgo(1)),
+    insertDiagnostic("conv-diag-hot", "req-hot-3", daysAgo(1)),
+    insertDiagnostic("conv-diag-hot", "req-hot-4", daysAgo(1)),
+  ];
+
+  // conv-diag-cold：窗口外 3 条，保底 2 条 -> 删最早 1 条、留最新 2 条
+  insertDiagnostic("conv-diag-cold", "req-cold-1", daysAgo(30));
+  const coldKept = [
+    insertDiagnostic("conv-diag-cold", "req-cold-2", daysAgo(20)),
+    insertDiagnostic("conv-diag-cold", "req-cold-3", daysAgo(10)),
+  ];
+
+  // conv-diag-busy：窗口外 5 条，保底 2 条 -> 删最早 3 条、留最新 2 条
+  insertDiagnostic("conv-diag-busy", "req-busy-1", daysAgo(40));
+  insertDiagnostic("conv-diag-busy", "req-busy-2", daysAgo(35));
+  insertDiagnostic("conv-diag-busy", "req-busy-3", daysAgo(30));
+  const busyKept = [
+    insertDiagnostic("conv-diag-busy", "req-busy-4", daysAgo(25)),
+    insertDiagnostic("conv-diag-busy", "req-busy-5", daysAgo(15)),
+  ];
+
+  trimAgentHistory(db, {
+    now: () => now,
+    retentionMs: 7 * 86400_000,
+    perConversationEvents: 2,
+    perConversationDiagnostics: 2,
+  });
+
+  const remaining = (db.prepare("SELECT request_id FROM turn_diagnostics").all() as { request_id: string }[])
+    .map(row => row.request_id);
+  assert.deepEqual(new Set(remaining), new Set([...hotKept, ...coldKept, ...busyKept]));
+
+  // 再次执行幂等不误删
+  trimAgentHistory(db, {
+    now: () => now,
+    retentionMs: 7 * 86400_000,
+    perConversationEvents: 2,
+    perConversationDiagnostics: 2,
+  });
+  const remainingAfterSecondRun = (db.prepare("SELECT request_id FROM turn_diagnostics").all() as { request_id: string }[])
+    .map(row => row.request_id);
+  assert.deepEqual(new Set(remainingAfterSecondRun), new Set([...hotKept, ...coldKept, ...busyKept]));
+});

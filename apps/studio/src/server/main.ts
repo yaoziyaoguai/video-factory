@@ -73,6 +73,7 @@ const runtime = await createAgentRuntime({
   providerConnections: true,
   importedSettings: imported as ImportedSettings,
   skillsRoot: path.join(repositoryRoot, "apps/studio/skills"),
+  diagnosticLog: line => console.info(line),
   ...(creativeRunner ? { creative: { runner: creativeRunner } } : {}),
   host: {}, models: [], defaultModelId: "unconfigured",
   text: {

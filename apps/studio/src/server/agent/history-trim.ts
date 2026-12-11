@@ -9,6 +9,8 @@ export interface HistoryTrimOptions {
   retentionMs?: number;
   /** 每会话除时间窗外额外保底的事件条数；默认 2,000。 */
   perConversationEvents?: number;
+  /** 每会话除时间窗外额外保底的请求诊断条数；默认 500。 */
+  perConversationDiagnostics?: number;
   now?: () => Date;
 }
 
@@ -21,12 +23,19 @@ export interface HistoryTrimOptions {
 export function trimAgentHistory(db: AgentDatabase, options: HistoryTrimOptions = {}): HistoryTrimResult {
   const retentionMs = options.retentionMs ?? 7 * 24 * 60 * 60 * 1000;
   const perConversationEvents = options.perConversationEvents ?? 2_000;
+  const perConversationDiagnostics = options.perConversationDiagnostics ?? 500;
   const cutoff = new Date((options.now ?? (() => new Date()))().getTime() - retentionMs).toISOString();
   const eventsDeleted = db.prepare(`DELETE FROM events WHERE created_at < ? AND seq IN (
     SELECT seq FROM (
       SELECT seq, ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY seq DESC) AS recency FROM events
     ) WHERE recency > ?
   )`).run(cutoff, perConversationEvents).changes;
+  db.prepare(`DELETE FROM turn_diagnostics WHERE created_at < ? AND request_id IN (
+    SELECT request_id FROM (
+      SELECT request_id, ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY created_at DESC, request_id DESC) AS recency
+      FROM turn_diagnostics
+    ) WHERE recency > ?
+  )`).run(cutoff, perConversationDiagnostics);
   return { eventsDeleted };
 }
 

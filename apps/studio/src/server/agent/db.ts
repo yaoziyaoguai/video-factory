@@ -963,6 +963,19 @@ export const MIGRATIONS: readonly {
     }
     db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_owner_active ON conversations(owner_id, created_seq DESC) WHERE archived_at IS NULL");
   } },
+  { version: 40, statements: [
+    // 脱敏回合计时诊断：允许服务端 finalizeTurn 与客户端首字上报按 request_id 乱序原子汇合。
+    `CREATE TABLE turn_diagnostics(
+      request_id TEXT PRIMARY KEY REFERENCES requests(id),
+      conversation_id TEXT NOT NULL REFERENCES conversations(id),
+      owner_id TEXT NOT NULL,
+      server_json TEXT,
+      client_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX idx_turn_diagnostics_conv_created ON turn_diagnostics(conversation_id, created_at DESC)`,
+  ] },
 ];
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {

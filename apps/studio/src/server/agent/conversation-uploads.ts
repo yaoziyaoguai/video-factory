@@ -60,6 +60,7 @@ export const CHUNK_MAX_BYTES = 8 * MiB;
 const MAX_CONVERSATION_UPLOAD_SESSIONS = 24;
 const MAX_GLOBAL_UPLOAD_SESSIONS = 128;
 const UPLOAD_SESSION_ID_PATTERN = /^[a-f0-9]{32}$/;
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 
 export const uploadLimits = {
   files: 1,
@@ -75,6 +76,7 @@ export interface UploadSessionState {
   chunkSize: number;
   totalChunks: number;
   uploadedChunks: number[];
+  completedReceipt?: UploadReceipt;
 }
 
 interface UploadSessionMeta {
@@ -88,7 +90,60 @@ interface UploadSessionMeta {
   sizeBytes: number;
   chunkSize: number;
   totalChunks: number;
+  digest?: string;
   createdAt: string;
+}
+
+type UploadDescriptor = Pick<UploadSessionMeta, "fileName" | "mimeType" | "sizeBytes" | "rights">;
+
+function sameUpload(a: UploadDescriptor, b: UploadDescriptor): boolean {
+  return a.fileName === b.fileName && a.mimeType === b.mimeType && a.sizeBytes === b.sizeBytes && a.rights === b.rights;
+}
+
+function parseUploadDigest(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !SHA256_HEX_PATTERN.test(value)) throw new AgentError("INVALID_INPUT", "文件摘要格式无效。");
+  return value;
+}
+
+interface UploadTurn {
+  previousDigest: string | undefined;
+  verifiedDigest: string | undefined;
+}
+
+// 单进程 Studio 按目录排队。实测 SHA 只交给已排队的 complete，init、取消或队列清空即失效。
+const uploadLocks = new Map<string, Promise<string | undefined>>();
+async function withUploadLock<T>(dir: string, action: (turn: UploadTurn) => Promise<T>): Promise<T> {
+  const previous = uploadLocks.get(dir);
+  let release!: (digest?: string) => void;
+  const next = new Promise<string | undefined>(resolve => { release = resolve; });
+  uploadLocks.set(dir, next);
+  const turn: UploadTurn = { previousDigest: await previous, verifiedDigest: undefined };
+  try {
+    return await action(turn);
+  } finally {
+    if (uploadLocks.get(dir) === next) uploadLocks.delete(dir);
+    release(turn.verifiedDigest);
+  }
+}
+
+function readCompletedUpload(
+  db: AgentDatabase, ownerId: string, conversationId: string, commandId: string,
+  digest: string | undefined, descriptor?: UploadDescriptor,
+): UploadReceipt | undefined {
+  // 旧回执的 blobId 同样指向登记时实测的 SHA。取证只读这条命令及其 blob，和当前会话版本无关。
+  const row = db.prepare(`SELECT r.receipt_json, b.digest FROM command_receipts r
+    LEFT JOIN production_blobs b ON b.id=json_extract(r.receipt_json,'$.attachment.blobId')
+      AND b.owner_id=r.owner_id AND b.conversation_id=r.target_id
+    WHERE r.owner_id=? AND r.operation='uploadConversationMedia' AND r.target_id=? AND r.command_id=?`)
+    .get(ownerId, conversationId, commandId) as { receipt_json: string; digest: string | null } | undefined;
+  if (!row) return undefined;
+  const receipt = JSON.parse(row.receipt_json) as UploadReceipt;
+  const { facts, mimeType } = receipt.attachment;
+  if ((descriptor && !sameUpload(descriptor, { ...facts, mimeType })) || (digest !== undefined && row.digest !== digest)) {
+    throw new AgentError("IDEMPOTENCY_CONFLICT", "同一上传命令已绑定不同文件。");
+  }
+  return digest === undefined ? undefined : receipt;
 }
 
 function sizeLimitForMime(mimeType: UploadMime): number {
@@ -126,25 +181,39 @@ function sessionIdFor(ownerId: string, conversationId: string, commandId: string
   return createHash("sha256").update(JSON.stringify([ownerId, conversationId, commandId])).digest("hex").slice(0, 32);
 }
 
+function legacyCommandFor(db: AgentDatabase, ownerId: string, conversationId: string, uploadId: string): string | undefined {
+  // 旧客户端只给 uploadId。逐个读取覆盖索引中的短 ID，命中后才加载那一条回执。
+  const ids = db.prepare("SELECT command_id FROM command_receipts WHERE owner_id=? AND operation='uploadConversationMedia' AND target_id=?")
+    .pluck().iterate(ownerId, conversationId) as Iterable<string>;
+  for (const id of ids) {
+    if (sessionIdFor(ownerId, conversationId, id) === uploadId) return id;
+  }
+  return undefined;
+}
+
 function sessionDirFor(blobs: ProductionBlobs, uploadId: string): string {
   if (!UPLOAD_SESSION_ID_PATTERN.test(uploadId)) throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
   return path.join(blobs.stagingRoot, `chunk-${uploadId}`);
 }
 
-async function readSessionMeta(blobs: ProductionBlobs, ownerId: string, conversationId: string, uploadId: string): Promise<{ dir: string; meta: UploadSessionMeta }> {
-  const dir = sessionDirFor(blobs, uploadId);
-  let raw: string;
+async function readUploadMeta(dir: string): Promise<UploadSessionMeta | undefined> {
   try {
-    raw = await readFile(path.join(dir, "meta.json"), "utf8");
+    return JSON.parse(await readFile(path.join(dir, "meta.json"), "utf8")) as UploadSessionMeta;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  const meta = JSON.parse(raw) as UploadSessionMeta;
-  if (meta.ownerId !== ownerId || meta.conversationId !== conversationId) {
-    throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
+}
+
+async function writeUploadMeta(dir: string, meta: UploadSessionMeta): Promise<void> {
+  const temp = path.join(dir, `meta.${newAgentId("t")}.tmp`);
+  try {
+    await writeFile(temp, JSON.stringify(meta), { flag: "wx", mode: 0o600 });
+    await rename(temp, path.join(dir, "meta.json"));
+  } catch (error) {
+    await rm(temp, { force: true });
+    throw error;
   }
-  return { dir, meta };
 }
 
 async function listValidChunks(dir: string, meta: UploadSessionMeta): Promise<number[]> {
@@ -427,6 +496,7 @@ export async function initUploadSession(
     throw new AgentError("INVALID_INPUT", "分片大小超出允许范围。");
   }
   const chunkSize = Math.min(requestedChunk, sizeBytes);
+  const digest = parseUploadDigest(input.digest);
   const formCandidate = {
     commandId: input.commandId,
     expectedRevision: input.expectedRevision,
@@ -439,72 +509,50 @@ export async function initUploadSession(
   }
   const form = formCandidate as UploadForm;
   const uploadId = sessionIdFor(ownerId, conversationId, form.commandId);
-  await mkdir(blobs.stagingRoot, { recursive: true, mode: 0o700 });
-  const dir = sessionDirFor(blobs, uploadId);
-  const metaPath = path.join(dir, "meta.json");
-  try {
-    const existing = JSON.parse(await readFile(metaPath, "utf8")) as UploadSessionMeta;
-    if (
-      existing.ownerId !== ownerId ||
-      existing.conversationId !== conversationId ||
-      existing.commandId !== form.commandId ||
-      existing.fileName !== fileName ||
-      existing.mimeType !== mimeType ||
-      existing.sizeBytes !== sizeBytes ||
-      existing.rights !== form.rights
-    ) {
-      throw new AgentError("IDEMPOTENCY_CONFLICT", "同一上传命令已绑定不同文件。");
-    }
-    const uploadedChunks = await listValidChunks(dir, existing);
-    return { uploadId, chunkSize: existing.chunkSize, totalChunks: existing.totalChunks, uploadedChunks };
-  } catch (error) {
-    if (error instanceof AgentError) throw error;
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-
-  // 限制单会话与全局活跃分片目录数量，避免遗弃上传持续挤占磁盘。
-  const entries = await readdir(blobs.stagingRoot);
-  const chunkDirs = entries.filter(name => name.startsWith("chunk-"));
-  if (chunkDirs.length >= MAX_GLOBAL_UPLOAD_SESSIONS) {
-    throw new AgentError("TEMPORARILY_UNAVAILABLE", "当前并行上传任务过多，请稍后再试。");
-  }
-  let conversationCount = 0;
-  for (const name of chunkDirs) {
-    try {
-      const m = JSON.parse(await readFile(path.join(blobs.stagingRoot, name, "meta.json"), "utf8")) as UploadSessionMeta;
-      if (m.ownerId === ownerId && m.conversationId === conversationId) conversationCount += 1;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  if (conversationCount >= MAX_CONVERSATION_UPLOAD_SESSIONS) {
-    throw new AgentError("INVALID_INPUT", "当前会话未完成的上传过多，请先取消或完成后再上传。");
-  }
-
   const totalChunks = Math.ceil(sizeBytes / chunkSize);
-  const meta: UploadSessionMeta = {
-    ownerId,
-    conversationId,
-    commandId: form.commandId,
-    expectedRevision: form.expectedRevision,
-    rights: form.rights,
-    fileName,
-    mimeType,
-    sizeBytes,
-    chunkSize,
-    totalChunks,
-    createdAt: clock(),
-  };
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const tempMeta = path.join(dir, `meta.${newAgentId("t")}.tmp`);
-  try {
-    await writeFile(tempMeta, JSON.stringify(meta), { flag: "wx", mode: 0o600 });
-    await rename(tempMeta, metaPath);
-  } catch (error) {
-    await rm(tempMeta, { force: true });
-    throw error;
-  }
-  return { uploadId, chunkSize, totalChunks, uploadedChunks: [] };
+
+  const dir = sessionDirFor(blobs, uploadId);
+  const descriptor = { fileName, mimeType, sizeBytes, rights: form.rights };
+  return withUploadLock(dir, async () => {
+    const completedReceipt = readCompletedUpload(db, ownerId, conversationId, form.commandId, digest, descriptor);
+    if (completedReceipt) {
+      return { uploadId, chunkSize, totalChunks, uploadedChunks: Array.from({ length: totalChunks }, (_, i) => i), completedReceipt };
+    }
+    const existing = await readUploadMeta(dir);
+    if (existing) {
+      if (existing.ownerId !== ownerId || existing.conversationId !== conversationId ||
+          existing.commandId !== form.commandId || !sameUpload(existing, descriptor) ||
+          (existing.digest !== undefined && digest !== undefined && existing.digest !== digest)) {
+        throw new AgentError("IDEMPOTENCY_CONFLICT", "同一上传命令已绑定不同文件。");
+      }
+      // 旧元数据可绑定一次 SHA，沿用原分片布局。旧客户端继续上传时也须满足已绑定的 SHA。
+      if (existing.digest === undefined && digest !== undefined) await writeUploadMeta(dir, { ...existing, digest });
+      return { uploadId, chunkSize: existing.chunkSize, totalChunks: existing.totalChunks, uploadedChunks: await listValidChunks(dir, existing) };
+    }
+
+    // 从计数到发布元数据共用根目录的锁，不同命令也只能占用一次最后的名额。
+    await withUploadLock(blobs.stagingRoot, async () => {
+      await mkdir(blobs.stagingRoot, { recursive: true, mode: 0o700 });
+      const chunkDirs = (await readdir(blobs.stagingRoot)).filter(name => name.startsWith("chunk-"));
+      if (chunkDirs.length >= MAX_GLOBAL_UPLOAD_SESSIONS) {
+        throw new AgentError("TEMPORARILY_UNAVAILABLE", "当前并行上传任务过多，请稍后再试。");
+      }
+      let conversationCount = 0;
+      for (const name of chunkDirs) {
+        const meta = await readUploadMeta(path.join(blobs.stagingRoot, name));
+        if (meta?.ownerId === ownerId && meta.conversationId === conversationId) conversationCount++;
+      }
+      if (conversationCount >= MAX_CONVERSATION_UPLOAD_SESSIONS) {
+        throw new AgentError("INVALID_INPUT", "当前会话未完成的上传过多，请先取消或完成后再上传。");
+      }
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await writeUploadMeta(dir, {
+        ownerId, conversationId, commandId: form.commandId, expectedRevision: form.expectedRevision,
+        ...descriptor, chunkSize, totalChunks, ...(digest !== undefined ? { digest } : {}), createdAt: clock(),
+      });
+    });
+    return { uploadId, chunkSize, totalChunks, uploadedChunks: [] };
+  });
 }
 
 export async function uploadSessionChunk(
@@ -520,7 +568,11 @@ export async function uploadSessionChunk(
   requireActiveConversation(db, ownerId, conversationId);
   if (!/^\d+$/.test(rawChunkIndex)) throw new AgentError("INVALID_INPUT", "分片序号无效。");
   const chunkIndex = Number(rawChunkIndex);
-  const { dir, meta } = await readSessionMeta(blobs, ownerId, conversationId, uploadId);
+  const dir = sessionDirFor(blobs, uploadId);
+  const meta = await readUploadMeta(dir);
+  if (!meta || meta.ownerId !== ownerId || meta.conversationId !== conversationId) {
+    throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
+  }
   if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= meta.totalChunks) {
     throw new AgentError("INVALID_INPUT", "分片序号超出范围。");
   }
@@ -583,8 +635,8 @@ async function assembleChunksAndHash(
           const { bytesRead } = await partHandle.read(block, 0, block.length, null);
           if (bytesRead === 0) break;
           const slice = block.subarray(0, bytesRead);
+          await out.writeFile(slice);
           hash.update(slice);
-          await out.write(slice, 0, bytesRead);
           chunkRead += bytesRead;
           totalWritten += bytesRead;
         }
@@ -617,44 +669,94 @@ export async function completeUploadSession(
   signal: AbortSignal,
 ): Promise<UploadReceipt> {
   requireActiveConversation(db, ownerId, conversationId);
-  const { dir, meta } = await readSessionMeta(blobs, ownerId, conversationId, uploadId);
-  let expectedRevision = meta.expectedRevision;
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    const override = (raw as Record<string, unknown>).expectedRevision;
-    if (override !== undefined) {
-      if (typeof override !== "number" || !Number.isSafeInteger(override) || override <= 0) {
+  const dir = sessionDirFor(blobs, uploadId);
+  let commandId: string | undefined;
+  let overrideRevision: number | undefined;
+  let declaredDigest: string | undefined;
+  if (raw !== undefined && raw !== null) {
+    if (typeof raw !== "object" || Array.isArray(raw)) {
+      throw new AgentError("INVALID_INPUT", "完成上传参数无效。");
+    }
+    const input = raw as Record<string, unknown>;
+    if (input.commandId !== undefined) {
+      if (typeof input.commandId !== "string" || !validatorFor("Id")(input.commandId).ok) {
+        throw new AgentError("INVALID_INPUT", "上传命令 ID 无效。");
+      }
+      commandId = input.commandId;
+      if (sessionIdFor(ownerId, conversationId, commandId) !== uploadId) {
+        throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
+      }
+    }
+    if (input.expectedRevision !== undefined) {
+      if (
+        typeof input.expectedRevision !== "number" ||
+        !Number.isSafeInteger(input.expectedRevision) ||
+        input.expectedRevision <= 0
+      ) {
         throw new AgentError("INVALID_INPUT", "会话版本号无效。");
       }
-      expectedRevision = override;
+      overrideRevision = input.expectedRevision;
     }
+    declaredDigest = parseUploadDigest(input.digest);
   }
-  const form: UploadForm = {
-    commandId: meta.commandId,
-    expectedRevision,
-    rights: meta.rights,
-    file: meta.fileName,
-  };
-  let removeSession = false;
-  try {
-    const result = await blobs.withStagingDirectory(async (directory) => {
-      const file = path.join(directory, "original");
-      const prepared = await assembleChunksAndHash(dir, meta, file, signal);
-      return finalizeUploadedMedia(
-        db, blobs, clock, ownerId, conversationId, directory, file, meta.fileName, meta.mimeType, form, prepared, signal,
-      );
-    });
-    removeSession = true;
-    hub.notifyCommitted(conversationId);
-    return result;
-  } catch (error) {
-    // 非法/损坏文件内容无法通过重试修复，直接清理分片；STALE_REVISION/网络取消则保留分片以支持秒级续传。
-    if (error instanceof AgentError && error.code === "INVALID_INPUT" && !error.message.includes("分片")) {
+
+  return withUploadLock(dir, async turn => {
+    turn.verifiedDigest = turn.previousDigest;
+    signal.throwIfAborted();
+    const meta = await readUploadMeta(dir);
+    if (meta && (meta.ownerId !== ownerId || meta.conversationId !== conversationId ||
+        (commandId !== undefined && commandId !== meta.commandId))) {
+      throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
+    }
+    const replayDigest = declaredDigest ?? turn.previousDigest;
+    if (replayDigest !== undefined) {
+      const id = commandId ?? meta?.commandId ?? legacyCommandFor(db, ownerId, conversationId, uploadId);
+      if (id !== undefined) {
+        const receipt = readCompletedUpload(db, ownerId, conversationId, id, replayDigest, meta);
+        if (receipt) return receipt;
+      }
+    }
+    if (!meta) throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
+    if (meta.digest !== undefined && declaredDigest !== undefined && declaredDigest !== meta.digest) {
+      throw new AgentError("IDEMPOTENCY_CONFLICT", "同一上传命令已绑定不同文件。");
+    }
+    const expectedRevision = overrideRevision !== undefined ? overrideRevision : meta.expectedRevision;
+    const expectedDigest = meta.digest !== undefined ? meta.digest : declaredDigest;
+    const form: UploadForm = {
+      commandId: meta.commandId,
+      expectedRevision,
+      rights: meta.rights,
+      file: meta.fileName,
+    };
+    let removeSession = false;
+    try {
+      const result = await blobs.withStagingDirectory(async (directory) => {
+        const file = path.join(directory, "original");
+        const prepared = await assembleChunksAndHash(dir, meta, file, signal);
+        if (expectedDigest !== undefined && prepared.digest !== expectedDigest) {
+          removeSession = true;
+          throw new AgentError("INVALID_INPUT", "合并后的文件摘要与声明不符，请重新上传。");
+        }
+        const replay = readCompletedUpload(db, ownerId, conversationId, meta.commandId, prepared.digest, meta);
+        const receipt = replay ?? await finalizeUploadedMedia(
+          db, blobs, clock, ownerId, conversationId, directory, file, meta.fileName, meta.mimeType, form, prepared, signal,
+        );
+        return { digest: prepared.digest, receipt };
+      });
       removeSession = true;
+      hub.notifyCommitted(conversationId);
+      turn.verifiedDigest = result.digest;
+      return result.receipt;
+    } catch (error) {
+      // 非法/损坏文件内容无法通过重试修复，直接清理分片；STALE_REVISION/网络取消则保留分片以支持秒级续传。
+      if (error instanceof AgentError && error.code === "INVALID_INPUT" && !error.message.includes("分片")) {
+        removeSession = true;
+      }
+      throw error;
+    } finally {
+      if (removeSession) await rm(dir, { recursive: true, force: true });
     }
-    throw error;
-  } finally {
-    if (removeSession) await rm(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 export async function cancelUploadSession(
@@ -663,14 +765,14 @@ export async function cancelUploadSession(
   conversationId: string,
   uploadId: string,
 ): Promise<void> {
-  let dir: string;
-  try {
-    ({ dir } = await readSessionMeta(blobs, ownerId, conversationId, uploadId));
-  } catch (error) {
-    if (error instanceof AgentError && error.code === "NOT_FOUND") return;
-    throw error;
-  }
-  await rm(dir, { recursive: true, force: true });
+  if (!UPLOAD_SESSION_ID_PATTERN.test(uploadId)) return;
+  const dir = sessionDirFor(blobs, uploadId);
+  await withUploadLock(dir, async () => {
+    const meta = await readUploadMeta(dir);
+    if (meta?.ownerId === ownerId && meta.conversationId === conversationId) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 }
 
 export function resolveUploads(

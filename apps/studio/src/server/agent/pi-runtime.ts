@@ -107,6 +107,12 @@ export interface ConversationSession {
   workspaceDir: string;
 }
 
+export interface PiTurnDiagnosticHooks {
+  onContextReady?: () => void;
+  onProviderRequest?: () => void;
+  onProviderResponse?: (status: number) => void;
+}
+
 /** 本请求的冻结执行选择：native model 与该版本已解析的有效推理档位。 */
 export interface PiModelSelection {
   model: Model<string>;
@@ -215,7 +221,7 @@ export class PiRuntimeHost {
     session.settingsManager.applyOverrides({ compaction: this.compactionSettings(model.contextWindow) });
   }
 
-  private resourceLoaderFor(cwd: string, currentContext: () => string | null): DefaultResourceLoader {
+  private resourceLoaderFor(cwd: string, currentContext: () => string | null, turnHooks?: PiTurnDiagnosticHooks): DefaultResourceLoader {
     const loader: DefaultResourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir: cwd,
@@ -230,6 +236,7 @@ export class PiRuntimeHost {
       extensionFactories: [pi => {
         // 原生 Responses 托管搜索与 Google 历史无签名工具调用迁移兜底：仍由 Pi 驱动会话/工具续轮。
         pi.on("before_provider_request", (event, ctx) => {
+          turnHooks?.onProviderRequest?.();
           if (ctx.model?.api === "openai-responses") {
             const payload = event.payload as { tools?: unknown[]; reasoning?: { effort?: string } };
             // OpenAI 的 GPT-5 在 minimal 档不接受联网工具，保留用户选择的推理档位。
@@ -239,6 +246,9 @@ export class PiRuntimeHost {
           if (ctx.model?.api === "google-generative-ai") {
             return patchGoogleProviderPayload(event.payload as Record<string, unknown>);
           }
+        });
+        pi.on("after_provider_response", event => {
+          turnHooks?.onProviderResponse?.(event.status);
         });
         pi.on("context", async event => {
           const messages: typeof event.messages = [];
@@ -276,28 +286,32 @@ export class PiRuntimeHost {
           return { messages };
         });
         pi.on("context_with_system", event => {
-          if (!this.options.creativeRunner) return;
-          // SDK 会在 context 之后恢复 system sections；最终投影使用公开的 context_with_system。
-          // /skill: 仍从真实包加载，历史与原生发现信息不改写。
-          const skills = loader.getSkills().skills;
-          const projectPaths = (text: string) => {
-            for (const skill of skills) {
-              const directory = creativeSkillDirectory(skill.name);
-              text = text.replaceAll(skill.baseDir + path.sep, directory + "/")
-                .replaceAll(`References are relative to ${skill.baseDir}.`, `References are relative to ${directory}.`);
-            }
-            return text;
-          };
-          const messages = event.messages.map(original => {
-            const message = "sections" in original && original.sections ? { ...original,
-              sections: Object.fromEntries(Object.entries(original.sections).map(([name, text]) => [name,
-                name === "cwd" ? `<cwd>\n${CREATIVE_CWD}\n</cwd>` : typeof text === "string" ? projectPaths(text) : text])) } : original;
-            if (!("content" in message)) return message;
-            if (typeof message.content === "string") return { ...message, content: projectPaths(message.content) };
-            if (!Array.isArray(message.content)) return message;
-            return { ...message, content: message.content.map(block => block.type === "text" ? { ...block, text: projectPaths(block.text) } : block) };
-          }) as typeof event.messages;
-          return { messages };
+          try {
+            if (!this.options.creativeRunner) return;
+            // SDK 会在 context 之后恢复 system sections；最终投影使用公开的 context_with_system。
+            // /skill: 仍从真实包加载，历史与原生发现信息不改写。
+            const skills = loader.getSkills().skills;
+            const projectPaths = (text: string) => {
+              for (const skill of skills) {
+                const directory = creativeSkillDirectory(skill.name);
+                text = text.replaceAll(skill.baseDir + path.sep, directory + "/")
+                  .replaceAll(`References are relative to ${skill.baseDir}.`, `References are relative to ${directory}.`);
+              }
+              return text;
+            };
+            const messages = event.messages.map(original => {
+              const message = "sections" in original && original.sections ? { ...original,
+                sections: Object.fromEntries(Object.entries(original.sections).map(([name, text]) => [name,
+                  name === "cwd" ? `<cwd>\n${CREATIVE_CWD}\n</cwd>` : typeof text === "string" ? projectPaths(text) : text])) } : original;
+              if (!("content" in message)) return message;
+              if (typeof message.content === "string") return { ...message, content: projectPaths(message.content) };
+              if (!Array.isArray(message.content)) return message;
+              return { ...message, content: message.content.map(block => block.type === "text" ? { ...block, text: projectPaths(block.text) } : block) };
+            }) as typeof event.messages;
+            return { messages };
+          } finally {
+            turnHooks?.onContextReady?.();
+          }
         });
       }],
       systemPrompt: this.options.creativeRunner ? AGENT_SYSTEM_PROMPT.replace("阅读技能参考文件用 read_skill_file", "阅读技能参考文件用原生 read（/skills 下只读资源）；代码工程在 /workspace 用 write/edit/bash 准备和执行") : AGENT_SYSTEM_PROMPT,
@@ -339,6 +353,7 @@ export class PiRuntimeHost {
     tools: ToolDefinition[] | undefined, toolNames: string[], selection: PiModelSelection, recoveryCheckpoint?: string,
     currentContext: () => string | null = () => null,
     currentCreativeContext: () => CreativeToolContext | null = () => null,
+    turnHooks?: PiTurnDiagnosticHooks,
   ): Promise<ConversationSession> {
     if (!this.runtime) throw new Error("PiRuntimeHost 未初始化");
     const baseDir = path.join(this.options.dataDir, "pi-sessions", conversationId, sessionSeq);
@@ -357,7 +372,7 @@ export class PiRuntimeHost {
         sessionManager.branch(leafId);
       }
     }
-    const resourceLoader = this.resourceLoaderFor(workspaceDir, currentContext);
+    const resourceLoader = this.resourceLoaderFor(workspaceDir, currentContext, turnHooks);
     await resourceLoader.reload();
     const settingsManager = this.settingsManager(selection.model.contextWindow);
     const nativeTools = this.options.creativeRunner?.tools(currentCreativeContext) ?? [];

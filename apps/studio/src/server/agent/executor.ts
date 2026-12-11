@@ -4,7 +4,7 @@ import type { AgentSession, AgentSessionEvent, ToolDefinition } from "@earendil-
 import { ArtifactDraftStream } from "./artifact-drafts.js";
 import { AgentError, AgentToolError } from "./errors.js";
 import type { AgentDatabase } from "./db.js";
-import type { EventHub } from "./event-log.js";
+import { splitUtf16Safe, type EventHub } from "./event-log.js";
 import type { PiModelSelection, PiRuntimeHost, ConversationSession } from "./pi-runtime.js";
 import type { ActiveRequestContext, CrashPointHook } from "./pi-tools.js";
 import type {
@@ -19,7 +19,12 @@ import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections } f
 import type { CreativeSkill, CreativeToolContext } from "./creative-runner.js";
 import { confirmationWorkQuery, readTurnEnvelope, referencedTurnProposals } from "./turn-context.js";
 import type { AgentClock } from "./util.js";
-import { NativeTurnTiming, turnDiagnostics, type TurnDiagnostic } from "./turn-diagnostics.js";
+import {
+  publishTurnDiagnostic,
+  NativeTurnTiming,
+  saveServerTurnDiagnostic,
+  type ProviderFailureCategory,
+} from "./turn-diagnostics.js";
 
 // 每会话一个 runner：串行领取队列（单前台写入者），持有一个 Pi 会话。
 // steer/stop 都先在事务里验证再作用到内存状态；current 在 prompt 返回后同步清空，
@@ -53,6 +58,8 @@ export interface ExecutorOptions {
   limits?: { turnMs: number; maxToolCalls: number };
   /** 上游零输出瞬时 5xx / 限流自动退避策略；仅在零工具调用、零输出文本时触发。 */
   transientRetry?: TransientRetryPolicy;
+  /** 实例级单行脱敏诊断日志出口（生产入口注入 console.info；测试按需注入，默认静默）。 */
+  diagnosticLog?: (line: string) => void;
   /** 崩溃窗口注入（SIGKILL 测试）；after-claim / before-finalize 等点位见 runTurn。 */
   crashPoint?: CrashPointHook;
 }
@@ -130,9 +137,10 @@ export class ConversationRunner {
       const claimed = this.options.db.transaction(() =>
         claimNextRequest(this.options.db, claimedAt, this.conversationId))();
       if (!claimed) return;
+      const claimPerfNow = performance.now();
       // 崩溃窗口：领取已提交、检查点尚未写入。
       this.options.crashPoint?.("after-claim");
-      await this.runTurn(claimed.row, claimed.epoch, claimedAt);
+      await this.runTurn(claimed.row, claimed.epoch, claimedAt, claimPerfNow);
       await this.applyDeferredSessionUpdates();
     }
   }
@@ -201,6 +209,11 @@ export class ConversationRunner {
       recoveryCheckpoint,
       () => this.currentContext(),
       () => this.currentCreativeContext(),
+      {
+        onContextReady: () => this.nativeTiming?.onContextReady(),
+        onProviderRequest: () => this.nativeTiming?.onProviderRequest(),
+        onProviderResponse: status => this.nativeTiming?.onProviderResponse(status),
+      },
     );
     if (!this.subscribed) {
       handle.session.subscribe(event => this.onSessionEvent(event));
@@ -276,17 +289,25 @@ export class ConversationRunner {
       this.reportProgress(event.type === "tool_execution_start" ? "tool_running" : event.isError ? "tool_failed" : "tool_completed", label, workId);
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta" && !current.abortReason) {
-      if (event.assistantMessageEvent.delta.length > 0) {
-        this.streamedText = true;
-        this.stepStreamedText = true;
+      const rawDelta = event.assistantMessageEvent.delta;
+      if (rawDelta.length === 0) return;
+      this.streamedText = true;
+      this.stepStreamedText = true;
+      const chunks = splitUtf16Safe(rawDelta, 16_000);
+      let seq = this.deltaSequences.get(requestId) ?? 0;
+      for (const chunk of chunks) {
+        this.nativeTiming?.recordDelta(chunk.length);
+        this.options.hub.emitDelta(this.conversationId, {
+          requestId,
+          messageId: `msg-${requestId.slice(4)}`,
+          sequence: seq,
+          text: chunk,
+          ...(this.replaceDelta ? { replace: true } : {}),
+        });
+        this.replaceDelta = false;
+        seq += 1;
       }
-      this.options.hub.emitDelta(this.conversationId, {
-        requestId, messageId: `msg-${requestId.slice(4)}`,
-        sequence: this.deltaSequences.get(requestId) ?? 0, text: event.assistantMessageEvent.delta,
-        ...(this.replaceDelta ? { replace: true } : {}),
-      });
-      this.replaceDelta = false;
-      this.deltaSequences.set(requestId, (this.deltaSequences.get(requestId) ?? 0) + 1);
+      this.deltaSequences.set(requestId, seq);
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
       const text = event.message.content.filter(block => block.type === "text").map(block => block.text).join("");
@@ -351,6 +372,7 @@ export class ConversationRunner {
   private endEarly(reason: Exclude<AbortReason, null>): void {
     if (!this.current || this.current.abortReason) return;
     this.current.abortReason = reason;
+    this.nativeTiming?.markAborted();
     this.draftStream?.close();
     this.holder.current = null;
     this.retryAbort?.abort();
@@ -505,20 +527,26 @@ export class ConversationRunner {
     return `[frame-current-state]${JSON.stringify(context)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。`;
   }
 
-  private async runTurn(request: RequestRow, epoch: number, claimedAt: string): Promise<void> {
+  private async runTurn(request: RequestRow, epoch: number, claimedAt: string, claimPerfNow = performance.now()): Promise<void> {
     const conversation = getConversation(this.options.db, request.owner_id, this.conversationId)!;
     this.current = { requestId: request.id, epoch, abortReason: null };
     this.assistantEnd = null; this.contextSequence = 0; this.compactionFailed = false; this.streamedText = false;
     this.stepStreamedText = false; this.stepToolCalls = 0;
     this.progressSequence = 0; this.progressSteps = []; this.replaceDelta = true;
     this.lastNativeBoundary = null;
-    const timing = this.nativeTiming = turnDiagnostics.hasSubscribers ? new NativeTurnTiming() : null;
+    const timing = this.nativeTiming = new NativeTurnTiming(
+      claimPerfNow,
+      this.options.clock,
+      rawError => classifyProviderFailure(rawError)?.category ?? null,
+    );
     let outcome: "completed" | "stopped" | "failed" = "completed";
     let assistantText = "";
     let abortReason: AbortReason = null;
     // 仅接收本应用在解析冻结配置时明确构造的错误说明；供应商未知正文仍走通用失败出口。
     let failureNotice: string | null = null;
     let turnElapsedMs: number | null = null;
+    let finalRawError: string | undefined;
+    let finalStopReason: string | undefined;
     try {
       this.reportProgress("thinking", "准备请求");
       this.draftStream = new ArtifactDraftStream(request.id, draft => this.options.hub.emitDraft(this.conversationId, draft));
@@ -552,6 +580,13 @@ export class ConversationRunner {
       const binding = request.model_binding_json ? JSON.parse(request.model_binding_json) as ModelBinding : null;
       if (!binding) throw new Error("请求缺少冻结的模型绑定，不能执行；请重新发送消息。");
       const selection = await this.options.host.modelForBinding(binding);
+      timing.setModel({
+        providerId: binding.providerId,
+        connectionId: binding.connectionId,
+        modelId: binding.modelId,
+        api: selection.model.api,
+        thinkingLevel: selection.thinkingLevel,
+      });
       let recovery: string | undefined;
       if (conversation.pi_needs_recovery) {
         if (!conversation.pi_checkpoint_json) throw new Error("中断会话缺少安全续接位置，请新建会话；已有产物仍可读取。");
@@ -607,7 +642,7 @@ export class ConversationRunner {
                 sessionSeq: conversation.pi_session_id, queueSeq: request.queue_seq,
               }), this.conversationId);
             const promptStarted = performance.now();
-            timing?.startPrompt(promptStarted);
+            timing.startPrompt(promptStarted);
             try {
               let useContinuation = false;
               let stepRetryCount = 0;
@@ -628,6 +663,9 @@ export class ConversationRunner {
                 } catch (error) {
                   thrownError = error;
                   thrownErrorMessage = error instanceof Error ? error.message : undefined;
+                  const abortedNow = (this.current?.requestId === request.id && this.current.abortReason !== null)
+                    || Boolean(this.freshRequest(request.id)?.stop_requested);
+                  timing.closeOpenUpstreamOnThrow(thrownErrorMessage, abortedNow);
                 }
                 const currentToolCount = this.toolCallCounts.get(request.id) ?? 0;
                 if (currentToolCount > lastStepToolCount) {
@@ -671,6 +709,10 @@ export class ConversationRunner {
                   const rewound = canRetryPreOutput
                     ? (await rewindPreOutputAttempt(session, leafBeforePrompt), true)
                     : await rewindTrailingFailedStep(session, leafBeforePrompt);
+                  if (canRetryPreOutput) {
+                    this.options.hub.clearDeltas(this.conversationId, request.id);
+                    this.deltaSequences.delete(request.id);
+                  }
                   if (this.currentAbortReason() === "timeout") {
                     preOutputRetryTimedOut = true;
                     preOutputRetryError = rawError;
@@ -697,8 +739,17 @@ export class ConversationRunner {
                         : `${reasonLabel}，正在${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`,
                     );
                     process.emitWarning(`agent turn ${request.id} ${canContinueMidTurn ? "步骤" : "上游"}瞬时异常 [category=${failureCategory}]，${delayMs}ms 后${actionLabel} (${stepRetryCount}/${maxStepRetries})`);
+                    const pendingRetry = timing.beginRetry({
+                      kind: canContinueMidTurn ? "mid_turn_continue" : "pre_output_retry",
+                      attempt: stepRetryCount,
+                      maxAttempts: maxStepRetries,
+                      failureCategory: failureCategory!,
+                      plannedDelayMs: delayMs,
+                    });
                     const waited = await this.sleepRetry(delayMs);
-                    if (!waited || this.currentAbortReason() || this.freshRequest(request.id)?.stop_requested) {
+                    const abortedAfterWait = !waited || Boolean(this.currentAbortReason()) || Boolean(this.freshRequest(request.id)?.stop_requested);
+                    timing.endRetry(pendingRetry, !abortedAfterWait);
+                    if (abortedAfterWait) {
                       if (this.currentAbortReason() === "timeout") {
                         preOutputRetryTimedOut = true;
                         preOutputRetryError = rawError;
@@ -735,11 +786,15 @@ export class ConversationRunner {
           if (preOutputRetryTimedOut) {
             // 零输出瞬时上游失败后在回卷/退避窗口内触达超时：如实落 failed 并保留上游失败提示，不可误判 completed。
             outcome = "failed";
+            finalRawError = preOutputRetryError;
+            finalStopReason = "error";
             failureNotice = noticeFor("failed", null, preOutputRetryError);
           } else if (end) {
             assistantText = end.text;
             if (!selfAborted && (end.stopReason === "error" || end.stopReason === "length")) {
               outcome = "failed";
+              finalRawError = end.errorMessage;
+              finalStopReason = end.stopReason;
               // stopReason=error 可能来自模型、运行时或回调。只记录 SDK 固定文本或脱敏分类标签。
               process.emitWarning(`agent turn ${request.id} 失败: ${end.stopReason === "length" ? "输出长度超限" : safeErrorText(end.errorMessage)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, end.durationMs)}`);
             }
@@ -751,6 +806,8 @@ export class ConversationRunner {
           const aborted = this.current?.requestId === request.id && this.current.abortReason !== null;
           if (!aborted) {
             outcome = "failed";
+            finalRawError = thrownErrorMessage;
+            finalStopReason = "error";
             process.emitWarning(`agent turn ${request.id} 失败: ${safeErrorText(thrownErrorMessage)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, undefined, error)}`);
           }
         } finally {
@@ -788,13 +845,26 @@ export class ConversationRunner {
       // 崩溃窗口：回合事实已产生、finalize 事务尚未执行。
       this.options.crashPoint?.("before-finalize");
       const finalizedAt = this.finalizeTurn(request, epoch, outcome, assistantText, abortReason, failureNotice);
-      if (timing && finalizedAt) {
-        turnDiagnostics.publish({
-          requestId: request.id, messageId: request.message_id, epoch, outcome, abortReason,
-          acceptedAt: request.created_at, claimedAt, finalizedAt,
-          queueMs: Date.parse(claimedAt) - Date.parse(request.created_at),
-          promptStartedAt: timing.promptStartedAt, turnElapsedMs, native: timing.native,
-        } satisfies TurnDiagnostic);
+      if (!finalizedAt) {
+        this.options.hub.clearDeltas(this.conversationId, request.id);
+      } else {
+        const rawDiagnostic = timing.buildDiagnostic({
+          requestId: request.id,
+          conversationId: this.conversationId,
+          messageId: request.message_id,
+          epoch,
+          acceptedAt: request.created_at,
+          claimedAt,
+          finalizedAt,
+          finalizedPerfMs: performance.now(),
+          turnElapsedMs,
+          outcome,
+          abortReason,
+          finalRawError,
+          finalStopReason,
+        });
+        const mergedDiagnostic = saveServerTurnDiagnostic(this.options.db, finalizedAt, request.owner_id, rawDiagnostic);
+        publishTurnDiagnostic(mergedDiagnostic, "finalized", this.options.diagnosticLog);
       }
     }
   }
@@ -830,6 +900,9 @@ export class ConversationRunner {
       touchConversation(this.options.db, now, this.conversationId);
       return true;
     })();
+    if (committed) {
+      this.options.hub.clearDeltas(this.conversationId, request.id);
+    }
     this.options.hub.notifyCommitted(this.conversationId);
     return committed ? now : undefined;
   }
@@ -958,17 +1031,7 @@ function userMessageText(message: { content: unknown }): string {
 }
 
 export interface ClassifiedProviderFailure {
-  category:
-    | "quota_exceeded"
-    | "rate_limited"
-    | "auth_failed"
-    | "model_not_found"
-    | "upstream_unavailable"
-    | "context_too_long"
-    | "content_filtered"
-    | "malformed_tool_call"
-    | "bad_request"
-    | "network_interrupted";
+  category: ProviderFailureCategory;
   notice: string;
 }
 

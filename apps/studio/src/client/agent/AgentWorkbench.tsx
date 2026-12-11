@@ -9,12 +9,12 @@ import {
 } from "./api.js";
 import { useFeedbackDrafts } from "./useFeedbackDrafts.js";
 import { useComposerUploads } from "./useComposerUploads.js";
-import { MarkdownText } from "./markdown.js";
+import { hasReadableMarkdownText, MarkdownText } from "./markdown.js";
 import {
   agentStorageKey, appendNotice, clearDraft, clearReadingView, loadDraft, loadPanelLayout, loadReadingView, mergeArtifacts, mergeConversations, mergeLibraryPicks, mergeMaterialBatches, mergeMessages, mergeProposals, mergeRuns, mergeWorks,
   mergeDraftFrames, saveDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
 } from "./workspace-state.js";
-import type { MessageInput, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary } from "../../shared/agent/generated/contracts.js";
+import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary } from "../../shared/agent/generated/contracts.js";
 import { ProposalCard, runEnded } from "./ProductionCards.js";
 export { ProposalCard } from "./ProductionCards.js";
 import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
@@ -27,6 +27,7 @@ import { ArtifactIcon, ConversationSkeleton, stageOwnedLabel, FrameEmptyPreview,
 import { adminPage, framePageTitle, type FramePage } from "./frame-pages.js";
 import { hydrateReferences } from "./references.js";
 import { ExecutionRecord, TaskProgress } from "./TaskProgress.js";
+import { TurnClientTimingTracker } from "./turn-timing.js";
 import "./agent.css";
 
 // 设置面板、作品库弹层与审阅工作台均按需懒加载：空会话 /agent 首屏不拉取 review-workspace.css 与审阅舞台代码。
@@ -68,6 +69,17 @@ interface ConversationView {
   windowAnchor: { messageId: string; seq: number } | null;
   /** 曾从最新快照页离开且尚未取得终态的排队消息 id，由后台轮询按 id 补读。 */
   queuedOffPage: string[];
+}
+
+interface UploadSendReservation {
+  clickedAt: number;
+  readyAt: number | null;
+}
+
+// 工具可在回合运行中保存成果卡；正式助手正文由回合结束事务写入。
+function hasPersistedReply(message: Message): message is Message & { requestId: string } {
+  return message.role === "assistant" && message.requestId !== null && message.text.length > 0
+    && message.state !== "running" && message.state !== "queued";
 }
 
 const EMPTY_VIEW: ConversationView = {
@@ -170,14 +182,30 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setRevisionCache(revisionStore.remember(id, revisions));
   }, [revisionStore]);
   const [drafts, setDrafts] = useState<Record<string, DraftState> & { new: DraftState }>(() => ({ new: loadDraft("new", storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
-  // 素材上传中允许用户先按发送/Enter 预约「上传完成后自动发送」，按会话隔离。
-  const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, boolean>>({});
+  // 预约按会话隔离。离页或断流后仍可履行预约，null 表示原点击已不能用于本页计时。
+  const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, UploadSendReservation | null>>({});
+  const forgetAutoSendTiming = useCallback((id: string) => {
+    setAutoSendDrafts(current => current[id] ? { ...current, [id]: null } : current);
+  }, []);
   // 流式文本下沉（审计第三阶段）：父级只跟踪回合身份（每回合至多两次状态变更），
   // 增量文本经 sink 进子组件，避免每个 delta 重渲染整个工作台。
   const [streamingRequestId, setStreamingRequestId] = useState<string | null>(null);
   const streamingId = useRef<string | null>(null);
   const streamingSink = useRef<StreamingSink | null>(null);
   const streamingText = useRef("");
+  const [timingTracker] = useState(() => new TurnClientTimingTracker());
+  const bindSubmittedTurnTiming = (
+    commandId: string,
+    convId: string,
+    receipt: RequestReceipt,
+  ) => {
+    if (mounted.current && activeId.current === convId && receipt.replayed === false &&
+      (receipt.state === "queued" || receipt.state === "running")) {
+      timingTracker.bindRequest(commandId, convId, receipt.requestId);
+    } else {
+      timingTracker.forgetCommand(commandId);
+    }
+  };
   const bindStreamingSink = useCallback((sink: StreamingSink) => {
     streamingSink.current = sink;
     // 子组件挂载晚于首个增量时补投当前全文，避免首屏丢字。
@@ -187,7 +215,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const setStreamingRequest = (requestId: string | null) => {
     streamingId.current = requestId;
     setStreamingRequestId(current => current === requestId ? current : requestId);
-    if (requestId === null) streamingSink.current?.clear();
+    if (requestId === null) {
+      streamingText.current = "";
+      streamingSink.current?.clear();
+    }
   };
   // 两种暂态回合过程：不落库，断流或回合结束即消失，不与正式产出合并。
   const [draftPanels, setDraftPanels] = useState<Record<string, ArtifactDraft>>({});
@@ -346,11 +377,18 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
+    const endPage = () => {
+      timingTracker.endPage();
+      forgetAutoSendTiming(activeId.current ?? "new");
+    };
+    window.addEventListener("pagehide", endPage);
     return () => {
       mounted.current = false;
+      window.removeEventListener("pagehide", endPage);
+      timingTracker.endPage();
       if (chatFocusFrame.current !== null) { cancelAnimationFrame(chatFocusFrame.current); chatFocusFrame.current = null; }
     };
-  }, []);
+  }, [timingTracker, forgetAutoSendTiming]);
   const currentDraft = drafts[conversationId ?? "new"] ?? { text: "", targetArtifactId: null, targetRevisionId: null };
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
@@ -398,6 +436,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         anchorPage = await agentApi.anchorMessages(id, windowMode);
       }
       const snapshot = await agentApi.snapshot(id);
+      const snapshotArrivedAt = performance.now();
       if (!mounted.current || reads.current.get(id) !== sequence || viewGeneration.current.token !== generation) return false;
       const known = cache.current.get(id);
       const changedMessages = snapshot.messages.items.filter(message => !known?.messages.some(old => old.id === message.id && old.revision >= message.revision));
@@ -474,6 +513,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       }) : [];
       for (const item of changed) setNotices(current => appendNotice(current, id, item.id));
       if (activeId.current !== id) return true;
+      for (const item of changedMessages) {
+        if (hasPersistedReply(item) && (windowSeq === null || item.createdSequence <= windowSeq)
+          && timingTracker.needsFirstArrival(id, item.requestId, "persisted") && hasReadableMarkdownText(item.text)) {
+          timingTracker.markFirstVisibleArrival(id, item.requestId, item.text.length, "persisted", snapshotArrivedAt);
+        }
+      }
       setView(next);
       const terminal = (requestId: string) => next.requestMessages.some(message => message.requestId === requestId && ["completed", "failed", "stopped"].includes(message.state));
       if (streamingId.current !== null && terminal(streamingId.current)) setStreamingRequest(null);
@@ -532,6 +577,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         : event.kind === "proposal.changed" ? await agentApi.readProposal(event.entityId) : event.kind === "run.changed" ? await agentApi.readRun(event.entityId)
         : event.kind === "work.changed" ? await agentApi.readWork(event.entityId)
         : event.kind === "material.changed" ? await agentApi.readMaterialBatch(event.entityId) : await agentApi.readConversation(id);
+      const entityArrivedAt = performance.now();
       // 后台离页补读允许跨代际落地：它是按事实的和解读取，结果只按 id+版本向前合并
       // （旧版本不覆盖新版本），setView 受 activeId 约束；会话往返（代际 +1）若吞掉该合并，
       // 离页 queued 消息会在重建窗口里丢失且没有重试路径（A' 竞态）。活动 SSE 路径仍受代际守卫。
@@ -589,9 +635,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         if (message.requestId) next.requestMessages = mergeMessages(prior.requestMessages, [message]);
         const windowSeq = prior.windowAnchor?.seq ?? null;
         if (windowSeq === null || (entity as Message).createdSequence <= windowSeq) {
-          next.messages = mergeMessages(prior.messages, [entity as Message]);
+          next.messages = mergeMessages(prior.messages, [message]);
+          if (activeId.current === id && hasPersistedReply(message)
+            && timingTracker.needsFirstArrival(id, message.requestId, "persisted") && hasReadableMarkdownText(message.text)) {
+            timingTracker.markFirstVisibleArrival(id, message.requestId, message.text.length, "persisted", entityArrivedAt);
+          }
         }
         const effective = next.requestMessages.find(item => item.id === message.id);
+        if (effective?.requestId && ["completed", "failed", "stopped"].includes(effective.state) && activeId.current === id) {
+          if (streamingId.current === effective.requestId) setStreamingRequest(null);
+        }
         if (effective?.role === "user" && effective.requestId) {
           if (effective.state === "running") next.activeRequestId = effective.requestId;
           if (effective.state !== "running" && effective.state !== "queued") {
@@ -669,6 +722,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   }, [refreshSnapshot, readEventEntity]);
 
   useEffect(() => {
+    return () => {
+      if (conversationId) timingTracker.abandonConversation(conversationId);
+      forgetAutoSendTiming(conversationId ?? "new");
+    };
+  }, [conversationId, page, timingTracker, forgetAutoSendTiming]);
+
+  useEffect(() => {
     flushDraftSaves();
     cache.current.activate(conversationId);
     setRevisionCache(revisionStore.activate(conversationId));
@@ -730,7 +790,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const contextSequences = new Map<string, number>();
     const live = (requestId: string) => !cache.current.get(id)?.requestMessages.some(message => message.requestId === requestId && ["completed", "failed", "stopped"].includes(message.state));
     setStreamDisconnected(false);
+    const activeOnSubscribe = cache.current.get(id)?.activeRequestId ?? null;
     const subscription = subscribeEvents(id, streamCursor.cursor, {
+      onOpen: () => {
+        if (!disposed && !disconnected && activeId.current === id) timingTracker.markStreamSubscribed(id, activeOnSubscribe);
+      },
       onBusiness: event => {
         if (disposed || disconnected || activeId.current !== id || seen.has(event.eventId)) return;
         seen.add(event.eventId);
@@ -767,9 +831,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         if (delta.sequence <= lastDelta) return;
         lastDelta = delta.sequence;
         deltaText = (delta.replace ? "" : deltaText) + delta.text;
+        if (delta.replace) timingTracker.forgetUnpaintedDelta(delta.requestId);
+        if (timingTracker.needsFirstArrival(id, delta.requestId, "delta") && hasReadableMarkdownText(deltaText)) {
+          timingTracker.markFirstVisibleArrival(id, delta.requestId, delta.text.length, "delta");
+        }
         if (deltaTimer === undefined) deltaTimer = window.setTimeout(() => {
           deltaTimer = undefined;
           if (!disposed && !disconnected && live(deltaRequest)) {
+            if (timingTracker.hasPendingPaint(deltaRequest) && !hasReadableMarkdownText(deltaText)) timingTracker.forgetUnpaintedDelta(deltaRequest);
             if (streamingId.current !== deltaRequest) { streamingId.current = deltaRequest; setStreamingRequestId(deltaRequest); }
             streamingText.current = deltaText;
             streamingSink.current?.push(deltaRequest, deltaText);
@@ -794,13 +863,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         disconnected = true;
         setStreamDisconnected(true);
         window.clearTimeout(deltaTimer);
+        deltaTimer = undefined;
+        timingTracker.handleStreamReset(id);
+        forgetAutoSendTiming(id);
         setStreamingRequest(null); setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setConnectionState("连接已中断，正在重新同步…");
         stopRecovery = recoverSnapshot(() => refreshSnapshot(id, true),
           () => setConnectionState("连接尚未恢复，当前阅读和草稿已保留。可手动重连；网络恢复后也会再试。"));
       },
     });
-    return () => { disposed = true; subscription.close(); stopRecovery?.(); window.clearTimeout(deltaTimer); };
-  }, [conversationId, streamCursor, refreshSnapshot, readEventEntity]);
+    return () => {
+      disposed = true;
+      subscription.close();
+      stopRecovery?.();
+      window.clearTimeout(deltaTimer);
+      if (!disconnected) timingTracker.abandonConversation(id);
+    };
+  }, [conversationId, streamCursor, refreshSnapshot, readEventEntity, timingTracker, forgetAutoSendTiming]);
 
   const selectedRevision = selection ? revisionCache[`${selection.artifactId}:${selection.revisionId}`] : undefined;
   // 预览身份是固定修订，读取结果只进入不可变缓存；新 head 不改变正在看的版本。
@@ -978,9 +1056,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const hasSelectedFiles = pendingFiles.some(job => job.phase === "selected");
   const hasFailedFiles = pendingFiles.some(job => job.phase === "failed");
   const onlyUploadingPending = pendingFiles.length > 0 && pendingFiles.every(job => job.phase === "uploading" || job.phase === "queued");
-  const autoSendArmed = Boolean(autoSendDrafts[draftId]);
+  const autoSendReservation = autoSendDrafts[draftId];
+  const autoSendArmed = autoSendReservation !== undefined;
   const disarmAutoSend = (id: string) => setAutoSendDrafts(current => {
-    if (!current[id]) return current;
+    if (current[id] === undefined) return current;
     const next = { ...current };
     delete next[id];
     return next;
@@ -1003,8 +1082,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       return { ...current, [created.id]: draft, new: { text: "", targetArtifactId: null, targetRevisionId: null } };
     });
     setAutoSendDrafts(current => {
-      if (!current.new) return current;
-      const next = { ...current, [created.id]: true };
+      if (current.new === undefined) return current;
+      const next = { ...current, [created.id]: current.new };
       delete next.new;
       return next;
     });
@@ -1166,8 +1245,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     reviewInFlight.current.add(busy);
     setReviewBusyKeys(current => [...current, busy]);
     try {
+      timingTracker.markSubmitStart(command.commandId, id);
       const receipt = await agentApi.sendMessages(id, command);
-      if (receipt.state === "queued" || receipt.state === "running") setReviewReceipts(current => ({ ...current, [busy]: receipt.requestId }));
+      bindSubmittedTurnTiming(command.commandId, id, receipt);
+      if (receipt.state === "queued" || receipt.state === "running") {
+        setReviewReceipts(current => ({ ...current, [busy]: receipt.requestId }));
+      }
       try { localStorage.removeItem(storageKey); } catch { /* 受理成功不因存储不可用变成发送失败。 */ }
       await Promise.all([
         readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId }),
@@ -1175,6 +1258,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       ]);
       return true;
     } catch (error) {
+      timingTracker.forgetCommand(command.commandId);
       // 4xx 说明请求本身被拒（稿已前进/条目状态变化等），丢弃原命令；结果未知时保留以便原请求重试。
       if (error instanceof AgentApiError && error.payload.status < 500) localStorage.removeItem(storageKey);
       if (activeId.current === id) setActionError(error instanceof Error ? error.message : failureHint);
@@ -1201,14 +1285,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       { kind: "standalone_artifact", artifactId: artifact.id, revisionId: revision.revisionId, action: "approve" },
       "认可结果未确认，可重试。");
 
-  const sendMessage = async (mode: "new" | "steer" = "new", retry = false) => {
+  const sendMessage = async (mode: "new" | "steer" = "new", retry = false,
+    attachmentTiming?: { clickedAt: number; readyAt: number } | null) => {
     if (sendingNow || sending.current.has(conversationId ?? "new")) return;
     if (skillMutation) { setActionError("Skill 目录正在更新，完成后再发送。聊天草稿已保留。"); return; }
     const draft = currentDraft;
     if (!retry && mode === "new" && pendingFiles.length > 0) {
       if (onlyUploadingPending && (draft.text.trim() || draft.uploads?.length) && !(conversationId && pendingSend[conversationId])) {
         setActionError("");
-        setAutoSendDrafts(current => (current[draftId] ? current : { ...current, [draftId]: true }));
+        const reservation = streamDisconnected ? null : { clickedAt: performance.now(), readyAt: null };
+        setAutoSendDrafts(current => current[draftId] === undefined ? { ...current, [draftId]: reservation } : current);
         return;
       }
       if (hasSelectedFiles && draft.text.trim()) {
@@ -1220,6 +1306,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     }
     if (!retry && ((!draft.text.trim() && !(mode === "new" && draft.uploads?.length))
       || (conversationId && pendingSend[conversationId]))) return;
+    const submitAt = performance.now();
+    const originGeneration = viewGeneration.current.token;
     // 用户提交瞬间预热审阅舞台与 review-workspace.css，不阻塞首屏 /agent 打开，但在首个交付前就绪。
     preloadWorkStageSurface();
     let id = conversationId;
@@ -1262,7 +1350,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       try { localStorage.removeItem(agentStorageKey("send", id, storageOwner)); } catch { /* 缓存清理不改变服务端回执。 */ }
     };
     try {
+      // 欢迎页建会话也是本次等待的一部分。若期间已转去其他会话，旧点击失效。
+      if (command.mode === "new" && attachmentTiming !== null && mounted.current && activeId.current === id &&
+        (viewGeneration.current.token === originGeneration ||
+          (conversationId === null && viewGeneration.current.id === id && viewGeneration.current.token === originGeneration + 1))) {
+        timingTracker.markSubmitStart(command.commandId, id, submitAt, attachmentTiming);
+      }
       const receipt = await agentApi.sendMessages(id, command);
+      if (command.mode === "new") bindSubmittedTurnTiming(command.commandId, id, receipt);
       forget();
       // 原型约定：指定 Skill 只用于下一条请求。new 被服务端明确接收后恢复自动选择；
       // 结果未知或明确未受理时不消费（原请求仍带当时 skillId），steer 不携带也不消费。
@@ -1292,6 +1387,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       // 从定位窗口发出的新消息晚于锚点，不进当前窗口；发完即回到最新窗口看到自己的消息。
       if (view.windowAnchor && activeId.current === id) navigate(`/agent/${encodeURIComponent(id)}`);
     } catch (error) {
+      if (command.mode === "new") timingTracker.forgetCommand(command.commandId);
       if (error instanceof AgentApiError && error.payload.status < 500) forget();
       if (activeId.current === id) setActionError(error instanceof Error ? error.message : "发送结果未确认，请重试上次发送。");
     } finally { sending.current.delete(id); setSendingNow(false); }
@@ -1340,11 +1436,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     } catch { /* 存储不可用时仍可发送本次请求。 */ }
     setActionError(""); sending.current.add(id); setSendingNow(true);
     try {
+      timingTracker.markSubmitStart(command.commandId, id);
       const receipt = await agentApi.sendMessages(id, command);
+      bindSubmittedTurnTiming(command.commandId, id, receipt);
       try { localStorage.removeItem(storageKey); } catch { /* 回执已明确，不改变用户草稿。 */ }
       await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
       return true;
     } catch (error) {
+      timingTracker.forgetCommand(command.commandId);
       if (error instanceof AgentApiError && error.payload.status < 500) {
         try { localStorage.removeItem(storageKey); } catch { /* 拒绝原因仍按原样显示。 */ }
       }
@@ -1370,9 +1469,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     };
     setActionError(""); sending.current.add(id); setSendingNow(true);
     try {
+      timingTracker.markSubmitStart(command.commandId, id);
       const receipt = await agentApi.sendMessages(id, command);
+      bindSubmittedTurnTiming(command.commandId, id, receipt);
       await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
     } catch (error) {
+      timingTracker.forgetCommand(command.commandId);
       if (activeId.current === id) setActionError(error instanceof Error ? error.message : "重试本轮失败，请稍后再试。");
     } finally { sending.current.delete(id); setSendingNow(false); }
   };
@@ -1649,13 +1751,21 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const canSend = model?.availability === "configured";
   // 预约了「上传完成后自动发送」的当前会话，在待上传队列清零且全部入库后自动触发发送。
   useEffect(() => {
-    if (!autoSendArmed || pendingFiles.length > 0) return;
-    if (!canSend || Boolean(skillMutation) || sendingNow || (conversationId && pendingSend[conversationId])) return;
+    if (autoSendReservation === undefined || pendingFiles.length > 0) return;
+    const attachmentTiming = autoSendReservation === null ? null : {
+      clickedAt: autoSendReservation.clickedAt, readyAt: autoSendReservation.readyAt ?? performance.now(),
+    };
+    if (!canSend || Boolean(skillMutation) || sendingNow || (conversationId && pendingSend[conversationId])) {
+      if (attachmentTiming && autoSendReservation?.readyAt === null) {
+        setAutoSendDrafts(current => current[draftId] === autoSendReservation ? { ...current, [draftId]: attachmentTiming } : current);
+      }
+      return;
+    }
     disarmAutoSend(draftId);
     if (currentDraft.text.trim() || currentDraft.uploads?.length) {
-      void sendMessage("new");
+      void sendMessage("new", false, page === "chat" ? attachmentTiming : null);
     }
-  }, [autoSendArmed, pendingFiles.length, draftId, canSend, skillMutation, sendingNow, conversationId, pendingSend, currentDraft.text, currentDraft.uploads?.length]);
+  }, [autoSendReservation, pendingFiles.length, draftId, canSend, skillMutation, sendingNow, conversationId, pendingSend, currentDraft.text, currentDraft.uploads?.length, page]);
   const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(conversationId && pendingSend[conversationId]) || Boolean(view.activeRequestId);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
@@ -1708,7 +1818,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   // 窄屏下任何"单件内容占据工作区"的形态（总览、单产物、制作记录、素材批次）都收进抽屉式对话，保证右侧内容不与输入框抢高度。
   const compactWork = narrow && (workMode || Boolean(openArtifactHead) || Boolean(inspectedRun) || Boolean(openBatchId));
   const chatHidden = compactWork ? !chatDrawer : focusPreview;
+  const chatVisible = page === "chat" && !chatHidden;
   chatHiddenRef.current = chatHidden;
+  // 回合可在流式节流前落库。正文到达计时独立于可见性，抽屉重开后等实际渲染机会。
+  useEffect(() => {
+    if (!chatVisible) return;
+    const pending = view.messages.filter(hasPersistedReply)
+      .filter(item => timingTracker.hasPendingPaint(item.requestId) && hasReadableMarkdownText(item.text));
+    if (!pending.length) return;
+    const frame = requestAnimationFrame(() => {
+      if (chatScroll.current?.closest("[inert], [hidden]") !== null) return;
+      for (const item of pending) timingTracker.markFirstPainted(item.requestId);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [view.messages, chatVisible, timingTracker]);
   const cancelPendingChatFocus = () => {
     if (chatFocusFrame.current !== null) {
       cancelAnimationFrame(chatFocusFrame.current);
@@ -1966,7 +2089,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   </div>)}
                 </div>
               </div>)}
-              {streamingRequestId ? <StreamingMessage bind={bindStreamingSink} onGrow={keepChatPinned} /> : null}
+              {streamingRequestId ? <StreamingMessage bind={bindStreamingSink} onGrow={keepChatPinned} visible={chatVisible} timingTracker={timingTracker} /> : null}
             </div>
             {/* 锚点紧贴消息滚动区底边：无论下方进展条、附件条或输入框多高，按钮只向上悬浮，不侵入输入区。 */}
             {unseenMessages && !view.windowAnchor ? <div className="agent-new-messages-anchor"><button className="agent-new-messages" type="button" onClick={() => { pinnedBottom.current = true; setUnseenMessages(false); if (chatScroll.current) chatScroll.current.scrollTop = chatScroll.current.scrollHeight; }}>回到最新消息 ↓</button></div> : null}
@@ -2307,13 +2430,31 @@ interface StreamingSink {
   push: (requestId: string, text: string) => void;
   clear: () => void;
 }
-function StreamingMessage({ bind, onGrow }: { bind: (sink: StreamingSink) => () => void; onGrow: () => void }) {
+function StreamingMessage({
+  bind,
+  onGrow,
+  visible,
+  timingTracker,
+}: {
+  bind: (sink: StreamingSink) => () => void;
+  onGrow: () => void;
+  visible: boolean;
+  timingTracker: TurnClientTimingTracker;
+}) {
+  const row = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<{ requestId: string; text: string } | null>(null);
   useEffect(() => bind({
     push: (requestId, text) => setState(current => current?.requestId === requestId && current.text === text ? current : { requestId, text }),
     clear: () => setState(null),
   }), [bind]);
   useEffect(() => { if (state) onGrow(); }, [state, onGrow]);
+  useEffect(() => {
+    if (!visible || !state || !timingTracker.hasPendingPaint(state.requestId) || !hasReadableMarkdownText(state.text)) return;
+    const frame = requestAnimationFrame(() => {
+      if (row.current?.closest("[inert], [hidden]") === null) timingTracker.markFirstPainted(state.requestId);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [state, visible, timingTracker]);
   if (!state) return null;
-  return <div className="agent-message assistant streaming" data-testid="streaming-message"><span className="agent-assistant-avatar">F</span><div className="agent-message-content"><span className="agent-author">Frame</span><MarkdownText text={state.text || "正在想…"} /></div></div>;
+  return <div ref={row} className="agent-message assistant streaming" data-testid="streaming-message"><span className="agent-assistant-avatar">F</span><div className="agent-message-content"><span className="agent-author">Frame</span><MarkdownText text={state.text || "正在想…"} /></div></div>;
 }

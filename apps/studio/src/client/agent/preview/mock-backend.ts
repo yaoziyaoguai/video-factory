@@ -1566,6 +1566,9 @@ function snapshotOf(state: MockState): Snapshot {
 
 const REPLY_SCRIPT = "收到。这一版的重点我会放在：先固定你要的节奏，再按画面与声音分别核对通道。你可以直接在右侧审阅双区查看最新草稿，或在提案卡里自由切换 Colab LTX-2.5、Flow Veo 3.1 与 Seedance 2.0 对比报价。";
 
+const activePreviewDeltaSegments = new Map<string, { requestId: string; messageId: string; lastSequence: number; text: string }>();
+const previewClientTimings = new Map<string, unknown>();
+
 class MockEventSource {
   static instances: MockEventSource[] = [];
   readonly url: string;
@@ -1580,6 +1583,21 @@ class MockEventSource {
     const existing = this.listeners.get(type) ?? new Set();
     existing.add(listener);
     this.listeners.set(type, existing);
+    if (type === "text.delta" && !this.closed) {
+      const convMatch = /\/conversations\/([^/]+)\/events/.exec(this.url);
+      const active = convMatch ? activePreviewDeltaSegments.get(decodeURIComponent(convMatch[1]!)) : undefined;
+      if (active && active.text.length > 0) {
+        listener({
+          data: JSON.stringify({
+            requestId: active.requestId,
+            messageId: active.messageId,
+            sequence: active.lastSequence,
+            text: active.text,
+            replace: true,
+          } satisfies TextDelta),
+        });
+      }
+    }
   }
   close(): void { this.closed = true; }
   emit(type: string, data: unknown): void {
@@ -1623,7 +1641,15 @@ function driveReply(conversationId: string, requestId: string, userMessageId: st
   const chunks = REPLY_SCRIPT.match(/.{1,14}/gu) ?? [];
   chunks.forEach((chunk, index) => {
     schedule(400 + index * 110, () => {
-      const delta: TextDelta = { requestId, messageId: "pending", sequence: index + 1, text: chunk, replace: index === 0 };
+      const sequence = index;
+      const delta: TextDelta = { requestId, messageId: "pending", sequence, text: chunk, replace: index === 0 };
+      const existing = activePreviewDeltaSegments.get(conversationId);
+      if (index === 0 || !existing || existing.requestId !== requestId) {
+        activePreviewDeltaSegments.set(conversationId, { requestId, messageId: "pending", lastSequence: sequence, text: chunk });
+      } else {
+        existing.text += chunk;
+        existing.lastSequence = sequence;
+      }
       activeStreamFor(conversationId)?.emit("text.delta", delta);
     });
   });
@@ -1636,8 +1662,11 @@ function driveReply(conversationId: string, requestId: string, userMessageId: st
     }
     state.messages = [...state.messages, message({ id: replyId, role: "assistant", requestId, text: REPLY_SCRIPT, revision: 2 })];
     if (state.activeRequestId === requestId) state.activeRequestId = null;
-    emitBusiness(conversationId, "message.changed", userMessageId, 2);
+    if (activePreviewDeltaSegments.get(conversationId)?.requestId === requestId) {
+      activePreviewDeltaSegments.delete(conversationId);
+    }
     emitBusiness(conversationId, "message.changed", replyId, 2);
+    emitBusiness(conversationId, "message.changed", userMessageId, 2);
   });
 }
 
@@ -2381,16 +2410,19 @@ function route(method: string, url: string, body: unknown): RouteResult | null {
     if (action === "works" && method === "GET") return ok(emptyPage(state.works) satisfies WorkPage);
   }
 
-  // Stop request
+  // Stop request & request diagnostics
   const stopMatch = /^\/api\/agent\/v1\/requests\/([^/]+)\/stop$/.exec(path);
   if (method === "POST" && stopMatch) {
     const requestId = decodeURIComponent(stopMatch[1]!);
-    for (const state of states.values()) {
+    for (const [convId, state] of states.entries()) {
       const target = state.messages.find(item => item.requestId === requestId);
       if (target) {
         target.state = "stopped";
         target.revision += 1;
         state.activeRequestId = null;
+        if (activePreviewDeltaSegments.get(convId)?.requestId === requestId) {
+          activePreviewDeltaSegments.delete(convId);
+        }
         return {
           status: 202,
           body: {
@@ -2402,6 +2434,35 @@ function route(method: string, url: string, body: unknown): RouteResult | null {
             runId: null,
           } satisfies RequestReceipt,
         };
+      }
+    }
+    return notFound();
+  }
+  const clientTimingMatch = /^\/api\/agent\/v1\/requests\/([^/]+)\/client-timing$/.exec(path);
+  if (method === "POST" && clientTimingMatch) {
+    const requestId = decodeURIComponent(clientTimingMatch[1]!);
+    if (!previewClientTimings.has(requestId)) {
+      previewClientTimings.set(requestId, body);
+    }
+    return ok({ recorded: true });
+  }
+  const requestDiagMatch = /^\/api\/agent\/v1\/requests\/([^/]+)\/diagnostics$/.exec(path);
+  if (method === "GET" && requestDiagMatch) {
+    const requestId = decodeURIComponent(requestDiagMatch[1]!);
+    for (const state of states.values()) {
+      const target = state.messages.find(item => item.requestId === requestId);
+      if (target) {
+        return ok({
+          diagnostic: {
+            requestId,
+            conversationId: state.conversation.id,
+            messageId: target.id,
+            epoch: 1,
+            outcome: target.state === "stopped" ? "stopped" : target.state === "failed" ? "failed" : "completed",
+            client: previewClientTimings.get(requestId) ?? null,
+          },
+          readable: `[frame.turn.diagnostic] req=${requestId} conv=${state.conversation.id} outcome=${target.state}`,
+        });
       }
     }
     return notFound();
