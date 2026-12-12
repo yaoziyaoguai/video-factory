@@ -4609,7 +4609,12 @@ it.each([
   await screen.findByText(oldReply.text);
   if (hidden) fireEvent.click(await screen.findByRole("button", { name: "展开对话" }));
   const composer = screen.getByRole("textbox", { name: "消息输入" });
-  const stream = FakeEventSource.instances.find(item => !item.closed)!;
+  // 历史消息可先于订阅显示。先确认本会话的连接存在，再冻结计时并发出首帧。
+  const stream = await waitFor(() => {
+    const active = FakeEventSource.instances.find(item => !item.closed && item.url.includes(conversation.id));
+    expect(active).toBeDefined();
+    return active!;
+  });
   const reports = () => calls.filter(call => call.url.endsWith("/client-timing"));
   const frameOpportunity = () => act(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
   let sequence = 0;
