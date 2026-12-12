@@ -2892,6 +2892,54 @@ describe("本地素材与冻结画面参考", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
+  it.each(["继续输入", "预约发送", "别页改写"] as const)("欢迎页确认上传后，创建回执未到时%s", async scenario => {
+    const created = conversationFixture("u-welcome-late", "上传绑定的对话");
+    const calls = installWorkbenchRoutes({ conversations: [], snapshots: { [created.id]: snapshotFixture(created) }, onRequest: (url, call) => {
+      if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { messageId: "sent-file", requestId: "req-file" } };
+      return null;
+    } });
+    let finish!: () => void;
+    const create = vi.spyOn(agentApi, "createConversation").mockImplementation(() => new Promise(resolve => { finish = () => resolve(created); }));
+    const upload = vi.spyOn(agentApi, "uploadFile").mockResolvedValue({ conversation: { ...created, revision: 2 }, attachment });
+    renderAt("/agent");
+    const composer = await screen.findByRole("textbox", { name: "消息输入" });
+    await userEvent.upload(screen.getByLabelText("选择本地素材"), new File(["camera"], attachment.facts.fileName, { type: attachment.mimeType }));
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const prompt = "只留倒咖啡的镜头";
+    fireEvent.change(composer, { target: { value: "只留" } });
+    fireEvent.change(composer, { target: { value: prompt } });
+    if (scenario !== "继续输入") {
+      await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+      if (scenario === "预约发送") await waitFor(() => expect(loadDraft("new")?.text).toBe(prompt));
+    }
+    const sent = () => calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+    if (scenario === "别页改写") saveDraft("new", { draftSendId: "from-another-tab", text: "别页草稿", targetRevisionId: null, targetArtifactId: null });
+    await act(async () => finish());
+    if (scenario === "别页改写") {
+      expect(await screen.findByText(/首页草稿已变更/)).toBeVisible();
+      fireEvent(window, new Event("pagehide"));
+      expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue(prompt);
+      expect(loadDraft("new")?.text).toBe("别页草稿");
+      expect(loadDraft("new")?.pendingUploads).toHaveLength(1);
+      expect(upload).not.toHaveBeenCalled();
+      expect(sent()).toHaveLength(0);
+      return;
+    }
+    expect(upload).toHaveBeenCalledOnce();
+    expect(upload.mock.calls[0]![0]).toBe(created.id);
+    if (scenario === "继续输入") {
+      expect(sent()).toHaveLength(0);
+      expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue(prompt);
+      expect(loadDraft(created.id)?.uploads).toEqual([attachment]);
+      await userEvent.click(screen.getByRole("button", { name: "发送" }));
+    }
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0]).toMatchObject({ url: `/api/agent/v1/conversations/${created.id}/messages`, body: { text: prompt, uploads: [attachment.source] } });
+    expect(create).toHaveBeenCalledOnce();
+    expect(loadDraft("new")).toBeNull();
+  });
+
   it("授权前不上传；真实进度、切换会话时的回执、仅附件发送及历史首帧", async () => {
     const a = conversationFixture("u-a", "剪辑会话"), b = conversationFixture("u-b", "另一会话");
     const snap = snapshotFixture(a);

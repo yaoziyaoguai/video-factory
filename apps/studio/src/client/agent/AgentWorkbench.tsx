@@ -1211,7 +1211,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       const base = current[id] ?? loadDraftText(id, storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null };
       const patch = typeof update === "function" ? update(base) : update;
       if (patch === null) return current;
-      const next = { ...base, ...patch, draftSendId };
+      // 首页已确认的上传用草稿 ID 建会话。绑定前还没有发送命令，继续打字应沿用这次创建身份。
+      const bindingId = id === "new" && uploadsEntriesRef.current.some(
+        job => job.owner === "new" && job.phase === "queued" && !job.controller.signal.aborted,
+      ) ? base.draftSendId : undefined;
+      const next = { ...base, ...patch, draftSendId: bindingId ?? draftSendId };
       if (immediate) {
         cancelDraftSave(id);
         saveComposerDraft(id, next, storageOwner);
@@ -1303,12 +1307,18 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setActionError("");
     uploads.stage(draftId, files);
   };
-  const createDraftConversation = async (sendId: string) => {
+  const createDraftConversation = async (sendId: string, forUpload = false) => {
     const linked = welcomeConversation(sendId, storageOwner);
     const created = linked === null ? await agentApi.createConversation("新的会话", sendId) : await agentApi.readConversation(linked);
     const savedWelcome = loadEditableDraft("new", storageOwner);
     const localMatches = (draftsRef.current.new.draftSendId ?? legacyDraftSendId) === sendId;
     const move = localMatches && (savedWelcome === null || savedWelcome.draftSendId === sendId);
+    if (forUpload && !move) {
+      // 保留本页输入，但不让延迟保存或离页刷新覆盖别页的新稿。
+      if (localMatches) cancelDraftSave("new");
+      disarmAutoSend("new");
+      throw new Error("首页草稿已变更，已暂停上传。本页文字尚未保存，请核对其他标签页，编辑本页文字后重试。");
+    }
     bindWelcomeConversation(sendId, created.id, storageOwner);
     if (move) {
       moveDraftUploads("new", created.id, storageOwner);
@@ -1335,7 +1345,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     return created;
   };
   const getUploadConversation = () => conversationId ? agentApi.readConversation(conversationId)
-    : createDraftConversation(draftsRef.current.new.draftSendId ?? legacyDraftSendId);
+    : createDraftConversation(draftsRef.current.new.draftSendId ?? legacyDraftSendId, true);
   const confirmUploads = () => {
     if (!ownsComposer()) return;
     preloadWorkStageSurface();
