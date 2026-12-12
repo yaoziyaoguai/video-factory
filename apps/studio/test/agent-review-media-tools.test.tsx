@@ -39,6 +39,26 @@ function tools() {
 }
 
 describe("3.3 字幕与重剪", () => {
+  it.each([false, true])("实拍建议按本版是否经过画面精选显示核对提示，semantic=%s", async semantic => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(agentApi, "listEdits").mockResolvedValue({items:[{
+      id:"scene", workId:work.id, revision:2, mode:"highlights", goal:"只留咖啡杯", targetMs:5000, state:"ready",
+      createdAt:revision.createdAt, updatedAt:revision.createdAt, stage:"等待确认选段", sentCalls:1,
+      model:{providerId:"fixture",modelId:"vision-test",configurationRevisionId:"rev",connectionId:"connection"},
+      sources:[{ref:source,name:"手冲",blobId:"raw",previewBlobId:"preview",digest:revision.digest,durationMs:5000,hasAudio:false}],
+      decision:{revision:2,plan:{artifactId:"plan",revisionId:"p2"},order:["a"],captions:[],semantic,durationMs:5000,summary:"核对剪点",
+        items:[{id:"a",slot:0,startMs:0,endMs:5000,reason:"建议",label:"镜头",kind:"scene",locked:false}]},
+    }]});
+    render(<EditSuggestions conversation="conversation" revision="2" artifacts={[]} revisions={{}} runs={[]} openArtifact={vi.fn()} openRun={vi.fn()} />);
+    await screen.findByText("核对剪点");
+    if (semantic) {
+      expect(screen.queryByText(/画质初筛/)).toBeNull();
+      expect(screen.getByText(/缩略图.*动作衔接/)).toBeInTheDocument();
+    } else {
+      expect(screen.getByText(/画质初筛/)).toBeInTheDocument();
+    }
+    expect(screen.getByRole("button",{name:"确认这版并剪辑"})).toBeInTheDocument();
+  });
   it("未定位的事项能直接聚焦和选中对应关键词，回放不确认也不触发模型", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();

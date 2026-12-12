@@ -901,6 +901,10 @@ export class FlowMediaPort implements MediaExecutionPort {
             && [400, 401, 403, 422].includes(error.status)
             && (error.state === "auth_required" || (error.code !== null && PRE_SUBMIT_GATE_CODES.has(error.code))));
         if (isProvenPreSubmit) {
+          if (error.code === "CAPABILITY_UNAVAILABLE" && error.notSubmitted === true) {
+            return this.preRefusal(input.attemptId,
+              "Flow 网页暂时无法按这组设置制作，尚未发起生成。可以在对话里要求重新核价，确认新提案后再制作。");
+          }
           return this.preRefusal(input.attemptId, `Flow 云端浏览器未发起生成：${error.message}`);
         }
         return this.observations.unstableUnknown(

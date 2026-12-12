@@ -2052,9 +2052,12 @@ class OfficialFlowUiDriver:
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
 
     def _press_escape(self, *, not_submitted: bool = True) -> None:
+        self._press_key("Escape", not_submitted=not_submitted)
+
+    def _press_key(self, key: str, *, not_submitted: bool) -> None:
         try:
             subprocess.run(
-                ["xdotool", "key", "--clearmodifiers", "Escape"],
+                ["xdotool", "key", "--clearmodifiers", key],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=self._ui_env(),
@@ -2401,7 +2404,7 @@ class OfficialFlowUiDriver:
             cur = self._snapshot(not_submitted=not_submitted)
             cur_route = _project_route(cur)
             if cur_route is not None and cur_route[0] == project_id and cur_route[1] is None:
-                return cur
+                return self._dismiss_whats_new_modal(cur, channel="flow_video", not_submitted=not_submitted)
             if _extract_observed_balance(cur) is not None:
                 return cur
             if time.monotonic() >= deadline:
@@ -2547,23 +2550,19 @@ class OfficialFlowUiDriver:
         if channel != "flow_video":
             return snap
 
-        def _is_whats_new_modal(cur_snap: Mapping[str, Any]) -> bool:
+        def _announcement_only(cur_snap: Mapping[str, Any]) -> bool:
             raw_texts = [t.strip().lower() for t in cur_snap.get("texts", []) if isinstance(t, str) and t.strip()]
-            text_set = set(raw_texts)
-            has_zh = "最新资讯" in text_set and "更新日志" in text_set
-            has_en = "what's new" in text_set and "changelog" in text_set
-            if not (has_zh or has_en):
-                return False
-            joined = " ".join(raw_texts)
+            controls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
+            joined = " ".join(raw_texts + [str(c.get("name", "")).lower() for c in controls])
             if any(
                 kw in joined
                 for kw in (
                     "sign in", "password", "payment", "billing", "subscribe",
-                    "terms of service", "登录", "密码", "付款", "订阅", "购买", "服务条款",
+                    "terms", "privacy policy", "consent", "accept", "agree",
+                    "登录", "密码", "付款", "订阅", "购买", "条款", "同意", "授权", "隐私政策",
                 )
             ):
                 return False
-            controls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
             # 若工作台输入区已可直接编辑，说明当前并非阻塞性公告浮层。
             if any(c.get("role") in ("entry", "text") and "editable" in c.get("states", []) for c in controls):
                 return False
@@ -2577,7 +2576,7 @@ class OfficialFlowUiDriver:
             self._click_control(ctrl, not_submitted=not_submitted)
 
         for _ in range(6):
-            if not _is_whats_new_modal(snap):
+            if not _announcement_only(snap):
                 return snap
             buttons = [
                 c
@@ -2586,6 +2585,15 @@ class OfficialFlowUiDriver:
                 and c.get("role") in ("button", "push button")
                 and "enabled" in c.get("states", [])
             ]
+            text_set = {t.strip().casefold() for t in snap.get("texts", []) if isinstance(t, str)}
+            names = {str(c.get("name", "")).strip().casefold() for c in buttons}
+            if _project_route(snap) and names in ({"查看所有更新日志", "开始使用"}, {"view all updates", "get started"}):
+                # 从成片详情返回后，新版公告可能只有两个按钮。只按 Esc，不执行“开始使用”。
+                self._press_escape(not_submitted=not_submitted)
+                time.sleep(0.4)
+                return self._snapshot(not_submitted=not_submitted)
+            if not ({"最新资讯", "更新日志"} <= text_set or {"what's new", "changelog"} <= text_set):
+                return snap
             label_of = lambda c: " ".join(
                 part for part in (str(c.get("name") or "").strip(), str(c.get("text") or "").strip()) if part
             ).lower()
@@ -3070,6 +3078,39 @@ class OfficialFlowUiDriver:
             out[entry.name] = (st.st_ino, st.st_size, st.st_mtime_ns)
         return out
 
+    def _recover_stalled_video_download(
+        self, attempt_id: str, editor: str, prompt: str, before: Mapping[str, tuple[int, int, int]],
+    ) -> None:
+        meta = self._load_attempt_meta(attempt_id)
+        if not meta or not meta.get("submitted") or meta.get("staged_media_path") or meta.get("download_reloaded"):
+            return
+        project, asset = meta.get("project_id"), meta.get("verified_asset_id")
+        if (not project or not asset or not meta.get("verified_tile_id")
+                or editor != f"flow.google.com/project/{project}/edit/{asset}"):
+            return
+        if not meta.get("download_stalled"):
+            self._save_attempt_meta(attempt_id, {**meta, "download_stalled": True})
+            return
+
+        # 下载按钮多次超时才刷新一次原详情页。下一次查询仍须重新核对归属和原始尺寸。
+        snap = self._snapshot(not_submitted=False)
+        if _project_route(snap) != (project, asset) or not snap.get("eight_seconds"):
+            return
+        if prompt not in snap.get("history_texts", []) or meta.get("task_id") != f"tile-{hashlib.sha256(prompt.encode()).hexdigest()[:16]}-1":
+            return
+        for ctrl in snap.get("controls", []):
+            states = set(ctrl.get("states", []))
+            if {"focused", "editable"} <= states or ctrl.get("in_menu"):
+                return
+            if "multi line" in states and str(ctrl.get("text", "")).strip(" \n\t\ufffc\u200b"):
+                return
+        if any(re.search("正在下载|下载中|downloading", t, re.I) for t in snap.get("texts", []) if isinstance(t, str)):
+            return
+        if self._snapshot_browser_downloads() != before:
+            return
+        self._save_attempt_meta(attempt_id, {**meta, "download_reloaded": True})
+        self._press_key("ctrl+r", not_submitted=False)
+
     def _download_bound_card_to_output_dir(
         self,
         *,
@@ -3077,6 +3118,7 @@ class OfficialFlowUiDriver:
         output_dir: pathlib.Path,
         attempt_id: str,
         channel: str,
+        verified_prompt: str | None = None,
     ) -> tuple[pathlib.Path, str]:
         """Trigger download strictly from the bound card's control and move the resulting file into `output_dir`."""
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -3116,6 +3158,10 @@ class OfficialFlowUiDriver:
                         break
 
         if captured is None or not captured.is_file():
+            if (channel == "flow_video" and chosen.get("verified_editor") and verified_prompt and captured is None
+                    and not any(name.endswith((".crdownload", ".part", ".tmp")) for name in before)
+                    and self._snapshot_browser_downloads() == before):
+                self._recover_stalled_video_download(attempt_id, chosen["verified_editor"], verified_prompt, before)
             raise UiDriverError("MEDIA_UNAVAILABLE", not_submitted=False)
 
         ext = captured.suffix.lower()
@@ -3711,6 +3757,7 @@ class OfficialFlowUiDriver:
                 output_dir=req.output_dir,
                 attempt_id=req.attempt_id,
                 channel=req.channel,
+                verified_prompt=req.prompt,
             )
             if meta_record is not None:
                 meta_record["staged_media_path"] = str(staged_path)

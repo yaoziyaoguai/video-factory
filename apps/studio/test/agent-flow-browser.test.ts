@@ -23,6 +23,7 @@ import { AgentError } from "../src/server/agent/errors.js";
 import { EventHub } from "../src/server/agent/event-log.js";
 import {
   FlowBrowserUdsClient,
+  FlowSidecarHttpError,
   FlowMediaPort,
   flowQuoteInputDigest,
   type FlowBrowserClient,
@@ -513,6 +514,22 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     };
     return { dir, runtime, flowClient, clock, prompts, ownerId, conversationId, spec };
   }
+
+  it("网页核价后明确拒绝提交，说明可以重新核价，不自行重复申请", async t => {
+    const { runtime, flowClient, ownerId, conversationId, spec } = await offlineVideo(t);
+    let calls = 0;
+    flowClient.createTask = async () => {
+      calls++;
+      throw new FlowSidecarHttpError("submit", 422, "CAPABILITY_UNAVAILABLE", "failed", true);
+    };
+    const { proposal } = await runtime.service.prepareProposal(ownerId, conversationId, { commandId: "cmd-quote", spec });
+    const { run } = runtime.service.acceptProposal(ownerId, proposal.id, { commandId: "cmd-accept", proposalDigest: proposal.digest });
+    const settled = await runUntilTerminal(runtime, run.id);
+    assert.equal(settled.state, "failed");
+    assert.match(settled.issue?.message ?? "", /尚未发起生成.*重新核价/);
+    assert.equal(settled.outputRevisions.length, 0);
+    assert.equal(calls, 1);
+  });
 
   it("无声提案收到有声原片时保留原始摘要校验，只登记独立无声文件，不重复请求", async t => {
     const { dir, runtime, flowClient, ownerId, conversationId, spec } = await offlineVideo(t);

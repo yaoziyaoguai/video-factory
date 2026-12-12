@@ -4478,6 +4478,12 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         no_click.assert_not_called()
 
     def test_detail_download_returns_to_project_grid_for_balance_after(self) -> None:
+        self._check_grid_balance(announcement_visible=False)
+
+    def test_detail_download_closes_new_release_notes_before_balance(self) -> None:
+        self._check_grid_balance(announcement_visible=True)
+
+    def _check_grid_balance(self, *, announcement_visible: bool) -> None:
         from scripts.flow_browser_contract import UiQueryRequest
         from scripts.test_flow_browser_p0 import copy_sample_mp4_or_minimal
 
@@ -4562,14 +4568,22 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             if ctrl.get("name") == original["name"]:
                 copy_sample_mp4_or_minimal(self.driver._browser_downloads_dir / "sail-bal.mp4")
 
-        snaps = iter([detail, grid_after, grid_after, acct_open, grid_after])
+        # 实际回传后，项目地址已恢复，但“最新资讯”可能还盖住了账号入口。
+        announcement = {**grid_after, "texts": ["Introducing a new model", "查看所有更新日志", "开始使用"],
+                        "controls": [btn("查看所有更新日志"), btn("开始使用")]}
+        snaps = iter([detail, *([announcement] if announcement_visible else []), grid_after, grid_after, acct_open, grid_after])
         with (
             mock.patch.object(self.driver, "_navigate_to_channel", return_value=menu),
             mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted: next(snaps)),
             mock.patch.object(self.driver, "_click_control", side_effect=fake_click),
+            mock.patch.object(self.driver, "_press_escape") as dismiss,
         ):
             res = self.driver.query(req)
 
+        if announcement_visible:
+            dismiss.assert_called_once_with(not_submitted=False)
+        else:
+            dismiss.assert_not_called()
         self.assertEqual(res.state, "succeeded")
         self.assertEqual(res.observed_balance_before, 25050)
         self.assertEqual(res.observed_balance_after, 25026)
@@ -4577,6 +4591,60 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             clicked,
             ["720p 原始尺寸", "返回按钮，用于前往上一页", "账号详情", "关闭账号面板"],
         )
+
+    def test_news_after_download_does_not_handle_consent_or_unrelated_pages(self) -> None:
+        for text in ("登录", "同意条款", "payment", "Accept terms", "订阅", "授权", "privacy policy"):
+            snap = {"address_url": "https://flow.google.com/project/sail",
+                    "texts": ["查看所有更新日志", "开始使用", text],
+                    "controls": [{"name": label, "role": "button", "states": ["enabled"]}
+                                 for label in ("查看所有更新日志", "开始使用")]}
+            with (self.subTest(text=text), mock.patch.object(self.driver, "_press_escape") as esc,
+                  mock.patch.object(self.driver, "_click_control") as click):
+                self.assertIs(self.driver._dismiss_whats_new_modal(snap, channel="flow_video", not_submitted=False), snap)
+                esc.assert_not_called()
+                click.assert_not_called()
+
+    def test_stalled_verified_editor_refreshes_once_and_never_clicks_generate(self) -> None:
+        from scripts.flow_browser_contract import UiDriverError
+        prompt = "Coffee by a river"
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        addr = "flow.google.com/project/sail/edit/asset"
+        meta = {"project_id": "sail", "verified_asset_id": "asset", "verified_tile_id": "clip-one",
+                "task_id": bound, "submitted": True}
+        snap = {"address_url": addr, "history_texts": [prompt], "eight_seconds": True,
+                "texts": [], "controls": []}
+        original = {"verified_editor": addr, "name": "720p 原始尺寸", "format": "mp4"}
+        self.driver._download_timeout_s = 0
+        def timeout():
+            with self.assertRaises(UiDriverError) as caught:
+                self.driver._download_bound_card_to_output_dir(download_controls=[original], output_dir=self.root,
+                                                             attempt_id="stalled", channel="flow_video", verified_prompt=prompt)
+            self.assertEqual(caught.exception.code, "MEDIA_UNAVAILABLE")
+        with (mock.patch.object(self.driver, "_snapshot", return_value=snap) as read,
+              mock.patch.object(self.driver, "_click_control") as click,
+              mock.patch("subprocess.run") as keyboard):
+            self.driver._save_attempt_meta("stalled", dict(meta))
+            timeout()
+            keyboard.assert_not_called()
+            for invalid in ({"address_url": addr+"2"}, {"history_texts": ["another"]}, {"eight_seconds": False},
+                            {"texts": ["正在下载视频…"]}, {"controls": [{"states": ["focused", "editable"]}]},
+                            {"controls": [{"states": ["multi line"], "text": "unsaved"}]}):
+                read.return_value = {**snap, **invalid}
+                timeout()
+                keyboard.assert_not_called()
+            read.return_value = snap
+            with mock.patch.object(self.driver, "_snapshot_browser_downloads", return_value={"pending.crdownload": (1,2,3)}):
+                timeout()
+            with mock.patch.object(self.driver, "_snapshot_browser_downloads", side_effect=[{}, {}, {"late.mp4": (1,2,3)}]):
+                timeout()
+            keyboard.assert_not_called()
+            timeout()
+            self.assertEqual(keyboard.call_count, 1)
+            self.assertEqual(keyboard.call_args.args[0][-1], "ctrl+r")
+            timeout()
+            self.assertEqual(keyboard.call_count, 1)
+            self.assertTrue(all(call.args[0] is original for call in click.call_args_list))
+            self.assertEqual(self.driver._load_attempt_meta("stalled")["task_id"], bound)
 
     def test_flow_music_producer_ui_model_verification_and_settings_menu_exclusion(self) -> None:
         from scripts import flow_browser_ui as ui

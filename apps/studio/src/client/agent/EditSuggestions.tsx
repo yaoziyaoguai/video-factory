@@ -318,7 +318,9 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
       <select disabled={!writable || changed} value={plan.canvas ?? "auto"} onChange={e => void submit({ action: "canvas", ...binding, canvas: e.target.value as NonNullable<EditDecision["canvas"]> })}>
         <option value="auto">按保留时长</option><option value="landscape">横屏</option><option value="portrait">竖屏</option><option value="source">主素材原比例</option>
       </select></label>}
-    {job.mode === "highlights" && <p>画质初筛无法判断具体动作。请核对首中尾及接点音量，或按目标精选。可直接手动改选。</p>}
+    {job.mode === "highlights" && <p>{plan.semantic
+      ? "模型参考了每段的首、中、尾缩略图。请回放核对动作衔接和音量。"
+      : "画质初筛无法判断具体动作。请回放核对，也可手动调整选段。"}</p>}
     {writable && !job.model && <p>没有可用的精选连接，可以手动改选。</p>}
     {!old && job.state === "ready" && job.stage !== "等待确认选段" && <p role="alert">{job.stage}</p>}
     {!old && failed && <p role="alert">{run?.issue?.message ?? "本次剪辑未完成。"}
