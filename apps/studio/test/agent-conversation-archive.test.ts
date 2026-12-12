@@ -3,9 +3,34 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { assembleOfflineAgent } from "../src/server/agent/offline.js";
 import { emptyReferences, insertMessage, insertQueuedRequest } from "../src/server/agent/conversation-store.js";
 import { AgentError } from "../src/server/agent/errors.js";
+
+test("首条文字为占位会话命名后立即同步，重放和用户手动改名不会被覆盖", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-conv-title-"));
+  const { service, database, close } = await assembleOfflineAgent({
+    dataDir, uiOrigin: "http://localhost:5173", fauxResponses: [fauxAssistantMessage("先讨论。"), fauxAssistantMessage("第二版。")],
+  });
+  t.after(async () => { await close(); await rm(dataDir, { recursive: true, force: true }); });
+  const owner = "local-owner";
+  const conv = service.createConversation(owner, { commandId: "create", title: "新的会话" }).conversation;
+  const input = { commandId: "first-text", text: "给我三个不同方向的脚本，先不要制作", mode: "new" as const,
+    target: null, skillId: null, proposalRef: null, steerRequestId: null };
+  const changes = () => database.prepare("SELECT entity_version FROM events WHERE conversation_id=? AND kind='conversation.changed' AND entity_id=? ORDER BY seq")
+    .pluck().all(conv.id, conv.id);
+  await service.sendMessage(owner, conv.id, input);
+  assert.equal(service.snapshot(owner, conv.id).conversation.title, input.text);
+  assert.deepEqual(changes(), [conv.revision + 1]);
+  assert.equal(service.snapshot(owner, conv.id).conversation.revision, conv.revision + 1);
+  await service.sendMessage(owner, conv.id, input);
+  assert.deepEqual(changes(), [conv.revision + 1]);
+  const renamed = service.renameConversation(owner, conv.id, { commandId:"manual", title:"新的会话", expectedRevision:conv.revision+1 });
+  await service.sendMessage(owner, conv.id, { ...input, commandId: "second-text", text: "再来一版" });
+  assert.equal(service.snapshot(owner, conv.id).conversation.title, renamed.title);
+  assert.deepEqual(changes(), [conv.revision + 1, renamed.revision]);
+});
 
 test("Migration v39 与会话软归档：隐藏已归档会话、保持幂等、隔离越权并拒绝活跃请求删除", async t => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "frame-conv-archive-"));

@@ -889,7 +889,7 @@ export class AgentService {
     // G4-2：作品库选材的入口验证在事务外完成（对冻结工程修订与 blob 行的读取，publishProject 同模式）。
     const libraryPlan = input.librarySelections?.length ? this.planLibrarySelections(ownerId, input.librarySelections) : null;
     const receipt = this.options.db.transaction(() => {
-      requireActiveConversation(this.options.db, ownerId, conversationId);
+      const conversation = requireActiveConversation(this.options.db, ownerId, conversationId);
       if (input.reviewContext?.intent === "continue") {
         const pending = pendingReviewRequest(this.options.db, ownerId, conversationId, input.reviewContext.workId, input.reviewContext.groupId);
         if (pending) {
@@ -939,8 +939,14 @@ export class AgentService {
       storeCommandReceipt(this.options.db, now, {
         ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
       }, input, receipt);
-      nameUntitledConversation(this.options.db, ownerId, conversationId, input.text);
-      touchConversation(this.options.db, now, conversationId);
+      if (conversation.title === "新的会话" && nameUntitledConversation(this.options.db, ownerId, conversationId, input.text)) {
+        // 首条文字和上传一样，必须让已订阅的页面看到新标题，不能依赖快照恰好后到。
+        stmt(this.options.db, "UPDATE conversations SET revision=revision+1, updated_at=? WHERE id=?").run(now, conversationId);
+        insertEvent(this.options.db, now, { ownerId, conversationId, kind: "conversation.changed", entityId: conversationId,
+          entityVersion: conversation.revision + 1 });
+      } else {
+        touchConversation(this.options.db, now, conversationId);
+      }
       return receipt;
     })();
     // 发送事务已提交、响应尚未返回——F7 发送重放窗口。

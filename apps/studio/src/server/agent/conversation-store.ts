@@ -184,13 +184,13 @@ export function archiveConversationRow(
   return getConversation(db, ownerId, conversationId)!;
 }
 
-export function nameUntitledConversation(db: AgentDatabase, ownerId: string, id: string, text: string): void {
+export function nameUntitledConversation(db: AgentDatabase, ownerId: string, id: string, text: string): boolean {
   const title = [...text.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, " ").replace(/\s+/gu, " ").trim()].slice(0, 32).join("");
-  if (!title || title === "新的会话") return;
+  if (!title || title === "新的会话") return false;
   // 与首次消息或附件同事务，手动改回占位标题也算用户命名。
-  stmt(db, `UPDATE conversations SET title=? WHERE owner_id=? AND id=? AND title='新的会话'
+  return stmt(db, `UPDATE conversations SET title=? WHERE owner_id=? AND id=? AND title='新的会话'
     AND NOT EXISTS (SELECT 1 FROM command_receipts WHERE owner_id=? AND target_id=? AND operation='renameConversation')`)
-    .run(title, ownerId, id, ownerId, id);
+    .run(title, ownerId, id, ownerId, id).changes === 1;
 }
 
 export function touchConversation(db: AgentDatabase, now: string, conversationId: string): void {
