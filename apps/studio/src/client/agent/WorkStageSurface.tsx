@@ -131,7 +131,11 @@ export function WorkStageSurface({
       : inspectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onBackToWork}>回到作品</button></header><div className="agent-preview-body" role="status">{referenceErrors[`run:${inspectedRun}`] ? <>制作记录读取失败。<button type="button" onClick={onRetryRunRead}>重试读取制作记录</button></> : "正在恢复制作记录…"}</div></article>
       : openArtifactHead ? <article className="agent-paper">
         <header className="agent-preview-header"><h2>{openArtifactHead.title}</h2><div className="agent-paper-tools">{works.length ? <button className="agent-text-link" type="button" onClick={onBackToWork}>← 返回作品总览</button> : null}<details className="agent-version-picker"><summary>{stageOwnedLabel(works, openArtifactHead)} v{openRevision?.revisionNumber ?? "…"}</summary><div>{openRevision?.baseRevisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id, openRevision.baseRevisionId!)}>上一版</button> : null}{selection?.revisionId !== openArtifactHead.revisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id)}>查看最新 v{openArtifactHead.revisionNumber}</button> : <span>当前最新版本</span>}</div></details>{previewReadOnly
-          ? <span className="agent-stage-muted">{unresolvedVideo ? "未定位审阅事项 · 只读" : "历史版本仅阅读"}</span>
+          ? <>
+            <span className="agent-stage-muted">{unresolvedVideo ? "未定位审阅事项 · 只读" : "历史版本仅阅读"}</span>
+            {viewingOldRevision && !unresolvedVideo ? <button className="agent-feedback-trigger" type="button"
+              onClick={() => onOpenArtifact(openArtifactHead.id)}>打开新版 v{openArtifactHead.revisionNumber}</button> : null}
+          </>
           : <button className="agent-feedback-trigger" type="button" disabled={lockedArtifacts.has(openArtifactHead.id)} onClick={onDiscussArtifact}><Pencil />{lockedArtifacts.has(openArtifactHead.id) ? "制作中 · 输入已锁定" : "提意见"}</button>}</div></header>
         <div className={standaloneScript ? "agent-standalone-script" : undefined}>
         <section aria-label={standaloneScript ? "草稿与修改" : undefined}>

@@ -1336,6 +1336,7 @@ it("A-07/32 历史引用固定版本；新 head 不改阅读；历史稿只读�
   expect(await screen.findByText("正文 rev-1")).toBeInTheDocument();
   // 历史修订统一只读：不暴露会被服务端拒绝的旧稿意见/修改入口。
   expect(screen.getByText("历史版本仅阅读")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "打开新版 v2" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "只记录意见" })).toBeNull();
   expect(screen.queryByRole("button", { name: "提意见" })).toBeNull();
   head = artifactFixture("art-1", "脚本", "rev-3", 3);
@@ -1346,6 +1347,11 @@ it("A-07/32 历史引用固定版本；新 head 不改阅读；历史稿只读�
   expect(screen.getByText("正文 rev-1")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "查看最新 v3" }));
   expect(await screen.findByText("正文 rev-3")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "脚本 · v1，现名：脚本" }));
+  expect(await screen.findByText("正文 rev-1")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "打开新版 v3" }));
+  expect(await screen.findByText("正文 rev-3")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /打开新版/ })).toBeNull();
   // 最新稿可记录意见；提交目标就是当前最新修订。
   await userEvent.click(screen.getByRole("button", { name: "只记录意见" }));
   await userEvent.type(screen.getByRole("textbox", { name: "意见" }), "对最新版的意见");

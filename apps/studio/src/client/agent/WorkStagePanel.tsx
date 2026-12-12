@@ -68,14 +68,15 @@ export function StandaloneScriptApproval({ artifact, revisions, onRevisionLoaded
   const approval = artifact.standaloneApproval;
   const { revision, error, retry } = useStageRevision(approval
     ? { artifactId: artifact.id, revisionId: approval.revisionId } : null, revisions, onRevisionLoaded);
+  if (!approval) return null;
   return <section aria-label="已确认成果">
     <div className="agent-work-pane-title"><h3>已确认成果</h3>{revision ? <span>v{revision.revisionNumber}</span> : null}</div>
-    {!approval ? <p className="agent-stage-empty">认可后的脚本会留在这里。</p> : <article className="agent-confirmed-stage">
+    <article className="agent-confirmed-stage">
       {approval.revisionId !== artifact.revisionId ? <p className="agent-stage-muted">新草稿讨论中，这份成果保持不变。</p> : null}
       {revision ? <RevisionBody revision={revision} simulated={false} />
         : error ? <p role="status">成果读取失败。<button type="button" onClick={retry}>重新读取成果</button></p>
         : <p className="agent-stage-loading">正在读取成果…</p>}
-    </article>}
+    </article>
   </section>;
 }
 

@@ -4,10 +4,10 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { loadReadingView, saveReadingView } from "../src/client/agent/workspace-state.js";
-import { MarkdownText } from "../src/client/agent/markdown.js";
+import { MarkdownBody, MarkdownText } from "../src/client/agent/markdown.js";
 import { ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
 import type {
-  ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, Conversation, InputRef, LibraryVideo, MaterialBatch, MaterialBatchIndexItem, Message, MessageInput, Proposal, ReviewItem, Run, RunSegment, Snapshot, Work,
+  ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, Conversation, InputRef, LibraryVideo, MarkdownContent, MaterialBatch, MaterialBatchIndexItem, Message, MessageInput, Proposal, ReviewItem, Run, RunSegment, Snapshot, Work,
 } from "../src/shared/agent/generated/contracts.js";
 
 // R2 组审阅工作台：works.reviewGroups 的组页签与事项卡、认可按钮走 MessageInput.reviewConfirmation、
@@ -431,6 +431,7 @@ describe("R2 组审阅工作台", () => {
     expect(screen.queryByRole("button", { name: "认可 v1" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "独立脚本文稿" }));
     await within(screen.getByRole("region", { name: "草稿与修改" })).findByText("独立脚本第一版");
+    expect(screen.queryByRole("region", { name: "已确认成果" })).toBeNull();
     await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "先留着我的聊天草稿");
     await userEvent.click(screen.getByRole("button", { name: "认可 v1" }));
     const command = harness.calls.find(call => call.method === "POST" && call.url.endsWith("/messages"))!.body as MessageInput;
@@ -441,7 +442,7 @@ describe("R2 组审阅工作台", () => {
     harness.snapshot.artifacts.items[0] = { ...script, standaloneApproval: { confirmationId: "confirm-v1", revisionId: "script-v1", approvedAt: "2026-01-02T00:00:00Z" } };
     harness.snapshot.messages.items = [confirmationMessage];
     FakeEventSource.instances.find(source => !source.closed)!.emit("business", { eventId: "approve-v1", kind: "message.changed", entityId: "approved-script", entityVersion: 1 });
-    await within(screen.getByRole("region", { name: "已确认成果" })).findByText("独立脚本第一版");
+    await within(await screen.findByRole("region", { name: "已确认成果" })).findByText("独立脚本第一版");
     expect(screen.queryByText("有更新")).toBeNull();
     expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("先留着我的聊天草稿");
 
@@ -1837,6 +1838,26 @@ describe("R2 制作范围与 Markdown", () => {
     expect(screen.getByText("1280×720 · 24 fps · MP4 · 旁白定时成片 · 旁白替换原声")).toBeInTheDocument();
     // 静帧图是视觉槽上的已有画面修订：timed 按 segments 出现读取，算保留段。
     expect(screen.getByText("保留 1 段 · 重做 1 段")).toBeInTheDocument();
+  });
+
+  it("分镜稿中双重转义的字段换行只影响阅读排版，原文和代码照旧", () => {
+    const heading = "**主角**：摊主\\n**时长**：八秒";
+    const detail = "【画面】咖啡杯\\n【运镜】慢推\\n【声音】水声";
+    const narrationText = "早安\\n【保留读音】";
+    const content: MarkdownContent = { format: "markdown", text: heading, narrationText, sections: [
+      { id: "shot-1", title: "开场", text: [detail, "", "路径 C:\\new\\notes", "", "`" + detail + "`", "", "```", detail, "```"].join("\n") },
+    ] };
+    const original = JSON.stringify(content);
+    const { container, rerender } = render(<MarkdownBody content={content} />);
+    expect(container.querySelectorAll("p > br")).toHaveLength(3);
+    expect(container.querySelector("p")!.textContent).toBe("主角：摊主时长：八秒");
+    expect(container.querySelector(".agent-md-section p")!.textContent).toBe("【画面】咖啡杯【运镜】慢推【声音】水声");
+    expect(Array.from(container.querySelectorAll("code"), el => el.textContent)).toEqual([detail, detail]);
+    expect(screen.getByText(narrationText)).toBeVisible();
+    expect(screen.getByText("路径 C:\\new\\notes")).toBeVisible();
+    expect(JSON.stringify(content)).toBe(original);
+    rerender(<MarkdownText text={detail} />);
+    expect(screen.getByText(detail)).toBeVisible();
   });
 
   it("Markdown 表格按行列渲染；图片只放行 http(s) 直链", () => {

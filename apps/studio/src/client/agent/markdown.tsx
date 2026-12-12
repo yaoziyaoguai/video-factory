@@ -158,7 +158,13 @@ export function hasReadableMarkdownText(text: string): boolean {
   });
 }
 
-export const MarkdownText = memo(function MarkdownText({ text }: { text: string }): ReactNode {
+// 部分模型把分镜字段之间的换行转义了两次。只排版成组的标签，不改原稿、逐字旁白和代码。
+function scriptLines(line: string): string[] {
+  if (line.includes("`") || !/^(?:【[^】]{1,16}】|\*\*[^*]{1,16}\*\*[：:])/u.test(line)) return [line];
+  return line.split(/(?<!\\)\\n(?=【[^】]{1,16}】|\*\*[^*]{1,16}\*\*[：:])/u);
+}
+
+export const MarkdownText = memo(function MarkdownText({ text, sectioned = false }: { text: string; sectioned?: boolean }): ReactNode {
   const blocks = parseBlocks(text);
   return (
     <>
@@ -188,7 +194,8 @@ export const MarkdownText = memo(function MarkdownText({ text }: { text: string 
             </Tag>
           );
         }
-        return <p key={key}>{block.lines.map((line, lineIndex) => <Fragment key={`${key}-${lineIndex}`}>{renderInline(line, `${key}-${lineIndex}`)}{lineIndex < block.lines.length - 1 ? <br /> : null}</Fragment>)}</p>;
+        const lines = sectioned ? block.lines.flatMap(scriptLines) : block.lines;
+        return <p key={key}>{lines.map((line, lineIndex) => <Fragment key={`${key}-${lineIndex}`}>{renderInline(line, `${key}-${lineIndex}`)}{lineIndex < lines.length - 1 ? <br /> : null}</Fragment>)}</p>;
       })}
     </>
   );
@@ -198,12 +205,12 @@ export const MarkdownText = memo(function MarkdownText({ text }: { text: string 
 // 同一事实，不重排、不合并段落。无 sections 的旧稿就是 text 本身。
 export function MarkdownBody({ content }: { content: MarkdownContent }): ReactNode {
   return <>
-    {content.text.trim() ? <MarkdownText text={content.text} /> : null}
+    {content.text.trim() ? <MarkdownText text={content.text} sectioned={Boolean(content.sections?.length)} /> : null}
     {content.sections?.map(section => <section className="agent-md-section" key={section.id}>
       <h5>{section.title}</h5>
-      <MarkdownText text={section.text} />
+      <MarkdownText text={section.text} sectioned />
     </section>)}
-    {content.narrationText !== undefined ? <section className="agent-md-section">
+    {content.narrationText !== undefined ? <section className="agent-md-section agent-md-narration">
       <h5>旁白原文</h5>
       <p style={{ whiteSpace: "pre-wrap" }}>{content.narrationText}</p>
     </section> : null}

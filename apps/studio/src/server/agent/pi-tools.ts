@@ -947,7 +947,7 @@ export function buildAgentTools(
       + "正式视频事项的草稿用 reviewGroups 说明归属：已有组/项传准确 groupId/itemId（以 start_work、read_work 或此前交付回执返回的为准，不要编造）；新组/项用 create 并自带 key（仅本次调用内去重）、title、label、role、required，服务端一次分配身份并在回执 reviewTargets 里返回稳定 id。新项可以先无主稿，交付后按制作进度补；不要为取得 id 先交占位媒体。"
       + "每个交付项按需要附 inputSources（实际采用的内容来源，真实修订或逐字消息原文）与 reviewInputs（本次制作必需的认可依据，引用 read_work 返回的准确 confirmationId）；代码生成的媒体必须先 publish_project，再以对应 project 修订参与交付。"
       + "本地产出用 content 的 local_output 分支引用已登记的 run/operation 输出或产物修订；不要引用 bash 临时文件或裸工作区路径。"
-      + "多段落文稿用 MarkdownContent.sections 分段：每段带稳定 id、title 与完整可独立阅读的 text，按阅读/播放顺序排列。用户要采用聊天原文或已有修订作内容时不要交付副本，改用 confirm_review 在认可动作里直接引用原文或修订。"
+      + "多段落文稿用 MarkdownContent.sections 分段：每段带稳定 id、title 与完整可独立阅读的 text，按阅读/播放顺序排列。正文和分镜中的换行在 JSON 中只转义一次，解析后应为实际换行。用户要采用聊天原文或已有修订作内容时不要交付副本，改用 confirm_review 在认可动作里直接引用原文或修订。"
       + "同一次交付原子完成并关闭本回合变更边界；成功后只做说明，等用户下一步。",
     parameters: inlineSchema("ToolDelivery"),
     async execute(toolCallId, args) {
