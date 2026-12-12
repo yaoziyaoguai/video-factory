@@ -597,15 +597,17 @@ test("Google Gemini 工具 Schema 净化与 VALIDATED 降级：全量 19 个业�
   assert.equal((forcedAnyPayload?.config as { toolConfig?: { functionCallingConfig?: { mode?: string } } })?.toolConfig?.functionCallingConfig?.mode, "ANY");
 });
 
-
-test("空会话只延后强依赖作品的工程工具，创建作品后同一份工具载荷可以立即用于续轮", () => {
-  const declarations = ["start_work","deliver_artifacts","edit_video","publish_project","render_project","prepare_production"]
-    .map(name=>({name,parametersJsonSchema:{type:"object"}}));
-  const payload = { config:{tools:[{functionDeclarations:declarations}]} };
-  const names = (hasWork?: boolean) => (patchGoogleProviderPayload(payload,hasWork)!.config as typeof payload.config)
-    .tools[0]!.functionDeclarations.map(d=>d.name);
-  assert.deepEqual(names(false),["start_work","deliver_artifacts","edit_video","prepare_production"]);
-  assert.deepEqual(names(true),declarations.map(d=>d.name));
-  assert.deepEqual(names(),names(true));
-  assert.equal(payload.config.tools[0]!.functionDeclarations.length,6);
+test("新会话首轮必须同时展示建作品、封存工程与渲染能力，且保留作品参数", () => {
+  const declarations = [
+    { name: "start_work", parametersJsonSchema: inlineSchema("ToolStartWork") },
+    { name: "publish_project", parametersJsonSchema: inlineSchema("ToolPublishProject") },
+    { name: "render_project", parametersJsonSchema: inlineSchema("ToolRenderProject") },
+  ];
+  const payload = { contents: [{ role: "user", parts: [{ text: "直接用代码做一段开场动画" }] }],
+    config: { tools: [{ functionDeclarations: declarations }] } };
+  const patched = patchGoogleProviderPayload(payload);
+  const tools = (patched?.config as typeof payload.config).tools[0]!.functionDeclarations;
+  assert.deepEqual(tools.map(tool => tool.name), ["start_work", "publish_project", "render_project"]);
+  for (const tool of tools.slice(1)) assert.match(JSON.stringify(tool.parametersJsonSchema), /"workId"/);
+  assert.equal(declarations.length, 3);
 });

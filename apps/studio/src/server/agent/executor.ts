@@ -210,9 +210,6 @@ export class ConversationRunner {
       () => this.currentContext(),
       () => this.currentCreativeContext(),
       {
-        hasWork: () => Boolean(this.options.db.prepare(
-          "SELECT 1 FROM works WHERE conversation_id=? AND creation_state_json IS NOT NULL LIMIT 1",
-        ).get(this.conversationId)),
         onContextReady: () => this.nativeTiming?.onContextReady(),
         onProviderRequest: () => this.nativeTiming?.onProviderRequest(),
         onProviderResponse: status => this.nativeTiming?.onProviderResponse(status),

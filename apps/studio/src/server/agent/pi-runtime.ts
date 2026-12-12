@@ -111,7 +111,6 @@ export interface ConversationSession {
 }
 
 export interface PiTurnDiagnosticHooks {
-  hasWork?: () => boolean;
   onContextReady?: () => void;
   onProviderRequest?: () => void;
   onProviderResponse?: (status: number) => void;
@@ -264,7 +263,7 @@ export class PiRuntimeHost {
             return { ...payload, tools: [...(payload.tools ?? []), { type: "web_search" }] };
           }
           if (ctx.model?.api === "google-generative-ai") {
-            return patchGoogleProviderPayload(event.payload as Record<string, unknown>, turnHooks?.hasWork?.());
+            return patchGoogleProviderPayload(event.payload as Record<string, unknown>);
           }
         });
         pi.on("after_provider_response", event => {
@@ -349,7 +348,8 @@ export class PiRuntimeHost {
       systemPrompt: this.options.creativeRunner ? AGENT_SYSTEM_PROMPT.replace("阅读技能参考文件用 read_skill_file", "阅读技能参考文件用原生 read（/skills 下只读资源）；代码工程在 /workspace 用 write/edit/bash 准备和执行") : AGENT_SYSTEM_PROMPT,
       // 原生 read 已让 SDK 自己展示 Skill 目录；旧装配仍使用间接读取目录。
       appendSystemPromptOverride: base => this.options.creativeRunner
-        ? [...base, "创作工程位于 /workspace，Skill 资源位于 /skills 且只读。隔离镜像有 Node.js、Python3/Pillow、Chromium CLI 与 FFmpeg；执行区无网络和宿主凭据。Skill 的其他依赖或宿主专有工具缺失时如实说明，供应商能力走 Frame 已有业务工具。"]
+        ? [...base, "创作工程位于 /workspace，Skill 资源位于 /skills 且只读。隔离镜像有 Node.js、Python3/Pillow、Chromium CLI 与 FFmpeg；执行区无网络和宿主凭据。Skill 的其他依赖或宿主专有工具缺失时如实说明，供应商能力走 Frame 已有业务工具。",
+          "用户明确委托代码渲染时，沿用目标作品，没有作品先 start_work。用 publish_project 封存工程，拿到修订后用 render_project 提交渲染。"]
         : [...base, formatSkillsForPrompt(loader.getSkills().skills, "indirect")],
     });
     return loader;
@@ -579,7 +579,7 @@ function hasStructuredUnion(node: unknown): boolean {
  * 3) 当工具集含多分支对象联合（deliver_artifacts/prepare_production/render_project）时，
  *    将 Pi 因个别原生工具误抬升的全局 VALIDATED 模式降回 AUTO，避免受限解码器触发 MALFORMED_FUNCTION_CALL。
  */
-export function patchGoogleProviderPayload(payload: Record<string, unknown>, hasWork = true): Record<string, unknown> | undefined {
+export function patchGoogleProviderPayload(payload: Record<string, unknown>): Record<string, unknown> | undefined {
   let changed = false;
   let nextContents = payload.contents;
   if (Array.isArray(payload.contents)) {
@@ -606,13 +606,7 @@ export function patchGoogleProviderPayload(payload: Record<string, unknown>, has
     let containsStructuredUnion = false;
     const tools = (nextConfig.tools as Array<Record<string, unknown>>).map(group => {
       if (!group || typeof group !== "object" || !Array.isArray(group.functionDeclarations)) return group;
-      // 这两个工具必须引用当前会话已创建的作品。创建后的下一轮立即恢复完整定义。
-      const declarations = group.functionDeclarations as Array<Record<string, unknown>>;
-      const available = !hasWork && declarations.some(d => d?.name === "start_work")
-        ? declarations.filter(d => d?.name !== "publish_project" && d?.name !== "render_project")
-        : declarations;
-      if (available.length !== declarations.length) toolsChanged = true;
-      const functionDeclarations = available.map(decl => {
+      const functionDeclarations = (group.functionDeclarations as Array<Record<string, unknown>>).map(decl => {
         if (!decl || typeof decl !== "object" || !("parametersJsonSchema" in decl) || decl.parametersJsonSchema === undefined) {
           return decl;
         }
