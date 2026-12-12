@@ -78,7 +78,7 @@ export const initialSkills: SampleSkill[] = [
   {
     id: "multichannel-storyboard",
     name: "多通道分镜制片",
-    description: "按 Colab LTX-2.5、Flow Veo 与 Seedance 的能力边界拆分镜头与报价方案。",
+    description: "按 Colab LTX-2.5、Flow Omni 1.2 Flash 与 Seedance 的能力边界拆分镜头与报价方案。",
     source: "内置示例",
     builtin: true,
   },

@@ -10,6 +10,7 @@ import type {
 import { rowToArtifactRevision } from "./artifact-store.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
+import { recutMusic } from "./music-timeline.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import {
   operationOutputRevision,
@@ -216,10 +217,11 @@ export function remixIntent(
   )
     throw new AgentError("INVALID_INPUT", "这版成片没有对应的独立音轨。");
   const duration = segments.reduce((sum, s) => sum + s.durationMs, 0);
-  const playMs = music
-    ? Math.min(music.playDurationMs, duration - music.timelineStartMs)
+  const timedMusic = music?.windows ? recutMusic(music, [{ startMs: 0, endMs: duration }], 0) : music;
+  const playMs = timedMusic?.windows ? timedMusic.playDurationMs : timedMusic
+    ? Math.min(timedMusic.playDurationMs, duration - timedMusic.timelineStartMs)
     : 0;
-  if (music && playMs <= 0)
+  if (music && (!timedMusic || playMs <= 0))
     throw new AgentError("INVALID_INPUT", "剪辑后音乐入点已超出画面。");
   const subtitles =
     input.subtitles === undefined ? parameters.subtitles : input.subtitles;
@@ -240,18 +242,18 @@ export function remixIntent(
           },
         }
       : {}),
-    ...(music
+    ...(timedMusic
       ? {
           music: {
-            ...music,
+            ...timedMusic,
             playDurationMs: playMs,
-            gain: input.musicGain ?? music.gain,
+            gain: input.musicGain ?? timedMusic.gain,
             duckUnderNarration:
-              input.duckUnderNarration ?? music.duckUnderNarration,
-            fadeInMs: Math.min(music.fadeInMs, playMs),
+              input.duckUnderNarration ?? timedMusic.duckUnderNarration,
+            fadeInMs: Math.min(timedMusic.fadeInMs, playMs),
             fadeOutMs: Math.min(
-              music.fadeOutMs,
-              playMs - Math.min(music.fadeInMs, playMs),
+              timedMusic.fadeOutMs,
+              playMs - Math.min(timedMusic.fadeInMs, playMs),
             ),
           },
         }

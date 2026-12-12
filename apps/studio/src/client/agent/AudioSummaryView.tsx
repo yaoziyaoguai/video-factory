@@ -42,13 +42,18 @@ export function AudioSummaryView({ summary, title = "声音方案" }: { summary:
     </details> : <p>未采用片段原声。</p>}
     <div className="agent-audio-role">
       <h5>音乐{music?.gain === 0 ? " · 静音" : ""}</h5>
-      {music ? <>
-        <strong>{music.source.title || "曲名未记录"}</strong>
-        <p>选用原曲 {seconds(music.sourceStartMs)}–{seconds(music.sourceStartMs + music.sourceDurationMs)} 秒；成片 {seconds(music.timelineStartMs)}–{seconds(music.timelineStartMs + music.playDurationMs)} 秒 · {music.repeat ? "循环所选区间" : "不循环"}</p>
+      {summary.musicState === "empty" ? <p>已配置配乐，没有有效播放区间。</p> : music ? <>
+        <strong>{music.source?.title || music.registeredName || "额外配乐"}</strong>
+        {music.windows ? <>
+          <p>原曲 {seconds(music.sourceStartMs)}–{seconds(music.sourceStartMs + music.sourceDurationMs)} 秒 · {music.repeat ? "循环后取段" : "分段使用"}</p>
+          <ol>{music.windows.map(window => <li key={window.timelineStartMs}>
+            配乐 {seconds(window.offsetMs)}–{seconds(window.offsetMs + window.durationMs)} 秒 → 成片 {seconds(window.timelineStartMs)}–{seconds(window.timelineStartMs + window.durationMs)} 秒
+          </li>)}</ol>
+        </> : <p>选用原曲 {seconds(music.sourceStartMs)}–{seconds(music.sourceStartMs + music.sourceDurationMs)} 秒；成片 {seconds(music.timelineStartMs)}–{seconds(music.timelineStartMs + music.playDurationMs)} 秒 · {music.repeat ? "循环所选区间" : "不循环"}</p>}
         <p>{music.gain === 0 ? "音乐静音" : `音乐音量 ${volume(music.gain)}`} · 淡入 {seconds(music.fadeInMs)} 秒 · 淡出 {seconds(music.fadeOutMs)} 秒{music.gain > 0 && music.duckUnderNarration ? " · 配音时降低音乐" : ""}</p>
-        <MediaSourceDetails source={music.source} />
-        {!music.source.attributionText && music.source.provider !== "user_upload" ? <p className="agent-stage-muted">署名内容未记录，请核对来源许可。</p> : null}
-      </> : <p>未使用音乐。</p>}
+        {music.source ? <MediaSourceDetails source={music.source} /> : <p>独立音轨 · 未登记外部候选署名</p>}
+        {music.source && !music.source.attributionText && music.source.provider !== "user_upload" ? <p className="agent-stage-muted">署名内容未记录，请核对来源许可。</p> : null}
+      </> : <p>{summary.musicState === "none" ? "未添加配乐。原片中可能已有音乐。" : "没有可核实的配乐记录。"}</p>}
     </div>
     <div className="agent-audio-role">
       <h5>独立配音{narration?.gain === 0 ? " · 静音" : ""}</h5>

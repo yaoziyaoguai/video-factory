@@ -1,3 +1,4 @@
+import { revisionFileName } from "../../shared/agent/download-name.js";
 import { frozenArchive } from "./export-bundle.js";
 import { exportTimeline } from "./edit-timeline.js";
 import { StudioAccountsStore } from "./studio-accounts.js";
@@ -42,7 +43,7 @@ import {
   activeRequestId, archiveConversationRow, checkCommandReceipt, emptyReferences, getConversation, getMessageRow, getRequestRow,
   insertConversation, insertMessage, insertQueuedRequest, listConversations, listMessageRows, listMessageRowsThrough,
   markStopRequested, maxConversationSeq, maxMessageSeq, nextQueueSeq, nextSeq, pendingRequestCount, pendingReviewRequest,
-  renameConversationRow, requestReceipt, requireActiveConversation, requireConversation, rowToConversation, rowToMessage,
+  nameUntitledConversation, renameConversationRow, requestReceipt, requireActiveConversation, requireConversation, rowToConversation, rowToMessage,
   stopQueuedRequest, storeCommandReceipt, touchConversation, type RequestRow,
 } from "./conversation-store.js";
 import {
@@ -63,7 +64,6 @@ import {
   publishTurnDiagnostic,
   readTurnDiagnosticRecord,
   saveClientTurnTiming,
-  type TurnDiagnostic,
 } from "./turn-diagnostics.js";
 import type { PiRuntimeHost } from "./pi-runtime.js";
 import type { SkillPackages } from "./skill-packages.js";
@@ -93,6 +93,7 @@ export function isExactConfirmation(text: string): boolean {
 }
 
 export interface AgentServiceOptions {
+  edits?: import("./edit-service.js").EditService;
   blobs?: ProductionBlobs;
   importedSettings?: ImportedSettings;
   providerConnections?: boolean;
@@ -638,7 +639,16 @@ export class AgentService {
     const parsedBinding = revision.creation_binding_json ? JSON.parse(revision.creation_binding_json) as CreationBinding : null;
     const modernBinding = parsedBinding && Array.isArray(parsedBinding.inputSources) ? parsedBinding : null;
     // 准确输出的实际消费集合与选材授权共用；原始blob保留run/操作/输入位置，不造修订。
-    const materials = retained.materials;
+    const media = rowToArtifactRevision(revision).content;
+    const materials = retained.materials.map(item => {
+      const source = item.source;
+      const row = "kind" in source ? undefined : getRevisionRow(db, source.artifactId, source.revisionId);
+      const content = row && rowToArtifactRevision(row).content;
+      const durationMs = "kind" in source
+        ? (stmt(db, "SELECT duration_ms FROM production_blobs WHERE id=? AND owner_id=?").get(source.blobId, ownerId) as {duration_ms: number | null} | undefined)?.duration_ms
+        : content?.format === "media" ? content.durationMs : null;
+      return durationMs == null ? item : { ...item, durationMs };
+    });
     if (modernBinding?.adoptedFrom) originMessageId = row.source_id;
     // §11.7 来源3：多工程合成的定稿沿来源链展开全部封存工程的文件清单，每行 project 指明所属
     // 工程，同名 relativePath 不会指到另一个工程；最终主工程（projectRevision）分组在前，
@@ -662,6 +672,7 @@ export class AgentService {
     }
     return {
       video: { artifactId: subject.artifactId, revisionId: subject.revisionId },
+      ...(media.format === "media" && media.durationMs != null ? { durationMs: media.durationMs } : {}),
       workId: row.work_id, conversationId: row.conversation_id, title: artifact.title,
       finalizedAt: row.created_at, plan, content, originMessageId, narrationText, ...(audioSummary ? { audioSummary } : {}),
       project: modernBinding?.projectRevision ?? null,
@@ -928,6 +939,7 @@ export class AgentService {
       storeCommandReceipt(this.options.db, now, {
         ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
       }, input, receipt);
+      nameUntitledConversation(this.options.db, ownerId, conversationId, input.text);
       touchConversation(this.options.db, now, conversationId);
       return receipt;
     })();
@@ -959,6 +971,20 @@ export class AgentService {
       if (!videoRevision || videoArtifact.kind !== "video") {
         throw new AgentError("INVALID_INPUT", "作品库来源不是有效的视频修订。");
       }
+      if (selection.source.kind === "finalized_video") {
+        const { content, archivedAt } = this.readRevision(ownerId, videoArtifact.id, videoRevision.id);
+        const blobs = this.options.production?.blobs;
+        if (archivedAt || content.format !== "media" || !content.mimeType.startsWith("video/") || !blobs) {
+          throw new AgentError("INVALID_INPUT", "这版定稿视频当前不可用。");
+        }
+        const blob = blobs.get(ownerId, content.blobId);
+        blobs.verify(blob);
+        if (blob.mime_type !== content.mimeType) throw new AgentError("INVALID_INPUT", "定稿与视频文件不一致。");
+        items.push({ kind: "video", title: `${videoArtifact.title}（定稿 v${videoRevision.revision_number}）`,
+          content: { format: "media", blobId: blob.id, mimeType: content.mimeType, durationMs: content.durationMs,
+            ...(content.sources ? { sources: content.sources } : {}) } });
+        continue;
+      }
       const retained = retainedVideoMaterials(db, ownerId, selection.sourceVideo);
       const picked = selection.source;
       if (picked.kind === "artifact_revision") {
@@ -976,7 +1002,7 @@ export class AgentService {
         if (!material) throw new AgentError("INVALID_INPUT", "所选原始素材不在这版成片实际采用的输入里。");
         if (!this.options.production) throw new AgentError("CAPABILITY_UNAVAILABLE", "制作服务未装配，暂时无法引用原始素材。");
         const blob = this.options.production.blobs.get(ownerId, picked.blobId);
-        if (blob.mime_type !== "video/mp4" && blob.mime_type !== "video/webm" && blob.mime_type !== "image/png"
+        if (blob.mime_type !== "video/mp4" && blob.mime_type !== "video/webm" && blob.mime_type !== "video/quicktime" && blob.mime_type !== "image/png"
           && blob.mime_type !== "image/jpeg" && blob.mime_type !== "audio/mpeg" && blob.mime_type !== "audio/wav") {
           throw new AgentError("INVALID_INPUT", "所选原始素材不是可复用媒体。");
         }
@@ -997,7 +1023,7 @@ export class AgentService {
         const blob = stmt(db, "SELECT digest, mime_type, duration_ms FROM production_blobs WHERE id=? AND owner_id=?")
           .get(file.blobId, ownerId) as { digest: string; mime_type: string; duration_ms: number | null } | undefined;
         if (!blob) throw new AgentError("INVALID_INPUT", "所选工程文件已不存在。");
-        if (blob.mime_type === "video/mp4" || blob.mime_type === "video/webm" || blob.mime_type === "image/png"
+        if (blob.mime_type === "video/mp4" || blob.mime_type === "video/webm" || blob.mime_type === "video/quicktime" || blob.mime_type === "image/png"
           || blob.mime_type === "image/jpeg" || blob.mime_type === "audio/mpeg" || blob.mime_type === "audio/wav") {
           // 媒体工程文件只共享 blob、不复制字节；物化修订自动登记 revision_blob_links。
           items.push({ kind: blob.mime_type.split("/")[0]!, title: `${picked.relativePath}（作品库引用）`,
@@ -1385,6 +1411,17 @@ export class AgentService {
     return receipt;
   }
 
+  downloadDisposition(ownerId: string, revisionId: string | undefined, format: string): string {
+    const fallback = "attachment; filename=frame-" + format;
+    if (!revisionId) return fallback;
+    const row = stmt(this.options.db, `SELECT coalesce(w.title, a.title) title, r.revision_number revisionNumber, r.id revisionId
+      FROM artifact_revisions r JOIN artifacts a ON a.id=r.artifact_id LEFT JOIN works w ON w.id=a.work_id
+      WHERE a.owner_id=? AND r.id=?`).get(ownerId, revisionId) as {title:string; revisionNumber:number; revisionId:string} | undefined;
+    if (!row) return fallback;
+    const name = encodeURIComponent(revisionFileName(row.title, row, format)).replace(/['()*]/gu, c => "%" + c.charCodeAt(0).toString(16));
+    return fallback + "; filename*=UTF-8''" + name;
+  }
+
   downloadSubtitles(ownerId:string,artifactId:string,revisionId:string,format:string){
     if(format!=="srt" && format!=="vtt") throw new AgentError("INVALID_INPUT","请选择 SRT 或 WebVTT。");
     const {db}=this.options, revision=this.readRevision(ownerId,artifactId,revisionId);
@@ -1394,6 +1431,11 @@ export class AgentService {
     const edit=frozenEdit(db,this.mediaService().blobs,ownerId,row.run_id,revisionId);
     if(!edit) throw new AgentError("NOT_FOUND","无法读取字幕所用的剪辑版本。");
     return subtitleText(renderedCues(db,edit.scope,edit.run.work_id,edit.parameters,edit.slots).cues,format);
+  }
+
+  get edits() {
+    if (!this.options.edits) throw new AgentError("CAPABILITY_UNAVAILABLE", "当前入口未接入剪辑分析。");
+    return this.options.edits;
   }
 
   remixTimeline(ownerId:string,runId:string,revisionId:string){return readTimeline(this.options.db,this.mediaService().blobs,ownerId,runId,revisionId);}
@@ -1418,9 +1460,7 @@ export class AgentService {
       insertMessage(db,now,{id:messageId,conversationId,ownerId,requestId,role:"system_notice",kind:"notice",state:"completed",text:"已提交本地时间线微调。",target:null,createdSeq:nextSeq(db,"messages",conversationId),references:emptyReferences()});
       insertQueuedRequest(db,now,{id:requestId,conversationId,ownerId,commandId:input.commandId,text:"",target:null,skillId:null,modelId:null,queueSeq:nextQueueSeq(db,conversationId),messageId});
       stmt(db, "UPDATE requests SET state='completed',delivery_closed=1 WHERE id=?").run(requestId);
-      const result=production.admitLocalRender(ownerId,conversationId,{requestId,messageId},intent,probes);
-      stmt(db, "UPDATE production_runs SET remix_of_run_id=? WHERE id=?").run(runId,result.run.id);
-      result.run.remixOf=runId;
+      const result=production.admitLocalRender(ownerId,conversationId,{requestId,messageId},intent,probes,runId);
       storeCommandReceipt(db,now,key,input,result);
       touchConversation(db,now,conversationId);
       return result;
@@ -1495,7 +1535,7 @@ export class AgentService {
     return { recorded: true };
   }
 
-  readRequestDiagnostics(ownerId: string, requestId: string): { diagnostic: TurnDiagnostic; readable: string } {
+  readRequestDiagnostics(ownerId: string, requestId: string) {
     const request = getRequestRow(this.options.db, ownerId, requestId);
     if (!request) {
       throw new AgentError("NOT_FOUND", "没有找到这个请求。");
@@ -1504,7 +1544,29 @@ export class AgentService {
     if (!diagnostic) {
       throw new AgentError("NOT_FOUND", "该请求尚无已落库的回合诊断记录。");
     }
-    return { diagnostic, readable: formatTurnDiagnostic(diagnostic) };
+    // 分析和制作往往在对话结束后完成。按真实输出修订与运行终态读取，不把用户审阅时间算进渲染。
+    const analyses = stmt(this.options.db, `SELECT id AS jobId,state,json_extract(job_json,'$.analysisMs') AS analysisMs,
+      json_extract(job_json,'$.contentAnalysisMs') AS contentAnalysisMs,
+      json_extract(job_json,'$.analysisQueueMs') AS analysisQueueMs,
+      json_extract(job_json,'$.decodeMs') AS decodeMs,
+      json_extract(job_json,'$.selectMs') AS selectMs,
+      json_extract(job_json,'$.cacheHits') AS cacheHits,
+      json_extract(job_json,'$.sentCalls') AS sentCalls
+      FROM edit_jobs WHERE owner_id=? AND request_id=?`).all(ownerId, requestId);
+    const runs = stmt(this.options.db, `SELECT r.id AS runId,r.state,r.created_at AS started,
+      min(CASE WHEN a.kind='video' THEN v.created_at END) AS playable,
+      CASE WHEN r.state IN ('succeeded','failed','cancelled') THEN r.updated_at END AS finished
+      FROM production_runs r LEFT JOIN production_operations o ON o.run_id=r.id
+      LEFT JOIN artifact_revisions v ON v.id=o.output_revision_id LEFT JOIN artifacts a ON a.id=v.artifact_id
+      WHERE r.owner_id=? AND (r.source_request_id=? OR r.id IN
+        (SELECT json_extract(job_json,'$.runId') FROM edit_jobs WHERE owner_id=? AND request_id=?)) GROUP BY r.id`)
+      .all(ownerId, requestId, ownerId, requestId) as { runId: string; state: string; started: string; playable: string | null; finished: string | null }[];
+    return { diagnostic, readable: formatTurnDiagnostic(diagnostic), analyses,
+      runs: runs.map(({ runId, state, started, playable, finished }) => ({ runId, state, admittedAt: started,
+        firstRevisionMs: playable === null ? null : Date.parse(playable) - Date.parse(started),
+        firstPlayableMs: playable === null ? null : Date.parse(playable) - Date.parse(started),
+        batchMs: finished === null ? null : Date.parse(finished) - Date.parse(started) })) };
+
   }
 
   // —— 事件（SSE 数据源）——

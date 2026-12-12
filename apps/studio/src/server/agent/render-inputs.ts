@@ -32,7 +32,7 @@ export function validateRenderCanvas(parameters: Pick<NativeInput, "width" | "he
   }
 }
 
-// 按视觉片段票数选主画幅，同票沿第一次出现的画幅。同画幅使用已知素材的最高 720p/1080p 档。
+// 有明确时间段的混剪按有效时长选主画幅，平局按来源槽号。其余模式保持原规则。同画幅使用已知素材的最高 720p/1080p 档。
 export function resolveRenderCanvas(parameters: NativeInput, inputs: OperationRequest["inputs"], facts: TrustedOperationInput[],
   producers: Map<string, OperationRequest>, frozen: Map<string, RenderParameters>, probes?: Map<string, RenderFileProbe>): Canvas {
   const fps = parameters.fps ?? 24;
@@ -48,8 +48,8 @@ export function resolveRenderCanvas(parameters: NativeInput, inputs: OperationRe
     validateRenderCanvas({ ...parameters, fps });
     return { width: parameters.width!, height: parameters.height!, fps };
   }
-  const groups = new Map<string, { ratio: readonly [number, number]; count: number; tier: number }>();
-  for (const slot of slots) {
+  const groups = new Map<string, { ratio: readonly [number, number]; count: number; tier: number; first: number }>();
+  for (const [index, slot] of slots.entries()) {
     const ref = inputs[slot]!, fact = facts[slot]!;
     let source: { width: number; height: number } | undefined;
     if (ref.kind === "operation_output") {
@@ -75,13 +75,14 @@ export function resolveRenderCanvas(parameters: NativeInput, inputs: OperationRe
     const aspect = source.width / source.height;
     const ratio = ratios.reduce((best, next) => Math.abs(Math.log(aspect * next[1] / next[0])) < Math.abs(Math.log(aspect * best[1] / best[0])) ? next : best);
     const key = ratio.join(":");
-    const group = groups.get(key) ?? { ratio, count: 0, tier: 720 };
-    group.count++;
+    const first = parameters.assembly === "mixed_concat" ? slot : index;
+    const group = groups.get(key) ?? { ratio, count: 0, tier: 720, first };
+    group.first = Math.min(first, group.first);
+    group.count += parameters.assembly === "mixed_concat" ? parameters.segments[index]!.durationMs : 1;
     if (Math.min(source.width, source.height) >= 1080) group.tier = 1080;
     groups.set(key, group);
   }
-  let dominant: { ratio: readonly [number, number]; count: number; tier: number } | undefined;
-  for (const group of groups.values()) if (!dominant || group.count > dominant.count) dominant = group;
+  const dominant = [...groups.values()].sort((a,b) => b.count - a.count || a.first - b.first)[0];
   if (!dominant) throw new AgentError("INVALID_INPUT", "合成需要至少一个视觉片段。");
   const [w, h] = dominant.ratio;
   return { width: dominant.tier * w / Math.min(w, h), height: dominant.tier * h / Math.min(w, h), fps };

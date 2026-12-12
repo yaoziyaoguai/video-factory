@@ -101,13 +101,18 @@ for (const [path, pathItem] of Object.entries(api.paths)) {
       const requestRef = formats[0][1].schema.$ref;
       const name = requestRef.split("/").at(-1);
       const payload = schema.$defs[name];
-      // 原生包管理不产生命令回执；仅这两个精确操作/路径/写体例外，旧命令仍逐分支检查幂等身份。
+      // 原生包管理、归档和计时不建命令；完成分块还支持旧客户端以 uploadId 取回原命令。
       const isSkillPackageMutation = method === "post" && (
         (path === "/settings/skills/install" && operation.operationId === "installSkillPackage" && name === "InstallSkillPackage") ||
         (path === "/settings/skills/remove" && operation.operationId === "removeSkillPackage" && name === "RemoveSkillPackage")
       );
       const branches = (payload.oneOf ?? [payload]).map(branch => branch.$ref ? schema.$defs[branch.$ref.split("/").at(-1)] : branch);
-      if (!isSkillPackageMutation && !branches.every(branch => branch.required?.includes("commandId"))) throw new Error(`Mutation without idempotency identity: ${operation.operationId}`);
+      const isInternalUpdate = method === "post" && operation["x-internal"] === true && (
+        (path === "/conversations/{conversationId}/archive" && name === "ArchiveConversationBody") ||
+        (path === "/conversations/{conversationId}/upload-sessions/{uploadId}/complete" && name === "CompleteUploadSession") ||
+        (path === "/requests/{requestId}/client-timing" && name === "ClientTiming")
+      );
+      if (!isSkillPackageMutation && !isInternalUpdate && !branches.every(branch => branch.required?.includes("commandId"))) throw new Error(`Mutation without idempotency identity: ${operation.operationId}`);
       if (!operation.parameters.some(p => p.name === "Origin" && p.required)) throw new Error(`Missing Origin requirement: ${operation.operationId}`);
       referencedPayloads.add(name);
     }
@@ -116,6 +121,22 @@ for (const [path, pathItem] of Object.entries(api.paths)) {
       if (payload) referencedPayloads.add(payload);
     }
   }
+}
+// 仅检查业务插件静态注册的操作；健康检查单独挂载。权限和响应由 HTTP 集成测试验证。
+const routeSource = readFileSync(join(repoRoot, "apps/studio/src/server/agent/routes.ts"), "utf8");
+const registered = new Set();
+for (const [, method, raw] of routeSource.matchAll(/app\.(get|put|post|patch|delete)(?:<[^\n]*?>)?\(\s*"(\/[^"\n]+)"/g)) {
+  const path = raw.replace(/:(\w+)/g, "{$1}");
+  const operation = api.paths[path]?.[method];
+  if (!operation) throw new Error(`No contract for ${method} ${path}`);
+  registered.add(`${method} ${path}`);
+  if (method === "get") continue;
+  const required = new Map(operation.parameters.filter(p => p.in === "header" && p.required).map(p => [p.name.toLowerCase(), p.schema]));
+  if (!required.has("origin") || required.get("x-video-factory-request")?.const !== "studio") throw new Error(`Missing studio headers: ${path}`);
+  if (path === "/conversations/{conversationId}/messages" && required.get("x-frame-draft-send")?.const !== "1") throw new Error("Draft send version missing");
+}
+for (const [path, ops] of Object.entries(api.paths)) for (const method of Object.keys(ops)) {
+  if (path !== "/health" && !registered.has(`${method} ${path}`)) throw new Error(`Unregistered operation: ${method} ${path}`);
 }
 for (const name of referencedPayloads) {
   if (!examples.some(e => e.schema === name && e.valid)) throw new Error(`No valid consumer fixture for HTTP payload ${name}`);

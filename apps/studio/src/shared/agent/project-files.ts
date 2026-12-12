@@ -8,7 +8,7 @@ const PROJECT_FILE_MIME: Record<string, string> = {
   ".py": "text/x-python", ".sh": "text/x-shellscript",
   // 媒体工程文件按扩展名登记准确 MIME：作品库选材据此区分共享 blob 与文本副本（G4-2）。
   ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".mp4": "video/mp4", ".webm": "video/webm",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
 };
 export function projectFileMime(file: string): string {
   const name = file.split("/").at(-1)!;

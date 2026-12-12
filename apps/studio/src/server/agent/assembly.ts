@@ -7,6 +7,7 @@ import { BillingStatements } from "./billing-statements.js";
 import { openAgentDatabase, type AgentDatabase } from "./db.js";
 import { EventHub } from "./event-log.js";
 import { PiRuntimeHost, type PiHostOptions } from "./pi-runtime.js";
+import { EditService } from "./edit-service.js";
 import { BusinessTools, buildAgentTools, type CrashPointHook } from "./pi-tools.js";
 import { AgentService } from "./agent-service.js";
 import { ConversationRunnerRegistry, type TransientRetryPolicy } from "./executor.js";
@@ -46,6 +47,7 @@ export interface AgentRuntimeOptions {
   /** 隔离创作环境（原生创作工具与 publish_project）；缺省时两者不可用。 */
   creative?: { runner: CreativeRunner };
   displayName?: string;
+  transcribe?: typeof import("./subtitle-service.js").transcribeSource;
   onHostReady?: (host: PiRuntimeHost) => void;
   /** 文本工厂：在已有 db 上先完成设置初始化（先于 worker 与 Pi 恢复），再返回动态目录与绑定解析。 */
   text?: {
@@ -128,12 +130,13 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   options.onHostReady?.(host);
 
   // 素材/资讯工具总是装配：未启用时如实 CAPABILITY_UNAVAILABLE，不隐藏工具。
+  const edits = new EditService(db, clock, hub, production, options.transcribe, host.judgeEdit.bind(host));
   const businessTools = new BusinessTools(db, clock, catalog, options.crashPoint, blobs, {
     workRoot: path.join(options.dataDir, "material-work"),
     // Pixabay 服务条款要求缓存 API 响应 24h；缓存放在数据目录，不进用户媒体库。
     cacheRoot: options.materials?.cacheRoot ?? path.join(options.dataDir, "stock-cache"),
     ...(options.materials?.stockFetch ? { stockFetch: options.materials.stockFetch } : {}),
-  }, production, options.creative ? { runner: options.creative.runner, workspace: editingWorkspace } : undefined, channel?.requireSpeechConfirmation ?? false, channel?.flowClient);
+  }, production, options.creative ? { runner: options.creative.runner, workspace: editingWorkspace } : undefined, channel?.requireSpeechConfirmation ?? false, channel?.flowClient, edits);
   // §11.7 来源6/7：作品明确后把已发送选材原字节准备到该作品输入位置；与 BusinessTools 同一 runner/blobs 边界。
   const prepareLibraryInputs = options.creative
     ? (ownerId: string, conversationId: string, workId: string) =>
@@ -164,7 +167,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     ...(options.diagnosticLog ? { diagnosticLog: options.diagnosticLog } : {}),
     providerConnections: options.providerConnections ?? false,
     importedSettings: options.importedSettings ?? [], retention,
-    db, clock, hub, host, blobs, registry,
+    db, clock, hub, host, blobs, registry, edits,
     catalog,
     models: options.models,
     defaultTextBinding: textChannel?.defaultBinding
@@ -181,12 +184,13 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   const bills=new BillingStatements(db,clock,hub,process.env.FRAME_BILLING_STATEMENT_SOURCE ?? path.join(options.dataDir,"billing-statements.ndjson"));
   service.recover();
   service.startBackground();
+  edits.start();
   if (worker && options.media?.autoStart !== false) {
     production.on("work", () => worker.poke());
     worker.start();bills.start();
   }
 
   return { service, host, database: db, retention, registry, ...(production ? { production } : {}), ...(worker ? { worker } : {}),
-    close: async () => { await bills.close();await worker?.close(); await service.close(); await port?.close?.(); if (db.open) db.close(); },
+    close: async () => { await bills.close(); await edits.close(); await worker?.close(); await service.close(); await port?.close?.(); if (db.open) db.close(); },
   };
 }

@@ -1,3 +1,4 @@
+import type { EditCommand, EditJob, EditJobs, UploadSessionState } from "../../shared/agent/generated/contracts.js";
 import type { ProviderConnectionProbe, ProviderConnectionSettings, SaveProviderConnection, SaveProviderConnectionReceipt, AvailableProviderModels } from "../../shared/agent/generated/contracts.js";
 import { notifyAuthenticationLoss, takeInitialBootstrap } from "../auth-api.js";
 import { hashBlobSha256 } from "./sha256.js";
@@ -107,14 +108,6 @@ function cancelUploadSession(conversationId: string, uploadId: string): void {
     headers: { "x-video-factory-request": "studio" },
     keepalive: true,
   }).catch(() => undefined);
-}
-
-interface UploadSessionInitReceipt {
-  uploadId: string;
-  chunkSize: number;
-  totalChunks: number;
-  uploadedChunks: number[];
-  completedReceipt?: UploadReceipt;
 }
 
 const CHUNK_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
@@ -348,7 +341,7 @@ async function uploadChunkedFile(
   if (signal.aborted) throw abortError();
   const digest = await hashFile(input.file, signal);
   const base = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/upload-sessions`;
-  const session = await requestJson<UploadSessionInitReceipt>("POST", base, {
+  const session = await requestJson<UploadSessionState>("POST", base, {
     commandId: input.commandId,
     expectedRevision: input.expectedRevision,
     rights: input.rights,
@@ -667,6 +660,9 @@ export const agentApi = {
   readMessage: (id: string) => requestJson<Message>("GET", `/api/agent/v1/messages/${encodeURIComponent(id)}`),
   readArtifactHead: (id: string) => requestJson<ArtifactHead>("GET", `/api/agent/v1/artifacts/${encodeURIComponent(id)}`),
   readProposal: (id: string) => requestJson<Proposal>("GET", `/api/agent/v1/proposals/${encodeURIComponent(id)}`),
+  listEdits: (conversation: string, signal: AbortSignal) => requestJson<EditJobs>("GET", `/api/agent/v1/conversations/${encodeURIComponent(conversation)}/edits`, undefined, "no-store", signal),
+  readEdit: (conversation: string, id: string, revision: number) => requestJson<EditJob>("GET", `/api/agent/v1/conversations/${encodeURIComponent(conversation)}/edits/${encodeURIComponent(id)}?revision=${revision}`),
+  changeEdit: (conversation: string, id: string, input: EditCommand) => requestJson<EditJob>("POST", `/api/agent/v1/conversations/${encodeURIComponent(conversation)}/edits/${encodeURIComponent(id)}`, input),
   readRun: (id: string) => requestJson<Run>("GET", `/api/agent/v1/runs/${encodeURIComponent(id)}`),
   readWork: (id: string) => requestJson<Work>("GET", `/api/agent/v1/works/${encodeURIComponent(id)}`),
   latestReviewFeedback: (workId: string, groupId: string, itemId: string) => requestJson<{ message: Message | null }>("GET", `/api/agent/v1/works/${encodeURIComponent(workId)}/groups/${encodeURIComponent(groupId)}/items/${encodeURIComponent(itemId)}/latest-feedback`),

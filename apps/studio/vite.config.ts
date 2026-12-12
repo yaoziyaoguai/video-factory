@@ -12,6 +12,9 @@ const apiPort = Number(process.env.STUDIO_PORT ?? 4318);
 // /api 代理，不影响真实后端开发（后端 blob id 不会与 preview- 前缀 collide）。
 const previewAssetsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "src/client/agent/preview/assets");
 const PREVIEW_BLOBS: Record<string, { content: string; poster?: string; type: string }> = {
+  "preview-blob-cut": { content: "trail-demo.mp4", poster: "trail-1.png", type: "video/mp4" },
+  "preview-start-1": { content: "trail-1.png", type: "image/png" },
+  "preview-start-2": { content: "trail-2.png", type: "image/png" },
   "preview-blob-trail-video": { content: "trail-preview.mp4", poster: "trail-1.png", type: "video/mp4" },
   "preview-blob-trail-voice": { content: "narration.mp3", type: "audio/mpeg" },
   "preview-blob-coffee-video": { content: "coffee-preview.mp4", poster: "coffee-home.png", type: "video/mp4" },
@@ -21,7 +24,7 @@ const previewBlobPlugin: Plugin = {
   name: "frame-preview-blobs",
   configureServer(server) {
     server.middlewares.use((req, res, next) => {
-      const match = /^\/api\/agent\/v1\/blobs\/([^/]+)\/(content|poster)$/.exec(req.url ?? "");
+      const match = /^\/api\/agent\/v1\/blobs\/([^/]+)\/(content|poster)$/.exec(req.url?.split("?", 1)[0] ?? "");
       const blob = match ? PREVIEW_BLOBS[match[1]!] : undefined;
       const file = blob !== undefined && match !== null ? blob[match[2] as "content" | "poster"] : undefined;
       if (!match || !blob || !file) return next();

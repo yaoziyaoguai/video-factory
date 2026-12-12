@@ -203,6 +203,10 @@ describe("agent vertical (HTTP + SQLite + Pi Faux)", () => {
       cutover = true;
       const blocked = await app.inject({ method: "POST", url, headers, payload: { ...original, commandId: "old-duplicate" } });
       assert.equal(blocked.statusCode, 409);
+      assert.equal(blocked.json().code, "STALE_REVISION");
+      const stale = await app.inject({ method: "POST", url, headers: { ...headers, [DRAFT_SEND_HEADER]: "0" }, payload: { ...original, commandId: "stale-send" } });
+      assert.equal(stale.statusCode, 409);
+      assert.equal(stale.json().code, "STALE_REVISION");
       assert.equal(blocked.json().retryAction, "reload");
       assert.match(blocked.json().message, /刷新页面.*草稿仍然保留/);
       const replay = await app.inject({ method: "POST", url, headers, payload: original });
@@ -215,6 +219,10 @@ describe("agent vertical (HTTP + SQLite + Pi Faux)", () => {
       const fresh = await app.inject({ method: "POST", url, headers: { ...headers, [DRAFT_SEND_HEADER]: DRAFT_SEND_VERSION },
         payload: { ...original, commandId: "new-deliberate" } });
       assert.equal(fresh.statusCode, 202, fresh.body);
+      const withoutVersion = await app.inject({ method: "POST", url, headers, payload: { ...original, commandId: "new-deliberate" } });
+      assert.equal(withoutVersion.statusCode, 202);
+      assert.equal(withoutVersion.json().requestId, fresh.json().requestId);
+      assert.equal(withoutVersion.json().replayed, true);
       const completed = assembly.database.prepare("SELECT count(*) FROM requests WHERE conversation_id=? AND state='completed'").pluck();
       await waitFor(async () => completed.get(created.id) === 2);
       assert.equal(faux.state.callCount - before, 2);

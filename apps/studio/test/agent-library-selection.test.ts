@@ -339,6 +339,18 @@ it("G4-2 跨会话库选材：定稿准确音频在 B 读原字节并再次交�
     assert.equal((crossOwner as {code?: string}).code, "NOT_FOUND");
     assert.equal(f.app.service.snapshot("local-owner", other.id).messages.items
       .filter(message => message.librarySelections?.length).length, 1, "失败发送不落消息");
+    f.app.faux!.setResponses([fauxAssistantMessage("已收到成片。")]);
+    await f.app.service.sendMessage("local-owner", other.id, { ...input("只带定稿成片"),
+      librarySelections: [{ sourceVideo: library[0]!.video, source: { kind: "finalized_video" } }] });
+    while (f.app.service.snapshot("local-owner", other.id).activeRequestId) await delay(20, undefined, { signal });
+    const selected = f.app.service.snapshot("local-owner", other.id).messages.items.find(m => m.text === "只带定稿成片")!.references.artifacts[0]!;
+    const copied = f.app.service.readRevision("local-owner", selected.artifactId, selected.revisionId);
+    assert.notEqual(selected.revisionId, draft.revisionId);
+    assert.equal(copied.content.format === "media" && copied.content.blobId, draftRevision.content.blobId);
+    assert.equal(library[0]!.durationMs, draftRevision.content.durationMs);
+    const otherOwner = await rejection(() => f.app.service.sendMessage("other-owner", stranger.id, { ...input("定稿"),
+      librarySelections: [{ sourceVideo: library[0]!.video, source: { kind: "finalized_video" } }] }));
+    assert.match(otherOwner.message, /没有找到这件作品库视频/);
   } finally { await f.close(); }
 });
 

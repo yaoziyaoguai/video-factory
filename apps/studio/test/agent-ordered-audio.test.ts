@@ -532,6 +532,21 @@ it("M3-E2：音轨长于画面的有声 WebM 经本地受理→worker 真实拼�
   const webmFile = path.join(assets.directory, "tone.webm");
   // 画面 2s、700Hz 音轨 3.2s：容器时长≈3.2s，画面时段 2s 只在视频轨标签里。
   await makeWebmToneClip(webmFile, "red", 2, 700, 3.2);
+  const delayed = path.join(assets.directory, "starts-late.webm");
+  await run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=2",
+    "-f", "lavfi", "-i", "sine=frequency=300:duration=3", "-vf", "setpts=PTS+10", "-c:v", "libvpx", "-c:a", "libopus", delayed]);
+  const late = await probeVideoFile(delayed);
+  assert.ok(late.audioLeadMs! >= 390, "夹具必须包含约 400ms 的前导音频");
+  assert.equal(late.videoDurationMs, 2000, "DURATION 不能把第一帧之前的偏移算作可用画面");
+  const withoutTags = path.join(assets.directory, "no-duration.webm");
+  // 等长改名使 DURATION 不可见，不重编码声画或改变容器时长。
+  const untitled = readFileSync(webmFile);
+  const tag = untitled.indexOf("DURATION");
+  assert.ok(tag >= 0);
+  untitled.write("IGNORED_", tag, "ascii");
+  writeFileSync(withoutTags, untitled);
+  const fromPackets = await probeVideoFile(withoutTags);
+  assert.ok(Math.abs(fromPackets.videoDurationMs - 2000) <= 40 && fromPackets.durationMs > 3100);
   const webmFacts = await probeVideoFile(webmFile);
   assert.equal(webmFacts.mimeType, "video/webm");
   assert.equal(webmFacts.hasAudio, true);

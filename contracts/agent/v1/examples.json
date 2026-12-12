@@ -11790,5 +11790,350 @@
         "outputCount": 1
       }
     }
+  },
+  {
+    "name": "long source excerpt",
+    "schema": "MixedConcatSegments",
+    "value": [
+      {
+        "kind": "video",
+        "inputSlot": 0,
+        "startMs": 190000,
+        "durationMs": 12000
+      }
+    ],
+    "valid": true
+  },
+  {
+    "name": "editing jobs empty",
+    "schema": "EditJobs",
+    "value": {
+      "items": []
+    },
+    "valid": true
+  },
+  {
+    "name": "cancel editing job",
+    "schema": "EditCommand",
+    "value": {
+      "commandId": "cmd",
+      "expectedRevision": 1,
+      "action": "cancel"
+    },
+    "valid": true
+  },
+  {
+    "name": "reject unbound selection",
+    "schema": "EditCommand",
+    "value": {
+      "commandId": "cmd",
+      "expectedRevision": 1,
+      "action": "confirm"
+    },
+    "valid": false
+  },
+  {
+    "name": "editing job queued",
+    "schema": "EditJob",
+    "value": {
+      "id": "job",
+      "workId": "w",
+      "revision": 1,
+      "mode": "speech",
+      "goal": "保留结论",
+      "targetMs": 60000,
+      "sources": [
+        {
+          "ref": {
+            "artifactId": "a",
+            "revisionId": "r"
+          },
+          "name": "手机.mov",
+          "blobId": "blob",
+          "previewBlobId": "proxy",
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "durationMs": 6000,
+          "hasAudio": true
+        }
+      ],
+      "state": "queued",
+      "stage": "等候分析",
+      "createdAt": "2026-12-12T00:00:00Z",
+      "updatedAt": "2026-12-12T00:00:00Z"
+    },
+    "valid": true
+  },
+  {
+    "name": "submitted edit remembers explicit listening acknowledgement",
+    "schema": "EditJob",
+    "value": {
+      "id": "job",
+      "workId": "w",
+      "revision": 4,
+      "mode": "speech",
+      "goal": "保留结论",
+      "targetMs": 60000,
+      "sources": [
+        {
+          "ref": {
+            "artifactId": "a",
+            "revisionId": "r"
+          },
+          "name": "手机.mov",
+          "blobId": "blob",
+          "previewBlobId": "proxy",
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "durationMs": 6000,
+          "hasAudio": true
+        }
+      ],
+      "state": "submitted",
+      "stage": "已确认，正在剪辑",
+      "createdAt": "2026-12-12T00:00:00Z",
+      "updatedAt": "2026-12-12T00:00:00Z",
+      "runId": "run",
+      "confirmedReview": true,
+      "confirmedMode": "soft",
+      "confirmedCaptions": [
+        {
+          "artifactId": "subs",
+          "revisionId": "sr"
+        }
+      ]
+    },
+    "valid": true
+  },
+  {
+    "name": "select source edits",
+    "schema": "ToolEditVideo",
+    "value": {
+      "action": "suggest",
+      "workId": "w",
+      "mode": "highlights",
+      "goal": "保留落日",
+      "targetMs": 60000,
+      "sources": [
+        {
+          "artifactId": "a",
+          "revisionId": "r"
+        }
+      ]
+    },
+    "valid": true
+  },
+  {
+    "name": "internal HTTP ArchiveConversationBody",
+    "schema": "ArchiveConversationBody",
+    "value": {},
+    "valid": true
+  },
+  {
+    "name": "internal HTTP ArchivedConversation",
+    "schema": "ArchivedConversation",
+    "value": {
+      "id": "c1",
+      "archivedAt": "2026-12-12T00:00:00.000Z"
+    },
+    "valid": true
+  },
+  {
+    "name": "internal HTTP OpenUploadSession",
+    "schema": "OpenUploadSession",
+    "value": {
+      "commandId": "up1",
+      "expectedRevision": 1,
+      "rights": "owned_or_licensed",
+      "fileName": "phone.mov",
+      "mimeType": "video/quicktime",
+      "sizeBytes": 536870912
+    },
+    "valid": true
+  },
+  {
+    "name": "internal HTTP CompleteUploadSession",
+    "schema": "CompleteUploadSession",
+    "value": {
+      "commandId": "up1",
+      "expectedRevision": 1,
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "valid": true
+  },
+  {
+    "name": "internal HTTP UploadSessionState",
+    "schema": "UploadSessionState",
+    "value": {
+      "uploadId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "chunkSize": 4194304,
+      "totalChunks": 128,
+      "uploadedChunks": [
+        0
+      ]
+    },
+    "valid": true
+  },
+  {
+    "name": "internal HTTP UploadChunkReceipt",
+    "schema": "UploadChunkReceipt",
+    "value": {
+      "uploadId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "chunkIndex": 0,
+      "sizeBytes": 4194304
+    },
+    "valid": true
+  },
+  {
+    "name": "internal HTTP ClientTiming",
+    "schema": "ClientTiming",
+    "value": {
+      "source": "submitted",
+      "clientTtftMs": 180,
+      "submitToAckMs": 10,
+      "ackToFirstDeltaMs": 160,
+      "streamOpenToFirstDeltaMs": null,
+      "deltaToPaintMs": 10,
+      "firstBatchChars": 1
+    },
+    "valid": true
+  },
+  {
+    "name": "internal HTTP TimingRecorded",
+    "schema": "TimingRecorded",
+    "value": {
+      "recorded": true
+    },
+    "valid": true
+  },
+  {
+    "name": "internal HTTP ClientTiming invalid",
+    "schema": "ClientTiming",
+    "value": {
+      "source": "submitted",
+      "clientTtftMs": 180,
+      "submitToAckMs": 10,
+      "ackToFirstDeltaMs": 160,
+      "streamOpenToFirstDeltaMs": null,
+      "deltaToPaintMs": 10,
+      "firstBatchChars": 1,
+      "bogus": 0
+    },
+    "valid": false
+  },
+  {
+    "name": "internal HTTP RequestDiagnostics",
+    "schema": "RequestDiagnostics",
+    "value": {
+      "diagnostic": {
+        "requestId": "r1",
+        "conversationId": "c1",
+        "queueMs": 2,
+        "prepareMs": 3,
+        "serverTtftMs": 170,
+        "firstTextOffsetMs": 165,
+        "outcome": "completed",
+        "tools": [],
+        "upstreamCalls": [],
+        "client": {
+          "source": "submitted",
+          "clientTtftMs": 180,
+          "submitToAckMs": 10,
+          "ackToFirstDeltaMs": 160,
+          "streamOpenToFirstDeltaMs": null,
+          "deltaToPaintMs": 10,
+          "firstBatchChars": 1
+        }
+      },
+      "readable": "queue=2ms",
+      "runs": [],
+      "analyses": []
+    },
+    "valid": true
+  },
+  {
+    "schema": "EditCommand",
+    "name": "content judgment requires explicit disclosure consent",
+    "valid": false,
+    "value": {
+      "commandId": "approve-1",
+      "action": "analyze_content",
+      "expectedRevision": 2,
+      "plan": {
+        "artifactId": "a",
+        "revisionId": "r"
+      },
+      "captions": [],
+      "model": {
+        "providerId": "test",
+        "modelId": "test",
+        "configurationRevisionId": "rev",
+        "connectionId": "conn"
+      },
+      "allowTransfer": false
+    }
+  },
+  {
+    "schema": "EditJudgments",
+    "name": "judge may only name a candidate and its reasoning",
+    "valid": true,
+    "value": [
+      {
+        "id": "v1-6000",
+        "label": "行人离开水幕",
+        "reason": "保留动作末尾",
+        "required": true,
+        "position": 1,
+        "keep": true
+      }
+    ]
+  },
+  {
+    "schema": "EditCommand",
+    "name": "choose the stored preservation option",
+    "valid": true,
+    "value": {
+      "commandId": "select-full",
+      "action": "choose",
+      "expectedRevision": 3,
+      "plan": {
+        "artifactId": "a",
+        "revisionId": "v3"
+      },
+      "captions": [],
+      "variant": "complete"
+    }
+  },
+  {
+    "schema": "EditCommand",
+    "name": "cannot raise the budget on the client",
+    "valid": false,
+    "value": {
+      "commandId": "select-full",
+      "action": "choose",
+      "expectedRevision": 3,
+      "plan": {
+        "artifactId": "a",
+        "revisionId": "v3"
+      },
+      "captions": [],
+      "variant": "complete",
+      "budgetMs": 120000
+    }
+  },
+  {
+    "name": "bring the exact final revision",
+    "schema": "LibrarySelectionSource",
+    "valid": true,
+    "value": {
+      "kind": "finalized_video"
+    }
+  },
+  {
+    "name": "finalized selection cannot supply a blob",
+    "schema": "LibrarySelectionSource",
+    "valid": false,
+    "value": {
+      "kind": "finalized_video",
+      "blobId": "blob_other"
+    }
   }
 ]

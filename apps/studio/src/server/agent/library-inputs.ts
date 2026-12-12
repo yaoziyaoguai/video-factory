@@ -38,7 +38,7 @@ export async function ensureLibraryInputs(
 // 发送时 planLibrarySelections 已验证选材落在定稿留存清单里；这里只按冻结修订重新解析
 // 输入位置。修订行不存在（历史数据被外部清理）就没有可准备的原字节，跳过该来源。
 function libraryInputItem(db: AgentDatabase, selection: LibrarySelection): { sourceKey: string; path: string; blobId: string } | null {
-  const source = selection.source;
+  const source = selection.source.kind === "finalized_video" ? { kind: "artifact_revision" as const, ...selection.sourceVideo } : selection.source;
   if (source.kind === "run_input") {
     const blob = db.prepare("SELECT mime_type FROM production_blobs WHERE id=?").get(source.blobId) as { mime_type: MediaContent["mimeType"] } | undefined;
     const extension = blob ? MEDIA_INPUT_EXTENSION[blob.mime_type] : undefined;

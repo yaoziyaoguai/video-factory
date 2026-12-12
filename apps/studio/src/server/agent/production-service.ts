@@ -98,6 +98,8 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     const final = spec.operations.find(op => op.operationId === spec.finalOutput.operationId && op.outputSlot === spec.finalOutput.outputSlot);
     if (!final) throw new AgentError("PROPOSAL_STALE", "提案的最终输出已失效，请重新准备。");
     const finalIsVideo = finalOutputIsVideo(final);
+    if (spec.workId && spec.operations.some(op => op.kind === "render") && this.db.prepare("SELECT 1 FROM edit_jobs WHERE work_id=? AND state IN ('queued','running','ready','failed')").get(spec.workId))
+      throw new AgentError("AUTHORIZATION_REQUIRED", "剪辑建议尚未受理，不能以付费提案替代选段确认。");
     // 快照里声明的实际输入修订与媒体 blob：受理只复核仍可用的冻结事实，不读最新稿。
     // 新付费 spec 核对准确修订的 digest（冻结版本可用即可，新稿不阻断在途运行）；
     // 旧 spec 沿原 head 一致性（其受理语义建立在“内容仍是最新版”上）。
@@ -200,12 +202,14 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
 
   // render_project 的本地受理（§4.2.1）：免费动作不建提案/授权/账单；真实请求来源由调用方从
   // 当前请求注入。目标在同一事务内解析或分配并随操作冻结，新事项尚无草稿、只展示“制作中”。
-  admitLocalRender(ownerId: string, conversationId: string, request: { requestId: string; messageId: string }, intent: ToolRenderProject, probes?: Map<string, RenderFileProbe>): LocalCreationReceipt {
+  admitLocalRender(ownerId: string, conversationId: string, request: { requestId: string; messageId: string }, intent: ToolRenderProject, probes?: Map<string, RenderFileProbe>, parent?: string): LocalCreationReceipt {
     if (!this.enabled) throw new AgentError("CAPABILITY_UNAVAILABLE", "制作能力尚未接入，暂不能受理这次本地制作。");
     const receipt = this.db.transaction(() => {
       requireActiveConversation(this.db, ownerId, conversationId);
       const work = requireWork(this.db, ownerId, conversationId, intent.workId);
       if (workInFlight(this.db, work.id)) throw new AgentError("RUN_BUSY", "这件作品已经在制作中。");
+      if (this.db.prepare("SELECT 1 FROM edit_jobs WHERE (work_id=? OR request_id=?) AND state IN ('queued','running','ready','failed')").get(work.id, request.requestId))
+        throw new AgentError("AUTHORIZATION_REQUIRED", "请先确认这版选段或取消建议，不能直接提交渲染。");
       const scope = { ownerId, conversationId };
       const inputSources = intent.inputSources.map(source => resolveContentSource(this.db, scope, source));
       const reviewInputs = intent.reviewInputs.map(input => verifyReviewInput(this.db, scope, input, { workId: work.id }));
@@ -317,6 +321,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       const seq = (this.db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 AS n FROM production_runs WHERE conversation_id=?").get(conversationId) as { n: number }).n;
       this.db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,source_request_id,title,frozen_target_json,state,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,NULL,?,?,NULL,'queued',?,?,?)")
         .run(runId, ownerId, conversationId, work.id, snapshotId, request.requestId, intent.title, seq, now, now);
+      if (parent) this.db.prepare("UPDATE production_runs SET remix_of_run_id=? WHERE id=?").run(parent, runId);
       for (const source of inputSources) if (source.kind === "artifact_revision") {
         this.db.prepare("INSERT OR IGNORE INTO production_input_locks(run_id,artifact_id) VALUES(?,?)").run(runId, source.artifactId);
       }

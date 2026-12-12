@@ -6,6 +6,7 @@ import type {
 } from "../../shared/agent/generated/contracts.js";
 import { projectFileMime } from "../../shared/agent/project-files.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
+import { runEnded } from "./workspace-state.js";
 import { blobUrl } from "./review-content.js";
 import { RevisionExports } from "./RevisionExports.js";
 import { MarkdownBody } from "./markdown.js";
@@ -14,7 +15,7 @@ import { subtitleDownloadUrl, type ReviewBuffers } from "./review-edits.js";
 import type { RevisionRef } from "../../shared/agent/generated/contracts.js";
 const SubtitleTrackPanel = lazy(() => import("./SubtitleTrackPanel.js").then(module => ({ default: module.SubtitleTrackPanel })));
 
-export const runEnded = (state: Run["state"]) => ["succeeded", "failed", "cancelled"].includes(state);
+
 const money = (amount: number) => `¥${(amount / 100).toFixed(2)}`;
 const COLAB_CU_BASIS = "按显卡与实际运行时长核算，暂无实测范围";
 
@@ -433,6 +434,7 @@ function ModelPoolSelect({
 
 function ProposalScope({
   spec,
+  simulated,
   audioSummary,
   artifacts = [],
   revisions = {},
@@ -444,6 +446,7 @@ function ProposalScope({
   onRebindOperation,
 }: ScopeProps & {
   spec: Proposal["spec"];
+  simulated: boolean;
   audioSummary?: AudioSummary | undefined;
   canEditModels?: boolean;
   rebinding?: boolean;
@@ -509,7 +512,7 @@ function ProposalScope({
           <strong>{opTitle}</strong><span className="agent-operation-line">{operationSummary(op)}</span>
           <span className="agent-operation-line">
             {flowQuote
-              ? `本次实时总价 ${flowQuote.credits} ${flowUnitLabel(flowQuote.unit)}（页面产出 ${flowQuote.outputCount} ${op.kind === "video" ? "条" : "首"}${flowQuote.outputCount > 1 ? "，取 1 份入库" : ""}） · 最多 ${op.maxCreateAttempts} 次`
+              ? `本次${simulated ? "模拟" : "实时"}总价 ${flowQuote.credits} ${flowUnitLabel(flowQuote.unit)}（页面产出 ${flowQuote.outputCount} ${op.kind === "video" ? "条" : "首"}${flowQuote.outputCount > 1 ? "，取 1 份入库" : ""}） · 最多 ${op.maxCreateAttempts} 次`
               : isFlowOp
               ? `实时积分报价缺失 · 最多 ${op.maxCreateAttempts} 次`
               : isColabOp
@@ -544,7 +547,7 @@ function ProposalScope({
 function ProposalPrice({ proposal }: { proposal: Proposal }) {
   const totalMinor = proposal.spec.operations.reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
   const estimated = proposal.spec.operations.some(op => op.priceKind === "estimate");
-  const simulated = proposal.spec.operations.some(op => op.model?.providerId === "fixture-text");
+  const simulated = proposal.priceDisclosure.startsWith("【模拟报价】") || proposal.spec.operations.some(op => op.model?.providerId === "fixture-text");
   const speech = proposal.spec.operations.filter(op => op.kind === "speech");
   const speechMinor = speech.reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
   const colabCount = proposal.spec.operations.filter(op => op.model?.providerId === "colab").length;
@@ -578,14 +581,14 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
       <p className="agent-proposal-price-headline">{estimated ? "估算" : "报价"} {money(totalMinor)} · 本次授权 {money(proposal.spec.maxSpend.amountMinor)}。{estimated ? "估算不代表实际账单或供应商账单封顶。" : "报价不代表实际账单。"}</p>
     ) : null}
     {flowVideoOps.length > 0 ? <p className={`agent-model-note agent-flow-video-quote-note${pureFlowProposal ? " agent-proposal-price-headline" : ""}`}>
-      Flow 视频实时总价：{flowVideoCredits} Flow 视频积分（页面产出 {flowVideoOutputs} 条）
+      Flow 视频{simulated ? "模拟" : "实时"}总价：{flowVideoCredits} Flow 视频积分（页面产出 {flowVideoOutputs} 条）
       {flowVideoBalance !== undefined ? ` · 账户余额 ${flowVideoBalance} 积分` : ""}
     </p> : null}
     {flowVideoInsufficient ? <p className="agent-field-error agent-flow-balance-warning" role="alert">
       Flow 视频积分余额不足（需 {flowVideoCredits}，当前余额 {flowVideoBalance}）。
     </p> : null}
     {flowMusicOps.length > 0 ? <p className={`agent-model-note agent-flow-music-quote-note${pureFlowProposal ? " agent-proposal-price-headline" : ""}`}>
-      Flow Music 实时总价：{flowMusicCredits} Flow Music 积分（页面产出 {flowMusicOutputs} 首）
+      Flow Music {simulated ? "模拟" : "实时"}总价：{flowMusicCredits} Flow Music 积分（页面产出 {flowMusicOutputs} 首）
       {flowMusicBalance !== undefined ? ` · 账户余额 ${flowMusicBalance} 积分` : ""}
     </p> : null}
     {flowMusicInsufficient ? <p className="agent-field-error agent-flow-balance-warning" role="alert">
@@ -716,7 +719,12 @@ export const ProposalCard = memo(function ProposalCard({
     canEditModels
     && hasOverriddenOps
     && defaultsAtPrepare
-    && mediaOps.every(op => !isOpMatchingDefault(op) ? Boolean(defaultsAtPrepare[op.kind]) : true),
+    && mediaOps.every(op => {
+      if (isOpMatchingDefault(op)) return true;
+      const binding = defaultsAtPrepare[op.kind];
+      const entry = binding && poolModels.find(model => sameBinding(model.binding, binding));
+      return entry && operationCompatibilityReason(entry, op) === null;
+    }),
   );
 
   const submitRebind = async (changes: RebindProposal["changes"]) => {
@@ -788,7 +796,7 @@ export const ProposalCard = memo(function ProposalCard({
   return <div className="frame-production-proposal" data-state={proposal.state}>
     <header><strong>{proposal.spec.title}</strong><span>{expired && proposal.state !== "accepted" ? "已过期" : quoteExpired ? "报价已过期" : PROPOSAL_STATE_LABEL[proposal.state]}</span></header>
     <ProposalScope
-      spec={proposal.spec}
+      simulated={proposal.priceDisclosure.startsWith("【模拟报价】")} spec={proposal.spec}
       audioSummary={proposal.audioSummary}
       artifacts={artifacts}
       revisions={revisions}
@@ -1210,7 +1218,7 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
       ? `供应商账单待核对（${run.finance.settledMinor > 0 ? `已核对 ${money(run.finance.settledMinor)}，` : ""}待核对部分估算 ${money(run.finance.pendingUnknownMinor)}）`
       : `已授权制作 · 本次预留 ${money(run.finance.reservedMinor)}`}</p>
     {run.origin.kind === "proposal" ? (proposal ? <details className="agent-run-scope"><summary>回看原提案：{proposal.spec.title}</summary>
-        <ProposalPrice proposal={proposal} /><ProposalScope spec={proposal.spec} audioSummary={proposal.audioSummary} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpen} />
+        <ProposalPrice proposal={proposal} /><ProposalScope simulated={proposal.priceDisclosure.startsWith("【模拟报价】")} spec={proposal.spec} audioSummary={proposal.audioSummary} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpen} />
       </details> : <p>原提案暂不可读。<button type="button" onClick={onRetry}>重试读取</button></p>) : null}
     <div className="agent-production-actions">
       {run.outputRevisions.map((ref, index) => <button type="button" key={ref.revisionId} onClick={() => onOpen(ref.artifactId, ref.revisionId)}>查看{run.outputRevisions.length > 1 ? `产出 ${index + 1}` : "产出"}</button>)}
@@ -1233,13 +1241,14 @@ function MediaSources({ sources }: { sources: MediaContent["sources"] }) {
   </details>;
 }
 
-export function MediaPreview({ content, simulated, onTimeUpdate, initialTime, revision, finalized, mainProject, projects }: {
-  content: MediaContent; revision?: ArtifactRevision; finalized?: boolean; mainProject?: RevisionRef | null; projects?: RevisionRef[]; simulated: boolean; onTimeUpdate?: ((seconds: number) => void) | undefined; initialTime?: number | undefined }) {
+export function MediaPreview({ title, content, simulated, onTimeUpdate, initialTime, revision, finalized, mainProject, projects }: {
+  title?: string | undefined; content: MediaContent; revision?: ArtifactRevision; finalized?: boolean; mainProject?: RevisionRef | null; projects?: RevisionRef[]; simulated: boolean; onTimeUpdate?: ((seconds: number) => void) | undefined; initialTime?: number | undefined }) {
   const url = blobUrl(content.blobId);
+  const preview = content.upload?.previewBlobId ? blobUrl(content.upload.previewBlobId) : url;
   const [dimensions, setDimensions] = useState<{ blobId: string; width: number; height: number } | null>(null);
   const size = dimensions?.blobId === content.blobId ? dimensions : null;
   return <div className="agent-preview-media">
-    {content.mimeType.startsWith("video/") ? <video key={url} controls preload="metadata" src={url} poster={blobUrl(content.blobId, "poster")} aria-label={finalized ? "定稿视频" : "视频预览"} onTimeUpdate={event => onTimeUpdate?.(event.currentTarget.currentTime)}
+    {content.mimeType.startsWith("video/") ? <video key={preview} controls preload="metadata" src={preview} poster={blobUrl(content.blobId, "poster")} aria-label={finalized ? "定稿视频" : "视频预览"} onTimeUpdate={event => onTimeUpdate?.(event.currentTarget.currentTime)}
       style={size ? { "--frame-video-ratio": size.width / size.height, aspectRatio: `${size.width} / ${size.height}` } as CSSProperties : undefined}
       onLoadedMetadata={event => {
         const video = event.currentTarget;
@@ -1256,7 +1265,7 @@ export function MediaPreview({ content, simulated, onTimeUpdate, initialTime, re
     {/* B13-POLISH-02 放映信息托条：连接说明/导出/来源收进同一条带，舞台内呈现为暖灰托盘（见 review-workspace.css）。 */}
     <div className="agent-stage-plinth">
       {simulated && !content.upload ? <small className="agent-stage-muted">模拟媒体连接</small> : null}
-      {revision ? <RevisionExports key={revision.revisionId} revision={revision} mainProject={mainProject} projects={projects} finalized={finalized} /> : <a href={`${url}?download=1`} download>下载文件</a>}
+      {revision ? <RevisionExports title={title} key={revision.revisionId} revision={revision} mainProject={mainProject} projects={projects} finalized={finalized} /> : <a href={`${url}?download=1`} download>下载文件</a>}
       <MediaSources sources={content.sources} />
     </div>
   </div>;
@@ -1337,14 +1346,14 @@ export function ProjectPreview({ content, revision }: { content: CreativeProject
 }
 
 // 修订正文按 format 判别渲染；调用方只提供准确修订，不预读内容。
-export function RevisionBody({ revision, simulated, onTimeUpdate, initialTime, subtitleEditor }: { revision: ArtifactRevision; simulated: boolean;
+export function RevisionBody({ title, revision, simulated, onTimeUpdate, initialTime, subtitleEditor }: { title?: string; revision: ArtifactRevision; simulated: boolean;
   onTimeUpdate?: ((seconds: number) => void) | undefined; initialTime?: number | undefined; subtitleEditor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void } | undefined;
 }) {
   const { content, archivedAt } = revision;
   if (archivedAt) return <p className="agent-stage-muted" role="status">这份历史草稿的媒体已超过保留期，现已归档。定稿和已认可版本仍可查看。</p>;
   if (content.format === "subtitles") return <Suspense fallback={<p>正在读取字幕…</p>}><SubtitleTrackPanel key={revision.revisionId} track={content} revision={revision} editor={subtitleEditor} /></Suspense>;
   if (content.format === "markdown") return <MarkdownBody content={content} />;
-  if (content.format === "media") return <MediaPreview revision={revision} content={content} simulated={simulated} onTimeUpdate={onTimeUpdate} initialTime={initialTime} />;
+  if (content.format === "media") return <MediaPreview title={title} revision={revision} content={content} simulated={simulated} onTimeUpdate={onTimeUpdate} initialTime={initialTime} />;
   if (content.format === "file") return <FilePreview content={content} />;
   return <ProjectPreview content={content} revision={revision} />;
 }

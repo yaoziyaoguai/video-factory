@@ -1039,3 +1039,22 @@ it("仅有真实工具交付的终态排除业务占位，早到和晚到的计�
   assert.equal(diagnostic.summary.toolCallCount, 1);
   assert.deepEqual(turn.events.map(event => [event.record, event.client]), [["finalized", null]]);
 });
+
+it("逐次上游记录可见文本最大空窗，忽略空白且不跨工具轮", t => {
+  let at = 0;
+  t.mock.method(performance, "now", () => at);
+  const timing = new NativeTurnTiming(0, () => "2026-12-12T00:00:00.000Z", () => null);
+  timing.startPrompt(0);
+  const emit = (event: unknown) => timing.observe(event as Parameters<NativeTurnTiming["observe"]>[0]);
+  for (const chunks of [[[10," "],[50,"甲"],[60,"乙"],[1560,"丙"]], [[4000,"丁"]]] as const) {
+    timing.onProviderRequest();
+    emit({ type:"message_start", message:{role:"assistant"} });
+    for (const [offset, delta] of chunks) {
+      at = offset;
+      emit({ type:"message_update", assistantMessageEvent:{type:"text_delta", delta} });
+    }
+    emit({ type:"message_end", message:{role:"assistant", stopReason:"stop", content:[], usage:{input:0,output:0,cacheRead:0,cacheWrite:0}} });
+  }
+  assert.deepEqual(timing.upstreamCalls.map(c => [c.firstTextOffsetMs, c.textChunks, c.lastTextOffsetMs, c.longestGapMs, c.gapBeforeChunk]),
+    [[50,3,1560,1500,3],[4000,1,4000,null,null]]);
+});

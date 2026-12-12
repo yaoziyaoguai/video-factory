@@ -73,7 +73,7 @@ interface CurrentTurn {
 }
 
 const TOOL_NAMES = [
-  "read_artifact", "deliver_artifacts", "prepare_production", "publish_project", "render_project",
+  "read_artifact", "deliver_artifacts", "prepare_production", "publish_project", "render_project", "edit_video",
   "read_proposal", "read_run", "list_production",
   "search_materials", "read_material_batch", "read_trends", "import_material", "dub_free", "create_subtitles",
   "start_work", "read_work", "confirm_review", "record_work_feedback", "read_skill_file",
@@ -82,7 +82,7 @@ const TOOL_NAMES = [
 const TOOL_PROGRESS_LABELS: Record<string, string> = {
   search_materials: "搜索素材", read_material_batch: "核对素材", import_material: "导入素材",
   read_trends: "读取选题参考", read_artifact: "查看作品内容", deliver_artifacts: "交付新版本",
-  publish_project: "保存制作工程", render_project: "提交视频渲染", prepare_production: "准备制作提案",
+  edit_video: "处理剪辑请求", publish_project: "保存制作工程", render_project: "提交视频渲染", prepare_production: "准备制作提案",
   read_run: "检查制作进展", list_production: "检查制作记录", read_proposal: "核对制作提案",
   dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕", start_work: "准备作品", read_work: "核对作品版本",
   confirm_review: "记录认可", record_work_feedback: "记录修改意见", read_skill_file: "读取创作方法",

@@ -1,0 +1,43 @@
+.frame-edits {
+  margin: 14px auto;
+  max-width: 660px;
+  padding: 14px;
+  background: var(--frame-surface);
+  color: var(--frame-ink);
+  border: 1px solid var(--frame-line-strong);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.frame-edits summary { font-weight: 650; cursor: pointer; }
+.frame-edits[open] summary { margin-bottom: 10px; }
+.frame-edits :is(header,nav,footer) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.frame-edits :is(header,footer) { justify-content: space-between; }
+.frame-edits .edit-consent { border-block: 1px solid var(--frame-line); padding-block: 8px; margin-bottom: 10px; }
+.frame-edits .edit-consent label { display: block; margin-block: 8px; }
+.frame-edits p { margin: 8px 0; }
+.frame-edits :is(small,p) { color: var(--frame-muted); font-size: 12px; }
+.frame-edits video { width: 100%; max-height: 23vh; background: #000; border-radius: var(--radius-sm); display: block; }
+.frame-edits .edit-options { max-height: 35vh; overflow: auto; margin-block: 10px; scrollbar-gutter: stable; }
+.frame-edits ol { list-style: none; margin: 0; padding: 0; }
+.frame-edits li img { float: right; object-fit: contain; background: #000; margin: 3px 0 3px 5px; border-radius: 4px; }
+.frame-edits li { display: flow-root; padding: 8px 0; border-top: 1px solid var(--frame-line); }
+.frame-edits li[aria-current=true] .edit-range { color: var(--frame-accent); }
+.frame-edits nav { margin-top: 5px; }
+.frame-edits .edit-checks { padding: 8px 0; border-top: 1px solid var(--frame-line); font-size: 12px; }
+.frame-edits .edit-checks button { margin-left: 6px; }
+.frame-edits form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.frame-edits input[type=number] { width: 8em; color: inherit; background: var(--frame-soft); border: 1px solid var(--frame-line-strong); padding: 6px; border-radius: var(--radius-sm); }
+.agent-root .frame-edits :is(button,select) { background: var(--frame-soft); border: 1px solid var(--frame-line-strong); color: inherit; cursor: pointer; display: inline-flex; gap: 4px; align-items: center; padding: 5px 8px; min-height: 32px; border-radius: var(--radius-sm); font: inherit; font-size: 12px; max-width: 100%; }
+.agent-root .frame-edits button:disabled { opacity: .48; cursor: not-allowed; }
+.agent-root .frame-edits button:not(:disabled):hover { border-color: var(--frame-muted); }
+.agent-root .frame-edits .edit-confirm { color: var(--frame-surface); background: var(--frame-ink); font-weight: 650; border-radius: 24px; padding: 8px 14px; }
+.agent-root .frame-edits .edit-range { background: none; border: none; padding: 0; font-size: 12px; }
+.frame-edits :is(button,select,summary):focus-visible { outline: 2px solid var(--frame-accent); outline-offset: 2px; }
+
+.frame-edits .edit-strip { display: flex; gap: 2px; }
+.frame-edits .edit-strip img { float: none; margin: 2px 0; }
+.frame-edits :is(label, input) { min-width: 0; max-width: 100%; }
+.frame-edits form input { color: inherit; background: var(--frame-soft); border: 1px solid var(--frame-line-strong); }

@@ -1509,9 +1509,14 @@ describe("E1 片段阅读身份（AUD-01）", () => {
     harness.snapshot.runs.items = [run1];
     renderAt("/agent/conv-w");
     await screen.findByRole("button", { name: /旧版片段/ });
+    const stream = await waitFor(() => {
+      const current = FakeEventSource.instances.find(source => !source.closed);
+      expect(current).toBeDefined();
+      return current!;
+    });
     harness.snapshot.works[0] = workFixture({ id: "work-1", title: "片段意见", stage: "video", revision: 2, plan: { draft: plan }, video: { draft: v2 } });
     harness.snapshot.runs.items = [run1, run2];
-    FakeEventSource.instances.find(source => !source.closed)!.emit("business", { eventId: "v2-done", kind: "work.changed", entityId: "work-1", entityVersion: 2 });
+    stream.emit("business", { eventId: "v2-done", kind: "work.changed", entityId: "work-1", entityVersion: 2 });
     await screen.findByText("正在看旧版本，不能在这里确认；请回到最新稿。");
     // 在旧画面上点片段提意见：意见框可用，不因 viewingOld 整体只读。
     await userEvent.click(screen.getByRole("button", { name: /旧版片段/ }));
@@ -1988,7 +1993,12 @@ it("mixed 制作区分复用画面/配音与新配音费用，提案和运行只
   expect(within(summary).getByText("MiniMax · speech-2.8-turbo · 温润男声")).toBeVisible();
   expect(within(summary).getByText(/选用原曲 10–30 秒；成片 0–9 秒 · 不循环/)).toBeVisible();
   expect(within(summary).getByText(/配音时降低音乐/)).toBeVisible();
-  expect(within(summary).getByRole("textbox", { name: "发布署名" })).toHaveValue(MUSIC_SOUND_SUMMARY.music!.source.attributionText);
+  expect(within(summary).getByRole("textbox", { name: "发布署名" })).toHaveValue(MUSIC_SOUND_SUMMARY.music!.source!.attributionText);
+  const recut: Proposal = { ...proposal, audioSummary: { ...MUSIC_SOUND_SUMMARY, music: { ...MUSIC_SOUND_SUMMARY.music!,
+    windows: [{ offsetMs: 0, timelineStartMs: 0, durationMs: 2000 }, { offsetMs: 6000, timelineStartMs: 2000, durationMs: 3000 }] } } };
+  ui.rerender(<ProposalCard proposal={recut} onAccept={vi.fn()} />);
+  expect(screen.getByText("配乐 6–9 秒 → 成片 2–5 秒")).toBeInTheDocument();
+  expect(screen.queryByText(/成片 0–9 秒/)).not.toBeInTheDocument();
   expect(summary).not.toHaveTextContent("frozen-candidate");
   expect(screen.getAllByRole("button", { name: "确认制作" })).toHaveLength(1);
 
@@ -2510,7 +2520,7 @@ it("作品库声音与署名绑定定稿 revision，沿冻结方案与原消息�
   const actual = screen.getByRole("region", { name: "定稿视频的声音" });
   expect(within(actual).getByText("雨停主题曲")).toBeVisible();
   expect(within(actual).getByRole("link", { name: "原素材" })).toHaveAttribute("href", "https://freetouse.com/music/frozen-track");
-  expect(within(actual).getByRole("textbox", { name: "发布署名" })).toHaveValue(MUSIC_SOUND_SUMMARY.music!.source.attributionText);
+  expect(within(actual).getByRole("textbox", { name: "发布署名" })).toHaveValue(MUSIC_SOUND_SUMMARY.music!.source!.attributionText);
   expect(within(actual).getByText("配音原文：独立配音 L2。")).toBeVisible();
   await userEvent.click(screen.getByText("采用的画面与声音方案"));
   expect(await screen.findByText("这份方案冻结采用旧画面，音乐以本次制作记录为准。")).toBeVisible();

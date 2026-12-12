@@ -11,7 +11,7 @@ import type {
   ReviewApprovalHistoryItem, ReviewApprovalHistoryPage, Run, RunOperation, SaveBudgetPolicy, SaveFreeServiceSettingsReceipt,
   SaveProviderConnection, SaveProviderConnectionReceipt, SaveUserProfile, SaveUserProfileReceipt, SkillPackagesView, Snapshot,
   StorageCleanupReceipt, StorageUsage, StudioAccount, StudioAccounts, TextDelta, ThinkingLevel, UpdateStudioAccount, UserProfile,
-  Work, WorkPage,
+  Work, WorkPage, EditDecision, EditJob, EditCommand,
 } from "../../../shared/agent/generated/contracts.js";
 import type { FreeServiceId, FreeServiceSettings, SaveFreeServiceSettingsInput } from "../api.js";
 
@@ -55,11 +55,11 @@ const COLAB_LTX_BINDING: ModelBinding = {
   connectionId: "conn-colab",
   configurationRevisionId: "cfg-colab-ltx25",
 };
-const FLOW_VEO_BINDING: ModelBinding = {
+const FLOW_OMNI_BINDING: ModelBinding = {
   providerId: "flow-browser",
-  modelId: "veo-3.1-fast",
+  modelId: "omni-flash-1.2",
   connectionId: "conn-flow",
-  configurationRevisionId: "cfg-flow-veo31",
+  configurationRevisionId: "cfg-flow-omni12",
 };
 const SEEDANCE_BINDING: ModelBinding = {
   providerId: "ark",
@@ -133,23 +133,23 @@ const CONNECTION_MODEL_META = new Map<string, ConnectionCatalogMeta>([
     verificationNote: "Google Colab GPU 通道（LTX-2.5 Distilled）：消耗 Colab 计算单元（CU），不计入厂商人民币账单。",
     capabilitySummary: {
       durationSecondsMin: 5,
-      durationSecondsMax: 8,
+      durationSecondsMax: 5,
       resolutions: ["720p"],
       aspectRatios: ["16:9", "9:16"],
-      requiresFirstFrame: false,
+      requiresFirstFrame: true,
       supportsReferenceImages: false,
       audioModes: ["none", "native"],
     },
     thinking: null,
   }],
-  ["model-flow-veo31", {
-    binding: FLOW_VEO_BINDING,
-    entryId: "model-flow-veo31",
-    costSummary: "会员积分实时报价（flow_video_credits · 人民币 API ¥0.00）",
+  ["model-flow-omni12", {
+    binding: FLOW_OMNI_BINDING,
+    entryId: "model-flow-omni12",
+    costSummary: "会员积分模拟报价（flow_video_credits · 人民币 API ¥0.00）",
     externalUnit: "flow_video_credits",
-    verificationNote: "Google Flow 订阅会员视频通道（Veo 3.1）：按官方页面实时视频积分核算，与 Flow Music 积分独立。",
+    verificationNote: "Google Flow 订阅会员视频通道（Omni 1.2 Flash）：示例非真实报价，实际按会员页面核价，与 Flow Music 积分独立。",
     capabilitySummary: {
-      durationSecondsMin: 5,
+      durationSecondsMin: 8,
       durationSecondsMax: 8,
       resolutions: ["720p"],
       aspectRatios: ["16:9", "9:16"],
@@ -178,9 +178,9 @@ const CONNECTION_MODEL_META = new Map<string, ConnectionCatalogMeta>([
   ["model-flow-lyria", {
     binding: FLOW_LYRIA_BINDING,
     entryId: "model-flow-lyria",
-    costSummary: "会员积分实时报价（flow_music_credits · 人民币 API ¥0.00）",
+    costSummary: "会员积分模拟报价（flow_music_credits · 人民币 API ¥0.00）",
     externalUnit: "flow_music_credits",
-    verificationNote: "Google Flow 订阅会员独立配乐通道（Lyria）：按页面实时音乐积分核算，产出独立配乐不进字幕管线。",
+    verificationNote: "Google Flow 订阅会员独立配乐通道（Lyria）：未读取到本次总价不能下单，产出独立配乐不进字幕管线。",
     capabilitySummary: {
       formats: ["wav", "mp3"],
     },
@@ -244,7 +244,7 @@ let providerConnections: ProviderConnection[] = [
       kind: "video",
       name: "LTX-2.5",
       modelId: "Lightricks/LTX-2.5-distilled",
-      features: ["H100 / A100", "5–8s", "720p", "Colab CU"],
+      features: ["H100 / A100", "首帧 + 提示词 · 固定 5s", "720p", "Colab CU"],
       contextWindowTokens: null,
       maxOutputTokens: null,
       enabled: true,
@@ -261,11 +261,11 @@ let providerConnections: ProviderConnection[] = [
     enabled: true,
     models: [
       {
-        id: "model-flow-veo31",
+        id: "model-flow-omni12",
         kind: "video",
-        name: "Veo 3.1",
-        modelId: "veo-3.1-fast",
-        features: ["订阅会员", "5–8s", "720p", "flow_video_credits"],
+        name: "Omni 1.2 Flash",
+        modelId: "omni-flash-1.2",
+        features: ["订阅会员", "固定 8s", "720p", "flow_video_credits"],
         contextWindowTokens: null,
         maxOutputTokens: null,
         enabled: true,
@@ -344,7 +344,7 @@ let providerConnections: ProviderConnection[] = [
 const profileState: UserProfile = {
   revision: 1,
   displayName: "林序（预览管理员）",
-  bio: "在样稿里体验 Frame v1.0 多通道模型池、审阅双区与实时报价换绑。",
+  bio: "在样稿里体验 Frame v1.0 多通道模型池、审阅双区与模拟报价换绑。",
 };
 
 let studioAccountsState: StudioAccounts = {
@@ -588,7 +588,7 @@ function quoteOperationForModel(
       };
     }
     if (targetModel.providerId === "flow-browser") {
-      const credits = op.parameters.durationSeconds <= 5 ? 20 : 30;
+      const credits = 24;
       const externalQuote: ExternalMembershipQuote = {
         channel: "flow_video",
         quoteId: `flow-vq-${previewDigest(`${op.operationId}:${targetModel.configurationRevisionId}:${op.parameters.durationSeconds}`).slice(0, 10)}`,
@@ -620,25 +620,8 @@ function quoteOperationForModel(
   }
 
   if (op.kind === "music") {
-    const externalQuote: ExternalMembershipQuote = {
-      channel: "flow_music",
-      quoteId: `flow-mq-${previewDigest(`${op.operationId}:${targetModel.configurationRevisionId}`).slice(0, 10)}`,
-      credits: 10,
-      maxCredits: 10,
-      unit: "flow_music_credits",
-      outputCount: 1,
-      observedBalance: 450,
-      expiresAt: quoteExpires,
-      quotedAt,
-      inputDigest: previewDigest(JSON.stringify(op.inputs)),
-    };
-    return {
-      ...op,
-      model: targetModel,
-      quotePerAttempt: { currency: "CNY", amountMinor: 0 },
-      priceKind: "estimate",
-      externalQuote,
-    };
+    const { externalQuote: _drop, ...rest } = op;
+    return { ...rest, model: targetModel };
   }
 
   if (op.kind === "image") {
@@ -694,10 +677,10 @@ function summarizeProposalPricing(spec: ProductionSpec): { maxSpendMinor: number
     parts.push(`Google Colab LTX-2.5（${colabCount} 镜）消耗账户计算单元（CU），人民币 API 费用为 ¥0.00，阶段估算与余额差分开记录。`);
   }
   if (flowVideoCredits > 0) {
-    parts.push(`Google Flow Veo 3.1 实时总价 ${flowVideoCredits} Flow 视频积分（与音乐积分独立核算，人民币 API ¥0.00）。`);
+    parts.push(`Google Flow Omni 1.2 Flash 模拟总价 ${flowVideoCredits} Flow 视频积分（与音乐积分独立核算，人民币 API ¥0.00）。`);
   }
   if (flowMusicCredits > 0) {
-    parts.push(`Google Flow Lyria 实时总价 ${flowMusicCredits} Flow Music 积分（独立配乐不进字幕管线，人民币 API ¥0.00）。`);
+    parts.push(`Google Flow Lyria 模拟总价 ${flowMusicCredits} Flow Music 积分（独立配乐不进字幕管线，人民币 API ¥0.00）。`);
   }
   if (arkVideoOps > 0) {
     parts.push(`火山方舟 Seedance 2.0 按冻结秒数 × ¥1.51/秒（720p）估价，实际以供应商账单为准。`);
@@ -712,7 +695,8 @@ function summarizeProposalPricing(spec: ProductionSpec): { maxSpendMinor: number
     parts.push(`Edge 免费配音费用 ¥0.00，输出 MP3 与词级时间边界。`);
   }
   parts.push("本地合成与剪辑封装费用 ¥0.00。");
-  return { maxSpendMinor: cnyMinor, priceDisclosure: parts.join(" ") };
+  if (spec.operations.some(op => op.kind === "music" && !op.externalQuote)) parts.push("Flow Music 未读取到本次总价，不可提交。");
+  return { maxSpendMinor: cnyMinor, priceDisclosure: "【模拟报价】" + parts.join(" ") };
 }
 
 function finalizeProposalSpec(
@@ -726,6 +710,8 @@ function finalizeProposalSpec(
   };
   return {
     ...base,
+    acceptanceBlocker: spec.operations.some(op => op.kind === "music" && !op.externalQuote)
+      ? { code: "CAPABILITY_UNAVAILABLE", action: "configure_capability", message: "未获得本次音乐积分报价，不能提交。" } : base.acceptanceBlocker,
     spec,
     priceDisclosure,
     digest: previewDigest(JSON.stringify(spec)),
@@ -868,9 +854,11 @@ function seedStates(): void {
     },
   });
 
+  const starts = [1, 2].map(i => sourceOf(registerRevision(`art-teaser-start-${i}`, `rev-teaser-start-${i}`, 1,
+    { format: "media", blobId: `preview-start-${i}`, mimeType: "image/png", durationMs: null })));
   const teaserScriptRev = registerRevision("art-teaser-script", "rev-teaser-script-1", 1, {
     format: "markdown",
-    text: "# 山径 5 秒开场预告\n\n**开场钩子**：天刚亮时，山径比人先醒来。\n\n**核心旁白**：不必赶路，山把风景留给走得慢的人。",
+    text: "# 山径双镜开场预告\n\n**开场钩子**：天刚亮时，山径比人先醒来。\n\n**核心旁白**：不必赶路，山把风景留给走得慢的人。",
     narrationText: "不必赶路，山把风景留给走得慢的人。",
   });
   const teaserStoryboardRev = registerRevision("art-teaser-storyboard", "rev-teaser-storyboard-1", 1, {
@@ -897,11 +885,11 @@ function seedStates(): void {
     spec: {
       type: "paid_production",
       workId: "work-trail-teaser",
-      title: "山径 5 秒开场预告 · 多通道样片提案",
+      title: "山径双镜开场预告 · 多通道样片提案",
       purpose: "preview",
-      scope: "生成 2 段 5 秒开场镜头，配旁白并本地合成 720p 样片；可在卡片内直接切换 Colab LTX-2.5 / Flow Veo 3.1 / Seedance 2.0",
+      scope: "每张首帧生成 5 秒，配旁白并本地合成 10 秒 720p 样片；不兼容的型号不可换绑",
       requestSource: { requestId: "req-trail-proposal", messageId: "msg-trail-3" },
-      inputSources: [teaserScriptSource],
+      inputSources: [teaserScriptSource, ...starts],
       reviewInputs: [{
         groupId: "group-teaser-content",
         itemId: "item-teaser-script",
@@ -917,23 +905,23 @@ function seedStates(): void {
           operationId: "op-teaser-shot-1",
           outputSlot: "video",
           kind: "video",
-          inputs: [{ kind: "text", text: "晨光从山脊背后缓缓升起，薄雾贴着松林流动，电影感慢推镜头，自然暖色调" }],
+          inputs: [{ kind: "text", text: "晨光从山脊背后缓缓升起，薄雾贴着松林流动，电影感慢推镜头，自然暖色调" }, starts[0]!],
           maxCreateAttempts: 1,
           quotePerAttempt: { currency: "CNY", amountMinor: 0 },
           priceKind: "estimate",
           model: COLAB_LTX_BINDING,
-          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+          parameters: { firstFrameSlot: 1, durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
         }, COLAB_LTX_BINDING),
         quoteOperationForModel({
           operationId: "op-teaser-shot-2",
           outputSlot: "video",
           kind: "video",
-          inputs: [{ kind: "text", text: "林间小径光斑微晃，脚步踩过落叶特写，低机位缓慢跟拍，柔和清晨逆光" }],
+          inputs: [{ kind: "text", text: "林间小径光斑微晃，脚步踩过落叶特写，低机位缓慢跟拍，柔和清晨逆光" }, starts[1]!],
           maxCreateAttempts: 1,
           quotePerAttempt: { currency: "CNY", amountMinor: 0 },
           priceKind: "estimate",
           model: COLAB_LTX_BINDING,
-          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+          parameters: { firstFrameSlot: 1, durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
         }, COLAB_LTX_BINDING),
         quoteOperationForModel({
           operationId: "op-teaser-speech",
@@ -1023,12 +1011,12 @@ function seedStates(): void {
       message({
         id: "msg-trail-1",
         role: "user",
-        text: "帮我做一条 18 秒的山径短片，节奏慢一点，旁白从感受出发；再顺手拆一条 5 秒开场预告做多通道样片比对。",
+        text: "帮我做一条 18 秒的山径短片，节奏慢一点，旁白从感受出发；再顺手拆一条双镜开场预告做多通道样片比对。",
       }),
       message({
         id: "msg-trail-2",
         role: "assistant",
-        text: "主片第一版成片已定稿入库，同时为你更新了「镜头与声音方案 v2」和「旁白配音 v1」放在待确认区。你可以对照已确认版本直接审阅，也可以看右侧新拆出的 5 秒开场预告。",
+        text: "主片第一版成片已定稿入库，同时为你更新了「镜头与声音方案 v2」和「旁白配音 v1」放在待确认区。你可以对照已确认版本直接审阅，也可以看右侧新拆出的双镜开场预告。",
         references: {
           artifacts: [
             { artifactId: "art-trail-script", revisionId: "rev-trail-script-1" },
@@ -1043,7 +1031,7 @@ function seedStates(): void {
       message({
         id: "msg-trail-3",
         role: "assistant",
-        text: "「山径 5 秒开场预告」的制作提案已准备好：默认预选 Google Colab · LTX-2.5 与 Edge 免费配音。你可以点开「调整模型」随时切换 Google Flow · Veo 3.1 或火山方舟 Seedance 2.0，报价与算力口径会即时重算。",
+        text: "「山径双镜开场预告」的制作提案已准备好：默认预选 Google Colab · LTX-2.5 与 Edge 免费配音。本方案有首帧，每镜 5 秒；Flow 只适合另做 8 秒纯文本方案。这里的报价仅作演示。",
         references: {
           artifacts: [{ artifactId: "art-teaser-storyboard", revisionId: "rev-teaser-storyboard-1" }],
           proposalIds: [trailProposal.id],
@@ -1130,7 +1118,8 @@ function seedStates(): void {
       },
       {
         id: "work-trail-teaser",
-        title: "山径 5 秒开场预告",
+        ...(new URLSearchParams(location.search).has("edit") && new URLSearchParams(location.search).get("edit") !== "direct" ? { editJobId: "preview-cut" } : {}),
+        title: "山径双镜开场预告",
         revision: 1,
         createdAt: SEED_TIME,
         updatedAt: SEED_TIME,
@@ -1277,7 +1266,7 @@ function seedStates(): void {
     messageId: "msg-trail-2",
   });
 
-  // —— 2. 会话二：conv-coffee（双区审阅 + Google Flow Veo / Lyria + Seedream 混合报价提案） ——
+  // —— 2. 会话二：conv-coffee（双区审阅 + Google Flow Omni / Lyria + Seedream 混合报价提案） ——
   const coffeeScriptRev1 = registerRevision("art-coffee-script", "rev-coffee-script-1", 1, {
     format: "markdown",
     text: "# 清晨的咖啡\n\n**镜头一** 水流贴着杯壁转圈，声音先醒过来。\n\n**镜头二** 光落在台面上，杯口的气慢慢散。\n\n**旁白**\n> 一天不必从匆忙开始。",
@@ -1324,9 +1313,9 @@ function seedStates(): void {
     spec: {
       type: "paid_production",
       workId: "work-coffee",
-      title: "清晨手冲咖啡 · Flow Veo + Lyria 配乐 + Seedream 封面",
+      title: "清晨手冲咖啡 · Flow Omni + Lyria 配乐 + Seedream 封面",
       purpose: "preview",
-      scope: "使用 Google Flow Veo 3.1 生成 5 秒手冲特写，Google Flow Lyria 生成独立配乐，火山方舟 Seedream 生成 16:9 封面",
+      scope: "使用 Google Flow Omni 1.2 Flash 生成 8 秒手冲特写，Google Flow Lyria 生成独立配乐，火山方舟 Seedream 生成 16:9 封面",
       requestSource: { requestId: "req-coffee-proposal", messageId: "msg-coffee-2" },
       inputSources: [coffeeScriptSource1],
       reviewInputs: [{
@@ -1348,9 +1337,9 @@ function seedStates(): void {
           maxCreateAttempts: 1,
           quotePerAttempt: { currency: "CNY", amountMinor: 0 },
           priceKind: "estimate",
-          model: FLOW_VEO_BINDING,
-          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
-        }, FLOW_VEO_BINDING),
+          model: FLOW_OMNI_BINDING,
+          parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
+        }, FLOW_OMNI_BINDING),
         quoteOperationForModel({
           operationId: "op-coffee-music",
           outputSlot: "music",
@@ -1408,11 +1397,11 @@ function seedStates(): void {
   states.set("conv-coffee", {
     conversation: { id: "conv-coffee", title: "清晨咖啡小事", revision: 2, updatedAt: SEED_TIME },
     messages: [
-      message({ id: "msg-coffee-1", role: "user", text: "想做一条清晨手冲咖啡短视频，试试 Flow Veo 3.1 画面 + Lyria 配乐，再配一张 Seedream 封面。" }),
+      message({ id: "msg-coffee-1", role: "user", text: "想做一条清晨手冲咖啡短视频，试试 Flow Omni 1.2 Flash 画面 + Lyria 配乐，再配一张 Seedream 封面。" }),
       message({
         id: "msg-coffee-2",
         role: "assistant",
-        text: "手冲脚本 v2 与样片预览都已放进待确认区；同时准备好了 Flow Veo 3.1 + Lyria + Seedream 的混合多通道提案，视频模型同样可以在卡内一键切回 Colab LTX-2.5 或 Seedance 2.0。",
+        text: "手冲脚本 v2 与样片预览都已放进待确认区；同时准备好了 Flow Omni 1.2 Flash + Lyria + Seedream 的混合多通道提案，音乐缺少单次总价，不能提交；视频是 8 秒纯文本，不能直接换成 Colab。",
         references: {
           artifacts: [
             { artifactId: "art-coffee-script", revisionId: "rev-coffee-script-2" },
@@ -1490,6 +1479,24 @@ function seedStates(): void {
     materialBatches: [],
     activeRequestId: null,
   });
+  if (new URLSearchParams(location.search).get("edit") === "direct") {
+    const state = states.get("conv-trail")!;
+    const upload = { fileName: "山径原片.mp4", sizeBytes: 356445, width: 960, height: 540, rights: "owned_or_licensed" as const, hasAudio: true };
+    const original = registerRevision("art-upload", "rev-upload", 1, { format: "media", blobId: "preview-blob-trail-video", mimeType: "video/mp4", durationMs: 20000, upload });
+    const draft = registerRevision("art-cut", "rev-cut", 1, { format: "media", blobId: "preview-blob-cut", mimeType: "video/mp4", durationMs: 9417 });
+    const work: Work = { id: "work-cut", title: "上传直剪 · 演示", revision: 1, createdAt: SEED_TIME, updatedAt: SEED_TIME, reviewGroups: [{
+      id: "group-cut", title: "剪辑", revision: 1, nextIntent: null, items: [{ id: "item-cut", label: "剪辑草稿", role: "video", required: false,
+        draft: sourceOf(draft), approved: null, finalizedSource: null, confirmationId: null, approvedAt: null }],
+    }] };
+    state.works.push(work);
+    state.artifacts.push({ id: original.artifactId, title: upload.fileName, kind: "video", revisionId: original.revisionId, revisionNumber: 1, workId: null, updatedAt: SEED_TIME },
+      { id: draft.artifactId, title: "剪辑草稿", kind: "video", revisionId: draft.revisionId, revisionNumber: 1, workId: work.id, updatedAt: SEED_TIME });
+    state.messages.push(message({ id: "msg-input", role: "user", text: "从山径素材里剪一条九秒左右的静音开场。", uploads: [{
+      source: { artifactId: original.artifactId, revisionId: original.revisionId }, blobId: "preview-blob-trail-video", mimeType: "video/mp4", durationMs: 20000, facts: upload,
+    }] }), message({ id: "msg-cut", role: "assistant", text: "模拟直剪：打开预录草稿查看效果。原片仍在对话里。", references: {
+      artifacts: [{ artifactId: draft.artifactId, revisionId: draft.revisionId }], proposalIds: [], runIds: [], materialBatchIds: [],
+    } }));
+  }
 }
 
 function libraryVideos(): LibraryVideo[] {
@@ -1564,7 +1571,7 @@ function snapshotOf(state: MockState): Snapshot {
 
 // —— SSE 剧本与实时事件推送 ——
 
-const REPLY_SCRIPT = "收到。这一版的重点我会放在：先固定你要的节奏，再按画面与声音分别核对通道。你可以直接在右侧审阅双区查看最新草稿，或在提案卡里自由切换 Colab LTX-2.5、Flow Veo 3.1 与 Seedance 2.0 对比报价。";
+const REPLY_SCRIPT = "收到。这一版的重点我会放在：先固定你要的节奏，再按画面与声音分别核对通道。你可以直接在右侧审阅双区查看最新草稿，或在提案卡里自由切换 Colab LTX-2.5、Flow Omni 1.2 Flash 与 Seedance 2.0 对比报价。";
 
 const activePreviewDeltaSegments = new Map<string, { requestId: string; messageId: string; lastSequence: number; text: string }>();
 const previewClientTimings = new Map<string, unknown>();
@@ -1797,6 +1804,10 @@ function handleProposalRebind(proposalId: string, input: RebindProposal): RouteR
       if (!catalogEntry || catalogEntry.kind !== op.kind || catalogEntry.availability !== "configured") {
         return errorResult(409, "CAPABILITY_UNAVAILABLE", "所选模型在当前目录中不可用，请改选池内其他型号。");
       }
+      if (op.kind === "video" && catalogEntry.binding.providerId === "flow-browser" && (op.parameters.durationSeconds !== 8 || op.parameters.firstFrameSlot !== undefined))
+        return errorResult(400, "INVALID_INPUT", "Flow 视频要求 8 秒纯文本镜头。");
+      if (op.kind === "video" && catalogEntry.binding.providerId === "colab" && (op.parameters.durationSeconds !== 5 || op.parameters.firstFrameSlot === undefined))
+        return errorResult(400, "INVALID_INPUT", "Colab 需要固定 5 秒的首帧和提示词。");
       const updatedOp = quoteOperationForModel(op, catalogEntry.binding, change.voiceId);
       nextOps.push(updatedOp);
       const defaultBinding = defaults?.[op.kind] ?? null;
@@ -1844,6 +1855,7 @@ function handleProposalAccept(proposalId: string, input: AcceptProposal): RouteR
     const index = state.proposals.findIndex(item => item.id === proposalId);
     if (index < 0) continue;
     const current = state.proposals[index]!;
+    if (current.acceptanceBlocker) return errorResult(409, "PROPOSAL_STALE", current.acceptanceBlocker.message);
     if (current.state !== "ready") {
       return errorResult(409, "PROPOSAL_STALE", "提案当前状态不可受理。");
     }
@@ -2035,7 +2047,7 @@ function directoryModelsFor(connection: ProviderConnection): ProviderDirectoryMo
   }
   if (connection.protocol === "flow-browser") {
     return [
-      { id: "veo-3.1-fast", name: "Veo 3.1", kinds: ["video"], status: "listed", contextWindowTokens: null, maxOutputTokens: null },
+      { id: "omni-flash-1.2", name: "Omni 1.2 Flash", kinds: ["video"], status: "listed", contextWindowTokens: null, maxOutputTokens: null },
       { id: "flow-lyria", name: "Lyria", kinds: ["music"], status: "listed", contextWindowTokens: null, maxOutputTokens: null },
     ];
   }
@@ -2082,6 +2094,31 @@ function saveConnectionInMemory(input: SaveProviderConnection): RouteResult {
   }
   connectionsRevision += 1;
   return { status: 200, body: { revision: connectionsRevision, replayed: false } satisfies SaveProviderConnectionReceipt };
+}
+
+const previewVersions: EditDecision[] = [];
+let editSample: EditJob | undefined;
+function previewEdit(sample: string): EditJob {
+  if (editSample) return editSample;
+  const speech = sample === "speech";
+  const sources = (speech ? ["trail"] : ["trail", "coffee"]).map(name => ({
+    ref: { artifactId: `art-${name}-video`, revisionId: `rev-${name}-video-1` }, name: name === "trail" ? "山径" : "咖啡",
+    durationMs: 6000, blobId: `preview-blob-${name}-video`, previewBlobId: `preview-blob-${name}-video`, digest: previewDigest(name), hasAudio: true,
+  })) as EditJob["sources"];
+  const plan: EditDecision = { revision: 1, plan: { artifactId: "preview-plan", revisionId: "preview-v1" }, durationMs: 4000,
+    summary: "交互示例，选段与台词均为演示数据，不产生制作或费用。", order: ["a", "c"], semantic: false, captions: [], items: [
+      { id: "a", kind: speech ? "speech" : "scene", slot: 0, startMs: 0, endMs: 2000, label: speech ? "我们沿山径出发" : "开场", reason: "保留开场", locked: true },
+      { id: "b", kind: speech ? "pause" : "scene", slot: 0, startMs: 2000, endMs: 4000, label: speech ? "停顿" : "备选", reason: "可恢复", locked: false },
+      { id: "c", kind: speech ? "speech" : "scene", slot: speech ? 0 : 1, startMs: 4000, endMs: 6000, label: speech ? "不必赶路" : "收尾", reason: "保留结尾", locked: false },
+    ] };
+  previewVersions.push(plan);
+  if (sample === "history") previewVersions.push({ ...plan, revision: 2, order: ["a", "b", "c"], durationMs: 6000 });
+  editSample = { id: "preview-cut", revision: 1, workId: "work-trail-teaser", mode: speech ? "speech" : "highlights", sources,
+    goal: "模拟 · " + (speech ? "保留口播结论" : "调整镜头与节奏"),
+    targetMs: 12000, state: sample === "failure" ? "failed" : "ready",
+    stage: sample === "failure" ? "模拟分析失败，原件未改" : "模拟建议", decision: previewVersions.at(-1)!,
+    createdAt: SEED_TIME, updatedAt: SEED_TIME };
+  return editSample;
 }
 
 function route(method: string, url: string, body: unknown): RouteResult | null {
@@ -2304,6 +2341,28 @@ function route(method: string, url: string, body: unknown): RouteResult | null {
     }
   }
 
+  const editRoute = /^\/api\/agent\/v1\/conversations\/([^/]+)\/edits(?:\/([^/]+))?$/.exec(path);
+  if (editRoute) {
+    const sample = new URLSearchParams(location.search).get("edit");
+    if (editRoute[1] !== "conv-trail" || !sample) return ok({ items: [] });
+    const job = previewEdit(sample);
+    if (!editRoute[2]) return ok({ items: [{ ...job, decision: job.state === "failed" ? undefined : job.decision }] });
+    if (method === "POST") {
+      const command = body as EditCommand;
+      if (command.action === "confirm") return errorResult(400, "INVALID_INPUT", "原型仅演示改选，不会提交真实渲染。");
+      if (command.action === "cancel") job.state = "cancelled";
+      if (command.action === "retry") job.state = "ready";
+      if (command.action === "revise" && job.decision) {
+        const prior = job.decision;
+        const items = prior.items.map(item => ({ ...item, locked: command.locked.includes(item.id) })) as EditDecision["items"];
+        job.decision = { ...prior, revision: prior.revision + 1, items, order: command.order,
+          durationMs: items.reduce((ms, item) => ms + (command.order.includes(item.id) ? item.endMs - item.startMs : 0), 0) };
+        previewVersions.push(job.decision);
+      }
+      job.revision++;
+    }
+    return ok(query.has("revision") ? { ...job, decision: previewVersions[Number(query.get("revision")) - 1] } : job);
+  }
   // Conversation sub-resources
   const subMatch = /^\/api\/agent\/v1\/conversations\/([^/]+)\/(snapshot|messages|events|runs|artifacts|proposals|works|feedback)$/.exec(path);
   if (subMatch) {

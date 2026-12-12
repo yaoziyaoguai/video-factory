@@ -48,7 +48,7 @@ def asr_threads():
 def recognize(model_dir, source, language=None):
     model = WhisperModel(model_dir, device="cpu", compute_type="int8", cpu_threads=asr_threads(), local_files_only=True)
     command = ["ffmpeg","-nostdin","-v","error","-xerror","-protocol_whitelist","file,pipe","-i",source,"-map","0:a:0","-ac","1","-ar",str(RATE),"-f","s16le","-"]
-    words, starts, ends = [], [], []
+    words, starts, ends, uncertain = [], [], [], []
     offset = 0
     with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
         try:
@@ -70,9 +70,13 @@ def recognize(model_dir, source, language=None):
                         end = offset + round(word.end * 1000)
                         if word.word.strip() and end > start:
                             words.append({"text":word.word,"offsetMs":start,"durationMs":end-start})
+                            # 低可信度只用于提醒逐句回听，不能作为自动删词授权。
+                            if word.probability < 0.4 or seg.avg_logprob < -1:
+                                uncertain.append(start)
                 local_starts, local_ends = speech_edges(samples)
                 starts.extend(offset+t for t in local_starts)
                 ends.extend(offset+t for t in local_ends)
+                print(f"processed={offset + min(WINDOW, len(samples)) * 1000 // RATE}", file=sys.stderr, flush=True)
                 if last:
                     break
                 carry = raw[WINDOW*2:]
@@ -83,7 +87,7 @@ def recognize(model_dir, source, language=None):
         finally:
             if decoder.poll() is None:
                 decoder.kill()
-    return {"words":words,"starts":sorted(set(starts)),"ends":sorted(set(ends))}
+    return {"words":words,"starts":sorted(set(starts)),"ends":sorted(set(ends)),"uncertainMs":uncertain}
 
 if __name__ == "__main__":
     print(json.dumps(recognize(str(Path(sys.argv[1])), sys.argv[2], os.environ.get("FRAME_ASR_LANGUAGE") or None),

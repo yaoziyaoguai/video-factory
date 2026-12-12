@@ -2,7 +2,8 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgentWorkbench, ProposalCard } from "../src/client/agent/AgentWorkbench.js";
+import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
+import { ProposalCard } from "../src/client/agent/ProductionCards.js";
 import { FrameSettings } from "../src/client/agent/FrameSettings.js";
 import type {
   Bootstrap,

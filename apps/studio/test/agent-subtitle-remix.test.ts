@@ -49,16 +49,13 @@ import { admitLocalIntent } from "./helpers/tool-args.js";
 
 const command = promisify(execFile);
 test("CAP-03 字幕保留数字原稿、真实停顿、重复镜头的剪点和双语字符", () => {
+  const words = [
+    { text: "今天有", offsetMs: 50, durationMs: 380 },
+    { text: "十二", offsetMs: 440, durationMs: 200 },
+    { text: "位嘉宾", offsetMs: 650, durationMs: 450 },
+  ];
   const track = speechCues(
-    {
-      words: [
-        { text: "今天有", offsetMs: 50, durationMs: 380 },
-        { text: "十二", offsetMs: 440, durationMs: 200 },
-        { text: "位嘉宾", offsetMs: 650, durationMs: 450 },
-      ],
-      starts: [],
-      ends: [],
-    },
+    { words, starts: [], ends: [] },
     1400,
     "今天有 12 位嘉宾！",
   );
@@ -74,20 +71,24 @@ test("CAP-03 字幕保留数字原稿、真实停顿、重复镜头的剪点和�
     segmentIds: ["a", "b"],
     segments: [
       { kind: "video", inputSlot: 0, startMs: 200, durationMs: 600 },
-      { kind: "video", inputSlot: 0, startMs: 1000, durationMs: 200 },
+      { kind: "video", inputSlot: 0, startMs: 800, durationMs: 400 },
     ],
   };
-  const projected = projectCues(track, "dry", p, new Map([[0, "dry"]]));
+  const tail = projectCues(track, "dry", { ...p, segments: [p.segments[0], { kind: "video", inputSlot: 0, startMs: 1000, durationMs: 200 }] }, new Map([[0, "dry"]]), words);
+  // 原来 1000–1100 ms 只剩最后一个词的尾音，不能第二次显示整句。
+  assert.deepEqual(tail.map(c => [c.startMs, c.endMs, c.text]), [[0, 600, "今天有 12"]]);
+  const projected = projectCues(track, "dry", p, new Map([[0, "dry"]]), words);
+  assert.deepEqual(projected.map(c => c.text), ["今天有 12", "位嘉宾！"]);
   assert.deepEqual(
     projected.map((c) => [c.startMs, c.endMs]),
     [
       [0, 600],
-      [600, 700],
+      [600, 900],
     ],
   );
   assert.match(
     subtitleText(projected, "vtt"),
-    /00:00:00\.600 --> 00:00:00\.700/,
+    /00:00:00\.600 --> 00:00:00\.900/,
   );
   for (const style of [
     "clean_bottom",

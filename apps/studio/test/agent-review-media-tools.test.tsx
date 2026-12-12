@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentApi } from "../src/client/agent/api.js";
 import { ReviewMediaTools } from "../src/client/agent/ReviewMediaTools.js";
+import { EditSuggestions } from "../src/client/agent/EditSuggestions.js";
 import { SubtitleTrackPanel } from "../src/client/agent/SubtitleTrackPanel.js";
 import { RevisionBody } from "../src/client/agent/ProductionCards.js";
 import type { ArtifactRevision, LocalCreationReceipt, RemixTimeline, SubtitleTrack, Work } from "../src/shared/agent/generated/contracts.js";
@@ -38,6 +39,29 @@ function tools() {
 }
 
 describe("3.3 字幕与重剪", () => {
+  it("字幕暂时断连时禁止认可或精选，重试同一版本后可核对，不必重启分析", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const read = vi.spyOn(agentApi, "readRevision").mockRejectedValueOnce(new Error("断连")).mockResolvedValue(revision);
+    const list = vi.spyOn(agentApi, "listEdits").mockResolvedValue({ items: [{
+      id:"test-edit", workId:work.id, revision:2, mode:"speech", goal:"去停顿", targetMs:3000, state:"ready",
+      model:{providerId:"fixture", modelId:"test", configurationRevisionId:"rev", connectionId:"connection"},
+      createdAt:revision.createdAt, updatedAt:revision.createdAt, stage:"等待确认选段",
+      sources:[{ref:source, name:"采访", blobId:"raw", previewBlobId:"preview", digest:revision.digest, durationMs:2000, hasAudio:true}],
+      decision:{revision:1, plan:{artifactId:"plan",revisionId:"p1"}, order:["a"], captions:[captions], semantic:false,
+        durationMs:2000, summary:"回听", items:[{id:"a",slot:0,startMs:0,endMs:2000,reason:"原声",label:"晨风吹过",kind:"speech",locked:false}]},
+    }] });
+    render(<EditSuggestions conversation="conversation" revision="1" artifacts={[]} revisions={{}} runs={[]} openArtifact={vi.fn()} openRun={vi.fn()} />);
+    const retry = await screen.findByRole("button", {name:"重新读取字幕"});
+    const approve = screen.getByRole("checkbox", {name:/认可上列字幕版本/}) as HTMLInputElement;
+    expect(approve.disabled).toBe(true);
+    expect(screen.queryByText(/按目标精选/)).toBeNull();
+    fireEvent.click(retry);
+    await screen.findByText(/按目标精选/);
+    expect(approve.disabled).toBe(false);
+    expect(approve.checked).toBe(false);
+    expect(read.mock.calls).toEqual(Array(2).fill([captions.artifactId,captions.revisionId]));
+    expect(list).toHaveBeenCalledTimes(1);
+  });
   it("字幕生成绑定原作品与精确来源，成功后由用户主动审阅",async()=>{
     const create=vi.spyOn(agentApi,"createSubtitleTrack").mockResolvedValue({artifact:captions,revisionNumber:1,workId:work.id}), open=vi.fn();
     render(<ReviewMediaTools work={work} source={source} runId={null} buffers={new Map()} onOpen={open} onRun={vi.fn()} revisions={{}} />);

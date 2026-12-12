@@ -6,7 +6,7 @@ import type {
   ToolSearchMaterials, MaterialSearchResult, ToolReadTrends, TrendReadResult,
   ToolImportMaterial, MaterialImportResult,
   ToolStartWork, ToolReadWork, ToolConfirmReview, ToolReadMaterialBatch, ToolRecordWorkFeedback,
-  ToolReadArtifact, ToolPublishProject, ToolRenderProject, LocalCreationReceipt,
+  ToolReadArtifact, ToolPublishProject, ToolEditVideo, ToolRenderProject, LocalCreationReceipt,
   ToolDubFree, DubFreeResult, ToolCreateSubtitles, SubtitleReceipt,
   Work, MaterialBatch, FeedbackReceipt, ContentSource,
 } from "./generated/contracts.js";
@@ -75,6 +75,7 @@ export interface PiBusinessTools {
   readWork(context: RequestContext, input: ToolReadWork): Promise<WorkWithFeedback>;
   confirmReview(context: RequestContext, input: ToolConfirmReview): Promise<ReviewConfirmationResult>;
   publishProject(context: RequestContext, input: ToolPublishProject): Promise<ArtifactRevision>;
+  editVideo(context: RequestContext, input: ToolEditVideo): Promise<unknown>;
   renderProject(context: RequestContext, input: ToolRenderProject): Promise<LocalCreationReceipt>;
   readMaterialBatch(context: RequestContext, input: ToolReadMaterialBatch): Promise<MaterialBatch>;
   recordWorkFeedback(context: RequestContext, input: ToolRecordWorkFeedback): Promise<FeedbackReceipt>;

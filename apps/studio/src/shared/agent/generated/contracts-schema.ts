@@ -2,7 +2,7 @@
 export const contractsSchema: Record<string, unknown> = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.62",
+  "title": "Frame contract payloads 0.1.65",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -4362,7 +4362,7 @@ export const contractsSchema: Record<string, unknown> = {
             {
               "type": "integer",
               "minimum": 0,
-              "maximum": 120000
+              "maximum": 86400000
             },
             {
               "type": "null"
@@ -7382,6 +7382,9 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "updatedAt": {
           "$ref": "#/$defs/Time"
+        },
+        "editJobId": {
+          "$ref": "#/$defs/Id"
         }
       },
       "required": [
@@ -8199,6 +8202,10 @@ export const contractsSchema: Record<string, unknown> = {
             "not_recorded"
           ],
           "description": "not_recorded 表示历史当时未记录完整工程/素材来源；null/[] 不从当前 head 补齐。"
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -8426,7 +8433,14 @@ export const contractsSchema: Record<string, unknown> = {
               "type": "object",
               "properties": {
                 "source": {
-                  "$ref": "#/$defs/MediaProvenance"
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/MediaProvenance"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "sourceStartMs": {
                   "type": "integer",
@@ -8468,6 +8482,46 @@ export const contractsSchema: Record<string, unknown> = {
                 },
                 "duckUnderNarration": {
                   "type": "boolean"
+                },
+                "windows": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "offsetMs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 119999
+                      },
+                      "durationMs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120000
+                      },
+                      "timelineStartMs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 119999
+                      }
+                    },
+                    "required": [
+                      "offsetMs",
+                      "durationMs",
+                      "timelineStartMs"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "minItems": 1,
+                  "maxItems": 24
+                },
+                "inputSlot": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "registeredName": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240
                 }
               },
               "required": [
@@ -8560,6 +8614,16 @@ export const contractsSchema: Record<string, unknown> = {
             {
               "type": "null"
             }
+          ]
+        },
+        "musicState": {
+          "type": "string",
+          "enum": [
+            "none",
+            "muted",
+            "active",
+            "empty",
+            "unknown"
           ]
         }
       },
@@ -10849,6 +10913,19 @@ export const contractsSchema: Record<string, unknown> = {
         },
         {
           "$ref": "#/$defs/LibraryRunInputSource"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "finalized_video"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -10908,6 +10985,10 @@ export const contractsSchema: Record<string, unknown> = {
           },
           "minItems": 0,
           "maxItems": 64
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -11725,7 +11806,7 @@ export const contractsSchema: Record<string, unknown> = {
               "startMs": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 120000
+                "maximum": 86400000
               },
               "durationMs": {
                 "type": "integer",
@@ -11809,7 +11890,7 @@ export const contractsSchema: Record<string, unknown> = {
               "startMs": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 120000
+                "maximum": 86400000
               },
               "durationMs": {
                 "type": "integer",
@@ -11919,6 +12000,37 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "duckUnderNarration": {
           "type": "boolean"
+        },
+        "windows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "offsetMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 119999
+              },
+              "durationMs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 120000
+              },
+              "timelineStartMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 119999
+              }
+            },
+            "required": [
+              "offsetMs",
+              "durationMs",
+              "timelineStartMs"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 24
         }
       },
       "required": [
@@ -11966,6 +12078,7 @@ export const contractsSchema: Record<string, unknown> = {
       "enum": [
         "video/mp4",
         "video/webm",
+        "video/quicktime",
         "image/png",
         "image/jpeg",
         "image/webp",
@@ -12074,6 +12187,9 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "firstFrame": {
           "$ref": "#/$defs/UploadFirstFrame"
+        },
+        "previewBlobId": {
+          "$ref": "#/$defs/Id"
         }
       },
       "required": [
@@ -12209,6 +12325,13 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "cues": {
           "$ref": "#/$defs/SubtitleCues"
+        },
+        "words": {
+          "type": "array",
+          "maxItems": 100000,
+          "items": {
+            "$ref": "#/$defs/SpeechBoundary"
+          }
         }
       },
       "required": [
@@ -12232,6 +12355,14 @@ export const contractsSchema: Record<string, unknown> = {
             "burn_in",
             "soft"
           ]
+        },
+        "otherTracks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RevisionRef"
+          },
+          "minItems": 1,
+          "maxItems": 23
         }
       },
       "required": [
@@ -13550,6 +13681,1669 @@ export const contractsSchema: Record<string, unknown> = {
         "quoteId",
         "creditsQuoted",
         "outputCount"
+      ],
+      "additionalProperties": false
+    },
+    "EditRange": {
+      "type": "object",
+      "properties": {
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400000
+        }
+      },
+      "required": [
+        "startMs",
+        "endMs"
+      ],
+      "additionalProperties": false
+    },
+    "EditSource": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/RevisionRef"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "blobId": {
+          "$ref": "#/$defs/Id"
+        },
+        "previewBlobId": {
+          "$ref": "#/$defs/Id"
+        },
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400000
+        },
+        "hasAudio": {
+          "type": "boolean"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ref",
+        "name",
+        "blobId",
+        "previewBlobId",
+        "digest",
+        "durationMs",
+        "hasAudio"
+      ],
+      "additionalProperties": false
+    },
+    "EditCandidate": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "slot": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 23
+        },
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400000
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "speech",
+            "pause",
+            "scene",
+            "ambient"
+          ]
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "duplicateOf": {
+          "$ref": "#/$defs/Id"
+        },
+        "frameMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        },
+        "locked": {
+          "type": "boolean"
+        },
+        "reviewHint": {
+          "type": "string",
+          "enum": [
+            "low_confidence",
+            "fact",
+            "repeat",
+            "correction"
+          ]
+        },
+        "risks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "repeat",
+              "low_confidence",
+              "correction",
+              "fact",
+              "negation",
+              "tail",
+              "number",
+              "condition"
+            ]
+          },
+          "maxItems": 8
+        },
+        "sentence": {
+          "$ref": "#/$defs/Id"
+        },
+        "requiredRange": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "slot",
+        "startMs",
+        "endMs",
+        "reason",
+        "label",
+        "kind",
+        "locked"
+      ],
+      "additionalProperties": false
+    },
+    "EditDecision": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "plan": {
+          "$ref": "#/$defs/RevisionRef"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EditCandidate"
+          },
+          "minItems": 1,
+          "maxItems": 10000
+        },
+        "order": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "minItems": 0,
+          "maxItems": 10000
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2073600000
+        },
+        "semantic": {
+          "type": "boolean"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "captions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RevisionRef"
+          },
+          "minItems": 0,
+          "maxItems": 24
+        },
+        "budgetMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "variant": {
+          "type": "string",
+          "enum": [
+            "target",
+            "complete",
+            "custom"
+          ]
+        },
+        "canvas": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "landscape",
+            "portrait",
+            "source"
+          ]
+        },
+        "coverage": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "requirement": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Id"
+                },
+                "maxItems": 10000
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "review",
+                  "missing",
+                  "omitted",
+                  "conflict"
+                ]
+              }
+            },
+            "required": [
+              "requirement",
+              "candidates",
+              "state"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 12
+        },
+        "complete": {
+          "type": "object",
+          "properties": {
+            "order": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "maxItems": 10000
+            },
+            "durationMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120000
+            }
+          },
+          "required": [
+            "order",
+            "durationMs"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "revision",
+        "plan",
+        "items",
+        "order",
+        "durationMs",
+        "semantic",
+        "summary",
+        "captions"
+      ],
+      "additionalProperties": false
+    },
+    "EditJob": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "workId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "speech",
+            "highlights"
+          ]
+        },
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "targetMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EditSource"
+          },
+          "minItems": 1,
+          "maxItems": 24
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "ready",
+            "failed",
+            "cancelled",
+            "submitted"
+          ]
+        },
+        "stage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "analysisMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "decision": {
+          "$ref": "#/$defs/EditDecision"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "confirmedCaptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RevisionRef"
+          },
+          "maxItems": 24
+        },
+        "model": {
+          "$ref": "#/$defs/ModelBinding"
+        },
+        "contentAnalysisMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contentConsent": {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "plan": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "captions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RevisionRef"
+              },
+              "minItems": 0,
+              "maxItems": 24
+            },
+            "range": {
+              "type": "object",
+              "properties": {
+                "first": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9999
+                },
+                "last": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9999
+                }
+              },
+              "required": [
+                "first",
+                "last"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "commandId",
+            "plan",
+            "captions"
+          ],
+          "additionalProperties": false
+        },
+        "confirmedReview": {
+          "const": true,
+          "description": "本版确认命令含用户回听声明。缺省不推定已核对。"
+        },
+        "confirmedMode": {
+          "type": "string",
+          "enum": [
+            "soft",
+            "burn_in"
+          ]
+        },
+        "sourceGoal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "analysisQueueMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "decodeMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "selectMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cacheHits": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sentCalls": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "workId",
+        "revision",
+        "mode",
+        "goal",
+        "targetMs",
+        "sources",
+        "state",
+        "stage",
+        "createdAt",
+        "updatedAt"
+      ],
+      "additionalProperties": false
+    },
+    "EditJobs": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EditJob"
+          },
+          "minItems": 0,
+          "maxItems": 100
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "EditCommand": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "const": "revise"
+            },
+            "order": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "minItems": 0,
+              "maxItems": 10000
+            },
+            "locked": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "minItems": 0,
+              "maxItems": 10000
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action",
+            "order",
+            "locked"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "const": "confirm"
+            },
+            "plan": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "captions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RevisionRef"
+              },
+              "minItems": 0,
+              "maxItems": 24
+            },
+            "subtitleMode": {
+              "type": "string",
+              "enum": [
+                "soft",
+                "burn_in"
+              ]
+            },
+            "reviewed": {
+              "type": "boolean",
+              "const": true
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action",
+            "plan",
+            "captions",
+            "subtitleMode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "cancel",
+                "retry",
+                "reopen"
+              ]
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "const": "analyze_content"
+            },
+            "plan": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "model": {
+              "$ref": "#/$defs/ModelBinding"
+            },
+            "captions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RevisionRef"
+              },
+              "minItems": 0,
+              "maxItems": 24
+            },
+            "allowTransfer": {
+              "type": "boolean",
+              "const": true
+            },
+            "range": {
+              "type": "object",
+              "properties": {
+                "first": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9999
+                },
+                "last": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9999
+                }
+              },
+              "required": [
+                "first",
+                "last"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action",
+            "plan",
+            "model",
+            "captions",
+            "allowTransfer"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "const": "split"
+            },
+            "candidateId": {
+              "$ref": "#/$defs/Id"
+            },
+            "atMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86399999
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action",
+            "candidateId",
+            "atMs"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "const": "choose"
+            },
+            "plan": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "captions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RevisionRef"
+              },
+              "minItems": 0,
+              "maxItems": 24
+            },
+            "variant": {
+              "type": "string",
+              "enum": [
+                "target",
+                "complete",
+                "refresh"
+              ]
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action",
+            "plan",
+            "captions",
+            "variant"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "const": "requirements"
+            },
+            "plan": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "captions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RevisionRef"
+              },
+              "minItems": 0,
+              "maxItems": 24
+            },
+            "requirements": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "maxItems": 12
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action",
+            "plan",
+            "captions",
+            "requirements"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "const": "canvas"
+            },
+            "plan": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "captions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RevisionRef"
+              },
+              "minItems": 0,
+              "maxItems": 24
+            },
+            "canvas": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "landscape",
+                "portrait",
+                "source"
+              ]
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action",
+            "plan",
+            "captions",
+            "canvas"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ToolEditVideo": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "direct"
+            },
+            "workId": {
+              "$ref": "#/$defs/Id"
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "$ref": "#/$defs/RevisionRef"
+                  },
+                  "startMs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400000
+                  },
+                  "endMs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 86400000
+                  },
+                  "gain": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                },
+                "required": [
+                  "source",
+                  "startMs",
+                  "endMs"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 100
+            },
+            "music": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "musicGain": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "subtitles": {
+              "$ref": "#/$defs/RenderSubtitles"
+            }
+          },
+          "required": [
+            "action",
+            "workId",
+            "clips"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "recut"
+            },
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "baseRevisionId": {
+              "$ref": "#/$defs/Id"
+            },
+            "keep": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EditRange"
+              },
+              "minItems": 1,
+              "maxItems": 100
+            },
+            "gain": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "restoreRevisionId": {
+              "$ref": "#/$defs/Id"
+            },
+            "restoreRunId": {
+              "$ref": "#/$defs/Id"
+            },
+            "restoreHeadMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120000,
+              "description": "从第一段原片入点之前恢复指定毫秒，不改变其余保留段。"
+            }
+          },
+          "required": [
+            "action",
+            "runId",
+            "baseRevisionId",
+            "keep"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "suggest"
+            },
+            "workId": {
+              "$ref": "#/$defs/Id"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "speech",
+                "highlights"
+              ]
+            },
+            "goal": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "targetMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120000
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RevisionRef"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "mustKeep": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "slot": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 23
+                  },
+                  "startMs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400000
+                  },
+                  "endMs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 86400000
+                  }
+                },
+                "required": [
+                  "slot",
+                  "startMs",
+                  "endMs"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 0,
+              "maxItems": 100
+            }
+          },
+          "required": [
+            "action",
+            "workId",
+            "mode",
+            "goal",
+            "targetMs",
+            "sources"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "read"
+            },
+            "jobId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "revise"
+            },
+            "jobId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "order": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "minItems": 0,
+              "maxItems": 10000
+            },
+            "locked": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "minItems": 0,
+              "maxItems": 10000
+            }
+          },
+          "required": [
+            "action",
+            "jobId",
+            "expectedRevision",
+            "order",
+            "locked"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ArchiveConversationBody": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "ArchivedConversation": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "archivedAt": {
+          "$ref": "#/$defs/Time"
+        }
+      },
+      "required": [
+        "id",
+        "archivedAt"
+      ],
+      "additionalProperties": false
+    },
+    "OpenUploadSession": {
+      "type": "object",
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "rights": {
+          "$ref": "#/$defs/UploadRights"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 536870912
+        },
+        "chunkSize": {
+          "type": "integer",
+          "minimum": 262144,
+          "maximum": 8388608
+        }
+      },
+      "required": [
+        "commandId",
+        "expectedRevision",
+        "fileName",
+        "rights",
+        "sizeBytes"
+      ],
+      "additionalProperties": false
+    },
+    "CompleteUploadSession": {
+      "type": "object",
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "UploadSessionState": {
+      "type": "object",
+      "properties": {
+        "uploadId": {
+          "$ref": "#/$defs/Id"
+        },
+        "chunkSize": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8388608
+        },
+        "totalChunks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2048
+        },
+        "uploadedChunks": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2047
+          },
+          "maxItems": 2048
+        },
+        "completedReceipt": {
+          "$ref": "#/$defs/UploadReceipt"
+        }
+      },
+      "required": [
+        "uploadId",
+        "chunkSize",
+        "totalChunks",
+        "uploadedChunks"
+      ],
+      "additionalProperties": false
+    },
+    "UploadChunkReceipt": {
+      "type": "object",
+      "properties": {
+        "uploadId": {
+          "$ref": "#/$defs/Id"
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2047
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8388608
+        }
+      },
+      "required": [
+        "uploadId",
+        "chunkIndex",
+        "sizeBytes"
+      ],
+      "additionalProperties": false
+    },
+    "ClientTiming": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": [
+            "submitted",
+            "reconnected"
+          ]
+        },
+        "attachmentWaitMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600000
+        },
+        "clientTtftMs": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "submitToAckMs": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ackToFirstDeltaMs": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "streamOpenToFirstDeltaMs": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deltaToPaintMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600000
+        },
+        "firstBatchChars": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600000
+        }
+      },
+      "required": [
+        "source",
+        "clientTtftMs",
+        "submitToAckMs",
+        "ackToFirstDeltaMs",
+        "streamOpenToFirstDeltaMs",
+        "deltaToPaintMs",
+        "firstBatchChars"
+      ],
+      "additionalProperties": false
+    },
+    "TimingRecorded": {
+      "type": "object",
+      "properties": {
+        "recorded": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "recorded"
+      ],
+      "additionalProperties": false
+    },
+    "DiagnosticRun": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "$ref": "#/$defs/RunState"
+        },
+        "admittedAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "firstPlayableMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "batchMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "firstRevisionMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "runId",
+        "state",
+        "admittedAt",
+        "firstPlayableMs",
+        "batchMs"
+      ],
+      "additionalProperties": false
+    },
+    "DiagnosticAnalysis": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "ready",
+            "failed",
+            "cancelled",
+            "submitted"
+          ]
+        },
+        "analysisMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "contentAnalysisMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "analysisQueueMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "decodeMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "selectMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cacheHits": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "sentCalls": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "jobId",
+        "state",
+        "analysisMs"
+      ],
+      "additionalProperties": false
+    },
+    "RequestDiagnostics": {
+      "type": "object",
+      "properties": {
+        "diagnostic": {
+          "type": "object",
+          "properties": {
+            "requestId": {
+              "$ref": "#/$defs/Id"
+            },
+            "conversationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "queueMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400000
+            },
+            "prepareMs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "serverTtftMs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "firstTextOffsetMs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "outcome": {
+              "type": "string",
+              "enum": [
+                "completed",
+                "stopped",
+                "failed"
+              ]
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "upstreamCalls": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "client": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ClientTiming"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "requestId",
+            "conversationId",
+            "queueMs",
+            "prepareMs",
+            "serverTtftMs",
+            "firstTextOffsetMs",
+            "outcome",
+            "tools",
+            "upstreamCalls",
+            "client"
+          ],
+          "additionalProperties": true
+        },
+        "readable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100000
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DiagnosticRun"
+          },
+          "maxItems": 2048
+        },
+        "analyses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DiagnosticAnalysis"
+          },
+          "maxItems": 2048
+        }
+      },
+      "required": [
+        "diagnostic",
+        "readable",
+        "runs",
+        "analyses"
+      ],
+      "additionalProperties": false
+    },
+    "EditJudgments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 420
+          },
+          "keep": {
+            "type": "boolean"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "reason",
+          "keep",
+          "required",
+          "position"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 48
+    },
+    "EditNarrative": {
+      "type": "object",
+      "properties": {
+        "order": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "minItems": 1,
+          "maxItems": 528
+        },
+        "required": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "minItems": 0,
+          "maxItems": 528
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 440
+        }
+      },
+      "required": [
+        "order",
+        "required",
+        "summary"
       ],
       "additionalProperties": false
     }

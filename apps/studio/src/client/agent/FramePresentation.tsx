@@ -29,7 +29,7 @@ export function stageOwnedLabel(works: readonly Work[], artifact: ArtifactHead):
 export function FrameWelcome({ simulated = false, onChoose }: { simulated?: boolean; onChoose: (text: string) => void }) {
   // 离线替身装配把演示口令放进首屏示例，开箱即可建立多作品总览；在线装配不受影响。
   const examples = [...(simulated ? ["演示多作品总览与审片工作台"] : []),
-    "我想做一条视频，先一起聊聊想法", "帮我写三种不同方向的 Prompt，先不要制作", "聊聊今天感兴趣的事"];
+    "我想做一条视频，先一起聊聊想法", "帮我写三种不同方向的 Prompt，先不要制作", "把我上传的视频剪掉开头 3 秒，保留原声"];
   return <div className="agent-welcome">
     <span className="agent-intro-mark"><Sparkles aria-hidden="true" /></span>
     <h2>今天，想一起做些什么？</h2>

@@ -161,6 +161,15 @@ test("DGR-01 真实 SDK 异步 hook 投影新旧图片：空业务上下文、�
       const projected = await session.agent.transformContext!(source);
       unsubscribe();
       assert.deepEqual(hookErrors, []);
+      if (count === 3) {
+        // 用同一批图片分别模拟真实旧修订回执与本轮限定回执，均不得在下一轮重发。
+        for (const details of [{ artifactId: "video", revisionId: "old" }, { privateEditMedia: true }]) {
+          const history = source.map(message => message.role === "toolResult" ? { ...message, details } : message);
+          const privateProjection = await session.agent.transformContext!(history);
+          assert.equal(metrics(privateProjection).imageCount, 0);
+          assert.ok(JSON.stringify(privateProjection).includes("画面和字幕未重复发送"));
+        }
+      }
       const after = metrics(projected);
       measurements.push({ count, coldReload, currentContext: businessContext, before, after, originalJsonl, historyHash });
       t.diagnostic(JSON.stringify(measurements.at(-1)));

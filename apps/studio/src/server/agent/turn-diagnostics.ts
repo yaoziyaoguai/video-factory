@@ -42,7 +42,15 @@ export interface TurnModelDiagnostic {
   thinkingLevel: ThinkingLevel;
 }
 
-export interface UpstreamCallDiagnostic {
+interface TextWindow {
+  textChunks: number;
+  lastTextOffsetMs: number | null;
+  longestGapMs: number | null;
+  gapBeforeChunk: number | null;
+}
+const emptyWindow = (): TextWindow => ({ textChunks: 0, lastTextOffsetMs: null, longestGapMs: null, gapBeforeChunk: null });
+
+export interface UpstreamCallDiagnostic extends Partial<TextWindow> {
   ordinal: number;
   purpose: "assistant" | "compaction";
   attempt: number;
@@ -181,6 +189,7 @@ export class NativeTurnTiming {
   readonly toolCalls: ToolCallDiagnostic[] = [];
   readonly retries: RetryBackoffDiagnostic[] = [];
 
+  private textWindow = emptyWindow();
   private textObserved = false;
   private aborted = false;
   private inCompaction = false;
@@ -222,6 +231,8 @@ export class NativeTurnTiming {
   }
 
   onProviderRequest(): void {
+    this.textWindow = emptyWindow();
+    this.textObserved = false;
     if (this.promptStart === null) return;
     const now = performance.now();
     this.pendingContextReadyPerfMs = null;
@@ -372,6 +383,7 @@ export class NativeTurnTiming {
       }
       case "message_start":
         if (event.message.role === "assistant") {
+          this.textWindow = emptyWindow();
           this.textObserved = false;
           this.native.push({ event: "assistant_start", offsetMs });
           if (this.openUpstream === null) {
@@ -395,7 +407,15 @@ export class NativeTurnTiming {
         }
         break;
       case "message_update":
-        if (!this.textObserved && event.assistantMessageEvent.type === "text_delta" && event.assistantMessageEvent.delta) {
+        if (event.assistantMessageEvent.type === "text_delta" && event.assistantMessageEvent.delta.trim()) {
+          const stream = this.textWindow;
+          stream.textChunks++;
+          if (stream.lastTextOffsetMs !== null && offsetMs - stream.lastTextOffsetMs > (stream.longestGapMs ?? -1)) {
+            stream.longestGapMs = offsetMs - stream.lastTextOffsetMs;
+            stream.gapBeforeChunk = stream.textChunks;
+          }
+          stream.lastTextOffsetMs = offsetMs;
+          if (this.textObserved) break;
           this.textObserved = true;
           this.native.push({ event: "assistant_first_text_delta", offsetMs });
           this.noteFirstText(offsetMs);
@@ -429,7 +449,7 @@ export class NativeTurnTiming {
               firstTextOffsetMs: null,
             };
           }
-          if (!this.textObserved && event.message.content.some(block => block.type === "text" && block.text.length > 0)) {
+          if (!this.textObserved && event.message.content.some(block => block.type === "text" && block.text.trim().length > 0)) {
             this.noteFirstText(offsetMs);
           }
           this.closeOpenUpstreamAt(now, stopReason, sdkDurationMs, failureCategory, tokens);
@@ -610,6 +630,7 @@ export class NativeTurnTiming {
       responseStatus: open.responseStatus,
       streamStartOffsetMs: open.streamStartOffsetMs,
       firstTextOffsetMs: open.firstTextOffsetMs,
+      ...(open.purpose === "assistant" ? this.textWindow : {}),
       endOffsetMs: this.offsetAt(endPerfMs),
       durationMs: Math.max(0, Math.round(endPerfMs - open.startPerfMs)),
       sdkDurationMs,

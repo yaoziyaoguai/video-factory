@@ -1,13 +1,15 @@
 import type { RenderFitMode, RenderFrameRate, StillMotion } from "../../shared/agent/generated/contracts.js";
 
 type Target = { width: number; height: number; fps: RenderFrameRate; fitMode?: RenderFitMode };
-type SegmentStyle = { fitMode?: RenderFitMode; kenBurns?: StillMotion; durationMs?: number };
+type SegmentStyle = { fitMode?: RenderFitMode; kenBurns?: StillMotion; durationMs?: number; frames?: number };
 
 // 使用方传入内部 FFmpeg 流标签和已经冻结的毫秒裁切。外部输入的样式仅能选择契约枚举。
 export function buildVisualNormalizeFilter(input: string, output: string, trim: string, target: Target, segment: SegmentStyle = {}): string {
   const { width, height, fps } = target;
   const fit = segment.fitMode ?? target.fitMode ?? "contain_pad";
-  const base = `[${input}]${trim},fps=${fps},scale=w='max(2,trunc(iw*if(gt(sar,0),sar,1)/2)*2)':h=ih,setsar=1`;
+  const budget = segment.frames === undefined ? "" :
+    `:start_time=0:eof_action=pass,tpad=stop_mode=clone:stop=${segment.frames},trim=end_frame=${segment.frames},settb=1/${fps},setpts=N`;
+  const base = `[${input}]${trim},fps=${fps}${budget},scale=w='max(2,trunc(iw*if(gt(sar,0),sar,1)/2)*2)':h=ih,setsar=1`;
   const scale = (w: number, h: number, how: "increase" | "decrease") =>
     `scale=${w}:${h}:force_original_aspect_ratio=${how}:force_divisible_by=2:out_color_matrix=bt709:out_range=tv`;
   const front = scale(width, height, "decrease");
@@ -21,7 +23,7 @@ export function buildVisualNormalizeFilter(input: string, output: string, trim: 
       : `${base},${front},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`;
   }
   if (segment.kenBurns && segment.kenBurns !== "none") {
-    const lastFrame = Math.max(1, Math.round(segment.durationMs! * fps / 1000) - 1);
+    const lastFrame = Math.max(1, segment.frames! - 1);
     const progress = `min(on/${lastFrame},1)`;
     const z = segment.kenBurns === "zoom_in" ? `1+0.12*${progress}` : segment.kenBurns === "zoom_out" ? `1.12-0.12*${progress}` : "1.12";
     const x = segment.kenBurns === "pan" ? `(iw-iw/zoom)*${progress}` : "(iw-iw/zoom)/2";

@@ -15,10 +15,11 @@ import type {
   UploadForm,
   UploadMime,
   UploadReceipt,
+  UploadSessionState,
 } from "../../shared/agent/generated/contracts.js";
 import { getArtifactRow, insertRevision } from "./artifact-store.js";
 import {
-  checkCommandReceipt,
+  checkCommandReceipt, nameUntitledConversation,
   nextSeq,
   requireActiveConversation,
   rowToConversation,
@@ -31,6 +32,7 @@ import { readModelImage, resizeImageForModel } from "./image-projection.js";
 import { recordBlobSources } from "./material-store.js";
 import {
   decodeUploadedVideo,
+  createVideoPreview,
   extractVideoFrames,
   InvalidAudioOutput,
   InvalidImageFile,
@@ -50,6 +52,7 @@ const mimeByExt = new Map<string, UploadMime>([
   [".webp", "image/webp"],
   [".webm", "video/webm"],
   [".mp4", "video/mp4"],
+  [".mov", "video/quicktime"],
   [".mp3", "audio/mpeg"],
   [".wav", "audio/wav"],
 ]);
@@ -71,13 +74,7 @@ export const uploadLimits = {
   fieldNameSize: 40,
 };
 
-export interface UploadSessionState {
-  uploadId: string;
-  chunkSize: number;
-  totalChunks: number;
-  uploadedChunks: number[];
-  completedReceipt?: UploadReceipt;
-}
+export type { UploadSessionState } from "../../shared/agent/generated/contracts.js";
 
 interface UploadSessionMeta {
   ownerId: string;
@@ -188,7 +185,7 @@ function validateUploadDescriptor(fileName: string, declaredMime: string): Uploa
   ) {
     throw new AgentError(
       "INVALID_INPUT",
-      "请上传单个 JPG、PNG、WebP、MP4、WebM、MP3 或 WAV 文件，并保留对应扩展名。",
+      "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3 或 WAV 文件，并保留对应扩展名。",
     );
   }
   return mimeType;
@@ -280,7 +277,7 @@ async function receiveFile(parts: AsyncIterableIterator<Multipart>, file: string
       if (media || part.fieldname !== "file") {
         throw new AgentError(
           "INVALID_INPUT",
-          "请上传单个 JPG、PNG、WebP、MP4、WebM、MP3 或 WAV 文件，并保留对应扩展名。",
+          "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3 或 WAV 文件，并保留对应扩展名。",
         );
       }
       mimeType = validateUploadDescriptor(fileName, part.mimetype);
@@ -325,9 +322,11 @@ async function inspectUpload(file: string, mime: UploadMime, signal: AbortSignal
       const { mimeType, durationMs, sampleRate, channels } = await probeAudioOutputFile(file, signal);
       return { kind: "audio", mimeType, durationMs, facts: { sampleRate, channels } } as const;
     }
-    const { mimeType, durationMs, width, height, hasAudio } = await probeVideoFile(file, "ffprobe", signal);
-    await decodeUploadedVideo(file, mimeType, signal);
-    return { kind: "video", mimeType, durationMs, facts: { width, height, hasAudio } } as const;
+    const video = await probeVideoFile(file, "ffprobe", signal);
+    if (video.hdr) throw new InvalidVideoFile("暂不支持 HDR 手机视频。请从相册导出 SDR 版本，避免亮度和色彩失真。");
+    await decodeUploadedVideo(file, video.mimeType, signal);
+    return { kind: "video", mimeType: video.mimeType, durationMs: video.videoDurationMs, video,
+      facts: { width: Math.round(video.displayWidth ?? video.width), height: video.displayHeight ?? video.height, hasAudio: video.hasAudio } } as const;
   } catch (error) {
     if (error instanceof InvalidAudioOutput || error instanceof InvalidVideoFile || error instanceof InvalidImageFile)
       throw new AgentError("INVALID_INPUT", error.message);
@@ -362,9 +361,12 @@ async function finalizeUploadedMedia(
   ) {
     throw new AgentError("INVALID_INPUT", "素材的实际格式与文件类型不符，或时长超过 24 小时。");
   }
+  let preview: PreparedFile | undefined;
   let frame:
     { prepared: Awaited<ReturnType<ProductionBlobs["prepareFile"]>>; width: number; height: number } | undefined;
   if (detected.kind === "video") {
+    const proxy = path.join(directory, "preview.mp4");
+    if (await createVideoPreview(file, proxy, prepared.sizeBytes, detected.video, signal)) preview = await blobs.prepareFile(proxy);
     const jpeg = path.join(directory, "first.jpg");
     const [bytes] = await extractVideoFrames(file, [0], signal, "reference");
     await writeFile(jpeg, bytes!, { flag: "wx", mode: 0o600 });
@@ -393,6 +395,11 @@ async function finalizeUploadedMedia(
       title: fileName,
     };
     const facts: UploadFacts = { fileName, sizeBytes: prepared.sizeBytes, rights: form.rights, ...detected.facts };
+    if (preview) {
+      const proxy = register(preview, "video/mp4", detected.durationMs);
+      facts.previewBlobId = proxy.id;
+      recordBlobSources(db, proxy.id, [source]);
+    }
     if (frame) {
       const still = register(frame.prepared, "image/jpeg", null);
       facts.firstFrame = { blobId: still.id, digest: still.digest, width: frame.width, height: frame.height };
@@ -434,6 +441,7 @@ async function finalizeUploadedMedia(
       null,
       "user_upload",
     );
+    nameUntitledConversation(db, ownerId, conversationId, fileName);
     db.prepare("UPDATE conversations SET revision=revision+1,updated_at=? WHERE id=?").run(now, conversationId);
     const conversation = rowToConversation(requireActiveConversation(db, ownerId, conversationId));
     insertEvent(db, now, {

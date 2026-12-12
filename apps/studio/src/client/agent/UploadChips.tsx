@@ -111,19 +111,34 @@ export function UploadChips({ attachments = [], pending = [], recovering = [], r
   onRemove?: (attachment: UploadAttachment) => void; onCancel?: (id: string) => void; onClearFailed?: () => void; onConfirm?: () => void;
   onResumeRecovering?: (intent: PendingUploadIntent) => void; onRemoveRecovering?: (intent: PendingUploadIntent) => void; onConfirmReselection?: () => void;
 }) {
+  const [preview, setPreview] = useState<UploadAttachment>();
+  const displayName = (file: UploadAttachment) => {
+    const name = file.facts.fileName;
+    const index = attachments.findIndex(a => a.source.revisionId === file.source.revisionId);
+    return index >= 0 && attachments.some((a, i) => i !== index && a.facts.fileName === name)
+      ? `来源 ${index + 1} · ${name}` : name;
+  };
   const busy = pending.some(job => job.phase === "uploading" || job.phase === "queued");
   const allFailed = pending.length > 0 && pending.every(job => job.phase === "failed");
   return <div className="agent-uploads">
+    {preview && <dialog className="agent-attachment-preview" ref={dialog => { if (dialog && !dialog.open) dialog.showModal(); }}
+      aria-label={displayName(preview)} onClose={() => setPreview(undefined)}>
+      <header>{displayName(preview)}<button type="button" onClick={e => e.currentTarget.closest("dialog")!.close()}>关闭预览</button></header>
+      {preview.mimeType.startsWith("video/") ? <video controls playsInline src={blobUrl(preview.facts.previewBlobId ?? preview.blobId)} /> :
+        preview.mimeType.startsWith("audio/") ? <audio controls src={blobUrl(preview.blobId)} /> :
+        <img alt={preview.facts.fileName} src={blobUrl(preview.blobId)} />}
+    </dialog>}
     <ul aria-label={onConfirm ? "待发送附件" : "消息附件"}>{attachments.map(attachment => {
       const { source, facts, mimeType, blobId, durationMs } = attachment;
       const thumb = facts.firstFrame ? blobUrl(facts.firstFrame.blobId) : mimeType.startsWith("image/") ? blobUrl(blobId) : null;
       const detail = [facts.width && facts.height ? `${facts.width}×${facts.height}` : null,
         durationMs === null ? null : durationMs < 60000 ? `${durationMs / 1000} 秒` : mediaDuration(durationMs), formatBytes(facts.sizeBytes)].filter(Boolean).join(" · ");
-      const body = <ChipBody type={mimeType} thumbnail={thumb} name={facts.fileName} detail={detail} />;
+      const name = displayName(attachment);
+      const body = <ChipBody type={mimeType} thumbnail={thumb} name={name} detail={detail} />;
       return <li key={source.revisionId} data-upload-state="ready"><div className="agent-upload-chip">
-        {onOpen ? <button className="agent-upload-open" type="button" aria-label={`查看附件 ${facts.fileName}`}
-          onClick={() => onOpen(source.artifactId, source.revisionId)}>{body}</button> : body}
-        {onRemove ? <RemoveUpload name={facts.fileName} onRemove={() => onRemove(attachment)} /> : null}
+        {onOpen || onConfirm ? <button className="agent-upload-open" type="button" aria-label={`查看附件 ${name}`}
+          onClick={() => onOpen ? onOpen(source.artifactId, source.revisionId) : setPreview(attachment)}>{body}</button> : body}
+        {onRemove ? <RemoveUpload name={name} onRemove={() => onRemove(attachment)} /> : null}
       </div></li>;
     })}{pending.map(job => <PendingChip key={job.id} job={job} onRemove={() => onCancel!(job.id)} />)}
     {recovering.map(intent => <RecoveringChip key={intent.commandId} intent={intent}

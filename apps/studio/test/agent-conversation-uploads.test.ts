@@ -40,6 +40,7 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
     ["png", "image/png"],
     ["webp", "image/webp"],
     ["mp4", "video/mp4"],
+    ["mov", "video/quicktime"],
     ["webm", "video/webm"],
     ["mp3", "audio/mpeg"],
     ["wav", "audio/wav"],
@@ -111,7 +112,7 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
     });
   }
 
-  it("七种真实文件逐字节可读，视频首帧、授权、序号和重放有据可查", async () => {
+  it("八种真实文件逐字节可读，视频首帧、授权、序号和重放有据可查", async () => {
     for (const [ext, mime] of inputs) {
       const file = path.join(dir, "source." + ext),
         bytes = await openAsBlob(file, { type: mime }),
@@ -146,6 +147,30 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
       revision = data.conversation.revision;
     }
     assert.equal((runtime.database.prepare("SELECT COUNT(*) AS n FROM production_runs").get() as { n: number }).n, 0);
+  });
+
+  it("手机 HEVC、旋转元数据、VFR、无声 MOV 的预览与原件分开；拒绝伪装及 HDR", async () => {
+    const video = path.join(dir, "portrait.mov"), rotated = path.join(dir, "rotated.mov");
+    await run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-vf", "select='if(lt(t,1),not(mod(n,2)),1)'", "-fps_mode", "vfr",
+      "-c:v", "libx265", "-x265-params", "pools=1", "-preset", "ultrafast", "-tag:v", "hvc1", video]);
+    await run("ffmpeg", ["-v", "error", "-display_rotation", "90", "-i", video, "-c", "copy", rotated]);
+    const response = await upload("手机.MOV", await openAsBlob(rotated, { type: "application/octet-stream" }), "phone", revision);
+    const receipt = await response.json() as UploadReceipt;
+    assert.equal(response.status, 201, JSON.stringify(receipt));
+    revision = receipt.conversation.revision;
+    const { facts, blobId } = receipt.attachment;
+    assert.deepEqual([facts.width, facts.height, facts.hasAudio], [360, 640, false]);
+    assert.ok(facts.previewBlobId && facts.previewBlobId !== blobId);
+    assert.deepEqual(await readFile(runtime.service.readBlob(owner, blobId).path), await readFile(rotated));
+    const preview = await probeVideoFile(runtime.service.readBlob(owner, facts.previewBlobId).path);
+    assert.deepEqual([preview.width, preview.height, preview.hasAudio, preview.h264Preview], [360, 640, false, true]);
+    const fake = await upload("fake.mov", await openAsBlob(path.join(dir, "source.mp4")), "false-mov", revision);
+    assert.equal(fake.status, 400);
+    const hdr = path.join(dir, "hdr.mov");
+    await run("ffmpeg", ["-v", "error", "-i", video, "-c:v", "libx264", "-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", hdr]);
+    const rejected = await upload("hdr.mov", await openAsBlob(hdr), "hdr", revision);
+    assert.equal(rejected.status, 400);
+    assert.match(await rejected.text(), /HDR/);
   });
 
   it("错误格式、来源、旧版本、命令冲突与消息归属，均在持久写前拒绝", async () => {

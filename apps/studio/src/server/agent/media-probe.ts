@@ -1,6 +1,8 @@
 import { videoImageSlots } from "./video-image-inputs.js";
-import { execFile } from "node:child_process";
-import { open } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { open, statfs } from "node:fs/promises";
+import { AgentError } from "./errors.js";
 import { promisify } from "node:util";
 import type { AgentDatabase } from "./db.js";
 import { renderSlotRole } from "./render-inputs.js";
@@ -21,10 +23,17 @@ export interface VideoFileFacts {
   durationMs: number;
   /** 视频轨的画面时段；容器 durationMs 可能因较长音轨而更长。 */
   videoDurationMs: number;
+  frameCount?: number;
+  audioDurationMs?: number;
+  videoOffsetMs?: number;
+  audioLeadMs?: number;
   hasAudio: boolean;
   frameRate: number | null;
   nominalFrameRate: number | null;
-  mimeType: "video/mp4" | "video/webm";
+  mimeType: "video/mp4" | "video/webm" | "video/quicktime";
+  h264Preview?: boolean;
+  aacPreview?: boolean;
+  hdr?: boolean;
 }
 
 // 只有 ffprobe 明确拒绝媒体或结构不符才归为坏文件；工具启动/超时错误仍由调用者处理。
@@ -109,6 +118,11 @@ export async function extractVideoFrames(file: string, timesMs: readonly number[
   }));
 }
 
+// 一次只处理一个镜头，沿用逐点精确 seek，首中尾三张图按传入次序交付。
+export function scenePosters(file: string, times: [number, number, number], signal: AbortSignal) {
+  return extractVideoFrames(file, times, signal, "poster");
+}
+
 // §9.3：ffprobe 只读元数据；再用 ffmpeg 实际解码一遍，截断/坏字节 MP3 必须在这里被拒绝，
 // 不相信扩展名或供应商 extra_info 代替文件本身。
 export async function probeAudioFile(file: string, signal?: AbortSignal): Promise<AudioFileFacts> {
@@ -184,12 +198,32 @@ function parseFrameRate(value: string | undefined): number | null {
   return Number.isFinite(fps) && fps > 0 ? fps : null;
 }
 
+// 部分 WebM 只有容器时长，音频可能更长。流式读视频包而非整片解码，也不把长视频包列表留在内存里。
+async function packetSpan(file: string, ffprobe: string, signal?: AbortSignal) {
+  const child = spawn(ffprobe, ["-v", "error", ...localMediaFormats, "-select_streams", "v:0", "-show_entries",
+    "packet=pts_time,duration_time", "-of", "csv=p=0", file], { signal, timeout: 60_000, stdio: ["ignore", "pipe", "ignore"] });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  let first = Infinity, last = -Infinity, end = -Infinity;
+  lines.on("line", line => {
+    const [pts, duration] = line.split(",").map(Number);
+    if (pts === undefined || !Number.isFinite(pts)) return;
+    first = Math.min(first, pts);
+    if (pts > last) {
+      last = pts;
+      end = duration !== undefined && duration > 0 ? pts + duration : Number.NaN;
+    }
+  });
+  const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  if (code !== 0 || !Number.isFinite(end - first) || end <= first) throw new InvalidVideoFile("视频包时间不完整，无法确认真实画面区间。");
+  return end - first;
+}
+
 export async function probeVideoFile(file: string, ffprobePath = "ffprobe", signal?: AbortSignal): Promise<VideoFileFacts> {
   let stdout: string;
   try {
     ({ stdout } = await run(ffprobePath, [
       "-v", "error", ...localMediaFormats, "-show_entries",
-      "format=duration,format_name:stream=codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration:stream_side_data=rotation:stream_tags=DURATION",
+      "format=duration,start_time,format_name:format_tags=major_brand:stream=codec_type,codec_name,pix_fmt,color_transfer,start_time,nb_frames,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration:stream_side_data=rotation:stream_tags=DURATION",
       "-of", "json", file,
     ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }));
   } catch (error) {
@@ -197,26 +231,29 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
     throw error;
   }
   const parsed = JSON.parse(stdout) as {
-    streams?: { codec_type?: string; width?: number; height?: number; sample_aspect_ratio?: string; side_data_list?: { rotation?: number }[]; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; tags?: { DURATION?: string } }[];
-    format?: { duration?: string; format_name?: string };
+    streams?: { codec_type?: string; start_time?: string; codec_name?: string; pix_fmt?: string; color_transfer?: string; nb_frames?: string; width?: number; height?: number; sample_aspect_ratio?: string; side_data_list?: { rotation?: number }[]; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; tags?: { DURATION?: string } }[];
+    format?: { duration?: string; start_time?: string; format_name?: string; tags?: { major_brand?: string } };
   };
   const video = parsed.streams?.find(stream => stream.codec_type === "video");
   if (!video || !video.width || !video.height) throw new InvalidVideoFile("没有可读的视频轨道。");
-  // ffprobe 对 WebM 报 "matroska,webm"；只认本管线真实处理的两种容器。
+  // 同一个解复用器同时列出 mov 和 mp4，不能靠文件扩展名区分。
   const container = parsed.format?.format_name?.split(",") ?? [];
-  const mimeType = container.includes("mp4") ? "video/mp4" as const : container.includes("webm") ? "video/webm" as const : null;
-  if (!mimeType) throw new InvalidVideoFile("输出不是 MP4 或 WebM 容器。");
+  const mimeType = container.includes("mp4") ? (parsed.format?.tags?.major_brand?.trim() === "qt" ? "video/quicktime" as const : "video/mp4" as const) : container.includes("webm") ? "video/webm" as const : null;
+  if (!mimeType) throw new InvalidVideoFile("输出不是 MP4、MOV 或 WebM 容器。");
   const duration = Number(parsed.format?.duration ?? Number.NaN);
   if (!Number.isFinite(duration) || duration <= 0) throw new InvalidVideoFile("视频时长不可读。");
-  const hasAudio = Boolean(parsed.streams?.some(stream => stream.codec_type === "audio"));
+  const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
+  const hasAudio = audio !== undefined;
+  const offset = Number(video.start_time) - Number(parsed.format?.start_time);
+  const audioLead = Number(video.start_time) - Number(audio?.start_time);
   // 轨级画面时长：MP4 常见于 stream.duration（秒）；WebM/Matroska 写在视频轨自身标签 DURATION
-  // （HH:MM:SS.fraction 的时长格式，不是时刻），有声时容器时长被较长音轨带偏，不能拿来代画面。
+  // 有声时容器时长会被较长的音轨带偏。非零起点的 DURATION 可能是末帧结束时刻，需从包时标求跨度。
   const streamDuration = Number(video.duration ?? Number.NaN);
   let videoDuration = Number.isFinite(streamDuration) && streamDuration > 0 ? streamDuration : Number.NaN;
   if (!(videoDuration > 0) && mimeType === "video/webm") {
     const tag = /^(\d+):([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/.exec(video.tags?.DURATION?.trim() ?? "");
     const tagged = tag ? Number(tag[1]!) * 3600 + Number(tag[2]!) * 60 + Number(tag[3]!) : Number.NaN;
-    if (tagged > 0) videoDuration = tagged;
+    videoDuration = tagged > 0 && Number(video.start_time) === 0 ? tagged : await packetSpan(file, ffprobePath, signal);
   }
   // 无声文件没有音轨可比，容器时长就是画面时长，保留这个回退。
   if (!(videoDuration > 0) && !hasAudio) videoDuration = duration;
@@ -230,9 +267,38 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
     ...(displayWidth !== video.width || displayHeight !== video.height ? { displayWidth, displayHeight } : {}),
     durationMs: Math.round(duration * 1000), videoDurationMs: Math.round(videoDuration * 1000),
     hasAudio,
+    h264Preview: video.codec_name === "h264" && video.pix_fmt === "yuv420p",
+    aacPreview: !audio || audio.codec_name === "aac",
+    hdr: video.color_transfer === "smpte2084" || video.color_transfer === "arib-std-b67",
+    ...(Number.isFinite(audioLead) && audioLead !== 0 ? { audioLeadMs: Math.round(audioLead * 1000) } : {}),
+    ...(Number.isFinite(offset) && offset !== 0 ? { videoOffsetMs: Math.round(offset * 1000) } : {}),
+    ...(video.nb_frames !== undefined ? { frameCount: Number(video.nb_frames) } : {}),
+    ...(audio?.duration !== undefined ? { audioDurationMs: Math.round(Number(audio.duration) * 1000) } : {}),
     frameRate: parseFrameRate(video.avg_frame_rate), nominalFrameRate: parseFrameRate(video.r_frame_rate),
     mimeType,
   };
+}
+
+export async function createVideoPreview(file: string, output: string, bytes: number, video: VideoFileFacts, signal: AbortSignal) {
+  if (video.mimeType === "video/webm" || (video.mimeType === "video/mp4" && video.h264Preview && video.aacPreview)) return false;
+  const disk = await statfs(file);
+  const budget = (video.h264Preview ? bytes : video.durationMs * 250) + video.durationMs * 16 + 16 * 1024 * 1024;
+  if (disk.bavail * disk.bsize < budget) throw new AgentError("TEMPORARILY_UNAVAILABLE", "可用空间不足，无法生成视频预览。请稍后重试。");
+  const picture = video.h264Preview ? ["-c:v", "copy"] : ["-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+    "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2", "-preset", "veryfast", "-maxrate", "2M", "-bufsize", "4M"];
+  try {
+    await run("ffmpeg", ["-nostdin", "-v", "error", "-xerror", ...localMediaFormats, "-threads", "2", "-i", file,
+      "-map", "0:v:0", "-map", "0:a:0?", ...picture, "-c:a", video.aacPreview ? "copy" : "aac",
+      "-map_metadata", "-1", "-movflags", "+faststart", "-fs", String(budget), output], { signal, timeout: 900_000 });
+    const result = await probeVideoFile(output, "ffprobe", signal);
+    if (!result.h264Preview || !result.aacPreview || result.hasAudio !== video.hasAudio || Math.abs(result.videoDurationMs - video.videoDurationMs) > 50)
+      throw new InvalidVideoFile("预览副本与原片轨道或时长不符。");
+  } catch (error) {
+    if (error instanceof InvalidVideoFile || typeof (error as NodeJS.ErrnoException).code === "number")
+      throw new AgentError("INVALID_INPUT", "无法生成完整的浏览器预览，请导出 H.264/AAC 的 SDR 版本。");
+    throw error;
+  }
+  return true;
 }
 
 export async function decodeUploadedVideo(
@@ -252,12 +318,6 @@ export async function decodeUploadedVideo(
         !bytes.includes(Buffer.from([0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d])))
     )
       throw new InvalidVideoFile("文件未声明 WebM 容器。");
-    if (
-      mime === "video/mp4" &&
-      bytes.subarray(4, 8).toString("ascii") === "ftyp" &&
-      bytes.subarray(8, 12).toString("ascii").trim() === "qt"
-    )
-      throw new InvalidVideoFile("文件是 QuickTime MOV，请导出为 MP4。");
   } finally {
     await handle.close();
   }
@@ -350,4 +410,15 @@ export async function probeRenderInputs(
     }
   }
   return probes;
+}
+
+// 管道输出不能回填 RIFF 长度。短试听与配乐使用已经收齐的 48 kHz 双声道 PCM。
+export function stereoWav(pcm: Buffer) {
+  if (!pcm.length || pcm.length % 4) throw new Error("双声道音频采样不完整。");
+  const header = Buffer.alloc(44);
+  header.write("RIFF"); header.writeUInt32LE(pcm.length+36,4); header.write("WAVEfmt ",8);
+  header.writeUInt32LE(16,16); header.writeUInt16LE(1,20); header.writeUInt16LE(2,22);
+  header.writeUInt32LE(48000,24); header.writeUInt32LE(192000,28); header.writeUInt16LE(4,32);
+  header.writeUInt16LE(16,34); header.write("data",36); header.writeUInt32LE(pcm.length,40);
+  return Buffer.concat([header, pcm]);
 }

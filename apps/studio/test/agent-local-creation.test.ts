@@ -2109,7 +2109,7 @@ if (fs.existsSync("inputs/0.mp4")) {
       await expectedFrozenFile(world, projectA, "main.cjs", "text/javascript"),
     ], "多工程清单按行 project 归属，主工程分组在前；同名 main.cjs 各自指向所属工程");
     assert.deepEqual(entry.materials, [
-      { source: result.outputRevisions[0]!, label: "来源 v1 · 多工程成片 · 合成视频 1（现名）", kind: "video", provenance: [] },
+      { source: result.outputRevisions[0]!, label: "来源 v1 · 多工程成片 · 合成视频 1（现名）", kind: "video", durationMs: 3000, provenance: [] },
       ...sources.map(({ artifactId, revisionId }, index) => ({ source: { artifactId, revisionId },
         label: `来源 v${index + 1} · 画面依据 v3（现名）（提供给工程）`, kind: "script", provenance: [] })),
     ], "DD-13：真实 v1/v2 清楚区分，现名只作识别。多条路径引用同版本时仍只留一项");

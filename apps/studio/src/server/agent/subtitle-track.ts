@@ -15,12 +15,9 @@ export interface SpeechTiming {
   words: SpeechBoundary[];
   starts: number[];
   ends: number[];
+  uncertainMs?: number[];
 }
-const tokenChars = /[\p{L}\p{N}]/u;
-const key = (text: string) =>
-  Array.from(text.normalize("NFKC").toLowerCase())
-    .filter((char) => tokenChars.test(char))
-    .join("");
+import { clipCue, originalWords } from "../../shared/agent/edit-captions.js";
 
 export function validateCues(
   cues: SubtitleCue[],
@@ -45,41 +42,6 @@ export function validateCues(
     ids.add(cue.id);
     end = cue.endMs;
   }
-}
-
-// 保留配音原稿中的标点、空格和大小写，时间只取服务返回的边界。
-function originalWords(words: SpeechBoundary[], script: string): string[] {
-  const chars = Array.from(script);
-  const positions: number[] = [];
-  let normalized = "";
-  chars.forEach((c, i) => {
-    const part = key(c);
-    normalized += part;
-    for (let n = 0; n < part.length; n++) positions.push(i);
-  });
-  // 用可逐字定位的词作锚点。数字、缩写被语音服务口语化时，中间仍取用户原稿。
-  const starts = new Map<number, number>([
-    [0, 0],
-    [words.length, chars.length],
-  ]);
-  let cursor = 0;
-  for (const [i, word] of words.entries()) {
-    const token = key(word.text),
-      found = token ? normalized.indexOf(token, cursor) : -1;
-    if (found < 0) continue;
-    if (i > 0) starts.set(i, positions[found]!);
-    cursor = found + token.length;
-    if (i + 1 < words.length && !starts.has(i + 1))
-      starts.set(i + 1, positions[cursor] ?? chars.length);
-  }
-  const aligned = Array<string>(words.length).fill("");
-  const anchors = [...starts.entries()].sort(([a], [b]) => a - b);
-  for (let i = 0; i < anchors.length - 1; i++) {
-    const [word, from] = anchors[i]!,
-      to = anchors[i + 1]![1];
-    aligned[word] = chars.slice(from, to).join("");
-  }
-  return aligned;
 }
 
 export function speechCues(
@@ -165,6 +127,7 @@ export function projectCues(
     narration?: { inputSlot: number; timelineStartMs: number };
   },
   slots: ReadonlyMap<number, string>,
+  words: SpeechBoundary[] = [],
 ): SubtitleCue[] {
   const narrator =
     parameters.assembly === "timed_narrated_concat"
@@ -188,13 +151,12 @@ export function projectCues(
       for (const cue of cues) {
         const start = Math.max(cue.startMs, segment.startMs),
           end = Math.min(cue.endMs, segment.startMs + segment.durationMs);
-        if (end > start)
-          projected.push({
-            ...cue,
-            id: `s${i}-${cue.id}`,
-            startMs: offset + start - segment.startMs,
-            endMs: offset + end - segment.startMs,
-          });
+        if (end <= start) continue;
+        const text = clipCue(cue, words, start, end);
+        if (text === null) throw new AgentError("INVALID_INPUT", `原片 ${cue.startMs}–${cue.endMs} ms 的字幕跨过剪点，请先拆句校对。`);
+        if (!text) continue;
+        projected.push({ ...cue, text, id: `s${i}-${cue.id}`,
+          startMs: offset + start - segment.startMs, endMs: offset + end - segment.startMs });
       }
     }
     offset += segment.durationMs;

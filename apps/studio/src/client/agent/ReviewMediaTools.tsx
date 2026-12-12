@@ -61,7 +61,7 @@ function RemixEditor({ timeline, runId, work, buffers, onRun, revisions }: {
     <form onSubmit={e => { e.preventDefault(); void submit(); }}><fieldset disabled={command.busy}>
       <ol className="frame-remix-cuts" aria-label="剪辑时间线">{value.cuts.map((cut, index) => {
         const source = timeline.segments.find(s => s.id === cut.id)!;
-        const availableDuration = source.kind === "video" && source.sourceDurationMs !== null ? Math.max(1000, Math.min(120000, source.sourceDurationMs - Number(cut.startMs))) : 120000;
+        const availableDuration = source.kind === "video" && source.sourceDurationMs !== null ? Math.max(1, Math.min(120000, source.sourceDurationMs - Number(cut.startMs))) : 120000;
         return <li key={cut.id} onDragOver={e => { if (drag !== null) e.preventDefault(); }} onDrop={e => { if (drag !== null) { e.preventDefault(); move(value.cuts.findIndex(c => c.id === drag), index); setDrag(null); } }}>
           <header><span draggable onDragStart={e => { setDrag(cut.id); e.dataTransfer.setData("text/plain", cut.id); e.dataTransfer.effectAllowed = "move"; }} onDragEnd={() => setDrag(null)} title="拖动调整顺序"><GripVertical /></span>
             <strong>{index + 1}. {source.label}</strong><button type="button" aria-label={`上移 ${source.label}`} disabled={index === 0} onClick={() => move(index, index - 1)}><ArrowUp /></button>

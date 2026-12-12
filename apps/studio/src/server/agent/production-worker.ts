@@ -366,7 +366,7 @@ export class ProductionWorker {
         this.blobs.verify(blob);
         // code_project 的媒体类型由端口按 MEDIA_INPUT_EXTENSION 落位，不支持的类型在执行处确定性失败。
         if (op.kind === "render" && !codeProject) {
-          const accepted = audio ? blob.mime_type === "audio/mpeg" || blob.mime_type === "audio/wav" : image ? blob.mime_type.startsWith("image/") : blob.mime_type === "video/mp4" || blob.mime_type === "video/webm";
+          const accepted = audio ? blob.mime_type === "audio/mpeg" || blob.mime_type === "audio/wav" : image ? blob.mime_type.startsWith("image/") : blob.mime_type === "video/mp4" || blob.mime_type === "video/webm" || blob.mime_type === "video/quicktime";
           if (!accepted) throw new AgentError("INVALID_INPUT", audio ? slot === musicSlot ? "音乐槽只接受音频。" : "旁白槽只接受音频。" : image ? "图片片段只接受图片。" : "有序拼接只接受视频片段。");
         }
         resolvedInputs.push({ slot, blobId: id, digest: blob.digest });

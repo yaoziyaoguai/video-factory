@@ -1,3 +1,5 @@
+import { musicFilters } from "./music-timeline.js";
+import { cutClock, frame } from "./cut-clock.js";
 import { buildVisualNormalizeFilter } from "./visual-normalize.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
@@ -25,6 +27,18 @@ import type { RenderParameters } from "../../shared/agent/generated/contracts.js
 export function isMatchingFrameRate(facts: Pick<VideoFileFacts, "nominalFrameRate" | "frameRate">, target: number): boolean {
   return facts.nominalFrameRate !== null && Math.abs(facts.nominalFrameRate - target) < 0.05
     && facts.frameRate !== null && Math.abs(facts.frameRate - target) <= 0.5;
+}
+
+function cutVisual(index: number, output: string, sourceMs: number, parameters: CutParameters, order: number, frames: number) {
+  const segment = parameters.segments[order]!;
+  const trim = `trim=start=${sourceMs / 1000}:end=${(sourceMs + segment.durationMs) / 1000},setpts=PTS-${sourceMs}/1000/TB`;
+  return buildVisualNormalizeFilter(`${index}:v:0`, output, trim, parameters, { ...segment, frames });
+}
+
+// concat 会丢失帧率元数据。FFmpeg 7 未声明 CFR 时，最后一帧可能存在但时长为零。
+function matchesCutClock(facts: VideoFileFacts, ms: number, fps: number) {
+  return facts.frameCount === frame(ms, fps) && Math.abs(facts.videoDurationMs - ms) <= Math.ceil(500 / fps)
+    && facts.audioDurationMs !== undefined && Math.abs(facts.audioDurationMs - ms) <= 1;
 }
 
 // 真实本地 ordered_concat：受控 argv 调 FFmpeg，按输入原顺序机械归一为冻结输出规格。
@@ -318,6 +332,7 @@ export class LocalRenderPort implements MediaExecutionPort {
         inputArgs.push(["-i", filePath]);
       }
     }
+    const clock = cutClock(parameters.segments, parameters.fps);
     const targetMs = parameters.segments.reduce((sum, segment) => sum + segment.durationMs, 0);
     if (!narration) return this.terminal(input.attemptId, "failed", "缺少旁白输入，未生成成片。");
     // 已付费配音的真实长度只有产出后才能知道；超长时保留音频与费用事实，不自动再生成。
@@ -332,14 +347,12 @@ export class LocalRenderPort implements MediaExecutionPort {
       if (segment.kind === "video" && file.facts && file.facts.videoDurationMs < segment.startMs + segment.durationMs) {
         return this.terminal(input.attemptId, "failed", "片段裁切范围超出源视频时长。");
       }
-      const trim = segment.kind === "video"
-        ? `trim=start=${(segment.startMs / 1000).toFixed(3)}:duration=${(segment.durationMs / 1000).toFixed(3)},setpts=PTS-STARTPTS`
-        : `trim=duration=${(segment.durationMs / 1000).toFixed(3)},setpts=PTS-STARTPTS`;
-      segmentFilters.push(buildVisualNormalizeFilter(`${file.index}:v`, `s${order}`, trim, parameters, segment));
+      const start = segment.kind === "video" ? segment.startMs + (file.facts!.videoOffsetMs ?? 0) : 0;
+      segmentFilters.push(cutVisual(file.index, `s${order}`, start, parameters, order, clock[order]!.frames));
     }
     const targetSeconds = targetMs / 1000;
     const filter = segmentFilters.concat([
-      `${parameters.segments.map((_, order) => `[s${order}]`).join("")}concat=n=${parameters.segments.length}:v=1:a=0[vout]`,
+      `${parameters.segments.map((_, order) => `[s${order}]`).join("")}concat=n=${parameters.segments.length}:v=1:a=0,settb=1/${parameters.fps},setpts=N[vout]`,
       `[${narration.index}:a]aresample=32000,aformat=sample_fmts=fltp:channel_layouts=mono,apad=whole_dur=${targetSeconds}[aout]`,
     ]).join(";");
     const attemptDir = path.join(this.options.workRoot, input.attemptId);
@@ -348,8 +361,8 @@ export class LocalRenderPort implements MediaExecutionPort {
     const args = ["-y", "-hide_banner", "-loglevel", "error",
       ...inputArgs.flat(),
       "-filter_complex", filter, "-map", "[vout]", "-map", "[aout]",
-      "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", "-ar", "32000", "-ac", "1",
-      "-movflags", "+faststart", "-t", String(targetSeconds), "-f", "mp4", temporary];
+      "-r:v", String(parameters.fps), "-fps_mode:v", "cfr", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", "-ar", "32000", "-ac", "1",
+      "-movflags", "+faststart", "-f", "mp4", temporary];
     await mkdir(attemptDir, { recursive: true, mode: 0o700 });
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     try {
@@ -371,10 +384,9 @@ export class LocalRenderPort implements MediaExecutionPort {
       return this.terminal(input.attemptId, "failed",
         `剪辑输出规格不符（${outputFacts.width}x${outputFacts.height}${outputFacts.hasAudio ? "" : " 无旁白音轨"}，要求 ${parameters.width}x${parameters.height} 含旁白音轨）。`);
     }
-    const toleranceMs = Math.ceil(((parameters.segments.length + 1) * 1000) / parameters.fps) + 40;
-    if (Math.abs(outputFacts.durationMs - targetMs) > toleranceMs) {
+    if (!matchesCutClock(outputFacts, targetMs, parameters.fps)) {
       return this.terminal(input.attemptId, "failed",
-        `剪辑输出时长 ${outputFacts.durationMs} ms 与片段总长 ${targetMs} ms 不符。`);
+        `剪辑输出 ${outputFacts.frameCount} 帧（${outputFacts.videoDurationMs} ms）、音轨 ${outputFacts.audioDurationMs} ms 与目标 ${frame(targetMs, parameters.fps)} 帧、${targetMs} ms 不符。`);
     }
     await rename(temporary, finalFile);
     const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, "video/mp4", outputFacts.durationMs);
@@ -423,6 +435,7 @@ export class LocalRenderPort implements MediaExecutionPort {
         return this.terminal(input.attemptId, "failed", `${role}输入不可读：${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    const clock = cutClock(parameters.segments, parameters.fps);
     const targetMs = parameters.segments.reduce((sum, segment) => sum + segment.durationMs, 0);
     if (parameters.music && !music) return this.terminal(input.attemptId, "failed", "缺少指定音乐输入，未生成成片。");
     if (parameters.narration && !narration) return this.terminal(input.attemptId, "failed", "缺少指定旁白输入，未生成成片。");
@@ -441,30 +454,22 @@ export class LocalRenderPort implements MediaExecutionPort {
       if (segment.kind === "video" && file.facts && segment.startMs + segment.durationMs > file.facts.videoDurationMs) {
         return this.terminal(input.attemptId, "failed", "片段裁切范围超出实际源视频时长。");
       }
-      const seconds = segment.durationMs / 1000;
-      const trim = segment.kind === "video" ? `trim=start=${segment.startMs / 1000}:duration=${seconds}` : `trim=duration=${seconds}`;
-      filter.push(buildVisualNormalizeFilter(`${file.index}:v`, `v${order}`, `${trim},setpts=PTS-STARTPTS`, parameters, segment));
-      filter.push(segment.kind === "video" && file.facts?.hasAudio
-        ? `[${file.index}:a]atrim=start=${segment.startMs / 1000}:duration=${seconds},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${segment.originalGain ?? 1},apad=whole_dur=${seconds},atrim=duration=${seconds}[a${order}]`
-        : `anullsrc=r=48000:cl=stereo:d=${seconds},aformat=sample_fmts=fltp:channel_layouts=stereo[a${order}]`);
+      const { frames, samples } = clock[order]!;
+      const start = segment.kind === "video" ? segment.startMs + (file.facts!.videoOffsetMs ?? 0) : 0;
+      filter.push(cutVisual(file.index, `v${order}`, start, parameters, order, frames));
+      // 以画面入点为零时刻，保留晚到的音轨起始空白；短声轨只补尾，不牵动下一段。
+      const sound = segment.kind === "video" && file.facts!.hasAudio
+        ? `[${file.index}:a:0]atrim=start=${start / 1000}:end=${(start + segment.durationMs) / 1000},asetpts=PTS-${start}/1000/TB,aresample=48000:async=1:first_pts=0,volume=${segment.originalGain ?? 1}`
+        : "anullsrc=r=48000:cl=stereo";
+      filter.push(`${sound},aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_len=${samples},atrim=end_sample=${samples},asetpts=N/SR/TB[a${order}]`);
     }
-    filter.push(`${parameters.segments.map((_, order) => `[v${order}]`).join("")}concat=n=${parameters.segments.length}:v=1:a=0[vout]`);
-    filter.push(`${parameters.segments.map((_, order) => `[a${order}]`).join("")}concat=n=${parameters.segments.length}:v=0:a=1[original]`);
+    // 输入旋转已经应用到像素，部分 FFmpeg 版本的 concat 会把首段显示矩阵带回整片。
+    filter.push(`${parameters.segments.map((_, order) => `[v${order}]`).join("")}concat=n=${parameters.segments.length}:v=1:a=0,settb=1/${parameters.fps},setpts=N,sidedata=mode=delete:type=DISPLAYMATRIX[vout]`);
+    filter.push(`${parameters.segments.map((_, order) => `[a${order}]`).join("")}concat=n=${parameters.segments.length}:v=0:a=1,asetpts=N/SR/TB[original]`);
     const mix = ["[original]"];
     if (music && parameters.music) {
       const plan = parameters.music;
-      const effects = [
-        "aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=stereo",
-        `atrim=start=${plan.sourceStartMs / 1000}:duration=${plan.sourceDurationMs / 1000}`, "asetpts=PTS-STARTPTS",
-      ];
-      // aloop 的 size 是重采样后的每声道样本数；只缓存选区，不循环整份源文件。
-      if (plan.repeat) effects.push(`aloop=loop=-1:size=${plan.sourceDurationMs * 48}:start=0`);
-      effects.push(`atrim=duration=${plan.playDurationMs / 1000}`, "asetpts=N/SR/TB", `volume=${plan.gain}`);
-      if (plan.fadeInMs > 0) effects.push(`afade=t=in:st=0:d=${plan.fadeInMs / 1000}`);
-      if (plan.fadeOutMs > 0) effects.push(`afade=t=out:st=${(plan.playDurationMs - plan.fadeOutMs) / 1000}:d=${plan.fadeOutMs / 1000}`);
-      // 延迟后的首个静音帧可能没有 PTS；按样本重建时间戳，避免混音提前播放循环选区。
-      effects.push(`adelay=delays=${plan.timelineStartMs}:all=1`, "asetpts=N/SR/TB", `apad=whole_dur=${targetSeconds}`, `atrim=duration=${targetSeconds}`);
-      filter.push(`[${music.index}:a]${effects.join(",")}[music]`);
+      filter.push(...musicFilters(plan, music.index, targetSeconds));
       mix.push("[music]");
     }
     if (narration && parameters.narration) {
@@ -485,8 +490,8 @@ export class LocalRenderPort implements MediaExecutionPort {
     const finalFile = path.join(attemptDir, "output.mp4");
     const args = ["-y", "-hide_banner", "-loglevel", "error", ...inputArgs.flat(),
       "-filter_complex", filter.join(";"), "-map", "[vout]", "-map", "[aout]",
-      "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", "-ar", "48000", "-ac", "2",
-      "-movflags", "+faststart", "-t", String(targetSeconds), "-f", "mp4", temporary];
+      "-r:v", String(parameters.fps), "-fps_mode:v", "cfr", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", "-ar", "48000", "-ac", "2",
+      "-movflags", "+faststart", "-f", "mp4", temporary];
     await mkdir(attemptDir, { recursive: true, mode: 0o700 });
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     try {
@@ -504,12 +509,11 @@ export class LocalRenderPort implements MediaExecutionPort {
     catch (error) {
       return this.terminal(input.attemptId, "failed", `混音输出不可读：${error instanceof Error ? error.message : String(error)}`);
     }
-    if (outputFacts.width !== parameters.width || outputFacts.height !== parameters.height || !isMatchingFrameRate(outputFacts, parameters.fps) || !outputFacts.hasAudio) {
+    if ((outputFacts.displayWidth ?? outputFacts.width) !== parameters.width || (outputFacts.displayHeight ?? outputFacts.height) !== parameters.height || !isMatchingFrameRate(outputFacts, parameters.fps) || !outputFacts.hasAudio) {
       return this.terminal(input.attemptId, "failed", `混音输出规格不符，要求 ${parameters.width}×${parameters.height} / ${parameters.fps}fps / 含声音轨。`);
     }
-    const toleranceMs = Math.ceil(((parameters.segments.length + 1) * 1000) / parameters.fps) + 40;
-    if (Math.abs(outputFacts.durationMs - targetMs) > toleranceMs) {
-      return this.terminal(input.attemptId, "failed", `混音输出时长 ${outputFacts.durationMs} ms 与片段总长 ${targetMs} ms 不符。`);
+    if (!matchesCutClock(outputFacts, targetMs, parameters.fps)) {
+      return this.terminal(input.attemptId, "failed", `混音输出 ${outputFacts.frameCount} 帧（${outputFacts.videoDurationMs} ms）、音轨 ${outputFacts.audioDurationMs} ms 与目标 ${frame(targetMs, parameters.fps)} 帧、${targetMs} ms 不符。`);
     }
     await rename(temporary, finalFile);
     const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, "video/mp4", outputFacts.durationMs);
@@ -765,6 +769,9 @@ export class LocalRenderPort implements MediaExecutionPort {
     if (exitCode === 0) return { kind: "completed" };
     // 用户主动取消（含 SIGTERM 或升级 SIGKILL）记 terminated；单纯超时 SIGKILL 归为 failed。
     const terminated = cancelledByCaller || exitSignal === "SIGTERM";
+    if (!terminated && stderr.includes("No such filter: 'ass'")) {
+      return { kind: "failed", detail: "当前服务不支持烧录字幕。可改选软字幕后重新确认，或请管理员启用 FFmpeg 的 libass 支持。" };
+    }
     const detail = `本地渲染进程退出异常（exit=${exitCode ?? "null"} signal=${exitSignal ?? "null"}）：${stderr.trim().slice(0, 400) || "无 stderr 输出"}。`;
     return { kind: terminated ? "terminated" : "failed", detail };
   }

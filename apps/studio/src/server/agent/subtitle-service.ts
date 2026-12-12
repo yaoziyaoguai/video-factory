@@ -136,44 +136,20 @@ export function renderedCues(
   db: AgentDatabase,
   scope: Scope,
   workId: string,
-  parameters: CutParameters,
+  parameters: Pick<CutParameters, "assembly" | "segments" | "subtitles"> & { narrationInputSlot?: number; narration?: { inputSlot: number; timelineStartMs: number } },
   slots: ReadonlyMap<number, string>,
 ) {
   if (!parameters.subtitles)
     throw new AgentError("NOT_FOUND", "这版成片没有字幕轨。");
-  const { track, sourceBlob } = resolvedSubtitle(
-    db,
-    scope,
-    workId,
-    parameters.subtitles,
-  );
-  return {
-    style: track.stylePreset,
-    cues: projectCues(track.cues, sourceBlob, parameters, slots),
-  };
+  const { track, otherTracks = [] } = parameters.subtitles;
+  const tracks = [track, ...otherTracks].map(ref => resolvedSubtitle(db, scope, workId, { track: ref, mode: parameters.subtitles!.mode }));
+  const cues = tracks.flatMap(({ track, sourceBlob }, i) => projectCues(track.cues, sourceBlob, parameters, slots, track.words)
+    .map(cue => ({ ...cue, id: `${i}-${cue.id}` }))).sort((a, b) => a.startMs - b.startMs);
+  validateCues(cues, parameters.segments.reduce((sum, s) => sum + s.durationMs, 0));
+  return { style: tracks[0]!.track.stylePreset, cues };
 }
 
-async function alignMedia(
-  file: string,
-  content: MediaContent,
-  duration: number,
-  approvedText: string | undefined,
-  signal?: AbortSignal,
-) {
-  if (content.dub?.boundaries.length)
-    return {
-      alignment: "tts_word" as const,
-      cues: speechCues(
-        { words: content.dub.boundaries, starts: [], ends: [] },
-        duration,
-        approvedText ?? content.dub.text,
-      ),
-    };
-  if (
-    content.mimeType.startsWith("video/") &&
-    !(await probeVideoFile(file, undefined, signal)).hasAudio
-  )
-    throw new AgentError("INVALID_INPUT", "这段视频没有可识别的声音轨。");
+export async function transcribeSource(file: string, signal?: AbortSignal, progress?: (ms: number) => void, audioLeadMs = 0): Promise<SpeechTiming> {
   const home = process.env.FRAME_ASR_HOME ?? "/opt/frame-asr";
   if (activeAsrCount >= 1)
     throw new AgentError(
@@ -183,11 +159,20 @@ async function alignMedia(
   activeAsrCount += 1;
   let stdout: string;
   try {
-    ({ stdout } = await runAsr(
+    const transcription = runAsr(
       join(home, "bin", "python"),
       ["-I", join(home, "transcribe.py"), join(home, "model"), file],
       { signal, timeout: 15 * 60_000, maxBuffer: 20 * 1024 * 1024 },
-    ));
+    );
+    if (progress) {
+      let lines = "";
+      transcription.child.stderr!.on("data", (chunk: Buffer) => {
+        const records = (lines + chunk.toString()).split("\n");
+        lines = records.pop()!;
+        for (const line of records) if (/^processed=\d+$/.test(line)) progress(Number(line.slice(10)));
+      });
+    }
+    ({ stdout } = await transcription);
   } catch (error) {
     const e = error as ExecFileException;
     if (e.code === "ENOENT")
@@ -219,6 +204,7 @@ async function alignMedia(
     !Array.isArray(timing.words) ||
     !Array.isArray(timing.starts) ||
     !Array.isArray(timing.ends) ||
+    (timing.uncertainMs !== undefined && (!Array.isArray(timing.uncertainMs) || !timing.uncertainMs.every(Number.isInteger))) ||
     !timing.words.every(
       (w) =>
         typeof w.text === "string" &&
@@ -227,8 +213,46 @@ async function alignMedia(
     )
   )
     throw new Error("本地转录器返回了不完整的词边界。");
+  return alignSpeechToPicture(timing, audioLeadMs);
+}
+
+// 识音从第一份 PCM 样本计时，原片剪点从第一帧画面计时。保留前导音频中跨过画面起点的词尾。
+export function alignSpeechToPicture(timing: SpeechTiming, audioLeadMs: number): SpeechTiming {
+  if (!audioLeadMs) return timing;
+  const edge = (ms: number) => Math.max(0, ms - audioLeadMs);
+  return {
+    words: timing.words.flatMap(word => {
+      const offsetMs = edge(word.offsetMs), durationMs = edge(word.offsetMs + word.durationMs) - offsetMs;
+      return durationMs > 0 ? [{ text: word.text, offsetMs, durationMs }] : [];
+    }),
+    starts: timing.starts.map(edge), ends: timing.ends.map(edge),
+    ...(timing.uncertainMs ? { uncertainMs: timing.uncertainMs.map(edge) } : {}),
+  };
+}
+
+async function alignMedia(
+  file: string,
+  content: MediaContent,
+  duration: number,
+  approvedText: string | undefined,
+  signal?: AbortSignal,
+) {
+  if (content.dub?.boundaries.length)
+    return {
+      alignment: "tts_word" as const,
+      words: content.dub.boundaries,
+      cues: speechCues(
+        { words: content.dub.boundaries, starts: [], ends: [] },
+        duration,
+        approvedText ?? content.dub.text,
+      ),
+    };
+  const video = content.mimeType.startsWith("video/") ? await probeVideoFile(file, undefined, signal) : null;
+  if (video && !video.hasAudio) throw new AgentError("INVALID_INPUT", "这段视频没有可识别的声音轨。");
+  const timing = await transcribeSource(file, signal, undefined, video?.audioLeadMs);
   return {
     alignment: "local_asr" as const,
+    words: timing.words,
     cues: speechCues(timing, duration),
   };
 }
@@ -392,6 +416,10 @@ export function registerSubtitle(
     if (reusable && reusable.draft?.kind === "artifact_revision") {
       const existingArt = getArtifactRow(db, scope.ownerId, reusable.draft.artifactId)!;
       const existingRev = getRevisionRow(db, reusable.draft.artifactId, reusable.draft.revisionId)!;
+      // 后续校对是用户的明确文字决定，新的识音请求不能把它换回机器稿。
+      if (existingRev.base_revision_id !== null && db.prepare("SELECT origin_kind FROM artifact_revisions WHERE id=?").pluck().get(existingRev.id) === "delivered") {
+        return { artifact: { artifactId: existingArt.id, revisionId: existingRev.id }, revisionNumber: existingRev.revision_number, workId: work.id };
+      }
       const reuseBinding: CreationBinding = {
         workId: work.id,
         groupId: existingGroup!.id,

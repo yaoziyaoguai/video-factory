@@ -1,6 +1,16 @@
 # Frame v1 的行为约定
 
-本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.62**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.65**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+
+**0.1.65 选段、试听和复用。** `requirements` 修改核对事项，`choose` 选择目标版、保全版或按新字幕更新依据，`canvas` 修改画幅。都要携带当前任务版本、计划和字幕引用。原始 `targetMs` 不变。服务端重算保全候选，只有主动选择并成功升版后才可用相应 `budgetMs`。候选证据按源槽和原片半开区间定位，`coverage` 的 review 只表示待核对。金额、批准状态与有冲突的事项需在本版确认中提交 `reviewed: true`。缺项先恢复或调整要求。已提交任务的 `confirmedReview` 记录本次显式回听声明，缺省不推定用户核实过，重开时清除。确认时服务端重新校验依赖和投影，探测结束后在同一事务再次核对修订。重复命令只返回原回执，换内容会冲突。
+
+按选段修订获取 `join`，`right` 是保留顺序中右侧候选的零基下标，最小为 1。响应为双声道 WAV，每侧至多一秒，使用预览原声。声音摘要中的配乐状态与候选来源可分别存在，旧版缺项不能推算为静音。`LibrarySelectionSource` 支持 `finalized_video`，必须指向同一用户可读的实际定稿版本。物化时重新核对身份和摘要，不回退到原件。
+
+**0.1.64 剪点和分析范围。** 实拍选段可用 split 将未锁定镜头在源时间 atMs 处分成两段，保留前后两段和历史。首次扫描取消后重开仅重新排队本地分析。analyze_content 的 range 是这版全部候选原序的闭区间，first 与 last 从零开始。省略时仍需满足整版上限。每次授权只覆盖该区间，其他区间保留用户选择。混音的可选 windows 记录原配乐完成循环、淡入淡出后的 offsetMs、选用 durationMs 和成片 timelineStartMs，按成片时间有序且不重叠，首项与轨道入点一致。playDurationMs 表示取窗前的播放长度。
+
+**0.1.63 选段协议。** `edit_video` 的 `suggest` 仅排队分析，`read` 返回进度与候选编号，`revise` 按全量顺序与锁定项产生后继版本。`EditCommand.analyze_content` 是单独的传输许可，绑定任务、准确 plan、字幕和原请求冻结的模型四元组，必须显式 `allowTransfer:true`。同命令不重发，重启不自动恢复向外请求。输出只允许原候选编号。最多 11 批内容判断与一次汇总。`EditCommand.confirm` 仅来自鉴权工作台，必须指定 commandId、expectedRevision、plan 和准确 captions。新任务只读取本会话下有权使用的文件。确认时先查同单回执，旧方案不能提交成新方案；取消和重试均不意味着提交。`reopen` 只恢复取消或制作失败后的建议。`direct` 使用原片坐标，`recut` 使用基准成片坐标；`restoreHeadMs` 从第一段原片的入点之前恢复。输入槽和合并后片段各至多 24，源片时间至 86400000 ms，成片至 120000 ms。`RenderSubtitles.otherTracks` 引用额外已认可音源的字幕；跨句时使用词边界或退回校对。
+
+生产消息首发需 `x-frame-draft-send: 1`；原命令同一正文仍可无版本重放。所有工作台写入都需匹配 `Origin` 和 `x-video-factory-request: studio`。内部接口遵守所有者归属与鉴权，分块 PUT 使用 `application/octet-stream`。分析、生成、首段文字和最终下载是不同计时口径。
 
 1. **会话、作品和版本分开。** 一个会话可容纳闲聊和多件作品。正式开始作品才建 work；选择素材、索要 Prompt、发布工程都不自动建作品或启动制作。`start_work` 的 title-only 调用保持原行为；用户明确开始视频并采用已有文稿时，可选 adoptContent:ContentSourceInput 引用准确已存在文本修订或消息。宿主核对归属和文本来源，以当前真实用户来源在同一事务创建 work、内容采用组/事项及该 work 的真实确认；不复制正文或创建文稿修订，不把独立稿 confirmationId 复用为 work 审批，也不自动制作。工具不能自报认可来源消息、身份或独立认可 ID。新 Work 只写有序 `reviewGroups`，每组有稳定 item 身份与准确 draft/approved。role 表示用途，媒体类型看 ArtifactHead.kind，不以标题猜类型。
 2. **认可精确到单项版本。** ReviewConfirmation / ToolConfirmReview 的旧 work 分支保持无 kind 的 workId/groupId/items/action 形状，显式列出 group、item 与 ContentSourceInput；不加整组版本锁阻止未变化单项。独立稿分支为 `kind=standalone_artifact, artifactId, revisionId, action=approve`，仅认可无 work 的独立 script；不伪造 work，不创建提案或运行。ArtifactHead 的可选只读 standaloneApproval 保存真实 confirmationId、revisionId、approvedAt；改稿后可继续指向已认可旧版，读取旧修订沿用 read_artifact。只提交本次实际认可的项，空 items 不是“继续”。认可不改其他项，也不把新 draft 自动加入确认区；调整组成员、required 或建议内容要发布用户可见的后继组版本。

@@ -42,13 +42,17 @@ function formatMaterialChipLabel(material: LibraryMaterial): string {
   return `${base || material.label}（${MATERIAL_KIND_LABEL[material.kind]}）`;
 }
 
+const seconds = (ms?: number | null) => ms == null ? "" : ` · ${ms / 1000} 秒`;
+
 function buildLibraryPicks(entry: LibraryVideo, pickedKeys: string[]): LibraryPick[] {
   const fileGroups = libraryFileGroups(entry);
   return [
+    ...(pickedKeys.includes("final") ? [{ label: `${entry.title} · 定稿成片${seconds(entry.durationMs)}`,
+      selection: { sourceVideo: entry.video, source: { kind: "finalized_video" as const } } }] : []),
     ...entry.materials
       .filter(material => pickedKeys.includes(materialPickKey(material.source)))
       .map(material => ({
-        label: formatMaterialChipLabel(material),
+        label: formatMaterialChipLabel(material) + seconds(material.durationMs),
         selection: { sourceVideo: entry.video, source: "kind" in material.source ? material.source
           : { kind: "artifact_revision" as const, artifactId: material.source.artifactId, revisionId: material.source.revisionId } },
       })),
@@ -245,7 +249,7 @@ function LibraryDetail({ entry, bringTarget, onBringIn, onBack, revisions, onRev
     <p className="agent-library-finalized">定稿于 {formatFinalized(entry.finalizedAt)}</p>
     <div className="agent-preview-body">
       {video.revision?.archivedAt ? <p role="status" className="agent-stage-muted">这版定稿媒体已归档。</p> : video.revision?.content.format === "media"
-        ? <MediaPreview key={video.revision.revisionId} revision={video.revision} content={video.revision.content} simulated={false} finalized mainProject={entry.project} projects={libraryFileGroups(entry).map(group => group.files[0]!.project)} />
+        ? <MediaPreview title={entry.title} key={video.revision.revisionId} revision={video.revision} content={video.revision.content} simulated={false} finalized mainProject={entry.project} projects={libraryFileGroups(entry).map(group => group.files[0]!.project)} />
         : video.failed ? <p className="agent-field-error" role="alert">这条定稿的视频读取失败，请刷新重试。</p>
           : <p className="agent-stage-muted">正在读取视频…</p>}
       {entry.audioSummary ? <AudioSummaryView summary={entry.audioSummary} title="定稿视频的声音" /> : null}
@@ -279,7 +283,7 @@ function LibraryDetail({ entry, bringTarget, onBringIn, onBack, revisions, onRev
           <p style={{ whiteSpace: "pre-wrap" }}>{entry.narrationText}</p>
         </section> : <p className="agent-stage-muted">这次制作没有可核对的逐字旁白记录。</p> : null}
       </details>
-      {entry.materials.length || entry.projectFiles.length ? <section className="agent-library-select">
+      {entry.durationMs != null || entry.materials.length || entry.projectFiles.length ? <section className="agent-library-select">
         <h4>带入对话的素材</h4>
         <p className="agent-stage-muted">勾选只随下一条消息带入对话，不是最终采用清单。</p>
         <LibraryPickLists entry={entry} pickedKeys={pickedKeys} onToggle={togglePick} />
@@ -297,11 +301,12 @@ function LibraryDetail({ entry, bringTarget, onBringIn, onBack, revisions, onRev
 function LibraryPickLists({ entry, pickedKeys, onToggle }: { entry: LibraryVideo; pickedKeys: string[]; onToggle: (key: string) => void }) {
   const fileGroups = libraryFileGroups(entry);
   return <>
+    {entry.durationMs != null && <ul><li><label><input type="checkbox" checked={pickedKeys.includes("final")} onChange={() => onToggle("final")} />定稿成片{seconds(entry.durationMs)}</label></li></ul>}
     {entry.materials.length ? <ul>
       {entry.materials.map(material => {
         const key = materialPickKey(material.source);
         return <li key={key}>
-          <label><input type="checkbox" checked={pickedKeys.includes(key)} onChange={() => onToggle(key)} />{material.label}<small>{MATERIAL_KIND_LABEL[material.kind]}</small></label>
+          <label><input type="checkbox" checked={pickedKeys.includes(key)} onChange={() => onToggle(key)} />{material.label}<small>{MATERIAL_KIND_LABEL[material.kind]}{material.durationMs != null && ` · 原料${seconds(material.durationMs)}`}</small></label>
           <LibraryMaterialPreview material={material} />
         </li>;
       })}
@@ -340,7 +345,7 @@ function LibraryMaterialPreview({ material }: { material: LibraryMaterial }) {
         : material.kind === "image" ? <img src={blobUrl(source.blobId)} alt={material.label} loading="lazy" />
         : material.kind === "audio" ? <audio controls preload="metadata" src={blobUrl(source.blobId)} aria-label="音频预览" /> : null}
       <a href={`${blobUrl(source.blobId)}?download=1`} download>下载文件</a>
-    </div> : read.revision ? <RevisionBody revision={read.revision} simulated={false} />
+    </div> : read.revision ? <RevisionBody title={material.label} revision={read.revision} simulated={false} />
       : read.failed ? <p role="status">素材读取失败。<button type="button" onClick={() => setAttempt(value => value + 1)}>重试读取素材</button></p>
       : <p className="agent-stage-muted">正在读取…</p> : null}
   </details>;
@@ -459,7 +464,7 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
       {entry ? <div className="agent-library-picker-body">
         <button type="button" className="agent-text-link" onClick={() => { setOpenRevisionId(null); setPickedKeys([]); }}><ArrowLeft />换一个视频</button>
         <h4>{entry.title}</h4>
-        {entry.materials.length || entry.projectFiles.length
+        {entry.durationMs != null || entry.materials.length || entry.projectFiles.length
           ? <div className="agent-library-select"><LibraryPickLists entry={entry} pickedKeys={pickedKeys} onToggle={togglePick} /></div>
           : <p className="agent-stage-muted">这条定稿没有留存的素材或制作文件。</p>}
       </div>

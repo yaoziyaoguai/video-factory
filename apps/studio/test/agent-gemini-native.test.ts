@@ -500,9 +500,9 @@ test("PiRuntimeHost 历史迁移回归：续接旧 openai-completions 无签名�
   assert.equal(modelTurns[1]!.parts[0]!.thoughtSignature, freshRealSig);
 });
 
-test("Google Gemini 工具 Schema 净化与 VALIDATED 降级：全量 18 个业务工具零禁用关键字且不误伤纯严格工具", () => {
+test("Google Gemini 工具 Schema 净化与 VALIDATED 降级：全量 19 个业务工具零禁用关键字且不误伤纯严格工具", () => {
   const toolDefs = [
-    "ToolReadArtifact", "ToolDelivery", "ToolPrepareProposal", "ToolPublishProject", "ToolRenderProject",
+    "ToolReadArtifact", "ToolDelivery", "ToolPrepareProposal", "ToolPublishProject", "ToolRenderProject", "ToolEditVideo",
     "ToolReadProposal", "ToolReadRun", "ToolListProduction", "ToolSearchMaterials", "ToolReadMaterialBatch",
     "ToolReadTrends", "ToolImportMaterial", "ToolDubFree", "ToolCreateSubtitles", "ToolStartWork",
     "ToolReadWork", "ToolConfirmReview", "ToolRecordWorkFeedback",

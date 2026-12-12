@@ -46,6 +46,7 @@ export interface StoredReviewGroup {
 }
 
 export interface CreationState {
+  editJobId?: string;
   groups: StoredReviewGroup[];
 }
 
@@ -56,7 +57,7 @@ export function emptyCreationState(): CreationState {
 export function parseCreationState(row: Pick<WorkRow, "creation_state_json">): CreationState {
   if (!row.creation_state_json) return emptyCreationState();
   const stored = JSON.parse(row.creation_state_json) as Partial<CreationState>;
-  return { groups: Array.isArray(stored.groups) ? stored.groups : [] };
+  return { groups: Array.isArray(stored.groups) ? stored.groups : [], ...(stored.editJobId ? { editJobId: stored.editJobId } : {}) };
 }
 
 export function getWorkRow(db: AgentDatabase, ownerId: string, workId: string): WorkRow | undefined {
@@ -572,6 +573,7 @@ function projectWork(row: WorkRow, finalizeRows: FinalizedItem[]): Work {
     id: row.id,
     title: row.title,
     revision: row.revision,
+    ...(state.editJobId ? { editJobId: state.editJobId } : {}),
     reviewGroups: state.groups.map(group => ({
       ...group,
       items: group.items.map(item => ({ ...item, finalizedSource: finalizedByItem.get(item.id) ?? null })),

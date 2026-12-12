@@ -255,7 +255,7 @@ it("F2 逐字旁白在首次报价、同稿重报、换稿重认和两版作品�
       db.exec("ROLLBACK TO imported_voice");
       db.exec("RELEASE imported_voice");
     }
-    assert.equal(musicRun.audioSummary?.music?.source.title, "本地音乐夹具");
+    assert.equal(musicRun.audioSummary?.music?.source?.title, "本地音乐夹具");
     assert.equal(musicRun.audioSummary?.original[0]?.textCoverage, "unknown");
     assert.equal(musicRun.finance, null);
     assert.ok(validatorFor("Run")(musicRun).ok);
@@ -808,7 +808,12 @@ it("G3-3 混音音乐槽接受本地 WAV：无 candidateId 不伪造来源，旁
 
     const local = (await admitLocalIntent(f.app, scope, mixed, false)).run;
     assert.ok(local.audioSummary, "免费运行带声音事实摘要");
-    assert.equal(local.audioSummary.music, null, "本地音频无外部采用来源，不伪造 music 来源卡片");
+    assert.equal(local.audioSummary.musicState, "active");
+    assert.deepEqual(local.audioSummary.music, {
+      source: null, inputSlot: 1, sourceStartMs: 1000, sourceDurationMs: 6000,
+      timelineStartMs: 0, playDurationMs: 6000, repeat: false, gain: 0.2,
+      fadeInMs: 200, fadeOutMs: 400, duckUnderNarration: false,
+    }, "保留实际配乐参数，本地音频无外部采用来源");
     assert.ok(local.audioSummary.original[0]!, "画面原声摘要仍在");
     assert.equal(local.finance, null);
     assert.ok(validatorFor("Run")(local).ok);

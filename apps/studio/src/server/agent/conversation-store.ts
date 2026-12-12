@@ -173,7 +173,8 @@ export function archiveConversationRow(
     db,
     "SELECT 1 FROM production_runs WHERE conversation_id = ? AND state NOT IN ('succeeded', 'failed', 'cancelled') LIMIT 1",
   ).get(conversationId);
-  if (activeReq || activeRun) {
+  const analyzing = stmt(db, "SELECT 1 FROM edit_jobs WHERE conversation_id=? AND state IN ('queued','running') LIMIT 1").get(conversationId);
+  if (activeReq || activeRun || analyzing) {
     throw new AgentError("RUN_BUSY", "这个会话还有进行中的请求或制作，请先停止后再删除。");
   }
   stmt(
@@ -181,6 +182,15 @@ export function archiveConversationRow(
     "UPDATE conversations SET archived_at = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND owner_id = ?",
   ).run(now, now, conversationId, ownerId);
   return getConversation(db, ownerId, conversationId)!;
+}
+
+export function nameUntitledConversation(db: AgentDatabase, ownerId: string, id: string, text: string): void {
+  const title = [...text.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, " ").replace(/\s+/gu, " ").trim()].slice(0, 32).join("");
+  if (!title || title === "新的会话") return;
+  // 与首次消息或附件同事务，手动改回占位标题也算用户命名。
+  stmt(db, `UPDATE conversations SET title=? WHERE owner_id=? AND id=? AND title='新的会话'
+    AND NOT EXISTS (SELECT 1 FROM command_receipts WHERE owner_id=? AND target_id=? AND operation='renameConversation')`)
+    .run(title, ownerId, id, ownerId, id);
 }
 
 export function touchConversation(db: AgentDatabase, now: string, conversationId: string): void {

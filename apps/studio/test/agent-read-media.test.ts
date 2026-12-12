@@ -66,10 +66,11 @@ async function mediaRevision(
 async function send(
   runtime: AgentRuntime, conversationId: string,
   steps: (ReturnType<typeof fauxAssistantMessage> | ((context: TranscriptContext) => ReturnType<typeof fauxAssistantMessage>))[],
+  text = "请查看",
 ) {
   runtime.host.faux!.setResponses(steps);
   const sent = await runtime.service.sendMessage("local-owner", conversationId, {
-    commandId: cmd(), text: "请查看", target: null, skillId: null, proposalRef: null, mode: "new", steerRequestId: null,
+    commandId: cmd(), text, target: null, skillId: null, proposalRef: null, mode: "new", steerRequestId: null,
   });
   for (let i = 0; i < 300 && runtime.service.snapshot("local-owner", conversationId).activeRequestId; i++) {
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -234,6 +235,26 @@ it("read_artifact：30fps 视频的末帧毫秒取整不使整次看帧失败", 
     await run("ffmpeg", ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=3:size=160x90:rate=30",
       "-c:v", "libx264", "-pix_fmt", "yuv420p", file]);
     const video = await mediaRevision(blobs, runtime, conversationId, file, "video/mp4", 3000);
+    const ref = { artifactId: video.artifactId, revisionId: video.revisionId };
+    await readArtifact(runtime, conversationId, { ...ref, frameTimesMs: [500] });
+    for (const [text, times] of [["仅做本地粗剪，不要外发", [500]], ["请查看 1 秒画面", [1000, 2000]], ["普通聊天", []], ["请查看分镜脚本，聊聊文案", []],
+      ["看看文案，先不剪辑", []], ["别看视频，只核对文字", []], ["只要本地剪辑，看看能否收停顿", []]] as const) {
+      let blocked = false;
+      let historicFrames = -1;
+      await send(runtime, conversationId, [
+        ctx => {
+          historicFrames = ctx.messages.filter(m => m.role === "toolResult").flatMap(m => m.content).filter(c => c.type === "image").length;
+          return fauxAssistantMessage([fauxToolCall("read_artifact", { ...ref, ...(times.length ? {frameTimesMs: [...times]} : {}) })]);
+        },
+        ctx => {
+          const result = partsOf(ctx);
+          blocked = result.isError && !imagesOf(result.parts).length;
+          return fauxAssistantMessage("未读取画面。");
+        },
+      ], text);
+      assert.equal(blocked, true, text);
+      assert.equal(historicFrames, 0, "后续回合不重新发送先前的授权帧");
+    }
     const defaults = await readArtifact(runtime, conversationId, { artifactId: video.artifactId, revisionId: video.revisionId });
     const explicit = await readArtifact(runtime, conversationId, {
       artifactId: video.artifactId, revisionId: video.revisionId, frameTimesMs: [0, 1500, 2967],

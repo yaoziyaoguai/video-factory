@@ -44,7 +44,7 @@ const REPLAY_WRITE_BYTES = 4_096;
 // 常规回合最多执行 32 次工具。握手期间只保留有限个草稿身份的最新状态。
 const MAX_REPLAY_DRAFTS = 32;
 const inlineMedia = new Map([
-  ["video/mp4", "mp4"], ["video/webm", "webm"], ["audio/mpeg", "mp3"], ["audio/wav", "wav"],
+  ["video/mp4", "mp4"], ["video/webm", "webm"], ["video/quicktime", "mov"], ["audio/mpeg", "mp3"], ["audio/wav", "wav"],
   ["image/png", "png"], ["image/jpeg", "jpg"], ["image/webp", "webp"],
 ]);
 
@@ -264,6 +264,27 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     return reply.send(service.renameConversation(requireOwner(request), params.conversationId, body(request)));
   });
 
+  app.get<{ Params: { conversationId: string } }>("/conversations/:conversationId/edits", async request =>
+    service.edits.list({ ownerId: requireOwner(request), conversationId: request.params.conversationId }));
+  app.get<{ Params: { conversationId: string; jobId: string }; Querystring: { revision?: string } }>("/conversations/:conversationId/edits/:jobId", async request =>
+    service.edits.read({ ownerId: requireOwner(request), conversationId: request.params.conversationId }, request.params.jobId,
+      request.query.revision === undefined ? undefined : Number(request.query.revision)));
+  app.get<{ Params: { conversationId: string; jobId: string }; Querystring: { revision: string; right: string } }>("/conversations/:conversationId/edits/:jobId/join", async (request, reply) => {
+    const stop = new AbortController();
+    const close = () => stop.abort();
+    reply.raw.once("close", close);
+    try {
+      const wav = await service.edits.previewJoin({ ownerId: requireOwner(request), conversationId: request.params.conversationId },
+        request.params.jobId, Number(request.query.revision), Number(request.query.right), stop.signal);
+      return reply.type("audio/wav").header("cache-control", "private, no-store").send(wav);
+    } catch (error) {
+      if (stop.signal.aborted) return reply.hijack();
+      throw error;
+    } finally { reply.raw.off("close", close); }
+  });
+  app.post<{ Params: { conversationId: string; jobId: string } }>("/conversations/:conversationId/edits/:jobId", async request =>
+    service.edits.command({ ownerId: requireOwner(request), conversationId: request.params.conversationId }, request.params.jobId, body(request)));
+
   app.post("/conversations/:conversationId/archive", async (request, reply) => {
     const params = request.params as { conversationId: string };
     return reply.send(service.archiveConversation(requireOwner(request), params.conversationId));
@@ -459,19 +480,19 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   app.get<{Params:{artifactId:string;revisionId:string};Querystring:{format:string}}>("/artifacts/:artifactId/revisions/:revisionId/subtitles",async(request,reply)=>{
     const format=request.query.format,source=service.downloadSubtitles(requireOwner(request),request.params.artifactId,request.params.revisionId,format);
     return reply.type(format==="vtt"?"text/vtt; charset=utf-8":"application/x-subrip; charset=utf-8")
-      .header("cache-control", "private, no-store").header("Content-Disposition","attachment; filename=frame-subtitles."+format).send(source);
+      .header("cache-control", "private, no-store").header("Content-Disposition",service.downloadDisposition(requireOwner(request), request.params.revisionId, format)).send(source);
   });
   app.get<{Params:{runId:string};Querystring:{revisionId:string}}>("/runs/:runId/remix-timeline",async(request)=>service.remixTimeline(requireOwner(request),request.params.runId,request.query.revisionId));
   app.post<{Params:{runId:string}}>("/runs/:runId/remix-proposals",async(request,reply)=>reply.code(201).send(await service.remix(requireOwner(request),request.params.runId,body(request))));
   app.get<{Params:{artifactId:string;revisionId:string};Querystring:{runId?:string}}>("/artifacts/:artifactId/revisions/:revisionId/archive.zip",async(req,reply)=>{
     const {artifactId,revisionId}=req.params;const stream=service.frozenArchive(requireOwner(req),artifactId,revisionId,req.query.runId);
     reply.raw.once("close",()=>{if(!stream.destroyed)stream.destroy();});
-    return reply.type("application/zip").header("Cache-Control","private, no-store").header("Content-Disposition","attachment; filename=frame-project.zip").send(stream);
+    return reply.type("application/zip").header("Cache-Control","private, no-store").header("Content-Disposition",service.downloadDisposition(requireOwner(req), revisionId, "project.zip")).send(stream);
   });
   app.get<{Params:{runId:string};Querystring:{format:string;revisionId?:string}}>("/runs/:runId/export",async(req,reply)=>{
     const stream=await service.editingArchive(requireOwner(req),req.params.runId,req.query.format,req.query.revisionId);
     reply.raw.once("close",()=>{if(!stream.destroyed)stream.destroy();});
-    return reply.type("application/zip").header("Cache-Control","private, no-store").header("Content-Disposition","attachment; filename=frame-"+req.query.format+".zip").send(stream);
+    return reply.type("application/zip").header("Cache-Control","private, no-store").header("Content-Disposition",service.downloadDisposition(requireOwner(req), req.query.revisionId, req.query.format + ".zip")).send(stream);
   });
   app.get("/runs/:runId", async (request, reply) => {
     const params = request.params as { runId: string };
@@ -486,31 +507,36 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   app.get("/blobs/:blobId/poster", async (request, reply) => {
     const blob = service.readBlob(requireOwner(request), (request.params as { blobId: string }).blobId);
     if (!blob.mime_type.startsWith("video/")) throw new AgentError("NOT_FOUND", "这份媒体没有视频封面。");
-    const etag = `"poster-1-${blob.digest}"`;
+    const point = (request.query as { atMs?: string }).atMs;
+    if (point !== undefined && (typeof point !== "string" || !/^\d{1,8}$/.test(point) || blob.duration_ms === null || Number(point) >= blob.duration_ms))
+      throw new AgentError("INVALID_INPUT", "关键帧时刻超出视频范围。");
+    const key = point === undefined ? blob.digest : `${blob.digest}-${Number(point)}`;
+    const etag = `"poster-1-${key}"`;
     reply.header("cache-control", "private, max-age=86400, immutable").header("etag", etag);
     if (request.headers["if-none-match"] === etag) return reply.code(304).send();
-    let frame = posters.get(blob.digest);
+    let frame = posters.get(key);
     if (frame) {
       // 命中刷新 Map 插入序实现真 LRU。
-      posters.delete(blob.digest);
-      posters.set(blob.digest, frame);
+      posters.delete(key);
+      posters.set(key, frame);
     } else {
-      let pending = pendingPosters.get(blob.digest);
+      let pending = pendingPosters.get(key);
       if (!pending) {
         pending = posterQueue.then(async () => {
-          const time = Math.min(1000, Math.floor((blob.duration_ms ?? 0) / 4));
+          const time = point === undefined ? Math.min(1000, Math.floor((blob.duration_ms ?? 0) / 4)) : Number(point);
           let frames: Buffer[];
           try { frames = await extractVideoFrames(blob.path, [time], undefined, "poster"); }
           catch (error) {
-            if (!time || !(error instanceof InvalidVideoFile)) throw error;
+            if (!(error instanceof InvalidVideoFile)) throw error;
+            if (point !== undefined || !time) throw new AgentError("INVALID_INPUT", error.message);
             frames = await extractVideoFrames(blob.path, [0], undefined, "poster");
           }
           const image = frames[0]!;
           if (posters.size >= 64) posters.delete(posters.keys().next().value!);
-          posters.set(blob.digest, image);
+          posters.set(key, image);
           return image;
-        }).finally(() => pendingPosters.delete(blob.digest));
-        pendingPosters.set(blob.digest, pending);
+        }).finally(() => pendingPosters.delete(key));
+        pendingPosters.set(key, pending);
         posterQueue = pending.then(() => {}, () => {});
       }
       frame = await pending;

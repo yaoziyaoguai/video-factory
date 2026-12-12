@@ -49,7 +49,14 @@ export type Time = string;
  * via the `definition` "UploadMime".
  */
 export type UploadMime =
-  "video/mp4" | "video/webm" | "image/png" | "image/jpeg" | "image/webp" | "audio/mpeg" | "audio/wav";
+  | "video/mp4"
+  | "video/webm"
+  | "video/quicktime"
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "audio/mpeg"
+  | "audio/wav";
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "SaveFreeServiceSettings".
@@ -118,7 +125,10 @@ export type LibrarySelectionSource =
       project: RevisionRef;
       relativePath: RelativeProjectPath;
     }
-  | LibraryRunInputSource;
+  | LibraryRunInputSource
+  | {
+      kind: "finalized_video";
+    };
 /**
  * 工程内规范相对路径；禁止绝对路径、盘符、反斜线、空目录段及 ./../ 段。宿主发布边界另核对真实文件与符号链接归属。
  *
@@ -1132,6 +1142,219 @@ export type StatementLine =
         evidenceId: Id;
       };
     };
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditCommand".
+ */
+export type EditCommand =
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "revise";
+      /**
+       * @minItems 0
+       * @maxItems 10000
+       */
+      order: Id[];
+      /**
+       * @minItems 0
+       * @maxItems 10000
+       */
+      locked: Id[];
+    }
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "confirm";
+      plan: RevisionRef;
+      /**
+       * @minItems 0
+       * @maxItems 24
+       */
+      captions: RevisionRef[];
+      subtitleMode: "soft" | "burn_in";
+      reviewed?: true;
+    }
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "cancel" | "retry" | "reopen";
+    }
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "analyze_content";
+      plan: RevisionRef;
+      model: ModelBinding;
+      /**
+       * @minItems 0
+       * @maxItems 24
+       */
+      captions: RevisionRef[];
+      allowTransfer: true;
+      range?: {
+        first: number;
+        last: number;
+      };
+    }
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "split";
+      candidateId: Id;
+      atMs: number;
+    }
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "choose";
+      plan: RevisionRef;
+      /**
+       * @minItems 0
+       * @maxItems 24
+       */
+      captions: RevisionRef[];
+      variant: "target" | "complete" | "refresh";
+    }
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "requirements";
+      plan: RevisionRef;
+      /**
+       * @minItems 0
+       * @maxItems 24
+       */
+      captions: RevisionRef[];
+      /**
+       * @maxItems 12
+       */
+      requirements: string[];
+    }
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "canvas";
+      plan: RevisionRef;
+      /**
+       * @minItems 0
+       * @maxItems 24
+       */
+      captions: RevisionRef[];
+      canvas: "auto" | "landscape" | "portrait" | "source";
+    };
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ToolEditVideo".
+ */
+export type ToolEditVideo =
+  | {
+      action: "direct";
+      workId: Id;
+      /**
+       * @minItems 1
+       * @maxItems 100
+       */
+      clips: [
+        {
+          source: RevisionRef;
+          startMs: number;
+          endMs: number;
+          gain?: number;
+        },
+        ...{
+          source: RevisionRef;
+          startMs: number;
+          endMs: number;
+          gain?: number;
+        }[]
+      ];
+      music?: RevisionRef;
+      musicGain?: number;
+      subtitles?: RenderSubtitles;
+    }
+  | {
+      action: "recut";
+      runId: Id;
+      baseRevisionId: Id;
+      /**
+       * @minItems 1
+       * @maxItems 100
+       */
+      keep: [EditRange, ...EditRange[]];
+      gain?: number;
+      restoreRevisionId?: Id;
+      restoreRunId?: Id;
+      /**
+       * 从第一段原片入点之前恢复指定毫秒，不改变其余保留段。
+       */
+      restoreHeadMs?: number;
+    }
+  | {
+      action: "suggest";
+      workId: Id;
+      mode: "speech" | "highlights";
+      goal: string;
+      targetMs: number;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      sources: [RevisionRef, ...RevisionRef[]];
+      /**
+       * @minItems 0
+       * @maxItems 100
+       */
+      mustKeep?: {
+        slot: number;
+        startMs: number;
+        endMs: number;
+      }[];
+    }
+  | {
+      action: "read";
+      jobId?: Id;
+    }
+  | {
+      action: "revise";
+      jobId: Id;
+      expectedRevision: number;
+      /**
+       * @minItems 0
+       * @maxItems 10000
+       */
+      order: Id[];
+      /**
+       * @minItems 0
+       * @maxItems 10000
+       */
+      locked: Id[];
+    };
+/**
+ * @minItems 1
+ * @maxItems 48
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditJudgments".
+ */
+export type EditJudgments = [
+  {
+    id: Id;
+    label: string;
+    reason: string;
+    keep: boolean;
+    required: boolean;
+    position: number;
+  },
+  ...{
+    id: Id;
+    label: string;
+    reason: string;
+    keep: boolean;
+    required: boolean;
+    position: number;
+  }[]
+];
 
 export interface ContractPayloads {
   FreeServiceSettings: FreeServiceSettings;
@@ -1406,6 +1629,27 @@ export interface ContractPayloads {
   MusicParameters: MusicParameters;
   ExternalMembershipQuote: ExternalMembershipQuote;
   FlowExecutionEvidence: FlowExecutionEvidence1;
+  EditRange: EditRange;
+  EditSource: EditSource;
+  EditCandidate: EditCandidate;
+  EditDecision: EditDecision;
+  EditJob: EditJob;
+  EditJobs: EditJobs;
+  EditCommand: EditCommand;
+  ToolEditVideo: ToolEditVideo;
+  ArchiveConversationBody: ArchiveConversationBody;
+  ArchivedConversation: ArchivedConversation;
+  OpenUploadSession: OpenUploadSession;
+  CompleteUploadSession: CompleteUploadSession;
+  UploadSessionState: UploadSessionState;
+  UploadChunkReceipt: UploadChunkReceipt;
+  ClientTiming: ClientTiming;
+  TimingRecorded: TimingRecorded;
+  DiagnosticRun: DiagnosticRun;
+  DiagnosticAnalysis: DiagnosticAnalysis;
+  RequestDiagnostics: RequestDiagnostics;
+  EditJudgments: EditJudgments;
+  EditNarrative: EditNarrative;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2041,6 +2285,7 @@ export interface UploadFacts {
   channels?: number;
   hasAudio?: boolean;
   firstFrame?: UploadFirstFrame;
+  previewBlobId?: Id;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2160,6 +2405,11 @@ export interface MediaContent {
 export interface RenderSubtitles {
   track: RevisionRef;
   mode: "burn_in" | "soft";
+  /**
+   * @minItems 1
+   * @maxItems 23
+   */
+  otherTracks?: [RevisionRef, ...RevisionRef[]];
 }
 /**
  * 作品库选材带入的二进制或未知类型文件：按原字节共享 blob，仅提供下载，不在客户端解释或执行；path 为来源工程内的原相对路径，mimeType 不限媒体枚举。
@@ -2260,6 +2510,10 @@ export interface SubtitleTrack {
   alignment: "tts_word" | "local_asr";
   stylePreset: SubtitleStyle;
   cues: SubtitleCues;
+  /**
+   * @maxItems 100000
+   */
+  words?: SpeechBoundary[];
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2694,6 +2948,22 @@ export interface MixedConcatMusic {
   fadeInMs: number;
   fadeOutMs: number;
   duckUnderNarration: boolean;
+  /**
+   * @minItems 1
+   * @maxItems 24
+   */
+  windows?: [
+    {
+      offsetMs: number;
+      durationMs: number;
+      timelineStartMs: number;
+    },
+    ...{
+      offsetMs: number;
+      durationMs: number;
+      timelineStartMs: number;
+    }[]
+  ];
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2970,7 +3240,7 @@ export interface AudioSummary {
     textCoverage: "full_source" | "source_excerpt" | "unknown" | "muted";
   }[];
   music: {
-    source: MediaProvenance;
+    source: MediaProvenance | null;
     sourceStartMs: number;
     sourceDurationMs: number;
     timelineStartMs: number;
@@ -2980,6 +3250,24 @@ export interface AudioSummary {
     fadeInMs: number;
     fadeOutMs: number;
     duckUnderNarration: boolean;
+    /**
+     * @minItems 1
+     * @maxItems 24
+     */
+    windows?: [
+      {
+        offsetMs: number;
+        durationMs: number;
+        timelineStartMs: number;
+      },
+      ...{
+        offsetMs: number;
+        durationMs: number;
+        timelineStartMs: number;
+      }[]
+    ];
+    inputSlot?: number;
+    registeredName?: string;
   } | null;
   narration: {
     text: string | null;
@@ -2989,6 +3277,7 @@ export interface AudioSummary {
     timelineStartMs: number;
     gain: number;
   } | null;
+  musicState?: "none" | "muted" | "active" | "empty" | "unknown";
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -3372,6 +3661,7 @@ export interface Work {
   reviewGroups: ReviewGroup[];
   createdAt: Time;
   updatedAt: Time;
+  editJobId?: Id;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -4188,6 +4478,7 @@ export interface LibraryVideo {
    * not_recorded 表示历史当时未记录完整工程/素材来源；null/[] 不从当前 head 补齐。
    */
   provenanceStatus: "recorded" | "not_recorded";
+  durationMs?: number;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -4229,6 +4520,7 @@ export interface LibraryMaterial {
    * @maxItems 64
    */
   provenance: MediaProvenance[];
+  durationMs?: number;
 }
 /**
  * 作品库分页；按首次定稿时间倒序、revisionId 稳定排序，条目按 video.revisionId 去重（重复定稿不顶到最前）。库在进入时整页读取，没有事件水印。
@@ -4886,4 +5178,319 @@ export interface FlowExecutionEvidence1 {
   creditsQuoted: number;
   creditsSpent?: number;
   outputCount: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditRange".
+ */
+export interface EditRange {
+  startMs: number;
+  endMs: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditSource".
+ */
+export interface EditSource {
+  ref: RevisionRef;
+  name: string;
+  blobId: Id;
+  previewBlobId: Id;
+  digest: Digest;
+  durationMs: number;
+  hasAudio: boolean;
+  width?: number;
+  height?: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditCandidate".
+ */
+export interface EditCandidate {
+  id: Id;
+  slot: number;
+  startMs: number;
+  endMs: number;
+  reason: string;
+  label: string;
+  kind: "speech" | "pause" | "scene" | "ambient";
+  quality?: number;
+  duplicateOf?: Id;
+  frameMs?: number;
+  locked: boolean;
+  reviewHint?: "low_confidence" | "fact" | "repeat" | "correction";
+  /**
+   * @maxItems 8
+   */
+  risks?: ("repeat" | "low_confidence" | "correction" | "fact" | "negation" | "tail" | "number" | "condition")[];
+  sentence?: Id;
+  requiredRange?: boolean;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditDecision".
+ */
+export interface EditDecision {
+  revision: number;
+  plan: RevisionRef;
+  /**
+   * @minItems 1
+   * @maxItems 10000
+   */
+  items: [EditCandidate, ...EditCandidate[]];
+  /**
+   * @minItems 0
+   * @maxItems 10000
+   */
+  order: Id[];
+  durationMs: number;
+  semantic: boolean;
+  summary: string;
+  /**
+   * @minItems 0
+   * @maxItems 24
+   */
+  captions: RevisionRef[];
+  budgetMs?: number;
+  variant?: "target" | "complete" | "custom";
+  canvas?: "auto" | "landscape" | "portrait" | "source";
+  /**
+   * @maxItems 12
+   */
+  coverage?: {
+    requirement: string;
+    /**
+     * @maxItems 10000
+     */
+    candidates: Id[];
+    state: "review" | "missing" | "omitted" | "conflict";
+  }[];
+  complete?: {
+    /**
+     * @maxItems 10000
+     */
+    order: Id[];
+    durationMs: number;
+  };
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditJob".
+ */
+export interface EditJob {
+  id: Id;
+  workId: Id;
+  revision: number;
+  mode: "speech" | "highlights";
+  goal: string;
+  targetMs: number;
+  /**
+   * @minItems 1
+   * @maxItems 24
+   */
+  sources: [EditSource, ...EditSource[]];
+  state: "queued" | "running" | "ready" | "failed" | "cancelled" | "submitted";
+  stage: string;
+  createdAt: string;
+  updatedAt: string;
+  analysisMs?: number;
+  decision?: EditDecision;
+  runId?: Id;
+  /**
+   * @maxItems 24
+   */
+  confirmedCaptions?: RevisionRef[];
+  model?: ModelBinding;
+  contentAnalysisMs?: number;
+  contentConsent?: {
+    commandId: Id;
+    plan: RevisionRef;
+    /**
+     * @minItems 0
+     * @maxItems 24
+     */
+    captions: RevisionRef[];
+    range?: {
+      first: number;
+      last: number;
+    };
+  };
+  /**
+   * 本版确认命令含用户回听声明。缺省不推定已核对。
+   */
+  confirmedReview?: true;
+  confirmedMode?: "soft" | "burn_in";
+  sourceGoal?: string;
+  analysisQueueMs?: number;
+  decodeMs?: number;
+  selectMs?: number;
+  cacheHits?: number;
+  sentCalls?: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditJobs".
+ */
+export interface EditJobs {
+  /**
+   * @minItems 0
+   * @maxItems 100
+   */
+  items: EditJob[];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ArchiveConversationBody".
+ */
+export interface ArchiveConversationBody {}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ArchivedConversation".
+ */
+export interface ArchivedConversation {
+  id: Id;
+  archivedAt: Time;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "OpenUploadSession".
+ */
+export interface OpenUploadSession {
+  commandId: Id;
+  expectedRevision: number;
+  digest?: Digest;
+  fileName: string;
+  mimeType?: string;
+  rights: UploadRights;
+  sizeBytes: number;
+  chunkSize?: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "CompleteUploadSession".
+ */
+export interface CompleteUploadSession {
+  commandId?: Id;
+  expectedRevision?: number;
+  digest?: Digest;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "UploadSessionState".
+ */
+export interface UploadSessionState {
+  uploadId: Id;
+  chunkSize: number;
+  totalChunks: number;
+  /**
+   * @maxItems 2048
+   */
+  uploadedChunks: number[];
+  completedReceipt?: UploadReceipt;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "UploadChunkReceipt".
+ */
+export interface UploadChunkReceipt {
+  uploadId: Id;
+  chunkIndex: number;
+  sizeBytes: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ClientTiming".
+ */
+export interface ClientTiming {
+  source: "submitted" | "reconnected";
+  attachmentWaitMs?: number;
+  clientTtftMs: number | null;
+  submitToAckMs: number | null;
+  ackToFirstDeltaMs: number | null;
+  streamOpenToFirstDeltaMs: number | null;
+  deltaToPaintMs: number;
+  firstBatchChars: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "TimingRecorded".
+ */
+export interface TimingRecorded {
+  recorded: true;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "DiagnosticRun".
+ */
+export interface DiagnosticRun {
+  runId: Id;
+  state: RunState;
+  admittedAt: Time;
+  firstPlayableMs: number | null;
+  batchMs: number | null;
+  firstRevisionMs?: number | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "DiagnosticAnalysis".
+ */
+export interface DiagnosticAnalysis {
+  jobId: Id;
+  state: "queued" | "running" | "ready" | "failed" | "cancelled" | "submitted";
+  analysisMs: number | null;
+  contentAnalysisMs?: number | null;
+  analysisQueueMs?: number | null;
+  decodeMs?: number | null;
+  selectMs?: number | null;
+  cacheHits?: number | null;
+  sentCalls?: number | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "RequestDiagnostics".
+ */
+export interface RequestDiagnostics {
+  diagnostic: {
+    requestId: Id;
+    conversationId: Id;
+    queueMs: number;
+    prepareMs: number | null;
+    serverTtftMs: number | null;
+    firstTextOffsetMs: number | null;
+    outcome: "completed" | "stopped" | "failed";
+    tools: {
+      [k: string]: unknown;
+    }[];
+    upstreamCalls: {
+      [k: string]: unknown;
+    }[];
+    client: ClientTiming | null;
+    [k: string]: unknown;
+  };
+  readable: string;
+  /**
+   * @maxItems 2048
+   */
+  runs: DiagnosticRun[];
+  /**
+   * @maxItems 2048
+   */
+  analyses: DiagnosticAnalysis[];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditNarrative".
+ */
+export interface EditNarrative {
+  /**
+   * @minItems 1
+   * @maxItems 528
+   */
+  order: [Id, ...Id[]];
+  /**
+   * @minItems 0
+   * @maxItems 528
+   */
+  required: Id[];
+  summary: string;
 }

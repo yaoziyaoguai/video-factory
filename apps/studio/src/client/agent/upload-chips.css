@@ -144,3 +144,9 @@
   flex: none;
   white-space: nowrap;
 }
+
+.agent-attachment-preview { color: inherit; background: var(--frame-surface); max-width: 90vw; padding: 12px; border: 0; border-radius: 12px; }
+.agent-attachment-preview::backdrop { background: rgb(0 0 0 / 65%); }
+.agent-attachment-preview header { display: flex; align-items: center; gap: 12px; justify-content: space-between; overflow-wrap: anywhere; }
+.agent-attachment-preview header button { flex-shrink: 0; }
+.agent-attachment-preview :is(video, img, audio) { display: block; max-width: 82vw; max-height: 72dvh; margin: 12px auto 0; }

@@ -21,7 +21,7 @@ import { runRow, snapshotFor } from "./production-store.js";
 import { validatorFor } from "./validate.js";
 
 export type ArchiveEntry =
-  { name: string; file: string } | { name: string; text: string };
+  { name: string; file: string } | { name: string; text: string } | { name: string; bytes: Buffer };
 
 // 导出流按文件句柄和背压内存计价，超限直接 429，不排队堆积（UIUX-12 并发保护）。
 const MAX_ARCHIVE_STREAMS = 4;
@@ -112,8 +112,8 @@ async function* archiveChunks(
     yield local;
     let checksum = 0;
     let size = 0n;
-    if ("text" in entry) {
-      const data = Buffer.from(entry.text, "utf8");
+    if ("text" in entry || "bytes" in entry) {
+      const data = "bytes" in entry ? entry.bytes : Buffer.from(entry.text, "utf8");
       checksum = crc32(data) >>> 0;
       size = BigInt(data.length);
       yield data;

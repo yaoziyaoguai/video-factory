@@ -19,7 +19,7 @@ const TRANSFER_MAX_BYTES = 512 * 1024 * 1024;
 // code_project 媒体输入在执行工作区的落位规则：inputs/<slot>.<扩展名>。
 // 受理边界用同一映射核对输出路径与输入落位分离，执行处用它真实落文件；作品库选材输入复用同一扩展映射。
 export const MEDIA_INPUT_EXTENSION: Record<MediaContent["mimeType"], string> = {
-  "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "video/mp4": ".mp4", "video/webm": ".webm", "audio/mpeg": ".mp3", "audio/wav": ".wav",
+  "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov", "audio/mpeg": ".mp3", "audio/wav": ".wav",
 };
 export const CODE_PROJECT_INPUT_EXTENSIONS: readonly string[] = [...new Set(Object.values(MEDIA_INPUT_EXTENSION))];
 export function codeProjectInputPath(slot: number, mimeType: MediaContent["mimeType"]): string {

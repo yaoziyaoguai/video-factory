@@ -6,9 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { agentApi, AgentApiError } from "../src/client/agent/api.js";
 import { TurnClientTimingTracker, reportClientTurnTiming, type ClientFirstDisplayTiming } from "../src/client/agent/turn-timing.js";
-import { ProposalCard } from "../src/client/agent/AgentWorkbench.js";
 import { MarkdownText } from "../src/client/agent/markdown.js";
-import { FilePreview, MediaPreview, ProjectPreview, RunCard } from "../src/client/agent/ProductionCards.js";
+import { FilePreview, MediaPreview, ProjectPreview, ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
 import {
   appendNotice, clearDraft, draftStorageKey, loadDraft, loadPanelLayout, mergeArtifacts, mergeLibraryPicks, mergeMessages, mergeProposals, saveComposerDraft, saveDraft, savePanelLayout,
   type LibraryPick,
@@ -3333,6 +3332,11 @@ describe("本地素材与冻结画面参考", () => {
     expect(sent()).toHaveLength(0);
     expect(await screen.findByText(/素材选择已变更，自动发送已取消/)).toBeVisible();
     expect(loadDraft(a.id)?.uploads?.map(item => item.source)).toEqual([attachment.source, other.source]);
+    for (const slot of [1,2]) {
+      const name = `来源 ${slot} · ${attachment.facts.fileName}`;
+      expect(screen.getByRole("button", { name: "查看附件 " + name })).toBeVisible();
+      expect(screen.getByRole("button", { name: "移除 " + name })).toBeEnabled();
+    }
     await userEvent.click(screen.getByRole("button", { name: /^发送$/ }));
     expect(sent().map(call => (call.body as MessageInput).uploads)).toEqual([[attachment.source, other.source]]);
   });
@@ -3946,6 +3950,36 @@ it("快捷键 Cmd/Ctrl+K 按视图跳转焦点（忽略 IME 合成），Escape �
   fireEvent.keyDown(document.querySelector(".agent-root")!, { key: "Escape" });
   await waitFor(() => expect(document.querySelector(".agent-root")!.hasAttribute("data-chat-drawer")).toBe(false));
   expect(screen.getByRole("button", { name: "展开对话" })).toHaveFocus();
+});
+
+it("跨块的首个完整句立即显示，后续句子仍合批，替换正文重新计首句", async () => {
+  const conv = conversationFixture("conv-sentence", "句末");
+  const user = messageFixture({ id: "msg-first", requestId: "req-first", role: "user", text: "剪辑要求", state: "running" });
+  const snap = snapshotFixture(conv, { messages: [user] });
+  snap.activeRequestId = "req-first";
+  installWorkbenchRoutes({ conversations: [conv], snapshots: { [conv.id]: snap } });
+  renderAt("/agent/conv-sentence");
+  await waitFor(() => expect(FakeEventSource.instances.some(s => !s.closed)).toBe(true));
+  const source = FakeEventSource.instances.find(s => !s.closed)!;
+  const push = (sequence: number, text: string, replace = false) => act(() => {
+    source.emit("text.delta", { requestId: "req-first", messageId: "msg-first-answer", sequence, text, replace });
+    vi.advanceTimersByTime(5);
+  });
+  vi.useFakeTimers();
+  try {
+    push(0, "先保留");
+    push(1, "现场");
+    push(2, "原声。");
+    expect(screen.getByTestId("streaming-message")).toHaveTextContent("先保留现场原声。");
+    push(3, "然后配字幕。");
+    expect(screen.getByTestId("streaming-message")).not.toHaveTextContent("然后配字幕。");
+    act(() => vi.advanceTimersByTime(80));
+    expect(screen.getByTestId("streaming-message")).toHaveTextContent("然后配字幕。");
+    push(4, "换成", true);
+    push(5, "软字幕。");
+    expect(screen.getByTestId("streaming-message")).toHaveTextContent("换成软字幕。");
+    expect(screen.getByTestId("streaming-message")).not.toHaveTextContent("现场");
+  } finally { vi.useRealTimers(); }
 });
 
 it("T1-4 前端首字上屏双路径计时：覆盖流式气泡首次绘制、<80ms 极快落库消息绘制、重连 clientTtftMs=null 与历史快照零误报", async () => {

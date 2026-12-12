@@ -30,8 +30,12 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
       const content = JSON.parse(row.content_json) as ArtifactRevision["content"];
       if (content.format === "file" || content.format === "media") target.add(content.blobId);
       if (content.format === "media" && content.upload?.firstFrame) target.add(content.upload.firstFrame.blobId);
+      if (content.format === "media" && content.upload?.previewBlobId) target.add(content.upload.previewBlobId);
       if (content.format === "subtitles") revision(content.source);
-      if (content.format === "media" && content.subtitles) revision(content.subtitles.track);
+      if (content.format === "media" && content.subtitles) {
+        revision(content.subtitles.track);
+        for (const track of content.subtitles.otherTracks ?? []) revision(track);
+      }
       if (content.format === "project") {
         for (const file of content.files) target.add(file.blobId);
         for (const input of content.sourceRevisions) revision(input);
@@ -48,6 +52,11 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
     return revision;
   }
   const pinFinal = pin(finals), pinDraft = pin(drafts);
+  const pendingEdits = db.prepare("SELECT job_json FROM edit_jobs WHERE owner_id=? AND state IN ('queued','running','ready','failed')").pluck().all(ownerId) as string[];
+  for (const json of pendingEdits) {
+    const job: import("../../shared/agent/generated/contracts.js").EditJob = JSON.parse(json);
+    for (const source of job.sources) pinDraft(source.ref);
+  }
   const confirmations = db.prepare(`SELECT action,subject_json FROM work_review_confirmations WHERE owner_id=?
     UNION ALL SELECT action,subject_json FROM work_stage_confirmations WHERE owner_id=?`).all(ownerId, ownerId) as { action: string; subject_json: string }[];
   const finalized = new Set<string>();

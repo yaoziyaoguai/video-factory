@@ -193,5 +193,8 @@ export function useComposerUploads() {
     });
     return upload(owner, getConversation, onReceipt, onIntent, undefined, intent.commandId);
   };
-  return { entries, stage, remove, upload, resume };
+  const bindSelection = (from: string, to: string) => {
+    for (const job of jobs.current.values()) if (job.owner === from && job.confirmedAt === null) update(job.id, { owner: to });
+  };
+  return { entries, stage, remove, upload, resume, bindSelection };
 }

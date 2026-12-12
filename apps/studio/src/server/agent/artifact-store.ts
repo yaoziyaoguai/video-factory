@@ -1,6 +1,7 @@
 import { videoImageSlots } from "./video-image-inputs.js";
-import { resolvedSubtitle } from "./subtitle-service.js";
-import { projectCues } from "./subtitle-track.js";
+import { renderedCues } from "./subtitle-service.js";
+import { cutClock } from "./cut-clock.js";
+import { validateMusicTiming } from "./music-timeline.js";
 import type { AgentDatabase } from "./db.js";
 import { resolveRenderCanvas } from "./render-inputs.js";
 import { AgentError } from "./errors.js";
@@ -844,7 +845,7 @@ export function resolveLocalOutput(
     : db.prepare("SELECT mime_type, duration_ms FROM production_blobs WHERE id = ? AND owner_id = ? AND conversation_id = ?")
       .get(blobId, scope.ownerId, scope.conversationId)) as { mime_type: string; duration_ms: number | null } | undefined;
   if (!blob) throw new AgentError("INVALID_INPUT", "引用的输出媒体不存在。");
-  const expected = kind === "video" ? ["video/mp4", "video/webm"] : kind === "audio" ? ["audio/mpeg", "audio/wav"] : ["image/png", "image/jpeg", "image/webp"];
+  const expected = kind === "video" ? ["video/mp4", "video/webm", "video/quicktime"] : kind === "audio" ? ["audio/mpeg", "audio/wav"] : ["image/png", "image/jpeg", "image/webp"];
   if (!expected.includes(blob.mime_type)) {
     throw new AgentError("INVALID_INPUT", `输出媒体类型 ${blob.mime_type} 与交付类型不一致。`);
   }
@@ -1390,11 +1391,19 @@ export function productionAudioFacts(db: AgentDatabase, spec: AudioFactsSpec, ru
     if (music?.hasSpeech) speechInMusic = true;
     const musicSource = "musicSource" in operation ? operation.musicSource : undefined;
     if (source === spec && id === spec.finalOutput.operationId) {
+      const bed = parameters.music;
+      const input = bed && operation.inputs[bed.inputSlot];
+      const registered = input?.kind === "artifact_revision" ? getRevisionRow(db, input.artifactId, input.revisionId) : undefined;
+      const registeredContent = registered && rowToArtifactRevision(registered).content;
+      const registeredName = registeredContent?.format === "media" ? registeredContent.upload?.fileName : undefined;
       audioSummary = {
         original: originals,
-        music: parameters.music && musicSource ? { source: musicSource,
+        musicState: !bed ? "none" : bed.windows?.length === 0 ? "empty" : bed.gain === 0 ? "muted" : input ? "active" : "unknown",
+        music: parameters.music ? { source: musicSource ?? null, inputSlot: parameters.music.inputSlot,
+          ...(registeredName ? { registeredName } : {}),
           sourceStartMs: parameters.music.sourceStartMs, sourceDurationMs: parameters.music.sourceDurationMs,
           timelineStartMs: parameters.music.timelineStartMs, playDurationMs: parameters.music.playDurationMs,
+          ...(parameters.music.windows ? { windows: parameters.music.windows } : {}),
           repeat: parameters.music.repeat, gain: parameters.music.gain, fadeInMs: parameters.music.fadeInMs,
           fadeOutMs: parameters.music.fadeOutMs, duckUnderNarration: parameters.music.duckUnderNarration } : null,
         narration: parameters.narration ? { text: narration?.texts.join("\n") || null,
@@ -1638,7 +1647,7 @@ export function normalizeOperationInputs(
         if (op.kind === "render" && !codeParameters) {
           // 上传的干声和配乐都可以是经过解码的 WAV。
           const accepted = audio ? acceptsAudio(blob.mime_type, input.blobId, music)
-            : image ? blob.mime_type.startsWith("image/") : blob.mime_type === "video/mp4" || blob.mime_type === "video/webm";
+            : image ? blob.mime_type.startsWith("image/") : blob.mime_type === "video/mp4" || blob.mime_type === "video/webm" || blob.mime_type === "video/quicktime";
           if (!accepted) {
             throw new AgentError("INVALID_INPUT", music ? "音乐槽只接受音频素材。" : audio ? "旁白槽只接受音频素材。" : image ? "图片片段只接受图片素材。" : narrated ? "视频画面槽只接受视频片段。" : "有序拼接只接受视频片段。");
           }
@@ -1689,7 +1698,7 @@ export function normalizeOperationInputs(
         if (op.kind === "render" && !codeParameters) {
           if (content.format !== "media") throw new AgentError("INVALID_INPUT", audio ? "旁白槽只接受音频修订。" : image ? "图片片段只接受图片修订。" : "视频片段只接受视频修订。");
           const accepted = audio ? acceptsAudio(content.mimeType, content.blobId, music)
-            : image ? content.mimeType.startsWith("image/") : content.mimeType === "video/mp4" || content.mimeType === "video/webm";
+            : image ? content.mimeType.startsWith("image/") : content.mimeType === "video/mp4" || content.mimeType === "video/webm" || content.mimeType === "video/quicktime";
           if (!accepted) throw new AgentError("INVALID_INPUT", music ? "音乐槽只接受音频修订。" : audio ? "旁白槽只接受音频修订。" : image ? "图片片段只接受图片修订。" : narrated ? "视频画面槽只接受视频修订。" : "有序拼接只接受视频片段。");
           sources.push(blobSources(db, content.blobId));
           const duration = image ? 0 : blobDurationMs(content.blobId);
@@ -1723,6 +1732,8 @@ export function normalizeOperationInputs(
     }
     const frozenParameters: RenderParameters | null = !parameters || parameters.assembly === "code_project" ? parameters
       : { ...parameters, ...resolveRenderCanvas(parameters, op.inputs, facts, operations, renderParameters, probes) };
+    if (frozenParameters?.assembly === "timed_narrated_concat" || frozenParameters?.assembly === "mixed_concat")
+      cutClock(frozenParameters.segments, frozenParameters.fps);
     if (timelineParameters) {
       // 视频裁切必须落在源文件真实时长内；图片只接受实际可解码的图片。
       for (const segment of timelineParameters.segments) {
@@ -1748,15 +1759,10 @@ export function normalizeOperationInputs(
       }
       if (mixedParameters.music) {
         const music = mixedParameters.music;
+        validateMusicTiming(music, timedTargetMs);
         const fact = facts[music.inputSlot]!;
         if (fact.kind === "operation_output" && fact.producerKind === "music") {
           if (music.candidateId !== undefined) throw new AgentError("INVALID_INPUT", "本次新生成的音乐不关联素材库候选。");
-          if ((!music.repeat && music.playDurationMs > music.sourceDurationMs) || music.timelineStartMs + music.playDurationMs > timedTargetMs) {
-            throw new AgentError("INVALID_INPUT", "音乐播放超出选区或画面时长；不足时请明确是否循环，不自动循环或延长画面。");
-          }
-          if (music.fadeInMs + music.fadeOutMs > music.playDurationMs) {
-            throw new AgentError("INVALID_INPUT", "音乐淡入与淡出总长不能超过播放时长。");
-          }
           sources[music.inputSlot] = [];
         } else {
           const blobId = fact.kind === "blob" ? fact.blobId
@@ -1767,12 +1773,6 @@ export function normalizeOperationInputs(
           const source = music.candidateId === undefined ? null : readAdoptedAudioSource(db, scope, music.candidateId, blobId);
           if (music.sourceStartMs + music.sourceDurationMs > durations[music.inputSlot]!) {
             throw new AgentError("INVALID_INPUT", "音乐选区超出实际音频时长。");
-          }
-          if ((!music.repeat && music.playDurationMs > music.sourceDurationMs) || music.timelineStartMs + music.playDurationMs > timedTargetMs) {
-            throw new AgentError("INVALID_INPUT", "音乐播放超出选区或画面时长；不足时请明确是否循环，不自动循环或延长画面。");
-          }
-          if (music.fadeInMs + music.fadeOutMs > music.playDurationMs) {
-            throw new AgentError("INVALID_INPUT", "音乐淡入与淡出总长不能超过播放时长。");
           }
           if (source) {
             const frozenSource = { ...source,
@@ -1845,12 +1845,14 @@ export function normalizeOperationInputs(
     if (frozenParameters && frozenParameters.assembly !== "mixed_concat") renderParameters.set(id, frozenParameters);
     if(op.kind==="render" && (op.parameters.assembly==="mixed_concat" || op.parameters.assembly==="timed_narrated_concat") && op.parameters.subtitles){
       if(!workId) throw new AgentError("INVALID_INPUT","字幕制作须指定所属作品。");
-      const {track,sourceBlob}=resolvedSubtitle(db,scope,workId,op.parameters.subtitles);
-      const key=op.parameters.subtitles.track.artifactId+":"+op.parameters.subtitles.track.revisionId;
-      if(revisions.has(key)) used.add(key);
+      const config = op.parameters.subtitles;
+      for (const track of [config.track, ...(config.otherTracks ?? [])]) {
+        const key = `${track.artifactId}:${track.revisionId}`;
+        if (revisions.has(key)) used.add(key);
+      }
       const slots=new Map<number,string>();
       facts.forEach((f,i)=>{if(f.kind==="blob")slots.set(i,f.blobId);else if(f.kind==="artifact_revision" && f.content.format==="media") slots.set(i,f.content.blobId);});
-      projectCues(track.cues,sourceBlob,op.parameters,slots);
+      renderedCues(db, scope, workId, op.parameters, slots);
     }
     trusted.set(id, facts);
     visiting.delete(id); visited.add(id);

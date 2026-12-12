@@ -1224,6 +1224,7 @@ export class FlowMediaPort implements MediaExecutionPort {
             const audioIssue = audioModeMismatch(facts, "native");
             if (audioIssue) return failNonCompliant(audioIssue);
           }
+          if (facts.mimeType === "video/quicktime") return failNonCompliant("Flow 返回了非约定的 MOV 容器。");
           mimeType = facts.mimeType;
           durationMs = facts.durationMs;
           usageMediaFacts = {

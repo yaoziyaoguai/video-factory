@@ -1,3 +1,12 @@
+import { stereoWav } from "./media-probe.js";
+import { renderedCues } from "./subtitle-service.js";
+import { subtitleText } from "./subtitle-track.js";
+import { frame } from "./cut-clock.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createHash } from "node:crypto";
+import type { MixedConcatMusic } from "../../shared/agent/generated/contracts.js";
+import { musicFilters, musicEnvelope, musicWindows } from "./music-timeline.js";
 import type { MediaContent } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
@@ -37,6 +46,8 @@ interface Cut {
   start: number;
   length: number;
   gain: number;
+  offsetMs?: number;
+  envelope?: ReturnType<typeof musicEnvelope>;
   fadeIn?: number;
   fadeOut?: number;
   duck?: boolean;
@@ -52,7 +63,9 @@ interface Timeline {
   visual: Cut[];
   voice: Cut[];
   music: Cut[];
+  bed?: MixedConcatMusic;
   assets: Asset[];
+  subtitles?: string;
 }
 
 async function timeline(
@@ -111,8 +124,8 @@ async function timeline(
         facts && "nominalFrameRate" in facts
           ? (facts.nominalFrameRate ?? facts.frameRate)
           : null,
-      width: facts?.width ?? 0,
-      height: facts?.height ?? 0,
+      width: facts && "displayWidth" in facts ? facts.displayWidth! : facts?.width ?? 0,
+      height: facts && "displayHeight" in facts ? facts.displayHeight! : facts?.height ?? 0,
       duration:
         kind === "video" && facts && "videoDurationMs" in facts
           ? facts.videoDurationMs
@@ -241,20 +254,23 @@ async function timeline(
     if (pars.assembly === "mixed_concat" && pars.music) {
       const m = pars.music,
         a = slots[m.inputSlot]!;
-      for (let done = 0; done < m.playDurationMs;) {
-        const len = Math.min(m.sourceDurationMs, m.playDurationMs - done);
-        music.push({
-          asset: a,
-          at: m.timelineStartMs + done,
-          start: m.sourceStartMs,
-          length: len,
-          gain: m.gain,
-          fadeIn: done === 0 ? m.fadeInMs : 0,
-          fadeOut: done + len === m.playDurationMs ? m.fadeOutMs : 0,
-          duck: m.duckUnderNarration,
-        });
-        done += len;
-        if (!m.repeat) break;
+      for (const w of musicWindows(m)) {
+        for (let done = 0; done < w.durationMs;) {
+          const offset = w.offsetMs + done;
+          const phase = offset % m.sourceDurationMs;
+          const len = Math.min(m.sourceDurationMs - phase, w.durationMs - done);
+          music.push({
+            asset: a,
+            at: w.timelineStartMs + done,
+            start: m.sourceStartMs + phase,
+            length: len,
+            gain: m.gain, offsetMs: offset, envelope: musicEnvelope(m, offset, len),
+            fadeIn: Math.min(len, Math.max(0, m.fadeInMs - offset)),
+            fadeOut: Math.min(len, Math.max(0, offset + len - (m.playDurationMs - m.fadeOutMs))),
+            duck: m.duckUnderNarration,
+          });
+          done += len;
+        }
       }
     }
   }
@@ -270,11 +286,18 @@ async function timeline(
     fps,
     width: final.width,
     height: final.height,
-    duration: final.durationMs,
+    // 老工程可能在画面结束后仍有独立音轨。只有同一帧边界才去掉封装尾差。
+    duration: (pars?.assembly === "mixed_concat" || pars?.assembly === "timed_narrated_concat")
+      && frame(at, fps) === frame(final.durationMs, fps) ? at : final.durationMs,
     visual,
     voice,
     music,
+    ...(pars?.assembly === "mixed_concat" && pars.music ? { bed: pars.music } : {}),
     assets: [...all.values()],
+    ...((pars?.assembly === "mixed_concat" || pars?.assembly === "timed_narrated_concat") && pars.subtitles ? {
+      subtitles: subtitleText(renderedCues(db, { ownerId: owner, conversationId: run.conversation_id }, run.work_id, pars,
+        new Map(slots.map((slot, i) => [i, slot.blobId]))).cues, "srt"),
+    } : {}),
   };
 }
 
@@ -285,7 +308,6 @@ const escapeXml = (s: string) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll("'", "&apos;");
-const frame = (ms: number, fps: number) => Math.round((ms * fps) / 1000);
 function frameFraction(rate: number): [number, number] {
   if (Number.isInteger(rate)) return [1, rate];
   for (const base of [24, 30, 48, 60, 120])
@@ -595,6 +617,30 @@ function jianying(t: Timeline) {
   ];
 }
 
+let preparingBeds = 0;
+async function musicStem(t: Timeline, plan: MixedConcatMusic) {
+  if (preparingBeds >= 2) throw new AgentError("QUEUE_FULL", "配乐导出繁忙，请稍后再试。");
+  preparingBeds++;
+  try {
+    const track = t.music[0]!.asset;
+    const filters = musicFilters(plan, 0, t.duration / 1000);
+    const args = ["-nostdin", "-v","error","-protocol_whitelist","file,pipe","-i",track.disk];
+    let output = "[music]";
+    const voice = t.voice[0];
+    if (plan.duckUnderNarration && voice && voice.gain > 0) {
+      args.push("-protocol_whitelist","file,pipe","-i",voice.asset.disk);
+      filters.push(`[1:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${voice.gain},adelay=delays=${voice.at}:all=1,asetpts=N/SR/TB,apad=whole_dur=${t.duration/1000}[control]`,
+        "[music][control]sidechaincompress=threshold=0.02:ratio=8:attack=10:release=250:makeup=1[ducked]");
+      output = "[ducked]";
+    }
+    const { stdout } = await promisify(execFile)("ffmpeg", [...args, "-filter_complex", filters.join(";"), "-map", output,
+      "-t", String(t.duration/1000), "-ar","48000","-ac","2","-f","s16le","pipe:1"],
+      { encoding: "buffer", maxBuffer: 24 * 1024 * 1024, timeout: 60000 });
+    if (!stdout.length) throw new AgentError("INVALID_INPUT", "没有生成可用的配乐音轨。");
+    return stereoWav(stdout);
+  } finally { preparingBeds--; }
+}
+
 export async function exportTimeline(
   db: AgentDatabase,
   blobs: ProductionBlobs,
@@ -613,6 +659,19 @@ export async function exportTimeline(
     name: prefix + name,
     file,
   }));
+  const originalMusic = t.music;
+  let stemPath: string | undefined;
+  // 从包络中途切入或在循环中间跨过淡变时，片段级淡入淡出无法表达原播放轴。
+  if (t.bed && t.music.length && (t.bed.windows || t.music.some(c => c.envelope?.some(p => p.gain > 0 && p.gain < c.gain)))) {
+    const bytes = await musicStem(t, t.bed);
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    stemPath = "media/" + hash + ".wav";
+    const stem = { ...t.music[0]!.asset, id: "bed", blobId: "stem-" + hash, name: "配乐（已应用包络）", path: stemPath, duration: t.duration };
+    if (!mediaFiles.has(stemPath)) entries.push({ name: prefix + stemPath, bytes });
+    t.music = [{ asset: stem, at: 0, start: 0, length: t.duration, gain: 1 }];
+    t.assets.push(stem);
+  }
+  if (t.subtitles !== undefined) entries.push({ name: prefix + "Frame.srt", text: t.subtitles });
   if (format === "fcpxml")
     entries.push({ name: prefix + "Info.fcpxml", text: fcpxml(t) });
   else if (format === "otio")
@@ -632,7 +691,8 @@ export async function exportTimeline(
         durationMs: t.duration,
         visual: t.visual.map(cutInfo),
         narration: t.voice.map(cutInfo),
-        music: t.music.map(cutInfo),
+        music: originalMusic.map(cutInfo),
+        musicStem: stemPath,
       },
       null,
       2,
@@ -640,7 +700,7 @@ export async function exportTimeline(
   });
   entries.push({
     name: "ATTRIBUTION.txt",
-    text: attribution(t.assets.map((a) => blobSources(db, a.blobId))),
+    text: attribution(t.assets.filter(a => a.id !== "bed").map((a) => blobSources(db, a.blobId))),
   });
   return zipStream(entries);
 }

@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authApi, clearInitialBootstrap } from "../src/client/auth-api.js";
 import { setStudioTheme } from "../src/client/theme.js";
 import LoginScreen from "../src/client/components/LoginScreen.js";
+import { agentStorageKey, loadDraftText, saveComposerDraft } from "../src/client/agent/workspace-state.js";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { WorkLibrary } from "../src/client/agent/WorkLibrary.js";
 import type { Bootstrap, Conversation, LibraryVideo, Snapshot } from "../src/shared/agent/generated/contracts.js";
@@ -60,6 +61,7 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
   beforeEach(() => {
     clearInitialBootstrap();
     window.localStorage.clear();
+    window.sessionStorage.clear();
     vi.stubGlobal("EventSource", QuietEventSource);
     Object.defineProperty(window, "matchMedia", {
       writable: true,
@@ -73,6 +75,7 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
   });
 
   afterEach(() => {
+    cleanup();
     clearInitialBootstrap();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -108,6 +111,58 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
     expect(loginSpy).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("从 A 创建 B，回执前的输入和文件不写入 A，创建成功 %s", async success => {
+    const a = makeConv("cnv-old", "旧会话"), b = makeConv("cnv-next", "新会话");
+    let finish!: (value: Response) => void;
+    const writes: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/bootstrap")) return jsonResponse(BOOTSTRAP);
+      if (init?.method === "POST" && url.endsWith("/conversations")) return new Promise<Response>(resolve => { finish = resolve; });
+      if (init?.method === "POST") writes.push(url);
+      if (url.includes("/snapshot")) return jsonResponse(makeSnapshot(url.includes(a.id) ? a : b));
+      return jsonResponse({ items: [a], nextCursor: null, watermark: "w" });
+    }));
+    render(<MemoryRouter initialEntries={["/agent/cnv-old"]}><Routes><Route path="/agent/:conversationId?" element={<AgentWorkbench />} /></Routes></MemoryRouter>);
+    const box = await screen.findByRole("textbox", { name: "消息输入" });
+    fireEvent.change(box, { target: { value: "A 保留" } });
+    fireEvent.click(screen.getByRole("button", { name: "新建对话" }));
+    expect(box).toHaveAttribute("readonly");
+    fireEvent.change(box, { target: { value: "B 专用" } });
+    fireEvent.compositionStart(box);
+    fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+    fireEvent.compositionEnd(box, { data: "先别剪" });
+    fireEvent.paste(box, { clipboardData: { files: [], getData: () => "，我再看看" } });
+    expect(box).toHaveValue("B 专用先别剪，我再看看");
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.drop(box, { dataTransfer: { files: [new File(["clip"], "b.mov")] } });
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /确认拥有/ })).toBeNull();
+    finish(jsonResponse(success ? b : { code: "INVALID_INPUT", message: "创建失败" }, success ? 201 : 400));
+    await waitFor(() => expect(box).not.toHaveAttribute("readonly"));
+    expect(box).toHaveValue(success ? "B 专用先别剪，我再看看" : "A 保留");
+    if (success) expect(await screen.findByText("b.mov")).toBeVisible();
+    else expect(screen.getByRole("button", { name: "恢复新对话草稿" })).toBeEnabled();
+    expect(writes).toEqual([]);
+  });
+
+  it("新建回执丢失后从首页恢复 B，不搬走另一次编辑的欢迎页草稿", async () => {
+    const created = makeConv("cnv-lost-b", "新的会话");
+    sessionStorage.setItem(agentStorageKey("pending-create", "new"), JSON.stringify({ text: "B 单独恢复", draftSendId: "lost-create" }));
+    saveComposerDraft("new", { text: "后来在首页写的", draftSendId: "fresh-draft", targetArtifactId: null, targetRevisionId: null });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/bootstrap")) return jsonResponse(BOOTSTRAP);
+      if (url.endsWith("/conversations") && init?.method === "POST") return jsonResponse(created, 201);
+      if (url.includes("/snapshot")) return jsonResponse(makeSnapshot(created));
+      return jsonResponse({ items: [], nextCursor: null, watermark: "w" });
+    }));
+    render(<MemoryRouter initialEntries={["/agent"]}><Routes><Route path="/agent/:conversationId?" element={<AgentWorkbench />} /></Routes></MemoryRouter>);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "恢复新对话草稿" }));
+    await waitFor(() => expect(loadDraftText(created.id)?.text).toBe("B 单独恢复"));
+    expect(loadDraftText("new")?.text).toBe("后来在首页写的");
+  });
+
   it("新建会话竞态护航：异步创建期间敲下的草稿自动迁入新会话，不丢失输入", async () => {
     const user = userEvent.setup();
     let resolveCreate!: (res: Response) => void;
@@ -139,10 +194,39 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
     // 在 POST /conversations 尚未返回前就打字
     await user.type(textarea, "不要吞掉我刚输入的内容");
     resolveCreate(jsonResponse(created, 201));
+    await waitFor(() => expect(textarea).not.toHaveAttribute("readonly"));
 
     await waitFor(() => {
       expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("不要吞掉我刚输入的内容");
     });
+  });
+
+  it("新会话地址已写入但原输入框尚未卸载，最后一次输入跟随新会话", async () => {
+    const created = makeConv("cnv-transfer", "新的会话");
+    const before = window.location.href;
+    window.history.replaceState(null, "", "/agent");
+    const push = window.history.pushState.bind(window.history);
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/bootstrap")) return jsonResponse(BOOTSTRAP);
+      if (url.endsWith("/conversations") && init?.method === "POST") return jsonResponse(created, 201);
+      if (url.includes("/snapshot")) return jsonResponse(makeSnapshot(created));
+      return jsonResponse({ items: [], nextCursor: null, watermark: "w" });
+    }));
+    try {
+      render(<BrowserRouter><Routes><Route path="/agent/:conversationId?" element={<AgentWorkbench />} /></Routes></BrowserRouter>);
+      const composer = await screen.findByRole("textbox", { name: "消息输入" });
+      vi.spyOn(window.history, "pushState").mockImplementation((state, unused, url) => {
+        push(state, unused, url);
+        fireEvent.change(composer, { target: { value: "自动剪辑，保留原声" } });
+      });
+      await user.click(screen.getByRole("button", { name: "新建对话" }));
+      await waitFor(() => expect(window.location.pathname).toBe("/agent/cnv-transfer"));
+      await waitFor(() => expect(composer).not.toHaveAttribute("readonly"));
+      await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/cnv-transfer/snapshot"), expect.anything()));
+      await waitFor(() => expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("自动剪辑，保留原声"));
+    } finally { window.history.replaceState(null, "", before); }
   });
 
   it("会话抽屉支持即时搜索与两步内联删除（软归档），切换未缓存会话时显示骨架不闪欢迎页", async () => {

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Frame Agent first increment",
-    "version": "0.1.62",
+    "version": "0.1.65",
     "description": "Frame Agent HTTP contract; payloads derive from one local JSON Schema authority."
   },
   "servers": [
@@ -280,6 +280,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -386,6 +395,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ]
       },
@@ -549,6 +567,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -663,6 +690,25 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          },
+          {
+            "name": "x-frame-draft-send",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            },
+            "description": "生产首发必需；缺失或旧值 409 STALE_REVISION。仅已受理的同一命令同一正文允许无版本重放，返回 202 replayed=true。"
           }
         ],
         "requestBody": {
@@ -1010,6 +1056,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -1132,6 +1187,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -1200,6 +1264,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -1380,6 +1453,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -1448,6 +1530,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -1562,6 +1653,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -1656,7 +1756,9 @@
             "description": "声明页面支持 TextDelta.continuation。同段续片与首片同序号。省略时沿用严格递增的序号。",
             "schema": {
               "type": "string",
-              "enum": ["continuation"]
+              "enum": [
+                "continuation"
+              ]
             }
           }
         ]
@@ -2036,6 +2138,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -2174,6 +2285,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -2713,6 +2833,17 @@
             "schema": {
               "$ref": "./contracts.schema.json#/$defs/Id"
             }
+          },
+          {
+            "name": "atMs",
+            "required": false,
+            "description": "原片毫秒位置，必须小于真实画面时长；不传时返回默认封面。",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86399999
+            },
+            "in": "query"
           }
         ],
         "responses": {
@@ -2948,6 +3079,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -3110,7 +3250,7 @@
     "/conversations/{conversationId}/uploads": {
       "post": {
         "operationId": "uploadConversationMedia",
-        "description": "流式登记一件用户有权使用的图片、视频或音频。命令身份包含实际文件摘要。返回当前会话准确素材修订。",
+        "description": "流式登记有权使用的图片、视频、音频。视频支持 MP4、WebM、MOV（≤512 MiB）；不支持 HDR。原件不变，必要时返回独立 previewBlobId。",
         "responses": {
           "201": {
             "description": "Accepted or replayed result",
@@ -3164,6 +3304,15 @@
           },
           {
             "name": "X-Video-Factory-Request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
             "in": "header",
             "required": true,
             "schema": {
@@ -3303,6 +3452,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -3371,6 +3529,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -3578,6 +3745,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -3673,6 +3849,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -3768,6 +3953,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -3997,6 +4191,15 @@
               "type": "string"
             },
             "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
           }
         ],
         "requestBody": {
@@ -4062,6 +4265,814 @@
             }
           }
         ]
+      }
+    },
+    "/conversations/{conversationId}/edits": {
+      "get": {
+        "operationId": "listEdits",
+        "x-internal": true,
+        "description": "工作台内本会话的剪辑分析与当前选段。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/EditJobs"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/conversations/{conversationId}/edits/{jobId}": {
+      "get": {
+        "operationId": "readEdit",
+        "x-internal": true,
+        "description": "重开指定版本。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/EditJob"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      },
+      "post": {
+        "operationId": "changeEdit",
+        "x-internal": true,
+        "description": "仅限当前所有者。按准确版本改选、取消、重试、重开或确认剪辑。仅 analyze_content 可授权一次向明确绑定的已有模型传送目标、准确转写或代理帧；与授权剪辑、购买媒体和定稿相互独立。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/EditJob"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/EditCommand"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/conversations/{conversationId}/archive": {
+      "post": {
+        "operationId": "archiveConversation",
+        "x-internal": true,
+        "description": "工作台软归档，不删除成片与账务。发送空 JSON 对象。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/ArchivedConversation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/ArchiveConversationBody"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/conversations/{conversationId}/upload-sessions": {
+      "post": {
+        "operationId": "openUploadSession",
+        "x-internal": true,
+        "description": "按所有者、会话和 commandId 恢复分块；默认 4 MiB。声明类型可为空或通用二进制，完成时核验真实格式。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/UploadSessionState"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/OpenUploadSession"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/conversations/{conversationId}/upload-sessions/{uploadId}/chunks/{chunkIndex}": {
+      "put": {
+        "operationId": "writeUploadChunk",
+        "x-internal": true,
+        "description": "零起始分块号，字节数必须符合会话及尾块约定。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "chunkIndex",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/UploadChunkReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/conversations/{conversationId}/upload-sessions/{uploadId}/complete": {
+      "post": {
+        "operationId": "completeUploadSession",
+        "x-internal": true,
+        "description": "完成后按原命令返回回执。新客户端携带原 commandId、摘要和版本；保留旧会话按 uploadId 重放。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/UploadReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/CompleteUploadSession"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/conversations/{conversationId}/upload-sessions/{uploadId}": {
+      "delete": {
+        "operationId": "cancelUploadSession",
+        "x-internal": true,
+        "description": "仅取消本账号未完成的暂存分块。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "成功"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/requests/{requestId}/client-timing": {
+      "post": {
+        "operationId": "recordClientTiming",
+        "x-internal": true,
+        "description": "仅合并本账号本轮首个有效正文时刻。重连的发送、受理、回执至首段均为 null；不创建业务命令。",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/TimingRecorded"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/ClientTiming"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/requests/{requestId}/diagnostics": {
+      "get": {
+        "operationId": "readRequestDiagnostics",
+        "x-internal": true,
+        "description": "当前账号回合的排队、准备、供应商、工具和浏览器正文时刻。分析、运行另计；首个视频修订从受理起算，不等于浏览器已播放。",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/RequestDiagnostics"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/conversations/{conversationId}/edits/{jobId}/join": {
+      "get": {
+        "operationId": "previewEditJoin",
+        "x-internal": true,
+        "description": "按准确建议版本和右侧候选序号试听剪后原声接点，每侧至多一秒。",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            }
+          },
+          {
+            "name": "right",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9999
+            },
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "audio/wav": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
       }
     }
   },

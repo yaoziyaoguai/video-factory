@@ -62,6 +62,34 @@ async function setup(t: TestContext) {
   return { runtime, app, base, conversation, init, put, complete, counts, db };
 }
 
+it("MOV 空 MIME 分片在中断后恢复，保留原字节、可预览、拒绝超限和越界取帧", async t => {
+  const { init, put, complete, app, runtime } = await setup(t);
+  const file = path.join(root, "phone.mov");
+  await promisify(execFile)("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-c:v", "libx264", "-preset", "ultrafast", file]);
+  const bytes = await readFile(file);
+  assert.ok(bytes.length > chunkSize);
+  const data = { fileName: "phone.MOV", mimeType: "", sizeBytes: bytes.length, digest: sha(bytes) };
+  assert.equal((await init("limit", { ...data, sizeBytes: 512 * 1024 * 1024 })).statusCode, 201);
+  assert.equal((await init("oversize", { ...data, sizeBytes: 512 * 1024 * 1024 + 1 })).statusCode, 400);
+  const session = (await init("phone", data)).json<UploadSessionState>();
+  await put(session.uploadId, 0, bytes);
+  const resumed = (await init("phone", data)).json<UploadSessionState>();
+  assert.deepEqual(resumed.uploadedChunks, [0]);
+  for (let i = 1; i < resumed.totalChunks; i++) await put(resumed.uploadId, i, bytes);
+  const result = await complete(resumed.uploadId, { commandId: "phone", digest: data.digest });
+  assert.equal(result.statusCode, 201, result.body);
+  const { attachment } = result.json<UploadReceipt>();
+  assert.equal(attachment.mimeType, "video/quicktime");
+  assert.equal(runtime.service.readBlob(owner, attachment.blobId).digest, data.digest);
+  assert.ok(attachment.facts.previewBlobId);
+  const poster = `/api/agent/v1/blobs/${attachment.blobId}/poster?atMs=`;
+  const first = await app.inject({ url: poster + "0" }), second = await app.inject({ url: poster + "2000" });
+  assert.equal(first.statusCode, 200); assert.equal(second.statusCode, 200);
+  assert.notEqual(first.headers.etag, second.headers.etag);
+  assert.notEqual(sha(first.rawPayload), sha(second.rawPayload));
+  assert.equal((await app.inject({ url: poster + "3000" })).statusCode, 400);
+});
+
 it("旧暂存已有第 0 片时绑定 SHA，保留原分片布局，旧端也能按实际字节完成", async t => {
   const { init, put, complete, counts, app } = await setup(t);
   const commandId = "upgrade";

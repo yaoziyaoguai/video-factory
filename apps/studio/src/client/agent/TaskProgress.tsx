@@ -16,8 +16,8 @@ export function ActivityIndicator({ label }: { label: string }) {
   </span>;
 }
 
-export function TaskProgress({ submission, activeRequestId, messages, progress, contextStatus, runs, works = [], disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenChat }: {
-  activeRequestId: string | null; messages: Message[]; progress: RequestProgress | null; runs: Run[]; works?: Work[];
+export function TaskProgress({ editStatus, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenChat }: {
+  editStatus?: string; activeRequestId: string | null; messages: Message[]; progress: RequestProgress | null; runs: Run[]; works?: Work[];
   contextStatus?: ContextStatus | null; submission?: string | null;
   disconnected?: boolean; compact?: boolean; showIdle?: boolean; onStop: () => Promise<boolean>; onOpenRun: (runId: string) => void;
   onOpenWork: (workId: string) => void;
@@ -47,6 +47,7 @@ export function TaskProgress({ submission, activeRequestId, messages, progress, 
       <ActivityIndicator label={submission} /><span role="status">{submission}</span>
     </section>;
     if (disconnected) return <span className="agent-quiet-state" role="status"><WifiOff />进展暂未同步</span>;
+    if (editStatus) return <span className="agent-quiet-state" role="status">{editStatus}</span>;
     const latest = messages.filter(message => message.role === "user" && message.requestId).at(-1);
     return latest && (latest.state === "failed" || latest.state === "stopped")
       ? <section className={`agent-task-progress${compact ? " compact" : ""}`} aria-label="本轮结果"><span role="status">{latest.state === "failed" ? "本轮未完成，消息已保留。" : "本轮已停止，已完成的内容保留。"}</span>{onOpenChat ? <button type="button" onClick={onOpenChat}>查看对话</button> : null}</section>
@@ -70,6 +71,7 @@ export function TaskProgress({ submission, activeRequestId, messages, progress, 
       <span className="agent-task-heading"><strong role="status">{label}</strong></span><ChevronDown className="agent-task-chevron" />
       </summary>
       <div className="agent-task-detail">
+        {editStatus && <p>{editStatus}</p>}
         {current ? <p className="agent-task-updated">最近进展：{elapsed(current.updatedAt, now)} 前</p> : null}
     {current?.steps?.length ? <ol className="agent-task-steps" aria-label="最近执行步骤">{current.steps.map(step => {
       const owner = works.find(item => item.id === step.workId);

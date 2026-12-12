@@ -1,3 +1,6 @@
+import { directEdit, recutEdit } from "./source-edit.js";
+import type { EditService } from "./edit-service.js";
+import type { ToolEditVideo, EditJob } from "../../shared/agent/generated/contracts.js";
 import { videoImageSlots } from "./video-image-inputs.js";
 import { projectMimeForExtension } from "../../shared/agent/project-files.js";
 import { VIDEO_TOPIC_CHARTS } from "../../shared/agent/video-topics.js";
@@ -118,6 +121,7 @@ export class BusinessTools implements PiBusinessTools {
     private readonly requireSpeechConfirmation = false,
     /** 可选北京云端 Flow 浏览器 UDS 实时核价客户端。 */
     private readonly flowClient?: FlowBrowserClient,
+    private readonly edits?: EditService,
   ) {}
 
   async readArtifact(context: RequestContext, input: ToolReadArtifact): Promise<ArtifactRevision> {
@@ -126,7 +130,29 @@ export class BusinessTools implements PiBusinessTools {
         .get(input.artifactId, context.conversationId, context.actorId);
       const revision = artifact ? getRevisionRow(this.db, input.artifactId, input.revisionId) : undefined;
       if (!artifact || !revision) throw new AgentError("NOT_FOUND", "没有找到这个产物修订。");
-      return rowToArtifactRevision(revision);
+      const value = rowToArtifactRevision(revision);
+      const { content } = value;
+      if (content.format === "subtitles" || (content.format === "media" && content.mimeType.startsWith("video/"))) {
+        const message = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
+        const text = message?.text ?? "";
+        const restricted = /不(?:要|许|能)?(?:外发|上传|发送|读|看)|禁止|仅本地|本地粗剪|不出站|别(?:发|看|读|传)|只(?:要|在)?本地|不要.*(?:模型|看|读)/u.test(text);
+        const requested = content.format === "subtitles"
+          ? /(?:查看|读取|读出|看一下|核对|检查|读一下|帮我看).{0,8}字幕/u.test(text)
+          : /^(?:请查看|读这个素材)[。！]?$|(?:查看|看一下|看看|读取|核对|检查|帮我看).{0,10}(?:画面|帧|视频|镜头|片段)|抽帧/u.test(text.trim());
+        const selected = message?.library_selections_json && /改编|只读/u.test(text)
+          && (JSON.parse(message.references_json) as { artifacts: {artifactId:string;revisionId:string}[] }).artifacts.some(ref =>
+            ref.artifactId === input.artifactId && ref.revisionId === input.revisionId);
+        if (message?.conversation_id !== context.conversationId || message.role !== "user" || restricted || (!requested && !selected)) {
+          throw new AgentError("INVALID_INPUT", "本轮未明确要求读取该视频画面或字幕，请留在本地剪辑。按目标精选需在建议卡确认范围。");
+        }
+        const times = [...text.matchAll(/(\d+(?:\.\d+)?)\s*(毫秒|秒|ms|s\b)/giu)]
+          .map(([, n, unit]) => Math.round(Number(n) * (/^(?:ms|毫秒)$/iu.test(unit!) ? 1 : 1000)));
+        if ((times.length && (content.format === "subtitles" || !input.frameTimesMs?.length ||
+            input.frameTimesMs.some(time => !times.includes(time)))) || /\d[:：]\d/u.test(text)) {
+          throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间，请按秒指定单帧。");
+        }
+      }
+      return value;
     });
     return load();
   }
@@ -585,8 +611,23 @@ export class BusinessTools implements PiBusinessTools {
     });
   }
 
-  // 本地免费渲染受理（render_project）：核对请求边界后交给 ProductionService 冻结目标并建立 run。
-  async renderProject(context: RequestContext, input: ToolRenderProject): Promise<LocalCreationReceipt> {
+  async editVideo(context: RequestContext, input: ToolEditVideo) {
+    if (this.requireRunningRequest(context).delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本次请求已经交付。");
+    if (!this.edits || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "尚未接入素材剪辑。");
+    const scope = { ownerId: context.actorId, conversationId: context.conversationId };
+    const summary = (job: EditJob) => ({ jobId: job.id, workId: job.workId, state: job.state, stage: job.stage, expectedRevision: job.revision,
+      order: job.decision?.order, durationMs: job.decision?.durationMs,
+      items: job.decision?.items.map(({ id, slot, startMs, endMs, kind, locked }) => ({ id, slot, startMs, endMs, kind, locked })) });
+    if (input.action === "read") return input.jobId ? summary(this.edits.read(scope, input.jobId)) : this.edits.list(scope).items.map(summary);
+    if (input.action === "suggest") return summary(this.edits.suggest(scope, context.requestId, input));
+    if (input.action === "revise") return summary(await this.edits.command(scope, input.jobId, { action: "revise", commandId: newAgentId("cmd"),
+      expectedRevision: input.expectedRevision, order: input.order, locked: input.locked }));
+    const intent = input.action === "direct" ? directEdit(this.db, scope, input) : recutEdit(this.db, this.blobs, scope, input);
+    const receipt = await this.renderProject(context, intent, input.action === "recut" ? input.runId : undefined);
+    return { runId: receipt.run.id, state: receipt.run.state };
+  }
+
+  async renderProject(context: RequestContext, input: ToolRenderProject, parent?: string): Promise<LocalCreationReceipt> {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     if (!this.production || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "免费本地渲染通道未装配。");
@@ -594,7 +635,7 @@ export class BusinessTools implements PiBusinessTools {
     const current = this.requireRunningRequest(context);
     if (current.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     return this.production.admitLocalRender(context.actorId, context.conversationId,
-      { requestId: context.requestId, messageId: context.actionSourceMessageId }, input, probes);
+      { requestId: context.requestId, messageId: context.actionSourceMessageId }, input, probes, parent);
   }
 
   // 免费配音（dub_free）：edge-tts 维护版客户端产 mp3 与词级边界；时长按真实解码结果落库，
@@ -763,7 +804,7 @@ async function resizedImageBlocks(bytes: Buffer, mimeType: string, video?: { wid
   ];
 }
 
-// read_artifact 的媒体呈现：图片返回真实图像块；视频按 frameTimesMs 抽帧并带时间标注，
+// read_artifact 的媒体呈现：图片返回真实图像块；仅本轮用户明确要求查看时读取视频帧或字幕，粗剪请直接用 edit_video。视频按 frameTimesMs 抽帧并带时间标注，
 // 未给时间点时退回头/中/尾三个代表帧并写明已看范围；音频返回 null 由调用方回退事实文本——
 // 没有独立听音能力，不假装听过。
 async function presentMedia(
@@ -779,7 +820,7 @@ async function presentMedia(
     const { bytes, mimeType } = await readModelImage(file, content.mimeType, blob.size_bytes, signal);
     return resizedImageBlocks(bytes, mimeType);
   }
-  if (content.mimeType === "video/mp4" || content.mimeType === "video/webm") {
+  if (content.mimeType === "video/mp4" || content.mimeType === "video/webm" || content.mimeType === "video/quicktime") {
     const explicit = frameTimesMs?.length ? frameTimesMs : undefined;
     const duration = content.durationMs;
     const facts = await probeVideoFile(file, undefined, signal);
@@ -879,7 +920,7 @@ export function buildAgentTools(
   const readArtifact: ToolDefinition = {
     name: "read_artifact",
     label: "读取产物修订",
-    description: "读取当前会话某个产物指定修订的完整内容。文本与工程清单直接读回；图片返回真实图像；视频按 frameTimesMs（毫秒，最多 8 个时间点）抽取带时间标注的画面，改镜头前先用它核对实际画面；未给时间点时返回头/中/尾三个代表帧并写明已看范围。音频只返回可证实的事实（时长/采样率），没有独立听过音频的能力时不声称听过。作品库文件卡（format=file）文本类读回原文、二进制只给事实清单，不把字节冒称文本。修改前必须先读过用户绑定的基准修订。返回的 revision.digest 是修订JSON身份摘要，不是媒体文件SHA-256；不要把它与 inputs 文件字节摘要比较，宿主已核对冻结输入身份。",
+    description: "读取当前会话某个产物指定修订的完整内容。文本与工程清单直接读回；图片返回真实图像；仅本轮用户明确要求读视频画面或字幕时可读对应内容，粗剪用 edit_video，按目标精选另由用户授权。视频按 frameTimesMs（毫秒，最多 8 个时间点）抽取带时间标注的画面；未给时间点时返回头/中/尾三个代表帧并写明已看范围。音频只返回可证实的事实（时长/采样率），没有独立听过音频的能力时不声称听过。作品库文件卡（format=file）文本类读回原文、二进制只给事实清单，不把字节冒称文本。修改前必须先读过用户绑定的基准修订。返回的 revision.digest 是修订JSON身份摘要，不是媒体文件SHA-256；不要把它与 inputs 文件字节摘要比较，宿主已核对冻结输入身份。",
     parameters: inlineSchema("ToolReadArtifact"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -887,14 +928,14 @@ export function buildAgentTools(
       const revision = await tools.readArtifact(context, input);
       const content = revision.content;
       const mediaPresentation = media && content.format === "media" ? await presentMedia(media.blobs, context.actorId, content, input.frameTimesMs, signal) : null;
-      if (mediaPresentation) return { content: mediaPresentation, details: { artifactId: revision.artifactId, revisionId: revision.revisionId } };
+      if (mediaPresentation) return { content: mediaPresentation, details: { privateEditMedia: content.format === "media" && content.mimeType.startsWith("video/"), artifactId: revision.artifactId, revisionId: revision.revisionId } };
       const filePresentation = media && content.format === "file" ? await presentFile(media.blobs, context.actorId, content) : null;
       if (filePresentation) return { content: filePresentation, details: { artifactId: revision.artifactId, revisionId: revision.revisionId } };
-      const note = content.format === "media" && (content.mimeType === "video/mp4" || content.mimeType === "video/webm") && !input.frameTimesMs
+      const note = content.format === "media" && (content.mimeType === "video/mp4" || content.mimeType === "video/webm" || content.mimeType === "video/quicktime") && !input.frameTimesMs
         ? "（视频修订：给出 frameTimesMs 时间点后可抽取对应画面）" : "";
       return {
         content: [{ type: "text" as const, text: JSON.stringify(revision) + note }],
-        details: { artifactId: revision.artifactId, revisionId: revision.revisionId },
+        details: { privateEditMedia: content.format === "subtitles", artifactId: revision.artifactId, revisionId: revision.revisionId },
       };
     },
   };
@@ -962,6 +1003,15 @@ export function buildAgentTools(
     },
   };
 
+  const editVideo: ToolDefinition = {
+    name: "edit_video", label: "剪辑现有素材",
+    description: "明确剪法 direct：clips 按序指定原片保留区间和音量。改成片 recut：keep 是成片上要保留的毫秒区间。需要取舍时只能 suggest 先给建议并等待用户在对话确认。read 读取候选的时段和编号，revise 提交全量保留顺序和锁定编号，不能确认或购买。",
+    parameters: inlineSchema("ToolEditVideo"),
+    async execute(toolCallId, args) {
+      const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
+      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+    },
+  };
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
@@ -1165,7 +1215,7 @@ export function buildAgentTools(
     },
   };
 
-  return [readArtifact, deliverArtifacts, prepareProduction, publishProject, renderProject, readProposal, readRun, listProduction,
+  return [readArtifact, deliverArtifacts, prepareProduction, publishProject, renderProject, editVideo, readProposal, readRun, listProduction,
     searchMaterials, readMaterialBatch, readTrends, importMaterial, dubFree, createSubtitles, startWork, readWork, confirmReview, recordWorkFeedback,
     ...(readSkillFile ? [readSkillFile] : [])];
 }
@@ -1183,6 +1233,9 @@ export function inlineSchema(defName: string): TSchema {
   if (!defs[defName]) throw new Error(`契约中没有 ${defName}`);
   // 联合分支会内联同一字段多次。保留首次完整说明，避免重复的注解耗掉长会话的上下文。
   const descriptions = new Set<string>();
+  // 这些大工具反复内联 ID 和修订，足以让长会话提前触发压缩。每个工具自带一份完整定义。
+  const shared = new Map<string, unknown>();
+  const compact = ["ToolDelivery", "ToolPrepareProposal", "ToolRenderProject", "ToolEditVideo"].includes(defName);
   const resolve = (node: unknown, stack: readonly string[], field = defName): unknown => {
     if (typeof node === "string") return node;
     if (Array.isArray(node)) return node.map(item => resolve(item, stack, field));
@@ -1196,8 +1249,10 @@ export function inlineSchema(defName: string): TSchema {
       if (!name || stack.includes(name)) throw new Error(`契约定义循环引用：${name}`);
       const target = defs[name] as Record<string, unknown> | undefined;
       if (!target) throw new Error(`契约缺少定义：${name}`);
-      // 提案的每个操作分支都引用同一个多态输入。工具内共享完整定义，避免逐分支重放。
-      if (defName === "ToolPrepareProposal" && name === "InputRef") return { $ref: ref };
+      if (compact && (name === "Id" || name === "RevisionRef" || (defName === "ToolPrepareProposal" && name === "InputRef"))) {
+        if (!shared.has(name)) shared.set(name, resolve(target, [...stack, name], field));
+        return { $ref: ref };
+      }
       return resolve(target, [...stack, name], field);
     }
     const result: Record<string, unknown> = {};
@@ -1214,7 +1269,5 @@ export function inlineSchema(defName: string): TSchema {
     return result;
   };
   const schema = resolve(defs[defName], [defName]) as TSchema;
-  return defName === "ToolPrepareProposal"
-    ? { ...schema, $defs: { InputRef: inlineSchema("InputRef") } } as TSchema
-    : schema;
+  return shared.size ? { ...schema, $defs: Object.fromEntries(shared) } as TSchema : schema;
 }

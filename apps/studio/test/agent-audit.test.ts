@@ -13,7 +13,7 @@ test("Pi 原生工具入口执行 canonical 正反例，业务层不重复解析
   const examples: { name: string; schema: string; valid: boolean; value: JsonObject }[] = JSON.parse(
     await readFile(new URL("../../../contracts/agent/v1/examples.json", import.meta.url), "utf8"),
   );
-  const toolSchemas = new Set(["ToolReadArtifact", "ToolReadProposal", "ToolReadRun", "ToolListProduction", "ToolSearchMaterials", "ToolReadTrends", "ToolImportMaterial", "ToolDelivery", "ToolPrepareProposal"]);
+  const toolSchemas = new Set(["ToolReadArtifact", "ToolReadProposal", "ToolReadRun", "ToolListProduction", "ToolSearchMaterials", "ToolReadTrends", "ToolImportMaterial", "ToolDelivery", "ToolPrepareProposal", "ToolEditVideo", "ToolRenderProject"]);
   for (const example of examples.filter(item => toolSchemas.has(item.schema))) {
     const validate = () => validateToolArguments(
       { name: example.schema, description: "工具契约边界", parameters: inlineSchema(example.schema) },
@@ -193,7 +193,7 @@ test("A-24 普通装配工具白名单随合同同步；Skill 读取不再有间
   const definitions = buildAgentTools({ current: null }, new BusinessTools(a.database, () => new Date().toISOString(), () => ({})));
   // Skill 参考文件读取已收敛到隔离创作环境的原生 read（/skills）；普通装配只保留业务工具白名单。
   assert.deepEqual(definitions.map(tool => tool.name).sort(), [
-    "confirm_review", "create_subtitles", "deliver_artifacts", "dub_free", "import_material", "list_production", "prepare_production",
+    "confirm_review", "create_subtitles", "deliver_artifacts", "dub_free", "edit_video", "import_material", "list_production", "prepare_production",
     "publish_project", "read_artifact", "read_material_batch", "read_proposal", "read_run",
     "read_trends", "read_work", "record_work_feedback", "render_project", "search_materials", "start_work",
   ]);

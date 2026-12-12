@@ -136,7 +136,7 @@ export function WorkStageSurface({
         <section aria-label={standaloneScript ? "草稿与修改" : undefined}>
         {standaloneScript ? <div className="agent-work-pane-title"><h3>草稿与修改</h3>{openRevision ? <span>v{openRevision.revisionNumber}</span> : null}</div> : null}
         <div className="agent-preview-body">{openRevision
-          ? <RevisionBody revision={openRevision} simulated={isSimulated} />
+          ? <RevisionBody title={openArtifactHead.title} revision={openRevision} simulated={isSimulated} />
           : selection && referenceErrors[`revision:${selection.artifactId}:${selection.revisionId}`]
             ? <div className="agent-preview-loading" role="alert">产物修订读取失败。{onRetryRevisionRead ? <button type="button" onClick={onRetryRevisionRead}>重试读取</button> : null}</div>
             : <div className="agent-preview-loading">正在读取…</div>}</div>

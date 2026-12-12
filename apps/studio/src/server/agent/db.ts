@@ -976,6 +976,18 @@ export const MIGRATIONS: readonly {
     )`,
     `CREATE INDEX idx_turn_diagnostics_conv_created ON turn_diagnostics(conversation_id, created_at DESC)`,
   ] },
+  { version: 41, statements: [
+    `CREATE TABLE edit_jobs(
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL REFERENCES conversations(id),
+      work_id TEXT NOT NULL REFERENCES works(id), request_id TEXT NOT NULL REFERENCES requests(id),
+      state TEXT NOT NULL, job_json TEXT NOT NULL, constraints_json TEXT NOT NULL,
+      UNIQUE(request_id,work_id))`,
+    `CREATE INDEX edit_jobs_scope ON edit_jobs(owner_id,conversation_id,work_id,state)`,
+    `CREATE TABLE edit_decisions(job_id TEXT NOT NULL REFERENCES edit_jobs(id), version INTEGER NOT NULL,
+      revision_id TEXT NOT NULL UNIQUE REFERENCES artifact_revisions(id), decision_json TEXT NOT NULL, PRIMARY KEY(job_id,version))`,
+    `CREATE TABLE edit_speech(owner_id TEXT NOT NULL,conversation_id TEXT NOT NULL REFERENCES conversations(id),
+      key TEXT NOT NULL, timing_json TEXT NOT NULL, PRIMARY KEY(owner_id,conversation_id,key))`,
+  ] },
 ];
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {

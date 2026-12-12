@@ -1,6 +1,6 @@
 # Frame Agent v1 接口索引
 
-工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.62**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
+工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.65**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -12,6 +12,10 @@
 | [ports.ts](../../../apps/studio/src/shared/agent/ports.ts) | TypeScript 端口与调用边界 |
 
 在**仓库根目录**运行 `npm run contracts:check`。改动 Schema 后运行 `npm run contracts:generate`，提交权威文件和 [派生类型及运行时 Schema](../../../apps/studio/src/shared/agent/generated/)；不要直接编辑生成文件。检查是离线的，不验证真实供应商的帐号或计费。
+
+**0.1.65** 新客户端读取选段的 `coverage`、`variant`、`budgetMs`、`complete` 与画布。缺字段按历史未核对处理。选方案、改事项、改画布沿用 `EditCommand`。接点试听走 `GET /conversations/{conversationId}/edits/{jobId}/join`，查询参数为 `revision` 和 `right`。定稿引用采用 `LibrarySelectionSource.finalized_video`。逐轮正文间隔、分析时长分项均可缺省，保留零值和 null 的区别。详见行为约定。
+
+**0.1.63**：所有工作台写操作要求同源 `Origin` 和 `x-video-factory-request: studio`；生产新消息另带 `x-frame-draft-send: 1`。缺失或过旧返回 409 `STALE_REVISION`，已受理同单同正文重放仍为 202。`x-internal` 标记的归档、分片、计时、诊断和选段只供登录工作台使用，不是公开接口。`GET /health` 是单独注册的例外。`edit_video` 不具有授权传输、确认剪辑或付款能力。`analyze_content` 和 `confirm` 仅从鉴权工作台提交，不能互相替代。上传支持 MOV，兼容预览引用为 `UploadFacts.previewBlobId`，下载始终取原件。
 
 日常操作先读 `GET /bootstrap`，再读取会话快照。设置、素材、作品库和制作记录各有独立操作，订阅则使用会话的 `/events`。登录走 `/api/auth/session` 和 `/api/auth/login`；部署探针走 `/api/health`，不属于此业务协议。
 

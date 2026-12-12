@@ -92,6 +92,10 @@
   background: transparent;
   color: var(--frame-ink);
 }
+@media (prefers-reduced-motion: no-preference) {
+  .agent-rail-pill { animation: agent-fade-in 120ms ease-out; }
+  .agent-slash-menu { animation: agent-steps-in 160ms ease-out; }
+}
 .agent-rail-pill {
   position: absolute;
   inset: 0;

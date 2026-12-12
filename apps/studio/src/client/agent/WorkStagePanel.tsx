@@ -10,9 +10,9 @@ import { mediaDuration } from "./RevisionCover.js";
 export { sameSource, useStageRevision } from "./review-content.js";
 import { MATERIAL_DEFAULT_TITLES, MATERIAL_PROVIDER_LABELS, MATERIAL_UNITS } from "./material-labels.js";
 import { MarkdownText } from "./markdown.js";
-import { RevisionBody, runEnded } from "./ProductionCards.js";
+import { RevisionBody } from "./ProductionCards.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
-import { loadStageReading, saveStageReading, type StageRevisionRef } from "./workspace-state.js";
+import { loadStageReading, runEnded, saveStageReading, type StageRevisionRef } from "./workspace-state.js";
 import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
 import type {
   ArtifactHead, ArtifactRevision, ContentSource, ContentSourceInput, MaterialBatch, MaterialBatchIndexItem,
@@ -550,7 +550,7 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
           : cutRunDiff ? <span className="agent-cut-hint">两版由不同制作生成，同一时间码可能对应不同画面。</span> : null}
       </div> : null}
       <div className={compareOpen && !synced ? "agent-version-comparison" : undefined}>
-      {compareOpen && !synced ? <section aria-label="上一版内容"><h5>上一版 · v{previous.revision?.revisionNumber ?? "…"}</h5>{previous.revision ? <div className="agent-stage-body"><RevisionBody revision={previous.revision} simulated={simulated} /></div>
+      {compareOpen && !synced ? <section aria-label="上一版内容"><h5>上一版 · v{previous.revision?.revisionNumber ?? "…"}</h5>{previous.revision ? <div className="agent-stage-body"><RevisionBody title={work.title} revision={previous.revision} simulated={simulated} /></div>
         : previous.error ? <p role="status">上一版读取失败。<button type="button" onClick={previous.retry}>重试对比</button></p> : <p>正在读取上一版…</p>}</section> : null}
       <section key="current-player" ref={currentStage} aria-label={compareOpen ? "当前查看版本" : undefined}
         onLoadedMetadata={event => {
@@ -562,10 +562,10 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
         }}>
       {compareOpen && !synced ? <h5>当前查看 · v{revision?.revisionNumber ?? "…"}</h5> : null}
       {synced && previous.revision ? <div className="agent-stage-body" data-cut="previous" hidden={!hearingPrevious}>
-        <RevisionBody key={previous.revision.revisionId} revision={previous.revision} simulated={simulated} initialTime={playbackTime.current} />
+        <RevisionBody title={work.title} key={previous.revision.revisionId} revision={previous.revision} simulated={simulated} initialTime={playbackTime.current} />
       </div> : null}
       {displayedSource?.kind === "artifact_revision"
-        ? revision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody key={revision.revisionId} revision={revision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision } : undefined} simulated={simulated} initialTime={playbackPositions.get(playbackKey)} onTimeUpdate={time => {
+        ? revision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody title={work.title} key={revision.revisionId} revision={revision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision } : undefined} simulated={simulated} initialTime={playbackPositions.get(playbackKey)} onTimeUpdate={time => {
             if (!hearingPrevious) {
               playbackTime.current = time;
               if (playbackKey) {

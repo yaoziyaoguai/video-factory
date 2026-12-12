@@ -3,6 +3,8 @@ import { agentStorageKey, draftUploads, readLegacyAttachments, type PendingUploa
 import { draftSendScope, nextLegacyDraftSendId, wasDraftAccepted, welcomeConversation } from "./draft-send.js";
 export { agentStorageKey, type PendingUploadIntent } from "./draft-uploads.js";
 
+export const runEnded = (state: Run["state"]) => ["succeeded", "failed", "cancelled"].includes(state);
+
 // 工作台状态合并规则（纯函数，可独立测试）：
 // - 一律按 id + 实体版本合并，旧版本不覆盖新版本（旧页晚到、重复乱序事件都吸收）；
 // - 页面 watermark 只用于继续翻页，不推进 SSE 游标；
@@ -146,7 +148,7 @@ export function savePanelLayout(layout: PanelLayout): void {
 // G4-2 作品库“带入对话”可能连续触发（同一会话多次选材）：同一来源定稿下的同一素材/工程文件只保留一份。
 const libraryPickKey = ({ selection: { source, sourceVideo } }: LibraryPick) => JSON.stringify([
   sourceVideo.artifactId, sourceVideo.revisionId,
-  source.kind === "artifact_revision" ? [source.kind, source.artifactId, source.revisionId]
+  source.kind === "finalized_video" ? [source.kind] : source.kind === "artifact_revision" ? [source.kind, source.artifactId, source.revisionId]
     : source.kind === "run_input" ? [source.kind, source.runId, source.operationId, source.inputIndex, source.blobId]
     : [source.kind, source.project.artifactId, source.project.revisionId, source.relativePath],
 ]);

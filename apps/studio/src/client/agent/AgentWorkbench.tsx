@@ -1,5 +1,5 @@
 import { ConversationCache, RevisionCache } from "./reading-cache.js";
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import {
@@ -12,17 +12,14 @@ import { useComposerUploads } from "./useComposerUploads.js";
 import { hasReadableMarkdownText, MarkdownText } from "./markdown.js";
 import {
   agentStorageKey, appendNotice, clearDraft, clearReadingView, loadDraftText, loadEditableDraft, loadPanelLayout, loadReadingView, mergeArtifacts, mergeConversations, mergeLibraryPicks, mergeMaterialBatches, mergeMessages, mergeProposals, mergeRuns, mergeWorks,
-  mergeDraftFrames, saveComposerDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
+  mergeDraftFrames, runEnded, saveComposerDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
 } from "./workspace-state.js";
 import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, moveDraftUploads, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch, type HashedUploadIntent, type PendingUploadIntent } from "./draft-uploads.js";
 import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
 import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt } from "../../shared/agent/generated/contracts.js";
-import { ProposalCard, runEnded } from "./ProductionCards.js";
-export { ProposalCard } from "./ProductionCards.js";
 import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
 import { MATERIAL_DEFAULT_TITLES, MATERIAL_UNITS } from "./material-labels.js";
 import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, Moon, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Sparkles, Sun, Trash2, UserRound, X } from "lucide-react";
-import { motion } from "motion/react";
 import { useStudioTheme } from "../theme.js";
 import { subscribeToAuthenticationLoss } from "../auth-api.js";
 import { ArtifactIcon, ConversationSkeleton, stageOwnedLabel, FrameEmptyPreview, FrameWelcome } from "./FramePresentation.js";
@@ -33,6 +30,8 @@ import { TurnClientTimingTracker } from "./turn-timing.js";
 import "./agent.css";
 
 // 设置面板、作品库弹层与审阅工作台均按需懒加载：空会话 /agent 首屏不拉取 review-workspace.css 与审阅舞台代码。
+const EditSuggestions = lazy(() => import("./EditSuggestions.js").then(module => ({ default: module.EditSuggestions })));
+const ProposalCard = lazy(() => import("./ProductionCards.js").then(module => ({ default: module.ProposalCard })));
 const FrameSettings = lazy(() => import("./FrameSettings.js").then(module => ({ default: module.FrameSettings })));
 const LibraryPickerDialog = lazy(() => import("./WorkLibrary.js").then(module => ({ default: module.LibraryPickerDialog })));
 const UploadChips = lazy(() => import("./UploadChips.js").then(module => ({ default: module.UploadChips })));
@@ -246,7 +245,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [conversationQuery, setConversationQuery] = useState("");
   const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
   const [archivingId, setArchivingId] = useState<string | null>(null);
-  const creatingConversation = useRef(false);
+  type Transfer = { origin: string; command: string; text: string; files: File[]; welcomeDraftId: string | undefined; destination?: string };
+  const creatingConversation = useRef<Transfer | null>(null);
+  const [transition, setTransition] = useState<Transfer | null>(null);
+  const [recovery, setRecovery] = useState<Transfer | null>(() => {
+    let draft: { text: string; draftSendId: string; welcomeDraftId?: string } | null;
+    try { draft = JSON.parse(sessionStorage.getItem(agentStorageKey("pending-create", "new", storageOwner)) ?? "null"); }
+    catch { return null; }
+    if (!draft || typeof draft.text !== "string" || typeof draft.draftSendId !== "string" || !/^[A-Za-z0-9_-]{1,96}$/.test(draft.draftSendId)) return null;
+    return { command: draft.draftSendId, text: draft.text, files: [], origin: conversationId ?? "new",
+      welcomeDraftId: typeof draft.welcomeDraftId === "string" ? draft.welcomeDraftId : undefined };
+  });
+  const [editStatus, setEditStatus] = useState<{ conversation: string; label: string }>();
+  const composerEpoch = useRef(0);
+  const composerToken = composerEpoch.current;
   // 面板布局只在挂载时读取一次作为初始值；拖动后仅写回存储，不反向驱动渲染。
   const [panelLayout] = useState<PanelLayout | null>(loadPanelLayout);
 
@@ -835,6 +847,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     let disconnected = false;
     let deltaTimer: number | undefined;
     let deltaText = "";
+    let awaitingSentence = true;
     let lastDelta = -1;
     let deltaRequest = "";
     const seen = new Set<string>();
@@ -893,7 +906,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       },
       onDelta: delta => {
         if (disposed || disconnected || activeId.current !== id || !live(delta.requestId)) return;
-        if (delta.requestId !== deltaRequest) { deltaRequest = delta.requestId; lastDelta = -1; deltaText = ""; }
+        if (delta.requestId !== deltaRequest) {
+          window.clearTimeout(deltaTimer);
+          deltaTimer = undefined;
+          deltaRequest = delta.requestId; lastDelta = -1; deltaText = ""; awaitingSentence = true;
+        }
         // 服务端在慢连接上会收流而非丢帧，但重连后可能从流中段继续收到暂态增量；
         // 没见过本轮第 0 帧、也不是新段开头（replace）的增量一律不拼接，避免拼错进行中的回复。
         // continuation 是同一逻辑增量的后续小片（慢连接回放）：序号必须等于当前尾帧才追加，不推进序号。
@@ -905,10 +922,23 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           if (delta.sequence <= lastDelta) return;
           lastDelta = delta.sequence;
           deltaText = (delta.replace ? "" : deltaText) + delta.text;
-          if (delta.replace) timingTracker.forgetUnpaintedDelta(delta.requestId);
+          if (delta.replace) {
+            awaitingSentence = true;
+            timingTracker.forgetUnpaintedDelta(delta.requestId);
+          }
         }
-        if (timingTracker.needsFirstArrival(id, delta.requestId, "delta") && hasReadableMarkdownText(deltaText)) {
+        const firstText = timingTracker.needsFirstArrival(id, delta.requestId, "delta") && hasReadableMarkdownText(deltaText);
+        if (firstText) {
           timingTracker.markFirstVisibleArrival(id, delta.requestId, delta.text.length, "delta");
+        }
+        // 首句常跨两三个增量。只额外提前一次，长文仍按原有频率合批。
+        const opening = awaitingSentence ? deltaText.slice(0, 256) : "";
+        const firstSentence = /\S(?:[。！？!?]|\.(?=\s|$)|\n)/u.test(opening) && hasReadableMarkdownText(opening);
+        if (firstSentence || deltaText.length >= 256) awaitingSentence = false;
+        const immediate = firstText || firstSentence;
+        if (immediate) {
+          window.clearTimeout(deltaTimer);
+          deltaTimer = undefined;
         }
         if (deltaTimer === undefined) deltaTimer = window.setTimeout(() => {
           deltaTimer = undefined;
@@ -918,7 +948,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
             streamingText.current = deltaText;
             streamingSink.current?.push(deltaRequest, deltaText);
           }
-        }, 80);
+        }, immediate ? 0 : 80);
       },
       onDraft: draft => {
         if (disposed || disconnected || activeId.current !== id || !live(draft.requestId)) return;
@@ -1022,50 +1052,101 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     else clearReadingView(conversationId, storageOwner);
   }, [conversationId, view.conversation.id, view.works.length, selection, inspectedRun, selectedWorkId, openBatchId]);
 
-  const createConversation = async () => {
-    if (creatingConversation.current) return;
-    creatingConversation.current = true;
+  // 点击新建时就隔离输入。创建请求、地址切换和输入框挂载是三个不同的时点。
+  const ownsComposer = () => !creatingConversation.current && composerEpoch.current === composerToken
+    && viewGeneration.current.token === routeToken && mounted.current;
+  const routeToken = viewGeneration.current.token;
+  const rememberTransfer = (pending: Transfer) => {
+    creatingConversation.current = pending;
+    setTransition(pending);
+    try { sessionStorage.setItem(agentStorageKey("pending-create", "new", storageOwner), JSON.stringify({ text: pending.text, draftSendId: pending.command, welcomeDraftId: pending.welcomeDraftId })); }
+    catch { setActionError("暂存只在本页有效，请勿刷新。"); }
+  };
+  const forgetTransfer = () => {
+    try { sessionStorage.removeItem(agentStorageKey("pending-create", "new", storageOwner)); }
+    catch { setActionError("无法清除浏览器中的暂存，请核对草稿。"); }
+  };
+  const abandonTransfer = () => {
+    const pending = creatingConversation.current;
+    if (!pending) return;
+    creatingConversation.current = null;
+    composerEpoch.current++;
+    setTransition(null);
+    setRecovery(pending);
+  };
+  useLayoutEffect(() => {
+    const pending = creatingConversation.current;
+    if (!pending) return;
+    if (pending.destination !== conversationId) {
+      if (pending.origin !== draftId) abandonTransfer();
+      return;
+    }
+    const id = pending.destination;
+    // 恢复时当前路由不一定是发起页，首页还可能已有后写的草稿。
+    const storedWelcome = loadEditableDraft("new", storageOwner);
+    const welcome = pending.welcomeDraftId !== undefined
+      && pending.welcomeDraftId === (draftsRef.current.new.draftSendId ?? legacyDraftSendId)
+      && (!storedWelcome || storedWelcome.draftSendId === pending.welcomeDraftId);
+    const existing = loadEditableDraft(id, storageOwner) ?? draftsRef.current[id];
+    if (existing && (existing.text || existing.librarySelections?.length || existing.targetWorkId || existing.targetArtifactId || existing.proposalId)) {
+      abandonTransfer();
+      setActionError("新对话已有另一份草稿，未覆盖。请核对暂存内容。");
+      return;
+    }
+    const draft = { ...(welcome ? draftsRef.current.new : { targetArtifactId: null, targetRevisionId: null }),
+      text: pending.text, draftSendId: agentApi.newCommandId() };
+    if (welcome) {
+      cancelDraftSave("new");
+      moveDraftUploads("new", id, storageOwner);
+      uploads.bindSelection("new", id);
+      clearDraft("new", storageOwner);
+      refreshDraftUploads();
+    }
+    saveComposerDraft(id, draft, storageOwner);
+    setDrafts(current => ({ ...current, [id]: draft, ...(welcome ? { new: { text: "", targetArtifactId: null, targetRevisionId: null } } : {}) }));
+    uploads.stage(id, pending.files);
+    forgetTransfer();
+    creatingConversation.current = null;
+    composerEpoch.current++;
+    setTransition(null);
+    setRecovery(null);
+    composerInput.current?.focus({ preventScroll: true });
+  }, [conversationId, transition]);
+
+  const currentTransfer = () => creatingConversation.current;
+  const createConversation = async (resume?: Transfer) => {
+    if (creatingConversation.current || (draftId === "new" && (sending.current.has("new") ||
+        uploadsEntriesRef.current.some(job => job.owner === "new" && job.confirmedAt !== null)))) {
+      setActionError("请等待当前对话绑定完成。");
+      return;
+    }
+    if (recovery && !resume) { setActionError("上次新建尚未完成，请先恢复或放弃新对话草稿。"); return; }
     preloadWorkStageSurface();
-    const originOwner = activeId.current ?? "new";
-    const originTextAtStart = draftsRef.current[originOwner]?.text ?? "";
+    flushDraftSaves(draftId);
+    setLibraryPickerOpen(false);
+    setRecovery(null);
+    setActionError("");
+    const command = resume?.command ?? agentApi.newCommandId();
+    composerEpoch.current++;
+    rememberTransfer({ origin: draftId, command,
+      welcomeDraftId: resume ? resume.welcomeDraftId : draftId === "new" ? visibleDraftSendId : undefined,
+      text: resume?.text ?? (draftId === "new" ? currentDraft.text : ""), files: resume?.files ?? [] });
     try {
-      const created = await agentApi.createConversation("新的会话");
+      const created = await agentApi.createConversation("新的会话", command);
       if (!mounted.current) return;
-      // 若用户在建会话请求在途时已提前在输入框敲字，自动把新增草稿带入新建会话，避免跳转清空输入。
-      const latestOriginDraft = draftsRef.current[originOwner];
-      const typedDuringCreate = latestOriginDraft && latestOriginDraft.text !== originTextAtStart && latestOriginDraft.text.trim().length > 0;
-      const carryFromNew = originOwner === "new" && latestOriginDraft && (
-        latestOriginDraft.text.trim().length > 0
-        || Boolean(readDraftUploads("new")?.length)
-        || Boolean(latestOriginDraft.librarySelections?.length)
-      );
-      if (originOwner === "new") { moveDraftUploads("new", created.id, storageOwner); refreshDraftUploads(); }
-      if (typedDuringCreate || carryFromNew) {
-        const carried: DraftState = originOwner === "new"
-          ? latestOriginDraft!
-          : { text: latestOriginDraft!.text.slice(originTextAtStart.length).trimStart() || latestOriginDraft!.text, targetArtifactId: null, targetRevisionId: null };
-        setDrafts(current => {
-          cancelDraftSave(created.id);
-          saveComposerDraft(created.id, carried, storageOwner);
-          if (originOwner === "new") {
-            cancelDraftSave("new");
-            clearDraft("new", storageOwner);
-            return { ...current, [created.id]: carried, new: { text: "", targetArtifactId: null, targetRevisionId: null } };
-          }
-          const restored: DraftState = { ...(current[originOwner] ?? { text: "", targetArtifactId: null, targetRevisionId: null }), text: originTextAtStart };
-          saveComposerDraft(originOwner, restored, storageOwner);
-          return { ...current, [originOwner]: restored, [created.id]: carried };
-        });
-      }
+      const pending = currentTransfer();
+      if (!pending || pending.command !== command || viewGeneration.current.token !== routeToken) { void refreshConversations(); return; }
+      rememberTransfer({ ...pending, destination: created.id });
       setConversations(current => mergeConversations(current, [created]));
       setSidebarHidden(true);
       setConfirmArchiveId(null);
       navigate(`/agent/${created.id}`);
       void refreshConversations();
-      requestAnimationFrame(() => composerInput.current?.focus({ preventScroll: true }));
+    } catch (error) {
+      if (!mounted.current || currentTransfer()?.command !== command || viewGeneration.current.token !== routeToken) return;
+      abandonTransfer();
+      setActionError(error instanceof Error ? error.message : "创建会话失败。");
     }
-    catch (error) { if (mounted.current) setActionError(error instanceof Error ? error.message : "创建会话失败。"); }
-    finally { creatingConversation.current = false; }
   };
   const archiveConversation = async (id: string) => {
     if (archivingId) return;
@@ -1141,7 +1222,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     });
   }, [cancelDraftSave, scheduleDraftSave, storageOwner]);
   const updateDraft = (update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null), immediate = true) =>
-    updateDraftFor(draftId, update, immediate);
+    ownsComposer() && updateDraftFor(draftId, update, immediate);
   const pendingFiles = uploads.entries.filter(job => job.owner === draftId && (job.confirmedAt === null || choices === null
     || choices.some(choice => choice.intent?.commandId === job.id)));
   const onlyUploadingPending = pendingFiles.length > 0 && pendingFiles.every(job => job.phase === "uploading" || job.phase === "queued");
@@ -1202,11 +1283,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     }
   }, [changeDraftUploads, markUploadRecoveryError, storageOwner]);
   const attachFiles = (files: File[]) => {
-    if (sending.current.has(draftId) || files.length === 0) return;
+    const transfer = creatingConversation.current;
+    if (transfer) {
+      if (files.some(f => f.size > 512 * 1024 * 1024) || files.length + transfer.files.length + (transfer.origin === "new" ? pendingFiles.length + readyUploads.length : 0) > 24)
+        return setActionError("最多 24 件素材，每件不超过 512 MiB。");
+      rememberTransfer({ ...transfer, files: [...transfer.files, ...files] });
+      return;
+    }
+    if (!ownsComposer() || sending.current.has(draftId) || files.length === 0) return;
     if (choices === null) { setActionError("无法读取附件草稿，请恢复本地存储后重试。"); return; }
     if (hasPendingRecovery) {
       setActionError("有上次上传结果待核对的素材：请先选择原文件继续或移除，再添加新素材。"); return;
     }
+    if (files.some(file => file.size > 512 * 1024 * 1024)) { setActionError("单个视频不能超过 512 MiB，请缩小文件后再上传。"); return; }
     if (readyUploads.length + pendingFiles.length + files.length > 24) {
       setActionError("每条消息最多附带 24 个上传素材，请减少文件数量。"); return;
     }
@@ -1248,6 +1337,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const getUploadConversation = () => conversationId ? agentApi.readConversation(conversationId)
     : createDraftConversation(draftsRef.current.new.draftSendId ?? legacyDraftSendId);
   const confirmUploads = () => {
+    if (!ownsComposer()) return;
     preloadWorkStageSurface();
     return uploads.upload(draftId, getUploadConversation, applyUploadReceipt, patchUploadIntent, confirmUploadBatch);
   };
@@ -1291,7 +1381,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const resumeWithFile = async (file: File) => {
     const picked = recoveryIntentRef.current;
     recoveryIntentRef.current = null;
-    if (!picked || picked.draftId !== draftId) return;
+    if (!ownsComposer() || !picked || picked.draftId !== draftId) return;
+    if (file.size > 512 * 1024 * 1024) { setActionError("单个视频不能超过 512 MiB，请选择原文件。"); return; }
     const { commandId } = picked.intent;
     const intent = readDraftUploads(draftId)?.find(record => record.intent?.commandId === commandId)?.intent;
     if (!intent || resumeChecks.current.has(commandId)) return;
@@ -1334,7 +1425,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     }
   };
   const confirmReselectedFile = () => {
-    if (reselectedFile?.draftId !== draftId) return;
+    if (!ownsComposer() || reselectedFile?.draftId !== draftId) return;
     const { file, commandId } = reselectedFile;
     const replacement: PendingUploadIntent = {
       commandId: agentApi.newCommandId(), fileName: file.name, mimeType: file.type || "application/octet-stream",
@@ -1358,7 +1449,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   // §11.7 来源9：库选材并入当前会话草稿后回该会话；无当前会话时并入“新对话”草稿
   // （下一条消息发送时沿用现有建会话流程携带），不猜最近会话、不导航到来源对话。
   const bringLibraryPicks = (picks: LibraryPick[]) => {
-    if (!picks.length) return;
+    if (!ownsComposer() || !picks.length) return;
     updateDraft(draft => ({ librarySelections: mergeLibraryPicks(draft.librarySelections, picks) }));
     setPage("chat");
   };
@@ -1532,7 +1623,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const reservationChanged = "素材选择已变更，自动发送已取消。请核对附件后重新发送。";
   const sendMessage = async (mode: "new" | "steer" = "new", retry = false,
     attachmentTiming?: { clickedAt: number; readyAt: number } | null, reservedChoices?: readonly string[]) => {
-    if (sendingNow || sending.current.has(conversationId ?? "new")) return;
+    if (!ownsComposer() || sendingNow || sending.current.has(conversationId ?? "new")) return;
     if (skillMutation) { setActionError("Skill 目录正在更新，完成后再发送。聊天草稿已保留。"); return; }
     const draft = currentDraft;
     let previous = retry ? pendingForComposer : undefined;
@@ -2101,7 +2192,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const canSend = model?.availability === "configured";
   // 预约了「上传完成后自动发送」的当前会话，在待上传队列清零且全部入库后自动触发发送。
   useEffect(() => {
-    if (!autoSendReservation || pendingFiles.length > 0 || hasPendingRecovery) return;
+    if (!ownsComposer() || !autoSendReservation || pendingFiles.length > 0 || hasPendingRecovery) return;
     const { timing, selectionKeys } = autoSendReservation;
     const attachmentTiming = timing === null ? null : { clickedAt: timing.clickedAt, readyAt: timing.readyAt ?? performance.now() };
     if (!canSend || Boolean(skillMutation) || sendingNow || pendingForComposer) {
@@ -2115,11 +2206,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (currentDraft.text.trim() || readyUploads.length) {
       void sendMessage("new", false, page === "chat" ? attachmentTiming : null, selectionKeys);
     }
-  }, [autoSendReservation, pendingFiles.length, hasPendingRecovery, draftId, canSend, skillMutation, sendingNow, conversationId, pendingForComposer, currentDraft.text, readyUploads.length, page]);
+  }, [transition, autoSendReservation, pendingFiles.length, hasPendingRecovery, draftId, canSend, skillMutation, sendingNow, conversationId, pendingForComposer, currentDraft.text, readyUploads.length, page]);
   const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(pendingForComposer) || Boolean(view.activeRequestId);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
-  const openConversation = (id: string) => { preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
+  const openConversation = (id: string) => { abandonTransfer(); preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
   const activeRuns = view.runs.filter(run => !runEnded(run.state));
   const activeMessage = view.requestMessages.find(message => message.requestId === view.activeRequestId && message.role === "user");
   const activeWorkId = requestProgress?.requestId === view.activeRequestId ? requestProgress.workId : activeMessage?.reviewContext?.workId;
@@ -2266,7 +2357,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     ? conversationId ? "正在提交请求" : "正在创建会话"
     : reviewBusyKeys.some(key => (selectedWorkId && key.startsWith(`${selectedWorkId}:`)) || (openArtifactHead && key === `standalone:${openArtifactHead.id}`))
       ? "正在提交审阅操作" : null;
-  const progressCard = (compact = false) => <TaskProgress submission={submission} activeRequestId={view.activeRequestId} messages={view.requestMessages} progress={requestProgress} runs={activeRuns}
+  const progressCard = (compact = false) => <TaskProgress submission={submission} activeRequestId={view.activeRequestId} messages={view.requestMessages} progress={requestProgress} runs={activeRuns} editStatus={editStatus?.conversation === conversationId ? editStatus.label : ""}
     contextStatus={contextNote} works={view.works} disconnected={streamDisconnected} compact={compact} showIdle={workMode && !!view.conversation.id} onStop={stopActive} onOpenRun={runId => void openRun(runId)} onOpenWork={selectWork}
     onOpenChat={() => { showChat(); if (view.windowAnchor) navigate(`/agent/${conversationId}`); }} />;
   // 空工作区不提供"聚焦审片"：没有可聚焦的内容时按钮只是噪音；已进入聚焦态则保留以便退回。
@@ -2360,18 +2451,18 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       <button type="button" aria-label="新建对话" title="新建对话" onClick={() => void createConversation()}><Plus /><span className="agent-rail-label">新建</span></button>
       <button type="button" ref={chatToggle} aria-label={page === "chat" && compactWork ? (chatDrawer ? "收起对话" : chatUnread ? "展开对话（有新回复）" : "展开对话") : page === "chat" ? (sidebarHidden || focusPreview ? "展开会话列表" : "收起会话列表") : "返回当前对话"} title={page === "chat" ? "会话列表" : "返回当前对话"}
         aria-current={page === "chat" ? "page" : undefined} aria-expanded={compactWork ? chatDrawer : !sidebarHidden && !focusPreview}
-        onClick={() => { if (page === "chat" && compactWork) { if (chatDrawer) closeChat(); else showChat(); } else if (page !== "chat" || focusPreview) { setPage("chat"); chatPanel.current?.expand(); setFocusPreview(false); } else toggleSidebar(chatToggle.current); }}>{page === "chat" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<MessageSquare />{chatUnread && chatHidden ? <span className="agent-rail-dot" aria-hidden="true" /> : null}<span className="agent-rail-label">对话</span></button>
-      <button type="button" aria-label="打开作品库" title="作品库" aria-current={page === "library" ? "page" : undefined} onClick={() => setPage("library")}>{page === "library" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<Film /><span className="agent-rail-label">作品库</span></button>
-      <div className="agent-rail-bottom">{canManage ? <><button type="button" aria-label="打开模型配置" title="模型配置" aria-current={page === "models" ? "page" : undefined} onClick={() => setPage("models")}>{page === "models" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<Cpu /><span className="agent-rail-label">模型</span></button>
-        <button type="button" aria-label="打开免费服务" title="免费服务" aria-current={page === "services" ? "page" : undefined} onClick={() => setPage("services")}>{page === "services" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<PlugZap /><span className="agent-rail-label">免费服务</span></button>
-        <button type="button" aria-label="打开 Skill 管理" title="Skill 管理" aria-current={page === "skills" ? "page" : undefined} onClick={() => setPage("skills")}>{page === "skills" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<Sparkles /><span className="agent-rail-label">技能</span></button></> : null}
+        onClick={() => { if (page === "chat" && compactWork) { if (chatDrawer) closeChat(); else showChat(); } else if (page !== "chat" || focusPreview) { setPage("chat"); chatPanel.current?.expand(); setFocusPreview(false); } else toggleSidebar(chatToggle.current); }}>{page === "chat" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<MessageSquare />{chatUnread && chatHidden ? <span className="agent-rail-dot" aria-hidden="true" /> : null}<span className="agent-rail-label">对话</span></button>
+      <button type="button" aria-label="打开作品库" title="作品库" aria-current={page === "library" ? "page" : undefined} onClick={() => setPage("library")}>{page === "library" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Film /><span className="agent-rail-label">作品库</span></button>
+      <div className="agent-rail-bottom">{canManage ? <><button type="button" aria-label="打开模型配置" title="模型配置" aria-current={page === "models" ? "page" : undefined} onClick={() => setPage("models")}>{page === "models" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Cpu /><span className="agent-rail-label">模型</span></button>
+        <button type="button" aria-label="打开免费服务" title="免费服务" aria-current={page === "services" ? "page" : undefined} onClick={() => setPage("services")}>{page === "services" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<PlugZap /><span className="agent-rail-label">免费服务</span></button>
+        <button type="button" aria-label="打开 Skill 管理" title="Skill 管理" aria-current={page === "skills" ? "page" : undefined} onClick={() => setPage("skills")}>{page === "skills" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Sparkles /><span className="agent-rail-label">技能</span></button></> : null}
         <button type="button" className="agent-theme-toggle" aria-label={theme === "dark" ? "切换到亮色模式" : "切换到深色模式"} title={theme === "dark" ? "切换到亮色模式" : "切换到深色模式"} onClick={toggleTheme}>{theme === "dark" ? <Sun /> : <Moon />}<span className="agent-rail-label">{theme === "dark" ? "亮色" : "暗房"}</span></button>
-        <button type="button" aria-label="打开个人设置" title="个人设置" aria-current={page === "profile" ? "page" : undefined} onClick={() => setPage("profile")}>{page === "profile" ? <motion.span layoutId="agent-rail-pill" className="agent-rail-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<UserRound /><span className="agent-rail-label">我的</span></button></div>
+        <button type="button" aria-label="打开个人设置" title="个人设置" aria-current={page === "profile" ? "page" : undefined} onClick={() => setPage("profile")}>{page === "profile" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<UserRound /><span className="agent-rail-label">我的</span></button></div>
     </nav>
     <aside className="agent-side">
       <div className="agent-brand"><span className="agent-brand-mark">F</span><div><span className="agent-brand-name">帧间 <em>Frame</em></span><span className="agent-brand-caption">AI VIDEO STUDIO</span></div></div>
       <button className="agent-new-chat" type="button" aria-label="＋ 新的会话" onClick={() => void createConversation()}><Plus />新对话</button>
-      <label className="agent-side-search"><Search aria-hidden="true" /><input type="search" aria-label="搜索对话" placeholder="搜索对话…" value={conversationQuery} onChange={event => setConversationQuery(event.target.value)} />{conversationQuery ? <button type="button" aria-label="清除对话搜索" onClick={() => setConversationQuery("")}><X /></button> : null}</label>
+      <label className="agent-side-search"><Search aria-hidden="true" /><input type="search" aria-label="搜索对话" placeholder="搜索标题…" title="搜索标题" value={conversationQuery} onChange={event => setConversationQuery(event.target.value)} />{conversationQuery ? <button type="button" aria-label="清除对话搜索" onClick={() => setConversationQuery("")}><X /></button> : null}</label>
       <span className="agent-nav-label">对话{conversations.length ? ` · ${conversations.length}` : ""}</span>
       <nav className="agent-conversation-list" aria-label="会话列表">{conversations
         .filter(conversation => !conversationQuery.trim() || conversation.title.toLowerCase().includes(conversationQuery.trim().toLowerCase()))
@@ -2427,6 +2518,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {view.olderCursor ? <button className="agent-load-older" type="button" onClick={() => void loadOlder()}>加载更早的消息</button> : null}
               {!sortedMessages.length ? (conversationLoading ? <ConversationSkeleton /> : <FrameWelcome simulated={isSimulated} onChoose={text => { updateDraftText(text); composerInput.current?.focus(); }} />) : null}
               {historyRows}
+              {conversationId && view.works.some(work => work.editJobId) && !view.windowAnchor && <Suspense fallback={null}><EditSuggestions key={conversationId} conversation={conversationId} onStatus={setEditStatus}
+                revision={view.works.filter(work => work.editJobId).map(work => `${work.id}:${work.revision}`).join(",")} artifacts={view.artifacts} revisions={revisionCache} runs={view.runs} openArtifact={openArtifact} openRun={openRun} /></Suspense>}
               {visibleContextNote ? <div className="agent-context-note" role="status" data-phase={visibleContextNote.phase} data-testid="context-status">{contextNoteText}</div> : null}
               {visibleDrafts.map(visibleDraft => <div key={visibleDraft.draftId} className="agent-message assistant draft" data-testid="artifact-draft" aria-live="polite">
                 <span className="agent-assistant-avatar">F</span>
@@ -2448,9 +2541,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onDragOver={event => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; setFileHover(true); } }}
               onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFileHover(false); }}
               onDrop={event => { setFileHover(false); if (event.dataTransfer.files.length) { event.preventDefault(); attachFiles(Array.from(event.dataTransfer.files)); } }}
-              onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); attachFiles(Array.from(event.clipboardData.files)); } }}>
+              onPaste={event => {
+                const pending = creatingConversation.current;
+                if (pending && !event.clipboardData.files.length) {
+                  event.preventDefault();
+                  rememberTransfer({ ...pending, text: pending.text + event.clipboardData.getData("text/plain") });
+                }
+                if (event.clipboardData.files.length) { event.preventDefault(); attachFiles(Array.from(event.clipboardData.files)); } }}>
+              {transition && <p role="status" className="agent-config-note">正在新建对话，输入暂存，绑定后才能上传或发送。{transition.files.length > 0 && `已暂存 ${transition.files.length} 个文件。`}</p>}
+              {recovery && <p className="agent-config-note">新对话尚未完成。刷新后请重选本地文件。{recovery.text && <span>暂存内容「{recovery.text}」</span>}
+                <button type="button" onClick={() => void createConversation(recovery)}>恢复新对话草稿</button>
+                <button type="button" onClick={() => { setRecovery(null); forgetTransfer(); }}>放弃暂存</button></p>}
               {skillNotice ? <p className="agent-config-note" role="status">{skillNotice}</p> : null}
               {skillMutation && canManage ? <p className="agent-config-note" role="status">Skill 目录正在更新，聊天草稿已保留。<button type="button" className="agent-text-link" onClick={() => setPage("skills")}>查看进度</button></p> : null}
+              {!transition && <>
               {currentDraft.proposalId ? <div className="agent-target-chip"><span>回复《{view.proposals.find(p => p.id === currentDraft.proposalId)?.spec.title ?? "已选提案"}》 · 制作请发送「确认制作」，也可继续讨论</span><button type="button" onClick={() => updateDraft({ proposalId: null, proposalDigest: null })} aria-label="清除提案引用"><X /></button></div> : null}
               {currentDraft.targetArtifactId ? <div className="agent-target-chip">针对：{targetWorkTitle ? `${targetWorkTitle} · ` : ""}{view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}{currentDraft.targetSegment ? " · 片段" : ""}<button type="button" onClick={unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
               {currentDraft.librarySelections?.length ? <div className="agent-library-chips">
@@ -2482,14 +2586,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 <span>已预约：素材上传完成后自动发送本条消息。</span>
                 <button type="button" className="agent-text-link" onClick={() => disarmAutoSend(draftId)}>取消自动发送</button>
               </div> : null}
-              {matchedSlashSkills.length ? <motion.div className="agent-slash-menu" role="listbox" aria-label="快捷选择 Skill" initial={{ y: 6, scale: 0.985 }} animate={{ y: 0, scale: 1 }} transition={{ type: "spring", stiffness: 520, damping: 36 }}>
+              {matchedSlashSkills.length ? <div className="agent-slash-menu" role="listbox" aria-label="快捷选择 Skill">
                 <div className="agent-slash-header"><span>指定本轮 Skill</span><small>↑↓ 选择 · Enter 确认 · Esc 关闭</small></div>
                 {matchedSlashSkills.map((skill, index) => <button key={skill.id} type="button" role="option" aria-selected={index === activeSlashIndex} className={`agent-slash-option${skillId === skill.id ? " active" : ""}${index === activeSlashIndex ? " highlighted" : ""}`} onMouseEnter={() => setSlashIndex(index)} onMouseDown={event => event.preventDefault()} onClick={() => selectSlashSkill(skill.id)}>
                   <Sparkles aria-hidden="true" /><strong>{skill.name}</strong><small>{skill.id}</small>
                 </button>)}
-              </motion.div> : null}
+              </div> : null}
+              </>}
               <div className="agent-composer-card">
-                <textarea ref={composerInput} value={currentDraft.text} onBeforeInput={event => {
+                <textarea ref={composerInput} readOnly={!!transition} value={transition?.text ?? currentDraft.text}
+                  onCompositionEnd={event => {
+                    const pending = creatingConversation.current;
+                    if (pending && event.data) rememberTransfer({ ...pending, text: pending.text + event.data });
+                  }} onBeforeInput={event => {
                   const native = event.nativeEvent as InputEvent;
                   if (suppressNextNewline.current && (native.inputType === "insertLineBreak" || native.data === "\n" || native.data === "\r")) {
                     event.preventDefault();
@@ -2503,10 +2612,21 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   suppressNextNewline.current = false;
                   setSlashIndex(0);
                   setSlashDismissedText(null);
-                  updateDraftText(event.target.value);
+                  const pending = creatingConversation.current;
+                  if (pending) rememberTransfer({ ...pending, text: event.target.value });
+                  else updateDraftText(event.target.value);
                 }} onKeyDown={event => {
                   suppressNextNewline.current = false;
                   if (event.nativeEvent.isComposing) return;
+                  const pending = creatingConversation.current;
+                  if (pending) {
+                    if (event.key === "Enter") event.preventDefault();
+                    if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key.length === 1 || event.key === "Backspace")) {
+                      event.preventDefault();
+                      rememberTransfer({ ...pending, text: event.key === "Backspace" ? pending.text.slice(0, -1) : pending.text + event.key });
+                    }
+                    return;
+                  }
                   if (matchedSlashSkills.length > 0) {
                     if (event.key === "ArrowDown") { event.preventDefault(); setSlashIndex((activeSlashIndex + 1) % matchedSlashSkills.length); return; }
                     if (event.key === "ArrowUp") { event.preventDefault(); setSlashIndex((activeSlashIndex - 1 + matchedSlashSkills.length) % matchedSlashSkills.length); return; }
@@ -2515,14 +2635,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   }
                   if (canSend && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
                 }} placeholder="输入创作想法，或键入 / 快速指定 Skill…" aria-label="消息输入" aria-describedby="agent-composer-hint" />
-                <div className="agent-composer-tools"><label className="agent-skill-selector"><Sparkles /><select aria-label="指定 Skill" disabled={!!currentDraft.proposalId || Boolean(skillMutation)} value={skillId ?? ""} onChange={event => { setSkillId(event.target.value || null); setSkillNotice(""); }}><option value="">Skill · 自动选择</option>{bootstrap?.skills.map(skill => <option key={skill.id} value={skill.id}>{skill.name}</option>)}</select></label>
-                  <div className="agent-composer-pickers"><button type="button" className="agent-library-picker-trigger" aria-label="从作品库选择" title="从作品库选择素材或制作文件" disabled={Boolean(skillMutation)} ref={libraryPickerTrigger} onClick={() => { setSkillNotice(""); setLibraryPickerOpen(true); }}><Film aria-hidden="true" />作品库</button>
-                  <input type="file" ref={filePicker} hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.webm,.mp3,.wav" aria-label="选择本地素材"
+                <div className="agent-composer-tools"><label className="agent-skill-selector"><Sparkles /><select aria-label="指定 Skill" disabled={!!transition || !!currentDraft.proposalId || Boolean(skillMutation)} value={skillId ?? ""} onChange={event => { setSkillId(event.target.value || null); setSkillNotice(""); }}><option value="">Skill · 自动选择</option>{bootstrap?.skills.map(skill => <option key={skill.id} value={skill.id}>{skill.name}</option>)}</select></label>
+                  <div className="agent-composer-pickers"><button type="button" className="agent-library-picker-trigger" aria-label="从作品库选择" title="从作品库选择素材或制作文件" disabled={!!transition || Boolean(skillMutation)} ref={libraryPickerTrigger} onClick={() => { setSkillNotice(""); setLibraryPickerOpen(true); }}><Film aria-hidden="true" />作品库</button>
+                  <input key={`choose-${composerToken}-${routeToken}`} type="file" ref={filePicker} hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav" aria-label="选择本地素材"
                     onChange={event => { if (event.target.files) attachFiles(Array.from(event.target.files)); event.target.value = ""; }} />
-                  <input type="file" ref={recoveryFilePicker} hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.webm,.mp3,.wav" aria-label="选择原文件继续上传"
+                  <input key={`recover-${composerToken}-${routeToken}`} type="file" ref={recoveryFilePicker} hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav" aria-label="选择原文件继续上传"
                     onChange={event => { const file = event.target.files?.[0]; if (file) void resumeWithFile(file); event.target.value = ""; }} />
                   <button type="button" className="agent-library-picker-trigger" aria-label="上传素材" title="上传素材，也可拖入文件或粘贴截图"
-                    disabled={sendingNow} onClick={() => filePicker.current?.click()}><Paperclip aria-hidden="true" />上传素材</button></div>
+                    disabled={!!transition || sendingNow} onClick={() => filePicker.current?.click()}><Paperclip aria-hidden="true" />上传素材</button></div>
                   {(() => {
                     const canAutoSendWhileUploading = onlyUploadingPending && Boolean(currentDraft.text.trim() || readyUploads.length);
                     const sendLabel = canAutoSendWhileUploading
@@ -2531,7 +2651,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     const sendTitle = canAutoSendWhileUploading
                       ? (autoSendArmed ? "素材上传完成后将自动发送" : "先预约，素材上传完成后自动发送")
                       : view.activeRequestId ? "等待当前请求完成后处理" : "发送";
-                    const sendDisabled = !canSend
+                    const sendDisabled = !!transition || !canSend
                       || Boolean(skillMutation)
                       || choices === null
                       || hasPendingRecovery
@@ -2540,7 +2660,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                       || (canAutoSendWhileUploading && autoSendArmed)
                       || sendingNow
                       || blocksCurrentDraft;
-                    return <div className="agent-send-actions">{view.activeRequestId ? <button type="button" disabled={!!currentDraft.proposalId || Boolean(skillMutation) || !currentDraft.text.trim() || sendingNow || Boolean(pendingForComposer)} onClick={() => void sendMessage("steer")} title={activeWork ? `补充正在处理的「${activeWork.title}」` : "补充当前正在处理的请求"}>{activeWork ? `补充「${activeWork.title}」` : "补充当前请求"}</button> : null}<button className="agent-send" data-queued={Boolean(view.activeRequestId || canAutoSendWhileUploading) || undefined} type="button" aria-label={sendLabel} title={sendTitle} onClick={() => void sendMessage()} disabled={sendDisabled}>{canAutoSendWhileUploading ? <span>{autoSendArmed ? "待上传" : "传完发"}</span> : view.activeRequestId ? <span>排队</span> : null}<ArrowUp /></button></div>;
+                    return <div className="agent-send-actions">{view.activeRequestId ? <button type="button" disabled={!!transition || !!currentDraft.proposalId || Boolean(skillMutation) || !currentDraft.text.trim() || sendingNow || Boolean(pendingForComposer)} onClick={() => void sendMessage("steer")} title={activeWork ? `补充正在处理的「${activeWork.title}」` : "补充当前正在处理的请求"}>{activeWork ? `补充「${activeWork.title}」` : "补充当前请求"}</button> : null}<button className="agent-send" data-queued={Boolean(view.activeRequestId || canAutoSendWhileUploading) || undefined} type="button" aria-label={sendLabel} title={sendTitle} onClick={() => void sendMessage()} disabled={sendDisabled}>{canAutoSendWhileUploading ? <span>{autoSendArmed ? "待上传" : "传完发"}</span> : view.activeRequestId ? <span>排队</span> : null}<ArrowUp /></button></div>;
                   })()}
                 </div>
               </div>
@@ -2561,7 +2681,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 })() : null}
                 <span id="agent-composer-hint" className="agent-composer-hint">{choices === null ? "无法读取附件草稿 · 请恢复浏览器本地存储后重试" : hasPendingRecovery ? "有待核对的上传素材 · 选择原文件继续或移除后发送 · Shift + Enter 换行" : onlyUploadingPending ? (autoSendArmed ? "素材上传完成后自动发送 · Shift + Enter 换行" : "素材上传中 · Enter 传完后自动发送 · Shift + Enter 换行") : `Enter ${view.activeRequestId ? "排队发送" : "发送"} · Shift + Enter 换行`}</span>
               </div> : <div id="agent-composer-hint" className="agent-config-note" role="status">{canManage ? <>可以先写草稿，发送前请<button className="agent-text-link" type="button" onClick={() => setPage("models")}>配置文本模型</button>。</> : bootstrap ? "可以先写草稿，请联系管理员配置文本模型后发送。" : "可以先写草稿。"}</div>}
-              {pendingForComposer && !sendingNow ? <button type="button" className="agent-retry-send" onClick={() => void sendMessage("new", true)}>重试上次发送（保留原请求）</button> : null}
+              {!transition && pendingForComposer && !sendingNow ? <button type="button" className="agent-retry-send" onClick={() => void sendMessage("new", true)}>重试上次发送（保留原请求）</button> : null}
             </footer>
           </section>
         </Panel>
@@ -2765,7 +2885,7 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
       </div> : null}
       {message.uploads?.length ? <Suspense fallback={null}><UploadChips attachments={message.uploads} onOpen={onOpenArtifact} /></Suspense> : null}
       {message.librarySelections.length ? <div className="agent-library-chips">
-        {message.librarySelections.map((selection, index) => <span className="agent-library-chip" key={index}>作品库 · {selection.source.kind === "project_file" ? selection.source.relativePath : "素材"}</span>)}
+        {message.librarySelections.map((selection, index) => <span className="agent-library-chip" key={index}>作品库 · {selection.source.kind === "project_file" ? selection.source.relativePath : selection.source.kind === "finalized_video" ? "定稿成片" : "素材"}</span>)}
       </div> : null}
       {message.state !== "completed" ? <span className="agent-message-state">{{ queued: "已排队", running: "处理中", failed: "未完成", stopped: "已停止" }[message.state]}</span> : null}
       <div className="agent-references">{message.references.artifacts.map(reference => {
@@ -2788,7 +2908,7 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
       })}</div>
       {message.references.proposalIds.map(id => {
         const proposal = proposals.find(item => item.id === id);
-        return proposal ? <ProposalCard key={id} budgetRemaining={budgetRemaining} poolModels={poolModels} onRebind={onRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAccept} onReply={onReply} busy={accepting.includes(id)} rebinding={rebindingIds?.includes(id) ?? false} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} /> : unavailable(`proposal:${id}`, "制作提案");
+        return proposal ? <Suspense key={id} fallback={<span role="status">{proposal.acceptanceBlocker ? proposal.acceptanceBlocker.message : "正在加载制作提案…"}</span>}><ProposalCard budgetRemaining={budgetRemaining} poolModels={poolModels} onRebind={onRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAccept} onReply={onReply} busy={accepting.includes(id)} rebinding={rebindingIds?.includes(id) ?? false} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} /></Suspense> : unavailable(`proposal:${id}`, "制作提案");
       })}
     </div>
   </div>;
