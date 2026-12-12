@@ -37,6 +37,7 @@ import {
   withZeroCostBilling,
 } from "./media-port-support.js";
 import {
+  copySilentVideo,
   InvalidAudioOutput,
   InvalidImageFile,
   InvalidVideoFile,
@@ -1092,7 +1093,8 @@ export class FlowMediaPort implements MediaExecutionPort {
       return this.observations.unstableUnknown(
         query.attemptId,
         taskId,
-        codeDetail ? `Flow 任务结果尚未核实（${codeDetail}）；保留原任务号继续查询，绝不重新提交。` : "Flow 任务结果尚未核实；保留原任务号继续查询，绝不重新提交。",
+        reply.code === "MEDIA_UNAVAILABLE" ? "Flow 暂时还取不到成品，正在查询原任务。可以继续聊天，无需重新生成。"
+          : codeDetail ? `Flow 任务结果尚未核实（${codeDetail}）；保留原任务号继续查询，绝不重新提交。` : "Flow 任务结果尚未核实；保留原任务号继续查询，绝不重新提交。",
       );
     }
 
@@ -1200,6 +1202,7 @@ export class FlowMediaPort implements MediaExecutionPort {
 
       let mimeType: "video/mp4" | "video/webm" | "audio/mpeg" | "audio/wav";
       let durationMs: number;
+      let stripSound = false;
       let usageMediaFacts: { durationMs: number; width?: number; height?: number; resolution?: string };
 
       try {
@@ -1220,6 +1223,7 @@ export class FlowMediaPort implements MediaExecutionPort {
             return failNonCompliant(
               `容器时长 ${facts.durationMs} ms 与冻结时长 ${durationSeconds} 秒不符。`);
           }
+          stripSound = op.parameters.audioMode === "none" && facts.hasAudio;
           if (op.parameters.audioMode === "native") {
             const audioIssue = audioModeMismatch(facts, "native");
             if (audioIssue) return failNonCompliant(audioIssue);
@@ -1258,28 +1262,52 @@ export class FlowMediaPort implements MediaExecutionPort {
       }
 
       const usage = flowUsageFrom(expectedChannel, quote, reply, usageMediaFacts);
-      const run = runRow(this.db, query.runId);
-      const blob = this.blobs.withRegistration(run.owner_id, run.conversation_id, register => {
-        const stored = register(prepared, mimeType, durationMs);
-        recordAttemptOutput(this.db, this.clock(), query.attemptId, {
-          ...(query.providerTaskId ? { providerTaskId: query.providerTaskId } : {}),
-          blobId: stored.id,
-          digest: stored.digest,
-          usage,
+      const commitOutput = (file: typeof prepared, outputDuration: number): ExecutionObservation => {
+        const run = runRow(this.db, query.runId);
+        const blob = this.blobs.withRegistration(run.owner_id, run.conversation_id, register => {
+          const stored = register(file, mimeType, outputDuration);
+          recordAttemptOutput(this.db, this.clock(), query.attemptId, {
+            ...(query.providerTaskId ? { providerTaskId: query.providerTaskId } : {}),
+            blobId: stored.id,
+            digest: stored.digest,
+            usage,
+          });
+          return stored;
         });
-        return stored;
-      });
-      return {
-        ...this.observations.deterministicSucceeded(
-          query.attemptId,
-          query.providerTaskId,
-          blob.id,
-          blob.digest,
-          mimeType,
-          op.kind === "music" ? "Flow Music 音乐已全量校验并解码入库。" : "Flow 视频已全量校验并探测入库。",
-        ),
-        usage,
+        return {
+          ...this.observations.deterministicSucceeded(
+            query.attemptId,
+            query.providerTaskId,
+            blob.id,
+            blob.digest,
+            mimeType,
+            op.kind === "music" ? "Flow Music 音乐已全量校验并解码入库。" : "Flow 视频已全量校验并探测入库。",
+          ),
+          usage,
+        };
       };
+      if (!stripSound || op.kind !== "video") return commitOutput(prepared, durationMs);
+
+      // 会员网页可能始终返回带声音的文件。原始回执与用量不变，交付文件按冻结要求单独验收、登记。
+      return this.blobs.withStagingDirectory(async directory => {
+        const target = path.join(directory, mimeType === "video/webm" ? "silent.webm" : "silent.mp4");
+        let silent;
+        try {
+          silent = await copySilentVideo(prepared.file, target);
+        } catch (error) {
+          if (error instanceof InvalidVideoFile) return failNonCompliant(error.message);
+          return this.observations.unstableUnknown(query.attemptId, query.providerTaskId,
+            "本地无声封装暂未完成，将用已下载文件继续处理，不重复生成。");
+        }
+        const audioIssue = audioModeMismatch(silent, "none");
+        if (audioIssue) return failNonCompliant(audioIssue);
+        const durationIssue = durationMismatch(silent, op.parameters.durationSeconds);
+        if (durationIssue) return failNonCompliant(durationIssue);
+        if (silent.mimeType !== mimeType || silent.width !== usageMediaFacts.width || silent.height !== usageMediaFacts.height
+            || (silent.displayWidth ?? silent.width) !== silent.width || (silent.displayHeight ?? silent.height) !== silent.height)
+          return failNonCompliant("无声封装后的画面规格与原片不符。");
+        return commitOutput(await this.blobs.prepareFile(target), silent.durationMs);
+      });
     });
   }
 

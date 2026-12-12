@@ -7,6 +7,38 @@ import { setStudioTheme } from "../src/client/theme.js";
 import LoginScreen from "../src/client/components/LoginScreen.js";
 import { agentStorageKey, loadDraftText, saveComposerDraft } from "../src/client/agent/workspace-state.js";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
+import { FrameEmptyPreview } from "../src/client/agent/FramePresentation.js";
+import { TaskProgress } from "../src/client/agent/TaskProgress.js";
+
+it("作品区键盘和拖入只交给原输入框，切换中不接收素材", async () => {
+  const attach = vi.fn();
+  const { container, rerender } = render(<FrameEmptyPreview onAttach={attach} />);
+  const choose = screen.getByRole("button", { name: "选择素材" });
+  choose.focus();
+  await userEvent.keyboard("{Enter}");
+  expect(attach).toHaveBeenCalledWith();
+  const dataTransfer = { files: [new File(["clip"], "test.mov")], types: ["Files"] };
+  fireEvent.dragOver(container.firstElementChild!, { dataTransfer });
+  expect(screen.getByText("松开，添加到当前对话")).toBeInTheDocument();
+  fireEvent.drop(container.firstElementChild!, { dataTransfer });
+  expect(attach).toHaveBeenLastCalledWith(dataTransfer.files);
+  rerender(<FrameEmptyPreview onAttach={attach} files={1} disabled />);
+  fireEvent.drop(container.firstElementChild!, { dataTransfer });
+  expect(attach).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("已选择 1 件素材")).toBeInTheDocument();
+});
+
+it("等待模型与失去同步分开显示，待确认时提供查看选段入口", () => {
+  const common = { runs:[], messages:[], onOpenWork:vi.fn(), onOpenRun:vi.fn(), onStop:vi.fn(), onOpenEdit:vi.fn() };
+  const waiting = { requestId:"req", sequence:1, phase:"thinking" as const, label:"等待模型响应", updatedAt:new Date(Date.now()-10000).toISOString() };
+  const { rerender } = render(<TaskProgress {...common} activeRequestId="req" progress={waiting} />);
+  expect(screen.getByText(/这次响应较慢/)).toBeInTheDocument();
+  rerender(<TaskProgress {...common} activeRequestId="req" progress={waiting} disconnected />);
+  expect(screen.queryByText(/这次响应较慢/)).toBeNull();
+  rerender(<TaskProgress {...common} activeRequestId={null} progress={null} editStatus="选段等待确认" />);
+  fireEvent.click(screen.getByRole("button",{name:"查看选段"}));
+  expect(common.onOpenEdit).toHaveBeenCalledTimes(1);
+});
 import { WorkLibrary } from "../src/client/agent/WorkLibrary.js";
 import type { Bootstrap, Conversation, LibraryVideo, Snapshot } from "../src/shared/agent/generated/contracts.js";
 

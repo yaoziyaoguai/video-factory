@@ -111,6 +111,7 @@ export interface ConversationSession {
 }
 
 export interface PiTurnDiagnosticHooks {
+  hasWork?: () => boolean;
   onContextReady?: () => void;
   onProviderRequest?: () => void;
   onProviderResponse?: (status: number) => void;
@@ -263,7 +264,7 @@ export class PiRuntimeHost {
             return { ...payload, tools: [...(payload.tools ?? []), { type: "web_search" }] };
           }
           if (ctx.model?.api === "google-generative-ai") {
-            return patchGoogleProviderPayload(event.payload as Record<string, unknown>);
+            return patchGoogleProviderPayload(event.payload as Record<string, unknown>, turnHooks?.hasWork?.());
           }
         });
         pi.on("after_provider_response", event => {
@@ -578,7 +579,7 @@ function hasStructuredUnion(node: unknown): boolean {
  * 3) 当工具集含多分支对象联合（deliver_artifacts/prepare_production/render_project）时，
  *    将 Pi 因个别原生工具误抬升的全局 VALIDATED 模式降回 AUTO，避免受限解码器触发 MALFORMED_FUNCTION_CALL。
  */
-export function patchGoogleProviderPayload(payload: Record<string, unknown>): Record<string, unknown> | undefined {
+export function patchGoogleProviderPayload(payload: Record<string, unknown>, hasWork = true): Record<string, unknown> | undefined {
   let changed = false;
   let nextContents = payload.contents;
   if (Array.isArray(payload.contents)) {
@@ -605,7 +606,13 @@ export function patchGoogleProviderPayload(payload: Record<string, unknown>): Re
     let containsStructuredUnion = false;
     const tools = (nextConfig.tools as Array<Record<string, unknown>>).map(group => {
       if (!group || typeof group !== "object" || !Array.isArray(group.functionDeclarations)) return group;
-      const functionDeclarations = (group.functionDeclarations as Array<Record<string, unknown>>).map(decl => {
+      // 这两个工具必须引用当前会话已创建的作品。创建后的下一轮立即恢复完整定义。
+      const declarations = group.functionDeclarations as Array<Record<string, unknown>>;
+      const available = !hasWork && declarations.some(d => d?.name === "start_work")
+        ? declarations.filter(d => d?.name !== "publish_project" && d?.name !== "render_project")
+        : declarations;
+      if (available.length !== declarations.length) toolsChanged = true;
+      const functionDeclarations = available.map(decl => {
         if (!decl || typeof decl !== "object" || !("parametersJsonSchema" in decl) || decl.parametersJsonSchema === undefined) {
           return decl;
         }

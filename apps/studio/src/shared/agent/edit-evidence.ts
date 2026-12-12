@@ -88,6 +88,10 @@ function relevance(requirement: string, text: string) {
   if (requirement === "条件") return Number(condition.test(text));
   const query = searchText(requirement);
   if (!query) return 0;
+  // 类别词不一定在原句里出现。这里只定位明确的携带提醒，不能把“上次带了…”当成本次要求。
+  if (/^(?:(?:要|需要?|应该|必须|务必)?(?:携带|带上?|准备|自备)的?(?:物品|装备|东西|用品)|必备(?:物品|装备|用品))$/u.test(query)) {
+    return Number(/^(?:大家|各位|出发前|当天)?(?:请|记得|别忘了|务必|需要|必须|要)(?:大家)?(?:随身)?(?:带上?|携带|自备).+/u.test(text));
+  }
   if (/^\d/u.test(query)) {
     for (let i = text.indexOf(query); i !== -1; i = text.indexOf(query, i + 1)) {
       if (i && /[\d点]/u.test(text[i-1]!)) continue;

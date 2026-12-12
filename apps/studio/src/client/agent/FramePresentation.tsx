@@ -1,4 +1,5 @@
-import { ChevronRight, FileText, Film, Image, AudioLines, Sparkles } from "lucide-react";
+import { useState } from "react";
+import { ChevronRight, FileText, Film, Image, AudioLines, Sparkles, MessageCircle, Scissors, Upload } from "lucide-react";
 import type { ArtifactHead } from "./api.js";
 import type { Work } from "../../shared/agent/generated/contracts.js";
 
@@ -33,9 +34,9 @@ export function FrameWelcome({ simulated = false, onChoose }: { simulated?: bool
   return <div className="agent-welcome">
     <span className="agent-intro-mark"><Sparkles aria-hidden="true" /></span>
     <h2>今天，想一起做些什么？</h2>
-    <p>聊想法、看作品、改一改。<br />事情可以一件件来，也可以交错着做。</p>
+    <p>说说想法，或者发来素材，告诉我怎么剪。</p>
     <div className="agent-examples">{examples.map((text, index) => <button type="button" key={text} onClick={() => onChoose(text)}>
-      <span className="agent-example-index" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+      <span className="agent-example-index" aria-hidden="true">{index === 0 ? <MessageCircle /> : index === 1 ? <FileText /> : <Scissors />}</span>
       <span>{text}</span><ChevronRight aria-hidden="true" />
     </button>)}</div>
   </div>;
@@ -59,33 +60,51 @@ export function StageSkeleton() {
   </div>;
 }
 
-// 空态时间线监视舱：三帧现代分镜与音画波形示意（零点阵背景、零复古纸边）。
-export function FrameEmptyPreview() {
-  return <div className="agent-empty-workspace">
-    <div className="agent-empty-visual" aria-hidden="true">
-      <svg className="agent-contact-sheet" viewBox="0 0 360 118">
-        <rect className="sheet-base" x="2" y="2" width="356" height="114" rx="12" />
-        <g className="sheet-frame">
-          <rect x="16" y="18" width="100" height="56" rx="5" />
-          <path className="sheet-glyph" d="M26 32h72M26 44h52M26 56h64" />
-          <text x="16" y="92">01 · SCRIPT</text>
-        </g>
-        <g className="sheet-frame">
-          <rect x="130" y="18" width="100" height="56" rx="5" />
-          <path className="sheet-glyph" d="M130 56h100" />
-          <circle className="sheet-glyph" cx="208" cy="32" r="5" />
-          <rect className="sheet-subject" x="148" y="34" width="28" height="18" rx="3" />
-          <text x="130" y="92">02 · SCENE</text>
-        </g>
-        <g className="sheet-frame">
-          <rect x="244" y="18" width="100" height="56" rx="5" />
-          <path className="sheet-glyph" d="M254 58V42h7v16h7V32h7v26h7V45h7v13h7V30h7v28h7V43h7v15h7V36h7v22" />
-          <text x="244" y="92">03 · TIMELINE</text>
-        </g>
+const waveform = Array.from({ length: 89 }, (_, i) => {
+  const h = 1 + Math.abs(Math.sin(i * .41) * Math.cos(i * 1.39)) * 8;
+  return `M${19 + i * 4} ${(126-h).toFixed(1)}v${(2*h).toFixed(1)}`;
+}).join("");
+
+export function FrameEmptyPreview({ onAttach, files = 0, disabled }: {
+  onAttach?: (files?: File[]) => void; files?: number; disabled?: boolean;
+}) {
+  const [hover, setHover] = useState(false);
+  const active = hover && onAttach && !disabled;
+  return <div className="agent-empty-workspace" data-drop={active || undefined}
+    onDragOver={e => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = disabled || !onAttach ? "none" : "copy";
+      setHover(true);
+    }}
+    onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setHover(false); }}
+    onDrop={e => {
+      setHover(false);
+      if (!e.dataTransfer.files.length) return;
+      e.preventDefault();
+      if (!disabled) onAttach?.(Array.from(e.dataTransfer.files));
+    }}>
+    <svg className="agent-contact-sheet" viewBox="0 0 390 151" aria-hidden="true">
+      <rect x="1" y="1" width="388" height="149" rx="15" fill="#0b0d11" stroke="#303238" />
+      <path d="M16 17H375" stroke="#666c76" strokeWidth="5" strokeDasharray="1 8" />
+      <svg x="16" y="31" width="358" height="80" viewBox="0 0 358 80">
+        <rect width="358" height="80" fill="#434a54" />
+        <circle cx="221" cy="26" r="15" fill="#f4f5f7" />
+        <path d="M0 30 41 7 70 32 97 20 144 48 182 27 217 46 239 40 289 18 309 30 358 3V80H0" fill="#747c86" />
+        <path d="M0 10 65 48 97 37 162 58 195 47 220 53 275 36 298 40 358 20V80H0" fill="#2a3039" />
+        <path d="M0 58H358V80H0" fill="#606974" />
+        <path d="M213 60h17m-22 4h28m-19 4h10m-16 4h20" stroke="#dfe3e9" strokeLinecap="round" />
+        <path d="M0 33 27 51 106 66 29 73 4 80H0M358 39 300 61 247 67 304 72 327 80H358" fill="#11151b" />
+        <path d="M157 58h25l-5 5h-15zm14-2V35l-12 21z" fill="#fbfbfc" />
+        <path d="M112 0V80M246 0V80" stroke="#0b0d11" strokeWidth="5" />
       </svg>
-    </div>
-    <span className="agent-empty-divider" aria-hidden="true" />
-    <h2>聊着聊着，作品就有了形状。</h2>
-    <p>脚本、分析和不同的作品，都留在这里。</p>
+      <path d={waveform} stroke="#818895" strokeWidth="2" />
+      <g className="sheet-playhead"><path d="M185 10h10v7l-5 5-5-5z" fill="currentColor" /><path d="M190 20V139" stroke="currentColor" strokeWidth="1.5" /></g>
+    </svg>
+    <h2>{active ? "松开，添加到当前对话" : files ? `已选择 ${files} 件素材` : "有素材想剪？"}</h2>
+    {onAttach && !disabled ? <>
+      <p>{files ? "在对话里写下剪辑要求，发送后开始处理。" : "把视频、图片或音频拖到这里，也可以先聊想法。"}</p>
+      <button className="agent-stage-attach" type="button" onClick={() => onAttach()}><Upload aria-hidden="true" />{files ? "继续添加素材" : "选择素材"}</button>
+    </> : <p>脚本、片段和成片会显示在这里。</p>}
   </div>;
 }

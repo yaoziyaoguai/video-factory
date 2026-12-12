@@ -16,8 +16,8 @@ export function ActivityIndicator({ label }: { label: string }) {
   </span>;
 }
 
-export function TaskProgress({ editStatus, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenChat }: {
-  editStatus?: string; activeRequestId: string | null; messages: Message[]; progress: RequestProgress | null; runs: Run[]; works?: Work[];
+export function TaskProgress({ editStatus, onOpenEdit, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenChat }: {
+  editStatus?: string; onOpenEdit?: () => void; activeRequestId: string | null; messages: Message[]; progress: RequestProgress | null; runs: Run[]; works?: Work[];
   contextStatus?: ContextStatus | null; submission?: string | null;
   disconnected?: boolean; compact?: boolean; showIdle?: boolean; onStop: () => Promise<boolean>; onOpenRun: (runId: string) => void;
   onOpenWork: (workId: string) => void;
@@ -47,7 +47,9 @@ export function TaskProgress({ editStatus, submission, activeRequestId, messages
       <ActivityIndicator label={submission} /><span role="status">{submission}</span>
     </section>;
     if (disconnected) return <span className="agent-quiet-state" role="status"><WifiOff />进展暂未同步</span>;
-    if (editStatus) return <span className="agent-quiet-state" role="status">{editStatus}</span>;
+    if (editStatus) return <div className="agent-edit-status"><span role="status">{editStatus}</span>
+      {editStatus === "选段等待确认" && onOpenEdit && <button type="button" onClick={onOpenEdit}>查看选段<ChevronRight aria-hidden="true" /></button>}
+    </div>;
     const latest = messages.filter(message => message.role === "user" && message.requestId).at(-1);
     return latest && (latest.state === "failed" || latest.state === "stopped")
       ? <section className={`agent-task-progress${compact ? " compact" : ""}`} aria-label="本轮结果"><span role="status">{latest.state === "failed" ? "本轮未完成，消息已保留。" : "本轮已停止，已完成的内容保留。"}</span>{onOpenChat ? <button type="button" onClick={onOpenChat}>查看对话</button> : null}</section>
@@ -58,17 +60,21 @@ export function TaskProgress({ editStatus, submission, activeRequestId, messages
   const work = works.find(item => item.id === workId);
   const scope = work ? `「${work.title}」` : "";
   const compacting = contextStatus?.requestId === activeRequestId && contextStatus?.phase === "compacting";
+  const waiting = !disconnected && !stopping && !compacting && current?.phase === "thinking"
+    && current.label === "等待模型响应" && now - Date.parse(current.updatedAt) >= 8000;
   const label = disconnected ? "进展暂未同步" : stopping ? "正在停止本轮"
     : compacting ? "正在整理会话历史"
     : current ? current.phase === "tool_completed" ? `${scope}${current.label}已完成，正在处理下一步`
       : current.phase === "tool_failed" ? `${scope}${current.label}未完成，正在处理结果`
       : `正在${scope ? `为${scope}` : ""}${current.label}`
-    : activeRequestId ? "正在处理请求" : runs.length ? "后台制作中" : "等待开始";
+    : activeRequestId ? "正在处理请求" : runs.length === 1 && runs[0]?.state === "unknown" ? "正在核对原任务" : runs.length ? "后台制作中" : "等待开始";
   return <section className={`agent-task-progress${compact ? " compact" : ""}`} aria-label="当前进展" data-motion-paused={!visible || disconnected || undefined}>
     <details className="agent-task-disclosure" key={activeRequestId ?? "production"}>
       <summary className="agent-task-current" aria-label={label} title={label}>
       {disconnected ? <WifiOff /> : !activeRequestId ? <Clock3 /> : current?.phase === "tool_failed" ? <TriangleAlert /> : <ActivityIndicator label="Agent 正在执行" />}
-      <span className="agent-task-heading"><strong role="status">{label}</strong></span><ChevronDown className="agent-task-chevron" />
+      <span className="agent-task-heading"><strong role="status">{label}</strong>
+        {waiting && !compact && <small>这次响应较慢，可以继续输入，下一条将排队。</small>}
+      </span><ChevronDown className="agent-task-chevron" />
       </summary>
       <div className="agent-task-detail">
         {editStatus && <p>{editStatus}</p>}
@@ -98,7 +104,7 @@ export function TaskProgress({ editStatus, submission, activeRequestId, messages
     })}
       </div>
     </details>
-    <div className="agent-task-footer"><div className="agent-task-time">{active ? <span>已用时 <time>{elapsed(active.createdAt, now)}</time></span> : null}
+    <div className="agent-task-footer"><div className="agent-task-time">{!activeRequestId && runs.length === 1 && <time aria-label="提交后用时">{elapsed(runs[0]!.createdAt, now)}</time>}{active ? <span>已用时 <time>{elapsed(active.createdAt, now)}</time></span> : null}
       {current ? <span>最近进展 <time>{elapsed(current.updatedAt, now)}</time> 前</span> : null}
       {queued.length ? <span className="agent-task-queued-count">{queued.length} 条排队</span> : null}
     </div>

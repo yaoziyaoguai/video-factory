@@ -597,3 +597,15 @@ test("Google Gemini 工具 Schema 净化与 VALIDATED 降级：全量 19 个业�
   assert.equal((forcedAnyPayload?.config as { toolConfig?: { functionCallingConfig?: { mode?: string } } })?.toolConfig?.functionCallingConfig?.mode, "ANY");
 });
 
+
+test("空会话只延后强依赖作品的工程工具，创建作品后同一份工具载荷可以立即用于续轮", () => {
+  const declarations = ["start_work","deliver_artifacts","edit_video","publish_project","render_project","prepare_production"]
+    .map(name=>({name,parametersJsonSchema:{type:"object"}}));
+  const payload = { config:{tools:[{functionDeclarations:declarations}]} };
+  const names = (hasWork?: boolean) => (patchGoogleProviderPayload(payload,hasWork)!.config as typeof payload.config)
+    .tools[0]!.functionDeclarations.map(d=>d.name);
+  assert.deepEqual(names(false),["start_work","deliver_artifacts","edit_video","prepare_production"]);
+  assert.deepEqual(names(true),declarations.map(d=>d.name));
+  assert.deepEqual(names(),names(true));
+  assert.equal(payload.config.tools[0]!.functionDeclarations.length,6);
+});

@@ -514,6 +514,40 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     return { dir, runtime, flowClient, clock, prompts, ownerId, conversationId, spec };
   }
 
+  it("无声提案收到有声原片时保留原始摘要校验，只登记独立无声文件，不重复请求", async t => {
+    const { dir, runtime, flowClient, ownerId, conversationId, spec } = await offlineVideo(t);
+    const op = spec.operations[0];
+    assert.equal(op.kind, "video");
+    op.parameters.audioMode = "none";
+    const finalFile = path.join(dir, "with-sound.mp4");
+    const sha256 = await makeVideoFixture(finalFile);
+    let downloads = 0;
+    flowClient.downloadMedia = async () => {
+      downloads++;
+      return { finalFile, sha256, sizeBytes: statSync(finalFile).size, contentType: "video/mp4" };
+    };
+    const { proposal } = await runtime.service.prepareProposal(ownerId, conversationId, { commandId: "cmd-silent", spec });
+    const { run } = runtime.service.acceptProposal(ownerId, proposal.id, { commandId: "cmd-accept", proposalDigest: proposal.digest });
+    const settled = await runUntilTerminal(runtime, run.id);
+    assert.equal(settled.state, "succeeded", settled.issue?.message);
+    const output = settled.operations[0]!;
+    assert.equal(output.usage?.mediaDurationMs, 8043);
+    assert.equal(output.usage?.flow?.creditsQuoted, 24);
+    const blobs = runtime.production!.blobs;
+    const stored = blobs.get(ownerId, output.media!.blobId);
+    assert.notEqual(stored.digest, sha256);
+    assert.equal(stored.duration_ms, 8000);
+    const silent = blobs.filePath(stored.digest);
+    const streams = await execFileAsync("ffprobe", ["-v","error","-show_entries","stream=codec_type","-of","csv=p=0",silent]);
+    assert.equal(streams.stdout.trim(), "video");
+    const hashVideo = async (file:string) => (await execFileAsync("ffmpeg",
+      ["-v","error","-i",file,"-map","0:v:0","-c","copy","-f","hash","-"])).stdout;
+    assert.equal(await hashVideo(silent), await hashVideo(finalFile));
+    assert.equal(sha256File(finalFile), sha256);
+    assert.equal(sha256File(silent), stored.digest);
+    assert.equal(downloads,1);
+  });
+
   for (const entry of ["HTTP", "Pi"] as const) {
     it(`冻结提示词 ${entry} 入口先验证全部引用再报价`, async t => {
       const { runtime, flowClient, clock, prompts, ownerId, conversationId, spec } = await offlineVideo(t);
@@ -540,6 +574,9 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
       };
       const valid = spec.inputSources[0]!;
       assert.equal(valid.kind, "artifact_revision");
+      await assert.rejects(prepare({ ...spec, workId: null, outputTarget: null, purpose: "draft" }));
+      await assert.rejects(prepare({ ...spec, outputTarget: null }));
+      assert.deepEqual(prompts, [], "视频作品或交付目标缺失时不调用网页核价");
       const op = spec.operations[0];
       for (const bad of ["owner", "conversation", "digest", "operationDigest", "undeclared"]) {
         let input = valid;

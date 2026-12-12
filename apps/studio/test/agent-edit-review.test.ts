@@ -765,3 +765,37 @@ test("全锁超时不偷删，保全版遵守两分钟上限", () => {
     assert.equal(choice.complete?.durationMs,duration===120000?120000:undefined);
   }
 });
+
+test("问到要带什么时定位明确的携带提醒，去闲聊不凑时长，保留原话和回听要求", () => {
+  const job = { ...sampleJob("speech", 10000), goal: "整理通知，删掉停顿和闲聊，保留集合时间、集合地点和需要携带的物品" };
+  const rows = ["上次我带了相机。","集合时间是早上八点。","集合地点在公园北门。","记得带上防晒帽。","上次集合很开心。"]
+    .map((label, i) => ({ id: String(i), label, slot:0, kind:"speech" as const, startMs:i*2000, endMs:i*2000+1600, reason:"口播", locked:false }));
+  const draft = localChoices(job, rows, []);
+  assert.deepEqual(draft.order, ["1","2","3"]);
+  assert.deepEqual(draft.coverage!.map(c => c.state), ["review","review","review"]);
+  assert.deepEqual(draft.coverage!.at(-1)!.candidates, ["3"]);
+  assert.equal(draft.items[3]!.label, "记得带上防晒帽。");
+  const missing = localChoices(job, rows.filter(r => r.id !== "3"), []);
+  assert.equal(missing.coverage!.at(-1)!.state, "missing");
+  const keep = localChoices({ ...job, goal:job.goal.replace("删掉","不要删掉") },rows,[]);
+  assert.deepEqual(keep.order, rows.map(r=>r.id));
+});
+
+test("真实模型未选片段的显式空位置可识别，同句约束随授权范围发出，入选顺序和依据仍必填", async () => {
+  const rows = ["开场白。","这并不","意味着已经批准了。"].map((label,i) =>
+    ({id:"s0-"+i,slot:0,startMs:i*2000,endMs:i*2000+1000,label,kind:"speech" as const,reason:"口播",locked:false}));
+  const answer = rows.map(({id,label},i)=>({id,label,reason:"核对上下文",keep:i>0,required:false,position:i||null}));
+  const examine = (index:number, patch:Record<string,unknown>)=>judgeSelection(sampleJob("speech",6000),rows,
+    {providerId:"p",modelId:"m",connectionId:"c",configurationRevisionId:"r"}, async(_,brief,images)=>{
+      assert.match(brief,/未入选一律填 0/);
+      assert.deepEqual(JSON.parse(brief.split("\n").at(-1)!).together,[["s0-1","s0-2"]]);
+      assert.deepEqual(images,[]);
+      return JSON.stringify(answer.map((row,i)=>i===index?{...row,...patch}:row));
+    },()=>{ throw Error("不得读取原片"); },()=>{},new AbortController().signal);
+  assert.deepEqual((await examine(0,{})).order,["s0-1","s0-2"]);
+  for (const patch of [{required:true},{position:undefined},{position:"0"},{reason:"  "},{label:""},{extra:true}])
+    await assert.rejects(examine(0,patch),/依据|理由/);
+  await assert.rejects(examine(1,{position:null}),/依据/);
+  await assert.rejects(examine(1,{position:0}),/顺序/);
+  await assert.rejects(examine(2,{position:1}),/顺序/);
+});

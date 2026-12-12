@@ -1471,9 +1471,16 @@ export function normalizeToolIntent(intent: ToolProductionIntent, catalog: Quote
   };
 }
 
-export function requirePaidProduction(intent: Pick<ProductionIntent | ToolProductionIntent, "operations">): void {
+export function requirePaidProduction(intent: ProductionIntent | ToolProductionIntent): void {
   if (intent.operations.every(operation => operation.kind === "render" && operation.model === null)) {
     throw new AgentError("INVALID_INPUT", "纯本地合成请使用 render_project；prepare_production 只准备含付费媒体操作的整批提案。");
+  }
+  // Flow 核价要往返真实创作页。先挡住注定不能受理的空目标，事务内仍完整核对归属和认可。
+  if (intent.operations.some(op => op.model?.providerId === "flow-browser")) {
+    const final = intent.operations.find(op => op.operationId === intent.finalOutput.operationId);
+    if (finalOutputIsVideo(final) && (!intent.workId || !intent.outputTarget)) {
+      throw new AgentError("INVALID_INPUT", "视频预览和正式成片都需要关联当前作品，并指定交付位置。请先建立或选定作品，尚未请求 Flow 核价。");
+    }
   }
 }
 

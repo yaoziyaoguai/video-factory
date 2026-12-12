@@ -29,6 +29,7 @@ export interface WorkStageSurfaceProps {
   chatHidden: boolean;
   chatUnread: boolean;
   compactProgress: ReactNode;
+  emptyStage?: ReactNode;
   works: Work[];
   artifacts: ArtifactHead[];
   runs: Run[];
@@ -108,7 +109,7 @@ export interface WorkStageSurfaceProps {
 }
 
 export function WorkStageSurface({
-  page, conversationId, conversationLoading = false, storageOwner, workMode, focusPreview, focusButton, compactWork, chatHidden, chatUnread, compactProgress,
+  page, conversationId, conversationLoading = false, storageOwner, workMode, focusPreview, focusButton, compactWork, chatHidden, chatUnread, compactProgress, emptyStage,
   works, artifacts, runs, proposals, materialBatches, artifactCursor, proposalCursor, runCursor, workCursor,
   activeRequestId, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, selection, standaloneScript,
   viewingOldRevision, previewReadOnly, unresolvedVideo, lockedArtifacts, openBatchId, selectedWorkId, lastSelectedWorkId,
@@ -164,7 +165,7 @@ export function WorkStageSurface({
             onAdopt={onAdoptMaterial} adoptDisabled={materialAdoptDisabled} />
         </div>
       </article>
-      : !works.length ? (conversationLoading ? <StageSkeleton /> : <FrameEmptyPreview />) : null}
+      : !works.length ? (conversationLoading ? <StageSkeleton /> : emptyStage ?? <FrameEmptyPreview />) : null}
       {works.length ? <div style={{ display: "contents" }} hidden={!workMode}><WorkCenter key={conversationId} active={page === "chat" && workMode}
         toolbar={<div className="agent-center-tools">
           {compactProgress}

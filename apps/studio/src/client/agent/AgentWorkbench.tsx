@@ -2291,6 +2291,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (compactWork) { setChatDrawer(true); scheduleComposerFocus(); }
     else { chatPanel.current?.expand(); setFocusPreview(false); }
   };
+  const emptyStage = <FrameEmptyPreview files={readyUploads.length + pendingFiles.length}
+    disabled={!!transition || sendingNow || !!view.windowAnchor}
+    onAttach={files => {
+      showChat();
+      if (files) attachFiles(files);
+      else filePicker.current?.click();
+    }} />;
   const closeChat = () => { cancelPendingChatFocus(); setChatDrawer(false); chatToggle.current?.focus(); };
   const closeSidebar = () => {
     setSidebarHidden(true);
@@ -2359,6 +2366,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       ? "正在提交审阅操作" : null;
   const progressCard = (compact = false) => <TaskProgress submission={submission} activeRequestId={view.activeRequestId} messages={view.requestMessages} progress={requestProgress} runs={activeRuns} editStatus={editStatus?.conversation === conversationId ? editStatus.label : ""}
     contextStatus={contextNote} works={view.works} disconnected={streamDisconnected} compact={compact} showIdle={workMode && !!view.conversation.id} onStop={stopActive} onOpenRun={runId => void openRun(runId)} onOpenWork={selectWork}
+    onOpenEdit={() => {
+      showChat();
+      // 抽屉展开后直接聚焦选段，避免输入框唤起手机键盘。
+      cancelPendingChatFocus();
+      chatFocusFrame.current = requestAnimationFrame(() => {
+        chatFocusFrame.current = null;
+        const card = chatScroll.current?.querySelector<HTMLDetailsElement>(".frame-edits[data-ready]");
+        if (chatHiddenRef.current || !card) return;
+        card.open = true;
+        card.querySelector("summary")?.focus({ preventScroll: true });
+        card.scrollIntoView({ block: "start" });
+      });
+    }}
     onOpenChat={() => { showChat(); if (view.windowAnchor) navigate(`/agent/${conversationId}`); }} />;
   // 空工作区不提供"聚焦审片"：没有可聚焦的内容时按钮只是噪音；已进入聚焦态则保留以便退回。
   const hasWorkspaceContent = view.works.length > 0 || view.artifacts.length > 0 || view.runs.length > 0 || view.proposals.length > 0 || Boolean(openBatchId);
@@ -2700,6 +2720,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               chatHidden={chatHidden}
               chatUnread={chatUnread}
               compactProgress={chatHidden ? progressCard(true) : null}
+              emptyStage={emptyStage}
               works={view.works}
               artifacts={view.artifacts}
               runs={view.runs}
@@ -2778,7 +2799,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onOpenModelsSettings={canManage ? openModelsSettings : undefined}
             /></Suspense> : <>
               <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{focusButton}</div>
-              <div className="agent-workspace-scroll"><FrameEmptyPreview /></div>
+              <div className="agent-workspace-scroll">{emptyStage}</div>
             </>}
           </section>
         </Panel>

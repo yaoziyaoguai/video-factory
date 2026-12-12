@@ -39,6 +39,29 @@ function tools() {
 }
 
 describe("3.3 字幕与重剪", () => {
+  it("未定位的事项能直接聚焦和选中对应关键词，回放不确认也不触发模型", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    const change = vi.spyOn(agentApi, "changeEdit");
+    vi.spyOn(agentApi, "listEdits").mockResolvedValue({items:[{
+      id:"missing", workId:work.id, revision:1, mode:"speech", goal:"保留风声和雨声", targetMs:3000, state:"ready",
+      createdAt:revision.createdAt, updatedAt:revision.createdAt, stage:"等待确认选段",
+      sources:[{ref:source,name:"片段",blobId:"raw",previewBlobId:"preview",digest:revision.digest,durationMs:2600,hasAudio:true}],
+      decision:{revision:1,plan:{artifactId:"plan",revisionId:"p1"},order:["a"],captions:[],semantic:false,durationMs:2000,summary:"回听",
+        coverage:[{requirement:"晨风",state:"review",candidates:["a"]},{requirement:"雨声",state:"missing",candidates:[]}],
+        items:[{id:"a",slot:0,startMs:500,endMs:2500,reason:"原声",label:"晨风吹过",kind:"speech",locked:false}]},
+    }]});
+    render(<EditSuggestions conversation="conversation" revision="1" artifacts={[]} revisions={{}} runs={[]} openArtifact={vi.fn()} openRun={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button",{name:"改用字幕原词"}));
+    const input = screen.getByLabelText(/核对事项，用逗号分开/) as HTMLInputElement;
+    expect(input).toHaveFocus();
+    expect(input.value.slice(input.selectionStart!, input.selectionEnd!)).toBe("雨声");
+    expect(screen.getByRole("button",{name:"确认这版并剪辑"})).toBeDisabled();
+    await userEvent.click(screen.getByRole("button",{name:/播放第 1 段/}));
+    expect(play).toHaveBeenCalledOnce();
+    expect((screen.getByLabelText("播放原片区间") as HTMLVideoElement).currentTime).toBe(.5);
+    expect(change).not.toHaveBeenCalled();
+  });
   it("字幕暂时断连时禁止认可或精选，重试同一版本后可核对，不必重启分析", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     const read = vi.spyOn(agentApi, "readRevision").mockRejectedValueOnce(new Error("断连")).mockResolvedValue(revision);

@@ -91,14 +91,19 @@ export function speechSelection(job: EditJob, items: EditCandidate[], requiremen
     const without = solve(groups.filter(g => !disputedGroup(g)), job.targetMs, 0, false);
     return !withEvidence || (without && rank(without, withEvidence) < 0) ? without : withEvidence;
   };
-  const target = fits ? full.map(c=>c.id) : targetOptions()?.order ?? forced.map(c=>c.id);
+  const withinBudget = fits ? full.map(c=>c.id) : targetOptions()?.order ?? forced.map(c=>c.id);
   const best = requirements.length ? solve(allEvidence,120000,(1 << requirements.length)-1,true) : undefined;
   const complete = best && { order: best.order, durationMs: best.durationMs };
-  const chosen = new Set(target);
-  for (const item of items) if (!chosen.has(item.id) && item.kind === "speech" && !item.reason.startsWith("时长取舍"))
-    item.reason = ("时长取舍，可恢复 · " + item.reason).slice(0,500);
+  // 明确要求去掉闲聊时，能完整覆盖的最短组合优先，不为凑满预算塞回闲聊。
+  const trimChatter = /只保留|(?:去掉|删掉?|剪掉?|省去|剔除|跳过).{0,8}(?:闲聊|寒暄|废话|题外话)/u.test(text)
+    && !/(?:不|别|勿).{0,4}(?:去掉|删|剪|省去|剔除|跳过|只保留)/u.test(text);
+  const concise = trimChatter && complete && complete.durationMs <= job.targetMs;
+  const target = concise ? complete.order : withinBudget;
+  // 老版本把取舍状态写进了理由。重新选段时以当前顺序为准。
+  for (const item of items) item.reason = item.reason.replace(/^时长取舍，可恢复 · /u, "");
   return { items, order: target, semantic: false, variant: "target", budgetMs: job.targetMs,
     coverage: coverageFor(items, target, requirements), ...(complete ? { complete } : {}),
     summary: !target.length ? "目标内无法保留完整语句，请调整时长或恢复整句。" :
+      concise ? "按核对事项保留完整原句，请回听确认是否漏掉上下文。" :
       fits ? "按词时间与静音初选，请回听强调和停顿。" : "按完整句和目标线索初选，尚未核实原声。请核对删减与上下文。" };
 }

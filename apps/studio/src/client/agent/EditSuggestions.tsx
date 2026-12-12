@@ -70,6 +70,9 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
   const [split, setSplit] = useState<{ id: string; seconds: string }>();
   const player = useRef<HTMLVideoElement>(null);
   const keptList = useRef<HTMLOListElement>(null);
+  const comparison = useRef<HTMLDetailsElement>(null);
+  const keywords = useRef<HTMLInputElement>(null);
+  const confirmArea = useRef<HTMLDivElement>(null);
   const stopAt = useRef(0);
   const command = useRevisionCommand<EditJob>();
   const plan = old ?? job.decision;
@@ -94,6 +97,7 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
   }, [trackKey, plan?.revision, trackAttempt]);
   useEffect(() => {
     setSelected(undefined); setChecked(""); setApproved(""); setTransfer(""); setPart(0);
+    setWarning(""); stopAt.current = 0;
     const video = player.current;
     return () => { video?.pause(); stopJoin(); };
   }, [job.revision, plan?.revision, trackKey]);
@@ -182,6 +186,7 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
     const url = blobUrl(source.previewBlobId);
     if (video.getAttribute("src") !== url) video.src = url;
     setSelected(item); setWarning("");
+    video.scrollIntoView?.({ block: "nearest" });
     video.currentTime = Math.max(0, item.startMs - (context ? 700 : 0)) / 1000;
     stopAt.current = (item.endMs + (context ? 700 : 0)) / 1000;
     void video.play().catch(error => { if (error.name !== "AbortError") setWarning("原片暂时无法播放，请重新打开素材。"); });
@@ -213,7 +218,8 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
       {item.frameMs !== undefined && <span className="edit-strip">{[item.startMs, item.frameMs, Math.max(item.startMs,item.endMs-100)].map((at,j) =>
         <img key={j} loading="lazy" width={60} height={40} alt={["开始","中间","结束"][j]} src={`${blobUrl(source.previewBlobId, "poster")}?atMs=${at}`} />)}</span>}
       <button className="edit-range" onClick={() => play(item, false)}><Play size={14} />{time(item.startMs)} – {time(item.endMs)}</button>
-      <div>{keep ? `${i + 1}. ` : ""}{item.label} · 来源 {item.slot + 1} · {source.name} · {source.durationMs / 1000} 秒{parts > 1 && ` · 原序 ${indices.get(item.id)}`}</div>
+      <div className="edit-line">{keep ? `${i + 1}. ` : ""}{item.label}</div>
+      {(job.sources.length > 1 || parts > 1) && <small className="edit-source">来源 {item.slot + 1} · {source.name} · {source.durationMs / 1000} 秒{parts > 1 && ` · 原序 ${indices.get(item.id)}`}</small>}
       <small>{item.reason}{!source.hasAudio && " · 无声原片"}</small>
       <nav><button onClick={() => play(item, true)}>{source.hasAudio ? "听原片前后" : "看原片前后"}</button>
         {keep && previous && (previous.slot !== item.slot || previous.endMs !== item.startMs) &&
@@ -257,31 +263,45 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
     ?? projection.issue ?? sentenceIssue(projection.rows, plan.order) ?? dependencyIssue(projection.rows, plan.order)
     ?? selectionIssue(kept, plan.durationMs, plan.budgetMs ?? job.targetMs)
     ?? (requirements.some(c => c.state === "missing" || c.state === "omitted" || (c.state === "conflict" && !c.candidates.some(id => chosen.has(id)))) ? "仍有缺项。请恢复原句、调整要求或选择保全版。" : null);
+  const missing = requirements.filter(c => c.state === "missing");
+  const jumpToKeywords = (keyword: string) => {
+    if (!comparison.current || !keywords.current) return;
+    comparison.current.open = true;
+    const input = keywords.current;
+    input.focus();
+    const start = input.value.indexOf(keyword);
+    if (start !== -1) input.setSelectionRange(start, start + keyword.length);
+  };
   const failed = run?.state === "failed" || run?.state === "cancelled";
-  return <details className="frame-edits" open={job.state === "ready" || failed}>
+  return <details className="frame-edits" data-ready={writable || undefined} open={job.state === "ready" || failed}>
     <summary>{title} · v{plan.revision} · {plan.durationMs / 1000} 秒{old ? " · 历史" : job.state === "submitted" ? failed ? " · 剪辑未完成" : run?.state === "succeeded" ? " · 已剪辑" : " · 已提交" : job.state === "cancelled" ? " · 已取消" : " · 待确认"}</summary>
-    <header><strong>{job.sourceGoal ?? job.goal}</strong><select aria-label="选段版本" value={plan.revision} onChange={event => void changeVersion(Number(event.target.value))}>
+    <header><strong>保留 {kept.length} 段 · 建议删去 {removed.length} 段</strong><select aria-label="选段版本" value={plan.revision} onChange={event => void changeVersion(Number(event.target.value))}>
       {Array.from({ length: job.decision!.revision }, (_, i) => <option key={i} value={i + 1}>v{i + 1}</option>)}
     </select></header>
-    {job.sourceGoal && <p>剪辑目标 · {job.goal}</p>}
+    {job.sources.length === 1 && <small className="edit-source">{job.sources[0]!.name} · 原片 {job.sources[0]!.durationMs / 1000} 秒</small>}
+    <p>{plan.summary}</p>
     {pendingTracks && trackFailed && <p role="alert">字幕加载失败。<button onClick={() => setTrackAttempt(n => n + 1)}>重新读取字幕</button></p>}
-    <p>原目标 {job.targetMs / 1000} 秒 · 本版预算 {(plan.budgetMs ?? job.targetMs)/1000} 秒。{plan.summary}</p>
-    {job.sentCalls !== undefined && !old && <p>本次精选已发起 {job.sentCalls} 次模型请求。取消仅停止后续请求。</p>}
+    <details className="edit-brief"><summary>剪辑目标 · {job.targetMs / 1000} 秒{plan.budgetMs !== undefined && plan.budgetMs !== job.targetMs && ` · 本版 ${plan.budgetMs/1000} 秒`}</summary>
+      <p>{job.sourceGoal ?? job.goal}</p>{job.sourceGoal && job.sourceGoal !== job.goal && <p>分析目标 · {job.goal}</p>}
+      {job.sentCalls !== undefined && !old && <p>上次精选已发起 {job.sentCalls} 次模型请求。</p>}
+    </details>
     {!old && job.confirmedReview && <p>确认时已声明回听核对该版原声。</p>}
     {job.mode === "speech" && !plan.coverage && <p>历史建议未核对内容。</p>}
     {changed && writable && <p><button onClick={() => choose("refresh")}>更新字幕依据，保留选段</button>
       <button onClick={() => choose("target")}>用校对稿重新选段</button></p>}
-    {!changed && requirements.map(({ requirement, candidates, state }) => {
+    {!changed && requirements.length > 0 && <div className="edit-facts">{requirements.map(({ requirement, candidates, state }) => {
       const keptHere = candidates.filter(id => chosen.has(id));
       const label = { review: !old && job.confirmedReview ? "已保留，已确认回听" : "已保留，待核对", missing: "未定位", omitted: "本版未保留", conflict: "说法有差异，请逐处核对" }[state];
-      return <div key={requirement}>{requirement} · {label}
+      return <div className="edit-fact" data-state={state} key={requirement}><span>{requirement} · {label}</span>
+        {writable && state === "missing" && <button onClick={() => jumpToKeywords(requirement)}>改用字幕原词</button>}
         {state === "conflict" && `（保留 ${keptHere.length}/${candidates.length}）`}
         {(state === "conflict" ? candidates : [keptHere[0] ?? candidates[0]]).map(id => {
           const item = id && byId.get(id);
           return item && <button key={id} onClick={() => play(item,true)}>回听 {item.startMs / 1000} 秒附近{!chosen.has(item.id) && "（未保留）"}</button>;
         })}</div>;
-    })}
-    {writable && job.mode === "speech" && <details><summary>比较两版与调整要求</summary>
+    })}</div>}
+    {writable && !changed && missing.length > 0 && <p className="edit-next">没找到对应原句。识音有误时先校对字幕，意思相同的说法可以改用字幕里的关键词。</p>}
+    {writable && job.mode === "speech" && <details ref={comparison} className="edit-compare"><summary>比较两版与调整要求</summary>
       {plan.complete && !changed ? plan.complete.order.join() === plan.order.join()
         ? <p>{plan.variant === "target" ? "目标版与当前最短候选相同" : "本版已采用当前最短候选"}，保留待听原句。</p> :
         <><p>保全版保留全部核对事项的待听原句，相比本版增加 {plan.complete.order.filter(id => !chosen.has(id)).length} 段，去掉 {plan.order.length - plan.complete.order.filter(id => chosen.has(id)).length} 段。</p>
@@ -292,7 +312,7 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
         e.preventDefault();
         const values = String(new FormData(e.currentTarget).get("requirements")).split(/[，,、]/).map(s=>s.trim()).filter(Boolean);
         void submit({ action: "requirements", ...binding, requirements: values });
-      }}><label>核对事项，用逗号分开<input name="requirements" defaultValue={requirements.map(c=>c.requirement).join("，")} /></label><button>按新要求重选</button></form>
+      }}><label>核对事项，用逗号分开<input ref={keywords} name="requirements" defaultValue={requirements.map(c=>c.requirement).join("，")} /></label><button>按新要求重选</button></form>
     </details>}
     {canvas && <label>画幅 {canvas.width} × {canvas.height} · 等比补边
       <select disabled={!writable || changed} value={plan.canvas ?? "auto"} onChange={e => void submit({ action: "canvas", ...binding, canvas: e.target.value as NonNullable<EditDecision["canvas"]> })}>
@@ -320,9 +340,17 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
         void submit({ action: "analyze_content", model: job.model!, plan: plan.plan, captions: analysisCaptions, allowTransfer: true, ...(range ? { range } : {}) });
       }}>开始内容分析</button>
     </details>}
+    {kept.length > 0 && kept.length <= 12 && <div className="edit-timeline" role="group" aria-label="按成片顺序回放选段">
+      {kept.map((item, i) => <button type="button" key={item.id} aria-current={selected?.id === item.id}
+        title={item.label} aria-label={`播放第 ${i + 1} 段，${time(item.startMs)} 至 ${time(item.endMs)}`}
+        style={{ flexGrow: item.endMs - item.startMs }} onClick={() => play(item, false)}>{i + 1}</button>)}
+    </div>}
     <video style={canvas ? { aspectRatio: `${canvas.width}/${canvas.height}`, objectFit: "contain" } : undefined} onPlay={stopJoin} ref={player} controls playsInline preload="metadata" aria-label="播放原片区间" src={blobUrl(job.sources[selected?.slot ?? 0]!.previewBlobId)}
       onTimeUpdate={e => { if (stopAt.current && e.currentTarget.currentTime >= stopAt.current) { e.currentTarget.pause(); stopAt.current = 0; } }} />
-    <div className="edit-options"><strong>保留 {kept.length}</strong><ol ref={keptList}>{kept.map((item, i) => row(item, i, true))}</ol>
+    <header className="edit-kept"><strong>保留 {kept.length}</strong>
+      {writable && <button onClick={() => { confirmArea.current?.focus(); confirmArea.current?.scrollIntoView?.({ block: "nearest" }); }}>去核对与剪辑</button>}
+    </header>
+    <div className="edit-options"><ol ref={keptList}>{kept.map((item, i) => row(item, i, true))}</ol>
       {writable && kept.length === 1 && <small>至少保留一段。要换掉最后一段，请先恢复其他片段。</small>}
       {removed.length > 0 && <><strong>建议删去 {removed.length}</strong><ol>{removed.map((item, i) => row(item, i, false))}</ol></>}
     </div>
@@ -335,17 +363,20 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
       }}>回听第 {nextCheck + 1} 处</button>
       {currentCheck >= 0 && <div aria-live="polite">{time(checks[currentCheck]!.startMs)} · {checks[currentCheck]!.label}{!chosen.has(checks[currentCheck]!.id) && " · 未保留"}</div>}
     </div>}
+    <div className="edit-finish" tabIndex={-1} ref={confirmArea}>
     {tracks.map(track => <button key={track.artifactId} onClick={() => openArtifact(track.artifactId, track.revisionId)}>校对字幕 · {job.sources[track.slot]!.name}{track.number && ` v${track.number}`}{!slots.has(track.slot) && "（未入选）"}</button>)}
     {errors}
-    {writable && <>{captions.length > 0 && <div><select aria-label="呈现字幕" value={subtitleMode} onChange={e => setSubtitleMode(e.target.value as typeof subtitleMode)}><option value="soft">软字幕</option><option value="burn_in">烧录字幕</option></select>
+    {writable && <>{captions.length > 0 && <div className="edit-caption-mode"><select aria-label="呈现字幕" value={subtitleMode} onChange={e => setSubtitleMode(e.target.value as typeof subtitleMode)}><option value="soft">软字幕</option><option value="burn_in">烧录字幕</option></select>
       <label><input type="checkbox" disabled={pendingTracks} checked={approved === consent} onChange={e => setApproved(e.target.checked ? consent : "")} />认可{tracks.length === captions.length ? "上列" : "入选"}字幕版本</label></div>}
       {needsCheck && <label><input type="checkbox" checked={checked === consent} onChange={e=>setChecked(e.target.checked ? consent : "")} />我已回听并核对本版所列事实和原声</label>}
       {issue ? <p role="alert">{issue}</p> : <p>预计 {plan.durationMs / 1000} 秒 · 原声 · 不消耗生成额度</p>}
+      {!issue && ((captions.length > 0 && approved !== consent) || (needsCheck && checked !== consent)) && <p className="edit-next">核对后勾选上方确认项，即可剪辑。</p>}
       <footer><button onClick={() => void submit({ action: "cancel" })}>取消</button>
         <button className="edit-confirm" disabled={issue !== null || (needsCheck && checked !== consent) || (captions.length > 0 && approved !== consent)}
           onClick={() => void submit({ action: "confirm", plan: plan.plan, captions, subtitleMode, ...(checked === consent ? { reviewed: true as const } : {}) })}>确认这版并剪辑</button></footer></>}
     {command.busy && <span role="status">正在保存…</span>}
     {!old && job.state === "cancelled" && <button disabled={command.busy} onClick={() => void submit({ action: "reopen" })}>重开建议</button>}
     {!old && job.runId && <button onClick={() => openRun(job.runId!)}>{run?.state === "succeeded" ? "查看成片" : "查看制作进度"}</button>}
+    </div>
   </details>;
 }

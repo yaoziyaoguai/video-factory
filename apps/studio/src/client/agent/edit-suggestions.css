@@ -41,3 +41,48 @@
 .frame-edits .edit-strip img { float: none; margin: 2px 0; }
 .frame-edits :is(label, input) { min-width: 0; max-width: 100%; }
 .frame-edits form input { color: inherit; background: var(--frame-soft); border: 1px solid var(--frame-line-strong); }
+
+.frame-edits > summary { font-size: 14px; letter-spacing: -.015em; }
+.frame-edits > header { font-size: 12px; color: var(--frame-muted); }
+.frame-edits .edit-source { display: block; overflow-wrap: anywhere; }
+.frame-edits :is(.edit-brief,.edit-compare,.edit-consent) { padding: 8px 0; border-top: 1px solid var(--frame-line); font-size: 12.5px; }
+.frame-edits .edit-brief { color: var(--frame-muted); }
+.frame-edits .edit-facts { display: grid; gap: 5px; margin-bottom: 8px; }
+.frame-edits .edit-fact {
+  display: flex; gap: 4px 8px; align-items: center; flex-wrap: wrap;
+  background: var(--frame-soft); border-radius: var(--radius-sm); padding: 6px 8px;
+  font-size: 12px;
+}
+.frame-edits .edit-fact::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--frame-amber); }
+.frame-edits .edit-fact[data-state="review"]::before { background: var(--frame-green); }
+.frame-edits .edit-fact span { flex: 1 1 118px; }
+.agent-root .frame-edits .edit-fact button { background: var(--frame-surface); }
+.frame-edits .edit-compare form label { flex: 1 0 100%; }
+.frame-edits .edit-compare input { display: block; width: 100%; border-radius: var(--radius-sm); padding: 8px; margin-top: 6px; }
+.frame-edits .edit-timeline { display: flex; gap: 3px; padding: 2px 0 7px; overflow-x: auto; }
+.agent-root .frame-edits .edit-timeline button {
+  justify-content: center; padding: 0; min-width: 29px; flex-basis: 0; font-variant-numeric: tabular-nums;
+  border-radius: 5px; color: var(--frame-muted); font-weight: 650;
+}
+.agent-root .frame-edits .edit-timeline button:is(:hover,[aria-current=true]) {
+  background: var(--frame-accent-tint); border-color: var(--frame-accent); color: var(--frame-accent);
+}
+.frame-edits .edit-timeline button:focus-visible { outline-offset: -2px; }
+.frame-edits .edit-kept { margin-top: 10px; }
+.frame-edits .edit-line { margin: 3px 0; font-size: 14px; font-weight: 550; }
+.frame-edits li { padding: 10px 7px; }
+.frame-edits li[aria-current=true] { background: var(--frame-accent-tint); border-radius: var(--radius-sm); }
+.frame-edits .edit-options { margin-top: 5px; }
+.frame-edits nav input[type=number] { width: 4.5em; }
+.frame-edits .edit-finish { display: grid; gap: 8px; border-radius: var(--radius-sm); }
+.frame-edits .edit-finish:focus-visible { outline: 2px solid var(--frame-accent); outline-offset: 4px; }
+.frame-edits .edit-caption-mode { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.frame-edits input[type=checkbox] { width: 16px; height: 16px; margin: 0 7px 0 0; vertical-align: middle; }
+.frame-edits :is(.edit-finish,.edit-consent) label { cursor: pointer; padding-block: 5px; }
+.frame-edits .edit-finish p { margin: 0; }
+.frame-edits p:is([role=alert],.edit-next) { padding: 7px 9px; background: var(--frame-amber-tint); color: var(--frame-amber); border-radius: var(--radius-sm); }
+.agent-root .frame-edits .edit-confirm { min-height: 40px; padding-inline: 18px; font-size: 13px; }
+.agent-root .frame-edits .edit-confirm:disabled { background: var(--frame-soft); color: var(--frame-muted); opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .frame-edits li, .agent-root .frame-edits button { transition: background-color 140ms, color 140ms, border-color 140ms; }
+}

@@ -279,6 +279,15 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
   };
 }
 
+/** 仅复制主视频轨。目标位于私有暂存目录，不能覆盖下载回执对应的原文件。 */
+export async function copySilentVideo(file: string, output: string) {
+  await run("ffmpeg", ["-nostdin", "-n", "-v", "error", "-xerror", ...localMediaFormats, "-i", file,
+    "-map", "0:v:0", "-c:v", "copy", "-an", "-map_chapters", "-1", "-map_metadata", "-1",
+    ...(output.endsWith(".mp4") ? ["-movflags", "+faststart"] : []), output],
+    { timeout: 60_000, maxBuffer: 64 * 1024 });
+  return probeVideoFile(output);
+}
+
 export async function createVideoPreview(file: string, output: string, bytes: number, video: VideoFileFacts, signal: AbortSignal) {
   if (video.mimeType === "video/webm" || (video.mimeType === "video/mp4" && video.h264Preview && video.aacPreview)) return false;
   const disk = await statfs(file);
