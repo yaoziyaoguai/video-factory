@@ -31,7 +31,20 @@ function decode<K extends keyof JudgeResult>(schema: K, raw: string): JudgeResul
 
 const instructions = `逐条判断候选，只输出 JSON 数组。每个输入 id 恰出现一次，保留与舍弃的每一行都必须包含以下六个字段，不可多、少或填 null。示例 [{"id":"原编号A","label":"集合地点","reason":"交代用户要求的地点","keep":true,"required":true,"position":1},{"id":"原编号B","label":"重复语","reason":"不含新增信息","keep":false,"required":false,"position":0}]。id 原样照抄，label 用 1–180 字概括，reason 用 1–420 字说明依据。keep 和 required 只能用布尔值。position 必须是整数，未入选一律填 0，入选从 1 开始按成片顺序编号且不能重复。locked 必须保留。required 仅表示用户明确必留或维持该事实不可缺少的上下文。不能改写台词或虚构未见动作。以目标和时长为准，按完整句意或完整动作选择相邻区间，不删否定、金额、条件或关键结论来缩短。口误、重复和冗余是待核对候选；不要删掉强调、笑声和刻意留白。构图、主体、叙事、景别和内容多样性优先于运动强度；安静的风景也可入选。时长是上限，不得为体现剪辑而固定删去一半；没有足够删减依据时保留并注明待核对。面向用户的 label 和 reason 用人能读懂的描述（如「来源 1 · 0–6 秒」），不要写入 v2-12000 这类内部编号。`;
 const visualOnlyNote = "每个画面候选仅提供首、中、尾三个无声代理帧，未附原声或转写，严禁声称已听清对白或声音；请在 label 和 reason 写清景别、主体与具体动作以便跨批识别同一动作；若候选带有 distinctAudio=true 或 audioState 为 speech/speech_unverified，说明本地检出独特对白或不同原声、无声看图证据不足，严禁仅凭动作近似删光该源素材的对白镜头；画面近似但含原声的镜头请标明「可能重复，待核对」，不要武断删去。";
-const visualAndDialogueNote = "每个画面候选提供首、中、尾三个代理帧，以及用户在本次授权范围内提供的本地识音对白摘录（dialogue，无原始音轨与文件名）。请结合画面动作与对白内容判断剧情铺垫、接话因果与重复重拍：动作相似但对白不同、承担前后铺垫或接话的镜头必须按连贯顺序保留，绝不可误当重复动作删去；动作与对白均重复的 NG 重拍或长静止拖尾可删去。不得虚构摘录以外的台词；对识音存疑（reviewHint=low_confidence）或 audioState=speech_unverified 且无 dialogue 摘录的片段注明待回听核对，不可因缺少对白摘录而武断删去整条来源。为保护隐私，label 和 summary 请概括景别动作与剧情作用（如「铺垫镜头」「回应接话」），不要逐字抄录原始对白。";
+const visualAndDialogueNote =
+  "每个画面候选提供首、中、尾三个代理帧，以及用户在本次授权范围内提供的本地识音对白摘录（dialogue，无原始音轨与文件名）。"
+  + "请结合画面动作与对白内容判断剧情铺垫、接话因果与重复重拍：在既有 reason 中简写该段开始与结束时的姿态、位置及手中关键物件变化（仅写代理帧实际可见内容，不编造未见画面或摘录外台词），供整片核对衔接。"
+  + "取舍时同时比较相邻段的起止姿态、同源中间删段缺口与跨素材重复动作：能兼顾时优先去掉无对白重复动作、动作与对白均重复的 NG 重拍或长静止拖尾；"
+  + "声画绑定无法两全时，以用户明示必留（locked）与关键问答、铺垫和接话对白优先，绝不可仅因动作相似误删独特对白；非关键短尾句结合创作目标与画面连续性权衡取舍。"
+  + "仅在确实存在为保对白而保留的重复动作、同源跳切或证据不足无法判断时，在 reason 如实提示风险与对应片段时段并将未知处标为待核对，无冲突时不虚报；未消除风险时不得宣称重复动作已全部去掉。"
+  + "对识音存疑（reviewHint=low_confidence）或 audioState=speech_unverified 且无 dialogue 摘录的片段注明待回听核对，不可因缺少对白摘录而武断删去整条来源。"
+  + "为保护隐私，label、reason 和 summary 只概括姿态动作与剧情作用（如「铺垫镜头」「回应接话」），不要逐字抄录原始对白。";
+const visualAndDialogueComposeNote =
+  "整片统筹基于本次授权范围的 times（含来源序号、起止时码与对白摘录，无原始音轨与文件名）与各批局部判断 results（含各段起止姿态与关键物件变化），不编造未见画面或摘录外台词。"
+  + "排序与去重时须同时比较相邻段的起止姿态、同源中间删段造成的缺口跳切与跨素材重复动作：能兼顾时压缩重复动作与长静止拖尾；"
+  + "声画绑定无法两全时，以用户明示必留（locked）和关键问答、前后因果对白优先，绝不可因动作近似删去独特对白；对非关键尾句须结合创作目标与画面连续性权衡取舍，避免为非关键尾句留下明显同源跳切或物件突现。"
+  + "对 reviewHint=low_confidence 或 audioState=speech_unverified 且无 dialogue 摘录的片段不可武断删光整条来源。"
+  + "仅在确实存在残留重复动作、同源跳切、姿态衔接风险或无法判断时，在 summary 如实提示风险与对应片段时段，未知处明确标为待核对，无冲突时不虚报；未消除风险时严禁宣称「重复动作已全部去掉」或「衔接完全无跳切」，且不要逐字抄录原始对白。";
 const grouping = "together 每组编号必须全部不选或全部连续入选并保持组内原序，不得只留半句。时长是上限，不用凑满；删去闲聊时优先保留直接表达目标的内容。";
 const compose = `通读全部候选摘要和局部判断。按创作目标、必留项、完整动作和上下文确定全片顺序，识别并去掉跨批重复动作或重复内容，尽量不超过 targetMs；不能通过截半句话、丢失必要结论或固定裁半来达标。summary 用人能读懂的来源描述（如「来源 1 · 0–6 秒」），不要输出 v2-12000 这类内部编号；若无足够删减依据请明确说明「初筛全部保留」或「可能重复，待核对」。只输出 JSON 对象 {"order":["入选编号"],"required":["必须保留的入选编号"],"summary":"整体取舍和未满足的限制"}。`;
 
@@ -62,7 +75,8 @@ export async function judgeSelection(
   const together = visual ? [] : sentenceGroups(items, new Set()).filter(rows => rows.length > 1).map(rows => rows.map(c => c.id));
   // 严格只发送 job.goal 与 targetMs，绝不暗发 job.sourceGoal、原文件名或原始音视频。
   const goal = { goal: job.goal, targetMs: job.targetMs };
-  const visualNote = includeDialogue ? visualAndDialogueNote : visualOnlyNote;
+  const batchVisualNote = includeDialogue ? visualAndDialogueNote : visualOnlyNote;
+  const composeVisualNote = includeDialogue ? visualAndDialogueComposeNote : visualOnlyNote;
   const results: EditJudgments[number][] = [];
   for (let index = 0; index < batches; index++) {
     signal.throwIfAborted();
@@ -99,7 +113,7 @@ export async function judgeSelection(
     const expected = new Set(batch.map(c => c.id));
     const links = together.map(ids => ids.filter(id => expected.has(id))).filter(ids => ids.length > 1);
     const input = { ...goal, ...(links.length ? { together: links } : {}), batches, candidates };
-    const prompt = instructions + (visual ? visualNote : "") + (links.length ? grouping : "") + "\n" + JSON.stringify(input);
+    const prompt = instructions + (visual ? batchVisualNote : "") + (links.length ? grouping : "") + "\n" + JSON.stringify(input);
     const raw = await judge(binding, prompt, images, signal);
     const rows = decode("EditJudgments", raw);
     if (rows.length !== batch.length || rows.some(c => !expected.delete(c.id)))
@@ -131,7 +145,7 @@ export async function judgeSelection(
       ...(duplicateOf ? { duplicateOf } : {}),
       ...(reviewHint ? { reviewHint } : {}),
     }));
-    const raw = await judge(binding, compose + (visual ? visualNote : "") + (together.length ? grouping : "") + "\n" + JSON.stringify({ ...goal, ...(together.length ? { together } : {}), times, results }), [], signal);
+    const raw = await judge(binding, compose + (visual ? composeVisualNote : "") + (together.length ? grouping : "") + "\n" + JSON.stringify({ ...goal, ...(together.length ? { together } : {}), times, results }), [], signal);
     narrative = decode("EditNarrative", raw);
   }
   const byId = new Map(results.map(c => [c.id, c]));

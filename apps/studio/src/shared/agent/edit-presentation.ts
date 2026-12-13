@@ -81,6 +81,25 @@ export interface OutputTimeMapping {
   clampedOutputMs: number;
 }
 
+export interface TimelineJumpCut {
+  /** 第几处同源前跳切（0-based）。 */
+  index: number;
+  prevGroupIndex: number;
+  nextGroupIndex: number;
+  slot: number;
+  sourceIndex: number;
+  /** 跳切接点在成片中的时刻（ms），即 prevGroup.outputEndMs。 */
+  cutOutputMs: number;
+  /** 点击预演时的成片起播时刻（ms）：max(prevGroup.outputStartMs, cutOutputMs - 1500)。 */
+  previewStartOutputMs: number;
+  /** 同素材被向前跳过的原片区间 [prevGroup.sourceEndMs, nextGroup.sourceStartMs]。 */
+  skippedStartMs: number;
+  skippedEndMs: number;
+  skippedDurationMs: number;
+  leadInCandidateId: string;
+  afterCandidateId: string;
+}
+
 export type FinishedVideoResolution =
   | {
       kind: "review_target";
@@ -153,6 +172,17 @@ export function formatClockMs(ms: number, round = false): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function formatOutputPointMs(ms: number): string {
+  const safe = Math.max(0, ms);
+  const minutes = Math.floor(safe / 60_000);
+  const secText = formatSecondsShort(safe % 60_000);
+  const [whole = "0", frac] = secText.split(".");
+  if (Number(whole) >= 60) {
+    return `${String(minutes + 1).padStart(2, "0")}:00`;
+  }
+  return `${String(minutes).padStart(2, "0")}:${whole.padStart(2, "0")}${frac ? `.${frac}` : ""}`;
 }
 
 export function formatSourceRangeText(startMs: number, endMs: number): string {
@@ -484,6 +514,47 @@ export function mapOutputTimeToPosition(timeline: EditTimeline, outputMs: number
     sourceTimeMs: subSegment.candidate.startMs + offsetInSub,
     clampedOutputMs,
   };
+}
+
+/**
+ * 仅在实拍选段（highlights）的合并后物理镜头序列中，识别前后同一素材且向前跳过一段原片（next.sourceStartMs > prev.sourceEndMs）的相邻镜头接点。
+ * 同源连续、跨源切换、倒序/重放回切与口播剪辑（speech）均不归入。
+ */
+export function collectSameSourceJumpCuts(
+  mode: EditJob["mode"],
+  timeline: EditTimeline,
+  leadInWindowMs = 1500,
+): TimelineJumpCut[] {
+  if (mode !== "highlights" || timeline.groups.length < 2) return [];
+  const cuts: TimelineJumpCut[] = [];
+  for (let i = 1; i < timeline.groups.length; i++) {
+    const prev = timeline.groups[i - 1]!;
+    const next = timeline.groups[i]!;
+    if (prev.slot !== next.slot) continue;
+    if (next.sourceStartMs <= prev.sourceEndMs) continue;
+    const cutOutputMs = prev.outputEndMs;
+    const previewStartOutputMs = Math.max(prev.outputStartMs, cutOutputMs - Math.max(0, leadInWindowMs));
+    const mappedLeadIn = mapOutputTimeToPosition(timeline, previewStartOutputMs);
+    const leadInSub = mappedLeadIn && mappedLeadIn.groupIndex === prev.groupIndex
+      ? mappedLeadIn.subSegment
+      : prev.subSegments.at(-1)!;
+    const afterSub = next.subSegments[0]!;
+    cuts.push({
+      index: cuts.length,
+      prevGroupIndex: prev.groupIndex,
+      nextGroupIndex: next.groupIndex,
+      slot: prev.slot,
+      sourceIndex: prev.sourceIndex,
+      cutOutputMs,
+      previewStartOutputMs,
+      skippedStartMs: prev.sourceEndMs,
+      skippedEndMs: next.sourceStartMs,
+      skippedDurationMs: next.sourceStartMs - prev.sourceEndMs,
+      leadInCandidateId: leadInSub.candidate.id,
+      afterCandidateId: afterSub.candidate.id,
+    });
+  }
+  return cuts;
 }
 
 export interface EditFinishedVersionInfo {
