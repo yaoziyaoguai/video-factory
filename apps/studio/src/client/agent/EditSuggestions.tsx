@@ -39,6 +39,7 @@ import {
 } from "../../shared/agent/edit-selection.js";
 import {
   buildEditTimeline,
+  collectSameSourceJumpCuts,
   computeDurationSummary,
   describeEditFinishedVersion,
   formatBudgetCapLabel,
@@ -47,7 +48,9 @@ import {
   formatCanvasDisplay,
   formatClockMs,
   formatDurationText,
+  formatOutputPointMs,
   formatSecondsShort,
+  formatSourceRangeText,
   isSummaryConsistentWithOrder,
   resolveRunFinishedVideo,
   summarizeRemovals,
@@ -643,6 +646,7 @@ function EditReviewBody({
   const [playheadOutputMs, setPlayheadOutputMs] = useState(0);
   const [seekRequest, setSeekRequest] = useState<{ outputMs: number; autoplay?: boolean; nonce: number } | null>(null);
   const [inspectRequest, setInspectRequest] = useState<SourceInspectRequest | null>(null);
+  const [activeJumpCutIndex, setActiveJumpCutIndex] = useState(0);
   const [dragOrderIndex, setDragOrderIndex] = useState<number | null>(null);
 
   const [subtitleMode, setSubtitleMode] = useState<"soft" | "burn_in">("soft");
@@ -673,6 +677,7 @@ function EditReviewBody({
   const consentSummaryRef = useRef<HTMLElement>(null);
   const timelineStripRef = useRef<HTMLDivElement>(null);
   const nonceRef = useRef(0);
+  const pendingJumpAfterInspectRef = useRef<{ outputMs: number; autoplay: boolean } | null>(null);
   // 仅在同 job 分割成功升版后一次性恢复相同源时间（优先右半）；切历史版、换 job 或失败均清空，不套用旧定位。
   const pendingSplitRestoreRef = useRef<{
     jobId: string;
@@ -749,6 +754,8 @@ function EditReviewBody({
       setContentScope("visual_only");
       setSplit(undefined);
       setWarning("");
+      setActiveJumpCutIndex(0);
+      pendingJumpAfterInspectRef.current = null;
       setInspectRequest(null);
       if (targetSub) {
         const offsetMs = Math.max(0, Math.min(targetSub.durationMs, splitRestore.sourceMs - targetSub.candidate.startMs));
@@ -772,11 +779,22 @@ function EditReviewBody({
     setContentScope("visual_only");
     setSplit(undefined);
     setWarning("");
+    setActiveJumpCutIndex(0);
+    pendingJumpAfterInspectRef.current = null;
     setInspectRequest(null);
     setSeekRequest(null);
     setPlayheadOutputMs(0);
     return () => { stopJoin(); };
   }, [job.id, job.revision, plan?.revision, planOrderKey, trackKey]);
+
+  // 从原片查看态点击成片时间轴或「看跳切」时，待播放器退回双槽位挂载后再派发整版定位，避免被退出恢复位置覆盖。
+  useEffect(() => {
+    if (!inspectRequest && pendingJumpAfterInspectRef.current) {
+      const pending = pendingJumpAfterInspectRef.current;
+      pendingJumpAfterInspectRef.current = null;
+      setSeekRequest({ outputMs: pending.outputMs, autoplay: pending.autoplay, nonce: ++nonceRef.current });
+    }
+  }, [inspectRequest]);
 
   const run = runs.find(r => r.id === job.runId);
   const focusModify = usingSharedSelection && Boolean(session.activeTarget?.focusModify);
@@ -805,6 +823,7 @@ function EditReviewBody({
   const writable = !old && job.state === "ready" && !commandBusy && !reading;
   const submit = async (action: EditActionPayload) => {
     stopJoin();
+    pendingJumpAfterInspectRef.current = null;
     setInspectRequest(null);
     const receipt = await session.submitCommand(job, action);
     if (receipt) {
@@ -824,6 +843,8 @@ function EditReviewBody({
     setApproved("");
     setWarning("");
     setSelectedId(null);
+    setActiveJumpCutIndex(0);
+    pendingJumpAfterInspectRef.current = null;
     setInspectRequest(null);
     setVerifyOpen(false);
     if (usingSharedSelection) {
@@ -954,6 +975,8 @@ function EditReviewBody({
   const removed = projection.rows.filter(item => !chosen.has(item.id));
   // 禁止在提前 return 之后调用 React Hooks（防 React #300），以下派生数据均为轻量同步计算。
   const timeline = buildEditTimeline(job.sources, projection.rows, plan.order);
+  const jumpCuts = missingSourceCandidates.length > 0 ? [] : collectSameSourceJumpCuts(job.mode, timeline);
+  const currentJumpCutIndex = jumpCuts.length > 0 ? Math.min(activeJumpCutIndex, jumpCuts.length - 1) : 0;
   const stats = computeDurationSummary(job.sources, kept);
   const removalSummary = summarizeRemovals(job.sources, kept);
   const hasAudio = kept.some(item => job.sources[item.slot]?.hasAudio);
@@ -1047,6 +1070,7 @@ function EditReviewBody({
 
   const inspectSource = (item: EditCandidate, withContext: boolean) => {
     stopJoin();
+    pendingJumpAfterInspectRef.current = null;
     const source = job.sources[item.slot];
     if (!source) {
       setWarning(`来源 ${item.slot + 1} 不可用，可能已被删除，请核对素材列表。`);
@@ -1059,9 +1083,13 @@ function EditReviewBody({
 
   const jumpToOutput = (outputMs: number, candidateId?: string, autoplay = false) => {
     stopJoin();
-    setInspectRequest(null);
     if (candidateId) setSelectedId(candidateId);
     setPlayheadOutputMs(outputMs);
+    if (inspectRequest) {
+      pendingJumpAfterInspectRef.current = { outputMs, autoplay };
+      setInspectRequest(null);
+      return;
+    }
     setSeekRequest({ outputMs, autoplay, nonce: ++nonceRef.current });
   };
 
@@ -1797,6 +1825,30 @@ function EditReviewBody({
                   );
                 })}
           </div>
+
+          {jumpCuts.length > 0 && (
+            <div className="edit-jump-cuts" role="group" aria-label="同源跳切衔接核对">
+              <span className="edit-jump-cuts-hint">同源跳切，请核对动作衔接：</span>
+              <div className="edit-jump-cut-strip">
+                {jumpCuts.map((cut, idx) => (
+                  <button
+                    type="button"
+                    key={`jump-${cut.prevGroupIndex}-${cut.nextGroupIndex}`}
+                    className="edit-jump-cut-chip"
+                    aria-current={currentJumpCutIndex === idx ? "true" : undefined}
+                    onClick={() => {
+                      setActiveJumpCutIndex(idx);
+                      jumpToOutput(cut.previewStartOutputMs, cut.leadInCandidateId, true);
+                    }}
+                  >
+                    <Play size={12} aria-hidden="true" />
+                    <strong>看跳切 · {formatOutputPointMs(cut.cutOutputMs)}</strong>
+                    <small>素材 {cut.sourceIndex} 略过 {formatSourceRangeText(cut.skippedStartMs, cut.skippedEndMs)}</small>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       )}
 

@@ -1632,4 +1632,134 @@ describe("短剧实拍对白保护：窄路由纠正、拖尾物理切点、双�
       `右侧不足 1.5s 的很短尾句不得补右边界切成碎片，实际：${shortTailItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
     );
   });
+
+  test("J1 联合精选提示（单批与多批）：姿态/物件简写、统筹连续性取舍与诚实摘要，零新增字段且不扰动仅画面/口播路径", async () => {
+    const clip = await makeClip(
+      "j1-prompt-check",
+      2,
+      "color=c=#4a4a4a:s=320x180:r=8:d=2,drawbox=x=30:y=30:w=100:h=80:color=#c0c0c0:t=fill",
+      "aevalsrc='0.18*sin(2*PI*400*t)*lt(t,1.5)':s=16000:d=2",
+    );
+    const source: EditSource = { ...clip.source, name: "SECRET_FILE_J1.mp4" };
+    const binding = { providerId: "vision-provider", modelId: "vision-pro", configurationRevisionId: "cfg-j1", connectionId: "conn-j1" };
+    const items8: EditCandidate[] = Array.from({ length: 8 }, (_, i) => ({
+      id: `v${i < 4 ? 0 : 1}-${(i % 4) * 500}`,
+      slot: i < 4 ? 0 : 1,
+      startMs: (i % 4) * 500,
+      endMs: (i % 4) * 500 + 500,
+      kind: "scene",
+      label: `镜头 ${i + 1}`,
+      reason: "本地初筛",
+      quality: 75,
+      audioState: i % 2 === 0 ? "speech" : "ambient",
+      ...(i === 0 ? { dialogue: "SECRET_LINE_J1" } : i % 2 === 0 ? { dialogue: `对白句 ${i}` } : {}),
+      frameMs: (i % 4) * 500 + 250,
+      locked: i === 0,
+    }));
+    const job = makeJob("highlights", [source, source], 120_000, "连贯剪辑短剧，去重复动作", "SECRET_SOURCE_GOAL_J1");
+
+    const runWithCapture = async (
+      targetJob: EditJob,
+      candidates: EditCandidate[],
+      options?: { contentScope?: "visual_only" | "visual_and_dialogue" },
+    ) => {
+      const captured: Array<{ head: string; payload: Record<string, unknown>; imageCount: number }> = [];
+      await judgeSelection(
+        targetJob,
+        structuredClone(candidates),
+        binding,
+        async (_m, brief, images) => {
+          const splitAt = brief.lastIndexOf("\n");
+          const head = brief.slice(0, splitAt);
+          const payload = JSON.parse(brief.slice(splitAt + 1)) as Record<string, unknown>;
+          captured.push({ head, payload, imageCount: images.length });
+          if (Array.isArray(payload.candidates)) {
+            return JSON.stringify(
+              (payload.candidates as Array<{ id: string }>).map((c, idx) => ({
+                id: c.id,
+                label: `镜头摘要 ${idx + 1}`,
+                reason: "起止姿态与剧情依据",
+                keep: true,
+                required: idx === 0,
+                position: idx + 1,
+              })),
+            );
+          }
+          return JSON.stringify({
+            order: (payload.times as Array<{ id: string }>).map(t => t.id),
+            required: [candidates[0]!.id],
+            summary: "已核对来源 1 与来源 2 衔接风险。",
+          });
+        },
+        () => clip.file,
+        () => {},
+        new AbortController().signal,
+        options,
+      );
+      return captured;
+    };
+
+    // 1) 多批联合精选（8 段 -> 2 批 + 1 次统筹，共 3 次调用，零额外调用与新字段）。
+    const multiJoint = await runWithCapture(job, items8, { contentScope: "visual_and_dialogue" });
+    assert.equal(multiJoint.length, 3);
+    for (const batchCall of multiJoint.slice(0, 2)) {
+      assert.match(batchCall.head, /reason 中简写该段开始与结束时的姿态.*关键物件变化/);
+      assert.match(batchCall.head, /不编造未见画面/);
+      assert.match(batchCall.head, /同源中间删段缺口.*跨素材重复动作/);
+      assert.match(batchCall.head, /必留（locked）.*关键问答/);
+      assert.match(batchCall.head, /非关键短尾句.*画面连续性/);
+      assert.match(batchCall.head, /仅在确实存在.*无法判断时.*片段时段.*待核对.*无冲突时不虚报/);
+      assert.match(batchCall.head, /不得宣称重复动作已全部去掉/);
+      assert.match(batchCall.head, /不要逐字抄录原始对白/);
+      assert.ok(!JSON.stringify(batchCall.payload).includes("SECRET_FILE_J1.mp4"));
+      assert.ok(!JSON.stringify(batchCall.payload).includes("SECRET_SOURCE_GOAL_J1"));
+      assert.deepEqual(Object.keys(batchCall.payload).sort(), ["batches", "candidates", "goal", "targetMs"]);
+    }
+    const batch0CandKeys = Object.keys((multiJoint[0]!.payload.candidates as Array<Record<string, unknown>>)[0]!).sort();
+    assert.deepEqual(batch0CandKeys, ["audioState", "dialogue", "endMs", "hasAudio", "id", "kind", "label", "locked", "quality", "slot", "sourceIndex", "startMs"]);
+    assert.equal(multiJoint[0]!.imageCount, 18);
+    assert.equal(multiJoint[1]!.imageCount, 6);
+
+    const composeCall = multiJoint[2]!;
+    assert.equal(composeCall.imageCount, 0);
+    assert.match(composeCall.head, /起止姿态.*同源中间删段.*跨素材重复动作/);
+    assert.match(composeCall.head, /必留（locked）.*关键问答/);
+    assert.match(composeCall.head, /非关键尾句.*画面连续性/);
+    assert.match(composeCall.head, /仅在确实存在.*无法判断时.*summary 如实提示风险与对应片段时段.*未知处明确标为待核对.*无冲突时不虚报/);
+    assert.match(composeCall.head, /严禁宣称「重复动作已全部去掉」/);
+    assert.ok(!/来源\s*2\s*·\s*10/.test(composeCall.head), "统筹提示不得放具体样片来源时码举例");
+    assert.match(composeCall.head, /不编造未见画面/);
+    assert.match(composeCall.head, /不要逐字抄录原始对白/);
+    assert.deepEqual(Object.keys(composeCall.payload).sort(), ["goal", "results", "targetMs", "times"]);
+    assert.ok(!JSON.stringify(composeCall.payload).includes("SECRET_FILE_J1.mp4"));
+    assert.ok(!JSON.stringify(composeCall.payload).includes("SECRET_SOURCE_GOAL_J1"));
+
+    // 2) 单批联合精选（3 段 -> 仅 1 次调用），同样覆盖姿态/连续性/诚实风险规则。
+    const singleJoint = await runWithCapture(job, items8.slice(0, 3), { contentScope: "visual_and_dialogue" });
+    assert.equal(singleJoint.length, 1);
+    assert.equal(singleJoint[0]!.imageCount, 9);
+    assert.match(singleJoint[0]!.head, /开始与结束时的姿态.*关键物件变化/);
+    assert.match(singleJoint[0]!.head, /非关键短尾句.*画面连续性/);
+    assert.match(singleJoint[0]!.head, /不得宣称重复动作已全部去掉/);
+
+    // 3) 仅画面路径与口播路径完全不受联合提示扰动，且仅画面零对白外发。
+    const visualOnly = await runWithCapture(job, items8, { contentScope: "visual_only" });
+    assert.equal(visualOnly.length, 3);
+    for (const call of visualOnly) {
+      assert.ok(!call.head.includes("手中关键物件变化"), "仅画面路径不得混入联合模式提示");
+      assert.ok(!call.head.includes("重复动作已全部去掉"), "仅画面路径不得混入联合模式提示");
+      assert.ok(!JSON.stringify(call.payload).includes("SECRET_LINE_J1"), "仅画面路径严禁外发对白");
+    }
+
+    const speechJob = makeJob("speech", [source], 120_000, "保留关键信息");
+    const speechItems: EditCandidate[] = [
+      { id: "s0-0", slot: 0, startMs: 0, endMs: 1000, kind: "speech", label: "第一句。", reason: "原声", locked: true },
+      { id: "s0-1000", slot: 0, startMs: 1000, endMs: 2000, kind: "speech", label: "第二句。", reason: "原声", locked: false },
+    ];
+    const speechCalls = await runWithCapture(speechJob, speechItems);
+    assert.equal(speechCalls.length, 1);
+    assert.equal(speechCalls[0]!.imageCount, 0);
+    assert.ok(!speechCalls[0]!.head.includes("手中关键物件变化"), "口播路径不得混入联合提示");
+    assert.ok(!speechCalls[0]!.head.includes("代理帧"), "口播路径不得混入实拍视觉提示");
+  });
 });

@@ -821,4 +821,253 @@ describe("FIELD-P0 白屏 hooks 一致性、联合精选授权与 #5 精修分�
     expect(screen.queryByText(/尚未调用大模型/)).not.toBeInTheDocument();
     expect(screen.queryByText(/人工分割调整边界/)).not.toBeInTheDocument();
   });
+
+  it("J2 同源前跳切接点预演：精确渲染成片时间与略过时段、点击从接点前 1.5s(不早于上镜开头)连播成片不进原片、多处定位不卡第 1 处、恢复即时更新、只读不写入，连续/跨源/倒序/口播不误报", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+
+    const sources: [EditSource, ...EditSource[]] = [
+      makeSource(0, 12_500),
+      makeSource(1, 12_000),
+      makeSource(2, 15_000),
+    ];
+    // 素材 1：保留 0–1s(短上镜 <1.5s) 与 2–12.5s（略过 1–2s，成片 00:01 跳切，起播钳制到上镜开头 0s）
+    // 素材 2：保留 0–12s（跨源切换，带 repeat 核对项验证不覆盖原有核对）
+    // 素材 3：保留 0–5s + 5–9.5s（同源相邻连续合并为 9.5s 镜，5s 处不误报）与 13.75–15s（略过 9.5–13.75s，成片 00:33 跳切，起播 31.5s 即原片 8.0s）
+    const items: [EditCandidate, ...EditCandidate[]] = [
+      { id: "v0-0", slot: 0, startMs: 0, endMs: 1000, frameMs: 500, quality: 88, label: "镜头 1A", reason: "开场", kind: "scene", locked: false },
+      { id: "v0-1000", slot: 0, startMs: 1000, endMs: 2000, frameMs: 1500, quality: 50, label: "镜头 1 略过", reason: "停顿动作", kind: "scene", locked: false },
+      { id: "v0-2000", slot: 0, startMs: 2000, endMs: 12_500, frameMs: 7000, quality: 90, label: "镜头 1B", reason: "接话", kind: "scene", locked: false },
+      { id: "v1-0", slot: 1, startMs: 0, endMs: 12_000, frameMs: 6000, quality: 89, label: "镜头 2", reason: "可能重复，待核对", kind: "scene", reviewHint: "repeat", locked: false },
+      { id: "v2-0", slot: 2, startMs: 0, endMs: 5000, frameMs: 2500, quality: 91, label: "镜头 3A", reason: "铺垫", kind: "scene", locked: false },
+      { id: "v2-5000", slot: 2, startMs: 5000, endMs: 9500, frameMs: 7250, quality: 91, label: "镜头 3B", reason: "问句收尾", kind: "scene", dialogue: "那件东西你放在哪了？", audioState: "speech", locked: false },
+      { id: "v2-9500", slot: 2, startMs: 9500, endMs: 13_750, frameMs: 11_600, quality: 72, label: "中间拿道具动作", reason: "无对白动作", kind: "scene", audioState: "ambient", locked: false },
+      { id: "v2-13750", slot: 2, startMs: 13_750, endMs: 15_000, frameMs: 14_350, quality: 90, label: "镜头 3 尾句", reason: "尾句回应", kind: "scene", dialogue: "我先过去看一眼。", audioState: "speech", locked: false },
+    ];
+    const jumpJob: EditJob = {
+      ...makeDramaJob(),
+      sources,
+      decision: {
+        revision: 2,
+        plan: { artifactId: "plan-j2", revisionId: "plan-j2-v2" },
+        order: ["v0-0", "v0-2000", "v1-0", "v2-0", "v2-5000", "v2-13750"],
+        captions: [],
+        semantic: true,
+        semanticScope: "visual_and_dialogue",
+        asrStatus: "ready",
+        canvas: "portrait",
+        durationMs: 34_250,
+        summary: "模型结合画面与对白完成精选。",
+        items,
+      },
+    };
+    const submitCommand = vi.fn().mockResolvedValue(null);
+    const { container, rerender } = render(
+      <EditReviewStage
+        session={makeSession(jumpJob, submitCommand)}
+        job={jumpJob}
+        artifacts={[]}
+        revisions={{}}
+        runs={[]}
+        openArtifact={vi.fn()}
+        openRun={vi.fn()}
+      />,
+    );
+
+    const markDecksReady = () => {
+      for (const v of Array.from(container.querySelectorAll("video"))) {
+        Object.defineProperty(v, "readyState", { configurable: true, value: 4 });
+      }
+    };
+    markDecksReady();
+
+    // 1. 仅识别 2 处真实同源前跳切（00:01 与 00:33），同源连续 5s 接缝与跨源 11.5s/23.5s 绝不误报；原有核对项完整保留。
+    const jumpGroup = screen.getByRole("group", { name: "同源跳切衔接核对" });
+    const jumpBtns = within(jumpGroup).getAllByRole("button");
+    expect(jumpBtns).toHaveLength(2);
+    expect(jumpBtns[0]).toHaveTextContent("看跳切 · 00:01");
+    expect(jumpBtns[0]).toHaveTextContent("素材 1 略过 1–2 秒");
+    expect(jumpBtns[1]).toHaveTextContent("看跳切 · 00:33");
+    expect(jumpBtns[1]).toHaveTextContent("素材 3 略过 9.5–13.75 秒");
+    expect(screen.getByText("建议核对 1 处（画面复核）")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复核第 1 处" })).toBeInTheDocument();
+
+    // 2. 点击第 1 处（上镜仅 1.0s < 1.5s）：钳制到上镜开头 0s 起播；即使随后播放推进改变 selectedId，点第 2 处也不卡在第 1 处。
+    await user.click(jumpBtns[0]!);
+    expect(jumpBtns[0]).toHaveAttribute("aria-current", "true");
+    let activeVideo = container.querySelector("video.edit-deck-active") as HTMLVideoElement;
+    expect(activeVideo.getAttribute("src")).toContain("blob-preview-0");
+    expect(activeVideo.currentTime).toBeCloseTo(0, 2);
+    expect(playSpy).toHaveBeenCalled();
+
+    // 模拟播放跨入第 2 镜导致 selectedId 变为 v0-2000，再点击第 2 处跳切（00:33）
+    activeVideo.currentTime = 1.0;
+    fireEvent.timeUpdate(activeVideo);
+    markDecksReady();
+
+    await user.click(jumpBtns[1]!);
+    expect(jumpBtns[1]).toHaveAttribute("aria-current", "true");
+    expect(screen.queryByRole("region", { name: "原片查看" })).toBeNull();
+    activeVideo = container.querySelector("video.edit-deck-active") as HTMLVideoElement;
+    // 成片 33.0s 接点前 1.5s = 成片 31.5s = 素材 3 原片 8.0s（23.5s + 8.0s = 31.5s）
+    expect(activeVideo.getAttribute("src")).toContain("blob-preview-2");
+    expect(activeVideo.currentTime).toBeCloseTo(8.0, 2);
+    expect(screen.getByLabelText("当前整版播放进度")).toHaveTextContent("00:31 / 00:34");
+
+    // 3. 正常连播跨过 9.5s 切点：直接切入素材 3 的 13.75s（跳过 9.5–13.75s 原片，且不中断连播）。
+    markDecksReady();
+    activeVideo.currentTime = 9.5;
+    fireEvent.timeUpdate(activeVideo);
+    const afterCutVideo = container.querySelector("video.edit-deck-active") as HTMLVideoElement;
+    expect(afterCutVideo.getAttribute("src")).toContain("blob-preview-2");
+    expect(afterCutVideo.currentTime).toBeCloseTo(13.75, 2);
+    expect(screen.getByLabelText("当前整版播放进度")).toHaveTextContent("00:33 / 00:34");
+    expect(container.querySelector(".edit-proxy-player")).toHaveAttribute("data-playing", "true");
+
+    // 4. 原有「复核第 1 处」（查看原片）照常可用；在原片查看态直接点「看跳切 · 00:33」可自动退出原片并准确定位到 31.5s（原片 8.0s）。
+    await user.click(screen.getByRole("button", { name: "复核第 1 处" }));
+    expect(screen.getByRole("region", { name: "原片查看" })).toBeInTheDocument();
+    await user.click(within(screen.getByRole("group", { name: "同源跳切衔接核对" })).getAllByRole("button")[1]!);
+    await waitFor(() => {
+      expect(screen.queryByRole("region", { name: "原片查看" })).toBeNull();
+    });
+    const resumed = container.querySelector("video.edit-deck-active") as HTMLVideoElement;
+    expect(resumed.getAttribute("src")).toContain("blob-preview-2");
+    fireEvent.loadedMetadata(resumed);
+    expect(resumed.currentTime).toBeCloseTo(8.0, 2);
+    expect(screen.getByLabelText("当前整版播放进度")).toHaveTextContent("00:31 / 00:34");
+
+    // 5. 在「查看删减」恢复 v2-9500 后，00:33 跳切即时消失；只读历史版点击「看跳切」仅本地预演不触发 submitCommand。
+    await user.click(screen.getByRole("button", { name: /查看删减/ }));
+    const removedPanel = screen.getByRole("region", { name: "已删减片段" });
+    const v2Row = within(removedPanel).getByText("中间拿道具动作").closest("li")!;
+    await user.click(within(v2Row).getByRole("button", { name: /^恢复/ }));
+    expect(submitCommand).toHaveBeenCalledTimes(1);
+
+    const restoredJob: EditJob = {
+      ...jumpJob,
+      revision: jumpJob.revision + 1,
+      decision: {
+        ...jumpJob.decision!,
+        revision: 3,
+        order: ["v0-0", "v0-2000", "v1-0", "v2-0", "v2-5000", "v2-9500", "v2-13750"],
+        durationMs: 38_500,
+      },
+    };
+    rerender(
+      <EditReviewStage
+        session={makeSession(restoredJob, submitCommand)}
+        job={restoredJob}
+        artifacts={[]}
+        revisions={{}}
+        runs={[]}
+        openArtifact={vi.fn()}
+        openRun={vi.fn()}
+      />,
+    );
+    const remainingBtns = within(screen.getByRole("group", { name: "同源跳切衔接核对" })).getAllByRole("button");
+    expect(remainingBtns).toHaveLength(1);
+    expect(remainingBtns[0]).toHaveTextContent("看跳切 · 00:01");
+
+    submitCommand.mockClear();
+    const readonlySession: EditSession = {
+      ...makeSession(restoredJob, submitCommand),
+      activeDecision: jumpJob.decision!,
+      viewingHistorical: true,
+    };
+    rerender(
+      <EditReviewStage
+        session={readonlySession}
+        job={restoredJob}
+        artifacts={[]}
+        revisions={{}}
+        runs={[]}
+        openArtifact={vi.fn()}
+        openRun={vi.fn()}
+      />,
+    );
+    await user.click(within(screen.getByRole("group", { name: "同源跳切衔接核对" })).getAllByRole("button")[1]!);
+    expect(submitCommand).not.toHaveBeenCalled();
+
+    // 6. 反例：同源连续 + 跨源 + 同源倒序回切（素材 3 先 13.75–15s 再 0–5s）绝不误报；口播模式同源前跳亦不误报。
+    const reverseAndContiguousJob: EditJob = {
+      ...jumpJob,
+      decision: {
+        ...jumpJob.decision!,
+        order: ["v0-0", "v0-1000", "v1-0", "v2-13750", "v2-0"],
+        durationMs: 20_250,
+      },
+    };
+    rerender(
+      <EditReviewStage
+        session={makeSession(reverseAndContiguousJob, submitCommand)}
+        job={reverseAndContiguousJob}
+        artifacts={[]}
+        revisions={{}}
+        runs={[]}
+        openArtifact={vi.fn()}
+        openRun={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("group", { name: "同源跳切衔接核对" })).toBeNull();
+    expect(screen.queryByText(/看跳切/)).toBeNull();
+
+    const speechSkipJob: EditJob = {
+      ...jumpJob,
+      mode: "speech",
+      decision: {
+        ...jumpJob.decision!,
+        items: [
+          { id: "s0-0", slot: 0, startMs: 0, endMs: 3000, label: "第一句。", reason: "原声", kind: "speech", locked: false },
+          { id: "s0-3000", slot: 0, startMs: 3000, endMs: 6000, label: "口误。", reason: "口误", kind: "speech", locked: false },
+          { id: "s0-6000", slot: 0, startMs: 6000, endMs: 9000, label: "第二句。", reason: "原声", kind: "speech", locked: false },
+        ],
+        order: ["s0-0", "s0-6000"],
+        durationMs: 6000,
+      },
+    };
+    rerender(
+      <EditReviewStage
+        session={makeSession(speechSkipJob, submitCommand)}
+        job={speechSkipJob}
+        artifacts={[]}
+        revisions={{}}
+        runs={[]}
+        openArtifact={vi.fn()}
+        openRun={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("group", { name: "同源跳切衔接核对" })).toBeNull();
+    expect(screen.queryByText(/看跳切/)).toBeNull();
+
+    // 7. 反例：存在有效同源前跳缺口（素材 3 0–9.5s -> 13.75–15s），但另一入选段来源失效（播放器未挂载）时，提示原片不可用且绝不渲染「看跳切」。
+    const missingSourceJob: EditJob = {
+      ...jumpJob,
+      decision: {
+        ...jumpJob.decision!,
+        items: [
+          ...jumpJob.decision!.items,
+          { id: "v9-0", slot: 9, startMs: 0, endMs: 3000, frameMs: 1500, quality: 80, label: "失效来源镜头", reason: "原片已删", kind: "scene", locked: false },
+        ],
+        order: ["v9-0", "v2-0", "v2-5000", "v2-13750"],
+        durationMs: 13_750,
+      },
+    };
+    rerender(
+      <EditReviewStage
+        session={makeSession(missingSourceJob, submitCommand)}
+        job={missingSourceJob}
+        artifacts={[]}
+        revisions={{}}
+        runs={[]}
+        openArtifact={vi.fn()}
+        openRun={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("所选原片已不可用，请检查素材是否已被删除。");
+    expect(screen.queryByRole("group", { name: "同源跳切衔接核对" })).toBeNull();
+    expect(screen.queryByText(/看跳切/)).toBeNull();
+  });
 });
