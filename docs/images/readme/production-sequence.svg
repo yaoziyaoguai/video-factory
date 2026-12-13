@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 610" width="1160" height="610" role="img" aria-labelledby="title description">
+  <title id="title">Frame 的媒体生成时序</title>
+  <desc id="description">工作台发送要求，服务端通过 Pi 生成提案。用户确认后，服务端用一个事务冻结输入和预算、创建运行。Worker 领取任务，校验回传的媒体并保存新修订。服务端推送交付事件。</desc>
+  <defs>
+    <linearGradient id="surface" x2="1" y2=".5">
+      <stop stop-color="#182022"/>
+      <stop offset="1" stop-color="#0b0f12"/>
+    </linearGradient>
+    <pattern id="grid" width="25" height="25" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".95" fill="#87999f" opacity=".19"/>
+    </pattern>
+    <marker id="arrow" orient="auto" markerWidth="8" markerHeight="8" refX="7" refY="4">
+      <path fill="#96e7cf" d="M0 0 8 4 0 8 2 4z"/>
+    </marker>
+    <marker id="confirm" orient="auto" markerWidth="8" markerHeight="8" refX="7" refY="4">
+      <path fill="#ffb26b" d="M0 0 8 4 0 8 2 4z"/>
+    </marker>
+    <style>
+      text { text-anchor:middle; fill:#eef4f2; font: 23px -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif }
+      .actor { font-weight:650; font-size:27px }
+      .role { fill:#b6c4c6; font-size:21px }
+      .event { fill:#96e7cf; font:21px Menlo, Consolas, monospace }
+      .lane { stroke:#728388; stroke-width:1.6; stroke-dasharray:5 7 }
+      .signal { stroke:#96e7cf; stroke-width:2.3; fill:none; marker-end:url(#arrow) }
+      .consent { fill:#ffbf83; font-weight:600 }
+    </style>
+  </defs>
+  <rect width="1160" height="610" fill="url(#surface)"/>
+  <rect width="1160" height="610" fill="url(#grid)"/>
+  <path d="M40 115H1120" stroke="#455256"/>
+  <g transform="translate(165 57)">
+    <text class="actor">React</text>
+    <text class="role" y="34">工作台</text>
+  </g>
+  <g transform="translate(580 57)">
+    <text class="actor">Frame Server</text>
+    <text class="role" y="34">Fastify · Pi · SQLite</text>
+  </g>
+  <g transform="translate(995 57)">
+    <text class="actor">ProductionWorker</text>
+    <text class="role" y="34">后台制作</text>
+  </g>
+  <path class="lane" d="M165 115V569M580 115V569M995 115V569"/>
+  <path fill="#96e7cf" d="M160 131h10v115h-10zM575 131h10v115h-10zM990 351h10v143h-10zM575 448h10v127h-10zM160 528h10v47h-10z"/>
+  <path class="signal" d="M170 170H572"/>
+  <text x="372" y="155">提交创作要求</text>
+  <path class="signal" stroke-dasharray="7 5" d="M575 235H173"/>
+  <text class="event" x="372" y="217">proposal.changed</text>
+  <text class="event" x="787" y="181">prepare_production</text>
+  <text class="role" x="787" y="216">准备提案与费用说明</text>
+  <rect x="40" y="263" width="1080" height="74" rx="6" stroke="#8b603b" fill="#2e251e"/>
+  <path d="M165 317H572" stroke="#ffb26b" stroke-width="2.4" marker-end="url(#confirm)"/>
+  <circle cx="165" cy="317" r="5" fill="#ffb26b"/>
+  <text class="consent" x="372" y="301">创作者确认制作</text>
+  <text class="consent" x="787" y="309">锁定版本与额度，创建任务</text>
+  <path class="signal" d="M585 420H987"/>
+  <text x="787" y="403">领取已排队的任务</text>
+  <path class="signal" d="M990 481H588"/>
+  <text x="787" y="465">取回并校验媒体，写入新版本</text>
+  <text class="event" x="372" y="375">202 Accepted</text>
+  <path class="signal" stroke-dasharray="7 5" d="M575 390H173"/>
+  <path class="signal" stroke-dasharray="7 5" d="M575 558H173"/>
+  <text class="event" x="372" y="541">artifact.delivered</text>
+  <text class="role" x="787" y="547">SSE 推送，断线后按游标续订</text>
+</svg>
