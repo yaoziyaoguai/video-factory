@@ -35,7 +35,7 @@ export function FrameWelcome({ simulated = false, onChoose }: { simulated?: bool
   return <div className="agent-welcome">
     <span className="agent-intro-mark"><Sparkles aria-hidden="true" /></span>
     <h2>今天，想一起做些什么？</h2>
-    <p>说说想法，或者发来素材，告诉我怎么剪。</p>
+    <p>说说你想做的视频，也可以发来素材让我剪。</p>
     <div className="agent-examples">{examples.map((text, index) => <button type="button" key={text} onClick={() => onChoose(text)}>
       <span className="agent-example-index" aria-hidden="true">{index === 0 ? <MessageCircle /> : index === 1 ? <FileText /> : <Scissors />}</span>
       <span>{text}</span><ChevronRight aria-hidden="true" />
@@ -109,9 +109,11 @@ function describeEmptyStageUpload({
     return chatHidden ? "有素材上传失败，请展开「对话」重试或移除。" : "有素材上传失败，请在对话中重试或移除。";
   }
   if (files > 0) {
-    return chatHidden ? "素材已就绪，请展开「对话」写下剪辑要求。" : "在对话里写下剪辑要求，发送后开始处理。";
+    return chatHidden
+      ? "素材已就绪。展开「对话」说说想怎么做，发送后开始处理。"
+      : "素材已就绪。在对话里说说想怎么做，发送后开始处理。";
   }
-  return "把视频、图片或音频拖到这里，也可以先聊想法。";
+  return "在对话里说说想法，或拖入视频、参考图和音频。";
 }
 
 export function FrameEmptyPreview({
@@ -168,7 +170,7 @@ export function FrameEmptyPreview({
       <path d={waveform} stroke="#818895" strokeWidth="2" />
       <g className="sheet-playhead"><path d="M185 10h10v7l-5 5-5-5z" fill="currentColor" /><path d="M190 20V139" stroke="currentColor" strokeWidth="1.5" /></g>
     </svg>
-    <h2>{active ? "松开，添加到当前对话" : files ? `已选择 ${files} 件素材` : "有素材想剪？"}</h2>
+    <h2>{active ? "松开，添加到当前对话" : files ? `已选择 ${files} 件素材` : "有个想法就能做视频"}</h2>
     {onAttach && !disabled ? <>
       <p>{describeEmptyStageUpload({ files, pending, hasPendingRecovery, storageUnreadable, autoSendArmed, canSend, chatHidden })}</p>
       <button className="agent-stage-attach" type="button" onClick={() => onAttach()}><Upload aria-hidden="true" />{files ? "继续添加素材" : "选择素材"}</button>

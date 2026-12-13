@@ -666,23 +666,27 @@ export async function sceneChoices(
     });
   }
 
-  // 在已有较长对白候选（>=5s）内部，若遇明显低能量句隙（>=220ms）后紧接明显动作上升，
-  // 至多补留 1 个可选边界（两侧均 >=1.5s），方便模型/用户保留前段对白同时删去后段重复动作；不普遍碎切。
+  // 在已有较长对白候选（>=5s）内部，至多针对 1 处间隔补留可选边界（两侧及孤立动作段均 >=1.5s），方便模型/用户保留对白同时删去无词/重复动作；不普遍碎切：
+  // 1) 短/中句隙（220ms–1.8s）：沿用低声能句隙中点 + 句隙后明显动作上升；
+  // 2) 长无词间隙（>=1.8s，含末句后至段尾）：用可靠句尾留白作左边界（不盲取中点），核验音量显著下降、全程无词且后段存在真实持续动作（动作可早于句尾开始）；
+  //    若下一句也落在当前初切段内且下句前安全留白可满足两侧/动作段均 >=1.5s 且安全避开词/句/声能，则在同一次长间隔补右边界将中间动作单独分段；否则保守不切右边界。
   const refinedCuts: typeof cuts = [];
   for (const segment of cuts) {
-    if (segment.staticTail || dialogueCues.length < 2 || segment.endMs - segment.startMs < 5000) {
+    if (segment.staticTail || !hasAsr || dialogueCues.length === 0 || segment.endMs - segment.startMs < 5000) {
       refinedCuts.push(segment);
       continue;
     }
-    let bestSplitMs: number | null = null;
+    let bestSplits: number[] | null = null;
     let bestScore = 0;
+
+    // 路径 1：短/中句隙（保持原有行为，避免破坏已验证的短停顿动作上升切点）。
     for (let idx = 0; idx < dialogueCues.length - 1; idx++) {
       const prevCue = dialogueCues[idx]!;
       const nextCue = dialogueCues[idx + 1]!;
       const gapStart = prevCue.endMs;
       const gapEnd = nextCue.startMs;
       const gapMs = gapEnd - gapStart;
-      if (gapMs < 220) continue;
+      if (gapMs < 220 || gapMs >= 1800) continue;
       const gapMid = Math.round((gapStart + gapEnd) / 2);
       const snapped = Math.round(gapMid / 250) * 250;
       const candidateMs = snapped >= gapStart && snapped <= gapEnd ? snapped : gapMid;
@@ -717,26 +721,129 @@ export async function sceneChoices(
       const score = postPeak - preMean + Math.max(0, postMean - preMean);
       if (score > bestScore) {
         bestScore = score;
-        bestSplitMs = candidateMs;
+        bestSplits = [candidateMs];
       }
     }
-    if (bestSplitMs !== null) {
-      refinedCuts.push(
-        {
-          startMs: segment.startMs,
-          endMs: bestSplitMs,
-          crossedAudioStart: segment.crossedAudioStart,
-          crossedAudioEnd: false,
+
+    // 路径 2：长无词间隙句尾留白边界（每段至多选 1 组长间隔；仅在有音轨且能核验音量显著下降 + 无词 + 后段真实持续动作时触发）。
+    if (bestSplits === null && source.hasAudio && audioBuckets.length > 0) {
+      for (let idx = 0; idx < dialogueCues.length; idx++) {
+        const prevCue = dialogueCues[idx]!;
+        if (prevCue.endMs <= segment.startMs || prevCue.startMs >= segment.endMs) continue;
+        // 仅对起点完整落在本段内的句子建立句尾边界，避免误用前段拖入的尾音。
+        if (prevCue.startMs < segment.startMs - 150) continue;
+        const nextCue = dialogueCues[idx + 1];
+        const gapStart = prevCue.endMs;
+        const gapEnd = nextCue ? nextCue.startMs : source.durationMs;
+        const gapMs = gapEnd - gapStart;
+        if (gapMs < 1800) continue;
+
+        const cueWords = usableWords.filter(w => {
+          const wMid = w.offsetMs + w.durationMs / 2;
+          return wMid >= prevCue.startMs - 50 && wMid <= prevCue.endMs + 50;
+        });
+        const firstWordStartMs = cueWords.length > 0
+          ? Math.min(...cueWords.map(w => w.offsetMs))
+          : prevCue.startMs;
+        const lastWordEndMs = cueWords.length > 0
+          ? Math.max(...cueWords.map(w => Math.min(source.durationMs, w.offsetMs + w.durationMs)))
+          : prevCue.endMs;
+
+        // 锚定在末词后 >=150ms 且 VAD cue 结束后 >100ms（避免被 hasSpokenWordNear(100) 包含式拦截）的 250ms 帧网格上。
+        const rawAnchor = Math.max(lastWordEndMs + 150, prevCue.endMs + 101);
+        const candidateMs = Math.ceil(rawAnchor / 250) * 250;
+        const postGapEnd = Math.min(segment.endMs, gapEnd);
+
+        // postGapEnd = min(segment.endMs, gapEnd)，故 postGapEnd - candidateMs >= 1500 同时保证右侧与距下句起音均充足。
+        if (candidateMs - segment.startMs < 1500 || postGapEnd - candidateMs < 1500) continue;
+        if (cueContaining(candidateMs) || hasSpokenWordNear(candidateMs, 100)) continue;
+
+        // 当下一句也落在当前初切段内时，尝试在下句前安全留白处补右边界，把中间动作单独分段；不安全或尾句过短则保守不切右边界。
+        let rightCutMs: number | null = null;
+        if (nextCue && nextCue.startMs < segment.endMs) {
+          const nextCueWords = usableWords.filter(w => {
+            const wMid = w.offsetMs + w.durationMs / 2;
+            return wMid >= nextCue.startMs - 50 && wMid <= nextCue.endMs + 50;
+          });
+          const nextFirstWordStartMs = nextCueWords.length > 0
+            ? Math.min(...nextCueWords.map(w => w.offsetMs))
+            : nextCue.startMs;
+          const rawRightAnchor = Math.min(nextFirstWordStartMs - 150, nextCue.startMs - 101);
+          const rightCandidateMs = Math.floor(rawRightAnchor / 250) * 250;
+          if (
+            rightCandidateMs - candidateMs >= 1500
+            && segment.endMs - rightCandidateMs >= 1500
+            && !cueContaining(rightCandidateMs)
+            && !hasSpokenWordNear(rightCandidateMs, 100)
+          ) {
+            rightCutMs = rightCandidateMs;
+          }
+        }
+
+        if (usableWords.some(w => w.offsetMs + w.durationMs > candidateMs + 50 && w.offsetMs < postGapEnd - 50)) continue;
+
+        // 用真实词区间衡量前句音量，并核验切点及整个无词段音量显著下降，拦截连续高能量无词/ASR 漏词。
+        const speechStartMs = Math.max(segment.startMs, firstWordStartMs);
+        const speechEndMs = Math.max(speechStartMs + 200, Math.min(candidateMs, lastWordEndMs));
+        const prevAudio = summarizeAudioSegment(audioBuckets, speechStartMs, speechEndMs);
+        if (prevAudio.meanRms < AUDIO_ACTIVE_RMS) continue;
+        const postAudio = summarizeAudioSegment(audioBuckets, candidateMs, postGapEnd);
+        const edgeAudio = summarizeAudioSegment(audioBuckets, candidateMs, Math.min(postGapEnd, candidateMs + 600));
+        const bucketFrom = Math.max(0, Math.floor(candidateMs / AUDIO_BUCKET_MS));
+        const bucketTo = Math.min(audioBuckets.length, Math.ceil(postGapEnd / AUDIO_BUCKET_MS));
+        const loudBuckets = audioBuckets
+          .slice(bucketFrom, bucketTo)
+          .filter(b => b.rms >= prevAudio.meanRms * 0.55).length;
+        const clearVolumeDrop =
+          postAudio.meanRms <= prevAudio.meanRms * 0.45
+          && postAudio.activeRatio <= 0.30
+          && edgeAudio.meanRms <= prevAudio.meanRms * 0.55
+          && edgeAudio.activeRatio <= 0.35
+          && loudBuckets < 3;
+        if (!clearVolumeDrop) continue;
+
+        if (rightCutMs !== null && nextCue) {
+          // 补右边界前额外确认右切点前 600ms 同样安静，不切进下句提前起音/吸气声。
+          const rightEdgeAudio = summarizeAudioSegment(audioBuckets, Math.max(candidateMs, rightCutMs - 600), rightCutMs);
+          const nextSpeechEnd = Math.min(segment.endMs, Math.max(nextCue.startMs + 200, nextCue.endMs));
+          const nextAudio = summarizeAudioSegment(audioBuckets, nextCue.startMs, nextSpeechEnd);
+          const rightEdgeQuiet =
+            rightEdgeAudio.meanRms <= prevAudio.meanRms * 0.55
+            && rightEdgeAudio.activeRatio <= 0.35
+            && (nextAudio.meanRms < AUDIO_ACTIVE_RMS || rightEdgeAudio.meanRms <= nextAudio.meanRms * 0.55);
+          if (!rightEdgeQuiet) rightCutMs = null;
+        }
+
+        // 严格检测切点之后的无词区间是否存在真实持续动作：至少 3 个帧差 >=3.0 且峰值 >=6.0，彻底排除微抖与单帧亮闪（至多产生 2 个高差值）。
+        const motionEndMs = rightCutMs ?? postGapEnd;
+        const postFrom = Math.min(frameDiffs.length - 1, Math.max(1, Math.floor(candidateMs / 250) + 1));
+        const postTo = Math.min(frameDiffs.length, Math.max(postFrom, Math.floor(motionEndMs / 250)));
+        const postSlice = frameDiffs.slice(postFrom, postTo);
+        if (postSlice.length < 4) continue;
+        const postMean = postSlice.reduce((sum, d) => sum + d, 0) / postSlice.length;
+        const postPeak = Math.max(...postSlice);
+        const activeMotionFrames = postSlice.filter(d => d >= 3.0).length;
+        const hasRealAction = postPeak >= 6.0 && activeMotionFrames >= 3;
+        if (!hasRealAction) continue;
+
+        const score = postPeak + postMean + (motionEndMs - candidateMs) / 1000;
+        if (score > bestScore) {
+          bestScore = score;
+          bestSplits = rightCutMs !== null ? [candidateMs, rightCutMs] : [candidateMs];
+        }
+      }
+    }
+    if (bestSplits !== null) {
+      const points = [segment.startMs, ...bestSplits, segment.endMs];
+      for (let i = 0; i < points.length - 1; i++) {
+        refinedCuts.push({
+          startMs: points[i]!,
+          endMs: points[i + 1]!,
+          crossedAudioStart: i === 0 ? segment.crossedAudioStart : false,
+          crossedAudioEnd: i === points.length - 2 ? segment.crossedAudioEnd : false,
           staticTail: false,
-        },
-        {
-          startMs: bestSplitMs,
-          endMs: segment.endMs,
-          crossedAudioStart: false,
-          crossedAudioEnd: segment.crossedAudioEnd,
-          staticTail: false,
-        },
-      );
+        });
+      }
     } else {
       refinedCuts.push(segment);
     }

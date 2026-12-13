@@ -1308,4 +1308,328 @@ describe("短剧实拍对白保护：窄路由纠正、拖尾物理切点、双�
       await svc.close();
     }
   });
+
+  test("G1 长无词间隙句尾留白可选边界：动作早于句尾仍可保留问句并独立删中间动作、不丢尾句；严守连续高能量/无ASR/无声/无动作反例", async () => {
+    const questionTiming: SpeechTiming = {
+      words: [
+        { text: "前段先交代完整背景情况。", offsetMs: 300, durationMs: 7100 },
+        { text: "那件东西", offsetMs: 7780, durationMs: 720 },
+        { text: "你放在哪了？", offsetMs: 8550, durationMs: 730 },
+        { text: "我先过去看一眼。", offsetMs: 14410, durationMs: 490 },
+      ],
+      starts: [250, 7750, 14380],
+      ends: [7450, 9390, 14950],
+    };
+
+    // 正例 1：15s 合成片（0–7.7 对白、7.78–9.39 关键问句且末词 9.28、8.8–13.75 动作已早于句尾起身并持续离场拿道具、9.5–13.75 低底噪 ~-41dB 对比前句 ~-18dB、14.41 尾句）。
+    const motionFilter =
+      "color=c=#363636:s=320x180:r=8:d=15,"
+      + "drawbox=x=24:y=24:w=120:h=105:color=#707070:t=fill:enable='between(t,8.8,13.75)*lt(mod(t,0.5),0.25)',"
+      + "drawbox=x=168:y=24:w=120:h=105:color=#707070:t=fill:enable='between(t,8.8,13.75)*gte(mod(t,0.5),0.25)'";
+    const quietGapAudio =
+      "aevalsrc='0.012*sin(2*PI*180*t)+0.18*sin(2*PI*420*t)*(between(t,0.3,7.4)+between(t,7.78,9.35)+between(t,14.41,14.95))':s=16000:d=15";
+    const posClip = await makeClip("g1-long-gap-pos", 15, motionFilter, quietGapAudio);
+    const posItems = await sceneChoices(
+      posClip.file,
+      0,
+      posClip.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      questionTiming,
+    );
+
+    const questionSeg = posItems.find(c => c.dialogue?.includes("你放在哪了"));
+    assert.ok(questionSeg, `应完整保留关键问句，实际分段：${posItems.map(c => `${c.startMs}-${c.endMs}:${c.dialogue ?? ""}`).join(" | ")}`);
+    assert.equal(
+      questionSeg.endMs,
+      9500,
+      `真实 9390ms VAD cue 应精确保持 9500ms 切点，实际问句段：${questionSeg.startMs}-${questionSeg.endMs}`,
+    );
+
+    // 边界用例 ①：VAD ends[1] 由 9390 紧贴到 9400 时，不被 hasSpokenWordNear(100) 包含式拦截，自动避开至 9750ms。
+    const edge9400Items = await sceneChoices(
+      posClip.file,
+      0,
+      posClip.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      { ...questionTiming, ends: [7450, 9400, 14950] },
+    );
+    const edge9400Q = edge9400Items.find(c => c.dialogue?.includes("你放在哪了"));
+    assert.equal(
+      edge9400Q?.endMs,
+      9750,
+      `VAD 尾 9400ms 须避开 hasSpokenWordNear(100) 包含式边界并落在 9750ms，实际：${edge9400Items.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+    const actionSeg = posItems.find(c => c.startMs === questionSeg.endMs);
+    assert.ok(actionSeg, "问句后应有独立的中间动作候选段");
+    assert.equal(actionSeg.dialogue, undefined, "中间无词动作段不应串入问句或尾句对白");
+    assert.ok(actionSeg.endMs - actionSeg.startMs >= 3500, `中间动作段应覆盖剩余无词动作区间，实际 ${actionSeg.startMs}-${actionSeg.endMs}`);
+    const trailingSeg = posItems.find(c => c.dialogue?.includes("我先过去看一眼"));
+    assert.ok(trailingSeg, "14.41s 明确尾句绝不可丢失");
+    assert.ok(posItems.length <= 5, `谨慎控制分段，不可普遍碎切，实际 ${posItems.length} 段`);
+
+    // 初筛绝不自动删去中间动作段，仅提供可选边界。
+    const localInit = localChoices(makeJob("highlights", [posClip.source], 120_000, "同场戏短剧，去掉重复动作"), structuredClone(posItems), []);
+    assert.ok(localInit.order.includes(actionSeg.id), "长无词动作段仅为可选边界，初筛不得自动删去");
+
+    // 联合精选模型可保留前段+问句+尾句并独立删除中间动作段。
+    const binding = { providerId: "vision-provider", modelId: "vision-pro", configurationRevisionId: "cfg-g1", connectionId: "conn-g1" };
+    const jointPicked = await judgeSelection(
+      makeJob("highlights", [posClip.source], 120_000, "同场戏短剧，保问句和尾句，删中间重复动作"),
+      structuredClone(posItems),
+      binding,
+      async (_m, brief) => {
+        const parsed = JSON.parse(brief.split("\n").at(-1)!);
+        let pos = 0;
+        return JSON.stringify(parsed.candidates.map((c: { id: string }) => {
+          const keep = c.id !== actionSeg.id;
+          return {
+            id: c.id,
+            label: keep ? "保留对白段" : "中间无词重复动作",
+            reason: keep ? "保留完整问答与尾句" : "删去无对白重复动作",
+            keep,
+            required: false,
+            position: keep ? ++pos : 0,
+          };
+        }));
+      },
+      () => posClip.file,
+      () => {},
+      new AbortController().signal,
+      { contentScope: "visual_and_dialogue" },
+    );
+    assert.ok(jointPicked.order.includes(questionSeg.id), "联合精选可保留完整问句");
+    assert.ok(jointPicked.order.includes(trailingSeg.id), "联合精选可保留明确尾句");
+    assert.ok(!jointPicked.order.includes(actionSeg.id), "联合精选可独立删除中间无词重复动作");
+
+    // 正例 2：段内唯一末句（无 nextCue）后接 >=2s 低音量无词动作，同样在句尾留白处补留边界。
+    const singleCueClip = await makeClip(
+      "g1-tail-action-single-cue",
+      10,
+      "color=c=#363636:s=320x180:r=8:d=10,drawbox=x=24:y=24:w=120:h=105:color=#707070:t=fill:enable='between(t,2.8,9.5)*lt(mod(t,0.5),0.25)',drawbox=x=168:y=24:w=120:h=105:color=#707070:t=fill:enable='between(t,2.8,9.5)*gte(mod(t,0.5),0.25)'",
+      "aevalsrc='0.012*sin(2*PI*180*t)+0.18*sin(2*PI*420*t)*between(t,0.5,3.2)':s=16000:d=10",
+    );
+    const singleCueItems = await sceneChoices(
+      singleCueClip.file,
+      0,
+      singleCueClip.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      {
+        words: [{ text: "这句话说完我再起身离开。", offsetMs: 500, durationMs: 2700 }],
+        starts: [450],
+        ends: [3250],
+      },
+    );
+    const singleCueTalk = singleCueItems.find(c => c.dialogue?.includes("这句话说完"));
+    assert.ok(singleCueTalk, "应保留唯一末句");
+    assert.ok(
+      singleCueTalk.endMs >= 3350 && singleCueTalk.endMs <= 3750,
+      `无 nextCue 的末句后长无词动作应在句尾留白切出边界，实际：${singleCueItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+
+    // 反例 1：连续高能量无词（如 ASR 漏词或持续高音量原声）-> 必须保护原声，禁止在 ~9.5s 切开。
+    const loudGapAudio =
+      "aevalsrc='0.012*sin(2*PI*180*t)+0.18*sin(2*PI*420*t)*(between(t,0.3,7.4)+between(t,7.78,13.75)+between(t,14.41,14.95))':s=16000:d=15";
+    const loudGapClip = await makeClip("g1-loud-wordless-neg", 15, motionFilter, loudGapAudio);
+    const loudGapItems = await sceneChoices(
+      loudGapClip.file,
+      0,
+      loudGapClip.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      questionTiming,
+    );
+    assert.ok(
+      !loudGapItems.some(c => c.endMs >= 9400 && c.endMs <= 9800),
+      `连续高能量无词区间不得在 ~9.5s 误切，实际：${loudGapItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+
+    // 反例 2：无 ASR（speechTiming = undefined）-> 不触发长无词句尾切分。
+    const noAsrItems = await sceneChoices(
+      posClip.file,
+      0,
+      posClip.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+    );
+    assert.ok(
+      !noAsrItems.some(c => c.endMs >= 9400 && c.endMs <= 9800),
+      `无 ASR 时不得凭空在 ~9.5s 切分，实际：${noAsrItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+
+    // 反例 3：无声视频（无音轨，无法证实音量下降）-> 不触发长无词切分。
+    const silentFile = path.join(root, "g1-silent-neg.mp4");
+    await run("ffmpeg", [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", motionFilter,
+      "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      silentFile,
+    ]);
+    const silentSource: EditSource = {
+      ...posClip.source,
+      name: "g1-silent-neg.mp4",
+      hasAudio: false,
+    };
+    const silentItems = await sceneChoices(
+      silentFile,
+      0,
+      silentSource,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      questionTiming,
+    );
+    assert.ok(
+      !silentItems.some(c => c.endMs >= 9400 && c.endMs <= 9800),
+      `无声原片无音量下降依据，不得触发长无词切分，实际：${silentItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+
+    // 反例 4：无真实动作（仅静态画面/微抖的安静停顿）-> 不碎切。
+    const calmClip = await makeClip(
+      "g1-calm-pause-neg",
+      15,
+      "color=c=#363636:s=320x180:r=8:d=15,drawbox=x=60:y=40:w=120:h=90:color=#686868:t=fill",
+      quietGapAudio,
+    );
+    const calmItems = await sceneChoices(
+      calmClip.file,
+      0,
+      calmClip.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      questionTiming,
+    );
+    assert.ok(
+      !calmItems.some(c => c.endMs >= 9400 && c.endMs <= 9800),
+      `无真实动作证据的安静停顿不得碎切，实际：${calmItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+
+    // 反例 5：单帧亮闪（帧差 ~33，低于 42 硬切线确保进入 refinedCuts；4fps 下仅闪 1 帧产生 2 个高差值，峰值 ~33 且均值 ~4.1>=2.2 但非持续动作）-> 必须拦截，不得在 ~9.5s 误切。
+    const flashClip = await makeClip(
+      "g1-single-frame-flash-neg",
+      15,
+      "color=c=#363636:s=320x180:r=8:d=15,drawbox=x=60:y=30:w=200:h=120:color=#868686:t=fill:enable='between(t,11.0,11.15)'",
+      quietGapAudio,
+    );
+    const flashItems = await sceneChoices(
+      flashClip.file,
+      0,
+      flashClip.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      questionTiming,
+    );
+    assert.ok(
+      !flashItems.some(c => c.endMs >= 10_750 && c.endMs <= 11_500),
+      `测试夹具闪帧差值须低于 42 硬切线以真正覆盖 refinedCuts，实际：${flashItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+    assert.ok(
+      !flashItems.some(c => c.endMs >= 9400 && c.endMs <= 9800),
+      `单帧亮闪只产生至多 2 个高帧差，不得被当作持续动作切分，实际：${flashItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+
+    // 正例 3（项 ②）：8s 单镜内 0.3–2.0s 问句 + 低声能持续动作到 5.6s + 5.6–7.2s 尾句同在初切段内 -> 补右边界把中间动作单独分段，可删动作保两头且初筛不自动删。
+    const singleShot8s = await makeClip(
+      "g1-in-segment-both-bounds-8s",
+      8,
+      "color=c=#363636:s=320x180:r=8:d=8,"
+        + "drawbox=x=24:y=24:w=120:h=105:color=#707070:t=fill:enable='between(t,1.8,5.5)*lt(mod(t,0.5),0.25)',"
+        + "drawbox=x=168:y=24:w=120:h=105:color=#707070:t=fill:enable='between(t,1.8,5.5)*gte(mod(t,0.5),0.25)'",
+      "aevalsrc='0.012*sin(2*PI*180*t)+0.18*sin(2*PI*420*t)*(between(t,0.3,2.0)+between(t,5.6,7.2))':s=16000:d=8",
+    );
+    const timing8s: SpeechTiming = {
+      words: [
+        { text: "这份文件你放哪了？", offsetMs: 300, durationMs: 1700 },
+        { text: "原来就在桌角这边。", offsetMs: 5600, durationMs: 1600 },
+      ],
+      starts: [260, 5560],
+      ends: [2040, 7240],
+    };
+    const items8s = await sceneChoices(
+      singleShot8s.file,
+      0,
+      singleShot8s.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      timing8s,
+    );
+    const q8s = items8s.find(c => c.dialogue?.includes("你放哪了"));
+    const tail8s = items8s.find(c => c.dialogue?.includes("桌角这边"));
+    assert.ok(q8s && tail8s, `8s 单镜两头对白均须完整保留，实际：${items8s.map(c => `${c.startMs}-${c.endMs}:${c.dialogue ?? ""}`).join(" | ")}`);
+    const mid8s = items8s.find(c => c.startMs === q8s.endMs && c.endMs === tail8s.startMs);
+    assert.ok(mid8s, `下句同在初切段内时应补右边界将中间动作单独分段，实际：${items8s.map(c => `${c.startMs}-${c.endMs}`).join(",")}`);
+    assert.equal(mid8s.dialogue, undefined, "孤立出的中间动作段不得携带两头对白");
+    assert.ok(q8s.endMs - q8s.startMs >= 1500 && mid8s.endMs - mid8s.startMs >= 1500 && tail8s.endMs - tail8s.startMs >= 1500, "左/中/右三段均须 >=1.5s");
+    assert.ok(items8s.length <= 4, `同段仅针对一组长间隔补双边，不可碎切，实际 ${items8s.length} 段`);
+
+    const local8s = localChoices(makeJob("highlights", [singleShot8s.source], 120_000, "同场戏去重复动作"), structuredClone(items8s), []);
+    assert.ok(local8s.order.includes(mid8s.id), "初筛不得自动删去孤立出的中间动作段");
+
+    const joint8s = await judgeSelection(
+      makeJob("highlights", [singleShot8s.source], 120_000, "保问句和尾句，删中间重复动作"),
+      structuredClone(items8s),
+      binding,
+      async (_m, brief) => {
+        const parsed = JSON.parse(brief.split("\n").at(-1)!);
+        let pos = 0;
+        return JSON.stringify(parsed.candidates.map((c: { id: string }) => {
+          const keep = c.id !== mid8s.id;
+          return {
+            id: c.id,
+            label: keep ? "保留对白" : "中间重复动作",
+            reason: keep ? "保留两头完整对白" : "删去无词动作",
+            keep,
+            required: false,
+            position: keep ? ++pos : 0,
+          };
+        }));
+      },
+      () => singleShot8s.file,
+      () => {},
+      new AbortController().signal,
+      { contentScope: "visual_and_dialogue" },
+    );
+    assert.ok(joint8s.order.includes(q8s.id) && joint8s.order.includes(tail8s.id) && !joint8s.order.includes(mid8s.id), "联合精选应能删去中间动作并同时保住两头对白");
+
+    // 反例 6（项 ②）：下句为很短尾句（右边界后不足 1.5s）-> 保守不补右边界，绝不切出短尾碎片或切断对白。
+    const shortTailClip = await makeClip(
+      "g1-short-tail-cue-neg",
+      6.2,
+      "color=c=#363636:s=320x180:r=8:d=6.2,"
+        + "drawbox=x=24:y=24:w=120:h=105:color=#707070:t=fill:enable='between(t,1.8,5.5)*lt(mod(t,0.5),0.25)',"
+        + "drawbox=x=168:y=24:w=120:h=105:color=#707070:t=fill:enable='between(t,1.8,5.5)*gte(mod(t,0.5),0.25)'",
+      "aevalsrc='0.012*sin(2*PI*180*t)+0.18*sin(2*PI*420*t)*(between(t,0.3,2.0)+between(t,5.6,6.1))':s=16000:d=6.2",
+    );
+    const shortTailItems = await sceneChoices(
+      shortTailClip.file,
+      0,
+      shortTailClip.source,
+      new Map(),
+      new AbortController().signal,
+      () => {},
+      {
+        words: [
+          { text: "这份文件你放哪了？", offsetMs: 300, durationMs: 1700 },
+          { text: "在这。", offsetMs: 5600, durationMs: 500 },
+        ],
+        starts: [260, 5560],
+        ends: [2040, 6120],
+      },
+    );
+    assert.ok(shortTailItems.some(c => c.dialogue?.includes("在这")), "短尾句必须完整保留，不可丢失或切断");
+    assert.ok(
+      !shortTailItems.some(c => c.startMs >= 5000 && c.startMs <= 5500),
+      `右侧不足 1.5s 的很短尾句不得补右边界切成碎片，实际：${shortTailItems.map(c => `${c.startMs}-${c.endMs}`).join(",")}`,
+    );
+  });
 });
