@@ -12072,6 +12072,56 @@
     }
   },
   {
+    "schema": "EditCommand",
+    "name": "highlights joint visual and dialogue judgment requires explicit contentScope",
+    "valid": true,
+    "value": {
+      "commandId": "approve-joint-1",
+      "action": "analyze_content",
+      "expectedRevision": 2,
+      "plan": {
+        "artifactId": "a",
+        "revisionId": "r"
+      },
+      "captions": [],
+      "model": {
+        "providerId": "test",
+        "modelId": "test",
+        "configurationRevisionId": "rev",
+        "connectionId": "conn"
+      },
+      "allowTransfer": true,
+      "contentScope": "visual_and_dialogue",
+      "range": {
+        "first": 0,
+        "last": 3
+      }
+    }
+  },
+  {
+    "schema": "EditCommand",
+    "name": "analyze_content rejects unknown contentScope",
+    "valid": false,
+    "value": {
+      "commandId": "approve-joint-bad",
+      "action": "analyze_content",
+      "expectedRevision": 2,
+      "plan": {
+        "artifactId": "a",
+        "revisionId": "r"
+      },
+      "captions": [],
+      "model": {
+        "providerId": "test",
+        "modelId": "test",
+        "configurationRevisionId": "rev",
+        "connectionId": "conn"
+      },
+      "allowTransfer": true,
+      "contentScope": "raw_audio"
+    }
+  },
+  {
     "schema": "EditJudgments",
     "name": "judge may only name a candidate and its reasoning",
     "valid": true,

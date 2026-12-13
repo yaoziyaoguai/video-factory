@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authApi, clearInitialBootstrap } from "../src/client/auth-api.js";
 import { setStudioTheme } from "../src/client/theme.js";
 import LoginScreen from "../src/client/components/LoginScreen.js";
+import { writeUploadBatch } from "../src/client/agent/draft-uploads.js";
 import { agentStorageKey, loadDraftText, saveComposerDraft } from "../src/client/agent/workspace-state.js";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { FrameEmptyPreview } from "../src/client/agent/FramePresentation.js";
@@ -492,6 +493,282 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
       expect(await screen.findByRole("button", { name: "换一个视频" })).toBeVisible();
       await user.keyboard("{Escape}");
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "从作品库选择" })).toBeNull());
+    } finally {
+      Object.defineProperty(window, "matchMedia", { writable: true, value: originalMatchMedia });
+    }
+  });
+
+  it("FrameEmptyPreview 复用 pending 与派生标志，各状态单句收短、覆盖抽屉隐藏入口且不增设多余按钮", () => {
+    const attach = vi.fn();
+    const { container, rerender } = render(
+      <FrameEmptyPreview onAttach={attach} files={4} pending={[{ phase: "selected" }, { phase: "selected" }]} />,
+    );
+    expect(screen.getByText("已选择 4 件素材")).toBeInTheDocument();
+    expect(screen.getByText("先在对话框上方确认上传。")).toBeInTheDocument();
+    expect(within(container.firstElementChild as HTMLElement).getAllByRole("button")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "继续添加素材" })).toBeInTheDocument();
+
+    // 抽屉隐藏 / 聚焦审片时点明「对话」入口
+    rerender(<FrameEmptyPreview onAttach={attach} files={4} pending={[{ phase: "selected" }]} chatHidden />);
+    expect(screen.getByText("先展开「对话」，在输入框上方确认上传。")).toBeInTheDocument();
+
+    // 传输中：区分可预约、已预约（不诱导重复点击）、未配置模型与混批态
+    rerender(<FrameEmptyPreview onAttach={attach} files={4} pending={[{ phase: "uploading" }]} />);
+    expect(screen.getByText("上传中，可以先写要求，点「传完发」。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={4} pending={[{ phase: "queued" }]} chatHidden />);
+    expect(screen.getByText("上传中，可展开「对话」先写要求，点「传完发」。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={4} pending={[{ phase: "uploading" }]} autoSendArmed />);
+    expect(screen.getByText("传完会自动发送，无需再点。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={4} pending={[{ phase: "uploading" }]} canSend={false} />);
+    expect(screen.getByText("上传中，发送前请先配置文本模型。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={3} pending={[{ phase: "uploading" }, { phase: "failed" }]} />);
+    expect(screen.getByText("部分素材失败，等传输结束后在对话中重试或移除。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={3} pending={[{ phase: "uploading" }, { phase: "selected" }]} />);
+    expect(screen.getByText("上传中，新增素材请等传输结束后在对话框上方确认。")).toBeInTheDocument();
+
+    // 失败、缺片核对与存储异常保持单句可行动提示
+    rerender(<FrameEmptyPreview onAttach={attach} files={2} pending={[{ phase: "failed" }]} />);
+    expect(screen.getByText("有素材上传失败，请在对话中重试或移除。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={2} pending={[{ phase: "failed" }]} chatHidden />);
+    expect(screen.getByText("有素材上传失败，请展开「对话」重试或移除。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={1} hasPendingRecovery />);
+    expect(screen.getByText("有素材待核对，请在对话框上方继续或移除。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={1} hasPendingRecovery chatHidden />);
+    expect(screen.getByText("有素材待核对，请先展开「对话」继续或移除。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={1} storageUnreadable />);
+    expect(screen.getByText("无法读取附件草稿，请恢复浏览器本地存储后重试。")).toBeInTheDocument();
+
+    // 全部入库就绪后才提示写剪辑要求发送
+    rerender(<FrameEmptyPreview onAttach={attach} files={4} />);
+    expect(screen.getByText("在对话里写下剪辑要求，发送后开始处理。")).toBeInTheDocument();
+
+    rerender(<FrameEmptyPreview onAttach={attach} files={4} chatHidden />);
+    expect(screen.getByText("素材已就绪，请展开「对话」写下剪辑要求。")).toBeInTheDocument();
+  });
+
+  it("一次添加 4 片的全流程状态切换：未确认→上传中可预约→已预约无需再点→失败重试→全部就绪", async () => {
+    const user = userEvent.setup();
+    let currentConv = makeConv("cnv-four", "四段实拍试用");
+    const snapshot = makeSnapshot(currentConv);
+
+    interface PendingXhr {
+      fileName: string;
+      sizeBytes: number;
+      succeed: () => void;
+      fail: (status?: number, message?: string) => void;
+    }
+    const pendingXhrs: PendingXhr[] = [];
+    let uploadedSeq = 0;
+
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/agent/v1/bootstrap")) return Promise.resolve(jsonResponse(BOOTSTRAP));
+      if (url.endsWith("/api/agent/v1/conversations") && method === "GET") {
+        return Promise.resolve(jsonResponse({ items: [currentConv], nextCursor: null, watermark: "w" }));
+      }
+      if (url.endsWith(`/api/agent/v1/conversations/${currentConv.id}`) && method === "GET") {
+        return Promise.resolve(jsonResponse(currentConv));
+      }
+      if (url.includes(`/conversations/${currentConv.id}/snapshot`)) {
+        return Promise.resolve(jsonResponse({ ...snapshot, conversation: currentConv }));
+      }
+      return Promise.resolve(jsonResponse({}));
+    }));
+
+    vi.stubGlobal("XMLHttpRequest", class {
+      upload: { onprogress?: ((e: ProgressEvent) => void) | null; onload?: (() => void) | null } = {};
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      onload: (() => void) | null = null;
+      onloadend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      open() {}
+      setRequestHeader() {}
+      abort() {
+        this.onabort?.();
+        this.onloadend?.();
+      }
+      send(body: FormData) {
+        const file = body.get("file") as File;
+        pendingXhrs.push({
+          fileName: file.name,
+          sizeBytes: file.size,
+          succeed: () => {
+            uploadedSeq += 1;
+            currentConv = { ...currentConv, revision: currentConv.revision + 1 };
+            this.upload.onload?.();
+            this.status = 201;
+            this.response = {
+              conversation: currentConv,
+              attachment: {
+                source: { artifactId: `art-up-${uploadedSeq}`, revisionId: `rev-up-${uploadedSeq}` },
+                blobId: `blob-up-${uploadedSeq}`,
+                mimeType: "video/mp4",
+                durationMs: 15_000,
+                facts: {
+                  fileName: file.name,
+                  sizeBytes: file.size,
+                  rights: "owned_or_licensed",
+                  width: 1080,
+                  height: 1920,
+                  hasAudio: true,
+                },
+              },
+            };
+            this.onload?.();
+            this.onloadend?.();
+          },
+          fail: (status = 500, message = "模拟网关中断") => {
+            this.status = status;
+            this.response = {
+              code: "TEMPORARILY_UNAVAILABLE",
+              message,
+              requestId: "req-fail",
+              retryAction: "wait",
+              currentRevisionId: null,
+            };
+            this.onload?.();
+            this.onloadend?.();
+          },
+        });
+      }
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={[`/agent/${currentConv.id}`]}>
+        <Routes>
+          <Route path="/agent/:conversationId" element={<AgentWorkbench storageOwner={BOOTSTRAP.ownerId} />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const composer = await screen.findByRole("textbox", { name: "消息输入" });
+    const fourClips = [
+      new File(["clip-1"], "clip1.mp4", { type: "video/mp4" }),
+      new File(["clip-2"], "clip2.mp4", { type: "video/mp4" }),
+      new File(["clip-3"], "clip3.mp4", { type: "video/mp4" }),
+      new File(["clip-4"], "clip4.mp4", { type: "video/mp4" }),
+    ];
+
+    // 1. 一次添加 4 片：右侧空舞台提示先确认上传，绝不误导直接发送
+    fireEvent.drop(composer, { dataTransfer: { files: fourClips } });
+    const stage = () => container.querySelector(".agent-empty-workspace") as HTMLElement;
+    await waitFor(() => expect(stage()).not.toBeNull());
+    expect(within(stage()).getByRole("heading", { name: "已选择 4 件素材" })).toBeVisible();
+    expect(within(stage()).getByText("先在对话框上方确认上传。")).toBeVisible();
+    expect(within(stage()).queryByText("在对话里写下剪辑要求，发送后开始处理。")).toBeNull();
+    expect(within(stage()).getAllByRole("button")).toHaveLength(1);
+
+    // 2. 点击确认开始上传：提示可以先写要求并点「传完发」
+    await user.click(screen.getByRole("button", { name: "确认拥有或获准使用，上传 4 个文件" }));
+    await waitFor(() => expect(pendingXhrs).toHaveLength(1));
+    expect(within(stage()).getByText("上传中，可以先写要求，点「传完发」。")).toBeVisible();
+
+    // 4. 输入剪辑要求并点击「传完发」预约后，提示传完自动发送无需再点；取消预约后恢复可预约提示
+    await user.type(composer, "剪成 20 秒节奏口播");
+    await user.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    expect(within(stage()).getByText("传完会自动发送，无需再点。")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "取消自动发送" }));
+    expect(within(stage()).getByText("上传中，可以先写要求，点「传完发」。")).toBeVisible();
+
+    // 5. 前 3 片成功、第 4 片失败：提示在对话中重试或移除
+    pendingXhrs[0]!.succeed();
+    await waitFor(() => expect(pendingXhrs).toHaveLength(2));
+    pendingXhrs[1]!.succeed();
+    await waitFor(() => expect(pendingXhrs).toHaveLength(3));
+    pendingXhrs[2]!.succeed();
+    await waitFor(() => expect(pendingXhrs).toHaveLength(4));
+    pendingXhrs[3]!.fail(500, "上传网络中断");
+    await waitFor(() => {
+      expect(within(stage()).getByText("有素材上传失败，请在对话中重试或移除。")).toBeVisible();
+    });
+
+    // 6. 点击重试并成功后，4 片全部入库就绪，空舞台才切换为写剪辑要求发送
+    await user.click(screen.getByRole("button", { name: "重试上传 1 个失败文件" }));
+    await waitFor(() => expect(pendingXhrs).toHaveLength(5));
+    pendingXhrs[4]!.succeed();
+    await waitFor(() => {
+      expect(within(stage()).getByRole("heading", { name: "已选择 4 件素材" })).toBeVisible();
+      expect(within(stage()).getByText("在对话里写下剪辑要求，发送后开始处理。")).toBeVisible();
+    });
+  });
+
+  it("竖屏窄屏与刷新缺片恢复：空舞台计入待核对素材且不诱导直接发送", async () => {
+    const user = userEvent.setup();
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn((query: string) => ({
+        matches: /max-width:\s*960px/.test(query),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    try {
+      const conv = makeConv("cnv-portrait-recover", "竖屏实拍恢复");
+      writeUploadBatch(conv.id, [{
+        commandId: "cmd-orphan-clip",
+        fileName: "orphan.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: 4096,
+        rights: "owned_or_licensed",
+        createdAt: 1,
+      }], BOOTSTRAP.ownerId);
+
+      vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/agent/v1/bootstrap")) return Promise.resolve(jsonResponse(BOOTSTRAP));
+        if (url.endsWith("/api/agent/v1/conversations")) return Promise.resolve(jsonResponse({ items: [conv], nextCursor: null, watermark: "w" }));
+        if (url.includes(`/conversations/${conv.id}/snapshot`)) return Promise.resolve(jsonResponse(makeSnapshot(conv)));
+        return Promise.resolve(jsonResponse({}));
+      }));
+
+      const { container } = render(
+        <MemoryRouter initialEntries={[`/agent/${conv.id}`]}>
+          <Routes>
+            <Route path="/agent/:conversationId" element={<AgentWorkbench storageOwner={BOOTSTRAP.ownerId} />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+
+      const composer = await screen.findByRole("textbox", { name: "消息输入" });
+      const stage = () => container.querySelector(".agent-empty-workspace") as HTMLElement;
+      await waitFor(() => expect(stage()).not.toBeNull());
+      expect(within(stage()).getByRole("heading", { name: "已选择 1 件素材" })).toBeInTheDocument();
+      expect(within(stage()).getByText("有素材待核对，请在对话框上方继续或移除。")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "移除 orphan.mp4" }));
+      fireEvent.drop(composer, {
+        dataTransfer: {
+          files: [
+            new File(["1"], "p1.mp4", { type: "video/mp4" }),
+            new File(["2"], "p2.mp4", { type: "video/mp4" }),
+            new File(["3"], "p3.mp4", { type: "video/mp4" }),
+            new File(["4"], "p4.mp4", { type: "video/mp4" }),
+          ],
+        },
+      });
+      await waitFor(() => {
+        expect(within(stage()).getByRole("heading", { name: "已选择 4 件素材" })).toBeInTheDocument();
+        expect(within(stage()).getByText("先在对话框上方确认上传。")).toBeInTheDocument();
+      });
     } finally {
       Object.defineProperty(window, "matchMedia", { writable: true, value: originalMatchMedia });
     }

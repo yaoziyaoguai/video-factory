@@ -594,8 +594,8 @@ export function describeEditFinishedVersion(
 
 export interface ReviewCheckEntry {
   candidate: EditCandidate;
-  /** 仅真实语音转写/口播依据才可标为 asr_uncertain；实拍边界用 cut_boundary，画面/重复复核用 visual。 */
-  basis: "asr_uncertain" | "speech_risk" | "cut_boundary" | "visual";
+  /** 仅真实语音转写/口播依据才可标为 asr_uncertain；实拍边界用 cut_boundary，画面/重复复核用 visual，实拍对白待核对/未保留用 dialogue。 */
+  basis: "asr_uncertain" | "speech_risk" | "cut_boundary" | "visual" | "dialogue";
   kept: boolean;
 }
 
@@ -604,6 +604,7 @@ export interface ReviewChecksSummary {
   asrUncertainCount: number;
   boundaryCount: number;
   visualCount: number;
+  dialogueCount: number;
   hasSpeechBasis: boolean;
   heading: string;
   actionPrefix: string;
@@ -660,13 +661,14 @@ export function summarizeReviewChecks(options: {
       asrUncertainCount,
       boundaryCount: 0,
       visualCount: 0,
+      dialogueCount: 0,
       hasSpeechBasis: true,
       heading,
       actionPrefix: "回听",
     };
   }
 
-  // 实拍/非 ASR 模式：仅按实际保留的连续镜头（去重，且仅在真实裁切边界处统计剪点风险），排除未入选素材与已合并内部窗口。
+  // 实拍/非口播模式：保留实际保留镜头的裁切边界与画面复核，并补充未保留的独特对白/识音存疑片段以便定位回听和一键恢复。
   const entries: ReviewCheckEntry[] = [];
   const seenIds = new Set<string>();
   for (const group of options.timeline.groups) {
@@ -676,11 +678,22 @@ export function summarizeReviewChecks(options: {
     const trimmedEnd = group.sourceEndMs < group.source.durationMs;
     let recordedForGroup = false;
 
-    if (trimmedEnd && last && hasLowConfidenceFlag(last) && !seenIds.has(last.id)) {
+    const uncertainDialogueSub = group.subSegments.find(
+      sub => sub.candidate.audioState === "speech_unverified"
+        && hasLowConfidenceFlag(sub.candidate)
+        && (Boolean(sub.candidate.dialogue?.trim()) || sub.candidate.reason.includes("对白")),
+    );
+    if (uncertainDialogueSub && !seenIds.has(uncertainDialogueSub.candidate.id)) {
+      seenIds.add(uncertainDialogueSub.candidate.id);
+      entries.push({ candidate: uncertainDialogueSub.candidate, basis: "dialogue", kept: true });
+      recordedForGroup = true;
+    }
+
+    if (!recordedForGroup && trimmedEnd && last && hasLowConfidenceFlag(last) && !seenIds.has(last.id)) {
       seenIds.add(last.id);
       entries.push({ candidate: last, basis: "cut_boundary", kept: true });
       recordedForGroup = true;
-    } else if (trimmedStart && first && hasLowConfidenceFlag(first) && !seenIds.has(first.id)) {
+    } else if (!recordedForGroup && trimmedStart && first && hasLowConfidenceFlag(first) && !seenIds.has(first.id)) {
       seenIds.add(first.id);
       entries.push({ candidate: first, basis: "cut_boundary", kept: true });
       recordedForGroup = true;
@@ -690,27 +703,51 @@ export function summarizeReviewChecks(options: {
       const visualSub = group.subSegments.find(sub => hasNonLowConfFlag(sub.candidate));
       if (visualSub && !seenIds.has(visualSub.candidate.id)) {
         seenIds.add(visualSub.candidate.id);
-        entries.push({ candidate: visualSub.candidate, basis: "visual", kept: true });
+        const basis = visualSub.candidate.distinctAudio && (visualSub.candidate.audioState === "speech" || visualSub.candidate.audioState === "speech_unverified")
+          ? "dialogue"
+          : "visual";
+        entries.push({ candidate: visualSub.candidate, basis, kept: true });
       }
+    }
+  }
+
+  for (const candidate of options.removed) {
+    if (seenIds.has(candidate.id)) continue;
+    // 无声初筛/无声精选因预算未保留但本地检出独特对白或不同原声时，显式列入可定位、可一键恢复的对白核对项。
+    if (
+      candidate.reviewHint === "fact"
+      && !candidate.duplicateOf
+      && (candidate.distinctAudio || candidate.audioState === "speech" || candidate.audioState === "speech_unverified")
+    ) {
+      seenIds.add(candidate.id);
+      entries.push({ candidate, basis: "dialogue", kept: false });
     }
   }
 
   const boundaryCount = entries.filter(entry => entry.basis === "cut_boundary").length;
   const visualCount = entries.filter(entry => entry.basis === "visual").length;
-  const heading = boundaryCount > 0 && visualCount > 0
-    ? `建议核对 ${entries.length} 处（${boundaryCount} 处剪点边界待复核，${visualCount} 处画面复核）`
-    : boundaryCount > 0
-      ? `建议核对 ${entries.length} 处（剪点边界待复核）`
-      : `建议核对 ${entries.length} 处（画面复核）`;
+  const dialogueCount = entries.filter(entry => entry.basis === "dialogue").length;
+  const parts: string[] = [];
+  if (dialogueCount > 0) parts.push(`${dialogueCount} 处对白待回听核对`);
+  if (boundaryCount > 0) parts.push(`${boundaryCount} 处剪点边界待复核`);
+  if (visualCount > 0) parts.push(`${visualCount} 处画面复核`);
+  const heading = parts.length > 1
+    ? `建议核对 ${entries.length} 处（${parts.join("，")}）`
+    : dialogueCount > 0
+      ? `建议核对 ${entries.length} 处（对白待回听核对）`
+      : boundaryCount > 0
+        ? `建议核对 ${entries.length} 处（剪点边界待复核）`
+        : `建议核对 ${entries.length} 处（画面复核）`;
 
   return {
     entries,
     asrUncertainCount: 0,
     boundaryCount,
     visualCount,
+    dialogueCount,
     hasSpeechBasis: false,
     heading,
-    actionPrefix: "复核",
+    actionPrefix: dialogueCount > 0 && boundaryCount === 0 && visualCount === 0 ? "回听" : "复核",
   };
 }
 

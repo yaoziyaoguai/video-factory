@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -28,7 +28,15 @@ import { agentApi } from "./api.js";
 import { blobUrl } from "./review-content.js";
 import { captionRows, sentenceIssue } from "../../shared/agent/edit-captions.js";
 import { dependencyIssue, sentenceGroups } from "../../shared/agent/edit-evidence.js";
-import { batchSize, maxBatches, selectionIssue, editCanvas } from "../../shared/agent/edit-selection.js";
+import {
+  batchSize,
+  editCanvas,
+  HIGHLIGHTS_DIALOGUE_TOTAL_MAX_CHARS,
+  highlightsDialogueRangeStats,
+  maxBatches,
+  selectionIssue,
+  type HighlightsContentScope,
+} from "../../shared/agent/edit-selection.js";
 import {
   buildEditTimeline,
   computeDurationSummary,
@@ -51,6 +59,64 @@ import { useEditSession, type EditActionPayload, type EditSession } from "./useE
 import "./edit-suggestions.css";
 
 const time = (ms: number) => `${String(Math.floor(ms / 60_000)).padStart(2, "0")}:${((ms % 60_000) / 1000).toFixed(3).padStart(6, "0")}`;
+
+function describeSelectionOrigin(
+  mode: EditJob["mode"],
+  plan: Pick<EditDecision, "semantic" | "semanticScope" | "summary">,
+): {
+  tag: string;
+  tone: "model" | "edited" | "local";
+  highlightsNote: string;
+} {
+  const scopeLabel = plan.semanticScope === "visual_and_dialogue" ? "画面+对白" : "仅画面";
+  const isPartialRange = !plan.semantic && plan.summary.includes("本次只分析第");
+  const isManualSplit = !plan.semantic && (plan.summary.includes("人工分割") || plan.summary.includes("新切点未经模型重新分析"));
+
+  if (plan.semantic) {
+    if (mode === "highlights") {
+      return {
+        tag: `模型精选 · ${scopeLabel}`,
+        tone: "model",
+        highlightsNote: plan.semanticScope === "visual_and_dialogue"
+          ? "模型结合了每段首、中、尾缩略图与本次授权范围内的本地对白文字。请回放核对动作衔接、对白连贯和音量。"
+          : "模型仅参考了每段的首、中、尾无声缩略图（未读对白文字）。请回放核对动作衔接、台词连贯和音量。",
+      };
+    }
+    return { tag: "模型语义精选", tone: "model", highlightsNote: "" };
+  }
+
+  if (mode === "highlights" && (plan.semanticScope === "visual_only" || plan.semanticScope === "visual_and_dialogue")) {
+    if (isPartialRange) {
+      return {
+        tag: `局部模型精选 · ${scopeLabel}`,
+        tone: "edited",
+        highlightsNote: `本版已对选定范围执行模型${scopeLabel}精选，范围外沿用之前的选择。请回放核对整片顺序、衔接与时长。`,
+      };
+    }
+    if (isManualSplit) {
+      return {
+        tag: `人工已改 · 原模型${scopeLabel}精选`,
+        tone: "edited",
+        highlightsNote: `你已人工分割调整边界（原稿参考模型${scopeLabel}精选，新切点未经模型重新分析）。请回放核对衔接。`,
+      };
+    }
+    return {
+      tag: `局部/已改 · 含模型${scopeLabel}精选`,
+      tone: "edited",
+      highlightsNote: `本版包含模型${scopeLabel}精选结果，且经过局部范围合并或后续人工调整（未整片重算）。请回放核对衔接与时长。`,
+    };
+  }
+
+  if (mode === "speech" && isPartialRange) {
+    return { tag: "局部模型精选 · 语义", tone: "edited", highlightsNote: "" };
+  }
+
+  return {
+    tag: "本地初筛",
+    tone: "local",
+    highlightsNote: "画质初筛不会判断具体动作，请回看选段和衔接。",
+  };
+}
 
 export interface FinishedVideoFeedback {
   jobId: string;
@@ -490,6 +556,7 @@ function EditSummaryCard({
   const selectionProblem = selectionIssue(kept, plan.durationMs, plan.budgetMs ?? job.targetMs);
   const hasIssue = Boolean(captionChanged || hasCoverageIssue || selectionProblem || (job.stage && job.stage !== "等待确认选段"));
   const hasAudio = kept.some(item => job.sources[item.slot]?.hasAudio);
+  const selectionOriginLabel = describeSelectionOrigin(job.mode, plan).tag;
 
   return (
     <section
@@ -506,7 +573,7 @@ function EditSummaryCard({
       <p className="edit-summary-metrics">
         原片 {formatDurationText(stats.sourceTotalMs)} → 这版 {formatDurationText(stats.outputDurationMs)}
         {stats.removedDurationMs > 0 ? `，移除 ${formatDurationText(stats.removedDurationMs)}` : "，未删减"}
-        {hasAudio ? " · 保留原声" : " · 无声原片"}
+        {hasAudio ? " · 保留原声" : " · 无声原片"} · {selectionOriginLabel}
       </p>
       <p className="edit-summary-copy">
         {captionChanged
@@ -583,6 +650,7 @@ function EditReviewBody({
   const [checked, setChecked] = useState("");
   const [transfer, setTransfer] = useState("");
   const [part, setPart] = useState(0);
+  const [contentScope, setContentScope] = useState<HighlightsContentScope>("visual_only");
   const [split, setSplit] = useState<{ id: string; seconds: string }>();
 
   const join = useRef<HTMLAudioElement | null>(null);
@@ -601,8 +669,18 @@ function EditReviewBody({
   const comparison = useRef<HTMLDetailsElement>(null);
   const keywords = useRef<HTMLInputElement>(null);
   const confirmArea = useRef<HTMLDivElement>(null);
+  const consentDetailsRef = useRef<HTMLDetailsElement>(null);
+  const consentSummaryRef = useRef<HTMLElement>(null);
   const timelineStripRef = useRef<HTMLDivElement>(null);
   const nonceRef = useRef(0);
+  // 仅在同 job 分割成功升版后一次性恢复相同源时间（优先右半）；切历史版、换 job 或失败均清空，不套用旧定位。
+  const pendingSplitRestoreRef = useRef<{
+    jobId: string;
+    expectedRevision: number;
+    slot: number;
+    sourceMs: number;
+    rightId: string;
+  } | null>(null);
 
   const usingSharedSelection = !standalone && session.activeTarget?.jobId === job.id;
   const old = usingSharedSelection
@@ -642,14 +720,56 @@ function EditReviewBody({
     return () => { active = false; };
   }, [trackKey, plan?.revision, trackAttempt]);
 
-  // 切换任务、版本、选段顺序或字幕时暂停接点音频、清空本版勾选和原片查看态。
+  // 切换任务、版本、选段顺序或字幕时暂停接点音频、清空本版勾选、重置默认无声模式与原片查看态；
+  // 仅同任务分割成功升版时恢复到相同源时间（优先右半），其余场景（换 job/切历史版/失败）全部重置。
   const planOrderKey = plan?.order.join(",") ?? "";
   useEffect(() => {
+    const splitRestore = pendingSplitRestoreRef.current;
+    if (
+      splitRestore
+      && !old
+      && splitRestore.jobId === job.id
+      && plan
+      && plan.revision === splitRestore.expectedRevision
+    ) {
+      pendingSplitRestoreRef.current = null;
+      const nextTimeline = buildEditTimeline(job.sources, plan.items, plan.order);
+      const targetSub = nextTimeline.subSegments.find(
+        sub => sub.candidate.id === splitRestore.rightId
+          || (sub.candidate.slot === splitRestore.slot && sub.candidate.startMs === splitRestore.sourceMs),
+      ) ?? nextTimeline.subSegments.find(
+        sub => sub.candidate.slot === splitRestore.slot
+          && splitRestore.sourceMs >= sub.candidate.startMs
+          && splitRestore.sourceMs <= sub.candidate.endMs,
+      );
+      setChecked("");
+      setApproved("");
+      setTransfer("");
+      setPart(0);
+      setContentScope("visual_only");
+      setSplit(undefined);
+      setWarning("");
+      setInspectRequest(null);
+      if (targetSub) {
+        const offsetMs = Math.max(0, Math.min(targetSub.durationMs, splitRestore.sourceMs - targetSub.candidate.startMs));
+        const outputMs = targetSub.outputStartMs + offsetMs;
+        setSelectedId(targetSub.candidate.id);
+        setPlayheadOutputMs(outputMs);
+        setSeekRequest({ outputMs, autoplay: false, nonce: ++nonceRef.current });
+      } else {
+        setSelectedId(null);
+        setSeekRequest(null);
+        setPlayheadOutputMs(0);
+      }
+      return () => { stopJoin(); };
+    }
+    pendingSplitRestoreRef.current = null;
     setSelectedId(null);
     setChecked("");
     setApproved("");
     setTransfer("");
     setPart(0);
+    setContentScope("visual_only");
     setSplit(undefined);
     setWarning("");
     setInspectRequest(null);
@@ -697,8 +817,10 @@ function EditReviewBody({
 
   const changeVersion = async (n: number) => {
     stopJoin();
+    pendingSplitRestoreRef.current = null;
     setSplit(undefined);
     setTransfer("");
+    setContentScope("visual_only");
     setApproved("");
     setWarning("");
     setSelectedId(null);
@@ -830,12 +952,10 @@ function EditReviewBody({
   const missingSourceCandidates = kept.filter(item => !job.sources[item.slot]);
   const chosen = new Set(plan.order);
   const removed = projection.rows.filter(item => !chosen.has(item.id));
-  const timeline = useMemo(
-    () => buildEditTimeline(job.sources, projection.rows, plan.order),
-    [job.sources, projection.rows, plan.order],
-  );
-  const stats = useMemo(() => computeDurationSummary(job.sources, kept), [job.sources, kept]);
-  const removalSummary = useMemo(() => summarizeRemovals(job.sources, kept), [job.sources, kept]);
+  // 禁止在提前 return 之后调用 React Hooks（防 React #300），以下派生数据均为轻量同步计算。
+  const timeline = buildEditTimeline(job.sources, projection.rows, plan.order);
+  const stats = computeDurationSummary(job.sources, kept);
+  const removalSummary = summarizeRemovals(job.sources, kept);
   const hasAudio = kept.some(item => job.sources[item.slot]?.hasAudio);
 
   const selectedSub = timeline.subSegments.find(sub => sub.candidate.id === selectedId) ?? timeline.subSegments[0] ?? null;
@@ -844,16 +964,13 @@ function EditReviewBody({
     : timeline.groups[0] ?? null;
   const selectedCandidate = selectedId ? byId.get(selectedId) ?? selectedSub?.candidate : selectedSub?.candidate;
 
-  const reviewChecks = useMemo(
-    () => summarizeReviewChecks({
-      mode: job.mode,
-      timeline,
-      kept,
-      removed,
-      hasCaptions: plan.captions.length > 0,
-    }),
-    [job.mode, timeline, kept, removed, plan.captions.length],
-  );
+  const reviewChecks = summarizeReviewChecks({
+    mode: job.mode,
+    timeline,
+    kept,
+    removed,
+    hasCaptions: plan.captions.length > 0,
+  });
   const checks = reviewChecks.entries;
   const currentCheck = checks.findIndex(entry => entry.candidate.id === selectedCandidate?.id);
   const nextCheck = checks.length > 0 ? (currentCheck + 1 === checks.length ? 0 : currentCheck + 1) : 0;
@@ -876,12 +993,36 @@ function EditReviewBody({
   const size = batchSize(job.mode);
   const limit = size * maxBatches;
   const parts = Math.ceil(plan.items.length / limit);
-  const first = part * limit;
+  const clampedPart = Math.min(part, Math.max(0, parts - 1));
+  const first = clampedPart * limit;
   const last = Math.min(first + limit, plan.items.length) - 1;
   const range = parts > 1 ? { first, last } : undefined;
   const batches = Math.ceil((last - first + 1) / size);
-  const transferKey = JSON.stringify([job.revision, plan.plan, job.model, analysisCaptions, range]);
+  const scopedConsentItems = plan.items.slice(first, last + 1);
+  const dialogueStats = highlightsDialogueRangeStats(scopedConsentItems);
+  const unverifiedNoDialogue = job.mode === "highlights"
+    ? scopedConsentItems.filter(item => item.audioState === "speech_unverified" && !item.dialogue?.trim())
+    : [];
+  const missingDialogueInPlan = job.mode === "highlights"
+    ? plan.items.filter(item => item.audioState === "speech_unverified" && !item.dialogue?.trim() && item.reason.includes("未附对白摘录"))
+    : [];
+  const anyDialogueInPlan = job.mode === "highlights"
+    && (plan.items.some(item => Boolean(item.dialogue)) || missingDialogueInPlan.length > 0);
+  const effectiveContentScope: HighlightsContentScope =
+    job.mode === "highlights" && contentScope === "visual_and_dialogue" && dialogueStats.dialogueCount > 0
+      ? "visual_and_dialogue"
+      : "visual_only";
+  const dialogueOverLimit = effectiveContentScope === "visual_and_dialogue" && dialogueStats.exceedsCharLimit;
+  const originInfo = describeSelectionOrigin(job.mode, plan);
+  const transferKey = JSON.stringify([job.revision, plan.plan, job.model, analysisCaptions, range, effectiveContentScope]);
   const indices = new Map(plan.items.map((item, index) => [item.id, index + 1]));
+  const openConsentSection = () => {
+    if (consentDetailsRef.current) {
+      consentDetailsRef.current.open = true;
+      consentDetailsRef.current.scrollIntoView?.({ block: "nearest" });
+      consentSummaryRef.current?.focus({ preventScroll: true });
+    }
+  };
 
   const revise = (order: string[], required = locked) => {
     const problem = sentenceIssue(projection.rows, order) ?? dependencyIssue(projection.rows, order);
@@ -1117,8 +1258,18 @@ function EditReviewBody({
           <small>
             {formatCandidateIdsInText(item.reason, plan.items)}
             {dupHint ? ` · ${dupHint}` : ""}
+            {item.modelRecommended && !item.locked ? " · 模型建议保留（未锁定，可直接删去或分割）" : ""}
             {!source.hasAudio ? " · 无声原片" : ""}
           </small>
+          {item.dialogue ? (
+            <small className="edit-local-dialogue">
+              本地对白摘录（未授权不外发）：{item.dialogue}
+            </small>
+          ) : item.audioState === "speech_unverified" && item.reason.includes("未附对白摘录") ? (
+            <small className="edit-local-dialogue">
+              当前未附对白摘录（分割或切分后不复制原段台词，需回听手工复核；重新联合精选时本段不附对白文字）
+            </small>
+          ) : null}
         </div>
 
         <nav className="edit-contextual-actions" aria-label="选中片段操作">
@@ -1202,7 +1353,18 @@ function EditReviewBody({
                 setWarning("分割位置两侧各需保留至少 0.25 秒。");
                 return;
               }
-              void submit({ action: "split", candidateId: item.id, atMs: splitAtMs });
+              pendingSplitRestoreRef.current = {
+                jobId: job.id,
+                expectedRevision: plan.revision + 1,
+                slot: item.slot,
+                sourceMs: splitAtMs,
+                rightId: `v${item.slot}-${splitAtMs}`,
+              };
+              void submit({ action: "split", candidateId: item.id, atMs: splitAtMs }).then(receipt => {
+                if (!receipt || receipt.id !== job.id) {
+                  pendingSplitRestoreRef.current = null;
+                }
+              });
             }}
           >
             <label>
@@ -1265,6 +1427,11 @@ function EditReviewBody({
                   {formatCandidateIdsInText(item.reason, plan.items)}
                   {dupHint ? ` · ${dupHint}` : ""}
                 </small>
+                {item.dialogue && (
+                  <small className="edit-local-dialogue">
+                    本地对白摘录（未授权不外发）：{item.dialogue}
+                  </small>
+                )}
                 <nav>
                   {source && (
                     <button type="button" onClick={() => inspectSource(item, false)}>
@@ -1470,6 +1637,7 @@ function EditReviewBody({
             {formatDurationText(stats.sourceTotalMs)}原片 → {formatDurationText(stats.outputDurationMs)}预览
           </strong>
           <span className="edit-hero-tags">
+            <span className="edit-stage-tag" data-tone={originInfo.tone}>{originInfo.tag}</span>
             {job.derivedFrom && <span>基于第 {job.derivedFrom.decisionRevision} 版原片续改</span>}
             <span>{hasAudio ? "保留原声" : "无声原片"}</span>
             {canvasDisplay && <span>{canvasDisplay.shortLabel}</span>}
@@ -1650,6 +1818,11 @@ function EditReviewBody({
         >
           查看删减{stats.removedDurationMs > 0 ? ` · ${formatDurationText(stats.removedDurationMs)}` : ""}
         </button>
+        {writable && !pendingTracks && job.model && (
+          <button type="button" className="edit-consent-jump-btn" onClick={openConsentSection}>
+            {originInfo.tone !== "local" ? "重新按目标精选" : "按目标精选（模型）"}
+          </button>
+        )}
         {writable && (
           <button
             type="button"
@@ -1673,16 +1846,20 @@ function EditReviewBody({
       {panelMode === "removed" && renderRemovedPanel()}
 
       {/* 次要说明与分析提示置于主操作之后，确保 390×844 首屏主播放器、进度条与审核入口不被长文案顶出视口 */}
-      {((summaryConsistent && readableSummary !== removalSummary) || job.mode === "highlights") && (
+      {((summaryConsistent && readableSummary !== removalSummary) || job.mode === "highlights" || Boolean(plan.asrNote)) && (
         <div className="edit-secondary-notes">
-          {summaryConsistent && readableSummary !== removalSummary && (
+          {summaryConsistent && readableSummary !== removalSummary && !readableSummary.includes("新切点未经模型重新分析") && (
             <p className="edit-hero-note">{readableSummary}</p>
           )}
+          {plan.asrNote && (
+            <p className="edit-hero-note" role="status">{plan.asrNote}</p>
+          )}
           {job.mode === "highlights" && (
-            <p className="edit-hero-note">
-              {plan.semantic
-                ? "模型参考了每段的首、中、尾缩略图。请回放核对动作衔接和音量。"
-                : "画质初筛无法判断具体动作。请回放核对，也可手动调整选段。"}
+            <p className="edit-hero-note">{originInfo.highlightsNote}</p>
+          )}
+          {job.mode === "highlights" && missingDialogueInPlan.length > 0 && (
+            <p className="edit-hero-note" role="status">
+              有 {missingDialogueInPlan.length} 段原含对白的片段分割/切分后未附对白摘录（不复制整段台词以免错位），请回听手工复核；重新联合精选时这些段不会附带对白文字。
             </p>
           )}
         </div>
@@ -1728,12 +1905,41 @@ function EditReviewBody({
           <button type="button" onClick={() => inspectSource(checks[nextCheck]!.candidate, true)}>
             {reviewChecks.actionPrefix}第 {nextCheck + 1} 处
           </button>
-          {currentCheck >= 0 && (
-            <div aria-live="polite">
-              {formatCandidateSource(checks[currentCheck]!.candidate, "source")} · {checks[currentCheck]!.candidate.label}
-              {!checks[currentCheck]!.kept && " · 未保留"}
-            </div>
-          )}
+          {currentCheck >= 0 && (() => {
+            const activeEntry = checks[currentCheck]!;
+            const activeItem = activeEntry.candidate;
+            const groupIds = sentences.get(activeItem.id) ?? [activeItem.id];
+            return (
+              <div aria-live="polite" className="edit-check-detail">
+                <span>
+                  {formatCandidateSource(activeItem, "source")} · {activeItem.label}
+                  {!activeEntry.kept && " · 未保留"}
+                  {activeItem.dialogue
+                    ? ` · 对白：${activeItem.dialogue}`
+                    : activeItem.audioState === "speech_unverified" && activeItem.reason.includes("未附对白摘录")
+                      ? ` · ${activeItem.reason}`
+                      : ""}
+                </span>
+                {writable && !activeEntry.kept && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ids = new Set(groupIds);
+                      const order = plan.order.filter(id => !ids.has(id));
+                      const prev = projection.rows
+                        .slice(0, projection.rows.indexOf(byId.get(groupIds[0]!)!))
+                        .reverse()
+                        .find(c => chosen.has(c.id));
+                      order.splice(prev ? order.indexOf(prev.id) + 1 : 0, 0, ...groupIds);
+                      revise(order);
+                    }}
+                  >
+                    恢复此段
+                  </button>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
       {writable && job.mode === "speech" && (
@@ -1806,11 +2012,20 @@ function EditReviewBody({
       </details>
 
       {writable && !pendingTracks && job.model && (
-        <details className="edit-consent">
-          <summary>按目标精选 · {job.mode === "speech" ? "语义" : "画面"}</summary>
-          <p>聊天已使用指令和附件信息。本次另发候选编号、时码、音轨状态、锁定情况和内容，用于建议取舍。共 {last - first + 1} 项。</p>
-          {[...new Set(plan.items.slice(first, last + 1).map(c => c.slot))].map(slot => {
-            const rangeItems = plan.items.slice(first, last + 1).filter(c => c.slot === slot);
+        <details ref={consentDetailsRef} className="edit-consent">
+          <summary ref={consentSummaryRef}>
+            本次发送范围 · {job.mode === "speech"
+              ? "语义"
+              : effectiveContentScope === "visual_and_dialogue"
+                ? "画面+对白"
+                : "仅画面"}
+          </summary>
+          <p>
+            聊天已使用指令和附件信息。本次另发候选编号、时码、音轨状态、锁定情况和所选内容，用于建议取舍。
+            共 {last - first + 1} 项{job.mode === "highlights" ? ` · ${(last - first + 1) * 3} 张缩略图` : ""}。
+          </p>
+          {[...new Set(scopedConsentItems.map(c => c.slot))].map(slot => {
+            const rangeItems = scopedConsentItems.filter(c => c.slot === slot);
             return (
               <small key={slot}>
                 来源 {slot + 1} · {formatSecondsShort(rangeItems[0]!.startMs)}–{formatSecondsShort(rangeItems.at(-1)!.endMs)} 秒{" "}
@@ -1820,7 +2035,14 @@ function EditReviewBody({
           {range && (
             <label>
               本次范围{" "}
-              <select value={part} onChange={e => { setPart(Number(e.target.value)); setTransfer(""); }}>
+              <select
+                value={clampedPart}
+                onChange={e => {
+                  setPart(Number(e.target.value));
+                  setContentScope("visual_only");
+                  setTransfer("");
+                }}
+              >
                 {Array.from({ length: parts }, (_, i) => (
                   <option key={i} value={i}>原序 {i * limit + 1}–{Math.min((i + 1) * limit, plan.items.length)} / {plan.items.length}</option>
                 ))}
@@ -1828,20 +2050,91 @@ function EditReviewBody({
               范围外保留原选择，每次单独授权。
             </label>
           )}
+          {anyDialogueInPlan && (
+            <fieldset className="edit-consent-scope" aria-label="选择本次发送内容">
+              <legend>本次发送方式（缺省仅发无声缩略图）</legend>
+              <label>
+                <input
+                  type="radio"
+                  name={`edit-scope-${job.id}`}
+                  checked={effectiveContentScope === "visual_only"}
+                  onChange={() => { setContentScope("visual_only"); setTransfer(""); }}
+                />
+                仅画面缩略图（共 {(last - first + 1) * 3} 张，不发对白文字）
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name={`edit-scope-${job.id}`}
+                  disabled={dialogueStats.dialogueCount === 0}
+                  checked={effectiveContentScope === "visual_and_dialogue"}
+                  onChange={() => { setContentScope("visual_and_dialogue"); setTransfer(""); }}
+                />
+                画面缩略图 + 本范围对白文字（联合精选：{(last - first + 1) * 3} 张图 + {dialogueStats.dialogueCount} 段对白 / {dialogueStats.totalChars} 字
+                {unverifiedNoDialogue.length > 0 ? `；另有 ${unverifiedNoDialogue.length} 段未附对白` : ""}）
+                {dialogueStats.dialogueCount === 0 ? "（当前范围内无本地对白）" : ""}
+              </label>
+            </fieldset>
+          )}
+          {anyDialogueInPlan && effectiveContentScope === "visual_only" && dialogueStats.dialogueCount === 0 && unverifiedNoDialogue.length > 0 && (
+            <p role="note" className="edit-dialogue-missing-note">
+              当前范围内有 {unverifiedNoDialogue.length} 段（
+              {unverifiedNoDialogue.slice(0, 4).map(c => formatCandidateSource(c, "source")).join("、")}
+              {unverifiedNoDialogue.length > 4 ? " 等" : ""}
+              ）为待核对原声/已分割对白段但未附对白摘录，本次不会随图发送对白文字，请回听并手工复核。
+            </p>
+          )}
+          {effectiveContentScope === "visual_and_dialogue" && (
+            <div className="edit-dialogue-preview" role="region" aria-label="本次将发送的对白文字预览">
+              <strong>
+                本次范围将随 {(last - first + 1) * 3} 张缩略图一并发送以下 {dialogueStats.dialogueCount} 段本地对白（共 {dialogueStats.totalChars} 字，与实际发送一致）：
+              </strong>
+              <ol>
+                {dialogueStats.entries.map(entry => (
+                  <li key={entry.id}>
+                    <span>{formatCandidateSource(entry, "source")}：</span>
+                    {entry.dialogue}
+                  </li>
+                ))}
+              </ol>
+              {unverifiedNoDialogue.length > 0 && (
+                <p role="note" className="edit-dialogue-missing-note">
+                  注意：当前范围内另有 {unverifiedNoDialogue.length} 段（
+                  {unverifiedNoDialogue.slice(0, 4).map(c => formatCandidateSource(c, "source")).join("、")}
+                  {unverifiedNoDialogue.length > 4 ? " 等" : ""}
+                  ）为待核对原声/已分割对白段但未附对白摘录，本次不会随图发送这些段的对白文字，模型可能无法据此判断取舍，请手工回听复核。
+                </p>
+              )}
+              {dialogueOverLimit && (
+                <p role="alert">
+                  当前范围对白共 {dialogueStats.totalChars} 字，超过单次授权上限（{HIGHLIGHTS_DIALOGUE_TOTAL_MAX_CHARS} 字）。请缩小范围或改选「仅画面缩略图」。
+                </p>
+              )}
+            </div>
+          )}
           <p>
             向 {job.model.providerId} · {job.model.modelId} 发送目标、时间位置和
             {job.mode === "speech"
               ? (range ? "范围内当前字幕文本" : "所有原片当前字幕文本")
-              : `每段 3 张缩略图（共 ${(last - first + 1) * 3} 张）`}
-            。不传原始音视频。最多 {batches + Number(batches > 1)} 次模型请求，可能计费。只生成新建议，不剪片。
+              : effectiveContentScope === "visual_and_dialogue"
+                ? `每段 3 张缩略图（共 ${(last - first + 1) * 3} 张）及上方 ${dialogueStats.dialogueCount} 段本地对白文字（共 ${dialogueStats.totalChars} 字）`
+                : `每段 3 张缩略图（共 ${(last - first + 1) * 3} 张），不发送对白文字`}
+            。不传原始音视频与文件名。用途：仅用于建议取舍{effectiveContentScope === "visual_and_dialogue" ? "与对白连贯" : ""}，不剪片、不改原片、不生成字幕。最多 {batches + Number(batches > 1)} 次模型请求，可能计费。
           </p>
           <label>
-            <input type="checkbox" checked={transfer === transferKey} onChange={e => setTransfer(e.target.checked ? transferKey : "")} />
-            允许本次发送与分析
+            <input
+              type="checkbox"
+              disabled={dialogueOverLimit}
+              checked={!dialogueOverLimit && transfer === transferKey}
+              onChange={e => setTransfer(e.target.checked ? transferKey : "")}
+            />
+            {effectiveContentScope === "visual_and_dialogue"
+              ? "我已核对上方对白文字、张数、用途与费用，允许本次联合发送与分析"
+              : "允许本次发送与分析"}
           </label>
           <button
             type="button"
-            disabled={transfer !== transferKey}
+            disabled={dialogueOverLimit || transfer !== transferKey}
             onClick={() => {
               setTransfer("");
               void submit({
@@ -1850,6 +2143,7 @@ function EditReviewBody({
                 plan: plan.plan,
                 captions: analysisCaptions,
                 allowTransfer: true,
+                ...(job.mode === "highlights" ? { contentScope: effectiveContentScope } : {}),
                 ...(range ? { range } : {}),
               });
             }}

@@ -384,6 +384,108 @@
   background: var(--frame-soft);
   border: 1px solid var(--frame-line);
 }
+.edit-hero-tags .edit-stage-tag[data-tone="local"] {
+  background: var(--frame-amber-tint);
+  border-color: var(--frame-amber-border);
+  color: var(--frame-amber);
+  font-weight: 600;
+}
+.edit-hero-tags .edit-stage-tag[data-tone="model"] {
+  background: var(--frame-green-tint);
+  border-color: var(--frame-green-border);
+  color: var(--frame-green);
+  font-weight: 600;
+}
+.edit-hero-tags .edit-stage-tag[data-tone="edited"] {
+  background: var(--frame-accent-tint);
+  border-color: var(--frame-accent-border);
+  color: var(--frame-accent);
+  font-weight: 600;
+}
+.edit-local-dialogue {
+  display: block;
+  margin-top: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--frame-soft);
+  color: var(--frame-ink);
+  font-size: 12px;
+}
+.edit-check-detail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.edit-consent-scope {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-sm);
+  background: var(--frame-soft);
+}
+.edit-consent-scope legend {
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--frame-ink);
+}
+.edit-consent-scope label {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-block: 4px;
+  color: var(--frame-ink);
+}
+.edit-consent-scope input[type="radio"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.edit-dialogue-preview {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--frame-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--frame-accent-tint);
+  display: grid;
+  gap: 6px;
+}
+.edit-dialogue-preview strong {
+  font-size: 12px;
+  color: var(--frame-ink);
+}
+.edit-dialogue-missing-note {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--frame-amber-tint);
+  border: 1px solid var(--frame-amber-border);
+  color: var(--frame-amber);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.edit-dialogue-preview ol {
+  max-height: 160px;
+  overflow: auto;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--frame-ink);
+}
+.edit-dialogue-preview li {
+  border-top: 1px solid var(--frame-line);
+  padding: 4px 0 0;
+}
+.edit-dialogue-preview li:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+.edit-dialogue-preview li span {
+  color: var(--frame-muted);
+  font-weight: 600;
+}
 .frame-edits .edit-hero-removals {
   margin: 0;
   font-size: 13px;

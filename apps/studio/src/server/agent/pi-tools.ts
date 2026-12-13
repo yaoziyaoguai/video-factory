@@ -163,6 +163,10 @@ export class BusinessTools implements PiBusinessTools {
     return load();
   }
 
+  isEditPlanRevision(revisionId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM edit_decisions WHERE revision_id=? LIMIT 1").get(revisionId));
+  }
+
   async readProposal(context: RequestContext, input: ToolReadProposal): Promise<Proposal> {
     this.requireRunningRequest(context);
     const proposal = getScopedProposal(this.db, context.actorId, context.conversationId, input.proposalId, this.catalog());
@@ -1042,9 +1046,14 @@ export function buildAgentTools(
       if (filePresentation) return { content: filePresentation, details: { artifactId: revision.artifactId, revisionId: revision.revisionId } };
       const note = content.format === "media" && (content.mimeType === "video/mp4" || content.mimeType === "video/webm" || content.mimeType === "video/quicktime") && !input.frameTimesMs
         ? "（视频修订：给出 frameTimesMs 时间点后可抽取对应画面）" : "";
+      const isPrivateEditPlan = content.format === "markdown" && (
+        tools instanceof BusinessTools
+          ? tools.isEditPlanRevision(revision.revisionId)
+          : /选段第 \d+ 版，共 \d+ 段/.test(content.text)
+      );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(revision) + note }],
-        details: { privateEditMedia: content.format === "subtitles", artifactId: revision.artifactId, revisionId: revision.revisionId },
+        details: { privateEditMedia: content.format === "subtitles" || isPrivateEditPlan, artifactId: revision.artifactId, revisionId: revision.revisionId },
       };
     },
   };
@@ -1114,7 +1123,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "明确剪法 direct：clips 按序指定原片时间区间和音量。改成片 recut：keep 是成片时间轴上要保留的毫秒区间（仅限已入选片段，不能凭空找回未入选原素材）。需要取舍时只能 suggest 先给建议并等待用户确认。read 读取公开元数据（sources/shots/removed/items/locked，可选 revision 预览与当前版的差异），绝不返回字幕原文、文件名或模型理由；若用户说“恢复第三条”等表述可能指素材 3、成片第 3 镜或已删第 3 段，先列出简短候选供选，不猜测。revise 复用准确 order 与 locked，无权自动批准或渲染；已出片任务想找回未入选原素材时指引用户在工作台点击“回到原片调整”。",
+    description: "明确剪法 direct：clips 按序指定原片时间区间和音量。改成片 recut：keep 是成片时间轴上要保留的毫秒区间（仅限已入选片段，不能凭空找回未入选原素材）。需要取舍时只能 suggest 先给建议并等待用户确认：短剧、同场戏、多段实拍、去重复动作与动作衔接兼保护对白一律用 highlights；只有口播/按逐字稿剪辑或明确要生成校对字幕才用 speech。read 读取公开元数据（sources/shots/removed/items/locked，可选 revision 预览与当前版的差异），绝不返回字幕原文、对白摘录、文件名或模型理由；若用户说“恢复第三条”等表述可能指素材 3、成片第 3 镜或已删第 3 段，先列出简短候选供选，不猜测。revise 复用准确 order 与 locked，无权自动批准或渲染；已出片任务想找回未入选原素材时指引用户在工作台点击“回到原片调整”。",
     parameters: inlineSchema("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);

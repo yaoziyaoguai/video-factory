@@ -2562,8 +2562,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (compactWork) { chatDrawerRef.current = true; setChatDrawer(true); scheduleComposerFocus(); }
     else { chatPanel.current?.expand(); setFocusPreview(false); }
   };
-  const emptyStage = <FrameEmptyPreview files={readyUploads.length + pendingFiles.length}
+  const emptyStage = <FrameEmptyPreview
+    files={readyUploads.length + pendingFiles.length + orphanIntents.length}
     disabled={!!transition || sendingNow || !!view.windowAnchor}
+    pending={pendingFiles}
+    hasPendingRecovery={hasPendingRecovery}
+    storageUnreadable={choices === null}
+    autoSendArmed={autoSendArmed}
+    canSend={canSend}
+    chatHidden={chatHidden}
     onAttach={files => {
       showChat();
       if (files) attachFiles(files);

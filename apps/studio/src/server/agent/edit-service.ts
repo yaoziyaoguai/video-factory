@@ -10,7 +10,16 @@ import { judgeSelection, type JudgeEdit } from "./edit-judgment.js";
 import { speechSelection } from "./speech-selection.js";
 import { captionRows, sentenceIssue } from "../../shared/agent/edit-captions.js";
 import { dependencyIssue, coverageFor, goalRequirements, risksFor } from "../../shared/agent/edit-evidence.js";
-import { batchSize, maxBatches, selectionIssue } from "../../shared/agent/edit-selection.js";
+import {
+  batchSize,
+  HIGHLIGHTS_DIALOGUE_MAX_AUDIO_MS,
+  HIGHLIGHTS_DIALOGUE_TOTAL_MAX_CHARS,
+  highlightsDialogueRangeStats,
+  maxBatches,
+  resolveSuggestMode,
+  selectionIssue,
+  wantsHighlightsDialogue,
+} from "../../shared/agent/edit-selection.js";
 import {
   formatCandidateIdsInText,
   formatDurationText,
@@ -57,10 +66,14 @@ export class EditService {
     const job = this.db.transaction(() => {
       requireActiveConversation(this.db, scope.ownerId, scope.conversationId);
       const work = requireWork(this.db, scope.ownerId, scope.conversationId, input.workId);
+      const requestRow = this.db.prepare("SELECT text, model_binding_json FROM requests WHERE id=? AND owner_id=? AND conversation_id=?")
+        .get(requestId, scope.ownerId, scope.conversationId) as { text: string; model_binding_json: string | null } | undefined;
+      if (!requestRow) throw new AgentError("NOT_FOUND", "未找到发起分析的请求。");
+      const resolvedMode = resolveSuggestMode(input.mode, input.sources.length, requestRow.text, input.goal);
       const prior = this.db.prepare("SELECT job_json,constraints_json FROM edit_jobs WHERE request_id=? AND work_id=?").get(requestId, input.workId) as Pick<Row, "job_json" | "constraints_json"> | undefined;
       if (prior) {
         const existing = JSON.parse(prior.job_json) as EditJob;
-        if (canonicalJson(input.mustKeep ?? []) !== prior.constraints_json || existing.goal !== input.goal || existing.mode !== input.mode || existing.targetMs !== input.targetMs
+        if (canonicalJson(input.mustKeep ?? []) !== prior.constraints_json || existing.goal !== input.goal || existing.mode !== resolvedMode || existing.targetMs !== input.targetMs
           || canonicalJson(existing.sources.map(source => source.ref)) !== canonicalJson(input.sources))
           throw new AgentError("IDEMPOTENCY_CONFLICT", "这次请求已经发起另一份选段，请核对原任务。");
         return this.read(scope, existing.id);
@@ -73,15 +86,10 @@ export class EditService {
       for (const range of ranges) if (!sources[range.slot] || range.startMs >= range.endMs || range.endMs > sources[range.slot]!.durationMs)
         throw new AgentError("INVALID_INPUT", "必留区间超出原片。");
       const now = this.clock();
-      const job: EditJob = { id: newAgentId("edit"), workId: input.workId, sources, goal: input.goal, mode: input.mode, targetMs: input.targetMs,
+      const job: EditJob = { id: newAgentId("edit"), workId: input.workId, sources, goal: input.goal, mode: resolvedMode, targetMs: input.targetMs,
         state: "queued", revision: 1, stage: "等待分析", createdAt: now, updatedAt: now };
-      const binding = this.db.prepare("SELECT model_binding_json FROM requests WHERE id=? AND owner_id=? AND conversation_id=?").pluck()
-        .get(requestId, scope.ownerId, scope.conversationId) as string | null | undefined;
-      if (binding === undefined) throw new AgentError("NOT_FOUND", "未找到发起分析的请求。");
-      const text = this.db.prepare("SELECT text FROM requests WHERE id=? AND owner_id=? AND conversation_id=?").pluck()
-        .get(requestId, scope.ownerId, scope.conversationId) as string;
-      if (text.trim() && text !== input.goal) job.sourceGoal = [...text].slice(0, 4000).join("");
-      if (this.judge && binding !== null) job.model = JSON.parse(binding);
+      if (requestRow.text.trim() && requestRow.text !== input.goal) job.sourceGoal = [...requestRow.text].slice(0, 4000).join("");
+      if (this.judge && requestRow.model_binding_json !== null) job.model = JSON.parse(requestRow.model_binding_json);
       this.db.prepare("INSERT INTO edit_jobs(id,owner_id,conversation_id,work_id,request_id,state,job_json,constraints_json) VALUES(?,?,?,?,?,?,?,?)")
         .run(job.id, scope.ownerId, scope.conversationId, job.workId, requestId, job.state, canonicalJson(job), canonicalJson(ranges));
       writeWorkState(this.db, now, work, { ...parseCreationState(work), editJobId: job.id });
@@ -185,35 +193,57 @@ export class EditService {
     job.state = "running";
     if (job.contentConsent) {
       const consent = job.contentConsent;
+      const contentScope = consent.contentScope ?? "visual_only";
       const { decision } = this.read(scope, job.id);
       if (!decision || !job.model || !this.judge || canonicalJson(decision.plan) !== canonicalJson(consent.plan)) throw stale();
       const range = consent.range;
+      if (range && (range.first < 0 || range.last < range.first || range.last >= decision.items.length)) throw stale();
       const candidates = this.projected(scope, job, consent.captions, range ? decision.items.slice(range.first, range.last + 1) : decision.items);
+      if (contentScope === "visual_and_dialogue") {
+        if (job.mode !== "highlights") throw stale();
+        const dialogueStats = highlightsDialogueRangeStats(candidates);
+        if (dialogueStats.dialogueCount === 0 || dialogueStats.exceedsCharLimit) throw stale();
+      }
       const authorize = () => {
         signal.throwIfAborted();
         requireActiveConversation(this.db, scope.ownerId, scope.conversationId);
         const active = this.read(scope, job.id);
-        if (active.revision !== job.revision || active.contentConsent?.commandId !== consent.commandId ||
-          canonicalJson(active.model) !== canonicalJson(job.model) || canonicalJson(active.decision?.plan) !== canonicalJson(consent.plan)
-          || consent.captions.some(ref => getArtifactRow(this.db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)) throw stale();
+        if (
+          active.revision !== job.revision
+          || active.contentConsent?.commandId !== consent.commandId
+          || (active.contentConsent?.contentScope ?? "visual_only") !== contentScope
+          || canonicalJson(active.contentConsent?.range ?? null) !== canonicalJson(consent.range ?? null)
+          || canonicalJson(active.model) !== canonicalJson(job.model)
+          || canonicalJson(active.decision?.plan) !== canonicalJson(consent.plan)
+          || consent.captions.some(ref => getArtifactRow(this.db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)
+        ) throw stale();
         for (const source of job.sources) if (this.production.blobs.get(scope.ownerId, source.blobId).digest !== source.digest) throw stale();
       };
       authorize();
-      const choice = await judgeSelection({ ...job, targetMs: decision.budgetMs ?? job.targetMs }, candidates, job.model, async (model, brief, images, requestSignal) => {
-        authorize();
-        const response = await this.judge!(model, brief, images, requestSignal, () => {
+      const choice = await judgeSelection(
+        { ...job, targetMs: decision.budgetMs ?? job.targetMs },
+        candidates,
+        job.model,
+        async (model, brief, images, requestSignal) => {
           authorize();
-          job.sentCalls = (job.sentCalls ?? 0) + 1;
-          this.save(job, true);
-        });
-        authorize();
-        return response;
-      }, slot => {
-        const source = job.sources[slot]!;
-        const blob = this.production.blobs.get(scope.ownerId, source.blobId);
-        if (blob.digest !== source.digest) throw stale();
-        return this.production.blobs.filePath(blob.digest);
-      }, stage => { signal.throwIfAborted(); job.stage = stage; this.save(job, true); }, signal);
+          const response = await this.judge!(model, brief, images, requestSignal, () => {
+            authorize();
+            job.sentCalls = (job.sentCalls ?? 0) + 1;
+            this.save(job, true);
+          });
+          authorize();
+          return response;
+        },
+        slot => {
+          const source = job.sources[slot]!;
+          const blob = this.production.blobs.get(scope.ownerId, source.blobId);
+          if (blob.digest !== source.digest) throw stale();
+          return this.production.blobs.filePath(blob.digest);
+        },
+        stage => { signal.throwIfAborted(); job.stage = stage; this.save(job, true); },
+        signal,
+        job.mode === "highlights" ? { contentScope } : undefined,
+      );
       signal.throwIfAborted();
       if (range && candidates.length < decision.items.length) {
         // 选中区间以外的镜头不发送、不重新排序，也不因模型只收到一批就被删除。
@@ -227,12 +257,20 @@ export class EditService {
         choice.items = [...local.slice(0, range.first), ...choice.items, ...local.slice(range.last + 1)];
         choice.summary = `本次只分析第 ${range.first + 1}–${range.last + 1} 项，范围外保留之前的选择。请核对整片顺序与时长。`;
         choice.semantic = false;
+        if (job.mode === "highlights") {
+          choice.semanticScope = contentScope;
+        }
       }
       this.db.transaction(() => {
         requireActiveConversation(this.db, scope.ownerId, scope.conversationId);
         const current = this.read(scope, job.id);
-        if (current.revision !== job.revision || current.contentConsent?.commandId !== consent.commandId ||
-            consent.captions.some(ref => getArtifactRow(this.db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)) throw stale();
+        if (
+          current.revision !== job.revision
+          || current.contentConsent?.commandId !== consent.commandId
+          || (current.contentConsent?.contentScope ?? "visual_only") !== contentScope
+          || canonicalJson(current.contentConsent?.range ?? null) !== canonicalJson(consent.range ?? null)
+          || consent.captions.some(ref => getArtifactRow(this.db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)
+        ) throw stale();
         // 队列行只存进度。必须以获准的不可变决定为基准升版，不能把异步结果另建为 v1。
         const byId = new Map(choice.items.map(c => [c.id, c]));
         const kept = choice.order.map(id => byId.get(id)!);
@@ -247,40 +285,165 @@ export class EditService {
       return;
     }
     job.cacheHits = 0;
-    for (const [slot, source] of job.sources.entries()) {
-      const progress = (ms: number) => {
-        if (signal.aborted) return;
-        job.stage = `${job.mode === "speech" ? "识别语音" : "扫描镜头"} ${slot + 1}/${job.sources.length} · ${Math.round(ms / 1000)}/${Math.ceil(source.durationMs / 1000)} 秒`;
-        this.save(job, true);
-      };
-      progress(0);
-      const blob = this.production.blobs.get(scope.ownerId, source.blobId);
-      if (blob.digest !== source.digest) throw stale();
-      const file = this.production.blobs.filePath(blob.digest);
-      const facts = await probeVideoFile(file, undefined, signal);
-      source.width = facts.displayWidth ?? facts.width;
-      source.height = facts.displayHeight ?? facts.height;
-      source.hasAudio = facts.hasAudio;
-      source.durationMs = facts.videoDurationMs;
-      if (job.mode === "highlights") {
-        items.push(...await sceneChoices(file, slot, source, signatures, signal, progress));
-        continue;
+    let highlightsAsrStatus: EditDecision["asrStatus"];
+    let highlightsAsrNote: string | undefined;
+    const highlightsTimings = new Map<number, SpeechTiming>();
+    if (job.mode === "highlights") {
+      // 立即落盘 running 态，避免首个异步 probe 前状态仍停在 queued 导致轮询误判未启动。
+      job.stage = `扫描镜头 1/${job.sources.length} · 准备分析`;
+      this.save(job, true);
+      // 实拍模式先探测全部原片，以克制规则决定是否复用本地 ASR（多段有声 + 对白/短剧意图 + 有声总长 ≤ 2 分钟；不产字幕产物）。
+      const probed: Array<{ slot: number; source: EditJob["sources"][number]; file: string; audioLeadMs: number | undefined }> = [];
+      for (const [slot, source] of job.sources.entries()) {
+        signal.throwIfAborted();
+        const blob = this.production.blobs.get(scope.ownerId, source.blobId);
+        if (blob.digest !== source.digest) throw stale();
+        const file = this.production.blobs.filePath(blob.digest);
+        const facts = await probeVideoFile(file, undefined, signal);
+        source.width = facts.displayWidth ?? facts.width;
+        source.height = facts.displayHeight ?? facts.height;
+        source.hasAudio = facts.hasAudio;
+        source.durationMs = facts.videoDurationMs;
+        probed.push({ slot, source, file, audioLeadMs: facts.audioLeadMs });
       }
-      if (!source.hasAudio) throw new AgentError("INVALID_INPUT", `第 ${slot + 1} 个视频没有声音轨，请改用实拍选段。`);
-      const key = digestOf([source.digest, "a:0", process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base", process.env.FRAME_ASR_MODEL_REVISION ?? "default", process.env.FRAME_ASR_LANGUAGE ?? "auto", facts.audioLeadMs, "words-vad-v4"]);
-      const cached = this.db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?").pluck().get(scope.ownerId, scope.conversationId, key) as string | undefined;
-      if (cached !== undefined) job.cacheHits++;
-      const timing: SpeechTiming = cached === undefined ? await this.transcribe(file, signal, progress, facts.audioLeadMs) : JSON.parse(cached);
-      signal.throwIfAborted();
-      const analysis = speechChoices(slot, source, timing);
-      if (cached === undefined) this.db.prepare("INSERT INTO edit_speech VALUES(?,?,?,?)").run(scope.ownerId, scope.conversationId, key, canonicalJson(timing));
-      items.push(...analysis.items);
-      tracks.push({ format: "subtitles", source: source.ref, stylePreset: "clean_bottom", alignment: "local_asr", words: timing.words, cues: analysis.cues });
+      const audioSources = probed.filter(entry => entry.source.hasAudio);
+      const totalAudioMs = audioSources.reduce((sum, entry) => sum + entry.source.durationMs, 0);
+      const dialogueIntent = wantsHighlightsDialogue(job.goal, job.sourceGoal);
+      const shouldTryAsr = dialogueIntent && audioSources.length >= 2 && totalAudioMs <= HIGHLIGHTS_DIALOGUE_MAX_AUDIO_MS;
+      if (dialogueIntent && audioSources.length >= 2 && totalAudioMs > HIGHLIGHTS_DIALOGUE_MAX_AUDIO_MS) {
+        highlightsAsrStatus = "skipped_limit";
+        highlightsAsrNote = "有声素材总时长超过 2 分钟，未自动执行本地识音；已保留画面与原声特征初筛，无对白文字依据。";
+      }
+
+      let asrSucceeded = 0;
+      let asrDegraded: "unavailable" | "busy" | "degraded" | null = null;
+      let asrDegradedMessage = "";
+      let asrAnyWords = false;
+      let asrAnyUncertain = false;
+
+      for (const { slot, source, file, audioLeadMs } of probed) {
+        signal.throwIfAborted();
+        let timing: SpeechTiming | undefined;
+        if (shouldTryAsr && source.hasAudio && asrDegraded !== "unavailable" && asrDegraded !== "busy") {
+          const key = digestOf([
+            source.digest,
+            "a:0",
+            process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base",
+            process.env.FRAME_ASR_MODEL_REVISION ?? "default",
+            process.env.FRAME_ASR_LANGUAGE ?? "auto",
+            audioLeadMs,
+            "words-vad-v4",
+          ]);
+          const cached = this.db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?")
+            .pluck()
+            .get(scope.ownerId, scope.conversationId, key) as string | undefined;
+          if (cached !== undefined) {
+            job.cacheHits++;
+            timing = JSON.parse(cached) as SpeechTiming;
+            asrSucceeded++;
+          } else {
+            const asrProgress = (ms: number) => {
+              if (signal.aborted) return;
+              job.stage = `本地识别对白 ${slot + 1}/${job.sources.length} · ${Math.round(ms / 1000)}/${Math.ceil(source.durationMs / 1000)} 秒`;
+              this.save(job, true);
+            };
+            asrProgress(0);
+            try {
+              timing = await this.transcribe(file, signal, asrProgress, audioLeadMs);
+              signal.throwIfAborted();
+              this.db.prepare("INSERT OR IGNORE INTO edit_speech VALUES(?,?,?,?)")
+                .run(scope.ownerId, scope.conversationId, key, canonicalJson(timing));
+              asrSucceeded++;
+            } catch (error) {
+              // 取消立即中止；未知异常绝不吞没，仅对明确的本地识音不可用/并发占满/暂时不可用降级保普通路径。
+              if (signal.aborted) throw error;
+              if (
+                error instanceof AgentError
+                && (error.code === "CAPABILITY_UNAVAILABLE" || error.code === "QUEUE_FULL" || error.code === "TEMPORARILY_UNAVAILABLE")
+              ) {
+                asrDegraded = error.code === "CAPABILITY_UNAVAILABLE"
+                  ? "unavailable"
+                  : error.code === "QUEUE_FULL"
+                    ? "busy"
+                    : "degraded";
+                asrDegradedMessage = error.message;
+              } else {
+                throw error;
+              }
+            }
+          }
+          if (timing) {
+            highlightsTimings.set(slot, timing);
+            if (timing.words.some(w => w.durationMs > 0 && w.offsetMs < source.durationMs && w.text.trim())) {
+              asrAnyWords = true;
+            }
+            if (timing.uncertainMs?.length) asrAnyUncertain = true;
+          }
+        }
+        const progress = (ms: number) => {
+          if (signal.aborted) return;
+          job.stage = `扫描镜头 ${slot + 1}/${job.sources.length} · ${Math.round(ms / 1000)}/${Math.ceil(source.durationMs / 1000)} 秒`;
+          this.save(job, true);
+        };
+        progress(0);
+        items.push(...await sceneChoices(file, slot, source, signatures, signal, progress, timing));
+      }
+
+      if (shouldTryAsr) {
+        if (asrDegraded) {
+          highlightsAsrStatus = asrSucceeded > 0 ? "partial" : asrDegraded;
+          highlightsAsrNote = asrSucceeded > 0
+            ? `部分素材本地识音未完成（${asrDegradedMessage}），其余已保留画面与原声初筛，局部对白证据不足。`
+            : `${asrDegradedMessage} 已保留普通画面与原声初筛，无对白文字依据。`;
+        } else if (!asrAnyWords) {
+          highlightsAsrStatus = "skipped_silent";
+          highlightsAsrNote = "本地识音未检出可定位对白，已保留普通画面初筛。";
+        } else {
+          highlightsAsrStatus = "ready";
+          if (asrAnyUncertain) {
+            highlightsAsrNote = "已完成本地对白识别（仅保存在本地），其中部分片段识音存疑，请回听核对。";
+          }
+        }
+      }
+    } else {
+      for (const [slot, source] of job.sources.entries()) {
+        const progress = (ms: number) => {
+          if (signal.aborted) return;
+          job.stage = `识别语音 ${slot + 1}/${job.sources.length} · ${Math.round(ms / 1000)}/${Math.ceil(source.durationMs / 1000)} 秒`;
+          this.save(job, true);
+        };
+        progress(0);
+        const blob = this.production.blobs.get(scope.ownerId, source.blobId);
+        if (blob.digest !== source.digest) throw stale();
+        const file = this.production.blobs.filePath(blob.digest);
+        const facts = await probeVideoFile(file, undefined, signal);
+        source.width = facts.displayWidth ?? facts.width;
+        source.height = facts.displayHeight ?? facts.height;
+        source.hasAudio = facts.hasAudio;
+        source.durationMs = facts.videoDurationMs;
+        if (!source.hasAudio) throw new AgentError("INVALID_INPUT", `第 ${slot + 1} 个视频没有声音轨，请改用实拍选段。`);
+        const key = digestOf([source.digest, "a:0", process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base", process.env.FRAME_ASR_MODEL_REVISION ?? "default", process.env.FRAME_ASR_LANGUAGE ?? "auto", facts.audioLeadMs, "words-vad-v4"]);
+        const cached = this.db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?").pluck().get(scope.ownerId, scope.conversationId, key) as string | undefined;
+        if (cached !== undefined) job.cacheHits++;
+        const timing: SpeechTiming = cached === undefined ? await this.transcribe(file, signal, progress, facts.audioLeadMs) : JSON.parse(cached);
+        signal.throwIfAborted();
+        const analysis = speechChoices(slot, source, timing);
+        if (cached === undefined) this.db.prepare("INSERT OR IGNORE INTO edit_speech VALUES(?,?,?,?)").run(scope.ownerId, scope.conversationId, key, canonicalJson(timing));
+        items.push(...analysis.items);
+        tracks.push({ format: "subtitles", source: source.ref, stylePreset: "clean_bottom", alignment: "local_asr", words: timing.words, cues: analysis.cues });
+      }
     }
     signal.throwIfAborted();
     const selectionStart = performance.now();
     job.decodeMs = Math.round(selectionStart - start);
-    const choice = localChoices(job, items, JSON.parse(row.constraints_json) as RequiredRanges);
+    const choice = localChoices(
+      job,
+      items,
+      JSON.parse(row.constraints_json) as RequiredRanges,
+      highlightsTimings.size ? highlightsTimings : undefined,
+    );
+    if (highlightsAsrStatus) choice.asrStatus = highlightsAsrStatus;
+    if (highlightsAsrNote) choice.asrNote = highlightsAsrNote;
     job.selectMs = Math.round(performance.now() - selectionStart);
     this.db.transaction(() => {
       requireActiveConversation(this.db, scope.ownerId, scope.conversationId);
@@ -347,11 +510,25 @@ export class EditService {
     const readableSummary = formatCandidateIdsInText(choice.summary, readableItems);
     const keptForText = choice.order.map(id => byId.get(id)).filter((c): c is EditCandidate => Boolean(c));
     const removalSummary = summarizeRemovals(job.sources, keptForText);
+    const semanticScope = job.mode === "highlights"
+      ? (choice.semantic
+        ? (choice.semanticScope ?? previous?.semanticScope ?? "visual_only")
+        : (choice.semanticScope ?? "none"))
+      : choice.semanticScope;
+    const asrStatus = choice.asrStatus ?? previous?.asrStatus;
+    const asrNote = choice.asrNote ?? previous?.asrNote;
     const decision = { ...choice, items: readableItems, summary: readableSummary, durationMs, revision: version, captions,
       canvas: choice.canvas ?? previous?.canvas ?? "auto" as const,
       variant: choice.variant ?? "custom" as const, budgetMs: choice.budgetMs ?? previous?.budgetMs ?? job.targetMs,
+      ...(semanticScope ? { semanticScope } : {}),
+      ...(asrStatus ? { asrStatus } : {}),
+      ...(asrNote ? { asrNote } : {}),
       ...(job.mode === "speech" ? { coverage: coverageFor(readableItems, choice.order, requirements) } : {}) };
-    const text = `${job.goal}\n\n${removalSummary}\n\n${readableSummary}\n\n选段第 ${version} 版，共 ${choice.order.length} 段，预计 ${formatDurationText(durationMs)}。请在工作台查看预览、调整或确认剪辑。`;
+    // 防旁路泄露对白：「画面+对白」联合精选的聊天可读方案稿仅写中性摘要，完整取舍留在工作台 EditDecision。
+    const artifactSummary = job.mode === "highlights" && semanticScope === "visual_and_dialogue"
+      ? "已按授权完成「画面+对白」联合精选，请在工作台审片区查看本版取舍与逐段依据。"
+      : readableSummary;
+    const text = `${job.goal}\n\n${removalSummary}\n\n${artifactSummary}\n\n选段第 ${version} 版，共 ${choice.order.length} 段，预计 ${formatDurationText(durationMs)}。请在工作台查看预览、调整或确认剪辑。`;
     const rev = insertRevision(db, now, head, head.head_revision_id, { title, kind: "analysis", content: { format: "markdown", text } }, requestId, "tool_auxiliary", binding);
     item.draft = { kind: "artifact_revision", artifactId, revisionId: rev.id, digest: rev.digest };
     writeWorkState(db, now, work, state);
@@ -570,6 +747,9 @@ export class EditService {
             canvas: sourceDecision.canvas ?? "auto",
             variant: sourceDecision.variant ?? "custom",
             budgetMs: sourceDecision.budgetMs ?? job.targetMs,
+            ...(sourceDecision.semanticScope ? { semanticScope: sourceDecision.semanticScope } : {}),
+            ...(sourceDecision.asrStatus ? { asrStatus: sourceDecision.asrStatus } : {}),
+            ...(sourceDecision.asrNote ? { asrNote: sourceDecision.asrNote } : {}),
             ...(sourceDecision.complete ? { complete: structuredClone(sourceDecision.complete) } : {}),
             ...(sourceDecision.coverage ? { coverage: structuredClone(sourceDecision.coverage) } : {}),
           },
@@ -590,11 +770,34 @@ export class EditService {
           ref.artifactId !== decision.captions[i]!.artifactId || getArtifactRow(db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)) throw stale();
         const range = body.range;
         const size = range ? range.last - range.first + 1 : decision.items.length;
-        if (size < 1 || size > batchSize(job.mode) * maxBatches || (range && range.last >= decision.items.length))
+        if (size < 1 || size > batchSize(job.mode) * maxBatches || (range && (range.first < 0 || range.last >= decision.items.length)))
           throw new AgentError("INVALID_INPUT", "分析范围超出候选或本次授权上限，请重新选择。没有发起模型请求。");
-        this.projected(scope, job, body.captions, range ? decision.items.slice(range.first, range.last + 1) : decision.items);
+        const contentScope = body.contentScope ?? "visual_only";
+        const scopedItems = range ? decision.items.slice(range.first, range.last + 1) : decision.items;
+        if (contentScope === "visual_and_dialogue") {
+          if (job.mode !== "highlights") {
+            throw new AgentError("INVALID_INPUT", "「画面+对白」联合精选仅适用于实拍选段。没有发起模型请求。");
+          }
+          const stats = highlightsDialogueRangeStats(scopedItems);
+          if (stats.dialogueCount === 0) {
+            throw new AgentError("INVALID_INPUT", "当前范围内没有本地识别的对白摘录，请调整范围或改用仅画面精选。没有发起模型请求。");
+          }
+          if (stats.exceedsCharLimit) {
+            throw new AgentError(
+              "INVALID_INPUT",
+              `当前范围对白共 ${stats.totalChars} 字，超过单次授权上限（${HIGHLIGHTS_DIALOGUE_TOTAL_MAX_CHARS} 字）。请缩小分析范围或改用仅画面精选。没有发起模型请求。`,
+            );
+          }
+        }
+        this.projected(scope, job, body.captions, scopedItems);
         job.sentCalls = 0;
-        job.contentConsent = { commandId: body.commandId, plan: decision.plan, captions: body.captions, ...(range ? { range } : {}) };
+        job.contentConsent = {
+          commandId: body.commandId,
+          plan: decision.plan,
+          captions: body.captions,
+          ...(range ? { range } : {}),
+          ...(job.mode === "highlights" ? { contentScope } : {}),
+        };
         job.state = "queued"; job.stage = "等待内容判断"; this.save(job);
       } else if ((body.action === "choose" || body.action === "canvas" || body.action === "requirements") && decision && job.state === "ready") {
         if (canonicalJson(body.plan) !== canonicalJson(decision.plan) || body.captions.length !== decision.captions.length
@@ -603,8 +806,13 @@ export class EditService {
         const base: EditChoices = { items, order: decision.order, semantic: false, summary: "已更新，请核对本版字幕和剪点。" };
         if (body.action === "canvas") {
           if (canonicalJson(body.captions) !== canonicalJson(decision.captions)) throw stale();
-          this.publish(scope, job, { ...base, canvas: body.canvas, semantic: decision.semantic,
-            ...(decision.complete ? { complete: decision.complete } : {}) }, body.captions, null);
+          this.publish(scope, job, {
+            ...base,
+            canvas: body.canvas,
+            semantic: decision.semantic,
+            ...(decision.semanticScope ? { semanticScope: decision.semanticScope } : {}),
+            ...(decision.complete ? { complete: decision.complete } : {}),
+          }, body.captions, null);
         } else if (body.action === "choose" && body.variant === "refresh" && job.mode !== "speech") {
           // 非口播模式若带有已更新的字幕轨，同样允许显式同步最新字幕依据而不丢弃用户校对。
           body.captions.forEach((ref, slot) => {
@@ -615,6 +823,7 @@ export class EditService {
           this.publish(scope, job, {
             ...base,
             semantic: decision.semantic,
+            ...(decision.semanticScope ? { semanticScope: decision.semanticScope } : {}),
             canvas: decision.canvas ?? "auto",
             variant: "custom",
             budgetMs: decision.budgetMs ?? job.targetMs,
@@ -667,8 +876,14 @@ export class EditService {
         delete job.confirmedReview;
         delete job.contentConsent;
         if (decision) {
-          this.publish(scope, job, { items: decision.items, order: decision.order, semantic: decision.semantic, summary: "已重开建议，请重新核对并确认。",
-            ...(decision.complete ? { complete: decision.complete } : {}) }, decision.captions, null);
+          this.publish(scope, job, {
+            items: decision.items,
+            order: decision.order,
+            semantic: decision.semantic,
+            ...(decision.semanticScope ? { semanticScope: decision.semanticScope } : {}),
+            summary: "已重开建议，请重新核对并确认。",
+            ...(decision.complete ? { complete: decision.complete } : {}),
+          }, decision.captions, null);
         } else {
           job.state = "queued";
           job.stage = "等待重新分析";
@@ -679,14 +894,42 @@ export class EditService {
         if (!item || item.kind !== "scene" || item.locked || decision.items.length >= 10000 ||
             body.atMs - item.startMs < 250 || item.endMs - body.atMs < 250)
           throw new AgentError("INVALID_INPUT", "请选择未锁定的实拍镜头，两侧各保留至少 0.25 秒。");
-        const part = (startMs: number, endMs: number) => ({
-          ...item, id: `v${item.slot}-${startMs}`, startMs, endMs, frameMs: Math.floor((startMs + endMs) / 2),
-          label: `分割片段 · ${item.label.replace(/^分割片段 · /, "")}`, reason: "按指定时间分割，请回看片段内容"
-        });
+        const hadDialogueText = Boolean(item.dialogue?.trim());
+        const hadDialogueChars = item.dialogue?.trim().length ?? 0;
+        const hadSpeechAudio = hadDialogueText || item.audioState === "speech" || item.audioState === "speech_unverified";
+        const part = (startMs: number, endMs: number) => {
+          const { dialogue: _hadDialogue, modelRecommended: _rec, ...rest } = item;
+          return {
+            ...rest,
+            ...(hadSpeechAudio ? {
+              audioState: "speech_unverified" as const,
+              reviewHint: "low_confidence" as const,
+            } : {}),
+            id: `v${item.slot}-${startMs}`,
+            startMs,
+            endMs,
+            frameMs: Math.floor((startMs + endMs) / 2),
+            label: `分割片段 · ${item.label.replace(/^分割片段 · /, "")}`,
+            reason: hadDialogueText
+              ? `原段含 ${hadDialogueChars} 字本地对白，人工分割后未附对白摘录，请回听核对新切点与台词完整度`
+              : hadSpeechAudio
+                ? "原段含对白或待核对原声，人工分割后未附对白摘录，请回听核对新切点与台词完整度"
+                : "按指定时间分割，请回看片段内容",
+          };
+        };
         const halves = [part(item.startMs, body.atMs), part(body.atMs, item.endMs)];
         const items = decision.items.flatMap(c => c === item ? halves : [c]);
         const order = decision.order.flatMap(id => id === item.id ? halves.map(c => c.id) : [id]);
-        this.publish(scope, job, { items, order, semantic: false, summary: "已分割镜头，两侧保留原选择。可分别删去或恢复。" }, decision.captions, null);
+        const priorModelScope = decision.semantic
+          ? (decision.semanticScope && decision.semanticScope !== "none" ? decision.semanticScope : "visual_only")
+          : (decision.semanticScope && decision.semanticScope !== "none" ? decision.semanticScope : "none");
+        const dialogueSplitNote = hadDialogueText
+          ? `原段 ${hadDialogueChars} 字本地对白未附到分割后的两半，请回听核对；重新联合精选时这两半不附对白文字。`
+          : "";
+        const splitSummary = priorModelScope !== "none"
+          ? `已人工分割镜头（原稿来自模型精选，新切点未经模型重新分析），两侧保留原选择，可分别删去或恢复。${dialogueSplitNote}`
+          : `已分割镜头，两侧保留原选择。可分别删去或恢复。${dialogueSplitNote}`;
+        this.publish(scope, job, { items, order, semantic: false, semanticScope: priorModelScope, summary: splitSummary }, decision.captions, null);
       } else if (body.action === "revise" && job.state === "ready" && decision) {
         const ids = new Set(decision.items.map(c => c.id)), locked = new Set(body.locked), order = new Set(body.order);
         if (order.size !== body.order.length || !order.size || body.order.some(id => !ids.has(id)) || body.locked.some(id => !order.has(id))
@@ -698,7 +941,13 @@ export class EditService {
         const items = this.projected(scope, job, decision.captions, decision.items).map(c => ({ ...c, locked: locked.has(c.id) }));
         const problem = sentenceIssue(items, body.order) ?? dependencyIssue(items, body.order);
         if (problem) throw new AgentError("INVALID_INPUT", problem);
-        this.publish(scope, job, { items, order: body.order, semantic: decision.semantic, summary: "已按你的改选更新，保留原声。" }, decision.captions, null);
+        this.publish(scope, job, {
+          items,
+          order: body.order,
+          semantic: decision.semantic,
+          ...(decision.semanticScope ? { semanticScope: decision.semanticScope } : {}),
+          summary: "已按你的改选更新，保留原声。",
+        }, decision.captions, null);
       } else if (body.action === "confirm" && job.state === "ready" && decision && submission) {
         const now = this.clock(), requestId = newAgentId("req"), messageId = newAgentId("msg");
         const text = `确认选段 v${decision.revision} 并剪辑${body.captions.length ? "，同时认可所选字幕版本" : ""}${body.reviewed ? "，已回听核对本版事实和原声" : ""}。`;
