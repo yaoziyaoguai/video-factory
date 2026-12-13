@@ -1,4 +1,10 @@
 import { directEdit, recutEdit } from "./source-edit.js";
+import {
+  buildEditTimeline,
+  computeDurationSummary,
+  formatCandidateSource,
+  formatSourceRangeText,
+} from "../../shared/agent/edit-presentation.js";
 import type { EditService } from "./edit-service.js";
 import type { ToolEditVideo, EditJob } from "../../shared/agent/generated/contracts.js";
 import { videoImageSlots } from "./video-image-inputs.js";
@@ -615,10 +621,113 @@ export class BusinessTools implements PiBusinessTools {
     if (this.requireRunningRequest(context).delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本次请求已经交付。");
     if (!this.edits || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "尚未接入素材剪辑。");
     const scope = { ownerId: context.actorId, conversationId: context.conversationId };
-    const summary = (job: EditJob) => ({ jobId: job.id, workId: job.workId, state: job.state, stage: job.stage, expectedRevision: job.revision,
-      order: job.decision?.order, durationMs: job.decision?.durationMs,
-      items: job.decision?.items.map(({ id, slot, startMs, endMs, kind, locked }) => ({ id, slot, startMs, endMs, kind, locked })) });
-    if (input.action === "read") return input.jobId ? summary(this.edits.read(scope, input.jobId)) : this.edits.list(scope).items.map(summary);
+    const summary = (job: EditJob, latestJob?: EditJob) => {
+      const decision = job.decision;
+      const items = decision?.items ?? [];
+      const order = decision?.order ?? [];
+      const chosen = new Set(order);
+      const byId = new Map(items.map(item => [item.id, item]));
+      const kept = order.map(id => byId.get(id)).filter((c): c is NonNullable<typeof c> => Boolean(c));
+      const removed = items.filter(item => !chosen.has(item.id));
+      const timeline = decision ? buildEditTimeline(job.sources, items, order) : null;
+      const durationStats = decision ? computeDurationSummary(job.sources, kept) : null;
+      const latestDecision = latestJob?.decision;
+      const diffFromCurrent = decision && latestDecision && decision.revision !== latestDecision.revision
+        ? (() => {
+            const currentSet = new Set(latestDecision.order);
+            return {
+              fromRevision: latestDecision.revision,
+              toRevision: decision.revision,
+              fromDurationMs: latestDecision.durationMs,
+              toDurationMs: decision.durationMs,
+              durationDeltaMs: decision.durationMs - latestDecision.durationMs,
+              addedIds: decision.order.filter(id => !currentSet.has(id)),
+              removedIds: latestDecision.order.filter(id => !chosen.has(id)),
+              orderChanged: decision.order.join(",") !== latestDecision.order.join(","),
+            };
+          })()
+        : undefined;
+      return {
+        jobId: job.id,
+        workId: job.workId,
+        state: job.state,
+        stage: job.stage,
+        expectedRevision: job.revision,
+        ...(job.runId ? { runId: job.runId } : {}),
+        ...(decision ? { decisionRevision: decision.revision } : {}),
+        ...(job.derivedFrom ? {
+          derivedFrom: {
+            jobId: job.derivedFrom.jobId,
+            decisionRevision: job.derivedFrom.decisionRevision,
+            baseVideo: job.derivedFrom.baseVideo,
+          },
+        } : {}),
+        order: decision?.order,
+        durationMs: decision?.durationMs,
+        locked: decision ? items.filter(c => c.locked).map(c => c.id) : undefined,
+        requiredIds: decision ? items.filter(c => c.requiredRange).map(c => c.id) : undefined,
+        // 仅暴露可公开元数据（不含文件名、字幕原文、人物信息或模型理由），供区分素材序号/成片镜头/已删片段。
+        sources: job.sources.map((src, slot) => {
+          const slotStats = durationStats?.bySlot[slot];
+          const slotItems = items.filter(c => c.slot === slot);
+          return {
+            sourceIndex: slot + 1,
+            durationMs: src.durationMs,
+            hasAudio: src.hasAudio,
+            keptDurationMs: slotStats?.usedMs ?? 0,
+            unusedDurationMs: slotStats?.unusedMs ?? src.durationMs,
+            candidateIds: slotItems.map(c => c.id),
+            droppedCandidateIds: slotItems.filter(c => !chosen.has(c.id)).map(c => c.id),
+          };
+        }),
+        shots: timeline?.groups.map(group => ({
+          shotIndex: group.groupIndex + 1,
+          sourceIndex: group.sourceIndex,
+          outputStartMs: group.outputStartMs,
+          outputEndMs: group.outputEndMs,
+          sourceStartMs: group.sourceStartMs,
+          sourceEndMs: group.sourceEndMs,
+          durationMs: group.durationMs,
+          candidateIds: group.subSegments.map(sub => sub.candidate.id),
+          locked: group.hasLocked,
+        })),
+        removed: decision ? removed.map((c, idx) => ({
+          removedIndex: idx + 1,
+          id: c.id,
+          slot: c.slot,
+          sourceIndex: c.slot + 1,
+          sourceRange: formatSourceRangeText(c.startMs, c.endMs),
+          sourceLabel: formatCandidateSource(c),
+          startMs: c.startMs,
+          endMs: c.endMs,
+          kind: c.kind,
+        })) : undefined,
+        items: decision?.items.map(({ id, slot, startMs, endMs, kind, locked, requiredRange }) => ({
+          id,
+          slot,
+          sourceIndex: slot + 1,
+          sourceRange: formatSourceRangeText(startMs, endMs),
+          sourceLabel: formatCandidateSource({ slot, startMs, endMs }),
+          startMs,
+          endMs,
+          kind,
+          locked,
+          ...(requiredRange ? { requiredRange: true } : {}),
+        })),
+        ...(diffFromCurrent ? { diffFromCurrent } : {}),
+      };
+    };
+    if (input.action === "read") {
+      if (input.jobId) {
+        const latest = this.edits.read(scope, input.jobId);
+        if (input.revision !== undefined) {
+          const target = this.edits.read(scope, input.jobId, input.revision);
+          return summary(target, latest);
+        }
+        return summary(latest);
+      }
+      return this.edits.list(scope).items.map(item => summary(item));
+    }
     if (input.action === "suggest") return summary(this.edits.suggest(scope, context.requestId, input));
     if (input.action === "revise") return summary(await this.edits.command(scope, input.jobId, { action: "revise", commandId: newAgentId("cmd"),
       expectedRevision: input.expectedRevision, order: input.order, locked: input.locked }));
@@ -1005,7 +1114,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "明确剪法 direct：clips 按序指定原片保留区间和音量。改成片 recut：keep 是成片上要保留的毫秒区间。需要取舍时只能 suggest 先给建议并等待用户在对话确认。read 读取候选的时段和编号，revise 提交全量保留顺序和锁定编号，不能确认或购买。",
+    description: "明确剪法 direct：clips 按序指定原片时间区间和音量。改成片 recut：keep 是成片时间轴上要保留的毫秒区间（仅限已入选片段，不能凭空找回未入选原素材）。需要取舍时只能 suggest 先给建议并等待用户确认。read 读取公开元数据（sources/shots/removed/items/locked，可选 revision 预览与当前版的差异），绝不返回字幕原文、文件名或模型理由；若用户说“恢复第三条”等表述可能指素材 3、成片第 3 镜或已删第 3 段，先列出简短候选供选，不猜测。revise 复用准确 order 与 locked，无权自动批准或渲染；已出片任务想找回未入选原素材时指引用户在工作台点击“回到原片调整”。",
     parameters: inlineSchema("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);

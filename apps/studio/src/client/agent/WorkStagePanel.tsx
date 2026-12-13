@@ -14,8 +14,9 @@ import { RevisionBody } from "./ProductionCards.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
 import { loadStageReading, runEnded, saveStageReading, type StageRevisionRef } from "./workspace-state.js";
 import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
+import { describeEditFinishedVersion, formatFrozenPlanMarkdown, matchPendingEditPlan } from "../../shared/agent/edit-presentation.js";
 import type {
-  ArtifactHead, ArtifactRevision, ContentSource, ContentSourceInput, MaterialBatch, MaterialBatchIndexItem,
+  ArtifactHead, ArtifactRevision, ContentSource, ContentSourceInput, EditJob, MaterialBatch, MaterialBatchIndexItem,
   ReviewGroup, ReviewItem, RevisionRef, Run, RunSegment, Work,
 } from "../../shared/agent/generated/contracts.js";
 
@@ -186,7 +187,7 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
 }
 
 export const WorkStagePanel = memo(function WorkStagePanel({
-  conversationId, storageOwner, works, selectedWorkId, revisions, runs, materialBatches,
+  conversationId, storageOwner, works, selectedWorkId, revisions, runs, materialBatches, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob,
   onConfirmReview, onContinueReview, reviewBusyKeys, reviewRequests = {}, canContinueText, onOpenRun, onEnsureRun, referenceErrors, feedback, simulated, openBatchId,
   navigation, onOpenReview, buffers, onOpenSource, active = true, onAdoptMaterial, adoptDisabled, onRevisionLoaded, onAdoptPreview, queueHint, onBindChatTarget,
 }: {
@@ -194,6 +195,13 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   conversationId: string; storageOwner?: string | undefined; works: Work[]; selectedWorkId: string | null;
   navigation: ReviewNavigation | null; onOpenReview: (target: ReviewNavigation) => void; active?: boolean;
   revisions: Record<string, ArtifactRevision>; runs: Run[]; materialBatches: MaterialBatchIndexItem[];
+  editJobs?: readonly EditJob[] | undefined;
+  editBusyJobId?: string | null | undefined;
+  editErrors?: Readonly<Record<string, string>> | undefined;
+  autoExpandRemixRevisionId?: string | null | undefined;
+  onOpenEditJob?: ((jobId: string, options?: { workId?: string; focusConfirm?: boolean }) => void) | undefined;
+  onPlayEditFinished?: ((job: EditJob) => void) | undefined;
+  onDeriveEditJob?: ((job: EditJob, baseVideo: RevisionRef) => Promise<EditJob | null>) | undefined;
   onAdoptMaterial?: AdoptMaterial | undefined; adoptDisabled?: boolean | undefined; onAdoptPreview: AdoptPreview;
   onBindChatTarget: (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => void;
   onConfirmReview: (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string) => Promise<boolean>;
@@ -250,10 +258,14 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   const pending = allItems.filter(({ item }) => item.draft && !approvedCurrent(item));
   const confirmed = allItems.filter(({ item }) => item.approved);
   const waiting = allItems.filter(({ item }) => !item.draft && !item.approved);
+  const pendingEditFor = (item: ReviewItem) => matchPendingEditPlan(work, item, editJobs);
   const groupComplete = Boolean(group?.items.length && group.items.filter(item => item.required).every(item => approvedCurrent(item) || (!item.draft && item.approved)));
   const nextItem = group?.items.find(item => item.id !== selectedItem?.id && item.draft && !approvedCurrent(item)) ?? null;
-  const groupEntries = group?.items.filter(item => item.draft && !approvedCurrent(item)).map(item => ({ itemId: item.id, source: contentSubjectInput(item.draft!) })) ?? [];
+  // 待确认剪辑方案必须经选段核对确认，绝不并入整组认可，避免误报整组已完成或绕过剪辑确认门。
+  const groupExcludedEditItems = group?.items.filter(item => item.draft && !approvedCurrent(item) && pendingEditFor(item) !== null) ?? [];
+  const groupEntries = group?.items.filter(item => item.draft && !approvedCurrent(item) && pendingEditFor(item) === null).map(item => ({ itemId: item.id, source: contentSubjectInput(item.draft!) })) ?? [];
   const groupUnread = group?.items.flatMap(item => {
+    if (pendingEditFor(item) !== null) return [];
     if (!item.draft) return item.required && !item.approved ? [`「${item.label}」还在等待产出`] : [];
     if (approvedCurrent(item)) return [];
     const shown = shownRevisions[`${groupKey}:${item.id}`];
@@ -272,7 +284,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
     <div className="agent-work-canvas">
       <section className="agent-work-draft" aria-label="草稿与修改">
         {group && selectedItem ? <ReviewItemCard key={`${work.id}:${group.id}:${selectedItem.id}`} groupPicker={groupPicker} active={active} work={work} group={group} item={selectedItem}
-          revisions={revisions} runs={runs} simulated={simulated} feedback={feedback} playbackPositions={playbackPositions.current} buffers={buffers} onOpenSource={onOpenSource}
+          revisions={revisions} runs={runs} editJobs={editJobs} editBusyJobId={editBusyJobId} editErrors={editErrors} autoExpandRemixRevisionId={autoExpandRemixRevisionId} onOpenEditJob={onOpenEditJob} onPlayEditFinished={onPlayEditFinished} onDeriveEditJob={onDeriveEditJob} simulated={simulated} feedback={feedback} playbackPositions={playbackPositions.current} buffers={buffers} onOpenSource={onOpenSource}
           feedbackSegment={feedbackSegments[itemKey]} onPickSegment={segment => setFeedbackSegments(current => ({ ...current, [itemKey]: segment }))}
           referenceErrors={referenceErrors} onEnsureRun={onEnsureRun} onOpenRun={onOpenRun}
           onConfirmReview={onConfirmReview} onAdoptPreview={onAdoptPreview} groupBusy={groupBusy}
@@ -280,8 +292,10 @@ export const WorkStagePanel = memo(function WorkStagePanel({
           onViewingRevision={ref => setShownRevisions(current => ({ ...current, [itemKey]: ref }))}
           onContinueReview={onContinueReview} canContinueText={canContinueText} continuing={continuing}
           queueHint={queueHint} groupComplete={groupComplete} nextItem={nextItem}
-          groupUnread={groupUnread} hasGroupEntries={Boolean(groupEntries.length)} onBindChatTarget={onBindChatTarget}
-          onApproveGroup={() => groupEntries.length && !groupUnread.length ? onConfirmReview(work, group, "approve", groupEntries, `「${group.title}」这一组我都认可了。`) : Promise.resolve(false)}
+          groupUnread={groupUnread} hasGroupEntries={Boolean(groupEntries.length)} groupExcludedEditCount={groupExcludedEditItems.length} onBindChatTarget={onBindChatTarget}
+          onApproveGroup={() => groupEntries.length && !groupUnread.length
+            ? onConfirmReview(work, group, "approve", groupEntries, groupExcludedEditItems.length > 0 ? `「${group.title}」其余待审内容我都认可了（待剪辑方案将单独确认）。` : `「${group.title}」这一组我都认可了。`)
+            : Promise.resolve(false)}
           onOpenItem={item => openItem(group, item, item.draft ?? item.approved)} />
           : <div className="agent-stage-empty">{groupPicker}这里会显示 Frame 为这件作品交付的审阅内容。</div>}
       </section>
@@ -318,15 +332,22 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   </section>;
 });
 
-function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker, revisions, runs, simulated, feedback, active, playbackPositions,
+function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker, revisions, runs, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob, simulated, feedback, active, playbackPositions,
   feedbackSegment: selectedSegment, onPickSegment, referenceErrors, onEnsureRun, onOpenRun, onConfirmReview, onAdoptPreview, groupBusy,
-  viewingRevision, onViewingRevision, onRevisionLoaded, onContinueReview, canContinueText, continuing, queueHint, groupComplete, nextItem, onOpenItem, groupUnread, hasGroupEntries, onApproveGroup, onBindChatTarget }: {
+  viewingRevision, onViewingRevision, onRevisionLoaded, onContinueReview, canContinueText, continuing, queueHint, groupComplete, nextItem, onOpenItem, groupUnread, hasGroupEntries, groupExcludedEditCount = 0, onApproveGroup, onBindChatTarget }: {
   buffers: ReviewBuffers; onOpenSource: (ref: RevisionRef) => void;
   work: Work; group: ReviewGroup; item: ReviewItem;
   active: boolean;
   groupPicker: ReactNode;
   playbackPositions: Map<string, number>;
   revisions: Record<string, ArtifactRevision>; runs: Run[]; simulated: boolean;
+  editJobs?: readonly EditJob[];
+  editBusyJobId?: string | null | undefined;
+  editErrors?: Readonly<Record<string, string>> | undefined;
+  autoExpandRemixRevisionId?: string | null | undefined;
+  onOpenEditJob?: ((jobId: string, options?: { workId?: string; focusConfirm?: boolean }) => void) | undefined;
+  onPlayEditFinished?: ((job: EditJob) => void) | undefined;
+  onDeriveEditJob?: ((job: EditJob, baseVideo: RevisionRef) => Promise<EditJob | null>) | undefined;
   feedback: FeedbackDrafts; feedbackSegment: { runId: string; segmentId: string } | null | undefined;
   onPickSegment: (segment: { runId: string; segmentId: string } | null) => void;
   referenceErrors: Record<string, string>;
@@ -336,7 +357,7 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
   onContinueReview: (work: Work, group: ReviewGroup, label: string) => Promise<boolean>;
   canContinueText: boolean; continuing: "queued" | "running" | undefined; queueHint: string | undefined;
   groupComplete: boolean; nextItem: ReviewItem | null; onOpenItem: (item: ReviewItem) => void;
-  groupUnread: string[]; hasGroupEntries: boolean; onApproveGroup: () => Promise<boolean>;
+  groupUnread: string[]; hasGroupEntries: boolean; groupExcludedEditCount?: number; onApproveGroup: () => Promise<boolean>;
   onBindChatTarget: (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => void;
   onAdoptPreview: AdoptPreview;
   viewingRevision: StageRevisionRef | null;
@@ -433,6 +454,24 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
   useEffect(() => () => { if (approvalTimer.current) clearTimeout(approvalTimer.current); }, []);
   const viewingOld = Boolean(draft && viewingRevision && !sourceMatchesReading(draft, viewingRevision));
   const draftApproved = sameSource(item.approved, draft);
+  const pendingEditJob = matchPendingEditPlan(work, item, editJobs);
+  const boundEditJob = work.editJobId && draftRef
+    ? editJobs.find(job => job.id === work.editJobId && job.workId === work.id && job.decision?.plan.artifactId === draftRef.artifactId) ?? null
+    : null;
+  const boundEditRun = boundEditJob?.runId ? runs.find(run => run.id === boundEditJob.runId) ?? null : null;
+  const displayRevision = revision
+    && revision.content.format === "markdown"
+    && boundEditJob?.decision
+    && boundEditJob.decision.plan.artifactId === revision.artifactId
+    && boundEditJob.decision.plan.revisionId === revision.revisionId
+    ? {
+        ...revision,
+        content: {
+          ...revision.content,
+          text: formatFrozenPlanMarkdown(revision.content.text, boundEditJob, boundEditJob.decision),
+        },
+      }
+    : revision;
   // 定稿是独立于认可的动作：只有确认表里真实 finalize_video 记录指向的版本才算已定稿，
   // 已认可的视频在新版草稿出现后回到待认可，也不继承旧版定稿。
   const finalizedCurrent = item.role === "video" && sameSource(item.finalizedSource, draft);
@@ -443,6 +482,12 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
   // 回调身份不进依赖：父级每次渲染都会换新箭头，进了依赖会让补读 effect 反复触发。
   const ensureRunRef = useRef(onEnsureRun);
   ensureRunRef.current = onEnsureRun;
+  useEffect(() => {
+    if (active) return;
+    currentStage.current?.querySelectorAll<HTMLMediaElement>("video, audio").forEach(media => {
+      if (!media.paused) media.pause();
+    });
+  }, [active]);
   useEffect(() => {
     // 所看 run 不在已加载列表时按 ID 补读进父级会话缓存；失败一次后等用户手动重试，不自动循环。
     if (!active || !viewingRunId || viewingRunLoaded || referenceErrors[`run:${viewingRunId}`]) return;
@@ -533,7 +578,8 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
             if (!await onApproveGroup()) { setApprovalSettling(false); return; }
             approvalCompletedAt.current = performance.now();
             approvalTimer.current = setTimeout(() => setApprovalSettling(false), 500);
-          }}>认可整组</button> : null}
+          }}>{groupExcludedEditCount > 0 ? "认可其余项" : "认可整组"}</button> : null}
+          {groupExcludedEditCount > 0 ? <span className="agent-stage-muted">待剪辑方案需通过「查看并确认剪辑」单独确认</span> : null}
           {groupUnread.length ? <span className="agent-stage-muted">{groupUnread.join("；")}</span> : null}
           <span className="agent-stage-muted">认可、继续与定稿分别操作</span>
         </div></details>
@@ -566,7 +612,7 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
         <RevisionBody title={work.title} key={previous.revision.revisionId} revision={previous.revision} simulated={simulated} initialTime={playbackTime.current} />
       </div> : null}
       {displayedSource?.kind === "artifact_revision"
-        ? revision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody title={work.title} key={revision.revisionId} revision={revision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision } : undefined} simulated={simulated} initialTime={playbackPositions.get(playbackKey)} onTimeUpdate={time => {
+        ? displayRevision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody title={work.title} key={displayRevision.revisionId} revision={displayRevision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision } : undefined} simulated={simulated} initialTime={playbackPositions.get(playbackKey)} onTimeUpdate={time => {
             if (!hearingPrevious) {
               playbackTime.current = time;
               if (playbackKey) {
@@ -588,8 +634,57 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
     </>}
     {(kind === "video" || kind === "audio") ? <div className="agent-stage-utility-bar">
     {active && shown && !shown.archivedAt && !viewingOld && !hearingPrevious && shown.content.format === "media"
-      ? <Suspense fallback={null}><ReviewMediaTools key={shown.revisionId} work={work} source={{ artifactId: shown.artifactId, revisionId: shown.revisionId }}
-        runId={kind === "video" ? shown.runId : null} buffers={buffers} onOpen={onOpenSource} onRun={onOpenRun} revisions={revisions} /></Suspense> : null}
+      ? (() => {
+          const pendingWorkEdit = kind === "video"
+            ? editJobs.find(candidate => candidate.workId === work.id && (candidate.state === "ready" || candidate.state === "queued" || candidate.state === "running")) ?? null
+            : null;
+          const exactSourceEdit = kind === "video"
+            ? editJobs.find(candidate => {
+                if (candidate.workId !== work.id || candidate.state !== "submitted" || !candidate.runId || !candidate.decision) return false;
+                const candidateRun = runs.find(r => r.id === candidate.runId);
+                return candidateRun?.state === "succeeded"
+                  && candidateRun.outputRevisions.some(ref => ref.artifactId === shown.artifactId && ref.revisionId === shown.revisionId);
+              }) ?? null
+            : null;
+          const historicalSourceEdit = !exactSourceEdit && kind === "video"
+            ? editJobs
+                .filter(candidate => {
+                  if (candidate.workId !== work.id || candidate.state !== "submitted" || !candidate.runId || !candidate.decision) return false;
+                  const candidateRun = runs.find(r => r.id === candidate.runId);
+                  return candidateRun?.state === "succeeded"
+                    && candidateRun.outputRevisions.some(ref => ref.artifactId === shown.artifactId);
+                })
+                .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] ?? null
+            : null;
+          const matchedSourceEdit = exactSourceEdit ?? historicalSourceEdit;
+          const historicalSourceTag = historicalSourceEdit
+            ? (() => {
+                const info = describeEditFinishedVersion(
+                  historicalSourceEdit,
+                  runs.find(r => r.id === historicalSourceEdit.runId),
+                  [work],
+                  [],
+                  revisions,
+                  editJobs,
+                );
+                return info.versionTag || `选段第 ${historicalSourceEdit.decision?.revision ?? 1} 版`;
+              })()
+            : null;
+          return <Suspense fallback={null}><ReviewMediaTools key={shown.revisionId} work={work} source={{ artifactId: shown.artifactId, revisionId: shown.revisionId }}
+            runId={kind === "video" ? shown.runId : null} buffers={buffers} onOpen={onOpenSource} onRun={onOpenRun} revisions={revisions}
+            sourceEditJob={matchedSourceEdit}
+            sourceEditMatchesCurrentRevision={Boolean(exactSourceEdit)}
+            sourceEditHistoricalTag={historicalSourceTag}
+            shownRevisionNumber={shown.revisionNumber}
+            pendingEditJob={pendingWorkEdit}
+            deriveBusy={Boolean(matchedSourceEdit && editBusyJobId === matchedSourceEdit.id)}
+            deriveError={matchedSourceEdit ? editErrors[matchedSourceEdit.id] : undefined}
+            autoExpandRemix={Boolean(autoExpandRemixRevisionId && autoExpandRemixRevisionId === shown.revisionId)}
+            onOpenEditJob={onOpenEditJob}
+            onDeriveSourceEdit={onDeriveEditJob}
+          /></Suspense>;
+        })()
+      : null}
     {isVideo && (videoRun?.audioSummary || segments.length) ? <details className="agent-media-context"><summary>{segments.length ? `声音与片段 · ${segments.length} 段` : "声音"}</summary>
     {isVideo && videoRun?.audioSummary ? <AudioSummaryView summary={videoRun.audioSummary} title="这版视频的声音" /> : null}
     {isVideo && segments.length ? <div className="agent-segment-strip" aria-label="按播放顺序的片段">
@@ -649,6 +744,8 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
         <div className="agent-review-action-status" role="status">
           {continuing ? continuing === "queued" ? "已加入队列，等待前面的请求完成。" : "正在继续这一组，完成后会在这里更新。"
             : viewingOld ? "正在看历史版本"
+            : pendingEditJob && onOpenEditJob
+              ? draftApproved ? "该方案已认可但尚未渲染，可进入选段核对并剪辑。" : "请在选段页核对预览并确认剪辑；认可草稿不会开始渲染。"
             : finalizedCurrent ? "已定稿并入库"
             : draftApproved && groupComplete ? queueHint ? `继续「${work.title}」将排队` : group.nextIntent ?? "继续处理本作品"
             : draftApproved && nextItem ? `本组还有「${nextItem.label}」待确认`
@@ -661,6 +758,7 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
         {hearingPrevious ? <button type="button" className="agent-stage-primary" onClick={() => switchCut(false)}>回到 v{revision?.revisionNumber}</button>
           : viewingOld ? <button type="button" className="agent-stage-primary" onClick={() => onViewingRevision(draft?.kind === "message_text" ? draft : draftRef)}>查看最新稿</button>
           : !draft ? <button type="button" className="agent-stage-primary" disabled>等待产出</button>
+          : pendingEditJob && onOpenEditJob ? <button type="button" className="agent-stage-primary" onClick={() => onOpenEditJob(pendingEditJob.id, { workId: work.id, focusConfirm: true })}>查看并确认剪辑</button>
           : !draftApproved ? <button type="button" className="agent-stage-approve" disabled={groupBusy || approvalSettling || !currentRead} aria-label={revision ? `认可 v${revision.revisionNumber} · ${item.label}` : `认可「${item.label}」`}
               onClick={event => { if (event.detail < 2) void confirmItem("approve", `认可「${item.label}」这一版。`); }} onKeyDown={event => { if (event.repeat) event.preventDefault(); }}>{groupBusy ? "正在认可…" : revision ? `认可 v${revision.revisionNumber}` : "认可这一版"}</button>
           : !groupComplete && nextItem ? <button type="button" className="agent-stage-primary" disabled={groupBusy || approvalSettling}
@@ -670,6 +768,8 @@ function ReviewItemCard({ work, group, item, buffers, onOpenSource, groupPicker,
           : <button type="button" className={finalizePrimary ? "agent-stage-secondary" : "agent-stage-primary"} disabled={groupBusy || approvalSettling || Boolean(continuing) || !canContinueText}
               onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
               onClick={event => { if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) void onContinueReview(work, group, `「${group.title}」这一组已认可，请继续下一步。`); }}>{continuing === "queued" ? "已排队" : continuing === "running" ? "继续处理中" : "继续下一步"}</button>}
+        {!pendingEditJob && boundEditJob?.state === "submitted" && boundEditRun?.state === "succeeded" && onPlayEditFinished && !viewingOld && !hearingPrevious
+          ? <button type="button" className="agent-stage-secondary" onClick={() => onPlayEditFinished(boundEditJob)}>播放成片</button> : null}
         {!finalizePrimary ? finalizeEntry : null}
       </div>
       {!canContinueText && draftApproved ? <span className="agent-stage-muted">继续需要可用的文本模型</span> : null}

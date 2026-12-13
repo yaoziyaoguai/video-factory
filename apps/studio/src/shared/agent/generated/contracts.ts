@@ -1242,6 +1242,14 @@ export type EditCommand =
        */
       captions: RevisionRef[];
       canvas: "auto" | "landscape" | "portrait" | "source";
+    }
+  | {
+      commandId: Id;
+      expectedRevision: number;
+      action: "derive";
+      decisionRevision: number;
+      plan: RevisionRef;
+      baseVideo: RevisionRef;
     };
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -1314,6 +1322,10 @@ export type ToolEditVideo =
   | {
       action: "read";
       jobId?: Id;
+      /**
+       * 可选：读取指定历史选段版本并与当前版本做只读差异对照，不改动任何状态。
+       */
+      revision?: number;
     }
   | {
       action: "revise";
@@ -5326,6 +5338,20 @@ export interface EditJob {
   selectMs?: number;
   cacheHits?: number;
   sentCalls?: number;
+  /**
+   * 从已提交选段派生继续调整时的来源与视频基准绑定；旧任务、旧运行、旧选段、已认可内容与定稿均不可改写。
+   */
+  derivedFrom?: {
+    jobId: Id;
+    decisionRevision: number;
+    plan: RevisionRef;
+    runId?: Id;
+    baseVideo: RevisionRef;
+    target: {
+      groupId: Id;
+      itemId: Id;
+    };
+  };
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

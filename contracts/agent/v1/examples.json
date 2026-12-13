@@ -12120,6 +12120,40 @@
     }
   },
   {
+    "schema": "EditCommand",
+    "name": "derive a new draft from a committed edit plan and current base video",
+    "valid": true,
+    "value": {
+      "commandId": "derive-1",
+      "expectedRevision": 3,
+      "action": "derive",
+      "decisionRevision": 1,
+      "plan": {
+        "artifactId": "art-plan-1",
+        "revisionId": "rev-plan-1"
+      },
+      "baseVideo": {
+        "artifactId": "art-video-1",
+        "revisionId": "rev-video-1"
+      }
+    }
+  },
+  {
+    "schema": "EditCommand",
+    "name": "derive command must bind current base video revision",
+    "valid": false,
+    "value": {
+      "commandId": "derive-missing-base",
+      "expectedRevision": 3,
+      "action": "derive",
+      "decisionRevision": 1,
+      "plan": {
+        "artifactId": "art-plan-1",
+        "revisionId": "rev-plan-1"
+      }
+    }
+  },
+  {
     "name": "bring the exact final revision",
     "schema": "LibrarySelectionSource",
     "valid": true,

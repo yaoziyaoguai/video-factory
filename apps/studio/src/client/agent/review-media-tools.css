@@ -165,3 +165,60 @@
 .frame-cut-control input[type=range], .frame-remix-gain input[type=range] { width: 100%; accent-color: var(--frame-accent); }
 .frame-remix-mix { display: grid; gap: 6px; margin-top: 8px; }
 .frame-remix-gain output { width: 42px; text-align: right; }
+.frame-remix-timebase {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  color: var(--frame-muted);
+}
+.frame-remix-output-range {
+  font: 550 11.5px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--frame-muted);
+}
+.frame-cut-advanced {
+  grid-column: 1 / -1;
+  font-size: 11.5px;
+  color: var(--frame-muted);
+}
+.frame-cut-advanced > summary {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.frame-cut-advanced > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+.frame-source-derive-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-block-start: 1px solid var(--frame-line);
+}
+.frame-source-derive-bar small {
+  color: var(--frame-muted);
+  font-size: 11.5px;
+}
+.agent-root .frame-edit-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--frame-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--frame-surface);
+  color: var(--frame-ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.agent-root .frame-edit-secondary:hover:not(:disabled) {
+  background: var(--frame-soft);
+  border-color: var(--frame-ink);
+}

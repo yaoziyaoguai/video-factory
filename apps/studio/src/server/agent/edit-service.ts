@@ -11,6 +11,11 @@ import { speechSelection } from "./speech-selection.js";
 import { captionRows, sentenceIssue } from "../../shared/agent/edit-captions.js";
 import { dependencyIssue, coverageFor, goalRequirements, risksFor } from "../../shared/agent/edit-evidence.js";
 import { batchSize, maxBatches, selectionIssue } from "../../shared/agent/edit-selection.js";
+import {
+  formatCandidateIdsInText,
+  formatDurationText,
+  summarizeRemovals,
+} from "../../shared/agent/edit-presentation.js";
 import { AgentError } from "./errors.js";
 import { insertEvent, type EventHub } from "./event-log.js";
 import { probeRenderInputs, probeVideoFile, stereoWav } from "./media-probe.js";
@@ -290,24 +295,39 @@ export class EditService {
   private publish(scope: Scope, job: EditJob, choice: EditChoices, captions: RevisionRef[], requestId: string | null) {
     const db = this.db, now = this.clock(), work = requireWork(db, scope.ownerId, scope.conversationId, job.workId);
     const state = parseCreationState(work), previous = job.decision;
-    const artifactId = previous ? previous.plan.artifactId : newAgentId("art");
+    const derivedPlan = !previous && job.derivedFrom ? job.derivedFrom.plan : null;
+    const artifactId = previous ? previous.plan.artifactId : derivedPlan ? derivedPlan.artifactId : newAgentId("art");
     const title = job.mode === "speech" ? "口播选段" : "实拍选段";
-    if (!previous) {
+    let group: ReturnType<typeof parseCreationState>["groups"][number] | undefined;
+    let item: ReturnType<typeof parseCreationState>["groups"][number]["items"][number] | undefined;
+    if (previous) {
+      group = state.groups.find(g => g.items.some(i => i.draft?.kind === "artifact_revision" && i.draft.revisionId === previous.plan.revisionId));
+      item = group?.items.find(i => i.draft?.kind === "artifact_revision" && i.draft.revisionId === previous.plan.revisionId);
+      if (!group || !item) throw stale();
+      group.revision++;
+    } else if (derivedPlan) {
+      // 从已提交选段回到原片调整时复用原选段审阅事项并追加新修订，不重复创建同组事项，也不改写旧认可记录。
+      const parentPlan = scopedRevision(db, scope, derivedPlan);
+      const parentBinding = parentPlan.row.creation_binding_json ? JSON.parse(parentPlan.row.creation_binding_json) as CreationBinding : null;
+      group = parentBinding ? state.groups.find(g => g.id === parentBinding.groupId) : undefined;
+      item = parentBinding && group ? group.items.find(i => i.id === parentBinding.itemId) : undefined;
+      if (!group || !item) throw stale();
+      group.revision++;
+    } else {
       db.prepare("INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,'analysis',?,0,?,?,?)")
         .run(artifactId, scope.conversationId, scope.ownerId, title, work.id, nextSeq(db, "artifacts", scope.conversationId), now, now);
-      state.groups.push({ id: newAgentId("grp"), title, revision: 1, nextIntent: null, items: [{ id: newAgentId("item"), label: "选段建议", role: "plan", required: true,
-        draft: null, approved: null, confirmationId: null, approvedAt: null }] });
+      group = { id: newAgentId("grp"), title, revision: 1, nextIntent: null, items: [{ id: newAgentId("item"), label: "选段建议", role: "plan", required: true,
+        draft: null, approved: null, confirmationId: null, approvedAt: null }] };
+      state.groups.push(group);
+      item = group.items[0]!;
     }
-    const group = previous ? state.groups.find(g => g.items.some(i => i.draft?.kind === "artifact_revision" && i.draft.revisionId === previous.plan.revisionId)) : state.groups.at(-1);
-    if (!group) throw stale();
-    if (previous) group.revision++;
-    const item = previous ? group.items.find(i => i.draft?.kind === "artifact_revision" && i.draft.revisionId === previous.plan.revisionId)! : group.items[0]!;
     const binding: CreationBinding = { workId: work.id, groupId: group.id, itemId: item.id, purpose: "draft", reviewInputs: [],
       inputSources: job.sources.map(({ ref }) => ({ kind: "artifact_revision", ...ref, digest: scopedRevision(db, scope, ref).row.digest })) };
     const byId = new Map(choice.items.map(c => [c.id, c]));
     const durationMs = choice.order.reduce((sum, id) => { const c = byId.get(id)!; return sum + c.endMs - c.startMs; }, 0);
     const version = previous ? previous.revision + 1 : 1;
     const head = getArtifactRow(db, scope.ownerId, artifactId)!;
+    if (!head || head.work_id !== work.id) throw stale();
     if (previous && head.head_revision_id !== previous.plan.revisionId) throw stale();
     const requirements = (choice.coverage ?? previous?.coverage)?.map(c => c.requirement) ?? goalRequirements(job.sourceGoal ?? job.goal);
     if (job.mode === "speech" && previous && !choice.coverage) {
@@ -320,16 +340,23 @@ export class EditService {
         : previous.complete;
       if (complete) choice.complete = complete;
     }
-    const decision = { ...choice, durationMs, revision: version, captions,
+    const readableItems = choice.items.map(candidate => ({
+      ...candidate,
+      reason: formatCandidateIdsInText(candidate.reason, choice.items),
+    }));
+    const readableSummary = formatCandidateIdsInText(choice.summary, readableItems);
+    const keptForText = choice.order.map(id => byId.get(id)).filter((c): c is EditCandidate => Boolean(c));
+    const removalSummary = summarizeRemovals(job.sources, keptForText);
+    const decision = { ...choice, items: readableItems, summary: readableSummary, durationMs, revision: version, captions,
       canvas: choice.canvas ?? previous?.canvas ?? "auto" as const,
       variant: choice.variant ?? "custom" as const, budgetMs: choice.budgetMs ?? previous?.budgetMs ?? job.targetMs,
-      ...(job.mode === "speech" ? { coverage: coverageFor(choice.items, choice.order, requirements) } : {}) };
-    const text = `${job.goal}\n\n${choice.summary}\n\n选段 v${version}，共 ${choice.order.length} 段，预计 ${durationMs / 1000} 秒。请回到对话查看原片、调整或确认选段。`;
+      ...(job.mode === "speech" ? { coverage: coverageFor(readableItems, choice.order, requirements) } : {}) };
+    const text = `${job.goal}\n\n${removalSummary}\n\n${readableSummary}\n\n选段第 ${version} 版，共 ${choice.order.length} 段，预计 ${formatDurationText(durationMs)}。请在工作台查看预览、调整或确认剪辑。`;
     const rev = insertRevision(db, now, head, head.head_revision_id, { title, kind: "analysis", content: { format: "markdown", text } }, requestId, "tool_auxiliary", binding);
     item.draft = { kind: "artifact_revision", artifactId, revisionId: rev.id, digest: rev.digest };
     writeWorkState(db, now, work, state);
     insertEvent(db, now, { ...scope, kind: "artifact.delivered", entityId: artifactId, entityVersion: rev.revision_number, notification: "new_output" });
-    job.decision = { ...decision, items: choice.items as EditDecision["items"], plan: { artifactId, revisionId: rev.id } };
+    job.decision = { ...decision, items: readableItems as EditDecision["items"], plan: { artifactId, revisionId: rev.id } };
     validateSubtitleCommand("EditDecision", job.decision);
     db.prepare("INSERT INTO edit_decisions VALUES(?,?,?,?)").run(job.id, version, rev.id, canonicalJson(job.decision));
     delete job.contentConsent;
@@ -369,12 +396,190 @@ export class EditService {
         throw new AgentError("INVALID_INPUT", "要求中有缺项，请恢复原句、校对或更改要求。");
       if (job.mode === "speech" && coverage.some(c => /金额|批准/.test(c.requirement) || c.state === "conflict") && !body.reviewed)
         throw new AgentError("INVALID_INPUT", "请先回听并核对金额、批准状态和结论。");
+      if (job.derivedFrom) {
+        const work = requireWork(db, scope.ownerId, scope.conversationId, job.workId);
+        const videoItem = parseCreationState(work).groups
+          .find(g => g.id === job.derivedFrom!.target.groupId)
+          ?.items.find(i => i.id === job.derivedFrom!.target.itemId);
+        const currentDraft = videoItem?.draft?.kind === "artifact_revision" ? videoItem.draft : null;
+        const head = getArtifactRow(db, scope.ownerId, job.derivedFrom.baseVideo.artifactId);
+        if (!currentDraft || currentDraft.artifactId !== job.derivedFrom.baseVideo.artifactId
+          || currentDraft.revisionId !== job.derivedFrom.baseVideo.revisionId
+          || !head || head.head_revision_id !== job.derivedFrom.baseVideo.revisionId) {
+          throw new AgentError("STALE_REVISION", "当前成片已更新，这份续改草稿基于旧版本创建。请先刷新查看当前成片后再继续调整。");
+        }
+      }
       const intent = compileSelection(db, scope, { ...job, decision: { ...job.decision, captions: body.captions } }, body.subtitleMode);
       submission = { intent, probes: await probeRenderInputs(db, this.production.blobs, scope, intent) };
     }
     const result = db.transaction(() => {
       const { replay, job } = current();
       if (replay) return job;
+      if (body.action === "derive") {
+        // 仅允许从已成功出片的提交任务派生新待确认草稿；旧 job、run、选段、已认可内容与定稿均不可改写。
+        if (job.state !== "submitted" || !job.runId) {
+          throw new AgentError("STALE_REVISION", "只有已提交成片的选段才能回到原片调整。");
+        }
+        const parentRun = this.production.get(scope.ownerId, job.runId);
+        if (parentRun.state !== "succeeded") {
+          throw new AgentError("STALE_REVISION", "原剪辑任务尚未成功出片，请等待完成或直接重开原建议。");
+        }
+        const sourceSnapshot = this.read(scope, job.id, body.decisionRevision);
+        const sourceDecision = sourceSnapshot.decision;
+        if (!sourceDecision || canonicalJson(sourceDecision.plan) !== canonicalJson(body.plan)) {
+          throw stale();
+        }
+        const planScoped = scopedRevision(db, scope, body.plan);
+        if (planScoped.artifact.work_id !== job.workId || !planScoped.row.creation_binding_json) {
+          throw stale();
+        }
+        const work = requireWork(db, scope.ownerId, scope.conversationId, job.workId);
+        if (workInFlight(db, work.id)) {
+          throw new AgentError("RUN_BUSY", "这件作品正在制作中，请等待当前渲染完成后再回到原片调整。");
+        }
+        if (db.prepare("SELECT 1 FROM edit_jobs WHERE work_id=? AND state IN ('queued','running','ready','failed')").get(work.id)) {
+          throw new AgentError("RUN_BUSY", "这件作品已有待确认的原片调整草稿，请先查看、继续调整或取消该草稿。");
+        }
+        const videoOutputs = parentRun.outputRevisions.flatMap(ref => {
+          try {
+            const scoped = scopedRevision(db, scope, ref);
+            if (scoped.artifact.kind === "video" && scoped.content.format === "media" && scoped.row.creation_binding_json) {
+              return [scoped];
+            }
+          } catch { /* 忽略非视频或不可用辅助产出 */ }
+          return [];
+        });
+        const matchedVideo = videoOutputs.find(v => v.artifact.id === body.baseVideo.artifactId)
+          ?? (videoOutputs.length === 1 ? videoOutputs[0] : undefined);
+        if (!matchedVideo) {
+          throw new AgentError("NOT_FOUND", "找不到原剪辑产出的视频审阅事项，无法建立续改绑定。");
+        }
+        if (body.baseVideo.artifactId !== matchedVideo.artifact.id) {
+          throw new AgentError("INVALID_INPUT", "所选视频基准与原剪辑产出不是同一视频产物，请刷新后重试。");
+        }
+        const videoBinding = JSON.parse(matchedVideo.row.creation_binding_json!) as CreationBinding;
+        if (videoBinding.workId !== work.id) throw stale();
+        const workState = parseCreationState(work);
+        const videoGroup = workState.groups.find(g => g.id === videoBinding.groupId);
+        const videoItem = videoGroup?.items.find(i => i.id === videoBinding.itemId);
+        if (!videoGroup || !videoItem) {
+          throw new AgentError("NOT_FOUND", "原成片对应的作品审阅事项不存在，无法回到原片调整。");
+        }
+        const currentVideoDraft = videoItem.draft?.kind === "artifact_revision" ? videoItem.draft : null;
+        const videoHead = getArtifactRow(db, scope.ownerId, body.baseVideo.artifactId);
+        if (!currentVideoDraft || currentVideoDraft.artifactId !== body.baseVideo.artifactId
+          || currentVideoDraft.revisionId !== body.baseVideo.revisionId
+          || !videoHead || videoHead.head_revision_id !== body.baseVideo.revisionId) {
+          throw new AgentError("STALE_REVISION", "当前成片已更新为更新的版本，请刷新查看当前成片后再回到原片调整。");
+        }
+        // 核验全部原始素材与预览媒体均仍在磁盘，绝不偷偷丢段。
+        for (const [slot, src] of job.sources.entries()) {
+          try {
+            const rev = scopedRevision(db, scope, src.ref);
+            if (rev.content.format !== "media" || !rev.content.mimeType.startsWith("video/")) {
+              throw new AgentError("MEDIA_ARCHIVED", "素材类型不可用");
+            }
+            const rawBlob = this.production.blobs.get(scope.ownerId, src.blobId);
+            if (rawBlob.digest !== src.digest) throw new AgentError("MEDIA_ARCHIVED", "原片校验不一致");
+            this.production.blobs.verify(rawBlob);
+            const previewBlob = this.production.blobs.get(scope.ownerId, src.previewBlobId);
+            this.production.blobs.verify(previewBlob);
+          } catch (error) {
+            if (error instanceof AgentError && (error.code === "MEDIA_ARCHIVED" || error.code === "NOT_FOUND")) {
+              throw new AgentError(
+                "MEDIA_ARCHIVED",
+                `原片「素材 ${slot + 1} · ${src.name}」已被清理或不可用，无法回到原片调整。请重新上传原素材或基于当前成片微调。`,
+              );
+            }
+            throw error;
+          }
+        }
+        const derivedCaptions: RevisionRef[] = [];
+        const driftedCaptions: number[] = [];
+        for (const [slot, capRef] of sourceDecision.captions.entries()) {
+          const capArt = getArtifactRow(db, scope.ownerId, capRef.artifactId);
+          if (!capArt || capArt.conversation_id !== scope.conversationId || capArt.work_id !== job.workId) {
+            throw new AgentError("NOT_FOUND", `素材 ${slot + 1} 对应的字幕轨已缺失，无法回到原片调整。请先核对字幕后再试。`);
+          }
+          const capRev = scopedRevision(db, scope, capRef);
+          if (capRev.content.format !== "subtitles") {
+            throw new AgentError("NOT_FOUND", `素材 ${slot + 1} 对应的字幕修订无效，无法回到原片调整。`);
+          }
+          if (capArt.head_revision_id !== capRef.revisionId) {
+            driftedCaptions.push(slot + 1);
+          }
+          derivedCaptions.push(capRef);
+        }
+        const parentRow = db.prepare("SELECT request_id, constraints_json FROM edit_jobs WHERE id=? AND owner_id=? AND conversation_id=?")
+          .get(job.id, scope.ownerId, scope.conversationId) as { request_id: string; constraints_json: string } | undefined;
+        if (!parentRow) throw stale();
+        const parentReq = db.prepare("SELECT message_id, model_binding_json FROM requests WHERE id=?")
+          .get(parentRow.request_id) as { message_id: string; model_binding_json: string | null } | undefined;
+        const now = this.clock();
+        const derivedRequestId = newAgentId("req");
+        insertQueuedRequest(db, now, {
+          ...scope,
+          id: derivedRequestId,
+          messageId: parentReq?.message_id ?? newAgentId("msg"),
+          commandId: body.commandId,
+          text: `回到原片调整（基于第 ${sourceDecision.revision} 版选段）`,
+          skillId: null,
+          modelId: null,
+          target: null,
+          queueSeq: nextQueueSeq(db, scope.conversationId),
+        });
+        db.prepare("UPDATE requests SET state='completed', delivery_closed=1, model_binding_json=? WHERE id=?")
+          .run(parentReq?.model_binding_json ?? null, derivedRequestId);
+        // 创建独立待确认草稿：保留全部未选候选与硬性必留，重置外发、字幕与回听许可。
+        const derivedJob: EditJob = {
+          id: newAgentId("edit"),
+          workId: job.workId,
+          revision: 1,
+          mode: job.mode,
+          goal: job.goal,
+          ...(job.sourceGoal ? { sourceGoal: job.sourceGoal } : {}),
+          targetMs: job.targetMs,
+          sources: structuredClone(job.sources),
+          state: "ready",
+          stage: "等待确认选段",
+          createdAt: now,
+          updatedAt: now,
+          ...(job.model ? { model: structuredClone(job.model) } : {}),
+          derivedFrom: {
+            jobId: job.id,
+            decisionRevision: sourceDecision.revision,
+            plan: sourceDecision.plan,
+            runId: job.runId,
+            baseVideo: body.baseVideo,
+            target: { groupId: videoGroup.id, itemId: videoItem.id },
+          },
+        };
+        db.prepare("INSERT INTO edit_jobs(id,owner_id,conversation_id,work_id,request_id,state,job_json,constraints_json) VALUES(?,?,?,?,?,?,?,?)")
+          .run(derivedJob.id, scope.ownerId, scope.conversationId, derivedJob.workId, derivedRequestId, derivedJob.state, canonicalJson(derivedJob), parentRow.constraints_json);
+        writeWorkState(db, now, work, { ...workState, editJobId: derivedJob.id });
+        this.publish(
+          scope,
+          derivedJob,
+          {
+            items: structuredClone(sourceDecision.items),
+            order: [...sourceDecision.order],
+            semantic: sourceDecision.semantic,
+            summary: driftedCaptions.length
+              ? `已从第 ${sourceDecision.revision} 版选段回到原片。注意：素材 ${driftedCaptions.join("、")} 的字幕在出片后已校对更新，请先选择「更新字幕依据，保留选段」或「用校对稿重新选段」同步最新字幕，再调整或确认剪辑。`
+              : `已从第 ${sourceDecision.revision} 版选段回到原片，保留全部未选片段与必留约束。请调整后重新核对并确认剪辑。`,
+            canvas: sourceDecision.canvas ?? "auto",
+            variant: sourceDecision.variant ?? "custom",
+            budgetMs: sourceDecision.budgetMs ?? job.targetMs,
+            ...(sourceDecision.complete ? { complete: structuredClone(sourceDecision.complete) } : {}),
+            ...(sourceDecision.coverage ? { coverage: structuredClone(sourceDecision.coverage) } : {}),
+          },
+          derivedCaptions,
+          derivedRequestId,
+        );
+        touchConversation(db, now, scope.conversationId);
+        storeCommandReceipt(db, this.clock(), key, body, derivedJob);
+        return derivedJob;
+      }
       const decision = job.decision;
       if (body.action === "cancel" && job.state !== "submitted" && job.state !== "cancelled") {
         delete job.contentConsent;
@@ -400,6 +605,22 @@ export class EditService {
           if (canonicalJson(body.captions) !== canonicalJson(decision.captions)) throw stale();
           this.publish(scope, job, { ...base, canvas: body.canvas, semantic: decision.semantic,
             ...(decision.complete ? { complete: decision.complete } : {}) }, body.captions, null);
+        } else if (body.action === "choose" && body.variant === "refresh" && job.mode !== "speech") {
+          // 非口播模式若带有已更新的字幕轨，同样允许显式同步最新字幕依据而不丢弃用户校对。
+          body.captions.forEach((ref, slot) => {
+            const { artifact, content } = scopedRevision(db, scope, ref);
+            if (artifact.head_revision_id !== ref.revisionId || artifact.work_id !== job.workId || content.format !== "subtitles"
+              || canonicalJson(content.source) !== canonicalJson(job.sources[slot]!.ref)) throw stale();
+          });
+          this.publish(scope, job, {
+            ...base,
+            semantic: decision.semantic,
+            canvas: decision.canvas ?? "auto",
+            variant: "custom",
+            budgetMs: decision.budgetMs ?? job.targetMs,
+            ...(decision.complete ? { complete: decision.complete } : {}),
+            ...(decision.coverage ? { coverage: decision.coverage } : {}),
+          }, body.captions, null);
         } else {
           if (job.mode !== "speech") throw stale();
           const requirements = body.action === "requirements" ? [...new Set(body.requirements.map(s=>s.trim()))]
@@ -427,6 +648,19 @@ export class EditService {
         const work = requireWork(db, scope.ownerId, scope.conversationId, job.workId);
         if (parseCreationState(work).editJobId !== job.id || workInFlight(db, work.id)) throw stale();
         if (job.runId && !["failed", "cancelled"].includes(this.production.get(scope.ownerId, job.runId).state)) throw stale();
+        if (job.derivedFrom) {
+          const workState = parseCreationState(work);
+          const videoGroup = workState.groups.find(g => g.id === job.derivedFrom!.target.groupId);
+          const videoItem = videoGroup?.items.find(i => i.id === job.derivedFrom!.target.itemId);
+          const currentVideoDraft = videoItem?.draft?.kind === "artifact_revision" ? videoItem.draft : null;
+          const videoHead = getArtifactRow(db, scope.ownerId, job.derivedFrom.baseVideo.artifactId);
+          if (!videoGroup || !videoItem || !currentVideoDraft
+            || currentVideoDraft.artifactId !== job.derivedFrom.baseVideo.artifactId
+            || currentVideoDraft.revisionId !== job.derivedFrom.baseVideo.revisionId
+            || !videoHead || videoHead.head_revision_id !== job.derivedFrom.baseVideo.revisionId) {
+            throw new AgentError("STALE_REVISION", "当前成片已更新为更新的版本，不能重开基于旧成片的原片草稿。请刷新后基于最新成片重新进入「回到原片调整」。");
+          }
+        }
         delete job.runId;
         delete job.confirmedCaptions;
         delete job.confirmedMode;
@@ -458,6 +692,9 @@ export class EditService {
         if (order.size !== body.order.length || !order.size || body.order.some(id => !ids.has(id)) || body.locked.some(id => !order.has(id))
           || decision.items.some(c => c.locked && !order.has(c.id))) throw new AgentError("INVALID_INPUT", "保留项必须来自这版建议，不能重复。请先解锁再删减。");
         if (decision.items.some(c => c.requiredRange && !locked.has(c.id))) throw new AgentError("INVALID_INPUT", "原请求明确必留的时段不可解除。");
+        if (decision.captions.some(ref => getArtifactRow(db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)) {
+          throw new AgentError("STALE_REVISION", "字幕已更新为新的校对版，当前选段仍引用旧版字幕依据。请先点击「更新字幕依据，保留选段」或「用校对稿重新选段」同步最新字幕后再调整。");
+        }
         const items = this.projected(scope, job, decision.captions, decision.items).map(c => ({ ...c, locked: locked.has(c.id) }));
         const problem = sentenceIssue(items, body.order) ?? dependencyIssue(items, body.order);
         if (problem) throw new AgentError("INVALID_INPUT", problem);
@@ -479,7 +716,9 @@ export class EditService {
           intent.reviewInputs.push({ groupId, itemId, source, confirmationId: approval.items[0]!.confirmationId });
         }
         // 状态切换、准确版本认可、冻结运行与命令回执在同一写事务，任一步失败整笔回滚。
-        if (decision.captions.some(ref => getArtifactRow(db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)) throw stale();
+        if (decision.captions.some(ref => getArtifactRow(db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)) {
+          throw new AgentError("STALE_REVISION", "字幕已更新为新的校对版，请先点击「更新字幕依据，保留选段」或「用校对稿重新选段」同步最新字幕后再确认剪辑。");
+        }
         job.confirmedCaptions = body.captions;
         job.confirmedMode = body.subtitleMode;
         if (body.reviewed) job.confirmedReview = true;

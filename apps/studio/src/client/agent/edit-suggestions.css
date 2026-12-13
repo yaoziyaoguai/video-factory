@@ -83,6 +83,735 @@
 .frame-edits p:is([role=alert],.edit-next) { padding: 7px 9px; background: var(--frame-amber-tint); color: var(--frame-amber); border-radius: var(--radius-sm); }
 .agent-root .frame-edits .edit-confirm { min-height: 40px; padding-inline: 18px; font-size: 13px; }
 .agent-root .frame-edits .edit-confirm:disabled { background: var(--frame-soft); color: var(--frame-muted); opacity: 1; }
+
+/* E1/E2: 对话栏紧凑方案摘要卡（与舞台审片主体共用单一状态） */
+.frame-edit-summary-list {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+}
+.frame-edit-summary {
+  padding: 12px 14px;
+  background: var(--frame-surface);
+  color: var(--frame-ink);
+  border: 1px solid var(--frame-line-strong);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  line-height: 1.55;
+  display: grid;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.frame-edit-summary[data-active="true"] {
+  border-color: var(--frame-accent);
+  box-shadow: var(--focus-ring);
+}
+.edit-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.edit-summary-head strong {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--frame-ink);
+  overflow-wrap: anywhere;
+}
+.edit-status-pill {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--frame-line-strong);
+  background: var(--frame-soft);
+  color: var(--frame-muted);
+}
+.edit-status-pill[data-tone="amber"] {
+  background: var(--frame-amber-tint);
+  border-color: var(--frame-amber-border);
+  color: var(--frame-amber);
+}
+.edit-status-pill[data-tone="green"] {
+  background: var(--frame-green-tint);
+  border-color: var(--frame-green-border);
+  color: var(--frame-green);
+}
+.edit-status-pill[data-tone="accent"] {
+  background: var(--frame-accent-tint);
+  border-color: var(--frame-accent-border);
+  color: var(--frame-accent);
+}
+.edit-summary-metrics {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--frame-ink);
+}
+.edit-summary-copy {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--frame-muted);
+  overflow-wrap: anywhere;
+}
+.edit-summary-meta {
+  display: block;
+  font-size: 11.5px;
+  color: var(--frame-muted);
+}
+.edit-summary-succeeded {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.edit-summary-poster {
+  width: 72px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  background: var(--frame-plinth);
+  border: 1px solid var(--frame-line);
+  flex-shrink: 0;
+}
+.edit-summary-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.agent-root :is(.frame-edit-summary, .frame-edits) .edit-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  font-weight: 650;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.agent-root :is(.frame-edit-summary, .frame-edits) .edit-primary-btn:hover:not(:disabled) {
+  background: var(--frame-cta-hover);
+}
+.agent-root .frame-edit-summary button:not(.edit-primary-btn),
+.agent-root .frame-edit-summary .edit-download-link,
+.agent-root .frame-edits .edit-download-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line-strong);
+  background: var(--frame-soft);
+  color: var(--frame-ink);
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.agent-root :is(.frame-edit-summary, .frame-edits) .edit-link-btn {
+  background: transparent;
+  border-color: transparent;
+  color: var(--frame-muted);
+}
+.agent-root :is(.frame-edit-summary, .frame-edits) .edit-link-btn:hover:not(:disabled) {
+  color: var(--frame-ink);
+  border-color: var(--frame-line);
+}
+.edit-summary-alert,
+.edit-finished-feedback {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--frame-amber-tint);
+  border: 1px solid var(--frame-amber-border);
+  color: var(--frame-amber);
+  font-size: 12px;
+  display: grid;
+  gap: 6px;
+}
+.edit-summary-alert p,
+.edit-finished-feedback p {
+  margin: 0;
+  color: inherit;
+}
+.edit-finished-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.edit-summary-history-note,
+.edit-history-banner {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--frame-accent-tint);
+  border: 1px solid var(--frame-accent-border);
+  color: var(--frame-accent);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.edit-succeeded-banner {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--frame-green-tint);
+  border: 1px solid var(--frame-green-border);
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.edit-succeeded-banner strong {
+  display: block;
+  color: var(--frame-green);
+  font-size: 13.5px;
+}
+.edit-succeeded-banner small {
+  color: var(--frame-muted);
+}
+
+/* 舞台全宽审片模式（桌面主区 + 手机单层滚动，无双重滚动与抽屉遮挡） */
+.frame-edits.frame-edits-stage {
+  margin: 0 auto;
+  max-width: 920px;
+  width: 100%;
+  padding: 18px 20px 28px;
+  background: var(--frame-paper);
+  border-color: var(--frame-line);
+}
+.frame-edits.frame-edits-stage .edit-options-stage {
+  max-height: none;
+  overflow: visible;
+}
+.frame-edits.frame-edits-stage video {
+  max-height: min(46vh, 420px);
+}
+.edit-stage-topbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--frame-line);
+}
+.edit-stage-title {
+  margin: 0;
+  flex: 1 1 180px;
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--frame-ink);
+  letter-spacing: -0.015em;
+}
+.edit-stage-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.edit-subtitle-drift-alert {
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--frame-amber-tint);
+  border: 1px solid var(--frame-amber-border);
+  color: var(--frame-amber);
+  font-size: 12px;
+  display: grid;
+  gap: 6px;
+}
+.edit-secondary-notes {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.edit-player-expand-btn {
+  margin-left: auto;
+}
+.edit-stage-title:focus-visible {
+  outline: 2px solid var(--frame-accent);
+  outline-offset: 3px;
+  border-radius: var(--radius-xs);
+}
+.edit-canvas-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--frame-muted);
+  margin: 6px 0;
+}
+
+/* E2: 首屏摘要、连续代理播放器、分组连续时间轴与上下文调整/核对抽屉 */
+.edit-hero-summary {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.edit-hero-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.edit-hero-metrics strong {
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--frame-ink);
+  letter-spacing: -0.015em;
+}
+.edit-hero-tags {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--frame-muted);
+}
+.edit-hero-tags span {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--frame-soft);
+  border: 1px solid var(--frame-line);
+}
+.frame-edits .edit-hero-removals {
+  margin: 0;
+  font-size: 13px;
+  color: var(--frame-ink);
+}
+.frame-edits .edit-hero-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--frame-muted);
+}
+
+.edit-proxy-player {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--frame-surface);
+  border: 1px solid var(--frame-line);
+}
+.edit-inspect-mode {
+  border-color: var(--frame-accent-border);
+  background: var(--frame-accent-tint);
+}
+.edit-inspect-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.edit-inspect-header strong {
+  display: block;
+  font-size: 13.5px;
+  color: var(--frame-ink);
+}
+.edit-inspect-header small {
+  display: block;
+  font-size: 12px;
+  color: var(--frame-muted);
+}
+.edit-player-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  background: var(--frame-plinth);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  min-height: 180px;
+}
+.edit-player-stage video {
+  width: 100%;
+  max-height: min(46vh, 420px);
+  background: var(--frame-plinth);
+  display: block;
+}
+.edit-deck-standby {
+  display: none !important;
+}
+.agent-root .frame-edits .edit-player-overlay-btn {
+  position: absolute;
+  inset: auto auto 14px auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 8px 18px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--frame-line-strong);
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  font-size: 13px;
+  font-weight: 650;
+  box-shadow: var(--shadow-float);
+}
+.edit-player-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.edit-player-clock {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--frame-ink);
+  white-space: nowrap;
+}
+.edit-player-scrubber {
+  flex: 1 1 160px;
+  min-width: 120px;
+  accent-color: var(--frame-accent);
+  cursor: pointer;
+}
+.edit-player-footnote {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--frame-muted);
+}
+.edit-player-alert {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--frame-amber-tint);
+  border: 1px solid var(--frame-amber-border);
+  color: var(--frame-amber);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.edit-grouped-timeline {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.edit-timeline-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--frame-muted);
+}
+.edit-shot-strip {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 4px 2px 6px;
+  scrollbar-gutter: stable;
+}
+.agent-root .frame-edits .edit-shot-chip {
+  flex: 1 0 132px;
+  min-width: 120px;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--frame-surface);
+  border: 1px solid var(--frame-line-strong);
+  text-align: left;
+}
+.agent-root .frame-edits .edit-shot-chip.edit-sub-chip {
+  flex: 1 0 108px;
+  min-width: 96px;
+}
+.agent-root .frame-edits .edit-shot-chip[aria-current="true"] {
+  background: var(--frame-accent-tint);
+  border-color: var(--frame-accent);
+}
+.edit-shot-thumb {
+  width: 40px;
+  height: 28px;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  background: var(--frame-plinth);
+  flex-shrink: 0;
+}
+.edit-shot-text {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.edit-shot-text strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--frame-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.edit-shot-text small {
+  font-size: 11px;
+  color: var(--frame-muted);
+  white-space: nowrap;
+}
+
+.edit-primary-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.agent-root .frame-edits .edit-primary-toolbar button[data-active="true"] {
+  background: var(--frame-active);
+  border-color: var(--frame-accent);
+  color: var(--frame-ink);
+}
+.edit-primary-toolbar .edit-primary-btn {
+  margin-left: auto;
+}
+
+.edit-contextual-panel,
+.edit-verify-drawer {
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  background: var(--frame-surface);
+  border: 1px solid var(--frame-line-strong);
+  display: grid;
+  gap: 10px;
+}
+.edit-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.edit-panel-head strong {
+  font-size: 13.5px;
+  color: var(--frame-ink);
+}
+.edit-panel-head small {
+  display: block;
+  font-size: 12px;
+  color: var(--frame-muted);
+}
+.edit-keyboard-reorder,
+.edit-subseg-tabs,
+.edit-contextual-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.agent-root .frame-edits .edit-subseg-tabs button[aria-pressed="true"] {
+  background: var(--frame-accent-tint);
+  border-color: var(--frame-accent);
+  color: var(--frame-accent);
+}
+.edit-selected-detail {
+  display: grid;
+  gap: 4px;
+}
+.edit-split-form {
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--frame-soft);
+  border: 1px solid var(--frame-line);
+}
+.edit-split-form label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 0 100%;
+}
+.edit-split-form input[type="range"] {
+  flex: 1 1 160px;
+  accent-color: var(--frame-accent);
+}
+.edit-removed-list {
+  display: grid;
+  gap: 6px;
+}
+.edit-verify-summary {
+  margin: 0;
+  font-size: 13px;
+  color: var(--frame-ink);
+  font-weight: 550;
+}
+
+@media (max-width: 640px) {
+  .frame-edits.frame-edits-stage {
+    padding: 8px 10px 24px;
+    border-radius: var(--radius-sm);
+  }
+  .agent-root .frame-edit-summary .edit-primary-btn {
+    min-height: 44px;
+    padding-inline: 16px;
+  }
+  .edit-stage-topbar {
+    gap: 4px 6px;
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+  }
+  .agent-root .frame-edits.frame-edits-stage .edit-back-btn {
+    min-height: 30px;
+    padding: 3px 8px;
+    font-size: 12px;
+  }
+  .edit-stage-title {
+    flex: 1 1 140px;
+    font-size: 13.5px;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .edit-stage-meta {
+    gap: 6px;
+  }
+  .agent-root .frame-edits.frame-edits-stage .edit-stage-meta select {
+    min-height: 28px;
+    padding: 2px 6px;
+    font-size: 11.5px;
+  }
+  .edit-hero-summary {
+    gap: 3px;
+    margin-bottom: 6px;
+  }
+  .edit-hero-metrics {
+    gap: 4px 6px;
+  }
+  .edit-hero-metrics strong {
+    font-size: 14px;
+  }
+  .edit-hero-tags {
+    gap: 4px;
+    font-size: 11px;
+  }
+  .edit-hero-tags span {
+    padding: 1px 6px;
+  }
+  .frame-edits .edit-hero-removals {
+    font-size: 12px;
+    line-height: 1.35;
+    max-height: 4.2em;
+    overflow-y: auto;
+  }
+  .edit-proxy-player {
+    gap: 5px;
+    padding: 7px 8px;
+    margin-bottom: 6px;
+  }
+  .frame-edits.frame-edits-stage .edit-proxy-player:not([data-expanded="true"]) .edit-player-stage {
+    min-height: 120px;
+  }
+  .frame-edits.frame-edits-stage .edit-proxy-player:not([data-expanded="true"]) .edit-player-stage video {
+    max-height: clamp(164px, 21vh, 184px);
+    max-height: clamp(164px, 21dvh, 184px);
+  }
+  .frame-edits.frame-edits-stage .edit-proxy-player[data-expanded="true"] .edit-player-stage video {
+    max-height: min(68vh, 560px);
+    max-height: min(68dvh, 560px);
+  }
+  .agent-root .frame-edits .edit-player-overlay-btn {
+    inset: auto auto 8px auto;
+    min-height: 32px;
+    font-size: 12px;
+    padding: 4px 12px;
+  }
+  .edit-player-controls {
+    gap: 4px 6px;
+  }
+  .agent-root .frame-edits.frame-edits-stage .edit-player-controls .edit-primary-btn {
+    min-height: 34px;
+    padding: 4px 12px;
+    font-size: 12.5px;
+  }
+  .agent-root .frame-edits.frame-edits-stage .edit-player-controls button:not(.edit-primary-btn) {
+    min-height: 30px;
+    padding: 4px 7px;
+  }
+  .edit-player-clock {
+    font-size: 12px;
+  }
+  .edit-player-scrubber {
+    flex: 1 0 100%;
+    min-width: 0;
+    height: 22px;
+  }
+  .edit-player-footnote {
+    gap: 2px 6px;
+    font-size: 10.5px;
+    line-height: 1.25;
+  }
+  .edit-grouped-timeline {
+    gap: 4px;
+    margin-bottom: 6px;
+  }
+  .edit-timeline-meta {
+    gap: 4px 6px;
+    font-size: 11.5px;
+  }
+  .edit-shot-strip {
+    gap: 6px;
+    padding: 2px 0 4px;
+  }
+  .agent-root .frame-edits.frame-edits-stage .edit-shot-chip {
+    flex: 0 0 auto;
+    min-width: 148px;
+    min-height: 38px;
+    padding: 4px 9px;
+    gap: 7px;
+  }
+  .agent-root .frame-edits.frame-edits-stage .edit-shot-chip.edit-sub-chip {
+    flex: 0 0 auto;
+    min-width: 118px;
+  }
+  .edit-shot-thumb {
+    width: 30px;
+    height: 22px;
+  }
+  .edit-shot-text strong {
+    font-size: 12px;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .edit-shot-text small {
+    font-size: 10.5px;
+  }
+  .edit-primary-toolbar {
+    gap: 5px 6px;
+    margin-bottom: 6px;
+  }
+  .agent-root .frame-edits.frame-edits-stage .edit-primary-toolbar button:not(.edit-primary-btn) {
+    flex: 1 1 44%;
+    min-height: 34px;
+    justify-content: center;
+  }
+  .agent-root .frame-edits.frame-edits-stage .edit-primary-toolbar .edit-primary-btn {
+    margin-left: 0;
+    flex: 1 0 100%;
+    min-height: 38px;
+    justify-content: center;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  .frame-edits li, .agent-root .frame-edits button { transition: background-color 140ms, color 140ms, border-color 140ms; }
+  .frame-edits li, .agent-root .frame-edits button, .agent-root .frame-edit-summary button { transition: background-color 140ms, color 140ms, border-color 140ms; }
 }

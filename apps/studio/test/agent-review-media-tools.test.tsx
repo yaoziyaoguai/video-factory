@@ -57,7 +57,9 @@ describe("3.3 字幕与重剪", () => {
     } else {
       expect(screen.getByText(/画质初筛/)).toBeInTheDocument();
     }
-    expect(screen.getByRole("button",{name:"确认这版并剪辑"})).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /确认剪辑/ })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "核对并剪辑" }));
+    expect(screen.getByRole("button", { name: "确认剪辑 · 5 秒" })).toBeInTheDocument();
   });
   it("未定位的事项能直接聚焦和选中对应关键词，回放不确认也不触发模型", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
@@ -76,8 +78,10 @@ describe("3.3 字幕与重剪", () => {
     const input = screen.getByLabelText(/核对事项，用逗号分开/) as HTMLInputElement;
     expect(input).toHaveFocus();
     expect(input.value.slice(input.selectionStart!, input.selectionEnd!)).toBe("雨声");
-    expect(screen.getByRole("button",{name:"确认这版并剪辑"})).toBeDisabled();
-    await userEvent.click(screen.getByRole("button",{name:/播放第 1 段/}));
+    await userEvent.click(screen.getByRole("button",{name:"核对并剪辑"}));
+    expect(screen.queryByRole("button",{name:/确认剪辑/})).toBeNull();
+    await userEvent.click(screen.getByRole("button",{name:"调整片段"}));
+    await userEvent.click(screen.getByRole("button",{name:"来源 1 · 0.5–2.5 秒"}));
     expect(play).toHaveBeenCalledOnce();
     expect((screen.getByLabelText("播放原片区间") as HTMLVideoElement).currentTime).toBe(.5);
     expect(change).not.toHaveBeenCalled();
@@ -95,6 +99,7 @@ describe("3.3 字幕与重剪", () => {
     }] });
     render(<EditSuggestions conversation="conversation" revision="1" artifacts={[]} revisions={{}} runs={[]} openArtifact={vi.fn()} openRun={vi.fn()} />);
     const retry = await screen.findByRole("button", {name:"重新读取字幕"});
+    await userEvent.click(screen.getByRole("button", { name: "核对并剪辑" }));
     const approve = screen.getByRole("checkbox", {name:/认可上列字幕版本/}) as HTMLInputElement;
     expect(approve.disabled).toBe(true);
     expect(screen.queryByText(/按目标精选/)).toBeNull();

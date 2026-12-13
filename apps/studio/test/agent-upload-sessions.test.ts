@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, it, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { buildFrameApp } from "../src/server/agent/app.js";
@@ -286,4 +288,206 @@ it("清理暂存后新版 complete 按完整主键查询，旧请求只遍历命
   assert.equal(legacy.length, 2);
   assert.match(legacy[0]!, /SELECT command_id FROM command_receipts/i);
   assert.match(explain(legacy[0]!)[0]!, /USING COVERING INDEX/);
+});
+
+it("U1.2: 分片流式写入中取消返回可识别 NOT_FOUND 而非底层 ENOENT，且无残留", async t => {
+  const { runtime, conversation, init } = await setup(t);
+  const { uploadId } = (await init("in-flight-cancel", { digest })).json<UploadSessionState>();
+  const stagingRoot = runtime.production!.blobs.stagingRoot;
+  const dir = path.join(stagingRoot, `chunk-${uploadId}`);
+  const stream = new PassThrough();
+  const writePromise = runtime.service
+    .uploadSessionChunk(owner, conversation.id, uploadId, "0", stream, new AbortController().signal)
+    .then(() => "stored", error => (error as { code?: string; name?: string }).code ?? (error as Error).name);
+
+  stream.write(wav.subarray(0, 8192));
+  let started = false;
+  for (let i = 0; i < 160; i++) {
+    if ((await readdir(dir)).some(name => name.endsWith(".tmp"))) { started = true; break; }
+    await sleep(10);
+  }
+  assert.ok(started, "应先观察到临时分片流式写入");
+
+  const cancelling = runtime.service.cancelUploadSession(owner, conversation.id, uploadId);
+  await sleep(80);
+  stream.end(wav.subarray(8192, chunkSize));
+  await cancelling;
+  const status = await writePromise;
+  assert.equal(status, "NOT_FOUND");
+  assert.notEqual(status, "ENOENT");
+  assert.equal((await readdir(stagingRoot)).includes(`chunk-${uploadId}`), false);
+});
+
+it("U1.2: 取消后立即复用同 commandId 重建新代次会话，迟到旧分片不得污染新会话", async t => {
+  const { runtime, conversation, init, put, complete } = await setup(t);
+  const swapped = Buffer.from(wav);
+  swapped[2048] = swapped[2048]! ^ 0xff;
+  const swappedDigest = sha(swapped);
+  assert.notEqual(swappedDigest, digest);
+
+  const commandId = "same-cmd-new-gen";
+  const gen1 = (await init(commandId, { digest })).json<UploadSessionState>();
+  const dir = path.join(runtime.production!.blobs.stagingRoot, `chunk-${gen1.uploadId}`);
+  const staleStream = new PassThrough();
+  const staleWrite = runtime.service
+    .uploadSessionChunk(owner, conversation.id, gen1.uploadId, "0", staleStream, new AbortController().signal)
+    .then(() => "stored", error => (error as { code?: string; name?: string }).code ?? (error as Error).name);
+
+  staleStream.write(wav.subarray(0, 8192));
+  for (let i = 0; i < 160; i++) {
+    if ((await readdir(dir)).some(name => name.endsWith(".tmp"))) break;
+    await sleep(10);
+  }
+
+  // 触发取消并紧接着以同一 commandId 重建不同字节内容的新会话（同路径、不同代次）。
+  const cancelPromise = runtime.service.cancelUploadSession(owner, conversation.id, gen1.uploadId);
+  const gen2Promise = init(commandId, { digest: swappedDigest });
+  await sleep(60);
+  staleStream.end(wav.subarray(8192, chunkSize));
+
+  const [, gen2Res, staleResult] = await Promise.all([cancelPromise, gen2Promise, staleWrite]);
+  assert.equal(staleResult, "NOT_FOUND");
+  assert.equal(gen2Res.statusCode, 201, gen2Res.body);
+  const gen2 = gen2Res.json<UploadSessionState>();
+  assert.equal(gen2.uploadId, gen1.uploadId);
+  assert.deepEqual(gen2.uploadedChunks, []);
+
+  await Promise.all([put(gen2.uploadId, 0, swapped), put(gen2.uploadId, 1, swapped)]);
+  const done = await complete(gen2.uploadId, { commandId, expectedRevision: conversation.revision, digest: swappedDigest });
+  assert.equal(done.statusCode, 201, done.body);
+  const receipt = done.json<UploadReceipt>();
+  assert.equal(runtime.service.readBlob(owner, receipt.attachment.blobId).digest, swappedDigest);
+});
+
+it("U1.2: 并发 complete 不持发布锁死锁、不读半成品，且拒绝合并期间的新分片写入", async t => {
+  const { runtime, conversation, init, put } = await setup(t);
+  const commandId = "complete-vs-inflight";
+  const { uploadId } = (await init(commandId, { digest })).json<UploadSessionState>();
+  await put(uploadId, 0);
+
+  const dir = path.join(runtime.production!.blobs.stagingRoot, `chunk-${uploadId}`);
+  const chunk1 = wav.subarray(chunkSize);
+  const slowStream = new PassThrough();
+  const inFlightChunk = runtime.service.uploadSessionChunk(
+    owner, conversation.id, uploadId, "1", slowStream, new AbortController().signal,
+  );
+  slowStream.write(chunk1.subarray(0, 8192));
+  for (let i = 0; i < 160; i++) {
+    if ((await readdir(dir)).some(name => name.endsWith(".tmp"))) break;
+    await sleep(10);
+  }
+
+  // 在第 1 片仍在流式写临时文件时发起 complete：应无死锁等待其原子发布后再组装。
+  const completing = runtime.service.completeUploadSession(
+    owner, conversation.id, uploadId,
+    { commandId, expectedRevision: conversation.revision, digest },
+    new AbortController().signal,
+  );
+  await sleep(40);
+  // 合并排空期间新进入的分片不得混入组装。
+  const lateNewPut = await runtime.service
+    .uploadSessionChunk(owner, conversation.id, uploadId, "0", PassThrough.from([wav.subarray(0, chunkSize)]), new AbortController().signal)
+    .then(() => "stored", error => (error as { code?: string }).code);
+  assert.ok(lateNewPut === "RUN_BUSY" || lateNewPut === "NOT_FOUND", `unexpected status: ${lateNewPut}`);
+
+  slowStream.end(chunk1.subarray(8192));
+  const [chunkReceipt, receipt] = await Promise.all([inFlightChunk, completing]);
+  assert.equal(chunkReceipt.sizeBytes, chunk1.length);
+  assert.equal(runtime.service.readBlob(owner, receipt.attachment.blobId).digest, digest);
+  assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
+});
+
+it("U1.2: 同索引并发不同内容与跨账号取消隔离，且真实磁盘故障不被吞成 NOT_FOUND", async t => {
+  const { runtime, conversation, init, put, complete, app, base } = await setup(t);
+  const commandId = "same-idx-and-isolation";
+  const { uploadId } = (await init(commandId, { digest })).json<UploadSessionState>();
+  const swapped = Buffer.from(wav);
+  swapped[4096] = swapped[4096]! ^ 0x0f;
+
+  // 跨账号取消不得中止或删除所有者的在途上传。
+  const dir = path.join(runtime.production!.blobs.stagingRoot, `chunk-${uploadId}`);
+  const ownerStream = new PassThrough();
+  const ownerWrite = runtime.service.uploadSessionChunk(
+    owner, conversation.id, uploadId, "0", ownerStream, new AbortController().signal,
+  );
+  ownerStream.write(wav.subarray(0, 4096));
+  for (let i = 0; i < 160; i++) {
+    if ((await readdir(dir)).some(name => name.endsWith(".tmp"))) break;
+    await sleep(10);
+  }
+  const foreignDelete = await app.inject({
+    method: "DELETE",
+    url: `${base}/${uploadId}`,
+    headers: { origin, "x-video-factory-request": "studio", "x-test-owner": "second" },
+  });
+  assert.equal(foreignDelete.statusCode, 204);
+  const foreignPut = await app.inject({
+    method: "PUT",
+    url: `${base}/${uploadId}/chunks/0`,
+    headers: { ...headers, "content-type": "application/octet-stream", "x-test-owner": "second" },
+    payload: wav.subarray(0, chunkSize),
+  });
+  assert.equal(foreignPut.statusCode, 404);
+  ownerStream.end(wav.subarray(4096, chunkSize));
+  await ownerWrite;
+
+  // 同索引并发写入不同内容（相同长度），再覆盖为坏内容检验完整 SHA-256 绝不按长度放行。
+  await Promise.all([put(uploadId, 0, swapped), put(uploadId, 0, wav)]);
+  await put(uploadId, 0, swapped);
+  await put(uploadId, 1, wav);
+  const badComplete = await complete(uploadId, { commandId, expectedRevision: conversation.revision, digest });
+  assert.equal(badComplete.statusCode, 400);
+  assert.equal(badComplete.json().code, "INVALID_INPUT");
+
+  // 活跃会话目录遇到真实磁盘权限错误时，绝不能吞成 NOT_FOUND。
+  const diskErrSession = (await init("disk-err", { digest })).json<UploadSessionState>();
+  const diskDir = path.join(runtime.production!.blobs.stagingRoot, `chunk-${diskErrSession.uploadId}`);
+  await chmod(diskDir, 0o500);
+  try {
+    const errCode = await runtime.service
+      .uploadSessionChunk(owner, conversation.id, diskErrSession.uploadId, "0", PassThrough.from([wav.subarray(0, chunkSize)]), new AbortController().signal)
+      .then(() => "stored", error => (error as NodeJS.ErrnoException).code);
+    assert.notEqual(errCode, "NOT_FOUND");
+    assert.ok(errCode === "EACCES" || errCode === "EPERM", `expected EACCES/EPERM, got ${errCode}`);
+  } finally {
+    await chmod(diskDir, 0o700);
+    await runtime.service.cancelUploadSession(owner, conversation.id, diskErrSession.uploadId);
+  }
+});
+
+it("U1 弱网中断：客户端在分片流式写入中途断连或截断时立即清理 .tmp 暂存文件，零残留且允许后续续传", async t => {
+  const { runtime, conversation, init, put, complete } = await setup(t);
+  const commandId = "abort-cleans-tmp";
+  const { uploadId } = (await init(commandId, { digest })).json<UploadSessionState>();
+  const dir = path.join(runtime.production!.blobs.stagingRoot, `chunk-${uploadId}`);
+
+  // 1. 客户端连接中断（AbortSignal 中止）-> 必须立即清理 .tmp 临时文件。
+  const abortController = new AbortController();
+  const streamA = new PassThrough();
+  const writeA = runtime.service.uploadSessionChunk(
+    owner, conversation.id, uploadId, "0", streamA, abortController.signal,
+  );
+  streamA.write(wav.subarray(0, 64 * 1024));
+  for (let i = 0; i < 160; i++) {
+    if ((await readdir(dir)).some(name => name.endsWith(".tmp"))) break;
+    await sleep(10);
+  }
+  abortController.abort();
+  streamA.destroy();
+  await assert.rejects(writeA);
+  assert.deepEqual((await readdir(dir)).filter(name => name.endsWith(".tmp") || name.endsWith(".bin")), []);
+
+  // 2. 代理/连接发送截断正文（提前 EOF）-> 返回 400 且立即清理 .tmp，不污染后续正常续传。
+  const streamB = PassThrough.from([wav.subarray(0, 32 * 1024)]);
+  await assert.rejects(
+    runtime.service.uploadSessionChunk(owner, conversation.id, uploadId, "0", streamB, new AbortController().signal),
+    { code: "INVALID_INPUT" },
+  );
+  assert.deepEqual((await readdir(dir)).filter(name => name.endsWith(".tmp") || name.endsWith(".bin")), []);
+
+  // 3. 随后正常上传全部分片并完成入库，暂存目录彻底清空。
+  await put(uploadId, 0, wav);
+  await put(uploadId, 1, wav);
+  assert.equal((await complete(uploadId, { commandId, expectedRevision: conversation.revision, digest })).statusCode, 201);
+  assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
 });

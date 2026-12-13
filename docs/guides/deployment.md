@@ -20,7 +20,16 @@ NewsNow 出网默认拒绝环回、内网与云元数据地址。同网（`http:
 
 [发布脚本](../../scripts/deploy-frame.sh)在既有远端 release lock 内核对清单的 SHA、架构、双 image ID 和标签，检查宿主与 Compose 配置。每次部署使用包含 `DEPLOY_RUN` 的独立 Compose 项目名；即使 SHA 相同，也不会由旧项目标签接管被保留的原容器。
 
-首次安装或升级站点配置时，将维护片段与安全响应头片段分别安装为 `/etc/nginx/snippets/frame-release-maintenance.conf` 和 `/etc/nginx/snippets/frame-security-headers.conf`，权限均为 0644。站点模板已连接两个片段与 Certbot 证书路径。按实际域名和证书路径配置，运行 `nginx -t` 并重载一次。常态 HTTP 跳转 HTTPS；HTTPS 上传路由保留 513 MiB 请求上限与流式转发。[站点模板](../../deploy/nginx/video.wangjinkun333.me.conf) · [维护配置](../../docker/frame-maintenance.nginx.conf) · [安全响应头](../../deploy/nginx/snippets/frame-security-headers.conf)
+首次安装或升级站点配置时，将维护片段与安全响应头片段分别安装为 `/etc/nginx/snippets/frame-release-maintenance.conf` 和 `/etc/nginx/snippets/frame-security-headers.conf`，权限均为 0644。站点模板已连接两个片段与 Certbot 证书路径。按实际域名和证书路径配置，运行 `nginx -t` 并重载一次。常态 HTTP 跳转 HTTPS；HTTPS 站点模板中的上传 `location` 同时覆盖 `/uploads` 与 `/upload-sessions(?:/.*)?`，保留 `client_max_body_size 513m` 与 `proxy_request_buffering off`（用于分片请求直通写盘），而 SSE 路由依赖生效的 `proxy_buffering off`（可在 `server` 顶层或命中的 `location` 中设置，如 `location /`）。[站点模板](../../deploy/nginx/video.wangjinkun333.me.conf) · [维护配置](../../docker/frame-maintenance.nginx.conf) · [安全响应头](../../deploy/nginx/snippets/frame-security-headers.conf)
+
+仓库模板更新**不会**自动修改宿主机 `/etc/nginx/sites-enabled/*`，且仅执行 `nginx -t` 只校验语法、不证明分片上传与 SSE 路由已生效。部署脚本内置只读路由检查，按 Nginx `ngx_http_core_module` 优先级（`=` > 最长 `^~` > 首个匹配正则 `~`/`~*` > 最长普通前缀）与 `server` 级继承分别核对 5 条探针（`sse_events`、`upload_legacy`、`upload_init`、`upload_chunk_put`、`upload_complete`），仅输出结构化的探针与指令诊断，**绝不打印原始配置行、统一 diff 或 `proxy_set_header` 内容**。常态发布漂移仅告警不阻断；获准变更线上站点前/后可执行独立只读严格核对（任一探针不满足返回非零）：
+
+```sh
+FRAME_NGINX_CHECK_ONLY=1 FRAME_NGINX_SITE=/etc/nginx/sites-enabled/video.wangjinkun333.me \
+  bash scripts/deploy-frame.sh
+```
+
+线上站点如确需调整上传 `location`，须在单独获准的变更窗口内操作：先备份活跃站点文件 → 仅同步上传 `location`（`uploads|upload-sessions(?:/.*)?`、`client_max_body_size 513m`、`proxy_request_buffering off`）与必要超时/脱敏日志（禁止记录查询串、文件名、正文、账号、密钥或摘要）→ `nginx -t` 通过后平滑 `systemctl reload nginx` → 用 `nginx -T` 与上述只读检查复核生效配置 → 用限速小样本核对流式收流、取消清理、磁盘与 5xx（同网络前后实测对比，不把关闭请求缓冲本身当作提速结论；此外注意 HTTP/1.1 复用连接在未收到响应即断链时，Chromium 网络层可能触发一次底层重放，生产入口建议保持 HTTPS/HTTP2 并以服务端幂等分片核对兜底）；任一步异常立即还原备份并平滑重载。线上站点配置与应用版本各自独立回滚。
 
 每次发布只切换 `/run/video-factory/frame.maintenance`。标记存在时两个入口的业务请求返回 503，`/api/health` 继续转发到真实应用。脚本核实 POST 被隔离、没有 queued/running 请求与制作，再正常停止旧应用，并用只读挂载原卷的短进程复核：将停机后的 `agent.db` 与现存 WAL 复制到该容器的私有 tmpfs，再读取队列。SQLite 可以在副本旁重建 WAL 辅助文件，原卷始终只读，尚在 WAL 中的排队记录仍参与检查。活动任务不会被部署脚本取消。无写入后才备份持久卷、保存原 runner 配置、实际运行 image ID、固定别名和成功标记；创作卷记录完整清单，本轮仅新探针工程会写入，不复制无关历史工程。
 

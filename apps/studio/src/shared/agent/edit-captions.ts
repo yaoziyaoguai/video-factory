@@ -87,7 +87,17 @@ export function captionRows(items: EditCandidate[], tracks: readonly (CueTrack |
       } else row.sentence = first.sentence!;
     }
     if (labels.length || row.kind === "speech" || row.sentence) {
-      row.label = labels.join(" ") || (row.sentence ? "同句尾音，无独立词" : "无独立词");
+      const nextLabel = labels.join(" ") || (row.sentence ? "同句尾音，无独立词" : "无独立词");
+      // 用户先校字后，原低可信度文字被改成清晰正文时清除过期的低可信标记，保留风险重算。
+      if (
+        labels.length &&
+        nextLabel !== item.label &&
+        row.reviewHint === "low_confidence" &&
+        !/[（(\[]?听不清[）)\]]?|^…+$|^\?+$|^？+$/u.test(nextLabel.trim())
+      ) {
+        delete row.reviewHint;
+      }
+      row.label = nextLabel;
       if (labels.length) row.kind = "speech";
     }
     return row;

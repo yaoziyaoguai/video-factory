@@ -88,9 +88,18 @@ export function compileSelection(db: AgentDatabase, scope: Scope, job: EditJob, 
     ...(track ? { subtitles: { track, mode: subtitleMode, ...(otherTracks.length ? { otherTracks: otherTracks as [RevisionRef, ...RevisionRef[]] } : {}) } } : {}) });
   const canvas = editCanvas(job.sources, kept, decision.canvas);
   if (canvas) Object.assign(intent.operations[0].parameters, canvas);
+  if (job.derivedFrom) {
+    // 续版沿用原视频事项与当前视频基准修订，走引擎 existing 目标与冲突保护，不重复建组。
+    intent.operations[0].target = {
+      group: { mode: "existing", groupId: job.derivedFrom.target.groupId },
+      item: { mode: "existing", itemId: job.derivedFrom.target.itemId },
+    };
+    intent.operations[0].baseRevisionId = job.derivedFrom.baseVideo.revisionId;
+  }
   intent.title = job.mode === "speech" ? "口播剪辑" : "实拍高光";
   intent.scope = `确认选段 v${decision.revision}`;
   intent.purpose = "production";
+  validateSubtitleCommand("ToolRenderProject", intent);
   return intent;
 }
 

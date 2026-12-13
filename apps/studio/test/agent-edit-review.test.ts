@@ -14,7 +14,10 @@ import { localChoices, speechChoices } from "../src/server/agent/edit-analysis.j
 import { judgeSelection } from "../src/server/agent/edit-judgment.js";
 import { editSubtitles } from "../src/server/agent/subtitle-service.js";
 import { EditService } from "../src/server/agent/edit-service.js";
+import { BusinessTools } from "../src/server/agent/pi-tools.js";
+import { recordReviewConfirmation, requireWork, workProjection } from "../src/server/agent/creative-work.js";
 import { EventHub } from "../src/server/agent/event-log.js";
+import type { RequestContext } from "../src/shared/agent/ports.js";
 import { probeRenderInputs, probeVideoFile } from "../src/server/agent/media-probe.js";
 import { directEdit, recutEdit } from "../src/server/agent/source-edit.js";
 import { seedConfirmedWork } from "./helpers/creative-work-fixture.js";
@@ -483,6 +486,106 @@ test("原件→后段取材→成片跨段删除→恢复；建议改版、旧�
       assert.deepEqual(stdout.split(/\r?\n/).filter(line => /[\p{Script=Han}]/u.test(line)),
         ["这并不","意味着可以直接投入使用。","走到河边。","听到水声。"]);
       assert.equal(count(), Number(before) + 2);
+    } finally { await editor.close(); }
+  });
+  await t.test("E2：edit_video 工具返回可读来源且不泄漏字幕/文件名/理由；已提前认可的旧计划仍可确认剪辑", async () => {
+    const u = another();
+    const secretFile = await media("private-client-secret-name", 4, "color=green:r=24:s=320x180:d=4");
+    const editor = new EditService(db, () => now, new EventHub(), production, async () => ({
+      words: [
+        { text: "内部保密口播台词。", offsetMs: 0, durationMs: 1800 },
+        { text: "结论先试行。", offsetMs: 2000, durationMs: 1800 },
+      ],
+      starts: [0, 2000],
+      ends: [1800, 3800],
+    }));
+    try {
+      const { id } = editor.suggest(scope, u.requestId, {
+        action: "suggest",
+        mode: "speech",
+        workId: u.workId,
+        goal: "保留结论",
+        sources: [secretFile],
+        targetMs: 5000,
+      });
+      for (let i = 0; i < 250 && editor.read(scope, id).state !== "ready"; i++) await delay(20);
+      const ready = editor.read(scope, id);
+      assert.equal(ready.state, "ready", ready.stage);
+      assert.ok(ready.decision);
+
+      // 验证 publish 写入的新方案稿使用可读来源说明，不包含未转换的原始候选 ID
+      const planRev = service.readRevision(ownerId, ready.decision.plan.artifactId, ready.decision.plan.revisionId);
+      assert.equal(planRev.content.format, "markdown");
+      for (const candidate of ready.decision.items) {
+        assert.ok(!planRev.content.text.includes(candidate.id), `方案稿不应暴露原始候选 ID ${candidate.id}`);
+      }
+
+      // 通过 BusinessTools.editVideo 读取摘要：保留工具 id，新增 sourceIndex/sourceRange/sourceLabel，绝不泄漏字幕/文件名/理由
+      const reqRow = db.prepare("SELECT id, message_id, execution_epoch FROM requests WHERE id=?").get(u.requestId) as {
+        id: string; message_id: string; execution_epoch: number;
+      };
+      db.prepare("UPDATE requests SET state='running', stop_requested=0, delivery_closed=0 WHERE id=?").run(u.requestId);
+      const tools = new BusinessTools(
+        db,
+        () => now,
+        () => ({}),
+        undefined,
+        production.blobs,
+        undefined,
+        production,
+        undefined,
+        false,
+        undefined,
+        editor,
+      );
+      const toolOut = await tools.editVideo(
+        {
+          actorId: ownerId,
+          conversationId: scope.conversationId,
+          requestId: reqRow.id,
+          actionSourceMessageId: reqRow.message_id,
+          executionEpoch: reqRow.execution_epoch,
+          toolCallId: "tc-edit-read",
+          target: null,
+        } as unknown as RequestContext,
+        { action: "read", jobId: id },
+      );
+      assert.ok(!Array.isArray(toolOut) && "items" in toolOut && Array.isArray(toolOut.items));
+      const serialized = JSON.stringify(toolOut);
+      assert.ok(!serialized.includes("内部保密口播台词"), "edit_video 不得泄漏字幕原文");
+      assert.ok(!serialized.includes("private-client-secret-name"), "edit_video 不得泄漏原片文件名");
+      assert.ok(!serialized.includes("\"reason\""), "edit_video 不得泄漏模型/局部判断理由");
+      assert.ok(!serialized.includes("\"label\""), "edit_video 不得泄漏 candidate.label");
+      const firstItem = toolOut.items[0]!;
+      assert.equal(firstItem.id, ready.decision.items[0]!.id);
+      assert.equal(firstItem.sourceIndex, 1);
+      assert.match(firstItem.sourceRange, /\d.*秒/);
+      assert.match(firstItem.sourceLabel, /^素材 1（/);
+
+      // 模拟旧记录：计划稿在渲染前已被提前认可（recordReviewConfirmation），随后走确认剪辑仍可正常提交并保留版本约束
+      const workDto = workProjection(db, requireWork(db, ownerId, scope.conversationId, u.workId));
+      const planGroup = workDto.reviewGroups.find(g => g.items.some(i => i.draft?.kind === "artifact_revision" && i.draft.artifactId === ready.decision!.plan.artifactId));
+      const planItem = planGroup?.items.find(i => i.draft?.kind === "artifact_revision" && i.draft.artifactId === ready.decision!.plan.artifactId);
+      assert.ok(planGroup && planItem && planItem.draft);
+      recordReviewConfirmation(db, now, scope, {
+        workId: u.workId,
+        groupId: planGroup.id,
+        action: "approve",
+        items: [{ itemId: planItem.id, source: planItem.draft }],
+      }, { kind: "pi_tool", sourceId: "legacy-approve" });
+      const confirmed = await editor.command(scope, id, {
+        action: "confirm",
+        commandId: "confirm-after-legacy-approve",
+        expectedRevision: ready.revision,
+        plan: ready.decision.plan,
+        captions: ready.decision.captions,
+        subtitleMode: "soft",
+        reviewed: true,
+      });
+      assert.equal(confirmed.state, "submitted");
+      assert.ok(confirmed.runId);
+      const rendered = await wait(confirmed.runId);
+      assert.ok(rendered.ms > 0);
     } finally { await editor.close(); }
   });
 });

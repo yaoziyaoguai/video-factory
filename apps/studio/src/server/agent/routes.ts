@@ -365,6 +365,7 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
       const controller = new AbortController();
       const close = () => { if (!reply.raw.writableEnded) controller.abort(); };
       reply.raw.once("close", close);
+      request.raw.once("aborted", close);
       try {
         const result = await service.uploadSessionChunk(
           requireOwner(request),
@@ -375,7 +376,13 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
           controller.signal,
         );
         return reply.code(200).send(result);
-      } finally { reply.raw.off("close", close); }
+      } catch (error) {
+        if (controller.signal.aborted && (request.raw.aborted || reply.raw.destroyed)) return reply.hijack();
+        throw error;
+      } finally {
+        reply.raw.off("close", close);
+        request.raw.off("aborted", close);
+      }
     },
   );
 
@@ -394,6 +401,9 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
           controller.signal,
         );
         return reply.code(201).send(receipt);
+      } catch (error) {
+        if (controller.signal.aborted && (request.raw.aborted || reply.raw.destroyed)) return reply.hijack();
+        throw error;
       } finally { reply.raw.off("close", close); }
     },
   );

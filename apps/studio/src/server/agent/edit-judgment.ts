@@ -26,9 +26,10 @@ function decode<K extends keyof JudgeResult>(schema: K, raw: string): JudgeResul
   return data as JudgeResult[K];
 }
 
-const instructions = `逐条判断候选，只输出 JSON 数组。每个输入 id 恰出现一次，保留与舍弃的每一行都必须包含以下六个字段，不可多、少或填 null。示例 [{"id":"原编号A","label":"集合地点","reason":"交代用户要求的地点","keep":true,"required":true,"position":1},{"id":"原编号B","label":"重复语","reason":"不含新增信息","keep":false,"required":false,"position":0}]。id 原样照抄，label 用 1–180 字概括，reason 用 1–420 字说明依据。keep 和 required 只能用布尔值。position 必须是整数，未入选一律填 0，入选从 1 开始按成片顺序编号且不能重复。locked 必须保留。required 仅表示用户明确必留或维持该事实不可缺少的上下文。不能改写台词或虚构未见动作。以目标和时长为准，按完整句意或完整动作选择相邻区间，不删否定、金额、条件或关键结论来缩短。口误、重复和冗余是待核对候选；不要删掉强调、笑声和刻意留白。构图、主体、叙事、景别和内容多样性优先于运动强度；安静的风景也可入选。每个画面候选按原顺序附首、中、尾三个代理帧。`;
+const instructions = `逐条判断候选，只输出 JSON 数组。每个输入 id 恰出现一次，保留与舍弃的每一行都必须包含以下六个字段，不可多、少或填 null。示例 [{"id":"原编号A","label":"集合地点","reason":"交代用户要求的地点","keep":true,"required":true,"position":1},{"id":"原编号B","label":"重复语","reason":"不含新增信息","keep":false,"required":false,"position":0}]。id 原样照抄，label 用 1–180 字概括，reason 用 1–420 字说明依据。keep 和 required 只能用布尔值。position 必须是整数，未入选一律填 0，入选从 1 开始按成片顺序编号且不能重复。locked 必须保留。required 仅表示用户明确必留或维持该事实不可缺少的上下文。不能改写台词或虚构未见动作。以目标和时长为准，按完整句意或完整动作选择相邻区间，不删否定、金额、条件或关键结论来缩短。口误、重复和冗余是待核对候选；不要删掉强调、笑声和刻意留白。构图、主体、叙事、景别和内容多样性优先于运动强度；安静的风景也可入选。时长是上限，不得为体现剪辑而固定删去一半；没有足够删减依据时保留并注明待核对。面向用户的 label 和 reason 用人能读懂的描述（如「来源 1 · 0–6 秒」），不要写入 v2-12000 这类内部编号。`;
+const visualOnlyNote = "每个画面候选仅提供首、中、尾三个无声代理帧，未附原声或转写，严禁声称已听清对白或声音；请在 label 和 reason 写清景别、主体与具体动作以便跨批识别同一动作；画面近似但含原声的镜头请标明「可能重复，待核对」，不要武断删去。";
 const grouping = "together 每组编号必须全部不选或全部连续入选并保持组内原序，不得只留半句。时长是上限，不用凑满；删去闲聊时优先保留直接表达目标的内容。";
-const compose = `通读全部候选摘要和局部判断。按创作目标、必留项、完整动作和上下文确定全片顺序，去掉跨批重复，尽量不超过 targetMs；不能通过截半句话或丢失必要结论来达标。只输出 JSON 对象 {"order":["入选编号"],"required":["必须保留的入选编号"],"summary":"整体取舍和未满足的限制"}。`;
+const compose = `通读全部候选摘要和局部判断。按创作目标、必留项、完整动作和上下文确定全片顺序，识别并去掉跨批重复动作或重复内容，尽量不超过 targetMs；不能通过截半句话、丢失必要结论或固定裁半来达标。summary 用人能读懂的来源描述（如「来源 1 · 0–6 秒」），不要输出 v2-12000 这类内部编号；若无足够删减依据请明确说明「初筛全部保留」或「可能重复，待核对」。只输出 JSON 对象 {"order":["入选编号"],"required":["必须保留的入选编号"],"summary":"整体取舍和未满足的限制"}。`;
 
 export async function judgeSelection(job: EditJob, items: EditCandidate[], binding: ModelBinding, judge: JudgeEdit,
   file: (slot: number) => string, progress: (stage: string) => void, signal: AbortSignal): Promise<EditChoices> {
@@ -50,12 +51,27 @@ export async function judgeSelection(job: EditJob, items: EditCandidate[], bindi
       const path = file(item.slot);
       images.push(...await scenePosters(path, [item.startMs + margin, item.frameMs!, item.endMs - Math.max(1,margin)], signal));
     }
-    const candidates = batch.map(({ id, slot, startMs, endMs, label, kind, quality, duplicateOf, locked }) =>
-      ({ id, slot, startMs, endMs, label, kind, quality, duplicateOf, locked, hasAudio: job.sources[slot]!.hasAudio }));
+    // 实拍模式严格不外发原声音轨、转写文字或文件名，仅传结构化序号、时间窗与已获授权代理帧。
+    const candidates = batch.map(({ id, slot, startMs, endMs, label, kind, quality, duplicateOf, locked, reviewHint }) =>
+      ({
+        id,
+        slot,
+        sourceIndex: slot + 1,
+        startMs,
+        endMs,
+        label,
+        kind,
+        quality,
+        duplicateOf,
+        locked,
+        hasAudio: job.sources[slot]!.hasAudio,
+        ...(reviewHint ? { reviewHint } : {}),
+      }));
     const expected = new Set(batch.map(c => c.id));
     const links = together.map(ids => ids.filter(id => expected.has(id))).filter(ids => ids.length > 1);
     const input = { ...goal, ...(links.length ? { together: links } : {}), batches, candidates };
-    const raw = await judge(binding, instructions + (links.length ? grouping : "") + "\n" + JSON.stringify(input), images, signal);
+    const prompt = instructions + (visual ? visualOnlyNote : "") + (links.length ? grouping : "") + "\n" + JSON.stringify(input);
+    const raw = await judge(binding, prompt, images, signal);
     const rows = decode("EditJudgments", raw);
     if (rows.length !== batch.length || rows.some(c => !expected.delete(c.id)))
       throw new AgentError("INVALID_INPUT", "内容判断跳过或重复了原片区间，原选段未变。");
@@ -73,8 +89,17 @@ export async function judgeSelection(job: EditJob, items: EditCandidate[], bindi
   } else {
     signal.throwIfAborted();
     progress("核对跨段重复、动作和先后顺序");
-    const times = items.map(({ id, slot, startMs, endMs, locked }) => ({ id, slot, startMs, endMs, locked }));
-    const raw = await judge(binding, compose + (together.length ? grouping : "") + "\n" + JSON.stringify({ ...goal, ...(together.length ? { together } : {}), times, results }), [], signal);
+    const times = items.map(({ id, slot, startMs, endMs, locked, duplicateOf, reviewHint }) => ({
+      id,
+      slot,
+      sourceIndex: slot + 1,
+      startMs,
+      endMs,
+      locked,
+      ...(duplicateOf ? { duplicateOf } : {}),
+      ...(reviewHint ? { reviewHint } : {}),
+    }));
+    const raw = await judge(binding, compose + (visual ? visualOnlyNote : "") + (together.length ? grouping : "") + "\n" + JSON.stringify({ ...goal, ...(together.length ? { together } : {}), times, results }), [], signal);
     narrative = decode("EditNarrative", raw);
   }
   const byId = new Map(results.map(c => [c.id, c]));

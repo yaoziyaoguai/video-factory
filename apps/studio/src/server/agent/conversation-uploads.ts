@@ -88,7 +88,96 @@ interface UploadSessionMeta {
   chunkSize: number;
   totalChunks: number;
   digest?: string;
+  generation?: string;
   createdAt: string;
+}
+
+function sessionGeneration(meta: UploadSessionMeta): string {
+  return meta.generation ?? `legacy:${meta.createdAt}`;
+}
+
+type SessionLifecycleState = "active" | "draining_for_complete" | "completing" | "cancelling" | "closed";
+
+interface InFlightChunkWrite {
+  id: string;
+  chunkIndex: number;
+  generation: string;
+  controller: AbortController;
+  done: Promise<void>;
+  resolveDone: () => void;
+}
+
+interface SessionCoordinator {
+  dir: string;
+  generation: string;
+  ownerId: string;
+  conversationId: string;
+  state: SessionLifecycleState;
+  inFlight: Set<InFlightChunkWrite>;
+  cancelController: AbortController;
+}
+
+const publishLocks = new Map<string, Promise<void>>();
+const sessionCoordinators = new Map<string, SessionCoordinator>();
+
+// 发布受控区短锁：仅保护状态切换、在途写入登记与原子 rename，绝不包住流式写盘或等待排空。
+async function withPublishLock<T>(dir: string, action: () => Promise<T> | T): Promise<T> {
+  const previous = publishLocks.get(dir);
+  let release!: () => void;
+  const next = new Promise<void>(resolve => { release = resolve; });
+  publishLocks.set(dir, next);
+  await previous;
+  try {
+    return await action();
+  } finally {
+    if (publishLocks.get(dir) === next) publishLocks.delete(dir);
+    release();
+  }
+}
+
+async function loadActiveCoordinator(
+  dir: string,
+  ownerId: string,
+  conversationId: string,
+): Promise<{ coordinator: SessionCoordinator; meta: UploadSessionMeta } | undefined> {
+  const meta = await readUploadMeta(dir);
+  if (!meta) {
+    const stale = sessionCoordinators.get(dir);
+    if (stale) {
+      stale.state = "closed";
+      sessionCoordinators.delete(dir);
+    }
+    return undefined;
+  }
+  if (meta.ownerId !== ownerId || meta.conversationId !== conversationId) return undefined;
+  const generation = sessionGeneration(meta);
+  let coordinator = sessionCoordinators.get(dir);
+  if (!coordinator || coordinator.generation !== generation) {
+    coordinator = {
+      dir,
+      generation,
+      ownerId: meta.ownerId,
+      conversationId: meta.conversationId,
+      state: "active",
+      inFlight: new Set(),
+      cancelController: new AbortController(),
+    };
+    sessionCoordinators.set(dir, coordinator);
+  }
+  return { coordinator, meta };
+}
+
+async function waitPendingOrAbort(pending: readonly Promise<void>[], signal: AbortSignal): Promise<void> {
+  if (!pending.length) return;
+  signal.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("已取消上传", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    void Promise.allSettled(pending).then(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
 }
 
 type UploadDescriptor = Pick<UploadSessionMeta, "fileName" | "mimeType" | "sizeBytes" | "rights">;
@@ -548,16 +637,41 @@ export async function initUploadSession(
     if (completedReceipt) {
       return { uploadId, chunkSize, totalChunks, uploadedChunks: Array.from({ length: totalChunks }, (_, i) => i), completedReceipt };
     }
-    const existing = await readUploadMeta(dir);
-    if (existing) {
+    const existingResult = await withPublishLock(dir, async () => {
+      const current = sessionCoordinators.get(dir);
+      if (current?.state === "cancelling") {
+        return { kind: "cancelling" as const, drain: [...current.inFlight].map(entry => entry.done) };
+      }
+      const existing = await readUploadMeta(dir);
+      if (!existing) return { kind: "missing" as const };
       if (existing.ownerId !== ownerId || existing.conversationId !== conversationId ||
           existing.commandId !== form.commandId || !sameUpload(existing, descriptor) ||
           (existing.digest !== undefined && digest !== undefined && existing.digest !== digest)) {
         throw new AgentError("IDEMPOTENCY_CONFLICT", "同一上传命令已绑定不同文件。");
       }
-      // 旧元数据可绑定一次 SHA，沿用原分片布局。旧客户端继续上传时也须满足已绑定的 SHA。
-      if (existing.digest === undefined && digest !== undefined) await writeUploadMeta(dir, { ...existing, digest });
-      return { uploadId, chunkSize: existing.chunkSize, totalChunks: existing.totalChunks, uploadedChunks: await listValidChunks(dir, existing) };
+      let meta = existing;
+      // 旧元数据可绑定一次 SHA，沿用原分片布局与会话代次。旧客户端继续上传时也须满足已绑定的 SHA。
+      if (meta.digest === undefined && digest !== undefined) {
+        meta = { ...meta, digest };
+        await writeUploadMeta(dir, meta);
+      }
+      await loadActiveCoordinator(dir, ownerId, conversationId);
+      return {
+        kind: "active" as const,
+        state: { uploadId, chunkSize: meta.chunkSize, totalChunks: meta.totalChunks, uploadedChunks: await listValidChunks(dir, meta) },
+      };
+    });
+    if (existingResult.kind === "active") return existingResult.state;
+    if (existingResult.kind === "cancelling") {
+      if (existingResult.drain.length > 0) await Promise.allSettled(existingResult.drain);
+      await withPublishLock(dir, async () => {
+        const current = sessionCoordinators.get(dir);
+        if (current?.state === "cancelling") {
+          current.state = "closed";
+          sessionCoordinators.delete(dir);
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
     }
 
     // 从计数到发布元数据共用根目录的锁，不同命令也只能占用一次最后的名额。
@@ -575,10 +689,22 @@ export async function initUploadSession(
       if (conversationCount >= MAX_CONVERSATION_UPLOAD_SESSIONS) {
         throw new AgentError("INVALID_INPUT", "当前会话未完成的上传过多，请先取消或完成后再上传。");
       }
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      await writeUploadMeta(dir, {
-        ownerId, conversationId, commandId: form.commandId, expectedRevision: form.expectedRevision,
-        ...descriptor, chunkSize, totalChunks, ...(digest !== undefined ? { digest } : {}), createdAt: clock(),
+      const generation = newAgentId("gen");
+      await withPublishLock(dir, async () => {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await writeUploadMeta(dir, {
+          ownerId, conversationId, commandId: form.commandId, expectedRevision: form.expectedRevision,
+          ...descriptor, chunkSize, totalChunks, ...(digest !== undefined ? { digest } : {}), generation, createdAt: clock(),
+        });
+        sessionCoordinators.set(dir, {
+          dir,
+          generation,
+          ownerId,
+          conversationId,
+          state: "active",
+          inFlight: new Set(),
+          cancelController: new AbortController(),
+        });
       });
     });
     return { uploadId, chunkSize, totalChunks, uploadedChunks: [] };
@@ -599,18 +725,50 @@ export async function uploadSessionChunk(
   if (!/^\d+$/.test(rawChunkIndex)) throw new AgentError("INVALID_INPUT", "分片序号无效。");
   const chunkIndex = Number(rawChunkIndex);
   const dir = sessionDirFor(blobs, uploadId);
-  const meta = await readUploadMeta(dir);
-  if (!meta || meta.ownerId !== ownerId || meta.conversationId !== conversationId) {
-    throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
-  }
-  if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= meta.totalChunks) {
-    throw new AgentError("INVALID_INPUT", "分片序号超出范围。");
-  }
-  const expectedBytes = expectedChunkBytes(meta.sizeBytes, meta.chunkSize, meta.totalChunks, chunkIndex);
-  const tempPart = path.join(dir, `part-${chunkIndex}.${newAgentId("t")}.tmp`);
+  signal.throwIfAborted();
+
+  let write!: InFlightChunkWrite;
+  let coordinator!: SessionCoordinator;
+  let expectedBytes!: number;
+  let writeId!: string;
+
+  await withPublishLock(dir, async () => {
+    const loaded = await loadActiveCoordinator(dir, ownerId, conversationId);
+    if (!loaded) {
+      throw new AgentError("NOT_FOUND", "上传会话不存在或已过期。");
+    }
+    const { coordinator: current, meta } = loaded;
+    if (current.state === "cancelling" || current.state === "closed") {
+      throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+    }
+    if (current.state === "draining_for_complete" || current.state === "completing") {
+      throw new AgentError("RUN_BUSY", "上传会话正在合并检查，暂不接受新分片。");
+    }
+    if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= meta.totalChunks) {
+      throw new AgentError("INVALID_INPUT", "分片序号超出范围。");
+    }
+    expectedBytes = expectedChunkBytes(meta.sizeBytes, meta.chunkSize, meta.totalChunks, chunkIndex);
+    writeId = newAgentId("t");
+    let resolveDone!: () => void;
+    const done = new Promise<void>(resolve => { resolveDone = resolve; });
+    write = {
+      id: writeId,
+      chunkIndex,
+      generation: current.generation,
+      controller: new AbortController(),
+      done,
+      resolveDone,
+    };
+    coordinator = current;
+    current.inFlight.add(write);
+  });
+
+  const tempPart = path.join(dir, `part-${chunkIndex}.${writeId}.tmp`);
   const finalPart = path.join(dir, `part-${chunkIndex}.bin`);
+  const combinedSignal = AbortSignal.any([signal, write.controller.signal]);
   let size = 0;
   let overflow = false;
+  let published = false;
   const measure = new Transform({
     transform(chunk: Buffer, _encoding, done) {
       size += chunk.length;
@@ -623,15 +781,57 @@ export async function uploadSessionChunk(
     },
   });
   try {
-    await pipeline(bodyStream, measure, createWriteStream(tempPart, { flags: "wx", mode: 0o600 }), { signal });
+    if (write.controller.signal.aborted) {
+      throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+    }
+    signal.throwIfAborted();
+    await pipeline(bodyStream, measure, createWriteStream(tempPart, { flags: "wx", mode: 0o600 }), { signal: combinedSignal });
     if (overflow || size !== expectedBytes) {
       throw new AgentError("INVALID_INPUT", `分片 ${chunkIndex} 长度不匹配（期望 ${expectedBytes} 字节，收到 ${size} 字节）。`);
     }
-    await rename(tempPart, finalPart);
+    // 临时写完成后回到受控区重新校验归属、代次、序号、长度与状态，再原子发布。
+    await withPublishLock(dir, async () => {
+      if (write.controller.signal.aborted) {
+        throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+      }
+      signal.throwIfAborted();
+      const current = sessionCoordinators.get(dir);
+      if (
+        !current ||
+        current !== coordinator ||
+        current.generation !== write.generation ||
+        (current.state !== "active" && current.state !== "draining_for_complete")
+      ) {
+        throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+      }
+      const latestMeta = await readUploadMeta(dir);
+      if (
+        !latestMeta ||
+        latestMeta.ownerId !== ownerId ||
+        latestMeta.conversationId !== conversationId ||
+        sessionGeneration(latestMeta) !== write.generation ||
+        chunkIndex < 0 ||
+        chunkIndex >= latestMeta.totalChunks ||
+        expectedChunkBytes(latestMeta.sizeBytes, latestMeta.chunkSize, latestMeta.totalChunks, chunkIndex) !== expectedBytes
+      ) {
+        throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+      }
+      await rename(tempPart, finalPart);
+      published = true;
+    });
     return { uploadId, chunkIndex, sizeBytes: size };
   } catch (error) {
-    await rm(tempPart, { force: true });
+    // 仅在确认因会话取消触发中止时返回可识别错误，不吞真实磁盘故障。
+    if (write.controller.signal.aborted && !(error instanceof AgentError)) {
+      throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+    }
     throw error;
+  } finally {
+    if (!published) {
+      await rm(tempPart, { force: true }).catch(() => undefined);
+    }
+    coordinator.inFlight.delete(write);
+    write.resolveDone();
   }
 }
 
@@ -759,17 +959,40 @@ export async function completeUploadSession(
       file: meta.fileName,
     };
     let removeSession = false;
+    let coordinator: SessionCoordinator | undefined;
+    let pendingWrites: Promise<void>[] = [];
+    let sessionSignal = signal;
+    await withPublishLock(dir, async () => {
+      const loaded = await loadActiveCoordinator(dir, ownerId, conversationId);
+      if (!loaded || loaded.coordinator.state === "cancelling" || loaded.coordinator.state === "closed") {
+        throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+      }
+      loaded.coordinator.state = "draining_for_complete";
+      coordinator = loaded.coordinator;
+      pendingWrites = [...loaded.coordinator.inFlight].map(entry => entry.done);
+      sessionSignal = AbortSignal.any([signal, loaded.coordinator.cancelController.signal]);
+    });
     try {
+      // 在发布短锁之外排空已登记的在途分片，避免与分片原子 rename 死锁，同时不让新分片混入组装。
+      if (pendingWrites.length > 0) {
+        await waitPendingOrAbort(pendingWrites, sessionSignal);
+      }
+      await withPublishLock(dir, async () => {
+        if (!coordinator || sessionCoordinators.get(dir) !== coordinator || coordinator.state !== "draining_for_complete") {
+          throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+        }
+        coordinator.state = "completing";
+      });
       const result = await blobs.withStagingDirectory(async (directory) => {
         const file = path.join(directory, "original");
-        const prepared = await assembleChunksAndHash(dir, meta, file, signal);
+        const prepared = await assembleChunksAndHash(dir, meta, file, sessionSignal);
         if (expectedDigest !== undefined && prepared.digest !== expectedDigest) {
           removeSession = true;
           throw new AgentError("INVALID_INPUT", "合并后的文件摘要与声明不符，请重新上传。");
         }
         const replay = readCompletedUpload(db, ownerId, conversationId, meta.commandId, prepared.digest, meta);
         const receipt = replay ?? await finalizeUploadedMedia(
-          db, blobs, clock, ownerId, conversationId, directory, file, meta.fileName, meta.mimeType, form, prepared, signal,
+          db, blobs, clock, ownerId, conversationId, directory, file, meta.fileName, meta.mimeType, form, prepared, sessionSignal,
         );
         return { digest: prepared.digest, receipt };
       });
@@ -778,13 +1001,34 @@ export async function completeUploadSession(
       turn.verifiedDigest = result.digest;
       return result.receipt;
     } catch (error) {
+      if (coordinator?.cancelController.signal.aborted && !(error instanceof AgentError)) {
+        throw new AgentError("NOT_FOUND", "上传会话已取消或已失效。");
+      }
       // 非法/损坏文件内容无法通过重试修复，直接清理分片；STALE_REVISION/网络取消则保留分片以支持秒级续传。
       if (error instanceof AgentError && error.code === "INVALID_INPUT" && !error.message.includes("分片")) {
         removeSession = true;
       }
       throw error;
     } finally {
-      if (removeSession) await rm(dir, { recursive: true, force: true });
+      if (removeSession) {
+        await withPublishLock(dir, async () => {
+          if (coordinator && sessionCoordinators.get(dir) === coordinator) {
+            coordinator.state = "closed";
+            sessionCoordinators.delete(dir);
+          }
+          await rm(dir, { recursive: true, force: true });
+        });
+      } else if (coordinator) {
+        await withPublishLock(dir, () => {
+          if (
+            coordinator &&
+            sessionCoordinators.get(dir) === coordinator &&
+            (coordinator.state === "draining_for_complete" || coordinator.state === "completing")
+          ) {
+            coordinator.state = "active";
+          }
+        });
+      }
     }
   });
 }
@@ -797,11 +1041,51 @@ export async function cancelUploadSession(
 ): Promise<void> {
   if (!UPLOAD_SESSION_ID_PATTERN.test(uploadId)) return;
   const dir = sessionDirFor(blobs, uploadId);
+  let cancelledGeneration: string | undefined;
+  let immediateDrain: Promise<void>[] = [];
+  // 先在发布短锁内阻止新发布并中止在途分片与组装，不阻塞在可能正排空的控制锁外。
+  await withPublishLock(dir, async () => {
+    const loaded = await loadActiveCoordinator(dir, ownerId, conversationId);
+    if (!loaded) return;
+    cancelledGeneration = loaded.coordinator.generation;
+    loaded.coordinator.state = "cancelling";
+    loaded.coordinator.cancelController.abort();
+    for (const entry of loaded.coordinator.inFlight) entry.controller.abort();
+    immediateDrain = [...loaded.coordinator.inFlight].map(entry => entry.done);
+  });
+  if (immediateDrain.length > 0) await Promise.allSettled(immediateDrain);
+
   await withUploadLock(dir, async () => {
-    const meta = await readUploadMeta(dir);
-    if (meta?.ownerId === ownerId && meta.conversationId === conversationId) {
+    let remainingDrain: Promise<void>[] = [];
+    let shouldRemove = false;
+    await withPublishLock(dir, async () => {
+      const meta = await readUploadMeta(dir);
+      if (!meta || meta.ownerId !== ownerId || meta.conversationId !== conversationId) return;
+      const currentGeneration = sessionGeneration(meta);
+      if (cancelledGeneration !== undefined && currentGeneration !== cancelledGeneration) return;
+      const current = sessionCoordinators.get(dir);
+      if (current && current.generation === currentGeneration) {
+        current.state = "cancelling";
+        current.cancelController.abort();
+        for (const entry of current.inFlight) entry.controller.abort();
+        remainingDrain = [...current.inFlight].map(entry => entry.done);
+      }
+      shouldRemove = true;
+    });
+    if (!shouldRemove) return;
+    if (remainingDrain.length > 0) await Promise.allSettled(remainingDrain);
+    await withPublishLock(dir, async () => {
+      const meta = await readUploadMeta(dir);
+      if (!meta || meta.ownerId !== ownerId || meta.conversationId !== conversationId) return;
+      const currentGeneration = sessionGeneration(meta);
+      if (cancelledGeneration !== undefined && currentGeneration !== cancelledGeneration) return;
+      const current = sessionCoordinators.get(dir);
+      if (current && current.generation === currentGeneration) {
+        current.state = "closed";
+        sessionCoordinators.delete(dir);
+      }
       await rm(dir, { recursive: true, force: true });
-    }
+    });
   });
 }
 
