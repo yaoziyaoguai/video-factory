@@ -8,7 +8,7 @@ import LoginScreen from "../src/client/components/LoginScreen.js";
 import { writeUploadBatch } from "../src/client/agent/draft-uploads.js";
 import { agentStorageKey, loadDraftText, saveComposerDraft } from "../src/client/agent/workspace-state.js";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
-import { FrameEmptyPreview } from "../src/client/agent/FramePresentation.js";
+import { FrameEmptyPreview, FrameWelcome } from "../src/client/agent/FramePresentation.js";
 import { TaskProgress } from "../src/client/agent/TaskProgress.js";
 
 it("作品区键盘和拖入只交给原输入框，切换中不接收素材", async () => {
@@ -498,6 +498,36 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
     }
   });
 
+  it("新对话欢迎区、首项创作示例与空画布图音入口文案", () => {
+    const choose = vi.fn();
+    const attach = vi.fn();
+    const { container: welcomeBox, rerender: rerenderWelcome, unmount: unmountWelcome } = render(
+      <FrameWelcome onChoose={choose} />,
+    );
+    expect(screen.getByRole("heading", { name: "今天，想一起做些什么？" })).toBeInTheDocument();
+    expect(screen.getByText("说说你想做的视频，也可以发来素材让我剪。")).toBeInTheDocument();
+    const onlineExamples = within(welcomeBox).getAllByRole("button");
+    expect(onlineExamples[0]).toHaveTextContent("我想做一条视频，先一起聊聊想法");
+    fireEvent.click(onlineExamples[0]!);
+    expect(choose).toHaveBeenCalledWith("我想做一条视频，先一起聊聊想法");
+    rerenderWelcome(<FrameWelcome simulated onChoose={choose} />);
+    expect(within(welcomeBox).getAllByRole("button")[1]).toHaveTextContent("我想做一条视频，先一起聊聊想法");
+    unmountWelcome();
+
+    const { container: emptyBox, rerender: rerenderEmpty } = render(<FrameEmptyPreview onAttach={attach} />);
+    expect(screen.getByRole("heading", { name: "有个想法就能做视频" })).toBeInTheDocument();
+    expect(screen.getByText("在对话里说说想法，或拖入视频、参考图和音频。")).toBeInTheDocument();
+    expect(screen.queryByText("有素材想剪？")).toBeNull();
+    const mediaFiles = [
+      new File(["png"], "ref.png", { type: "image/png" }),
+      new File(["mp3"], "bgm.mp3", { type: "audio/mpeg" }),
+    ];
+    fireEvent.drop(emptyBox.firstElementChild!, { dataTransfer: { files: mediaFiles, types: ["Files"] } });
+    expect(attach).toHaveBeenCalledWith(mediaFiles);
+    rerenderEmpty(<FrameEmptyPreview onAttach={attach} files={2} />);
+    expect(screen.getByText("素材已就绪。在对话里说说想怎么做，发送后开始处理。")).toBeInTheDocument();
+  });
+
   it("FrameEmptyPreview 复用 pending 与派生标志，各状态单句收短、覆盖抽屉隐藏入口且不增设多余按钮", () => {
     const attach = vi.fn();
     const { container, rerender } = render(
@@ -547,12 +577,12 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
     rerender(<FrameEmptyPreview onAttach={attach} files={1} storageUnreadable />);
     expect(screen.getByText("无法读取附件草稿，请恢复浏览器本地存储后重试。")).toBeInTheDocument();
 
-    // 全部入库就绪后才提示写剪辑要求发送
+    // 全部入库就绪后提示说说想怎么做、发送后开始处理（对图/音频/视频与折叠态均适用）
     rerender(<FrameEmptyPreview onAttach={attach} files={4} />);
-    expect(screen.getByText("在对话里写下剪辑要求，发送后开始处理。")).toBeInTheDocument();
+    expect(screen.getByText("素材已就绪。在对话里说说想怎么做，发送后开始处理。")).toBeInTheDocument();
 
     rerender(<FrameEmptyPreview onAttach={attach} files={4} chatHidden />);
-    expect(screen.getByText("素材已就绪，请展开「对话」写下剪辑要求。")).toBeInTheDocument();
+    expect(screen.getByText("素材已就绪。展开「对话」说说想怎么做，发送后开始处理。")).toBeInTheDocument();
   });
 
   it("一次添加 4 片的全流程状态切换：未确认→上传中可预约→已预约无需再点→失败重试→全部就绪", async () => {
@@ -668,7 +698,7 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
     await waitFor(() => expect(stage()).not.toBeNull());
     expect(within(stage()).getByRole("heading", { name: "已选择 4 件素材" })).toBeVisible();
     expect(within(stage()).getByText("先在对话框上方确认上传。")).toBeVisible();
-    expect(within(stage()).queryByText("在对话里写下剪辑要求，发送后开始处理。")).toBeNull();
+    expect(within(stage()).queryByText("素材已就绪。在对话里说说想怎么做，发送后开始处理。")).toBeNull();
     expect(within(stage()).getAllByRole("button")).toHaveLength(1);
 
     // 2. 点击确认开始上传：提示可以先写要求并点「传完发」
@@ -695,13 +725,13 @@ describe("Dogfood UI/UX & Root-Cause Regressions", () => {
       expect(within(stage()).getByText("有素材上传失败，请在对话中重试或移除。")).toBeVisible();
     });
 
-    // 6. 点击重试并成功后，4 片全部入库就绪，空舞台才切换为写剪辑要求发送
+    // 6. 点击重试并成功后，4 片全部入库就绪，空舞台才切换为说说想怎么做、发送后开始处理
     await user.click(screen.getByRole("button", { name: "重试上传 1 个失败文件" }));
     await waitFor(() => expect(pendingXhrs).toHaveLength(5));
     pendingXhrs[4]!.succeed();
     await waitFor(() => {
       expect(within(stage()).getByRole("heading", { name: "已选择 4 件素材" })).toBeVisible();
-      expect(within(stage()).getByText("在对话里写下剪辑要求，发送后开始处理。")).toBeVisible();
+      expect(within(stage()).getByText("素材已就绪。在对话里说说想怎么做，发送后开始处理。")).toBeVisible();
     });
   });
 
