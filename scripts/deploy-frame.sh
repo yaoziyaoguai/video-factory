@@ -25,6 +25,10 @@ socket_directory="${FRAME_CREATIVE_SOCKET_DIRECTORY:-/var/lib/frame-creative/run
 docker_socket="${FRAME_CREATIVE_DOCKER_SOCKET:-/var/run/docker.sock}"
 service_user="${FRAME_CREATIVE_USER:-frame-creative}"
 service_group="${FRAME_CREATIVE_GROUP:-frame-creative}"
+keep_before_containers="${FRAME_KEEP_BEFORE_CONTAINERS:-1}"
+keep_backups="${FRAME_KEEP_BACKUPS:-2}"
+keep_release_images="${FRAME_KEEP_RELEASE_IMAGES:-2}"
+[[ "$keep_before_containers" =~ ^[1-9][0-9]*$ && "$keep_backups" =~ ^[1-9][0-9]*$ && "$keep_release_images" =~ ^[1-9][0-9]*$ ]]
 
 # 清单是运输边界：标签、实际 ID、revision 和目标架构在第一次停机前一次核对。
 mapfile -t ids < <(python3 - "$RELEASE_MANIFEST" "$RELEASE_SHA" <<'PY'
@@ -295,7 +299,8 @@ printf '%s\n' "$RELEASE_SHA" > "$PROJECT_PATH/.last-successful-release.partial"
 mv "$PROJECT_PATH/.last-successful-release.partial" "$PROJECT_PATH/.last-successful-release"
 cleanup_stale_release_artifacts() {
   # 仅清理 Frame 自身历史发布遗留容器/备份/未引用旧版 release 镜像，绝不触碰其他项目容器、frame_flow_browser 或任何数据卷。
-  python3 - "$RELEASE_SHA" "$previous" "$backup" "$app_id" "$creative_id" "$old_image" "$old_runner" "$alias" <<'PY'
+  python3 - "$RELEASE_SHA" "$previous" "$backup" "$app_id" "$creative_id" "$old_image" "$old_runner" "$alias" \
+    "$keep_before_containers" "$keep_backups" "$keep_release_images" <<'PY'
 import json
 import pathlib
 import re
@@ -303,7 +308,22 @@ import shutil
 import subprocess
 import sys
 
-release_sha, cur_previous, cur_backup, app_id, creative_id, old_image, old_runner, creative_alias = sys.argv[1:9]
+(
+    release_sha,
+    cur_previous,
+    cur_backup,
+    app_id,
+    creative_id,
+    old_image,
+    old_runner,
+    creative_alias,
+    keep_before_raw,
+    keep_backups_raw,
+    keep_images_raw,
+) = sys.argv[1:12]
+keep_before_count = int(keep_before_raw)
+keep_backups_count = int(keep_backups_raw)
+keep_images_count = int(keep_images_raw)
 
 def docker_out(*args: str) -> str:
     return subprocess.check_output(["docker", *args], text=True).strip()
@@ -321,11 +341,11 @@ for name in all_names:
         else:
             failed_candidates.append(name)
 
-# 保留最近 2 个 video_factory_before_*（且必定保留本次切换前的 previous）
+# 默认仅保留最近 1 个 video_factory_before_*（且必定保留本次切换前的 previous）
 before_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
 kept_before: set[str] = {cur_previous}
 for _, name in before_candidates:
-    if len(kept_before) >= 2:
+    if len(kept_before) >= keep_before_count:
         break
     kept_before.add(name)
 for _, name in before_candidates:
@@ -336,7 +356,7 @@ for _, name in before_candidates:
 for name in failed_candidates:
     subprocess.run(["docker", "rm", name], stdout=subprocess.DEVNULL, check=False)
 
-# 仅保留最近 5 份 /var/backups/video-factory/frame-* 备份目录（必定保留本次 backup）
+# 默认仅保留最近 2 份 /var/backups/video-factory/frame-* 备份目录（必定保留本次 backup）
 backup_root = pathlib.Path("/var/backups/video-factory")
 if backup_root.is_dir():
     backup_dirs = [
@@ -348,7 +368,7 @@ if backup_root.is_dir():
     cur_backup_resolved = pathlib.Path(cur_backup).resolve()
     kept_backups: set[pathlib.Path] = {cur_backup_resolved}
     for entry in backup_dirs:
-        if len(kept_backups) >= 5:
+        if len(kept_backups) >= keep_backups_count:
             break
         kept_backups.add(entry.resolve())
     for entry in backup_dirs:
@@ -373,7 +393,7 @@ alias_proc = subprocess.run(
 if alias_proc.returncode == 0 and alias_proc.stdout.strip():
     protected_ids.add(alias_proc.stdout.strip())
 
-# 每个发布仓库保留当前 + 前 2 版（共 3 版），清理更早且不被任何容器引用的 release-* 镜像
+# 每个发布仓库默认保留当前 + 上 1 版（共 2 版），清理更早且不被任何容器引用的 release-* 镜像
 for repo in ("video-factory", "frame-creative"):
     pattern = re.compile(rf"^{re.escape(repo)}:release-[a-f0-9]{{40}}$")
     current_ref = f"{repo}:release-{release_sha}"
@@ -394,7 +414,7 @@ for repo in ("video-factory", "frame-creative"):
     release_refs.sort(key=lambda item: (item[0], item[1]), reverse=True)
     kept_refs: set[str] = {current_ref}
     for _, ref, _ in release_refs:
-        if len(kept_refs) >= 3:
+        if len(kept_refs) >= keep_images_count:
             break
         kept_refs.add(ref)
     for _, ref, img_id in release_refs:
