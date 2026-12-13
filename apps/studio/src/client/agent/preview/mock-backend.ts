@@ -1497,6 +1497,92 @@ function seedStates(): void {
       artifacts: [{ artifactId: draft.artifactId, revisionId: draft.revisionId }], proposalIds: [], runIds: [], materialBatchIds: [],
     } }));
   }
+  const editSampleParam = new URLSearchParams(location.search).get("edit");
+  if (editSampleParam === "submitted" || editSampleParam === "submitted-multi") {
+    const state = states.get("conv-trail")!;
+    const finalRev = registerRevision("art-edit-final-video", "rev-edit-final-1", 1, {
+      format: "media",
+      blobId: "preview-blob-trail-video",
+      mimeType: "video/mp4",
+      durationMs: 37000,
+    }, { runId: editSampleParam === "submitted-multi" ? "run-edit-multi" : "run-edit-succeeded" });
+    const subRev = registerRevision("art-edit-final-sub", "rev-edit-sub-1", 1, {
+      format: "subtitles",
+      source: { artifactId: "art-edit-final-video", revisionId: "rev-edit-final-1" },
+      stylePreset: "clean_bottom",
+      alignment: "local_asr",
+      cues: [{ id: "c1", startMs: 0, endMs: 4000, text: "预览成片示例字幕。" }],
+    }, { runId: "run-edit-multi" });
+    state.artifacts.push(
+      {
+        id: finalRev.artifactId,
+        title: "实拍高光 · 37 秒成片",
+        kind: "video",
+        revisionId: finalRev.revisionId,
+        revisionNumber: 1,
+        workId: "work-trail-teaser",
+        updatedAt: SEED_TIME,
+      },
+      ...(editSampleParam === "submitted-multi" ? [{
+        id: subRev.artifactId,
+        title: "实拍高光字幕",
+        kind: "file" as const,
+        revisionId: subRev.revisionId,
+        revisionNumber: 1,
+        workId: "work-trail-teaser",
+        updatedAt: SEED_TIME,
+      }] : []),
+    );
+    const teaserWork = state.works.find(w => w.id === "work-trail-teaser");
+    if (teaserWork) {
+      teaserWork.reviewGroups.push({
+        id: "group-edit-output",
+        title: "剪辑成片",
+        revision: 1,
+        nextIntent: null,
+        items: [{
+          id: "item-edit-video",
+          label: "实拍高光 · 37 秒成片",
+          role: "video",
+          required: false,
+          draft: sourceOf(finalRev),
+          approved: null,
+          finalizedSource: null,
+          confirmationId: null,
+          approvedAt: null,
+        }],
+      });
+    }
+    const runId = editSampleParam === "submitted-multi" ? "run-edit-multi" : "run-edit-succeeded";
+    state.runs.unshift({
+      id: runId,
+      conversationId: "conv-trail",
+      workId: "work-trail-teaser",
+      snapshotId: "snap-edit-1",
+      revision: 2,
+      state: "succeeded",
+      finance: null,
+      inputRevisions: [],
+      outputRevisions: editSampleParam === "submitted-multi"
+        ? [
+            { artifactId: subRev.artifactId, revisionId: subRev.revisionId },
+            { artifactId: finalRev.artifactId, revisionId: finalRev.revisionId },
+          ]
+        : [{ artifactId: finalRev.artifactId, revisionId: finalRev.revisionId }],
+      operations: [{
+        operationId: "edit",
+        kind: "render",
+        state: "succeeded",
+        media: finalRev.content.format === "media" ? finalRev.content : null,
+      }],
+      segments: [],
+      createdAt: SEED_TIME,
+      updatedAt: SEED_TIME,
+      issue: null,
+      title: "实拍高光 · 37 秒",
+      origin: { kind: "local_request", requestId: "req-edit-confirm" },
+    });
+  }
 }
 
 function libraryVideos(): LibraryVideo[] {
@@ -2098,26 +2184,148 @@ function saveConnectionInMemory(input: SaveProviderConnection): RouteResult {
 
 const previewVersions: EditDecision[] = [];
 let editSample: EditJob | undefined;
+function buildSixSecondCandidates(durationsMs: readonly number[]) {
+  const items: EditDecision["items"][number][] = [];
+  durationsMs.forEach((duration, slot) => {
+    let start = 0;
+    let index = 1;
+    while (start < duration) {
+      const end = Math.min(duration, start + 6000);
+      items.push({
+        id: `v${slot}-${start}`,
+        kind: "scene",
+        slot,
+        startMs: start,
+        endMs: end,
+        frameMs: Math.floor((start + end) / 2),
+        label: `素材 ${slot + 1} · 镜头 ${index}`,
+        reason: slot === 2 ? "画面与前段相似，可按需恢复" : slot === 3 && start >= 12000 ? "结尾静止留白，建议去掉" : "构图稳定，保留原声",
+        locked: false,
+      });
+      start = end;
+      index++;
+    }
+  });
+  return items as EditDecision["items"];
+}
+
 function previewEdit(sample: string): EditJob {
   if (editSample) return editSample;
   const speech = sample === "speech";
-  const sources = (speech ? ["trail"] : ["trail", "coffee"]).map(name => ({
-    ref: { artifactId: `art-${name}-video`, revisionId: `rev-${name}-video-1` }, name: name === "trail" ? "山径" : "咖啡",
-    durationMs: 6000, blobId: `preview-blob-${name}-video`, previewBlobId: `preview-blob-${name}-video`, digest: previewDigest(name), hasAudio: true,
+  if (speech) {
+    const sources = [{
+      ref: { artifactId: "art-trail-video", revisionId: "rev-trail-video-1" },
+      name: "山径口播.mp4",
+      durationMs: 6000,
+      blobId: "preview-blob-trail-video",
+      previewBlobId: "preview-blob-trail-video",
+      digest: previewDigest("trail"),
+      hasAudio: true,
+      width: 1280,
+      height: 720,
+    }] as EditJob["sources"];
+    const plan: EditDecision = {
+      revision: 1,
+      plan: { artifactId: "preview-plan", revisionId: "preview-v1" },
+      durationMs: 4000,
+      summary: "交互示例，选段与台词均为演示数据，不产生制作或费用。",
+      order: ["a", "c"],
+      semantic: false,
+      captions: [],
+      canvas: "auto",
+      items: [
+        { id: "a", kind: "speech", slot: 0, startMs: 0, endMs: 2000, label: "我们沿山径出发。", reason: "保留开场", locked: true },
+        { id: "b", kind: "pause", slot: 0, startMs: 2000, endMs: 4000, label: "停顿", reason: "可恢复", locked: false },
+        { id: "c", kind: "speech", slot: 0, startMs: 4000, endMs: 6000, label: "不必赶路。", reason: "保留结尾", locked: false },
+      ],
+    };
+    previewVersions.push(plan);
+    editSample = {
+      id: "preview-cut",
+      revision: 1,
+      workId: "work-trail-teaser",
+      mode: "speech",
+      sources,
+      goal: "模拟 · 保留口播结论",
+      targetMs: 12000,
+      state: "ready",
+      stage: "等待确认选段",
+      decision: plan,
+      createdAt: SEED_TIME,
+      updatedAt: SEED_TIME,
+    };
+    return editSample;
+  }
+
+  // V1 固定四源 B0 夹具：10s / 15s / 15s / 15s（共 55s），按 6s 分窗产生 2/3/3/3 = 11 个候选；
+  // 当前精选版保留 7 个候选（合并为 3 个连续镜头 10s / 15s / 12s = 37s），targetMs = 120000，历史 v1 保留 55s。
+  const durations = [10000, 15000, 15000, 15000] as const;
+  const blobIds = [
+    "preview-blob-trail-video",
+    "preview-blob-coffee-video",
+    "preview-blob-trail-video",
+    "preview-blob-coffee-video",
+  ] as const;
+  const sources = durations.map((durationMs, index) => ({
+    ref: { artifactId: `art-sample-s${index + 1}`, revisionId: `rev-sample-s${index + 1}-1` },
+    name: `S${index + 1}.mp4`,
+    durationMs,
+    blobId: blobIds[index]!,
+    previewBlobId: blobIds[index]!,
+    digest: previewDigest(`sample-s${index + 1}`),
+    hasAudio: true,
+    width: 720,
+    height: 1280,
   })) as EditJob["sources"];
-  const plan: EditDecision = { revision: 1, plan: { artifactId: "preview-plan", revisionId: "preview-v1" }, durationMs: 4000,
-    summary: "交互示例，选段与台词均为演示数据，不产生制作或费用。", order: ["a", "c"], semantic: false, captions: [], items: [
-      { id: "a", kind: speech ? "speech" : "scene", slot: 0, startMs: 0, endMs: 2000, label: speech ? "我们沿山径出发" : "开场", reason: "保留开场", locked: true },
-      { id: "b", kind: speech ? "pause" : "scene", slot: 0, startMs: 2000, endMs: 4000, label: speech ? "停顿" : "备选", reason: "可恢复", locked: false },
-      { id: "c", kind: speech ? "speech" : "scene", slot: speech ? 0 : 1, startMs: 4000, endMs: 6000, label: speech ? "不必赶路" : "收尾", reason: "保留结尾", locked: false },
-    ] };
-  previewVersions.push(plan);
-  if (sample === "history") previewVersions.push({ ...plan, revision: 2, order: ["a", "b", "c"], durationMs: 6000 });
-  editSample = { id: "preview-cut", revision: 1, workId: "work-trail-teaser", mode: speech ? "speech" : "highlights", sources,
-    goal: "模拟 · " + (speech ? "保留口播结论" : "调整镜头与节奏"),
-    targetMs: 12000, state: sample === "failure" ? "failed" : "ready",
-    stage: sample === "failure" ? "模拟分析失败，原件未改" : "模拟建议", decision: previewVersions.at(-1)!,
-    createdAt: SEED_TIME, updatedAt: SEED_TIME };
+  const items = buildSixSecondCandidates(durations);
+  const allOrder = items.map(item => item.id);
+  const b0Order = items.filter(item => item.slot < 2 || (item.slot === 3 && item.endMs <= 12000)).map(item => item.id);
+  const v1: EditDecision = {
+    revision: 1,
+    plan: { artifactId: "preview-plan", revisionId: "preview-v1" },
+    durationMs: 55000,
+    summary: "本地初筛完整保留全部四段素材，共 55 秒。",
+    order: allOrder,
+    semantic: false,
+    captions: [],
+    canvas: "auto",
+    items,
+  };
+  const v2: EditDecision = {
+    ...v1,
+    revision: 2,
+    plan: { artifactId: "preview-plan", revisionId: "preview-v2" },
+    summary: "第二版调整顺序，仍保留 55 秒。",
+  };
+  const v3: EditDecision = {
+    ...v1,
+    revision: 3,
+    plan: { artifactId: "preview-plan", revisionId: "preview-v3" },
+    durationMs: 37000,
+    order: b0Order,
+    summary: "去掉了素材 3 的 15 秒，以及素材 4 最后 3 秒。",
+  };
+  if (sample === "history" || sample === "submitted" || sample === "submitted-multi") {
+    previewVersions.push(v1, v2, v3);
+  } else {
+    previewVersions.push({ ...v3, revision: 1, plan: { artifactId: "preview-plan", revisionId: "preview-v1" } });
+  }
+  const submitted = sample === "submitted" || sample === "submitted-multi";
+  editSample = {
+    id: "preview-cut",
+    revision: previewVersions.length,
+    workId: "work-trail-teaser",
+    mode: "highlights",
+    sources,
+    goal: "剪得紧凑些，保留原声",
+    targetMs: 120000,
+    state: sample === "failure" ? "failed" : submitted ? "submitted" : "ready",
+    stage: sample === "failure" ? "模拟分析失败，原件未改" : submitted ? "已确认，正在剪辑" : "等待确认选段",
+    ...(submitted ? { runId: sample === "submitted-multi" ? "run-edit-multi" : "run-edit-succeeded" } : {}),
+    decision: previewVersions.at(-1)!,
+    createdAt: SEED_TIME,
+    updatedAt: SEED_TIME,
+  };
   return editSample;
 }
 
@@ -2350,13 +2558,61 @@ function route(method: string, url: string, body: unknown): RouteResult | null {
     if (method === "POST") {
       const command = body as EditCommand;
       if (command.action === "confirm") return errorResult(400, "INVALID_INPUT", "原型仅演示改选，不会提交真实渲染。");
+      if (command.action === "derive" && job.decision) {
+        const sourceDecision = previewVersions[command.decisionRevision - 1] ?? job.decision;
+        const derived: EditJob = {
+          ...structuredClone(job),
+          id: `${job.id}-derived`,
+          revision: 2,
+          state: "ready",
+          stage: "等待确认选段",
+          derivedFrom: {
+            jobId: job.id,
+            decisionRevision: sourceDecision.revision,
+            plan: sourceDecision.plan,
+            ...(job.runId ? { runId: job.runId } : {}),
+            baseVideo: command.baseVideo,
+            target: { groupId: "group-cut", itemId: "item-video" },
+          },
+          decision: {
+            ...structuredClone(sourceDecision),
+            revision: 1,
+            summary: `已从第 ${sourceDecision.revision} 版选段回到原片，保留全部未选片段与必留约束。`,
+          },
+        };
+        delete derived.runId;
+        delete derived.confirmedCaptions;
+        delete derived.confirmedMode;
+        delete derived.confirmedReview;
+        return ok(derived);
+      }
       if (command.action === "cancel") job.state = "cancelled";
-      if (command.action === "retry") job.state = "ready";
+      if (command.action === "retry" || command.action === "reopen") {
+        job.state = "ready";
+        job.stage = "等待确认选段";
+      }
+      if (command.action === "canvas" && job.decision) {
+        job.decision = { ...job.decision, revision: job.decision.revision + 1, canvas: command.canvas };
+        previewVersions.push(job.decision);
+      }
+      if (command.action === "split" && job.decision) {
+        const prior = job.decision;
+        const target = prior.items.find(item => item.id === command.candidateId);
+        if (target && command.atMs - target.startMs >= 250 && target.endMs - command.atMs >= 250) {
+          const left = { ...target, id: `v${target.slot}-${target.startMs}`, endMs: command.atMs, frameMs: Math.floor((target.startMs + command.atMs) / 2) };
+          const right = { ...target, id: `v${target.slot}-${command.atMs}`, startMs: command.atMs, frameMs: Math.floor((command.atMs + target.endMs) / 2) };
+          const items = prior.items.flatMap(item => (item === target ? [left, right] : [item])) as EditDecision["items"];
+          const order = prior.order.flatMap(id => (id === target.id ? [left.id, right.id] : [id]));
+          job.decision = { ...prior, revision: prior.revision + 1, items, order };
+          previewVersions.push(job.decision);
+        }
+      }
       if (command.action === "revise" && job.decision) {
         const prior = job.decision;
         const items = prior.items.map(item => ({ ...item, locked: command.locked.includes(item.id) })) as EditDecision["items"];
+        const byId = new Map(items.map(item => [item.id, item]));
         job.decision = { ...prior, revision: prior.revision + 1, items, order: command.order,
-          durationMs: items.reduce((ms, item) => ms + (command.order.includes(item.id) ? item.endMs - item.startMs : 0), 0) };
+          durationMs: command.order.reduce((ms, id) => { const item = byId.get(id); return ms + (item ? item.endMs - item.startMs : 0); }, 0) };
         previewVersions.push(job.decision);
       }
       job.revision++;

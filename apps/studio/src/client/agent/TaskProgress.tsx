@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Clock3, Square, TriangleAlert, WifiOff } from "lucide-react";
-import type { ContextStatus, Message, RequestProgress, Run, Work } from "../../shared/agent/generated/contracts.js";
+import type { ContextStatus, EditJob, Message, RequestProgress, Run, Work } from "../../shared/agent/generated/contracts.js";
+import type { EditTaskEntry } from "./useEditSession.js";
 
 function elapsed(since: string, now: number): string {
   const seconds = Math.max(0, Math.floor((now - Date.parse(since)) / 1000));
@@ -16,8 +17,11 @@ export function ActivityIndicator({ label }: { label: string }) {
   </span>;
 }
 
-export function TaskProgress({ editStatus, onOpenEdit, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenChat }: {
-  editStatus?: string; onOpenEdit?: () => void; activeRequestId: string | null; messages: Message[]; progress: RequestProgress | null; runs: Run[]; works?: Work[];
+export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenChat }: {
+  editStatus?: string;
+  editEntries?: readonly EditTaskEntry[];
+  onOpenEdit?: (target?: { jobId: string; workId: string; state?: EditJob["state"] }) => void;
+  activeRequestId: string | null; messages: Message[]; progress: RequestProgress | null; runs: Run[]; works?: Work[];
   contextStatus?: ContextStatus | null; submission?: string | null;
   disconnected?: boolean; compact?: boolean; showIdle?: boolean; onStop: () => Promise<boolean>; onOpenRun: (runId: string) => void;
   onOpenWork: (workId: string) => void;
@@ -47,8 +51,24 @@ export function TaskProgress({ editStatus, onOpenEdit, submission, activeRequest
       <ActivityIndicator label={submission} /><span role="status">{submission}</span>
     </section>;
     if (disconnected) return <span className="agent-quiet-state" role="status"><WifiOff />进展暂未同步</span>;
+    if (editEntries && editEntries.length > 0) {
+      if (editEntries.length === 1) {
+        const entry = editEntries[0]!;
+        return <div className="agent-edit-status"><span role="status">{entry.label}</span>
+          {onOpenEdit && <button type="button" onClick={() => onOpenEdit({ jobId: entry.jobId, workId: entry.workId, state: entry.state })}>{entry.actionLabel}<ChevronRight aria-hidden="true" /></button>}
+        </div>;
+      }
+      return <div className="agent-edit-status">
+        <span role="status">{editStatus || `${editEntries.length} 项剪辑任务`}</span>
+        {onOpenEdit && editEntries.map(entry => (
+          <button key={entry.jobId} type="button" onClick={() => onOpenEdit({ jobId: entry.jobId, workId: entry.workId, state: entry.state })}>
+            {entry.workTitle} · {entry.actionLabel}<ChevronRight aria-hidden="true" />
+          </button>
+        ))}
+      </div>;
+    }
     if (editStatus) return <div className="agent-edit-status"><span role="status">{editStatus}</span>
-      {editStatus === "选段等待确认" && onOpenEdit && <button type="button" onClick={onOpenEdit}>查看选段<ChevronRight aria-hidden="true" /></button>}
+      {editStatus === "选段等待确认" && onOpenEdit && <button type="button" onClick={() => onOpenEdit()}>查看选段<ChevronRight aria-hidden="true" /></button>}
     </div>;
     const latest = messages.filter(message => message.role === "user" && message.requestId).at(-1);
     return latest && (latest.state === "failed" || latest.state === "stopped")

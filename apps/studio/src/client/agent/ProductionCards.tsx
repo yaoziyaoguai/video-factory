@@ -1229,7 +1229,20 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
         <ProposalPrice proposal={proposal} /><ProposalScope simulated={proposal.priceDisclosure.startsWith("【模拟报价】")} spec={proposal.spec} audioSummary={proposal.audioSummary} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpen} />
       </details> : <p>原提案暂不可读。<button type="button" onClick={onRetry}>重试读取</button></p>) : null}
     <div className="agent-production-actions">
-      {run.outputRevisions.map((ref, index) => <button type="button" key={ref.revisionId} onClick={() => onOpen(ref.artifactId, ref.revisionId)}>查看{run.outputRevisions.length > 1 ? `产出 ${index + 1}` : "产出"}</button>)}
+      {run.outputRevisions.map((ref, index) => {
+        const artifact = artifacts?.find(item => item.id === ref.artifactId);
+        const rev = revisions?.[`${ref.artifactId}:${ref.revisionId}`];
+        const isVideo = artifact?.kind === "video" || (rev?.content.format === "media" && rev.content.mimeType.startsWith("video/"));
+        const versionTag = rev ? ` v${rev.revisionNumber}` : "";
+        const label = run.outputRevisions.length > 1
+          ? artifact
+            ? `查看${isVideo ? "成片视频" : artifact.title}${versionTag}`
+            : `查看产出 ${index + 1}`
+          : isVideo
+            ? `播放成片${versionTag}`
+            : "查看产出";
+        return <button type="button" key={`${ref.artifactId}:${ref.revisionId}`} onClick={() => onOpen(ref.artifactId, ref.revisionId)}>{label}</button>;
+      })}
       {!runEnded(run.state) ? <button type="button" disabled={run.state === "cancel_requested"} onClick={() => onCancel(run)}>停止制作</button> : null}
     </div>
   </div>;

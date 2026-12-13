@@ -44,11 +44,49 @@ function RemoveUpload({ name, onRemove, cancel = false }: { name: string; onRemo
   return <button type="button" className="agent-upload-remove" aria-label={label} title={label} onClick={onRemove}><X /></button>;
 }
 
-function uploadingDetail(job: PendingUpload): string {
-  if (job.progress === 1) return "已传输，正在检查素材";
-  if (job.progress === null) return "正在上传";
-  const parts = [`正在上传 ${Math.floor(job.progress * 100)}%`];
+function confirmedBytesLabel(job: PendingUpload): string | null {
   const total = job.totalBytes ?? job.file.size;
+  if (total <= 0 || typeof job.confirmedBytes !== "number") return null;
+  return `已确认 ${formatBytes(job.confirmedBytes)} / ${formatBytes(total)}`;
+}
+
+function uploadingDetail(job: PendingUpload): string {
+  if (job.stage === "stored") return "已入库";
+  if (job.stage === "verifying" || job.progress === 1) return "已传输，正在检查素材";
+  if (job.stage === "preparing") return "准备上传 · 正在建立会话";
+  const total = job.totalBytes ?? job.file.size;
+  const confirmed = confirmedBytesLabel(job);
+  if (job.stage === "reconciling") {
+    return ["核对已存分片中", confirmed].filter(Boolean).join(" · ");
+  }
+  if (job.stage === "retrying") {
+    const label = job.retryingChunk && job.totalChunks
+      ? `正在重试第 ${job.retryingChunk}/${job.totalChunks} 片`
+      : "正在重试分片";
+    return [label, confirmed].filter(Boolean).join(" · ");
+  }
+  if (job.stage === "awaiting_receipt") {
+    return ["已发待确认", confirmed].filter(Boolean).join(" · ");
+  }
+  if (job.progress === null) return "正在上传";
+  if (typeof job.confirmedBytes === "number") {
+    const pct = total > 0 ? Math.floor((job.confirmedBytes / total) * 100) : 0;
+    const parts = [`正在发送 ${pct}%`];
+    if (confirmed) parts.push(confirmed);
+    if (typeof job.inFlightBytes === "number" && job.inFlightBytes > 0) {
+      parts.push(`在途暂估 ${formatBytes(job.inFlightBytes)}`);
+    }
+    if (typeof job.bytesPerSecond === "number" && job.bytesPerSecond > 0) {
+      parts.push(formatSpeed(job.bytesPerSecond));
+      const remaining = Math.max(0, total - job.confirmedBytes - (job.inFlightBytes ?? 0));
+      if (remaining > 0) {
+        const eta = formatEta(remaining / job.bytesPerSecond);
+        if (eta) parts.push(eta);
+      }
+    }
+    return parts.join(" · ");
+  }
+  const parts = [`正在上传 ${Math.floor(job.progress * 100)}%`];
   if (total > 0 && typeof job.loadedBytes === "number") {
     parts.push(`${formatBytes(job.loadedBytes)} / ${formatBytes(total)}`);
   }
@@ -71,20 +109,27 @@ function PendingChip({ job, onRemove }: { job: PendingUpload; onRemove: () => vo
     return () => URL.revokeObjectURL(url);
   }, [job.file]);
   const sending = job.phase === "uploading" || job.phase === "queued";
-  const detail = job.phase === "failed" ? job.error! : job.phase === "selected" ? formatBytes(job.file.size)
-    : job.phase === "queued" ? "等待上传" : uploadingDetail(job);
+  const detail = job.phase === "failed"
+    ? job.error!
+    : job.phase === "selected"
+      ? formatBytes(job.file.size)
+      : job.phase === "queued"
+        ? (job.stage === "preparing" ? "准备上传 · 正在校验文件" : "等待上传")
+        : uploadingDetail(job);
+  const announce = job.phase === "failed" || job.progress === 1 || job.stage === "reconciling" || job.stage === "retrying" || job.stage === "verifying";
   const showSlowHint = job.phase === "uploading"
     && job.progress !== 1
+    && job.stage !== "verifying"
     && job.file.size >= SLOW_UPLOAD_BYTES_THRESHOLD
     && typeof job.startedAt === "number"
     && Date.now() - job.startedAt >= SLOW_UPLOAD_ELAPSED_MS
     && typeof job.bytesPerSecond === "number"
     && job.bytesPerSecond > 0
     && job.bytesPerSecond < SLOW_UPLOAD_SPEED_BPS;
-  return <li data-upload-state={job.phase}><div className="agent-upload-chip">
-    <ChipBody name={job.file.name} type={job.file.type} thumbnail={thumbnail} detail={detail} announce={job.phase === "failed" || job.progress === 1} />
+  return <li data-upload-state={job.phase} data-upload-stage={job.stage}><div className="agent-upload-chip">
+    <ChipBody name={job.file.name} type={job.file.type} thumbnail={thumbnail} detail={detail} announce={announce} />
     <RemoveUpload name={job.file.name} cancel={sending} onRemove={onRemove} /></div>
-    {job.phase === "uploading" && job.progress !== 1 ? <progress value={job.progress ?? undefined} max={1} aria-label={`${job.file.name} 上传进度`} /> : null}
+    {job.phase === "uploading" && job.progress !== 1 && job.stage !== "verifying" ? <progress value={job.progress ?? undefined} max={1} aria-label={`${job.file.name} 上传进度`} /> : null}
     {showSlowHint ? <p className="agent-upload-slow-hint" role="status">上传速度偏慢，如开启了系统代理，建议将当前域名加入直连规则。</p> : null}
   </li>;
 }
@@ -132,7 +177,7 @@ export function UploadChips({ attachments = [], pending = [], recovering = [], r
       const { source, facts, mimeType, blobId, durationMs } = attachment;
       const thumb = facts.firstFrame ? blobUrl(facts.firstFrame.blobId) : mimeType.startsWith("image/") ? blobUrl(blobId) : null;
       const detail = [facts.width && facts.height ? `${facts.width}×${facts.height}` : null,
-        durationMs === null ? null : durationMs < 60000 ? `${durationMs / 1000} 秒` : mediaDuration(durationMs), formatBytes(facts.sizeBytes)].filter(Boolean).join(" · ");
+        durationMs === null ? null : durationMs < 60000 ? `${durationMs / 1000} 秒` : mediaDuration(durationMs), formatBytes(facts.sizeBytes), onConfirm ? "已入库" : null].filter(Boolean).join(" · ");
       const name = displayName(attachment);
       const body = <ChipBody type={mimeType} thumbnail={thumb} name={name} detail={detail} />;
       return <li key={source.revisionId} data-upload-state="ready"><div className="agent-upload-chip">

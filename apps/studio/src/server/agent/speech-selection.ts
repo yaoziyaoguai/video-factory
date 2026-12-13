@@ -54,7 +54,16 @@ export function speechSelection(job: EditJob, items: EditCandidate[], requiremen
   const keep = new Set(items.filter(c => c.kind !== "pause" || c.locked).map(c => c.id));
   for (const c of items) {
     c.risks = risksFor(c);
-    if (c.risks.length && !c.reviewHint) c.reviewHint = c.risks.includes("correction") ? "correction" : "fact";
+    if (c.risks.length && !c.reviewHint) {
+      c.reviewHint = c.risks.includes("low_confidence")
+        ? "low_confidence"
+        : c.risks.includes("correction")
+          ? "correction"
+          : "fact";
+    }
+    if (c.risks.includes("low_confidence") && !c.reason.includes("回听")) {
+      c.reason = `听不清或可信度低（来源 ${c.slot + 1} · ${(c.startMs / 1000).toFixed(1)}–${(c.endMs / 1000).toFixed(1)} 秒），请先校字再更新依据 · ` + c.reason;
+    }
     if (c.risks.includes("negation") && !c.reason.includes("否定")) c.reason = "核对否定、批准对象和条件 · " + c.reason;
     if (c.risks.includes("number") && !c.reason.includes("数字")) c.reason = "回听数字与单位 · " + c.reason;
     if (c.risks.includes("tail")) c.reason = "疑似尾音，回听相邻整句";

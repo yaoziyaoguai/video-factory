@@ -1,0 +1,144 @@
+/* S1 设置页即时外壳样式：首帧导航提交即显示标题、返回对话与加载/失败恢复操作，零空白帧。
+   严格复用 frame-base.css 单源 Token，不引入任何硬编码色值。 */
+
+.agent-settings-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--frame-canvas);
+  padding: 32px 40px 56px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--frame-line-strong) transparent;
+}
+.agent-settings-content { max-width: 1080px; margin: 0 auto; }
+.agent-settings-page[data-page="library"] .agent-settings-content { width: 100%; max-width: 1480px; }
+
+.agent-settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--frame-line);
+  padding: 4px 0 18px;
+  margin-bottom: 24px;
+}
+.agent-settings-heading h1 {
+  font: 700 clamp(22px, 2vw, 28px)/1.25 var(--font-editorial);
+  letter-spacing: -0.025em;
+  color: var(--frame-ink);
+}
+.agent-root .agent-settings-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--frame-line-strong);
+  background: var(--frame-surface);
+  padding: 6px 13px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--frame-ink);
+}
+.agent-root .agent-settings-back:hover { background: var(--frame-soft); }
+.agent-settings-back svg { width: 14px; height: 14px; }
+
+.agent-settings-shell-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 22px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-lg);
+  background: var(--frame-surface);
+  color: var(--frame-muted);
+  font-size: 13px;
+}
+.agent-settings-spinner {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--frame-accent);
+  animation: agent-settings-spin 900ms linear infinite;
+}
+@keyframes agent-settings-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-settings-spinner { animation: none; }
+}
+
+.agent-settings-shell-error {
+  display: grid;
+  gap: 14px;
+  padding: 20px 22px;
+  border: 1px solid var(--frame-danger-border);
+  border-radius: var(--radius-lg);
+  background: var(--frame-danger-tint);
+  color: var(--frame-danger);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.agent-settings-shell-error p { margin: 0; }
+.agent-settings-shell-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.agent-settings-empty {
+  text-align: center;
+  padding: 40px 24px;
+  color: var(--frame-muted);
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-lg);
+  background: var(--frame-surface);
+  box-shadow: var(--frame-top-highlight);
+  margin-top: 22px;
+}
+.agent-settings-empty > svg { width: 28px; height: 28px; margin-bottom: 14px; color: var(--frame-muted); }
+.agent-settings-empty h3 { font-size: 15.5px; font-weight: 650; color: var(--frame-ink); margin-bottom: 8px; }
+.agent-settings-empty p { font-size: 12.5px; color: var(--frame-muted); margin-bottom: 16px; }
+
+.agent-root .agent-secondary-button {
+  background: var(--frame-soft);
+  border: 1px solid var(--frame-line-strong);
+  color: var(--frame-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 7px 13px;
+  border-radius: var(--radius-sm);
+}
+.agent-root .agent-secondary-button:hover:not(:disabled) { background: var(--frame-active); }
+.agent-root .agent-primary-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  border: 1px solid var(--frame-cta-bg);
+  font-size: 12.5px;
+  font-weight: 650;
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+}
+.agent-root .agent-primary-button:hover:not(:disabled) {
+  background: var(--frame-cta-hover);
+  color: var(--frame-cta-ink);
+}
+.agent-root .agent-primary-button:disabled {
+  background: var(--frame-disabled-bg);
+  border-color: var(--frame-line);
+  color: var(--frame-disabled-ink);
+  opacity: 1;
+}
+
+@media (max-width: 1180px) {
+  .agent-settings-page { padding: 24px; }
+}
+@media (max-width: 640px) {
+  .agent-settings-page { padding: 18px 14px 36px; }
+  .agent-settings-heading { flex-wrap: wrap; padding: 4px 0 14px; margin-bottom: 16px; }
+  .agent-settings-shell-actions button { min-height: 44px; }
+}

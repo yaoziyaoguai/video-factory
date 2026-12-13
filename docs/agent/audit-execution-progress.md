@@ -1,5 +1,44 @@
 # 帧间审计执行台账
 
+## 2026-12-13 · 剪辑工作台、分片上传、设置即时响应与回原片续改联合修复（未上线）
+
+执行团队基于本机工作树 `23e52d1` 完成 E1/E2/U1/S1/E3a/E3b 和 V1。发布分支从远端 `cf3318b` 提取本次改动，排除了本机另一项备份保留策略变更。本节记录发布前的隔离验收，实际发布状态以对应提交的 CI/CD 和公网健康检查为准。
+
+| 单元 | 本轮落地改动与修复要点 |
+| --- | --- |
+| E1 · 选段导航与成片直达 | 未确认阶段收敛为统一主方案入口与工作区视图；窄屏打开剪辑工作区不主动展开聊天抽屉或唤起输入键盘，多跳查看历史/最新版后点「返回对话」仍恢复原抽屉、滚动位置与草稿。同作品多版成片按修订号与时长区分（如 `v1 · 37 秒` / `v2 · 52 秒`）；「播放成片」一键直达对应成片，「继续修改」直达可操作调整区（`继续修改当前成片` / `旧版成片续改`）且绝不代为派生，同时暂停隐藏态 `WorkCenter` 媒体并保留原草稿。 |
+| E2 · 连续代理预演与真实核对 | 新增 `EditProxyPlayer` 按合并后的连续物理段顺序切换预演，按成片总时长与分段展示进度，正文不暴露原始候选 ID；核对计数与文案严格按真实分析依据生成（仅口播/转写路径提示「识音存疑」，非口播实拍显示画面/边界复核，不再把内部候选窗或未入选素材虚计为「11 处识音存疑」）。修正 390×844 紧凑布局与片段标签横向滚动（`素材 1 / 2 / 4` 不截断），并修复「听原片前后」期间经对话触发改选后自动退出时双轨 `video` 偶发黑屏（`currentSrc` 立即重绑就绪）。 |
+| U1 · 分片上传会话、弱网收敛与 U1.6 代理检查 | 客户端实现按文件 7 阶段真实反馈与未知回执先向服务端核对（`POST /upload-sessions`）再决定补片；移除 `xhr.onerror` 的 `hadProgress` 门槛，未知网络默认保守 `1 MiB × 1` 起步并按真实端到端 HTTP `200` 回执吞吐与物理下限计算有界超时（不受本地 `xhr.upload` 缓冲进度误导）；服务端连接断开即清理 `.tmp` 残片；严格区分卸载/暂停/`resume` 与显式用户取消（仅显式取消发 `DELETE /upload-sessions/:id`）。`deploy/nginx/video.wangjinkun333.me.conf` 模板补齐 `/upload-sessions(?:/.*)?`；`scripts/deploy-frame.sh` 升级为按 Nginx 优先级与 `server` 继承只读核对 5 条探针（`sse_events`、`upload_legacy`、`upload_init`、`upload_chunk_put`、`upload_complete`），仅输出结构化诊断且零原始配置/请求头泄露。 |
+| S1 · 设置页即时响应与并发读去重 | 新增 `FrameSettingsHost`、`settings-loader.ts`、`settings-reads.ts` 与拆分样式，首帧导航提交即渲染可见可聚焦页头、`返回对话` 与加载态（消除 `fallback={null}` 空白帧），失败清槽支持「重试加载」与「回到原对话」；拆出 `WorkLibrary` 与 `TeamSettings` 避免进模型页拉取作品库代码，空闲及悬停/聚焦/触摸温和预热模块。按「会话 × 权限 × 资源 × 代次」合并重叠 GET，写操作/换账号/401/权限变化立即失效，绝不缓存密钥或自动试连供应商。慢 `bootstrap` 期间严格默认拒绝「工作空间管理」入口并等待权限就绪再发敏感读取；乱序到达导致令牌失效时自动按新作用域重读，不卡骨架屏。 |
+| E3a · 回到原片调整与续版边界 | 契约新增 `EditCommand.derive`、`EditJob.derivedFrom` 与 `ToolEditVideo` `read.revision`。已提交选段与历史成片保持只读，「回到原片调整」派生新草稿并保留未入选原片与硬性必留约束、重置外发/字幕/回听许可；续版绑定原视频事项 `baseRevisionId`（同 `artifactId` 升版，不重复建组、不改写旧任务/旧成片/已定稿引用），并处理字幕校对漂移告警、`cancelled` 任务不锁死待确认循环、以及 `v2` 后续二剪/混音后按历史 `v1` 重开选段的明确提示。 |
+| E3b · 选段质量与事实保全 | 实拍本地初筛在服务端单趟本地扫描 8 kHz 音频包络（不外发），避免固定机位不同台词被仅凭画面相似整段删除，过滤纯音/尾帧填充导致的无依据 `low_confidence` 刷屏，不默认加淡化/抹平背景声或固定裁剪比例；`highlights` 外发代理帧严格排除音频、转写与私密文件名，并采用中性的候选级说明文案（避免落入「查看删减」时与「已保留」自相矛盾）。口播增强跨 6 秒否定依赖、金额/否定冲突识别、听不清不编造与软/烧录字幕回归。 |
+
+### 代码冻结后的定向验证与完整测试
+
+工具链：`Node v22.23.5`、完整版 `FFmpeg 7.1`（含 `ass`/`subtitles`/`drawtext`，位于 `.local/edits/full-ffmpeg/bin`）、`ffprobe 9.0.1`、固定解释器 `.local/edits/asr/bin/python3`（`jsonschema 4.25.1`）、系统 Chrome（Playwright 驱动）。证据与原始日志保存在本地会话证据目录，不随 Git 提交。
+
+| 检查项 | 退出码 | 核心实测结果与范围说明 |
+| --- | ---: | --- |
+| `npm run contracts:check` | `0` | 293 个 Schema、74 个操作、正反例夹具离线核对通过。 |
+| `.local/edits/asr/bin/python3 contracts/agent/v1/verify-openapi.py` | `0` | `python-jsonschema 4.25.1`，`valid=true, rejectsMissingInfo=true, errors=[]`。 |
+| `npm run --workspace @video-factory/studio typecheck` | `0` | 服务端与客户端 TypeScript 均 0 错误。 |
+| `npm run --workspace @video-factory/studio build` | `0` | 32 个构建产物（原始 `1,184,129 B` / Brotli `301,996 B` / gzip `349,645 B`）；`FrameSettings` 块不再静态引入 `WorkLibrary` 或 `TeamSettings`。 |
+| `retry-check.mjs --verify` / `cancel-check.mjs --verify` | `0` / `0` | 修前 B0 基线均退出 `1`（分别暴露 `4,194,304 B` 重复 PUT 与底层 `ENOENT`）；修后 `probes=2, completes=1, repeatedBytes=0`，以及 `afterInFlightCancel=NOT_FOUND, sessionRemains=false`。 |
+| `offline-check.mjs`（B0 `S1..S4.mp4` 合成样例） | `0` | 分片上传 `[2,4,4,3]`，本地初筛 11 候选、**初选时长 24 秒**（较 B0 基线 18 秒减少误删）；按手选 7 段经真实 FFmpeg 7.1 渲染 **37.0 秒** H.264+AAC（`720×1280`，370 个视频标记与 6 处 330/440/660 Hz 音频标记校验通过）。 |
+| 定向 Vitest（10 个测试文件） | `0` | `10/10` 文件、`111/111` 通过（含上传会话、弱网、U1 卸载/取消分离、S1 延迟/权限/乱序、E1/E2/E3a 与媒体工具）；另单独验证 `agent-workbench.test.tsx` `162/162` 通过、9 个设置/作品库/团队套件 `93/93` 通过。 |
+| 定向 `node:test`（7 个测试文件）+ 烧录字幕专项 | `0` / `0` | `86/86` 通过（含 `agent-upload-sessions`、`agent-deploy-nginx-check` 5/5、`agent-edit-review`、`agent-source-edits`、`agent-edit-e3a`、`agent-edit-quality` 12/12、`agent-static-contracts` 14/14）；`FRAME_TEST_CAPTION_MODE=burn_in` `agent-subtitle-remix.test.ts` `2/2` 通过（真实 `libass` 烧录）。 |
+| `v1-browser-workbench.mjs`（真实 Chrome + 构建产物 + FFmpeg 7.1） | `0` | 零 `pageErrors`；1440×844 下无原始候选 ID 泄露、显示 `建议核对 3 处（画面复核）`（零「识音存疑」与零「11 处」）、确认前 `runs=0`、6 处时间点 canvas RGB 与 `currentTime` 偏差 `0.000 s`、10 s 切 S2 单轨播放、37 s 正常收尾、「听原片前后」期间外部改选退出无黑屏（`readyState=4`）。390×844 深/浅色首屏「播放」（`bottom=422`）、覆层播控（`375`）、进度条（`450`）与「调整片段」（`630`）均在底栏（`navTop=788`）上方且命中通过，3 枚片段标签 `71===71` 无截断；768×844 平板竖屏播放与进度条（`bottom=654/644`）及片段标签（`74===74`）完整可见，动作栏位于 `y=828–860` **必要时需滚动后点击**（`tabletActionReachable=true`）。1440/390 单点「播放成片 · v1 · 37 秒」直达 `<video>` 无遮挡，200% 缩放键盘 Enter 通过。E3a 经 `v1`（37 秒）派生恢复 S3 产出同 `artifactId` `v2`（52 秒），点旧版「继续修改」提供两项显式路径且 0 自动派生，多跳返回恢复手机抽屉。 |
+| `v1-settings-latency.mjs` + `s1-chrome-bench.mjs`（真实 Chrome 空库离线） | `0` / `0` | 10 轮 `FrameSettings-*.js` 延迟 1.8 秒均 **0 空白帧**：页内单调时钟 `click→rAF` 为 `p50=7.3 ms / p75=9.4 ms / max=12.2 ms`（满足 `≤100 ms` 工程目标），V1 外层 Playwright `locator.click()+waitForSelector` 冷启动口径（含驱动与 IPC 开销）为 `p50=93.7 ms / p75=135.3 ms / max=156.2 ms`，主体就绪 `p75=1980.3 ms`。预热后主体 10 轮：页内回访 `p75=66.6 ms`（预热首访 `p75=96.2 ms`），V1 外层 `p50=55.5 ms / p75=80.1 ms / max=144.4 ms`（满足 `≤300 ms` 目标）。模块阻断失败后点击「重试加载」恢复通过（V1 与独立复核一致）；6 切快速切换 `modelGets=1`、`probeGets=0`、`workLibraryFetchedDuringModels=0`。 |
+| `v1-weaknet-upload.mjs`（可控限速代理 + CDP + 真实 Chrome） | `0` | 总上行 `100 KiB/s`、下行 `4 Mbps`、RTT `150 ms` 健康弱网传 S2（`13,730,874 B`，冷缓存 + 上传中 6 切设置页）：耗时 `140.2 s`、有效吞吐 `95.6 KiB/s`、`inits=1`、`putCount=14`、`duplicatePutBytes=0`、`stagingLeftovers=0`、草稿保留（独立复核 `slow.cjs` 同规格测得 `142.35 s`、`1` init、`14` 片、`0` 重复、`0` 漏片）。截断 200 回执与 Playwright `route.fetch()->200->route.abort('failed')` 均 `inits=2`、chunk 0 仅 `PUT` 1 次、`duplicatePutBytes=0`；中途取消 `deletes=1`、`stagingLeftovers=0`、`revivedAfterReload=0`。 |
+| 负责人独立检查 | `0` | `npm run perf:frame`、最终生产构建、类型检查、E3a 测试夹具更新后的专项复测与 `git diff --check` 通过。200 条历史消息下约 60 fps，最慢按键 2.02 ms。 |
+| 发布工作树本机 `npm test` 与同文件复测 | `1` / `0` | Python 101、前端 473、认证 9 项通过。服务端 711 项，704 通过、6 项按环境跳过、1 项超标。ISS-09 快照 P95 在并行负载下为 5.74 ms，超过 5 ms。隔离复测 `agent-db-indexes.test.ts` 原门槛通过，快照 P95 为 1.07 ms。完整提交仍由 CI 复跑。 |
+
+### 传输层边界、验收口径与待完成项
+
+- **HTTP/1.1 复用连接传输层限制（保留原始实测，不删故障记录）**：独立复测确认，在本地 **HTTP/1.1 复用长连接**上若代理未返回任何响应字节即裸断 socket，Chromium 网络栈（`ShouldResendRequest`）会在传输层静默重发该次 `PUT`（浏览器 `page.on('request')` 仅记录 1 次，代理侧收到 2 次同片 `PUT` 且无第 2 次 `init`）。这是 HTTP/1.1 协议与浏览器网络栈的固有行为，**不宣称“任何断连下绝对零重传”**；在模拟 **HTTPS/h2** 销毁单条 stream 或整条 h2 会话时，协议错误会上报给 JS，Frame 每次先执行 1 次 `init` 核对，已落盘 chunk 0 仅 `PUT` 1 次并完整合并。
+- **合成与规则测试已完成，真实质量待验**：本轮自动剪辑与浏览器渲染验证全部使用 B0 合成样例（`S1..S4.mp4`）、确定性夹具、本地规则与本地 FFmpeg 7.1，零付费模型调用、零私密素材外发；合成初选 24 秒与手选 7 段渲染 37 秒均不构成真实模型或真人实拍/口播盲评验收。
+- **验证边界**　手机视口使用 Chrome 模拟，未验证真机 iOS Safari。口播与实拍成片的实际质量还需要用获准的真实素材盲评。北京站点的分片请求缓冲规则需独立核验与回滚，应用镜像的部署结果不能代替站点检查。
+
 ## 2026-12-13 · 正式网页音乐回传
 
 正式对话生成一份音乐预览提案，显示余额与扣点未知。一次确认、一个侧车任务、同名歌曲回传，作品区可播放并下载。MP3 全量解码通过，48 kHz 双声道。目标 30 秒，返回完整曲目约 169.6 秒，确认卡和制作记录分别标注目标与实长。

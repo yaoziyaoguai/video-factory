@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Conversation, UploadReceipt } from "../../shared/agent/generated/contracts.js";
-import { agentApi, AgentApiError, type UploadProgressMetrics } from "./api.js";
+import { agentApi, AgentApiError, UPLOAD_PAUSE_ABORT_REASON, type UploadProgressMetrics, type UploadProgressStage } from "./api.js";
 import type { HashedUploadIntent, PendingUploadIntent } from "./draft-uploads.js";
 
 export interface PendingUpload {
@@ -8,8 +8,15 @@ export interface PendingUpload {
   owner: string;
   file: File;
   phase: "selected" | "queued" | "uploading" | "failed";
+  stage?: UploadProgressStage | undefined;
   progress: number | null;
   loadedBytes?: number | undefined;
+  confirmedBytes?: number | undefined;
+  inFlightBytes?: number | undefined;
+  confirmedChunks?: number | undefined;
+  totalChunks?: number | undefined;
+  retryingChunk?: number | undefined;
+  retryAttempt?: number | undefined;
   totalBytes?: number | undefined;
   bytesPerSecond?: number | null | undefined;
   startedAt?: number | undefined;
@@ -27,11 +34,27 @@ type OnConfirmBatch = (draftId: string, intents: PendingUploadIntent[]) => boole
 // File 只在当前页内存里；权利确认一整批后立刻保存元数据，摘要和回执再逐项补齐。
 export function useComposerUploads() {
   const jobs = useRef(new Map<string, PendingUpload>());
+  // 标记当前活跃 uploadFile 已绑定 abort->DELETE 清理器，避免取消时漏清或双发 DELETE。
+  const activeSessionBound = useRef(new Set<string>());
   const [entries, setEntries] = useState<PendingUpload[]>([]);
   const publish = () => setEntries([...jobs.current.values()]);
   const update = (id: string, patch: Partial<PendingUpload>) => {
     const job = jobs.current.get(id);
     if (job) { jobs.current.set(id, { ...job, ...patch }); publish(); }
+  };
+  const updateFor = (id: string, controller: AbortController, patch: Partial<PendingUpload>) => {
+    const job = jobs.current.get(id);
+    if (job && job.controller === controller && !controller.signal.aborted) {
+      jobs.current.set(id, { ...job, ...patch });
+      publish();
+    }
+  };
+  const deleteFor = (id: string, controller: AbortController) => {
+    const job = jobs.current.get(id);
+    if (job && job.controller === controller) {
+      jobs.current.delete(id);
+      publish();
+    }
   };
   const cleanupSession = (job: PendingUpload) => {
     if (job.uploadSession) {
@@ -40,21 +63,25 @@ export function useComposerUploads() {
   };
   useEffect(() => {
     const tasks = jobs.current;
+    const bound = activeSessionBound.current;
     return () => {
+      // 卸载/刷新仅暂停本地传输，绝不主动发送 DELETE 销毁服务端可续传断点；账号隔离由服务端 owner 校验与 TTL 保障。
       for (const job of tasks.values()) {
-        job.controller.abort();
-        if (job.phase === "failed") cleanupSession(job);
+        bound.delete(job.id);
+        job.controller.abort(UPLOAD_PAUSE_ABORT_REASON);
       }
       tasks.clear();
+      bound.clear();
     };
   }, []);
   const remove = (id: string) => {
     const job = jobs.current.get(id);
     if (job) {
-      const wasActive = job.phase === "uploading" || job.phase === "queued";
+      const managedByApi = activeSessionBound.current.has(id);
+      activeSessionBound.current.delete(id);
       job.controller.abort();
-      // 活跃上传由 abort 监听器发 DELETE；失败态监听器已卸下，移除时主动清理服务端分片目录。
-      if (!wasActive) cleanupSession(job);
+      // 活跃上传已绑定 uploadId 的由 abort 监听器发 DELETE；其余态（含失败重传未进会话前）主动清理服务端分片目录。
+      if (!managedByApi) cleanupSession(job);
       jobs.current.delete(id);
       publish();
     }
@@ -74,43 +101,71 @@ export function useComposerUploads() {
     confirmBatch?: OnConfirmBatch,
     onlyCommandId?: string,
   ) => {
-    const selection = [...jobs.current.values()].filter(job => job.owner === owner && (onlyCommandId === undefined || job.id === onlyCommandId));
-    if (!selection.length || selection.some(job => job.phase === "queued" || job.phase === "uploading")) return;
+    const initialSelection = [...jobs.current.values()].filter(job => job.owner === owner && (onlyCommandId === undefined || job.id === onlyCommandId));
+    if (!initialSelection.length || initialSelection.some(job => job.phase === "queued" || job.phase === "uploading")) return;
     const confirmedAt = Date.now();
     const metadata = (job: PendingUpload): PendingUploadIntent => ({
       commandId: job.id, fileName: job.file.name, mimeType: job.file.type || "application/octet-stream", sizeBytes: job.file.size,
       rights: "owned_or_licensed", createdAt: job.confirmedAt ?? confirmedAt,
     });
-    const choices = selection.filter(job => job.confirmedAt === null).map(metadata);
+    const choices = initialSelection.filter(job => job.confirmedAt === null).map(metadata);
     if (choices.length && confirmBatch?.(owner, choices) === false) return;
-    for (const job of selection) {
-      update(job.id, { confirmedAt: metadata(job).createdAt, phase: "queued", progress: null, loadedBytes: undefined,
-        totalBytes: job.file.size, bytesPerSecond: null, error: undefined });
+    const selection: PendingUpload[] = [];
+    for (const prev of initialSelection) {
+      // 每次启动/重试分配独立 AbortController，防止旧尝试迟到响应复活已取消或重选的任务。
+      const controller = prev.phase === "failed" ? new AbortController() : prev.controller;
+      const nextJob: PendingUpload = {
+        ...prev,
+        controller,
+        confirmedAt: metadata(prev).createdAt,
+        phase: "queued",
+        stage: undefined,
+        progress: null,
+        loadedBytes: undefined,
+        confirmedBytes: undefined,
+        inFlightBytes: undefined,
+        confirmedChunks: undefined,
+        totalChunks: undefined,
+        retryingChunk: undefined,
+        retryAttempt: undefined,
+        totalBytes: prev.file.size,
+        bytesPerSecond: null,
+        error: undefined,
+      };
+      jobs.current.set(prev.id, nextJob);
+      selection.push(nextJob);
     }
+    publish();
     const intents = new Map<string, HashedUploadIntent>();
     for (const job of selection) {
-      if (job.controller.signal.aborted) continue;
+      const { controller } = job;
+      if (controller.signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
+      updateFor(job.id, controller, { stage: "preparing" });
       try {
-        const digest = await agentApi.hashFile(job.file, job.controller.signal);
-        job.controller.signal.throwIfAborted();
+        const digest = await agentApi.hashFile(job.file, controller.signal);
+        controller.signal.throwIfAborted();
+        if (jobs.current.get(job.id)?.controller !== controller) continue;
         const intent = { ...metadata(job), digest,
           ...(job.expectedRevision !== undefined ? { expectedRevision: job.expectedRevision } : {}),
           ...(job.uploadSession ? { uploadId: job.uploadSession.uploadId } : {}),
         };
-        if (onIntent?.(job.owner, intent) === false) { jobs.current.delete(job.id); publish(); continue; }
+        if (onIntent?.(job.owner, intent) === false) { deleteFor(job.id, controller); continue; }
         intents.set(job.id, intent);
+        updateFor(job.id, controller, { stage: undefined });
       } catch (error) {
-        if (!job.controller.signal.aborted) update(job.id, { phase: "failed", error: (error as Error).message });
+        if (!controller.signal.aborted && jobs.current.get(job.id)?.controller === controller) {
+          updateFor(job.id, controller, { phase: "failed", stage: undefined, error: (error as Error).message });
+        }
       }
     }
-    if (!selection.some(job => intents.has(job.id) && !job.controller.signal.aborted)) return;
+    if (!selection.some(job => intents.has(job.id) && !job.controller.signal.aborted && jobs.current.get(job.id)?.controller === job.controller)) return;
     let conversation: Conversation;
     try {
       conversation = await getConversation();
     } catch (error) {
       for (const job of selection) {
-        if (job.controller.signal.aborted) continue;
-        update(job.id, { phase: "failed", error: (error as Error).message });
+        if (job.controller.signal.aborted || jobs.current.get(job.id)?.controller !== job.controller) continue;
+        updateFor(job.id, job.controller, { phase: "failed", stage: undefined, error: (error as Error).message });
         const intent = intents.get(job.id);
         if (intent) onIntent?.(job.owner, { ...intent, error: (error as Error).message });
       }
@@ -120,29 +175,42 @@ export function useComposerUploads() {
       for (const job of jobs.current.values()) if (job.owner === owner) update(job.id, { owner: conversation.id });
     }
     for (const [index, job] of selection.entries()) {
-      const { signal } = job.controller;
-      if (signal.aborted) continue;
+      const { controller } = job;
+      const { signal } = controller;
+      if (signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
       let intent = intents.get(job.id);
       if (!intent) continue;
       try {
         // 前件回执可能是历史记录，取消也可能发生在提交后。后件首次绑定版本时以服务端当前会话为准。
         // 已尝试的命令保留原版本，直到服务端明确拒绝该版本。
+        updateFor(job.id, controller, { phase: "uploading", stage: "preparing", startedAt: Date.now(), bytesPerSecond: null });
         const expectedRevision = job.expectedRevision ?? (index === 0
           ? conversation.revision
           : (await agentApi.readConversation(conversation.id, signal)).revision);
         signal.throwIfAborted();
+        if (jobs.current.get(job.id)?.controller !== controller) continue;
         let bound: HashedUploadIntent = { ...intent, expectedRevision };
         intent = bound;
-        if (onIntent?.(conversation.id, bound) === false) { jobs.current.delete(job.id); publish(); continue; }
-        update(job.id, { phase: "uploading", expectedRevision, startedAt: Date.now(), bytesPerSecond: null });
+        if (onIntent?.(conversation.id, bound) === false) { deleteFor(job.id, controller); continue; }
+        updateFor(job.id, controller, { phase: "uploading", stage: "preparing", expectedRevision, bytesPerSecond: null });
         const receipt = await agentApi.uploadFile(conversation.id, {
           commandId: job.id, expectedRevision, rights: bound.rights, file: job.file,
         }, signal, (progress, metrics?: UploadProgressMetrics) => {
-          if (signal.aborted) return;
-          update(job.id, {
+          if (signal.aborted || jobs.current.get(job.id)?.controller !== controller) return;
+          if (metrics?.uploadId) activeSessionBound.current.add(job.id);
+          else if (progress === 1) activeSessionBound.current.delete(job.id);
+          const nextStage: UploadProgressStage = metrics?.stage ?? (progress === 1 ? "verifying" : "sending");
+          updateFor(job.id, controller, {
             progress,
+            stage: nextStage,
             ...(metrics ? {
               loadedBytes: metrics.loadedBytes,
+              confirmedBytes: metrics.confirmedBytes,
+              inFlightBytes: metrics.inFlightBytes,
+              confirmedChunks: metrics.confirmedChunks,
+              totalChunks: metrics.totalChunks,
+              retryingChunk: metrics.retryingChunk,
+              retryAttempt: metrics.retryAttempt,
               totalBytes: metrics.totalBytes,
               bytesPerSecond: metrics.bytesPerSecond,
               ...(metrics.uploadId
@@ -158,15 +226,23 @@ export function useComposerUploads() {
             onIntent?.(conversation.id, bound);
           }
         });
-        if (signal.aborted) continue;
+        activeSessionBound.current.delete(job.id);
+        if (signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
         onReceipt(receipt, bound, conversation.id);
-        jobs.current.delete(job.id);
-        publish();
+        deleteFor(job.id, controller);
       } catch (error) {
-        if (!signal.aborted) {
+        activeSessionBound.current.delete(job.id);
+        if (!signal.aborted && jobs.current.get(job.id)?.controller === controller) {
           const staleRevision = error instanceof AgentApiError && error.payload.code === "STALE_REVISION";
-          update(job.id, { phase: "failed", bytesPerSecond: null, error: (error as Error).message,
-            ...(staleRevision ? { expectedRevision: undefined } : {}) });
+          updateFor(job.id, controller, {
+            phase: "failed",
+            stage: undefined,
+            bytesPerSecond: null,
+            retryingChunk: undefined,
+            retryAttempt: undefined,
+            error: (error as Error).message,
+            ...(staleRevision ? { expectedRevision: undefined } : {}),
+          });
           const { expectedRevision: _expectedRevision, ...unbound } = intent;
           onIntent?.(conversation.id, {
             ...(staleRevision ? unbound : intent),
@@ -185,6 +261,12 @@ export function useComposerUploads() {
     onReceipt: OnReceipt,
     onIntent: OnIntent,
   ) => {
+    const existing = jobs.current.get(intent.commandId);
+    if (existing) {
+      activeSessionBound.current.delete(intent.commandId);
+      // 替换旧尝试控制器仅中止旧传输，绝不发送 DELETE 以免晚到 DELETE 误杀即将续传的同一会话。
+      existing.controller.abort(UPLOAD_PAUSE_ABORT_REASON);
+    }
     jobs.current.set(intent.commandId, {
       id: intent.commandId, owner, file, phase: "selected", progress: null,
       expectedRevision: intent.expectedRevision,

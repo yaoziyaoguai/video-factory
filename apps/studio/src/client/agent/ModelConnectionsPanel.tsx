@@ -1,10 +1,16 @@
 import { providerAdapters } from "../../shared/agent/provider-capabilities.js";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { motion } from "motion/react";
 import { AudioLines, Check, ChevronDown, Cpu, Film, Image, KeyRound, Music, Plus, RefreshCw, Settings2, Trash2, X } from "lucide-react";
 import type { AvailableProviderModels, Bootstrap, ConnectionModel, ProviderConnection, ProviderConnectionSettings, SaveProviderConnection, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
 import type { FramePage } from "./frame-pages.js";
 import { agentApi, AgentApiError } from "./api.js";
+import {
+  getSettingsResourceGeneration,
+  invalidateSettingsResources,
+  isSettingsReadTokenCurrent,
+  startTrackedSettingsRead,
+} from "./settings-reads.js";
 
 // S3-01 模型页：按已认可 PreviewSettings 结构——每类一个“当前连接+具体型号”，
 // 选择器先连接再型号、应用才写库；备选管理与目录同步独立，同步只更新可选目录。
@@ -40,10 +46,12 @@ export function ModelConnectionsPanel({
   onCatalogRefresh,
   bootstrap = null,
   onPage,
+  visible = true,
 }: {
   onCatalogRefresh: () => Promise<void>;
   bootstrap?: Bootstrap | null | undefined;
   onPage?: ((page: FramePage) => void) | undefined;
+  visible?: boolean | undefined;
 }) {
   const [settings, setSettings] = useState<ProviderConnectionSettings | null>(null);
   const [error, setError] = useState("");
@@ -61,10 +69,38 @@ export function ModelConnectionsPanel({
   const [editing, setEditing] = useState<{ mode: "connection" | "model"; connectionId: string | null; modelId: string | null } | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const active = useRef(true);
+  const loadVersion = useRef(0);
+  const loadedToken = useRef<string | null>(null);
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
 
-  const load = async () => { setError(""); try { setSettings(await agentApi.readProviderConnections()); } catch { setError("配置读取失败，请重试。"); } };
-  useEffect(() => { void load(); }, []);
+  const load = useCallback(async (force = false) => {
+    const version = ++loadVersion.current;
+    const { token, promise } = startTrackedSettingsRead(
+      "model-connections",
+      () => agentApi.readProviderConnections(),
+      { force },
+    );
+    setError("");
+    try {
+      const next = await promise;
+      if (!active.current || version !== loadVersion.current || !isSettingsReadTokenCurrent("model-connections", token)) return;
+      loadedToken.current = token;
+      setSettings(next);
+    } catch {
+      if (!active.current || version !== loadVersion.current || !isSettingsReadTokenCurrent("model-connections", token)) return;
+      setError("配置读取失败，请重试。");
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  // 再次切回模型页时，仅在底层资源已因写操作或权限变化失效且无未保存弹窗时刷新，绝不覆盖未保存表单。
+  useEffect(() => {
+    if (!visible || editingRef.current) return;
+    if (loadedToken.current !== null && loadedToken.current !== getSettingsResourceGeneration("model-connections")) {
+      void load();
+    }
+  }, [visible, load]);
 
   const modelsOfKind = (connection: ProviderConnection): ConnectionModel[] => connection.models.filter(model => model.kind === kind);
   // Key 已不回传，可用连接按 credentialConfigured 判定；未启用或未就绪的连接单独保留入口，避免隐身死结。
@@ -95,11 +131,18 @@ export function ModelConnectionsPanel({
     if (!settings || busy) return false;
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, connection: draft };
     setBusy(true); setNotice("");
+    loadVersion.current += 1;
+    invalidateSettingsResources("model-connections");
     try {
       await agentApi.saveProviderConnection(body);
       if (!active.current) return false;
       setPending(null);
-      setSettings(await agentApi.readProviderConnections());
+      const version = ++loadVersion.current;
+      const refresh = startTrackedSettingsRead("model-connections", () => agentApi.readProviderConnections(), { force: true });
+      const fresh = await refresh.promise;
+      if (!active.current || version !== loadVersion.current || !isSettingsReadTokenCurrent("model-connections", refresh.token)) return true;
+      loadedToken.current = refresh.token;
+      setSettings(fresh);
       setNotice(note);
       try { await onCatalogRefresh(); } catch { setError("配置已保存，但工作台状态刷新失败，请刷新页面。"); }
       return true;
@@ -108,7 +151,12 @@ export function ModelConnectionsPanel({
       if (fault instanceof AgentApiError) {
         setPending(null);
         if (fault.payload.code === "STALE_REVISION") {
-          setSettings(await agentApi.readProviderConnections());
+          const version = ++loadVersion.current;
+          const refresh = startTrackedSettingsRead("model-connections", () => agentApi.readProviderConnections(), { force: true });
+          const fresh = await refresh.promise;
+          if (!active.current || version !== loadVersion.current || !isSettingsReadTokenCurrent("model-connections", refresh.token)) return false;
+          loadedToken.current = refresh.token;
+          setSettings(fresh);
           setNotice("配置已被其他页面修改，已重新读取最新状态；请再次操作。");
         } else setNotice(fault.payload.message);
       } else {
@@ -142,8 +190,10 @@ export function ModelConnectionsPanel({
     if (busy || kind !== "speech") return;
     setBusy(true); setNotice(""); setError("");
     try {
-      const edgeCurrent = await agentApi.readFreeServiceSettings("edge-tts");
+      const edgeCurrent = await startTrackedSettingsRead("service:edge-tts", () => agentApi.readFreeServiceSettings("edge-tts"), { force: true }).promise;
       if (edgeCurrent.serviceId !== "edge-tts") return;
+      loadVersion.current += 1;
+      invalidateSettingsResources("model-connections", "services-directory", "service:edge-tts");
       await agentApi.saveFreeServiceSettings("edge-tts", {
         commandId: agentApi.newCommandId(),
         expectedRevision: edgeCurrent.revision,
@@ -153,7 +203,12 @@ export function ModelConnectionsPanel({
       });
       if (!active.current) return;
       setPickModelId("");
-      setSettings(await agentApi.readProviderConnections());
+      const version = ++loadVersion.current;
+      const refresh = startTrackedSettingsRead("model-connections", () => agentApi.readProviderConnections(), { force: true });
+      const fresh = await refresh.promise;
+      if (!active.current || version !== loadVersion.current || !isSettingsReadTokenCurrent("model-connections", refresh.token)) return;
+      loadedToken.current = refresh.token;
+      setSettings(fresh);
       setNotice(
         makeDefault
           ? "当前新提案默认已切换到 Edge 免费配音；池内付费模型仍可按次选用。"
@@ -273,8 +328,8 @@ export function ModelConnectionsPanel({
       </button>)}
     </div>
     <div id="model-panel" role="tabpanel" aria-labelledby={`model-tab-${kind}`}>
-    {error ? <p role="alert" className="agent-field-error">{error}<button onClick={() => void load()}>重新读取</button></p> : null}
-    {!settings && !error ? <p className="agent-settings-note">正在读取模型配置…</p> : null}
+    {error ? <p role="alert" className="agent-field-error">{error}<button type="button" onClick={() => void load(true)}>重新读取</button></p> : null}
+    {!settings && !error ? <p className="agent-settings-note" role="status">正在读取模型配置…</p> : null}
     {notice ? <p role="status" className="agent-settings-note">{notice}
       {pending ? <button type="button" disabled={busy} onClick={() => void commit(pending.body.connection, pending.note, pending.body)}>重试保存</button> : null}
     </p> : null}
@@ -490,18 +545,18 @@ export function ModelConnectionsPanel({
       <p className="agent-service-footnote">连接共用 Key。切换当前模型只影响新的请求与方案，正在制作的版本不变。</p>
     </> : null}
     </div>
-    {editing && settings ? <ConnectionEditor mode={editing.mode} connectionId={editing.connectionId} modelId={editing.modelId}
+    {editing && settings ? <ConnectionEditor visible={visible} mode={editing.mode} connectionId={editing.connectionId} modelId={editing.modelId}
       onRemoveCurrent={current && editing.modelId === current.model.id ? () => { setEditing(null); trigger.current?.focus(); setRemoving(current.model); } : undefined}
-      settings={settings} onSaved={async () => { setEditing(null); trigger.current?.focus(); setNotice("配置已保存，未发起生成调用。"); await load(); try { await onCatalogRefresh(); } catch { setError("配置已保存，但工作台状态刷新失败，请刷新页面。"); } }}
-      onClose={() => { setEditing(null); trigger.current?.focus(); void load(); }} /> : null}
+      settings={settings} onSaved={async () => { setEditing(null); trigger.current?.focus(); setNotice("配置已保存，未发起生成调用。"); await load(true); try { await onCatalogRefresh(); } catch { setError("配置已保存，但工作台状态刷新失败，请刷新页面。"); } }}
+      onClose={shouldReload => { setEditing(null); trigger.current?.focus(); if (shouldReload || (loadedToken.current !== null && loadedToken.current !== getSettingsResourceGeneration("model-connections"))) void load(true); }} /> : null}
   </>;
 }
 
 // 连接编辑（含新建）与型号能力编辑：Key 共用一份，型号级字段按身份校验推理档位。
 // 不再承担“选择型号”或设默认——当前/备选由面板主视图管理。
-function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onClose, onRemoveCurrent }: {
-  mode: "connection" | "model"; connectionId: string | null; modelId: string | null;
-  settings: ProviderConnectionSettings; onSaved: () => Promise<void>; onClose: () => void; onRemoveCurrent?: (() => void) | undefined;
+function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSaved, onClose, onRemoveCurrent }: {
+  visible: boolean; mode: "connection" | "model"; connectionId: string | null; modelId: string | null;
+  settings: ProviderConnectionSettings; onSaved: () => Promise<void>; onClose: (shouldReload: boolean) => void; onRemoveCurrent?: (() => void) | undefined;
 }) {
   const blank = (): ProviderConnection => ({ id: `provider-${crypto.randomUUID()}`, name: "", protocol: "openai", baseUrl: "", apiKey: null, credentialConfigured: false, enabled: true, models: [] });
   const [manualId] = useState(() => `model-${crypto.randomUUID()}`);
@@ -575,11 +630,13 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
       if (active.current) setProbeResult(error instanceof Error ? error.message : "未能连接账户型号接口。");
     } finally { if (active.current) setProbing(false); }
   };
-  const close = () => { if (!busy) onClose(); };
+  const close = () => { if (!busy) onClose(conflict); };
   const closeRef = useRef(close);
   closeRef.current = close;
   useEffect(() => {
+    if (!visible) return;
     const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" && event.key !== "Tab") return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -596,7 +653,7 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
     };
     window.addEventListener("keydown", handleWindowKeyDown, true);
     return () => window.removeEventListener("keydown", handleWindowKeyDown, true);
-  }, []);
+  }, [visible]);
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") { event.stopPropagation(); close(); }
     if (event.key !== "Tab") return;
@@ -609,6 +666,7 @@ function ConnectionEditor({ mode, connectionId, modelId, settings, onSaved, onCl
     if (busy || conflict) return;
     const body = pending ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, connection };
     setBusy(true); setNotice("");
+    invalidateSettingsResources("model-connections");
     dialog.current?.focus();
     try { await agentApi.saveProviderConnection(body); if (active.current) await onSaved(); }
     catch (fault) {

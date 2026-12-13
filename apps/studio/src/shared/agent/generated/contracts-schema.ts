@@ -14234,6 +14234,53 @@ export const contractsSchema: Record<string, unknown> = {
         "sentCalls": {
           "type": "integer",
           "minimum": 0
+        },
+        "derivedFrom": {
+          "type": "object",
+          "description": "从已提交选段派生继续调整时的来源与视频基准绑定；旧任务、旧运行、旧选段、已认可内容与定稿均不可改写。",
+          "properties": {
+            "jobId": {
+              "$ref": "#/$defs/Id"
+            },
+            "decisionRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "plan": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "baseVideo": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "target": {
+              "type": "object",
+              "properties": {
+                "groupId": {
+                  "$ref": "#/$defs/Id"
+                },
+                "itemId": {
+                  "$ref": "#/$defs/Id"
+                }
+              },
+              "required": [
+                "groupId",
+                "itemId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jobId",
+            "decisionRevision",
+            "plan",
+            "baseVideo",
+            "target"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -14620,6 +14667,43 @@ export const contractsSchema: Record<string, unknown> = {
             "canvas"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Id"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "action": {
+              "type": "string",
+              "const": "derive"
+            },
+            "decisionRevision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "plan": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "baseVideo": {
+              "$ref": "#/$defs/RevisionRef"
+            }
+          },
+          "required": [
+            "commandId",
+            "expectedRevision",
+            "action",
+            "decisionRevision",
+            "plan",
+            "baseVideo"
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -14821,6 +14905,12 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "jobId": {
               "$ref": "#/$defs/Id"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647,
+              "description": "可选：读取指定历史选段版本并与当前版本做只读差异对照，不改动任何状态。"
             }
           },
           "required": [

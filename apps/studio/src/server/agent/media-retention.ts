@@ -52,10 +52,23 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
     return revision;
   }
   const pinFinal = pin(finals), pinDraft = pin(drafts);
-  const pendingEdits = db.prepare("SELECT job_json FROM edit_jobs WHERE owner_id=? AND state IN ('queued','running','ready','failed')").pluck().all(ownerId) as string[];
-  for (const json of pendingEdits) {
-    const job: import("../../shared/agent/generated/contracts.js").EditJob = JSON.parse(json);
-    for (const source of job.sources) pinDraft(source.ref);
+  const pendingEdits = db.prepare(`SELECT j.job_json, (SELECT decision_json FROM edit_decisions WHERE job_id=j.id ORDER BY version DESC LIMIT 1) AS decision_json
+    FROM edit_jobs j WHERE j.owner_id=? AND j.state IN ('queued','running','ready','failed')`).all(ownerId) as { job_json: string; decision_json: string | null }[];
+  for (const row of pendingEdits) {
+    const job: import("../../shared/agent/generated/contracts.js").EditJob = JSON.parse(row.job_json);
+    for (const source of job.sources) {
+      pinDraft(source.ref);
+      drafts.add(source.blobId);
+      drafts.add(source.previewBlobId);
+    }
+    if (job.derivedFrom) {
+      pinDraft(job.derivedFrom.baseVideo);
+      pinDraft(job.derivedFrom.plan);
+    }
+    if (row.decision_json) {
+      const decision: import("../../shared/agent/generated/contracts.js").EditDecision = JSON.parse(row.decision_json);
+      for (const caption of decision.captions) pinDraft(caption);
+    }
   }
   const confirmations = db.prepare(`SELECT action,subject_json FROM work_review_confirmations WHERE owner_id=?
     UNION ALL SELECT action,subject_json FROM work_stage_confirmations WHERE owner_id=?`).all(ownerId, ownerId) as { action: string; subject_json: string }[];

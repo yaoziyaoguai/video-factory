@@ -1,14 +1,17 @@
 import "./review-workspace.css";
-import type { ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import { Film, MessageSquare, Pencil } from "lucide-react";
 import { motion } from "motion/react";
 import type {
-  ArtifactHead, ArtifactRevision, Bootstrap, MaterialBatch, MaterialBatchIndexItem,
+  ArtifactHead, ArtifactRevision, Bootstrap, EditJob, MaterialBatch, MaterialBatchIndexItem,
   Proposal, RebindProposal, ReviewGroup, Run, Work,
 } from "../../shared/agent/generated/contracts.js";
+import type { FinishedVideoResolution } from "../../shared/agent/edit-presentation.js";
 import type { FramePage } from "./frame-pages.js";
 import type { ReviewBuffers } from "./review-edits.js";
 import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
+import type { EditSession } from "./useEditSession.js";
+import type { FinishedVideoFeedback } from "./EditSuggestions.js";
 import { ArtifactIcon, FrameEmptyPreview, StageSkeleton, stageOwnedLabel } from "./FramePresentation.js";
 import { ProposalCard, RevisionBody, RunCard } from "./ProductionCards.js";
 import { WorkCenter } from "./WorkCenter.js";
@@ -16,6 +19,8 @@ import {
   MaterialBatchCard, StandaloneScriptApproval, WorkStagePanel,
   type AdoptPreview, type ReviewAction, type ReviewEntry, type ReviewNavigation,
 } from "./WorkStagePanel.js";
+
+const EditReviewStage = lazy(() => import("./EditSuggestions.js").then(module => ({ default: module.EditReviewStage })));
 
 export interface WorkStageSurfaceProps {
   page: FramePage;
@@ -106,6 +111,17 @@ export interface WorkStageSurfaceProps {
   onRebindProposal: (proposal: Proposal, changes: RebindProposal["changes"]) => Promise<Proposal>;
   onReplyProposal: (proposal: Proposal) => void;
   onOpenModelsSettings: (() => void) | undefined;
+  editSession?: EditSession | undefined;
+  activeEditJob?: EditJob | null | undefined;
+  finishedVideoFeedback?: FinishedVideoFeedback | null | undefined;
+  narrow?: boolean | undefined;
+  onCloseEdit?: (() => void) | undefined;
+  onOpenEditJob?: ((jobId: string, options?: { workId?: string; focusConfirm?: boolean }) => void) | undefined;
+  onPlayEditFinished?: ((job: EditJob) => void) | undefined;
+  onSelectFinishedCandidate?: ((candidate: Extract<FinishedVideoResolution, { kind: "ambiguous" }>["candidates"][number]) => void) | undefined;
+  onContinueEditModify?: ((job: EditJob) => void) | undefined;
+  onOpenFinishedRecut?: ((job: EditJob) => void) | undefined;
+  autoExpandRemixRevisionId?: string | null | undefined;
 }
 
 export function WorkStageSurface({
@@ -121,12 +137,34 @@ export function WorkStageSurface({
   onCloseBatch, onAdoptMaterial, onShowChat, onSelectWork, onOpenReview, onCacheRevision, onBindStageTarget,
   onConfirmReview, onContinueReview, onAdoptPreview, onEnsureRun, onRetryReferences, onAcceptProposal,
   onRebindProposal, onReplyProposal, onOpenModelsSettings,
+  editSession, activeEditJob = null, finishedVideoFeedback = null, narrow = false, onCloseEdit, onOpenEditJob,
+  onPlayEditFinished, onSelectFinishedCandidate, onContinueEditModify, onOpenFinishedRecut, autoExpandRemixRevisionId = null,
 }: WorkStageSurfaceProps) {
   return <>
-    {!workMode ? <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{runs.length ? <button type="button" onClick={() => onOpenRun(runs[0]!.id)}>制作记录 · {runs.length}</button> : null}{focusButton}</div> : null}
-    {!workMode && artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{artifacts.map(artifact => { const activeTab = !inspectedRun && selection?.artifactId === artifact.id; return <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={activeTab} onClick={() => onOpenArtifact(artifact.id)}>{activeTab ? <motion.span layoutId="agent-artifact-tab-pill" className="agent-artifact-tab-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{stageOwnedLabel(works, artifact)}就绪</small></span>{unreadArtifactIds?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>; })}{artifactCursor ? <button type="button" onClick={() => onLoadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
+    {!workMode ? <div className="agent-workspace-status"><Film /><strong>{activeEditJob ? "剪辑建议审片" : focusPreview ? "聚焦审片" : "作品中心"}</strong>{runs.length ? <button type="button" onClick={() => onOpenRun(runs[0]!.id)}>制作记录 · {runs.length}</button> : null}{!compactWork ? focusButton : null}</div> : null}
+    {!workMode && !activeEditJob && artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{artifacts.map(artifact => { const activeTab = !inspectedRun && selection?.artifactId === artifact.id; return <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={activeTab} onClick={() => onOpenArtifact(artifact.id)}>{activeTab ? <motion.span layoutId="agent-artifact-tab-pill" className="agent-artifact-tab-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{stageOwnedLabel(works, artifact)}就绪</small></span>{unreadArtifactIds?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>; })}{artifactCursor ? <button type="button" onClick={() => onLoadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
     <div className="agent-workspace-scroll" data-mode={workMode ? "work" : undefined} data-proposals-open={workMode && proposalsOpen || undefined}>
-      {selectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onCloseRun}>回到作品</button></header><RunCard key={selectedRun.id} run={selectedRun} onCancel={onCancelRun} onOpen={onOpenArtifact} simulated={isSimulated} proposals={proposals} artifacts={artifacts} revisions={revisionCache} works={works} onRetry={onRetryReferences} />
+      {activeEditJob && editSession ? <Suspense fallback={<StageSkeleton />}>
+        <EditReviewStage
+          session={editSession}
+          job={activeEditJob}
+          work={works.find(item => item.id === activeEditJob.workId)}
+          artifacts={artifacts}
+          revisions={revisionCache}
+          runs={runs}
+          referenceErrors={referenceErrors}
+          finishedFeedback={finishedVideoFeedback?.jobId === activeEditJob.id ? finishedVideoFeedback : null}
+          narrow={narrow}
+          onBack={onCloseEdit}
+          openArtifact={onOpenArtifact}
+          openRun={onOpenRun}
+          onPlayFinished={onPlayEditFinished}
+          onSelectCandidate={onSelectFinishedCandidate}
+          onContinueModify={onContinueEditModify}
+          onOpenFinishedRecut={onOpenFinishedRecut}
+        />
+      </Suspense>
+      : selectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onCloseRun}>回到作品</button></header><RunCard key={selectedRun.id} run={selectedRun} onCancel={onCancelRun} onOpen={onOpenArtifact} simulated={isSimulated} proposals={proposals} artifacts={artifacts} revisions={revisionCache} works={works} onRetry={onRetryReferences} />
         {runs.length > 1 || runCursor ? <details className="agent-run-history"><summary>其他制作记录</summary><div className="agent-production-actions">{runs.filter(run => run.id !== selectedRun.id).map(run => <button key={run.id} type="button" onClick={() => onOpenRun(run.id)}>{run.title}</button>)}{runCursor ? <button type="button" onClick={() => onLoadMoreOutputs("runs")}>更早的制作</button> : null}</div></details> : null}</article>
       : inspectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onBackToWork}>回到作品</button></header><div className="agent-preview-body" role="status">{referenceErrors[`run:${inspectedRun}`] ? <>制作记录读取失败。<button type="button" onClick={onRetryRunRead}>重试读取制作记录</button></> : "正在恢复制作记录…"}</div></article>
       : openArtifactHead ? <article className="agent-paper">
@@ -170,7 +208,7 @@ export function WorkStageSurface({
         </div>
       </article>
       : !works.length ? (conversationLoading ? <StageSkeleton /> : emptyStage ?? <FrameEmptyPreview />) : null}
-      {works.length ? <div style={{ display: "contents" }} hidden={!workMode}><WorkCenter key={conversationId} active={page === "chat" && workMode}
+      {works.length ? <div style={workMode ? { display: "contents" } : undefined} hidden={!workMode} inert={!workMode || undefined}><WorkCenter key={conversationId} active={page === "chat" && workMode}
         toolbar={<div className="agent-center-tools">
           {compactProgress}
           {runs.length ? <button type="button" className="agent-open-runs" title={`制作记录 · ${runs.length}`} aria-label={`制作记录 · ${runs.length}`} onClick={() => onOpenRun(runs[0]!.id)}><Film /><span className="agent-open-runs-label">制作记录</span></button> : null}
@@ -189,6 +227,18 @@ export function WorkStageSurface({
         navigation={reviewNavigation} buffers={reviewBuffers} onOpenSource={ref => onOpenArtifact(ref.artifactId, ref.revisionId)}
         revisions={revisionCache}
         runs={runs} materialBatches={materialBatches}
+        editJobs={editSession?.jobs}
+        editBusyJobId={editSession?.busyJobId}
+        editErrors={editSession?.commandErrorByJob}
+        autoExpandRemixRevisionId={autoExpandRemixRevisionId}
+        onOpenEditJob={onOpenEditJob}
+        onPlayEditFinished={onPlayEditFinished}
+        onDeriveEditJob={editSession ? (job, baseVideo) => editSession.submitCommand(job, {
+          action: "derive",
+          decisionRevision: job.decision!.revision,
+          plan: job.decision!.plan,
+          baseVideo,
+        }) : undefined}
         onAdoptMaterial={onAdoptMaterial} adoptDisabled={materialAdoptDisabled}
         onConfirmReview={onConfirmReview}
         onContinueReview={onContinueReview}

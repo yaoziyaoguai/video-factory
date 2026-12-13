@@ -3,6 +3,14 @@ import type { ProviderConnectionProbe, ProviderConnectionSettings, SaveProviderC
 import { notifyAuthenticationLoss, takeInitialBootstrap } from "../auth-api.js";
 import { hashBlobSha256 } from "./sha256.js";
 import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
+import {
+  coalesceSettingsRead,
+  hasFreeServiceSecret,
+  hasProviderConnectionSecret,
+  invalidateSettingsPrefix,
+  invalidateSettingsResources,
+  type CoalescedReadOptions,
+} from "./settings-reads.js";
 import type {
   ArtifactDraft, ArtifactHead, ArtifactRevision, Bootstrap, Conversation, ConversationPage, FeedbackInput, FeedbackReceipt,
   Message, MessageInput, MessagePage, Proposal, RequestReceipt, Snapshot, Target, ContextStatus, RequestProgress,
@@ -93,12 +101,37 @@ function newCommandId(): string {
   return `cmd-${Date.now().toString(36)}-${random}`;
 }
 
+export type UploadProgressStage =
+  | "preparing"
+  | "sending"
+  | "awaiting_receipt"
+  | "reconciling"
+  | "retrying"
+  | "verifying"
+  | "stored";
+
 export interface UploadProgressMetrics {
   loadedBytes: number;
   totalBytes: number;
   bytesPerSecond: number | null;
   resumedBytes?: number;
   uploadId?: string;
+  stage?: UploadProgressStage;
+  /** 仅按服务端已知唯一分片累计的已确认字节，绝不用在途暂估冒充已存储。 */
+  confirmedBytes?: number;
+  /** 当前在途发送但尚未收到服务端 200 确认的暂估字节。 */
+  inFlightBytes?: number;
+  confirmedChunks?: number;
+  totalChunks?: number;
+  /** 1-based 分片序号及重试次数，仅 stage === "retrying" 时存在。 */
+  retryingChunk?: number;
+  retryAttempt?: number;
+}
+
+export const UPLOAD_PAUSE_ABORT_REASON = Symbol.for("frame.upload.pause_abort");
+
+function isUploadPauseAbort(signal: AbortSignal): boolean {
+  return signal.reason === UPLOAD_PAUSE_ABORT_REASON;
 }
 
 function cancelUploadSession(conversationId: string, uploadId: string): void {
@@ -112,9 +145,162 @@ function cancelUploadSession(conversationId: string, uploadId: string): void {
 
 const CHUNK_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+const CHUNK_SIZE_MODERATE_BYTES = 2 * 1024 * 1024;
+const CHUNK_SIZE_SLOW_BYTES = 1 * 1024 * 1024;
 const CHUNK_CONCURRENCY = 3;
 const CHUNK_MAX_ATTEMPTS = 3;
+const RECONCILE_SETTLE_MS = 1_500;
+const SEND_STALL_MIN_MS = 20_000;
+const SEND_STALL_MAX_MS = 60_000;
+const RECEIPT_WAIT_MIN_MS = 15_000;
+const RECEIPT_WAIT_MAX_MS = 180_000;
+const RECEIPT_WAIT_MARGIN_MS = 15_000;
+const WEAK_UPLINK_FLOOR_BPS = 64 * 1024;
+const SINGLE_UPLOAD_STALL_TIMEOUT_MS = 60_000;
+const PROGRESS_EMIT_INTERVAL_MS = 120;
+const NETWORK_TELEMETRY_TTL_MS = 120_000;
+const SLOW_UPLINK_BPS = 160 * 1024;
+const MODERATE_UPLINK_BPS = 400 * 1024;
+const FAST_RAMP_UPLINK_BPS = 1024 * 1024;
 const fileDigests = new WeakMap<File, string>();
+const retryAfterByError = new WeakMap<object, number>();
+
+export interface UploadNetworkProfile {
+  recentBps: number | null;
+  recentBpsAt: number;
+  receiptWaitSamplesMs: number[];
+  congestedUntilMs: number;
+}
+
+const uploadNetworkProfile: UploadNetworkProfile = {
+  recentBps: null,
+  recentBpsAt: 0,
+  receiptWaitSamplesMs: [],
+  congestedUntilMs: 0,
+};
+
+export function resetUploadNetworkProfile(): void {
+  uploadNetworkProfile.recentBps = null;
+  uploadNetworkProfile.recentBpsAt = 0;
+  uploadNetworkProfile.receiptWaitSamplesMs.length = 0;
+  uploadNetworkProfile.congestedUntilMs = 0;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function isUploadBackgrounded(): boolean {
+  if (typeof document === "undefined") return false;
+  if (document.visibilityState === "hidden") return true;
+  if (typeof document.querySelector === "function") {
+    return Boolean(document.querySelector(".agent-chat-workspace[hidden]"));
+  }
+  return false;
+}
+
+function readEffectiveNetworkType(): string | undefined {
+  if (typeof navigator === "undefined") return undefined;
+  const nav = navigator as Navigator & { connection?: { effectiveType?: string } };
+  return nav.connection?.effectiveType;
+}
+
+function freshRecentBps(profile: UploadNetworkProfile, now: number): number | null {
+  if (profile.recentBps === null || profile.recentBps <= 0) return null;
+  if (now - profile.recentBpsAt > NETWORK_TELEMETRY_TTL_MS) return null;
+  return profile.recentBps;
+}
+
+export function chooseUploadChunkPlan(
+  fileSize: number,
+  options: {
+    recentBps?: number | null;
+    congested?: boolean;
+    backgrounded?: boolean;
+    effectiveType?: string | undefined;
+  } = {},
+): { chunkSize: number; initialConcurrency: number } {
+  const effectiveType = options.effectiveType ?? readEffectiveNetworkType();
+  const bps = options.recentBps ?? null;
+  const congested = Boolean(options.congested);
+  const backgrounded = options.backgrounded ?? isUploadBackgrounded();
+  let chunkSize: number;
+  let initialConcurrency: number;
+  if (effectiveType === "slow-2g" || effectiveType === "2g") {
+    chunkSize = CHUNK_SIZE_SLOW_BYTES;
+    initialConcurrency = 1;
+  } else if (bps === null || bps <= 0) {
+    // 未测得真实端到端 HTTP 回执吞吐前保守起步（1 MiB × 1），避免弱网把多片大块同时压入本地代理/TCP 缓冲。
+    chunkSize = CHUNK_SIZE_SLOW_BYTES;
+    initialConcurrency = 1;
+  } else if (bps < SLOW_UPLINK_BPS) {
+    chunkSize = CHUNK_SIZE_SLOW_BYTES;
+    initialConcurrency = 1;
+  } else if (effectiveType === "3g" || congested || bps < MODERATE_UPLINK_BPS) {
+    chunkSize = CHUNK_SIZE_MODERATE_BYTES;
+    initialConcurrency = 2;
+  } else {
+    chunkSize = CHUNK_SIZE_BYTES;
+    initialConcurrency = CHUNK_CONCURRENCY;
+  }
+  if (backgrounded) initialConcurrency = 1;
+  return { chunkSize: Math.min(chunkSize, Math.max(1, fileSize)), initialConcurrency };
+}
+
+export function computeUploadTimeouts(
+  chunkBytes: number,
+  options: {
+    recentBps?: number | null;
+    activeConcurrency?: number;
+    receiptWaitSamplesMs?: readonly number[];
+  } = {},
+): { sendStallTimeoutMs: number; receiptTimeoutMs: number } {
+  const concurrency = Math.max(1, Math.round(options.activeConcurrency ?? 1));
+  const confirmedBps = options.recentBps !== undefined && options.recentBps !== null && options.recentBps > 0
+    ? options.recentBps
+    : null;
+  // 仅依据已确认的端到端 HTTP 回执吞吐收紧计时；未知网络按弱网下限（64 KiB/s）覆盖真实物理线速，不被本地 XHR 缓冲进度误导。
+  const effectiveFloorBps = confirmedBps !== null
+    ? Math.max(32 * 1024, confirmedBps * 0.65)
+    : WEAK_UPLINK_FLOOR_BPS;
+
+  const bufferFlushMs = ((Math.min(chunkBytes, 512 * 1024) * concurrency) / effectiveFloorBps) * 1000;
+  const sendStallTimeoutMs = clamp(
+    Math.round(SEND_STALL_MIN_MS + bufferFlushMs * 1.5),
+    SEND_STALL_MIN_MS,
+    SEND_STALL_MAX_MS,
+  );
+
+  const physicsReceiptMs = ((chunkBytes * concurrency) / effectiveFloorBps) * 1000 + RECEIPT_WAIT_MARGIN_MS;
+  const samples = options.receiptWaitSamplesMs ?? [];
+  let sampleReceiptMs = 0;
+  if (samples.length > 0) {
+    const sorted = [...samples].sort((a, b) => a - b);
+    const p90 = sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * 0.9))]!;
+    sampleReceiptMs = p90 * 3 + 10_000;
+  }
+  const receiptTimeoutMs = clamp(
+    Math.round(Math.max(physicsReceiptMs, sampleReceiptMs)),
+    RECEIPT_WAIT_MIN_MS,
+    RECEIPT_WAIT_MAX_MS,
+  );
+  return { sendStallTimeoutMs, receiptTimeoutMs };
+}
+
+function recordUploadTelemetryBps(bps: number, now = performance.now()): void {
+  if (!Number.isFinite(bps) || bps <= 0) return;
+  const prev = freshRecentBps(uploadNetworkProfile, now);
+  uploadNetworkProfile.recentBps = prev === null ? bps : prev * 0.65 + bps * 0.35;
+  uploadNetworkProfile.recentBpsAt = now;
+}
+
+function recordReceiptLatency(ms: number): void {
+  if (!Number.isFinite(ms) || ms < 0) return;
+  uploadNetworkProfile.receiptWaitSamplesMs.push(ms);
+  if (uploadNetworkProfile.receiptWaitSamplesMs.length > 12) {
+    uploadNetworkProfile.receiptWaitSamplesMs.shift();
+  }
+}
 
 // 文件摘要按 File 对象缓存：上传本身与刷新恢复核对共用同一计算结果。
 async function hashFile(file: File, signal?: AbortSignal): Promise<string> {
@@ -137,9 +323,6 @@ function readUploadReceipt(conversationId: string, commandId: string, digest: st
     signal,
   );
 }
-const UPLOAD_STALL_TIMEOUT_MS = 45_000;
-const SINGLE_UPLOAD_STALL_TIMEOUT_MS = 60_000;
-const PROGRESS_EMIT_INTERVAL_MS = 120;
 
 class UploadSpeedMeter {
   private readonly samples: Array<{ at: number; bytes: number }> = [];
@@ -167,18 +350,55 @@ function abortError(): DOMException {
   return new DOMException("已取消上传", "AbortError");
 }
 
+function parseRetryAfterMs(raw: string | null | undefined): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return clamp(Number(trimmed) * 1000, 500, 15_000);
+  }
+  const at = Date.parse(trimmed);
+  if (Number.isFinite(at)) {
+    return clamp(at - Date.now(), 500, 15_000);
+  }
+  return undefined;
+}
+
+type ChunkErrorOutcome = "send_stalled" | "receipt_timeout" | "network_error" | "bad_response";
+
+class ChunkUploadError extends Error {
+  constructor(
+    readonly outcome: ChunkErrorOutcome,
+    message: string,
+    readonly outcomeUnknown: boolean,
+  ) {
+    super(message);
+    this.name = "ChunkUploadError";
+  }
+}
+
 function waitRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(abortError()); return; }
-    const timer = window.setTimeout(() => {
+    const hasWindowEvents = typeof window !== "undefined" && typeof window.addEventListener === "function";
+    const cleanup = () => {
+      window.clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
+      if (hasWindowEvents) window.removeEventListener("online", onOnline);
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
       resolve();
     }, ms);
+    const onOnline = () => {
+      cleanup();
+      resolve();
+    };
     const onAbort = () => {
-      window.clearTimeout(timer);
+      cleanup();
       reject(abortError());
     };
     signal.addEventListener("abort", onAbort, { once: true });
+    if (hasWindowEvents) window.addEventListener("online", onOnline, { once: true });
   });
 }
 
@@ -189,6 +409,51 @@ function isRetryableUploadError(error: unknown): boolean {
     return status === 408 || status === 429 || status >= 500;
   }
   return true;
+}
+
+function isUnknownOutcomeError(error: unknown): boolean {
+  if (error instanceof ChunkUploadError) return error.outcomeUnknown;
+  if (error instanceof AgentApiError) {
+    const status = error.payload.status;
+    return status === 408 || status >= 500;
+  }
+  return true;
+}
+
+function validateSessionState(session: unknown, totalBytes: number): UploadSessionState {
+  if (!session || typeof session !== "object") {
+    throw new AgentApiError({
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "上传会话响应格式异常，请稍后重试。",
+      requestId: "",
+      retryAction: "wait",
+      currentRevisionId: null,
+      status: 502,
+    });
+  }
+  const candidate = session as Partial<UploadSessionState>;
+  const validLayout =
+    typeof candidate.uploadId === "string" &&
+    candidate.uploadId.length > 0 &&
+    typeof candidate.chunkSize === "number" &&
+    Number.isSafeInteger(candidate.chunkSize) &&
+    candidate.chunkSize > 0 &&
+    typeof candidate.totalChunks === "number" &&
+    Number.isSafeInteger(candidate.totalChunks) &&
+    candidate.totalChunks > 0 &&
+    candidate.totalChunks === Math.ceil(totalBytes / candidate.chunkSize) &&
+    Array.isArray(candidate.uploadedChunks);
+  if (!validLayout) {
+    throw new AgentApiError({
+      code: "TEMPORARILY_UNAVAILABLE",
+      message: "上传会话分片信息异常，请稍后重试。",
+      requestId: "",
+      retryAction: "wait",
+      currentRevisionId: null,
+      status: 502,
+    });
+  }
+  return candidate as UploadSessionState;
 }
 
 function uploadSingleFile(
@@ -205,6 +470,7 @@ function uploadSingleFile(
   form.append("file", input.file);
   const meter = new UploadSpeedMeter(0);
   const totalBytes = input.file.size;
+  const startedAt = performance.now();
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const xhr = new XMLHttpRequest();
@@ -236,13 +502,14 @@ function uploadSingleFile(
       if (lastEmitAt === 0 || now - lastEmitAt >= PROGRESS_EMIT_INTERVAL_MS) {
         lastEmitAt = now;
         const scaledLoaded = totalBytes > 0 ? Math.min(totalBytes, Math.round(fraction * totalBytes)) : event.loaded;
-        onProgress(fraction, { loadedBytes: scaledLoaded, totalBytes: totalBytes || event.total, bytesPerSecond: meter.sample(scaledLoaded, now) });
+        const bps = meter.sample(scaledLoaded, now);
+        onProgress(fraction, { loadedBytes: scaledLoaded, totalBytes: totalBytes || event.total, bytesPerSecond: bps, stage: "sending" });
       }
     };
     // 正文全部送出后进入服务端 FFmpeg 探测与抽帧，解除传输停滞计时器，避免误杀慢速解码。
     xhr.upload.onload = () => {
       clearStall();
-      onProgress(1, { loadedBytes: totalBytes, totalBytes, bytesPerSecond: null });
+      onProgress(1, { loadedBytes: totalBytes, totalBytes, bytesPerSecond: null, stage: "verifying" });
     };
     xhr.onerror = () => reject(new Error("上传连接中断，可重试这份素材。"));
     xhr.onabort = () => {
@@ -251,9 +518,33 @@ function uploadSingleFile(
     };
     xhr.onload = () => {
       notifyAuthenticationLoss(url, xhr.status);
-      if (xhr.status === 201) resolve(xhr.response as UploadReceipt);
-      else if (xhr.response?.message) reject(new AgentApiError({ ...xhr.response, status: xhr.status }));
-      else reject(new Error(`素材上传失败（HTTP ${xhr.status}）。`));
+      if (xhr.status === 201 && xhr.response && typeof xhr.response === "object") {
+        const elapsedMs = performance.now() - startedAt;
+        if (totalBytes > 0 && elapsedMs >= 10) {
+          recordUploadTelemetryBps((totalBytes * 1000) / elapsedMs);
+        }
+        resolve(xhr.response as UploadReceipt);
+      } else if (xhr.status === 201) {
+        reject(new AgentApiError({
+          code: "TEMPORARILY_UNAVAILABLE",
+          message: "上传响应格式异常，请重试这份素材。",
+          requestId: "",
+          retryAction: "wait",
+          currentRevisionId: null,
+          status: 502,
+        }));
+      } else if (xhr.response?.message) {
+        reject(new AgentApiError({ ...xhr.response, status: xhr.status }));
+      } else {
+        reject(new AgentApiError({
+          code: xhr.status === 401 ? "UNAUTHENTICATED" : xhr.status === 403 ? "FORBIDDEN" : xhr.status === 409 ? "IDEMPOTENCY_CONFLICT" : xhr.status >= 400 && xhr.status < 500 ? "INVALID_INPUT" : "TEMPORARILY_UNAVAILABLE",
+          message: `素材上传失败（HTTP ${xhr.status}）。`,
+          requestId: "",
+          retryAction: xhr.status === 401 ? "reauthenticate" : xhr.status >= 500 || xhr.status === 429 || xhr.status === 408 ? "wait" : "none",
+          currentRevisionId: null,
+          status: xhr.status,
+        }));
+      }
     };
     xhr.open("POST", url);
     xhr.responseType = "json";
@@ -265,70 +556,130 @@ function uploadSingleFile(
 
 function uploadChunkBlob(
   url: string,
+  expectedUploadId: string,
+  expectedChunkIndex: number,
   chunk: Blob,
   signal: AbortSignal,
-  onLoaded: (loaded: number) => void,
+  timeouts: { sendStallTimeoutMs: number; receiptTimeoutMs: number },
+  callbacks: {
+    onLoaded: (loaded: number, deltaBytes: number) => void;
+    onStage: (stage: "sending" | "awaiting_receipt") => void;
+    onReceiptTiming?: (receiptWaitMs: number) => void;
+  },
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(abortError()); return; }
     const xhr = new XMLHttpRequest();
-    let stalled = false;
+    let abortPhase: "send_stalled" | "receipt_timeout" | null = null;
+    let uploadCompleted = false;
+    let uploadCompletedAt = 0;
     let lastLoaded = 0;
-    let stallTimer: number | undefined;
-    const clearStall = () => {
-      if (stallTimer !== undefined) { window.clearTimeout(stallTimer); stallTimer = undefined; }
+    let phaseTimer: number | undefined;
+    const clearPhaseTimer = () => {
+      if (phaseTimer !== undefined) { window.clearTimeout(phaseTimer); phaseTimer = undefined; }
     };
-    const armStall = () => {
-      clearStall();
-      stallTimer = window.setTimeout(() => {
-        stalled = true;
+    const armSendStall = () => {
+      clearPhaseTimer();
+      phaseTimer = window.setTimeout(() => {
+        abortPhase = "send_stalled";
         xhr.abort();
-      }, UPLOAD_STALL_TIMEOUT_MS);
+      }, timeouts.sendStallTimeoutMs);
     };
-    const abort = () => { clearStall(); xhr.abort(); };
+    const armReceiptWait = () => {
+      clearPhaseTimer();
+      phaseTimer = window.setTimeout(() => {
+        abortPhase = "receipt_timeout";
+        xhr.abort();
+      }, timeouts.receiptTimeoutMs);
+    };
+    const abort = () => { clearPhaseTimer(); xhr.abort(); };
     signal.addEventListener("abort", abort, { once: true });
-    xhr.onloadend = () => { clearStall(); signal.removeEventListener("abort", abort); };
+    xhr.onloadend = () => { clearPhaseTimer(); signal.removeEventListener("abort", abort); };
     xhr.upload.onprogress = event => {
       if (event.loaded > lastLoaded) {
-        lastLoaded = event.loaded;
-        armStall();
-        onLoaded(Math.min(chunk.size, event.loaded));
+        const clampedLoaded = Math.min(chunk.size, event.loaded);
+        const delta = Math.max(0, clampedLoaded - lastLoaded);
+        lastLoaded = clampedLoaded;
+        if (!uploadCompleted) armSendStall();
+        callbacks.onLoaded(clampedLoaded, delta);
       }
     };
+    // 分片正文发送完毕后，切入独立的「等待接收确认」有界阶段，不再复用发送停滞计时器。
     xhr.upload.onload = () => {
-      armStall();
-      onLoaded(chunk.size);
+      uploadCompleted = true;
+      uploadCompletedAt = performance.now();
+      const delta = Math.max(0, chunk.size - lastLoaded);
+      lastLoaded = chunk.size;
+      if (delta > 0) callbacks.onLoaded(chunk.size, delta);
+      callbacks.onStage("awaiting_receipt");
+      armReceiptWait();
     };
-    xhr.onerror = () => reject(new Error("分片连接中断，正在重试。"));
+    xhr.onerror = () => {
+      // 只要 xhr.send() 已发出，未收到 upload.onprogress 也不代表服务端未落盘（例如代理/中断场景），一律按结果未知先合并核对。
+      reject(new ChunkUploadError("network_error", "分片连接中断，正在核对服务端已存分片。", true));
+    };
+    xhr.ontimeout = () => {
+      reject(new ChunkUploadError("receipt_timeout", "分片等待服务端确认超时，正在核对已存分片。", true));
+    };
     xhr.onabort = () => {
-      if (stalled && !signal.aborted) reject(new Error("分片上传长时间无进展，请检查网络或代理设置后重试。"));
-      else reject(abortError());
+      if (abortPhase === "receipt_timeout" && !signal.aborted) {
+        reject(new ChunkUploadError("receipt_timeout", "分片已发送但等待服务端确认超时，正在核对已存分片。", true));
+      } else if (abortPhase === "send_stalled" && !signal.aborted) {
+        reject(new ChunkUploadError("send_stalled", "分片发送长时间无进展，正在核对并重试。", true));
+      } else {
+        reject(abortError());
+      }
     };
     xhr.onload = () => {
       notifyAuthenticationLoss(url, xhr.status);
       if (xhr.status === 200 || xhr.status === 201) {
+        const body = xhr.response;
+        const validReceipt =
+          body !== null &&
+          typeof body === "object" &&
+          (body as Record<string, unknown>).uploadId === expectedUploadId &&
+          (body as Record<string, unknown>).sizeBytes === chunk.size &&
+          ((body as Record<string, unknown>).chunkIndex === undefined ||
+            (body as Record<string, unknown>).chunkIndex === expectedChunkIndex);
+        if (!validReceipt) {
+          reject(new ChunkUploadError("bad_response", "分片响应内容异常，正在核对服务端状态。", true));
+          return;
+        }
+        if (uploadCompletedAt > 0) {
+          callbacks.onReceiptTiming?.(Math.max(0, performance.now() - uploadCompletedAt));
+        }
         resolve();
         return;
       }
-      if (xhr.response?.message) {
-        reject(new AgentApiError({ ...xhr.response, status: xhr.status }));
-      } else {
-        reject(new AgentApiError({
-          code: "TEMPORARILY_UNAVAILABLE",
-          message: `分片上传失败（HTTP ${xhr.status}）。`,
-          requestId: "",
-          retryAction: "wait",
-          currentRevisionId: null,
-          status: xhr.status,
-        }));
-      }
+      const retryAfterMs = xhr.status === 429
+        ? parseRetryAfterMs(typeof xhr.getResponseHeader === "function" ? xhr.getResponseHeader("retry-after") : null)
+        : undefined;
+      const err = xhr.response?.message
+        ? new AgentApiError({ ...xhr.response, status: xhr.status })
+        : new AgentApiError({
+            code: xhr.status === 401 ? "UNAUTHENTICATED" : xhr.status === 403 ? "FORBIDDEN" : xhr.status === 409 ? "IDEMPOTENCY_CONFLICT" : xhr.status === 429 ? "QUEUE_FULL" : xhr.status >= 400 && xhr.status < 500 ? "INVALID_INPUT" : "TEMPORARILY_UNAVAILABLE",
+            message: `分片上传失败（HTTP ${xhr.status}）。`,
+            requestId: "",
+            retryAction: xhr.status === 401 ? "reauthenticate" : xhr.status === 408 || xhr.status === 429 || xhr.status >= 500 ? "wait" : "none",
+            currentRevisionId: null,
+            status: xhr.status,
+          });
+      if (retryAfterMs !== undefined) retryAfterByError.set(err, retryAfterMs);
+      reject(err);
     };
     xhr.open("PUT", url);
     xhr.responseType = "json";
     xhr.setRequestHeader("content-type", "application/octet-stream");
     xhr.setRequestHeader("x-video-factory-request", "studio");
-    armStall();
-    xhr.send(chunk);
+    callbacks.onStage("sending");
+    armSendStall();
+    try {
+      xhr.send(chunk);
+    } catch {
+      clearPhaseTimer();
+      signal.removeEventListener("abort", abort);
+      reject(new ChunkUploadError("network_error", "分片发送异常，正在核对服务端已存分片。", true));
+    }
   });
 }
 
@@ -340,18 +691,29 @@ async function uploadChunkedFile(
 ): Promise<UploadReceipt> {
   if (signal.aborted) throw abortError();
   const digest = await hashFile(input.file, signal);
+  if (signal.aborted) throw abortError();
+  const totalBytes = input.file.size;
+  const now = performance.now();
+  const plan = chooseUploadChunkPlan(totalBytes, {
+    recentBps: freshRecentBps(uploadNetworkProfile, now),
+    congested: now < uploadNetworkProfile.congestedUntilMs,
+    backgrounded: isUploadBackgrounded(),
+  });
   const base = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/upload-sessions`;
-  const session = await requestJson<UploadSessionState>("POST", base, {
+  const initPayload = (chunkSize: number) => ({
     commandId: input.commandId,
     expectedRevision: input.expectedRevision,
     rights: input.rights,
     fileName: input.file.name,
     mimeType: input.file.type || "application/octet-stream",
-    sizeBytes: input.file.size,
-    chunkSize: CHUNK_SIZE_BYTES,
+    sizeBytes: totalBytes,
+    chunkSize,
     digest,
-  }, undefined, signal);
-  const totalBytes = input.file.size;
+  });
+  const session = validateSessionState(
+    await requestJson<UploadSessionState>("POST", base, initPayload(plan.chunkSize), undefined, signal),
+    totalBytes,
+  );
   if (session.completedReceipt) {
     if (signal.aborted) throw abortError();
     // 已由服务端回执确认入库：不传 uploadId，避免给 job 绑定已清理的分片会话。
@@ -364,110 +726,509 @@ async function uploadChunkedFile(
     return session.completedReceipt;
   }
   const sessionUrl = `${base}/${encodeURIComponent(session.uploadId)}`;
-  // 若 init 在途时用户恰好取消，拿到 uploadId 后立即通知服务端清盘再抛出中止。
+  // 仅明确的用户取消才向服务端发送 DELETE 清盘；组件卸载/传输暂停/resume 替换控制器仅中止本地传输，保留服务端可续传断点。
+  const shouldDeleteOnAbort = () => !isUploadPauseAbort(signal);
   if (signal.aborted) {
-    cancelUploadSession(conversationId, session.uploadId);
+    if (shouldDeleteOnAbort()) cancelUploadSession(conversationId, session.uploadId);
     throw abortError();
   }
-  const cleanupOnAbort = () => cancelUploadSession(conversationId, session.uploadId);
+  const cleanupOnAbort = () => {
+    if (shouldDeleteOnAbort()) cancelUploadSession(conversationId, session.uploadId);
+  };
   signal.addEventListener("abort", cleanupOnAbort, { once: true });
 
-  const doneSet = new Set(session.uploadedChunks);
-  const chunkLoaded = new Array<number>(session.totalChunks).fill(0);
+  // 已创建会话严格沿用服务端返回的分片几何，绝不在中途改变分片大小。
+  let activeChunkSize = session.chunkSize;
+  let activeTotalChunks = session.totalChunks;
   const chunkSizeOf = (index: number) =>
-    index === session.totalChunks - 1 ? totalBytes - index * session.chunkSize : session.chunkSize;
+    index === activeTotalChunks - 1 ? totalBytes - index * activeChunkSize : activeChunkSize;
+
+  const confirmedChunks = new Set<number>();
   let resumedBytes = 0;
-  for (const index of doneSet) {
-    if (index >= 0 && index < session.totalChunks) {
-      const len = chunkSizeOf(index);
-      chunkLoaded[index] = len;
-      resumedBytes += len;
+  for (const index of session.uploadedChunks) {
+    if (Number.isInteger(index) && index >= 0 && index < activeTotalChunks && !confirmedChunks.has(index)) {
+      confirmedChunks.add(index);
+      resumedBytes += chunkSizeOf(index);
     }
   }
-  const meter = new UploadSpeedMeter(resumedBytes);
+
+  const inFlight = new Map<number, { loaded: number; stage: "sending" | "awaiting_receipt" }>();
+  const pendingQueue: number[] = [];
+  for (let index = 0; index < activeTotalChunks; index++) {
+    if (!confirmedChunks.has(index)) pendingQueue.push(index);
+  }
+  const attemptsByChunk = new Array<number>(activeTotalChunks).fill(0);
+
+  // 仅统计已获服务端 HTTP 200 回执的真实端到端吞吐，绝不用本地 XHR/代理缓冲速率覆盖上行测速。
+  let activeTransferStartAt: number | null = null;
+  let accumulatedTransferMs = 0;
+  let sessionConfirmedFreshBytes = 0;
   let lastEmitAt = 0;
+  let reconcilePromise: Promise<void> | null = null;
+  let reconciling = false;
+  let retryingInfo: { chunk: number; attempt: number } | null = null;
+
+  const currentConfirmedBps = (t: number): number | null => {
+    if (sessionConfirmedFreshBytes <= 0) return null;
+    const activeMs = accumulatedTransferMs + (activeTransferStartAt !== null ? Math.max(0, t - activeTransferStartAt) : 0);
+    if (activeMs < 10) return null;
+    return (sessionConfirmedFreshBytes * 1000) / activeMs;
+  };
+  const computeConfirmedBytes = (): number => {
+    let sum = 0;
+    for (const index of confirmedChunks) sum += chunkSizeOf(index);
+    return Math.min(totalBytes, sum);
+  };
+  const computeInFlightBytes = (): number => {
+    let sum = 0;
+    for (const [index, entry] of inFlight.entries()) {
+      if (!confirmedChunks.has(index)) sum += entry.loaded;
+    }
+    return Math.min(Math.max(0, totalBytes - computeConfirmedBytes()), sum);
+  };
+  const currentStage = (): UploadProgressStage => {
+    if (reconciling) return "reconciling";
+    if (retryingInfo !== null) return "retrying";
+    if (inFlight.size > 0 && [...inFlight.values()].every(entry => entry.stage === "awaiting_receipt")) {
+      return "awaiting_receipt";
+    }
+    return "sending";
+  };
+
   const emitProgress = (force = false) => {
-    const now = performance.now();
-    if (!force && lastEmitAt > 0 && now - lastEmitAt < PROGRESS_EMIT_INTERVAL_MS) return;
-    lastEmitAt = now;
-    let loadedBytes = 0;
-    for (let i = 0; i < chunkLoaded.length; i++) loadedBytes += chunkLoaded[i]!;
-    loadedBytes = Math.min(totalBytes, loadedBytes);
-    const fraction = totalBytes > 0 ? Math.min(0.999, loadedBytes / totalBytes) : 0;
+    if (signal.aborted) return;
+    const t = performance.now();
+    if (!force && lastEmitAt > 0 && t - lastEmitAt < PROGRESS_EMIT_INTERVAL_MS) return;
+    lastEmitAt = t;
+    const confirmedBytes = computeConfirmedBytes();
+    const inFlightBytes = computeInFlightBytes();
+    const bps = currentConfirmedBps(t);
+    const stage = currentStage();
+    const fraction = totalBytes > 0 ? Math.min(0.999, confirmedBytes / totalBytes) : 0;
     onProgress(fraction, {
-      loadedBytes,
+      loadedBytes: confirmedBytes,
       totalBytes,
-      bytesPerSecond: meter.sample(loadedBytes, now),
+      bytesPerSecond: bps,
       uploadId: session.uploadId,
+      stage,
+      confirmedBytes,
+      inFlightBytes,
+      confirmedChunks: confirmedChunks.size,
+      totalChunks: activeTotalChunks,
+      ...(retryingInfo ? { retryingChunk: retryingInfo.chunk, retryAttempt: retryingInfo.attempt } : {}),
       ...(resumedBytes > 0 ? { resumedBytes } : {}),
     });
   };
   emitProgress(true);
 
-  const pendingIndices: number[] = [];
-  for (let index = 0; index < session.totalChunks; index++) {
-    if (!doneSet.has(index)) pendingIndices.push(index);
-  }
-
-  // 某个分片遭遇不可重试错误（如 401/403/400）时尽快终止同批其余并发分片。
+  // 某个分片遭遇不可重试错误（如 401/403/400/404/409）或命中已完成回执时，立即终止同批其余在途任务与退避。
   const batchController = new AbortController();
-  const propagateAbort = () => batchController.abort();
+  const propagateAbort = () => {
+    batchController.abort();
+    wake();
+  };
   signal.addEventListener("abort", propagateAbort, { once: true });
 
-  let cursor = 0;
+  let targetConcurrency = plan.initialConcurrency;
+  let consecutiveCleanChunks = 0;
   let fatalError: unknown = null;
-  const worker = async () => {
-    while (cursor < pendingIndices.length) {
-      if (batchController.signal.aborted || fatalError) return;
-      const index = pendingIndices[cursor++]!;
-      const start = index * session.chunkSize;
-      const end = Math.min(totalBytes, start + session.chunkSize);
-      const blob = input.file.slice(start, end);
-      const url = `${sessionUrl}/chunks/${index}`;
-      let attempt = 0;
-      for (;;) {
-        attempt += 1;
-        chunkLoaded[index] = 0;
-        try {
-          await uploadChunkBlob(url, blob, batchController.signal, loaded => {
-            chunkLoaded[index] = loaded;
-            emitProgress(false);
-          });
-          chunkLoaded[index] = blob.size;
-          emitProgress(true);
-          break;
-        } catch (error) {
-          chunkLoaded[index] = 0;
-          if (signal.aborted) throw abortError();
-          // 兄弟 worker 触发 batchController.abort() 后，不得用本地 AbortError 覆盖首个真实致命错误。
-          if (batchController.signal.aborted && fatalError) throw fatalError;
-          if (attempt >= CHUNK_MAX_ATTEMPTS || !isRetryableUploadError(error)) {
-            fatalError ??= error;
-            batchController.abort();
-            throw fatalError;
-          }
-          emitProgress(true);
-          await waitRetryDelay(attempt === 1 ? 1000 : 2500, batchController.signal);
-        }
+  let shortcutReceipt: UploadReceipt | null = null;
+  let dirty = false;
+  let wakeResolve: (() => void) | null = null;
+  const wake = () => {
+    dirty = true;
+    const fn = wakeResolve;
+    wakeResolve = null;
+    fn?.();
+  };
+  const waitForEvent = () => {
+    if (dirty) { dirty = false; return Promise.resolve(); }
+    return new Promise<void>(resolve => { wakeResolve = () => { dirty = false; resolve(); }; });
+  };
+
+  const settleListeners = new Set<() => void>();
+  const notifyInFlightChanged = () => {
+    if (inFlight.size === 0) {
+      for (const fn of [...settleListeners]) fn();
+    }
+  };
+  const waitForInFlightSettle = (ms: number, waitSignal: AbortSignal): Promise<void> => {
+    if (inFlight.size === 0 || waitSignal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const done = () => {
+        window.clearTimeout(timer);
+        settleListeners.delete(done);
+        waitSignal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        settleListeners.delete(done);
+        reject(abortError());
+      };
+      const timer = window.setTimeout(done, ms);
+      settleListeners.add(done);
+      waitSignal.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+
+  // 监听标签隐藏或工作台切至设置/其他页面，主动降低并发为 1，切回后按干净分片逐步恢复。
+  let visibilityCleanup: (() => void) | undefined;
+  let workspaceObserver: MutationObserver | undefined;
+  if (typeof document !== "undefined") {
+    const onPressureChange = () => wake();
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onPressureChange);
+      visibilityCleanup = () => document.removeEventListener("visibilitychange", onPressureChange);
+    }
+    if (typeof MutationObserver !== "undefined" && typeof document.querySelector === "function") {
+      const chatWorkspace = document.querySelector(".agent-chat-workspace");
+      if (chatWorkspace) {
+        workspaceObserver = new MutationObserver(onPressureChange);
+        workspaceObserver.observe(chatWorkspace, { attributes: true, attributeFilter: ["hidden"] });
       }
     }
+  }
+
+  const awaitingReconcile = new Map<number, unknown>();
+  const activePromises = new Set<Promise<void>>();
+  let pendingTimers = 0;
+  let reconcileRetryCount = 0;
+
+  const scheduleDelayedRetry = (index: number, delayMs: number) => {
+    pendingTimers += 1;
+    let p!: Promise<void>;
+    p = waitRetryDelay(delayMs, batchController.signal)
+      .then(() => {
+        if (signal.aborted || batchController.signal.aborted || fatalError || shortcutReceipt) return;
+        if (!confirmedChunks.has(index) && !inFlight.has(index) && !pendingQueue.includes(index)) {
+          pendingQueue.unshift(index);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        pendingTimers -= 1;
+        activePromises.delete(p);
+        wake();
+      });
+    activePromises.add(p);
+  };
+
+  const startCoalescedReconcile = () => {
+    if (reconcilePromise || signal.aborted || fatalError || shortcutReceipt) return;
+    reconciling = true;
+    reconcilePromise = (async () => {
+      // 1. 停止派发新分片，并给已在途分片一个有界收敛窗口。
+      emitProgress(true);
+      if (inFlight.size > 0) {
+        await waitForInFlightSettle(RECONCILE_SETTLE_MS, batchController.signal);
+      }
+      if (signal.aborted) throw abortError();
+      if (fatalError || shortcutReceipt) return;
+
+      // 捕获本轮核对前已进入待核对队列的分片；核对期间新失败的分片留给下一轮。
+      const snapshotAwaiting = new Map(awaitingReconcile);
+      awaitingReconcile.clear();
+
+      // 2. 复用原始 commandId/摘要/文件描述/权限/expectedRevision 发起单次服务端状态核对。
+      let reconciled: UploadSessionState;
+      try {
+        reconciled = validateSessionState(
+          await requestJson<UploadSessionState>("POST", base, initPayload(activeChunkSize), undefined, batchController.signal),
+          totalBytes,
+        );
+      } catch (err) {
+        if (signal.aborted) throw abortError();
+        if (shortcutReceipt) return;
+        if (!isRetryableUploadError(err) || reconcileRetryCount + 1 >= CHUNK_MAX_ATTEMPTS) {
+          fatalError ??= err;
+          batchController.abort();
+          return;
+        }
+        reconcileRetryCount += 1;
+        // 核对本身遇到短暂断连：退避（联网立即唤醒）后重新放回待核对集合。
+        for (const [idx, priorErr] of snapshotAwaiting.entries()) {
+          if (!awaitingReconcile.has(idx)) awaitingReconcile.set(idx, priorErr);
+        }
+        await waitRetryDelay(reconcileRetryCount === 1 ? 1000 : 2500, batchController.signal);
+        return;
+      }
+
+      // 用户在核对在途期间取消：严禁复活任务。
+      if (signal.aborted) throw abortError();
+      reconcileRetryCount = 0;
+
+      if (reconciled.completedReceipt) {
+        shortcutReceipt = reconciled.completedReceipt;
+        batchController.abort();
+        return;
+      }
+
+      if (reconciled.chunkSize !== activeChunkSize || reconciled.totalChunks !== activeTotalChunks) {
+        activeChunkSize = reconciled.chunkSize;
+        activeTotalChunks = reconciled.totalChunks;
+        confirmedChunks.clear();
+        pendingQueue.length = 0;
+        attemptsByChunk.length = activeTotalChunks;
+        attemptsByChunk.fill(0);
+      }
+
+      for (const idx of reconciled.uploadedChunks) {
+        if (Number.isInteger(idx) && idx >= 0 && idx < activeTotalChunks) {
+          confirmedChunks.add(idx);
+        }
+      }
+      for (let i = pendingQueue.length - 1; i >= 0; i--) {
+        if (confirmedChunks.has(pendingQueue[i]!)) pendingQueue.splice(i, 1);
+      }
+
+      // 3. 只补传服务端明确缺失的分片；服务端已存在的分片直接跳过（0 重复字节）。
+      const missingFromBatch: number[] = [];
+      for (const [idx, err] of snapshotAwaiting.entries()) {
+        if (confirmedChunks.has(idx) || inFlight.has(idx)) continue;
+        if ((attemptsByChunk[idx] ?? 0) >= CHUNK_MAX_ATTEMPTS) {
+          fatalError ??= err;
+          batchController.abort();
+          return;
+        }
+        missingFromBatch.push(idx);
+      }
+      for (let idx = 0; idx < activeTotalChunks; idx++) {
+        if (
+          !confirmedChunks.has(idx) &&
+          !inFlight.has(idx) &&
+          !awaitingReconcile.has(idx) &&
+          !missingFromBatch.includes(idx) &&
+          !pendingQueue.includes(idx)
+        ) {
+          pendingQueue.push(idx);
+        }
+      }
+      if (missingFromBatch.length > 0) {
+        missingFromBatch.sort((a, b) => a - b);
+        const firstMissing = missingFromBatch[0]!;
+        reconciling = false;
+        retryingInfo = { chunk: firstMissing + 1, attempt: (attemptsByChunk[firstMissing] ?? 0) + 1 };
+        emitProgress(true);
+        const maxAttempts = Math.max(...missingFromBatch.map(idx => attemptsByChunk[idx] ?? 1));
+        await waitRetryDelay(maxAttempts <= 1 ? 1000 : 2500, batchController.signal);
+        if (signal.aborted || fatalError || shortcutReceipt) return;
+        for (const idx of missingFromBatch.reverse()) {
+          if (!confirmedChunks.has(idx) && !inFlight.has(idx) && !pendingQueue.includes(idx)) {
+            pendingQueue.unshift(idx);
+          }
+        }
+      } else {
+        retryingInfo = null;
+      }
+    })().catch(error => {
+      if (signal.aborted) {
+        fatalError ??= abortError();
+      } else if (!shortcutReceipt) {
+        fatalError ??= error;
+        batchController.abort();
+      }
+    }).finally(() => {
+      reconciling = false;
+      reconcilePromise = null;
+      emitProgress(true);
+      wake();
+    });
+  };
+
+  const launchChunk = (index: number, plannedConcurrency: number) => {
+    attemptsByChunk[index] = (attemptsByChunk[index] ?? 0) + 1;
+    const start = index * activeChunkSize;
+    const end = Math.min(totalBytes, start + activeChunkSize);
+    const blob = input.file.slice(start, end);
+    const url = `${sessionUrl}/chunks/${index}`;
+    const tNow = performance.now();
+    if (inFlight.size === 0 && activeTransferStartAt === null) {
+      activeTransferStartAt = tNow;
+    }
+    const timeouts = computeUploadTimeouts(blob.size, {
+      recentBps: freshRecentBps(uploadNetworkProfile, tNow),
+      activeConcurrency: Math.max(1, plannedConcurrency),
+      receiptWaitSamplesMs: uploadNetworkProfile.receiptWaitSamplesMs,
+    });
+    inFlight.set(index, { loaded: 0, stage: "sending" });
+    let p!: Promise<void>;
+    p = (async () => {
+      try {
+        await uploadChunkBlob(url, session.uploadId, index, blob, batchController.signal, timeouts, {
+          onLoaded: loaded => {
+            const entry = inFlight.get(index);
+            if (entry) entry.loaded = loaded;
+            emitProgress(false);
+          },
+          onStage: stage => {
+            const entry = inFlight.get(index);
+            if (entry) entry.stage = stage;
+            emitProgress(stage === "awaiting_receipt");
+          },
+          onReceiptTiming: receiptWaitMs => {
+            recordReceiptLatency(receiptWaitMs);
+          },
+        });
+        const tDone = performance.now();
+        inFlight.delete(index);
+        if (inFlight.size === 0 && activeTransferStartAt !== null) {
+          accumulatedTransferMs += Math.max(0, tDone - activeTransferStartAt);
+          activeTransferStartAt = null;
+        }
+        confirmedChunks.add(index);
+        sessionConfirmedFreshBytes += blob.size;
+        const confirmedBps = currentConfirmedBps(tDone);
+        if (confirmedBps !== null) {
+          recordUploadTelemetryBps(confirmedBps, tDone);
+        } else {
+          const chunkElapsedMs = tDone - tNow;
+          if (chunkElapsedMs >= 10) {
+            recordUploadTelemetryBps((blob.size * 1000) / chunkElapsedMs, tDone);
+          }
+        }
+        if (retryingInfo?.chunk === index + 1) retryingInfo = null;
+        const measuredBps = freshRecentBps(uploadNetworkProfile, tDone);
+        const maxConcurrencyForLink =
+          measuredBps === null ? 1
+          : measuredBps < SLOW_UPLINK_BPS ? 1
+          : measuredBps < MODERATE_UPLINK_BPS ? 2
+          : CHUNK_CONCURRENCY;
+        if (!isUploadBackgrounded()) {
+          consecutiveCleanChunks += 1;
+          if (targetConcurrency > maxConcurrencyForLink) {
+            targetConcurrency = maxConcurrencyForLink;
+            consecutiveCleanChunks = 0;
+          } else if (targetConcurrency < maxConcurrencyForLink) {
+            const neededClean = measuredBps !== null && measuredBps >= FAST_RAMP_UPLINK_BPS ? 1 : 2;
+            if (consecutiveCleanChunks >= neededClean) {
+              uploadNetworkProfile.congestedUntilMs = 0;
+              targetConcurrency += 1;
+              consecutiveCleanChunks = 0;
+            }
+          } else if (consecutiveCleanChunks >= 2) {
+            uploadNetworkProfile.congestedUntilMs = 0;
+          }
+        }
+        emitProgress(true);
+      } catch (error) {
+        inFlight.delete(index);
+        if (inFlight.size === 0 && activeTransferStartAt !== null) {
+          accumulatedTransferMs += Math.max(0, performance.now() - activeTransferStartAt);
+          activeTransferStartAt = null;
+        }
+        if (signal.aborted) {
+          fatalError ??= abortError();
+          batchController.abort();
+          return;
+        }
+        if (shortcutReceipt) return;
+        // 兄弟 worker 触发 batchController.abort() 后，不得用本地 AbortError 覆盖首个真实致命错误。
+        if (batchController.signal.aborted && fatalError) return;
+        if (!isRetryableUploadError(error)) {
+          fatalError ??= error;
+          batchController.abort();
+          return;
+        }
+        const isRateLimited = error instanceof AgentApiError && error.payload.status === 429;
+        targetConcurrency = isRateLimited ? 1 : Math.max(1, targetConcurrency - 1);
+        consecutiveCleanChunks = 0;
+        uploadNetworkProfile.congestedUntilMs = performance.now() + 30_000;
+
+        if (isUnknownOutcomeError(error)) {
+          awaitingReconcile.set(index, error);
+          emitProgress(true);
+          return;
+        }
+        if ((attemptsByChunk[index] ?? 0) >= CHUNK_MAX_ATTEMPTS) {
+          fatalError ??= error;
+          batchController.abort();
+          return;
+        }
+        const retryAfterMs = (error && typeof error === "object" ? retryAfterByError.get(error) : undefined);
+        const delayMs = retryAfterMs ?? ((attemptsByChunk[index] ?? 1) === 1 ? 1000 : 2500);
+        retryingInfo = { chunk: index + 1, attempt: (attemptsByChunk[index] ?? 1) + 1 };
+        emitProgress(true);
+        scheduleDelayedRetry(index, delayMs);
+      } finally {
+        notifyInFlightChanged();
+      }
+    })().finally(() => {
+      activePromises.delete(p);
+      wake();
+    });
+    activePromises.add(p);
   };
 
   try {
-    const workerCount = Math.min(CHUNK_CONCURRENCY, pendingIndices.length);
-    if (workerCount > 0) {
-      const results = await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
-      if (fatalError) throw fatalError;
-      const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
-      if (rejected) throw rejected.reason;
+    while (!fatalError && !shortcutReceipt && !signal.aborted) {
+      if (confirmedChunks.size >= activeTotalChunks) break;
+      if (awaitingReconcile.size > 0 && !reconcilePromise) {
+        startCoalescedReconcile();
+      }
+      if (!reconcilePromise) {
+        const allowed = isUploadBackgrounded() ? 1 : targetConcurrency;
+        const plannedConcurrency = Math.min(allowed, inFlight.size + pendingQueue.length);
+        while (
+          inFlight.size < allowed &&
+          pendingQueue.length > 0 &&
+          !reconcilePromise &&
+          !fatalError &&
+          !shortcutReceipt &&
+          !signal.aborted
+        ) {
+          const nextIndex = pendingQueue.shift()!;
+          if (confirmedChunks.has(nextIndex) || inFlight.has(nextIndex)) continue;
+          launchChunk(nextIndex, plannedConcurrency);
+        }
+      }
+      if (fatalError || shortcutReceipt || signal.aborted || confirmedChunks.size >= activeTotalChunks) break;
+      if (inFlight.size === 0 && !reconcilePromise && pendingTimers === 0 && pendingQueue.length === 0 && awaitingReconcile.size === 0) {
+        break;
+      }
+      await waitForEvent();
     }
+
+    if (activePromises.size > 0) await Promise.allSettled([...activePromises]);
+    if (reconcilePromise) await Promise.allSettled([reconcilePromise]);
+
+    if (signal.aborted) throw abortError();
+    if (shortcutReceipt) {
+      onProgress(1, {
+        loadedBytes: totalBytes,
+        totalBytes,
+        bytesPerSecond: null,
+        resumedBytes: totalBytes,
+        confirmedBytes: totalBytes,
+        inFlightBytes: 0,
+        confirmedChunks: activeTotalChunks,
+        totalChunks: activeTotalChunks,
+        stage: "stored",
+      });
+      return shortcutReceipt;
+    }
+    if (fatalError) throw fatalError;
+    if (confirmedChunks.size < activeTotalChunks) {
+      throw new Error("仍有分片未完成确认，请重试上传。");
+    }
+
     signal.throwIfAborted();
-    onProgress(1, { loadedBytes: totalBytes, totalBytes, bytesPerSecond: null, uploadId: session.uploadId });
+    onProgress(1, {
+      loadedBytes: totalBytes,
+      totalBytes,
+      bytesPerSecond: null,
+      uploadId: session.uploadId,
+      stage: "verifying",
+      confirmedBytes: totalBytes,
+      inFlightBytes: 0,
+      confirmedChunks: activeTotalChunks,
+      totalChunks: activeTotalChunks,
+    });
     const complete = async () => {
       const receipt = await requestJson<UploadReceipt | null>("POST", `${sessionUrl}/complete`, {
         commandId: input.commandId, expectedRevision: input.expectedRevision, digest,
       }, undefined, signal);
-      if (receipt === null) throw new Error("未收到上传回执，请重试。");
+      if (receipt === null || typeof receipt !== "object") throw new Error("未收到上传回执，请重试。");
       return receipt;
     };
     try {
@@ -479,6 +1240,8 @@ async function uploadChunkedFile(
       return await complete();
     }
   } finally {
+    visibilityCleanup?.();
+    workspaceObserver?.disconnect();
     signal.removeEventListener("abort", propagateAbort);
     signal.removeEventListener("abort", cleanupOnAbort);
   }
@@ -544,39 +1307,26 @@ function readSnapshot(conversationId: string): Promise<Snapshot> {
   return pending;
 }
 
-const profileReads = new Map<string, Promise<UserProfile>>();
-function readUserProfile(): Promise<UserProfile> {
-  const existing = profileReads.get("current");
-  if (existing) return existing;
-  const pending = requestJson<UserProfile>("GET", "/api/agent/v1/profile")
-    .finally(() => { profileReads.delete("current"); });
-  profileReads.set("current", pending);
-  return pending;
+function readUserProfile(options?: CoalescedReadOptions): Promise<UserProfile> {
+  return coalesceSettingsRead("profile", () => requestJson<UserProfile>("GET", "/api/agent/v1/profile"), options);
 }
 
-const storageReads = new Map<string, Promise<StorageUsage>>();
-function readStorageUsage(): Promise<StorageUsage> {
-  const existing = storageReads.get("current");
-  if (existing) return existing;
-  const pending = requestJson<StorageUsage>("GET", "/api/agent/v1/storage")
-    .finally(() => { storageReads.delete("current"); });
-  storageReads.set("current", pending);
-  return pending;
+function readStorageUsage(options?: CoalescedReadOptions): Promise<StorageUsage> {
+  return coalesceSettingsRead("storage", () => requestJson<StorageUsage>("GET", "/api/agent/v1/storage"), options);
 }
 
-const budgetReads = new Map<string, Promise<BudgetSummary>>();
-function readBudgetSummary(conversationId: string | null): Promise<BudgetSummary> {
-  const key = conversationId ?? "__global__";
-  const existing = budgetReads.get(key);
-  if (existing) return existing;
-  const pending = requestJson<BudgetSummary>(
-    "GET",
-    "/api/agent/v1/profile/budget" + (conversationId === null ? "" : "?conversationId=" + encodeURIComponent(conversationId)),
-    undefined,
-    "no-store",
-  ).finally(() => { budgetReads.delete(key); });
-  budgetReads.set(key, pending);
-  return pending;
+function readBudgetSummary(conversationId: string | null, options?: CoalescedReadOptions): Promise<BudgetSummary> {
+  const key = `budget:${conversationId ?? "__global__"}` as const;
+  return coalesceSettingsRead(
+    key,
+    () => requestJson<BudgetSummary>(
+      "GET",
+      "/api/agent/v1/profile/budget" + (conversationId === null ? "" : "?conversationId=" + encodeURIComponent(conversationId)),
+      undefined,
+      "no-store",
+    ),
+    options,
+  );
 }
 
 export const agentApi = {
@@ -593,40 +1343,93 @@ export const agentApi = {
     requestJson<RemixTimeline>("GET", `/api/agent/v1/runs/${encodeURIComponent(runId)}/remix-timeline?revisionId=${encodeURIComponent(revisionId)}`, undefined, "no-store"),
   remixRun: (runId: string, input: RemixCommand) =>
     requestJson<LocalCreationReceipt>("POST", `/api/agent/v1/runs/${encodeURIComponent(runId)}/remix-proposals`, input),
-  studioAccounts: () => requestJson<StudioAccounts>("GET", "/api/agent/v1/settings/accounts", undefined, "no-store"),
-  createStudioAccount: (input: CreateStudioAccount) => requestJson<StudioAccounts>("POST", "/api/agent/v1/settings/accounts", input),
-  updateStudioAccount: (username: string, input: UpdateStudioAccount) =>
-    requestJson<StudioAccounts>("PATCH", "/api/agent/v1/settings/accounts/" + encodeURIComponent(username), input),
-  budgetPolicies: () => requestJson<BudgetPolicies>("GET", "/api/agent/v1/settings/budgets", undefined, "no-store"),
-  saveBudgetPolicy: (input: SaveBudgetPolicy) => requestJson<BudgetPolicy>("POST", "/api/agent/v1/settings/budgets", input),
+  studioAccounts: (options?: CoalescedReadOptions) =>
+    coalesceSettingsRead("team-accounts", () => requestJson<StudioAccounts>("GET", "/api/agent/v1/settings/accounts", undefined, "no-store"), options),
+  createStudioAccount: (input: CreateStudioAccount) => {
+    invalidateSettingsResources("team-accounts");
+    return requestJson<StudioAccounts>("POST", "/api/agent/v1/settings/accounts", input)
+      .finally(() => invalidateSettingsResources("team-accounts"));
+  },
+  updateStudioAccount: (username: string, input: UpdateStudioAccount) => {
+    invalidateSettingsResources("team-accounts");
+    return requestJson<StudioAccounts>("PATCH", "/api/agent/v1/settings/accounts/" + encodeURIComponent(username), input)
+      .finally(() => invalidateSettingsResources("team-accounts"));
+  },
+  budgetPolicies: (options?: CoalescedReadOptions) =>
+    coalesceSettingsRead("team-budgets", () => requestJson<BudgetPolicies>("GET", "/api/agent/v1/settings/budgets", undefined, "no-store"), options),
+  saveBudgetPolicy: (input: SaveBudgetPolicy) => {
+    invalidateSettingsResources("team-budgets");
+    invalidateSettingsPrefix("budget:");
+    return requestJson<BudgetPolicy>("POST", "/api/agent/v1/settings/budgets", input)
+      .finally(() => { invalidateSettingsResources("team-budgets"); invalidateSettingsPrefix("budget:"); });
+  },
   readBudgetSummary,
-  readProviderConnections: () => requestJson<ProviderConnectionSettings>("GET", "/api/agent/v1/settings/model-connections"),
-  saveProviderConnection: (input: SaveProviderConnection) => requestJson<SaveProviderConnectionReceipt>("POST", "/api/agent/v1/settings/model-connections", input),
+  readProviderConnections: (options?: CoalescedReadOptions) =>
+    coalesceSettingsRead(
+      "model-connections",
+      () => requestJson<ProviderConnectionSettings>("GET", "/api/agent/v1/settings/model-connections"),
+      { ...options, containsSecret: hasProviderConnectionSecret },
+    ),
+  saveProviderConnection: (input: SaveProviderConnection) => {
+    invalidateSettingsResources("model-connections");
+    return requestJson<SaveProviderConnectionReceipt>("POST", "/api/agent/v1/settings/model-connections", input)
+      .finally(() => invalidateSettingsResources("model-connections"));
+  },
   probeProviderConnection: (id: string) => requestJson<ProviderConnectionProbe>("GET", `/api/agent/v1/settings/model-connections/${encodeURIComponent(id)}/probe`),
   listAvailableProviderModels: (id: string) => requestJson<AvailableProviderModels>("GET", `/api/agent/v1/settings/model-connections/${encodeURIComponent(id)}/models`),
 
   bootstrap: readBootstrap,
 
-  readSkillPackages: () => requestJson<SkillPackagesView>("GET", "/api/agent/v1/settings/skills", undefined, "no-store"),
-  installSkillPackage: (input: InstallSkillPackage) => requestJson<SkillPackagesView>("POST", "/api/agent/v1/settings/skills/install", input, "no-store"),
-  removeSkillPackage: (input: RemoveSkillPackage) => requestJson<SkillPackagesView>("POST", "/api/agent/v1/settings/skills/remove", input, "no-store"),
+  readSkillPackages: (options?: CoalescedReadOptions) =>
+    coalesceSettingsRead("skills", () => requestJson<SkillPackagesView>("GET", "/api/agent/v1/settings/skills", undefined, "no-store"), options),
+  installSkillPackage: (input: InstallSkillPackage) => {
+    invalidateSettingsResources("skills");
+    return requestJson<SkillPackagesView>("POST", "/api/agent/v1/settings/skills/install", input, "no-store")
+      .finally(() => invalidateSettingsResources("skills"));
+  },
+  removeSkillPackage: (input: RemoveSkillPackage) => {
+    invalidateSettingsResources("skills");
+    return requestJson<SkillPackagesView>("POST", "/api/agent/v1/settings/skills/remove", input, "no-store")
+      .finally(() => invalidateSettingsResources("skills"));
+  },
 
-  readFreeServiceSettingsDirectory: () =>
-    requestJson<FreeServiceSettingsDirectory>("GET", "/api/agent/v1/settings/services"),
+  readFreeServiceSettingsDirectory: (options?: CoalescedReadOptions) =>
+    coalesceSettingsRead(
+      "services-directory",
+      () => requestJson<FreeServiceSettingsDirectory>("GET", "/api/agent/v1/settings/services"),
+      { ...options, containsSecret: hasFreeServiceSecret },
+    ),
 
-  readFreeServiceSettings: (serviceId: FreeServiceId) =>
-    requestJson<FreeServiceSettings>("GET", `/api/agent/v1/settings/services/${serviceId}`),
+  readFreeServiceSettings: (serviceId: FreeServiceId, options?: CoalescedReadOptions) =>
+    coalesceSettingsRead(
+      `service:${serviceId}`,
+      () => requestJson<FreeServiceSettings>("GET", `/api/agent/v1/settings/services/${serviceId}`),
+      { ...options, containsSecret: hasFreeServiceSecret },
+    ),
 
-  saveFreeServiceSettings: (serviceId: FreeServiceId, input: SaveFreeServiceSettingsInput) =>
-    requestJson<SaveFreeServiceSettingsReceipt>("PATCH", `/api/agent/v1/settings/services/${serviceId}`, input),
+  saveFreeServiceSettings: (serviceId: FreeServiceId, input: SaveFreeServiceSettingsInput) => {
+    const affected = serviceId === "edge-tts"
+      ? (["services-directory", `service:${serviceId}`, "model-connections"] as const)
+      : (["services-directory", `service:${serviceId}`] as const);
+    invalidateSettingsResources(...affected);
+    return requestJson<SaveFreeServiceSettingsReceipt>("PATCH", `/api/agent/v1/settings/services/${serviceId}`, input)
+      .finally(() => invalidateSettingsResources(...affected));
+  },
 
   storageUsage: readStorageUsage,
-  cleanupStorage: (input: CleanupStorage) => requestJson<StorageCleanupReceipt>("POST", "/api/agent/v1/storage/cleanup", input),
+  cleanupStorage: (input: CleanupStorage) => {
+    invalidateSettingsResources("storage");
+    return requestJson<StorageCleanupReceipt>("POST", "/api/agent/v1/storage/cleanup", input)
+      .finally(() => invalidateSettingsResources("storage"));
+  },
 
   readUserProfile,
 
-  saveUserProfile: (input: SaveUserProfile) =>
-    requestJson<SaveUserProfileReceipt>("PATCH", "/api/agent/v1/profile", input),
+  saveUserProfile: (input: SaveUserProfile) => {
+    invalidateSettingsResources("profile");
+    return requestJson<SaveUserProfileReceipt>("PATCH", "/api/agent/v1/profile", input)
+      .finally(() => invalidateSettingsResources("profile"));
+  },
 
   listConversations,
 
@@ -681,8 +1484,10 @@ export const agentApi = {
   anchorMessages: (conversationId: string, anchorMessageId: string) =>
     requestJson<MessagePage>("GET", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/messages?anchorMessageId=${encodeURIComponent(anchorMessageId)}`),
 
-  listLibraryVideos: (cursor?: string) =>
-    requestJson<LibraryVideoPage>("GET", `/api/agent/v1/library/videos${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+  listLibraryVideos: (cursor?: string, options?: CoalescedReadOptions) =>
+    cursor
+      ? requestJson<LibraryVideoPage>("GET", `/api/agent/v1/library/videos?cursor=${encodeURIComponent(cursor)}`)
+      : coalesceSettingsRead("library-first", () => requestJson<LibraryVideoPage>("GET", "/api/agent/v1/library/videos"), options),
 };
 
 export function messageInput(text: string, target: Target | null): MessageInput {

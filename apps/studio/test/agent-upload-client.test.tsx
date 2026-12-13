@@ -1,8 +1,17 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { agentApi, AgentApiError, type UploadProgressMetrics } from "../src/client/agent/api.js";
+import {
+  agentApi,
+  AgentApiError,
+  chooseUploadChunkPlan,
+  computeUploadTimeouts,
+  resetUploadNetworkProfile,
+  type UploadProgressMetrics,
+  type UploadProgressStage,
+} from "../src/client/agent/api.js";
 import { hashBlobSha256, Sha256 } from "../src/client/agent/sha256.js";
-import { useComposerUploads } from "../src/client/agent/useComposerUploads.js";
+import { UploadChips } from "../src/client/agent/UploadChips.js";
+import { useComposerUploads, type PendingUpload } from "../src/client/agent/useComposerUploads.js";
 import type { Conversation, UploadReceipt } from "../src/shared/agent/generated/contracts.js";
 
 async function referenceSha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
@@ -41,6 +50,7 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
     cleanup();
     globalThis.XMLHttpRequest = originalXhr;
     globalThis.fetch = originalFetch;
+    resetUploadNetworkProfile();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
@@ -126,12 +136,176 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
     expect(progressEvents.at(-1)!.fraction).toBe(1);
     expect(fetchCalls.map(c => `${c.method} ${c.url}`)).toEqual([
       "POST /api/agent/v1/conversations/conv-chunk/upload-sessions",
+      "POST /api/agent/v1/conversations/conv-chunk/upload-sessions",
       `POST /api/agent/v1/conversations/conv-chunk/upload-sessions/${"a".repeat(32)}/complete`,
     ]);
     const expectedZeroDigest = await referenceSha256Hex(new Uint8Array(fileSize));
+    expect((fetchCalls[0]!.body as { chunkSize?: number }).chunkSize).toBe(1024 * 1024);
+    expect(fetchCalls[1]!.body).toEqual({ ...(fetchCalls[0]!.body as Record<string, unknown>), chunkSize });
     expect((fetchCalls[0]!.body as { digest?: string }).digest).toBe(expectedZeroDigest);
-    expect((fetchCalls[1]!.body as { digest?: string }).digest).toBe(expectedZeroDigest);
-    expect(fetchCalls[1]!.body).toMatchObject({ commandId: "cmd-chunk-1", expectedRevision: 1 });
+    expect((fetchCalls[2]!.body as { digest?: string }).digest).toBe(expectedZeroDigest);
+    expect(fetchCalls[2]!.body).toMatchObject({ commandId: "cmd-chunk-1", expectedRevision: 1 });
+  });
+
+  it("U1 热修：零 progress 的 onerror 发生时（如服务端已 200 落盘但连接被 abort），先单次核对且已落盘分片 0 重复 PUT", async () => {
+    vi.useFakeTimers();
+    const totalBytes = 10 * 1024 * 1024;
+    const chunkSize = 4 * 1024 * 1024;
+    const uploadId = "9".repeat(32);
+    const file = new File([new Uint8Array(totalBytes)], "zero-progress-stored.mp4", { type: "video/mp4" });
+    const storedOnServer = new Set<number>();
+    const putAttempts: Record<number, number> = {};
+    let totalPutBytes = 0;
+    const fetchLog: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+      fetchLog.push({ method, url, body });
+      if (url.endsWith("/upload-sessions") && method === "POST") {
+        return Response.json({ uploadId, chunkSize, totalChunks: 3, uploadedChunks: [...storedOnServer] }, { status: 201 });
+      }
+      if (url.endsWith("/complete") && method === "POST") {
+        expect([...storedOnServer].sort()).toEqual([0, 1, 2]);
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    }) as typeof fetch;
+
+    class ZeroProgressStoredXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      private index = -1;
+      open(method: string, url: string) { expect(method).toBe("PUT"); this.index = Number(url.split("/").at(-1)); }
+      setRequestHeader() {}
+      abort() { this.onabort?.(); this.onloadend?.(); }
+      send(body: Blob) {
+        putAttempts[this.index] = (putAttempts[this.index] ?? 0) + 1;
+        totalPutBytes += body.size;
+        queueMicrotask(() => {
+          // 精准复现 Playwright route.fetch()->200 后 route.abort('failed')：
+          // 服务端已收下并落盘 chunk 0，但客户端 XHR 没收到任何 upload.onprogress / upload.onload 就触发 onerror。
+          if (this.index === 0 && putAttempts[0] === 1) {
+            storedOnServer.add(0);
+            this.onerror?.();
+            this.onloadend?.();
+            return;
+          }
+          storedOnServer.add(this.index);
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.upload.onload?.();
+          this.status = 200;
+          this.response = { uploadId, chunkIndex: this.index, sizeBytes: body.size };
+          this.onload?.();
+          this.onloadend?.();
+        });
+      }
+    }
+    globalThis.XMLHttpRequest = ZeroProgressStoredXhr as unknown as typeof XMLHttpRequest;
+
+    const stages: UploadProgressStage[] = [];
+    const task = agentApi.uploadFile(
+      "conv-zero-stored",
+      { commandId: "cmd-zero-stored", expectedRevision: 1, rights: "owned_or_licensed", file },
+      new AbortController().signal,
+      (_fraction, metrics) => { if (metrics?.stage) stages.push(metrics.stage); },
+    );
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await task).toEqual(receiptFixture);
+    const sessionCalls = fetchLog.filter(item => item.method === "POST" && item.url.endsWith("/upload-sessions"));
+    expect(sessionCalls).toHaveLength(2);
+    expect(sessionCalls[0]!.body?.chunkSize).toBe(1024 * 1024);
+    expect(sessionCalls[1]!.body).toEqual({ ...sessionCalls[0]!.body, chunkSize });
+    expect(putAttempts).toEqual({ 0: 1, 1: 1, 2: 1 });
+    expect(totalPutBytes).toBe(totalBytes);
+    expect(stages).toContain("reconciling");
+  });
+
+  it("U1 热修：零 progress 的 onerror 发生时若服务端未落盘（含同时失败），合并单次核对并只补传缺失分片", async () => {
+    vi.useFakeTimers();
+    const totalBytes = 14 * 1024 * 1024;
+    const chunkSize = 4 * 1024 * 1024;
+    const uploadId = "8".repeat(32);
+    const file = new File([new Uint8Array(totalBytes)], "zero-progress-missing.mp4", { type: "video/mp4" });
+    const storedOnServer = new Set<number>();
+    const putAttempts: Record<number, number> = {};
+    let sessionCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/upload-sessions") && method === "POST") {
+        sessionCalls += 1;
+        return Response.json({ uploadId, chunkSize, totalChunks: 4, uploadedChunks: [...storedOnServer] }, { status: 201 });
+      }
+      if (url.endsWith("/complete") && method === "POST") {
+        expect([...storedOnServer].sort()).toEqual([0, 1, 2, 3]);
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    }) as typeof fetch;
+
+    class ZeroProgressMissingXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      private index = -1;
+      open(method: string, url: string) { expect(method).toBe("PUT"); this.index = Number(url.split("/").at(-1)); }
+      setRequestHeader() {}
+      abort() { this.onabort?.(); this.onloadend?.(); }
+      send(body: Blob) {
+        const count = (putAttempts[this.index] ?? 0) + 1;
+        putAttempts[this.index] = count;
+        // 第 0 片快速 200 确认实测高速吞吐，放量并发至 2 后，chunk 1 与 chunk 2 同时触发零 progress onerror。
+        setTimeout(() => {
+          if (this.index === 1 && count === 1) {
+            storedOnServer.add(1);
+            this.onerror?.();
+            this.onloadend?.();
+            return;
+          }
+          if (this.index === 2 && count === 1) {
+            this.onerror?.();
+            this.onloadend?.();
+            return;
+          }
+          storedOnServer.add(this.index);
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.upload.onload?.();
+          this.status = 200;
+          this.response = { uploadId, chunkIndex: this.index, sizeBytes: body.size };
+          this.onload?.();
+          this.onloadend?.();
+        }, 20);
+      }
+    }
+    globalThis.XMLHttpRequest = ZeroProgressMissingXhr as unknown as typeof XMLHttpRequest;
+
+    const task = agentApi.uploadFile(
+      "conv-zero-missing",
+      { commandId: "cmd-zero-missing", expectedRevision: 1, rights: "owned_or_licensed", file },
+      new AbortController().signal,
+      () => {},
+    );
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await task).toEqual(receiptFixture);
+    // 1 次 init + 1 次合并核对：chunk 1 已落盘零重复，仅补传缺失的 chunk 2。
+    expect(sessionCalls).toBe(2);
+    expect(putAttempts).toEqual({ 0: 1, 1: 1, 2: 2, 3: 1 });
   });
 
   it("小文件单次上传长时间无进度时触发停滞看门狗并给出明确报错", async () => {
@@ -169,23 +343,25 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
   });
 
   it("并发分片遇到致命错误时保留首个真实错误，不被兄弟 worker 的 AbortError 覆盖", async () => {
-    const fileSize = 12 * 1024 * 1024;
+    const fileSize = 16 * 1024 * 1024;
     const chunkSize = 4 * 1024 * 1024;
+    const uploadId = "b".repeat(32);
     const bigFile = new File([new Uint8Array(fileSize)], "multi-err.mp4", { type: "video/mp4" });
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/upload-sessions") && init?.method === "POST") {
         return new Response(JSON.stringify({
-          uploadId: "b".repeat(32),
+          uploadId,
           chunkSize,
-          totalChunks: 3,
+          totalChunks: 4,
           uploadedChunks: [],
         }), { status: 201, headers: { "content-type": "application/json" } });
       }
       throw new Error(`unexpected fetch: ${init?.method} ${url}`);
     }) as typeof fetch;
 
-    const activeXhrs: FakeConcurrentXhr[] = [];
+    const concurrentXhrs: FakeConcurrentXhr[] = [];
+    let abortedSiblings = 0;
     class FakeConcurrentXhr {
       status = 0;
       response: unknown = null;
@@ -198,12 +374,24 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
       url = "";
       open(_method: string, url: string) { this.url = url; }
       setRequestHeader() {}
-      abort() { this.onabort?.(); this.onloadend?.(); }
-      send() {
-        activeXhrs.push(this);
-        if (activeXhrs.length === 3) {
-          // 三个分片都在途时，第 0 片返回不可重试 403；其余两片被 batchController.abort() 同步中止。
-          const first = activeXhrs[0]!;
+      abort() { abortedSiblings += 1; this.onabort?.(); this.onloadend?.(); }
+      send(body: Blob) {
+        if (this.url.endsWith("/chunks/0")) {
+          // 首片 20ms 快速确认以验证高速放量到并发 >= 2，随后让后续兄弟分片同时在途。
+          setTimeout(() => {
+            this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+            this.upload.onload?.();
+            this.status = 200;
+            this.response = { uploadId, chunkIndex: 0, sizeBytes: body.size };
+            this.onload?.();
+            this.onloadend?.();
+          }, 20);
+          return;
+        }
+        concurrentXhrs.push(this);
+        if (concurrentXhrs.length === 2) {
+          // 两片并发在途时，前一片返回不可重试 403；兄弟分片被 batchController.abort() 同步中止且不得覆盖 403。
+          const first = concurrentXhrs[0]!;
           first.status = 403;
           first.response = { code: "FORBIDDEN", message: "会话鉴权已失效", requestId: "req-403", retryAction: "none", currentRevisionId: null };
           first.onload?.();
@@ -220,6 +408,7 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
       controller.signal,
       () => {},
     )).rejects.toThrow("会话鉴权已失效");
+    expect(abortedSiblings).toBeGreaterThanOrEqual(1);
   });
 
   it("在 complete 校验阶段取消上传时立即中止 complete fetch 并发送 DELETE 清理分片会话", async () => {
@@ -681,6 +870,896 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
     expect((caughtError as AgentApiError).payload.status).toBe(409);
     expect((caughtError as AgentApiError).payload.code).toBe("IDEMPOTENCY_CONFLICT");
     expect(uploadedChunkUrls).toHaveLength(0);
+  });
+
+  it("U1.1 & U1.4: 分片已落盘但 200 回执丢失时单次核对、0 重复字节且确认进度单调不回退", async () => {
+    vi.useFakeTimers();
+    const totalBytes = Math.round(12.92 * 1024 * 1024);
+    const chunkSize = 4 * 1024 * 1024;
+    const uploadId = "f".repeat(32);
+    const file = new File([new Uint8Array(totalBytes)], "lost-receipt.mp4", { type: "video/mp4" });
+    const received = new Set<number>();
+    const puts: Array<{ index: number; bytes: number; duplicate: boolean }> = [];
+    const fetchLog: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+      fetchLog.push({ method, url, body });
+      if (url.endsWith("/upload-sessions") && method === "POST") {
+        return Response.json({ uploadId, chunkSize, totalChunks: 4, uploadedChunks: [...received] }, { status: 201 });
+      }
+      if (url.endsWith("/complete") && method === "POST") {
+        expect(received.size).toBe(4);
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    }) as typeof fetch;
+
+    class LostReceiptXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      private index = -1;
+      open(method: string, url: string) { expect(method).toBe("PUT"); this.index = Number(url.split("/").at(-1)); }
+      setRequestHeader() {}
+      abort() { this.onabort?.(); this.onloadend?.(); }
+      send(body: Blob) {
+        const lost = this.index === 0 && !received.has(0);
+        puts.push({ index: this.index, bytes: body.size, duplicate: received.has(this.index) });
+        received.add(this.index);
+        queueMicrotask(() => {
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.upload.onload?.();
+          if (lost) return;
+          this.status = 200;
+          this.response = { uploadId, chunkIndex: this.index, sizeBytes: body.size };
+          this.onload?.();
+          this.onloadend?.();
+        });
+      }
+    }
+    globalThis.XMLHttpRequest = LostReceiptXhr as unknown as typeof XMLHttpRequest;
+
+    const events: Array<{ fraction: number; confirmedBytes: number | undefined; stage: UploadProgressStage | undefined }> = [];
+    const task = agentApi.uploadFile(
+      "conv-lost",
+      { commandId: "cmd-lost-200", expectedRevision: 3, rights: "owned_or_licensed", file },
+      new AbortController().signal,
+      (fraction, metrics) => events.push({
+        fraction,
+        confirmedBytes: metrics?.confirmedBytes,
+        stage: metrics?.stage,
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(90_000);
+    const receipt = await task;
+    expect(receipt).toEqual(receiptFixture);
+    // 绝不重复上传已存分片，且绝不误用 GET /uploads/{commandId} 查询部分分片。
+    expect(puts.filter(item => item.duplicate)).toEqual([]);
+    expect(puts).toHaveLength(4);
+    expect(fetchLog.some(item => item.method === "GET" && item.url.includes("/uploads/"))).toBe(false);
+    const sessionCalls = fetchLog.filter(item => item.url.endsWith("/upload-sessions") && item.method === "POST");
+    expect(sessionCalls).toHaveLength(2);
+    expect(sessionCalls[0]!.body?.chunkSize).toBe(1024 * 1024);
+    expect(sessionCalls[1]!.body).toEqual({ ...sessionCalls[0]!.body, chunkSize });
+    // 确认进度单调不回退，并清晰区分已发待确认、核对中、服务器检查。
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i]!.fraction).toBeGreaterThanOrEqual(events[i - 1]!.fraction);
+    }
+    expect(events.some(e => e.stage === "awaiting_receipt")).toBe(true);
+    expect(events.some(e => e.stage === "reconciling")).toBe(true);
+    expect(events.at(-1)?.stage).toBe("verifying");
+    expect(events.at(-1)?.fraction).toBe(1);
+  });
+
+  it("U1.4: 两片同时等待确认超时合并为单次核对，只补传明确缺失的分片", async () => {
+    vi.useFakeTimers();
+    const totalBytes = 18 * 1024 * 1024;
+    const chunkSize = 4 * 1024 * 1024;
+    const uploadId = "1".repeat(32);
+    const file = new File([new Uint8Array(totalBytes)], "dual-timeout.mp4", { type: "video/mp4" });
+    const storedOnServer = new Set<number>();
+    const putCounts: Record<number, number> = {};
+    let sessionProbes = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/upload-sessions") && init?.method === "POST") {
+        sessionProbes += 1;
+        return Response.json({ uploadId, chunkSize, totalChunks: 5, uploadedChunks: [...storedOnServer] }, { status: 201 });
+      }
+      if (url.endsWith("/complete") && init?.method === "POST") {
+        expect(storedOnServer.size).toBe(5);
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${init?.method} ${url}`);
+    }) as typeof fetch;
+
+    class DualTimeoutXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      private index = -1;
+      open(_method: string, url: string) { this.index = Number(url.split("/").at(-1)); }
+      setRequestHeader() {}
+      abort() { this.onabort?.(); this.onloadend?.(); }
+      send(body: Blob) {
+        const attempt = (putCounts[this.index] ?? 0) + 1;
+        putCounts[this.index] = attempt;
+        setTimeout(() => {
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.upload.onload?.();
+          // 第 0 片快速 200 放量并发至 2；随后第 1 片已落盘但丢回执、第 2 片未落盘且丢回执，两者同时超时。
+          if (this.index === 1 && attempt === 1) {
+            storedOnServer.add(1);
+            return;
+          }
+          if (this.index === 2 && attempt === 1) {
+            return;
+          }
+          storedOnServer.add(this.index);
+          this.status = 200;
+          this.response = { uploadId, chunkIndex: this.index, sizeBytes: body.size };
+          this.onload?.();
+          this.onloadend?.();
+        }, 20);
+      }
+    }
+    globalThis.XMLHttpRequest = DualTimeoutXhr as unknown as typeof XMLHttpRequest;
+
+    const retryingEvents: Array<{ chunk: number | undefined; total: number | undefined }> = [];
+    const task = agentApi.uploadFile(
+      "conv-dual",
+      { commandId: "cmd-dual-timeout", expectedRevision: 1, rights: "owned_or_licensed", file },
+      new AbortController().signal,
+      (_fraction, metrics) => {
+        if (metrics?.stage === "retrying") {
+          retryingEvents.push({ chunk: metrics.retryingChunk, total: metrics.totalChunks });
+        }
+      },
+    );
+
+    await vi.advanceTimersByTimeAsync(40_000);
+    await task;
+    // 1 次 init + 1 次合并核对（两片同时超时不得发出两次核对）。
+    expect(sessionProbes).toBe(2);
+    // 第 1 片已存不重发；仅补传真正缺失的第 2 片；其余分片各发一次。
+    expect(putCounts).toEqual({ 0: 1, 1: 1, 2: 2, 3: 1, 4: 1 });
+    expect(retryingEvents.some(e => e.chunk === 3 && e.total === 5)).toBe(true);
+  });
+
+  it("U1.4: 未知结果核对命中 completedReceipt 时立即结束整批，不再发 PUT 或 complete", async () => {
+    vi.useFakeTimers();
+    const totalBytes = 14 * 1024 * 1024;
+    const chunkSize = 4 * 1024 * 1024;
+    const uploadId = "2".repeat(32);
+    const file = new File([new Uint8Array(totalBytes)], "reconcile-done.mp4", { type: "video/mp4" });
+    let initCalls = 0;
+    let completeCalls = 0;
+    let abortedSiblings = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/upload-sessions") && init?.method === "POST") {
+        initCalls += 1;
+        if (initCalls === 1) {
+          return Response.json({ uploadId, chunkSize, totalChunks: 4, uploadedChunks: [] }, { status: 201 });
+        }
+        return Response.json({
+          uploadId, chunkSize, totalChunks: 4, uploadedChunks: [0, 1, 2, 3], completedReceipt: receiptFixture,
+        }, { status: 201 });
+      }
+      if (url.endsWith("/complete")) {
+        completeCalls += 1;
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${init?.method} ${url}`);
+    }) as typeof fetch;
+
+    const putUrls: string[] = [];
+    class ReconcileCompletedXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      private url = "";
+      open(_method: string, url: string) { this.url = url; }
+      setRequestHeader() {}
+      abort() {
+        if (this.url.endsWith("/chunks/2")) abortedSiblings += 1;
+        this.onabort?.();
+        this.onloadend?.();
+      }
+      send(body: Blob) {
+        putUrls.push(this.url);
+        if (this.url.endsWith("/chunks/0")) {
+          setTimeout(() => {
+            this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+            this.upload.onload?.();
+            this.status = 200;
+            this.response = { uploadId, chunkIndex: 0, sizeBytes: body.size };
+            this.onload?.();
+            this.onloadend?.();
+          }, 20);
+          return;
+        }
+        if (this.url.endsWith("/chunks/1")) {
+          setTimeout(() => {
+            this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+            this.upload.onload?.();
+            // 丢 200 回执触发核对。
+          }, 20);
+        }
+        // 第 2 片保持在途；核对命中 completedReceipt 时应立即终止。
+      }
+    }
+    globalThis.XMLHttpRequest = ReconcileCompletedXhr as unknown as typeof XMLHttpRequest;
+
+    const task = agentApi.uploadFile(
+      "conv-shortcut",
+      { commandId: "cmd-shortcut", expectedRevision: 1, rights: "owned_or_licensed", file },
+      new AbortController().signal,
+      () => {},
+    );
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(await task).toEqual(receiptFixture);
+    expect(initCalls).toBe(2);
+    expect(completeCalls).toBe(0);
+    expect(putUrls).toHaveLength(3);
+    expect(abortedSiblings).toBeGreaterThanOrEqual(1);
+  });
+
+  it("U1.3: 发送无进展与等待确认两阶段物理有界计时，且 401/403/400/409 绝不自动重发", async () => {
+    const unknown1m = computeUploadTimeouts(1 * 1024 * 1024, { recentBps: null, activeConcurrency: 1 });
+    const unknown4m1 = computeUploadTimeouts(4 * 1024 * 1024, { recentBps: null, activeConcurrency: 1 });
+    const unknown4m3 = computeUploadTimeouts(4 * 1024 * 1024, { recentBps: null, activeConcurrency: 3 });
+    const fast = computeUploadTimeouts(4 * 1024 * 1024, { recentBps: 5 * 1024 * 1024, activeConcurrency: 3, receiptWaitSamplesMs: [120, 180, 220] });
+    const slow = computeUploadTimeouts(4 * 1024 * 1024, { recentBps: 100 * 1024, activeConcurrency: 1, receiptWaitSamplesMs: [40_000, 41_500] });
+
+    // 未知网络与弱网物理覆盖：1 MiB × 1 覆盖 100 KiB/s（10.2s），既有 4 MiB 会话覆盖 41s / 123s，且全部严格有界 <= 180s。
+    expect(unknown1m.receiptTimeoutMs).toBeGreaterThanOrEqual(30_000);
+    expect(unknown4m1.receiptTimeoutMs).toBeGreaterThanOrEqual(75_000);
+    expect(unknown4m1.receiptTimeoutMs).toBeLessThanOrEqual(180_000);
+    expect(unknown4m3.receiptTimeoutMs).toBeGreaterThanOrEqual(140_000);
+    expect(unknown4m3.receiptTimeoutMs).toBeLessThanOrEqual(180_000);
+
+    expect(fast.sendStallTimeoutMs).toBeGreaterThanOrEqual(20_000);
+    expect(fast.sendStallTimeoutMs).toBeLessThanOrEqual(60_000);
+    expect(slow.sendStallTimeoutMs).toBeGreaterThan(fast.sendStallTimeoutMs);
+    expect(slow.sendStallTimeoutMs).toBeLessThanOrEqual(60_000);
+    expect(fast.receiptTimeoutMs).toBeGreaterThanOrEqual(15_000);
+    expect(fast.receiptTimeoutMs).toBeLessThan(30_000);
+    expect(slow.receiptTimeoutMs).toBeGreaterThan(fast.receiptTimeoutMs);
+    expect(slow.receiptTimeoutMs).toBeLessThanOrEqual(180_000);
+
+    // 401、403、400、409 均不得触发自动重试或二次核对。
+    const file = new File([new Uint8Array(5 * 1024 * 1024)], "non-retry.mp4", { type: "video/mp4" });
+    for (const [status, code] of [[401, "UNAUTHENTICATED"], [403, "FORBIDDEN"], [400, "INVALID_INPUT"], [409, "IDEMPOTENCY_CONFLICT"]] as const) {
+      let initCalls = 0;
+      let putCalls = 0;
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).endsWith("/upload-sessions")) {
+          initCalls += 1;
+          return Response.json({ uploadId: "3".repeat(32), chunkSize: 4 * 1024 * 1024, totalChunks: 2, uploadedChunks: [] }, { status: 201 });
+        }
+        throw new Error(`unexpected fetch: ${String(input)}`);
+      }) as typeof fetch;
+
+      class RejectXhr {
+        status = 0;
+        response: unknown = null;
+        responseType = "";
+        upload = {};
+        onload?: () => void;
+        onabort?: () => void;
+        onloadend?: () => void;
+        open() {}
+        setRequestHeader() {}
+        abort() { this.onabort?.(); this.onloadend?.(); }
+        send() {
+          putCalls += 1;
+          queueMicrotask(() => {
+            this.status = status;
+            this.response = { code, message: `reject-${status}`, requestId: `r-${status}`, retryAction: "none", currentRevisionId: null };
+            this.onload?.();
+            this.onloadend?.();
+          });
+        }
+      }
+      globalThis.XMLHttpRequest = RejectXhr as unknown as typeof XMLHttpRequest;
+
+      await expect(agentApi.uploadFile(
+        "conv-nonretry",
+        { commandId: `cmd-nr-${status}`, expectedRevision: 1, rights: "owned_or_licensed", file },
+        new AbortController().signal,
+        () => {},
+      )).rejects.toThrow(`reject-${status}`);
+      expect(initCalls).toBe(1);
+      expect(putCalls).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it("U1.3 & U1.4: 处理 429 Retry-After、畸形 200 异常响应及断连重连恢复", async () => {
+    vi.useFakeTimers();
+    const file = new File([new Uint8Array(9 * 1024 * 1024)], "faults.mp4", { type: "video/mp4" });
+    const uploadId = "4".repeat(32);
+    const stored = new Set<number>();
+    let initCalls = 0;
+    let disconnectReconcileOnce = true;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/upload-sessions") && init?.method === "POST") {
+        initCalls += 1;
+        // 第 2 片断连后的首次核对也遭遇短暂离线，重连后恢复。
+        if (initCalls === 3 && disconnectReconcileOnce) {
+          disconnectReconcileOnce = false;
+          throw new TypeError("offline");
+        }
+        return Response.json({ uploadId, chunkSize: 4 * 1024 * 1024, totalChunks: 3, uploadedChunks: [...stored] }, { status: 201 });
+      }
+      if (url.endsWith("/complete") && init?.method === "POST") {
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${init?.method} ${url}`);
+    }) as typeof fetch;
+
+    const attempts: Record<number, number> = {};
+    let activeNow = 0;
+    let maxAfter429 = 0;
+    let saw429 = false;
+    class FaultXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      private index = -1;
+      private retryAfter: string | null = null;
+      open(_method: string, url: string) { this.index = Number(url.split("/").at(-1)); }
+      setRequestHeader() {}
+      getResponseHeader(name: string) { return name.toLowerCase() === "retry-after" ? this.retryAfter : null; }
+      abort() { activeNow = Math.max(0, activeNow - 1); this.onabort?.(); this.onloadend?.(); }
+      send(body: Blob) {
+        const count = (attempts[this.index] ?? 0) + 1;
+        attempts[this.index] = count;
+        activeNow += 1;
+        if (saw429) maxAfter429 = Math.max(maxAfter429, activeNow);
+        queueMicrotask(() => {
+          activeNow = Math.max(0, activeNow - 1);
+          // 第 0 片首轮返回 429 + Retry-After: 1。
+          if (this.index === 0 && count === 1) {
+            saw429 = true;
+            this.status = 429;
+            this.retryAfter = "1";
+            this.response = { code: "QUEUE_FULL", message: "请求过多", requestId: "r-429", retryAction: "wait", currentRevisionId: null };
+            this.onload?.();
+            this.onloadend?.();
+            return;
+          }
+          // 第 1 片首轮已落盘但代理返回畸形 200（null body）-> 核对发现已存在，不得重发！
+          if (this.index === 1 && count === 1) {
+            stored.add(1);
+            this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+            this.upload.onload?.();
+            this.status = 200;
+            this.response = null;
+            this.onload?.();
+            this.onloadend?.();
+            return;
+          }
+          // 第 2 片首轮传了一半后断连 -> 核对（首次离线，online 重连后恢复）发现未落盘，补传第 2 片。
+          if (this.index === 2 && count === 1) {
+            this.upload.onprogress?.({ lengthComputable: true, loaded: 1024, total: body.size });
+            this.onerror?.();
+            this.onloadend?.();
+            return;
+          }
+          stored.add(this.index);
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.upload.onload?.();
+          this.status = 200;
+          this.response = { uploadId, chunkIndex: this.index, sizeBytes: body.size };
+          this.onload?.();
+          this.onloadend?.();
+        });
+      }
+    }
+    globalThis.XMLHttpRequest = FaultXhr as unknown as typeof XMLHttpRequest;
+
+    const task = agentApi.uploadFile(
+      "conv-faults",
+      { commandId: "cmd-faults", expectedRevision: 1, rights: "owned_or_licensed", file },
+      new AbortController().signal,
+      () => {},
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await task).toEqual(receiptFixture);
+    expect(attempts[0]).toBe(2); // 429 后重试成功
+    expect(attempts[1]).toBe(1); // 畸形 200 核对确认服务端已落盘 -> 0 重复
+    expect(attempts[2]).toBe(2); // 断连后核对确认未落盘 -> 仅补缺片
+    expect(maxAfter429).toBe(1); // 429 后降并发为 1
+  });
+
+  it("U1.4 & U1.5: 取消立即中止退避与核对且旧响应不复活；上传中切页降并发并保持旧会话分片几何", async () => {
+    vi.useFakeTimers();
+    // 1. 新会话基准对照（未知网络保守 1 MiB × 1，实测后按 4 MiB × 3 / 2 MiB × 2 / 1 MiB × 1 自适应）
+    expect(chooseUploadChunkPlan(20 * 1024 * 1024, { recentBps: null, effectiveType: "4g", backgrounded: false }))
+      .toEqual({ chunkSize: 1 * 1024 * 1024, initialConcurrency: 1 });
+    expect(chooseUploadChunkPlan(20 * 1024 * 1024, { recentBps: 4 * 1024 * 1024, backgrounded: false }))
+      .toEqual({ chunkSize: 4 * 1024 * 1024, initialConcurrency: 3 });
+    expect(chooseUploadChunkPlan(20 * 1024 * 1024, { recentBps: 250 * 1024, backgrounded: false }))
+      .toEqual({ chunkSize: 2 * 1024 * 1024, initialConcurrency: 2 });
+    expect(chooseUploadChunkPlan(20 * 1024 * 1024, { recentBps: 100 * 1024, backgrounded: false }))
+      .toEqual({ chunkSize: 1 * 1024 * 1024, initialConcurrency: 1 });
+    expect(chooseUploadChunkPlan(20 * 1024 * 1024, { recentBps: 4 * 1024 * 1024, backgrounded: true }))
+      .toEqual({ chunkSize: 4 * 1024 * 1024, initialConcurrency: 1 });
+
+    // 2. 退避/核对中取消立即中止并发送 DELETE，绝不重新 init 或复活任务。
+    const fileCancel = new File([new Uint8Array(6 * 1024 * 1024)], "cancel-reconcile.mp4", { type: "video/mp4" });
+    const uploadId = "5".repeat(32);
+    let reconcileResolve!: (res: Response) => void;
+    let initCount = 0;
+    const deleted: string[] = [];
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "DELETE") {
+        deleted.push(url);
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url.endsWith("/upload-sessions") && init?.method === "POST") {
+        initCount += 1;
+        if (initCount === 1) {
+          return Promise.resolve(Response.json({ uploadId, chunkSize: 4 * 1024 * 1024, totalChunks: 2, uploadedChunks: [] }, { status: 201 }));
+        }
+        return new Promise<Response>((resolve, reject) => {
+          reconcileResolve = resolve;
+          init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      throw new Error(`unexpected fetch: ${init?.method} ${url}`);
+    }) as typeof fetch;
+
+    let putsSent = 0;
+    class CancelDuringReconcileXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      open() {}
+      setRequestHeader() {}
+      abort() { this.onabort?.(); this.onloadend?.(); }
+      send(body: Blob) {
+        putsSent += 1;
+        queueMicrotask(() => {
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.upload.onload?.();
+          this.onerror?.();
+          this.onloadend?.();
+        });
+      }
+    }
+    globalThis.XMLHttpRequest = CancelDuringReconcileXhr as unknown as typeof XMLHttpRequest;
+
+    const controller = new AbortController();
+    const cancelTask = agentApi.uploadFile(
+      "conv-c",
+      { commandId: "cmd-cancel-rec", expectedRevision: 1, rights: "owned_or_licensed", file: fileCancel },
+      controller.signal,
+      () => {},
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(initCount).toBe(2);
+    controller.abort();
+    // 即便旧响应晚到，也绝不可复活任务或补发新 PUT。
+    reconcileResolve?.(Response.json({ uploadId, chunkSize: 4 * 1024 * 1024, totalChunks: 2, uploadedChunks: [] }, { status: 201 }));
+    await expect(cancelTask).rejects.toThrow("已取消上传");
+    expect(deleted).toEqual([`/api/agent/v1/conversations/conv-c/upload-sessions/${uploadId}`]);
+    const putsBeforeWait = putsSent;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(putsSent).toBe(putsBeforeWait);
+
+    // 3. 上传中切换到设置页（.agent-chat-workspace[hidden]）主动降并发为 1，切回后恢复放量，同时保持服务端 1 MiB 旧分片几何。
+    vi.useRealTimers();
+    const workspace = document.createElement("div");
+    workspace.className = "agent-chat-workspace";
+    workspace.hidden = true;
+    document.body.appendChild(workspace);
+    try {
+      const legacyFile = new File([new Uint8Array(6 * 1024 * 1024)], "legacy-geom.mp4", { type: "video/mp4" });
+      const legacyId = "6".repeat(32);
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/upload-sessions") && init?.method === "POST") {
+          return Response.json({ uploadId: legacyId, chunkSize: 1024 * 1024, totalChunks: 6, uploadedChunks: [] }, { status: 201 });
+        }
+        if (url.endsWith("/complete") && init?.method === "POST") {
+          return Response.json(receiptFixture, { status: 201 });
+        }
+        throw new Error(`unexpected fetch: ${init?.method} ${url}`);
+      }) as typeof fetch;
+
+      const chunkSizesSeen: number[] = [];
+      let inFlightNow = 0;
+      let maxInFlightHidden = 0;
+      let maxInFlightVisible = 0;
+      let completedChunks = 0;
+      class ConcurrencyXhr {
+        status = 0;
+        response: unknown = null;
+        responseType = "";
+        upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+        onload?: () => void;
+        onabort?: () => void;
+        onloadend?: () => void;
+        private index = -1;
+        open(_method: string, url: string) { this.index = Number(url.split("/").at(-1)); }
+        setRequestHeader() {}
+        abort() { this.onabort?.(); this.onloadend?.(); }
+        send(body: Blob) {
+          chunkSizesSeen.push(body.size);
+          inFlightNow += 1;
+          if (workspace.hidden) maxInFlightHidden = Math.max(maxInFlightHidden, inFlightNow);
+          else maxInFlightVisible = Math.max(maxInFlightVisible, inFlightNow);
+          setTimeout(() => {
+            inFlightNow -= 1;
+            completedChunks += 1;
+            // 完成第 1 片后切回对话页，允许并发逐步放量。
+            if (completedChunks === 1) workspace.hidden = false;
+            this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+            this.upload.onload?.();
+            this.status = 200;
+            this.response = { uploadId: legacyId, chunkIndex: this.index, sizeBytes: body.size };
+            this.onload?.();
+            this.onloadend?.();
+          }, 15);
+        }
+      }
+      globalThis.XMLHttpRequest = ConcurrencyXhr as unknown as typeof XMLHttpRequest;
+
+      await agentApi.uploadFile(
+        "conv-nav",
+        { commandId: "cmd-nav", expectedRevision: 1, rights: "owned_or_licensed", file: legacyFile },
+        new AbortController().signal,
+        () => {},
+      );
+      expect(chunkSizesSeen).toEqual(Array(6).fill(1024 * 1024));
+      expect(maxInFlightHidden).toBe(1);
+      expect(maxInFlightVisible).toBeGreaterThan(1);
+    } finally {
+      workspace.remove();
+    }
+  });
+
+  it("U1.5: UploadChips 清晰区分准备、发送（已确认/在途暂估）、已发待确认、核对中、重试第几片、服务器检查与已入库", () => {
+    const sampleFile = new File([new Uint8Array(10 * 1024 * 1024)], "clip.mp4", { type: "video/mp4" });
+    const makeJob = (id: string, patch: Partial<PendingUpload>): PendingUpload => ({
+      id,
+      owner: "conv-ui",
+      file: sampleFile,
+      phase: "uploading",
+      progress: 0.4,
+      totalBytes: 10 * 1024 * 1024,
+      controller: new AbortController(),
+      confirmedAt: 1,
+      ...patch,
+    });
+    const pending: PendingUpload[] = [
+      makeJob("p1", { phase: "queued", stage: "preparing", progress: null }),
+      makeJob("p2", { stage: "sending", progress: 0.4, confirmedBytes: 4 * 1024 * 1024, inFlightBytes: 2 * 1024 * 1024, bytesPerSecond: 512 * 1024 }),
+      makeJob("p3", { stage: "awaiting_receipt", progress: 0.4, confirmedBytes: 4 * 1024 * 1024 }),
+      makeJob("p4", { stage: "reconciling", progress: 0.4, confirmedBytes: 4 * 1024 * 1024 }),
+      makeJob("p5", { stage: "retrying", progress: 0.4, confirmedBytes: 4 * 1024 * 1024, retryingChunk: 2, totalChunks: 3 }),
+      makeJob("p6", { stage: "verifying", progress: 1, confirmedBytes: 10 * 1024 * 1024 }),
+    ];
+
+    render(
+      <UploadChips
+        attachments={[receiptFixture.attachment]}
+        pending={pending}
+        onCancel={() => {}}
+        onConfirm={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+
+    expect(screen.getByText(/准备上传 · 正在校验文件/)).toBeVisible();
+    expect(screen.getByText(/正在发送 40%.*已确认 4 MiB \/ 10 MiB.*在途暂估 2 MiB/)).toBeVisible();
+    expect(screen.getByText(/已发待确认.*已确认 4 MiB \/ 10 MiB/)).toBeVisible();
+    expect(screen.getByText(/核对已存分片中.*已确认 4 MiB \/ 10 MiB/)).toBeVisible();
+    expect(screen.getByText(/正在重试第 2\/3 片.*已确认 4 MiB \/ 10 MiB/)).toBeVisible();
+    expect(screen.getByText("已传输，正在检查素材")).toBeVisible();
+    expect(screen.getByText(/1280×720.*已入库/)).toBeVisible();
+  });
+
+  it("U1 弱网物理保护：未知网络保守 1 MiB×1 起步、本地 XHR 瞬时满进度不误导计时，健康 100 KiB/s 弱网 13.1 MiB 零误重试零重复字节", async () => {
+    vi.useFakeTimers();
+    const totalBytes = 13_736_345; // 13.1 MiB（与 S2.mp4 同尺寸）
+    const weakLinkBps = 100 * 1024; // 100 KiB/s
+    const file = new File([new Uint8Array(totalBytes)], "S2.mp4", { type: "video/mp4" });
+    const uploadId = "7".repeat(32);
+
+    // 场景 A：新会话未知网络 -> 申请 1 MiB × 1，即使本地代理让 XHR progress 在 5ms 内写满，健康 100 KiB/s 仍零超时零重复完成。
+    const initBodies: Array<{ chunkSize: number }> = [];
+    let activeNow = 0;
+    let maxInFlight = 0;
+    let totalPutCount = 0;
+    let totalPutBytes = 0;
+    const putSizes: number[] = [];
+    const observedBps: number[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/upload-sessions") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { chunkSize: number };
+        initBodies.push(body);
+        const totalChunks = Math.ceil(totalBytes / body.chunkSize);
+        return Response.json({ uploadId, chunkSize: body.chunkSize, totalChunks, uploadedChunks: [] }, { status: 201 });
+      }
+      if (url.endsWith("/complete") && init?.method === "POST") {
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${init?.method} ${url}`);
+    }) as typeof fetch;
+
+    class HealthyWeakProxyXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      private index = -1;
+      private timer?: number;
+      open(_method: string, url: string) { this.index = Number(url.split("/").at(-1)); }
+      setRequestHeader() {}
+      abort() {
+        if (this.timer !== undefined) window.clearTimeout(this.timer);
+        activeNow = Math.max(0, activeNow - 1);
+        this.onabort?.();
+        this.onloadend?.();
+      }
+      send(body: Blob) {
+        totalPutCount += 1;
+        totalPutBytes += body.size;
+        putSizes.push(body.size);
+        activeNow += 1;
+        maxInFlight = Math.max(maxInFlight, activeNow);
+        // 模拟本机代理/OS TCP 缓冲区：5ms 内瞬时汇报 100% 上传进度（>200 MiB/s 虚高速率）。
+        window.setTimeout(() => {
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.upload.onload?.();
+        }, 5);
+        // 真实 100 KiB/s 共享上行 + 150ms RTT 耗时后才返回 HTTP 200。
+        const wireMs = Math.round((body.size * activeNow / weakLinkBps) * 1000) + 150;
+        this.timer = window.setTimeout(() => {
+          activeNow = Math.max(0, activeNow - 1);
+          this.status = 200;
+          this.response = { uploadId, chunkIndex: this.index, sizeBytes: body.size };
+          this.onload?.();
+          this.onloadend?.();
+        }, wireMs);
+      }
+    }
+    globalThis.XMLHttpRequest = HealthyWeakProxyXhr as unknown as typeof XMLHttpRequest;
+
+    const task = agentApi.uploadFile(
+      "conv-weak",
+      { commandId: "cmd-weak-s2", expectedRevision: 1, rights: "owned_or_licensed", file },
+      new AbortController().signal,
+      (_fraction, metrics) => {
+        if (metrics?.bytesPerSecond !== null && metrics?.bytesPerSecond !== undefined) {
+          observedBps.push(metrics.bytesPerSecond);
+        }
+      },
+    );
+
+    await vi.advanceTimersByTimeAsync(160_000);
+    expect(await task).toEqual(receiptFixture);
+    expect(initBodies).toHaveLength(1); // 0 次过早超时核对！
+    expect(initBodies[0]!.chunkSize).toBe(1024 * 1024); // 未知网络保守 1 MiB 起步
+    expect(maxInFlight).toBe(1); // 测得 100 KiB/s 后始终维持并发 1，不压爆缓冲
+    expect(totalPutCount).toBe(14);
+    expect(totalPutBytes).toBe(totalBytes); // 0 重复字节、0 盲目重试
+    expect(observedBps.length).toBeGreaterThan(0);
+    expect(Math.max(...observedBps)).toBeLessThan(150 * 1024); // 汇报真实端到端吞吐而非虚高 XHR 缓冲速率
+
+    // 场景 B：既有 4 MiB 服务端会话在 100 KiB/s 健康弱网上（每片真实 41s）也保持原分片几何、零超时零重复完成。
+    resetUploadNetworkProfile();
+    let legacyInitCalls = 0;
+    let legacyPutCount = 0;
+    let legacyPutBytes = 0;
+    const legacyFile = new File([new Uint8Array(9 * 1024 * 1024)], "legacy-4m-weak.mp4", { type: "video/mp4" });
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/upload-sessions") && init?.method === "POST") {
+        legacyInitCalls += 1;
+        return Response.json({ uploadId, chunkSize: 4 * 1024 * 1024, totalChunks: 3, uploadedChunks: [] }, { status: 201 });
+      }
+      if (url.endsWith("/complete") && init?.method === "POST") {
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${init?.method} ${url}`);
+    }) as typeof fetch;
+
+    class LegacyWeakXhr extends HealthyWeakProxyXhr {
+      override send(body: Blob) {
+        legacyPutCount += 1;
+        legacyPutBytes += body.size;
+        super.send(body);
+      }
+    }
+    globalThis.XMLHttpRequest = LegacyWeakXhr as unknown as typeof XMLHttpRequest;
+
+    const legacyTask = agentApi.uploadFile(
+      "conv-weak-legacy",
+      { commandId: "cmd-weak-legacy", expectedRevision: 1, rights: "owned_or_licensed", file: legacyFile },
+      new AbortController().signal,
+      () => {},
+    );
+    await vi.advanceTimersByTimeAsync(110_000);
+    expect(await legacyTask).toEqual(receiptFixture);
+    expect(legacyInitCalls).toBe(1);
+    expect(legacyPutCount).toBe(3);
+    expect(legacyPutBytes).toBe(legacyFile.size);
+  });
+
+  it("#50-U1: 卸载/暂停与 resume 替换控制器不发 DELETE 保留服务端断点，仅显式用户取消才发一次 DELETE", async () => {
+    const totalBytes = 6 * 1024 * 1024;
+    const chunkSize = 4 * 1024 * 1024;
+    const uploadId = "a".repeat(32);
+    const file = new File([new Uint8Array(totalBytes)], "resume-checkpoint.mp4", { type: "video/mp4" });
+    const conv: Conversation = { id: "conv-50", title: "断点保护", revision: 1, updatedAt: "2026-12-13T00:00:00.000Z" };
+    const storedOnServer = new Set<number>();
+    const deleteCalls: string[] = [];
+    let abortedXhrs = 0;
+    let holdChunk1 = true;
+    let markChunk1InFlight!: () => void;
+    let chunk1InFlight = new Promise<void>(resolve => { markChunk1InFlight = resolve; });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "DELETE") {
+        deleteCalls.push(url);
+        storedOnServer.clear();
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/upload-sessions") && method === "POST") {
+        return Response.json({ uploadId, chunkSize, totalChunks: 2, uploadedChunks: [...storedOnServer] }, { status: 201 });
+      }
+      if (url.endsWith("/complete") && method === "POST") {
+        expect([...storedOnServer].sort()).toEqual([0, 1]);
+        return Response.json(receiptFixture, { status: 201 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    }) as typeof fetch;
+
+    class CheckpointXhr {
+      status = 0;
+      response: unknown = null;
+      responseType = "";
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      private index = -1;
+      private aborted = false;
+      open(_method: string, url: string) { this.index = Number(url.split("/").at(-1)); }
+      setRequestHeader() {}
+      abort() {
+        this.aborted = true;
+        abortedXhrs += 1;
+        this.onabort?.();
+        this.onloadend?.();
+      }
+      send(body: Blob) {
+        if (this.index === 1 && holdChunk1) {
+          markChunk1InFlight();
+          return;
+        }
+        queueMicrotask(() => {
+          if (this.aborted) return;
+          storedOnServer.add(this.index);
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.upload.onload?.();
+          this.status = 200;
+          this.response = { uploadId, chunkIndex: this.index, sizeBytes: body.size };
+          this.onload?.();
+          this.onloadend?.();
+        });
+      }
+    }
+    globalThis.XMLHttpRequest = CheckpointXhr as unknown as typeof XMLHttpRequest;
+
+    // 1. 组件卸载（刷新/离开工作台）：立即中止在途 XHR，但绝不发 DELETE，服务端 chunk 0 断点完整保留。
+    const firstHook = renderHook(() => useComposerUploads());
+    act(() => { firstHook.result.current.stage("conv-50", [file]); });
+    const commandId = firstHook.result.current.entries[0]!.id;
+    let firstUploadPromise!: Promise<void>;
+    act(() => {
+      firstUploadPromise = firstHook.result.current.upload("conv-50", async () => conv, () => {});
+    });
+    await chunk1InFlight;
+    expect([...storedOnServer]).toEqual([0]);
+    firstHook.unmount();
+    await firstUploadPromise;
+    expect(abortedXhrs).toBe(1);
+    expect(deleteCalls).toEqual([]);
+    expect([...storedOnServer]).toEqual([0]);
+
+    // 2. resume 替换在途旧控制器：中止旧 XHR 但绝不发 DELETE，新尝试顺利从 chunk 0 断点续传并完成入库。
+    chunk1InFlight = new Promise<void>(resolve => { markChunk1InFlight = resolve; });
+    const secondHook = renderHook(() => useComposerUploads());
+    act(() => { secondHook.result.current.stage("conv-50", [file]); });
+    const resumeId = secondHook.result.current.entries[0]!.id;
+    let oldAttempt!: Promise<void>;
+    act(() => {
+      oldAttempt = secondHook.result.current.upload("conv-50", async () => conv, () => {});
+    });
+    await chunk1InFlight;
+    holdChunk1 = false;
+    const receipts: UploadReceipt[] = [];
+    await act(async () => {
+      await secondHook.result.current.resume(
+        "conv-50",
+        { commandId: resumeId, fileName: file.name, mimeType: file.type, sizeBytes: file.size, rights: "owned_or_licensed", createdAt: Date.now(), expectedRevision: 1, uploadId },
+        file,
+        async () => conv,
+        r => receipts.push(r),
+        () => true,
+      );
+    });
+    await oldAttempt;
+    expect(deleteCalls).toEqual([]);
+    expect(abortedXhrs).toBe(2);
+    expect(receipts).toEqual([receiptFixture]);
+    secondHook.unmount();
+
+    // 3. 显式用户取消（remove）：立即中止在途 XHR 且精确发送一次 DELETE 清理服务端分片目录。
+    storedOnServer.clear();
+    holdChunk1 = true;
+    chunk1InFlight = new Promise<void>(resolve => { markChunk1InFlight = resolve; });
+    const thirdHook = renderHook(() => useComposerUploads());
+    act(() => { thirdHook.result.current.stage("conv-50", [file]); });
+    const cancelId = thirdHook.result.current.entries[0]!.id;
+    let cancelledAttempt!: Promise<void>;
+    act(() => {
+      cancelledAttempt = thirdHook.result.current.upload("conv-50", async () => conv, () => {});
+    });
+    await chunk1InFlight;
+    act(() => { thirdHook.result.current.remove(cancelId); });
+    await cancelledAttempt;
+    expect(deleteCalls).toEqual([`/api/agent/v1/conversations/conv-50/upload-sessions/${uploadId}`]);
+    expect(storedOnServer.size).toBe(0);
+    expect(commandId).not.toBe("");
+    thirdHook.unmount();
   });
 });
 

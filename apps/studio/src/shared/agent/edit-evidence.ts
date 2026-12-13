@@ -30,16 +30,18 @@ function searchAmount(raw: string) {
   return String(sum + digit);
 }
 const correction = /说错|不对|重来|我是说|更正|口误/;
-const negative = /不|未|没有|没|别|禁止|不能|尚无/;
+const negative = /不|未|没有|没|别|禁止|不能|尚无|勿|并非|绝非|暂缓|取消|拒绝|不行|不可|尚未/;
 const number = /[0-9一二三四五六七八九十百千万亿]/;
-const condition = /如果|只有|除非|必须|条件|前提|才能|才可以|否则/;
-const payment = /批准|审批|核准|同意付|同意拨|获批|未批|已批|拒付/;
-const amount = /金额|价格|费用|价款|总价|预算|[元块]|人民币|美元/;
+const condition = /如果|只有|除非|必须|条件|前提|才能|才可以|否则|方可/;
+const payment = /批准|审批|核准|同意付|同意拨|获批|未批|已批|拒付|批复|暂缓付款|不予批准/;
+const amount = /金额|价格|费用|价款|总价|预算|报价|经费|[元块]|人民币|美元|欧元|港币/;
 const conclusion = /结论|总之|所以|因此|最后|建议|试用|上线|决定/;
+const unclearSpeech = /[（(\[]?听不清[）)\]]?|^…+$|^\?+$|^？+$/u;
 export function risksFor(item: EditCandidate): Risk[] {
   if (item.kind !== "speech") return [];
   const label = searchText(item.label);
   const risks = new Set<Risk>(item.reviewHint ? [item.reviewHint] : []);
+  if (unclearSpeech.test(item.label.trim())) risks.add("low_confidence");
   if (correction.test(label)) risks.add("correction");
   if (negative.test(label) || payment.test(label)) risks.add("negation");
   if (number.test(label)) risks.add("number");
@@ -82,7 +84,11 @@ function relevance(requirement: string, text: string) {
     if (!number.test(text) || !amount.test(text)) return 0;
     return /准确|实际|最终|正确|应为|更正/.test(text) ? 4 : /金额|费用|价格|价款|总价/.test(text) ? 3 : /预算/.test(text) ? 2 : 1;
   }
-  if (requirement === "付款批准状态") return payment.test(text) ? 2 : /付款|支付/.test(text) ? 1 : 0;
+  if (requirement === "付款批准状态") {
+    if (payment.test(text)) return 2;
+    if (negative.test(text) && /付款|支付|打款|放款/.test(text)) return 2;
+    return /付款|支付|打款|放款/.test(text) ? 1 : 0;
+  }
   if (requirement === "结论") return /结论|总之|试用|上线/.test(text) ? 2 : Number(conclusion.test(text));
   if (requirement === "否定") return Number(negative.test(text));
   if (requirement === "条件") return Number(condition.test(text));
@@ -124,11 +130,16 @@ export function dependsOn(prev: EditCandidate, next: EditCandidate) {
   if (prev.slot !== next.slot) return false;
   if (prev.sentence && prev.sentence === next.sentence) return true;
   const text = searchText(prev.label);
-  if (/并不$|没有$|不能$|只有$|并非$|不是$|除非$|如果$|尚未$|前提是$|金额是$/.test(text)) return true;
+  if (/并不$|没有$|不能$|不可$|不可以$|并未$|暂不$|还没$|还没有$|绝非$|只有$|并非$|不是$|除非$|如果$|尚未$|前提是$|金额是$|但是$|不过$|然而$|千万别$|绝对不$/.test(text)) return true;
   if (risksFor(next).includes("tail") && prev.endMs === next.startMs && next.endMs - next.startMs < 700) return true;
   if (/[。！？.!?][”’"']?\s*$/u.test(prev.label)) return false;
   if (correction.test(text) || /^(请注意|哈哈+|嗯+|呃+)$/.test(text)) return false;
-  if (payment.test(text) && next.startMs - prev.endMs >= 800) return false;
+  if (
+    payment.test(text) &&
+    next.startMs - prev.endMs >= 800 &&
+    !/[，,、]$/.test(prev.label.trim()) &&
+    !/^(?:才能|才可以|否则|方可)/.test(searchText(next.label))
+  ) return false;
   return true;
 }
 

@@ -4387,7 +4387,7 @@
       "post": {
         "operationId": "changeEdit",
         "x-internal": true,
-        "description": "仅限当前所有者。按准确版本改选、取消、重试、重开或确认剪辑。仅 analyze_content 可授权一次向明确绑定的已有模型传送目标、准确转写或代理帧；与授权剪辑、购买媒体和定稿相互独立。",
+        "description": "仅限当前所有者。按准确版本改选、取消、重试、重开、确认剪辑，或以 derive 从已提交选段与当前视频基准派生新的待确认草稿（返回新派生的 EditJob，不改写原任务、原运行、原选段、已认可内容与定稿）。仅 analyze_content 可授权一次向明确绑定的已有模型传送目标、准确转写或代理帧；与授权剪辑、购买媒体和定稿相互独立。",
         "parameters": [
           {
             "name": "conversationId",

@@ -3,6 +3,381 @@
 set -Eeuo pipefail
 trap 'printf "Frame release stopped at line %s (exit %s).\n" "$LINENO" "$?" >&2' ERR
 umask 077
+
+# 只读核对活跃 Nginx 站点的 SSE 与上传路由有效指令，绝不修改宿主机 /etc/nginx，也绝不回显原始配置行或请求头。
+check_nginx_upload_site_rules() {
+  local active_site=$1 template_site=$2 strict=${3:-0}
+  python3 - "$active_site" "$template_site" "$strict" <<'PY'
+from __future__ import annotations
+import pathlib
+import re
+import sys
+
+active_path = pathlib.Path(sys.argv[1])
+template_path = pathlib.Path(sys.argv[2])
+strict = sys.argv[3] == "1"
+mode = "strict" if strict else "warn"
+
+if not template_path.is_file():
+    print("Nginx route check error: template file not readable.", file=sys.stderr)
+    sys.exit(1)
+if not active_path.is_file():
+    print(f"Nginx route check warning (mode={mode}): active site file not readable.", file=sys.stderr)
+    sys.exit(1 if strict else 0)
+
+def strip_comments(text: str) -> str:
+    lines = []
+    for raw in text.splitlines():
+        out = []
+        in_quote: str | None = None
+        escaped = False
+        for ch in raw:
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if ch == "\\":
+                out.append(ch)
+                escaped = True
+                continue
+            if in_quote:
+                out.append(ch)
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ("'", '"'):
+                out.append(ch)
+                in_quote = ch
+                continue
+            if ch == "#":
+                break
+            out.append(ch)
+        lines.append("".join(out))
+    return "\n".join(lines)
+
+def scan_top_level_blocks(text: str, keyword: str) -> list[tuple[str, str]]:
+    """按引号与花括号配对提取当前层级指定关键字的代码块，不误拆引号内正则量词。"""
+    blocks: list[tuple[str, str]] = []
+    n = len(text)
+    i = 0
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    stmt_start = 0
+
+    while i < n:
+        ch = text[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and in_quote:
+            escaped = True
+            i += 1
+            continue
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == ";" and depth == 0:
+            stmt_start = i + 1
+            i += 1
+            continue
+        if ch == "{":
+            if depth == 0:
+                header_raw = text[stmt_start:i].strip()
+                block_start = i + 1
+                depth = 1
+                i += 1
+                while i < n and depth > 0:
+                    c2 = text[i]
+                    if escaped:
+                        escaped = False
+                    elif c2 == "\\" and in_quote:
+                        escaped = True
+                    elif in_quote:
+                        if c2 == in_quote:
+                            in_quote = None
+                    elif c2 in ("'", '"'):
+                        in_quote = c2
+                    elif c2 == "{":
+                        depth += 1
+                    elif c2 == "}":
+                        depth -= 1
+                    i += 1
+                body = text[block_start : i - 1]
+                m = re.match(rf"^{re.escape(keyword)}(?:\s+(.*))?$", header_raw, re.DOTALL)
+                if m:
+                    blocks.append(((m.group(1) or "").strip(), body))
+                stmt_start = i
+                continue
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                stmt_start = i + 1
+        i += 1
+    return blocks
+
+def strip_nested_blocks(body: str) -> str:
+    """移除当前层级内的子代码块（如 location / if），仅保留直接属于本层的指令。"""
+    out: list[str] = []
+    n = len(body)
+    i = 0
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    stmt_start = 0
+
+    while i < n:
+        ch = body[i]
+        if escaped:
+            if depth == 0:
+                out.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and in_quote:
+            if depth == 0:
+                out.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if in_quote:
+            if depth == 0:
+                out.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            if depth == 0:
+                out.append(ch)
+            i += 1
+            continue
+        if ch == "{":
+            if depth == 0:
+                # 丢弃当前块头（自上一条语句结束之后到 '{' 之前）
+                trim = len(body[stmt_start:i])
+                if trim > 0 and len(out) >= trim:
+                    del out[-trim:]
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    stmt_start = i + 1
+                    out.append(";")
+            i += 1
+            continue
+        if depth == 0:
+            out.append(ch)
+            if ch == ";":
+                stmt_start = i + 1
+        i += 1
+    return "".join(out)
+
+def unquote_nginx_arg(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+def directive_value(body_top: str, name: str) -> str | None:
+    matches = re.findall(rf"(?:^|[\s;]){re.escape(name)}\s+([^;]+);", body_top)
+    return unquote_nginx_arg(matches[-1]) if matches else None
+
+def normalize_on_off(raw: str | None, default: str) -> str:
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in ("on", "off"):
+        return val
+    return "invalid"
+
+def parse_size_bytes(raw: str | None, default_bytes: int) -> tuple[int | None, str]:
+    if raw is None:
+        return default_bytes, f"{default_bytes}B"
+    m = re.fullmatch(r"(\d+)\s*([kKmMgG])?", raw.strip())
+    if not m:
+        return None, "invalid"
+    val = int(m.group(1))
+    unit = (m.group(2) or "").lower()
+    scale = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[unit]
+    total = val * scale
+    return total, ("unlimited" if total == 0 else f"{total}B")
+
+def parse_duration_sec(raw: str | None, default_sec: float) -> tuple[float | None, str]:
+    if raw is None:
+        return default_sec, f"{int(default_sec)}s"
+    tokens = re.findall(r"(\d+)\s*(ms|s|m|h|d|w|M|y)?", raw.strip())
+    consumed = re.sub(r"\d+\s*(?:ms|s|m|h|d|w|M|y)?|\s+", "", raw.strip())
+    if not tokens or consumed:
+        return None, "invalid"
+    scale = {
+        "": 1.0,
+        "ms": 0.001,
+        "s": 1.0,
+        "m": 60.0,
+        "h": 3600.0,
+        "d": 86400.0,
+        "w": 604800.0,
+        "M": 2592000.0,
+        "y": 31536000.0,
+    }
+    total = sum(int(num) * scale[unit] for num, unit in tokens)
+    return total, f"{int(total)}s"
+
+def match_location(server_body: str, uri: str) -> tuple[str, str] | None:
+    """严格遵循 Nginx ngx_http_core_module 优先级：= > 最长 ^~ 前缀 > 首个匹配正则 ~ / ~* > 最长普通前缀。"""
+    locations = scan_top_level_blocks(server_body, "location")
+    best_prefix: tuple[int, bool, str] | None = None
+    regex_match: str | None = None
+
+    for header, loc_body in locations:
+        parts = header.split(None, 1)
+        if not parts:
+            continue
+        modifier = parts[0]
+        if modifier == "=" and len(parts) == 2:
+            if uri == unquote_nginx_arg(parts[1]):
+                return ("exact", loc_body)
+        elif modifier == "^~" and len(parts) == 2:
+            prefix = unquote_nginx_arg(parts[1])
+            if uri.startswith(prefix):
+                if best_prefix is None or len(prefix) > best_prefix[0] or (len(prefix) == best_prefix[0] and not best_prefix[1]):
+                    best_prefix = (len(prefix), True, loc_body)
+        elif modifier in ("~", "~*") and len(parts) == 2:
+            pattern = unquote_nginx_arg(parts[1])
+            flags = re.IGNORECASE if modifier == "~*" else 0
+            try:
+                if regex_match is None and re.search(pattern, uri, flags):
+                    regex_match = loc_body
+            except re.error:
+                continue
+        else:
+            prefix = unquote_nginx_arg(header)
+            if uri.startswith(prefix):
+                if best_prefix is None or len(prefix) > best_prefix[0]:
+                    best_prefix = (len(prefix), False, loc_body)
+
+    if best_prefix and best_prefix[1]:
+        return ("prefix_stop", best_prefix[2])
+    if regex_match is not None:
+        return ("regex", regex_match)
+    if best_prefix:
+        return ("prefix", best_prefix[2])
+    return None
+
+active_clean = strip_comments(active_path.read_text(encoding="utf-8"))
+all_servers = scan_top_level_blocks(active_clean, "server")
+# 若存在 http {} 外层包裹，也兼容向内展开 server {} 块。
+if not all_servers:
+    for _, http_body in scan_top_level_blocks(active_clean, "http"):
+        all_servers.extend(scan_top_level_blocks(http_body, "server"))
+
+https_servers = [body for _, body in all_servers if re.search(r"(?:^|[\s;])listen\s+[^;]*\b443\b", strip_nested_blocks(body))]
+target_servers = https_servers or [body for _, body in all_servers]
+
+PROBES = [
+    ("sse_events", "/api/agent/v1/conversations/conv_probe/events", "sse"),
+    ("upload_legacy", "/api/agent/v1/conversations/conv_probe/uploads", "upload_legacy"),
+    ("upload_init", "/api/agent/v1/conversations/conv_probe/upload-sessions", "upload_session"),
+    ("upload_chunk_put", "/api/agent/v1/conversations/conv_probe/upload-sessions/sess_probe/chunks/0", "upload_chunk"),
+    ("upload_complete", "/api/agent/v1/conversations/conv_probe/upload-sessions/sess_probe/complete", "upload_session"),
+]
+
+issues: list[str] = []
+
+if not target_servers:
+    issues.append("probe=server matched=none directive=server_block effective=missing expected=present")
+else:
+    server_body = target_servers[0]
+    server_top = strip_nested_blocks(server_body)
+    server_resp_buf = directive_value(server_top, "proxy_buffering")
+    server_req_buf = directive_value(server_top, "proxy_request_buffering")
+    server_max_body = directive_value(server_top, "client_max_body_size")
+    server_read_to = directive_value(server_top, "proxy_read_timeout")
+    server_send_to = directive_value(server_top, "proxy_send_timeout")
+    server_body_to = directive_value(server_top, "client_body_timeout")
+
+    for probe_name, uri, kind in PROBES:
+        matched = match_location(server_body, uri)
+        if matched is None:
+            issues.append(f"probe={probe_name} matched=none directive=location effective=missing expected=matched")
+            continue
+        match_kind, loc_body = matched
+        loc_top = strip_nested_blocks(loc_body)
+
+        if kind == "sse":
+            eff_resp_buf = normalize_on_off(directive_value(loc_top, "proxy_buffering") or server_resp_buf, "on")
+            if eff_resp_buf != "off":
+                issues.append(
+                    f"probe={probe_name} matched={match_kind} directive=proxy_buffering effective={eff_resp_buf} expected=off"
+                )
+            continue
+
+        eff_req_buf = normalize_on_off(directive_value(loc_top, "proxy_request_buffering") or server_req_buf, "on")
+        if eff_req_buf != "off":
+            issues.append(
+                f"probe={probe_name} matched={match_kind} directive=proxy_request_buffering effective={eff_req_buf} expected=off"
+            )
+
+        if kind in ("upload_legacy", "upload_chunk"):
+            min_bytes = 513 * 1024 * 1024 if kind == "upload_legacy" else 8 * 1024 * 1024
+            min_label = ">=513m or 0" if kind == "upload_legacy" else ">=8m or 0"
+            body_bytes, body_label = parse_size_bytes(
+                directive_value(loc_top, "client_max_body_size") or server_max_body,
+                1024 * 1024,
+            )
+            if body_bytes is None or (body_bytes != 0 and body_bytes < min_bytes):
+                issues.append(
+                    f"probe={probe_name} matched={match_kind} directive=client_max_body_size effective={body_label} expected={min_label}"
+                )
+
+        for d_name, server_val in (
+            ("client_body_timeout", server_body_to),
+            ("proxy_read_timeout", server_read_to),
+            ("proxy_send_timeout", server_send_to),
+        ):
+            sec, sec_label = parse_duration_sec(directive_value(loc_top, d_name) or server_val, 60.0)
+            if sec is None or sec < 60.0:
+                issues.append(
+                    f"probe={probe_name} matched={match_kind} directive={d_name} effective={sec_label} expected=>=60s"
+                )
+
+if issues:
+    print(f"Nginx route check warning (mode={mode}): {len(issues)} probe issue(s) detected.", file=sys.stderr)
+    for item in issues:
+        print(f"  - {item}", file=sys.stderr)
+    print(
+        "Follow deploy/nginx/video.wangjinkun333.me.conf for an authorized Nginx change window (backup -> edit upload location -> nginx -t -> reload -> nginx -T).",
+        file=sys.stderr,
+    )
+    sys.exit(1 if strict else 0)
+
+probe_list = ",".join(name for name, _, _ in PROBES)
+print(f"Nginx route check OK: probes={probe_list} (proxy_buffering=off for SSE; proxy_request_buffering=off for uploads).")
+PY
+}
+
+if [[ "${FRAME_NGINX_CHECK_ONLY:-0}" == "1" ]]; then
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  check_nginx_upload_site_rules \
+    "${FRAME_NGINX_SITE:-/etc/nginx/sites-enabled/video.wangjinkun333.me}" \
+    "${FRAME_NGINX_TEMPLATE:-$script_dir/../deploy/nginx/video.wangjinkun333.me.conf}" \
+    "${FRAME_STRICT_NGINX_CHECK:-1}"
+  exit $?
+fi
+
 : "${PROJECT_PATH:?}" "${RELEASE_SHA:?}" "${PUBLIC_HEALTH_URL:?}" "${DEPLOY_RUN:?}" "${RELEASE_MANIFEST:?}"
 [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ && "$DEPLOY_RUN" =~ ^[A-Za-z0-9_-]+$ ]]
 repo="${PROJECT_PATH}.release"
@@ -52,6 +427,8 @@ mount="$(docker volume inspect --format '{{.Mountpoint}}' "$volume")"
 [[ -d "$mount" && -S "$docker_socket" ]]
 nginx -t
 [[ -r /etc/nginx/snippets/frame-release-maintenance.conf ]] || { echo "Install the Frame Nginx snippet in every public server block first (docs/guides/deployment.md)." >&2; exit 1; }
+nginx_site="${FRAME_NGINX_SITE:-/etc/nginx/sites-enabled/$(python3 -c 'import sys,urllib.parse as u; print(u.urlsplit(sys.argv[1]).hostname or "video.wangjinkun333.me")' "$PUBLIC_HEALTH_URL")}"
+check_nginx_upload_site_rules "$nginx_site" "$repo/deploy/nginx/video.wangjinkun333.me.conf" "${FRAME_STRICT_NGINX_CHECK:-0}"
 command -v systemctl >/dev/null
 [[ "$node" = /* && -x "$node" ]]
 [[ "$("$node" -p 'process.versions.node.split(".")[0]')" == 22 ]]

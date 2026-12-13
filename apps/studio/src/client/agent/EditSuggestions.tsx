@@ -1,59 +1,590 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Lock, LockOpen, Play } from "lucide-react";
-import type { ArtifactHead, ArtifactRevision, EditCandidate, EditCommand, EditDecision, EditJob, Run } from "../../shared/agent/generated/contracts.js";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Film,
+  Lock,
+  LockOpen,
+  Play,
+  Scissors,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
+import type {
+  ArtifactHead,
+  ArtifactRevision,
+  EditCandidate,
+  EditDecision,
+  EditJob,
+  Run,
+  Work,
+} from "../../shared/agent/generated/contracts.js";
 import { agentApi } from "./api.js";
 import { blobUrl } from "./review-content.js";
-import { useRevisionCommand } from "./useRevisionCommand.js";
 import { captionRows, sentenceIssue } from "../../shared/agent/edit-captions.js";
 import { dependencyIssue, sentenceGroups } from "../../shared/agent/edit-evidence.js";
 import { batchSize, maxBatches, selectionIssue, editCanvas } from "../../shared/agent/edit-selection.js";
+import {
+  buildEditTimeline,
+  computeDurationSummary,
+  describeEditFinishedVersion,
+  formatBudgetCapLabel,
+  formatCandidateIdsInText,
+  formatCandidateSource,
+  formatCanvasDisplay,
+  formatClockMs,
+  formatDurationText,
+  formatSecondsShort,
+  isSummaryConsistentWithOrder,
+  resolveRunFinishedVideo,
+  summarizeRemovals,
+  summarizeReviewChecks,
+  type FinishedVideoResolution,
+} from "../../shared/agent/edit-presentation.js";
+import { EditProxyPlayer, type SourceInspectRequest } from "./EditProxyPlayer.js";
+import { useEditSession, type EditActionPayload, type EditSession } from "./useEditSession.js";
 import "./edit-suggestions.css";
 
 const time = (ms: number) => `${String(Math.floor(ms / 60_000)).padStart(2, "0")}:${((ms % 60_000) / 1000).toFixed(3).padStart(6, "0")}`;
-type Props = { onStatus?: (status: { conversation: string; label: string }) => void; conversation: string; revision: string; artifacts: ArtifactHead[]; revisions: Record<string, ArtifactRevision>; runs: Run[]; openArtifact: (id: string, version: string) => void; openRun: (id: string) => void };
-type Action<T = EditCommand> = T extends EditCommand ? Omit<T, "commandId" | "expectedRevision"> : never;
 
-export function EditSuggestions(props: Props) {
-  const [jobs, setJobs] = useState<EditJob[]>([]);
-  const [error, setError] = useState("");
-  const [reload, setReload] = useState(0);
-  const refresh = () => setReload(n => n + 1);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: number;
-    const load = async () => {
-      try {
-        const { items } = await agentApi.listEdits(props.conversation, controller.signal);
-        if (controller.signal.aborted) return;
-        setError("");
-        setJobs(items);
-        const working = items.find(j => j.state === "running" || j.state === "queued");
-        const label = working ? (working.state === "queued" ? "分析排队中" : working.stage) + "，可继续聊天"
-          : items.some(j => j.state === "ready") ? "选段等待确认" : "";
-        props.onStatus?.({ conversation: props.conversation, label });
-        if (items.some(item => item.state === "running" || item.state === "queued")) timer = window.setTimeout(load, 1500);
-      } catch (failure) {
-        if (!controller.signal.aborted) {
-          setError((failure as Error).message);
-          props.onStatus?.({ conversation: props.conversation, label: "剪辑进度未同步" });
-        }
-      }
-    };
-    void load();
-    window.addEventListener("focus", refresh);
-    return () => { window.removeEventListener("focus", refresh); controller.abort(); window.clearTimeout(timer); };
-  }, [props.conversation, props.revision, reload]);
-  return <>{error && <p role="alert">剪辑进度未同步：{error} <button onClick={refresh}>重新读取</button></p>}
-    {jobs.map(job => <EditCard key={job.id} {...props} job={job} refresh={refresh} />)}</>;
+export interface FinishedVideoFeedback {
+  jobId: string;
+  runId: string;
+  resolution: Extract<FinishedVideoResolution, { kind: "ambiguous" | "cleaned" | "missing" | "error" }>;
 }
 
-function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact, openRun, refresh }: Props & { job: EditJob; refresh: () => void }) {
-  const [old, setOld] = useState<EditDecision>();
+type StandaloneProps = {
+  onStatus?: (status: { conversation: string; label: string }) => void;
+  conversation: string;
+  revision: string;
+  artifacts: ArtifactHead[];
+  revisions: Record<string, ArtifactRevision>;
+  runs: Run[];
+  works?: Work[];
+  referenceErrors?: Record<string, string>;
+  openArtifact: (id: string, version: string) => void;
+  openRun: (id: string) => void;
+  onPlayFinished?: (job: EditJob) => void;
+};
+
+export interface EditSummaryListProps {
+  session: EditSession;
+  works: readonly Work[];
+  artifacts: readonly ArtifactHead[];
+  revisions: Readonly<Record<string, ArtifactRevision>>;
+  runs: readonly Run[];
+  referenceErrors?: Readonly<Record<string, string>> | undefined;
+  finishedFeedback?: FinishedVideoFeedback | null | undefined;
+  onOpenJob: (jobId: string, options?: { workId?: string; focusConfirm?: boolean; focusIssue?: boolean; decisionRevision?: number | null }) => void;
+  onPlayFinished: (job: EditJob) => void;
+  onSelectCandidate?: ((candidate: Extract<FinishedVideoResolution, { kind: "ambiguous" }>["candidates"][number]) => void) | undefined;
+  onOpenRun: (runId: string) => void;
+  onContinueModify?: ((job: EditJob) => void) | undefined;
+}
+
+export interface EditReviewStageProps {
+  session: EditSession;
+  job: EditJob;
+  work?: Work | undefined;
+  artifacts: readonly ArtifactHead[];
+  revisions: Readonly<Record<string, ArtifactRevision>>;
+  runs: readonly Run[];
+  referenceErrors?: Readonly<Record<string, string>> | undefined;
+  finishedFeedback?: FinishedVideoFeedback | null | undefined;
+  narrow?: boolean | undefined;
+  onBack?: (() => void) | undefined;
+  openArtifact: (id: string, version: string) => void;
+  openRun: (id: string) => void;
+  onPlayFinished?: ((job: EditJob) => void) | undefined;
+  onSelectCandidate?: ((candidate: Extract<FinishedVideoResolution, { kind: "ambiguous" }>["candidates"][number]) => void) | undefined;
+  onContinueModify?: ((job: EditJob) => void) | undefined;
+  onOpenFinishedRecut?: ((job: EditJob) => void) | undefined;
+}
+
+/** 独立挂载入口（兼容单测直接渲染）；工作台主路径使用共享 session 的 EditSummaryList + EditReviewStage。 */
+export function EditSuggestions(props: StandaloneProps) {
+  const session = useEditSession({
+    conversationId: props.conversation,
+    enabled: true,
+    revisionKey: props.revision,
+    works: props.works ?? [],
+    runs: props.runs,
+    persistTarget: false,
+    onStatus: props.onStatus,
+  });
+  return (
+    <>
+      {session.listError && (
+        <p role="alert">
+          剪辑进度未同步：{session.listError}{" "}
+          <button type="button" onClick={session.refresh}>重新读取</button>
+        </p>
+      )}
+      {session.jobs.map(job => (
+        <EditReviewBody
+          key={job.id}
+          session={session}
+          job={job}
+          work={props.works?.find(w => w.id === job.workId)}
+          artifacts={props.artifacts}
+          revisions={props.revisions}
+          runs={props.runs}
+          referenceErrors={props.referenceErrors}
+          openArtifact={props.openArtifact}
+          openRun={props.openRun}
+          onPlayFinished={props.onPlayFinished}
+          standalone
+        />
+      ))}
+    </>
+  );
+}
+
+function FinishedVideoFeedbackPanel({
+  feedback,
+  job,
+  onPlayFinished,
+  onSelectCandidate,
+  onOpenRun,
+}: {
+  feedback: FinishedVideoFeedback;
+  job: EditJob;
+  onPlayFinished: (job: EditJob) => void;
+  onSelectCandidate?: ((candidate: Extract<FinishedVideoResolution, { kind: "ambiguous" }>["candidates"][number]) => void) | undefined;
+  onOpenRun: (runId: string) => void;
+}) {
+  const { resolution } = feedback;
+  if (resolution.kind === "ambiguous") {
+    return (
+      <div className="edit-finished-feedback" role="region" aria-label="选择要播放的成片视频">
+        <p>本次制作产出多条视频，请选择要播放的版本：</p>
+        <div className="edit-finished-candidates">
+          {resolution.candidates.map((candidate, index) => (
+            <button
+              key={`${candidate.ref.artifactId}:${candidate.ref.revisionId}`}
+              type="button"
+              onClick={() => onSelectCandidate?.(candidate)}
+            >
+              <Play size={13} />
+              {candidate.title}
+              {candidate.revisionNumber ? ` v${candidate.revisionNumber}` : ` #${index + 1}`}
+              {candidate.durationMs != null ? ` · ${formatDurationText(candidate.durationMs)}` : ""}
+            </button>
+          ))}
+        </div>
+        <button type="button" className="edit-link-btn" onClick={() => onOpenRun(feedback.runId)}>查看制作记录</button>
+      </div>
+    );
+  }
+  return (
+    <div className="edit-finished-feedback" role="alert">
+      <p>{resolution.message}</p>
+      <div className="edit-summary-actions">
+        <button type="button" onClick={() => onPlayFinished(job)}>重试读取成片</button>
+        <button type="button" className="edit-link-btn" onClick={() => onOpenRun(feedback.runId)}>查看制作记录</button>
+      </div>
+    </div>
+  );
+}
+
+/** 对话栏紧凑摘要卡：不重复拉取列表、不重复轮询、不内嵌播放器；仅展示状态事实并精确跳入对应作品任务。 */
+export function EditSummaryList({
+  session,
+  works,
+  artifacts,
+  revisions,
+  runs,
+  referenceErrors = {},
+  finishedFeedback,
+  onOpenJob,
+  onPlayFinished,
+  onSelectCandidate,
+  onOpenRun,
+  onContinueModify,
+}: EditSummaryListProps) {
+  if (!session.listError && session.jobs.length === 0) return null;
+  return (
+    <div className="frame-edit-summary-list" aria-label="剪辑方案摘要">
+      {session.listError && (
+        <p className="edit-summary-alert" role="alert">
+          剪辑进度未同步：{session.listError}{" "}
+          <button type="button" onClick={session.refresh}>重新读取</button>
+        </p>
+      )}
+      {session.jobs.map(job => (
+        <EditSummaryCard
+          key={job.id}
+          session={session}
+          job={job}
+          work={works.find(item => item.id === job.workId)}
+          works={works}
+          artifacts={artifacts}
+          revisions={revisions}
+          runs={runs}
+          referenceErrors={referenceErrors}
+          finishedFeedback={finishedFeedback?.jobId === job.id ? finishedFeedback : null}
+          onOpenJob={onOpenJob}
+          onPlayFinished={onPlayFinished}
+          onSelectCandidate={onSelectCandidate}
+          onOpenRun={onOpenRun}
+          onContinueModify={onContinueModify}
+        />
+      ))}
+    </div>
+  );
+}
+
+function EditSummaryCard({
+  session,
+  job,
+  work,
+  works,
+  artifacts,
+  revisions,
+  runs,
+  referenceErrors,
+  finishedFeedback,
+  onOpenJob,
+  onPlayFinished,
+  onSelectCandidate,
+  onOpenRun,
+  onContinueModify,
+}: {
+  session: EditSession;
+  job: EditJob;
+  work: Work | undefined;
+  works: readonly Work[];
+  artifacts: readonly ArtifactHead[];
+  revisions: Readonly<Record<string, ArtifactRevision>>;
+  runs: readonly Run[];
+  referenceErrors: Readonly<Record<string, string>>;
+  finishedFeedback: FinishedVideoFeedback | null;
+  onOpenJob: EditSummaryListProps["onOpenJob"];
+  onPlayFinished: (job: EditJob) => void;
+  onSelectCandidate?: EditSummaryListProps["onSelectCandidate"];
+  onOpenRun: (runId: string) => void;
+  onContinueModify?: ((job: EditJob) => void) | undefined;
+}) {
+  const modeTitle = job.mode === "speech" ? "口播剪辑" : "实拍选段";
+  const heading = work ? `${work.title} · ${modeTitle}` : modeTitle;
+  const plan = job.decision;
+  const boundRun = job.runId ? runs.find(run => run.id === job.runId) : undefined;
+  const busy = session.busyJobId === job.id;
+  const cmdError = session.commandErrorByJob[job.id];
+  const isSelected = session.activeTarget?.jobId === job.id;
+  const viewingOld = isSelected && session.viewingHistorical;
+
+  // 1. 等待 / 分析中 / 模型精选进行中
+  if (job.state === "queued" || job.state === "running" || job.contentConsent) {
+    return (
+      <section className="frame-edit-summary" data-edit-job={job.id} data-state={job.state} data-active={isSelected || undefined}>
+        <header className="edit-summary-head">
+          <strong>{heading}</strong>
+          <span className="edit-status-pill" data-tone="accent">{job.state === "queued" ? "排队中" : "分析中"}</span>
+        </header>
+        <p className="edit-summary-copy" role="status">{job.stage}，可继续聊天。</p>
+        {job.contentConsent && <small className="edit-summary-meta">已发起 {job.sentCalls ?? 0} 次模型请求。取消仅停止后续请求。</small>}
+        {cmdError && <p className="edit-summary-alert" role="alert">{cmdError}</p>}
+        <div className="edit-summary-actions">
+          <button
+            type="button"
+            className="edit-primary-btn"
+            data-edit-trigger={job.id}
+            onClick={() => onOpenJob(job.id, { workId: job.workId })}
+          >
+            查看进度
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void session.submitCommand(job, { action: "cancel" })}
+          >
+            取消分析
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  // 2. 已提交渲染中
+  if (job.state === "submitted" && boundRun?.state !== "succeeded" && boundRun?.state !== "failed" && boundRun?.state !== "cancelled") {
+    const totalOps = boundRun?.operations.length ?? 0;
+    const doneOps = boundRun?.operations.filter(op => op.state === "succeeded").length ?? 0;
+    return (
+      <section className="frame-edit-summary" data-edit-job={job.id} data-state="rendering" data-active={isSelected || undefined}>
+        <header className="edit-summary-head">
+          <strong>{heading}{plan ? ` · 第 ${plan.revision} 版` : ""}</strong>
+          <span className="edit-status-pill" data-tone="accent">渲染中</span>
+        </header>
+        <p className="edit-summary-copy" role="status">
+          已确认{plan ? `第 ${plan.revision} 版` : "选段"}
+          {boundRun
+            ? totalOps > 0 ? ` · 已完成 ${doneOps}/${totalOps} 步` : ` · ${job.stage}`
+            : " · 正在同步制作进度…"}
+        </p>
+        <div className="edit-summary-actions">
+          <button
+            type="button"
+            className="edit-primary-btn"
+            data-edit-trigger={job.id}
+            onClick={() => (job.runId ? (!boundRun ? onPlayFinished(job) : onOpenRun(job.runId)) : onOpenJob(job.id, { workId: job.workId }))}
+          >
+            {boundRun ? "查看进度" : "查看成片或进度"}
+          </button>
+          <button type="button" onClick={() => onOpenJob(job.id, { workId: job.workId })}>查看方案</button>
+        </div>
+      </section>
+    );
+  }
+
+  // 3. 成片成功（旧会话成功版也必须一眼可见播放入口，同作品多版本通过修订号+时长明确区分）
+  if (job.state === "submitted" && boundRun?.state === "succeeded") {
+    const resolved = resolveRunFinishedVideo(boundRun, works, artifacts, revisions, referenceErrors);
+    const resolvedRev = resolved.kind === "review_target" || resolved.kind === "artifact_revision" ? resolved.revision : null;
+    const media = resolvedRev?.content.format === "media" ? resolvedRev.content : null;
+    const versionInfo = describeEditFinishedVersion(job, boundRun, works, artifacts, revisions, session.jobs);
+    const durationMs = versionInfo.durationMs;
+    const posterSrc = media && !resolvedRev?.archivedAt ? blobUrl(media.blobId, "poster") : null;
+    const downloadHref = media && !resolvedRev?.archivedAt ? `${blobUrl(media.blobId)}?download=1` : null;
+    return (
+      <section className="frame-edit-summary" data-edit-job={job.id} data-state="succeeded" data-active={isSelected || undefined}>
+        <header className="edit-summary-head">
+          <strong>{heading}{versionInfo.versionTag ? ` · ${versionInfo.versionTag}` : plan ? ` · 第 ${plan.revision} 版` : ""}</strong>
+          <span className="edit-status-pill" data-tone={versionInfo.isOlderThanCurrent ? "accent" : "green"}>
+            {versionInfo.isOlderThanCurrent ? "历史成片" : "已成片"}
+          </span>
+        </header>
+        <div className="edit-summary-succeeded">
+          {posterSrc && (
+            <img className="edit-summary-poster" src={posterSrc} alt={`${heading}成片封面`} width={72} height={48} loading="lazy" />
+          )}
+          <div>
+            <p className="edit-summary-copy">
+              {durationMs != null ? `成片 ${formatDurationText(durationMs)}` : "成片已就绪"}
+              {versionInfo.revisionNumber != null ? ` · 视频 v${versionInfo.revisionNumber}` : ""}
+            </p>
+            {plan && (
+              <small className="edit-summary-meta">
+                基于选段第 {plan.revision} 版生成
+                {versionInfo.isOlderThanCurrent && versionInfo.currentVersionTag ? ` · 最新已更新至 ${versionInfo.currentVersionTag}` : ""}
+              </small>
+            )}
+          </div>
+        </div>
+        {finishedFeedback && (
+          <FinishedVideoFeedbackPanel
+            feedback={finishedFeedback}
+            job={job}
+            onPlayFinished={onPlayFinished}
+            onSelectCandidate={onSelectCandidate}
+            onOpenRun={onOpenRun}
+          />
+        )}
+        <div className="edit-summary-actions">
+          <button
+            type="button"
+            className="edit-primary-btn"
+            data-edit-trigger={job.id}
+            onClick={() => onPlayFinished(job)}
+          >
+            <Play size={13} />播放成片{versionInfo.versionTag ? ` · ${versionInfo.versionTag}` : ""}
+          </button>
+          {onContinueModify && (
+            <button type="button" onClick={() => onContinueModify(job)}>继续修改</button>
+          )}
+          {downloadHref && (
+            <a className="edit-download-link" href={downloadHref} download>
+              <Download size={13} />下载
+            </a>
+          )}
+          <button type="button" onClick={() => onOpenJob(job.id, { workId: job.workId })}>查看方案</button>
+          {job.runId && (
+            <button type="button" className="edit-link-btn" onClick={() => onOpenRun(job.runId!)}>制作记录</button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  // 4. 失败或取消（含渲染失败/取消）
+  const renderFailed = job.state === "submitted" && (boundRun?.state === "failed" || boundRun?.state === "cancelled");
+  if (job.state === "failed" || job.state === "cancelled" || renderFailed) {
+    const reason = renderFailed
+      ? boundRun?.issue?.message ?? "本次剪辑未完成。"
+      : job.stage || (job.state === "cancelled" ? "分析已取消。" : "分析未完成。");
+    return (
+      <section className="frame-edit-summary" data-edit-job={job.id} data-state={renderFailed ? "failed" : job.state} data-active={isSelected || undefined}>
+        <header className="edit-summary-head">
+          <strong>{heading}{plan ? ` · 第 ${plan.revision} 版` : ""}</strong>
+          <span className="edit-status-pill" data-tone="amber">{job.state === "cancelled" || boundRun?.state === "cancelled" ? "已取消" : "未完成"}</span>
+        </header>
+        <p className="edit-summary-copy" role="alert">
+          {reason}{plan ? " 原建议仍在，可复核或重开后再确认。" : ""}
+        </p>
+        {cmdError && <p className="edit-summary-alert" role="alert">{cmdError}</p>}
+        <div className="edit-summary-actions">
+          {plan ? (
+            <button
+              type="button"
+              className="edit-primary-btn"
+              data-edit-trigger={job.id}
+              onClick={() => onOpenJob(job.id, { workId: job.workId })}
+            >
+              原版复核
+            </button>
+          ) : job.state === "failed" ? (
+            <button
+              type="button"
+              className="edit-primary-btn"
+              disabled={busy}
+              onClick={() => void session.submitCommand(job, { action: "retry" })}
+            >
+              重试分析
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="edit-primary-btn"
+              disabled={busy}
+              onClick={() => void session.submitCommand(job, { action: "reopen" })}
+            >
+              重新分析原片
+            </button>
+          )}
+          {plan && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void session.submitCommand(job, { action: "reopen" })}
+            >
+              重开建议
+            </button>
+          )}
+          {job.runId && (
+            <button type="button" className="edit-link-btn" onClick={() => onOpenRun(job.runId!)}>制作记录</button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  // 5. 建议就绪
+  if (!plan) return null;
+  const byId = new Map(plan.items.map(item => [item.id, item]));
+  const kept = plan.order.map(id => byId.get(id)).filter((item): item is EditCandidate => Boolean(item));
+  const stats = computeDurationSummary(job.sources, kept);
+  const chosen = new Set(plan.order);
+  const captionChanged = plan.captions.some(ref => {
+    const head = artifacts.find(item => item.id === ref.artifactId);
+    return Boolean(head && head.revisionId !== ref.revisionId);
+  });
+  const requirements = plan.coverage ?? [];
+  const hasCoverageIssue = requirements.some(
+    c => c.state === "missing" || c.state === "omitted" || (c.state === "conflict" && !c.candidates.some(id => chosen.has(id))),
+  );
+  const selectionProblem = selectionIssue(kept, plan.durationMs, plan.budgetMs ?? job.targetMs);
+  const hasIssue = Boolean(captionChanged || hasCoverageIssue || selectionProblem || (job.stage && job.stage !== "等待确认选段"));
+  const hasAudio = kept.some(item => job.sources[item.slot]?.hasAudio);
+
+  return (
+    <section
+      className="frame-edit-summary"
+      data-edit-job={job.id}
+      data-state="ready"
+      data-ready="true"
+      data-active={isSelected || undefined}
+    >
+      <header className="edit-summary-head">
+        <strong>{heading} · 第 {plan.revision} 版</strong>
+        <span className="edit-status-pill" data-tone="amber">{hasIssue ? "需核对" : "待确认"}</span>
+      </header>
+      <p className="edit-summary-metrics">
+        原片 {formatDurationText(stats.sourceTotalMs)} → 这版 {formatDurationText(stats.outputDurationMs)}
+        {stats.removedDurationMs > 0 ? `，移除 ${formatDurationText(stats.removedDurationMs)}` : "，未删减"}
+        {hasAudio ? " · 保留原声" : " · 无声原片"}
+      </p>
+      <p className="edit-summary-copy">
+        {captionChanged
+          ? "字幕已更新，请先按校对版更新依据再确认剪辑。"
+          : hasCoverageIssue
+            ? "存在未定位、未保留或说法冲突的核对事项，请定位原声核对。"
+            : selectionProblem
+              ? selectionProblem
+              : summarizeRemovals(job.sources, kept)}
+      </p>
+      {viewingOld && session.activeDecision && (
+        <p className="edit-summary-history-note">
+          正在查看历史只读版 v{session.activeDecision.revision}（{formatDurationText(session.activeDecision.durationMs)}）
+          <button type="button" className="edit-link-btn" onClick={() => onOpenJob(job.id, { workId: job.workId, decisionRevision: null })}>
+            回到当前方案
+          </button>
+        </p>
+      )}
+      {cmdError && <p className="edit-summary-alert" role="alert">{cmdError}</p>}
+      <div className="edit-summary-actions">
+        <button
+          type="button"
+          className="edit-primary-btn"
+          data-edit-trigger={job.id}
+          onClick={() => onOpenJob(job.id, { workId: job.workId, focusIssue: hasIssue })}
+        >
+          {hasIssue ? "定位核对" : `预览这版 · ${formatDurationText(stats.outputDurationMs)}`}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** 工作台主区/手机全宽审片主体（E1 + E2）。 */
+export function EditReviewStage(props: EditReviewStageProps) {
+  return <EditReviewBody {...props} standalone={false} />;
+}
+
+function EditReviewBody({
+  session,
+  job,
+  work,
+  artifacts,
+  revisions,
+  runs,
+  referenceErrors = {},
+  finishedFeedback,
+  narrow = false,
+  onBack,
+  openArtifact,
+  openRun,
+  onPlayFinished,
+  onSelectCandidate,
+  onOpenFinishedRecut,
+  standalone = false,
+}: EditReviewStageProps & { standalone?: boolean }) {
+  const [localOld, setLocalOld] = useState<EditDecision>();
+  const [localReading, setLocalReading] = useState(false);
+  const [localVersionError, setLocalVersionError] = useState("");
+  const localVersionReq = useRef(0);
+
   const [warning, setWarning] = useState("");
-  const [selected, setSelected] = useState<EditCandidate>();
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [panelMode, setPanelMode] = useState<"none" | "adjust" | "removed">("none");
+  const [verifyOpen, setVerifyOpen] = useState(false);
+  const [expandBoundaries, setExpandBoundaries] = useState(false);
+  const [playheadOutputMs, setPlayheadOutputMs] = useState(0);
+  const [seekRequest, setSeekRequest] = useState<{ outputMs: number; autoplay?: boolean; nonce: number } | null>(null);
+  const [inspectRequest, setInspectRequest] = useState<SourceInspectRequest | null>(null);
+  const [dragOrderIndex, setDragOrderIndex] = useState<number | null>(null);
+
   const [subtitleMode, setSubtitleMode] = useState<"soft" | "burn_in">("soft");
   const [approved, setApproved] = useState("");
   const [checked, setChecked] = useState("");
+  const [transfer, setTransfer] = useState("");
+  const [part, setPart] = useState(0);
+  const [split, setSplit] = useState<{ id: string; seconds: string }>();
+
   const join = useRef<HTMLAudioElement | null>(null);
   const stopJoin = () => {
     const audio = join.current;
@@ -63,30 +594,45 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
     audio.removeAttribute("src");
     audio.load();
   };
-  const [transfer, setTransfer] = useState("");
-  const [part, setPart] = useState(0);
-  const [reading, setReading] = useState(false);
-  const versionRequest = useRef(0);
-  const [split, setSplit] = useState<{ id: string; seconds: string }>();
-  const player = useRef<HTMLVideoElement>(null);
-  const keptList = useRef<HTMLOListElement>(null);
+
+  const stageHeading = useRef<HTMLHeadingElement>(null);
+  const modifyPanelRef = useRef<HTMLElement>(null);
+  const modifyPrimaryBtnRef = useRef<HTMLButtonElement>(null);
   const comparison = useRef<HTMLDetailsElement>(null);
   const keywords = useRef<HTMLInputElement>(null);
   const confirmArea = useRef<HTMLDivElement>(null);
-  const stopAt = useRef(0);
-  const command = useRevisionCommand<EditJob>();
+  const timelineStripRef = useRef<HTMLDivElement>(null);
+  const nonceRef = useRef(0);
+
+  const usingSharedSelection = !standalone && session.activeTarget?.jobId === job.id;
+  const old = usingSharedSelection
+    ? (session.viewingHistorical ? session.activeDecision ?? undefined : undefined)
+    : localOld;
+  const reading = usingSharedSelection ? session.readingVersion : localReading;
+  const versionErr = usingSharedSelection ? session.versionError : localVersionError;
   const plan = old ?? job.decision;
+  const commandBusy = session.busyJobId === job.id;
+  const commandError = session.commandErrorByJob[job.id] ?? "";
+  const commandErrorCode = session.commandErrorCodeByJob[job.id] ?? "";
+  const existingPendingDraft = session.jobs.find(
+    candidate => candidate.id !== job.id
+      && candidate.workId === job.workId
+      && (candidate.state === "ready" || candidate.state === "queued" || candidate.state === "running"),
+  ) ?? null;
+
   const [trackCache, setTrackCache] = useState<Record<string, ArtifactRevision>>({});
   const [trackAttempt, setTrackAttempt] = useState(0);
   const [trackFailed, setTrackFailed] = useState(false);
+
   const heads = plan?.captions.map(ref => old ? ref.revisionId :
     job.confirmedCaptions?.find(c => c.artifactId === ref.artifactId)?.revisionId ??
     artifacts.find(a => a.id === ref.artifactId)?.revisionId ?? ref.revisionId) ?? [];
   const trackKey = heads.join(",");
+
   useEffect(() => {
     let active = true;
     setTrackFailed(false);
-    plan?.captions.forEach(({artifactId}, i) => {
+    plan?.captions.forEach(({ artifactId }, i) => {
       const id = heads[i]!;
       if (revisions[`${artifactId}:${id}`] || trackCache[id]) return;
       void agentApi.readRevision(artifactId, id).then(rev => {
@@ -95,59 +641,222 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
     });
     return () => { active = false; };
   }, [trackKey, plan?.revision, trackAttempt]);
+
+  // 切换任务、版本、选段顺序或字幕时暂停接点音频、清空本版勾选和原片查看态。
+  const planOrderKey = plan?.order.join(",") ?? "";
   useEffect(() => {
-    setSelected(undefined); setChecked(""); setApproved(""); setTransfer(""); setPart(0);
-    setWarning(""); stopAt.current = 0;
-    const video = player.current;
-    return () => { video?.pause(); stopJoin(); };
-  }, [job.revision, plan?.revision, trackKey]);
-  const writable = !old && job.state === "ready" && !command.busy && !reading;
-  const submit = async (action: Action) => {
-    stopJoin(); player.current?.pause();
-    const receipt = await command.submit({ ...action, expectedRevision: job.revision }, input => agentApi.changeEdit(conversation, job.id, input));
-    if (receipt) { setSplit(undefined); setTransfer(""); setApproved(""); }
-    refresh();
-    if (receipt?.runId) openRun(receipt.runId);
+    setSelectedId(null);
+    setChecked("");
+    setApproved("");
+    setTransfer("");
+    setPart(0);
+    setSplit(undefined);
+    setWarning("");
+    setInspectRequest(null);
+    setSeekRequest(null);
+    setPlayheadOutputMs(0);
+    return () => { stopJoin(); };
+  }, [job.id, job.revision, plan?.revision, planOrderKey, trackKey]);
+
+  const run = runs.find(r => r.id === job.runId);
+  const focusModify = usingSharedSelection && Boolean(session.activeTarget?.focusModify);
+
+  // 从「查看并确认剪辑」进入时自动展开核对区；从「继续修改」进入时聚焦到可执行调整区（绝不自动派生或渲染）；普通进入聚焦标题不弹键盘。
+  useEffect(() => {
+    if (standalone) return;
+    if (session.activeTarget?.jobId !== job.id) return;
+    if (session.activeTarget?.focusConfirm) {
+      setVerifyOpen(true);
+    }
+    const frame = requestAnimationFrame(() => {
+      if (session.activeTarget?.focusConfirm && confirmArea.current) {
+        confirmArea.current.focus({ preventScroll: true });
+        confirmArea.current.scrollIntoView?.({ block: "nearest" });
+      } else if (session.activeTarget?.focusModify && (modifyPrimaryBtnRef.current || modifyPanelRef.current)) {
+        (modifyPrimaryBtnRef.current ?? modifyPanelRef.current)?.focus({ preventScroll: true });
+        modifyPanelRef.current?.scrollIntoView?.({ block: "nearest" });
+      } else {
+        stageHeading.current?.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [standalone, job.id, session.activeTarget?.focusConfirm, session.activeTarget?.focusModify, job.runId, run?.state]);
+
+  const writable = !old && job.state === "ready" && !commandBusy && !reading;
+  const submit = async (action: EditActionPayload) => {
+    stopJoin();
+    setInspectRequest(null);
+    const receipt = await session.submitCommand(job, action);
+    if (receipt) {
+      setSplit(undefined);
+      setTransfer("");
+      setApproved("");
+    }
+    return receipt;
   };
+
   const changeVersion = async (n: number) => {
     stopJoin();
-    const request = ++versionRequest.current;
-    setReading(true); setSplit(undefined); setTransfer(""); setApproved("");
-    setWarning(""); setSelected(undefined); player.current?.pause();
+    setSplit(undefined);
+    setTransfer("");
+    setApproved("");
+    setWarning("");
+    setSelectedId(null);
+    setInspectRequest(null);
+    setVerifyOpen(false);
+    if (usingSharedSelection) {
+      await session.selectDecisionRevision(job, n);
+      return;
+    }
+    const request = ++localVersionReq.current;
+    setLocalReading(true);
+    setLocalVersionError("");
     try {
-      const snapshot = n === job.decision?.revision ? undefined : (await agentApi.readEdit(conversation, job.id, n)).decision;
-      if (request === versionRequest.current) setOld(snapshot);
+      const snapshot = n === job.decision?.revision
+        ? undefined
+        : (await agentApi.readEdit(session.conversationId!, job.id, n)).decision;
+      if (request === localVersionReq.current) setLocalOld(snapshot);
     } catch (error) {
-      if (request === versionRequest.current) setWarning((error as Error).message);
-    } finally { if (request === versionRequest.current) setReading(false); }
+      if (request === localVersionReq.current) setLocalVersionError(error instanceof Error ? error.message : "读取历史版本失败");
+    } finally {
+      if (request === localVersionReq.current) setLocalReading(false);
+    }
   };
+
   const title = job.mode === "speech" ? "口播剪辑" : "实拍选段";
-  const run = runs.find(r => r.id === job.runId);
-  const errors = <>{warning && <p role="alert">{warning}</p>}{command.error && <p role="alert">{command.error}</p>}</>;
-  if (!plan || job.contentConsent) return <section className="frame-edits"><header><strong>{title}</strong><button disabled={command.busy} onClick={refresh}>刷新</button></header>
-    <div>{job.goal}</div><p role="status">{job.stage}</p>{errors}
-    {job.contentConsent && <small>已发起 {job.sentCalls ?? 0} 次模型请求。取消仅停止后续请求。</small>}
-    {job.state === "failed" && <button disabled={command.busy} onClick={() => void submit({ action: "retry" })}>重试分析</button>}
-    {job.state === "cancelled" && <button disabled={command.busy} onClick={() => void submit({ action: "reopen" })}>重新分析原片</button>}
-    {job.state !== "cancelled" && <button disabled={command.busy} onClick={() => void submit({ action: "cancel" })}>取消分析</button>}
-  </section>;
+  const stageTitle = work ? `${work.title} · ${title}` : title;
+  const errors = (
+    <>
+      {versionErr && <p role="alert">{versionErr}</p>}
+      {warning && <p role="alert">{warning}</p>}
+      {commandError && (
+        <div role="alert" className="edit-command-alert">
+          <span>{commandError}</span>
+          {commandErrorCode === "STALE_REVISION" && (
+            <button type="button" onClick={session.refresh}>刷新当前状态</button>
+          )}
+          {commandErrorCode === "RUN_BUSY" && existingPendingDraft && (
+            <button type="button" onClick={() => session.openJob(existingPendingDraft.id, { workId: existingPendingDraft.workId })}>
+              查看已有待确认草稿
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  const stageHeaderBar = !standalone ? (
+    <div className="edit-stage-topbar">
+      {onBack && (
+        <button type="button" className="edit-back-btn" onClick={() => { stopJoin(); setInspectRequest(null); onBack(); }}>
+          <ArrowLeft size={15} />
+          {narrow ? "返回对话" : "返回作品"}
+        </button>
+      )}
+      <h2
+        ref={stageHeading}
+        tabIndex={-1}
+        className="edit-stage-title"
+        title={`${stageTitle}${plan ? ` · 第 ${plan.revision} 版` : ""}`}
+      >
+        {stageTitle}{plan ? ` · 第 ${plan.revision} 版` : ""}
+      </h2>
+      <div className="edit-stage-meta">
+        {job.decision && job.decision.revision > 1 && (
+          <select
+            aria-label="选段版本"
+            value={plan?.revision ?? job.decision.revision}
+            onChange={event => void changeVersion(Number(event.target.value))}
+          >
+            {Array.from({ length: job.decision.revision }, (_, i) => (
+              <option key={i} value={i + 1}>v{i + 1}{i + 1 === job.decision!.revision ? "（当前）" : "（历史）"}</option>
+            ))}
+          </select>
+        )}
+        <span
+          className="edit-status-pill"
+          data-tone={old ? "accent" : job.state === "submitted" && run?.state === "succeeded" ? "green" : "amber"}
+        >
+          {old ? "历史只读" : job.state === "submitted" ? (run?.state === "succeeded" ? "已成片" : run?.state === "failed" || run?.state === "cancelled" ? "未完成" : "渲染中") : job.state === "cancelled" ? "已取消" : "待确认"}
+        </span>
+      </div>
+    </div>
+  ) : null;
+
+  if (!plan || job.contentConsent) {
+    return (
+      <section className={`frame-edits${standalone ? "" : " frame-edits-stage"}`} data-edit-job={job.id}>
+        {stageHeaderBar}
+        <header>
+          <strong>{title}</strong>
+          <button type="button" disabled={commandBusy} onClick={session.refresh}>刷新</button>
+        </header>
+        <div>{job.goal}</div>
+        <p role="status">{job.stage}</p>
+        {errors}
+        {job.contentConsent && <small>已发起 {job.sentCalls ?? 0} 次模型请求。取消仅停止后续请求。</small>}
+        <div className="edit-summary-actions">
+          {job.state === "failed" && (
+            <button type="button" disabled={commandBusy} onClick={() => void submit({ action: "retry" })}>重试分析</button>
+          )}
+          {job.state === "cancelled" && (
+            <button type="button" disabled={commandBusy} onClick={() => void submit({ action: "reopen" })}>重新分析原片</button>
+          )}
+          {job.state !== "cancelled" && (
+            <button type="button" disabled={commandBusy} onClick={() => void submit({ action: "cancel" })}>取消分析</button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
   const tracks = plan.captions.map((ref, slot) => {
     const head = artifacts.find(a => a.id === ref.artifactId);
     const confirmed = job.confirmedCaptions?.find(c => c.artifactId === ref.artifactId);
     const revisionId = old ? ref.revisionId : confirmed?.revisionId ?? head?.revisionId ?? ref.revisionId;
     const revision = revisions[`${ref.artifactId}:${revisionId}`] ?? trackCache[revisionId];
-    return { artifactId: ref.artifactId, revisionId, number: head?.revisionId === revisionId ? head.revisionNumber : revision?.revisionNumber,
-      slot, changed: revisionId !== ref.revisionId, content: revision?.content };
+    return {
+      artifactId: ref.artifactId,
+      revisionId,
+      number: head?.revisionId === revisionId ? head.revisionNumber : revision?.revisionNumber,
+      slot,
+      changed: revisionId !== ref.revisionId,
+      content: revision?.content,
+    };
   });
-  const projection = captionRows(plan.items, tracks.map(t => t.content?.format === "subtitles" ? t.content : undefined));
+  const projection = captionRows(plan.items, tracks.map(t => (t.content?.format === "subtitles" ? t.content : undefined)));
   const byId = new Map(projection.rows.map(item => [item.id, item]));
-  const kept = plan.order.map(id => byId.get(id)!);
+  const kept = plan.order.map(id => byId.get(id)).filter((item): item is EditCandidate => Boolean(item));
+  const missingSourceCandidates = kept.filter(item => !job.sources[item.slot]);
   const chosen = new Set(plan.order);
   const removed = projection.rows.filter(item => !chosen.has(item.id));
-  const checks = [...kept,...removed].filter(item => item.reviewHint || item.risks?.length);
-  const uncertain = checks.filter(item => item.reviewHint === "low_confidence").length;
-  const currentCheck = checks.findIndex(item => item.id === selected?.id);
-  const nextCheck = currentCheck + 1 === checks.length ? 0 : currentCheck + 1;
+  const timeline = useMemo(
+    () => buildEditTimeline(job.sources, projection.rows, plan.order),
+    [job.sources, projection.rows, plan.order],
+  );
+  const stats = useMemo(() => computeDurationSummary(job.sources, kept), [job.sources, kept]);
+  const removalSummary = useMemo(() => summarizeRemovals(job.sources, kept), [job.sources, kept]);
+  const hasAudio = kept.some(item => job.sources[item.slot]?.hasAudio);
+
+  const selectedSub = timeline.subSegments.find(sub => sub.candidate.id === selectedId) ?? timeline.subSegments[0] ?? null;
+  const selectedGroup = selectedSub
+    ? timeline.groups.find(group => group.subSegments.includes(selectedSub)) ?? timeline.groups[0] ?? null
+    : timeline.groups[0] ?? null;
+  const selectedCandidate = selectedId ? byId.get(selectedId) ?? selectedSub?.candidate : selectedSub?.candidate;
+
+  const reviewChecks = useMemo(
+    () => summarizeReviewChecks({
+      mode: job.mode,
+      timeline,
+      kept,
+      removed,
+      hasCaptions: plan.captions.length > 0,
+    }),
+    [job.mode, timeline, kept, removed, plan.captions.length],
+  );
+  const checks = reviewChecks.entries;
+  const currentCheck = checks.findIndex(entry => entry.candidate.id === selectedCandidate?.id);
+  const nextCheck = checks.length > 0 ? (currentCheck + 1 === checks.length ? 0 : currentCheck + 1) : 0;
   const locked = plan.items.filter(item => item.locked).map(item => item.id);
   const slots = new Set(kept.map(item => item.slot));
   const captions = tracks.filter(t => slots.has(t.slot)).map(({ artifactId, revisionId }) => ({ artifactId, revisionId }));
@@ -160,109 +869,114 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
   const binding = { plan: plan.plan, captions: analysisCaptions };
   const choose = (variant: "target" | "complete" | "refresh") => void submit({ action: "choose", variant, ...binding });
   const canvas = editCanvas(job.sources, kept, plan.canvas);
+  const canvasDisplay = formatCanvasDisplay(canvas, plan.canvas ?? "auto");
+  const budgetCap = formatBudgetCapLabel(job.targetMs, plan.budgetMs);
   const requirements = plan.coverage ?? [];
   const needsCheck = requirements.some(c => /金额|批准/.test(c.requirement) || c.state === "conflict");
   const size = batchSize(job.mode);
   const limit = size * maxBatches;
   const parts = Math.ceil(plan.items.length / limit);
-  const first = part * limit, last = Math.min(first + limit, plan.items.length) - 1;
+  const first = part * limit;
+  const last = Math.min(first + limit, plan.items.length) - 1;
   const range = parts > 1 ? { first, last } : undefined;
   const batches = Math.ceil((last - first + 1) / size);
   const transferKey = JSON.stringify([job.revision, plan.plan, job.model, analysisCaptions, range]);
   const indices = new Map(plan.items.map((item, index) => [item.id, index + 1]));
+
   const revise = (order: string[], required = locked) => {
     const problem = sentenceIssue(projection.rows, order) ?? dependencyIssue(projection.rows, order);
     if (problem || changed) { setWarning(problem ?? "请先更新字幕依据。"); return; }
     setWarning("");
     void submit({ action: "revise", order, locked: required });
   };
-  const move = (i: number, to: number) => {
-    const order = [...plan.order]; order.splice(to, 0, ...order.splice(i, 1)); revise(order);
+  const moveOrder = (fromIndex: number, toIndex: number) => {
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || fromIndex >= plan.order.length || toIndex >= plan.order.length) return;
+    const order = [...plan.order];
+    order.splice(toIndex, 0, ...order.splice(fromIndex, 1));
+    revise(order);
   };
-  const play = (item: EditCandidate, context: boolean) => {
+  const moveGroupRange = (groupIdx: number, direction: -1 | 1) => {
+    const targetIdx = groupIdx + direction;
+    if (targetIdx < 0 || targetIdx >= timeline.groups.length) return;
+    const nextGroups = [...timeline.groups];
+    const [moved] = nextGroups.splice(groupIdx, 1);
+    nextGroups.splice(targetIdx, 0, moved!);
+    revise(nextGroups.flatMap(g => g.subSegments.map(s => s.candidate.id)));
+  };
+
+  const inspectSource = (item: EditCandidate, withContext: boolean) => {
     stopJoin();
-    const video = player.current!;
-    const source = job.sources[item.slot]!;
-    const url = blobUrl(source.previewBlobId);
-    if (video.getAttribute("src") !== url) video.src = url;
-    setSelected(item); setWarning("");
-    video.scrollIntoView?.({ block: "nearest" });
-    video.currentTime = Math.max(0, item.startMs - (context ? 700 : 0)) / 1000;
-    stopAt.current = (item.endMs + (context ? 700 : 0)) / 1000;
-    void video.play().catch(error => { if (error.name !== "AbortError") setWarning("原片暂时无法播放，请重新打开素材。"); });
+    const source = job.sources[item.slot];
+    if (!source) {
+      setWarning(`来源 ${item.slot + 1} 不可用，可能已被删除，请核对素材列表。`);
+      return;
+    }
+    setSelectedId(item.id);
+    setWarning("");
+    setInspectRequest({ candidate: item, source, withContext, nonce: ++nonceRef.current });
   };
-  const hearJoin = (i: number) => {
-    stopJoin(); player.current?.pause();
-    const audio = new Audio(`/api/agent/v1/conversations/${encodeURIComponent(conversation)}/edits/${encodeURIComponent(job.id)}/join?revision=${plan.revision}&right=${i}`);
+
+  const jumpToOutput = (outputMs: number, candidateId?: string, autoplay = false) => {
+    stopJoin();
+    setInspectRequest(null);
+    if (candidateId) setSelectedId(candidateId);
+    setPlayheadOutputMs(outputMs);
+    setSeekRequest({ outputMs, autoplay, nonce: ++nonceRef.current });
+  };
+
+  const hearJoin = (orderIndex: number) => {
+    stopJoin();
+    setInspectRequest(null);
+    const audio = new Audio(
+      `/api/agent/v1/conversations/${encodeURIComponent(session.conversationId!)}/edits/${encodeURIComponent(job.id)}/join?revision=${plan.revision}&right=${orderIndex}`,
+    );
     join.current = audio;
-    setSelected(kept[i]);
+    const target = kept[orderIndex];
+    if (target) setSelectedId(target.id);
     setWarning("正在试听剪后接点 · 两侧各最多 1 秒，使用预览原声，未混音。");
     audio.onended = () => { if (join.current === audio) setWarning(""); };
     void audio.play().catch(() => { if (join.current === audio) setWarning("接点未能播放，请允许播放或检查原片声音。"); });
   };
+
   const sentences = new Map<string, string[]>();
   for (const group of sentenceGroups(projection.rows, chosen)) {
     const ids = group.map(c => c.id);
     for (const item of group) if (item.kind === "speech" || item.sentence) sentences.set(item.id, ids);
   }
-  const row = (item: EditCandidate, i: number, keep: boolean) => {
-    const source = job.sources[item.slot]!;
-    const previous = kept[i-1];
-    const group = sentences.get(item.id) ?? [item.id];
-    const moveGroup = (at: number) => {
-      const rest = plan.order.filter(id => !group.includes(id));
-      rest.splice(at, 0, ...group);
-      revise(rest);
-    };
-    return <li key={item.id} aria-current={selected?.id === item.id}>
-      {item.frameMs !== undefined && <span className="edit-strip">{[item.startMs, item.frameMs, Math.max(item.startMs,item.endMs-100)].map((at,j) =>
-        <img key={j} loading="lazy" width={60} height={40} alt={["开始","中间","结束"][j]} src={`${blobUrl(source.previewBlobId, "poster")}?atMs=${at}`} />)}</span>}
-      <button className="edit-range" onClick={() => play(item, false)}><Play size={14} />{time(item.startMs)} – {time(item.endMs)}</button>
-      <div className="edit-line">{keep ? `${i + 1}. ` : ""}{item.label}</div>
-      {(job.sources.length > 1 || parts > 1) && <small className="edit-source">来源 {item.slot + 1} · {source.name} · {source.durationMs / 1000} 秒{parts > 1 && ` · 原序 ${indices.get(item.id)}`}</small>}
-      <small>{item.reason}{!source.hasAudio && " · 无声原片"}</small>
-      <nav><button onClick={() => play(item, true)}>{source.hasAudio ? "听原片前后" : "看原片前后"}</button>
-        {keep && previous && (previous.slot !== item.slot || previous.endMs !== item.startMs) &&
-          (source.hasAudio && job.sources[previous.slot]!.hasAudio ? <button onClick={() => hearJoin(i)}>试听剪后接点</button> : <small>接点含无声段</small>)}
-        {keep && writable && item.kind === "speech" && group[0] === item.id && <>
-          <button disabled={!i} onClick={() => moveGroup(0)}>整句移到开头</button>
-          <label>移至 <input key={plan.revision} type="number" aria-label="整句移至" min={1} max={kept.length-group.length+1}
-            defaultValue={i+1} onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
-            onBlur={e => {
-              const to = e.currentTarget.valueAsNumber - 1;
-              if (Number.isInteger(to) && e.currentTarget.validity.valid && to !== i) moveGroup(to);
-              else e.currentTarget.value = String(i+1);
-            }} /></label></>}
-        {writable && item.kind === "scene" && !item.locked && item.endMs - item.startMs >= 500 &&
-          <button onClick={() => setSplit({ id: item.id, seconds: String(item.frameMs! / 1000) })}>分割</button>}
-        {keep && writable && <><button disabled={item.requiredRange} aria-label={item.locked ? "解锁" : "锁定必留"} onClick={() => revise(plan.order, item.locked ? locked.filter(id => id !== item.id) : [...locked, item.id])}>
-          {item.locked ? <Lock size={14} /> : <LockOpen size={14} />}{item.locked ? "必留" : "锁定"}</button>
-          <button disabled={!i} aria-label="上移" onClick={() => move(i, i - 1)}><ArrowUp size={15} /></button>
-          <button disabled={i + 1 === kept.length} aria-label="下移" onClick={() => move(i, i + 1)}><ArrowDown size={15} /></button></>}
-        {writable && <button disabled={keep && (group.some(id => byId.get(id)!.locked) || kept.length <= group.length)} onClick={() => {
-          const ids = new Set(group);
-          const order = plan.order.filter(id => !ids.has(id));
-          if (keep) return revise(order);
-          const prev = projection.rows.slice(0, projection.rows.indexOf(byId.get(group[0]!)!)).reverse().find(c => chosen.has(c.id));
-          order.splice(prev ? order.indexOf(prev.id) + 1 : 0, 0, ...group); revise(order);
-        }}>{keep ? "删去" : "恢复"}{group.length > 1 && "整句"}</button>}
-      </nav>
-      {writable && split?.id === item.id && <form onSubmit={event => {
-        event.preventDefault();
-        void submit({ action: "split", candidateId: item.id, atMs: Math.round(Number(split.seconds) * 1000) });
-      }}>
-        <label>原片秒数 <input required type="number" step="0.001" min={(item.startMs + 250) / 1000}
-          max={(item.endMs - 250) / 1000} value={split.seconds} onChange={e => setSplit({ id: item.id, seconds: e.target.value })} /></label>
-        <button>确认分割</button><button type="button" onClick={() => setSplit(undefined)}>取消</button>
-      </form>}
-    </li>;
+
+  const startSplitAtPlayhead = (item: EditCandidate) => {
+    const minMs = item.startMs + 250;
+    const maxMs = item.endMs - 250;
+    let defaultMs = item.frameMs ?? Math.floor((item.startMs + item.endMs) / 2);
+    // 若播放头当前落在该片段内，优先用播放头映射的原片时刻作为默认分割点。
+    if (selectedSub?.candidate.id === item.id && playheadOutputMs >= selectedSub.outputStartMs && playheadOutputMs <= selectedSub.outputEndMs) {
+      defaultMs = item.startMs + (playheadOutputMs - selectedSub.outputStartMs);
+    }
+    const clampedMs = Math.max(minMs, Math.min(maxMs, Math.round(defaultMs)));
+    setSplit({ id: item.id, seconds: formatSecondsShort(clampedMs) });
   };
+
+  const readableSummary = formatCandidateIdsInText(plan.summary, plan.items);
+  const summaryConsistent = isSummaryConsistentWithOrder(readableSummary, job.sources, kept);
   const pendingTracks = tracks.some(t => t.content?.format !== "subtitles");
-  const issue = (pendingTracks ? (trackFailed ? "尚未读取全部字幕。" : "正在核对字幕版本。") : null)
+  const overPhysicalLimit = timeline.groups.length > 24;
+  const issue = (missingSourceCandidates.length > 0 ? "部分原片来源已不可用，请检查素材是否已删除。" : null)
+    ?? (overPhysicalLimit ? `合并相邻同源区间后仍有 ${timeline.groups.length} 个物理段（上限 24 段），请恢复相邻间隙或删去零散片段。` : null)
+    ?? (pendingTracks ? (trackFailed ? "尚未读取全部字幕。" : "正在核对字幕版本。") : null)
     ?? (changed ? "字幕已更新，请先按校对版更新依据。" : null)
-    ?? projection.issue ?? sentenceIssue(projection.rows, plan.order) ?? dependencyIssue(projection.rows, plan.order)
+    ?? projection.issue
+    ?? sentenceIssue(projection.rows, plan.order)
+    ?? dependencyIssue(projection.rows, plan.order)
     ?? selectionIssue(kept, plan.durationMs, plan.budgetMs ?? job.targetMs)
-    ?? (requirements.some(c => c.state === "missing" || c.state === "omitted" || (c.state === "conflict" && !c.candidates.some(id => chosen.has(id)))) ? "仍有缺项。请恢复原句、调整要求或选择保全版。" : null);
+    ?? (requirements.some(c => c.state === "missing" || c.state === "omitted" || (c.state === "conflict" && !c.candidates.some(id => chosen.has(id))))
+      ? "仍有缺项。请恢复原句、调整要求或选择保全版。"
+      : null);
+  const canConfirm = Boolean(
+    writable
+      && issue === null
+      && (!needsCheck || checked === consent)
+      && (captions.length === 0 || approved === consent),
+  );
   const missing = requirements.filter(c => c.state === "missing");
   const jumpToKeywords = (keyword: string) => {
     if (!comparison.current || !keywords.current) return;
@@ -273,112 +987,983 @@ function EditCard({ conversation, artifacts, revisions, runs, job, openArtifact,
     if (start !== -1) input.setSelectionRange(start, start + keyword.length);
   };
   const failed = run?.state === "failed" || run?.state === "cancelled";
-  return <details className="frame-edits" data-ready={writable || undefined} open={job.state === "ready" || failed}>
-    <summary>{title} · v{plan.revision} · {plan.durationMs / 1000} 秒{old ? " · 历史" : job.state === "submitted" ? failed ? " · 剪辑未完成" : run?.state === "succeeded" ? " · 已剪辑" : " · 已提交" : job.state === "cancelled" ? " · 已取消" : " · 待确认"}</summary>
-    <header><strong>保留 {kept.length} 段 · 建议删去 {removed.length} 段</strong><select aria-label="选段版本" value={plan.revision} onChange={event => void changeVersion(Number(event.target.value))}>
-      {Array.from({ length: job.decision!.revision }, (_, i) => <option key={i} value={i + 1}>v{i + 1}</option>)}
-    </select></header>
-    {job.sources.length === 1 && <small className="edit-source">{job.sources[0]!.name} · 原片 {job.sources[0]!.durationMs / 1000} 秒</small>}
-    <p>{plan.summary}</p>
-    {pendingTracks && trackFailed && <p role="alert">字幕加载失败。<button onClick={() => setTrackAttempt(n => n + 1)}>重新读取字幕</button></p>}
-    <details className="edit-brief"><summary>剪辑目标 · {job.targetMs / 1000} 秒{plan.budgetMs !== undefined && plan.budgetMs !== job.targetMs && ` · 本版 ${plan.budgetMs/1000} 秒`}</summary>
-      <p>{job.sourceGoal ?? job.goal}</p>{job.sourceGoal && job.sourceGoal !== job.goal && <p>分析目标 · {job.goal}</p>}
-      {job.sentCalls !== undefined && !old && <p>上次精选已发起 {job.sentCalls} 次模型请求。</p>}
-    </details>
-    {!old && job.confirmedReview && <p>确认时已声明回听核对该版原声。</p>}
-    {job.mode === "speech" && !plan.coverage && <p>历史建议未核对内容。</p>}
-    {changed && writable && <p><button onClick={() => choose("refresh")}>更新字幕依据，保留选段</button>
-      <button onClick={() => choose("target")}>用校对稿重新选段</button></p>}
-    {!changed && requirements.length > 0 && <div className="edit-facts">{requirements.map(({ requirement, candidates, state }) => {
-      const keptHere = candidates.filter(id => chosen.has(id));
-      const label = { review: !old && job.confirmedReview ? "已保留，已确认回听" : "已保留，待核对", missing: "未定位", omitted: "本版未保留", conflict: "说法有差异，请逐处核对" }[state];
-      return <div className="edit-fact" data-state={state} key={requirement}><span>{requirement} · {label}</span>
-        {writable && state === "missing" && <button onClick={() => jumpToKeywords(requirement)}>改用字幕原词</button>}
-        {state === "conflict" && `（保留 ${keptHere.length}/${candidates.length}）`}
-        {(state === "conflict" ? candidates : [keptHere[0] ?? candidates[0]]).map(id => {
-          const item = id && byId.get(id);
-          return item && <button key={id} onClick={() => play(item,true)}>回听 {item.startMs / 1000} 秒附近{!chosen.has(item.id) && "（未保留）"}</button>;
-        })}</div>;
-    })}</div>}
-    {writable && !changed && missing.length > 0 && <p className="edit-next">没找到对应原句。识音有误时先校对字幕，意思相同的说法可以改用字幕里的关键词。</p>}
-    {writable && job.mode === "speech" && <details ref={comparison} className="edit-compare"><summary>比较两版与调整要求</summary>
-      {plan.complete && !changed ? plan.complete.order.join() === plan.order.join()
-        ? <p>{plan.variant === "target" ? "目标版与当前最短候选相同" : "本版已采用当前最短候选"}，保留待听原句。</p> :
-        <><p>保全版保留全部核对事项的待听原句，相比本版增加 {plan.complete.order.filter(id => !chosen.has(id)).length} 段，去掉 {plan.order.length - plan.complete.order.filter(id => chosen.has(id)).length} 段。</p>
-        <button onClick={() => choose("complete")}>选择保全版 · 当前最短候选 {plan.complete.durationMs/1000} 秒</button></> :
-        <p>尚无可核对的保全版。请补充要求、校对或缩小范围。</p>}
-      <button onClick={() => choose("target")}>重选目标版 · {job.targetMs / 1000} 秒内</button>
-      <form key={plan.revision} onSubmit={e => {
-        e.preventDefault();
-        const values = String(new FormData(e.currentTarget).get("requirements")).split(/[，,、]/).map(s=>s.trim()).filter(Boolean);
-        void submit({ action: "requirements", ...binding, requirements: values });
-      }}><label>核对事项，用逗号分开<input ref={keywords} name="requirements" defaultValue={requirements.map(c=>c.requirement).join("，")} /></label><button>按新要求重选</button></form>
-    </details>}
-    {canvas && <label>画幅 {canvas.width} × {canvas.height} · 等比补边
-      <select disabled={!writable || changed} value={plan.canvas ?? "auto"} onChange={e => void submit({ action: "canvas", ...binding, canvas: e.target.value as NonNullable<EditDecision["canvas"]> })}>
-        <option value="auto">按保留时长</option><option value="landscape">横屏</option><option value="portrait">竖屏</option><option value="source">主素材原比例</option>
-      </select></label>}
-    {job.mode === "highlights" && <p>{plan.semantic
-      ? "模型参考了每段的首、中、尾缩略图。请回放核对动作衔接和音量。"
-      : "画质初筛无法判断具体动作。请回放核对，也可手动调整选段。"}</p>}
-    {writable && !job.model && <p>没有可用的精选连接，可以手动改选。</p>}
-    {!old && job.state === "ready" && job.stage !== "等待确认选段" && <p role="alert">{job.stage}</p>}
-    {!old && failed && <p role="alert">{run?.issue?.message ?? "本次剪辑未完成。"}
-      <button disabled={command.busy} onClick={() => { setSubtitleMode("soft"); void submit({ action: "reopen" }); }}>重开同版建议，改用软字幕后确认</button></p>}
-    {writable && !pendingTracks && job.model && <details className="edit-consent">
-      <summary>按目标精选 · {job.mode === "speech" ? "语义" : "画面"}</summary>
-      <p>聊天已使用指令和附件信息。本次另发候选编号、时码、音轨状态、锁定情况和内容，用于建议取舍。共 {last-first+1} 项。</p>
-      {[...new Set(plan.items.slice(first,last+1).map(c=>c.slot))].map(slot=>{
-        const rangeItems = plan.items.slice(first,last+1).filter(c=>c.slot===slot);
-        return <small key={slot}>来源 {slot+1} · {time(rangeItems[0]!.startMs)}–{time(rangeItems.at(-1)!.endMs)} </small>;
-      })}
-      {range && <label>本次范围 <select value={part} onChange={e => { setPart(Number(e.target.value)); setTransfer(""); }}>
-        {Array.from({ length: parts }, (_, i) => <option key={i} value={i}>原序 {i * limit + 1}–{Math.min((i + 1) * limit, plan.items.length)} / {plan.items.length}</option>)}
-      </select>范围外保留原选择，每次单独授权。</label>}
-      <p>向 {job.model.providerId} · {job.model.modelId} 发送目标、时间位置和{job.mode === "speech" ? (range ? "范围内当前字幕文本" : "所有原片当前字幕文本") : `每段 3 张缩略图（共 ${(last - first + 1) * 3} 张）`}。不传原始音视频。最多 {batches + Number(batches > 1)} 次模型请求，可能计费。只生成新建议，不剪片。</p>
-      <label><input type="checkbox" checked={transfer === transferKey} onChange={e => setTransfer(e.target.checked ? transferKey : "")} />允许本次发送与分析</label>
-      <button disabled={transfer !== transferKey} onClick={() => {
-        setTransfer("");
-        void submit({ action: "analyze_content", model: job.model!, plan: plan.plan, captions: analysisCaptions, allowTransfer: true, ...(range ? { range } : {}) });
-      }}>开始内容分析</button>
-    </details>}
-    {kept.length > 0 && kept.length <= 12 && <div className="edit-timeline" role="group" aria-label="按成片顺序回放选段">
-      {kept.map((item, i) => <button type="button" key={item.id} aria-current={selected?.id === item.id}
-        title={item.label} aria-label={`播放第 ${i + 1} 段，${time(item.startMs)} 至 ${time(item.endMs)}`}
-        style={{ flexGrow: item.endMs - item.startMs }} onClick={() => play(item, false)}>{i + 1}</button>)}
-    </div>}
-    <video style={canvas ? { aspectRatio: `${canvas.width}/${canvas.height}`, objectFit: "contain" } : undefined} onPlay={stopJoin} ref={player} controls playsInline preload="metadata" aria-label="播放原片区间" src={blobUrl(job.sources[selected?.slot ?? 0]!.previewBlobId)}
-      onTimeUpdate={e => { if (stopAt.current && e.currentTarget.currentTime >= stopAt.current) { e.currentTarget.pause(); stopAt.current = 0; } }} />
-    <header className="edit-kept"><strong>保留 {kept.length}</strong>
-      {writable && <button onClick={() => { confirmArea.current?.focus(); confirmArea.current?.scrollIntoView?.({ block: "nearest" }); }}>去核对与剪辑</button>}
-    </header>
-    <div className="edit-options"><ol ref={keptList}>{kept.map((item, i) => row(item, i, true))}</ol>
-      {writable && kept.length === 1 && <small>至少保留一段。要换掉最后一段，请先恢复其他片段。</small>}
-      {removed.length > 0 && <><strong>建议删去 {removed.length}</strong><ol>{removed.map((item, i) => row(item, i, false))}</ol></>}
-    </div>
-    {checks.length > 0 && <div className="edit-checks">
-      <strong>建议核对 {checks.length} 处{uncertain > 0 && `，其中 ${uncertain} 处识音存疑`}</strong>
-      <button onClick={() => {
-        const item = checks[nextCheck]!;
-        play(item, true);
-        keptList.current?.children[plan.order.indexOf(item.id)]?.scrollIntoView({ block: "nearest" });
-      }}>回听第 {nextCheck + 1} 处</button>
-      {currentCheck >= 0 && <div aria-live="polite">{time(checks[currentCheck]!.startMs)} · {checks[currentCheck]!.label}{!chosen.has(checks[currentCheck]!.id) && " · 未保留"}</div>}
-    </div>}
-    <div className="edit-finish" tabIndex={-1} ref={confirmArea}>
-    {tracks.map(track => <button key={track.artifactId} onClick={() => openArtifact(track.artifactId, track.revisionId)}>校对字幕 · {job.sources[track.slot]!.name}{track.number && ` v${track.number}`}{!slots.has(track.slot) && "（未入选）"}</button>)}
-    {errors}
-    {writable && <>{captions.length > 0 && <div className="edit-caption-mode"><select aria-label="呈现字幕" value={subtitleMode} onChange={e => setSubtitleMode(e.target.value as typeof subtitleMode)}><option value="soft">软字幕</option><option value="burn_in">烧录字幕</option></select>
-      <label><input type="checkbox" disabled={pendingTracks} checked={approved === consent} onChange={e => setApproved(e.target.checked ? consent : "")} />认可{tracks.length === captions.length ? "上列" : "入选"}字幕版本</label></div>}
-      {needsCheck && <label><input type="checkbox" checked={checked === consent} onChange={e=>setChecked(e.target.checked ? consent : "")} />我已回听并核对本版所列事实和原声</label>}
-      {issue ? <p role="alert">{issue}</p> : <p>预计 {plan.durationMs / 1000} 秒 · 原声 · 不消耗生成额度</p>}
-      {!issue && ((captions.length > 0 && approved !== consent) || (needsCheck && checked !== consent)) && <p className="edit-next">核对后勾选上方确认项，即可剪辑。</p>}
-      <footer><button onClick={() => void submit({ action: "cancel" })}>取消</button>
-        <button className="edit-confirm" disabled={issue !== null || (needsCheck && checked !== consent) || (captions.length > 0 && approved !== consent)}
-          onClick={() => void submit({ action: "confirm", plan: plan.plan, captions, subtitleMode, ...(checked === consent ? { reviewed: true as const } : {}) })}>确认这版并剪辑</button></footer></>}
-    {command.busy && <span role="status">正在保存…</span>}
-    {!old && job.state === "cancelled" && <button disabled={command.busy} onClick={() => void submit({ action: "reopen" })}>重开建议</button>}
-    {!old && job.runId && <button onClick={() => openRun(job.runId!)}>{run?.state === "succeeded" ? "查看成片" : "查看制作进度"}</button>}
-    </div>
-  </details>;
+  const succeededRun = job.state === "submitted" && run?.state === "succeeded";
+  const succeeded = !old && succeededRun;
+  const resolvedFinished = succeededRun && run ? resolveRunFinishedVideo(run, work ? [work] : [], artifacts, revisions, referenceErrors) : null;
+  const finishedMedia = resolvedFinished && (resolvedFinished.kind === "review_target" || resolvedFinished.kind === "artifact_revision")
+    && resolvedFinished.revision?.content.format === "media" && !resolvedFinished.revision.archivedAt
+    ? resolvedFinished.revision.content
+    : null;
+  const finishedVersionInfo = describeEditFinishedVersion(job, run, work ? [work] : [], artifacts, revisions, session.jobs);
+  const deriveBaseVideo = finishedVersionInfo.currentVideoRef ?? finishedVersionInfo.finishedRef;
+  const latestSucceededJobForWork = (() => {
+    const candidates = session.jobs.filter(
+      candidate => candidate.id !== job.id
+        && candidate.workId === job.workId
+        && candidate.state === "submitted"
+        && Boolean(candidate.runId)
+        && runs.some(r => r.id === candidate.runId && r.state === "succeeded"),
+    );
+    if (!candidates.length) return null;
+    if (finishedVersionInfo.currentVideoRef) {
+      const exact = candidates.find(candidate => {
+        const candidateRun = runs.find(r => r.id === candidate.runId && r.state === "succeeded");
+        return candidateRun?.outputRevisions.some(
+          ref => ref.artifactId === finishedVersionInfo.currentVideoRef!.artifactId
+            && ref.revisionId === finishedVersionInfo.currentVideoRef!.revisionId,
+        );
+      });
+      if (exact) return exact;
+    }
+    return candidates.slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] ?? null;
+  })();
+  const historicalDiff = old && job.decision ? (() => {
+    const curSet = new Set(job.decision.order);
+    const oldSet = new Set(old.order);
+    return {
+      added: old.order.filter(id => !curSet.has(id)).length,
+      removed: job.decision.order.filter(id => !oldSet.has(id)).length,
+      fromMs: job.decision.durationMs,
+      toMs: old.durationMs,
+    };
+  })() : null;
+
+  const formatDuplicateHint = (item: EditCandidate) => {
+    if (!item.duplicateOf) return null;
+    const dup = byId.get(item.duplicateOf);
+    return dup ? `与${formatCandidateSource(dup)}画面近似` : null;
+  };
+
+  const renderContextualAdjust = () => {
+    if (!selectedSub) {
+      return <p className="edit-summary-copy">请先在上方时间轴选择一个连续镜头或子段。</p>;
+    }
+    const item = selectedSub.candidate;
+    const source = selectedSub.source;
+    const orderIndex = selectedSub.orderIndex;
+    const previous = kept[orderIndex - 1];
+    const groupIds = sentences.get(item.id) ?? [item.id];
+    const moveSentenceGroup = (at: number) => {
+      const rest = plan.order.filter(id => !groupIds.includes(id));
+      rest.splice(at, 0, ...groupIds);
+      revise(rest);
+    };
+    const splitSecondsNum = split?.id === item.id ? Number(split.seconds) : NaN;
+    const splitAtMs = Number.isFinite(splitSecondsNum) ? Math.round(splitSecondsNum * 1000) : NaN;
+    const splitValid = Number.isFinite(splitAtMs) && splitAtMs - item.startMs >= 250 && item.endMs - splitAtMs >= 250;
+    const dupHint = formatDuplicateHint(item);
+
+    return (
+      <section className="edit-contextual-panel" aria-label="调整选中片段">
+        <header className="edit-panel-head">
+          <div>
+            <strong>
+              {selectedGroup
+                ? `素材 ${selectedGroup.sourceIndex} · 第 ${selectedGroup.groupIndex + 1} 镜（${formatDurationText(selectedGroup.durationMs)}）`
+                : formatCandidateSource(item)}
+            </strong>
+            <small>
+              成片位置 {formatClockMs(selectedSub.outputStartMs)}–{formatClockMs(selectedSub.outputEndMs, true)} · {source.name}
+              {parts > 1 ? ` · 原序 ${indices.get(item.id)}` : ""}
+            </small>
+          </div>
+          {writable && selectedGroup && timeline.groups.length > 1 && (
+            <div className="edit-keyboard-reorder" role="group" aria-label="调整整镜顺序">
+              <button
+                type="button"
+                disabled={selectedGroup.groupIndex === 0}
+                aria-label="镜头前移"
+                onClick={() => moveGroupRange(selectedGroup.groupIndex, -1)}
+              >
+                <ArrowUp size={14} />镜头前移
+              </button>
+              <button
+                type="button"
+                disabled={selectedGroup.groupIndex === timeline.groups.length - 1}
+                aria-label="镜头后移"
+                onClick={() => moveGroupRange(selectedGroup.groupIndex, 1)}
+              >
+                <ArrowDown size={14} />镜头后移
+              </button>
+            </div>
+          )}
+        </header>
+
+        {selectedGroup && selectedGroup.subSegments.length > 1 && (
+          <div className="edit-subseg-tabs" role="group" aria-label="展开连续镜头内的子段">
+            {selectedGroup.subSegments.map((sub, idx) => (
+              <button
+                key={sub.candidate.id}
+                type="button"
+                aria-pressed={sub.candidate.id === item.id}
+                onClick={() => jumpToOutput(sub.outputStartMs, sub.candidate.id, false)}
+              >
+                第 {idx + 1} 段 · {formatSecondsShort(sub.candidate.startMs)}–{formatSecondsShort(sub.candidate.endMs)} 秒
+                {sub.candidate.locked ? "（必留）" : ""}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="edit-selected-detail">
+          {item.frameMs !== undefined && (
+            <span className="edit-strip">
+              {[item.startMs, item.frameMs, Math.max(item.startMs, item.endMs - 100)].map((at, j) => (
+                <img key={j} loading="lazy" width={60} height={40} alt={["开始", "中间", "结束"][j]} src={`${blobUrl(source.previewBlobId, "poster")}?atMs=${at}`} />
+              ))}
+            </span>
+          )}
+          <div className="edit-line">{item.label}</div>
+          <small>
+            {formatCandidateIdsInText(item.reason, plan.items)}
+            {dupHint ? ` · ${dupHint}` : ""}
+            {!source.hasAudio ? " · 无声原片" : ""}
+          </small>
+        </div>
+
+        <nav className="edit-contextual-actions" aria-label="选中片段操作">
+          <button type="button" onClick={() => inspectSource(item, false)}>
+            <Play size={13} />{formatCandidateSource(item, "source")}
+          </button>
+          <button type="button" onClick={() => inspectSource(item, true)}>
+            {source.hasAudio ? "听原片前后" : "看原片前后"}
+          </button>
+          {previous && (previous.slot !== item.slot || previous.endMs !== item.startMs) && (
+            source.hasAudio && job.sources[previous.slot]?.hasAudio
+              ? <button type="button" onClick={() => hearJoin(orderIndex)}>试听剪后接点</button>
+              : <small>接点含无声段</small>
+          )}
+          {writable && item.kind === "speech" && groupIds[0] === item.id && (
+            <>
+              <button type="button" disabled={!orderIndex} onClick={() => moveSentenceGroup(0)}>整句移到开头</button>
+              <label>
+                移至{" "}
+                <input
+                  key={`${plan.revision}-${item.id}`}
+                  type="number"
+                  aria-label="整句移至"
+                  min={1}
+                  max={kept.length - groupIds.length + 1}
+                  defaultValue={orderIndex + 1}
+                  onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                  onBlur={e => {
+                    const to = e.currentTarget.valueAsNumber - 1;
+                    if (Number.isInteger(to) && e.currentTarget.validity.valid && to !== orderIndex) moveSentenceGroup(to);
+                    else e.currentTarget.value = String(orderIndex + 1);
+                  }}
+                />
+              </label>
+            </>
+          )}
+          {writable && item.kind === "scene" && !item.locked && item.endMs - item.startMs >= 500 && (
+            <button type="button" onClick={() => startSplitAtPlayhead(item)}>
+              <Scissors size={13} />在播放头处分割
+            </button>
+          )}
+          {writable && (
+            <>
+              <button
+                type="button"
+                disabled={item.requiredRange}
+                aria-label={item.locked ? "解锁" : "锁定必留"}
+                onClick={() => revise(plan.order, item.locked ? locked.filter(id => id !== item.id) : [...locked, item.id])}
+              >
+                {item.locked ? <Lock size={14} /> : <LockOpen size={14} />}
+                {item.locked ? "必留" : "锁定"}
+              </button>
+              <button type="button" disabled={orderIndex === 0} aria-label="上移" onClick={() => moveOrder(orderIndex, orderIndex - 1)}>
+                <ArrowUp size={14} />前移
+              </button>
+              <button type="button" disabled={orderIndex + 1 === kept.length} aria-label="下移" onClick={() => moveOrder(orderIndex, orderIndex + 1)}>
+                <ArrowDown size={14} />后移
+              </button>
+              <button
+                type="button"
+                disabled={groupIds.some(id => byId.get(id)?.locked) || kept.length <= groupIds.length}
+                onClick={() => {
+                  const ids = new Set(groupIds);
+                  revise(plan.order.filter(id => !ids.has(id)));
+                }}
+              >
+                <Trash2 size={13} />删去{groupIds.length > 1 && "整句"}
+              </button>
+            </>
+          )}
+        </nav>
+
+        {writable && kept.length === 1 && <small>至少保留一段。要换掉最后一段，请先恢复其他片段。</small>}
+
+        {writable && split?.id === item.id && (
+          <form
+            className="edit-split-form"
+            onSubmit={event => {
+              event.preventDefault();
+              if (!splitValid) {
+                setWarning("分割位置两侧各需保留至少 0.25 秒。");
+                return;
+              }
+              void submit({ action: "split", candidateId: item.id, atMs: splitAtMs });
+            }}
+          >
+            <label>
+              分割位置（原片秒数）
+              <input
+                type="range"
+                aria-label="拖动选择分割秒数"
+                min={(item.startMs + 250) / 1000}
+                max={(item.endMs - 250) / 1000}
+                step={0.05}
+                value={Number.isFinite(splitSecondsNum) ? splitSecondsNum : (item.startMs + item.endMs) / 2000}
+                onChange={e => setSplit({ id: item.id, seconds: formatSecondsShort(Number(e.target.value) * 1000) })}
+              />
+              <input
+                required
+                type="number"
+                aria-label="原片秒数"
+                step="0.05"
+                min={(item.startMs + 250) / 1000}
+                max={(item.endMs - 250) / 1000}
+                value={split.seconds}
+                onChange={e => setSplit({ id: item.id, seconds: e.target.value })}
+              />
+            </label>
+            <small>
+              {splitValid
+                ? `前段 ${formatDurationText(splitAtMs - item.startMs)} / 后段 ${formatDurationText(item.endMs - splitAtMs)}`
+                : "两侧各需至少保留 0.25 秒（250 ms）"}
+            </small>
+            <button type="submit" disabled={!splitValid}>确认分割</button>
+            <button type="button" onClick={() => setSplit(undefined)}>取消</button>
+          </form>
+        )}
+      </section>
+    );
+  };
+
+  const renderRemovedPanel = () => (
+    <section className="edit-contextual-panel" aria-label="已删减片段">
+      <header className="edit-panel-head">
+        <strong>已删减片段（{removed.length} 段 · 共移除 {formatDurationText(stats.removedDurationMs)}）</strong>
+      </header>
+      {removed.length === 0 ? (
+        <p className="edit-summary-copy">本版已保留全部原片，没有删减片段。</p>
+      ) : (
+        <ol className="edit-removed-list">
+          {removed.map(item => {
+            const source = job.sources[item.slot];
+            const groupIds = sentences.get(item.id) ?? [item.id];
+            const dupHint = formatDuplicateHint(item);
+            return (
+              <li key={item.id} aria-current={selectedCandidate?.id === item.id}>
+                <div className="edit-line">{item.label}</div>
+                <small className="edit-source">
+                  {formatCandidateSource(item, "source")}
+                  {source ? ` · ${source.name}` : " · 来源不可用"}
+                  {source && !source.hasAudio ? " · 无声原片" : ""}
+                </small>
+                <small>
+                  {formatCandidateIdsInText(item.reason, plan.items)}
+                  {dupHint ? ` · ${dupHint}` : ""}
+                </small>
+                <nav>
+                  {source && (
+                    <button type="button" onClick={() => inspectSource(item, false)}>
+                      <Play size={13} />{formatCandidateSource(item, "source")}
+                    </button>
+                  )}
+                  {source && (
+                    <button type="button" onClick={() => inspectSource(item, true)}>
+                      {source.hasAudio ? "听原片前后" : "看原片前后"}
+                    </button>
+                  )}
+                  {writable && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ids = new Set(groupIds);
+                        const order = plan.order.filter(id => !ids.has(id));
+                        const prev = projection.rows
+                          .slice(0, projection.rows.indexOf(byId.get(groupIds[0]!)!))
+                          .reverse()
+                          .find(c => chosen.has(c.id));
+                        order.splice(prev ? order.indexOf(prev.id) + 1 : 0, 0, ...groupIds);
+                        revise(order);
+                      }}
+                    >
+                      恢复{groupIds.length > 1 && "整句"}
+                    </button>
+                  )}
+                </nav>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </section>
+  );
+
+  const content = (
+    <>
+      {stageHeaderBar}
+      {old && (
+        <div className="edit-history-banner" role="status">
+          <span>
+            正在查看历史方案 v{plan.revision}（只读 · {formatDurationText(plan.durationMs)}），不对应当前成片。
+            {historicalDiff && (
+              <> 相比当前第 {job.decision!.revision} 版（{formatDurationText(historicalDiff.fromMs)}）：
+                增加 {historicalDiff.added} 段、去掉 {historicalDiff.removed} 段。
+              </>
+            )}
+          </span>
+          <div className="edit-summary-actions">
+            <button type="button" onClick={() => void changeVersion(job.decision!.revision)}>回到当前方案</button>
+            {succeededRun && deriveBaseVideo && !existingPendingDraft && (
+              <button
+                type="button"
+                disabled={commandBusy}
+                onClick={() => void submit({
+                  action: "derive",
+                  decisionRevision: plan.revision,
+                  plan: plan.plan,
+                  baseVideo: deriveBaseVideo,
+                })}
+              >
+                基于 v{plan.revision} 回到原片调整
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {succeeded && (
+        <section
+          ref={modifyPanelRef}
+          tabIndex={-1}
+          className="edit-succeeded-banner"
+          aria-label={finishedVersionInfo.isOlderThanCurrent ? "旧版成片续改" : "继续修改当前成片"}
+          data-focus-modify={focusModify || undefined}
+        >
+          <div>
+            <strong>
+              {finishedVersionInfo.isOlderThanCurrent
+                ? `历史成片 · ${finishedVersionInfo.versionTag || formatDurationText(finishedMedia?.durationMs ?? plan.durationMs)}`
+                : `成片已就绪 · ${finishedVersionInfo.versionTag || formatDurationText(finishedMedia?.durationMs ?? plan.durationMs)}`}
+            </strong>
+            <small>
+              {finishedVersionInfo.isOlderThanCurrent
+                ? `当前作品最新成片已是 ${finishedVersionInfo.currentVersionTag || "更新版本"}。你可以基于此旧方案回到原片生成待确认草稿（确认后作为新版追加，不改写旧版本或当前成片），或前往最新成片继续修改。`
+                : `基于第 ${plan.revision} 版选段生成。可直接播放、基于当前成片微调，或回到原片找回未入选素材。`}
+            </small>
+          </div>
+          <div className="edit-summary-actions">
+            {finishedVersionInfo.isOlderThanCurrent ? (
+              <>
+                {existingPendingDraft ? (
+                  <button
+                    ref={modifyPrimaryBtnRef}
+                    type="button"
+                    className="edit-primary-btn"
+                    onClick={() => session.openJob(existingPendingDraft.id, { workId: existingPendingDraft.workId })}
+                  >
+                    继续调整原片选段
+                  </button>
+                ) : deriveBaseVideo ? (
+                  <button
+                    ref={modifyPrimaryBtnRef}
+                    type="button"
+                    className="edit-primary-btn"
+                    disabled={commandBusy}
+                    onClick={() => void submit({
+                      action: "derive",
+                      decisionRevision: plan.revision,
+                      plan: plan.plan,
+                      baseVideo: deriveBaseVideo,
+                    })}
+                  >
+                    {commandBusy ? "正在打开原片草稿…" : `基于 ${finishedVersionInfo.versionTag || `第 ${plan.revision} 版`} 回到原片调整`}
+                  </button>
+                ) : null}
+                {latestSucceededJobForWork ? (
+                  <button
+                    type="button"
+                    onClick={() => session.openJob(latestSucceededJobForWork.id, { workId: latestSucceededJobForWork.workId, focusModify: true })}
+                  >
+                    前往最新成片继续修改{finishedVersionInfo.currentVersionTag ? `（${finishedVersionInfo.currentVersionTag}）` : ""}
+                  </button>
+                ) : finishedVersionInfo.currentVideoRef ? (
+                  <button
+                    type="button"
+                    onClick={() => openArtifact(finishedVersionInfo.currentVideoRef!.artifactId, finishedVersionInfo.currentVideoRef!.revisionId)}
+                  >
+                    查看最新成片{finishedVersionInfo.currentVersionTag ? `（${finishedVersionInfo.currentVersionTag}）` : ""}
+                  </button>
+                ) : null}
+                {onPlayFinished && (
+                  <button type="button" onClick={() => onPlayFinished(job)}>
+                    <Play size={14} />播放此旧版成片{finishedVersionInfo.versionTag ? ` · ${finishedVersionInfo.versionTag}` : ""}
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                {existingPendingDraft ? (
+                  <button
+                    ref={modifyPrimaryBtnRef}
+                    type="button"
+                    className={focusModify ? "edit-primary-btn" : undefined}
+                    onClick={() => session.openJob(existingPendingDraft.id, { workId: existingPendingDraft.workId })}
+                  >
+                    继续调整原片选段
+                  </button>
+                ) : deriveBaseVideo ? (
+                  <button
+                    ref={modifyPrimaryBtnRef}
+                    type="button"
+                    className={focusModify ? "edit-primary-btn" : undefined}
+                    disabled={commandBusy}
+                    onClick={() => void submit({
+                      action: "derive",
+                      decisionRevision: plan.revision,
+                      plan: plan.plan,
+                      baseVideo: deriveBaseVideo,
+                    })}
+                  >
+                    {commandBusy ? "正在打开原片草稿…" : "回到原片调整"}
+                  </button>
+                ) : null}
+                {onOpenFinishedRecut && (
+                  <button type="button" onClick={() => onOpenFinishedRecut(job)}>基于当前成片微调</button>
+                )}
+                {onPlayFinished && (
+                  <button type="button" className={focusModify ? undefined : "edit-primary-btn"} onClick={() => onPlayFinished(job)}>
+                    <Play size={14} />播放成片{finishedVersionInfo.versionTag ? ` · ${finishedVersionInfo.versionTag}` : ""}
+                  </button>
+                )}
+              </>
+            )}
+            {finishedMedia && (
+              <a className="edit-download-link" href={`${blobUrl(finishedMedia.blobId)}?download=1`} download>
+                <Download size={14} />下载
+              </a>
+            )}
+            {job.runId && (
+              <button type="button" className="edit-link-btn" onClick={() => openRun(job.runId!)}>
+                <Film size={13} />制作记录
+              </button>
+            )}
+          </div>
+          {finishedFeedback && onPlayFinished && (
+            <FinishedVideoFeedbackPanel
+              feedback={finishedFeedback}
+              job={job}
+              onPlayFinished={onPlayFinished}
+              onSelectCandidate={onSelectCandidate}
+              onOpenRun={openRun}
+            />
+          )}
+        </section>
+      )}
+
+      {/* E2 首屏结构化摘要：主时长永远对应眼前播放器，去掉区间按并集计算 */}
+      <section className="edit-hero-summary" aria-label="本版剪辑概览">
+        <div className="edit-hero-metrics">
+          <strong>
+            {formatDurationText(stats.sourceTotalMs)}原片 → {formatDurationText(stats.outputDurationMs)}预览
+          </strong>
+          <span className="edit-hero-tags">
+            {job.derivedFrom && <span>基于第 {job.derivedFrom.decisionRevision} 版原片续改</span>}
+            <span>{hasAudio ? "保留原声" : "无声原片"}</span>
+            {canvasDisplay && <span>{canvasDisplay.shortLabel}</span>}
+          </span>
+          {standalone && (
+            <select aria-label="选段版本" value={plan.revision} onChange={event => void changeVersion(Number(event.target.value))}>
+              {Array.from({ length: job.decision!.revision }, (_, i) => <option key={i} value={i + 1}>v{i + 1}</option>)}
+            </select>
+          )}
+        </div>
+        <p className="edit-hero-removals">{removalSummary}</p>
+        {stats.hasRepeatedCoverage && (
+          <small className="edit-summary-meta">
+            本版包含重复使用的原片区间；未用原片合计 {formatDurationText(stats.removedDurationMs)}。
+          </small>
+        )}
+      </section>
+
+      {changed && writable && (
+        <div role="alert" className="edit-subtitle-drift-alert">
+          <span>字幕在出片后已校对更新，当前草稿仍引用旧版字幕依据。请先同步最新字幕，再调整选段或确认剪辑：</span>
+          <div className="edit-summary-actions">
+            <button type="button" disabled={commandBusy} onClick={() => choose("refresh")}>更新字幕依据，保留选段</button>
+            {job.mode === "speech" && (
+              <button type="button" disabled={commandBusy} onClick={() => choose("target")}>用校对稿重新选段</button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {pendingTracks && trackFailed && (
+        <p role="alert">字幕加载失败。<button type="button" onClick={() => setTrackAttempt(n => n + 1)}>重新读取字幕</button></p>
+      )}
+      {overPhysicalLimit && (
+        <p role="alert">
+          合并相邻同源区间后仍有 {timeline.groups.length} 个物理段（上限 24 段），当前无法确认剪辑。请恢复相邻间隙或删去零散片段。
+        </p>
+      )}
+      {!old && job.state === "ready" && job.stage !== "等待确认选段" && <p role="alert">{job.stage}</p>}
+      {!old && failed && (
+        <p role="alert">
+          {run?.issue?.message ?? "本次剪辑未完成。"}
+          <button type="button" disabled={commandBusy} onClick={() => { setSubtitleMode("soft"); void submit({ action: "reopen" }); }}>
+            重开同版建议，改用软字幕后确认
+          </button>
+        </p>
+      )}
+
+      {/* E2 连续代理预览播放器（支持整版连播 + 原片查看往返） */}
+      {missingSourceCandidates.length > 0 ? (
+        <p role="alert">所选原片已不可用，请检查素材是否已被删除。</p>
+      ) : (
+        <EditProxyPlayer
+          timeline={timeline}
+          canvas={canvas}
+          versionKey={`${session.conversationId ?? ""}:${job.id}:${job.revision}:${plan.revision}:${plan.order.join(",")}`}
+          seekRequest={seekRequest}
+          inspectRequest={inspectRequest}
+          onExitInspect={() => setInspectRequest(null)}
+          onPlayStart={stopJoin}
+          onOutputTimeChange={(ms, subIndex) => {
+            setPlayheadOutputMs(ms);
+            const activeSub = timeline.subSegments[subIndex];
+            if (activeSub && selectedId !== activeSub.candidate.id) {
+              setSelectedId(activeSub.candidate.id);
+            }
+          }}
+        />
+      )}
+
+      {/* E2 连续镜头时间轴（合并同源相邻等画幅等音量；支持展开全部子段边界与 >12 段滚动导航） */}
+      {timeline.groups.length > 0 && (
+        <section className="edit-grouped-timeline" aria-label="按成片顺序的连续镜头">
+          <div className="edit-timeline-meta">
+            <span>
+              共 {timeline.groups.length} 个连续镜头
+              {timeline.subSegments.length > timeline.groups.length
+                ? `（由 ${timeline.subSegments.length} 个选段合并）`
+                : ""}
+            </span>
+            {timeline.subSegments.length > timeline.groups.length && (
+              <button
+                type="button"
+                className="edit-link-btn"
+                aria-expanded={expandBoundaries}
+                onClick={() => setExpandBoundaries(value => !value)}
+              >
+                {expandBoundaries ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                {expandBoundaries ? `收起为 ${timeline.groups.length} 个连续镜头` : `展开 ${timeline.subSegments.length} 段边界`}
+              </button>
+            )}
+          </div>
+
+          <div ref={timelineStripRef} className="edit-shot-strip" role="group" aria-label="按成片顺序回放选段">
+            {!expandBoundaries
+              ? timeline.groups.map(group => {
+                  const isCurrent = selectedGroup?.groupIndex === group.groupIndex;
+                  const firstSub = group.subSegments[0]!;
+                  const posterAt = firstSub.candidate.frameMs ?? firstSub.candidate.startMs;
+                  return (
+                    <button
+                      type="button"
+                      key={`g-${group.groupIndex}-${firstSub.candidate.id}`}
+                      className="edit-shot-chip"
+                      aria-current={isCurrent ? "true" : undefined}
+                      aria-label={`播放第 ${group.groupIndex + 1} 镜，素材 ${group.sourceIndex}，${formatDurationText(group.durationMs)}`}
+                      style={{ flexGrow: Math.max(1000, group.durationMs) }}
+                      draggable={writable && timeline.groups.length > 1}
+                      onDragStart={() => setDragOrderIndex(group.groupIndex)}
+                      onDragOver={e => { if (writable && dragOrderIndex !== null) e.preventDefault(); }}
+                      onDrop={() => {
+                        if (writable && dragOrderIndex !== null && dragOrderIndex !== group.groupIndex) {
+                          const nextGroups = [...timeline.groups];
+                          const [moved] = nextGroups.splice(dragOrderIndex, 1);
+                          nextGroups.splice(group.groupIndex, 0, moved!);
+                          revise(nextGroups.flatMap(g => g.subSegments.map(s => s.candidate.id)));
+                        }
+                        setDragOrderIndex(null);
+                      }}
+                      onClick={() => jumpToOutput(group.outputStartMs, firstSub.candidate.id, false)}
+                    >
+                      <img
+                        className="edit-shot-thumb"
+                        src={`${blobUrl(group.source.previewBlobId, "poster")}?atMs=${posterAt}`}
+                        alt=""
+                        width={40}
+                        height={28}
+                        loading="lazy"
+                      />
+                      <span className="edit-shot-text">
+                        <strong>素材 {group.sourceIndex} · {formatDurationText(group.durationMs)}</strong>
+                        <small>
+                          {group.subSegments.length > 1 ? `${group.subSegments.length} 段合并` : formatSecondsShort(group.sourceStartMs) + "–" + formatSecondsShort(group.sourceEndMs) + " 秒"}
+                          {group.hasLocked ? " · 必留" : ""}
+                        </small>
+                      </span>
+                    </button>
+                  );
+                })
+              : timeline.subSegments.map(sub => {
+                  const isCurrent = selectedSub?.candidate.id === sub.candidate.id;
+                  return (
+                    <button
+                      type="button"
+                      key={sub.candidate.id}
+                      className="edit-shot-chip edit-sub-chip"
+                      aria-current={isCurrent ? "true" : undefined}
+                      aria-label={`播放第 ${sub.orderIndex + 1} 段，${time(sub.candidate.startMs)} 至 ${time(sub.candidate.endMs)}`}
+                      style={{ flexGrow: Math.max(500, sub.durationMs) }}
+                      onClick={() => jumpToOutput(sub.outputStartMs, sub.candidate.id, false)}
+                    >
+                      <span className="edit-shot-text">
+                        <strong>{sub.orderIndex + 1}. 素材 {sub.sourceIndex}</strong>
+                        <small>{formatSecondsShort(sub.candidate.startMs)}–{formatSecondsShort(sub.candidate.endMs)} 秒</small>
+                      </span>
+                    </button>
+                  );
+                })}
+          </div>
+        </section>
+      )}
+
+      {/* E2 三个主动作栏：调整片段 / 查看删减 / 核对并剪辑 */}
+      <div className="edit-primary-toolbar" role="toolbar" aria-label="剪辑操作">
+        <button
+          type="button"
+          aria-expanded={panelMode === "adjust"}
+          data-active={panelMode === "adjust" || undefined}
+          onClick={() => setPanelMode(cur => (cur === "adjust" ? "none" : "adjust"))}
+        >
+          <SlidersHorizontal size={14} />调整片段
+        </button>
+        <button
+          type="button"
+          aria-expanded={panelMode === "removed"}
+          data-active={panelMode === "removed" || undefined}
+          onClick={() => setPanelMode(cur => (cur === "removed" ? "none" : "removed"))}
+        >
+          查看删减{stats.removedDurationMs > 0 ? ` · ${formatDurationText(stats.removedDurationMs)}` : ""}
+        </button>
+        {writable && (
+          <button
+            type="button"
+            className="edit-primary-btn"
+            aria-expanded={verifyOpen}
+            onClick={() => {
+              setVerifyOpen(true);
+              requestAnimationFrame(() => {
+                confirmArea.current?.focus({ preventScroll: true });
+                confirmArea.current?.scrollIntoView?.({ block: "nearest" });
+              });
+            }}
+          >
+            <CheckCircle2 size={14} />核对并剪辑
+          </button>
+        )}
+      </div>
+
+      {/* 上下文调整 / 已删减面板 */}
+      {panelMode === "adjust" && renderContextualAdjust()}
+      {panelMode === "removed" && renderRemovedPanel()}
+
+      {/* 次要说明与分析提示置于主操作之后，确保 390×844 首屏主播放器、进度条与审核入口不被长文案顶出视口 */}
+      {((summaryConsistent && readableSummary !== removalSummary) || job.mode === "highlights") && (
+        <div className="edit-secondary-notes">
+          {summaryConsistent && readableSummary !== removalSummary && (
+            <p className="edit-hero-note">{readableSummary}</p>
+          )}
+          {job.mode === "highlights" && (
+            <p className="edit-hero-note">
+              {plan.semantic
+                ? "模型参考了每段的首、中、尾缩略图。请回放核对动作衔接和音量。"
+                : "画质初筛无法判断具体动作。请回放核对，也可手动调整选段。"}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* 未核事项与目标/保全版对照：始终可见并支持定位原声 */}
+      {!changed && requirements.length > 0 && (
+        <div className="edit-facts" aria-label="核对事项">
+          {requirements.map(({ requirement, candidates, state }) => {
+            const keptHere = candidates.filter(id => chosen.has(id));
+            const label = {
+              review: !old && job.confirmedReview ? "已保留，已确认回听" : "已保留，待核对",
+              missing: "未定位",
+              omitted: "本版未保留",
+              conflict: "说法有差异，请逐处核对",
+            }[state];
+            return (
+              <div className="edit-fact" data-state={state} key={requirement}>
+                <span>{requirement} · {label}</span>
+                {writable && state === "missing" && (
+                  <button type="button" onClick={() => jumpToKeywords(requirement)}>改用字幕原词</button>
+                )}
+                {state === "conflict" && `（保留 ${keptHere.length}/${candidates.length}）`}
+                {(state === "conflict" ? candidates : [keptHere[0] ?? candidates[0]]).map(id => {
+                  const item = id && byId.get(id);
+                  return item && (
+                    <button type="button" key={id} onClick={() => inspectSource(item, true)}>
+                      回听 {formatSecondsShort(item.startMs)} 秒附近{!chosen.has(item.id) && "（未保留）"}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {writable && !changed && missing.length > 0 && (
+        <p className="edit-next">没找到对应原句。识音有误时先校对字幕，意思相同的说法可以改用字幕里的关键词。</p>
+      )}
+      {checks.length > 0 && (
+        <div className="edit-checks">
+          <strong>{reviewChecks.heading}</strong>
+          <button type="button" onClick={() => inspectSource(checks[nextCheck]!.candidate, true)}>
+            {reviewChecks.actionPrefix}第 {nextCheck + 1} 处
+          </button>
+          {currentCheck >= 0 && (
+            <div aria-live="polite">
+              {formatCandidateSource(checks[currentCheck]!.candidate, "source")} · {checks[currentCheck]!.candidate.label}
+              {!checks[currentCheck]!.kept && " · 未保留"}
+            </div>
+          )}
+        </div>
+      )}
+      {writable && job.mode === "speech" && (
+        <details ref={comparison} className="edit-compare">
+          <summary>比较两版与调整要求</summary>
+          {plan.complete && !changed ? (
+            plan.complete.order.join() === plan.order.join() ? (
+              <p>{plan.variant === "target" ? "目标版与当前最短候选相同" : "本版已采用当前最短候选"}，保留待听原句。</p>
+            ) : (
+              <>
+                <p>
+                  保全版保留全部核对事项的待听原句（{formatDurationText(plan.complete.durationMs)}），
+                  相比本版（{formatDurationText(plan.durationMs)}）增加 {plan.complete.order.filter(id => !chosen.has(id)).length} 段，
+                  去掉 {plan.order.length - plan.complete.order.filter(id => chosen.has(id)).length} 段。
+                </p>
+                <button type="button" onClick={() => choose("complete")}>
+                  选择保全版 · 当前最短候选 {formatDurationText(plan.complete.durationMs)}
+                </button>
+              </>
+            )
+          ) : (
+            <p>尚无可核对的保全版。请补充要求、校对或缩小范围。</p>
+          )}
+          <button type="button" onClick={() => choose("target")}>重选目标版 · {formatDurationText(job.targetMs)}内</button>
+          <form
+            key={plan.revision}
+            onSubmit={e => {
+              e.preventDefault();
+              const values = String(new FormData(e.currentTarget).get("requirements"))
+                .split(/[，,、]/).map(s => s.trim()).filter(Boolean);
+              void submit({ action: "requirements", ...binding, requirements: values });
+            }}
+          >
+            <label>
+              核对事项，用逗号分开
+              <input ref={keywords} name="requirements" defaultValue={requirements.map(c => c.requirement).join("，")} />
+            </label>
+            <button type="submit">按新要求重选</button>
+          </form>
+        </details>
+      )}
+
+      {/* 次要详情：画幅参数、本版上限、素材说明与按目标精选授权 */}
+      <details className="edit-brief">
+        <summary>{budgetCap.label}{canvasDisplay ? ` · ${canvasDisplay.shortLabel}` : ""}</summary>
+        <p>{job.sourceGoal ?? job.goal}</p>
+        {job.sourceGoal && job.sourceGoal !== job.goal && <p>分析目标 · {job.goal}</p>}
+        {canvasDisplay && (
+          <label className="edit-canvas-picker">
+            画幅 · {canvasDisplay.shortLabel}（{canvasDisplay.technicalDetail}）
+            <select
+              disabled={!writable || changed}
+              value={plan.canvas ?? "auto"}
+              onChange={e => void submit({ action: "canvas", ...binding, canvas: e.target.value as NonNullable<EditDecision["canvas"]> })}
+            >
+              <option value="auto">按保留时长（自动）</option>
+              <option value="landscape">横屏 16:9</option>
+              <option value="portrait">竖屏 9:16</option>
+              <option value="source">主素材原比例</option>
+            </select>
+          </label>
+        )}
+        <p className="edit-source">
+          原片列表：{job.sources.map((s, idx) => `素材 ${idx + 1} ${s.name}（${formatDurationText(s.durationMs)}）`).join(" · ")}
+        </p>
+        {writable && !job.model && <p>没有可用的精选连接，可以手动改选。</p>}
+        {job.sentCalls !== undefined && !old && <p>上次精选已发起 {job.sentCalls} 次模型请求。</p>}
+        {!old && job.confirmedReview && <p>确认时已声明回听核对该版原声。</p>}
+        {job.mode === "speech" && !plan.coverage && <p>历史建议未核对内容。</p>}
+      </details>
+
+      {writable && !pendingTracks && job.model && (
+        <details className="edit-consent">
+          <summary>按目标精选 · {job.mode === "speech" ? "语义" : "画面"}</summary>
+          <p>聊天已使用指令和附件信息。本次另发候选编号、时码、音轨状态、锁定情况和内容，用于建议取舍。共 {last - first + 1} 项。</p>
+          {[...new Set(plan.items.slice(first, last + 1).map(c => c.slot))].map(slot => {
+            const rangeItems = plan.items.slice(first, last + 1).filter(c => c.slot === slot);
+            return (
+              <small key={slot}>
+                来源 {slot + 1} · {formatSecondsShort(rangeItems[0]!.startMs)}–{formatSecondsShort(rangeItems.at(-1)!.endMs)} 秒{" "}
+              </small>
+            );
+          })}
+          {range && (
+            <label>
+              本次范围{" "}
+              <select value={part} onChange={e => { setPart(Number(e.target.value)); setTransfer(""); }}>
+                {Array.from({ length: parts }, (_, i) => (
+                  <option key={i} value={i}>原序 {i * limit + 1}–{Math.min((i + 1) * limit, plan.items.length)} / {plan.items.length}</option>
+                ))}
+              </select>
+              范围外保留原选择，每次单独授权。
+            </label>
+          )}
+          <p>
+            向 {job.model.providerId} · {job.model.modelId} 发送目标、时间位置和
+            {job.mode === "speech"
+              ? (range ? "范围内当前字幕文本" : "所有原片当前字幕文本")
+              : `每段 3 张缩略图（共 ${(last - first + 1) * 3} 张）`}
+            。不传原始音视频。最多 {batches + Number(batches > 1)} 次模型请求，可能计费。只生成新建议，不剪片。
+          </p>
+          <label>
+            <input type="checkbox" checked={transfer === transferKey} onChange={e => setTransfer(e.target.checked ? transferKey : "")} />
+            允许本次发送与分析
+          </label>
+          <button
+            type="button"
+            disabled={transfer !== transferKey}
+            onClick={() => {
+              setTransfer("");
+              void submit({
+                action: "analyze_content",
+                model: job.model!,
+                plan: plan.plan,
+                captions: analysisCaptions,
+                allowTransfer: true,
+                ...(range ? { range } : {}),
+              });
+            }}
+          >
+            开始内容分析
+          </button>
+        </details>
+      )}
+
+      {errors}
+
+      {/* E2 核对与确认抽屉：点「核对并剪辑」才展开；满足全部要求后才显示「确认剪辑 · XX 秒」 */}
+      {verifyOpen && (
+        <div className="edit-finish edit-verify-drawer" role="region" aria-label="核对并确认剪辑" tabIndex={-1} ref={confirmArea}>
+          <header className="edit-panel-head">
+            <strong>核对并确认剪辑</strong>
+            <button type="button" className="edit-link-btn" onClick={() => setVerifyOpen(false)}>收起核对区</button>
+          </header>
+          <p className="edit-verify-summary">
+            预计成片 {formatDurationText(plan.durationMs)} · {timeline.groups.length} 个连续镜头
+            {canvasDisplay ? ` · ${canvasDisplay.shortLabel}` : ""} · {hasAudio ? "保留原声" : "无声原片"} · 不消耗生成额度
+          </p>
+          {tracks.length > 0 && (
+            <div className="edit-summary-actions">
+              {tracks.map(track => (
+                <button type="button" key={track.artifactId} onClick={() => openArtifact(track.artifactId, track.revisionId)}>
+                  校对字幕 · {job.sources[track.slot]?.name ?? `来源 ${track.slot + 1}`}
+                  {track.number && ` v${track.number}`}
+                  {!slots.has(track.slot) && "（未入选）"}
+                </button>
+              ))}
+            </div>
+          )}
+          {writable && (
+            <>
+              {captions.length > 0 && (
+                <div className="edit-caption-mode">
+                  <select aria-label="呈现字幕" value={subtitleMode} onChange={e => setSubtitleMode(e.target.value as typeof subtitleMode)}>
+                    <option value="soft">软字幕</option>
+                    <option value="burn_in">烧录字幕</option>
+                  </select>
+                  <label>
+                    <input
+                      type="checkbox"
+                      disabled={pendingTracks}
+                      checked={approved === consent}
+                      onChange={e => setApproved(e.target.checked ? consent : "")}
+                    />
+                    认可{tracks.length === captions.length ? "上列" : "入选"}字幕版本
+                  </label>
+                </div>
+              )}
+              {needsCheck && (
+                <label>
+                  <input type="checkbox" checked={checked === consent} onChange={e => setChecked(e.target.checked ? consent : "")} />
+                  我已回听并核对本版所列事实和原声
+                </label>
+              )}
+              {issue && <p role="alert">{issue}</p>}
+              {!issue && !canConfirm && (
+                <p className="edit-next">请先勾选上方核对项，满足全部要求后即可确认剪辑。</p>
+              )}
+              <footer>
+                <button type="button" onClick={() => void submit({ action: "cancel" })}>取消建议</button>
+                {canConfirm && (
+                  <button
+                    type="button"
+                    className="edit-confirm"
+                    onClick={() => void submit({
+                      action: "confirm",
+                      plan: plan.plan,
+                      captions,
+                      subtitleMode,
+                      ...(checked === consent ? { reviewed: true as const } : {}),
+                    })}
+                  >
+                    确认剪辑 · {formatDurationText(plan.durationMs)}
+                  </button>
+                )}
+              </footer>
+            </>
+          )}
+        </div>
+      )}
+
+      {commandBusy && <span role="status">正在保存…</span>}
+      {!old && job.state === "cancelled" && (
+        <button type="button" disabled={commandBusy} onClick={() => void submit({ action: "reopen" })}>重开建议</button>
+      )}
+      {!old && job.runId && !succeeded && (
+        <button type="button" onClick={() => openRun(job.runId!)}>查看制作进度</button>
+      )}
+    </>
+  );
+
+  if (standalone) {
+    return (
+      <details className="frame-edits" data-ready={writable || undefined} open={job.state === "ready" || failed}>
+        <summary>
+          剪辑建议 · 第 {plan.revision} 版 · {formatDurationText(plan.durationMs)}
+          {old
+            ? " · 历史"
+            : job.state === "submitted"
+              ? failed ? " · 剪辑未完成" : run?.state === "succeeded" ? " · 已剪辑" : " · 已提交"
+              : job.state === "cancelled" ? " · 已取消" : " · 待确认"}
+        </summary>
+        {content}
+      </details>
+    );
+  }
+
+  return (
+    <article className="frame-edits frame-edits-stage" data-edit-job={job.id} data-ready={writable || undefined} data-narrow={narrow || undefined}>
+      {content}
+    </article>
+  );
 }

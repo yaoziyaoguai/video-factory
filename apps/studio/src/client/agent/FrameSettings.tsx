@@ -1,24 +1,118 @@
+import "./frame-settings-shell.css";
+import "./frame-settings-modals.css";
 import "./frame-settings.css";
 import { formatBytes } from "./format-bytes.js";
 import { MUSIC_CHART_URLS } from "../../shared/agent/music-charts.js";
 import { VIDEO_TOPIC_CHARTS, TIKTOK_CREATIVE_CENTER, GOOGLE_TRENDS } from "../../shared/agent/video-topics.js";
 import { ModelConnectionsPanel } from "./ModelConnectionsPanel.js";
 import { SkillPackagesPanel } from "./SkillPackagesPanel.js";
-import { TeamSettings } from "./TeamSettings.js";
-import { WorkLibrary } from "./WorkLibrary.js";
 import { framePageTitle, type FramePage } from "./frame-pages.js";
 import type { SkillPackageMutation, CleanupStorage, StorageUsage, BudgetSummary } from "../../shared/agent/generated/contracts.js";
 import type { LibraryPick } from "./workspace-state.js";
 import { SavedConfigurationDetails } from "./SavedConfigurationDetails.js";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { motion } from "motion/react";
-import { ArrowLeft, Check, ChevronRight, Cpu, Film, PlugZap, Image, Mic, Music2, Search, Sparkles, TrendingUp, Users, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronRight, Cpu, Film, LoaderCircle, PlugZap, Image, Mic, Music2, Search, Sparkles, TrendingUp, Users, X } from "lucide-react";
 import { agentApi, AgentApiError, type UserProfile, type PexelsSettings, type NewsNowSettings, type KeyedMaterialSettings, type EdgeTtsSettings, type SavePexelsSettings, type SaveNewsNowSettings, type SaveEdgeTtsSettings, type FreeServiceSettings, type SaveFreeServiceSettingsInput } from "./api.js";
 import type { Bootstrap, Conversation, SaveUserProfile } from "./api.js";
+import {
+  getLoadedTeamSettings,
+  getLoadedWorkLibrary,
+  loadTeamSettings,
+  loadWorkLibrary,
+  preloadTeamSettings,
+  type TeamSettingsComponent,
+  type WorkLibraryModule,
+} from "./settings-loader.js";
+import {
+  getSettingsResourceGeneration,
+  invalidateSettingsResources,
+  isSettingsReadTokenCurrent,
+  startTrackedSettingsRead,
+  syncSettingsReadScope,
+} from "./settings-reads.js";
 
 export type { FramePage } from "./frame-pages.js";
 export { framePageTitle } from "./frame-pages.js";
-export function FrameSettings({ page, bootstrap, conversations, onConversation, onPage, onLogout, onCatalogRefresh, onSkillMutationChange, onLibraryBringIn, libraryBringTarget, onStorageCleaned, budget = null, budgetIssue = "", onBudgetRetry }: {
+
+function LazyTeamSettings({ onBack }: { onBack: () => void }) {
+  const [Component, setComponent] = useState<TeamSettingsComponent | null>(() => getLoadedTeamSettings());
+  const [loadError, setLoadError] = useState<Error | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (Component || loadError) return;
+    let active = true;
+    loadTeamSettings().then(
+      resolved => { if (active) setComponent(() => resolved); },
+      error => { if (active) setLoadError(error instanceof Error ? error : new Error("无法加载成员与预算页面。")); },
+    );
+    return () => { active = false; };
+  }, [Component, loadError, attempt]);
+
+  if (loadError) {
+    return (
+      <div className="agent-settings-shell-error" role="alert">
+        <p>暂时无法加载成员与预算：{loadError.message || "请检查网络连接后重试。"}</p>
+        <div className="agent-settings-shell-actions">
+          <button type="button" className="agent-primary-button" onClick={() => { setLoadError(null); setAttempt(count => count + 1); }}>重试加载</button>
+          <button type="button" className="agent-secondary-button" onClick={onBack}>回到原对话</button>
+        </div>
+      </div>
+    );
+  }
+  if (!Component) {
+    return (
+      <div className="agent-settings-shell-state" role="status" aria-live="polite">
+        <LoaderCircle className="agent-settings-spinner" aria-hidden="true" />
+        <span>正在加载成员与预算…</span>
+      </div>
+    );
+  }
+  return <Component />;
+}
+
+function LazyWorkLibrary({ onBringIn, bringTarget, onBack }: {
+  onBringIn: (picks: LibraryPick[]) => void; bringTarget: "current" | "new"; onBack: () => void;
+}) {
+  const [module, setModule] = useState<WorkLibraryModule | null>(() => getLoadedWorkLibrary());
+  const [loadError, setLoadError] = useState<Error | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (module || loadError) return;
+    let active = true;
+    loadWorkLibrary().then(
+      resolved => { if (active) setModule(resolved); },
+      error => { if (active) setLoadError(error instanceof Error ? error : new Error("无法加载作品库页面。")); },
+    );
+    return () => { active = false; };
+  }, [module, loadError, attempt]);
+
+  if (loadError) {
+    return (
+      <div className="agent-settings-shell-error" role="alert">
+        <p>暂时无法加载作品库：{loadError.message || "请检查网络连接后重试。"}</p>
+        <div className="agent-settings-shell-actions">
+          <button type="button" className="agent-primary-button" onClick={() => { setLoadError(null); setAttempt(count => count + 1); }}>重试加载</button>
+          <button type="button" className="agent-secondary-button" onClick={onBack}>回到原对话</button>
+        </div>
+      </div>
+    );
+  }
+  if (!module) {
+    return (
+      <div className="agent-settings-shell-state" role="status" aria-live="polite">
+        <LoaderCircle className="agent-settings-spinner" aria-hidden="true" />
+        <span>正在加载作品库…</span>
+      </div>
+    );
+  }
+  const LoadedLibrary = module.WorkLibrary;
+  return <LoadedLibrary onBringIn={onBringIn} bringTarget={bringTarget} />;
+}
+
+export function FrameSettings({ page, bootstrap, conversations, onConversation, onPage, onLogout, onCatalogRefresh, onSkillMutationChange, onLibraryBringIn, libraryBringTarget, onStorageCleaned, budget = null, budgetIssue = "", onBudgetRetry, embedded = false, canManage: canManageProp }: {
   page: FramePage; bootstrap: Bootstrap | null; conversations: Conversation[];
   onConversation: (id: string) => void; onPage: (page: FramePage) => void; onLogout?: (() => Promise<void>) | undefined;
   onCatalogRefresh: () => Promise<void>; onSkillMutationChange?: ((mutation: SkillPackageMutation | null) => void) | undefined;
@@ -26,21 +120,71 @@ export function FrameSettings({ page, bootstrap, conversations, onConversation, 
   budget?: BudgetSummary | null; budgetIssue?: string; onBudgetRetry?: (() => void) | undefined;
   /** §11.7 来源9：库详情“带入对话”回调——有目标会话并入该会话草稿，无则并入新对话草稿；不猜最近会话。 */
   onLibraryBringIn?: ((picks: LibraryPick[]) => void) | undefined; libraryBringTarget?: "current" | "new" | undefined;
+  /** 由 FrameSettingsHost 承载持久页头时为 true，避免重复 section/header 或打断焦点。 */
+  embedded?: boolean | undefined;
+  /** 覆盖默认管理权限判定（工作台内要求 bootstrap 确认且非 creator；独立单测缺省沿用 bootstrap?.accountRole !== "creator"）。 */
+  canManage?: boolean | undefined;
 }) {
-  const canManage = bootstrap?.accountRole !== "creator";
+  const canManage = canManageProp ?? (bootstrap !== null ? bootstrap.accountRole !== "creator" : !embedded);
+  // 工作空间管理入口严格默认拒绝：bootstrap 未就绪或为 creator 时绝不暴露。
+  const canManageWorkspace = bootstrap !== null && canManage;
+  const nextOwnerId = bootstrap?.ownerId ?? null;
+  const nextPermissionKey = bootstrap === null ? null : (bootstrap.accountRole ?? "admin");
+  if (!embedded) {
+    syncSettingsReadScope({
+      sessionKey: nextOwnerId,
+      permissionKey: nextPermissionKey,
+    });
+  }
+  // 切换账号、bootstrap 权限从 pending 落定或角色变更时重置各子面板实例，防止跨用户/过期响应卡死或降权残留。
+  const scopeIdentityRef = useRef<{ ownerId: string | null; permissionKey: string | null; canManage: boolean; generation: number }>({
+    ownerId: nextOwnerId,
+    permissionKey: nextPermissionKey,
+    canManage,
+    generation: 0,
+  });
+  if (
+    scopeIdentityRef.current.ownerId !== nextOwnerId
+    || scopeIdentityRef.current.permissionKey !== nextPermissionKey
+    || scopeIdentityRef.current.canManage !== canManage
+  ) {
+    scopeIdentityRef.current = {
+      ownerId: nextOwnerId,
+      permissionKey: nextPermissionKey,
+      canManage,
+      generation: scopeIdentityRef.current.generation + 1,
+    };
+  }
+  const scopeGeneration = scopeIdentityRef.current.generation;
+
+  const [modelsVisited, setModelsVisited] = useState(page === "models");
   const [skillsVisited, setSkillsVisited] = useState(page === "skills");
   const [servicesVisited, setServicesVisited] = useState(page === "services");
   const [profileVisited, setProfileVisited] = useState(page === "profile");
+  useEffect(() => {
+    setModelsVisited(page === "models");
+    setSkillsVisited(page === "skills");
+    setServicesVisited(page === "services");
+    setProfileVisited(page === "profile");
+  }, [scopeGeneration]);
+  useEffect(() => { if (page === "models") setModelsVisited(true); }, [page]);
   useEffect(() => { if (page === "skills") setSkillsVisited(true); }, [page]);
   useEffect(() => { if (page === "services") setServicesVisited(true); }, [page]);
   useEffect(() => { if (page === "profile") setProfileVisited(true); }, [page]);
+
+  const panels = <>
+    {canManage && page === "team" ? <LazyTeamSettings key={`team:${scopeGeneration}`} onBack={() => onPage("chat")} />
+      : page === "library" && onLibraryBringIn ? <LazyWorkLibrary key={`library:${scopeGeneration}`} onBringIn={onLibraryBringIn} bringTarget={libraryBringTarget ?? "new"} onBack={() => onPage("chat")} /> : null}
+    {canManage && (modelsVisited || page === "models") ? <div hidden={page !== "models"}><ModelConnectionsPanel key={`models:${scopeGeneration}`} visible={page === "models"} bootstrap={bootstrap} onPage={onPage} onCatalogRefresh={onCatalogRefresh} /></div> : null}
+    {profileVisited || page === "profile" ? <div hidden={page !== "profile"}><ProfileEditor key={`profile:${scopeGeneration}`} visible={page === "profile"} canManage={canManageWorkspace} onStorageCleaned={onStorageCleaned} bootstrap={bootstrap} conversations={conversations} onConversation={onConversation} onPage={onPage} onLogout={onLogout} onCatalogRefresh={onCatalogRefresh} budgetPanel={onBudgetRetry ? <ProfileBudget value={budget} issue={budgetIssue} onRetry={onBudgetRetry} /> : null} /></div> : null}
+    {canManage && (servicesVisited || page === "services") ? <div hidden={page !== "services"}><ServicesDirectory key={`services:${scopeGeneration}`} visible={page === "services"} onCatalogRefresh={onCatalogRefresh} /></div> : null}
+    {canManage && (skillsVisited || page === "skills") ? <div hidden={page !== "skills"}><SkillPackagesPanel key={`skills:${scopeGeneration}`} visible={page === "skills"} onCatalogRefresh={onCatalogRefresh} onMutationChange={onSkillMutationChange} /></div> : null}
+  </>;
+
+  if (embedded) return panels;
   return <section className="agent-settings-page" aria-label={framePageTitle[page]} hidden={page === "chat"} data-page={page}><div className="agent-settings-content">
     <header className="agent-settings-heading"><h1>{framePageTitle[page]}</h1><button type="button" className="agent-settings-back" onClick={() => onPage("chat")}><ArrowLeft aria-hidden="true" />返回对话</button></header>
-    {canManage && page === "team" ? <TeamSettings /> : canManage && page === "models" ? <ModelConnectionsPanel bootstrap={bootstrap} onPage={onPage} onCatalogRefresh={onCatalogRefresh} />
-      : page === "library" && onLibraryBringIn ? <WorkLibrary onBringIn={onLibraryBringIn} bringTarget={libraryBringTarget ?? "new"} /> : null}
-    {profileVisited || page === "profile" ? <div hidden={page !== "profile"}><ProfileEditor visible={page === "profile"} onStorageCleaned={onStorageCleaned} bootstrap={bootstrap} conversations={conversations} onConversation={onConversation} onPage={onPage} onLogout={onLogout} onCatalogRefresh={onCatalogRefresh} budgetPanel={onBudgetRetry ? <ProfileBudget value={budget} issue={budgetIssue} onRetry={onBudgetRetry} /> : null} /></div> : null}
-    {canManage && (servicesVisited || page === "services") ? <div hidden={page !== "services"}><ServicesDirectory visible={page === "services"} onCatalogRefresh={onCatalogRefresh} /></div> : null}
-    {canManage && (skillsVisited || page === "skills") ? <div hidden={page !== "skills"}><SkillPackagesPanel visible={page === "skills"} onCatalogRefresh={onCatalogRefresh} onMutationChange={onSkillMutationChange} /></div> : null}
+    {panels}
   </div></section>;
 }
 
@@ -87,17 +231,28 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
   const [notice, setNotice] = useState("");
   const configTrigger = useRef<HTMLButtonElement | null>(null);
   const mounted = useRef(true);
+  const directoryReadVersion = useRef(0);
+  const loadedDirectoryToken = useRef<string | null>(null);
+  const serviceReadVersions = useRef<Partial<Record<ServiceId, number>>>({});
+  const configTargetRef = useRef(configTarget);
+  configTargetRef.current = configTarget;
   const [toggleSaving, setToggleSaving] = useState(false);
   const [togglePending, setTogglePending] = useState<{ row: ServiceRow; body: SaveFreeServiceSettingsInput } | null>(null);
   useEffect(() => { if (!visible) setConfigTarget(null); }, [visible]);
 
-  const loadService = useCallback(async (id: ServiceId): Promise<boolean> => {
+  const loadService = useCallback(async (id: ServiceId, force = false): Promise<boolean> => {
+    const version = (serviceReadVersions.current[id] ?? 0) + 1;
+    serviceReadVersions.current[id] = version;
+    const resource = `service:${id}` as const;
+    const { token, promise } = startTrackedSettingsRead(resource, () => agentApi.readFreeServiceSettings(id), { force });
     setLoads(prev => ({ ...prev, [id]: { phase: "loading", settings: null } }));
     try {
-      const settings = await agentApi.readFreeServiceSettings(id);
+      const settings = await promise;
+      if (!mounted.current || serviceReadVersions.current[id] !== version || !isSettingsReadTokenCurrent(resource, token)) return false;
       setLoads(prev => ({ ...prev, [id]: { phase: "ready", settings } }));
       return true;
     } catch {
+      if (!mounted.current || serviceReadVersions.current[id] !== version || !isSettingsReadTokenCurrent(resource, token)) return false;
       setLoads(prev => ({ ...prev, [id]: { phase: "loadFailed", settings: null } }));
       return false;
     }
@@ -105,7 +260,9 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
   // 挂载只发一次目录快照请求：15 项服务一条响应，替代逐服务 GET；响应缺项即整体视为失败，不逐项兜底。
   // 失败原因原样上报到顶部横幅，可整目录重试，不静默吞错。
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const loadDirectory = useCallback(async () => {
+  const loadDirectory = useCallback(async (force = false) => {
+    const version = ++directoryReadVersion.current;
+    const { token, promise } = startTrackedSettingsRead("services-directory", () => agentApi.readFreeServiceSettingsDirectory(), { force });
     setDirectoryError("");
     const freshLoads = (phase: ServiceLoad["phase"]): Partial<Record<ServiceId, ServiceLoad>> => {
       const fresh: Partial<Record<ServiceId, ServiceLoad>> = {};
@@ -114,20 +271,27 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
     };
     setLoads(freshLoads("loading"));
     try {
-      const directory = await agentApi.readFreeServiceSettingsDirectory();
+      const directory = await promise;
       const byId = new Map(directory.services.map(settings => [settings.serviceId as ServiceId, settings]));
       for (const row of SERVICE_CATALOG) {
         if (!byId.has(row.id)) throw new Error(`目录快照缺少 ${row.id}`);
       }
-      if (!mounted.current) return;
+      if (!mounted.current || version !== directoryReadVersion.current || !isSettingsReadTokenCurrent("services-directory", token)) return;
+      loadedDirectoryToken.current = token;
       setLoads(Object.fromEntries(SERVICE_CATALOG.map(row => [row.id, { phase: "ready", settings: byId.get(row.id)! } satisfies ServiceLoad])));
     } catch (error) {
-      if (!mounted.current) return;
+      if (!mounted.current || version !== directoryReadVersion.current || !isSettingsReadTokenCurrent("services-directory", token)) return;
       setDirectoryError(error instanceof Error && error.message ? error.message : "目录读取失败");
       setLoads(freshLoads("loadFailed"));
     }
   }, []);
   useEffect(() => { void loadDirectory(); }, [loadDirectory]);
+  useEffect(() => {
+    if (!visible || configTargetRef.current) return;
+    if (loadedDirectoryToken.current !== null && loadedDirectoryToken.current !== getSettingsResourceGeneration("services-directory")) {
+      void loadDirectory();
+    }
+  }, [visible, loadDirectory]);
 
   const loadOf = (id: ServiceId): ServiceLoad => loads[id] ?? { phase: "loading", settings: null };
 
@@ -160,9 +324,13 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
       }
     }
     setToggleSaving(true);
+    directoryReadVersion.current += 1;
+    serviceReadVersions.current[request.row.id] = (serviceReadVersions.current[request.row.id] ?? 0) + 1;
+    invalidateSettingsResources("services-directory", `service:${request.row.id}`, ...(request.row.id === "edge-tts" ? ["model-connections" as const] : []));
     try {
       const receipt = await agentApi.saveFreeServiceSettings(request.row.id, request.body);
       if (!mounted.current) return;
+      loadedDirectoryToken.current = getSettingsResourceGeneration("services-directory");
       setLoads(prev => ({ ...prev, [request.row.id]: { phase: "ready", settings: receipt.settings } }));
       setTogglePending(null); setNotice("");
       if (request.row.id === "edge-tts") {
@@ -173,7 +341,7 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
       if (error instanceof AgentApiError) {
         setTogglePending(null);
         if (error.payload.code === "STALE_REVISION") {
-          const loaded = await loadService(row.id);
+          const loaded = await loadService(row.id, true);
           if (!mounted.current) return;
           setNotice(loaded ? "设置已被其他页面修改，已重新读取最新状态；请再次操作。" : "设置已被其他页面修改，最新状态读取失败，请重试读取。");
         } else setNotice(error.payload.message);
@@ -226,7 +394,7 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
   return <>
     {directoryError ? <div className="agent-settings-directory-error" role="alert">
       <span>服务目录读取失败：{directoryError}</span>
-      <button type="button" onClick={() => void loadDirectory()}>重试读取目录</button>
+      <button type="button" onClick={() => void loadDirectory(true)}>重试读取目录</button>
     </div> : null}
     <div className="agent-settings-toolbar agent-services-toolbar">
       <div className="agent-settings-tabs" role="tablist" aria-label="服务类型" onKeyDown={onTabsKeyDown}>{SERVICE_GROUPS.map(item => <button type="button" role="tab" aria-selected={group === item.id} key={item.id} id={`service-tab-${item.id}`} aria-controls="service-panel" tabIndex={group === item.id ? 0 : -1} ref={element => { tabRefs.current[item.id] = element; }} onClick={() => { setGroup(item.id); setQuery(""); }}>{group === item.id ? <motion.span layoutId="service-group-tab-pill" className="agent-settings-tab-pill" transition={{ type: "spring", stiffness: 520, damping: 38 }} aria-hidden="true" /> : null}<item.icon aria-hidden="true" />{item.label}</button>)}</div>
@@ -236,7 +404,7 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
     <p className="agent-category-context">{catalog.purpose}<span>{enabledCount} 个来源已选用</span></p>
     {notice ? <p className="agent-field-error" role="alert">{notice}</p> : null}
     {togglePending ? <div className="agent-inline-actions"><button type="button" disabled={toggleSaving} onClick={() => void toggle(togglePending.row, togglePending)}>重试保存</button><button type="button" disabled={toggleSaving} onClick={async () => {
-      const loaded = await loadService(togglePending.row.id);
+      const loaded = await loadService(togglePending.row.id, true);
       if (loaded) { setTogglePending(null); setNotice(""); }
     }}>读取当前状态</button></div> : null}
     <div className="agent-service-list">
@@ -251,7 +419,7 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
           {row.kind !== "keyless" ? <button type="button" className="agent-model-config-button" aria-label={`配置 ${row.name}`} disabled={toggleSaving || Boolean(togglePending)} onClick={event => openConfig(row, event.currentTarget)}>配置<ChevronRight aria-hidden="true" /></button> : null}
           {"chart" in row ? <a className="agent-text-link" href={row.chart} target="_blank" rel="noreferrer" aria-label={`查看${row.name}`}>查看榜单 ↗</a> : null}
           <small>{statusOf(row)}</small>
-          {load.phase === "loadFailed" ? <button type="button" className="agent-text-link" onClick={() => void loadService(row.id)}>重试读取</button> : null}
+          {load.phase === "loadFailed" ? <button type="button" className="agent-text-link" onClick={() => void loadService(row.id, true)}>重试读取</button> : null}
         </div>
         {savedDetails(row)}
       </article>; })}
@@ -259,16 +427,24 @@ function ServicesDirectory({ visible, onCatalogRefresh }: { visible: boolean; on
     {!rows.length ? <div className="agent-settings-empty"><Search aria-hidden="true" /><h3>没有匹配的服务</h3><button type="button" onClick={() => setQuery("")}>清除搜索</button></div> : null}
     <p className="agent-service-footnote">{group === "trend" ? <>海外选题参考：<a href={TIKTOK_CREATIVE_CENTER} target="_blank" rel="noreferrer">TikTok 热门标签与视频 ↗</a>{" · "}<a href={GOOGLE_TRENDS} target="_blank" rel="noreferrer">Google 地区搜索热度 ↗</a></> : catalog.footnote}</p>
     </div>
-    {configTarget?.kind === "newsnow" ? <NewsNowConfigDialog onClose={closeConfig} onSaved={settings => setLoads(prev => ({ ...prev, newsnow: { phase: "ready", settings } }))} /> : null}
+    {configTarget?.kind === "newsnow" ? <NewsNowConfigDialog onClose={closeConfig} onSaved={settings => {
+      directoryReadVersion.current += 1;
+      loadedDirectoryToken.current = getSettingsResourceGeneration("services-directory");
+      setLoads(prev => ({ ...prev, newsnow: { phase: "ready", settings } }));
+    }} /> : null}
     {configTarget?.kind === "edgetts" ? <EdgeTtsConfigDialog onClose={closeConfig} onSaved={settings => {
+      directoryReadVersion.current += 1;
+      loadedDirectoryToken.current = getSettingsResourceGeneration("services-directory");
       setLoads(prev => ({ ...prev, "edge-tts": { phase: "ready", settings } }));
       void onCatalogRefresh().catch(() => {
         if (mounted.current) setNotice("配置已保存，但工作台目录刷新失败，请刷新页面。");
       });
     }} /> : null}
     {configTarget?.kind === "keyed" ? <KeyedServiceConfigDialog row={configTarget} onClose={closeConfig} onSaved={saved => {
+      directoryReadVersion.current += 1;
+      loadedDirectoryToken.current = getSettingsResourceGeneration("services-directory");
       if (saved) setLoads(prev => ({ ...prev, [configTarget.id]: { phase: "ready", settings: saved } }));
-      else void loadService(configTarget.id);
+      else void loadService(configTarget.id, true);
     }} /> : null}
   </>;
 }
@@ -296,14 +472,18 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
   }, []);
   const keyInput = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(async () => {
+  const readVersion = useRef(0);
+  const load = useCallback(async (force = false) => {
+    const version = ++readVersion.current;
+    const resource = `service:${row.id}` as const;
+    const { token, promise } = startTrackedSettingsRead(resource, () => agentApi.readFreeServiceSettings(row.id) as Promise<KeyedServiceSettings>, { force });
     setPhase("loading"); setNotice(""); setPending(null);
     try {
-      const value = await agentApi.readFreeServiceSettings(row.id) as KeyedServiceSettings;
-      if (!active.current) return;
+      const value = await promise;
+      if (!active.current || version !== readVersion.current || !isSettingsReadTokenCurrent(resource, token)) return;
       setSettings(value); setEnabled(value.enabled); setApiKey(""); setKeyError("");
       setPhase("editing");
-    } catch { if (active.current) setPhase("loadFailed"); }
+    } catch { if (active.current && version === readVersion.current) setPhase("loadFailed"); }
   }, [row.id]);
   useEffect(() => { void load(); }, [load]);
   // 编辑表单挂载后聚焦首字段；microtask 会在 React 提交前执行而取不到 ref。
@@ -347,10 +527,15 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
   const editKey = (value: string) => { setApiKey(value); setPending(null); setNotice(""); setKeyError(""); setConfirmDiscard(false); };
   const readConflict = async () => {
     setConflict(true);
+    const version = ++readVersion.current;
+    const resource = `service:${row.id}` as const;
+    const { token, promise } = startTrackedSettingsRead(resource, () => agentApi.readFreeServiceSettings(row.id) as Promise<KeyedServiceSettings>, { force: true });
     try {
-      setSettings(await agentApi.readFreeServiceSettings(row.id) as KeyedServiceSettings); setConflictReadFailed(false);
+      const fresh = await promise;
+      if (!active.current || version !== readVersion.current || !isSettingsReadTokenCurrent(resource, token)) return;
+      setSettings(fresh); setConflictReadFailed(false);
       setNotice("设置已被其他页面修改；你的输入已保留，请对照当前配置后再次保存。");
-    } catch { setConflictReadFailed(true); setNotice("设置已被其他页面修改，但最新状态读取失败。"); }
+    } catch { if (active.current && version === readVersion.current) { setConflictReadFailed(true); setNotice("设置已被其他页面修改，但最新状态读取失败。"); } }
   };
 
   const submit = async (retry: typeof pending) => {
@@ -358,6 +543,7 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
     if (enabled && !settings.credentialConfigured && !apiKey.trim()) { setKeyError(`首次启用 ${row.name} 必须填写 ${row.access}。`); return; }
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, enabled, apiKey: apiKey.trim() || null };
     setSaving(true);
+    invalidateSettingsResources("services-directory", `service:${row.id}`);
     dialog.current?.focus();
     try {
       const receipt = await agentApi.saveFreeServiceSettings(row.id, body);
@@ -385,7 +571,7 @@ function KeyedServiceConfigDialog({ row, onClose, onSaved }: { row: KeyedRow; on
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={requestClose}><X aria-hidden="true" /></button>
       </header>
       {phase === "loading" ? <p className="agent-config-note">正在读取配置…</p> : phase === "loadFailed" ? <div className="agent-config-note">
-        <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load()}>重试读取</button>
+        <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load(true)}>重试读取</button>
       </div> : <form onSubmit={event => { event.preventDefault(); void submit(pending); }}>
         <label className="agent-config-check"><input disabled={saving} type="checkbox" checked={enabled} onChange={event => { setEnabled(event.target.checked); setPending(null); setNotice(""); setConfirmDiscard(false); }} /><span>允许 Agent 使用这个来源</span></label>
         <div className="agent-config-field">
@@ -438,15 +624,18 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   }, []);
   const endpointInput = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(async () => {
+  const readVersion = useRef(0);
+  const load = useCallback(async (force = false) => {
+    const version = ++readVersion.current;
+    const { token, promise } = startTrackedSettingsRead("service:newsnow", () => agentApi.readFreeServiceSettings("newsnow") as Promise<NewsNowSettings>, { force });
     setPhase("loading"); setNotice(""); setPending(null);
     try {
-      const value = await agentApi.readFreeServiceSettings("newsnow") as NewsNowSettings;
-      if (!active.current) return;
+      const value = await promise;
+      if (!active.current || version !== readVersion.current || !isSettingsReadTokenCurrent("service:newsnow", token)) return;
       setSettings(value); setEnabled(value.enabled);
       setEndpoint(value.endpoint ?? ""); setSourceIds(value.sourceIds.join("、")); setTopics(value.topics.join("、")); setErrors({});
       setPhase("editing");
-    } catch { if (active.current) setPhase("loadFailed"); }
+    } catch { if (active.current && version === readVersion.current) setPhase("loadFailed"); }
   }, []);
   useEffect(() => { void load(); }, [load]);
   // 编辑表单挂载后聚焦首字段；microtask 会在 React 提交前执行而取不到 ref。
@@ -478,10 +667,14 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setPending(null); setNotice(""); };
   const readConflict = async () => {
     setConflict(true);
+    const version = ++readVersion.current;
+    const { token, promise } = startTrackedSettingsRead("service:newsnow", () => agentApi.readFreeServiceSettings("newsnow") as Promise<NewsNowSettings>, { force: true });
     try {
-      setSettings(await agentApi.readFreeServiceSettings("newsnow") as NewsNowSettings); setConflictReadFailed(false);
+      const fresh = await promise;
+      if (!active.current || version !== readVersion.current || !isSettingsReadTokenCurrent("service:newsnow", token)) return;
+      setSettings(fresh); setConflictReadFailed(false);
       setNotice("设置已被其他页面修改；你的输入已保留，请对照当前配置后再次保存。");
-    } catch { setConflictReadFailed(true); setNotice("设置已被其他页面修改，但最新状态读取失败。"); }
+    } catch { if (active.current && version === readVersion.current) { setConflictReadFailed(true); setNotice("设置已被其他页面修改，但最新状态读取失败。"); } }
   };
 
   const submit = async (retry: typeof pending) => {
@@ -512,6 +705,7 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     if (Object.keys(fieldErrors).length) return;
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, enabled, endpoint: trimmedEndpoint, sourceIds: parsedSources, topics: parsedTopics };
     setSaving(true);
+    invalidateSettingsResources("services-directory", "service:newsnow");
     dialog.current?.focus();
     try {
       const receipt = await agentApi.saveFreeServiceSettings("newsnow", body);
@@ -539,7 +733,7 @@ function NewsNowConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={close}><X aria-hidden="true" /></button>
       </header>
       {phase === "loading" ? <p className="agent-config-note">正在读取配置…</p> : phase === "loadFailed" ? <div className="agent-config-note">
-        <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load()}>重试读取</button>
+        <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load(true)}>重试读取</button>
       </div> : <form onSubmit={event => { event.preventDefault(); void submit(pending); }}>
         <label className="agent-config-check"><input disabled={saving} type="checkbox" checked={enabled} onChange={event => { setEnabled(event.target.checked); setPending(null); setNotice(""); }} /><span>允许 Agent 使用这个来源</span></label>
         {errors.enabled ? <span className="agent-field-error" role="alert">{errors.enabled}</span> : null}
@@ -599,15 +793,18 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   }, []);
   const voiceInput = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(async () => {
+  const readVersion = useRef(0);
+  const load = useCallback(async (force = false) => {
+    const version = ++readVersion.current;
+    const { token, promise } = startTrackedSettingsRead("service:edge-tts", () => agentApi.readFreeServiceSettings("edge-tts") as Promise<EdgeTtsSettings>, { force });
     setPhase("loading"); setNotice(""); setPending(null);
     try {
-      const value = await agentApi.readFreeServiceSettings("edge-tts") as EdgeTtsSettings;
-      if (!active.current) return;
+      const value = await promise;
+      if (!active.current || version !== readVersion.current || !isSettingsReadTokenCurrent("service:edge-tts", token)) return;
       setSettings(value); setEnabled(value.enabled);
       setVoice(value.voice); setErrors({});
       setPhase("editing");
-    } catch { if (active.current) setPhase("loadFailed"); }
+    } catch { if (active.current && version === readVersion.current) setPhase("loadFailed"); }
   }, []);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { if (phase === "editing") voiceInput.current?.focus(); }, [phase]);
@@ -638,10 +835,14 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
   const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setPending(null); setNotice(""); };
   const readConflict = async () => {
     setConflict(true);
+    const version = ++readVersion.current;
+    const { token, promise } = startTrackedSettingsRead("service:edge-tts", () => agentApi.readFreeServiceSettings("edge-tts") as Promise<EdgeTtsSettings>, { force: true });
     try {
-      setSettings(await agentApi.readFreeServiceSettings("edge-tts") as EdgeTtsSettings); setConflictReadFailed(false);
+      const fresh = await promise;
+      if (!active.current || version !== readVersion.current || !isSettingsReadTokenCurrent("service:edge-tts", token)) return;
+      setSettings(fresh); setConflictReadFailed(false);
       setNotice("设置已被其他页面修改；你的输入已保留，请对照当前配置后再次保存。");
-    } catch { setConflictReadFailed(true); setNotice("设置已被其他页面修改，但最新状态读取失败。"); }
+    } catch { if (active.current && version === readVersion.current) { setConflictReadFailed(true); setNotice("设置已被其他页面修改，但最新状态读取失败。"); } }
   };
 
   const submit = async (retry: typeof pending) => {
@@ -653,6 +854,7 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
     if (Object.keys(fieldErrors).length) return;
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, enabled, voice: trimmedVoice };
     setSaving(true);
+    invalidateSettingsResources("services-directory", "service:edge-tts", "model-connections");
     dialog.current?.focus();
     try {
       const receipt = await agentApi.saveFreeServiceSettings("edge-tts", body);
@@ -680,7 +882,7 @@ function EdgeTtsConfigDialog({ onClose, onSaved }: { onClose: () => void; onSave
         <button type="button" className="agent-icon-button" aria-label="关闭配置" disabled={saving} onClick={close}><X aria-hidden="true" /></button>
       </header>
       {phase === "loading" ? <p className="agent-config-note">正在读取配置…</p> : phase === "loadFailed" ? <div className="agent-config-note">
-        <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load()}>重试读取</button>
+        <p>配置读取失败，无法编辑。</p><button type="button" onClick={() => void load(true)}>重试读取</button>
       </div> : <form onSubmit={event => { event.preventDefault(); void submit(pending); }}>
         <label className="agent-config-check"><input disabled={saving} type="checkbox" checked={enabled} onChange={event => { setEnabled(event.target.checked); setPending(null); setNotice(""); }} /><span>允许 Agent 使用免费配音</span></label>
         <div className="agent-config-field">
@@ -707,28 +909,57 @@ function ProfileStorage({ visible, onCleaned }: { visible: boolean; onCleaned?: 
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<CleanupStorage | null>(null);
   const mounted = useRef(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const readVersion = useRef(0);
+  const loadedToken = useRef<string | null>(null);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false, staleRetry = 0) => {
+    const version = ++readVersion.current;
+    const { token, promise } = startTrackedSettingsRead("storage", () => agentApi.storageUsage(), { force });
     setBusy(true);
     try {
-      const next = await agentApi.storageUsage();
-      if (!mounted.current) return;
+      const next = await promise;
+      if (!mounted.current || version !== readVersion.current) return;
+      if (!isSettingsReadTokenCurrent("storage", token)) {
+        if (visibleRef.current && staleRetry < 2) {
+          void load(false, staleRetry + 1);
+          return;
+        }
+        setNotice("存储用量读取失败。");
+        setBusy(false);
+        return;
+      }
+      loadedToken.current = token;
       setUsage(next); setNotice("");
+      setBusy(false);
     } catch {
-      if (mounted.current) setNotice("存储用量读取失败。");
-    } finally {
-      if (mounted.current) setBusy(false);
+      if (!mounted.current || version !== readVersion.current) return;
+      if (!isSettingsReadTokenCurrent("storage", token) && visibleRef.current && staleRetry < 2) {
+        void load(false, staleRetry + 1);
+        return;
+      }
+      setNotice("存储用量读取失败。");
+      setBusy(false);
     }
   }, []);
-  useEffect(() => { if (visible) void load(); }, [visible, load]);
+  useEffect(() => {
+    if (!visible) return;
+    if (loadedToken.current === null || loadedToken.current !== getSettingsResourceGeneration("storage")) {
+      void load();
+    }
+  }, [visible, load]);
 
   async function clean() {
     if (!usage || busy) return;
     const command = pending ?? { commandId: agentApi.newCommandId(), expectedRevision: usage.revision };
     setPending(command); setBusy(true);
+    readVersion.current += 1;
+    invalidateSettingsResources("storage");
     try {
       const result = await agentApi.cleanupStorage(command);
       if (!mounted.current) return;
+      loadedToken.current = getSettingsResourceGeneration("storage");
       setUsage(result.usage); setPending(null);
       onCleaned?.();
       setNotice(`已清理 ${result.freedFiles} 个文件，释放 ${formatBytes(result.freedBytes)}。`);
@@ -736,7 +967,7 @@ function ProfileStorage({ visible, onCleaned }: { visible: boolean; onCleaned?: 
       if (!mounted.current) return;
       if (error instanceof AgentApiError) {
         setPending(null);
-        if (error.payload.code === "STALE_REVISION") await load();
+        if (error.payload.code === "STALE_REVISION") await load(true);
         setNotice(error.payload.message);
       } else setNotice("尚未收到清理结果，可重试本次清理。");
     } finally { if (mounted.current) setBusy(false); }
@@ -756,7 +987,7 @@ function ProfileStorage({ visible, onCleaned }: { visible: boolean; onCleaned?: 
       <button type="button" className="agent-secondary-button agent-storage-clean-btn" onClick={() => void clean()} disabled={busy || usage.reclaimableBytes === 0}>
         {busy ? "正在处理…" : pending ? "重试本次清理" : "清理过期草稿"}</button></>
       : busy ? <div className="agent-profile-skeleton" role="status" aria-label="正在读取用量"><span /><span /></div>
-        : <button type="button" className="agent-secondary-button" onClick={() => void load()}>重新读取存储用量</button>}
+        : <button type="button" className="agent-secondary-button" onClick={() => void load(true)}>重新读取存储用量</button>}
     <p role="status">{notice}</p>
   </section>;
 }
@@ -781,8 +1012,9 @@ function ProfileBudget({ value, issue, onRetry }: { value: BudgetSummary | null;
   </section>;
 }
 
-function ProfileEditor({ visible, bootstrap, conversations, onConversation, onPage, onLogout, onCatalogRefresh, onStorageCleaned, budgetPanel }: {
+function ProfileEditor({ visible, canManage, bootstrap, conversations, onConversation, onPage, onLogout, onCatalogRefresh, onStorageCleaned, budgetPanel }: {
   visible: boolean;
+  canManage: boolean;
   onStorageCleaned?: (() => void) | undefined;
   budgetPanel: React.ReactNode;
   bootstrap: Bootstrap | null; conversations: Conversation[]; onConversation: (id: string) => void;
@@ -802,27 +1034,51 @@ function ProfileEditor({ visible, bootstrap, conversations, onConversation, onPa
   const [saving, setSaving] = useState(false);
   const nameInput = useRef<HTMLInputElement | null>(null);
   const mounted = useRef(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const readVersion = useRef(0);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false, staleRetry = 0) => {
+    const version = ++readVersion.current;
+    const { token, promise } = startTrackedSettingsRead("profile", () => agentApi.readUserProfile(), { force });
     setPhase("loading"); setError(""); setSavedNotice(""); setPending(null);
     try {
-      const value = await agentApi.readUserProfile();
-      if (!mounted.current) return;
+      const value = await promise;
+      if (!mounted.current || version !== readVersion.current) return;
+      if (!isSettingsReadTokenCurrent("profile", token)) {
+        if (visibleRef.current && staleRetry < 2) {
+          void load(false, staleRetry + 1);
+          return;
+        }
+        setPhase("loadFailed");
+        return;
+      }
       setProfile(value); setName(value.displayName); setBio(value.bio); setNameError("");
       setPhase("editing");
-    } catch { if (mounted.current) setPhase("loadFailed"); }
+    } catch {
+      if (!mounted.current || version !== readVersion.current) return;
+      if (!isSettingsReadTokenCurrent("profile", token) && visibleRef.current && staleRetry < 2) {
+        void load(false, staleRetry + 1);
+        return;
+      }
+      setPhase("loadFailed");
+    }
   }, []);
   useEffect(() => { if (visible && phase === "loading" && !profile) void load(); }, [visible, phase, profile, load]);
   // 编辑表单挂载后聚焦首字段；microtask 会在 React 提交前执行而取不到 ref。
   useEffect(() => { if (visible && phase === "editing") nameInput.current?.focus(); }, [visible, phase]);
 
   const readConflict = async () => {
+    const version = ++readVersion.current;
+    const { token, promise } = startTrackedSettingsRead("profile", () => agentApi.readUserProfile(), { force: true });
     try {
-      setProfile(await agentApi.readUserProfile()); setConflictReadFailed(false);
+      const fresh = await promise;
+      if (!mounted.current || version !== readVersion.current || !isSettingsReadTokenCurrent("profile", token)) return;
+      setProfile(fresh); setConflictReadFailed(false);
       setError("资料已被其他页面修改；你的输入已保留，请对照当前资料后再次保存。");
       setSavedNotice("");
-    } catch { setConflictReadFailed(true); setError("资料已被其他页面修改，但最新状态读取失败。"); setSavedNotice(""); }
+    } catch { if (mounted.current && version === readVersion.current) { setConflictReadFailed(true); setError("资料已被其他页面修改，但最新状态读取失败。"); setSavedNotice(""); } }
   };
   const refreshProfileDisplay = async () => {
     try { await onCatalogRefresh(); setCatalogRefreshFailed(false); }
@@ -840,6 +1096,8 @@ function ProfileEditor({ visible, bootstrap, conversations, onConversation, onPa
     if (bio.length > 500) { setError("个人简介最多 500 个字符。"); setSavedNotice(""); return; }
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: profile.revision, displayName: trimmedName, bio };
     setSaving(true);
+    readVersion.current += 1;
+    invalidateSettingsResources("profile");
     try {
       const receipt = await agentApi.saveUserProfile(body);
       setProfile(receipt.profile); setPending(null); setConflict(false);
@@ -875,7 +1133,7 @@ function ProfileEditor({ visible, bootstrap, conversations, onConversation, onPa
           <p>你的创作空间</p>
         </div>
       </div>
-      {phase === "loading" ? <div className="agent-profile-skeleton" role="status" aria-label="正在读取资料"><span /><span /><span /></div> : phase === "loadFailed" ? <div className="agent-config-note"><p>资料读取失败，无法编辑。</p><button type="button" className="agent-secondary-button" onClick={() => void load()}>重试读取</button></div>
+      {phase === "loading" ? <div className="agent-profile-skeleton" role="status" aria-label="正在读取资料"><span /><span /><span /></div> : phase === "loadFailed" ? <div className="agent-config-note"><p>资料读取失败，无法编辑。</p><button type="button" className="agent-secondary-button" onClick={() => void load(true)}>重试读取</button></div>
         : <form onSubmit={event => { event.preventDefault(); void submit(pending); }}>
           <label htmlFor="profile-name">显示名称<input disabled={saving} id="profile-name" value={name} onChange={event => editName(event.target.value)} ref={nameInput} maxLength={80} autoComplete="off" aria-invalid={Boolean(nameError)} aria-describedby={nameError ? "profile-name-error" : undefined} /></label>
           {nameError ? <span className="agent-field-error" id="profile-name-error" role="alert">{nameError}</span> : null}
@@ -896,10 +1154,10 @@ function ProfileEditor({ visible, bootstrap, conversations, onConversation, onPa
     <div className="agent-profile-overview">
       {budgetPanel}
       <ProfileStorage visible={visible} onCleaned={onStorageCleaned} />
-      {bootstrap?.accountRole !== "creator" ? <section className="agent-profile-manage" aria-label="工作空间管理">
+      {canManage ? <section className="agent-profile-manage" aria-label="工作空间管理">
         <h3>工作空间管理</h3>
         <div className="agent-profile-manage-grid">
-          <button type="button" onClick={() => onPage("team")}><Users aria-hidden="true" /><span>成员与预算</span><ChevronRight aria-hidden="true" /></button>
+          <button type="button" onPointerEnter={preloadTeamSettings} onFocus={preloadTeamSettings} onTouchStart={preloadTeamSettings} onClick={() => onPage("team")}><Users aria-hidden="true" /><span>成员与预算</span><ChevronRight aria-hidden="true" /></button>
           <button type="button" onClick={() => onPage("models")}><Cpu aria-hidden="true" /><span>模型配置</span><ChevronRight aria-hidden="true" /></button>
           <button type="button" onClick={() => onPage("services")}><PlugZap aria-hidden="true" /><span>免费服务</span><ChevronRight aria-hidden="true" /></button>
           <button type="button" onClick={() => onPage("skills")}><Sparkles aria-hidden="true" /><span>Skill 管理</span><ChevronRight aria-hidden="true" /></button>

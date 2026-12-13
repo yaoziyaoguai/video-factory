@@ -16,24 +16,29 @@ import {
 } from "./workspace-state.js";
 import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, moveDraftUploads, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch, type HashedUploadIntent, type PendingUploadIntent } from "./draft-uploads.js";
 import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
-import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt } from "../../shared/agent/generated/contracts.js";
+import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
 import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
+import { resolveRunFinishedVideo, type FinishedVideoResolution } from "../../shared/agent/edit-presentation.js";
+import { useEditSession } from "./useEditSession.js";
+import type { FinishedVideoFeedback } from "./EditSuggestions.js";
 import { MATERIAL_DEFAULT_TITLES, MATERIAL_UNITS } from "./material-labels.js";
 import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, Moon, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Sparkles, Sun, Trash2, UserRound, X } from "lucide-react";
 import { useStudioTheme } from "../theme.js";
 import { subscribeToAuthenticationLoss } from "../auth-api.js";
 import { ArtifactIcon, ConversationSkeleton, stageOwnedLabel, FrameEmptyPreview, FrameWelcome } from "./FramePresentation.js";
+import { FrameSettingsHost } from "./FrameSettingsHost.js";
 import { adminPage, framePageTitle, type FramePage } from "./frame-pages.js";
+import { loadWorkLibrary, preloadFrameSettings, preloadWorkLibrary } from "./settings-loader.js";
+import { invalidateAllSettingsReads } from "./settings-reads.js";
 import { hydrateReferences } from "./references.js";
 import { ExecutionRecord, TaskProgress } from "./TaskProgress.js";
 import { TurnClientTimingTracker } from "./turn-timing.js";
 import "./agent.css";
 
 // 设置面板、作品库弹层与审阅工作台均按需懒加载：空会话 /agent 首屏不拉取 review-workspace.css 与审阅舞台代码。
-const EditSuggestions = lazy(() => import("./EditSuggestions.js").then(module => ({ default: module.EditSuggestions })));
+const EditSummaryList = lazy(() => import("./EditSuggestions.js").then(module => ({ default: module.EditSummaryList })));
 const ProposalCard = lazy(() => import("./ProductionCards.js").then(module => ({ default: module.ProposalCard })));
-const FrameSettings = lazy(() => import("./FrameSettings.js").then(module => ({ default: module.FrameSettings })));
-const LibraryPickerDialog = lazy(() => import("./WorkLibrary.js").then(module => ({ default: module.LibraryPickerDialog })));
+const LibraryPickerDialog = lazy(() => loadWorkLibrary().then(module => ({ default: module.LibraryPickerDialog })));
 const UploadChips = lazy(() => import("./UploadChips.js").then(module => ({ default: module.UploadChips })));
 let workStageModulePromise: Promise<{ default: typeof import("./WorkStageSurface.js").WorkStageSurface }> | null = null;
 const loadWorkStageSurface = () => (
@@ -106,14 +111,49 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   }, [bootstrap?.accountRole, requestedPage, setParams]);
   const anchorParam = params.get("anchor");
   const setPage = (value: FramePage) => setParams(value === "chat" ? (anchorParam ? { anchor: anchorParam } : {}) : { page: value });
-  // 设置页首次打开后才挂载懒加载的 FrameSettings；隐藏态由组件自身用 hidden 属性维持。
-  const [settingsVisited, setSettingsVisited] = useState(false);
-  useEffect(() => { if (page !== "chat") setSettingsVisited(true); }, [page]);
+  // 首屏可输入并完成字体结算后，在空闲期温和预热设置模块（不预取 API 数据、不拉取 WorkLibrary）。
+  useEffect(() => {
+    if (!bootstrap || page !== "chat" || authLostRef.current) return;
+    let cancelled = false;
+    let idleHandle: number | null = null;
+    let timer: number | null = null;
+    const scheduleIdle = () => {
+      if (cancelled || authLostRef.current) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (cancelled || authLostRef.current) return;
+        const ric = (window as Window & {
+          requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number;
+        }).requestIdleCallback;
+        if (typeof ric === "function") {
+          idleHandle = ric(() => {
+            idleHandle = null;
+            if (!cancelled && !authLostRef.current) preloadFrameSettings();
+          }, { timeout: 1500 });
+        } else {
+          preloadFrameSettings();
+        }
+      }, 450);
+    };
+    const fontsReady = document.fonts?.ready;
+    if (fontsReady) void fontsReady.then(scheduleIdle, scheduleIdle);
+    else scheduleIdle();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      const cic = (window as Window & { cancelIdleCallback?: (handle: number) => void }).cancelIdleCallback;
+      if (idleHandle !== null && typeof cic === "function") cic(idleHandle);
+    };
+  }, [bootstrap, page]);
   const [sidebarHidden, setSidebarHidden] = useState(true);
   const chatPanel = usePanelRef();
   const [focusPreview, setFocusPreview] = useState(false);
   const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width:960px)").matches);
   const [chatDrawer, setChatDrawer] = useState(false);
+  const chatDrawerRef = useRef(chatDrawer);
+  chatDrawerRef.current = chatDrawer;
+  const pageRef = useRef(page);
+  pageRef.current = page;
   // UIUX-06 抽屉收起或聚焦审片期间收到 Frame 新回复：点亮未读，回对话即清除。
   const [chatUnread, setChatUnread] = useState(false);
   // readEventEntity/refreshSnapshot 是 useCallback，读取渲染期的 chatHidden 需走 ref，避免依赖变化重订阅 SSE。
@@ -256,7 +296,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     return { command: draft.draftSendId, text: draft.text, files: [], origin: conversationId ?? "new",
       welcomeDraftId: typeof draft.welcomeDraftId === "string" ? draft.welcomeDraftId : undefined };
   });
-  const [editStatus, setEditStatus] = useState<{ conversation: string; label: string }>();
+  const [finishedVideoFeedback, setFinishedVideoFeedback] = useState<FinishedVideoFeedback | null>(null);
   const composerEpoch = useRef(0);
   const composerToken = composerEpoch.current;
   // 面板布局只在挂载时读取一次作为初始值；拖动后仅写回存储，不反向驱动渲染。
@@ -365,6 +405,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onLogout
       ? async () => {
           authLostRef.current = true;
+          invalidateAllSettingsReads();
           cancelAllDraftSaves();
           await onLogout();
         }
@@ -811,7 +852,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setView(conversationId ? cache.current.get(conversationId) ?? EMPTY_VIEW : EMPTY_VIEW);
     openIntent.current++;
     userArtifactOpens.current = 0;
-    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setStreamingRequest(null); setStreamCursor(null); setActionError("");
+    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setFinishedVideoFeedback(null); setStreamingRequest(null); setStreamCursor(null); setActionError("");
     setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setReviewReceipts({}); setConnectionState(""); setStreamDisconnected(false);
     if (preserveSkillOnDraftCreate.current) preserveSkillOnDraftCreate.current = false;
     else setSkillId(null);
@@ -1936,8 +1977,43 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     try { await agentApi.stopRequest(view.activeRequestId); await refreshSnapshot(id); return true; }
     catch (error) { if (activeId.current === id) setActionError(error instanceof Error ? error.message : "停止失败。"); return false; }
   };
+  const hasEditWorks = view.works.some(work => work.editJobId);
+  const editWorksRevisionKey = `${view.works.filter(work => work.editJobId).map(work => `${work.id}:${work.revision}`).join(",")}|${streamCursor?.generation ?? 0}`;
+  const deepLinkEditJob = params.get("editJob");
+  const deepLinkEditRevRaw = Number(params.get("editRev"));
+  const deepLinkEditRev = Number.isInteger(deepLinkEditRevRaw) && deepLinkEditRevRaw >= 1 ? deepLinkEditRevRaw : null;
+  const editSession = useEditSession({
+    conversationId,
+    enabled: Boolean(conversationId && hasEditWorks && !view.windowAnchor),
+    revisionKey: editWorksRevisionKey,
+    works: view.works,
+    runs: view.runs,
+    artifacts: view.artifacts,
+    revisions: revisionCache,
+    storageOwner,
+    persistTarget: !view.windowAnchor,
+    deepLinkJobId: deepLinkEditJob,
+    deepLinkRevision: deepLinkEditRev,
+  });
+  const [autoExpandRemixRevisionId, setAutoExpandRemixRevisionId] = useState<string | null>(null);
+
+  const dismissMobileChatDrawer = () => {
+    if (chatFocusFrame.current !== null) {
+      cancelAnimationFrame(chatFocusFrame.current);
+      chatFocusFrame.current = null;
+    }
+    chatDrawerRef.current = false;
+    setChatDrawer(false);
+  };
+  useEffect(() => {
+    if (page !== "chat") openIntent.current++;
+  }, [page]);
+
   const openArtifact = (artifactId: string, revisionId?: string) => {
     userArtifactOpens.current++;
+    dismissMobileChatDrawer();
+    editSession.closeJob();
+    setFinishedVideoFeedback(null);
     if (revisionId) revisionStore.touch(`${artifactId}:${revisionId}`);
     const intent = ++openIntent.current, generation = viewGeneration.current.token, cid = conversationId;
     const known = view.artifacts.find(item => item.id === artifactId);
@@ -1959,23 +2035,29 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       return { byConversation };
     });
   };
-  // openRun 与面板被动补读共用：按 ID 读 run，连同其引用合入当前会话缓存（E1）。
-  const loadRunIntoCache = useCallback(async (id: string, runId: string, current: () => boolean): Promise<boolean> => {
+  // openRun、成片直放与面板被动补读共用：按 ID 读 run，连同其引用合入当前会话缓存（E1）。
+  const loadRunIntoCache = useCallback(async (id: string, runId: string, current: () => boolean): Promise<{
+    run: Run;
+    view: ConversationView;
+    revisions: Record<string, ArtifactRevision>;
+    errors: Record<string, string>;
+  } | null> => {
     const run = await agentApi.readRun(runId);
-    if (!current()) return false;
-    const prior = cache.current.get(id); if (!prior) return false;
+    if (!current()) return null;
+    const prior = cache.current.get(id); if (!prior) return null;
     const refs = await hydrateReferences([], { ...prior, runs: mergeRuns(prior.runs, [run]) }, revisionStore.values);
-    if (!current()) return false;
+    if (!current()) return null;
     const latest = cache.current.get(id)!;
     const next = { ...latest, artifacts: mergeArtifacts(latest.artifacts, refs.artifacts), proposals: mergeProposals(latest.proposals, refs.proposals), runs: mergeRuns(latest.runs, refs.runs) };
     cache.current.set(id, next); setView(next);
     rememberRevisions(id, refs.revisions);
+    const mergedRevisions = { ...revisionStore.values, ...refs.revisions };
     setReferenceErrors(errors => {
       const merged = { ...errors, ...refs.errors };
       if (!refs.errors[`run:${runId}`]) delete merged[`run:${runId}`];
       return merged;
     });
-    return true;
+    return { run, view: next, revisions: mergedRevisions, errors: refs.errors };
   }, []);
   const inspectedRunLoaded = view.runs.some(run => run.id === inspectedRun);
   useEffect(() => {
@@ -1991,11 +2073,170 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   }, [inspectedRun, inspectedRunLoaded, conversationId, view.conversation.id, runReadAttempt, loadRunIntoCache]);
   const openRun = async (runId: string) => {
     if (!conversationId) return;
+    dismissMobileChatDrawer();
+    editSession.closeJob();
+    setFinishedVideoFeedback(null);
     const id = conversationId, generation = viewGeneration.current.token, intent = ++openIntent.current;
-    const current = () => mounted.current && viewGeneration.current.token === generation && openIntent.current === intent;
+    const current = () => mounted.current && viewGeneration.current.token === generation && openIntent.current === intent && pageRef.current === "chat";
     setActionError("");
     try { if (await loadRunIntoCache(id, runId, current)) setInspectedRun(runId); }
     catch (error) { if (current()) setActionError(error instanceof Error ? error.message : "无法读取这条制作记录，请重试。"); }
+  };
+  const selectFinishedCandidate = (candidate: Extract<FinishedVideoResolution, { kind: "ambiguous" }>["candidates"][number]) => {
+    dismissMobileChatDrawer();
+    editSession.closeJob();
+    setFinishedVideoFeedback(null);
+    openIntent.current++;
+    setAutoExpandRemixRevisionId(null);
+    setInspectedRun(null);
+    setOpenBatchId(null);
+    if (candidate.target) {
+      setSelection(null);
+      setSelectedWorkId(candidate.target.workId);
+      setReviewNavigation(candidate.target);
+    } else {
+      setSelection({ artifactId: candidate.ref.artifactId, revisionId: candidate.ref.revisionId });
+    }
+  };
+  // E1 成片直放：只解析该任务绑定的 run，缺失则按 ID 补读；异步前后均复核用户意图，迟到响应绝不覆盖新视图。
+  const playFinishedVideo = async (job: EditJob, options?: { expandRemix?: boolean }) => {
+    if (!conversationId || !job.runId) return;
+    const cid = conversationId;
+    const runId = job.runId;
+    const intent = ++openIntent.current;
+    const generation = viewGeneration.current.token;
+    dismissMobileChatDrawer();
+    setAutoExpandRemixRevisionId(null);
+    setFinishedVideoFeedback(null);
+    setActionError("");
+    const stillIntended = () => mounted.current
+      && activeId.current === cid
+      && viewGeneration.current.token === generation
+      && openIntent.current === intent
+      && pageRef.current === "chat"
+      && !chatDrawerRef.current;
+
+    let targetView = cache.current.get(cid) ?? view;
+    let targetRevisions = revisionStore.values;
+    let targetErrors: Record<string, string> = referenceErrors;
+    let run = targetView.runs.find(item => item.id === runId);
+
+    const needsHydrate = !run || run.outputRevisions.some(
+      ref => !targetView.artifacts.some(item => item.id === ref.artifactId)
+        || !targetRevisions[`${ref.artifactId}:${ref.revisionId}`],
+    );
+
+    if (needsHydrate) {
+      try {
+        const loaded = await loadRunIntoCache(cid, runId, stillIntended);
+        if (!stillIntended()) return;
+        if (!loaded) {
+          setFinishedVideoFeedback({
+            jobId: job.id,
+            runId,
+            resolution: { kind: "error", message: "未能读取该次制作结果，请重试或查看制作记录。" },
+          });
+          if (narrow) editSession.openJob(job.id, { workId: job.workId });
+          return;
+        }
+        run = loaded.run;
+        targetView = loaded.view;
+        targetRevisions = loaded.revisions;
+        targetErrors = { ...referenceErrors, ...loaded.errors };
+      } catch (error) {
+        if (!stillIntended()) return;
+        setFinishedVideoFeedback({
+          jobId: job.id,
+          runId,
+          resolution: { kind: "error", message: error instanceof Error ? error.message : "读取成片失败，请重试。" },
+        });
+        if (narrow) editSession.openJob(job.id, { workId: job.workId });
+        return;
+      }
+    }
+
+    if (!stillIntended() || !run) return;
+    if (run.state !== "succeeded") {
+      setInspectedRun(run.id);
+      return;
+    }
+
+    const resolution = resolveRunFinishedVideo(run, targetView.works, targetView.artifacts, targetRevisions, targetErrors);
+    if (!stillIntended()) return;
+
+    if (resolution.kind === "review_target") {
+      editSession.closeJob();
+      setAutoExpandRemixRevisionId(options?.expandRemix ? resolution.ref.revisionId : null);
+      setSelection(null);
+      setInspectedRun(null);
+      setOpenBatchId(null);
+      setSelectedWorkId(resolution.target.workId);
+      setReviewNavigation(resolution.target);
+      return;
+    }
+    if (resolution.kind === "artifact_revision") {
+      editSession.closeJob();
+      setAutoExpandRemixRevisionId(options?.expandRemix ? resolution.ref.revisionId : null);
+      setInspectedRun(null);
+      setOpenBatchId(null);
+      setSelection({ artifactId: resolution.ref.artifactId, revisionId: resolution.ref.revisionId });
+      return;
+    }
+    setFinishedVideoFeedback({ jobId: job.id, runId: run.id, resolution });
+    if (narrow && editSession.activeJob?.id !== job.id) {
+      editSession.openJob(job.id, { workId: job.workId });
+    }
+  };
+  const openEditJob = (
+    jobId: string,
+    opts?: { workId?: string; focusConfirm?: boolean; focusIssue?: boolean; focusModify?: boolean; decisionRevision?: number | null },
+  ) => {
+    const job = editSession.jobs.find(item => item.id === jobId);
+    const targetWorkId = opts?.workId || job?.workId || selectedWorkId || "";
+    const wasDrawerOpen = narrow && chatDrawerRef.current;
+    const savedScrollTop = chatScroll.current?.scrollTop ?? 0;
+    openIntent.current++;
+    dismissMobileChatDrawer();
+    setAutoExpandRemixRevisionId(null);
+    setSelection(null);
+    setInspectedRun(null);
+    setOpenBatchId(null);
+    setFinishedVideoFeedback(null);
+    if (targetWorkId) setSelectedWorkId(targetWorkId);
+    editSession.openJob(jobId, {
+      ...opts,
+      workId: targetWorkId,
+      returnOrigin: { chatDrawerWasOpen: wasDrawerOpen, chatScrollTop: savedScrollTop, triggerJobId: jobId },
+    });
+  };
+  const closeEditJob = () => {
+    openIntent.current++;
+    setAutoExpandRemixRevisionId(null);
+    const origin = editSession.closeJob();
+    chatWorkspace.current?.querySelectorAll<HTMLMediaElement>("video, audio").forEach(media => {
+      if (!media.paused) media.pause();
+    });
+    if (narrow && origin?.chatDrawerWasOpen) {
+      // 手机返回恢复对话抽屉、原滚动位置、原按钮焦点与未发送草稿，不唤起键盘。
+      chatDrawerRef.current = true;
+      setChatDrawer(true);
+      requestAnimationFrame(() => {
+        if (chatScroll.current) chatScroll.current.scrollTop = origin.chatScrollTop;
+        const trigger = chatScroll.current?.querySelector<HTMLElement>(`[data-edit-trigger="${CSS.escape(origin.triggerJobId)}"]`);
+        trigger?.focus({ preventScroll: true });
+      });
+    }
+  };
+  const continueEditModify = async (job: EditJob) => {
+    if (!conversationId) return;
+    // 与一键「播放成片」解耦：直接打开并聚焦该版本的可执行调整入口，绝不自动派生或掉进无操作只读播放器。
+    if (job.runId && !view.runs.some(run => run.id === job.runId)) {
+      void ensureRun(job.runId);
+    }
+    openEditJob(job.id, { workId: job.workId, focusModify: true });
+  };
+  const openFinishedRecut = async (job: EditJob) => {
+    await playFinishedVideo(job, { expandRemix: true });
   };
   // 所看视频修订的 run 不在已加载列表时按 ID 补读（E1）：不跳页、不换制作记录视图；
   // 失败只记 run 级引用错误供面板提示重试，不弹全局错误。
@@ -2008,6 +2249,17 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (current()) setReferenceErrors(errors => ({ ...errors, [`run:${runId}`]: error instanceof Error ? error.message : "读取失败" }));
     }
   };
+  // 已提交剪辑任务绑定的 run 若不在首页 runs 中，按 ID 被动补读（不跳页），让旧成功任务一眼可见「播放成片」。
+  const missingEditRunIds = editSession.jobs
+    .filter(job => job.state === "submitted" && job.runId && !view.runs.some(run => run.id === job.runId) && !referenceErrors[`run:${job.runId}`])
+    .map(job => job.runId!)
+    .join(",");
+  useEffect(() => {
+    if (!conversationId || !missingEditRunIds) return;
+    for (const runId of missingEditRunIds.split(",")) {
+      if (runId) void ensureRun(runId);
+    }
+  }, [conversationId, missingEditRunIds]);
   const retryReferences = async () => {
     if (!conversationId) return;
     const id = conversationId, generation = viewGeneration.current.token;
@@ -2226,23 +2478,32 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const activeWorkId = requestProgress?.requestId === view.activeRequestId ? requestProgress.workId : activeMessage?.reviewContext?.workId;
   const activeWork = view.works.find(work => work.id === activeWorkId);
   const selectedRun = view.runs.find(run => run.id === inspectedRun);
+  const activeEditJob = editSession.activeJob;
   if (selectedWorkId) lastSelectedWork.current = selectedWorkId;
-  const workMode = view.works.length > 0 && !inspectedRun && !openArtifactHead && !openBatchId;
+  const workMode = view.works.length > 0 && !inspectedRun && !openArtifactHead && !openBatchId && !activeEditJob;
   useEffect(() => {
     // 隐藏视图保留输入与阅读位置，但不能继续在后台播放声音或解码视频。
     chatWorkspace.current?.querySelectorAll<HTMLMediaElement>("video, audio").forEach(media => {
       if (!media.paused && media.closest("[hidden]")) media.pause();
     });
-  }, [page, workMode, selectedWorkId]);
+  }, [page, workMode, selectedWorkId, activeEditJob?.id, editSession.activeDecision?.revision]);
   // 批次有自己的作品归属；独立展开，避免借用当前作品标题。
   const openBatch = (batchId: string) => {
+    dismissMobileChatDrawer();
+    editSession.closeJob();
+    setFinishedVideoFeedback(null);
     openIntent.current++;
     setSelection(null); setInspectedRun(null);
     setOpenBatchId(batchId);
   };
-  const backToWork = () => { openIntent.current++; setSelection(null); setInspectedRun(null); setOpenBatchId(null); };
+  const backToWork = () => {
+    openIntent.current++;
+    editSession.closeJob();
+    setFinishedVideoFeedback(null);
+    setSelection(null); setInspectedRun(null); setOpenBatchId(null);
+  };
   const selectWork = (id: string | null) => { backToWork(); setReviewNavigation(null); setSelectedWorkId(id); };
-  const openReview = (target: ReviewNavigation) => { setChatDrawer(false); backToWork(); setSelectedWorkId(target.workId); setReviewNavigation(target); };
+  const openReview = (target: ReviewNavigation) => { dismissMobileChatDrawer(); backToWork(); setSelectedWorkId(target.workId); setReviewNavigation(target); };
   const openModelsSettings = useCallback(() => setPage("models"), []);
   const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn });
   messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn };
@@ -2266,8 +2527,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (revisionStore.values[key]) revisionStore.touch(key);
     else rememberRevisions(conversationId, { [key]: revision });
   }, [conversationId, rememberRevisions, revisionStore]);
-  // 窄屏下任何"单件内容占据工作区"的形态（总览、单产物、制作记录、素材批次）都收进抽屉式对话，保证右侧内容不与输入框抢高度。
-  const compactWork = narrow && (workMode || Boolean(openArtifactHead) || Boolean(inspectedRun) || Boolean(openBatchId));
+  // 窄屏下任何"单件内容占据工作区"的形态（总览、单产物、制作记录、素材批次、剪辑审片）都收进抽屉式对话，保证右侧内容不与输入框抢高度。
+  const compactWork = narrow && (workMode || Boolean(openArtifactHead) || Boolean(inspectedRun) || Boolean(openBatchId) || Boolean(activeEditJob));
   const chatHidden = compactWork ? !chatDrawer : focusPreview;
   const chatVisible = page === "chat" && !chatHidden;
   chatHiddenRef.current = chatHidden;
@@ -2298,7 +2559,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   };
   const showChat = () => {
     setChatUnread(false);
-    if (compactWork) { setChatDrawer(true); scheduleComposerFocus(); }
+    if (compactWork) { chatDrawerRef.current = true; setChatDrawer(true); scheduleComposerFocus(); }
     else { chatPanel.current?.expand(); setFocusPreview(false); }
   };
   const emptyStage = <FrameEmptyPreview files={readyUploads.length + pendingFiles.length}
@@ -2374,24 +2635,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     ? conversationId ? "正在提交请求" : "正在创建会话"
     : reviewBusyKeys.some(key => (selectedWorkId && key.startsWith(`${selectedWorkId}:`)) || (openArtifactHead && key === `standalone:${openArtifactHead.id}`))
       ? "正在提交审阅操作" : null;
-  const progressCard = (compact = false) => <TaskProgress submission={submission} activeRequestId={view.activeRequestId} messages={view.requestMessages} progress={requestProgress} runs={activeRuns} editStatus={editStatus?.conversation === conversationId ? editStatus.label : ""}
+  const progressCard = (compact = false) => <TaskProgress submission={submission} activeRequestId={view.activeRequestId} messages={view.requestMessages} progress={requestProgress} runs={activeRuns} editStatus={editSession.statusLabel} editEntries={editSession.taskEntries}
     contextStatus={contextNote} works={view.works} disconnected={streamDisconnected} compact={compact} showIdle={workMode && !!view.conversation.id} onStop={stopActive} onOpenRun={runId => void openRun(runId)} onOpenWork={selectWork}
-    onOpenEdit={() => {
-      showChat();
-      // 抽屉展开后直接聚焦选段，避免输入框唤起手机键盘。
-      cancelPendingChatFocus();
-      chatFocusFrame.current = requestAnimationFrame(() => {
-        chatFocusFrame.current = null;
-        const card = chatScroll.current?.querySelector<HTMLDetailsElement>(".frame-edits[data-ready]");
-        if (chatHiddenRef.current || !card) return;
-        card.open = true;
-        card.querySelector("summary")?.focus({ preventScroll: true });
-        card.scrollIntoView({ block: "start" });
-      });
+    onOpenEdit={target => {
+      const targetJob = target?.jobId
+        ? editSession.jobs.find(item => item.id === target.jobId)
+        : editSession.jobs.find(item => item.state === "ready") ?? editSession.jobs[0];
+      if (!targetJob) return;
+      if (target?.state === "submitted" && targetJob.runId) {
+        void playFinishedVideo(targetJob);
+        return;
+      }
+      openEditJob(targetJob.id, { workId: target?.workId ?? targetJob.workId });
     }}
     onOpenChat={() => { showChat(); if (view.windowAnchor) navigate(`/agent/${conversationId}`); }} />;
   // 空工作区不提供"聚焦审片"：没有可聚焦的内容时按钮只是噪音；已进入聚焦态则保留以便退回。
-  const hasWorkspaceContent = view.works.length > 0 || view.artifacts.length > 0 || view.runs.length > 0 || view.proposals.length > 0 || Boolean(openBatchId);
+  const hasWorkspaceContent = view.works.length > 0 || view.artifacts.length > 0 || view.runs.length > 0 || view.proposals.length > 0 || Boolean(openBatchId) || Boolean(activeEditJob);
   const focusButton = hasWorkspaceContent || focusPreview ? <button type="button" className="agent-focus-toggle" aria-label={focusPreview ? "展开对话" : "展开作品区"}
     onClick={() => { if (focusPreview) chatPanel.current?.expand(); else chatPanel.current?.collapse(); setFocusPreview(!focusPreview); }}>
     {focusPreview ? <PanelLeftOpen /> : <Maximize2 />}{focusPreview ? "展开对话" : "聚焦审片"}</button> : null;
@@ -2431,7 +2690,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     || sendingNow
     || Boolean(openBatchId)
     || Boolean(inspectedRun)
-    || Boolean(selection);
+    || Boolean(selection)
+    || Boolean(activeEditJob);
   const prepareSimulatedProposal = (artifact: ArtifactHead, revisionId: string) => {
     if (currentDraft.text.trim()) { setActionError("输入框还有草稿，请先处理这条消息，再准备制作提案。"); return; }
     updateDraft({ text: "按这份准备制作提案，先不要开始", targetArtifactId: artifact.id, targetRevisionId: revisionId, proposalId: null, proposalDigest: null });
@@ -2482,12 +2742,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       <button type="button" ref={chatToggle} aria-label={page === "chat" && compactWork ? (chatDrawer ? "收起对话" : chatUnread ? "展开对话（有新回复）" : "展开对话") : page === "chat" ? (sidebarHidden || focusPreview ? "展开会话列表" : "收起会话列表") : "返回当前对话"} title={page === "chat" ? "会话列表" : "返回当前对话"}
         aria-current={page === "chat" ? "page" : undefined} aria-expanded={compactWork ? chatDrawer : !sidebarHidden && !focusPreview}
         onClick={() => { if (page === "chat" && compactWork) { if (chatDrawer) closeChat(); else showChat(); } else if (page !== "chat" || focusPreview) { setPage("chat"); chatPanel.current?.expand(); setFocusPreview(false); } else toggleSidebar(chatToggle.current); }}>{page === "chat" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<MessageSquare />{chatUnread && chatHidden ? <span className="agent-rail-dot" aria-hidden="true" /> : null}<span className="agent-rail-label">对话</span></button>
-      <button type="button" aria-label="打开作品库" title="作品库" aria-current={page === "library" ? "page" : undefined} onClick={() => setPage("library")}>{page === "library" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Film /><span className="agent-rail-label">作品库</span></button>
-      <div className="agent-rail-bottom">{canManage ? <><button type="button" aria-label="打开模型配置" title="模型配置" aria-current={page === "models" ? "page" : undefined} onClick={() => setPage("models")}>{page === "models" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Cpu /><span className="agent-rail-label">模型</span></button>
-        <button type="button" aria-label="打开免费服务" title="免费服务" aria-current={page === "services" ? "page" : undefined} onClick={() => setPage("services")}>{page === "services" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<PlugZap /><span className="agent-rail-label">免费服务</span></button>
-        <button type="button" aria-label="打开 Skill 管理" title="Skill 管理" aria-current={page === "skills" ? "page" : undefined} onClick={() => setPage("skills")}>{page === "skills" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Sparkles /><span className="agent-rail-label">技能</span></button></> : null}
+      <button type="button" aria-label="打开作品库" title="作品库" aria-current={page === "library" ? "page" : undefined} onPointerEnter={preloadWorkLibrary} onFocus={preloadWorkLibrary} onTouchStart={preloadWorkLibrary} onClick={() => setPage("library")}>{page === "library" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Film /><span className="agent-rail-label">作品库</span></button>
+      <div className="agent-rail-bottom">{canManage ? <><button type="button" aria-label="打开模型配置" title="模型配置" aria-current={page === "models" ? "page" : undefined} onPointerEnter={preloadFrameSettings} onFocus={preloadFrameSettings} onTouchStart={preloadFrameSettings} onClick={() => setPage("models")}>{page === "models" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Cpu /><span className="agent-rail-label">模型</span></button>
+        <button type="button" aria-label="打开免费服务" title="免费服务" aria-current={page === "services" ? "page" : undefined} onPointerEnter={preloadFrameSettings} onFocus={preloadFrameSettings} onTouchStart={preloadFrameSettings} onClick={() => setPage("services")}>{page === "services" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<PlugZap /><span className="agent-rail-label">免费服务</span></button>
+        <button type="button" aria-label="打开 Skill 管理" title="Skill 管理" aria-current={page === "skills" ? "page" : undefined} onPointerEnter={preloadFrameSettings} onFocus={preloadFrameSettings} onTouchStart={preloadFrameSettings} onClick={() => setPage("skills")}>{page === "skills" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<Sparkles /><span className="agent-rail-label">技能</span></button></> : null}
         <button type="button" className="agent-theme-toggle" aria-label={theme === "dark" ? "切换到亮色模式" : "切换到深色模式"} title={theme === "dark" ? "切换到亮色模式" : "切换到深色模式"} onClick={toggleTheme}>{theme === "dark" ? <Sun /> : <Moon />}<span className="agent-rail-label">{theme === "dark" ? "亮色" : "暗房"}</span></button>
-        <button type="button" aria-label="打开个人设置" title="个人设置" aria-current={page === "profile" ? "page" : undefined} onClick={() => setPage("profile")}>{page === "profile" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<UserRound /><span className="agent-rail-label">我的</span></button></div>
+        <button type="button" aria-label="打开个人设置" title="个人设置" aria-current={page === "profile" ? "page" : undefined} onPointerEnter={preloadFrameSettings} onFocus={preloadFrameSettings} onTouchStart={preloadFrameSettings} onClick={() => setPage("profile")}>{page === "profile" ? <span className="agent-rail-pill" aria-hidden="true" /> : null}<UserRound /><span className="agent-rail-label">我的</span></button></div>
     </nav>
     <aside className="agent-side">
       <div className="agent-brand"><span className="agent-brand-mark">F</span><div><span className="agent-brand-name">帧间 <em>Frame</em></span><span className="agent-brand-caption">AI VIDEO STUDIO</span></div></div>
@@ -2519,7 +2779,31 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     </aside>
     <main className="agent-frame">
 
-      {settingsVisited ? <Suspense fallback={null}><FrameSettings budget={budget?.value ?? null} budgetIssue={budget?.issue ?? ''} onBudgetRetry={() => setBudgetAttempt(n => n + 1)} onStorageCleaned={invalidateArchivedMedia} page={page} bootstrap={bootstrap} conversations={conversations} onConversation={openConversation} onPage={setPage} onLogout={handleLogout} onCatalogRefresh={refreshBootstrap} onSkillMutationChange={setSkillMutation} onLibraryBringIn={bringLibraryPicks} libraryBringTarget={conversationId ? "current" : "new"} /></Suspense> : null}
+      <FrameSettingsHost
+        page={page}
+        canManage={canManage}
+        storageOwner={storageOwner}
+        budget={budget?.value ?? null}
+        budgetIssue={budget?.issue ?? ""}
+        onBudgetRetry={() => setBudgetAttempt(n => n + 1)}
+        onStorageCleaned={invalidateArchivedMedia}
+        bootstrap={bootstrap}
+        bootstrapError={bootError}
+        onBootstrapRetry={() => {
+          setBootError("");
+          void refreshBootstrap().catch(error => {
+            if (mounted.current) setBootError(error instanceof Error ? error.message : "无法连接工作台服务。");
+          });
+        }}
+        conversations={conversations}
+        onConversation={openConversation}
+        onPage={setPage}
+        onLogout={handleLogout}
+        onCatalogRefresh={refreshBootstrap}
+        onSkillMutationChange={setSkillMutation}
+        onLibraryBringIn={bringLibraryPicks}
+        libraryBringTarget={conversationId ? "current" : "new"}
+      />
       <div ref={chatWorkspace} className="agent-chat-workspace" hidden={page !== "chat"}>
       {connectionState ? <div role="status" className="agent-connection-state">{connectionState}<button type="button" onClick={() => conversationId && void refreshSnapshot(conversationId, true)}>重新连接</button></div> : null}
       {bootError ? <div className="agent-action-error" role="alert"><span>{bootError}</span><button type="button" onClick={() => {
@@ -2548,8 +2832,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {view.olderCursor ? <button className="agent-load-older" type="button" onClick={() => void loadOlder()}>加载更早的消息</button> : null}
               {!sortedMessages.length ? (conversationLoading ? <ConversationSkeleton /> : <FrameWelcome simulated={isSimulated} onChoose={text => { updateDraftText(text); composerInput.current?.focus(); }} />) : null}
               {historyRows}
-              {conversationId && view.works.some(work => work.editJobId) && !view.windowAnchor && <Suspense fallback={null}><EditSuggestions key={conversationId} conversation={conversationId} onStatus={setEditStatus}
-                revision={view.works.filter(work => work.editJobId).map(work => `${work.id}:${work.revision}`).join(",")} artifacts={view.artifacts} revisions={revisionCache} runs={view.runs} openArtifact={openArtifact} openRun={openRun} /></Suspense>}
+              {conversationId && hasEditWorks && !view.windowAnchor && <Suspense fallback={null}><EditSummaryList
+                session={editSession}
+                works={view.works}
+                artifacts={view.artifacts}
+                revisions={revisionCache}
+                runs={view.runs}
+                referenceErrors={referenceErrors}
+                finishedFeedback={finishedVideoFeedback}
+                onOpenJob={openEditJob}
+                onPlayFinished={job => void playFinishedVideo(job)}
+                onSelectCandidate={selectFinishedCandidate}
+                onOpenRun={runId => void openRun(runId)}
+                onContinueModify={job => void continueEditModify(job)}
+              /></Suspense>}
               {visibleContextNote ? <div className="agent-context-note" role="status" data-phase={visibleContextNote.phase} data-testid="context-status">{contextNoteText}</div> : null}
               {visibleDrafts.map(visibleDraft => <div key={visibleDraft.draftId} className="agent-message assistant draft" data-testid="artifact-draft" aria-live="polite">
                 <span className="agent-assistant-avatar">F</span>
@@ -2666,7 +2962,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   if (canSend && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
                 }} placeholder="输入创作想法，或键入 / 快速指定 Skill…" aria-label="消息输入" aria-describedby="agent-composer-hint" />
                 <div className="agent-composer-tools"><label className="agent-skill-selector"><Sparkles /><select aria-label="指定 Skill" disabled={!!transition || !!currentDraft.proposalId || Boolean(skillMutation)} value={skillId ?? ""} onChange={event => { setSkillId(event.target.value || null); setSkillNotice(""); }}><option value="">Skill · 自动选择</option>{bootstrap?.skills.map(skill => <option key={skill.id} value={skill.id}>{skill.name}</option>)}</select></label>
-                  <div className="agent-composer-pickers"><button type="button" className="agent-library-picker-trigger" aria-label="从作品库选择" title="从作品库选择素材或制作文件" disabled={!!transition || Boolean(skillMutation)} ref={libraryPickerTrigger} onClick={() => { setSkillNotice(""); setLibraryPickerOpen(true); }}><Film aria-hidden="true" />作品库</button>
+                  <div className="agent-composer-pickers"><button type="button" className="agent-library-picker-trigger" aria-label="从作品库选择" title="从作品库选择素材或制作文件" disabled={!!transition || Boolean(skillMutation)} ref={libraryPickerTrigger} onPointerEnter={preloadWorkLibrary} onFocus={preloadWorkLibrary} onTouchStart={preloadWorkLibrary} onClick={() => { setSkillNotice(""); setLibraryPickerOpen(true); }}><Film aria-hidden="true" />作品库</button>
                   <input key={`choose-${composerToken}-${routeToken}`} type="file" ref={filePicker} hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav" aria-label="选择本地素材"
                     onChange={event => { if (event.target.files) attachFiles(Array.from(event.target.files)); event.target.value = ""; }} />
                   <input key={`recover-${composerToken}-${routeToken}`} type="file" ref={recoveryFilePicker} hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav" aria-label="选择原文件继续上传"
@@ -2706,11 +3002,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     .join(" · ")}`;
                   return <div className="agent-composer-default-models" aria-label="当前配置默认模型">
                     <span className="agent-composer-models-summary" title={defaultModelsSummary}>{defaultModelsSummary}</span>
-                    {canManage ? <button type="button" className="agent-text-link agent-composer-models-link" onClick={() => setPage("models")}>模型配置</button> : null}
+                    {canManage ? <button type="button" className="agent-text-link agent-composer-models-link" onPointerEnter={preloadFrameSettings} onFocus={preloadFrameSettings} onTouchStart={preloadFrameSettings} onClick={() => setPage("models")}>模型配置</button> : null}
                   </div>;
                 })() : null}
                 <span id="agent-composer-hint" className="agent-composer-hint">{choices === null ? "无法读取附件草稿 · 请恢复浏览器本地存储后重试" : hasPendingRecovery ? "有待核对的上传素材 · 选择原文件继续或移除后发送 · Shift + Enter 换行" : onlyUploadingPending ? (autoSendArmed ? "素材上传完成后自动发送 · Shift + Enter 换行" : "素材上传中 · Enter 传完后自动发送 · Shift + Enter 换行") : `Enter ${view.activeRequestId ? "排队发送" : "发送"} · Shift + Enter 换行`}</span>
-              </div> : <div id="agent-composer-hint" className="agent-config-note" role="status">{canManage ? <>可以先写草稿，发送前请<button className="agent-text-link" type="button" onClick={() => setPage("models")}>配置文本模型</button>。</> : bootstrap ? "可以先写草稿，请联系管理员配置文本模型后发送。" : "可以先写草稿。"}</div>}
+              </div> : <div id="agent-composer-hint" className="agent-config-note" role="status">{canManage ? <>可以先写草稿，发送前请<button className="agent-text-link" type="button" onPointerEnter={preloadFrameSettings} onFocus={preloadFrameSettings} onTouchStart={preloadFrameSettings} onClick={() => setPage("models")}>配置文本模型</button>。</> : bootstrap ? "可以先写草稿，请联系管理员配置文本模型后发送。" : "可以先写草稿。"}</div>}
               {!transition && pendingForComposer && !sendingNow ? <button type="button" className="agent-retry-send" onClick={() => void sendMessage("new", true)}>重试上次发送（保留原请求）</button> : null}
             </footer>
           </section>
@@ -2807,6 +3103,17 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onRebindProposal={rebindProposal}
               onReplyProposal={replyToProposal}
               onOpenModelsSettings={canManage ? openModelsSettings : undefined}
+              editSession={editSession}
+              activeEditJob={activeEditJob}
+              finishedVideoFeedback={finishedVideoFeedback}
+              narrow={narrow}
+              onCloseEdit={closeEditJob}
+              onOpenEditJob={openEditJob}
+              onPlayEditFinished={job => void playFinishedVideo(job)}
+              onSelectFinishedCandidate={selectFinishedCandidate}
+              onContinueEditModify={job => void continueEditModify(job)}
+              onOpenFinishedRecut={job => void openFinishedRecut(job)}
+              autoExpandRemixRevisionId={autoExpandRemixRevisionId}
             /></Suspense> : <>
               <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{focusButton}</div>
               <div className="agent-workspace-scroll">{emptyStage}</div>
