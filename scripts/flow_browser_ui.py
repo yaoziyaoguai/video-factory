@@ -2295,10 +2295,10 @@ class OfficialFlowUiDriver:
             )
 
         acct_btn = _find_acct_btn(snap)
-        if acct_btn is None:
+        if acct_btn is None and not (refresh_before_click and _is_flow_music_snap(snap)):
             return None, snap
         if refresh_before_click:
-            # 下载等页面交互后会改变无障碍树索引，点击账号按钮前先刷新一次快照避免误点。
+            # 音乐下载菜单遮住账户入口，关闭后才能找到按钮和当前索引。
             snap = self._snapshot(not_submitted=not_submitted)
             direct_bal = _extract_observed_balance(snap)
             if direct_bal is not None:
@@ -3848,7 +3848,12 @@ class OfficialFlowUiDriver:
         if req.channel == "flow_music" and meta_record and meta_record.get("music_title"):
             if self._music_page(snap) != meta_record.get("music_page"):
                 return UiTaskResult(state="unknown", task_id=bound_id, not_submitted=False)
-            song, snap = self._music_take_download(snap, meta_record["music_title"], meta_record["requested_format"])
+            title = meta_record["music_title"]
+            if any(text in (f'Creating "{title}"...', f"Generating {title}...") for text in snap["texts"]):
+                return UiTaskResult(
+                    state="submitted", task_id=bound_id, observed_balance_before=obs_before, not_submitted=False,
+                )
+            song, snap = self._music_take_download(snap, title, meta_record["requested_format"])
             c_status = {"state": "succeeded", "download_controls": [song]} if song else None
         if c_status is None:
             # 历史查询看到的页面告警可能来自其他提交。

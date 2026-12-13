@@ -231,6 +231,7 @@ describe("Google Flow 网页连接、双会员积分确认卡与音视频回放�
     expect(note).toHaveTextContent("账户余额 30650");
     expect(note).not.toHaveTextContent("总价");
     expect(member.container.textContent).not.toContain("null");
+    expect(member.container.textContent).toContain("目标 30 秒（可能返回完整曲目）");
     expect(screen.getByRole("button", { name: "接受音乐扣点未知并开始制作" })).toBeEnabled();
     member.unmount();
     // 纯 Flow 提案不再在首行显示误导性的 ¥0.00 人民币报价头条
@@ -445,6 +446,14 @@ describe("Google Flow 网页连接、双会员积分确认卡与音视频回放�
     delete run.operations[1]!.usage!.observedBalanceDelta;
     const unknown = render(<RunCard run={run} onCancel={() => {}} onOpen={() => {}} simulated={false} />);
     expect(unknown.container.textContent).toContain("确认总报价 10 Flow Music 积分 · 实扣未知 · 余额差未采集");
+    const music = run.operations[1]!.usage!;
+    music.flow!.creditsQuoted = null;
+    delete music.estimatedExternalAmount;
+    music.mediaDurationMs = 169557;
+    music.observedBalanceDelta = 0;
+    const fullSong = render(<RunCard run={run} onCancel={() => {}} onOpen={() => {}} simulated={false} />);
+    expect(fullSong.container.textContent).toContain("实际时长 169.6 秒");
+    expect(fullSong.container.textContent).toContain("确认时未标价 · 实扣未知 · 观测余额差 0 Flow Music 积分");
 
     const videoEl = screen.getByLabelText("视频预览") as HTMLVideoElement;
     expect(videoEl.tagName).toBe("VIDEO");

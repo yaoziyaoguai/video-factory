@@ -1088,6 +1088,21 @@ def resolve_runtime_strategy(
     }
 
 
+class ShotTransformerPolicy:
+    """只保留本镜两阶段复用的主权重，给文本编码器和解码器留出内存。"""
+
+    def __init__(self, transformer: pathlib.Path, placement: Any, discard: Any) -> None:
+        self.transformer = transformer.resolve()
+        self.active = placement
+        self.discard = discard
+
+    def placement(self, spec: Any) -> Any:
+        clean = getattr(spec, "clean", None)
+        if clean is not None and clean.load_mapping.paths == (self.transformer,):
+            return self.active
+        return self.discard.placement(spec)
+
+
 def make_counting_registry(registry_cls: type[Any], placement_policy: Any) -> Any:
     """Tiny `ModelRegistry` subclass recording reuse evidence solely via public methods."""
 
@@ -1509,6 +1524,22 @@ class Ltx25PipelineSession:
             strategy["effective_offload"], str(prompt_enhancer_gemma_root or ""),
         )
         if self._pipeline is not None and self._bound_key == target_key:
+            # 复用已核实的同一组文件，后续镜头不能重复报告首镜下载与校验次数。
+            assert self._weight_report is not None
+            report = self._weight_report
+            self._weight_report = {
+                **report,
+                "cache_source": "drive_cache" if report["is_drive_cache"] else "ephemeral_warm",
+                "reused_count": report["required_count"],
+                "downloaded_count": 0,
+                "manifest_rebuilt": False,
+                "provenance_recovered_count": 0,
+                "digest_verified_count": 0,
+                "legacy_migrated_count": 0,
+                "full_sha256_scans": 0,
+                "quarantined_files": [],
+                "cleaned_staging_files": [],
+            }
             return 0, 0
         if self._pipeline is not None:
             self.close()
@@ -1532,6 +1563,24 @@ class Ltx25PipelineSession:
             if strategy["retention_mode"] == "cpu_pinned_active"
             else rt["NO_RETENTION_POLICY"]
         )
+        # 主权重约 39 GiB。CPU 分层模式本就分配这些缓冲，留到第二阶段可避免整份重读。
+        # 仅在有余量时启用，镜头结束就释放，不跨镜同时挤占 Gemma 所需内存。
+        transformer = weight_paths["transformer"]
+        available = float(self._hardware.get("host_ram_available_gib") or 0)
+        if (
+            strategy["retention_mode"] == "none"
+            and strategy["effective_offload"] == "cpu"
+            and quantization == "none"
+            and available >= 46
+            and transformer.stat().st_size / 2**30 + 7 <= available
+        ):
+            strategy["retention_mode"] = "shot_transformer"
+            strategy["retention_reason"] = "cpu_streaming_two_stages"
+            placement_policy = ShotTransformerPolicy(
+                transformer,
+                rt["Placement"](torch_mod.device("cpu"), pin_memory=True),
+                rt["NO_RETENTION_POLICY"],
+            )
         offload_map = {"none": rt["OffloadMode"].NONE, "cpu": rt["OffloadMode"].CPU, "disk": rt["OffloadMode"].DISK}
 
         t_l0 = time.monotonic()
@@ -1747,6 +1796,8 @@ class Ltx25PipelineSession:
                 rt["encode_media_segments"](wrapped, fps=fps, output_path=raw_mp4, video_chunks_number=None)
                 enc_wall_ms = (time.monotonic() - t_enc0) * 1000.0
         finally:
+            if self._strategy["retention_mode"] == "shot_transformer":
+                self._registry.clear()
             gc.collect()
             if torch_mod.cuda.is_available():
                 torch_mod.cuda.empty_cache()

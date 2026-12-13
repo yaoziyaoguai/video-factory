@@ -3771,6 +3771,41 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         ):
             self.assertIsNone(self.driver._music_take_download(song, title, "wav")[0])
 
+    def test_music_progress_and_balance_after_dismissing_download_menu(self) -> None:
+        from scripts.flow_browser_contract import UiQueryRequest
+
+        title = "Frame abcdef0123456789"
+        page = "flowmusic.app/session/example"
+        menu = dict(address_url=page, texts=[], cards=[], controls=[])
+        query = UiQueryRequest("att-music", "flow_music", "flow_music_credits", "flow-lyria",
+                               {"format": "mp3"}, None, self.root / "audio", {})
+        meta = {"music_page": page, "music_title": title, "requested_format": "mp3", "observed_balance_before": 100}
+        with (
+            mock.patch.object(self.driver, "_load_attempt_meta", return_value=meta),
+            mock.patch.object(self.driver, "_resolve_bound_card", return_value=(None, None)),
+            mock.patch.object(self.driver, "_navigate_to_channel") as navigate,
+        ):
+            for text in (f'Creating "{title}"...', f"Generating {title}..."):
+                navigate.return_value = dict(menu, texts=[text])
+                self.assertEqual(self.driver.query(query).state, "submitted")
+            navigate.return_value = dict(menu, texts=["Generating Frame 0123456789abcdef..."])
+            self.assertEqual(self.driver.query(query).state, "unknown")
+            navigate.return_value = dict(menu, address_url=page + "-other", texts=[f"Generating {title}..."])
+            self.assertEqual(self.driver.query(query).state, "unknown")
+
+        # 真机下载菜单只包含格式选项，关闭后账号按钮才重新进入可访问树。
+        settings = {"name": "Settings menu", "role": "button", "index": 7, "states": ["enabled"]}
+        composer = dict(menu, controls=[settings])
+        panel = dict(menu, controls=[{"role": "link", "name": "95 credits"}])
+        with (
+            mock.patch.object(self.driver, "_snapshot", side_effect=[composer, panel, composer]),
+            mock.patch.object(self.driver, "_click_control") as click,
+            mock.patch.object(self.driver, "_press_escape"),
+        ):
+            balance, _ = self.driver._read_balance_from_account_panel(menu, not_submitted=False, refresh_before_click=True)
+            self.assertEqual(balance, 95)
+            click.assert_called_once_with(settings, not_submitted=False)
+
     def test_music_quote_requires_price_on_generation_control(self) -> None:
         from scripts import flow_browser_ui as ui
 

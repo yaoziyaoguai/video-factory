@@ -96,6 +96,8 @@ python3 .agents/skills/colab-ltx-video/scripts/colab_ltx.py benchmark-compare
 
 首次运行在当前进程内加载固定版本的非 editable 包，并行拉取最多两个缺失权重。Colab CLI 的 exec 子进程预留 45 秒等待内核连接，分配仍禁止自动重发。网页原生通道使用独立 `colab-sessions.json` 状态库与 `submit / query / cancel / release-batch / preflight` 子命令，先落盘本地 `attemptId` 再申请 GPU，按 `.safetensors` 头部与精确字节长度 + `cache_manifest.json` 核验全部 5 个权重文件，并支持同一 `runId` 多镜头驻留内存热复用（`warm_memory`）。
 
+当 BF16 使用 CPU 分层加载、不能跨镜完整驻留，且可用内存至少 46 GiB 并比主权重多 7 GiB 时，worker 只在当前镜头的两轮采样间保留主权重。镜末清理，下一镜可以复用同一实例上的文件。只有实际跨镜命中已保留的张量才计作 `warm_memory`。
+
 ## 防重与 GPU 释放守则
 
 1. **禁止手写裸 `colab new` 而不包 `stop`**：一律经 `colab_ltx.py` 执行；脚本在 `try ... finally` 中确保无论成功、校验失败还是异常中断都执行 `colab stop -s <session>` 并复核 `colab sessions`。

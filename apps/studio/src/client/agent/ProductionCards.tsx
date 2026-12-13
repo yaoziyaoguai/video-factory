@@ -145,7 +145,8 @@ function operationSummary(op: OperationSpec): string {
     return [
       op.parameters.format.toUpperCase(),
       op.parameters.instrumental ? "纯音乐" : undefined,
-      op.parameters.durationSeconds !== undefined ? `${op.parameters.durationSeconds} 秒` : undefined,
+      op.parameters.durationSeconds !== undefined
+        ? `目标 ${op.parameters.durationSeconds} 秒（可能返回完整曲目）` : undefined,
       outputCount > 1 ? `页面产出 ${outputCount} 首（取 1 首入库）` : "单次产出 1 首",
     ].filter(Boolean).join(" · ");
   }
@@ -590,7 +591,7 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
       Flow 视频积分余额不足（需 {flowVideoCredits}，当前余额 {flowVideoBalance}）。
     </p> : null}
     {flowMusicOps.length > 0 ? <p className={`agent-model-note agent-flow-music-quote-note${pureFlowProposal ? " agent-proposal-price-headline" : ""}`}>
-      {unpricedCount ? <>Flow Music 会员未标价，本次扣点未知。{unpricedCount} 项各提交一次，完成后核对余额差。
+      {unpricedCount ? <>Flow Music 会员未标价，本次扣点未知。{unpricedCount === 1 ? "仅提交一次" : `${unpricedCount} 项各提交一次`}，完成后核对余额差。
         {unpricedCount < flowMusicOps.length ? `另有已标价项目合计 ${flowMusicCredits} 积分。` : ""}</>
         : <>Flow Music {simulated ? "模拟" : "实时"}总价：{flowMusicCredits} Flow Music 积分（页面产出 {flowMusicOutputs} 首）</>}
       {flowMusicBalance !== undefined ? ` · 账户余额 ${flowMusicBalance} 积分` : ""}
@@ -1188,7 +1189,7 @@ function FlowRunEvidence({ run }: { run: Run }) {
         ? `观测余额差 ${usage.observedBalanceDelta} ${unitLabel}`
         : terminal ? "余额差未采集" : null;
       const media = usage.mediaDurationMs !== undefined
-        ? `${(usage.mediaDurationMs / 1000).toFixed(1)} 秒${usage.resolution ? ` · ${usage.resolution}` : ""}`
+        ? `${op.kind === "music" ? "实际时长 " : ""}${(usage.mediaDurationMs / 1000).toFixed(1)} 秒${usage.resolution ? ` · ${usage.resolution}` : ""}`
         : null;
       const receipt = usage.providerReceiptId ? `回执 ${usage.providerReceiptId}` : null;
       return <div key={op.operationId}>

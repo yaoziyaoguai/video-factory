@@ -997,6 +997,47 @@ class Ltx25RemoteWorkerAcceptanceTest(unittest.TestCase):
         self.assertNotEqual(m2["cache_source"], "warm_memory")
         self.assertEqual(m2["cache_source"], "ephemeral_warm")
 
+    def test_only_transformer_retained_within_shot_and_next_shot_reports_local_hits(self) -> None:
+        cache = self.root / "cold_then_reuse"
+        paths, digests = populate_valid_ltx25_cache(cache, vae_variant="diff")
+        rt, trace = make_fake_v163_runtime()
+
+        def initially_cold(cdir, **kwargs):
+            _, report = make_fixture_weight_verifier(digests)(cdir, **kwargs)
+            return paths, {**report, "cache_source": "ephemeral_download", "downloaded_count": len(paths), "reused_count": 0}
+
+        hw = {"cuda_available": True, "gpu_name": "NVIDIA L4", "vram_gb": 22.5, "sm_capability": "8.9",
+              "host_ram_total_gib": 52.96, "host_ram_available_gib": 50.73}
+        session = WORKER.Ltx25PipelineSession(
+            warm_reuse=True, runtime_loader=lambda: rt, env_installer=lambda: make_all_pinned_versions(),
+            weight_verifier=initially_cold, hardware_detector=lambda _: hw,
+        )
+        cfg = {
+            "remote_first_frame": str(self.first_frame), "prompt": "Steam rising from coffee", "cache_dir": str(cache),
+            "gen_width": 1280, "gen_height": 704, "num_frames": 121, "fps": 24.0,
+            "quantization": "none", "vae_variant": "diff", "offload": "auto", "exact_16_9_crop": False,
+        }
+        try:
+            first = session.execute_shot({**cfg, "remote_job_dir": str(self.root / "cold")})
+            second = session.execute_shot({**cfg, "remote_job_dir": str(self.root / "warm")})
+            self.assertEqual(trace["registry_clear_calls"], 2)
+        finally:
+            session.close()
+        self.assertEqual(trace["pipeline_inits"], 1)
+        self.assertEqual(first["cache_source"], "ephemeral_download")
+        self.assertEqual(first["weight_cache_report"]["downloaded_count"], len(paths))
+        self.assertEqual(second["cache_source"], "ephemeral_warm")
+        self.assertEqual(second["weight_cache_report"]["downloaded_count"], 0)
+        self.assertEqual(second["weight_cache_report"]["reused_count"], len(paths))
+        self.assertFalse(second["memory_reuse_evidence"]["proved_memory_reuse"])
+        policy = trace["placement_policies"][0]
+        self.assertIsInstance(policy, WORKER.ShotTransformerPolicy)
+        for role, path in paths.items():
+            clean = types.SimpleNamespace(load_mapping=types.SimpleNamespace(paths=(path.resolve(),)))
+            spec = types.SimpleNamespace(clean=clean)
+            self.assertEqual(policy.placement(spec).pin_memory, role == "transformer")
+            self.assertIsNone(policy.placement(clean).device)
+
     def test_05_missing_required_assets_and_invalid_configs_fail_fast(self) -> None:
         # 1) Missing weight file with no HF token fails explicitly
         empty_cache = self.root / "empty_cache"
