@@ -227,6 +227,19 @@ class BatchLifecycleTest(unittest.TestCase):
             self.assertEqual(self.ledger.get("att-batch-1")["status"], "batch_enqueuing")
             self.assertEqual(self.submit()["state"], "unknown")
             self.assertEqual(colab.cmd_query(shot)["state"], "running")
+            original_run = self.driver.run
+
+            def delayed_exit_probe(args, **kwargs):
+                if args[0] == "download" and args[-2].endswith("daemon_exit.json"):
+                    raise colab.ColabCommandError(args, 124, "", "", timed_out=True)
+                if args[0] == "download" and args[-2].endswith("status.json"):
+                    pathlib.Path(args[-1]).write_text(json.dumps({"state": "running"}))
+                    return completed()
+                return original_run(args, **kwargs)
+
+            with patch.object(self.driver, "run", side_effect=delayed_exit_probe):
+                self.assertEqual(colab.cmd_query(shot)["state"], "running")
+                self.assertEqual(self.driver.stops, [])
         finally:
             if self.driver.daemon_pid is not None:
                 os.kill(self.driver.daemon_pid, signal.SIGKILL)
@@ -375,6 +388,16 @@ class ColabWebExecutorTest(unittest.TestCase):
 
     def submit_args(self, *args: str):
         return self.parser.parse_args(["submit", "--attempt-id", "att-fake", "--first-frame", "ignore.png", "--prompt", "fixture", *args])
+
+    def test_exec_allows_slow_handshake_without_widening_assignment_retries(self) -> None:
+        driver = colab.ColabCliDriver(colab_bin="colab")
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            colab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+        ) as run:
+            driver.run(["exec", "-s", "fixture", "print(1)"])
+            self.assertEqual(run.call_args.kwargs["env"]["REQUEST_TIMEOUT"], "45")
+            driver.run(["new", "-s", "fixture"], extra_env={"COLAB_CLI_ASSIGN_RETRIES":"0"})
+            self.assertEqual(run.call_args.kwargs["env"], {"COLAB_CLI_ASSIGN_RETRIES":"0"})
 
     def test_default_and_explicit_selection(self) -> None:
         default = self.submit_args()

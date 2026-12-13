@@ -1,6 +1,8 @@
 # Frame v1 的行为约定
 
-本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.65**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.66**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+
+**0.1.66 会员音乐未标价。** 仅 Flow Music 会员在可核对正余额且生成按钮未标价时，允许一次操作的提案显式携带 `credits: null` 和 `maxCredits: null`。提案须显示扣点未知，确认后单次提交。报价模式发生变化需重做提案。执行证据 `creditsQuoted: null` 时不填预估金额，账户差额单列，不当作逐笔实扣。视频仍必须有数字报价。
 
 **0.1.65 选段、试听和复用。** `requirements` 修改核对事项，`choose` 选择目标版、保全版或按新字幕更新依据，`canvas` 修改画幅。都要携带当前任务版本、计划和字幕引用。原始 `targetMs` 不变。服务端重算保全候选，只有主动选择并成功升版后才可用相应 `budgetMs`。候选证据按源槽和原片半开区间定位，`coverage` 的 review 只表示待核对。金额、批准状态与有冲突的事项需在本版确认中提交 `reviewed: true`。缺项先恢复或调整要求。已提交任务的 `confirmedReview` 记录本次显式回听声明，缺省不推定用户核实过，重开时清除。确认时服务端重新校验依赖和投影，探测结束后在同一事务再次核对修订。重复命令只返回原回执，换内容会冲突。
 

@@ -1,6 +1,8 @@
 # Frame Agent v1 接口索引
 
-工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.65**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
+工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.66**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
+
+**0.1.66 会员音乐未标价。** 仅 Flow Music 会员在可核对正余额且生成按钮未标价时，允许一次操作的提案显式携带 `credits: null` 和 `maxCredits: null`。提案须显示扣点未知，确认后单次提交。报价模式发生变化需重做提案。执行证据 `creditsQuoted: null` 时不填预估金额，账户差额单列，不当作逐笔实扣。视频仍必须有数字报价。
 
 | 文件 | 用途 |
 | --- | --- |

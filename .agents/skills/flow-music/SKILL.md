@@ -15,7 +15,7 @@ description: >-
 > **Frame 云端正式入口与持久会话边界**
 > - **Mac 关机独立运行（正式网页入口）**：Frame 主站通过只读挂载的本机受限 Unix Domain Socket（`AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock`）调用北京隔离 Linux 浏览器侧车（[flow-browser.md](../../../docker/flow-browser.md)、[flow_browser_api.py](../../../scripts/flow_browser_api.py)、[flow_browser_ui.py](../../../scripts/flow_browser_ui.py)），固定非 root `1002:1002`、`0700` `cloud-1` 持久 profile、正常 Chromium sandbox、会话 D-Bus + `gnome-keyring` 加密密钥环、零公网/TCP 端口、零 CDP。
 > - **登录不会随 Mac 退出**：远端 Chromium 在北京侧车内常驻运行；关闭 Mac 屏幕共享或断开 SSH 不会中止远端浏览器，容器停机时通过 `SIGHUP` 正常刷盘退出。仅在首次登录、首次按 [Google 官方帮助](https://support.google.com/flow/answer/17083868?hl=en) 勾选启用 **Google One benefits**，或页面返回 `AUTH_REQUIRED` 时，才需通过 [flow_browser_login.sh](../../../scripts/flow_browser_login.sh) `attach`/`detach` 或 `北京-Flow-登录.command` 临时接入现有窗口。
-> - **真实 Lyria 模型与整次操作实价（严禁月度套餐约数折算）**：严禁调用旧 `studiowright` 私有 `/__api/*` / `batchexecute` RPC 或双账号轮转。必须在 `https://www.flowmusic.app/` 可见界面核实当前 `Lyria` 模型与整次点击真实总积分（`flow_music_credits`，与视频积分严格独立；若页面一次固定产出多份则如实返回份数与总价，严禁用套餐“约 6000 首”除算单价，无明确总价时返回 `QUOTE_UNAVAILABLE`）。
+> - 在可见网页核实 Lyria 模型、会员和当前音乐积分。若生成按钮明确给价，确认后按总价上限执行。严禁将套餐估算当成单次价格，不调用私有 RPC 或轮转多个账号。
 
 ---
 
@@ -25,9 +25,9 @@ description: >-
 
 1. **Frame 网页直接发起（常态零人工介入）**：
    - 在已配置 `AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock` 的 Frame 网页对话中直接发起独立配乐生成（`wav` 或 `mp3`，不走旁白字幕通道）；
-   - 用户在确认卡批准实时 `flow_music_credits` 总价与产出份数后，侧车在点击前原子落盘 `attemptId`，同账号与视频渠道严格串行，仅从原回执卡下载选定曲目，经 `ffprobe` 混音可用性与 SHA-256 校验后自动入库 `ProductionBlobs`；断线轮询只查 `GET /tasks/{attemptId}`，绝不双扣。
-   - 只有官方网页显示本次操作总价时，Frame 才能创建提案。`MEMBER` 仅表示会员身份，套餐估算和事后余额差均不能作为下次报价。
-   - 若页面未显示总价，只有用户单独明确授权一次金额未知的原生网页试曲时，才可执行该次试曲。下载音频后，可通过常规外部音频上传将其导入同一 Frame 对话，来源显示为 `user_upload`。后续订单须重新核价并取得授权。
+   - 用户批准本次报价或明确接受本次未知扣点后，侧车在点击前记录 `attemptId`，同账号串行执行。断线轮询只查原任务。音频经格式检查和摘要校验后回传。
+   - 会员 Compose 未标价时，仅允许正余额、裸 Generate 按钮和一次生成。提案页显示扣点未知。若会员状态、余额或模型无法核实，停止提交。
+   - 已生成的曲目通过同会话唯一标题匹配。后续订单重新核对并确认。余额差只能作为观测值。
 2. **仅在首次启用权益或 `AUTH_REQUIRED` 时按需私有接入/断开**：
    ```bash
    # 首次部署初始化宿主机密钥环（已有密钥原样保留，绝不覆盖）

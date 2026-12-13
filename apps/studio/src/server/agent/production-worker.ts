@@ -11,7 +11,7 @@ import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js"
 import { ProductionBlobs, type BlobRow } from "./production-blobs.js";
 import type { ProductionCrashHook } from "./production-service.js";
 import { aggregateSources, mergeSources, recordBlobSources } from "./material-store.js";
-import { attemptOutput, attemptsFor, finances, heldLocalAttemptRuns, mergeBilling, operationsFor, operationOutputRevision, quoteMinor, runRow, snapshotFor, terminal, toRun, type AttemptRow, type OperationRow, type RunRow } from "./production-store.js";
+import { attemptOutput, attemptsFor, finances, heldLocalAttemptRuns, mergeAttemptUsage, mergeBilling, operationsFor, operationOutputRevision, quoteMinor, runRow, snapshotFor, terminal, toRun, type AttemptRow, type OperationRow, type RunRow } from "./production-store.js";
 import { issueSubmitPermit } from "./submit-permit.js";
 import { getWorkRow, parseCreationState, setReviewItemDraft, setVideoOutput, type WorkRow } from "./creative-work.js";
 import { parseEdgeAttemptDub } from "./edge-speech.js";
@@ -438,7 +438,7 @@ export class ProductionWorker {
       }
       this.db.prepare("UPDATE production_attempts SET phase='observed',state=?,provider_task_id=COALESCE(provider_task_id,?) WHERE id=?")
         .run(state, observation.providerTaskId, attempt.id);
-      if(observation.usage) this.db.prepare("UPDATE production_attempts SET usage_json=json_patch(COALESCE(usage_json,'{}'),?) WHERE id=?").run(canonicalJson(observation.usage),attempt.id);
+      if (observation.usage) mergeAttemptUsage(this.db, attempt.id, observation.usage);
       mergeBilling(this.db, attempt, observation.billing, op.kind === "render");
       if(op.kind!=="render")queueUnsettled(this.db,attempt.id,this.clock());
       if (state === "succeeded") this.db.prepare("UPDATE production_operations SET state='succeeded' WHERE run_id=? AND id=?").run(run.id, op.operationId);

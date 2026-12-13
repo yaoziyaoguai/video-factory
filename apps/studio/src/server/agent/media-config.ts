@@ -1189,7 +1189,7 @@ export function flowMusicCatalogEntry(profile: FlowMusicProfile, binding: ModelB
     validate: flowMusicValidator(profile), maxCreateAttempts: 1,
     quoteMinorFor: () => 0,
     outputDurationBoundMs: profile.music.durationSecondsMax * 1000,
-    estimateNote: "Flow Music 经北京云端浏览器执行，按官方页面实时会员积分（flow_music_credits）核算，与 Flow 视频积分严格独立，产出为独立音乐文件（不进入配音/旁白字幕通道），人民币 API 费用为 ¥0.00。",
+    estimateNote: "Flow Music 使用独立音乐积分（flow_music_credits）。会员页面未标价时须确认扣点未知，每项只提交一次，完成后核对余额差。",
   };
 }
 
@@ -1220,9 +1220,9 @@ export function flowMusicModelView(profile: FlowMusicProfile, binding: ModelBind
     binding, name: displayName, kind: "music",
     features: ["云端浏览器", "独立配乐（非配音）", "WAV / MP3", "flow_music_credits"],
     availability: "configured",
-    verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；准备提案时向真实官方页面实时核价（flow_music_credits，与视频积分独立），产出可播放与混音的独立音乐音频，不走旁白字幕。",
+    verificationNote: "从会员作曲页读取报价或核对会员余额。未标价时需要接受本次扣点未知。制作完成后可试听、下载和混音。",
     isDefault: false,
-    costSummary: "实时页面报价（flow_music_credits · 人民币 API ¥0.00）",
+    costSummary: "音乐积分独立核算，未标价时单独确认",
     externalUnit: "flow_music_credits",
     capabilitySummary: {
       formats: [...profile.music.formats] as ["wav" | "mp3", ...("wav" | "mp3")[]],

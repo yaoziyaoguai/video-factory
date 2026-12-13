@@ -512,7 +512,8 @@ function ProposalScope({
           <strong>{opTitle}</strong><span className="agent-operation-line">{operationSummary(op)}</span>
           <span className="agent-operation-line">
             {flowQuote
-              ? `本次${simulated ? "模拟" : "实时"}总价 ${flowQuote.credits} ${flowUnitLabel(flowQuote.unit)}（页面产出 ${flowQuote.outputCount} ${op.kind === "video" ? "条" : "首"}${flowQuote.outputCount > 1 ? "，取 1 份入库" : ""}） · 最多 ${op.maxCreateAttempts} 次`
+              ? flowQuote.credits === null ? "会员未标价 · 本次扣点未知 · 仅提交一次"
+              : `本次${simulated ? "模拟" : "实时"}总价 ${flowQuote.credits} ${flowUnitLabel(flowQuote.unit)}（页面产出 ${flowQuote.outputCount} ${op.kind === "video" ? "条" : "首"}${flowQuote.outputCount > 1 ? "，取 1 份入库" : ""}） · 最多 ${op.maxCreateAttempts} 次`
               : isFlowOp
               ? `实时积分报价缺失 · 最多 ${op.maxCreateAttempts} 次`
               : isColabOp
@@ -555,12 +556,13 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   const flowVideoOps = proposal.spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "video" }> => op.kind === "video" && op.externalQuote?.unit === "flow_video_credits",
   );
-  const flowVideoCredits = flowVideoOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
+  const flowVideoCredits = flowVideoOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
   const flowVideoOutputs = flowVideoOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
   const flowMusicOps = proposal.spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "music" }> => op.kind === "music" && op.externalQuote?.unit === "flow_music_credits",
   );
-  const flowMusicCredits = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
+  const unpricedCount = flowMusicOps.filter(op => op.externalQuote?.credits === null).length;
+  const flowMusicCredits = flowMusicOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
   const flowMusicOutputs = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
   const observedBalanceOf = (ops: readonly Extract<OperationSpec, { kind: "video" | "music" }>[]) => {
     const balances = ops.map(op => op.externalQuote?.observedBalance).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
@@ -588,7 +590,9 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
       Flow 视频积分余额不足（需 {flowVideoCredits}，当前余额 {flowVideoBalance}）。
     </p> : null}
     {flowMusicOps.length > 0 ? <p className={`agent-model-note agent-flow-music-quote-note${pureFlowProposal ? " agent-proposal-price-headline" : ""}`}>
-      Flow Music {simulated ? "模拟" : "实时"}总价：{flowMusicCredits} Flow Music 积分（页面产出 {flowMusicOutputs} 首）
+      {unpricedCount ? <>Flow Music 会员未标价，本次扣点未知。{unpricedCount} 项各提交一次，完成后核对余额差。
+        {unpricedCount < flowMusicOps.length ? `另有已标价项目合计 ${flowMusicCredits} 积分。` : ""}</>
+        : <>Flow Music {simulated ? "模拟" : "实时"}总价：{flowMusicCredits} Flow Music 积分（页面产出 {flowMusicOutputs} 首）</>}
       {flowMusicBalance !== undefined ? ` · 账户余额 ${flowMusicBalance} 积分` : ""}
     </p> : null}
     {flowMusicInsufficient ? <p className="agent-field-error agent-flow-balance-warning" role="alert">
@@ -777,6 +781,8 @@ export const ProposalCard = memo(function ProposalCard({
     ? "正在确认…"
     : needsInitialSelection
     ? "请先选择模型"
+    : mediaOps.some(op => op.kind === "music" && op.externalQuote?.credits === null)
+    ? "接受音乐扣点未知并开始制作"
     : hasPoolSnapshot && mediaOps.length > 0
     ? allMatchingDefault
       ? "使用默认模型并开始制作"
@@ -857,7 +863,7 @@ export const ProposalCard = memo(function ProposalCard({
                 (op.kind === "video" || op.kind === "music") && Boolean(op.externalQuote),
             );
             const flowMissingQuoteCount = allFlowOpsOfKind.length - flowOps.length;
-            const flowCredits = flowOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
+            const flowCredits = flowOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
             const flowOutputs = flowOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
             const flowUnit = flowOps[0]?.externalQuote?.unit;
             const costParts: string[] = [];
@@ -870,7 +876,8 @@ export const ProposalCard = memo(function ProposalCard({
             }
             if (flowOps.length > 0 && flowUnit) {
               const unitNoun = kind === "video" ? "条" : "首";
-              costParts.push(`${flowCredits} ${flowUnitLabel(flowUnit)}（产出 ${flowOutputs} ${unitNoun}）`);
+              costParts.push(flowOps.some(op => op.externalQuote?.credits === null)
+                ? "音乐扣点未知" : `${flowCredits} ${flowUnitLabel(flowUnit)}（产出 ${flowOutputs} ${unitNoun}）`);
             }
             if (flowMissingQuoteCount > 0) {
               costParts.push("实时积分报价缺失");
@@ -1176,7 +1183,7 @@ function FlowRunEvidence({ run }: { run: Run }) {
       const channelLabel = flow?.channel === "flow_music" || unit === "flow_music_credits" ? "Flow Music" : "Flow 视频";
       const countLabel = flow ? `页面产出 ${flow.outputCount} ${flow.channel === "flow_music" ? "首" : "条"}` : null;
       // 已持久化的旧操作可能带有推算的 creditsSpent，当前协议没有逐单账单凭证。
-      const quoted = flow ? `确认总报价 ${flow.creditsQuoted} ${unitLabel}` : usage.estimatedExternalAmount !== undefined ? `估算 ${usage.estimatedExternalAmount} ${unitLabel}` : null;
+      const quoted = flow?.creditsQuoted === null ? "确认时未标价" : flow ? `确认总报价 ${flow.creditsQuoted} ${unitLabel}` : usage.estimatedExternalAmount !== undefined ? `估算 ${usage.estimatedExternalAmount} ${unitLabel}` : null;
       const delta = usage.observedBalanceDelta !== undefined
         ? `观测余额差 ${usage.observedBalanceDelta} ${unitLabel}`
         : terminal ? "余额差未采集" : null;

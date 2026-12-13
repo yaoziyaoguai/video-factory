@@ -102,7 +102,7 @@ class UiQuoteRequest:
 @dataclasses.dataclass(frozen=True)
 class UiQuoteResult:
     channel: str
-    credits: int | float
+    credits: int | float | None
     unit: str
     output_count: int
     parameters: dict[str, Any]
@@ -120,7 +120,7 @@ class UiSubmitRequest:
     parameters: dict[str, Any]
     output_count: int
     quote_id: str
-    max_credits: int | float
+    max_credits: int | float | None
     unit: str
     image_paths: tuple[tuple[str, pathlib.Path], ...]
     output_dir: pathlib.Path

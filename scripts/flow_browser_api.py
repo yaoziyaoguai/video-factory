@@ -127,7 +127,7 @@ ARTIFACT_CLEANUP_INTERVAL_SECONDS = 6 * 3600
 MAX_CONCURRENT_UDS_CONNECTIONS = 16
 UDS_REQUEST_TIMEOUT_SECONDS = 30
 
-QUOTES_SCHEMA = """
+QUOTES_TABLE = """
 CREATE TABLE IF NOT EXISTS flow_quotes (
     quote_id TEXT PRIMARY KEY,
     channel TEXT NOT NULL,
@@ -137,12 +137,14 @@ CREATE TABLE IF NOT EXISTS flow_quotes (
     parameters_json TEXT NOT NULL,
     input_digest TEXT NOT NULL,
     output_count INTEGER NOT NULL,
-    credits REAL NOT NULL,
+    credits REAL,
     observed_balance REAL,
     quoted_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     used_by_attempt_id TEXT
 );
+"""
+QUOTES_INDEX = """
 CREATE INDEX IF NOT EXISTS idx_flow_quotes_channel_quoted
     ON flow_quotes(channel, quoted_at DESC);
 """
@@ -364,7 +366,16 @@ class FlowBrowserApiService:
     def _init_quotes_table(self) -> None:
         conn = self._connect()
         try:
-            conn.executescript(QUOTES_SCHEMA)
+            conn.execute(QUOTES_TABLE)
+            # 旧表的 NOT NULL 无法表达会员未标价。保留旧报价、到期时间和已消费的幂等绑定。
+            conn.execute("BEGIN IMMEDIATE")
+            if any(r["name"] == "credits" and r["notnull"] for r in conn.execute("PRAGMA table_info(flow_quotes)")):
+                conn.execute("ALTER TABLE flow_quotes RENAME TO flow_quotes_priced")
+                conn.execute(QUOTES_TABLE)
+                conn.execute("INSERT INTO flow_quotes SELECT * FROM flow_quotes_priced")
+                conn.execute("DROP TABLE flow_quotes_priced")
+            conn.execute(QUOTES_INDEX)
+            conn.execute("COMMIT")
         finally:
             conn.close()
 
@@ -429,7 +440,10 @@ class FlowBrowserApiService:
 
         credits = _parse_finite_non_neg(result.credits)
         real_count = _parse_output_count(result.output_count)
-        if result.channel != channel or result.unit != expected_unit or credits is None or real_count is None:
+        observed_balance = _parse_finite_non_neg(result.observed_balance)
+        unpriced = (channel == "flow_music" and result.credits is None and real_count == output_count == 1
+                    and observed_balance is not None and observed_balance > 0)
+        if result.channel != channel or result.unit != expected_unit or (credits is None and not unpriced) or real_count is None:
             raise ApiHttpError(422, "QUOTE_UNAVAILABLE", state="quote_unavailable", not_submitted=True)
 
         now_iso = str(self.clock())
@@ -440,7 +454,6 @@ class FlowBrowserApiService:
             expires_dt = now_dt + dt.timedelta(seconds=self.quote_ttl_seconds)
         expires_iso = expires_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-        observed_balance = _parse_finite_non_neg(result.observed_balance)
         final_params = dict(parameters)
         if isinstance(result.parameters, dict):
             final_params.update(result.parameters)
@@ -478,7 +491,7 @@ class FlowBrowserApiService:
                     canonical_json(final_params),
                     input_digest,
                     real_count,
-                    float(credits),
+                    float(credits) if credits is not None else None,
                     float(observed_balance) if observed_balance is not None else None,
                     now_iso,
                     expires_iso,
@@ -527,7 +540,7 @@ class FlowBrowserApiService:
             or not prompt.strip()
             or len(prompt) > 20_000
             or not quote_id
-            or max_credits is None
+            or (max_credits is None and not (channel == "flow_music" and "maxCredits" in body and body["maxCredits"] is None))
         ):
             raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
         prompt = prompt.strip()
@@ -818,7 +831,7 @@ class FlowBrowserApiService:
         model_id: str,
         input_digest: str,
         output_count: int,
-        max_credits: int | float,
+        max_credits: int | float | None,
     ) -> dict[str, Any]:
         now_dt = _parse_iso_utc(str(self.clock())) or dt.datetime.now(dt.timezone.utc)
         conn = self._connect()
@@ -834,6 +847,7 @@ class FlowBrowserApiService:
                 or row["model_id"] != model_id
                 or row["input_digest"] != input_digest
                 or int(row["output_count"]) != output_count
+                or (row["credits"] is None) != (max_credits is None)
             ):
                 conn.execute("ROLLBACK")
                 raise ApiHttpError(422, "QUOTE_MISMATCH", not_submitted=True)
@@ -841,7 +855,7 @@ class FlowBrowserApiService:
             if expires_dt is None or expires_dt <= now_dt:
                 conn.execute("ROLLBACK")
                 raise ApiHttpError(422, "QUOTE_EXPIRED", not_submitted=True)
-            if float(row["credits"]) > float(max_credits):
+            if max_credits is not None and float(row["credits"]) > max_credits:
                 conn.execute("ROLLBACK")
                 raise ApiHttpError(422, "PRICE_EXCEEDED", not_submitted=True)
             used_by = row["used_by_attempt_id"]

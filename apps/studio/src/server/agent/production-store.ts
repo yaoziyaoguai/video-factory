@@ -73,6 +73,15 @@ export interface AttemptOutputRow {
   updated_at: string;
 }
 
+export function mergeAttemptUsage(db: AgentDatabase, attemptId: string, usage: ProviderUsage): void {
+  // SQLite json_patch 会删除值为 null 的键。音乐未标价是明确的事实，须保留给确认回执和重启恢复。
+  const merged = "json_patch(COALESCE(usage_json,'{}'),?)";
+  const expression = usage.flow?.creditsQuoted === null
+    ? `json_set(${merged}, '$.flow.creditsQuoted', NULL)`
+    : merged;
+  stmt(db, `UPDATE production_attempts SET usage_json=${expression} WHERE id=?`).run(canonicalJson(usage), attemptId);
+}
+
 export function completedUsage(db: AgentDatabase, attemptId: string): Pick<ExecutionObservation,"usage"> {
   const json=stmt(db,"SELECT usage_json FROM production_attempts WHERE id=?").pluck().get(attemptId) as string|null;
   return json ? {usage:JSON.parse(json)} : {};
@@ -90,7 +99,7 @@ export function recordAttemptOutput(
     exitCode?: number; exitKind?: "completed" | "failed" | "terminated"; detail?: string;
   },
 ): void {
-  if(patch.usage) stmt(db,"UPDATE production_attempts SET usage_json=json_patch(COALESCE(usage_json,'{}'),?) WHERE id=?").run(canonicalJson(patch.usage),attemptId);
+  if (patch.usage) mergeAttemptUsage(db, attemptId, patch.usage);
   stmt(db,
     `INSERT INTO production_attempt_outputs(attempt_id, provider_task_id, blob_id, digest, exit_code, exit_kind, detail, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)

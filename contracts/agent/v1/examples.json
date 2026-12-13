@@ -12135,5 +12135,69 @@
       "kind": "finalized_video",
       "blobId": "blob_other"
     }
+  },
+  {
+    "name": "会员单次音乐未标价",
+    "schema": "ExternalMembershipQuote",
+    "valid": true,
+    "value": {
+      "channel": "flow_music",
+      "quoteId": "fq-unpriced",
+      "credits": null,
+      "maxCredits": null,
+      "unit": "flow_music_credits",
+      "outputCount": 1,
+      "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "observedBalance": 30500,
+      "expiresAt": "2026-12-13T01:23:00Z"
+    }
+  },
+  {
+    "name": "未标价不得用于视频",
+    "schema": "ExternalMembershipQuote",
+    "valid": false,
+    "value": {
+      "channel": "flow_video",
+      "quoteId": "fq-unpriced",
+      "credits": null,
+      "maxCredits": null,
+      "unit": "flow_video_credits",
+      "outputCount": 1,
+      "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "observedBalance": 30500,
+      "expiresAt": "2026-12-13T01:23:00Z"
+    }
+  },
+  {
+    "name": "营造零价上限不合法",
+    "schema": "ExternalMembershipQuote",
+    "valid": false,
+    "value": {
+      "channel": "flow_music",
+      "quoteId": "fq-unpriced",
+      "credits": null,
+      "maxCredits": 0,
+      "unit": "flow_music_credits",
+      "outputCount": 1,
+      "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "observedBalance": 30500,
+      "expiresAt": "2026-12-13T01:23:00Z"
+    }
+  },
+  {
+    "name": "无余额不能授权未知扣点",
+    "schema": "ExternalMembershipQuote",
+    "valid": false,
+    "value": {
+      "channel": "flow_music",
+      "quoteId": "fq-unpriced",
+      "credits": null,
+      "maxCredits": null,
+      "unit": "flow_music_credits",
+      "outputCount": 1,
+      "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "observedBalance": 0,
+      "expiresAt": "2026-12-13T01:23:00Z"
+    }
   }
 ]

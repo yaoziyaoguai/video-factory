@@ -17,7 +17,7 @@ description: >-
 | --- | --- | --- | --- |
 | `--first-frame` / `--frame-blob-id` | 二选一 | — | 本地首帧图路径（PNG/JPG/WebP），或 Frame 会话中的首帧 `blobId` |
 | `--prompt` | 是 | — | 英文/中文镜头动作提示词（建议直接以主体动作开头，含运镜与环境声描述） |
-| `--preset` | 否 | `720p` | 手工 `run` 支持 `720p`（`1280x704` 生成并裁切为 `1280x720`，默认 T4）或 `1080p`（`1920x1088` 生成并裁切为 `1920x1080`，默认 L4）。网页新任务固定 720p / 5 秒，首选 H100（高内存主机），明确拒卡后才用 A100，使用 DiffVAE / BF16。 |
+| `--preset` | 否 | `720p` | 手工 `run` 支持 `720p`（`1280x704` 生成并裁切为 `1280x720`，默认 T4）或 `1080p`（`1920x1088` 生成并裁切为 `1920x1080`，默认 L4）。网页新任务固定 720p / 5 秒，卡型顺序由已保存的连接配置决定，使用 DiffVAE / BF16。 |
 | `--aspect` | 否 | `16:9` | `16:9` 或 `9:16` |
 | `--duration-sec` | 否 | `5.0` | 自动对齐 LTX `8k+1` 因果帧网格（`5.0s` @ `24fps` → `121` 帧） |
 | `--mount-drive` | 否 | `false` | 挂载 Google Drive 缓存 ~64 GiB 权重，避免每次新建运行时重复拉取 HuggingFace |
@@ -94,7 +94,7 @@ python3 .agents/skills/colab-ltx-video/scripts/colab_ltx.py benchmark-compare
 
 ### 4. Frame 网页原生通道生命周期（由服务端 `ColabLtxVideoPort` 受控调用）
 
-网页原生通道使用独立 `colab-sessions.json` 状态库与 `submit / query / cancel / release-batch / preflight` 子命令，先落盘本地 `attemptId` 再申请 GPU，按 `.safetensors` 头部与精确字节长度 + `cache_manifest.json` 核验全部 5 个权重文件，并支持同一 `runId` 多镜头驻留内存热复用（`warm_memory`）。
+首次运行在当前进程内加载固定版本的非 editable 包，并行拉取最多两个缺失权重。Colab CLI 的 exec 子进程预留 45 秒等待内核连接，分配仍禁止自动重发。网页原生通道使用独立 `colab-sessions.json` 状态库与 `submit / query / cancel / release-batch / preflight` 子命令，先落盘本地 `attemptId` 再申请 GPU，按 `.safetensors` 头部与精确字节长度 + `cache_manifest.json` 核验全部 5 个权重文件，并支持同一 `runId` 多镜头驻留内存热复用（`warm_memory`）。
 
 ## 防重与 GPU 释放守则
 

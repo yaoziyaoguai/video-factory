@@ -11,6 +11,7 @@ Modes invoked by `colab_ltx.py`:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import gc
 import hashlib
@@ -327,8 +328,9 @@ def ensure_ltx_pipelines_installed(
     command_runner(
         [
             sys.executable, "-m", "pip", "install", "-q", "--no-deps",
-            "-e", str(repo_dir / "packages" / "ltx-core"),
-            "-e", str(repo_dir / "packages" / "ltx-pipelines"),
+            # 当前 worker 立即导入，editable 安装写入的 .pth 要到下次启动才生效。
+            str(repo_dir / "packages" / "ltx-core"),
+            str(repo_dir / "packages" / "ltx-pipelines"),
         ]
     )
 
@@ -438,7 +440,10 @@ def verify_gemma4_text_encoder_assets(text_encoder_path: pathlib.Path) -> dict[s
     missing = [
         f"{k} (or sidecar {k.removeprefix('hf_asset__')})"
         for k in GEMMA4_EMBEDDED_ASSET_KEYS
-        if k not in metadata and not (text_encoder_path.parent / k.removeprefix("hf_asset__")).is_file()
+        if not isinstance(header.get(k), dict)
+        and k.removeprefix("hf_asset__") not in metadata
+        and k not in metadata
+        and not (text_encoder_path.parent / k.removeprefix("hf_asset__")).is_file()
     ]
     if missing:
         raise MissingRequiredAssetError(f"Gemma 4 missing required HF assets in {text_encoder_path}: {', '.join(missing)}")
@@ -513,17 +518,15 @@ def _download_hf_file(
 
     target = local_dir / filename
     target.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = local_dir / ".staging" / f"dl_{os.getpid()}_{int(time.time() * 1000)}"
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    try:
+    staging = local_dir / ".staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="dl_", dir=staging) as stage_dir:
         staged = pathlib.Path(
             hf_hub_download(repo_id=repo_id, filename=filename, revision=revision, local_dir=str(stage_dir), token=token or None)
         )
         verify_safetensors_integrity(staged)
         os.replace(staged, target)
         return target
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def revision_cache_dir(cache_dir: pathlib.Path, resolved_revision: str) -> pathlib.Path:
@@ -706,6 +709,7 @@ def verify_or_download_ltx25_weights(
     full_sha256_scans = 0
     quarantined: list[str] = []
     new_manifest_files: dict[str, dict[str, Any]] = {}
+    missing: list[tuple[str, str]] = []
 
     for role, rel_path in req_files.items():
         dest = rev_dir / rel_path
@@ -832,6 +836,11 @@ def verify_or_download_ltx25_weights(
             raise MissingRequiredAssetError(
                 f"Required weight missing/unverified ({rel_path} @ {resolved_revision}) and HF_TOKEN is not set."
             )
+        missing.append((role, rel_path))
+
+    def fetch(item: tuple[str, str]) -> tuple[pathlib.Path, dict[str, Any]]:
+        role, rel_path = item
+        expected = digest_map.get(rel_path) if isinstance(digest_map, dict) else None
         downloaded = pathlib.Path(
             dl_fn(
                 repo_id=LTX25_REPO_ID,
@@ -850,7 +859,6 @@ def verify_or_download_ltx25_weights(
                     f"Downloaded {rel_path} size {info['size_bytes']} != expected {expected['size_bytes']}"
                 )
             if expected_digests is not None and isinstance(expected.get("sha256"), str):
-                full_sha256_scans += 1
                 dl_sha256 = _sha256_file_streaming(downloaded)
                 if dl_sha256 != expected["sha256"].lower():
                     _quarantine_file(rev_dir, downloaded, "downloaded sha256 mismatch vs pinned revision")
@@ -869,14 +877,21 @@ def verify_or_download_ltx25_weights(
             source="hf_download",
             content_sha256=dl_sha256,
         )
-        new_manifest_files[rel_path] = {
+        return downloaded, {
             **info,
             "mtime_sec": mtime_sec,
             "source": "hf_download",
             **({"content_sha256": dl_sha256} if dl_sha256 else {}),
         }
-        resolved_paths[role] = downloaded
-        downloaded_count += 1
+
+    # 两个大权重同时拉取。每份独立校验、隔离暂存，全部成功后才发布整份清单。
+    if missing:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for (role, rel_path), (downloaded, record) in zip(missing, pool.map(fetch, missing)):
+                new_manifest_files[rel_path] = record
+                resolved_paths[role] = downloaded
+                downloaded_count += 1
+                full_sha256_scans += int("content_sha256" in record)
 
     merged_manifest_files = {**manifest_files, **new_manifest_files} if manifest_valid else new_manifest_files
     atomic_write_json(
@@ -1435,6 +1450,7 @@ class Ltx25PipelineSession:
             for tool_name in ("ffmpeg", "ffprobe"):
                 if not shutil.which(tool_name):
                     raise RuntimeDependencyMismatchError(f"Required system binary missing from PATH: {tool_name}")
+            os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
             self._dependency_versions = self._env_installer()
             rt = self._runtime_loader()
             hw = require_cuda_hardware(rt["torch"], hardware_detector=self._hardware_detector)

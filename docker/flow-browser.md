@@ -140,9 +140,9 @@ AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock
 启用网页端独立执行链路（Mac 关机可独立运行，未配置该变量时旧部署照常启动）：
 
 1. **提案准备（实时核价 `POST /quote`）**：用户在 Frame 网页对话发起 Flow 视频（`flow_video_credits`，`Omni 1.2 Flash` 原生 `720p`、固定 `8 秒`，实测 `x1 = 24 个点数`，请求非 8 秒时长返回 `422 CAPABILITY_UNAVAILABLE`）或 Flow Music（`flow_music_credits`，当前 `Lyria` 模型 WAV/MP3）需求时，Frame 经本机 UDS 请求侧车在真实可见网页读取同次操作总积分、真实产出份数与账号面板余额（若页面一次固定产出多份，确认卡如实冻结总价与份数；缺明确总价报 `QUOTE_UNAVAILABLE`，需登录核查报 `AUTH_REQUIRED`；仅 reCAPTCHA 服务断连时核价仍可返回真实点数与余额）。
-   - Flow Music 的 Frame 提案须读取本次网页总价。`MEMBER` 仅表示会员身份，套餐估算和事后余额差均不能作为下次报价。只有用户单独明确授权一次金额未知的原生网页试曲时，才可执行该次试曲。下载音频后，可通过常规外部音频上传导入同一 Frame 对话，来源显示为 `user_upload`。后续订单须重新核价并取得授权。
-2. **确认后单次幂等执行（`POST /tasks` + `GET /tasks/{attemptId}`）**：侧车在点击生成按钮前再次核实两级模型菜单、实时总价不高于已批准上限与余额充足，先将 `attemptId` 原子写入 `tasks.db`（`submitting`）与本机尝试记录（含点击前文本快照用于识别点击后新增报错），再正常点击「开始生成」（若页面存在 reCAPTCHA 断连横幅，仅在 `stderr` 记 `flow_submit_recaptcha_unreachable=1` 并在本机 meta 标记，由 Flow 自行裁决）；双渠道同账号由文件锁与线程锁严格串行；遇断连或超时绝不重发点击，仅通过 `GET /tasks/{attemptId}` 查询原回执卡或点击后新增失败提示。
-3. **原回执成品流回传（`GET /tasks/{attemptId}/media`）**：仅从绑定的原回执卡片触发下载并归入任务专属 `raw/` 目录，经 `ffprobe` 解码与全量 SHA-256 校验后流式交回 Frame 登记为当前会话 `ProductionBlobs` 成品，直接用于网页播放与混音合成。
+   - Flow Music 优先读取生成按钮总价。会员 Compose 页面明确显示 `MEMBER`、可读取正余额、Lyria 已核实且按钮仅为 `Generate` 时，单次操作可返回 `credits: null`。提案单独提示扣点未知，点确认后显式发送 `maxCredits: null`。缺字段、数值零和 null 分别处理。价格状态变化时作废本次确认。每次生成前向 Details 写入随机曲名，在同一会话中仅从匹配曲目的菜单下载。无法确认归属则保留原任务，不重复提交。旧账本在事务中迁移，保留历史报价和防重绑定。
+2. **确认后单次幂等执行（`POST /tasks` + `GET /tasks/{attemptId}`）**：侧车在点击生成按钮前再次核实两级模型菜单、有总价时不超过已批准上限，未标价音乐按上述例外再次检查，先将 `attemptId` 原子写入 `tasks.db`（`submitting`）与本机尝试记录（含点击前文本快照用于识别点击后新增报错），再正常点击「开始生成」（若页面存在 reCAPTCHA 断连横幅，仅在 `stderr` 记 `flow_submit_recaptcha_unreachable=1` 并在本机 meta 标记，由 Flow 自行裁决）；双渠道同账号由文件锁与线程锁严格串行；遇断连或超时绝不重发点击，仅通过 `GET /tasks/{attemptId}` 查询原回执卡或点击后新增失败提示。
+3. **原回执成品流回传（`GET /tasks/{attemptId}/media`）**：仅从绑定的原回执卡片或同会话的唯一曲名菜单触发下载并归入任务专属 `raw/` 目录，经 `ffprobe` 解码与全量 SHA-256 校验后流式交回 Frame 登记为当前会话 `ProductionBlobs` 成品，直接用于网页播放与混音合成。
 
 若生成中的卡片在完成后改名，恢复时只读检查同项目新增卡片的 `flow-editor-history-panel`，在内存中核对原始完整提示。只有唯一匹配时才可重新绑定并选择「720p 原始尺寸」下载；缺少原提示或匹配有歧义时保持 `unknown`，不重发生成或点击收费高清选项。
 

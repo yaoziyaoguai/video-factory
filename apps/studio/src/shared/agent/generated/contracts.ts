@@ -2975,7 +2975,7 @@ export interface MixedConcatNarration {
   gain: number;
 }
 /**
- * 由真实云端浏览器公开网页实时核得的会员积分报价（冻结在提案快照内并随摘要绑定，不含临时网页令牌）。
+ * 绑定提案摘要的网页会员报价。只有未标价的单次会员音乐可将报价和上限同时置空。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "ExternalMembershipQuote".
@@ -2983,8 +2983,8 @@ export interface MixedConcatNarration {
 export interface ExternalMembershipQuote {
   channel: "flow_video" | "flow_music";
   quoteId: string;
-  credits: number;
-  maxCredits: number;
+  credits: number | null;
+  maxCredits: number | null;
   unit: "flow_video_credits" | "flow_music_credits";
   outputCount: number;
   observedBalance?: number;
@@ -3429,7 +3429,7 @@ export interface ColabExecutionEvidence {
 export interface FlowExecutionEvidence {
   channel: "flow_video" | "flow_music";
   quoteId: string;
-  creditsQuoted: number;
+  creditsQuoted: number | null;
   creditsSpent?: number;
   outputCount: number;
 }
@@ -5175,7 +5175,7 @@ export interface BudgetSummary {
 export interface FlowExecutionEvidence1 {
   channel: "flow_video" | "flow_music";
   quoteId: string;
-  creditsQuoted: number;
+  creditsQuoted: number | null;
   creditsSpent?: number;
   outputCount: number;
 }

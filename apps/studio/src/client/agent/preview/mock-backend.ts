@@ -661,11 +661,11 @@ function summarizeProposalPricing(spec: ProductionSpec): { maxSpendMinor: number
   const parts: string[] = [];
   const colabCount = spec.operations.filter(op => op.model?.providerId === "colab").length;
   const flowVideoCredits = spec.operations.reduce(
-    (sum, op) => sum + (op.kind === "video" && op.externalQuote?.unit === "flow_video_credits" ? op.externalQuote.credits : 0),
+    (sum, op) => sum + (op.kind === "video" && op.externalQuote?.unit === "flow_video_credits" ? (op.externalQuote.credits ?? 0) : 0),
     0,
   );
   const flowMusicCredits = spec.operations.reduce(
-    (sum, op) => sum + (op.kind === "music" && op.externalQuote?.unit === "flow_music_credits" ? op.externalQuote.credits : 0),
+    (sum, op) => sum + (op.kind === "music" && op.externalQuote?.unit === "flow_music_credits" ? (op.externalQuote.credits ?? 0) : 0),
     0,
   );
   const arkVideoOps = spec.operations.filter(op => op.kind === "video" && op.model?.providerId === "ark").length;

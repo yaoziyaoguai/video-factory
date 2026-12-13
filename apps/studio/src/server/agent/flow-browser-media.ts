@@ -110,7 +110,7 @@ export interface FlowCreateTaskRequest {
   parameters: Record<string, unknown>;
   outputCount: number;
   quoteId: string;
-  maxCredits: number;
+  maxCredits: number | null;
   unit: FlowCreditUnit;
   images?: FlowTaskImageInput[];
 }
@@ -338,7 +338,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
           if (req.channel === "flow_music") {
             throw new AgentError(
               "CAPABILITY_UNAVAILABLE",
-              `Google Flow Music 当前新版网页缺少可核实的整次操作总价（${error.message}）；不以套餐约数折算，未创建提案。可改用内置免费曲库（FreeToUse / Incompetech / Wikimedia）。`,
+              `Flow Music 缺少可核实的整次操作总价，也未能核实单份会员生成条件（${error.message}）。请检查会员状态、余额和产出数量。`,
             );
           }
           throw new AgentError(
@@ -381,7 +381,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       if (req.channel === "flow_music") {
         throw new AgentError(
           "CAPABILITY_UNAVAILABLE",
-          `Google Flow Music 当前新版网页未在生成按钮公开单次积分报价（${bodyCode ?? "QUOTE_UNAVAILABLE"}）；按零编造原则不能盲目扣费，未创建提案。可改用内置免费曲库（FreeToUse / Incompetech / Wikimedia）。`,
+          `Flow Music 无法核实单次报价或会员余额（${bodyCode ?? "QUOTE_UNAVAILABLE"}）。请检查会员登录状态后再试。`,
         );
       }
       throw new AgentError(
@@ -413,12 +413,14 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       : rawParams?.outputCount !== undefined
         ? parseOutputCount(rawParams.outputCount)
         : parseOutputCount(req.outputCount);
+    const unpricedMusic = credits === null && req.channel === "flow_music"
+      && req.outputCount === 1 && raw.outputCount === 1
+      && typeof raw.observedBalance === "number" && Number.isFinite(raw.observedBalance) && raw.observedBalance > 0
+      && typeof raw.expiresAt === "string" && Number.isFinite(Date.parse(raw.expiresAt));
     if (
       raw.channel !== req.channel
       || !quoteId
-      || typeof credits !== "number"
-      || !Number.isFinite(credits)
-      || credits < 0
+      || (!unpricedMusic && (typeof credits !== "number" || !Number.isFinite(credits) || credits < 0))
       || unit !== expectedUnit
       || outputCount === null
     ) {
@@ -729,10 +731,10 @@ function flowUsageFrom(
   reply: FlowTaskReply,
   mediaFacts?: { durationMs: number; width?: number; height?: number; resolution?: string },
 ): ProviderUsage {
-  const creditsQuoted = reply.creditsQuoted ?? quote.credits;
+  const creditsQuoted = quote.credits === null ? null : reply.creditsQuoted ?? quote.credits;
   return {
     externalUnit: expectedUnitForChannel(channel),
-    estimatedExternalAmount: creditsQuoted,
+    ...(creditsQuoted !== null ? { estimatedExternalAmount: creditsQuoted } : {}),
     ...(reply.observedBalanceDelta !== undefined ? { observedBalanceDelta: reply.observedBalanceDelta } : {}),
     ...(mediaFacts ? {
       mediaDurationMs: mediaFacts.durationMs,

@@ -2,7 +2,7 @@
 export const contractsSchema: Record<string, unknown> = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.65",
+  "title": "Frame contract payloads 0.1.66",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -13547,7 +13547,7 @@ export const contractsSchema: Record<string, unknown> = {
     },
     "ExternalMembershipQuote": {
       "type": "object",
-      "description": "由真实云端浏览器公开网页实时核得的会员积分报价（冻结在提案快照内并随摘要绑定，不含临时网页令牌）。",
+      "description": "绑定提案摘要的网页会员报价。只有未标价的单次会员音乐可将报价和上限同时置空。",
       "properties": {
         "channel": {
           "type": "string",
@@ -13562,11 +13562,17 @@ export const contractsSchema: Record<string, unknown> = {
           "maxLength": 200
         },
         "credits": {
-          "type": "number",
+          "type": [
+            "number",
+            "null"
+          ],
           "minimum": 0
         },
         "maxCredits": {
-          "type": "number",
+          "type": [
+            "number",
+            "null"
+          ],
           "minimum": 0
         },
         "unit": {
@@ -13643,6 +13649,46 @@ export const contractsSchema: Record<string, unknown> = {
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "credits": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "channel": {
+                "const": "flow_music"
+              },
+              "maxCredits": {
+                "type": "null"
+              },
+              "outputCount": {
+                "const": 1
+              },
+              "observedBalance": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "expiresAt": {
+                "$ref": "#/$defs/Time"
+              }
+            },
+            "required": [
+              "observedBalance",
+              "expiresAt"
+            ]
+          },
+          "else": {
+            "properties": {
+              "maxCredits": {
+                "type": "number"
+              }
+            }
+          }
         }
       ]
     },
@@ -13663,7 +13709,10 @@ export const contractsSchema: Record<string, unknown> = {
           "maxLength": 200
         },
         "creditsQuoted": {
-          "type": "number",
+          "type": [
+            "number",
+            "null"
+          ],
           "minimum": 0
         },
         "creditsSpent": {
@@ -13682,7 +13731,28 @@ export const contractsSchema: Record<string, unknown> = {
         "creditsQuoted",
         "outputCount"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "creditsQuoted": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "channel": {
+                "const": "flow_music"
+              },
+              "outputCount": {
+                "const": 1
+              }
+            }
+          }
+        }
+      ]
     },
     "EditRange": {
       "type": "object",

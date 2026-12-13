@@ -421,6 +421,41 @@ class FlowBrowserApiTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)["parameters"]["durationSeconds"], 8)
         self.assertEqual(len(self.driver.quote_calls), 1)
 
+    def test_unpriced_music_requires_explicit_null_and_single_use(self) -> None:
+        request = {"channel": "flow_music", "modelId": "flow-lyria", "prompt": "Sunrise",
+                   "parameters": {"format": "wav", "instrumental": True}, "outputCount": 1}
+        self.driver.quote_handler = lambda req: api.UiQuoteResult(
+            req.channel, None, contract.MUSIC_CREDIT_UNIT, 1, req.parameters, observed_balance=600,
+        )
+        status, _, raw = uds_request(self.socket_path, "POST", "/quote", request)
+        self.assertEqual(status, 200)
+        quote = json.loads(raw)
+        self.assertIsNone(quote["credits"])
+        body = {**request, "parameters": quote["parameters"], "unit": quote["unit"],
+                "attemptId": "att-music-new", "quoteId": quote["quoteId"]}
+        for changes in ({}, {"maxCredits": 0}, {"maxCredits": 600}, {"maxCredits": "null"}):
+            with self.subTest(changes=changes):
+                self.assertIn(uds_request(self.socket_path, "POST", "/tasks", {**body, **changes})[0], (400, 422))
+        self.assertEqual(len(self.driver.submit_calls), 0)
+        self.driver.submit_handler = lambda req: api.UiTaskResult(
+            state="submitted", task_id="music-paid-once", observed_balance_before=600,
+        )
+        body["maxCredits"] = None
+        status, _, raw = uds_request(self.socket_path, "POST", "/tasks", body)
+        self.assertIn(status, (200, 202))
+        self.assertIsNone(json.loads(raw).get("creditsQuoted"))
+        self.assertIsNone(self.driver.submit_calls[0].max_credits)
+        self.assertEqual(uds_request(self.socket_path, "POST", "/tasks", {**body, "attemptId":"att-replay"})[0], 409)
+        self.assertEqual(len(self.driver.submit_calls), 1)
+        for channel, balance, count in (("flow_video", 600, 1), ("flow_music", 0, 1), ("flow_music", None, 1), ("flow_music", 600, 2)):
+            self.driver.quote_handler = lambda req: api.UiQuoteResult(
+                req.channel, None, contract.CHANNEL_TO_UNIT[channel], count, req.parameters, observed_balance=balance,
+            )
+            self.assertEqual(uds_request(self.socket_path, "POST", "/quote", request if channel == "flow_music" else {
+                "channel": channel, "modelId": "omni-flash-1.2", "prompt": "Sunrise", "parameters": {
+                    "durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none"},
+            })[0], 422)
+
     def test_quote_gates_multi_output_and_no_raw_error_leakage(self) -> None:
         # 0. 已退役/泛化占位模型 `flow-veo` 与单步 `1080p` 必须直接前置拦截，零驱动调用
         status, _, raw = uds_request(

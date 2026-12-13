@@ -399,7 +399,10 @@ class ColabCliDriver:
         stream: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         cmd = self._argv(args)
-        run_env = {**os.environ, **(extra_env or {})} if extra_env else None
+        run_env = {**os.environ, **(extra_env or {})}
+        if args and args[0] == "exec":
+            # 北京实测 WebSocket 握手可达 15 秒，超过 Jupyter 默认的 10 秒会让连接线程在解释器退出时挂起。
+            run_env.setdefault("REQUEST_TIMEOUT", "45")
         if not stream:
             try:
                 proc = subprocess.run(
@@ -2168,7 +2171,17 @@ def cmd_query(args: argparse.Namespace) -> dict[str, Any]:
                 raise ColabOwnershipError("No matching daemon directory for the confirmed batch endpoint.")
             daemon_dir = row[0]
             exit_file = tmp / "daemon_exit.json"
-            result = driver.run(["download", "-s", s_name, f"{daemon_dir}/daemon_exit.json", str(exit_file)], timeout_s=30.0, check=False)
+            try:
+                result = driver.run(["download", "-s", s_name, f"{daemon_dir}/daemon_exit.json", str(exit_file)], timeout_s=30.0, check=False)
+            except ColabCommandError as exc:
+                # 守护进程运行时退出文件尚不存在。辅助探测超时不能覆盖已读取的运行收据。
+                if not exc.timed_out or remote_status.get("state") != "running":
+                    raise
+                return {
+                    "ok": True, "state": "running", "attemptId": attempt_id, "providerTaskId": provider_tid,
+                    "message": "已读取运行状态，退出收据查询超时，下次继续核对原实例。",
+                    "usage": build_usage_summary(task, remote_meta=remote_status.get("meta")),
+                }
             if result.returncode == 0:
                 exit_code = json.loads(exit_file.read_text(encoding="utf-8"))["exit_code"]
                 # 作业可能在第一次查询后、守护进程退出前刚完成；退出回执不能覆盖已写成片。

@@ -19,7 +19,8 @@ COPY --from=ghcr.io/astral-sh/uv:0.7.8 /uv /usr/local/bin/uv
 COPY docker/colab-cli-requirements.txt /tmp/colab-cli-requirements.txt
 ENV UV_PYTHON_INSTALL_DIR=/opt/frame-colab/python UV_LINK_MODE=copy
 RUN uv venv --python 3.12 /opt/frame-colab/venv \
-    && uv pip install --python /opt/frame-colab/venv/bin/python --no-cache -r /tmp/colab-cli-requirements.txt \
+    && uv pip install --no-sources --python /opt/frame-colab/venv/bin/python --no-cache -r /tmp/colab-cli-requirements.txt \
+    && /opt/frame-colab/venv/bin/python -c 'import jupyter_kernel_client as j; assert j.__version__ == "0.9.0"' \
     && find /opt/frame-colab -type d -name '__pycache__' -exec rm -rf {} + \
     && chmod -R a+rX /opt/frame-colab \
     && /opt/frame-colab/venv/bin/colab --help >/dev/null

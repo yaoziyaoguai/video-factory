@@ -718,6 +718,7 @@ class Ltx25RemoteWorkerAcceptanceTest(unittest.TestCase):
         self.assertEqual(verified["transformers"], "5.14.1")
         self.assertEqual(verified["ltx2_git_commit"], WORKER.LTX2_CODE_COMMIT)
         self.assertTrue(any("--no-deps" in c for c in commands_run))
+        self.assertNotIn("-e", next(c for c in commands_run if "--no-deps" in c))
 
         # 4) If pip install still leaves mismatched version, fail fast (never claim pinned by bare import)
         installed["av"] = "16.0.0"
@@ -1023,7 +1024,21 @@ class Ltx25RemoteWorkerAcceptanceTest(unittest.TestCase):
         with self.assertRaises(WORKER.MissingRequiredAssetError):
             WORKER.verify_gemma4_text_encoder_assets(g_no_assets)
 
-        # Sidecar JSON files next to safetensors satisfy official GemmaAssets.load
+        # 单文件 Gemma 将 HF 配置放在张量中，旧版也会用原始文件名作为元数据键。
+        for as_tensor in (True, False):
+            assets = WORKER.GEMMA4_EMBEDDED_ASSET_KEYS
+            encoder = self.root / f"gemma_{as_tensor}.safetensors"
+            write_safetensors(
+                encoder,
+                tensors={"tokenizer_json": 128, **({key: 128 for key in assets} if as_tensor else {})},
+                metadata={
+                    "gemma_config": json.dumps({"model_type": "gemma4_unified"}),
+                    **({} if as_tensor else {key.removeprefix("hf_asset__"): "{}" for key in assets}),
+                },
+            )
+            self.assertTrue(WORKER.verify_gemma4_text_encoder_assets(encoder)["tokenizer_embedded"])
+
+        # 兼容本地已有的独立配置文件。
         g_sidecar = write_valid_gemma4_safetensors(
             self.root / "g_sidecar" / "te.safetensors", include_embedded_assets=False, write_sidecar_assets=True
         )
@@ -1051,6 +1066,30 @@ class Ltx25RemoteWorkerAcceptanceTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 WORKER.validate_generation_request(bad_cfg)
+
+    def test_cold_weights_overlap_and_hot_cache_downloads_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = pathlib.Path(tmp)
+            meet = threading.Barrier(2, timeout=2)
+            big = {WORKER.LTX25_BASE_FILES[key] for key in ("transformer", "text_encoder")}
+
+            def download(*, filename, local_dir, **kwargs):
+                if filename in big:
+                    meet.wait()
+                dest = local_dir / filename
+                if "gemma4" in filename:
+                    return write_valid_gemma4_safetensors(dest)
+                return write_safetensors(dest, tensors={"weight": 512})
+
+            paths, first = WORKER.verify_or_download_ltx25_weights(
+                cache, vae_variant="diff", downloader=download, hf_token=None,
+            )
+            self.assertEqual(first["downloaded_count"], 5)
+            hot, second = WORKER.verify_or_download_ltx25_weights(
+                cache, vae_variant="diff", downloader=lambda **kw: self.fail("unexpected download"), hf_token=None,
+            )
+            self.assertEqual(hot, paths)
+            self.assertEqual(second["reused_count"], 5)
 
     def test_06_cache_evidence_quarantine_manifest_rebuild_and_legacy_revision(self) -> None:
         cache_dir = self.root / "cache_recovery"

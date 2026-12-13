@@ -221,6 +221,18 @@ describe("Google Flow 网页连接、双会员积分确认卡与音视频回放�
     expect(musicNote?.textContent).toContain("10 Flow Music 积分");
     expect(musicNote?.textContent).toContain("页面产出 1 首");
     expect(musicNote?.textContent).not.toContain("Flow 视频积分");
+    const unpriced = structuredClone(proposal);
+    const song = unpriced.spec.operations.find(op => op.kind === "music");
+    if (song?.kind !== "music" || !song.externalQuote) throw new Error("Missing song");
+    Object.assign(song.externalQuote, { credits: null, maxCredits: null, observedBalance: 30650, expiresAt: unpriced.expiresAt });
+    const member = render(<ProposalCard proposal={unpriced} poolModels={FLOW_BOOTSTRAP.models} onAccept={() => {}} />);
+    const note = member.container.querySelector(".agent-flow-music-quote-note");
+    expect(note).toHaveTextContent("本次扣点未知");
+    expect(note).toHaveTextContent("账户余额 30650");
+    expect(note).not.toHaveTextContent("总价");
+    expect(member.container.textContent).not.toContain("null");
+    expect(screen.getByRole("button", { name: "接受音乐扣点未知并开始制作" })).toBeEnabled();
+    member.unmount();
     // 纯 Flow 提案不再在首行显示误导性的 ¥0.00 人民币报价头条
     expect(container.textContent).not.toContain("估算 ¥0.00");
   });

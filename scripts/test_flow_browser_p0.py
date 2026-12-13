@@ -3729,6 +3729,48 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                     self.assertEqual(ledger.get(case)["external_meta"]["creditsSpent"], charge)
                 navigate.assert_not_called()
 
+    def test_unpriced_member_music_and_title_bound_download(self) -> None:
+        from scripts.flow_browser_contract import UiQuoteRequest, UiDriverError
+
+        title = "Frame abcdef0123456789"
+        def ctl(role, name, index=1, *extra):
+            return dict(role=role, name=name, states=["enabled", "sensitive", *extra], index=index, text="", description="")
+        base = dict(address_url="flowmusic.app/session/abc", texts=["MEMBER"], cards=[],
+                    controls=[ctl("button", "Generate"), ctl("entry", "Sound description", 2)])
+        req = UiQuoteRequest("flow_music", "flow-lyria", "Piano", {"format":"mp3"})
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=base),
+            mock.patch.object(self.driver, "_ensure_settings_and_apply_parameters", return_value=(base, "Lyria 3.5", False)),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(650, base)) as balance,
+        ):
+            self.assertIsNone(self.driver.quote(req).credits)
+            for value in (0, None):
+                balance.return_value = (value, base)
+                with self.assertRaises(UiDriverError):
+                    self.driver.quote(req)
+            balance.return_value = (650, base)
+            base["texts"] = []
+            with self.assertRaises(UiDriverError):
+                self.driver.quote(req)
+        song = dict(base, controls=[ctl("button", "Open details for " + title),
+                                    ctl("button", "More options for " + title, 5),
+                                    ctl("button", "More options for Other", 6)])
+        menu = dict(base, controls=[ctl("menu item", "Download", 10, "expandable")])
+        formats = dict(base, controls=[ctl("menu item", "MP3", 12), ctl("menu item", "WAV", 13)])
+        with (
+            mock.patch.object(self.driver, "_snapshot", side_effect=[menu, formats]),
+            mock.patch.object(self.driver, "_click_control") as click,
+        ):
+            self.assertIsNone(self.driver._music_take_download(base, title, "mp3")[0])
+            choice, _ = self.driver._music_take_download(song, title, "mp3")
+            self.assertEqual(choice["index"], 12)
+            self.assertEqual([call.args[0]["index"] for call in click.call_args_list], [5, 10])
+        with (
+            mock.patch.object(self.driver, "_snapshot", side_effect=[menu, dict(formats, texts=["Pay 10 credits"]), base]),
+            mock.patch.object(self.driver, "_click_control"), mock.patch.object(self.driver, "_press_escape"),
+        ):
+            self.assertIsNone(self.driver._music_take_download(song, title, "wav")[0])
+
     def test_music_quote_requires_price_on_generation_control(self) -> None:
         from scripts import flow_browser_ui as ui
 

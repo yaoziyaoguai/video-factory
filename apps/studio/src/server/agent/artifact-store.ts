@@ -1122,6 +1122,9 @@ export function acceptanceBlockerFor(db: AgentDatabase, ownerId: string, row: Pr
       if (
         !quote
         || quote.channel !== expectedChannel
+        || (quote.credits === null) !== (quote.maxCredits === null)
+        || (quote.credits === null && (op.kind !== "music" || !quote.expiresAt || !(typeof quote.observedBalance === "number" && quote.observedBalance > 0)
+          || quote.outputCount !== 1 || op.maxCreateAttempts !== 1))
         || quote.unit !== expectedUnit
         || !quote.quoteId
         || !Number.isInteger(quote.outputCount)
@@ -2064,19 +2067,20 @@ function buildPriceDisclosure(
   const flowVideoOps = spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "video" }> => op.kind === "video" && op.externalQuote?.unit === "flow_video_credits",
   );
-  const flowVideoCredits = flowVideoOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
+  const flowVideoCredits = flowVideoOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
   const flowVideoOutputs = flowVideoOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
   const flowMusicOps = spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "music" }> => op.kind === "music" && op.externalQuote?.unit === "flow_music_credits",
   );
-  const flowMusicCredits = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.credits, 0);
+  const flowMusicCredits = flowMusicOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
   const flowMusicOutputs = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
   const flowMultiOutputNote = [...flowVideoOps, ...flowMusicOps].some(op => op.externalQuote!.outputCount > 1)
     ? "官方页面单次固定产出多份时仅提交一次，并选取其中一份成品登记入库。"
     : "";
   const flowNote = [
     flowVideoOps.length > 0 ? `Flow 视频实时会员总报价 ${flowVideoCredits} flow_video_credits（${flowVideoOps.length} 次操作，共含页面产出 ${flowVideoOutputs} 条，与音乐积分独立核算）。` : "",
-    flowMusicOps.length > 0 ? `Flow Music 实时会员总报价 ${flowMusicCredits} flow_music_credits（${flowMusicOps.length} 次操作，共含页面产出 ${flowMusicOutputs} 首，与视频积分独立核算）。` : "",
+    flowMusicOps.some(op => op.externalQuote?.credits === null) ? `Flow Music 本次扣点未知（${flowMusicOps.length} 次操作）。确认后每项仅提交一次，完成后核对余额差。`
+      : flowMusicOps.length > 0 ? `Flow Music 实时会员总报价 ${flowMusicCredits} flow_music_credits（${flowMusicOps.length} 次操作，共含页面产出 ${flowMusicOutputs} 首，与视频积分独立核算）。` : "",
     flowMultiOutputNote,
   ].join("");
   const finalDurationBound = final.kind === "render" && durationVerified.get(final.operationId) === true
@@ -2154,7 +2158,7 @@ export function resolveSpec(
         const expectedChannel = cleanOp.kind === "video" ? "flow_video" : "flow_music";
         const expectedUnit = expectedUnitForChannel(expectedChannel);
         if (!quote || quote.channel !== expectedChannel || quote.unit !== expectedUnit) {
-          throw new AgentError("CAPABILITY_UNAVAILABLE", "缺少真实 Flow 网页实时会员报价；无官方页面报价时不能准备提案。");
+          throw new AgentError("CAPABILITY_UNAVAILABLE", "未能核实 Flow 报价或音乐会员余额，无法准备提案。");
         }
         return {
           ...cleanOp,

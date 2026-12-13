@@ -1090,7 +1090,9 @@ def main():
             print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
             return 1
         verified_editor = mode == "click" and len(sys.argv) == 7
-        original_click = verified_editor and sys.argv[4] == "menu item"
+        music_menu = (verified_editor and sys.argv[4] == "menu item" and sys.argv[5] in ("Download", "MP3", "WAV")
+                      and re.fullmatch(r"(?:www\.)?flowmusic\.app/session/[\w-]+", sys.argv[6]))
+        original_click = verified_editor and sys.argv[4] == "menu item" and not music_menu
         acc = None if idx < 0 else find_control_by_index(target, 0, 28, False, idx, [0], original_click, verified_editor=verified_editor)
         if verified_editor and acc is None:
             print(json.dumps({"ok": True, "do_action": False}))
@@ -1115,6 +1117,10 @@ def main():
                 if page != sys.argv[6] or (acc.getRoleName(), acc.name) != tuple(sys.argv[4:6]):
                     print(json.dumps({"ok": True, "do_action": False}))
                     return 0
+            if music_menu and (not {"enabled", "sensitive"} <= set(node_states(acc))
+                               or acc.description or node_text(acc, full=True) not in ("", "\ufffc", acc.name)):
+                print(json.dumps({"ok": True, "do_action": False}))
+                return 0
             if original_click and (
                 acc.name.casefold() not in ORIGINAL_LABELS
                 or not {"enabled", "sensitive"} <= set(node_states(acc))
@@ -1526,6 +1532,18 @@ def _find_generate_control(snapshot: Mapping[str, Any], *, allow_disabled: bool 
     return fallback
 
 
+def _unpriced_music_button(snapshot: Mapping[str, Any], button: Mapping[str, Any] | None) -> bool:
+    # 只接受会员 Compose 页明确的空价按钮。套餐、下载价和无法识别的价格不能退化成免核价。
+    return bool(
+        button and str(button.get("name", "")).strip() == "Generate"
+        and str(button.get("text", "")).strip() in ("", "Generate")
+        and not str(button.get("description", "")).strip()
+        and any(str(t).strip() == "MEMBER" for t in snapshot.get("texts", ()))
+        and any(c.get("role") == "entry" and c.get("name") == "Sound description"
+                and "enabled" in c.get("states", ()) for c in snapshot.get("controls", ()))
+    )
+
+
 def _music_generation_credits(button: Mapping[str, Any]) -> int | float | None:
     prices = set()
     generation_action = False
@@ -1658,7 +1676,7 @@ def extract_verifiable_quote(
         credits = _music_generation_credits(button) if button is not None else None
     else:
         credits = _video_generation_credits(texts, controls, observed_balance)
-    if credits is None:
+    if credits is None and not (channel == "flow_music" and _unpriced_music_button(snapshot, button)):
         raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
 
     observed_outputs: int | None = None
@@ -3046,6 +3064,79 @@ class OfficialFlowUiDriver:
             if time.monotonic() >= deadline:
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
+    @staticmethod
+    def _music_page(snap: Mapping[str, Any]) -> str | None:
+        page = re.split(r"[?#]", snap.get("address_url", ""), maxsplit=1)[0].removeprefix("https://").rstrip("/")
+        return page if re.fullmatch(r"(?:www\.)?flowmusic\.app/session/[\w-]+", page) else None
+
+    def _name_music_take(self, snap: dict[str, Any], title: str) -> dict[str, Any]:
+        # Compose 在同一会话里保留多首同名作品。提交前写入随机标题，取回时只认这首。
+        def title_field(page: Mapping[str, Any]) -> Mapping[str, Any] | None:
+            fields = [c for c in page["controls"] if c["role"] == "entry" and not c["name"]
+                      and "editable" in c["states"] and "enabled" in c["states"]]
+            return fields[0] if len(fields) == 1 else None
+
+        opener = next((c for c in snap["controls"] if c["name"] == "Expand Details section"), None)
+        if opener:
+            self._click_control(opener, not_submitted=True)
+            time.sleep(.3)
+            snap = self._snapshot(not_submitted=True)
+        field = title_field(snap)
+        if (not self._music_page(snap) or not field
+                or not any(c["name"] == "Collapse Details section" for c in snap["controls"])
+                or not any(c["name"] == "Upload image" for c in snap["controls"])
+                or title in snap["texts"]):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        focused = self._run_atspi("act", str(field["index"]), "focus", not_submitted=True)
+        if not focused.get("focused"):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        self._paste_text(title)
+        time.sleep(.25)
+        snap = self._snapshot(not_submitted=True)
+        if (title_field(snap) or {}).get("text") != title:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        return snap
+
+    def _music_take_download(
+        self, snap: dict[str, Any], title: str, fmt: str
+    ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+        page = self._music_page(snap)
+        if not page or fmt not in ("mp3", "wav") or not re.fullmatch(r"Frame [a-f0-9]{16}", title):
+            return None, snap
+
+        def eligible(cur, role, name):
+            return [c for c in cur["controls"] if c.get("name") == name and c.get("role") == role
+                    and {"enabled", "sensitive"} <= set(c.get("states", []))]
+
+        # 同名的页底播放器也有菜单，只从有 Details 的会话歌曲行进入。
+        details = eligible(snap, "button", "Open details for " + title)
+        if len(details) != 1:
+            return None, snap
+        candidates = [c for c in eligible(snap, "button", "More options for " + title)
+                      if 0 < c["index"] - details[0]["index"] <= 14]
+        if len(candidates) != 1 or any(c["role"] == "menu item" for c in snap["controls"]):
+            return None, snap
+        before = set(snap["texts"])
+        action = candidates[0]
+        for name in ("Download", fmt.upper()):
+            self._click_control({**action, "verified_editor": page}, not_submitted=False)
+            deadline = time.monotonic() + 2
+            while True:
+                time.sleep(.2)
+                snap = self._snapshot(not_submitted=False)
+                options = eligible(snap, "menu item", name)
+                if options or time.monotonic() >= deadline:
+                    break
+            if (self._music_page(snap) != page or len(options) != 1
+                    or _receipt_has_unassigned_fee(list(set(snap["texts"]) - before))
+                    or options[0].get("description") or options[0].get("text", "") not in ("", "\ufffc", name)):
+                self._press_escape(not_submitted=False)
+                return None, self._snapshot(not_submitted=False)
+            action = options[0]
+            if name == "Download" and "expandable" not in action["states"]:
+                return None, snap
+        return {**action, "verified_editor": page, "format": fmt}, snap
+
     def _enter_prompt(self, snap: Mapping[str, Any], prompt: str) -> dict[str, Any]:
         entry = self._find_prompt_entry(snap)
         self._run_atspi("act", str(int(entry["index"])), "focus", not_submitted=True)
@@ -3130,7 +3221,7 @@ class OfficialFlowUiDriver:
         before = self._snapshot_browser_downloads()
         self._click_control(chosen, not_submitted=False)
 
-        allowed_exts = ("." + chosen["format"],) if "receipt_id" in chosen else (".mp4", ".webm")
+        allowed_exts = ("." + chosen["format"],) if "receipt_id" in chosen or channel == "flow_music" else (".mp4", ".webm")
         captured: pathlib.Path | None = None
         deadline = time.monotonic() + self._download_timeout_s
         while time.monotonic() < deadline:
@@ -3273,7 +3364,12 @@ class OfficialFlowUiDriver:
         obs_bal = parsed["observed_balance"]
         if obs_bal is None:
             obs_bal, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
-        if obs_bal is not None and obs_bal < parsed["credits"]:
+        if parsed["credits"] is None:
+            if obs_bal is None or actual_outputs != 1:
+                raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+            if obs_bal <= 0:
+                raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+        elif obs_bal is not None and obs_bal < parsed["credits"]:
             raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
 
         # 严格保持调用方核心参数键集合，仅回填真实 outputCount，确保 compute_input_digest 一致
@@ -3319,6 +3415,10 @@ class OfficialFlowUiDriver:
             parameters=req.parameters,
             output_count=req.output_count,
         )
+        music_title = None
+        if req.channel == "flow_music" and req.max_credits is None:
+            music_title = "Frame " + os.urandom(8).hex()
+            snap = self._name_music_take(snap, music_title)
         if is_popover:
             try:
                 live_quote = extract_verifiable_quote(
@@ -3337,12 +3437,14 @@ class OfficialFlowUiDriver:
             )
             if actual_outputs != req.output_count:
                 raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
-            if float(live_credits) > float(req.max_credits):
+            if (live_credits is None) != (req.max_credits is None):
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+            if live_credits is not None and live_credits > req.max_credits:
                 raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
             obs_before = live_quote["observed_balance"]
             if obs_before is None:
                 obs_before, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
-            if obs_before is not None and float(obs_before) < float(live_credits):
+            if live_credits is not None and obs_before is not None and obs_before < live_credits:
                 raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
             snap = self._enter_prompt(snap, req.prompt)
         else:
@@ -3362,23 +3464,37 @@ class OfficialFlowUiDriver:
             )
             if actual_outputs != req.output_count:
                 raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
-            if float(live_credits) > float(req.max_credits):
+            if (live_credits is None) != (req.max_credits is None):
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+            if live_credits is not None and live_credits > req.max_credits:
                 raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
             if obs_before is None:
                 obs_before, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
-            if obs_before is not None and float(obs_before) < float(live_credits):
+            if live_credits is not None and obs_before is not None and obs_before < live_credits:
                 raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
 
         gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=2.5)
         if req.channel == "flow_music":
-            # 输入提示或等待按钮启用可能刷新控件，最终点击的按钮也必须明示同一总价。
+            # 报价模式变化也需重新确认。未标价只允许会员单次提交且必须能对账。
             button_credits = _music_generation_credits(gen_btn)
             if button_credits is None:
-                raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
-            if button_credits > req.max_credits:
+                if req.max_credits is not None or req.output_count != 1 or not _unpriced_music_button(snap, gen_btn):
+                    raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+                if obs_before is None or obs_before <= 0:
+                    raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+            elif req.max_credits is None:
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+            elif button_credits > req.max_credits:
                 raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
             if button_credits != live_credits:
                 raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+        if music_title:
+            page = self._music_page(snap)
+            if (not page or not any(c.get("role") == "entry" and c.get("text") == music_title for c in snap["controls"])
+                    or not any(c.get("name") == "Sound description" and c.get("text", "").strip() == req.prompt.strip()
+                               for c in snap["controls"])):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            gen_btn = {**gen_btn, "verified_editor": page}
         recaptcha_unreachable = has_recaptcha_service_unreachable(snap)
         if recaptcha_unreachable:
             print("flow_submit_recaptcha_unreachable=1", file=sys.stderr, flush=True)
@@ -3409,6 +3525,9 @@ class OfficialFlowUiDriver:
             "staged_media_path": None,
             "content_type": None,
         }
+        if music_title:
+            meta_record["music_title"] = music_title
+            meta_record["music_page"] = self._music_page(snap)
         project = _project_route(snap)
         if project and project[1] is None:
             meta_record["project_id"] = project[0]
@@ -3726,6 +3845,11 @@ class OfficialFlowUiDriver:
             else:
                 original = None
             c_status = {"state": "succeeded", "code": None, "download_controls": [original]} if original else None
+        if req.channel == "flow_music" and meta_record and meta_record.get("music_title"):
+            if self._music_page(snap) != meta_record.get("music_page"):
+                return UiTaskResult(state="unknown", task_id=bound_id, not_submitted=False)
+            song, snap = self._music_take_download(snap, meta_record["music_title"], meta_record["requested_format"])
+            c_status = {"state": "succeeded", "download_controls": [song]} if song else None
         if c_status is None:
             # 历史查询看到的页面告警可能来自其他提交。
             page_fail = meta_record.get("submit_page_failure_code") if meta_record is not None else None

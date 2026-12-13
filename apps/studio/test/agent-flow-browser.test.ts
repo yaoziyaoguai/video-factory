@@ -818,6 +818,35 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
       },
     );
 
+    const member = {
+      channel: "flow_music", quoteId: "qt-member-music", credits: null, unit: "flow_music_credits",
+      observedBalance: 30650, outputCount: 1, expiresAt: "2099-12-03T18:00:00Z",
+    };
+    sidecar.onQuote = () => ({ status: 200, body: { ...member, observedBalance: 0 } });
+    await assert.rejects(runtime.service.prepareProposal("owner-1", conv.id,
+      { commandId: "cmd-no-funds", spec: musicIntent }), /Flow.*缺少/);
+    sidecar.onQuote = () => ({ status: 200, body: member });
+    const { proposal: memberProposal } = await runtime.service.prepareProposal("owner-1", conv.id,
+      { commandId: "cmd-member", spec: musicIntent });
+    const track = memberProposal.spec.operations[0]!;
+    assert.ok(track.kind === "music" && track.externalQuote);
+    assert.equal(track.externalQuote.credits, null);
+    assert.equal(track.externalQuote.maxCredits, null);
+    assert.match(memberProposal.priceDisclosure, /扣点未知/);
+    assert.doesNotMatch(memberProposal.priceDisclosure, /总报价 0 flow_music/);
+    assert.equal(sidecar.createCalls.length, 0);
+    assert.equal(memberProposal.acceptanceBlocker, null);
+    const admitted = runtime.service.acceptProposal("owner-1", memberProposal.id,
+      { commandId: "cmd-accept-member", proposalDigest: memberProposal.digest });
+    const memberRun = await runUntilTerminal(runtime, admitted.run.id);
+    assert.equal(memberRun.state, "succeeded");
+    assert.equal(sidecar.createCalls.length, 1);
+    assert.equal(sidecar.createCalls[0]!.maxCredits, null);
+    assert.equal(memberRun.operations[0]!.usage?.flow?.creditsQuoted, null);
+    assert.equal(memberRun.operations[0]!.usage?.estimatedExternalAmount, undefined);
+    assert.equal(memberRun.operations[0]!.media?.mimeType, "audio/wav");
+    assert.deepEqual(validatorFor("Run")(memberRun), { ok: true });
+
     // 3. 渠道与积分单位错配（flow_video 返回 flow_music_credits）-> 拒绝
     sidecar.onQuote = () => ({
       status: 200,
