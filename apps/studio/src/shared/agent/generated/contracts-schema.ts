@@ -13909,6 +13909,30 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "requiredRange": {
           "type": "boolean"
+        },
+        "dialogue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "实拍模式本地识别的对白摘录；仅本地核对与显式授权联合精选时外发，禁止由聊天工具或旧无声路径泄露。"
+        },
+        "audioState": {
+          "type": "string",
+          "enum": [
+            "silent",
+            "ambient",
+            "speech",
+            "speech_unverified"
+          ],
+          "description": "本地声学与识音状态，不含对白原文。"
+        },
+        "distinctAudio": {
+          "type": "boolean",
+          "description": "画面与已有候选近似但本地对白或声学特征显著不同，不可凭相似动作静默删去。"
+        },
+        "modelRecommended": {
+          "type": "boolean",
+          "description": "模型认为可能重要但非用户硬性锁定；不阻止用户直接删去或分割。"
         }
       },
       "required": [
@@ -14050,6 +14074,35 @@ export const contractsSchema: Record<string, unknown> = {
             "durationMs"
           ],
           "additionalProperties": false
+        },
+        "semanticScope": {
+          "type": "string",
+          "enum": [
+            "none",
+            "visual_only",
+            "visual_and_dialogue"
+          ],
+          "description": "本版实际使用的模型精选范围；缺省按 semantic 推断。"
+        },
+        "asrStatus": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "partial",
+            "skipped_not_needed",
+            "skipped_silent",
+            "skipped_limit",
+            "unavailable",
+            "busy",
+            "degraded"
+          ],
+          "description": "实拍模式本地对白识别状态，如实区分正常、跳过与降级。"
+        },
+        "asrNote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "实拍模式本地识音降级或证据范围说明（不含对白原文）。"
         }
       },
       "required": [
@@ -14190,6 +14243,14 @@ export const contractsSchema: Record<string, unknown> = {
                 "last"
               ],
               "additionalProperties": false
+            },
+            "contentScope": {
+              "type": "string",
+              "enum": [
+                "visual_only",
+                "visual_and_dialogue"
+              ],
+              "description": "本次外发授权范围；缺省按 visual_only 处理，绝不暗扩对白外发。"
             }
           },
           "required": [
@@ -14485,6 +14546,14 @@ export const contractsSchema: Record<string, unknown> = {
                 "last"
               ],
               "additionalProperties": false
+            },
+            "contentScope": {
+              "type": "string",
+              "enum": [
+                "visual_only",
+                "visual_and_dialogue"
+              ],
+              "description": "实拍内容精选授权范围；缺省严格按 visual_only，仅用户显式选择并确认后允许 visual_and_dialogue。"
             }
           },
           "required": [

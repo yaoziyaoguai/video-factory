@@ -1196,6 +1196,10 @@ export type EditCommand =
         first: number;
         last: number;
       };
+      /**
+       * 实拍内容精选授权范围；缺省严格按 visual_only，仅用户显式选择并确认后允许 visual_and_dialogue。
+       */
+      contentScope?: "visual_only" | "visual_and_dialogue";
     }
   | {
       commandId: Id;
@@ -5237,6 +5241,22 @@ export interface EditCandidate {
   risks?: ("repeat" | "low_confidence" | "correction" | "fact" | "negation" | "tail" | "number" | "condition")[];
   sentence?: Id;
   requiredRange?: boolean;
+  /**
+   * 实拍模式本地识别的对白摘录；仅本地核对与显式授权联合精选时外发，禁止由聊天工具或旧无声路径泄露。
+   */
+  dialogue?: string;
+  /**
+   * 本地声学与识音状态，不含对白原文。
+   */
+  audioState?: "silent" | "ambient" | "speech" | "speech_unverified";
+  /**
+   * 画面与已有候选近似但本地对白或声学特征显著不同，不可凭相似动作静默删去。
+   */
+  distinctAudio?: boolean;
+  /**
+   * 模型认为可能重要但非用户硬性锁定；不阻止用户直接删去或分割。
+   */
+  modelRecommended?: boolean;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -5284,6 +5304,26 @@ export interface EditDecision {
     order: Id[];
     durationMs: number;
   };
+  /**
+   * 本版实际使用的模型精选范围；缺省按 semantic 推断。
+   */
+  semanticScope?: "none" | "visual_only" | "visual_and_dialogue";
+  /**
+   * 实拍模式本地对白识别状态，如实区分正常、跳过与降级。
+   */
+  asrStatus?:
+    | "ready"
+    | "partial"
+    | "skipped_not_needed"
+    | "skipped_silent"
+    | "skipped_limit"
+    | "unavailable"
+    | "busy"
+    | "degraded";
+  /**
+   * 实拍模式本地识音降级或证据范围说明（不含对白原文）。
+   */
+  asrNote?: string;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -5326,6 +5366,10 @@ export interface EditJob {
       first: number;
       last: number;
     };
+    /**
+     * 本次外发授权范围；缺省按 visual_only 处理，绝不暗扩对白外发。
+     */
+    contentScope?: "visual_only" | "visual_and_dialogue";
   };
   /**
    * 本版确认命令含用户回听声明。缺省不推定已核对。

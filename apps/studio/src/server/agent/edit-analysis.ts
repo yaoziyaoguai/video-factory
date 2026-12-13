@@ -1,13 +1,16 @@
 import { spawn } from "node:child_process";
 import { speechSelection } from "./speech-selection.js";
-import type { EditDecision } from "../../shared/agent/generated/contracts.js";
-import { cutCount } from "../../shared/agent/edit-selection.js";
+import type { EditDecision, SpeechBoundary, SubtitleCue } from "../../shared/agent/generated/contracts.js";
+import { cutCount, HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS, wantsTrimStaticTail } from "../../shared/agent/edit-selection.js";
 import type { EditCandidate, EditJob, EditSource, ToolEditVideo } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
 import { speechCues, type SpeechTiming } from "./subtitle-track.js";
 
 export type RequiredRanges = NonNullable<Extract<ToolEditVideo, { action: "suggest" }>["mustKeep"]>;
-export type EditChoices = Pick<EditDecision, "budgetMs" | "coverage" | "complete" | "canvas" | "variant"> & { items: EditCandidate[]; order: string[]; summary: string; semantic: boolean };
+export type EditChoices = Pick<
+  EditDecision,
+  "budgetMs" | "coverage" | "complete" | "canvas" | "variant" | "semanticScope" | "asrStatus" | "asrNote"
+> & { items: EditCandidate[]; order: string[]; summary: string; semantic: boolean };
 
 interface AudioBucket {
   rms: number;
@@ -38,6 +41,9 @@ interface SceneSignature {
   meanMotion: number;
   peakMotion: number;
   audio: AudioSummary;
+  dialogue?: string;
+  audioState: NonNullable<EditCandidate["audioState"]>;
+  candidate: EditCandidate;
 }
 
 // 与调用方传入的 Map<string, Buffer> 绑定，免改 edit-service 签名即可跨源共享声画局部指纹。
@@ -177,10 +183,120 @@ async function scanAudioProfile(file: string, signal: AbortSignal): Promise<Audi
   try {
     const [code] = await Promise.all([closed, readStream()]);
     if (code !== 0) return [];
+    applyAdaptiveAudioActivity(buckets);
     return buckets;
   } finally {
     if (child.exitCode === null && !child.killed) child.kill();
   }
+}
+
+/**
+ * 仅在存在明显环境底噪且有足够动态范围（非恒定纯音/全静默）时抬高活跃门限，
+ * 避免室内外平稳底噪把整条素材都判为 active、导致停顿对齐和静尾检测失效。
+ */
+function applyAdaptiveAudioActivity(buckets: AudioBucket[]): void {
+  if (buckets.length < 10) return;
+  const sorted = buckets.map(b => b.rms).sort((a, b) => a - b);
+  const p15 = sorted[Math.floor((sorted.length - 1) * 0.15)]!;
+  const p90 = sorted[Math.floor((sorted.length - 1) * 0.9)]!;
+  if (p15 >= AUDIO_ACTIVE_RMS && p90 > p15 * 1.8) {
+    const threshold = Math.max(AUDIO_ACTIVE_RMS, p15 * 1.45, p15 + (p90 - p15) * 0.16);
+    for (const bucket of buckets) bucket.active = bucket.rms >= threshold;
+  }
+}
+
+function normalizeDialogueForCompare(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, "");
+}
+
+function dialogueSimilarity(a: string, b: string): number {
+  const na = normalizeDialogueForCompare(a);
+  const nb = normalizeDialogueForCompare(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const grams = (s: string) => {
+    const out = new Set<string>();
+    if (s.length < 2) {
+      out.add(s);
+      return out;
+    }
+    for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+    return out;
+  };
+  const ga = grams(na);
+  const gb = grams(nb);
+  let overlap = 0;
+  for (const g of ga) if (gb.has(g)) overlap++;
+  const union = ga.size + gb.size - overlap;
+  return union > 0 ? overlap / union : 0;
+}
+
+function formatDialogueExcerpt(cues: readonly SubtitleCue[]): string | undefined {
+  let joined = "";
+  for (const cue of cues) {
+    const piece = cue.text.trim().replace(/\s+/g, " ");
+    if (!piece) continue;
+    if (!joined) joined = piece;
+    else if (/[。！？；，、：…]$/.test(joined)) joined += piece;
+    else joined += " " + piece;
+  }
+  const clean = joined.trim();
+  if (!clean) return undefined;
+  const chars = [...clean];
+  if (chars.length <= HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS) return clean;
+  return chars.slice(0, HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS - 1).join("") + "…";
+}
+
+function projectDialogueForRange(
+  timing: SpeechTiming,
+  startMs: number,
+  endMs: number,
+  parentEndMs: number,
+  sourceDurationMs: number,
+): { dialogue?: string; uncertain: boolean; straddling: boolean } {
+  const usable = timing.words.filter(w => w.durationMs > 0 && w.offsetMs < sourceDurationMs && w.text.trim());
+  let straddling = false;
+  const selected: SpeechBoundary[] = [];
+  for (const word of usable) {
+    const wStart = word.offsetMs;
+    const wEnd = Math.min(sourceDurationMs, word.offsetMs + word.durationMs);
+    if (wEnd <= startMs || wStart >= endMs) continue;
+    // 任一词明显横跨子段边界时不把大跨度整句抄入半段，防子段串字并标待核对。
+    const crossesStart = wStart + 40 < startMs && wEnd - 40 > startMs;
+    const crossesEnd = wStart + 40 < endMs && wEnd - 40 > endMs;
+    if (crossesStart || crossesEnd) straddling = true;
+    if (wStart < startMs - 250 || wEnd > endMs + 250) continue;
+    const wMid = (wStart + wEnd) / 2;
+    const inHalfOpen = wMid >= startMs && (wMid < endMs || (endMs === parentEndMs && wMid <= endMs));
+    if (inHalfOpen) selected.push(word);
+  }
+  let joined = "";
+  for (const word of selected) {
+    const piece = word.text.trim();
+    if (!piece) continue;
+    if (
+      joined
+      && /[\p{Script=Latin}\d]$/u.test(joined)
+      && /^[\p{Script=Latin}\d]/u.test(piece)
+    ) {
+      joined += " ";
+    }
+    joined += piece;
+  }
+  const clean = joined.trim().replace(/\s+/g, " ");
+  let dialogue: string | undefined;
+  if (clean) {
+    const chars = [...clean];
+    dialogue = chars.length <= HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS
+      ? clean
+      : chars.slice(0, HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS - 1).join("") + "…";
+  }
+  const uncertain = Boolean(
+    straddling
+    || timing.uncertainMs?.some(at => at >= startMs && at < endMs)
+    || selected.some(w => unclearSpeechPattern.test(w.text.trim())),
+  );
+  return { ...(dialogue ? { dialogue } : {}), uncertain, straddling };
 }
 
 function resampleBins(values: readonly number[], bins: number): number[] {
@@ -287,6 +403,18 @@ function hasActiveAudioNear(buckets: readonly AudioBucket[], ms: number, radiusM
   return false;
 }
 
+function hasLoudBurstNear(buckets: readonly AudioBucket[], ms: number, radiusMs: number, noiseFloor: number): boolean {
+  if (!buckets.length) return false;
+  const floor = Math.max(AUDIO_ACTIVE_RMS * 3, noiseFloor * 2.5);
+  const from = Math.max(0, Math.floor((ms - radiusMs) / AUDIO_BUCKET_MS));
+  const to = Math.min(buckets.length, Math.ceil((ms + radiusMs) / AUDIO_BUCKET_MS));
+  for (let i = from; i < to; i++) {
+    const b = buckets[i]!;
+    if (b.active && b.rms >= floor) return true;
+  }
+  return false;
+}
+
 function findPauseCutMs(buckets: readonly AudioBucket[], minMs: number, maxMs: number, targetMs: number): number | null {
   if (!buckets.length || maxMs <= minMs) return null;
   const from = Math.max(0, Math.floor(minMs / AUDIO_BUCKET_MS));
@@ -313,8 +441,16 @@ function findPauseCutMs(buckets: readonly AudioBucket[], minMs: number, maxMs: n
   return candidates[0]!;
 }
 
-// 低分辨率逐窗扫描配合本地音量/停顿特征，只提供镜头、停顿与相似度线索；不声称已经听清对白或判断主体动作。
-export async function sceneChoices(file: string, slot: number, source: EditSource, signatures: Map<string, Buffer>, signal: AbortSignal, progress: (ms: number) => void) {
+// 低分辨率逐窗扫描配合本地音量/停顿及可选本地识音特征；绝不将对白原文写入 label 或 reason。
+export async function sceneChoices(
+  file: string,
+  slot: number,
+  source: EditSource,
+  signatures: Map<string, Buffer>,
+  signal: AbortSignal,
+  progress: (ms: number) => void,
+  speechTiming?: SpeechTiming,
+) {
   const child = spawn("ffmpeg", ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-threads", "2", "-i", file,
     "-an", "-vf", "fps=4,scale=32:18:flags=area,format=gray", "-f", "rawvideo", "pipe:1"], { signal, stdio: ["ignore", "pipe", "ignore"] });
   const closed = new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
@@ -347,25 +483,60 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
 
   if (!allFrames.length) throw new AgentError("INVALID_INPUT", `第 ${slot + 1} 个视频没有可分析的画面。`);
 
-  // 检测活跃内容后的长静止静默尾镜（至少 2 秒低动作且无声），避免尾镜拉低前段质量或混入有效画面。
+  const hasAsr = speechTiming !== undefined;
+  const usableWords = speechTiming?.words.filter(w => w.durationMs > 0 && w.offsetMs < source.durationMs && w.text.trim()) ?? [];
+  const dialogueCues: SubtitleCue[] = usableWords.length ? speechCues(speechTiming!, source.durationMs) : [];
+  const hasSpokenWordNear = (ms: number, radiusMs: number) =>
+    usableWords.some(w => w.offsetMs <= ms + radiusMs && w.offsetMs + w.durationMs >= ms - radiusMs)
+    || dialogueCues.some(c => c.startMs <= ms + radiusMs && c.endMs >= ms - radiusMs);
+  const cueContaining = (ms: number) => dialogueCues.find(c => c.startMs + 80 < ms && ms < c.endMs - 80);
+  const audioNoiseFloor = audioBuckets.length
+    ? [...audioBuckets.map(b => b.rms)].sort((a, b) => a - b)[Math.floor((audioBuckets.length - 1) * 0.15)]!
+    : 0;
+
+  // 检测活跃内容后的长静止空尾：
+  // - 有本地 ASR 时采用 1 秒（4 帧）保守运动窗口容许手持微抖（如均差 0.8–1.6、偶发单帧 >=1.5），
+  //   并与无词 + 低声能共同核验；退场实动（单帧 >=3.0 或窗口均差 >=1.8 或持续高帧差）与末尾短词均完整保护。
+  // - 无 ASR 沿用原逐帧阈值，不影响非 ASR 既定切点。
   const frameDiffs = allFrames.map((f, i) => (i === 0 ? 0 : frameDifference(f, allFrames[i - 1]!)));
   let tailSplitMs: number | null = null;
   if (source.durationMs >= 4000 && allFrames.length >= 16) {
     let lastActiveIdx = allFrames.length - 1;
     while (lastActiveIdx > 0) {
       const ms = lastActiveIdx * 250;
-      const moving = frameDiffs[lastActiveIdx]! >= 1.5;
-      const sounding = audioBuckets.length > 0 && hasActiveAudioNear(audioBuckets, ms, 125);
+      let moving: boolean;
+      if (hasAsr) {
+        const winEnd = Math.min(frameDiffs.length, lastActiveIdx + 4);
+        const winStart = Math.max(1, winEnd - 4);
+        const win = frameDiffs.slice(winStart, winEnd);
+        const winMean = win.reduce((sum, d) => sum + d, 0) / Math.max(1, win.length);
+        const sustainedHigh = win.filter(d => d >= 1.65).length >= 3;
+        moving = frameDiffs[lastActiveIdx]! >= 3.0 || winMean >= 1.8 || sustainedHigh;
+      } else {
+        moving = frameDiffs[lastActiveIdx]! >= 1.5;
+      }
+      const sounding = hasAsr
+        ? hasSpokenWordNear(ms, 250) || (audioBuckets.length > 0 && hasLoudBurstNear(audioBuckets, ms, 125, audioNoiseFloor))
+        : audioBuckets.length > 0 && hasActiveAudioNear(audioBuckets, ms, 125);
       if (moving || sounding) break;
       lastActiveIdx--;
     }
     const quietTailStartMs = (lastActiveIdx + 1) * 250;
     const hadPriorActivity =
       frameDiffs.slice(1, lastActiveIdx + 1).some(d => d >= 3.0) ||
+      dialogueCues.some(c => c.endMs <= quietTailStartMs + 250) ||
       (audioBuckets.length > 0 && summarizeAudioSegment(audioBuckets, 0, quietTailStartMs).activeRatio >= 0.15);
     if (hadPriorActivity && source.durationMs - quietTailStartMs >= 2000) {
       const candidateTail = Math.min(source.durationMs - 1500, Math.round((quietTailStartMs + 250) / 250) * 250);
-      if (candidateTail >= 750 && source.durationMs - candidateTail >= 1500) {
+      const tailAudioQuiet = !hasAsr || !audioBuckets.length
+        || summarizeAudioSegment(audioBuckets, candidateTail, source.durationMs).meanRms
+          <= Math.max(AUDIO_ACTIVE_RMS * 2.5, audioNoiseFloor * 2.0);
+      if (
+        candidateTail >= 750
+        && source.durationMs - candidateTail >= 1500
+        && !hasSpokenWordNear(candidateTail, 150)
+        && tailAudioQuiet
+      ) {
         tailSplitMs = candidateTail;
       }
     }
@@ -378,6 +549,23 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
   let startMs = 0;
   let prevCrossedAudio = false;
   const activeLimitMs = tailSplitMs ?? source.durationMs;
+
+  const findCueGapCutMs = (minMs: number, maxMs: number, targetMs: number): number | null => {
+    if (!dialogueCues.length || maxMs <= minMs) return null;
+    const candidates: number[] = [];
+    for (let idx = 0; idx < dialogueCues.length; idx++) {
+      const cue = dialogueCues[idx]!;
+      const next = dialogueCues[idx + 1];
+      const maxEdge = next ? Math.max(cue.endMs, next.startMs - 100) : activeLimitMs;
+      const snapped = Math.min(maxEdge, Math.round((cue.endMs + 180) / 250) * 250);
+      if (snapped >= minMs && snapped <= maxMs && !cueContaining(snapped)) {
+        candidates.push(snapped);
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => Math.abs(a - targetMs) - Math.abs(b - targetMs) || a - b);
+    return candidates[0]!;
+  };
 
   while (startMs < activeLimitMs) {
     const startIdx = Math.min(allFrames.length - 1, Math.floor(startMs / 250));
@@ -397,10 +585,40 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
           settledMs = (i + 1) * 250;
         }
         cutMs = settledMs;
+        if (dialogueCues.length > 0 && cueContaining(settledMs)) crossedAudio = true;
         break;
       }
       if (ms - startMs >= 6000) {
-        // 2. 6 秒软窗：若切点处正在发声，优先向 [4.25s, 7.75s] 内的真实停顿对齐，避免截断连续表达。
+        // 2. 6 秒软窗：有本地对白时优先避开句内硬切（最多放宽到 10 秒以保全完整句），再回退到停顿对齐。
+        if (dialogueCues.length > 0) {
+          const activeCue = cueContaining(ms);
+          if (activeCue) {
+            const cueIndex = dialogueCues.indexOf(activeCue);
+            const nextCue = dialogueCues[cueIndex + 1];
+            const afterCap = nextCue ? Math.max(activeCue.endMs, nextCue.startMs - 80) : activeLimitMs;
+            const after = Math.min(activeLimitMs, afterCap, Math.round((activeCue.endMs + 180) / 250) * 250);
+            const before = Math.max(startMs + 1500, Math.round((activeCue.startMs - 150) / 250) * 250);
+            if (
+              after - startMs <= 10_000
+              && after - startMs >= 750
+              && (activeLimitMs - after === 0 || activeLimitMs - after >= 500)
+              && !cueContaining(after)
+            ) {
+              cutMs = after;
+            } else if (before < ms && before - startMs >= 1500 && !cueContaining(before)) {
+              cutMs = before;
+            } else {
+              cutMs = ms;
+              crossedAudio = true;
+            }
+            break;
+          }
+          const cueGap = findCueGapCutMs(startMs + 4250, Math.min(activeLimitMs - 500, softMaxMs), startMs + 6000);
+          if (cueGap !== null) {
+            cutMs = cueGap;
+            break;
+          }
+        }
         if (audioBuckets.length > 0 && hasActiveAudioNear(audioBuckets, ms, 200)) {
           const snapped = findPauseCutMs(
             audioBuckets,
@@ -408,7 +626,7 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
             Math.min(activeLimitMs - 500, softMaxMs),
             startMs + 6000,
           );
-          if (snapped !== null) {
+          if (snapped !== null && (!dialogueCues.length || !cueContaining(snapped))) {
             cutMs = snapped;
           } else {
             cutMs = ms;
@@ -448,7 +666,83 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
     });
   }
 
+  // 在已有较长对白候选（>=5s）内部，若遇明显低能量句隙（>=220ms）后紧接明显动作上升，
+  // 至多补留 1 个可选边界（两侧均 >=1.5s），方便模型/用户保留前段对白同时删去后段重复动作；不普遍碎切。
+  const refinedCuts: typeof cuts = [];
   for (const segment of cuts) {
+    if (segment.staticTail || dialogueCues.length < 2 || segment.endMs - segment.startMs < 5000) {
+      refinedCuts.push(segment);
+      continue;
+    }
+    let bestSplitMs: number | null = null;
+    let bestScore = 0;
+    for (let idx = 0; idx < dialogueCues.length - 1; idx++) {
+      const prevCue = dialogueCues[idx]!;
+      const nextCue = dialogueCues[idx + 1]!;
+      const gapStart = prevCue.endMs;
+      const gapEnd = nextCue.startMs;
+      const gapMs = gapEnd - gapStart;
+      if (gapMs < 220) continue;
+      const gapMid = Math.round((gapStart + gapEnd) / 2);
+      const snapped = Math.round(gapMid / 250) * 250;
+      const candidateMs = snapped >= gapStart && snapped <= gapEnd ? snapped : gapMid;
+      if (candidateMs - segment.startMs < 1500 || segment.endMs - candidateMs < 1500) continue;
+      if (cueContaining(candidateMs)) continue;
+
+      // 核验句隙处确实存在低声能谷值（或足够长停顿）。
+      let lowEnergyGap = gapMs >= 320;
+      if (audioBuckets.length > 0) {
+        const prevAudio = summarizeAudioSegment(audioBuckets, Math.max(segment.startMs, gapStart - 1200), gapStart);
+        const gapAudio = summarizeAudioSegment(audioBuckets, gapStart, gapEnd);
+        if (gapAudio.activeRatio <= 0.5 || (prevAudio.meanRms > 1e-4 && gapAudio.meanRms <= prevAudio.meanRms * 0.65)) {
+          lowEnergyGap = true;
+        }
+      }
+      if (!lowEnergyGap) continue;
+
+      // 核验句隙之后 2.25 秒内出现明显动作上升（远超轻微相机抖动）。
+      const preFrom = Math.max(1, Math.floor(Math.max(segment.startMs, candidateMs - 2000) / 250));
+      const preTo = Math.min(frameDiffs.length, Math.max(preFrom + 1, Math.floor(candidateMs / 250)));
+      const postFrom = Math.min(frameDiffs.length - 1, Math.max(1, Math.ceil(candidateMs / 250)));
+      const postTo = Math.min(frameDiffs.length, Math.max(postFrom + 1, Math.ceil(Math.min(segment.endMs, candidateMs + 2250) / 250)));
+      const preSlice = frameDiffs.slice(preFrom, preTo);
+      const postSlice = frameDiffs.slice(postFrom, postTo);
+      if (!preSlice.length || !postSlice.length) continue;
+      const preMean = preSlice.reduce((sum, d) => sum + d, 0) / preSlice.length;
+      const postMean = postSlice.reduce((sum, d) => sum + d, 0) / postSlice.length;
+      const postPeak = Math.max(...postSlice);
+      const clearMotionRise = postPeak >= 8 && (postMean >= preMean + 2.5 || postPeak >= Math.max(8, preMean * 2.2));
+      if (!clearMotionRise) continue;
+
+      const score = postPeak - preMean + Math.max(0, postMean - preMean);
+      if (score > bestScore) {
+        bestScore = score;
+        bestSplitMs = candidateMs;
+      }
+    }
+    if (bestSplitMs !== null) {
+      refinedCuts.push(
+        {
+          startMs: segment.startMs,
+          endMs: bestSplitMs,
+          crossedAudioStart: segment.crossedAudioStart,
+          crossedAudioEnd: false,
+          staticTail: false,
+        },
+        {
+          startMs: bestSplitMs,
+          endMs: segment.endMs,
+          crossedAudioStart: false,
+          crossedAudioEnd: segment.crossedAudioEnd,
+          staticTail: false,
+        },
+      );
+    } else {
+      refinedCuts.push(segment);
+    }
+  }
+
+  for (const segment of refinedCuts) {
     const { startMs: segStart, endMs: segEnd, crossedAudioStart, crossedAudioEnd, staticTail } = segment;
     const fromIdx = Math.min(allFrames.length - 1, Math.floor(segStart / 250));
     const toIdx = Math.min(allFrames.length, Math.max(fromIdx + 1, Math.ceil(segEnd / 250)));
@@ -461,34 +755,48 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
     const peakMotion = segDiffs.length ? Math.max(...segDiffs) : 0;
     const edges = frameEdgeStats(mid);
     const audio = summarizeAudioSegment(audioBuckets, segStart, segEnd);
-    const hasValidInfo = edges.peak >= 10 || edges.density >= 1.2 || motion >= 2.0 || audio.activeRatio >= 0.2;
+    const overlappingCues = dialogueCues.filter(cue => {
+      const overlap = Math.min(segEnd, cue.endMs) - Math.max(segStart, cue.startMs);
+      const midCue = (cue.startMs + cue.endMs) / 2;
+      return overlap >= Math.min(200, Math.max(1, (cue.endMs - cue.startMs) * 0.5)) || (midCue >= segStart && midCue < segEnd);
+    });
+    const segDialogue = formatDialogueExcerpt(overlappingCues);
+    const dialogueUncertain = Boolean(
+      hasAsr && (
+        speechTiming?.uncertainMs?.some(at => at >= segStart && at < segEnd)
+        || overlappingCues.some(c => unclearSpeechPattern.test(c.text.trim()))
+      ),
+    );
+    const relativeModulation = audio.rmsStd / Math.max(audio.meanRms, 1e-4);
+    const hasModulatedAudio = audio.activeRatio >= 0.15 && audio.rmsStd >= 0.015 && relativeModulation >= 0.08;
+    const audioState: NonNullable<EditCandidate["audioState"]> = !source.hasAudio
+      ? "silent"
+      : segDialogue
+        ? (dialogueUncertain ? "speech_unverified" : "speech")
+        : hasAsr
+          ? (audio.activeRatio >= 0.12 ? "ambient" : "silent")
+          : hasModulatedAudio
+            ? "speech_unverified"
+            : audio.activeRatio >= 0.08
+              ? "ambient"
+              : "silent";
+    const hasValidInfo = edges.peak >= 10 || edges.density >= 1.2 || motion >= 2.0 || audio.activeRatio >= 0.2 || Boolean(segDialogue);
     const isEmptyBlank = contrast < 5 && !hasValidInfo;
     const lowContrastWithInfo = contrast < 14 && hasValidInfo;
 
     let quality = Math.round(Math.max(0, Math.min(100, 55 + Math.min(45, contrast) - Math.abs(mean - 128) / 3 - Math.max(0, motion - 25))));
-    if (lowContrastWithInfo) quality = Math.max(quality, audio.activeRatio >= 0.2 ? 68 : 66);
+    if (lowContrastWithInfo) quality = Math.max(quality, audio.activeRatio >= 0.2 || segDialogue ? 68 : 66);
     if (isEmptyBlank) quality = Math.min(quality, 34);
     if (staticTail) quality = Math.min(quality, 28);
 
     const id = `v${slot}-${segStart}`;
     const endpoints = Buffer.concat([frames[0]!, mid, frames.at(-1)!]);
     const fivePoint = [0, 0.25, 0.5, 0.75, 1].map(ratio => frames[Math.min(frames.length - 1, Math.floor(ratio * (frames.length - 1)))]!);
-    const signature: SceneSignature = {
-      id,
-      slot,
-      startMs: segStart,
-      endMs: segEnd,
-      endpoints,
-      fivePoint,
-      motionCurve: resampleBins(segDiffs, 8),
-      meanMotion: motion,
-      peakMotion,
-      audio,
-    };
 
     let duplicateOf: string | undefined;
     let visualSimilarNote: string | undefined;
     let reviewHint: EditCandidate["reviewHint"] | undefined;
+    let distinctAudio = false;
     for (const [candidateId, otherBuf] of signatures) {
       let distance = 0;
       for (let i = 0; i < otherBuf.length && distance < 5 * otherBuf.length; i++) {
@@ -497,12 +805,47 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
       if (distance >= 5 * otherBuf.length) continue;
       const other = richTable.get(candidateId);
       const refSpan = other ? sourceSpanLabel(other.slot, other.startMs, other.endMs) : candidateId;
-      if (other && audioSignificantlyDiffers(signature.audio, other.audio)) {
+      if (other && segDialogue && other.dialogue) {
+        const similarity = dialogueSimilarity(segDialogue, other.dialogue);
+        const minLen = Math.min(normalizeDialogueForCompare(segDialogue).length, normalizeDialogueForCompare(other.dialogue).length);
+        if (similarity < 0.45) {
+          // 动作/构图近似但对白文本不同：回标双方 distinctAudio，避免无声路径误删前段铺垫或后段接话。
+          distinctAudio = true;
+          other.candidate.distinctAudio = true;
+          visualSimilarNote = `与${refSpan}动作近似但对白不同，不按重复自动删去`;
+          continue;
+        }
+        if (similarity >= 0.65 && minLen >= 4) {
+          duplicateOf = candidateId;
+          reviewHint = "repeat";
+          visualSimilarNote = `与${refSpan}动作和对白均高度重复，待核对`;
+          break;
+        }
+        distinctAudio = true;
+        other.candidate.distinctAudio = true;
+        reviewHint = "repeat";
+        visualSimilarNote = `与${refSpan}画面近似且对白部分相近，请回听核对`;
+        continue;
+      }
+      if (other && Boolean(segDialogue) !== Boolean(other.dialogue)) {
+        distinctAudio = true;
+        other.candidate.distinctAudio = true;
+        visualSimilarNote = `与${refSpan}画面近似但对白有无不同，不按重复自动删去`;
+        continue;
+      }
+      if (other && audioSignificantlyDiffers(audio, other.audio)) {
         // 固定机位但台词/声音显著不同，绝不凭画面相似自动删整段；用中性事实措辞避免后续淘汰时与「查看删减」矛盾。
+        distinctAudio = true;
+        other.candidate.distinctAudio = true;
         visualSimilarNote = `与${refSpan}画面近似但声音不同，不按重复自动删去`;
         continue;
       }
-      if (other && motionSignificantlyDiffers(signature, other)) {
+      if (other && motionSignificantlyDiffers({
+        id, slot, startMs: segStart, endMs: segEnd, endpoints, fivePoint,
+        motionCurve: resampleBins(segDiffs, 8), meanMotion: motion, peakMotion, audio,
+        ...(segDialogue ? { dialogue: segDialogue } : {}), audioState,
+        candidate: null as unknown as EditCandidate,
+      }, other)) {
         visualSimilarNote = `与${refSpan}构图接近但动作变化不同，不按重复自动删去`;
         continue;
       }
@@ -518,10 +861,6 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
       visualSimilarNote = `可能重复，待核对（参考${refSpan}）`;
       break;
     }
-    if (!duplicateOf) {
-      signatures.set(id, endpoints);
-      richTable.set(id, signature);
-    }
 
     const evidence: string[] = [];
     if (staticTail) {
@@ -535,14 +874,22 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
       else evidence.push("曝光正常");
       evidence.push(motion > 20 ? "运动明显" : "相对平稳");
       if (!source.hasAudio) evidence.push("无音轨");
+      if (segDialogue) {
+        if (dialogueUncertain) {
+          reviewHint ??= "low_confidence";
+          evidence.push("本地检出对白但部分识音存疑，请回听核对");
+        } else {
+          evidence.push("本地检出对白");
+        }
+      }
     }
     if (visualSimilarNote) evidence.push(visualSimilarNote);
     if (crossedAudioStart || crossedAudioEnd) {
       reviewHint ??= "low_confidence";
-      evidence.push(`音频连续，切点待核对（${sourceSpanLabel(slot, segStart, segEnd)}）`);
+      evidence.push(`${dialogueCues.length > 0 ? "对白或音频连续" : "音频连续"}，切点待核对（${sourceSpanLabel(slot, segStart, segEnd)}）`);
     }
 
-    items.push({
+    const candidate: EditCandidate = {
       id,
       slot,
       startMs: segStart,
@@ -551,39 +898,116 @@ export async function sceneChoices(file: string, slot: number, source: EditSourc
       label: staticTail ? `尾镜 ${items.length + 1}` : `镜头 ${items.length + 1}`,
       reason: evidence.join("，").slice(0, 500),
       quality,
+      audioState,
+      ...(segDialogue ? { dialogue: segDialogue } : {}),
+      ...(distinctAudio ? { distinctAudio: true } : {}),
       ...(duplicateOf ? { duplicateOf } : {}),
       ...(reviewHint ? { reviewHint } : {}),
       frameMs: Math.floor((segStart + segEnd) / 2),
       locked: false,
-    });
+    };
+    items.push(candidate);
+
+    if (!duplicateOf) {
+      signatures.set(id, endpoints);
+      richTable.set(id, {
+        id,
+        slot,
+        startMs: segStart,
+        endMs: segEnd,
+        endpoints,
+        fivePoint,
+        motionCurve: resampleBins(segDiffs, 8),
+        meanMotion: motion,
+        peakMotion,
+        audio,
+        ...(segDialogue ? { dialogue: segDialogue } : {}),
+        audioState,
+        candidate,
+      });
+    }
   }
 
   return items;
 }
 
-function splitScenes(items: EditCandidate[], required: RequiredRanges, targetMs: number) {
+function splitScenes(
+  items: EditCandidate[],
+  required: RequiredRanges,
+  targetMs: number,
+  sources: readonly EditSource[],
+  speechTimings?: ReadonlyMap<number, SpeechTiming>,
+) {
   return items.flatMap(item => {
     const points = new Set([item.startMs, item.endMs]);
     for (const r of required) if (r.slot === item.slot) {
       for (const t of [r.startMs, r.endMs]) if (t > item.startMs && t < item.endMs) points.add(t);
     }
     if (points.size === 2 && item.endMs - item.startMs <= targetMs) return [item];
-    // 不丢弃未入选部分。短目标也能回看原镜头，精确必留不会锁住整段。
+    // 不丢弃未入选部分。短目标/片内必留切分时，若有首轮内存词时间则按子段原片边界重投影（防串字）；无词时间绝不猜测回填。
     const edges = [...points].sort((a, b) => a - b);
+    const timing = speechTimings?.get(item.slot);
+    const sourceDurationMs = sources[item.slot]?.durationMs ?? item.endMs;
+    const hadDialogueText = Boolean(item.dialogue?.trim());
+    const hadDialogueChars = item.dialogue?.trim().length ?? 0;
     return edges.slice(1).flatMap((end, index) => {
       const begin = edges[index]!;
       const count = Math.ceil((end - begin) / Math.max(250, targetMs));
       const boundary = (i: number) => begin + Math.round((end - begin) * i / count);
       return Array.from({ length: count }, (_, i) => {
         const startMs = boundary(i), endMs = boundary(i + 1);
-        return { ...item, id: `v${item.slot}-${startMs}`, startMs, endMs, frameMs: Math.floor((startMs + endMs) / 2) };
+        const { dialogue: _hadDialogue, ...rest } = item;
+        if (timing) {
+          const projected = projectDialogueForRange(timing, startMs, endMs, item.endMs, sourceDurationMs);
+          const nextAudioState: EditCandidate["audioState"] = projected.dialogue
+            ? (projected.uncertain ? "speech_unverified" : "speech")
+            : projected.straddling
+              ? "speech_unverified"
+              : item.audioState === "silent"
+                ? "silent"
+                : "ambient";
+          const nextReviewHint = projected.uncertain ? (rest.reviewHint ?? "low_confidence") : rest.reviewHint;
+          const nextReason = projected.straddling && !projected.dialogue
+            ? `${rest.reason}；切分边界横跨对白，当前子段未附对白摘录，请回听核对`.slice(0, 500)
+            : projected.straddling
+              ? `${rest.reason}；切分边界贴近词尾，请回听核对衔接`.slice(0, 500)
+              : rest.reason;
+          return {
+            ...rest,
+            audioState: nextAudioState,
+            ...(projected.dialogue ? { dialogue: projected.dialogue } : {}),
+            ...(nextReviewHint ? { reviewHint: nextReviewHint } : {}),
+            reason: nextReason,
+            id: `v${item.slot}-${startMs}`,
+            startMs,
+            endMs,
+            frameMs: Math.floor((startMs + endMs) / 2),
+          };
+        }
+        return {
+          ...rest,
+          ...(hadDialogueText ? {
+            audioState: "speech_unverified" as const,
+            reviewHint: "low_confidence" as const,
+            reason: `${rest.reason}；原段含 ${hadDialogueChars} 字本地对白，切分后未附对白摘录，请回听核对`.slice(0, 500),
+          } : {}),
+          id: `v${item.slot}-${startMs}`,
+          startMs,
+          endMs,
+          frameMs: Math.floor((startMs + endMs) / 2),
+        };
       });
     });
   });
 }
 
-export function localChoices(job: EditJob, items: EditCandidate[], required: RequiredRanges): EditChoices {
-  if (job.mode === "highlights") items = splitScenes(items, required, job.targetMs);
+export function localChoices(
+  job: EditJob,
+  items: EditCandidate[],
+  required: RequiredRanges,
+  speechTimings?: ReadonlyMap<number, SpeechTiming>,
+): EditChoices {
+  if (job.mode === "highlights") items = splitScenes(items, required, job.targetMs, job.sources, speechTimings);
   if (!items.length || items.length > 10000) throw new AgentError("INVALID_INPUT", "没有候选或候选过多，请按主题分批选择。");
   for (const item of items) {
     item.locked = required.some(range => range.slot === item.slot && range.startMs < item.endMs && range.endMs > item.startMs);
@@ -599,12 +1023,19 @@ export function localChoices(job: EditJob, items: EditCandidate[], required: Req
     const starts = new Set(items.filter(c => c.locked).map(c => `${c.slot}/${c.startMs}`));
     const ends = new Set(items.filter(c => c.locked).map(c => `${c.slot}/${c.endMs}`));
     let used = items.reduce((ms, c) => ms + (c.locked ? weight(c) : 0), 0);
-    // 全局画质排序会让同一高对比镜头的相邻窗口占满时长。先选不同来源，再补同源窗口；长静止尾镜排在有效镜头之后。
+    // 全局画质排序会让同一高对比镜头的相邻窗口占满时长。先选不同来源，再补同源窗口；长静止尾镜排在有效镜头之后，有本地对白的镜头优先于静默空镜。
     const isStaticTail = (c: EditCandidate) => c.reason.includes("长静止尾镜");
-    const ranked = [...items].sort((a, b) => Number(isStaticTail(a)) - Number(isStaticTail(b)) || b.quality! - a.quality!);
+    const hasDialogue = (c: EditCandidate) => Boolean(c.dialogue);
+    const trimStaticTail = wantsTrimStaticTail(job.goal, job.sourceGoal) && items.some(c => !isStaticTail(c));
+    const ranked = [...items].sort((a, b) =>
+      Number(isStaticTail(a)) - Number(isStaticTail(b))
+      || Number(hasDialogue(b)) - Number(hasDialogue(a))
+      || b.quality! - a.quality!,
+    );
     const represented = new Set(items.filter(c => c.locked).map(c => c.slot));
     for (const distinct of [true, false]) for (const item of ranked) {
       if (keep.has(item.id) || item.duplicateOf || used + weight(item) > job.targetMs) continue;
+      if (trimStaticTail && isStaticTail(item) && !item.locked) continue;
       if (distinct && represented.has(item.slot)) continue;
       const start = `${item.slot}/${item.startMs}`, end = `${item.slot}/${item.endMs}`;
       const count = cuts + 1 - Number(ends.has(start)) - Number(starts.has(end));
@@ -612,8 +1043,16 @@ export function localChoices(job: EditJob, items: EditCandidate[], required: Req
       starts.add(start); ends.add(end); cuts = count;
       keep.add(item.id); represented.add(item.slot); used += weight(item);
     }
-    for (const item of items) if (!keep.has(item.id) && !item.duplicateOf)
+    for (const item of items) if (!keep.has(item.id) && !item.duplicateOf) {
+      if (trimStaticTail && isStaticTail(item)) {
+        item.reason += "；按去片尾空等要求初筛未选，可在「查看删减」一键恢复";
+        continue;
+      }
+      if (item.dialogue || (item.distinctAudio && item.audioState === "speech_unverified")) {
+        item.reviewHint ??= "fact";
+      }
       item.reason += "；为其他镜头留出时长，可替换";
+    }
   }
   if (keep.size === 0) {
     summary = "没有适合目标时长的完整片段，请恢复要保留的内容或调整时长。";
@@ -624,5 +1063,5 @@ export function localChoices(job: EditJob, items: EditCandidate[], required: Req
   } else if (items.some(item => item.duplicateOf || item.reviewHint === "repeat")) {
     summary = "画质与原声初筛：部分镜头可能重复，待核对；尚未核对主体和动作，可恢复或按目标精选。";
   }
-  return { items, order: items.filter(c => keep.has(c.id)).map(c => c.id), semantic: false, summary };
+  return { items, order: items.filter(c => keep.has(c.id)).map(c => c.id), semantic: false, semanticScope: "none", summary };
 }

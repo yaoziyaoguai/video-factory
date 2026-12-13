@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ChevronRight, FileText, Film, Image, AudioLines, Sparkles, MessageCircle, Scissors, Upload } from "lucide-react";
 import type { ArtifactHead } from "./api.js";
+import type { PendingUpload } from "./useComposerUploads.js";
 import type { Work } from "../../shared/agent/generated/contracts.js";
 
 export function ArtifactIcon({ kind }: { kind: ArtifactHead["kind"] }) {
@@ -65,8 +66,74 @@ const waveform = Array.from({ length: 89 }, (_, i) => {
   return `M${19 + i * 4} ${(126-h).toFixed(1)}v${(2*h).toFixed(1)}`;
 }).join("");
 
-export function FrameEmptyPreview({ onAttach, files = 0, disabled }: {
-  onAttach?: (files?: File[]) => void; files?: number; disabled?: boolean;
+// 空舞台提示与对话框上方上传状态同步，每态单句，避免未就绪时诱导发送。
+function describeEmptyStageUpload({
+  files,
+  pending,
+  hasPendingRecovery,
+  storageUnreadable,
+  autoSendArmed,
+  canSend,
+  chatHidden,
+}: {
+  files: number;
+  pending: readonly Pick<PendingUpload, "phase">[];
+  hasPendingRecovery: boolean;
+  storageUnreadable: boolean;
+  autoSendArmed: boolean;
+  canSend: boolean;
+  chatHidden: boolean;
+}): string {
+  if (storageUnreadable) return "无法读取附件草稿，请恢复浏览器本地存储后重试。";
+  if (hasPendingRecovery) {
+    return chatHidden ? "有素材待核对，请先展开「对话」继续或移除。" : "有素材待核对，请在对话框上方继续或移除。";
+  }
+  const uploading = pending.some(job => job.phase === "uploading" || job.phase === "queued");
+  const selected = pending.some(job => job.phase === "selected");
+  const failed = pending.some(job => job.phase === "failed");
+  if (uploading) {
+    if (failed) {
+      return chatHidden ? "部分素材失败，等传输结束后展开「对话」重试或移除。" : "部分素材失败，等传输结束后在对话中重试或移除。";
+    }
+    if (selected) {
+      return chatHidden ? "上传中，新增素材请等传输结束后展开「对话」确认。" : "上传中，新增素材请等传输结束后在对话框上方确认。";
+    }
+    if (autoSendArmed) return "传完会自动发送，无需再点。";
+    if (!canSend) return "上传中，发送前请先配置文本模型。";
+    return chatHidden ? "上传中，可展开「对话」先写要求，点「传完发」。" : "上传中，可以先写要求，点「传完发」。";
+  }
+  if (selected) {
+    return chatHidden ? "先展开「对话」，在输入框上方确认上传。" : "先在对话框上方确认上传。";
+  }
+  if (failed) {
+    return chatHidden ? "有素材上传失败，请展开「对话」重试或移除。" : "有素材上传失败，请在对话中重试或移除。";
+  }
+  if (files > 0) {
+    return chatHidden ? "素材已就绪，请展开「对话」写下剪辑要求。" : "在对话里写下剪辑要求，发送后开始处理。";
+  }
+  return "把视频、图片或音频拖到这里，也可以先聊想法。";
+}
+
+export function FrameEmptyPreview({
+  onAttach,
+  files = 0,
+  disabled,
+  pending = [],
+  hasPendingRecovery = false,
+  storageUnreadable = false,
+  autoSendArmed = false,
+  canSend = true,
+  chatHidden = false,
+}: {
+  onAttach?: (files?: File[]) => void;
+  files?: number;
+  disabled?: boolean;
+  pending?: readonly Pick<PendingUpload, "phase">[];
+  hasPendingRecovery?: boolean;
+  storageUnreadable?: boolean;
+  autoSendArmed?: boolean;
+  canSend?: boolean;
+  chatHidden?: boolean;
 }) {
   const [hover, setHover] = useState(false);
   const active = hover && onAttach && !disabled;
@@ -103,7 +170,7 @@ export function FrameEmptyPreview({ onAttach, files = 0, disabled }: {
     </svg>
     <h2>{active ? "松开，添加到当前对话" : files ? `已选择 ${files} 件素材` : "有素材想剪？"}</h2>
     {onAttach && !disabled ? <>
-      <p>{files ? "在对话里写下剪辑要求，发送后开始处理。" : "把视频、图片或音频拖到这里，也可以先聊想法。"}</p>
+      <p>{describeEmptyStageUpload({ files, pending, hasPendingRecovery, storageUnreadable, autoSendArmed, canSend, chatHidden })}</p>
       <button className="agent-stage-attach" type="button" onClick={() => onAttach()}><Upload aria-hidden="true" />{files ? "继续添加素材" : "选择素材"}</button>
     </> : <p>脚本、片段和成片会显示在这里。</p>}
   </div>;
