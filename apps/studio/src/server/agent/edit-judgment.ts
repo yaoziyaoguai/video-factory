@@ -52,7 +52,60 @@ export interface JudgeSelectionOptions {
 
 type JudgeResult = { EditJudgments: EditJudgments; EditNarrative: EditNarrative };
 
-function sanitizeOptionalCraft(rawCraft: unknown): { craft?: EditAssembly; dropped: boolean } {
+const CONTRACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
+const NARRATIVE_SUMMARY_MAX_CHARS = 440;
+const NARRATIVE_SUMMARY_SENTENCE_NOTICE = "（说明较长已节选，请核对剪点）";
+const NARRATIVE_SUMMARY_ELLIPSIS_NOTICE = "…（说明较长已节选，请核对剪点）";
+const NARRATIVE_ALLOWED_KEYS = new Set(["order", "required", "summary", "craft"]);
+const MISPLACED_CRAFT_KEYS = new Set(["lCuts", "covers", "framings"]);
+
+function isValidCraftId(id: string, validIds?: ReadonlySet<string>): boolean {
+  return CONTRACT_ID_PATTERN.test(id) && (!validIds || validIds.has(id));
+}
+
+/** 非空超长摘要按 Unicode 码点安全裁切至 440 字以内，优先保留完整句子并注明已节选。 */
+function truncateNarrativeSummary(trimmed: string): string {
+  const chars = [...trimmed];
+  if (chars.length <= NARRATIVE_SUMMARY_MAX_CHARS) return trimmed;
+  const sentenceBudget = NARRATIVE_SUMMARY_MAX_CHARS - [...NARRATIVE_SUMMARY_SENTENCE_NOTICE].length;
+  const minSentenceCut = Math.min(sentenceBudget, 40);
+  for (let i = sentenceBudget - 1; i >= minSentenceCut; i--) {
+    const ch = chars[i]!;
+    const isSentenceEnd =
+      ch === "。" || ch === "！" || ch === "？" || ch === "；" || ch === "!" || ch === "?" || ch === ";"
+      || (ch === "." && !(/[0-9]/.test(chars[i - 1] ?? "") && /[0-9]/.test(chars[i + 1] ?? "")));
+    if (isSentenceEnd) {
+      return `${chars.slice(0, i + 1).join("").trimEnd()}${NARRATIVE_SUMMARY_SENTENCE_NOTICE}`;
+    }
+  }
+  const ellipsisBudget = NARRATIVE_SUMMARY_MAX_CHARS - [...NARRATIVE_SUMMARY_ELLIPSIS_NOTICE].length;
+  return `${chars.slice(0, ellipsisBudget).join("").trimEnd()}${NARRATIVE_SUMMARY_ELLIPSIS_NOTICE}`;
+}
+
+/** 固定、不带任何模型原文或未知字段名的中文失败诊断，区分分批/统筹及失败字段类别。 */
+function schemaRejectionMessage(schema: keyof JudgeResult, validationMessage: string): string {
+  const parts = validationMessage.split("; ").map(s => s.trim()).filter(Boolean);
+  const match = (pattern: RegExp) => parts.some(part => pattern.test(part));
+  if (schema === "EditNarrative") {
+    if (match(/^\/ must be object\b/)) return "跨段统筹选段依据不足，返回格式不是对象，原选段未变。";
+    if (match(/^\/order\b|required property 'order'/)) return "跨段统筹选段依据不足，选段顺序无效，原选段未变。";
+    if (match(/^\/required\b|required property 'required'/)) return "跨段统筹选段依据不足，必留片段字段无效，原选段未变。";
+    if (match(/^\/summary\b|required property 'summary'/)) return "跨段统筹选段依据不足，摘要说明无效，原选段未变。";
+    if (match(/^\/craft\b/)) return "跨段统筹选段依据不足，可选修饰格式无效，原选段未变。";
+    if (match(/additional properties/)) return "跨段统筹选段依据不足，包含未支持字段，原选段未变。";
+    return "跨段统筹选段依据不足，结构不符合要求，原选段未变。";
+  }
+  if (match(/^\/ must be array\b|^\/ must NOT have (?:fewer|more) than\b/)) return "分批选段依据不足，返回格式不是有效列表，原选段未变。";
+  if (match(/^\/\d+\/id\b|required property 'id'/)) return "分批选段依据不足，片段编号无效，原选段未变。";
+  if (match(/^\/\d+\/label\b|required property 'label'/)) return "分批选段依据不足，片段标题无效，原选段未变。";
+  if (match(/^\/\d+\/reason\b|required property 'reason'/)) return "分批选段依据不足，选段理由无效，原选段未变。";
+  if (match(/^\/\d+\/(?:keep|required)\b|required property '(?:keep|required)'/)) return "分批选段依据不足，保留标记无效，原选段未变。";
+  if (match(/^\/\d+\/position\b|required property 'position'/)) return "分批选段依据不足，入选顺序无效，原选段未变。";
+  if (match(/additional properties/)) return "分批选段依据不足，包含未支持字段，原选段未变。";
+  return "分批选段依据不足，结构不符合要求，原选段未变。";
+}
+
+function sanitizeOptionalCraft(rawCraft: unknown, validIds?: ReadonlySet<string>): { craft?: EditAssembly; dropped: boolean } {
   if (rawCraft === undefined || rawCraft === null) return { dropped: false };
   if (typeof rawCraft !== "object" || Array.isArray(rawCraft)) return { dropped: true };
   const record = rawCraft as Record<string, unknown>;
@@ -71,7 +124,7 @@ function sanitizeOptionalCraft(rawCraft: unknown): { craft?: EditAssembly; dropp
         const fromId = typeof row.fromId === "string" ? row.fromId.trim() : "";
         const toId = typeof row.toId === "string" ? row.toId.trim() : "";
         const rawLead = typeof row.leadMs === "number" && Number.isFinite(row.leadMs) ? Math.round(row.leadMs / 50) * 50 : NaN;
-        if (!fromId || !toId || !Number.isFinite(rawLead) || rawLead < MIN_LCUT_LEAD_MS || rawLead > MAX_LCUT_LEAD_MS) {
+        if (!isValidCraftId(fromId, validIds) || !isValidCraftId(toId, validIds) || !Number.isFinite(rawLead) || rawLead < MIN_LCUT_LEAD_MS || rawLead > MAX_LCUT_LEAD_MS) {
           dropped = true;
           continue;
         }
@@ -92,7 +145,7 @@ function sanitizeOptionalCraft(rawCraft: unknown): { craft?: EditAssembly; dropp
         const row = item as Record<string, unknown>;
         const targetId = typeof row.targetId === "string" ? row.targetId.trim() : "";
         const coverId = typeof row.coverId === "string" ? row.coverId.trim() : "";
-        if (!targetId || !coverId) { dropped = true; continue; }
+        if (!isValidCraftId(targetId, validIds) || !isValidCraftId(coverId, validIds)) { dropped = true; continue; }
         let framing: FramingPreset | undefined;
         if (row.framing !== undefined && row.framing !== null && row.framing !== "normal") {
           if (isFramingPreset(row.framing)) framing = row.framing;
@@ -138,7 +191,7 @@ function sanitizeOptionalCraft(rawCraft: unknown): { craft?: EditAssembly; dropp
         if (!item || typeof item !== "object" || Array.isArray(item)) { dropped = true; continue; }
         const row = item as Record<string, unknown>;
         const candidateId = typeof row.candidateId === "string" ? row.candidateId.trim() : "";
-        if (!candidateId || !isFramingPreset(row.preset)) { dropped = true; continue; }
+        if (!isValidCraftId(candidateId, validIds) || !isFramingPreset(row.preset)) { dropped = true; continue; }
         framings.push({ candidateId, preset: row.preset });
       }
       if (framings.length) out.framings = framings;
@@ -152,12 +205,21 @@ function sanitizeOptionalCraft(rawCraft: unknown): { craft?: EditAssembly; dropp
   return isEditAssemblyEmpty(out) ? { dropped } : { craft: out, dropped };
 }
 
-function decode<K extends keyof JudgeResult>(schema: K, raw: string): { value: JudgeResult[K]; droppedCraft: boolean } {
+function decode<K extends keyof JudgeResult>(
+  schema: K,
+  raw: string,
+  options?: { validIds?: ReadonlySet<string>; allowCraft?: boolean },
+): { value: JudgeResult[K]; droppedCraft: boolean } {
   let data: unknown;
   try { data = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, "")); }
   catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    throw new AgentError("INVALID_INPUT", "模型未给出完整的结构化判断，原选段未变。");
+    throw new AgentError(
+      "INVALID_INPUT",
+      schema === "EditNarrative"
+        ? "跨段统筹未返回有效 JSON，原选段未变。"
+        : "分批内容判断未返回有效 JSON，原选段未变。",
+    );
   }
   let droppedCraft = false;
   // 未入选的片段没有成片位置。只兼容模型显式返回的空位置与可选修饰容错；核心必填字段仍走严格校验。
@@ -178,18 +240,44 @@ function decode<K extends keyof JudgeResult>(schema: K, raw: string): { value: J
   }
   if (schema === "EditNarrative" && data && typeof data === "object" && !Array.isArray(data)) {
     const obj = data as Record<string, unknown>;
-    if ("craft" in obj) {
-      const sanitized = sanitizeOptionalCraft(obj.craft);
-      droppedCraft = sanitized.dropped;
-      if (sanitized.craft) obj.craft = sanitized.craft;
-      else delete obj.craft;
+    // 顶层白名单隔离：不执行未知键，不将顶层误放的 lCuts/covers/framings 提升为可执行 craft；
+    // 核心必填 order/required/summary 仍严格过原 schema，仅对非空超长摘要做按码点整句节选。
+    const normalized: Record<string, unknown> = {};
+    for (const key of Object.keys(obj)) {
+      if (!NARRATIVE_ALLOWED_KEYS.has(key) && options?.allowCraft && MISPLACED_CRAFT_KEYS.has(key)) {
+        droppedCraft = true;
+      }
     }
+    if ("order" in obj) normalized.order = obj.order;
+    if ("required" in obj) normalized.required = obj.required;
+    if ("summary" in obj) {
+      if (typeof obj.summary === "string") {
+        const trimmed = obj.summary.trim();
+        normalized.summary = trimmed ? truncateNarrativeSummary(trimmed) : "";
+      } else {
+        normalized.summary = obj.summary;
+      }
+    }
+    if ("craft" in obj && options?.allowCraft !== false) {
+      const sanitized = sanitizeOptionalCraft(obj.craft, options?.validIds);
+      if (sanitized.dropped) droppedCraft = true;
+      if (sanitized.craft) normalized.craft = sanitized.craft;
+    }
+    data = normalized;
   }
-  if (!validatorFor(schema)(data).ok) throw new AgentError("INVALID_INPUT", "内容判断缺少选段依据，原选段未变。");
+  const checked = validatorFor(schema)(data);
+  if (!checked.ok) {
+    throw new AgentError("INVALID_INPUT", schemaRejectionMessage(schema, checked.message));
+  }
   return { value: data as JudgeResult[K], droppedCraft };
 }
 
 const instructions = `逐条判断候选，只输出 JSON 数组。每个输入 id 恰出现一次，保留与舍弃的每一行都必须包含以下六个字段，不可多、少或填 null。示例 [{"id":"原编号A","label":"集合地点","reason":"交代用户要求的地点","keep":true,"required":true,"position":1},{"id":"原编号B","label":"重复语","reason":"不含新增信息","keep":false,"required":false,"position":0}]。id 原样照抄，label 用 1–180 字概括，reason 用 1–420 字说明依据。keep 和 required 只能用布尔值。position 必须是整数，未入选一律填 0，入选从 1 开始按成片顺序编号且不能重复。locked 必须保留。required 仅表示用户明确必留或维持该事实不可缺少的上下文。不能改写台词或虚构未见动作。以目标和时长为准，按完整句意或完整动作选择相邻区间，不删否定、金额、条件或关键结论来缩短。口误、重复和冗余是待核对候选；不要删掉强调、笑声和刻意留白。构图、主体、叙事、景别和内容多样性优先于运动强度；安静的风景也可入选。时长是上限，不得为体现剪辑而固定删去一半；没有足够删减依据时保留并注明待核对。面向用户的 label 和 reason 用人能读懂的描述（如「来源 1 · 0–6 秒」），不要写入 v2-12000 这类内部编号。`;
+// 全范围联合精选允许模型按画面证据附带 framing / reactionHead / exitRole 三个可选字段，避免与“六个字段不可多”自相矛盾。
+const instructionsWithCraft = instructions.replace(
+  "必须包含以下六个字段，不可多、少或填 null",
+  "必须包含以下六个必填字段（不可少或填 null），并可按画面证据填写下文三个可选字段（framing、reactionHead、exitRole），不得附加其他未说明字段",
+);
 const visualOnlyNote = "每个画面候选仅提供首、中、尾三个无声代理帧，未附原声或转写，严禁声称已听清对白或声音；请在 label 和 reason 写清景别、主体与具体动作以便跨批识别同一动作；若候选带有 distinctAudio=true 或 audioState 为 speech/speech_unverified，说明本地检出独特对白或不同原声、无声看图证据不足，严禁仅凭动作近似删光该源素材的对白镜头；画面近似但含原声的镜头请标明「可能重复，待核对」，不要武断删去。";
 const visualAndDialogueNote =
   "每个画面候选提供首、中、尾三个代理帧，以及用户在本次授权范围内提供的本地识音对白摘录（dialogue，无原始音轨与文件名）。"
@@ -212,15 +300,17 @@ const visualAndDialogueComposeNote =
   + "排序与去重时须同时比较相邻段的起止姿态、同源中间删段造成的缺口跳切与跨素材重复动作：能兼顾时压缩重复动作与长静止拖尾；"
   + "声画绑定无法两全时，以用户明示必留（locked）和关键问答、前后因果对白优先，绝不可因动作近似删去独特对白；优先保住不同对白与独特尾句、压掉中段重复动作，对非关键尾句须结合创作目标与画面连续性权衡取舍。"
   + "对 reviewHint=low_confidence 或 audioState=speech_unverified 且无 dialogue 摘录的片段不可武断删光整条来源。"
-  + "仅在确实存在残留重复动作、同源跳切、姿态衔接风险或无法判断时，在 summary 如实提示风险与对应片段时段，未知处明确标为待核对，无冲突时不虚报；未消除风险时严禁宣称「重复动作已全部去掉」或「衔接完全无跳切」，且不要逐字抄录原始对白。";
+  + "仅在确实存在残留重复动作、同源跳切、姿态衔接风险或无法判断时，在 summary 如实提示风险与对应片段时段，未知处明确标为待核对，无冲突时不虚报；未消除风险时严禁宣称「重复动作已全部去掉」或「衔接完全无跳切」，且不要逐字抄录原始对白。"
+  + "输出必须是严格有效的 JSON 对象，顶层仅允许 order、required、summary（及联合全范围可选的 craft），不得添加其他顶层字段；order 仅列入选项，required 仅列其中必留项（无必留项填 []），编号逐字复制，不改写、不重复；summary 简短控制在 180 字以内。";
 const visualAndDialogueComposeCraftNote =
   "在满足时长上限与用户硬约束前提下："
   + "1）结合最终选中顺序判断结尾：若前文已避开或删去类似的重复退场/中段空等，全片最后一句对白紧跟的同源相邻 craftSignals.postDialogueExit=true 自然退场/反应段（非长静止尾镜、非重复重拍且 exitRole 不为 redundant/unusable）应优先保留一次作自然收尾，不要把中段空等与全片最后一次真实反应混为一谈，也严禁把中段重复动作补回；"
-  + "2）可在顶层附可选 craft 对象 {\"lCuts\":[{\"fromId\",\"toId\",\"leadMs\"}],\"covers\":[{\"targetId\",\"coverId\",\"framing\"?}],\"framings\":[{\"candidateId\",\"preset\"}]}（全部受服务端核验，仅消耗相邻已选下镜的无词前导 speechLeadInMs，不借未选素材，不作用于 locked 段）："
+  + "2）可在顶层附可选 craft 对象（不需修饰时省略 craft；全部受服务端核验，仅消耗相邻已选下镜的无词前导 speechLeadInMs，不借未选素材，不作用于 locked 段；示例假定 b1 与 b2 同源且中间有删段），有效 JSON 形式示例："
+  + "{\"order\":[\"a1\",\"b1\",\"b2\",\"c1\"],\"required\":[],\"summary\":\"简要取舍与待核对风险\",\"craft\":{\"lCuts\":[{\"fromId\":\"a1\",\"toId\":\"b1\",\"leadMs\":750}],\"covers\":[{\"targetId\":\"b2\",\"coverId\":\"c1\",\"framing\":\"tight_upper\"}],\"framings\":[{\"candidateId\":\"a1\",\"preset\":\"tight_right\"}]}}（craft 及其内 lCuts、covers、framings、framing 均为可选）："
   + "当跨源前段带尾音动作/姿态冲突且相邻下镜 speechLeadInMs 足够且 reactionHead 不为 false 时，可用 lCuts（300–1200ms）提前切画保前镜尾音；"
   + "当为保短对白（<=2500ms）出现同源前跳切且相邻跨源下镜 speechLeadInMs >= 短段时长且 reactionHead 不为 false 时，可用 covers 将该短段画面折叠覆盖到下镜反应头部（可选视觉批已批准的近景预设）；"
   + "framings 仅能从批判断已批准的 tight_upper / tight_center / tight_left / tight_right 未锁候选中克制选用（侧向近景限制次数且同一场景不左右反复切）。"
-  + "summary 只如实概括内容取舍与尚存风险，不要手写估算成片总时长或精确衔接/近景处理次数（时长与生效修饰计数由程序另行计算展示），未输出对应 craft 时严禁宣称已用提前切镜、镜头覆盖或近景构图。";
+  + "summary 只如实概括内容取舍与尚存风险并控制在 180 字以内，不要手写估算成片总时长或精确衔接/近景处理次数（时长与生效修饰计数由程序另行计算展示），未输出对应 craft 时严禁宣称已用提前切镜、镜头覆盖或近景构图。";
 const grouping = "together 每组编号必须全部不选或全部连续入选并保持组内原序，不得只留半句。时长是上限，不用凑满；删去闲聊时优先保留直接表达目标的内容。";
 const compose = `通读全部候选摘要和局部判断。按创作目标、必留项、完整动作和上下文确定全片顺序，识别并去掉跨批重复动作或重复内容，尽量不超过 targetMs；不能通过截半句话、丢失必要结论或固定裁半来达标。summary 用人能读懂的来源描述（如「来源 1 · 0–6 秒」），不要输出 v2-12000 这类内部编号；若无足够删减依据请明确说明「初筛全部保留」或「可能重复，待核对」。只输出 JSON 对象 {"order":["入选编号"],"required":["必须保留的入选编号"],"summary":"整体取舍和未满足的限制"}。`;
 
@@ -370,8 +460,12 @@ export function reconcileCraftSummary(
   if (strippedFalseClaim || (options?.droppedCraft && !appliedAssembly)) {
     const note = "（部分未通过安全核验的声画或构图修饰已退回常规硬切。）";
     if (!out.includes("退回常规硬切")) out = `${out}${note}`;
+  } else if (options?.droppedCraft && appliedAssembly) {
+    const note = "（部分未通过安全核验的可选修饰已跳过。）";
+    if (!out.includes("可选修饰已跳过")) out = `${out}${note}`;
   }
-  if (out.length > 1000) out = out.slice(0, 999) + "…";
+  const outChars = [...out];
+  if (outChars.length > 1000) out = `${outChars.slice(0, 999).join("")}…`;
   return out;
 }
 
@@ -441,7 +535,7 @@ export async function judgeSelection(
     const expected = new Set(batch.map(c => c.id));
     const links = together.map(ids => ids.filter(id => expected.has(id))).filter(ids => ids.length > 1);
     const input = { ...goal, ...(links.length ? { together: links } : {}), batches, candidates };
-    const prompt = instructions + (visual ? batchVisualNote : "") + (links.length ? grouping : "") + "\n" + JSON.stringify(input);
+    const prompt = (allowAssembly ? instructionsWithCraft : instructions) + (visual ? batchVisualNote : "") + (links.length ? grouping : "") + "\n" + JSON.stringify(input);
     const raw = await judge(binding, prompt, images, signal);
     const { value: rows } = decode("EditJudgments", raw);
     if (rows.length !== batch.length || rows.some(c => !expected.delete(c.id)))
@@ -478,7 +572,7 @@ export async function judgeSelection(
       ...(reviewHint ? { reviewHint } : {}),
     }));
     const raw = await judge(binding, compose + (visual ? composeVisualNote : "") + (together.length ? grouping : "") + "\n" + JSON.stringify({ ...goal, ...(together.length ? { together } : {}), times, results }), [], signal);
-    const decoded = decode("EditNarrative", raw);
+    const decoded = decode("EditNarrative", raw, { validIds: new Set(items.map(c => c.id)), allowCraft: allowAssembly });
     narrative = decoded.value;
     droppedModelCraft = decoded.droppedCraft;
   }
