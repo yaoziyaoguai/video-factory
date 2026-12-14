@@ -294,7 +294,9 @@ const visualAndDialogueBatchCraftNote =
   + "仅当竖屏代理画面呈现双人/偏置构图、三帧都清晰可见左（或右）侧主要人物整段清晰平稳、而另一侧存在起身/离开/重复动作干扰需要完全避开时，明确给出 \"tight_left\" 或 \"tight_right\"（1.85× 侧向近景，同一场景不要左右反复切，分辨率与画幅门槛由本地另行核验，不确定时省略）；"
   + "2）reactionHead（布尔值）：段首画面为清晰可用的倾听或反应镜头时填 true（允许自然转头或动作）；仅当段首明显张口念不同台词、严重糊帧或构图不可用时填 false；"
   + "3）exitRole（仅对 craftSignals.postDialogueExit=true 片段填 \"natural_exit\" | \"redundant\" | \"unusable\"）："
-  + "自然退场/情绪收尾反应填 \"natural_exit\"；明确重复重拍/无意义空等填 \"redundant\"；黑屏/穿帮/严重虚焦等不可用画面填 \"unusable\"。";
+  + "须严格区分真实的单次收场/情绪退场动作、重复重拍与长静止空尾——分批判断看不到整片统筹是否已删去前文类似动作，绝不可仅因与前路离场动作相似就提前判为 redundant；"
+  + "真实发生的收场动作或情绪反应请填 \"natural_exit\"，并在 reason 中写明是实际收场动作还是中段重复，交由整片统筹在去掉前文重复后决定是否保留最后唯一一次收尾反应；"
+  + "仅明确为同镜重复重拍/NG 或无实质动作的无意义空等填 \"redundant\"；黑屏/穿帮/严重虚焦等不可用画面填 \"unusable\"。";
 const visualAndDialogueComposeNote =
   "整片统筹基于本次授权范围的 times（含来源序号、起止时码与对白摘录，无原始音轨与文件名）与各批局部判断 results（含各段起止姿态与关键物件变化），不编造未见画面或摘录外台词。"
   + "排序与去重时须同时比较相邻段的起止姿态、同源中间删段造成的缺口跳切与跨素材重复动作：能兼顾时压缩重复动作与长静止拖尾；"
@@ -315,8 +317,44 @@ const grouping = "together 每组编号必须全部不选或全部连续入选�
 const compose = `通读全部候选摘要和局部判断。按创作目标、必留项、完整动作和上下文确定全片顺序，识别并去掉跨批重复动作或重复内容，尽量不超过 targetMs；不能通过截半句话、丢失必要结论或固定裁半来达标。summary 用人能读懂的来源描述（如「来源 1 · 0–6 秒」），不要输出 v2-12000 这类内部编号；若无足够删减依据请明确说明「初筛全部保留」或「可能重复，待核对」。只输出 JSON 对象 {"order":["入选编号"],"required":["必须保留的入选编号"],"summary":"整体取舍和未满足的限制"}。`;
 
 const NEUTRAL_SCENE_LABEL = /^(?:分割片段 · )?(?:镜头|尾镜) \d+$/u;
-const FORBID_ENDING_HOLD =
-  /(?:不要|别|不)(?:留|保留)[^，。！？；,.!?;]{0,6}(?:结尾|片尾|退场|反应|留白)|(?:说完|话音一落|讲完)(?:立刻|马上|直接)(?:结束|切|停)/u;
+const ENDING_HOLD_KEEP_OR_NEGATED =
+  /(?:^|[^别不要不勿])(?:保留|留住|留下)[^，。！？；,.!?;但而并去删剪切]{0,6}(?:结尾|片尾|收尾|退场|离场|反应|留白)|(?:不要|别|不|勿)(?:立刻|立即|马上|直接)(?:结束|收尾|切|停)|(?:不要|别|不|勿)(?:去|删|剪|切)(?:掉|除|去)?[^，。！？；,.!?;]{0,6}(?:结尾|片尾|收尾|退场|离场|反应|留白)/u;
+const ENDING_HOLD_REPEATED_OR_MID = /(?:重复|多余|中段|中间|前面|前文|前几段|NG|重拍)/iu;
+const ENDING_HOLD_FORBID_KEEP =
+  /(?:不要|别|不)(?:留|保留)[^，。！？；,.!?;]{0,6}(?:结尾|片尾|收尾|退场|离场|反应|留白)/u;
+const ENDING_HOLD_FORBID_REMOVE =
+  /(?:^|[^别不要不勿])(?:去掉|去除|删掉|删去|剪掉|剪去|移除)[^，。！？；,.!?;]{0,6}(?:(?:结尾|片尾|收尾)?(?:退场|离场)|(?:结尾|片尾|收尾)(?:反应|留白))|(?:不要|别要)(?:结尾|片尾|收尾)?(?:退场|离场)|(?:不要|别要)(?:结尾|片尾|收尾)(?:反应|留白)/u;
+const ENDING_HOLD_FORBID_IMMEDIATE =
+  /(?:说完|话音一落|讲完|对白结束|台词结束|结尾|片尾)[^，。！？；,.!?;别不要不勿]{0,4}(?:立刻|立即|马上|直接)(?:结束|收尾|切|停)/u;
+
+function evalEndingHoldIntent(text: string): "keep" | "forbid" | "none" {
+  // 逐分句判定：保护“不要立刻结束/别去掉退场/去掉重复的起身离场”和中间动作“立即停止”，只认明确的结尾急停或去掉退场/反应指令。
+  const clauses = text.split(/[，。！？；,.!?;|\n]+/u).map(s => s.trim()).filter(Boolean);
+  let sawForbid = false;
+  for (const clause of clauses) {
+    if (ENDING_HOLD_KEEP_OR_NEGATED.test(clause)) return "keep";
+    if (ENDING_HOLD_REPEATED_OR_MID.test(clause)) continue;
+    if (
+      ENDING_HOLD_FORBID_KEEP.test(clause)
+      || ENDING_HOLD_FORBID_REMOVE.test(clause)
+      || ENDING_HOLD_FORBID_IMMEDIATE.test(clause)
+    ) {
+      sawForbid = true;
+    }
+  }
+  return sawForbid ? "forbid" : "none";
+}
+
+/** 判定用户/任务目标是否明确要求结尾立即结束或去掉退场/收尾反应（用户原话优先，否定与去重复不误判）。 */
+export function wantsForbidEndingHold(goal: string, sourceGoal?: string): boolean {
+  const trimmedUser = sourceGoal?.trim();
+  if (trimmedUser) {
+    const userIntent = evalEndingHoldIntent(trimmedUser);
+    if (userIntent === "keep") return false;
+    if (userIntent === "forbid") return true;
+  }
+  return evalEndingHoldIntent(goal) === "forbid";
+}
 const FORBID_FRAMING =
   /(?:不要|别|不)(?:放大|裁切|裁剪|拉近|特写|近景|改景别|切近景)|保持(?:原构图|原景|原画面|原景别)/u;
 const FORBID_SPLIT_CUT =
@@ -701,7 +739,7 @@ export async function judgeSelection(
   let endingExitRetainedId: string | undefined;
   if (allowAssembly) {
     const goalCombined = `${job.sourceGoal ?? ""}\n${job.goal}`;
-    const forbidEndingHold = FORBID_ENDING_HOLD.test(goalCombined);
+    const forbidEndingHold = wantsForbidEndingHold(job.goal, job.sourceGoal);
     const forbidFraming = FORBID_FRAMING.test(goalCombined);
     const keepPauses = wantsKeepDialoguePauses(job.goal, job.sourceGoal);
     // 用户明确保留停顿时，禁止文本统筹 craft 或自动逻辑用 L-cut / Cover 重叠吃掉停顿。

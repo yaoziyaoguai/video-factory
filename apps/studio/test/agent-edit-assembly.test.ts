@@ -7,9 +7,9 @@ import { after, before, describe, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { getArtifactRow, insertRevision } from "../src/server/agent/artifact-store.js";
-import { nextSeq } from "../src/server/agent/conversation-store.js";
+import { emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq } from "../src/server/agent/conversation-store.js";
 import { sceneChoices } from "../src/server/agent/edit-analysis.js";
-import { judgeSelection, reconcileCraftSummary, wantsKeepDialoguePauses } from "../src/server/agent/edit-judgment.js";
+import { judgeSelection, reconcileCraftSummary, wantsForbidEndingHold, wantsKeepDialoguePauses } from "../src/server/agent/edit-judgment.js";
 import { EditService } from "../src/server/agent/edit-service.js";
 import { AgentError } from "../src/server/agent/errors.js";
 import { EventHub } from "../src/server/agent/event-log.js";
@@ -1431,6 +1431,380 @@ describe("EditService 生命周期：全范围冻结、手改不继承、画幅�
       assert.equal(afterSplit.decision?.assembly, undefined, "分割后不得继承 assembly");
       assert.equal(afterSplit.decision!.items[0]?.craftSignals, undefined, "分割子段不得继承旧 craftSignals");
       assert.equal(afterSplit.decision!.items[1]?.craftSignals, undefined);
+    } finally {
+      await service.close();
+      await rt.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("多段剧情最后来源末句收尾呼吸与批提示区分：独立合成片、显式否决、静尾、紧邻词、必留边界、预算、明确急停与历史方案不受影响", async () => {
+    // 1) 结尾急停与去掉退场意图正反例
+    assert.equal(wantsForbidEndingHold("竖屏短剧，说完立刻结束"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，说完立即结束"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，去掉片尾退场"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，去掉离场"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，去掉结尾反应"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，去掉片尾反应"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，不要留结尾退场"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，不要保留退场"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，别保留片尾反应"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，保留每句对白，最后说完立刻结束"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，保留原声去掉退场"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，片尾立即结束"), true);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，不要立刻结束"), false);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，别去掉退场"), false);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，去掉重复的起身离场"), false);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，中间动作立即停止后切下镜"), false);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，去掉重复动作和片尾多余停顿"), false);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，去掉重复退场，保留自然收尾"), false);
+    assert.equal(wantsForbidEndingHold("竖屏短剧，说完立刻结束", "不要立刻结束，别去掉退场"), false);
+
+    // 2) 合成 15s 片（0.3–7.17s 对白 + 动作 + 静尾）
+    const endingClip = await makeClip(
+      "ending-breath-15s",
+      15,
+      "color=c=#303030:s=320x180:r=8:d=15,drawbox=x=30:y=30:w=100:h=90:color=#686868:t=fill:enable='lt(t,11.75)*lt(mod(t,0.5),0.25)',drawbox=x=140:y=30:w=100:h=90:color=#686868:t=fill:enable='lt(t,11.75)*gte(mod(t,0.5),0.25)',drawbox=x=140:y=30:w=100:h=90:color=#686868:t=fill:enable='gte(t,11.75)'",
+      "aevalsrc='0.008*sin(2*PI*160*t)+0.20*sin(2*PI*420*t)*between(t,0.3,7.17)':s=16000:d=15",
+    );
+    const tightTiming: SpeechTiming = {
+      words: [
+        { text: "这句话说到这里，", offsetMs: 300, durationMs: 4200 },
+        { text: "最后两字。", offsetMs: 4600, durationMs: 2570 },
+      ],
+      starts: [250],
+      ends: [7170],
+    };
+
+    const nonLastItems = await sceneChoices(endingClip.file, 0, endingClip.source, new Map(), new AbortController().signal, () => {}, tightTiming);
+    assert.equal(nonLastItems[0]?.endMs, 7250, "非最后来源切点保持 7250ms 不变");
+    assert.equal(nonLastItems[0]?.craftSignals?.speechTailMs, 80);
+    assert.equal(nonLastItems[1]?.startMs, 7250);
+    const staticTailStart = nonLastItems[2]?.startMs ?? 0;
+    assert.ok(staticTailStart >= 11750 && staticTailStart <= 12500, `静尾起点应落在约 12s 附近，实际 ${staticTailStart}`);
+    assert.equal(nonLastItems[1]?.endMs, staticTailStart);
+    assert.equal(nonLastItems[1]?.craftSignals?.postDialogueExit, true);
+    assert.match(nonLastItems[2]?.reason ?? "", /长静止尾镜/);
+
+    const lastItems = await sceneChoices(endingClip.file, 1, endingClip.source, new Map(), new AbortController().signal, () => {}, tightTiming, {
+      finalDialogueBreath: { maxSegmentDurationMs: 20_000, protectedRanges: [] },
+    });
+    assert.equal(lastItems[0]?.startMs, 0);
+    assert.equal(lastItems[0]?.endMs, 7750, "最后来源末句过紧切点应顺延至 7750ms（约 0.58s 自然收尾）");
+    assert.equal(lastItems[0]?.craftSignals?.speechTailMs, 580, "重算后的 speechTailMs 应与新边界严格一致");
+    assert.equal(lastItems[1]?.id, "v1-7750", "紧邻动作段 id 与新起点同步重算");
+    assert.equal(lastItems[1]?.startMs, 7750);
+    assert.equal(lastItems[1]?.endMs, staticTailStart);
+    assert.equal(lastItems[1]?.craftSignals?.postDialogueExit, true, "退场动作段仍保持独立可选的 postDialogueExit");
+    assert.equal(lastItems[2]?.startMs, staticTailStart, "长静止尾镜边界不受影响");
+    assert.equal(lastItems[2]?.endMs, 15000);
+
+    // 必留边界（含不触及切点的同源无声必留窄预算）、预算与紧邻词反例
+    const protectedItems = await sceneChoices(endingClip.file, 1, endingClip.source, new Map(), new AbortController().signal, () => {}, tightTiming, {
+      finalDialogueBreath: { maxSegmentDurationMs: 20_000, protectedRanges: [{ startMs: 0, endMs: 7250 }] },
+    });
+    assert.equal(protectedItems[0]?.endMs, 7250, "触碰必留边界时不得移动切点");
+
+    const disjointMustKeepItems = await sceneChoices(endingClip.file, 1, endingClip.source, new Map(), new AbortController().signal, () => {}, tightTiming, {
+      finalDialogueBreath: { maxSegmentDurationMs: 9500, protectedRanges: [{ startMs: 9000, endMs: 11_000 }] },
+    });
+    assert.equal(disjointMustKeepItems[0]?.endMs, 7250, "同源存在不触及切点的无声必留区间时保守保持原切点，避免窄预算挤占末句");
+    assert.equal(disjointMustKeepItems[1]?.startMs, 7250);
+    assert.equal(disjointMustKeepItems[1]?.craftSignals?.postDialogueExit, true);
+
+    const tightBudgetItems = await sceneChoices(endingClip.file, 1, endingClip.source, new Map(), new AbortController().signal, () => {}, tightTiming, {
+      finalDialogueBreath: { maxSegmentDurationMs: 7300, protectedRanges: [] },
+    });
+    assert.equal(tightBudgetItems[0]?.endMs, 7250, "预算不足时不得扩展切点超过上限");
+
+    const nextWordTiming: SpeechTiming = {
+      words: [
+        { text: "前一句说到这里，", offsetMs: 300, durationMs: 6870 },
+        { text: "还有一句。", offsetMs: 7900, durationMs: 1100 },
+      ],
+      starts: [250, 7850],
+      ends: [7170, 9050],
+    };
+    const nextWordItems = await sceneChoices(endingClip.file, 1, endingClip.source, new Map(), new AbortController().signal, () => {}, nextWordTiming, {
+      finalDialogueBreath: { maxSegmentDurationMs: 20_000, protectedRanges: [] },
+    });
+    assert.equal(nextWordItems[0]?.endMs, 7250, "后段紧邻下一句词时不得顺延边界");
+
+    // 静尾、原点硬切与 currentTailMs < 0 反例
+    const staticOnlyClip = await makeClip(
+      "ending-static-only-12s",
+      12,
+      "color=c=#303030:s=320x180:r=8:d=12,drawbox=x=30:y=30:w=100:h=90:color=#686868:t=fill:enable='lt(t,7.0)*lt(mod(t,0.5),0.25)',drawbox=x=140:y=30:w=100:h=90:color=#686868:t=fill:enable='gte(t,7.0)'",
+      "aevalsrc='0.008*sin(2*PI*160*t)+0.20*sin(2*PI*420*t)*between(t,0.3,7.17)':s=16000:d=12",
+    );
+    const staticOnlyBase = await sceneChoices(staticOnlyClip.file, 1, staticOnlyClip.source, new Map(), new AbortController().signal, () => {}, tightTiming);
+    const staticOnlyItems = await sceneChoices(staticOnlyClip.file, 1, staticOnlyClip.source, new Map(), new AbortController().signal, () => {}, tightTiming, {
+      finalDialogueBreath: { maxSegmentDurationMs: 20_000, protectedRanges: [] },
+    });
+    const staticTailCand = staticOnlyItems.find(c => c.reason.includes("长静止尾镜"));
+    assert.ok(staticTailCand, "应检出紧随对白后的长静止尾镜");
+    assert.equal(staticOnlyItems[0]?.endMs, staticOnlyBase[0]?.endMs, "对白后接静止尾镜（无自然动作段）绝不顺延切点");
+    assert.ok((staticOnlyItems[0]?.endMs ?? 0) <= staticTailCand!.startMs, "绝不侵入静尾");
+    assert.ok((staticOnlyItems[0]?.craftSignals?.speechTailMs ?? 999) < 300, "无自然动作段时不强行借静尾");
+
+    const hardCutAtOriginClip = await makeClip(
+      "ending-hard-cut-origin-12s",
+      12,
+      "color=c=#202020:s=320x180:r=8:d=12,drawbox=x=0:y=0:w=320:h=180:color=#d8d8d8:t=fill:enable='gte(t,7.25)',drawbox=x=30:y=30:w=100:h=90:color=#404040:t=fill:enable='gte(t,7.25)*lt(mod(t,0.5),0.25)'",
+      "aevalsrc='0.008*sin(2*PI*160*t)+0.20*sin(2*PI*420*t)*between(t,0.3,7.17)':s=16000:d=12",
+    );
+    const hardCutItems = await sceneChoices(hardCutAtOriginClip.file, 1, hardCutAtOriginClip.source, new Map(), new AbortController().signal, () => {}, tightTiming, {
+      finalDialogueBreath: { maxSegmentDurationMs: 20_000, protectedRanges: [] },
+    });
+    assert.equal(hardCutItems[0]?.endMs, 7250, "刚好落在原切点的画面硬切（frameDiffs > 42）绝不可跨过顺延");
+
+    const straddleTiming: SpeechTiming = {
+      words: [{ text: "超长单句跨越六秒软窗边界。", offsetMs: 300, durationMs: 10_100 }],
+      starts: [250],
+      ends: [10_400],
+    };
+    const straddleBase = await sceneChoices(endingClip.file, 1, endingClip.source, new Map(), new AbortController().signal, () => {}, straddleTiming);
+    const straddleItems = await sceneChoices(endingClip.file, 1, endingClip.source, new Map(), new AbortController().signal, () => {}, straddleTiming, {
+      finalDialogueBreath: { maxSegmentDurationMs: 20_000, protectedRanges: [] },
+    });
+    assert.equal(straddleBase[0]?.endMs, 6000);
+    assert.equal(straddleItems[0]?.endMs, 6000, "currentTailMs < 0 异常词界重叠时保守不顺延");
+
+    // 3) 批提示区分与显式否决保护
+    let capturedJointBatchPrompt = "";
+    const binding = { providerId: "mock-p", modelId: "mock-vision", configurationRevisionId: "cfg-1", connectionId: "conn-1" };
+    const judgeSources = [
+      { ...endingClip.source, ref: { artifactId: "e0", revisionId: "r0" } },
+      { ...endingClip.source, ref: { artifactId: "e1", revisionId: "r1" } },
+    ];
+    const judgeItems = [
+      ...nonLastItems.map(c => ({ ...c, slot: 0 })),
+      ...lastItems.map(c => ({ ...c, slot: 1 })),
+    ];
+    const vetoedAfterBreath = await judgeSelection(
+      makeJob(judgeSources, "竖屏短剧，去掉重复动作和片尾多余停顿，保留完整对白", 60_000, "两段短剧去掉重复动作和片尾多余停顿"),
+      judgeItems,
+      binding,
+      async (_m, brief) => {
+        capturedJointBatchPrompt = brief.slice(0, brief.lastIndexOf("\n"));
+        const payload = JSON.parse(brief.slice(brief.lastIndexOf("\n") + 1)) as { candidates: { id: string }[] };
+        return JSON.stringify(payload.candidates.map(c => ({
+          id: c.id,
+          label: `镜 ${c.id}`,
+          reason: c.id === "v1-7750" ? "明确重复重拍动作" : "正常对白",
+          keep: c.id === "v0-0" || c.id === "v1-0",
+          required: false,
+          position: c.id === "v0-0" ? 1 : c.id === "v1-0" ? 2 : 0,
+          ...(c.id === "v1-7750" ? { exitRole: "redundant" } : {}),
+        })));
+      },
+      () => endingClip.file,
+      () => {},
+      new AbortController().signal,
+      { contentScope: "visual_and_dialogue", allowAssembly: true, canvasMode: "portrait" },
+    );
+    assert.match(capturedJointBatchPrompt, /区分真实的单次收场.*重复重拍.*长静止空尾/);
+    assert.match(capturedJointBatchPrompt, /分批判断看不到整片统筹是否已删去前文类似动作/);
+    assert.match(capturedJointBatchPrompt, /保留最后唯一一次收尾反应/);
+    assert.deepEqual(vetoedAfterBreath.order, ["v0-0", "v1-0"], "模型显式 exitRole=redundant 仍严格否决，绝不强保 4.25s 动作段");
+    const lastJudged = vetoedAfterBreath.items.find(c => c.id === "v1-0")!;
+    assert.equal(lastJudged.endMs, 7750, "模型否决退场段时，初筛已赋予的自然收尾保留且判断后绝不额外借未选帧");
+
+    // 4) EditService 端到端配对回归
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-ending-breath-svc-"));
+    const rt = await buildLocalRuntime(dir);
+    const { service: agentService, database: db } = rt;
+    const production = rt.production!;
+    const ownerId = "local-owner";
+    const now = "2026-12-14T00:00:00.000Z";
+    const scope = { ownerId, conversationId: agentService.createConversation(ownerId, { commandId: "conv-breath", title: "末句收尾测试" }).conversation.id };
+    const { workId } = seedConfirmedWork(db, now, scope);
+    const reqBaseId = db.prepare("SELECT id FROM requests ORDER BY rowid DESC LIMIT 1").pluck().get() as string;
+
+    const seedEndingClip = async (title: string) => {
+      const isFirst = title.endsWith("0");
+      const videoFilter = isFirst
+        ? "color=c=#242424:s=320x180:r=8:d=15,drawbox=x=20:y=20:w=90:h=80:color=#707070:t=fill:enable='lt(t,11.75)*lt(mod(t,0.5),0.25)',drawbox=x=180:y=60:w=90:h=80:color=#707070:t=fill:enable='lt(t,11.75)*gte(mod(t,0.5),0.25)',drawbox=x=180:y=60:w=90:h=80:color=#707070:t=fill:enable='gte(t,11.75)'"
+        : "color=c=#585858:s=320x180:r=8:d=15,drawbox=x=120:y=20:w=110:h=95:color=#b8b8b8:t=fill:enable='lt(t,11.75)*lt(mod(t,0.5),0.25)',drawbox=x=30:y=70:w=110:h=95:color=#b8b8b8:t=fill:enable='lt(t,11.75)*gte(mod(t,0.5),0.25)',drawbox=x=30:y=70:w=110:h=95:color=#b8b8b8:t=fill:enable='gte(t,11.75)'";
+      const clip = await makeClip(
+        title,
+        15,
+        videoFilter,
+        `aevalsrc='0.008*sin(2*PI*160*t)+0.20*sin(2*PI*${isFirst ? 420 : 480}*t)*between(t,0.3,7.17)':s=16000:d=15`,
+      );
+      const blob = await production.blobs.persistFromFileAsync(ownerId, scope.conversationId, clip.file, "video/mp4", clip.source.durationMs);
+      const artId = `art-${title}`;
+      db.prepare("INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,'video',?,0,?,?,?)")
+        .run(artId, scope.conversationId, ownerId, title, workId, nextSeq(db, "artifacts", scope.conversationId), now, now);
+      const rev = insertRevision(db, now, getArtifactRow(db, ownerId, artId)!, null, {
+        title,
+        kind: "video",
+        content: { format: "media", blobId: blob.id, mimeType: "video/mp4", durationMs: clip.source.durationMs },
+      }, reqBaseId, "user_upload");
+      return { ref: { artifactId: artId, revisionId: rev.id }, filePath: production.blobs.filePath(blob.digest) };
+    };
+
+    const s0 = await seedEndingClip("breath-src-0");
+    const s1 = await seedEndingClip("breath-src-1");
+    const hub = new EventHub();
+    const service = new EditService(
+      db,
+      () => now,
+      hub,
+      production,
+      async (file) => (file === s0.filePath
+        ? {
+            words: [
+              { text: "第一段对白在这里，", offsetMs: 300, durationMs: 4200 },
+              { text: "交代前情。", offsetMs: 4600, durationMs: 2570 },
+            ],
+            starts: [250],
+            ends: [7170],
+          }
+        : tightTiming),
+    );
+    const waitReady = async (jobId: string, minRev = 2) => {
+      for (let i = 0; i < 80; i++) {
+        const j = service.read(scope, jobId);
+        if (j.state === "ready" && j.revision >= minRev) return j;
+        if (j.state === "failed") throw new Error(`EditJob failed: ${j.stage}`);
+        await delay(25);
+      }
+      throw new Error("Timed out waiting for ready");
+    };
+    const runSuggestCase = async (
+      reqId: string,
+      reqText: string,
+      goal: string,
+      targetMs: number,
+      mustKeep?: Array<{ slot: number; startMs: number; endMs: number }>,
+    ) => {
+      const msgId = `msg-${reqId}`;
+      insertMessage(db, now, {
+        ...scope,
+        id: msgId,
+        requestId: reqId,
+        role: "user",
+        kind: "chat",
+        text: reqText,
+        state: "completed",
+        target: null,
+        createdSeq: nextSeq(db, "messages", scope.conversationId),
+        references: emptyReferences(),
+      });
+      insertQueuedRequest(db, now, {
+        ...scope,
+        id: reqId,
+        messageId: msgId,
+        commandId: `cmd-${reqId}`,
+        text: reqText,
+        skillId: null,
+        modelId: null,
+        target: null,
+        queueSeq: nextQueueSeq(db, scope.conversationId),
+      });
+      db.prepare("UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(reqId);
+      const created = service.suggest(scope, reqId, {
+        action: "suggest",
+        workId,
+        sources: [s0.ref, s1.ref],
+        mode: "highlights",
+        goal,
+        targetMs,
+        ...(mustKeep ? { mustKeep } : {}),
+      });
+      return waitReady(created.id, 2);
+    };
+
+    try {
+      // 4a) 正常多段剧情实拍：仅最后来源末句切点顺延至 7750ms，前源切点保持 7250ms 不变
+      const normalJob = await runSuggestCase(
+        "req-breath-normal",
+        "这两段同场戏帮我自动剪成连贯竖屏短剧，去掉重复动作和片尾多余停顿，保留原声",
+        "连贯竖屏短剧，去掉重复动作和片尾多余停顿，保留对白",
+        60_000,
+      );
+      const normalSlot0 = normalJob.decision!.items.filter(c => c.slot === 0);
+      const normalSlot1 = normalJob.decision!.items.filter(c => c.slot === 1);
+      assert.equal(normalSlot0[0]?.endMs, 7250, "前源对白切点保持 7250ms 不被移动");
+      assert.equal(normalSlot1[0]?.endMs, 7750, "最后来源末句对白切点顺延至 7750ms");
+      assert.equal(normalSlot1[1]?.startMs, 7750);
+      assert.equal(normalSlot1[1]?.craftSignals?.postDialogueExit, true);
+
+      // 4b) 历史方案/手动改选不受影响：人工 revise 与 cancel->reopen 绝不篡改既有切点
+      const afterManualRevise = await service.command(scope, normalJob.id, {
+        commandId: "cmd-breath-revise",
+        expectedRevision: normalJob.revision,
+        action: "revise",
+        order: [normalSlot0[0]!.id, normalSlot1[0]!.id],
+        locked: [],
+      });
+      assert.equal(afterManualRevise.decision!.items.find(c => c.id === normalSlot0[0]!.id)?.endMs, 7250);
+      assert.equal(afterManualRevise.decision!.items.find(c => c.id === normalSlot1[0]!.id)?.endMs, 7750);
+      const cancelled = await service.command(scope, normalJob.id, {
+        commandId: "cmd-breath-cancel-1",
+        expectedRevision: afterManualRevise.revision,
+        action: "cancel",
+      });
+      const reopened = await service.command(scope, normalJob.id, {
+        commandId: "cmd-breath-reopen",
+        expectedRevision: cancelled.revision,
+        action: "reopen",
+      });
+      assert.equal(reopened.decision!.items.find(c => c.id === normalSlot1[0]!.id)?.endMs, 7750, "重开历史方案保留原冻结切点");
+      await service.command(scope, normalJob.id, {
+        commandId: "cmd-breath-cancel-2",
+        expectedRevision: reopened.revision,
+        action: "cancel",
+      });
+
+      // 4c) 明确要求立即结束/去掉退场 -> 绝不顺延（保持 7250ms）
+      const stopJob = await runSuggestCase(
+        "req-breath-forbid",
+        "这两段同场戏剪成短剧，说完立即结束，去掉片尾退场",
+        "短剧，说完立即结束，去掉片尾退场",
+        60_000,
+      );
+      assert.equal(stopJob.decision!.items.filter(c => c.slot === 1)[0]?.endMs, 7250, "明确立即结束/去掉退场时保持原 7250ms 切点");
+      await service.command(scope, stopJob.id, {
+        commandId: "cmd-breath-stop-cancel",
+        expectedRevision: stopJob.revision,
+        action: "cancel",
+      });
+
+      // 4d) 预算卡紧（targetMs=14500 = 前源 7250 + 末源 7250）-> 绝不因顺延超预算
+      const tightJob = await runSuggestCase(
+        "req-breath-tight-budget",
+        "这两段同场戏剪成连贯竖屏短剧，保留对白",
+        "连贯竖屏短剧，保留对白",
+        14_500,
+      );
+      assert.equal(tightJob.decision!.items.filter(c => c.slot === 1)[0]?.endMs, 7250, "总预算仅够原对白时绝不顺延撑爆预算");
+      await service.command(scope, tightJob.id, {
+        commandId: "cmd-breath-tight-cancel",
+        expectedRevision: tightJob.revision,
+        action: "cancel",
+      });
+
+      // 4e) 同源存在不触及切点的无声必留区间 [9000,11000] + 窄预算 16500（7250+7250+2000 刚好）-> 保持 7250，两对白与必留全部入选
+      const mustKeepBudgetJob = await runSuggestCase(
+        "req-breath-mustkeep-budget",
+        "这两段同场戏剪成连贯竖屏短剧，保留对白",
+        "连贯竖屏短剧，保留对白",
+        16_500,
+        [{ slot: 1, startMs: 9000, endMs: 11_000 }],
+      );
+      const slot0Spoken = mustKeepBudgetJob.decision!.items.find(c => c.slot === 0 && c.startMs === 0);
+      const slot1Spoken = mustKeepBudgetJob.decision!.items.find(c => c.slot === 1 && c.startMs === 0);
+      const slot1MustKeep = mustKeepBudgetJob.decision!.items.find(c => c.slot === 1 && c.startMs === 9000 && c.endMs === 11_000);
+      assert.equal(slot0Spoken?.duplicateOf, undefined, "两路素材画面与对白不同，不应判重");
+      assert.equal(slot1Spoken?.duplicateOf, undefined, "两路素材画面与对白不同，不应判重");
+      assert.equal(slot1Spoken?.endMs, 7250, "同源存在必留区间时保持原 7250ms 切点");
+      assert.ok(slot1MustKeep?.locked && slot1MustKeep?.requiredRange, "同源无声必留区间应切出并锁定");
+      assert.ok(mustKeepBudgetJob.decision!.order.includes(slot0Spoken!.id), "前源对白入选");
+      assert.ok(mustKeepBudgetJob.decision!.order.includes(slot1Spoken!.id), "16500 窄预算下不挤掉原本能入选的末句");
+      assert.ok(mustKeepBudgetJob.decision!.order.includes(slot1MustKeep!.id), "同源无声必留段入选");
+      assert.equal(mustKeepBudgetJob.decision!.durationMs, 16_500);
     } finally {
       await service.close();
       await rt.close();

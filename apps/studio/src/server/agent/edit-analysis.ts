@@ -441,6 +441,18 @@ function findPauseCutMs(buckets: readonly AudioBucket[], minMs: number, maxMs: n
   return candidates[0]!;
 }
 
+export interface SceneChoicesOptions {
+  /**
+   * 仅多段剧情实拍最后来源且未明确要求立即结束/去掉退场时启用：
+   * 若末个带对白切点过紧（末词后 <300ms）且紧邻同源长无词自然动作段、无安全风险，
+   * 仅将该单个切点顺延至末词后约 0.6–0.8s，不改动全片其他边界并保持动作段可单独选。
+   */
+  finalDialogueBreath?: {
+    maxSegmentDurationMs?: number;
+    protectedRanges?: ReadonlyArray<{ startMs: number; endMs: number }>;
+  };
+}
+
 // 低分辨率逐窗扫描配合本地音量/停顿及可选本地识音特征；绝不将对白原文写入 label 或 reason。
 export async function sceneChoices(
   file: string,
@@ -450,6 +462,7 @@ export async function sceneChoices(
   signal: AbortSignal,
   progress: (ms: number) => void,
   speechTiming?: SpeechTiming,
+  options?: SceneChoicesOptions,
 ) {
   const child = spawn("ffmpeg", ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-threads", "2", "-i", file,
     "-an", "-vf", "fps=4,scale=32:18:flags=area,format=gray", "-f", "rawvideo", "pipe:1"], { signal, stdio: ["ignore", "pipe", "ignore"] });
@@ -945,11 +958,103 @@ export async function sceneChoices(
     }
   }
 
-  const cutOverlappingCues = refinedCuts.map(segment => dialogueCues.filter(cue => {
-    const overlap = Math.min(segment.endMs, cue.endMs) - Math.max(segment.startMs, cue.startMs);
-    const midCue = (cue.startMs + cue.endMs) / 2;
-    return overlap >= Math.min(200, Math.max(1, (cue.endMs - cue.startMs) * 0.5)) || (midCue >= segment.startMs && midCue < segment.endMs);
-  }));
+  const overlappingCuesFor = (segment: { startMs: number; endMs: number }) =>
+    dialogueCues.filter(cue => {
+      const overlap = Math.min(segment.endMs, cue.endMs) - Math.max(segment.startMs, cue.startMs);
+      const midCue = (cue.startMs + cue.endMs) / 2;
+      return overlap >= Math.min(200, Math.max(1, (cue.endMs - cue.startMs) * 0.5)) || (midCue >= segment.startMs && midCue < segment.endMs);
+    });
+
+  // 仅多段剧情实拍最后来源：若末个带对白切点过紧（末词后 0..299ms）且紧邻同源长无词自然动作段，
+  // 在约束投影与模型判断前顺延该单个切点约 0.6–0.8s 自然收尾，同时保持动作段独立可选且绝不改动其他边界。
+  const applyFinalDialogueBreath = () => {
+    const breath = options?.finalDialogueBreath;
+    if (!breath || !hasAsr || dialogueCues.length === 0 || refinedCuts.length < 2) return;
+    // 用户已在本来源指定精确必留区间时保守保持原切点，避免扰动必留切分或在窄预算下挤占同源无声必留时长。
+    if (breath.protectedRanges?.length) return;
+    let lastSpokenIdx = -1;
+    let sameSourcePriorSpokenMs = 0;
+    const hasDialogueByCut = refinedCuts.map(seg => Boolean(formatDialogueExcerpt(overlappingCuesFor(seg))));
+    for (let i = 0; i < hasDialogueByCut.length; i++) {
+      if (hasDialogueByCut[i]) lastSpokenIdx = i;
+    }
+    if (lastSpokenIdx < 0 || lastSpokenIdx + 1 >= refinedCuts.length) return;
+    for (let i = 0; i < lastSpokenIdx; i++) {
+      if (hasDialogueByCut[i]) sameSourcePriorSpokenMs += refinedCuts[i]!.endMs - refinedCuts[i]!.startMs;
+    }
+
+    const spokenSeg = refinedCuts[lastSpokenIdx]!;
+    const nextSeg = refinedCuts[lastSpokenIdx + 1]!;
+    if (spokenSeg.staticTail || nextSeg.staticTail || nextSeg.startMs !== spokenSeg.endMs) return;
+    const hasLaterWords = usableWords.some(w => w.offsetMs >= spokenSeg.endMs - 40)
+      || dialogueCues.some(c => c.startMs >= spokenSeg.endMs - 40);
+    if (hasLaterWords) return;
+
+    const segWords = usableWords.filter(w => w.offsetMs + w.durationMs > spokenSeg.startMs && w.offsetMs < spokenSeg.endMs);
+    if (!segWords.length) return;
+    const lastWordEndMs = Math.max(...segWords.map(w => Math.min(source.durationMs, w.offsetMs + w.durationMs)));
+    const currentTailMs = spokenSeg.endMs - lastWordEndMs;
+    // currentTailMs < 0 说明词界已跨过原切点（异常重叠），保守不顺延；>= 300ms 已有足够收气，无需移动。
+    if (currentTailMs < 0 || currentTailMs >= 300) return;
+
+    const desiredEnd = Math.round((lastWordEndMs + 700) / 250) * 250;
+    const budgetLimit = breath.maxSegmentDurationMs !== undefined
+      ? spokenSeg.startMs + Math.max(0, breath.maxSegmentDurationMs - sameSourcePriorSpokenMs)
+      : activeLimitMs;
+    const maxAllowedEnd = Math.min(activeLimitMs, source.durationMs, nextSeg.endMs - 1500, budgetLimit);
+    const cappedEnd = Math.min(desiredEnd, Math.floor(maxAllowedEnd / 250) * 250);
+    if (cappedEnd <= spokenSeg.endMs) return;
+    if (speechTiming?.uncertainMs?.some(at => at >= spokenSeg.endMs && at <= cappedEnd)) return;
+
+    // 从原切点帧（含原点）扫描至新切点，避免跳过刚好落在原切点的画面硬切（>42）。
+    const shiftStartFrame = Math.max(1, Math.floor(spokenSeg.endMs / 250));
+    const shiftEndFrame = Math.min(frameDiffs.length - 1, Math.ceil(cappedEnd / 250));
+    for (let f = shiftStartFrame; f <= shiftEndFrame; f++) {
+      if (frameDiffs[f]! > 42) return;
+    }
+
+    // 核验顺延窗口末段未出现新的持续未转写人声（容许紧随末词后的短暂自然余音衰减）。
+    if (audioBuckets.length > 0) {
+      const vocalThreshold = Math.max(
+        AUDIO_ACTIVE_RMS * 1.8,
+        audioNoiseFloor * 2.2,
+        sourceSpeechRefRms > 0 ? sourceSpeechRefRms * 0.42 : AUDIO_ACTIVE_RMS * 3,
+      );
+      const scanFrom = Math.max(0, Math.floor(Math.max(spokenSeg.endMs, lastWordEndMs + 250) / AUDIO_BUCKET_MS));
+      const scanTo = Math.min(audioBuckets.length, Math.ceil(cappedEnd / AUDIO_BUCKET_MS));
+      let consecVocal = 0;
+      for (let b = scanFrom; b < scanTo; b++) {
+        if (audioBuckets[b]!.rms >= vocalThreshold) {
+          consecVocal++;
+          if (consecVocal >= 3) return;
+        } else {
+          consecVocal = 0;
+        }
+      }
+    }
+
+    // 复用既有 frameDiffs 核验顺延后的剩余动作段仍非空且具真实自然动作，维持可独立选中。
+    const remDiffFrom = Math.max(1, Math.floor(cappedEnd / 250) + 1);
+    const remDiffTo = Math.min(frameDiffs.length, Math.ceil(nextSeg.endMs / 250));
+    const remDiffs = frameDiffs.slice(remDiffFrom, remDiffTo);
+    const remMotion = remDiffs.reduce((sum, d) => sum + d, 0) / Math.max(1, remDiffs.length);
+    const remPeakMotion = remDiffs.length ? Math.max(...remDiffs) : 0;
+    const remMid = allFrames[Math.min(allFrames.length - 1, Math.floor(((cappedEnd + nextSeg.endMs) / 2) / 250))]!;
+    const remMean = remMid.reduce((sum, b) => sum + b, 0) / remMid.length;
+    const remContrast = Math.sqrt(remMid.reduce((sum, b) => sum + (b - remMean) ** 2, 0) / remMid.length);
+    const remEdges = frameEdgeStats(remMid);
+    const remHasAction = (remPeakMotion >= 1.2 || remMotion >= 0.7)
+      && (remEdges.peak >= 10 || remEdges.density >= 1.2 || remMotion >= 2.0 || remContrast >= 8);
+    if (!remHasAction) return;
+
+    spokenSeg.endMs = cappedEnd;
+    spokenSeg.crossedAudioEnd = false;
+    nextSeg.startMs = cappedEnd;
+    nextSeg.crossedAudioStart = false;
+  };
+  applyFinalDialogueBreath();
+
+  const cutOverlappingCues = refinedCuts.map(overlappingCuesFor);
   const cutHasDialogue = cutOverlappingCues.map(cues => Boolean(formatDialogueExcerpt(cues)));
 
   for (let segIdx = 0; segIdx < refinedCuts.length; segIdx++) {
