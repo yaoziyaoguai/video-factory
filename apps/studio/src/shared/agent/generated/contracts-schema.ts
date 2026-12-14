@@ -2,7 +2,7 @@
 export const contractsSchema: Record<string, unknown> = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.66",
+  "title": "Frame contract payloads 0.1.67",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -11904,6 +11904,30 @@ export const contractsSchema: Record<string, unknown> = {
               },
               "fitMode": {
                 "$ref": "#/$defs/RenderFitMode"
+              },
+              "pictureSource": {
+                "type": "object",
+                "properties": {
+                  "inputSlot": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 23
+                  },
+                  "startMs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400000
+                  }
+                },
+                "required": [
+                  "inputSlot",
+                  "startMs"
+                ],
+                "additionalProperties": false,
+                "description": "可选画面覆盖源：原 inputSlot/startMs 保持为音频与字幕基准，画面改取该视频槽对应区间（时长等于本段 durationMs）。"
+              },
+              "framing": {
+                "$ref": "#/$defs/FramingPreset"
               }
             },
             "required": [
@@ -13933,6 +13957,9 @@ export const contractsSchema: Record<string, unknown> = {
         "modelRecommended": {
           "type": "boolean",
           "description": "模型认为可能重要但非用户硬性锁定；不阻止用户直接删去或分割。"
+        },
+        "craftSignals": {
+          "$ref": "#/$defs/EditCraftSignals"
         }
       },
       "required": [
@@ -13946,6 +13973,143 @@ export const contractsSchema: Record<string, unknown> = {
         "locked"
       ],
       "additionalProperties": false
+    },
+    "FramingPreset": {
+      "type": "string",
+      "enum": [
+        "tight_upper",
+        "tight_center",
+        "tight_left",
+        "tight_right"
+      ],
+      "description": "受控近景构图预设（固定缩放与锚点，禁止任意裁切坐标；tight_left/tight_right 仅限短边 >=720 的竖屏镜头且由视觉模型确认单侧主体平稳）。"
+    },
+    "EditCraftSignals": {
+      "type": "object",
+      "properties": {
+        "speechLeadInMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000,
+          "description": "首词前可用前导毫秒数（已扣 >=150ms 护词余量；已容忍底噪、早起 VAD 与 <=200ms 短瞬态）。"
+        },
+        "speechTailMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000,
+          "description": "末词后至段尾时长（毫秒）。"
+        },
+        "headMotion": {
+          "type": "string",
+          "enum": [
+            "still",
+            "gentle",
+            "active"
+          ]
+        },
+        "tailMotion": {
+          "type": "string",
+          "enum": [
+            "still",
+            "gentle",
+            "active"
+          ]
+        },
+        "postDialogueExit": {
+          "type": "boolean",
+          "description": "仅源尾无词非长静止段、且紧跟同源对白后时为 true（中段间隙一律不标）。"
+        }
+      },
+      "additionalProperties": false,
+      "description": "本地提取的纯数值/枚举声画边界信号，不含任何对白原文。"
+    },
+    "EditAssembly": {
+      "type": "object",
+      "properties": {
+        "lCuts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "fromId": {
+                "$ref": "#/$defs/Id"
+              },
+              "toId": {
+                "$ref": "#/$defs/Id"
+              },
+              "leadMs": {
+                "type": "integer",
+                "minimum": 300,
+                "maximum": 1200
+              }
+            },
+            "required": [
+              "fromId",
+              "toId",
+              "leadMs"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 12
+        },
+        "covers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "targetId": {
+                "$ref": "#/$defs/Id"
+              },
+              "coverId": {
+                "$ref": "#/$defs/Id"
+              },
+              "framing": {
+                "$ref": "#/$defs/FramingPreset"
+              },
+              "trimStartMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 600,
+                "description": "可选：压去短对白目标开头无词空白毫秒数（50ms 步进，保留 >=150ms 词前保护与 >=600ms 短句）。"
+              },
+              "coverOffsetMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 800,
+                "description": "可选：覆盖画面在相邻下镜内的起始偏移（>=trimStartMs，额外余量 <=200ms，终点不超过下镜安全前导）。"
+              }
+            },
+            "required": [
+              "targetId",
+              "coverId"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 12
+        },
+        "framings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "candidateId": {
+                "$ref": "#/$defs/Id"
+              },
+              "preset": {
+                "$ref": "#/$defs/FramingPreset"
+              }
+            },
+            "required": [
+              "candidateId",
+              "preset"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 24
+        }
+      },
+      "additionalProperties": false,
+      "description": "仅全范围「画面+对白」联合精选产出的声画衔接与近景修饰方案；手改/分割/局部授权/锁段/纯画面/口播一律不产出不继承。"
     },
     "EditDecision": {
       "type": "object",
@@ -14103,6 +14267,9 @@ export const contractsSchema: Record<string, unknown> = {
           "minLength": 1,
           "maxLength": 400,
           "description": "实拍模式本地识音降级或证据范围说明（不含对白原文）。"
+        },
+        "assembly": {
+          "$ref": "#/$defs/EditAssembly"
         }
       },
       "required": [
@@ -15529,6 +15696,27 @@ export const contractsSchema: Record<string, unknown> = {
             "type": "integer",
             "minimum": 0,
             "maximum": 10000
+          },
+          "framing": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "tight_upper",
+              "tight_center",
+              "tight_left",
+              "tight_right"
+            ]
+          },
+          "reactionHead": {
+            "type": "boolean"
+          },
+          "exitRole": {
+            "type": "string",
+            "enum": [
+              "natural_exit",
+              "redundant",
+              "unusable"
+            ]
           }
         },
         "required": [
@@ -15567,6 +15755,9 @@ export const contractsSchema: Record<string, unknown> = {
           "type": "string",
           "minLength": 1,
           "maxLength": 440
+        },
+        "craft": {
+          "$ref": "#/$defs/EditAssembly"
         }
       },
       "required": [

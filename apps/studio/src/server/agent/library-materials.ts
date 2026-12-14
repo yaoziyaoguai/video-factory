@@ -91,13 +91,17 @@ export function retainedVideoMaterials(db: AgentDatabase, ownerId: string, video
       else if (parameters.assembly === "narrated_concat") slots = [...parameters.videoInputSlots, parameters.narrationInputSlot];
       else if (parameters.assembly === "timed_narrated_concat") slots = [...parameters.segments.map(segment => segment.inputSlot), parameters.narrationInputSlot];
       else if (parameters.assembly === "mixed_concat") slots = [
-        ...parameters.segments.map(segment => segment.inputSlot),
+        ...parameters.segments.flatMap(segment =>
+          segment.kind === "video" && segment.pictureSource && segment.pictureSource.inputSlot !== segment.inputSlot
+            ? [segment.inputSlot, segment.pictureSource.inputSlot]
+            : [segment.inputSlot]),
         ...(parameters.music && parameters.music.gain > 0 ? [parameters.music.inputSlot] : []),
         ...(parameters.narration && parameters.narration.gain > 0 ? [parameters.narration.inputSlot] : []),
       ];
     }
     for (const slot of new Set(slots)) {
-      const input = op.inputs[slot]!;
+      const input = op.inputs[slot];
+      if (!input) continue;
       if (input.kind === "artifact_revision") {
         addRevision(input, op.kind === "render" && op.parameters.assembly === "code_project"); walkRevision(input);
       }

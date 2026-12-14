@@ -12283,5 +12283,320 @@
       "observedBalance": 0,
       "expiresAt": "2026-12-13T01:23:00Z"
     }
+  },
+  {
+    "name": "mixed_concat 视频段带 pictureSource 与侧向近景合法",
+    "schema": "MixedConcatSegments",
+    "valid": true,
+    "value": [
+      {
+        "kind": "video",
+        "inputSlot": 0,
+        "startMs": 0,
+        "durationMs": 4000,
+        "originalGain": 1,
+        "framing": "tight_right"
+      },
+      {
+        "kind": "video",
+        "inputSlot": 0,
+        "startMs": 4000,
+        "durationMs": 750,
+        "originalGain": 1,
+        "pictureSource": {
+          "inputSlot": 1,
+          "startMs": 0
+        },
+        "framing": "tight_upper"
+      }
+    ]
+  },
+  {
+    "name": "mixed_concat 视频段 pictureSource 缺少 startMs 不合法",
+    "schema": "MixedConcatSegments",
+    "valid": false,
+    "value": [
+      {
+        "kind": "video",
+        "inputSlot": 0,
+        "startMs": 0,
+        "durationMs": 1000,
+        "pictureSource": {
+          "inputSlot": 1
+        }
+      }
+    ]
+  },
+  {
+    "name": "mixed_concat 视频段使用未知 framing 预设不合法",
+    "schema": "MixedConcatSegments",
+    "valid": false,
+    "value": [
+      {
+        "kind": "video",
+        "inputSlot": 0,
+        "startMs": 0,
+        "durationMs": 1000,
+        "framing": "closeup_freeform"
+      }
+    ]
+  },
+  {
+    "name": "EditDecision 携带 craftSignals 与 assembly 合法",
+    "schema": "EditDecision",
+    "valid": true,
+    "value": {
+      "revision": 2,
+      "plan": {
+        "artifactId": "art-plan",
+        "revisionId": "rev-2"
+      },
+      "items": [
+        {
+          "id": "v0-0",
+          "slot": 0,
+          "startMs": 0,
+          "endMs": 6000,
+          "reason": "前段对白",
+          "label": "镜头 1",
+          "kind": "scene",
+          "locked": false,
+          "audioState": "speech",
+          "craftSignals": {
+            "speechLeadInMs": 200,
+            "speechTailMs": 250,
+            "headMotion": "gentle",
+            "tailMotion": "active"
+          }
+        },
+        {
+          "id": "v1-0",
+          "slot": 1,
+          "startMs": 0,
+          "endMs": 5000,
+          "reason": "回应接话",
+          "label": "镜头 2",
+          "kind": "scene",
+          "locked": false,
+          "audioState": "speech",
+          "craftSignals": {
+            "speechLeadInMs": 1300,
+            "speechTailMs": 200,
+            "headMotion": "active",
+            "tailMotion": "gentle"
+          }
+        },
+        {
+          "id": "v1-5000",
+          "slot": 1,
+          "startMs": 5000,
+          "endMs": 8500,
+          "reason": "结尾反应",
+          "label": "镜头 3",
+          "kind": "scene",
+          "locked": false,
+          "audioState": "ambient",
+          "craftSignals": {
+            "speechLeadInMs": 3500,
+            "headMotion": "gentle",
+            "tailMotion": "still",
+            "postDialogueExit": true
+          }
+        }
+      ],
+      "order": [
+        "v0-0",
+        "v1-0",
+        "v1-5000"
+      ],
+      "durationMs": 13750,
+      "semantic": true,
+      "semanticScope": "visual_and_dialogue",
+      "summary": "保留完整问答与收尾反应，已自动优化1 处声画提前切镜、1 处近景构图。",
+      "captions": [],
+      "assembly": {
+        "lCuts": [
+          {
+            "fromId": "v0-0",
+            "toId": "v1-0",
+            "leadMs": 750
+          }
+        ],
+        "framings": [
+          {
+            "candidateId": "v0-0",
+            "preset": "tight_left"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "EditDecision assembly lCut leadMs 超出 1200ms 不合法",
+    "schema": "EditDecision",
+    "valid": false,
+    "value": {
+      "revision": 2,
+      "plan": {
+        "artifactId": "art-plan",
+        "revisionId": "rev-2"
+      },
+      "items": [
+        {
+          "id": "v0-0",
+          "slot": 0,
+          "startMs": 0,
+          "endMs": 6000,
+          "reason": "前段对白",
+          "label": "镜头 1",
+          "kind": "scene",
+          "locked": false
+        }
+      ],
+      "order": [
+        "v0-0"
+      ],
+      "durationMs": 6000,
+      "semantic": true,
+      "summary": "无效前导时长",
+      "captions": [],
+      "assembly": {
+        "lCuts": [
+          {
+            "fromId": "v0-0",
+            "toId": "v1-0",
+            "leadMs": 2000
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "EditJudgments 携带 framing 与 reactionHead 合法",
+    "schema": "EditJudgments",
+    "valid": true,
+    "value": [
+      {
+        "id": "v0-0",
+        "label": "双人对话右侧主体",
+        "reason": "右侧人物整段平稳，左侧起身可避开",
+        "keep": true,
+        "required": false,
+        "position": 1,
+        "framing": "tight_right",
+        "reactionHead": true,
+        "exitRole": "natural_exit"
+      }
+    ]
+  },
+  {
+    "name": "EditJudgments 携带非法 framing 枚举不合法",
+    "schema": "EditJudgments",
+    "valid": false,
+    "value": [
+      {
+        "id": "v0-0",
+        "label": "非法近景",
+        "reason": "非法枚举",
+        "keep": true,
+        "required": false,
+        "position": 1,
+        "framing": "zoom_2x"
+      }
+    ]
+  },
+  {
+    "name": "EditNarrative 携带可选 craft 合法",
+    "schema": "EditNarrative",
+    "valid": true,
+    "value": {
+      "order": [
+        "v0-0",
+        "v1-0"
+      ],
+      "required": [],
+      "summary": "保留完整对话并提前切入倾听镜头。",
+      "craft": {
+        "lCuts": [
+          {
+            "fromId": "v0-0",
+            "toId": "v1-0",
+            "leadMs": 750
+          }
+        ],
+        "covers": [
+          {
+            "targetId": "v0-8000",
+            "coverId": "v1-0",
+            "framing": "tight_left",
+            "trimStartMs": 450,
+            "coverOffsetMs": 500
+          }
+        ],
+        "framings": [
+          {
+            "candidateId": "v0-0",
+            "preset": "tight_right"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "EditDecision assembly cover trimStartMs 超出 600ms 不合法",
+    "schema": "EditDecision",
+    "valid": false,
+    "value": {
+      "revision": 2,
+      "plan": {
+        "artifactId": "art-plan",
+        "revisionId": "rev-2"
+      },
+      "items": [
+        {
+          "id": "v0-0",
+          "slot": 0,
+          "startMs": 0,
+          "endMs": 6000,
+          "reason": "前段对白",
+          "label": "镜头 1",
+          "kind": "scene",
+          "locked": false
+        }
+      ],
+      "order": [
+        "v0-0"
+      ],
+      "durationMs": 6000,
+      "semantic": true,
+      "summary": "超限压空白",
+      "captions": [],
+      "assembly": {
+        "covers": [
+          {
+            "targetId": "v0-8000",
+            "coverId": "v1-0",
+            "trimStartMs": 700
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "EditNarrative craft 含未知额外属性不合法",
+    "schema": "EditNarrative",
+    "valid": false,
+    "value": {
+      "order": [
+        "v0-0"
+      ],
+      "required": [],
+      "summary": "含多余字段",
+      "craft": {
+        "customCrop": {
+          "x": 0.1
+        }
+      }
+    }
   }
 ]

@@ -935,6 +935,7 @@ describe("FIELD-P0 白屏 hooks 一致性、联合精选授权与 #5 精修分�
     });
     const resumed = container.querySelector("video.edit-deck-active") as HTMLVideoElement;
     expect(resumed.getAttribute("src")).toContain("blob-preview-2");
+    Object.defineProperty(resumed, "readyState", { configurable: true, value: 1 });
     fireEvent.loadedMetadata(resumed);
     expect(resumed.currentTime).toBeCloseTo(8.0, 2);
     expect(screen.getByLabelText("当前整版播放进度")).toHaveTextContent("00:31 / 00:34");

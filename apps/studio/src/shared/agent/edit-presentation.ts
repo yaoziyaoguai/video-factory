@@ -1,15 +1,24 @@
 import type {
   ArtifactHead,
   ArtifactRevision,
+  EditAssembly,
   EditCandidate,
   EditDecision,
   EditJob,
   EditSource,
+  FramingPreset,
   ReviewItem,
   RevisionRef,
   Run,
   Work,
 } from "./generated/contracts.js";
+import {
+  canMergeCompiledPhysicalSegments,
+  compileEditPlan,
+  FRAMING_PRESETS,
+  isEditAssemblyEmpty,
+  summarizeEditAssembly,
+} from "./edit-assembly.js";
 
 export interface SourceRange {
   startMs: number;
@@ -36,11 +45,31 @@ export interface EditDurationSummary {
 }
 
 export interface TimelineSubSegment {
+  /** 唯一子段键（L-cut 拆分同一 candidate 时仍保持唯一）。 */
+  segmentKey: string;
+  /** 在 timeline.subSegments 中的序号（0-based）。 */
+  subIndex: number;
   /** 在 decision.order 中的序号（0-based）。 */
   orderIndex: number;
+  /** 音频与字幕归属候选。 */
   candidate: EditCandidate;
   sourceIndex: number;
   source: EditSource;
+  audioSlot: number;
+  audioStartMs: number;
+  audioEndMs: number;
+  /** 实际显示画面来源（无 L-cut/Cover 时与音频一致）。 */
+  videoSlot: number;
+  videoSourceIndex: number;
+  videoSource: EditSource;
+  videoStartMs: number;
+  videoEndMs: number;
+  pictureCandidate?: EditCandidate | undefined;
+  isSplitAV: boolean;
+  framing?: FramingPreset | undefined;
+  craftKind?: "l_cut" | "cover" | undefined;
+  videoContinuesFromPrev?: boolean | undefined;
+  audioContinuesFromPrev?: boolean | undefined;
   outputStartMs: number;
   outputEndMs: number;
   durationMs: number;
@@ -49,15 +78,33 @@ export interface TimelineSubSegment {
 }
 
 export interface TimelineGroup {
-  /** 合并后连续物理段序号（0-based）。 */
+  /** 合并后连续物理段序号（0-based，与渲染混合拼接段一一对应）。 */
   groupIndex: number;
+  /** 实际画面素材槽位（无桥接/覆盖时与 audioSlot 一致）。 */
   slot: number;
   sourceIndex: number;
   source: EditSource;
   outputStartMs: number;
   outputEndMs: number;
+  /** 实际画面原片起止（ms，无桥接/覆盖时与 audioStartMs/audioEndMs 一致）。 */
   sourceStartMs: number;
   sourceEndMs: number;
+  audioSlot: number;
+  audioSourceIndex: number;
+  audioSource: EditSource;
+  audioStartMs: number;
+  audioEndMs: number;
+  videoSlot: number;
+  videoSourceIndex: number;
+  videoSource: EditSource;
+  videoStartMs: number;
+  videoEndMs: number;
+  pictureCandidate?: EditCandidate | undefined;
+  isSplitAV: boolean;
+  framing?: FramingPreset | undefined;
+  craftKind?: "l_cut" | "cover" | undefined;
+  videoContinuesFromPrev?: boolean | undefined;
+  audioContinuesFromPrev?: boolean | undefined;
   durationMs: number;
   fitMode: string;
   audioGain: number;
@@ -68,8 +115,11 @@ export interface TimelineGroup {
 
 export interface EditTimeline {
   totalDurationMs: number;
+  rawDurationMs: number;
   subSegments: TimelineSubSegment[];
   groups: TimelineGroup[];
+  appliedAssembly?: EditAssembly | undefined;
+  assemblySummary: string;
 }
 
 export interface OutputTimeMapping {
@@ -77,7 +127,10 @@ export interface OutputTimeMapping {
   groupIndex: number;
   subSegment: TimelineSubSegment;
   group: TimelineGroup;
+  /** 实际画面原片时刻（ms，兼容既有调用方）。 */
   sourceTimeMs: number;
+  videoTimeMs: number;
+  audioTimeMs: number;
   clampedOutputMs: number;
 }
 
@@ -273,9 +326,11 @@ export function mergeIntervals(ranges: readonly SourceRange[]): SourceRange[] {
 export function computeDurationSummary(
   sources: readonly EditSource[],
   kept: readonly Pick<EditCandidate, "slot" | "startMs" | "endMs">[],
+  compiledOutputDurationMs?: number,
 ): EditDurationSummary {
   const sourceTotalMs = sources.reduce((sum, source) => sum + Math.max(0, source.durationMs), 0);
-  const outputDurationMs = kept.reduce((sum, item) => sum + Math.max(0, item.endMs - item.startMs), 0);
+  const rawOutputDurationMs = kept.reduce((sum, item) => sum + Math.max(0, item.endMs - item.startMs), 0);
+  const outputDurationMs = compiledOutputDurationMs ?? rawOutputDurationMs;
   const bySlot: SlotUnusedCoverage[] = sources.map((source, slot) => {
     const duration = Math.max(0, source.durationMs);
     const slotRanges = kept
@@ -316,7 +371,7 @@ export function computeDurationSummary(
     outputDurationMs,
     usedUnionMs,
     removedDurationMs,
-    hasRepeatedCoverage: outputDurationMs > usedUnionMs,
+    hasRepeatedCoverage: rawOutputDurationMs > usedUnionMs,
     bySlot,
   };
 }
@@ -412,6 +467,113 @@ export function formatBudgetCapLabel(
   return { label: `本版上限 · ${formatDurationText(capMs)}`, capMs, isDefaultCap: false };
 }
 
+/**
+ * 仅在实拍（highlights）全范围「画面+对白」联合精选版本上启用自动声画修饰；
+ * 手工改选/分割、局部范围精选、仅画面精选、口播剪辑与无 assembly 的历史版本一律不启用。
+ */
+export function resolveActiveEditAssembly(
+  mode: EditJob["mode"],
+  decision: Pick<EditDecision, "semantic" | "semanticScope" | "assembly"> | undefined,
+): EditAssembly | undefined {
+  if (!decision || mode !== "highlights") return undefined;
+  if (!decision.semantic || decision.semanticScope !== "visual_and_dialogue") return undefined;
+  if (isEditAssemblyEmpty(decision.assembly)) return undefined;
+  return decision.assembly;
+}
+
+export function formatFramingPresetLabel(preset: FramingPreset | undefined): string {
+  if (preset === "tight_upper") return "近景（偏上）";
+  if (preset === "tight_center") return "近景（居中）";
+  if (preset === "tight_left") return "近景（偏左）";
+  if (preset === "tight_right") return "近景（偏右）";
+  return "";
+}
+
+/**
+ * 生成首屏无术语的单行声画衔接反馈，直接解释原片总长、已删整段与编译后成片总长之间的重叠/片头缩短差值，
+ * 并仅在此处提示一次手调退回。
+ */
+export function formatHeroAssemblyFeedback(
+  timeline: Pick<EditTimeline, "appliedAssembly" | "rawDurationMs" | "totalDurationMs">,
+): string {
+  const assembly = timeline.appliedAssembly;
+  if (isEditAssemblyEmpty(assembly) || !assembly) return "";
+  const hasLCuts = Boolean(assembly.lCuts?.length);
+  const hasCovers = Boolean(assembly.covers?.length);
+  const hasFramings = Boolean(
+    (assembly.framings?.length ?? 0) + (assembly.covers?.filter(c => Boolean(c.framing)).length ?? 0),
+  );
+  const savedMs = Math.max(0, timeline.rawDurationMs - timeline.totalDurationMs);
+  if (hasLCuts || hasCovers) {
+    let lead = hasLCuts && hasCovers
+      ? "接话与短句提前切到听者反应，保留原声"
+      : hasLCuts
+        ? "接话提前切到听者，保留原声"
+        : "短句切到听者反应，保留原声";
+    if (hasFramings) lead += "并收紧近景";
+    const savedPart = savedMs > 0 ? ` · 衔接缩短 ${formatDurationText(savedMs)}` : "";
+    return `${lead}${savedPart} · 手调后恢复原切点`;
+  }
+  return hasFramings ? "已收紧主体近景 · 手调后恢复原构图" : "";
+}
+
+/** 生效声画修饰已在首屏反馈时，剥离下方模型摘要中由服务端追加的重复术语短句。 */
+export function stripDuplicateAssemblySummary(summary: string, hasActiveAssembly: boolean): string {
+  if (!hasActiveAssembly || !summary) return summary;
+  return summary.replace(/已自动优化[^。！？!?.]*[。！？!?.]?/gu, "").trim();
+}
+
+/** 联合精选已按授权外发范围内识音文字（不发原音）时，避免继续沿用初筛「仅保存在本地」造成未发送文字的误解。 */
+export function formatDisplayAsrNote(
+  asrNote: string | undefined,
+  semanticScope: EditDecision["semanticScope"],
+): string {
+  if (!asrNote) return "";
+  if (semanticScope === "visual_and_dialogue" && asrNote.includes("仅保存在本地")) {
+    return asrNote.replace("已完成本地对白识别（仅保存在本地）", "已按授权发送范围内识音文字（未发原音）");
+  }
+  return asrNote;
+}
+
+export interface ProjectedFramingTransform {
+  scale: number;
+  anchorX: number;
+  anchorY: number;
+  transform: string;
+  transformOrigin: string;
+  /** 归一化可见窗口 [min, max]（0..1），与 visual-normalize.ts FFmpeg 放大后锚点裁切一致。 */
+  visibleX: [number, number];
+  visibleY: [number, number];
+}
+
+/**
+ * 将 FRAMING_PRESETS 投影为与成片画幅等比容器内的 CSS 缩放与锚点：
+ * FFmpeg 先把画幅放大到 (W*s, H*s)，再从 cropX=(W*s-W)*anchorX、cropY=(H*s-H)*anchorY 裁出 (W, H)；
+ * 等价于在严格等比 (W:H) 且 overflow:hidden 的画框内对 100%×100% 视频节点执行 scale(s) + transform-origin(anchorX, anchorY)。
+ */
+export function projectFramingTransform(
+  preset: FramingPreset | undefined,
+): ProjectedFramingTransform | null {
+  if (!preset) return null;
+  const spec = FRAMING_PRESETS[preset];
+  if (!spec) return null;
+  const anchorX = Math.max(0, Math.min(1, spec.anchorX));
+  const anchorY = Math.max(0, Math.min(1, spec.anchorY));
+  const span = 1 / spec.scale;
+  const minX = (1 - span) * anchorX;
+  const minY = (1 - span) * anchorY;
+  const toPct = (ratio: number) => `${Number((ratio * 100).toFixed(4))}%`;
+  return {
+    scale: spec.scale,
+    anchorX,
+    anchorY,
+    transform: `scale(${spec.scale})`,
+    transformOrigin: `${toPct(anchorX)} ${toPct(anchorY)}`,
+    visibleX: [minX, minX + span],
+    visibleY: [minY, minY + span],
+  };
+}
+
 export function buildEditTimeline(
   sources: readonly EditSource[],
   items: readonly EditCandidate[],
@@ -419,13 +581,150 @@ export function buildEditTimeline(
   options?: {
     framingOf?: (candidate: EditCandidate) => string;
     audioGainOf?: (candidate: EditCandidate) => number;
+    assembly?: EditAssembly | undefined;
+    canvas?: { width: number; height: number } | undefined;
   },
 ): EditTimeline {
   const byId = new Map(items.map(item => [item.id, item]));
+  const orderIndexById = new Map<string, number>();
+  let rawDurationMs = 0;
+  for (let i = 0; i < order.length; i++) {
+    const id = order[i]!;
+    if (!orderIndexById.has(id)) orderIndexById.set(id, i);
+    const candidate = byId.get(id);
+    if (candidate && sources[candidate.slot]) {
+      rawDurationMs += Math.max(0, candidate.endMs - candidate.startMs);
+    }
+  }
+
+  const hasAssembly = !isEditAssemblyEmpty(options?.assembly);
+  const compiled = hasAssembly
+    ? compileEditPlan(sources, items, order, options?.assembly, options?.canvas)
+    : null;
+
   const subSegments: TimelineSubSegment[] = [];
   const groups: TimelineGroup[] = [];
-  let cursorMs = 0;
 
+  if (compiled) {
+    for (let segIdx = 0; segIdx < compiled.segments.length; segIdx++) {
+      const seg = compiled.segments[segIdx]!;
+      const candidate = byId.get(seg.candidateId);
+      const audioSource = sources[seg.audioSlot];
+      const videoSource = sources[seg.videoSlot];
+      if (!candidate || !audioSource || !videoSource) continue;
+      const pictureCandidate = seg.pictureCandidateId ? byId.get(seg.pictureCandidateId) : undefined;
+      const fitMode = options?.framingOf?.(pictureCandidate ?? candidate) ?? "contain";
+      const audioGain = options?.audioGainOf?.(candidate) ?? 1;
+      const isSplitAV = seg.videoSlot !== seg.audioSlot || seg.videoStartMs !== seg.audioStartMs;
+      const sub: TimelineSubSegment = {
+        segmentKey: `${segIdx}-${seg.candidateId}-${seg.videoSlot}-${seg.videoStartMs}`,
+        subIndex: subSegments.length,
+        orderIndex: orderIndexById.get(seg.candidateId) ?? 0,
+        candidate,
+        sourceIndex: seg.audioSlot + 1,
+        source: audioSource,
+        audioSlot: seg.audioSlot,
+        audioStartMs: seg.audioStartMs,
+        audioEndMs: seg.audioEndMs,
+        videoSlot: seg.videoSlot,
+        videoSourceIndex: seg.videoSlot + 1,
+        videoSource,
+        videoStartMs: seg.videoStartMs,
+        videoEndMs: seg.videoEndMs,
+        ...(pictureCandidate ? { pictureCandidate } : {}),
+        isSplitAV,
+        ...(seg.framing ? { framing: seg.framing } : {}),
+        ...(seg.craftKind ? { craftKind: seg.craftKind } : {}),
+        ...(seg.videoContinuesFromPrev ? { videoContinuesFromPrev: true } : {}),
+        ...(seg.audioContinuesFromPrev ? { audioContinuesFromPrev: true } : {}),
+        outputStartMs: seg.outputStartMs,
+        outputEndMs: seg.outputEndMs,
+        durationMs: seg.durationMs,
+        fitMode,
+        audioGain,
+      };
+      subSegments.push(sub);
+
+      const prevGroup = groups.at(-1);
+      const prevSub = prevGroup?.subSegments.at(-1);
+      const canMerge = Boolean(
+        prevGroup
+          && prevSub
+          && canMergeCompiledPhysicalSegments(
+            {
+              audioSlot: prevSub.audioSlot,
+              audioEndMs: prevSub.audioEndMs,
+              videoSlot: prevSub.videoSlot,
+              videoEndMs: prevSub.videoEndMs,
+              ...(prevSub.framing ? { framing: prevSub.framing } : {}),
+            },
+            {
+              audioSlot: sub.audioSlot,
+              audioStartMs: sub.audioStartMs,
+              videoSlot: sub.videoSlot,
+              videoStartMs: sub.videoStartMs,
+              ...(sub.framing ? { framing: sub.framing } : {}),
+            },
+          )
+          && prevSub.fitMode === fitMode
+          && prevSub.audioGain === audioGain,
+      );
+      if (canMerge && prevGroup) {
+        prevGroup.subSegments.push(sub);
+        prevGroup.outputEndMs = sub.outputEndMs;
+        prevGroup.sourceEndMs = sub.videoEndMs;
+        prevGroup.videoEndMs = sub.videoEndMs;
+        prevGroup.audioEndMs = sub.audioEndMs;
+        prevGroup.durationMs += sub.durationMs;
+        prevGroup.hasLocked = prevGroup.hasLocked || candidate.locked;
+        prevGroup.hasRisk = prevGroup.hasRisk || Boolean(candidate.reviewHint || candidate.risks?.length);
+      } else {
+        groups.push({
+          groupIndex: groups.length,
+          slot: sub.videoSlot,
+          sourceIndex: sub.videoSourceIndex,
+          source: videoSource,
+          outputStartMs: sub.outputStartMs,
+          outputEndMs: sub.outputEndMs,
+          sourceStartMs: sub.videoStartMs,
+          sourceEndMs: sub.videoEndMs,
+          audioSlot: sub.audioSlot,
+          audioSourceIndex: sub.sourceIndex,
+          audioSource,
+          audioStartMs: sub.audioStartMs,
+          audioEndMs: sub.audioEndMs,
+          videoSlot: sub.videoSlot,
+          videoSourceIndex: sub.videoSourceIndex,
+          videoSource,
+          videoStartMs: sub.videoStartMs,
+          videoEndMs: sub.videoEndMs,
+          ...(pictureCandidate ? { pictureCandidate } : {}),
+          isSplitAV,
+          ...(sub.framing ? { framing: sub.framing } : {}),
+          ...(sub.craftKind ? { craftKind: sub.craftKind } : {}),
+          ...(sub.videoContinuesFromPrev ? { videoContinuesFromPrev: true } : {}),
+          ...(sub.audioContinuesFromPrev ? { audioContinuesFromPrev: true } : {}),
+          durationMs: sub.durationMs,
+          fitMode,
+          audioGain,
+          subSegments: [sub],
+          hasLocked: candidate.locked,
+          hasRisk: Boolean(candidate.reviewHint || candidate.risks?.length),
+        });
+      }
+    }
+
+    return {
+      totalDurationMs: compiled.totalDurationMs,
+      rawDurationMs,
+      subSegments,
+      groups,
+      ...(compiled.appliedAssembly ? { appliedAssembly: compiled.appliedAssembly } : {}),
+      assemblySummary: summarizeEditAssembly(compiled.appliedAssembly),
+    };
+  }
+
+  let cursorMs = 0;
   for (let orderIndex = 0; orderIndex < order.length; orderIndex++) {
     const id = order[orderIndex]!;
     const candidate = byId.get(id);
@@ -436,10 +735,21 @@ export function buildEditTimeline(
     const fitMode = options?.framingOf?.(candidate) ?? "contain";
     const audioGain = options?.audioGainOf?.(candidate) ?? 1;
     const sub: TimelineSubSegment = {
+      segmentKey: `${subSegments.length}-${candidate.id}-${candidate.slot}-${candidate.startMs}`,
+      subIndex: subSegments.length,
       orderIndex,
       candidate,
       sourceIndex: candidate.slot + 1,
       source,
+      audioSlot: candidate.slot,
+      audioStartMs: candidate.startMs,
+      audioEndMs: candidate.endMs,
+      videoSlot: candidate.slot,
+      videoSourceIndex: candidate.slot + 1,
+      videoSource: source,
+      videoStartMs: candidate.startMs,
+      videoEndMs: candidate.endMs,
+      isSplitAV: false,
       outputStartMs: cursorMs,
       outputEndMs: cursorMs + durationMs,
       durationMs,
@@ -463,6 +773,8 @@ export function buildEditTimeline(
       prevGroup.subSegments.push(sub);
       prevGroup.outputEndMs = sub.outputEndMs;
       prevGroup.sourceEndMs = candidate.endMs;
+      prevGroup.videoEndMs = candidate.endMs;
+      prevGroup.audioEndMs = candidate.endMs;
       prevGroup.durationMs += durationMs;
       prevGroup.hasLocked = prevGroup.hasLocked || candidate.locked;
       prevGroup.hasRisk = prevGroup.hasRisk || Boolean(candidate.reviewHint || candidate.risks?.length);
@@ -476,6 +788,17 @@ export function buildEditTimeline(
         outputEndMs: sub.outputEndMs,
         sourceStartMs: candidate.startMs,
         sourceEndMs: candidate.endMs,
+        audioSlot: candidate.slot,
+        audioSourceIndex: candidate.slot + 1,
+        audioSource: source,
+        audioStartMs: candidate.startMs,
+        audioEndMs: candidate.endMs,
+        videoSlot: candidate.slot,
+        videoSourceIndex: candidate.slot + 1,
+        videoSource: source,
+        videoStartMs: candidate.startMs,
+        videoEndMs: candidate.endMs,
+        isSplitAV: false,
         durationMs,
         fitMode,
         audioGain,
@@ -488,8 +811,10 @@ export function buildEditTimeline(
 
   return {
     totalDurationMs: cursorMs,
+    rawDurationMs: cursorMs,
     subSegments,
     groups,
+    assemblySummary: "",
   };
 }
 
@@ -506,18 +831,23 @@ export function mapOutputTimeToPosition(timeline: EditTimeline, outputMs: number
   const groupIndex = timeline.groups.findIndex(group => group.subSegments.includes(subSegment));
   const group = timeline.groups[Math.max(0, groupIndex)]!;
   const offsetInSub = Math.max(0, Math.min(subSegment.durationMs, clampedOutputMs - subSegment.outputStartMs));
+  const videoTimeMs = subSegment.videoStartMs + offsetInSub;
+  const audioTimeMs = subSegment.audioStartMs + offsetInSub;
   return {
     subIndex,
     groupIndex: Math.max(0, groupIndex),
     subSegment,
     group,
-    sourceTimeMs: subSegment.candidate.startMs + offsetInSub,
+    sourceTimeMs: videoTimeMs,
+    videoTimeMs,
+    audioTimeMs,
     clampedOutputMs,
   };
 }
 
 /**
- * 仅在实拍选段（highlights）的合并后物理镜头序列中，识别前后同一素材且向前跳过一段原片（next.sourceStartMs > prev.sourceEndMs）的相邻镜头接点。
+ * 仅在实拍选段（highlights）的编译后画面序列中，识别前后同一画面素材且向前跳过一段原片（next.videoStartMs > prev.videoEndMs）的相邻镜头接点。
+ * 已被下一镜无词反应前导覆盖（cover）的短尾对白段在画面上已切换为下镜连续画面，不再产生该处画面跳切提示；
  * 同源连续、跨源切换、倒序/重放回切与口播剪辑（speech）均不归入。
  */
 export function collectSameSourceJumpCuts(
@@ -530,12 +860,23 @@ export function collectSameSourceJumpCuts(
   for (let i = 1; i < timeline.groups.length; i++) {
     const prev = timeline.groups[i - 1]!;
     const next = timeline.groups[i]!;
-    if (prev.slot !== next.slot) continue;
-    if (next.sourceStartMs <= prev.sourceEndMs) continue;
+    if (prev.videoSlot !== next.videoSlot) continue;
+    if (next.videoStartMs <= prev.videoEndMs) continue;
+    // 若上镜是由 L-cut/Cover 连续延伸而来的同源画面，允许最多回退 1.5s 到该连续画面流的真实起点（不跨入更早异源镜头）。
+    let visualRunStartOutputMs = prev.outputStartMs;
+    for (let j = i - 1; j > 0; j--) {
+      const curG = timeline.groups[j]!;
+      const earlierG = timeline.groups[j - 1]!;
+      if (earlierG.videoSlot === curG.videoSlot && earlierG.videoEndMs === curG.videoStartMs) {
+        visualRunStartOutputMs = earlierG.outputStartMs;
+      } else {
+        break;
+      }
+    }
     const cutOutputMs = prev.outputEndMs;
-    const previewStartOutputMs = Math.max(prev.outputStartMs, cutOutputMs - Math.max(0, leadInWindowMs));
+    const previewStartOutputMs = Math.max(visualRunStartOutputMs, cutOutputMs - Math.max(0, leadInWindowMs));
     const mappedLeadIn = mapOutputTimeToPosition(timeline, previewStartOutputMs);
-    const leadInSub = mappedLeadIn && mappedLeadIn.groupIndex === prev.groupIndex
+    const leadInSub = mappedLeadIn
       ? mappedLeadIn.subSegment
       : prev.subSegments.at(-1)!;
     const afterSub = next.subSegments[0]!;
@@ -543,15 +884,15 @@ export function collectSameSourceJumpCuts(
       index: cuts.length,
       prevGroupIndex: prev.groupIndex,
       nextGroupIndex: next.groupIndex,
-      slot: prev.slot,
-      sourceIndex: prev.sourceIndex,
+      slot: prev.videoSlot,
+      sourceIndex: prev.videoSourceIndex,
       cutOutputMs,
       previewStartOutputMs,
-      skippedStartMs: prev.sourceEndMs,
-      skippedEndMs: next.sourceStartMs,
-      skippedDurationMs: next.sourceStartMs - prev.sourceEndMs,
-      leadInCandidateId: leadInSub.candidate.id,
-      afterCandidateId: afterSub.candidate.id,
+      skippedStartMs: prev.videoEndMs,
+      skippedEndMs: next.videoStartMs,
+      skippedDurationMs: next.videoStartMs - prev.videoEndMs,
+      leadInCandidateId: (leadInSub.pictureCandidate ?? leadInSub.candidate).id,
+      afterCandidateId: (afterSub.pictureCandidate ?? afterSub.candidate).id,
     });
   }
   return cuts;
@@ -742,11 +1083,32 @@ export function summarizeReviewChecks(options: {
   // 实拍/非口播模式：保留实际保留镜头的裁切边界与画面复核，并补充未保留的独特对白/识音存疑片段以便定位回听和一键恢复。
   const entries: ReviewCheckEntry[] = [];
   const seenIds = new Set<string>();
-  for (const group of options.timeline.groups) {
+  for (let gi = 0; gi < options.timeline.groups.length; gi++) {
+    const group = options.timeline.groups[gi]!;
     const first = group.subSegments[0]?.candidate;
     const last = group.subSegments.at(-1)?.candidate;
-    const trimmedStart = group.sourceStartMs > 0;
-    const trimmedEnd = group.sourceEndMs < group.source.durationMs;
+    let audioRunStartMs = group.audioStartMs;
+    for (let j = gi; j > 0; j--) {
+      const curG = options.timeline.groups[j]!;
+      const prevG = options.timeline.groups[j - 1]!;
+      if (prevG.audioSlot === curG.audioSlot && prevG.audioEndMs === curG.audioStartMs) {
+        audioRunStartMs = prevG.audioStartMs;
+      } else {
+        break;
+      }
+    }
+    let audioRunEndMs = group.audioEndMs;
+    for (let j = gi; j + 1 < options.timeline.groups.length; j++) {
+      const curG = options.timeline.groups[j]!;
+      const nextG = options.timeline.groups[j + 1]!;
+      if (nextG.audioSlot === curG.audioSlot && curG.audioEndMs === nextG.audioStartMs) {
+        audioRunEndMs = nextG.audioEndMs;
+      } else {
+        break;
+      }
+    }
+    const trimmedStart = audioRunStartMs > 0;
+    const trimmedEnd = audioRunEndMs < group.audioSource.durationMs;
     let recordedForGroup = false;
 
     const uncertainDialogueSub = group.subSegments.find(

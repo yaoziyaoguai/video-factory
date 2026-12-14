@@ -2,6 +2,7 @@ import { videoImageSlots } from "./video-image-inputs.js";
 import { renderedCues } from "./subtitle-service.js";
 import { cutClock } from "./cut-clock.js";
 import { validateMusicTiming } from "./music-timeline.js";
+import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import type { AgentDatabase } from "./db.js";
 import { resolveRenderCanvas } from "./render-inputs.js";
 import { AgentError } from "./errors.js";
@@ -1628,9 +1629,33 @@ export function normalizeOperationInputs(
     if (timelineParameters) {
       const slotKinds = new Map<number, "video" | "image">();
       for (const segment of timelineParameters.segments) {
+        if (!Number.isInteger(segment.inputSlot) || segment.inputSlot < 0) {
+          throw new AgentError("INVALID_INPUT", "时间线槽位必须是非负整数。");
+        }
         const existing = slotKinds.get(segment.inputSlot);
         if (existing && existing !== segment.kind) throw new AgentError("INVALID_INPUT", "同一输入槽不能同时作为视频与图片。");
         slotKinds.set(segment.inputSlot, segment.kind);
+        const maybePicture = "pictureSource" in segment ? segment.pictureSource : undefined;
+        const maybeFraming = "framing" in segment ? segment.framing : undefined;
+        if ((!mixedParameters || segment.kind !== "video") && (maybePicture !== undefined || maybeFraming !== undefined)) {
+          throw new AgentError("INVALID_INPUT", "仅 mixed_concat 视频片段支持覆盖画面或构图预设。");
+        }
+        if (mixedParameters && segment.kind === "video") {
+          if (maybeFraming !== undefined && !isFramingPreset(maybeFraming)) {
+            throw new AgentError("INVALID_INPUT", "视频构图预设不受支持。");
+          }
+          if (maybePicture !== undefined) {
+            const { inputSlot: picSlot, startMs: picStart } = maybePicture;
+            if (!Number.isInteger(picSlot) || picSlot < 0 || !Number.isInteger(picStart) || picStart < 0 || picStart > 86_400_000) {
+              throw new AgentError("INVALID_INPUT", "覆盖画面槽位或起点无效。");
+            }
+            const existingPic = slotKinds.get(picSlot);
+            if (existingPic && existingPic !== "video") {
+              throw new AgentError("INVALID_INPUT", "覆盖画面槽位只能引用视频输入，不能与图片槽位冲突。");
+            }
+            slotKinds.set(picSlot, "video");
+          }
+        }
       }
       const audio = [...(narrationSlot === undefined ? [] : [narrationSlot]), ...(mixedParameters?.music ? [mixedParameters.music.inputSlot] : [])];
       if (new Set(audio).size !== audio.length || audio.some(slot => slotKinds.has(slot))) {
@@ -1752,6 +1777,12 @@ export function normalizeOperationInputs(
         if (available < segment.startMs + segment.durationMs) {
           throw new AgentError("INVALID_INPUT", `片段从 ${(segment.startMs / 1000).toFixed(1)}s 起取 ${(segment.durationMs / 1000).toFixed(1)}s，超出该视频可用时长 ${(available / 1000).toFixed(1)}s。`);
         }
+        if (mixedParameters && "pictureSource" in segment && segment.pictureSource) {
+          const picAvailable = durations[segment.pictureSource.inputSlot] ?? 0;
+          if (picAvailable < segment.pictureSource.startMs + segment.durationMs) {
+            throw new AgentError("INVALID_INPUT", `覆盖画面从 ${(segment.pictureSource.startMs / 1000).toFixed(1)}s 起取 ${(segment.durationMs / 1000).toFixed(1)}s，超出该视频可用时长 ${(picAvailable / 1000).toFixed(1)}s。`);
+          }
+        }
       }
       const narration = narrationSlot === undefined ? 0 : durations[narrationSlot] ?? 0;
       const narrationStart = mixedParameters?.narration?.timelineStartMs ?? 0;
@@ -1813,7 +1844,10 @@ export function normalizeOperationInputs(
     // 视觉来源按片段顺序，音乐采用准确候选的冻结来源；音量0不声称使用该独立音轨。
     if (op.kind === "render") {
       operationSources.set(id, mergeSources(timelineParameters
-        ? [...timelineParameters.segments.map(segment => sources[segment.inputSlot]!),
+        ? [...timelineParameters.segments.flatMap(segment =>
+            segment.kind === "video" && "pictureSource" in segment && segment.pictureSource && segment.pictureSource.inputSlot !== segment.inputSlot
+              ? [sources[segment.inputSlot]!, sources[segment.pictureSource.inputSlot]!]
+              : [sources[segment.inputSlot]!]),
           ...(mixedParameters?.music ? [sources[mixedParameters.music.inputSlot]!] : []),
           ...(narrationSlot === undefined || mixedParameters?.narration?.gain === 0 ? [] : [sources[narrationSlot]!])]
         : narratedParameters
@@ -1848,9 +1882,13 @@ export function normalizeOperationInputs(
       }
       durationBounds.set(id, bound);
       // timed 的成片时长由冻结片段之和决定，与旁白实际长度无关（过长会在渲染时如实失败）。
-      durationVerified.set(id, timelineParameters
-        ? timelineParameters.segments.every(segment => slotVerified[segment.inputSlot] === true)
-        : allSlotsVerified);
+      durationVerified.set(id, mixedParameters
+        ? mixedParameters.segments.every(segment =>
+            slotVerified[segment.inputSlot] === true
+            && (segment.kind !== "video" || !segment.pictureSource || slotVerified[segment.pictureSource.inputSlot] === true))
+        : timelineParameters
+          ? timelineParameters.segments.every(segment => slotVerified[segment.inputSlot] === true)
+          : allSlotsVerified);
     }
     if (frozenParameters && frozenParameters.assembly !== "mixed_concat") renderParameters.set(id, frozenParameters);
     if(op.kind==="render" && (op.parameters.assembly==="mixed_concat" || op.parameters.assembly==="timed_narrated_concat") && op.parameters.subtitles){

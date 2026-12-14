@@ -20,6 +20,40 @@ import {
 } from "./production-store.js";
 import { scopedRevision, validateSubtitleCommand } from "./subtitle-service.js";
 
+const REMIX_LABEL_MAX_LENGTH = 240;
+
+function clipRemixLabelPart(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  if (maxLength <= 1) return "…";
+  let out = "";
+  for (const ch of text) {
+    if (out.length + ch.length > maxLength - 1) break;
+    out += ch;
+  }
+  return `${out}…`;
+}
+
+// 仅在声画分离段（含 pictureSource）拼装双来源标签，均分预算防超 240 字契约上限。
+function bridgeSegmentLabel(pictureLabel: string, audioLabel: string): string {
+  const prefix = "画面：";
+  const separator = " · 声音：";
+  const budget = REMIX_LABEL_MAX_LENGTH - prefix.length - separator.length;
+  const half = Math.floor(budget / 2);
+  let picLimit: number;
+  let audLimit: number;
+  if (pictureLabel.length <= half) {
+    picLimit = pictureLabel.length;
+    audLimit = budget - picLimit;
+  } else if (audioLabel.length <= half) {
+    audLimit = audioLabel.length;
+    picLimit = budget - audLimit;
+  } else {
+    picLimit = half;
+    audLimit = budget - half;
+  }
+  return `${prefix}${clipRemixLabelPart(pictureLabel, picLimit)}${separator}${clipRemixLabelPart(audioLabel, audLimit)}`;
+}
+
 export function frozenEdit(
   db: AgentDatabase,
   blobs: ProductionBlobs,
@@ -96,22 +130,35 @@ export function frozenEdit(
     inputs.push(ref);
   }
   const base = { artifactId: output.artifact_id, revisionId: output.id };
-  const segments = parameters.segments.map((s, i) => ({
-    id: parameters.segmentIds?.[i] ?? `cut-${i + 1}`,
-    label: labels.get(s.inputSlot) ?? `镜头 ${i + 1}`,
-    kind: s.kind,
-    startMs: s.kind === "video" ? s.startMs : 0,
-    durationMs: s.durationMs,
-    sourceDurationMs: lengths.get(s.inputSlot)!,
-    originalGain:
-      s.kind === "image"
-        ? null
-        : parameters.assembly === "timed_narrated_concat"
-          ? 0
-          : "originalGain" in s && typeof s.originalGain === "number"
-            ? s.originalGain
-            : 1,
-  }));
+  const segments = parameters.segments.map((s, i) => {
+    const pictureSource =
+      s.kind === "video" && "pictureSource" in s && s.pictureSource
+        ? s.pictureSource
+        : undefined;
+    const label = pictureSource
+      ? bridgeSegmentLabel(
+          labels.get(pictureSource.inputSlot)?.trim() ||
+            `素材 ${pictureSource.inputSlot + 1}`,
+          labels.get(s.inputSlot)?.trim() || `素材 ${s.inputSlot + 1}`,
+        )
+      : (labels.get(s.inputSlot) ?? `镜头 ${i + 1}`);
+    return {
+      id: parameters.segmentIds?.[i] ?? `cut-${i + 1}`,
+      label,
+      kind: s.kind,
+      startMs: s.kind === "video" ? s.startMs : 0,
+      durationMs: s.durationMs,
+      sourceDurationMs: lengths.get(s.inputSlot)!,
+      originalGain:
+        s.kind === "image"
+          ? null
+          : parameters.assembly === "timed_narrated_concat"
+            ? 0
+            : "originalGain" in s && typeof s.originalGain === "number"
+              ? s.originalGain
+              : 1,
+    };
+  });
   const narration =
     parameters.assembly === "mixed_concat"
       ? parameters.narration
@@ -143,6 +190,7 @@ export function frozenEdit(
     binding,
     parameters,
     slots,
+    lengths,
     narration,
     music,
     output: rowToArtifactRevision(output),
@@ -203,11 +251,22 @@ export function remixIntent(
       cut.startMs + cut.durationMs > was.sourceDurationMs
     )
       throw new AgentError("INVALID_INPUT", "入点和片长超出了原始视频。");
+    let pictureSource = "pictureSource" in segment && segment.pictureSource ? segment.pictureSource : undefined;
+    if (pictureSource) {
+      const picDurationMs = frozen.lengths.get(pictureSource.inputSlot) ?? null;
+      const shift = cut.startMs - segment.startMs;
+      const nextPicStart = pictureSource.startMs + shift;
+      if (picDurationMs === null || nextPicStart < 0 || nextPicStart + cut.durationMs > picDurationMs) {
+        throw new AgentError("INVALID_INPUT", "调整后的入点或片长超出了覆盖画面的原始视频。");
+      }
+      pictureSource = { inputSlot: pictureSource.inputSlot, startMs: nextPicStart };
+    }
     return {
       ...segment,
       startMs: cut.startMs,
       durationMs: cut.durationMs,
       originalGain: input.originalGain ?? was.originalGain!,
+      ...(pictureSource ? { pictureSource } : {}),
     };
   }) as MixedConcatSegments;
   if (
