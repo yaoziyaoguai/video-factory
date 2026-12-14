@@ -957,6 +957,257 @@ describe("联合精选（edit-judgment）：强证据兜底、模型否决、摘
     assert.equal(resGoalKeepPause.assembly?.lCuts, undefined, "sourceGoal 未提停顿时，job.goal 保留句间停顿必须阻断 L-cut");
     assert.equal(resGoalKeepPause.assembly?.covers, undefined, "sourceGoal 未提停顿时，job.goal 保留句间停顿必须阻断 Cover");
   });
+
+  test("统筹 Schema 规范化与无数据固定诊断：超长摘要整句/码点节选、顶层白名单不提升意外键、非法可选项单条丢弃、核心缺项/坏 JSON/漏硬锁严格拒收", async () => {
+    const clip = await makeClip("judge-narrative-norm", 10, "color=c=#353535:s=720x1280:r=8:d=10", "anullsrc=r=16000:cl=mono:d=10");
+    const sources = [
+      { ...clip.source, name: "PRIVATE_FILE_NORM_0.mp4", ref: { artifactId: "m0", revisionId: "r0" }, durationMs: 10_000, hasAudio: true },
+      { ...clip.source, name: "PRIVATE_FILE_NORM_1.mp4", ref: { artifactId: "m1", revisionId: "r1" }, durationMs: 10_000, hasAudio: true },
+    ];
+    const items: EditCandidate[] = [
+      makeCandidate({
+        id: "a0", slot: 0, startMs: 0, endMs: 4000, dialogue: "第一句台词。",
+        craftSignals: { speechLeadInMs: 100, speechTailMs: 150, tailMotion: "active" },
+      }),
+      makeCandidate({
+        id: "b0", slot: 1, startMs: 0, endMs: 4000, dialogue: "第二句接话。",
+        craftSignals: { speechLeadInMs: 1000, speechTailMs: 150, headMotion: "gentle" },
+      }),
+      makeCandidate({ id: "x0", slot: 0, startMs: 4500, endMs: 5500, dialogue: undefined, audioState: "silent", reason: "多余空镜" }),
+      makeCandidate({ id: "x1", slot: 0, startMs: 6000, endMs: 7000, dialogue: undefined, audioState: "silent", reason: "多余空镜" }),
+      makeCandidate({ id: "x2", slot: 1, startMs: 4500, endMs: 5500, dialogue: undefined, audioState: "silent", reason: "多余空镜" }),
+      makeCandidate({ id: "x3", slot: 1, startMs: 6000, endMs: 7000, dialogue: undefined, audioState: "silent", reason: "多余空镜" }),
+      makeCandidate({ id: "x4", slot: 1, startMs: 7500, endMs: 8500, dialogue: undefined, audioState: "silent", reason: "多余空镜" }),
+    ];
+    const binding = { providerId: "mock-p", modelId: "mock-vision", configurationRevisionId: "cfg-1", connectionId: "conn-1" };
+
+    const runMultiBatch = async (
+      composeRaw: string,
+      opts?: {
+        goal?: string;
+        sourceGoal?: string;
+        contentScope?: "visual_only" | "visual_and_dialogue";
+        allowAssembly?: boolean;
+        onComposePrompt?: (head: string, payload: Record<string, unknown>) => void;
+        onBatchPrompt?: (head: string) => void;
+        batchRawOverride?: string;
+        candidatesOverride?: EditCandidate[];
+      },
+    ) => {
+      let calls = 0;
+      const result = await judgeSelection(
+        makeJob(
+          sources,
+          opts?.goal ?? "竖屏短剧，去掉重复动作，保留完整对白",
+          60_000,
+          opts?.sourceGoal ?? "PRIVATE_SOURCE_GOAL_NORM 去掉重复动作，保留完整对白",
+        ),
+        opts?.candidatesOverride ?? items,
+        binding,
+        async (_m, brief) => {
+          calls++;
+          const splitAt = brief.lastIndexOf("\n");
+          const head = brief.slice(0, splitAt);
+          const payload = JSON.parse(brief.slice(splitAt + 1)) as Record<string, unknown>;
+          if (calls <= 2) {
+            opts?.onBatchPrompt?.(head);
+            if (opts?.batchRawOverride !== undefined) return opts.batchRawOverride;
+            const cands = payload.candidates as Array<{ id: string }>;
+            return JSON.stringify(cands.map((c, idx) => ({
+              id: c.id,
+              label: `镜头 ${c.id}`,
+              reason: c.id === "a0" ? "尾段起身" : "正常镜头",
+              keep: c.id === "a0" || c.id === "b0",
+              required: c.id === "a0",
+              position: c.id === "a0" || c.id === "b0" ? idx + 1 : 0,
+              ...(c.id === "a0" ? { framing: "tight_right" } : {}),
+            })));
+          }
+          opts?.onComposePrompt?.(head, payload);
+          return composeRaw;
+        },
+        () => clip.file,
+        () => {},
+        new AbortController().signal,
+        {
+          contentScope: opts?.contentScope ?? "visual_and_dialogue",
+          allowAssembly: opts?.allowAssembly ?? true,
+          canvasMode: "portrait",
+        },
+      );
+      return { result, calls };
+    };
+
+    // 1a) 441+ 字超长摘要：优先按整句边界截断并带「说明较长已节选，请核对剪点」，零额外调用且分批/统筹提示自洽
+    const sentenceLongSummary = `${"来源 1 与来源 2 完整保留前后问答对白，去掉无对白空镜并保留动作衔接。".repeat(12)}这是超出四百四十字上限后的尾部补充说明，不应截半句。`;
+    assert.ok([...sentenceLongSummary].length > 440);
+    let capturedBatchHead = "";
+    let capturedComposeHead = "";
+    let capturedComposePayload: Record<string, unknown> = {};
+    const resLongSentence = await runMultiBatch(
+      JSON.stringify({
+        order: ["a0", "b0"],
+        required: ["a0"],
+        summary: sentenceLongSummary,
+      }),
+      {
+        onBatchPrompt: (head) => { capturedBatchHead = head; },
+        onComposePrompt: (head, payload) => {
+          capturedComposeHead = head;
+          capturedComposePayload = payload;
+        },
+      },
+    );
+    assert.equal(resLongSentence.calls, 3, "零额外模型调用（仍为 2 批 + 1 统筹）");
+    assert.doesNotMatch(capturedBatchHead, /六个字段，不可多/, "allowAssembly 分批提示不得与三个可选字段自相矛盾");
+    assert.match(capturedBatchHead, /六个必填字段.*framing、reactionHead、exitRole/);
+    assert.match(capturedComposeHead, /180 字以内/);
+    assert.match(capturedComposeHead, /order 仅列入选项，required 仅列其中必留项（无必留项填 \[\]），编号逐字复制，不改写、不重复/);
+    const jsonExampleMatch = capturedComposeHead.match(/\{"order":\["a1","b1","b2","c1"\].*?"preset":"tight_right"\}\]\}\}/);
+    assert.ok(jsonExampleMatch, "联合统筹提示应给出严格合法且自洽的 JSON 示例");
+    assert.doesNotThrow(() => JSON.parse(jsonExampleMatch![0]), "统筹提示中的 craft 示例本身必须是有效 JSON");
+    assert.ok(!JSON.stringify(capturedComposePayload).includes("PRIVATE_FILE_NORM"));
+    assert.ok(!JSON.stringify(capturedComposePayload).includes("PRIVATE_SOURCE_GOAL_NORM"));
+    assert.match(resLongSentence.result.summary, /。（说明较长已节选，请核对剪点）/, "超长摘要应优先在整句句号处节选并提示");
+    assert.match(resLongSentence.result.summary, /已自动优化1 处声画提前切镜、1 处近景构图/);
+
+    // 1b) 无句号且含代理对（emoji）的 450 码点超长摘要：按 Unicode 码点安全裁切，不截裂代理对
+    const emojiRunOn = "🎬".repeat(450);
+    const resEmojiLong = await runMultiBatch(
+      JSON.stringify({ order: ["a0", "b0"], required: ["a0"], summary: emojiRunOn }),
+    );
+    assert.equal(resEmojiLong.calls, 3);
+    assert.match(resEmojiLong.result.summary, /…（说明较长已节选，请核对剪点）/);
+    assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(resEmojiLong.result.summary), "按码点裁切绝不可产生孤立代理对");
+
+    // 2) 额外顶层键白名单隔离：不执行未知键、不把顶层误放的 lCuts 提升为可执行剪法；craft 内非法可选项单条丢弃并给提示，合法项正常保留
+    const resWhitelist = await runMultiBatch(
+      JSON.stringify({
+        order: ["a0", "b0"],
+        required: ["a0"],
+        summary: "保留核心对白。",
+        SECRET_EXTRA_KEY: "SECRET_EXTRA_VALUE",
+        lCuts: [{ fromId: "a0", toId: "b0", leadMs: 750 }], // 顶层意外字段：绝不提升为 craft.lCuts
+        craft: {
+          lCuts: [{ fromId: "来源 1", toId: "b0", leadMs: 750 }], // 非法 Id 格式：单条丢弃不拖垮整轮
+          framings: [
+            { candidateId: "a0", preset: "tight_right" }, // 合法项：保留
+            { candidateId: "ghost-id", preset: "tight_left" }, // 未知候选 Id：单条丢弃
+            { candidateId: "b0", preset: "zoom_5x" }, // 非法预设：单条丢弃
+          ],
+          unknownCraftKey: "SECRET_CRAFT_KEY_VAL",
+        },
+      }),
+      {
+        goal: "竖屏短剧，只用硬切，去掉重复动作",
+        sourceGoal: "竖屏短剧，只用硬切，去掉重复动作",
+      },
+    );
+    assert.equal(resWhitelist.calls, 3);
+    assert.equal(resWhitelist.result.assembly?.lCuts, undefined, "顶层意外 lCuts 绝不可被提升执行，且 craft 内非法 Id 的 L-cut 已单条丢弃");
+    assert.deepEqual(resWhitelist.result.assembly?.framings, [{ candidateId: "a0", preset: "tight_right" }], "craft 内合法项正常保留，非法单条已丢弃");
+    assert.match(resWhitelist.result.summary, /部分未通过安全核验的可选修饰已跳过/);
+    assert.doesNotMatch(resWhitelist.result.summary, /SECRET_EXTRA|unknownCraftKey|SECRET_CRAFT/);
+
+    // 仅含非法可选项（无合法修饰）时，退回常规硬切提示
+    const resOnlyBadCraft = await runMultiBatch(
+      JSON.stringify({
+        order: ["a0", "b0"],
+        required: ["a0"],
+        summary: "保留核心对白。",
+        craft: {
+          covers: [{ targetId: "来源 2", coverId: "b0" }],
+        },
+      }),
+      {
+        goal: "竖屏短剧，只用硬切，保持原景",
+        sourceGoal: "竖屏短剧，只用硬切，保持原景",
+      },
+    );
+    assert.equal(resOnlyBadCraft.result.assembly, undefined);
+    assert.match(resOnlyBadCraft.result.summary, /退回常规硬切/);
+
+    // 3) 核心缺项 / 空白摘要 / 无效 order / 漏硬锁 / 坏 JSON 严守拒收，且诊断为固定无数据中文消息（绝不泄原文或未知键名）
+    const assertRejectsCleanly = async (
+      composeRaw: string,
+      expectedMessage: string,
+      extra?: { batchRawOverride?: string; candidatesOverride?: EditCandidate[] },
+    ) => {
+      await assert.rejects(
+        () => runMultiBatch(composeRaw, extra),
+        (err: unknown) => {
+          assert.ok(err instanceof AgentError && err.code === "INVALID_INPUT");
+          assert.equal(err.message, expectedMessage);
+          assert.doesNotMatch(err.message, /SECRET_RAW|SECRET_UNKNOWN|PRIVATE_FILE|PRIVATE_SOURCE/);
+          return true;
+        },
+      );
+    };
+
+    // 缺少 required（绝不静默补 []）
+    await assertRejectsCleanly(
+      JSON.stringify({ order: ["a0", "b0"], summary: "SECRET_RAW_SUMMARY", SECRET_UNKNOWN_KEY: "SECRET_RAW_VAL" }),
+      "跨段统筹选段依据不足，必留片段字段无效，原选段未变。",
+    );
+    // 空白 summary 与缺失 summary
+    await assertRejectsCleanly(
+      JSON.stringify({ order: ["a0", "b0"], required: ["a0"], summary: "   \n\t  " }),
+      "跨段统筹选段依据不足，摘要说明无效，原选段未变。",
+    );
+    await assertRejectsCleanly(
+      JSON.stringify({ order: ["a0", "b0"], required: ["a0"] }),
+      "跨段统筹选段依据不足，摘要说明无效，原选段未变。",
+    );
+    // 无效/空 order
+    await assertRejectsCleanly(
+      JSON.stringify({ order: [], required: [], summary: "有效摘要" }),
+      "跨段统筹选段依据不足，选段顺序无效，原选段未变。",
+    );
+    // 漏硬锁（a0.locked=true 被删）
+    await assertRejectsCleanly(
+      JSON.stringify({ order: ["b0"], required: [], summary: "漏掉必留段" }),
+      "模型遗漏了必留片段或给出未知的剪点，原选段未变。",
+      { candidatesOverride: items.map(c => (c.id === "a0" ? { ...c, locked: true } : c)) },
+    );
+    // 统筹坏 JSON
+    await assertRejectsCleanly(
+      "{\"order\":[\"a0\"],\"summary\":\"SECRET_RAW_BROKEN",
+      "跨段统筹未返回有效 JSON，原选段未变。",
+    );
+    // 分批坏 JSON 与分批缺 position 字段（区分分批与字段类别）
+    await assertRejectsCleanly(
+      "{}",
+      "分批内容判断未返回有效 JSON，原选段未变。",
+      { batchRawOverride: "[{\"id\":\"a0\",\"reason\":\"SECRET_RAW_BATCH" },
+    );
+    await assertRejectsCleanly(
+      "{}",
+      "分批选段依据不足，入选顺序无效，原选段未变。",
+      { batchRawOverride: JSON.stringify([{ id: "a0", label: "镜1", reason: "SECRET_RAW_REASON", keep: true, required: true }]) },
+    );
+
+    // 4) 仅画面模式不混入联合统筹提示、保持原六个字段不可多规则且不执行 craft
+    let visualOnlyBatchHead = "";
+    let visualOnlyComposeHead = "";
+    const resVisualOnly = await runMultiBatch(
+      JSON.stringify({
+        order: ["a0", "b0"],
+        required: ["a0"],
+        summary: "无声画面精选完成。",
+        craft: { lCuts: [{ fromId: "a0", toId: "b0", leadMs: 750 }] },
+      }),
+      {
+        contentScope: "visual_only",
+        allowAssembly: false,
+        onBatchPrompt: (head) => { visualOnlyBatchHead = head; },
+        onComposePrompt: (head) => { visualOnlyComposeHead = head; },
+      },
+    );
+    assert.equal(resVisualOnly.calls, 3);
+    assert.equal(resVisualOnly.result.assembly, undefined, "仅画面模式绝不执行 craft");
+    assert.match(visualOnlyBatchHead, /六个字段，不可多/, "非联合全范围模式保持原有六字段严格指令");
+    assert.doesNotMatch(visualOnlyComposeHead, /180 字以内|tight_right/);
+  });
 });
 
 describe("EditService 生命周期：全范围冻结、手改不继承、画幅重校验与确认端防漂移", () => {
