@@ -6,7 +6,7 @@ import { checkCommandReceipt, emptyReferences, insertMessage, insertQueuedReques
 import { parseCreationState, recordWorkReviewConfirmation, requireWork, workInFlight, writeWorkState } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
 import { localChoices, sceneChoices, speechChoices, type EditChoices, type RequiredRanges } from "./edit-analysis.js";
-import { judgeSelection, reconcileCraftSummary, type JudgeEdit } from "./edit-judgment.js";
+import { judgeSelection, reconcileCraftSummary, wantsForbidEndingHold, type JudgeEdit } from "./edit-judgment.js";
 import { speechSelection } from "./speech-selection.js";
 import {
   compileEditPlan,
@@ -329,6 +329,7 @@ export class EditService {
     let highlightsAsrStatus: EditDecision["asrStatus"];
     let highlightsAsrNote: string | undefined;
     const highlightsTimings = new Map<number, SpeechTiming>();
+    const ranges = JSON.parse(row.constraints_json) as RequiredRanges;
     if (job.mode === "highlights") {
       // 立即落盘 running 态，避免首个异步 probe 前状态仍停在 queued 导致轮询误判未启动。
       job.stage = `扫描镜头 1/${job.sources.length} · 准备分析`;
@@ -427,7 +428,33 @@ export class EditService {
           this.save(job, true);
         };
         progress(0);
-        items.push(...await sceneChoices(file, slot, source, signatures, signal, progress, timing));
+        const isLastDramaSourceWithBreath =
+          probed.length >= 2
+          && slot === probed.length - 1
+          && dialogueIntent
+          && timing !== undefined
+          && !wantsForbidEndingHold(job.goal, job.sourceGoal);
+        let sceneOptions: Parameters<typeof sceneChoices>[7];
+        if (isLastDramaSourceWithBreath) {
+          const priorFixedMs = items
+            .filter(c =>
+              c.slot < slot && (
+                Boolean(c.dialogue?.trim())
+                || c.audioState === "speech"
+                || c.audioState === "speech_unverified"
+                || ranges.some(r => r.slot === c.slot && Math.min(r.endMs, c.endMs) > Math.max(r.startMs, c.startMs))
+              ),
+            )
+            .reduce((sum, c) => sum + (c.endMs - c.startMs), 0);
+          const maxSegmentDurationMs = Math.max(0, Math.min(job.targetMs, MAX_COMPILED_DURATION_MS) - priorFixedMs);
+          sceneOptions = {
+            finalDialogueBreath: {
+              maxSegmentDurationMs,
+              protectedRanges: ranges.filter(r => r.slot === slot),
+            },
+          };
+        }
+        items.push(...await sceneChoices(file, slot, source, signatures, signal, progress, timing, sceneOptions));
       }
 
       if (shouldTryAsr) {
@@ -480,7 +507,7 @@ export class EditService {
     const choice = localChoices(
       job,
       items,
-      JSON.parse(row.constraints_json) as RequiredRanges,
+      ranges,
       highlightsTimings.size ? highlightsTimings : undefined,
     );
     if (highlightsAsrStatus) choice.asrStatus = highlightsAsrStatus;
