@@ -1,6 +1,12 @@
 # Frame v1 的行为约定
 
-本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.66**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.67**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+
+**0.1.67 实拍对话衔接。** 只有整版实拍按 `visual_and_dialogue` 授权精选时才安排自动衔接。模型可提出画面建议，本地根据选段顺序、词界、声音强度、画幅、锁定和预算核验，实际采纳的处理保存到本次不可变的 `EditDecision.assembly`。仅画面、口播和局部授权不触发整版处理。旧版没有此字段时沿用原剪点。
+
+- `lCuts` 让下镜画面先出现，上一句原声继续播放。`covers` 在删段留下的短句中使用紧邻下镜的反应画面。二者仅消耗已入选下镜的无词前导，播过的画面不会再次从头播放。在紧凑剪辑中，短句前经核验的无词部分可以缩短（`trimStartMs`），反应镜头可从该段内更靠后的位置起播（`coverOffsetMs`）。`framings` 仅允许规定的近景预设。
+- `order` 仍引用原始候选。方案的 `durationMs` 扣除了画面重叠和已缩短的空白。确认使用同一修订、同一组字幕引用。变更选段和分割会让旧的衔接失效。
+- `mixed_concat` 的视频段保留 `inputSlot` 与 `startMs` 作为原声、字幕的基准。可选 `pictureSource` 只指定画面使用的已绑定视频槽与毫秒入点。声画使用同一个 `durationMs`，各自校验素材边界。可选 `framing` 对画面生效。
 
 **0.1.66 会员音乐未标价。** 仅 Flow Music 会员在可核对正余额且生成按钮未标价时，允许一次操作的提案显式携带 `credits: null` 和 `maxCredits: null`。提案须显示扣点未知，确认后单次提交。报价模式发生变化需重做提案。执行证据 `creditsQuoted: null` 时不填预估金额，账户差额单列，不当作逐笔实扣。视频仍必须有数字报价。
 

@@ -420,6 +420,14 @@ export type MixedConcatSegments = [
         durationMs: number;
         originalGain?: number;
         fitMode?: RenderFitMode;
+        /**
+         * 可选画面覆盖源：原 inputSlot/startMs 保持为音频与字幕基准，画面改取该视频槽对应区间（时长等于本段 durationMs）。
+         */
+        pictureSource?: {
+          inputSlot: number;
+          startMs: number;
+        };
+        framing?: FramingPreset;
       }
     | {
         kind: "image";
@@ -437,6 +445,14 @@ export type MixedConcatSegments = [
         durationMs: number;
         originalGain?: number;
         fitMode?: RenderFitMode;
+        /**
+         * 可选画面覆盖源：原 inputSlot/startMs 保持为音频与字幕基准，画面改取该视频槽对应区间（时长等于本段 durationMs）。
+         */
+        pictureSource?: {
+          inputSlot: number;
+          startMs: number;
+        };
+        framing?: FramingPreset;
       }
     | {
         kind: "image";
@@ -447,6 +463,13 @@ export type MixedConcatSegments = [
       }
   )[]
 ];
+/**
+ * 受控近景构图预设（固定缩放与锚点，禁止任意裁切坐标；tight_left/tight_right 仅限短边 >=720 的竖屏镜头且由视觉模型确认单侧主体平稳）。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "FramingPreset".
+ */
+export type FramingPreset = "tight_upper" | "tight_center" | "tight_left" | "tight_right";
 /**
  * 外部素材候选：仅在音乐来自素材库已采用文件时给出。本地已登记音频（如冻结工程渲染的程序音乐）作为音乐输入时不带本字段，也不得伪造外部候选 ID；来源事实由所引用的音频对象自身携带。
  */
@@ -1361,6 +1384,9 @@ export type EditJudgments = [
     keep: boolean;
     required: boolean;
     position: number;
+    framing?: "normal" | "tight_upper" | "tight_center" | "tight_left" | "tight_right";
+    reactionHead?: boolean;
+    exitRole?: "natural_exit" | "redundant" | "unusable";
   },
   ...{
     id: Id;
@@ -1369,6 +1395,9 @@ export type EditJudgments = [
     keep: boolean;
     required: boolean;
     position: number;
+    framing?: "normal" | "tight_upper" | "tight_center" | "tight_left" | "tight_right";
+    reactionHead?: boolean;
+    exitRole?: "natural_exit" | "redundant" | "unusable";
   }[]
 ];
 
@@ -1648,6 +1677,9 @@ export interface ContractPayloads {
   EditRange: EditRange;
   EditSource: EditSource;
   EditCandidate: EditCandidate;
+  FramingPreset: FramingPreset;
+  EditCraftSignals: EditCraftSignals;
+  EditAssembly: EditAssembly;
   EditDecision: EditDecision;
   EditJob: EditJob;
   EditJobs: EditJobs;
@@ -5257,6 +5289,68 @@ export interface EditCandidate {
    * 模型认为可能重要但非用户硬性锁定；不阻止用户直接删去或分割。
    */
   modelRecommended?: boolean;
+  craftSignals?: EditCraftSignals;
+}
+/**
+ * 本地提取的纯数值/枚举声画边界信号，不含任何对白原文。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditCraftSignals".
+ */
+export interface EditCraftSignals {
+  /**
+   * 首词前可用前导毫秒数（已扣 >=150ms 护词余量；已容忍底噪、早起 VAD 与 <=200ms 短瞬态）。
+   */
+  speechLeadInMs?: number;
+  /**
+   * 末词后至段尾时长（毫秒）。
+   */
+  speechTailMs?: number;
+  headMotion?: "still" | "gentle" | "active";
+  tailMotion?: "still" | "gentle" | "active";
+  /**
+   * 仅源尾无词非长静止段、且紧跟同源对白后时为 true（中段间隙一律不标）。
+   */
+  postDialogueExit?: boolean;
+}
+/**
+ * 仅全范围「画面+对白」联合精选产出的声画衔接与近景修饰方案；手改/分割/局部授权/锁段/纯画面/口播一律不产出不继承。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditAssembly".
+ */
+export interface EditAssembly {
+  /**
+   * @maxItems 12
+   */
+  lCuts?: {
+    fromId: Id;
+    toId: Id;
+    leadMs: number;
+  }[];
+  /**
+   * @maxItems 12
+   */
+  covers?: {
+    targetId: Id;
+    coverId: Id;
+    framing?: FramingPreset;
+    /**
+     * 可选：压去短对白目标开头无词空白毫秒数（50ms 步进，保留 >=150ms 词前保护与 >=600ms 短句）。
+     */
+    trimStartMs?: number;
+    /**
+     * 可选：覆盖画面在相邻下镜内的起始偏移（>=trimStartMs，额外余量 <=200ms，终点不超过下镜安全前导）。
+     */
+    coverOffsetMs?: number;
+  }[];
+  /**
+   * @maxItems 24
+   */
+  framings?: {
+    candidateId: Id;
+    preset: FramingPreset;
+  }[];
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -5324,6 +5418,7 @@ export interface EditDecision {
    * 实拍模式本地识音降级或证据范围说明（不含对白原文）。
    */
   asrNote?: string;
+  assembly?: EditAssembly;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -5563,4 +5658,5 @@ export interface EditNarrative {
    */
   required: Id[];
   summary: string;
+  craft?: EditAssembly;
 }

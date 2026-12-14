@@ -14,7 +14,10 @@ export function renderSlotRole(parameters: RenderInputParameters, slot: number):
   }
   if (parameters.assembly === "mixed_concat") {
     if (slot === parameters.music?.inputSlot || slot === parameters.narration?.inputSlot) return "audio";
-    return parameters.segments.find(segment => segment.inputSlot === slot)?.kind ?? "none";
+    const direct = parameters.segments.find(segment => segment.inputSlot === slot);
+    if (direct) return direct.kind;
+    if (parameters.segments.some(segment => segment.kind === "video" && segment.pictureSource?.inputSlot === slot)) return "video";
+    return "none";
   }
   return "video";
 }
@@ -37,7 +40,10 @@ export function resolveRenderCanvas(parameters: NativeInput, inputs: OperationRe
   producers: Map<string, OperationRequest>, frozen: Map<string, RenderParameters>, probes?: Map<string, RenderFileProbe>): Canvas {
   const fps = parameters.fps ?? 24;
   const slots = parameters.assembly === "ordered_concat" ? inputs.map((_, slot) => slot)
-    : parameters.assembly === "narrated_concat" ? parameters.videoInputSlots : parameters.segments.map(segment => segment.inputSlot);
+    : parameters.assembly === "narrated_concat" ? parameters.videoInputSlots
+    : parameters.assembly === "mixed_concat"
+      ? parameters.segments.map(segment => segment.kind === "video" && segment.pictureSource ? segment.pictureSource.inputSlot : segment.inputSlot)
+    : parameters.segments.map(segment => segment.inputSlot);
   if ("visualStyles" in parameters && parameters.visualStyles) {
     const styles = parameters.visualStyles.map(s => s.inputSlot);
     if (new Set(styles).size !== styles.length || styles.some(slot => !slots.includes(slot))) {
@@ -50,7 +56,8 @@ export function resolveRenderCanvas(parameters: NativeInput, inputs: OperationRe
   }
   const groups = new Map<string, { ratio: readonly [number, number]; count: number; tier: number; first: number }>();
   for (const [index, slot] of slots.entries()) {
-    const ref = inputs[slot]!, fact = facts[slot]!;
+    const ref = inputs[slot], fact = facts[slot];
+    if (!ref || !fact) throw new AgentError("INVALID_INPUT", "时间线视觉槽位引用了不存在的输入。");
     let source: { width: number; height: number } | undefined;
     if (ref.kind === "operation_output") {
       const upstream = producers.get(ref.producerOperationId)!;

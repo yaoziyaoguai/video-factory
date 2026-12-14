@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { ArrowLeft, Maximize2, Minimize2, Pause, Play, RotateCcw, SkipBack, SkipForward, VolumeX } from "lucide-react";
 import type { EditCandidate, EditSource } from "../../shared/agent/generated/contracts.js";
 import {
   formatCandidateSource,
   formatClockMs,
   formatDurationText,
+  formatFramingPresetLabel,
   mapOutputTimeToPosition,
+  projectFramingTransform,
   type EditTimeline,
   type TimelineGroup,
 } from "../../shared/agent/edit-presentation.js";
@@ -50,16 +52,17 @@ export function EditProxyPlayer({
 }: EditProxyPlayerProps) {
   const deck0Ref = useRef<HTMLVideoElement | null>(null);
   const deck1Ref = useRef<HTMLVideoElement | null>(null);
+  const splitAudioRef = useRef<HTMLAudioElement | null>(null);
   const inspectVideoRef = useRef<HTMLVideoElement | null>(null);
-  const mountedVideosRef = useRef<Set<HTMLVideoElement>>(new Set());
+  const mountedVideosRef = useRef<Set<HTMLMediaElement>>(new Set());
 
-  const releaseVideoNode = useCallback((video: HTMLVideoElement | null) => {
-    if (!video) return;
-    video.pause();
-    video.muted = true;
-    video.removeAttribute("src");
-    video.load?.();
-    mountedVideosRef.current.delete(video);
+  const releaseVideoNode = useCallback((media: HTMLMediaElement | null) => {
+    if (!media) return;
+    media.pause();
+    media.muted = true;
+    media.removeAttribute("src");
+    media.load?.();
+    mountedVideosRef.current.delete(media);
   }, []);
 
   const bindDeck0Ref = useCallback((node: HTMLVideoElement | null) => {
@@ -76,6 +79,13 @@ export function EditProxyPlayer({
     if (node) mountedVideosRef.current.add(node);
   }, [releaseVideoNode]);
 
+  const bindSplitAudioRef = useCallback((node: HTMLAudioElement | null) => {
+    const prev = splitAudioRef.current;
+    if (prev && prev !== node) releaseVideoNode(prev);
+    splitAudioRef.current = node;
+    if (node) mountedVideosRef.current.add(node);
+  }, [releaseVideoNode]);
+
   const bindInspectRef = useCallback((node: HTMLVideoElement | null) => {
     const prev = inspectVideoRef.current;
     if (prev && prev !== node) releaseVideoNode(prev);
@@ -85,6 +95,11 @@ export function EditProxyPlayer({
 
   const [activeDeck, setActiveDeck] = useState<0 | 1>(0);
   const activeDeckRef = useRef<0 | 1>(0);
+  const [audioCarrierDeck, setAudioCarrierDeck] = useState<0 | 1 | null>(null);
+  const audioCarrierDeckRef = useRef<0 | 1 | null>(null);
+  const [splitAudioActive, setSplitAudioActive] = useState(false);
+  const splitAudioActiveRef = useRef(false);
+  const [waitingSync, setWaitingSync] = useState(false);
   const [playing, setPlaying] = useState(false);
   const playingRef = useRef(false);
   const [ended, setEnded] = useState(false);
@@ -108,6 +123,8 @@ export function EditProxyPlayer({
 
   const seekEpochRef = useRef(0);
   const seekingRef = useRef(false);
+  const pendingCueCleanupRef = useRef<(() => void) | null>(null);
+  const advanceAfterCurrentGroupRef = useRef<() => void>(() => {});
   const rafRef = useRef<number | null>(null);
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
@@ -132,10 +149,37 @@ export function EditProxyPlayer({
     }
   }, []);
 
+  const setAudioCarrierState = useCallback((idx: 0 | 1 | null) => {
+    audioCarrierDeckRef.current = idx;
+    setAudioCarrierDeck(idx);
+  }, []);
+
+  const stopSplitAudio = useCallback(() => {
+    splitAudioActiveRef.current = false;
+    setSplitAudioActive(false);
+    const audio = splitAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.muted = true;
+    }
+  }, []);
+
+  const cancelPendingCue = useCallback(() => {
+    const cleanup = pendingCueCleanupRef.current;
+    pendingCueCleanupRef.current = null;
+    cleanup?.();
+  }, []);
+
   const pauseAllProxyDecks = useCallback(() => {
+    seekEpochRef.current++;
+    cancelPendingCue();
+    seekingRef.current = false;
+    setWaitingSync(false);
     stopRaf();
     playingRef.current = false;
     setPlaying(false);
+    setAudioCarrierState(null);
+    stopSplitAudio();
     for (const idx of [0, 1] as const) {
       const video = getDeck(idx);
       if (video) {
@@ -143,35 +187,76 @@ export function EditProxyPlayer({
         video.muted = true;
       }
     }
-  }, [getDeck, stopRaf]);
+  }, [cancelPendingCue, getDeck, setAudioCarrierState, stopRaf, stopSplitAudio]);
 
   const preloadNextGroup = useCallback((currentGroupIndex: number, currentDeck: 0 | 1) => {
+    const currentGroup = timelineRef.current.groups[currentGroupIndex];
     const nextGroup = timelineRef.current.groups[currentGroupIndex + 1];
     const standbyIdx: 0 | 1 = currentDeck === 0 ? 1 : 0;
     const standby = getDeck(standbyIdx);
-    if (!standby) return;
-    standby.pause();
-    standby.muted = true;
-    if (!nextGroup) return;
-    const url = blobUrl(nextGroup.source.previewBlobId);
-    const targetSec = nextGroup.sourceStartMs / 1000;
-    if (standby.getAttribute("src") !== url) {
-      standby.preload = "auto";
-      standby.src = url;
-      const onLoaded = () => {
-        if (activeDeckRef.current === standbyIdx) return;
-        standby.muted = true;
-        standby.pause();
+    // 若备用槽当前正承担 L-cut 上一句尾音续播，绝不可在尾音结束前暂停或替换其 src。
+    if (audioCarrierDeckRef.current !== standbyIdx && standby) {
+      standby.pause();
+      standby.muted = true;
+      const nextContinuesOnCurrentDeck = Boolean(
+        currentGroup
+          && nextGroup
+          && currentGroup.videoSlot === nextGroup.videoSlot
+          && currentGroup.videoEndMs === nextGroup.videoStartMs,
+      );
+      if (nextGroup && !nextContinuesOnCurrentDeck) {
+        const url = blobUrl(nextGroup.videoSource.previewBlobId);
+        const targetSec = nextGroup.videoStartMs / 1000;
+        if (standby.getAttribute("src") !== url) {
+          standby.preload = "auto";
+          standby.src = url;
+          const onLoaded = () => {
+            if (activeDeckRef.current === standbyIdx || audioCarrierDeckRef.current === standbyIdx) return;
+            standby.muted = true;
+            standby.pause();
+            try {
+              if (Math.abs(standby.currentTime - targetSec) > 0.02) standby.currentTime = targetSec;
+            } catch { /* metadata 未就绪时等待真正切换再定位 */ }
+          };
+          standby.addEventListener("loadedmetadata", onLoaded, { once: true });
+          standby.load?.();
+        } else if (standby.readyState >= 1) {
+          try {
+            if (Math.abs(standby.currentTime - targetSec) > 0.02) standby.currentTime = targetSec;
+          } catch { /* 忽略预定位失败 */ }
+        }
+      }
+    }
+    // 若下一物理段为非连续音轨的声画分离段（如 Cover），且独立音轨当前空闲，提前预载下一段原声起点。
+    if (
+      nextGroup?.isSplitAV
+      && !nextGroup.audioContinuesFromPrev
+      && !splitAudioActiveRef.current
+      && splitAudioRef.current
+    ) {
+      const audio = splitAudioRef.current;
+      const audioUrl = blobUrl(nextGroup.audioSource.previewBlobId);
+      const audioSec = nextGroup.audioStartMs / 1000;
+      audio.pause();
+      audio.muted = true;
+      if (audio.getAttribute("src") !== audioUrl) {
+        audio.preload = "auto";
+        audio.src = audioUrl;
+        const onAudioLoaded = () => {
+          if (splitAudioActiveRef.current) return;
+          audio.muted = true;
+          audio.pause();
+          try {
+            if (Math.abs(audio.currentTime - audioSec) > 0.02) audio.currentTime = audioSec;
+          } catch { /* 等待切换时定位 */ }
+        };
+        audio.addEventListener("loadedmetadata", onAudioLoaded, { once: true });
+        audio.load?.();
+      } else if (audio.readyState >= 1) {
         try {
-          if (Math.abs(standby.currentTime - targetSec) > 0.02) standby.currentTime = targetSec;
-        } catch { /* metadata 未就绪时等待真正切换再定位 */ }
-      };
-      standby.addEventListener("loadedmetadata", onLoaded, { once: true });
-      standby.load?.();
-    } else if (standby.readyState >= 1) {
-      try {
-        if (Math.abs(standby.currentTime - targetSec) > 0.02) standby.currentTime = targetSec;
-      } catch { /* 忽略预定位失败 */ }
+          if (Math.abs(audio.currentTime - audioSec) > 0.02) audio.currentTime = audioSec;
+        } catch { /* 忽略预定位失败 */ }
+      }
     }
   }, [getDeck]);
 
@@ -185,58 +270,213 @@ export function EditProxyPlayer({
     onOutputTimeChangeRef.current?.(ms, subIndex, groupIndex);
   }, []);
 
-  const safePlayDeck = useCallback((video: HTMLVideoElement, epoch: number) => {
+  const safePlayMedia = useCallback((media: HTMLMediaElement, epoch: number, unmuted: boolean) => {
     if (epoch !== seekEpochRef.current) return;
-    video.muted = false;
+    media.muted = !unmuted;
     onPlayStartRef.current?.();
-    const promise = video.play();
+    const promise = media.play();
     if (promise && typeof promise.catch === "function") {
       void promise.catch((error: Error) => {
         if (epoch !== seekEpochRef.current) return;
         if (error?.name === "AbortError") return;
-        video.pause();
-        playingRef.current = false;
-        setPlaying(false);
+        pauseAllProxyDecks();
         setAutoplayBlocked(true);
       });
     }
+  }, [pauseAllProxyDecks]);
+
+  const prepareMediaElementAt = useCallback((
+    media: HTMLMediaElement,
+    url: string,
+    desiredSec: number,
+    autoplay: boolean,
+    epoch: number,
+    registerCleanup: (fn: () => void) => void,
+    onReady: () => void,
+  ) => {
+    let done = false;
+    let seekApplied = false;
+    const listeners: Array<[string, EventListener]> = [];
+    const removeLocalListeners = () => {
+      for (const [evt, fn] of listeners) {
+        media.removeEventListener(evt, fn);
+      }
+      listeners.length = 0;
+    };
+    registerCleanup(() => {
+      done = true;
+      removeLocalListeners();
+    });
+
+    const evaluate = () => {
+      if (done || epoch !== seekEpochRef.current) return;
+      if (media.readyState < 1) return;
+      if (!seekApplied) {
+        try {
+          if (Math.abs(media.currentTime - desiredSec) > 0.015) {
+            media.currentTime = desiredSec;
+          }
+          seekApplied = true;
+        } catch {
+          return;
+        }
+      }
+      if (media.seeking) return;
+      const minReadyState = autoplay ? 2 : 1;
+      if (media.readyState >= minReadyState) {
+        done = true;
+        removeLocalListeners();
+        onReady();
+      }
+    };
+
+    for (const evt of ["loadedmetadata", "loadeddata", "canplay", "canplaythrough", "seeked"] as const) {
+      media.addEventListener(evt, evaluate);
+      listeners.push([evt, evaluate]);
+    }
+
+    if (media.getAttribute("src") !== url) {
+      media.preload = "auto";
+      media.src = url;
+      media.load?.();
+    }
+    evaluate();
   }, []);
 
   const cueGroupAt = useCallback((
     group: TimelineGroup,
-    sourceTimeMs: number,
+    videoTimeMs: number,
+    audioTimeMs: number,
     targetOutputMs: number,
     subIndex: number,
     autoplay: boolean,
-    preferStandby = false,
+    transitionMode: "direct" | "sequential" = "direct",
   ) => {
+    cancelPendingCue();
     const epoch = ++seekEpochRef.current;
     setMediaError(null);
     setAutoplayBlocked(false);
     setEnded(false);
 
+    const prevGroup = timelineRef.current.groups[activeGroupIdxRef.current];
     const outgoingIdx = activeDeckRef.current;
     const outgoing = getDeck(outgoingIdx);
     const standbyIdx: 0 | 1 = outgoingIdx === 0 ? 1 : 0;
     const standby = getDeck(standbyIdx);
 
-    const url = blobUrl(group.source.previewBlobId);
-    const targetSec = Math.max(0, sourceTimeMs / 1000);
+    const videoUrl = blobUrl(group.videoSource.previewBlobId);
+    const audioUrl = blobUrl(group.audioSource.previewBlobId);
+    const targetSec = Math.max(0, videoTimeMs / 1000);
+    const targetAudioSec = Math.max(0, audioTimeMs / 1000);
+    const wantsGroupAudio = Boolean(group.audioSource.hasAudio && group.audioGain > 0);
 
-    // 出段先停再静音，杜绝切点串音。
+    // 路径 A：L-cut / Cover 桥接段播完后进入同源连续下一镜正片（切前和切后同一条素材画面连续，绝不换槽位或回跳 currentTime）。
+    const seamlessSameVideo = Boolean(
+      transitionMode === "sequential"
+        && prevGroup
+        && prevGroup.groupIndex + 1 === group.groupIndex
+        && prevGroup.videoSlot === group.videoSlot
+        && prevGroup.videoEndMs === group.videoStartMs
+        && outgoing
+        && outgoing.getAttribute("src") === videoUrl
+        && !outgoing.error
+        && !group.isSplitAV,
+    );
+    if (seamlessSameVideo && outgoing) {
+      if (standby) {
+        standby.pause();
+        standby.muted = true;
+      }
+      setAudioCarrierState(null);
+      stopSplitAudio();
+      seekingRef.current = false;
+      setWaitingSync(false);
+      playingRef.current = autoplay;
+      setPlaying(autoplay);
+      outgoing.volume = Math.max(0, Math.min(1, group.audioGain));
+      outgoing.muted = !(autoplay && wantsGroupAudio);
+      reportPosition(targetOutputMs, subIndex, group.groupIndex);
+      const curMs = outgoing.currentTime * 1000;
+      if (curMs < group.videoStartMs - 150 || curMs > group.videoEndMs) {
+        try { outgoing.currentTime = targetSec; } catch { /* 忽略 */ }
+      }
+      if (autoplay && outgoing.paused) {
+        safePlayMedia(outgoing, epoch, wantsGroupAudio);
+      }
+      preloadNextGroup(group.groupIndex, outgoingIdx);
+      return;
+    }
+
+    // 路径 B：仅当下一镜画面槽已完成预载（readyState >= 2 且未处于异步寻址）时，才让出段槽无缝续播尾音；
+    // 若慢网未就绪，立即回退路径 C 双端暂停同步等待，绝不出现尾音先漏播、画面后到无声。
+    let standbyReadyAtCut = false;
+    if (
+      transitionMode === "sequential"
+      && autoplay
+      && group.isSplitAV
+      && group.audioContinuesFromPrev
+      && prevGroup
+      && !prevGroup.isSplitAV
+      && prevGroup.groupIndex + 1 === group.groupIndex
+      && outgoing
+      && outgoing.getAttribute("src") === audioUrl
+      && !outgoing.error
+      && standby
+      && standby.getAttribute("src") === videoUrl
+      && !standby.error
+      && standby.readyState >= 2
+      && !standby.seeking
+    ) {
+      try {
+        if (Math.abs(standby.currentTime - targetSec) > 0.015) {
+          standby.currentTime = targetSec;
+        }
+        standbyReadyAtCut = !standby.seeking && standby.readyState >= 2 && Math.abs(standby.currentTime - targetSec) <= 0.08;
+      } catch {
+        standbyReadyAtCut = false;
+      }
+    }
+
+    if (standbyReadyAtCut && outgoing && standby) {
+      stopSplitAudio();
+      seekingRef.current = false;
+      setWaitingSync(false);
+      setAudioCarrierState(outgoingIdx);
+      outgoing.volume = Math.max(0, Math.min(1, group.audioGain));
+      outgoing.muted = !wantsGroupAudio;
+      if (!wantsGroupAudio) outgoing.pause();
+
+      standby.muted = true;
+      activeDeckRef.current = standbyIdx;
+      setActiveDeck(standbyIdx);
+      reportPosition(targetOutputMs, subIndex, group.groupIndex);
+      playingRef.current = true;
+      setPlaying(true);
+      safePlayMedia(standby, epoch, false);
+      return;
+    }
+
+    // 路径 C：通用定位 / Cover 覆盖桥接 / 暂停跳播 / 慢网回退：
+    // 先立即暂停并静音旧槽，待画面槽与独立原声槽双端均就绪且定位完成后同一时刻恢复播放。
+    setAudioCarrierState(null);
     if (outgoing) {
       outgoing.pause();
       outgoing.muted = true;
     }
 
-    const canUseStandby = Boolean(
-      preferStandby
+    const reuseInFlightStandby = Boolean(
+      transitionMode === "sequential"
         && standby
-        && standby.getAttribute("src") === url
-        && standby.readyState >= 1
+        && standby.getAttribute("src") === videoUrl
         && !standby.error,
     );
-    const targetIdx: 0 | 1 = canUseStandby ? standbyIdx : outgoingIdx;
+    const targetIdx: 0 | 1 = reuseInFlightStandby ? standbyIdx : outgoingIdx;
+    const idleIdx: 0 | 1 = targetIdx === 0 ? 1 : 0;
+    const idleVideo = getDeck(idleIdx);
+    if (idleVideo) {
+      idleVideo.pause();
+      idleVideo.muted = true;
+    }
     const targetVideo = getDeck(targetIdx);
 
     activeDeckRef.current = targetIdx;
@@ -246,68 +486,92 @@ export function EditProxyPlayer({
     setPlaying(autoplay);
 
     if (!targetVideo) return;
+    targetVideo.pause();
+    targetVideo.muted = true;
+    targetVideo.volume = Math.max(0, Math.min(1, group.audioGain));
 
-    const applySeekAndStart = () => {
-      if (epoch !== seekEpochRef.current) return;
-      try {
-        if (Math.abs(targetVideo.currentTime - targetSec) > 0.015) {
-          seekingRef.current = true;
-          const finishSeek = () => {
-            if (epoch !== seekEpochRef.current) return;
-            seekingRef.current = false;
-            if (autoplay && playingRef.current) safePlayDeck(targetVideo, epoch);
-          };
-          targetVideo.addEventListener("seeked", finishSeek, { once: true });
-          targetVideo.currentTime = targetSec;
-          // jsdom / 立即就绪环境未必派发 seeked；同步释放保护。
-          if (Math.abs(targetVideo.currentTime - targetSec) <= 0.05 && targetVideo.seeking === false) {
-            targetVideo.removeEventListener("seeked", finishSeek);
-            finishSeek();
-          }
-          return;
-        }
-      } catch {
-        seekingRef.current = false;
+    const splitAudio = splitAudioRef.current;
+    const needsSplitAudio = Boolean(group.isSplitAV && wantsGroupAudio && splitAudio);
+    if (group.isSplitAV) {
+      splitAudioActiveRef.current = true;
+      setSplitAudioActive(true);
+      if (splitAudio) {
+        splitAudio.pause();
+        splitAudio.muted = true;
+        splitAudio.volume = Math.max(0, Math.min(1, group.audioGain));
       }
-      seekingRef.current = false;
-      if (autoplay && playingRef.current) safePlayDeck(targetVideo, epoch);
+    } else {
+      stopSplitAudio();
+    }
+
+    const cleanups: Array<() => void> = [];
+    const registerCleanup = (fn: () => void) => { cleanups.push(fn); };
+    pendingCueCleanupRef.current = () => {
+      for (const fn of cleanups) fn();
+      cleanups.length = 0;
     };
 
-    if (targetVideo.getAttribute("src") !== url) {
-      seekingRef.current = true;
-      targetVideo.preload = "auto";
-      targetVideo.src = url;
-      const onLoaded = () => {
-        if (epoch !== seekEpochRef.current) return;
-        applySeekAndStart();
-      };
-      targetVideo.addEventListener("loadedmetadata", onLoaded, { once: true });
-      targetVideo.load?.();
-      // 若浏览器/测试环境同步已有元数据，立即定位。
-      if (targetVideo.readyState >= 1) {
-        targetVideo.removeEventListener("loadedmetadata", onLoaded);
-        applySeekAndStart();
+    seekingRef.current = true;
+    setWaitingSync(autoplay);
+
+    let videoReady = false;
+    let audioReady = !needsSplitAudio;
+    let barrierCompleted = false;
+
+    const tryCompleteBarrier = () => {
+      if (barrierCompleted || epoch !== seekEpochRef.current) return;
+      if (!videoReady || !audioReady) return;
+      barrierCompleted = true;
+      pendingCueCleanupRef.current = null;
+      seekingRef.current = false;
+      setWaitingSync(false);
+
+      if (!autoplay || !playingRef.current) {
+        targetVideo.pause();
+        targetVideo.muted = true;
+        if (splitAudio) {
+          splitAudio.pause();
+          splitAudio.muted = true;
+        }
+        preloadNextGroup(group.groupIndex, targetIdx);
+        return;
       }
-    } else if (targetVideo.readyState >= 1) {
-      applySeekAndStart();
-    } else {
-      seekingRef.current = true;
-      const onLoaded = () => {
-        if (epoch !== seekEpochRef.current) return;
-        applySeekAndStart();
-      };
-      targetVideo.addEventListener("loadedmetadata", onLoaded, { once: true });
+
+      if (group.isSplitAV) {
+        targetVideo.muted = true;
+        safePlayMedia(targetVideo, epoch, false);
+        if (needsSplitAudio && splitAudio) {
+          splitAudioActiveRef.current = true;
+          setSplitAudioActive(true);
+          safePlayMedia(splitAudio, epoch, true);
+        }
+      } else {
+        safePlayMedia(targetVideo, epoch, wantsGroupAudio);
+      }
+      preloadNextGroup(group.groupIndex, targetIdx);
+    };
+
+    prepareMediaElementAt(targetVideo, videoUrl, targetSec, autoplay, epoch, registerCleanup, () => {
+      videoReady = true;
+      tryCompleteBarrier();
+    });
+
+    if (needsSplitAudio && splitAudio) {
+      prepareMediaElementAt(splitAudio, audioUrl, targetAudioSec, autoplay, epoch, registerCleanup, () => {
+        audioReady = true;
+        tryCompleteBarrier();
+      });
     }
 
     preloadNextGroup(group.groupIndex, targetIdx);
-  }, [getDeck, preloadNextGroup, reportPosition, safePlayDeck]);
+  }, [cancelPendingCue, getDeck, preloadNextGroup, prepareMediaElementAt, reportPosition, safePlayMedia, setAudioCarrierState, stopSplitAudio]);
 
   const seekToOutputMs = useCallback((targetMs: number, autoplay?: boolean) => {
     const tl = timelineRef.current;
     const mapped = mapOutputTimeToPosition(tl, targetMs);
     if (!mapped) return;
     const shouldPlay = autoplay ?? playingRef.current;
-    cueGroupAt(mapped.group, mapped.sourceTimeMs, mapped.clampedOutputMs, mapped.subIndex, shouldPlay, false);
+    cueGroupAt(mapped.group, mapped.videoTimeMs, mapped.audioTimeMs, mapped.clampedOutputMs, mapped.subIndex, shouldPlay, "direct");
   }, [cueGroupAt]);
 
   const advanceAfterCurrentGroup = useCallback(() => {
@@ -318,11 +582,12 @@ export function EditProxyPlayer({
       const nextSubIndex = tl.subSegments.findIndex(sub => sub === nextGroup.subSegments[0]);
       cueGroupAt(
         nextGroup,
-        nextGroup.sourceStartMs,
+        nextGroup.videoStartMs,
+        nextGroup.audioStartMs,
         nextGroup.outputStartMs,
         Math.max(0, nextSubIndex),
         true,
-        true,
+        "sequential",
       );
       return;
     }
@@ -333,26 +598,52 @@ export function EditProxyPlayer({
     const lastGroup = Math.max(0, tl.groups.length - 1);
     reportPosition(tl.totalDurationMs, lastSub, lastGroup);
   }, [cueGroupAt, pauseAllProxyDecks, reportPosition]);
+  advanceAfterCurrentGroupRef.current = advanceAfterCurrentGroup;
 
   const checkPlaybackTick = useCallback(() => {
-    if (!playingRef.current || seekingRef.current) return;
+    if (!playingRef.current) return;
     const tl = timelineRef.current;
     const group = tl.groups[activeGroupIdxRef.current];
+    if (!group) return;
+
+    // 路径 B 尾音槽边界保护：到达 audioEndMs 立即停音静音，严防越过已选末端。
+    if (group.isSplitAV && audioCarrierDeckRef.current !== null) {
+      const carrier = getDeck(audioCarrierDeckRef.current);
+      if (carrier && carrier.currentTime * 1000 >= group.audioEndMs - CUT_EPSILON_MS) {
+        carrier.pause();
+        carrier.muted = true;
+        setAudioCarrierState(null);
+      }
+    }
+
+    if (seekingRef.current) return;
     const video = getDeck(activeDeckRef.current);
-    if (!group || !video) return;
+    if (!video) return;
 
     const mediaMs = video.currentTime * 1000;
-    if (mediaMs >= group.sourceEndMs - CUT_EPSILON_MS) {
+    if (mediaMs >= group.videoEndMs - CUT_EPSILON_MS) {
       advanceAfterCurrentGroup();
       return;
     }
-    const clampedMediaMs = Math.max(group.sourceStartMs, Math.min(group.sourceEndMs, mediaMs));
-    const currentOutputMs = group.outputStartMs + (clampedMediaMs - group.sourceStartMs);
+    const clampedMediaMs = Math.max(group.videoStartMs, Math.min(group.videoEndMs, mediaMs));
+    const offsetInGroup = clampedMediaMs - group.videoStartMs;
+    const currentOutputMs = group.outputStartMs + offsetInGroup;
+
+    if (group.isSplitAV && splitAudioActiveRef.current && splitAudioRef.current) {
+      const audioEl = splitAudioRef.current;
+      const expectedAudioMs = group.audioStartMs + offsetInGroup;
+      if (expectedAudioMs >= group.audioEndMs - CUT_EPSILON_MS) {
+        stopSplitAudio();
+      } else if (audioEl.readyState >= 1 && Math.abs(audioEl.currentTime * 1000 - expectedAudioMs) > 250) {
+        try { audioEl.currentTime = expectedAudioMs / 1000; } catch { /* 忽略未就绪 */ }
+      }
+    }
+
     const mapped = mapOutputTimeToPosition(tl, currentOutputMs);
     if (mapped) {
       reportPosition(currentOutputMs, mapped.subIndex, group.groupIndex);
     }
-  }, [advanceAfterCurrentGroup, getDeck, reportPosition]);
+  }, [advanceAfterCurrentGroup, getDeck, reportPosition, setAudioCarrierState, stopSplitAudio]);
 
   // 高频 rAF 循环检测切点与更新输出时钟，避免仅依赖低频 timeupdate。
   useEffect(() => {
@@ -394,7 +685,7 @@ export function EditProxyPlayer({
     if (timeline.groups.length > 0) {
       const first = timeline.groups[0]!;
       cuedVersionRef.current = versionKey;
-      cueGroupAt(first, first.sourceStartMs, 0, 0, false, false);
+      cueGroupAt(first, first.videoStartMs, first.audioStartMs, 0, 0, false, "direct");
     } else {
       reportPosition(0, 0, 0);
     }
@@ -427,7 +718,7 @@ export function EditProxyPlayer({
           savedOutputMsRef.current = null;
           const first = tl.groups[0]!;
           cuedVersionRef.current = versionKey;
-          cueGroupAt(first, first.sourceStartMs, 0, 0, false, false);
+          cueGroupAt(first, first.videoStartMs, first.audioStartMs, 0, 0, false, "direct");
         }
       } else {
         savedOutputMsRef.current = null;
@@ -505,12 +796,13 @@ export function EditProxyPlayer({
   // 卸载清理：停止循环、暂停并清掉所有挂过的媒体源（兼容 React 19 卸载先置空 ref）。
   useEffect(() => () => {
     seekEpochRef.current++;
+    cancelPendingCue();
     stopRaf();
     stopInspectRaf();
     for (const video of Array.from(mountedVideosRef.current)) {
       releaseVideoNode(video);
     }
-  }, [releaseVideoNode, stopRaf, stopInspectRaf]);
+  }, [cancelPendingCue, releaseVideoNode, stopRaf, stopInspectRaf]);
 
   const togglePlayPause = () => {
     if (timeline.groups.length === 0) return;
@@ -536,11 +828,35 @@ export function EditProxyPlayer({
     const group = timeline.groups[mediaError?.groupIndex ?? activeGroupIdxRef.current];
     if (!group) return;
     const subIndex = timeline.subSegments.findIndex(sub => sub === group.subSegments[0]);
-    cueGroupAt(group, group.sourceStartMs, group.outputStartMs, Math.max(0, subIndex), true, false);
+    cueGroupAt(group, group.videoStartMs, group.audioStartMs, group.outputStartMs, Math.max(0, subIndex), true, "direct");
   };
 
-  const aspectStyle = canvas ? { aspectRatio: `${canvas.width} / ${canvas.height}`, objectFit: "contain" as const } : undefined;
   const currentGroup = timeline.groups[activeGroupIdx];
+  const effectiveCanvas = canvas && canvas.width > 0 && canvas.height > 0
+    ? canvas
+    : currentGroup?.videoSource.width && currentGroup.videoSource.height
+      ? { width: currentGroup.videoSource.width, height: currentGroup.videoSource.height }
+      : undefined;
+  const inspectAspectStyle = canvas ? { aspectRatio: `${canvas.width} / ${canvas.height}`, objectFit: "contain" as const } : undefined;
+  const frameBoxStyle: CSSProperties | undefined = effectiveCanvas
+    ? ({
+        aspectRatio: `${effectiveCanvas.width} / ${effectiveCanvas.height}`,
+        "--edit-frame-ratio": String(Number((effectiveCanvas.width / effectiveCanvas.height).toFixed(6))),
+      } as CSSProperties)
+    : undefined;
+  const currentFraming = projectFramingTransform(currentGroup?.framing);
+  const baseDeckStyle: CSSProperties | undefined = effectiveCanvas ? { objectFit: "contain" } : inspectAspectStyle;
+  const activeVideoStyle: CSSProperties | undefined = baseDeckStyle || currentFraming
+    ? {
+        ...baseDeckStyle,
+        ...(currentFraming
+          ? {
+              transform: currentFraming.transform,
+              transformOrigin: currentFraming.transformOrigin,
+            }
+          : {}),
+      }
+    : undefined;
 
   // 原片查看模式
   if (inspectRequest) {
@@ -570,7 +886,7 @@ export function EditProxyPlayer({
         <div className="edit-player-stage">
           <video
             ref={bindInspectRef}
-            style={aspectStyle}
+            style={inspectAspectStyle}
             controls
             playsInline
             preload="metadata"
@@ -602,42 +918,86 @@ export function EditProxyPlayer({
       data-playing={playing || undefined}
       data-ended={ended || undefined}
       data-expanded={expanded || undefined}
+      data-framing={currentGroup?.framing || undefined}
+      data-craft={currentGroup?.craftKind || undefined}
     >
+      <audio
+        ref={bindSplitAudioRef}
+        className="edit-split-audio"
+        data-testid="edit-split-audio"
+        hidden
+        aria-hidden="true"
+        preload="auto"
+        muted={waitingSync || !playing || !splitAudioActive || !currentGroup?.audioSource.hasAudio || (currentGroup?.audioGain ?? 1) <= 0}
+        onError={() => {
+          if (!splitAudioActiveRef.current) return;
+          const failedGroup = timelineRef.current.groups[activeGroupIdxRef.current];
+          if (!failedGroup) return;
+          seekEpochRef.current++;
+          pauseAllProxyDecks();
+          setMediaError({
+            groupIndex: failedGroup.groupIndex,
+            sourceIndex: failedGroup.audioSourceIndex,
+            message: `素材 ${failedGroup.audioSourceIndex} 原声预览加载失败，未跳过该段。请重试加载或检查原素材。`,
+          });
+        }}
+      />
       <div className="edit-player-stage">
-        {([0, 1] as const).map(deckIdx => {
-          const isActive = activeDeck === deckIdx;
-          return (
-            <video
-              key={deckIdx}
-              ref={deckIdx === 0 ? bindDeck0Ref : bindDeck1Ref}
-              className={isActive ? "edit-deck-active" : "edit-deck-standby"}
-              hidden={!isActive}
-              aria-hidden={!isActive || undefined}
-              tabIndex={isActive ? undefined : -1}
-              muted={!isActive}
-              playsInline
-              preload={isActive ? "auto" : "metadata"}
-              style={aspectStyle}
-              aria-label={isActive ? "整版预览播放器" : undefined}
-              onTimeUpdate={() => { if (isActive) checkPlaybackTick(); }}
-              onEnded={() => {
-                if (isActive && playingRef.current) advanceAfterCurrentGroup();
-              }}
-              onError={() => {
-                if (!isActive) return;
-                const failedGroup = timelineRef.current.groups[activeGroupIdxRef.current];
-                if (!failedGroup) return;
-                seekEpochRef.current++;
-                pauseAllProxyDecks();
-                setMediaError({
-                  groupIndex: failedGroup.groupIndex,
-                  sourceIndex: failedGroup.sourceIndex,
-                  message: `素材 ${failedGroup.sourceIndex} 预览加载失败，未跳过该段。请重试加载或检查原素材。`,
-                });
-              }}
-            />
-          );
-        })}
+        <div
+          className="edit-player-frame"
+          data-sized={effectiveCanvas ? "true" : undefined}
+          style={frameBoxStyle}
+        >
+          {([0, 1] as const).map(deckIdx => {
+            const isActive = activeDeck === deckIdx;
+            const isAudioCarrier = !isActive && audioCarrierDeck === deckIdx;
+            const wantsAudio = Boolean(currentGroup?.audioSource.hasAudio && (currentGroup?.audioGain ?? 1) > 0);
+            const deckMuted = isActive
+              ? waitingSync || !playing || Boolean(currentGroup?.isSplitAV) || !wantsAudio
+              : !(playing && !waitingSync && isAudioCarrier && wantsAudio);
+            return (
+              <video
+                key={deckIdx}
+                ref={deckIdx === 0 ? bindDeck0Ref : bindDeck1Ref}
+                className={isActive ? "edit-deck-active" : "edit-deck-standby"}
+                data-audio-carrier={isAudioCarrier || undefined}
+                hidden={!isActive && !isAudioCarrier}
+                aria-hidden={!isActive || undefined}
+                tabIndex={isActive ? undefined : -1}
+                muted={deckMuted}
+                playsInline
+                preload="auto"
+                style={isActive ? activeVideoStyle : baseDeckStyle}
+                aria-label={isActive ? "整版预览播放器" : undefined}
+                onTimeUpdate={() => { if (isActive || isAudioCarrier) checkPlaybackTick(); }}
+                onEnded={() => {
+                  if (isActive && playingRef.current) advanceAfterCurrentGroup();
+                  else if (isAudioCarrier && deckIdx === audioCarrierDeckRef.current) {
+                    const carrier = getDeck(deckIdx);
+                    if (carrier) {
+                      carrier.pause();
+                      carrier.muted = true;
+                    }
+                    setAudioCarrierState(null);
+                  }
+                }}
+                onError={() => {
+                  if (!isActive && !isAudioCarrier) return;
+                  const failedGroup = timelineRef.current.groups[activeGroupIdxRef.current];
+                  if (!failedGroup) return;
+                  seekEpochRef.current++;
+                  pauseAllProxyDecks();
+                  const failedSourceIdx = isActive ? failedGroup.videoSourceIndex : failedGroup.audioSourceIndex;
+                  setMediaError({
+                    groupIndex: failedGroup.groupIndex,
+                    sourceIndex: failedSourceIdx,
+                    message: `素材 ${failedSourceIdx} 预览加载失败，未跳过该段。请重试加载或检查原素材。`,
+                  });
+                }}
+              />
+            );
+          })}
+        </div>
         {!playing && !mediaError && timeline.totalDurationMs > 0 && (
           <button
             type="button"
@@ -713,9 +1073,14 @@ export function EditProxyPlayer({
       <div className="edit-player-footnote">
         <span>
           {currentGroup
-            ? `当前：素材 ${currentGroup.sourceIndex}（${formatDurationText(currentGroup.durationMs)}） · 第 ${currentGroup.groupIndex + 1}/${timeline.groups.length} 镜`
+            ? currentGroup.isSplitAV
+              ? `当前：画面 素材 ${currentGroup.videoSourceIndex} · 原声 素材 ${currentGroup.audioSourceIndex}（${formatDurationText(currentGroup.durationMs)}） · 第 ${currentGroup.groupIndex + 1}/${timeline.groups.length} 镜`
+              : `当前：素材 ${currentGroup.sourceIndex}（${formatDurationText(currentGroup.durationMs)}） · 第 ${currentGroup.groupIndex + 1}/${timeline.groups.length} 镜`
             : "暂无可预览片段"}
-          {currentGroup && !currentGroup.source.hasAudio && (
+          {currentGroup?.framing && (
+            <> · {formatFramingPresetLabel(currentGroup.framing)}</>
+          )}
+          {currentGroup && !currentGroup.audioSource.hasAudio && (
             <> · <VolumeX size={12} aria-hidden="true" /> 无声原片</>
           )}
         </span>

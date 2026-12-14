@@ -5,7 +5,8 @@ import { frame } from "./cut-clock.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import type { MixedConcatMusic } from "../../shared/agent/generated/contracts.js";
+import type { FramingPreset, MixedConcatMusic } from "../../shared/agent/generated/contracts.js";
+import { FRAMING_PRESETS, isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import { musicFilters, musicEnvelope, musicWindows } from "./music-timeline.js";
 import type { MediaContent } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
@@ -53,6 +54,7 @@ interface Cut {
   duck?: boolean;
   fit?: string;
   motion?: string;
+  framing?: FramingPreset;
 }
 interface Timeline {
   name: string;
@@ -61,6 +63,7 @@ interface Timeline {
   height: number;
   duration: number;
   visual: Cut[];
+  bridgeAudio: Cut[];
   voice: Cut[];
   music: Cut[];
   bed?: MixedConcatMusic;
@@ -141,6 +144,7 @@ async function timeline(
   }
   const pars = op.kind === "render" ? op.parameters : undefined;
   const visual: Cut[] = [],
+    bridgeAudio: Cut[] = [],
     voice: Cut[] = [],
     music: Cut[] = [];
   let at = 0;
@@ -151,6 +155,7 @@ async function timeline(
     gain: number,
     fit?: string,
     motion?: string,
+    framing?: FramingPreset,
   ) {
     visual.push({
       asset: a,
@@ -160,6 +165,7 @@ async function timeline(
       gain,
       ...(fit ? { fit } : {}),
       ...(motion ? { motion } : {}),
+      ...(framing ? { framing } : {}),
     });
     at += length;
   }
@@ -207,19 +213,48 @@ async function timeline(
         );
       }
     else
-      for (const s of pars.segments)
-        picture(
-          slots[s.inputSlot]!,
-          s.kind === "video" ? s.startMs : 0,
-          s.durationMs,
+      for (const s of pars.segments) {
+        const originalGain =
           pars.assembly === "mixed_concat" && s.kind === "video"
             ? "originalGain" in s
               ? (s.originalGain ?? 1)
               : 1
-            : 0,
-          s.fitMode ?? pars.fitMode,
-          s.kind === "image" ? s.kenBurns : undefined,
-        );
+            : 0;
+        const framing = pars.assembly === "mixed_concat" && s.kind === "video" && "framing" in s ? s.framing : undefined;
+        const picSource = pars.assembly === "mixed_concat" && s.kind === "video" && "pictureSource" in s ? s.pictureSource : undefined;
+        const splitPicture = s.kind === "video" && picSource !== undefined && (picSource.inputSlot !== s.inputSlot || picSource.startMs !== s.startMs);
+        if (splitPicture && s.kind === "video" && picSource) {
+          const audioAsset = slots[s.inputSlot]!;
+          if (originalGain > 0 && audioAsset.audio) {
+            bridgeAudio.push({
+              asset: audioAsset,
+              at,
+              start: s.startMs,
+              length: s.durationMs,
+              gain: originalGain,
+            });
+          }
+          picture(
+            slots[picSource.inputSlot]!,
+            picSource.startMs,
+            s.durationMs,
+            0,
+            s.fitMode ?? pars.fitMode,
+            undefined,
+            framing,
+          );
+        } else {
+          picture(
+            slots[s.inputSlot]!,
+            s.kind === "video" ? s.startMs : 0,
+            s.durationMs,
+            originalGain,
+            s.fitMode ?? pars.fitMode,
+            s.kind === "image" ? s.kenBurns : undefined,
+            framing,
+          );
+        }
+      }
     if (
       pars.assembly === "narrated_concat" &&
       frame(final.videoDurationMs - at, pars.fps) > 0
@@ -290,6 +325,7 @@ async function timeline(
     duration: (pars?.assembly === "mixed_concat" || pars?.assembly === "timed_narrated_concat")
       && frame(at, fps) === frame(final.durationMs, fps) ? at : final.durationMs,
     visual,
+    bridgeAudio,
     voice,
     music,
     ...(pars?.assembly === "mixed_concat" && pars.music ? { bed: pars.music } : {}),
@@ -341,9 +377,10 @@ function fcpxml(t: Timeline) {
       return `<asset id="${a.id}" name="${escapeXml(a.name)}" start="0s" duration="${duration}" hasVideo="${a.kind === "audio" ? 0 : 1}" hasAudio="${a.audio ? 1 : 0}"${a.kind === "audio" ? "" : ' format="f' + a.id + '"'}><media-rep kind="original-media" src="${a.path}"/></asset>`;
     })
     .join("");
-  function clip(c: Cut, lane: number, anchor = 0, children = "") {
+  function clip(c: Cut, lane: number, anchor = 0, children = "", audioOnly = false) {
     const length = (lane ? Math.min(sequenceFrames, endFrame(c)) : endFrame(c)) - startFrame(c);
     if (length <= 0) return "";
+    const isAudio = audioOnly || c.asset.kind === "audio";
     const db = c.gain > 0 ? (20 * Math.log10(c.gain)).toFixed(3) : "-96";
     const fades = [
       ["fadeIn", c.fadeIn],
@@ -360,15 +397,22 @@ function fcpxml(t: Timeline) {
         ? `<adjust-volume amount="${db}dB">${fades ? `<param name="amount" value="${db}dB">${fades}</param>` : ""}</adjust-volume>`
         : "";
     const conform =
-      c.asset.kind !== "audio" && c.fit
+      !isAudio && c.fit
         ? `<adjust-conform type="${c.fit === "cover_crop" ? "fill" : "fit"}"/>`
         : "";
-    return `<asset-clip ref="${c.asset.id}" name="${escapeXml(c.asset.name)}" offset="${time(frame(c.at, t.fps) + anchor)}" start="${time(frame(c.start, t.fps))}" duration="${time(length)}"${lane ? ' lane="' + lane + '"' : ""}${c.asset.kind === "audio" ? ' srcEnable="audio"' : c.gain === 0 ? ' srcEnable="video"' : ""}>${conform}${vol}${children}</asset-clip>`;
+    let transform = "";
+    if (!isAudio && c.framing && isFramingPreset(c.framing)) {
+      const preset = FRAMING_PRESETS[c.framing];
+      const posX = Number(((0.5 - preset.anchorX) * (preset.scale - 1) * (t.width / t.height) * 100).toFixed(3));
+      const posY = Number((-((0.5 - preset.anchorY) * (preset.scale - 1) * 100)).toFixed(3));
+      transform = `<adjust-transform position="${posX} ${posY}" scale="${preset.scale} ${preset.scale}"/>`;
+    }
+    return `<asset-clip ref="${c.asset.id}" name="${escapeXml(c.asset.name)}" offset="${time(frame(c.at, t.fps) + anchor)}" start="${time(frame(c.start, t.fps))}" duration="${time(length)}"${lane ? ' lane="' + lane + '"' : ""}${isAudio ? ' srcEnable="audio"' : c.gain === 0 ? ' srcEnable="video"' : ""}>${conform}${transform}${vol}${children}</asset-clip>`;
   }
   const anchoredAudio = (begin: number, end: number, anchor: number) =>
-    [t.voice, t.music].map((tracks, index) => tracks
+    [t.voice, t.music, ...(t.bridgeAudio.length ? [t.bridgeAudio] : [])].map((tracks, index) => tracks
       .filter(track => startFrame(track) >= begin && startFrame(track) < end)
-      .map(track => clip(track, -1 - index, anchor)).join("")).join("");
+      .map(track => clip(track, -1 - index, anchor, "", true)).join("")).join("");
   let pictureEnd = 0;
   const items = t.visual.map(c => {
     const begin = startFrame(c), end = endFrame(c);
@@ -417,6 +461,7 @@ function otio(t: Timeline) {
             gain: c.gain,
             fit: c.fit,
             motion: c.motion,
+            ...(c.framing ? { framing: c.framing } : {}),
             duckUnderNarration: c.duck,
             fadeInMs: c.fadeIn,
             fadeOutMs: c.fadeOut,
@@ -465,6 +510,7 @@ function otio(t: Timeline) {
         effects: [],
         children: [
           track("画面", "Video", t.visual),
+          ...(t.bridgeAudio.length ? [track("原声错位", "Audio", t.bridgeAudio)] : []),
           ...(t.voice.length ? [track("旁白", "Audio", t.voice)] : []),
           ...(t.music.length ? [track("音乐", "Audio", t.music)] : []),
         ],
@@ -520,6 +566,7 @@ function jianying(t: Timeline) {
     type: "audio" | "video",
     cuts: Cut[],
     order: number,
+    bridge = false,
   ) {
     return {
       id: id([name, order]),
@@ -528,31 +575,40 @@ function jianying(t: Timeline) {
       flag: 0,
       attribute: 0,
       is_default_name: false,
-      segments: cuts.map((c, i) => ({
-        id: id([order, i, c.asset.id]),
-        material_id: id(c.asset.blobId),
-        target_timerange: { start: c.at * 1000, duration: c.length * 1000 },
-        source_timerange: { start: c.start * 1000, duration: c.length * 1000 },
-        speed: 1,
-        volume: c.gain,
-        visible: true,
-        reverse: false,
-        render_index: order * 10000,
-        track_render_index: order,
-        extra_material_refs: c.fadeIn || c.fadeOut ? [id(["fade", c.at])] : [],
-        common_keyframes: [],
-        keyframe_refs: [],
-        clip: {
-          alpha: 1,
-          flip: { horizontal: false, vertical: false },
-          rotation: 0,
-          scale: { x: 1, y: 1 },
-          transform: { x: 0, y: 0 },
-        },
-        enable_video_mask: true,
-      })),
+      segments: cuts.map((c, i) => {
+        const preset = type === "video" && c.framing && isFramingPreset(c.framing) ? FRAMING_PRESETS[c.framing] : null;
+        return {
+          id: id([order, i, c.asset.id]),
+          material_id: bridge && c.asset.kind !== "audio" ? id(["bridge_audio", c.asset.blobId]) : id(c.asset.blobId),
+          target_timerange: { start: c.at * 1000, duration: c.length * 1000 },
+          source_timerange: { start: c.start * 1000, duration: c.length * 1000 },
+          speed: 1,
+          volume: c.gain,
+          visible: true,
+          reverse: false,
+          render_index: order * 10000,
+          track_render_index: order,
+          extra_material_refs: c.fadeIn || c.fadeOut ? [id(["fade", c.at])] : [],
+          common_keyframes: [],
+          keyframe_refs: [],
+          clip: {
+            alpha: 1,
+            flip: { horizontal: false, vertical: false },
+            rotation: 0,
+            scale: preset ? { x: preset.scale, y: preset.scale } : { x: 1, y: 1 },
+            transform: preset
+              ? {
+                  x: Number(((0.5 - preset.anchorX) * (preset.scale - 1) * 2).toFixed(4)),
+                  y: Number((-((0.5 - preset.anchorY) * (preset.scale - 1) * 2)).toFixed(4)),
+                }
+              : { x: 0, y: 0 },
+          },
+          enable_video_mask: true,
+        };
+      }),
     };
   }
+  const bridgeAudioAssets = [...new Map(t.bridgeAudio.filter((c) => c.asset.kind !== "audio").map((c) => [c.asset.blobId, c.asset])).values()];
   const projectId = id([
       t.name,
       t.visual.map((c) => [c.asset.id, c.start, c.at]),
@@ -575,7 +631,10 @@ function jianying(t: Timeline) {
     canvas_config: { width: t.width, height: t.height, ratio: "original" },
     materials: {
       videos: t.assets.filter((a) => a.kind !== "audio").map(material),
-      audios: t.assets.filter((a) => a.kind === "audio").map(material),
+      audios: [
+        ...t.assets.filter((a) => a.kind === "audio").map(material),
+        ...bridgeAudioAssets.map((a) => ({ ...material(a), id: id(["bridge_audio", a.blobId]), type: "extract_music" })),
+      ],
       speeds: [],
       audio_fades: fades,
       canvases: [],
@@ -587,6 +646,7 @@ function jianying(t: Timeline) {
       track("画面", "video", t.visual, 0),
       ...(t.voice.length ? [track("旁白", "audio", t.voice, 1)] : []),
       ...(t.music.length ? [track("音乐", "audio", t.music, 2)] : []),
+      ...(t.bridgeAudio.length ? [track("原声错位", "audio", t.bridgeAudio, 3, true)] : []),
     ],
     keyframes: {
       videos: [],
@@ -690,6 +750,7 @@ export async function exportTimeline(
         height: t.height,
         durationMs: t.duration,
         visual: t.visual.map(cutInfo),
+        ...(t.bridgeAudio.length ? { bridgeAudio: t.bridgeAudio.map(cutInfo) } : {}),
         narration: t.voice.map(cutInfo),
         music: originalMusic.map(cutInfo),
         musicStem: stemPath,

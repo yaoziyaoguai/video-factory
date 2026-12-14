@@ -1,6 +1,7 @@
 import { musicFilters } from "./music-timeline.js";
 import { cutClock, frame } from "./cut-clock.js";
 import { buildVisualNormalizeFilter } from "./visual-normalize.js";
+import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { subtitleAss, subtitleText, type CutParameters } from "./subtitle-track.js";
@@ -9,7 +10,7 @@ import { mkdir, rename, writeFile } from "node:fs/promises";
 import { withAttemptFiles } from "./media-port-support.js";
 import path from "node:path";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
-import type { CodeProjectParameters, CreativeProjectContent, ExecutionInput, ExecutionObservation, MediaContent, RecoveryQuery } from "../../shared/agent/generated/contracts.js";
+import type { CodeProjectParameters, CreativeProjectContent, ExecutionInput, ExecutionObservation, FramingPreset, MediaContent, RecoveryQuery, RenderFitMode, RenderParameters, StillMotion } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import type { ProductionBlobs } from "./production-blobs.js";
@@ -22,17 +23,32 @@ import {
   probeImageFile, probeVideoFile, type VideoFileFacts,
 } from "./media-probe.js";
 import { digestOf, type AgentClock } from "./util.js";
-import type { RenderParameters } from "../../shared/agent/generated/contracts.js";
 
 export function isMatchingFrameRate(facts: Pick<VideoFileFacts, "nominalFrameRate" | "frameRate">, target: number): boolean {
   return facts.nominalFrameRate !== null && Math.abs(facts.nominalFrameRate - target) < 0.05
     && facts.frameRate !== null && Math.abs(facts.frameRate - target) <= 0.5;
 }
 
+function cutVisualRange(
+  index: number,
+  output: string,
+  sourceMs: number,
+  durationMs: number,
+  parameters: CutParameters,
+  style: { fitMode?: RenderFitMode; kenBurns?: StillMotion; framing?: FramingPreset; frames: number },
+) {
+  const trim = `trim=start=${sourceMs / 1000}:end=${(sourceMs + durationMs) / 1000},setpts=PTS-${sourceMs}/1000/TB`;
+  return buildVisualNormalizeFilter(`${index}:v:0`, output, trim, parameters, { ...style, durationMs });
+}
+
 function cutVisual(index: number, output: string, sourceMs: number, parameters: CutParameters, order: number, frames: number) {
   const segment = parameters.segments[order]!;
-  const trim = `trim=start=${sourceMs / 1000}:end=${(sourceMs + segment.durationMs) / 1000},setpts=PTS-${sourceMs}/1000/TB`;
-  return buildVisualNormalizeFilter(`${index}:v:0`, output, trim, parameters, { ...segment, frames });
+  return cutVisualRange(index, output, sourceMs, segment.durationMs, parameters, {
+    ...(segment.fitMode ? { fitMode: segment.fitMode } : {}),
+    ...(segment.kind === "image" && segment.kenBurns ? { kenBurns: segment.kenBurns } : {}),
+    ...(segment.kind === "video" && "framing" in segment && segment.framing ? { framing: segment.framing } : {}),
+    frames,
+  });
 }
 
 // concat 会丢失帧率元数据。FFmpeg 7 未声明 CFR 时，最后一帧可能存在但时长为零。
@@ -418,8 +434,10 @@ export class LocalRenderPort implements MediaExecutionPort {
           inputArgs.push(["-i", filePath]);
         } else {
           const segment = parameters.segments.find(item => item.inputSlot === resolved.slot);
-          if (!segment || files.has(resolved.slot)) continue;
-          if (segment.kind === "image") {
+          const asPicture = parameters.segments.some(item => item.kind === "video" && item.pictureSource?.inputSlot === resolved.slot);
+          if ((!segment && !asPicture) || files.has(resolved.slot)) continue;
+          if (segment?.kind === "image") {
+            if (asPicture) return this.terminal(input.attemptId, "failed", "覆盖画面槽位只能引用视频输入，未生成成片。");
             role = "图片片段";
             await probeImageFile(filePath, signal);
             files.set(resolved.slot, { index });
@@ -448,24 +466,129 @@ export class LocalRenderPort implements MediaExecutionPort {
     }
     const targetSeconds = targetMs / 1000;
     const filter: string[] = [];
+    type VideoRun = {
+      fileIndex: number;
+      kind: "video" | "image";
+      inputSlot: number;
+      startMs: number;
+      videoOffsetMs: number;
+      durationMs: number;
+      frames: number;
+      fitMode?: RenderFitMode;
+      kenBurns?: StillMotion;
+      framing?: FramingPreset;
+    };
+    type AudioRun = {
+      fileIndex: number;
+      hasAudio: boolean;
+      inputSlot: number;
+      startMs: number;
+      videoOffsetMs: number;
+      durationMs: number;
+      samples: number;
+      originalGain: number;
+    };
+    const videoRuns: VideoRun[] = [];
+    const audioRuns: AudioRun[] = [];
     for (const [order, segment] of parameters.segments.entries()) {
-      const file = files.get(segment.inputSlot);
-      if (!file) return this.terminal(input.attemptId, "failed", "缺少画面片段输入，未生成成片。");
-      if (segment.kind === "video" && file.facts && segment.startMs + segment.durationMs > file.facts.videoDurationMs) {
-        return this.terminal(input.attemptId, "failed", "片段裁切范围超出实际源视频时长。");
+      const audioFile = files.get(segment.inputSlot);
+      if (!audioFile) return this.terminal(input.attemptId, "failed", "缺少画面片段输入，未生成成片。");
+      if (segment.kind === "image") {
+        if (("pictureSource" in segment && segment.pictureSource !== undefined) || ("framing" in segment && segment.framing !== undefined)) {
+          return this.terminal(input.attemptId, "failed", "图片片段不支持覆盖画面或视频构图预设。");
+        }
+      } else {
+        if (!audioFile.facts || segment.startMs + segment.durationMs > audioFile.facts.videoDurationMs) {
+          return this.terminal(input.attemptId, "failed", "片段裁切范围超出实际源视频时长。");
+        }
+        if (segment.framing !== undefined && !isFramingPreset(segment.framing)) {
+          return this.terminal(input.attemptId, "failed", "视频构图预设不受支持，未生成成片。");
+        }
       }
+      const picSlot = segment.kind === "video" && segment.pictureSource ? segment.pictureSource.inputSlot : segment.inputSlot;
+      const picStartMs = segment.kind === "video" && segment.pictureSource ? segment.pictureSource.startMs : segment.kind === "video" ? segment.startMs : 0;
+      const pictureFile = picSlot === segment.inputSlot ? audioFile : files.get(picSlot);
+      if (segment.kind === "video" && segment.pictureSource) {
+        if (!pictureFile || !pictureFile.facts) {
+          return this.terminal(input.attemptId, "failed", "缺少覆盖画面输入或覆盖画面不是视频，未生成成片。");
+        }
+        if (picStartMs + segment.durationMs > pictureFile.facts.videoDurationMs) {
+          return this.terminal(input.attemptId, "failed", "覆盖画面裁切范围超出实际源视频时长。");
+        }
+      }
+      if (!pictureFile) return this.terminal(input.attemptId, "failed", "缺少画面片段输入，未生成成片。");
       const { frames, samples } = clock[order]!;
-      const start = segment.kind === "video" ? segment.startMs + (file.facts!.videoOffsetMs ?? 0) : 0;
-      filter.push(cutVisual(file.index, `v${order}`, start, parameters, order, frames));
-      // 以画面入点为零时刻，保留晚到的音轨起始空白；短声轨只补尾，不牵动下一段。
-      const sound = segment.kind === "video" && file.facts!.hasAudio
-        ? `[${file.index}:a:0]atrim=start=${start / 1000}:end=${(start + segment.durationMs) / 1000},asetpts=PTS-${start}/1000/TB,aresample=48000:async=1:first_pts=0,volume=${segment.originalGain ?? 1}`
+      // 同源连续且同画幅/同构图的相邻画面合并为单条视频流（L-cut 桥接进入下镜时不断画），同源连续原声合并为单条音流（不引入内部剪断或淡变）。
+      const prevV = videoRuns.at(-1);
+      if (
+        segment.kind === "video"
+        && prevV?.kind === "video"
+        && prevV.inputSlot === picSlot
+        && prevV.startMs + prevV.durationMs === picStartMs
+        && (prevV.fitMode ?? parameters.fitMode) === (segment.fitMode ?? parameters.fitMode)
+        && prevV.framing === segment.framing
+      ) {
+        prevV.durationMs += segment.durationMs;
+        prevV.frames += frames;
+      } else {
+        videoRuns.push({
+          fileIndex: pictureFile.index,
+          kind: segment.kind,
+          inputSlot: picSlot,
+          startMs: picStartMs,
+          videoOffsetMs: segment.kind === "video" ? (pictureFile.facts!.videoOffsetMs ?? 0) : 0,
+          durationMs: segment.durationMs,
+          frames,
+          ...(segment.fitMode ? { fitMode: segment.fitMode } : {}),
+          ...(segment.kind === "image" && segment.kenBurns ? { kenBurns: segment.kenBurns } : {}),
+          ...(segment.kind === "video" && segment.framing ? { framing: segment.framing } : {}),
+        });
+      }
+      const hasAudio = segment.kind === "video" && audioFile.facts!.hasAudio;
+      const gain = segment.kind === "video" ? (segment.originalGain ?? 1) : 0;
+      const prevA = audioRuns.at(-1);
+      if (
+        hasAudio
+        && prevA?.hasAudio
+        && prevA.inputSlot === segment.inputSlot
+        && prevA.startMs + prevA.durationMs === segment.startMs
+        && prevA.originalGain === gain
+      ) {
+        prevA.durationMs += segment.durationMs;
+        prevA.samples += samples;
+      } else {
+        audioRuns.push({
+          fileIndex: audioFile.index,
+          hasAudio,
+          inputSlot: segment.inputSlot,
+          startMs: segment.kind === "video" ? segment.startMs : 0,
+          videoOffsetMs: segment.kind === "video" ? (audioFile.facts!.videoOffsetMs ?? 0) : 0,
+          durationMs: segment.durationMs,
+          samples,
+          originalGain: gain,
+        });
+      }
+    }
+    for (const [index, videoRun] of videoRuns.entries()) {
+      const visualStart = videoRun.kind === "video" ? videoRun.startMs + videoRun.videoOffsetMs : 0;
+      filter.push(cutVisualRange(videoRun.fileIndex, `v${index}`, visualStart, videoRun.durationMs, parameters, {
+        ...(videoRun.fitMode ? { fitMode: videoRun.fitMode } : {}),
+        ...(videoRun.kenBurns ? { kenBurns: videoRun.kenBurns } : {}),
+        ...(videoRun.framing ? { framing: videoRun.framing } : {}),
+        frames: videoRun.frames,
+      }));
+    }
+    for (const [index, audioRun] of audioRuns.entries()) {
+      const audioStart = audioRun.startMs + audioRun.videoOffsetMs;
+      // 以音频源画面入点为零时刻，保留晚到的音轨起始空白；短声轨只补尾，不牵动下一段。
+      const sound = audioRun.hasAudio
+        ? `[${audioRun.fileIndex}:a:0]atrim=start=${audioStart / 1000}:end=${(audioStart + audioRun.durationMs) / 1000},asetpts=PTS-${audioStart}/1000/TB,aresample=48000:async=1:first_pts=0,volume=${audioRun.originalGain}`
         : "anullsrc=r=48000:cl=stereo";
-      filter.push(`${sound},aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_len=${samples},atrim=end_sample=${samples},asetpts=N/SR/TB[a${order}]`);
+      filter.push(`${sound},aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_len=${audioRun.samples},atrim=end_sample=${audioRun.samples},asetpts=N/SR/TB[a${index}]`);
     }
     // 输入旋转已经应用到像素，部分 FFmpeg 版本的 concat 会把首段显示矩阵带回整片。
-    filter.push(`${parameters.segments.map((_, order) => `[v${order}]`).join("")}concat=n=${parameters.segments.length}:v=1:a=0,settb=1/${parameters.fps},setpts=N,sidedata=mode=delete:type=DISPLAYMATRIX[vout]`);
-    filter.push(`${parameters.segments.map((_, order) => `[a${order}]`).join("")}concat=n=${parameters.segments.length}:v=0:a=1,asetpts=N/SR/TB[original]`);
+    filter.push(`${videoRuns.map((_, index) => `[v${index}]`).join("")}concat=n=${videoRuns.length}:v=1:a=0,settb=1/${parameters.fps},setpts=N,sidedata=mode=delete:type=DISPLAYMATRIX[vout]`);
+    filter.push(`${audioRuns.map((_, index) => `[a${index}]`).join("")}concat=n=${audioRuns.length}:v=0:a=1,asetpts=N/SR/TB[original]`);
     const mix = ["[original]"];
     if (music && parameters.music) {
       const plan = parameters.music;

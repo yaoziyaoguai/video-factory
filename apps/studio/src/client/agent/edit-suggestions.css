@@ -1,4 +1,5 @@
 .frame-edits {
+  --edit-player-max-h: 23vh;
   margin: 14px auto;
   max-width: 660px;
   padding: 14px;
@@ -160,6 +161,9 @@
   font-size: 11.5px;
   color: var(--frame-muted);
 }
+.edit-assembly-note {
+  color: var(--frame-green);
+}
 .edit-summary-succeeded {
   display: flex;
   align-items: center;
@@ -279,6 +283,7 @@
 
 /* 舞台全宽审片模式（桌面主区 + 手机单层滚动，无双重滚动与抽屉遮挡） */
 .frame-edits.frame-edits-stage {
+  --edit-player-max-h: min(46vh, 420px);
   margin: 0 auto;
   max-width: 920px;
   width: 100%;
@@ -536,14 +541,41 @@
   overflow: hidden;
   min-height: 180px;
 }
+.edit-proxy-player[data-expanded="true"] {
+  --edit-player-max-h: min(68vh, 560px);
+}
+.edit-player-frame {
+  display: grid;
+  place-items: center;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-xs);
+}
+.edit-player-frame[data-sized="true"] {
+  width: min(100%, calc(var(--edit-player-max-h, min(46vh, 420px)) * var(--edit-frame-ratio, 1)));
+}
 .edit-player-stage video {
   width: 100%;
   max-height: min(46vh, 420px);
   background: var(--frame-plinth);
   display: block;
 }
-.edit-deck-standby {
+.frame-edits .edit-proxy-player .edit-player-stage .edit-player-frame[data-sized="true"] > video {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border-radius: 0;
+}
+.edit-deck-standby:not([data-audio-carrier="true"]) {
   display: none !important;
+}
+.edit-deck-standby[data-audio-carrier="true"] {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  overflow: hidden !important;
 }
 .agent-root .frame-edits .edit-player-overlay-btn {
   position: absolute;
@@ -871,11 +903,19 @@
   .frame-edits.frame-edits-stage .edit-proxy-player:not([data-expanded="true"]) .edit-player-stage {
     min-height: 120px;
   }
-  .frame-edits.frame-edits-stage .edit-proxy-player:not([data-expanded="true"]) .edit-player-stage video {
+  .frame-edits.frame-edits-stage .edit-proxy-player:not([data-expanded="true"]) {
+    --edit-player-max-h: clamp(164px, 21vh, 184px);
+    --edit-player-max-h: clamp(164px, 21dvh, 184px);
+  }
+  .frame-edits.frame-edits-stage .edit-proxy-player[data-expanded="true"] {
+    --edit-player-max-h: min(68vh, 560px);
+    --edit-player-max-h: min(68dvh, 560px);
+  }
+  .frame-edits.frame-edits-stage .edit-proxy-player:not([data-expanded="true"]) .edit-player-stage > video {
     max-height: clamp(164px, 21vh, 184px);
     max-height: clamp(164px, 21dvh, 184px);
   }
-  .frame-edits.frame-edits-stage .edit-proxy-player[data-expanded="true"] .edit-player-stage video {
+  .frame-edits.frame-edits-stage .edit-proxy-player[data-expanded="true"] .edit-player-stage > video {
     max-height: min(68vh, 560px);
     max-height: min(68dvh, 560px);
   }

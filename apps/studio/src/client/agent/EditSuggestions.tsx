@@ -47,12 +47,17 @@ import {
   formatCandidateSource,
   formatCanvasDisplay,
   formatClockMs,
+  formatDisplayAsrNote,
   formatDurationText,
+  formatFramingPresetLabel,
+  formatHeroAssemblyFeedback,
   formatOutputPointMs,
   formatSecondsShort,
   formatSourceRangeText,
   isSummaryConsistentWithOrder,
+  resolveActiveEditAssembly,
   resolveRunFinishedVideo,
+  stripDuplicateAssemblySummary,
   summarizeRemovals,
   summarizeReviewChecks,
   type FinishedVideoResolution,
@@ -81,7 +86,7 @@ function describeSelectionOrigin(
         tag: `模型精选 · ${scopeLabel}`,
         tone: "model",
         highlightsNote: plan.semanticScope === "visual_and_dialogue"
-          ? "模型结合了每段首、中、尾缩略图与本次授权范围内的本地对白文字。请回放核对动作衔接、对白连贯和音量。"
+          ? "模型结合了缩略图与本次授权范围内的识音文字（未发原音）。请回放核对动作衔接、对白连贯和音量。"
           : "模型仅参考了每段的首、中、尾无声缩略图（未读对白文字）。请回放核对动作衔接、台词连贯和音量。",
       };
     }
@@ -546,7 +551,12 @@ function EditSummaryCard({
   if (!plan) return null;
   const byId = new Map(plan.items.map(item => [item.id, item]));
   const kept = plan.order.map(id => byId.get(id)).filter((item): item is EditCandidate => Boolean(item));
-  const stats = computeDurationSummary(job.sources, kept);
+  const summaryCanvas = editCanvas(job.sources, kept, plan.canvas);
+  const summaryTimeline = buildEditTimeline(job.sources, plan.items, plan.order, {
+    assembly: resolveActiveEditAssembly(job.mode, plan),
+    canvas: summaryCanvas,
+  });
+  const stats = computeDurationSummary(job.sources, kept, summaryTimeline.totalDurationMs);
   const chosen = new Set(plan.order);
   const captionChanged = plan.captions.some(ref => {
     const head = artifacts.find(item => item.id === ref.artifactId);
@@ -556,10 +566,30 @@ function EditSummaryCard({
   const hasCoverageIssue = requirements.some(
     c => c.state === "missing" || c.state === "omitted" || (c.state === "conflict" && !c.candidates.some(id => chosen.has(id))),
   );
-  const selectionProblem = selectionIssue(kept, plan.durationMs, plan.budgetMs ?? job.targetMs);
+  const overHardDuration = summaryTimeline.totalDurationMs > 120_000
+    ? `成片总长 ${formatDurationText(summaryTimeline.totalDurationMs)} 超过 2 分钟上限，请改选后再确认。`
+    : null;
+  const overSummaryPhysical = summaryTimeline.groups.length > 24
+    ? `合并相邻同源区间后仍有 ${summaryTimeline.groups.length} 个物理段（上限 24 段），请减少剪点。`
+    : null;
+  const selectionProblem = overSummaryPhysical
+    ?? overHardDuration
+    ?? selectionIssue(kept, summaryTimeline.totalDurationMs, plan.budgetMs ?? job.targetMs);
   const hasIssue = Boolean(captionChanged || hasCoverageIssue || selectionProblem || (job.stage && job.stage !== "等待确认选段"));
   const hasAudio = kept.some(item => job.sources[item.slot]?.hasAudio);
   const selectionOriginLabel = describeSelectionOrigin(job.mode, plan).tag;
+  const oldSummaryDurationMs = viewingOld && session.activeDecision
+    ? buildEditTimeline(job.sources, session.activeDecision.items, session.activeDecision.order, {
+        assembly: resolveActiveEditAssembly(job.mode, session.activeDecision),
+        canvas: editCanvas(
+          job.sources,
+          session.activeDecision.order
+            .map(id => session.activeDecision!.items.find(c => c.id === id))
+            .filter((item): item is EditCandidate => Boolean(item)),
+          session.activeDecision.canvas,
+        ),
+      }).totalDurationMs
+    : null;
 
   return (
     <section
@@ -589,7 +619,7 @@ function EditSummaryCard({
       </p>
       {viewingOld && session.activeDecision && (
         <p className="edit-summary-history-note">
-          正在查看历史只读版 v{session.activeDecision.revision}（{formatDurationText(session.activeDecision.durationMs)}）
+          正在查看历史只读版 v{session.activeDecision.revision}（{formatDurationText(oldSummaryDurationMs ?? session.activeDecision.durationMs)}）
           <button type="button" className="edit-link-btn" onClick={() => onOpenJob(job.id, { workId: job.workId, decisionRevision: null })}>
             回到当前方案
           </button>
@@ -738,7 +768,13 @@ function EditReviewBody({
       && plan.revision === splitRestore.expectedRevision
     ) {
       pendingSplitRestoreRef.current = null;
-      const nextTimeline = buildEditTimeline(job.sources, plan.items, plan.order);
+      const nextKept = plan.order
+        .map(id => plan.items.find(c => c.id === id))
+        .filter((item): item is EditCandidate => Boolean(item));
+      const nextTimeline = buildEditTimeline(job.sources, plan.items, plan.order, {
+        assembly: resolveActiveEditAssembly(job.mode, plan),
+        canvas: editCanvas(job.sources, nextKept, plan.canvas),
+      });
       const targetSub = nextTimeline.subSegments.find(
         sub => sub.candidate.id === splitRestore.rightId
           || (sub.candidate.slot === splitRestore.slot && sub.candidate.startMs === splitRestore.sourceMs),
@@ -974,14 +1010,23 @@ function EditReviewBody({
   const chosen = new Set(plan.order);
   const removed = projection.rows.filter(item => !chosen.has(item.id));
   // 禁止在提前 return 之后调用 React Hooks（防 React #300），以下派生数据均为轻量同步计算。
-  const timeline = buildEditTimeline(job.sources, projection.rows, plan.order);
+  const canvas = editCanvas(job.sources, kept, plan.canvas);
+  const activeAssembly = resolveActiveEditAssembly(job.mode, plan);
+  const timeline = buildEditTimeline(job.sources, projection.rows, plan.order, {
+    assembly: activeAssembly,
+    canvas,
+  });
   const jumpCuts = missingSourceCandidates.length > 0 ? [] : collectSameSourceJumpCuts(job.mode, timeline);
   const currentJumpCutIndex = jumpCuts.length > 0 ? Math.min(activeJumpCutIndex, jumpCuts.length - 1) : 0;
-  const stats = computeDurationSummary(job.sources, kept);
+  const stats = computeDurationSummary(job.sources, kept, timeline.totalDurationMs);
   const removalSummary = summarizeRemovals(job.sources, kept);
   const hasAudio = kept.some(item => job.sources[item.slot]?.hasAudio);
 
-  const selectedSub = timeline.subSegments.find(sub => sub.candidate.id === selectedId) ?? timeline.subSegments[0] ?? null;
+  const selectedSub = timeline.subSegments.find(
+    sub => sub.candidate.id === selectedId
+      && playheadOutputMs >= sub.outputStartMs
+      && (playheadOutputMs < sub.outputEndMs || (sub.subIndex === timeline.subSegments.length - 1 && playheadOutputMs <= sub.outputEndMs)),
+  ) ?? timeline.subSegments.find(sub => sub.candidate.id === selectedId) ?? timeline.subSegments[0] ?? null;
   const selectedGroup = selectedSub
     ? timeline.groups.find(group => group.subSegments.includes(selectedSub)) ?? timeline.groups[0] ?? null
     : timeline.groups[0] ?? null;
@@ -1008,7 +1053,6 @@ function EditReviewBody({
   const changed = tracks.some(t => t.changed);
   const binding = { plan: plan.plan, captions: analysisCaptions };
   const choose = (variant: "target" | "complete" | "refresh") => void submit({ action: "choose", variant, ...binding });
-  const canvas = editCanvas(job.sources, kept, plan.canvas);
   const canvasDisplay = formatCanvasDisplay(canvas, plan.canvas ?? "auto");
   const budgetCap = formatBudgetCapLabel(job.targetMs, plan.budgetMs);
   const requirements = plan.coverage ?? [];
@@ -1035,6 +1079,7 @@ function EditReviewBody({
     job.mode === "highlights" && contentScope === "visual_and_dialogue" && dialogueStats.dialogueCount > 0
       ? "visual_and_dialogue"
       : "visual_only";
+  const sendsCraftTimingSignals = job.mode === "highlights" && effectiveContentScope === "visual_and_dialogue" && !range;
   const dialogueOverLimit = effectiveContentScope === "visual_and_dialogue" && dialogueStats.exceedsCharLimit;
   const originInfo = describeSelectionOrigin(job.mode, plan);
   const transferKey = JSON.stringify([job.revision, plan.plan, job.model, analysisCaptions, range, effectiveContentScope]);
@@ -1059,13 +1104,64 @@ function EditReviewBody({
     order.splice(toIndex, 0, ...order.splice(fromIndex, 1));
     revise(order);
   };
+  // L-cut 会把同一候选拆为「主体 + 桥接」两个相邻 group；按共享候选合并为不可拆分的整镜候选块，确保前后移与拖拽改序真实调换相邻候选而非被去重静默吞掉。
+  const groupOrderBlocks = (() => {
+    const blocks: Array<{ candidateIds: string[]; groupIndices: number[] }> = [];
+    const blockIndexByGroup = new Map<number, number>();
+    const blockIndexByCandidate = new Map<string, number>();
+    for (const group of timeline.groups) {
+      const groupCandIds: string[] = [];
+      for (const sub of group.subSegments) {
+        const id = sub.candidate.id;
+        if (!groupCandIds.includes(id)) groupCandIds.push(id);
+      }
+      if (groupCandIds.length === 0) continue;
+      const existingBlockIdx = groupCandIds
+        .map(id => blockIndexByCandidate.get(id))
+        .find((idx): idx is number => idx !== undefined);
+      if (existingBlockIdx !== undefined) {
+        const block = blocks[existingBlockIdx]!;
+        block.groupIndices.push(group.groupIndex);
+        for (const id of groupCandIds) {
+          if (!block.candidateIds.includes(id)) {
+            block.candidateIds.push(id);
+            blockIndexByCandidate.set(id, existingBlockIdx);
+          }
+        }
+        blockIndexByGroup.set(group.groupIndex, existingBlockIdx);
+      } else {
+        const nextIdx = blocks.length;
+        blocks.push({ candidateIds: groupCandIds, groupIndices: [group.groupIndex] });
+        for (const id of groupCandIds) blockIndexByCandidate.set(id, nextIdx);
+        blockIndexByGroup.set(group.groupIndex, nextIdx);
+      }
+    }
+    return { blocks, blockIndexByGroup };
+  })();
+
+  const reorderByGroupBlocks = (fromGroupIdx: number, toGroupIdx: number) => {
+    const fromBlock = groupOrderBlocks.blockIndexByGroup.get(fromGroupIdx);
+    const toBlock = groupOrderBlocks.blockIndexByGroup.get(toGroupIdx);
+    if (fromBlock === undefined || toBlock === undefined || fromBlock === toBlock) return;
+    const nextBlocks = [...groupOrderBlocks.blocks];
+    const [moved] = nextBlocks.splice(fromBlock, 1);
+    nextBlocks.splice(toBlock, 0, moved!);
+    const nextOrder = nextBlocks.flatMap(block => block.candidateIds);
+    if (nextOrder.length !== plan.order.length || nextOrder.join(",") === plan.order.join(",")) return;
+    revise(nextOrder);
+  };
+
   const moveGroupRange = (groupIdx: number, direction: -1 | 1) => {
-    const targetIdx = groupIdx + direction;
-    if (targetIdx < 0 || targetIdx >= timeline.groups.length) return;
-    const nextGroups = [...timeline.groups];
-    const [moved] = nextGroups.splice(groupIdx, 1);
-    nextGroups.splice(targetIdx, 0, moved!);
-    revise(nextGroups.flatMap(g => g.subSegments.map(s => s.candidate.id)));
+    const fromBlock = groupOrderBlocks.blockIndexByGroup.get(groupIdx);
+    if (fromBlock === undefined) return;
+    const targetBlock = fromBlock + direction;
+    if (targetBlock < 0 || targetBlock >= groupOrderBlocks.blocks.length) return;
+    const nextBlocks = [...groupOrderBlocks.blocks];
+    const [moved] = nextBlocks.splice(fromBlock, 1);
+    nextBlocks.splice(targetBlock, 0, moved!);
+    const nextOrder = nextBlocks.flatMap(block => block.candidateIds);
+    if (nextOrder.length !== plan.order.length || nextOrder.join(",") === plan.order.join(",")) return;
+    revise(nextOrder);
   };
 
   const inspectSource = (item: EditCandidate, withContext: boolean) => {
@@ -1117,9 +1213,9 @@ function EditReviewBody({
     const minMs = item.startMs + 250;
     const maxMs = item.endMs - 250;
     let defaultMs = item.frameMs ?? Math.floor((item.startMs + item.endMs) / 2);
-    // 若播放头当前落在该片段内，优先用播放头映射的原片时刻作为默认分割点。
+    // 若播放头当前落在该片段（含编译后裁剪/桥接子段）内，按该子段的真实音频原片起点反算源时刻。
     if (selectedSub?.candidate.id === item.id && playheadOutputMs >= selectedSub.outputStartMs && playheadOutputMs <= selectedSub.outputEndMs) {
-      defaultMs = item.startMs + (playheadOutputMs - selectedSub.outputStartMs);
+      defaultMs = selectedSub.audioStartMs + (playheadOutputMs - selectedSub.outputStartMs);
     }
     const clampedMs = Math.max(minMs, Math.min(maxMs, Math.round(defaultMs)));
     setSplit({ id: item.id, seconds: formatSecondsShort(clampedMs) });
@@ -1127,16 +1223,23 @@ function EditReviewBody({
 
   const readableSummary = formatCandidateIdsInText(plan.summary, plan.items);
   const summaryConsistent = isSummaryConsistentWithOrder(readableSummary, job.sources, kept);
+  const heroAssemblyFeedback = formatHeroAssemblyFeedback(timeline);
+  const displayReadableSummary = stripDuplicateAssemblySummary(readableSummary, Boolean(timeline.appliedAssembly));
+  const displayAsrNote = formatDisplayAsrNote(plan.asrNote, plan.semanticScope);
   const pendingTracks = tracks.some(t => t.content?.format !== "subtitles");
   const overPhysicalLimit = timeline.groups.length > 24;
+  const overCompiledHardCap = timeline.totalDurationMs > 120_000
+    ? `成片总长 ${formatDurationText(timeline.totalDurationMs)} 超过 2 分钟上限，请改选后再确认。`
+    : null;
   const issue = (missingSourceCandidates.length > 0 ? "部分原片来源已不可用，请检查素材是否已删除。" : null)
     ?? (overPhysicalLimit ? `合并相邻同源区间后仍有 ${timeline.groups.length} 个物理段（上限 24 段），请恢复相邻间隙或删去零散片段。` : null)
+    ?? overCompiledHardCap
     ?? (pendingTracks ? (trackFailed ? "尚未读取全部字幕。" : "正在核对字幕版本。") : null)
     ?? (changed ? "字幕已更新，请先按校对版更新依据。" : null)
     ?? projection.issue
     ?? sentenceIssue(projection.rows, plan.order)
     ?? dependencyIssue(projection.rows, plan.order)
-    ?? selectionIssue(kept, plan.durationMs, plan.budgetMs ?? job.targetMs)
+    ?? selectionIssue(kept, timeline.totalDurationMs, plan.budgetMs ?? job.targetMs)
     ?? (requirements.some(c => c.state === "missing" || c.state === "omitted" || (c.state === "conflict" && !c.candidates.some(id => chosen.has(id))))
       ? "仍有缺项。请恢复原句、调整要求或选择保全版。"
       : null);
@@ -1189,11 +1292,18 @@ function EditReviewBody({
   const historicalDiff = old && job.decision ? (() => {
     const curSet = new Set(job.decision.order);
     const oldSet = new Set(old.order);
+    const curKept = job.decision.order
+      .map(id => job.decision!.items.find(c => c.id === id))
+      .filter((item): item is EditCandidate => Boolean(item));
+    const curCompiledMs = buildEditTimeline(job.sources, job.decision.items, job.decision.order, {
+      assembly: resolveActiveEditAssembly(job.mode, job.decision),
+      canvas: editCanvas(job.sources, curKept, job.decision.canvas),
+    }).totalDurationMs;
     return {
       added: old.order.filter(id => !curSet.has(id)).length,
       removed: job.decision.order.filter(id => !oldSet.has(id)).length,
-      fromMs: job.decision.durationMs,
-      toMs: old.durationMs,
+      fromMs: curCompiledMs,
+      toMs: timeline.totalDurationMs,
     };
   })() : null;
 
@@ -1233,41 +1343,48 @@ function EditReviewBody({
             </strong>
             <small>
               成片位置 {formatClockMs(selectedSub.outputStartMs)}–{formatClockMs(selectedSub.outputEndMs, true)} · {source.name}
+              {selectedSub.isSplitAV
+                ? ` · 画面取自素材 ${selectedSub.videoSourceIndex}（${formatSourceRangeText(selectedSub.videoStartMs, selectedSub.videoEndMs)}）`
+                : ""}
+              {selectedSub.framing ? ` · ${formatFramingPresetLabel(selectedSub.framing)}` : ""}
               {parts > 1 ? ` · 原序 ${indices.get(item.id)}` : ""}
             </small>
           </div>
-          {writable && selectedGroup && timeline.groups.length > 1 && (
-            <div className="edit-keyboard-reorder" role="group" aria-label="调整整镜顺序">
-              <button
-                type="button"
-                disabled={selectedGroup.groupIndex === 0}
-                aria-label="镜头前移"
-                onClick={() => moveGroupRange(selectedGroup.groupIndex, -1)}
-              >
-                <ArrowUp size={14} />镜头前移
-              </button>
-              <button
-                type="button"
-                disabled={selectedGroup.groupIndex === timeline.groups.length - 1}
-                aria-label="镜头后移"
-                onClick={() => moveGroupRange(selectedGroup.groupIndex, 1)}
-              >
-                <ArrowDown size={14} />镜头后移
-              </button>
-            </div>
-          )}
+          {writable && selectedGroup && groupOrderBlocks.blocks.length > 1 && (() => {
+            const selectedBlockIdx = groupOrderBlocks.blockIndexByGroup.get(selectedGroup.groupIndex) ?? 0;
+            return (
+              <div className="edit-keyboard-reorder" role="group" aria-label="调整整镜顺序">
+                <button
+                  type="button"
+                  disabled={selectedBlockIdx <= 0}
+                  aria-label="镜头前移"
+                  onClick={() => moveGroupRange(selectedGroup.groupIndex, -1)}
+                >
+                  <ArrowUp size={14} />镜头前移
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedBlockIdx >= groupOrderBlocks.blocks.length - 1}
+                  aria-label="镜头后移"
+                  onClick={() => moveGroupRange(selectedGroup.groupIndex, 1)}
+                >
+                  <ArrowDown size={14} />镜头后移
+                </button>
+              </div>
+            );
+          })()}
         </header>
 
         {selectedGroup && selectedGroup.subSegments.length > 1 && (
           <div className="edit-subseg-tabs" role="group" aria-label="展开连续镜头内的子段">
             {selectedGroup.subSegments.map((sub, idx) => (
               <button
-                key={sub.candidate.id}
+                key={sub.segmentKey}
                 type="button"
-                aria-pressed={sub.candidate.id === item.id}
+                aria-pressed={sub.segmentKey === selectedSub.segmentKey}
                 onClick={() => jumpToOutput(sub.outputStartMs, sub.candidate.id, false)}
               >
-                第 {idx + 1} 段 · {formatSecondsShort(sub.candidate.startMs)}–{formatSecondsShort(sub.candidate.endMs)} 秒
+                第 {idx + 1} 段 · {formatSecondsShort(sub.audioStartMs)}–{formatSecondsShort(sub.audioEndMs)} 秒
                 {sub.candidate.locked ? "（必留）" : ""}
               </button>
             ))}
@@ -1291,7 +1408,7 @@ function EditReviewBody({
           </small>
           {item.dialogue ? (
             <small className="edit-local-dialogue">
-              本地对白摘录（未授权不外发）：{item.dialogue}
+              {plan.semanticScope === "visual_and_dialogue" ? "对白摘录（仅发文字，未发原音）" : "本地对白摘录（未授权不外发）"}：{item.dialogue}
             </small>
           ) : item.audioState === "speech_unverified" && item.reason.includes("未附对白摘录") ? (
             <small className="edit-local-dialogue">
@@ -1457,7 +1574,7 @@ function EditReviewBody({
                 </small>
                 {item.dialogue && (
                   <small className="edit-local-dialogue">
-                    本地对白摘录（未授权不外发）：{item.dialogue}
+                    {plan.semanticScope === "visual_and_dialogue" ? "对白摘录（仅发文字，未发原音）" : "本地对白摘录（未授权不外发）"}：{item.dialogue}
                   </small>
                 )}
                 <nav>
@@ -1503,7 +1620,7 @@ function EditReviewBody({
       {old && (
         <div className="edit-history-banner" role="status">
           <span>
-            正在查看历史方案 v{plan.revision}（只读 · {formatDurationText(plan.durationMs)}），不对应当前成片。
+            正在查看历史方案 v{plan.revision}（只读 · {formatDurationText(timeline.totalDurationMs)}），不对应当前成片。
             {historicalDiff && (
               <> 相比当前第 {job.decision!.revision} 版（{formatDurationText(historicalDiff.fromMs)}）：
                 增加 {historicalDiff.added} 段、去掉 {historicalDiff.removed} 段。
@@ -1540,8 +1657,8 @@ function EditReviewBody({
           <div>
             <strong>
               {finishedVersionInfo.isOlderThanCurrent
-                ? `历史成片 · ${finishedVersionInfo.versionTag || formatDurationText(finishedMedia?.durationMs ?? plan.durationMs)}`
-                : `成片已就绪 · ${finishedVersionInfo.versionTag || formatDurationText(finishedMedia?.durationMs ?? plan.durationMs)}`}
+                ? `历史成片 · ${finishedVersionInfo.versionTag || formatDurationText(finishedMedia?.durationMs ?? timeline.totalDurationMs)}`
+                : `成片已就绪 · ${finishedVersionInfo.versionTag || formatDurationText(finishedMedia?.durationMs ?? timeline.totalDurationMs)}`}
             </strong>
             <small>
               {finishedVersionInfo.isOlderThanCurrent
@@ -1677,6 +1794,11 @@ function EditReviewBody({
           )}
         </div>
         <p className="edit-hero-removals">{removalSummary}</p>
+        {heroAssemblyFeedback && (
+          <small className="edit-summary-meta edit-assembly-note">
+            {heroAssemblyFeedback}
+          </small>
+        )}
         {stats.hasRepeatedCoverage && (
           <small className="edit-summary-meta">
             本版包含重复使用的原片区间；未用原片合计 {formatDurationText(stats.removedDurationMs)}。
@@ -1721,7 +1843,7 @@ function EditReviewBody({
         <EditProxyPlayer
           timeline={timeline}
           canvas={canvas}
-          versionKey={`${session.conversationId ?? ""}:${job.id}:${job.revision}:${plan.revision}:${plan.order.join(",")}`}
+          versionKey={`${session.conversationId ?? ""}:${job.id}:${job.revision}:${plan.revision}:${plan.order.join(",")}:${JSON.stringify(timeline.appliedAssembly ?? null)}:${canvas ? `${canvas.width}x${canvas.height}` : ""}`}
           seekRequest={seekRequest}
           inspectRequest={inspectRequest}
           onExitInspect={() => setInspectRequest(null)}
@@ -1764,24 +1886,25 @@ function EditReviewBody({
               ? timeline.groups.map(group => {
                   const isCurrent = selectedGroup?.groupIndex === group.groupIndex;
                   const firstSub = group.subSegments[0]!;
-                  const posterAt = firstSub.candidate.frameMs ?? firstSub.candidate.startMs;
+                  const posterAt = group.isSplitAV
+                    ? Math.floor((group.videoStartMs + group.videoEndMs) / 2)
+                    : (firstSub.candidate.frameMs ?? firstSub.candidate.startMs);
+                  const framingLabel = formatFramingPresetLabel(group.framing);
                   return (
                     <button
                       type="button"
-                      key={`g-${group.groupIndex}-${firstSub.candidate.id}`}
+                      key={`g-${group.groupIndex}-${firstSub.segmentKey}`}
                       className="edit-shot-chip"
+                      data-craft={group.craftKind || undefined}
                       aria-current={isCurrent ? "true" : undefined}
-                      aria-label={`播放第 ${group.groupIndex + 1} 镜，素材 ${group.sourceIndex}，${formatDurationText(group.durationMs)}`}
+                      aria-label={`播放第 ${group.groupIndex + 1} 镜，素材 ${group.sourceIndex}，${formatDurationText(group.durationMs)}${group.craftKind === "l_cut" ? `（承接素材 ${group.audioSourceIndex} 尾音）` : group.craftKind === "cover" ? `（覆盖素材 ${group.audioSourceIndex} 原声）` : ""}${framingLabel ? `，${framingLabel}` : ""}`}
                       style={{ flexGrow: Math.max(1000, group.durationMs) }}
-                      draggable={writable && timeline.groups.length > 1}
+                      draggable={writable && groupOrderBlocks.blocks.length > 1}
                       onDragStart={() => setDragOrderIndex(group.groupIndex)}
                       onDragOver={e => { if (writable && dragOrderIndex !== null) e.preventDefault(); }}
                       onDrop={() => {
                         if (writable && dragOrderIndex !== null && dragOrderIndex !== group.groupIndex) {
-                          const nextGroups = [...timeline.groups];
-                          const [moved] = nextGroups.splice(dragOrderIndex, 1);
-                          nextGroups.splice(group.groupIndex, 0, moved!);
-                          revise(nextGroups.flatMap(g => g.subSegments.map(s => s.candidate.id)));
+                          reorderByGroupBlocks(dragOrderIndex, group.groupIndex);
                         }
                         setDragOrderIndex(null);
                       }}
@@ -1789,16 +1912,26 @@ function EditReviewBody({
                     >
                       <img
                         className="edit-shot-thumb"
-                        src={`${blobUrl(group.source.previewBlobId, "poster")}?atMs=${posterAt}`}
+                        src={`${blobUrl(group.videoSource.previewBlobId, "poster")}?atMs=${posterAt}`}
                         alt=""
                         width={40}
                         height={28}
                         loading="lazy"
                       />
                       <span className="edit-shot-text">
-                        <strong>素材 {group.sourceIndex} · {formatDurationText(group.durationMs)}</strong>
+                        <strong>
+                          素材 {group.sourceIndex}
+                          {group.craftKind === "l_cut" ? " 提前切入" : group.craftKind === "cover" ? " 反应覆盖" : ""}
+                          {" · "}
+                          {formatDurationText(group.durationMs)}
+                        </strong>
                         <small>
-                          {group.subSegments.length > 1 ? `${group.subSegments.length} 段合并` : formatSecondsShort(group.sourceStartMs) + "–" + formatSecondsShort(group.sourceEndMs) + " 秒"}
+                          {group.isSplitAV
+                            ? `原声 素材 ${group.audioSourceIndex}（${formatSecondsShort(group.audioStartMs)}–${formatSecondsShort(group.audioEndMs)} 秒）`
+                            : group.subSegments.length > 1
+                              ? `${group.subSegments.length} 段合并`
+                              : formatSecondsShort(group.sourceStartMs) + "–" + formatSecondsShort(group.sourceEndMs) + " 秒"}
+                          {framingLabel ? ` · ${framingLabel}` : ""}
                           {group.hasLocked ? " · 必留" : ""}
                         </small>
                       </span>
@@ -1806,20 +1939,23 @@ function EditReviewBody({
                   );
                 })
               : timeline.subSegments.map(sub => {
-                  const isCurrent = selectedSub?.candidate.id === sub.candidate.id;
+                  const isCurrent = selectedSub?.segmentKey === sub.segmentKey;
                   return (
                     <button
                       type="button"
-                      key={sub.candidate.id}
+                      key={sub.segmentKey}
                       className="edit-shot-chip edit-sub-chip"
                       aria-current={isCurrent ? "true" : undefined}
-                      aria-label={`播放第 ${sub.orderIndex + 1} 段，${time(sub.candidate.startMs)} 至 ${time(sub.candidate.endMs)}`}
+                      aria-label={`播放第 ${sub.subIndex + 1} 段，${time(sub.audioStartMs)} 至 ${time(sub.audioEndMs)}`}
                       style={{ flexGrow: Math.max(500, sub.durationMs) }}
                       onClick={() => jumpToOutput(sub.outputStartMs, sub.candidate.id, false)}
                     >
                       <span className="edit-shot-text">
-                        <strong>{sub.orderIndex + 1}. 素材 {sub.sourceIndex}</strong>
-                        <small>{formatSecondsShort(sub.candidate.startMs)}–{formatSecondsShort(sub.candidate.endMs)} 秒</small>
+                        <strong>
+                          {sub.subIndex + 1}. 素材 {sub.videoSourceIndex}
+                          {sub.isSplitAV ? `（原声 ${sub.sourceIndex}）` : ""}
+                        </strong>
+                        <small>{formatSecondsShort(sub.videoStartMs)}–{formatSecondsShort(sub.videoEndMs)} 秒</small>
                       </span>
                     </button>
                   );
@@ -1898,13 +2034,13 @@ function EditReviewBody({
       {panelMode === "removed" && renderRemovedPanel()}
 
       {/* 次要说明与分析提示置于主操作之后，确保 390×844 首屏主播放器、进度条与审核入口不被长文案顶出视口 */}
-      {((summaryConsistent && readableSummary !== removalSummary) || job.mode === "highlights" || Boolean(plan.asrNote)) && (
+      {((summaryConsistent && Boolean(displayReadableSummary) && displayReadableSummary !== removalSummary) || job.mode === "highlights" || Boolean(displayAsrNote)) && (
         <div className="edit-secondary-notes">
-          {summaryConsistent && readableSummary !== removalSummary && !readableSummary.includes("新切点未经模型重新分析") && (
-            <p className="edit-hero-note">{readableSummary}</p>
+          {summaryConsistent && Boolean(displayReadableSummary) && displayReadableSummary !== removalSummary && !displayReadableSummary.includes("新切点未经模型重新分析") && (
+            <p className="edit-hero-note">{displayReadableSummary}</p>
           )}
-          {plan.asrNote && (
-            <p className="edit-hero-note" role="status">{plan.asrNote}</p>
+          {displayAsrNote && (
+            <p className="edit-hero-note" role="status">{displayAsrNote}</p>
           )}
           {job.mode === "highlights" && (
             <p className="edit-hero-note">{originInfo.highlightsNote}</p>
@@ -2073,7 +2209,7 @@ function EditReviewBody({
                 : "仅画面"}
           </summary>
           <p>
-            聊天已使用指令和附件信息。本次另发候选编号、时码、音轨状态、锁定情况和所选内容，用于建议取舍。
+            聊天已使用指令和附件信息。本次另发候选编号、时码{sendsCraftTimingSignals ? "（含语音边界与动作强度）" : ""}、音轨状态、锁定情况和所选内容，用于建议取舍。
             共 {last - first + 1} 项{job.mode === "highlights" ? ` · ${(last - first + 1) * 3} 张缩略图` : ""}。
           </p>
           {[...new Set(scopedConsentItems.map(c => c.slot))].map(slot => {
@@ -2165,7 +2301,7 @@ function EditReviewBody({
             </div>
           )}
           <p>
-            向 {job.model.providerId} · {job.model.modelId} 发送目标、时间位置和
+            向 {job.model.providerId} · {job.model.modelId} 发送目标、时间位置{sendsCraftTimingSignals ? "（含语音边界与动作强度）" : ""}和
             {job.mode === "speech"
               ? (range ? "范围内当前字幕文本" : "所有原片当前字幕文本")
               : effectiveContentScope === "visual_and_dialogue"
@@ -2215,7 +2351,7 @@ function EditReviewBody({
             <button type="button" className="edit-link-btn" onClick={() => setVerifyOpen(false)}>收起核对区</button>
           </header>
           <p className="edit-verify-summary">
-            预计成片 {formatDurationText(plan.durationMs)} · {timeline.groups.length} 个连续镜头
+            预计成片 {formatDurationText(timeline.totalDurationMs)} · {timeline.groups.length} 个连续镜头
             {canvasDisplay ? ` · ${canvasDisplay.shortLabel}` : ""} · {hasAudio ? "保留原声" : "无声原片"} · 不消耗生成额度
           </p>
           {tracks.length > 0 && (
@@ -2272,7 +2408,7 @@ function EditReviewBody({
                       ...(checked === consent ? { reviewed: true as const } : {}),
                     })}
                   >
-                    确认剪辑 · {formatDurationText(plan.durationMs)}
+                    确认剪辑 · {formatDurationText(timeline.totalDurationMs)}
                   </button>
                 )}
               </footer>
@@ -2295,7 +2431,7 @@ function EditReviewBody({
     return (
       <details className="frame-edits" data-ready={writable || undefined} open={job.state === "ready" || failed}>
         <summary>
-          剪辑建议 · 第 {plan.revision} 版 · {formatDurationText(plan.durationMs)}
+          剪辑建议 · 第 {plan.revision} 版 · {formatDurationText(timeline.totalDurationMs)}
           {old
             ? " · 历史"
             : job.state === "submitted"

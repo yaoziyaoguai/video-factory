@@ -6,12 +6,22 @@ import { checkCommandReceipt, emptyReferences, insertMessage, insertQueuedReques
 import { parseCreationState, recordWorkReviewConfirmation, requireWork, workInFlight, writeWorkState } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
 import { localChoices, sceneChoices, speechChoices, type EditChoices, type RequiredRanges } from "./edit-analysis.js";
-import { judgeSelection, type JudgeEdit } from "./edit-judgment.js";
+import { judgeSelection, reconcileCraftSummary, type JudgeEdit } from "./edit-judgment.js";
 import { speechSelection } from "./speech-selection.js";
+import {
+  compileEditPlan,
+  compiledPhysicalSegmentCount,
+  editOrderIntegrityIssue,
+  isEditAssemblyEmpty,
+  MAX_COMPILED_DURATION_MS,
+  MAX_PHYSICAL_SEGMENTS,
+  sameEditAssembly,
+} from "../../shared/agent/edit-assembly.js";
 import { captionRows, sentenceIssue } from "../../shared/agent/edit-captions.js";
 import { dependencyIssue, coverageFor, goalRequirements, risksFor } from "../../shared/agent/edit-evidence.js";
 import {
   batchSize,
+  editCanvas,
   HIGHLIGHTS_DIALOGUE_MAX_AUDIO_MS,
   HIGHLIGHTS_DIALOGUE_TOTAL_MAX_CHARS,
   highlightsDialogueRangeStats,
@@ -131,14 +141,29 @@ export class EditService {
     if (this.previews >= 2) throw new AgentError("QUEUE_FULL", "正在准备其他试听，请稍后再试。");
     this.previews++;
     try {
+      const itemMap = new Map(plan.items.map(c => [c.id, c]));
+      const audioSpanById = new Map<string, { slot: number; startMs: number; endMs: number }>();
+      if (!isEditAssemblyEmpty(plan.assembly)) {
+        const keptForJoin = plan.order.map(k => itemMap.get(k)).filter((c): c is EditCandidate => Boolean(c));
+        const compiled = compileEditPlan(job.sources, plan.items, plan.order, plan.assembly, editCanvas(job.sources, keptForJoin, plan.canvas ?? "auto"));
+        for (const seg of compiled.segments) {
+          const existing = audioSpanById.get(seg.candidateId);
+          if (existing && existing.slot === seg.audioSlot && existing.endMs === seg.audioStartMs) {
+            existing.endMs = seg.audioEndMs;
+          } else if (!existing) {
+            audioSpanById.set(seg.candidateId, { slot: seg.audioSlot, startMs: seg.audioStartMs, endMs: seg.audioEndMs });
+          }
+        }
+      }
       const inputs: string[] = [], filters: string[] = [];
       for (const [i, key] of plan.order.slice(right - 1, right + 1).entries()) {
-        const item = plan.items.find(c => c.id === key)!;
-        const source = job.sources[item.slot]!;
+        const item = itemMap.get(key)!;
+        const span = audioSpanById.get(key) ?? { slot: item.slot, startMs: item.startMs, endMs: item.endMs };
+        const source = job.sources[span.slot]!;
         if (!source.hasAudio) throw new AgentError("INVALID_INPUT", "接点有无声素材，请看原片核对。");
         const blob = this.production.blobs.get(scope.ownerId, source.previewBlobId);
-        const duration = Math.min(1000, item.endMs - item.startMs);
-        const at = i ? item.startMs : item.endMs - duration;
+        const duration = Math.min(1000, span.endMs - span.startMs);
+        const at = i ? span.startMs : span.endMs - duration;
         inputs.push("-protocol_whitelist","file,pipe","-ss",String(at/1000),"-t",String(duration/1000),"-i",this.production.blobs.filePath(blob.digest));
         filters.push(`[${i}:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,apad=whole_len=${duration*48},atrim=end_sample=${duration*48},asetpts=N/SR/TB[a${i}]`);
       }
@@ -219,6 +244,8 @@ export class EditService {
         ) throw stale();
         for (const source of job.sources) if (this.production.blobs.get(scope.ownerId, source.blobId).digest !== source.digest) throw stale();
       };
+      const isFullRange = !range || candidates.length === decision.items.length;
+      const allowAssembly = job.mode === "highlights" && contentScope === "visual_and_dialogue" && isFullRange;
       authorize();
       const choice = await judgeSelection(
         { ...job, targetMs: decision.budgetMs ?? job.targetMs },
@@ -242,11 +269,14 @@ export class EditService {
         },
         stage => { signal.throwIfAborted(); job.stage = stage; this.save(job, true); },
         signal,
-        job.mode === "highlights" ? { contentScope } : undefined,
+        job.mode === "highlights"
+          ? { contentScope, allowAssembly, canvasMode: decision.canvas ?? "auto" }
+          : undefined,
       );
       signal.throwIfAborted();
       if (range && candidates.length < decision.items.length) {
-        // 选中区间以外的镜头不发送、不重新排序，也不因模型只收到一批就被删除。
+        // 选中区间以外的镜头不发送、不重新排序，也不因模型只收到一批就被删除；局部授权不产出不继承 assembly。
+        delete choice.assembly;
         const covered = new Set(candidates.map(c => c.id));
         const order = decision.order.filter(id => !covered.has(id));
         const first = decision.order.findIndex(id => covered.has(id));
@@ -272,9 +302,20 @@ export class EditService {
           || consent.captions.some(ref => getArtifactRow(this.db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)
         ) throw stale();
         // 队列行只存进度。必须以获准的不可变决定为基准升版，不能把异步结果另建为 v1。
+        const orderIssue = editOrderIntegrityIssue(job.sources, choice.items, choice.order);
+        if (orderIssue) throw new AgentError("INVALID_INPUT", orderIssue);
         const byId = new Map(choice.items.map(c => [c.id, c]));
         const kept = choice.order.map(id => byId.get(id)!);
-        const issue = selectionIssue(kept, kept.reduce((ms,c)=>ms+c.endMs-c.startMs,0), decision.budgetMs ?? job.targetMs)
+        const compiled = compileEditPlan(
+          job.sources,
+          choice.items,
+          choice.order,
+          allowAssembly ? choice.assembly : undefined,
+          editCanvas(job.sources, kept, decision.canvas ?? "auto"),
+        );
+        const issue = selectionIssue(kept, compiled.totalDurationMs, decision.budgetMs ?? job.targetMs)
+          ?? (compiledPhysicalSegmentCount(compiled.segments) > MAX_PHYSICAL_SEGMENTS ? "合并后超过 24 段上限，请减少剪点或改选。" : null)
+          ?? (compiled.totalDurationMs > MAX_COMPILED_DURATION_MS ? "成片超过 120 秒上限，请改选。" : null)
           ?? sentenceIssue(choice.items, choice.order) ?? dependencyIssue(choice.items, choice.order);
         if (issue) throw new AgentError("INVALID_INPUT", issue);
         job.decision = decision;
@@ -487,7 +528,10 @@ export class EditService {
     const binding: CreationBinding = { workId: work.id, groupId: group.id, itemId: item.id, purpose: "draft", reviewInputs: [],
       inputSources: job.sources.map(({ ref }) => ({ kind: "artifact_revision", ...ref, digest: scopedRevision(db, scope, ref).row.digest })) };
     const byId = new Map(choice.items.map(c => [c.id, c]));
-    const durationMs = choice.order.reduce((sum, id) => { const c = byId.get(id)!; return sum + c.endMs - c.startMs; }, 0);
+    if (choice.order.length > 0) {
+      const orderIssue = editOrderIntegrityIssue(job.sources, choice.items, choice.order);
+      if (orderIssue) throw new AgentError("INVALID_INPUT", orderIssue);
+    }
     const version = previous ? previous.revision + 1 : 1;
     const head = getArtifactRow(db, scope.ownerId, artifactId)!;
     if (!head || head.work_id !== work.id) throw stale();
@@ -507,7 +551,6 @@ export class EditService {
       ...candidate,
       reason: formatCandidateIdsInText(candidate.reason, choice.items),
     }));
-    const readableSummary = formatCandidateIdsInText(choice.summary, readableItems);
     const keptForText = choice.order.map(id => byId.get(id)).filter((c): c is EditCandidate => Boolean(c));
     const removalSummary = summarizeRemovals(job.sources, keptForText);
     const semanticScope = job.mode === "highlights"
@@ -515,11 +558,31 @@ export class EditService {
         ? (choice.semanticScope ?? previous?.semanticScope ?? "visual_only")
         : (choice.semanticScope ?? "none"))
       : choice.semanticScope;
+    const effectiveCanvas = choice.canvas ?? previous?.canvas ?? "auto" as const;
+    const allowAssembly = job.mode === "highlights"
+      && semanticScope === "visual_and_dialogue"
+      && choice.semantic === true
+      && !isEditAssemblyEmpty(choice.assembly);
+    const compiled = compileEditPlan(
+      job.sources,
+      readableItems,
+      choice.order,
+      allowAssembly ? choice.assembly : undefined,
+      editCanvas(job.sources, keptForText, effectiveCanvas),
+    );
+    const durationMs = compiled.totalDurationMs;
+    const appliedAssembly = allowAssembly ? compiled.appliedAssembly : undefined;
+    let readableSummary = formatCandidateIdsInText(choice.summary, readableItems);
+    if (allowAssembly && !sameEditAssembly(choice.assembly, appliedAssembly)) {
+      readableSummary = reconcileCraftSummary(readableSummary, appliedAssembly, { droppedCraft: true });
+    }
     const asrStatus = choice.asrStatus ?? previous?.asrStatus;
     const asrNote = choice.asrNote ?? previous?.asrNote;
-    const decision = { ...choice, items: readableItems, summary: readableSummary, durationMs, revision: version, captions,
-      canvas: choice.canvas ?? previous?.canvas ?? "auto" as const,
+    const { assembly: _droppedRawAssembly, ...choiceWithoutAssembly } = choice;
+    const decision = { ...choiceWithoutAssembly, items: readableItems, summary: readableSummary, durationMs, revision: version, captions,
+      canvas: effectiveCanvas,
       variant: choice.variant ?? "custom" as const, budgetMs: choice.budgetMs ?? previous?.budgetMs ?? job.targetMs,
+      ...(appliedAssembly ? { assembly: appliedAssembly } : {}),
       ...(semanticScope ? { semanticScope } : {}),
       ...(asrStatus ? { asrStatus } : {}),
       ...(asrNote ? { asrNote } : {}),
@@ -564,6 +627,26 @@ export class EditService {
       if (tracks.length !== body.captions.length || tracks.some((track, i) => body.captions[i]!.artifactId !== track.artifactId)) throw stale();
       const plan = job.decision;
       if (canonicalJson(body.captions) !== canonicalJson(tracks)) throw stale();
+      const orderIssue = editOrderIntegrityIssue(job.sources, plan.items, plan.order);
+      if (orderIssue) throw new AgentError("STALE_REVISION", orderIssue);
+      const planById = new Map(plan.items.map(item => [item.id, item]));
+      const planKept = plan.order.map(itemId => planById.get(itemId)!);
+      const compiledConfirm = compileEditPlan(
+        job.sources,
+        plan.items,
+        plan.order,
+        plan.assembly,
+        editCanvas(job.sources, planKept, plan.canvas ?? "auto"),
+      );
+      if (compiledConfirm.totalDurationMs !== plan.durationMs || !sameEditAssembly(compiledConfirm.appliedAssembly, plan.assembly)) {
+        throw new AgentError("STALE_REVISION", "冻结选段的声画方案或时长与当前编译结果不一致，请刷新重新核对后再确认。");
+      }
+      if (compiledPhysicalSegmentCount(compiledConfirm.segments) > MAX_PHYSICAL_SEGMENTS) {
+        throw new AgentError("INVALID_INPUT", "相邻区间合并后超过 24 段上限，请减少剪点后再确认。");
+      }
+      if (compiledConfirm.totalDurationMs > Math.min(plan.budgetMs ?? job.targetMs, MAX_COMPILED_DURATION_MS)) {
+        throw new AgentError("INVALID_INPUT", "成片时长超过本版上限，请改选后再确认。");
+      }
       const projected = this.projected(scope, job, plan.captions, plan.items);
       const problem = sentenceIssue(projected, plan.order) ?? dependencyIssue(projected, plan.order);
       if (problem) throw new AgentError("INVALID_INPUT", problem);
@@ -750,6 +833,9 @@ export class EditService {
             ...(sourceDecision.semanticScope ? { semanticScope: sourceDecision.semanticScope } : {}),
             ...(sourceDecision.asrStatus ? { asrStatus: sourceDecision.asrStatus } : {}),
             ...(sourceDecision.asrNote ? { asrNote: sourceDecision.asrNote } : {}),
+            ...(sourceDecision.semantic && sourceDecision.semanticScope === "visual_and_dialogue" && sourceDecision.assembly
+              ? { assembly: structuredClone(sourceDecision.assembly) }
+              : {}),
             ...(sourceDecision.complete ? { complete: structuredClone(sourceDecision.complete) } : {}),
             ...(sourceDecision.coverage ? { coverage: structuredClone(sourceDecision.coverage) } : {}),
           },
@@ -811,6 +897,9 @@ export class EditService {
             canvas: body.canvas,
             semantic: decision.semantic,
             ...(decision.semanticScope ? { semanticScope: decision.semanticScope } : {}),
+            ...(decision.semantic && decision.semanticScope === "visual_and_dialogue" && decision.assembly
+              ? { assembly: decision.assembly }
+              : {}),
             ...(decision.complete ? { complete: decision.complete } : {}),
           }, body.captions, null);
         } else if (body.action === "choose" && body.variant === "refresh" && job.mode !== "speech") {
@@ -824,6 +913,9 @@ export class EditService {
             ...base,
             semantic: decision.semantic,
             ...(decision.semanticScope ? { semanticScope: decision.semanticScope } : {}),
+            ...(decision.semantic && decision.semanticScope === "visual_and_dialogue" && decision.assembly
+              ? { assembly: decision.assembly }
+              : {}),
             canvas: decision.canvas ?? "auto",
             variant: "custom",
             budgetMs: decision.budgetMs ?? job.targetMs,
@@ -881,6 +973,9 @@ export class EditService {
             order: decision.order,
             semantic: decision.semantic,
             ...(decision.semanticScope ? { semanticScope: decision.semanticScope } : {}),
+            ...(decision.semantic && decision.semanticScope === "visual_and_dialogue" && decision.assembly
+              ? { assembly: decision.assembly }
+              : {}),
             summary: "已重开建议，请重新核对并确认。",
             ...(decision.complete ? { complete: decision.complete } : {}),
           }, decision.captions, null);
@@ -898,7 +993,7 @@ export class EditService {
         const hadDialogueChars = item.dialogue?.trim().length ?? 0;
         const hadSpeechAudio = hadDialogueText || item.audioState === "speech" || item.audioState === "speech_unverified";
         const part = (startMs: number, endMs: number) => {
-          const { dialogue: _hadDialogue, modelRecommended: _rec, ...rest } = item;
+          const { dialogue: _hadDialogue, modelRecommended: _rec, craftSignals: _staleSignals, ...rest } = item;
           return {
             ...rest,
             ...(hadSpeechAudio ? {
