@@ -232,6 +232,41 @@ class FakeUiDriver:
             self._leave()
 
 
+class FlowVideoDurationTests(unittest.TestCase):
+    def test_duration_is_frozen_across_quote_submit_and_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            driver = FakeUiDriver(root / "unused.mp4", root / "unused.wav")
+            driver.submit_handler = lambda req: api.UiTaskResult(state="submitted", task_id=f"ui-{req.attempt_id}")
+            driver.query_handler = lambda req: api.UiTaskResult(state="submitted", task_id=req.task_id)
+            service = api.FlowBrowserApiService(
+                ledger=TaskLedger(root / "tasks.db"), driver=driver, media_root=root / "media",
+                clock=lambda: "2026-12-03T17:50:00Z",
+            )
+            params = {"aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"}
+            body = {"channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "河面上的纸船", "outputCount": 1}
+            for duration in (5, 14, 16, 20, 120, 0, True, "15", 15.0, None):
+                with self.subTest(duration=duration), self.assertRaises(api.ApiHttpError) as err:
+                    service.handle_quote({**body, "parameters": {**params, "durationSeconds": duration}})
+                invalid = type(duration) is not int or duration <= 0
+                self.assertEqual((err.exception.status, err.exception.code, err.exception.not_submitted),
+                                 (400, "INVALID_INPUT", True) if invalid else (422, "CAPABILITY_UNAVAILABLE", True))
+            self.assertFalse(driver.quote_calls)
+            for duration in (15, 8):
+                request = {**body, "parameters": {**params, "durationSeconds": duration}}
+                _, quote = service.handle_quote(request)
+                self.assertEqual(quote["parameters"]["durationSeconds"], duration)
+                task = {**request, "attemptId": f"duration-{duration}", "quoteId": quote["quoteId"],
+                        "unit": quote["unit"], "maxCredits": quote["credits"]}
+                self.assertEqual(service.handle_create_task(task)[0], 202)
+                self.assertEqual(service.handle_create_task(task)[0], 200)
+                with self.assertRaises(api.ApiHttpError) as conflict:
+                    service.handle_create_task({**task, "parameters": {**params, "durationSeconds": 8 if duration == 15 else 15}})
+                self.assertEqual(conflict.exception.code, "CONFLICT")
+            for calls in (driver.quote_calls, driver.submit_calls, driver.query_calls):
+                self.assertEqual([r.parameters["durationSeconds"] for r in calls], [15, 8])
+
+
 class FlowLegacyBillingTests(unittest.TestCase):
     def test_terminal_get_preserves_legacy_ledger_bytes(self) -> None:
         # 纸帆船成功单的费用字段；旧 staged 恢复只留下了生成前余额。
@@ -369,7 +404,7 @@ class FlowBrowserApiTests(unittest.TestCase):
             self.assertEqual(json.loads(resp.read())["code"], "INVALID_INPUT")
             self.assertEqual(resp.getheader("Connection"), "close")
 
-    def test_video_duration_fixed_eight_seconds(self) -> None:
+    def test_video_duration_single_shot_and_legacy(self) -> None:
         def video_body(duration: Any) -> dict[str, Any]:
             return {
                 "channel": "flow_video",
@@ -379,8 +414,8 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "outputCount": 1,
             }
 
-        # 合法整数但页面不提供（含 5 秒）-> 422 CAPABILITY_UNAVAILABLE，零驱动调用
-        for duration in (5, 10, 7):
+        # 单镜契约以外的正整数在驱动调用前拒绝。
+        for duration in (5, 10, 7, 14, 16):
             status, _, raw = uds_request(self.socket_path, "POST", "/quote", video_body(duration))
             self.assertEqual(status, 422, msg=f"durationSeconds={duration!r}")
             err = json.loads(raw)
@@ -415,11 +450,11 @@ class FlowBrowserApiTests(unittest.TestCase):
         self.assertIs(err["notSubmitted"], True)
         self.assertEqual(len(self.driver.submit_calls), 0)
 
-        # 8 秒正例照常核价
-        status, _, raw = uds_request(self.socket_path, "POST", "/quote", video_body(8))
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(raw)["parameters"]["durationSeconds"], 8)
-        self.assertEqual(len(self.driver.quote_calls), 1)
+        for duration in (15, 8):
+            status, _, raw = uds_request(self.socket_path, "POST", "/quote", video_body(duration))
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["parameters"]["durationSeconds"], duration)
+        self.assertEqual(len(self.driver.quote_calls), 2)
 
     def test_unpriced_music_requires_explicit_null_and_single_use(self) -> None:
         request = {"channel": "flow_music", "modelId": "flow-lyria", "prompt": "Sunrise",
@@ -1106,7 +1141,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                     "ok": True,
                     "has_document": True,
                     "address_url": ui_mod.PRODUCTION_CHANNEL_URLS["flow_video"],
-                    "texts": ["Model: Omni Flash 1.2", "1 output", f"Balance: {page_state['video_balance']}"],
+                    "texts": ["Model: Omni Flash 1.2", "1 output", "8s", f"Balance: {page_state['video_balance']}"],
                     "controls": controls,
                     "cards": cards,
                     "file_dialogs": [],

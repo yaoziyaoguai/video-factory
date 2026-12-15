@@ -1,0 +1,112 @@
+// 仅用于已有 Flow 原片生成后的后续回合：按真实用户消息判定是否存在明确剪辑/合并指令。
+// 整句先拦疑问/进度/否定/延后/转述，再要求正向分句在句首祈使位首尾闭合（fail closed）。
+
+const QUOTED_SPAN = /“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|《[^《》]*》|"[^"\n]*"|`[^`\n]*`|(?<![a-z0-9])'[^'\n]*'(?![a-z0-9])/gi;
+
+const ZH_QUESTION_OR_STATUS = /(?:吗|(?<![这那怎什多])么(?=$|[\s,。!;；])|呢(?=$|[\s,。!;；])|好不好|行不行|能不能|可不可以|会不会|要不要|是否|怎么|如何|怎样|为什么|为何|啥时候|几时|还是|进度|多久|多长时间|多少(?:时间|钱|积分|点)?|(?:要|需|需要)几(?:分钟|秒钟?)|(?:好|完|成|成功|出来|结束|出片|渲染)了?没(?:有)?|没(?:有)?(?=$|[\s,。!;；]))/;
+
+const ZH_EDIT_TARGET = "(?:剪辑|剪合|重剪|混剪|粗剪|精剪|裁剪|裁切|裁短|截取|合并|合拼|拼接|拼起来|拼成|合成|成片|动手|渲染|导出|做|弄|搞|执行|进行|处理|操作|剪(?!掉(?:原声|声音|音频|人声|对白|旁白|配乐|音乐))|裁|拼|动(?:原片|视频|素材|它))";
+const ZH_EDIT_NEGATION = new RegExp(
+  `(?:(?:别|不要|不用|不必|无须|无需|勿|不能|不可|不可以|暂不|先不|还不|不准|禁止|停止|取消|放弃|撤回)(?:再|去|给我?|帮我?|直接|自动|现在|立刻|马上|擅自|继续)?|(?:先|暂|暂时|还|目前|现在)不(?:再|去)?)${ZH_EDIT_TARGET}`
+  + `|(?:^|[,。!?;；\\s])不(?:剪|剪辑|合并|合拼|拼接|拼起来|拼成|合成|重剪|做)(?:了|吧|哈|呀|啊|$|[,。!?;；\\s])`
+  + `|(?:(?:别|不要|不用|不必|无须|无需|勿|不能|不可|暂不|先不|还不|不准|禁止)\\s*(?:把|将)|没(?:有)?(?:说|让|叫|要|打算|准备))[^,。!?;；\\n]{0,20}(?:剪|剪辑|裁|裁剪|裁切|裁短|截|截取|合并|合拼|拼接|拼|合成|成片|重剪|混剪|接在一起|连在一起)`,
+);
+
+const ZH_DEFER_OR_CONDITION = /(?:等[^,。!?;；\n]{0,14}(?:再|才|就|后)|等(?:我|用户)?(?:确认|看完|看过|同意|回复|说)|暂缓|暂停|先停(?:一?下|住)?|稍后|回头|晚点|过会|过一会儿|等会|等一下|待会|待会儿|改天|下次|以后再|之后再|后面再|看完再|看过再|确认后再|满意后再|再说|再决定|再定|(?:先|只|仅)(?:看看|看一?下|预览|观望|保留原片|放着)|如果|要是|假如|倘若|万一|假设|一旦|若(?:是|有|能|需要|满意|效果)|(?<!别|不要|不用|不必|无须|无需|勿|不)(?:先|重新|再)生成[^,。!?;；\n]{0,18}(?:后|完|了)?再?(?:剪|合|拼|裁))/;
+
+const ZH_META_OR_REPORTED = /(?:讲解|解释|说明一下|介绍(?:一下)?|教我?|演示|举例|分析一下|讨论|探讨|聊聊|说说|咨询|了解一下|适合|值得|(?:给|提|出)(?:我)?(?:个|一份|点|些|一下)?[^,。!?;；\n]{0,8}(?:建议|方案|提议|思路|想法)|写(?:个|一份|一段)?[^,。!?;；\n]{0,10}(?:脚本|文案|教程|指南|方案|说明|步骤)|计划|打算|考虑|纠结|转述|原话是|(?:^|[,。!?;；\s])(?:(?:他|她|他们|她们|别人|同事|老板|客户|朋友|导演|产品|文档里?|系统里?|上面|前面)(?:刚才|刚刚|之前|上次|上轮|有|曾)?|(?:你|我)(?:刚才|刚刚|之前|上次|上轮))(?:说|提到|提过|写着|写道|让|叫|建议|要求))/;
+
+const EN_DISQUALIFIER = /(?:^|[.!?;,\n]\s*)(?:how|what|why|when|where|which|who|can|could|would|should|shall|will|is|are|do|does|did|may|has|have)\b|\b(?:status|progress|update|finished|done|ready|how\s+long|eta|pause|postpone|defer|wait|not\s+now|not\s+yet|if|unless|whether|when(?:ever)?|once|until|later|maybe|perhaps|might|suppose|assuming|in\s+case|explain|describe|tutorial|guide|suggest|propose|proposal|recommend|discuss|brainstorm|plan(?:ning)?\s+to|thinking\s+(?:of|about)|considering|preview\s+only|only\s+preview|just\s+(?:preview|watch|check)|leave\s+(?:them|it)\s+as\s+is)\b|\b(?:he|she|they|someone|boss|client|colleague|you)\s+(?:said|told|asked|mentioned|wrote|suggested)\b|\balready\s+(?:merged|edited|cut|trimmed|spliced|stitched|combined)\b|\b(?:don'?t|do\s+not|never|not|no|avoid|skip|stop|cancel|hold\s+off(?:\s+on)?|without)\b[^,.;!?\n]{0,28}\b(?:edit|edits|editing|cut|cuts|cutting|trim|trimming|merge|merging|splice|splicing|stitch|stitching|concat(?:enate|enating)?|combine|combining|render|rendering|recut|re-?edit|assemble|do)\b/i;
+
+// 句首有界线性剥离：无嵌套量词，保证所有正向句型锚定在句首祈使位并首尾闭合。
+const ZH_LEAD_TOKEN = /^(?:好|好的|行|可以|ok|嗯|那|那就|现在|直接|立刻|马上|麻烦|请你?|帮我?|给我?|我要|我想|就|来|去|继续|开始|动手|重新|自动|只|仅)[\s、]*/i;
+const ZH_METHOD_LEAD = /^按(?:照)?(?:(?:原|这个|原定)?(?:目标|顺序|方案|要求|时间|时长)|(?:你|刚才|上面)(?:刚才)?说的)[\s、]*/;
+const ZH_CLIP_NOUN = "(?:(?:原片|素材|视频|镜头|片段)(?:\\s*\\d+)?|它们)";
+const ZH_CLIP_OBJ = `(?:(?:这|那)?(?:几|两|多|全部|所有)?(?:条|段|镜|个)?(?:已有|现有)?${ZH_CLIP_NOUN}|(?:这|那)(?:几|两|多)?(?:条|段|镜|个))`;
+const ZH_USE_LEAD = new RegExp(`^用(?:已有|现有|刚才|之前|这|那)?的?(?:几|两|多)?(?:条|段|镜|个)?${ZH_CLIP_NOUN}[\\s、]*`);
+const ZH_TOPIC_LEAD = new RegExp(`^${ZH_CLIP_OBJ}(?:(?:和|与|跟)${ZH_CLIP_OBJ})?[\\s、]*`);
+const ZH_POST_TOPIC_ADV = /^(?:直接|现在|一起|全部|都|重新|自动|开始|动手)[\s、]*/;
+
+function stripZhLead(input: string): string {
+  let current = input;
+  for (let i = 0; i < 4; i++) {
+    const next = current.replace(ZH_LEAD_TOKEN, "");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function stripZhMethodOrTopic(input: string): string {
+  let current = input.replace(ZH_METHOD_LEAD, "");
+  current = current.replace(ZH_USE_LEAD, "");
+  if (current === input) current = current.replace(ZH_TOPIC_LEAD, "");
+  return current.replace(ZH_POST_TOPIC_ADV, "");
+}
+
+const ZH_END = "(?:一下|一剪|一拼)?(?:吧|了|就行|即可|就好|哈|呀|啊)?$";
+const ZH_DURATION = "\\d+(?:\\.\\d+)?\\s*(?:秒钟?|s|分钟?|帧)";
+const ZH_RESULT_BODY = `(?:(?:一个|一条|一段|完整|最终|新的)?的?\\s*${ZH_DURATION}\\s*的?\\s*(?:视频|短片|成片|版本|片子)?|(?:一个|一条|一段|完整|最终)?的?(?:视频|短片|成片|版本))`;
+const ZH_RESULT_COMPLEMENT = `(?:(?:成|为|到|个|条|段|一个|一条|一段)\\s*${ZH_RESULT_BODY}|(?:出(?:来)?|个|条|段|一个|一条|一段)\\s*${ZH_DURATION}|${ZH_DURATION})`;
+const ZH_CUT_PART = `(?:(?:第?[一二三四五六七八\\d]+[段镜条个]|原片\\s*\\d+)的?)?(?:(?:片头|片尾|开头|结尾|前|后|最后|最前)\\s*(?:${ZH_DURATION})?|${ZH_DURATION})`;
+
+const ZH_DIRECT_ACTION = new RegExp(
+  `^(?:合并|合拼|拼接|重新合并|重新拼接|重新合成|剪辑|重剪|重新剪辑?|混剪|粗剪|精剪|剪合|裁剪|裁切|剪)(?:\\s*${ZH_CLIP_OBJ})?(?:\\s*(?:起来|在一起|到一起|好|出(?:来)?|${ZH_RESULT_COMPLEMENT}))?\\s*${ZH_END}`
+  + `|^(?:拼|合|连|串|接)(?:起来|在一起|到一起|成\\s*${ZH_RESULT_BODY})\\s*${ZH_END}`
+  + `|^(?:剪|裁|截)(?:成|到)\\s*${ZH_RESULT_BODY}\\s*${ZH_END}`
+  + `|^裁短(?:到?\\s*${ZH_DURATION})?\\s*${ZH_END}`
+  + `|^合成\\s*${ZH_RESULT_BODY}\\s*${ZH_END}`
+  + `|^(?:剪掉|剪去|裁掉|裁去|截掉|截取|去掉|删掉)\\s*${ZH_CUT_PART}\\s*(?:并?保留原声)?\\s*${ZH_END}`,
+  "i",
+);
+
+const ZH_BA_ACTION = new RegExp(
+  `^(?:把|将)[^,。!?;；\\n]{1,24}(?:`
+  + `(?:合并|合拼|拼接|重新合并|重新拼接|剪辑|重剪|裁剪|裁切|合成)(?:\\s*(?:起来|在一起|到一起|好|出(?:来)?|${ZH_RESULT_COMPLEMENT}))?`
+  + `|(?:拼|合|连|串|接|剪|裁)\\s*(?:起来|在一起|到一起|好|出(?:来)?|${ZH_RESULT_COMPLEMENT})`
+  + `|(?:剪掉|剪去|裁掉|裁去|截掉|截取|裁短)`
+  + `)\\s*${ZH_END}`
+  + `|^(?:把|将)[^,。!?;；\\n]{0,16}(?:片头|片尾|开头|结尾|前|后|最后|最前|${ZH_DURATION})[^,。!?;；\\n]{0,6}(?:去掉|删掉)\\s*${ZH_END}`,
+  "i",
+);
+
+const ZH_SEGMENT_REF = "(?:第?[一二三四五六七八\\d]+[段镜条个]|原片\\s*\\d+|前一条|后一条|上一条|下一条)";
+const ZH_TIME_RANGE = `(?:(?:前|后|开头|结尾|最后)?\\s*${ZH_DURATION}|\\d+(?:\\.\\d+)?\\s*[-–~到至]\\s*${ZH_DURATION})`;
+const ZH_SEG_FIRST = `(?:${ZH_SEGMENT_REF}\\s*(?:保留|留|取|截|截取|裁|要|用)\\s*(?:全长|全部|完整|${ZH_TIME_RANGE})|(?:保留|留|取|截|截取|裁|要|用)\\s*${ZH_SEGMENT_REF}\\s*(?:全长|全部|完整|${ZH_TIME_RANGE}))`;
+const ZH_SEG_NEXT = `${ZH_SEGMENT_REF}\\s*(?:保留|留|取|截|截取|裁|要|用)?\\s*(?:全长|全部|完整|${ZH_TIME_RANGE})`;
+const ZH_RANGE_TAIL = `(?:[\\s,]*(?:并?保留原声|保留原音|静音|无声|合并|拼起来|(?:合并|拼)成\\s*${ZH_DURATION}))?\\s*${ZH_END}`;
+const ZH_RANGE_SPLICE = new RegExp(
+  `^${ZH_SEG_FIRST}[\\s,、+]*(?:再接|接着|接|拼|连|合|然后|再)?[\\s,、+]*${ZH_SEG_NEXT}${ZH_RANGE_TAIL}`
+  + `|^(?:保留|留|取|截取|截出|裁出)\\s*(?:${ZH_SEGMENT_REF}|这[条段镜]|视频)?\\s*(?:(?:前|后|最后|开头|结尾)\\s*${ZH_DURATION}|\\d+(?:\\.\\d+)?\\s*[-–~到至]\\s*${ZH_DURATION})${ZH_RANGE_TAIL}`,
+  "i",
+);
+
+const EN_DIRECT_CLAUSE = /^(?:(?:please|ok(?:ay)?|yes|now|go\s+ahead(?:\s+and)?|let'?s|just|only|kindly|help\s+me(?:\s+to)?|i\s+want(?:\s+you)?\s+to)\s+){0,3}(?:use\s+[^,.;!?\n]{1,36}\s+to\s+)?(?:merge|combine|stitch|splice|concat(?:enate)?|trim|cut|recut|re-?edit|edit|assemble)(?:$|\s+(?:the|these|those|both|all|them|it|into|to|together|out|off|from|first|last|intro|outro|clips?|shots?|videos?|existing|original|\d))/i;
+const EN_RANGE_SPLICE = /^(?:(?:please|ok(?:ay)?|now|just|let'?s)\s+){0,2}keep\b[^.;!?\n]{0,36}\b\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds?)\b[^.;!?\n]{0,36}\b(?:and|then|plus)\b[^.;!?\n]{0,36}\b(?:clip|shot|segment|part|first|second|\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds?))\b/i;
+
+export function hasExplicitFlowEditInstruction(text: string): boolean {
+  const normalized = text.normalize("NFKC").trim();
+  if (!normalized) return false;
+  const cleaned = normalized.replace(QUOTED_SPAN, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned || cleaned.includes("?")) return false;
+  if (
+    ZH_QUESTION_OR_STATUS.test(cleaned)
+    || ZH_EDIT_NEGATION.test(cleaned)
+    || ZH_DEFER_OR_CONDITION.test(cleaned)
+    || ZH_META_OR_REPORTED.test(cleaned)
+    || EN_DISQUALIFIER.test(cleaned)
+  ) {
+    return false;
+  }
+  const sentences = cleaned.split(/(?:[。!?;；\n]+|\.(?!\d))/).map(part => part.trim()).filter(Boolean);
+  if (sentences.some(sentence => ZH_RANGE_SPLICE.test(stripZhLead(sentence)) || EN_RANGE_SPLICE.test(sentence))) {
+    return true;
+  }
+  const clauses = sentences.flatMap(sentence => sentence.split(/[,]+/)).map(part => part.trim()).filter(Boolean);
+  return clauses.some(clause => {
+    const lead = stripZhLead(clause);
+    return ZH_BA_ACTION.test(lead)
+      || ZH_DIRECT_ACTION.test(stripZhMethodOrTopic(lead))
+      || EN_DIRECT_CLAUSE.test(clause);
+  });
+}

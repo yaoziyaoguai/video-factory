@@ -1771,16 +1771,17 @@ export function normalizeOperationInputs(
       cutClock(frozenParameters.segments, frozenParameters.fps);
     if (timelineParameters) {
       // 视频裁切必须落在源文件真实时长内；图片只接受实际可解码的图片。
+      const seconds = (ms: number) => `${(ms / 1000).toFixed(ms % 100 === 0 ? 1 : 3)}s`;
       for (const segment of timelineParameters.segments) {
         if (segment.kind !== "video") continue;
         const available = durations[segment.inputSlot] ?? 0;
         if (available < segment.startMs + segment.durationMs) {
-          throw new AgentError("INVALID_INPUT", `片段从 ${(segment.startMs / 1000).toFixed(1)}s 起取 ${(segment.durationMs / 1000).toFixed(1)}s，超出该视频可用时长 ${(available / 1000).toFixed(1)}s。`);
+          throw new AgentError("INVALID_INPUT", `片段从 ${seconds(segment.startMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(available)}。`);
         }
         if (mixedParameters && "pictureSource" in segment && segment.pictureSource) {
           const picAvailable = durations[segment.pictureSource.inputSlot] ?? 0;
           if (picAvailable < segment.pictureSource.startMs + segment.durationMs) {
-            throw new AgentError("INVALID_INPUT", `覆盖画面从 ${(segment.pictureSource.startMs / 1000).toFixed(1)}s 起取 ${(segment.durationMs / 1000).toFixed(1)}s，超出该视频可用时长 ${(picAvailable / 1000).toFixed(1)}s。`);
+            throw new AgentError("INVALID_INPUT", `覆盖画面从 ${seconds(segment.pictureSource.startMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(picAvailable)}。`);
           }
         }
       }

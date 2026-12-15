@@ -30,6 +30,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -68,6 +69,7 @@ from scripts.flow_browser_p0 import (  # noqa: E402
 )
 from scripts.ultra_media_common import (  # noqa: E402
     MediaValidationError,
+    sha256_file,
     verify_media_file,
 )
 
@@ -293,14 +295,13 @@ _TRIGGER_MODE_SUMMARY_RE = re.compile(
     r"(?:视频|图片|video|image|720p|360p|16:9|9:16).*(?:x[1-8]\b|\d+\s*(?:秒|s\b))",
     re.IGNORECASE,
 )
-_DURATION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:时长|duration)\s*[:：]?\s*(\d{1,2})\s*(?:秒|s\b)", re.IGNORECASE),
-    re.compile(r"(?:·|\b)(\d{1,2})\s*(?:秒|s)(?:\s*x[1-8]\b|\b)", re.IGNORECASE),
-    re.compile(r"^\s*(\d{1,2})\s*(?:秒|s)\s*$", re.IGNORECASE),
+_DURATION_TEXT_RE = re.compile(
+    r"(?:(?:时长|duration)\s*[:：]?\s*)?(\d{1,2})\s*(?:秒|s|secs?|seconds?)"
+    r"(?:\s*(?:生成将消耗|(?:this )?generation will cost)\b.*)?",
+    re.IGNORECASE,
 )
 _DURATION_RADIO_NAME_RE = re.compile(r"^\d+\s*(?:秒|s|sec|secs|seconds?)$", re.IGNORECASE)
-_OMNI12_DURATION_LABEL_RE = re.compile(r"(?<!视频)时长|(?<!video\s)\bduration\b", re.IGNORECASE)
-_OMNI12_EIGHT_SEC_RE = re.compile(r"(?<!\d)8\s*(?:秒|(?:s|sec|seconds?)(?![a-z]))", re.IGNORECASE)
+_OMNI12_DURATION_LABEL_RE = re.compile(r"^(?:时长|\bduration\b)", re.IGNORECASE)
 _OUTPUT_COUNT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\boutputs?\s*[:：=]?\s*([1-8])\b", re.IGNORECASE),
     re.compile(r"\b([1-8])\s*(?:outputs?|variations?|videos?|tracks?)\b", re.IGNORECASE),
@@ -315,9 +316,12 @@ _CONTENT_TYPE_BY_EXT: dict[tuple[str, str], str] = {
 }
 
 _ORIGINAL_LABELS = ("720p 原始尺寸", "720p original size", "720p original resolution", "720p original")
-# 仅接受原片与免费标签；陌生说明可能包含新定价。
-_ORIGINAL_FIELDS = (*_ORIGINAL_LABELS, "", "720p", "原始尺寸", "original size", "original resolution",
-                    "免费", "free", "0 点", "0 credits")
+_UPSCALED_LABELS = ("1080p 已高清重塑", "1080p upscaled", "1080p hd upscaled", "1080p upscaled hd",
+                    "1080p remastered", "1080p hd remastered")
+_VIDEO_DOWNLOAD_OPTIONS = (
+    ("1080p", _UPSCALED_LABELS),
+    ("720p", _ORIGINAL_LABELS),
+)
 
 # 普通回执只接受同时声明“下载原件”和媒体格式的完整动作名称。
 _RECEIPT_LABELS = {
@@ -364,6 +368,63 @@ def _receipt_has_unassigned_fee(texts: list[str]) -> bool:
     return bool(_RECEIPT_FEE_HINT.search(remaining))
 
 
+def _video_duration_slider(controls: list[dict], output_count: int) -> dict | None:
+    # 写入前在同一棵树复核原生视频弹层；详情播放器、网格及智能体设置不能充当时长控件。
+    sliders = [c for c in controls if c.get("role") == "slider" and not c.get("in_grid")]
+    if len(sliders) != 1:
+        return None
+    slider = sliders[0]
+    if (slider.get("name", "").casefold() not in ("时长", "duration")
+            or slider.get("tag") != "input" or slider.get("in_menu")
+            or not {"enabled", "focusable"} <= set(slider.get("states", []))):
+        return None
+    checked = {
+        c.get("name", "").strip().casefold() for c in controls
+        if not c.get("in_grid") and c.get("role") in ("radio button", "toggle button")
+        and {"checked", "pressed", "selected"} & set(c.get("states", []))
+    }
+    if (not checked.intersection(("视频", "video")) or checked.intersection(("flow 智能体", "flow agent"))
+            or any(c.get("role") == "radio button" and c.get("name", "").casefold() in ("图片", "image")
+                   and "checked" in c.get("states", []) for c in controls)
+            or not any(n == "720p" or n.startswith("720p ") for n in checked) or f"x{output_count}" not in checked):
+        return None
+    return slider
+
+
+def _video_download_options(controls: list[dict]) -> tuple[dict | None, bool]:
+    # 只查当前选项自己的完整说明和子树。4K 兄弟项的费用不属于 1080p 或原片。
+    items = [c for c in controls if c.get("role") == "menu item" and c.get("in_menu") and not c.get("in_grid")]
+    pending_hd = False
+    for size, labels in _VIDEO_DOWNLOAD_OPTIONS:
+        matching = [c for c in items if c.get("name", "").strip().casefold().startswith(size)]
+        if len(matching) != 1:
+            continue
+        item = matching[0]
+        name = item["name"].strip().casefold()
+        children = item.get("menu_texts", [])
+        if name not in labels or not isinstance(children, list):
+            continue
+        text = item.get("text", "")
+        suffix = name.split(" ", 1)[1]
+        allowed = ("", name, size, suffix, "免费", "free", "0 点", "0 credits")
+        fields = (item.get("description", ""), *children, *item.get("menu_extra_texts", ()))
+        if not isinstance(text, str) or not all(isinstance(t, str) and t.strip().casefold() in allowed for t in fields):
+            continue
+        text = text.strip().casefold()
+        if size == "1080p" and text != name:
+            # 复合控件的占位符不能证明标签，须由该项完整子树独立还原。
+            parts = [t.strip().casefold() for t in children if t.strip().casefold() in (name, size, suffix)]
+            if text not in ("", "\ufffc") or parts not in ([name], [size, suffix]):
+                continue
+        elif text not in allowed:
+            continue
+        if {"enabled", "sensitive"} <= set(item.get("states", [])):
+            return item, pending_hd
+        if size == "1080p":
+            pending_hd = True
+    return None, pending_hd
+
+
 # 容器内由系统 /usr/bin/python3 (含 apt python3-pyatspi) 运行的无障碍树快照与真实可见控件点击桥。
 _ATSPI_HELPER_SCRIPT = r"""
 import hashlib
@@ -373,13 +434,14 @@ import sys
 import pyatspi
 from gi.repository import GLib
 
-ORIGINAL_FIELDS = """ + repr(_ORIGINAL_FIELDS) + r"""
-ORIGINAL_LABELS = """ + repr(_ORIGINAL_LABELS) + r"""
+_VIDEO_DOWNLOAD_OPTIONS = """ + repr(_VIDEO_DOWNLOAD_OPTIONS) + r"""
 
 RECEIPT_LABELS = """ + repr(_RECEIPT_LABELS) + r"""
 _KNOWN_RECEIPT_PRICE = re.compile(""" + repr(_KNOWN_RECEIPT_PRICE.pattern) + r""", re.IGNORECASE)
 _RECEIPT_FEE_HINT = re.compile(""" + repr(_RECEIPT_FEE_HINT.pattern) + r""", re.IGNORECASE)
 """ + inspect.getsource(_receipt_has_unassigned_fee) + r"""
+""" + inspect.getsource(_video_duration_slider) + r"""
+""" + inspect.getsource(_video_download_options) + r"""
 
 INTERACTIVE_ROLES = {
     "button",
@@ -394,6 +456,7 @@ INTERACTIVE_ROLES = {
     "entry",
     "password text",
     "spin button",
+    "slider",
     "link",
     "internal frame",
     "iframe",
@@ -530,7 +593,7 @@ def extract_card_id(name, desc, attrs, texts):
             return m.group(1)
     return None
 
-def receipt_texts(root, depth_left, nested_cards):
+def receipt_texts(root, depth_left, nested_cards, *, menu_item=None):
     # 普通回执的动作证据按原始字符数核对；页面采样和兄弟卡不占本卡的审阅预算。
     texts = {}
     pending = [(root, depth_left)]
@@ -560,10 +623,16 @@ def receipt_texts(root, depth_left, nested_cards):
                     raw_text = interface.getText(0, length)
                     if raw_text is None or len(raw_text) != length:
                         return None
-            for value in (name, raw_text, desc):
-                piece = value.strip()
-                if piece:
-                    texts[piece] = None
+            if node is root and menu_item is not None:
+                # 复核根节点，返回的子树证据不能包含菜单项自身的名称。
+                if (name.strip(), raw_text.strip(), desc.strip()) != (
+                        menu_item["name"], menu_item["text"], menu_item["description"]):
+                    return None
+            else:
+                for value in (name, raw_text, desc):
+                    piece = value.strip()
+                    if piece:
+                        texts[piece] = None
             count = node.childCount
             if not 0 <= count <= CHILD_SAMPLE_LIMIT or (count and depth == 0):
                 return None
@@ -573,6 +642,65 @@ def receipt_texts(root, depth_left, nested_cards):
     except (GLib.Error, RuntimeError, IndexError):
         return None
     return list(texts)
+
+def history_entry_text(root, depth_left):
+    # 只在明确的条目或正文节点内按顺序读取，历史面板本身不构成一条提示。
+    visited = 0
+
+    def read(node, depth):
+        nonlocal visited
+        visited += 1
+        if node is None or "editable" in {pyatspi.stateToString(s) for s in node.getState().getStates()}:
+            return None
+        role = node.getRoleName()
+        if role in ("button", "push button", "image"):
+            return ""
+        body = role in ("static", "text", "paragraph")
+        if node is not root and not body and role not in JOIN_CONTAINER_ROLES:
+            return None
+        count = node.childCount
+        if (not 0 <= count <= CHILD_SAMPLE_LIMIT or visited + count > RECEIPT_NODE_LIMIT
+                or (count and not depth)):
+            return None
+        if node is not root and count and node_attrs(node).get("tag") in (
+                "flow-grid-tile-container", "flow-editor-history-panel"):
+            return None
+        parts = []
+        ended = False
+        for i in range(count):
+            part = read(node.getChildAtIndex(i), depth - 1)
+            if part is None:
+                return None
+            if not part:
+                ended = bool(parts)
+            elif ended:
+                return None
+            else:
+                parts.append(part)
+        joined = "\n".join(parts)
+        if not body:
+            return joined or None
+        try:
+            ti = node.queryText()
+        except NotImplementedError:
+            text = ""
+        else:
+            length = ti.characterCount
+            text = ti.getText(0, length) if length else ""
+            if text is None or len(text) != length:
+                return None
+        if not text and not count:
+            text = node.name or ""
+        if not text.strip(" \n\t\r\ufffc"):
+            return joined or None
+        if "\ufffc" in text or (joined and text.split() != joined.split()):
+            return None
+        return text
+
+    try:
+        return read(root, depth_left)
+    except (GLib.Error, RuntimeError, IndexError):
+        return None
 
 def entry_has_visible_draft(entry_acc):
     try:
@@ -731,7 +859,7 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
             name = raw_name.strip()
         except Exception:
             raw_name = name = ""
-        if role in INTERACTIVE_ROLES or role in CARD_DIRECT_ATTR_ROLES or role == "slider":
+        if role in INTERACTIVE_ROLES or role in CARD_DIRECT_ATTR_ROLES:
             try:
                 desc = (acc.description or "").strip()
             except Exception:
@@ -754,9 +882,11 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                     history = "panel"
                 if history == "panel" and role == "landmark" and name.casefold() in ("历史记录", "history"):
                     history = "landmark"
-                if history == "landmark" and role in ("static", "text", "paragraph"):
-                    ti_text = node_text(acc, full=True)
-                    address_holder["history_texts"].append(ti_text if ti_text else raw_name)
+                if edit_document and history == "landmark" and role in ("list item", "article", "static", "text", "paragraph"):
+                    entry = history_entry_text(acc, max_depth - depth)
+                    if entry:
+                        address_holder["history_texts"].append(entry)
+                    history = "entry"
                 if edit_document and not history and role == "video" and node_attrs(acc).get("tag") == "video":
                     address_holder["player_video_count"] += 1
             in_menu = edit_document and (in_menu or role in ("menu", "popup menu"))
@@ -787,6 +917,16 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
             }
             if role in ("entry", "text") and "multi line" in states:
                 ctrl_obj["has_draft"] = entry_has_visible_draft(acc)
+            if role == "slider" and name.casefold() in ("时长", "duration") and not in_grid:
+                ctrl_obj["tag"] = attrs.get("tag")
+                try:
+                    value = acc.queryValue()
+                    offset = value.currentValue
+                    if ((value.minimumValue, value.maximumValue, value.minimumIncrement) == (0, 12, 1)
+                            and offset in range(13)):
+                        ctrl_obj["duration_seconds"] = 3 + int(offset)
+                except (AttributeError, NotImplementedError, GLib.Error):
+                    ctrl_obj["duration_seconds"] = None
             out_controls.append(ctrl_obj)
             sub_controls_set.add(idx)
             sub_controls.append(idx)
@@ -826,16 +966,21 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                         sub_controls_set.add(ci)
                         sub_controls.append(ci)
 
+    if role == "menu item" and in_menu and not in_grid:
+        ctrl_obj["menu_texts"] = receipt_texts(acc, max_depth - depth, (), menu_item=ctrl_obj)
+        # 首次遍历看到的额外说明也必须合规，但不能替复核时已消失的子节点作证。
+        ctrl_obj["menu_extra_texts"] = [t for t in sub_texts if t not in (name, txt, desc)]
+
     if role in JOIN_CONTAINER_ROLES and len(direct_static_texts) >= 2:
         joined = " ".join(direct_static_texts)
         if (edit_document and not history and not editable and role == "section"
                 and address_holder["player_video_count"] > player_videos_before
                 and "editor-area" in attrs.get("class", "").split()
-                and re.fullmatch(
-                    r"(?:当前时间[：:]\s*\d{2}:\d{2}:\d{2}\s+总时长[：:]|Current time:\s*\d{2}:\d{2}:\d{2}\s+Total duration:)\s*00:08:00",
+                and (timeline := re.fullmatch(
+                    r"(?:当前时间[：:]\s*\d{2}:\d{2}:\d{2}\s+总时长[：:]|Current time:\s*\d{2}:\d{2}:\d{2}\s+Total duration:)\s*00:(08|15):00",
                     joined, re.I,
-                )):
-            address_holder["eight_seconds"] = True
+                ))):
+            address_holder["player_durations"].append(int(timeline[1]))
         if len(joined) <= 256:
             if joined not in out_texts_set:
                 out_texts_set.add(joined)
@@ -1031,8 +1176,10 @@ def collect(live_controls=None):
     ]
     texts, texts_set, controls, cards = [], set(), [], []
     holder = {"url": "", "doc_title": "", "has_doc": False, "doc_busy": False, "addr_found": False, "addr_bbox": [0, 0, 0, 0]}
-    holder.update(card_roots=[], live_controls=live_controls, thumbnail_count=0, history_texts=[], eight_seconds=False, player_video_count=0)
+    holder.update(card_roots=[], live_controls=live_controls, thumbnail_count=0, history_texts=[], player_durations=[], player_video_count=0)
     walk(target, 0, 28, texts, texts_set, controls, cards, holder, False)
+    durations = holder["player_durations"]
+    duration = durations[0] if len(durations) == 1 else None
     # 真实 Flow 项目网格新卡插入在顶部，倒序按同名提示词哈希分配递增序号，保证旧卡 ID 稳定不漂移且不泄露原文。
     tile_counts = {}
     for card in reversed(cards):
@@ -1053,7 +1200,8 @@ def collect(live_controls=None):
         "controls": controls,
         "cards": cards,
         "history_texts": holder["history_texts"],
-        "eight_seconds": holder["eight_seconds"],
+        "video_duration_seconds": duration,
+        "eight_seconds": duration == 8,
     }
 
 def collect_browser_tabs(acc, depth, max_depth, tabs):
@@ -1126,6 +1274,7 @@ def main():
         return 0
     if cmd == "select_channel_tab":
         channel = sys.argv[2]
+        project_only = sys.argv[3:] == ["project_only"]
         target, _ = select_target_frame()
         if target is None:
             print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
@@ -1137,9 +1286,11 @@ def main():
             if "selected" in states:
                 continue
             rank = match_channel_tab_rank(channel, title)
+            if project_only and (rank not in (0, 1) or not re.match(r"^(?:Google )?Flow\s*[-—·|:]\s*\S", title, re.I)):
+                continue
             if rank is not None:
                 candidates.append((rank, idx_ord, acc, title))
-        if not candidates:
+        if not candidates or (project_only and len(candidates) != 1):
             print(json.dumps({"ok": True, "matched": False}))
             return 0
         candidates.sort(key=lambda item: (item[0], item[1]))
@@ -1178,6 +1329,21 @@ def main():
         return 0
     if cmd == "download_receipt":
         print(json.dumps({"ok": True, "do_action": activate_receipt(*sys.argv[2:])}))
+        return 0
+    if cmd == "set_video_duration":
+        expected_url, index, current, requested, count = sys.argv[2:]
+        live = []
+        page = collect(live)
+        slider = _video_duration_slider(page["controls"], int(count)) if page else None
+        if (not slider or page["address_url"] != expected_url
+                or not re.fullmatch(r"(?:https://)?flow\.google\.com/project/[A-Za-z0-9_-]+/?(?:[?#][^\s]*)?", expected_url)
+                or slider["index"] != int(index) or slider.get("duration_seconds") != int(current)
+                or requested not in ("15", "8")):
+            print(json.dumps({"ok": True, "do_action": False}))
+            return 0
+        # 官方滑块的值为从 3 秒起算的偏移量。页面异步更新，调用方另取快照核实正文及费用。
+        live[int(index)].queryValue().currentValue = int(requested) - 3
+        print(json.dumps({"ok": True, "do_action": True}))
         return 0
     if cmd == "recover_flow_video_panel":
         if len(sys.argv) != 5:
@@ -1325,13 +1491,22 @@ def main():
         if target is None:
             print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
             return 1
-        verified_editor = mode == "click" and len(sys.argv) == 7
+        verified_editor = mode == "click" and len(sys.argv) in (7, 8)
         music_menu = (verified_editor and sys.argv[4] == "menu item" and sys.argv[5] in ("Download", "MP3", "WAV")
                       and re.fullmatch(r"(?:www\.)?flowmusic\.app/session/[\w-]+", sys.argv[6]))
-        original_click = verified_editor and sys.argv[4] == "menu item" and not music_menu
-        acc = None if idx < 0 else find_control_by_index(target, 0, 28, False, idx, [0], original_click, verified_editor=verified_editor)
+        video_menu = verified_editor and sys.argv[4] == "menu item" and not music_menu
+        if video_menu:
+            live = []
+            page = collect(live)
+            choice, _ = _video_download_options(page["controls"]) if page else (None, False)
+            editor = re.split(r"[?#]", page["address_url"], maxsplit=1)[0].removeprefix("https://").rstrip("/") if page else ""
+            acc = live[idx] if (choice and choice["index"] == idx and choice["name"] == sys.argv[5]
+                                and editor == sys.argv[6] and (len(sys.argv) == 7
+                                    or str(page["video_duration_seconds"]) == sys.argv[7])) else None
+        else:
+            acc = None if idx < 0 else find_control_by_index(target, 0, 28, False, idx, [0], verified_editor=verified_editor)
         if verified_editor and acc is None:
-            print(json.dumps({"ok": True, "do_action": False}))
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False}))
             return 0
         if acc is None:
             print(json.dumps({"ok": False, "reason": "INDEX_OUT_OF_RANGE"}))
@@ -1358,23 +1533,15 @@ def main():
             print(json.dumps(out))
             return 0
         if mode == "click":
-            if len(sys.argv) == 7:
+            if verified_editor:
                 addr = find_address_bar(target, 0, 28)
                 url = node_text(addr).strip() if addr is not None else ""
                 page = re.split(r"[?#]", url, maxsplit=1)[0].removeprefix("https://").rstrip("/")
                 if page != sys.argv[6] or (acc.getRoleName(), acc.name) != tuple(sys.argv[4:6]):
-                    print(json.dumps({"ok": True, "do_action": False}))
+                    print(json.dumps({"ok": True, "do_action": False, "action_attempted": False}))
                     return 0
             if music_menu and (not {"enabled", "sensitive"} <= set(node_states(acc))
                                or acc.description or node_text(acc, full=True) not in ("", "\ufffc", acc.name)):
-                print(json.dumps({"ok": True, "do_action": False}))
-                return 0
-            if original_click and (
-                acc.name.casefold() not in ORIGINAL_LABELS
-                or not {"enabled", "sensitive"} <= set(node_states(acc))
-                or any(value.strip().casefold() not in ORIGINAL_FIELDS
-                       for value in (node_text(acc, full=True), acc.description or ""))
-            ):
                 print(json.dumps({"ok": True, "do_action": False}))
                 return 0
             acted = False
@@ -1679,40 +1846,24 @@ def _is_settings_popover_open(snap: Mapping[str, Any]) -> bool:
 
 
 def _extract_observed_video_duration_seconds(snap: Mapping[str, Any]) -> int | None:
-    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
-    # 优先检查已选中的时长单选或设置触发器摘要文本
-    for ctrl in controls:
-        states = set(ctrl.get("states", []))
-        if ctrl.get("role") in ("radio button", "toggle button") and ({"selected", "checked", "pressed"} & states):
-            label = f"{ctrl.get('name', '')} {ctrl.get('text', '')}".strip()
-            for pat in _DURATION_PATTERNS:
-                m = pat.search(label)
-                if m:
-                    return int(m.group(1))
-    for ctrl in controls:
-        name_low = str(ctrl.get("name", "")).strip().lower()
-        if "设置触发器" in name_low or "settings trigger" in name_low:
-            txt = str(ctrl.get("text", "")).strip()
-            for pat in _DURATION_PATTERNS:
-                m = pat.search(txt)
-                if m:
-                    return int(m.group(1))
-    for text in snap.get("texts", []):
-        if not isinstance(text, str):
-            continue
-        for pat in _DURATION_PATTERNS:
-            m = pat.search(text)
-            if m:
-                return int(m.group(1))
-    return None
+    # 设置触发器在弹层打开时仍可能显示旧值；只采信选中的时长或弹层正文。
+    selected = {
+        int(m[1]) for c in snap.get("controls", []) if isinstance(c, Mapping)
+        and c.get("role") in ("radio button", "toggle button") and not c.get("in_grid")
+        and {"checked", "pressed", "selected"} & set(c.get("states", []))
+        for key in ("name", "text") if (m := _DURATION_TEXT_RE.fullmatch(str(c.get(key, "")).strip()))
+    }
+    if selected:
+        return next(iter(selected)) if len(selected) == 1 else None
+    observed = {
+        int(m[1]) for t in snap.get("texts", [])
+        if isinstance(t, str) and (m := _DURATION_TEXT_RE.fullmatch(t.strip()))
+    }
+    return next(iter(observed)) if len(observed) == 1 else None
 
 
 def _matches_omni_12_flash_popover_signature(snap: Mapping[str, Any]) -> bool:
-    """正向核验设置弹层特征确实对应 Omni 1.2 Flash（排除 Omni 1.1 Flash 与 Veo 3.1 系列）。
-
-    依据北京实测：Omni 1.2 Flash 分辨率区存在 720p radio、时长区无任何「N 秒」radio，
-    且弹层文本同时出现「时长」（非仅「视频时长」）与固定「8 秒」。
-    """
+    """Omni 1.2 Flash 有 720p、时长正文和可选的 3–15 秒滑块，无时长单选组。"""
     controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
     has_720p_radio = False
     for ctrl in controls:
@@ -1729,19 +1880,11 @@ def _matches_omni_12_flash_popover_signature(snap: Mapping[str, Any]) -> bool:
     if not has_720p_radio:
         return False
 
-    has_duration_label = False
-    has_eight_sec_text = False
-    for raw in snap.get("texts", []):
-        if not isinstance(raw, str):
-            continue
-        stripped = raw.strip()
-        if not stripped or "·" in stripped:
-            continue
-        if _OMNI12_DURATION_LABEL_RE.search(stripped):
-            has_duration_label = True
-        if _OMNI12_EIGHT_SEC_RE.search(stripped):
-            has_eight_sec_text = True
-    return has_duration_label and has_eight_sec_text
+    duration = _extract_observed_video_duration_seconds(snap)
+    has_slider = any(c.get("role") == "slider" and not c.get("in_grid") for c in controls)
+    return duration in (range(3, 16) if has_slider else (8, 15)) and any(
+        isinstance(t, str) and _OMNI12_DURATION_LABEL_RE.match(t.strip()) for t in snap.get("texts", [])
+    )
 
 
 def has_recaptcha_service_unreachable(snapshot: Mapping[str, Any]) -> bool:
@@ -1757,6 +1900,48 @@ def _project_route(snap: Mapping[str, Any]) -> tuple[str, str | None] | None:
         snap.get("address_url", ""),
     )
     return (route[1], route[2]) if route else None
+
+
+def _editor_duration_matches(snap: Mapping[str, Any], duration: int) -> bool:
+    # 老版快照只有八秒布尔证据，不能把缺少证据解释成十五秒。
+    observed = snap.get("video_duration_seconds", 8 if snap.get("eight_seconds") is True else None)
+    return duration in (8, 15) and observed == duration and not (duration == 15 and snap.get("eight_seconds"))
+
+
+def _editor_history_matches(snap: Mapping[str, Any], prompt: str) -> bool:
+    entries = snap.get("history_texts")
+    if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+        return False
+    if prompt in entries:
+        return True
+    # 网页可能折叠换行。只比较单条完整正文，不合并相邻历史，也不删除词间空白。
+    words = prompt.split()
+    return bool(words) and sum(entry.split() == words for entry in entries) == 1
+
+
+def _video_tile_id(prompt: str) -> str:
+    return f"tile-{hashlib.sha256(prompt.encode()).hexdigest()[:16]}-1"
+
+
+def _checked_pre_click_card_ids(snap: Mapping[str, Any], expected_tile_id: str | None, prompt: str) -> list[str]:
+    ids = [c["card_id"] for c in snap["cards"] if isinstance(c, Mapping) and isinstance(c.get("card_id"), str)]
+    # 同名卡的序号取决于网格顺序，无法用序号证明哪张是本次新片。
+    if expected_tile_id:
+        words = prompt.split()
+        if any(cid.startswith(expected_tile_id[:-1]) for cid in ids) or any(
+            isinstance(c, Mapping) and c.get("is_grid_tile") and isinstance(c.get("name"), str)
+            and c["name"].split() == words for c in snap["cards"]
+        ):
+            raise UiDriverError("CONFLICT", not_submitted=True)
+    return ids
+
+
+def _video_receipt_matches(meta: Mapping[str, Any], prompt: str) -> bool:
+    expected = _video_tile_id(prompt)
+    bound = meta.get("task_id")
+    return bool(bound and (bound == expected or (
+        meta.get("expected_tile_id") == expected and meta.get("verified_asset_id") and bound == meta.get("verified_tile_id")
+    )))
 
 
 def _url_matches_channel(current_url: str, target_url: str) -> bool:
@@ -2336,6 +2521,7 @@ class OfficialFlowUiDriver:
         self._state_dir = state_dir.resolve()
         self._media_root = media_root.resolve()
         self._attempts_dir = self._state_dir / "ui_attempts"
+        self._pending_video_path = self._attempts_dir / "pending_video_download.json"
         self._attempts_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self._attempts_dir, 0o700)
         self._urls: dict[str, str] = dict(PRODUCTION_CHANNEL_URLS if channel_urls is None else channel_urls)
@@ -2363,7 +2549,10 @@ class OfficialFlowUiDriver:
         return json.loads(path.read_text(encoding="utf-8"))
 
     def _save_attempt_meta(self, attempt_id: str, payload: dict[str, Any]) -> None:
-        path = self._attempt_meta_path(attempt_id)
+        self._save_private_json(self._attempt_meta_path(attempt_id), payload)
+
+    @staticmethod
+    def _save_private_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o600)
@@ -2411,14 +2600,14 @@ class OfficialFlowUiDriver:
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
         self._cached_chrome_pid = pids[0]
 
-    def _run_atspi(self, *args: str, not_submitted: bool) -> dict[str, Any]:
+    def _run_atspi(self, *args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
         try:
             proc = subprocess.run(
                 [self._atspi_python, "-c", _ATSPI_HELPER_SCRIPT, *args],
                 capture_output=True,
                 text=True,
                 env=self._ui_env(),
-                timeout=self._atspi_timeout_s,
+                timeout=self._atspi_timeout_s if timeout_s is None else min(timeout_s, self._atspi_timeout_s),
                 check=False,
             )
             if proc.returncode != 0:
@@ -2440,8 +2629,10 @@ class OfficialFlowUiDriver:
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
         return data
 
-    def _snapshot(self, *, not_submitted: bool) -> dict[str, Any]:
+    def _snapshot(self, *, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
         self._ensure_browser_alive(not_submitted=not_submitted)
+        if timeout_s is not None:
+            return self._run_atspi("snapshot", not_submitted=not_submitted, timeout_s=timeout_s)
         return self._run_atspi("snapshot", not_submitted=not_submitted)
 
     def _paste_text(self, text: str, *, not_submitted: bool = True) -> None:
@@ -2521,11 +2712,15 @@ class OfficialFlowUiDriver:
                 raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
             return
         if "verified_editor" in ctrl:
+            duration_args = (str(ctrl["duration_seconds"]),) if "duration_seconds" in ctrl else ()
             res = self._run_atspi(
                 "act", str(ctrl["index"]), "click", ctrl["role"], ctrl["name"], ctrl["verified_editor"],
-                not_submitted=False,
+                *duration_args, not_submitted=False,
             )
             if not res.get("do_action"):
+                if (res.get("action_attempted") is False and ctrl["role"] == "menu item"
+                        and ctrl["verified_editor"].startswith("flow.google.com/project/")):
+                    raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
                 raise UiDriverError("BROWSER_UNAVAILABLE", state="unknown", not_submitted=False)
             return
         res = self._run_atspi("act", str(int(ctrl["index"])), "click", not_submitted=not_submitted)
@@ -2584,6 +2779,85 @@ class OfficialFlowUiDriver:
                 return snap, True
             if time.monotonic() >= deadline:
                 break
+        self._close_settings_popover(snap, not_submitted=True)
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _ensure_popover_video_mode(self, snap: dict[str, Any]) -> dict[str, Any]:
+        def is_video(c: Mapping[str, Any]) -> bool:
+            return (
+                c.get("role") in ("radio button", "toggle button") and not c.get("in_grid")
+                and str(c.get("name", "")).strip().lower() in ("视频", "video")
+            )
+
+        controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        videos = [c for c in controls if is_video(c)]
+        if not videos:
+            return snap
+
+        # 优先选弹层单选。网格的同名筛选是 toggle，按下状态与创作模式无关。
+        modes = [c for c in videos if c["role"] == "radio button"]
+        if not modes:
+            trigger, is_trigger = _find_settings_trigger_button(controls)
+            panel = controls[controls.index(trigger) + 1:] if trigger is not None and is_trigger else controls
+            # 兼容旧版弹层 toggle。缺少触发器边界时，须能辨认图片/视频模式对。
+            if not any(str(c.get("name", "")).strip().lower() in ("所有媒体", "all media") for c in panel):
+                modes = [
+                    c for i, c in enumerate(panel) if is_video(c) and (
+                        is_trigger or (i > 0 and panel[i - 1].get("role") == "toggle button"
+                                       and str(panel[i - 1].get("name", "")).strip().lower() in ("图片", "image"))
+                    )
+                ]
+        if len(modes) != 1 or "enabled" not in modes[0].get("states", []):
+            self._close_settings_popover(snap, not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        mode = modes[0]
+        snap, _ = self._click_radio_and_wait_checked(
+            snap,
+            lambda c: is_video(c) and c["role"] == mode["role"] and "enabled" in c.get("states", [])
+            and (c["role"] == "radio button" or c.get("index") == mode.get("index")),
+        )
+        if not _is_settings_popover_open(snap):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        return snap
+
+    def _apply_video_duration(self, snap: dict[str, Any], requested: int, output_count: int) -> dict[str, Any]:
+        observed = _extract_observed_video_duration_seconds(snap)
+        if requested not in (8, 15) or observed is None:
+            self._close_settings_popover(snap, not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        controls = snap["controls"]
+        slider = _video_duration_slider(controls, output_count)
+        if not any(c.get("role") == "slider" and not c.get("in_grid") for c in controls):
+            if observed == requested:
+                return snap
+        elif (slider and slider.get("duration_seconds") == observed and _is_settings_popover_open(snap)
+              and _matches_omni_12_flash_popover_signature(snap)):
+            if observed == requested:
+                return snap
+            url = snap["address_url"]
+            prior_price = _video_generation_credits(snap["texts"], controls, _extract_observed_balance(snap))
+            result = self._run_atspi(
+                "set_video_duration", url, str(slider["index"]), str(observed), str(requested), str(output_count),
+                not_submitted=True,
+            )
+            if result.get("do_action"):
+                deadline = time.monotonic() + 3
+                while True:
+                    time.sleep(0.2)
+                    snap = self._snapshot(not_submitted=True)
+                    check_auth_and_region_gates(snap, not_submitted=True)
+                    if snap.get("address_url") != url or not _is_settings_popover_open(snap):
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                    current = _video_duration_slider(snap["controls"], output_count)
+                    if (current and current.get("duration_seconds") == requested
+                            and _matches_omni_12_flash_popover_signature(snap)
+                            and _extract_observed_video_duration_seconds(snap) == requested):
+                        # 8 秒与 15 秒切换时费用可能落后于正文，不能用旧价格通过提交上限。
+                        price = _video_generation_credits(snap["texts"], snap["controls"], _extract_observed_balance(snap))
+                        if price is not None and (price != prior_price or observed not in (8, 15)):
+                            return snap
+                    if time.monotonic() >= deadline:
+                        break
         self._close_settings_popover(snap, not_submitted=True)
         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
@@ -3123,12 +3397,28 @@ class OfficialFlowUiDriver:
             return cur_snap
 
         snap = self._snapshot(not_submitted=not_submitted)
+        project_only = False
         if preserve_if_same_origin and _snap_on_target(snap) and _snap_ready(snap):
-            return self._dismiss_whats_new_modal(_exit_detail_if_needed(snap), channel=channel, not_submitted=not_submitted)
+            snap = self._dismiss_whats_new_modal(_exit_detail_if_needed(snap), channel=channel, not_submitted=not_submitted)
+            # 只在提交前从没有创作入口的正式首页寻找项目，已绑定任务仍按项目 ID 导航。
+            if (channel == "flow_video" and base_url == FLOW_VIDEO_URL and not_submitted and expected_project_id is None
+                    and re.fullmatch(r"(?:https://)?flow\.google\.com/?(?:[?#][^\s]*)?", snap.get("address_url", ""))):
+                check_auth_and_region_gates(snap, not_submitted=not_submitted)
+                controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+                project_only = (
+                    not _has_non_empty_user_draft(snap)
+                    and not _find_matching_prompt_entries(controls)
+                    and not _find_settings_trigger_button(controls)[1]
+                    and not _is_settings_popover_open(snap)
+                    and _find_generate_control(snap, allow_disabled=True) is None
+                )
+            if not project_only:
+                return snap
 
         # 跨渠道切换优先复用已打开的目标渠道标签（如已有项目页标签），避免重复新开首页标签
         if preserve_if_same_origin:
-            tab_res = self._run_atspi("select_channel_tab", channel, not_submitted=not_submitted)
+            tab_args = ("project_only",) if project_only else ()
+            tab_res = self._run_atspi("select_channel_tab", channel, *tab_args, not_submitted=not_submitted)
             if tab_res.get("matched"):
                 bbox = tab_res.get("bbox")
                 has_valid_bbox = isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0
@@ -3141,13 +3431,26 @@ class OfficialFlowUiDriver:
                 while time.monotonic() < tab_deadline:
                     time.sleep(0.2)
                     tab_snap = self._snapshot(not_submitted=not_submitted)
+                    route = _project_route(tab_snap) if project_only else None
+                    if project_only:
+                        check_auth_and_region_gates(tab_snap, not_submitted=not_submitted)
+                        # 切换标签后地址栏可能仍是首页，不能只靠同源或标签标题确认项目。
+                        if route is None:
+                            continue
                     if _snap_on_target(tab_snap) and _snap_ready(tab_snap):
-                        return self._dismiss_whats_new_modal(
+                        if project_only and _has_non_empty_user_draft(tab_snap):
+                            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+                        ready = self._dismiss_whats_new_modal(
                             _exit_detail_if_needed(tab_snap), channel=channel, not_submitted=not_submitted
                         )
-                    if not clicked_bbox and has_valid_bbox and (time.monotonic() - tab_start) >= 0.6:
+                        if route is not None and _project_route(ready) != (route[0], None):
+                            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+                        return ready
+                    if not project_only and not clicked_bbox and has_valid_bbox and (time.monotonic() - tab_start) >= 0.6:
                         self._click_bbox(bbox, not_submitted=not_submitted)
                         clicked_bbox = True
+            if project_only:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
 
         browser_bin = detect_browser(os.environ.get("FLOW_BROWSER_CHANNEL"))
         if not browser_bin:
@@ -3452,15 +3755,10 @@ class OfficialFlowUiDriver:
                 if _is_settings_popover_open(snap):
                     is_popover = True
 
-        # 真实中文/多级弹层路径：先确保视频模式，再经两级「选择模型系列」核实唯一目标模型，再精确应用参数并核对固定时长
+        # 先确保视频模式，再经两级「选择模型系列」核实唯一目标模型，最后应用参数并核对时长。
         if is_popover:
             if channel == "flow_video":
-                snap, _ = self._click_radio_and_wait_checked(
-                    snap,
-                    lambda c: c.get("role") in ("radio button", "toggle button")
-                    and "enabled" in c.get("states", [])
-                    and str(c.get("name", "")).strip().lower() in ("视频", "video"),
-                )
+                snap = self._ensure_popover_video_mode(snap)
 
             cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
             if _find_model_family_button(cur_controls) is not None:
@@ -3548,19 +3846,8 @@ class OfficialFlowUiDriver:
                     self._close_settings_popover(snap, not_submitted=True)
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
-            # 页面固定时长核对：若页面可见时长与请求 durationSeconds 不一致，绝不静默降级
             if channel == "flow_video" and parameters.get("durationSeconds") is not None:
-                req_dur = int(parameters["durationSeconds"])
-                snap, _ = self._click_radio_and_wait_checked(
-                    snap,
-                    lambda c: c.get("role") in ("radio button", "toggle button")
-                    and "enabled" in c.get("states", [])
-                    and str(c.get("name", "")).strip().lower() in (f"{req_dur}s", f"{req_dur} 秒", f"{req_dur}秒"),
-                )
-                obs_dur = _extract_observed_video_duration_seconds(snap)
-                if obs_dur is not None and obs_dur != req_dur:
-                    self._close_settings_popover(snap, not_submitted=True)
-                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                snap = self._apply_video_duration(snap, parameters["durationSeconds"], output_count)
 
             return snap, verified_model_label, True
 
@@ -3652,7 +3939,7 @@ class OfficialFlowUiDriver:
         if channel == "flow_video" and parameters.get("durationSeconds") is not None:
             req_dur = int(parameters["durationSeconds"])
             obs_dur = _extract_observed_video_duration_seconds(snap)
-            if obs_dur is not None and obs_dur != req_dur:
+            if req_dur not in (8, 15) or obs_dur != req_dur:
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
         verified_model_label = verify_active_model_in_snapshot(snap, channel=channel, model_id=model_id)
@@ -3865,6 +4152,131 @@ class OfficialFlowUiDriver:
             out[entry.name] = (st.st_ino, st.st_size, st.st_mtime_ns)
         return out
 
+    def _read_pending_video_download(self) -> dict[str, Any] | None:
+        try:
+            info = self._pending_video_path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+        try:
+            pending = json.loads(self._pending_video_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown") from exc
+        if (not isinstance(pending, dict) or not isinstance(pending.get("attempt_id"), str)
+                or not OPAQUE_ID_RE.fullmatch(pending["attempt_id"]) or not isinstance(pending.get("editor"), str)
+                or not isinstance(pending.get("name"), str) or not isinstance(pending.get("before"), dict)):
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+        return pending
+
+    def _video_raw_dir(self, attempt_id: str, output_dir: pathlib.Path | None) -> pathlib.Path:
+        # 只从受控根目录构造原任务的确定性文件名，不使用回执中的任意路径找片。
+        raw = self._media_root / attempt_id / "raw"
+        if (not OPAQUE_ID_RE.fullmatch(attempt_id) or raw.parent.is_symlink() or raw.is_symlink()
+                or (output_dir is not None and (output_dir.parts[-2:] != (attempt_id, "raw")
+                    or output_dir.parent.parent.resolve() != self._media_root))):
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+        return raw
+
+    @staticmethod
+    def _video_stage_candidate(raw: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path] | None:
+        candidate = None
+        for ext in (".mp4", ".webm"):
+            staged = raw / f"receipt_{raw.parent.name}{ext}"
+            for path in (staged, raw / f".{staged.name}.tmp"):
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown") from exc
+                if candidate or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+                candidate = (path, staged)
+        return candidate
+
+    def _finish_editor_video(
+        self, pending: Mapping[str, Any], meta: dict[str, Any], path: pathlib.Path, staged: pathlib.Path,
+    ) -> None:
+        content_type = _CONTENT_TYPE_BY_EXT[("flow_video", staged.suffix)]
+        duration = meta.get("duration_seconds", 8)
+        # 旧标记没有摘要字段。新标记的空摘要只证明已准备点击，不能认领无回执的文件。
+        captured = pending.get("capture_sha256")
+        recorded = meta.get("download_sha256")
+        if "capture_sha256" in pending and captured is None and not recorded:
+            raise MediaValidationError("Unconfirmed Flow video download")
+        facts = verify_media_file(path, "video")
+        if any(digest is not None and digest != facts["sha256"] for digest in (captured, recorded)):
+            raise MediaValidationError("Unexpected Flow video digest")
+        # 容器尾部可能含 AAC 填充，按交付层同一容差核对。下载标签不能证明文件尺寸。
+        if (facts["mime_type"] != content_type or duration not in (8, 15)
+                or not facts.get("width") or not facts.get("height") or not facts.get("duration_ms")
+                or abs(facts["duration_ms"] - duration * 1000) > 250):
+            raise MediaValidationError("Unexpected Flow video")
+        if path != staged:
+            os.chmod(path, 0o600)
+            path.replace(staged)
+        downloaded = list(meta.get("downloaded_tile_ids") or ())
+        if meta["verified_tile_id"] not in downloaded:
+            downloaded.append(meta["verified_tile_id"])
+        meta.update(staged_media_path=str(staged), content_type=content_type, downloaded_tile_ids=downloaded,
+                    download_sha256=facts["sha256"], download_facts={k: facts[k] for k in ("width", "height", "duration_ms")})
+        self._save_attempt_meta(pending["attempt_id"], meta)
+        self._pending_video_path.unlink()
+
+    def _recover_moved_video(
+        self, pending: Mapping[str, Any], owner: dict[str, Any] | None, *,
+        output_dir: pathlib.Path | None = None, prompt: str | None = None,
+    ) -> tuple[pathlib.Path, str] | None:
+        attempt_id = pending["attempt_id"]
+        raw = self._video_raw_dir(attempt_id, output_dir)
+        candidate = self._video_stage_candidate(raw)
+        if not candidate:
+            if owner and owner.get("staged_media_path") is not None:
+                raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+            return None
+        path, staged = candidate
+        if not owner:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+        project, asset = owner.get("project_id"), owner.get("verified_asset_id")
+        task = owner.get("task_id")
+        expected = owner.get("expected_tile_id", task)
+        verified = owner.get("verified_tile_id")
+        before = owner.get("pre_click_card_ids")
+        if (owner.get("submitted") is not True or owner.get("attempt_id", attempt_id) != attempt_id
+                or owner.get("channel", "flow_video") != "flow_video" or owner.get("is_grid_tile") is False
+                or not project or not asset or _project_route({"address_url": pending["editor"]}) != (project, asset)
+                or pending["editor"] != f"flow.google.com/project/{project}/edit/{asset}"
+                or owner.get("staged_media_path") not in (None, str(staged))
+                or owner.get("content_type") not in (None, _CONTENT_TYPE_BY_EXT[("flow_video", staged.suffix)])):
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+        # 成品可能已改名，任务 ID 只能是原提示卡或核验过详情的成品卡。
+        if (not isinstance(verified, str) or not OPAQUE_ID_RE.fullmatch(verified) or task not in (expected, verified)
+                or not isinstance(expected, str) or not _GRID_TILE_ID.fullmatch(expected) or not expected.endswith("-1")
+                or owner.get("pre_click_cards_observed") is not True or not isinstance(before, list)
+                or any(not isinstance(cid, str) or not OPAQUE_ID_RE.fullmatch(cid)
+                       or cid.startswith(expected[:-1]) or cid == verified for cid in before)
+                or (prompt is not None and not _video_receipt_matches(owner, prompt))):
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+        try:
+            self._finish_editor_video(pending, owner, path, staged)
+        except MediaValidationError as exc:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown") from exc
+        return staged, owner["content_type"]
+
+    def _pending_video_download(self, attempt_id: str, editor: str | None) -> dict[str, Any] | None:
+        pending = self._read_pending_video_download()
+        if not pending:
+            return None
+        # 后一镜也可以补齐原任务回执，但绝不能接管它的文件或继续它的下载。
+        if pending["attempt_id"] != attempt_id and self._recover_moved_video(
+            pending, self._load_attempt_meta(pending["attempt_id"])
+        ):
+            return None
+        if not editor or pending["attempt_id"] != attempt_id or pending["editor"] != editor:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        return pending
+
     def _recover_stalled_video_download(
         self, attempt_id: str, editor: str, prompt: str, before: Mapping[str, tuple[int, int, int]],
     ) -> None:
@@ -3879,11 +4291,11 @@ class OfficialFlowUiDriver:
             self._save_attempt_meta(attempt_id, {**meta, "download_stalled": True})
             return
 
-        # 下载按钮多次超时才刷新一次原详情页。下一次查询仍须重新核对归属和原始尺寸。
+        # 多次等待超时才刷新一次原详情页，仍须核验原成品和任务时长。
         snap = self._snapshot(not_submitted=False)
-        if _project_route(snap) != (project, asset) or not snap.get("eight_seconds"):
+        if _project_route(snap) != (project, asset) or not _editor_duration_matches(snap, meta.get("duration_seconds", 8)):
             return
-        if prompt not in snap.get("history_texts", []) or meta.get("task_id") != f"tile-{hashlib.sha256(prompt.encode()).hexdigest()[:16]}-1":
+        if not _editor_history_matches(snap, prompt) or not _video_receipt_matches(meta, prompt):
             return
         for ctrl in snap.get("controls", []):
             states = set(ctrl.get("states", []))
@@ -3906,16 +4318,47 @@ class OfficialFlowUiDriver:
         attempt_id: str,
         channel: str,
         verified_prompt: str | None = None,
+        editor_meta: dict[str, Any] | None = None,
     ) -> tuple[pathlib.Path, str]:
         """Trigger download strictly from the bound card's control and move the resulting file into `output_dir`."""
-        output_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(output_dir, 0o700)
-
         (chosen,) = download_controls
         if "receipt_id" not in chosen and "verified_editor" not in chosen:
             raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        editor = chosen.get("verified_editor") if channel == "flow_video" else None
+        pending = self._pending_video_download(attempt_id, editor) if channel == "flow_video" else None
+        if editor:
+            output_dir = self._video_raw_dir(attempt_id, output_dir)
+            if pending:
+                owner = self._load_attempt_meta(attempt_id)
+                recovered = self._recover_moved_video(pending, owner, output_dir=output_dir, prompt=verified_prompt)
+                if recovered:
+                    if editor_meta is not None and owner is not None:
+                        editor_meta.update(owner)
+                    return recovered
+            elif self._video_stage_candidate(output_dir):
+                raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(output_dir, 0o700)
         before = self._snapshot_browser_downloads()
-        self._click_control(chosen, not_submitted=False)
+        if pending:
+            before = {name: tuple(sig) for name, sig in pending["before"].items()}
+        else:
+            if editor:
+                if chosen.get("resume") or any(name.endswith((".crdownload", ".part", ".tmp")) for name in before):
+                    raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+                # 账号锁只涵盖单次调用。先登记共享目录的归属，超时、进程重启或点击回执丢失后仍只等原下载。
+                pending = {
+                    "attempt_id": attempt_id, "editor": editor, "name": chosen["name"], "before": before,
+                    "capture_sha256": None,
+                }
+                self._save_private_json(self._pending_video_path, pending)
+            try:
+                self._click_control(chosen, not_submitted=False)
+            except UiDriverError as err:
+                if editor and err.code == "MEDIA_UNAVAILABLE":
+                    # 只有桥接器明确未调用 doAction 才能释放这次下载。
+                    self._pending_video_path.unlink()
+                raise
 
         allowed_exts = ("." + chosen["format"],) if "receipt_id" in chosen or channel == "flow_music" else (".mp4", ".webm")
         captured: pathlib.Path | None = None
@@ -3923,6 +4366,8 @@ class OfficialFlowUiDriver:
         while time.monotonic() < deadline:
             time.sleep(0.25)
             after = self._snapshot_browser_downloads()
+            if editor and any(name.endswith((".crdownload", ".part", ".tmp")) for name in after):
+                continue
             # 只考察本次点击之后新增或重写的非临时文件
             changed: list[pathlib.Path] = []
             for fname, sig in after.items():
@@ -3940,7 +4385,7 @@ class OfficialFlowUiDriver:
                 time.sleep(0.15)
                 if cand.is_file():
                     s2 = cand.stat().st_size
-                    if s1 > 0 and s1 == s2:
+                    if s1 > 0 and s1 == s2 and (not editor or self._snapshot_browser_downloads() == after):
                         captured = cand
                         break
 
@@ -3958,12 +4403,21 @@ class OfficialFlowUiDriver:
 
         staged = output_dir / f"receipt_{attempt_id}{ext}"
         tmp_staged = output_dir / f".receipt_{attempt_id}{ext}.tmp"
+        if editor:
+            if (not pending or not editor_meta or captured.is_symlink() or captured.stat().st_nlink != 1
+                    or self._video_stage_candidate(self._video_raw_dir(attempt_id, output_dir))):
+                raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+            # 跨卷移动可能中途退出。先记录完整源文件摘要，重启后也能辨认完整的临时文件。
+            pending["capture_sha256"] = sha256_file(captured)
+            self._save_private_json(self._pending_video_path, pending)
         shutil.move(str(captured), str(tmp_staged))
         os.chmod(tmp_staged, 0o600)
         tmp_staged.replace(staged)
 
         try:
-            if channel == "flow_video":
+            if pending is not None and editor_meta is not None:
+                self._finish_editor_video(pending, editor_meta, staged, staged)
+            elif channel == "flow_video":
                 verify_media_file(staged, "video")
             else:
                 verify_mix_ready_audio(staged)
@@ -4003,6 +4457,17 @@ class OfficialFlowUiDriver:
             return None, None
         pre_ids = set(before)
         observed = meta_record.get("pre_click_cards_observed") is True
+        expected = meta_record.get("expected_tile_id")
+        # 前一镜可能在本次点击后才改名或出现。只按完整提示生成的唯一 ID 认领项目网格卡。
+        if expected and meta_record.get("project_id") and any(c.get("is_grid_tile") for c in cards):
+            prefix = expected[:-1]
+            matches = [c for c in cards if c.get("is_grid_tile") and c["card_id"].startswith(prefix)]
+            if (not observed or any(cid.startswith(prefix) for cid in pre_ids)
+                    or len(matches) != 1 or matches[0]["card_id"] != expected):
+                return None, None
+            meta_record.update(is_grid_tile=True, task_id=expected)
+            self._save_attempt_meta(attempt_id, meta_record)
+            return expected, matches[0]
         # 旧快照缺少采集标记，只能证明当时可见同类 ID。
         prior_kinds = {_GRID_TILE_ID.fullmatch(cid) is not None for cid in pre_ids}
         new_cards = [
@@ -4111,6 +4576,9 @@ class OfficialFlowUiDriver:
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
         snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=True)
+        expected_tile_id = _video_tile_id(req.prompt) if req.channel == "flow_video" else None
+        if expected_tile_id and _project_route(snap):
+            _checked_pre_click_card_ids(snap, expected_tile_id, req.prompt)
         snap, verified_model_label, is_popover = self._ensure_settings_and_apply_parameters(
             snap,
             channel=req.channel,
@@ -4206,11 +4674,7 @@ class OfficialFlowUiDriver:
         if recaptcha_unreachable:
             print("flow_submit_recaptcha_unreachable=1", file=sys.stderr, flush=True)
 
-        pre_click_card_ids = [
-            str(c["card_id"])
-            for c in snap["cards"]
-            if isinstance(c, Mapping) and isinstance(c.get("card_id"), str)
-        ]
+        pre_click_card_ids = _checked_pre_click_card_ids(snap, expected_tile_id, req.prompt)
         # 仅存本机 ui_attempts 用于点击后新增告警文本差分，绝不经 UDS 回传网页原文
         pre_click_texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
 
@@ -4232,6 +4696,9 @@ class OfficialFlowUiDriver:
             "staged_media_path": None,
             "content_type": None,
         }
+        if req.channel == "flow_video":
+            meta_record["duration_seconds"] = req.parameters.get("durationSeconds", 8)
+            meta_record["expected_tile_id"] = expected_tile_id
         if music_title:
             meta_record["music_title"] = music_title
             meta_record["music_page"] = self._music_page(snap)
@@ -4251,9 +4718,11 @@ class OfficialFlowUiDriver:
         while time.monotonic() < deadline:
             time.sleep(0.3)
             post_snap = self._snapshot(not_submitted=False)
-            if req.channel == "flow_video" and not meta_record.get("project_id"):
+            if req.channel == "flow_video":
                 post_project = _project_route(post_snap)
-                if post_project:
+                if meta_record.get("project_id") and post_project != (meta_record["project_id"], None):
+                    continue
+                if post_project and not meta_record.get("project_id"):
                     meta_record["project_id"] = post_project[0]
                     self._save_attempt_meta(req.attempt_id, meta_record)
             bound_id, target_card = self._resolve_bound_card(
@@ -4356,19 +4825,20 @@ class OfficialFlowUiDriver:
         )
 
     def _renamed_video_download(
-        self, req: UiQueryRequest, snap: dict[str, Any], meta: dict[str, Any], bound_id: str,
+        self, req: UiQueryRequest, snap: dict[str, Any], meta: dict[str, Any], bound_id: str | None,
     ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
         prompt = req.prompt
         if prompt is None or not prompt.strip() or meta.get("pre_click_cards_observed") is not True:
             return None, snap
-        prefix = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+        expected = _video_tile_id(prompt)
         before = meta.get("pre_click_card_ids")
         if (
-            bound_id != f"tile-{prefix}-1"
-            or bound_id != meta.get("task_id")
+            bound_id != meta.get("task_id")
+            or (bound_id is not None and not _video_receipt_matches(meta, prompt))
+            or (bound_id is None and (not meta.get("submitted") or meta.get("expected_tile_id") != expected))
             or not isinstance(before, list)
             or not all(isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in before)
-            or any(cid.startswith(f"tile-{prefix}-") for cid in before)
+            or any(cid.startswith(expected[:-1]) for cid in before)
         ):
             return None, snap
         project = meta.get("project_id")
@@ -4376,25 +4846,22 @@ class OfficialFlowUiDriver:
         if not project or not route or route[0] != project:
             return None, snap
 
-        def control(
-            page: Mapping[str, Any], roles: tuple[str, ...], labels: tuple[str, ...],
-        ) -> dict[str, Any] | None:
+        duration = req.parameters.get("durationSeconds", meta.get("duration_seconds", 8))
+        if duration != meta.get("duration_seconds", duration):
+            return None, snap
+
+        def button(page: Mapping[str, Any], labels: tuple[str, ...]) -> dict[str, Any] | None:
             matches = [
-                ctrl for ctrl in page["controls"] if not ctrl.get("in_grid") and ctrl["role"] in roles
+                ctrl for ctrl in page["controls"] if not ctrl.get("in_grid") and ctrl["role"] in ("button", "push button")
                 and ctrl["name"].casefold() in labels and {"enabled", "sensitive"} <= set(ctrl["states"])
-                and ("menu item" not in roles or (
-                    ctrl["in_menu"] and all(ctrl[key].strip().casefold() in _ORIGINAL_FIELDS
-                                            for key in ("text", "description"))
-                ))
             ]
             if len(matches) != 1:
                 return None
             return {**matches[0], "verified_editor": f"flow.google.com/project/{project}/edit/{route[1]}"}
 
-        buttons = ("button", "push button")
         # 旧版本只记录详情 ID，首次恢复时仍需从网格核实标题。
         if route[1] and (route[1] != meta.get("verified_asset_id") or not meta.get("verified_tile_id")):
-            back = control(snap, buttons, ("返回按钮，用于前往上一页", "back", "go back"))
+            back = button(snap, ("返回按钮，用于前往上一页", "back", "go back"))
             if not back:
                 return None, snap
             self._click_control(back, not_submitted=False)
@@ -4411,7 +4878,7 @@ class OfficialFlowUiDriver:
             ids = [card["card_id"] for card in cards]
             if len(set(ids)) != len(ids):
                 return None, snap
-            # 追踪差集以兼容虚拟滚动移除旧卡与多产出/同项目并发新卡；后续进入详情页仍逐项核验完整 prompt 与 8 秒时长。
+            # 只看本次点击后出现的卡。已确认过成品时，后续镜头即使排在前面也不能替换它。
             new_ids = [cid for cid in ids if cid not in before_set and cid not in downloaded_set]
             if not new_ids:
                 return None, snap
@@ -4421,10 +4888,11 @@ class OfficialFlowUiDriver:
                 if card["card_id"] in new_id_set
                 and card.get("is_grid_tile")
                 and card.get("video_thumbnail")
+                and meta.get("verified_tile_id") in (None, card["card_id"])
             ]
-            if not candidates:
+            if not candidates or (bound_id is None and len(candidates) != 1):
                 return None, snap
-            card = candidates[0]
+            card = next((c for c in candidates if c["card_id"] == bound_id), candidates[0])
             title = card["name"]
             title_hash = hashlib.sha256(title.encode()).hexdigest()[:16]
             if (not title or card["card_id"] != f"tile-{title_hash}-1"
@@ -4472,29 +4940,69 @@ class OfficialFlowUiDriver:
 
         if meta.get("verified_asset_id") not in (None, route[1]):
             return None, snap
-        if prompt not in snap["history_texts"] or not snap["eight_seconds"]:
+        if not _editor_history_matches(snap, prompt) or not _editor_duration_matches(snap, duration):
             return None, snap
+        if duration == 15 and "duration_seconds" not in meta:
+            meta["duration_seconds"] = duration
+            self._save_attempt_meta(req.attempt_id, meta)
         if selected_tile_id is not None:
+            if bound_id is None:
+                # 首次轮询漏过生成中卡，只能在核对唯一新增成品的完整历史与播放器后绑定实际 ID。
+                meta.update(task_id=selected_tile_id, is_grid_tile=True)
             meta["verified_asset_id"] = route[1]
             meta["verified_tile_id"] = selected_tile_id
             self._save_attempt_meta(req.attempt_id, meta)
 
-        original = control(snap, ("menu item",), _ORIGINAL_LABELS)
-        if original:
-            return original, snap
-        if any(c.get("in_menu") for c in snap["controls"]):
+        editor = f"flow.google.com/project/{project}/edit/{route[1]}"
+        pending = self._pending_video_download(req.attempt_id, editor)
+        if pending:
+            return {"verified_editor": editor, "name": pending["name"], "resume": True}, snap
+        if not any(c.get("in_menu") for c in snap["controls"]):
+            download = button(snap, ("下载媒体内容", "download media"))
+            if not download:
+                return None, snap
+            self._click_control(download, not_submitted=False)
+            snap = self._snapshot(not_submitted=False)
+        # 高清项可能稍后才启用。只重读当前菜单，桥接器超时也计入等待预算。
+        deadline = time.monotonic() + 2.5
+        for attempt in range(5):
+            if (_project_route(snap) != route or not _editor_duration_matches(snap, duration)
+                    or not _editor_history_matches(snap, prompt)):
+                return None, snap
+            choice, pending_hd = _video_download_options(snap["controls"])
+            if not pending_hd or attempt == 4 or deadline - time.monotonic() < 0.75:
+                break
+            time.sleep(0.3)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, snap
+            snap = self._snapshot(not_submitted=False, timeout_s=remaining)
+            check_auth_and_region_gates(snap, not_submitted=False)
+        if not choice:
             return None, snap
-        download = control(snap, buttons, ("下载媒体内容", "download media"))
-        if not download:
-            return None, snap
-        self._click_control(download, not_submitted=False)
-        menu = self._snapshot(not_submitted=False)
-        if _project_route(menu) != route:
-            return None, menu
-        return control(menu, ("menu item",), _ORIGINAL_LABELS), menu
+        return {**choice, "verified_editor": editor, "duration_seconds": duration}, snap
 
     def query(self, req: UiQueryRequest) -> UiTaskResult:
         meta_record = self._load_attempt_meta(req.attempt_id)
+        if req.channel == "flow_video" and meta_record:
+            pending = self._read_pending_video_download()
+            owns_download = pending is not None and pending["attempt_id"] == req.attempt_id
+            saved_duration = meta_record.get("duration_seconds", 8)
+            if ((req.task_id and meta_record.get("task_id") not in (None, req.task_id))
+                    or (req.prompt and meta_record.get("expected_tile_id") not in (None, _video_tile_id(req.prompt)))
+                    or (req.parameters.get("durationSeconds", saved_duration) != saved_duration
+                        and (owns_download or "duration_seconds" in meta_record or meta_record.get("staged_media_path")))):
+                return UiTaskResult(state="unknown", task_id=meta_record.get("task_id"), not_submitted=False)
+            if owns_download:
+                self._recover_moved_video(pending, meta_record, output_dir=req.output_dir, prompt=req.prompt)
+            elif meta_record.get("verified_asset_id"):
+                raw = self._video_raw_dir(req.attempt_id, req.output_dir)
+                saved = meta_record.get("staged_media_path")
+                allowed = {str(raw / f"receipt_{req.attempt_id}{ext}") for ext in (".mp4", ".webm")}
+                if saved is None and self._video_stage_candidate(raw):
+                    raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
+                if saved is not None and (not isinstance(saved, str) or saved not in allowed or pathlib.Path(saved).is_symlink()):
+                    raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
         if meta_record is not None and isinstance(meta_record.get("staged_media_path"), str):
             staged = pathlib.Path(meta_record["staged_media_path"])
             if staged.is_file():
@@ -4545,14 +5053,14 @@ class OfficialFlowUiDriver:
             if grid_binding and not target_card.get("is_grid_tile"):
                 return UiTaskResult(state="unknown", task_id=bound_id, not_submitted=False)
             grid_binding = target_card.get("is_grid_tile") and target_card.get("video_thumbnail")
-        if req.channel == "flow_video" and bound_id and grid_binding:
-            if meta_record:
-                original, snap = self._renamed_video_download(req, snap, meta_record, bound_id)
-                if obs_after is None:
-                    obs_after = _extract_observed_balance(snap)
-            else:
-                original = None
-            c_status = {"state": "succeeded", "code": None, "download_controls": [original]} if original else None
+        if req.channel == "flow_video" and meta_record and project_id and (
+            (bound_id and grid_binding) or (not bound_id and meta_record.get("expected_tile_id"))
+        ):
+            choice, snap = self._renamed_video_download(req, snap, meta_record, bound_id)
+            bound_id = meta_record.get("task_id") or bound_id
+            if obs_after is None:
+                obs_after = _extract_observed_balance(snap)
+            c_status = {"state": "succeeded", "code": None, "download_controls": [choice]} if choice else None
         if req.channel == "flow_music" and meta_record and meta_record.get("music_title"):
             if self._music_page(snap) != meta_record.get("music_page"):
                 return UiTaskResult(state="unknown", task_id=bound_id, not_submitted=False)
@@ -4595,16 +5103,11 @@ class OfficialFlowUiDriver:
                 attempt_id=req.attempt_id,
                 channel=req.channel,
                 verified_prompt=req.prompt,
+                editor_meta=meta_record,
             )
             if meta_record is not None:
                 meta_record["staged_media_path"] = str(staged_path)
                 meta_record["content_type"] = content_type
-                verified_tile = meta_record.get("verified_tile_id")
-                if isinstance(verified_tile, str) and verified_tile:
-                    downloaded_tiles = list(meta_record.get("downloaded_tile_ids") or ())
-                    if verified_tile not in downloaded_tiles:
-                        downloaded_tiles.append(verified_tile)
-                    meta_record["downloaded_tile_ids"] = downloaded_tiles
                 meta_record["observed_balance_after"] = obs_after
                 self._save_attempt_meta(req.attempt_id, meta_record)
             if obs_after is None:

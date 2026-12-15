@@ -37,11 +37,13 @@ import { AgentError, AgentToolError } from "./errors.js";
 import {
   bindReviewedVideoImages, applyDelivery, applyPrepareProposal, commitInvocationResult, deliveryDigest, getArtifactRow, getInvocation, getRevisionRow,
   insertRevision, registerInvocation, rowToArtifactHead, rowToArtifactRevision, rowToProposal, hasProductionLock, requirePaidProduction, lookupCatalogEntry,
-  NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
+  MIXED_CATALOG_KEY, NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
   type ArtifactRow, type ProposalRow, type QuoteCatalog, type RenderFileProbe,
 } from "./artifact-store.js";
 import { extractVideoFrames, probeAudioFile, probeRenderInputs, probeVideoFile, InvalidAudioFile } from "./media-probe.js";
 import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
+import { hasExplicitFlowEditInstruction } from "./flow-edit-intent.js";
+import { alignFlowOriginals, expandFlowVideo, flowOriginalPlan, matchFlowOriginals } from "./flow-video-plan.js";
 import { captureEdgeTtsConfig, captureNewsNowConfig, captureStockConfigs, FREE_SERVICE_LABELS, readFreeServiceSettings } from "./free-service-settings.js";
 import { insertEvent } from "./event-log.js";
 import { importMaterial, persistSearchBatch, readMaterialBatch } from "./material-store.js";
@@ -57,7 +59,7 @@ import { NewsNowClient } from "./newsnow-client.js";
 import { StockClient, type StockCandidateInput } from "./stock-providers.js";
 import { StockKindUnsupportedError, StockUnavailableError } from "./stock-http.js";
 import { getScopedProposal, getScopedRunRow, listProductionIndex } from "./production-index.js";
-import { toRun, runSegments } from "./production-store.js";
+import { operationsFor, specFor, toRun, runSegments, type RunRow } from "./production-store.js";
 import { getMessageRow, getRequestRow, nextSeq, saveAssistantMessage, type RequestRow } from "./conversation-store.js";
 import { digestOf, newAgentId, type AgentClock } from "./util.js";
 
@@ -84,17 +86,20 @@ export interface CreativeToolsOptions {
 
 const noopCrashPoint: CrashPointHook = () => {};
 
-// 工具输入的薄转换：模型只表达创作需要（操作、输入、参数、授权金额），
-// 固定创建次数来自当前通道目录，不接受模型自选；内部 intent 仍是完整字段。
+// 先把 Flow 目标时长展开为原片，再逐项按通道目录固定创建次数。
 export function expandToolIntent(
   intent: import("../../shared/agent/generated/contracts.js").ToolProductionIntent,
   catalog: QuoteCatalog,
 ): ProductionIntent {
+  const planned = expandFlowVideo(intent);
   return {
-    ...intent,
-    operations: intent.operations.map((op): OperationRequest => {
+    ...planned,
+    operations: planned.operations.map((op): OperationRequest => {
       const attempts = lookupCatalogEntry(catalog, op)?.maxCreateAttempts ?? 1;
       if (op.kind === "render") return { ...op, maxCreateAttempts: 1 };
+      if (op.kind === "video" && op.model.providerId === "flow-browser" && attempts !== 1) {
+        throw new AgentToolError("CAPABILITY_UNAVAILABLE", "Flow 每镜只允许一次生成，请核对通道配置。");
+      }
       if (attempts !== 1 && attempts !== 2 && attempts !== 3) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "该通道的创建次数配置不可用，不能准备提案。");
       return { ...op, maxCreateAttempts: attempts };
     }) as [OperationRequest, ...OperationRequest[]],
@@ -507,7 +512,7 @@ export class BusinessTools implements PiBusinessTools {
     const intent = bindReviewedVideoImages(this.db, {ownerId:context.actorId, conversationId:context.conversationId}, expandToolIntent(input.spec, catalog));
     let probes: Map<string, RenderFileProbe> | undefined;
     if (intent.operations.some(op => op.kind === "video" && videoImageSlots(op.parameters).length) || catalog[RENDER_CATALOG_KEY]?.probeRenderInputs || catalog[NARRATED_CATALOG_KEY]?.probeRenderInputs
-      || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs || catalog["render:mixed_concat"]?.probeRenderInputs) {
+      || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs || catalog[MIXED_CATALOG_KEY]?.probeRenderInputs) {
       if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
       probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, intent);
     }
@@ -622,7 +627,8 @@ export class BusinessTools implements PiBusinessTools {
   }
 
   async editVideo(context: RequestContext, input: ToolEditVideo) {
-    if (this.requireRunningRequest(context).delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本次请求已经交付。");
+    const request = this.requireRunningRequest(context);
+    if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本次请求已经交付。");
     if (!this.edits || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "尚未接入素材剪辑。");
     const scope = { ownerId: context.actorId, conversationId: context.conversationId };
     const summary = (job: EditJob, latestJob?: EditJob) => {
@@ -732,23 +738,55 @@ export class BusinessTools implements PiBusinessTools {
       }
       return this.edits.list(scope).items.map(item => summary(item));
     }
-    if (input.action === "suggest") return summary(this.edits.suggest(scope, context.requestId, input));
+    if (input.action === "suggest") {
+      this.requireFlowEditAuthorization(request, input.sources.map(source => source.revisionId));
+      return summary(this.edits.suggest(scope, context.requestId, input));
+    }
     if (input.action === "revise") return summary(await this.edits.command(scope, input.jobId, { action: "revise", commandId: newAgentId("cmd"),
       expectedRevision: input.expectedRevision, order: input.order, locked: input.locked }));
-    const intent = input.action === "direct" ? directEdit(this.db, scope, input) : recutEdit(this.db, this.blobs, scope, input);
+    const intent = input.action === "direct" ? directEdit(this.db, scope, input, project => {
+      const originals = this.requireFlowEditAuthorization(request, input.clips.map(clip => clip.source.revisionId));
+      const batch = originals.length === 1 ? originals[0] : undefined;
+      return !!batch && !!matchFlowOriginals(project, request.text, batch.plan, operationsFor(this.db, batch.run.id));
+    }) : recutEdit(this.db, this.blobs, scope, input);
     const receipt = await this.renderProject(context, intent, input.action === "recut" ? input.runId : undefined);
     return { runId: receipt.run.id, state: receipt.run.state };
+  }
+
+  // 建议分析和渲染都按实际输入追溯生成请求，重开会话后仍只认本轮用户原文。
+  private requireFlowEditAuthorization(request: RequestRow, revisionIds: string[], blobIds: string[] = []) {
+    const sources = this.db.prepare(`SELECT DISTINCT r.* FROM production_runs r
+      JOIN production_operations o ON o.run_id = r.id
+      WHERE r.owner_id=? AND r.conversation_id=? AND r.proposal_id IS NOT NULL AND o.output_blob_id IS NOT NULL
+        AND (o.output_revision_id IN (SELECT value FROM json_each(?)) OR o.output_blob_id IN (SELECT value FROM json_each(?)))
+        AND json_extract(o.spec_json,'$.kind')='video' AND json_extract(o.spec_json,'$.model.providerId')='flow-browser'`)
+      .all(request.owner_id, request.conversation_id, JSON.stringify(revisionIds), JSON.stringify(blobIds)) as RunRow[];
+    const originals = sources.flatMap(run => {
+      const plan = flowOriginalPlan(specFor(this.db, run));
+      return plan ? [{ run, plan }] : [];
+    });
+    if (originals.some(({ plan }) => plan.requestId === request.id)
+      || (originals.length > 0 && !hasExplicitFlowEditInstruction(request.text))) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "请先交付本次生成的 Flow 原片，等用户另发消息明确要求剪辑或合并。");
+    }
+    return originals;
   }
 
   async renderProject(context: RequestContext, input: ToolRenderProject, parent?: string): Promise<LocalCreationReceipt> {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     if (!this.production || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "免费本地渲染通道未装配。");
+    const refs = input.operations.flatMap(op => op.inputs);
+    const originals = this.requireFlowEditAuthorization(request,
+      refs.flatMap(ref => ref.kind === "artifact_revision" ? [ref.revisionId] : []),
+      refs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : []));
     const probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, input);
     const current = this.requireRunningRequest(context);
     if (current.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
+    const batch = originals.length === 1 && !parent ? originals[0] : undefined;
+    const project = batch ? alignFlowOriginals(input, request.text, batch.plan, operationsFor(this.db, batch.run.id), probes) : input;
     return this.production.admitLocalRender(context.actorId, context.conversationId,
-      { requestId: context.requestId, messageId: context.actionSourceMessageId }, input, probes, parent);
+      { requestId: context.requestId, messageId: context.actionSourceMessageId }, project, probes, parent);
   }
 
   // 免费配音（dub_free）：edge-tts 维护版客户端产 mp3 与词级边界；时长按真实解码结果落库，
@@ -1084,6 +1122,7 @@ export function buildAgentTools(
     description: "用户明确委托准备付费制作后，创建待确认的提案（含服务端报价与有效期）；本工具不能批准执行。纯本地拼接、混音或代码渲染（尤其是 code_project）直接用 render_project，不要把 code_project 放进 prepare_production 的 render 操作；含付费媒体的整批操作一次提案（仅可内联受目录支持的 ordered_concat / narrated_concat / timed_narrated_concat / mixed_concat），不拆出部分先执行。"
       + "对话文字可直接用 spec.inputSources 的 message_text 分支（真实 messageId 加逐字原文），没有作品引用时 inputSources 留空，不要为此先创建 Prompt 作品。"
       + "模型与启用参数取自 frame-current-state.mediaModels；render 为本地合成，model:null。按本次需要安排操作，不额外增加步骤；创建次数由通道固定，不要自行加重试。"
+      + 'Flow 视频例外，禁止与 render 同批。没有已认可的审阅依据时，普通原片用 purpose="draft"、reviewInputs=[]，仍须用户确认费用。普通文生视频只传一个 video 和一个 text 输入，原生 resolution=720p，outputCount=1，durationSeconds 填目标总秒数（1–120 整数，未指定填 15）。超过 15 秒时先写共用主体和场景，换行按顺序写“镜头1：动作和运镜”“镜头2：接续动作和运镜”等。每 15 秒一镜，尾数另算一镜，超出 120 秒先说明上限，不能先做一部分。一次确认只生成各 15 秒的独立原片，主输出指向末镜。交付后等用户另行要求剪辑或合并，不自动续剪。只剪已有原片不调用本工具。'
       + "最终输出为视频时（包括单条试片、草稿、预览）必须带当前会话的非空 workId 和 outputTarget，没有作品先 start_work，再核价。正式整片（purpose=production）的必要依据还需通过 confirm_review 认可。受理依据放 reviewInputs（引用 read_work 返回的准确 confirmationId 与事项），实际生成输入放 inputSources，两者不要混同。已认可的方案修订直接作为 inputSources 引用，不复制、不追加报价到正文、不让用户重新认可同一稿。"
       + "spec.outputTarget 声明成片交付到哪个审阅组/事项：已有组/项传 read_work 或交付回执里的准确 groupId/itemId，或用 create 声明新组/新项（角色须接收视频，如 video/clip）。最终视频提案缺少 outputTarget 会被拒绝，服务端不会替用户猜位置；需要核对当前组结构就先 read_work。"
       + "带独立逐字配音的方案必须在 MarkdownContent.narrationText 保存整条旁白原文，speech 的实际输入逐字一致。同稿同句重报直接引用同一方案修订；换台词先交新方案。不得用旧方案引用配新台词。"
@@ -1123,7 +1162,8 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "明确剪法 direct：clips 按序指定原片时间区间和音量。改成片 recut：keep 是成片时间轴上要保留的毫秒区间（仅限已入选片段，不能凭空找回未入选原素材）。需要取舍时只能 suggest 先给建议并等待用户确认：短剧、同场戏、多段实拍、去重复动作与动作衔接兼保护对白一律用 highlights；只有口播/按逐字稿剪辑或明确要生成校对字幕才用 speech。read 读取公开元数据（sources/shots/removed/items/locked，可选 revision 预览与当前版的差异），绝不返回字幕原文、对白摘录、文件名或模型理由；若用户说“恢复第三条”等表述可能指素材 3、成片第 3 镜或已删第 3 段，先列出简短候选供选，不猜测。revise 复用准确 order 与 locked，无权自动批准或渲染；已出片任务想找回未入选原素材时指引用户在工作台点击“回到原片调整”。",
+    description: "Flow 原片仅在用户之后另行明确要求剪辑或合并时使用。先 read_run 和 read_proposal 核准原片修订、镜序与目标。direct 新建剪辑组和草稿，保留原片，不重新核价或生成。用户指定的剪点超界时说明可用时长，不改动剪点。"
+      + "明确剪法 direct：clips 按序指定原片时间区间和音量。改成片 recut：keep 是成片时间轴上要保留的毫秒区间（仅限已入选片段，不能凭空找回未入选原素材）。需要取舍时只能 suggest 先给建议并等待用户确认：短剧、同场戏、多段实拍、去重复动作与动作衔接兼保护对白一律用 highlights；只有口播/按逐字稿剪辑或明确要生成校对字幕才用 speech。read 读取公开元数据（sources/shots/removed/items/locked，可选 revision 预览与当前版的差异），绝不返回字幕原文、对白摘录、文件名或模型理由；若用户说“恢复第三条”等表述可能指素材 3、成片第 3 镜或已删第 3 段，先列出简短候选供选，不猜测。revise 复用准确 order 与 locked，无权自动批准或渲染；已出片任务想找回未入选原素材时指引用户在工作台点击“回到原片调整”。",
     parameters: inlineSchema("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
@@ -1134,6 +1174,7 @@ export function buildAgentTools(
     name: "render_project",
     label: "受理本地渲染",
     description: "把已有素材或冻结工程交给现有本地 worker 免费执行，立即返回 run（后台完成，不等待结果、完成后不自动点评），不创建提案、授权或费用。每个操作声明 operationId/outputSlot、inputs、现有 RenderParameters 与 target：支持 code_project、ordered_concat、narrated_concat、timed_narrated_concat、mixed_concat。后四种可省略宽高，按上游视觉片段主画幅选 720p/1080p。竖屏、方形或横屏可显式指定偶数宽高和 24、25、30 或 60fps；片段可设 contain_pad、cover_crop、blur_backdrop，静帧可设 kenBurns。纯本地整批走本工具；要新增付费图片/视频/配音时，完整批次走 prepare_production 一次确认。"
+      + 'Flow 原片须等用户另发明确剪辑或合并指令。核实已取回的媒体、顺序和保留区间后，普通合并用 purpose="draft"，target.group 和 target.item 均用 mode="create" 新建剪辑组和草稿，勿覆盖原片，不再报价或生成。'
       + "native 输入按数组下标指定槽位；ordered_concat 按顺序拼接（原声按 audioMode），narrated_concat 完整保留画面与旁白，timed_narrated_concat 按 segments 区间/静帧时间合成。mixed_concat 的 segmentIds 与 segments 对应，可设置逐段 originalGain、一路已有 music 和完整 narration；音乐选区、位置、播放长、repeat、gain、fades、duckUnderNarration 都要明确，不暗循环、不加速或裁旁白。music.candidateId 仅引用已采用的音乐候选，本地已登记音轨可省略；musicSource 由服务器从真实输入解析，不能自填许可。"
       + "code_project 的 projectRevision 用 publish_project 返回的准确修订，entrypoint 必须与冻结入口一致，outputPath 不与封存文件或 inputs/<slot>.* 同名；expectedMediaKind 与尺寸/采样率/声道/fps 字段按实际媒体填写。媒体输入物化为 inputs/<slot>.<扩展名>，operation_output 可串接批内输出；按冻结 argv 执行，正常退出却没有声明输出仍失败。target 已有组/项传准确 id，新组/项用 create 声明并由服务端分配身份。"
       + "purpose=production 时批内每个视频都受组审阅认可约束，reviewInputs 引用 read_work 的准确 confirmationId 与采用版本；预览草稿可空。受理后该作品在途期间不再受理新制作，保存后继工程与独立认可不受影响。完成先落 target 草稿，不自动认可或定稿；需要正式交付时用 deliver_artifacts 引用运行输出。",

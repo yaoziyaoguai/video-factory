@@ -6,7 +6,7 @@
 > **生命周期解耦与真实网页边界**
 > - **登录态与 Mac 完全解耦**：远端 Chromium 由北京侧车常驻守护持有；关闭本机屏幕共享、断开 SSH 隧道或 Mac 关机均**不会**退出远端 Chromium，只有侧车容器停机时才由入口脚本向 Chromium 主进程发送 `SIGHUP`（触发上游 `chrome::AttemptExit()` 正常刷盘退出，`exit_type: "Normal"`）后再关闭密钥环与虚拟显示。
 > - **何时需要本人人工接入验证**：仅在首次部署登录、Google 要求本人二次验证/人机核验（返回 `AUTH_REQUIRED`），或首次在 Flow Music 勾选启用 **Google One benefits** 时，才需通过 `attach` 或双击助手临时接入现有窗口；侧车绝不自动点击登录挑战、绝不规避风控或复制外部 Cookie。
-> - **通过官方可见控件核价**。视频与音乐生成仅通过官方可见页面（`https://flow.google.com/`、`https://www.flowmusic.app/`）及其提示框设置弹层完成模型核实（如视频经两级「选择模型系列」菜单显式选中 `Omni 1.2 Flash`，关菜单后核验存在 `720p` 分辨率 radio、无「N 秒」时长 radio 且固定显示 `时长`/`8 秒` 文本，北京实测 `x1 = 24 个点数`，拒绝退役的 `Veo 3.1`/`Omni 1.1` 及 `Lite`/停用标记冒充；音乐核实当前 `Lyria` 模型）与整次操作实时总积分读取（严禁用套餐“约 6000 首”折算单价；缺少总价时返回 `QUOTE_UNAVAILABLE`，只有符合下文会员条件且经用户确认的 Flow Music 允许单次扣点未知）。当页面因网络原因出现 reCAPTCHA 服务断连横幅时，核价（`POST /quote`）与提交（`POST /tasks`）均不预先拦截，正常点击「开始生成」由官方 Flow 决定成败（仅在本机 `ui_attempts` 与 `stderr` 记录 `flow_submit_recaptcha_unreachable=1`，绝不经 UDS 泄露网页原文）；若点击后新卡片或页面新增报错提示出现验证失败/生成失败，则如实归类为 `failed`（`PROVIDER_REJECTED`/`GENERATION_FAILED`），不伪造 `creditsSpent`。
+> - **通过官方可见控件核价**。视频与音乐生成仅通过官方可见页面（`https://flow.google.com/`、`https://www.flowmusic.app/`）及其提示框设置弹层完成模型核实（如视频经两级「选择模型系列」菜单显式选中 `Omni 1.2 Flash`，在创作设置内核对视频模式、`720p`、时长滑块和实际显示的秒数，勿把素材库的「视频」筛选当作创作模式，拒绝退役的 `Veo 3.1`/`Omni 1.1` 及 `Lite`/停用标记冒充；音乐核实当前 `Lyria` 模型）与整次操作实时总积分读取（严禁用套餐“约 6000 首”折算单价；缺少总价时返回 `QUOTE_UNAVAILABLE`，只有符合下文会员条件且经用户确认的 Flow Music 允许单次扣点未知）。当页面因网络原因出现 reCAPTCHA 服务断连横幅时，核价（`POST /quote`）与提交（`POST /tasks`）均不预先拦截，正常点击「开始生成」由官方 Flow 决定成败（仅在本机 `ui_attempts` 与 `stderr` 记录 `flow_submit_recaptcha_unreachable=1`，绝不经 UDS 泄露网页原文）；若点击后新卡片或页面新增报错提示出现验证失败/生成失败，则如实归类为 `failed`（`PROVIDER_REJECTED`/`GENERATION_FAILED`），不伪造 `creditsSpent`。
 
 ---
 
@@ -129,7 +129,7 @@ docker exec "$sidecar" python3 /opt/frame-flow/scripts/flow_browser_p0.py health
    # 核验完后直接关掉本地屏幕共享窗口（切勿关闭远端 Chromium 窗口），并在服务器作废口令：
    bash scripts/flow_browser_login.sh detach
    ```
-   首次使用 Flow Music 须按 [Google 官方说明](https://support.google.com/flow/answer/17083868?hl=en) 在页面中勾选启用 **Google One benefits**，并在 Flow 视频提示框设置弹层（参考 [Flow 模型与积分说明](https://support.google.com/flow/answer/16526234?hl=en)）确认「选择模型系列」中可选中 `Omni 1.2 Flash`（固定 `8 秒`、`720p`，实测 `x1 = 24 个点数`）及可见实时点数。
+   首次使用 Flow Music 须按 [Google 官方说明](https://support.google.com/flow/answer/17083868?hl=en) 在页面中勾选启用 **Google One benefits**，并在 Flow 视频提示框设置弹层（参考 [Flow 模型与积分说明](https://support.google.com/flow/answer/16526234?hl=en)）确认「选择模型系列」中可选中 `Omni 1.2 Flash`（`720p`，按[官方时长说明](https://blog.google/innovation-and-ai/technology/developers-tools/introducing-gemini-omni-1-2-flash/)每段最长 15 秒）及可见实时点数。
 
 ---
 
@@ -143,12 +143,16 @@ AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock
 
 启用网页端独立执行链路（Mac 关机可独立运行，未配置该变量时旧部署照常启动）：
 
-1. **提案准备（实时核价 `POST /quote`）**：用户在 Frame 网页对话发起 Flow 视频（`flow_video_credits`，`Omni 1.2 Flash` 原生 `720p`、固定 `8 秒`，实测 `x1 = 24 个点数`，请求非 8 秒时长返回 `422 CAPABILITY_UNAVAILABLE`）或 Flow Music（`flow_music_credits`，当前 `Lyria` 模型 WAV/MP3）需求时，Frame 经本机 UDS 请求侧车在真实可见网页读取同次操作总积分、真实产出份数与账号面板余额（若页面一次固定产出多份，确认卡如实冻结总价与份数；缺明确总价报 `QUOTE_UNAVAILABLE`，需登录核查报 `AUTH_REQUIRED`；仅 reCAPTCHA 服务断连时核价仍可返回真实点数与余额）。
+1. **提案准备（实时核价 `POST /quote`）**：用户在 Frame 网页对话发起 Flow 视频（`flow_video_credits`，`Omni 1.2 Flash` 原生 `720p`，新镜头使用最长 `15 秒`，兼容已冻结的 `8 秒` 任务。北京实测滑块从位置 5 调至 12 后，页面从 8 秒 24 点变为 15 秒 60 点。该数字仅为一次观测）或 Flow Music（`flow_music_credits`，当前 `Lyria` 模型 WAV/MP3）需求时，Frame 经本机 UDS 请求侧车在真实可见网页读取同次操作总积分、真实产出份数与账号面板余额（若页面一次固定产出多份，确认卡如实冻结总价与份数；缺明确总价报 `QUOTE_UNAVAILABLE`，需登录核查报 `AUTH_REQUIRED`；仅 reCAPTCHA 服务断连时核价仍可返回真实点数与余额）。
    - Flow Music 优先读取生成按钮总价。会员 Compose 页面明确显示 `MEMBER`、可读取正余额、Lyria 已核实且按钮仅为 `Generate` 时，单次操作可返回 `credits: null`。提案单独提示扣点未知，点确认后显式发送 `maxCredits: null`。缺字段、数值零和 null 分别处理。价格状态变化时作废本次确认。每次生成前向 Details 写入随机曲名，在同一会话中仅从匹配曲目的菜单下载。无法确认归属则保留原任务，不重复提交。旧账本在事务中迁移，保留历史报价和防重绑定。
 2. **确认后单次幂等执行（`POST /tasks` + `GET /tasks/{attemptId}`）**：侧车在点击生成按钮前再次核实两级模型菜单、有总价时不超过已批准上限，未标价音乐按上述例外再次检查，先将 `attemptId` 原子写入 `tasks.db`（`submitting`）与本机尝试记录（含点击前文本快照用于识别点击后新增报错），再正常点击「开始生成」（若页面存在 reCAPTCHA 断连横幅，仅在 `stderr` 记 `flow_submit_recaptcha_unreachable=1` 并在本机 meta 标记，由 Flow 自行裁决）；双渠道同账号由文件锁与线程锁严格串行；遇断连或超时绝不重发点击，仅通过 `GET /tasks/{attemptId}` 查询原回执卡或点击后新增失败提示。
 3. **原回执成品流回传（`GET /tasks/{attemptId}/media`）**：仅从绑定的原回执卡片或同会话的唯一曲名菜单触发下载并归入任务专属 `raw/` 目录，经 `ffprobe` 解码与全量 SHA-256 校验后流式交回 Frame 登记为当前会话 `ProductionBlobs` 成品，直接用于网页播放与混音合成。
 
-若生成中的卡片在完成后改名，恢复时只读检查同项目新增卡片的 `flow-editor-history-panel`，在内存中核对原始完整提示。只有唯一匹配时才可重新绑定并选择「720p 原始尺寸」下载；缺少原提示或匹配有歧义时保持 `unknown`，不重发生成或点击收费高清选项。
+同一提案生成多镜时，每一镜有自己的报价、尝试编号和回执。确认时仍有效的后续镜头，若排队时过期，只有在尚未发送或侧车明确返回 `QUOTE_EXPIRED` 且 `notSubmitted=true` 时才可重新核价一次。输入、份数、计价单位和原授权上限仍须逐项复核。回执不明时只查询原任务。
+
+点击前先检查项目中是否已有同提示的冲突卡片。无法唯一识别新片时，停止提交。若生成中的卡片在完成后改名，恢复时只读检查同项目新增卡片的 `flow-editor-history-panel`，在内存中核对原始完整提示。只有原项目、成片、提示和请求时长相符时才可重新绑定。缺少原提示或匹配有歧义时保持 `unknown`，不重发生成或点击收费项。
+
+优先选择无额外费用标识的「1080p 已高清重塑」，不可选时保留「720p 原始尺寸」。服务端实测文件的分辨率。各镜头按原片独立入库。一次生成提案中不安排自动合成。用户继续要求剪辑或合并时，通过单独的本地任务引用这些原片。
 
 同一已核对的详情页多次下载超时且目录无变化时，侧车最多刷新一次原详情页。刷新前再次核对项目、成片、回执、完整提示和时长。有临时下载、活动菜单、正在编辑或页面仍提示下载中时跳过刷新。下一次查询仍须核对归属，不采用目录中碰巧已有的文件。返回项目后，若出现已识别的双按钮更新公告，仅按 Esc 关闭，再尝试读余额。缺少实际扣费凭据时保留未知，不能将余额变化当成账单。
 

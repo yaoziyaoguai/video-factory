@@ -411,16 +411,18 @@ describe("Model Pool Settings, Progressive Disclosure ProposalCard & Composer De
         />,
       );
 
-    expect(await screen.findByRole("article", { name: "默认文本大模型" })).toBeVisible();
-    expect(screen.getByText("用于新的请求和方案")).toBeVisible();
+    expect(await screen.findByRole("article", { name: "文本模型池" })).toBeVisible();
+    expect(screen.getByText(/用于新的请求和方案/)).toBeVisible();
 
     // 配音默认和 Edge 免费配音共存。
     await userEvent.click(screen.getByRole("tab", { name: /配音模型/ }));
-    expect(await screen.findByRole("article", { name: "默认配音模型" })).toBeVisible();
+    const pool = within(await screen.findByRole("article", { name: "配音模型池" }));
     expect(screen.getByText("新制作提案默认预选，可按次更换")).toBeVisible();
-    expect(screen.getByText("2 个已启用型号可选")).toBeVisible();
+    expect(pool.getByText("2 个已选 · 2 个可用")).toBeVisible();
     expect(screen.getByText("Edge 免费配音")).toBeVisible();
-    expect(screen.getAllByText("已启用").length).toBeGreaterThan(0);
+    expect(pool.getAllByText("默认")).toHaveLength(1);
+    expect(pool.getByRole("group", { name: /Speech 2.8 Turbo/ })).toHaveTextContent("默认");
+    expect(pool.getByRole("group", { name: "Edge 免费配音" })).toHaveTextContent("免费服务");
 
     // 1) 支持取消付费默认 → 进入无默认手动选态，且此时仍可将 Edge 免费配音『设为默认』
     await userEvent.click(screen.getByRole("button", { name: "取消默认" }));
@@ -436,6 +438,8 @@ describe("Model Pool Settings, Progressive Disclosure ProposalCard & Composer De
     await waitFor(() => expect(edgePatches).toHaveLength(1));
     expect(edgePatches[0]).toMatchObject({ enabled: true, isDefault: true });
     expect(await screen.findByText(/默认模型已切换到 Edge 免费配音/)).toBeVisible();
+    expect(pool.getAllByText("默认")).toHaveLength(1);
+    expect(within(pool.getByRole("group", { name: "Edge 免费配音" })).getByText("默认")).toBeVisible();
     expect(screen.getByRole("button", { name: "取消默认" })).toBeVisible();
     expect(screen.getByRole("button", { name: "配置默认音色" })).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "取消默认" }));

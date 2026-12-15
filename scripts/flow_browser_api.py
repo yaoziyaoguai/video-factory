@@ -121,7 +121,7 @@ MAX_UNKNOWN_ROUTE_BODY_BYTES = 64 * 1024
 MAX_IMAGES_PER_TASK = 5
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 DEFAULT_QUOTE_TTL_SECONDS = 900
-FLOW_VIDEO_DURATION_SECONDS = 8
+FLOW_VIDEO_DURATION_SECONDS = 15
 DEFAULT_ARTIFACT_RETENTION_DAYS = 7
 ARTIFACT_CLEANUP_INTERVAL_SECONDS = 6 * 3600
 MAX_CONCURRENT_UDS_CONNECTIONS = 16
@@ -298,8 +298,8 @@ def _validate_channel_parameters(channel: str, parameters: Any) -> dict[str, Any
         audio_mode = parameters.get("audioMode")
         if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
             raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
-        # 真实页面 Omni 1.2 Flash 时长固定 8 秒：合法但不支持的时长（如 5 秒）属能力不可用，而非输入非法。
-        if duration != FLOW_VIDEO_DURATION_SECONDS:
+        # 单镜用最长 15 秒，兼容已冻结的 8 秒任务，整片分镜与裁剪由上游处理。
+        if duration not in (FLOW_VIDEO_DURATION_SECONDS, 8):
             raise ApiHttpError(422, "CAPABILITY_UNAVAILABLE", not_submitted=True)
         # 仅放行已核实单步能力：Omni 1.2 Flash 原生 720p（1080p 另需放大步骤，不混作一步）。
         if (

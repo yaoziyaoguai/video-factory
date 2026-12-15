@@ -15,7 +15,7 @@ description: >-
 > **Frame 云端正式入口与持久会话边界**
 > - **Mac 关机独立运行（正式网页入口）**：Frame 主站通过只读挂载的本机受限 Unix Domain Socket（`AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock`）调用北京隔离 Linux 浏览器侧车（[flow-browser.md](../../../docker/flow-browser.md)、[flow_browser_api.py](../../../scripts/flow_browser_api.py)、[flow_browser_ui.py](../../../scripts/flow_browser_ui.py)），固定非 root `1002:1002`、`0700` `cloud-1` 持久 profile、正常 Chromium sandbox、会话 D-Bus + `gnome-keyring` 加密密钥环、零公网/TCP 端口、零 CDP。
 > - **登录不会随 Mac 退出**：远端 Chromium 在北京侧车内常驻运行，复用持久资料卷中的登录状态；关闭 Mac 屏幕共享或断开 SSH 不会中止远端浏览器，容器停机时通过 `SIGHUP` 正常刷盘退出。仅在首次登录、会话过期或 Google 要求核验时，才需通过 [flow_browser_login.sh](../../../scripts/flow_browser_login.sh) `attach`/`detach` 或 `北京-Flow-登录.command` 临时接入现有窗口。
-> - **真实模型与实时总价（严禁私有 RPC 或假报价）**：严禁调用旧 `studiowright` 私有 `batchexecute` RPC、`navigator.webdriver` 规避或双账号轮转。按 [Google Flow 官方模型与积分说明](https://support.google.com/flow/answer/16526234?hl=en)，在提示框 `Settings` 中显式核实并选中当前可用模型（`Omni Flash 1.2`，原生 720p、固定 8 秒，支持 `16:9` 或 `9:16`，不得替换型号），以页面实际显示的整次总积分（`flow_video_credits`）生成确认卡。默认示例为 720p、8 秒、`16:9`、1 份，北京页面一次实时报价为 24 网页积分。
+> - **真实模型与实时总价（严禁私有 RPC 或假报价）**：严禁调用旧 `studiowright` 私有 `batchexecute` RPC、`navigator.webdriver` 规避或双账号轮转。按 [Google Flow 官方模型与积分说明](https://support.google.com/flow/answer/16526234?hl=en)，在提示框 `Settings` 中显式核实并选中当前可用模型（`Omni Flash 1.2`，原生 720p、新镜头优先 [模型最长 15 秒](https://blog.google/innovation-and-ai/technology/developers-tools/introducing-gemini-omni-1-2-flash/)，支持 `16:9` 或 `9:16`，不得替换型号），以页面实际显示的整次总积分（`flow_video_credits`）生成确认卡。目标长度只决定分镜数量。20 秒先生成两条完整的 15 秒原片供用户查看，生成到此停止，等用户另行要求剪辑或合并后再用原片处理。单段默认 1 份。通过官方菜单优先下载无额外费用标识的「1080p 已高清重塑」，不可用时取 720p。不要用静态积分或套餐估算替代实时报价。
 
 ---
 

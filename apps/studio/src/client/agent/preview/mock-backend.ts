@@ -149,8 +149,8 @@ const CONNECTION_MODEL_META = new Map<string, ConnectionCatalogMeta>([
     externalUnit: "flow_video_credits",
     verificationNote: "Google Flow 订阅会员视频通道（Omni 1.2 Flash）：示例非真实报价，实际按会员页面核价，与 Flow Music 积分独立。",
     capabilitySummary: {
-      durationSecondsMin: 8,
-      durationSecondsMax: 8,
+      durationSecondsMin: 15,
+      durationSecondsMax: 15,
       resolutions: ["720p"],
       aspectRatios: ["16:9", "9:16"],
       requiresFirstFrame: false,
@@ -265,7 +265,7 @@ let providerConnections: ProviderConnection[] = [
         kind: "video",
         name: "Omni 1.2 Flash",
         modelId: "omni-flash-1.2",
-        features: ["订阅会员", "固定 8s", "720p", "flow_video_credits"],
+        features: ["订阅会员", "15s", "原生 720p", "优先下载官方 1080p", "flow_video_credits"],
         contextWindowTokens: null,
         maxOutputTokens: null,
         enabled: true,
@@ -588,7 +588,7 @@ function quoteOperationForModel(
       };
     }
     if (targetModel.providerId === "flow-browser") {
-      const credits = 24;
+      const credits = op.parameters.durationSeconds === 15 ? 60 : 24;
       const externalQuote: ExternalMembershipQuote = {
         channel: "flow_video",
         quoteId: `flow-vq-${previewDigest(`${op.operationId}:${targetModel.configurationRevisionId}:${op.parameters.durationSeconds}`).slice(0, 10)}`,
@@ -1031,7 +1031,7 @@ function seedStates(): void {
       message({
         id: "msg-trail-3",
         role: "assistant",
-        text: "「山径双镜开场预告」的制作提案已准备好：默认预选 Google Colab · LTX-2.5 与 Edge 免费配音。本方案有首帧，每镜 5 秒；Flow 只适合另做 8 秒纯文本方案。这里的报价仅作演示。",
+        text: "「山径双镜开场预告」的制作提案已准备好：默认预选 Google Colab · LTX-2.5 与 Edge 免费配音。本方案有首帧，每镜 5 秒。Flow 可另做 15 秒纯文本镜头。这里的报价仅作演示。",
         references: {
           artifacts: [{ artifactId: "art-teaser-storyboard", revisionId: "rev-teaser-storyboard-1" }],
           proposalIds: [trailProposal.id],
@@ -1315,7 +1315,7 @@ function seedStates(): void {
       workId: "work-coffee",
       title: "清晨手冲咖啡 · Flow Omni + Lyria 配乐 + Seedream 封面",
       purpose: "preview",
-      scope: "使用 Google Flow Omni 1.2 Flash 生成 8 秒手冲特写，Google Flow Lyria 生成独立配乐，火山方舟 Seedream 生成 16:9 封面",
+      scope: "使用 Google Flow Omni 1.2 Flash 生成 15 秒手冲特写，Google Flow Lyria 生成独立配乐，火山方舟 Seedream 生成 16:9 封面",
       requestSource: { requestId: "req-coffee-proposal", messageId: "msg-coffee-2" },
       inputSources: [coffeeScriptSource1],
       reviewInputs: [{
@@ -1338,7 +1338,7 @@ function seedStates(): void {
           quotePerAttempt: { currency: "CNY", amountMinor: 0 },
           priceKind: "estimate",
           model: FLOW_OMNI_BINDING,
-          parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
+          parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
         }, FLOW_OMNI_BINDING),
         quoteOperationForModel({
           operationId: "op-coffee-music",
@@ -1401,7 +1401,7 @@ function seedStates(): void {
       message({
         id: "msg-coffee-2",
         role: "assistant",
-        text: "手冲脚本 v2 与样片预览都已放进待确认区；同时准备好了 Flow Omni 1.2 Flash + Lyria + Seedream 的混合多通道提案，音乐缺少单次总价，不能提交；视频是 8 秒纯文本，不能直接换成 Colab。",
+        text: "手冲脚本 v2 与样片预览都已放进待确认区。Flow Omni 1.2 Flash + Lyria + Seedream 的混合多通道提案中，音乐缺少单次总价，不能提交。视频是 15 秒纯文本镜头，不能直接换成 Colab。",
         references: {
           artifacts: [
             { artifactId: "art-coffee-script", revisionId: "rev-coffee-script-2" },
@@ -1802,7 +1802,9 @@ function buildRunOperationsFromSpec(spec: ProductionSpec, state: RunOperation["s
           ...(state === "succeeded" ? {
             usage: {
               mediaDurationMs: op.parameters.durationSeconds * 1000,
-              resolution: op.parameters.resolution,
+              resolution: "1080p",
+              width: op.parameters.aspectRatio === "9:16" ? 1080 : 1920,
+              height: op.parameters.aspectRatio === "9:16" ? 1920 : 1080,
               externalUnit: "flow_video_credits" as const,
               estimatedExternalAmount: quoted,
               flow: { channel: "flow_video" as const, quoteId: op.externalQuote?.quoteId ?? "flow-vq-preview", creditsQuoted: quoted, outputCount: 1 },
@@ -1890,8 +1892,10 @@ function handleProposalRebind(proposalId: string, input: RebindProposal): RouteR
       if (!catalogEntry || catalogEntry.kind !== op.kind || catalogEntry.availability !== "configured") {
         return errorResult(409, "CAPABILITY_UNAVAILABLE", "所选模型在当前目录中不可用，请改选池内其他型号。");
       }
-      if (op.kind === "video" && catalogEntry.binding.providerId === "flow-browser" && (op.parameters.durationSeconds !== 8 || op.parameters.firstFrameSlot !== undefined))
-        return errorResult(400, "INVALID_INPUT", "Flow 视频要求 8 秒纯文本镜头。");
+      if (op.kind === "video" && catalogEntry.binding.providerId === "flow-browser"
+        && (op.parameters.durationSeconds !== 15 || op.parameters.resolution.toLowerCase() !== "720p"
+          || op.parameters.firstFrameSlot !== undefined || op.parameters.lastFrameSlot !== undefined || op.parameters.referenceImageSlots?.length))
+        return errorResult(400, "INVALID_INPUT", "Flow 视频要求 15 秒、原生 720p 的纯文本镜头。");
       if (op.kind === "video" && catalogEntry.binding.providerId === "colab" && (op.parameters.durationSeconds !== 5 || op.parameters.firstFrameSlot === undefined))
         return errorResult(400, "INVALID_INPUT", "Colab 需要固定 5 秒的首帧和提示词。");
       const updatedOp = quoteOperationForModel(op, catalogEntry.binding, change.voiceId);

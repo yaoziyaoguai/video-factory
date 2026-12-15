@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import email.parser
 import email.policy
 import hashlib
@@ -19,6 +20,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socketserver
 import stat
 import subprocess
@@ -2749,6 +2751,34 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         self.assertEqual([c["text"] for c in detail_page["controls"] if c["role"] == "entry"
                           and c["name"] == "可编辑文本"], ["Paper sailboat floating in water"])
         self.assertEqual(detail_page["history_texts"], [prompt])
+        history = tile_doc._children[2]._children[0]
+        lines = ["第2镜，跟拍小船", "同一片湖面", "光线连续。"]
+        paragraphs = [FakeAcc("paragraph", text=line) for line in lines]
+        with mock.patch.object(history, "_children", [
+            FakeAcc("list item", children=[
+                FakeAcc("section", children=[FakeAcc("text", text=prompt)]),
+                FakeAcc("button", "复制"),
+            ]),
+        ]):
+            self.assertEqual(run_helper("snapshot")[1]["history_texts"], [prompt])
+        with mock.patch.object(history, "_children", [
+            FakeAcc("list item", children=[*paragraphs, FakeAcc("button", "复制")]),
+            FakeAcc("list item", children=[FakeAcc("static", "另一镜")]),
+        ]):
+            self.assertEqual(run_helper("snapshot")[1]["history_texts"], ["\n".join(lines), "另一镜"])
+        for children in (
+            paragraphs, [FakeAcc("list item", children=[p]) for p in paragraphs],
+            [FakeAcc("list item", children=[paragraphs[0], FakeAcc("entry", children=paragraphs[1:])])],
+            [FakeAcc("list item", children=[paragraphs[0], FakeAcc("button", "复制"), *paragraphs[1:]])],
+            [FakeAcc("list item", children=[
+                FakeAcc("section", attrs=["tag:flow-grid-tile-container"], children=paragraphs),
+            ])],
+            [FakeAcc("list item", children=[*paragraphs, FakeAcc("static", "多出的尾句")])],
+            [FakeAcc("text", text="\n".join(lines), children=[*paragraphs, FakeAcc("static", "多出的尾句")])],
+        ):
+            with self.subTest(history_children=children), mock.patch.object(history, "_children", children):
+                entries = run_helper("snapshot")[1]["history_texts"]
+                self.assertNotIn(lines, [t.split() for t in entries])
         self.assertTrue(detail_page["eight_seconds"])
         self.assertTrue(detail_page["controls"][-1]["in_menu"])
         idx = str(detail_page["controls"][-1]["index"])
@@ -2756,6 +2786,57 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         _, verified_item = run_helper("act", idx, "click", "menu item", "720p 原始尺寸", target_page)
         self.assertTrue(verified_item["do_action"])
         self.assertEqual(action_log[-1], ("click", "720p 原始尺寸"))
+        self.assertEqual(detail_page["video_duration_seconds"], 8)
+        hd_label = "1080p 已高清重塑"
+        four_k = "4K 已高清重塑 · 消耗 50 个点数"
+        options = [FakeAcc("menu item", label, text=label, states=["enabled", "sensitive", "showing"])
+                   for label in ("720p 原始尺寸", hd_label, four_k)]
+        with (mock.patch.object(menu, "_children", options), mock.patch.object(timeline[-1], "name", "00:15:00")):
+            _, fifteen = run_helper("snapshot")
+            self.assertFalse(fifteen["eight_seconds"])
+            self.assertEqual(fifteen["video_duration_seconds"], 15)
+            self.assertEqual([(c["name"], c["text"], c["description"]) for c in fifteen["controls"] if c["in_menu"]],
+                             [(c.name, c.name, "") for c in options])
+            hd_index = str(fifteen["controls"][-2]["index"])
+            action_log.clear()
+            _, refused = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "8")
+            self.assertFalse(refused["do_action"])
+            self.assertEqual(action_log, [])
+            _, clicked_hd = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "15")
+            self.assertTrue(clicked_hd["do_action"])
+            self.assertEqual(action_log, [("click", hd_label)])
+            parts = [FakeAcc("static", "1080p"), FakeAcc("static", "已高清重塑")]
+            for text, children, allowed in (
+                ("", parts, True), ("\ufffc", [FakeAcc("static", hd_label)], True),
+                ("", [], False), ("\ufffc", parts[:1], False), ("HD", parts, False),
+                ("\ufffc", [*parts, FakeAcc("static", "10 credits")], False),
+                ("", [*parts, FakeAcc("static", description="Upgrade")], False),
+                ("", [*parts, FakeAcc("static", "免费", text="Costs 5 credits")], False),
+                ("", [*parts, None], False),
+            ):
+                with (self.subTest(compound=text, children=children),
+                      mock.patch.object(options[1], "_text", text),
+                      mock.patch.object(options[1], "_children", children)):
+                    action_log.clear()
+                    _, result = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "15")
+                    self.assertEqual(result["do_action"], allowed)
+                    self.assertEqual(action_log, [("click", hd_label)] if allowed else [])
+            for node, field, change in (
+                (options[1], "description", "Upgrade"), (options[1], "_text", hd_label + " · 消耗 50 个点数"),
+                (options[1], "_children", [FakeAcc("static", "10 credits")]),
+                (options[1], "_states", ["showing"]), (menu, "_children", [*options, options[1]]),
+                (tile_addr, "_text", target_page + "2"),
+            ):
+                with self.subTest(hd_change=change), mock.patch.object(node, field, change):
+                    action_log.clear()
+                    _, refused = run_helper("act", hd_index, "click", "menu item", hd_label, target_page)
+                    self.assertFalse(refused["do_action"])
+                    self.assertEqual(action_log, [])
+            _, refused = run_helper("act", str(int(hd_index) + 1), "click", "menu item", four_k, target_page)
+            self.assertFalse(refused["do_action"])
+            self.assertEqual(action_log, [])
+            with mock.patch.object(timeline[-1], "name", "00:15:01"):
+                self.assertIsNone(run_helper("snapshot")[1]["video_duration_seconds"])
         for field, value in (
             ("description", "此选项消耗 50 点"), ("_text", "Costs 50 credits"),
             ("description", "Upgrade to HD"), ("name", "4K 高清重塑 50 点"), ("_states", ["enabled"]),
@@ -2841,6 +2922,7 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
             self.assertEqual(rc, 0, res)
             if args[0] == "select_channel_tab" and res.get("matched"):
                 tab_music._states = ["enabled"]
+                tab_home._states = ["enabled"]
                 tab_proj._states = ["enabled", "selected"]
                 multi_addr._text = "flow.google.com/project/54f21f13-8208-41b4-8697-aa84eb07dde6?pli=1"
             return res
@@ -2853,6 +2935,31 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         ):
             nav_snap = drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
         self.assertEqual(nav_snap["address_url"], "flow.google.com/project/54f21f13-8208-41b4-8697-aa84eb07dde6?pli=1")
+        mock_detect.assert_not_called()
+        mock_sub_run.assert_not_called()
+
+        # 重启后前台是同源首页，仅有一个可辨认的项目标签时才切换。
+        tab_home._states = ["enabled", "selected"]
+        tab_proj._states = ["enabled"]
+        multi_addr._text = "flow.google.com/?pli=1"
+        action_log.clear()
+        with (
+            mock.patch.object(tile_doc, "_children", [FakeAcc("static", "项目")]),
+            mock.patch.object(drv, "_ensure_browser_alive"),
+            mock.patch.object(drv, "_run_atspi", side_effect=fake_nav_atspi),
+            mock.patch.object(ui, "detect_browser") as mock_detect,
+            mock.patch.object(ui.subprocess, "run") as mock_sub_run,
+        ):
+            for others in ([FakeAcc("page tab", "Google Flow", states=["enabled"])],
+                           [tab_proj, FakeAcc("page tab", "Google Flow - 另一个项目", states=["enabled"])]):
+                with mock.patch.object(multi_win._children[1], "_children", [tab_home, tab_music, *others]):
+                    with self.assertRaises(ui.UiDriverError) as err:
+                        drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+                    self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                    self.assertEqual(action_log, [])
+            restored = drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+        self.assertEqual(restored["address_url"], nav_snap["address_url"])
+        self.assertEqual(action_log, [("click", tab_proj.name)])
         mock_detect.assert_not_called()
         mock_sub_run.assert_not_called()
 
@@ -2918,6 +3025,8 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
             "clicked_names": [],
             "escape_count": 0,
             "generate_clicks": 0,
+            "video_clicks": [],
+            "filter_pressed": False,
             "top_settings_clicks": 0,
             "trigger_clicks": 0,
             "account_open_clicks": 0,
@@ -2926,7 +3035,9 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
 
         def build_zh_snapshot() -> dict[str, Any]:
             price = 24 * state["x_count"]
-            trigger_summary = f"视频 · {state['resolution']} · {state['fixed_duration']} 秒x{state['x_count']}"
+            active_filter = 6 if state["filter_pressed"] else 5
+            trigger_summary = (f"视频 · {state['resolution']} · {state['fixed_duration']} 秒x{state['x_count']}"
+                               if state["video_mode"] else f"图片 · x{state['x_count']}")
             controls: list[dict[str, Any]] = [
                 {
                     "index": 0,
@@ -2947,7 +3058,7 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
                     "bbox": [82, 122, 136, 26],
                 },
                 {
-                    "index": 5,
+                    "index": 4,
                     "role": "entry",
                     "name": "搜索",
                     "text": "",
@@ -2955,6 +3066,12 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
                     "states": ["editable", "enabled", "focusable", "sensitive", "showing", "single line", "visible"],
                     "bbox": [314, 122, 382, 26],
                 },
+                *[
+                    {"index": i, "role": "toggle button", "name": label, "text": label,
+                     "states": ["enabled", "showing", *(["pressed"] if i == active_filter else [])],
+                     "bbox": [100, 350, 40, 30]}
+                    for i, label in enumerate(("所有媒体", "视频", "角色", "场景"), 5)
+                ],
                 {
                     "index": 9,
                     "role": "button",
@@ -3028,6 +3145,8 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
                     "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
                     "bbox": [676, 810, 149, 32],
                 },
+                {"index": 24, "role": "toggle button", "name": "Flow 智能体",
+                 "description": "开启 Flow 智能体", "states": ["enabled", "showing"]},
                 {
                     "index": 25,
                     "role": "button",
@@ -3246,7 +3365,12 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
                     return {"ok": True, "focused": True, "bbox": ctrl["bbox"]}
                 if mode == "click":
                     state["clicked_names"].append(cname)
-                    if idx == 9:
+                    if idx in (6, 27):
+                        state["video_clicks"].append(idx)
+                    if idx == 6:
+                        state["filter_pressed"] = True
+                        state["settings_open"] = False
+                    elif idx == 9:
                         state["top_settings_clicks"] += 1
                     elif idx == 11:
                         state["account_open_clicks"] += 1
@@ -3325,6 +3449,7 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
             self.assertEqual(q_res.output_count, 1)
             self.assertEqual(q_res.unit, "flow_video_credits")
             self.assertEqual(state["top_settings_clicks"], 0)
+            self.assertEqual(state["video_clicks"], [])
             self.assertEqual(state["trigger_clicks"], 1)
             self.assertEqual(state["selected_model"], "Omni 1.2 Flash")
             self.assertFalse(state["settings_open"])
@@ -3337,6 +3462,8 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
             # 2) reCAPTCHA 断连下 submit（仅存在常驻断连横幅、尚无新卡片/新报错）：
             #    不前置拦截，写入「您希望创作什么？」并正常点击 1 次「开始生成」，meta 记录 recaptcha_service_unreachable=True，
             #    stderr 打固定诊断且不含网页原文；因无新增报错，保持 submitted（绝不把常驻横幅误判为 failed）。
+            # 提交前切回图片模式，网格的同名筛选已按下，仍须只点击弹层单选。
+            state.update(video_mode=False, filter_pressed=True)
             stderr_buf = io.StringIO()
             with contextlib.redirect_stderr(stderr_buf):
                 sub_rec = drv.submit(
@@ -3355,6 +3482,8 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
                     )
                 )
             self.assertEqual(sub_rec.state, "submitted")
+            self.assertEqual(state["video_clicks"], [27])
+            self.assertTrue(state["video_mode"])
             self.assertIs(sub_rec.not_submitted, False)
             self.assertEqual(sub_rec.credits_quoted, 24)
             self.assertIsNone(sub_rec.credits_spent)
@@ -3431,7 +3560,7 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
             self.assertIsNone(q_card_fail.credits_spent)
             state["cards"] = []
 
-            # 3) 页面固定 8 秒而请求 5 秒 -> CAPABILITY_UNAVAILABLE（notSubmitted=True），并收起弹层
+            # 3) 单镜契约不允许 5 秒，收起弹层且不提交。
             state["prompt"] = ""
             with self.assertRaises(contract.UiDriverError) as dur_err:
                 drv.quote(
@@ -3470,7 +3599,7 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
                 self.assertFalse(state["model_menu_open"], f"menu leaked open for {variant}")
             state["model_menu_variant"] = "normal"
 
-            # 4b) 选完 Omni 1.2 Flash 关菜单后的弹层正向特征核验：缺 360p/720p、出现 4/6/8/10 秒 radio、或非固定 8 秒文本 -> Esc + CAPABILITY_UNAVAILABLE (notSubmitted=True)
+            # 4b) 缺分辨率、有时长单选组或仅显示不支持的静态时长时，收起弹层且不提交。
             for sig_var in ("missing_resolution_radios", "duration_radios_4_6_8_10", "missing_8s_fixed_text"):
                 state["popover_signature_variant"] = sig_var
                 state["settings_open"] = False
@@ -3591,6 +3720,18 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         self.driver = ui.OfficialFlowUiDriver(
             state_dir=self.root / "state", media_root=self.root / "media", home_override=str(self.root),
         )
+
+    def _write_editor_video(self, dest: pathlib.Path, duration: int, height: int = 720) -> None:
+        fixture = self.root / f"{duration}s-{height}p.mp4"
+        if not fixture.exists():
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                self.skipTest("验证官方详情下载的实际时长和分辨率需要 ffmpeg")
+            subprocess.run([
+                ffmpeg, "-v", "error", "-f", "lavfi", "-i", f"color=s={height * 16 // 9}x{height}:r=1:d={duration}",
+                "-c:v", "libx264", "-preset", "ultrafast", str(fixture),
+            ], check=True)
+        shutil.copyfile(fixture, dest)
 
     def test_unverified_image_requests_stop_before_browser_interaction(self) -> None:
         from scripts.flow_browser_contract import UiDriverError, UiSubmitRequest
@@ -3940,6 +4081,76 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             self.assertEqual(error.exception.state, "unknown")
             mouse.assert_not_called()
 
+    def test_video_multiline_history_and_pending_hd_stay_on_verified_editor(self) -> None:
+        from scripts import flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiQueryRequest
+
+        prompt = "第2镜，跟拍小船\n同一片湖面\n光线连续。"
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        addr = "flow.google.com/project/sail/edit/asset"
+        meta = {"project_id": "sail", "verified_asset_id": "asset", "verified_tile_id": "clip-two",
+                "duration_seconds": 15, "submitted": True, "task_id": bound, "is_grid_tile": True,
+                "pre_click_cards_observed": True, "pre_click_card_ids": []}
+        req = UiQueryRequest(attempt_id="two", channel="flow_video", unit="flow_video_credits",
+                             model_id="omni-flash-1.2", parameters={"durationSeconds": 15}, task_id=bound,
+                             output_dir=self.driver._media_root / "two" / "raw", meta={}, prompt=prompt)
+        hd = {"role": "menu item", "name": "1080p 已高清重塑", "text": "1080p 已高清重塑",
+              "in_menu": True, "states": ["enabled", "sensitive"]}
+        original = {**hd, "name": "720p 原始尺寸", "text": "720p 原始尺寸"}
+        ready = {"address_url": addr, "history_texts": [prompt], "video_duration_seconds": 15,
+                 "controls": [original, hd]}
+        waiting = {**ready, "controls": [original, {**hd, "states": ["showing"]}]}
+        collapsed = "  ".join(prompt.splitlines())
+        for history, expected in (
+            ([prompt], hd), ([collapsed], hd), ([prompt.replace("\n", "\r\n\t")], hd),
+            (prompt.splitlines(), None), ([prompt[:-1]], None), ([collapsed + " 多余文本"], None),
+            ([prompt.replace("2镜", "1镜")], None), ([prompt.replace("\n", "")], None),
+            ([collapsed, collapsed], None), ("前缀" + prompt, None),
+        ):
+            with (self.subTest(history=history), mock.patch.object(self.driver, "_snapshot") as read,
+                  mock.patch.object(self.driver, "_click_control") as click):
+                choice, _ = self.driver._renamed_video_download(req, {**ready, "history_texts": history}, meta, bound)
+                self.assertEqual(choice and choice["name"], expected and expected["name"])
+                read.assert_not_called()
+                click.assert_not_called()
+        for changes, expected in (
+            ({}, hd), ({"history_texts": [collapsed]}, hd), ({"history_texts": prompt.splitlines()}, None),
+            ({"address_url": addr + "2"}, None), ({"address_url": addr.replace("sail", "other")}, None),
+            ({"video_duration_seconds": 8}, None), ({"controls": []}, None),
+            ({"controls": [original, {**hd, "description": "Costs 5 credits"}]}, original),
+            ({"controls": [original, hd, hd]}, original),
+        ):
+            with (self.subTest(changes=changes), mock.patch.object(ui.time, "sleep"),
+                  mock.patch.object(self.driver, "_snapshot", return_value={**ready, **changes}) as read,
+                  mock.patch.object(self.driver, "_click_control") as click):
+                choice, _ = self.driver._renamed_video_download(req, waiting, meta, bound)
+                self.assertEqual(choice and choice["name"], expected and expected["name"])
+                self.assertEqual(read.call_count, 1)
+                self.assertLessEqual(read.call_args.kwargs["timeout_s"], 2.5)
+                click.assert_not_called()
+        with (mock.patch.object(ui.time, "monotonic", side_effect=[0, 0, 3]), mock.patch.object(ui.time, "sleep"),
+              mock.patch.object(self.driver, "_snapshot") as read):
+            choice, _ = self.driver._renamed_video_download(req, waiting, meta, bound)
+            self.assertIsNone(choice)
+            read.assert_not_called()
+
+        # 下载回执未到时，同一镜再次查询不能重开菜单或补点 720p。
+        download = {"role": "button", "name": "下载媒体内容", "states": ["enabled", "sensitive"]}
+        detail = {**ready, "history_texts": [collapsed], "controls": [download], "cards": [], "texts": []}
+        menu = {**detail, "controls": ready["controls"]}
+        self.driver._save_attempt_meta(req.attempt_id, meta)
+        self.driver._download_timeout_s = 0
+        with (mock.patch.object(self.driver, "_navigate_to_channel", return_value=detail),
+              mock.patch.object(self.driver, "_snapshot", side_effect=[waiting, menu, menu]),
+              mock.patch.object(self.driver, "_click_control") as click,
+              mock.patch.object(self.driver, "_press_key") as keyboard, mock.patch.object(ui.time, "sleep")):
+            for _ in range(2):
+                with self.assertRaises(ui.UiDriverError) as timeout:
+                    self.driver.query(req)
+                self.assertEqual(timeout.exception.code, "MEDIA_UNAVAILABLE")
+            self.assertEqual([call.args[0]["name"] for call in click.call_args_list], [download["name"], hd["name"]])
+            keyboard.assert_not_called()
+
     def test_renamed_video_query_and_recovery(self) -> None:
         from scripts.flow_browser_contract import UiQueryRequest
 
@@ -3957,7 +4168,9 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         back = button("返回按钮，用于前往上一页")
         download = button("下载媒体内容")
         original = button("720p 原始尺寸", "menu item")
-        paid = button("4K 高清重塑 50 点", "menu item")
+        paid = button("4K 已高清重塑 · 消耗 50 个点数", "menu item")
+        hd = button("1080p 已高清重塑", "menu item")
+        hd_en = button("1080p Upscaled", "menu item")
         title_entry = {**button("可编辑文本", "entry"), "text": title}
         old_title = "Earlier sailboat"
         old_id = "tile-" + hashlib.sha256(old_title.encode()).hexdigest()[:16] + "-1"
@@ -3977,7 +4190,34 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         second_title = "Another distinct sailboat"
         second_id = "tile-" + hashlib.sha256(second_title.encode()).hexdigest()[:16] + "-1"
         second_ready = {**card, "name": second_title, "card_id": second_id}
+        long_meta = {**meta, "duration_seconds": 15}
+        late_meta = {**long_meta, "task_id": None, "expected_tile_id": bound}
+        long_detail = {**detail, "video_duration_seconds": 15, "eight_seconds": False}
+        long_menu = {**long_detail, "controls": [original, hd, paid]}
+        disabled = {**long_menu, "controls": [original, {**hd, "states": ["showing"]}, paid]}
         for case, record, start, snapshots, expected_controls, boxes, success in (
+            ("long-hd", long_meta, grid, [long_detail, long_menu], [download, hd], 1, True),
+            ("late-renamed", late_meta, grid, [long_detail, long_menu], [download, hd], 1, True),
+            ("late-renamed-foreign", late_meta, grid, [{**long_detail, "history_texts": [other_prompt]}], [], 1, False),
+            ("late-renamed-wrong-duration", late_meta, grid, [detail], [], 1, False),
+            ("late-renamed-duplicate", late_meta, {**grid, "cards": [card, second_ready]}, [], [], 0, False),
+            ("long-en", long_meta, grid, [long_detail, {**long_menu, "controls": [paid, hd_en, original]}],
+             [download, hd_en], 1, True),
+            ("long-old-player", long_meta, grid, [detail], [], 1, False),
+            ("old-long-player", meta, grid, [long_detail], [], 1, False),
+            ("long-menu-drift", long_meta, grid, [long_detail, menu], [download], 1, False),
+            ("long-bound", {**long_meta, "verified_asset_id": "asset", "verified_tile_id": card["card_id"]},
+             {**grid, "cards": [{**second_ready, "bbox": [400, 60, 300, 180]}, card]},
+             [long_detail, long_menu], [download, hd], 1, True),
+            ("hd-disabled", long_meta, grid, [long_detail, *([disabled] * 5)], [download, original], 1, True),
+            *[(f"hd-fallback-{i}", long_meta, grid,
+               [long_detail, {**long_menu, "controls": [original, *items, paid]}], [download, original], 1, True)
+              for i, items in enumerate((
+                  [], [hd, hd_en], [button("1080p 已高清重塑 · 消耗 10 个点数", "menu item")],
+                  [{**hd, "description": "Upgrade to Pro"}], [{**hd, "text": "Costs 5 credits"}],
+                  [button("1080p HD", "menu item")],
+                  [{**hd, "in_menu": False}], [{**hd, "in_grid": True}], [{**hd, "text": ""}],
+              ))],
             ("grid", meta, grid, [detail, menu], [download, original], 1, True),
             ("multiple-distinct", multi, multi_grid, [detail, menu], [download, original], 1, True),
             ("reordered", multi, multi_grid, [{**detail, "address_url": project + "/edit/old-asset",
@@ -4025,12 +4265,15 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             with self.subTest(case=case):
                 self.driver._save_attempt_meta(case, dict(record))
                 req = UiQueryRequest(attempt_id=case, channel="flow_video", unit="flow_video_credits",
-                                     model_id="omni-flash-1.2", parameters={}, task_id=record["task_id"],
-                                     output_dir=self.root / case, meta={}, prompt=prompt)
+                                     model_id="omni-flash-1.2", parameters=(
+                                         {"durationSeconds": 15} if "duration_seconds" in record else {}
+                                     ), task_id=record["task_id"],
+                                     output_dir=self.driver._media_root / case / "raw", meta={}, prompt=prompt)
                 def click(ctrl, *, not_submitted):
                     self.assertEqual(ctrl["verified_editor"], "flow.google.com/project/sail/edit/asset")
-                    if ctrl["name"] == original["name"]:
-                        copy_sample_mp4_or_minimal(self.driver._browser_downloads_dir / "sail.mp4")
+                    if ctrl["name"] in (original["name"], hd["name"], hd_en["name"]):
+                        self._write_editor_video(self.driver._browser_downloads_dir / "sail.mp4",
+                                                 record.get("duration_seconds", 8), 1080 if ctrl["name"] == hd["name"] else 720)
                 with (
                     mock.patch.object(self.driver, "_navigate_to_channel", return_value=start) as navigate,
                     mock.patch.object(self.driver, "_snapshot", side_effect=snapshots),
@@ -4039,13 +4282,19 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                     mock.patch.object(self.driver, "_click_control", side_effect=click) as controls,
                 ):
                     result = self.driver.query(req)
-                    self.assertEqual(result.task_id, req.task_id)
+                    self.assertEqual(result.task_id, card["card_id"] if case == "late-renamed" else req.task_id)
                     self.assertEqual(result.state, "succeeded" if success else "unknown")
                     if case in ("unbound-prefix", "reordered", "reused-paid"):
                         self.assertEqual(self.driver._load_attempt_meta(case), record)
                     if success:
-                        verify_media_file(result.media_path, "video")
+                        facts = verify_media_file(result.media_path, "video")
+                        if "height" in facts:
+                            measured = self.driver._load_attempt_meta(case)["download_facts"]
+                            self.assertEqual(measured["height"], 1080 if case in ("long-hd", "late-renamed", "long-bound") else 720)
+                            self.assertEqual(measured["duration_ms"], record.get("duration_seconds", 8) * 1000)
                         self.assertEqual(self.driver.query(req).media_path, result.media_path)
+                        wrong = dataclasses.replace(req, parameters={"durationSeconds": 8 if req.parameters else 15})
+                        self.assertEqual(self.driver.query(wrong).state, "unknown")
                     navigate.assert_called_once()
                     self.assertEqual([c.args[0]["name"] for c in controls.call_args_list], [c["name"] for c in expected_controls])
                     self.assertEqual(mouse.call_args_list, [mock.call(card["bbox"], not_submitted=False)] * boxes)
@@ -4327,6 +4576,48 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         self.assertEqual(saved_cancel["content_type"], "video/mp4")
         self.assertEqual(saved_cancel["observed_balance_after"], 25002)
 
+    def test_reuse_video_project_from_home_requires_clear_source_and_verified_destination(self) -> None:
+        from scripts import flow_browser_ui as ui
+
+        home = {"address_url": ui.FLOW_VIDEO_URL, "has_document": True, "texts": ["Flow"], "controls": []}
+        project = {**home, "address_url": "flow.google.com/project/p123"}
+        draft = {"role": "entry", "text": "draft", "states": ["editable", "multi line"]}
+        challenge = {**home, "texts": ["Confirm you're not a robot"]}
+        tab = {"matched": True, "do_action": True, "bbox": [10, 5, 180, 30]}
+        with (
+            mock.patch.object(self.driver, "_snapshot") as snapshot,
+            mock.patch.object(self.driver, "_run_atspi", return_value=tab) as select,
+            mock.patch.object(self.driver, "_click_bbox") as click,
+            mock.patch.object(ui, "detect_browser") as detect,
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            for ctrl in (draft, {"role": "entry", "name": "Prompt", "text": "", "states": ["sensitive"]},
+                         {"role": "button", "name": "设置触发器", "states": ["enabled"]}):
+                snapshot.return_value = {**home, "controls": [ctrl]}
+                self.assertIs(self.driver._navigate_to_channel("flow_video", preserve_if_same_origin=True,
+                                                              not_submitted=True), snapshot.return_value)
+            snapshot.return_value = challenge
+            with self.assertRaises(ui.UiDriverError) as auth:
+                self.driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+            self.assertEqual(auth.exception.code, "AUTH_REQUIRED")
+            select.assert_not_called()
+
+            # 同源根地址可能是切换前的旧快照，只有项目 URL 可确认切换完成。
+            snapshot.side_effect = [home, home, project]
+            self.assertIs(self.driver._navigate_to_channel("flow_video", preserve_if_same_origin=True,
+                                                          not_submitted=True), project)
+            select.assert_called_once()
+            for wrong in (home, {**project, "address_url": "http://flow.google.com/project/p123"},
+                          {**project, "address_url": "https://other.example/project/p123"},
+                          {**project, "address_url": "flow.google.com/other?next=/project/p123"},
+                          {**project, "controls": [draft]}):
+                snapshot.side_effect = [home, wrong]
+                with mock.patch.object(ui.time, "monotonic", side_effect=[0, 1, 4]), self.assertRaises(ui.UiDriverError) as err:
+                    self.driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+                self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            click.assert_not_called()
+            detect.assert_not_called()
+
     def test_submit_captures_project_id_redirect_and_query_navigates_back(self) -> None:
         from scripts import flow_browser_ui as ui
         from scripts.flow_browser_contract import UiQueryRequest, UiSubmitRequest
@@ -4339,12 +4630,14 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             "controls": [gen_btn],
             "cards": [],
         }
+        expected_tile = "tile-" + hashlib.sha256(b"Desert sunrise").hexdigest()[:16] + "-1"
         redirected_snap = {
             "address_url": "https://flow.google.com/project/proj-new-777",
             "has_document": True,
             "texts": ["Model: Omni 1.2 Flash", "Balance: 976"],
             "controls": [gen_btn],
-            "cards": [{"card_id": "tile-redirect-1", "is_grid_tile": True, "texts": ["Generating"], "control_indices": []}],
+            "cards": [{"card_id": expected_tile, "name": "Desert sunrise", "is_grid_tile": True,
+                       "texts": ["Generating"], "control_indices": []}],
         }
         req_sub = UiSubmitRequest(
             attempt_id="att-proj-redir", channel="flow_video", model_id="omni-flash-1.2", prompt="Desert sunrise",
@@ -4360,7 +4653,7 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             mock.patch.object(self.driver, "_snapshot", return_value=redirected_snap),
         ):
             sub_res = self.driver.submit(req_sub)
-        self.assertEqual(sub_res.task_id, "tile-redirect-1")
+        self.assertEqual(sub_res.task_id, expected_tile)
         saved = self.driver._load_attempt_meta("att-proj-redir")
         assert saved is not None
         self.assertEqual(saved["project_id"], "proj-new-777")
@@ -4389,12 +4682,90 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         ):
             q_res = self.driver.query(UiQueryRequest(
                 attempt_id="att-proj-redir", channel="flow_video", unit="flow_video_credits",
-                model_id="omni-flash-1.2", parameters={}, task_id="tile-redirect-1",
+                model_id="omni-flash-1.2", parameters={}, task_id=expected_tile,
                 output_dir=self.root / "redir_raw", meta={},
             ))
         self.assertEqual(q_res.state, "submitted")
         self.assertEqual(len(nav_cmds), 1)
         self.assertEqual(nav_cmds[0][-1], "https://flow.google.com/project/proj-new-777")
+
+    def test_video_same_prompt_tile_refused_before_submit_marker_and_click(self) -> None:
+        from scripts.flow_browser_contract import UiDriverError, UiSubmitRequest
+
+        prompt = "Desert sunrise"
+        prefix = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-"
+        for channel, suffix in (("flow_video", "1"), ("flow_video", "12"), ("flow_video", "2"), ("flow_music", "1")):
+            video = channel == "flow_video"
+            button = {"index": 0, "role": "button", "name": "Generate 8 credits", "states": ["enabled", "sensitive"]}
+            old = {"card_id": prefix + suffix, "name": prompt, "is_grid_tile": True, "video_thumbnail": True}
+            page = {"address_url": "flow.google.com/project/pier" if video else self.driver._urls[channel],
+                    "controls": [button], "texts": [], "cards": [old]}
+            start = {**page, "cards": []} if suffix == "12" else page
+            new = {"card_id": "track-new", "texts": ["Generating"], "control_indices": []}
+            req = UiSubmitRequest("same-" + channel + suffix, channel, "omni-flash-1.2" if video else "flow-lyria",
+                                  "Desert\nsunrise" if suffix == "2" else prompt,
+                                  {"durationSeconds": 15} if video else {"format": "wav"}, 1, "q", 8,
+                                  f"{channel}_credits", (), self.root)
+            with (self.subTest(channel=channel, suffix=suffix),
+                  mock.patch.object(self.driver, "_navigate_to_channel", return_value=start),
+                  mock.patch.object(self.driver, "_ensure_settings_and_apply_parameters", return_value=(start, req.model_id, False)),
+                  mock.patch.object(self.driver, "_enter_prompt", return_value=page) as enter,
+                  mock.patch("scripts.flow_browser_ui.extract_verifiable_quote", return_value={
+                      "credits": 8, "observed_balance": 20, "observed_output_count": 1}),
+                  mock.patch.object(self.driver, "_click_control") as click,
+                  mock.patch.object(self.driver, "_snapshot", return_value={**page, "cards": [old, new]}),
+                  mock.patch.object(self.driver, "_save_attempt_meta", wraps=self.driver._save_attempt_meta) as save):
+                if video:
+                    with self.assertRaises(UiDriverError) as caught:
+                        self.driver.submit(req)
+                    self.assertEqual((caught.exception.code, caught.exception.not_submitted), ("CONFLICT", True))
+                    click.assert_not_called()
+                    save.assert_not_called()
+                    self.assertIsNone(self.driver._load_attempt_meta(req.attempt_id))
+                    if suffix in ("1", "2"):
+                        enter.assert_not_called()
+                    else:
+                        enter.assert_called_once_with(start, prompt)
+                else:
+                    self.assertEqual(self.driver.submit(req).task_id, "track-new")
+                    enter.assert_called_once_with(page, prompt)
+                    click.assert_called_once_with(button, not_submitted=False, submitting=True)
+
+    def test_video_late_tile_after_other_shot_never_resubmits(self) -> None:
+        from scripts import flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiSubmitRequest
+
+        def tile(prompt: str) -> dict[str, Any]:
+            return {"card_id": "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1",
+                    "name": prompt, "texts": ["Generating"], "is_grid_tile": True, "control_indices": []}
+
+        prefix = "This same opening sentence is longer than the stored snippet. "
+        old, current = tile(prefix + "Shot one"), tile(prefix + "Shot two")
+        generate = {"index": 0, "role": "button", "name": "Generate 60 credits", "states": ["enabled", "sensitive"]}
+        project = {"address_url": "flow.google.com/project/desert", "controls": [generate], "cards": [],
+                   "texts": ["Model: Omni 1.2 Flash", "15s", "Balance: 1000"]}
+        req = UiSubmitRequest(
+            attempt_id="att-late", channel="flow_video", model_id="omni-flash-1.2", prompt=current["name"],
+            parameters={"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none"},
+            output_count=1, quote_id="q-late", max_credits=60, unit="flow_video_credits",
+            image_paths=(), output_dir=self.root / "late",
+        )
+        with (mock.patch.object(self.driver, "_navigate_to_channel", return_value=project) as navigate,
+              mock.patch.object(self.driver, "_enter_prompt", return_value=project),
+              mock.patch.object(self.driver, "_click_control") as click,
+              mock.patch.object(self.driver, "_snapshot", side_effect=[
+                  {**project, "address_url": "flow.google.com/project/other", "cards": [current]},
+                  {**project, "cards": [old]},
+              ]), mock.patch.object(ui.time, "sleep"),
+              mock.patch.object(ui.time, "monotonic", side_effect=range(20))):
+            result = self.driver.submit(req)
+            self.assertEqual((result.state, result.task_id, result.not_submitted), ("submitted", None, False))
+            navigate.return_value = {**project, "cards": [old, {**current, "card_id": current["card_id"][:-1] + "2"}, current]}
+            self.assertIsNone(self.driver.submit(req).task_id)
+            navigate.return_value = {**project, "cards": [old, current]}
+            recovered = self.driver.submit(req)
+            self.assertEqual((recovered.state, recovered.task_id), ("submitted", current["card_id"]))
+            click.assert_called_once_with(generate, not_submitted=False, submitting=True)
 
     def test_pre_submit_subprocess_translation_atspi_stderr_finally_and_pid_cache(self) -> None:
         from scripts import flow_browser_ui as ui
@@ -4562,7 +4933,6 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
 
     def _check_grid_balance(self, *, announcement_visible: bool) -> None:
         from scripts.flow_browser_contract import UiQueryRequest
-        from scripts.test_flow_browser_p0 import copy_sample_mp4_or_minimal
 
         project = "https://flow.google.com/project/sail"
         prompt = "Paper sailboat drifts across a calm dawn pond"
@@ -4634,7 +5004,7 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             model_id="omni-flash-1.2",
             parameters={},
             task_id=bound,
-            output_dir=self.root / "detail-balance-after",
+            output_dir=self.driver._media_root / "detail-balance-after" / "raw",
             meta={},
             prompt=prompt,
         )
@@ -4643,7 +5013,7 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         def fake_click(ctrl, *, not_submitted):
             clicked.append(str(ctrl.get("name", "")))
             if ctrl.get("name") == original["name"]:
-                copy_sample_mp4_or_minimal(self.driver._browser_downloads_dir / "sail-bal.mp4")
+                self._write_editor_video(self.driver._browser_downloads_dir / "sail-bal.mp4", 8)
 
         # 实际回传后，项目地址已恢复，但“最新资讯”可能还盖住了账号入口。
         announcement = {**grid_after, "texts": ["Introducing a new model", "查看所有更新日志", "开始使用"],
@@ -4694,7 +5064,8 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         self.driver._download_timeout_s = 0
         def timeout():
             with self.assertRaises(UiDriverError) as caught:
-                self.driver._download_bound_card_to_output_dir(download_controls=[original], output_dir=self.root,
+                self.driver._download_bound_card_to_output_dir(download_controls=[original],
+                                                             output_dir=self.driver._media_root / "stalled" / "raw",
                                                              attempt_id="stalled", channel="flow_video", verified_prompt=prompt)
             self.assertEqual(caught.exception.code, "MEDIA_UNAVAILABLE")
         with (mock.patch.object(self.driver, "_snapshot", return_value=snap) as read,
@@ -4720,8 +5091,250 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             self.assertEqual(keyboard.call_args.args[0][-1], "ctrl+r")
             timeout()
             self.assertEqual(keyboard.call_count, 1)
-            self.assertTrue(all(call.args[0] is original for call in click.call_args_list))
+            click.assert_called_once_with(original, not_submitted=False)
             self.assertEqual(self.driver._load_attempt_meta("stalled")["task_id"], bound)
+
+    def _pending_editor_video(self, attempt: str):
+        from scripts.flow_browser_contract import UiQueryRequest
+
+        prompt = "Shot one at the pier"
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        raw = self.driver._media_root / attempt / "raw"
+        raw.mkdir(parents=True)
+        req = UiQueryRequest(attempt, "flow_video", "flow_video_credits", "omni-flash-1.2",
+                             {"durationSeconds": 15}, bound, raw, {}, prompt=prompt)
+        meta = {"attempt_id": attempt, "channel": req.channel, "model_id": req.model_id, "submitted": True,
+                "project_id": "sail", "verified_asset_id": "asset", "verified_tile_id": "tile-2d68085a14d4c277-1",
+                "duration_seconds": 15, "task_id": bound, "expected_tile_id": bound, "is_grid_tile": True,
+                "pre_click_cards_observed": True, "pre_click_card_ids": [], "staged_media_path": None,
+                "credits_quoted": 60, "observed_balance_before": 1000}
+        self.driver._save_attempt_meta(attempt, meta)
+        marker = {"attempt_id": attempt, "editor": "flow.google.com/project/sail/edit/asset",
+                  "name": "1080p 已高清重塑", "before": {}}
+        self.driver._save_private_json(self.driver._pending_video_path, marker)
+        return req, meta, marker, raw / f"receipt_{attempt}.mp4"
+
+    def test_moved_video_recovered_before_browser_and_pending_released_after_receipt(self) -> None:
+        from scripts import flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiSubmitRequest
+
+        req, meta, marker, staged = self._pending_editor_video("moved")
+        self._write_editor_video(staged, 15)
+        restarted = ui.OfficialFlowUiDriver(state_dir=self.root / "state", media_root=self.root / "media",
+                                            home_override=str(self.root))
+        with (mock.patch.object(restarted, "_navigate_to_channel", side_effect=AssertionError("unexpected browser")),
+              mock.patch.object(restarted, "_click_control") as click):
+            with mock.patch.object(restarted, "_save_attempt_meta", side_effect=OSError("write failure")):
+                with self.assertRaises(OSError):
+                    restarted.query(req)
+            self.assertTrue(staged.is_file())
+            self.assertTrue(restarted._pending_video_path.is_file())
+            result = restarted.submit(UiSubmitRequest(req.attempt_id, req.channel, req.model_id, req.prompt,
+                                                      req.parameters, 1, "q", 60, req.unit, (), req.output_dir))
+            self.assertEqual((result.state, result.task_id, result.media_path, result.content_type),
+                             ("succeeded", req.task_id, staged, "video/mp4"))
+            self.assertEqual((result.credits_quoted, result.observed_balance_before, result.credits_spent), (60, 1000, None))
+            saved = restarted._load_attempt_meta(req.attempt_id)
+            self.assertEqual(saved["staged_media_path"], str(staged))
+            self.assertEqual(saved["downloaded_tile_ids"], [meta["verified_tile_id"]])
+            self.assertEqual(saved["download_facts"], {"duration_ms": 15000, "height": 720, "width": 1280})
+            self.assertFalse(restarted._pending_video_path.exists())
+            # 回执已落盘、删除标记前再次退出，原任务重查也必须清理。
+            restarted._save_private_json(restarted._pending_video_path, marker)
+            self.assertEqual(restarted.query(req).media_path, staged)
+            self.assertFalse(restarted._pending_video_path.exists())
+            self.assertEqual(restarted._load_attempt_meta(req.attempt_id)["downloaded_tile_ids"], [meta["verified_tile_id"]])
+            click.assert_not_called()
+
+    def test_next_video_reconciles_moved_file_only_for_original_attempt(self) -> None:
+        req, _, marker, staged = self._pending_editor_video("original")
+        self._write_editor_video(staged, 15)
+        self.assertIsNone(self.driver._pending_video_download("next", marker["editor"] + "2"))
+        self.assertEqual(self.driver._load_attempt_meta(req.attempt_id)["staged_media_path"], str(staged))
+        self.assertFalse(self.driver._pending_video_path.exists())
+        self.assertIsNone(self.driver._load_attempt_meta("next"))
+
+    def test_moved_legacy_video_requires_matching_duration_and_resumes_without_download(self) -> None:
+        req, meta, marker, staged = self._pending_editor_video("legacy-moved")
+        del meta["duration_seconds"]
+        self.driver._save_attempt_meta(req.attempt_id, meta)
+        self._write_editor_video(staged, 8)
+        with (mock.patch.object(self.driver, "_navigate_to_channel", side_effect=AssertionError("unexpected browser")),
+              mock.patch.object(self.driver, "_snapshot_browser_downloads") as downloads,
+              mock.patch.object(self.driver, "_click_control") as click):
+            self.assertEqual(self.driver.query(req).state, "unknown")
+            self.assertTrue(self.driver._pending_video_path.exists())
+            self.assertIsNone(self.driver._load_attempt_meta(req.attempt_id)["staged_media_path"])
+            choice = {"verified_editor": marker["editor"], "name": marker["name"], "resume": True}
+            result = self.driver._download_bound_card_to_output_dir(
+                download_controls=[choice], output_dir=req.output_dir, attempt_id=req.attempt_id,
+                channel=req.channel, verified_prompt=req.prompt, editor_meta=meta)
+            self.assertEqual(result, (staged, "video/mp4"))
+            self.assertFalse(self.driver._pending_video_path.exists())
+            self.assertEqual(self.driver._load_attempt_meta(req.attempt_id)["download_facts"]["duration_ms"], 8000)
+            downloads.assert_not_called()
+            click.assert_not_called()
+
+    def test_interrupted_move_recovers_only_the_captured_video(self) -> None:
+        from scripts.flow_browser_contract import UiDriverError
+
+        req, meta, marker, staged = self._pending_editor_video("interrupted")
+        self.driver._pending_video_path.unlink()
+        choice = {"verified_editor": marker["editor"], "name": marker["name"]}
+        move = shutil.move
+
+        def interrupt(src, dest):
+            move(src, dest)
+            raise OSError("stopped after move")
+
+        def download(ctrl, *, not_submitted):
+            self._write_editor_video(self.driver._browser_downloads_dir / "clip.mp4", 15)
+
+        with (mock.patch.object(self.driver, "_click_control", side_effect=download) as click,
+              mock.patch.object(self.driver, "_navigate_to_channel", side_effect=AssertionError("unexpected browser"))):
+            with mock.patch("shutil.move", side_effect=interrupt), self.assertRaisesRegex(OSError, "stopped after move"):
+                self.driver._download_bound_card_to_output_dir(
+                    download_controls=[choice], output_dir=req.output_dir, attempt_id=req.attempt_id,
+                    channel=req.channel, verified_prompt=req.prompt, editor_meta=meta)
+            tmp = staged.with_name(f".{staged.name}.tmp")
+            original = tmp.read_bytes()
+            self._write_editor_video(tmp, 15, 1080)
+            with self.assertRaises(UiDriverError):
+                self.driver.query(req)
+            self.assertTrue(self.driver._pending_video_path.exists())
+            self.assertFalse(staged.exists())
+            tmp.write_bytes(original)
+            self.assertEqual(self.driver.query(req).media_path, staged)
+            self.assertFalse(tmp.exists())
+            self.assertFalse(self.driver._pending_video_path.exists())
+            click.assert_called_once_with(choice, not_submitted=False)
+
+    def test_moved_video_refuses_unsafe_or_unowned_media_without_releasing_marker(self) -> None:
+        from scripts.flow_browser_contract import UiDriverError
+
+        for case in ("attempt", "project", "asset", "task", "before", "channel", "unsubmitted", "no-tile",
+                     "wrong-dir", "symlink", "raw-link", "hardlink", "multiple", "foreign-path",
+                     "damaged", "mime", "duration", "no-probe", "no-capture", "no-marker", "other-marker"):
+            with (self.subTest(case=case),
+                  mock.patch.object(self.driver, "_navigate_to_channel", side_effect=AssertionError("unexpected browser")),
+                  mock.patch.object(self.driver, "_click_control") as click):
+                req, meta, marker, staged = self._pending_editor_video(case)
+                actual = req.output_dir.parent / "other.mp4"
+                self._write_editor_video(actual, 8 if case == "duration" else 15)
+                if case == "raw-link":
+                    req.output_dir.rename(req.output_dir.parent / "other")
+                    req.output_dir.symlink_to(req.output_dir.parent / "other", target_is_directory=True)
+                if case == "symlink":
+                    staged.symlink_to(actual)
+                elif case == "hardlink":
+                    staged.hardlink_to(actual)
+                elif case == "foreign-path":
+                    meta["staged_media_path"] = str(actual)
+                elif case == "damaged":
+                    staged.write_bytes(b"not a video")
+                elif case == "mime":
+                    shutil.copyfile(actual, staged.with_suffix(".webm"))
+                else:
+                    shutil.copyfile(actual, staged)
+                if case == "multiple":
+                    staged.with_suffix(".webm").touch()
+                if case == "wrong-dir":
+                    req = dataclasses.replace(req, output_dir=self.root / "another" / "raw")
+                meta.update({
+                    "attempt": {"attempt_id": "another"}, "project": {"project_id": "other"},
+                    "asset": {"verified_asset_id": "other"}, "task": {"task_id": None},
+                    "before": {"pre_click_card_ids": [req.task_id]}, "no-tile": {"verified_tile_id": None},
+                    "channel": {"channel": "flow_music"}, "unsubmitted": {"submitted": False},
+                }.get(case, {}))
+                self.driver._save_attempt_meta(req.attempt_id, meta)
+                if case == "no-marker":
+                    self.driver._pending_video_path.unlink()
+                elif case == "other-marker":
+                    self.driver._save_private_json(self.driver._pending_video_path, {**marker, "attempt_id": "other"})
+                elif case == "no-capture":
+                    self.driver._save_private_json(self.driver._pending_video_path, {**marker, "capture_sha256": None})
+                with contextlib.ExitStack() as stack:
+                    if case == "no-probe":
+                        stack.enter_context(mock.patch("shutil.which", return_value=None))
+                    with self.assertRaises(UiDriverError) as error:
+                        self.driver.query(req)
+                    self.assertEqual((error.exception.code, error.exception.not_submitted), ("MEDIA_UNAVAILABLE", False))
+                    if case not in ("wrong-dir", "no-marker"):
+                        with self.assertRaises(UiDriverError):
+                            self.driver._pending_video_download("next", marker["editor"] + "2")
+                self.assertEqual(self.driver._load_attempt_meta(req.attempt_id), meta)
+                self.assertEqual(self.driver._pending_video_path.exists(), case != "no-marker")
+                click.assert_not_called()
+
+    def test_hd_download_late_file_belongs_to_original_attempt_even_after_restart(self) -> None:
+        from scripts import flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiDriverError, UiQueryRequest
+
+        prompt = "Shot one at the pier"
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        addr = "flow.google.com/project/sail/edit/asset"
+        meta = {"project_id": "sail", "verified_asset_id": "asset", "verified_tile_id": "clip-one",
+                "duration_seconds": 15, "submitted": True, "task_id": bound, "is_grid_tile": True,
+                "pre_click_cards_observed": True, "pre_click_card_ids": []}
+        hd = {"index": 2, "role": "menu item", "name": "1080p 已高清重塑", "text": "1080p 已高清重塑",
+              "description": "", "in_menu": True, "states": ["enabled", "sensitive"]}
+        detail = {"address_url": addr, "history_texts": [prompt], "video_duration_seconds": 15,
+                  "texts": ["Balance: 9940"], "controls": [], "cards": []}
+        req = UiQueryRequest(attempt_id="late-hd", channel="flow_video", unit="flow_video_credits",
+                             model_id="omni-flash-1.2", parameters={"durationSeconds": 15}, task_id=bound,
+                             output_dir=self.driver._media_root / "late-hd" / "raw", meta={}, prompt=prompt)
+        self.driver._save_attempt_meta(req.attempt_id, meta)
+        self.driver._download_timeout_s = 0
+        with (mock.patch.object(self.driver, "_navigate_to_channel", return_value={**detail, "controls": [hd]}),
+              mock.patch.object(self.driver, "_run_atspi", return_value={"do_action": False, "action_attempted": True}) as act,
+              mock.patch.object(self.driver, "_click_bbox") as mouse):
+            with self.assertRaises(UiDriverError) as err:
+                self.driver.query(req)
+            self.assertEqual((err.exception.state, err.exception.not_submitted), ("unknown", False))
+            act.assert_called_once_with("act", "2", "click", "menu item", hd["name"], addr, "15", not_submitted=False)
+            mouse.assert_not_called()
+
+        recovered = ui.OfficialFlowUiDriver(state_dir=self.root / "state", media_root=self.root / "media",
+                                            home_override=str(self.root), download_timeout_s=0)
+        with (mock.patch.object(recovered, "_navigate_to_channel", return_value=detail) as navigate,
+              mock.patch.object(recovered, "_snapshot", return_value={**detail, "video_duration_seconds": 8}) as live,
+              mock.patch.object(recovered, "_press_key") as key,
+              mock.patch.object(recovered, "_click_control") as click):
+            for _ in range(2):
+                with self.assertRaises(UiDriverError) as timeout:
+                    recovered.query(req)
+                self.assertEqual(timeout.exception.code, "MEDIA_UNAVAILABLE")
+            key.assert_not_called()
+            live.return_value = detail
+            with self.assertRaises(UiDriverError):
+                recovered.query(req)
+            key.assert_called_once_with("ctrl+r", not_submitted=False)
+            # 另一镜不能借用共享下载目录，也不能重触发上一镜的下载。
+            with self.assertRaises(UiDriverError):
+                recovered._download_bound_card_to_output_dir(
+                    download_controls=[{**hd, "verified_editor": addr + "2"}], output_dir=recovered._media_root / "other" / "raw",
+                    attempt_id="other", channel="flow_video", verified_prompt="Shot two")
+            pending = recovered._pending_video_path.read_bytes()
+            recovered._download_timeout_s = 2
+            if shutil.which("ffprobe"):
+                self._write_editor_video(recovered._browser_downloads_dir / "wrong.mp4", 8)
+                with self.assertRaises(UiDriverError) as wrong:
+                    recovered.query(req)
+                self.assertEqual(wrong.exception.code, "MEDIA_UNAVAILABLE")
+                self.assertFalse(recovered._load_attempt_meta(req.attempt_id).get("staged_media_path"))
+            self._write_editor_video(recovered._browser_downloads_dir / "late.mp4", 15, 1080)
+            navigate.return_value = {**detail, "video_duration_seconds": 8}
+            self.assertEqual(recovered.query(req).state, "unknown")
+            navigate.return_value = detail
+            result = recovered.query(req)
+            self.assertEqual((result.state, result.task_id), ("succeeded", bound))
+            self.assertEqual(recovered.query(req).media_path, result.media_path)
+            click.assert_not_called()
+            key.assert_called_once()
+            # 已落盘并写入原任务后，在删除下载标记前退出。下一镜应能辨认陈旧标记。
+            recovered._pending_video_path.write_bytes(pending)
+            self.assertIsNone(recovered._pending_video_download("other", addr + "2"))
+            self.assertFalse(recovered._pending_video_path.exists())
 
     def test_flow_music_producer_ui_model_verification_and_settings_menu_exclusion(self) -> None:
         from scripts import flow_browser_ui as ui
@@ -4813,6 +5426,35 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             quote_res = self.driver.quote(req)
         self.assertEqual(quote_res.credits, 5)
         self.assertEqual(quote_res.observed_balance, 30650)
+
+    def test_video_mode_rejects_grid_only_and_ambiguous_but_accepts_settings_toggles(self) -> None:
+        from scripts import flow_browser_ui as ui
+
+        grid = {"index": 6, "role": "toggle button", "name": "Video", "states": ["enabled"]}
+        trigger = {"index": 23, "role": "button", "name": "Settings trigger", "states": ["enabled"]}
+        image = {**grid, "index": 26, "name": "Image"}
+        video = {**grid, "index": 27}
+        radio = {**video, "role": "radio button"}
+        count = {**radio, "index": 30, "name": "x1", "states": ["enabled", "checked"]}
+        page = {"texts": ["Model: Omni 1.2 Flash"]}
+        args = dict(channel="flow_video", model_id="omni-flash-1.2", parameters={}, output_count=1)
+        with (mock.patch.object(self.driver, "_click_control") as click,
+              mock.patch.object(self.driver, "_close_settings_popover")):
+            for controls in (
+                [grid, trigger], [{**grid, "index": 5, "name": "All media"}, image, grid],
+                [grid, trigger, radio, {**radio, "index": 28}], [grid, trigger, {**radio, "states": ["showing"]}],
+            ):
+                with self.assertRaises(ui.UiDriverError) as err:
+                    self.driver._ensure_settings_and_apply_parameters({**page, "controls": [*controls, count]}, **args)
+                self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            click.assert_not_called()
+            for prefix in ([grid, trigger], [image]):
+                before = {**page, "controls": [*prefix, video, count]}
+                after = {**page, "controls": [*prefix, {**video, "states": ["enabled", "pressed"]}, count]}
+                with mock.patch.object(self.driver, "_snapshot", return_value=after):
+                    self.driver._ensure_settings_and_apply_parameters(before, **args)
+                click.assert_called_once_with(video, not_submitted=True)
+                click.reset_mock()
 
     def test_quote_flow_video_exits_stranded_asset_detail_route(self) -> None:
         from scripts.flow_browser_contract import UiQuoteRequest
@@ -5038,6 +5680,12 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                     self._node.on_action(act_name)
                 return True
 
+        class DurationValue:
+            minimumValue, maximumValue, minimumIncrement = 0, 12, 1
+            currentValue = 5
+
+        value = DurationValue()
+
         class FakeNode:
             def __init__(
                 self,
@@ -5087,7 +5735,12 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 return _ActIface(self)
 
             def getAttributes(self) -> list[str]:  # noqa: N802
-                return []
+                return ["tag:input"] if self._role == "slider" else []
+
+            def queryValue(self) -> DurationValue:  # noqa: N802
+                if self._role != "slider":
+                    raise NotImplementedError
+                return value
 
         state: dict[str, Any] = {
             "account_open": True,
@@ -5217,6 +5870,11 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                     ),
                 ])
                 if state["popover_open"]:
+                    duration = state.get("display_duration", value.currentValue + 3)
+                    credits = "60 个点数" if duration == 15 else "24 个点数"
+                    if state.get("delayed_price") and duration == 15:
+                        state["delayed_price"] = False
+                        credits = "24 个点数"
                     doc_children.extend([
                         FakeNode("radio button", "视频", states=["checkable", "checked", "enabled", "showing", "visible"]),
                         FakeNode(
@@ -5229,9 +5887,10 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                         FakeNode("radio button", "720p", states=["checkable", "checked", "enabled", "showing", "visible"]),
                         FakeNode("radio button", "x1", states=["checkable", "checked", "enabled", "showing", "visible"]),
                         FakeNode("static", "时长"),
-                        FakeNode("static", "8 秒"),
-                        FakeNode("static", "生成将消耗"),
-                        FakeNode("link", "24 个点数", text="24 个点数"),
+                        FakeNode("static", f"{duration} 秒"),
+                        *state.get("sliders", []),
+                        FakeNode("static", f"时长 {duration} 秒 生成将消耗"),
+                        FakeNode("link", credits, text=credits),
                     ])
                     if state["model_menu_open"]:
                         doc_children.append(
@@ -5339,6 +5998,35 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         )
         self.assertNotIn(("click", "开始生成"), action_log)
         self.assertNotIn(("click", "智能体设置"), action_log)
+
+        # 保持触发器旧摘要 8 秒，只有弹层正文、滑块和刷新后的费用可以确认切换。
+        slider = FakeNode("slider", "时长", states=["enabled", "focusable", "showing", "visible"])
+        state.update(sliders=[slider], delayed_price=True)
+        longer = dataclasses.replace(req, parameters={**req.parameters, "durationSeconds": 15})
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive"),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_run_atspi),
+            mock.patch.object(self.driver, "_click_bbox") as mouse,
+            mock.patch.object(self.driver, "_press_escape", side_effect=lambda *, not_submitted=True: state.update(popover_open=False)),
+        ):
+            self.assertEqual(self.driver.quote(longer).credits, 60)
+            self.assertEqual(value.currentValue, 12)
+            slider.name = "Duration"
+            self.assertEqual(self.driver.quote(req).credits, 24)
+            self.assertEqual(value.currentValue, 5)
+            for sliders in ([], [slider, slider], [FakeNode("slider", "Volume")],
+                            [FakeNode("slider", "时长", states=["focusable", "showing"])]):
+                state.update(sliders=sliders)
+                with self.subTest(sliders=sliders), self.assertRaises(UiDriverError) as err:
+                    self.driver.quote(longer)
+                self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                self.assertEqual(value.currentValue, 5)
+            state.update(sliders=[slider])
+            with mock.patch.object(value, "maximumValue", 13), self.assertRaises(UiDriverError):
+                self.driver.quote(longer)
+            self.assertEqual(value.currentValue, 5)
+            mouse.assert_not_called()
+        state.pop("sliders")
 
         # (C) 完整 AT-SPI walk/collect 链路：普通提示框 + 名为 reCAPTCHA 的 internal frame 必须在核价与提交时拦截 AUTH_REQUIRED
         from scripts.flow_browser_contract import UiSubmitRequest
@@ -5559,7 +6247,19 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             ),
             mock.patch.object(self.driver, "_press_escape", side_effect=lambda *, not_submitted=True: state.__setitem__("popover_open", False)),
         ):
-            sub_ok = self.driver.submit(sub_req)
+            state.update(sliders=[slider], delayed_price=True)
+            longer_sub = dataclasses.replace(sub_req, parameters=longer.parameters)
+            with self.assertRaises(UiDriverError) as price:
+                self.driver.submit(longer_sub)
+            self.assertEqual((price.exception.code, price.exception.not_submitted), ("PRICE_EXCEEDED", True))
+            self.assertEqual(state["generate_clicks"], 0)
+            value.currentValue = 5
+            sub_ok = self.driver.submit(dataclasses.replace(longer_sub, max_credits=60))
+            self.assertEqual(value.currentValue, 12)
+            self.assertEqual(self.driver._load_attempt_meta(sub_req.attempt_id)["duration_seconds"], 15)
+            self.assertEqual(sub_ok.credits_quoted, 60)
+            state.pop("sliders")
+            value.currentValue = 5
         self.assertEqual(sub_ok.state, "submitted")
         self.assertIs(sub_ok.not_submitted, False)
         self.assertEqual(pasted, ["Quiet coastal lighthouse at dusk"])

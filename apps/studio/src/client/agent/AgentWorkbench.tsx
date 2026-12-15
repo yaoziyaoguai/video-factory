@@ -83,6 +83,39 @@ interface UploadSendReservation {
   readyAt: number | null;
 }
 
+// 原片只按本次制作的准确输出和唯一匹配的媒体编号，不从标题、最新稿或输出数组下标猜镜号。
+function flowOriginalLabels(runs: Run[], proposals: Proposal[], artifacts: ArtifactHead[], revisions: Record<string, ArtifactRevision>) {
+  const labels = new Map<string, string>();
+  const byProposal = new Map(proposals.map(item => [item.id, item]));
+  const byArtifact = new Map(artifacts.map(item => [item.id, item]));
+  for (const run of runs) {
+    if (run.origin.kind !== "proposal" || !run.outputRevisions.length || run.operations.length > 8) continue;
+    const proposal = byProposal.get(run.origin.proposalId);
+    if (proposal && (proposal.spec.workId !== run.workId || (proposal.acceptedRunId && proposal.acceptedRunId !== run.id)
+      || proposal.spec.operations.length !== run.operations.length)) continue;
+    const originals = run.operations.every((op, index) => {
+      if (op.kind !== "video" || (op.usage?.externalUnit && op.usage.externalUnit !== "flow_video_credits")) return false;
+      const spec = proposal?.spec.operations[index];
+      if (spec) return spec.operationId === op.operationId && spec.kind === "video"
+        && spec.model.providerId === "flow-browser" && spec.parameters.durationSeconds === 15;
+      const duration = op.usage?.mediaDurationMs ?? op.media?.durationMs;
+      return op.state !== "succeeded" || (op.usage?.externalUnit === "flow_video_credits" && duration != null && Math.round(duration / 1000) === 15);
+    });
+    if (!originals) continue;
+    for (const ref of run.outputRevisions) {
+      const key = `${ref.artifactId}:${ref.revisionId}`;
+      const head = byArtifact.get(ref.artifactId);
+      const revision = revisions[key];
+      if (head?.kind !== "video" || head.workId !== run.workId || revision?.runId !== run.id
+        || revision.content.format !== "media" || !revision.content.mimeType.startsWith("video/")) continue;
+      const { blobId } = revision.content;
+      const matches = run.operations.filter(op => op.state === "succeeded" && op.media?.blobId === blobId);
+      if (matches.length === 1) labels.set(key, `原片 ${run.operations.indexOf(matches[0]!) + 1}`);
+    }
+  }
+  return labels;
+}
+
 // 工具可在回合运行中保存成果卡；正式助手正文由回合结束事务写入。
 function hasPersistedReply(message: Message): message is Message & { requestId: string } {
   return message.role === "assistant" && message.requestId !== null && message.text.length > 0
@@ -2449,6 +2482,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     catch (error) { setActionError(error instanceof Error ? error.message : "读取失败。"); }
   };
 
+  const originalLabels = useMemo(() => flowOriginalLabels(view.runs, view.proposals, view.artifacts, revisionCache),
+    [view.runs, view.proposals, view.artifacts, revisionCache]);
   // 正式审阅组的卡片仍在组面板双区阅读，不能绕进独立查看器。
   const selectedReview = useMemo(() => {
     if (!selection) return null;
@@ -2552,8 +2587,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onRetryTurn: (requestId: string | null) => void messageCallbacks.current.retryFailedTurn(requestId),
   }), []);
   const canRetryTurn = canSend && !sendingNow && !view.activeRequestId;
-  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
-    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
+  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
+    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
@@ -3082,6 +3117,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               inspectedRun={inspectedRun}
               openArtifactHead={openArtifactHead}
               openRevision={openRevision}
+              originalLabels={originalLabels}
               selection={selection}
               standaloneScript={standaloneScript}
               viewingOldRevision={viewingOldRevision}
@@ -3180,6 +3216,7 @@ function formatConversationTime(iso: string): string {
 }
 
 type MessageRowProps = {
+  originalLabels?: ReadonlyMap<string, string>;
   works: Work[]; message: Message; anchored?: boolean; onOpenArtifact: (artifactId: string, revisionId: string) => void; artifacts: ArtifactHead[];
   proposals: Proposal[]; runs: Run[]; onOpenRun: (runId: string) => void; onOpenBatch: (batchId: string) => void; materialBatches: MaterialBatchIndexItem[];
   budgetRemaining?: number | null | undefined;
@@ -3195,7 +3232,7 @@ type MessageRowProps = {
 
 // UIUX-05 行级渲染收窄：签名只收集本行实际读取的字典条目（针对标题、归属标签、错误横幅），
 // 外层字典换引用但被引用条目不变时跳过重渲染；带提案引用的行交回引用比较，保持 ProposalCard 全量语义。
-function messageRowSignature({ works, message, artifacts, runs, materialBatches, revisions, errors }: MessageRowProps): string {
+function messageRowSignature({ works, message, artifacts, runs, materialBatches, revisions, originalLabels, errors }: MessageRowProps): string {
   const parts: unknown[] = [
     message.target ? artifacts.find(item => item.id === message.target?.artifactId)?.title ?? "已选作品" : null,
     message.feedback?.workId ? works.find(work => work.id === message.feedback?.workId)?.title ?? "已选创作" : null,
@@ -3206,7 +3243,7 @@ function messageRowSignature({ works, message, artifacts, runs, materialBatches,
     const artifact = artifacts.find(item => item.id === reference.artifactId) ?? null;
     const revision = revisions[`${reference.artifactId}:${reference.revisionId}`] ?? null;
     parts.push(artifact ? `${stageOwnedLabel(works, artifact)}|${artifact.title}|${artifact.kind}` : null,
-      revision?.revisionNumber ?? null,
+      revision?.revisionNumber ?? null, originalLabels?.get(`${reference.artifactId}:${reference.revisionId}`),
       errors[`artifact:${reference.artifactId}`] ?? null, errors[`revision:${reference.artifactId}:${reference.revisionId}`] ?? null);
   }
   for (const id of message.references.runIds) {
@@ -3233,7 +3270,7 @@ function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): 
   return messageRowSignature(prev) === messageRowSignature(next);
 }
 
-export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, canRetryTurn, onRetryTurn, anchored, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, errors, onRetry }: MessageRowProps) {
+export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, canRetryTurn, onRetryTurn, anchored, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
   const isUser = message.role === "user", notice = message.role === "system_notice";
   const isTurnFailureNotice = notice && (
     message.text.startsWith("本回合执行失败")
@@ -3272,7 +3309,7 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
         const errorKey = errors[`artifact:${reference.artifactId}`] ? `artifact:${reference.artifactId}` : `revision:${reference.artifactId}:${reference.revisionId}`;
         if ((!artifact || !revision) && errors[errorKey]) return unavailable(errorKey, artifact?.title ?? "产出");
         // A11：历史卡以「类型·准确版本」为主识别；产物改名/升版后的当前名只作补充说明，避免把旧修订误读成最新内容。
-        const ownedLabel = artifact ? stageOwnedLabel(works, artifact) : "内容";
+        const ownedLabel = originalLabels?.get(`${reference.artifactId}:${reference.revisionId}`) ?? (artifact ? stageOwnedLabel(works, artifact) : "内容");
         const versionText = revision ? ` · v${revision.revisionNumber}` : " · 绑定版本";
         return <button key={reference.revisionId} type="button" aria-label={`${ownedLabel}${versionText}${artifact ? `，现名：${artifact.title}` : ""}`} onClick={() => onOpenArtifact(reference.artifactId, reference.revisionId)}><ArtifactIcon kind={artifact?.kind ?? "prompt"} /><span><strong>{ownedLabel}{versionText}</strong><small>{artifact ? `现名：${artifact.title}` : "查看产出"}</small></span><ChevronRight /></button>;
       })}{message.references.runIds.map(id => {

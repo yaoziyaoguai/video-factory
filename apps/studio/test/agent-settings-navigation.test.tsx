@@ -494,7 +494,8 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
     await waitFor(() => expect(reads).toBe(2));
 
     // 在慢读 #2 尚未返回时打开编辑弹窗并保存 -> 触发第 3 次读取拿到 v2
-    await userEvent.click(screen.getByRole("button", { name: "编辑所选连接" }));
+    const connection = within(screen.getByRole("group", { name: "OpenAI 主连接" }));
+    await userEvent.click(connection.getByRole("button", { name: "编辑连接" }));
     const dialog = screen.getByRole("dialog", { name: "连接配置" });
     const nameInput = within(dialog).getByLabelText("连接名称");
     await userEvent.clear(nameInput);
