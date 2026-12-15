@@ -25,7 +25,7 @@ import { requireConversation } from "./conversation-store.js";
 import { resolveContentSource, sameContentSource } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
-import type { FlowMusicProfile, FlowVideoProfile } from "./media-config.js";
+import { FLOW_VIDEO_BASE_URL, flowVideoProfile, flowVideoValidator, type FlowMusicProfile, type FlowVideoProfile } from "./media-config.js";
 import {
   durationMismatch,
   audioModeMismatch,
@@ -46,9 +46,9 @@ import {
   probeVideoFile,
 } from "./media-probe.js";
 import type { ProductionBlobs } from "./production-blobs.js";
-import { attemptOutput, completedUsage, recordAttemptOutput, runRow } from "./production-store.js";
+import { attemptOutput, attemptsFor, completedUsage, mergeAttemptUsage, operationsFor, recordAttemptOutput, runRow, specFor } from "./production-store.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
-import { digestOf, type AgentClock } from "./util.js";
+import { canonicalJson, digestOf, type AgentClock } from "./util.js";
 import { videoImageSlots } from "./video-image-inputs.js";
 
 // Google Flow 云端浏览器 UDS 执行端口：
@@ -139,9 +139,9 @@ export interface FlowDownloadedMedia {
 }
 
 export interface FlowBrowserClient {
-  quote(req: FlowQuoteRequest, clock?: AgentClock): Promise<ExternalMembershipQuote>;
+  quote(req: FlowQuoteRequest, clock?: AgentClock, mode?: "renew"): Promise<ExternalMembershipQuote>;
   createTask(req: FlowCreateTaskRequest): Promise<FlowTaskReply>;
-  getTask(attemptId: string): Promise<FlowTaskReply>;
+  getTask(attemptId: string, channel?: FlowChannel): Promise<FlowTaskReply>;
   cancelTask(attemptId: string): Promise<FlowTaskReply>;
   downloadMedia(attemptId: string, attemptDir: string, expectedSha256?: string | null): Promise<FlowDownloadedMedia>;
 }
@@ -236,6 +236,7 @@ export interface FlowBrowserUdsClientOptions {
 export class FlowBrowserUdsClient implements FlowBrowserClient {
   private readonly socketPath: string;
   private readonly requestTimeoutMs: number;
+  private readonly videoQueryTimeoutMs: number;
   private readonly downloadTimeoutMs: number;
   private readonly maxDownloadBytes: number;
 
@@ -245,6 +246,8 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     }
     this.socketPath = options.socketPath;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 95_000;
+    // 视频 GET 会同步核对编辑页、等待官方下载并校验媒体，先于单独的 /media 拉流。
+    this.videoQueryTimeoutMs = options.requestTimeoutMs ?? 180_000;
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
     this.maxDownloadBytes = options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
   }
@@ -254,6 +257,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     method: "GET" | "POST",
     routePath: string,
     body?: unknown,
+    timeoutMs = this.requestTimeoutMs,
   ): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), "utf8");
@@ -304,7 +308,10 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
             if (status < 200 || status >= 300) {
               const code = parseSidecarCode(record.code);
               const rawState = typeof record.state === "string" ? record.state.trim() : "";
-              const state = ALLOWED_STATES.has(rawState) || ALLOWED_QUOTE_STATES.has(rawState) ? rawState : null;
+              // 有任务标识或无法识别的状态时，不能把提交错误当成建账前的无状态拒绝。
+              const hasTaskContext = stage === "submit" && ("state" in record || "attemptId" in record || "taskId" in record);
+              const state = ALLOWED_STATES.has(rawState) || ALLOWED_QUOTE_STATES.has(rawState) ? rawState
+                : hasTaskContext ? "unknown" : null;
               const notSubmitted = typeof record.notSubmitted === "boolean" ? record.notSubmitted : undefined;
               reject(new FlowSidecarHttpError(stage, status, code, state, notSubmitted));
               return;
@@ -313,7 +320,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
           });
         },
       );
-      req.setTimeout(this.requestTimeoutMs, () => {
+      req.setTimeout(timeoutMs, () => {
         req.destroy(Object.assign(new Error("Flow 侧车 UDS 请求超时。"), { code: "ETIMEDOUT" }));
       });
       req.on("error", reject);
@@ -322,7 +329,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     });
   }
 
-  async quote(req: FlowQuoteRequest, clock?: AgentClock): Promise<ExternalMembershipQuote> {
+  async quote(req: FlowQuoteRequest, clock?: AgentClock, mode?: "renew"): Promise<ExternalMembershipQuote> {
     let raw: Record<string, unknown>;
     try {
       raw = await this.requestJson("quote", "POST", "/quote", req);
@@ -408,6 +415,16 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     const rawParams = typeof raw.parameters === "object" && raw.parameters !== null && !Array.isArray(raw.parameters)
       ? raw.parameters as Record<string, unknown>
       : null;
+    // 重核不能用请求值补齐缺失回显。侧车以 parameters.modelId 和完整核心参数绑定报价。
+    if (mode === "renew" && (
+      !rawParams || canonicalJson(rawParams) !== canonicalJson(req.parameters) || raw.outputCount !== req.outputCount
+      || (raw.modelId !== undefined && raw.modelId !== req.modelId)
+      || (raw.prompt !== undefined && raw.prompt !== req.prompt)
+      || (raw.inputDigest !== undefined && raw.inputDigest !== flowQuoteInputDigest(req))
+      || raw.code !== undefined || raw.state !== undefined
+    )) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+    }
     const outputCount = raw.outputCount !== undefined
       ? parseOutputCount(raw.outputCount)
       : rawParams?.outputCount !== undefined
@@ -491,8 +508,9 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     return this.parseTaskReply(raw, req.attemptId);
   }
 
-  async getTask(attemptId: string): Promise<FlowTaskReply> {
-    const raw = await this.requestJson("query", "GET", `/tasks/${encodeURIComponent(attemptId)}`);
+  async getTask(attemptId: string, channel?: FlowChannel): Promise<FlowTaskReply> {
+    const raw = await this.requestJson("query", "GET", `/tasks/${encodeURIComponent(attemptId)}`, undefined,
+      channel === "flow_video" ? this.videoQueryTimeoutMs : this.requestTimeoutMs);
     return this.parseTaskReply(raw, attemptId);
   }
 
@@ -677,6 +695,11 @@ export function buildFlowQuotePayload(
   const requestedCount = op.parameters.outputCount ?? 1;
   if (op.kind === "video") {
     assertFlowVideoTextOnly(db, op);
+    const profile = flowVideoProfile(op.model.modelId, FLOW_VIDEO_BASE_URL);
+    if (op.model.providerId !== "flow-browser" || !profile) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 视频型号未经核实，无法生成。");
+    }
+    flowVideoValidator(profile)(op);
     const prompt = readOperationPrompt(db, op.inputs, new Set());
     const parameters: Record<string, unknown> = {
       modelId: op.model.modelId,
@@ -756,6 +779,24 @@ export interface FlowMediaPortOptions {
 
 type ProviderRecoveryQuery = Extract<RecoveryQuery, { kind: "provider" }>;
 
+function renewedQuoteIssue(frozen: ExternalMembershipQuote, fresh: ExternalMembershipQuote, now: string): string | null {
+  if (fresh.channel !== frozen.channel || fresh.unit !== frozen.unit || fresh.inputDigest !== frozen.inputDigest
+    || fresh.outputCount !== frozen.outputCount || !parseOpaqueId(fresh.quoteId) || fresh.quoteId === frozen.quoteId) {
+    return FLOW_CODE_MESSAGES.QUOTE_MISMATCH;
+  }
+  if (fresh.credits === null || !Number.isFinite(fresh.credits) || fresh.credits < 0
+    || fresh.maxCredits === null || !Number.isFinite(fresh.maxCredits) || fresh.maxCredits < fresh.credits
+    || frozen.maxCredits === null) {
+    return FLOW_CODE_MESSAGES.QUOTE_UNAVAILABLE;
+  }
+  if (fresh.maxCredits > frozen.maxCredits) return FLOW_CODE_MESSAGES.PRICE_EXCEEDED;
+  if (fresh.observedBalance === undefined || !Number.isFinite(fresh.observedBalance) || fresh.observedBalance < fresh.credits) {
+    return "无法核实本镜的 Flow 视频积分余额充足";
+  }
+  if (!fresh.expiresAt || !(Date.parse(fresh.expiresAt) > Date.parse(now))) return FLOW_CODE_MESSAGES.QUOTE_EXPIRED;
+  return null;
+}
+
 function flowUsageFrom(
   channel: FlowChannel,
   quote: ExternalMembershipQuote,
@@ -801,7 +842,7 @@ export class FlowMediaPort implements MediaExecutionPort {
 
   private resolveBinding(binding: ModelBinding): { kind: "video"; profile: FlowVideoProfile } | { kind: "music"; profile: FlowMusicProfile } | null {
     const video = this.options.resolveVideo(binding);
-    if (video) return { kind: "video", profile: video.profile };
+    if (video && video.profile.modelId === binding.modelId) return { kind: "video", profile: video.profile };
     const music = this.options.resolveMusic(binding);
     if (music) return { kind: "music", profile: music.profile };
     return null;
@@ -851,7 +892,31 @@ export class FlowMediaPort implements MediaExecutionPort {
     return images;
   }
 
-  async submit(input: ExecutionInput, permit: SubmitPermit): Promise<ExecutionObservation> {
+  private canRenewVideo(input: ExecutionInput, permit: SubmitPermit, expiresAt: string): boolean {
+    const run = runRow(this.db, input.runId);
+    if (!run.proposal_id || run.snapshot_id !== input.snapshotId || run.state !== "running"
+      || run.execution_epoch !== permit.executionEpoch || !run.lease_until || run.lease_until <= this.clock()
+      || !(Date.parse(run.created_at) < Date.parse(expiresAt))) return false;
+    const frozen = specFor(this.db, run).operations;
+    const index = frozen.findIndex(op => op.operationId === input.operationId);
+    if (index <= 0 || canonicalJson(frozen[index]) !== canonicalJson(input.operation)) return false;
+    const attempt = attemptsFor(this.db, run.id).find(a => a.id === input.attemptId);
+    if (!attempt || attempt.operation_id !== input.operationId || attempt.request_identity !== input.requestIdentity
+      || attempt.phase !== "submit_started" || attempt.ordinal !== 1 || attempt.provider_task_id || attempt.usage_json) return false;
+    const prior = operationsFor(this.db, run.id);
+    return frozen.slice(0, index).some(op => op.kind === "video" && op.model.providerId === "flow-browser"
+      && prior.some(row => row.id === op.operationId && row.state === "succeeded" && row.output_blob_id));
+  }
+
+  private executionQuote(op: Extract<OperationSpec, { kind: "video" | "music" }>, attemptId: string) {
+    const quote = op.externalQuote;
+    if (!quote || op.kind !== "video") return quote;
+    const used = completedUsage(this.db, attemptId).usage?.flow;
+    return used && used.quoteId !== quote.quoteId
+      ? { ...quote, quoteId: used.quoteId, credits: used.creditsQuoted } : quote;
+  }
+
+  async submit(input: ExecutionInput, permit: SubmitPermit, signal?: AbortSignal): Promise<ExecutionObservation> {
     consumeSubmitPermit(permit, input.attemptId);
     if (input.operation.kind !== "video" && input.operation.kind !== "music") {
       throw new Error("Flow 云端浏览器通道只接受 video 或 music 操作。");
@@ -862,14 +927,15 @@ export class FlowMediaPort implements MediaExecutionPort {
     }
     // 已有本地收据（崩溃恢复或重复调度）：直接转只读查询，绝不二次 POST。
     const prior = attemptOutput(this.db, input.attemptId);
-    if (prior?.blob_id || prior?.exit_kind || prior?.provider_task_id) {
+    if (prior?.blob_id || prior?.exit_kind || prior?.provider_task_id
+      || (input.operation.kind === "video" && completedUsage(this.db, input.attemptId).usage?.flow)) {
       return this.query({
         kind: "provider",
         runId: input.runId,
         operationId: input.operation.operationId,
         attemptId: input.attemptId,
         requestIdentity: input.requestIdentity,
-        providerTaskId: prior.provider_task_id ?? null,
+        providerTaskId: prior?.provider_task_id ?? null,
         accountBinding: input.operation.model,
       });
     }
@@ -885,11 +951,14 @@ export class FlowMediaPort implements MediaExecutionPort {
       || !parseOpaqueId(quote.quoteId)
       || parseOutputCount(quote.outputCount) === null
       || (op.parameters.outputCount !== undefined && op.parameters.outputCount !== quote.outputCount)
+      || (op.kind === "video" && (quote.credits === null || !Number.isFinite(quote.credits) || quote.credits < 0
+        || quote.maxCredits === null || !Number.isFinite(quote.maxCredits) || quote.credits > quote.maxCredits))
     ) {
       return this.preRefusal(input.attemptId, "缺少已确认的 Flow 真实网页实时报价；未提交任何请求。");
     }
-    if (quote.expiresAt && quote.expiresAt <= this.clock()) {
-      return this.preRefusal(input.attemptId, "Flow 实时会员报价已过期；未提交任何请求，请重新核价。");
+    const expiredMessage = "Flow 实时会员报价已过期；未提交任何请求，请重新核价。";
+    if (op.kind === "music" && quote.expiresAt && quote.expiresAt <= this.clock()) {
+      return this.preRefusal(input.attemptId, expiredMessage);
     }
 
     let quotePayload: FlowQuoteRequest;
@@ -910,48 +979,61 @@ export class FlowMediaPort implements MediaExecutionPort {
       throw error;
     }
 
-    const createPayload: FlowCreateTaskRequest = {
+    const createTask = (quoteId: string) => this.options.client.createTask({
       attemptId: input.attemptId,
       channel: quotePayload.channel,
       modelId: quotePayload.modelId,
       prompt: quotePayload.prompt,
       parameters: { ...quotePayload.parameters, outputCount: quote.outputCount },
       outputCount: quote.outputCount,
-      quoteId: quote.quoteId,
+      quoteId,
       maxCredits: quote.maxCredits,
       unit: quote.unit,
       ...(images ? { images } : {}),
-    };
+    });
 
-    let reply: FlowTaskReply;
-    try {
-      reply = await this.options.client.createTask(createPayload);
-    } catch (error) {
-      // 仅当侧车明确证明尚未点击生成（notSubmitted=true 或明确的 4xx 提交前门控且非 409 冲突）才结清 0 元拒绝。
-      if (error instanceof FlowSidecarHttpError) {
-        const isProvenPreSubmit = error.notSubmitted === true
-          || (error.notSubmitted !== false
-            && [400, 401, 403, 422].includes(error.status)
-            && (error.state === "auth_required" || (error.code !== null && PRE_SUBMIT_GATE_CODES.has(error.code))));
-        if (isProvenPreSubmit) {
-          if (error.code === "CAPABILITY_UNAVAILABLE" && error.notSubmitted === true) {
-            return this.preRefusal(input.attemptId,
-              "Flow 网页暂时无法按这组设置制作，尚未发起生成。可以在对话里要求重新核价，确认新提案后再制作。");
-          }
-          return this.preRefusal(input.attemptId, `Flow 云端浏览器未发起生成：${error.message}`);
-        }
-        return this.observations.unstableUnknown(
-          input.attemptId,
-          null,
-          `Flow 提交回执未确认（${error.message}）；已按原任务号保留，后续只读查询不重发提交。`,
-        );
+    const expiresAt = op.kind === "video" ? quote.expiresAt : undefined;
+    let effectiveQuote = quote;
+    let reply: FlowTaskReply | "expired";
+    if (expiresAt !== undefined && !(Date.parse(expiresAt) > Date.parse(this.clock()))) {
+      reply = "expired";
+    } else {
+      try {
+        reply = await createTask(quote.quoteId);
+      } catch (error) {
+        // 侧车等锁后验价过期会在建账前回滚。带任务状态的驱动拒绝已落账，不能换报价重发。
+        const expiredBeforeClaim = error instanceof FlowSidecarHttpError && error.stage === "submit" && error.status === 422
+          && error.code === "QUOTE_EXPIRED" && error.notSubmitted === true && error.state === null;
+        if (!expiredBeforeClaim || expiresAt === undefined) return this.submitError(input.attemptId, error);
+        reply = "expired";
       }
-      // 连接断开、超时、5xx 或半截响应：POST 可能已送达网页，绝不自动重试 POST！
-      return this.observations.unstableUnknown(
-        input.attemptId,
-        null,
-        "Flow 生成请求已发出但连接中断或超时，结果尚未核实；按防双扣策略绝不自动补发，后续仅通过原任务号查询恢复。",
-      );
+    }
+
+    if (reply === "expired") {
+      if (!expiresAt || signal?.aborted || quotePayload.outputCount !== quote.outputCount || !this.canRenewVideo(input, permit, expiresAt)) {
+        return this.preRefusal(input.attemptId, expiredMessage);
+      }
+      let fresh: ExternalMembershipQuote;
+      try {
+        fresh = await this.options.client.quote(structuredClone(quotePayload), this.clock, "renew");
+      } catch (error) {
+        const reason = error instanceof AgentError ? error.message : "Flow 网页核价超时或连接中断";
+        return this.preRefusal(input.attemptId, `后续镜头重核失败，未提交生成。${reason}`);
+      }
+      const issue = renewedQuoteIssue(quote, fresh, this.clock());
+      if (issue || signal?.aborted || !this.canRenewVideo(input, permit, expiresAt)) {
+        return this.preRefusal(input.attemptId, `${issue ?? "本次执行已停止"}，未提交后续镜头。`);
+      }
+      // 原提案与逐镜授权上限始终不变。先保存实际报价身份，回执丢失时只查原 attempt。
+      mergeAttemptUsage(this.db, input.attemptId, { flow: {
+        channel: fresh.channel, quoteId: fresh.quoteId, creditsQuoted: fresh.credits, outputCount: fresh.outputCount,
+      } });
+      effectiveQuote = { ...fresh, maxCredits: quote.maxCredits };
+      try {
+        reply = await createTask(fresh.quoteId);
+      } catch (error) {
+        return this.submitError(input.attemptId, error);
+      }
     }
 
     return this.handleTaskReply(
@@ -965,8 +1047,36 @@ export class FlowMediaPort implements MediaExecutionPort {
         accountBinding: op.model,
       },
       op,
-      quote,
+      effectiveQuote,
       reply,
+    );
+  }
+
+  private submitError(attemptId: string, error: unknown): ExecutionObservation {
+    // 仅当侧车明确证明尚未点击生成（notSubmitted=true 或明确的 4xx 提交前门控且非 409 冲突）才结清 0 元拒绝。
+    if (error instanceof FlowSidecarHttpError) {
+      const isProvenPreSubmit = error.notSubmitted === true
+        || (error.notSubmitted !== false
+          && [400, 401, 403, 422].includes(error.status)
+          && (error.state === "auth_required" || (error.code !== null && PRE_SUBMIT_GATE_CODES.has(error.code))));
+      if (isProvenPreSubmit) {
+        if (error.code === "CAPABILITY_UNAVAILABLE" && error.notSubmitted === true) {
+          return this.preRefusal(attemptId,
+            "Flow 网页暂时无法按这组设置制作，尚未发起生成。可以在对话里要求重新核价，确认新提案后再制作。");
+        }
+        return this.preRefusal(attemptId, `Flow 云端浏览器未发起生成：${error.message}`);
+      }
+      return this.observations.unstableUnknown(
+        attemptId,
+        null,
+        `Flow 提交回执未确认（${error.message}）；已按原任务号保留，后续只读查询不重发提交。`,
+      );
+    }
+    // 连接断开、超时、5xx 或半截响应：POST 可能已送达网页，绝不自动重试 POST！
+    return this.observations.unstableUnknown(
+      attemptId,
+      null,
+      "Flow 生成请求已发出但连接中断或超时，结果尚未核实；按防双扣策略绝不自动补发，后续仅通过原任务号查询恢复。",
     );
   }
 
@@ -1008,14 +1118,14 @@ export class FlowMediaPort implements MediaExecutionPort {
       return this.observations.stableUnknown(query.attemptId, "Flow 绑定配置已变化；保留原任务身份，不会重新提交。", effectiveTaskId);
     }
     const op = this.readOperationSpec(query.runId, query.operationId);
-    const quote = op.externalQuote;
+    const quote = this.executionQuote(op, query.attemptId);
     if (!quote) {
       return this.observations.stableUnknown(query.attemptId, "冻结操作缺少 Flow 报价元数据，无法继续核对；不会重新提交。", effectiveTaskId);
     }
 
     let reply: FlowTaskReply;
     try {
-      reply = await this.options.client.getTask(query.attemptId);
+      reply = await this.options.client.getTask(query.attemptId, quote.channel);
     } catch (error) {
       if (error instanceof FlowSidecarHttpError) {
         if (error.status === 404) {
@@ -1041,7 +1151,7 @@ export class FlowMediaPort implements MediaExecutionPort {
       );
     }
 
-    return this.handleTaskReply({ ...query, providerTaskId: reply.taskId ?? effectiveTaskId }, op, quote, reply);
+    return this.handleTaskReply({ ...query, providerTaskId: effectiveTaskId }, op, quote, reply);
   }
 
   async cancel(query: RecoveryQuery): Promise<ExecutionObservation> {
@@ -1055,7 +1165,7 @@ export class FlowMediaPort implements MediaExecutionPort {
       return this.observations.stableUnknown(query.attemptId, "Flow 绑定配置已变化，无法安全取消；不会重新提交。", effectiveTaskId);
     }
     const op = this.readOperationSpec(query.runId, query.operationId);
-    const quote = op.externalQuote;
+    const quote = this.executionQuote(op, query.attemptId);
     if (!quote) {
       return this.observations.stableUnknown(query.attemptId, "冻结操作缺少 Flow 报价元数据，无法执行取消；不会重新提交。", effectiveTaskId);
     }
@@ -1079,7 +1189,7 @@ export class FlowMediaPort implements MediaExecutionPort {
       );
     }
 
-    return this.handleTaskReply({ ...query, providerTaskId: reply.taskId ?? effectiveTaskId }, op, quote, reply);
+    return this.handleTaskReply({ ...query, providerTaskId: effectiveTaskId }, op, quote, reply);
   }
 
   private async handleTaskReply(
@@ -1098,6 +1208,9 @@ export class FlowMediaPort implements MediaExecutionPort {
       );
     }
     const taskId = reply.taskId ?? query.providerTaskId ?? null;
+    if (op.kind === "video" && query.providerTaskId && taskId !== query.providerTaskId) {
+      return this.observations.stableUnknown(query.attemptId, "Flow 视频任务号与原回执不一致，保留原任务继续核对。", query.providerTaskId);
+    }
     const partialUsage = flowUsageFrom(expectedChannel, quote, reply);
 
     if (reply.state === "queued" || reply.state === "submitted") {
@@ -1246,10 +1359,14 @@ export class FlowMediaPort implements MediaExecutionPort {
         if (op.kind === "video") {
           const facts = await probeVideoFile(downloaded.finalFile);
           const { aspectRatio, resolution, durationSeconds } = op.parameters;
-          const [width, height] = aspectRatio === "9:16" ? [720, 1280] : [1280, 720];
-          if (resolution.toLowerCase() !== "720p" || (aspectRatio !== "16:9" && aspectRatio !== "9:16")
-            || facts.width !== width || facts.height !== height
-            || (facts.displayWidth ?? facts.width) !== width || (facts.displayHeight ?? facts.height) !== height) {
+          // 生成规格仍为原生 720p。仅 Omni 原任务可交付官方高清文件，编码尺寸和显示方向须同时匹配。
+          const [landscapeWidth, landscapeHeight] = aspectRatio === "9:16" ? [facts.height, facts.width] : [facts.width, facts.height];
+          const native = landscapeWidth === 1280 && landscapeHeight === 720;
+          const hd = landscapeWidth === 1920 && landscapeHeight === 1080
+            && op.model.providerId === "flow-browser" && op.model.modelId === "omni-flash-1.2"
+            && canonicalJson(query.accountBinding) === canonicalJson(op.model) && reply.attemptId === query.attemptId;
+          if (!(native || hd) || resolution.toLowerCase() !== "720p" || (aspectRatio !== "16:9" && aspectRatio !== "9:16")
+            || (facts.displayWidth ?? facts.width) !== facts.width || (facts.displayHeight ?? facts.height) !== facts.height) {
             return failNonCompliant(
               `输出尺寸或显示方向与冻结规格 ${resolution} ${aspectRatio} 不符（编码尺寸 ${facts.width}×${facts.height}）。`);
           }
@@ -1272,7 +1389,7 @@ export class FlowMediaPort implements MediaExecutionPort {
             durationMs: facts.durationMs,
             width: facts.width,
             height: facts.height,
-            resolution: op.parameters.resolution,
+            resolution: hd ? "1080p" : "720p",
           };
         } else {
           const facts = await probeAudioOutputFile(downloaded.finalFile);

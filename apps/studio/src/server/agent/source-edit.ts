@@ -64,7 +64,8 @@ function assemble(inputs: InputRef[], cuts: { key: string; segment: MixedConcatS
     segmentIds: merged.map(c => c.key) as [string, ...string[]], duration };
 }
 
-export function directEdit(db: AgentDatabase, scope: Scope, input: Direct): ToolRenderProject {
+export function directEdit(db: AgentDatabase, scope: Scope, input: Direct,
+  canProbeOriginals?: (project: ToolRenderProject) => boolean): ToolRenderProject {
   const inputs: Extract<InputRef, { kind: "artifact_revision" }>[] = [];
   const slot = (ref: RevisionRef, audio: boolean) => {
     const { row, content } = scopedRevision(db, scope, ref);
@@ -74,9 +75,14 @@ export function directEdit(db: AgentDatabase, scope: Scope, input: Direct): Tool
     const inputSlot = i < 0 ? inputs.push({ kind: "artifact_revision", ...ref, digest: row.digest }) - 1 : i;
     return { inputSlot, duration: content.durationMs };
   };
+  let overrun: AgentError | undefined;
   const cuts = input.clips.map(({ source, startMs, endMs, gain }, i) => {
     const { inputSlot, duration } = slot(source, false);
-    if (startMs >= endMs || endMs > duration) throw new AgentError("INVALID_INPUT", `第 ${i + 1} 段超出原片范围。`);
+    if (startMs >= endMs || endMs > duration) {
+      const error = new AgentError("INVALID_INPUT", `第 ${i + 1} 段超出原片范围。`);
+      if (startMs >= endMs || !canProbeOriginals) throw error;
+      overrun ??= error;
+    }
     return { key: `s-${digestOf([source.revisionId, startMs, endMs, i]).slice(0, 20)}`,
       segment: { kind: "video" as const, inputSlot, startMs, durationMs: endMs - startMs, originalGain: gain ?? 1 } };
   });
@@ -92,6 +98,8 @@ export function directEdit(db: AgentDatabase, scope: Scope, input: Direct): Tool
           fadeInMs: 0, fadeOutMs: 0, duckUnderNarration: false } } : {}) },
       target: { group: { mode: "create", key: "cut", title: "剪辑", nextIntent: null },
         item: { mode: "create", key: "video", label: "剪辑草稿", role: "video", required: false } } }] };
+  // 静音封装可能比标称时长少一帧。仅授权的整批原片按原目标合并时，交给视频轨探测校验。
+  if (overrun && (segments.length !== input.clips.length || !canProbeOriginals?.(intent))) throw overrun;
   validateSubtitleCommand("ToolRenderProject", intent);
   return intent;
 }

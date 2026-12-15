@@ -2541,6 +2541,82 @@ it.each(["completed", "failed", "stopped"] as const)("Oracle P1-02 历史消息�
   expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(1);
 });
 
+it.each([true, false])("Flow 原片从制作记录按准确修订只读播放和下载，保留正式审阅入口（末镜已绑定=%s）", async bound => {
+  const first = { artifactId: "shot-a", revisionId: "shot-a-rev-1" };
+  const second = { artifactId: "shot-b", revisionId: "shot-b-rev-1" };
+  const run = runFixture("flow-run", "海上日出", first.artifactId, first.revisionId, []);
+  const proposal = proposalFixture("proposal-flow-run", run.title, run.workId);
+  const shot = (operationId: string): Proposal["spec"]["operations"][number] => ({
+    operationId, kind: "video", outputSlot: operationId, inputs: [{ kind: "text", text: "海上日出" }],
+    model: { ...BOOTSTRAP.models[0]!.binding, providerId: "flow-browser", modelId: "omni-flash-1.2" },
+    parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
+    maxCreateAttempts: 1, quotePerAttempt: { currency: "CNY", amountMinor: 0 }, priceKind: "estimate",
+  });
+  proposal.state = "accepted";
+  proposal.acceptedRunId = run.id;
+  proposal.spec = {
+    type: "paid_production", workId: run.workId, title: run.title, purpose: "production", scope: "目标 20 秒",
+    inputSources: [], reviewInputs: [], requestSource: { requestId: "req", messageId: "msg" },
+    operations: [shot("a"), shot("b")], finalOutput: { operationId: "b", outputSlot: "b" }, maxSpend: { currency: "CNY", amountMinor: 0 },
+  };
+  run.outputRevisions = [second, first];
+  run.operations = proposal.spec.operations.map(({ operationId }) => ({
+    operationId, kind: "video", state: "succeeded", usage: { externalUnit: "flow_video_credits", mediaDurationMs: 15000 },
+    media: { format: "media", blobId: `blob-${operationId}`, mimeType: "video/mp4", durationMs: 15000 },
+  }));
+  const other = { artifactId: "other", revisionId: "other-rev-1" };
+  const harness = installStageRoutes({
+    messages: [messageFixture({ id: "flow-done", role: "system_notice", kind: "notice", text: "海上日出已完成。",
+      references: { artifacts: run.outputRevisions, runIds: [run.id], materialBatchIds: [], proposalIds: [] } })],
+    works: [workFixture({ id: run.workId, title: run.title, video: { draft: { kind: "artifact_revision", ...(bound ? second : other), digest: "v1" } } })],
+    artifacts: [artifactFixture(first.artifactId, "视频片段 1", "shot-a-rev-2", 2, "video"),
+      artifactFixture(second.artifactId, run.title, second.revisionId, 1, "video")],
+    proposals: bound ? [proposal] : [],
+    onRequest: url => {
+      if (url.endsWith(`/proposals/${proposal.id}`)) return { status: 503, body: { code: "UNAVAILABLE", message: "提案暂不可读" } };
+      if (url.endsWith(`/runs/${run.id}`)) return { status: 200, body: run };
+      for (const [index, ref] of [first, second].entries()) {
+        if (url.endsWith(`/revisions/${ref.revisionId}`)) return { status: 200, body: {
+          ...revisionFixture(ref.artifactId, ref.revisionId, 1, ""), runId: run.id, content: run.operations[index]!.media,
+        } };
+      }
+      if (url.endsWith("/revisions/shot-a-rev-2")) return { status: 200, body: videoRevisionFixture(first.artifactId, "shot-a-rev-2", run.id, "blob-a") };
+      return null;
+    },
+  });
+  harness.snapshot.runs.items = [run];
+  renderAt("/agent/conv-w");
+  for (const number of [1, 2]) {
+    await userEvent.click(await screen.findByRole("button", { name: "制作记录 · 1" }));
+    await userEvent.click(await screen.findByRole("button", { name: `查看原片 ${number}` }));
+    if (bound && number === 2) {
+      expect(await screen.findByRole("button", { name: "以这版「视频初稿」定稿并入库" })).toBeEnabled();
+      continue;
+    }
+    const preview = document.querySelector(".agent-paper") as HTMLElement;
+    const src = `/api/agent/v1/blobs/blob-${number === 1 ? "a" : "b"}/content`;
+    const notice = document.querySelector('[data-message-id="flow-done"]');
+    expect(notice).not.toHaveTextContent("成片");
+    expect(notice).toHaveTextContent(/原片 2 · v1.*原片 1 · v1/);
+    expect(document.querySelector(".agent-artifact-tabs")).not.toHaveTextContent("成片");
+    expect(within(preview).getByLabelText("视频预览")).toHaveAttribute("src", src);
+    expect(within(preview).getByLabelText("视频预览")).toHaveAttribute("controls");
+    expect(preview).not.toHaveTextContent(/未定位审阅事项|未能唯一定位|成片|定稿并入库|提意见|只记录意见/);
+    expect(preview).toHaveTextContent(`原片 ${number}`);
+    expect(preview).toHaveTextContent(/只读/);
+    expect(preview).toHaveTextContent(/对话.*剪.*合并/);
+    const download = within(preview).getByRole("link", { name: /下载/ });
+    expect(download).toHaveAttribute("href", `${src}?download=1`);
+    expect(download).toHaveAttribute("download");
+    if (number === 1) {
+      await userEvent.click(within(preview).getByText("视频 v1"));
+      await userEvent.click(within(preview).getByRole("button", { name: "查看最新 v2" }));
+      expect(await screen.findByText("未定位审阅事项 · 只读")).toBeVisible();
+    }
+  }
+  expect(harness.calls.some(call => call.method === "POST")).toBe(false);
+});
+
 it("Oracle P1-04 未定位的历史视频保持只读，不挂到最后一个视频事项", async () => {
   const work = workFixture({ id: "work-1", title: "多视频事项", video: { draft: { kind: "artifact_revision", artifactId: "current-one", revisionId: "current-one-rev-1", digest: "v1" } } });
   work.reviewGroups.push({ id: "second-group", title: "另一个视频", revision: 1, nextIntent: null, items: [{ ...work.reviewGroups[0]!.items[0]!, id: "second-video", label: "另一视频事项",

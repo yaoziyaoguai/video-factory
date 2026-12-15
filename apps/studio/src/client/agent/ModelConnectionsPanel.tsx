@@ -1,7 +1,7 @@
 import { providerAdapters } from "../../shared/agent/provider-capabilities.js";
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { motion } from "motion/react";
-import { AudioLines, Check, Cpu, Film, Image, Music, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { AudioLines, Check, Cpu, Film, Image, Music, Plus, RefreshCw, X } from "lucide-react";
 import type { AvailableProviderModels, Bootstrap, ConnectionModel, ProviderConnection, ProviderConnectionSettings, ProviderDirectoryModel, SaveProviderConnection, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
 import type { FramePage } from "./frame-pages.js";
 import { agentApi, AgentApiError } from "./api.js";
@@ -105,11 +105,14 @@ export function ModelConnectionsPanel({
   const [notice, setNotice] = useState<{ message: string; failed?: boolean } | null>(null);
   const [kind, setKind] = useState<Kind>("text");
   const [pickConnectionId, setPickConnectionId] = useState("");
-  const [pickModelId, setPickModelId] = useState("");
   const [directoryOpen, setDirectoryOpen] = useState(false);
+  const [showAll, setShowAll] = useState(false);
   const currentHeading = useRef<HTMLHeadingElement | null>(null);
   const [modelSearch, setModelSearch] = useState("");
   const directoryTrigger = useRef<HTMLButtonElement | null>(null);
+  const directoryPanel = useRef<HTMLElement | null>(null);
+  const directoryRead = useRef<{ id: string; request: DirectoryState } | null>(null);
+  const connectionField = useRef<HTMLSelectElement | null>(null);
   const searchField = useRef<HTMLInputElement | null>(null);
   const [removing, setRemoving] = useState<ConnectionModel | null>(null);
   const [busy, setBusy] = useState(false);
@@ -149,7 +152,8 @@ export function ModelConnectionsPanel({
   useEffect(() => { void load(); }, [load]);
   // 再次切回模型页时，仅在底层资源已因写操作或权限变化失效且无未保存弹窗时刷新，绝不覆盖未保存表单。
   useEffect(() => {
-    if (!visible || editingRef.current) return;
+    if (editingRef.current) return;
+    if (!visible) { setDirectoryOpen(false); return; }
     if (loadedToken.current !== null && loadedToken.current !== getSettingsResourceGeneration("model-connections")) {
       void load();
     }
@@ -158,12 +162,14 @@ export function ModelConnectionsPanel({
   const connections = settings?.connections ?? [];
   const ready = connections.filter(connection => !connectionIssue(connection));
   const kindConnections = ready.filter(connection => providerAdapters[connection.protocol].supportedKinds.includes(kind));
-  const saved = ready.flatMap(connection => connection.models.map(model => ({ connection, model })));
-  const defaults = new Map(saved.filter(item => item.model.isDefault).map(item => [item.model.kind, item]));
+  const saved = connections.flatMap(connection => connection.models.map(model => ({ connection, model })));
+  const defaults = new Map(saved.filter(item => item.model.isDefault && !connectionIssue(item.connection)).map(item => [item.model.kind, item]));
   const current = defaults.get(kind);
-  const otherModels = saved.filter(item => item.model.kind === kind && !item.model.isDefault);
+  const pool = saved.filter(item => item.model.kind === kind);
   const statuses = new Map(settings?.modelStatuses.map(item => [item.modelEntryId, item]));
   const reasonFor = (connection: ProviderConnection, model: ConnectionModel) => {
+    const issue = connectionIssue(connection);
+    if (issue) return `连接${issue}`;
     if (!model.enabled) return "型号已停用";
     const entry = directories[connection.id]?.entries.get(model.modelId);
     // 兼容端点手填的部署 ID 可能没有目录分类，已验证的执行状态仍以配置响应为准。
@@ -171,15 +177,16 @@ export function ModelConnectionsPanel({
   };
   const edge = bootstrap?.models.find(item => item.kind === "speech" && item.binding.providerId === "edge-tts" && item.availability === "configured");
   const edgeSpeechEntry = kind === "speech" ? edge : undefined;
-  const pickConnection = kindConnections.find(item => item.id === pickConnectionId) ?? current?.connection ?? kindConnections[0];
-  const pickChoices = pickConnection?.models.filter(item => item.kind === kind) ?? [];
-  const currentIssue = current && reasonFor(current.connection, current.model);
+  const edgeDefault = !current && edgeSpeechEntry?.isDefault;
+  const hasUsableDefault = current ? !reasonFor(current.connection, current.model) : edgeDefault;
+  const pickConnection = kindConnections.find(item => item.id === pickConnectionId)
+    ?? kindConnections.find(item => item.id === current?.connection.id) ?? kindConnections[0];
 
   const selectConnection = (id: string) => {
-    setPickConnectionId(id); setPickModelId(""); setDirectoryOpen(false); setModelSearch("");
+    setPickConnectionId(id); setModelSearch(""); setShowAll(false);
   };
   const switchKind = (next: Kind) => {
-    setKind(next); selectConnection(""); setRemoving(null);
+    setKind(next); selectConnection(""); setDirectoryOpen(false); setRemoving(null);
     if (!pending) setNotice(null);
   };
   const refreshSaved = async (note: string) => {
@@ -225,6 +232,7 @@ export function ModelConnectionsPanel({
     const draft = { ...connection, models: models.map(item => item.kind === model.kind ? { ...item, isDefault: item.id === model.id } : item) };
     const heading = currentHeading.current;
     if (await commit(draft, `默认模型已切换到 ${model.name}。已有制作保持原方案。`) && heading === currentHeading.current) {
+      setDirectoryOpen(false);
       selectConnection("");
       heading?.focus();
     }
@@ -236,7 +244,7 @@ export function ModelConnectionsPanel({
       ...current.connection,
       models: current.connection.models.map(item => item.kind === kind ? { ...item, isDefault: false } : item),
     };
-    if (await commit(draft, `已取消默认${kindLabel}，制作时仍可按需选择。`)) setPickModelId("");
+    await commit(draft, `已取消默认${kindLabel}，制作时仍可按需选择。`);
   };
 
   const setEdgeDefault = async (makeDefault: boolean) => {
@@ -259,7 +267,6 @@ export function ModelConnectionsPanel({
         isDefault: makeDefault,
       });
       if (!active.current) return;
-      selectConnection("");
       await refreshSaved(makeDefault ? "默认模型已切换到 Edge 免费配音。" : "已取消默认配音模型，制作时仍可按需选择。");
     } catch (fault) {
       if (!active.current) return;
@@ -297,26 +304,52 @@ export function ModelConnectionsPanel({
       const listing = await agentApi.listAvailableProviderModels(id);
       finish({ listing, entries: new Map(listing.models.map(entry => [entry.id, entry])), loading: false, error: "" });
     } catch (fault) {
+      // 首次读取失败会卸载搜索框，仅在焦点仍留在该请求的搜索框时保留 Esc 路径。
+      if (!request.listing && directoryRead.current?.request === request && document.activeElement === searchField.current) {
+        connectionField.current?.focus({ preventScroll: true });
+      }
       finish({ ...request, loading: false, error: fault instanceof AgentApiError ? fault.payload.message : "读取目录失败，请检查连接后重试。" });
     }
   };
 
-  const showDirectory = (button: HTMLButtonElement, connection: ProviderConnection) => {
+  const revealDirectory = useCallback((focus: boolean) => {
+    const panel = directoryPanel.current;
+    if (!panel || editingRef.current) return;
+    const field = searchField.current ?? connectionField.current;
+    if (focus) field?.focus({ preventScroll: true });
+    else if (document.activeElement !== field) return;
+
+    // 设置页的滚动区域不含移动底栏，只需露出操作区和首行，不要求整个列表都可见。
+    const viewport = panel.closest(".agent-settings-page")?.getBoundingClientRect();
+    const bounds = panel.getBoundingClientRect();
+    const first = panel.querySelector(".agent-directory-choices > :first-child");
+    const bottom = first?.getBoundingClientRect().bottom ?? bounds.bottom;
+    if (bounds.top < (viewport?.top ?? 0) || bottom > (viewport?.bottom ?? window.innerHeight)) {
+      panel.scrollIntoView?.({ block: "start" });
+    }
+  }, []);
+
+  const showDirectory = (button: HTMLButtonElement, connection: ProviderConnection, read: boolean) => {
     const supported = providerAdapters[connection.protocol].supportedKinds;
     if (!supported.includes(kind)) switchKind(supported[0]!);
-    if (connection.id !== pickConnection?.id) selectConnection(connection.id);
+    if (!directoryOpen || connection.id !== pickConnection?.id) selectConnection(connection.id);
     directoryTrigger.current = button;
     setDirectoryOpen(true);
-    if (!directories[connection.id]?.listing) void syncDirectory(connection.id);
-    if (directoryOpen && connection.id === pickConnection?.id) searchField.current?.focus();
+    if (read && !directories[connection.id]?.listing && !directories[connection.id]?.loading) void syncDirectory(connection.id);
+    else if (directoryOpen && connection.id === pickConnection?.id) revealDirectory(true);
   };
-  useEffect(() => {
-    if (directoryOpen) searchField.current?.focus();
-  }, [directoryOpen, pickConnection?.id]);
+  const directory = directoryOpen && pickConnection ? directories[pickConnection.id] : undefined;
+  const listing = directory?.listing;
+  const searching = Boolean(listing || directory?.loading);
+  useLayoutEffect(() => {
+    const id = pickConnection?.id;
+    const finished = directoryRead.current?.id === id && !directory?.loading;
+    directoryRead.current = directory?.loading && id !== undefined ? { id, request: directory } : null;
+    if (visible && directoryOpen) revealDirectory(!finished);
+  }, [visible, directoryOpen, pickConnection?.id, directory, revealDirectory]);
 
   const closeDirectory = () => {
     setDirectoryOpen(false);
-    setModelSearch("");
     directoryTrigger.current?.focus();
   };
 
@@ -328,6 +361,7 @@ export function ModelConnectionsPanel({
 
   const capability = current ? statuses.get(current.model.id)?.thinking : null;
   const kindLabel = kinds.find(item => item.id === kind)!.label;
+  const poolName = kind === "text" ? "文本模型池" : `${kindLabel}池`;
   // A06：方向键/Home/End 在用途页签间移动并即时聚焦（roving tabindex）；鼠标点击行为不变。
   const tabRefs = useRef<Partial<Record<ConnectionModel["kind"], HTMLButtonElement | null>>>({});
   const onTabsKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -344,92 +378,97 @@ export function ModelConnectionsPanel({
     else if (event.key === "End") { event.preventDefault(); const last = kinds[kinds.length - 1]!; switchKind(last.id); tabRefs.current[last.id]?.focus(); }
   };
   const actionsDisabled = busy || pending !== null || Boolean(error);
-  const directory = pickConnection ? directories[pickConnection.id] : undefined;
-  const listing = directory?.listing;
-  const registered = new Set(pickChoices.map(model => model.modelId));
-  const candidates: ProviderDirectoryModel[] = [];
-  const unavailable: { entry: ProviderDirectoryModel; reason: string }[] = [];
-  if (pickConnection && listing) {
-    for (const entry of listing.models) {
-      if (registered.has(entry.id)) continue;
-      const reason = directoryIssue(entry, kind, pickConnection);
-      if (reason) unavailable.push({ entry, reason });
-      else candidates.push(entry);
-    }
-  }
-  const pickedEntry = candidates.find(entry => `directory:${entry.id}` === pickModelId);
-  const pickModel = pickChoices.find(item => item.id === pickModelId) ?? pickChoices.find(item => item.isDefault);
-  const canApply = Boolean(pickedEntry || (pickConnection && pickModel && !pickModel.isDefault && !reasonFor(pickConnection, pickModel)));
+  const registered = new Map(pickConnection?.models.filter(model => model.kind === kind).map(model => [model.modelId, model]));
   const query = modelSearch.trim().toLowerCase();
-  const matches = (...values: (string | undefined)[]) => values.some(value => value?.toLowerCase().includes(query));
-  const filteredModels = pickChoices.filter(model => matches(model.modelId, model.name, directory?.entries.get(model.modelId)?.name));
-  const results = [
-    ...candidates.map(entry => ({ entry, reason: null })),
-    ...unavailable,
-  ].filter(({ entry }) => matches(entry.name, entry.id));
-  const readyCount = saved.filter(({ connection, model }) => model.kind === kind && !reasonFor(connection, model)).length + (edgeSpeechEntry ? 1 : 0);
+  const entries = listing && pickConnection ? listing.models.map(entry => {
+    const model = registered.get(entry.id);
+    const reason = directoryIssue(entry, kind, pickConnection) ?? (model ? reasonFor(pickConnection, model) : null);
+    return { entry, model, reason };
+  }) : [];
+  const results = entries.filter(({ entry, model, reason }) => (showAll || !reason)
+    && (!query || [entry.name, entry.id, model?.name].some(value => value?.toLowerCase().includes(query))));
+  const readyCount = pool.filter(({ connection, model }) => !reasonFor(connection, model)).length + (edgeSpeechEntry ? 1 : 0);
   const editConnection = (button: HTMLButtonElement, connection: ProviderConnection | null) =>
     openEditor(button, { mode: "connection", connectionId: connection?.id ?? null, modelId: null });
   const directoryButton = (connection: ProviderConnection) => {
     const expanded = directoryOpen && pickConnection?.id === connection.id;
     return <button type="button" className="agent-model-config-button" disabled={actionsDisabled || Boolean(connectionIssue(connection))}
       aria-expanded={expanded} aria-controls={expanded ? "model-directory" : undefined}
-      onClick={event => showDirectory(event.currentTarget, connection)}>
+      onClick={event => showDirectory(event.currentTarget, connection, true)}>
       {directories[connection.id]?.listing ? "查看目录" : providerAdapters[connection.protocol].accountDirectory ? "读取目录" : "本地目录"}
     </button>;
   };
 
+  const defaultBadge = <span className="agent-current-status"><Check aria-hidden="true" />默认</span>;
+  const clearButton = kind !== "text" && <button type="button" className="agent-model-config-button agent-model-quiet" disabled={actionsDisabled}
+    onClick={() => current ? void clearDefault() : void setEdgeDefault(false)}>取消默认</button>;
   const savedRow = (connection: ProviderConnection, model: ConnectionModel) => {
     const entry = directories[connection.id]?.entries.get(model.modelId);
     const reason = reasonFor(connection, model);
-    return <div key={model.id} className="agent-model-row">
+    const isDefault = current?.model === model;
+    return <div key={isDefault ? kind : model.id} className="agent-model-row" role="group" aria-label={`${model.name} · ${connection.name}`}>
       <div>
-        <strong>{model.name}</strong>
-        <span>{connection.name}{!reason && !model.isDefault && " · 已启用"}</span>
+        {isDefault ? <><h3 tabIndex={-1} ref={currentHeading}>{model.name}</h3>{defaultBadge}</> : <strong>{model.name}</strong>}
+        <span>{connection.name}</span>
         {!model.name.includes(model.modelId) && <code>{model.modelId}</code>}
         {model.features.length > 0 && <p>{model.features.join(" · ")}</p>}
         {reason && <p className="agent-connection-unavailable">{reason}</p>}
-        {directoryOpen && listing && !entry && <p>未在本次目录中列出</p>}
-        {directoryOpen && entry && !reason && !entry.kinds.includes(model.kind) && <p>目录未确认此用途</p>}
+        {listing && pickConnection?.id === connection.id && !entry && <p>未在本次目录中列出</p>}
+        {directoryOpen && pickConnection?.id === connection.id && entry && !reason && !entry.kinds.includes(kind) && <p>目录未确认此用途</p>}
         {entry?.status === "retiring" && <p>厂商标记即将下线</p>}
+        {kind === "text" && isDefault && (capability
+          ? capability.levels.length > 1
+            ? <label className="agent-current-reasoning">推理强度
+              <select value={model.thinkingLevel ?? "default"} disabled={actionsDisabled} onChange={event => void changeThinking(event.target.value as ThinkingLevel | "default")}>
+                <option value="default">跟随模型默认（{thinkingLabels[capability.defaultLevel]}）</option>
+                {capability.levels.map(level => <option key={level} value={level}>{thinkingLabels[level]}</option>)}
+              </select>
+            </label>
+            : <p className="agent-config-note">此型号原生不支持推理，按关闭执行。</p>
+          : <p className="agent-config-note">推理能力未核实，使用默认档位。</p>)}
       </div>
-      <div className="agent-model-actions">
-        {model.isDefault ? <button type="button" className="agent-model-config-button" disabled aria-label={`已是默认 ${model.name}`}>已是默认</button>
-          : <>
-            {!reason && <button type="button" className="agent-model-config-button" disabled={actionsDisabled} aria-label={`将 ${model.name} 设为默认`}
-              onClick={() => void setDefault(connection, model)}>设为默认</button>}
-            <button type="button" className="agent-model-config-button" aria-label={`编辑型号 ${model.name}`} title="编辑或停用型号" disabled={actionsDisabled}
-              onClick={event => openEditor(event.currentTarget, { mode: "model", connectionId: connection.id, modelId: model.id })}>编辑型号</button>
-            <button type="button" className="agent-icon-button" aria-label={`移除 ${model.name}`} title="移除型号" disabled={actionsDisabled}
-              onClick={() => removeModel(connection, model)}><Trash2 aria-hidden="true" /></button>
-          </>}
-      </div>
+      {connectionIssue(connection) ? <div className="agent-model-actions">
+        <button type="button" className="agent-model-config-button" disabled={actionsDisabled} onClick={event => editConnection(event.currentTarget, connection)}>编辑连接</button>
+      </div> : <div className="agent-model-actions">
+        {model.isDefault ? clearButton : !reason && <button type="button" className="agent-model-config-button agent-model-default" disabled={actionsDisabled}
+          aria-label={`将 ${model.name} 设为默认`} onClick={() => void setDefault(connection, model)}>设为默认</button>}
+        <button type="button" className="agent-model-config-button" aria-label={`编辑型号 ${model.name}`} title="编辑或停用型号" disabled={actionsDisabled}
+          onClick={event => openEditor(event.currentTarget, { mode: "model", connectionId: connection.id, modelId: model.id })}>编辑</button>
+        <button type="button" className="agent-model-config-button agent-model-quiet agent-model-remove" aria-label={`移出 ${model.name}`} disabled={actionsDisabled}
+          onClick={event => {
+            if (!model.isDefault) return removeModel(connection, model);
+            trigger.current = event.currentTarget;
+            setRemoving(model);
+          }}>移出</button>
+      </div>}
     </div>;
   };
 
-  const directoryRow = (connection: ProviderConnection, entry: ProviderDirectoryModel, reason: string | null) => {
+  const directoryRow = (connection: ProviderConnection, { entry, model, reason }: typeof entries[number]) => {
     const name = entry.name || entry.id;
+    const add = async () => {
+      const search = searchField.current;
+      const draft = { ...connection, models: [...connection.models, directoryModel(entry, kind)] };
+      if (await commit(draft, `${name} 已加入模型池，默认模型未更改。`) && search === searchField.current) search?.focus();
+    };
     return <div key={entry.id} className="agent-model-row">
       <div>
         <strong>{name}</strong>
         {!name.includes(entry.id) && <code>{entry.id}</code>}
+        {model && <span>已在池中</span>}
         {reason && <p className="agent-connection-unavailable">{reason}</p>}
         {entry.status === "retiring" && <p>厂商标记即将下线</p>}
       </div>
-      {!reason && <div className="agent-model-actions">
-        <button type="button" className="agent-model-config-button" disabled={actionsDisabled} aria-label={`将 ${name} 设为默认`}
-          onClick={() => void setDefault(connection, directoryModel(entry, kind))}>设为默认</button>
-        <button type="button" className="agent-text-link" disabled={actionsDisabled} aria-label={`仅启用 ${name}`}
-          onClick={() => void commit({ ...connection, models: [...connection.models, directoryModel(entry, kind)] }, `${name} 已启用，默认模型未更改。`)}>仅启用</button>
+      {!reason && !model && <div className="agent-model-actions">
+        <button type="button" className="agent-model-config-button" disabled={actionsDisabled || directory?.loading}
+          aria-label={`加入模型池 ${name}`} onClick={() => void add()}>加入模型池</button>
+        <button type="button" className="agent-text-link" disabled={actionsDisabled || directory?.loading} aria-label={`加入并设为默认 ${name}`}
+          onClick={() => void setDefault(connection, directoryModel(entry, kind))}>加入并设为默认</button>
       </div>}
     </div>;
   };
 
   return <>
-    <div className="agent-models-heading">
-      <h2>默认模型</h2>
-      <p>想临时更换文本模型，在对话中写明这次用的型号和任务即可。</p>
-    </div>
     <div className="agent-settings-tabs agent-model-tabs" role="tablist" aria-label="模型用途" onKeyDown={onTabsKeyDown}>
       {kinds.map(item => {
         const name = defaults.get(item.id)?.model.name ?? (item.id === "speech" && edge?.isDefault ? edge.name : null);
@@ -448,33 +487,21 @@ export function ModelConnectionsPanel({
       {notice && <p role={notice.failed ? "alert" : "status"} className={notice.failed ? "agent-settings-directory-error" : "agent-settings-note"}>{notice.message}
         {pending && <button type="button" className="agent-model-config-button" disabled={busy} onClick={() => void commit(pending.body.connection, pending.note, pending.body)}>重试保存</button>}
       </p>}
-      {settings && <article className="agent-current-model" aria-label={`默认${kindLabel}`}>
-        <div className="agent-current-label">
-          <h3 key={kind} tabIndex={-1} ref={currentHeading}>{current?.model.name ?? (edgeSpeechEntry?.isDefault ? edgeSpeechEntry.name : "未设置默认模型")}</h3>
-          {current && <button type="button" className="agent-text-link" disabled={actionsDisabled}
-            onClick={event => openEditor(event.currentTarget, { mode: "model", connectionId: current.connection.id, modelId: current.model.id })}>编辑型号</button>}
-          {!current && edgeSpeechEntry?.isDefault && onPage && <button type="button" className="agent-text-link" onClick={() => onPage("services")}>配置默认音色</button>}
-          {kind !== "text" && (current || edgeSpeechEntry?.isDefault) && <button type="button" className="agent-text-link agent-clear-default-link" disabled={actionsDisabled}
-            onClick={() => current ? void clearDefault() : void setEdgeDefault(false)}>取消默认</button>}
-          <span className="agent-model-count">{readyCount} 个已启用型号可选</span>
+      {settings && <article className="agent-current-model" aria-labelledby="model-pool-title">
+        <div className="agent-models-heading">
+          <h2 id="model-pool-title">{poolName}</h2>
+          <span className="agent-model-count">{pool.length + (edgeSpeechEntry ? 1 : 0)} 个已选 · {readyCount} 个可用</span>
+          <button type="button" className="agent-primary-button" disabled={actionsDisabled}
+            aria-expanded={directoryOpen} aria-controls={directoryOpen ? "model-directory" : undefined}
+            onClick={event => pickConnection ? showDirectory(event.currentTarget, pickConnection, false) : editConnection(event.currentTarget, null)}>
+            <Plus aria-hidden="true" />添加模型
+          </button>
         </div>
-        {current ? <>
-          <p>{current.connection.name}{!current.model.name.includes(current.model.modelId) && <> · <code>{current.model.modelId}</code></>}
-            {current.model.features.length ? ` · ${current.model.features.join(" · ")}` : ""}</p>
-          {currentIssue ? <p className="agent-connection-unavailable">{currentIssue}</p>
-            : <p className="agent-current-status"><Check aria-hidden="true" />{kind === "text" ? "用于新的请求和方案" : "新制作提案默认预选，可按次更换"}</p>}
-        </> : edgeSpeechEntry?.isDefault ? <p>免费服务 · 默认音色 {edgeSpeechEntry.defaultVoiceId ?? "zh-CN-XiaoxiaoNeural"} · {edgeSpeechEntry.costSummary ?? "¥0.00 免费配音"}</p>
-          : <p>{kind === "text" ? "选择连接和型号，或从目录中搜索型号。" : "可以不设默认，制作时再选择已启用的型号。"}</p>}
-        {kind === "text" && current && (capability
-          ? capability.levels.length > 1
-            ? <label className="agent-current-reasoning">推理强度
-              <select value={current.model.thinkingLevel ?? "default"} disabled={actionsDisabled} onChange={event => void changeThinking(event.target.value as ThinkingLevel | "default")}>
-                <option value="default">跟随模型默认（{thinkingLabels[capability.defaultLevel]}）</option>
-                {capability.levels.map(level => <option key={level} value={level}>{thinkingLabels[level]}</option>)}
-              </select>
-            </label>
-            : <p className="agent-config-note">此型号原生不支持推理，按关闭执行。</p>
-          : <p className="agent-config-note">推理能力未核实，使用默认档位。</p>)}
+        {current ? savedRow(current.connection, current.model) : !edgeDefault && <div key={kind} className="agent-model-empty">
+          <div><h3 tabIndex={-1} ref={currentHeading}>未设置默认模型</h3></div>
+          {!pickConnection && !edgeSpeechEntry ? <p>请先添加或启用支持{kindLabel}的连接。</p>
+            : kind !== "text" && <p>可以不设默认，制作时再选择已启用的型号。</p>}
+        </div>}
         {removing && current?.model.id === removing.id && <div className="agent-inline-confirm" role="alert">
           <p>确定移除默认型号“{removing.name}”？移除后不会自动切换到其他型号。</p>
           <div className="agent-inline-actions">
@@ -482,82 +509,61 @@ export function ModelConnectionsPanel({
             <button type="button" className="agent-model-config-button" disabled={actionsDisabled} onClick={() => removeModel(current.connection, removing)}>移除并暂不配置</button>
           </div>
         </div>}
-        {pickConnection ? <>
-          <form className="agent-model-picker" onSubmit={event => {
-            event.preventDefault();
-            const model = pickedEntry ? directoryModel(pickedEntry, kind) : pickModel;
-            if (canApply && model) void setDefault(pickConnection, model);
-          }}>
-            <div>
-              <label htmlFor="model-connection">{kind === "text" ? "文本连接" : "供应商连接"}</label>
-              <button type="button" className="agent-text-link" disabled={actionsDisabled} onClick={event => editConnection(event.currentTarget, pickConnection)}>编辑所选连接</button>
-              <select id="model-connection" value={pickConnection.id} disabled={actionsDisabled} onChange={event => selectConnection(event.target.value)}>
-                {kindConnections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select>
-            </div>
-            <div>
-              <label htmlFor="model-choice">具体型号</label>
-              <select id="model-choice" required value={pickedEntry ? pickModelId : pickModel?.id ?? ""} disabled={actionsDisabled || !(pickChoices.length || candidates.length)} onChange={event => setPickModelId(event.target.value)}>
-                <option value="" disabled>{pickChoices.length || candidates.length ? "请选择具体型号" : "请从目录选择型号"}</option>
-                {pickChoices.map(item => {
-                  const reason = reasonFor(pickConnection, item);
-                  return <option key={item.id} value={item.id} disabled={Boolean(reason)}>
-                    {item.name}{item.name.includes(item.modelId) ? "" : ` · ${item.modelId}`}{reason ? `（${reason}）` : item.isDefault ? "（默认）" : ""}
-                  </option>;
-                })}
-                {candidates.length > 0 && <optgroup label="目录中的其他型号">
-                  {candidates.map(entry => <option key={entry.id} value={`directory:${entry.id}`}>
-                    {entry.name || entry.id}{entry.name && !entry.name.includes(entry.id) ? ` · ${entry.id}` : ""}{entry.status === "retiring" ? "（即将下线）" : ""}
-                  </option>)}
-                </optgroup>}
-              </select>
-            </div>
-            <button type="submit" className="agent-primary-button" disabled={actionsDisabled || !canApply}>设为默认</button>
-            {directoryButton(pickConnection)}
-          </form>
-          {!directoryOpen && !listing && <p>读取{providerAdapters[pickConnection.protocol].accountDirectory ? "账户" : "本地"}目录可搜索更多型号。</p>}
+        {edgeSpeechEntry && <div className="agent-model-row" role="group" aria-label={edgeSpeechEntry.name}>
+          <div>
+            {edgeDefault ? <><h3 tabIndex={-1} ref={currentHeading}>{edgeSpeechEntry.name}</h3>{defaultBadge}</>
+              : <strong>{edgeSpeechEntry.name}</strong>}
+            <span>免费服务</span>
+            <p>默认音色 {edgeSpeechEntry.defaultVoiceId ?? "zh-CN-XiaoxiaoNeural"} · {edgeSpeechEntry.costSummary ?? "¥0.00 免费配音"} · 生成 MP3 与词级时间边界</p>
+          </div>
+          <div className="agent-model-actions">
+            {edgeDefault ? clearButton
+              : <button type="button" className="agent-model-config-button agent-model-default" disabled={actionsDisabled} onClick={() => void setEdgeDefault(true)}>设为默认</button>}
+            {onPage && <button type="button" className="agent-model-config-button" onClick={() => onPage("services")}>
+              {edgeDefault ? "配置默认音色" : "免费服务设置"}
+            </button>}
+          </div>
+        </div>}
+        {pool.filter(item => item !== current).map(({ connection, model }) => savedRow(connection, model))}
+        {kind === "text" ? <p>{hasUsableDefault && "默认模型用于新的请求和方案。"}在对话中直接点名型号和任务，即可临时切换。</p>
+          : hasUsableDefault && <p>新制作提案默认预选，可按次更换</p>}
+      </article>}
+
+      {directoryOpen && pickConnection && <section ref={directoryPanel} id="model-directory" className="agent-directory" aria-label={`${pickConnection.name} 型号目录`}
+        onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeDirectory(); } }}>
+        <div className="agent-directory-filters agent-model-picker">
+          <h3>{providerAdapters[pickConnection.protocol].accountDirectory ? "账户目录" : "本地适配目录"}</h3>
+          <select aria-label="选择连接" ref={connectionField} value={pickConnection.id} disabled={actionsDisabled} onChange={event => selectConnection(event.target.value)}>
+            {kindConnections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+          <button type="button" className="agent-model-config-button" disabled={directory?.loading || actionsDisabled} onClick={() => void syncDirectory(pickConnection.id)}>
+            <RefreshCw aria-hidden="true" />{directory?.loading ? "读取中…" : directory?.error ? "重试读取目录" : listing ? "刷新目录" : "读取目录"}
+          </button>
           {kind === "text" && pickConnection.protocol !== "openai" && <button type="button" className="agent-text-link" disabled={actionsDisabled}
             onClick={event => openEditor(event.currentTarget, { mode: "model", connectionId: pickConnection.id, modelId: null })}>手动添加文本型号</button>}
-        </> : !edgeSpeechEntry && connections.length > 0 && <p>请在连接管理中添加或启用支持{kindLabel}的连接。</p>}
-
-        {directoryOpen && pickConnection ? <section id="model-directory" className="agent-directory" aria-label={`${pickConnection.name} 型号目录`}
-          onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeDirectory(); } }}>
+          <button type="button" className="agent-icon-button" aria-label="关闭目录" onClick={closeDirectory}><X aria-hidden="true" /></button>
+        </div>
+        {directory?.error && <p className="agent-field-error" role="alert">{directory.error}{listing && " 仍显示上次读取的目录。"}</p>}
+        {searching && <>
           <div className="agent-directory-filters">
-            <h4>{pickConnection.name} · {providerAdapters[pickConnection.protocol].accountDirectory ? "账户目录" : "本地适配目录"}</h4>
             <input type="search" aria-label="搜索型号" ref={searchField} value={modelSearch} onChange={event => setModelSearch(event.target.value)} placeholder="搜索型号名称或 ID" />
-            <button type="button" className="agent-model-config-button" disabled={directory?.loading || actionsDisabled} onClick={() => void syncDirectory(pickConnection.id)}>
-              <RefreshCw aria-hidden="true" />{directory?.loading ? "读取中…" : directory?.error ? "重试读取目录" : listing ? "刷新目录" : "读取目录"}
-            </button>
-            <button type="button" className="agent-icon-button" aria-label="关闭目录" onClick={closeDirectory}><X aria-hidden="true" /></button>
+            <label><input type="checkbox" checked={showAll} onChange={event => setShowAll(event.target.checked)} />显示全部（含不可用）</label>
           </div>
-          <p className="agent-config-note">{providerAdapters[pickConnection.protocol].accountDirectory
-            ? "账户可见的型号需通过适配检查才能设为默认，实际权限以调用为准。"
-            : "本地已适配型号，账户可用性尚未验证。"}</p>
-          {directory?.error && <p className="agent-field-error" role="alert">{directory.error}{listing && " 仍显示上次读取的目录。"}</p>}
           {listing && <p className="agent-config-note" role="status">
-            {listing.models.length} 个型号 · {listing.models.filter(item => item.kinds.includes(kind) && item.status !== "retired").length} 个{kindLabel}目录条目 · {new Date(listing.syncedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 读取{listing.hasMore && " · 厂商目录还有后续分页"}
+            命中 {results.length} 个 · 共 {entries.length} 个 · {new Date(listing.syncedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 读取{listing.hasMore && " · 厂商目录还有后续分页"}
           </p>}
-          <div className="agent-directory-choices" aria-busy={directory?.loading}>
-            {filteredModels.map(model => savedRow(pickConnection, model))}
-            {results.map(({ entry, reason }) => directoryRow(pickConnection, entry, reason))}
-            {!filteredModels.length && !results.length && !directory?.error && <p className="agent-config-note" role="status">
-              {directory?.loading ? "正在读取型号…" : query ? "没有匹配的型号，试试更短的名称或 ID。" : "暂无型号，请重新读取目录。"}
+          <div key={pickConnection.id} className="agent-directory-choices" aria-busy={directory?.loading}>
+            {results.map(item => directoryRow(pickConnection, item))}
+            {!results.length && <p className="agent-config-note" role="status">
+              {directory?.loading ? "正在读取型号…" : query ? "没有匹配的型号，试试更短的名称或 ID。"
+                : entries.length ? "没有适用于当前用途的型号，可显示全部查看原因。" : "暂无型号，请重新读取目录。"}
             </p>}
           </div>
-        </section> : <>
-          {edgeSpeechEntry && !edgeSpeechEntry.isDefault && <div className="agent-model-row">
-            <div>
-              <strong>{edgeSpeechEntry.name}</strong><span className="agent-current-status">已启用</span>
-              <p>免费服务 · {edgeSpeechEntry.defaultVoiceId ?? "zh-CN-XiaoxiaoNeural"} · {edgeSpeechEntry.costSummary ?? "¥0.00 免费配音"} · 生成 MP3 与词级时间边界</p>
-            </div>
-            <div className="agent-model-actions">
-              <button type="button" className="agent-model-config-button" disabled={actionsDisabled} onClick={() => void setEdgeDefault(true)}>设为默认</button>
-              {onPage && <button type="button" className="agent-model-config-button" onClick={() => onPage("services")}>免费服务设置</button>}
-            </div>
-          </div>}
-          {otherModels.length > 0 && <div className="agent-directory-choices">{otherModels.map(({ connection, model }) => savedRow(connection, model))}</div>}
+          <p className="agent-config-note">{providerAdapters[pickConnection.protocol].accountDirectory
+            ? "账户目录仅列出可见型号，实际权限以调用为准。"
+            : "本地已适配型号，账户可用性尚未验证。"}</p>
         </>}
-      </article>}
+      </section>}
     </div>
 
     {settings && <section className="agent-model-connections" aria-labelledby="connections-title">
@@ -568,9 +574,11 @@ export function ModelConnectionsPanel({
       {connections.length ? connections.map(connection => {
         const issue = connectionIssue(connection);
         const adapter = providerAdapters[connection.protocol];
+        const protocolName = protocols[connection.protocol];
         return <div key={connection.id} role="group" aria-label={connection.name} className="agent-model-row">
           <div>
-            <strong>{connection.name}</strong><span>{protocols[connection.protocol]}</span>
+            <strong>{connection.name}</strong>
+            {connection.name.trim().toLowerCase() !== protocolName.toLowerCase() && <span>{protocolName}</span>}
             {!issue && <span>{connection.protocol === "flow-browser" ? "已配置云端浏览器" : "凭据已保存"}</span>}
             <p>{kindNames(adapter.supportedKinds)} · {connection.models.length} 个已保存型号</p>
             {issue ? <p className="agent-connection-unavailable">{issue}</p> : null}
@@ -596,6 +604,7 @@ export function ModelConnectionsPanel({
             return next;
           });
           selectConnection(id);
+          setDirectoryOpen(false);
         }
         await refreshSaved("配置已保存，未发起生成调用。");
         setEditing(null);

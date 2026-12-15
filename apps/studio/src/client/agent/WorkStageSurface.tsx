@@ -13,7 +13,7 @@ import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
 import type { EditSession } from "./useEditSession.js";
 import type { FinishedVideoFeedback } from "./EditSuggestions.js";
 import { ArtifactIcon, FrameEmptyPreview, StageSkeleton, stageOwnedLabel } from "./FramePresentation.js";
-import { ProposalCard, RevisionBody, RunCard } from "./ProductionCards.js";
+import { MediaPreview, ProposalCard, RevisionBody, RunCard } from "./ProductionCards.js";
 import { WorkCenter } from "./WorkCenter.js";
 import {
   MaterialBatchCard, StandaloneScriptApproval, WorkStagePanel,
@@ -50,6 +50,7 @@ export interface WorkStageSurfaceProps {
   inspectedRun: string | null;
   openArtifactHead: ArtifactHead | null;
   openRevision: ArtifactRevision | null;
+  originalLabels: ReadonlyMap<string, string>;
   selection: { artifactId: string; revisionId: string } | null;
   standaloneScript: boolean;
   viewingOldRevision: boolean;
@@ -127,7 +128,7 @@ export interface WorkStageSurfaceProps {
 export function WorkStageSurface({
   page, conversationId, conversationLoading = false, storageOwner, workMode, focusPreview, focusButton, compactWork, chatHidden, chatUnread, compactProgress, emptyStage,
   works, artifacts, runs, proposals, materialBatches, artifactCursor, proposalCursor, runCursor, workCursor,
-  activeRequestId, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, selection, standaloneScript,
+  activeRequestId, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, originalLabels, selection, standaloneScript,
   viewingOldRevision, previewReadOnly, unresolvedVideo, lockedArtifacts, openBatchId, selectedWorkId, lastSelectedWorkId,
   reviewNavigation, reviewBuffers, revisionCache, referenceErrors, unreadArtifactIds, proposalsOpen, onProposalsOpenChange,
   budgetRemaining, mediaPoolModels, accepting, rebindingIds, canSend, isSimulated, materialAdoptDisabled, reviewBusyKeys,
@@ -140,9 +141,11 @@ export function WorkStageSurface({
   editSession, activeEditJob = null, finishedVideoFeedback = null, narrow = false, onCloseEdit, onOpenEditJob,
   onPlayEditFinished, onSelectFinishedCandidate, onContinueEditModify, onOpenFinishedRecut, autoExpandRemixRevisionId = null,
 }: WorkStageSurfaceProps) {
+  const original = openArtifactHead && openRevision
+    ? originalLabels.get(`${openRevision.artifactId}:${openRevision.revisionId}`) : undefined;
   return <>
     {!workMode ? <div className="agent-workspace-status"><Film /><strong>{activeEditJob ? "剪辑建议审片" : focusPreview ? "聚焦审片" : "作品中心"}</strong>{runs.length ? <button type="button" onClick={() => onOpenRun(runs[0]!.id)}>制作记录 · {runs.length}</button> : null}{!compactWork ? focusButton : null}</div> : null}
-    {!workMode && !activeEditJob && artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{artifacts.map(artifact => { const activeTab = !inspectedRun && selection?.artifactId === artifact.id; return <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={activeTab} onClick={() => onOpenArtifact(artifact.id)}>{activeTab ? <motion.span layoutId="agent-artifact-tab-pill" className="agent-artifact-tab-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{stageOwnedLabel(works, artifact)}就绪</small></span>{unreadArtifactIds?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>; })}{artifactCursor ? <button type="button" onClick={() => onLoadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
+    {!workMode && !activeEditJob && artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{artifacts.map(artifact => { const activeTab = !inspectedRun && selection?.artifactId === artifact.id; return <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={activeTab} onClick={() => onOpenArtifact(artifact.id)}>{activeTab ? <motion.span layoutId="agent-artifact-tab-pill" className="agent-artifact-tab-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{originalLabels.get(`${artifact.id}:${artifact.revisionId}`) ?? stageOwnedLabel(works, artifact)}就绪</small></span>{unreadArtifactIds?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>; })}{artifactCursor ? <button type="button" onClick={() => onLoadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
     <div className="agent-workspace-scroll" data-mode={workMode ? "work" : undefined} data-proposals-open={workMode && proposalsOpen || undefined}>
       {activeEditJob && editSession ? <Suspense fallback={<StageSkeleton />}>
         <EditReviewStage
@@ -168,9 +171,9 @@ export function WorkStageSurface({
         {runs.length > 1 || runCursor ? <details className="agent-run-history"><summary>其他制作记录</summary><div className="agent-production-actions">{runs.filter(run => run.id !== selectedRun.id).map(run => <button key={run.id} type="button" onClick={() => onOpenRun(run.id)}>{run.title}</button>)}{runCursor ? <button type="button" onClick={() => onLoadMoreOutputs("runs")}>更早的制作</button> : null}</div></details> : null}</article>
       : inspectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onBackToWork}>回到作品</button></header><div className="agent-preview-body" role="status">{referenceErrors[`run:${inspectedRun}`] ? <>制作记录读取失败。<button type="button" onClick={onRetryRunRead}>重试读取制作记录</button></> : "正在恢复制作记录…"}</div></article>
       : openArtifactHead ? <article className="agent-paper">
-        <header className="agent-preview-header"><h2>{openArtifactHead.title}</h2><div className="agent-paper-tools">{works.length ? <button className="agent-text-link" type="button" onClick={onBackToWork}>← 返回作品总览</button> : null}<details className="agent-version-picker"><summary>{stageOwnedLabel(works, openArtifactHead)} v{openRevision?.revisionNumber ?? "…"}</summary><div>{openRevision?.baseRevisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id, openRevision.baseRevisionId!)}>上一版</button> : null}{selection?.revisionId !== openArtifactHead.revisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id)}>查看最新 v{openArtifactHead.revisionNumber}</button> : <span>当前最新版本</span>}</div></details>{previewReadOnly
+        <header className="agent-preview-header"><h2>{original ?? openArtifactHead.title}</h2><div className="agent-paper-tools">{works.length ? <button className="agent-text-link" type="button" onClick={onBackToWork}>← 返回作品总览</button> : null}<details className="agent-version-picker"><summary>{stageOwnedLabel(works, openArtifactHead)} v{openRevision?.revisionNumber ?? "…"}</summary><div>{openRevision?.baseRevisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id, openRevision.baseRevisionId!)}>上一版</button> : null}{selection?.revisionId !== openArtifactHead.revisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id)}>查看最新 v{openArtifactHead.revisionNumber}</button> : <span>当前最新版本</span>}</div></details>{previewReadOnly
           ? <>
-            <span className="agent-stage-muted">{unresolvedVideo ? "未定位审阅事项 · 只读" : "历史版本仅阅读"}</span>
+            <span className="agent-stage-muted">{original || !openRevision ? "只读" : unresolvedVideo ? "未定位审阅事项 · 只读" : "历史版本仅阅读"}</span>
             {viewingOldRevision && !unresolvedVideo ? <button className="agent-feedback-trigger" type="button"
               onClick={() => onOpenArtifact(openArtifactHead.id)}>打开新版 v{openArtifactHead.revisionNumber}</button> : null}
           </>
@@ -178,8 +181,9 @@ export function WorkStageSurface({
         <div className={standaloneScript ? "agent-standalone-script" : undefined}>
         <section aria-label={standaloneScript ? "草稿与修改" : undefined}>
         {standaloneScript ? <div className="agent-work-pane-title"><h3>草稿与修改</h3>{openRevision ? <span>v{openRevision.revisionNumber}</span> : null}</div> : null}
-        <div className="agent-preview-body">{openRevision
-          ? <RevisionBody title={openArtifactHead.title} revision={openRevision} simulated={isSimulated} />
+        <div className="agent-preview-body">{original && openRevision?.content.format === "media" && !openRevision.archivedAt
+          ? <MediaPreview content={openRevision.content} simulated={isSimulated} />
+          : openRevision ? <RevisionBody title={openArtifactHead.title} revision={openRevision} simulated={isSimulated} />
           : selection && referenceErrors[`revision:${selection.artifactId}:${selection.revisionId}`]
             ? <div className="agent-preview-loading" role="alert">产物修订读取失败。{onRetryRevisionRead ? <button type="button" onClick={onRetryRevisionRead}>重试读取</button> : null}</div>
             : <div className="agent-preview-loading">正在读取…</div>}</div>
@@ -188,7 +192,10 @@ export function WorkStageSurface({
             ? <span className="agent-stage-muted">这一版已认可。</span>
             : <button type="button" className="agent-stage-secondary" disabled={reviewBusyKeys.includes(`standalone:${openArtifactHead.id}`)}
                 onClick={() => onApproveStandalone(openArtifactHead, openRevision)}>认可 v{openRevision.revisionNumber}</button> : null}
-          {previewReadOnly ? <><span className="agent-stage-muted">{unresolvedVideo ? "未能唯一定位这版视频的审阅事项，当前仅供查看。请从作品中选择要讨论的事项。" : "正在看历史版本，意见和修改请回到最新稿。"}</span>{feedbackDraft ? <label>旧稿的未发送意见<textarea aria-label="意见" readOnly value={feedbackDraft} /></label> : null}</> : <>
+          {original ? <>
+            <span className="agent-stage-muted">看完原片后，回到对话告诉我怎么剪辑或合并。</span>
+            {chatHidden ? <button className="agent-text-link" type="button" onClick={onShowChat}>展开对话</button> : null}
+          </> : previewReadOnly ? <>{openRevision && <span className="agent-stage-muted">{unresolvedVideo ? "未能唯一定位这版视频的审阅事项，当前仅供查看。请从作品中选择要讨论的事项。" : "正在看历史版本，意见和修改请回到最新稿。"}</span>}{feedbackDraft ? <label>旧稿的未发送意见<textarea aria-label="意见" readOnly value={feedbackDraft} /></label> : null}</> : <>
             <button className="agent-text-link" type="button" onClick={onToggleFeedbackOpen}>{lockedArtifacts.has(openArtifactHead.id) ? "留下下一版意见" : "只记录意见"}</button>
             {isSimulated && openRevision?.content.format === "markdown" && selection ? <button className="agent-text-link" type="button" disabled={lockedArtifacts.has(openArtifactHead.id)} onClick={() => onPrepareSimulatedProposal(openArtifactHead, selection.revisionId)}>准备模拟提案</button> : null}
             {feedbackOpen ? <div className="agent-feedback-box"><label>这条意见只记录，不会自动改稿<textarea value={feedbackDraft} onChange={event => onUpdateFeedback(event.target.value)} placeholder="留给这一版的意见…" aria-label="意见" /></label><button type="button" onClick={onSaveFeedback} disabled={!feedbackDraft.trim() || savingFeedback}>记录意见</button></div> : null}

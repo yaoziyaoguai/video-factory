@@ -1025,6 +1025,7 @@ export function rangedVideoModelView(binding: ModelBinding, displayName: string,
 // 显式冻结当前有效且已核对的模型 ID（Veo 3.1 Quality/Fast 与 Omni 1.1 将于 12 月 5 日退役，
 // 禁止用泛化占位标签代表网页任意当前模型）。
 export const FLOW_VIDEO_MODEL_IDS: ReadonlySet<string> = new Set(["omni-flash-1.2"]);
+const FLOW_VIDEO_CLIP_SECONDS = 15;
 export const FLOW_MUSIC_MODEL_IDS: ReadonlySet<string> = new Set(["flow-lyria"]);
 export const FLOW_VIDEO_BASE_URL = "https://flow.google.com";
 export const FLOW_MUSIC_BASE_URL = "https://www.flowmusic.app";
@@ -1088,9 +1089,9 @@ export function flowVideoProfile(modelId: string, baseUrl: string): FlowVideoPro
     baseUrl: FLOW_VIDEO_BASE_URL,
     externalUnit: "flow_video_credits",
     video: {
-      // 真实 Flow 页面 Omni 1.2 Flash 时长固定 8 秒（无 5 秒可选）。
-      durationSecondsMin: 8,
-      durationSecondsMax: 8,
+      // 新镜头统一用最长时长，旧 8 秒规格只在原始操作校验中兼容。
+      durationSecondsMin: FLOW_VIDEO_CLIP_SECONDS,
+      durationSecondsMax: FLOW_VIDEO_CLIP_SECONDS,
       aspectRatios: ["16:9", "9:16"],
       resolutions: ["720p"],
       audioModes: ["none", "native"],
@@ -1146,14 +1147,14 @@ export function flowVideoValidator(profile: FlowVideoProfile): NonNullable<Quote
     }
     if (!withImages) requireSingleTextInput(op, inputs);
     const p = op.parameters;
-    if (p.durationSeconds !== profile.video.durationSecondsMin) {
-      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 视频时长仅支持 8 秒。");
+    if (p.durationSeconds !== FLOW_VIDEO_CLIP_SECONDS && p.durationSeconds !== 8) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 视频每镜生成 15 秒，兼容旧 8 秒规格。");
     }
     if (!profile.video.aspectRatios.includes(p.aspectRatio as "16:9" | "9:16")) {
       throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频只支持 ${profile.video.aspectRatios.join(" / ")} 画幅。`);
     }
     if (!profile.video.resolutions.includes(p.resolution.toLowerCase() as "720p")) {
-      throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频单步生成仅支持 ${profile.video.resolutions.join(" / ")}（1080p 另需独立放大，不可混作一步）。`);
+      throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频只支持原生 ${profile.video.resolutions.join(" / ")} 生成，取片时优先下载官方 1080p。`);
     }
     if (!profile.video.audioModes.includes(p.audioMode)) {
       throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频不支持 ${p.audioMode} 音频模式。`);
@@ -1205,7 +1206,7 @@ export function flowMusicCatalogEntry(profile: FlowMusicProfile, binding: ModelB
 export function flowVideoModelView(profile: FlowVideoProfile, binding: ModelBinding, displayName: string): Bootstrap["models"][number] {
   return {
     binding, name: displayName, kind: "video",
-    features: ["云端浏览器", "文生视频", `${profile.video.durationSecondsMin}s`, "720p", "flow_video_credits"],
+    features: ["云端浏览器", "文生视频", `${profile.video.durationSecondsMax}s`, "原生 720p", "优先下载官方 1080p", "flow_video_credits"],
     availability: "configured",
     verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；准备提案时向真实官方页面实时核价（flow_video_credits），不使用静态假报价或公开计费 API，人民币 API 费用 ¥0.00。",
     isDefault: false,
