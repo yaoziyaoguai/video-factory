@@ -44,8 +44,9 @@ import {
   insertConversation, insertMessage, insertQueuedRequest, listConversations, listMessageRows, listMessageRowsThrough,
   markStopRequested, maxConversationSeq, maxMessageSeq, nextQueueSeq, nextSeq, pendingRequestCount, pendingReviewRequest,
   nameUntitledConversation, renameConversationRow, requestReceipt, requireActiveConversation, requireConversation, rowToConversation, rowToMessage,
-  stopQueuedRequest, storeCommandReceipt, touchConversation, type RequestRow,
+  saveAssistantMessage, stopQueuedRequest, storeCommandReceipt, touchConversation, type RequestRow,
 } from "./conversation-store.js";
+import { selectChatModel, type AccountCheck, type PendingAccountCheck } from "./chat-model-selection.js";
 import {
   acceptanceBlockerFor, feedbackNote, getArtifactRow, getProposalRow, getRevisionRow, insertRevision, listArtifactRows, listProposalRows,
   maxArtifactSeq, maxProposalSeq, projectProposal, rowToArtifactHead, rowToArtifactRevision, rowToProposal, productionAudioFacts,
@@ -83,6 +84,7 @@ import { retainedVideoMaterials } from "./library-materials.js";
 // 命令回执先于队列限额检查；任何 409/429/503 都不落业务状态。
 
 const QUEUE_LIMIT = 20;
+type SendResult = { status: 202; receipt: RequestReceipt };
 const PAGE_SIZE = 50;
 const CONFIRMATION_PHRASES = ["开始制作", "按这份开始", "确认制作"] as const;
 
@@ -110,6 +112,8 @@ export interface AgentServiceOptions {
   defaultTextBinding: () => ModelBinding | null;
   /** 动态文本目录条目；提供时 Bootstrap 使用它替代静态文本条目。 */
   textModels?: () => Bootstrap["models"];
+  /** 离线测试替换账号目录传输，不改变地址和协议。 */
+  chatDirectoryFetch?: typeof fetch;
   /** 当前媒体目录条目；Bootstrap 合并静态与动态部分。 */
   mediaModels?: () => Bootstrap["models"];
   /** 可选北京云端 Flow 浏览器 UDS 实时核价客户端。 */
@@ -771,16 +775,32 @@ export class AgentService {
 
   // —— 发送 / 停止 ——
 
-  sendMessage(ownerId: string, conversationId: string, input: MessageInput, replayOnly = false): Promise<{ status: 202; receipt: RequestReceipt }> | { status: 202; receipt: RequestReceipt } {
+  sendMessage(ownerId: string, conversationId: string, input: MessageInput, replayOnly = false): Promise<SendResult> | SendResult {
+    const result = this.receiveMessage(ownerId, conversationId, input, replayOnly);
+    if (!("lookup" in result)) return result;
+    // 目录 I/O 期间不持有 SQLite 事务。重新进入完整接收门，包括回执、归属、限额和当前连接检查。
+    return result.lookup().then(checked => {
+      const next = this.receiveMessage(ownerId, conversationId, input, replayOnly, checked);
+      if ("lookup" in next) throw new AgentError("STALE_REVISION", "型号选择已变化，请重新发送。");
+      return next;
+    });
+  }
+
+  private messageReplay(ownerId: string, conversationId: string, input: MessageInput): RequestReceipt | null {
+    const replay = checkCommandReceipt<RequestReceipt>(this.options.db, {
+      ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
+    }, input);
+    return replay.kind === "replay" ? { ...replay.receipt, replayed: true } : null;
+  }
+
+  private receiveMessage(ownerId: string, conversationId: string, input: MessageInput, replayOnly: boolean, checked?: AccountCheck):
+    Promise<SendResult> | SendResult | PendingAccountCheck {
     const verdict = validatorFor("MessageInput")(input);
     if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
     requireActiveConversation(this.options.db, ownerId, conversationId);
 
-    const replay = this.options.db.transaction(() =>
-      checkCommandReceipt<RequestReceipt>(this.options.db, {
-        ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
-      }, input))();
-    if (replay.kind === "replay") return { status: 202, receipt: { ...replay.receipt, replayed: true } };
+    const replay = this.messageReplay(ownerId, conversationId, input);
+    if (replay) return { status: 202, receipt: replay };
     if (replayOnly) throw new AgentError("STALE_REVISION", "工作台已更新。请刷新页面后继续，草稿仍然保留。", { retryAction: "reload" });
 
     // 消息明确指向的组审阅上下文（C2/F05）：与确认/提案/目标的互斥已由 MessageInput 契约
@@ -793,7 +813,7 @@ export class AgentService {
     }
 
     // 组审阅认可来自按钮的真实动作，先于普通发送；纯认可不需要文本模型，也不受技能刷新影响。
-    if (input.reviewConfirmation) return this.sendReviewConfirmation(ownerId, conversationId, input);
+    if (input.reviewConfirmation) return this.sendReviewConfirmation(ownerId, conversationId, input, checked);
 
     if (this.options.skillPackages?.mutation || this.options.skillPackages?.refreshing) throw new AgentError("RUN_BUSY", "正在管理或读取 Skill，请完成后再发送；输入内容已保留。", { retryAction: "wait" });
 
@@ -809,12 +829,12 @@ export class AgentService {
     if (input.mode === "steer") {
       return this.sendSteer(ownerId, conversationId, input);
     }
-    return this.sendNew(ownerId, conversationId, input);
+    return this.sendNew(ownerId, conversationId, input, checked);
   }
 
   // 组审阅认可（按钮）：认可在接收事务里直接记录，不进 Pi；只有“认可并继续”排一次现有队列请求，
   // 让助手基于认可后的事实继续后续组工作。失败整体回滚，不留半份认可或队列。
-  private sendReviewConfirmation(ownerId: string, conversationId: string, input: MessageInput): { status: 202; receipt: RequestReceipt } {
+  private sendReviewConfirmation(ownerId: string, conversationId: string, input: MessageInput, checked?: AccountCheck): SendResult | PendingAccountCheck {
     const confirmation = input.reviewConfirmation!;
     const queues = confirmation.action === "approve_and_continue";
     if (queues && (this.options.skillPackages?.mutation || this.options.skillPackages?.refreshing)) {
@@ -823,6 +843,8 @@ export class AgentService {
     if (queues) this.options.skillPackages?.resources();
     const receipt = this.options.db.transaction(() => {
       requireActiveConversation(this.options.db, ownerId, conversationId);
+      const replay = this.messageReplay(ownerId, conversationId, input);
+      if (replay) return replay;
       if (queues && !("kind" in confirmation)) {
         const pending = pendingReviewRequest(this.options.db, ownerId, conversationId, confirmation.workId, confirmation.groupId);
         if (pending) {
@@ -835,15 +857,17 @@ export class AgentService {
           return result;
         }
       }
-      // 文本模型只在排 Pi 请求时需要；纯认可即使没有可用文本模型也能完成。
-      const binding = queues ? this.options.defaultTextBinding() : null;
-      if (queues && !binding) throw new AgentError("CAPABILITY_UNAVAILABLE", "尚未配置可用的文本模型，暂不能继续后续工作；认可未写入。");
       if (queues && pendingRequestCount(this.options.db, conversationId) >= QUEUE_LIMIT) {
         throw new AgentError("QUEUE_FULL", "本会话待处理消息已达上限，请等待当前回合完成。");
       }
       if (queues && input.skillId && !this.options.skills().some(skill => skill.id === input.skillId)) {
         throw new AgentError("INVALID_INPUT", "未安装这个技能。");
       }
+      // 文本模型只在排 Pi 请求时需要；纯认可即使没有可用文本模型也能完成。
+      const selected = queues ? selectChatModel(this.options, ownerId, conversationId, input, checked) : null;
+      if (selected && "lookup" in selected) return selected;
+      const binding = selected?.binding ?? null;
+      if (queues && !binding) throw new AgentError("CAPABILITY_UNAVAILABLE", "尚未配置可用的文本模型，暂不能继续后续工作；认可未写入。");
       const now = this.options.clock(), requestId = newAgentId("req"), messageId = newAgentId("msg");
       const references: MessageReferences = {
         ...emptyReferences(),
@@ -865,7 +889,7 @@ export class AgentService {
         target: null, skillId: queues ? input.skillId : null, modelId: binding?.modelId ?? null,
         queueSeq: nextQueueSeq(this.options.db, conversationId), messageId,
       });
-      if (binding) stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(JSON.stringify(binding), requestId);
+      if (binding) stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(canonicalJson(binding), requestId);
       else stmt(this.options.db, "UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
       const scope = { ownerId, conversationId }, origin = { kind: "user_message" as const, messageId };
       if ("kind" in confirmation) {
@@ -879,17 +903,22 @@ export class AgentService {
       }, input, result);
       touchConversation(this.options.db, now, conversationId);
       return result;
-    })();
+    }).immediate();
+    if ("lookup" in receipt) return receipt;
+    if (receipt.replayed) return { status: 202, receipt };
     this.options.hub.notifyCommitted(conversationId);
     if (queues) this.options.registry.kick(conversationId);
     return { status: 202, receipt };
   }
 
-  private sendNew(ownerId: string, conversationId: string, input: MessageInput): { status: 202; receipt: RequestReceipt } {    this.options.skillPackages?.resources();
+  private sendNew(ownerId: string, conversationId: string, input: MessageInput, checked?: AccountCheck): SendResult | PendingAccountCheck {
+    this.options.skillPackages?.resources();
     // G4-2：作品库选材的入口验证在事务外完成（对冻结工程修订与 blob 行的读取，publishProject 同模式）。
     const libraryPlan = input.librarySelections?.length ? this.planLibrarySelections(ownerId, input.librarySelections) : null;
     const receipt = this.options.db.transaction(() => {
       const conversation = requireActiveConversation(this.options.db, ownerId, conversationId);
+      const replay = this.messageReplay(ownerId, conversationId, input);
+      if (replay) return replay;
       if (input.reviewContext?.intent === "continue") {
         const pending = pendingReviewRequest(this.options.db, ownerId, conversationId, input.reviewContext.workId, input.reviewContext.groupId);
         if (pending) {
@@ -898,16 +927,18 @@ export class AgentService {
           return result;
         }
       }
-      // 接收事务内冻结默认条目的完整绑定：执行配置/Key 的后续编辑不影响已接收请求。
-      const binding = this.options.defaultTextBinding();
-      if (!binding) throw new AgentError("CAPABILITY_UNAVAILABLE", "尚未配置可用的文本模型，请先配置后发送。");
-      if (pendingRequestCount(this.options.db, conversationId) >= QUEUE_LIMIT) {
-        throw new AgentError("QUEUE_FULL", "本会话待处理消息已达上限，请等待当前回合完成。");
-      }
       if (input.target) this.requireTarget(ownerId, conversationId, input.target);
       if (input.skillId && !this.options.skills().some(skill => skill.id === input.skillId)) {
         throw new AgentError("INVALID_INPUT", "未安装这个技能。");
       }
+      const selected = selectChatModel(this.options, ownerId, conversationId, input, checked);
+      const local = "lookup" in selected ? selected.local : selected.reply !== null;
+      if (!local && pendingRequestCount(this.options.db, conversationId) >= QUEUE_LIMIT) {
+        throw new AgentError("QUEUE_FULL", "本会话待处理消息已达上限，请等待当前回合完成。");
+      }
+      if ("lookup" in selected) return selected;
+      const { binding, reply } = selected;
+      if (!binding && !reply) throw new AgentError("CAPABILITY_UNAVAILABLE", "尚未配置可用的文本模型，请先配置后发送。");
       const references: MessageReferences = input.proposalRef
         ? { ...emptyReferences(), proposalIds: [input.proposalRef.proposalId] }
         : emptyReferences();
@@ -921,7 +952,7 @@ export class AgentService {
       if (libraryPlan) references.artifacts.push(...this.materializeLibrarySelections(ownerId, conversationId, now, requestId, libraryPlan));
       insertMessage(this.options.db, now, {
         id: messageId, conversationId, ownerId, requestId,
-        role: "user", kind: "chat", state: "queued", text: input.text, target: input.target,
+        role: "user", kind: "chat", state: reply ? "completed" : "queued", text: input.text, target: input.target,
         createdSeq: nextSeq(this.options.db, "messages", conversationId), references,
         ...(uploads.length ? { uploads } : {}),
         ...(input.librarySelections?.length ? { librarySelections: input.librarySelections } : {}),
@@ -929,12 +960,14 @@ export class AgentService {
       });
       insertQueuedRequest(this.options.db, now, {
         id: requestId, conversationId, ownerId, commandId: input.commandId, text: input.text,
-        target: input.target, skillId: input.skillId, modelId: binding.modelId,
+        target: input.target, skillId: input.skillId, modelId: binding?.modelId ?? null,
         queueSeq: nextQueueSeq(this.options.db, conversationId),
         messageId,
       });
-      stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(JSON.stringify(binding), requestId);
+      if (binding) stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(canonicalJson(binding), requestId);
+      else stmt(this.options.db, "UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
       const row = getRequestRow(this.options.db, ownerId, requestId)!;
+      if (reply) saveAssistantMessage(this.options.db, now, row, reply, "completed");
       const receipt = requestReceipt(row, false);
       storeCommandReceipt(this.options.db, now, {
         ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
@@ -948,11 +981,13 @@ export class AgentService {
         touchConversation(this.options.db, now, conversationId);
       }
       return receipt;
-    })();
+    }).immediate();
+    if ("lookup" in receipt) return receipt;
+    if (receipt.replayed) return { status: 202, receipt };
     // 发送事务已提交、响应尚未返回——F7 发送重放窗口。
     this.crashPoint("after-send-commit");
     this.options.hub.notifyCommitted(conversationId);
-    this.options.registry.kick(conversationId);
+    if (receipt.state === "queued") this.options.registry.kick(conversationId);
     return { status: 202, receipt };
   }
 

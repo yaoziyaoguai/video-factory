@@ -2137,4 +2137,264 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     assert.equal(obsA.observationId, obsB.observationId, "500 MEDIA_UNAVAILABLE 应转为 stableUnknown 产出稳定 observationId");
     assert.match(obsA.message ?? "", /MEDIA_UNAVAILABLE/);
   });
+
+  it("Flow 视频核价前拒绝首尾帧、人物参考图、已审阅绑定图及带图换绑，零 UDS /quote 调用且绝不丢图转纯文本", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-no-ref-img-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const now = "2026-12-15T10:00:00.000Z";
+    const sidecar = await startFakeFlowSidecar(dir, sharedFixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const { runtime, flowVideoBinding, arkVideoBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+      includeArk: true,
+    });
+    t.after(() => runtime.close());
+    assert.ok(arkVideoBinding);
+
+    // Bootstrap 模型列表应如实标明「文生视频」与 supportsReferenceImages: false
+    const { conversation: conv } = runtime.service.createConversation("owner-1", {
+      commandId: "cmd-conv-img-guard",
+      title: "Flow 参考图核价前拦截",
+    });
+    const boot = runtime.service.bootstrap("owner-1");
+    const flowModel = boot.models.find(m => m.binding.providerId === "flow-browser" && m.kind === "video");
+    assert.ok(flowModel);
+    assert.equal(flowModel.capabilitySummary?.supportsReferenceImages, false);
+    assert.ok(flowModel.features.includes("文生视频"));
+    assert.ok(!flowModel.features.includes("文生/图生视频"));
+
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "带参考图作品");
+    const pngPath = path.join(dir, "char-ref.png");
+    await execFileAsync("ffmpeg", [
+      "-y", "-hide_banner", "-loglevel", "error",
+      "-f", "lavfi", "-i", "color=c=navy:s=1280x720",
+      "-frames:v", "1",
+      pngPath,
+    ]);
+    const pngBlob = await runtime.production!.blobs.persistFromFileAsync(
+      "owner-1",
+      conv.id,
+      pngPath,
+      "image/png",
+      null,
+    );
+    const { recordBlobSources } = await import("../src/server/agent/material-store.js");
+    recordBlobSources(runtime.database, pngBlob.id, [{
+      provider: "user_upload",
+      assetId: pngBlob.digest,
+      sourceUrl: `/api/agent/v1/blobs/${pngBlob.id}/content`,
+      creatorName: null,
+      creatorUrl: null,
+      licenseUrl: null,
+      licenseName: "测试上传角色图",
+      acquiredAt: now,
+      title: "主角设定图",
+    }]);
+    const seededReqId = (
+      runtime.database
+        .prepare("SELECT id FROM requests WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1")
+        .get(conv.id) as { id: string }
+    ).id;
+    runtime.database.prepare(
+      `INSERT INTO material_candidates(
+        id, owner_id, conversation_id, request_id, provider_asset_id, kind, download_url, metadata_json, imported_blob_id, created_at
+      ) VALUES (?, 'owner-1', ?, ?, 'char-asset-1', 'image', 'https://images.pexels.com/photos/1/char.png', '{}', ?, ?)`,
+    ).run("cand-char-ref-1", conv.id, seededReqId, pngBlob.id, now);
+    const { deliverReviewDrafts } = await import("./helpers/creative-work-fixture.js");
+    const { parseCreationState, recordReviewConfirmation } = await import("../src/server/agent/creative-work.js");
+    const { emptyReferences, insertMessage, nextSeq } = await import("../src/server/agent/conversation-store.js");
+    const deliveredImg = deliverReviewDrafts(
+      runtime.database,
+      now,
+      { ownerId: "owner-1", conversationId: conv.id },
+      {
+        items: [{
+          mode: "create",
+          title: "主角设定图",
+          kind: "image",
+          content: { format: "media_reference", blobId: pngBlob.id },
+        }],
+        reviewGroups: [{
+          workId: work.workId,
+          group: { mode: "create", key: "visuals", title: "角色设定", nextIntent: null },
+          items: [{
+            item: { mode: "create", key: "hero", label: "主角", role: "character", required: true },
+            itemIndex: 0,
+            inputSources: [],
+            reviewInputs: [],
+            purpose: "production",
+          }],
+        }],
+      },
+    );
+    const imgRev = deliveredImg.receipt.revisions[0]!;
+    const charSource = {
+      kind: "artifact_revision" as const,
+      artifactId: imgRev.artifactId,
+      revisionId: imgRev.revisionId,
+      digest: (
+        runtime.database
+          .prepare("SELECT digest FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
+          .get(imgRev.artifactId, imgRev.revisionId) as { digest: string }
+      ).digest,
+    };
+    const workRow = runtime.database.prepare("SELECT * FROM works WHERE id = ?").get(work.workId) as import("../src/server/agent/creative-work.js").WorkRow;
+    const charEntry = parseCreationState(workRow)
+      .groups.flatMap(g => g.items.map(entry => ({ g, entry })))
+      .find(({ entry }) => entry.draft?.kind === "artifact_revision" && entry.draft.revisionId === imgRev.revisionId)!;
+    const approveMsgId = "msg-approve-char-ref";
+    insertMessage(runtime.database, now, {
+      id: approveMsgId,
+      conversationId: conv.id,
+      ownerId: "owner-1",
+      requestId: null,
+      role: "user",
+      kind: "chat",
+      state: "completed",
+      text: "认可主角设定图。",
+      target: null,
+      createdSeq: nextSeq(runtime.database, "messages", conv.id),
+      references: { ...emptyReferences(), artifacts: [imgRev] },
+    });
+    const [charApproved] = recordReviewConfirmation(
+      runtime.database,
+      now,
+      { ownerId: "owner-1", conversationId: conv.id },
+      { workId: work.workId, groupId: charEntry.g.id, items: [{ itemId: charEntry.entry.id, source: charSource }], action: "approve" },
+      { kind: "user_message", messageId: approveMsgId },
+    ).items;
+    const charReviewInput = {
+      groupId: charEntry.g.id,
+      itemId: charEntry.entry.id,
+      source: charSource,
+      confirmationId: charApproved!.confirmationId,
+    };
+
+    // 1) 显式 firstFrameSlot / lastFrameSlot / referenceImageSlots 与未标槽位传入图片：全部在调 UDS /quote 前拒绝
+    const explicitCases: Array<{
+      label: string;
+      extraParams: Partial<import("../src/shared/agent/generated/contracts.js").VideoParameters>;
+      inputs: [import("../src/shared/agent/generated/contracts.js").InputRef, ...import("../src/shared/agent/generated/contracts.js").InputRef[]];
+    }> = [
+      { label: "firstFrame", extraParams: { firstFrameSlot: 1 }, inputs: [{ kind: "text", text: "推镜" }, charSource] },
+      { label: "firstLastFrame", extraParams: { firstFrameSlot: 1, lastFrameSlot: 2 }, inputs: [{ kind: "text", text: "推镜" }, charSource, charSource] },
+      { label: "referenceImage", extraParams: { referenceImageSlots: [1] }, inputs: [{ kind: "text", text: "主角出场" }, charSource] },
+      { label: "unslottedImage", extraParams: {}, inputs: [{ kind: "text", text: "未标槽位但传入图片" }, charSource] },
+    ];
+    for (const { label, extraParams, inputs } of explicitCases) {
+      await assert.rejects(
+        () => runtime.service.prepareProposal("owner-1", conv.id, {
+          commandId: `cmd-flow-img-${label}`,
+          spec: {
+            workId: work.workId,
+            title: `Flow 图生拦截-${label}`,
+            purpose: "production",
+            scope: "1 条视频",
+            reviewInputs: [work.reviewInput],
+            inputSources: [charSource],
+            outputTarget: finalVideoTarget("成片"),
+            maxSpend: { currency: "CNY", amountMinor: 0 },
+            operations: [{
+              operationId: `op-${label}`,
+              kind: "video",
+              outputSlot: "video",
+              inputs,
+              maxCreateAttempts: 1,
+              model: flowVideoBinding,
+              modelSource: "user_named",
+              parameters: {
+                durationSeconds: 8,
+                aspectRatio: "16:9",
+                resolution: "720p",
+                audioMode: "native",
+                ...extraParams,
+              },
+            }],
+            finalOutput: { operationId: `op-${label}`, outputSlot: "video" },
+          },
+        }),
+        (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE" && /不支持首尾帧|参考图/.test(err.message),
+      );
+    }
+    assert.equal(sidecar.quoteCalls.length, 0, "显式带图请求不得向侧车发出任何 /quote 请求");
+
+    // 2) bindReviewedVideoImages 自动从已审阅人物/参考图绑定 referenceImageSlots 后同样拒绝，绝不静默丢图按纯文本核价
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, {
+        commandId: "cmd-flow-reviewed-img",
+        spec: {
+          workId: work.workId,
+          title: "已审阅人物图自动绑定拦截",
+          purpose: "production",
+          scope: "1 条视频",
+          reviewInputs: [work.reviewInput, charReviewInput],
+          inputSources: [],
+          outputTarget: finalVideoTarget("成片"),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "op-reviewed-bind",
+            kind: "video",
+            outputSlot: "video",
+            inputs: [{ kind: "text", text: "主角在街角回眸" }],
+            maxCreateAttempts: 1,
+            model: flowVideoBinding,
+            modelSource: "user_named",
+            parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "op-reviewed-bind", outputSlot: "video" },
+        },
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE" && /拒绝丢图降级/.test(err.message),
+    );
+    assert.equal(sidecar.quoteCalls.length, 0, "自动绑定已审阅参考图后同样零 UDS /quote 请求");
+
+    // 3) 先用支持参考图的 Ark 建好带图提案，再尝试 rebindProposal 切到 Flow -> 同样在调 UDS 前以 CAPABILITY_UNAVAILABLE 拦截
+    const { proposal: arkImgProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-ark-with-ref",
+      spec: {
+        workId: work.workId,
+        title: "Ark 带参考图提案",
+        purpose: "production",
+        scope: "1 条带参考图视频",
+        reviewInputs: [work.reviewInput],
+        inputSources: [charSource],
+        outputTarget: finalVideoTarget("Ark 成片"),
+        maxSpend: { currency: "CNY", amountMinor: 5000 },
+        operations: [{
+          operationId: "op-ark-ref",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "主角穿过霓虹雨巷" }, charSource],
+          maxCreateAttempts: 1,
+          model: arkVideoBinding,
+          parameters: {
+            durationSeconds: 8,
+            aspectRatio: "16:9",
+            resolution: "720p",
+            audioMode: "native",
+            referenceImageSlots: [1],
+          },
+        }],
+        finalOutput: { operationId: "op-ark-ref", outputSlot: "video" },
+      },
+    });
+    await assert.rejects(
+      () => runtime.service.rebindProposal("owner-1", arkImgProposal.id, {
+        commandId: "cmd-rebind-ark-img-to-flow",
+        expectedDigest: arkImgProposal.digest,
+        changes: [{ operationId: "op-ark-ref", model: flowVideoBinding }],
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
+    );
+    assert.equal(sidecar.quoteCalls.length, 0, "带图提案换绑到 Flow 必须在 UDS /quote 前拒绝");
+  });
 });

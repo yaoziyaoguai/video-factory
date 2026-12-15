@@ -4891,6 +4891,883 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         self.assertEqual(res.observed_balance, 25050)
         self.assertEqual(clicked[0], "返回按钮，用于前往上一页")
 
+    def test_quote_rejects_reference_and_frame_images_before_browser_interaction(self) -> None:
+        from scripts.flow_browser_contract import UiDriverError, UiQuoteRequest
+
+        for params in (
+            {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "hasFirstFrame": True},
+            {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "hasLastFrame": True},
+            {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "referenceImageCount": 1},
+        ):
+            req = UiQuoteRequest(
+                channel="flow_video",
+                model_id="omni-flash-1.2",
+                prompt="Sunrise over misty harbour",
+                parameters=params,
+                output_count=1,
+            )
+            with (
+                self.subTest(params=params),
+                mock.patch.object(self.driver, "_navigate_to_channel") as nav,
+                mock.patch.object(self.driver, "_run_atspi") as atspi,
+            ):
+                with self.assertRaises(UiDriverError) as err:
+                    self.driver.quote(req)
+                self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                nav.assert_not_called()
+                atspi.assert_not_called()
+
+    def test_static_recaptcha_footer_vs_mixed_and_with_prompt_challenges(self) -> None:
+        import scripts.flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiDriverError
+
+        # 1) 无输入框但仅有静态底栏说明：不误报 AUTH_REQUIRED
+        for footer in (
+            "本网站受 reCAPTCHA 保护并适用 Google",
+            "本网站受 reCAPTCHA 保护并适用 Google 隐私权政策和服务条款。",
+            "This site is protected by reCAPTCHA and the Google Privacy Policy and Terms of Service apply.",
+        ):
+            ui.check_auth_and_region_gates(
+                {"address_url": "https://flow.google.com/project/p-static", "texts": ["ULTRA", footer], "controls": []},
+                not_submitted=True,
+            )
+
+        prompt_ctrl = {
+            "index": 0,
+            "role": "entry",
+            "name": "您希望创作什么？",
+            "text": "",
+            "description": "",
+            "states": ["editable", "enabled", "multi line", "sensitive", "showing", "visible"],
+            "bbox": [300, 800, 340, 24],
+        }
+
+        # 2) 同行混杂静态说明与真实挑战、或已有输入框但出现真实挑战文本/交互控件：一律拦截 AUTH_REQUIRED
+        for bad_snap in (
+            {
+                "address_url": "https://flow.google.com/project/p-mixed",
+                "texts": ["本网站受 reCAPTCHA 保护并适用 Google 隐私权政策和服务条款 请完成 reCAPTCHA 验证"],
+                "controls": [prompt_ctrl],
+            },
+            {
+                "address_url": "https://flow.google.com/project/p-mixed-no-prompt",
+                "texts": ["本网站受 reCAPTCHA 保护并适用 Google reCAPTCHA blocked"],
+                "controls": [],
+            },
+            {
+                "address_url": "https://flow.google.com/project/p-prompt-challenge",
+                "texts": ["Please complete the reCAPTCHA verification to continue"],
+                "controls": [prompt_ctrl],
+            },
+            {
+                "address_url": "https://flow.google.com/project/p-iframe-challenge",
+                "texts": ["本网站受 reCAPTCHA 保护并适用 Google"],
+                "controls": [
+                    prompt_ctrl,
+                    {"index": 1, "role": "internal frame", "name": "reCAPTCHA", "text": "", "description": "", "states": ["showing", "visible"]},
+                ],
+            },
+        ):
+            with self.assertRaises(UiDriverError) as err:
+                ui.check_auth_and_region_gates(bad_snap, not_submitted=True)
+            self.assertEqual(err.exception.code, "AUTH_REQUIRED")
+
+        # 3) 已有输入框时孤立的「reCAPTCHA 验证失败，无法生成视频」属于生成侧拒单告警而非登录/交互挑战墙，不可误判 AUTH_REQUIRED
+        ui.check_auth_and_region_gates(
+            {
+                "address_url": "https://flow.google.com/project/p-orphan-toast",
+                "texts": ["reCAPTCHA 验证失败，无法生成视频"],
+                "controls": [prompt_ctrl],
+            },
+            not_submitted=False,
+        )
+
+    def test_real_atspi_three_layer_flow_agent_recovery_and_ufffc_draft_guards(self) -> None:
+        import types
+        import scripts.flow_browser_ui as ui
+        from scripts.flow_browser_contract import UiDriverError, UiQuoteRequest
+
+        action_log: list[tuple[str, str]] = []
+
+        class _StateSet:
+            def __init__(self, items: list[str]) -> None:
+                self._items = list(items)
+
+            def getStates(self) -> list[str]:  # noqa: N802
+                return list(self._items)
+
+        class _TextIface:
+            def __init__(self, val: str) -> None:
+                self._val = val
+
+            @property
+            def characterCount(self) -> int:  # noqa: N802
+                return len(self._val)
+
+            def getText(self, start: int, end: int) -> str:  # noqa: N802
+                return self._val[start:end]
+
+        class _CompIface:
+            def __init__(self, node: FakeNode) -> None:
+                self._node = node
+
+            def getExtents(self, _coord: int) -> Any:  # noqa: N802
+                b = self._node._bbox
+                return types.SimpleNamespace(x=b[0], y=b[1], width=b[2], height=b[3])
+
+            def grabFocus(self) -> bool:  # noqa: N802
+                if self._node.on_focus is not None:
+                    self._node.on_focus()
+                return True
+
+        class _ActIface:
+            def __init__(self, node: FakeNode) -> None:
+                self._node = node
+
+            @property
+            def nActions(self) -> int:  # noqa: N802
+                return len(self._node.actions)
+
+            def getName(self, idx: int) -> str:  # noqa: N802
+                return self._node.actions[idx]
+
+            def doAction(self, idx: int) -> bool:  # noqa: N802
+                act_name = self.getName(idx)
+                action_log.append((act_name, self._node.name))
+                if self._node.on_action is not None:
+                    self._node.on_action(act_name)
+                return True
+
+        class FakeNode:
+            def __init__(
+                self,
+                role: str,
+                name: str = "",
+                *,
+                description: str = "",
+                text: str = "",
+                states: list[str] | None = None,
+                bbox: list[int] | None = None,
+                actions: tuple[str, ...] = ("click",),
+                children: list[FakeNode] | None = None,
+                on_action: Any = None,
+                on_focus: Any = None,
+            ) -> None:
+                self._role = role
+                self.name = name
+                self.description = description
+                self._text = text
+                self._states = list(states or ["enabled", "sensitive", "showing", "visible"])
+                self._bbox = list(bbox or [100, 100, 80, 32])
+                self.actions = actions
+                self._children = list(children or [])
+                self.on_action = on_action
+                self.on_focus = on_focus
+
+            @property
+            def childCount(self) -> int:  # noqa: N802
+                return len(self._children)
+
+            def getChildAtIndex(self, idx: int) -> FakeNode:  # noqa: N802
+                return self._children[idx]
+
+            def getRoleName(self) -> str:  # noqa: N802
+                return self._role
+
+            def getState(self) -> _StateSet:  # noqa: N802
+                return _StateSet(self._states)
+
+            def queryText(self) -> _TextIface:  # noqa: N802
+                return _TextIface(self._text)
+
+            def queryComponent(self) -> _CompIface:  # noqa: N802
+                return _CompIface(self)
+
+            def queryAction(self) -> _ActIface:  # noqa: N802
+                return _ActIface(self)
+
+            def getAttributes(self) -> list[str]:  # noqa: N802
+                return []
+
+        state: dict[str, Any] = {
+            "account_open": True,
+            "layer": "default_video",  # default_video -> parent_settings -> sidebar -> agent_bar -> native
+            "popover_open": False,
+            "model_menu_open": False,
+            "draft_mode": "empty_ufffc",  # empty_ufffc | ufffc_paragraph | ufffc_image
+            "native_prompt_text": "",
+            "native_prompt_children": [],
+            "hydrate_draft_on_click": False,
+            "recaptcha_iframe": False,
+            "inject_drift_once": True,
+            "generate_clicks": 0,
+        }
+
+        def build_tree() -> FakeNode:
+            doc_children: list[FakeNode] = []
+            # 模拟快照与动作之间的动态节点插入（测试索引漂移防护绝不误点开始生成）
+            if state.get("drift_active"):
+                doc_children.append(FakeNode("push button", "动态提示横幅"))
+            # 顶栏常驻单行项目标题与搜索框（含非空项目名，不得误判为用户草稿）
+            doc_children.extend([
+                FakeNode(
+                    "entry",
+                    "可编辑文本",
+                    text="12月 15 - 10:20",
+                    states=["editable", "enabled", "sensitive", "showing", "single line", "visible"],
+                ),
+                FakeNode(
+                    "entry",
+                    "搜索",
+                    text="",
+                    states=["editable", "enabled", "sensitive", "showing", "single line", "visible"],
+                ),
+                FakeNode("static", "ULTRA"),
+                FakeNode("static", "25,050 个 Google Flow 点数"),
+                FakeNode("static", "本网站受 reCAPTCHA 保护并适用 Google"),
+            ])
+
+            if state["layer"] != "native":
+                # 普通智能体输入区与三层面板期间均常驻「智能体设置」按钮与 pressed Flow 智能体开关
+                if state["draft_mode"] == "empty_ufffc":
+                    editor_children = [FakeNode("paragraph", "", text="", states=["showing", "visible"])]
+                elif state["draft_mode"] == "ufffc_paragraph":
+                    editor_children = [FakeNode("paragraph", "", text="用户尚未发送的分镜草稿", states=["showing", "visible"])]
+                else:
+                    editor_children = [FakeNode("image", "已挂载人物参考图", states=["showing", "visible"])]
+
+                doc_children.extend([
+                    FakeNode("push button", "开始生成"),
+                    FakeNode("push button", "智能体设置"),
+                    FakeNode("static", "智能体设置"),
+                    FakeNode(
+                        "entry",
+                        "向 Flow 智能体提问",
+                        text="\ufffc",
+                        states=["editable", "enabled", "focusable", "multi line", "sensitive", "showing", "visible"],
+                        children=editor_children,
+                    ),
+                    FakeNode(
+                        "toggle button",
+                        "Flow 智能体",
+                        description="关闭 Flow 智能体",
+                        states=["pressed", "enabled", "showing", "visible"],
+                        actions=("click", "uncheck"),
+                        on_action=lambda act: state.__setitem__("layer", "native") if act == "uncheck" else (_ for _ in ()).throw(AssertionError("must use uncheck")),
+                    ),
+                ])
+
+            if state["layer"] == "default_video":
+                doc_children.extend([
+                    FakeNode("static", "视频默认设置"),
+                    FakeNode("push button", "返回", on_action=lambda _a: state.__setitem__("layer", "parent_settings")),
+                    FakeNode("push button", "选择模型系列"),
+                    FakeNode("radio button", "16:9", states=["checkable", "checked", "enabled", "showing", "visible"]),
+                    FakeNode("radio button", "720p", states=["checkable", "checked", "enabled", "showing", "visible"]),
+                    FakeNode("radio button", "x1", states=["checkable", "checked", "enabled", "showing", "visible"]),
+                ])
+            elif state["layer"] == "parent_settings":
+                doc_children.extend([
+                    FakeNode("static", "适用于此项目的智能体设置。"),
+                    FakeNode("static", "图片默认设置"),
+                    FakeNode("static", "视频默认设置"),
+                    FakeNode("push button", "返回", on_action=lambda _a: state.__setitem__("layer", "sidebar")),
+                ])
+            elif state["layer"] == "sidebar":
+                doc_children.extend([
+                    FakeNode("push button", "打开会话历史记录"),
+                    FakeNode("static", "调整智能体面板大小"),
+                    FakeNode("push button", "关闭", on_action=lambda _a: state.__setitem__("layer", "agent_bar")),
+                ])
+            elif state["layer"] == "native":
+                if state.get("recaptcha_iframe"):
+                    doc_children.append(FakeNode("internal frame", "reCAPTCHA", states=[]))
+                doc_children.extend([
+                    FakeNode(
+                        "entry",
+                        "您希望创作什么？",
+                        text=state["native_prompt_text"],
+                        states=["editable", "enabled", "focusable", "multi line", "sensitive", "showing", "visible"],
+                        bbox=[315, 816, 346, 24],
+                        children=list(state["native_prompt_children"]),
+                    ),
+                    FakeNode(
+                        "toggle button",
+                        "Flow 智能体",
+                        description="开启 Flow 智能体",
+                        states=["enabled", "showing", "visible"],
+                        actions=("click", "check"),
+                    ),
+                    FakeNode(
+                        "push button",
+                        "设置触发器",
+                        text="视频 · 720p · 8 秒x1",
+                        states=["enabled", "expandable", "has popup", "sensitive", "showing", "visible"],
+                        on_action=lambda _a: state.__setitem__("popover_open", True),
+                    ),
+                    FakeNode(
+                        "push button",
+                        "开始生成",
+                        states=(
+                            ["enabled", "focusable", "sensitive", "showing", "visible"]
+                            if state["native_prompt_text"].strip(" \n\t\r\ufffc\u200b")
+                            else ["showing", "visible"]
+                        ),
+                        on_action=lambda _a: state.__setitem__("generate_clicks", state["generate_clicks"] + 1),
+                    ),
+                ])
+                if state["popover_open"]:
+                    doc_children.extend([
+                        FakeNode("radio button", "视频", states=["checkable", "checked", "enabled", "showing", "visible"]),
+                        FakeNode(
+                            "push button",
+                            "选择模型系列",
+                            states=["enabled", "expandable", "has popup", "showing", "visible"],
+                            on_action=lambda _a: state.__setitem__("model_menu_open", True),
+                        ),
+                        FakeNode("radio button", "16:9", states=["checkable", "checked", "enabled", "showing", "visible"]),
+                        FakeNode("radio button", "720p", states=["checkable", "checked", "enabled", "showing", "visible"]),
+                        FakeNode("radio button", "x1", states=["checkable", "checked", "enabled", "showing", "visible"]),
+                        FakeNode("static", "时长"),
+                        FakeNode("static", "8 秒"),
+                        FakeNode("static", "生成将消耗"),
+                        FakeNode("link", "24 个点数", text="24 个点数"),
+                    ])
+                    if state["model_menu_open"]:
+                        doc_children.append(
+                            FakeNode(
+                                "menu item",
+                                "Omni 1.2 Flash",
+                                text="Omni 1.2 Flash",
+                                on_action=lambda _a: state.__setitem__("model_menu_open", False),
+                            )
+                        )
+
+            if state["account_open"]:
+                doc_children.append(
+                    FakeNode("push button", "关闭账号面板", on_action=lambda _a: state.__setitem__("account_open", False))
+                )
+
+            addr = FakeNode(
+                "entry",
+                "Address and search bar",
+                text="https://flow.google.com/project/proj-live-88",
+                states=["enabled", "sensitive"],
+            )
+            doc = FakeNode("document web", "Flow", states=["showing", "visible"], children=doc_children)
+            win = FakeNode("frame", "Google Flow - Chromium", states=["active"], children=[addr, doc])
+            app = FakeNode("application", "chromium", children=[win])
+            return FakeNode("desktop frame", "main", children=[app])
+
+        def fake_run_atspi(*helper_args: str, not_submitted: bool) -> dict[str, Any]:
+            if helper_args[0] == "recover_flow_video_panel" and state.get("inject_drift_once"):
+                state["inject_drift_once"] = False
+                state["drift_active"] = True
+            fake_pyatspi = types.ModuleType("pyatspi")
+            fake_pyatspi.DESKTOP_COORDS = 0
+            fake_pyatspi.stateToString = lambda s: str(s)
+            fake_pyatspi.Registry = types.SimpleNamespace(getDesktop=lambda _idx: build_tree())
+            out_buf = io.StringIO()
+            ns: dict[str, Any] = {"__name__": "__main__"}
+            with (
+                mock.patch.dict(sys.modules, {
+                    "pyatspi": fake_pyatspi,
+                    "gi.repository": types.SimpleNamespace(GLib=types.SimpleNamespace(Error=OSError)),
+                }),
+                mock.patch.object(sys, "argv", ["helper.py", *helper_args]),
+                contextlib.redirect_stdout(out_buf),
+            ):
+                try:
+                    exec(compile(ui._ATSPI_HELPER_SCRIPT, "<atspi_helper>", "exec"), ns)
+                except SystemExit:
+                    pass
+            return json.loads(out_buf.getvalue().strip().splitlines()[-1])
+
+        req = UiQuoteRequest(
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt="Quiet coastal lighthouse at dusk",
+            parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+            output_count=1,
+        )
+
+        # (A) U+FFFC 包裹真实可见段落或已挂载图片时：判定非空草稿，0 点击立即拒绝 CAPABILITY_UNAVAILABLE
+        for bad_draft in ("ufffc_paragraph", "ufffc_image"):
+            state.update(account_open=True, layer="default_video", draft_mode=bad_draft, inject_drift_once=False, drift_active=False)
+            action_log.clear()
+            with (
+                self.subTest(draft_mode=bad_draft),
+                mock.patch.object(self.driver, "_ensure_browser_alive"),
+                mock.patch.object(self.driver, "_run_atspi", side_effect=fake_run_atspi),
+            ):
+                with self.assertRaises(UiDriverError) as err:
+                    self.driver.quote(req)
+                self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                self.assertEqual(action_log, [], "存在用户草稿文本或挂载图片时严禁执行任何关闭或 uncheck 操作")
+
+        # (B) 空 U+FFFC 编辑器 + 账号面板 + ①视频默认设置 -> ②上级设置 -> ③侧边栏 -> 普通智能体栏 uncheck -> 复原原生控件并核出 24 点
+        state.update(
+            account_open=True,
+            layer="default_video",
+            popover_open=False,
+            model_menu_open=False,
+            draft_mode="empty_ufffc",
+            inject_drift_once=True,
+            drift_active=False,
+        )
+        action_log.clear()
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive"),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_run_atspi),
+            mock.patch.object(self.driver, "_press_escape", side_effect=lambda *, not_submitted=True: state.__setitem__("popover_open", False)),
+        ):
+            init_snap = fake_run_atspi("snapshot", not_submitted=True)
+            self.assertFalse(ui._is_settings_popover_open(init_snap), "绝不可将视频默认设置子面板误判为原生视频设置弹层")
+            quote_res = self.driver.quote(req)
+
+        self.assertEqual(quote_res.credits, 24)
+        self.assertEqual(quote_res.observed_balance, 25050)
+        self.assertEqual(
+            action_log[:5],
+            [
+                ("click", "关闭账号面板"),
+                ("click", "返回"),
+                ("click", "返回"),
+                ("click", "关闭"),
+                ("uncheck", "Flow 智能体"),
+            ],
+        )
+        self.assertNotIn(("click", "开始生成"), action_log)
+        self.assertNotIn(("click", "智能体设置"), action_log)
+
+        # (C) 完整 AT-SPI walk/collect 链路：普通提示框 + 名为 reCAPTCHA 的 internal frame 必须在核价与提交时拦截 AUTH_REQUIRED
+        from scripts.flow_browser_contract import UiSubmitRequest
+
+        sub_req = UiSubmitRequest(
+            attempt_id="att-audit-live-chain",
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt="Quiet coastal lighthouse at dusk",
+            parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native", "outputCount": 1},
+            output_count=1,
+            quote_id="qt-audit-1",
+            max_credits=24,
+            unit="flow_video_credits",
+            image_paths=(),
+            output_dir=self.root / "audit-out",
+        )
+        pasted: list[str] = []
+
+        state.update(
+            account_open=False,
+            layer="native",
+            popover_open=False,
+            model_menu_open=False,
+            native_prompt_text="",
+            native_prompt_children=[],
+            recaptcha_iframe=True,
+            inject_drift_once=False,
+            drift_active=False,
+            generate_clicks=0,
+        )
+        action_log.clear()
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive"),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_run_atspi),
+            mock.patch.object(self.driver, "_paste_text", side_effect=lambda txt, *, not_submitted=True: pasted.append(txt)),
+        ):
+            live_snap = fake_run_atspi("snapshot", not_submitted=True)
+            self.assertTrue(
+                any(c.get("role") == "internal frame" and c.get("name") == "reCAPTCHA" for c in live_snap["controls"]),
+                "AT-SPI walk 必须将 internal frame 采集进 controls",
+            )
+            with self.assertRaises(UiDriverError) as q_err:
+                self.driver.quote(req)
+            self.assertEqual((q_err.exception.code, q_err.exception.not_submitted), ("AUTH_REQUIRED", True))
+            with self.assertRaises(UiDriverError) as s_err:
+                self.driver.submit(sub_req)
+            self.assertEqual((s_err.exception.code, s_err.exception.not_submitted), ("AUTH_REQUIRED", True))
+            self.assertEqual(pasted, [])
+            self.assertEqual(action_log, [])
+
+        # (D) 退出智能体前空白，恢复普通创作页后出现真实非空草稿（纯文本或 U+FFFC 段落）：必须在恢复后/粘贴前停止，严禁调 _paste_text 清空原草稿
+        for restored_text, restored_children in (
+            ("用户原有未发送分镜草稿", []),
+            ("\ufffc", [FakeNode("paragraph", "", text="U+FFFC 包裹的原生页草稿", states=["showing", "visible"])]),
+        ):
+            state.update(
+                account_open=False,
+                layer="agent_bar",
+                popover_open=False,
+                model_menu_open=False,
+                draft_mode="empty_ufffc",
+                native_prompt_text=restored_text,
+                native_prompt_children=restored_children,
+                hydrate_draft_on_click=False,
+                recaptcha_iframe=False,
+                inject_drift_once=False,
+                drift_active=False,
+                generate_clicks=0,
+            )
+            pasted.clear()
+            with (
+                self.subTest(restored_text=restored_text),
+                mock.patch.object(self.driver, "_ensure_browser_alive"),
+                mock.patch.object(self.driver, "_run_atspi", side_effect=fake_run_atspi),
+                mock.patch.object(self.driver, "_click_bbox"),
+                mock.patch.object(self.driver, "_paste_text", side_effect=lambda txt, *, not_submitted=True: pasted.append(txt)),
+                mock.patch.object(self.driver, "_press_escape", side_effect=lambda *, not_submitted=True: state.__setitem__("popover_open", False)),
+            ):
+                with self.assertRaises(UiDriverError) as s_err:
+                    self.driver.submit(sub_req)
+                self.assertEqual((s_err.exception.code, s_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                self.assertEqual(pasted, [], "恢复普通创作页发现已有草稿时严禁调用 _paste_text 清空草稿")
+                self.assertEqual(state["generate_clicks"], 0)
+
+        # (E) 恢复后初始空白，但在点击聚焦输入框后惰性浮现草稿或状态未知：粘贴前刷新快照必须拦截，严禁 _paste_text
+        state.update(
+            account_open=False,
+            layer="native",
+            popover_open=False,
+            model_menu_open=False,
+            native_prompt_text="",
+            native_prompt_children=[],
+            hydrate_draft_on_click=True,
+            recaptcha_iframe=False,
+            inject_drift_once=False,
+            drift_active=False,
+            generate_clicks=0,
+        )
+        pasted.clear()
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive"),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_run_atspi),
+            mock.patch.object(
+                self.driver,
+                "_click_bbox",
+                side_effect=lambda _b, *, not_submitted=True: state.__setitem__("native_prompt_text", "聚焦后惰性恢复的本地草稿"),
+            ),
+            mock.patch.object(self.driver, "_paste_text", side_effect=lambda txt, *, not_submitted=True: pasted.append(txt)),
+            mock.patch.object(self.driver, "_press_escape", side_effect=lambda *, not_submitted=True: state.__setitem__("popover_open", False)),
+        ):
+            with self.assertRaises(UiDriverError) as focus_err:
+                self.driver.submit(sub_req)
+            self.assertEqual((focus_err.exception.code, focus_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            self.assertEqual(pasted, [], "聚焦后浮现非空草稿时严禁调用 _paste_text")
+
+        # 未知草稿状态（如缺 text 字段或裸 U+FFFC 无 has_draft=False 证明）同样阻断粘贴
+        for unknown_entry in (
+            {"index": 0, "role": "entry", "name": "您希望创作什么？", "states": ["editable", "enabled", "sensitive", "multi line"]},
+            {"index": 0, "role": "entry", "name": "您希望创作什么？", "text": "\ufffc", "states": ["editable", "enabled", "sensitive", "multi line"]},
+        ):
+            pasted.clear()
+            with (
+                mock.patch.object(self.driver, "_paste_text", side_effect=lambda txt, *, not_submitted=True: pasted.append(txt)),
+                self.assertRaises(UiDriverError) as unk_err,
+            ):
+                self.driver._enter_prompt({"address_url": "https://flow.google.com/project/p1", "texts": [], "controls": [unknown_entry]}, "New prompt")
+            self.assertEqual((unk_err.exception.code, unk_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            self.assertEqual(pasted, [])
+
+        # (F) 正常纯文本空白草稿下：退出智能体 -> 恢复原生页 -> 聚焦复核空白 -> 正常粘贴并点击 1 次开始生成（无退化）
+        # 先验证：粘贴后立刻出现、或等待生成按钮启用轮询期间才出现 internal frame reCAPTCHA -> 均 0 次生成点击、不写已提交 meta！
+        for challenge_phase in ("after_paste", "during_wait_generate"):
+            wait_polls = {"n": 0}
+            state.update(
+                account_open=False,
+                layer="native",
+                popover_open=False,
+                model_menu_open=False,
+                native_prompt_text="",
+                native_prompt_children=[],
+                hydrate_draft_on_click=False,
+                recaptcha_iframe=False,
+                inject_drift_once=False,
+                drift_active=False,
+                generate_clicks=0,
+            )
+
+            def paste_with_phase(txt: str, *, not_submitted: bool = True, _phase: str = challenge_phase) -> None:
+                _ = not_submitted
+                pasted.append(txt)
+                if _phase == "after_paste":
+                    state["native_prompt_text"] = txt
+                    state["recaptcha_iframe"] = True
+                else:
+                    # 首帧暂保持按钮未启用，促使进入 _wait_for_generate_button 轮询；轮询第 2 帧同时出现启用按钮与挑战框
+                    state["native_prompt_text"] = ""
+
+            def atspi_with_wait_challenge(*args: str, not_submitted: bool, _phase: str = challenge_phase) -> dict[str, Any]:
+                if _phase == "during_wait_generate" and args[0] == "snapshot" and pasted:
+                    wait_polls["n"] += 1
+                    if wait_polls["n"] >= 2:
+                        state["native_prompt_text"] = "Quiet coastal lighthouse at dusk"
+                        state["recaptcha_iframe"] = True
+                return fake_run_atspi(*args, not_submitted=not_submitted)
+
+            pasted.clear()
+            chal_req = UiSubmitRequest(
+                attempt_id=f"att-post-paste-chal-{challenge_phase}",
+                channel="flow_video",
+                model_id="omni-flash-1.2",
+                prompt="Quiet coastal lighthouse at dusk",
+                parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native", "outputCount": 1},
+                output_count=1,
+                quote_id="qt-chal",
+                max_credits=24,
+                unit="flow_video_credits",
+                image_paths=(),
+                output_dir=self.root / f"chal-{challenge_phase}",
+            )
+            with (
+                self.subTest(challenge_phase=challenge_phase),
+                mock.patch.object(self.driver, "_ensure_browser_alive"),
+                mock.patch.object(self.driver, "_run_atspi", side_effect=atspi_with_wait_challenge),
+                mock.patch.object(self.driver, "_click_bbox"),
+                mock.patch.object(self.driver, "_paste_text", side_effect=paste_with_phase),
+                mock.patch.object(self.driver, "_press_escape", side_effect=lambda *, not_submitted=True: state.__setitem__("popover_open", False)),
+            ):
+                with self.assertRaises(UiDriverError) as c_err:
+                    self.driver.submit(chal_req)
+                self.assertEqual((c_err.exception.code, c_err.exception.not_submitted), ("AUTH_REQUIRED", True))
+                self.assertEqual(state["generate_clicks"], 0, "粘贴后或等待按钮时出现挑战绝不可点击开始生成")
+                self.assertIsNone(self.driver._load_attempt_meta(chal_req.attempt_id), "拦截在点击前不得写入已提交 meta")
+
+        state.update(
+            account_open=False,
+            layer="agent_bar",
+            popover_open=False,
+            model_menu_open=False,
+            draft_mode="empty_ufffc",
+            native_prompt_text="",
+            native_prompt_children=[],
+            hydrate_draft_on_click=False,
+            recaptcha_iframe=False,
+            inject_drift_once=False,
+            drift_active=False,
+            generate_clicks=0,
+        )
+        pasted.clear()
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive"),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_run_atspi),
+            mock.patch.object(self.driver, "_click_bbox"),
+            mock.patch.object(
+                self.driver,
+                "_paste_text",
+                side_effect=lambda txt, *, not_submitted=True: (pasted.append(txt), state.__setitem__("native_prompt_text", txt)),
+            ),
+            mock.patch.object(self.driver, "_press_escape", side_effect=lambda *, not_submitted=True: state.__setitem__("popover_open", False)),
+        ):
+            sub_ok = self.driver.submit(sub_req)
+        self.assertEqual(sub_ok.state, "submitted")
+        self.assertIs(sub_ok.not_submitted, False)
+        self.assertEqual(pasted, ["Quiet coastal lighthouse at dusk"])
+        self.assertEqual(state["generate_clicks"], 1)
+
+        # (G) 根可编辑 entry 读取 queryText/childCount 异常时 fail-closed（has_draft=True），而普通非文本装饰容器未实现 Text 仍判空
+        class NoTextSection(FakeNode):
+            def queryText(self) -> _TextIface:  # noqa: N802
+                raise NotImplementedError("decorative container has no Text iface")
+
+        class BrokenQueryTextEntry(FakeNode):
+            def queryText(self) -> _TextIface:  # noqa: N802
+                raise RuntimeError("D-Bus queryText failed on root entry")
+
+        class BrokenChildrenEntry(FakeNode):
+            @property
+            def childCount(self) -> int:  # noqa: N802
+                raise RuntimeError("D-Bus childCount failed on root entry")
+
+        def eval_entry_snap(entry_node: FakeNode) -> dict[str, Any]:
+            addr = FakeNode("entry", "Address and search bar", text="https://flow.google.com/project/proj-live-88", states=["enabled", "sensitive"])
+            doc = FakeNode("document web", "Flow", states=["showing", "visible"], children=[entry_node])
+            win = FakeNode("frame", "Flow - Chromium", states=["active"], children=[addr, doc])
+            desktop = FakeNode("desktop frame", "main", children=[FakeNode("application", "chromium", children=[win])])
+            fake_pyatspi = types.ModuleType("pyatspi")
+            fake_pyatspi.DESKTOP_COORDS = 0
+            fake_pyatspi.stateToString = lambda s: str(s)
+            fake_pyatspi.Registry = types.SimpleNamespace(getDesktop=lambda _idx: desktop)
+            out_buf = io.StringIO()
+            ns: dict[str, Any] = {"__name__": "__main__"}
+            with (
+                mock.patch.dict(sys.modules, {
+                    "pyatspi": fake_pyatspi,
+                    "gi.repository": types.SimpleNamespace(GLib=types.SimpleNamespace(Error=OSError)),
+                }),
+                mock.patch.object(sys, "argv", ["helper.py", "snapshot"]),
+                contextlib.redirect_stdout(out_buf),
+            ):
+                try:
+                    exec(compile(ui._ATSPI_HELPER_SCRIPT, "<atspi_helper>", "exec"), ns)
+                except SystemExit:
+                    pass
+            return json.loads(out_buf.getvalue().strip().splitlines()[-1])
+
+        ok_decorated = eval_entry_snap(
+            FakeNode(
+                "entry",
+                "您希望创作什么？",
+                text="\ufffc",
+                states=["editable", "enabled", "multi line", "sensitive", "showing", "visible"],
+                children=[NoTextSection("section", "", states=["showing", "visible"], children=[FakeNode("paragraph", "", text="", states=["showing", "visible"])])],
+            )
+        )
+        self.assertIs(ok_decorated["controls"][0]["has_draft"], False)
+        self.assertFalse(ui._has_non_empty_user_draft(ok_decorated))
+
+        for broken_entry in (
+            BrokenQueryTextEntry("entry", "您希望创作什么？", states=["editable", "enabled", "multi line", "sensitive", "showing", "visible"]),
+            BrokenChildrenEntry("entry", "您希望创作什么？", text="", states=["editable", "enabled", "multi line", "sensitive", "showing", "visible"]),
+        ):
+            broken_snap = eval_entry_snap(broken_entry)
+            self.assertIs(broken_snap["controls"][0]["has_draft"], True, "根 entry 读取异常必须 fail-closed 标为 has_draft=True")
+            self.assertTrue(ui._has_non_empty_user_draft(broken_snap))
+
+        # (H) 未知扣点音乐：Details 初始折叠展开后露出已有曲名/聚焦浮现曲名均 0 粘贴拒绝；空白折叠展开成功写入且不跨请求残留
+        music_state: dict[str, Any] = {
+            "details_open": False,
+            "title": "用户已写曲名",
+            "hydrate_title_on_focus": False,
+            "prompt": "",
+            "gen_clicks": 0,
+            "title_pastes": 0,
+        }
+
+        def build_music_snap() -> dict[str, Any]:
+            controls: list[dict[str, Any]] = []
+            if not music_state["details_open"]:
+                controls.append({"index": 0, "role": "button", "name": "Expand Details section", "text": "", "description": "", "states": ["enabled", "sensitive"], "bbox": [10, 10, 60, 24]})
+            else:
+                controls.extend([
+                    {"index": 0, "role": "button", "name": "Collapse Details section", "text": "", "description": "", "states": ["enabled", "sensitive"], "bbox": [10, 10, 60, 24]},
+                    {"index": 1, "role": "button", "name": "Upload image", "text": "", "description": "", "states": ["enabled", "sensitive"], "bbox": [10, 40, 60, 24]},
+                    {"index": 2, "role": "entry", "name": "", "text": music_state["title"], "description": "", "states": ["editable", "enabled", "sensitive", "single line"], "bbox": [10, 80, 160, 24]},
+                ])
+            base_idx = len(controls)
+            controls.extend([
+                {"index": base_idx, "role": "entry", "name": "Sound description", "text": music_state["prompt"], "description": "", "states": ["editable", "enabled", "sensitive"], "bbox": [10, 140, 260, 40]},
+                {"index": base_idx + 1, "role": "button", "name": "Generate", "text": "Generate", "description": "", "states": ["enabled", "sensitive"], "bbox": [10, 210, 90, 32]},
+            ])
+            return {
+                "ok": True,
+                "has_document": True,
+                "doc_busy": False,
+                "address_url": "https://www.flowmusic.app/session/s-unpriced",
+                "texts": ["MEMBER", "Model: Lyria 3.5", "Balance: 120 credits"],
+                "cards": [],
+                "controls": controls,
+            }
+
+        last_focused = {"name": None}
+
+        def fake_music_atspi(*args: str, not_submitted: bool) -> dict[str, Any]:
+            _ = not_submitted
+            if args[0] == "snapshot":
+                return build_music_snap()
+            if args[0] == "act":
+                idx, mode = int(args[1]), args[2]
+                snap = build_music_snap()
+                ctrl = snap["controls"][idx]
+                if mode == "focus":
+                    if ctrl["name"] == "" and music_state["hydrate_title_on_focus"]:
+                        music_state["title"] = "聚焦后浮现的旧曲名"
+                    last_focused["name"] = ctrl["name"]
+                    cur_text = music_state["title"] if ctrl["name"] == "" else music_state["prompt"]
+                    if len(args) >= 4 and args[3] == "require_blank" and cur_text:
+                        return {"ok": True, "focused": False, "has_draft": True, "reason": "DRAFT_NOT_EMPTY", "bbox": ctrl["bbox"]}
+                    return {"ok": True, "focused": True, "has_draft": bool(cur_text), "name": ctrl["name"], "bbox": ctrl["bbox"]}
+                if mode == "click":
+                    if ctrl["name"] == "Expand Details section":
+                        music_state["details_open"] = True
+                    elif ctrl["name"] == "Generate":
+                        music_state["gen_clicks"] += 1
+                    return {"ok": True, "do_action": True, "action_attempted": True, "bbox": ctrl["bbox"]}
+            raise AssertionError(f"unexpected args {args}")
+
+        def fake_music_paste(txt: str, *, not_submitted: bool = True) -> None:
+            _ = not_submitted
+            if last_focused["name"] == "":
+                music_state["title_pastes"] += 1
+                music_state["title"] = txt
+            elif last_focused["name"] == "Sound description":
+                music_state["prompt"] = txt
+
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive"),
+            mock.patch.object(self.driver, "_navigate_to_channel", side_effect=lambda *a, **k: build_music_snap()),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_music_atspi),
+            mock.patch.object(self.driver, "_click_bbox"),
+            mock.patch.object(self.driver, "_paste_text", side_effect=fake_music_paste),
+        ):
+            # 1) Details 初始折叠，展开后露出已有曲名（或聚焦时浮现曲名）-> 0 次粘贴、不覆盖原曲名、不写 submitted meta
+            for init_title, hydrate_on_focus in (("用户已写曲名", False), ("", True)):
+                music_state.update(details_open=False, title=init_title, hydrate_title_on_focus=hydrate_on_focus, prompt="", gen_clicks=0, title_pastes=0)
+                blocked_req = UiSubmitRequest(
+                    attempt_id=f"att-music-collapsed-keep-{hydrate_on_focus}",
+                    channel="flow_music",
+                    model_id="flow-lyria",
+                    prompt="Warm ambient piano",
+                    parameters={"format": "wav"},
+                    output_count=1,
+                    quote_id="qt-music-keep",
+                    max_credits=None,
+                    unit="flow_music_credits",
+                    image_paths=(),
+                    output_dir=self.root / "music-keep",
+                )
+                with self.assertRaises(UiDriverError) as m_keep_err:
+                    self.driver.submit(blocked_req)
+                self.assertEqual((m_keep_err.exception.code, m_keep_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                self.assertEqual(music_state["title_pastes"], 0, "展开 Details 后发现已有曲名严禁粘贴清空")
+                self.assertEqual(music_state["gen_clicks"], 0)
+                self.assertIsNone(self.driver._load_attempt_meta(blocked_req.attempt_id))
+
+            # 2) Details 初始折叠且展开后曲名与描述均空白 -> 正常写入随机 Frame 标题并提交成功；重放旧单转只读 query 不重发
+            music_state.update(details_open=False, title="", hydrate_title_on_focus=False, prompt="", gen_clicks=0, title_pastes=0)
+            unpriced_music_req = UiSubmitRequest(
+                attempt_id="att-music-unpriced-1",
+                channel="flow_music",
+                model_id="flow-lyria",
+                prompt="Warm ambient piano",
+                parameters={"format": "wav"},
+                output_count=1,
+                quote_id="qt-music-unpriced",
+                max_credits=None,
+                unit="flow_music_credits",
+                image_paths=(),
+                output_dir=self.root / "music-out",
+            )
+            m_res = self.driver.submit(unpriced_music_req)
+            self.assertEqual(m_res.state, "submitted")
+            self.assertIs(m_res.not_submitted, False)
+            self.assertEqual(music_state["gen_clicks"], 1)
+            self.assertTrue(music_state["title"].startswith("Frame "))
+            self.assertEqual(music_state["prompt"], "Warm ambient piano")
+            replay_res = self.driver.submit(unpriced_music_req)
+            self.assertEqual(music_state["gen_clicks"], 1, "同一 attempt_id 重放不得二次点击生成")
+            self.assertIs(replay_res.not_submitted, False)
+
+            # 3) 下一笔新单：页面残留上一次的 Frame 标题（即使 Sound description 已空），跨请求不继承豁免，拒绝覆盖
+            music_state["prompt"] = ""
+            priced_music_req = UiSubmitRequest(
+                attempt_id="att-music-next-2",
+                channel="flow_music",
+                model_id="flow-lyria",
+                prompt="Next track",
+                parameters={"format": "wav"},
+                output_count=1,
+                quote_id="qt-music-next",
+                max_credits=8,
+                unit="flow_music_credits",
+                image_paths=(),
+                output_dir=self.root / "music-out-2",
+            )
+            with self.assertRaises(UiDriverError) as next_err:
+                self.driver.submit(priced_music_req)
+            self.assertEqual((next_err.exception.code, next_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            self.assertEqual(music_state["prompt"], "", "跨请求不保留旧 Frame 标题豁免，不得写入下一笔提示词")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

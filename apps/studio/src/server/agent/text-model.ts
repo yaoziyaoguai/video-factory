@@ -54,6 +54,15 @@ for (const provider of builtinProviders()) {
   }
 }
 
+// 对话按需选择仅使用 Pi 精确收录的文本能力。已登记 Gemini 的兼容推断不用于发现新型号。
+export const directoryChatModels = [
+  ...chatCatalog.values(),
+  ...Array.from(googleCatalog.values()).filter(model => /^(?:gemini|gemma)-/.test(model.id)
+    && !/-(?:live|image|tts|audio|embedding|computer-use)(?:-|$)/.test(model.id)),
+  ...Array.from(nativeCatalog.values()).filter(model => model.provider === "anthropic" || model.provider === "deepseek"),
+].filter(model => model.contextWindow > model.maxTokens && model.maxTokens > 0)
+  .map(model => ({ provider: model.provider, name: model.name, modelId: model.id }));
+
 /** 识别 Google Gemini 官方端点（含 /v1beta/openai 兼容地址），统一映射到原生 REST 根路径。 */
 export function googleGeminiNativeBaseUrl(baseUrl: string): string | null {
   let url: URL;

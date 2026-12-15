@@ -1691,7 +1691,7 @@ html[data-theme="light"] .agent-root .agent-conversation-confirm-yes { color: #f
 @media (max-width: 1180px) { .agent-runtime-label { font-size: 11px; } .agent-workspace-scroll { padding: 14px 16px; } }
 @media (max-width: 760px) { .agent-root { --desk-pad: 12px; --rail-width: 64px; } }
 @media (pointer: coarse), (max-width: 640px) {
-  .agent-model-picker select, .agent-model-picker button, .agent-backup-actions button { min-height: 44px; }
+  .agent-model-picker select, .agent-model-picker button, .agent-model-actions button { min-height: 44px; }
 }
 @media (max-width: 640px) {
   .agent-root, .agent-root.sidebar-hidden {

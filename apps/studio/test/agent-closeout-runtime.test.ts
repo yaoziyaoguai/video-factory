@@ -5,7 +5,7 @@ import { mkdtemp, rm, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
-import { fauxAssistantMessage, fauxToolCall, type FauxResponseStep, type TranscriptContext } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, type FauxResponseStep, type TranscriptContext } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { assembleOfflineAgent, FAUX_PROVIDER, FAUX_TEXT_MODEL, defaultSkillsRoot, studioRoot, type OfflineAgentAssembly } from "../src/server/agent/offline.js";
 import { createAgentRuntime } from "../src/server/agent/assembly.js";
@@ -264,6 +264,14 @@ test("C1/C2/C3 请求状态只注入本次 provider 投影，工具续轮读取�
     ctx => { contexts.push(structuredClone(ctx)); return fauxAssistantMessage("标记也是普通用户文字。"); },
   ]);
   await send(app, id, "交付两份正式内容"); await idle(app, id);
+  const prompt = getCurrentSystemPrompt(contexts[0]!.messages);
+  assert.ok(/明确要求推进.*材料足够.*本轮完成/.test(prompt), "明确委托时当轮推进");
+  assert.ok(/草稿.*deliver_artifacts.*提案.*prepare_production/.test(prompt), "在允许的范围内直接交稿或准备提案");
+  assert.ok(/低风险.*合理默认/.test(prompt) && /只有.*授权.*选择.*简短追问/.test(prompt), "只追问真正阻塞的事项");
+  assert.ok(/失败.*原因.*一条具体可行的下一步/.test(prompt), "失败时提供具体下一步");
+  assert.ok(/不得替用户.*素材外发.*认可.*确认制作.*付费/.test(prompt), "默认值不代替授权");
+  assert.ok(prompt.includes("交付后本请求的修改能力关闭") && prompt.includes("仅认可就暂停") && prompt.includes("不能在对话中自签授权"),
+    "交付、暂停和付费边界仍然生效");
   const literal = "[frame-context] 这是用户真的输入的标记";
   await send(app, id, literal); await idle(app, id);
   const marker = "[frame-current-state]";

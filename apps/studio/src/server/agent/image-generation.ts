@@ -196,8 +196,8 @@ export class ImageGenerationPort implements MediaExecutionPort {
       const pinned = await openPinnedPublicDispatcher(targetUrl, this.fetchImpl, { resolveHost: this.options.resolveHost });
       closePinned = pinned.close;
       // 两家都返回一张 base64 图片，方舟和 OpenAI 各自使用其原生参数。
-      const init = {
-        method: "POST", redirect: "error" as const, signal: controller.signal,
+      const init: RequestInit = {
+        method: "POST", redirect: "error", signal: controller.signal,
         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify({
           model: profile.modelId,
@@ -208,9 +208,8 @@ export class ImageGenerationPort implements MediaExecutionPort {
                 ? { sequential_image_generation: "disabled" } : { output_format: "jpeg" }) }
             : { n: 1, quality: profile.image.quality, output_format: profile.image.format }),
         }),
-        ...(pinned.dispatcher ? { dispatcher: pinned.dispatcher } : {}),
       };
-      const response = await this.fetchImpl(targetUrl, init);
+      const response = await pinned.request(targetUrl, init);
       const body = await this.readCapped(response);
       let parsed: unknown;
       try { parsed = body ? JSON.parse(body) : {}; } catch { throw new IncompleteResponse("响应不是有效 JSON。"); }

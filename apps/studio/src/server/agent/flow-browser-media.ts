@@ -641,15 +641,43 @@ function readOperationPrompt(db: AgentDatabase, inputs: readonly InputRef[], ima
   throw new AgentError("INVALID_INPUT", "提示词输入必须是文稿或文本。");
 }
 
+const FLOW_VIDEO_IMAGE_UNSUPPORTED_MESSAGE =
+  "Flow 视频通道当前仅支持纯文本生视频，暂不支持首尾帧或人物/场景参考图；已拒绝丢图降级，请改用支持参考图的视频型号。";
+
+function assertFlowVideoTextOnly(
+  db: AgentDatabase,
+  op: Extract<OperationRequest | OperationSpec, { kind: "video" }>,
+): void {
+  if (videoImageSlots(op.parameters).length > 0) {
+    throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_VIDEO_IMAGE_UNSUPPORTED_MESSAGE);
+  }
+  for (const input of op.inputs) {
+    if (input.kind === "blob" || input.kind === "operation_output") {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_VIDEO_IMAGE_UNSUPPORTED_MESSAGE);
+    }
+    if (input.kind === "artifact_revision") {
+      const rev = getRevisionRow(db, input.artifactId, input.revisionId);
+      if (rev) {
+        const content = JSON.parse(rev.content_json) as { format?: string };
+        if (content.format === "media") {
+          throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_VIDEO_IMAGE_UNSUPPORTED_MESSAGE);
+        }
+      }
+    }
+  }
+  if (op.inputs.length !== 1) {
+    throw new AgentError("INVALID_INPUT", "Flow 视频操作必须仅包含一份文本或文稿提示词输入。");
+  }
+}
+
 export function buildFlowQuotePayload(
   db: AgentDatabase,
   op: Extract<OperationRequest | OperationSpec, { kind: "video" | "music" }>,
 ): FlowQuoteRequest {
   const requestedCount = op.parameters.outputCount ?? 1;
   if (op.kind === "video") {
-    const slots = videoImageSlots(op.parameters);
-    const slotSet = new Set(slots.map(s => s.slot));
-    const prompt = readOperationPrompt(db, op.inputs, slotSet);
+    assertFlowVideoTextOnly(db, op);
+    const prompt = readOperationPrompt(db, op.inputs, new Set());
     const parameters: Record<string, unknown> = {
       modelId: op.model.modelId,
       durationSeconds: op.parameters.durationSeconds,
@@ -657,11 +685,11 @@ export function buildFlowQuotePayload(
       resolution: op.parameters.resolution.toLowerCase(),
       audioMode: op.parameters.audioMode,
       outputCount: requestedCount,
-      ...(op.parameters.firstFrameSlot !== undefined ? { hasFirstFrame: true } : {}),
-      ...(op.parameters.lastFrameSlot !== undefined ? { hasLastFrame: true } : {}),
-      ...(op.parameters.referenceImageSlots?.length ? { referenceImageCount: op.parameters.referenceImageSlots.length } : {}),
     };
     return { channel: "flow_video", modelId: op.model.modelId, prompt, parameters, outputCount: requestedCount };
+  }
+  if (op.inputs.length !== 1) {
+    throw new AgentError("INVALID_INPUT", "Flow Music 操作必须仅包含一份文本或文稿提示词输入。");
   }
   const prompt = readOperationPrompt(db, op.inputs, new Set());
   const parameters: Record<string, unknown> = {
@@ -691,6 +719,9 @@ export async function quoteFlowOperations(
       (op.kind === "video" || op.kind === "music") && op.model.providerId === "flow-browser",
   );
   if (flowOps.length === 0) return quotes;
+  for (const op of flowOps) {
+    if (op.kind === "video") assertFlowVideoTextOnly(db, op);
+  }
   if (!client) {
     throw new AgentError("CAPABILITY_UNAVAILABLE", "当前部署未接入北京云端 Flow 浏览器侧车，无法获取真实网页报价；未回退公开计费 API。");
   }

@@ -201,6 +201,13 @@ function runFixture(id: string, title: string, videoArtifactId: string, videoRev
   };
 }
 
+function emitRunState(run: Run, state: Run["state"]) {
+  run.state = state;
+  run.revision++;
+  FakeEventSource.instances.find(source => !source.closed)!.emit("business",
+    { eventId: state, kind: "run.changed", entityId: run.id, entityVersion: run.revision });
+}
+
 function segmentFixture(segmentId: string, title: string, blobId: string | null, state: RunSegment["state"] = "succeeded"): RunSegment {
   return {
     segmentId, title, plan: { artifactId: "art-plan", revisionId: "plan-rev-2" }, content: null, sourceSectionIds: [],
@@ -918,6 +925,109 @@ describe("R2 组审阅工作台", () => {
     expect(continued.reviewContext).toEqual({ workId: "work-1", groupId: "group-content", intent: "continue" });
     // 成功后命令持久被清理，不留下重放痕迹
     expect(window.localStorage.getItem("vf:agent-review:conv-w:work-1:group-content:approve_and_continue:art-script:art-script-rev-2")).toBeNull();
+  });
+
+  it("同作品旧制作结果待核实时，两处配音提案都能查看旧记录，终态后才恢复确认", async () => {
+    const run = runFixture("colab", "片头镜头", "video", "v1", [], "unknown");
+    run.outputRevisions = [];
+    const accepted: Proposal = { ...proposalFixture("proposal-colab", "片头提案", run.workId), state: "accepted", acceptedRunId: run.id };
+    const speech: Proposal = { ...proposalFixture("speech", "旁白", run.workId), spec: {
+      type: "paid_production", requestSource: { requestId: "request", messageId: "message" }, purpose: "production",
+      workId: run.workId, title: "旁白", scope: "配音", inputSources: [], reviewInputs: [],
+      operations: [{ operationId: "voice", kind: "speech", outputSlot: "audio", inputs: [{ kind: "text", text: "清晨" }],
+        model: BOOTSTRAP.models[0]!.binding, parameters: { voiceId: "test", format: "mp3" }, maxCreateAttempts: 1,
+        quotePerAttempt: { currency: "CNY", amountMinor: 0 }, priceKind: "bounded" }],
+      finalOutput: { operationId: "voice", outputSlot: "audio" }, maxSpend: { currency: "CNY", amountMinor: 0 },
+    } };
+    const proposals = [speech, accepted, proposalFixture("other", "另一作品提案", "work-2"), proposalFixture("free", "独立提案", null)];
+    const { snapshot, calls } = installStageRoutes({
+      works: [workFixture({ id: "work-2", title: "同名作品" }), workFixture({ id: run.workId, title: "同名作品" })],
+      proposals, messages: [messageFixture({ id: "m-voice", role: "assistant", text: "待审提案",
+        references: { artifacts: [], proposalIds: proposals.map(p => p.id), runIds: [], materialBatchIds: [] } })],
+      onRequest: url => url.endsWith("/runs/colab") ? { status: 200, body: run } : null,
+    });
+    snapshot.runs.items = [run];
+    renderAt("/agent/conv-w");
+    await userEvent.click(await screen.findByText("制作提案 · 4"));
+    const cards = (title: string) => screen.getAllByText(title, { selector: ".frame-production-proposal > header > strong" })
+      .map(node => within(node.closest<HTMLElement>(".frame-production-proposal")!));
+    await waitFor(() => expect(cards("旁白")).toHaveLength(2));
+    for (const card of cards("旁白")) {
+      expect(card.getByText("暂不可确认")).toBeVisible();
+      expect(card.getByRole("button", { name: "确认制作" })).toBeDisabled();
+      expect(card.getByText(/片头镜头.*结果待核实/)).toBeVisible();
+      expect(card.getByRole("button", { name: "查看制作记录" })).toBeEnabled();
+      expect(card.getByRole("button", { name: "回复这份提案" })).toBeEnabled();
+    }
+    for (const title of ["另一作品提案", "独立提案"]) {
+      expect(cards(title)[0]!.getByRole("button", { name: "确认制作" })).toBeEnabled();
+    }
+    expect(cards("片头提案")[0]!.getByRole("button", { name: "已受理" })).toBeDisabled();
+    expect(cards("片头提案")[0]!.queryByText(/片头镜头.*结果待核实/)).toBeNull();
+    await userEvent.click(cards("旁白")[0]!.getByRole("button", { name: "回复这份提案" }));
+    expect(screen.getByText(/可继续讨论.*片头镜头/)).toBeVisible();
+    const input = screen.getByRole("textbox", { name: "消息输入" });
+    const send = screen.getByRole("button", { name: "发送" });
+    fireEvent.change(input, { target: { value: "确认制作前先改一下语速" } });
+    expect(send).toBeEnabled();
+    for (const value of ["开始制作", " 按这份开始．", "确认制作。"]) {
+      fireEvent.change(input, { target: { value } });
+      expect(send).toBeDisabled();
+    }
+    fireEvent.keyDown(input, { key: "Enter" });
+    await userEvent.click(cards("旁白")[0]!.getByRole("button", { name: "查看制作记录" }));
+    await screen.findByRole("heading", { name: "制作记录" });
+    expect(document.querySelector(".agent-run > header")).toHaveTextContent(run.title);
+    emitRunState(run, "cancel_requested");
+    await waitFor(() => expect(cards("旁白")[0]!.getByText(/片头镜头.*正在确认取消/)).toBeVisible());
+    expect(cards("旁白")[0]!.getByRole("button", { name: "确认制作" })).toBeDisabled();
+    emitRunState(run, "cancelled");
+    await waitFor(() => expect(cards("旁白")[0]!.getByRole("button", { name: "确认制作" })).toBeEnabled());
+    expect(cards("旁白")).toHaveLength(2);
+    for (const card of cards("旁白")) {
+      expect(card.getByRole("button", { name: "确认制作" })).toBeEnabled();
+      expect(card.queryByRole("button", { name: "查看制作记录" })).toBeNull();
+    }
+    expect(input).toHaveValue("确认制作。");
+    expect(send).toBeEnabled();
+    expect(calls.filter(call => call.method === "POST")).toHaveLength(0);
+  });
+
+  it.each([
+    ["queued", "等待制作", "succeeded"],
+    ["running", "后台制作中", "failed"],
+  ] as const)("提案确认遇到 409 RUN_BUSY 时说明未受理，刷新到 %s 后等待终态，不重发", async (state, label, end) => {
+    const proposal = proposalFixture("voice", "新增配音", "work-1");
+    const run: Run = { ...runFixture("other-run", "已有合成", "video", "v1", [], state),
+      outputRevisions: [], origin: { kind: "local_request", requestId: "local" } };
+    let release!: () => void;
+    const refreshing = new Promise<void>(resolve => { release = resolve; });
+    const { snapshot, calls } = installStageRoutes({
+      proposals: [proposal], messages: [messageFixture({ id: "m-race", role: "assistant", text: "提案就绪",
+        references: { artifacts: [], proposalIds: [proposal.id], runIds: [], materialBatchIds: [] } })],
+      onRequest: async url => {
+        if (url.endsWith("/acceptances")) {
+          snapshot.runs.items = [run];
+          return { status: 409, body: { code: "RUN_BUSY", message: "这件作品已经在制作中。" } };
+        }
+        if (url.endsWith("/runs/other-run")) return { status: 200, body: run };
+        if (url.endsWith("/snapshot") && snapshot.runs.items.length) await refreshing;
+        return null;
+      },
+    });
+    renderAt("/agent/conv-w");
+    const confirm = await screen.findByRole("button", { name: "确认制作" });
+    await userEvent.click(confirm);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/未受理.*制作记录/);
+    expect(confirm).toBeDisabled();
+    expect(calls.filter(call => call.url.endsWith("/snapshot"))).toHaveLength(2);
+    release();
+    await screen.findByText(new RegExp(`已有合成.*${label}`));
+    expect(screen.getByRole("button", { name: "确认制作" })).toBeDisabled();
+    await userEvent.click(confirm);
+    emitRunState(run, end);
+    await waitFor(() => expect(confirm).toBeEnabled());
+    expect(calls.filter(call => call.url.endsWith("/acceptances"))).toHaveLength(1);
   });
 
   it("提案确认走准确受理端点；已受理提案不再出现确认入口", async () => {

@@ -654,6 +654,80 @@ describe("workspace 状态合并与预览策略", () => {
 // UIUX-01/06 的样式契约断言（读 CSS 文件）已移至 test/agent-static-contracts.test.ts（server 侧工程）。
 
 describe("AgentWorkbench", () => {
+  const luna = { ...BOOTSTRAP.models[0]!, name: "Luna", isDefault: false,
+    binding: { ...BOOTSTRAP.models[0]!.binding, modelId: "luna" } };
+
+  it("无默认文本模型时，按钮可发送普通消息，沿用会话选择由服务端决定", async () => {
+    const conversation = conversationFixture("selected", "已选模型的会话");
+    const message = messageFixture({ id: "continued", role: "user", text: "继续写分镜" });
+    const calls = installWorkbenchRoutes({ conversations: [conversation], onRequest: (url, call) => {
+      if (url.endsWith("/bootstrap")) return { status: 200, body: { ...BOOTSTRAP, accountRole: "creator", models: [luna] } };
+      if (url.endsWith("/messages") && call.method === "POST") return { status: 202, body: { requestId: "req-1", messageId: message.id } };
+      if (url.endsWith("/messages/continued")) return { status: 200, body: message };
+      return null;
+    } });
+    renderAt("/agent/selected");
+    const input = await screen.findByRole("textbox", { name: "消息输入" });
+    await userEvent.type(input, message.text);
+    const send = screen.getByRole("button", { name: "发送" });
+    expect(send).toBeEnabled();
+    expect(screen.queryByText("Luna")).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开模型配置" })).toBeNull();
+    await userEvent.click(send);
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(calls.filter(call => call.method === "POST").map(call => call.body)).toEqual([{
+      commandId: expect.any(String), text: message.text, mode: "new", target: null, skillId: null, proposalRef: null, steerRequestId: null,
+    }]);
+  });
+
+  it.each(["/agent/unselected", "/agent"])("无默认文本模型时，%s 回车发送被拒后保留草稿，可补上点名再回车", async path => {
+    const fromWelcome = path === "/agent";
+    const conversation = conversationFixture(fromWelcome ? "conv-new" : "unselected", "未选模型的会话");
+    const message = messageFixture({ id: "named", role: "user", text: "这次用 Luna 写分镜" });
+    const calls = installWorkbenchRoutes({ conversations: fromWelcome ? [] : [conversation],
+      snapshots: { [conversation.id]: snapshotFixture(conversation) }, onRequest: (url, call) => {
+      if (url.endsWith("/bootstrap")) return { status: 200, body: { ...BOOTSTRAP, models: [luna] } };
+      if (url.endsWith("/messages") && call.method === "POST") {
+        if ((call.body as MessageInput).text === "写分镜") return { status: 503, body: {
+          code: "CAPABILITY_UNAVAILABLE", message: "尚未配置可用的文本模型，请先配置后发送。", retryAction: "none",
+        } };
+        return { status: 202, body: { requestId: "req-2", messageId: message.id } };
+      }
+      if (url.endsWith("/messages/named")) return { status: 200, body: message };
+      return null;
+    } });
+    renderAt(path);
+    const input = await screen.findByRole("textbox", { name: "消息输入" });
+    await userEvent.type(input, "写分镜{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/点名.*设置默认文本模型/);
+    expect(input).toHaveValue("写分镜");
+    await screen.findByRole("heading", { name: conversation.title });
+    expect(screen.getByRole("alert")).toHaveTextContent(/点名.*设置默认文本模型/);
+    expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("写分镜");
+    expect(loadDraft(conversation.id)?.text).toBe("写分镜");
+    expect(screen.queryByRole("button", { name: /重试上次发送/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+    await userEvent.type(input, "{Home}这次用 Luna {Enter}");
+    await waitFor(() => expect(input).toHaveValue(""));
+    const sent = calls.filter(call => call.url.endsWith("/messages") && call.method === "POST");
+    expect(sent.map(call => (call.body as MessageInput).text)).toEqual(["写分镜", message.text]);
+    expect(sent.every(call => call.url.endsWith(`/conversations/${conversation.id}/messages`))).toBe(true);
+    expect(loadDraft(conversation.id)).toBeNull();
+  });
+
+  it("无默认文本模型时，可用媒体和不可用文本都不能解锁发送", async () => {
+    const models: Bootstrap["models"] = [{ ...luna, availability: "unavailable" }, { ...BOOTSTRAP.models[0]!, kind: "video" }];
+    const calls = installWorkbenchRoutes({ conversations: [], onRequest: url =>
+      url.endsWith("/bootstrap") ? { status: 200, body: { ...BOOTSTRAP, models } } : null });
+    renderAt("/agent");
+    await screen.findByRole("button", { name: "配置文本模型" });
+    const input = screen.getByRole("textbox", { name: "消息输入" });
+    await userEvent.type(input, "这次用 Luna 写分镜{Enter}");
+    expect(input).toHaveValue("这次用 Luna 写分镜\n");
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(calls.filter(call => call.method === "POST")).toHaveLength(0);
+  });
+
   it("没有当前文本模型也能编辑草稿，去配置再回来不会丢失或误发", async () => {
     let models: Bootstrap["models"] = [];
     const calls = installWorkbenchRoutes({ conversations: [], onRequest: url =>
