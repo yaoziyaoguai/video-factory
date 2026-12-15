@@ -258,7 +258,7 @@ function makePoolProposal(overrides: Partial<Proposal> = {}): Proposal {
 }
 
 describe("Model Pool Settings, Progressive Disclosure ProposalCard & Composer Default Bar", () => {
-  it("设置页多活模型池：文本保持『当前使用』，视频/配音展示池计数、池内可用徽章、取消默认与 Edge 免费配音共存", async () => {
+  it("设置页每类一个默认，配音可选数和标记包含 Edge 免费配音，允许取消默认", async () => {
     let settings: ProviderConnectionSettings = {
       revision: 1,
       connections: [
@@ -411,16 +411,16 @@ describe("Model Pool Settings, Progressive Disclosure ProposalCard & Composer De
         />,
       );
 
-    // 文本页签保持单当前心智
-    expect(await screen.findByText("当前使用")).toBeVisible();
+    expect(await screen.findByRole("article", { name: "默认文本大模型" })).toBeVisible();
     expect(screen.getByText("用于新的请求和方案")).toBeVisible();
 
-    // 切到配音模型：多活池展示默认模型 + Edge 免费配音作为池内可用备选共存
+    // 配音默认和 Edge 免费配音共存。
     await userEvent.click(screen.getByRole("tab", { name: /配音模型/ }));
-    expect(await screen.findByText("默认模型（新提案预填）")).toBeVisible();
-    expect(screen.getByText("模型池 2 项可用")).toBeVisible();
+    expect(await screen.findByRole("article", { name: "默认配音模型" })).toBeVisible();
+    expect(screen.getByText("新制作提案默认预选，可按次更换")).toBeVisible();
+    expect(screen.getByText("2 个已启用型号可选")).toBeVisible();
     expect(screen.getByText("Edge 免费配音")).toBeVisible();
-    expect(screen.getAllByText("池内可用").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("已启用").length).toBeGreaterThan(0);
 
     // 1) 支持取消付费默认 → 进入无默认手动选态，且此时仍可将 Edge 免费配音『设为默认』
     await userEvent.click(screen.getByRole("button", { name: "取消默认" }));
@@ -428,15 +428,22 @@ describe("Model Pool Settings, Progressive Disclosure ProposalCard & Composer De
     expect(posts[0]!.connection.models[0]!.enabled).toBe(true);
     expect(posts[0]!.connection.models[0]!.isDefault).toBe(false);
     expect(await screen.findByText(/已取消默认配音模型/)).toBeVisible();
-    expect(screen.getByText("还没有当前模型")).toBeVisible();
+    expect(screen.getByText("未设置默认模型")).toBeVisible();
 
-    // 2) 点击 Edge 免费配音备选行的『设为默认』 → 真实写 edge-tts isDefault: true，切换为免费配音默认并露出『取消默认』
-    const edgeRow = screen.getByText("Edge 免费配音").closest(".agent-backup-row") as HTMLElement;
+    // 2) 点击 Edge 免费配音行的『设为默认』 → 真实写 edge-tts isDefault: true，切换为免费配音默认并露出『取消默认』
+    const edgeRow = screen.getByText("Edge 免费配音").closest(".agent-model-row") as HTMLElement;
     await userEvent.click(within(edgeRow).getByRole("button", { name: "设为默认" }));
     await waitFor(() => expect(edgePatches).toHaveLength(1));
     expect(edgePatches[0]).toMatchObject({ enabled: true, isDefault: true });
-    expect(await screen.findByText(/当前新提案默认已切换到 Edge 免费配音/)).toBeVisible();
+    expect(await screen.findByText(/默认模型已切换到 Edge 免费配音/)).toBeVisible();
     expect(screen.getByRole("button", { name: "取消默认" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "配置默认音色" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "取消默认" }));
+    expect(await screen.findByText("未设置默认模型")).toBeVisible();
+    expect(edgePatches).toHaveLength(2);
+    expect(edgePatches[1]).toMatchObject({ enabled: true, isDefault: false, expectedRevision: 2, voice: "zh-CN-XiaoxiaoNeural" });
+    expect(screen.getByRole("button", { name: "将 Speech 2.8 Turbo 设为默认" })).toBeEnabled();
+    expect(posts).toHaveLength(1);
   });
 
   it("ProposalCard 渐进披露：首屏零下拉直接确认、展开按类/音色换模、查看制作范围单镜换模且收起仍常显例外", async () => {

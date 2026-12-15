@@ -610,6 +610,8 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   </>;
 }
 
+export type ProposalCardData = Proposal & { blockingRun?: Pick<Run, "id" | "title" | "state"> };
+
 export const ProposalCard = memo(function ProposalCard({
   proposal,
   budgetRemaining,
@@ -626,7 +628,7 @@ export const ProposalCard = memo(function ProposalCard({
   onRebind,
   onOpenModelsSettings,
 }: ScopeProps & {
-  proposal: Proposal;
+  proposal: ProposalCardData;
   onAccept?: ((proposal: Proposal) => void) | undefined;
   onReply?: (proposal: Proposal) => void;
   budgetRemaining?: number | null | undefined;
@@ -772,8 +774,10 @@ export const ProposalCard = memo(function ProposalCard({
     }
   };
 
-  // 受理门以服务端推导的 blocker 为准；换绑在途或实时报价过期期间禁用确认。
-  const startable = ready && !quoteExpired && proposal.acceptanceBlocker === null && !rebinding;
+  const blockingRun = ready ? proposal.blockingRun : undefined;
+  const recordId = proposal.acceptedRunId ?? blockingRun?.id;
+  const offerReady = ready && !quoteExpired && proposal.acceptanceBlocker === null && !rebinding;
+  const startable = offerReady && !blockingRun;
   const confirmButtonLabel = proposal.state === "accepted"
     ? "已受理"
     : rebinding
@@ -790,7 +794,7 @@ export const ProposalCard = memo(function ProposalCard({
       : "按本次选择开始制作"
     : "确认制作";
 
-  const showPrimaryButton = startable || proposal.state === "accepted" || rebinding || (ready && (needsInitialSelection || quoteExpired));
+  const showPrimaryButton = offerReady || proposal.state === "accepted" || rebinding || (ready && (needsInitialSelection || quoteExpired));
   const showRefreshQuoteButton = Boolean(
     onRebind
     && flowOpsInSpec.length > 0
@@ -801,7 +805,7 @@ export const ProposalCard = memo(function ProposalCard({
   );
 
   return <div className="frame-production-proposal" data-state={proposal.state}>
-    <header><strong>{proposal.spec.title}</strong><span>{expired && proposal.state !== "accepted" ? "已过期" : quoteExpired ? "报价已过期" : PROPOSAL_STATE_LABEL[proposal.state]}</span></header>
+    <header><strong>{proposal.spec.title}</strong><span>{expired ? "已过期" : quoteExpired ? "报价已过期" : blockingRun ? "暂不可确认" : PROPOSAL_STATE_LABEL[proposal.state]}</span></header>
     <ProposalScope
       simulated={proposal.priceDisclosure.startsWith("【模拟报价】")} spec={proposal.spec}
       audioSummary={proposal.audioSummary}
@@ -1078,7 +1082,8 @@ export const ProposalCard = memo(function ProposalCard({
     <ProposalPrice proposal={proposal} />
     {ready && proposal.spec.maxSpend.amountMinor > 0 && budgetRemaining !== undefined
       ? <p className="agent-model-note">{budgetRemaining === null ? "当前未设额度上限" : "当前可用额度 " + money(budgetRemaining)}</p> : null}
-    {ready && startable ? <p className="agent-model-note">确认后锁定本次输入，意见留给下一版。</p> : null}
+    {blockingRun ? <p className="agent-model-note" role="status">同一作品的「{blockingRun.title}」（{RUN_STATE_LABEL[blockingRun.state]}）结束后，才能确认这份提案。</p> : null}
+    {startable ? <p className="agent-model-note">确认后锁定本次输入，意见留给下一版。</p> : null}
     {quoteExpired ? <p className="agent-model-note agent-flow-quote-expired" role="status">实时报价已过期，请刷新实时报价后再确认制作。</p> : null}
     {ready && !startable && !quoteExpired && proposal.acceptanceBlocker ? <p className="agent-model-note" role="status">{proposal.acceptanceBlocker.message}</p> : null}
     {hasDisabledBoundModel && !ready && canEditModels ? (
@@ -1094,7 +1099,7 @@ export const ProposalCard = memo(function ProposalCard({
       {showPrimaryButton ? (
         <button
           type="button"
-          disabled={!ready || !startable || !onAccept || busy || rebinding}
+          disabled={!startable || !onAccept || busy}
           onClick={() => onAccept?.(proposal)}
           title={!onAccept ? "制作能力尚未接入" : undefined}
         >
@@ -1111,7 +1116,7 @@ export const ProposalCard = memo(function ProposalCard({
           {rebinding ? "正在刷新报价…" : "刷新实时报价"}
         </button>
       ) : null}
-      {proposal.acceptedRunId && onOpenRun ? <button type="button" onClick={() => onOpenRun(proposal.acceptedRunId!)}>查看制作记录</button> : null}
+      {recordId && onOpenRun ? <button type="button" onClick={() => onOpenRun(recordId)}>查看制作记录</button> : null}
       {(ready || (canEditModels && !expired)) && onReply ? <button type="button" onClick={() => onReply(proposal)}>回复这份提案</button> : null}
     </div>
   </div>;

@@ -187,7 +187,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
     });
     expect(resolveModule).toBeDefined();
     expect(screen.getByRole("tablist", { name: "模型用途" })).toBeVisible();
-    expect(screen.getByText("GPT-5.4")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "GPT-5.4" })).toBeVisible();
     expect(modelGets).toBe(1);
     expect(document.activeElement).toBe(backButton);
 
@@ -224,7 +224,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1800);
     });
-    expect(screen.getByText("GPT-5.4 延迟抵达")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "GPT-5.4 延迟抵达" })).toBeVisible();
   });
 
   it("模块加载失败（FrameSettings 与 WorkLibrary）：展示错误、返回对话与重试，清槽后重试恢复", async () => {
@@ -258,7 +258,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
     expect(within(alert).getByRole("button", { name: "回到原对话" })).toBeVisible();
 
     await userEvent.click(within(alert).getByRole("button", { name: "重试加载" }));
-    expect(await screen.findByText("GPT-5.4")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "GPT-5.4" })).toBeVisible();
     expect(settingsAttempts).toBe(2);
 
     // 切到作品库并验证 WorkLibrary 模块失败与重试恢复
@@ -305,7 +305,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
     const modelCallsBeforeRetry = modelCalls;
     failModels = false;
     await userEvent.click(within(modelAlert).getByRole("button", { name: "重新读取" }));
-    expect(await screen.findByText("GPT-5.4 恢复成功")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "GPT-5.4 恢复成功" })).toBeVisible();
     expect(modelCalls).toBe(modelCallsBeforeRetry + 1);
 
     host.setPage("services");
@@ -379,7 +379,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
     });
 
     // 仅最后选中的模型配置页可见；服务页与 Skill 页均保持 hidden
-    expect(await screen.findByText("GPT-5.4")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "GPT-5.4" })).toBeVisible();
     expect(screen.getByRole("tablist", { name: "模型用途" })).toBeVisible();
     expect(screen.queryByRole("tablist", { name: "服务类型" })).toBeNull();
     expect(screen.queryByRole("button", { name: "安装 Skill" })).toBeNull();
@@ -481,7 +481,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
         onCatalogRefresh={async () => {}}
       />,
     );
-    expect(await screen.findByText("旧模型 v1")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "旧模型 v1" })).toBeVisible();
 
     // 切离模型页并标记失效，再切回启动慢读 #2
     panel.rerender(
@@ -494,7 +494,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
     await waitFor(() => expect(reads).toBe(2));
 
     // 在慢读 #2 尚未返回时打开编辑弹窗并保存 -> 触发第 3 次读取拿到 v2
-    await userEvent.click(screen.getByRole("button", { name: "连接配置" }));
+    await userEvent.click(screen.getByRole("button", { name: "编辑所选连接" }));
     const dialog = screen.getByRole("dialog", { name: "连接配置" });
     const nameInput = within(dialog).getByLabelText("连接名称");
     await userEvent.clear(nameInput);
@@ -512,14 +512,14 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
 
     // 保存并获取 v2
     await userEvent.click(within(screen.getByRole("dialog", { name: "连接配置" })).getByRole("button", { name: "保存" }));
-    expect(await screen.findByText("新模型 v2")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "新模型 v2" })).toBeVisible();
 
     // 此时迟到的慢读 #2 返回旧数据 v1，绝不能覆盖已显示的 v2
     await act(async () => {
       resolveStaleRead(Response.json(makeModelSettings(1, "旧模型 v1")));
       await Promise.resolve();
     });
-    expect(screen.getByText("新模型 v2")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "新模型 v2" })).toBeVisible();
     expect(screen.queryByText("旧模型 v1")).toBeNull();
     void resolveSlowFirst;
     void resolveFirst;
@@ -549,7 +549,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
         onCatalogRefresh={async () => {}}
       />,
     );
-    expect(await screen.findByText("账号一模型")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "账号一模型" })).toBeVisible();
 
     // 换账号：清空前序组件状态并重新读取账号二
     currentOwner = "admin-2";
@@ -563,7 +563,7 @@ describe("S1 设置页即时外壳、延迟矩阵、失败恢复与去重", () =
         onCatalogRefresh={async () => {}}
       />,
     );
-    expect(await screen.findByText("账号二模型")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "账号二模型" })).toBeVisible();
     expect(screen.queryByText("账号一模型")).toBeNull();
 
     // 降权为 creator：管理面板彻底卸载，零管理请求

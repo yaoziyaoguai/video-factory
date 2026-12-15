@@ -1135,6 +1135,15 @@ export function flowVideoValidator(profile: FlowVideoProfile): NonNullable<Quote
     if (op.kind !== "video") throw new AgentError("CAPABILITY_UNAVAILABLE", "该目录条目只支持 video 操作。");
     if (op.maxCreateAttempts !== 1) throw new AgentError("INVALID_INPUT", "Flow 视频通道每个操作只允许一次创建尝试。");
     const withImages = validateVideoImages(profile.modelId, op, inputs, context);
+    if (
+      op.inputs.some(ref => ref.kind === "blob" || ref.kind === "operation_output")
+      || inputs?.some(fact => fact.kind === "blob" || fact.kind === "operation_output" || (fact.kind === "artifact_revision" && fact.content.format === "media"))
+    ) {
+      throw new AgentError(
+        "CAPABILITY_UNAVAILABLE",
+        "Flow 视频通道当前仅支持纯文本生视频，暂不支持首尾帧或人物/场景参考图；已拒绝丢图降级，请改用支持参考图的视频型号。",
+      );
+    }
     if (!withImages) requireSingleTextInput(op, inputs);
     const p = op.parameters;
     if (p.durationSeconds !== profile.video.durationSecondsMin) {
@@ -1196,7 +1205,7 @@ export function flowMusicCatalogEntry(profile: FlowMusicProfile, binding: ModelB
 export function flowVideoModelView(profile: FlowVideoProfile, binding: ModelBinding, displayName: string): Bootstrap["models"][number] {
   return {
     binding, name: displayName, kind: "video",
-    features: ["云端浏览器", "文生/图生视频", `${profile.video.durationSecondsMin}s`, "720p", "flow_video_credits"],
+    features: ["云端浏览器", "文生视频", `${profile.video.durationSecondsMin}s`, "720p", "flow_video_credits"],
     availability: "configured",
     verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；准备提案时向真实官方页面实时核价（flow_video_credits），不使用静态假报价或公开计费 API，人民币 API 费用 ¥0.00。",
     isDefault: false,

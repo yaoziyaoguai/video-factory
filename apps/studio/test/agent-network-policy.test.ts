@@ -1,8 +1,20 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
+import type { ProviderConnection } from "../src/shared/agent/generated/contracts.js";
+import { openAgentDatabase } from "../src/server/agent/db.js";
 import { AgentError } from "../src/server/agent/errors.js";
+import { ImageGenerationPort } from "../src/server/agent/image-generation.js";
+import { imageBinding, openaiImageProfile } from "../src/server/agent/media-config.js";
+import { downloadToFile } from "../src/server/agent/media-port-support.js";
 import { NewsNowClient } from "../src/server/agent/newsnow-client.js";
+import { ProductionBlobs } from "../src/server/agent/production-blobs.js";
+import { probeAccountModels, readProviderDirectory } from "../src/server/agent/provider-directory.js";
+import { issueSubmitPermit } from "../src/server/agent/submit-permit.js";
 import {
   assertPublicEndpointLiteral,
   assertPublicResolvedHost,
@@ -173,4 +185,248 @@ test("C1 验收：授权 origin 经隔离榜单服务取到已知数据，未列
   const other = { ...config, endpoint: `http://127.0.0.1:${(server.address() as { port: number }).port + 1}` };
   await assert.rejects(new NewsNowClient(other).readSources(["known"], 5),
     (error: unknown) => error instanceof AgentError && error.code === "FORBIDDEN", "未列出的地址维持私网拒绝");
+});
+
+// 1x1 合法 PNG（用于离线验证 ImageGenerationPort 真实 pinned dispatcher 请求后完整解码落盘）
+const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+test("Node 22.23.1 同源 undici.fetch + undici.Agent 离线回归：目录、成片重定向下载、图片生成与 NewsNow 均真实固定 IP 连通 200", async t => {
+  const prevDev = process.env.STUDIO_DEV;
+  const prevNewsNow = process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+  const prevOrigins = process.env.NEWSNOW_ALLOWED_ORIGINS;
+  const prevHttpProxy = process.env.HTTP_PROXY;
+  const prevHttpsProxy = process.env.HTTPS_PROXY;
+  const prevLowerHttp = process.env.http_proxy;
+  const prevLowerHttps = process.env.https_proxy;
+  delete process.env.STUDIO_DEV;
+  delete process.env.NEWSNOW_ALLOW_PRIVATE_NETWORK;
+  delete process.env.NEWSNOW_ALLOWED_ORIGINS;
+  delete process.env.HTTP_PROXY;
+  delete process.env.HTTPS_PROXY;
+  delete process.env.http_proxy;
+  delete process.env.https_proxy;
+  t.after(() => {
+    const restore = (k: string, v: string | undefined) => {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    };
+    restore("STUDIO_DEV", prevDev);
+    restore("NEWSNOW_ALLOW_PRIVATE_NETWORK", prevNewsNow);
+    restore("NEWSNOW_ALLOWED_ORIGINS", prevOrigins);
+    restore("HTTP_PROXY", prevHttpProxy);
+    restore("HTTPS_PROXY", prevHttpsProxy);
+    restore("http_proxy", prevLowerHttp);
+    restore("https_proxy", prevLowerHttps);
+  });
+
+  const mediaBytes = Buffer.from("offline-pinned-video-payload");
+  const seenPaths: string[] = [];
+  const server = createServer((req, res) => {
+    const u = new URL(req.url!, "http://pinned.example.test");
+    seenPaths.push(u.pathname);
+    if (u.pathname === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "gpt-5.4" }] }));
+      return;
+    }
+    if (u.pathname === "/cdn/start") {
+      res.writeHead(302, { location: `http://edge.example.test:${(server.address() as { port: number }).port}/cdn/final.mp4` });
+      res.end();
+      return;
+    }
+    if (u.pathname === "/cdn/final.mp4") {
+      res.writeHead(200, { "content-type": "video/mp4", "content-length": String(mediaBytes.length) });
+      res.end(mediaBytes);
+      return;
+    }
+    if (u.pathname === "/v1/images/generations") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ b64_json: TINY_PNG_B64 }] }));
+      return;
+    }
+    if (u.pathname === "/api/s") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        status: "success",
+        id: u.searchParams.get("id"),
+        updatedTime: Date.UTC(2026, 11, 15, 6, 0, 0),
+        items: [{ id: "n1", title: "离线同源榜单验证", url: "https://example.test/n1", pubDate: "2026-12-15T06:00:00Z" }],
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const port = (server.address() as { port: number }).port;
+
+  // 仅允许 *.example.test:<port>，亲自执行 opts.lookup 断言生产 Agent 固定的公网 IP，再改连 127.0.0.1；未知调用签名一律拒绝。
+  const pinnedIp = "93.184.216.34";
+  const connectedHosts: string[] = [];
+  const origConnect = net.Socket.prototype.connect;
+  t.mock.method(net.Socket.prototype, "connect", function (this: net.Socket, ...args: unknown[]) {
+    const first = args[0];
+    const isNormalizedTuple = Array.isArray(first) && typeof first[0] === "object" && first[0] !== null;
+    if (!(isNormalizedTuple || (typeof first === "object" && first !== null && !Array.isArray(first)))) {
+      throw new Error(`禁止测试外连未知签名：${JSON.stringify(args)}`);
+    }
+    const opts = (isNormalizedTuple ? first[0] : first) as net.TcpSocketConnectOpts;
+    const cb = (isNormalizedTuple ? first[1] : args[1]) as (() => void) | undefined;
+    if (typeof opts.host !== "string" || !opts.host.endsWith(".example.test") || Number(opts.port) !== port) {
+      throw new Error(`禁止测试外连未授权目标：${String(opts.host)}:${String(opts.port)}`);
+    }
+    if (typeof opts.lookup !== "function") {
+      throw new Error(`缺少固定 DNS lookup：${opts.host}:${opts.port}`);
+    }
+    let pinnedAddresses: { address: string; family: number }[] | null = null;
+    let lookupErr: NodeJS.ErrnoException | null = null;
+    opts.lookup(opts.host, { all: true }, (err, result) => {
+      lookupErr = err;
+      pinnedAddresses = Array.isArray(result)
+        ? result
+        : typeof result === "string"
+          ? [{ address: result, family: 4 }]
+          : null;
+    });
+    assert.equal(lookupErr, null);
+    assert.deepEqual(pinnedAddresses, [{ address: pinnedIp, family: 4 }], "Agent.connect.lookup 必须固定返回已核验公网 IP");
+    connectedHosts.push(`${opts.host}->${pinnedIp}:${port}`);
+    const { lookup: _stripPinnedLookup, ...loopbackOpts } = opts;
+    return (origConnect as unknown as (this: net.Socket, o: net.TcpSocketConnectOpts, l?: () => void) => net.Socket)
+      .call(this, { ...loopbackOpts, host: "127.0.0.1", port }, cb);
+  });
+
+  const publicResolver: HostResolver = async () => [{ address: pinnedIp, family: 4 }];
+  const dir = await mkdtemp(path.join(tmpdir(), "pinned-undici-node22-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1) 供应商 /models 目录与探活（使用默认生产 fetch，不传替身）
+  const conn: ProviderConnection = {
+    id: "conn-openai-pinned",
+    name: "OpenAI",
+    protocol: "openai",
+    baseUrl: `http://api.example.test:${port}/v1`,
+    apiKey: "sk-offline-fixture-key",
+    credentialConfigured: true,
+    enabled: true,
+    models: [],
+  };
+  const directory = await readProviderDirectory(conn, fetch, publicResolver);
+  assert.equal(directory.models.length, 1);
+  assert.equal(directory.models[0]!.id, "gpt-5.4");
+  const probed = await probeAccountModels(conn, fetch, publicResolver);
+  assert.ok(Number.isFinite(Date.parse(probed.checkedAt)));
+
+  // 2) 成片下载（含 302 跨域名跳转，两跳均走真实 undici.fetch + undici.Agent 固定公网 IP）
+  const downloadedFile = path.join(dir, "video.mp4");
+  await downloadToFile(
+    fetch,
+    new URL(`http://cdn.example.test:${port}/cdn/start`),
+    path.join(dir, "attempt-dl"),
+    downloadedFile,
+    { resolveHost: publicResolver },
+  );
+  assert.deepEqual(await readFile(downloadedFile), mediaBytes);
+
+  // 3) 图片生成端口（默认生产 fetch + 真实 pinned dispatcher；1x1 画幅不匹配冻结尺寸会落 nonCompliant，证明 HTTP 200 JSON 完整取回）
+  const db = openAgentDatabase(dir);
+  t.after(() => db.close());
+  const blobs = new ProductionBlobs(db, dir, () => "2026-12-15T06:00:00.000Z");
+  const imgProfile = openaiImageProfile("gpt-image-2.5-flare", `http://img.example.test:${port}/v1`);
+  const binding = imageBinding(imgProfile, "conn-img-pinned");
+  const op: Extract<import("../src/shared/agent/generated/contracts.js").OperationSpec, { kind: "image" }> = {
+    operationId: "op-img-1",
+    outputSlot: "img",
+    kind: "image",
+    model: binding,
+    inputs: [{ kind: "text", text: "minimal dot" }],
+    maxCreateAttempts: 1,
+    quotePerAttempt: { currency: "CNY", amountMinor: 13 },
+    priceKind: "estimate",
+    parameters: { aspectRatio: "16:9", resolution: "1536x864" },
+  };
+  db.prepare("INSERT INTO conversations(id,owner_id,title,created_seq,pi_session_id,created_at,updated_at) VALUES('c1','o1','t',1,'pi1','2026-12-15T06:00:00.000Z','2026-12-15T06:00:00.000Z')").run();
+  db.prepare("INSERT INTO works(id,owner_id,conversation_id) VALUES('w1','o1','c1')").run();
+  db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES('s1','{}','d1','2026-12-15T06:00:00.000Z')").run();
+  db.prepare("INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,created_seq,created_at,updated_at) VALUES('p1','c1','o1','d1','{}','accepted','p','2026-12-16T00:00:00.000Z',1,'2026-12-15T06:00:00.000Z','2026-12-15T06:00:00.000Z')").run();
+  db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,title,state,created_seq,created_at,updated_at) VALUES('r1','o1','c1','w1','s1','p1','t','running',1,'2026-12-15T06:00:00.000Z','2026-12-15T06:00:00.000Z')").run();
+  db.prepare("INSERT INTO production_operations(run_id,id,spec_json,state) VALUES('r1','op-img-1',?,'running')").run(JSON.stringify(op));
+  db.prepare("INSERT INTO production_attempts(id,run_id,operation_id,ordinal,request_identity,phase,state,reserve_minor) VALUES('att-img-1','r1','op-img-1',1,'req-id-1','submit_started','running',0)").run();
+
+  const imgPort = new ImageGenerationPort(db, blobs, () => "2026-12-15T06:00:00.000Z", {
+    resolve: () => ({ profile: imgProfile, apiKey: "sk-offline-fixture-key" }),
+    workRoot: path.join(dir, "img-work"),
+    resolveHost: publicResolver,
+  });
+  const imgObs = await imgPort.submit(
+    { runId: "r1", snapshotId: "s1", operationId: "op-img-1", attemptId: "att-img-1", requestIdentity: "req-id-1", operation: op, resolvedInputs: [] },
+    issueSubmitPermit("att-img-1", 1),
+  );
+  assert.equal(imgObs.state, "failed");
+  assert.match(imgObs.message ?? "", /1x1 与冻结参数 1536x864 不符/, "应完整走通同模块 undici POST 200 并进入图像尺寸校验，而非连接前 UND_ERR_INVALID_ARG");
+
+  // 4) NewsNow 榜单读取（默认生产 fetch + 真实 pinned dispatcher）
+  const newsClient = new NewsNowClient(
+    { enabled: true, endpoint: `http://news.example.test:${port}`, sourceIds: ["weibo"], topics: [] },
+    fetch,
+    publicResolver,
+  );
+  const [snap] = await newsClient.readSources(["weibo"], 5);
+  assert.equal(snap!.status, "success");
+  assert.equal(snap!.items[0]!.title, "离线同源榜单验证");
+
+  assert.ok(connectedHosts.length >= 4, "四条链路均须经已核验固定 IP 建立连接");
+  assert.ok(connectedHosts.every(h => h.endsWith(`->${pinnedIp}:${port}`)), `所有连接目标必须锁定已核验 IP：${connectedHosts.join(",")}`);
+  assert.deepEqual(seenPaths, ["/v1/models", "/v1/models", "/cdn/start", "/cdn/final.mp4", "/v1/images/generations", "/api/s"]);
+});
+
+test("供应商目录错误分类：精确区分 401 密钥拒绝、403 权限、404 路径、5xx 服务、非 JSON、DNS、超时与传输异常，通用失败绝不提示 Key 失效", async () => {
+  const conn: ProviderConnection = {
+    id: "conn-err-classify",
+    name: "OpenAI",
+    protocol: "openai",
+    baseUrl: "https://api.example.test/v1",
+    apiKey: "sk-offline-test",
+    credentialConfigured: true,
+    enabled: true,
+    models: [],
+  };
+  const pubHost: HostResolver = async () => [{ address: "93.184.216.34", family: 4 }];
+
+  // 仅 HTTP 401 提示核对 API Key，且保持 TEMPORARILY_UNAVAILABLE（不发 401 以免把工作台会话登出）
+  await assert.rejects(
+    readProviderDirectory(conn, async () => new Response("unauthorized", { status: 401 }), pubHost),
+    (err: unknown) => err instanceof AgentError
+      && err.code === "TEMPORARILY_UNAVAILABLE"
+      && err.retryAction === "none"
+      && /HTTP 401/.test(err.message)
+      && /API Key|密钥/.test(err.message),
+  );
+
+  // 403 / 404 / 429 / 503 / 非 JSON / DNS / 超时 / 网络传输异常：一律不归因 Key 失效
+  const nonKeyCases: Array<[string, typeof fetch, RegExp]> = [
+    ["403", async () => new Response("forbidden", { status: 403 }), /无权.*HTTP 403/],
+    ["404", async () => new Response("not found", { status: 404 }), /未找到型号目录端点.*HTTP 404/],
+    ["429", async () => new Response("rate limit", { status: 429 }), /限流.*HTTP 429/],
+    ["503", async () => new Response("unavailable", { status: 503 }), /暂未返回型号列表（HTTP 503）/],
+    ["bad-json", async () => new Response("<html>502 Bad Gateway</html>", { status: 200 }), /不是有效 JSON/],
+    ["dns-cause", async () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND" }) }); }, /无法解析供应商域名/],
+    ["timeout", async () => { throw new DOMException("timed out", "TimeoutError"); }, /超时/],
+    ["connect-timeout-cause", async () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }) }); }, /超时/],
+    ["transport", async () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) }); }, /网络或传输异常/],
+  ];
+
+  for (const [label, mockFetch, expectedPattern] of nonKeyCases) {
+    await assert.rejects(
+      readProviderDirectory(conn, mockFetch, pubHost),
+      (err: unknown) => {
+        assert.ok(err instanceof AgentError, label);
+        assert.equal(err.code, "TEMPORARILY_UNAVAILABLE", label);
+        assert.match(err.message, expectedPattern, label);
+        assert.doesNotMatch(err.message, /Key|密钥/i, `${label} 不应误导用户检查或更换 API Key：${err.message}`);
+        return true;
+      },
+    );
+  }
 });

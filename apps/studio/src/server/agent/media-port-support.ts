@@ -130,12 +130,10 @@ export async function downloadToFile(fetchImpl: typeof fetch, url: URL, attemptD
     const fetchPinned = async (targetUrl: URL): Promise<Response> => {
       const pinned = await openPinnedPublicDispatcher(targetUrl, fetchImpl, { resolveHost: options.resolveHost });
       pinnedClosers.push(pinned.close);
-      const init = {
+      return pinned.request(targetUrl, {
         signal: controller.signal,
-        redirect: "manual" as const,
-        ...(pinned.dispatcher ? { dispatcher: pinned.dispatcher } : {}),
-      };
-      return fetchImpl(targetUrl, init);
+        redirect: "manual",
+      });
     };
     let current = url;
     // 首跳与每次 3xx 跳转统一过安全边界并固定已核验 IP，防止被控或自定义供应商直接返回内网/云元数据地址或 DNS 重绑定。

@@ -22,7 +22,7 @@
 
 **认可草稿只保留选中的版本。** 新生成图片、视频、音乐或配音前，工作台会列出模型、数量和费用条件。可以按镜头换模型，再决定是否授权制作。满意后定稿入库，日后可在新对话中复用。
 
-[模型配置](docs/guides/workbench.md#多作品与模型池) · [审片与导出](docs/guides/workbench.md#审片作品库与专业交付) · [作品取帧](docs/guides/workbench.md#它能做什么)
+[模型配置](docs/guides/workbench.md#多作品与模型配置) · [审片与导出](docs/guides/workbench.md#审片作品库与专业交付) · [作品取帧](docs/guides/workbench.md#它能做什么)
 
 ## 自动剪辑
 
@@ -126,7 +126,9 @@ STUDIO_PORT=4478 STUDIO_DEV=1 \
 npm run studio:start
 ```
 
-打开[本机工作台](http://127.0.0.1:4478/agent)。在「模型配置」添加文本连接并选定当前模型，按需启用图片、视频、音乐和配音。开发入口仅供本机使用。
+打开[本机工作台](http://127.0.0.1:4478/agent)。开发入口仅供本机使用。进入「模型配置」，在「连接管理」里添加或编辑供应商连接，再为需要的用途各选一个默认型号。
+
+临时换文本模型可以直接说「这次用 Gemini 4 Carbon 写片头」。说「后面用 Astra」会沿用到当前对话结束，发「恢复默认」可随时换回。示例中的型号需由你的连接支持。指定视频或配音型号时，在制作提案中核对型号、费用和素材后确认。
 
 上面的命令启动工作台。运行代码动画还需配置[创作宿主](docs/guides/deployment.md#创作宿主服务与稳定工作卷)，口播自动转写依赖[离线识音环境](docs/guides/deployment.md#字幕转录与工程导出)。
 
@@ -138,7 +140,7 @@ npm run studio:start
 | Flow 视频 | 以网页当次报价和产出份数确认视频积分。 |
 | Flow Music | 音乐积分单独记录。若未标价，需核实会员与余额并明确接受未知扣点。余额差不能代替逐笔账单。 |
 
-[模型设置](docs/guides/workbench.md#媒体模型池默认值与制作前确认) · [Colab 部署](docs/guides/deployment.md#google-colabltx-25可选视频通道) · [Flow 登录与维护](docker/flow-browser.md)
+[模型设置](docs/guides/workbench.md#默认模型与制作前确认) · [Colab 部署](docs/guides/deployment.md#google-colabltx-25可选视频通道) · [Flow 登录与维护](docker/flow-browser.md)
 
 ## 部署与验证
 

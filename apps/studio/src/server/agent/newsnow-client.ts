@@ -40,13 +40,12 @@ export class NewsNowClient {
       const allowPrivate = newsNowOriginAllowed(target) || privateNetworkAllowed();
       const pinned = await openPinnedPublicDispatcher(target, this.fetchImpl, { resolveHost: this.resolveHost, allowPrivate });
       closePinned = pinned.close;
-      const init = {
+      const init: RequestInit = {
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        redirect: "manual" as const,
+        redirect: "manual",
         headers: { accept: "application/json" },
-        ...(pinned.dispatcher ? { dispatcher: pinned.dispatcher } : {}),
       };
-      const response = await this.fetchImpl(`${this.config.endpoint}/api/s?id=${encodeURIComponent(sourceId)}`, init);
+      const response = await pinned.request(`${this.config.endpoint}/api/s?id=${encodeURIComponent(sourceId)}`, init);
       if (!response.ok) {
         return unavailable(sourceId, `来源返回 HTTP ${response.status}。`);
       }

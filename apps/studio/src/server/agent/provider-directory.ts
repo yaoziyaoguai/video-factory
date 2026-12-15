@@ -63,6 +63,60 @@ export async function readProviderDirectory(connection: ProviderConnection, fetc
   return { models: [...models.values()], hasMore: payload.has_more ?? false, syncedAt: new Date().toISOString() };
 }
 
+const DNS_ERROR_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_NODATA"]);
+const TIMEOUT_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+function extractTransportCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const direct = (error as { code?: unknown }).code;
+  if (typeof direct === "string" && direct) return direct;
+  const cause = (error as { cause?: unknown }).cause;
+  if (typeof cause === "object" && cause !== null) {
+    const causeCode = (cause as { code?: unknown }).code;
+    if (typeof causeCode === "string" && causeCode) return causeCode;
+  }
+  return undefined;
+}
+
+function directoryHttpError(status: number): AgentError {
+  if (status === 401) {
+    return new AgentError(
+      "TEMPORARILY_UNAVAILABLE",
+      "供应商拒绝了当前 API Key（HTTP 401），请核对密钥是否正确或仍在有效期内；已选型号未改动。",
+      { retryAction: "none" },
+    );
+  }
+  if (status === 403) {
+    return new AgentError(
+      "TEMPORARILY_UNAVAILABLE",
+      "当前凭证无权读取型号目录（HTTP 403），请核对账号或项目的目录访问权限；已选型号未改动。",
+      { retryAction: "none" },
+    );
+  }
+  if (status === 404) {
+    return new AgentError(
+      "TEMPORARILY_UNAVAILABLE",
+      "未找到型号目录端点（HTTP 404），请核对接口根地址是否包含多余或缺失路径；已选型号未改动。",
+      { retryAction: "none" },
+    );
+  }
+  if (status === 429) {
+    return new AgentError(
+      "TEMPORARILY_UNAVAILABLE",
+      "供应商型号目录请求触发限流（HTTP 429），请稍后重试；已选型号未改动。",
+    );
+  }
+  return new AgentError(
+    "TEMPORARILY_UNAVAILABLE",
+    `供应商暂未返回型号列表（HTTP ${status}），请检查网络或服务状态后重试；已选型号未改动。`,
+  );
+}
+
 async function fetchAccountModels(connection: ProviderConnection, fetcher: typeof fetch, probe: boolean, resolveHost?: HostResolver) {
   if (!providerAdapters[connection.protocol].accountDirectory) throw new AgentError("CAPABILITY_UNAVAILABLE", "此供应商未提供已接入的账户型号探测接口。");
   let payload: unknown;
@@ -77,28 +131,61 @@ async function fetchAccountModels(connection: ProviderConnection, fetcher: typeo
     const headers: Record<string, string> = anthropic
       ? { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01" }
       : { authorization: `Bearer ${connection.apiKey}` };
-    const init = {
+    const response = await pinned.request(url.href, {
       headers,
-      redirect: "error" as const, signal: AbortSignal.timeout(15_000),
-      ...(pinned.dispatcher ? { dispatcher: pinned.dispatcher } : {}),
-    };
-    const response = await fetcher(url.href, init);
-    if (!response.ok) throw new AgentError("TEMPORARILY_UNAVAILABLE", `供应商未返回型号列表（HTTP ${response.status}），请检查连接后重试。`);
-    payload = await response.json();
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw directoryHttpError(response.status);
+    try {
+      payload = await response.json();
+    } catch (parseError) {
+      if (parseError instanceof SyntaxError) {
+        throw new AgentError(
+          "TEMPORARILY_UNAVAILABLE",
+          "供应商型号目录返回的响应不是有效 JSON，请核对接口地址是否正确；已选型号未改动。",
+          { retryAction: "none" },
+        );
+      }
+      throw parseError;
+    }
   } catch (error) {
     if (error instanceof AgentError) throw error;
-    const code = (error as NodeJS.ErrnoException).code;
-    const dnsFailure = typeof code === "string" && ["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_NODATA"].includes(code);
-    if (!(error instanceof TypeError || error instanceof SyntaxError || error instanceof DOMException || dnsFailure)) throw error;
-    throw new AgentError("TEMPORARILY_UNAVAILABLE", "同步型号失败，请检查地址与 Key；已选型号未改动。");
+    const code = extractTransportCode(error);
+    if (code && DNS_ERROR_CODES.has(code)) {
+      throw new AgentError("TEMPORARILY_UNAVAILABLE", "无法解析供应商域名，请核对接口地址或 DNS/网络设置；已选型号未改动。");
+    }
+    const errName = error instanceof Error ? error.name : "";
+    if (
+      (code && TIMEOUT_ERROR_CODES.has(code))
+      || errName === "TimeoutError"
+      || errName === "AbortError"
+      || error instanceof DOMException
+    ) {
+      throw new AgentError("TEMPORARILY_UNAVAILABLE", "拉取供应商型号目录超时，请检查网络连接或代理配置后重试；已选型号未改动。");
+    }
+    if (error instanceof SyntaxError) {
+      throw new AgentError(
+        "TEMPORARILY_UNAVAILABLE",
+        "供应商型号目录返回的响应不是有效 JSON，请核对接口地址是否正确；已选型号未改动。",
+        { retryAction: "none" },
+      );
+    }
+    const isKnownTransportError = error instanceof TypeError
+      || (typeof code === "string" && (code.startsWith("UND_ERR_") || code.startsWith("ECONN") || code.startsWith("ERR_TLS_") || code.startsWith("CERT_") || code === "ENETUNREACH" || code === "EHOSTUNREACH"));
+    if (!isKnownTransportError) throw error;
+    throw new AgentError(
+      "TEMPORARILY_UNAVAILABLE",
+      "无法连接供应商型号目录（网络或传输异常），请检查接口地址、网络或代理配置；已选型号未改动。",
+    );
   } finally {
     await closePinned?.();
   }
-  if (!validatePage(payload)) throw new AgentError("TEMPORARILY_UNAVAILABLE", "供应商的型号列表格式不受支持；已选型号未改动。");
+  if (!validatePage(payload)) throw new AgentError("TEMPORARILY_UNAVAILABLE", "供应商的型号列表格式不受支持；已选型号未改动。", { retryAction: "none" });
   return payload;
 }
 
-export async function probeAccountModels(connection: ProviderConnection, fetcher: typeof fetch, resolveHost?: HostResolver) {
+export async function probeAccountModels(connection: ProviderConnection, fetcher: typeof fetch = fetch, resolveHost?: HostResolver) {
   await fetchAccountModels(connection, fetcher, true, resolveHost);
   return { checkedAt: new Date().toISOString() };
 }

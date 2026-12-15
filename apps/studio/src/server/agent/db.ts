@@ -988,6 +988,10 @@ export const MIGRATIONS: readonly {
     `CREATE TABLE edit_speech(owner_id TEXT NOT NULL,conversation_id TEXT NOT NULL REFERENCES conversations(id),
       key TEXT NOT NULL, timing_json TEXT NOT NULL, PRIMARY KEY(owner_id,conversation_id,key))`,
   ] },
+  { version: 42, statements: [
+    // 仅记录对话的型号选择。每条请求仍单独冻结当时可执行的版本。
+    "ALTER TABLE conversations ADD COLUMN text_model_choice_json TEXT",
+  ] },
 ];
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {

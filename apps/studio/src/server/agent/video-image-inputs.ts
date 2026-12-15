@@ -39,7 +39,6 @@ const profiles = {
   },
   wan: { minSide: 240, maxSide: 8000, maxAspect: 8, maxBytes: 20_000_000, refs: 10, lastOnly: false, bodyLimit: null },
   colab: { minSide: 256, maxSide: 6000, maxAspect: 2.5, maxBytes: 30_000_000, refs: 0, lastOnly: false, bodyLimit: null },
-  flow: { minSide: 256, maxSide: 6000, maxAspect: 2.5, maxBytes: 20_000_000, refs: 3, lastOnly: false, bodyLimit: null },
 } as const;
 const supported = new Map<string, keyof typeof profiles>([
   ["doubao-seedance-2-5-260628", "ark"],
@@ -48,7 +47,6 @@ const supported = new Map<string, keyof typeof profiles>([
   ["wan3.0-video", "wan"],
   ["wan3.0-video-prime", "wan"],
   ["Lightricks/LTX-2.5-distilled", "colab"],
-  ["omni-flash-1.2", "flow"],
 ]);
 export function videoImageFeatures(model: string): string[] {
   const provider = supported.get(model);
@@ -105,8 +103,14 @@ export function validateVideoImages(
   const slots = videoImageSlots(op.parameters);
   if (!slots.length) return false;
   const provider = supported.get(modelId);
-  if (!provider)
-    throw new AgentError("CAPABILITY_UNAVAILABLE", "当前视频型号只支持文字输入，请选择支持图生视频的型号。");
+  if (!provider) {
+    throw new AgentError(
+      "CAPABILITY_UNAVAILABLE",
+      modelId === "omni-flash-1.2"
+        ? "Flow 视频通道当前仅支持纯文本生视频，暂不支持首尾帧或人物/场景参考图；已拒绝丢图降级，请改用支持参考图的视频型号。"
+        : "当前视频型号只支持文字输入，请选择支持图生视频的型号。",
+    );
+  }
   const p = op.parameters,
     profile = profiles[provider];
   const indexes = new Set(slots.map((x) => x.slot));

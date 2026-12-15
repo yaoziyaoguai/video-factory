@@ -1,6 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { Agent } from "undici";
+import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
 import { AgentError } from "./errors.js";
 
 // 对外 HTTP 出网的私网边界：
@@ -182,21 +182,45 @@ function envProxyApplies(url: URL, environment: NodeJS.ProcessEnv = process.env)
     });
 }
 
+export interface PinnedPublicTransport {
+  /** 与当前 dispatcher 同模块配对的请求函数；注入测试替身时保持调用原替身且不塞入跨模块 dispatcher。 */
+  request: (input: string | URL, init?: RequestInit) => Promise<Response>;
+  dispatcher?: Agent;
+  close: () => Promise<void>;
+}
+
 /**
- * 核验目标地址不落入私网，并在直连真实 fetch 时固定已核验的 DNS 解析结果，消除校验与连接之间的 DNS Rebinding 窗口。
- * 若运维配置了出网代理（HTTP(S)_PROXY）且目标未命中 NO_PROXY，则保留全局代理分发器，不绕开代理。
+ * 核验目标地址不落入私网，并在直连真实生产请求时使用同模块 `undici.fetch` + `undici.Agent` 固定已核验的 DNS 解析结果，
+ * 既消除校验与连接之间的 DNS Rebinding 窗口，又避免 Node 内置 `globalThis.fetch` 与项目 `undici` 跨大版本混配失败。
+ * 若运维配置了出网代理（HTTP(S)_PROXY）且目标未命中 NO_PROXY，则沿用同模块全局代理分发器，不绕开代理。
  */
 export async function openPinnedPublicDispatcher(
   url: URL,
-  fetchImpl: typeof fetch,
+  fetchImpl: typeof fetch = fetch,
   options: { resolveHost?: HostResolver | undefined; allowPrivate?: boolean | undefined } = {},
-): Promise<{ dispatcher?: Agent; close: () => Promise<void> }> {
+): Promise<PinnedPublicTransport> {
+  const isProductionFetch = fetchImpl === fetch || (fetchImpl as unknown) === undiciFetch;
   const allowPrivate = options.allowPrivate ?? devPrivateNetworkAllowed();
-  if (allowPrivate) return { close: async () => {} };
+  const makeRequest = (dispatcher?: Agent) => async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const requestUrl = input instanceof URL ? input : new URL(input);
+    if (requestUrl.origin !== url.origin) {
+      throw new AgentError("FORBIDDEN", "固定连接只允许访问已核验的目标源。");
+    }
+    if (!isProductionFetch) {
+      return fetchImpl(input, init);
+    }
+    const target = input instanceof URL ? input.href : input;
+    return undiciFetch(
+      target,
+      (dispatcher ? { ...init, dispatcher } : init) as unknown as UndiciRequestInit,
+    ) as unknown as Promise<Response>;
+  };
+
+  if (allowPrivate) return { request: makeRequest(), close: async () => {} };
   const bare = url.hostname.replace(/^\[|\]$/g, "");
-  if (fetchImpl === fetch || options.resolveHost) {
+  if (isProductionFetch || options.resolveHost) {
     const addresses = await resolvePublicHost(url.hostname, options.resolveHost, false);
-    if (fetchImpl === fetch && addresses && addresses.length > 0 && !envProxyApplies(url)) {
+    if (isProductionFetch && addresses && addresses.length > 0 && !envProxyApplies(url)) {
       const dispatcher = new Agent({
         connect: {
           lookup(_hostname, lookupOptions, callback) {
@@ -205,12 +229,12 @@ export async function openPinnedPublicDispatcher(
           },
         },
       });
-      return { dispatcher, close: () => dispatcher.destroy() };
+      return { dispatcher, request: makeRequest(dispatcher), close: () => dispatcher.destroy() };
     }
-    return { close: async () => {} };
+    return { request: makeRequest(), close: async () => {} };
   }
   if (isPrivateIpAddress(bare)) {
     throw new AgentError("FORBIDDEN", "请求目标属于内网地址，已拒绝。");
   }
-  return { close: async () => {} };
+  return { request: makeRequest(), close: async () => {} };
 }

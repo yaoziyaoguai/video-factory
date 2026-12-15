@@ -52,6 +52,8 @@ export interface AgentRuntimeOptions {
   /** 文本工厂：在已有 db 上先完成设置初始化（先于 worker 与 Pi 恢复），再返回动态目录与绑定解析。 */
   text?: {
     factory: (db: AgentDatabase) => TextChannel | Promise<TextChannel>;
+    /** 离线测试仅替换账户目录传输。 */
+    directoryFetch?: typeof fetch;
   };
   media?: {
     /** 媒体工厂：在已有 db/blobs 上先完成设置初始化（先于 worker 与 Pi 恢复），再返回执行端口与同步 current 读取函数。 */
@@ -173,6 +175,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     defaultTextBinding: textChannel?.defaultBinding
       ?? (() => options.models.find(model => model.kind === "text" && model.availability === "configured" && model.binding.modelId === options.defaultModelId)?.binding ?? null),
     ...(textChannel ? { textModels: textChannel.models } : {}),
+    ...(options.text?.directoryFetch ? { chatDirectoryFetch: options.text.directoryFetch } : {}),
     ...(channel ? { mediaModels: () => modelView, refreshMediaModels } : {}),
     ...(channel?.flowClient ? { flowClient: channel.flowClient } : {}),
     skills: () => skillPackages.summaries(),

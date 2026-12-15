@@ -6,7 +6,7 @@
 > **生命周期解耦与真实网页边界**
 > - **登录态与 Mac 完全解耦**：远端 Chromium 由北京侧车常驻守护持有；关闭本机屏幕共享、断开 SSH 隧道或 Mac 关机均**不会**退出远端 Chromium，只有侧车容器停机时才由入口脚本向 Chromium 主进程发送 `SIGHUP`（触发上游 `chrome::AttemptExit()` 正常刷盘退出，`exit_type: "Normal"`）后再关闭密钥环与虚拟显示。
 > - **何时需要本人人工接入验证**：仅在首次部署登录、Google 要求本人二次验证/人机核验（返回 `AUTH_REQUIRED`），或首次在 Flow Music 勾选启用 **Google One benefits** 时，才需通过 `attach` 或双击助手临时接入现有窗口；侧车绝不自动点击登录挑战、绝不规避风控或复制外部 Cookie。
-> - **仅走官方可见控件与真实总价**：视频与音乐生成仅通过官方可见页面（`https://flow.google.com/`、`https://www.flowmusic.app/`）及其提示框设置弹层完成模型核实（如视频经两级「选择模型系列」菜单显式选中 `Omni 1.2 Flash`，关菜单后核验存在 `720p` 分辨率 radio、无「N 秒」时长 radio 且固定显示 `时长`/`8 秒` 文本，北京实测 `x1 = 24 个点数`，拒绝退役的 `Veo 3.1`/`Omni 1.1` 及 `Lite`/停用标记冒充；音乐核实当前 `Lyria` 模型）与整次操作实时总积分读取（严禁用套餐“约 6000 首”折算单价；无明确总价返回 `QUOTE_UNAVAILABLE`）。当页面因网络原因出现 reCAPTCHA 服务断连横幅时，核价（`POST /quote`）与提交（`POST /tasks`）均不预先拦截，正常点击「开始生成」由官方 Flow 决定成败（仅在本机 `ui_attempts` 与 `stderr` 记录 `flow_submit_recaptcha_unreachable=1`，绝不经 UDS 泄露网页原文）；若点击后新卡片或页面新增报错提示出现验证失败/生成失败，则如实归类为 `failed`（`PROVIDER_REJECTED`/`GENERATION_FAILED`），不伪造 `creditsSpent`。
+> - **通过官方可见控件核价**。视频与音乐生成仅通过官方可见页面（`https://flow.google.com/`、`https://www.flowmusic.app/`）及其提示框设置弹层完成模型核实（如视频经两级「选择模型系列」菜单显式选中 `Omni 1.2 Flash`，关菜单后核验存在 `720p` 分辨率 radio、无「N 秒」时长 radio 且固定显示 `时长`/`8 秒` 文本，北京实测 `x1 = 24 个点数`，拒绝退役的 `Veo 3.1`/`Omni 1.1` 及 `Lite`/停用标记冒充；音乐核实当前 `Lyria` 模型）与整次操作实时总积分读取（严禁用套餐“约 6000 首”折算单价；缺少总价时返回 `QUOTE_UNAVAILABLE`，只有符合下文会员条件且经用户确认的 Flow Music 允许单次扣点未知）。当页面因网络原因出现 reCAPTCHA 服务断连横幅时，核价（`POST /quote`）与提交（`POST /tasks`）均不预先拦截，正常点击「开始生成」由官方 Flow 决定成败（仅在本机 `ui_attempts` 与 `stderr` 记录 `flow_submit_recaptcha_unreachable=1`，绝不经 UDS 泄露网页原文）；若点击后新卡片或页面新增报错提示出现验证失败/生成失败，则如实归类为 `failed`（`PROVIDER_REJECTED`/`GENERATION_FAILED`），不伪造 `creditsSpent`。
 
 ---
 
@@ -107,6 +107,10 @@ docker exec "$sidecar" python3 /opt/frame-flow/scripts/flow_browser_p0.py health
 ```
 
 ### 3.2 按需人工登录 / 验证接入与断开（关闭查看器不会退出远端 Chromium）
+
+视频项目页出现「本网站受 reCAPTCHA 保护」等页脚声明，仍可能处于正常登录状态。核价前，驱动先确认当前项目和可见控件，在能够确定页面状态时退出账号面板、智能体设置或空白的智能体输入区，回到普通视频创作页。若有草稿或控件归属不明确，请先在原项目中核对并保留自己的输入。遇到登录要求、验证挑战或地区限制时会停止。仅出现验证服务断连横幅时，即使能读到报价，提交后也可能被拒绝。
+
+浏览器能读取报价只说明当前页面可以核价。请分别核对任务回执、文件下载和媒体校验结果。Flow 视频目前仅支持纯文本输入。需要保留人物照片、首帧或尾帧时，请选择明确支持对应图片槽位的通道。
 
 当且仅当首次登录或 Frame 网页提示 `AUTH_REQUIRED`（账号掉线、Google 本人核验、首次开启 Flow Music 的 Google One benefits）时接入：
 

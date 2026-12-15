@@ -31,6 +31,7 @@ import { adminPage, framePageTitle, type FramePage } from "./frame-pages.js";
 import { loadWorkLibrary, preloadFrameSettings, preloadWorkLibrary } from "./settings-loader.js";
 import { invalidateAllSettingsReads } from "./settings-reads.js";
 import { hydrateReferences } from "./references.js";
+import type { ProposalCardData } from "./ProductionCards.js";
 import { ExecutionRecord, TaskProgress } from "./TaskProgress.js";
 import { TurnClientTimingTracker } from "./turn-timing.js";
 import "./agent.css";
@@ -317,8 +318,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [selection, setSelection] = useState<{ artifactId: string; revisionId: string } | null>(null);
   const selectionRef = useRef(selection); selectionRef.current = selection;
   const [skillId, setSkillId] = useState<string | null>(null);
-  // 首次上传附件在 /agent 自动建会话跳转时保留用户预先选好的 Skill，不静默清空。
-  const preserveSkillOnDraftCreate = useRef(false);
+  // 欢迎页自动建会话时，保留所选 Skill 和先于路由切换返回的发送错误。
+  const draftNavigation = useRef<{ id: string; sendError?: string } | null>(null);
   const [skillNotice, setSkillNotice] = useState("");
   const [skillMutation, setSkillMutation] = useState<SkillPackageMutation | null>(null);
   // §11.7 来源8：输入框旁的作品库选择弹层；关闭时焦点回到触发按钮，正文与阅读位置不动。
@@ -852,10 +853,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setView(conversationId ? cache.current.get(conversationId) ?? EMPTY_VIEW : EMPTY_VIEW);
     openIntent.current++;
     userArtifactOpens.current = 0;
-    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setFinishedVideoFeedback(null); setStreamingRequest(null); setStreamCursor(null); setActionError("");
+    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setFinishedVideoFeedback(null); setStreamingRequest(null); setStreamCursor(null);
     setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setReviewReceipts({}); setConnectionState(""); setStreamDisconnected(false);
-    if (preserveSkillOnDraftCreate.current) preserveSkillOnDraftCreate.current = false;
-    else setSkillId(null);
+    const navigation = draftNavigation.current;
+    draftNavigation.current = null;
+    setActionError(navigation?.id === conversationId ? navigation.sendError ?? "" : "");
+    if (navigation?.id !== conversationId) setSkillId(null);
     setUnseenMessages(false); pinnedBottom.current = true;
     setSelectedWorkId(null); lastSelectedWork.current = null; setOpenBatchId(null);
     if (!conversationId) return;
@@ -1378,7 +1381,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     }
     refreshDraftUploads();
     if (!activeId.current) {
-      preserveSkillOnDraftCreate.current = true;
+      draftNavigation.current = { id: created.id };
       activeId.current = created.id;
       navigate(`/agent/${created.id}`);
     }
@@ -1505,7 +1508,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setPage("chat");
   };
   const bindTarget = (artifact: ArtifactHead) => updateDraft({ targetArtifactId: artifact.id, targetRevisionId: selection?.revisionId ?? artifact.revisionId, targetWorkId: null, targetSegment: null, proposalId: null, proposalDigest: null });
-  const model = bootstrap?.models.find(entry => entry.kind === "text" && entry.isDefault);
+  const defaultTextModel = bootstrap?.models.find(entry => entry.kind === "text" && entry.isDefault);
+  const canSend = defaultTextModel?.availability === "configured";
+  // 仅聊天输入允许沿用会话选择或直接点名，实际使用哪个模型由服务端决定。
+  const canChatWithoutDefault = !defaultTextModel && bootstrap?.models.some(entry => entry.kind === "text" && entry.availability === "configured") === true;
+  const canSendChat = canSend || canChatWithoutDefault;
   const mediaPoolModels = useMemo(
     () => (bootstrap?.models ?? []).filter(entry => entry.kind !== "text" && !entry.features.includes("offline-fixture")),
     [bootstrap?.models],
@@ -1513,7 +1520,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   // render没有模型条目；具体提案能否受理由服务端实际目录与受理事务判断。
   // 模拟媒体只指测试装配的目录条目；文本 features 已是用户备注，不决定运行状态（T2）。
   const isSimulated = bootstrap?.models.some(model => model.kind !== "text" && model.features.includes("offline-fixture")) ?? false;
-  const lockedArtifacts = new Set(view.runs.filter(run => !runEnded(run.state)).flatMap(run => run.inputRevisions.map(ref => ref.artifactId)));
+  const activeRuns = useMemo(() => view.runs.filter(run => !runEnded(run.state)), [view.runs]);
+  const lockedArtifacts = new Set(activeRuns.flatMap(run => run.inputRevisions.map(ref => ref.artifactId)));
+  // 对话和作品中心共用本次渲染的在途状态，不写入提案缓存或改变服务端受理条件。
+  const cardProposals = useMemo(() => {
+    const byWork = new Map(activeRuns.map(run => [run.workId, run]));
+    return view.proposals.map((proposal): ProposalCardData => {
+      const blockingRun = proposal.state === "ready" && proposal.spec.workId !== null ? byWork.get(proposal.spec.workId) : undefined;
+      return blockingRun ? { ...proposal, blockingRun } : proposal;
+    });
+  }, [view.proposals, activeRuns]);
+  const replyProposal = currentDraft.proposalId ? cardProposals.find(p => p.id === currentDraft.proposalId) : undefined;
+  // 与服务端 isExactConfirmation 对齐，只拦绑定提案的明确确认，保留讨论和改稿。
+  const confirmationBlocked = Boolean(replyProposal?.blockingRun && currentDraft.proposalDigest
+    && ["开始制作", "按这份开始", "确认制作"].includes(currentDraft.text.normalize("NFKC").trim().replace(/[。.]$/, "")));
   const replyToProposal = (proposal: Proposal) => {
     setSkillId(null);
     updateDraft({ proposalId: proposal.id, proposalDigest: proposal.digest, targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null });
@@ -1540,6 +1560,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     } catch (error) {
       if (error instanceof AgentApiError && error.payload.status < 500) {
         localStorage.removeItem(key);
+        if (error.payload.status === 409 && error.payload.code === "RUN_BUSY") {
+          if (activeId.current === proposal.conversationId) setActionError("这次确认未受理。提交时同一作品还有制作未结束，请先查看制作记录。");
+          await refreshSnapshot(proposal.conversationId);
+          return;
+        }
         void refreshSnapshot(proposal.conversationId);
       }
       if (activeId.current === proposal.conversationId) setActionError(error instanceof Error ? error.message : "确认结果未返回，可用原请求重试。");
@@ -1698,6 +1723,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const reusing = previous !== undefined;
     let selectedUploads: UploadAttachment[] = [];
     if (!reusing && mode === "new") {
+      if (confirmationBlocked) return;
       // storage 通知可晚于点击。发送本身读共享选择，不使用渲染时已过期的附件。
       const latest = readDraftUploads(draftId);
       if (!latest) { setActionError("无法读取附件草稿，请恢复本地存储后重试。"); return; }
@@ -1867,14 +1893,23 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (view.windowAnchor && activeId.current === id) navigate(`/agent/${encodeURIComponent(id)}`);
     } catch (error) {
       if (command.mode === "new") timingTracker.forgetCommand(command.commandId);
-      if (error instanceof AgentApiError && error.payload.status < 500 && (sharedId === undefined || error.payload.code !== "IDEMPOTENCY_CONFLICT")) {
+      // 缺少文本模型的明确拒绝也返回 503，其他结果未知的发送仍须保留原命令。
+      const missingTextModel = canChatWithoutDefault && command.mode === "new" && error instanceof AgentApiError
+        && error.payload.code === "CAPABILITY_UNAVAILABLE" && error.payload.retryAction === "none"
+        && error.message.startsWith("尚未配置可用的文本模型");
+      if (error instanceof AgentApiError && (error.payload.status < 500 || missingTextModel)
+        && (sharedId === undefined || error.payload.code !== "IDEMPOTENCY_CONFLICT")) {
         if (sharedId !== undefined) {
           try { releaseDraftSend(sharedScope, sharedId, storageOwner); } catch { /* 下次仍用同一命令核对。 */ }
           refreshDraftUploads();
         }
         forget();
       }
-      if (activeId.current === id) setActionError(error instanceof Error ? error.message : "发送结果未确认，请重试上次发送。");
+      const message = missingTextModel
+        ? `本次未选定文本模型。请在消息里直接点名，或${canManage ? "" : "请管理员"}设置默认文本模型。`
+        : error instanceof Error ? error.message : "发送结果未确认，请重试上次发送。";
+      if (draftNavigation.current?.id === id) draftNavigation.current.sendError = message;
+      else if (activeId.current === id) setActionError(message);
     } finally { sending.current.delete(id); setSendingNow(false); }
   };
 
@@ -2451,13 +2486,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       return { byConversation };
     });
   }, [conversationId, selection, openRevision, openArtifactHead?.revisionId, page, inspectedRun]);
-  const canSend = model?.availability === "configured";
   // 预约了「上传完成后自动发送」的当前会话，在待上传队列清零且全部入库后自动触发发送。
   useEffect(() => {
     if (!ownsComposer() || !autoSendReservation || pendingFiles.length > 0 || hasPendingRecovery) return;
     const { timing, selectionKeys } = autoSendReservation;
     const attachmentTiming = timing === null ? null : { clickedAt: timing.clickedAt, readyAt: timing.readyAt ?? performance.now() };
-    if (!canSend || Boolean(skillMutation) || sendingNow || pendingForComposer) {
+    if (!canSendChat || Boolean(skillMutation) || sendingNow || pendingForComposer) {
       if (attachmentTiming && timing?.readyAt === null) {
         setAutoSendDrafts(current => current[draftId] === autoSendReservation
           ? { ...current, [draftId]: { timing: attachmentTiming, selectionKeys } } : current);
@@ -2468,12 +2502,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (currentDraft.text.trim() || readyUploads.length) {
       void sendMessage("new", false, page === "chat" ? attachmentTiming : null, selectionKeys);
     }
-  }, [transition, autoSendReservation, pendingFiles.length, hasPendingRecovery, draftId, canSend, skillMutation, sendingNow, conversationId, pendingForComposer, currentDraft.text, readyUploads.length, page]);
+  }, [transition, autoSendReservation, pendingFiles.length, hasPendingRecovery, draftId, canSendChat, skillMutation, sendingNow, conversationId, pendingForComposer, currentDraft.text, readyUploads.length, page]);
   const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(pendingForComposer) || Boolean(view.activeRequestId);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
   const openConversation = (id: string) => { abandonTransfer(); preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
-  const activeRuns = view.runs.filter(run => !runEnded(run.state));
   const activeMessage = view.requestMessages.find(message => message.requestId === view.activeRequestId && message.role === "user");
   const activeWorkId = requestProgress?.requestId === view.activeRequestId ? requestProgress.workId : activeMessage?.reviewContext?.workId;
   const activeWork = view.works.find(work => work.id === activeWorkId);
@@ -2519,8 +2552,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onRetryTurn: (requestId: string | null) => void messageCallbacks.current.retryFailedTurn(requestId),
   }), []);
   const canRetryTurn = canSend && !sendingNow && !view.activeRequestId;
-  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={view.proposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
-    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, view.proposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
+  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
+    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
@@ -2569,7 +2602,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     hasPendingRecovery={hasPendingRecovery}
     storageUnreadable={choices === null}
     autoSendArmed={autoSendArmed}
-    canSend={canSend}
+    canSend={canSendChat}
     chatHidden={chatHidden}
     onAttach={files => {
       showChat();
@@ -2829,7 +2862,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         <div className="agent-topbar-title">{renaming?.id === conversationId && renaming.location === "topbar" && conversationId ? <input autoFocus className="agent-rename-input" aria-label="会话名称" value={renaming.title} onChange={event => setRenaming({ id: conversationId, title: event.target.value, location: "topbar" })} onBlur={() => void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision)} onKeyDown={event => { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === "Enter") { event.preventDefault(); void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} /> : <h1 onDoubleClick={() => !conversationLoading && conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}>{page === "chat" ? title : framePageTitle[page]}</h1>}</div>
         <button type="button" className="agent-title-rename" aria-label="重命名当前对话" hidden={page !== "chat" || !conversationId} disabled={conversationLoading} onClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}><Pencil /></button>
         {compactWork && chatDrawer ? <button type="button" className="agent-icon-button" aria-label="关闭对话" onClick={closeChat}><X /></button> : null}
-        <span className="agent-runtime-label agent-sr-only">{model?.availability === "configured" ? `${model.name}${isSimulated ? " · 模拟媒体" : ""}` : "文本模型待配置"}</span>
+        <span className="agent-runtime-label agent-sr-only">{canSend ? `${defaultTextModel.name}${isSimulated ? " · 模拟媒体" : ""}` : canChatWithoutDefault ? "未设置默认文本模型" : "文本模型待配置"}</span>
       </header>
             <div className="agent-messages" ref={chatScroll} onScroll={onChatScroll}>
               {view.windowAnchor ? <div className="agent-window-banner" role="status">
@@ -2888,7 +2921,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {skillNotice ? <p className="agent-config-note" role="status">{skillNotice}</p> : null}
               {skillMutation && canManage ? <p className="agent-config-note" role="status">Skill 目录正在更新，聊天草稿已保留。<button type="button" className="agent-text-link" onClick={() => setPage("skills")}>查看进度</button></p> : null}
               {!transition && <>
-              {currentDraft.proposalId ? <div className="agent-target-chip"><span>回复《{view.proposals.find(p => p.id === currentDraft.proposalId)?.spec.title ?? "已选提案"}》 · 制作请发送「确认制作」，也可继续讨论</span><button type="button" onClick={() => updateDraft({ proposalId: null, proposalDigest: null })} aria-label="清除提案引用"><X /></button></div> : null}
+              {currentDraft.proposalId ? <div className="agent-target-chip"><span>回复《{replyProposal?.spec.title ?? "已选提案"}》 · {replyProposal?.blockingRun ? `可继续讨论，等「${replyProposal.blockingRun.title}」结束后再确认` : "制作请发送「确认制作」，也可继续讨论"}</span><button type="button" onClick={() => updateDraft({ proposalId: null, proposalDigest: null })} aria-label="清除提案引用"><X /></button></div> : null}
               {currentDraft.targetArtifactId ? <div className="agent-target-chip">针对：{targetWorkTitle ? `${targetWorkTitle} · ` : ""}{view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}{currentDraft.targetSegment ? " · 片段" : ""}<button type="button" onClick={unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
               {currentDraft.librarySelections?.length ? <div className="agent-library-chips">
                 {currentDraft.librarySelections.map((pick, index) => <span className="agent-library-chip" key={index}>作品库 · {pick.label}<button type="button" onClick={() => removeLibrarySelection(index)} aria-label={`移除 ${pick.label}`}><X /></button></span>)}
@@ -2966,7 +2999,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") { event.preventDefault(); selectSlashSkill(matchedSlashSkills[activeSlashIndex]!.id, event.key === "Enter"); return; }
                     if (event.key === "Escape") { event.preventDefault(); setSlashDismissedText(currentDraft.text); return; }
                   }
-                  if (canSend && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
+                  if (canSendChat && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
                 }} placeholder="输入创作想法，或键入 / 快速指定 Skill…" aria-label="消息输入" aria-describedby="agent-composer-hint" />
                 <div className="agent-composer-tools"><label className="agent-skill-selector"><Sparkles /><select aria-label="指定 Skill" disabled={!!transition || !!currentDraft.proposalId || Boolean(skillMutation)} value={skillId ?? ""} onChange={event => { setSkillId(event.target.value || null); setSkillNotice(""); }}><option value="">Skill · 自动选择</option>{bootstrap?.skills.map(skill => <option key={skill.id} value={skill.id}>{skill.name}</option>)}</select></label>
                   <div className="agent-composer-pickers"><button type="button" className="agent-library-picker-trigger" aria-label="从作品库选择" title="从作品库选择素材或制作文件" disabled={!!transition || Boolean(skillMutation)} ref={libraryPickerTrigger} onPointerEnter={preloadWorkLibrary} onFocus={preloadWorkLibrary} onTouchStart={preloadWorkLibrary} onClick={() => { setSkillNotice(""); setLibraryPickerOpen(true); }}><Film aria-hidden="true" />作品库</button>
@@ -2984,7 +3017,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     const sendTitle = canAutoSendWhileUploading
                       ? (autoSendArmed ? "素材上传完成后将自动发送" : "先预约，素材上传完成后自动发送")
                       : view.activeRequestId ? "等待当前请求完成后处理" : "发送";
-                    const sendDisabled = !!transition || !canSend
+                    const sendDisabled = !!transition || !canSendChat || confirmationBlocked
                       || Boolean(skillMutation)
                       || choices === null
                       || hasPendingRecovery
@@ -2997,7 +3030,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   })()}
                 </div>
               </div>
-              {canSend ? <div className="agent-composer-footer-meta">
+              {canSendChat ? <div className="agent-composer-footer-meta">
                 {mediaPoolModels.length > 0 ? (() => {
                   const defaultModelsSummary = `当前配置默认：${(["video", "music", "image", "speech"] as const)
                     .filter(k => mediaPoolModels.some(m => m.kind === k))
@@ -3037,7 +3070,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               works={view.works}
               artifacts={view.artifacts}
               runs={view.runs}
-              proposals={view.proposals}
+              proposals={cardProposals}
               materialBatches={view.materialBatches}
               artifactCursor={view.artifactCursor}
               proposalCursor={view.proposalCursor}

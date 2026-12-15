@@ -1,14 +1,14 @@
 import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capabilities.js";
 import { probeAccountModels, readProviderDirectory } from "./provider-directory.js";
 import type { Bootstrap, AvailableProviderModels, ConnectionModel, ImportedSettings, ModelBinding, ProviderConnection, ProviderConnectionSettings, SaveProviderConnection, SaveProviderConnectionReceipt } from "../../shared/agent/generated/contracts.js";
-import type { AgentDatabase } from "./db.js";
+import { stmt, type AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { validatorFor } from "./validate.js";
 import { canonicalJson, newAgentId, systemClock, type AgentClock } from "./util.js";
 import { checkCommandReceipt, storeCommandReceipt } from "./conversation-store.js";
 import { insertEvent } from "./event-log.js";
 import { normalizeApiKey, normalizeBaseUrl, readTextModelView, textBindingOf, textModelsView, type TextExecutionConfig, type TextSettingsView } from "./text-model-settings.js";
-import { findNativeTextModel, resolveThinkingLevel, thinkingCapabilityOf } from "./text-model.js";
+import { directoryChatModels, findNativeTextModel, googleGeminiNativeBaseUrl, resolveThinkingLevel, thinkingCapabilityOf } from "./text-model.js";
 import { readArkVideoCurrent, arkVideoCatalog, arkVideoModelView } from "./ark-video-settings.js";
 import {
   arkVideoCatalogEntry, arkVideoModelEntry, arkVideoUnavailableReason,
@@ -145,6 +145,68 @@ export function connectedTextModels(db: AgentDatabase) {
   const enabled = new Set(view.modelStatuses.filter(item => item.unavailableReason === null).map(item => item.modelEntryId));
   const ids = readTextModelView(db).entries.filter(item => enabled.has(item.entry.id)).map(item => item.version.configuration_revision_id);
   return textModelsView(db).filter(model => ids.includes(model.binding.configurationRevisionId));
+}
+
+// 只允许已适配的官方账号目录。型号专用地址、网关或消息正文都不能提供目录入口。
+function chatProvider({ protocol, baseUrl }: Pick<ProviderConnection, "protocol" | "baseUrl">) {
+  if (!providerAdapters[protocol].accountDirectory) return null;
+  if (protocol === "openai" && baseUrl === "https://api.openai.com/v1") return "openai";
+  if (protocol === "anthropic-messages" && baseUrl === "https://api.anthropic.com") return "anthropic";
+  if (protocol === "openai-chat-completions") {
+    if (baseUrl === "https://api.deepseek.com") return "deepseek";
+    const native = googleGeminiNativeBaseUrl(baseUrl);
+    if (native && baseUrl === native + "/openai") return "google";
+  }
+  return null;
+}
+
+export function chatDirectoryConnection(db: AgentDatabase, providers: Set<string>, connectionId?: string) {
+  const rows = db.prepare(`SELECT id, json_extract(configuration_json,'$.protocol') AS protocol,
+    json_extract(configuration_json,'$.baseUrl') AS baseUrl FROM provider_connections
+    WHERE json_extract(configuration_json,'$.enabled')=1 AND json_extract(configuration_json,'$.apiKey') IS NOT NULL`)
+    .all() as Pick<ProviderConnection, "id" | "protocol" | "baseUrl">[];
+  const matches = rows.filter(row => (!connectionId || connectionId === row.id) && providers.has(chatProvider(row) ?? ""));
+  if (matches.length > 1) throw new AgentError("INVALID_INPUT", "有多个匹配的官方连接，无法确定使用哪个账号。请指定已启用的完整型号或恢复默认。");
+  if (!matches.length) return null;
+  const config = db.prepare(`SELECT json_set(configuration_json,'$.apiKey',frame_open(json_extract(configuration_json,'$.apiKey')))
+    FROM provider_connections WHERE id=?`).pluck().get(matches[0]!.id) as string;
+  const connection = JSON.parse(config) as ProviderConnection;
+  return connection.apiKey ? { connection, provider: chatProvider(connection) } : null;
+}
+
+// 修订和权限一致时只按主键检查本会话的执行版本，历史快照不能代替当前连接授权。
+export function reuseChatBinding(db: AgentDatabase, connectionId: string, modelId: string, revisionId: string): ModelBinding | null {
+  const row = stmt(db, `SELECT v.binding_json, json_extract(c.configuration_json,'$.protocol') AS protocol,
+    json_extract(c.configuration_json,'$.baseUrl') AS baseUrl
+    FROM provider_connections c JOIN text_model_versions v ON v.configuration_revision_id=?
+    WHERE c.id=? AND json_extract(c.configuration_json,'$.enabled')=1 AND v.binding_format=2
+      AND json_extract(v.configuration_json,'$.modelId')=?
+      AND json_extract(v.configuration_json,'$.baseUrl')=json_extract(c.configuration_json,'$.baseUrl')
+      AND frame_open(v.api_key)=frame_open(json_extract(c.configuration_json,'$.apiKey'))`)
+    .get(revisionId, connectionId, modelId) as (Pick<ProviderConnection, "protocol" | "baseUrl"> & { binding_json: string }) | undefined;
+  if (!row) return null;
+  const provider = chatProvider(row);
+  if (!directoryChatModels.some(item => item.provider === provider && item.modelId === modelId)) return null;
+  return JSON.parse(row.binding_json) as ModelBinding;
+}
+
+// 只签发不可变执行版本，不写备选条目、默认项或连接修订。调用方已核对本次账号目录和连接修订。
+export function freezeChatBinding(db: AgentDatabase, connection: ProviderConnection, modelId: string, now: string): ModelBinding {
+  const protocol = providerAdapters[connection.protocol].textApi;
+  const model = findNativeTextModel(protocol, modelId, connection.baseUrl);
+  if (!model || !protocol || !connection.enabled || !connection.apiKey || model.provider !== chatProvider(connection)
+    || connection.models.some(item => item.kind === "text" && item.modelId === modelId)
+    || !directoryChatModels.some(item => item.provider === model.provider && item.modelId === modelId)) {
+    throw new AgentError("CAPABILITY_UNAVAILABLE", "该型号没有可用的文本执行配置，请换用已启用的文本模型或恢复默认。");
+  }
+  const execution: TextExecutionConfig = {
+    protocol, baseUrl: connection.baseUrl, modelId: model.id, thinkingLevel: resolveThinkingLevel(model, "default"),
+    contextWindowTokens: model.contextWindow, maxOutputTokens: model.maxTokens,
+  };
+  const previous = db.prepare(`SELECT binding_json FROM text_model_versions
+    WHERE binding_format=2 AND configuration_json=? AND frame_open(api_key)=? LIMIT 1`)
+    .pluck().get(canonicalJson(execution), connection.apiKey) as string | undefined;
+  return previous ? JSON.parse(previous) as ModelBinding : insertTextVersion(db, execution, connection.apiKey, now);
 }
 
 export function connectedMediaEnabled(db: AgentDatabase, kind: "video" | "image" | "speech" | "music"): boolean {
@@ -480,6 +542,13 @@ export function initializeProviderConnections(db: AgentDatabase, imported: Impor
   })();
 }
 
+function insertTextVersion(db: AgentDatabase, execution: TextExecutionConfig, apiKey: string | null, now: string): ModelBinding {
+  const binding = textBindingOf(execution, newAgentId("conn"));
+  db.prepare("INSERT INTO text_model_versions(configuration_revision_id,binding_json,configuration_json,api_key,created_at,binding_format) VALUES(?,?,?,frame_seal(?),?,2)")
+    .run(binding.configurationRevisionId, canonicalJson(binding), canonicalJson(execution), apiKey, now);
+  return binding;
+}
+
 // 单个文本型号的执行投影：地址/Key/型号/推理不变时沿用执行版本；返回当前 revisionId。
 // 保存与启动归一共同使用这一段，避免归一调用会递增媒体 revision 的全量投影路径。
 function projectTextModel(db: AgentDatabase, text: TextSettingsView, connection: ProviderConnection, model: ConnectionModel, now: string): string | null {
@@ -495,9 +564,7 @@ function projectTextModel(db: AgentDatabase, text: TextSettingsView, connection:
   const previous = text.entries.find(item => item.entry.id === model.id);
   let revisionId = previous?.version.configuration_revision_id;
   if (!previous || previous.version.configuration_json !== canonicalJson(execution) || previous.version.api_key !== connection.apiKey || (previous.version.binding_format === 1 && protocol !== "openai-responses")) {
-    const binding = textBindingOf(execution, newAgentId("conn"));
-    revisionId = binding.configurationRevisionId;
-    db.prepare("INSERT INTO text_model_versions(configuration_revision_id,binding_json,configuration_json,api_key,created_at,binding_format) VALUES(?,?,?,frame_seal(?),?,2)").run(revisionId, canonicalJson(binding), canonicalJson(execution), connection.apiKey, now);
+    revisionId = insertTextVersion(db, execution, connection.apiKey, now).configurationRevisionId;
   }
   db.prepare("INSERT INTO text_model_entries(id,name,features_json,current_configuration_revision_id,created_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,features_json=excluded.features_json,current_configuration_revision_id=excluded.current_configuration_revision_id").run(model.id, model.name, canonicalJson(model.features), revisionId!, now);
   return revisionId!;
