@@ -1,16 +1,16 @@
 import { videoWireBody } from "./video-image-inputs.js";
 import { AgentError } from "./errors.js";
-import { InvalidImageFile } from "./media-probe.js";
+import { InvalidImageFile, type VideoFileFacts } from "./media-probe.js";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
-import type { ExecutionInput, ExecutionObservation, ModelBinding, RecoveryQuery } from "../../shared/agent/generated/contracts.js";
+import type { ExecutionInput, ExecutionObservation, ModelBinding, OperationSpec, RecoveryQuery } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
 import { attemptOutput, recordAttemptOutput, runRow } from "./production-store.js";
 import { digestOf, type AgentClock } from "./util.js";
-import type { MiniMaxVideoProfile } from "./media-config.js";
+import { MINIMAX_VIDEO_MODEL_IDS, type MiniMaxVideoProfile } from "./media-config.js";
 import {
   aspectRatioMismatch, audioModeMismatch, durationMismatch, PortObservations, ProviderHttpError, providerRequestJson, settleDownloadedVideo,
   withZeroCostBilling,
@@ -36,6 +36,52 @@ export interface MiniMaxVideoPortOptions {
 }
 
 type ProviderRecoveryQuery = Extract<RecoveryQuery, { kind: "provider" }>;
+type MiniMaxVideoOp = Extract<OperationSpec, { kind: "video" }>;
+
+// 生产实测已证实 MiniMax H3 系列（MiniMax-H3 / MiniMax-H3-Max）在 768P + 16:9 下原生输出 1344×768，
+// 且在 24fps 下可出现正向最多 2 帧因果尾帧（实测 15s 输出 362 帧 / 15083ms）。
+// 仅对该已实证规格放行确切 1344×768 与正向 2 帧容差，保留原始画面与音轨、usage 真实记 1344×768；
+// 其余型号/分辨率/画幅及欠长、严重偏离、无音轨继续严格校验。
+const VERIFIED_H3_768P_WIDTH = 1344;
+const VERIFIED_H3_768P_HEIGHT = 768;
+const VERIFIED_H3_MIN_FPS = 20;
+
+function isVerifiedH3_768p16x9(facts: VideoFileFacts, op: MiniMaxVideoOp): boolean {
+  if (!MINIMAX_VIDEO_MODEL_IDS.has(op.model.modelId)) return false;
+  if (op.parameters.resolution !== "768P" || op.parameters.aspectRatio !== "16:9") return false;
+  const displayWidth = facts.displayWidth ?? facts.width;
+  const displayHeight = facts.displayHeight ?? facts.height;
+  return facts.width === VERIFIED_H3_768P_WIDTH
+    && facts.height === VERIFIED_H3_768P_HEIGHT
+    && displayWidth === VERIFIED_H3_768P_WIDTH
+    && displayHeight === VERIFIED_H3_768P_HEIGHT;
+}
+
+function verifiedH3DurationMismatch(facts: VideoFileFacts, expectedSeconds: number): string | null {
+  const fps = facts.frameRate ?? 24;
+  if (fps < VERIFIED_H3_MIN_FPS) return durationMismatch(facts, expectedSeconds);
+  const expectedMs = expectedSeconds * 1000;
+  const deltaMs = facts.videoDurationMs - expectedMs;
+  const oneFrameMs = Math.ceil(1000 / fps);
+  const maxPositiveMs = Math.ceil((2 * 1000) / fps);
+  if (deltaMs < -oneFrameMs || deltaMs > maxPositiveMs) {
+    return `输出时长 ${facts.videoDurationMs} ms 与冻结秒数 ${expectedMs} ms 不符（允许 -${oneFrameMs}/+${maxPositiveMs} ms）`;
+  }
+  return null;
+}
+
+function validateMiniMaxVideoOutput(facts: VideoFileFacts, op: MiniMaxVideoOp): string | null {
+  const verifiedH3 = isVerifiedH3_768p16x9(facts, op);
+  if (!verifiedH3) {
+    const ratioIssue = aspectRatioMismatch(facts, op.parameters.aspectRatio);
+    if (ratioIssue) return ratioIssue;
+  }
+  const durationIssue = verifiedH3
+    ? verifiedH3DurationMismatch(facts, op.parameters.durationSeconds)
+    : durationMismatch(facts, op.parameters.durationSeconds);
+  if (durationIssue) return durationIssue;
+  return audioModeMismatch(facts, op.parameters.audioMode);
+}
 
 interface MiniMaxQueryTask {
   status?: unknown;
@@ -172,10 +218,7 @@ export class MiniMaxVideoPort implements MediaExecutionPort {
       attemptDir, finalFile: path.join(attemptDir, "download.mp4"),
       ...(task ? { download: { url: content?.url, fetchImpl: this.fetchImpl,
         downloadTimeoutMs: this.options.downloadTimeoutMs, maxDownloadBytes: this.options.maxDownloadBytes } } : {}),
-      // 精确像素规格待账户样本核实；冻结的 16:9 比例仍必须在文件边界验收。
-      validate: (facts, op) => aspectRatioMismatch(facts, op.parameters.aspectRatio)
-        ?? durationMismatch(facts, op.parameters.durationSeconds)
-        ?? audioModeMismatch(facts, op.parameters.audioMode),
+      validate: validateMiniMaxVideoOutput,
       retryMessage: "任务已完成，视频文件暂未完成取得或校验；保留已有文件和任务身份继续核对，不重新生成。",
     });
   }
