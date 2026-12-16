@@ -1,4 +1,4 @@
-import { directEdit, recutEdit } from "./source-edit.js";
+import { directEdit, patchEdit, recutEdit } from "./source-edit.js";
 import {
   buildEditTimeline,
   computeDurationSummary,
@@ -61,6 +61,20 @@ import { StockKindUnsupportedError, StockUnavailableError } from "./stock-http.j
 import { getScopedProposal, getScopedRunRow, listProductionIndex } from "./production-index.js";
 import { operationsFor, specFor, toRun, runSegments, type RunRow } from "./production-store.js";
 import { getMessageRow, getRequestRow, nextSeq, saveAssistantMessage, type RequestRow } from "./conversation-store.js";
+import {
+  armProposalContinuation,
+  assertContinuationToolAllowed,
+  isFlowRunAuthorizedByContinuation,
+  recordContinuationDeliveryRun,
+  type ActiveContinuationContext,
+} from "./director/continuation.js";
+import {
+  assertPostBindDirectorGuards,
+  assertPreExpandDirectorGuards,
+  recordReferenceSampleProposal,
+  upsertWorkDirectorMemory,
+  type DirectorWorkMemoryPatch,
+} from "./director/work-memory.js";
 import { digestOf, newAgentId, type AgentClock } from "./util.js";
 
 // Pi 工具层：业务函数实现 ports.PiBusinessTools（可直接被测试重放），
@@ -137,12 +151,19 @@ export class BusinessTools implements PiBusinessTools {
 
   async readArtifact(context: RequestContext, input: ToolReadArtifact): Promise<ArtifactRevision> {
     const load = this.db.transaction((): ArtifactRevision => {
+      const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "read_artifact", {
+        artifactId: input.artifactId,
+        revisionId: input.revisionId,
+      });
       const artifact = this.db.prepare("SELECT id FROM artifacts WHERE id = ? AND conversation_id = ? AND owner_id = ?")
         .get(input.artifactId, context.conversationId, context.actorId);
       const revision = artifact ? getRevisionRow(this.db, input.artifactId, input.revisionId) : undefined;
       if (!artifact || !revision) throw new AgentError("NOT_FOUND", "没有找到这个产物修订。");
       const value = rowToArtifactRevision(revision);
       const { content } = value;
+      if (activeContinuation && (content.format === "project" || content.format === "file")) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续阶段禁止读取代码工程或作品库文件。");
+      }
       if (content.format === "subtitles" || (content.format === "media" && content.mimeType.startsWith("video/"))) {
         const message = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
         const text = message?.text ?? "";
@@ -174,6 +195,7 @@ export class BusinessTools implements PiBusinessTools {
 
   async readProposal(context: RequestContext, input: ToolReadProposal): Promise<Proposal> {
     this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "read_proposal", { proposalId: input.proposalId });
     const proposal = getScopedProposal(this.db, context.actorId, context.conversationId, input.proposalId, this.catalog());
     if (!proposal) throw new AgentError("NOT_FOUND", "当前会话中没有这个提案。");
     return proposal;
@@ -181,6 +203,7 @@ export class BusinessTools implements PiBusinessTools {
 
   async readRun(context: RequestContext, input: ToolReadRun): Promise<Run> {
     this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "read_run", { runId: input.runId });
     const row = getScopedRunRow(this.db, context.actorId, context.conversationId, input.runId);
     if (!row) throw new AgentError("NOT_FOUND", "当前会话中没有这个制作运行。");
     return toRun(this.db, row);
@@ -188,18 +211,21 @@ export class BusinessTools implements PiBusinessTools {
 
   async listProduction(context: RequestContext, input: ToolListProduction): Promise<ProductionIndexPage> {
     this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "list_production");
     return listProductionIndex(this.db, context.conversationId, input);
   }
 
   async searchMaterials(context: RequestContext, input: ToolSearchMaterials, signal?: AbortSignal): Promise<MaterialSearchResult> {
     this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "search_materials", { workId: input.workId ?? null });
     // 关联正式事项时核对归属；新组模型不再有固定阶段门槛，素材选择本身也不构成认可依据。
     const workId = input.workId ?? null;
     if (workId) requireWork(this.db, context.actorId, context.conversationId, workId);
-    // 省略 provider 时用默认来源；调用开始时捕获配置，本次请求内不受后续设置修改影响。
+    // 省略 provider 时优先已启用可用的同类来源（不改写用户指定来源、不广播查询）；调用开始时捕获配置，本次请求内不受后续设置修改影响。
     const client = this.stockClient();
-    const provider = input.provider ?? (input.kind === "audio" ? client.enabledServices().find(service => service.kinds.includes("audio"))?.serviceId : "pexels");
-    if (!provider) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "没有已启用的音乐素材来源；请在免费服务的音乐素材中查看配置。");
+    const resolved = client.resolveSearchProvider(input.provider, input.kind);
+    if (!resolved.ok) throw new AgentToolError("CAPABILITY_UNAVAILABLE", resolved.reason);
+    const { provider } = resolved;
     let found: StockCandidateInput[];
     try {
       found = await client.search(provider, {
@@ -231,6 +257,7 @@ export class BusinessTools implements PiBusinessTools {
 
   async readMaterialBatch(context: RequestContext, input: ToolReadMaterialBatch): Promise<MaterialBatch> {
     this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "read_material_batch");
     const batch = readMaterialBatch(this.db, context.actorId, input.batchId);
     if (!batch) throw new AgentError("NOT_FOUND", "没有找到这个素材批次。");
     const owned = this.db.prepare("SELECT conversation_id FROM material_search_batches WHERE id=?").get(input.batchId) as { conversation_id: string };
@@ -243,6 +270,7 @@ export class BusinessTools implements PiBusinessTools {
     if (!title) throw new AgentToolError("INVALID_INPUT", "视频标题不能为空。");
     const write = this.db.transaction(() => {
       this.requireRunningRequest(context);
+      assertContinuationToolAllowed(this.db, context.requestId, "start_work");
       const scope = { ownerId: context.actorId, conversationId: context.conversationId }, now = this.clock();
       if (input.adoptContent?.kind === "artifact_revision") {
         const artifact = getArtifactRow(this.db, context.actorId, input.adoptContent.artifactId);
@@ -267,6 +295,10 @@ export class BusinessTools implements PiBusinessTools {
 
   async readWork(context: RequestContext, input: ToolReadWork): Promise<WorkWithFeedback> {
     this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "read_work", {
+      workId: input.workId,
+      activate: input.activate === true,
+    });
     const work = requireWork(this.db, context.actorId, context.conversationId, input.workId);
     const projection = workProjection(this.db, work);
     // 与 executor 上下文共用同一只读查询：无 UI target 时模型仍能读到该视频的相关意见。
@@ -281,6 +313,7 @@ export class BusinessTools implements PiBusinessTools {
   async confirmReview(context: RequestContext, input: ToolConfirmReview): Promise<ReviewConfirmationResult> {
     const write = this.db.transaction((): ReviewConfirmationResult => {
       this.requireRunningRequest(context);
+      assertContinuationToolAllowed(this.db, context.requestId, "confirm_review");
       const scope = { ownerId: context.actorId, conversationId: context.conversationId };
       const origin = { kind: "user_message" as const, messageId: context.actionSourceMessageId };
       const now = this.clock();
@@ -303,6 +336,7 @@ export class BusinessTools implements PiBusinessTools {
   async recordWorkFeedback(context: RequestContext, input: ToolRecordWorkFeedback): Promise<FeedbackReceipt> {
     const write = this.db.transaction((): FeedbackReceipt => {
       this.requireRunningRequest(context);
+      assertContinuationToolAllowed(this.db, context.requestId, "record_work_feedback", { workId: input.workId });
       const work = requireWork(this.db, context.actorId, context.conversationId, input.workId);
       const message = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
       if (!message || message.conversation_id !== context.conversationId) throw new AgentError("NOT_FOUND", "没有找到本次用户消息。");
@@ -379,6 +413,7 @@ export class BusinessTools implements PiBusinessTools {
 
   async readTrends(context: RequestContext, input: ToolReadTrends, signal?: AbortSignal): Promise<TrendReadResult> {
     this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "read_trends");
     if (input.musicChart) {
       if (input.sourceIds) throw new AgentToolError("INVALID_INPUT", "平台热歌榜和 NewsNow 来源请分开读取。");
       if (!readFreeServiceSettings(this.db, input.musicChart).enabled) {
@@ -402,6 +437,7 @@ export class BusinessTools implements PiBusinessTools {
 
   async importMaterial(context: RequestContext, input: ToolImportMaterial, signal?: AbortSignal): Promise<MaterialImportResult> {
     const request = this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "import_material", { workId: input.workId ?? null });
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续采用素材。");
     if (input.workId) requireWork(this.db, context.actorId, context.conversationId, input.workId);
     if (!this.materials || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "素材下载通道未装配。");
@@ -412,6 +448,7 @@ export class BusinessTools implements PiBusinessTools {
 
   async deliverArtifacts(context: RequestContext, input: ToolDelivery): Promise<DeliveryReceipt> {
     this.requireRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
     // 第一段短事务：调用登记（F7 回执窗口的起点）。
     const register = this.db.transaction(() =>
       registerInvocation(this.db, this.clock(), {
@@ -437,6 +474,7 @@ export class BusinessTools implements PiBusinessTools {
         return receipt;
       }
       this.requireRunningRequest(context);
+      assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
       const { receipt } = applyDelivery(this.db, this.clock(), { request, epoch: context.executionEpoch }, input);
       commitInvocationResult(this.db, this.clock(), {
         ownerId: context.actorId, requestId: context.requestId, toolCallId: context.toolCallId,
@@ -452,6 +490,7 @@ export class BusinessTools implements PiBusinessTools {
 
   async prepareProduction(context: RequestContext, input: ToolPrepareProposal): Promise<Proposal> {
     const request = this.requireRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "prepare_production", { workId: input.spec.workId ?? null });
     requirePaidProduction(input.spec);
     if (
       request.skill_id === "colab-ltx-video" &&
@@ -509,7 +548,11 @@ export class BusinessTools implements PiBusinessTools {
 
     // 付费前探测：真实 render 目录（任一 assembly 分支）要求已有输入文件可读（事务外执行，结果随校验上下文进入事务）。
     const catalog = this.catalog();
-    const intent = bindReviewedVideoImages(this.db, {ownerId:context.actorId, conversationId:context.conversationId}, expandToolIntent(input.spec, catalog));
+    const scope = { ownerId: context.actorId, conversationId: context.conversationId };
+    assertPreExpandDirectorGuards(this.db, scope, context.actionSourceMessageId, input.spec, catalog);
+    const intent = bindReviewedVideoImages(this.db, scope, expandToolIntent(input.spec, catalog));
+    const enabledFreeKinds = [...new Set(this.stockClient().enabledServices().flatMap(service => service.kinds))];
+    const directorGuard = assertPostBindDirectorGuards(this.db, scope, context.actionSourceMessageId, intent, enabledFreeKinds);
     let probes: Map<string, RenderFileProbe> | undefined;
     if (intent.operations.some(op => op.kind === "video" && videoImageSlots(op.parameters).length) || catalog[RENDER_CATALOG_KEY]?.probeRenderInputs || catalog[NARRATED_CATALOG_KEY]?.probeRenderInputs
       || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs || catalog[MIXED_CATALOG_KEY]?.probeRenderInputs) {
@@ -528,12 +571,36 @@ export class BusinessTools implements PiBusinessTools {
       const { proposal } = applyPrepareProposal(this.db, now, {
         ownerId: context.actorId, conversationId: context.conversationId,
       }, intent, catalog, { requestId: context.requestId, messageId: context.actionSourceMessageId }, probes, input.replacesProposal, request.skill_id, flowQuotes);
+      if (directorGuard.isSmallSample && intent.workId) {
+        recordReferenceSampleProposal(
+          this.db,
+          now,
+          { ownerId: context.actorId, conversationId: context.conversationId, workId: intent.workId },
+          directorGuard.trackedRiskKeys,
+          proposal.id,
+          context.actionSourceMessageId,
+        );
+      }
+      const armed = armProposalContinuation(this.db, now, {
+        ownerId: context.actorId,
+        conversationId: context.conversationId,
+        requestId: context.requestId,
+        actionSourceMessageId: context.actionSourceMessageId,
+        proposalId: proposal.id,
+        proposalState: proposal.state,
+        priceDisclosure: proposal.price_disclosure,
+        spec: JSON.parse(proposal.spec_json) as import("../../shared/agent/generated/contracts.js").ProductionSpec,
+        replacesProposalId: input.replacesProposal?.proposalId ?? null,
+      });
+      const projectedRow = armed.updatedDisclosure && armed.updatedDisclosure !== proposal.price_disclosure
+        ? { ...proposal, price_disclosure: armed.updatedDisclosure }
+        : proposal;
       const result = { proposalId: proposal.id, digest: proposal.digest, state: proposal.state, expiresAt: proposal.expires_at };
       commitInvocationResult(this.db, now, {
         ownerId: context.actorId, requestId: context.requestId, toolCallId: context.toolCallId,
       }, result, proposal.id);
       saveAssistantMessage(this.db, now, request, "", "running");
-      return rowToProposal(proposal, this.db, this.catalog(), now);
+      return rowToProposal(projectedRow, this.db, this.catalog(), now);
     });
     const proposal = apply();
     this.crashPoint("after-prepare-commit");
@@ -543,6 +610,7 @@ export class BusinessTools implements PiBusinessTools {
   // 工程封存（publish_project）：把当前工程选定文件与入口冻结为 project 修订。
   // 只封存，不认可、不受理制作、不自动交付；在途制作也不阻塞保存后继工程（§4.2.1）。
   async publishProject(context: RequestContext, input: ToolPublishProject): Promise<ArtifactRevision> {
+    assertContinuationToolAllowed(this.db, context.requestId, "publish_project", { workId: input.workId });
     if (!this.creative || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "工程封存通道未装配。");
     const manifest = new Set(input.files);
     if (manifest.size !== input.files.length) throw new AgentToolError("INVALID_INPUT", "工程文件清单里有重复路径。");
@@ -629,6 +697,10 @@ export class BusinessTools implements PiBusinessTools {
   async editVideo(context: RequestContext, input: ToolEditVideo) {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本次请求已经交付。");
+    const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "edit_video", {
+      ...("workId" in input ? { workId: input.workId } : {}),
+      editAction: input.action,
+    });
     if (!this.edits || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "尚未接入素材剪辑。");
     const scope = { ownerId: context.actorId, conversationId: context.conversationId };
     const summary = (job: EditJob, latestJob?: EditJob) => {
@@ -747,9 +819,17 @@ export class BusinessTools implements PiBusinessTools {
     const intent = input.action === "direct" ? directEdit(this.db, scope, input, project => {
       const originals = this.requireFlowEditAuthorization(request, input.clips.map(clip => clip.source.revisionId));
       const batch = originals.length === 1 ? originals[0] : undefined;
-      return !!batch && !!matchFlowOriginals(project, request.text, batch.plan, operationsFor(this.db, batch.run.id));
-    }) : recutEdit(this.db, this.blobs, scope, input);
-    const receipt = await this.renderProject(context, intent, input.action === "recut" ? input.runId : undefined);
+      return !!batch && !!matchFlowOriginals(project, activeContinuation ? "按原目标" : request.text, batch.plan, operationsFor(this.db, batch.run.id));
+    }) : input.action === "patch" ? (() => {
+      // patch 替换画面若引用 Flow 原片，同样先受 Flow 原片权限校验，不能借旧委托改原片。
+      const replacementRevisions = (input.pictureReplacements ?? []).map(item => item.source.revisionId);
+      if (replacementRevisions.length > 0) {
+        this.requireFlowEditAuthorization(request, replacementRevisions);
+      }
+      return patchEdit(this.db, this.blobs!, scope, input);
+    })() : recutEdit(this.db, this.blobs, scope, input);
+    const parent = input.action === "recut" || input.action === "patch" ? input.runId : undefined;
+    const receipt = await this.renderProject(context, intent, parent);
     return { runId: receipt.run.id, state: receipt.run.state };
   }
 
@@ -765,9 +845,15 @@ export class BusinessTools implements PiBusinessTools {
       const plan = flowOriginalPlan(specFor(this.db, run));
       return plan ? [{ run, plan }] : [];
     });
-    if (originals.some(({ plan }) => plan.requestId === request.id)
-      || (originals.length > 0 && !hasExplicitFlowEditInstruction(request.text))) {
+    if (originals.length > 0 && isFlowRunAuthorizedByContinuation(this.db, request, originals.map(item => item.run))) {
+      return originals;
+    }
+    const sameTurn = originals.some(({ plan }) => plan.requestId === request.id);
+    if (sameTurn) {
       throw new AgentToolError("AUTHORIZATION_REQUIRED", "请先交付本次生成的 Flow 原片，等用户另发消息明确要求剪辑或合并。");
+    }
+    if (originals.length > 0 && !hasExplicitFlowEditInstruction(request.text)) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前已有 Flow 原片，但本轮尚未获得剪辑或合并授权；请等用户另发消息明确说明剪辑、合并或局部修改要求后再执行。");
     }
     return originals;
   }
@@ -776,17 +862,51 @@ export class BusinessTools implements PiBusinessTools {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     if (!this.production || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "免费本地渲染通道未装配。");
-    const refs = input.operations.flatMap(op => op.inputs);
-    const originals = this.requireFlowEditAuthorization(request,
-      refs.flatMap(ref => ref.kind === "artifact_revision" ? [ref.revisionId] : []),
-      refs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : []));
+    const opRefs = input.operations.flatMap(op => op.inputs);
+    const opRevisionIds = opRefs.flatMap(ref => ref.kind === "artifact_revision" ? [ref.revisionId] : []);
+    const opBlobIds = opRefs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : []);
+    const allRefs = [...input.inputSources, ...opRefs];
+    const subtitleRevisionIds = input.operations.flatMap(op => {
+      const subtitles = op.parameters.assembly === "mixed_concat" ? op.parameters.subtitles : undefined;
+      if (!subtitles) return [];
+      return [subtitles.track.revisionId, ...(subtitles.otherTracks?.map(track => track.revisionId) ?? [])];
+    });
+    const musicCandidateIds = input.operations.flatMap(op => {
+      const candidateId = op.parameters.assembly === "mixed_concat" ? op.parameters.music?.candidateId : undefined;
+      return candidateId ? [candidateId] : [];
+    });
+    const continuationCheck = {
+      workId: input.workId,
+      isLocalRenderAdmission: true,
+      renderPurpose: input.purpose,
+      hasReviewInputs: input.reviewInputs.length > 0,
+      hasCodeProject: input.operations.some(op => op.parameters.assembly === "code_project"),
+      overwritesExistingDraft: input.operations.some(op => op.target.item.mode === "existing" || op.baseRevisionId !== undefined),
+      hasParentRun: parent !== undefined,
+      inputRevisionIds: [...new Set([
+        ...allRefs.flatMap(ref => ref.kind === "artifact_revision" ? [ref.revisionId] : []),
+        ...subtitleRevisionIds,
+      ])],
+      inputBlobIds: [...new Set(allRefs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : []))],
+      musicCandidateIds,
+    } as const;
+    const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
+    const originals = this.requireFlowEditAuthorization(request, opRevisionIds, opBlobIds);
     const probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, input);
     const current = this.requireRunningRequest(context);
     if (current.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
+    if (activeContinuation) {
+      assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
+    }
     const batch = originals.length === 1 && !parent ? originals[0] : undefined;
-    const project = batch ? alignFlowOriginals(input, request.text, batch.plan, operationsFor(this.db, batch.run.id), probes) : input;
-    return this.production.admitLocalRender(context.actorId, context.conversationId,
+    const alignText = activeContinuation ? "按原目标" : request.text;
+    const project = batch ? alignFlowOriginals(input, alignText, batch.plan, operationsFor(this.db, batch.run.id), probes) : input;
+    const receipt = this.production.admitLocalRender(context.actorId, context.conversationId,
       { requestId: context.requestId, messageId: context.actionSourceMessageId }, project, probes, parent);
+    if (activeContinuation) {
+      recordContinuationDeliveryRun(this.db, this.clock(), activeContinuation.id, receipt.run.id);
+    }
+    return receipt;
   }
 
   // 免费配音（dub_free）：edge-tts 维护版客户端产 mp3 与词级边界；时长按真实解码结果落库，
@@ -794,6 +914,7 @@ export class BusinessTools implements PiBusinessTools {
   // 不暗换付费 speech 型号、不换语音重试。
   async dubFree(context: RequestContext, input: ToolDubFree, signal?: AbortSignal): Promise<DubFreeResult> {
     const request = this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "dub_free", { workId: input.workId ?? null });
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再生成免费配音。");
     if (this.requireSpeechConfirmation) {
       throw new AgentToolError(
@@ -882,9 +1003,26 @@ export class BusinessTools implements PiBusinessTools {
   async createSubtitles(context: RequestContext,input:ToolCreateSubtitles,signal?:AbortSignal):Promise<SubtitleReceipt> {
     const check=()=>{if(this.requireRunningRequest(context).delivery_closed) throw new AgentError("DELIVERY_CLOSED","这次请求已完成交付。");};
     check();
+    assertContinuationToolAllowed(this.db, context.requestId, "create_subtitles", { workId: input.workId });
     if(!this.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE","字幕素材存储未装配。");
     const work=requireWork(this.db,context.actorId,context.conversationId,input.workId);
     return createSubtitle(this.db,this.blobs,this.clock,context.actorId,work.id,{commandId:digestOf([context.requestId,context.toolCallId]),expectedRevision:work.revision,source:input.source,stylePreset:input.stylePreset ?? "clean_bottom"},{id:context.requestId,check},signal);
+  }
+
+  async updateWorkMemory(context: RequestContext, input: DirectorWorkMemoryPatch) {
+    const write = this.db.transaction(() => {
+      const request = this.requireRunningRequest(context);
+      if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成交付，不能再修改作品记忆。");
+      assertContinuationToolAllowed(this.db, context.requestId, "update_work_memory", { workId: input.workId });
+      return upsertWorkDirectorMemory(
+        this.db,
+        this.clock(),
+        { ownerId: context.actorId, conversationId: context.conversationId },
+        input,
+        context.actionSourceMessageId,
+      );
+    });
+    return write();
   }
 
   private requireRequest(context: RequestContext): RequestRow {
@@ -1025,6 +1163,8 @@ export interface ActiveRequestContext {
   actionSourceMessageId: string;
   /** 本回合明确激活的创作（start_work 成功或 read_work activate）；新请求自动清空。 */
   activatedWorkId?: string;
+  /** 宿主在获授权生产完成后唤醒的受控主动接续上下文（仅限绑定作品免费本地混剪与交付）。 */
+  continuation?: ActiveContinuationContext;
   nativeRecovery?: boolean;
 }
 
@@ -1049,7 +1189,11 @@ export function buildAgentTools(
         parameters: Type.Object({
           path: Type.String({ minLength: 1, maxLength: 512, description: "技能目录内的相对路径，例如 video-script/SKILL.md" }),
         }),
-        async execute(_toolCallId, args) {
+        async execute(toolCallId, args) {
+          requireContext(holder, toolCallId);
+          if (holder.current?.continuation) {
+            throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续阶段禁止读取技能文件。");
+          }
           const relativePath = String((args as { path?: unknown }).path ?? "");
           let resolved: string;
           try { resolved = realpathSync(isAbsolute(relativePath) ? relativePath : join(skillRootReal, relativePath)); }
@@ -1068,19 +1212,25 @@ export function buildAgentTools(
     })()
     : null;
 
+  // 同一批工具共享字段说明去重集：相同字段说明在首次出现的工具内完整保留，后续工具不重复抄写同一说明。
+  const sharedDescriptions = new Set<string>();
+  const schemaOf = (defName: string) => inlineSchema(defName, sharedDescriptions);
+
   const readArtifact: ToolDefinition = {
     name: "read_artifact",
     label: "读取产物修订",
-    description: "读取当前会话某个产物指定修订的完整内容。文本与工程清单直接读回；图片返回真实图像；仅本轮用户明确要求读视频画面或字幕时可读对应内容，粗剪用 edit_video，按目标精选另由用户授权。视频按 frameTimesMs（毫秒，最多 8 个时间点）抽取带时间标注的画面；未给时间点时返回头/中/尾三个代表帧并写明已看范围。音频只返回可证实的事实（时长/采样率），没有独立听过音频的能力时不声称听过。作品库文件卡（format=file）文本类读回原文、二进制只给事实清单，不把字节冒称文本。修改前必须先读过用户绑定的基准修订。返回的 revision.digest 是修订JSON身份摘要，不是媒体文件SHA-256；不要把它与 inputs 文件字节摘要比较，宿主已核对冻结输入身份。",
-    parameters: inlineSchema("ToolReadArtifact"),
+    description: "读取当前会话产物指定修订。文本/工程直读；图片返原图；视频按 frameTimesMs（最多8点）抽帧，未给则返头/中/尾3帧并标已看范围；音频仅返时长/采样率不冒称听过；作品库文件文本直读、二进制仅给事实。改前先读绑定基准。",
+    parameters: schemaOf("ToolReadArtifact"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       const input = args as ToolReadArtifact;
       const revision = await tools.readArtifact(context, input);
       const content = revision.content;
-      const mediaPresentation = media && content.format === "media" ? await presentMedia(media.blobs, context.actorId, content, input.frameTimesMs, signal) : null;
+      const isContinuation = Boolean(holder.current?.continuation);
+      // 接续回合只允许读取允许清单内素材的结构化元数据/时长，绝不向模型外发图片像素、视频帧或作品库文件字节。
+      const mediaPresentation = !isContinuation && media && content.format === "media" ? await presentMedia(media.blobs, context.actorId, content, input.frameTimesMs, signal) : null;
       if (mediaPresentation) return { content: mediaPresentation, details: { privateEditMedia: content.format === "media" && content.mimeType.startsWith("video/"), artifactId: revision.artifactId, revisionId: revision.revisionId } };
-      const filePresentation = media && content.format === "file" ? await presentFile(media.blobs, context.actorId, content) : null;
+      const filePresentation = !isContinuation && media && content.format === "file" ? await presentFile(media.blobs, context.actorId, content) : null;
       if (filePresentation) return { content: filePresentation, details: { artifactId: revision.artifactId, revisionId: revision.revisionId } };
       const note = content.format === "media" && (content.mimeType === "video/mp4" || content.mimeType === "video/webm" || content.mimeType === "video/quicktime") && !input.frameTimesMs
         ? "（视频修订：给出 frameTimesMs 时间点后可抽取对应画面）" : "";
@@ -1099,13 +1249,8 @@ export function buildAgentTools(
   const deliverArtifacts: ToolDefinition = {
     name: "deliver_artifacts",
     label: "交付本轮草稿",
-    description: "将本轮需要用户审阅的草稿或修订放到工作台（items 为 1-8 项，可包含不同主题与类型）。这是交草稿，不是定稿或确认；视频创作中的内容草稿也必须用本工具交付，不能仅在聊天中输出。Prompt 和普通讨论仍直接在聊天中回复。准备齐本轮草稿后一次提交；成功后暂停等用户。修改项必须精确匹配 artifactId 与当前 baseRevisionId。修改前必须先 read_artifact 读过用户绑定的基准修订；没有预绑定也要按用户文字指名与 read_artifact 解析真实对象，不确定时只问一次。"
-      + "正式视频事项的草稿用 reviewGroups 说明归属：已有组/项传准确 groupId/itemId（以 start_work、read_work 或此前交付回执返回的为准，不要编造）；新组/项用 create 并自带 key（仅本次调用内去重）、title、label、role、required，服务端一次分配身份并在回执 reviewTargets 里返回稳定 id。新项可以先无主稿，交付后按制作进度补；不要为取得 id 先交占位媒体。"
-      + "每个交付项按需要附 inputSources（实际采用的内容来源，真实修订或逐字消息原文）与 reviewInputs（本次制作必需的认可依据，引用 read_work 返回的准确 confirmationId）；代码生成的媒体必须先 publish_project，再以对应 project 修订参与交付。"
-      + "本地产出用 content 的 local_output 分支引用已登记的 run/operation 输出或产物修订；不要引用 bash 临时文件或裸工作区路径。"
-      + "多段落文稿用 MarkdownContent.sections 分段：每段带稳定 id、title 与完整可独立阅读的 text，按阅读/播放顺序排列。正文和分镜中的换行在 JSON 中只转义一次，解析后应为实际换行。用户要采用聊天原文或已有修订作内容时不要交付副本，改用 confirm_review 在认可动作里直接引用原文或修订。"
-      + "同一次交付原子完成并关闭本回合变更边界；成功后只做说明，等用户下一步。",
-    parameters: inlineSchema("ToolDelivery"),
+    description: "交付本轮草稿或修订到工作台（items 1-8 项；草稿不等于确认，完成后停下等用户）。revise 须先 read_artifact 并匹配 artifactId/baseRevisionId。视频事项用 reviewGroups 指明归属（已有传准确 id，新建用 create 带 key/title/label/role/required）；按需附 inputSources/reviewInputs；本地产出用 local_output；多段文稿用 sections；采用原文用 confirm_review 勿交副本。",
+    parameters: schemaOf("ToolDelivery"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const receipt = await tools.deliverArtifacts(context, args as ToolDelivery);
@@ -1119,20 +1264,11 @@ export function buildAgentTools(
   const prepareProduction: ToolDefinition = {
     name: "prepare_production",
     label: "准备制作提案",
-    description: "用户明确委托准备付费制作后，创建待确认的提案（含服务端报价与有效期）；本工具不能批准执行。纯本地拼接、混音或代码渲染（尤其是 code_project）直接用 render_project，不要把 code_project 放进 prepare_production 的 render 操作；含付费媒体的整批操作一次提案（仅可内联受目录支持的 ordered_concat / narrated_concat / timed_narrated_concat / mixed_concat），不拆出部分先执行。"
-      + "对话文字可直接用 spec.inputSources 的 message_text 分支（真实 messageId 加逐字原文），没有作品引用时 inputSources 留空，不要为此先创建 Prompt 作品。"
-      + "模型与启用参数取自 frame-current-state.mediaModels；render 为本地合成，model:null。按本次需要安排操作，不额外增加步骤；创建次数由通道固定，不要自行加重试。"
-      + 'Flow 视频例外，禁止与 render 同批。没有已认可的审阅依据时，普通原片用 purpose="draft"、reviewInputs=[]，仍须用户确认费用。普通文生视频只传一个 video 和一个 text 输入，原生 resolution=720p，outputCount=1，durationSeconds 填目标总秒数（1–120 整数，未指定填 15）。超过 15 秒时先写共用主体和场景，换行按顺序写“镜头1：动作和运镜”“镜头2：接续动作和运镜”等。每 15 秒一镜，尾数另算一镜，超出 120 秒先说明上限，不能先做一部分。一次确认只生成各 15 秒的独立原片，主输出指向末镜。交付后等用户另行要求剪辑或合并，不自动续剪。只剪已有原片不调用本工具。'
-      + "最终输出为视频时（包括单条试片、草稿、预览）必须带当前会话的非空 workId 和 outputTarget，没有作品先 start_work，再核价。正式整片（purpose=production）的必要依据还需通过 confirm_review 认可。受理依据放 reviewInputs（引用 read_work 返回的准确 confirmationId 与事项），实际生成输入放 inputSources，两者不要混同。已认可的方案修订直接作为 inputSources 引用，不复制、不追加报价到正文、不让用户重新认可同一稿。"
-      + "spec.outputTarget 声明成片交付到哪个审阅组/事项：已有组/项传 read_work 或交付回执里的准确 groupId/itemId，或用 create 声明新组/新项（角色须接收视频，如 video/clip）。最终视频提案缺少 outputTarget 会被拒绝，服务端不会替用户猜位置；需要核对当前组结构就先 read_work。"
-      + "带独立逐字配音的方案必须在 MarkdownContent.narrationText 保存整条旁白原文，speech 的实际输入逐字一致。同稿同句重报直接引用同一方案修订；换台词先交新方案。不得用旧方案引用配新台词。"
-      + "用户明确说替换某张报价（例如降低并替换原额度）时，replacesProposal 传 read_proposal 读到的准确 proposalId/digest；只撤同事项同方案同范围的指定旧单。普通备选不填。替换额度不足返回 stale 并明确旧报价已撤、本次未就绪，不让用户回用旧高额度。"
-      + "为已有视频准备新版本时，先用 read_run / read_proposal 核对上一版实际使用的输入与产出：未受影响的段落直接引用原有 blob 或产物修订作为 render 输入，只为受影响的段落新增生成操作；本会话已采用的素材同样优先复用。不为省事把所有片段重新生成，也不为复用重复安排付费操作。"
-      + "需要指定片段区间/图片停留时用 timed_narrated_concat：segments 按成片顺序给出视频 inputSlot/startMs/durationMs 或图片 inputSlot/durationMs，narrationInputSlot 指定旁白；成片时长取片段之和，旁白替换原声、不足补静音、超过画面总长会如实失败。"
-      + "三路声音用mixed_concat：segments与必需segmentIds逐段对应方案，video逐段originalGain（省略1）；可加一路已采用music（candidateId绑定该音频槽，明确选区/位置/播放长/repeat/gain/fades/duckUnderNarration）和完整narration（槽/位置/gain）。gain0–1，画面总长≤120s，全部输入合计≤24。音乐不足不暗循环；独立配音不裁词、不变速、不延长画面；未知原声不能假装分离人声和背景乐。"
-      + "换音乐或音量直接用 render_project：先 read_run 核对原片段与音轨，原运行来自提案时再用其 proposalId 读取准确提案，复用原始视觉段、原声设置和既有配音。不能用已经混旧曲的整片再叠新曲，也不重生相同画面/旁白。只换型号/音色/台词才有新speech。明确本次 Colab（如选用 colab-ltx-video）或 MiniMax 时，必须用 frame-current-state.mediaModels 中对应 providerId 的准确 binding，不改全局默认，若该通道未启用或参数不满足则如实说明并给出现有可用选择，绝不偷换其他厂商提交提案。新混音仍交视频草稿，等待用户认可。"
-      + "ordered_concat/narrated_concat 保持完整保留素材与旁白的原语义，不裁剪；无法满足时长差距时如实说明，不得声称可达成长度。",
-    parameters: inlineSchema("ToolPrepareProposal"),
+    description: "用户明确委托付费制作或新配音后创建待确认提案（含服务端报价与有效期），不能自签授权。纯本地合成/混音/code_project 走 render_project；含付费媒体的整批一次提案（可内联 ordered_concat/narrated_concat/timed_narrated_concat/mixed_concat）。"
+      + "模型取自 frame-current-state.mediaModels；点名通道（如 Flow/Colab/MiniMax/Edge）传精确 binding 与 modelSource=\"user_named\"，未启用时如实说明不暗换。render 为本地合成（model:null）。"
+      + 'Flow 视频禁与 render 同批：单 video + 单 text，原生 720p、outputCount=1，durationSeconds 填目标总秒数（1–120，默认 15，每 15 秒一镜，新提案自动附带 hdMaxCredits 优先取官方 1080p，15s=5/8s=0），普通请求用 purpose="draft" 先交原片。最终输出为视频必带非空 workId 与 outputTarget；正式整片（purpose="production"）另须带已认可 reviewInputs（confirmationId）。'
+      + "独立配音全文放方案 narrationText 且 speech 原文逐字一致；换台词先交新方案。明确替换旧报价传 replacesProposal；新版本先 read_run/read_proposal 复用未变素材，不重生成未改动段落。详见 flow-video 与 multi-source-director 技能。",
+    parameters: schemaOf("ToolPrepareProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const proposal = await tools.prepareProduction(context, args as ToolPrepareProposal);
@@ -1146,10 +1282,8 @@ export function buildAgentTools(
   const publishProject: ToolDefinition = {
     name: "publish_project",
     label: "封存代码工程",
-    description: "把当前工程要留存的源码、模板、字体与时间线连同运行入口冻结为一份 project 修订（files 为 1-512 个工作区相对路径；entrypoint 执行清单内文件；dependencyLocks/timelineFiles 必须是清单成员）。只封存：不认可、不受理制作、不把文件自动当成交付卡；之后用 render_project 执行或以 local_output/artifact_revision 引用这份修订。sourceRevisions 记录本次实际采用的会话内修订，逐字素材引用真实修订，不复制内容。改工程时传 artifactId 与准确 baseRevisionId，按清单整体替换。运行前收集，不定稿时补采当前目录。"
-      + "工程真正用到的 Skill 模板/字体/脚本先复制进工作区并列入 files，entrypoint 不引用 /skills/ 只读路径（执行环境不挂载它）。"
-      + "在途制作不阻塞保存后继工程；同一工程的后续版本先改工作区文件再重新封存。",
-    parameters: inlineSchema("ToolPublishProject"),
+    description: "将工作区工程文件与 entrypoint 封存为 project 修订（files 1-512 相对路径，entrypoint/locks/timeline 须在清单内，不引用 /skills 路径；sourceRevisions 记实际修订）。仅封存不渲染/不认可；改版传 artifactId + baseRevisionId。",
+    parameters: schemaOf("ToolPublishProject"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const revision = await tools.publishProject(context, args as ToolPublishProject);
@@ -1162,9 +1296,11 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "Flow 原片仅在用户之后另行明确要求剪辑或合并时使用。先 read_run 和 read_proposal 核准原片修订、镜序与目标。direct 新建剪辑组和草稿，保留原片，不重新核价或生成。用户指定的剪点超界时说明可用时长，不改动剪点。"
-      + "明确剪法 direct：clips 按序指定原片时间区间和音量。改成片 recut：keep 是成片时间轴上要保留的毫秒区间（仅限已入选片段，不能凭空找回未入选原素材）。需要取舍时只能 suggest 先给建议并等待用户确认：短剧、同场戏、多段实拍、去重复动作与动作衔接兼保护对白一律用 highlights；只有口播/按逐字稿剪辑或明确要生成校对字幕才用 speech。read 读取公开元数据（sources/shots/removed/items/locked，可选 revision 预览与当前版的差异），绝不返回字幕原文、对白摘录、文件名或模型理由；若用户说“恢复第三条”等表述可能指素材 3、成片第 3 镜或已删第 3 段，先列出简短候选供选，不猜测。revise 复用准确 order 与 locked，无权自动批准或渲染；已出片任务想找回未入选原素材时指引用户在工作台点击“回到原片调整”。",
-    parameters: inlineSchema("ToolEditVideo"),
+    description: "剪辑现有素材（Flow 原片须另发明确剪辑/合并/后期修改指令，或处于明确完整成片委托的 activeContinuation 内执行 direct）。先 read_run/read_proposal 核准修订与可用时长，剪点超界不擅改。"
+      + "direct：按 clips 区间新建剪辑草稿（可配 music/musicGain/subtitles/audioMix/dataCards），保留原片。"
+      + "patch：局部修改成片，传 runId + baseRevisionId（恢复旧版另传 restoreRunId/restoreRevisionId）；pictureReplacements 按 1 基 shotIndex、segmentId 或 startMs+endMs 换画保声音（preserveOriginalAudio 默认保原声），并支持改/去 music、originalGain、segmentGains、narrationGain、audioMix、subtitles、dataCards；不借旧委托改原片。"
+      + "recut：在成片时间轴 keep 内裁切。suggest：需取舍时先给建议等确认（短剧/实拍/保对白用 highlights，口播/校对字幕用 speech）。read 仅返回公开元数据，歧义先列候选供选；revise 提交完整 order/locked；找回未入选原素材指引工作台“回到原片调整”。",
+    parameters: schemaOf("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
@@ -1173,12 +1309,9 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "把已有素材或冻结工程交给现有本地 worker 免费执行，立即返回 run（后台完成，不等待结果、完成后不自动点评），不创建提案、授权或费用。每个操作声明 operationId/outputSlot、inputs、现有 RenderParameters 与 target：支持 code_project、ordered_concat、narrated_concat、timed_narrated_concat、mixed_concat。后四种可省略宽高，按上游视觉片段主画幅选 720p/1080p。竖屏、方形或横屏可显式指定偶数宽高和 24、25、30 或 60fps；片段可设 contain_pad、cover_crop、blur_backdrop，静帧可设 kenBurns。纯本地整批走本工具；要新增付费图片/视频/配音时，完整批次走 prepare_production 一次确认。"
-      + 'Flow 原片须等用户另发明确剪辑或合并指令。核实已取回的媒体、顺序和保留区间后，普通合并用 purpose="draft"，target.group 和 target.item 均用 mode="create" 新建剪辑组和草稿，勿覆盖原片，不再报价或生成。'
-      + "native 输入按数组下标指定槽位；ordered_concat 按顺序拼接（原声按 audioMode），narrated_concat 完整保留画面与旁白，timed_narrated_concat 按 segments 区间/静帧时间合成。mixed_concat 的 segmentIds 与 segments 对应，可设置逐段 originalGain、一路已有 music 和完整 narration；音乐选区、位置、播放长、repeat、gain、fades、duckUnderNarration 都要明确，不暗循环、不加速或裁旁白。music.candidateId 仅引用已采用的音乐候选，本地已登记音轨可省略；musicSource 由服务器从真实输入解析，不能自填许可。"
-      + "code_project 的 projectRevision 用 publish_project 返回的准确修订，entrypoint 必须与冻结入口一致，outputPath 不与封存文件或 inputs/<slot>.* 同名；expectedMediaKind 与尺寸/采样率/声道/fps 字段按实际媒体填写。媒体输入物化为 inputs/<slot>.<扩展名>，operation_output 可串接批内输出；按冻结 argv 执行，正常退出却没有声明输出仍失败。target 已有组/项传准确 id，新组/项用 create 声明并由服务端分配身份。"
-      + "purpose=production 时批内每个视频都受组审阅认可约束，reviewInputs 引用 read_work 的准确 confirmationId 与采用版本；预览草稿可空。受理后该作品在途期间不再受理新制作，保存后继工程与独立认可不受影响。完成先落 target 草稿，不自动认可或定稿；需要正式交付时用 deliver_artifacts 引用运行输出。",
-    parameters: inlineSchema("ToolRenderProject"),
+    description: "将已有素材或冻结工程交给本地 worker 免费执行并立即返回 run（不建提案/不扣生成费）。支持 code_project、ordered_concat、narrated_concat、timed_narrated_concat、mixed_concat（后四种可省宽高按主画幅自动选 720p/1080p）。"
+      + 'Flow 原片须另获明确剪辑/合并指令（或受控 activeContinuation）；普通合并用 purpose="draft" 新建剪辑组和草稿，勿覆盖原片。mixed_concat 需 segments+segmentIds，可配逐段 originalGain、已有 music（仅已采用候选带 candidateId，musicSource 由服务端解析）和完整 narration，不暗循环/不裁旁白。code_project 传 publish_project 修订且 outputPath 不与输入冲突；purpose="production" 仍受组审阅认可约束。',
+    parameters: schemaOf("ToolRenderProject"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const receipt = await tools.renderProject(context, args as ToolRenderProject);
@@ -1237,7 +1370,7 @@ export function buildAgentTools(
   const searchMaterials: ToolDefinition = {
     name: "search_materials",
     label: "搜索免费素材",
-    description: "搜索已启用来源的图片、视频或音乐（kind=image|video|audio，limit 1-10）。provider省略时图片/视频沿Pexels，音乐默认首个已启用曲源，也可按需求指定。Incompetech适合按英文情绪、乐器或曲名找配乐，Wikimedia适合乐曲与演唱录音；需要比较来源可分别搜索。指定来源不暗换。普通找音乐不start_work。候选按批次保存；跨轮先read_material_batch读取原批次与序号，不能取最新批次替代。采用后才可deliver_artifacts交音频草稿。声乐与语言只按来源标注，未知不猜，不能说已经听过；无previewUrl时采用后本地试听。为正式视频找素材须带workId并遵守暂停。视觉dimensionsKind=source仅指原作，download才是可采用变体，实际像素看采用结果。",
+    description: "搜索已启用来源的图片/视频/音乐（kind=image|video|audio，limit 1-10）。省略 provider 时图/视默认 Pexels、音乐默认首个已启用曲源；指定来源不暗换。候选按批次存库，跨轮用 read_material_batch 读原批次；为正式视频找素材带 workId。不冒称已听过音频。",
     parameters: inlineSchema("ToolSearchMaterials"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -1268,7 +1401,7 @@ export function buildAgentTools(
   const startWork: ToolDefinition = {
     name: "start_work",
     label: "开始视频创作",
-    description: "用户明确要正式做一条视频后，为这条视频建立创作事项（标题由用户内容概括）并作为本回合的创作工作区，之后的原生工具直接服务它。用户同时明确采用已有独立脚本或消息原文时，给 adoptContent 准确来源，本次采用直接建立内容事项和真实认可，不复制正文或修订、不要求重复认可，也不自动制作。只开始作品时省略 adoptContent。普通 Prompt、热点讨论、单独写脚本不要调用。推进节奏按用户需要建审阅组（内容、画面声音方案、成片等），必选依据经用户认可后才能用于正式制作；用户明确要先看局部预览时可以直接做预览，不强迫先补内容稿。",
+    description: "用户明确要做一条视频时建立创作事项（标题由内容概括）；同时采用已有独立脚本或原文时传 adoptContent 一步建事项并记认可。普通聊天、热点或单独写脚本不调用。",
     parameters: inlineSchema("ToolStartWork"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -1283,13 +1416,13 @@ export function buildAgentTools(
   const readWork: ToolDefinition = {
     name: "read_work",
     label: "读取视频创作状态",
-    description: "读取一条视频创作的审阅组与各项当前稿/已认可对象（confirmationId 与 action）、组版本与关联运行，并附带该视频的相关意见。回答“现在到哪一步/认可的是哪版/有哪些意见”前先用它核对事实。默认只读，不改写入目标；要切换本回合后续原生工具服务的创作时传 activate: true（例如同时有多条创作、用户要继续另一条），它只确定工具归属，不认可、不创建制作。",
+    description: "读取视频创作的审阅组、当前稿/已认可对象（confirmationId 与 action）、关联运行与意见。默认只读；切换本回合原生工具服务的作品时传 activate: true。",
     parameters: inlineSchema("ToolReadWork"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const input = args as ToolReadWork;
       const work = await tools.readWork(context, input);
-      if (input.activate && holder.current) {
+      if (input.activate && holder.current && !holder.current.continuation) {
         holder.current.activatedWorkId = work.id;
         // §11.7 来源7：显式切换作品后按新目标准备输入；默认只读 read_work 不写入。
         if (libraryInputs) await libraryInputs.ensure(context.actorId, context.conversationId, work.id);
@@ -1301,8 +1434,8 @@ export function buildAgentTools(
   const confirmReview: ToolDefinition = {
     name: "confirm_review",
     label: "记录审阅认可",
-    description: "记录用户当前消息明确表达的认可：普通组用 workId/groupId/items/action，逐项给出准确当前来源；approve 认可后暂停，approve_and_continue 认可并继续所需创作，finalize_video 定稿已交付的成片。kind=standalone_artifact 只认可当前独立脚本的 artifactId/revisionId，不建立作品或开始视频。kind=adopt_preview 用准确 workId/groupId/itemId/source 将已交付预览同字节采用并定稿。结构化按钮消息只能执行原动作与目标，不能把认可或继续升级成定稿；普通自然语言可明确认可不同目标并定稿。不能提前认可本次消息后才产生的产物，也不能假设认可或绕过改稿失败。本工具不受理制作。",
-    parameters: inlineSchema("ToolConfirmReview"),
+    description: "记录用户本轮明确表达的认可：普通组用 workId/groupId/items/action（approve 暂停、approve_and_continue 认可并继续、finalize_video 定稿）；独立脚本用 standalone_artifact；预览直定稿用 adopt_preview。结构化按钮仅执行原目标动作；不受理制作、不替用户假设。",
+    parameters: schemaOf("ToolConfirmReview"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const result = await tools.confirmReview(context, args as ToolConfirmReview);
@@ -1315,7 +1448,7 @@ export function buildAgentTools(
   const recordWorkFeedback: ToolDefinition = {
     name: "record_work_feedback",
     label: "记录稿件意见",
-    description: "把用户本轮消息里对某稿件/成片的具体意见关联到该修订（记入原消息的 target/references/feedback，原文不变）。给出 artifactId+baseRevisionId 时针对那份修订；用户意见针对某视频本身而其内容主稿是聊天原文时，给出 workId，artifactId 与 baseRevisionId 均传 null，意见按该视频与所采用原文关联，不复制稿件。意见只作为下一版依据，不改变正在制作或已开始的版本。用户意见明确针对成片某一片段时，从 read_run 的 run.segments 取 runId 与 segmentId 传入 segment（片段意见需落在具体主稿上）；不要指向不存在的片段，也不要把整片意见写成片段意见。",
+    description: "将用户本轮对某稿件/成片/片段（read_run 的 runId+segmentId）的具体修改意见关联到准确修订（内容为聊天原文时传 workId 且 artifactId/baseRevisionId 传 null），不改原稿，仅作下一版依据。",
     parameters: inlineSchema("ToolRecordWorkFeedback"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -1342,7 +1475,7 @@ export function buildAgentTools(
   const importMaterial: ToolDefinition = {
     name: "import_material",
     label: "采用候选素材",
-    description: "采用本会话原批次的准确candidateId并登记真实来源；重复采用复用原文件与首次许可。只是内容准备，不认可方案、不授权制作、不定稿；正在为视频采用须带workId。FreeToUse免费音乐只适用个人社交平台UGC且署名，须从用户明确用途填写usage:personal_social_ugc；商业/品牌/赞助等other不适用，用途不明只问这一点，不自动买许可。下载失败如实报告，不以目录成功称已可用。视觉实际像素看返回dimensions，音频返回实际时长与可播放blob。",
+    description: "采用本会话原批次的准确 candidateId 并登记真实来源（重复采用复用原文件；为视频采用带 workId，不代表认可或授权）。FreeToUse 仅限个人 UGC（usage=personal_social_ugc），商业/未知用途先问清；下载失败如实报告。",
     parameters: inlineSchema("ToolImportMaterial"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -1362,7 +1495,7 @@ export function buildAgentTools(
   const dubFree: ToolDefinition = {
     name: "dub_free",
     label: "免费配音",
-    description: "仅在未装配统一媒体确认池的离线环境中直接合成 Edge 免费语音；常规创作请统一使用 prepare_production 提交 kind=speech 操作（可选用 mediaModels 中的 providerId=edge-tts 免费配音或付费配音），由用户在提案卡片核对默认/所选模型与音色并点击确认后，自动产出带真实解码时长 durationMs、词级时间边界与字幕的 MP3。",
+    description: "仅无统一确认池的离线环境直调 Edge 免费配音；常规创作请用 prepare_production 提交 kind=speech（含 edge-tts），由用户确认后生成 MP3、词级边界与字幕。",
     parameters: inlineSchema("ToolDubFree"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -1374,8 +1507,61 @@ export function buildAgentTools(
     },
   };
 
+  const updateWorkMemory: ToolDefinition = {
+    name: "update_work_memory",
+    label: "更新作品创作记忆",
+    description: "按作品保存精简创作约束（目标时长、画幅、固定人物衣着、固定对白、镜头来源/缺口与小样状态），跨轮注入 directorContext；仅限当前 workId，默认 merge。",
+    parameters: Type.Object({
+      workId: Type.String({ minLength: 1, maxLength: 64 }),
+      mode: Type.Optional(Type.Union([Type.Literal("merge"), Type.Literal("replace")])),
+      goal: Type.Optional(Type.Object({
+        targetDurationSeconds: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 120 }), Type.Null()])),
+        aspectRatio: Type.Optional(Type.Union([Type.Literal("16:9"), Type.Literal("9:16"), Type.Literal("1:1"), Type.Null()])),
+        audioPreference: Type.Optional(Type.Union([Type.String({ maxLength: 120 }), Type.Null()])),
+        notes: Type.Optional(Type.Union([Type.String({ maxLength: 300 }), Type.Null()])),
+      })),
+      characters: Type.Optional(Type.Array(Type.Object({
+        name: Type.String({ minLength: 1, maxLength: 60 }),
+        wardrobe: Type.String({ minLength: 1, maxLength: 200 }),
+        appearance: Type.Optional(Type.String({ maxLength: 200 })),
+        referenceArtifactId: Type.Optional(Type.String({ maxLength: 64 })),
+        referenceRevisionId: Type.Optional(Type.String({ maxLength: 64 })),
+      }), { maxItems: 12 })),
+      dialogues: Type.Optional(Type.Array(Type.Object({
+        shotLabel: Type.Optional(Type.String({ maxLength: 60 })),
+        speaker: Type.Optional(Type.String({ maxLength: 60 })),
+        line: Type.String({ minLength: 1, maxLength: 400 }),
+      }), { maxItems: 24 })),
+      shots: Type.Optional(Type.Array(Type.Object({
+        label: Type.String({ minLength: 1, maxLength: 120 }),
+        durationSeconds: Type.Integer({ minimum: 1, maximum: 120 }),
+        sourceKind: Type.Union([Type.Literal("existing"), Type.Literal("free_stock"), Type.Literal("generated"), Type.Literal("gap")]),
+        notes: Type.Optional(Type.String({ maxLength: 160 })),
+      }), { maxItems: 24 })),
+      constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 160 }), { maxItems: 16 })),
+      referenceSamples: Type.Optional(Type.Array(Type.Object({
+        referenceKey: Type.String({ minLength: 1, maxLength: 120 }),
+        riskNote: Type.String({ minLength: 1, maxLength: 200 }),
+        sampleProposalId: Type.Optional(Type.Union([Type.String({ maxLength: 64 }), Type.Null()])),
+        sampleRunId: Type.Optional(Type.Union([Type.String({ maxLength: 64 }), Type.Null()])),
+        status: Type.Union([Type.Literal("pending_sample"), Type.Literal("sample_ready"), Type.Literal("approved")]),
+      }), { maxItems: 12 })),
+    }),
+    async execute(toolCallId, args) {
+      const context = requireContext(holder, toolCallId);
+      if (!(tools instanceof BusinessTools)) {
+        throw new AgentToolError("CAPABILITY_UNAVAILABLE", "当前工具层未启用作品创作记忆。");
+      }
+      const saved = await tools.updateWorkMemory(context, args as DirectorWorkMemoryPatch);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(saved) }],
+        details: { workId: saved.workId, revision: saved.revision },
+      };
+    },
+  };
+
   return [readArtifact, deliverArtifacts, prepareProduction, publishProject, renderProject, editVideo, readProposal, readRun, listProduction,
-    searchMaterials, readMaterialBatch, readTrends, importMaterial, dubFree, createSubtitles, startWork, readWork, confirmReview, recordWorkFeedback,
+    searchMaterials, readMaterialBatch, readTrends, importMaterial, dubFree, createSubtitles, startWork, readWork, confirmReview, recordWorkFeedback, updateWorkMemory,
     ...(readSkillFile ? [readSkillFile] : [])];
 }
 
@@ -1387,14 +1573,39 @@ function requireContext(holder: { current: ActiveRequestContext | null }, toolCa
 
 // 把契约 $defs 内联为独立 JSON Schema（供 TypeBox 参数声明），避免第二份 DTO。
 // 只解析契约内部的 #/$defs/... 引用；出现外部引用或循环直接报错。
-export function inlineSchema(defName: string): TSchema {
+export function inlineSchema(defName: string, descriptions: Set<string> = new Set<string>()): TSchema {
   const defs = (contractsSchema as { $defs: Record<string, unknown> }).$defs;
   if (!defs[defName]) throw new Error(`契约中没有 ${defName}`);
-  // 联合分支会内联同一字段多次。保留首次完整说明，避免重复的注解耗掉长会话的上下文。
-  const descriptions = new Set<string>();
-  // 这些大工具反复内联 ID 和修订，足以让长会话提前触发压缩。每个工具自带一份完整定义。
+  // 统计同一工具内契约原生命名 $ref 的出现次数；在大型工具里出现 >=2 次且体量非微小的命名定义
+  // 保留在工具局部 $defs 中，100% 保持原契约严格校验与 Ajv/Gemini 兼容，避免重复内联触发首轮误压缩。
+  const refCounts = new Map<string, number>();
+  const countRefs = (node: unknown, stack: readonly string[]): void => {
+    if (node === null || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) countRefs(item, stack);
+      return;
+    }
+    const ref = (node as Record<string, unknown>).$ref;
+    if (typeof ref === "string") {
+      const match = /^#\/\$defs\/([A-Za-z0-9_]+)$/.exec(ref);
+      if (!match) throw new Error(`契约中出现不支持的引用：${ref}`);
+      const name = match[1]!;
+      if (stack.includes(name)) throw new Error(`契约定义循环引用：${name}`);
+      const target = defs[name];
+      if (!target) throw new Error(`契约缺少定义：${name}`);
+      refCounts.set(name, (refCounts.get(name) ?? 0) + 1);
+      countRefs(target, [...stack, name]);
+      return;
+    }
+    for (const value of Object.values(node as Record<string, unknown>)) countRefs(value, stack);
+  };
+  countRefs(defs[defName], [defName]);
+
   const shared = new Map<string, unknown>();
-  const compact = ["ToolDelivery", "ToolPrepareProposal", "ToolRenderProject", "ToolEditVideo"].includes(defName);
+  const compact = [
+    "ToolDelivery", "ToolPrepareProposal", "ToolRenderProject", "ToolEditVideo",
+    "ToolConfirmReview", "ToolPublishProject",
+  ].includes(defName);
   const resolve = (node: unknown, stack: readonly string[], field = defName): unknown => {
     if (typeof node === "string") return node;
     if (Array.isArray(node)) return node.map(item => resolve(item, stack, field));
@@ -1408,8 +1619,17 @@ export function inlineSchema(defName: string): TSchema {
       if (!name || stack.includes(name)) throw new Error(`契约定义循环引用：${name}`);
       const target = defs[name] as Record<string, unknown> | undefined;
       if (!target) throw new Error(`契约缺少定义：${name}`);
-      if (compact && (name === "Id" || name === "RevisionRef" || (defName === "ToolPrepareProposal" && name === "InputRef"))) {
-        if (!shared.has(name)) shared.set(name, resolve(target, [...stack, name], field));
+      const shouldShare = compact && (
+        name === "Id"
+        || name === "RevisionRef"
+        || (defName === "ToolPrepareProposal" && name === "InputRef")
+        || (defName !== "ToolDelivery" && (refCounts.get(name) ?? 0) >= 2 && JSON.stringify(target).length >= 36)
+      );
+      if (shouldShare) {
+        if (!shared.has(name)) {
+          const resolvedTarget = resolve(target, [...stack, name], field);
+          shared.set(name, resolvedTarget);
+        }
         return { $ref: ref };
       }
       return resolve(target, [...stack, name], field);

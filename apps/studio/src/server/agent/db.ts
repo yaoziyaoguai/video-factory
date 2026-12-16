@@ -992,6 +992,43 @@ export const MIGRATIONS: readonly {
     // 仅记录对话的型号选择。每条请求仍单独冻结当时可执行的版本。
     "ALTER TABLE conversations ADD COLUMN text_model_choice_json TEXT",
   ] },
+  { version: 43, statements: [
+    // 编导主动接续（绑定原明确完整成片委托、提案、运行与有界单次本地混剪唤醒）与同作品精简记忆。
+    `CREATE TABLE director_continuations(
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL REFERENCES conversations(id),
+      work_id TEXT NOT NULL REFERENCES works(id),
+      source_request_id TEXT NOT NULL REFERENCES requests(id),
+      source_message_id TEXT NOT NULL REFERENCES messages(id),
+      source_message_seq INTEGER NOT NULL,
+      proposal_id TEXT NOT NULL UNIQUE REFERENCES proposals(id),
+      run_id TEXT UNIQUE REFERENCES production_runs(id),
+      authorization_action_id TEXT,
+      continuation_request_id TEXT UNIQUE REFERENCES requests(id),
+      delivery_run_id TEXT REFERENCES production_runs(id),
+      state TEXT NOT NULL CHECK(state IN (
+        'armed_on_proposal','waiting_for_run','enqueued','running','completed','cancelled','expired','failed'
+      )),
+      attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+      max_attempts INTEGER NOT NULL DEFAULT 1 CHECK(max_attempts >= 1),
+      delegation_json TEXT NOT NULL,
+      cancel_reason TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX idx_director_continuations_conv_state ON director_continuations(conversation_id, state)`,
+    `CREATE INDEX idx_director_continuations_work_state ON director_continuations(work_id, state)`,
+    `CREATE TABLE director_work_memory(
+      work_id TEXT PRIMARY KEY REFERENCES works(id),
+      owner_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL REFERENCES conversations(id),
+      revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+      memory_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX idx_director_work_memory_conv ON director_work_memory(conversation_id)`,
+  ] },
 ];
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {

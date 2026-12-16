@@ -10,6 +10,7 @@ import type {
 import { rowToArtifactRevision } from "./artifact-store.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
+import { clampDataCardsToDuration } from "./finishing-cards.js";
 import { recutMusic } from "./music-timeline.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import {
@@ -169,6 +170,10 @@ export function frozenEdit(
         };
   const music =
     parameters.assembly === "mixed_concat" ? parameters.music : undefined;
+  const audioMix =
+    parameters.assembly === "mixed_concat" ? parameters.audioMix : undefined;
+  const dataCards =
+    parameters.assembly === "mixed_concat" ? parameters.dataCards : undefined;
   const view: Extract<RemixTimeline, { available: true }> = {
     available: true,
     revision: run.revision,
@@ -193,6 +198,8 @@ export function frozenEdit(
     lengths,
     narration,
     music,
+    audioMix,
+    dataCards,
     output: rowToArtifactRevision(output),
   };
 }
@@ -284,6 +291,7 @@ export function remixIntent(
     throw new AgentError("INVALID_INPUT", "剪辑后音乐入点已超出画面。");
   const subtitles =
     input.subtitles === undefined ? parameters.subtitles : input.subtitles;
+  const dataCards = clampDataCardsToDuration(frozen.dataCards, duration);
   const render: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
     assembly: "mixed_concat",
     format: "mp4",
@@ -318,6 +326,8 @@ export function remixIntent(
         }
       : {}),
     ...(subtitles ? { subtitles } : {}),
+    ...(frozen.audioMix ? { audioMix: frozen.audioMix } : {}),
+    ...(dataCards ? { dataCards } : {}),
   };
   const intent: ToolRenderProject = {
     workId: frozen.run.work_id,

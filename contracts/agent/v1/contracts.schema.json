@@ -3139,6 +3139,12 @@
           "minimum": 1,
           "maximum": 8,
           "description": "单次操作官方页面产出数量（优先 1；官方页固定一次返回多份时记录真实数量，单次提交并选取其中一份成品）。"
+        },
+        "hdMaxCredits": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "description": "可选：已授权用于 Flow 官方 1080p 升频下载的额外积分预算上限（按已知型号与冻结时长核定，当前已核实每镜至多 5：如 Omni 1.2 Flash 15 秒<=5、8 秒=0）；缺省表示不授权额外高清扣点，老冻结单不隐式新增授权。"
         }
       },
       "required": [
@@ -3414,6 +3420,12 @@
             },
             "subtitles": {
               "$ref": "#/$defs/RenderSubtitles"
+            },
+            "audioMix": {
+              "$ref": "#/$defs/MixedConcatAudioMix"
+            },
+            "dataCards": {
+              "$ref": "#/$defs/MixedConcatDataCards"
             }
           },
           "required": [
@@ -3879,6 +3891,17 @@
       ],
       "additionalProperties": false
     },
+    "ProposalAutoEditState": {
+      "type": "string",
+      "enum": [
+        "planned",
+        "waiting",
+        "processing",
+        "submitted",
+        "stopped"
+      ],
+      "description": "明确委托完整成片后的结构化自动剪合接续状态；无委托的普通提案省略此字段。"
+    },
     "Proposal": {
       "type": "object",
       "properties": {
@@ -3928,6 +3951,9 @@
         },
         "audioSummary": {
           "$ref": "#/$defs/AudioSummary"
+        },
+        "autoEdit": {
+          "$ref": "#/$defs/ProposalAutoEditState"
         },
         "acceptanceBlocker": {
           "anyOf": [
@@ -11695,6 +11721,12 @@
             },
             "subtitles": {
               "$ref": "#/$defs/RenderSubtitles"
+            },
+            "audioMix": {
+              "$ref": "#/$defs/MixedConcatAudioMix"
+            },
+            "dataCards": {
+              "$ref": "#/$defs/MixedConcatDataCards"
             }
           },
           "required": [
@@ -12096,6 +12128,281 @@
       ],
       "additionalProperties": false
     },
+    "MixedConcatAudioMix": {
+      "type": "object",
+      "description": "可选后期混音与节奏对白处理参数：受控人声清晰化、原声避让配乐、剪点去爆音微淡入淡出及受控响度归一。",
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": [
+            "balanced",
+            "dialogue_first",
+            "rhythm_punch",
+            "cinematic"
+          ]
+        },
+        "duckMusicUnderOriginal": {
+          "type": "boolean"
+        },
+        "duckDepthDb": {
+          "type": "number",
+          "minimum": 2,
+          "maximum": 18
+        },
+        "dialogueEnhance": {
+          "type": "boolean"
+        },
+        "cutCrossfadeMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200
+        },
+        "targetLufs": {
+          "type": "number",
+          "minimum": -24,
+          "maximum": -12
+        }
+      },
+      "additionalProperties": false
+    },
+    "TimedDataCard": {
+      "type": "object",
+      "description": "可选时间段数据字卡：在指定成片时间区间展示指标、结论或要点，自动避让字幕安全区，不遮挡字幕。",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 119999
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "placement": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "top_left",
+            "top_right",
+            "top_center",
+            "upper_left",
+            "upper_right",
+            "bottom_left",
+            "bottom_right"
+          ]
+        },
+        "tone": {
+          "type": "string",
+          "enum": [
+            "dark",
+            "light",
+            "accent"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "startMs",
+        "endMs",
+        "label",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "MixedConcatDataCards": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TimedDataCard"
+      },
+      "minItems": 1,
+      "maxItems": 24
+    },
+    "SubtitleLayout": {
+      "type": "object",
+      "description": "可选字幕安全区与排版布局；省略时沿用字幕轨默认预设。",
+      "properties": {
+        "position": {
+          "type": "string",
+          "enum": [
+            "bottom",
+            "lower_third",
+            "center",
+            "top"
+          ]
+        },
+        "safeArea": {
+          "type": "string",
+          "enum": [
+            "standard",
+            "mobile_vertical",
+            "cinema"
+          ]
+        },
+        "maxLines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "fontScale": {
+          "type": "number",
+          "minimum": 0.7,
+          "maximum": 1.4
+        },
+        "backgroundBox": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EditPictureReplacement": {
+      "type": "object",
+      "description": "对已剪成片的准确时间段（startMs+endMs）或某镜（shotIndex 1 起始 / segmentId）替换画面；默认 preserveOriginalAudio=true 保留原声、旁白、配乐与字幕。",
+      "properties": {
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 119999
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "shotIndex": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24
+        },
+        "segmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "source": {
+          "$ref": "#/$defs/RevisionRef"
+        },
+        "sourceStartMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        },
+        "preserveOriginalAudio": {
+          "type": "boolean"
+        },
+        "replacementGain": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "fitMode": {
+          "$ref": "#/$defs/RenderFitMode"
+        },
+        "framing": {
+          "$ref": "#/$defs/FramingPreset"
+        },
+        "kenBurns": {
+          "$ref": "#/$defs/StillMotion"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "EditMusicPatch": {
+      "type": "object",
+      "description": "换音乐或微调当前配乐：传 source 替换为本会话音频修订；省略 source 时微调原版已有配乐参数。",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/RevisionRef"
+        },
+        "candidateId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceStartMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        },
+        "sourceDurationMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400000
+        },
+        "timelineStartMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        },
+        "playDurationMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "repeat": {
+          "type": "boolean"
+        },
+        "gain": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "fadeInMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        },
+        "fadeOutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        },
+        "duckUnderNarration": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EditSegmentGain": {
+      "type": "object",
+      "description": "按镜号（shotIndex，1 起始）或 segmentId 调整单镜原声音量。",
+      "properties": {
+        "shotIndex": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24
+        },
+        "segmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "gain": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "required": [
+        "gain"
+      ],
+      "additionalProperties": false
+    },
     "UploadMime": {
       "type": "string",
       "enum": [
@@ -12386,6 +12693,9 @@
           },
           "minItems": 1,
           "maxItems": 23
+        },
+        "layout": {
+          "$ref": "#/$defs/SubtitleLayout"
         }
       },
       "required": [
@@ -13715,9 +14025,20 @@
         }
       ]
     },
+    "FlowVideoDownloadOption": {
+      "type": "string",
+      "enum": [
+        "720p_original",
+        "1080p_zero_credits",
+        "1080p_free",
+        "1080p_included",
+        "1080p_credits"
+      ],
+      "description": "Flow 视频实际点击的下载选项分类（受控枚举，不含页面原文）：原生 720p、明确 0 点/免费/已含 1080p，或经授权按积分取回的官方 1080p（1080p_credits，含未显示明确价格的官方标准 1080p 项，仅限已知型号与时长+授权）；不代表实测视频尺寸，实测尺寸以 ProviderUsage.width/height/resolution 为准。"
+    },
     "FlowExecutionEvidence": {
       "type": "object",
-      "description": "Google Flow 云端浏览器执行证据：记录真实网页实时报价、扣费与产出数，不含临时网页令牌。",
+      "description": "Google Flow 云端浏览器执行证据：记录真实网页实时报价、实际下载选项、各阶段可观测余额与产出数，不含临时网页令牌，不以余额差推算逐笔扣费。",
       "properties": {
         "channel": {
           "type": "string",
@@ -13746,6 +14067,21 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 8
+        },
+        "downloadOption": {
+          "$ref": "#/$defs/FlowVideoDownloadOption"
+        },
+        "observedBalanceBefore": {
+          "type": "number",
+          "minimum": 0
+        },
+        "downloadBalanceBefore": {
+          "type": "number",
+          "minimum": 0
+        },
+        "observedBalanceAfter": {
+          "type": "number",
+          "minimum": 0
         }
       },
       "required": [
@@ -13771,6 +14107,25 @@
               },
               "outputCount": {
                 "const": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "downloadOption": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "downloadOption"
+            ]
+          },
+          "then": {
+            "properties": {
+              "channel": {
+                "const": "flow_video"
               }
             }
           }
@@ -14976,6 +15331,12 @@
                     "type": "number",
                     "minimum": 0,
                     "maximum": 1
+                  },
+                  "fitMode": {
+                    "$ref": "#/$defs/RenderFitMode"
+                  },
+                  "framing": {
+                    "$ref": "#/$defs/FramingPreset"
                   }
                 },
                 "required": [
@@ -14998,12 +15359,112 @@
             },
             "subtitles": {
               "$ref": "#/$defs/RenderSubtitles"
+            },
+            "audioMix": {
+              "$ref": "#/$defs/MixedConcatAudioMix"
+            },
+            "dataCards": {
+              "$ref": "#/$defs/MixedConcatDataCards"
             }
           },
           "required": [
             "action",
             "workId",
             "clips"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "对已剪的 mixed_concat 或 timed_narrated_concat 受理版做局部换画面、只换音乐、调混音/字幕布局或加数据字卡；保留历史版本并直接复用未变原素材。",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "patch"
+            },
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "baseRevisionId": {
+              "$ref": "#/$defs/Id"
+            },
+            "pictureReplacements": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EditPictureReplacement"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "music": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EditMusicPatch"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "originalGain": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "segmentGains": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EditSegmentGain"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "narrationGain": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "audioMix": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MixedConcatAudioMix"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "subtitles": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RenderSubtitles"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dataCards": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MixedConcatDataCards"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "restoreRunId": {
+              "$ref": "#/$defs/Id"
+            },
+            "restoreRevisionId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "action",
+            "runId",
+            "baseRevisionId"
           ],
           "additionalProperties": false
         },

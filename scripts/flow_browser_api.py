@@ -54,6 +54,7 @@ from scripts.flow_browser_contract import (  # noqa: E402
     TERMINAL_TASK_STATES,
     VALID_ERROR_CODES,
     VALID_TASK_STATES,
+    VALID_VIDEO_DOWNLOAD_OPTIONS,
     FlowUiDriver,
     UiCancelRequest,
     UiDriverError,
@@ -65,6 +66,7 @@ from scripts.flow_browser_contract import (  # noqa: E402
 )
 from scripts.ultra_media_common import (  # noqa: E402
     DEFAULT_STATE_DIR,
+    MediaProbeTimeoutError,
     MediaValidationError,
     TaskLedger,
     canonical_json,
@@ -73,6 +75,7 @@ from scripts.ultra_media_common import (  # noqa: E402
     utc_now_iso,
     verify_media_file,
 )
+from scripts.flow_browser_p0 import FLOW_FFPROBE_TIMEOUT_S  # noqa: E402
 
 # 提前注册模块别名，确保以 `python3 scripts/flow_browser_api.py serve` 启动时在 `main()` 前生效。
 sys.modules.setdefault("scripts.flow_browser_api", sys.modules[__name__])
@@ -122,6 +125,11 @@ MAX_IMAGES_PER_TASK = 5
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 DEFAULT_QUOTE_TTL_SECONDS = 900
 FLOW_VIDEO_DURATION_SECONDS = 15
+# 与官方 1080p 重塑计费（前 10 秒 0 点、超出每秒 1 点）及 TS 端严格对齐：15s 0..5，8s 0。
+FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION: dict[int, int] = {
+    8: 0,
+    FLOW_VIDEO_DURATION_SECONDS: 5,
+}
 DEFAULT_ARTIFACT_RETENTION_DAYS = 7
 ARTIFACT_CLEANUP_INTERVAL_SECONDS = 6 * 3600
 MAX_CONCURRENT_UDS_CONNECTIONS = 16
@@ -232,6 +240,13 @@ def _normalize_code(code: Any) -> str | None:
     return normalized if normalized in VALID_ERROR_CODES else None
 
 
+def _normalize_download_option(value: Any, *, channel: str) -> str | None:
+    if channel != "flow_video" or not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    return normalized if normalized in VALID_VIDEO_DOWNLOAD_OPTIONS else None
+
+
 def compute_input_digest(
     *,
     channel: str,
@@ -291,6 +306,8 @@ def _validate_channel_model(channel: str, model_id: Any) -> str:
 def _validate_channel_parameters(channel: str, parameters: Any) -> dict[str, Any]:
     if not isinstance(parameters, dict):
         raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+    if channel != "flow_video" and "hdMaxCredits" in parameters:
+        raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
     if channel == "flow_video":
         duration = parameters.get("durationSeconds")
         aspect = parameters.get("aspectRatio")
@@ -309,8 +326,22 @@ def _validate_channel_parameters(channel: str, parameters: Any) -> dict[str, Any
             or audio_mode not in ("none", "native")
         ):
             raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        hd_max_credits: int | None = None
+        if "hdMaxCredits" in parameters:
+            raw_hd = parameters.get("hdMaxCredits")
+            max_hd_for_duration = FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION[duration]
+            if (
+                isinstance(raw_hd, bool)
+                or not isinstance(raw_hd, int)
+                or raw_hd < 0
+                or raw_hd > max_hd_for_duration
+            ):
+                raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+            hd_max_credits = raw_hd
         normalized = dict(parameters)
         normalized["resolution"] = "720p"
+        if hd_max_credits is not None:
+            normalized["hdMaxCredits"] = hd_max_credits
         return normalized
     if channel == "flow_music":
         fmt = parameters.get("format")
@@ -343,6 +374,7 @@ class FlowBrowserApiService:
         lock_path: pathlib.Path | None = None,
         clock: Any = utc_now_iso,
         quote_ttl_seconds: int = DEFAULT_QUOTE_TTL_SECONDS,
+        probe_timeout_s: float = FLOW_FFPROBE_TIMEOUT_S,
     ) -> None:
         self.ledger = ledger
         self.driver = driver
@@ -350,6 +382,7 @@ class FlowBrowserApiService:
         self.lock_path = lock_path or (ledger.db_path.parent / "flow-account.lock")
         self.clock = clock
         self.quote_ttl_seconds = quote_ttl_seconds
+        self.probe_timeout_s = probe_timeout_s
         self._thread_lock = threading.Lock()
         self._last_cleanup_monotonic = time.monotonic()
         self._init_quotes_table()
@@ -625,7 +658,11 @@ class FlowBrowserApiService:
                 img_path = input_dir / f"{idx:02d}_{role}{ALLOWED_IMAGE_MIMES[mime]}"
                 img_path.write_bytes(raw_bytes)
                 try:
-                    verify_media_file(img_path, "image")
+                    verify_media_file(img_path, "image", probe_timeout_s=self.probe_timeout_s)
+                except MediaProbeTimeoutError as err:
+                    self._release_unused_quote(quote_id, attempt_id)
+                    shutil.rmtree(input_dir, ignore_errors=True)
+                    raise ApiHttpError(503, "INTERNAL_ERROR", not_submitted=True) from err
                 except MediaValidationError as err:
                     self._release_unused_quote(quote_id, attempt_id)
                     shutil.rmtree(input_dir, ignore_errors=True)
@@ -1035,11 +1072,16 @@ class FlowBrowserApiService:
         for field_name, key in (
             ("credits_quoted", "creditsQuoted"),
             ("observed_balance_before", "observedBalanceBefore"),
+            ("download_balance_before", "downloadBalanceBefore"),
             ("observed_balance_after", "observedBalanceAfter"),
         ):
             val = _parse_finite_non_neg(getattr(result, field_name))
             if val is not None:
                 meta_patch[key] = val
+
+        download_option = _normalize_download_option(result.download_option, channel=channel)
+        if download_option is not None:
+            meta_patch["downloadOption"] = download_option
 
         delta = _parse_finite_number(result.observed_balance_delta)
         if delta is not None:
@@ -1067,6 +1109,10 @@ class FlowBrowserApiService:
                         allowed_source_dir=raw_output_dir,
                     )
                     meta_patch["contentType"] = content_type
+                except MediaProbeTimeoutError:
+                    # ffprobe 有界超时不代表文件无效：保留受控暂存文件且绝不判永久 failed，置 unknown 待后续只读重查。
+                    state = "unknown"
+                    meta_patch["code"] = "MEDIA_UNAVAILABLE"
                 except MediaValidationError:
                     state = "failed"
                     meta_patch["code"] = "MEDIA_UNAVAILABLE"
@@ -1098,7 +1144,7 @@ class FlowBrowserApiService:
             raise MediaValidationError("Driver media_path escapes attempt media root")
 
         expected_kind = CHANNEL_TO_MEDIA_KIND[channel]
-        facts = verify_media_file(resolved, expected_kind)
+        facts = verify_media_file(resolved, expected_kind, probe_timeout_s=self.probe_timeout_s)
         mime_type = str(facts["mime_type"])
         if mime_type not in ALLOWED_MEDIA_CONTENT_TYPES[channel]:
             raise MediaValidationError(f"Unsupported MIME type for {channel}: {mime_type}")
@@ -1208,6 +1254,7 @@ class FlowBrowserApiService:
         for key in (
             "creditsQuoted",
             "observedBalanceBefore",
+            "downloadBalanceBefore",
             "observedBalanceAfter",
             "observedBalanceDelta",
             "contentType",
@@ -1216,6 +1263,9 @@ class FlowBrowserApiService:
             val = meta.get(key)
             if val is not None:
                 payload[key] = val
+        download_option = _normalize_download_option(meta.get("downloadOption"), channel=row["kind"])
+        if download_option is not None:
+            payload["downloadOption"] = download_option
         code = _normalize_code(meta.get("code"))
         if code is not None:
             payload["code"] = code

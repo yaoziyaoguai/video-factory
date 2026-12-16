@@ -1,6 +1,6 @@
 import {queueUnsettled} from "./billing-statements.js";
 import type { MediaExecutionPort } from "../../shared/agent/ports.js";
-import type { ContentSource, CreationBinding, ExecutionInput, ExecutionObservation, FrozenReviewTarget, LocalRenderOperation, MediaContent, OperationSpec, RecoveryQuery, RevisionRef, Run } from "../../shared/agent/generated/contracts.js";
+import type { ContentSource, CreationBinding, ExecutionInput, ExecutionObservation, FrozenReviewTarget, LocalRenderOperation, MediaContent, OperationSpec, RecoveryQuery, RevisionRef, Run, SubtitleTrack } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { renderSlotRole } from "./render-inputs.js";
 import { type EventHub, insertEvent } from "./event-log.js";
@@ -15,14 +15,19 @@ import { attemptOutput, attemptsFor, finances, heldLocalAttemptRuns, mergeAttemp
 import { issueSubmitPermit } from "./submit-permit.js";
 import { getWorkRow, parseCreationState, setReviewItemDraft, setVideoOutput, type WorkRow } from "./creative-work.js";
 import { parseEdgeAttemptDub } from "./edge-speech.js";
-import { registerSubtitle, reviewedNarration } from "./subtitle-service.js";
+import { parseFinishingQcReceipt } from "./finishing-qc.js";
+import { registerSubtitle, registerTtsVoiceAndSubtitle, reviewedNarration } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
+import { enqueueContinuationOnRunTerminal, hasWaitingContinuationForRun } from "./director/continuation.js";
+import { syncReferenceSampleOnRunSucceeded } from "./director/work-memory.js";
 
 interface Lease { runId: string; epoch: number }
 export interface ProductionWorkerOptions {
   pollMs?: number;
   leaseMs?: number;
   crash?: ProductionCrashHook;
+  /** 获授权生产完成后若已入队主动接续请求，提交事务后回调以唤醒对应会话的 Pi Runner。 */
+  onContinuationEnqueued?: (conversationId: string) => void;
 }
 
 // 单节点有界后台：一个运行串行处理其操作图，不占 Pi 的前台队列。
@@ -37,11 +42,21 @@ export class ProductionWorker {
   private readonly leaseMs: number;
   private readonly crash: ProductionCrashHook;
   private readonly reconcileTerminalBilling: boolean;
+  private readonly pendingContinuationWakeups = new Set<string>();
   constructor(private readonly db: AgentDatabase, private readonly clock: AgentClock, private readonly hub: EventHub,
     private readonly blobs: ProductionBlobs, private readonly port: MediaExecutionPort, private readonly options: ProductionWorkerOptions = {}) {
     this.leaseMs = options.leaseMs ?? 60_000;
     this.crash = options.crash ?? (() => {});
     this.reconcileTerminalBilling = port.reconcileTerminalBilling ?? true;
+  }
+  private flushContinuationWakeups(): void {
+    if (this.pendingContinuationWakeups.size === 0) return;
+    const ids = [...this.pendingContinuationWakeups];
+    this.pendingContinuationWakeups.clear();
+    for (const conversationId of ids) {
+      this.hub.notifyCommitted(conversationId);
+      this.options.onContinuationEnqueued?.(conversationId);
+    }
   }
   start(): void {
     if (this.started) return;
@@ -273,6 +288,7 @@ export class ProductionWorker {
     } finally {
       clearInterval(renewal);
       this.hub.notifyCommitted(runRow(this.db, lease.runId).conversation_id);
+      this.flushContinuationWakeups();
     }
   }
   // 停止先经 query 消费全部已有完成事实，再考虑远端取消；中途 observe/refresh 不释放输入锁。
@@ -454,6 +470,7 @@ export class ProductionWorker {
       this.crash("before-result-commit");
     }).immediate();
     this.crash("after-result-commit");
+    this.flushContinuationWakeups();
   }
   private publish(run: RunRow, op: OperationSpec, blob: BlobRow): void {
     const operation = operationsFor(this.db, run.id).find(o => o.id === op.operationId)!;
@@ -487,11 +504,18 @@ export class ProductionWorker {
     }
     if (op.kind === "render") {
       if((op.parameters.assembly==="mixed_concat" || op.parameters.assembly==="timed_narrated_concat") && op.parameters.subtitles) content.subtitles=op.parameters.subtitles;
-      // 成片署名：按冻结输入的实际 blob 顺序聚合素材来源（去重、保持首次使用顺序），
+      // 成片署名：按实际可见画面与实际可听音轨顺序聚合素材来源（去重、保持首次使用顺序），
       // 与修订同事务登记；本地生成或无来源输入的成品不带 sources。
+      // 获许可曲目（op.musicSource 存在）保留带二次加工声明的平台署名路径；
+      // 非候选音乐（如用户上传音频）由 renderInputBlobIds 按实际可听输入 blob 聚合。
+      const licensedMusicSources = op.parameters.assembly === "mixed_concat"
+        && isAudibleMixedMusic(op.parameters.music)
+        && op.musicSource
+        ? [op.musicSource]
+        : [];
       const sources = recordBlobSources(this.db, blob.id, mergeSources([
         aggregateSources(this.db, renderInputBlobIds(this.db, run.id, op)),
-        op.parameters.assembly === "mixed_concat" && op.parameters.music && op.parameters.music.gain > 0 && op.musicSource ? [op.musicSource] : [],
+        licensedMusicSources,
       ]));
       if (sources.length > 0) content.sources = sources;
     }
@@ -567,25 +591,48 @@ export class ProductionWorker {
     if (op.kind === "speech" && content.dub && content.dub.boundaries.length > 0 && blob.duration_ms) {
       const realWork = snapshot.spec.workId ? (getWorkRow(this.db, run.owner_id, snapshot.spec.workId) ?? null) : null;
       const sourceRef = { artifactId, revisionId };
-      registerSubtitle(
-        this.db,
-        now,
-        { ownerId: run.owner_id, conversationId: run.conversation_id },
-        realWork,
-        sourceRef,
-        {
-          format: "subtitles",
-          source: sourceRef,
-          alignment: "tts_word",
-          stylePreset: "clean_bottom",
-          cues: speechCues(
-            { words: content.dub.boundaries, starts: [], ends: [] },
-            blob.duration_ms,
-            reviewedNarration(this.db, realWork, content.dub.text),
-          ),
-        },
-        "requestSource" in snapshot.spec ? snapshot.spec.requestSource.requestId : null,
-      );
+      // 自动字幕与运行关联的非空追溯 ID：升版机器字幕时区分用户手改（baseRevisionId !== null && requestId === null）。
+      const autoSubtitleRequestId = "requestSource" in snapshot.spec ? snapshot.spec.requestSource.requestId : (run.source_request_id ?? run.id);
+      const subtitleTrack: SubtitleTrack = {
+        format: "subtitles",
+        source: sourceRef,
+        alignment: "tts_word",
+        stylePreset: "clean_bottom",
+        cues: speechCues(
+          { words: content.dub.boundaries, starts: [], ends: [] },
+          blob.duration_ms,
+          reviewedNarration(this.db, realWork, content.dub.text),
+        ),
+      };
+      if (final && !binding && realWork && realWork.conversation_id === run.conversation_id && realWork.id === run.work_id) {
+        registerTtsVoiceAndSubtitle(
+          this.db,
+          now,
+          { ownerId: run.owner_id, conversationId: run.conversation_id },
+          {
+            work: realWork,
+            voice: { artifactId, revisionId, digest: source.digest, title },
+            track: subtitleTrack,
+            requestId: autoSubtitleRequestId,
+            runId: run.id,
+            inputSources: sources.inputSources,
+            reviewInputs,
+            purpose,
+            projectFields,
+          },
+        );
+      } else {
+        registerSubtitle(
+          this.db,
+          now,
+          { ownerId: run.owner_id, conversationId: run.conversation_id },
+          realWork,
+          sourceRef,
+          subtitleTrack,
+          autoSubtitleRequestId,
+          run.id,
+        );
+      }
     }
   }
   // unknown 的用户说明按事实来源区分：本地无退出证据、供应商无任务身份，或仍在正常查询原任务。
@@ -687,11 +734,27 @@ export class ProductionWorker {
       const specByOpId = new Map(ops.map(op => [op.id, JSON.parse(op.spec_json) as OperationSpec]));
       const feeNote = run.proposal_id === null || finances(this.db, run).state !== "pending_reconciliation" ? ""
         : attempts.some(a => this.billingQueryAlive(a, specByOpId.get(a.operation_id))) ? "费用仍在核对。" : "实际费用未取得。";
+      const qcNote = state === "succeeded" ? formatFinishingQcWarningNotice(this.db, attempts, specByOpId) : "";
+      const willAutoContinue = state === "succeeded" && hasWaitingContinuationForRun(this.db, runId);
       insertMessage(this.db, this.clock(), {
         id: newAgentId("msg"), ownerId: run.owner_id, conversationId: run.conversation_id, requestId: null,
-        role: "system_notice", kind: "notice", state: "completed", text: `“${run.title}”${state === "succeeded" ? "已完成" : state === "cancelled" ? "已停止" : "未完成"}。${feeNote}反馈保留，不会自动改稿或重做。`,
+        role: "system_notice", kind: "notice", state: "completed",
+        text: willAutoContinue
+          ? `“${run.title}”原片已完成。${feeNote}${qcNote}将自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`
+          : `“${run.title}”${state === "succeeded" ? "已完成" : state === "cancelled" ? "已停止" : "未完成"}。${feeNote}${qcNote}反馈保留，不会自动改稿或重做。`,
         target: null, createdSeq: nextSeq(this.db, "messages", run.conversation_id), references: { ...emptyReferences(), runIds: [runId], artifacts: after.outputRevisions },
       });
+      if (state === "succeeded") {
+        syncReferenceSampleOnRunSucceeded(
+          this.db,
+          this.clock(),
+          { ownerId: run.owner_id, conversationId: run.conversation_id, workId: run.work_id },
+          run.proposal_id,
+          run.id,
+        );
+      }
+      const enqueued = enqueueContinuationOnRunTerminal(this.db, this.clock(), run, after.outputRevisions);
+      if (enqueued) this.pendingContinuationWakeups.add(enqueued.conversationId);
     }
   }
 }
@@ -754,6 +817,44 @@ function operationSources(db: AgentDatabase, run: RunRow, op: OperationSpec): { 
   return { inputSources, projectRevisions };
 }
 
+function formatFinishingQcWarningNotice(
+  db: AgentDatabase,
+  attempts: readonly AttemptRow[],
+  specByOpId: ReadonlyMap<string, OperationSpec>,
+): string {
+  const seen = new Set<string>();
+  const collected: string[] = [];
+  for (const attempt of attempts) {
+    if (attempt.state !== "succeeded") continue;
+    const op = specByOpId.get(attempt.operation_id);
+    if (!op || op.kind !== "render") continue;
+    const receipt = parseFinishingQcReceipt(attemptOutput(db, attempt.id)?.detail);
+    if (!receipt || receipt.warnings.length === 0) continue;
+    for (const raw of receipt.warnings) {
+      const normalized = raw.replace(/\s+/g, " ").trim().replace(/[。；;]+$/u, "");
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      collected.push(normalized.length > 80 ? `${normalized.slice(0, 79)}…` : normalized);
+    }
+  }
+  if (collected.length === 0) return "";
+  const shown = collected.slice(0, 4);
+  const more = collected.length > shown.length ? `等 ${collected.length} 项提醒` : "";
+  const body = `${shown.join("；")}${more}`;
+  const bounded = body.length > 260 ? `${body.slice(0, 259)}…` : body;
+  return `终剪检查提示：${bounded}。`;
+}
+
+function isAudibleMixedMusic(
+  music: Extract<Extract<OperationSpec, { kind: "render" }>["parameters"], { assembly: "mixed_concat" }>["music"],
+): boolean {
+  if (!music || music.gain <= 0) return false;
+  if (music.windows !== undefined) {
+    return music.windows.some(window => window.durationMs > 0);
+  }
+  return music.playDurationMs > 0 && music.sourceDurationMs > 0;
+}
+
 function renderInputBlobIds(db: AgentDatabase, runId: string, op: OperationSpec): string[] {
   const bySlot: (string | undefined)[] = [];
   for (const [slot, input] of op.inputs.entries()) {
@@ -770,16 +871,52 @@ function renderInputBlobIds(db: AgentDatabase, runId: string, op: OperationSpec)
       bySlot[slot] = row.output_blob_id ?? undefined;
     }
   }
+  const dedupeSlots = (slots: readonly (number | undefined)[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const slot of slots) {
+      if (slot === undefined) continue;
+      const blobId = bySlot[slot];
+      if (!blobId || seen.has(blobId)) continue;
+      seen.add(blobId);
+      out.push(blobId);
+    }
+    return out;
+  };
   if (op.kind === "render" && op.parameters.assembly === "mixed_concat") {
     const parameters = op.parameters;
-    return [...parameters.segments.map(segment => bySlot[segment.inputSlot]),
-      ...(parameters.narration && parameters.narration.gain > 0 ? [bySlot[parameters.narration.inputSlot]] : [])].filter(Boolean) as string[];
+    const slots: number[] = [];
+    for (const segment of parameters.segments) {
+      if (segment.durationMs <= 0) continue;
+      if (segment.kind === "video" && segment.pictureSource && segment.pictureSource.inputSlot !== segment.inputSlot) {
+        // 画面已被 pictureSource 替换：始终纳入可见的替换画面源；
+        // 原 segment.inputSlot 仅在原声实际可听（originalGain > 0）时保留，静音或无声替换则排除。
+        slots.push(segment.pictureSource.inputSlot);
+        if ((segment.originalGain ?? 1) > 0) {
+          slots.push(segment.inputSlot);
+        }
+      } else {
+        slots.push(segment.inputSlot);
+      }
+    }
+    if (parameters.narration && parameters.narration.gain > 0) {
+      slots.push(parameters.narration.inputSlot);
+    }
+    // 独立音乐仅在实际可听时纳入；获许可曲目（op.musicSource 存在）由 publish() 外层保留平台署名，
+    // 非候选音频（如用户上传 daybreak.wav / 本地音频）在此按输入 blob 聚合来源。
+    if (isAudibleMixedMusic(parameters.music) && !op.musicSource) {
+      slots.push(parameters.music!.inputSlot);
+    }
+    return dedupeSlots(slots);
   }
   if (op.kind === "render" && op.parameters.assembly === "narrated_concat") {
-    return [...op.parameters.videoInputSlots.map(slot => bySlot[slot]), bySlot[op.parameters.narrationInputSlot]].filter(Boolean) as string[];
+    return dedupeSlots([...op.parameters.videoInputSlots, op.parameters.narrationInputSlot]);
   }
   if (op.kind === "render" && op.parameters.assembly === "timed_narrated_concat") {
-    return [...op.parameters.segments.map(segment => bySlot[segment.inputSlot]), bySlot[op.parameters.narrationInputSlot]].filter(Boolean) as string[];
+    return dedupeSlots([
+      ...op.parameters.segments.filter(segment => segment.durationMs > 0).map(segment => segment.inputSlot),
+      op.parameters.narrationInputSlot,
+    ]);
   }
-  return bySlot.filter(Boolean) as string[];
+  return [...new Set(bySlot.filter(Boolean) as string[])];
 }

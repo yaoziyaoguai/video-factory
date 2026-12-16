@@ -10,6 +10,7 @@ import { AudioSummaryView } from "./AudioSummaryView.js";
 import { MediaPreview, ProjectFileDisclosure, RevisionBody } from "./ProductionCards.js";
 import { RevisionCover } from "./RevisionCover.js";
 import { blobUrl, useNearViewport, useStageRevision } from "./review-content.js";
+import { describeDeliveryFacts } from "./work-workbench-model.js";
 import "./work-library.css";
 
 // 作品库（§6）：只收用户定稿的最终视频，条目身份是 video.revisionId；
@@ -241,12 +242,18 @@ function LibraryDetail({ entry, bringTarget, onBringIn, onBack, revisions, onRev
   const togglePick = (key: string) => setPickedKeys(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]);
   const picks = buildLibraryPicks(entry, pickedKeys);
 
+  const videoFacts = describeDeliveryFacts(video.revision, { revisions });
+
   return <article className="agent-paper agent-library-detail">
     <header className="agent-preview-header">
-      <h2>{entry.title}</h2>
+      <h2>{entry.title}{video.revision ? <span className="agent-review-version"> v{video.revision.revisionNumber}</span> : null}</h2>
       <button type="button" className="agent-text-link" onClick={onBack}><ArrowLeft />返回作品库</button>
     </header>
-    <p className="agent-library-finalized">定稿于 {formatFinalized(entry.finalizedAt)}</p>
+    <p className="agent-library-finalized">
+      定稿于 {formatFinalized(entry.finalizedAt)}
+      {videoFacts?.source ? ` · 来源：${videoFacts.source.label}` : ""}
+      {videoFacts?.frameDurationLabel ? ` · ${videoFacts.frameDurationLabel}` : ""}
+    </p>
     <div className="agent-preview-body">
       {video.revision?.archivedAt ? <p role="status" className="agent-stage-muted">这版定稿媒体已归档。</p> : video.revision?.content.format === "media"
         ? <MediaPreview title={entry.title} key={video.revision.revisionId} revision={video.revision} content={video.revision.content} simulated={false} finalized mainProject={entry.project} projects={libraryFileGroups(entry).map(group => group.files[0]!.project)} />
@@ -341,7 +348,7 @@ function LibraryMaterialPreview({ material }: { material: LibraryMaterial }) {
   return <details className="agent-library-material-preview" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>预览与下载</summary>
     {open ? "kind" in source ? <div className="agent-preview-media">
-      {material.kind === "video" ? <video controls preload="metadata" src={blobUrl(source.blobId)} poster={blobUrl(source.blobId, "poster")} aria-label="视频预览" />
+      {material.kind === "video" ? <video controls playsInline preload="metadata" src={blobUrl(source.blobId)} poster={blobUrl(source.blobId, "poster")} aria-label="视频预览" />
         : material.kind === "image" ? <img src={blobUrl(source.blobId)} alt={material.label} loading="lazy" />
         : material.kind === "audio" ? <audio controls preload="metadata" src={blobUrl(source.blobId)} aria-label="音频预览" /> : null}
       <a href={`${blobUrl(source.blobId)}?download=1`} download>下载文件</a>

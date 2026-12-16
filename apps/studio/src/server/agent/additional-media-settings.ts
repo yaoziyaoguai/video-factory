@@ -212,7 +212,7 @@ export function additionalMediaModelViews(db: AgentDatabase, probeAvailable: boo
         : channel === "minimax-video" ? `MiniMax 视频（${active.binding.modelId}）`
         : channel === "colab-video" ? `Colab 视频（${active.binding.modelId}）`
         : channel === "flow-video" ? `Flow 视频（${active.binding.modelId}）`
-        : channel === "flow-music" ? `Flow Music（${active.binding.modelId}）`
+        : channel === "flow-music" ? "Flow Music"
         : `万相视频（${active.binding.modelId}）`));
   }
   return views;

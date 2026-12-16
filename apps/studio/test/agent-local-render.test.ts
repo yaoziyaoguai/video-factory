@@ -266,7 +266,23 @@ it("C1-04：本地并发峰值 1——两条渲染运行的 ffmpeg 进程不重�
   const assets = await prepareAssets();
   const trace = path.join(assets.directory, "ffmpeg-trace.log");
   const wrapper = path.join(assets.directory, "ffmpeg-trace.sh");
-  writeFileSync(wrapper, `#!/bin/sh\nprintf 'start %s\\n' "$(date +%s%3N)" >> '${trace}'\nffmpeg "$@"\nstatus=$?\nprintf 'end %s\\n' "$(date +%s%3N)" >> '${trace}'\nexit $status\n`);
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh
+role="qc"
+for arg in "$@"; do
+  if [ "$arg" = "-filter_complex" ]; then
+    role="concat"
+    break
+  fi
+done
+printf 'start %s %s\\n' "$role" "$(date +%s%3N)" >> '${trace}'
+ffmpeg "$@"
+status=$?
+printf 'end %s %s\\n' "$role" "$(date +%s%3N)" >> '${trace}'
+exit $status
+`,
+  );
   chmodSync(wrapper, 0o755);
   const runtime = await buildRuntime(assets.directory, staticClock, (blobs, db) =>
     new LocalRenderPort(db, blobs, staticClock, { workRoot: assets.workRoot, ffmpegPath: wrapper }));
@@ -283,13 +299,14 @@ it("C1-04：本地并发峰值 1——两条渲染运行的 ffmpeg 进程不重�
     for (let i = 0; i < 10; i++) await runtime.worker!.pollOnce();
     for (const runId of runs) assert.equal(runtime.service.getRun("local-owner", runId).state, "succeeded");
     const events = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => {
-      const [kind, at] = line.split(" ");
-      return { kind: kind as "start" | "end", at: Number(at) };
+      const [kind, role, at] = line.split(" ");
+      return { kind: kind as "start" | "end", role: role as "concat" | "qc", at: Number(at) };
     });
-    assert.equal(events.filter(event => event.kind === "start").length, 2, "恰好两次 ffmpeg 拼接");
+    assert.equal(events.filter(event => event.kind === "start" && event.role === "concat").length, 2, "恰好两次真实 ffmpeg 拼接");
     let peak = 0, active = 0;
     for (const event of events) { active += event.kind === "start" ? 1 : -1; peak = Math.max(peak, active); }
-    assert.equal(peak, 1, "两次拼接不得重叠（本地并发 1）");
+    assert.equal(peak, 1, "全部本地 ffmpeg 进程（含拼接与终剪质检）不得重叠（本地并发 1）");
+    assert.equal(active, 0, "全部本地 ffmpeg 进程均已正常退出");
   } finally { await runtime.close(); await rm(assets.directory, { recursive: true, force: true }); }
 });
 

@@ -12,10 +12,11 @@ import { canonicalJson, digestOf, newAgentId } from "./util.js";
 import type {
   AcceptanceBlocker, ArtifactHead, ArtifactRevision, AudioSummary, ContentSource, ContentSourceInput, CreationBinding, CreationPurpose,
   CreativeProjectContent, CodeProjectParameters, DeliveryItem, DeliveryReceipt, ExternalMembershipQuote, FeedbackNote, LegacyProductionSpec, LocalCreationSpec, MarkdownContent, MediaContent, MediaProvenance,
-  ModelBinding, OperationRequest, OperationSpec, ProductionIntent, ProductionSpec, Proposal, RequestSource, ReviewGroupDelivery, ReviewInput, ReviewInputInput, RenderParameters,
+  ModelBinding, OperationRequest, OperationSpec, ProductionIntent, ProductionSpec, Proposal, ProposalAutoEditState, RequestSource, ReviewGroupDelivery, ReviewInput, ReviewInputInput, RenderParameters,
   Target, ToolDelivery, ToolProductionIntent, VideoParameters, RevisionRef, ProposalRef, InputRef,
 } from "../../shared/agent/generated/contracts.js";
-import { buildFlowQuotePayload, expectedUnitForChannel, flowQuoteInputDigest } from "./flow-browser-media.js";
+import { readProposalAutoEdit } from "./director/continuation.js";
+import { buildFlowQuotePayload, expectedUnitForChannel, flowQuoteInputDigest, reboundFlowVideoParameters } from "./flow-browser-media.js";
 import { blobSources, mergeSources, resolveMediaReference, readAdoptedAudioSource } from "./material-store.js";
 import { assertCreativeFileFits, CODE_PROJECT_INPUT_EXTENSIONS, codeProjectInputPath, MEDIA_INPUT_EXTENSION } from "./creative-runner.js";
 import type { ProductionBlobs } from "./production-blobs.js";
@@ -1221,13 +1222,21 @@ export function rowToProposal(row: ProposalRow, db: AgentDatabase, catalog?: Quo
   const spec = JSON.parse(row.spec_json) as ProductionSpec;
   const runOrder = row.accepted_run_id ? (db.prepare("SELECT rowid AS ordinal FROM production_runs WHERE id=?").get(row.accepted_run_id) as { ordinal: number }).ordinal : Number.MAX_SAFE_INTEGER;
   const audioSummary = productionAudioFacts(db, spec, runOrder).audioSummary;
-  return projectProposal(row, spec, audioSummary, catalog ? acceptanceBlockerFor(db, row.owner_id, row, catalog, now) : null);
+  const autoEdit = readProposalAutoEdit(db, row.id, row.state);
+  return projectProposal(row, spec, audioSummary, catalog ? acceptanceBlockerFor(db, row.owner_id, row, catalog, now) : null, autoEdit);
 }
 
-export function projectProposal(row: ProposalRow, spec: ProductionSpec, audioSummary: AudioSummary | undefined, acceptanceBlocker: AcceptanceBlocker | null): Proposal {
+export function projectProposal(
+  row: ProposalRow,
+  spec: ProductionSpec,
+  audioSummary: AudioSummary | undefined,
+  acceptanceBlocker: AcceptanceBlocker | null,
+  autoEdit?: ProposalAutoEditState,
+): Proposal {
   return {
     id: row.id, conversationId: row.conversation_id, digest: row.digest,
     spec, state: row.state, ...(audioSummary ? { audioSummary } : {}),
+    ...(autoEdit ? { autoEdit } : {}),
     priceDisclosure: row.price_disclosure, expiresAt: row.expires_at,
     acceptedRunId: row.accepted_run_id, revision: row.revision,
     acceptanceBlocker,
@@ -1794,6 +1803,12 @@ export function normalizeOperationInputs(
         throw new AgentError("INVALID_INPUT", `旁白约 ${(narration / 1000).toFixed(1)}s，超过画面总长 ${(timedTargetMs / 1000).toFixed(1)}s；本策略不加速、不剪词、不延长画面，请修改方案。`);
       }
     }
+    let normalizedMixed: Extract<RenderParameters, { assembly: "mixed_concat" }> | null = null;
+    const isAudibleMixedMusic = (music: Extract<RenderParameters, { assembly: "mixed_concat" }>["music"]): boolean => {
+      if (!music || music.gain <= 0) return false;
+      if (music.windows !== undefined) return music.windows.some(window => window.durationMs > 0);
+      return music.playDurationMs > 0 && music.sourceDurationMs > 0;
+    };
     if (frozenParameters?.assembly === "mixed_concat") {
       const mixedParameters = frozenParameters;
       if (mixedParameters.narration && mixedParameters.narration.timelineStartMs >= timedTargetMs) {
@@ -1802,6 +1817,7 @@ export function normalizeOperationInputs(
       if (mixedParameters.music) {
         const music = mixedParameters.music;
         validateMusicTiming(music, timedTargetMs);
+        const musicAudible = isAudibleMixedMusic(music);
         const fact = facts[music.inputSlot]!;
         if (fact.kind === "operation_output" && fact.producerKind === "music") {
           if (music.candidateId !== undefined) throw new AgentError("INVALID_INPUT", "本次新生成的音乐不关联素材库候选。");
@@ -1820,13 +1836,13 @@ export function normalizeOperationInputs(
             const frozenSource = { ...source,
               ...(source.attributionText ? { attributionText: `${source.attributionText}\n本视频对音乐进行了选段、音量调整与混音。` } : {}) };
             musicSources.set(id, frozenSource);
-            sources[music.inputSlot] = music.gain > 0 ? [frozenSource] : [];
+            sources[music.inputSlot] = musicAudible ? [frozenSource] : [];
           } else {
-            sources[music.inputSlot] = music.gain > 0 ? sources[music.inputSlot]! : [];
+            sources[music.inputSlot] = musicAudible ? sources[music.inputSlot]! : [];
           }
         }
       }
-      renderParameters.set(id, { ...mixedParameters,
+      normalizedMixed = { ...mixedParameters,
         segments: mixedParameters.segments.map(segment => {
           if (segment.kind === "image") return segment;
           const fact = facts[segment.inputSlot]!;
@@ -1840,20 +1856,33 @@ export function normalizeOperationInputs(
           return { ...segment, originalGain: silent ? 0 : segment.originalGain ?? 1 };
         }) as typeof mixedParameters.segments,
         ...(mixedParameters.music ? { music: { ...mixedParameters.music,
-          duckUnderNarration: mixedParameters.music.duckUnderNarration && (mixedParameters.narration?.gain ?? 0) > 0 } } : {}) });
+          duckUnderNarration: mixedParameters.music.duckUnderNarration && (mixedParameters.narration?.gain ?? 0) > 0 } } : {}) };
+      renderParameters.set(id, normalizedMixed);
     }
-    // 视觉来源按片段顺序，音乐采用准确候选的冻结来源；音量0不声称使用该独立音轨。
+    // 按实际可见画面与实际可听音轨聚合来源；被 pictureSource 替换且无原声/静音的旧源、静音旁白/静音或空窗音乐均排除。
     if (op.kind === "render") {
-      operationSources.set(id, mergeSources(timelineParameters
-        ? [...timelineParameters.segments.flatMap(segment =>
-            segment.kind === "video" && "pictureSource" in segment && segment.pictureSource && segment.pictureSource.inputSlot !== segment.inputSlot
-              ? [sources[segment.inputSlot]!, sources[segment.pictureSource.inputSlot]!]
-              : [sources[segment.inputSlot]!]),
-          ...(mixedParameters?.music ? [sources[mixedParameters.music.inputSlot]!] : []),
-          ...(narrationSlot === undefined || mixedParameters?.narration?.gain === 0 ? [] : [sources[narrationSlot]!])]
-        : narratedParameters
-          ? [...narratedParameters.videoInputSlots.map(slot => sources[slot]!), sources[narratedParameters.narrationInputSlot]!]
-          : sources));
+      if (normalizedMixed) {
+        operationSources.set(id, mergeSources([
+          ...normalizedMixed.segments.flatMap(segment => {
+            if (segment.durationMs <= 0) return [];
+            if (segment.kind === "video" && segment.pictureSource && segment.pictureSource.inputSlot !== segment.inputSlot) {
+              return (segment.originalGain ?? 1) > 0
+                ? [sources[segment.pictureSource.inputSlot]!, sources[segment.inputSlot]!]
+                : [sources[segment.pictureSource.inputSlot]!];
+            }
+            return [sources[segment.inputSlot]!];
+          }),
+          ...(narrationSlot === undefined || (normalizedMixed.narration?.gain ?? 0) <= 0 ? [] : [sources[narrationSlot]!]),
+          ...(isAudibleMixedMusic(normalizedMixed.music) ? [sources[normalizedMixed.music!.inputSlot]!] : []),
+        ]));
+      } else {
+        operationSources.set(id, mergeSources(timelineParameters
+          ? [...timelineParameters.segments.filter(segment => segment.durationMs > 0).map(segment => sources[segment.inputSlot]!),
+            ...(narrationSlot === undefined ? [] : [sources[narrationSlot]!])]
+          : narratedParameters
+            ? [...narratedParameters.videoInputSlots.map(slot => sources[slot]!), sources[narratedParameters.narrationInputSlot]!]
+            : sources));
+      }
     } else {
       operationSources.set(id, []);
     }
@@ -2099,28 +2128,61 @@ function buildPriceDisclosure(
   const final = spec.operations.find(op => op.operationId === spec.finalOutput.operationId)!;
   const totalMinor = spec.operations.reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
   const estimate = spec.operations.some(op => op.priceKind === "estimate");
-  const estimateNotes = [...new Set(spec.operations
-    .filter(op => (op.kind === "video" || op.kind === "image" || op.kind === "speech" || op.kind === "music") && op.model !== null)
-    .map(op => lookupCatalogEntry(catalog, op)?.estimateNote)
-    .filter((note): note is string => typeof note === "string"))].join("");
   const flowVideoOps = spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "video" }> => op.kind === "video" && op.externalQuote?.unit === "flow_video_credits",
   );
   const flowVideoCredits = flowVideoOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
   const flowVideoOutputs = flowVideoOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
+  const flowVideoHdOps = flowVideoOps.filter(op => op.parameters.hdMaxCredits !== undefined);
+  const flowVideoHdPerShot = flowVideoHdOps.map(op => (op.parameters.hdMaxCredits ?? 0) * op.maxCreateAttempts);
+  const flowVideoHdMaxTotal = flowVideoHdPerShot.reduce((sum, credits) => sum + credits, 0);
+  const flowVideoHdMultiOutput = flowVideoHdOps.some(op => (op.externalQuote?.outputCount ?? op.parameters.outputCount ?? 1) > 1);
+  const flowVideoHdMultiOutputNote = flowVideoHdMultiOutput
+    ? "单次页面产出多条时仅对选定入库的 1 条尝试 1080p，其余保留在官方项目。"
+    : "";
+  const flowVideoHdSummary = (() => {
+    if (flowVideoHdOps.length === 1) return `本镜最多另用 ${flowVideoHdMaxTotal} flow_video_credits`;
+    const distinct = [...new Set(flowVideoHdPerShot)];
+    if (distinct.length === 1) {
+      return `每镜最多另用 ${distinct[0]} flow_video_credits，共 ${flowVideoHdOps.length} 镜合计最多另用 ${flowVideoHdMaxTotal} flow_video_credits`;
+    }
+    return `各镜上限分别为 ${flowVideoHdPerShot.join(" / ")} flow_video_credits，共 ${flowVideoHdOps.length} 镜合计最多另用 ${flowVideoHdMaxTotal} flow_video_credits`;
+  })();
+  const flowVideoHdNote = flowVideoOps.length === 0 ? ""
+    : flowVideoHdOps.length === 0
+      ? "未授权额外高清积分（仅明确 0 点/免费/已含时取 1080p，否则交付 720p 原片，不新增扣点）。"
+      : flowVideoHdMaxTotal > 0
+        ? `优先官方 1080p 高清预算：${flowVideoHdSummary}（前 10 秒 0 点，超出每秒 1 点；每次按最高可用交付单文件，原片保留在官方项目，实际文件与余额差分开核算，不支持 4K）。${flowVideoHdMultiOutputNote}`
+        : `优先官方 1080p（${flowVideoHdOps.length > 1 ? `每镜额外预算上限 0 flow_video_credits，共 ${flowVideoHdOps.length} 镜` : "额外预算上限 0 flow_video_credits"}；每次按最高可用交付单文件，原片保留在官方项目，实际文件与余额差分开核算）。${flowVideoHdMultiOutputNote}`;
   const flowMusicOps = spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "music" }> => op.kind === "music" && op.externalQuote?.unit === "flow_music_credits",
   );
-  const flowMusicCredits = flowMusicOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
+  // Flow 视频/音乐已由下方的动态 flowNote 完整披露实时报价、高清另计与未标价规则；跳过同通道静态 estimateNote 避免逐字重复。
+  const estimateNotes = [...new Set(spec.operations
+    .filter(op => (op.kind === "video" || op.kind === "image" || op.kind === "speech" || op.kind === "music")
+      && op.model !== null
+      && !(op.kind === "video" && op.model.providerId === "flow-browser" && flowVideoOps.length > 0)
+      && !(op.kind === "music" && op.model.providerId === "flow-browser" && flowMusicOps.length > 0))
+    .map(op => lookupCatalogEntry(catalog, op)?.estimateNote)
+    .filter((note): note is string => typeof note === "string"))].join("");
+  const flowMusicUnpricedCount = flowMusicOps.filter(op => op.externalQuote?.credits === null).length;
+  const flowMusicPricedOps = flowMusicOps.filter(op => op.externalQuote?.credits !== null);
+  const flowMusicCredits = flowMusicPricedOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
   const flowMusicOutputs = flowMusicOps.reduce((sum, op) => sum + op.externalQuote!.outputCount, 0);
   const flowMultiOutputNote = [...flowVideoOps, ...flowMusicOps].some(op => op.externalQuote!.outputCount > 1)
     ? "官方页面单次固定产出多份时仅提交一次，并选取其中一份成品登记入库。"
     : "";
+  const flowBillingScopeNote = (flowVideoOps.length > 0 || flowMusicOps.length > 0)
+    ? "Flow 视频与音乐积分独立核算，不计入人民币 API 账单，不使用现金、充值或公开付费 API。"
+    : "";
   const flowNote = [
-    flowVideoOps.length > 0 ? `Flow 视频实时会员总报价 ${flowVideoCredits} flow_video_credits（${flowVideoOps.length} 次操作，共含页面产出 ${flowVideoOutputs} 条，与音乐积分独立核算）。` : "",
-    flowMusicOps.some(op => op.externalQuote?.credits === null) ? `Flow Music 本次扣点未知（${flowMusicOps.length} 次操作）。确认后每项仅提交一次，完成后核对余额差。`
-      : flowMusicOps.length > 0 ? `Flow Music 实时会员总报价 ${flowMusicCredits} flow_music_credits（${flowMusicOps.length} 次操作，共含页面产出 ${flowMusicOutputs} 首，与视频积分独立核算）。` : "",
+    flowVideoOps.length > 0 ? `Flow 视频实时会员总报价 ${flowVideoCredits} flow_video_credits（${flowVideoOps.length} 次操作，共含页面产出 ${flowVideoOutputs} 条）。` : "",
+    flowVideoHdNote,
+    flowMusicUnpricedCount > 0
+      ? `Flow Music（flow_music_credits）本次扣点未知（${flowMusicUnpricedCount} 项未标价${flowMusicPricedOps.length > 0 ? `，另有 ${flowMusicPricedOps.length} 项已标价合计 ${flowMusicCredits} flow_music_credits` : ""}）；确认后每项仅提交一次，完成后核对余额差。`
+      : flowMusicOps.length > 0 ? `Flow Music 实时会员总报价 ${flowMusicCredits} flow_music_credits（${flowMusicOps.length} 次操作，共含页面产出 ${flowMusicOutputs} 首）。` : "",
     flowMultiOutputNote,
+    flowBillingScopeNote,
   ].join("");
   const finalDurationBound = final.kind === "render" && durationVerified.get(final.operationId) === true
     ? durationBounds.get(final.operationId) ?? 0 : 0;
@@ -2353,19 +2415,11 @@ export function applyRebindProposal(
     }
     if (mediaOp.kind === "video") {
       if (change.voiceId !== undefined) throw new AgentError("INVALID_INPUT", "视频操作不接受音色参数。");
-      let resolution = mediaOp.parameters.resolution;
-      // 720p 与 720P 为同一分辨率的供应商大小写差异（Seedance/Colab/Flow vs 万相），保持用户原分辨率意图对齐格式。
-      if (resolution.toLowerCase() === "720p") {
-        resolution = change.model.providerId === "wan" ? "720P" : "720p";
-      }
-      const { outputCount: _outputCount, ...videoParams } = mediaOp.parameters;
       return {
         ...mediaOp,
         model: change.model,
         maxCreateAttempts,
-        parameters: change.model.providerId === "flow-browser"
-          ? { ...mediaOp.parameters, resolution }
-          : { ...videoParams, resolution },
+        parameters: reboundFlowVideoParameters(mediaOp.model.providerId, mediaOp.parameters, change.model),
       };
     }
     if (change.voiceId !== undefined) throw new AgentError("INVALID_INPUT", "图片操作不接受音色参数。");
@@ -2486,7 +2540,7 @@ export function applyRebindProposal(
           ? { format: op.parameters.format, ...(op.parameters.rate ? { rate: op.parameters.rate } : {}) }
           : op.kind === "video"
           ? (() => {
-            const { outputCount: _outputCount, ...rest } = op.parameters;
+            const { outputCount: _outputCount, hdMaxCredits: _hdMaxCredits, ...rest } = op.parameters;
             return { ...rest, resolution: op.parameters.resolution.toLowerCase() };
           })()
           : op.kind === "music"

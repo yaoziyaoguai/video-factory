@@ -72,8 +72,11 @@ export function rangedQuoteMinor(quote: RangedVideoQuoteConfig, durationSeconds:
 
 /** 参数校验（M2 参数化通道共用）：整数时长区间、画幅/分辨率等于冻结值、原声开关属于能力集合。 */
 export function validateRangedVideoParameters(capability: RangedVideoCapability, parameters: {
-  durationSeconds: number; aspectRatio: string; resolution: string; audioMode: string;
+  durationSeconds: number; aspectRatio: string; resolution: string; audioMode: string; hdMaxCredits?: number;
 }, channelLabel: string, imageMode = false): void {
+  if (parameters.hdMaxCredits !== undefined) {
+    throw new AgentError("INVALID_INPUT", `${channelLabel} 视频不支持 Flow 专属高清额外积分预算设置。`);
+  }
   if (!Number.isInteger(parameters.durationSeconds)
     || parameters.durationSeconds < capability.durationSecondsMin || parameters.durationSeconds > capability.durationSecondsMax) {
     throw new AgentError("CAPABILITY_UNAVAILABLE",
@@ -1026,9 +1029,21 @@ export function rangedVideoModelView(binding: ModelBinding, displayName: string,
 // 禁止用泛化占位标签代表网页任意当前模型）。
 export const FLOW_VIDEO_MODEL_IDS: ReadonlySet<string> = new Set(["omni-flash-1.2"]);
 const FLOW_VIDEO_CLIP_SECONDS = 15;
+const FLOW_VIDEO_HD_FREE_SECONDS = 10;
 export const FLOW_MUSIC_MODEL_IDS: ReadonlySet<string> = new Set(["flow-lyria"]);
 export const FLOW_VIDEO_BASE_URL = "https://flow.google.com";
 export const FLOW_MUSIC_BASE_URL = "https://www.flowmusic.app";
+
+/**
+ * 已知 Flow 视频型号与冻结时长的官方 1080p 升频积分预算上限：
+ * Omni 1.2 Flash 前 10 秒 0 点，超出部分每秒 1 点（15 秒=5，8 秒=0）；
+ * 未知型号或其他时长返回 null，绝不猜测。
+ */
+export function flowVideoHdMaxCredits(modelId: string, durationSeconds: number): number | null {
+  if (modelId !== "omni-flash-1.2") return null;
+  if (durationSeconds !== FLOW_VIDEO_CLIP_SECONDS && durationSeconds !== 8) return null;
+  return Math.max(0, durationSeconds - FLOW_VIDEO_HD_FREE_SECONDS);
+}
 
 export interface FlowVideoProfile {
   providerId: "flow-browser";
@@ -1154,13 +1169,33 @@ export function flowVideoValidator(profile: FlowVideoProfile): NonNullable<Quote
       throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频只支持 ${profile.video.aspectRatios.join(" / ")} 画幅。`);
     }
     if (!profile.video.resolutions.includes(p.resolution.toLowerCase() as "720p")) {
-      throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频只支持原生 ${profile.video.resolutions.join(" / ")} 生成，取片时优先下载官方 1080p。`);
+      throw new AgentError(
+        "CAPABILITY_UNAVAILABLE",
+        `Flow 视频只支持原生 ${profile.video.resolutions.join(" / ")} 生成；优先取回官方 1080p（按已授权的高清额外积分预算，原片仍保留在官方项目），不支持 4K 或直接按高分辨率生成。`,
+      );
     }
     if (!profile.video.audioModes.includes(p.audioMode)) {
       throw new AgentError("CAPABILITY_UNAVAILABLE", `Flow 视频不支持 ${p.audioMode} 音频模式。`);
     }
     if (p.outputCount !== undefined && (!Number.isInteger(p.outputCount) || p.outputCount < 1 || p.outputCount > 8)) {
       throw new AgentError("INVALID_INPUT", "单次 Flow 视频操作的产出数量须为 1–8 的整数。");
+    }
+    if (p.hdMaxCredits !== undefined) {
+      if (!Number.isInteger(p.hdMaxCredits) || p.hdMaxCredits < 0) {
+        throw new AgentError("INVALID_INPUT", "Flow 视频高清额外积分预算须为非负整数。");
+      }
+      const expectedHd = flowVideoHdMaxCredits(profile.modelId, p.durationSeconds);
+      if (expectedHd === null) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "当前 Flow 视频型号或时长尚未核定官方 1080p 升频规则，不能设置高清额外积分预算。");
+      }
+      if (p.hdMaxCredits > expectedHd) {
+        throw new AgentError(
+          "INVALID_INPUT",
+          expectedHd === 0
+            ? `Flow 视频 ${p.durationSeconds} 秒优先 1080p 额外积分预算仅支持 0（前 10 秒 0 点），不可超出。`
+            : `Flow 视频 ${p.durationSeconds} 秒优先 1080p 额外积分预算上限为 ${expectedHd}（支持 0–${expectedHd}，前 10 秒 0 点，超出每秒 1 点），不可超出。`,
+        );
+      }
     }
   };
 }
@@ -1189,7 +1224,7 @@ export function flowVideoCatalogEntry(profile: FlowVideoProfile, binding: ModelB
     binding, quoteMinor: 0, priceKind: "estimate",
     validate: flowVideoValidator(profile), maxCreateAttempts: 1,
     quoteMinorFor: () => 0,
-    estimateNote: "Flow 视频经北京云端浏览器执行，按官方页面实时会员积分（flow_video_credits）核算，与 Flow Music 积分严格独立，人民币 API 费用为 ¥0.00。",
+    estimateNote: "Flow 视频经北京云端浏览器执行，生成报价按官方页面实时会员积分（flow_video_credits）核算，优先官方 1080p 额外预算分开披露，与 Flow Music 积分严格独立，不使用现金、充值或公开付费 API（人民币 API 费用 ¥0.00）。",
   };
 }
 
@@ -1206,11 +1241,11 @@ export function flowMusicCatalogEntry(profile: FlowMusicProfile, binding: ModelB
 export function flowVideoModelView(profile: FlowVideoProfile, binding: ModelBinding, displayName: string): Bootstrap["models"][number] {
   return {
     binding, name: displayName, kind: "video",
-    features: ["云端浏览器", "文生视频", `${profile.video.durationSecondsMax}s`, "原生 720p", "优先下载官方 1080p", "flow_video_credits"],
+    features: ["云端浏览器", "文生视频", `${profile.video.durationSecondsMax}s`, "原生 720p", "优先官方 1080p（15s 最多另用 5 点）", "flow_video_credits"],
     availability: "configured",
-    verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；准备提案时向真实官方页面实时核价（flow_video_credits），不使用静态假报价或公开计费 API，人民币 API 费用 ¥0.00。",
+    verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；准备提案时向真实官方页面实时核价（flow_video_credits），优先官方 1080p 预算与生成报价分开披露（15 秒最多另用 5 点，8 秒 0 点，原片保留在官方项目），不使用现金、4K 或公开付费 API（人民币 API 费用 ¥0.00）。",
     isDefault: false,
-    costSummary: "实时页面报价（flow_video_credits · 人民币 API ¥0.00）",
+    costSummary: "实时页面报价 + 优先 1080p 额外预算分开核算（flow_video_credits · 人民币 API ¥0.00）",
     externalUnit: "flow_video_credits",
     capabilitySummary: {
       durationSecondsMin: profile.video.durationSecondsMin,
@@ -1230,7 +1265,7 @@ export function flowMusicModelView(profile: FlowMusicProfile, binding: ModelBind
     binding, name: displayName, kind: "music",
     features: ["云端浏览器", "独立配乐（非配音）", "WAV / MP3", "flow_music_credits"],
     availability: "configured",
-    verificationNote: "从会员作曲页读取报价或核对会员余额。未标价时需要接受本次扣点未知。制作完成后可试听、下载和混音。",
+    verificationNote: "从 Flow Music 作曲页或 Producer 聊天页读取报价或核对会员余额。未标价时需要接受本次扣点未知。制作完成后可试听、下载和混音。",
     isDefault: false,
     costSummary: "音乐积分独立核算，未标价时单独确认",
     externalUnit: "flow_music_credits",

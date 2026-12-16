@@ -17,6 +17,7 @@ import {
   getRevisionRow,
   insertRevision,
   rowToArtifactRevision,
+  type ArtifactRevisionRow,
   type ArtifactRow,
 } from "./artifact-store.js";
 import {
@@ -31,6 +32,8 @@ import {
   requireWork,
   setReviewItemDraft,
   writeWorkState,
+  type StoredReviewGroup,
+  type StoredReviewItem,
   type WorkRow,
 } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
@@ -146,7 +149,7 @@ export function renderedCues(
   const cues = tracks.flatMap(({ track, sourceBlob }, i) => projectCues(track.cues, sourceBlob, parameters, slots, track.words)
     .map(cue => ({ ...cue, id: `${i}-${cue.id}` }))).sort((a, b) => a.startMs - b.startMs);
   validateCues(cues, parameters.segments.reduce((sum, s) => sum + s.durationMs, 0));
-  return { style: tracks[0]!.track.stylePreset, cues };
+  return { style: tracks[0]!.track.stylePreset, layout: parameters.subtitles.layout, cues };
 }
 
 export async function transcribeSource(file: string, signal?: AbortSignal, progress?: (ms: number) => void, audioLeadMs = 0): Promise<SpeechTiming> {
@@ -374,6 +377,287 @@ function linkedTtsNarration(
   return audio;
 }
 
+function normalizeSubtitleText(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function isSubtitleOnlyGroup(group: StoredReviewGroup): boolean {
+  return group.title === "字幕" && group.items.every((item) => item.role === "subtitle");
+}
+
+function isVoiceSubtitleGroup(group: StoredReviewGroup): boolean {
+  return (
+    (group.title === "配音与字幕" || group.title === "字幕") &&
+    group.items.every((item) => item.role === "voice" || item.role === "subtitle")
+  );
+}
+
+function isManualSubtitleRevision(
+  db: AgentDatabase,
+  rev: { id: string; base_revision_id: string | null },
+): boolean {
+  return (
+    rev.base_revision_id !== null &&
+    db
+      .prepare("SELECT origin_kind FROM artifact_revisions WHERE id=?")
+      .pluck()
+      .get(rev.id) === "delivered"
+  );
+}
+
+function sameSubtitleTrack(
+  existingContent: SubtitleTrack,
+  source: RevisionRef,
+  track: SubtitleTrack,
+): boolean {
+  if (
+    existingContent.source.artifactId === source.artifactId &&
+    existingContent.source.revisionId === source.revisionId
+  ) {
+    return true;
+  }
+  if (track.alignment !== "tts_word" || existingContent.alignment !== "tts_word") {
+    return false;
+  }
+  const existingExact = existingContent.cues.map((c) => c.text).join("\n");
+  const nextExact = track.cues.map((c) => c.text).join("\n");
+  if (existingExact === nextExact) return true;
+  const existingNorm = normalizeSubtitleText(existingContent.cues.map((c) => c.text).join(""));
+  const nextNorm = normalizeSubtitleText(track.cues.map((c) => c.text).join(""));
+  return existingNorm.length > 0 && existingNorm === nextNorm;
+}
+
+export interface TtsVoiceBindingInput {
+  work: WorkRow;
+  voice: {
+    artifactId: string;
+    revisionId: string;
+    digest: string;
+    title: string;
+  };
+  track: SubtitleTrack;
+  requestId: string | null;
+  runId: string;
+  inputSources: ContentSource[];
+  reviewInputs: CreationBinding["reviewInputs"];
+  purpose: CreationBinding["purpose"];
+  projectFields?: Pick<CreationBinding, "projectRevision" | "projectRevisions">;
+}
+
+// 单独配音最终产物与其原词自动字幕落入同一可审阅组（voice/subtitle，均不设 required，绝不假认可）。
+// 仅复用未认可且未经手改的同文案自动字幕升版；已认可、手改或旧记录保持原样。
+export function registerTtsVoiceAndSubtitle(
+  db: AgentDatabase,
+  now: string,
+  scope: Scope,
+  input: TtsVoiceBindingInput,
+): SubtitleReceipt {
+  const source: RevisionRef = {
+    artifactId: input.voice.artifactId,
+    revisionId: input.voice.revisionId,
+  };
+  const media = subtitleMedia(db, scope, source);
+  validateCues(input.track.cues, media.duration);
+  validateSubtitleCommand("SubtitleTrack", input.track);
+  const voiceSource: ContentSource = {
+    kind: "artifact_revision",
+    artifactId: input.voice.artifactId,
+    revisionId: input.voice.revisionId,
+    digest: input.voice.digest,
+  };
+  const voiceLabel = input.voice.title.slice(0, 120);
+  const subtitleTitle = `字幕 · ${input.voice.title}`.slice(0, 120);
+  const state = parseCreationState(input.work);
+
+  let targetGroup: StoredReviewGroup | undefined;
+  let reusableSubItem: StoredReviewItem | undefined;
+  let reusableSubArt: ArtifactRow | undefined;
+  let reusableSubRev: ArtifactRevisionRow | undefined;
+  let reusableVoiceItem: StoredReviewItem | undefined;
+
+  for (const group of state.groups) {
+    if (!isVoiceSubtitleGroup(group)) continue;
+    for (const item of group.items) {
+      if (item.role !== "subtitle" || item.approved !== null || item.draft?.kind !== "artifact_revision") continue;
+      const art = getArtifactRow(db, scope.ownerId, item.draft.artifactId);
+      const rev = art ? getRevisionRow(db, item.draft.artifactId, item.draft.revisionId) : undefined;
+      if (!art || !rev) continue;
+      const parsed = rowToArtifactRevision(rev).content;
+      if (parsed.format !== "subtitles" || !sameSubtitleTrack(parsed, source, input.track)) continue;
+      if (isManualSubtitleRevision(db, rev)) continue;
+      // 若同组里指向原配音的 voice 事项已认可或标记为必选，不拆改原有配对，改为新增独立配对。
+      const pairedVoice = group.items.find(
+        (candidate) =>
+          candidate.role === "voice" &&
+          candidate.draft?.kind === "artifact_revision" &&
+          candidate.draft.artifactId === parsed.source.artifactId,
+      );
+      if (pairedVoice && (pairedVoice.approved !== null || pairedVoice.required)) continue;
+      targetGroup = group;
+      reusableSubItem = item;
+      reusableSubArt = art;
+      reusableSubRev = rev;
+      reusableVoiceItem = pairedVoice;
+      break;
+    }
+    if (targetGroup) break;
+  }
+
+  let voiceItem: StoredReviewItem;
+  let subtitleItem: StoredReviewItem;
+  let createdGroup = false;
+
+  if (targetGroup && reusableSubItem && reusableSubArt && reusableSubRev) {
+    if (reusableVoiceItem) {
+      reusableVoiceItem.label = voiceLabel;
+      reusableVoiceItem.draft = voiceSource;
+      voiceItem = reusableVoiceItem;
+    } else {
+      voiceItem = {
+        id: newAgentId("item"),
+        label: voiceLabel,
+        role: "voice",
+        required: false,
+        draft: voiceSource,
+        approved: null,
+        confirmationId: null,
+        approvedAt: null,
+      };
+      const subIndex = targetGroup.items.indexOf(reusableSubItem);
+      targetGroup.items.splice(subIndex >= 0 ? subIndex : targetGroup.items.length, 0, voiceItem);
+    }
+    subtitleItem = reusableSubItem;
+    targetGroup.revision += 1;
+  } else {
+    targetGroup = state.groups.find(
+      (g) => g.title === "配音与字幕" && isVoiceSubtitleGroup(g),
+    );
+    if (!targetGroup) {
+      targetGroup = {
+        id: newAgentId("grp"),
+        title: "配音与字幕",
+        revision: 1,
+        nextIntent: null,
+        items: [],
+      };
+      state.groups.push(targetGroup);
+      createdGroup = true;
+    } else {
+      targetGroup.revision += 1;
+    }
+    voiceItem = {
+      id: newAgentId("item"),
+      label: voiceLabel,
+      role: "voice",
+      required: false,
+      draft: voiceSource,
+      approved: null,
+      confirmationId: null,
+      approvedAt: null,
+    };
+    subtitleItem = {
+      id: newAgentId("item"),
+      label: subtitleTitle,
+      role: "subtitle",
+      required: false,
+      draft: null,
+      approved: null,
+      confirmationId: null,
+      approvedAt: null,
+    };
+    targetGroup.items.push(voiceItem, subtitleItem);
+  }
+
+  const voiceBinding: CreationBinding = {
+    workId: input.work.id,
+    groupId: targetGroup.id,
+    itemId: voiceItem.id,
+    inputSources: input.inputSources,
+    reviewInputs: input.reviewInputs,
+    purpose: input.purpose,
+    runId: input.runId,
+    ...(input.projectFields ?? {}),
+  };
+  validateSubtitleCommand("CreationBinding", voiceBinding);
+  db.prepare(
+    "UPDATE artifact_revisions SET creation_binding_json = ? WHERE id = ? AND creation_binding_json IS NULL",
+  ).run(canonicalJson(voiceBinding), input.voice.revisionId);
+
+  const subtitleBinding: CreationBinding = {
+    workId: input.work.id,
+    groupId: targetGroup.id,
+    itemId: subtitleItem.id,
+    inputSources: [voiceSource],
+    reviewInputs: [],
+    purpose: "draft",
+    runId: input.runId,
+  };
+  validateSubtitleCommand("CreationBinding", subtitleBinding);
+
+  let subtitleArtifactId: string;
+  let subtitleRevision: ArtifactRevisionRow;
+
+  if (reusableSubArt && reusableSubRev && !createdGroup) {
+    subtitleArtifactId = reusableSubArt.id;
+    subtitleRevision = insertRevision(
+      db,
+      now,
+      reusableSubArt,
+      reusableSubRev.id,
+      { kind: "script", title: reusableSubArt.title, content: input.track },
+      input.requestId,
+      "tool_auxiliary",
+      subtitleBinding,
+      input.runId,
+    );
+  } else {
+    subtitleArtifactId = newAgentId("art");
+    db.prepare(
+      "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,'script',?,0,?,?,?)",
+    ).run(
+      subtitleArtifactId,
+      scope.conversationId,
+      scope.ownerId,
+      subtitleTitle,
+      input.work.id,
+      nextSeq(db, "artifacts", scope.conversationId),
+      now,
+      now,
+    );
+    subtitleRevision = insertRevision(
+      db,
+      now,
+      getArtifactRow(db, scope.ownerId, subtitleArtifactId)!,
+      null,
+      { kind: "script", title: subtitleTitle, content: input.track },
+      input.requestId,
+      "tool_auxiliary",
+      subtitleBinding,
+      input.runId,
+    );
+  }
+
+  subtitleItem.draft = {
+    kind: "artifact_revision",
+    artifactId: subtitleArtifactId,
+    revisionId: subtitleRevision.id,
+    digest: subtitleRevision.digest,
+  };
+  writeWorkState(db, now, input.work, state);
+  insertEvent(db, now, {
+    ...scope,
+    kind: "artifact.delivered",
+    entityId: subtitleArtifactId,
+    entityVersion: subtitleRevision.revision_number,
+    notification: "new_output",
+  });
+  return {
+    artifact: { artifactId: subtitleArtifactId, revisionId: subtitleRevision.id },
+    revisionNumber: subtitleRevision.revision_number,
+    workId: input.work.id,
+  };
+}
+
 export function registerSubtitle(
   db: AgentDatabase,
   now: string,
@@ -382,6 +666,7 @@ export function registerSubtitle(
   source: RevisionRef,
   track: SubtitleTrack,
   requestId: string | null,
+  runId: string | null = null,
 ): SubtitleReceipt {
   const media = subtitleMedia(db, scope, source);
   validateCues(track.cues, media.duration);
@@ -395,40 +680,41 @@ export function registerSubtitle(
   const state = work ? parseCreationState(work) : null;
   // 若该作品已有一条未认可的字幕审阅项，且来自同一媒体源或同为 TTS 词边界且文本一致，则升版复用而非产生重复字幕项。
   if (work && state) {
-    const existingGroup = state.groups.find(
-      (g) => g.title === "字幕" && g.items.every((item) => item.role === "subtitle"),
-    );
-    const sameTrack = (existingContent: SubtitleTrack) =>
-      (existingContent.source.artifactId === source.artifactId &&
-        existingContent.source.revisionId === source.revisionId) ||
-      (track.alignment === "tts_word" &&
-        existingContent.alignment === "tts_word" &&
-        existingContent.cues.map((c) => c.text).join("\n") ===
-          track.cues.map((c) => c.text).join("\n"));
-    const reusable = existingGroup?.items.find((item) => {
-      if (item.approved !== null || item.draft?.kind !== "artifact_revision") return false;
-      const art = getArtifactRow(db, scope.ownerId, item.draft.artifactId);
-      const rev = art ? getRevisionRow(db, item.draft.artifactId, item.draft.revisionId) : undefined;
-      if (!art || !rev) return false;
-      const parsed = rowToArtifactRevision(rev).content;
-      return parsed.format === "subtitles" && sameTrack(parsed);
-    });
-    if (reusable && reusable.draft?.kind === "artifact_revision") {
+    let matchedGroup: StoredReviewGroup | undefined;
+    let reusable: StoredReviewItem | undefined;
+    for (const candidateGroup of state.groups) {
+      if (!isVoiceSubtitleGroup(candidateGroup)) continue;
+      const candidateItem = candidateGroup.items.find((item) => {
+        if (item.role !== "subtitle" || item.approved !== null || item.draft?.kind !== "artifact_revision") return false;
+        const art = getArtifactRow(db, scope.ownerId, item.draft.artifactId);
+        const rev = art ? getRevisionRow(db, item.draft.artifactId, item.draft.revisionId) : undefined;
+        if (!art || !rev) return false;
+        const parsed = rowToArtifactRevision(rev).content;
+        return parsed.format === "subtitles" && sameSubtitleTrack(parsed, source, track);
+      });
+      if (candidateItem) {
+        matchedGroup = candidateGroup;
+        reusable = candidateItem;
+        break;
+      }
+    }
+    if (matchedGroup && reusable && reusable.draft?.kind === "artifact_revision") {
       const existingArt = getArtifactRow(db, scope.ownerId, reusable.draft.artifactId)!;
       const existingRev = getRevisionRow(db, reusable.draft.artifactId, reusable.draft.revisionId)!;
       // 后续校对是用户的明确文字决定，新的识音请求不能把它换回机器稿。
-      if (existingRev.base_revision_id !== null && db.prepare("SELECT origin_kind FROM artifact_revisions WHERE id=?").pluck().get(existingRev.id) === "delivered") {
+      if (isManualSubtitleRevision(db, existingRev)) {
         return { artifact: { artifactId: existingArt.id, revisionId: existingRev.id }, revisionNumber: existingRev.revision_number, workId: work.id };
       }
       const reuseBinding: CreationBinding = {
         workId: work.id,
-        groupId: existingGroup!.id,
+        groupId: matchedGroup.id,
         itemId: reusable.id,
         inputSources: [
           { kind: "artifact_revision", ...source, digest: media.row.digest },
         ],
         reviewInputs: [],
         purpose: "draft",
+        ...(runId ? { runId } : {}),
       };
       const nextRev = insertRevision(
         db,
@@ -439,6 +725,7 @@ export function registerSubtitle(
         requestId,
         "tool_auxiliary",
         reuseBinding,
+        runId,
       );
       reusable.draft = {
         kind: "artifact_revision",
@@ -481,10 +768,18 @@ export function registerSubtitle(
         },
       ],
     };
-    const existing = state.groups.find(
+    const voiceHostGroup = state.groups.find(
       (g) =>
-        g.title === "字幕" && g.items.every((item) => item.role === "subtitle"),
+        isVoiceSubtitleGroup(g) &&
+        g.items.some(
+          (item) =>
+            item.role === "voice" &&
+            item.draft?.kind === "artifact_revision" &&
+            item.draft.artifactId === source.artifactId &&
+            item.draft.revisionId === source.revisionId,
+        ),
     );
+    const existing = voiceHostGroup ?? state.groups.find(isSubtitleOnlyGroup);
     if (existing) {
       existing.items.push(group.items[0]!);
       existing.revision++;
@@ -498,6 +793,7 @@ export function registerSubtitle(
       ],
       reviewInputs: [],
       purpose: "draft",
+      ...(runId ? { runId } : {}),
     };
   }
   db.prepare(
@@ -521,6 +817,7 @@ export function registerSubtitle(
     requestId,
     "tool_auxiliary",
     binding,
+    runId,
   );
   if (work && state && binding) {
     const item = state.groups

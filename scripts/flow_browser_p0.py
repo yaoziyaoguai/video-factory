@@ -44,6 +44,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from ultra_media_common import (  # noqa: E402
     DEFAULT_STATE_DIR,
     FrameClient,
+    MediaProbeTimeoutError,
     MediaValidationError,
     TaskLedger,
     make_idempotency_key,
@@ -57,6 +58,8 @@ FLOW_MUSIC_URL = "https://www.flowmusic.app/"
 VIDEO_CREDIT_UNIT = "flow_video_credits"
 MUSIC_CREDIT_UNIT = "flow_music_credits"
 DEFAULT_PROFILE = "cloud-1"
+# Flow 专用 ffprobe 有界超时（秒），避免低内存容器内长阻塞持锁；不改变 Colab 等其他调用默认行为。
+FLOW_FFPROBE_TIMEOUT_S: float = 30.0
 
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")
@@ -451,8 +454,10 @@ def probe_public_homepage(url: str, timeout_s: float = 15.0) -> dict[str, Any]:
         return {"url": url, "status": None, "reachable": False, "detail": str(exc)}
 
 
-def verify_mix_ready_audio(path: pathlib.Path) -> dict[str, Any]:
-    facts = verify_media_file(path, "audio")
+def verify_mix_ready_audio(
+    path: pathlib.Path, *, probe_timeout_s: float | None = None
+) -> dict[str, Any]:
+    facts = verify_media_file(path, "audio", probe_timeout_s=probe_timeout_s)
     if shutil.which("ffprobe") and not facts.get("has_audio"):
         raise MediaValidationError(f"Audio file has no decodable audio stream for Frame mixing: {path}")
     facts["mix_ready_for_frame"] = True
@@ -772,7 +777,11 @@ def ingest_p0_media(
     credit_unit = VIDEO_CREDIT_UNIT if channel == "flow_video" else MUSIC_CREDIT_UNIT
     prefix = "fvid" if channel == "flow_video" else "fmus"
     src = file_path.expanduser().resolve()
-    facts = verify_media_file(src, "video") if channel == "flow_video" else verify_mix_ready_audio(src)
+    facts = (
+        verify_media_file(src, "video", probe_timeout_s=FLOW_FFPROBE_TIMEOUT_S)
+        if channel == "flow_video"
+        else verify_mix_ready_audio(src, probe_timeout_s=FLOW_FFPROBE_TIMEOUT_S)
+    )
     ext = ".mp4" if channel == "flow_video" else (".wav" if facts["mime_type"] == "audio/wav" else ".mp3")
     tid = manual_tid if manual_tid is not None else make_task_id(prefix, f"p0:{channel}:{facts['sha256']}")
 

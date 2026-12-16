@@ -48,6 +48,7 @@ from scripts.flow_browser_contract import (  # noqa: E402
     FLOW_MUSIC_MODEL_IDS,
     FLOW_VIDEO_MODEL_IDS,
     OPAQUE_ID_RE,
+    VALID_VIDEO_DOWNLOAD_OPTIONS,
     FlowUiDriver,
     UiCancelRequest,
     UiDriverError,
@@ -59,6 +60,7 @@ from scripts.flow_browser_contract import (  # noqa: E402
 )
 from scripts.flow_browser_p0 import (  # noqa: E402
     DEFAULT_PROFILE,
+    FLOW_FFPROBE_TIMEOUT_S,
     FLOW_MUSIC_URL,
     FLOW_VIDEO_URL,
     browser_main_pids,
@@ -68,6 +70,7 @@ from scripts.flow_browser_p0 import (  # noqa: E402
     verify_mix_ready_audio,
 )
 from scripts.ultra_media_common import (  # noqa: E402
+    MediaProbeTimeoutError,
     MediaValidationError,
     sha256_file,
     verify_media_file,
@@ -322,6 +325,51 @@ _VIDEO_DOWNLOAD_OPTIONS = (
     ("1080p", _UPSCALED_LABELS),
     ("720p", _ORIGINAL_LABELS),
 )
+# 1080p 自动下载策略：
+# 1) 优先明确 0 点 / 免费 / 已含可直接下载（保留原免费路径，零预算/旧请求同样可用）；
+# 2) 已显式授权 `parameters.hdMaxCredits` 时，优先按页面明确正价核对预算与可见余额，
+#    未显示明确价格的官方已知 1080p 标准项仅在已知型号与时长估算不超预算和可见余额时按 `1080p_credits` 放行；
+# 3) 4K、现金/货币、购买/充值/订阅/无关升级及子树不明价格或冲突一律跳过并回退原生 720p。
+_FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION: dict[int, int] = {
+    8: 0,
+    15: 5,
+}
+_FLOW_VIDEO_HD_INCLUDED_SECONDS: dict[str, int] = {
+    "omni-flash-1.2": 10,
+}
+_FLOW_VIDEO_HD_CREDITS_PER_EXTRA_SECOND: dict[str, int] = {
+    "omni-flash-1.2": 1,
+}
+_ZERO_CREDIT_PROOF_RE = re.compile(
+    r"^(?:(?:costs?|uses?|requires?|fee|price|消耗|需(?:要)?|费用)\s*[:：]?\s*)?0(?:\.0+)?\s*(?:credits?|pts?|points?|个?\s*点(?:数)?|积分)$",
+    re.IGNORECASE,
+)
+_POSITIVE_CREDIT_PRICE_RE = re.compile(
+    r"^(?:(?:costs?|uses?|requires?|fee|price|消耗|需(?:要)?|费用)\s*[:：]?\s*)?([1-9]\d{0,2})\s*(?:credits?|pts?|points?|个?\s*点(?:数)?|积分)$",
+    re.IGNORECASE,
+)
+_DOWNLOAD_FORBIDDEN_RE = re.compile(
+    r"[$€£¥￥]|"
+    r"\b(?:usd|eur|gbp|cny|rmb|jpy|aud|cad|hkd|twd|sgd|dollars?|yuan|euros?|pounds?|yen|"
+    r"buy|purchase|top[- ]?up|recharge|subscribe|subscription|membership|plan|billing|checkout|payment|"
+    r"upgrade|pro|ultra|premium|trial|4k|2160p|2k|1440p)\b|"
+    r"(?:人民币|美元|美金|欧元|英镑|日元|港币|元|块|圆|购买|充值|订阅|会员|套餐|开通|升级|试用|结账|支付|4k|2160p)",
+    re.IGNORECASE,
+)
+_FREE_PROOF_TOKENS = ("免费", "免费下载", "free", "free download")
+_INCLUDED_PROOF_TOKENS = (
+    "已包含",
+    "已含",
+    "已含于本次生成",
+    "已包含，可直接下载",
+    "已包含,可直接下载",
+    "可直接下载",
+    "直接下载",
+    "included",
+    "already included",
+    "direct download",
+    "included · direct download",
+)
 
 # 普通回执只接受同时声明“下载原件”和媒体格式的完整动作名称。
 _RECEIPT_LABELS = {
@@ -391,8 +439,119 @@ def _video_duration_slider(controls: list[dict], output_count: int) -> dict | No
     return slider
 
 
-def _video_download_options(controls: list[dict]) -> tuple[dict | None, bool]:
-    # 只查当前选项自己的完整说明和子树。4K 兄弟项的费用不属于 1080p 或原片。
+def _parse_hd_max_credits(value: Any, *, duration_seconds: Any) -> int | None:
+    if isinstance(duration_seconds, bool) or not isinstance(duration_seconds, int):
+        return None
+    max_allowed = _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(duration_seconds)
+    if max_allowed is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > max_allowed:
+        return None
+    return value
+
+
+def _expected_flow_video_hd_credits(model_id: str | None, duration_seconds: int | None) -> int | None:
+    if (
+        not isinstance(model_id, str)
+        or model_id not in _FLOW_VIDEO_HD_INCLUDED_SECONDS
+        or isinstance(duration_seconds, bool)
+        or not isinstance(duration_seconds, int)
+        or duration_seconds not in (8, 15)
+    ):
+        return None
+    included = _FLOW_VIDEO_HD_INCLUDED_SECONDS[model_id]
+    per_sec = _FLOW_VIDEO_HD_CREDITS_PER_EXTRA_SECOND[model_id]
+    return max(0, duration_seconds - included) * per_sec
+
+
+def _classify_download_token(token: str) -> tuple[str, int] | None:
+    norm = re.sub(r"\s+", " ", token.strip().casefold())
+    if not norm or _DOWNLOAD_FORBIDDEN_RE.search(norm):
+        return None
+    if _ZERO_CREDIT_PROOF_RE.fullmatch(norm):
+        return "explicit_zero_credits", 0
+    if norm in _FREE_PROOF_TOKENS:
+        return "explicit_free", 0
+    if norm in _INCLUDED_PROOF_TOKENS:
+        return "explicit_included", 0
+    pos = _POSITIVE_CREDIT_PRICE_RE.fullmatch(norm)
+    if pos is not None:
+        return "explicit_positive_credits", int(pos.group(1))
+    return None
+
+
+def _classify_download_proof(token: str) -> str | None:
+    classified = _classify_download_token(token)
+    if classified is None or classified[0] == "explicit_positive_credits":
+        return None
+    return classified[0]
+
+
+def _split_label_and_proof(raw: str, labels: tuple[str, ...]) -> tuple[str | None, tuple[str, int] | None]:
+    norm = re.sub(r"\s+", " ", raw.strip().casefold())
+    if not norm or _DOWNLOAD_FORBIDDEN_RE.search(norm):
+        return None, None
+    if norm in labels:
+        return norm, None
+    for lbl in sorted(labels, key=len, reverse=True):
+        if not norm.startswith(lbl):
+            continue
+        tail = norm[len(lbl):]
+        stripped = tail.strip()
+        if not stripped:
+            return lbl, None
+        candidate = None
+        if stripped[0] in "·-—|/:：":
+            candidate = stripped[1:].strip()
+        elif (stripped.startswith("(") and stripped.endswith(")")) or (
+            stripped.startswith("（") and stripped.endswith("）")
+        ):
+            candidate = stripped[1:-1].strip()
+        elif tail[0].isspace():
+            candidate = stripped
+        if candidate:
+            token_info = _classify_download_token(candidate)
+            if token_info is not None:
+                return lbl, token_info
+    return None, None
+
+
+def _video_download_options(
+    controls: list[dict],
+    *,
+    hd_max_credits: int | None = None,
+    model_id: str | None = None,
+    duration_seconds: int | None = None,
+    available_balance: int | float | None = None,
+) -> tuple[dict | None, bool]:
+    # 只查当前选项自己的完整说明和子树。4K 兄弟项的费用不属于 1080p 或原片；
+    # 免费/0点/已含 1080p 始终优先；显式授权 hd_max_credits 时按“页面明确正价优先于估算”与可见余额放行 1080p_credits；
+    # 货币/购买/冲突/不明子树/超预算/超余额或未授权均跳过并安全回退原生 720p。
+    duration_hd_cap = (
+        _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(duration_seconds)
+        if isinstance(duration_seconds, int) and not isinstance(duration_seconds, bool)
+        else None
+    )
+    hd_budget = (
+        hd_max_credits
+        if (
+            duration_hd_cap is not None
+            and isinstance(hd_max_credits, int)
+            and not isinstance(hd_max_credits, bool)
+            and 0 <= hd_max_credits <= duration_hd_cap
+        )
+        else None
+    )
+    balance_cap = (
+        available_balance
+        if isinstance(available_balance, (int, float))
+        and not isinstance(available_balance, bool)
+        and available_balance == available_balance
+        and available_balance >= 0
+        else None
+    )
     items = [c for c in controls if c.get("role") == "menu item" and c.get("in_menu") and not c.get("in_grid")]
     pending_hd = False
     for size, labels in _VIDEO_DOWNLOAD_OPTIONS:
@@ -400,26 +559,170 @@ def _video_download_options(controls: list[dict]) -> tuple[dict | None, bool]:
         if len(matching) != 1:
             continue
         item = matching[0]
-        name = item["name"].strip().casefold()
+        raw_name = item.get("name", "")
         children = item.get("menu_texts", [])
-        if name not in labels or not isinstance(children, list):
+        if not isinstance(raw_name, str) or not isinstance(children, list):
             continue
+        base_name, name_token = _split_label_and_proof(raw_name, labels)
+        if base_name is None:
+            continue
+        name_norm = re.sub(r"\s+", " ", raw_name.strip().casefold())
+        suffix = base_name.split(" ", 1)[1]
+        base_allowed = ("", name_norm, base_name, size, suffix)
         text = item.get("text", "")
-        suffix = name.split(" ", 1)[1]
-        allowed = ("", name, size, suffix, "免费", "free", "0 点", "0 credits")
-        fields = (item.get("description", ""), *children, *item.get("menu_extra_texts", ()))
-        if not isinstance(text, str) or not all(isinstance(t, str) and t.strip().casefold() in allowed for t in fields):
+        desc = item.get("description", "")
+        extra = item.get("menu_extra_texts", ())
+        if not isinstance(text, str) or not isinstance(desc, str) or not isinstance(extra, (list, tuple)):
             continue
-        text = text.strip().casefold()
-        if size == "1080p" and text != name:
-            # 复合控件的占位符不能证明标签，须由该项完整子树独立还原。
-            parts = [t.strip().casefold() for t in children if t.strip().casefold() in (name, size, suffix)]
-            if text not in ("", "\ufffc") or parts not in ([name], [size, suffix]):
+
+        saw_bare_separator = False
+
+        def _inspect_piece(val):
+            nonlocal saw_bare_separator
+            if not isinstance(val, str):
+                return False, None
+            norm = re.sub(r"\s+", " ", val.strip().casefold())
+            if norm and _DOWNLOAD_FORBIDDEN_RE.search(norm):
+                return False, None
+            if norm in base_allowed:
+                return True, name_token if (norm == name_norm and name_token is not None) else None
+            if norm in ("·", "-", "—", "–", "|", "/"):
+                saw_bare_separator = True
+                return True, None
+            tok = _classify_download_token(norm)
+            if tok is not None:
+                return True, tok
+            if norm and (norm[0] in "·—–|/:：" or norm.startswith("- ")):
+                stripped_tok = _classify_download_token(norm[1:].strip())
+                if stripped_tok is not None:
+                    return True, stripped_tok
+            lbl, ltok = _split_label_and_proof(norm, labels)
+            if lbl == base_name and ltok is not None:
+                return True, ltok
+            slbl, stok = _split_label_and_proof(norm, (suffix,))
+            if slbl == suffix and stok is not None:
+                return True, stok
+            return False, None
+
+        ok_desc, desc_token = _inspect_piece(desc)
+        if not ok_desc:
+            continue
+        direct_tokens: list[tuple[str, int]] = []
+        if name_token is not None:
+            direct_tokens.append(name_token)
+        if desc_token is not None:
+            direct_tokens.append(desc_token)
+        children_ok = True
+        for ch in children:
+            ok_ch, ch_tok = _inspect_piece(ch)
+            if not ok_ch:
+                children_ok = False
+                break
+            if ch_tok is not None:
+                direct_tokens.append(ch_tok)
+        if not children_ok:
+            continue
+
+        # menu_extra_texts 仅作负向否决（发现现金/不明文案/冲突/裸项夹带价格即拒），绝不能代替直接子树证明免费。
+        extra_ok = True
+        extra_tokens: list[tuple[str, int]] = []
+        for ex in extra:
+            ok_ex, ex_tok = _inspect_piece(ex)
+            if not ok_ex:
+                extra_ok = False
+                break
+            if ex_tok is not None:
+                extra_tokens.append(ex_tok)
+        if not extra_ok:
+            continue
+
+        text_norm = re.sub(r"\s+", " ", text.strip().casefold())
+        if text_norm and _DOWNLOAD_FORBIDDEN_RE.search(text_norm):
+            continue
+        if size == "1080p" and text_norm != name_norm:
+            lbl_text, ltok_text = _split_label_and_proof(text_norm, labels)
+            if lbl_text == base_name:
+                if ltok_text is not None:
+                    direct_tokens.append(ltok_text)
+            else:
+                # 复合控件的占位符不能证明标签，须由该项完整子树独立还原基础标签。
+                if text_norm not in ("", "\ufffc"):
+                    continue
+                parts = []
+                for t in children:
+                    tn = re.sub(r"\s+", " ", t.strip().casefold())
+                    if tn in (name_norm, base_name, size, suffix) or _split_label_and_proof(tn, labels)[0] == base_name:
+                        parts.append(tn)
+                    elif _split_label_and_proof(tn, (suffix,))[0] == suffix:
+                        parts.append(suffix)
+                if parts not in ([name_norm], [base_name], [size, suffix]) and not (
+                    len(parts) == 1 and _split_label_and_proof(parts[0], labels)[0] == base_name
+                ):
+                    continue
+        else:
+            ok_text, text_token = _inspect_piece(text)
+            if not ok_text:
                 continue
-        elif text not in allowed:
+            if text_token is not None:
+                direct_tokens.append(text_token)
+
+        # 孤立分隔符仅允许伴随显式价格/免费标记出现，裸标准项绝不放行悬空分隔符。
+        if saw_bare_separator and not direct_tokens:
             continue
+
+        free_proofs = [kind for kind, _ in direct_tokens if kind != "explicit_positive_credits"]
+        direct_positive = {amt for kind, amt in direct_tokens if kind == "explicit_positive_credits"}
+        extra_positive = {amt for kind, amt in extra_tokens if kind == "explicit_positive_credits"}
+        extra_free = [kind for kind, _ in extra_tokens if kind != "explicit_positive_credits"]
+        all_positive = direct_positive | extra_positive
+
+        # 同一选项/子树同时出现免费与收费，或出现多个不同积分价，视为冲突一律跳过。
+        if all_positive and (free_proofs or extra_free):
+            continue
+        if len(all_positive) > 1:
+            continue
+
+        expected_hd_credits: int | None = None
+        if size == "1080p":
+            if free_proofs:
+                if "explicit_zero_credits" in free_proofs:
+                    pricing, option_code = "explicit_zero_credits", "1080p_zero_credits"
+                elif "explicit_free" in free_proofs:
+                    pricing, option_code = "explicit_free", "1080p_free"
+                else:
+                    pricing, option_code = "explicit_included", "1080p_included"
+                expected_hd_credits = 0
+            elif direct_positive:
+                page_credits = next(iter(direct_positive))
+                if hd_budget is None or page_credits > hd_budget:
+                    continue
+                if balance_cap is not None and page_credits > balance_cap:
+                    continue
+                pricing, option_code = "explicit_credits", "1080p_credits"
+                expected_hd_credits = page_credits
+            else:
+                # 裸标准项：禁止 extra 子树夹带任何未验证的隐藏价格或免费文案；仅限已知型号与时长 + 明确授权。
+                if extra_tokens:
+                    continue
+                if hd_budget is None:
+                    continue
+                estimated = _expected_flow_video_hd_credits(model_id, duration_seconds)
+                if estimated is None or estimated > hd_budget:
+                    continue
+                if balance_cap is not None and estimated > balance_cap:
+                    continue
+                pricing, option_code = "authorized_standard_estimate", "1080p_credits"
+                expected_hd_credits = estimated
+        else:
+            if all_positive:
+                continue
+            pricing, option_code = "native_original", "720p_original"
+
         if {"enabled", "sensitive"} <= set(item.get("states", [])):
-            return item, pending_hd
+            selected = {**item, "download_option": option_code, "download_pricing": pricing}
+            if expected_hd_credits is not None:
+                selected["download_expected_credits"] = expected_hd_credits
+            return selected, pending_hd
         if size == "1080p":
             pending_hd = True
     return None, pending_hd
@@ -427,20 +730,52 @@ def _video_download_options(controls: list[dict]) -> tuple[dict | None, bool]:
 
 # 容器内由系统 /usr/bin/python3 (含 apt python3-pyatspi) 运行的无障碍树快照与真实可见控件点击桥。
 _ATSPI_HELPER_SCRIPT = r"""
+from __future__ import annotations
 import hashlib
 import json
+import math
 import re
 import sys
 import pyatspi
 from gi.repository import GLib
 
 _VIDEO_DOWNLOAD_OPTIONS = """ + repr(_VIDEO_DOWNLOAD_OPTIONS) + r"""
+_FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION = """ + repr(_FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION) + r"""
+_FLOW_VIDEO_HD_INCLUDED_SECONDS = """ + repr(_FLOW_VIDEO_HD_INCLUDED_SECONDS) + r"""
+_FLOW_VIDEO_HD_CREDITS_PER_EXTRA_SECOND = """ + repr(_FLOW_VIDEO_HD_CREDITS_PER_EXTRA_SECOND) + r"""
+_ZERO_CREDIT_PROOF_RE = re.compile(""" + repr(_ZERO_CREDIT_PROOF_RE.pattern) + r""", re.IGNORECASE)
+_POSITIVE_CREDIT_PRICE_RE = re.compile(""" + repr(_POSITIVE_CREDIT_PRICE_RE.pattern) + r""", re.IGNORECASE)
+_DOWNLOAD_FORBIDDEN_RE = re.compile(""" + repr(_DOWNLOAD_FORBIDDEN_RE.pattern) + r""", re.IGNORECASE)
+_FREE_PROOF_TOKENS = """ + repr(_FREE_PROOF_TOKENS) + r"""
+_INCLUDED_PROOF_TOKENS = """ + repr(_INCLUDED_PROOF_TOKENS) + r"""
+_APPROX_BUNDLE_MARKERS = """ + repr(_APPROX_BUNDLE_MARKERS) + r"""
+_BALANCE_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in """ + repr(tuple(p.pattern for p in _BALANCE_PATTERNS)) + r""")
+
+def _extract_live_balance(texts):
+    for text in texts or ():
+        if not isinstance(text, str) or any(bad in text.lower() for bad in _APPROX_BUNDLE_MARKERS):
+            continue
+        for pat in _BALANCE_PATTERNS:
+            m = pat.search(text)
+            if m:
+                try:
+                    val = float(m.group(1).replace(",", "").strip())
+                except ValueError:
+                    continue
+                if math.isfinite(val) and val >= 0:
+                    as_int = int(round(val))
+                    return as_int if abs(val - as_int) < 1e-9 else round(val, 4)
+    return None
 
 RECEIPT_LABELS = """ + repr(_RECEIPT_LABELS) + r"""
 _KNOWN_RECEIPT_PRICE = re.compile(""" + repr(_KNOWN_RECEIPT_PRICE.pattern) + r""", re.IGNORECASE)
 _RECEIPT_FEE_HINT = re.compile(""" + repr(_RECEIPT_FEE_HINT.pattern) + r""", re.IGNORECASE)
 """ + inspect.getsource(_receipt_has_unassigned_fee) + r"""
 """ + inspect.getsource(_video_duration_slider) + r"""
+""" + inspect.getsource(_expected_flow_video_hd_credits) + r"""
+""" + inspect.getsource(_classify_download_token) + r"""
+""" + inspect.getsource(_classify_download_proof) + r"""
+""" + inspect.getsource(_split_label_and_proof) + r"""
 """ + inspect.getsource(_video_download_options) + r"""
 
 INTERACTIVE_ROLES = {
@@ -764,7 +1099,7 @@ def entry_has_visible_draft(entry_acc):
             return True
     return False
 
-def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_cards, address_holder, in_doc, history="", editable=False, in_menu=False, edit_document=False, inside_grid=False):
+def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_cards, address_holder, in_doc, history="", editable=False, in_menu=False, edit_document=False, inside_grid=False, music_chat_document=False):
     # 后序聚合 DOM 子树并剪枝非必要 D-Bus IPC，既保障重页快照速度，又避免内层 div 抢走卡片按钮或外层合并兄弟卡片。
     if acc is None or depth > max_depth:
         return [], [], False, ""
@@ -835,6 +1170,10 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
             r"(?:https://)?flow\.google\.com/project/[A-Za-z0-9_-]+/edit/[A-Za-z0-9_-]+/?(?:[?#][^\s]*)?",
             address_holder["url"],
         ) is not None
+        music_chat_document = not in_doc and re.fullmatch(
+            r"(?:https://)?(?:www\.)?flowmusic\.app/session(?:/[A-Za-z0-9_-]+)?/?(?:[?#][^\s]*)?",
+            address_holder["url"],
+        ) is not None
 
     sub_texts = []
     sub_texts_set = set()
@@ -891,6 +1230,26 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                     address_holder["player_video_count"] += 1
             in_menu = edit_document and (in_menu or role in ("menu", "popup menu"))
 
+        if music_chat_document:
+            if not editable and (role in ("entry", "password text") or "editable" in (states if role in INTERACTIVE_ROLES else node_states(acc))):
+                editable = True
+            # 仅在官方 Flow Music 聊天页对非可编辑正文采集规范化 SHA-256 摘要（绝不输出原文、绝不扩大 texts 512 限制）。
+            if not editable and role in ("static", "paragraph", "text", "label", "section"):
+                digests = address_holder["music_chat_digests"]
+                seen_digests = address_holder["music_chat_digests_seen"]
+                cursor = len(out_controls)
+                for raw_piece in (name, txt):
+                    if not raw_piece:
+                        continue
+                    norm_piece = " ".join(raw_piece.split())
+                    if not (22 <= len(norm_piece) <= 16384):
+                        continue
+                    digest = hashlib.sha256(norm_piece.encode("utf-8")).hexdigest()
+                    key = (digest, cursor)
+                    if key not in seen_digests and len(digests) < 1024:
+                        seen_digests.add(key)
+                        digests.append({"sha256": digest, "control_cursor": cursor, "role": role})
+
         for piece in (name, txt, desc):
             if piece:
                 if len(piece) <= 512 and piece not in out_texts_set:
@@ -932,6 +1291,7 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
             sub_controls.append(idx)
 
     player_videos_before = address_holder["player_video_count"]
+    controls_before = len(out_controls)
     first_nested_card = len(out_cards)
     child_emitted = False
     direct_static_texts = []
@@ -950,7 +1310,7 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                 out_controls,
                 out_cards,
                 address_holder,
-                now_in_doc, history, editable, in_menu, edit_document, in_grid,
+                now_in_doc, history, editable, in_menu, edit_document, in_grid, music_chat_document,
             )
             if c_leaf:
                 direct_static_texts.append(c_leaf)
@@ -970,6 +1330,25 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
         ctrl_obj["menu_texts"] = receipt_texts(acc, max_depth - depth, (), menu_item=ctrl_obj)
         # 首次遍历看到的额外说明也必须合规，但不能替复核时已消失的子节点作证。
         ctrl_obj["menu_extra_texts"] = [t for t in sub_texts if t not in (name, txt, desc)]
+
+    if (
+        music_chat_document
+        and not editable
+        and len(out_controls) == controls_before
+        and role in ("paragraph", "section", "panel", "grouping")
+    ):
+        seen_digests = address_holder["music_chat_digests_seen"]
+        digests = address_holder["music_chat_digests"]
+        for parts in (direct_static_texts, sub_texts):
+            if len(parts) < 2:
+                continue
+            norm_joined = " ".join(" ".join(parts).split())
+            if 22 <= len(norm_joined) <= 16384:
+                digest = hashlib.sha256(norm_joined.encode("utf-8")).hexdigest()
+                key = (digest, controls_before)
+                if key not in seen_digests and len(digests) < 1024:
+                    seen_digests.add(key)
+                    digests.append({"sha256": digest, "control_cursor": controls_before, "role": role})
 
     if role in JOIN_CONTAINER_ROLES and len(direct_static_texts) >= 2:
         joined = " ".join(direct_static_texts)
@@ -1176,7 +1555,16 @@ def collect(live_controls=None):
     ]
     texts, texts_set, controls, cards = [], set(), [], []
     holder = {"url": "", "doc_title": "", "has_doc": False, "doc_busy": False, "addr_found": False, "addr_bbox": [0, 0, 0, 0]}
-    holder.update(card_roots=[], live_controls=live_controls, thumbnail_count=0, history_texts=[], player_durations=[], player_video_count=0)
+    holder.update(
+        card_roots=[],
+        live_controls=live_controls,
+        thumbnail_count=0,
+        history_texts=[],
+        player_durations=[],
+        player_video_count=0,
+        music_chat_digests=[],
+        music_chat_digests_seen=set(),
+    )
     walk(target, 0, 28, texts, texts_set, controls, cards, holder, False)
     durations = holder["player_durations"]
     duration = durations[0] if len(durations) == 1 else None
@@ -1200,6 +1588,7 @@ def collect(live_controls=None):
         "controls": controls,
         "cards": cards,
         "history_texts": holder["history_texts"],
+        "music_chat_digests": holder["music_chat_digests"],
         "video_duration_seconds": duration,
         "eight_seconds": duration == 8,
     }
@@ -1491,18 +1880,104 @@ def main():
         if target is None:
             print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
             return 1
-        verified_editor = mode == "click" and len(sys.argv) in (7, 8)
+        verified_editor = mode == "click" and len(sys.argv) in (7, 8, 9)
         music_menu = (verified_editor and sys.argv[4] == "menu item" and sys.argv[5] in ("Download", "MP3", "WAV")
                       and re.fullmatch(r"(?:www\.)?flowmusic\.app/session/[\w-]+", sys.argv[6]))
         video_menu = verified_editor and sys.argv[4] == "menu item" and not music_menu
         if video_menu:
             live = []
             page = collect(live)
-            choice, _ = _video_download_options(page["controls"]) if page else (None, False)
+            hd_policy = {}
+            expected_option = None
+            expected_credits = None
+            policy_valid = page is not None
+            if policy_valid and len(sys.argv) == 9:
+                try:
+                    raw_policy = json.loads(sys.argv[8])
+                except Exception:
+                    raw_policy = None
+                allowed_keys = {
+                    "hd_max_credits",
+                    "model_id",
+                    "duration_seconds",
+                    "available_balance",
+                    "download_option",
+                    "expected_credits",
+                }
+                if not isinstance(raw_policy, dict) or not set(raw_policy.keys()).issubset(allowed_keys):
+                    policy_valid = False
+                else:
+                    raw_dur = raw_policy.get("duration_seconds")
+                    if raw_dur is not None:
+                        if isinstance(raw_dur, bool) or not isinstance(raw_dur, int) or str(raw_dur) != sys.argv[7] or page.get("video_duration_seconds") != raw_dur:
+                            policy_valid = False
+                        else:
+                            hd_policy["duration_seconds"] = raw_dur
+                    elif page.get("video_duration_seconds") is not None and str(page.get("video_duration_seconds")) == sys.argv[7]:
+                        hd_policy["duration_seconds"] = page["video_duration_seconds"]
+                    duration_hd_cap = _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(hd_policy.get("duration_seconds"))
+                    raw_budget = raw_policy.get("hd_max_credits")
+                    if raw_budget is not None:
+                        if (
+                            duration_hd_cap is None
+                            or isinstance(raw_budget, bool)
+                            or not isinstance(raw_budget, int)
+                            or raw_budget < 0
+                            or raw_budget > duration_hd_cap
+                        ):
+                            policy_valid = False
+                        else:
+                            hd_policy["hd_max_credits"] = raw_budget
+                    raw_model = raw_policy.get("model_id")
+                    if raw_model is not None:
+                        if not isinstance(raw_model, str) or not raw_model.strip():
+                            policy_valid = False
+                        else:
+                            hd_policy["model_id"] = raw_model
+                    raw_bal = raw_policy.get("available_balance")
+                    if raw_bal is not None:
+                        if isinstance(raw_bal, bool) or not isinstance(raw_bal, (int, float)) or not math.isfinite(raw_bal) or raw_bal < 0:
+                            policy_valid = False
+                        else:
+                            hd_policy["available_balance"] = raw_bal
+                    raw_opt = raw_policy.get("download_option")
+                    if raw_opt is not None:
+                        if not isinstance(raw_opt, str) or not raw_opt:
+                            policy_valid = False
+                        else:
+                            expected_option = raw_opt
+                    raw_exp = raw_policy.get("expected_credits")
+                    if raw_exp is not None:
+                        if (
+                            duration_hd_cap is None
+                            or isinstance(raw_exp, bool)
+                            or not isinstance(raw_exp, int)
+                            or raw_exp < 0
+                            or raw_exp > duration_hd_cap
+                            or (
+                                "hd_max_credits" in hd_policy
+                                and raw_exp > hd_policy["hd_max_credits"]
+                            )
+                        ):
+                            policy_valid = False
+                        else:
+                            expected_credits = raw_exp
+            if policy_valid:
+                live_bal = _extract_live_balance(page.get("texts", ()))
+                if live_bal is not None:
+                    cur_bal = hd_policy.get("available_balance")
+                    hd_policy["available_balance"] = min(live_bal, cur_bal) if cur_bal is not None else live_bal
+            choice, _ = _video_download_options(page["controls"], **hd_policy) if policy_valid else (None, False)
             editor = re.split(r"[?#]", page["address_url"], maxsplit=1)[0].removeprefix("https://").rstrip("/") if page else ""
-            acc = live[idx] if (choice and choice["index"] == idx and choice["name"] == sys.argv[5]
-                                and editor == sys.argv[6] and (len(sys.argv) == 7
-                                    or str(page["video_duration_seconds"]) == sys.argv[7])) else None
+            acc = live[idx] if (
+                choice
+                and choice["index"] == idx
+                and choice["name"] == sys.argv[5]
+                and editor == sys.argv[6]
+                and (len(sys.argv) == 7 or str(page["video_duration_seconds"]) == sys.argv[7])
+                and (expected_option is None or choice.get("download_option") == expected_option)
+                and (expected_credits is None or choice.get("download_expected_credits") == expected_credits)
+            ) else None
         else:
             acc = None if idx < 0 else find_control_by_index(target, 0, 28, False, idx, [0], verified_editor=verified_editor)
         if verified_editor and acc is None:
@@ -1537,7 +2012,7 @@ def main():
                 addr = find_address_bar(target, 0, 28)
                 url = node_text(addr).strip() if addr is not None else ""
                 page = re.split(r"[?#]", url, maxsplit=1)[0].removeprefix("https://").rstrip("/")
-                if page != sys.argv[6] or (acc.getRoleName(), acc.name) != tuple(sys.argv[4:6]):
+                if page != sys.argv[6] or (acc.getRoleName(), (acc.name or "").strip()) != tuple(sys.argv[4:6]):
                     print(json.dumps({"ok": True, "do_action": False, "action_attempted": False}))
                     return 0
             if music_menu and (not {"enabled", "sensitive"} <= set(node_states(acc))
@@ -1766,6 +2241,918 @@ def _has_non_empty_user_draft(
     return False
 
 
+def _has_flow_music_producer_entry(controls: list[Mapping[str, Any]]) -> bool:
+    return any(
+        c.get("role") in ("button", "push button", "toggle button")
+        and "enabled" in c.get("states", [])
+        and str(c.get("name", "")).strip().lower() in ("chat settings", "toggle compose panel")
+        for c in controls
+    )
+
+
+def _has_flow_music_attached_draft(snap: Mapping[str, Any]) -> bool:
+    """检测 flowmusic.app 已挂载的风格/歌词草稿芯片（Remove style / Remove lyrics），绝不自动清除或点击。"""
+    for ctrl in snap.get("controls", []):
+        if not isinstance(ctrl, Mapping):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        text_low = str(ctrl.get("text", "")).strip().lower()
+        desc_low = str(ctrl.get("description", "")).strip().lower()
+        if any(
+            tok in (name_low, text_low, desc_low)
+            for tok in ("remove style", "remove lyrics", "移除风格", "移除歌词", "删除风格", "删除歌词")
+        ):
+            return True
+    return False
+
+
+def _is_flow_music_side_chat_view(snap: Mapping[str, Any]) -> bool:
+    """识别 flowmusic.app 的 Side chat 视图或已展开的 Rename/Delete 会话菜单，强制零点击退出。"""
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    if _has_flow_music_producer_entry(controls):
+        return False
+    has_send_message = False
+    has_generate = False
+    has_rename = False
+    has_delete = False
+    for ctrl in controls:
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        text_low = str(ctrl.get("text", "")).strip().lower()
+        desc_low = str(ctrl.get("description", "")).strip().lower()
+        full_low = f"{name_low} {text_low} {desc_low}"
+        if "side chat" in full_low or name_low in ("side chat options", "new side chat"):
+            return True
+        if name_low == "send message" or text_low == "send message":
+            has_send_message = True
+        if name_low == "generate" or name_low.startswith("generate ") or name_low.startswith("generate -"):
+            has_generate = True
+        if ctrl.get("role") in ("menu item", "button", "push button") and name_low == "rename":
+            has_rename = True
+        if ctrl.get("role") in ("menu item", "button", "push button") and name_low == "delete":
+            has_delete = True
+    if has_send_message and not has_generate:
+        return True
+    if has_rename and has_delete and not has_generate:
+        return True
+    return False
+
+
+# --- Flow Music Producer · Side chat 独立辅助函数（不影响视频与旧 Producer 路径） ---------
+
+_MUSIC_SIDE_CHAT_ATTACHED_TOKENS: tuple[str, ...] = (
+    "remove style",
+    "remove lyrics",
+    "open style",
+    "open lyrics",
+    "remove audio",
+    "remove image",
+    "remove attachment",
+    "remove file",
+    "remove track",
+    "移除风格",
+    "移除歌词",
+    "删除风格",
+    "删除歌词",
+    "移除音频",
+    "移除图片",
+    "移除附件",
+)
+_MUSIC_SIDE_CHAT_FORBIDDEN_CLICK_TOKENS: tuple[str, ...] = (
+    "make another",
+    "remove style",
+    "remove lyrics",
+    "remove audio",
+    "remove image",
+    "remove attachment",
+    "download video",
+    "get stems",
+    "delete",
+    "rename",
+    "upgrade",
+    "subscribe",
+    "buy credits",
+    "top up",
+    "add payment",
+)
+_MUSIC_SIDE_CHAT_INSUFFICIENT_MARKERS: tuple[str, ...] = (
+    "out of credits",
+    "no credits left",
+    "no credits remaining",
+    "not enough credits",
+    "insufficient credits",
+    "credit limit reached",
+    "0 credits remaining",
+    "积分不足",
+    "余额不足",
+    "点数不足",
+)
+_MUSIC_SIDE_CHAT_CASH_UPGRADE_MARKERS: tuple[str, ...] = (
+    "upgrade to generate",
+    "upgrade to continue",
+    "upgrade your plan",
+    "subscribe to generate",
+    "subscribe to continue",
+    "buy more credits",
+    "buy credits",
+    "purchase credits",
+    "top up credits",
+    "add payment method",
+    "start free trial",
+    "pay with card",
+    "升级以继续",
+    "升级套餐",
+    "购买积分",
+    "充值积分",
+    "订阅以继续",
+    "添加付款方式",
+)
+_MUSIC_SIDE_CHAT_BENIGN_MARKERS: tuple[str, ...] = (
+    *_BENIGN_DISCLAIMER_MARKERS,
+    "can make mistakes",
+    "producer is ai",
+)
+_MUSIC_SIDE_CHAT_PROGRESS_MARKERS: tuple[str, ...] = (
+    "generating",
+    "creating",
+    "composing",
+    "producing",
+    "working on",
+    "thinking",
+    "生成中",
+    "创作中",
+)
+_MUSIC_SIDE_CHAT_STOP_BUTTON_NAMES: tuple[str, ...] = (
+    "stop",
+    "stop generating",
+    "stop generation",
+    "cancel generation",
+    "停止生成",
+)
+
+
+def _parse_flow_music_url(raw_url: Any) -> tuple[bool, str | None, str | None]:
+    """严格解析官方 flowmusic.app Side chat 会话 URL，拒绝 http/用户口令/任意端口/错域与异常 URL。
+
+    返回 `(is_side_chat_session_url, canonical_page, session_id)`：
+    - 空白新会话入口（必须带 `side=1`，不误进普通 `/session`）：`flowmusic.app/session?side=1` -> `(True, None, None)`
+    - 具名会话：`flowmusic.app/session/<id>` 或 `flowmusic.app/session/<id>?side=1` -> `(True, "<host>/session/<id>", "<id>")`
+    - 其余全部 -> `(False, None, None)`
+    """
+    if not isinstance(raw_url, str):
+        return False, None, None
+    cleaned = raw_url.strip()
+    if not cleaned or any(ch in cleaned for ch in (" ", "\t", "\r", "\n", "\\")) or any(ord(ch) < 0x20 for ch in cleaned):
+        return False, None, None
+    if "://" in cleaned:
+        try:
+            parsed = urllib.parse.urlsplit(cleaned)
+        except ValueError:
+            return False, None, None
+        if parsed.scheme.lower() != "https":
+            return False, None, None
+    else:
+        # 拒绝 `http:flowmusic.app/...`、`javascript:...` 或自带 scheme 冒号等异常形态
+        head = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if ":" in head or "@" in head:
+            return False, None, None
+        try:
+            parsed = urllib.parse.urlsplit(f"https://{cleaned}")
+        except ValueError:
+            return False, None, None
+    if parsed.username is not None or parsed.password is not None or ":" in parsed.netloc:
+        return False, None, None
+    try:
+        if parsed.port is not None:
+            return False, None, None
+    except ValueError:
+        return False, None, None
+    host = (parsed.hostname or "").lower()
+    if host not in ("flowmusic.app", "www.flowmusic.app"):
+        return False, None, None
+    path = parsed.path.rstrip("/")
+    if path == "/session":
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        if qs.get("side") == ["1"]:
+            return True, None, None
+        return False, None, None
+    m = re.fullmatch(r"/session/([A-Za-z0-9_-]+)", path)
+    if m:
+        sid = m.group(1)
+        return True, f"{host}/session/{sid}", sid
+    return False, None, None
+
+
+def _music_session_id(snap: Mapping[str, Any]) -> str | None:
+    _, _, sid = _parse_flow_music_url(snap.get("address_url"))
+    return sid
+
+
+def _is_music_blank_new_session_url(snap: Mapping[str, Any]) -> bool:
+    is_session, _, sid = _parse_flow_music_url(snap.get("address_url"))
+    return is_session and sid is None
+
+
+def _has_music_rename_or_delete_menu(snap: Mapping[str, Any]) -> bool:
+    has_rename = False
+    has_delete = False
+    for ctrl in snap.get("controls", []):
+        if not isinstance(ctrl, Mapping):
+            continue
+        if ctrl.get("role") not in ("menu item", "button", "push button"):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        if name_low == "rename":
+            has_rename = True
+        elif name_low == "delete":
+            has_delete = True
+    return has_rename and has_delete
+
+
+def _has_music_side_chat_attachment(snap: Mapping[str, Any]) -> bool:
+    if _has_flow_music_attached_draft(snap):
+        return True
+    for ctrl in snap.get("controls", []):
+        if not isinstance(ctrl, Mapping):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        text_low = str(ctrl.get("text", "")).strip().lower()
+        desc_low = str(ctrl.get("description", "")).strip().lower()
+        if any(tok in (name_low, text_low, desc_low) for tok in _MUSIC_SIDE_CHAT_ATTACHED_TOKENS):
+            return True
+    return False
+
+
+def _find_music_chat_entry(snap: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    matched: list[Mapping[str, Any]] = []
+    for ctrl in snap.get("controls", []):
+        if not isinstance(ctrl, Mapping) or ctrl.get("role") not in ("entry", "text"):
+            continue
+        states = set(ctrl.get("states", []))
+        if "sensitive" not in states or "disabled" in states:
+            continue
+        if "editable" not in states and "enabled" not in states:
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        if name_low in _EXCLUDED_ENTRY_NAMES:
+            continue
+        if name_low == "chat message":
+            matched.append(ctrl)
+    return matched[0] if len(matched) == 1 else None
+
+
+def _find_music_chat_send_button(
+    snap: Mapping[str, Any], *, allow_disabled: bool = False
+) -> Mapping[str, Any] | None:
+    card_controls = {i for card in snap.get("cards", []) if isinstance(card, Mapping) for i in card.get("control_indices", [])}
+    matched: list[Mapping[str, Any]] = []
+    for ctrl in snap.get("controls", []):
+        if not isinstance(ctrl, Mapping) or ctrl.get("role") not in ("button", "push button"):
+            continue
+        if ctrl.get("index") in card_controls:
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        text_low = str(ctrl.get("text", "")).strip().lower()
+        if not (name_low == "send message" or (not name_low and text_low == "send message")):
+            continue
+        states = set(ctrl.get("states", []))
+        is_enabled = {"enabled", "sensitive"} <= states and "disabled" not in states
+        if not allow_disabled and not is_enabled:
+            continue
+        matched.append(ctrl)
+    return matched[0] if len(matched) == 1 else None
+
+
+def _find_music_new_side_chat_button(snap: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    matched: list[Mapping[str, Any]] = []
+    for ctrl in snap.get("controls", []):
+        if not isinstance(ctrl, Mapping) or ctrl.get("role") not in ("button", "push button", "link"):
+            continue
+        states = set(ctrl.get("states", []))
+        if not ({"enabled", "sensitive"} <= states) or "disabled" in states:
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        text_low = str(ctrl.get("text", "")).strip().lower()
+        if name_low == "new side chat" or (not name_low and text_low == "new side chat"):
+            matched.append(ctrl)
+    return matched[0] if len(matched) == 1 else None
+
+
+def _has_music_producer_side_chat_marker(snap: Mapping[str, Any]) -> bool:
+    texts = [str(t).strip().lower() for t in snap.get("texts", []) if isinstance(t, str) and t.strip()]
+    has_producer = False
+    has_side_chat = False
+    for line in texts:
+        normalized = re.sub(r"\s+", " ", line)
+        if re.search(r"\bproducer\s*[·•\-/|]\s*side\s+chat\b", normalized):
+            return True
+        if normalized == "producer":
+            has_producer = True
+        if normalized == "side chat" or "side chat" in normalized:
+            has_side_chat = True
+    if has_producer and has_side_chat:
+        return True
+    for ctrl in snap.get("controls", []):
+        if not isinstance(ctrl, Mapping):
+            continue
+        label = f"{ctrl.get('name', '')} {ctrl.get('text', '')}".strip().lower()
+        if re.search(r"\bproducer\s*[·•\-/|]\s*side\s+chat\b", label):
+            return True
+    return False
+
+
+def _is_flow_music_official_side_chat_view(snap: Mapping[str, Any]) -> bool:
+    """识别官方 Flow Music `Producer · Side chat` 聊天视图。
+
+    - 空白新会话（`/session?side=1`）：要求存在唯一 `Chat message` 与 `Send message`。
+    - 已有旧会话（`/session/<id>`，如刚生成完新曲时右侧为 `Make another with your last prompt` 而无 `Send message`）：
+      要求存在唯一 `Chat message` 与可安全新建空白会话的 `New side chat`（或 `Send message`），绝不点击 `Make another`。
+    """
+    is_session_url, _, sid = _parse_flow_music_url(snap.get("address_url"))
+    if not is_session_url:
+        return False
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    if _has_flow_music_producer_entry(controls):
+        return False
+    if _has_music_rename_or_delete_menu(snap):
+        return False
+    if not _has_music_producer_side_chat_marker(snap):
+        return False
+    if _find_music_chat_entry(snap) is None:
+        return False
+    has_send = _find_music_chat_send_button(snap, allow_disabled=True) is not None
+    if sid is None:
+        return has_send
+    return has_send or _find_music_new_side_chat_button(snap) is not None
+
+
+def _check_music_side_chat_model_and_paywall(
+    snap: Mapping[str, Any], *, model_id: str, not_submitted: bool
+) -> None:
+    """校验请求模型合法且页面无 Lite/退役模型冒充、无现金升级或充值付费门；绝不伪造 Lyria 版本。"""
+    resolve_target_model_labels("flow_music", model_id)
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
+
+    for ctrl in controls:
+        states = set(ctrl.get("states", []))
+        if not ({"selected", "checked", "pressed"} & states):
+            continue
+        label_low = f"{ctrl.get('name', '')} {ctrl.get('text', '')}".strip().lower()
+        if any(k in label_low for k in ("lyria", "omni", "veo")) and _is_disallowed_model_label(label_low):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+
+    for raw in texts:
+        low = raw.strip().lower()
+        if not low or any(b in low for b in _MUSIC_SIDE_CHAT_BENIGN_MARKERS):
+            continue
+        if any(
+            m in low for m in ("active model", "current model", "selected model", "model:", "模型:", "模型：")
+        ) and _is_disallowed_model_label(low):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+        if any(tok in low for tok in _MUSIC_SIDE_CHAT_INSUFFICIENT_MARKERS):
+            raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=not_submitted)
+        if any(tok in low for tok in _MUSIC_SIDE_CHAT_CASH_UPGRADE_MARKERS):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+
+    for ctrl in controls:
+        if ctrl.get("role") not in ("button", "push button"):
+            continue
+        label_low = f"{ctrl.get('name', '')} {ctrl.get('text', '')} {ctrl.get('description', '')}".strip().lower()
+        if any(tok in label_low for tok in _MUSIC_SIDE_CHAT_CASH_UPGRADE_MARKERS):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+
+
+def _collect_music_side_chat_track_rows(
+    snap: Mapping[str, Any], *, title: str | None = None
+) -> list[dict[str, Any]]:
+    """按真机实证连续控件顺序识别会话内歌曲行，彻底排除底部常驻播放器与无关控件。
+
+    实证歌曲行结构：
+      `[Play|Pause <title>]` -> `link <title>` -> `button Remix <title>`
+      -> `toggle button Like <title>` -> `button More options for <title>`
+    底部常驻播放器即使存在同名 `More options for <title>`，也不具备紧接的 `link -> Remix -> Like -> More` 四连结构。
+    """
+    raw_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    controls = sorted(
+        raw_controls,
+        key=lambda c: int(c["index"]) if isinstance(c.get("index"), int) else 0,
+    )
+    chat_entry = _find_music_chat_entry(snap)
+    chat_entry_idx = (
+        int(chat_entry["index"])
+        if chat_entry is not None and isinstance(chat_entry.get("index"), int)
+        else None
+    )
+    rows: list[dict[str, Any]] = []
+    for pos, ctrl in enumerate(controls):
+        if ctrl.get("role") != "link":
+            continue
+        track_title = str(ctrl.get("name", "")).strip()
+        if not track_title:
+            continue
+        if title is not None and track_title != title:
+            continue
+        link_idx = int(ctrl["index"]) if isinstance(ctrl.get("index"), int) else pos
+        remix_name = f"Remix {track_title}"
+        like_name = f"Like {track_title}"
+        more_name = f"More options for {track_title}"
+        play_names = (f"Play {track_title}", f"Pause {track_title}")
+
+        # 检查紧后连续窗口（最多跨 10 个控件，不允许越过输入区、Make another 或其他曲目行）
+        remix_ctrl: Mapping[str, Any] | None = None
+        like_ctrl: Mapping[str, Any] | None = None
+        more_ctrl: Mapping[str, Any] | None = None
+        remix_pos = -1
+        like_pos = -1
+        broken = False
+        for nxt_pos in range(pos + 1, min(len(controls), pos + 11)):
+            cand = controls[nxt_pos]
+            c_role = cand.get("role")
+            c_name = str(cand.get("name", "")).strip()
+            c_name_low = c_name.lower()
+            c_states = set(cand.get("states", []))
+            c_enabled = {"enabled", "sensitive"} <= c_states and "disabled" not in c_states
+            if c_role in ("entry", "text") or c_name_low in ("chat message", "send message") or "make another" in c_name_low:
+                broken = True
+                break
+            if c_role == "link" and c_name and c_name != track_title:
+                broken = True
+                break
+            if c_name.startswith("More options for ") and c_name != more_name:
+                broken = True
+                break
+            if remix_ctrl is None:
+                if c_role in ("button", "push button") and c_name == remix_name and c_enabled:
+                    remix_ctrl = cand
+                    remix_pos = nxt_pos
+            elif like_ctrl is None:
+                if c_role in ("toggle button", "button", "push button") and c_name == like_name and c_enabled:
+                    like_ctrl = cand
+                    like_pos = nxt_pos
+            else:
+                if c_role in ("button", "push button") and c_name == more_name and c_enabled:
+                    more_ctrl = cand
+                    break
+        if broken or remix_ctrl is None or like_ctrl is None or more_ctrl is None:
+            continue
+        if not (pos < remix_pos < like_pos):
+            continue
+        more_idx = int(more_ctrl["index"]) if isinstance(more_ctrl.get("index"), int) else 0
+        if more_idx - link_idx > 14:
+            continue
+        if chat_entry_idx is not None and more_idx >= chat_entry_idx:
+            continue
+
+        # 核验紧前播放/暂停控件（新曲自动播放时为 Pause <title>，未播时为 Play <title>），若紧前出现他曲名播放控件则判为错行
+        has_play_control = False
+        foreign_play = False
+        for prev_pos in range(max(0, pos - 4), pos):
+            prev = controls[prev_pos]
+            p_name = str(prev.get("name", "")).strip()
+            if p_name in play_names:
+                has_play_control = True
+            elif p_name.startswith(("Play ", "Pause ")):
+                foreign_play = True
+        if foreign_play and not has_play_control:
+            continue
+
+        rows.append(
+            {
+                "title": track_title,
+                "link": ctrl,
+                "remix": remix_ctrl,
+                "like": like_ctrl,
+                "more": more_ctrl,
+                "has_play_control": has_play_control,
+            }
+        )
+    return rows
+
+
+def _music_message_sha256(text: str) -> str:
+    """与 AT-SPI 端严格一致的聊天消息规范化 SHA-256 摘要（不含原文）。"""
+    return hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
+
+
+def _music_chat_expected_sha256(meta_record: Mapping[str, Any]) -> str | None:
+    title = str(meta_record.get("music_title", "")).strip()
+    if not re.fullmatch(r"Frame [a-f0-9]{16}", title):
+        return None
+    chat_prompt = str(meta_record.get("music_chat_prompt", "")).strip()
+    if not chat_prompt or title not in chat_prompt:
+        return None
+    return _music_message_sha256(chat_prompt)
+
+
+def _music_chat_copy_buttons(snap: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return sorted(
+        (
+            c
+            for c in snap.get("controls", [])
+            if isinstance(c, Mapping)
+            and c.get("role") in ("button", "push button")
+            and str(c.get("name", "")).strip().lower() == "copy message"
+        ),
+        key=lambda c: int(c["index"]) if isinstance(c.get("index"), int) else 0,
+    )
+
+
+def _find_music_chat_prompt_digest_matches(
+    snap: Mapping[str, Any], meta_record: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """基于规范化全文 SHA-256 精确匹配本次发送消息（仅匹配标题字符串不够）。"""
+    expected_sha = _music_chat_expected_sha256(meta_record)
+    if expected_sha is None:
+        return []
+    if "music_chat_digests" in snap and isinstance(snap.get("music_chat_digests"), list):
+        seen: set[tuple[str, int | None]] = set()
+        matches: list[dict[str, Any]] = []
+        for item in snap["music_chat_digests"]:
+            if not isinstance(item, Mapping) or item.get("sha256") != expected_sha:
+                continue
+            raw_cursor = item.get("control_cursor")
+            cursor = raw_cursor if isinstance(raw_cursor, int) and not isinstance(raw_cursor, bool) and raw_cursor >= 0 else None
+            key = (expected_sha, cursor)
+            if key in seen:
+                continue
+            seen.add(key)
+            matches.append({"sha256": expected_sha, "control_cursor": cursor, "role": item.get("role")})
+        return matches
+    # 兼容未携带 music_chat_digests 的短文本快照：仍强制整条发送正文 SHA-256 精确一致，绝不降级为标题子串匹配。
+    exact_hits = [
+        t
+        for t in snap.get("texts", [])
+        if isinstance(t, str) and t.strip() and _music_message_sha256(t) == expected_sha
+    ]
+    if exact_hits:
+        return [{"sha256": expected_sha, "control_cursor": None, "role": "text"}]
+    return []
+
+
+def _find_verified_music_chat_user_message(
+    snap: Mapping[str, Any], meta_record: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """核验同会话唯一用户发送证据：会话 ID 非旧 + 唯一 Copy message + 本次完整正文含随机标志且紧邻 Copy message 之前。"""
+    sid = _music_session_id(snap)
+    if not sid:
+        return None
+    prev_sid = meta_record.get("music_prev_session_id")
+    if isinstance(prev_sid, str) and prev_sid and sid == prev_sid:
+        return None
+    bound_sid = meta_record.get("music_session_id")
+    if isinstance(bound_sid, str) and bound_sid and sid != bound_sid:
+        return None
+    copy_btns = _music_chat_copy_buttons(snap)
+    if len(copy_btns) != 1:
+        return None
+    copy_idx = int(copy_btns[0]["index"])
+    matches = _find_music_chat_prompt_digest_matches(snap, meta_record)
+    if len(matches) != 1:
+        return None
+    cursor = matches[0]["control_cursor"]
+    if cursor is not None:
+        if not (0 <= copy_idx - cursor <= 2):
+            return None
+        for ctrl in snap.get("controls", []):
+            if not isinstance(ctrl, Mapping) or not isinstance(ctrl.get("index"), int):
+                continue
+            c_idx = int(ctrl["index"])
+            if not (cursor <= c_idx < copy_idx):
+                continue
+            c_name = str(ctrl.get("name", "")).strip()
+            c_low = c_name.lower()
+            if (
+                ctrl.get("role") in ("link", "entry", "text")
+                or c_name.startswith("More options for ")
+                or c_low in ("chat message", "send message", "copy message")
+                or "make another" in c_low
+            ):
+                return None
+    return {
+        "sha256": matches[0]["sha256"],
+        "copy_index": copy_idx,
+        "control_cursor": cursor,
+        "session_id": sid,
+    }
+
+
+def _has_music_side_chat_session_evidence(
+    snap: Mapping[str, Any], meta_record: Mapping[str, Any]
+) -> bool:
+    """校验当前会话确为本单发送目标：要求完整正文 SHA-256 唯一命中且非多消息会话（只匹配标题字符串不够）。"""
+    if _find_verified_music_chat_user_message(snap, meta_record) is not None:
+        return True
+    sid = _music_session_id(snap)
+    if not sid:
+        return False
+    prev_sid = meta_record.get("music_prev_session_id")
+    if isinstance(prev_sid, str) and prev_sid and sid == prev_sid:
+        return False
+    bound_sid = meta_record.get("music_session_id")
+    if isinstance(bound_sid, str) and bound_sid and sid != bound_sid:
+        return False
+    # 发送刚跳页尚未渲染 Copy message 时的短暂窗口：仍要求 Copy message 数量 <= 1 且完整正文摘要唯一匹配。
+    if len(_music_chat_copy_buttons(snap)) > 1:
+        return False
+    return len(_find_music_chat_prompt_digest_matches(snap, meta_record)) == 1
+
+
+def _resolve_music_side_chat_bound_track(
+    snap: Mapping[str, Any], meta_record: Mapping[str, Any]
+) -> tuple[str, Mapping[str, Any]] | None:
+    """在已核验的唯一用户发送会话内认领唯一新增歌曲行（支持官方改名，严拒多曲/多消息/底栏/回复文字/旧卡/歧义）。"""
+    sid = _music_session_id(snap)
+    bound_sid = meta_record.get("music_session_id")
+    if not sid or not isinstance(bound_sid, str) or sid != bound_sid:
+        return None
+    prev_sid = meta_record.get("music_prev_session_id")
+    if isinstance(prev_sid, str) and prev_sid and sid == prev_sid:
+        return None
+    orig_title = str(meta_record.get("music_title", "")).strip()
+    if _music_chat_expected_sha256(meta_record) is None:
+        return None
+
+    all_rows = _collect_music_side_chat_track_rows(snap)
+    if len(all_rows) != 1:
+        return None
+    row = all_rows[0]
+    resolved_title = str(row["title"]).strip()
+    if not resolved_title or len(resolved_title) > 160:
+        return None
+    link_idx = int(row["link"]["index"])
+    more_idx = int(row["more"]["index"])
+
+    # 歌曲行必须位于当前聊天输入框与底部常驻播放器之前。
+    chat_entry = _find_music_chat_entry(snap)
+    if chat_entry is not None and isinstance(chat_entry.get("index"), int) and more_idx >= int(chat_entry["index"]):
+        return None
+
+    # 若跨轮已锁定改名后的曲名，必须保持一致，绝不漂移到他曲。
+    prev_resolved = meta_record.get("music_resolved_title")
+    if isinstance(prev_resolved, str) and prev_resolved and resolved_title != prev_resolved:
+        return None
+
+    user_msg = _find_verified_music_chat_user_message(snap, meta_record)
+    if user_msg is not None:
+        if user_msg["copy_index"] >= link_idx:
+            return None
+        if user_msg["control_cursor"] is not None and user_msg["control_cursor"] >= link_idx:
+            return None
+        if resolved_title != orig_title:
+            if user_msg["control_cursor"] is None or not row.get("has_play_control"):
+                return None
+            pre_texts = {
+                str(t).strip().lower()
+                for t in meta_record.get("pre_click_texts", [])
+                if isinstance(t, str) and t.strip()
+            }
+            prior_markers = {
+                f"more options for {resolved_title}".lower(),
+                f"play {resolved_title}".lower(),
+                f"pause {resolved_title}".lower(),
+            }
+            if prior_markers & pre_texts:
+                return None
+        return resolved_title, row["more"]
+
+    # 缺少 Copy message 时绝不允许改名；仅在“无多 Copy message + 完整正文摘要唯一命中在卡前 + 精确原随机标题”下放行。
+    if resolved_title != orig_title:
+        return None
+    if len(_music_chat_copy_buttons(snap)) != 0:
+        return None
+    matches = _find_music_chat_prompt_digest_matches(snap, meta_record)
+    if len(matches) != 1:
+        return None
+    cursor = matches[0]["control_cursor"]
+    if cursor is not None and cursor >= link_idx:
+        return None
+    return resolved_title, row["more"]
+
+
+def _find_music_side_chat_track_more_button(
+    snap: Mapping[str, Any], title: str
+) -> Mapping[str, Any] | None:
+    if not re.fullmatch(r"Frame [a-f0-9]{16}", title):
+        return None
+    rows = _collect_music_side_chat_track_rows(snap, title=title)
+    if len(rows) != 1:
+        return None
+    return rows[0]["more"]
+
+
+def _is_music_side_chat_blank_new_session(snap: Mapping[str, Any]) -> bool:
+    """严格核验当前页面为干净的空白 Producer · Side chat 新会话，绝不覆盖旧草稿或旧会话。"""
+    if not _is_music_blank_new_session_url(snap):
+        return False
+    if not _is_flow_music_official_side_chat_view(snap):
+        return False
+    entry = _find_music_chat_entry(snap)
+    if entry is None or not _is_editable_entry_verified_blank(entry):
+        return False
+    if _has_non_empty_user_draft(snap):
+        return False
+    if _has_music_side_chat_attachment(snap):
+        return False
+    # 空白新会话的 Send message 初始必须 disabled，且无任何会话内旧曲行（允许底部常驻旧播放器存在）。
+    if _find_music_chat_send_button(snap, allow_disabled=False) is not None:
+        return False
+    if _find_music_chat_send_button(snap, allow_disabled=True) is None:
+        return False
+    if _collect_music_side_chat_track_rows(snap):
+        return False
+    return True
+
+
+def _build_music_side_chat_prompt(
+    prompt: str, *, title: str, parameters: Mapping[str, Any]
+) -> str:
+    """构造发送给 Producer · Side chat 的确定性指令，确保随机唯一曲名、纯音乐、时长与用户提示词完整传递。"""
+    body = prompt.strip()
+    if not body or not re.fullmatch(r"Frame [a-f0-9]{16}", title):
+        raise UiDriverError("INVALID_INPUT", not_submitted=True)
+    instrumental = parameters.get("instrumental")
+    if instrumental is True:
+        cue_kind = "ONE original instrumental music cue"
+    elif instrumental is False:
+        cue_kind = "ONE original vocal music cue"
+    else:
+        cue_kind = "ONE original music cue"
+    parts: list[str] = [
+        f'Please generate the finished audio now for {cue_kind} titled "{title}".',
+    ]
+    duration = parameters.get("durationSeconds")
+    if isinstance(duration, int) and not isinstance(duration, bool) and duration > 0:
+        parts.append(f"Target duration: {duration} seconds.")
+    if instrumental is True:
+        parts.append("Instrumental only, strictly no vocals, singing, or lyrics.")
+    parts.append(body)
+    parts.append("Please create a playable track here in this chat.")
+    return " ".join(parts)
+
+
+_PENDING_PROBE_META_KEYS: tuple[str, ...] = (
+    "pending_probe_media_path",
+    "pending_probe_content_type",
+    "pending_probe_sha256",
+)
+
+
+def _allowed_pending_probe_exts(
+    channel: str, parameters: Mapping[str, Any], meta_record: Mapping[str, Any]
+) -> tuple[str, ...] | None:
+    if channel == "flow_music":
+        saved_fmt = str(meta_record.get("requested_format") or "").strip().lower()
+        param_fmt = str(parameters.get("format") or "").strip().lower()
+        if saved_fmt and saved_fmt not in ("mp3", "wav"):
+            return None
+        if param_fmt and param_fmt not in ("mp3", "wav"):
+            return None
+        if saved_fmt and param_fmt and saved_fmt != param_fmt:
+            return None
+        fmt = saved_fmt or param_fmt
+        if fmt not in ("mp3", "wav"):
+            return None
+        return (f".{fmt}",)
+    if channel == "flow_video":
+        return (".mp4", ".webm")
+    return None
+
+
+def _has_music_side_chat_dirty_state(snap: Mapping[str, Any]) -> bool:
+    """判断当前音乐页是否存在未保存草稿、已挂载附件、弹出菜单或进行中生成，任何一项命中均不得原地跳转或覆盖。"""
+    if _has_non_empty_user_draft(snap) or _has_music_side_chat_attachment(snap) or _has_flow_music_attached_draft(snap):
+        return True
+    entry = _find_music_chat_entry(snap)
+    if entry is not None and not _is_editable_entry_verified_blank(entry):
+        return True
+    for ctrl in snap.get("controls", []):
+        if not isinstance(ctrl, Mapping):
+            continue
+        role = ctrl.get("role")
+        if role in ("menu item", "progress bar"):
+            return True
+        if role in ("button", "push button"):
+            name_low = str(ctrl.get("name", "")).strip().lower()
+            if name_low in _MUSIC_SIDE_CHAT_STOP_BUTTON_NAMES and "enabled" in ctrl.get("states", []):
+                return True
+    return False
+
+
+def _can_reuse_music_side_chat_tab_in_place(snap: Mapping[str, Any]) -> bool:
+    """仅当前台标签确为官方 Flow Music Side chat 且完全干净（无草稿/附件/菜单/生成中）时才允许原地定位目标会话。"""
+    if not _is_flow_music_official_side_chat_view(snap):
+        return False
+    if _has_music_side_chat_dirty_state(snap):
+        return False
+    if _is_music_blank_new_session_url(snap) and _find_music_chat_send_button(snap, allow_disabled=False) is not None:
+        return False
+    return True
+
+
+def _verify_flow_music_audio(
+    path: pathlib.Path, *, probe_timeout_s: float | None = FLOW_FFPROBE_TIMEOUT_S
+) -> None:
+    """运行现有混音音频质检（Flow 专用有界超时），兼容 `ultra_media_common` 与 `scripts.ultra_media_common` 双模块导入。"""
+    try:
+        verify_mix_ready_audio(path, probe_timeout_s=probe_timeout_s)
+    except Exception as exc:
+        if isinstance(exc, MediaProbeTimeoutError) or type(exc).__name__ == "MediaProbeTimeoutError":
+            raise MediaProbeTimeoutError(str(exc)) from exc
+        if isinstance(exc, MediaValidationError) or type(exc).__name__ == "MediaValidationError":
+            raise MediaValidationError(str(exc)) from exc
+        raise
+
+
+def _assert_safe_music_side_chat_click(ctrl: Mapping[str, Any], *, not_submitted: bool) -> None:
+    """防御性拦截：严禁在音乐 Side chat 中误点 Make another / Remove / Delete / Rename / Download video / Get stems / M4A / 升级按钮。"""
+    name_low = str(ctrl.get("name", "")).strip().lower()
+    text_low = str(ctrl.get("text", "")).strip().lower()
+    # 已验真会话歌曲行的 `More options for <改名后曲名>` 按钮允许打开下载菜单（避免曲名本身偶含普通英文词触发误杀）。
+    if ctrl.get("role") in ("button", "push button") and name_low.startswith("more options for "):
+        return
+    if name_low == "m4a" or text_low == "m4a":
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+    combined = f"{name_low} {text_low}"
+    if any(tok in combined for tok in _MUSIC_SIDE_CHAT_FORBIDDEN_CLICK_TOKENS):
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+
+
+def _detect_music_side_chat_failure(
+    snap: Mapping[str, Any], meta_record: Mapping[str, Any]
+) -> str | None:
+    """仅考察点击后新增文本中的真实失败信号，忽略 `Producer is AI and can make mistakes.` 等良性免责文案。"""
+    pre_texts = {
+        str(t).strip().lower()
+        for t in meta_record.get("pre_click_texts", [])
+        if isinstance(t, str) and t.strip()
+    }
+    chat_prompt_low = str(meta_record.get("music_chat_prompt", "")).strip().lower()
+    new_texts: list[str] = []
+    for raw in snap.get("texts", []):
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low in pre_texts:
+            continue
+        if chat_prompt_low and (low == chat_prompt_low or chat_prompt_low in low or (len(low) >= 8 and low in chat_prompt_low)):
+            continue
+        if any(benign in low for benign in _MUSIC_SIDE_CHAT_BENIGN_MARKERS):
+            continue
+        if any(tok in low for tok in _MUSIC_SIDE_CHAT_INSUFFICIENT_MARKERS):
+            return "INSUFFICIENT_CREDITS"
+        if any(tok in low for tok in _MUSIC_SIDE_CHAT_CASH_UPGRADE_MARKERS):
+            return "CAPABILITY_UNAVAILABLE"
+        new_texts.append(cleaned)
+    if not new_texts:
+        return None
+    exclude_unreachable = bool(meta_record.get("recaptcha_service_unreachable"))
+    return _classify_failure_code(new_texts, exclude_unreachable_banner=exclude_unreachable)
+
+
+def _is_music_side_chat_in_progress(
+    snap: Mapping[str, Any], meta_record: Mapping[str, Any]
+) -> bool:
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    for ctrl in controls:
+        if ctrl.get("role") in ("button", "push button"):
+            name_low = str(ctrl.get("name", "")).strip().lower()
+            if name_low in _MUSIC_SIDE_CHAT_STOP_BUTTON_NAMES and "enabled" in ctrl.get("states", []):
+                return True
+        if ctrl.get("role") == "progress bar":
+            return True
+    pre_texts = {
+        str(t).strip().lower()
+        for t in meta_record.get("pre_click_texts", [])
+        if isinstance(t, str) and t.strip()
+    }
+    title = str(meta_record.get("music_title", "")).strip()
+    for raw in snap.get("texts", []):
+        if not isinstance(raw, str):
+            continue
+        low = raw.strip().lower()
+        if not low or low in pre_texts:
+            continue
+        if title and title.lower() in low and any(tok in low for tok in ("generating", "creating", "composing", "生成中", "创作中")):
+            return True
+        if any(low == tok or low.startswith(f"{tok}...") or low.startswith(f"{tok} ") for tok in _MUSIC_SIDE_CHAT_PROGRESS_MARKERS):
+            return True
+    # 若已落入绑定新会话且页面存有本次输入摘要/文本，且尚未出现回复完成控件（Reply to message / Make another），仍视为生成中。
+    has_reply_tail = any(
+        c.get("role") in ("button", "push button")
+        and str(c.get("name", "")).strip().lower() in ("reply to message", "make another with your last prompt")
+        for c in controls
+    )
+    if not has_reply_tail and (
+        _has_music_side_chat_session_evidence(snap, meta_record)
+        or (title and any(isinstance(t, str) and title in t for t in snap.get("texts", [])))
+    ):
+        return True
+    return False
+
+
 def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Mapping[str, Any] | None, bool]:
     # 1) 优先匹配主提示框设置弹层触发器，排除顶栏“设置/查看设置”、账号入口和智能体设置
     for ctrl in controls:
@@ -1790,7 +3177,7 @@ def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Ma
         if ({"has popup", "expandable"} & states) and _TRIGGER_MODE_SUMMARY_RE.search(text_raw):
             return ctrl, True
 
-    # 2) 兼容内联合成页的 Settings 展开按钮（严禁误把智能体设置/视频默认设置当成视频设置）
+    # 2) 兼容内联合成页的 Settings 展开按钮（严禁误点智能体设置、视频默认设置或 Side chat options 等会话菜单）
     for ctrl in controls:
         if ctrl.get("role") not in ("button", "push button", "toggle button"):
             continue
@@ -1802,7 +3189,7 @@ def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Ma
         label_low = f"{name_low} {text_low} {desc_low}"
         if any(bad in desc_low for bad in ("查看设置", "view settings", "account", "账号", "添加素材", "更多选项")):
             continue
-        if any(bad in label_low for bad in ("智能体", "agent", "默认设置", "default video settings", "default image settings", "default settings")):
+        if any(bad in label_low for bad in ("智能体", "agent", "默认设置", "default video settings", "default image settings", "default settings", "side chat", "chat options", "more options", "song options", "track options", "session options")):
             continue
         if any(
             bad in f"{name_low} {text_low}"
@@ -1821,10 +3208,17 @@ def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Ma
                 "settings menu",
                 "account settings",
                 "chat settings",
+                "rename",
+                "delete",
+                "remove style",
+                "remove lyrics",
+                "open style",
+                "send message",
+                "new side chat",
             )
         ):
             continue
-        if any(kw in label_low for kw in ("settings", "model", "tune", "options", "设置", "参数", "模型")):
+        if any(kw in label_low for kw in ("settings", "model", "tune", "generation options", "model options", "设置", "参数", "模型")):
             return ctrl, False
     return None, False
 
@@ -2094,7 +3488,9 @@ def check_auth_and_region_gates(snapshot: Mapping[str, Any], *, not_submitted: b
     if has_interactive_recaptcha_control:
         raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
 
-    has_prompt_entry = bool(_find_matching_prompt_entries(controls))
+    has_prompt_entry = bool(_find_matching_prompt_entries(controls)) or (
+        _parse_flow_music_url(address_url)[0] and _find_music_chat_entry(snapshot) is not None
+    )
     non_disclaimer_lower = _STATIC_RECAPTCHA_DISCLAIMER_RE.sub("", joined_lower)
     if "recaptcha" in non_disclaimer_lower and not has_prompt_entry:
         raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
@@ -2513,6 +3909,7 @@ class OfficialFlowUiDriver:
         page_ready_timeout_s: float = 25.0,
         download_timeout_s: float = 60.0,
         atspi_timeout_s: float = 20.0,
+        probe_timeout_s: float = FLOW_FFPROBE_TIMEOUT_S,
     ) -> None:
         self._home = resolve_home(home_override)
         self._profile = profile
@@ -2531,6 +3928,7 @@ class OfficialFlowUiDriver:
         self._page_ready_timeout_s = page_ready_timeout_s
         self._download_timeout_s = download_timeout_s
         self._atspi_timeout_s = atspi_timeout_s
+        self._probe_timeout_s = probe_timeout_s
         self._cached_chrome_pid: int | None = None
 
     def _channel_url(self, channel: str) -> str:
@@ -2713,9 +4111,14 @@ class OfficialFlowUiDriver:
             return
         if "verified_editor" in ctrl:
             duration_args = (str(ctrl["duration_seconds"]),) if "duration_seconds" in ctrl else ()
+            policy_args = (
+                (json.dumps(dict(ctrl["hd_download_policy"]), separators=(",", ":"), ensure_ascii=False),)
+                if duration_args and isinstance(ctrl.get("hd_download_policy"), Mapping)
+                else ()
+            )
             res = self._run_atspi(
                 "act", str(ctrl["index"]), "click", ctrl["role"], ctrl["name"], ctrl["verified_editor"],
-                *duration_args, not_submitted=False,
+                *duration_args, *policy_args, not_submitted=False,
             )
             if not res.get("do_action"):
                 if (res.get("action_attempted") is False and ctrl["role"] == "menu item"
@@ -3398,7 +4801,10 @@ class OfficialFlowUiDriver:
 
         snap = self._snapshot(not_submitted=not_submitted)
         project_only = False
-        if preserve_if_same_origin and _snap_on_target(snap) and _snap_ready(snap):
+        if preserve_if_same_origin and _snap_on_target(snap) and (
+            _snap_ready(snap)
+            or (channel == "flow_music" and (_is_flow_music_side_chat_view(snap) or _has_flow_music_attached_draft(snap)))
+        ):
             snap = self._dismiss_whats_new_modal(_exit_detail_if_needed(snap), channel=channel, not_submitted=not_submitted)
             # 只在提交前从没有创作入口的正式首页寻找项目，已绑定任务仍按项目 ID 导航。
             if (channel == "flow_video" and base_url == FLOW_VIDEO_URL and not_submitted and expected_project_id is None
@@ -3714,18 +5120,19 @@ class OfficialFlowUiDriver:
             return any(want in all_text for want in acceptable_models)
 
         controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
-        if channel == "flow_music" and any(
-            c.get("role") in ("button", "push button", "toggle button")
-            and "enabled" in c.get("states", [])
-            and str(c.get("name", "")).strip().lower() in ("chat settings", "toggle compose panel")
-            for c in controls
-        ):
-            snap, verified_model_label = self._prepare_flow_music_producer_ui(
-                snap,
-                model_id=model_id,
-                parameters=parameters,
-            )
-            return snap, verified_model_label, False
+        if channel == "flow_music":
+            # 停留在 Side chat、Rename/Delete 菜单或存在挂载风格/歌词草稿时，禁止点击任何控件、切换或刷新，也不猜测 Lyria。
+            if _is_flow_music_side_chat_view(snap) or _has_flow_music_attached_draft(snap):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if _has_flow_music_producer_entry(controls):
+                if _has_non_empty_user_draft(snap):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                snap, verified_model_label = self._prepare_flow_music_producer_ui(
+                    snap,
+                    model_id=model_id,
+                    parameters=parameters,
+                )
+                return snap, verified_model_label, False
 
         is_popover = _is_settings_popover_open(snap)
         if not is_popover:
@@ -3897,6 +5304,9 @@ class OfficialFlowUiDriver:
                                 continue
                 break
 
+        # 先核实页面存在有效目标模型，再决定是否点击格式/纯音乐等选项，避免在未识别视图上误点无关按钮。
+        verified_model_label = verify_active_model_in_snapshot(snap, channel=channel, model_id=model_id)
+
         desired_tokens: list[str] = [f"{output_count} output", f"outputs: {output_count}"]
         if channel == "flow_video":
             if "aspectRatio" in parameters and parameters["aspectRatio"]:
@@ -4043,6 +5453,67 @@ class OfficialFlowUiDriver:
             return after
         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
+    def _open_music_download_menu(
+        self,
+        snap: dict[str, Any],
+        *,
+        page: str,
+        more_btn: Mapping[str, Any],
+        fmt: str,
+        title: str,
+        require_menu_owner_text: bool = False,
+    ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+        if any(c.get("role") == "menu item" for c in snap.get("controls", [])):
+            return None, snap
+
+        def eligible(cur: Mapping[str, Any], role: str, name: str) -> list[Mapping[str, Any]]:
+            return [
+                c
+                for c in cur.get("controls", [])
+                if isinstance(c, Mapping)
+                and c.get("name") == name
+                and c.get("role") == role
+                and {"enabled", "sensitive"} <= set(c.get("states", []))
+            ]
+
+        owner_marker = "More options for " + title
+        before = set(str(t) for t in snap.get("texts", []) if isinstance(t, str))
+        action: Mapping[str, Any] = more_btn
+        for name in ("Download", fmt.upper()):
+            _assert_safe_music_side_chat_click(action, not_submitted=False)
+            self._click_control({**action, "verified_editor": page}, not_submitted=False)
+            deadline = time.monotonic() + 2.0
+            options: list[Mapping[str, Any]] = []
+            while True:
+                time.sleep(0.2)
+                snap = self._snapshot(not_submitted=False)
+                options = eligible(snap, "menu item", name)
+                if options or time.monotonic() >= deadline:
+                    break
+            cur_texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
+            more_texts = [t for t in cur_texts if t.startswith("More options for ")]
+            owner_mismatch = (
+                require_menu_owner_text
+                and (
+                    (name == "Download" and owner_marker not in cur_texts)
+                    or (bool(more_texts) and owner_marker not in more_texts)
+                )
+            )
+            if (
+                self._music_page(snap) != page
+                or owner_mismatch
+                or len(options) != 1
+                or _receipt_has_unassigned_fee(list(set(cur_texts) - before))
+                or options[0].get("description")
+                or options[0].get("text", "") not in ("", "\ufffc", name)
+            ):
+                self._press_escape(not_submitted=False)
+                return None, self._snapshot(not_submitted=False)
+            action = options[0]
+            if name == "Download" and "expandable" not in action.get("states", []):
+                return None, snap
+        return {**action, "verified_editor": page, "format": fmt}, snap
+
     def _music_take_download(
         self, snap: dict[str, Any], title: str, fmt: str
     ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
@@ -4060,28 +5531,635 @@ class OfficialFlowUiDriver:
             return None, snap
         candidates = [c for c in eligible(snap, "button", "More options for " + title)
                       if 0 < c["index"] - details[0]["index"] <= 14]
-        if len(candidates) != 1 or any(c["role"] == "menu item" for c in snap["controls"]):
+        if len(candidates) != 1:
             return None, snap
-        before = set(snap["texts"])
-        action = candidates[0]
-        for name in ("Download", fmt.upper()):
-            self._click_control({**action, "verified_editor": page}, not_submitted=False)
-            deadline = time.monotonic() + 2
+        return self._open_music_download_menu(
+            snap,
+            page=page,
+            more_btn=candidates[0],
+            fmt=fmt,
+            title=title,
+            require_menu_owner_text=False,
+        )
+
+    def _music_side_chat_take_download(
+        self, snap: dict[str, Any], title: str, fmt: str
+    ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+        """官方 Producer · Side chat 同会话新曲下载：按 link->Remix->Like->More 四连定位，拒底部常驻播放器与误触子菜单。"""
+        page = self._music_page(snap)
+        if not page or fmt not in ("mp3", "wav") or not re.fullmatch(r"Frame [a-f0-9]{16}", title):
+            return None, snap
+        more_btn = _find_music_side_chat_track_more_button(snap, title)
+        if more_btn is None:
+            return None, snap
+        return self._open_music_download_menu(
+            snap,
+            page=page,
+            more_btn=more_btn,
+            fmt=fmt,
+            title=title,
+            require_menu_owner_text=True,
+        )
+
+    def _music_side_chat_take_bound_download(
+        self,
+        snap: dict[str, Any],
+        *,
+        attempt_id: str,
+        meta_record: dict[str, Any],
+        fmt: str,
+    ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+        """按唯一用户发送证据认领同会话唯一新曲（兼容官方改名）并打开验证归属的 MP3/WAV 下载子菜单。"""
+        page = self._music_page(snap)
+        if not page or fmt not in ("mp3", "wav"):
+            return None, snap
+        resolved = _resolve_music_side_chat_bound_track(snap, meta_record)
+        if resolved is None:
+            return None, snap
+        resolved_title, more_btn = resolved
+        if meta_record.get("music_resolved_title") != resolved_title:
+            meta_record["music_resolved_title"] = resolved_title
+            self._save_attempt_meta(attempt_id, meta_record)
+        return self._open_music_download_menu(
+            snap,
+            page=page,
+            more_btn=more_btn,
+            fmt=fmt,
+            title=resolved_title,
+            require_menu_owner_text=True,
+        )
+
+    def _open_music_blank_side_chat(self, snap: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """确保进入干净空白的 Producer · Side chat 新会话；严禁覆盖或删除旧草稿与未保存输入。"""
+        check_auth_and_region_gates(snap, not_submitted=True)
+        if _is_music_side_chat_blank_new_session(snap):
+            return snap, None
+        prev_sid = _music_session_id(snap)
+        if prev_sid is None:
+            # 当前已是无 ID 的新会话草稿页但含未保存输入/附件/旧曲：绝不覆盖或清空用户草稿。
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        new_btn = _find_music_new_side_chat_button(snap)
+        if new_btn is None:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        _assert_safe_music_side_chat_click(new_btn, not_submitted=True)
+        self._click_control(new_btn, not_submitted=True)
+        deadline = time.monotonic() + 3.0
+        cur = snap
+        while True:
+            time.sleep(0.2)
+            cur = self._snapshot(not_submitted=True)
+            check_auth_and_region_gates(cur, not_submitted=True)
+            if _is_music_side_chat_blank_new_session(cur):
+                return cur, prev_sid
+            if time.monotonic() >= deadline:
+                break
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _enter_music_side_chat_prompt(
+        self, snap: dict[str, Any], chat_prompt: str
+    ) -> tuple[dict[str, Any], Mapping[str, Any]]:
+        """仅向空白新会话的 `Chat message` 写入完整指令，并复核全文一致且 `Send message` 由禁用变为可用。"""
+        cur_snap = snap
+        for attempt in range(3):
+            check_auth_and_region_gates(cur_snap, not_submitted=True)
+            if not _is_music_side_chat_blank_new_session(cur_snap):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            entry = _find_music_chat_entry(cur_snap)
+            if entry is None:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            expected_name = str(entry.get("name", "")).strip()
+            focus_res = self._run_atspi("act", str(int(entry["index"])), "focus", "require_blank", not_submitted=True)
+            if focus_res.get("has_draft") is True or focus_res.get("reason") == "DRAFT_NOT_EMPTY":
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if focus_res.get("reason") == "ROLE_MISMATCH" or (
+                "name" in focus_res and str(focus_res.get("name", "")).strip() != expected_name
+            ):
+                if attempt < 2:
+                    cur_snap = self._snapshot(not_submitted=True)
+                    continue
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            bbox = focus_res.get("bbox") if isinstance(focus_res.get("bbox"), list) else entry.get("bbox")
+            valid_bbox = isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0
+            if not focus_res.get("focused", False) and not valid_bbox:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if valid_bbox:
+                self._click_bbox(bbox, not_submitted=True)
+            refreshed = self._snapshot(not_submitted=True)
+            check_auth_and_region_gates(refreshed, not_submitted=True)
+            if not _is_music_side_chat_blank_new_session(refreshed):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            refreshed_entry = _find_music_chat_entry(refreshed)
+            if (
+                refreshed_entry is None
+                or int(refreshed_entry["index"]) != int(entry["index"])
+                or str(refreshed_entry.get("name", "")).strip() != expected_name
+            ):
+                if attempt < 2:
+                    cur_snap = refreshed
+                    continue
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            self._paste_text(chat_prompt, not_submitted=True)
+            deadline = time.monotonic() + 2.5
+            post_paste = refreshed
             while True:
-                time.sleep(.2)
-                snap = self._snapshot(not_submitted=False)
-                options = eligible(snap, "menu item", name)
-                if options or time.monotonic() >= deadline:
+                time.sleep(0.15)
+                post_paste = self._snapshot(not_submitted=True)
+                check_auth_and_region_gates(post_paste, not_submitted=True)
+                if not _is_music_blank_new_session_url(post_paste) or _has_music_side_chat_attachment(post_paste):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                post_entry = _find_music_chat_entry(post_paste)
+                send_btn = _find_music_chat_send_button(post_paste, allow_disabled=False)
+                if (
+                    post_entry is not None
+                    and str(post_entry.get("text", "")).strip() == chat_prompt.strip()
+                    and send_btn is not None
+                ):
+                    return post_paste, send_btn
+                if time.monotonic() >= deadline:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _navigate_music_tab_in_place(
+        self,
+        snap: dict[str, Any],
+        *,
+        target_url: str,
+        session_id: str,
+        not_submitted: bool,
+    ) -> dict[str, Any]:
+        """在已核验干净的官方音乐聊天标签内通过地址栏原地跳转固定目标 session，绝不新开标签。"""
+        is_valid_target, _, parsed_sid = _parse_flow_music_url(target_url)
+        if not is_valid_target or parsed_sid != session_id:
+            return snap
+        if not _can_reuse_music_side_chat_tab_in_place(snap):
+            return snap
+        focus_res = self._run_atspi("focus_address", not_submitted=not_submitted)
+        if not focus_res.get("ok"):
+            return snap
+        if not focus_res.get("focused"):
+            bbox = focus_res.get("bbox")
+            if not (isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0):
+                return snap
+            self._click_bbox(bbox, not_submitted=not_submitted)
+        self._paste_text(target_url, not_submitted=not_submitted)
+        self._press_key("Return", not_submitted=not_submitted)
+        deadline = time.monotonic() + self._page_ready_timeout_s
+        last_snap = snap
+        while time.monotonic() < deadline:
+            time.sleep(0.35)
+            last_snap = self._snapshot(not_submitted=not_submitted)
+            if _is_google_auth_url(str(last_snap.get("address_url") or "")):
+                return last_snap
+            if _music_session_id(last_snap) == session_id and last_snap.get("has_document"):
+                if not last_snap.get("doc_busy") or (
+                    len(last_snap.get("texts", [])) >= 3 and len(last_snap.get("controls", [])) >= 3
+                ):
+                    return last_snap
+        return last_snap
+
+    def _open_music_session_url(
+        self, snap: dict[str, Any], *, session_id: str, not_submitted: bool
+    ) -> dict[str, Any]:
+        """超时原单恢复专用：只读切回绑定的 `flowmusic.app/session/<session_id>?side=1`。
+
+        优先复用当前前台干净的官方音乐聊天标签原地定位，或在非音乐标签时选择已有音乐标签；
+        遇到用户草稿/附件/错误来源绝不导航、不覆盖、不通过 browser_bin 重复新开标签，安全等待。
+        """
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+            return snap
+        if _music_session_id(snap) == session_id:
+            return snap
+        target_url = urllib.parse.urljoin(self._channel_url("flow_music"), f"session/{session_id}?side=1")
+        is_valid_target, _, parsed_target_sid = _parse_flow_music_url(target_url)
+        if not is_valid_target or parsed_target_sid != session_id:
+            return snap
+
+        # 1) 当前前台已是官方音乐会话页：干净则原地定位，有草稿/附件/菜单/生成中则安全等待，绝不开新页。
+        cur_is_official_music_session = _parse_flow_music_url(snap.get("address_url"))[0]
+        if cur_is_official_music_session:
+            if _can_reuse_music_side_chat_tab_in_place(snap):
+                return self._navigate_music_tab_in_place(
+                    snap, target_url=target_url, session_id=session_id, not_submitted=not_submitted
+                )
+            return snap
+        # 仍在官方音乐同源其它页面且含草稿/附件时同样安全等待，不覆盖也不新开页。
+        raw_cur_url = str(snap.get("address_url") or "").strip()
+        if raw_cur_url and not raw_cur_url.lower().startswith("http://") and _url_matches_channel(
+            raw_cur_url, self._channel_url("flow_music")
+        ):
+            return snap
+
+        # 2) 当前前台非官方音乐页（例如停在视频页）：仅精准选择已有音乐标签，若干净则原地定位，绝不调 browser_bin 开新页。
+        tab_res = self._run_atspi("select_channel_tab", "flow_music", not_submitted=not_submitted)
+        if tab_res.get("matched"):
+            bbox = tab_res.get("bbox")
+            if not tab_res.get("do_action") and isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0:
+                self._click_bbox(bbox, not_submitted=not_submitted)
+            tab_snap = snap
+            tab_deadline = time.monotonic() + 2.0
+            while time.monotonic() < tab_deadline:
+                time.sleep(0.2)
+                tab_snap = self._snapshot(not_submitted=not_submitted)
+                if _music_session_id(tab_snap) == session_id:
+                    return tab_snap
+                if _parse_flow_music_url(tab_snap.get("address_url"))[0]:
                     break
-            if (self._music_page(snap) != page or len(options) != 1
-                    or _receipt_has_unassigned_fee(list(set(snap["texts"]) - before))
-                    or options[0].get("description") or options[0].get("text", "") not in ("", "\ufffc", name)):
-                self._press_escape(not_submitted=False)
-                return None, self._snapshot(not_submitted=False)
-            action = options[0]
-            if name == "Download" and "expandable" not in action["states"]:
-                return None, snap
-        return {**action, "verified_editor": page, "format": fmt}, snap
+            if _can_reuse_music_side_chat_tab_in_place(tab_snap):
+                return self._navigate_music_tab_in_place(
+                    tab_snap, target_url=target_url, session_id=session_id, not_submitted=not_submitted
+                )
+            return tab_snap
+        return snap
+
+    def _try_bind_music_side_chat_session(
+        self, snap: Mapping[str, Any], *, attempt_id: str, meta_record: dict[str, Any]
+    ) -> str | None:
+        """将已发送的聊天尝试绑定到本次跳转产生的新 session_id（基于完整正文规范化摘要唯一匹配，拒绝旧会话与仅标题子串）。"""
+        existing_sid = meta_record.get("music_session_id")
+        if isinstance(existing_sid, str) and existing_sid:
+            return existing_sid
+        sid = _music_session_id(snap)
+        page = self._music_page(snap)
+        if not sid or not page:
+            return None
+        prev_sid = meta_record.get("music_prev_session_id")
+        if isinstance(prev_sid, str) and prev_sid and sid == prev_sid:
+            return None
+        if not _has_music_side_chat_session_evidence(snap, meta_record):
+            return None
+        task_id = f"music-chat-{sid}"
+        meta_record["music_session_id"] = sid
+        meta_record["music_page"] = page
+        if not meta_record.get("task_id"):
+            meta_record["task_id"] = task_id
+        self._save_attempt_meta(attempt_id, meta_record)
+        return sid
+
+    def _quote_flow_music_side_chat(self, req: UiQuoteRequest, snap: dict[str, Any]) -> UiQuoteResult:
+        """Producer · Side chat 无侵入核价：不覆盖草稿、不点新建聊天/Make another、不伪造 Lyria 版本，沿用未知单次扣点协议。"""
+        check_auth_and_region_gates(snap, not_submitted=True)
+        _check_music_side_chat_model_and_paywall(snap, model_id=req.model_id, not_submitted=True)
+        fmt = req.parameters.get("format")
+        if fmt not in ("mp3", "wav"):
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+        if req.output_count != 1:
+            raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+
+        # 无侵入前提检查：空白新会话要求干净可填；已有旧会话（含刚出曲后仅显示 Make another 而无 Send message）只需可安全新建空白会话。
+        is_blank = _is_music_side_chat_blank_new_session(snap)
+        if not is_blank:
+            if _music_session_id(snap) is None:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if _find_music_new_side_chat_button(snap) is None:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        send_btn = _find_music_chat_send_button(snap, allow_disabled=True)
+        if is_blank and send_btn is None:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        # 未知单次扣点协议（不暗示具体 Lyria 版本）：仅当按钮本身出现明确总价时才解析。
+        credits = _music_generation_credits(send_btn) if send_btn is not None else None
+
+        obs_bal = _extract_observed_balance(snap)
+        if obs_bal is None:
+            obs_bal, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
+        if credits is None:
+            if obs_bal is None:
+                raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+            if obs_bal <= 0:
+                raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+        elif obs_bal is not None and obs_bal < credits:
+            raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+
+        out_params = dict(req.parameters)
+        out_params["outputCount"] = 1
+        return UiQuoteResult(
+            channel="flow_music",
+            credits=credits,
+            unit=CHANNEL_TO_UNIT["flow_music"],
+            output_count=1,
+            parameters=out_params,
+            observed_balance=obs_bal,
+        )
+
+    def _submit_flow_music_side_chat(self, req: UiSubmitRequest, snap: dict[str, Any]) -> UiTaskResult:
+        """Producer · Side chat 受控单次发送：开空白新会话、完整传纯音乐/时长/提示词、发送前落盘防重并绑定新会话。"""
+        fmt = req.parameters.get("format")
+        if fmt not in ("mp3", "wav"):
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+        if req.output_count != 1:
+            raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+
+        check_auth_and_region_gates(snap, not_submitted=True)
+        _check_music_side_chat_model_and_paywall(snap, model_id=req.model_id, not_submitted=True)
+
+        # 先核验账户积分充足（无侵入读 Settings menu），再进入空白新会话。
+        obs_before = _extract_observed_balance(snap)
+        if obs_before is None:
+            obs_before, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
+        if obs_before is None:
+            raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+        if obs_before <= 0:
+            raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+
+        snap, prev_sid = self._open_music_blank_side_chat(snap)
+        _check_music_side_chat_model_and_paywall(snap, model_id=req.model_id, not_submitted=True)
+
+        music_title = "Frame " + os.urandom(8).hex()
+        chat_prompt = _build_music_side_chat_prompt(req.prompt, title=music_title, parameters=req.parameters)
+        snap, send_btn = self._enter_music_side_chat_prompt(snap, chat_prompt)
+
+        button_credits = _music_generation_credits(send_btn)
+        if button_credits is None:
+            if req.max_credits is not None:
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+        else:
+            if req.max_credits is None:
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+            if button_credits > req.max_credits:
+                raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
+            if obs_before < button_credits:
+                raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+
+        _assert_safe_music_side_chat_click(send_btn, not_submitted=True)
+        recaptcha_unreachable = has_recaptcha_service_unreachable(snap)
+        if recaptcha_unreachable:
+            print("flow_submit_recaptcha_unreachable=1", file=sys.stderr, flush=True)
+        pre_click_card_ids = _checked_pre_click_card_ids(snap, None, req.prompt)
+        pre_click_texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
+
+        meta_record: dict[str, Any] = {
+            "attempt_id": req.attempt_id,
+            "channel": "flow_music",
+            "model_id": req.model_id,
+            "music_mode": "side_chat",
+            "music_title": music_title,
+            "music_chat_prompt": chat_prompt,
+            "music_page": None,
+            "music_session_id": None,
+            "music_prev_session_id": prev_sid,
+            "requested_format": fmt,
+            "submitted": True,
+            "clicked_at_ns": time.time_ns(),
+            "credits_quoted": button_credits,
+            "observed_balance_before": obs_before,
+            "pre_click_card_ids": pre_click_card_ids,
+            "pre_click_cards_observed": True,
+            "pre_click_texts": pre_click_texts,
+            "recaptcha_service_unreachable": recaptcha_unreachable,
+            "prompt_snippet": req.prompt.strip()[:_PROMPT_SNIPPET_LENGTH],
+            "task_id": None,
+            "staged_media_path": None,
+            "content_type": None,
+        }
+        check_auth_and_region_gates(snap, not_submitted=True)
+        # 发送前落盘防重：一旦发出 Send message 点击，任何重试/超时/中断绝不二次发送。
+        self._save_attempt_meta(req.attempt_id, meta_record)
+        self._click_control(send_btn, not_submitted=False, submitting=True)
+
+        post_snap: dict[str, Any] | None = None
+        observed_page_fail: str | None = None
+        bound_sid: str | None = None
+        song: Mapping[str, Any] | None = None
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            time.sleep(0.3)
+            post_snap = self._snapshot(not_submitted=False)
+            bound_sid = self._try_bind_music_side_chat_session(
+                post_snap, attempt_id=req.attempt_id, meta_record=meta_record
+            )
+            if bound_sid is not None and _music_session_id(post_snap) == bound_sid:
+                song, post_snap = self._music_side_chat_take_bound_download(
+                    post_snap, attempt_id=req.attempt_id, meta_record=meta_record, fmt=fmt
+                )
+                if song is not None:
+                    break
+            page_fail = _detect_music_side_chat_failure(post_snap, meta_record)
+            if page_fail is not None:
+                observed_page_fail = page_fail
+                break
+
+        if post_snap is None:
+            return UiTaskResult(
+                state="unknown",
+                credits_quoted=button_credits,
+                observed_balance_before=obs_before,
+                code="BROWSER_UNAVAILABLE",
+                not_submitted=False,
+            )
+
+        bound_task_id = meta_record.get("task_id")
+        if song is not None:
+            return self._finish_music_side_chat_download(
+                song=song,
+                snap=post_snap,
+                attempt_id=req.attempt_id,
+                output_dir=req.output_dir,
+                meta_record=meta_record,
+                credits_quoted=button_credits,
+                obs_before=obs_before,
+            )
+
+        obs_after = _extract_observed_balance(post_snap)
+        if observed_page_fail is not None:
+            if obs_after is None:
+                obs_after, post_snap = self._read_balance_from_account_panel(post_snap, not_submitted=False)
+            meta_record["submit_page_failure_code"] = observed_page_fail
+            if obs_after is not None:
+                meta_record["observed_balance_after"] = obs_after
+            self._save_attempt_meta(req.attempt_id, meta_record)
+            return UiTaskResult(
+                state="failed",
+                task_id=bound_task_id,
+                credits_quoted=button_credits,
+                observed_balance_before=obs_before,
+                observed_balance_after=obs_after,
+                code=observed_page_fail,
+                not_submitted=False,
+            )
+
+        return UiTaskResult(
+            state="submitted",
+            task_id=bound_task_id,
+            credits_quoted=button_credits,
+            observed_balance_before=obs_before,
+            observed_balance_after=obs_after,
+            not_submitted=False,
+        )
+
+    def _finish_music_side_chat_download(
+        self,
+        *,
+        song: Mapping[str, Any],
+        snap: dict[str, Any],
+        attempt_id: str,
+        output_dir: pathlib.Path,
+        meta_record: dict[str, Any],
+        credits_quoted: int | float | None,
+        obs_before: int | float | None,
+    ) -> UiTaskResult:
+        staged_path, content_type = self._download_bound_card_to_output_dir(
+            download_controls=[song],
+            output_dir=output_dir,
+            attempt_id=attempt_id,
+            channel="flow_music",
+        )
+        obs_after = _extract_observed_balance(snap)
+        meta_record["staged_media_path"] = str(staged_path)
+        meta_record["content_type"] = content_type
+        meta_record["observed_balance_after"] = obs_after
+        self._save_attempt_meta(attempt_id, meta_record)
+        if obs_after is None:
+            obs_after, snap = self._read_balance_from_account_panel(
+                snap, not_submitted=False, refresh_before_click=True
+            )
+            if obs_after is not None:
+                meta_record["observed_balance_after"] = obs_after
+                self._save_attempt_meta(attempt_id, meta_record)
+        return UiTaskResult(
+            state="succeeded",
+            task_id=meta_record.get("task_id"),
+            credits_quoted=credits_quoted,
+            observed_balance_before=obs_before,
+            observed_balance_after=obs_after,
+            media_path=staged_path,
+            content_type=content_type,
+            not_submitted=False,
+        )
+
+    def _query_flow_music_side_chat(
+        self, req: UiQueryRequest, meta_record: dict[str, Any]
+    ) -> UiTaskResult:
+        """Producer · Side chat 只读查询与超时原单恢复：严格限定同会话本次新曲，拒旧卡、拒底部播放器、拒重发。"""
+        obs_before = meta_record.get("observed_balance_before")
+        credits_quoted = meta_record.get("credits_quoted")
+        title = str(meta_record.get("music_title", "")).strip()
+        fmt = str(meta_record.get("requested_format") or req.parameters.get("format") or "").strip().lower()
+        if not title or fmt not in ("mp3", "wav"):
+            return UiTaskResult(
+                state="unknown",
+                task_id=req.task_id or meta_record.get("task_id"),
+                credits_quoted=credits_quoted,
+                observed_balance_before=obs_before,
+                not_submitted=False,
+            )
+
+        snap = self._navigate_to_channel("flow_music", preserve_if_same_origin=True, not_submitted=False)
+        check_auth_and_region_gates(snap, not_submitted=False)
+
+        expected_sid = meta_record.get("music_session_id")
+        if isinstance(expected_sid, str) and expected_sid:
+            if _music_session_id(snap) != expected_sid:
+                snap = self._open_music_session_url(snap, session_id=expected_sid, not_submitted=False)
+                check_auth_and_region_gates(snap, not_submitted=False)
+            if _music_session_id(snap) != expected_sid:
+                return UiTaskResult(
+                    state="unknown",
+                    task_id=req.task_id or meta_record.get("task_id"),
+                    credits_quoted=credits_quoted,
+                    observed_balance_before=obs_before,
+                    not_submitted=False,
+                )
+        else:
+            expected_sid = self._try_bind_music_side_chat_session(
+                snap, attempt_id=req.attempt_id, meta_record=meta_record
+            )
+            if not expected_sid:
+                # 若尚未跳出新 session_id，检查是否出现明确提交失败；绝不误认旧会话或底部播放器。
+                page_fail = _detect_music_side_chat_failure(snap, meta_record) or meta_record.get("submit_page_failure_code")
+                if isinstance(page_fail, str):
+                    obs_after = _extract_observed_balance(snap)
+                    if obs_after is None:
+                        obs_after, snap = self._read_balance_from_account_panel(snap, not_submitted=False)
+                    meta_record["submit_page_failure_code"] = page_fail
+                    if obs_after is not None:
+                        meta_record["observed_balance_after"] = obs_after
+                    self._save_attempt_meta(req.attempt_id, meta_record)
+                    return UiTaskResult(
+                        state="failed",
+                        task_id=req.task_id or meta_record.get("task_id"),
+                        credits_quoted=credits_quoted,
+                        observed_balance_before=obs_before,
+                        observed_balance_after=obs_after,
+                        code=page_fail,
+                        not_submitted=False,
+                    )
+                if _is_music_blank_new_session_url(snap) and _is_music_side_chat_in_progress(snap, meta_record):
+                    return UiTaskResult(
+                        state="submitted",
+                        task_id=req.task_id or meta_record.get("task_id"),
+                        credits_quoted=credits_quoted,
+                        observed_balance_before=obs_before,
+                        not_submitted=False,
+                    )
+                return UiTaskResult(
+                    state="unknown",
+                    task_id=req.task_id or meta_record.get("task_id"),
+                    credits_quoted=credits_quoted,
+                    observed_balance_before=obs_before,
+                    not_submitted=False,
+                )
+
+        # 核验已绑定会话确含本次完整发送正文摘要（支持 >512 字符消息，防切错会话或仅靠标题字符串误认）。
+        bound_task_id = req.task_id or meta_record.get("task_id")
+        if not _has_music_side_chat_session_evidence(snap, meta_record):
+            return UiTaskResult(
+                state="unknown",
+                task_id=bound_task_id,
+                credits_quoted=credits_quoted,
+                observed_balance_before=obs_before,
+                not_submitted=False,
+            )
+
+        song, snap = self._music_side_chat_take_bound_download(
+            snap, attempt_id=req.attempt_id, meta_record=meta_record, fmt=fmt
+        )
+        if song is not None:
+            return self._finish_music_side_chat_download(
+                song=song,
+                snap=snap,
+                attempt_id=req.attempt_id,
+                output_dir=req.output_dir,
+                meta_record=meta_record,
+                credits_quoted=credits_quoted,
+                obs_before=obs_before,
+            )
+
+        page_fail = _detect_music_side_chat_failure(snap, meta_record) or meta_record.get("submit_page_failure_code")
+        if isinstance(page_fail, str):
+            obs_after = _extract_observed_balance(snap)
+            if obs_after is None:
+                obs_after, snap = self._read_balance_from_account_panel(snap, not_submitted=False)
+            meta_record["submit_page_failure_code"] = page_fail
+            if obs_after is not None:
+                meta_record["observed_balance_after"] = obs_after
+            self._save_attempt_meta(req.attempt_id, meta_record)
+            return UiTaskResult(
+                state="failed",
+                task_id=bound_task_id,
+                credits_quoted=credits_quoted,
+                observed_balance_before=obs_before,
+                observed_balance_after=obs_after,
+                code=page_fail,
+                not_submitted=False,
+            )
+
+        if _is_music_side_chat_in_progress(snap, meta_record):
+            return UiTaskResult(
+                state="submitted",
+                task_id=bound_task_id,
+                credits_quoted=credits_quoted,
+                observed_balance_before=obs_before,
+                not_submitted=False,
+            )
+
+        return UiTaskResult(
+            state="unknown",
+            task_id=bound_task_id,
+            credits_quoted=credits_quoted,
+            observed_balance_before=obs_before,
+            observed_balance_after=_extract_observed_balance(snap),
+            not_submitted=False,
+        )
 
     def _enter_prompt(
         self,
@@ -4205,7 +6283,7 @@ class OfficialFlowUiDriver:
         recorded = meta.get("download_sha256")
         if "capture_sha256" in pending and captured is None and not recorded:
             raise MediaValidationError("Unconfirmed Flow video download")
-        facts = verify_media_file(path, "video")
+        facts = verify_media_file(path, "video", probe_timeout_s=self._probe_timeout_s)
         if any(digest is not None and digest != facts["sha256"] for digest in (captured, recorded)):
             raise MediaValidationError("Unexpected Flow video digest")
         # 容器尾部可能含 AAC 填充，按交付层同一容差核对。下载标签不能证明文件尺寸。
@@ -4219,8 +6297,50 @@ class OfficialFlowUiDriver:
         downloaded = list(meta.get("downloaded_tile_ids") or ())
         if meta["verified_tile_id"] not in downloaded:
             downloaded.append(meta["verified_tile_id"])
-        meta.update(staged_media_path=str(staged), content_type=content_type, downloaded_tile_ids=downloaded,
-                    download_sha256=facts["sha256"], download_facts={k: facts[k] for k in ("width", "height", "duration_ms")})
+        pending_opt = pending.get("download_option")
+        if isinstance(pending_opt, Mapping) and isinstance(pending_opt.get("name"), str):
+            opt_code = pending_opt.get("code")
+            opt_code = opt_code if isinstance(opt_code, str) and opt_code in VALID_VIDEO_DOWNLOAD_OPTIONS else None
+            opt_record: dict[str, Any] = {
+                "name": pending_opt["name"],
+                "tier": pending_opt.get("tier"),
+                "pricing": pending_opt.get("pricing"),
+                "code": opt_code,
+            }
+            if isinstance(pending_opt.get("hd_max_credits"), int) and not isinstance(pending_opt.get("hd_max_credits"), bool):
+                opt_record["hd_max_credits"] = pending_opt["hd_max_credits"]
+            if isinstance(pending_opt.get("expected_credits"), int) and not isinstance(pending_opt.get("expected_credits"), bool):
+                opt_record["expected_credits"] = pending_opt["expected_credits"]
+        else:
+            raw_opt_name = str(pending.get("name", ""))
+            opt_low = raw_opt_name.strip().casefold()
+            opt_code = None
+            opt_record = {
+                "name": raw_opt_name,
+                "tier": "1080p" if opt_low.startswith("1080p") else ("720p" if opt_low.startswith("720p") else None),
+                "pricing": None,
+                "code": None,
+            }
+        pending_bal = pending.get("download_balance_before")
+        valid_pending_bal = (
+            pending_bal
+            if isinstance(pending_bal, (int, float)) and not isinstance(pending_bal, bool) and math.isfinite(pending_bal) and pending_bal >= 0
+            else None
+        )
+        meta.update(
+            staged_media_path=str(staged),
+            content_type=content_type,
+            downloaded_tile_ids=downloaded,
+            download_sha256=facts["sha256"],
+            download_facts={k: facts[k] for k in ("width", "height", "duration_ms")},
+            download_option=meta.get("download_option") or opt_record,
+            download_option_code=meta.get("download_option_code") or opt_code,
+            download_balance_before=(
+                meta["download_balance_before"]
+                if meta.get("download_balance_before") is not None
+                else valid_pending_bal
+            ),
+        )
         self._save_attempt_meta(pending["attempt_id"], meta)
         self._pending_video_path.unlink()
 
@@ -4260,9 +6380,121 @@ class OfficialFlowUiDriver:
             raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown")
         try:
             self._finish_editor_video(pending, owner, path, staged)
-        except MediaValidationError as exc:
+        except (MediaValidationError, MediaProbeTimeoutError) as exc:
             raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown") from exc
         return staged, owner["content_type"]
+
+    def _record_pending_probe_stage(
+        self, *, attempt_id: str, channel: str, staged: pathlib.Path, content_type: str
+    ) -> None:
+        """在受控目录落盘后、ffprobe 之前登记同单归属与 SHA-256，供 ffprobe 超时或中断后只读复查原文件。"""
+        if not OPAQUE_ID_RE.fullmatch(attempt_id) or channel not in ("flow_music", "flow_video"):
+            return
+        meta = self._load_attempt_meta(attempt_id)
+        if not meta or meta.get("submitted") is not True or meta.get("channel") != channel:
+            return
+        raw = self._media_root / attempt_id / "raw"
+        if raw.parent.is_symlink() or raw.is_symlink():
+            return
+        ext = staged.suffix.lower()
+        if _CONTENT_TYPE_BY_EXT.get((channel, ext)) != content_type:
+            return
+        expected_name = f"receipt_{attempt_id}{ext}"
+        if (
+            staged.name != expected_name
+            or staged.parent.parts[-2:] != (attempt_id, "raw")
+            or staged.parent.parent.parent.resolve() != self._media_root
+        ):
+            return
+        canonical_staged = raw / expected_name
+        try:
+            info = canonical_staged.lstat()
+        except OSError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return
+        meta["pending_probe_media_path"] = str(canonical_staged)
+        meta["pending_probe_content_type"] = content_type
+        meta["pending_probe_sha256"] = sha256_file(canonical_staged)
+        self._save_attempt_meta(attempt_id, meta)
+
+    def _clear_pending_probe_stage(
+        self, attempt_id: str, meta_record: dict[str, Any] | None = None
+    ) -> None:
+        meta = meta_record if meta_record is not None else self._load_attempt_meta(attempt_id)
+        if meta is None:
+            return
+        changed = False
+        for key in _PENDING_PROBE_META_KEYS:
+            if key in meta:
+                meta.pop(key, None)
+                changed = True
+        if changed:
+            self._save_attempt_meta(attempt_id, meta)
+
+    def _recover_pending_probe_stage(
+        self,
+        *,
+        attempt_id: str,
+        channel: str,
+        output_dir: pathlib.Path | None,
+        parameters: Mapping[str, Any],
+        task_id: str | None,
+        meta_record: dict[str, Any],
+    ) -> tuple[pathlib.Path, str]:
+        """ffprobe 超时后只读重查已归属本单、位于受控目录的落盘文件（严校验归属/路径/格式/摘要，不任意接盘）。"""
+        if (
+            meta_record.get("submitted") is not True
+            or meta_record.get("attempt_id", attempt_id) != attempt_id
+            or meta_record.get("channel") != channel
+            or (task_id and meta_record.get("task_id") not in (None, task_id))
+        ):
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        raw = self._video_raw_dir(attempt_id, output_dir)
+        allowed_exts = _allowed_pending_probe_exts(channel, parameters, meta_record)
+        staged_str = meta_record.get("pending_probe_media_path")
+        pending_ct = meta_record.get("pending_probe_content_type")
+        pending_sha = meta_record.get("pending_probe_sha256")
+        if (
+            allowed_exts is None
+            or not isinstance(staged_str, str)
+            or not isinstance(pending_ct, str)
+            or not isinstance(pending_sha, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", pending_sha)
+        ):
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        allowed_paths = {str(raw / f"receipt_{attempt_id}{ext}"): ext for ext in allowed_exts}
+        ext = allowed_paths.get(staged_str)
+        if ext is None or _CONTENT_TYPE_BY_EXT.get((channel, ext)) != pending_ct:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        staged = pathlib.Path(staged_str)
+        try:
+            info = staged.lstat()
+        except OSError as exc:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False) from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        if sha256_file(staged) != pending_sha:
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        try:
+            if channel == "flow_video":
+                verify_media_file(staged, "video", probe_timeout_s=self._probe_timeout_s)
+            else:
+                _verify_flow_music_audio(staged, probe_timeout_s=self._probe_timeout_s)
+        except MediaProbeTimeoutError as exc:
+            # 复查仍超时：保留原文件与待检登记，继续返回 unknown，绝不删文件或重发。
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False) from exc
+        except MediaValidationError as exc:
+            staged.unlink(missing_ok=True)
+            self._clear_pending_probe_stage(attempt_id, meta_record)
+            raise UiDriverError("MEDIA_UNAVAILABLE", not_submitted=False) from exc
+
+        for key in _PENDING_PROBE_META_KEYS:
+            meta_record.pop(key, None)
+        meta_record["staged_media_path"] = str(staged)
+        meta_record["content_type"] = pending_ct
+        self._save_attempt_meta(attempt_id, meta_record)
+        return staged, pending_ct
 
     def _pending_video_download(self, attempt_id: str, editor: str | None) -> dict[str, Any] | None:
         pending = self._read_pending_video_download()
@@ -4346,9 +6578,38 @@ class OfficialFlowUiDriver:
             if editor:
                 if chosen.get("resume") or any(name.endswith((".crdownload", ".part", ".tmp")) for name in before):
                     raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
-                # 账号锁只涵盖单次调用。先登记共享目录的归属，超时、进程重启或点击回执丢失后仍只等原下载。
+                raw_opt_name = str(chosen["name"])
+                opt_low = raw_opt_name.strip().casefold()
+                opt_code = chosen.get("download_option")
+                opt_code = opt_code if isinstance(opt_code, str) and opt_code in VALID_VIDEO_DOWNLOAD_OPTIONS else None
+                opt_pricing = chosen.get("download_pricing") if isinstance(chosen.get("download_pricing"), str) else None
+                opt_record = {
+                    "name": raw_opt_name,
+                    "tier": "1080p" if opt_low.startswith("1080p") else ("720p" if opt_low.startswith("720p") else None),
+                    "pricing": opt_pricing,
+                    "code": opt_code,
+                }
+                if isinstance(chosen.get("hd_max_credits"), int) and not isinstance(chosen.get("hd_max_credits"), bool):
+                    opt_record["hd_max_credits"] = chosen["hd_max_credits"]
+                if isinstance(chosen.get("download_expected_credits"), int) and not isinstance(chosen.get("download_expected_credits"), bool):
+                    opt_record["expected_credits"] = chosen["download_expected_credits"]
+                raw_dl_bal = chosen.get("download_balance_before")
+                dl_bal_before = (
+                    raw_dl_bal
+                    if isinstance(raw_dl_bal, (int, float))
+                    and not isinstance(raw_dl_bal, bool)
+                    and math.isfinite(raw_dl_bal)
+                    and raw_dl_bal >= 0
+                    else None
+                )
+                # 账号锁只涵盖单次调用。先登记共享目录归属与实际选项/点击前余额，超时、重启或回执丢失后仍只等原下载。
                 pending = {
-                    "attempt_id": attempt_id, "editor": editor, "name": chosen["name"], "before": before,
+                    "attempt_id": attempt_id,
+                    "editor": editor,
+                    "name": raw_opt_name,
+                    "download_option": opt_record,
+                    "download_balance_before": dl_bal_before,
+                    "before": before,
                     "capture_sha256": None,
                 }
                 self._save_private_json(self._pending_video_path, pending)
@@ -4357,8 +6618,18 @@ class OfficialFlowUiDriver:
             except UiDriverError as err:
                 if editor and err.code == "MEDIA_UNAVAILABLE":
                     # 只有桥接器明确未调用 doAction 才能释放这次下载。
-                    self._pending_video_path.unlink()
+                    self._pending_video_path.unlink(missing_ok=True)
+                elif editor and editor_meta is not None:
+                    editor_meta["download_option"] = pending["download_option"]
+                    editor_meta["download_option_code"] = pending["download_option"]["code"]
+                    editor_meta["download_balance_before"] = pending["download_balance_before"]
+                    self._save_attempt_meta(attempt_id, editor_meta)
                 raise
+            if editor and editor_meta is not None:
+                editor_meta["download_option"] = pending["download_option"]
+                editor_meta["download_option_code"] = pending["download_option"]["code"]
+                editor_meta["download_balance_before"] = pending["download_balance_before"]
+                self._save_attempt_meta(attempt_id, editor_meta)
 
         allowed_exts = ("." + chosen["format"],) if "receipt_id" in chosen or channel == "flow_music" else (".mp4", ".webm")
         captured: pathlib.Path | None = None
@@ -4413,16 +6684,28 @@ class OfficialFlowUiDriver:
         shutil.move(str(captured), str(tmp_staged))
         os.chmod(tmp_staged, 0o600)
         tmp_staged.replace(staged)
+        if pending is None:
+            self._record_pending_probe_stage(
+                attempt_id=attempt_id,
+                channel=channel,
+                staged=staged,
+                content_type=content_type,
+            )
 
         try:
             if pending is not None and editor_meta is not None:
                 self._finish_editor_video(pending, editor_meta, staged, staged)
             elif channel == "flow_video":
-                verify_media_file(staged, "video")
+                verify_media_file(staged, "video", probe_timeout_s=self._probe_timeout_s)
             else:
-                verify_mix_ready_audio(staged)
+                _verify_flow_music_audio(staged, probe_timeout_s=self._probe_timeout_s)
+        except MediaProbeTimeoutError as exc:
+            # ffprobe 有界超时不代表文件无效：不删已落盘文件，保留归属登记并返回 unknown 供同单只读恢复。
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False) from exc
         except MediaValidationError as exc:
             staged.unlink(missing_ok=True)
+            if pending is None:
+                self._clear_pending_probe_stage(attempt_id)
             raise UiDriverError("MEDIA_UNAVAILABLE", not_submitted=False) from exc
 
         return staged, content_type
@@ -4498,6 +6781,12 @@ class OfficialFlowUiDriver:
     def quote(self, req: UiQuoteRequest) -> UiQuoteResult:
         if req.channel not in CHANNEL_TO_UNIT or not (1 <= req.output_count <= 8) or not req.prompt.strip():
             raise UiDriverError("INVALID_INPUT", not_submitted=True)
+        if "hdMaxCredits" in req.parameters:
+            if req.channel != "flow_video":
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+            req_duration = req.parameters.get("durationSeconds", 8)
+            if _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=req_duration) is None:
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
         # 核价前同步拦截首尾帧与人物/场景参考图，绝不先按纯文本核价等到提交再失败，更不静默丢图降级。
         if (
             req.parameters.get("hasFirstFrame")
@@ -4507,6 +6796,8 @@ class OfficialFlowUiDriver:
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
         snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=True)
+        if req.channel == "flow_music" and _is_flow_music_official_side_chat_view(snap):
+            return self._quote_flow_music_side_chat(req, snap)
         snap, verified_model_label, is_popover = self._ensure_settings_and_apply_parameters(
             snap,
             channel=req.channel,
@@ -4570,12 +6861,21 @@ class OfficialFlowUiDriver:
                 )
             )
 
+        if "hdMaxCredits" in req.parameters:
+            if req.channel != "flow_video":
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+            submit_duration = req.parameters.get("durationSeconds", 8)
+            if _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=submit_duration) is None:
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
         # 尚无官方可见证据能把每个所选文件与实名槽位对应，拒绝在该草稿上上传或生成。
         if (req.image_paths or req.parameters.get("hasFirstFrame") or req.parameters.get("hasLastFrame")
                 or req.parameters.get("referenceImageCount")):
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
         snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=True)
+        if req.channel == "flow_music" and _is_flow_music_official_side_chat_view(snap):
+            return self._submit_flow_music_side_chat(req, snap)
         expected_tile_id = _video_tile_id(req.prompt) if req.channel == "flow_video" else None
         if expected_tile_id and _project_route(snap):
             _checked_pre_click_card_ids(snap, expected_tile_id, req.prompt)
@@ -4699,6 +6999,16 @@ class OfficialFlowUiDriver:
         if req.channel == "flow_video":
             meta_record["duration_seconds"] = req.parameters.get("durationSeconds", 8)
             meta_record["expected_tile_id"] = expected_tile_id
+            if "hdMaxCredits" in req.parameters:
+                parsed_hd = _parse_hd_max_credits(
+                    req.parameters.get("hdMaxCredits"),
+                    duration_seconds=meta_record["duration_seconds"],
+                )
+                if parsed_hd is None:
+                    raise UiDriverError("INVALID_INPUT", not_submitted=True)
+                meta_record["hd_max_credits"] = parsed_hd
+            else:
+                meta_record["hd_max_credits"] = None
         if music_title:
             meta_record["music_title"] = music_title
             meta_record["music_page"] = self._music_page(snap)
@@ -4849,6 +7159,39 @@ class OfficialFlowUiDriver:
         duration = req.parameters.get("durationSeconds", meta.get("duration_seconds", 8))
         if duration != meta.get("duration_seconds", duration):
             return None, snap
+        if "hd_max_credits" in meta:
+            raw_meta_hd = meta["hd_max_credits"]
+            if raw_meta_hd is None:
+                hd_max_credits = None
+            else:
+                hd_max_credits = _parse_hd_max_credits(raw_meta_hd, duration_seconds=duration)
+                if hd_max_credits is None:
+                    return None, snap
+            if "hdMaxCredits" in req.parameters:
+                req_hd = _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=duration)
+                if req_hd is None or req_hd != hd_max_credits:
+                    return None, snap
+        elif "hdMaxCredits" in req.parameters:
+            hd_max_credits = _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=duration)
+            if hd_max_credits is None:
+                return None, snap
+        else:
+            hd_max_credits = None
+        model_id = meta.get("model_id") if isinstance(meta.get("model_id"), str) else req.model_id
+        # 已完成过下载的成品（含仍在详情页的 refetch）绝不重开菜单或二次点击下载。
+        if meta.get("staged_media_path") is not None or (
+            meta.get("verified_tile_id") and meta.get("verified_tile_id") in (meta.get("downloaded_tile_ids") or ())
+        ):
+            raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+
+        def _valid_balance(val: Any) -> int | float | None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return None
+            if not math.isfinite(val) or val < 0:
+                return None
+            return val
+
+        pre_download_balance = _valid_balance(_extract_observed_balance(snap))
 
         def button(page: Mapping[str, Any], labels: tuple[str, ...]) -> dict[str, Any] | None:
             matches = [
@@ -4869,6 +7212,7 @@ class OfficialFlowUiDriver:
             if _project_route(snap) != (project, None):
                 return None, snap
             route = (project, None)
+            pre_download_balance = _valid_balance(_extract_observed_balance(snap))
 
         selected_tile_id = None
         if route[1] is None:
@@ -4902,6 +7246,33 @@ class OfficialFlowUiDriver:
             bbox = card["bbox"]
             if min(bbox[:2]) < 0 or min(bbox[2:]) <= 0:
                 return None, snap
+            # 在进入详情页前记录网格页可取得的余额（无账号按钮时零点击、未知留空，绝不伪造）。
+            if pre_download_balance is None and self._read_pending_video_download() is None:
+                grid_bal, snap_after_bal = self._read_balance_from_account_panel(snap, not_submitted=False)
+                valid_grid_bal = _valid_balance(grid_bal)
+                if valid_grid_bal is not None:
+                    pre_download_balance = valid_grid_bal
+                if snap_after_bal is not snap:
+                    snap = snap_after_bal
+                    if _project_route(snap) != (project, None):
+                        return None, snap
+                    refreshed_card = next(
+                        (
+                            c
+                            for c in snap.get("cards", [])
+                            if isinstance(c, Mapping)
+                            and c.get("card_id") == card["card_id"]
+                            and c.get("name") == title
+                            and c.get("is_grid_tile")
+                            and c.get("video_thumbnail")
+                        ),
+                        None,
+                    )
+                    if refreshed_card is None:
+                        return None, snap
+                    bbox = refreshed_card["bbox"]
+                    if min(bbox[:2]) < 0 or min(bbox[2:]) <= 0:
+                        return None, snap
             cx, cy = bbox[0] + bbox[2] // 2, bbox[1] + bbox[3] // 2
 
             def _center_covered(page: Mapping[str, Any]) -> bool:
@@ -4945,19 +7316,72 @@ class OfficialFlowUiDriver:
         if duration == 15 and "duration_seconds" not in meta:
             meta["duration_seconds"] = duration
             self._save_attempt_meta(req.attempt_id, meta)
+        detail_fresh_bal = _valid_balance(_extract_observed_balance(snap))
+        if detail_fresh_bal is not None:
+            pre_download_balance = detail_fresh_bal
+        verified_tile_id = selected_tile_id if selected_tile_id is not None else meta.get("verified_tile_id")
+
+        def _make_shot_balance_record(bal: int | float) -> dict[str, Any]:
+            return {
+                "attempt_id": req.attempt_id,
+                "project_id": project,
+                "asset_id": route[1],
+                "tile_id": verified_tile_id,
+                "balance": bal,
+            }
+
+        def _load_saved_shot_balance() -> int | float | None:
+            saved = meta.get("verified_download_balance")
+            if not isinstance(saved, Mapping):
+                return None
+            if (
+                saved.get("attempt_id") != req.attempt_id
+                or saved.get("project_id") != project
+                or saved.get("asset_id") != route[1]
+                or not isinstance(verified_tile_id, str)
+                or not verified_tile_id
+                or saved.get("tile_id") != verified_tile_id
+            ):
+                return None
+            return _valid_balance(saved.get("balance"))
+
+        def _persist_shot_balance(bal: int | float | None) -> None:
+            valid = _valid_balance(bal)
+            if valid is None or not isinstance(verified_tile_id, str) or not verified_tile_id:
+                return
+            record = _make_shot_balance_record(valid)
+            if meta.get("verified_download_balance") != record:
+                meta["verified_download_balance"] = record
+                self._save_attempt_meta(req.attempt_id, meta)
+
         if selected_tile_id is not None:
             if bound_id is None:
                 # 首次轮询漏过生成中卡，只能在核对唯一新增成品的完整历史与播放器后绑定实际 ID。
                 meta.update(task_id=selected_tile_id, is_grid_tile=True)
             meta["verified_asset_id"] = route[1]
             meta["verified_tile_id"] = selected_tile_id
+            # 与本单本镜头核验结果原子落盘，避免详情页重查读不到余额时回落为 None 误选收费高清。
+            if pre_download_balance is not None:
+                meta["verified_download_balance"] = _make_shot_balance_record(pre_download_balance)
             self._save_attempt_meta(req.attempt_id, meta)
+        elif pre_download_balance is not None:
+            _persist_shot_balance(pre_download_balance)
 
         editor = f"flow.google.com/project/{project}/edit/{route[1]}"
         pending = self._pending_video_download(req.attempt_id, editor)
         if pending:
             return {"verified_editor": editor, "name": pending["name"], "resume": True}, snap
         if not any(c.get("in_menu") for c in snap["controls"]):
+            if pre_download_balance is None:
+                edit_bal, snap_after_bal = self._read_balance_from_account_panel(snap, not_submitted=False)
+                valid_edit_bal = _valid_balance(edit_bal)
+                if valid_edit_bal is not None:
+                    pre_download_balance = valid_edit_bal
+                    _persist_shot_balance(pre_download_balance)
+                if snap_after_bal is not snap:
+                    snap = snap_after_bal
+                    if _project_route(snap) != route:
+                        return None, snap
             download = button(snap, ("下载媒体内容", "download media"))
             if not download:
                 return None, snap
@@ -4965,11 +7389,23 @@ class OfficialFlowUiDriver:
             snap = self._snapshot(not_submitted=False)
         # 高清项可能稍后才启用。只重读当前菜单，桥接器超时也计入等待预算。
         deadline = time.monotonic() + 2.5
+        effective_balance: int | float | None = None
         for attempt in range(5):
             if (_project_route(snap) != route or not _editor_duration_matches(snap, duration)
                     or not _editor_history_matches(snap, prompt)):
                 return None, snap
-            choice, pending_hd = _video_download_options(snap["controls"])
+            snap_bal = _valid_balance(_extract_observed_balance(snap))
+            if snap_bal is not None:
+                pre_download_balance = snap_bal
+                _persist_shot_balance(pre_download_balance)
+            effective_balance = pre_download_balance if pre_download_balance is not None else _load_saved_shot_balance()
+            choice, pending_hd = _video_download_options(
+                snap["controls"],
+                hd_max_credits=hd_max_credits,
+                model_id=model_id,
+                duration_seconds=duration,
+                available_balance=effective_balance,
+            )
             if not pending_hd or attempt == 4 or deadline - time.monotonic() < 0.75:
                 break
             time.sleep(0.3)
@@ -4980,7 +7416,31 @@ class OfficialFlowUiDriver:
             check_auth_and_region_gates(snap, not_submitted=False)
         if not choice:
             return None, snap
-        return {**choice, "verified_editor": editor, "duration_seconds": duration}, snap
+        snap_bal = _valid_balance(_extract_observed_balance(snap))
+        if snap_bal is not None:
+            pre_download_balance = snap_bal
+            _persist_shot_balance(pre_download_balance)
+        effective_balance = pre_download_balance if pre_download_balance is not None else _load_saved_shot_balance()
+        result: dict[str, Any] = {
+            **choice,
+            "verified_editor": editor,
+            "duration_seconds": duration,
+            "download_balance_before": effective_balance,
+        }
+        if hd_max_credits is not None:
+            result["hd_max_credits"] = hd_max_credits
+            policy: dict[str, Any] = {
+                "hd_max_credits": hd_max_credits,
+                "model_id": model_id,
+                "duration_seconds": duration,
+                "download_option": choice.get("download_option"),
+            }
+            if effective_balance is not None:
+                policy["available_balance"] = effective_balance
+            if choice.get("download_expected_credits") is not None:
+                policy["expected_credits"] = choice["download_expected_credits"]
+            result["hd_download_policy"] = policy
+        return result, snap
 
     def query(self, req: UiQueryRequest) -> UiTaskResult:
         meta_record = self._load_attempt_meta(req.attempt_id)
@@ -4991,7 +7451,13 @@ class OfficialFlowUiDriver:
             if ((req.task_id and meta_record.get("task_id") not in (None, req.task_id))
                     or (req.prompt and meta_record.get("expected_tile_id") not in (None, _video_tile_id(req.prompt)))
                     or (req.parameters.get("durationSeconds", saved_duration) != saved_duration
-                        and (owns_download or "duration_seconds" in meta_record or meta_record.get("staged_media_path")))):
+                        and (owns_download or "duration_seconds" in meta_record or meta_record.get("staged_media_path")))
+                    or ("hdMaxCredits" in req.parameters and (
+                        _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=saved_duration) is None
+                        or ("hd_max_credits" in meta_record
+                            and _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=saved_duration)
+                            != meta_record.get("hd_max_credits"))
+                    ))):
                 return UiTaskResult(state="unknown", task_id=meta_record.get("task_id"), not_submitted=False)
             if owns_download:
                 self._recover_moved_video(pending, meta_record, output_dir=req.output_dir, prompt=req.prompt)
@@ -5006,6 +7472,8 @@ class OfficialFlowUiDriver:
         if meta_record is not None and isinstance(meta_record.get("staged_media_path"), str):
             staged = pathlib.Path(meta_record["staged_media_path"])
             if staged.is_file():
+                if req.channel == "flow_music" and staged.is_symlink():
+                    raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
                 return UiTaskResult(
                     state="succeeded",
                     task_id=req.task_id or meta_record.get("task_id"),
@@ -5013,10 +7481,43 @@ class OfficialFlowUiDriver:
                     credits_spent=meta_record.get("credits_spent"),
                     observed_balance_after=meta_record.get("observed_balance_after"),
                     observed_balance_before=meta_record.get("observed_balance_before"),
+                    download_option=meta_record.get("download_option_code"),
+                    download_balance_before=meta_record.get("download_balance_before"),
                     media_path=staged,
                     content_type=meta_record.get("content_type"),
                     not_submitted=False,
                 )
+            if req.channel == "flow_video":
+                # 已完成过下载但暂存文件缺失时，refetch 绝不重新点击下载菜单。
+                raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+            if req.channel == "flow_music" and meta_record.get("music_mode") == "side_chat":
+                raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+
+        if meta_record is not None and any(k in meta_record for k in _PENDING_PROBE_META_KEYS):
+            staged_path, content_type = self._recover_pending_probe_stage(
+                attempt_id=req.attempt_id,
+                channel=req.channel,
+                output_dir=req.output_dir,
+                parameters=req.parameters,
+                task_id=req.task_id,
+                meta_record=meta_record,
+            )
+            return UiTaskResult(
+                state="succeeded",
+                task_id=req.task_id or meta_record.get("task_id"),
+                credits_quoted=meta_record.get("credits_quoted"),
+                credits_spent=meta_record.get("credits_spent"),
+                observed_balance_after=meta_record.get("observed_balance_after"),
+                observed_balance_before=meta_record.get("observed_balance_before"),
+                download_option=meta_record.get("download_option_code"),
+                download_balance_before=meta_record.get("download_balance_before"),
+                media_path=staged_path,
+                content_type=content_type,
+                not_submitted=False,
+            )
+
+        if req.channel == "flow_music" and meta_record is not None and meta_record.get("music_mode") == "side_chat":
+            return self._query_flow_music_side_chat(req, meta_record)
 
         project_id = meta_record.get("project_id") if meta_record else None
         snap = self._navigate_to_channel(
@@ -5097,6 +7598,10 @@ class OfficialFlowUiDriver:
             )
 
         if c_status["state"] == "succeeded" and c_status["download_controls"]:
+            is_editor_download = req.channel == "flow_video" and bool(c_status["download_controls"][0].get("verified_editor"))
+            # 详情页点击下载前看到的余额属于 download_balance_before，不得充当下载后的 observed_balance_after。
+            if is_editor_download:
+                obs_after = None
             staged_path, content_type = self._download_bound_card_to_output_dir(
                 download_controls=c_status["download_controls"],
                 output_dir=req.output_dir,
@@ -5116,9 +7621,10 @@ class OfficialFlowUiDriver:
                     snap = self._return_from_asset_detail_to_project_grid(
                         snap, project_id=route_after[0], not_submitted=False
                     )
-                obs_after, snap = self._read_balance_from_account_panel(
-                    snap, not_submitted=False, refresh_before_click=True
-                )
+                if (not is_editor_download) or (route_after is not None and _project_route(snap) == (route_after[0], None)):
+                    obs_after, snap = self._read_balance_from_account_panel(
+                        snap, not_submitted=False, refresh_before_click=True
+                    )
                 if meta_record is not None and obs_after is not None:
                     meta_record["observed_balance_after"] = obs_after
                     self._save_attempt_meta(req.attempt_id, meta_record)
@@ -5128,6 +7634,8 @@ class OfficialFlowUiDriver:
                 credits_quoted=credits_quoted,
                 observed_balance_before=obs_before,
                 observed_balance_after=obs_after,
+                download_option=meta_record.get("download_option_code") if meta_record is not None else None,
+                download_balance_before=meta_record.get("download_balance_before") if meta_record is not None else None,
                 media_path=staged_path,
                 content_type=content_type,
                 not_submitted=False,
@@ -5163,6 +7671,72 @@ class OfficialFlowUiDriver:
             and isinstance(meta_record.get("requested_format"), str)
         ):
             parameters["format"] = meta_record["requested_format"]
+
+        if meta_record is not None and any(k in meta_record for k in _PENDING_PROBE_META_KEYS):
+            staged_path, content_type = self._recover_pending_probe_stage(
+                attempt_id=req.attempt_id,
+                channel=req.channel,
+                output_dir=output_dir,
+                parameters=parameters,
+                task_id=req.task_id,
+                meta_record=meta_record,
+            )
+            return UiTaskResult(
+                state="succeeded",
+                task_id=req.task_id or meta_record.get("task_id"),
+                credits_quoted=meta_record.get("credits_quoted"),
+                credits_spent=meta_record.get("credits_spent"),
+                observed_balance_after=meta_record.get("observed_balance_after"),
+                observed_balance_before=meta_record.get("observed_balance_before"),
+                download_option=meta_record.get("download_option_code"),
+                download_balance_before=meta_record.get("download_balance_before"),
+                media_path=staged_path,
+                content_type=content_type,
+                not_submitted=False,
+            )
+
+        if (
+            req.channel == "flow_music"
+            and meta_record is not None
+            and meta_record.get("music_mode") == "side_chat"
+        ):
+            if isinstance(meta_record.get("staged_media_path"), str):
+                staged = pathlib.Path(meta_record["staged_media_path"])
+                if staged.is_file() and not staged.is_symlink():
+                    return UiTaskResult(
+                        state="succeeded",
+                        task_id=req.task_id or meta_record.get("task_id"),
+                        credits_quoted=meta_record.get("credits_quoted"),
+                        observed_balance_before=meta_record.get("observed_balance_before"),
+                        observed_balance_after=meta_record.get("observed_balance_after"),
+                        media_path=staged,
+                        content_type=meta_record.get("content_type"),
+                        not_submitted=False,
+                    )
+            probe = self._query_flow_music_side_chat(
+                UiQueryRequest(
+                    attempt_id=req.attempt_id,
+                    channel=req.channel,
+                    unit=req.unit,
+                    model_id=str(meta_record.get("model_id") or "flow-lyria"),
+                    parameters=parameters,
+                    task_id=req.task_id,
+                    output_dir=output_dir,
+                    meta=req.meta,
+                ),
+                meta_record,
+            )
+            if probe.state in ("succeeded", "failed"):
+                return probe
+            return UiTaskResult(
+                state=probe.state,
+                task_id=probe.task_id,
+                credits_quoted=probe.credits_quoted,
+                observed_balance_before=probe.observed_balance_before,
+                observed_balance_after=probe.observed_balance_after,
+                code="CANCEL_UNSAFE",
+                not_submitted=False,
+            )
 
         project_id = meta_record.get("project_id") if meta_record else None
         snap = self._navigate_to_channel(

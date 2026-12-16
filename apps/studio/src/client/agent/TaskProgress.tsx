@@ -1,7 +1,8 @@
 import { memo, useEffect, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Clock3, Square, TriangleAlert, WifiOff } from "lucide-react";
-import type { ContextStatus, EditJob, Message, RequestProgress, Run, Work } from "../../shared/agent/generated/contracts.js";
+import type { ArtifactHead, ArtifactRevision, ContextStatus, EditJob, Message, RequestProgress, Run, Work } from "../../shared/agent/generated/contracts.js";
 import type { EditTaskEntry } from "./useEditSession.js";
+import { resolveTerminalRequestIds } from "./workspace-state.js";
 
 function elapsed(since: string, now: number): string {
   const seconds = Math.max(0, Math.floor((now - Date.parse(since)) / 1000));
@@ -17,21 +18,28 @@ export function ActivityIndicator({ label }: { label: string }) {
   </span>;
 }
 
-export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenChat }: {
+export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], artifacts = [], revisions = {}, disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenArtifact, onOpenChat }: {
   editStatus?: string;
   editEntries?: readonly EditTaskEntry[];
   onOpenEdit?: (target?: { jobId: string; workId: string; state?: EditJob["state"] }) => void;
   activeRequestId: string | null; messages: Message[]; progress: RequestProgress | null; runs: Run[]; works?: Work[];
+  artifacts?: readonly ArtifactHead[]; revisions?: Readonly<Record<string, ArtifactRevision>>;
   contextStatus?: ContextStatus | null; submission?: string | null;
   disconnected?: boolean; compact?: boolean; showIdle?: boolean; onStop: () => Promise<boolean>; onOpenRun: (runId: string) => void;
   onOpenWork: (workId: string) => void;
+  onOpenArtifact?: (artifactId: string, revisionId?: string) => void;
   onOpenChat?: () => void;
 }) {
   const [now, setNow] = useState(Date.now);
   const [stopping, setStopping] = useState(false);
   const [visible, setVisible] = useState(() => document.visibilityState !== "hidden");
+  const terminalRequestIds = resolveTerminalRequestIds(messages);
   const active = messages.find(message => message.role === "user" && message.requestId === activeRequestId);
-  const queued = messages.filter(message => message.role === "user" && message.state === "queued" && message.requestId !== activeRequestId);
+  const queued = messages.filter(message =>
+    message.role === "user"
+    && message.state === "queued"
+    && message.requestId !== activeRequestId
+    && !(message.requestId && terminalRequestIds.has(message.requestId)));
   const busy = Boolean(activeRequestId || queued.length || runs.length);
   useEffect(() => { setStopping(false); }, [activeRequestId]);
   useEffect(() => {
@@ -82,16 +90,20 @@ export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, 
   const compacting = contextStatus?.requestId === activeRequestId && contextStatus?.phase === "compacting";
   const waiting = !disconnected && !stopping && !compacting && current?.phase === "thinking"
     && current.label === "等待模型响应" && now - Date.parse(current.updatedAt) >= 8000;
+  const unknownRuns = runs.filter(run => run.state === "unknown");
   const label = disconnected ? "进展暂未同步" : stopping ? "正在停止本轮"
     : compacting ? "正在整理会话历史"
     : current ? current.phase === "tool_completed" ? `${scope}${current.label}已完成，正在处理下一步`
       : current.phase === "tool_failed" ? `${scope}${current.label}未完成，正在处理结果`
       : `正在${scope ? `为${scope}` : ""}${current.label}`
-    : activeRequestId ? "正在处理请求" : runs.length === 1 && runs[0]?.state === "unknown" ? "正在核对原任务" : runs.length ? "后台制作中" : "等待开始";
-  return <section className={`agent-task-progress${compact ? " compact" : ""}`} aria-label="当前进展" data-motion-paused={!visible || disconnected || undefined}>
+    : activeRequestId ? "正在处理请求"
+    : unknownRuns.length === 1 && runs.length === 1 ? "正在核对原任务"
+    : unknownRuns.length > 0 ? `${unknownRuns.length} 项制作结果待核实`
+    : runs.length ? "后台制作中" : "等待开始";
+  return <section className={`agent-task-progress${compact ? " compact" : ""}`} aria-label="当前进展" data-unknown={unknownRuns.length > 0 || undefined} data-motion-paused={!visible || disconnected || undefined}>
     <details className="agent-task-disclosure" key={activeRequestId ?? "production"}>
       <summary className="agent-task-current" aria-label={label} title={label}>
-      {disconnected ? <WifiOff /> : !activeRequestId ? <Clock3 /> : current?.phase === "tool_failed" ? <TriangleAlert /> : <ActivityIndicator label="Agent 正在执行" />}
+      {disconnected ? <WifiOff /> : !activeRequestId ? (unknownRuns.length > 0 ? <TriangleAlert /> : <Clock3 />) : current?.phase === "tool_failed" ? <TriangleAlert /> : <ActivityIndicator label="Agent 正在执行" />}
       <span className="agent-task-heading"><strong role="status">{label}</strong>
         {waiting && !compact && <small>这次响应较慢，可以继续输入，下一条将排队。</small>}
       </span><ChevronDown className="agent-task-chevron" />
@@ -113,13 +125,24 @@ export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, 
     </ol></details> : null}
     {runs.map(run => {
       const completed = run.operations.filter(operation => operation.state === "succeeded").length;
+      const videoOps = run.operations.filter(operation => operation.kind === "video");
+      const playableVideoOps = videoOps.filter(operation => operation.state === "succeeded" && Boolean(operation.media?.blobId)).length;
       const operation = run.operations.find(item => item.state === "running");
       const phase = run.state === "unknown" ? "执行结果待核实" : run.state === "cancel_requested" ? "正在确认停止结果"
         : run.state === "queued" ? "等待制作" : operation ? { video: "正在生成视频", music: "正在生成音乐", image: "正在生成图片", speech: "正在生成配音", render: "正在渲染成片" }[operation.kind] : "制作中";
-      return <div className="agent-task-run" key={run.id}>
-        <button type="button" onClick={() => onOpenRun(run.id)}>{run.title}<ChevronRight /></button><span>{phase}</span>
+      return <div className="agent-task-run" key={run.id} data-state={run.state}>
+        <button type="button" onClick={() => onOpenRun(run.id)}>{run.title}<ChevronRight /></button><span data-state={run.state}>{phase}</span>
+        {videoOps.length > 0 ? <small>已可播放 {playableVideoOps}/{videoOps.length} 镜</small> : null}
         {run.operations.length ? <><progress value={completed} max={run.operations.length} aria-label={`${run.title}已完成步骤`} /><small>{completed}/{run.operations.length} 步骤</small></> : null}
         <small>提交后 {elapsed(run.createdAt, now)}</small>
+        {run.outputRevisions.length > 0 && onOpenArtifact ? <div className="agent-task-run-outputs">
+          {run.outputRevisions.map((ref, index) => {
+            const head = artifacts.find(item => item.id === ref.artifactId);
+            const rev = revisions[`${ref.artifactId}:${ref.revisionId}`];
+            const labelText = head ? `${head.title}${rev ? ` v${rev.revisionNumber}` : ""}` : `已就绪产出 ${index + 1}`;
+            return <button key={`${ref.artifactId}:${ref.revisionId}`} type="button" className="agent-task-output-link" onClick={() => onOpenArtifact(ref.artifactId, ref.revisionId)}>{labelText}</button>;
+          })}
+        </div> : null}
       </div>;
     })}
       </div>
@@ -170,7 +193,7 @@ export const ExecutionRecord = memo(function ExecutionRecord({ message, works = 
   const headline = [...steps].reverse().find(step => step.state === "completed" && step.workId) ?? steps.at(-1);
   const owner = works.find(work => work.id === (headline?.workId ?? message.reviewContext?.workId));
   const summary = headline ? [owner?.title, headline.label, `${steps.length} 项操作`].filter(Boolean).join(" · ") : "执行记录";
-  return <details className="agent-execution-record">
+  return <details className="agent-execution-record" data-result={message.state === "completed" ? (execution.completionReason ?? "unknown") : message.state}>
     <summary aria-label={`查看本轮执行记录：${label}`} aria-description={summary} title={summary}>
       <Icon />
       <span className="agent-execution-summary">{summary}</span><span>{label}</span>{duration ? <time>{duration}</time> : null}<ChevronDown />

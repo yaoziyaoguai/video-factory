@@ -1,0 +1,1598 @@
+#!/usr/bin/env python3
+"""Focused tests for authorized credit-based 1080p Flow video downloads, AT-SPI live recheck, and recovery."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+from scripts import flow_browser_api as api
+from scripts import flow_browser_ui as ui
+from scripts.flow_browser_contract import (
+    VALID_VIDEO_DOWNLOAD_OPTIONS,
+    UiDriverError,
+    UiQueryRequest,
+    UiQuoteRequest,
+    UiQuoteResult,
+    UiSubmitRequest,
+    UiTaskResult,
+)
+from scripts.ultra_media_common import TaskLedger
+
+
+def _menu_item(
+    name: str,
+    *,
+    index: int = 1,
+    text: str | None = None,
+    description: str = "",
+    states: list[str] | None = None,
+    menu_texts: list[str] | None = None,
+    menu_extra_texts: list[str] | None = None,
+    in_menu: bool = True,
+    in_grid: bool = False,
+) -> dict:
+    return {
+        "index": index,
+        "role": "menu item",
+        "name": name,
+        "text": name if text is None else text,
+        "description": description,
+        "in_menu": in_menu,
+        "in_grid": in_grid,
+        "states": ["enabled", "expandable", "focusable", "sensitive", "showing", "visible"]
+        if states is None
+        else states,
+        "menu_texts": [] if menu_texts is None else menu_texts,
+        "menu_extra_texts": [] if menu_extra_texts is None else menu_extra_texts,
+    }
+
+
+def _write_mp4(path: pathlib.Path, duration_s: int, height: int = 1080) -> None:
+    width = 1920 if height == 1080 else 1280
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.which("ffmpeg"):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=navy:s={width}x{height}:r=24:d={duration_s}",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(path),
+            ],
+            check=True,
+        )
+        return
+    path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64)
+
+
+class _FakeAtspiHarness:
+    """In-process fake pyatspi desktop executing the real `_ATSPI_HELPER_SCRIPT`."""
+
+    def __init__(self, *, address_url: str, duration_str: str, balance_text: str | None, menu_items: list):
+        self.action_log: list[tuple[str, str]] = []
+        self._address_url = address_url
+        self._duration_str = duration_str
+        self._balance_text = balance_text
+        self._menu_items = menu_items
+        self._build_tree()
+
+    def _make_node(
+        self,
+        role: str,
+        name: str = "",
+        *,
+        text: str = "",
+        description: str = "",
+        states: list[str] | None = None,
+        attrs: dict[str, str] | None = None,
+        children: list | None = None,
+    ):
+        action_log = self.action_log
+
+        class _StateSet:
+            def __init__(self, vals: list[str]) -> None:
+                self._vals = vals
+
+            def getStates(self) -> list[str]:
+                return list(self._vals)
+
+        class _TextIface:
+            def __init__(self, value: str) -> None:
+                self._value = value
+
+            @property
+            def characterCount(self) -> int:
+                return len(self._value)
+
+            def getText(self, start: int, end: int) -> str:
+                return self._value[start:end]
+
+        class _ActionIface:
+            def __init__(self, label: str) -> None:
+                self._label = label
+                self.nActions = 1
+
+            def getName(self, _idx: int) -> str:
+                return "click"
+
+            def doAction(self, _idx: int) -> bool:
+                action_log.append(("click", self._label))
+                return True
+
+        class _CompIface:
+            def getExtents(self, _coord: int):
+                return types.SimpleNamespace(x=10, y=20, width=160, height=36)
+
+        class _Node:
+            def __init__(self) -> None:
+                self._role = role
+                self.name = name
+                self.text = text
+                self.description = description
+                self._states = list(states or ["showing", "visible"])
+                self._attrs = dict(attrs or {})
+                self._children = list(children or [])
+
+            @property
+            def childCount(self) -> int:
+                return len(self._children)
+
+            def getChildAtIndex(self, idx: int):
+                return self._children[idx]
+
+            def getRoleName(self) -> str:
+                return self._role
+
+            def getState(self):
+                return _StateSet(self._states)
+
+            def getAttributes(self) -> list[str]:
+                return [f"{k}:{v}" for k, v in self._attrs.items()]
+
+            def queryText(self):
+                if not self.text:
+                    raise NotImplementedError
+                return _TextIface(self.text)
+
+            def queryAction(self):
+                return _ActionIface(self.name)
+
+            def queryComponent(self):
+                return _CompIface()
+
+        return _Node()
+
+    def _build_tree(self) -> None:
+        self.address_entry = self._make_node(
+            "entry",
+            "Address and search bar",
+            text=self._address_url,
+            states=["enabled", "sensitive", "showing", "visible"],
+        )
+        self.duration_node = self._make_node("static", self._duration_str)
+        timeline = self._make_node(
+            "section",
+            attrs={"class": "editor-area"},
+            children=[
+                self._make_node("video", "生成的视频", attrs={"tag": "video"}),
+                self._make_node("static", "当前时间："),
+                self._make_node("static", "00:00:00"),
+                self._make_node("static", "总时长："),
+                self.duration_node,
+            ],
+        )
+        self.balance_node = self._make_node("static", self._balance_text or "")
+        self.menu_node = self._make_node("popup menu", children=self._menu_items)
+        doc_children = [timeline, self.menu_node]
+        if self._balance_text is not None:
+            doc_children.insert(0, self.balance_node)
+        self.doc = self._make_node(
+            "document web",
+            "Flow",
+            states=["showing", "visible"],
+            children=doc_children,
+        )
+        self.frame = self._make_node(
+            "frame",
+            "Flow - Chromium",
+            states=["active", "showing", "visible"],
+            children=[self.address_entry, self.doc],
+        )
+        self.app = self._make_node("application", "chromium", children=[self.frame])
+        self.desktop = self._make_node("desktop", "desktop", children=[self.app])
+
+    def run(self, *args: str) -> tuple[int, dict]:
+        fake_pyatspi = types.ModuleType("pyatspi")
+        fake_pyatspi.DESKTOP_COORDS = 0
+        fake_pyatspi.stateToString = lambda s: str(s)
+        fake_pyatspi.Registry = types.SimpleNamespace(getDesktop=lambda _i: self.desktop)
+
+        class _GError(Exception):
+            pass
+
+        fake_gi = types.ModuleType("gi")
+        fake_gi_repo = types.ModuleType("gi.repository")
+        fake_gi_repo.GLib = types.SimpleNamespace(Error=_GError)
+        fake_gi.repository = fake_gi_repo
+
+        ns: dict = {"__name__": "__main__"}
+        buf = io.StringIO()
+        code = compile(ui._ATSPI_HELPER_SCRIPT, "<atspi_helper>", "exec")
+        with (
+            mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi, "gi": fake_gi, "gi.repository": fake_gi_repo}),
+            mock.patch.object(sys, "argv", ["atspi_helper", *args]),
+            redirect_stdout(buf),
+        ):
+            rc = 0
+            try:
+                exec(code, ns)
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else 1
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        return rc, json.loads(lines[-1]) if lines else {}
+
+
+class FlowVideoHdCreditsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state",
+            media_root=self.root / "media",
+            home_override=str(self.root),
+            download_timeout_s=0.35,
+        )
+
+    def test_real_verified_15s_edit_page_option_and_siblings(self) -> None:
+        """Verify exact real-machine 15s edit-page DOM evidence: balance 24135, 1080p 5 credits, 720p & 4K 75 siblings."""
+        self.assertIn("1080p_credits", VALID_VIDEO_DOWNLOAD_OPTIONS)
+
+        orig = _menu_item(
+            "720p 原始尺寸",
+            index=10,
+            states=["enabled", "focusable", "sensitive", "showing", "visible"],
+        )
+        real_hd = _menu_item(
+            "1080p 已高清重塑 · 消耗 5 个点数",
+            index=11,
+            text="1080p 已高清重塑 · 消耗 5 个点数",
+            description="",
+            states=["enabled", "expandable", "focusable", "sensitive", "showing", "visible"],
+        )
+        four_k = _menu_item(
+            "4K 已高清重塑 · 消耗 75 个点数",
+            index=12,
+            text="4K 已高清重塑 · 消耗 75 个点数",
+            description="",
+            states=["enabled", "expandable", "focusable", "sensitive", "showing", "visible"],
+        )
+        controls = [orig, real_hd, four_k]
+
+        # 1) 授权 15s (hdMaxCredits=5) + 实测余额 24135：选中 1080p 并分类为 1080p_credits
+        choice, pending_hd = ui._video_download_options(
+            controls,
+            hd_max_credits=5,
+            model_id="omni-flash-1.2",
+            duration_seconds=15,
+            available_balance=24135,
+        )
+        self.assertIsNotNone(choice)
+        self.assertFalse(pending_hd)
+        self.assertEqual(choice["name"], "1080p 已高清重塑 · 消耗 5 个点数")
+        self.assertEqual(choice["download_option"], "1080p_credits")
+        self.assertEqual(choice["download_pricing"], "explicit_credits")
+        self.assertEqual(choice["download_expected_credits"], 5)
+
+        # 2) 旧请求缺省 hdMaxCredits=None：绝不点击收费 1080p，回退原生 720p
+        legacy_choice, legacy_pending = ui._video_download_options(
+            controls,
+            hd_max_credits=None,
+            model_id="omni-flash-1.2",
+            duration_seconds=15,
+            available_balance=24135,
+        )
+        self.assertIsNotNone(legacy_choice)
+        self.assertFalse(legacy_pending)
+        self.assertEqual(legacy_choice["name"], "720p 原始尺寸")
+        self.assertEqual(legacy_choice["download_option"], "720p_original")
+
+        # 3) 预算不足 (0 / 4) 或可见余额不足 (0 / 4)：均跳过 1080p 并安全回退 720p
+        for budget, bal in ((0, 24135), (4, 24135), (5, 4), (5, 0)):
+            with self.subTest(budget=budget, bal=bal):
+                fallback, pend = ui._video_download_options(
+                    controls,
+                    hd_max_credits=budget,
+                    model_id="omni-flash-1.2",
+                    duration_seconds=15,
+                    available_balance=bal,
+                )
+                self.assertIsNotNone(fallback)
+                self.assertFalse(pend)
+                self.assertEqual(fallback["name"], "720p 原始尺寸")
+                self.assertEqual(fallback["download_option"], "720p_original")
+
+        # 4) 余额恰好等于页面价格 5：允许 1080p_credits
+        exact_choice, _ = ui._video_download_options(
+            controls,
+            hd_max_credits=5,
+            model_id="omni-flash-1.2",
+            duration_seconds=15,
+            available_balance=5,
+        )
+        self.assertEqual(exact_choice["download_option"], "1080p_credits")
+
+        # 5) 4K 即使处于授权 15s 满预算或超标输入，也永不放行；超标预算 (>5 for 15s, >0 for 8s) 同样拒绝收费 1080p
+        for hd_budget, dur in ((5, 15), (6, 15), (100, 15)):
+            self.assertEqual(
+                ui._video_download_options(
+                    [four_k],
+                    hd_max_credits=hd_budget,
+                    model_id="omni-flash-1.2",
+                    duration_seconds=dur,
+                    available_balance=24135,
+                ),
+                (None, False),
+            )
+        for over_budget, dur in ((6, 15), (100, 15), (10**18, 15), (5.0, 15), (1, 8), (5, 8)):
+            with self.subTest(over_budget=over_budget, dur=dur):
+                rej, pend = ui._video_download_options(
+                    controls,
+                    hd_max_credits=over_budget,
+                    model_id="omni-flash-1.2",
+                    duration_seconds=dur,
+                    available_balance=24135,
+                )
+                self.assertEqual(rej["download_option"], "720p_original")
+                self.assertFalse(pend)
+
+        # 6) 真实子节点拆分页结构（含独立中点/英文/子树）同样稳健识别
+        split_variants = [
+            _menu_item(
+                "1080p 已高清重塑 · 消耗 5 个点数",
+                index=11,
+                menu_texts=["1080p 已高清重塑", "·", "消耗 5 个点数"],
+                menu_extra_texts=["1080p 已高清重塑", "·", "消耗 5 个点数"],
+            ),
+            _menu_item(
+                "1080p 已高清重塑 · 消耗 5 个点数",
+                index=11,
+                text="\ufffc",
+                menu_texts=["1080p", "已高清重塑", "· 消耗 5 个点数"],
+                menu_extra_texts=["1080p", "已高清重塑", "· 消耗 5 个点数"],
+            ),
+            _menu_item(
+                "1080p 已高清重塑 · 消耗 5 个点数",
+                index=11,
+                text="\ufffc",
+                menu_texts=["1080p", "已高清重塑 · 消耗 5 个点数"],
+                menu_extra_texts=["1080p", "已高清重塑 · 消耗 5 个点数"],
+            ),
+            _menu_item(
+                "1080p Upscaled · Costs 5 credits",
+                index=11,
+                text="1080p Upscaled · Costs 5 credits",
+            ),
+        ]
+        for variant in split_variants:
+            with self.subTest(variant=variant["name"], menu_texts=variant["menu_texts"]):
+                picked, _ = ui._video_download_options(
+                    [orig, variant, four_k],
+                    hd_max_credits=5,
+                    model_id="omni-flash-1.2",
+                    duration_seconds=15,
+                    available_balance=24135,
+                )
+                self.assertIsNotNone(picked)
+                self.assertEqual(picked["download_option"], "1080p_credits")
+                self.assertEqual(picked["download_expected_credits"], 5)
+
+    def test_inline_atspi_helper_live_recheck_real_edit_page(self) -> None:
+        """Run actual `_ATSPI_HELPER_SCRIPT` snapshot + `act` live recheck on real-shape 15s edit page."""
+        editor_path = "flow.google.com/project/demo15/edit/asset15"
+        editor_url = f"https://{editor_path}"
+        hd_label = "1080p 已高清重塑 · 消耗 5 个点数"
+        orig_label = "720p 原始尺寸"
+        four_k_label = "4K 已高清重塑 · 消耗 75 个点数"
+
+        harness = _FakeAtspiHarness(
+            address_url=editor_url,
+            duration_str="00:15:00",
+            balance_text="24,135 个 Google Flow 点数",
+            menu_items=[],
+        )
+        orig_acc = harness._make_node(
+            "menu item",
+            orig_label,
+            text=orig_label,
+            description="",
+            states=["enabled", "focusable", "sensitive", "showing", "visible"],
+        )
+        hd_acc = harness._make_node(
+            "menu item",
+            hd_label,
+            text=hd_label,
+            description="",
+            states=["enabled", "expandable", "focusable", "sensitive", "showing", "visible"],
+        )
+        four_k_acc = harness._make_node(
+            "menu item",
+            four_k_label,
+            text=four_k_label,
+            description="",
+            states=["enabled", "expandable", "focusable", "sensitive", "showing", "visible"],
+        )
+        harness.menu_node._children = [orig_acc, hd_acc, four_k_acc]
+
+        rc, snap = harness.run("snapshot")
+        self.assertEqual(rc, 0)
+        self.assertTrue(snap["ok"])
+        self.assertEqual(snap["video_duration_seconds"], 15)
+        self.assertEqual(ui._extract_observed_balance(snap), 24135)
+        menu_ctrls = [c for c in snap["controls"] if c.get("in_menu")]
+        self.assertEqual([c["name"] for c in menu_ctrls], [orig_label, hd_label, four_k_label])
+        self.assertIn("expandable", menu_ctrls[1]["states"])
+        orig_idx = str(menu_ctrls[0]["index"])
+        hd_idx = str(menu_ctrls[1]["index"])
+        four_k_idx = str(menu_ctrls[2]["index"])
+
+        # 1) 旧 8 参调用（无授权策略）：拒点收费 1080p，允许 720p
+        harness.action_log.clear()
+        _, res_legacy_hd = harness.run("act", hd_idx, "click", "menu item", hd_label, editor_path, "15")
+        self.assertFalse(res_legacy_hd["do_action"])
+        self.assertIs(res_legacy_hd["action_attempted"], False)
+        self.assertEqual(harness.action_log, [])
+
+        _, res_legacy_720 = harness.run("act", orig_idx, "click", "menu item", orig_label, editor_path, "15")
+        self.assertTrue(res_legacy_720["do_action"])
+        self.assertIs(res_legacy_720["action_attempted"], True)
+        self.assertEqual(harness.action_log, [("click", orig_label)])
+
+        # 2) 授权 9 参完整策略调用：现场复核通过并点击 1080p
+        full_policy = json.dumps(
+            {
+                "hd_max_credits": 5,
+                "model_id": "omni-flash-1.2",
+                "duration_seconds": 15,
+                "available_balance": 24135,
+                "download_option": "1080p_credits",
+                "expected_credits": 5,
+            },
+            separators=(",", ":"),
+        )
+        harness.action_log.clear()
+        _, res_auth_hd = harness.run("act", hd_idx, "click", "menu item", hd_label, editor_path, "15", full_policy)
+        self.assertTrue(res_auth_hd["do_action"])
+        self.assertIs(res_auth_hd["action_attempted"], True)
+        self.assertEqual(harness.action_log, [("click", hd_label)])
+
+        # 3) 隔离脚本精简策略（省略可选字段）也能安全现场复核并点击 1080p
+        minimal_policy = json.dumps({"hd_max_credits": 5, "model_id": "omni-flash-1.2"}, separators=(",", ":"))
+        harness.action_log.clear()
+        _, res_min_hd = harness.run("act", hd_idx, "click", "menu item", hd_label, editor_path, "15", minimal_policy)
+        self.assertTrue(res_min_hd["do_action"])
+        self.assertEqual(harness.action_log, [("click", hd_label)])
+
+        # 4) 4K 即使给满预算或超标预算也绝对拒点；超标 hd_max_credits (6 / 100 / 浮点) 同样拒点 1080p
+        for bad_4k_policy in (
+            json.dumps({"hd_max_credits": 5, "model_id": "omni-flash-1.2"}, separators=(",", ":")),
+            json.dumps({"hd_max_credits": 100, "model_id": "omni-flash-1.2"}, separators=(",", ":")),
+        ):
+            harness.action_log.clear()
+            _, res_4k = harness.run("act", four_k_idx, "click", "menu item", four_k_label, editor_path, "15", bad_4k_policy)
+            self.assertFalse(res_4k["do_action"])
+            self.assertIs(res_4k["action_attempted"], False)
+            self.assertEqual(harness.action_log, [])
+
+        # 5) 现场 DOM 突变（涨价 / 货币 / 现场余额跌破 5 / 预期分类漂移 / 时长不符 / 非法策略）：零误点
+        # 5a 价格涨到 8 点（>5）
+        with mock.patch.object(hd_acc, "name", "1080p 已高清重塑 · 消耗 8 个点数"), mock.patch.object(
+            hd_acc, "text", "1080p 已高清重塑 · 消耗 8 个点数"
+        ):
+            harness.action_log.clear()
+            _, res_jump = harness.run(
+                "act", hd_idx, "click", "menu item", "1080p 已高清重塑 · 消耗 8 个点数", editor_path, "15", full_policy
+            )
+            self.assertFalse(res_jump["do_action"])
+            self.assertIs(res_jump["action_attempted"], False)
+            self.assertEqual(harness.action_log, [])
+
+        # 5b 现场余额跌到 3（即使策略仍带 24135）
+        with mock.patch.object(harness.balance_node, "name", "3 个 Google Flow 点数"):
+            harness.action_log.clear()
+            _, res_low_bal = harness.run("act", hd_idx, "click", "menu item", hd_label, editor_path, "15", full_policy)
+            self.assertFalse(res_low_bal["do_action"])
+            self.assertIs(res_low_bal["action_attempted"], False)
+            self.assertEqual(harness.action_log, [])
+
+        # 5c 预期免费却变成收费（download_option / expected_credits 不匹配）
+        expect_free_policy = json.dumps(
+            {
+                "hd_max_credits": 5,
+                "model_id": "omni-flash-1.2",
+                "duration_seconds": 15,
+                "download_option": "1080p_zero_credits",
+                "expected_credits": 0,
+            },
+            separators=(",", ":"),
+        )
+        harness.action_log.clear()
+        _, res_drift = harness.run("act", hd_idx, "click", "menu item", hd_label, editor_path, "15", expect_free_policy)
+        self.assertFalse(res_drift["do_action"])
+        self.assertIs(res_drift["action_attempted"], False)
+        self.assertEqual(harness.action_log, [])
+
+        # 5d 现金/恶意策略 JSON / 超出时长上限 (6, 100, 10**18, 5.0) / 8s>0 / 时长篡改
+        for bad_dur, bad_policy in (
+            ("8", full_policy),
+            ("15", "not-json"),
+            ("15", json.dumps({"hd_max_credits": True, "model_id": "omni-flash-1.2"})),
+            ("15", json.dumps({"hd_max_credits": -1, "model_id": "omni-flash-1.2"})),
+            ("15", json.dumps({"hd_max_credits": 6, "model_id": "omni-flash-1.2"})),
+            ("15", json.dumps({"hd_max_credits": 100, "model_id": "omni-flash-1.2"})),
+            ("15", json.dumps({"hd_max_credits": 10**18, "model_id": "omni-flash-1.2"})),
+            ("15", json.dumps({"hd_max_credits": 5.0, "model_id": "omni-flash-1.2"})),
+            ("15", json.dumps({"hd_max_credits": 5, "unexpected": 1})),
+        ):
+            with self.subTest(bad_dur=bad_dur, bad_policy=bad_policy):
+                harness.action_log.clear()
+                _, bad_res = harness.run("act", hd_idx, "click", "menu item", hd_label, editor_path, bad_dur, bad_policy)
+                self.assertFalse(bad_res["do_action"])
+                self.assertIs(bad_res["action_attempted"], False)
+                self.assertEqual(harness.action_log, [])
+
+        # 5e 8s 片段传入 hd_max_credits=1（超出 8s 上限 0）必须拒点
+        with mock.patch.object(harness.duration_node, "name", "00:08:00"):
+            p_8_over = json.dumps({"hd_max_credits": 1, "model_id": "omni-flash-1.2", "duration_seconds": 8})
+            harness.action_log.clear()
+            _, r_8_over = harness.run("act", hd_idx, "click", "menu item", hd_label, editor_path, "8", p_8_over)
+            self.assertFalse(r_8_over["do_action"])
+            self.assertIs(r_8_over["action_attempted"], False)
+            self.assertEqual(harness.action_log, [])
+
+        # 6) 裸标准 1080p 项（无显示价格）：仅在已知型号+时长+授权+干净子树时放行，夹带不明/货币/超价子节点即拒
+        bare_label = "1080p 已高清重塑"
+        with mock.patch.object(hd_acc, "name", bare_label), mock.patch.object(hd_acc, "text", bare_label):
+            # 6a 旧请求（无策略）：拒点
+            harness.action_log.clear()
+            _, r_bare_legacy = harness.run("act", hd_idx, "click", "menu item", bare_label, editor_path, "15")
+            self.assertFalse(r_bare_legacy["do_action"])
+            self.assertEqual(harness.action_log, [])
+
+            # 6b 15s + hd_max_credits=0（估算 5 > 0）：拒点
+            p_zero = json.dumps({"hd_max_credits": 0, "model_id": "omni-flash-1.2", "duration_seconds": 15})
+            harness.action_log.clear()
+            _, r_bare_15_zero = harness.run("act", hd_idx, "click", "menu item", bare_label, editor_path, "15", p_zero)
+            self.assertFalse(r_bare_15_zero["do_action"])
+            self.assertEqual(harness.action_log, [])
+
+            # 6c 15s + hd_max_credits=5：放行
+            p_15 = json.dumps(
+                {
+                    "hd_max_credits": 5,
+                    "model_id": "omni-flash-1.2",
+                    "duration_seconds": 15,
+                    "download_option": "1080p_credits",
+                    "expected_credits": 5,
+                }
+            )
+            harness.action_log.clear()
+            _, r_bare_15_ok = harness.run("act", hd_idx, "click", "menu item", bare_label, editor_path, "15", p_15)
+            self.assertTrue(r_bare_15_ok["do_action"])
+            self.assertEqual(harness.action_log, [("click", bare_label)])
+
+            # 6d 8s + hd_max_credits=0（估算 0 <= 0）：放行
+            with mock.patch.object(harness.duration_node, "name", "00:08:00"):
+                p_8 = json.dumps({"hd_max_credits": 0, "model_id": "omni-flash-1.2", "duration_seconds": 8})
+                harness.action_log.clear()
+                _, r_bare_8_ok = harness.run("act", hd_idx, "click", "menu item", bare_label, editor_path, "8", p_8)
+                self.assertTrue(r_bare_8_ok["do_action"])
+                self.assertEqual(harness.action_log, [("click", bare_label)])
+
+            # 6e 裸项子树夹带 $5 或 10 点：立即拒点
+            for hidden_child in ("$5", "消耗 10 个点数", "免费试用"):
+                with mock.patch.object(hd_acc, "_children", [harness._make_node("static", hidden_child)]):
+                    harness.action_log.clear()
+                    _, r_hidden = harness.run("act", hd_idx, "click", "menu item", bare_label, editor_path, "15", p_15)
+                    self.assertFalse(r_hidden["do_action"])
+                    self.assertIs(r_hidden["action_attempted"], False)
+                    self.assertEqual(harness.action_log, [])
+
+    def test_hd_option_policy_free_bare_budget_balance_and_forbidden_matrix(self) -> None:
+        """Cover free-path preservation, page-price-over-estimate precedence, bare constraints, and forbidden subtrees."""
+        orig = _menu_item("720p 原始尺寸", index=1)
+        four_k = _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=3)
+
+        # 1) 保留原免费路径：即使传了 hd_max_credits=5，明确 0 点/免费/已含 仍保持原免费分类且 expected_credits=0
+        for free_item, expected_code in (
+            (_menu_item("1080p 已高清重塑 · 0 点", index=2), "1080p_zero_credits"),
+            (_menu_item("1080p Upscaled · 0 credits", index=2), "1080p_zero_credits"),
+            (_menu_item("1080p 已高清重塑 (免费)", index=2), "1080p_free"),
+            (_menu_item("1080p 已高清重塑", index=2, description="已包含"), "1080p_included"),
+        ):
+            with self.subTest(free_item=free_item["name"], expected_code=expected_code):
+                for hd_budget in (None, 0, 5):
+                    choice, _ = ui._video_download_options(
+                        [orig, free_item, four_k],
+                        hd_max_credits=hd_budget,
+                        model_id="omni-flash-1.2",
+                        duration_seconds=15,
+                        available_balance=0,
+                    )
+                    self.assertIsNotNone(choice)
+                    self.assertEqual(choice["download_option"], expected_code)
+                    self.assertEqual(choice["download_expected_credits"], 0)
+
+        # 2) 页面明确正价优先于官方估算
+        # 2a 15s 预算 5，但页面标 8 点 -> 跳过（不得按估算 5 放行）
+        c_over, _ = ui._video_download_options(
+            [orig, _menu_item("1080p 已高清重塑 · 消耗 8 个点数", index=2)],
+            hd_max_credits=5,
+            model_id="omni-flash-1.2",
+            duration_seconds=15,
+            available_balance=24135,
+        )
+        self.assertEqual(c_over["download_option"], "720p_original")
+
+        # 2b 15s 预算 3，但页面标 3 点 -> 按页面明确正价放行
+        c_lower, _ = ui._video_download_options(
+            [orig, _menu_item("1080p 已高清重塑 · 消耗 3 个点数", index=2)],
+            hd_max_credits=3,
+            model_id="omni-flash-1.2",
+            duration_seconds=15,
+            available_balance=24135,
+        )
+        self.assertEqual(c_lower["download_option"], "1080p_credits")
+        self.assertEqual(c_lower["download_expected_credits"], 3)
+
+        # 2c 8s 预算 0，页面标 1 点 -> 跳过；裸项 -> 按官方估算 0 放行
+        c_8_paid, _ = ui._video_download_options(
+            [orig, _menu_item("1080p 已高清重塑 · 消耗 1 个点数", index=2)],
+            hd_max_credits=0,
+            model_id="omni-flash-1.2",
+            duration_seconds=8,
+            available_balance=24135,
+        )
+        self.assertEqual(c_8_paid["download_option"], "720p_original")
+
+        c_8_bare, _ = ui._video_download_options(
+            [orig, _menu_item("1080p 已高清重塑", index=2)],
+            hd_max_credits=0,
+            model_id="omni-flash-1.2",
+            duration_seconds=8,
+            available_balance=24135,
+        )
+        self.assertEqual(c_8_bare["download_option"], "1080p_credits")
+        self.assertEqual(c_8_bare["download_expected_credits"], 0)
+
+        # 2d 裸标准项在未知型号/未知时长/预算不足时一律跳过
+        bare = _menu_item("1080p 已高清重塑", index=2)
+        for model_id, dur, budget in (
+            (None, 15, 5),
+            ("unknown-model", 15, 5),
+            ("omni-flash-1.2", None, 5),
+            ("omni-flash-1.2", 12, 5),
+            ("omni-flash-1.2", 15, 4),
+            ("omni-flash-1.2", 15, None),
+        ):
+            with self.subTest(bare_rejected=(model_id, dur, budget)):
+                c_rej, _ = ui._video_download_options(
+                    [orig, bare],
+                    hd_max_credits=budget,
+                    model_id=model_id,
+                    duration_seconds=dur,
+                    available_balance=24135,
+                )
+                self.assertEqual(c_rej["download_option"], "720p_original")
+
+        # 3) 现金/货币/购买/订阅/4K/小数/矛盾/隐匿 extra 子树：即使授权 hd_max_credits=100 也全部跳过
+        forbidden_items = [
+            _menu_item("1080p 已高清重塑 · $5", index=2),
+            _menu_item("1080p 已高清重塑 · ¥5", index=2),
+            _menu_item("1080p 已高清重塑 · 5元", index=2),
+            _menu_item("1080p 已高清重塑", index=2, description="人民币 5 元"),
+            _menu_item("1080p Upscaled", index=2, description="5 USD"),
+            _menu_item("1080p Upscaled", index=2, description="5 EUR"),
+            _menu_item("1080p 已高清重塑", index=2, description="购买套餐"),
+            _menu_item("1080p 已高清重塑", index=2, description="充值点数"),
+            _menu_item("1080p Upscaled", index=2, description="Subscribe to Pro"),
+            _menu_item("1080p Upscaled", index=2, description="Upgrade"),
+            _menu_item("1080p 已高清重塑", index=2, description="免费试用"),
+            _menu_item("1080p 已高清重塑", index=2, description="5.5 点"),
+            _menu_item("1080p 已高清重塑", index=2, description="-5 点"),
+            _menu_item("1080p 已高清重塑", index=2, menu_texts=["1080p", "已高清重塑", "5 点", "10 点"]),
+            _menu_item("1080p 已高清重塑", index=2, menu_texts=["1080p", "已高清重塑", "免费", "5 点"]),
+            _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=2, menu_extra_texts=["消耗 10 个点数"]),
+            _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=2, menu_extra_texts=["$5"]),
+            _menu_item("1080p 已高清重塑", index=2, menu_extra_texts=["5 credits"]),
+            _menu_item("1080p 已高清重塑", index=2, menu_extra_texts=["0 点"]),
+            _menu_item("1080p 已高清重塑", index=2, menu_extra_texts=["·"]),
+            _menu_item("1080p 已高清重塑", index=2, menu_extra_texts=["需额外付费"]),
+        ]
+        for bad in forbidden_items:
+            with self.subTest(forbidden=bad):
+                picked, pend = ui._video_download_options(
+                    [orig, bad, four_k],
+                    hd_max_credits=5,
+                    model_id="omni-flash-1.2",
+                    duration_seconds=15,
+                    available_balance=24135,
+                )
+                self.assertIsNotNone(picked)
+                self.assertEqual(picked["download_option"], "720p_original")
+                self.assertFalse(pend)
+
+        # 4) 重复 1080p 项：存在歧义，回退 720p
+        dup_choice, dup_pend = ui._video_download_options(
+            [
+                orig,
+                _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=2),
+                _menu_item("1080p Upscaled · 5 credits", index=4),
+            ],
+            hd_max_credits=5,
+            model_id="omni-flash-1.2",
+            duration_seconds=15,
+            available_balance=24135,
+        )
+        self.assertEqual(dup_choice["download_option"], "720p_original")
+        self.assertFalse(dup_pend)
+
+        # 5) 禁用态合规 1080p 触发 pending_hd=True；禁用态超预算 1080p 不触发 pending_hd
+        disabled_ok = _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=2, states=["showing", "visible"])
+        c_dis_ok, pend_ok = ui._video_download_options(
+            [orig, disabled_ok],
+            hd_max_credits=5,
+            model_id="omni-flash-1.2",
+            duration_seconds=15,
+            available_balance=24135,
+        )
+        self.assertEqual(c_dis_ok["download_option"], "720p_original")
+        self.assertTrue(pend_ok)
+
+        disabled_over = _menu_item("1080p 已高清重塑 · 消耗 10 个点数", index=2, states=["showing", "visible"])
+        c_dis_over, pend_over = ui._video_download_options(
+            [orig, disabled_over],
+            hd_max_credits=5,
+            model_id="omni-flash-1.2",
+            duration_seconds=15,
+            available_balance=24135,
+        )
+        self.assertEqual(c_dis_over["download_option"], "720p_original")
+        self.assertFalse(pend_over)
+
+    def test_api_hd_max_credits_validation_digest_and_passthrough(self) -> None:
+        """Verify FlowBrowserApiService validates hdMaxCredits, signs inputDigest, preserves legacy, and passes 1080p_credits."""
+        ledger = TaskLedger(self.root / "api" / "tasks.db")
+        media_root = self.root / "api" / "media"
+        seen_quote_params: list[dict] = []
+        seen_submit_params: list[dict] = []
+        seen_query_params: list[dict] = []
+
+        class _StubDriver:
+            def quote(self, req: UiQuoteRequest) -> UiQuoteResult:
+                seen_quote_params.append(dict(req.parameters))
+                return UiQuoteResult(
+                    channel=req.channel,
+                    credits=60 if req.parameters.get("durationSeconds") == 15 else 24,
+                    unit="flow_video_credits",
+                    output_count=1,
+                    parameters=dict(req.parameters),
+                    observed_balance=24195,
+                )
+
+            def submit(self, req: UiSubmitRequest) -> UiTaskResult:
+                seen_submit_params.append(dict(req.parameters))
+                return UiTaskResult(
+                    state="submitted",
+                    task_id="tile-demo-1",
+                    credits_quoted=60 if req.parameters.get("durationSeconds") == 15 else 24,
+                    observed_balance_before=24195,
+                    not_submitted=False,
+                )
+
+            def query(self, req: UiQueryRequest) -> UiTaskResult:
+                seen_query_params.append(dict(req.parameters))
+                dur = int(req.parameters.get("durationSeconds", 15))
+                has_hd = "hdMaxCredits" in req.parameters
+                out_file = req.output_dir / f"receipt_{req.attempt_id}.mp4"
+                _write_mp4(out_file, dur, height=1080 if has_hd else 720)
+                return UiTaskResult(
+                    state="succeeded",
+                    task_id="tile-demo-1",
+                    credits_quoted=60 if dur == 15 else 24,
+                    observed_balance_before=24195,
+                    download_balance_before=24135,
+                    observed_balance_after=24130 if has_hd else 24135,
+                    download_option="1080p_credits" if has_hd else "720p_original",
+                    media_path=out_file,
+                    content_type="video/mp4",
+                    not_submitted=False,
+                )
+
+            def cancel(self, _req):
+                raise AssertionError("cancel unused")
+
+        svc = api.FlowBrowserApiService(ledger=ledger, driver=_StubDriver(), media_root=media_root)
+        base_params = {
+            "durationSeconds": 15,
+            "aspectRatio": "16:9",
+            "resolution": "720p",
+            "audioMode": "native",
+        }
+
+        # 1) 旧请求缺省 hdMaxCredits：inputDigest 保持原样，不注入 hdMaxCredits
+        st, legacy_quote = svc.handle_quote(
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "Raindrops gliding across studio glass",
+                "outputCount": 1,
+                "parameters": dict(base_params),
+            }
+        )
+        self.assertEqual(st, 200)
+        self.assertNotIn("hdMaxCredits", legacy_quote["parameters"])
+        expected_legacy_digest = api.compute_input_digest(
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt="Raindrops gliding across studio glass",
+            parameters={**base_params, "modelId": "omni-flash-1.2", "outputCount": 1},
+        )
+        # 2) 新 15s 请求带 hdMaxCredits=5（严格 int），签入不同 inputDigest
+        st, hd_quote = svc.handle_quote(
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "Raindrops gliding across studio glass",
+                "outputCount": 1,
+                "parameters": {**base_params, "hdMaxCredits": 5},
+            }
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hd_quote["parameters"]["hdMaxCredits"], 5)
+        self.assertIs(type(hd_quote["parameters"]["hdMaxCredits"]), int)
+        hd_digest = api.compute_input_digest(
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt="Raindrops gliding across studio glass",
+            parameters={**base_params, "hdMaxCredits": 5, "modelId": "omni-flash-1.2", "outputCount": 1},
+        )
+        self.assertNotEqual(expected_legacy_digest, hd_digest)
+
+        # 3) 8s 请求带 hdMaxCredits=0 合法通过；15s 带 0..5 全部合法通过
+        for dur, valid_hd in ((8, 0), (15, 0), (15, 3), (15, 5)):
+            with self.subTest(dur=dur, valid_hd=valid_hd):
+                st_ok, q_ok = svc.handle_quote(
+                    {
+                        "channel": "flow_video",
+                        "modelId": "omni-flash-1.2",
+                        "prompt": "Calm paper lantern swaying",
+                        "outputCount": 1,
+                        "parameters": {**base_params, "durationSeconds": dur, "hdMaxCredits": valid_hd},
+                    }
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(q_ok["parameters"]["hdMaxCredits"], valid_hd)
+
+        # 4) 提交时篡改或删去 hdMaxCredits -> 422 QUOTE_MISMATCH，绝不提交
+        for tampered in ({**base_params, "hdMaxCredits": 4}, dict(base_params)):
+            with self.subTest(tampered=tampered):
+                with self.assertRaises(api.ApiHttpError) as err:
+                    svc.handle_create_task(
+                        {
+                            "attemptId": "att-tamper-1",
+                            "channel": "flow_video",
+                            "unit": "flow_video_credits",
+                            "modelId": "omni-flash-1.2",
+                            "prompt": "Raindrops gliding across studio glass",
+                            "quoteId": hd_quote["quoteId"],
+                            "maxCredits": 60,
+                            "outputCount": 1,
+                            "parameters": tampered,
+                        }
+                    )
+                self.assertEqual((err.exception.status, err.exception.code, err.exception.not_submitted), (422, "QUOTE_MISMATCH", True))
+        self.assertEqual(seen_submit_params, [])
+
+        # 5) 一致参数提交 + 轮询交付 1080p_credits，不猜测 creditsSpent
+        st_sub, sub_payload = svc.handle_create_task(
+            {
+                "attemptId": "att-hd-15s",
+                "channel": "flow_video",
+                "unit": "flow_video_credits",
+                "modelId": "omni-flash-1.2",
+                "prompt": "Raindrops gliding across studio glass",
+                "quoteId": hd_quote["quoteId"],
+                "maxCredits": 60,
+                "outputCount": 1,
+                "parameters": {**base_params, "hdMaxCredits": 5},
+            }
+        )
+        self.assertEqual(st_sub, 202)
+        self.assertEqual(sub_payload["state"], "submitted")
+        self.assertEqual(seen_submit_params[-1]["hdMaxCredits"], 5)
+
+        st_get, get_payload = svc.handle_get_task("att-hd-15s")
+        self.assertEqual(st_get, 200)
+        self.assertEqual(get_payload["state"], "succeeded")
+        self.assertEqual(get_payload["downloadOption"], "1080p_credits")
+        self.assertEqual(get_payload["downloadBalanceBefore"], 24135)
+        self.assertEqual(get_payload["observedBalanceAfter"], 24130)
+        self.assertEqual(get_payload["observedBalanceDelta"], -65)
+        self.assertNotIn("creditsSpent", get_payload)
+        self.assertEqual(seen_query_params[-1]["hdMaxCredits"], 5)
+
+        # 6) 非法 hdMaxCredits 全部 400 INVALID_INPUT（15s 严格 0..5，8s 严格 0，拒绝浮点/布尔/NaN/超大数/音乐）
+        for dur, bad_hd in (
+            (15, -1),
+            (15, 6),
+            (15, 100),
+            (15, 10**18),
+            (15, 5.0),
+            (15, 5.0000000001),
+            (15, 2.5),
+            (15, True),
+            (15, False),
+            (15, "5"),
+            (15, None),
+            (15, float("nan")),
+            (15, float("inf")),
+            (8, 1),
+            (8, 5),
+            (8, 0.0),
+            (8, -1),
+            (8, False),
+        ):
+            with self.subTest(dur=dur, bad_hd=bad_hd):
+                with self.assertRaises(api.ApiHttpError) as err:
+                    svc.handle_quote(
+                        {
+                            "channel": "flow_video",
+                            "modelId": "omni-flash-1.2",
+                            "prompt": "Raindrops gliding across studio glass",
+                            "outputCount": 1,
+                            "parameters": {**base_params, "durationSeconds": dur, "hdMaxCredits": bad_hd},
+                        }
+                    )
+                self.assertEqual((err.exception.status, err.exception.code, err.exception.not_submitted), (400, "INVALID_INPUT", True))
+
+        # 7) flow_music 传任何 hdMaxCredits 必须 400 INVALID_INPUT（且驱动直调也拒绝）
+        for bad_music_hd in (0, 5, None):
+            with self.subTest(bad_music_hd=bad_music_hd):
+                with self.assertRaises(api.ApiHttpError) as err_m:
+                    svc.handle_quote(
+                        {
+                            "channel": "flow_music",
+                            "modelId": "flow-lyria",
+                            "prompt": "Warm acoustic guitar morning motif",
+                            "outputCount": 1,
+                            "parameters": {"format": "mp3", "hdMaxCredits": bad_music_hd},
+                        }
+                    )
+                self.assertEqual((err_m.exception.status, err_m.exception.code, err_m.exception.not_submitted), (400, "INVALID_INPUT", True))
+                with self.assertRaises(UiDriverError) as err_drv:
+                    self.driver.quote(
+                        UiQuoteRequest(
+                            channel="flow_music",
+                            model_id="flow-lyria",
+                            prompt="Warm acoustic guitar morning motif",
+                            output_count=1,
+                            parameters={"format": "mp3", "hdMaxCredits": bad_music_hd},
+                        )
+                    )
+                self.assertEqual((err_drv.exception.code, err_drv.exception.not_submitted), ("INVALID_INPUT", True))
+
+    def test_driver_hd_credits_pending_recovery_isolation_fallback_and_no_reentry(self) -> None:
+        """Verify click-before-record, timeout resume without double-click, late-file isolation, safe fallback, and tamper blocks."""
+        prompt1 = "Sunlit mountain stream gliding over granite rocks"
+        bound1 = "tile-" + hashlib.sha256(prompt1.encode()).hexdigest()[:16] + "-1"
+        editor1 = "flow.google.com/project/stream/edit/asset15"
+
+        orig = _menu_item("720p 原始尺寸", index=10, states=["enabled", "focusable", "sensitive", "showing", "visible"])
+        real_hd = _menu_item(
+            "1080p 已高清重塑 · 消耗 5 个点数",
+            index=11,
+            text="1080p 已高清重塑 · 消耗 5 个点数",
+            description="",
+            states=["enabled", "expandable", "focusable", "sensitive", "showing", "visible"],
+        )
+        four_k = _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12)
+        menu_snap = {
+            "address_url": f"https://{editor1}",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["24,135 个 Google Flow 点数"],
+            "history_texts": [prompt1],
+            "video_duration_seconds": 15,
+            "controls": [orig, real_hd, four_k],
+            "cards": [],
+        }
+
+        meta1 = {
+            "attempt_id": "hd-att-1",
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "submitted": True,
+            "project_id": "stream",
+            "verified_asset_id": "asset15",
+            "verified_tile_id": "tile-stream-1",
+            "duration_seconds": 15,
+            "hd_max_credits": 5,
+            "task_id": bound1,
+            "expected_tile_id": bound1,
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": [],
+            "credits_quoted": 60,
+            "observed_balance_before": 24195,
+        }
+        self.driver._save_attempt_meta("hd-att-1", dict(meta1))
+        req1 = UiQueryRequest(
+            attempt_id="hd-att-1",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=bound1,
+            output_dir=self.driver._media_root / "hd-att-1" / "raw",
+            meta={},
+            prompt=prompt1,
+        )
+
+        # 1) 点击前落盘 pending + 传递 9 参策略 + 下载超时不清空 pending
+        seen_atspi_calls: list[tuple[str, ...]] = []
+        pending_existed_before_click: list[bool] = []
+
+        def fake_atspi(*args: str, not_submitted: bool, timeout_s=None) -> dict:
+            seen_atspi_calls.append(args)
+            pending_existed_before_click.append(self.driver._pending_video_path.is_file())
+            if args and args[0] == "act":
+                return {"ok": True, "do_action": True, "action_attempted": True, "bbox": [10, 20, 160, 36]}
+            return menu_snap
+
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=menu_snap),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+            mock.patch.object(self.driver, "_snapshot", return_value=menu_snap),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            with self.assertRaises(UiDriverError) as err_timeout:
+                self.driver.query(req1)
+        self.assertEqual((err_timeout.exception.code, err_timeout.exception.not_submitted), ("MEDIA_UNAVAILABLE", False))
+        self.assertTrue(pending_existed_before_click and pending_existed_before_click[0])
+        self.assertTrue(self.driver._pending_video_path.is_file())
+        self.assertEqual(len(seen_atspi_calls), 1)
+        self.assertEqual(len(seen_atspi_calls[0]), 8)  # act + 7 args (9 argv total including script)
+        policy_sent = json.loads(seen_atspi_calls[0][7])
+        self.assertEqual(
+            policy_sent,
+            {
+                "hd_max_credits": 5,
+                "model_id": "omni-flash-1.2",
+                "duration_seconds": 15,
+                "download_option": "1080p_credits",
+                "available_balance": 24135,
+                "expected_credits": 5,
+            },
+        )
+        pending_on_disk = json.loads(self.driver._pending_video_path.read_text(encoding="utf-8"))
+        self.assertEqual(pending_on_disk["attempt_id"], "hd-att-1")
+        self.assertEqual(pending_on_disk["download_option"]["code"], "1080p_credits")
+        self.assertEqual(pending_on_disk["download_option"]["hd_max_credits"], 5)
+        self.assertEqual(pending_on_disk["download_option"]["expected_credits"], 5)
+        self.assertEqual(pending_on_disk["download_balance_before"], 24135)
+
+        # 2) 其他任务在 pending 期间轮询：绝对阻止且不能抢走迟到文件
+        prompt2 = "Autumn leaves drifting over quiet courtyard"
+        bound2 = "tile-" + hashlib.sha256(prompt2.encode()).hexdigest()[:16] + "-1"
+        editor2 = "flow.google.com/project/stream/edit/asset16"
+        meta2 = {
+            **meta1,
+            "attempt_id": "hd-att-2",
+            "verified_asset_id": "asset16",
+            "verified_tile_id": "tile-stream-2",
+            "task_id": bound2,
+            "expected_tile_id": bound2,
+        }
+        self.driver._save_attempt_meta("hd-att-2", dict(meta2))
+        req2 = UiQueryRequest(
+            attempt_id="hd-att-2",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=bound2,
+            output_dir=self.driver._media_root / "hd-att-2" / "raw",
+            meta={},
+            prompt=prompt2,
+        )
+        late_file = self.driver._browser_downloads_dir / "stream_1080p.mp4"
+        _write_mp4(late_file, 15, height=1080)
+        menu_snap2 = {**menu_snap, "address_url": f"https://{editor2}", "history_texts": [prompt2]}
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=menu_snap2),
+            mock.patch.object(self.driver, "_click_control") as click_other,
+        ):
+            with self.assertRaises(UiDriverError) as err_other:
+                self.driver.query(req2)
+        self.assertEqual(err_other.exception.code, "MEDIA_UNAVAILABLE")
+        click_other.assert_not_called()
+        self.assertTrue(late_file.is_file())
+
+        # 3) 原任务再次轮询：直接沿用 pending 认领迟到的 1080p 文件，零二次点击
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=menu_snap),
+            mock.patch.object(self.driver, "_click_control") as click_resume,
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=menu_snap),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(24130, menu_snap)),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_resumed = self.driver.query(req1)
+        click_resume.assert_not_called()
+        self.assertEqual(res_resumed.state, "succeeded")
+        self.assertEqual(res_resumed.download_option, "1080p_credits")
+        self.assertEqual(res_resumed.download_balance_before, 24135)
+        self.assertIsNone(res_resumed.credits_spent)
+        self.assertFalse(self.driver._pending_video_path.exists())
+        saved1 = self.driver._load_attempt_meta("hd-att-1")
+        self.assertEqual(saved1["download_option"]["code"], "1080p_credits")
+        self.assertEqual(saved1["download_option"]["hd_max_credits"], 5)
+        self.assertEqual(saved1["download_option"]["expected_credits"], 5)
+        if shutil.which("ffprobe"):
+            self.assertEqual(saved1["download_facts"], {"width": 1920, "height": 1080, "duration_ms": 15000})
+
+        # 4) 已落盘永不重进；若暂存文件被删，也绝不重新点击下载
+        with mock.patch.object(self.driver, "_navigate_to_channel", side_effect=AssertionError("no browser")):
+            cached = self.driver.query(req1)
+        self.assertEqual((cached.state, cached.download_option, cached.download_balance_before), ("succeeded", "1080p_credits", 24135))
+
+        pathlib.Path(saved1["staged_media_path"]).unlink()
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=menu_snap),
+            mock.patch.object(self.driver, "_click_control") as click_deleted,
+        ):
+            with self.assertRaises(UiDriverError) as err_deleted:
+                self.driver.query(req1)
+        self.assertEqual(err_deleted.exception.code, "MEDIA_UNAVAILABLE")
+        click_deleted.assert_not_called()
+
+        # 5) 现场复核拒点（action_attempted=False）：安全释放 pending，下一轮回退原生 720p
+        prompt3 = "Soft harbor fog clearing over wooden pier"
+        bound3 = "tile-" + hashlib.sha256(prompt3.encode()).hexdigest()[:16] + "-1"
+        editor3 = "flow.google.com/project/pier/edit/asset17"
+        meta3 = {
+            **meta1,
+            "attempt_id": "hd-att-3",
+            "project_id": "pier",
+            "verified_asset_id": "asset17",
+            "verified_tile_id": "tile-pier-1",
+            "task_id": bound3,
+            "expected_tile_id": bound3,
+        }
+        self.driver._save_attempt_meta("hd-att-3", dict(meta3))
+        req3 = UiQueryRequest(
+            attempt_id="hd-att-3",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=bound3,
+            output_dir=self.driver._media_root / "hd-att-3" / "raw",
+            meta={},
+            prompt=prompt3,
+        )
+        snap3_first = {**menu_snap, "address_url": f"https://{editor3}", "history_texts": [prompt3]}
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap3_first),
+            mock.patch.object(
+                self.driver,
+                "_run_atspi",
+                return_value={"ok": True, "do_action": False, "action_attempted": False},
+            ),
+        ):
+            with self.assertRaises(UiDriverError) as err_abort:
+                self.driver.query(req3)
+        self.assertEqual(err_abort.exception.code, "MEDIA_UNAVAILABLE")
+        self.assertFalse(self.driver._pending_video_path.exists())
+
+        # 价格升到 10 点后安全回退 720p_original
+        hd_10 = _menu_item("1080p 已高清重塑 · 消耗 10 个点数", index=11)
+        snap3_second = {**snap3_first, "controls": [orig, hd_10, four_k]}
+        clicked_3: list[str] = []
+
+        def click_720(ctrl: dict, *, not_submitted: bool) -> None:
+            clicked_3.append(str(ctrl["name"]))
+            _write_mp4(self.driver._browser_downloads_dir / "pier_720.mp4", 15, height=720)
+
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap3_second),
+            mock.patch.object(self.driver, "_click_control", side_effect=click_720),
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=snap3_second),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_fb = self.driver.query(req3)
+        self.assertEqual(res_fb.state, "succeeded")
+        self.assertEqual(res_fb.download_option, "720p_original")
+        self.assertEqual(clicked_3, ["720p 原始尺寸"])
+
+        # 6) 提交后篡改 hdMaxCredits（未授权提权或超额改预算）：返回 unknown 且零点击
+        meta_no_hd = {**meta3, "attempt_id": "hd-att-legacy", "hd_max_credits": None}
+        self.driver._save_attempt_meta("hd-att-legacy", dict(meta_no_hd))
+        req_escalate = UiQueryRequest(
+            attempt_id="hd-att-legacy",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=bound3,
+            output_dir=self.driver._media_root / "hd-att-legacy" / "raw",
+            meta={},
+            prompt=prompt3,
+        )
+        with mock.patch.object(self.driver, "_click_control") as click_esc:
+            res_esc = self.driver.query(req_escalate)
+        self.assertEqual(res_esc.state, "unknown")
+        click_esc.assert_not_called()
+
+        # 7) 1080p 初始禁用随后启用：等待重采样后点中 1080p_credits
+        meta_wait = {**meta3, "attempt_id": "hd-att-wait"}
+        self.driver._save_attempt_meta("hd-att-wait", dict(meta_wait))
+        req_wait = UiQueryRequest(
+            attempt_id="hd-att-wait",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=bound3,
+            output_dir=self.driver._media_root / "hd-att-wait" / "raw",
+            meta={},
+            prompt=prompt3,
+        )
+        disabled_hd = {**real_hd, "states": ["showing", "visible"]}
+        snap_wait_1 = {**snap3_first, "controls": [orig, disabled_hd, four_k]}
+        snap_wait_2 = {**snap3_first, "controls": [orig, real_hd, four_k]}
+        clicked_wait: list[str] = []
+
+        def click_enabled_hd(ctrl: dict, *, not_submitted: bool) -> None:
+            clicked_wait.append(str(ctrl["name"]))
+            _write_mp4(self.driver._browser_downloads_dir / "pier_1080.mp4", 15, height=1080)
+
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap_wait_1),
+            mock.patch.object(self.driver, "_snapshot", return_value=snap_wait_2),
+            mock.patch.object(self.driver, "_click_control", side_effect=click_enabled_hd),
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=snap_wait_2),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_wait = self.driver.query(req_wait)
+        self.assertEqual(res_wait.state, "succeeded")
+        self.assertEqual(res_wait.download_option, "1080p_credits")
+        self.assertEqual(clicked_wait, ["1080p 已高清重塑 · 消耗 5 个点数"])
+
+    def test_persisted_pre_download_balance_across_detail_retries_isolation_and_fresh_override(self) -> None:
+        """Persist shot-bound pre-download balance across detail retries (0/4 -> 720p, >=5 -> 1080p, fresh wins, no cross-leak)."""
+        def btn(label: str, index: int, role: str = "button") -> dict:
+            return {
+                "index": index,
+                "role": role,
+                "name": label,
+                "text": label,
+                "description": "",
+                "states": ["enabled", "sensitive"],
+            }
+
+        orig = _menu_item("720p 原始尺寸", index=10, states=["enabled", "focusable", "sensitive", "showing", "visible"])
+        real_hd = _menu_item(
+            "1080p 已高清重塑 · 消耗 5 个点数",
+            index=11,
+            text="1080p 已高清重塑 · 消耗 5 个点数",
+            description="",
+            states=["enabled", "expandable", "focusable", "sensitive", "showing", "visible"],
+        )
+        four_k = _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12)
+
+        def build_fixture(tag: str, grid_balance: int):
+            prompt = f"Wind rippling across quiet bamboo pond {tag}"
+            bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+            title = f"Bamboo pond clip {tag}"
+            tile_id = "tile-" + hashlib.sha256(title.encode()).hexdigest()[:16] + "-1"
+            project_id = f"proj_{tag}"
+            asset_id = f"asset_{tag}"
+            project_url = f"https://flow.google.com/project/{project_id}"
+            editor = f"flow.google.com/project/{project_id}/edit/{asset_id}"
+
+            acct_btn = btn("账号详情", 1)
+            close_acct = btn("关闭账号面板", 2)
+            card = {
+                "name": title,
+                "is_grid_tile": True,
+                "card_id": tile_id,
+                "video_thumbnail": True,
+                "bbox": [40, 60, 300, 180],
+            }
+            grid = {
+                "address_url": project_url,
+                "has_document": True,
+                "doc_busy": False,
+                "texts": ["Flow"],
+                "controls": [acct_btn],
+                "cards": [card],
+            }
+            acct_open = {
+                **grid,
+                "texts": ["账号详情", f"{grid_balance:,} 个 Google Flow 点数"],
+                "controls": [close_acct],
+            }
+            title_entry = {"index": 3, "role": "entry", "name": "可编辑文本", "text": title, "states": ["enabled", "editable"]}
+            dl_btn = btn("下载媒体内容", 4)
+            back_btn = btn("返回按钮，用于前往上一页", 5)
+            # 详情页完全不含余额文本、也无账号面板按钮（贴近真机详情页）
+            detail_no_btn = {
+                "address_url": f"https://{editor}",
+                "has_document": True,
+                "doc_busy": False,
+                "texts": [],
+                "history_texts": [prompt],
+                "video_duration_seconds": 15,
+                "controls": [title_entry, back_btn],
+                "cards": [],
+            }
+            detail_with_btn = {**detail_no_btn, "controls": [title_entry, dl_btn, back_btn]}
+            detail_empty_menu = {**detail_no_btn, "controls": [title_entry, back_btn]}
+            detail_ready_menu = {**detail_no_btn, "controls": [title_entry, back_btn, orig, real_hd, four_k]}
+
+            attempt_id = f"bal-retry-{tag}"
+            meta = {
+                "attempt_id": attempt_id,
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "submitted": True,
+                "project_id": project_id,
+                "duration_seconds": 15,
+                "hd_max_credits": 5,
+                "task_id": bound,
+                "expected_tile_id": bound,
+                "is_grid_tile": True,
+                "pre_click_cards_observed": True,
+                "pre_click_card_ids": [],
+                "credits_quoted": 60,
+                "observed_balance_before": 10000,
+            }
+            self.driver._save_attempt_meta(attempt_id, dict(meta))
+            req = UiQueryRequest(
+                attempt_id=attempt_id,
+                channel="flow_video",
+                unit="flow_video_credits",
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+                task_id=bound,
+                output_dir=self.driver._media_root / attempt_id / "raw",
+                meta={},
+                prompt=prompt,
+            )
+            return {
+                "attempt_id": attempt_id,
+                "project_id": project_id,
+                "asset_id": asset_id,
+                "tile_id": tile_id,
+                "grid": grid,
+                "acct_open": acct_open,
+                "detail_no_btn": detail_no_btn,
+                "detail_with_btn": detail_with_btn,
+                "detail_empty_menu": detail_empty_menu,
+                "detail_ready_menu": detail_ready_menu,
+                "req": req,
+            }
+
+        # 1) 网格读到 0 点与 4 点 -> 连续两轮停在缺余额详情页 -> 仍必须回退 720p，绝不误点 5 点高清或卡死 pending
+        for low_bal in (0, 4):
+            with self.subTest(low_grid_balance=low_bal):
+                fx = build_fixture(f"low{low_bal}", low_bal)
+                # 第 1 轮：从网格读到 0 / 4，进入详情保存 verified_asset_id + verified_download_balance，但下载按钮未就绪返回 unknown
+                snaps_r1 = iter([fx["acct_open"], fx["grid"], fx["detail_no_btn"]])
+                with (
+                    mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx["grid"]),
+                    mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps_r1)),
+                    mock.patch.object(self.driver, "_move_mouse"),
+                    mock.patch.object(self.driver, "_click_bbox"),
+                    mock.patch.object(self.driver, "_click_control"),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    r1 = self.driver.query(fx["req"])
+                self.assertEqual(r1.state, "unknown")
+                self.assertFalse(self.driver._pending_video_path.exists())
+                saved_r1 = self.driver._load_attempt_meta(fx["attempt_id"])
+                self.assertEqual(saved_r1["verified_asset_id"], fx["asset_id"])
+                self.assertEqual(saved_r1["verified_tile_id"], fx["tile_id"])
+                self.assertEqual(
+                    saved_r1["verified_download_balance"],
+                    {
+                        "attempt_id": fx["attempt_id"],
+                        "project_id": fx["project_id"],
+                        "asset_id": fx["asset_id"],
+                        "tile_id": fx["tile_id"],
+                        "balance": low_bal,
+                    },
+                )
+
+                # 第 2 轮（第 1 次停留在缺余额详情页）：点击下载按钮后菜单为空，仍返回 unknown 且保留落盘余额
+                with (
+                    mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx["detail_with_btn"]),
+                    mock.patch.object(self.driver, "_snapshot", return_value=fx["detail_empty_menu"]),
+                    mock.patch.object(self.driver, "_click_control"),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    r2 = self.driver.query(fx["req"])
+                self.assertEqual(r2.state, "unknown")
+                self.assertFalse(self.driver._pending_video_path.exists())
+                self.assertEqual(
+                    self.driver._load_attempt_meta(fx["attempt_id"])["verified_download_balance"]["balance"],
+                    low_bal,
+                )
+
+                # 第 3 轮（第 2 次停留在缺余额详情页）：菜单就绪，复用同单落盘的 0 / 4，跳过 5 点高清并下载 720p
+                clicked_r3: list[dict] = []
+
+                def click_r3(ctrl: dict, *, not_submitted: bool) -> None:
+                    clicked_r3.append(dict(ctrl))
+                    if ctrl["name"] == "720p 原始尺寸":
+                        _write_mp4(self.driver._browser_downloads_dir / f"low_{low_bal}.mp4", 15, height=720)
+
+                with (
+                    mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx["detail_ready_menu"]),
+                    mock.patch.object(self.driver, "_click_control", side_effect=click_r3),
+                    mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=fx["detail_ready_menu"]),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    r3 = self.driver.query(fx["req"])
+                self.assertEqual(r3.state, "succeeded")
+                self.assertEqual(r3.download_option, "720p_original")
+                self.assertEqual(r3.download_balance_before, low_bal)
+                self.assertFalse(self.driver._pending_video_path.exists())
+                self.assertEqual([c["name"] for c in clicked_r3], ["720p 原始尺寸"])
+                self.assertEqual(clicked_r3[0]["hd_download_policy"]["available_balance"], low_bal)
+
+                # 第 4 轮重查：已落盘原单零点击直接返回
+                with (
+                    mock.patch.object(self.driver, "_navigate_to_channel", side_effect=AssertionError("should not touch browser")),
+                    mock.patch.object(self.driver, "_click_control") as click_r4,
+                ):
+                    r4 = self.driver.query(fx["req"])
+                self.assertEqual((r4.state, r4.download_option, r4.download_balance_before), ("succeeded", "720p_original", low_bal))
+                click_r4.assert_not_called()
+
+        # 2) 网格读到足额余额 (24135) -> 连续两轮缺余额详情页 -> 第 3 轮选中 5 点高清且超时续取零重复点击
+        fx_ok = build_fixture("ok24135", 24135)
+        snaps_ok1 = iter([fx_ok["acct_open"], fx_ok["grid"], fx_ok["detail_no_btn"]])
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_ok["grid"]),
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps_ok1)),
+            mock.patch.object(self.driver, "_move_mouse"),
+            mock.patch.object(self.driver, "_click_bbox"),
+            mock.patch.object(self.driver, "_click_control"),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            self.assertEqual(self.driver.query(fx_ok["req"]).state, "unknown")
+
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_ok["detail_with_btn"]),
+            mock.patch.object(self.driver, "_snapshot", return_value=fx_ok["detail_empty_menu"]),
+            mock.patch.object(self.driver, "_click_control"),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            self.assertEqual(self.driver.query(fx_ok["req"]).state, "unknown")
+
+        # 第 3 轮点击 1080p 后模拟下载超时（留 pending），第 4 轮原单续取不重复点
+        clicked_ok3: list[dict] = []
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_ok["detail_ready_menu"]),
+            mock.patch.object(self.driver, "_click_control", side_effect=lambda c, *, not_submitted: clicked_ok3.append(dict(c))),
+            mock.patch.object(self.driver, "_snapshot", return_value=fx_ok["detail_ready_menu"]),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            with self.assertRaises(UiDriverError) as err_ok3:
+                self.driver.query(fx_ok["req"])
+        self.assertEqual(err_ok3.exception.code, "MEDIA_UNAVAILABLE")
+        self.assertEqual([c["name"] for c in clicked_ok3], ["1080p 已高清重塑 · 消耗 5 个点数"])
+        self.assertEqual(clicked_ok3[0]["hd_download_policy"]["available_balance"], 24135)
+        self.assertTrue(self.driver._pending_video_path.is_file())
+
+        _write_mp4(self.driver._browser_downloads_dir / "ok_24135_1080.mp4", 15, height=1080)
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_ok["detail_ready_menu"]),
+            mock.patch.object(self.driver, "_click_control") as click_ok4,
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=fx_ok["detail_ready_menu"]),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            r_ok4 = self.driver.query(fx_ok["req"])
+        click_ok4.assert_not_called()
+        self.assertEqual(r_ok4.state, "succeeded")
+        self.assertEqual(r_ok4.download_option, "1080p_credits")
+        self.assertEqual(r_ok4.download_balance_before, 24135)
+        self.assertFalse(self.driver._pending_video_path.exists())
+
+        # 3) 新鲜网页读数优先于同单落盘值（双向：4 -> 24135 放行高清；24135 -> 0 回退 720p）
+        for saved_val, fresh_val, expected_opt in ((4, 24135, "1080p_credits"), (24135, 0, "720p_original")):
+            with self.subTest(saved_val=saved_val, fresh_val=fresh_val):
+                fx_fresh = build_fixture(f"fresh_{saved_val}_{fresh_val}", saved_val)
+                meta_f = self.driver._load_attempt_meta(fx_fresh["attempt_id"])
+                meta_f.update(
+                    verified_asset_id=fx_fresh["asset_id"],
+                    verified_tile_id=fx_fresh["tile_id"],
+                    verified_download_balance={
+                        "attempt_id": fx_fresh["attempt_id"],
+                        "project_id": fx_fresh["project_id"],
+                        "asset_id": fx_fresh["asset_id"],
+                        "tile_id": fx_fresh["tile_id"],
+                        "balance": saved_val,
+                    },
+                )
+                self.driver._save_attempt_meta(fx_fresh["attempt_id"], meta_f)
+                fresh_menu = {**fx_fresh["detail_ready_menu"], "texts": [f"{fresh_val:,} 个 Google Flow 点数"]}
+                choice, _ = self.driver._renamed_video_download(fx_fresh["req"], fresh_menu, meta_f, fx_fresh["req"].task_id)
+                self.assertIsNotNone(choice)
+                self.assertEqual(choice["download_option"], expected_opt)
+                self.assertEqual(choice["download_balance_before"], fresh_val)
+                self.assertEqual(
+                    self.driver._load_attempt_meta(fx_fresh["attempt_id"])["verified_download_balance"]["balance"],
+                    fresh_val,
+                )
+
+        # 4) 拒绝非法落盘值、跨单/跨镜头归属不匹配，且绝不混取生成前 observed_balance_before
+        fx_iso = build_fixture("iso", 0)
+        base_verified = {
+            **self.driver._load_attempt_meta(fx_iso["attempt_id"]),
+            "verified_asset_id": fx_iso["asset_id"],
+            "verified_tile_id": fx_iso["tile_id"],
+            "observed_balance_before": 2,
+        }
+        invalid_records = [
+            None,
+            {"attempt_id": "other-attempt", "project_id": fx_iso["project_id"], "asset_id": fx_iso["asset_id"], "tile_id": fx_iso["tile_id"], "balance": 0},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": "other_proj", "asset_id": fx_iso["asset_id"], "tile_id": fx_iso["tile_id"], "balance": 0},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": fx_iso["project_id"], "asset_id": "other_asset", "tile_id": fx_iso["tile_id"], "balance": 0},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": fx_iso["project_id"], "asset_id": fx_iso["asset_id"], "tile_id": "tile-other-1", "balance": 0},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": fx_iso["project_id"], "asset_id": fx_iso["asset_id"], "tile_id": fx_iso["tile_id"], "balance": -1},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": fx_iso["project_id"], "asset_id": fx_iso["asset_id"], "tile_id": fx_iso["tile_id"], "balance": True},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": fx_iso["project_id"], "asset_id": fx_iso["asset_id"], "tile_id": fx_iso["tile_id"], "balance": False},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": fx_iso["project_id"], "asset_id": fx_iso["asset_id"], "tile_id": fx_iso["tile_id"], "balance": "0"},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": fx_iso["project_id"], "asset_id": fx_iso["asset_id"], "tile_id": fx_iso["tile_id"], "balance": float("nan")},
+            {"attempt_id": fx_iso["attempt_id"], "project_id": fx_iso["project_id"], "asset_id": fx_iso["asset_id"], "tile_id": fx_iso["tile_id"], "balance": float("inf")},
+        ]
+        for bad_rec in invalid_records:
+            with self.subTest(bad_rec=bad_rec):
+                meta_bad = dict(base_verified)
+                if bad_rec is not None:
+                    meta_bad["verified_download_balance"] = bad_rec
+                choice, _ = self.driver._renamed_video_download(
+                    fx_iso["req"], fx_iso["detail_ready_menu"], meta_bad, fx_iso["req"].task_id
+                )
+                self.assertIsNotNone(choice)
+                # 既不采信非法/跨单记录，也不把生成前 observed_balance_before=2 当下载前余额
+                self.assertIsNone(choice["download_balance_before"])
+                self.assertNotIn("available_balance", choice["hd_download_policy"])
+                self.assertEqual(choice["download_option"], "1080p_credits")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,6 +21,7 @@ import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js"
 import { validatorFor } from "./validate.js";
 import { ProductionBlobs } from "./production-blobs.js";
 import { runRow, terminal, toRun, type RunRow } from "./production-store.js";
+import { bindContinuationToRun, cancelContinuationForRun, hasWaitingContinuationForRun } from "./director/continuation.js";
 
 export type ProductionCrashPoint = "before-admission-commit" | "after-admission-commit" | "after-attempt-prepared" | "after-submit-started" | "before-result-commit" | "after-result-commit";
 export type ProductionCrashHook = (point: ProductionCrashPoint) => void;
@@ -98,7 +99,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     const final = spec.operations.find(op => op.operationId === spec.finalOutput.operationId && op.outputSlot === spec.finalOutput.outputSlot);
     if (!final) throw new AgentError("PROPOSAL_STALE", "提案的最终输出已失效，请重新准备。");
     const finalIsVideo = finalOutputIsVideo(final);
-    if (spec.workId && spec.operations.some(op => op.kind === "render") && this.db.prepare("SELECT 1 FROM edit_jobs WHERE work_id=? AND state IN ('queued','running','ready','failed')").get(spec.workId))
+    if (spec.workId && spec.operations.some(op => op.kind === "render") && this.db.prepare("SELECT 1 FROM edit_jobs WHERE work_id=? AND state IN ('queued','running','ready')").get(spec.workId))
       throw new AgentError("AUTHORIZATION_REQUIRED", "剪辑建议尚未受理，不能以付费提案替代选段确认。");
     // 快照里声明的实际输入修订与媒体 blob：受理只复核仍可用的冻结事实，不读最新稿。
     // 新付费 spec 核对准确修订的 digest（冻结版本可用即可，新稿不阻断在途运行）；
@@ -195,6 +196,14 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     for (const artifactId of lockedArtifacts) this.db.prepare("INSERT OR IGNORE INTO production_input_locks(run_id,artifact_id) VALUES(?,?)").run(runId, artifactId);
     for (const op of spec.operations) this.db.prepare("INSERT INTO production_operations(run_id,id,spec_json) VALUES(?,?,?)").run(runId, op.operationId, canonicalJson(op));
     this.db.prepare("UPDATE proposals SET state='accepted', accepted_run_id=?, revision=revision+1, updated_at=? WHERE id=?").run(runId, now, proposalId);
+    bindContinuationToRun(this.db, now, {
+      ownerId,
+      conversationId: proposal.conversation_id,
+      workId,
+      proposalId,
+      runId,
+      actionId,
+    });
     insertEvent(this.db, now, { ownerId, conversationId: proposal.conversation_id, kind: "proposal.changed", entityId: proposalId, entityVersion: proposal.revision + 1 });
     insertEvent(this.db, now, { ownerId, conversationId: proposal.conversation_id, kind: "run.changed", entityId: runId, entityVersion: 1 });
     return { run: runRow(this.db, runId), replayed: false };
@@ -208,7 +217,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       requireActiveConversation(this.db, ownerId, conversationId);
       const work = requireWork(this.db, ownerId, conversationId, intent.workId);
       if (workInFlight(this.db, work.id)) throw new AgentError("RUN_BUSY", "这件作品已经在制作中。");
-      if (this.db.prepare("SELECT 1 FROM edit_jobs WHERE (work_id=? OR request_id=?) AND state IN ('queued','running','ready','failed')").get(work.id, request.requestId))
+      if (this.db.prepare("SELECT 1 FROM edit_jobs WHERE (work_id=? OR request_id=?) AND state IN ('queued','running','ready')").get(work.id, request.requestId))
         throw new AgentError("AUTHORIZATION_REQUIRED", "请先确认这版选段或取消建议，不能直接提交渲染。");
       const scope = { ownerId, conversationId };
       const inputSources = intent.inputSources.map(source => resolveContentSource(this.db, scope, source));
@@ -342,9 +351,13 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
   // 两个入口都在受理事务中发布；绑定确认先保存用户消息，再追加受理通知。
   private announceAdmission(run: RunRow): void {
     const now = this.clock();
+    const autoContinue = hasWaitingContinuationForRun(this.db, run.id);
+    const text = autoContinue
+      ? `“${run.title}”已受理，输入版本已锁定。原片取回后将自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）；随时发新指令或停止即可取消。`
+      : `“${run.title}”已受理，输入版本已锁定。制作在后台继续，你可以聊其他话题。`;
     insertMessage(this.db, now, { id: newAgentId("msg"), ownerId: run.owner_id, conversationId: run.conversation_id, requestId: null,
       role: "system_notice", kind: "notice", state: "completed",
-      text: `“${run.title}”已受理，输入版本已锁定。制作在后台继续，你可以聊其他话题。`, target: null,
+      text, target: null,
       createdSeq: nextSeq(this.db, "messages", run.conversation_id),
       references: { ...emptyReferences(), proposalIds: [run.proposal_id!], runIds: [run.id] } });
     touchConversation(this.db, now, run.conversation_id);
@@ -376,6 +389,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
         this.db.prepare("UPDATE production_runs SET state='cancel_requested',revision=revision+1,updated_at=? WHERE id=?").run(this.clock(), id);
         insertEvent(this.db, this.clock(), { ownerId, conversationId: run.conversation_id, kind: "run.changed", entityId: id, entityVersion: run.revision + 1 });
       }
+      cancelContinuationForRun(this.db, this.clock(), id, "run_cancelled");
       const result: CancelReceipt = { receiptId: newAgentId("rcp"), replayed: false, run: this.get(ownerId, id), cancellation: ended ? "already_terminal" : "requested" };
       storeCommandReceipt(this.db, this.clock(), key, input, result);
       return result;

@@ -1,11 +1,12 @@
 import { lazy, memo, Suspense, useEffect, useState, type CSSProperties } from "react";
 import type {
   ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, CreativeProjectContent,
-  FileContent, InputRef, MediaContent, ModelBinding, OperationSpec, Proposal, ProposalModelLabel,
-  ProviderUsage, RebindProposal, RenderFitMode, RenderParameters, Run, Work,
+  FileContent, FlowExecutionEvidence, FlowVideoDownloadOption, InputRef, MediaContent, ModelBinding,
+  OperationSpec, Proposal, ProposalModelLabel, ProviderUsage, RebindProposal, RenderFitMode, RenderParameters, Run, Work,
 } from "../../shared/agent/generated/contracts.js";
 import { projectFileMime } from "../../shared/agent/project-files.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
+import { describeAutoEditHint, getProposalAutoEdit, type ProposalAutoEditState, type ProposalWithAutoEdit } from "./work-workbench-model.js";
 import { runEnded } from "./workspace-state.js";
 import { blobUrl } from "./review-content.js";
 import { RevisionExports } from "./RevisionExports.js";
@@ -130,10 +131,24 @@ function isFlowOriginalPlan(spec: Proposal["spec"]) {
     op.kind === "video" && op.model.providerId === "flow-browser" && op.parameters.durationSeconds === FLOW_ORIGINAL_SECONDS);
 }
 
-function FlowOriginalSummary({ count, showHint = true }: { count: number; showHint?: boolean }) {
+function FlowOriginalSummary({
+  count,
+  showHint = true,
+  autoEdit = null,
+  context = "proposal",
+  proposalAccepted = false,
+  hasSucceededOriginals = false,
+}: {
+  count: number;
+  showHint?: boolean;
+  autoEdit?: ProposalAutoEditState | null;
+  context?: "proposal" | "run";
+  proposalAccepted?: boolean;
+  hasSucceededOriginals?: boolean;
+}) {
   return <>
     <p className="agent-proposal-final">生成 {count} 条原片 · 每条 {FLOW_ORIGINAL_SECONDS} 秒</p>
-    {showHint ? <p className="agent-operation-order">看完原片后，告诉我怎么剪或合并</p> : null}
+    {showHint ? <p className="agent-operation-order">{describeAutoEditHint(autoEdit, context, { proposalAccepted, hasSucceededOriginals })}</p> : null}
   </>;
 }
 
@@ -155,7 +170,13 @@ function operationSummary(op: OperationSpec): string {
       ? (outputCount > 1 ? ` · 页面产出 ${outputCount} 条（取 1 条入库）` : " · 单次产出 1 条")
       : "";
     const resolution = op.model.providerId === "flow-browser" && op.model.modelId === "omni-flash-1.2"
-      && op.parameters.resolution.toLowerCase() === "720p" ? "原生720p，优先下载官方1080p" : op.parameters.resolution;
+      && op.parameters.resolution.toLowerCase() === "720p"
+      ? op.parameters.hdMaxCredits !== undefined
+        ? op.parameters.hdMaxCredits > 0
+          ? `原生720p，优先下载官方1080p（最多另用 ${op.parameters.hdMaxCredits} 积分）`
+          : "原生720p，优先下载官方1080p（额外 0 积分）"
+        : "原生720p，优先下载官方1080p"
+      : op.parameters.resolution;
     return `${op.parameters.durationSeconds} 秒 · ${op.parameters.aspectRatio} · ${resolution} · ${op.parameters.audioMode === "none" ? "无声" : "原生音频"}${countLabel}`;
   }
   if (op.kind === "music") {
@@ -538,7 +559,13 @@ function ProposalScope({
           <span className="agent-operation-line">
             {flowQuote
               ? flowQuote.credits === null ? "会员未标价 · 本次扣点未知 · 仅提交一次"
-              : `本次${simulated ? "模拟" : "实时"}总价 ${flowQuote.credits} ${flowUnitLabel(flowQuote.unit)} · 最多 ${op.maxCreateAttempts} 次`
+              : `本次${simulated ? "模拟" : "实时"}总价 ${flowQuote.credits} ${flowUnitLabel(flowQuote.unit)}${
+                op.kind === "video" && op.parameters.hdMaxCredits !== undefined
+                  ? op.parameters.hdMaxCredits > 0
+                    ? ` · 优先 1080p 本镜最多另用 ${op.parameters.hdMaxCredits} 积分`
+                    : " · 优先 1080p 本镜额外 0 积分"
+                  : ""
+              } · 最多 ${op.maxCreateAttempts} 次`
               : isFlowOp
               ? `实时积分报价缺失 · 最多 ${op.maxCreateAttempts} 次`
               : isColabOp
@@ -592,6 +619,16 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
     (op): op is Extract<OperationSpec, { kind: "video" }> => op.kind === "video" && op.externalQuote?.unit === "flow_video_credits",
   );
   const flowVideoCredits = flowVideoOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
+  const flowVideoHdOps = flowVideoOps.filter(op => op.parameters.hdMaxCredits !== undefined);
+  const flowVideoHdPerShot = flowVideoHdOps.map(op => (op.parameters.hdMaxCredits ?? 0) * op.maxCreateAttempts);
+  const flowVideoHdMaxCredits = flowVideoHdPerShot.reduce((sum, credits) => sum + credits, 0);
+  const flowVideoHdMultiOutput = flowVideoHdOps.some(op => (op.externalQuote?.outputCount ?? op.parameters.outputCount ?? 1) > 1);
+  const flowVideoHdDistinct = [...new Set(flowVideoHdPerShot)];
+  const flowVideoHdScopeText = flowVideoHdOps.length === 1 && flowVideoOps.length === 1
+    ? `本镜最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`
+    : flowVideoHdDistinct.length === 1
+      ? `每镜最多另用 ${flowVideoHdDistinct[0]} Flow 视频积分，共 ${flowVideoHdOps.length} 镜合计最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`
+      : `各镜最多另用 ${flowVideoHdPerShot.join(" / ")} 积分，共 ${flowVideoHdOps.length} 镜合计最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`;
   const flowMusicOps = proposal.spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "music" }> => op.kind === "music" && op.externalQuote?.unit === "flow_music_credits",
   );
@@ -604,6 +641,10 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   const flowVideoBalance = observedBalanceOf(flowVideoOps);
   const flowMusicBalance = observedBalanceOf(flowMusicOps);
   const flowVideoInsufficient = flowVideoBalance !== undefined && flowVideoCredits > flowVideoBalance;
+  const flowVideoHdBalanceTight = flowVideoBalance !== undefined
+    && !flowVideoInsufficient
+    && flowVideoHdMaxCredits > 0
+    && flowVideoCredits + flowVideoHdMaxCredits > flowVideoBalance;
   const flowMusicInsufficient = flowMusicBalance !== undefined && flowMusicCredits > flowMusicBalance;
   const flowMissingQuote = allFlowOps.some(op => (op.kind !== "video" && op.kind !== "music") || !op.externalQuote);
   const multiShot = isFlowOriginalPlan(proposal.spec) && !flowMissingQuote && flowVideoOps.length > 1
@@ -621,6 +662,14 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
       Flow 视频{simulated ? "模拟" : "实时"}总价：{flowVideoCredits} Flow 视频积分（{multiShot
         ? `确认一次，分 ${flowVideoOps.length} 镜各生成一次` : flowOutputSummary(flowVideoOps, "条")}）
       {flowVideoBalance !== undefined ? ` · 账户余额 ${flowVideoBalance} 积分` : ""}
+    </p> : null}
+    {flowVideoHdOps.length > 0 ? <p className="agent-model-note agent-flow-hd-budget-note">
+      {flowVideoHdMaxCredits > 0
+        ? `优先官方 1080p 高清预算：${flowVideoHdScopeText}（与生成报价分开核算，每次按最高可用交付单文件，原片保留在官方项目${flowVideoHdMultiOutput ? "；单次页面产出多条时仅对选定入库的 1 条尝试 1080p" : ""}）`
+        : `优先官方 1080p：${flowVideoHdOps.length > 1 ? `每镜额外预算上限 0 Flow 视频积分（共 ${flowVideoHdOps.length} 镜）` : "额外预算上限 0 Flow 视频积分"}（原片保留在官方项目${flowVideoHdMultiOutput ? "；单次页面产出多条时仅对选定入库的 1 条尝试 1080p" : ""}）`}
+    </p> : null}
+    {flowVideoHdBalanceTight ? <p className="agent-model-note agent-flow-hd-balance-note">
+      当前余额 {flowVideoBalance} 积分够生成原片，可能不足以覆盖全部 1080p 高清预算（最多另用 {flowVideoHdMaxCredits} 积分），不足时按 720p 原片交付。
     </p> : null}
     {flowVideoInsufficient ? <p className="agent-field-error agent-flow-balance-warning" role="alert">
       Flow 视频积分余额不足（需 {flowVideoCredits}，当前余额 {flowVideoBalance}）。
@@ -640,7 +689,9 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
     {simulated ? <p className="agent-model-note">模拟媒体，仅验证流程，不发生真实扣费。</p> : null}
     <details className="agent-scope-details"><summary>费用说明</summary>
       <p>{proposal.priceDisclosure}</p>
-      {allFlowOps.length > 0 ? <p className="agent-stage-muted">Flow 视频积分与 Flow Music 积分独立核算，不计入人民币 API 账单。</p> : null}
+      {allFlowOps.length > 0 && !(/独立核算/.test(proposal.priceDisclosure) && /人民币 API 账单/.test(proposal.priceDisclosure))
+        ? <p className="agent-stage-muted">Flow 视频积分与 Flow Music 积分独立核算，不计入人民币 API 账单。</p>
+        : null}
     </details>
   </>;
 }
@@ -809,12 +860,22 @@ export const ProposalCard = memo(function ProposalCard({
     }
   };
 
+  const proposalAutoEdit = getProposalAutoEdit(proposal);
+  const hasPlannedAutoEdit = proposalAutoEdit === "planned" || proposalAutoEdit === "waiting" || proposalAutoEdit === "processing";
   const blockingRun = ready ? proposal.blockingRun : undefined;
   const recordId = proposal.acceptedRunId ?? blockingRun?.id;
   const offerReady = ready && !quoteExpired && proposal.acceptanceBlocker === null && !rebinding;
   const startable = offerReady && !blockingRun;
   const confirmButtonLabel = proposal.state === "accepted"
-    ? "已受理"
+    ? (proposalAutoEdit === "waiting"
+      ? "已受理 · 等待自动剪合"
+      : proposalAutoEdit === "processing"
+      ? "已受理 · 正在自动剪合"
+      : proposalAutoEdit === "submitted"
+      ? "已受理 · 已交本地剪合"
+      : proposalAutoEdit === "stopped"
+      ? "已受理 · 自动剪合已取消"
+      : "已受理")
     : rebinding
     ? "正在更新报价…"
     : busy
@@ -822,7 +883,13 @@ export const ProposalCard = memo(function ProposalCard({
     : needsInitialSelection
     ? "请先选择模型"
     : mediaOps.some(op => op.kind === "music" && op.externalQuote?.credits === null)
-    ? "接受音乐扣点未知并开始制作"
+    ? (hasPlannedAutoEdit ? "接受音乐扣点未知并自动剪合" : "接受音乐扣点未知并开始制作")
+    : hasPlannedAutoEdit
+    ? (hasPoolSnapshot && mediaOps.length > 0
+      ? allMatchingDefault
+        ? "使用默认模型生成并自动剪合"
+        : "按本次选择生成并自动剪合"
+      : "确认生成并自动剪合")
     : hasPoolSnapshot && mediaOps.length > 0
     ? allMatchingDefault
       ? "使用默认模型并开始制作"
@@ -841,7 +908,11 @@ export const ProposalCard = memo(function ProposalCard({
 
   return <div className="frame-production-proposal" data-state={proposal.state}>
     <header><strong>{proposal.spec.title}</strong><span>{expired ? "已过期" : quoteExpired ? "报价已过期" : blockingRun ? "暂不可确认" : PROPOSAL_STATE_LABEL[proposal.state]}</span></header>
-    {isFlowOriginalPlan(proposal.spec) ? <FlowOriginalSummary count={proposal.spec.operations.length} /> : null}
+    {isFlowOriginalPlan(proposal.spec)
+      ? <FlowOriginalSummary count={proposal.spec.operations.length} autoEdit={proposalAutoEdit} context="proposal" proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null} />
+      : proposalAutoEdit !== null
+      ? <p className="agent-model-note" role="note">{describeAutoEditHint(proposalAutoEdit, "proposal", { proposalAccepted: proposal.state === "accepted" || proposal.acceptedRunId !== null })}</p>
+      : null}
     <ProposalScope
       simulated={proposal.priceDisclosure.startsWith("【模拟报价】")} spec={proposal.spec}
       audioSummary={proposal.audioSummary}
@@ -917,8 +988,30 @@ export const ProposalCard = memo(function ProposalCard({
             }
             if (flowOps.length > 0 && flowUnit) {
               const unitNoun = kind === "video" ? "条" : "首";
-              costParts.push(flowOps.some(op => op.externalQuote?.credits === null)
-                ? "音乐扣点未知" : `${flowCredits} ${flowUnitLabel(flowUnit)}（产出 ${flowOutputs} ${unitNoun}）`);
+              const unpricedFlowOps = flowOps.filter(op => op.externalQuote?.credits === null);
+              if (unpricedFlowOps.length > 0) {
+                const pricedFlowOps = flowOps.filter(op => op.externalQuote?.credits !== null);
+                const pricedCredits = pricedFlowOps.reduce((sum, op) => sum + (op.externalQuote!.credits ?? 0), 0);
+                costParts.push(pricedFlowOps.length > 0
+                  ? `已标价 ${pricedCredits} ${flowUnitLabel(flowUnit)} + 另有扣点未知`
+                  : "音乐扣点未知");
+              } else {
+                const hdOps = kind === "video"
+                  ? flowOps.filter((op): op is Extract<MediaOperationSpec, { kind: "video" }> =>
+                    op.kind === "video" && op.parameters.hdMaxCredits !== undefined)
+                  : [];
+                const hdPerShot = hdOps.map(op => (op.parameters.hdMaxCredits ?? 0) * op.maxCreateAttempts);
+                const hdExtra = hdPerShot.reduce((sum, credits) => sum + credits, 0);
+                const hdDistinct = [...new Set(hdPerShot)];
+                const hdSuffix = hdExtra > 0
+                  ? hdOps.length === 1
+                    ? ` + 1080p 本镜最多另用 ${hdExtra} 积分`
+                    : hdDistinct.length === 1
+                      ? ` + 1080p 每镜最多另用 ${hdDistinct[0]} 积分（共 ${hdOps.length} 镜合计 ${hdExtra} 积分）`
+                      : ` + 1080p 各镜最多另用 ${hdPerShot.join(" / ")} 积分（合计 ${hdExtra} 积分）`
+                  : "";
+                costParts.push(`${flowCredits} ${flowUnitLabel(flowUnit)}（产出 ${flowOutputs} ${unitNoun}）${hdSuffix}`);
+              }
             }
             if (flowMissingQuoteCount > 0) {
               costParts.push("实时积分报价缺失");
@@ -1206,6 +1299,58 @@ function ColabRunEvidence({ run }: { run: Run }) {
   </details>;
 }
 
+const FLOW_DOWNLOAD_OPTION_LABELS: Record<FlowVideoDownloadOption, string> = {
+  "720p_original": "720p 原片",
+  "1080p_zero_credits": "官方重塑 1080p（0 积分）",
+  "1080p_free": "官方重塑 1080p（免费）",
+  "1080p_included": "官方重塑 1080p（会员已含）",
+  "1080p_credits": "官方重塑 1080p（积分授权）",
+};
+
+function formatActualVideoDimensions(usage: ProviderUsage | null | undefined): string | null {
+  if (!usage) return null;
+  const hasDims = typeof usage.width === "number" && usage.width > 0 && typeof usage.height === "number" && usage.height > 0;
+  const dims = hasDims ? `${usage.width}×${usage.height}` : null;
+  if (dims && usage.resolution) {
+    // 实测宽高为准：仅当 resolution 与实测短边吻合时拼接，避免把实际 720p 误标为 1080p。
+    const shortSide = Math.min(usage.width!, usage.height!);
+    return usage.resolution.toLowerCase() === `${shortSide}p` ? `${usage.resolution}（${dims}）` : dims;
+  }
+  return dims ?? usage.resolution ?? null;
+}
+
+function formatFlowDownloadOptionTag(usage: ProviderUsage | null | undefined): string | null {
+  const option = usage?.flow?.downloadOption;
+  if (!option) return null;
+  const label = FLOW_DOWNLOAD_OPTION_LABELS[option];
+  const hasDims = typeof usage.width === "number" && usage.width > 0 && typeof usage.height === "number" && usage.height > 0;
+  if (hasDims) {
+    const shortSide = Math.min(usage.width!, usage.height!);
+    const expects1080 = option !== "720p_original";
+    if ((expects1080 && shortSide < 1080) || (!expects1080 && shortSide !== 720)) {
+      return `下载项：${label}`;
+    }
+  }
+  return label;
+}
+
+function formatFlowObservedBalances(flow: FlowExecutionEvidence | undefined, unitLabel: string): string | null {
+  if (!flow) return null;
+  const parts: string[] = [];
+  // 0 也是有效观测余额，仅在字段存在且为有限数字时展示，绝不依据余额推算单次扣费。
+  if (typeof flow.observedBalanceBefore === "number" && Number.isFinite(flow.observedBalanceBefore)) {
+    parts.push(`生成前 ${flow.observedBalanceBefore}`);
+  }
+  if (typeof flow.downloadBalanceBefore === "number" && Number.isFinite(flow.downloadBalanceBefore)) {
+    parts.push(`下载前 ${flow.downloadBalanceBefore}`);
+  }
+  if (typeof flow.observedBalanceAfter === "number" && Number.isFinite(flow.observedBalanceAfter)) {
+    parts.push(`结束后 ${flow.observedBalanceAfter}`);
+  }
+  if (!parts.length) return null;
+  return `观测余额（不推算单次扣费）：${parts.join(" · ")} ${unitLabel}`;
+}
+
 function FlowRunEvidence({ run, proposal, originals }: { run: Run; proposal: Proposal | null | undefined; originals: boolean }) {
   const ops = run.operations.filter(
     op => op.usage?.externalUnit === "flow_video_credits" || op.usage?.externalUnit === "flow_music_credits",
@@ -1215,8 +1360,11 @@ function FlowRunEvidence({ run, proposal, originals }: { run: Run; proposal: Pro
   const musicOps = ops.filter(op => op.usage?.externalUnit === "flow_music_credits");
   const terminal = runEnded(run.state);
   return <details className="agent-run-scope"><summary>Flow 会员积分执行证据</summary>
-    {videoOps.length > 0 ? <p>Flow 视频积分：{videoOps.length} 项操作（与音乐积分独立核算）。</p> : null}
-    {musicOps.length > 0 ? <p>Flow Music 积分：{musicOps.length} 项操作（与视频积分独立核算）。</p> : null}
+    {videoOps.length > 0 && musicOps.length > 0
+      ? <p>Flow 视频积分：{videoOps.length} 项操作 · Flow Music 积分：{musicOps.length} 项操作（两类积分独立核算）。</p>
+      : videoOps.length > 0
+        ? <p>Flow 视频积分：{videoOps.length} 项操作（与音乐积分独立核算）。</p>
+        : <p>Flow Music 积分：{musicOps.length} 项操作（与视频积分独立核算）。</p>}
     {ops.map(op => {
       const usage = op.usage!;
       const unit = usage.externalUnit as keyof typeof FLOW_UNIT_LABEL;
@@ -1232,16 +1380,28 @@ function FlowRunEvidence({ run, proposal, originals }: { run: Run; proposal: Pro
       const quoted = flow?.creditsQuoted === null ? "确认时未标价"
         : flow ? `${quoteLabel} ${flow.creditsQuoted} ${unitLabel}`
         : usage.estimatedExternalAmount !== undefined ? `估算 ${usage.estimatedExternalAmount} ${unitLabel}` : null;
+      const hdCap = original?.kind === "video" && original.parameters.hdMaxCredits !== undefined
+        ? `高清预算上限 ${original.parameters.hdMaxCredits} ${unitLabel}`
+        : null;
+      const balances = formatFlowObservedBalances(flow, unitLabel);
       const delta = usage.observedBalanceDelta !== undefined
         ? `观测余额差 ${usage.observedBalanceDelta} ${unitLabel}`
         : terminal ? "余额差未采集" : null;
-      const media = usage.mediaDurationMs !== undefined
-        ? `${op.kind === "music" ? "实际时长 " : ""}${(usage.mediaDurationMs / 1000).toFixed(1)} 秒${usage.width && usage.height ? ` · ${usage.width}×${usage.height}` : ""}`
+      const actualDurationMs = op.media?.durationMs ?? usage.mediaDurationMs;
+      const actualDims = op.kind === "video" ? formatActualVideoDimensions(usage) : null;
+      const downloadTag = op.kind === "video" && flow?.downloadOption
+        ? `下载选项：${FLOW_DOWNLOAD_OPTION_LABELS[flow.downloadOption]}`
+        : null;
+      const media = actualDurationMs !== undefined || actualDims
+        ? [
+            actualDurationMs !== undefined ? `${op.kind === "music" ? "实际时长 " : ""}${(actualDurationMs / 1000).toFixed(1)} 秒` : null,
+            actualDims,
+          ].filter(Boolean).join(" · ")
         : null;
       const receipt = usage.providerReceiptId ? `回执 ${usage.providerReceiptId}` : null;
       return <div key={op.operationId}>
-        <p>{[operationLabel(op, run.operations, originals), channelLabel, countLabel, media].filter(Boolean).join(" · ")}</p>
-        <p>{[quoted, "实扣未知", delta, receipt].filter(Boolean).join(" · ")}</p>
+        <p>{[operationLabel(op, run.operations, originals), channelLabel, countLabel, downloadTag, media].filter(Boolean).join(" · ")}</p>
+        <p>{[quoted, hdCap, "实扣未知", delta, balances, receipt].filter(Boolean).join(" · ")}</p>
       </div>;
     })}
   </details>;
@@ -1257,7 +1417,7 @@ function isFlowOriginalRun(run: Run, proposal: Proposal | null | undefined) {
   // 刷新时提案可能尚未读到。只按已落盘的 Flow 视频和实测时长识别，旧 8 秒任务沿用原展示。
   return ops.some(op => op.state === "succeeded") && ops.every(op => {
     if (op.state !== "succeeded") return !op.usage || op.usage.externalUnit === "flow_video_credits";
-    const duration = op.usage?.mediaDurationMs ?? op.media?.durationMs;
+    const duration = op.media?.durationMs ?? op.usage?.mediaDurationMs;
     return op.usage?.externalUnit === "flow_video_credits" && duration != null && Math.round(duration / 1000) === FLOW_ORIGINAL_SECONDS;
   });
 }
@@ -1265,11 +1425,19 @@ function isFlowOriginalRun(run: Run, proposal: Proposal | null | undefined) {
 function flowOriginalFacts(op: Run["operations"][number], simulated: boolean) {
   if (op.state !== "succeeded") return null;
   const { usage, media } = op;
-  const duration = usage?.mediaDurationMs ?? media?.durationMs;
-  const size = usage?.width && usage.height ? `${usage.width}×${usage.height}` : undefined;
-  const resolution = usage?.resolution ? usage.resolution + (size ? `（${size}）` : "") : size;
-  const facts = [duration != null && `${duration / 1000} 秒`, resolution].filter(Boolean).join(" · ");
+  const duration = media?.durationMs ?? usage?.mediaDurationMs;
+  const dims = formatActualVideoDimensions(usage);
+  const downloadTag = formatFlowDownloadOptionTag(usage);
+  const facts = [duration != null && `${duration / 1000} 秒`, dims, downloadTag].filter(Boolean).join(" · ");
   return facts ? ` · ${simulated ? "模拟" : "实际"} ${facts}` : null;
+}
+
+function flowVideoOutputFacts(op: Run["operations"][number], simulated: boolean) {
+  if (op.kind !== "video" || op.state !== "succeeded" || op.usage?.externalUnit !== "flow_video_credits") return null;
+  const dims = formatActualVideoDimensions(op.usage);
+  const downloadTag = formatFlowDownloadOptionTag(op.usage);
+  const parts = [dims, downloadTag].filter(Boolean).join(" · ");
+  return parts ? ` · ${simulated ? "模拟" : "实际"}输出 ${parts}` : null;
 }
 
 function flowOriginalOutputs(run: Run, revisions: RevisionCache | undefined) {
@@ -1303,18 +1471,27 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
   const originals = isFlowOriginalRun(run, proposal);
   const outputs = originals ? flowOriginalOutputs(run, revisions) : run.outputRevisions.map(ref => ({ ref, number: undefined }));
   const finished = run.operations.filter(op => op.state === "succeeded").length;
+  const ended = runEnded(run.state);
+  const videoOps = run.operations.filter(op => op.kind === "video");
+  const playableShots = videoOps.filter(op => op.state === "succeeded" && Boolean(op.media?.blobId)).length;
   const percent = run.state === "succeeded" ? 100
+    : run.state === "unknown" ? null
     : finished < run.operations.length ? Math.round((finished / run.operations.length) * 100) : null;
   return <div className="agent-run" data-state={run.state}>
     <header><strong>{run.title}</strong><span>{RUN_STATE_LABEL[run.state]}</span></header>
-    {originals ? <FlowOriginalSummary count={run.operations.length} showHint={!runEnded(run.state) || finished > 0} /> : null}
+    {run.state === "unknown" ? <p className="agent-run-unknown-note" role="status">执行结果待核实，尚未确认成功；核对完成前请勿重复提交制作。</p> : null}
+    {originals ? <FlowOriginalSummary count={run.operations.length} showHint={!ended || finished > 0 || getProposalAutoEdit(proposal as ProposalWithAutoEdit) !== null} autoEdit={getProposalAutoEdit(proposal as ProposalWithAutoEdit)} context="run" hasSucceededOriginals={finished > 0} /> : null}
     <p>{run.operations.length} 个制作步骤 · 已完成 {finished}{percent !== null ? `（${percent}%）` : ""}
+      {videoOps.length > 0 ? ` · 已可播放 ${playableShots}/${videoOps.length} 镜` : null}
       {originals && finished > outputs.length ? ` · ${finished - outputs.length} 条原片暂不可查看` : null}</p>
-    <ol className="agent-run-operations">{run.operations.map(op => <li key={op.operationId} data-state={op.state}>
-      <span>{operationLabel(op, run.operations, originals)}{originals ? flowOriginalFacts(op, simulated) : op.kind === "video" && op.state === "succeeded"
-        && op.usage?.externalUnit === "flow_video_credits" && op.usage.resolution
-        ? ` · ${simulated ? "模拟" : "实际"}输出 ${op.usage.resolution}` : null}</span><small>{OP_STATE_LABEL[op.state]}</small>
-    </li>)}</ol>
+    <ol className="agent-run-operations">{run.operations.map(op => {
+      const opStateLabel = op.state === "pending" && ended ? "未执行"
+        : run.state === "unknown" && op.state !== "succeeded" ? "结果待核实"
+        : OP_STATE_LABEL[op.state];
+      return <li key={op.operationId} data-state={run.state === "unknown" && op.state !== "succeeded" ? "unknown" : op.state}>
+      <span>{operationLabel(op, run.operations, originals)}{originals ? flowOriginalFacts(op, simulated) : flowVideoOutputFacts(op, simulated)}</span><small>{opStateLabel}</small>
+    </li>;
+    })}</ol>
     {simulated ? <p className="agent-model-note">模拟执行 · 无真实媒体扣费</p> : null}
     {run.issue ? <p role="status">{run.issue.message}</p> : null}
     {run.audioSummary ? <AudioSummaryView summary={run.audioSummary} title="本次制作的声音" /> : null}
@@ -1363,31 +1540,70 @@ function MediaSources({ sources }: { sources: MediaContent["sources"] }) {
   </details>;
 }
 
-export function MediaPreview({ title, content, simulated, onTimeUpdate, initialTime, revision, finalized, mainProject, projects }: {
-  title?: string | undefined; content: MediaContent; revision?: ArtifactRevision; finalized?: boolean; mainProject?: RevisionRef | null; projects?: RevisionRef[]; simulated: boolean; onTimeUpdate?: ((seconds: number) => void) | undefined; initialTime?: number | undefined }) {
+export interface MediaPlaybackState {
+  currentTime: number;
+  duration: number | null;
+  paused: boolean;
+  event: "pause" | "play" | "seeked" | "timeupdate" | "metadata";
+}
+
+export function MediaPreview({ title, content, simulated, onTimeUpdate, onPlaybackChange, onDimensionsChange, initialTime, revision, finalized, mainProject, projects, hideDirectDownload = false }: {
+  title?: string | undefined; content: MediaContent; revision?: ArtifactRevision; finalized?: boolean; mainProject?: RevisionRef | null; projects?: RevisionRef[]; simulated: boolean;
+  onTimeUpdate?: ((seconds: number) => void) | undefined;
+  onPlaybackChange?: ((state: MediaPlaybackState) => void) | undefined;
+  onDimensionsChange?: ((dims: { width: number; height: number; durationSec: number | null }) => void) | undefined;
+  initialTime?: number | undefined;
+  hideDirectDownload?: boolean | undefined;
+}) {
   const url = blobUrl(content.blobId);
   const preview = content.upload?.previewBlobId ? blobUrl(content.upload.previewBlobId) : url;
   const [dimensions, setDimensions] = useState<{ blobId: string; width: number; height: number } | null>(null);
   const size = dimensions?.blobId === content.blobId ? dimensions : null;
+  const emitPlayback = (element: HTMLMediaElement, event: MediaPlaybackState["event"]) => {
+    const duration = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : null;
+    onPlaybackChange?.({ currentTime: element.currentTime, duration, paused: element.paused, event });
+  };
   return <div className="agent-preview-media">
-    {content.mimeType.startsWith("video/") ? <video key={preview} controls preload="metadata" src={preview} poster={blobUrl(content.blobId, "poster")} aria-label={finalized ? "定稿视频" : "视频预览"} onTimeUpdate={event => onTimeUpdate?.(event.currentTarget.currentTime)}
+    {content.mimeType.startsWith("video/") ? <video key={preview} controls playsInline preload="metadata" src={preview} poster={blobUrl(content.blobId, "poster")} aria-label={finalized ? "定稿视频" : "视频预览"}
+      onTimeUpdate={event => { onTimeUpdate?.(event.currentTarget.currentTime); emitPlayback(event.currentTarget, "timeupdate"); }}
+      onPause={event => emitPlayback(event.currentTarget, "pause")}
+      onPlay={event => emitPlayback(event.currentTarget, "play")}
+      onSeeked={event => emitPlayback(event.currentTarget, "seeked")}
       style={size ? { "--frame-video-ratio": size.width / size.height, aspectRatio: `${size.width} / ${size.height}` } as CSSProperties : undefined}
       onLoadedMetadata={event => {
         const video = event.currentTarget;
-        if (video.videoWidth && video.videoHeight) setDimensions({ blobId: content.blobId, width: video.videoWidth, height: video.videoHeight });
+        const durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+        if (video.videoWidth && video.videoHeight) {
+          setDimensions({ blobId: content.blobId, width: video.videoWidth, height: video.videoHeight });
+          onDimensionsChange?.({ width: video.videoWidth, height: video.videoHeight, durationSec });
+        } else if (durationSec !== null) {
+          onDimensionsChange?.({ width: 0, height: 0, durationSec });
+        }
         if (initialTime && Number.isFinite(video.duration)) video.currentTime = Math.min(initialTime, video.duration);
+        emitPlayback(video, "metadata");
       }}>{revision && content.subtitles?.mode === "soft" ? <track default kind="captions" label="作品字幕" src={subtitleDownloadUrl(revision, "vtt")} /> : null}</video>
       : content.mimeType.startsWith("image/") ? <img src={url} alt={content.upload?.fileName ?? "图片产出"} onLoad={event => {
         const image = event.currentTarget;
         setDimensions({ blobId: content.blobId, width: image.naturalWidth, height: image.naturalHeight });
+        if (image.naturalWidth && image.naturalHeight) onDimensionsChange?.({ width: image.naturalWidth, height: image.naturalHeight, durationSec: null });
       }} /> : <audio key={url} controls preload="metadata" src={url} aria-label={content.dub ? "配音预览" : content.upload || !content.sources?.length ? "音频预览" : "音乐预览"}
-        onTimeUpdate={event => onTimeUpdate?.(event.currentTarget.currentTime)} onLoadedMetadata={event => { if (initialTime && Number.isFinite(event.currentTarget.duration)) event.currentTarget.currentTime = Math.min(initialTime, event.currentTarget.duration); }} />}
+        onTimeUpdate={event => { onTimeUpdate?.(event.currentTarget.currentTime); emitPlayback(event.currentTarget, "timeupdate"); }}
+        onPause={event => emitPlayback(event.currentTarget, "pause")}
+        onPlay={event => emitPlayback(event.currentTarget, "play")}
+        onSeeked={event => emitPlayback(event.currentTarget, "seeked")}
+        onLoadedMetadata={event => {
+          const audio = event.currentTarget;
+          const durationSec = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null;
+          if (durationSec !== null) onDimensionsChange?.({ width: 0, height: 0, durationSec });
+          if (initialTime && Number.isFinite(audio.duration)) audio.currentTime = Math.min(initialTime, audio.duration);
+          emitPlayback(audio, "metadata");
+        }} />}
     {content.mimeType.startsWith("image/") && dimensions?.blobId === content.blobId && dimensions.width > 0 && dimensions.height > 0
       ? <span className="agent-stage-muted">实际尺寸 {dimensions.width}×{dimensions.height}</span> : null}
     {/* B13-POLISH-02 放映信息托条：连接说明/导出/来源收进同一条带，舞台内呈现为暖灰托盘（见 review-workspace.css）。 */}
     <div className="agent-stage-plinth">
       {simulated && !content.upload ? <small className="agent-stage-muted">模拟媒体连接</small> : null}
-      {revision ? <RevisionExports title={title} key={revision.revisionId} revision={revision} mainProject={mainProject} projects={projects} finalized={finalized} /> : <a href={`${url}?download=1`} download>下载文件</a>}
+      {revision ? <RevisionExports title={title} key={revision.revisionId} revision={revision} mainProject={mainProject} projects={projects} finalized={finalized} hideDirectDownload={hideDirectDownload} /> : !hideDirectDownload ? <a href={`${url}?download=1`} download>下载文件</a> : null}
       <MediaSources sources={content.sources} />
     </div>
   </div>;
@@ -1468,14 +1684,18 @@ export function ProjectPreview({ content, revision }: { content: CreativeProject
 }
 
 // 修订正文按 format 判别渲染；调用方只提供准确修订，不预读内容。
-export function RevisionBody({ title, revision, simulated, onTimeUpdate, initialTime, subtitleEditor }: { title?: string; revision: ArtifactRevision; simulated: boolean;
-  onTimeUpdate?: ((seconds: number) => void) | undefined; initialTime?: number | undefined; subtitleEditor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void } | undefined;
+export function RevisionBody({ title, revision, simulated, onTimeUpdate, onPlaybackChange, onDimensionsChange, initialTime, subtitleEditor, hideDirectDownload = false }: { title?: string; revision: ArtifactRevision; simulated: boolean;
+  onTimeUpdate?: ((seconds: number) => void) | undefined;
+  onPlaybackChange?: ((state: MediaPlaybackState) => void) | undefined;
+  onDimensionsChange?: ((dims: { width: number; height: number; durationSec: number | null }) => void) | undefined;
+  initialTime?: number | undefined; subtitleEditor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void; onBufferChange?: (() => void) | undefined } | undefined;
+  hideDirectDownload?: boolean | undefined;
 }) {
   const { content, archivedAt } = revision;
   if (archivedAt) return <p className="agent-stage-muted" role="status">这份历史草稿的媒体已超过保留期，现已归档。定稿和已认可版本仍可查看。</p>;
   if (content.format === "subtitles") return <Suspense fallback={<p>正在读取字幕…</p>}><SubtitleTrackPanel key={revision.revisionId} track={content} revision={revision} editor={subtitleEditor} /></Suspense>;
   if (content.format === "markdown") return <MarkdownBody content={content} />;
-  if (content.format === "media") return <MediaPreview title={title} revision={revision} content={content} simulated={simulated} onTimeUpdate={onTimeUpdate} initialTime={initialTime} />;
+  if (content.format === "media") return <MediaPreview title={title} revision={revision} content={content} simulated={simulated} onTimeUpdate={onTimeUpdate} onPlaybackChange={onPlaybackChange} onDimensionsChange={onDimensionsChange} initialTime={initialTime} hideDirectDownload={hideDirectDownload} />;
   if (content.format === "file") return <FilePreview content={content} />;
   return <ProjectPreview content={content} revision={revision} />;
 }

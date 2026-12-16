@@ -17,7 +17,17 @@ import {
 import { batchReadRevisionDigests } from "./artifact-store.js";
 import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections } from "./creative-work.js";
 import type { CreativeSkill, CreativeToolContext } from "./creative-runner.js";
-import { confirmationWorkQuery, readTurnEnvelope, referencedTurnProposals } from "./turn-context.js";
+import { confirmationWorkQuery, readTurnDirectorContext, readTurnEnvelope, referencedTurnProposals } from "./turn-context.js";
+import {
+  CONTINUATION_ACTIVE_TOOLS,
+  finishContinuationTurn,
+  getContinuationForRequest,
+  listActiveContinuationsForConversation,
+  markInterruptedContinuation,
+  readContinuationAllowedAssets,
+  startContinuationTurn,
+  toActiveContinuationContext,
+} from "./director/continuation.js";
 import type { AgentClock } from "./util.js";
 import {
   publishTurnDiagnostic,
@@ -76,7 +86,7 @@ const TOOL_NAMES = [
   "read_artifact", "deliver_artifacts", "prepare_production", "publish_project", "render_project", "edit_video",
   "read_proposal", "read_run", "list_production",
   "search_materials", "read_material_batch", "read_trends", "import_material", "dub_free", "create_subtitles",
-  "start_work", "read_work", "confirm_review", "record_work_feedback", "read_skill_file",
+  "start_work", "read_work", "confirm_review", "record_work_feedback", "update_work_memory", "read_skill_file",
 ] as const;
 
 const TOOL_PROGRESS_LABELS: Record<string, string> = {
@@ -85,13 +95,14 @@ const TOOL_PROGRESS_LABELS: Record<string, string> = {
   edit_video: "处理剪辑请求", publish_project: "保存制作工程", render_project: "提交视频渲染", prepare_production: "准备制作提案",
   read_run: "检查制作进展", list_production: "检查制作记录", read_proposal: "核对制作提案",
   dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕", start_work: "准备作品", read_work: "核对作品版本",
-  confirm_review: "记录认可", record_work_feedback: "记录修改意见", read_skill_file: "读取创作方法",
+  confirm_review: "记录认可", record_work_feedback: "记录修改意见", update_work_memory: "更新作品创作记忆", read_skill_file: "读取创作方法",
   read: "读取创作文件", write: "编写创作文件", edit: "修改创作文件", bash: "执行创作步骤",
 };
 
 export class ConversationRunner {
   current: CurrentTurn | null = null;
   private sessionHandle: ConversationSession | null = null;
+  private normalActiveToolNames: string[] | null = null;
   private loopPromise: Promise<void> | null = null;
   private subscribed = false;
   private closing = false;
@@ -148,7 +159,30 @@ export class ConversationRunner {
   private disposeSessionHandle(): void {
     this.sessionHandle?.session.dispose();
     this.sessionHandle = null;
+    this.normalActiveToolNames = null;
     this.subscribed = false;
+  }
+
+  private applyTurnToolPolicy(session: AgentSession, isContinuation: boolean): void {
+    const baseline = this.normalActiveToolNames ?? session.getActiveToolNames();
+    this.normalActiveToolNames = baseline;
+    const target = isContinuation
+      ? CONTINUATION_ACTIVE_TOOLS.filter(name => baseline.includes(name))
+      : baseline;
+    const current = session.getActiveToolNames();
+    if (current.length !== target.length || current.some((name, index) => name !== target[index])) {
+      session.setActiveToolsByName([...target]);
+    }
+  }
+
+  private restoreNormalTools(): void {
+    const session = this.session;
+    if (!session || !this.normalActiveToolNames) return;
+    const current = session.getActiveToolNames();
+    const baseline = this.normalActiveToolNames;
+    if (current.length !== baseline.length || current.some((name, index) => name !== baseline[index])) {
+      session.setActiveToolsByName([...baseline]);
+    }
   }
 
   private async performSkillReload(): Promise<void> {
@@ -159,6 +193,7 @@ export class ConversationRunner {
     const selection = session.model ? { model: session.model, thinkingLevel: session.thinkingLevel } : null;
     await session.reload();
     if (selection) await this.options.host.applySessionModel(session, selection);
+    this.normalActiveToolNames = session.getActiveToolNames();
   }
 
   private async applyDeferredSessionUpdates(): Promise<void> {
@@ -213,6 +248,7 @@ export class ConversationRunner {
         onContextReady: () => this.nativeTiming?.onContextReady(),
         onProviderRequest: () => this.nativeTiming?.onProviderRequest(),
         onProviderResponse: status => this.nativeTiming?.onProviderResponse(status),
+        isContinuationTurn: () => Boolean(this.holder.current?.continuation),
       },
     );
     if (!this.subscribed) {
@@ -220,6 +256,7 @@ export class ConversationRunner {
       this.subscribed = true;
     }
     this.sessionHandle = handle;
+    this.normalActiveToolNames = handle.session.getActiveToolNames();
     return handle.session;
   }
 
@@ -441,7 +478,7 @@ export class ConversationRunner {
   // 调用重新解析，不捕获首次的作品闭包；无指向的后续调用不覆盖激活（§11.6 S7）。
   private currentCreativeContext(): CreativeToolContext | null {
     const current = this.current;
-    if (!current || current.abortReason || !this.holder.current) return null;
+    if (!current || current.abortReason || !this.holder.current || this.holder.current.continuation) return null;
     const request = this.freshRequest(current.requestId);
     if (!request || request.state !== "running" || request.execution_epoch !== current.epoch || request.stop_requested) return null;
     const message = this.options.db.prepare("SELECT target_json, feedback_json, review_context_json FROM messages WHERE id=?")
@@ -495,6 +532,33 @@ export class ConversationRunner {
     const feedback = relatedWorkFeedback(this.options.db, this.conversationId,
       { workIds: referencedWorkIds, artifactIds: [...artifactIds] });
     const referencedProposals = referencedTurnProposals(this.options.db, request.owner_id, this.conversationId, references.proposalIds);
+    const activeContinuations = envelope.activeContinuations;
+    const enabledFreeKinds = [...new Set(envelope.services.flatMap(service => service.kinds))];
+    const directorContext = envelope.hasDirectorData
+      ? readTurnDirectorContext(this.options.db, request.owner_id, this.conversationId, editingWorkId, enabledFreeKinds)
+      : null;
+    const activeCont = this.holder.current.continuation;
+    const contRow = activeCont ? getContinuationForRequest(this.options.db, request.id) : undefined;
+    const allowedAssets = contRow ? readContinuationAllowedAssets(this.options.db, contRow) : undefined;
+    const allowedRevisionSet = allowedAssets ? new Set(allowedAssets.revisions.map(item => item.revisionId)) : null;
+    const scopedWorks = activeCont ? works.filter(work => work.id === activeCont.workId) : works;
+    const scopedArtifacts = activeCont && allowedRevisionSet
+      ? artifacts.filter(artifact => artifact.headRevisionId !== null && allowedRevisionSet.has(artifact.headRevisionId))
+      : artifacts;
+    const scopedProductionIndex = activeCont
+      ? {
+          proposals: {
+            items: envelope.productionIndex.proposals.items.filter(item => item.id === activeCont.proposalId),
+            nextCursor: null,
+          },
+          runs: {
+            items: envelope.productionIndex.runs.items.filter(item =>
+              item.id === activeCont.triggerRunId
+              || (contRow?.delivery_run_id !== null && item.id === contRow?.delivery_run_id)),
+            nextCursor: null,
+          },
+        }
+      : envelope.productionIndex;
     const context = {
       conversationId: this.conversationId,
       requestId: request.id,
@@ -506,23 +570,26 @@ export class ConversationRunner {
       feedback,
       // G4-2：本条消息带入的作品库选材（来源定稿视频与准确素材/工程文件）；
       // 物化后的会话内修订已在 references.artifacts 与 artifacts 清单里，可直接 read_artifact。
-      librarySelections: message.library_selections_json ? JSON.parse(message.library_selections_json) as LibrarySelection[] : [],
+      librarySelections: activeCont ? [] : (message.library_selections_json ? JSON.parse(message.library_selections_json) as LibrarySelection[] : []),
       // §11.7 来源7：当前明确作品已准备的选材输入位置（inputs/library/ 下，原字节），
       // 由持久行重新解析，不靠客户端临时 state；未准备或只读回退时为空。
-      libraryInputs: envelope.inputs.filter(input => input.work === editingWorkId).map(({ source_key, path }) => ({ source_key, path })),
-      referencedProposals,
-      works,
-      referencedWorkIds,
-      materialBatches: envelope.batches,
+      libraryInputs: activeCont ? [] : envelope.inputs.filter(input => input.work === editingWorkId).map(({ source_key, path }) => ({ source_key, path })),
+      referencedProposals: activeCont ? referencedProposals.filter(item => item.id === activeCont.proposalId) : referencedProposals,
+      works: scopedWorks,
+      referencedWorkIds: activeCont ? [activeCont.workId] : referencedWorkIds,
+      materialBatches: activeCont ? [] : envelope.batches,
       // 当前实际可用（已启用且凭据齐全）的素材来源与各自支持的类型；未启用的来源不出现在能力里。
-      materialServices: envelope.services,
-      mediaModels: this.options.mediaModels?.() ?? [],
+      materialServices: activeCont ? [] : envelope.services,
+      mediaModels: activeCont ? [] : (this.options.mediaModels?.() ?? []),
       productionAvailable: this.options.productionAvailable ?? false,
-      productionIndex: envelope.productionIndex,
+      productionIndex: scopedProductionIndex,
       lockedArtifactIds: envelope.locks,
-      artifacts,
+      artifacts: scopedArtifacts,
       proposalsPreparedThisRequest: envelope.prepared,
       deliveryClosed: request.delivery_closed === 1,
+      ...(activeCont ? { activeContinuation: allowedAssets ? { ...activeCont, allowedAssets } : activeCont } : {}),
+      ...(activeContinuations.length > 0 ? { activeContinuations } : {}),
+      ...(directorContext ? { directorContext } : {}),
     };
     return `[frame-current-state]${JSON.stringify(context)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。`;
   }
@@ -550,6 +617,14 @@ export class ConversationRunner {
     try {
       this.reportProgress("thinking", "准备请求");
       this.draftStream = new ArtifactDraftStream(request.id, draft => this.options.hub.emitDraft(this.conversationId, draft));
+      const pendingContinuation = getContinuationForRequest(this.options.db, request.id);
+      const startedContinuation = pendingContinuation
+        ? this.options.db.transaction(() => startContinuationTurn(this.options.db, claimedAt, request.id))()
+        : null;
+      if (pendingContinuation && !startedContinuation) {
+        outcome = "stopped";
+        return;
+      }
       this.holder.current = {
         actorId: request.owner_id,
         conversationId: this.conversationId,
@@ -557,6 +632,10 @@ export class ConversationRunner {
         executionEpoch: epoch,
         target: request.target_json ? (JSON.parse(request.target_json) as Target) : null,
         actionSourceMessageId: request.message_id,
+        ...(startedContinuation ? {
+          activatedWorkId: startedContinuation.work_id,
+          continuation: toActiveContinuationContext(startedContinuation),
+        } : {}),
       };
       this.pendingSteerSources.length = 0;
 
@@ -604,6 +683,7 @@ export class ConversationRunner {
         recovery = conversation.pi_checkpoint_json;
       }
       const session = await this.ensureSession(conversation.pi_session_id, recovery, selection);
+      this.applyTurnToolPolicy(session, Boolean(startedContinuation));
       const before = this.freshRequest(request.id);
       if (!before || before.state !== "running" || before.execution_epoch !== epoch || before.stop_requested) {
         outcome = "stopped";
@@ -657,6 +737,22 @@ export class ConversationRunner {
                 try {
                   if (useContinuation) {
                     await session.agent.continue();
+                  } else if (startedContinuation) {
+                    // 主动接续以 custom_message 触发 Pi 回合，绝不在原生会话树里伪造 user 发言。
+                    await session.sendCustomMessage(
+                      {
+                        customType: "frame_continuation",
+                        content: promptText,
+                        display: false,
+                        details: {
+                          continuationId: startedContinuation.id,
+                          workId: startedContinuation.work_id,
+                          triggerRunId: startedContinuation.run_id,
+                          proposalId: startedContinuation.proposal_id,
+                        },
+                      },
+                      { triggerTurn: true },
+                    );
                   } else {
                     await session.prompt(promptText, promptOptions);
                   }
@@ -832,6 +928,7 @@ export class ConversationRunner {
     } finally {
       await Promise.allSettled(this.steering.values());
       this.session?.clearQueue();
+      this.restoreNormalTools();
       this.pendingSteerSources.length = 0;
       // 同步摘除当前回合上下文：之后的 steer 不可能落进本回合，工具调用立刻失去上下文。
       if (this.current?.requestId === request.id) this.current = null;
@@ -888,6 +985,7 @@ export class ConversationRunner {
       saveAssistantMessage(this.options.db, now, request, assistantText, outcome);
       markRequestTerminal(this.options.db, now, request, outcome, completionReason);
       finalizeRequestMessages(this.options.db, now, request, outcome);
+      finishContinuationTurn(this.options.db, now, request.id, outcome, abortReason ?? undefined);
       const notice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
       if (notice) {
         insertMessage(this.options.db, now, {
@@ -993,7 +1091,10 @@ async function rewindPreOutputAttempt(session: AgentSession, leafBeforePrompt: s
     ? 0
     : branch.findIndex(entry => entry.id === leafBeforePrompt) + 1;
   if (leafBeforePrompt !== null && startIdx === 0) return;
-  const addedUser = branch.slice(startIdx).find(entry => entry.type === "message" && entry.message.role === "user");
+  const addedUser = branch.slice(startIdx).find(entry =>
+    (entry.type === "message" && entry.message.role === "user")
+    || (entry.type === "custom_message" && entry.customType === "frame_continuation"),
+  );
   if (!addedUser) return;
   await session.navigateTree(addedUser.id);
 }
@@ -1255,6 +1356,7 @@ export function recoverInterruptedRequests(db: AgentDatabase, clock: AgentClock)
       if (!fresh || fresh.state !== "running") return;
       markRequestTerminal(db, clock(), fresh, "failed");
       finalizeRequestMessages(db, clock(), fresh, "failed");
+      markInterruptedContinuation(db, clock(), fresh.id);
       // 不伪造 toolResult，也不丢掉整条会话。下次显式请求在 Pi 原生树上从本轮开始前分支。
       const conversation = getConversation(db, fresh.owner_id, fresh.conversation_id)!;
       const checkpoint = conversation.pi_checkpoint_json ? JSON.parse(conversation.pi_checkpoint_json) as { requestId?: string; conversationId?: string; queueSeq?: number } : null;

@@ -34,6 +34,30 @@ export interface VideoFileFacts {
   h264Preview?: boolean;
   aacPreview?: boolean;
   hdr?: boolean;
+  videoCodec?: string;
+  audioCodec?: string;
+  audioSampleRate?: number;
+  audioChannels?: number;
+  subtitleStreamCount?: number;
+}
+
+export interface Mp4FaststartFacts {
+  validMp4: boolean;
+  faststart: boolean;
+  moovOffset: number | null;
+  mdatOffset: number | null;
+  boxes: string[];
+}
+
+export interface SignalInterval {
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+}
+
+export interface MediaSignalFacts {
+  blackIntervals: SignalInterval[];
+  silenceIntervals: SignalInterval[];
 }
 
 // 只有 ffprobe 明确拒绝媒体或结构不符才归为坏文件；工具启动/超时错误仍由调用者处理。
@@ -223,7 +247,7 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
   try {
     ({ stdout } = await run(ffprobePath, [
       "-v", "error", ...localMediaFormats, "-show_entries",
-      "format=duration,start_time,format_name:format_tags=major_brand:stream=codec_type,codec_name,pix_fmt,color_transfer,start_time,nb_frames,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration:stream_side_data=rotation:stream_tags=DURATION",
+      "format=duration,start_time,format_name:format_tags=major_brand:stream=codec_type,codec_name,pix_fmt,color_transfer,start_time,nb_frames,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration,channels,sample_rate:stream_side_data=rotation:stream_tags=DURATION",
       "-of", "json", file,
     ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }));
   } catch (error) {
@@ -231,7 +255,7 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
     throw error;
   }
   const parsed = JSON.parse(stdout) as {
-    streams?: { codec_type?: string; start_time?: string; codec_name?: string; pix_fmt?: string; color_transfer?: string; nb_frames?: string; width?: number; height?: number; sample_aspect_ratio?: string; side_data_list?: { rotation?: number }[]; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; tags?: { DURATION?: string } }[];
+    streams?: { codec_type?: string; start_time?: string; codec_name?: string; pix_fmt?: string; color_transfer?: string; nb_frames?: string; width?: number; height?: number; sample_aspect_ratio?: string; side_data_list?: { rotation?: number }[]; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; channels?: number; sample_rate?: string; tags?: { DURATION?: string } }[];
     format?: { duration?: string; start_time?: string; format_name?: string; tags?: { major_brand?: string } };
   };
   const video = parsed.streams?.find(stream => stream.codec_type === "video");
@@ -243,7 +267,10 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
   const duration = Number(parsed.format?.duration ?? Number.NaN);
   if (!Number.isFinite(duration) || duration <= 0) throw new InvalidVideoFile("视频时长不可读。");
   const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
+  const subtitleStreamCount = parsed.streams?.filter(stream => stream.codec_type === "subtitle").length ?? 0;
   const hasAudio = audio !== undefined;
+  const audioSampleRate = audio?.sample_rate ? Number(audio.sample_rate) : undefined;
+  const audioChannels = typeof audio?.channels === "number" && audio.channels > 0 ? audio.channels : undefined;
   const offset = Number(video.start_time) - Number(parsed.format?.start_time);
   const audioLead = Number(video.start_time) - Number(audio?.start_time);
   // 轨级画面时长：MP4 常见于 stream.duration（秒）；WebM/Matroska 写在视频轨自身标签 DURATION
@@ -274,9 +301,193 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
     ...(Number.isFinite(offset) && offset !== 0 ? { videoOffsetMs: Math.round(offset * 1000) } : {}),
     ...(video.nb_frames !== undefined ? { frameCount: Number(video.nb_frames) } : {}),
     ...(audio?.duration !== undefined ? { audioDurationMs: Math.round(Number(audio.duration) * 1000) } : {}),
+    ...(video.codec_name ? { videoCodec: video.codec_name } : {}),
+    ...(audio?.codec_name ? { audioCodec: audio.codec_name } : {}),
+    ...(audioSampleRate !== undefined && Number.isFinite(audioSampleRate) && audioSampleRate > 0 ? { audioSampleRate } : {}),
+    ...(audioChannels !== undefined ? { audioChannels } : {}),
+    ...(subtitleStreamCount > 0 ? { subtitleStreamCount } : {}),
     frameRate: parseFrameRate(video.avg_frame_rate), nominalFrameRate: parseFrameRate(video.r_frame_rate),
     mimeType,
   };
+}
+
+/**
+ * 核实 MP4 顶层 ISO-BMFF box 顺序：仅在 ftyp 存在且 moov 位于 mdat 之前时确认已满足移动端 faststart。
+ * 只读取每个 box 的 8/16 字节头部并按大小跳转，不读入 mdat 载荷。
+ */
+export async function inspectMp4Faststart(file: string): Promise<Mp4FaststartFacts> {
+  const handle = await open(file, "r");
+  try {
+    const fileSize = (await handle.stat()).size;
+    const header = Buffer.alloc(16);
+    const boxes: string[] = [];
+    let offset = 0;
+    let moovOffset: number | null = null;
+    let mdatOffset: number | null = null;
+    let sawFtyp = false;
+    for (let count = 0; count < 512 && offset + 8 <= fileSize; count++) {
+      const toRead = Math.min(16, fileSize - offset);
+      const { bytesRead } = await handle.read(header, 0, toRead, offset);
+      if (bytesRead < 8) break;
+      const size32 = header.readUInt32BE(0);
+      const type = header.subarray(4, 8).toString("latin1");
+      let boxSize: number;
+      if (size32 === 0) {
+        boxSize = fileSize - offset;
+      } else if (size32 === 1) {
+        if (bytesRead < 16) break;
+        const size64 = Number(header.readBigUInt64BE(8));
+        if (!Number.isSafeInteger(size64) || size64 < 16) break;
+        boxSize = size64;
+      } else {
+        if (size32 < 8) break;
+        boxSize = size32;
+      }
+      if (offset + boxSize > fileSize) break;
+      boxes.push(type);
+      if (type === "ftyp" && offset === 0) sawFtyp = true;
+      if (type === "moov" && moovOffset === null) moovOffset = offset;
+      if (type === "mdat" && mdatOffset === null) mdatOffset = offset;
+      offset += boxSize;
+    }
+    const validMp4 = sawFtyp && moovOffset !== null;
+    const faststart = validMp4 && (mdatOffset === null || moovOffset! < mdatOffset);
+    return { validMp4, faststart, moovOffset, mdatOffset, boxes };
+  } finally {
+    await handle.close();
+  }
+}
+
+function parseBlackIntervals(stderr: string, durationMs: number): SignalInterval[] {
+  const intervals: SignalInterval[] = [];
+  for (const match of stderr.matchAll(/black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)/g)) {
+    const startMs = Math.max(0, Math.round(Number(match[1]) * 1000));
+    const endMs = Math.min(durationMs, Math.round(Number(match[2]) * 1000));
+    const spanMs = Math.max(0, endMs - startMs);
+    if (spanMs > 0) intervals.push({ startMs, endMs, durationMs: spanMs });
+  }
+  return intervals;
+}
+
+function parseSilenceIntervals(stderr: string, durationMs: number): SignalInterval[] {
+  const intervals: SignalInterval[] = [];
+  let pendingStartMs: number | null = null;
+  for (const line of stderr.split(/\r?\n/)) {
+    const startMatch = /silence_start:\s*(-?[\d.]+)/.exec(line);
+    if (startMatch) {
+      pendingStartMs = Math.max(0, Math.round(Number(startMatch[1]) * 1000));
+      continue;
+    }
+    const endMatch = /silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/.exec(line);
+    if (endMatch) {
+      const endMs = Math.min(durationMs, Math.round(Number(endMatch[1]) * 1000));
+      const rawDurationMs = Math.round(Number(endMatch[2]) * 1000);
+      const startMs = pendingStartMs ?? Math.max(0, endMs - rawDurationMs);
+      pendingStartMs = null;
+      if (endMs > startMs) intervals.push({ startMs, endMs, durationMs: endMs - startMs });
+    }
+  }
+  // 结尾持续静音时 FFmpeg 可能只输出 silence_start，按总时长收口。
+  if (pendingStartMs !== null && durationMs > pendingStartMs) {
+    intervals.push({ startMs: pendingStartMs, endMs: durationMs, durationMs: durationMs - pendingStartMs });
+  }
+  return intervals;
+}
+
+/**
+ * 单遍受控 FFmpeg 解码与信号检测：验证视音频完整可解码（-xerror），并采集黑帧与静音区间。
+ */
+export async function inspectMediaSignals(
+  file: string,
+  durationMs: number,
+  options: {
+    ffmpegPath?: string;
+    hasAudio: boolean;
+    blackMinDurationSec?: number;
+    blackPicTh?: number;
+    blackPixTh?: number;
+    silenceNoiseDb?: number;
+    silenceMinDurationSec?: number;
+    signal?: AbortSignal;
+  },
+): Promise<MediaSignalFacts> {
+  const ffmpeg = options.ffmpegPath ?? "ffmpeg";
+  const blackMin = options.blackMinDurationSec ?? 0.4;
+  const blackPic = options.blackPicTh ?? 0.98;
+  const blackPix = options.blackPixTh ?? 0.05;
+  const silenceNoise = options.silenceNoiseDb ?? -50;
+  const silenceMin = options.silenceMinDurationSec ?? 0.5;
+  const args = [
+    "-nostdin",
+    "-hide_banner",
+    "-loglevel", "info",
+    "-xerror",
+    ...localMediaFormats,
+    "-threads", "2",
+    "-i", file,
+    "-map", "0:v:0",
+    "-vf", `blackdetect=d=${blackMin}:pic_th=${blackPic}:pix_th=${blackPix}`,
+    ...(options.hasAudio
+      ? ["-map", "0:a:0", "-af", `silencedetect=noise=${silenceNoise}dB:d=${silenceMin}`]
+      : ["-an"]),
+    "-f", "null",
+    "-",
+  ];
+  let stderr: string;
+  try {
+    ({ stderr } = await run(ffmpeg, args, {
+      timeout: 180_000,
+      maxBuffer: 8 * 1024 * 1024,
+      ...(options.signal ? { signal: options.signal } : {}),
+    }));
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    if (typeof (error as NodeJS.ErrnoException).code === "number") {
+      const detail = ((error as { stderr?: string }).stderr ?? "").trim().slice(-240);
+      throw new InvalidVideoFile(`视频或音轨无法完整解码${detail ? `：${detail}` : "。"}`);
+    }
+    throw error;
+  }
+  return {
+    blackIntervals: parseBlackIntervals(stderr, durationMs),
+    silenceIntervals: options.hasAudio ? parseSilenceIntervals(stderr, durationMs) : [],
+  };
+}
+
+/** 仅扫描音频轨静音区间（供节奏/对白去停顿剪辑复用）。 */
+export async function detectAudioSilences(
+  file: string,
+  durationMs: number,
+  options: {
+    ffmpegPath?: string;
+    noiseDb?: number;
+    minDurationSec?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<SignalInterval[]> {
+  const ffmpeg = options.ffmpegPath ?? "ffmpeg";
+  const noiseDb = options.noiseDb ?? -38;
+  const minDurationSec = options.minDurationSec ?? 0.35;
+  const args = [
+    "-nostdin",
+    "-hide_banner",
+    "-loglevel", "info",
+    "-xerror",
+    ...localMediaFormats,
+    "-threads", "2",
+    "-i", file,
+    "-vn",
+    "-map", "0:a:0",
+    "-af", `silencedetect=noise=${noiseDb}dB:d=${minDurationSec}`,
+    "-f", "null",
+    "-",
+  ];
+  const { stderr } = await run(ffmpeg, args, {
+    timeout: 120_000,
+    maxBuffer: 4 * 1024 * 1024,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  return parseSilenceIntervals(stderr, durationMs);
 }
 
 /** 仅复制主视频轨。目标位于私有暂存目录，不能覆盖下载回执对应的原文件。 */

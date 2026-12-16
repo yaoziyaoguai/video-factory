@@ -6,6 +6,7 @@ import { checkCommandReceipt, emptyReferences, insertMessage, insertQueuedReques
 import { parseCreationState, recordWorkReviewConfirmation, requireWork, workInFlight, writeWorkState } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
 import { localChoices, sceneChoices, speechChoices, type EditChoices, type RequiredRanges } from "./edit-analysis.js";
+import { wantsTightenSpeechPauses } from "./finishing-rhythm.js";
 import { judgeSelection, reconcileCraftSummary, wantsForbidEndingHold, type JudgeEdit } from "./edit-judgment.js";
 import { speechSelection } from "./speech-selection.js";
 import {
@@ -495,7 +496,9 @@ export class EditService {
         if (cached !== undefined) job.cacheHits++;
         const timing: SpeechTiming = cached === undefined ? await this.transcribe(file, signal, progress, facts.audioLeadMs) : JSON.parse(cached);
         signal.throwIfAborted();
-        const analysis = speechChoices(slot, source, timing);
+        const analysis = speechChoices(slot, source, timing, {
+          tightenPauses: wantsTightenSpeechPauses(job.goal, job.sourceGoal),
+        });
         if (cached === undefined) this.db.prepare("INSERT OR IGNORE INTO edit_speech VALUES(?,?,?,?)").run(scope.ownerId, scope.conversationId, key, canonicalJson(timing));
         items.push(...analysis.items);
         tracks.push({ format: "subtitles", source: source.ref, stylePreset: "clean_bottom", alignment: "local_asr", words: timing.words, cues: analysis.cues });

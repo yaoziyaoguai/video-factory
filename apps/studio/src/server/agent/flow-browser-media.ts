@@ -10,6 +10,7 @@ import type {
   ExecutionInput,
   ExecutionObservation,
   ExternalMembershipQuote,
+  FlowVideoDownloadOption,
   InputRef,
   MarkdownContent,
   ModelBinding,
@@ -17,6 +18,7 @@ import type {
   OperationSpec,
   ProviderUsage,
   RecoveryQuery,
+  VideoParameters,
 } from "../../shared/agent/generated/contracts.js";
 import { markdownFullText } from "../../shared/agent/markdown.js";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
@@ -25,7 +27,7 @@ import { requireConversation } from "./conversation-store.js";
 import { resolveContentSource, sameContentSource } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
-import { FLOW_VIDEO_BASE_URL, flowVideoProfile, flowVideoValidator, type FlowMusicProfile, type FlowVideoProfile } from "./media-config.js";
+import { FLOW_VIDEO_BASE_URL, flowVideoHdMaxCredits, flowVideoProfile, flowVideoValidator, type FlowMusicProfile, type FlowVideoProfile } from "./media-config.js";
 import {
   durationMismatch,
   audioModeMismatch,
@@ -123,8 +125,10 @@ export interface FlowTaskReply {
   unit: FlowCreditUnit;
   creditsQuoted?: number;
   observedBalanceBefore?: number;
+  downloadBalanceBefore?: number;
   observedBalanceAfter?: number;
   observedBalanceDelta?: number;
+  downloadOption?: FlowVideoDownloadOption;
   mediaSha256?: string;
   contentType?: string;
   code?: FlowSidecarCode;
@@ -167,7 +171,27 @@ const ALLOWED_STATES: ReadonlySet<string> = new Set([
 const ALLOWED_QUOTE_STATES: ReadonlySet<string> = new Set([
   "auth_required", "quote_unavailable",
 ]);
+const ALLOWED_VIDEO_DOWNLOAD_OPTIONS: ReadonlySet<FlowVideoDownloadOption> = new Set([
+  "720p_original",
+  "1080p_zero_credits",
+  "1080p_free",
+  "1080p_included",
+  "1080p_credits",
+]);
 const SHA256_RE = /^[a-f0-9]{64}$/;
+
+function parseDownloadOption(value: unknown, channel: FlowChannel): FlowVideoDownloadOption | undefined {
+  if (channel !== "flow_video" || typeof value !== "string") return undefined;
+  const trimmed = value.trim() as FlowVideoDownloadOption;
+  return ALLOWED_VIDEO_DOWNLOAD_OPTIONS.has(trimmed) ? trimmed : undefined;
+}
+
+function capabilityUnavailableQuoteMessage(channel: FlowChannel, detail: string): string {
+  if (channel === "flow_music") {
+    return `Flow Music 侧车当前页面的创作入口未识别（可能停留在非 Flow Music / Producer 聊天或作曲视图，或存在未清空草稿）；已保留页面草稿，未创建提案，无任何扣费或提交（${detail}）。请在云端浏览器切回空白的 Flow Music Producer 聊天或作曲页后重试，或直接使用现有免费本地程序配乐 / 上传音频文件继续制作。`;
+  }
+  return `Flow 视频侧车当前页面的创作入口、目标型号或参数组合未识别（可能停留在非项目创作页、智能体面板或存在未清空草稿）；已保留页面草稿，未创建提案，无任何扣费或提交（${detail}）。`;
+}
 
 function parseSidecarCode(value: unknown): FlowSidecarCode | null {
   if (typeof value !== "string") return null;
@@ -359,6 +383,12 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
             `Flow 核价拒绝了本次输入参数（${error.message}）；未创建提案。`,
           );
         }
+        if (error.code === "CAPABILITY_UNAVAILABLE") {
+          throw new AgentError(
+            "CAPABILITY_UNAVAILABLE",
+            capabilityUnavailableQuoteMessage(req.channel, error.message),
+          );
+        }
         if (error.code === "RATE_LIMITED" || error.code === "BROWSER_UNAVAILABLE") {
           throw new AgentError(
             "TEMPORARILY_UNAVAILABLE",
@@ -400,6 +430,12 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       throw new AgentError(
         "INVALID_INPUT",
         `${FLOW_CODE_MESSAGES.INVALID_INPUT}（INVALID_INPUT）；未创建提案。`,
+      );
+    }
+    if (bodyCode === "CAPABILITY_UNAVAILABLE") {
+      throw new AgentError(
+        "CAPABILITY_UNAVAILABLE",
+        capabilityUnavailableQuoteMessage(req.channel, `${FLOW_CODE_MESSAGES.CAPABILITY_UNAVAILABLE}（CAPABILITY_UNAVAILABLE）`),
       );
     }
     if (bodyCode === "RATE_LIMITED" || bodyCode === "BROWSER_UNAVAILABLE") {
@@ -472,11 +508,14 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       throw new Error("Flow 侧车返回的任务状态或积分单位无效。");
     }
     const num = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) ? v : undefined;
+    const nonNeg = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
     // 旧侧车可能用报价或余额差填充 creditsSpent，任务回执没有逐单扣费来源。
-    const creditsQuoted = num(raw.creditsQuoted);
-    const observedBalanceBefore = num(raw.observedBalanceBefore);
-    const observedBalanceAfter = num(raw.observedBalanceAfter);
+    const creditsQuoted = nonNeg(raw.creditsQuoted);
+    const observedBalanceBefore = nonNeg(raw.observedBalanceBefore);
+    const downloadBalanceBefore = nonNeg(raw.downloadBalanceBefore);
+    const observedBalanceAfter = nonNeg(raw.observedBalanceAfter);
     const observedBalanceDelta = num(raw.observedBalanceDelta);
+    const downloadOption = parseDownloadOption(raw.downloadOption, channel);
     const mediaSha256 = typeof raw.mediaSha256 === "string" && SHA256_RE.test(raw.mediaSha256.trim().toLowerCase())
       ? raw.mediaSha256.trim().toLowerCase()
       : undefined;
@@ -494,8 +533,10 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       unit,
       ...(creditsQuoted !== undefined ? { creditsQuoted } : {}),
       ...(observedBalanceBefore !== undefined ? { observedBalanceBefore } : {}),
+      ...(downloadBalanceBefore !== undefined ? { downloadBalanceBefore } : {}),
       ...(observedBalanceAfter !== undefined ? { observedBalanceAfter } : {}),
       ...(observedBalanceDelta !== undefined ? { observedBalanceDelta } : {}),
+      ...(downloadOption !== undefined ? { downloadOption } : {}),
       ...(mediaSha256 ? { mediaSha256 } : {}),
       ...(contentType ? { contentType } : {}),
       ...(code ? { code } : {}),
@@ -688,6 +729,37 @@ function assertFlowVideoTextOnly(
   }
 }
 
+/**
+ * 卡内视频换绑共用参数投影：事务外核价与事务内落盘必须产出完全一致的参数与摘要。
+ * - 切出 flow-browser 时剥离 Flow 专属字段（outputCount、hdMaxCredits）；
+ * - 原操作本就是 flow-browser 时保留原 hdMaxCredits，老冻结单不隐式新增授权；
+ * - 从非 Flow 模型新切入 flow-browser 时，仅对已知型号与时长附带对应 hdMaxCredits。
+ */
+export function reboundFlowVideoParameters(
+  previousProviderId: string,
+  parameters: VideoParameters,
+  nextModel: ModelBinding,
+): VideoParameters {
+  let resolution = parameters.resolution;
+  // 720p 与 720P 为同一分辨率的供应商大小写差异（Seedance/Colab/Flow vs 万相），保持用户原分辨率意图对齐格式。
+  if (resolution.toLowerCase() === "720p") {
+    resolution = nextModel.providerId === "wan" ? "720P" : "720p";
+  }
+  if (nextModel.providerId !== "flow-browser") {
+    const { outputCount: _outputCount, hdMaxCredits: _hdMaxCredits, ...videoParams } = parameters;
+    return { ...videoParams, resolution };
+  }
+  if (previousProviderId === "flow-browser") {
+    return { ...parameters, resolution };
+  }
+  const hdMaxCredits = flowVideoHdMaxCredits(nextModel.modelId, parameters.durationSeconds);
+  return {
+    ...parameters,
+    resolution,
+    ...(hdMaxCredits !== null ? { hdMaxCredits } : {}),
+  };
+}
+
 export function buildFlowQuotePayload(
   db: AgentDatabase,
   op: Extract<OperationRequest | OperationSpec, { kind: "video" | "music" }>,
@@ -708,6 +780,8 @@ export function buildFlowQuotePayload(
       resolution: op.parameters.resolution.toLowerCase(),
       audioMode: op.parameters.audioMode,
       outputCount: requestedCount,
+      // 仅当操作显式带有 hdMaxCredits 时写入并签入 inputDigest；旧请求缺省该字段时不写入、不新增高清扣点。
+      ...(op.parameters.hdMaxCredits !== undefined ? { hdMaxCredits: op.parameters.hdMaxCredits } : {}),
     };
     return { channel: "flow_video", modelId: op.model.modelId, prompt, parameters, outputCount: requestedCount };
   }
@@ -797,13 +871,25 @@ function renewedQuoteIssue(frozen: ExternalMembershipQuote, fresh: ExternalMembe
   return null;
 }
 
+function isFlowCreditHdAuthorized(op: Extract<OperationSpec, { kind: "video" | "music" }>): boolean {
+  return op.kind === "video"
+    && op.model.providerId === "flow-browser"
+    && op.parameters.hdMaxCredits !== undefined
+    && flowVideoHdMaxCredits(op.model.modelId, op.parameters.durationSeconds) !== null;
+}
+
 function flowUsageFrom(
   channel: FlowChannel,
   quote: ExternalMembershipQuote,
   reply: FlowTaskReply,
+  allowCreditHdDownload: boolean,
   mediaFacts?: { durationMs: number; width?: number; height?: number; resolution?: string },
 ): ProviderUsage {
   const creditsQuoted = quote.credits === null ? null : reply.creditsQuoted ?? quote.credits;
+  // 1080p_credits 仅限已知型号、已知时长且已授权 hdMaxCredits 的 Flow 视频操作；老冻结单不隐式标为按积分授权高清。
+  const downloadOption = reply.downloadOption === "1080p_credits" && !allowCreditHdDownload
+    ? undefined
+    : reply.downloadOption;
   return {
     externalUnit: expectedUnitForChannel(channel),
     ...(creditsQuoted !== null ? { estimatedExternalAmount: creditsQuoted } : {}),
@@ -820,6 +906,10 @@ function flowUsageFrom(
       quoteId: quote.quoteId,
       creditsQuoted,
       outputCount: quote.outputCount,
+      ...(downloadOption !== undefined ? { downloadOption } : {}),
+      ...(reply.observedBalanceBefore !== undefined ? { observedBalanceBefore: reply.observedBalanceBefore } : {}),
+      ...(reply.downloadBalanceBefore !== undefined ? { downloadBalanceBefore: reply.downloadBalanceBefore } : {}),
+      ...(reply.observedBalanceAfter !== undefined ? { observedBalanceAfter: reply.observedBalanceAfter } : {}),
     },
   };
 }
@@ -1211,7 +1301,7 @@ export class FlowMediaPort implements MediaExecutionPort {
     if (op.kind === "video" && query.providerTaskId && taskId !== query.providerTaskId) {
       return this.observations.stableUnknown(query.attemptId, "Flow 视频任务号与原回执不一致，保留原任务继续核对。", query.providerTaskId);
     }
-    const partialUsage = flowUsageFrom(expectedChannel, quote, reply);
+    const partialUsage = flowUsageFrom(expectedChannel, quote, reply, isFlowCreditHdAuthorized(op));
 
     if (reply.state === "queued" || reply.state === "submitted") {
       if (taskId) {
@@ -1291,7 +1381,7 @@ export class FlowMediaPort implements MediaExecutionPort {
   ): Promise<ExecutionObservation> {
     const attemptDir = path.join(this.options.workRoot, query.attemptId);
     const expectedChannel: FlowChannel = op.kind === "video" ? "flow_video" : "flow_music";
-    const partialUsage = flowUsageFrom(expectedChannel, quote, reply);
+    const partialUsage = flowUsageFrom(expectedChannel, quote, reply, isFlowCreditHdAuthorized(op));
     const failNonCompliant = (reason: string): ExecutionObservation =>
       this.db.transaction(() => {
         const obs = this.observations.nonCompliant(query.attemptId, query.providerTaskId, reason);
@@ -1415,7 +1505,7 @@ export class FlowMediaPort implements MediaExecutionPort {
         return failNonCompliant("落盘文件全量 SHA-256 复验不一致。");
       }
 
-      const usage = flowUsageFrom(expectedChannel, quote, reply, usageMediaFacts);
+      const usage = flowUsageFrom(expectedChannel, quote, reply, isFlowCreditHdAuthorized(op), usageMediaFacts);
       const commitOutput = (file: typeof prepared, outputDuration: number): ExecutionObservation => {
         const run = runRow(this.db, query.runId);
         const blob = this.blobs.withRegistration(run.owner_id, run.conversation_id, register => {

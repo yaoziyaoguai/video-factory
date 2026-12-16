@@ -11,6 +11,7 @@ import datetime as dt
 import hashlib
 import http.cookiejar
 import json
+import math
 import mimetypes
 import os
 import pathlib
@@ -329,8 +330,24 @@ class MediaValidationError(ValueError):
     """Downloaded or generated media file failed integrity verification."""
 
 
-def verify_media_file(path: pathlib.Path, expected_kind: str) -> dict[str, Any]:
+class MediaProbeTimeoutError(TimeoutError):
+    """Media probe (`ffprobe`) exceeded its bounded timeout; file validity is not yet determined."""
+
+
+def verify_media_file(
+    path: pathlib.Path,
+    expected_kind: str,
+    *,
+    probe_timeout_s: float | None = None,
+) -> dict[str, Any]:
     """Validate container signature, non-zero payload, and optional ffprobe metadata."""
+    if probe_timeout_s is not None and (
+        isinstance(probe_timeout_s, bool)
+        or not isinstance(probe_timeout_s, (int, float))
+        or not math.isfinite(probe_timeout_s)
+        or probe_timeout_s <= 0
+    ):
+        raise ValueError(f"probe_timeout_s must be a positive finite number, got {probe_timeout_s!r}")
     if not path.is_file():
         raise MediaValidationError(f"Media file does not exist: {path}")
     size = path.stat().st_size
@@ -383,21 +400,27 @@ def verify_media_file(path: pathlib.Path, expected_kind: str) -> dict[str, Any]:
 
     ffprobe = shutil.which("ffprobe")
     if ffprobe:
-        proc = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration:stream=codec_type,width,height,sample_rate,channels",
-                "-of",
-                "json",
-                str(path),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration:stream=codec_type,width,height,sample_rate,channels",
+                    "-of",
+                    "json",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=probe_timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise MediaProbeTimeoutError(
+                f"ffprobe timed out after {probe_timeout_s}s probing {path}"
+            ) from exc
         if proc.returncode != 0:
             raise MediaValidationError(f"ffprobe rejected {path}: {proc.stderr.strip()}")
         try:

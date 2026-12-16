@@ -1,10 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Check, ChevronRight, FileText, Search, X } from "lucide-react";
-import type { ArtifactHead, ArtifactRevision, ContentSource, ReviewGroup, ReviewItem, ReviewRole, Work } from "../../shared/agent/generated/contracts.js";
+import type { ArtifactHead, ArtifactRevision, ContentSource, EditJob, Proposal, RequestProgress, ReviewGroup, ReviewItem, ReviewRole, Run, Work } from "../../shared/agent/generated/contracts.js";
 import { sameSource, useNearViewport, useStageRevision } from "./review-content.js";
 import { ReviewContentSummary } from "./ReviewContentSummary.js";
 import { RevisionCover } from "./RevisionCover.js";
 import type { ReviewNavigation } from "./WorkStagePanel.js";
+import { WorkRunProgressStrip } from "./WorkRunProgressStrip.js";
+import { rankWorkVideoDeliveries, summarizeWorkStageStatus, type StageComposeAction } from "./work-workbench-model.js";
 
 const PAGE_SIZE = 8;
 const isPending = (item: ReviewItem) => item.draft !== null && !sameSource(item.draft, item.approved);
@@ -30,11 +32,16 @@ function WorkRowCover({ source, revisions, onRevisionLoaded, active }: {
   return <RevisionCover ref={coverRef} revision={revision} source={source} unavailable={error} />;
 }
 
-export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, revisions, onRevisionLoaded, artifacts, onOpenArtifact, hasMoreArtifacts = false, onMoreArtifacts, hasMoreWorks = false, onMoreWorks, active = true, children, toolbar }: {
+export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, revisions, onRevisionLoaded, artifacts, onOpenArtifact, runs = [], proposals = [], editJobs = [], activeRequestId = null, requestProgress = null, activeWorkId = null, onOpenRun, onComposeAction, hasMoreArtifacts = false, onMoreArtifacts, hasMoreWorks = false, onMoreWorks, active = true, children, toolbar }: {
   works: Work[]; selectedWorkId: string | null; onSelectWork: (id: string | null) => void;
   onOpenReview: (target: ReviewNavigation) => void; revisions: Record<string, ArtifactRevision>;
   onRevisionLoaded: (revision: ArtifactRevision) => void; artifacts: ArtifactHead[];
-  onOpenArtifact: (id: string) => void; hasMoreArtifacts?: boolean; onMoreArtifacts?: () => void;
+  onOpenArtifact: (id: string, revisionId?: string) => void;
+  runs?: Run[]; proposals?: Proposal[]; editJobs?: readonly EditJob[] | undefined;
+  activeRequestId?: string | null; requestProgress?: RequestProgress | null; activeWorkId?: string | null;
+  onOpenRun?: ((runId: string) => void) | undefined;
+  onComposeAction?: ((action: StageComposeAction) => void) | undefined;
+  hasMoreArtifacts?: boolean; onMoreArtifacts?: () => void;
   /** 服务端还有更早的作品：快照只载最新一页，数量与搜索都不得当作全集。 */
   hasMoreWorks?: boolean; onMoreWorks?: () => void;
   children: ReactNode; active?: boolean; toolbar?: ReactNode;
@@ -63,19 +70,73 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
     return artifacts.filter(artifact => !bound.has(artifact.id));
   }, [works, artifacts]);
   const visibleRows = useMemo(() => visible.map(work => {
-    const cover = work.reviewGroups.flatMap(group => group.items)
-      .filter(item => (item.draft ?? item.approved) !== null)
-      .sort((a, b) => COVER_ROLE_RANK[b.role] - COVER_ROLE_RANK[a.role])[0] ?? null;
-    const coverSource = cover?.draft ?? cover?.approved ?? null;
     const progress = countsByWork.get(work.id)!;
+    const liveStatus = summarizeWorkStageStatus({
+      work,
+      runs,
+      proposals,
+      artifacts,
+      revisions,
+      editJobs,
+      activeRequestId,
+      requestProgress,
+      activeWorkId,
+    });
+    // 与 WorkStagePanel / 进度条共用同一视频排序事实：多 video 分支按真实最新有效修订优先，不依赖静态列表末项；
+    // UIUX-02 角色先验不变，视频仍优于文稿/分镜。
+    const currentVideoRank = new Map(
+      liveStatus.rankedVideos.map((entry, rank) => [`${entry.group.id}:${entry.item.id}`, rank]),
+    );
+    const approvedVideoRank = new Map(
+      rankWorkVideoDeliveries({ work, runs, proposals, artifacts, revisions, sourceKind: "approved" })
+        .map((entry, rank) => [`${entry.group.id}:${entry.item.id}`, rank]),
+    );
+    const indexedItems = work.reviewGroups.flatMap(group => group.items.map(item => ({ group, item })))
+      .filter(({ item }) => (item.draft ?? item.approved) !== null)
+      .map((entry, index) => ({ ...entry, index }));
+    const cover = indexedItems
+      .sort((a, b) => {
+        const roleDiff = COVER_ROLE_RANK[b.item.role] - COVER_ROLE_RANK[a.item.role];
+        if (roleDiff !== 0) return roleDiff;
+        if (a.item.role === "video" && b.item.role === "video") {
+          const rankA = currentVideoRank.get(`${a.group.id}:${a.item.id}`);
+          const rankB = currentVideoRank.get(`${b.group.id}:${b.item.id}`);
+          if (rankA !== undefined && rankB !== undefined && rankA !== rankB) return rankA - rankB;
+        }
+        return b.index - a.index;
+      })[0]?.item ?? null;
+    const coverSource = cover?.draft ?? cover?.approved ?? null;
     const lanes = {
       pending: work.reviewGroups.flatMap(group => group.items.filter(isPending).map(item => ({ group, item })))
-        .sort((a, b) => Number(b.item.role === "video") - Number(a.item.role === "video")),
+        .map((entry, index) => ({ ...entry, index }))
+        .sort((a, b) => {
+          const roleDiff = Number(b.item.role === "video") - Number(a.item.role === "video");
+          if (roleDiff !== 0) return roleDiff;
+          if (a.item.role === "video" && b.item.role === "video") {
+            const rankA = currentVideoRank.get(`${a.group.id}:${a.item.id}`);
+            const rankB = currentVideoRank.get(`${b.group.id}:${b.item.id}`);
+            if (rankA !== undefined && rankB !== undefined && rankA !== rankB) return rankA - rankB;
+            return b.index - a.index;
+          }
+          return a.index - b.index;
+        }),
       approved: work.reviewGroups.flatMap(group => group.items.filter(item => item.approved !== null).map(item => ({ group, item })))
-        .sort((a, b) => Number(b.item.role === "video") - Number(a.item.role === "video")),
+        .map((entry, index) => ({ ...entry, index }))
+        .sort((a, b) => {
+          const roleDiff = Number(b.item.role === "video") - Number(a.item.role === "video");
+          if (roleDiff !== 0) return roleDiff;
+          if (a.item.role === "video" && b.item.role === "video") {
+            const rankA = approvedVideoRank.get(`${a.group.id}:${a.item.id}`);
+            const rankB = approvedVideoRank.get(`${b.group.id}:${b.item.id}`);
+            if (rankA !== undefined && rankB !== undefined && rankA !== rankB) return rankA - rankB;
+            return b.index - a.index;
+          }
+          return a.index - b.index;
+        }),
     };
-    return { work, coverSource, progress, lanes };
-  }), [visible, countsByWork]);
+    return { work, coverSource, progress, liveStatus, lanes };
+  }), [visible, countsByWork, runs, proposals, artifacts, revisions, editJobs, activeRequestId, requestProgress, activeWorkId]);
+  const hasAnyLiveActivity = visibleRows.some(row => row.liveStatus.primaryRun !== null || row.liveStatus.totalShots > 0 || row.liveStatus.stepTone === "active" || row.liveStatus.isUnknown);
   const selected = works.find(work => work.id === selectedWorkId);
   const visited = useRef(false);
   if (selected) visited.current = true;
@@ -115,12 +176,23 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
       </div>
       <div className="agent-board-scroll">
         {!matching.length ? <div className="agent-center-empty" role="status"><Search /><h3>{hasMoreWorks ? "已载作品里没有符合条件的" : "没有符合条件的作品"}</h3>{hasMoreWorks ? <button type="button" onClick={() => onMoreWorks?.()}>在更早的作品中搜索</button> : null}<button type="button" onClick={() => { setQuery(""); setFilter("all"); setLimit(PAGE_SIZE); }}>显示全部作品</button></div> : null}
-        {visibleRows.map(({ work, coverSource, progress, lanes }) => {
+        {visibleRows.map(({ work, coverSource, progress, liveStatus, lanes }) => {
+          const rowProgressText = liveStatus.isUnknown
+            ? `${liveStatus.stepLabel}${liveStatus.totalShots > 0 ? ` · 已可播放 ${liveStatus.playableShots}/${liveStatus.totalShots} 镜` : ""}`
+            : liveStatus.requestRenderedVideoTarget
+              ? liveStatus.stepLabel
+              : liveStatus.stepTone === "active" || liveStatus.stepTone === "danger"
+                ? `${liveStatus.stepLabel}${liveStatus.totalShots > 0 ? ` · 已可播放 ${liveStatus.playableShots}/${liveStatus.totalShots} 镜` : ""}`
+                : progress.pending > 0
+                  ? `${progress.pending} 项待确认${liveStatus.totalShots > 0 ? ` · 已可播放 ${liveStatus.playableShots}/${liveStatus.totalShots} 镜` : ""}`
+                  : liveStatus.primaryRun && liveStatus.totalShots > 0
+                    ? `${liveStatus.stepLabel} · 已可播放 ${liveStatus.playableShots}/${liveStatus.totalShots} 镜`
+                    : progress.approved > 0 ? "全部已确认" : "暂无交付内容";
           return <section key={work.id} className="agent-work-row" aria-label={work.title}>
           <h4><button type="button" aria-label={`审阅${work.title}`} onClick={() => onSelectWork(work.id)}>
             <WorkRowCover source={coverSource} revisions={revisions} onRevisionLoaded={onRevisionLoaded} active={active} />
             <span className="agent-row-title">{work.title}</span>
-            <span className="agent-row-progress">{progress.pending > 0 ? `${progress.pending} 项待确认` : progress.approved > 0 ? "全部已确认" : "暂无交付内容"}</span></button></h4>
+            <span className="agent-row-progress" data-tone={liveStatus.isUnknown ? "warning" : liveStatus.stepTone}>{rowProgressText}</span></button></h4>
           <div className="agent-work-row-content">
             {(["pending", "approved"] as const).map(kind => {
               const items = lanes[kind];
@@ -131,10 +203,21 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
               </section>;
             })}
           </div>
+          <WorkRunProgressStrip
+            work={work}
+            status={liveStatus}
+            revisions={revisions}
+            onRevisionLoaded={onRevisionLoaded}
+            onOpenRun={onOpenRun}
+            onOpenReview={onOpenReview}
+            onOpenArtifact={onOpenArtifact}
+            onComposeAction={onComposeAction}
+            compact
+          />
         </section>; })}
         {matching.length > limit ? <button type="button" className="agent-center-more" onClick={() => setLimit(value => value + PAGE_SIZE)}>再显示 {Math.min(PAGE_SIZE, matching.length - limit)} 件作品 <span>{Math.min(limit, matching.length)} / {matching.length}</span></button> : null}
         {matching.length <= limit && hasMoreWorks ? <button type="button" className="agent-center-more" onClick={() => onMoreWorks?.()}>载入更早的作品</button> : null}
-        {matching.length > 0 && !totals.pending && !totals.approved ? <p className="agent-center-waiting">作品已建立，Frame 交付的内容会出现在这里。</p> : null}
+        {matching.length > 0 && !totals.pending && !totals.approved && !hasAnyLiveActivity ? <p className="agent-center-waiting">作品已建立，Frame 交付的内容会出现在这里。</p> : null}
         {independent.length || hasMoreArtifacts ? <details className="agent-independent-outputs"><summary>对话中的其他产物 · {independent.length}</summary><div>{independent.map(artifact => <button key={artifact.id} type="button" onClick={() => onOpenArtifact(artifact.id)}><FileText />{artifact.title}<ChevronRight /></button>)}{hasMoreArtifacts ? <button type="button" onClick={onMoreArtifacts}>更多产物</button> : null}</div></details> : null}
       </div>
     </div> : null}

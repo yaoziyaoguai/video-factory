@@ -1,0 +1,410 @@
+import type {
+  RenderFrameRate,
+  SubtitleCue,
+  SubtitleLayout,
+  SubtitleStyle,
+  TimedDataCard,
+} from "../../shared/agent/generated/contracts.js";
+import { frame } from "./cut-clock.js";
+import {
+  InvalidVideoFile,
+  inspectMediaSignals,
+  inspectMp4Faststart,
+  probeVideoFile,
+  type Mp4FaststartFacts,
+  type SignalInterval,
+  type VideoFileFacts,
+} from "./media-probe.js";
+import { resolveDataCardLayout, type PlacedDataCard } from "./finishing-cards.js";
+import {
+  computeSubtitleSafeBox,
+  inspectSubtitleLayout,
+  type SubtitleLayoutReport,
+  type SubtitleSafeBox,
+} from "./subtitle-track.js";
+
+export type FinalCutQcIssueCode =
+  | "DECODE_FAILED"
+  | "FASTSTART_MISSING"
+  | "RESOLUTION_MISMATCH"
+  | "CODEC_MOBILE_INCOMPATIBLE"
+  | "FPS_MISMATCH"
+  | "DURATION_MISMATCH"
+  | "AV_SYNC_DRIFT"
+  | "EXPECTED_AUDIO_MISSING"
+  | "UNEXPECTED_AUDIO_STREAM"
+  | "AUDIO_SPEC_MISMATCH"
+  | "SUBTITLE_OUT_OF_BOUNDS"
+  | "SUBTITLE_STREAM_MISSING"
+  | "DATA_CARD_INVALID"
+  | "BLACK_FRAMES"
+  | "ALL_SILENT_AUDIO"
+  | "LONG_SILENCE_GAP";
+
+export interface FinalCutQcIssue {
+  code: FinalCutQcIssueCode;
+  severity: "blocking" | "warning";
+  message: string;
+}
+
+export interface FinalCutExpectation {
+  width: number;
+  height: number;
+  fps: RenderFrameRate;
+  expectedDurationMs: number;
+  /** true 时使用 cutClock 精确帧数+音频1ms容差（mixed_concat/timed_narrated_concat）；false 使用 durationToleranceMs。 */
+  exactCutClock?: boolean;
+  durationToleranceMs?: number;
+  expectAudio: boolean;
+  /** 是否预期存在非静音可听信号（原声/配乐/旁白任一增益>0 且源有声）；用于静音诊断，不误杀刻意静音素材。 */
+  expectAudibleAudio?: boolean;
+  expectedAudioSampleRate?: number;
+  expectedAudioChannels?: number;
+  /** 软字幕时验证容器确实封装了 mov_text 字幕流；硬字幕/软字幕同时核对字幕时间与布局边界。 */
+  subtitles?: {
+    mode: "soft" | "burn_in";
+    style: SubtitleStyle;
+    layout?: SubtitleLayout;
+    cues: SubtitleCue[];
+  };
+  dataCards?: readonly TimedDataCard[];
+}
+
+export interface FinalCutQcOptions {
+  ffmpegPath?: string;
+  ffprobePath?: string;
+  signal?: AbortSignal;
+  /** 默认 false（黑帧记为 warning，避免误杀刻意暗场或纯黑素材）；显式开启时黑帧升级为 blocking。 */
+  failOnBlack?: boolean;
+  /** 默认 false（全程静音记为 warning，避免误杀静音实拍素材）；显式开启时升级为 blocking。 */
+  failOnAllSilent?: boolean;
+  /** 黑帧提示阈值（毫秒，默认 500）。 */
+  blackWarnMs?: number;
+  /** 单段长静音提示阈值（毫秒，默认 3500）。 */
+  longSilenceWarnMs?: number;
+}
+
+export interface FinalCutQcReport {
+  ok: boolean;
+  checkedAt: string;
+  facts: VideoFileFacts | null;
+  faststart: Mp4FaststartFacts | null;
+  blackIntervals: SignalInterval[];
+  silenceIntervals: SignalInterval[];
+  silentRatio: number;
+  allSilent: boolean;
+  subtitleReport: SubtitleLayoutReport | null;
+  placedDataCards: PlacedDataCard[];
+  blockingIssues: FinalCutQcIssue[];
+  warnings: FinalCutQcIssue[];
+}
+
+export interface FinishingQcReceipt {
+  kind: "finishing_qc";
+  ok: boolean;
+  checkedAt: string;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  durationMs: number | null;
+  hasAudio: boolean;
+  faststart: boolean;
+  blackCount: number;
+  silentRatio: number;
+  warningCodes: FinalCutQcIssueCode[];
+  blockingCodes: FinalCutQcIssueCode[];
+  warnings: string[];
+}
+
+function isMatchingFps(facts: Pick<VideoFileFacts, "nominalFrameRate" | "frameRate">, target: number): boolean {
+  return facts.nominalFrameRate !== null && Math.abs(facts.nominalFrameRate - target) < 0.05
+    && facts.frameRate !== null && Math.abs(facts.frameRate - target) <= 0.5;
+}
+
+function totalIntervalMs(intervals: readonly SignalInterval[]): number {
+  return intervals.reduce((sum, item) => sum + item.durationMs, 0);
+}
+
+/**
+ * 终剪技术检查（复用本机 FFmpeg/ffprobe）：
+ * 1) 完整解码检查（-xerror，不把文件头当可用）；
+ * 2) 手机播放与 faststart（H.264 yuv420p + AAC + moov 位于 mdat 之前）；
+ * 3) 真实分辨率/无残留旋转、帧率、时长与音画同步、预期声轨；
+ * 4) 黑帧/长静音异常采集（默认分级为 warning 避免误杀暗场/静音原片，可按需开启严格阻断）；
+ * 5) 字幕时间/安全区越界、软字幕流存在性及数据字卡不挡字幕校验。
+ */
+export async function inspectFinalCut(
+  filePath: string,
+  expectation: FinalCutExpectation,
+  options: FinalCutQcOptions = {},
+): Promise<FinalCutQcReport> {
+  const checkedAt = new Date().toISOString();
+  const blockingIssues: FinalCutQcIssue[] = [];
+  const warnings: FinalCutQcIssue[] = [];
+  const pushIssue = (code: FinalCutQcIssueCode, severity: "blocking" | "warning", message: string) => {
+    const issue: FinalCutQcIssue = { code, severity, message };
+    if (severity === "blocking") blockingIssues.push(issue);
+    else warnings.push(issue);
+  };
+
+  let facts: VideoFileFacts | null = null;
+  try {
+    facts = await probeVideoFile(filePath, options.ffprobePath, options.signal);
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    pushIssue("DECODE_FAILED", "blocking", `成片探测失败：${message}`);
+    return {
+      ok: false,
+      checkedAt,
+      facts: null,
+      faststart: null,
+      blackIntervals: [],
+      silenceIntervals: [],
+      silentRatio: 0,
+      allSilent: false,
+      subtitleReport: null,
+      placedDataCards: [],
+      blockingIssues,
+      warnings,
+    };
+  }
+
+  // 1) 移动端 MP4 faststart 盒序检查（moov 必须在 mdat 之前）。
+  let faststart: Mp4FaststartFacts | null = null;
+  try {
+    faststart = await inspectMp4Faststart(filePath);
+    if (!faststart.validMp4 || !faststart.faststart) {
+      pushIssue(
+        "FASTSTART_MISSING",
+        "blocking",
+        `成片未满足移动端 faststart 封装要求（moov=${faststart.moovOffset ?? "缺失"}，mdat=${faststart.mdatOffset ?? "缺失"}）。`,
+      );
+    }
+  } catch (error) {
+    pushIssue("FASTSTART_MISSING", "blocking", `无法检查 MP4 faststart 结构：${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  // 2) 真实分辨率、旋转与手机编解码兼容性检查。
+  const displayW = facts.displayWidth ?? facts.width;
+  const displayH = facts.displayHeight ?? facts.height;
+  if (displayW !== expectation.width || displayH !== expectation.height || facts.width !== expectation.width || facts.height !== expectation.height) {
+    pushIssue(
+      "RESOLUTION_MISMATCH",
+      "blocking",
+      `成片真实分辨率 ${displayW}×${displayH}（存储 ${facts.width}×${facts.height}）与要求 ${expectation.width}×${expectation.height} 不符。`,
+    );
+  }
+  if (!isMatchingFps(facts, expectation.fps)) {
+    pushIssue(
+      "FPS_MISMATCH",
+      "blocking",
+      `成片帧率 ${facts.frameRate?.toFixed(2) ?? "未知"} fps 与要求 ${expectation.fps} fps 不符。`,
+    );
+  }
+  if (facts.mimeType !== "video/mp4" || !facts.h264Preview || (facts.hasAudio && !facts.aacPreview)) {
+    pushIssue(
+      "CODEC_MOBILE_INCOMPATIBLE",
+      "blocking",
+      `成片编解码不满足手机通用播放要求（容器=${facts.mimeType}，视频=${facts.videoCodec ?? "未知"}，yuv420p=${Boolean(facts.h264Preview)}，音频=${facts.audioCodec ?? "无"}）。`,
+    );
+  }
+
+  // 3) 预期声轨、采样规格、时长与音画同步检查。
+  if (expectation.expectAudio && !facts.hasAudio) {
+    pushIssue("EXPECTED_AUDIO_MISSING", "blocking", "成片缺少预期的声音轨道。");
+  } else if (!expectation.expectAudio && facts.hasAudio) {
+    pushIssue("UNEXPECTED_AUDIO_STREAM", "blocking", "无声合成成片中出现了多余的声音轨道。");
+  }
+  if (facts.hasAudio && expectation.expectAudio) {
+    if (expectation.expectedAudioSampleRate !== undefined && facts.audioSampleRate !== expectation.expectedAudioSampleRate) {
+      pushIssue(
+        "AUDIO_SPEC_MISMATCH",
+        "blocking",
+        `音频采样率 ${facts.audioSampleRate ?? "未知"} Hz 与预期 ${expectation.expectedAudioSampleRate} Hz 不符。`,
+      );
+    }
+    if (expectation.expectedAudioChannels !== undefined && facts.audioChannels !== expectation.expectedAudioChannels) {
+      pushIssue(
+        "AUDIO_SPEC_MISMATCH",
+        "blocking",
+        `音频声道数 ${facts.audioChannels ?? "未知"} 与预期 ${expectation.expectedAudioChannels} 不符。`,
+      );
+    }
+  }
+
+  const targetMs = expectation.expectedDurationMs;
+  if (expectation.exactCutClock) {
+    const expectedFrames = frame(targetMs, expectation.fps);
+    const frameToleranceMs = Math.ceil(500 / expectation.fps);
+    if (facts.frameCount !== expectedFrames || Math.abs(facts.videoDurationMs - targetMs) > frameToleranceMs) {
+      pushIssue(
+        "DURATION_MISMATCH",
+        "blocking",
+        `画面 ${facts.frameCount ?? "?"} 帧（${facts.videoDurationMs} ms）与目标 ${expectedFrames} 帧（${targetMs} ms）不符。`,
+      );
+    }
+    if (expectation.expectAudio && (facts.audioDurationMs === undefined || Math.abs(facts.audioDurationMs - targetMs) > 1)) {
+      pushIssue(
+        "AV_SYNC_DRIFT",
+        "blocking",
+        `音轨时长 ${facts.audioDurationMs ?? "未知"} ms 与目标 ${targetMs} ms 存在音画偏差。`,
+      );
+    }
+  } else {
+    const toleranceMs = expectation.durationToleranceMs ?? (Math.ceil(1000 / expectation.fps) + (expectation.expectAudio ? 40 : 0));
+    if (Math.abs(facts.durationMs - targetMs) > toleranceMs) {
+      pushIssue(
+        "DURATION_MISMATCH",
+        "blocking",
+        `成片时长 ${facts.durationMs} ms 与预期 ${targetMs} ms 偏差超过容差 ${toleranceMs} ms。`,
+      );
+    }
+    if (expectation.expectAudio && facts.audioDurationMs !== undefined) {
+      const avDriftMs = Math.abs(facts.audioDurationMs - facts.videoDurationMs);
+      if (avDriftMs > Math.max(80, toleranceMs)) {
+        pushIssue(
+          "AV_SYNC_DRIFT",
+          "blocking",
+          `音轨（${facts.audioDurationMs} ms）与画轨（${facts.videoDurationMs} ms）时长偏差达 ${avDriftMs} ms。`,
+        );
+      }
+    }
+  }
+
+  // 4) 单遍 FFmpeg 全量解码校验（-xerror）并同步采集黑帧与静音信号。
+  let blackIntervals: SignalInterval[] = [];
+  let silenceIntervals: SignalInterval[] = [];
+  try {
+    const signals = await inspectMediaSignals(filePath, facts.videoDurationMs, {
+      ...(options.ffmpegPath ? { ffmpegPath: options.ffmpegPath } : {}),
+      hasAudio: facts.hasAudio,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    blackIntervals = signals.blackIntervals;
+    silenceIntervals = signals.silenceIntervals;
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    const message = error instanceof InvalidVideoFile ? error.message : (error instanceof Error ? error.message : String(error));
+    pushIssue("DECODE_FAILED", "blocking", `成片完整解码校验失败：${message}`);
+  }
+
+  // 黑帧诊断：仅对达到阈值的连续黑帧告警，默认不阻断刻意暗场/纯黑素材，显式 failOnBlack 时阻断。
+  const blackWarnMs = options.blackWarnMs ?? 500;
+  const notableBlack = blackIntervals.filter(b => b.durationMs >= blackWarnMs);
+  if (notableBlack.length > 0) {
+    const spans = notableBlack.slice(0, 3).map(b => `${(b.startMs / 1000).toFixed(1)}–${(b.endMs / 1000).toFixed(1)}s`).join("、");
+    pushIssue(
+      "BLACK_FRAMES",
+      options.failOnBlack ? "blocking" : "warning",
+      `检测到 ${notableBlack.length} 段连续黑帧（${spans}${notableBlack.length > 3 ? "等" : ""}），请核对画面衔接。`,
+    );
+  }
+
+  // 静音诊断：只在预期存在可听声音时分析静音比例，避免无声/静音方案触发假告警。
+  const silentMs = totalIntervalMs(silenceIntervals);
+  const audioTotalMs = Math.max(1, facts.audioDurationMs ?? facts.videoDurationMs);
+  const silentRatio = facts.hasAudio ? Math.min(1, Number((silentMs / audioTotalMs).toFixed(3))) : 1;
+  const allSilent = facts.hasAudio && silentRatio >= 0.98;
+  if (facts.hasAudio && expectation.expectAudibleAudio) {
+    if (allSilent) {
+      pushIssue(
+        "ALL_SILENT_AUDIO",
+        options.failOnAllSilent ? "blocking" : "warning",
+        "成片包含声音轨但全程接近静音，请核对原素材声轨或混音音量。",
+      );
+    } else {
+      const longSilenceWarnMs = options.longSilenceWarnMs ?? 3500;
+      const longGaps = silenceIntervals.filter(s => s.durationMs >= longSilenceWarnMs);
+      if (longGaps.length > 0) {
+        const spans = longGaps.slice(0, 2).map(s => `${(s.startMs / 1000).toFixed(1)}–${(s.endMs / 1000).toFixed(1)}s`).join("、");
+        pushIssue("LONG_SILENCE_GAP", "warning", `检测到较长静音空档（${spans}），建议确认是否为刻意留白。`);
+      }
+    }
+  }
+
+  // 5) 字幕越界、安全区布局与软字幕轨核实。
+  let subtitleReport: SubtitleLayoutReport | null = null;
+  let subtitleBox: SubtitleSafeBox | undefined;
+  if (expectation.subtitles) {
+    const { mode, style, layout, cues } = expectation.subtitles;
+    subtitleReport = inspectSubtitleLayout(cues, style, layout, expectation.width, expectation.height, targetMs);
+    subtitleBox = subtitleReport.safeBox;
+    for (const issue of subtitleReport.issues) {
+      pushIssue("SUBTITLE_OUT_OF_BOUNDS", "blocking", issue.message);
+    }
+    if (mode === "soft" && (facts.subtitleStreamCount ?? 0) < 1) {
+      pushIssue("SUBTITLE_STREAM_MISSING", "blocking", "已选择软字幕封装，但成片 MP4 中未检测到字幕轨道。");
+    }
+  }
+
+  // 6) 数据字卡边界及与字幕安全区不重叠校验。
+  let placedDataCards: PlacedDataCard[] = [];
+  if (expectation.dataCards?.length) {
+    try {
+      const effectiveSubBox = subtitleBox ?? (
+        expectation.subtitles
+          ? computeSubtitleSafeBox(expectation.subtitles.style, expectation.subtitles.layout, expectation.width, expectation.height)
+          : undefined
+      );
+      placedDataCards = resolveDataCardLayout(
+        expectation.dataCards,
+        expectation.width,
+        expectation.height,
+        targetMs,
+        expectation.fps,
+        effectiveSubBox,
+      );
+    } catch (error) {
+      pushIssue("DATA_CARD_INVALID", "blocking", error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  return {
+    ok: blockingIssues.length === 0,
+    checkedAt,
+    facts,
+    faststart,
+    blackIntervals,
+    silenceIntervals,
+    silentRatio,
+    allSilent,
+    subtitleReport,
+    placedDataCards,
+    blockingIssues,
+    warnings,
+  };
+}
+
+/** 序列化紧凑质检回执供写入 production_attempt_outputs.detail，与 edge-speech 复用同列不改表。 */
+export function serializeFinishingQcReceipt(report: FinalCutQcReport): string {
+  const receipt: FinishingQcReceipt = {
+    kind: "finishing_qc",
+    ok: report.ok,
+    checkedAt: report.checkedAt,
+    width: report.facts ? (report.facts.displayWidth ?? report.facts.width) : null,
+    height: report.facts ? (report.facts.displayHeight ?? report.facts.height) : null,
+    fps: report.facts?.frameRate ?? null,
+    durationMs: report.facts?.videoDurationMs ?? null,
+    hasAudio: Boolean(report.facts?.hasAudio),
+    faststart: Boolean(report.faststart?.faststart),
+    blackCount: report.blackIntervals.length,
+    silentRatio: report.silentRatio,
+    warningCodes: report.warnings.map(item => item.code),
+    blockingCodes: report.blockingIssues.map(item => item.code),
+    warnings: report.warnings.map(item => item.message),
+  };
+  return JSON.stringify(receipt);
+}
+
+/** 供 production-worker 从 attemptOutput(db, attemptId).detail 读取终剪质检回执。 */
+export function parseFinishingQcReceipt(detail: string | null | undefined): FinishingQcReceipt | null {
+  if (!detail) return null;
+  try {
+    const parsed = JSON.parse(detail) as Partial<FinishingQcReceipt>;
+    if (parsed.kind !== "finishing_qc" || typeof parsed.ok !== "boolean") return null;
+    return parsed as FinishingQcReceipt;
+  } catch {
+    return null;
+  }
+}

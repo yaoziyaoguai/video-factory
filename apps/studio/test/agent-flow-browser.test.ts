@@ -29,6 +29,7 @@ import {
   FlowSidecarHttpError,
   FlowMediaPort,
   flowQuoteInputDigest,
+  reboundFlowVideoParameters,
   type FlowBrowserClient,
   type FlowChannel,
   type FlowCreateTaskRequest,
@@ -36,7 +37,15 @@ import {
   type FlowQuoteRequest,
 } from "../src/server/agent/flow-browser-media.js";
 import { LocalRenderPort, localRenderAvailability } from "../src/server/agent/local-render.js";
-import { FLOW_VIDEO_BASE_URL, flowVideoBinding as bindFlowVideo, flowVideoCatalogEntry, flowVideoProfile } from "../src/server/agent/media-config.js";
+import {
+  FLOW_VIDEO_BASE_URL,
+  flowVideoBinding as bindFlowVideo,
+  flowVideoCatalogEntry,
+  flowVideoHdMaxCredits,
+  flowVideoProfile,
+  flowVideoValidator,
+  validateRangedVideoParameters,
+} from "../src/server/agent/media-config.js";
 import { FAUX_PROVIDER, FAUX_TEXT_MODEL, defaultSkillsRoot } from "../src/server/agent/offline.js";
 import { BusinessTools } from "../src/server/agent/pi-tools.js";
 import type { RequestContext } from "../src/shared/agent/ports.js";
@@ -2836,5 +2845,456 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
       (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
     );
     assert.equal(sidecar.quoteCalls.length, 0, "带图提案换绑到 Flow 必须在 UDS /quote 前拒绝");
+  });
+
+  it("Flow 视频下载选项与前后余额完整透传至 Run.usage.flow，过滤非法选项，且 Flow Music 422 CAPABILITY_UNAVAILABLE 不误报缺少报价", async t => {
+    // 1) FlowBrowserUdsClient 任务审计字段解析与非法/跨渠道 downloadOption 过滤
+    let mockStatus = 200;
+    let mockBody: Record<string, unknown> = {};
+    t.mock.method(http, "request", (_options: http.RequestOptions, receive: (res: Readable) => void) =>
+      Object.assign(new EventEmitter(), {
+        setTimeout() {},
+        end() { receive(Object.assign(Readable.from([Buffer.from(JSON.stringify(mockBody))]), { statusCode: mockStatus })); },
+      }));
+    const client = new FlowBrowserUdsClient({ socketPath: "/unused.sock" });
+
+    mockStatus = 200;
+    mockBody = {
+      attemptId: "att-audit-1",
+      taskId: "tile-audit-1",
+      channel: "flow_video",
+      unit: "flow_video_credits",
+      state: "succeeded",
+      creditsQuoted: 60,
+      creditsSpent: 65,
+      downloadOption: "720p_original",
+      observedBalanceBefore: 10000,
+      downloadBalanceBefore: 9940,
+      observedBalanceAfter: 9935,
+      observedBalanceDelta: -65,
+    };
+    const parsedVideo = await client.getTask("att-audit-1", "flow_video");
+    assert.equal(parsedVideo.downloadOption, "720p_original");
+    assert.equal(parsedVideo.observedBalanceBefore, 10000);
+    assert.equal(parsedVideo.downloadBalanceBefore, 9940);
+    assert.equal(parsedVideo.observedBalanceAfter, 9935);
+    assert.equal("creditsSpent" in parsedVideo, false, "不得从侧车回执透传猜测扣费 creditsSpent");
+
+    // 非法占位值（已移除的 1080p_authorized_upscale）与音乐渠道 downloadOption 必须被剔除
+    mockBody = { ...mockBody, downloadOption: "1080p_authorized_upscale" };
+    assert.equal((await client.getTask("att-audit-1", "flow_video")).downloadOption, undefined);
+    mockBody = {
+      attemptId: "att-music-1",
+      channel: "flow_music",
+      unit: "flow_music_credits",
+      state: "succeeded",
+      downloadOption: "720p_original",
+    };
+    assert.equal((await client.getTask("att-music-1", "flow_music")).downloadOption, undefined);
+
+    // 2) Flow Music Side chat 复现：HTTP 422 CAPABILITY_UNAVAILABLE 返回明确入口未识别与保稿提示，绝不报「没有报价」
+    mockStatus = 422;
+    mockBody = {
+      code: "CAPABILITY_UNAVAILABLE",
+      notSubmitted: true,
+      message: "Flow Music Side chat view detected; Producer entry unrecognized",
+    };
+    await assert.rejects(
+      () => client.quote({
+        channel: "flow_music",
+        modelId: "lyria-3-pro",
+        prompt: "Warm acoustic coffee morning instrumental",
+        parameters: { durationSeconds: 30, format: "wav", sampleRateHz: 48000, instrumental: true },
+        outputCount: 1,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE");
+        assert.doesNotMatch(err.message, /报价/, `Side chat 未识别入口不得误报缺少报价：${err.message}`);
+        assert.match(err.message, /创作入口|Lyria/);
+        assert.match(err.message, /已保留页面草稿/);
+        assert.match(err.message, /无任何扣费或提交/);
+        assert.match(err.message, /Producer|免费/);
+        return true;
+      },
+    );
+
+    // 3) 端到端 Run.usage.flow 透传：保留实测 720p 尺寸、透传 downloadOption 与前后余额，不填猜测 creditsSpent
+    const setup = await offlineVideo(t);
+    const clip720 = await longClip("1280x720");
+    setup.spec.operations[0]!.parameters = {
+      durationSeconds: 15,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audioMode: "native",
+    };
+    setup.flowClient.quote = async req => ({
+      channel: req.channel,
+      quoteId: "qt-audit-15s",
+      credits: 60,
+      maxCredits: 60,
+      unit: "flow_video_credits",
+      outputCount: 1,
+      inputDigest: flowQuoteInputDigest(req),
+      observedBalance: 10000,
+    });
+    setup.flowClient.createTask = async req => ({
+      attemptId: req.attemptId,
+      taskId: "tile-audit-15s",
+      channel: req.channel,
+      unit: req.unit,
+      state: "succeeded",
+      creditsQuoted: 60,
+      observedBalanceBefore: 10000,
+      downloadBalanceBefore: 9940,
+      observedBalanceAfter: 9935,
+      observedBalanceDelta: -65,
+      downloadOption: "720p_original",
+      mediaSha256: clip720.sha256,
+      contentType: "video/mp4",
+    });
+    setup.flowClient.downloadMedia = async () => clip720;
+    const { proposal } = await setup.runtime.service.prepareProposal(setup.ownerId, setup.conversationId, {
+      commandId: "cmd-prep-audit",
+      spec: setup.spec,
+    });
+    const accepted = setup.runtime.service.acceptProposal(setup.ownerId, proposal.id, {
+      commandId: "cmd-accept-audit",
+      proposalDigest: proposal.digest,
+    });
+    for (let i = 0; i < 12 && setup.runtime.service.getRun(setup.ownerId, accepted.run.id).state !== "succeeded"; i++) {
+      await setup.runtime.worker!.pollOnce();
+    }
+    const settled = setup.runtime.service.getRun(setup.ownerId, accepted.run.id);
+    assert.equal(settled.state, "succeeded", JSON.stringify(settled.issue));
+    assert.equal(validatorFor("Run")(settled).ok, true, "Run 应通过冻结契约校验");
+    const usage = settled.operations[0]!.usage!;
+    assert.equal(usage.resolution, "720p");
+    assert.equal(usage.width, 1280);
+    assert.equal(usage.height, 720);
+    assert.equal("creditsSpent" in usage, false);
+    assert.equal(usage.flow?.downloadOption, "720p_original");
+    assert.equal(usage.flow?.observedBalanceBefore, 10000);
+    assert.equal(usage.flow?.downloadBalanceBefore, 9940);
+    assert.equal(usage.flow?.observedBalanceAfter, 9935);
+    assert.equal(usage.observedBalanceDelta, -65);
+  });
+
+  it("hdMaxCredits 规则、输入摘要签入、1080p_credits 授权收尾、4K 拒收、老冻结单不隐式扣点与卡内换绑", async t => {
+    // 1) 官方 Omni 1.2 Flash 高清预算规则：15s=5, 8s=0，未知型号或时长返回 null；运行时 Schema 守 0..5 与缺省兼容
+    assert.equal(flowVideoHdMaxCredits("omni-flash-1.2", 15), 5);
+    assert.equal(flowVideoHdMaxCredits("omni-flash-1.2", 8), 0);
+    assert.equal(flowVideoHdMaxCredits("omni-flash-1.2", 12), null);
+    assert.equal(flowVideoHdMaxCredits("unknown-model", 15), null);
+    const validateVideoParams = validatorFor("VideoParameters");
+    assert.deepEqual(validateVideoParams({ durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" }), { ok: true });
+    assert.deepEqual(validateVideoParams({ durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 0 }), { ok: true });
+    assert.deepEqual(validateVideoParams({ durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 }), { ok: true });
+    assert.equal(validateVideoParams({ durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 6 }).ok, false);
+    assert.equal(validateVideoParams({ durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: -1 }).ok, false);
+
+    // 2) 参数校验器：允许老单缺省、15s=5/0、8s=0；拒绝超额/非法与非 Flow 通道传 hdMaxCredits
+    const profile = flowVideoProfile("omni-flash-1.2", FLOW_VIDEO_BASE_URL)!;
+    const validateFlow = flowVideoValidator(profile);
+    const sampleOp = (durationSeconds: number, hdMaxCredits?: number): OperationRequest => ({
+      operationId: "v1",
+      outputSlot: "clip",
+      kind: "video",
+      model: bindFlowVideo(profile, "conn-flow"),
+      inputs: [{ kind: "text", text: "海浪拍岸" }],
+      maxCreateAttempts: 1,
+      parameters: {
+        durationSeconds,
+        aspectRatio: "16:9",
+        resolution: "720p",
+        audioMode: "native",
+        ...(hdMaxCredits !== undefined ? { hdMaxCredits } : {}),
+      },
+    });
+    validateFlow(sampleOp(15));
+    validateFlow(sampleOp(15, 5));
+    validateFlow(sampleOp(15, 3));
+    validateFlow(sampleOp(15, 0));
+    validateFlow(sampleOp(8));
+    validateFlow(sampleOp(8, 0));
+    assert.throws(
+      () => validateFlow(sampleOp(15, 6)),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT" && !err.message.includes("hdMaxCredits"),
+    );
+    assert.throws(
+      () => validateFlow(sampleOp(15, -1)),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT" && !err.message.includes("hdMaxCredits"),
+    );
+    assert.throws(
+      () => validateFlow(sampleOp(8, 1)),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT" && !err.message.includes("hdMaxCredits"),
+    );
+    assert.throws(
+      () => validateRangedVideoParameters(
+        { durationSecondsMin: 5, durationSecondsMax: 15, aspectRatio: "16:9", resolution: "720p", audioModes: ["none", "native"] },
+        { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 },
+        "Seedance",
+      ),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT" && !err.message.includes("hdMaxCredits") && /高清额外积分预算/.test(err.message),
+    );
+
+    // 3) 输入摘要签入：旧请求缺省 hdMaxCredits 保持原摘要；有值时绑定摘要防篡改
+    const baseReq = {
+      channel: "flow_video" as const,
+      modelId: "omni-flash-1.2",
+      prompt: "清晨海岸光线",
+      parameters: { modelId: "omni-flash-1.2", durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
+    };
+    const digestLegacy = flowQuoteInputDigest(baseReq);
+    const digestHd5 = flowQuoteInputDigest({ ...baseReq, parameters: { ...baseReq.parameters, hdMaxCredits: 5 } });
+    const digestHd0 = flowQuoteInputDigest({ ...baseReq, parameters: { ...baseReq.parameters, hdMaxCredits: 0 } });
+    assert.notEqual(digestHd5, digestLegacy);
+    assert.notEqual(digestHd0, digestLegacy);
+    assert.notEqual(digestHd5, digestHd0);
+
+    // 4) UDS 客户端解析 1080p_credits（视频合法、音乐剔除、非受控枚举剔除）
+    let mockBody: Record<string, unknown> = {
+      attemptId: "att-hd-1",
+      taskId: "tile-hd-1",
+      channel: "flow_video",
+      unit: "flow_video_credits",
+      state: "succeeded",
+      downloadOption: "1080p_credits",
+    };
+    t.mock.method(http, "request", (_options: http.RequestOptions, receive: (res: Readable) => void) =>
+      Object.assign(new EventEmitter(), {
+        setTimeout() {},
+        end() { receive(Object.assign(Readable.from([Buffer.from(JSON.stringify(mockBody))]), { statusCode: 200 })); },
+      }));
+    const client = new FlowBrowserUdsClient({ socketPath: "/unused.sock" });
+    assert.equal((await client.getTask("att-hd-1", "flow_video")).downloadOption, "1080p_credits");
+    mockBody = { ...mockBody, channel: "flow_music", unit: "flow_music_credits", downloadOption: "1080p_credits" };
+    assert.equal((await client.getTask("att-hd-1", "flow_music")).downloadOption, undefined);
+
+    // 5) 卡内换绑参数投影：非 Flow -> Flow 附 hdMaxCredits；Flow -> 万相剥离；老 Flow 留在 Flow 不隐式加
+    const flowModel = bindFlowVideo(profile, "conn-flow");
+    const wanModel: ModelBinding = { providerId: "wan", modelId: "wan3.0-video", connectionId: "conn-wan", configurationRevisionId: "cfg-wan" };
+    const enteredFlow = reboundFlowVideoParameters("ark", { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" }, flowModel);
+    assert.equal(enteredFlow.hdMaxCredits, 5);
+    const leftFlow = reboundFlowVideoParameters("flow-browser", { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1, hdMaxCredits: 5 }, wanModel);
+    assert.equal("hdMaxCredits" in leftFlow, false);
+    assert.equal("outputCount" in leftFlow, false);
+    assert.equal(leftFlow.resolution, "720P");
+    const legacyStayedFlow = reboundFlowVideoParameters("flow-browser", { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 }, flowModel);
+    assert.equal("hdMaxCredits" in legacyStayedFlow, false, "老冻结单留 Flow 时不得隐式新增 hdMaxCredits");
+
+    // 6) 端到端新 15s hdMaxCredits=5：分开披露报价与高清预算、透传 hdMaxCredits、验收 1080p_credits，并拒绝 4K
+    const setup = await offlineVideo(t);
+    const clip1080 = await longClip("1920x1080");
+    const seenQuotes: FlowQuoteRequest[] = [];
+    const seenTasks: FlowCreateTaskRequest[] = [];
+    setup.spec.operations[0]!.parameters = {
+      durationSeconds: 15,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audioMode: "native",
+      hdMaxCredits: 5,
+    };
+    setup.flowClient.quote = async req => {
+      seenQuotes.push(req);
+      return {
+        channel: req.channel,
+        quoteId: `qt-hd-${seenQuotes.length}`,
+        credits: 60,
+        maxCredits: 60,
+        unit: "flow_video_credits",
+        outputCount: 1,
+        inputDigest: flowQuoteInputDigest(req),
+        observedBalance: 1000,
+      };
+    };
+    setup.flowClient.createTask = async req => {
+      seenTasks.push(req);
+      return {
+        attemptId: req.attemptId,
+        taskId: `tile-hd-${seenTasks.length}`,
+        channel: req.channel,
+        unit: req.unit,
+        state: "succeeded",
+        creditsQuoted: 60,
+        observedBalanceBefore: 1000,
+        downloadBalanceBefore: 940,
+        observedBalanceAfter: 935,
+        observedBalanceDelta: -65,
+        downloadOption: "1080p_credits",
+        mediaSha256: clip1080.sha256,
+        contentType: "video/mp4",
+      };
+    };
+    setup.flowClient.downloadMedia = async () => clip1080;
+
+    const { proposal } = await setup.runtime.service.prepareProposal(setup.ownerId, setup.conversationId, {
+      commandId: "cmd-prep-hd-5",
+      spec: setup.spec,
+    });
+    assert.equal(seenQuotes[0]?.parameters.hdMaxCredits, 5);
+    assert.match(proposal.priceDisclosure, /60 flow_video_credits/);
+    assert.match(proposal.priceDisclosure, /本镜最多另用 5 flow_video_credits/);
+    assert.match(proposal.priceDisclosure, /原片保留在官方项目/);
+    assert.equal(proposal.priceDisclosure.includes("hdMaxCredits"), false, "面向用户的披露文不得暴露 hdMaxCredits");
+    assert.equal((proposal.priceDisclosure.match(/独立核算/g) ?? []).length, 1, "Flow 视频披露文不得重复出现独立核算说明");
+
+    // 6a) Flow Music 未标价提案披露去重：保留单位/扣点未知/确认一次/核对余额差，但不逐字重复
+    const flowMusicBinding = connectedMediaPool(setup.runtime.database, await localRenderAvailability()).models.find(
+      m => m.binding.providerId === "flow-browser" && m.kind === "music",
+    )?.binding;
+    assert.ok(flowMusicBinding);
+    const prevMusicQuote = setup.flowClient.quote;
+    setup.flowClient.quote = async req => ({
+      channel: "flow_music",
+      quoteId: "qt-music-unpriced-dedup",
+      credits: null,
+      maxCredits: null,
+      unit: "flow_music_credits",
+      outputCount: 1,
+      observedBalance: 500,
+      expiresAt: "2026-12-03T18:00:00.000Z",
+      inputDigest: flowQuoteInputDigest(req),
+    });
+    const { proposal: unpricedMusicProposal } = await setup.runtime.service.prepareProposal(setup.ownerId, setup.conversationId, {
+      commandId: "cmd-prep-music-unpriced-dedup",
+      spec: {
+        workId: setup.spec.workId,
+        title: "咖啡馆纯音乐",
+        purpose: "draft",
+        scope: "单曲未标价配乐",
+        reviewInputs: [],
+        inputSources: [],
+        outputTarget: null,
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "music-dedup-1",
+          kind: "music",
+          outputSlot: "audio",
+          model: flowMusicBinding,
+          inputs: [{ kind: "text", text: "温暖原声吉他轻音乐" }],
+          maxCreateAttempts: 1,
+          parameters: { format: "wav", outputCount: 1 },
+        }],
+        finalOutput: { operationId: "music-dedup-1", outputSlot: "audio" },
+      },
+    });
+    setup.flowClient.quote = prevMusicQuote;
+    assert.match(unpricedMusicProposal.priceDisclosure, /flow_music_credits/);
+    assert.match(unpricedMusicProposal.priceDisclosure, /本次扣点未知/);
+    assert.equal((unpricedMusicProposal.priceDisclosure.match(/核对余额差/g) ?? []).length, 1, "未标价音乐披露文不得重复“核对余额差”");
+    assert.equal((unpricedMusicProposal.priceDisclosure.match(/提交一次/g) ?? []).length, 1, "未标价音乐披露文不得重复“提交一次”");
+    assert.equal((unpricedMusicProposal.priceDisclosure.match(/独立核算/g) ?? []).length, 1, "未标价音乐披露文不得重复“独立核算”");
+
+    // 6b) 多镜 + 页面固定多份（outputCount=2）：按每镜与全镜总计披露且不低报，保留原有技术 ID flow-lyria 且无无证据 Lyria 版本标示
+    const multiSpec = structuredClone(setup.spec);
+    const baseVideoOp = multiSpec.operations[0]!;
+    assert.equal(baseVideoOp.kind, "video");
+    multiSpec.operations = [
+      { ...baseVideoOp, operationId: "v-shot-1", outputSlot: "clip-1", parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+      { ...baseVideoOp, operationId: "v-shot-2", outputSlot: "clip-2", parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+    ];
+    multiSpec.finalOutput = { operationId: "v-shot-2", outputSlot: "clip-2" };
+    const prevQuote = setup.flowClient.quote;
+    setup.flowClient.quote = async req => ({
+      channel: req.channel,
+      quoteId: `qt-multi-${seenQuotes.push(req)}`,
+      credits: 60,
+      maxCredits: 60,
+      unit: "flow_video_credits",
+      outputCount: 2,
+      inputDigest: flowQuoteInputDigest(req),
+      observedBalance: 1000,
+    });
+    const { proposal: multiProposal } = await setup.runtime.service.prepareProposal(setup.ownerId, setup.conversationId, {
+      commandId: "cmd-prep-hd-multi-2x2",
+      spec: multiSpec,
+    });
+    setup.flowClient.quote = prevQuote;
+    assert.match(multiProposal.priceDisclosure, /120 flow_video_credits/);
+    assert.match(multiProposal.priceDisclosure, /每镜最多另用 5 flow_video_credits，共 2 镜合计最多另用 10 flow_video_credits/);
+    assert.match(multiProposal.priceDisclosure, /单次页面产出多条时仅对选定入库的 1 条尝试 1080p/);
+    assert.equal(multiProposal.priceDisclosure.includes("hdMaxCredits"), false);
+    const dirListing = await listAvailableProviderModels(setup.runtime.database, "conn-flow-browser");
+    const musicEntry = dirListing.models.find(m => m.id === "flow-lyria");
+    assert.ok(musicEntry && musicEntry.kinds.includes("music"));
+    assert.equal(musicEntry.name, "Flow Music");
+
+    const accepted = setup.runtime.service.acceptProposal(setup.ownerId, proposal.id, {
+      commandId: "cmd-accept-hd-5",
+      proposalDigest: proposal.digest,
+    });
+    for (let i = 0; i < 12 && setup.runtime.service.getRun(setup.ownerId, accepted.run.id).state !== "succeeded"; i++) {
+      await setup.runtime.worker!.pollOnce();
+    }
+    const settled = setup.runtime.service.getRun(setup.ownerId, accepted.run.id);
+    assert.equal(settled.state, "succeeded", JSON.stringify(settled.issue));
+    assert.equal(validatorFor("Run")(settled).ok, true);
+    assert.equal(seenTasks[0]?.parameters.hdMaxCredits, 5);
+    const usage = settled.operations[0]!.usage!;
+    assert.equal(usage.width, 1920);
+    assert.equal(usage.height, 1080);
+    assert.equal(usage.resolution, "1080p");
+    assert.equal(usage.flow?.downloadOption, "1080p_credits");
+    assert.equal(usage.flow?.creditsQuoted, 60);
+    assert.equal(usage.flow?.downloadBalanceBefore, 940);
+    assert.equal(usage.flow?.observedBalanceAfter, 935);
+    assert.equal(usage.observedBalanceDelta, -65);
+
+    // 7) 老请求缺省 hdMaxCredits：不向侧车传 hdMaxCredits，不隐式授权，且拒把未授权单标成 1080p_credits
+    const legacySpec = structuredClone(setup.spec);
+    legacySpec.operations[0]!.parameters = {
+      durationSeconds: 15,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audioMode: "native",
+    };
+    const { proposal: legacyProposal } = await setup.runtime.service.prepareProposal(setup.ownerId, setup.conversationId, {
+      commandId: "cmd-prep-legacy-no-hd",
+      spec: legacySpec,
+    });
+    assert.equal("hdMaxCredits" in seenQuotes[seenQuotes.length - 1]!.parameters, false, "旧请求缺省 hdMaxCredits 时不得传给侧车");
+    assert.match(legacyProposal.priceDisclosure, /未授权额外高清积分/);
+    const legacyAccepted = setup.runtime.service.acceptProposal(setup.ownerId, legacyProposal.id, {
+      commandId: "cmd-accept-legacy-no-hd",
+      proposalDigest: legacyProposal.digest,
+    });
+    for (let i = 0; i < 12 && setup.runtime.service.getRun(setup.ownerId, legacyAccepted.run.id).state !== "succeeded"; i++) {
+      await setup.runtime.worker!.pollOnce();
+    }
+    const legacySettled = setup.runtime.service.getRun(setup.ownerId, legacyAccepted.run.id);
+    assert.equal(legacySettled.state, "succeeded", JSON.stringify(legacySettled.issue));
+    assert.equal("hdMaxCredits" in seenTasks[1]!.parameters, false);
+    assert.equal(legacySettled.operations[0]!.usage?.flow?.downloadOption, undefined, "老冻结单不得标成已授权 1080p_credits");
+    assert.equal(legacySettled.operations[0]!.usage?.width, 1920);
+    assert.equal(legacySettled.operations[0]!.usage?.height, 1080);
+
+    // 8) 即使带 hdMaxCredits=5，返回 4K（3840x2160）仍严格拒收
+    const clip4k = await longClip("3840x2160");
+    setup.flowClient.createTask = async req => ({
+      attemptId: req.attemptId,
+      taskId: "tile-4k-reject",
+      channel: req.channel,
+      unit: req.unit,
+      state: "succeeded",
+      creditsQuoted: 60,
+      downloadOption: "1080p_credits",
+      mediaSha256: clip4k.sha256,
+      contentType: "video/mp4",
+    });
+    setup.flowClient.downloadMedia = async () => clip4k;
+    const { proposal: fourKProposal } = await setup.runtime.service.prepareProposal(setup.ownerId, setup.conversationId, {
+      commandId: "cmd-prep-4k-reject",
+      spec: setup.spec,
+    });
+    const fourKAccepted = setup.runtime.service.acceptProposal(setup.ownerId, fourKProposal.id, {
+      commandId: "cmd-accept-4k-reject",
+      proposalDigest: fourKProposal.digest,
+    });
+    for (let i = 0; i < 12 && setup.runtime.service.getRun(setup.ownerId, fourKAccepted.run.id).state !== "failed"; i++) {
+      await setup.runtime.worker!.pollOnce();
+    }
+    const fourKRun = setup.runtime.service.getRun(setup.ownerId, fourKAccepted.run.id);
+    assert.equal(fourKRun.state, "failed");
+    assert.match(fourKRun.issue?.message ?? "", /3840×2160|尺寸/);
   });
 });

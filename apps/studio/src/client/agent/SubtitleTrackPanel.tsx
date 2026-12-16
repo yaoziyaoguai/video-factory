@@ -20,7 +20,7 @@ type CueEdit = Omit<SubtitleCue, "startMs" | "endMs"> & { startMs: string; endMs
 const PAGE = 12;
 const toDraft = (cue: SubtitleCue): CueEdit => ({ ...cue, startMs: String(cue.startMs), endMs: String(cue.endMs) });
 export function SubtitleTrackPanel({ revision, track, editor }: { revision: ArtifactRevision; track: SubtitleTrack;
-  editor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void } | undefined;
+  editor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void; onBufferChange?: (() => void) | undefined } | undefined;
 }) {
   const [editing, setEditing] = useState(false), [page, setPage] = useState(0);
   const [localBuffers] = useState<ReviewBuffers>(() => new Map());
@@ -30,7 +30,7 @@ export function SubtitleTrackPanel({ revision, track, editor }: { revision: Arti
   const [problem, setProblem] = useState("");
   const texts = useRef(new Map<string, HTMLTextAreaElement>());
   const active = editing && Boolean(editor), cues = active ? edits.value.cues : track.cues;
-  const change = (next: CueEdit[]) => { setProblem(""); edits.change({ ...edits.value, cues: next }); };
+  const change = (next: CueEdit[]) => { setProblem(""); edits.change({ ...edits.value, cues: next }); editor?.onBufferChange?.(); };
   const update = (i: number, patch: Partial<CueEdit>) => change(edits.value.cues.map((cue, n) => n === i ? { ...cue, ...patch } : cue));
   const split = (i: number) => {
     const cue = edits.value.cues[i]!, at = texts.current.get(cue.id)!.selectionStart;
@@ -56,12 +56,12 @@ export function SubtitleTrackPanel({ revision, track, editor }: { revision: Arti
     if (invalid >= 0) { setProblem(`第 ${invalid + 1} 句的文字或时间不完整，请按先后顺序填写互不重叠的起止时间。`); setPage(Math.floor(invalid / PAGE)); return; }
     const receipt = await command.submit({ expectedRevision: revision.revisionNumber, baseRevisionId: revision.revisionId,
       stylePreset: edits.value.stylePreset, cues: result as SubtitleCues }, body => agentApi.saveSubtitleRevision(revision.artifactId, body));
-    if (receipt) { edits.clear(); setEditing(false); editor?.onSaved(receipt.artifact); }
+    if (receipt) { edits.clear(); editor?.onBufferChange?.(); setEditing(false); editor?.onSaved(receipt.artifact); }
   };
   return <section className="frame-caption-track" aria-label="字幕轨道">
     <header><span><Captions /> {track.cues.length} 句 · {track.alignment === "tts_word" ? "配音词边界" : "本地语音转写"}</span><SubtitleDownloads source={revision} /></header>
     {active ? <form onSubmit={e => { e.preventDefault(); void save(); }}>
-      <fieldset disabled={command.busy}><StylePicker value={edits.value.stylePreset} onChange={stylePreset => edits.change({ ...edits.value, stylePreset })} />
+      <fieldset disabled={command.busy}><StylePicker value={edits.value.stylePreset} onChange={stylePreset => { edits.change({ ...edits.value, stylePreset }); editor?.onBufferChange?.(); }} />
         <ol className="frame-caption-cues" start={page * PAGE + 1}>{edits.value.cues.slice(page * PAGE, (page + 1) * PAGE).map((cue, offset) => {
           const i = page * PAGE + offset, next = edits.value.cues[i + 1];
           return <li key={cue.id}><div className="frame-caption-timing"><strong>第 {i + 1} 句</strong>
