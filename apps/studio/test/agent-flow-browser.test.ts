@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, readFileSync, statSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -627,6 +627,174 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     response = { ...response, channel: "flow_music", unit: "flow_music_credits" };
     await client.getTask("original", "flow_music");
     assert.deepEqual(timeouts.slice(-3), [180_000, 321, 95_000]);
+  });
+
+  it("带图 Flow 视频 createTask 按图片数有界延长默认读超时（1–3 张封顶），不改无图/源视频/音乐/核价/查询/取消与显式 requestTimeoutMs，且超时不重试", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-img-timeout-"));
+    t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+    const srcVideoFile = path.join(dir, "src.mp4");
+    const srcBytes = Buffer.from("fake-mp4-bytes-for-timeout-test");
+    await writeFile(srcVideoFile, srcBytes);
+    const srcSha = createHash("sha256").update(srcBytes).digest("hex");
+
+    const timeouts: number[] = [];
+    let requestCalls = 0;
+    let triggerTimeout = false;
+    let response: Record<string, unknown> = {
+      attemptId: "att-timeout",
+      state: "submitted",
+      channel: "flow_video",
+      unit: "flow_video_credits",
+    };
+    t.mock.method(http, "request", (_options: http.RequestOptions, receive: (res: Readable) => void) => {
+      requestCalls += 1;
+      const emitter = new EventEmitter();
+      let onTimeout: (() => void) | undefined;
+      return Object.assign(emitter, {
+        setTimeout(ms: number, cb?: () => void) {
+          timeouts.push(ms);
+          onTimeout = cb;
+        },
+        write() { return true; },
+        destroy(err?: Error) {
+          if (err) queueMicrotask(() => emitter.emit("error", err));
+          return this;
+        },
+        end() {
+          if (triggerTimeout && onTimeout) {
+            queueMicrotask(() => onTimeout!());
+            return;
+          }
+          receive(Object.assign(Readable.from([Buffer.from(JSON.stringify(response))]), { statusCode: 200 }));
+        },
+      });
+    });
+
+    const socketPath = "/unused.sock";
+    const client = new FlowBrowserUdsClient({ socketPath });
+    const explicitClient = new FlowBrowserUdsClient({ socketPath, requestTimeoutMs: 4_321 });
+    const sampleImage = (role: "reference" | "first_frame" | "last_frame" = "reference") => ({
+      role,
+      mimeType: "image/png" as const,
+      dataBase64: Buffer.from("png").toString("base64"),
+    });
+    const baseVideoTask = (images?: ReturnType<typeof sampleImage>[]) => ({
+      attemptId: "att-timeout",
+      channel: "flow_video" as const,
+      modelId: "omni-flash-1.2",
+      prompt: "参考图人物在街头行走",
+      parameters: { modelId: "omni-flash-1.2", durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
+      outputCount: 1,
+      quoteId: "qt-img-1",
+      maxCredits: 60,
+      unit: "flow_video_credits" as const,
+      ...(images !== undefined ? { images } : {}),
+    });
+
+    // 1) 无图 / 空数组 -> 保持默认 95_000
+    await client.createTask(baseVideoTask(undefined));
+    await client.createTask(baseVideoTask([]));
+    // 2) 1–3 张图按图数线性延长（+60_000 / 张），>3 张封顶至 3 张（275_000）
+    await client.createTask(baseVideoTask([sampleImage("first_frame")]));
+    await client.createTask(baseVideoTask([sampleImage("first_frame"), sampleImage("last_frame")]));
+    await client.createTask(baseVideoTask([sampleImage("reference"), sampleImage("reference"), sampleImage("reference")]));
+    await client.createTask(baseVideoTask([sampleImage(), sampleImage(), sampleImage(), sampleImage()]));
+    // 3) 源视频二进制提交 -> 保持默认 95_000
+    await client.createTask({
+      attemptId: "att-src-timeout",
+      channel: "flow_video",
+      modelId: "omni-flash-1.2",
+      prompt: "源片换装",
+      parameters: {
+        modelId: "omni-flash-1.2",
+        durationSeconds: 10,
+        aspectRatio: "16:9",
+        resolution: "720p",
+        audioMode: "native",
+        outputCount: 1,
+        videoMode: "edit",
+        sourceVideoSha256: srcSha,
+      },
+      outputCount: 1,
+      quoteId: "qt-src-1",
+      maxCredits: 60,
+      unit: "flow_video_credits",
+      sourceVideoPath: srcVideoFile,
+    });
+    // 4) Flow Music 提交、核价（含带图核价）、查询与取消 -> 均保持原有超时
+    response = { attemptId: "att-music", state: "submitted", channel: "flow_music", unit: "flow_music_credits" };
+    await client.createTask({
+      attemptId: "att-music",
+      channel: "flow_music",
+      modelId: "flow-lyria",
+      prompt: "轻松钢琴",
+      parameters: { modelId: "flow-lyria", format: "wav", outputCount: 1 },
+      outputCount: 1,
+      quoteId: "qt-music-1",
+      maxCredits: 10,
+      unit: "flow_music_credits",
+    });
+    await client.getTask("att-music", "flow_music");
+    response = {
+      channel: "flow_video",
+      quoteId: "qt-img-quote",
+      credits: 60,
+      unit: "flow_video_credits",
+      outputCount: 1,
+      parameters: {
+        modelId: "omni-flash-1.2",
+        durationSeconds: 15,
+        aspectRatio: "16:9",
+        resolution: "720p",
+        audioMode: "native",
+        outputCount: 1,
+        imageInputs: [{ role: "reference", sha256: srcSha }],
+      },
+    };
+    await client.quote({
+      channel: "flow_video",
+      modelId: "omni-flash-1.2",
+      prompt: "参考图核价",
+      parameters: response.parameters as Record<string, unknown>,
+      outputCount: 1,
+    });
+    response = { attemptId: "att-timeout", state: "submitted", channel: "flow_video", unit: "flow_video_credits" };
+    await client.getTask("att-timeout", "flow_video");
+    await client.cancelTask("att-timeout");
+
+    assert.deepEqual(timeouts, [
+      95_000,  // 无图视频
+      95_000,  // 空 images 数组
+      155_000, // 1 张图
+      215_000, // 2 张图
+      275_000, // 3 张图
+      275_000, // >3 张图封顶至 3 张
+      95_000,  // 源视频二进制提交
+      95_000,  // 音乐提交
+      95_000,  // 音乐查询
+      95_000,  // 带图视频核价
+      180_000, // 视频查询
+      95_000,  // 取消任务
+    ]);
+
+    // 5) 显式 requestTimeoutMs 对所有带图/无图/查询/取消统一生效，不被默认延长覆盖
+    const explicitStart = timeouts.length;
+    await explicitClient.createTask(baseVideoTask(undefined));
+    await explicitClient.createTask(baseVideoTask([sampleImage()]));
+    await explicitClient.createTask(baseVideoTask([sampleImage(), sampleImage(), sampleImage()]));
+    await explicitClient.getTask("att-timeout", "flow_video");
+    await explicitClient.cancelTask("att-timeout");
+    assert.deepEqual(timeouts.slice(explicitStart), [4_321, 4_321, 4_321, 4_321, 4_321]);
+
+    // 6) 超时直接抛出 ETIMEDOUT 且绝不自动重试（单次 POST /tasks）
+    const callsBeforeTimeout = requestCalls;
+    triggerTimeout = true;
+    await assert.rejects(
+      () => client.createTask(baseVideoTask([sampleImage(), sampleImage(), sampleImage()])),
+      (err: unknown) => err instanceof Error && (err as NodeJS.ErrnoException).code === "ETIMEDOUT",
+    );
+    assert.equal(requestCalls, callsBeforeTimeout + 1, "UDS createTask 超时绝不自动重试");
+    assert.equal(timeouts.at(-1), 275_000);
   });
 
   const longClips = new Map<string, string>();

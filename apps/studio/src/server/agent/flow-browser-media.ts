@@ -276,9 +276,16 @@ export interface FlowBrowserUdsClientOptions {
   maxDownloadBytes?: number;
 }
 
+const FLOW_DEFAULT_REQUEST_TIMEOUT_MS = 95_000;
+const FLOW_VIDEO_QUERY_TIMEOUT_MS = 180_000;
+// 真实 Flow 有图提交需逐张经系统文件框上传并挂槽复核（慢时单张上传可达 45 秒），按图数线性增加等待且封顶至 3 张。
+const FLOW_VIDEO_CREATE_TIMEOUT_PER_IMAGE_MS = 60_000;
+const FLOW_VIDEO_CREATE_MAX_TIMED_IMAGES = 3;
+
 /** 仅连接本机受限 Unix Domain Socket 的 Flow 侧车 HTTP/JSON 客户端，零 TCP/公网回退。 */
 export class FlowBrowserUdsClient implements FlowBrowserClient {
   private readonly socketPath: string;
+  private readonly explicitRequestTimeout: boolean;
   private readonly requestTimeoutMs: number;
   private readonly videoQueryTimeoutMs: number;
   private readonly downloadTimeoutMs: number;
@@ -289,11 +296,20 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       throw new Error("Flow 侧车 socketPath 必须是合法的绝对路径。");
     }
     this.socketPath = options.socketPath;
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 95_000;
+    this.explicitRequestTimeout = options.requestTimeoutMs !== undefined;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? FLOW_DEFAULT_REQUEST_TIMEOUT_MS;
     // 视频 GET 会同步核对编辑页、等待官方下载并校验媒体，先于单独的 /media 拉流。
-    this.videoQueryTimeoutMs = options.requestTimeoutMs ?? 180_000;
+    this.videoQueryTimeoutMs = options.requestTimeoutMs ?? FLOW_VIDEO_QUERY_TIMEOUT_MS;
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
     this.maxDownloadBytes = options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
+  }
+
+  private createTaskTimeoutMs(channel: FlowChannel, images: readonly FlowTaskImageInput[] | undefined): number {
+    if (this.explicitRequestTimeout || channel !== "flow_video" || !images || images.length === 0) {
+      return this.requestTimeoutMs;
+    }
+    const imageCount = Math.min(images.length, FLOW_VIDEO_CREATE_MAX_TIMED_IMAGES);
+    return this.requestTimeoutMs + imageCount * FLOW_VIDEO_CREATE_TIMEOUT_PER_IMAGE_MS;
   }
 
   private attachJsonResponse(
@@ -704,7 +720,13 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       const raw = await this.requestBinaryTask(metadata, sourceVideoPath);
       return this.parseTaskReply(raw, req.attemptId);
     }
-    const raw = await this.requestJson("submit", "POST", "/tasks", wireBody);
+    const raw = await this.requestJson(
+      "submit",
+      "POST",
+      "/tasks",
+      wireBody,
+      this.createTaskTimeoutMs(wireBody.channel, wireBody.images),
+    );
     return this.parseTaskReply(raw, req.attemptId);
   }
 
