@@ -43,6 +43,7 @@ import {
 import { extractVideoFrames, probeAudioFile, probeRenderInputs, probeVideoFile, InvalidAudioFile } from "./media-probe.js";
 import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
 import { hasExplicitFlowEditInstruction } from "./flow-edit-intent.js";
+import { isRenderWaitingForConfirmation } from "./render-wait-intent.js";
 import { alignFlowOriginals, expandFlowVideo, flowOriginalPlan, matchFlowOriginals } from "./flow-video-plan.js";
 import { captureEdgeTtsConfig, captureNewsNowConfig, captureStockConfigs, FREE_SERVICE_LABELS, readFreeServiceSettings } from "./free-service-settings.js";
 import { insertEvent } from "./event-log.js";
@@ -833,6 +834,24 @@ export class BusinessTools implements PiBusinessTools {
     return { runId: receipt.run.id, state: receipt.run.state };
   }
 
+  private hasRenderWaitInstruction(request: RequestRow, context: RequestContext): boolean {
+    if (isRenderWaitingForConfirmation(request.text)) return true;
+    // 无 steer 变更来源时不额外查库；仅在 Pi 实际消费后续同会话用户消息时，检查截至当前已消费来源的全部本轮有效用户消息。
+    if (!context.actionSourceMessageId || context.actionSourceMessageId === request.message_id) return false;
+    const source = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
+    if (!source || source.conversation_id !== context.conversationId || source.request_id !== request.id || source.role !== "user") {
+      return false;
+    }
+    if (isRenderWaitingForConfirmation(source.text)) return true;
+    const priorSteers = this.db.prepare(
+      `SELECT text FROM messages
+       WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
+         AND id <> ? AND id <> ? AND created_seq <= ?
+       ORDER BY created_seq ASC`,
+    ).all(request.id, context.actorId, context.conversationId, request.message_id, source.id, source.created_seq) as { text: string }[];
+    return priorSteers.some(row => isRenderWaitingForConfirmation(row.text));
+  }
+
   // 建议分析和渲染都按实际输入追溯生成请求，重开会话后仍只认本轮用户原文。
   private requireFlowEditAuthorization(request: RequestRow, revisionIds: string[], blobIds: string[] = []) {
     const sources = this.db.prepare(`SELECT DISTINCT r.* FROM production_runs r
@@ -892,6 +911,12 @@ export class BusinessTools implements PiBusinessTools {
     } as const;
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
     const originals = this.requireFlowEditAuthorization(request, opRevisionIds, opBlobIds);
+    if (!activeContinuation && this.hasRenderWaitInstruction(request, context)) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户明确要求先确认方案或暂不出片，不能立即渲染或生成剪辑草稿。请按用户原参数直接在对话中先报切点、保留区间与音画设定，等待用户确认后再渲染；不要擅自改走 suggest 挑选（仅需代为取舍选段时才用 suggest）。",
+      );
+    }
     const probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, input);
     const current = this.requireRunningRequest(context);
     if (current.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
@@ -1296,7 +1321,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑现有素材（Flow 原片须另发明确剪辑/合并/后期修改指令，或处于明确完整成片委托的 activeContinuation 内执行 direct）。先 read_run/read_proposal 核准修订与可用时长，剪点超界不擅改。"
+    description: "剪辑现有素材（Flow 原片须另发明确剪辑/合并/后期修改指令，或处于明确完整成片委托的 activeContinuation 内执行 direct；用户本轮要求先确认/暂不出片时禁调 direct/patch/recut，精确剪辑先在对话报切点等确认，勿改走 suggest）。先 read_run/read_proposal 核准修订与可用时长，剪点超界不擅改。"
       + "direct：按 clips 区间新建剪辑草稿（可配 music/musicGain/subtitles/audioMix/dataCards），保留原片。"
       + "patch：局部修改成片，传 runId + baseRevisionId（恢复旧版另传 restoreRunId/restoreRevisionId）；pictureReplacements 按 1 基 shotIndex、segmentId 或 startMs+endMs 换画保声音（preserveOriginalAudio 默认保原声），并支持改/去 music、originalGain、segmentGains、narrationGain、audioMix、subtitles、dataCards；不借旧委托改原片。"
       + "recut：在成片时间轴 keep 内裁切。suggest：需取舍时先给建议等确认（短剧/实拍/保对白用 highlights，口播/校对字幕用 speech）。read 仅返回公开元数据，歧义先列候选供选；revise 提交完整 order/locked；找回未入选原素材指引工作台“回到原片调整”。",
@@ -1310,7 +1335,7 @@ export function buildAgentTools(
     name: "render_project",
     label: "受理本地渲染",
     description: "将已有素材或冻结工程交给本地 worker 免费执行并立即返回 run（不建提案/不扣生成费）。支持 code_project、ordered_concat、narrated_concat、timed_narrated_concat、mixed_concat（后四种可省宽高按主画幅自动选 720p/1080p）。"
-      + 'Flow 原片须另获明确剪辑/合并指令（或受控 activeContinuation）；普通合并用 purpose="draft" 新建剪辑组和草稿，勿覆盖原片。mixed_concat 需 segments+segmentIds，可配逐段 originalGain、已有 music（仅已采用候选带 candidateId，musicSource 由服务端解析）和完整 narration，不暗循环/不裁旁白。code_project 传 publish_project 修订且 outputPath 不与输入冲突；purpose="production" 仍受组审阅认可约束。',
+      + 'Flow 原片须另获明确剪辑/合并指令（或受控 activeContinuation）；用户本轮要求先确认/暂不出片时禁调本工具；普通合并用 purpose="draft" 新建剪辑组和草稿，勿覆盖原片。mixed_concat 需 segments+segmentIds，可配逐段 originalGain、已有 music（仅已采用候选带 candidateId，musicSource 由服务端解析）和完整 narration，不暗循环/不裁旁白。code_project 传 publish_project 修订且 outputPath 不与输入冲突；purpose="production" 仍受组审阅认可约束。',
     parameters: schemaOf("ToolRenderProject"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
