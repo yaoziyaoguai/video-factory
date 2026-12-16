@@ -1033,3 +1033,68 @@ it("Worker 毒丸防护：applied=0 冲突 providerTaskId 被隔离不阻断 pol
     } finally { await replayWorker.close(); }
   } finally { await f.close(); }
 });
+
+it("失败说明按真实产物区分：零输出仅中性说明本次制作未完成并保留错误前缀，已有已发布产物才说明已保留", async () => {
+  // 1) 单操作失败（零输出）：保留上游拒绝详情，不得声称“已保留产生的内容”
+  const f = await setup({ delayMs: 0 });
+  const detailZero = "供应商返回的视频时长超出预期（5167ms），已拒收。";
+  const failWorker = new ProductionWorker(f.app.database, f.clock, new EventHub(), f.app.production!.blobs, {
+    submit: async (request) => ({
+      observationId: cmd(), attemptId: request.attemptId, state: "failed",
+      providerTaskId: "minimax-h3-rejected", blob: null, observedAt: f.clock(),
+      message: detailZero, billing: null,
+    }),
+    query: async () => { throw new Error("must not query"); },
+    cancel: async () => { throw new Error("must not cancel"); },
+  });
+  try {
+    const r = f.accept(await f.proposal()).run;
+    await failWorker.pollOnce();
+    const run = f.app.service.getRun("local-owner", r.id);
+    assert.equal(run.state, "failed");
+    assert.equal(run.outputRevisions.length, 0);
+    assert.equal(run.issue?.code, "PROVIDER_FAILED");
+    assert.equal(run.issue?.message, `${detailZero} 本次制作未完成。`);
+    assert.doesNotMatch(run.issue!.message, /已保留产生的内容/);
+    assert.equal(count(f, "production_attempts"), 1);
+  } finally { await failWorker.close(); await f.close(); }
+
+  // 2) 多操作部分成功后再失败（已有真实已发布产物）：保留错误前缀并如实说明已保留产生的内容
+  const g = await setup({ delayMs: 0 });
+  const okBlob = g.app.production!.blobs.persist("local-owner", g.conversation.id, Buffer.from("shot-1-mp4"), "video/mp4", 5000);
+  const detailPartial = "第二镜供应商超时失败。";
+  const partialWorker = new ProductionWorker(g.app.database, g.clock, new EventHub(), g.app.production!.blobs, {
+    submit: async (request) => request.operation.operationId === "shot-1"
+      ? {
+          observationId: cmd(), attemptId: request.attemptId, state: "succeeded",
+          providerTaskId: "shot-1-ok", blob: { id: okBlob.id, digest: okBlob.digest, mimeType: "video/mp4" },
+          observedAt: g.clock(), message: null, billing: null,
+        }
+      : {
+          observationId: cmd(), attemptId: request.attemptId, state: "failed",
+          providerTaskId: "shot-2-fail", blob: null, observedAt: g.clock(),
+          message: detailPartial, billing: null,
+        },
+    query: async () => { throw new Error("must not query"); },
+    cancel: async () => { throw new Error("must not cancel"); },
+  });
+  try {
+    const first = g.spec.operations[0]!;
+    assert.ok(first.kind === "video");
+    const second: OperationRequest = { ...first, operationId: "shot-2", outputSlot: "video-2" };
+    const p = await g.proposal({
+      operations: [first, second],
+      finalOutput: { operationId: "shot-2", outputSlot: "video-2" },
+      maxSpend: { currency: "CNY", amountMinor: 2400 },
+    });
+    const r = g.accept(p).run;
+    await partialWorker.pollOnce();
+    g.advance();
+    await partialWorker.pollOnce();
+    const run = g.app.service.getRun("local-owner", r.id);
+    assert.equal(run.state, "failed");
+    assert.equal(run.outputRevisions.length, 1);
+    assert.equal(run.issue?.code, "PROVIDER_FAILED");
+    assert.equal(run.issue?.message, `${detailPartial} 本次制作未完成，已保留产生的内容。`);
+  } finally { await partialWorker.close(); await g.close(); }
+});

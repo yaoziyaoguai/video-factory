@@ -656,15 +656,18 @@ export class ProductionWorker {
     return "结果尚未核实，正在查询原任务；不会重复提交。";
   }
 
-  // 失败说明保留供应商/本地的具体原因，不被统一的“制作未完成”吞掉。
-  private failureIssueMessage(ops: OperationRow[], attempts: AttemptRow[]): string {
+  // 失败说明保留供应商/本地的具体原因，不被统一的“制作未完成”吞掉；仅在实际存在已发布产物时声明保留。
+  private failureIssueMessage(runId: string, ops: OperationRow[], attempts: AttemptRow[]): string {
     const failedOp = ops.find(o => o.state === "failed" || o.state === "cancelled");
     const failedAttempt = failedOp && attempts.find(a => a.operation_id === failedOp.id && (a.state === "failed" || a.state === "cancelled"));
     const row = failedAttempt ? this.db.prepare("SELECT observation_json FROM ledger_observations WHERE attempt_id=? ORDER BY id DESC LIMIT 1").get(failedAttempt.id) as { observation_json: string } | undefined : undefined;
     const detail = row ? (JSON.parse(row.observation_json) as ExecutionObservation).message : null;
     // 本地执行已保留有界输出尾部，不能再取开头1000字丢掉真正报错；供应商说明沿用原上限。
     const limit = failedOp && (JSON.parse(failedOp.spec_json) as OperationSpec).kind === "render" ? 9000 : 1000;
-    return [detail?.slice(0, limit), "本次制作未完成，已保留产生的内容。"].filter(Boolean).join(" ");
+    const hasPublishedOutput = ops.some(o => o.state === "succeeded" && o.output_revision_id !== null)
+      && Boolean(this.db.prepare("SELECT 1 FROM artifact_revisions WHERE run_id=? LIMIT 1").get(runId));
+    const suffix = hasPublishedOutput ? "本次制作未完成，已保留产生的内容。" : "本次制作未完成。";
+    return [detail?.slice(0, limit), suffix].filter(Boolean).join(" ");
   }
 
   private fail(runId: string, code: NonNullable<Run["issue"]>["code"], message: string): void {
@@ -713,7 +716,7 @@ export class ProductionWorker {
         issue = canonicalJson({ code: "PROVIDER_UNKNOWN", message: unknownMessageOverride ?? this.unknownIssueMessage(runId, ops, attempts) });
       } else if (ops.some(o => o.state === "failed" || o.state === "cancelled")) {
         state = "failed";
-        issue = canonicalJson({ code: "PROVIDER_FAILED", message: this.failureIssueMessage(ops, attempts) });
+        issue = canonicalJson({ code: "PROVIDER_FAILED", message: this.failureIssueMessage(runId, ops, attempts) });
       } else if (ops.every(o => o.state === "succeeded")) { state = "succeeded"; issue = null; }
       else { state = attempts.length ? "running" : "queued"; if (issue && JSON.parse(issue).code === "PROVIDER_UNKNOWN") issue = null; }
     }
