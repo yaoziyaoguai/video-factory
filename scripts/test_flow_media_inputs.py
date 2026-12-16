@@ -2902,5 +2902,800 @@ class FlowSourceVideoDurationAndRealAtspiHdTests(unittest.TestCase):
         self.assertEqual(normal_desktop.action_log, [])
 
 
+class X11NativeFileChooserFallbackTests(unittest.TestCase):
+    """Offline regressions for verified X11 GTK3 Open File fallback and anti-stale-clipboard readback."""
+
+    REAL_PROFILE = pathlib.Path("/var/lib/frame-flow/profiles/cloud-1")
+    ACTIVE_WID = 6291462  # 0x600006 (gtk5.log)
+    PARENT_WID = 4194306  # 0x400002 (gtk5.log)
+    BROWSER_PID = 93
+    REAL_ACTIVE_XPROP = "\n".join(
+        [
+            'WM_CLASS(STRING) = "chromium", "Chromium"',
+            "_NET_WM_PID(CARDINAL) = 93",
+            '_NET_WM_NAME(UTF8_STRING) = "Open File"',
+            'WM_NAME(STRING) = "Open File"',
+            "WM_TRANSIENT_FOR(WINDOW): window id # 0x400002",
+            'WM_WINDOW_ROLE(STRING) = "GtkFileChooserDialog"',
+            "_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DIALOG",
+            "_NET_WM_STATE(ATOM) = _NET_WM_STATE_MODAL",
+        ]
+    )
+    REAL_PARENT_XPROP = "\n".join(
+        [
+            'WM_CLASS(STRING) = "chromium (/var/lib/frame-flow/profiles/cloud-1)", "Chromium"',
+            "_NET_WM_PID(CARDINAL) = 93",
+            '_NET_WM_NAME(UTF8_STRING) = "Frame fixture - Chromium"',
+            "_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_NORMAL",
+            "_NET_WM_STATE(ATOM) = ",
+        ]
+    )
+
+    def setUp(self) -> None:
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state",
+            media_root=self.root / "media",
+            home_override=str(self.root),
+            download_timeout_s=0.35,
+        )
+
+    def test_xprop_parsing_and_strict_gtk_file_chooser_verification_from_real_container_evidence(self) -> None:
+        active_props = ui._parse_xprop_output(self.REAL_ACTIVE_XPROP)
+        parent_props = ui._parse_xprop_output(self.REAL_PARENT_XPROP)
+        self.assertEqual(active_props["wm_class"], ("chromium", "Chromium"))
+        self.assertEqual(active_props["pid"], 93)
+        self.assertEqual(active_props["net_wm_name"], "Open File")
+        self.assertEqual(active_props["transient_for"], self.PARENT_WID)
+        self.assertEqual(active_props["window_role"], "GtkFileChooserDialog")
+        self.assertIn("_NET_WM_WINDOW_TYPE_DIALOG", active_props["window_types"])
+        self.assertIn("_NET_WM_STATE_MODAL", active_props["window_states"])
+
+        ok = ui._verify_x11_file_dialog_props(
+            self.ACTIVE_WID,
+            active_props,
+            parent_props,
+            expected_pids={93},
+            expected_profile_dir=self.REAL_PROFILE,
+        )
+        self.assertEqual(
+            ok,
+            {
+                "found": True,
+                "window_id": self.ACTIVE_WID,
+                "parent_window_id": self.PARENT_WID,
+                "pid": 93,
+                "title": "Open File",
+                "window_role": "GtkFileChooserDialog",
+            },
+        )
+
+        # Google Chrome / google-chrome-stable WM_CLASS 且标题恰为 "Open File" 应放行；未实证的其它标题一律拒绝
+        for chrome_inst in ("google-chrome", "google-chrome-stable"):
+            chrome_active = ui._parse_xprop_output(
+                "\n".join(
+                    [
+                        f'WM_CLASS(STRING) = "{chrome_inst}", "Google-chrome"',
+                        "_NET_WM_PID(CARDINAL) = 93",
+                        '_NET_WM_NAME(UTF8_STRING) = "Open File"',
+                        'WM_NAME(STRING) = "Open File"',
+                        "WM_TRANSIENT_FOR(WINDOW): window id # 0x400002",
+                        'WM_WINDOW_ROLE(STRING) = "GtkFileChooserDialog"',
+                        "_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DIALOG",
+                        "_NET_WM_STATE(ATOM) = _NET_WM_STATE_MODAL, _NET_WM_STATE_FOCUSED",
+                    ]
+                )
+            )
+            chrome_parent = ui._parse_xprop_output(
+                self.REAL_PARENT_XPROP.replace('"chromium (', '"google-chrome (').replace('"Chromium"', '"Google-chrome"')
+            )
+            chrome_ok = ui._verify_x11_file_dialog_props(
+                self.ACTIVE_WID,
+                chrome_active,
+                chrome_parent,
+                expected_pids={93},
+                expected_profile_dir=self.REAL_PROFILE,
+            )
+            self.assertTrue(chrome_ok["found"])
+            self.assertEqual(chrome_ok["title"], "Open File")
+
+        zh_octal = "".join(f"\\{b:03o}" for b in "打开文件".encode("utf-8"))
+        zh_active = ui._parse_xprop_output(
+            self.REAL_ACTIVE_XPROP.replace('"Open File"', f'"{zh_octal}"')
+        )
+        self.assertEqual(zh_active["net_wm_name"], "打开文件")
+
+        # 严格负例矩阵：仅放行已核实 "Open File"，任一身份/角色/模态/父窗口/标题/profile 条件不符均必须拒绝
+        bad_cases: list[tuple[str, dict[str, Any], dict[str, Any] | None, set[int], pathlib.Path]] = [
+            ("wrong_pid", active_props, parent_props, {999}, self.REAL_PROFILE),
+            ("parent_pid_mismatch", active_props, {**parent_props, "pid": 94}, {93}, self.REAL_PROFILE),
+            ("non_browser_wm_class", {**active_props, "wm_class": ("zenity", "Zenity")}, parent_props, {93}, self.REAL_PROFILE),
+            (
+                "wrong_profile_in_parent",
+                active_props,
+                {**parent_props, "wm_class": ("chromium (/var/lib/frame-flow/profiles/other)", "Chromium")},
+                {93},
+                self.REAL_PROFILE,
+            ),
+            ("wrong_window_role", {**active_props, "window_role": "GtkMessageDialog"}, parent_props, {93}, self.REAL_PROFILE),
+            ("missing_window_role", {**active_props, "window_role": None}, parent_props, {93}, self.REAL_PROFILE),
+            (
+                "not_dialog_type",
+                {**active_props, "window_types": frozenset({"_NET_WM_WINDOW_TYPE_NORMAL"})},
+                parent_props,
+                {93},
+                self.REAL_PROFILE,
+            ),
+            ("not_modal", {**active_props, "window_states": frozenset()}, parent_props, {93}, self.REAL_PROFILE),
+            ("non_open_file_plural_title", {**active_props, "net_wm_name": "Open Files", "wm_name": "Open Files"}, parent_props, {93}, self.REAL_PROFILE),
+            ("localized_zh_title_not_allowlisted", zh_active, parent_props, {93}, self.REAL_PROFILE),
+            ("save_file_title", {**active_props, "net_wm_name": "Save File", "wm_name": "Save File"}, parent_props, {93}, self.REAL_PROFILE),
+            ("main_browser_title", {**active_props, "net_wm_name": "Frame fixture - Chromium", "wm_name": "Frame fixture - Chromium"}, parent_props, {93}, self.REAL_PROFILE),
+            ("title_contradiction", {**active_props, "net_wm_name": "Open File", "wm_name": "Save File"}, parent_props, {93}, self.REAL_PROFILE),
+            ("missing_transient_parent", {**active_props, "transient_for": None}, parent_props, {93}, self.REAL_PROFILE),
+            ("parent_props_missing", active_props, None, {93}, self.REAL_PROFILE),
+            (
+                "parent_is_dialog",
+                active_props,
+                {**parent_props, "window_types": frozenset({"_NET_WM_WINDOW_TYPE_DIALOG"})},
+                {93},
+                self.REAL_PROFILE,
+            ),
+        ]
+        for label, a_props, p_props, pids, prof in bad_cases:
+            with self.subTest(bad=label):
+                res = ui._verify_x11_file_dialog_props(
+                    self.ACTIVE_WID,
+                    a_props,
+                    p_props,
+                    expected_pids=pids,
+                    expected_profile_dir=prof,
+                )
+                self.assertFalse(res["found"])
+
+    def _run_x11_upload_scenario(
+        self,
+        *,
+        target_file: pathlib.Path,
+        pre_clipboard: str = "",
+        entry_accepts_input: bool = True,
+        corrupt_entry_suffix: str = "",
+        steal_focus_before_return: bool = False,
+        popup_error_after_return: bool = False,
+        keep_open_after_return: bool = False,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], UiDriverError | None]:
+        want_path = str(target_file.resolve(strict=False))
+        parent_props = ui._parse_xprop_output(
+            self.REAL_PARENT_XPROP.replace("/var/lib/frame-flow/profiles/cloud-1", str(self.driver._profile_dir))
+        )
+        active_props = ui._parse_xprop_output(self.REAL_ACTIVE_XPROP)
+        alert_wid = 7340033
+        alert_props = ui._parse_xprop_output(
+            "\n".join(
+                [
+                    'WM_CLASS(STRING) = "chromium", "Chromium"',
+                    "_NET_WM_PID(CARDINAL) = 93",
+                    '_NET_WM_NAME(UTF8_STRING) = "Error"',
+                    f"WM_TRANSIENT_FOR(WINDOW): window id # {hex(self.ACTIVE_WID)}",
+                    'WM_WINDOW_ROLE(STRING) = "GtkMessageDialog"',
+                    "_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DIALOG",
+                    "_NET_WM_STATE(ATOM) = _NET_WM_STATE_MODAL",
+                ]
+            )
+        )
+        rogue_wid = 9999999
+        rogue_props = ui._parse_xprop_output(
+            "\n".join(
+                [
+                    'WM_CLASS(STRING) = "xterm", "XTerm"',
+                    "_NET_WM_PID(CARDINAL) = 555",
+                    '_NET_WM_NAME(UTF8_STRING) = "Terminal"',
+                    "_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_NORMAL",
+                ]
+            )
+        )
+
+        st: dict[str, Any] = {
+            "active_wid": self.PARENT_WID,
+            "dialog_mapped": False,
+            "alert_open": False,
+            "location_focused": False,
+            "entry_text": "",
+            "clipboard": pre_clipboard,
+            "clipboard_writes": [],
+            "key_events": [],
+            "confirm_count": 0,
+            "return_count": 0,
+            "escape_targets": [],
+            "upload_clicks": 0,
+            "picked_file": None,
+            "readback_done": False,
+        }
+
+        upload_btn = {
+            "index": 0,
+            "role": "button",
+            "name": "Upload image",
+            "text": "Upload image",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "bbox": [22, 105, 99, 21],
+            "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+        }
+
+        def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            cmd = args[0]
+            if cmd == "inspect_file_dialog":
+                return {"ok": True, "found": False}
+            if cmd == "file_dialog_act":
+                return {"ok": True, "found": False}
+            if cmd == "act":
+                st["upload_clicks"] += 1
+                st["dialog_mapped"] = True
+                st["active_wid"] = self.ACTIVE_WID
+                return {"ok": True, "do_action": True, "action_attempted": True, "bbox": upload_btn["bbox"]}
+            if cmd == "snapshot":
+                heading = f"Picked {st['picked_file']}" if st["picked_file"] else "Button clicked"
+                return {
+                    "ok": True,
+                    "address_url": "fixture:8081",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "file_dialogs": [],
+                    "texts": ["Upload image", heading],
+                    "controls": [upload_btn],
+                    "cards": [],
+                }
+            raise AssertionError(f"Unexpected atspi args: {args!r}")
+
+        def fake_read_props(wid: int, fields: Any = ui._X11_XPROP_ACTIVE_FIELDS) -> dict[str, Any] | None:
+            if wid == self.ACTIVE_WID:
+                if not st["dialog_mapped"]:
+                    return None
+                return {**active_props, "wm_state": "Normal"}
+            if wid == self.PARENT_WID:
+                return parent_props
+            if wid == alert_wid and st["alert_open"]:
+                return alert_props
+            if wid == rogue_wid:
+                return rogue_props
+            return None
+
+        def fake_set_clipboard(text: str, *, not_submitted: bool = True) -> None:
+            st["clipboard"] = text
+            st["clipboard_writes"].append(text)
+
+        def fake_read_clipboard(*, not_submitted: bool = True) -> str | None:
+            return st["clipboard"]
+
+        def fake_press_keys(keys: Any, *, not_submitted: bool = True) -> None:
+            seq = tuple(keys)
+            st["key_events"].append(seq)
+            if seq == ("ctrl+l",):
+                if st["active_wid"] == self.ACTIVE_WID:
+                    st["location_focused"] = True
+            elif seq == ("ctrl+a", "ctrl+v"):
+                if st["active_wid"] == self.ACTIVE_WID and st["location_focused"] and entry_accepts_input:
+                    st["entry_text"] = st["clipboard"] + corrupt_entry_suffix
+            elif seq == ("ctrl+a", "ctrl+c"):
+                if st["active_wid"] == self.ACTIVE_WID and st["location_focused"] and entry_accepts_input:
+                    st["clipboard"] = st["entry_text"]
+                    st["readback_done"] = True
+                    if steal_focus_before_return:
+                        st["active_wid"] = rogue_wid
+            elif seq == ("alt+o",):
+                st["confirm_count"] += 1
+                if st["active_wid"] == self.ACTIVE_WID:
+                    if popup_error_after_return:
+                        st["alert_open"] = True
+                        st["active_wid"] = alert_wid
+                    elif not keep_open_after_return:
+                        st["picked_file"] = pathlib.Path(st["entry_text"]).name
+                        st["dialog_mapped"] = False
+                        st["active_wid"] = self.PARENT_WID
+            elif seq == ("Return",):
+                # 真实 GTK3 实证：Return 会触发 oncancel，绝不可用作 X11 确认键
+                st["return_count"] += 1
+                if st["active_wid"] == self.ACTIVE_WID:
+                    st["dialog_mapped"] = False
+                    st["active_wid"] = self.PARENT_WID
+            elif seq == ("Escape",):
+                st["escape_targets"].append(st["active_wid"])
+                if st["active_wid"] == alert_wid and st["alert_open"]:
+                    st["alert_open"] = False
+                    st["active_wid"] = self.ACTIVE_WID
+                elif st["active_wid"] == self.ACTIVE_WID and st["dialog_mapped"]:
+                    st["dialog_mapped"] = False
+                    st["active_wid"] = self.PARENT_WID
+
+        # 用可控单调时钟避免等待超时循环在测试里阻塞 4 秒
+        clock = {"t": 100.0}
+
+        def fake_monotonic() -> float:
+            clock["t"] += 0.2
+            return clock["t"]
+
+        initial_snap = {
+            "ok": True,
+            "address_url": "fixture:8081",
+            "has_document": True,
+            "doc_busy": False,
+            "file_dialogs": [],
+            "texts": ["Upload image", "Not picked"],
+            "controls": [upload_btn],
+            "cards": [],
+        }
+
+        raised: UiDriverError | None = None
+        result_snap: dict[str, Any] | None = None
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(self.driver, "_browser_main_pids", return_value={self.BROWSER_PID}),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+            mock.patch.object(self.driver, "_get_active_x11_window_id", side_effect=lambda: st["active_wid"]),
+            mock.patch.object(self.driver, "_read_x11_window_props", side_effect=fake_read_props),
+            mock.patch.object(self.driver, "_set_clipboard", side_effect=fake_set_clipboard),
+            mock.patch.object(self.driver, "_read_clipboard", side_effect=fake_read_clipboard),
+            mock.patch.object(self.driver, "_press_keys", side_effect=fake_press_keys),
+            mock.patch.object(ui.time, "sleep"),
+            mock.patch.object(ui.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            try:
+                result_snap = self.driver._trigger_upload_and_select_file(
+                    initial_snap,
+                    upload_btn,
+                    target_file,
+                    media_kind="image",
+                )
+            except UiDriverError as err:
+                raised = err
+        return result_snap, st, raised
+
+    def test_trigger_upload_x11_fallback_succeeds_with_sentinel_readback_and_single_confirm(self) -> None:
+        png = _make_png(self.root / "frame-gtk-probe-a81e3ab5.png")
+        want_path = str(png.resolve(strict=False))
+
+        # 刻意在调用前把同一目标路径预写入剪贴板，证明流程必然写入唯一随机哨兵后再回读，而非沿用旧剪贴板
+        after_snap, st, err = self._run_x11_upload_scenario(target_file=png, pre_clipboard=want_path)
+        self.assertIsNone(err)
+        self.assertIsNotNone(after_snap)
+        assert after_snap is not None
+        self.assertIn(f"Picked {png.name}", after_snap["texts"])
+        self.assertEqual(st["upload_clicks"], 1)
+        self.assertEqual(st["confirm_count"], 1)
+        self.assertEqual(st["return_count"], 0)
+        self.assertFalse(st["dialog_mapped"])
+        self.assertEqual(st["active_wid"], self.PARENT_WID)
+        # 至少写入过目标路径、随机哨兵（非目标路径）、以及退出清空 ""
+        sentinels = [w for w in st["clipboard_writes"] if w.startswith("__frame_x11_path_readback_")]
+        self.assertEqual(len(sentinels), 1)
+        self.assertNotEqual(sentinels[0], want_path)
+        self.assertEqual(st["clipboard"], "")
+        self.assertEqual(
+            st["key_events"],
+            [
+                ("ctrl+l",),
+                ("ctrl+a", "ctrl+v"),
+                ("ctrl+a", "ctrl+c"),
+                ("alt+o",),
+            ],
+        )
+
+    def test_x11_fallback_rejects_stale_clipboard_mismatch_focus_loss_and_errors_without_bad_confirm(self) -> None:
+        png = _make_png(self.root / "frame-gtk-neg-11223344.png")
+        want_path = str(png.resolve(strict=False))
+
+        # 1) 剪贴板预先占着同一路径，但路径栏未获得输入焦点 -> 哨兵回读阻断误通过，0 次 alt+o/Return，弹窗被安全取消
+        _, st_stale, err_stale = self._run_x11_upload_scenario(
+            target_file=png,
+            pre_clipboard=want_path,
+            entry_accepts_input=False,
+        )
+        self.assertIsNotNone(err_stale)
+        assert err_stale is not None
+        self.assertEqual((err_stale.code, err_stale.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(st_stale["confirm_count"], 0)
+        self.assertEqual(st_stale["return_count"], 0)
+        self.assertFalse(st_stale["dialog_mapped"])
+        self.assertEqual(st_stale["escape_targets"], [self.ACTIVE_WID])
+        self.assertEqual(st_stale["clipboard"], "")
+
+        # 2) 路径栏回读内容出现尾缀/偏差 -> 0 次 alt+o/Return，取消弹窗并拒绝
+        _, st_mismatch, err_mismatch = self._run_x11_upload_scenario(
+            target_file=png,
+            corrupt_entry_suffix=".bak",
+        )
+        self.assertIsNotNone(err_mismatch)
+        assert err_mismatch is not None
+        self.assertEqual((err_mismatch.code, err_mismatch.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(st_mismatch["confirm_count"], 0)
+        self.assertEqual(st_mismatch["return_count"], 0)
+        self.assertFalse(st_mismatch["dialog_mapped"])
+        self.assertEqual(st_mismatch["clipboard"], "")
+
+        # 3) 确认前焦点切到非浏览器窗口 -> 0 次 alt+o/Return，且严禁向非浏览器窗口发送 Escape
+        _, st_focus, err_focus = self._run_x11_upload_scenario(
+            target_file=png,
+            steal_focus_before_return=True,
+        )
+        self.assertIsNotNone(err_focus)
+        assert err_focus is not None
+        self.assertEqual((err_focus.code, err_focus.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(st_focus["confirm_count"], 0)
+        self.assertEqual(st_focus["return_count"], 0)
+        self.assertEqual(st_focus["escape_targets"], [])
+
+        # 4) alt+o 后浏览器弹出错误告警框 -> 判 INVALID_INPUT，依次关闭告警框和文件选择器，不自动补发任何按键
+        _, st_alert, err_alert = self._run_x11_upload_scenario(
+            target_file=png,
+            popup_error_after_return=True,
+        )
+        self.assertIsNotNone(err_alert)
+        assert err_alert is not None
+        self.assertEqual((err_alert.code, err_alert.not_submitted), ("INVALID_INPUT", True))
+        self.assertEqual(st_alert["confirm_count"], 1)
+        self.assertEqual(st_alert["return_count"], 0)
+        self.assertFalse(st_alert["alert_open"])
+        self.assertFalse(st_alert["dialog_mapped"])
+
+        # 5) alt+o 后文件选择器未关闭 -> 绝不二次补发按键或改发 Return，超时后用 Escape 关闭并按未提交处理
+        _, st_stuck, err_stuck = self._run_x11_upload_scenario(
+            target_file=png,
+            keep_open_after_return=True,
+        )
+        self.assertIsNotNone(err_stuck)
+        assert err_stuck is not None
+        self.assertEqual((err_stuck.code, err_stuck.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(st_stuck["confirm_count"], 1)
+        self.assertEqual(st_stuck["return_count"], 0)
+        self.assertFalse(st_stuck["dialog_mapped"])
+
+    def test_atspi_primary_path_never_invokes_x11_fallback_when_atspi_sees_dialog(self) -> None:
+        png = _make_png(self.root / "atspi-primary.png")
+        want_path = str(png.resolve(strict=False))
+        state = {"open": True}
+
+        def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            if args[0] == "inspect_file_dialog":
+                if not state["open"]:
+                    return {"ok": True, "found": False}
+                return {
+                    "ok": True,
+                    "found": True,
+                    "location_entries": [{"text": "", "bbox": [10, 10, 200, 30]}],
+                    "open_buttons": [{"name": "Open", "bbox": [220, 10, 80, 30]}],
+                    "cancel_buttons": [{"name": "Cancel", "bbox": [310, 10, 80, 30]}],
+                    "error_texts": [],
+                }
+            if args[0] == "file_dialog_act" and args[1] == "set_path":
+                return {"ok": True, "found": True, "has_entry": True, "text": want_path, "bbox": [10, 10, 200, 30]}
+            if args[0] == "file_dialog_act" and args[1] == "confirm":
+                state["open"] = False
+                return {"ok": True, "found": True, "do_action": True}
+            raise AssertionError(f"Unexpected atspi args: {args!r}")
+
+        with (
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+            mock.patch.object(self.driver, "_inspect_x11_file_dialog") as mock_x11,
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            self.driver._select_file_in_native_dialog(png)
+        mock_x11.assert_not_called()
+
+    def test_consecutive_two_distinct_uploads_in_same_session_preserve_order_with_zero_cancels(self) -> None:
+        png1 = _make_png(self.root / "00_reference_aaaa1111.png", color="navy")
+        png2 = _make_png(self.root / "01_reference_bbbb2222.png", color="maroon")
+        parent_props = ui._parse_xprop_output(
+            self.REAL_PARENT_XPROP.replace("/var/lib/frame-flow/profiles/cloud-1", str(self.driver._profile_dir))
+        )
+        active_props = ui._parse_xprop_output(self.REAL_ACTIVE_XPROP)
+        upload_btn = {
+            "index": 0,
+            "role": "button",
+            "name": "Upload image",
+            "text": "Upload image",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "bbox": [22, 105, 99, 21],
+            "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+        }
+        st: dict[str, Any] = {
+            "active_wid": self.PARENT_WID,
+            "current_dialog_wid": None,
+            "next_dialog_wid": self.ACTIVE_WID,
+            "location_open": False,
+            "entry_text": "",
+            "clipboard": "",
+            "key_events": [],
+            "picked_history": [],
+            "cancels": 0,
+            "return_count": 0,
+        }
+
+        def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            cmd = args[0]
+            if cmd in ("inspect_file_dialog", "file_dialog_act"):
+                return {"ok": True, "found": False}
+            if cmd == "act":
+                wid = st["next_dialog_wid"]
+                st["next_dialog_wid"] += 16
+                st["current_dialog_wid"] = wid
+                st["active_wid"] = wid
+                # 模拟持久 GTK3 会话：第 2 次打开时 location_entry 已默认展开
+                if st["picked_history"]:
+                    st["location_open"] = True
+                return {"ok": True, "do_action": True, "action_attempted": True, "bbox": upload_btn["bbox"]}
+            if cmd == "snapshot":
+                heading = f"Picked {st['picked_history'][-1]}" if st["picked_history"] else "Not picked"
+                return {
+                    "ok": True,
+                    "address_url": "fixture:8081",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "file_dialogs": [],
+                    "texts": ["Upload image", heading],
+                    "controls": [upload_btn],
+                    "cards": [],
+                }
+            raise AssertionError(f"Unexpected atspi args: {args!r}")
+
+        def fake_read_props(wid: int, fields: Any = ui._X11_XPROP_ACTIVE_FIELDS) -> dict[str, Any] | None:
+            if wid == self.PARENT_WID:
+                return parent_props
+            if st["current_dialog_wid"] is not None and wid == st["current_dialog_wid"]:
+                return {**active_props, "wm_state": "Normal"}
+            return None
+
+        def fake_press_keys(keys: Any, *, not_submitted: bool = True) -> None:
+            seq = tuple(keys)
+            st["key_events"].append(seq)
+            if seq == ("ctrl+l",):
+                st["location_open"] = True
+            elif seq == ("ctrl+a", "ctrl+v"):
+                if st["location_open"]:
+                    st["entry_text"] = st["clipboard"]
+            elif seq == ("ctrl+a", "ctrl+c"):
+                if st["location_open"]:
+                    st["clipboard"] = st["entry_text"]
+            elif seq == ("alt+o",):
+                st["picked_history"].append(pathlib.Path(st["entry_text"]).name)
+                st["current_dialog_wid"] = None
+                st["active_wid"] = self.PARENT_WID
+            elif seq == ("Return",):
+                st["return_count"] += 1
+                st["cancels"] += 1
+            elif seq == ("Escape",):
+                st["cancels"] += 1
+                st["current_dialog_wid"] = None
+                st["active_wid"] = self.PARENT_WID
+
+        def fake_set_clip(text: str, *, not_submitted: bool = True) -> None:
+            st["clipboard"] = text
+
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(self.driver, "_browser_main_pids", return_value={self.BROWSER_PID}),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+            mock.patch.object(self.driver, "_get_active_x11_window_id", side_effect=lambda: st["active_wid"]),
+            mock.patch.object(self.driver, "_read_x11_window_props", side_effect=fake_read_props),
+            mock.patch.object(self.driver, "_set_clipboard", side_effect=fake_set_clip),
+            mock.patch.object(self.driver, "_read_clipboard", side_effect=lambda *, not_submitted=True: st["clipboard"]),
+            mock.patch.object(self.driver, "_press_keys", side_effect=fake_press_keys),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            cur = self.driver._snapshot(not_submitted=True)
+            cur = self.driver._trigger_upload_and_select_file(cur, upload_btn, png1, media_kind="image")
+            self.assertIn(f"Picked {png1.name}", cur["texts"])
+            self.assertEqual(cur["file_dialogs"], [])
+            cur = self.driver._trigger_upload_and_select_file(cur, upload_btn, png2, media_kind="image")
+            self.assertIn(f"Picked {png2.name}", cur["texts"])
+            self.assertEqual(cur["file_dialogs"], [])
+
+        self.assertEqual(st["picked_history"], [png1.name, png2.name])
+        self.assertEqual(st["cancels"], 0)
+        self.assertEqual(st["return_count"], 0)
+        self.assertEqual(st["clipboard"], "")
+        self.assertEqual(
+            st["key_events"],
+            [
+                ("ctrl+l",),
+                ("ctrl+a", "ctrl+v"),
+                ("ctrl+a", "ctrl+c"),
+                ("alt+o",),
+                ("ctrl+l",),
+                ("ctrl+a", "ctrl+v"),
+                ("ctrl+a", "ctrl+c"),
+                ("alt+o",),
+            ],
+        )
+        self.assertTrue(all("BackSpace" not in seq for seq in st["key_events"]))
+
+    def test_snapshot_and_work_gates_detect_and_block_leftover_x11_modal_without_cancelling_unowned_dialog(self) -> None:
+        parent_props = ui._parse_xprop_output(
+            self.REAL_PARENT_XPROP.replace("/var/lib/frame-flow/profiles/cloud-1", str(self.driver._profile_dir))
+        )
+        open_dlg_props = ui._parse_xprop_output(self.REAL_ACTIVE_XPROP)
+        save_dlg_props = {**open_dlg_props, "net_wm_name": "Save File", "wm_name": "Save File"}
+        upload_btn = {
+            "index": 0,
+            "role": "button",
+            "name": "Upload image",
+            "text": "Upload image",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "bbox": [22, 105, 99, 21],
+            "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+        }
+
+        # 1) 普通浏览器主窗只查一次 xprop 并缓存，避免每帧重复开销；一旦活动窗口切到 X11 模态文件窗（含 Save File），_snapshot 立即补全 file_dialogs
+        active_state: dict[str, Any] = {"wid": self.PARENT_WID, "props_map": {self.PARENT_WID: parent_props, self.ACTIVE_WID: open_dlg_props}}
+        xprop_calls: list[int] = []
+
+        def fake_read_props(wid: int, fields: Any = ui._X11_XPROP_ACTIVE_FIELDS) -> dict[str, Any] | None:
+            xprop_calls.append(wid)
+            return active_state["props_map"].get(wid)
+
+        def fake_atspi_empty(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            if args[0] == "snapshot":
+                return {
+                    "ok": True,
+                    "address_url": "https://flow.google.com/project/p1",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "file_dialogs": [],
+                    "texts": ["Flow"],
+                    "controls": [upload_btn],
+                    "cards": [],
+                }
+            return {"ok": True, "found": False}
+
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(self.driver, "_browser_main_pids", return_value={self.BROWSER_PID}),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi_empty),
+            mock.patch.object(self.driver, "_get_active_x11_window_id", side_effect=lambda: active_state["wid"]),
+            mock.patch.object(self.driver, "_read_x11_window_props", side_effect=fake_read_props),
+            mock.patch.object(self.driver, "_press_keys") as mock_keys,
+            mock.patch.object(self.driver, "_click_control") as mock_click,
+        ):
+            s_norm1 = self.driver._snapshot(not_submitted=True)
+            s_norm2 = self.driver._snapshot(not_submitted=True)
+            self.assertEqual(s_norm1["file_dialogs"], [])
+            self.assertEqual(s_norm2["file_dialogs"], [])
+            # 第二帧主窗口命中缓存，不再重复调 xprop
+            self.assertEqual(xprop_calls, [self.PARENT_WID])
+
+            # 切到残留的 Open File 模态窗：_snapshot 认出并填充 file_dialogs；quote 导航前直接阻断、0 点击、0 Escape
+            active_state["wid"] = self.ACTIVE_WID
+            s_open = self.driver._snapshot(not_submitted=True)
+            self.assertEqual(s_open["file_dialogs"], ["Open File"])
+
+            with self.assertRaises(UiDriverError) as err_q:
+                self.driver.quote(
+                    UiQuoteRequest(
+                        channel="flow_video",
+                        model_id="omni-flash-1.2",
+                        prompt="test modal block",
+                        parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none"},
+                        output_count=1,
+                    )
+                )
+            self.assertEqual((err_q.exception.code, err_q.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+
+            # 只读 query 面对残留模态窗安全返回 unknown，0 点击、0 Escape
+            q_res = self.driver.query(
+                UiQueryRequest(
+                    attempt_id="att-modal-block-q",
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 8},
+                    task_id="vid-1",
+                    output_dir=self.root / "out",
+                    meta={},
+                    prompt="test modal block",
+                )
+            )
+            self.assertEqual((q_res.state, q_res.not_submitted), ("unknown", False))
+
+            # 上传前已有 Save File 模态窗：_snapshot 与 _trigger_upload_and_select_file 均认出并阻止，严禁点击上传或擅自取消他人弹窗
+            active_state["props_map"][self.ACTIVE_WID] = save_dlg_props
+            s_save = self.driver._snapshot(not_submitted=True)
+            self.assertEqual(s_save["file_dialogs"], ["Save File"])
+            png = _make_png(self.root / "blocked-preexisting.png")
+            with self.assertRaises(UiDriverError) as err_up:
+                self.driver._trigger_upload_and_select_file(
+                    {"file_dialogs": [], "controls": [upload_btn], "texts": []},
+                    upload_btn,
+                    png,
+                    media_kind="image",
+                )
+            self.assertEqual((err_up.exception.code, err_up.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+
+            mock_click.assert_not_called()
+            mock_keys.assert_not_called()
+
+    def test_slow_opening_owned_x11_dialog_succeeds_within_4s_and_only_owned_late_dialog_is_cancelled_on_timeout(self) -> None:
+        png = _make_png(self.root / "slow-gtk-open.png")
+        parent_props = ui._parse_xprop_output(
+            self.REAL_PARENT_XPROP.replace("/var/lib/frame-flow/profiles/cloud-1", str(self.driver._profile_dir))
+        )
+        open_dlg_props = ui._parse_xprop_output(self.REAL_ACTIVE_XPROP)
+        upload_btn = {
+            "index": 0,
+            "role": "button",
+            "name": "Upload image",
+            "text": "Upload image",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "bbox": [22, 105, 99, 21],
+            "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+        }
+
+        # 慢映射场景：点击后 3.0s 才打开 Open File（超过旧 2.5s 上限、在 4.0s 内）应被成功捕获并送入 _select_file_in_native_dialog
+        clock = {"t": 0.0}
+        click_time: dict[str, float | None] = {"t": None}
+
+        def fake_mono() -> float:
+            return clock["t"]
+
+        def fake_sleep(sec: float) -> None:
+            clock["t"] += sec
+
+        def active_wid_slow() -> int:
+            if click_time["t"] is not None and (clock["t"] - click_time["t"]) >= 3.0:
+                return self.ACTIVE_WID
+            return self.PARENT_WID
+
+        def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            if args[0] == "act":
+                click_time["t"] = clock["t"]
+                return {"ok": True, "do_action": True, "action_attempted": True, "bbox": upload_btn["bbox"]}
+            if args[0] == "snapshot":
+                return {
+                    "ok": True,
+                    "address_url": "fixture:8081",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "file_dialogs": [],
+                    "texts": ["Upload image", "Button clicked"],
+                    "controls": [upload_btn],
+                    "cards": [],
+                }
+            return {"ok": True, "found": False}
+
+        def fake_props(wid: int, fields: Any = ui._X11_XPROP_ACTIVE_FIELDS) -> dict[str, Any] | None:
+            if wid == self.PARENT_WID:
+                return parent_props
+            if wid == self.ACTIVE_WID:
+                return {**open_dlg_props, "wm_state": "Normal"}
+            return None
+
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(self.driver, "_browser_main_pids", return_value={self.BROWSER_PID}),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+            mock.patch.object(self.driver, "_get_active_x11_window_id", side_effect=active_wid_slow),
+            mock.patch.object(self.driver, "_read_x11_window_props", side_effect=fake_props),
+            mock.patch.object(self.driver, "_select_file_in_native_dialog") as mock_select,
+            mock.patch.object(ui.time, "monotonic", side_effect=fake_mono),
+            mock.patch.object(ui.time, "sleep", side_effect=fake_sleep),
+        ):
+            self.driver._trigger_upload_and_select_file(
+                {"file_dialogs": [], "controls": [upload_btn], "texts": ["Upload image", "Not picked"]},
+                upload_btn,
+                png,
+                media_kind="image",
+            )
+        mock_select.assert_called_once()
+        owned = mock_select.call_args.kwargs.get("owned_x11_dialog")
+        self.assertIsNotNone(owned)
+        self.assertEqual(owned["window_id"], self.ACTIVE_WID)
+
+
 if __name__ == "__main__":
     unittest.main()

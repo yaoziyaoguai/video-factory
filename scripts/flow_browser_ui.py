@@ -30,6 +30,7 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -5169,6 +5170,241 @@ def _find_editor_mode_trigger(snap: Mapping[str, Any], *, video_mode: str) -> Ma
     return None
 
 
+_X11_BROWSER_WM_CLASSES: frozenset[str] = frozenset(
+    {"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"}
+)
+_X11_FILE_DIALOG_ROLE = "GtkFileChooserDialog"
+# 仅放行已实证的英文 GTK3 "Open File" 弹窗（确认键 alt+o 对应 _Open 助记符）。
+_X11_FILE_DIALOG_ALLOWED_TITLES: frozenset[str] = frozenset({"open file"})
+_X11_XPROP_ACTIVE_FIELDS: tuple[str, ...] = (
+    "WM_CLASS",
+    "_NET_WM_PID",
+    "_NET_WM_NAME",
+    "WM_NAME",
+    "WM_TRANSIENT_FOR",
+    "WM_WINDOW_ROLE",
+    "_NET_WM_WINDOW_TYPE",
+    "_NET_WM_STATE",
+)
+_X11_XPROP_PARENT_FIELDS: tuple[str, ...] = (
+    "WM_CLASS",
+    "_NET_WM_PID",
+    "_NET_WM_NAME",
+    "WM_NAME",
+    "_NET_WM_WINDOW_TYPE",
+    "_NET_WM_STATE",
+)
+
+
+def _unescape_xprop_quoted(raw: str) -> str:
+    buf = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in "01234567":
+                j = i + 1
+                while j < min(n, i + 4) and raw[j] in "01234567":
+                    j += 1
+                buf.append(int(raw[i + 1 : j], 8) & 0xFF)
+                i = j
+                continue
+            if nxt in ('"', "\\"):
+                buf.extend(nxt.encode("utf-8"))
+                i += 2
+                continue
+            if nxt == "n":
+                buf.append(0x0A)
+                i += 2
+                continue
+            if nxt == "t":
+                buf.append(0x09)
+                i += 2
+                continue
+        buf.extend(ch.encode("utf-8"))
+        i += 1
+    return buf.decode("utf-8", errors="replace")
+
+
+def _extract_xprop_quoted_strings(rhs: str) -> list[str]:
+    return [_unescape_xprop_quoted(m.group(1)) for m in re.finditer(r'"((?:\\.|[^"\\])*)"', rhs)]
+
+
+def _parse_xprop_output(raw: str) -> dict[str, Any]:
+    """Parse structured fields from `xprop -id <wid>` output."""
+    wm_class: tuple[str, ...] = ()
+    pid: int | None = None
+    net_wm_name: str | None = None
+    wm_name: str | None = None
+    transient_for: int | None = None
+    window_role: str | None = None
+    window_types: frozenset[str] = frozenset()
+    window_states: frozenset[str] = frozenset()
+    wm_state: str | None = None
+    in_wm_state = False
+
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if in_wm_state and raw_line[:1].isspace():
+            m_state = re.match(r"^window state:\s*(\S+)", line, re.IGNORECASE)
+            if m_state:
+                wm_state = m_state.group(1).strip()
+            continue
+        in_wm_state = False
+        if ":  not found." in line or ":  no such atom" in line:
+            continue
+        if line.startswith("WM_STATE("):
+            in_wm_state = True
+            continue
+        m = re.match(r"^([A-Z0-9_]+)\([^)]*\)\s*(?:=|:)\s*(.*)$", line)
+        if not m:
+            continue
+        key, rhs = m.group(1), m.group(2).strip()
+        if key == "WM_CLASS":
+            wm_class = tuple(_extract_xprop_quoted_strings(rhs))
+        elif key == "_NET_WM_PID":
+            if re.fullmatch(r"\d+", rhs):
+                pid = int(rhs)
+        elif key == "_NET_WM_NAME":
+            quoted = _extract_xprop_quoted_strings(rhs)
+            if quoted:
+                net_wm_name = quoted[0]
+        elif key == "WM_NAME":
+            quoted = _extract_xprop_quoted_strings(rhs)
+            if quoted:
+                wm_name = quoted[0]
+        elif key == "WM_TRANSIENT_FOR":
+            m_wid = re.search(r"0x[0-9a-fA-F]+|\b\d+\b", rhs)
+            if m_wid:
+                val = int(m_wid.group(0), 0)
+                if val > 0:
+                    transient_for = val
+        elif key == "WM_WINDOW_ROLE":
+            quoted = _extract_xprop_quoted_strings(rhs)
+            if quoted:
+                window_role = quoted[0]
+        elif key == "_NET_WM_WINDOW_TYPE":
+            window_types = frozenset(tok.strip() for tok in rhs.split(",") if tok.strip())
+        elif key == "_NET_WM_STATE":
+            window_states = frozenset(tok.strip() for tok in rhs.split(",") if tok.strip())
+
+    return {
+        "wm_class": wm_class,
+        "pid": pid,
+        "net_wm_name": net_wm_name,
+        "wm_name": wm_name,
+        "transient_for": transient_for,
+        "window_role": window_role,
+        "window_types": window_types,
+        "window_states": window_states,
+        "wm_state": wm_state,
+    }
+
+
+def _match_chromium_wm_class(
+    wm_class: Sequence[str],
+    *,
+    expected_profile_dir: pathlib.Path | None = None,
+) -> bool:
+    """Verify X11 WM_CLASS belongs to Chromium/Chrome (and matching profile when embedded)."""
+    if len(wm_class) < 2:
+        return False
+    inst_raw = str(wm_class[0]).strip()
+    cls_low = str(wm_class[1]).strip().lower()
+    if cls_low not in _X11_BROWSER_WM_CLASSES:
+        return False
+    inst_base = inst_raw.split(" ", 1)[0].strip().lower()
+    if inst_base not in _X11_BROWSER_WM_CLASSES:
+        return False
+    if expected_profile_dir is not None:
+        m_prof = re.search(r"\((.+)\)\s*$", inst_raw)
+        if m_prof:
+            embedded = m_prof.group(1).strip()
+            if (
+                embedded != str(expected_profile_dir)
+                and pathlib.Path(embedded).resolve(strict=False) != expected_profile_dir.resolve(strict=False)
+            ):
+                return False
+    return True
+
+
+def _verify_x11_file_dialog_props(
+    active_wid: int,
+    active_props: Mapping[str, Any],
+    parent_props: Mapping[str, Any] | None,
+    *,
+    expected_pids: set[int] | frozenset[int],
+    expected_profile_dir: pathlib.Path | None = None,
+    allow_any_title: bool = False,
+) -> dict[str, Any]:
+    """Strictly verify that the active X11 window is our Chromium's modal GTK file-open chooser."""
+    if active_wid <= 0 or not expected_pids:
+        return {"found": False, "reason": "invalid_context"}
+    pid = active_props.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid not in expected_pids:
+        return {"found": False, "reason": "pid_mismatch"}
+    if not _match_chromium_wm_class(active_props.get("wm_class") or (), expected_profile_dir=expected_profile_dir):
+        return {"found": False, "reason": "wm_class_mismatch"}
+    if active_props.get("window_role") != _X11_FILE_DIALOG_ROLE:
+        return {"found": False, "reason": "window_role_mismatch"}
+    window_types = set(active_props.get("window_types") or ())
+    if "_NET_WM_WINDOW_TYPE_DIALOG" not in window_types:
+        return {"found": False, "reason": "not_dialog_type"}
+    window_states = set(active_props.get("window_states") or ())
+    if "_NET_WM_STATE_MODAL" not in window_states:
+        return {"found": False, "reason": "not_modal"}
+
+    net_name = active_props.get("net_wm_name")
+    wm_name = active_props.get("wm_name")
+    title = (
+        net_name.strip()
+        if isinstance(net_name, str) and net_name.strip()
+        else (wm_name.strip() if isinstance(wm_name, str) else "")
+    )
+    if not allow_any_title:
+        if not title or title.casefold() not in _X11_FILE_DIALOG_ALLOWED_TITLES:
+            return {"found": False, "reason": "title_not_allowed"}
+        if (
+            isinstance(net_name, str)
+            and net_name.strip()
+            and isinstance(wm_name, str)
+            and wm_name.strip()
+            and wm_name.isascii()
+            and wm_name.strip().casefold() != title.casefold()
+        ):
+            return {"found": False, "reason": "title_contradiction"}
+
+    parent_wid = active_props.get("transient_for")
+    if (
+        not isinstance(parent_wid, int)
+        or isinstance(parent_wid, bool)
+        or parent_wid <= 0
+        or parent_wid == active_wid
+        or parent_props is None
+    ):
+        return {"found": False, "reason": "missing_parent"}
+    if parent_props.get("pid") != pid:
+        return {"found": False, "reason": "parent_pid_mismatch"}
+    if not _match_chromium_wm_class(parent_props.get("wm_class") or (), expected_profile_dir=expected_profile_dir):
+        return {"found": False, "reason": "parent_wm_class_mismatch"}
+    parent_types = set(parent_props.get("window_types") or ())
+    if "_NET_WM_WINDOW_TYPE_NORMAL" not in parent_types or "_NET_WM_WINDOW_TYPE_DIALOG" in parent_types:
+        return {"found": False, "reason": "parent_not_normal_window"}
+
+    return {
+        "found": True,
+        "window_id": active_wid,
+        "parent_window_id": parent_wid,
+        "pid": pid,
+        "title": title,
+        "window_role": _X11_FILE_DIALOG_ROLE,
+    }
+
+
 class OfficialFlowUiDriver:
     """Drives the persistent Chromium sidecar through visible X11 + AT-SPI2 controls only."""
 
@@ -5214,6 +5450,7 @@ class OfficialFlowUiDriver:
         )
         self._hd_fallback_wait_s = max(0.0, float(hd_fallback_wait_s))
         self._cached_chrome_pid: int | None = None
+        self._cached_normal_x11_window: tuple[int, int] | None = None
 
     def _channel_url(self, channel: str) -> str:
         if channel not in self._urls:
@@ -5282,6 +5519,14 @@ class OfficialFlowUiDriver:
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
         self._cached_chrome_pid = pids[0]
 
+    def _browser_main_pids(self) -> set[int]:
+        if self._cached_chrome_pid is not None and self._is_cached_chrome_pid_alive(self._cached_chrome_pid):
+            return {self._cached_chrome_pid}
+        pids = set(browser_main_pids(self._profile_dir))
+        if pids:
+            self._cached_chrome_pid = min(pids)
+        return pids
+
     def _run_atspi(self, *args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
         try:
             proc = subprocess.run(
@@ -5314,8 +5559,16 @@ class OfficialFlowUiDriver:
     def _snapshot(self, *, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
         self._ensure_browser_alive(not_submitted=not_submitted)
         if timeout_s is not None:
-            return self._run_atspi("snapshot", not_submitted=not_submitted, timeout_s=timeout_s)
-        return self._run_atspi("snapshot", not_submitted=not_submitted)
+            data = self._run_atspi("snapshot", not_submitted=not_submitted, timeout_s=timeout_s)
+        else:
+            data = self._run_atspi("snapshot", not_submitted=not_submitted)
+        if not data.get("file_dialogs"):
+            # AT-SPI2 在 Debian Chromium 156 下不暴露进程内 GTK3 模态文件框，补查当前活动 X11 窗口避免后续盲点/盲输。
+            x11_dlg = self._inspect_x11_file_dialog(allow_any_title=True)
+            if x11_dlg.get("found"):
+                data = dict(data)
+                data["file_dialogs"] = [x11_dlg["title"] or _X11_FILE_DIALOG_ROLE]
+        return data
 
     def _paste_text(self, text: str, *, not_submitted: bool = True) -> None:
         env = self._ui_env()
@@ -5372,9 +5625,12 @@ class OfficialFlowUiDriver:
         self._press_key("Escape", not_submitted=not_submitted)
 
     def _press_key(self, key: str, *, not_submitted: bool) -> None:
+        self._press_keys((key,), not_submitted=not_submitted)
+
+    def _press_keys(self, keys: Sequence[str], *, not_submitted: bool) -> None:
         try:
             subprocess.run(
-                ["xdotool", "key", "--clearmodifiers", key],
+                ["xdotool", "key", "--clearmodifiers", *keys],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=self._ui_env(),
@@ -5383,6 +5639,148 @@ class OfficialFlowUiDriver:
             )
         except (subprocess.SubprocessError, OSError) as exc:
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
+
+    def _set_clipboard(self, text: str, *, not_submitted: bool = True) -> None:
+        try:
+            subprocess.run(
+                ["xclip", "-selection", "clipboard"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=self._ui_env(),
+                timeout=5,
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
+
+    def _read_clipboard(self, *, not_submitted: bool = True) -> str | None:
+        env = self._ui_env()
+        for cmd in (
+            ["xclip", "-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
+            ["xclip", "-selection", "clipboard", "-o"],
+        ):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    timeout=5,
+                    check=False,
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
+            if proc.returncode == 0:
+                return proc.stdout.decode("utf-8", errors="replace")
+        return None
+
+    def _set_and_verify_clipboard(self, text: str, *, not_submitted: bool = True) -> bool:
+        self._set_clipboard(text, not_submitted=not_submitted)
+        deadline = time.monotonic() + 0.5
+        while True:
+            if self._read_clipboard(not_submitted=not_submitted) == text:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    def _get_active_x11_window_id(self) -> int | None:
+        try:
+            proc = subprocess.run(
+                ["xdotool", "getactivewindow"],
+                capture_output=True,
+                text=True,
+                env=self._ui_env(),
+                timeout=3,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return None
+        if proc.returncode != 0:
+            return None
+        raw = proc.stdout.strip()
+        if not raw or not re.fullmatch(r"0x[0-9a-fA-F]+|\d+", raw):
+            return None
+        wid = int(raw, 0)
+        return wid if wid > 0 else None
+
+    def _read_x11_window_props(
+        self,
+        wid: int,
+        fields: Sequence[str] = _X11_XPROP_ACTIVE_FIELDS,
+    ) -> dict[str, Any] | None:
+        if wid <= 0:
+            return None
+        try:
+            proc = subprocess.run(
+                ["xprop", "-id", str(wid), *fields],
+                capture_output=True,
+                text=True,
+                env=self._ui_env(),
+                timeout=3,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return None
+        if proc.returncode != 0:
+            return None
+        return _parse_xprop_output(proc.stdout)
+
+    def _is_x11_window_mapped_dialog(self, wid: int) -> bool:
+        props = self._read_x11_window_props(wid, ("WM_STATE", "_NET_WM_WINDOW_TYPE"))
+        if props is None:
+            return False
+        if "_NET_WM_WINDOW_TYPE_DIALOG" not in props.get("window_types", ()):
+            return False
+        wm_state = props.get("wm_state")
+        if wm_state is not None:
+            return str(wm_state).strip().lower() == "normal"
+        return True
+
+    def _inspect_x11_file_dialog(self, *, allow_any_title: bool = False) -> dict[str, Any]:
+        """Inspect only the current active X11 window and strictly verify it is our Chromium GTK file chooser."""
+        pids = self._browser_main_pids()
+        if not pids:
+            return {"found": False, "reason": "no_browser_pid"}
+        active_wid = self._get_active_x11_window_id()
+        if active_wid is None:
+            return {"found": False, "reason": "no_active_window"}
+        cached = self._cached_normal_x11_window
+        if cached is not None and cached[1] == active_wid and cached[0] in pids:
+            return {"found": False, "reason": "cached_normal_window"}
+        active_props = self._read_x11_window_props(active_wid, _X11_XPROP_ACTIVE_FIELDS)
+        if active_props is None:
+            return {"found": False, "reason": "xprop_failed"}
+        active_pid = active_props.get("pid")
+        active_types = set(active_props.get("window_types") or ())
+        if (
+            isinstance(active_pid, int)
+            and not isinstance(active_pid, bool)
+            and active_pid in pids
+            and "_NET_WM_WINDOW_TYPE_NORMAL" in active_types
+            and "_NET_WM_WINDOW_TYPE_DIALOG" not in active_types
+            and _match_chromium_wm_class(active_props.get("wm_class") or (), expected_profile_dir=self._profile_dir)
+        ):
+            # 同一 X11 主窗口 ID 不会变形为模态文件弹窗，缓存以省去每帧重复 xprop 调用。
+            self._cached_normal_x11_window = (active_pid, active_wid)
+            return {"found": False, "reason": "not_dialog_type"}
+        if active_props.get("window_role") != _X11_FILE_DIALOG_ROLE or "_NET_WM_WINDOW_TYPE_DIALOG" not in active_types:
+            return {"found": False, "reason": "not_file_chooser"}
+        parent_wid = active_props.get("transient_for")
+        parent_props = (
+            self._read_x11_window_props(parent_wid, _X11_XPROP_PARENT_FIELDS)
+            if isinstance(parent_wid, int) and parent_wid > 0 and parent_wid != active_wid
+            else None
+        )
+        return _verify_x11_file_dialog_props(
+            active_wid,
+            active_props,
+            parent_props,
+            expected_pids=pids,
+            expected_profile_dir=self._profile_dir,
+            allow_any_title=allow_any_title,
+        )
 
     def _click_control(self, ctrl: Mapping[str, Any], *, not_submitted: bool, submitting: bool = False) -> None:
         if "receipt_id" in ctrl:
@@ -6141,6 +6539,11 @@ class OfficialFlowUiDriver:
             return cur_snap
 
         snap = self._snapshot(not_submitted=not_submitted)
+        if snap.get("file_dialogs"):
+            # 未归属本次上传的残留/人工打开文件选择器：普通工作前明确阻断，只读查询安全暂停，绝不盲点或擅自关闭。
+            if not_submitted:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            return snap
         project_only = False
         if preserve_if_same_origin and _snap_on_target(snap) and (
             _snap_ready(snap)
@@ -8863,36 +9266,188 @@ class OfficialFlowUiDriver:
         except OSError:
             pass
 
-    def _cancel_open_file_dialog(self, *, not_submitted: bool = True) -> None:
-        """Close any open native GTK file chooser so modal dialogs never stall future attempts."""
+    def _cancel_open_file_dialog(
+        self,
+        *,
+        not_submitted: bool = True,
+        expected_x11_dialog_wid: int | None = None,
+        expected_x11_pid: int | None = None,
+        cancel_x11: bool = True,
+    ) -> None:
+        """Close our open native GTK file chooser (AT-SPI2 or owned verified X11) without touching unrelated windows."""
+        atspi_found = False
         try:
             res = self._run_atspi("file_dialog_act", "cancel", not_submitted=not_submitted)
-            if not res.get("found"):
-                return
-            if not res.get("do_action"):
+            atspi_found = bool(res.get("found"))
+            if atspi_found and not res.get("do_action"):
                 self._press_escape(not_submitted=not_submitted)
         except UiDriverError:
+            atspi_found = False
+
+        if atspi_found:
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                time.sleep(0.12)
+                try:
+                    chk = self._run_atspi("inspect_file_dialog", not_submitted=not_submitted)
+                except UiDriverError:
+                    return
+                if not chk.get("found"):
+                    return
+                self._press_escape(not_submitted=not_submitted)
             return
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
-            time.sleep(0.12)
+
+        if not cancel_x11:
+            return
+
+        # AT-SPI2 未暴露弹窗时，仅当活动窗口严格匹配已确认归属的本浏览器 Open File 弹窗（或其瞬态告警框）才发 Escape。
+        def _is_cancellable_x11_dialog() -> bool:
+            cur_x11 = self._inspect_x11_file_dialog()
+            if cur_x11.get("found"):
+                if expected_x11_dialog_wid is not None and cur_x11.get("window_id") != expected_x11_dialog_wid:
+                    return False
+                if expected_x11_pid is not None and cur_x11.get("pid") != expected_x11_pid:
+                    return False
+                return True
+            if expected_x11_dialog_wid is None or expected_x11_pid is None:
+                return False
+            active_wid = self._get_active_x11_window_id()
+            if active_wid is None or active_wid == expected_x11_dialog_wid:
+                return False
+            props = self._read_x11_window_props(active_wid, _X11_XPROP_ACTIVE_FIELDS)
+            return bool(
+                props is not None
+                and props.get("pid") == expected_x11_pid
+                and props.get("transient_for") == expected_x11_dialog_wid
+                and "_NET_WM_WINDOW_TYPE_DIALOG" in props.get("window_types", ())
+            )
+
+        if not _is_cancellable_x11_dialog():
+            return
+        deadline = time.monotonic() + 2.0
+        while True:
             try:
-                chk = self._run_atspi("inspect_file_dialog", not_submitted=not_submitted)
+                self._press_escape(not_submitted=not_submitted)
             except UiDriverError:
                 return
-            if not chk.get("found"):
+            time.sleep(0.15)
+            if not _is_cancellable_x11_dialog() or time.monotonic() >= deadline:
                 return
-            self._press_escape(not_submitted=not_submitted)
 
-    def _select_file_in_native_dialog(self, file_path: pathlib.Path, *, timeout_s: float = 8.0) -> None:
-        """Drive Linux GTK3/GTK4 file chooser via AT-SPI2 + X11 and verify exact path before Open."""
+    def _select_file_in_x11_dialog(self, x11_dlg: Mapping[str, Any], want_path: str) -> None:
+        """Drive a strictly verified active Chromium GTK file-chooser X11 window with verbatim clipboard readback."""
+        dialog_wid = int(x11_dlg["window_id"])
+        parent_wid = int(x11_dlg["parent_window_id"])
+        browser_pid = int(x11_dlg["pid"])
+
+        def _require_same_dialog() -> None:
+            cur = self._inspect_x11_file_dialog()
+            if (
+                not cur.get("found")
+                or cur.get("window_id") != dialog_wid
+                or cur.get("parent_window_id") != parent_wid
+                or cur.get("pid") != browser_pid
+            ):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        clipboard_dirty = False
+        try:
+            verified = False
+            for attempt in range(2):
+                _require_same_dialog()
+                # 实机 3 次连续选片已验证：GTK3 中 Ctrl+L 可稳定聚焦 Location 路径输入框。
+                self._press_key("ctrl+l", not_submitted=True)
+                time.sleep(0.25 if attempt == 0 else 0.35)
+                _require_same_dialog()
+
+                clipboard_dirty = True
+                if not self._set_and_verify_clipboard(want_path, not_submitted=True):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                _require_same_dialog()
+                # 不能插中间 BackSpace：清空瞬间 GTK3 会对同目录触发自动补全下拉层并抢占按键，导致后续 alt+o 被吞。
+                self._press_keys(("ctrl+a", "ctrl+v"), not_submitted=True)
+                time.sleep(0.25)
+
+                # 先用每次唯一的随机哨兵覆盖剪贴板并回读确认，彻底防止沿用此前剪贴板里的同一串路径误通过。
+                sentinel = f"__frame_x11_path_readback_{secrets.token_hex(16)}__"
+                if not self._set_and_verify_clipboard(sentinel, not_submitted=True):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+                _require_same_dialog()
+                self._press_keys(("ctrl+a", "ctrl+c"), not_submitted=True)
+                readback: str | None = None
+                poll_deadline = time.monotonic() + 0.6
+                while True:
+                    time.sleep(0.12)
+                    readback = self._read_clipboard(not_submitted=True)
+                    if readback is not None and readback != sentinel:
+                        break
+                    if time.monotonic() >= poll_deadline:
+                        break
+                if readback == want_path:
+                    verified = True
+                    break
+
+            if not verified:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            # 逐字回读完全一致且活动窗口仍为同一已核实 Open File 窗口后，仅按一次 GTK 助记符 alt+o 确认（绝不自动补发按键）。
+            _require_same_dialog()
+            self._press_key("alt+o", not_submitted=True)
+
+            close_deadline = time.monotonic() + 4.0
+            while time.monotonic() < close_deadline:
+                time.sleep(0.15)
+                active_wid = self._get_active_x11_window_id()
+                if active_wid is None or active_wid == dialog_wid:
+                    continue
+                if active_wid == parent_wid:
+                    if not self._is_x11_window_mapped_dialog(dialog_wid):
+                        return
+                    continue
+                other_props = self._read_x11_window_props(active_wid, _X11_XPROP_ACTIVE_FIELDS)
+                if (
+                    other_props is not None
+                    and other_props.get("pid") == browser_pid
+                    and "_NET_WM_WINDOW_TYPE_DIALOG" in other_props.get("window_types", ())
+                ):
+                    raise UiDriverError("INVALID_INPUT", not_submitted=True)
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        except BaseException:
+            self._cancel_open_file_dialog(
+                not_submitted=True,
+                expected_x11_dialog_wid=dialog_wid,
+                expected_x11_pid=browser_pid,
+            )
+            raise
+        finally:
+            if clipboard_dirty:
+                with contextlib.suppress(UiDriverError):
+                    self._set_clipboard("", not_submitted=True)
+
+    def _select_file_in_native_dialog(
+        self,
+        file_path: pathlib.Path,
+        *,
+        timeout_s: float = 8.0,
+        owned_x11_dialog: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Drive Linux GTK3/GTK4 file chooser via AT-SPI2 (primary) or strictly verified X11 fallback."""
         resolved = file_path.resolve(strict=False)
         if not resolved.is_file() or resolved.is_symlink():
             raise UiDriverError("INVALID_INPUT", not_submitted=True)
         want_path = str(resolved)
+        if not want_path or any(ch in want_path for ch in ("\n", "\r", "\x00")):
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
+        if owned_x11_dialog is not None:
+            self._select_file_in_x11_dialog(owned_x11_dialog, want_path)
+            return
 
         deadline = time.monotonic() + timeout_s
         dlg: dict[str, Any] | None = None
+        x11_dlg: dict[str, Any] | None = None
         first = True
         while True:
             if not first:
@@ -8902,9 +9457,18 @@ class OfficialFlowUiDriver:
             if info.get("found"):
                 dlg = info
                 break
+            x11_info = self._inspect_x11_file_dialog()
+            if x11_info.get("found"):
+                x11_dlg = x11_info
+                break
             if time.monotonic() >= deadline:
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
+        if x11_dlg is not None:
+            self._select_file_in_x11_dialog(x11_dlg, want_path)
+            return
+
+        assert dlg is not None
         try:
             # GTK3 文件选择器默认可能隐藏位置栏，先按 Ctrl+L 显式呼出路径输入框。
             if not dlg.get("location_entries"):
@@ -8975,10 +9539,16 @@ class OfficialFlowUiDriver:
         media_kind: str,
     ) -> dict[str, Any]:
         """Click official slot/upload trigger (1-step dialog OR 2-step menu->Upload) and pick verified local file."""
+        if snap.get("file_dialogs") or self._inspect_x11_file_dialog(allow_any_title=True).get("found"):
+            # 点击上传入口前若已有模态文件窗，绝不盲点，也绝不擅自关闭非本次打开的窗口。
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        pre_click_x11_wid = self._get_active_x11_window_id()
         self._click_control(trigger_ctrl, not_submitted=True)
-        deadline = time.monotonic() + 2.5
+        deadline = time.monotonic() + 4.0
         dialog_ready = False
+        owned_x11_dlg: dict[str, Any] | None = None
         popover_clicked = False
+        saw_menu = False
         first = True
         while True:
             if not first:
@@ -8988,24 +9558,52 @@ class OfficialFlowUiDriver:
             if dlg_info.get("found"):
                 dialog_ready = True
                 break
+            x11_dlg = self._inspect_x11_file_dialog()
+            if x11_dlg.get("found") and x11_dlg.get("window_id") != pre_click_x11_wid:
+                owned_x11_dlg = x11_dlg
+                dialog_ready = True
+                break
             cur_snap = self._snapshot(not_submitted=True)
             check_auth_and_region_gates(cur_snap, not_submitted=True)
             if cur_snap.get("file_dialogs"):
-                dialog_ready = True
+                recheck_atspi = self._run_atspi("inspect_file_dialog", not_submitted=True)
+                if recheck_atspi.get("found"):
+                    dialog_ready = True
+                    break
+                recheck_x11 = self._inspect_x11_file_dialog()
+                if recheck_x11.get("found") and recheck_x11.get("window_id") != pre_click_x11_wid:
+                    owned_x11_dlg = recheck_x11
+                    dialog_ready = True
+                    break
+                # 出现了非受支持标题或非本次新开的模态文件窗：直接中止，不继续点击网页也不擅自关闭。
                 break
+            if any(isinstance(c, Mapping) and c.get("in_menu") for c in cur_snap.get("controls", [])):
+                saw_menu = True
             if not popover_clicked:
                 upload_action = _find_upload_popover_action(cur_snap, media_kind=media_kind)
                 if upload_action is not None and upload_action.get("index") != trigger_ctrl.get("index"):
                     popover_clicked = True
+                    pre_click_x11_wid = self._get_active_x11_window_id()
                     self._click_control(upload_action, not_submitted=True)
-                    deadline = time.monotonic() + 3.0
+                    deadline = time.monotonic() + 4.0
                     continue
             if time.monotonic() >= deadline:
                 break
         if not dialog_ready:
-            self._press_escape(not_submitted=True)
+            # 仅对确认为本次点击之后新映射的本浏览器 Open File 弹窗执行取消清理，绝不误关既有或非目标窗口。
+            late_x11 = self._inspect_x11_file_dialog()
+            if late_x11.get("found") and late_x11.get("window_id") != pre_click_x11_wid:
+                self._cancel_open_file_dialog(
+                    not_submitted=True,
+                    expected_x11_dialog_wid=int(late_x11["window_id"]),
+                    expected_x11_pid=int(late_x11["pid"]),
+                )
+            elif not self._inspect_x11_file_dialog(allow_any_title=True).get("found"):
+                self._cancel_open_file_dialog(not_submitted=True, cancel_x11=False)
+                if popover_clicked or saw_menu:
+                    self._press_escape(not_submitted=True)
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-        self._select_file_in_native_dialog(file_path)
+        self._select_file_in_native_dialog(file_path, owned_x11_dialog=owned_x11_dlg)
         return self._snapshot(not_submitted=True)
 
     def _ensure_image_composer_mode(
@@ -10634,6 +11232,9 @@ class OfficialFlowUiDriver:
             not_submitted=False,
             expected_project_id=project_id if req.channel == "flow_video" else None,
         )
+        if snap.get("file_dialogs"):
+            task_id = req.task_id or (meta_record.get("task_id") if meta_record else None)
+            return UiTaskResult(state="unknown", task_id=task_id, not_submitted=False)
         check_auth_and_region_gates(snap, not_submitted=False)
         obs_after = _extract_observed_balance(snap)
 
@@ -10853,6 +11454,9 @@ class OfficialFlowUiDriver:
             not_submitted=False,
             expected_project_id=project_id if req.channel == "flow_video" else None,
         )
+        if snap.get("file_dialogs"):
+            task_id = req.task_id or (meta_record.get("task_id") if meta_record else None)
+            return UiTaskResult(state="unknown", task_id=task_id, code="CANCEL_UNSAFE", not_submitted=False)
         check_auth_and_region_gates(snap, not_submitted=False)
         obs_after = _extract_observed_balance(snap)
         obs_before = meta_record.get("observed_balance_before") if meta_record is not None else req.meta.get("observedBalanceBefore")

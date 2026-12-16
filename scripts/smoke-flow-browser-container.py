@@ -1239,7 +1239,7 @@ def main_run(args: argparse.Namespace) -> int:
 
 
 SYNTH_FLOW_SERVICE = r"""
-import hashlib, http.server, json, pathlib, struct, subprocess, threading
+import hashlib, http.server, json, pathlib, struct, subprocess, threading, urllib.parse
 
 TMP = pathlib.Path("/tmp")
 REAL_MP4 = TMP / "real_clip.mp4"
@@ -1272,6 +1272,8 @@ STATS = {
     "wrong_downloads": 0,
     "real_video_downloads": 0,
     "real_music_downloads": 0,
+    "file_upload_picked_names": [],
+    "file_upload_cancels": 0,
     "real_mp4_sha256": hashlib.sha256(REAL_MP4.read_bytes()).hexdigest(),
     "real_wav_sha256": hashlib.sha256(REAL_WAV.read_bytes()).hexdigest(),
 }
@@ -1460,17 +1462,35 @@ function doMusic() {
   }, 800);
 }
 </script></body></html>''',
+    "/file-upload": '''<!doctype html><html><head><title>Flow Upload Fixture</title></head><body>
+<h1>Native File Upload Fixture</h1>
+<button type="button" id="upload-btn" onclick="document.getElementById('file-input').click()">Upload image</button>
+<input id="file-input" type="file" style="display:none"
+  oncancel="document.getElementById('upload-status').textContent='Cancelled'; fetch('/api/file-upload-result?status=cancelled', {method:'POST'});"
+  onchange="const n=(this.files&&this.files[0])?this.files[0].name:''; document.getElementById('upload-status').textContent='Picked '+n; fetch('/api/file-upload-result?status=picked&name='+encodeURIComponent(n), {method:'POST'});">
+<h2 id="upload-status">Not picked</h2>
+</body></html>''',
 }
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
         with STATS_LOCK:
-            if self.path == "/api/click-video":
+            if parsed.path == "/api/click-video":
                 STATS["video_generate_clicks"] += 1
-            elif self.path == "/api/click-music":
+            elif parsed.path == "/api/click-music":
                 STATS["music_create_clicks"] += 1
-            elif self.path == "/api/click-zh-recaptcha":
+            elif parsed.path == "/api/click-zh-recaptcha":
                 STATS["zh_recaptcha_generate_clicks"] += 1
+            elif parsed.path == "/api/file-upload-result":
+                qs = urllib.parse.parse_qs(parsed.query)
+                status = (qs.get("status") or [""])[0]
+                if status == "picked":
+                    picked_name = (qs.get("name") or [""])[0]
+                    if picked_name:
+                        STATS["file_upload_picked_names"].append(picked_name)
+                elif status == "cancelled":
+                    STATS["file_upload_cancels"] += 1
         self.send_response(204)
         self.end_headers()
 
@@ -1835,6 +1855,54 @@ def main_uds_ui(args: argparse.Namespace) -> int:
         gates_res = run_uid1001_client("gates")
         e2e_res = run_uid1001_client("e2e")
 
+        # 真实 Chromium + 原生 GTK3 Open File 对话框同会话连续 2 次不同图片选入端到端回归：核验精确顺序与 0 次 cancel
+        native_upload_script = (
+            "import binascii, json, pathlib, secrets, shutil, struct, sys, tempfile, time, zlib\n"
+            "sys.path.insert(0, '/opt/frame-flow')\n"
+            "from scripts.flow_browser_ui import OfficialFlowUiDriver\n"
+            "def _chunk(tag, data):\n"
+            "    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', binascii.crc32(tag + data) & 0xFFFFFFFF)\n"
+            "def _make_png(rgb):\n"
+            "    raw = b''.join(b'\\x00' + rgb * 16 for _ in range(16))\n"
+            "    return b'\\x89PNG\\r\\n\\x1a\\n' + _chunk(b'IHDR', struct.pack('>IIBBBBB', 16, 16, 8, 2, 0, 0, 0)) + _chunk(b'IDAT', zlib.compress(raw, 6)) + _chunk(b'IEND', b'')\n"
+            "def _find_upload_btn(cur_snap):\n"
+            "    btns = [c for c in cur_snap.get('controls', []) if isinstance(c, dict) and c.get('role') in ('button', 'push button') and (str(c.get('name') or '').strip() == 'Upload image' or str(c.get('text') or '').strip() == 'Upload image') and 'enabled' in (c.get('states') or ())]\n"
+            "    assert len(btns) == 1, cur_snap\n"
+            "    return btns[0]\n"
+            "st_dir = pathlib.Path(tempfile.mkdtemp(prefix='smoke-upload-state-', dir='/tmp'))\n"
+            "in_dir = pathlib.Path('/var/lib/frame-flow/state/smoke_upload_inputs')\n"
+            "in_dir.mkdir(parents=True, exist_ok=True)\n"
+            "png1 = in_dir / f'00_reference_{secrets.token_hex(4)}.png'\n"
+            "png2 = in_dir / f'01_reference_{secrets.token_hex(4)}.png'\n"
+            "png1.write_bytes(_make_png(b'\\x22\\x66\\xaa'))\n"
+            "png2.write_bytes(_make_png(b'\\xaa\\x55\\x22'))\n"
+            "try:\n"
+            "    drv = OfficialFlowUiDriver(state_dir=st_dir / 'state', media_root=st_dir / 'media', channel_urls={'flow_video': 'http://flow-synth-svc:8081/file-upload', 'flow_music': 'http://flow-synth-svc:8081/music'})\n"
+            "    cur = drv._navigate_to_channel('flow_video', preserve_if_same_origin=False, not_submitted=True)\n"
+            "    picked = []\n"
+            "    for png_path in (png1, png2):\n"
+            "        cur = drv._trigger_upload_and_select_file(cur, _find_upload_btn(cur), png_path, media_kind='image')\n"
+            "        want_text = f'Picked {png_path.name}'\n"
+            "        deadline = time.monotonic() + 3.0\n"
+            "        while True:\n"
+            "            texts = [str(t).strip() for t in cur.get('texts', []) if isinstance(t, str)]\n"
+            "            if want_text in texts and not cur.get('file_dialogs'):\n"
+            "                picked.append({'file': png_path.name, 'picked_text': want_text})\n"
+            "                break\n"
+            "            assert time.monotonic() < deadline, {'want': want_text, 'texts': texts, 'file_dialogs': cur.get('file_dialogs')}\n"
+            "            time.sleep(0.15)\n"
+            "            cur = drv._snapshot(not_submitted=True)\n"
+            "    print(json.dumps({'ok': True, 'files': [p['file'] for p in picked], 'picked': picked}))\n"
+            "finally:\n"
+            "    png1.unlink(missing_ok=True)\n"
+            "    png2.unlink(missing_ok=True)\n"
+            "    shutil.rmtree(in_dir, ignore_errors=True)\n"
+            "    shutil.rmtree(st_dir, ignore_errors=True)\n"
+        )
+        native_upload_res = json.loads(
+            run(["docker", "exec", names["sidecar"], "python3", "-c", native_upload_script]).stdout.strip().splitlines()[-1]
+        )
+
         svc_stats = json.loads(
             run([
                 "docker", "exec", names["svc"], "python3", "-c",
@@ -1846,6 +1914,9 @@ def main_uds_ui(args: argparse.Namespace) -> int:
         assert svc_stats["zh_recaptcha_generate_clicks"] == 1, svc_stats
         assert svc_stats["wrong_downloads"] == 0, svc_stats
         assert svc_stats["real_video_downloads"] == 1 and svc_stats["real_music_downloads"] == 1, svc_stats
+        assert len(native_upload_res["files"]) == 2 and native_upload_res["files"][0] != native_upload_res["files"][1], native_upload_res
+        assert svc_stats["file_upload_picked_names"] == native_upload_res["files"], (svc_stats, native_upload_res)
+        assert svc_stats["file_upload_cancels"] == 0, svc_stats
         assert e2e_res["video"]["media_sha256"] == svc_stats["real_mp4_sha256"], (e2e_res, svc_stats)
         assert e2e_res["music"]["media_sha256"] == svc_stats["real_wav_sha256"], (e2e_res, svc_stats)
 
@@ -1863,6 +1934,7 @@ def main_uds_ui(args: argparse.Namespace) -> int:
             "uid1001_ro_prod_socket_probe": prod_probe,
             "gates": gates_res,
             "e2e": e2e_res,
+            "native_file_upload": native_upload_res,
             "synthetic_server_stats": svc_stats,
             "sidecar_procs": procs,
             "ok": True,
