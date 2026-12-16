@@ -240,7 +240,8 @@ test("ISS-09 五个热查询走索引；万行库快照和助手落库、五千�
     return getRequestRow(db, owner, `req-${i}`)!;
   };
   const snapshotMs: number[] = [], saveMs: number[] = [];
-  for (let i = 0; i < 12; i++) {
+  // 2 次预热 + 100 个同负载真实样本，使 nearest-rank P95 对应第 95 百分位而非 10 样本下的最大值。
+  for (let i = 0; i < 102; i++) {
     const request = addRequest(i);
     const begin = performance.now();
     const page = app.service.snapshot(owner, c);
@@ -251,6 +252,8 @@ test("ISS-09 五个热查询走索引；万行库快照和助手落库、五千�
     assert.equal(db.prepare("SELECT text FROM messages WHERE request_id=?").pluck().get(request.id), "已核对");
     if (i >= 2) { snapshotMs.push(middle - begin); saveMs.push(end - middle); }
   }
+  assert.equal(snapshotMs.length, 100);
+  assert.equal(saveMs.length, 100);
   const orphan = blobs.filePath("e".repeat(64)), fresh = blobs.filePath("f".repeat(64));
   writeFileSync(orphan, "old"); writeFileSync(fresh, "new");
   utimesSync(orphan, new Date(0), new Date(0));
@@ -261,9 +264,16 @@ test("ISS-09 五个热查询走索引；万行库快照和助手落库、五千�
   assert.equal(existsSync(orphan), false);
   assert.ok(existsSync(fresh) && existsSync(blobs.filePath(files[0]!)));
   const p95 = (values: number[]) => [...values].sort((a,b) => a-b)[Math.ceil(0.95 * values.length) - 1]!;
-  t.diagnostic(JSON.stringify({ rowsPerTable: 10000, diskFiles: 5000, snapshotMs, saveMs, sweepMs }));
-  assert.ok(p95(snapshotMs) < 5, `快照 P95 ${p95(snapshotMs)} ms`);
-  assert.ok(p95(saveMs) < 5, `助手落库 P95 ${p95(saveMs)} ms`);
+  const max = (values: number[]) => values.reduce((a, b) => Math.max(a, b), 0);
+  const snapshotP95Ms = p95(snapshotMs), snapshotMaxMs = max(snapshotMs);
+  const saveP95Ms = p95(saveMs), saveMaxMs = max(saveMs);
+  t.diagnostic(JSON.stringify({
+    rowsPerTable: 10000, diskFiles: 5000,
+    snapshotP95Ms, snapshotMaxMs, saveP95Ms, saveMaxMs,
+    snapshotMs, saveMs, sweepMs,
+  }));
+  assert.ok(snapshotP95Ms < 5, `快照 P95 ${snapshotP95Ms} ms (max ${snapshotMaxMs} ms)`);
+  assert.ok(saveP95Ms < 5, `助手落库 P95 ${saveP95Ms} ms (max ${saveMaxMs} ms)`);
   assert.ok(sweepMs < 50, `5000 个真实文件扫描耗时 ${sweepMs} ms`);
 });
 

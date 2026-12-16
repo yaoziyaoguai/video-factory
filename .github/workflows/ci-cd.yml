@@ -46,7 +46,8 @@ jobs:
         run: |
           sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
           sudo apt-get -o Acquire::Retries=2 update
-          sudo apt-get install -y ffmpeg fonts-noto-cjk
+          sudo apt-get install -y ffmpeg fonts-noto-cjk python3-pil
+          /usr/bin/python3 -I -c 'from PIL import Image, ImageDraw, ImageFont'
           python -m pip install jsonschema==4.25.1 numpy==2.2.6
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
