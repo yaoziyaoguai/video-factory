@@ -1,0 +1,293 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 836" width="1040" height="836" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Frame 系统架构总览</title>
+  <desc id="arch-desc">工作台经 HTTP 发送指令与取片，并接收 SSE 进度与结果通知。Frame Server 内的 Fastify 与 AgentService 驱动 Pi 工具及作品与修订，经用户按提案确认后冻结版本与预算，交由 ProductionWorker 调度四条执行路径：经 flow.sock 连接 Flow Browser，经 runner.sock 由创作宿主启动禁网沙盒，本地调用 FFmpeg，以及按配置调用外部模型 API、Colab、配音与免费图库。所有产出均由 Frame 取回并核验后再写入 SQLite 状态账本与独立持久文件，由 Frame Server 受控提供给工作台。</desc>
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0e1b21"/>
+      <stop offset="55%" stop-color="#0c161b"/>
+      <stop offset="100%" stop-color="#091216"/>
+    </linearGradient>
+    <linearGradient id="card-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#152831"/>
+      <stop offset="100%" stop-color="#112129"/>
+    </linearGradient>
+    <linearGradient id="amber-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2b2217"/>
+      <stop offset="100%" stop-color="#1f1912"/>
+    </linearGradient>
+    <pattern id="dot-grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="14" cy="14" r="1" fill="#62e6c7" opacity="0.085"/>
+    </pattern>
+    <marker id="arrow-mint" orient="auto" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5">
+      <path d="M1 1.2 L8 4.5 L1 7.8 L2.8 4.5 Z" fill="#62e6c7"/>
+    </marker>
+    <marker id="arrow-amber" orient="auto" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5">
+      <path d="M1 1.2 L8 4.5 L1 7.8 L2.8 4.5 Z" fill="#f0b35a"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .eyebrow { fill: #62e6c7; font-size: 18px; font-weight: 600; letter-spacing: 2.2px; }
+      .h1 { fill: #f4f0e6; font-size: 28px; font-weight: 700; }
+      .legend { fill: #c6d4d8; font-size: 18px; font-weight: 500; }
+      .section-tag { fill: #62e6c7; font-size: 19px; font-weight: 650; letter-spacing: 0.6px; }
+      .card-title { fill: #f4f0e6; font-size: 23px; font-weight: 650; }
+      .card-title-lg { fill: #f4f0e6; font-size: 24px; font-weight: 700; }
+      .amber-title { fill: #ffd996; font-size: 24px; font-weight: 700; }
+      .sub-title { fill: #f2eee4; font-size: 20px; font-weight: 600; }
+      .sub-mint { fill: #62e6c7; font-size: 20px; font-weight: 650; }
+      .body { fill: #bfd0d5; font-size: 18px; font-weight: 450; }
+      .body-mint { fill: #8fdcd0; font-size: 18px; font-weight: 500; }
+      .body-amber { fill: #e8c488; font-size: 18px; font-weight: 500; }
+      .sock-text { fill: #62e6c7; font-size: 18px; font-weight: 600; }
+      .flow-label { fill: #d7e3e6; font-size: 18px; font-weight: 500; }
+      .return-label { fill: #62e6c7; font-size: 18px; font-weight: 550; }
+      .line-main { fill: none; stroke: #62e6c7; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+      .line-amber { fill: none; stroke: #f0b35a; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+      .line-return { fill: none; stroke: #62e6c7; stroke-width: 2.2; stroke-dasharray: 7 5; stroke-linecap: round; stroke-linejoin: round; }
+      .line-db { fill: none; stroke: #56b9a6; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+      .icon { fill: none; stroke: #62e6c7; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+      .icon-amber { fill: none; stroke: #f0b35a; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <!-- 背景与点阵 -->
+  <rect width="1040" height="836" fill="url(#bg-grad)"/>
+  <rect width="1040" height="836" fill="url(#dot-grid)"/>
+
+  <!-- 顶部标题与图例 -->
+  <g id="header">
+    <text class="mono eyebrow" x="46" y="34">FRAME / SYSTEM</text>
+    <text class="sans h1" x="46" y="68">Frame 系统架构总览</text>
+
+    <line class="line-main" x1="628" y1="58" x2="656" y2="58"/>
+    <text class="sans legend" x="664" y="64">主链路</text>
+
+    <line class="line-amber" x1="740" y1="58" x2="768" y2="58"/>
+    <text class="sans legend" x="776" y="64">确认授权</text>
+
+    <line class="line-return" x1="870" y1="58" x2="898" y2="58"/>
+    <text class="sans legend" x="906" y="64">受控返回</text>
+
+    <line x1="46" y1="84" x2="982" y2="84" stroke="#1e3c47" stroke-width="1.2"/>
+  </g>
+
+  <!-- 第一层：创作者工作台 -->
+  <g id="layer-workbench">
+    <rect x="46" y="100" width="936" height="78" rx="12" fill="url(#card-grad)" stroke="#2f5d6d" stroke-width="1.6"/>
+    <rect x="46" y="100" width="5" height="78" rx="2.5" fill="#62e6c7"/>
+    <!-- 线性窗口图标 -->
+    <g class="icon" transform="translate(68 125)">
+      <rect x="1" y="2" width="30" height="24" rx="4"/>
+      <line x1="1" y1="9" x2="31" y2="9"/>
+      <circle cx="6.5" cy="5.5" r="1" fill="#62e6c7" stroke="none"/>
+      <circle cx="11.5" cy="5.5" r="1" fill="#62e6c7" stroke="none"/>
+      <path d="M13 14.5 L20 18 L13 21.5 Z"/>
+    </g>
+    <text class="sans card-title-lg" x="114" y="147">工作台</text>
+    <text class="sans body" x="206" y="146">对话编导 · 多源审阅 · 播放下载</text>
+
+    <rect x="724" y="119" width="236" height="40" rx="8" fill="#0d1b22" stroke="#2d5766" stroke-width="1.3"/>
+    <text class="mono sock-text" x="842" y="145" text-anchor="middle">React · TypeScript</text>
+  </g>
+
+  <!-- 第一→二层通信通道 -->
+  <g id="links-client-server">
+    <path class="line-main" d="M246 178 V222" marker-end="url(#arrow-mint)"/>
+    <text class="sans flow-label" x="262" y="207">HTTP · 发送指令与取片</text>
+
+    <path class="line-return" d="M842 226 V182" marker-end="url(#arrow-mint)"/>
+    <text class="sans return-label" x="826" y="207" text-anchor="end">SSE · 推送进度与结果通知</text>
+  </g>
+
+  <!-- 第二层：Frame Server 核心控制面 -->
+  <g id="layer-server">
+    <rect x="46" y="226" width="936" height="202" rx="14" fill="#0f1d24" stroke="#284d5c" stroke-width="1.6"/>
+    <text class="mono section-tag" x="64" y="255">Frame Server</text>
+    <text class="sans body" x="218" y="255">鉴权 · 校验 · 编排与调度</text>
+
+    <!-- 区块 1：Fastify / AgentService + Pi 工具 + 作品与修订 -->
+    <rect x="64" y="272" width="364" height="138" rx="10" fill="url(#card-grad)" stroke="#305d6d" stroke-width="1.5"/>
+    <g class="icon" transform="translate(80 287)">
+      <rect x="1" y="2" width="22" height="7" rx="2"/>
+      <rect x="1" y="13" width="22" height="7" rx="2"/>
+      <circle cx="5.5" cy="5.5" r="1" fill="#62e6c7" stroke="none"/>
+      <circle cx="5.5" cy="16.5" r="1" fill="#62e6c7" stroke="none"/>
+    </g>
+    <text class="sans card-title" x="114" y="306">Fastify / AgentService</text>
+
+    <!-- 子块：Pi 工具 -->
+    <rect x="78" y="324" width="162" height="72" rx="8" fill="#0d1a21" stroke="#2b5261" stroke-width="1.3"/>
+    <text class="sans sub-title" x="159" y="354" text-anchor="middle">Pi 工具</text>
+    <text class="sans body" x="159" y="382" text-anchor="middle">编导 · 提案</text>
+
+    <!-- 子块：作品与修订 -->
+    <rect x="252" y="324" width="162" height="72" rx="8" fill="#0d1a21" stroke="#2b5261" stroke-width="1.3"/>
+    <text class="sans sub-title" x="333" y="354" text-anchor="middle">作品与修订</text>
+    <text class="sans body" x="333" y="382" text-anchor="middle">多源 · 审阅</text>
+
+    <!-- 授权门控箭头 1→2 -->
+    <path class="line-amber" d="M428 341 H460" marker-end="url(#arrow-amber)"/>
+
+    <!-- 区块 2：确认后冻结（琥珀色授权门控） -->
+    <rect x="464" y="272" width="184" height="138" rx="10" fill="url(#amber-grad)" stroke="#f0b35a" stroke-width="2"/>
+    <g class="icon-amber" transform="translate(543 283)">
+      <rect x="4" y="11" width="18" height="13" rx="3"/>
+      <path d="M8 11 V7.5 A5 5 0 0 1 18 7.5 V11"/>
+      <circle cx="13" cy="17.5" r="1.5" fill="#f0b35a" stroke="none"/>
+    </g>
+    <text class="sans amber-title" x="556" y="340" text-anchor="middle">确认后冻结</text>
+    <text class="sans body-amber" x="556" y="369" text-anchor="middle">按提案授权</text>
+    <text class="sans body-amber" x="556" y="395" text-anchor="middle">锁定版本与预算</text>
+
+    <!-- 授权门控箭头 2→3 -->
+    <path class="line-amber" d="M648 341 H680" marker-end="url(#arrow-amber)"/>
+
+    <!-- 区块 3：ProductionWorker -->
+    <rect x="684" y="272" width="280" height="138" rx="10" fill="url(#card-grad)" stroke="#62e6c7" stroke-width="1.7"/>
+    <g class="icon" transform="translate(700 286)">
+      <circle cx="12" cy="12" r="4.5"/>
+      <path d="M12 2.5 V5.2 M12 18.8 V21.5 M2.5 12 H5.2 M18.8 12 H21.5 M5.3 5.3 L7.2 7.2 M16.8 16.8 L18.7 18.7 M18.7 5.3 L16.8 7.2 M7.2 16.8 L5.3 18.7"/>
+    </g>
+    <text class="sans card-title" x="732" y="306">ProductionWorker</text>
+    <text class="sans body" x="704" y="352">后台队列调度与恢复</text>
+    <text class="sans body-mint" x="704" y="384">取回校验 · 按委托续剪</text>
+  </g>
+
+  <!-- 第二→三层分发总线与 UDS 隔离边界 -->
+  <g id="links-worker-executors">
+    <path class="line-main" d="M824 410 V448"/>
+    <path class="line-main" d="M157 448 H871"/>
+
+    <!-- 分支 1：flow.sock -> Flow Browser -->
+    <path class="line-main" d="M157 448 V460"/>
+    <rect x="89" y="460" width="136" height="30" rx="7" fill="#0d2128" stroke="#62e6c7" stroke-width="1.5"/>
+    <text class="mono sock-text" x="157" y="481" text-anchor="middle">flow.sock</text>
+    <path class="line-main" d="M157 490 V506" marker-end="url(#arrow-mint)"/>
+
+    <!-- 分支 2：runner.sock -> 创作宿主 -->
+    <path class="line-main" d="M395 448 V460"/>
+    <rect x="318" y="460" width="154" height="30" rx="7" fill="#0d2128" stroke="#62e6c7" stroke-width="1.5"/>
+    <text class="mono sock-text" x="395" y="481" text-anchor="middle">runner.sock</text>
+    <path class="line-main" d="M395 490 V506" marker-end="url(#arrow-mint)"/>
+
+    <!-- 分支 3：本地 FFmpeg -->
+    <path class="line-main" d="M633 448 V506" marker-end="url(#arrow-mint)"/>
+    <text class="sans body" x="647" y="483">本地调用</text>
+
+    <!-- 分支 4：供应商 / Colab -->
+    <path class="line-main" d="M871 448 V506" marker-end="url(#arrow-mint)"/>
+    <text class="sans body" x="857" y="483" text-anchor="end">按配置调用</text>
+  </g>
+
+  <!-- 第三层：四条隔离执行路径 -->
+  <g id="layer-executors">
+    <!-- 执行 1：Flow Browser -->
+    <rect x="46" y="510" width="222" height="128" rx="10" fill="url(#card-grad)" stroke="#2f5d6d" stroke-width="1.5"/>
+    <g class="icon" transform="translate(58 523)">
+      <rect x="1" y="2" width="22" height="18" rx="3"/>
+      <line x1="1" y1="7.5" x2="23" y2="7.5"/>
+      <path d="M10 11 L15.5 14 L10 17 Z"/>
+    </g>
+    <text class="sans card-title" x="90" y="542">Flow Browser</text>
+    <text class="sans body" x="60" y="582">隔离浏览器侧车</text>
+    <text class="sans body-mint" x="60" y="614">高清视频 · 音乐聊天</text>
+
+    <!-- 执行 2：创作宿主启动禁网沙盒 -->
+    <rect x="284" y="510" width="222" height="128" rx="10" fill="url(#card-grad)" stroke="#2f5d6d" stroke-width="1.5"/>
+    <g class="icon" transform="translate(298 523)">
+      <rect x="2" y="3" width="20" height="16" rx="3"/>
+      <path d="M7 9 L10.5 12 L7 15 M13 15 H17"/>
+    </g>
+    <text class="sans card-title" x="330" y="542">创作宿主</text>
+    <!-- 嵌套子框：禁网沙盒 -->
+    <rect x="296" y="558" width="198" height="68" rx="8" fill="#0b171e" stroke="#62e6c7" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <g class="icon" transform="translate(308 568)">
+      <path d="M10 2 L18 5.2 V10.8 C18 15 14.5 18.2 10 19.8 C5.5 18.2 2 15 2 10.8 V5.2 Z"/>
+      <line x1="6.5" y1="7.5" x2="13.5" y2="14.5"/>
+    </g>
+    <text class="sans sub-mint" x="336" y="587">禁网沙盒</text>
+    <text class="sans body" x="308" y="614">无网只读隔离容器</text>
+
+    <!-- 执行 3：本地 FFmpeg -->
+    <rect x="522" y="510" width="222" height="128" rx="10" fill="url(#card-grad)" stroke="#2f5d6d" stroke-width="1.5"/>
+    <g class="icon" transform="translate(536 523)">
+      <rect x="2" y="3" width="20" height="18" rx="2.5"/>
+      <line x1="7" y1="3" x2="7" y2="21"/>
+      <line x1="17" y1="3" x2="17" y2="21"/>
+      <line x1="2" y1="9" x2="7" y2="9"/>
+      <line x1="2" y1="15" x2="7" y2="15"/>
+      <line x1="17" y1="9" x2="22" y2="9"/>
+      <line x1="17" y1="15" x2="22" y2="15"/>
+    </g>
+    <text class="sans card-title" x="568" y="542">本地 FFmpeg</text>
+    <text class="sans body" x="536" y="582">剪辑 · 混音 · 合成</text>
+    <text class="sans body-mint" x="536" y="614">解码与规格核验</text>
+
+    <!-- 执行 4：供应商 / Colab -->
+    <rect x="760" y="510" width="222" height="128" rx="10" fill="url(#card-grad)" stroke="#2f5d6d" stroke-width="1.5"/>
+    <g class="icon" transform="translate(772 523)">
+      <path d="M6.5 18 H18.5 A4 4 0 0 0 18.8 10.1 A5.5 5.5 0 0 0 8.2 8.5 A4.2 4.2 0 0 0 6.5 18 Z"/>
+    </g>
+    <text class="sans card-title" x="802" y="542">供应商/Colab</text>
+    <text class="sans body" x="774" y="582">模型 API · Colab</text>
+    <text class="sans body-mint" x="774" y="614">配音 · 免费图库</text>
+  </g>
+
+  <!-- 第三→四层：由 Frame 统一取回核验后再写入双持久层（外部端不直写内部库与磁盘） -->
+  <g id="links-executors-storage">
+    <path class="line-main" d="M157 638 V650"/>
+    <path class="line-main" d="M395 638 V650"/>
+    <path class="line-main" d="M633 638 V650"/>
+    <path class="line-main" d="M871 638 V650"/>
+    <path class="line-main" d="M157 650 H871"/>
+    <path class="line-main" d="M514 650 V660"/>
+
+    <rect x="374" y="660" width="280" height="32" rx="8" fill="#0d2128" stroke="#62e6c7" stroke-width="1.6"/>
+    <text class="sans return-label" x="514" y="682" text-anchor="middle">Frame 取回核验后写入</text>
+
+    <path class="line-main" d="M374 676 H280 Q272 676 272 684 V716" marker-end="url(#arrow-mint)"/>
+    <text class="sans body" x="256" y="707" text-anchor="end">Frame 记录状态</text>
+
+    <path class="line-main" d="M654 676 H748 Q756 676 756 684 V716" marker-end="url(#arrow-mint)"/>
+    <text class="sans return-label" x="772" y="707">Frame 校验落盘</text>
+  </g>
+
+  <!-- 第四层：双持久层（SQLite 与持久文件分离） -->
+  <g id="layer-storage">
+    <!-- 左卡：SQLite -->
+    <rect x="46" y="720" width="452" height="90" rx="12" fill="url(#card-grad)" stroke="#325f6f" stroke-width="1.6"/>
+    <g class="icon" transform="translate(68 746)">
+      <ellipse cx="14" cy="6" rx="12" ry="4.5"/>
+      <path d="M2 6 V28 C2 30.5 7.4 32.5 14 32.5 C20.6 32.5 26 30.5 26 28 V6"/>
+      <path d="M2 17 C2 19.5 7.4 21.5 14 21.5 C20.6 21.5 26 19.5 26 17"/>
+    </g>
+    <text class="sans card-title-lg" x="112" y="759">SQLite</text>
+    <text class="sans body-mint" x="200" y="759">结构化账本</text>
+    <text class="sans body" x="112" y="791">作品修订 · 提案 · 授权与运行</text>
+
+    <!-- 职责分界线 -->
+    <line x1="514" y1="734" x2="514" y2="796" stroke="#284c59" stroke-width="1.6" stroke-dasharray="4 4"/>
+
+    <!-- 右卡：持久文件 -->
+    <rect x="530" y="720" width="452" height="90" rx="12" fill="url(#card-grad)" stroke="#325f6f" stroke-width="1.6"/>
+    <g class="icon" transform="translate(552 747)">
+      <path d="M2 7 A3 3 0 0 1 5 4 H12 L15 8 H27 A3 3 0 0 1 30 11 V26 A3 3 0 0 1 27 29 H5 A3 3 0 0 1 2 26 Z"/>
+      <line x1="8" y1="17" x2="24" y2="17"/>
+      <line x1="8" y1="22.5" x2="19" y2="22.5"/>
+    </g>
+    <text class="sans card-title-lg" x="598" y="759">持久文件</text>
+    <text class="sans body-mint" x="706" y="759">独立文件存储</text>
+    <text class="sans body" x="598" y="791">校验后媒体 · 工程产物</text>
+  </g>
+
+  <!-- 两侧外轨：SQLite 双向读写 & 持久文件经 Frame Server 受控读取 -->
+  <g id="outer-rails">
+    <!-- 左外轨：SQLite <-> Frame Server（两段均用标准 marker-end，杜绝箭尖反向） -->
+    <path class="line-db" d="M22 553 V349 Q22 341 30 341 H43" marker-end="url(#arrow-mint)"/>
+    <path class="line-db" d="M22 553 V757 Q22 765 30 765 H43" marker-end="url(#arrow-mint)"/>
+
+    <!-- 右外轨：持久文件 -> Frame Server（经鉴权校验后由工作台经 HTTP 取片） -->
+    <path class="line-return" d="M982 765 H1002 Q1010 765 1010 757 V349 Q1010 341 1002 341 H985" marker-end="url(#arrow-mint)"/>
+  </g>
+</svg>

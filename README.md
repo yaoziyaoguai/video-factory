@@ -1,159 +1,118 @@
 # 帧间 Frame
 
-**可自托管的对话式视频工作台。** 上传素材，让 Agent 挑镜头、剪口播、对字幕。也可以从一个想法开始，在对话里写脚本、生成镜头、配乐，再导出成片和剪辑工程。
+把实拍、素材库里的画面和 AI 生成的镜头剪成一支片子。Frame 是可自托管的对话式视频工作台，支持配音、配乐、字幕和工程导出。
 
-[快速开始](#快速开始) · [剪辑](#自动剪辑) · [实测](#实测记录) · [架构](#系统架构) · [部署](#部署与验证) · [手册](docs/guides/workbench.md)
+[快速开始](#快速开始) · [怎么剪](#从原片到成片) · [架构](#系统架构) · [实测](#实测记录) · [部署](#部署与验证) · [手册](docs/guides/workbench.md)
 
-![Frame Video Agent。湖上小舟的画面、地形网格和音频波形分布在四层光学玻璃上。](docs/images/readme/frame-optics.jpg)
+![雾林山谷中的红色缆车穿过两片透明光学玻璃，左侧有白色 Frame 字样。](docs/images/readme/frame-director.jpg)
 
-## 界面一览
+工作台左边对话、中间播片、右边对照待审与已确认版本。新生成画面或声音前会列出模型、数量和费用条件，等你点头再做。
 
-在左侧与 Agent 对话，中间播放当前版本，右侧对照待确认和已确认的内容。同一段对话可以推进几支片子，也可以只改某个镜头，保留已经认可的脚本和声音。
+![Frame 真实工作台，左侧已受理提案，中间播放手冲咖啡片段，右侧待审显示 v1。](docs/images/readme/coffee-review.png)
 
-![Frame 真实工作台。左侧是已受理的制作提案，中间播放取回的竖版手冲咖啡片段，右侧待审列表显示 v1。](docs/images/readme/coffee-review.png)
+[模型配置](docs/guides/workbench.md#多作品与模型配置) · [审片与导出](docs/guides/workbench.md#审片作品库与专业交付)
 
-| 素材 | 可以直接这样说 | 交付结果 |
-| --- | --- | --- |
-| 口播 | 剪掉开头三秒，保留原声。 | 按指定区间剪出的新草稿，原件保留 |
-| 实拍 | 找出空镜、小舟和日落，先给我看选段。 | 带时间码的建议，可回放、锁定和调序 |
-| 数据 | 做一段柱状图动画，结尾停两秒。 | 在禁网沙盒中运行绘图代码，交付动画草稿 |
-| 首帧 | 镜头缓慢推近，生成 5 秒竖版预览。 | 先核对模型与费用，确认后生成可审阅的片段 |
-| 成片 | 把第 8 到 10 秒删掉，其他部分不动。 | 按成片时间线回剪出新版本，旧版仍可查看 |
+## 从原片到成片
 
-**认可草稿只保留选中的版本。** 新生成图片、视频、音乐或配音前，工作台会列出模型、数量和费用条件。可以按镜头换模型，再决定是否授权制作。满意后定稿入库，日后可在新对话中复用。
+以一支雾林红缆车旅行短片为例，实拍、免费素材和 AI 镜头可以混在同一件作品里。其中，委托后自动剪合与局部换镜属于分支验证功能，尚未合入当前默认分支。
 
-[模型配置](docs/guides/workbench.md#多作品与模型配置) · [审片与导出](docs/guides/workbench.md#审片作品库与专业交付) · [作品取帧](docs/guides/workbench.md#它能做什么)
+- **「用 Flow 做一条 20 秒的雾林红缆车视频。」**　确认总积分后先交两条 15 秒原片，回看后再决定怎么剪。
+- **「人物都用我拍的，蓝外套和结尾台词不变，只缺 3 秒松林空镜，先从免费素材找。」**　先用已有素材并搜开放图库，采用后留出处。没有合适画面时，只建议补拍或生成缺的镜头。
+- **「用 Flow 做 20 秒缆车短片，出好后直接帮我合并成完整成片。」**　提案写明自动剪合范围，原片就绪后用这批素材本地混剪。过程仍会调用对话模型，新增付费生成、换供应商、扩大外发与定稿均需确认。
+- **「把第 4 到 6 秒换成我上传的缆车俯拍，旁白和配乐都留着。」**　只换中段画面，保留原音轨，新旧版本都可回放与下载。
 
-## 自动剪辑
+![三张横排山景胶片中，中间一格正换成俯拍红缆车镜头，下方是一条连续音频波形。](docs/images/readme/frame-recut.jpg)
 
-> 把活动通知剪到十秒，删掉闲聊。集合时间、地点和要带的物品都得留。如果放不下，先告诉我会漏掉什么。
+### 自动剪辑
 
-Frame 先在服务端分析原片，给出保留区间、预计成片时长和建议删去的部分。口播按原声和转写定位，实拍在服务端结合画质、运动、重复度与本地音频线索初筛（不因画面相似自动删去台词不同的片段，也绝不主动外发原始音视频或转写）。需要模型判断画面内容或挑选关键事实时，可以先核对发送范围，再单独授权。
+> 把活动通知剪到十秒，删掉闲聊，保留时间、地点和要带的物品。
 
-![选段概念图。七个候选镜头中，湖面、小舟和日落被选中，按顺序拼成下方三个镜头。](docs/images/readme/frame-edit.jpg)
+拖进口播或实拍后，服务端先在本地标出保留段和删减原因。点「预览这版」即可顺播、试听接点、锁必留句或恢复停顿。
 
-上图演示如何把七个候选镜头剪成三个。在工作台点「预览这版 · <时长>」（有待核事项时为「定位核对」，或从进度条点「查看选段」），即可在同一工作区按合并后的连续片段顺序预演，核对原长、成片时长与未选原因，展开「调整片段」或「查看删减」锁定必留内容、试听接点。
+![口播选段卡演示截图，显示两句原声时间码、必留锁、试听接点、恢复停顿与确认剪辑按钮。](docs/images/readme/edit-suggestions.png)
 
-多段对话可以直接说「把这场戏剪紧凑，保留原声和每句不同的对白，最后留一点人物反应」。在整版实拍精选中授权**画面＋对白**后，Frame 会尝试让听者的反应先出现，上一句原声继续说完。预演满意后按原流程确认剪辑。
+支持 MP4、WebM、MOV（单文件上限 512 MiB），输出最长 120 秒，合并连续区间后最多 24 段，可导出 MP4、`SRT / VTT`、FCPXML、OTIO、剪映草稿与工程 ZIP。
 
-口播如果超时，可以把十秒版和尽量保留已识别事项的短版放在一起比较。数字听不清或找不到对应原句时，先回听和校对。选好后点「核对并剪辑」，核对确认后点「确认剪辑 · <时长>」开始渲染；成片按修订号与时长区分，支持一键「播放成片」、点「继续修改」进入「基于当前成片微调」，或通过「回到原片调整」从原方案派生新草稿找回未入选素材，且旧版成片与定稿记录保持不变。
-
-<details>
-<summary>看一个口播剪辑实例 · 原片 6 秒，去掉中间 2 秒停顿</summary>
-
-在工作台的演示数据里，开场「我们沿山径出发」在 0–2 秒，结尾「不必赶路」在 4–6 秒。保留两句后预计 4 秒。如果接点太急，点「恢复」就能把停顿加回来。
-
-![选段卡局部截图，显示两句原声的时间码、必留锁、试听剪后接点、恢复停顿及确认剪辑按钮。](docs/images/readme/edit-suggestions.png)
-
-</details>
-
-- **素材与时长**　支持 MP4、WebM、MOV，单个视频上限 512 MiB，经分片上传会话支持弱网核对续传与可靠取消。可从较长原片取段，剪辑输出最长 120 秒，同源连续区间合并后最多 24 段。
-- **素材外发**　选段分析默认在 Frame 服务端完成。授权模型精选后，按范围发送转写文字或每段三张代理帧等信息。对话和主动读图使用所配置的模型连接。[了解授权范围和格式限制](docs/guides/workbench.md#用自己的素材剪片)
-- **成片交付**　可下载 MP4、SRT / VTT 字幕，或导出 Final Cut Pro XML、OpenTimelineIO、剪映草稿和离线工程包。[导出实现](apps/studio/src/server/agent/export-bundle.ts)
-
-## 实测记录
-
-### 从一张照片到 5 秒竖屏短片
-
-在网页上传一张手冲咖啡的图片作为首帧，要求镜头缓慢推近。Frame 在 Colab 获得一张 NVIDIA L4，用 LTX-2.5 Distilled 生成竖版片段。下图从下载的 MP4 中每隔 30 帧取一帧，时间条来自同一次任务的制作记录。
-
-![真实取帧及耗时。画面从河畔全景推向滤杯，五帧对应 0、1.25、2.5、3.75、5 秒。权重校验与下载 216.8 秒，生成与按需加载 530.8 秒，其他环节 203.7 秒。](docs/images/readme/colab-trace.jpg)
-
-这次冷启动从确认到可播放共 **15 分 51.3 秒**。输出为 H.264，720 × 1280，24 fps，共 121 帧。文件完整解码通过，下载文件的 SHA-256 与服务端记录一致。实例已释放。
-
-**复用主模型权重。** 两阶段推理原本会重复读取主模型。在符合条件的 CPU 卸载模式下，执行器会保留主权重，第二阶段直接复用，镜头完成后释放。
-
-| L4 真机对照 | 生成阶段耗时 | 输出核对 |
-| --- | ---: | --- |
-| 两个阶段分别加载 | 476.875 秒 | 基准 MP4 |
-| 镜内复用主权重 | 374.984 秒 | 与基准逐字节相同 |
-
-对照使用同一张卡、相同的首帧、提示词、种子和画质，权重已缓存。这次测得**生成阶段节省约 102 秒，缩短 21.4%**。上图的网页任务在优化上线前完成，完整耗时还受显卡供给、下载速度与环境准备影响。
-
-[实测及边界](docs/agent/audit-execution-progress.md) · [调度与实例回收](.agents/skills/colab-ltx-video/scripts/colab_ltx.py) · [权重加载策略](.agents/skills/colab-ltx-video/scripts/ltx25_remote_worker.py)
-
-### 配乐的目标时长与实际时长
-
-为这条短片向 Flow Music 请求 30 秒纯音乐，网页实际返回了 **169.6 秒**的完整曲目。Frame 在提案中标明目标时长，在制作记录中显示实长。会员页没有标单次价格，接受扣点未知的提示后，Frame 提交了一次。
+本地初筛只在服务端读片，不外发原音视频。对话本身仍发往所选文本模型，模型精选前会列出待发字幕或缩略图范围，由你单独勾选。[剪辑与授权](docs/guides/workbench.md#用自己的素材剪片) · [导出实现](apps/studio/src/server/agent/export-bundle.ts)
 
 ## 系统架构
 
-工作台和 Node.js 服务端用 TypeScript 编写，共享[接口类型](apps/studio/src/shared/agent/generated/contracts.ts)。React 负责交互，Fastify 接收命令并通过 SSE 推送事件。Pi 负责对话和工具调用，可以准备制作提案。用户确认后，Frame 在一个 SQLite 事务中记录授权、冻结输入修订与模型配置、占用额度并创建任务。后台 `ProductionWorker` 负责执行和回传。
+图中的自动剪合、Flow 音乐聊天和积分高清下载仍在[分支验证](#本地验证)阶段。
 
-![生成媒体的时序。Pi 提出方案，用户确认后服务端返回 202，后台执行，取回并校验媒体，再通过 SSE 通知工作台。](docs/images/readme/production-sequence.svg)
+![Frame 系统架构总览，展示工作台、Frame Server、四条执行路径与 SQLite、持久文件分层。](docs/images/readme/frame-architecture.svg)
 
-**重复点击确认会怎样？** [路由](apps/studio/src/server/agent/routes.ts)和[制作服务](apps/studio/src/server/agent/production-service.ts)用 `commandId` 识别同一条命令并返回原回执。页面重连先取快照，再按游标续订。
+- **从对话到制作**　前端用 HTTP 发指令和读文件、用 SSE 收进度与交付通知，前后端共用[接口类型](apps/studio/src/shared/agent/generated/contracts.ts)。Pi 负责对话与起草提案，确认后服务端在 SQLite 事务内锁版本、模型与预算再交后台执行。
+- **防重与超时恢复**　[路由](apps/studio/src/server/agent/routes.ts)和[制作服务](apps/studio/src/server/agent/production-service.ts)用 `commandId` 防重复点击并返回原回执，[后台执行器](apps/studio/src/server/agent/production-worker.ts)凭[尝试记录](apps/studio/src/server/agent/production-store.ts)在超时后查原单，不重复下单。
+- **本地合成与存储**　[FFmpeg 渲染器](apps/studio/src/server/agent/local-render.ts)按[累计切点](apps/studio/src/server/agent/cut-clock.ts)对齐帧边界和 48 kHz 采样，账本入 SQLite，媒体独立落盘。
 
-**提交后超时怎么办？** [后台执行器](apps/studio/src/server/agent/production-worker.ts)保留[原始尝试记录](apps/studio/src/server/agent/production-store.ts)。超时后沿原任务核对结果，避免重复下单。
+主站不挂载浏览器资料卷或 Docker 控制套接字。它通过 [`flow.sock`](docker/flow-browser.md) 连接保留登录态的 Flow 浏览器，通过 [`runner.sock`](scripts/creative-runner-host.mjs) 请求创作宿主启动禁网沙盒。沙盒使用只读根文件系统，当前工程卷和临时目录可写，默认上限为 2 核、1 GiB。
 
-**怎样减少拼接时的帧误差？** [切点算法](apps/studio/src/server/agent/cut-clock.ts)把累计时间换算成帧边界。[FFmpeg 渲染器](apps/studio/src/server/agent/local-render.ts)按相邻边界的差值分配帧数，音频按 48 kHz 采样点对齐。
+![进程隔离概念图，Flow Browser、Frame 与 Creative Runner 呈三座玻璃模型，左右分别以 flow.sock 与 runner.sock 相连。](docs/images/readme/frame-process-isolation.jpg)
 
 <details>
-<summary>逐帧核对 · 3 段各 350 毫秒的视频，在 24 fps 下应该有多少帧？</summary>
+<summary>展开看一次确认后的交付时序</summary>
 
-每段单独取整会得到 8 + 8 + 8，共 24 帧。按累计切点计算，0、350、700、1050 毫秒对应第 0、8、17、25 帧。三个片段分别占 **8、9、8 帧**，总计 25 帧。每段原声对应 16,800 个采样点。
-
-```js
-const cuts = [0, 350, 700, 1050];
-const boundaries = cuts.map(ms => Math.round(ms * 24 / 1000));
-const frames = boundaries.slice(1).map((end, i) => end - boundaries[i]);
-console.log(frames); // [8, 9, 8]
-```
+![一次确认后的交付时序图，含 commandId 防重、超时查原单、通过 SSE 通知可取回原片，以及明确委托后触发本地混剪。](docs/images/readme/production-sequence.svg)
 
 </details>
 
-### 浏览器与创作沙盒如何隔离
+## 实测记录
 
-![进程隔离概念图。Flow Browser、Frame 主站、Creative Runner 各自独立，主站分别连接左右两端。](docs/images/readme/frame-isolation.jpg)
+上传咖啡首帧并要求缓推，Frame 在 Colab L4 用 LTX-2.5 Distilled 生成 5 秒竖屏短片（720 × 1280、24 fps、121 帧，校验后释放实例）。下图每 30 帧取样并附冷启动耗时。
 
-主站通过两条独立的 Unix 域套接字与两侧通信。Flow 浏览器保存登录状态，创作沙盒执行排版与动效代码。主站不挂载浏览器资料卷，也不持有 Docker 控制套接字。
+![真实取帧与耗时，画面从河畔全景推向滤杯，冷启动总耗时 15 分 51.3 秒。](docs/images/readme/colab-trace.jpg)
 
-| 边界 | 组件职责 | 接口 |
-| --- | --- | --- |
-| Flow Browser | 在隔离浏览器中核验会员、提交任务、找回视频或音乐 | [`flow.sock`](docker/flow-browser.md) |
-| Frame | 校验请求、保存版本、管理授权与用量，让关闭页面后的任务继续运行 | [HTTP / SSE](contracts/agent/v1/IMPORT.md) |
-| Creative Runner | 在禁网、只读根文件系统的容器内执行代码。仅挂载当前工程卷，限制为 2 核、1 GB 内存。 | [`runner.sock`](scripts/creative-runner-host.mjs) |
+<details>
+<summary>展开看 Colab L4 权重复用对照与出处</summary>
+
+| L4 同卡缓存对照 | 生成耗时 | 输出核对 |
+| --- | ---: | --- |
+| 两阶段分别加载 | 476.875 秒 | 基准 MP4 |
+| 镜内复用主权重 | 374.984 秒 | 逐字节一致 |
+
+同卡同首帧同种子、权重已缓存时缩短约 102 秒（21.4%）。上方五帧任务在优化前完成，冷启动耗时仍受显卡供给与下载速度影响。[实测台账](docs/agent/audit-execution-progress.md) · [调度脚本](.agents/skills/colab-ltx-video/scripts/colab_ltx.py) · [权重策略](.agents/skills/colab-ltx-video/scripts/ltx25_remote_worker.py)
+
+</details>
+
+### 本地验证
+
+以下为独立工作树的验证记录，尚未发布到线上。剪合接续通过本地回放验证，音乐和高清下载使用了真实 Flow 账号。
+
+- **12 秒样本改镜**　用咖啡原片、公版图、免费配音、配乐和字卡剪出 12 秒成片。第 2 版只换中段 2.5 秒，两版声道采样一致，来源随画面更新。
+- **先交原片与委托剪合**　20 秒 Flow 先交两条 15 秒原片，明确委托完整成片并确认后才自动本地混剪。过程仍会调用对话模型，新增付费生成、换供应商、扩大外发与定稿均需确认。
+- **Flow 1080p 重塑**　15 秒原片原生 720p，授权内优先官方 1080p（1920 × 1080、H.264 与 AAC），每段另留 5 点预算，保留原片且旧请求仍用 720p。
+- **Flow Music 聊天与恢复**　官方 Producer 聊天请求 15 秒器乐实得 15.339 秒 48 kHz 双声道 MP3，断线后按原单找回 30.120 秒 WAV。未知单价先提示，探测超时保留暂存文件供复查，切换会话时遇到未发送的草稿会先停下。
 
 ## 快速开始
 
-本机准备 Node.js 22、npm、FFmpeg 和 ffprobe。原生依赖可能还需要 Python 3 和 C++ 构建工具。在仓库根目录运行以下命令。
+准备 Node.js 22、npm、FFmpeg 和 ffprobe（原生依赖可能还需 Python 3 与 C++ 构建工具），在根目录运行。
 
 ```sh
 npm ci
 npm run studio:build
-STUDIO_HOST=127.0.0.1 \
-STUDIO_PORT=4478 STUDIO_DEV=1 \
-npm run studio:start
+STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 STUDIO_DEV=1 npm run studio:start
 ```
 
-打开[本机工作台](http://127.0.0.1:4478/agent)。开发入口仅供本机使用。在「模型配置」里添加或编辑连接。按文本、图片、视频、配音、音乐分别挑选常用型号，再在各自的模型池里设默认。读取目录不会把账户下的全部型号加入模型池。
+打开 [本机工作台](http://127.0.0.1:4478/agent)（仅限本机访问）。在「模型配置」添加或编辑模型连接，再为文本、图片、视频、配音、音乐选常用型号并设默认。对话中可说「这次用 Gemini 4 Carbon 写片头」「后面用 Astra」或「恢复默认」（需当前连接支持），视频与配音换模仍在提案确认。代码动画与口播转写另需[创作宿主](docs/guides/deployment.md#创作宿主服务与稳定工作卷)和[离线识音](docs/guides/deployment.md#字幕转录与工程导出)。
 
-临时换文本模型可以直接说「这次用 Gemini 4 Carbon 写片头」。说「后面用 Astra」会沿用到当前对话结束，发「恢复默认」可随时换回。示例中的型号需由你的连接支持。指定视频或配音型号时，在制作提案中核对型号、费用和素材后确认。
+- **自有素材**　本地剪辑不另购新媒体，仍会调用对话模型并消耗服务器算力，新增付费生成、换供应商或扩大外发需另行确认。
+- **商业 API 与 Colab**　商业接口先显估算与上限，与实付账单分开记录。Colab 按显卡和时长计 CU。
+- **Google Flow**　视频按段读实时网页积分，先交 720p 原片（本地验证中的 1080p 每段另留 5 点）。音乐单独计点，未知单价先提示。
 
-上面的命令启动工作台。运行代码动画还需配置[创作宿主](docs/guides/deployment.md#创作宿主服务与稳定工作卷)，口播自动转写依赖[离线识音环境](docs/guides/deployment.md#字幕转录与工程导出)。
-
-| 通道 | 如何核对费用 |
-| --- | --- |
-| 自有素材剪辑与合成 | 不产生新媒体生成费用。对话模型和服务器仍有成本。 |
-| 厂商 API | 制作前显示估算与授权额度。实际账单和待对账金额分开记录。 |
-| Google Colab | 核对账号授权、模型访问权限、首帧与画幅。按显卡和运行时长消耗计算单元（CU）。 |
-| Flow 视频 | Omni 1.2 Flash 每段取满 15 秒。做 20 秒短片时，一次确认两镜的总积分，先看两条完整原片。等你说「剪」或「合并」再用原片制作成片。优先下载 Flow 提供的 1080p 高清重塑版本。 |
-| Flow Music | 音乐积分单独记录。若未标价，需核实会员与余额并明确接受未知扣点。余额差不能代替逐笔账单。 |
-
-[模型设置](docs/guides/workbench.md#默认模型与制作前确认) · [Colab 部署](docs/guides/deployment.md#google-colabltx-25可选视频通道) · [Flow 登录与维护](docker/flow-browser.md)
+[模型设置](docs/guides/workbench.md#默认模型与制作前确认) · [Colab 通道](docs/guides/deployment.md#google-colabltx-25可选视频通道) · [Flow 侧车](docker/flow-browser.md)
 
 ## 部署与验证
 
-生产部署使用 HTTPS、登录鉴权与持久卷。[发布流程](.github/workflows/ci-cd.yml)验证应用与创作镜像，在切换前检查在途任务并校验加密备份；`scripts/deploy-frame.sh` 同时支持以只读模式（`FRAME_NGINX_CHECK_ONLY=1`）核对站点的 SSE 与分片上传代理规则（不自动修改线上 `/etc/nginx`）。切换容器期间有短暂维护窗口，请先阅读[部署与恢复手册](docs/guides/deployment.md)。
+生产环境配合 HTTPS、登录鉴权、凭据主密钥与持久卷运行，详见[部署手册](docs/guides/deployment.md)。
 
-| 命令 | 检查内容 |
+| 命令 | 用途 |
 | --- | --- |
-| `npm run contracts:check` | 离线核对接口契约、样例和生成类型 |
-| `npm test` | 类型检查、Python 执行器、界面与服务端测试、生产构建 |
-| `npm run perf:frame` | 构建后在本机采样首屏、静态资源与发送耗时 |
+| `npm run contracts:check` | 核对接口契约、样例与生成类型 |
+| `npm test` | 类型检查、Python 执行器、前后端测试与构建 |
+| `npm run perf:frame` | 构建后在本机采样首屏加载和发送耗时 |
 
-[产品设计](docs/agent/product-design.md) · [界面规范](DESIGN.md) · [架构设计](docs/agent/architecture.md) · [数据模型](docs/guides/workbench.md#数据模型) · [OpenAPI](contracts/agent/v1/openapi.json) · [JSON Schema](contracts/agent/v1/contracts.schema.json)
+[工作台手册](docs/guides/workbench.md) · [产品设计](docs/agent/product-design.md) · [界面规范](DESIGN.md) · [架构设计](docs/agent/architecture.md) · [数据模型](docs/guides/workbench.md#数据模型) · [OpenAPI](contracts/agent/v1/openapi.json) · [JSON Schema](contracts/agent/v1/contracts.schema.json)
 
 ---
 
-封面、选段胶片和组件隔离图由 Google Gemini 生成。咖啡工作台截图与五帧取样来自同一条真实任务，口播选段卡截自本地演示环境。
+封面、局部换镜与进程隔离三张概念图由 Gemini App 生成，架构图与时序图为系统示意，咖啡工作台与五帧取样来自真实任务，口播选段卡截自本地演示环境。
