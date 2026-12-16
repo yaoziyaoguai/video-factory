@@ -594,13 +594,19 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     assert.deepEqual(prompts, []);
   });
 
-  it("侧车重核须回显冻结型号和参数，视频查询超时单独延长且允许显式覆盖", async t => {
+  it("侧车重核须回显冻结型号和参数，视频核价（首报与续报）及查询超时单独延长且允许显式覆盖，音乐核价保持 95s", async t => {
     const req: FlowQuoteRequest = {
       channel: "flow_video", modelId: "omni-flash-1.2", prompt: "湖面微光", outputCount: 1,
       parameters: { modelId: "omni-flash-1.2", durationSeconds: 15, resolution: "720p", aspectRatio: "16:9", audioMode: "none", outputCount: 1 },
     };
     const raw = { channel: req.channel, quoteId: "new-quote", credits: 60, unit: "flow_video_credits",
       parameters: req.parameters, outputCount: 1, observedBalance: 200, expiresAt: "2026-12-03T14:05:00Z" };
+    const musicReq: FlowQuoteRequest = {
+      channel: "flow_music", modelId: "flow-lyria", prompt: "柔和钢琴", outputCount: 1,
+      parameters: { modelId: "flow-lyria", format: "wav", outputCount: 1 },
+    };
+    const rawMusic = { channel: musicReq.channel, quoteId: "music-quote", credits: 10, unit: "flow_music_credits",
+      parameters: musicReq.parameters, outputCount: 1, observedBalance: 200, expiresAt: "2026-12-03T14:05:00Z" };
     const timeouts: number[] = [];
     let response: Record<string, unknown> = raw;
     t.mock.method(http, "request", (_options: http.RequestOptions, receive: (res: Readable) => void) =>
@@ -610,9 +616,17 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
       }));
     const socketPath = "/unused.sock";
     const client = new FlowBrowserUdsClient({ socketPath });
+    const shortClient = new FlowBrowserUdsClient({ socketPath, requestTimeoutMs: 45 });
+    const initial = () => client.quote(req, () => "2026-12-03T14:02:00.000Z");
     const renew = () => client.quote(req, () => "2026-12-03T14:02:00.000Z", "renew");
+    assert.equal((await initial()).inputDigest, flowQuoteInputDigest(req));
     assert.equal((await renew()).inputDigest, flowQuoteInputDigest(req));
-    assert.deepEqual(timeouts, [95_000]);
+    assert.equal((await shortClient.quote(req, () => "2026-12-03T14:02:00.000Z")).inputDigest, flowQuoteInputDigest(req));
+    assert.equal((await shortClient.quote(req, () => "2026-12-03T14:02:00.000Z", "renew")).inputDigest, flowQuoteInputDigest(req));
+    response = rawMusic;
+    assert.equal((await client.quote(musicReq, () => "2026-12-03T14:02:00.000Z")).inputDigest, flowQuoteInputDigest(musicReq));
+    assert.deepEqual(timeouts, [210_000, 210_000, 45, 45, 95_000]);
+    response = raw;
     for (const mismatch of [
       { parameters: undefined }, { parameters: { ...req.parameters, modelId: "other" } },
       { parameters: { ...req.parameters, durationSeconds: 8 } }, { parameters: { ...req.parameters, resolution: "1080p" } },
@@ -629,7 +643,7 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     assert.deepEqual(timeouts.slice(-3), [180_000, 321, 95_000]);
   });
 
-  it("带图 Flow 视频 createTask 按图片数有界延长默认读超时（1–3 张封顶），不改无图/源视频/音乐/核价/查询/取消与显式 requestTimeoutMs，且超时不重试", async t => {
+  it("带图 Flow 视频 createTask 按图片数有界延长默认读超时（1–3 张封顶），视频核价用 210s，不改无图/源视频/音乐/查询/取消与显式 requestTimeoutMs，且超时不重试", async t => {
     const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-img-timeout-"));
     t.after(async () => { await rm(dir, { recursive: true, force: true }); });
     const srcVideoFile = path.join(dir, "src.mp4");
@@ -751,13 +765,31 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
         imageInputs: [{ role: "reference", sha256: srcSha }],
       },
     };
-    await client.quote({
+    const videoQuoteReq: FlowQuoteRequest = {
       channel: "flow_video",
       modelId: "omni-flash-1.2",
       prompt: "参考图核价",
       parameters: response.parameters as Record<string, unknown>,
       outputCount: 1,
-    });
+    };
+    await client.quote(videoQuoteReq);
+    await client.quote(videoQuoteReq, undefined, "renew");
+    response = {
+      channel: "flow_music",
+      quoteId: "qt-music-quote",
+      credits: 10,
+      unit: "flow_music_credits",
+      outputCount: 1,
+      parameters: { modelId: "flow-lyria", format: "wav", outputCount: 1 },
+    };
+    const musicQuoteReq: FlowQuoteRequest = {
+      channel: "flow_music",
+      modelId: "flow-lyria",
+      prompt: "轻松钢琴",
+      parameters: response.parameters as Record<string, unknown>,
+      outputCount: 1,
+    };
+    await client.quote(musicQuoteReq);
     response = { attemptId: "att-timeout", state: "submitted", channel: "flow_video", unit: "flow_video_credits" };
     await client.getTask("att-timeout", "flow_video");
     await client.cancelTask("att-timeout");
@@ -772,21 +804,42 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
       95_000,  // 源视频二进制提交
       95_000,  // 音乐提交
       95_000,  // 音乐查询
-      95_000,  // 带图视频核价
+      210_000, // 带图视频首报核价
+      210_000, // 带图视频续报核价
+      95_000,  // 音乐核价保持默认
       180_000, // 视频查询
       95_000,  // 取消任务
     ]);
 
-    // 5) 显式 requestTimeoutMs 对所有带图/无图/查询/取消统一生效，不被默认延长覆盖
+    // 5) 显式 requestTimeoutMs 对所有带图/无图/核价/查询/取消统一生效，不被默认延长覆盖
     const explicitStart = timeouts.length;
     await explicitClient.createTask(baseVideoTask(undefined));
     await explicitClient.createTask(baseVideoTask([sampleImage()]));
     await explicitClient.createTask(baseVideoTask([sampleImage(), sampleImage(), sampleImage()]));
     await explicitClient.getTask("att-timeout", "flow_video");
     await explicitClient.cancelTask("att-timeout");
-    assert.deepEqual(timeouts.slice(explicitStart), [4_321, 4_321, 4_321, 4_321, 4_321]);
+    response = {
+      channel: "flow_video",
+      quoteId: "qt-explicit-video",
+      credits: 60,
+      unit: "flow_video_credits",
+      outputCount: 1,
+      parameters: videoQuoteReq.parameters,
+    };
+    await explicitClient.quote(videoQuoteReq);
+    await explicitClient.quote(videoQuoteReq, undefined, "renew");
+    response = {
+      channel: "flow_music",
+      quoteId: "qt-explicit-music",
+      credits: 10,
+      unit: "flow_music_credits",
+      outputCount: 1,
+      parameters: musicQuoteReq.parameters,
+    };
+    await explicitClient.quote(musicQuoteReq);
+    assert.deepEqual(timeouts.slice(explicitStart), [4_321, 4_321, 4_321, 4_321, 4_321, 4_321, 4_321, 4_321]);
 
-    // 6) 超时直接抛出 ETIMEDOUT 且绝不自动重试（单次 POST /tasks）
+    // 6) 超时直接失败且绝不自动重试（createTask 与显式极短视频 quote 均单次请求）
     const callsBeforeTimeout = requestCalls;
     triggerTimeout = true;
     await assert.rejects(
@@ -795,6 +848,15 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     );
     assert.equal(requestCalls, callsBeforeTimeout + 1, "UDS createTask 超时绝不自动重试");
     assert.equal(timeouts.at(-1), 275_000);
+
+    const tinyQuoteClient = new FlowBrowserUdsClient({ socketPath, requestTimeoutMs: 25 });
+    const callsBeforeQuoteTimeout = requestCalls;
+    await assert.rejects(
+      () => tinyQuoteClient.quote(videoQuoteReq),
+      /核价超时或连接中断/,
+    );
+    assert.equal(requestCalls, callsBeforeQuoteTimeout + 1, "UDS quote 超时绝不自动重试");
+    assert.equal(timeouts.at(-1), 25);
   });
 
   const longClips = new Map<string, string>();

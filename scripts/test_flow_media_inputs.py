@@ -18,6 +18,7 @@ import sys
 import tempfile
 import types
 import unittest
+from collections.abc import Sequence
 from contextlib import redirect_stdout
 from typing import Any
 from unittest import mock
@@ -29,6 +30,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import flow_browser_ui as ui  # noqa: E402
 from scripts.flow_browser_contract import (  # noqa: E402
     VIDEO_CREDIT_UNIT,
+    UiCancelRequest,
     UiDriverError,
     UiQueryRequest,
     UiQuoteRequest,
@@ -146,9 +148,12 @@ class _FakeAtspiDesktop:
         children: list[Any] | None = None,
         editable_text: bool = False,
         on_action: Any = None,
+        on_named_action: Any = None,
+        actions: tuple[str, ...] = ("click",),
         bbox: tuple[int, int, int, int] = (20, 30, 180, 36),
     ) -> Any:
         action_log = self.action_log
+        node_actions = tuple(actions)
 
         class _StateSet:
             def __init__(self, vals: list[str]) -> None:
@@ -180,15 +185,18 @@ class _FakeAtspiDesktop:
         class _ActionIface:
             def __init__(self, node_ref: Any) -> None:
                 self._node_ref = node_ref
-                self.nActions = 1
+                self.nActions = len(node_actions)
 
-            def getName(self, _idx: int) -> str:
-                return "click"
+            def getName(self, idx: int) -> str:
+                return node_actions[idx]
 
-            def doAction(self, _idx: int) -> bool:
-                action_log.append(("click", self._node_ref.name))
+            def doAction(self, idx: int) -> bool:
+                act_name = node_actions[idx]
+                action_log.append((act_name, self._node_ref.name))
                 if on_action is not None:
                     on_action()
+                if on_named_action is not None:
+                    on_named_action(act_name)
                 return True
 
         class _CompIface:
@@ -208,6 +216,10 @@ class _FakeAtspiDesktop:
                 self._states = list(states or ["enabled", "sensitive", "showing", "visible"])
                 self._attrs = dict(attrs or {})
                 self._children = list(children or [])
+                self.parent: Any = None
+                for ch in self._children:
+                    if ch is not None:
+                        ch.parent = self
 
             @property
             def childCount(self) -> int:
@@ -5702,6 +5714,1490 @@ class FlowUnboundMultiCandidateHistoryAndBackButtonTests(unittest.TestCase):
             self.assertEqual(snap_proj["address_url"], f"https://flow.google.com/project/{self.PROJECT_ID}")
             mock_detect.assert_not_called()
             mock_sub_run.assert_not_called()
+
+
+class FlowUnboundFailedCardReuseVerifyTests(unittest.TestCase):
+    """Live AT-SPI end-to-end & security-boundary tests for unbound Flow failed video tile verification."""
+
+    PROJECT_ID = "proj-failed-verify-3"
+    # 超过 512 字节也能在 prompt entry 子树内准确取文（不受 page texts 512 限制），另覆盖 298 字实测长度。
+    SHOT3_PROMPT = (
+        "Digital presenter speaking warmly in a modern sunlit studio, introducing the Frame video workflow "
+        "with subtle hand gestures and natural eye contact toward the camera, crisp 16:9 composition, soft key light, "
+        "shallow depth of field, steady medium shot, calm professional pacing throughout the 15s."
+    )
+    LONG_620_PROMPT = (
+        "Digital presenter speaking calmly in a bright architectural gallery, walking slowly past glass partitions "
+        "while describing multi-source video production with clear diction and composed posture. "
+    ) * 4
+    FAILED_AUTO_TITLE = "Digital presenter spea"
+
+    def _new_driver(self, root: pathlib.Path) -> ui.OfficialFlowUiDriver:
+        return ui.OfficialFlowUiDriver(
+            state_dir=root / "state",
+            media_root=root / "media",
+            profile="cloud-1",
+            channel_urls={
+                "flow_video": "https://flow.google.com/",
+                "flow_music": "https://www.flowmusic.app/",
+            },
+        )
+
+    def _tile_id(self, title: str, occ: int = 1) -> str:
+        return f"tile-{hashlib.sha256(title.encode('utf-8')).hexdigest()[:16]}-{occ}"
+
+    def _make_project_desktop(
+        self,
+        *,
+        prompt_to_restore: str,
+        failed_title: str = FAILED_AUTO_TITLE,
+        failed_lines: Sequence[str] = (
+            "失败",
+            "This result was blocked because it may include a prominent person. Send feedback if you think this may be an error.",
+            "我们将退还本次生成的费用。退款可能需要几分钟才会到账。",
+        ),
+        restore_chips: int = 1,
+        initial_draft_text: str = "",
+        initial_chips: int = 0,
+        reuse_actions: tuple[str, ...] = ("press", "showContextMenu"),
+        clear_actions: tuple[str, ...] = ("press", "showContextMenu"),
+        failed_position: str = "before_anchor",
+        extra_new_card_before_anchor: bool = False,
+        failed_has_thumbnail: bool = False,
+        open_dialog: bool = False,
+        open_menu: bool = False,
+        global_prompt_decoy: str | None = None,
+        on_after_reuse: Any = None,
+        include_reuse_button: bool = True,
+    ) -> tuple[_FakeAtspiDesktop, dict[str, Any]]:
+        desktop = _FakeAtspiDesktop(
+            address_url=f"https://flow.google.com/project/{self.PROJECT_ID}",
+            with_file_dialog=False,
+            doc_title="Google Flow - Tour Project",
+            frame_title="Google Flow - Tour Project - Chromium",
+            doc_bbox=(0, 80, 1280, 820),
+            frame_bbox=(0, 0, 1280, 900),
+            include_timeline=False,
+        )
+        old_titles = [f"Old project video shot {i}" for i in range(18)]
+        old_ids = [self._tile_id(t, 1) for t in old_titles]
+        state: dict[str, Any] = {
+            "draft_text": initial_draft_text,
+            "chips": initial_chips,
+            "chips_missing_image": 0,
+            "show_clear": bool(initial_draft_text or initial_chips),
+            "extra_clear_buttons": 0,
+            "hover_buttons_on_old_tile": 0,
+            "remove_slot_button": False,
+            "old_ids": old_ids,
+            "failed_card_id": self._tile_id(failed_title, 1),
+        }
+
+        def rebuild_tree() -> None:
+            def _make_reuse_cb() -> Any:
+                def _cb(act_name: str) -> None:
+                    if act_name != "press":
+                        return
+                    state["draft_text"] = prompt_to_restore
+                    state["chips"] = restore_chips
+                    state["show_clear"] = True
+                    if on_after_reuse is not None:
+                        on_after_reuse(state)
+                    rebuild_tree()
+                return _cb
+
+            def _make_clear_cb() -> Any:
+                def _cb(act_name: str) -> None:
+                    if act_name != "press":
+                        return
+                    state["draft_text"] = ""
+                    state["chips"] = 0
+                    state["show_clear"] = False
+                    rebuild_tree()
+                return _cb
+
+            card_children: list[Any] = []
+            if failed_has_thumbnail:
+                card_children.append(desktop._node("image", "生成的视频缩略图", bbox=(20, 140, 180, 100)))
+            for line in failed_lines:
+                card_children.append(desktop._node("static", line))
+            card_children.append(
+                desktop._node("link", "此处", text="此处", actions=("press", "showContextMenu"), bbox=(20, 260, 40, 20))
+            )
+            card_children.append(
+                desktop._node("button", "重试", text="", actions=("press", "showContextMenu"), bbox=(60, 260, 32, 32))
+            )
+            if include_reuse_button:
+                card_children.append(
+                    desktop._node(
+                        "button",
+                        "重复使用提示",
+                        text="\ufffc",
+                        actions=reuse_actions,
+                        on_named_action=_make_reuse_cb(),
+                        bbox=(100, 260, 32, 32),
+                    )
+                )
+            card_children.append(
+                desktop._node("button", "删除", text="", actions=("press", "showContextMenu"), bbox=(140, 260, 32, 32))
+            )
+            failed_tile = desktop._node(
+                "panel",
+                failed_title,
+                attrs={"tag": "flow-grid-tile-container"},
+                children=[desktop._node("section", children=card_children)],
+                bbox=(20, 120, 220, 200),
+            )
+            old_tiles = []
+            for i in range(16):
+                old_children: list[Any] = [
+                    desktop._node("image", "生成的视频缩略图", bbox=(260, 120 + i * 20, 180, 100))
+                ]
+                if i == 0:
+                    for hi in range(int(state["hover_buttons_on_old_tile"])):
+                        old_children.append(
+                            desktop._node(
+                                "button",
+                                "重复使用提示" if hi == 0 else f"悬停动作{hi}",
+                                text="\ufffc",
+                                actions=("press", "showContextMenu"),
+                                bbox=(300 + hi * 36, 260, 32, 32),
+                            )
+                        )
+                old_tiles.append(
+                    desktop._node(
+                        "panel",
+                        old_titles[i],
+                        attrs={"tag": "flow-grid-tile-container"},
+                        children=old_children,
+                        bbox=(260, 120 + i * 20, 220, 160),
+                    )
+                )
+            if failed_position == "before_anchor":
+                grid_tiles = [failed_tile, *old_tiles]
+                if extra_new_card_before_anchor:
+                    extra_tile = desktop._node(
+                        "panel",
+                        "Another simultaneous card",
+                        attrs={"tag": "flow-grid-tile-container"},
+                        children=[desktop._node("static", "生成中")],
+                        bbox=(20, 340, 220, 160),
+                    )
+                    grid_tiles = [failed_tile, extra_tile, *old_tiles]
+            else:
+                grid_tiles = [*old_tiles, failed_tile]
+
+            # 模拟真实 Chromium contenteditable: entry.text="\ufffc"，正文落在 child paragraph 中。
+            if state["draft_text"]:
+                entry_children = [
+                    desktop._node(
+                        "paragraph",
+                        text=state["draft_text"],
+                        states=["showing", "visible"],
+                        children=[desktop._node("static", state["draft_text"], states=["showing", "visible"])],
+                    )
+                ]
+                entry_text = "\ufffc"
+            else:
+                entry_children = []
+                entry_text = ""
+
+            prompt_entry = desktop._node(
+                "entry",
+                "请描述视频内容",
+                text=entry_text,
+                states=["enabled", "sensitive", "editable", "multi line", "showing", "visible"],
+                editable_text=True,
+                children=entry_children,
+                bbox=(300, 740, 480, 40),
+            )
+            box_children: list[Any] = []
+            for ci in range(int(state["chips"])):
+                box_children.append(
+                    desktop._node(
+                        "button",
+                        "素材",
+                        text="\ufffc\ufffc",
+                        actions=("press", "showContextMenu"),
+                        children=[
+                            desktop._node(
+                                "section",
+                                children=[desktop._node("image", "素材图片", bbox=(310 + ci * 56, 680, 50, 50))],
+                            )
+                        ],
+                        bbox=(310 + ci * 56, 680, 50, 50),
+                    )
+                )
+            for mi in range(int(state["chips_missing_image"])):
+                box_children.append(
+                    desktop._node(
+                        "button",
+                        "素材",
+                        text="\ufffc",
+                        actions=("press", "showContextMenu"),
+                        children=[],
+                        bbox=(310 + (int(state["chips"]) + mi) * 56, 680, 50, 50),
+                    )
+                )
+            if state["remove_slot_button"]:
+                box_children.append(
+                    desktop._node(
+                        "button",
+                        "移除首帧",
+                        text="移除首帧",
+                        actions=("press", "showContextMenu"),
+                        bbox=(460, 680, 80, 32),
+                    )
+                )
+            if state["show_clear"]:
+                for eci in range(1 + int(state["extra_clear_buttons"])):
+                    box_children.append(
+                        desktop._node(
+                            "button",
+                            "清除提示",
+                            text="\ufffc",
+                            actions=clear_actions,
+                            on_named_action=_make_clear_cb(),
+                            bbox=(720 + eci * 88, 680, 80, 32),
+                        )
+                    )
+            box_children.extend([
+                prompt_entry,
+                desktop._node("button", "在提示框中添加素材", actions=("press", "showContextMenu"), bbox=(310, 790, 40, 40)),
+                desktop._node("button", "开始生成", actions=("press", "showContextMenu"), bbox=(760, 790, 90, 36)),
+            ])
+            prompt_box = desktop._node(
+                "section",
+                attrs={"tag": "flow-base-prompt-box"},
+                children=[desktop._node("section", children=box_children)],
+                bbox=(280, 660, 600, 190),
+            )
+            extras: list[Any] = [
+                desktop._node("section", attrs={"tag": "cdk-virtual-scroll-viewport"}, children=grid_tiles),
+                prompt_box,
+            ]
+            if global_prompt_decoy:
+                extras.append(desktop._node("static", global_prompt_decoy, text=global_prompt_decoy))
+            if open_dialog:
+                extras.append(desktop._node("dialog", "提示弹窗", states=["enabled", "showing", "visible"]))
+            if open_menu:
+                extras.append(
+                    desktop._node(
+                        "popup menu",
+                        states=["enabled", "showing", "visible"],
+                        children=[desktop._node("menu item", "选项 A")],
+                    )
+                )
+            desktop._extra_doc_children = extras
+            desktop._rebuild()
+
+        rebuild_tree()
+        state["rebuild"] = rebuild_tree
+        return desktop, state
+
+    def _save_submitted_attempt(
+        self,
+        driver: ui.OfficialFlowUiDriver,
+        *,
+        attempt_id: str,
+        prompt: str,
+        pre_click_card_ids: list[str],
+        attached_images: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "output_count": 1,
+            "duration_seconds": 15,
+            "submitted": True,
+            "clicked_at_ns": 2_000_000_000,
+            "credits_quoted": 10,
+            "observed_balance_before": 1140,
+            "project_id": self.PROJECT_ID,
+            "expected_tile_id": ui._video_tile_id(prompt),
+            "pre_click_card_ids": list(pre_click_card_ids),
+            "pre_click_cards_observed": True,
+            "prompt_snippet": prompt.strip()[:48],
+            "task_id": None,
+            "staged_media_path": None,
+            "content_type": None,
+        }
+        if attached_images is not None:
+            meta["attached_images"] = attached_images
+        driver._save_attempt_meta(attempt_id, meta)
+        return meta
+
+    def _bind_atspi(
+        self,
+        desktop: _FakeAtspiDesktop,
+        *,
+        before_clear: Any = None,
+        on_snapshot: Any = None,
+        call_log: list[tuple[str, ...]] | None = None,
+    ) -> Any:
+        def _run(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            if call_log is not None:
+                call_log.append(tuple(args))
+            if args and args[0] == "snapshot" and on_snapshot is not None:
+                on_snapshot()
+            if args and args[0] == "clear_reused_prompt" and before_clear is not None:
+                before_clear()
+            rc, payload = desktop.run(*args)
+            if rc != 0:
+                raise ui.UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+            return payload
+        return _run
+
+    def test_unbound_prominent_person_and_generic_refund_verify_via_live_press_clear_persist_and_cancel_reuse(self) -> None:
+        """End-to-end live AT-SPI verification for prominent person (POLICY_BLOCKED, incl. >512 chars) and
+        generic refund (PROVIDER_REJECTED): exact `press` only, zero coordinate clicks, prompt-box-scoped
+        `\ufffc` draft text check, atomic persistence, clean clear, and zero-UI repeat query/cancel."""
+        cases = (
+            (
+                "prominent_person_298",
+                self.SHOT3_PROMPT,
+                (
+                    "失败",
+                    "This result was blocked because it may include a prominent person. Send feedback if you think this may be an error.",
+                    "我们将退还本次生成的费用。退款可能需要几分钟才会到账。",
+                ),
+                1,
+                "POLICY_BLOCKED",
+            ),
+            (
+                "prominent_person_over_512",
+                self.LONG_620_PROMPT,
+                (
+                    "失败",
+                    "This result was blocked because it may include a prominent person. Send feedback if you think this may be an error.",
+                    "我们将退还本次生成的费用。退款可能需要几分钟才会到账。",
+                ),
+                1,
+                "POLICY_BLOCKED",
+            ),
+            (
+                "generic_refund_provider_rejected",
+                self.SHOT3_PROMPT,
+                (
+                    "失败",
+                    "我们发现了一些异常活动。请注意，修改页面的浏览器扩展程序可能会导致问题。",
+                    "我们将退还本次生成的费用。退款可能需要几分钟才会到账。",
+                ),
+                0,
+                "PROVIDER_REJECTED",
+            ),
+        )
+        for label, prompt, lines, ref_count, expected_code in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                desktop, state = self._make_project_desktop(
+                    prompt_to_restore=prompt,
+                    failed_lines=lines,
+                    restore_chips=ref_count,
+                )
+                att_id = f"att-pos-{label}"
+                imgs = [{"role": "reference", "sha256": "a" * 64, "filename": "00_reference_aaaaaaaa.jpg"}] if ref_count else None
+                self._save_submitted_attempt(
+                    driver,
+                    attempt_id=att_id,
+                    prompt=prompt,
+                    pre_click_card_ids=state["old_ids"],
+                    attached_images=imgs,
+                )
+                params: dict[str, Any] = {"durationSeconds": 15, "outputCount": 1}
+                if ref_count:
+                    params["imageInputs"] = [{"role": "reference", "sha256": "a" * 64}]
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters=params,
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=prompt,
+                )
+                with (
+                    mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                    mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop)),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_move_mouse") as move_mouse,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual((res.state, res.code, res.task_id), ("failed", expected_code, state["failed_card_id"]))
+                self.assertIsNone(res.credits_spent)
+                self.assertIs(res.not_submitted, False)
+                # 零坐标点击，且仅对白名单按钮执行精确 press（绝不碰 showContextMenu/重试/删除/开始生成/此处）。
+                click_box.assert_not_called()
+                move_mouse.assert_not_called()
+                click_ctrl.assert_not_called()
+                self.assertEqual(desktop.action_log, [("press", "重复使用提示"), ("press", "清除提示")])
+                # 页面恢复空白，无草稿、无芯片、无清除提示。
+                rc_end, snap_end = desktop.run("snapshot")
+                self.assertEqual(rc_end, 0)
+                self.assertTrue(ui._inspect_prompt_box_state(snap_end)["is_blank"])
+                # 原子落盘核实证据，不含原始提示正文。
+                saved = driver._load_attempt_meta(att_id)
+                self.assertEqual(saved["task_id"], state["failed_card_id"])
+                vf = saved["verified_failure"]
+                self.assertEqual(vf["code"], expected_code)
+                self.assertEqual(vf["card_id"], state["failed_card_id"])
+                self.assertEqual(vf["prompt_sha256"], hashlib.sha256(prompt.strip().encode("utf-8")).hexdigest())
+                self.assertNotIn(prompt[:32], json.dumps(vf, ensure_ascii=False))
+
+                # 后续 query 与 cancel 直接复用持久化核实证据，零浏览器/AT-SPI 调用、零点击。
+                cancel_req = UiCancelRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    task_id=None,
+                    meta={},
+                )
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", side_effect=AssertionError("must not navigate")),
+                    mock.patch.object(driver, "_run_atspi", side_effect=AssertionError("must not call AT-SPI")),
+                ):
+                    q2 = driver.query(req)
+                    c1 = driver.cancel(cancel_req)
+                self.assertEqual((q2.state, q2.code, q2.task_id, q2.credits_spent), ("failed", expected_code, state["failed_card_id"], None))
+                self.assertEqual((c1.state, c1.code, c1.task_id, c1.credits_spent), ("failed", expected_code, state["failed_card_id"], None))
+
+    def test_midflight_edit_mismatch_repeat_query_and_prompt_box_scope_guards(self) -> None:
+        """Verify: (1) readback mismatch never binds, never clears unrecognized draft, and repeat query never
+        re-clicks; (2) mid-flight user edit before clear preserves edited draft/chips; (3) global text decoy
+        outside prompt box never passes verification."""
+        # 1) 回读不符 + 重复查询防再点击
+        with self.subTest(case="readback_mismatch_no_clear_no_repeat"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            desktop, state = self._make_project_desktop(prompt_to_restore="Completely unrelated other prompt text")
+            att_id = "att-mismatch"
+            self._save_submitted_attempt(
+                driver,
+                attempt_id=att_id,
+                prompt=self.SHOT3_PROMPT,
+                pre_click_card_ids=state["old_ids"],
+                attached_images=[{"role": "reference", "sha256": "a" * 64, "filename": "00_reference_aaaaaaaa.jpg"}],
+            )
+            req = UiQueryRequest(
+                attempt_id=att_id,
+                channel="flow_video",
+                unit=VIDEO_CREDIT_UNIT,
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": "a" * 64}]},
+                task_id=None,
+                output_dir=driver._media_root / att_id / "raw",
+                meta={},
+                prompt=self.SHOT3_PROMPT,
+            )
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop)),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res1 = driver.query(req)
+                # 即使外部清空草稿后再次查询，该卡已被登记在 probed_failed_card_ids，绝不二次点击。
+                state["draft_text"] = ""
+                state["chips"] = 0
+                state["show_clear"] = False
+                state["rebuild"]()
+                res2 = driver.query(req)
+            self.assertEqual((res1.state, res1.task_id), ("unknown", None))
+            self.assertEqual((res2.state, res2.task_id), ("unknown", None))
+            self.assertEqual(desktop.action_log, [("press", "重复使用提示")])
+            saved = driver._load_attempt_meta(att_id)
+            self.assertIsNone(saved["task_id"])
+            self.assertNotIn("verified_failure", saved)
+            self.assertIn(state["failed_card_id"], saved["probed_failed_card_ids"])
+
+        # 2) 核实后、清理前用户中途修改草稿或新增芯片 -> live clear_reused_prompt 必须拒绝清空用户草稿
+        for edit_kind in ("text_edited", "chip_added"):
+            with self.subTest(case=f"midflight_{edit_kind}_refuses_clear"), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                desktop, state = self._make_project_desktop(prompt_to_restore=self.SHOT3_PROMPT, restore_chips=1)
+                att_id = f"att-mid-{edit_kind}"
+                self._save_submitted_attempt(
+                    driver,
+                    attempt_id=att_id,
+                    prompt=self.SHOT3_PROMPT,
+                    pre_click_card_ids=state["old_ids"],
+                    attached_images=[{"role": "reference", "sha256": "a" * 64, "filename": "00_reference_aaaaaaaa.jpg"}],
+                )
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": "a" * 64}]},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.SHOT3_PROMPT,
+                )
+
+                def _mutate_before_clear() -> None:
+                    if edit_kind == "text_edited":
+                        state["draft_text"] = self.SHOT3_PROMPT + " user edited"
+                    else:
+                        state["chips"] = 2
+                    state["rebuild"]()
+
+                with (
+                    mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                    mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop, before_clear=_mutate_before_clear)),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+                self.assertEqual((res.state, res.code), ("failed", "POLICY_BLOCKED"))
+                self.assertEqual(desktop.action_log, [("press", "重复使用提示")])
+                # 用户修改后的草稿/芯片原样保留。
+                if edit_kind == "text_edited":
+                    self.assertTrue(state["draft_text"].endswith("user edited"))
+                else:
+                    self.assertEqual(state["chips"], 2)
+
+        # 3) 页面外部 texts 出现同句诱饵、但提示框 entry 本身未填入 -> 绝不误信全局 texts
+        with self.subTest(case="global_text_decoy_outside_prompt_box_rejected"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            desktop, state = self._make_project_desktop(
+                prompt_to_restore="",
+                restore_chips=0,
+                global_prompt_decoy=self.SHOT3_PROMPT,
+            )
+            att_id = "att-decoy"
+            self._save_submitted_attempt(
+                driver,
+                attempt_id=att_id,
+                prompt=self.SHOT3_PROMPT,
+                pre_click_card_ids=state["old_ids"],
+            )
+            req = UiQueryRequest(
+                attempt_id=att_id,
+                channel="flow_video",
+                unit=VIDEO_CREDIT_UNIT,
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "outputCount": 1},
+                task_id=None,
+                output_dir=driver._media_root / att_id / "raw",
+                meta={},
+                prompt=self.SHOT3_PROMPT,
+            )
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop)),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res = driver.query(req)
+            self.assertEqual((res.state, res.task_id), ("unknown", None))
+            self.assertEqual(desktop.action_log, [("press", "重复使用提示")])
+
+    def test_negative_gates_reject_load_error_ambiguity_draft_dialog_non_press_and_fuzzy_blocked(self) -> None:
+        """All unsafe / ambiguous / transient / fuzzy-wording states must remain unknown with zero actions."""
+        # 模糊 "blocked" 普通提示或仅标题含词不得误判
+        self.assertIsNone(ui._classify_failure_code(["A wooden gate blocked by snow in winter"]))
+        self.assertIsNone(
+            ui._classify_strong_failed_grid_tile(
+                {
+                    "is_grid_tile": True,
+                    "video_thumbnail": False,
+                    "name": "Failed experiment blocked by storm",
+                    "texts": ["Failed experiment blocked by storm"],
+                }
+            )
+        )
+        self.assertIsNone(
+            ui._classify_strong_failed_grid_tile(
+                {
+                    "is_grid_tile": True,
+                    "video_thumbnail": False,
+                    "name": self.FAILED_AUTO_TITLE,
+                    "texts": [self.FAILED_AUTO_TITLE, "失败", "视频加载失败。", "我们将退还本次生成的费用。"],
+                }
+            )
+        )
+
+        blocked_cases: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("existing_draft", {"initial_draft_text": "用户正在写草稿"}),
+            ("existing_chip", {"initial_chips": 1}),
+            ("open_dialog", {"open_dialog": True}),
+            ("open_menu", {"open_menu": True}),
+            ("after_old_anchor", {"failed_position": "after_anchor"}),
+            ("two_new_cards_ambiguous", {"extra_new_card_before_anchor": True}),
+            ("has_video_thumbnail", {"failed_has_thumbnail": True}),
+            ("transient_load_error", {"failed_lines": ("视频加载失败。", "重试")}),
+            ("in_progress_tile", {"failed_lines": ("失败", "生成中", "我们将退还本次生成的费用。")}),
+            ("weak_failed_no_refund_or_policy", {"failed_lines": ("失败",)}),
+            ("no_exact_press_action", {"reuse_actions": ("showContextMenu",)}),
+            ("missing_reuse_button", {"include_reuse_button": False}),
+        )
+        for label, kwargs in blocked_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                desktop, state = self._make_project_desktop(prompt_to_restore=self.SHOT3_PROMPT, **kwargs)
+                att_id = f"att-neg-{label}"
+                self._save_submitted_attempt(
+                    driver,
+                    attempt_id=att_id,
+                    prompt=self.SHOT3_PROMPT,
+                    pre_click_card_ids=state["old_ids"],
+                )
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.SHOT3_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                    mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop)),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_move_mouse") as move_mouse,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    if label == "has_video_thumbnail":
+                        rc_th, snap_th = desktop.run("snapshot")
+                        self.assertEqual(rc_th, 0)
+                        self.assertIsNone(ui._classify_strong_failed_grid_tile(snap_th["cards"][0]))
+                        meta_th = driver._load_attempt_meta(att_id)
+                        failed_st, _ = driver._verify_unbound_failed_video_card(req, snap_th, meta_th)
+                        self.assertIsNone(failed_st)
+                        res = ui.UiTaskResult(state="unknown", task_id=None, not_submitted=False)
+                    else:
+                        res = driver.query(req)
+
+                self.assertEqual((res.state, res.task_id), ("unknown", None))
+                self.assertEqual(desktop.action_log, [])
+                click_box.assert_not_called()
+                move_mouse.assert_not_called()
+                click_ctrl.assert_not_called()
+                saved = driver._load_attempt_meta(att_id)
+                self.assertIsNone(saved["task_id"])
+                self.assertNotIn("verified_failure", saved)
+                self.assertNotIn("probed_failed_card_ids", saved)
+
+    def test_same_auto_title_precedent_top_failed_tile_2_with_hovered_old_d2_and_strict_negative_guards(self) -> None:
+        """Exact production case: H (#0 failed tile-<hash>-2) shares the same 33-char Flow auto-title as
+        earlier succeeded D2 (#1 tile-<hash>-1, video_thumbnail=True) whose hovered '重复使用提示' button is
+        also visible on page (2 visible buttons total, 5-level ancestor nesting, 1st blank entry '可编辑文本'
+        single-line + 2nd '请描述视频内容' multi-line). Must verify H via exact press, never touch D2, persist
+        tile-<hash>-2 for query & cancel, keep success download guard unchanged, and reject unsafe same-title cases."""
+        def _build_same_title_desktop(
+            *,
+            d2_has_thumbnail: bool = True,
+            d2_failed: bool = False,
+            d2_visible: bool = True,
+            d2_hovered_reuse: bool = True,
+            h_is_video_success: bool = False,
+            prompt_to_restore: str = self.SHOT3_PROMPT,
+        ) -> tuple[_FakeAtspiDesktop, dict[str, Any]]:
+            desktop = _FakeAtspiDesktop(
+                address_url=f"https://flow.google.com/project/{self.PROJECT_ID}",
+                with_file_dialog=False,
+                doc_title="Google Flow - Tour Project",
+                frame_title="Google Flow - Tour Project - Chromium",
+                doc_bbox=(0, 80, 1280, 820),
+                frame_bbox=(0, 0, 1280, 900),
+                include_timeline=False,
+            )
+            title = self.FAILED_AUTO_TITLE
+            d2_id = self._tile_id(title, 1)
+            h_id = self._tile_id(title, 2)
+            other_old_titles = [f"Old project shot {i}" for i in range(17)]
+            pre_18_ids = [d2_id, *[self._tile_id(t, 1) for t in other_old_titles]]
+            state: dict[str, Any] = {
+                "draft_text": "",
+                "chips": 0,
+                "show_clear": False,
+                "d2_pressed": False,
+                "pre_18_ids": pre_18_ids,
+                "d2_id": d2_id,
+                "h_id": h_id,
+                "d2_reuse_idx": None,
+            }
+
+            def rebuild() -> None:
+                def _h_reuse_cb(act_name: str) -> None:
+                    if act_name != "press":
+                        return
+                    state["draft_text"] = prompt_to_restore
+                    state["chips"] = 1
+                    state["show_clear"] = True
+                    rebuild()
+
+                def _d2_reuse_cb(act_name: str) -> None:
+                    state["d2_pressed"] = True
+
+                def _clear_cb(act_name: str) -> None:
+                    if act_name != "press":
+                        return
+                    state["draft_text"] = ""
+                    state["chips"] = 0
+                    state["show_clear"] = False
+                    rebuild()
+
+                if h_is_video_success:
+                    h_inner = [desktop._node("image", "生成的视频缩略图", bbox=(20, 140, 180, 100))]
+                else:
+                    # 5 层祖先嵌套（与真实线上 AT-SPI 层级一致）：flow-grid-tile-container -> 4x section -> button
+                    h_btns = [
+                        desktop._node("link", "此处", text="此处", actions=("press", "showContextMenu"), bbox=(20, 260, 40, 20)),
+                        desktop._node("button", "重试", text="", actions=("press", "showContextMenu"), bbox=(60, 260, 32, 32)),
+                        desktop._node(
+                            "button",
+                            "重复使用提示",
+                            text="\ufffc",
+                            actions=("press", "showContextMenu"),
+                            on_named_action=_h_reuse_cb,
+                            bbox=(100, 260, 32, 32),
+                        ),
+                        desktop._node("button", "删除", text="", actions=("press", "showContextMenu"), bbox=(140, 260, 32, 32)),
+                    ]
+                    h_inner = [
+                        desktop._node(
+                            "section",
+                            children=[
+                                desktop._node(
+                                    "section",
+                                    children=[
+                                        desktop._node("static", "失败"),
+                                        desktop._node(
+                                            "static",
+                                            "This result was blocked because it may include a prominent person. Send feedback if you think this may be an error.",
+                                        ),
+                                        desktop._node("static", "我们将退还本次生成的费用。退款可能需要几分钟才会到账。"),
+                                        desktop._node(
+                                            "section",
+                                            children=[desktop._node("section", children=h_btns)],
+                                        ),
+                                    ],
+                                )
+                            ],
+                        )
+                    ]
+                h_tile = desktop._node(
+                    "panel",
+                    title,
+                    attrs={"tag": "flow-grid-tile-container"},
+                    children=h_inner,
+                    bbox=(20, 120, 220, 200),
+                )
+
+                d2_children: list[Any] = []
+                if d2_has_thumbnail:
+                    d2_children.append(desktop._node("image", "生成的视频缩略图", bbox=(260, 140, 180, 100)))
+                if d2_failed:
+                    d2_children.extend([
+                        desktop._node("static", "失败"),
+                        desktop._node("static", "我们将退还本次生成的费用。退款可能需要几分钟才会到账。"),
+                    ])
+                if d2_hovered_reuse:
+                    d2_children.append(
+                        desktop._node(
+                            "button",
+                            "重复使用提示",
+                            text="\ufffc",
+                            actions=("press", "showContextMenu"),
+                            on_named_action=_d2_reuse_cb,
+                            bbox=(300, 260, 32, 32),
+                        )
+                    )
+                d2_tile = desktop._node(
+                    "panel",
+                    title,
+                    attrs={"tag": "flow-grid-tile-container"},
+                    children=[desktop._node("section", children=d2_children)],
+                    bbox=(260, 120, 220, 200),
+                )
+
+                other_tiles = [
+                    desktop._node(
+                        "panel",
+                        other_old_titles[i],
+                        attrs={"tag": "flow-grid-tile-container"},
+                        children=[desktop._node("image", "生成的视频缩略图", bbox=(500, 120 + i * 20, 180, 100))],
+                        bbox=(500, 120 + i * 20, 220, 160),
+                    )
+                    for i in range(15 if d2_visible else 16)
+                ]
+                grid_tiles = [h_tile, d2_tile, *other_tiles] if d2_visible else [h_tile, *other_tiles]
+
+                # 真实线上两个空白 entry：第 1 个为顶部单行「可编辑文本」，第 2 个为提示框内 multi line「请描述视频内容」。
+                header_title_entry = desktop._node(
+                    "entry",
+                    "可编辑文本",
+                    text="",
+                    states=["enabled", "sensitive", "editable", "single line", "showing", "visible"],
+                    editable_text=True,
+                    bbox=(120, 90, 200, 28),
+                )
+                if state["draft_text"]:
+                    entry_children = [
+                        desktop._node(
+                            "paragraph",
+                            text=state["draft_text"],
+                            states=["showing", "visible"],
+                            children=[desktop._node("static", state["draft_text"], states=["showing", "visible"])],
+                        )
+                    ]
+                    entry_text = "\ufffc"
+                else:
+                    entry_children = []
+                    entry_text = ""
+                prompt_entry = desktop._node(
+                    "entry",
+                    "请描述视频内容",
+                    text=entry_text,
+                    states=["enabled", "sensitive", "editable", "multi line", "showing", "visible"],
+                    editable_text=True,
+                    children=entry_children,
+                    bbox=(300, 740, 480, 40),
+                )
+                box_children: list[Any] = []
+                for ci in range(int(state["chips"])):
+                    box_children.append(
+                        desktop._node(
+                            "button",
+                            "素材",
+                            text="\ufffc\ufffc",
+                            actions=("press", "showContextMenu"),
+                            children=[desktop._node("section", children=[desktop._node("image", "素材图片", bbox=(310 + ci * 56, 680, 50, 50))])],
+                            bbox=(310 + ci * 56, 680, 50, 50),
+                        )
+                    )
+                if state["show_clear"]:
+                    box_children.append(
+                        desktop._node(
+                            "button",
+                            "清除提示",
+                            text="\ufffc",
+                            actions=("press", "showContextMenu"),
+                            on_named_action=_clear_cb,
+                            bbox=(720, 680, 80, 32),
+                        )
+                    )
+                box_children.extend([
+                    prompt_entry,
+                    desktop._node("button", "开始生成", actions=("press", "showContextMenu"), bbox=(760, 790, 90, 36)),
+                ])
+                prompt_box = desktop._node(
+                    "section",
+                    attrs={"tag": "flow-base-prompt-box"},
+                    children=[desktop._node("section", children=box_children)],
+                    bbox=(280, 660, 600, 190),
+                )
+                desktop._extra_doc_children = [
+                    header_title_entry,
+                    desktop._node("section", attrs={"tag": "cdk-virtual-scroll-viewport"}, children=grid_tiles),
+                    prompt_box,
+                ]
+                desktop._rebuild()
+
+            rebuild()
+            return desktop, state
+
+        # 1) 线上实证正例：H (#0 tile-<hash>-2) + 同标题已成功 D2 (#1 tile-<hash>-1 且悬停出现第 2 个「重复使用提示」)
+        with self.subTest(case="live_h_tile2_with_d2_tile1_and_two_reuse_buttons"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            desktop, state = _build_same_title_desktop()
+            rc_pre, snap_pre = desktop.run("snapshot")
+            self.assertEqual(rc_pre, 0)
+            self.assertEqual(len(snap_pre["cards"]), 17)
+            self.assertEqual(snap_pre["cards"][0]["card_id"], state["h_id"])
+            self.assertEqual(snap_pre["cards"][1]["card_id"], state["d2_id"])
+            # 确认全页可见 2 个「重复使用提示」按钮（H 与悬停的 D2 各 1 个）
+            reuse_all = [c for c in snap_pre["controls"] if c.get("name") == "重复使用提示"]
+            self.assertEqual(len(reuse_all), 2)
+            d2_reuse_idx = [i for i in snap_pre["cards"][1]["control_indices"] if snap_pre["controls"][i]["name"] == "重复使用提示"][0]
+
+            # AT-SPI 侧若传入 D2 的按钮索引必须直接拒绝，绝不触碰 D2
+            rc_wrong, wrong_res = desktop.run(
+                "reuse_failed_card_prompt",
+                self.PROJECT_ID,
+                state["h_id"],
+                self.FAILED_AUTO_TITLE,
+                str(d2_reuse_idx),
+                "重复使用提示",
+            )
+            self.assertEqual(rc_wrong, 0)
+            self.assertFalse(wrong_res["do_action"])
+            self.assertFalse(wrong_res["action_attempted"])
+            self.assertFalse(state["d2_pressed"])
+
+            att_id = "att-h-tile2"
+            self._save_submitted_attempt(
+                driver,
+                attempt_id=att_id,
+                prompt=self.SHOT3_PROMPT,
+                pre_click_card_ids=state["pre_18_ids"],
+                attached_images=[{"role": "reference", "sha256": "b" * 64, "filename": "00_reference_bbbbbbbb.jpg"}],
+            )
+            req = UiQueryRequest(
+                attempt_id=att_id,
+                channel="flow_video",
+                unit=VIDEO_CREDIT_UNIT,
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": "b" * 64}]},
+                task_id=None,
+                output_dir=driver._media_root / att_id / "raw",
+                meta={},
+                prompt=self.SHOT3_PROMPT,
+            )
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop)),
+                mock.patch.object(driver, "_click_bbox") as click_box,
+                mock.patch.object(driver, "_move_mouse") as move_mouse,
+                mock.patch.object(driver, "_click_control") as click_ctrl,
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res = driver.query(req)
+
+            self.assertEqual((res.state, res.code, res.task_id), ("failed", "POLICY_BLOCKED", state["h_id"]))
+            self.assertIsNone(res.credits_spent)
+            self.assertFalse(state["d2_pressed"])
+            self.assertEqual(desktop.action_log, [("press", "重复使用提示"), ("press", "清除提示")])
+            click_box.assert_not_called()
+            move_mouse.assert_not_called()
+            click_ctrl.assert_not_called()
+            # 落盘允许 tile-<hash>-2，且后续 query 与 cancel 直接复用不触碰浏览器
+            saved = driver._load_attempt_meta(att_id)
+            self.assertEqual(saved["task_id"], state["h_id"])
+            self.assertEqual(saved["verified_failure"]["card_id"], state["h_id"])
+            with (
+                mock.patch.object(driver, "_navigate_to_channel", side_effect=AssertionError("must not navigate")),
+                mock.patch.object(driver, "_run_atspi", side_effect=AssertionError("must not call AT-SPI")),
+            ):
+                q2 = driver.query(req)
+                c1 = driver.cancel(
+                    UiCancelRequest(attempt_id=att_id, channel="flow_video", unit=VIDEO_CREDIT_UNIT, task_id=None, meta={})
+                )
+            self.assertEqual((q2.state, q2.code, q2.task_id), ("failed", "POLICY_BLOCKED", state["h_id"]))
+            self.assertEqual((c1.state, c1.code, c1.task_id), ("failed", "POLICY_BLOCKED", state["h_id"]))
+
+        # 2) 同标题安全负例：旧同名卡失败/无缩略图/不在可见网格、同原始提示词冲突、以及成功下载分支保持严格拒绝
+        neg_same_title = (
+            ("older_d2_also_failed", {"d2_failed": True, "d2_has_thumbnail": True}, False),
+            ("older_d2_missing_thumbnail", {"d2_has_thumbnail": False}, False),
+            ("older_d2_scrolled_off_grid", {"d2_visible": False}, False),
+            ("same_original_prompt_in_pre", {}, True),
+            ("success_video_same_title_still_blocked", {"h_is_video_success": True}, False),
+        )
+        for label, build_kw, poison_expected_in_pre in neg_same_title:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                desktop, state = _build_same_title_desktop(**build_kw)
+                pre_ids = list(state["pre_18_ids"])
+                if poison_expected_in_pre:
+                    pre_ids.append(ui._video_tile_id(self.SHOT3_PROMPT))
+                att_id = f"att-same-neg-{label}"
+                self._save_submitted_attempt(
+                    driver,
+                    attempt_id=att_id,
+                    prompt=self.SHOT3_PROMPT,
+                    pre_click_card_ids=pre_ids,
+                )
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.SHOT3_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                    mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop)),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_move_mouse") as move_mouse,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+                self.assertEqual((res.state, res.task_id), ("unknown", None))
+                self.assertEqual(desktop.action_log, [])
+                self.assertFalse(state["d2_pressed"])
+                click_box.assert_not_called()
+                move_mouse.assert_not_called()
+                click_ctrl.assert_not_called()
+
+    def test_wait_loop_waits_for_delayed_chip_image_and_stable_no_chip_window(self) -> None:
+        """① Wait loop must not short-circuit on `bool(got_clears)`: waits when prompt arrives before
+        chip/child image; if Flow truly omits chip backfill, accepts only after full wait window & stability."""
+        # 1) 正文与“清除提示”先到、素材按钮随后挂载但子图未就绪、第 3 帧子图就绪 -> 不得提前短路，须等到 1 个完整芯片后再核实与清理
+        with self.subTest(case="prompt_first_chip_child_image_later"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            post_reuse_polls = {"n": 0, "reused": False}
+
+            def _after_reuse(st: dict[str, Any]) -> None:
+                # 刚点完复用：正文和“清除提示”立即到位，但素材芯片尚未渲染
+                st["chips"] = 0
+                st["chips_missing_image"] = 0
+                post_reuse_polls["reused"] = True
+
+            desktop, state = self._make_project_desktop(
+                prompt_to_restore=self.SHOT3_PROMPT,
+                restore_chips=0,
+                on_after_reuse=_after_reuse,
+            )
+
+            def _step_snapshot() -> None:
+                if not post_reuse_polls["reused"]:
+                    return
+                post_reuse_polls["n"] += 1
+                if post_reuse_polls["n"] == 1:
+                    # 帧 1：正文精确 + 唯一清除提示，但 chip_count=0（旧版 or bool(got_clears) 会在此误短路）
+                    return
+                if post_reuse_polls["n"] == 2:
+                    # 帧 2：素材按钮出现但子图“素材图片”尚未挂载（chip_named_count=1 != chip_count=0）
+                    state["chips"] = 0
+                    state["chips_missing_image"] = 1
+                    state["rebuild"]()
+                    return
+                if post_reuse_polls["n"] == 3:
+                    # 帧 3：子图“素材图片”挂载完成（chip_named_count=1 == chip_count=1 == expected_max_chips）
+                    state["chips"] = 1
+                    state["chips_missing_image"] = 0
+                    state["rebuild"]()
+
+            att_id = "att-wait-delayed-chip"
+            self._save_submitted_attempt(
+                driver,
+                attempt_id=att_id,
+                prompt=self.SHOT3_PROMPT,
+                pre_click_card_ids=state["old_ids"],
+                attached_images=[{"role": "reference", "sha256": "a" * 64, "filename": "00_reference_aaaaaaaa.jpg"}],
+            )
+            req = UiQueryRequest(
+                attempt_id=att_id,
+                channel="flow_video",
+                unit=VIDEO_CREDIT_UNIT,
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": "a" * 64}]},
+                task_id=None,
+                output_dir=driver._media_root / att_id / "raw",
+                meta={},
+                prompt=self.SHOT3_PROMPT,
+            )
+            calls: list[tuple[str, ...]] = []
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(
+                    driver,
+                    "_run_atspi",
+                    side_effect=self._bind_atspi(desktop, on_snapshot=_step_snapshot, call_log=calls),
+                ),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res = driver.query(req)
+
+            self.assertEqual((res.state, res.code, res.task_id), ("failed", "POLICY_BLOCKED", state["failed_card_id"]))
+            self.assertGreaterEqual(post_reuse_polls["n"], 3)
+            clear_calls = [c for c in calls if c and c[0] == "clear_reused_prompt"]
+            self.assertEqual(len(clear_calls), 1)
+            # 确认 clear_reused_prompt 传入的是等到子图挂载后的 1 个芯片，而非帧 1 的 0
+            self.assertEqual(clear_calls[0][3], "1")
+            self.assertEqual(desktop.action_log, [("press", "重复使用提示"), ("press", "清除提示")])
+            rc_end, snap_end = desktop.run("snapshot")
+            self.assertEqual(rc_end, 0)
+            self.assertTrue(ui._inspect_prompt_box_state(snap_end)["is_blank"])
+
+        # 2) 官方确未回填芯片：必须完整等待窗口且持续稳定后再落盘并按 0 芯片清理
+        with self.subTest(case="official_no_chip_backfill_waits_full_window_and_stabilizes"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            desktop, state = self._make_project_desktop(prompt_to_restore=self.SHOT3_PROMPT, restore_chips=0)
+            att_id = "att-wait-no-chip-stable"
+            self._save_submitted_attempt(
+                driver,
+                attempt_id=att_id,
+                prompt=self.SHOT3_PROMPT,
+                pre_click_card_ids=state["old_ids"],
+                attached_images=[{"role": "reference", "sha256": "a" * 64, "filename": "00_reference_aaaaaaaa.jpg"}],
+            )
+            req = UiQueryRequest(
+                attempt_id=att_id,
+                channel="flow_video",
+                unit=VIDEO_CREDIT_UNIT,
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": "a" * 64}]},
+                task_id=None,
+                output_dir=driver._media_root / att_id / "raw",
+                meta={},
+                prompt=self.SHOT3_PROMPT,
+            )
+            clock = {"t": 100.0}
+            slept: list[float] = []
+            calls2: list[tuple[str, ...]] = []
+
+            def _fake_sleep(dt: float) -> None:
+                slept.append(dt)
+                clock["t"] += dt
+
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop, call_log=calls2)),
+                mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock["t"]),
+                mock.patch.object(ui.time, "sleep", side_effect=_fake_sleep),
+            ):
+                res = driver.query(req)
+
+            self.assertEqual((res.state, res.code, res.task_id), ("failed", "POLICY_BLOCKED", state["failed_card_id"]))
+            # 确认未提前短路：至少等满 3.0s 等待窗口
+            self.assertGreaterEqual(sum(slept), 3.0)
+            clear_calls2 = [c for c in calls2 if c and c[0] == "clear_reused_prompt"]
+            self.assertEqual(len(clear_calls2), 1)
+            self.assertEqual(clear_calls2[0][3], "0")
+            self.assertEqual(desktop.action_log, [("press", "重复使用提示"), ("press", "清除提示")])
+            rc_end, snap_end = desktop.run("snapshot")
+            self.assertEqual(rc_end, 0)
+            self.assertTrue(ui._inspect_prompt_box_state(snap_end)["is_blank"])
+
+        # 3) 临近超时最后一帧才刚出现 0 芯片正文（未满稳定帧与持续时间）-> 保守不采信也不清理
+        with self.subTest(case="late_partial_arrival_before_deadline_not_stable_rejected"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            clock = {"t": 200.0}
+            reused_flag = {"on": False}
+
+            def _after_reuse_empty(st: dict[str, Any]) -> None:
+                st["draft_text"] = ""
+                st["chips"] = 0
+                st["show_clear"] = False
+                reused_flag["on"] = True
+
+            desktop, state = self._make_project_desktop(
+                prompt_to_restore=self.SHOT3_PROMPT,
+                restore_chips=0,
+                on_after_reuse=_after_reuse_empty,
+            )
+
+            def _late_snapshot() -> None:
+                # 直到 203.0s 临界点才首次把 0 芯片正文塞进输入框，仅 1 帧，无稳定窗口
+                if reused_flag["on"] and clock["t"] >= 203.0 and not state["draft_text"]:
+                    state["draft_text"] = self.SHOT3_PROMPT
+                    state["show_clear"] = True
+                    state["rebuild"]()
+
+            att_id = "att-wait-late-unstable"
+            self._save_submitted_attempt(
+                driver,
+                attempt_id=att_id,
+                prompt=self.SHOT3_PROMPT,
+                pre_click_card_ids=state["old_ids"],
+                attached_images=[{"role": "reference", "sha256": "a" * 64, "filename": "00_reference_aaaaaaaa.jpg"}],
+            )
+            req = UiQueryRequest(
+                attempt_id=att_id,
+                channel="flow_video",
+                unit=VIDEO_CREDIT_UNIT,
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": "a" * 64}]},
+                task_id=None,
+                output_dir=driver._media_root / att_id / "raw",
+                meta={},
+                prompt=self.SHOT3_PROMPT,
+            )
+
+            def _fake_sleep2(dt: float) -> None:
+                clock["t"] += dt
+
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop, on_snapshot=_late_snapshot)),
+                mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock["t"]),
+                mock.patch.object(ui.time, "sleep", side_effect=_fake_sleep2),
+            ):
+                res = driver.query(req)
+
+            self.assertEqual((res.state, res.task_id), ("unknown", None))
+            self.assertEqual(desktop.action_log, [("press", "重复使用提示")])
+            self.assertNotIn("verified_failure", driver._load_attempt_meta(att_id))
+
+    def test_clear_reused_prompt_handles_cross_frame_index_drift_and_rejects_ambiguous_or_dirty(self) -> None:
+        """② `clear_reused_prompt` resolves unique `clear_indices` in the live frame without stale global
+        index: hover button add/remove above prompt box still verifies & clears, while multiple clear buttons,
+        different draft, or unexpected remove-slot buttons are strictly rejected."""
+        # 1) 上方旧卡悬停按钮增加（全局下标上移）或减少（全局下标下移）-> 仍能同帧精确核实并清空恢复空白
+        for drift_case, initial_hover, mutated_hover in (
+            ("hover_added_index_shifts_up", 0, 2),
+            ("hover_removed_index_shifts_down", 2, 0),
+        ):
+            with self.subTest(case=drift_case), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                desktop, state = self._make_project_desktop(prompt_to_restore=self.SHOT3_PROMPT, restore_chips=1)
+                state["hover_buttons_on_old_tile"] = initial_hover
+                state["rebuild"]()
+                att_id = f"att-drift-{drift_case}"
+                self._save_submitted_attempt(
+                    driver,
+                    attempt_id=att_id,
+                    prompt=self.SHOT3_PROMPT,
+                    pre_click_card_ids=state["old_ids"],
+                    attached_images=[{"role": "reference", "sha256": "a" * 64, "filename": "00_reference_aaaaaaaa.jpg"}],
+                )
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": "a" * 64}]},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.SHOT3_PROMPT,
+                )
+                observed_indices: dict[str, int] = {}
+
+                def _drift_before_clear(m_hover: int = mutated_hover) -> None:
+                    rc_pre, snap_pre = desktop.run("snapshot")
+                    self.assertEqual(rc_pre, 0)
+                    clear_pre = ui._inspect_prompt_box_state(snap_pre)["clear_buttons"]
+                    self.assertEqual(len(clear_pre), 1)
+                    observed_indices["before"] = int(clear_pre[0]["index"])
+                    state["hover_buttons_on_old_tile"] = m_hover
+                    state["rebuild"]()
+                    rc_post, snap_post = desktop.run("snapshot")
+                    self.assertEqual(rc_post, 0)
+                    clear_post = ui._inspect_prompt_box_state(snap_post)["clear_buttons"]
+                    self.assertEqual(len(clear_post), 1)
+                    observed_indices["after"] = int(clear_post[0]["index"])
+
+                with (
+                    mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                    mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop, before_clear=_drift_before_clear)),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual((res.state, res.code, res.task_id), ("failed", "POLICY_BLOCKED", state["failed_card_id"]))
+                self.assertNotEqual(observed_indices["before"], observed_indices["after"])
+                self.assertEqual(desktop.action_log, [("press", "重复使用提示"), ("press", "清除提示")])
+                rc_end, snap_end = desktop.run("snapshot")
+                self.assertEqual(rc_end, 0)
+                self.assertTrue(ui._inspect_prompt_box_state(snap_end)["is_blank"])
+
+        # 2) 多个清除提示按钮 / 不同草稿 / 出现移除槽位按钮 -> 同帧 clear_reused_prompt 严格拒绝、零点击
+        for guard_case in ("duplicate_clear_buttons", "different_draft", "remove_slot_appeared"):
+            with self.subTest(case=guard_case), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                desktop, state = self._make_project_desktop(prompt_to_restore=self.SHOT3_PROMPT, restore_chips=1)
+                att_id = f"att-clear-guard-{guard_case}"
+                self._save_submitted_attempt(
+                    driver,
+                    attempt_id=att_id,
+                    prompt=self.SHOT3_PROMPT,
+                    pre_click_card_ids=state["old_ids"],
+                    attached_images=[{"role": "reference", "sha256": "a" * 64, "filename": "00_reference_aaaaaaaa.jpg"}],
+                )
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": "a" * 64}]},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.SHOT3_PROMPT,
+                )
+
+                def _poison_before_clear(kind: str = guard_case) -> None:
+                    if kind == "duplicate_clear_buttons":
+                        state["extra_clear_buttons"] = 1
+                    elif kind == "different_draft":
+                        state["draft_text"] = "User replaced prompt before clear"
+                    elif kind == "remove_slot_appeared":
+                        state["remove_slot_button"] = True
+                    state["rebuild"]()
+
+                with (
+                    mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                    mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop, before_clear=_poison_before_clear)),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual((res.state, res.code), ("failed", "POLICY_BLOCKED"))
+                # 只按过“重复使用提示”，绝不按“清除提示”
+                self.assertEqual(desktop.action_log, [("press", "重复使用提示")])
+                self.assertNotEqual(state["draft_text"], "")
+
+    def test_pre_reuse_excludes_edit_extend_frame_slots_and_unsupported_inputs_while_allowing_reference(self) -> None:
+        """③ Before clicking reuse, strictly exclude edit/extend, first_frame/last_frame, legacy flags,
+        and mismatched/unsupported media inputs (zero clicks); normal reference-image attempts still match."""
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        neg_cases: tuple[tuple[str, dict[str, Any], dict[str, Any]], ...] = (
+            (
+                "video_mode_edit_params_and_meta",
+                {"durationSeconds": 10, "outputCount": 1, "videoMode": "edit", "sourceVideoSha256": sha_a},
+                {"duration_seconds": 10, "video_mode": "edit", "source_video_sha256": sha_a, "source_duration_ms": 10_000},
+            ),
+            (
+                "video_mode_extend_meta_only",
+                {"durationSeconds": 15, "outputCount": 1},
+                {"video_mode": "extend", "source_video_sha256": sha_b, "source_duration_ms": 15_000},
+            ),
+            (
+                "first_frame_only",
+                {"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "first_frame", "sha256": sha_a}]},
+                {"attached_images": [{"role": "first_frame", "sha256": sha_a, "filename": "00_first_frame_aaaaaaaa.jpg"}]},
+            ),
+            (
+                "first_and_last_frame",
+                {
+                    "durationSeconds": 15,
+                    "outputCount": 1,
+                    "imageInputs": [
+                        {"role": "first_frame", "sha256": sha_a},
+                        {"role": "last_frame", "sha256": sha_b},
+                    ],
+                },
+                {
+                    "attached_images": [
+                        {"role": "first_frame", "sha256": sha_a, "filename": "00_first_frame_aaaaaaaa.jpg"},
+                        {"role": "last_frame", "sha256": sha_b, "filename": "01_last_frame_bbbbbbbb.jpg"},
+                    ],
+                },
+            ),
+            (
+                "first_frame_in_meta_only",
+                {"durationSeconds": 15, "outputCount": 1},
+                {"attached_images": [{"role": "first_frame", "sha256": sha_a, "filename": "00_first_frame_aaaaaaaa.jpg"}]},
+            ),
+            (
+                "legacy_has_first_frame_flag",
+                {"durationSeconds": 15, "outputCount": 1, "hasFirstFrame": True},
+                {},
+            ),
+            (
+                "legacy_reference_image_count_flag",
+                {"durationSeconds": 15, "outputCount": 1, "referenceImageCount": 1},
+                {},
+            ),
+            (
+                "unsupported_image_role",
+                {"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "style", "sha256": sha_a}]},
+                {},
+            ),
+            (
+                "req_reference_missing_meta_attached_images",
+                {"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": sha_a}]},
+                {},
+            ),
+            (
+                "meta_reference_sha_mismatch",
+                {"durationSeconds": 15, "outputCount": 1, "imageInputs": [{"role": "reference", "sha256": sha_a}]},
+                {"attached_images": [{"role": "reference", "sha256": sha_b, "filename": "00_reference_bbbbbbbb.jpg"}]},
+            ),
+        )
+        for label, params, meta_extra in neg_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                desktop, state = self._make_project_desktop(prompt_to_restore=self.SHOT3_PROMPT, restore_chips=1)
+                att_id = f"att-excl-{label}"
+                meta = self._save_submitted_attempt(
+                    driver,
+                    attempt_id=att_id,
+                    prompt=self.SHOT3_PROMPT,
+                    pre_click_card_ids=state["old_ids"],
+                )
+                meta.update(meta_extra)
+                driver._save_attempt_meta(att_id, meta)
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters=params,
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.SHOT3_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                    mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop)),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual((res.state, res.task_id), ("unknown", None))
+                self.assertEqual(desktop.action_log, [])
+                saved = driver._load_attempt_meta(att_id)
+                self.assertNotIn("verified_failure", saved)
+                self.assertNotIn("probed_failed_card_ids", saved)
+
+        # 正例：普通已挂多张 reference 图的本单命中、核实、落盘并完整清空恢复空白
+        with self.subTest(case="normal_two_reference_images_hit_and_clear"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            desktop, state = self._make_project_desktop(prompt_to_restore=self.SHOT3_PROMPT, restore_chips=2)
+            att_id = "att-ref-2-hit"
+            self._save_submitted_attempt(
+                driver,
+                attempt_id=att_id,
+                prompt=self.SHOT3_PROMPT,
+                pre_click_card_ids=state["old_ids"],
+                attached_images=[
+                    {"role": "reference", "sha256": sha_a, "filename": "00_reference_aaaaaaaa.jpg"},
+                    {"role": "reference", "sha256": sha_b, "filename": "01_reference_bbbbbbbb.jpg"},
+                ],
+            )
+            req = UiQueryRequest(
+                attempt_id=att_id,
+                channel="flow_video",
+                unit=VIDEO_CREDIT_UNIT,
+                model_id="omni-flash-1.2",
+                parameters={
+                    "durationSeconds": 15,
+                    "outputCount": 1,
+                    "imageInputs": [
+                        {"role": "reference", "sha256": sha_a},
+                        {"role": "reference", "sha256": sha_b},
+                    ],
+                },
+                task_id=None,
+                output_dir=driver._media_root / att_id / "raw",
+                meta={},
+                prompt=self.SHOT3_PROMPT,
+            )
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=self._bind_atspi(desktop)),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res = driver.query(req)
+
+            self.assertEqual((res.state, res.code, res.task_id), ("failed", "POLICY_BLOCKED", state["failed_card_id"]))
+            self.assertEqual(desktop.action_log, [("press", "重复使用提示"), ("press", "清除提示")])
+            rc_end, snap_end = desktop.run("snapshot")
+            self.assertEqual(rc_end, 0)
+            self.assertTrue(ui._inspect_prompt_box_state(snap_end)["is_blank"])
 
 
 if __name__ == "__main__":

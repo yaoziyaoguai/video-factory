@@ -50,8 +50,10 @@ from scripts.flow_browser_contract import (  # noqa: E402
     FLOW_MUSIC_MODEL_IDS,
     FLOW_VIDEO_MODEL_IDS,
     MAX_EXTENDED_VIDEO_DURATION_MS,
+    MAX_REFERENCE_IMAGES,
     MAX_SOURCE_VIDEO_DURATION_MS,
     OPAQUE_ID_RE,
+    SHA256_HEX_RE,
     VALID_VIDEO_DOWNLOAD_OPTIONS,
     FlowUiDriver,
     UiCancelRequest,
@@ -197,6 +199,12 @@ _POLICY_BLOCKED_MARKERS: tuple[str, ...] = (
     "violates our policy",
     "policy violation",
     "blocked by safety",
+    "this result was blocked because it may include a prominent person",
+    "blocked because it may include a prominent person",
+    "this generation was blocked because it may include a prominent person",
+    "此结果因可能包含知名人士而被屏蔽",
+    "可能包含知名人士而被屏蔽",
+    "因可能包含知名人士而被拦截",
     "违反政策",
     "内容受限",
 )
@@ -242,6 +250,46 @@ _TRANSIENT_MEDIA_LOAD_FAILURE_MARKERS: tuple[str, ...] = (
     "unable to load video",
     "could not load video",
     "couldn't load video",
+)
+# 未绑定失败卡通过官方“重复使用提示”核验完整原提示的严格白名单常量（绝不触碰重试/删除/生成/反馈）。
+_REUSE_PROMPT_LABELS: tuple[str, ...] = ("重复使用提示", "reuse prompt")
+_EXPLICIT_FAILED_TILE_HEADINGS: tuple[str, ...] = ("失败", "failed", "生成失败", "generation failed")
+_REFUND_NOTICE_MARKERS: tuple[str, ...] = (
+    "退还本次生成的费用",
+    "将退还本次",
+    "we'll refund",
+    "we will refund",
+    "credits will be refunded",
+    "refunding your credits",
+    "refund your credits",
+)
+_IN_PROGRESS_TILE_MARKERS: tuple[str, ...] = (
+    "generating",
+    "creating",
+    "queued",
+    "rendering",
+    "in progress",
+    "submitted",
+    "生成中",
+    "排队中",
+    "渲染中",
+)
+_PERCENT_PROGRESS_RE = re.compile(r"^\s*\d{1,3}\s*%\s*$")
+_DANGEROUS_TILE_ACTION_MARKERS: tuple[str, ...] = (
+    "重试",
+    "retry",
+    "删除",
+    "delete",
+    "开始生成",
+    "生成视频",
+    "generate",
+    "create",
+    "反馈",
+    "feedback",
+    "发送",
+    "send",
+    "提交",
+    "submit",
 )
 _COST_CONTEXT_MARKERS: tuple[str, ...] = (
     "生成将消耗",
@@ -1450,6 +1498,61 @@ def entry_has_visible_draft(entry_acc):
             return True
     return False
 
+def entry_visible_draft_text(entry_acc):
+    # 仅在提示框多行 entry 子树内按顺序读取可见正文（兼容 contenteditable 的 \ufffc 子段落）；遇非文本子节点或超限返回 None。
+    visited = 0
+
+    def read(node, depth):
+        nonlocal visited
+        visited += 1
+        if node is None or visited > 120 or depth > 10:
+            return None
+        role = node.getRoleName()
+        if node is not entry_acc:
+            st = {pyatspi.stateToString(s) for s in node.getState().getStates()}
+            if "showing" not in st and "visible" not in st:
+                return ""
+            if role in ("image", "graphic", "canvas", "video", "button", "push button", "toggle button", "link", "list item"):
+                return None
+        try:
+            ti = node.queryText()
+        except NotImplementedError:
+            raw = ""
+        else:
+            length = ti.characterCount
+            if not 0 <= length <= TEXT_SAMPLE_LIMIT:
+                return None
+            raw = ti.getText(0, length) if length else ""
+            if raw is None or len(raw) != length:
+                return None
+        cleaned = raw.strip(" \n\t\r\ufffc\u200b")
+        if cleaned and "\ufffc" not in raw:
+            return raw
+        count = node.childCount
+        if not 0 <= count <= 120:
+            return None
+        if count == 0:
+            if node is entry_acc:
+                return ""
+            n_name = node.name or ""
+            return n_name if n_name.strip(" \n\t\r\ufffc\u200b") else ""
+        parts = []
+        for i in range(count):
+            part = read(node.getChildAtIndex(i), depth + 1)
+            if part is None:
+                return None
+            if part.strip(" \n\t\r\ufffc\u200b"):
+                parts.append(part)
+        if not parts:
+            return ""
+        sep = "" if role in ("paragraph", "heading", "label") else "\n"
+        return sep.join(parts)
+
+    try:
+        return read(entry_acc, 0)
+    except Exception:
+        return None
+
 def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_cards, address_holder, in_doc, history="", editable=False, in_menu=False, edit_document=False, inside_grid=False, music_chat_document=False, in_prompt_box=False):
     # 后序聚合 DOM 子树并剪枝非必要 D-Bus IPC，既保障重页快照速度，又避免内层 div 抢走卡片按钮或外层合并兄弟卡片。
     if acc is None or depth > max_depth:
@@ -1565,6 +1668,10 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
         elif role in INTERACTIVE_ROLES or role in TEXT_FETCH_ROLES or (count == 0 and not name):
             txt = node_text(acc, full=role == "menu item").strip()
         states = node_states(acc) if role in INTERACTIVE_ROLES else []
+        if role in ("dialog", "alertdialog") and "showing" in node_states(acc):
+            address_holder["has_open_dialog"] = True
+        elif role in ("menu", "popup menu") and count > 0 and "showing" in node_states(acc):
+            address_holder["has_open_dialog"] = True
 
         if (role == "image" and name.casefold() in ("生成的视频缩略图", "generated video thumbnail")) or (
             inside_grid and role == "video" and name.casefold() in ("生成的视频", "generated video")
@@ -1642,7 +1749,16 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
             if now_in_prompt_box and not in_grid and not in_menu:
                 ctrl_obj["in_prompt_box"] = True
             if role in ("entry", "text") and "multi line" in states:
-                ctrl_obj["has_draft"] = entry_has_visible_draft(acc)
+                has_draft = entry_has_visible_draft(acc)
+                ctrl_obj["has_draft"] = has_draft
+                if now_in_prompt_box and not in_grid and not in_menu and has_draft:
+                    draft_raw = entry_visible_draft_text(acc)
+                    if isinstance(draft_raw, str) and draft_raw.strip():
+                        stripped_draft = draft_raw.strip()
+                        draft_sha = hashlib.sha256(stripped_draft.encode("utf-8")).hexdigest()
+                        ctrl_obj["draft_sha256"] = draft_sha
+                        ctrl_obj["draft_tile_id"] = "tile-" + draft_sha[:16] + "-1"
+                        ctrl_obj["draft_char_len"] = len(stripped_draft)
             if role == "slider" and name.casefold() in ("时长", "duration") and not in_grid:
                 ctrl_obj["tag"] = attrs.get("tag")
                 try:
@@ -2068,7 +2184,7 @@ def probe_flow_root_landing(doc_acc, max_nodes=500, max_depth=16, max_seconds=3.
         "signed_out_texts": signed_out_texts,
     }
 
-def collect(live_controls=None):
+def collect(live_controls=None, live_card_roots=None):
     target, frames = select_target_frame()
     if target is None:
         return None
@@ -2174,6 +2290,7 @@ def collect(live_controls=None):
         live_controls=live_controls,
         thumbnail_count=0,
         prompt_asset_image_count=0,
+        has_open_dialog=False,
         history_texts=[],
         player_durations=[],
         player_video_count=0,
@@ -2191,6 +2308,8 @@ def collect(live_controls=None):
             occ = tile_counts.get(prefix, 0) + 1
             tile_counts[prefix] = occ
             card["card_id"] = f"{prefix}-{occ}"
+    if live_card_roots is not None:
+        live_card_roots.extend(holder["card_roots"])
     return {
         "window_title": (target.name or "").strip(),
         "window_bbox": window_bbox,
@@ -2201,6 +2320,7 @@ def collect(live_controls=None):
         "address_url": holder["url"],
         "address_bbox": holder["addr_bbox"],
         "file_dialogs": dialog_titles,
+        "has_open_dialog": holder["has_open_dialog"],
         "texts": texts,
         "controls": controls,
         "cards": cards,
@@ -2267,6 +2387,139 @@ def match_channel_tab_rank(channel, title):
             return 1
         return 2
     return None
+
+def _do_exact_press(acc):
+    # 官方按钮实测 action 为 ['press', 'showContextMenu']，仅执行唯一的 press，绝不回退索引 0 或右键菜单。
+    try:
+        act = acc.queryAction()
+        press_indices = [
+            i for i in range(act.nActions)
+            if (act.getName(i) or "").strip().lower() == "press"
+        ]
+    except Exception:
+        return False, False
+    if len(press_indices) != 1:
+        return False, False
+    try:
+        return True, bool(act.doAction(press_indices[0]))
+    except Exception:
+        return True, False
+
+def _live_ancestor_check(acc, *, want_tag, expected_name=None, expected_node=None, expected_bbox=None, forbid_tags=()):
+    parent = getattr(acc, "parent", None)
+    depth = 0
+    while parent is not None and depth < 32:
+        depth += 1
+        try:
+            role = parent.getRoleName()
+        except Exception:
+            return False
+        if role in ("menu", "popup menu"):
+            return False
+        if role == "document web":
+            return False
+        attrs = node_attrs(parent)
+        tag = attrs.get("tag")
+        if tag in forbid_tags:
+            return False
+        if tag == want_tag:
+            if expected_node is not None and parent != expected_node:
+                return False
+            if expected_bbox is not None and node_bbox(parent) != expected_bbox:
+                return False
+            if expected_name is None:
+                return True
+            try:
+                return (parent.name or "").strip() == expected_name
+            except Exception:
+                return False
+        parent = getattr(parent, "parent", None)
+    return False
+
+def _live_button_safe_label(acc, expected_name, allowed_lower):
+    try:
+        role = acc.getRoleName()
+        name = (acc.name or "").strip()
+        desc = (acc.description or "").strip()
+    except Exception:
+        return False
+    if role not in ("button", "push button"):
+        return False
+    if name != expected_name or name.casefold() not in allowed_lower:
+        return False
+    if not {"enabled", "sensitive", "showing"} <= set(node_states(acc)):
+        return False
+    if desc and desc.casefold() not in allowed_lower:
+        return False
+    txt = node_text(acc).strip(" \n\t\r\ufffc\u200b").lower()
+    dangerous = ("重试", "retry", "删除", "delete", "开始生成", "生成视频", "generate", "create", "反馈", "feedback", "发送", "send", "提交", "submit")
+    if txt and any(bad in txt for bad in dangerous):
+        return False
+    return True
+
+def _live_prompt_box_overview(page, live_controls):
+    controls = page.get("controls", [])
+    texts_low = [str(t).strip().lower() for t in page.get("texts", []) if isinstance(t, str)]
+    has_blocking_overlay = (
+        bool(page.get("file_dialogs"))
+        or bool(page.get("has_open_dialog"))
+        or bool(page.get("doc_busy"))
+        or any(c.get("in_menu") for c in controls)
+        or any("使用新的 flow 智能体" in t or "use the new flow agent" in t for t in texts_low)
+        or any("适用于此项目的智能体设置" in t or "agent settings for this project" in t for t in texts_low)
+    )
+    prompt_entries = []
+    other_draft_present = False
+    chip_indices = []
+    chip_named_indices = []
+    clear_indices = []
+    remove_slot_count = 0
+    picker_open = False
+    for ci, ctrl in enumerate(controls):
+        c_role = ctrl.get("role")
+        c_states = set(ctrl.get("states", []))
+        if {"hidden", "invisible"} & c_states:
+            continue
+        c_name = str(ctrl.get("name", "")).strip()
+        c_text = str(ctrl.get("text", "")).strip()
+        c_desc = str(ctrl.get("description", "")).strip()
+        n_low = c_name.casefold()
+        full_low = f"{c_name} {c_text} {c_desc}".lower()
+        if ctrl.get("in_grid") or ctrl.get("in_menu"):
+            continue
+        if c_role == "list item" and any(mk in full_low for mk in ("图片", "图像", "image", "photo", "视频", "video", ".png", ".jpg", ".jpeg", ".webp", ".mp4")):
+            picker_open = True
+        if c_role in ("entry", "text") and "sensitive" in c_states:
+            if ctrl.get("in_prompt_box") is True and "multi line" in c_states:
+                prompt_entries.append(ctrl)
+            elif "editable" in c_states and not (
+                "single line" in c_states and any(bad in n_low for bad in ("address and search bar", "地址和搜索栏", "可编辑文本", "editable text", "搜索", "search"))
+            ):
+                if ctrl.get("has_draft") or c_text.strip(" \n\t\r\ufffc\u200b"):
+                    other_draft_present = True
+        if ctrl.get("in_prompt_box") is True and c_role in ("button", "push button"):
+            if n_low in ("素材", "asset", "ingredient"):
+                chip_named_indices.append(ci)
+                if "enabled" in c_states and ctrl.get("has_prompt_asset_image") is True:
+                    chip_indices.append(ci)
+            if "enabled" in c_states and n_low in ("清除提示", "clear prompt"):
+                clear_indices.append(ci)
+        if c_role in ("button", "push button", "toggle button") and "enabled" in c_states:
+            if any(mk in full_low for mk in (
+                "移除首帧", "删除首帧", "清除首帧", "替换首帧", "remove start frame", "remove first frame",
+                "移除尾帧", "删除尾帧", "清除尾帧", "替换尾帧", "remove end frame", "remove last frame",
+                "移除参考图", "删除参考图", "移除素材", "移除成分", "移除图片", "移除媒体", "remove reference", "remove ingredient", "remove asset",
+            )):
+                remove_slot_count += 1
+    return {
+        "has_blocking_overlay": has_blocking_overlay or picker_open,
+        "prompt_entries": prompt_entries,
+        "other_draft_present": other_draft_present,
+        "chip_indices": chip_indices,
+        "chip_named_indices": chip_named_indices,
+        "clear_indices": clear_indices,
+        "remove_slot_count": remove_slot_count,
+    }
 
 def main():
     cmd = sys.argv[1]
@@ -2412,6 +2665,211 @@ def main():
         return 0
     if cmd == "download_receipt":
         print(json.dumps({"ok": True, "do_action": activate_receipt(*sys.argv[2:])}))
+        return 0
+    if cmd == "reuse_failed_card_prompt":
+        if len(sys.argv) != 7:
+            print(json.dumps({"ok": False, "reason": "BAD_ARGS"}))
+            return 1
+        expected_pid, expected_cid, expected_card_name, idx_arg, expected_btn_name = sys.argv[2:]
+        try:
+            idx = int(idx_arg)
+        except ValueError:
+            print(json.dumps({"ok": False, "reason": "BAD_ARGS"}))
+            return 1
+        live_controls = []
+        live_card_roots = []
+        page = collect(live_controls, live_card_roots)
+        if page is None:
+            print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
+            return 1
+        route = re.fullmatch(
+            r"(?:https://)?flow\.google\.com/project/([A-Za-z0-9_-]+)/?(?:[?#][^\s]*)?",
+            page["address_url"],
+        )
+        if route is None or route[1] != expected_pid:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "ROUTE_MISMATCH"}))
+            return 0
+        box = _live_prompt_box_overview(page, live_controls)
+        if box["has_blocking_overlay"]:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "OVERLAY_OPEN"}))
+            return 0
+        if (
+            len(box["prompt_entries"]) != 1
+            or box["other_draft_present"]
+            or box["chip_indices"]
+            or box["chip_named_indices"]
+            or box["clear_indices"]
+            or box["remove_slot_count"] > 0
+        ):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "COMPOSER_NOT_BLANK"}))
+            return 0
+        entry_ctrl = box["prompt_entries"][0]
+        entry_acc = live_controls[entry_ctrl["index"]]
+        if (
+            entry_ctrl.get("has_draft") is not False
+            or entry_ctrl.get("text", "").strip(" \n\t\r\ufffc\u200b")
+            or entry_has_visible_draft(entry_acc)
+        ):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "DRAFT_NOT_EMPTY"}))
+            return 0
+        cards = page.get("cards", [])
+        all_ids = [c.get("card_id") for c in cards]
+        if len(set(all_ids)) != len(all_ids) or len(cards) != len(live_card_roots):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "DUPLICATE_CARD_IDS"}))
+            return 0
+        # 严格锁定顶部第 0 张网格卡；允许下方旧同名已成功视频卡共存（连续编号 -1..-(k-1) 且均有缩略图、非失败）。
+        grid_pairs = [(c, r) for c, r in zip(cards, live_card_roots) if c.get("is_grid_tile") is True]
+        if not grid_pairs:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "CARD_MISMATCH"}))
+            return 0
+        card, target_card_root = grid_pairs[0]
+        same_title_pairs = [(c, r) for c, r in grid_pairs if (c.get("name") or "").strip() == expected_card_name]
+        same_k = len(same_title_pairs)
+        title_prefix = "tile-" + hashlib.sha256(expected_card_name.encode("utf-8")).hexdigest()[:16] + "-"
+        expected_older_ids = {f"{title_prefix}{n}" for n in range(1, same_k)}
+        if (
+            card.get("card_id") != expected_cid
+            or (card.get("name") or "").strip() != expected_card_name
+            or card.get("video_thumbnail") is not False
+            or same_k < 1
+            or expected_cid != f"{title_prefix}{same_k}"
+            or {c.get("card_id") for c, _ in same_title_pairs[1:]} != expected_older_ids
+        ):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "CARD_MISMATCH"}))
+            return 0
+        older_fail_markers = ("失败", "failed", "生成失败", "generation failed", "退还本次生成的费用", "prominent person", "异常活动")
+        for older_c, _ in same_title_pairs[1:]:
+            older_status = [
+                str(t).strip().lower() for t in older_c.get("texts", ())
+                if isinstance(t, str) and str(t).strip() and str(t).strip() != expected_card_name
+            ]
+            if older_c.get("video_thumbnail") is not True or any(
+                t in ("失败", "failed", "生成失败", "generation failed") or any(m in t for m in older_fail_markers[4:])
+                for t in older_status
+            ):
+                print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "OLDER_SAME_TITLE_UNSAFE"}))
+                return 0
+        status_texts = [
+            str(t).strip() for t in card.get("texts", ())
+            if isinstance(t, str) and str(t).strip() and str(t).strip() != expected_card_name
+        ]
+        status_low = "\n".join(status_texts).lower()
+        transient_load = ("视频加载失败", "加载视频失败", "无法加载视频", "failed to load video", "video failed to load", "unable to load video", "could not load video", "couldn't load video")
+        if any(m in status_low for m in transient_load) or not any(t.lower() in ("失败", "failed", "生成失败", "generation failed") for t in status_texts):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "CARD_NOT_FAILED"}))
+            return 0
+        allowed_reuse = ("重复使用提示", "reuse prompt")
+        reuse_idxs = [
+            i for i in card.get("control_indices", ())
+            if 0 <= i < len(page["controls"])
+            and page["controls"][i].get("in_grid") is True
+            and not page["controls"][i].get("in_menu")
+            and page["controls"][i].get("role") in ("button", "push button")
+            and str(page["controls"][i].get("name", "")).strip().casefold() in allowed_reuse
+            and {"enabled", "sensitive", "showing"} <= set(page["controls"][i].get("states", ()))
+        ]
+        if reuse_idxs != [idx] or not (0 <= idx < len(live_controls)):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "BUTTON_DRIFT"}))
+            return 0
+        acc = live_controls[idx]
+        if (
+            not _live_button_safe_label(acc, expected_btn_name, allowed_reuse)
+            or not _live_ancestor_check(
+                acc,
+                want_tag="flow-grid-tile-container",
+                expected_name=expected_card_name,
+                expected_node=target_card_root,
+                expected_bbox=card.get("bbox"),
+            )
+        ):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "NODE_MISMATCH"}))
+            return 0
+        attempted, acted = _do_exact_press(acc)
+        print(json.dumps({"ok": True, "do_action": acted, "action_attempted": attempted, "reason": "OK" if acted else "PRESS_FAILED"}))
+        return 0
+    if cmd == "clear_reused_prompt":
+        if len(sys.argv) != 6:
+            print(json.dumps({"ok": False, "reason": "BAD_ARGS"}))
+            return 1
+        expected_pid, expected_sha, expected_chips_arg, expected_clear_name = sys.argv[2:]
+        try:
+            expected_chips = int(expected_chips_arg)
+        except ValueError:
+            print(json.dumps({"ok": False, "reason": "BAD_ARGS"}))
+            return 1
+        allowed_clear = ("清除提示", "clear prompt")
+        if expected_chips < 0 or expected_clear_name.strip().casefold() not in allowed_clear:
+            print(json.dumps({"ok": False, "reason": "BAD_ARGS"}))
+            return 1
+        live_controls = []
+        page = collect(live_controls)
+        if page is None:
+            print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
+            return 1
+        route = re.fullmatch(
+            r"(?:https://)?flow\.google\.com/project/([A-Za-z0-9_-]+)/?(?:[?#][^\s]*)?",
+            page["address_url"],
+        )
+        if route is None or route[1] != expected_pid:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "ROUTE_MISMATCH"}))
+            return 0
+        box = _live_prompt_box_overview(page, live_controls)
+        if box["has_blocking_overlay"]:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "OVERLAY_OPEN"}))
+            return 0
+        if len(box["prompt_entries"]) != 1 or box["other_draft_present"]:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "PROMPT_ENTRY_CHANGED"}))
+            return 0
+        entry_idx = box["prompt_entries"][0]["index"]
+        if not (0 <= entry_idx < len(live_controls)):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "PROMPT_ENTRY_CHANGED"}))
+            return 0
+        entry_acc = live_controls[entry_idx]
+        if not _live_ancestor_check(entry_acc, want_tag="flow-base-prompt-box", forbid_tags=("flow-grid-tile-container",)):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "PROMPT_ENTRY_CHANGED"}))
+            return 0
+        live_draft = entry_visible_draft_text(entry_acc)
+        if not isinstance(live_draft, str) or not live_draft.strip():
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "DRAFT_EMPTY_OR_UNREADABLE"}))
+            return 0
+        live_sha = hashlib.sha256(live_draft.strip().encode("utf-8")).hexdigest()
+        if live_sha != expected_sha:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "DRAFT_CHANGED"}))
+            return 0
+        if (
+            len(box["chip_indices"]) != expected_chips
+            or len(box["chip_named_indices"]) != expected_chips
+            or box["remove_slot_count"] > 0
+            or any(
+                not (0 <= ci < len(live_controls))
+                or not _live_ancestor_check(
+                    live_controls[ci],
+                    want_tag="flow-base-prompt-box",
+                    forbid_tags=("flow-grid-tile-container",),
+                )
+                for ci in box["chip_indices"]
+            )
+        ):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "CHIP_COUNT_CHANGED"}))
+            return 0
+        # 在本次同帧 collect 内严格按 flow-base-prompt-box 唯一 clear_indices 定位按钮，不依赖上一帧全局下标（防止上方悬停按钮增减造成下标漂移）。
+        if len(box["clear_indices"]) != 1:
+            reason = "CLEAR_BUTTON_MISSING" if not box["clear_indices"] else "CLEAR_BUTTON_AMBIGUOUS"
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": reason}))
+            return 0
+        clear_idx = box["clear_indices"][0]
+        if not (0 <= clear_idx < len(live_controls)):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "CLEAR_BUTTON_MISSING"}))
+            return 0
+        acc = live_controls[clear_idx]
+        if (
+            not _live_button_safe_label(acc, expected_clear_name, allowed_clear)
+            or not _live_ancestor_check(acc, want_tag="flow-base-prompt-box", forbid_tags=("flow-grid-tile-container",))
+        ):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "NODE_MISMATCH"}))
+            return 0
+        attempted, acted = _do_exact_press(acc)
+        print(json.dumps({"ok": True, "do_action": acted, "action_attempted": attempted, "reason": "OK" if acted else "PRESS_FAILED"}))
         return 0
     if cmd == "set_video_duration":
         expected_url, index, current, requested, count = sys.argv[2:]
@@ -4775,6 +5233,176 @@ def _classify_failure_code(texts: list[str], *, exclude_unreachable_banner: bool
     if any(tok in joined_lower for tok in _GENERATION_FAILED_MARKERS):
         return "GENERATION_FAILED"
     return None
+
+
+def _classify_strong_failed_grid_tile(card: Mapping[str, Any]) -> str | None:
+    """Strictly identify a terminal Flow video failed grid tile with explicit failure + policy/refund signals.
+
+    Excludes the tile's own short auto-title so prompt wording never triggers false positives, and strictly
+    rejects transient preview load errors ('视频加载失败'), in-progress tiles, or cards with video thumbnails.
+    """
+    if card.get("is_grid_tile") is not True or card.get("video_thumbnail") is not False:
+        return None
+    card_name = str(card.get("name") or "").strip()
+    status_texts: list[str] = []
+    skipped_title = False
+    for raw in card.get("texts", ()):
+        if not isinstance(raw, str):
+            continue
+        piece = raw.strip()
+        if not piece:
+            continue
+        if card_name and not skipped_title and piece == card_name:
+            skipped_title = True
+            continue
+        status_texts.append(piece)
+    if not status_texts:
+        return None
+    joined_lower = "\n".join(status_texts).lower()
+    if any(marker in joined_lower for marker in _TRANSIENT_MEDIA_LOAD_FAILURE_MARKERS):
+        return None
+    if any(tok in joined_lower for tok in _IN_PROGRESS_TILE_MARKERS) or any(
+        _PERCENT_PROGRESS_RE.fullmatch(t) for t in status_texts
+    ):
+        return None
+    if not any(t.lower() in _EXPLICIT_FAILED_TILE_HEADINGS for t in status_texts):
+        return None
+    fail_code = _classify_failure_code(status_texts, exclude_unreachable_banner=False)
+    if fail_code == "POLICY_BLOCKED":
+        return "POLICY_BLOCKED"
+    if fail_code == "PROVIDER_REJECTED" and any(mk in joined_lower for mk in _REFUND_NOTICE_MARKERS):
+        return "PROVIDER_REJECTED"
+    return None
+
+
+def _inspect_prompt_box_state(snap: Mapping[str, Any]) -> dict[str, Any]:
+    """Inspect prompt box draft, chips, clear button, and blocking overlays strictly within `flow-base-prompt-box`."""
+    controls = [c for c in snap.get("controls", ()) if isinstance(c, Mapping)]
+    prompt_entries: list[Mapping[str, Any]] = []
+    other_draft_present = False
+    chip_buttons: list[Mapping[str, Any]] = []
+    chip_named_buttons: list[Mapping[str, Any]] = []
+    clear_buttons: list[Mapping[str, Any]] = []
+    picker_open = False
+
+    for ctrl in controls:
+        if ctrl.get("in_grid") or ctrl.get("in_menu"):
+            continue
+        states = set(ctrl.get("states", ()))
+        if {"hidden", "invisible"} & states:
+            continue
+        role = ctrl.get("role")
+        name = str(ctrl.get("name") or "").strip()
+        name_low = name.casefold()
+        text = str(ctrl.get("text") or "").strip()
+        desc = str(ctrl.get("description") or "").strip()
+        if role == "list item" and _looks_like_media_picker_list_item(ctrl):
+            picker_open = True
+        if role in ("entry", "text") and "sensitive" in states:
+            if ctrl.get("in_prompt_box") is True and "multi line" in states:
+                prompt_entries.append(ctrl)
+            elif "editable" in states and not (
+                "single line" in states
+                and any(bad in name_low for bad in ("address and search bar", "地址和搜索栏", "可编辑文本", "editable text", "搜索", "search"))
+            ):
+                if ctrl.get("has_draft") or text.strip(" \n\t\r\ufffc\u200b"):
+                    other_draft_present = True
+        if ctrl.get("in_prompt_box") is True and role in ("button", "push button"):
+            if name_low in _PROMPT_BOX_ASSET_CHIP_NAMES:
+                chip_named_buttons.append(ctrl)
+                if "enabled" in states and ctrl.get("has_prompt_asset_image") is True:
+                    chip_buttons.append(ctrl)
+            if (
+                "enabled" in states
+                and name_low in _CLEAR_PROMPT_MARKERS
+                and "sensitive" in states
+                and (not desc or desc.casefold() in _CLEAR_PROMPT_MARKERS)
+                and not any(bad in text.strip(" \n\t\r\ufffc\u200b").lower() for bad in _DANGEROUS_TILE_ACTION_MARKERS)
+            ):
+                clear_buttons.append(ctrl)
+
+    slots = _inspect_composer_media_slots(snap)
+    remove_slot_count = len(slots["first_frame_slots"]) + len(slots["last_frame_slots"]) + len(slots["reference_slots"])
+    has_blocking_overlay = (
+        bool(snap.get("doc_busy"))
+        or bool(snap.get("file_dialogs"))
+        or bool(snap.get("has_open_dialog"))
+        or _is_global_flow_settings_open(snap)
+        or _has_flow_agent_settings_panel(snap)
+        or any(c.get("in_menu") for c in controls)
+        or picker_open
+    )
+    entry = prompt_entries[0] if len(prompt_entries) == 1 else None
+    is_blank = (
+        not has_blocking_overlay
+        and entry is not None
+        and not other_draft_present
+        and entry.get("has_draft") is False
+        and not str(entry.get("text") or "").strip(" \n\t\r\ufffc\u200b")
+        and not entry.get("draft_sha256")
+        and len(chip_buttons) == 0
+        and len(chip_named_buttons) == 0
+        and len(clear_buttons) == 0
+        and remove_slot_count == 0
+    )
+    return {
+        "has_blocking_overlay": has_blocking_overlay,
+        "entry": entry,
+        "prompt_entry_count": len(prompt_entries),
+        "other_draft_present": other_draft_present,
+        "chip_count": len(chip_buttons),
+        "chip_named_count": len(chip_named_buttons),
+        "clear_buttons": clear_buttons,
+        "remove_slot_count": remove_slot_count,
+        "is_blank": is_blank,
+    }
+
+
+def _load_verified_failure(
+    meta_record: Mapping[str, Any] | None,
+    *,
+    attempt_id: str,
+    explicit_task_id: str | None,
+    prompt: str | None,
+) -> dict[str, Any] | None:
+    """Validate persisted verified-failure evidence before reusing it in `query` or `cancel`."""
+    if not isinstance(meta_record, Mapping) or meta_record.get("submitted") is not True:
+        return None
+    vf = meta_record.get("verified_failure")
+    if not isinstance(vf, Mapping):
+        return None
+    if vf.get("attempt_id") != attempt_id or vf.get("verified_via") != "reuse_prompt":
+        return None
+    project_id = vf.get("project_id")
+    card_id = vf.get("card_id")
+    code = vf.get("code")
+    prompt_sha256 = vf.get("prompt_sha256")
+    expected_tile_id = vf.get("expected_tile_id")
+    if (
+        not isinstance(project_id, str)
+        or not project_id
+        or meta_record.get("project_id") != project_id
+        or not isinstance(card_id, str)
+        or OPAQUE_ID_RE.fullmatch(card_id) is None
+        or meta_record.get("task_id") != card_id
+        or explicit_task_id not in (None, card_id)
+        or not isinstance(code, str)
+        or code not in ("POLICY_BLOCKED", "PROVIDER_REJECTED")
+        or not isinstance(prompt_sha256, str)
+        or SHA256_HEX_RE.fullmatch(prompt_sha256) is None
+        or not isinstance(expected_tile_id, str)
+        or meta_record.get("expected_tile_id") != expected_tile_id
+    ):
+        return None
+    if prompt is not None:
+        stripped = prompt.strip()
+        if (
+            not stripped
+            or _video_tile_id(prompt) != expected_tile_id
+            or hashlib.sha256(stripped.encode("utf-8")).hexdigest() != prompt_sha256
+        ):
+            return None
+    return dict(vf)
 
 
 def _detect_post_click_page_failure(
@@ -12289,6 +12917,368 @@ class OfficialFlowUiDriver:
             result["hd_download_policy"] = policy
         return result, snap
 
+    def _verify_unbound_failed_video_card(
+        self,
+        req: UiQueryRequest,
+        snap: dict[str, Any],
+        meta: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """Verify an unbound Flow video failed grid tile via official zero-coordinate '重复使用提示' + live prompt check.
+
+        Only probes a unique new strong-signal failed card strictly before the pre-click anchor on a clean blank
+        same-project grid, verifies exact full-prompt SHA-256 within `flow-base-prompt-box`, atomically persists
+        verified failure evidence, and clears ONLY the verified unmodified draft/chips via live AT-SPI `press`.
+        """
+        prompt = req.prompt
+        if not isinstance(prompt, str) or not prompt.strip():
+            return None, snap
+        stripped_prompt = prompt.strip()
+        expected_tile_id = _video_tile_id(prompt)
+        expected_prompt_sha256 = hashlib.sha256(stripped_prompt.encode("utf-8")).hexdigest()
+        expected_stripped_tile_id = _video_tile_id(stripped_prompt)
+        before = meta.get("pre_click_card_ids")
+        if (
+            meta.get("submitted") is not True
+            or meta.get("task_id") is not None
+            or meta.get("verified_tile_id") is not None
+            or meta.get("verified_asset_id") is not None
+            or meta.get("staged_media_path") is not None
+            or meta.get("pre_click_cards_observed") is not True
+            or meta.get("expected_tile_id") != expected_tile_id
+            or not isinstance(before, list)
+            or not all(isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in before)
+            or any(cid.startswith(expected_tile_id[:-1]) for cid in before)
+        ):
+            return None, snap
+
+        raw_out_count = meta.get("output_count", req.parameters.get("outputCount"))
+        if (
+            isinstance(raw_out_count, bool)
+            or not isinstance(raw_out_count, int)
+            or raw_out_count != 1
+            or ("outputCount" in req.parameters and req.parameters.get("outputCount") != 1)
+        ):
+            return None, snap
+
+        project = meta.get("project_id")
+        route = _project_route(snap)
+        if not isinstance(project, str) or not project or route != (project, None):
+            return None, snap
+
+        box_before = _inspect_prompt_box_state(snap)
+        if not box_before["is_blank"]:
+            return None, snap
+
+        all_cards = [c for c in snap.get("cards", ()) if isinstance(c, Mapping) and isinstance(c.get("card_id"), str)]
+        all_ids = [c["card_id"] for c in all_cards]
+        if len(set(all_ids)) != len(all_ids):
+            return None, snap
+        grid_cards = [c for c in all_cards if c.get("is_grid_tile") is True]
+        if not grid_cards:
+            return None, snap
+
+        before_set = set(before)
+        downloaded_set = set(meta.get("downloaded_tile_ids") or ())
+        historical_prior_ids = self._historical_prior_project_card_ids(
+            project_id=project,
+            current_attempt_id=req.attempt_id,
+            current_channel=meta["channel"] if "channel" in meta else req.channel,
+            current_clicked_at_ns=meta.get("clicked_at_ns"),
+        )
+        if any(cid.startswith(expected_tile_id[:-1]) for cid in historical_prior_ids):
+            return None, snap
+
+        # 严格只看旧锚点之前的新增卡：Flow 新卡插在网格顶部，旧锚点之后滚动出现的旧卡一律忽略。
+        if before_set:
+            anchor_idx = next((i for i, c in enumerate(grid_cards) if c["card_id"] in before_set), None)
+            if anchor_idx is None:
+                return None, snap
+            before_anchor = grid_cards[:anchor_idx]
+        else:
+            anchor_idx = len(grid_cards)
+            before_anchor = grid_cards
+
+        known_old = before_set | historical_prior_ids | downloaded_set
+        fresh_before_anchor = [c for c in before_anchor if c["card_id"] not in known_old]
+        if len(before_anchor) != 1 or len(fresh_before_anchor) != 1 or fresh_before_anchor[0] is not grid_cards[0]:
+            return None, snap
+
+        card = fresh_before_anchor[0]
+        card_id = card["card_id"]
+        probed_ids = meta.get("probed_failed_card_ids")
+        if isinstance(probed_ids, list) and card_id in probed_ids:
+            return None, snap
+
+        title = str(card.get("name") or "").strip()
+        if not title or not _card_center_within_viewport(card.get("bbox"), snap):
+            return None, snap
+        title_hash = hashlib.sha256(title.encode("utf-8")).hexdigest()[:16]
+        title_prefix = f"tile-{title_hash}-"
+        # 仅失败卡验证专属分支允许与下方既有已成功视频卡共享同一 33 字自动标题：
+        # 要求全部旧同名卡均为 pre_click_card_ids、仍在锚点下方可见、非失败且带视频缩略图、编号 1..k-1 连续，新卡仅增末号 k。
+        same_title_grid = [(i, c) for i, c in enumerate(grid_cards) if str(c.get("name") or "").strip() == title]
+        same_k = len(same_title_grid)
+        expected_older_ids = {f"{title_prefix}{n}" for n in range(1, same_k)}
+        before_same_title_ids = {cid for cid in before_set if cid.startswith(title_prefix)}
+        prior_same_title_ids = {cid for cid in historical_prior_ids if cid.startswith(title_prefix)}
+        if (
+            same_k < 1
+            or same_title_grid[0][0] != 0
+            or card_id != f"{title_prefix}{same_k}"
+            or before_same_title_ids != expected_older_ids
+            or not (prior_same_title_ids <= expected_older_ids)
+            or {c["card_id"] for _, c in same_title_grid[1:]} != expected_older_ids
+        ):
+            return None, snap
+        for idx_in_grid, older_card in same_title_grid[1:]:
+            older_status_texts = [
+                t.strip() for t in older_card.get("texts", ())
+                if isinstance(t, str) and t.strip() and t.strip() != title
+            ]
+            if (
+                idx_in_grid < anchor_idx
+                or older_card.get("video_thumbnail") is not True
+                or _classify_strong_failed_grid_tile(older_card) is not None
+                or _classify_failure_code(older_status_texts, exclude_unreachable_banner=False) is not None
+                or any(t.lower() in _EXPLICIT_FAILED_TILE_HEADINGS for t in older_status_texts)
+            ):
+                return None, snap
+
+        fail_code = _classify_strong_failed_grid_tile(card)
+        if fail_code not in ("POLICY_BLOCKED", "PROVIDER_REJECTED"):
+            return None, snap
+
+        controls = [c for c in snap.get("controls", ()) if isinstance(c, Mapping)]
+        reuse_btns: list[Mapping[str, Any]] = []
+        for ci in card.get("control_indices", ()):
+            if not isinstance(ci, int) or not (0 <= ci < len(controls)):
+                continue
+            ctrl = controls[ci]
+            states = set(ctrl.get("states", ()))
+            if (
+                ctrl.get("in_grid") is not True
+                or ctrl.get("in_menu")
+                or ctrl.get("role") not in ("button", "push button")
+                or not {"enabled", "sensitive"} <= states
+                or ({"hidden", "invisible"} & states)
+            ):
+                continue
+            c_name = str(ctrl.get("name") or "").strip()
+            c_desc = str(ctrl.get("description") or "").strip()
+            c_text = str(ctrl.get("text") or "").strip(" \n\t\r\ufffc\u200b").lower()
+            if (
+                c_name.casefold() in _REUSE_PROMPT_LABELS
+                and (not c_desc or c_desc.casefold() in _REUSE_PROMPT_LABELS)
+                and not any(bad in c_text for bad in _DANGEROUS_TILE_ACTION_MARKERS)
+            ):
+                reuse_btns.append(ctrl)
+        if len(reuse_btns) != 1:
+            return None, snap
+        reuse_btn = reuse_btns[0]
+
+        # 复用前严格排除 edit/extend、first_frame/last_frame 及不支持或前后不一致的媒体输入，
+        # 避免复用后出现无法通过“清除提示”清空的槽位；归属不明一律不点击。
+        if req.channel != "flow_video" or meta.get("channel") not in (None, "flow_video"):
+            return None, snap
+        if any(
+            meta.get(k) is not None
+            for k in ("video_mode", "source_video_sha256", "source_asset_id", "source_duration_ms")
+        ):
+            return None, snap
+        if not isinstance(req.parameters, Mapping):
+            return None, snap
+        if (
+            req.parameters.get("hasFirstFrame")
+            or req.parameters.get("hasLastFrame")
+            or req.parameters.get("referenceImageCount")
+        ):
+            return None, snap
+        try:
+            image_inputs, req_video_mode, req_source_sha = normalize_flow_video_media_parameters(dict(req.parameters))
+        except ValueError:
+            return None, snap
+        if req_video_mode is not None or req_source_sha is not None:
+            return None, snap
+        if image_inputs is not None and not all(item.get("role") == "reference" for item in image_inputs):
+            return None, snap
+
+        raw_meta_imgs = meta.get("attached_images")
+        meta_imgs: list[tuple[str, str]] | None = None
+        if raw_meta_imgs is not None:
+            if not isinstance(raw_meta_imgs, list) or len(raw_meta_imgs) > MAX_REFERENCE_IMAGES:
+                return None, snap
+            parsed_meta_imgs: list[tuple[str, str]] = []
+            for item in raw_meta_imgs:
+                if not isinstance(item, Mapping):
+                    return None, snap
+                role = item.get("role")
+                sha = item.get("sha256")
+                if role != "reference" or not isinstance(sha, str) or not SHA256_HEX_RE.fullmatch(sha):
+                    return None, snap
+                parsed_meta_imgs.append((role, sha))
+            meta_imgs = parsed_meta_imgs
+
+        req_imgs = [(item["role"], item["sha256"]) for item in image_inputs] if image_inputs is not None else None
+        if req_imgs is not None and meta_imgs is not None:
+            if req_imgs != meta_imgs:
+                return None, snap
+            expected_max_chips = len(req_imgs)
+        elif meta_imgs is not None:
+            if len(meta_imgs) > 0:
+                return None, snap
+            expected_max_chips = 0
+        elif req_imgs is not None:
+            return None, snap
+        else:
+            expected_max_chips = 0
+
+        reuse_res = self._run_atspi(
+            "reuse_failed_card_prompt",
+            project,
+            card_id,
+            title,
+            str(int(reuse_btn["index"])),
+            str(reuse_btn["name"]).strip(),
+            not_submitted=False,
+        )
+        if reuse_res.get("action_attempted"):
+            # 只要实际触发了“重复使用提示”动作，立刻原子登记该卡 ID，避免后续轮询重复点击同一张卡。
+            prior_probed = [cid for cid in (meta.get("probed_failed_card_ids") or ()) if isinstance(cid, str)]
+            if card_id not in prior_probed:
+                prior_probed.append(card_id)
+                meta["probed_failed_card_ids"] = prior_probed[-32:]
+                self._save_attempt_meta(req.attempt_id, meta)
+        if not reuse_res.get("do_action"):
+            return None, snap
+
+        deadline = time.monotonic() + 3.0
+        box_after: dict[str, Any] | None = None
+        stable_partial_key: tuple[str, int] | None = None
+        stable_partial_polls = 0
+        stable_partial_since: float | None = None
+        while True:
+            snap = self._snapshot(not_submitted=False)
+            if _project_route(snap) != (project, None):
+                return None, snap
+            box_after = _inspect_prompt_box_state(snap)
+            if box_after["has_blocking_overlay"]:
+                return None, snap
+            entry_after = box_after["entry"]
+            if entry_after is not None and entry_after.get("has_draft") is True:
+                got_sha = entry_after.get("draft_sha256")
+                got_tile_id = entry_after.get("draft_tile_id")
+                got_chips = int(box_after["chip_count"])
+                got_chip_named = int(box_after["chip_named_count"])
+                got_clears = box_after["clear_buttons"]
+                exact_prompt = got_sha == expected_prompt_sha256 and got_tile_id == expected_stripped_tile_id
+                clean_box = (
+                    exact_prompt
+                    and not box_after["other_draft_present"]
+                    and box_after["remove_slot_count"] == 0
+                    and len(got_clears) == 1
+                    and got_chip_named == got_chips
+                    and 0 <= got_chips <= expected_max_chips
+                )
+                # 严禁用 or bool(got_clears) 短路：必须正文哈希精确、唯一清除提示、chip_named_count == got_chips，
+                # 且带图场景等到 got_chips == expected_max_chips 才提前退出，避免正文先到、素材子图后到时漏等。
+                if clean_box and got_chips == expected_max_chips:
+                    break
+                if got_sha is not None and got_sha != expected_prompt_sha256:
+                    break
+                if clean_box and got_chips < expected_max_chips:
+                    cur_partial_key = (expected_prompt_sha256, got_chips)
+                    if cur_partial_key == stable_partial_key:
+                        stable_partial_polls += 1
+                    else:
+                        stable_partial_key = cur_partial_key
+                        stable_partial_polls = 1
+                        stable_partial_since = time.monotonic()
+                else:
+                    stable_partial_key = None
+                    stable_partial_polls = 0
+                    stable_partial_since = None
+            else:
+                stable_partial_key = None
+                stable_partial_polls = 0
+                stable_partial_since = None
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.15)
+
+        if box_after is None or box_after["has_blocking_overlay"] or box_after["other_draft_present"]:
+            return None, snap
+        entry_after = box_after["entry"]
+        if entry_after is None or entry_after.get("has_draft") is not True:
+            return None, snap
+        if (
+            entry_after.get("draft_sha256") != expected_prompt_sha256
+            or entry_after.get("draft_tile_id") != expected_stripped_tile_id
+        ):
+            return None, snap
+        observed_chips = int(box_after["chip_count"])
+        if (
+            not (0 <= observed_chips <= expected_max_chips)
+            or box_after["chip_named_count"] != observed_chips
+            or box_after["remove_slot_count"] > 0
+            or len(box_after["clear_buttons"]) != 1
+        ):
+            return None, snap
+        # 带图单在官方确未回填全部芯片时，须在完整等待窗口后连续多帧稳定才采信，避免半加载状态误用旧芯片数清理。
+        if observed_chips < expected_max_chips:
+            if (
+                stable_partial_key != (expected_prompt_sha256, observed_chips)
+                or stable_partial_polls < 2
+                or stable_partial_since is None
+                or (time.monotonic() - stable_partial_since) < 0.45
+            ):
+                return None, snap
+
+        cur_grid_cards = [c for c in snap.get("cards", ()) if isinstance(c, Mapping) and c.get("is_grid_tile") is True]
+        if (
+            not cur_grid_cards
+            or cur_grid_cards[0].get("card_id") != card_id
+            or str(cur_grid_cards[0].get("name") or "").strip() != title
+            or cur_grid_cards[0].get("video_thumbnail") is not False
+            or _classify_strong_failed_grid_tile(cur_grid_cards[0]) != fail_code
+        ):
+            return None, snap
+
+        # 完整原提示已精确核实：先原子落盘失败证据，再尝试清理本次带出的原样草稿与芯片。
+        meta["task_id"] = card_id
+        meta["is_grid_tile"] = True
+        meta["verified_failure"] = {
+            "attempt_id": req.attempt_id,
+            "project_id": project,
+            "card_id": card_id,
+            "code": fail_code,
+            "expected_tile_id": expected_tile_id,
+            "prompt_sha256": expected_prompt_sha256,
+            "verified_via": "reuse_prompt",
+            "verified_at_ns": time.time_ns(),
+        }
+        self._save_attempt_meta(req.attempt_id, meta)
+
+        clear_btn = box_after["clear_buttons"][0]
+        clear_res = self._run_atspi(
+            "clear_reused_prompt",
+            project,
+            expected_prompt_sha256,
+            str(observed_chips),
+            str(clear_btn["name"]).strip(),
+            not_submitted=False,
+        )
+        if clear_res.get("do_action"):
+            clear_deadline = time.monotonic() + 2.5
+            while True:
+                snap = self._snapshot(not_submitted=False)
+                if _project_route(snap) != (project, None):
+                    break
+                if _inspect_prompt_box_state(snap)["is_blank"] or time.monotonic() >= clear_deadline:
+                    break
+                time.sleep(0.15)
+
+        return {"state": "failed", "code": fail_code, "download_controls": []}, snap
+
     def query(self, req: UiQueryRequest) -> UiTaskResult:
         meta_record = self._load_attempt_meta(req.attempt_id)
         if req.channel == "flow_video" and meta_record:
@@ -12314,6 +13304,23 @@ class OfficialFlowUiDriver:
                             ) != meta_record.get("hd_max_credits"))
                     ))):
                 return UiTaskResult(state="unknown", task_id=meta_record.get("task_id"), not_submitted=False)
+            verified_fail = _load_verified_failure(
+                meta_record,
+                attempt_id=req.attempt_id,
+                explicit_task_id=req.task_id,
+                prompt=req.prompt,
+            )
+            if verified_fail is not None:
+                return UiTaskResult(
+                    state="failed",
+                    task_id=verified_fail["card_id"],
+                    credits_quoted=meta_record.get("credits_quoted"),
+                    credits_spent=None,
+                    observed_balance_before=meta_record.get("observed_balance_before"),
+                    observed_balance_after=meta_record.get("observed_balance_after"),
+                    code=verified_fail["code"],
+                    not_submitted=False,
+                )
             if owns_download:
                 self._recover_moved_video(pending, meta_record, output_dir=req.output_dir, prompt=req.prompt)
             elif meta_record.get("verified_asset_id"):
@@ -12420,6 +13427,13 @@ class OfficialFlowUiDriver:
             if obs_after is None:
                 obs_after = _extract_observed_balance(snap)
             c_status = {"state": "succeeded", "code": None, "download_controls": [choice]} if choice else None
+            if c_status is None and bound_id is None:
+                failed_status, snap = self._verify_unbound_failed_video_card(req, snap, meta_record)
+                bound_id = meta_record.get("task_id") or bound_id
+                if obs_after is None:
+                    obs_after = _extract_observed_balance(snap)
+                if failed_status is not None:
+                    c_status = failed_status
         if req.channel == "flow_music" and meta_record and meta_record.get("music_title"):
             if self._music_page(snap) != meta_record.get("music_page"):
                 return UiTaskResult(state="unknown", task_id=bound_id, not_submitted=False)
@@ -12519,6 +13533,24 @@ class OfficialFlowUiDriver:
     def cancel(self, req: UiCancelRequest) -> UiTaskResult:
         """Attempt provably safe cancellation only; never re-submit and never claim post-submit refund."""
         meta_record = self._load_attempt_meta(req.attempt_id)
+        if req.channel == "flow_video" and meta_record is not None:
+            verified_fail = _load_verified_failure(
+                meta_record,
+                attempt_id=req.attempt_id,
+                explicit_task_id=req.task_id,
+                prompt=None,
+            )
+            if verified_fail is not None:
+                return UiTaskResult(
+                    state="failed",
+                    task_id=verified_fail["card_id"],
+                    credits_quoted=meta_record.get("credits_quoted"),
+                    credits_spent=None,
+                    observed_balance_before=meta_record.get("observed_balance_before"),
+                    observed_balance_after=meta_record.get("observed_balance_after"),
+                    code=verified_fail["code"],
+                    not_submitted=False,
+                )
         output_dir = self._media_root / req.attempt_id / "raw"
         raw_params = req.meta.get("parameters")
         parameters: dict[str, Any] = dict(raw_params) if isinstance(raw_params, dict) else {}

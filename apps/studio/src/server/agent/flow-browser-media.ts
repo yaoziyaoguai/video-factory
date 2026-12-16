@@ -277,6 +277,8 @@ export interface FlowBrowserUdsClientOptions {
 }
 
 const FLOW_DEFAULT_REQUEST_TIMEOUT_MS = 95_000;
+// 实测单浏览器串行下旧任务查账排队与视频网页核价可达 106–111 秒，单独放宽视频 /quote 等待且显式 requestTimeoutMs 仍优先。
+const FLOW_VIDEO_QUOTE_TIMEOUT_MS = 210_000;
 const FLOW_VIDEO_QUERY_TIMEOUT_MS = 180_000;
 // 真实 Flow 有图提交需逐张经系统文件框上传并挂槽复核（慢时单张上传可达 45 秒），按图数线性增加等待且封顶至 3 张。
 const FLOW_VIDEO_CREATE_TIMEOUT_PER_IMAGE_MS = 60_000;
@@ -287,6 +289,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
   private readonly socketPath: string;
   private readonly explicitRequestTimeout: boolean;
   private readonly requestTimeoutMs: number;
+  private readonly videoQuoteTimeoutMs: number;
   private readonly videoQueryTimeoutMs: number;
   private readonly downloadTimeoutMs: number;
   private readonly maxDownloadBytes: number;
@@ -298,6 +301,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     this.socketPath = options.socketPath;
     this.explicitRequestTimeout = options.requestTimeoutMs !== undefined;
     this.requestTimeoutMs = options.requestTimeoutMs ?? FLOW_DEFAULT_REQUEST_TIMEOUT_MS;
+    this.videoQuoteTimeoutMs = options.requestTimeoutMs ?? FLOW_VIDEO_QUOTE_TIMEOUT_MS;
     // 视频 GET 会同步核对编辑页、等待官方下载并校验媒体，先于单独的 /media 拉流。
     this.videoQueryTimeoutMs = options.requestTimeoutMs ?? FLOW_VIDEO_QUERY_TIMEOUT_MS;
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
@@ -519,7 +523,13 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
   async quote(req: FlowQuoteRequest, clock?: AgentClock, mode?: "renew"): Promise<ExternalMembershipQuote> {
     let raw: Record<string, unknown>;
     try {
-      raw = await this.requestJson("quote", "POST", "/quote", req);
+      raw = await this.requestJson(
+        "quote",
+        "POST",
+        "/quote",
+        req,
+        req.channel === "flow_video" ? this.videoQuoteTimeoutMs : this.requestTimeoutMs,
+      );
     } catch (error) {
       if (error instanceof FlowSidecarHttpError) {
         if (error.state === "auth_required" || error.code === "AUTH_REQUIRED" || error.status === 401 || error.status === 403) {

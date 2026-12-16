@@ -284,6 +284,9 @@ def compute_input_digest(
     return sha256_bytes(canonical_json(payload).encode("utf-8"))
 
 
+_UDS_RESPONSE_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 def _log_sanitized_exception(context: str, err: BaseException) -> None:
     """Emit ONLY exception class name and short frame summary to stderr (never message/prompt/URL/token)."""
     frames = traceback.extract_tb(err.__traceback__) if err.__traceback__ is not None else []
@@ -292,6 +295,15 @@ def _log_sanitized_exception(context: str, err: BaseException) -> None:
     )
     print(
         f"[flow-browser-api] error context={context} exc={type(err).__name__} trace={trace_summary}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _log_response_disconnect(context: str, err: BaseException) -> None:
+    """Emit ONLY disconnect context and exception class name to stderr (never payload/message/URL/token)."""
+    print(
+        f"[flow-browser-api] response_disconnect context={context} exc={type(err).__name__}",
         file=sys.stderr,
         flush=True,
     )
@@ -1497,13 +1509,46 @@ class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
         return
 
     def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        # 先序列化再写回 UDS，确保非写回阶段的序列化异常仍按 500 处理。
         raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except _UDS_RESPONSE_DISCONNECT_ERRORS as err:
+            self.close_connection = True
+            _log_response_disconnect("send_json", err)
+
+    def _send_media_file(
+        self,
+        media_path: pathlib.Path,
+        content_type: str,
+        sha_hex: str,
+        size_bytes: int,
+    ) -> None:
+        # 本地文件打开与读取留在断连捕获之外，避免吞掉本地磁盘 IO 异常。
+        with media_path.open("rb") as fh:
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(size_bytes))
+                self.send_header("X-Media-Sha256", sha_hex)
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except _UDS_RESPONSE_DISCONNECT_ERRORS as err:
+                self.close_connection = True
+                _log_response_disconnect("send_media", err)
+                return
+            while chunk := fh.read(65536):
+                try:
+                    self.wfile.write(chunk)
+                except _UDS_RESPONSE_DISCONNECT_ERRORS as err:
+                    self.close_connection = True
+                    _log_response_disconnect("send_media", err)
+                    return
 
     def _content_length(self, max_bytes: int) -> int:
         length_header = self.headers.get("Content-Length")
@@ -1680,15 +1725,7 @@ class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
             if method == "GET" and media_match:
                 attempt_id = urllib.parse.unquote(media_match.group(1))
                 media_path, content_type, sha_hex, size_bytes = self.server.service.resolve_verified_media(attempt_id)
-                self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(size_bytes))
-                self.send_header("X-Media-Sha256", sha_hex)
-                self.send_header("Connection", "close")
-                self.end_headers()
-                with media_path.open("rb") as fh:
-                    while chunk := fh.read(65536):
-                        self.wfile.write(chunk)
+                self._send_media_file(media_path, content_type, sha_hex, size_bytes)
                 return
 
             get_match = re.fullmatch(r"/tasks/([^/]+)", route)

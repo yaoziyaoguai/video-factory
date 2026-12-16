@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import json
 import pathlib
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -27,6 +29,7 @@ import threading
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -2531,6 +2534,361 @@ class FlowBrowserApiTests(unittest.TestCase):
             )
             self.assertEqual(st_rej_over, 400)
             self.assertEqual(json.loads(raw_rej_over)["code"], "INVALID_INPUT")
+
+    def test_uds_quote_disconnect_persists_quote_and_logs_once_without_second_500(self) -> None:
+        # 复现真实 /quote 耗时超出客户端超时、对端已关闭 UDS 时的回写断连：
+        # 必须保留已入库报价、不重试驱动、只记录一次断连原因类别（无载荷）、不触发二次 500 或未捕获 traceback。
+        entered = threading.Event()
+        release = threading.Event()
+        done_writing = threading.Event()
+        secret_prompt = "SECRET_PROMPT_DO_NOT_LOG_9911"
+
+        def slow_quote(req: api.UiQuoteRequest) -> api.UiQuoteResult:
+            entered.set()
+            release.wait(timeout=5.0)
+            return api.UiQuoteResult(
+                channel=req.channel,
+                credits=60,
+                output_count=1,
+                unit=contract.VIDEO_CREDIT_UNIT,
+                parameters=dict(req.parameters),
+                observed_balance=23335,
+            )
+
+        self.driver.quote_handler = slow_quote
+        send_statuses: list[int] = []
+        handle_errors: list[Any] = []
+        orig_send_json = api._FlowUdsRequestHandler._send_json
+        orig_handle_error = self.server._httpd.handle_error
+
+        def tracked_send_json(handler: api._FlowUdsRequestHandler, status: int, body: dict[str, Any]) -> None:
+            send_statuses.append(status)
+            try:
+                orig_send_json(handler, status, body)
+            finally:
+                done_writing.set()
+
+        def tracked_handle_error(request: Any, client_address: Any) -> None:
+            handle_errors.append((request, client_address))
+            orig_handle_error(request, client_address)
+
+        payload = json.dumps(
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": secret_prompt,
+                "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            }
+        ).encode("utf-8")
+        raw_http = (
+            b"POST /quote HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(api._FlowUdsRequestHandler, "_send_json", tracked_send_json),
+            mock.patch.object(self.server._httpd, "handle_error", tracked_handle_error),
+            mock.patch.object(sys, "stderr", err_buf),
+        ):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5.0)
+            sock.connect(str(self.socket_path))
+            sock.sendall(raw_http)
+            self.assertTrue(entered.wait(timeout=5.0))
+            # 模拟客户端等待超时后彻底关闭 UDS 连接
+            sock.close()
+            release.set()
+            self.assertTrue(done_writing.wait(timeout=5.0))
+            # 留出极短窗口确认不会再触发二次 500 或 server handle_error
+            time.sleep(0.05)
+
+        self.assertEqual(handle_errors, [])
+        self.assertEqual(send_statuses, [200])
+        self.assertEqual(len(self.driver.quote_calls), 1)
+
+        with sqlite3.connect(self.state_dir / "tasks.db") as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT credits, observed_balance, used_by_attempt_id FROM flow_quotes").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["credits"], 60)
+        self.assertEqual(rows[0]["observed_balance"], 23335)
+        self.assertIsNone(rows[0]["used_by_attempt_id"])
+
+        stderr_text = err_buf.getvalue()
+        self.assertNotIn("http_dispatch", stderr_text)
+        self.assertNotIn("INTERNAL_ERROR", stderr_text)
+        self.assertNotIn(secret_prompt, stderr_text)
+        self.assertNotIn("Traceback", stderr_text)
+        disconnect_lines = [line for line in stderr_text.splitlines() if "response_disconnect" in line]
+        self.assertEqual(len(disconnect_lines), 1)
+        self.assertRegex(disconnect_lines[0], r"context=send_json exc=(BrokenPipeError|ConnectionResetError)")
+
+        # 断连后服务与连接信号量仍保持健康
+        st_health, _, raw_health = uds_request(self.socket_path, "GET", "/health")
+        self.assertEqual(st_health, 200)
+        self.assertEqual(json.loads(raw_health), {"status": "ok", "transport": "unix"})
+
+    def test_uds_write_broken_pipe_and_connection_reset_on_json_and_media(self) -> None:
+        # 分别确定性复现 wfile.write 抛 BrokenPipeError 与 ConnectionResetError：
+        # /quote、/tasks 与 /tasks/{id}/media 均只记录一次原因类别、无载荷、不二次写 500、不改任务状态、不重试业务。
+        secret_prompt = "TOP_SECRET_VIDEO_PROMPT_XYZ"
+
+        class _FailingWriter:
+            def __init__(self, exc: BaseException, *, fail_on_call: int = 1) -> None:
+                self._exc = exc
+                self._fail_on_call = fail_on_call
+                self.calls = 0
+
+            def write(self, _data: bytes) -> int:
+                self.calls += 1
+                if self.calls >= self._fail_on_call:
+                    raise self._exc
+                return len(_data)
+
+            def flush(self) -> None:
+                return None
+
+        def build_handler(method: str, route: str, body: dict[str, Any] | None, writer: _FailingWriter) -> api._FlowUdsRequestHandler:
+            handler = api._FlowUdsRequestHandler.__new__(api._FlowUdsRequestHandler)
+            handler.server = self.server._httpd
+            handler.path = route
+            handler.command = method
+            handler.request_version = "HTTP/1.1"
+            handler.requestline = f"{method} {route} HTTP/1.1"
+            handler.close_connection = False
+            raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+            hdr_lines = [f"Content-Length: {len(raw_body)}\r\n"]
+            if body is not None:
+                hdr_lines.append("Content-Type: application/json\r\n")
+            handler.headers = http.client.parse_headers(io.BytesIO("".join(hdr_lines).encode("ascii")))
+            handler.rfile = io.BytesIO(raw_body)
+            handler.wfile = writer  # type: ignore[assignment]
+            return handler
+
+        for idx, disconnect_exc in enumerate(
+            (BrokenPipeError(32, "Broken pipe"), ConnectionResetError(104, "Connection reset by peer")),
+            start=1,
+        ):
+            with self.subTest(exc=type(disconnect_exc).__name__):
+                # 1) POST /quote 写回（body 写入阶段）断连
+                quote_calls_before = len(self.driver.quote_calls)
+                quote_statuses: list[int] = []
+                orig_send_json = api._FlowUdsRequestHandler._send_json
+
+                def spy_send_json(h: api._FlowUdsRequestHandler, status: int, body: dict[str, Any]) -> None:
+                    quote_statuses.append(status)
+                    orig_send_json(h, status, body)
+
+                writer_q = _FailingWriter(disconnect_exc, fail_on_call=2)
+                handler_q = build_handler(
+                    "POST",
+                    "/quote",
+                    {
+                        "channel": "flow_video",
+                        "modelId": "omni-flash-1.2",
+                        "prompt": f"{secret_prompt}-{idx}",
+                        "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                        "outputCount": 1,
+                    },
+                    writer_q,
+                )
+                err_q = io.StringIO()
+                with (
+                    mock.patch.object(api._FlowUdsRequestHandler, "_send_json", spy_send_json),
+                    mock.patch.object(sys, "stderr", err_q),
+                ):
+                    handler_q._dispatch("POST")
+
+                self.assertEqual(quote_statuses, [200])
+                self.assertTrue(handler_q.close_connection)
+                self.assertEqual(len(self.driver.quote_calls), quote_calls_before + 1)
+                self.assertEqual(
+                    err_q.getvalue().strip(),
+                    f"[flow-browser-api] response_disconnect context=send_json exc={type(disconnect_exc).__name__}",
+                )
+                self.assertNotIn(secret_prompt, err_q.getvalue())
+
+                # 取出刚入库的 quoteId，继续测试 POST /tasks 回写断连时不改任务状态也不重提
+                with sqlite3.connect(self.state_dir / "tasks.db") as conn:
+                    quote_id = conn.execute(
+                        "SELECT quote_id FROM flow_quotes ORDER BY rowid DESC LIMIT 1"
+                    ).fetchone()[0]
+
+                attempt_id = f"att-disconnect-{idx}"
+                submit_calls_before = len(self.driver.submit_calls)
+                task_statuses: list[int] = []
+
+                def spy_task_send(h: api._FlowUdsRequestHandler, status: int, body: dict[str, Any]) -> None:
+                    task_statuses.append(status)
+                    orig_send_json(h, status, body)
+
+                writer_t = _FailingWriter(disconnect_exc, fail_on_call=1)
+                handler_t = build_handler(
+                    "POST",
+                    "/tasks",
+                    {
+                        "attemptId": attempt_id,
+                        "channel": "flow_video",
+                        "modelId": "omni-flash-1.2",
+                        "prompt": f"{secret_prompt}-{idx}",
+                        "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                        "outputCount": 1,
+                        "quoteId": quote_id,
+                        "maxCredits": 20,
+                        "unit": contract.VIDEO_CREDIT_UNIT,
+                    },
+                    writer_t,
+                )
+                err_t = io.StringIO()
+                with (
+                    mock.patch.object(api._FlowUdsRequestHandler, "_send_json", spy_task_send),
+                    mock.patch.object(sys, "stderr", err_t),
+                ):
+                    handler_t._dispatch("POST")
+
+                self.assertEqual(task_statuses, [200])
+                self.assertTrue(handler_t.close_connection)
+                self.assertEqual(len(self.driver.submit_calls), submit_calls_before + 1)
+                self.assertEqual(
+                    err_t.getvalue().strip(),
+                    f"[flow-browser-api] response_disconnect context=send_json exc={type(disconnect_exc).__name__}",
+                )
+                # 通过正常 GET /tasks/{attemptId} 核实任务仍保持 succeeded，未因回写断连改变状态
+                st_get, _, raw_get = uds_request(self.socket_path, "GET", f"/tasks/{attempt_id}")
+                self.assertEqual(st_get, 200)
+                self.assertEqual(json.loads(raw_get)["state"], "succeeded")
+
+                # 2) GET /tasks/{attemptId}/media 流式写回 chunk 时断连：只记一次 send_media，不发二次 500
+                media_json_calls: list[int] = []
+
+                def spy_media_json(h: api._FlowUdsRequestHandler, status: int, body: dict[str, Any]) -> None:
+                    media_json_calls.append(status)
+                    orig_send_json(h, status, body)
+
+                writer_m = _FailingWriter(disconnect_exc, fail_on_call=2)
+                handler_m = build_handler("GET", f"/tasks/{attempt_id}/media", None, writer_m)
+                err_m = io.StringIO()
+                with (
+                    mock.patch.object(api._FlowUdsRequestHandler, "_send_json", spy_media_json),
+                    mock.patch.object(sys, "stderr", err_m),
+                ):
+                    handler_m._dispatch("GET")
+
+                self.assertEqual(media_json_calls, [])
+                self.assertTrue(handler_m.close_connection)
+                self.assertEqual(
+                    err_m.getvalue().strip(),
+                    f"[flow-browser-api] response_disconnect context=send_media exc={type(disconnect_exc).__name__}",
+                )
+                st_get2, _, raw_get2 = uds_request(self.socket_path, "GET", f"/tasks/{attempt_id}")
+                self.assertEqual(st_get2, 200)
+                self.assertEqual(json.loads(raw_get2)["state"], "succeeded")
+
+    def test_uds_client_half_close_shut_wr_still_receives_quote(self) -> None:
+        # 发送端半关闭（SHUT_WR）仍等待响应时，绝不能据此放弃已授权请求。
+        self.driver.quote_handler = lambda req: api.UiQuoteResult(
+            channel=req.channel,
+            credits=60,
+            output_count=1,
+            unit=contract.VIDEO_CREDIT_UNIT,
+            parameters=dict(req.parameters),
+            observed_balance=23335,
+        )
+        payload = json.dumps(
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "半关闭后仍等待报价",
+                "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            }
+        ).encode("utf-8")
+        raw_http = (
+            b"POST /quote HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
+        try:
+            sock.connect(str(self.socket_path))
+            sock.sendall(raw_http)
+            sock.shutdown(socket.SHUT_WR)
+            chunks: list[bytes] = []
+            while chunk := sock.recv(65536):
+                chunks.append(chunk)
+        finally:
+            sock.close()
+        response_bytes = b"".join(chunks)
+        header_part, _, body_part = response_bytes.partition(b"\r\n\r\n")
+        self.assertTrue(header_part.startswith(b"HTTP/1.1 200 "))
+        parsed = json.loads(body_part.decode("utf-8"))
+        self.assertEqual(parsed["credits"], 60)
+        self.assertEqual(parsed["observedBalance"], 23335)
+
+    def test_non_write_business_and_internal_pipe_errors_still_return_expected_http_errors(self) -> None:
+        # 1) 业务错误 ApiHttpError 仍正常映射与返回，绝不吞错
+        def fail_quote(_req: api.UiQuoteRequest) -> api.UiQuoteResult:
+            raise api.UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+
+        self.driver.quote_handler = fail_quote
+        st_biz, _, raw_biz = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "业务报价不可用验证",
+                "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_biz, 422)
+        biz_body = json.loads(raw_biz)
+        self.assertEqual(biz_body["code"], "QUOTE_UNAVAILABLE")
+        self.assertEqual(biz_body["state"], "quote_unavailable")
+        self.assertIs(biz_body["notSubmitted"], True)
+        self.assertNotIn("raw upstream secret text", raw_biz.decode("utf-8"))
+
+        # 2) 非写回阶段抛出 BrokenPipeError / ConnectionResetError / RuntimeError 不得被当作客户端写回断连截获
+        for exc in (
+            BrokenPipeError(32, "internal subprocess pipe SECRET_DETAIL"),
+            ConnectionResetError(104, "internal upstream reset SECRET_DETAIL"),
+            RuntimeError("unexpected internal boom SECRET_DETAIL"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(self.service, "handle_get_task", side_effect=exc),
+                    mock.patch.object(sys, "stderr", err_buf),
+                ):
+                    st_err, _, raw_err = uds_request(self.socket_path, "GET", "/tasks/att-internal-check")
+                self.assertEqual(st_err, 500)
+                self.assertEqual(json.loads(raw_err), {"code": "INTERNAL_ERROR"})
+                stderr_text = err_buf.getvalue()
+                self.assertIn(f"error context=http_dispatch exc={type(exc).__name__}", stderr_text)
+                self.assertNotIn("response_disconnect", stderr_text)
+                self.assertNotIn("SECRET_DETAIL", stderr_text)
+
+        # 3) /tasks/{id}/media 阶段若在 resolve_verified_media / 打开本地文件时抛 BrokenPipeError，仍正常回 500
+        err_media = io.StringIO()
+        with (
+            mock.patch.object(self.service, "resolve_verified_media", side_effect=BrokenPipeError(32, "disk pipe")),
+            mock.patch.object(sys, "stderr", err_media),
+        ):
+            st_m, _, raw_m = uds_request(self.socket_path, "GET", "/tasks/att-media-internal-err/media")
+        self.assertEqual(st_m, 500)
+        self.assertEqual(json.loads(raw_m), {"code": "INTERNAL_ERROR"})
+        self.assertIn("error context=http_dispatch exc=BrokenPipeError", err_media.getvalue())
+        self.assertNotIn("response_disconnect", err_media.getvalue())
 
 
 if __name__ == "__main__":
