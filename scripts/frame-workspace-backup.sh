@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # 用同一条流做备份、校验和回滚。归档密钥在数据卷与备份目录之外独立保存。
+_frame_backup_helper="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/frame-backup-cms.py"
+
 frame_backup_prepare() {
   local key_root=$1 temp
   if [[ -n ${FRAME_BACKUP_AGE_RECIPIENT:-} || -n ${FRAME_BACKUP_AGE_IDENTITY:-} ]]; then
@@ -9,6 +11,8 @@ frame_backup_prepare() {
     frame_archive_name=workspace.tar.gz.age
   else
     command -v openssl >/dev/null || return 1
+    command -v python3 >/dev/null || return 1
+    [[ -r "$_frame_backup_helper" ]] || return 1
     if [[ -n ${FRAME_BACKUP_OPENSSL_CERT:-} || -n ${FRAME_BACKUP_OPENSSL_KEY:-} ]]; then
       : "${FRAME_BACKUP_OPENSSL_CERT:?}" "${FRAME_BACKUP_OPENSSL_KEY:?}"
     else
@@ -31,21 +35,23 @@ frame_backup_prepare() {
 }
 frame_backup_encode() {
   if [[ $frame_archive_name == *.age ]]; then age -r "$FRAME_BACKUP_AGE_RECIPIENT"
-  else openssl cms -encrypt -aes-256-gcm -binary -stream -outform DER -recip "$FRAME_BACKUP_OPENSSL_CERT"
+  else python3 -I "$_frame_backup_helper" encode --cert="$FRAME_BACKUP_OPENSSL_CERT"
   fi
 }
 frame_backup_decode() {
   if [[ $frame_archive_name == *.age ]]; then age --decrypt -i "$FRAME_BACKUP_AGE_IDENTITY" "$1"
-  else openssl cms -decrypt -binary -inform DER -in "$1" -recip "$FRAME_BACKUP_OPENSSL_CERT" -inkey "$FRAME_BACKUP_OPENSSL_KEY"
+  else python3 -I "$_frame_backup_helper" decode --cert="$FRAME_BACKUP_OPENSSL_CERT" --key="$FRAME_BACKUP_OPENSSL_KEY" --in="$1"
   fi
 }
 frame_backup_write() {
   local source=$1 directory=$2
+  # 函数作为 if/|| 条件运行时 Bash 会忽略子壳内 set -e，显式 && 链保证任一步失败即中止清理且不发布。
   ( set -e -o pipefail; umask 077
-    trap 'rm -f "$directory/$frame_archive_name.partial"' EXIT
-    tar czf - -C "$source" . | frame_backup_encode > "$directory/$frame_archive_name.partial"
-    chmod 600 "$directory/$frame_archive_name.partial"
-    frame_backup_decode "$directory/$frame_archive_name.partial" | tar tzf - > "$directory/workspace-files.txt"
-    mv "$directory/$frame_archive_name.partial" "$directory/$frame_archive_name"
+    trap 'rm -f "$directory/$frame_archive_name.partial" "$directory/workspace-files.txt.partial"' EXIT
+    tar czf - -C "$source" . | frame_backup_encode > "$directory/$frame_archive_name.partial" \
+      && chmod 600 "$directory/$frame_archive_name.partial" \
+      && frame_backup_decode "$directory/$frame_archive_name.partial" | tar tzf - > "$directory/workspace-files.txt.partial" \
+      && mv "$directory/workspace-files.txt.partial" "$directory/workspace-files.txt" \
+      && mv "$directory/$frame_archive_name.partial" "$directory/$frame_archive_name"
   )
 }

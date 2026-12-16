@@ -107,6 +107,21 @@ python3 -m venv .local/edge-tts
 
 发布脚本直接将数据卷的压缩流写入加密归档，目录权限 0700，归档和应用环境文件 0600。默认用 OpenSSL CMS AES-256-GCM，首次发布在应用宿主目录的 `.frame-backup-keys/` 创建独立恢复身份。请离线保管该目录，移机恢复需要它与目标版本的数据库主密钥。已有恢复身份可通过部署环境的 `FRAME_BACKUP_OPENSSL_CERT` 和 `FRAME_BACKUP_OPENSSL_KEY` 指定。也可提供 `FRAME_BACKUP_AGE_RECIPIENT` 与 `FRAME_BACKUP_AGE_IDENTITY` 使用 age。脚本以相应身份实际解密并校验 tar 后才切换应用，回滚读取同一归档。
 
+使用 CMS 时，发布和恢复主机需要 Python 3.10 或更高版本以及支持 AES-256-GCM 的 OpenSSL。新版 `workspace.tar.gz.cms` 仍是一个文件。压缩流每 8 MiB 交给 OpenSSL 独立加密。恢复时先核对整份密文的顺序、长度和摘要，再逐块认证解密。这样发布所需的校验内存随分块大小变化，素材增多只会增加块数。解密入口同时支持旧版单个 CMS 文件，读取旧文件仍需按整份归档大小预留内存。`age` 归档保持原格式。
+
+离线恢复需保留 [备份脚本](../../scripts/frame-workspace-backup.sh)、[分块读写程序](../../scripts/frame-backup-cms.py) 和原恢复身份。新版文件请用 `frame_backup_decode` 读取。以下命令在仓库根目录执行，`IDENTITY` 指向原恢复身份的离线副本，`ARCHIVE` 指向待核对的 CMS 文件。示例只校验目录，不向生产卷写入。
+
+```bash
+(
+  set -euo pipefail
+  export FRAME_BACKUP_OPENSSL_CERT="$IDENTITY/recovery.crt"
+  export FRAME_BACKUP_OPENSSL_KEY="$IDENTITY/recovery.key"
+  source scripts/frame-workspace-backup.sh
+  frame_backup_prepare "$IDENTITY"
+  frame_backup_decode "$ARCHIVE" | tar tzf - >/dev/null
+)
+```
+
 发布成功并提交标记后，[发布脚本](../../scripts/deploy-frame.sh)会自动清理历史遗留的 `video_factory_before_*` 与 `video_factory_failed_*` 容器、`/var/backups/video-factory/frame-*` 加密备份目录及未被引用的旧版 `release-*` 镜像，并始终保留本次切换前容器、本次备份、当前版本及在用或受保护镜像。本机直接执行时默认按低存储保留 `FRAME_KEEP_BEFORE_CONTAINERS=1`、`FRAME_KEEP_BACKUPS=2`、`FRAME_KEEP_RELEASE_IMAGES=2`，[CI/CD 生产发布](../../.github/workflows/ci-cd.yml)在远端调用同一脚本时显式覆盖为 `2`、`5`、`3`，以保留更多线上历史备份与镜像。
 
 `GET /api/health` 返回进程活性、SQLite 是否可取写锁和已配置创作 socket 的连接状态。数据库忙或 socket 中断时返回 503。可通过 `FRAME_MEDIA_RETENTION_DAYS` 调整历史草稿保留天数，默认 30 天。个人设置中可查看定稿、草稿与可清理字节。
