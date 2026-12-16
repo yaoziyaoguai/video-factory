@@ -6744,6 +6744,69 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             self.assertEqual((next_err.exception.code, next_err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
             self.assertEqual(music_state["prompt"], "", "跨请求不保留旧 Frame 标题豁免，不得写入下一笔提示词")
 
+    def test_cookie_service_concurrent_do_get_logs_one_json_per_line(self) -> None:
+        """COOKIE_SERVICE do_GET 在多线程并发写入 stdout 时必须保持每条 JSON 完整独占一行。"""
+        smoke_path = REPO_ROOT / "scripts" / "smoke-flow-browser-container.py"
+        smoke_spec = importlib.util.spec_from_file_location("smoke_cookie_service_mod", smoke_path)
+        self.assertIsNotNone(smoke_spec and smoke_spec.loader)
+        smoke_mod = importlib.util.module_from_spec(smoke_spec)
+        smoke_spec.loader.exec_module(smoke_mod)
+
+        svc_src = smoke_mod.COOKIE_SERVICE
+        self.assertIn("serve_forever()", svc_src)
+        code = compile(svc_src.rsplit("http.server.ThreadingHTTPServer", 1)[0], "<cookie_service>", "exec")
+        ns: dict = {}
+        with mock.patch.object(sys, "argv", ["cookie_service", "m1"]):
+            exec(code, ns)
+
+        Handler = ns["Handler"]
+        svc_time = ns["time"]
+        chunks: list[str] = []
+
+        class _YieldingStdout:
+            def write(self, data: str) -> int:
+                # 切分写入并在中间让出 GIL：只有 LOG_LOCK 覆盖整行写+刷新时，多线程输出才不会交错出 Extra data。
+                half = len(data) // 2
+                chunks.append(data[:half])
+                svc_time.sleep(0.0005)
+                chunks.append(data[half:])
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(8)
+
+        def worker(tid: int) -> None:
+            try:
+                barrier.wait(timeout=5)
+                for step in range(5):
+                    h = Handler.__new__(Handler)
+                    h.path = "/set" if step == 0 else f"/landing/{tid}/{step}"
+                    h.headers = {"Cookie": "flowmarker=m1; flowsession=m1_sess"}
+                    h.wfile = io.BytesIO()
+                    h.send_response = lambda *_a, **_k: None
+                    h.send_header = lambda *_a, **_k: None
+                    h.end_headers = lambda *_a, **_k: None
+                    h.do_GET()
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with mock.patch.object(sys, "stdout", _YieldingStdout()):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        lines = "".join(chunks).splitlines()
+        self.assertEqual(len(lines), 40)
+        parsed = [json.loads(line) for line in lines if line.startswith("{")]
+        self.assertEqual(len(parsed), 40)
+        self.assertEqual(sum(1 for rec in parsed if rec["set_cookie_sent"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

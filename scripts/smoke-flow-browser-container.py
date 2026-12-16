@@ -251,6 +251,7 @@ FAST_MARK = f"{MARK}_fast"
 SESS_MARK = f"{MARK}_sess"
 FAST_SESS_MARK = f"{MARK}_fast_sess"
 ISSUED_LOCK = threading.Lock()
+LOG_LOCK = threading.Lock()
 ISSUED_PATHS = set()
 
 ONE_SHOT_ROUTES = {
@@ -300,7 +301,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     ISSUED_PATHS.add(self.path)
                     cookies_to_send = list(candidate_cookies)
                     set_cookie_sent = True
-        print(json.dumps({
+        log_line = json.dumps({
             "t": round(time.time(), 3),
             "path": self.path,
             "marker_received": received,
@@ -308,7 +309,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "session_received": session_received,
             "fast_session_received": fast_session_received,
             "set_cookie_sent": set_cookie_sent,
-        }), flush=True)
+        }) + "\n"
+        with LOG_LOCK:
+            sys.stdout.write(log_line)
+            sys.stdout.flush()
         if redirect_to is not None:
             self.send_response(302)
             for hdr in cookies_to_send:
