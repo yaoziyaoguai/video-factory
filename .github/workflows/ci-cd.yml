@@ -276,4 +276,4 @@ jobs:
             else
               docker load -i "$image"
             fi
-            bash "$release_path/scripts/deploy-frame.sh"
+            FRAME_KEEP_BEFORE_CONTAINERS=2 FRAME_KEEP_BACKUPS=5 FRAME_KEEP_RELEASE_IMAGES=3 bash "$release_path/scripts/deploy-frame.sh"
