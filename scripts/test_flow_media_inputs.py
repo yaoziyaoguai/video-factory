@@ -109,6 +109,12 @@ class _FakeAtspiDesktop:
         with_file_dialog: bool = True,
         history_prompt: str | None = None,
         balance_text: str | None = None,
+        doc_title: str = "Flow",
+        frame_title: str = "Flow - Chromium",
+        doc_bbox: tuple[int, int, int, int] | None = None,
+        frame_bbox: tuple[int, int, int, int] | None = None,
+        include_timeline: bool = True,
+        tabs: list[Any] | None = None,
     ) -> None:
         self.action_log: list[tuple[str, str]] = []
         self.dialog_path = ""
@@ -118,6 +124,12 @@ class _FakeAtspiDesktop:
         self._duration_str = duration_str
         self._history_prompt = history_prompt
         self._balance_text = balance_text
+        self._doc_title = doc_title
+        self._frame_title = frame_title
+        self._doc_bbox = doc_bbox
+        self._frame_bbox = frame_bbox
+        self._include_timeline = include_timeline
+        self._tabs = list(tabs or [])
         self._menu_items: list[Any] = []
         self._extra_doc_children: list[Any] = []
         self._rebuild()
@@ -244,7 +256,7 @@ class _FakeAtspiDesktop:
                 self._node("static", self._duration_str),
             ],
         )
-        doc_children: list[Any] = [timeline]
+        doc_children: list[Any] = [timeline] if self._include_timeline else []
         if self._balance_text:
             doc_children.append(self._node("static", self._balance_text, text=self._balance_text))
         if self._history_prompt:
@@ -263,8 +275,20 @@ class _FakeAtspiDesktop:
         doc_children.extend(self._extra_doc_children)
         if self._menu_items:
             doc_children.append(self._node("popup menu", children=self._menu_items))
-        doc = self._node("document web", "Flow", children=doc_children)
-        chrome_frame = self._node("frame", "Flow - Chromium", states=["showing", "visible"], children=[addr, doc])
+        doc_kwargs: dict[str, Any] = {"bbox": self._doc_bbox} if self._doc_bbox is not None else {}
+        frame_kwargs: dict[str, Any] = {"bbox": self._frame_bbox} if self._frame_bbox is not None else {}
+        doc = self._node("document web", self._doc_title, children=doc_children, **doc_kwargs)
+        frame_children: list[Any] = []
+        if self._tabs:
+            frame_children.append(self._node("page tab list", children=self._tabs))
+        frame_children.extend([addr, doc])
+        chrome_frame = self._node(
+            "frame",
+            self._frame_title,
+            states=["showing", "visible"],
+            children=frame_children,
+            **frame_kwargs,
+        )
 
         top_windows = [chrome_frame]
         if self.dialog_open:
@@ -5168,6 +5192,516 @@ class FlowUnboundMultiCandidateHistoryAndBackButtonTests(unittest.TestCase):
                 click_box.assert_not_called()
                 saved = driver._load_attempt_meta(att_id)
                 self.assertIsNone(saved["task_id"])
+
+    def test_unbound_x1_single_visible_old_candidate_excluded_when_new_card_load_failed_never_retries_or_fails(self) -> None:
+        """When the new tile shows '视频加载失败。' (video_thumbnail=False) and the sole remaining
+        visible video_thumbnail=True card is proven old by earlier same-project pre_click_card_ids,
+        historical exclusion must still run on len(candidates)==1: return unknown (never failed),
+        never click the old card, and never click '重试'."""
+        cases = (
+            ("sole_visible_old_on_screen", [20, 200, 200, 120], True),
+            ("sole_visible_old_offscreen_y1869", [20, 1869, 200, 200], True),
+            ("load_failed_card_only_no_old_video", None, False),
+        )
+        for label, old_bbox, keep_old_video in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(new_on_top=True)
+                self._save_earlier_attempts(
+                    driver,
+                    old_video_id=fx["old_video_id"],
+                    old_image_id=fx["old_image_id"],
+                    old_14_ids=fx["old_14_ids"],
+                )
+                retry_btn = {
+                    **self._btn("重试", index=0),
+                    "in_grid": True,
+                    "bbox": [40, 80, 72, 32],
+                }
+                fx["new_video_card"]["video_thumbnail"] = False
+                fx["new_video_card"]["texts"] = [fx["new_title"], "视频加载失败。", "重试"]
+                fx["new_video_card"]["control_indices"] = [0]
+                fx["grid_snap"]["controls"] = [retry_btn]
+                fx["grid_snap"]["texts"] = ["1,140 个 Google Flow 点数", "视频加载失败。"]
+                if keep_old_video:
+                    for c in fx["grid_snap"]["cards"]:
+                        if c["card_id"] == fx["old_video_id"]:
+                            c["bbox"] = list(old_bbox)
+                else:
+                    fx["grid_snap"]["cards"] = [
+                        c for c in fx["grid_snap"]["cards"] if c["card_id"] != fx["old_video_id"]
+                    ]
+
+                # 卡内“视频加载失败。”/英文加载失败属于临时预览加载异常，绝不能被判定为生成失败；真实“生成失败”仍判 failed
+                card_st = ui.inspect_card_status(
+                    fx["new_video_card"],
+                    fx["grid_snap"]["controls"],
+                    formats=("mp4", "webm"),
+                    page_url=fx["grid_snap"]["address_url"],
+                )
+                self.assertEqual(card_st["state"], "unknown")
+                en_load_fail_st = ui.inspect_card_status(
+                    {**fx["new_video_card"], "texts": [fx["new_title"], "Video failed to load."]},
+                    fx["grid_snap"]["controls"],
+                    formats=("mp4", "webm"),
+                    page_url=fx["grid_snap"]["address_url"],
+                )
+                self.assertEqual(en_load_fail_st["state"], "unknown")
+                real_fail_st = ui.inspect_card_status(
+                    {**fx["new_video_card"], "texts": [fx["new_title"], "生成失败"]},
+                    fx["grid_snap"]["controls"],
+                    formats=("mp4", "webm"),
+                    page_url=fx["grid_snap"]["address_url"],
+                )
+                self.assertEqual((real_fail_st["state"], real_fail_st["code"]), ("failed", "GENERATION_FAILED"))
+
+                att_id = f"att-load-fail-{label}"
+                self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=fx["grid_snap"]),
+                    mock.patch.object(driver, "_move_mouse") as move_mouse,
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "unknown")
+                move_mouse.assert_not_called()
+                click_box.assert_not_called()
+                click_ctrl.assert_not_called()
+                saved = driver._load_attempt_meta(att_id)
+                self.assertIsNone(saved["task_id"])
+                self.assertIsNone(saved.get("verified_tile_id"))
+                self.assertEqual(saved["pre_click_card_ids"], fx["old_14_ids"])
+
+    def test_renamed_video_download_rejects_offscreen_candidate_center_using_real_viewport_bounds(self) -> None:
+        """Candidate click must check real window_bbox/doc_bbox bounds (never hardcoded 900):
+        reject off-screen centers like y=1969, above doc top, or past right edge, while allowing
+        the exact same y=1050 card when the real browser/document viewport is tall enough."""
+        # 1) 验证真实 AT-SPI snapshot 采出 window_bbox 与 doc_bbox
+        vp_desktop = _FakeAtspiDesktop(
+            address_url=f"https://flow.google.com/project/{self.PROJECT_ID}",
+            with_file_dialog=False,
+            doc_bbox=(0, 80, 1280, 820),
+            frame_bbox=(0, 0, 1280, 900),
+            include_timeline=False,
+        )
+        rc, real_snap = vp_desktop.run("snapshot")
+        self.assertEqual(rc, 0)
+        self.assertEqual(real_snap.get("window_bbox"), [0, 0, 1280, 900])
+        self.assertEqual(real_snap.get("doc_bbox"), [0, 80, 1280, 820])
+
+        # 2) 动态视口边界：同一张 y=1050 卡片在 900 高窗口被拒，在 1400 高窗口正常通过
+        offscreen_cases = (
+            ("below_900_y1869", [20, 1869, 200, 200], [0, 0, 1280, 900], [0, 80, 1280, 820]),
+            ("below_900_y1050", [20, 1050, 200, 120], [0, 0, 1280, 900], [0, 80, 1280, 820]),
+            ("above_doc_top_y10", [20, 10, 200, 40], [0, 0, 1280, 900], [0, 80, 1280, 820]),
+            ("right_of_window_x1220", [1220, 200, 200, 120], [0, 0, 1280, 900], [0, 80, 1280, 820]),
+        )
+        for label, card_bbox, win_bbox, doc_bbox in offscreen_cases:
+            with self.subTest(offscreen=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(new_on_top=True)
+                fx["new_video_card"]["bbox"] = list(card_bbox)
+                grid_snap = {
+                    **fx["grid_snap"],
+                    "window_bbox": list(win_bbox),
+                    "doc_bbox": list(doc_bbox),
+                    "cards": [c for c in fx["grid_snap"]["cards"] if c["card_id"] != fx["old_video_id"]],
+                }
+                att_id = f"att-vp-neg-{label}"
+                self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=grid_snap),
+                    mock.patch.object(driver, "_move_mouse") as move_mouse,
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "unknown")
+                move_mouse.assert_not_called()
+                click_box.assert_not_called()
+                click_ctrl.assert_not_called()
+                self.assertIsNone(driver._load_attempt_meta(att_id)["task_id"])
+
+        # 同一张 y=1050（中心 y=1110）卡片在 1400 屏高窗口内应放行并完成取回
+        with self.subTest(in_viewport="same_y1050_in_1400_window"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            fx = self._build_14_to_17_fixture(new_on_top=True)
+            fx["new_video_card"]["bbox"] = [20, 1050, 200, 120]
+            grid_snap = {
+                **fx["grid_snap"],
+                "window_bbox": [0, 0, 1280, 1400],
+                "doc_bbox": [0, 80, 1280, 1320],
+                "cards": [c for c in fx["grid_snap"]["cards"] if c["card_id"] != fx["old_video_id"]],
+            }
+            att_id = "att-vp-pos-1400"
+            self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+            detail_closed, detail_menu, orig_item = self._detail_snaps(title=fx["new_title"])
+            clicked_boxes: list[list[int]] = []
+
+            def fake_click(ctrl: dict[str, Any], *, not_submitted: bool) -> None:
+                if ctrl["name"] == orig_item["name"]:
+                    _make_mp4(driver._browser_downloads_dir / f"{att_id}.mp4", 15, height=720)
+
+            snaps = iter([detail_closed, detail_menu])
+            req = UiQueryRequest(
+                attempt_id=att_id,
+                channel="flow_video",
+                unit=VIDEO_CREDIT_UNIT,
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "outputCount": 1},
+                task_id=None,
+                output_dir=driver._media_root / att_id / "raw",
+                meta={},
+                prompt=self.LONG_PROMPT,
+            )
+            with (
+                mock.patch.object(driver, "_navigate_to_channel", return_value=grid_snap),
+                mock.patch.object(driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps)),
+                mock.patch.object(driver, "_move_mouse", return_value=None),
+                mock.patch.object(driver, "_click_bbox", side_effect=lambda b, *, not_submitted: clicked_boxes.append(list(b))),
+                mock.patch.object(driver, "_click_control", side_effect=fake_click),
+                mock.patch.object(driver, "_return_from_asset_detail_to_project_grid", return_value=grid_snap),
+                mock.patch.object(driver, "_read_balance_from_account_panel", return_value=(1140, grid_snap)),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res = driver.query(req)
+
+            self.assertEqual(res.state, "succeeded")
+            self.assertEqual(clicked_boxes, [[20, 1050, 200, 120]])
+
+    def test_navigate_to_channel_auth_wall_heavy_marketing_home_and_logged_in_home_distinction(self) -> None:
+        """Integrated navigation/query tests through the real AT-SPI helper:
+        1) accounts.google.com on entry, after tab switch, or after new navigation returns AUTH_REQUIRED
+           without opening extra tabs, switching away, touching login UI, or losing in-flight attempt meta;
+        2) file dialog protection takes precedence over auth URL;
+        3) signed-out marketing landing page (zh '使用 Google Flow 开启创作'/'使用 Google Flow 创建' & en
+           'Create with Google Flow', including heavy >500-node DOM) returns AUTH_REQUIRED without looping;
+        4) logged-in Flow home sharing the exact same 'AI Creative Studio' title (with composer or workspace)
+           continues normally without false AUTH_REQUIRED."""
+        def _bind_real_atspi(desktop: _FakeAtspiDesktop, on_tab_select: Any = None) -> Any:
+            def _run(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+                rc, payload = desktop.run(*args)
+                if rc != 0:
+                    raise ui.UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+                if args and args[0] == "select_channel_tab" and payload.get("matched") and on_tab_select is not None:
+                    on_tab_select()
+                return payload
+            return _run
+
+        # 1) 当前已在 accounts.google.com：quote/submit(not_submitted=True) 与在途 query(not_submitted=False)
+        #    及 flow_music 均直接给 AUTH_REQUIRED，绝不切标签、不新开标签、不操作 UI，且保留原单 meta 供登录后继续查询。
+        with self.subTest(case="entry_google_auth_wall"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            fx = self._build_14_to_17_fixture(new_on_top=True)
+            att_id = "att-auth-inflight"
+            self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+            auth_desktop = _FakeAtspiDesktop(
+                address_url="https://accounts.google.com/v3/signin/accountchooser",
+                with_file_dialog=False,
+                doc_title="Sign in - Google Accounts",
+                frame_title="Sign in - Google Accounts - Chromium",
+                doc_bbox=(0, 80, 1280, 820),
+                frame_bbox=(0, 0, 1280, 900),
+                include_timeline=False,
+            )
+            auth_desktop._extra_doc_children = [
+                auth_desktop._node("static", "Signed out", text="Signed out"),
+                auth_desktop._node("password text", "Enter your password", states=["enabled", "editable", "showing", "visible"]),
+            ]
+            auth_desktop._rebuild()
+            # 确认 snapshot 在 Google 账号页直接短路，绝不读取/返回账号页凭据控件
+            rc_auth, auth_snap = auth_desktop.run("snapshot")
+            self.assertEqual((rc_auth, auth_snap["controls"], auth_snap["texts"]), (0, [], []))
+
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=_bind_real_atspi(auth_desktop)),
+                mock.patch.object(ui, "detect_browser") as mock_detect,
+                mock.patch.object(ui.subprocess, "run") as mock_sub_run,
+            ):
+                for ch in ("flow_video", "flow_music"):
+                    with self.assertRaises(UiDriverError) as err_pre:
+                        driver._navigate_to_channel(ch, preserve_if_same_origin=True, not_submitted=True)
+                    self.assertEqual((err_pre.exception.code, err_pre.exception.not_submitted), ("AUTH_REQUIRED", True))
+
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                with self.assertRaises(UiDriverError) as err_q:
+                    driver.query(req)
+                self.assertEqual((err_q.exception.code, err_q.exception.not_submitted), ("AUTH_REQUIRED", False))
+
+            mock_detect.assert_not_called()
+            mock_sub_run.assert_not_called()
+            self.assertEqual(auth_desktop.action_log, [])
+            saved = driver._load_attempt_meta(att_id)
+            self.assertTrue(saved["submitted"])
+            self.assertIsNone(saved["task_id"])
+            self.assertIsNone(saved["staged_media_path"])
+            self.assertEqual(saved["pre_click_card_ids"], fx["old_14_ids"])
+
+        # 2) 文件对话框保护优先于 Google auth URL 判断
+        with self.subTest(case="file_dialog_precedes_auth_url"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            dlg_auth_desktop = _FakeAtspiDesktop(
+                address_url="https://accounts.google.com/v3/signin",
+                with_file_dialog=True,
+                doc_title="Sign in - Google Accounts",
+                frame_title="Sign in - Google Accounts - Chromium",
+                include_timeline=False,
+            )
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_run_atspi", side_effect=_bind_real_atspi(dlg_auth_desktop)),
+                mock.patch.object(ui, "detect_browser") as mock_detect,
+                mock.patch.object(ui.subprocess, "run") as mock_sub_run,
+            ):
+                with self.assertRaises(UiDriverError) as err_dlg:
+                    driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+                self.assertEqual((err_dlg.exception.code, err_dlg.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                paused = driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=False)
+                self.assertTrue(paused.get("file_dialogs"))
+            mock_detect.assert_not_called()
+            mock_sub_run.assert_not_called()
+
+        # 3) 切已有标签落入 accounts.google.com、或新导航重定向到 accounts.google.com：立即 AUTH_REQUIRED，不循环新开标签
+        with self.subTest(case="tab_switch_and_new_nav_to_google_auth"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            tab_desktop = _FakeAtspiDesktop(
+                address_url="about:blank",
+                with_file_dialog=False,
+                doc_title="Blank",
+                frame_title="Chromium",
+                include_timeline=False,
+            )
+            tab_blank = tab_desktop._node("page tab", "New Tab", states=["enabled", "selected", "showing", "visible"])
+            tab_flow = tab_desktop._node("page tab", "Google Flow - Tour", states=["enabled", "showing", "visible"])
+            tab_desktop._tabs = [tab_blank, tab_flow]
+            tab_desktop._rebuild()
+
+            def _switch_to_auth() -> None:
+                tab_desktop._address_url = "https://accounts.google.com/v3/signin/identifier"
+                tab_desktop._doc_title = "Sign in - Google Accounts"
+                tab_desktop._rebuild()
+
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=_bind_real_atspi(tab_desktop, on_tab_select=_switch_to_auth)),
+                mock.patch.object(ui, "detect_browser") as mock_detect,
+                mock.patch.object(ui.subprocess, "run") as mock_sub_run,
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                with self.assertRaises(UiDriverError) as err_tab:
+                    driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=False, expected_project_id=self.PROJECT_ID)
+                self.assertEqual((err_tab.exception.code, err_tab.exception.not_submitted), ("AUTH_REQUIRED", False))
+            mock_detect.assert_not_called()
+            mock_sub_run.assert_not_called()
+
+            # 无可用标签时通过 browser_bin 导航一次后落入 accounts.google.com：直接 AUTH_REQUIRED，不二次新开
+            nav_desktop = _FakeAtspiDesktop(
+                address_url="about:blank",
+                with_file_dialog=False,
+                doc_title="Blank",
+                frame_title="Chromium",
+                include_timeline=False,
+            )
+
+            def _launch_to_auth(*_args: Any, **_kwargs: Any) -> Any:
+                nav_desktop._address_url = "https://accounts.google.com/v3/signin"
+                nav_desktop._doc_title = "Sign in - Google Accounts"
+                nav_desktop._rebuild()
+                return mock.Mock(returncode=0)
+
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=_bind_real_atspi(nav_desktop)),
+                mock.patch.object(ui, "detect_browser", return_value="/usr/bin/chromium"),
+                mock.patch.object(ui.subprocess, "run", side_effect=_launch_to_auth) as mock_launch,
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                with self.assertRaises(UiDriverError) as err_nav:
+                    driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+                self.assertEqual((err_nav.exception.code, err_nav.exception.not_submitted), ("AUTH_REQUIRED", True))
+            self.assertEqual(mock_launch.call_count, 1)
+            self.assertEqual(nav_desktop.action_log, [])
+
+        # 4) 官方未登录营销首页（含现场实测中文无障碍名「使用 Google Flow 开启创作」/文案「使用 Google Flow 创建」与英文 Create with Google Flow；
+        #    覆盖 >500 节点重页短路与常规页两种路径）：均报 AUTH_REQUIRED，不循环新开标签、不点击营销 CTA
+        marketing_cases = (
+            ("zh_heavy_acc_name_and_visible_text", "使用 Google Flow 开启创作", "", "使用 Google Flow 创建", 520),
+            ("zh_visible_label_only", "", "使用 Google Flow 创建", None, 10),
+            ("en_heavy_create_with_google_flow", "Create with Google Flow", "Create with Google Flow", None, 520),
+        )
+        for label, cta_name, cta_text, cta_child_text, filler_count in marketing_cases:
+            with self.subTest(marketing=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(new_on_top=True)
+                att_id = f"att-mkt-{label}"
+                self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+                mkt_desktop = _FakeAtspiDesktop(
+                    address_url="https://flow.google.com/",
+                    with_file_dialog=False,
+                    doc_title="Flow - AI Creative Studio",
+                    frame_title="Flow - AI Creative Studio - Chromium",
+                    doc_bbox=(0, 80, 1280, 820),
+                    frame_bbox=(0, 0, 1280, 900),
+                    include_timeline=False,
+                )
+                cta_children = [mkt_desktop._node("static", cta_child_text, text=cta_child_text)] if cta_child_text else []
+                mkt_desktop._extra_doc_children = [
+                    mkt_desktop._node("button", cta_name, text=cta_text, children=cta_children),
+                    *[mkt_desktop._node("static", f"Showcase item {i}") for i in range(filler_count)],
+                ]
+                mkt_desktop._rebuild()
+
+                with (
+                    mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                    mock.patch.object(driver, "_run_atspi", side_effect=_bind_real_atspi(mkt_desktop)),
+                    mock.patch.object(ui, "detect_browser") as mock_detect,
+                    mock.patch.object(ui.subprocess, "run") as mock_sub_run,
+                ):
+                    with self.assertRaises(UiDriverError) as err_pre:
+                        driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+                    self.assertEqual((err_pre.exception.code, err_pre.exception.not_submitted), ("AUTH_REQUIRED", True))
+
+                    req = UiQueryRequest(
+                        attempt_id=att_id,
+                        channel="flow_video",
+                        unit=VIDEO_CREDIT_UNIT,
+                        model_id="omni-flash-1.2",
+                        parameters={"durationSeconds": 15, "outputCount": 1},
+                        task_id=None,
+                        output_dir=driver._media_root / att_id / "raw",
+                        meta={},
+                        prompt=self.LONG_PROMPT,
+                    )
+                    with self.assertRaises(UiDriverError) as err_q:
+                        driver.query(req)
+                    self.assertEqual((err_q.exception.code, err_q.exception.not_submitted), ("AUTH_REQUIRED", False))
+
+                mock_detect.assert_not_called()
+                mock_sub_run.assert_not_called()
+                self.assertEqual(mkt_desktop.action_log, [])
+                self.assertTrue(driver._load_attempt_meta(att_id)["submitted"])
+
+        # 5) 同标题 "Flow - AI Creative Studio" 的已登录主页（含真实创作框或项目工作台入口）：绝不误判为未登录营销页
+        with self.subTest(case="logged_in_creative_studio_with_composer"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            home_composer = _FakeAtspiDesktop(
+                address_url="https://flow.google.com/",
+                with_file_dialog=False,
+                doc_title="Flow - AI Creative Studio",
+                frame_title="Flow - AI Creative Studio - Chromium",
+                doc_bbox=(0, 80, 1280, 820),
+                frame_bbox=(0, 0, 1280, 900),
+                include_timeline=False,
+            )
+            home_composer._extra_doc_children = [
+                home_composer._node(
+                    "entry",
+                    "请描述视频内容",
+                    text="",
+                    states=["enabled", "sensitive", "editable", "multi line", "showing", "visible"],
+                    editable_text=True,
+                ),
+                *[home_composer._node("static", f"Gallery card {i}") for i in range(520)],
+            ]
+            home_composer._rebuild()
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=_bind_real_atspi(home_composer)),
+                mock.patch.object(ui, "detect_browser") as mock_detect,
+                mock.patch.object(ui.subprocess, "run") as mock_sub_run,
+            ):
+                snap_home = driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+            self.assertEqual(snap_home["address_url"], "https://flow.google.com/")
+            self.assertFalse(snap_home.get("marketing_landing"))
+            mock_detect.assert_not_called()
+            mock_sub_run.assert_not_called()
+
+        with self.subTest(case="logged_in_creative_studio_with_new_project_switches_to_project_tab"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            home_projects = _FakeAtspiDesktop(
+                address_url="https://flow.google.com/",
+                with_file_dialog=False,
+                doc_title="Flow - AI Creative Studio",
+                frame_title="Flow - AI Creative Studio - Chromium",
+                doc_bbox=(0, 80, 1280, 820),
+                frame_bbox=(0, 0, 1280, 900),
+                include_timeline=False,
+            )
+            tab_home = home_projects._node("page tab", "Flow - AI Creative Studio", states=["enabled", "selected", "showing", "visible"])
+            tab_proj = home_projects._node("page tab", "Google Flow - Tour Project", states=["enabled", "showing", "visible"])
+            home_projects._tabs = [tab_home, tab_proj]
+            home_projects._extra_doc_children = [
+                home_projects._node("button", "新建项目", text="新建项目"),
+            ]
+            home_projects._rebuild()
+
+            def _switch_to_project() -> None:
+                home_projects._address_url = f"https://flow.google.com/project/{self.PROJECT_ID}"
+                home_projects._doc_title = "Google Flow - Tour Project"
+                home_projects._extra_doc_children = [
+                    home_projects._node(
+                        "entry",
+                        "请描述视频内容",
+                        text="",
+                        states=["enabled", "sensitive", "editable", "multi line", "showing", "visible"],
+                        editable_text=True,
+                    ),
+                ]
+                home_projects._rebuild()
+
+            with (
+                mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(driver, "_run_atspi", side_effect=_bind_real_atspi(home_projects, on_tab_select=_switch_to_project)),
+                mock.patch.object(ui, "detect_browser") as mock_detect,
+                mock.patch.object(ui.subprocess, "run") as mock_sub_run,
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                snap_proj = driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+            self.assertEqual(snap_proj["address_url"], f"https://flow.google.com/project/{self.PROJECT_ID}")
+            mock_detect.assert_not_called()
+            mock_sub_run.assert_not_called()
 
 
 if __name__ == "__main__":

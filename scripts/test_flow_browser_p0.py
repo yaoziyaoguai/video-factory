@@ -3008,10 +3008,32 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         mock_detect.assert_not_called()
         mock_sub_run.assert_not_called()
 
-        # 无匹配目标标签时，select_channel_tab 返回 matched=False，_navigate_to_channel 正常回退调用外部 chromium
+        # 真实 Google 登录页（accounts.google.com）：绝不切标签、绝不新开外部 chromium 标签、地址保持不变，按阶段保留 not_submitted 并抛 AUTH_REQUIRED
         tab_only_signin = FakeAcc("page tab", "Sign in - Google Accounts", states=["enabled", "selected"], bbox=[10, 5, 180, 30])
         multi_win._children[1]._children = [tab_only_signin]
         multi_addr._text = "https://accounts.google.com/v3/signin"
+        action_log.clear()
+
+        with (
+            mock.patch.object(drv, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(drv, "_run_atspi", side_effect=lambda *a, not_submitted: run_helper(*a)[1]),
+            mock.patch.object(ui, "detect_browser") as mock_auth_detect,
+            mock.patch.object(ui.subprocess, "run") as mock_auth_run,
+        ):
+            for not_submitted_flag in (True, False):
+                with self.assertRaises(ui.UiDriverError) as err_auth:
+                    drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=not_submitted_flag)
+                self.assertEqual((err_auth.exception.code, err_auth.exception.not_submitted), ("AUTH_REQUIRED", not_submitted_flag))
+        self.assertEqual(action_log, [])
+        mock_auth_detect.assert_not_called()
+        mock_auth_run.assert_not_called()
+        self.assertEqual(multi_addr._text, "https://accounts.google.com/v3/signin")
+
+        # 中性非登录外站且无匹配目标标签时，select_channel_tab 返回 matched=False，_navigate_to_channel 正常回退调用外部 chromium 1 次
+        tab_only_external = FakeAcc("page tab", "Example Reference Docs", states=["enabled", "selected"], bbox=[10, 5, 180, 30])
+        multi_win._children[1]._children = [tab_only_external]
+        multi_addr._text = "https://example.org/docs"
+        action_log.clear()
 
         def fake_fallback_sub_run(*_args: Any, **_kwargs: Any) -> Any:
             multi_addr._text = "https://flow.google.com/"

@@ -232,6 +232,17 @@ _GENERATION_FAILED_MARKERS: tuple[str, ...] = (
     "无法生成",
     "出错",
 )
+# 仅表示网格/播放器媒体临时加载失败，绝不能误判为生成失败或点击重试。
+_TRANSIENT_MEDIA_LOAD_FAILURE_MARKERS: tuple[str, ...] = (
+    "视频加载失败",
+    "加载视频失败",
+    "无法加载视频",
+    "failed to load video",
+    "video failed to load",
+    "unable to load video",
+    "could not load video",
+    "couldn't load video",
+)
 _COST_CONTEXT_MARKERS: tuple[str, ...] = (
     "生成将消耗",
     "this generation will cost",
@@ -956,11 +967,14 @@ def _video_download_options(
 # 容器内由系统 /usr/bin/python3 (含 apt python3-pyatspi) 运行的无障碍树快照与真实可见控件点击桥。
 _ATSPI_HELPER_SCRIPT = r"""
 from __future__ import annotations
+import collections
 import hashlib
 import json
 import math
 import re
 import sys
+import time
+import urllib.parse
 import pyatspi
 from gi.repository import GLib
 
@@ -1467,6 +1481,8 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
             now_in_doc = True
             address_holder["has_doc"] = True
             address_holder["doc_busy"] = "busy" in states
+            if not address_holder.get("doc_bbox") or address_holder["doc_bbox"][2] <= 0 or address_holder["doc_bbox"][3] <= 0:
+                address_holder["doc_bbox"] = node_bbox(acc)
             if not address_holder["doc_title"]:
                 try:
                     doc_name = (acc.name or "").strip()
@@ -1904,6 +1920,154 @@ def activate_receipt(card_id, expected_url, idx_arg, expected_role, expected_nam
     activation = [i for i in range(action.nActions) if action.getName(i) in ("click", "press", "activate")]
     return len(activation) == 1 and bool(action.doAction(activation[0]))
 
+FLOW_ROOT_URL_RE = re.compile(r"(?:https://)?flow\.google\.com/?(?:[?#][^\s]*)?", re.IGNORECASE)
+FLOW_MARKETING_CTA_LABELS = (
+    "create with google flow",
+    "使用 google flow 开启创作",
+    "使用 google flow 创建",
+    "使用 google flow 创作",
+    "sign in",
+    "log in",
+    "sign in with google",
+    "登录",
+    "使用 google 账号登录",
+)
+FLOW_SIGNED_OUT_HINT_TOKENS = (
+    "signed out",
+    "sign in to continue",
+    "log in to continue",
+    "choose an account",
+    "账号已退出",
+    "请先登录",
+)
+FLOW_SIGNED_IN_WORKSPACE_LABELS = (
+    "新建项目",
+    "new project",
+    "create project",
+    "创建项目",
+    "账号详情",
+    "account details",
+    "google 账号",
+    "google account",
+    "设置触发器",
+    "settings trigger",
+    "开始生成",
+    "generate",
+)
+
+def is_google_auth_url(raw):
+    val = (raw or "").strip()
+    if not val:
+        return False
+    if "://" not in val:
+        val = "https://" + val
+    try:
+        parsed = urllib.parse.urlsplit(val)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    return (
+        host == "accounts.google.com"
+        or host.endswith(".accounts.google.com")
+        or "/servicelogin" in path
+        or "/signin" in path
+    )
+
+def find_showing_document(acc, depth, max_depth):
+    if acc is None or depth > max_depth:
+        return None
+    try:
+        role = acc.getRoleName()
+    except Exception:
+        return None
+    if role == "document web":
+        return acc if "showing" in node_states(acc) else None
+    if role in CHROME_LEAF_SKIP_ROLES or role == "entry" or depth >= max_depth:
+        return None
+    try:
+        count = min(acc.childCount, 250)
+    except Exception:
+        count = 0
+    for i in range(count):
+        try:
+            child = acc.getChildAtIndex(i)
+        except Exception:
+            continue
+        found = find_showing_document(child, depth + 1, max_depth)
+        if found is not None:
+            return found
+    return None
+
+def probe_flow_root_landing(doc_acc, max_nodes=500, max_depth=16, max_seconds=3.5):
+    # 轻量有界 BFS 识别未登录营销重页（仅在 flow.google.com/ 根页触发；不读凭据/密码，有真实创作或项目入口立即放行）。
+    deadline = time.monotonic() + max_seconds
+    queue = collections.deque([(doc_acc, 0)])
+    visited = 0
+    hit_limit = False
+    has_workspace = False
+    marketing_ctas = []
+    seen_ctas = set()
+    signed_out_texts = []
+    seen_texts = set()
+
+    while queue:
+        if visited >= max_nodes or time.monotonic() >= deadline:
+            hit_limit = True
+            break
+        node, depth = queue.popleft()
+        visited += 1
+        try:
+            role = node.getRoleName()
+        except Exception:
+            continue
+        if role != "document web":
+            try:
+                name = (node.name or "").strip()
+            except Exception:
+                name = ""
+            if not name and role in ("button", "push button", "link"):
+                name = node_text(node).strip()
+            name_low = " ".join(name.split()).lower()
+            if role in ("entry", "password text"):
+                if "editable" in node_states(node):
+                    has_workspace = True
+                    break
+            if role in ("button", "push button", "link") and name_low:
+                if any(kw in name_low for kw in FLOW_SIGNED_IN_WORKSPACE_LABELS):
+                    has_workspace = True
+                    break
+                if any(kw in name_low for kw in FLOW_MARKETING_CTA_LABELS):
+                    key = (role, name)
+                    if key not in seen_ctas:
+                        seen_ctas.add(key)
+                        marketing_ctas.append({"role": role, "name": name})
+            if name_low and any(tok in name_low for tok in FLOW_SIGNED_OUT_HINT_TOKENS):
+                if name not in seen_texts:
+                    seen_texts.add(name)
+                    signed_out_texts.append(name)
+        if depth < max_depth:
+            try:
+                count = min(node.childCount, 120)
+            except Exception:
+                count = 0
+            for i in range(count):
+                try:
+                    child = node.getChildAtIndex(i)
+                except Exception:
+                    continue
+                if child is not None:
+                    queue.append((child, depth + 1))
+
+    is_marketing = (not has_workspace) and bool(marketing_ctas or signed_out_texts)
+    return {
+        "is_marketing": is_marketing,
+        "has_workspace": has_workspace,
+        "hit_limit": hit_limit,
+        "marketing_ctas": marketing_ctas,
+        "signed_out_texts": signed_out_texts,
+    }
+
 def collect(live_controls=None):
     target, frames = select_target_frame()
     if target is None:
@@ -1914,8 +2078,97 @@ def collect(live_controls=None):
         for w in find_file_dialog_windows(frames)
         if w is not target
     ]
+    window_bbox = node_bbox(target)
+    if live_controls is None:
+        addr_acc = find_address_bar(target, 0, 14)
+        quick_url = node_text(addr_acc).strip() if addr_acc is not None else ""
+        quick_addr_bbox = node_bbox(addr_acc) if addr_acc is not None else [0, 0, 0, 0]
+        if is_google_auth_url(quick_url):
+            # Google 登录/账号选择页直接快速返回，绝不深度遍历账号页或触碰凭据输入控件。
+            doc_acc = find_showing_document(target, 0, 14)
+            doc_busy = "busy" in node_states(doc_acc) if doc_acc is not None else False
+            try:
+                doc_title = (doc_acc.name or "").strip() if doc_acc is not None else ""
+            except Exception:
+                doc_title = ""
+            doc_bbox = node_bbox(doc_acc) if doc_acc is not None else [0, 0, 0, 0]
+            return {
+                "window_title": (target.name or "").strip(),
+                "window_bbox": window_bbox,
+                "doc_title": doc_title,
+                "doc_bbox": doc_bbox,
+                "has_document": doc_acc is not None,
+                "doc_busy": doc_busy,
+                "address_url": quick_url,
+                "address_bbox": quick_addr_bbox,
+                "file_dialogs": dialog_titles,
+                "texts": [],
+                "controls": [],
+                "cards": [],
+                "history_texts": [],
+                "music_chat_digests": [],
+                "video_duration_seconds": None,
+                "eight_seconds": False,
+            }
+        if FLOW_ROOT_URL_RE.fullmatch(quick_url) is not None:
+            doc_acc = find_showing_document(target, 0, 14)
+            if doc_acc is not None:
+                probe = probe_flow_root_landing(doc_acc)
+                if probe["is_marketing"] and probe["hit_limit"]:
+                    # 重型未登录营销首页（如 AI Creative Studio 完整遍历超 20s）：轻量探测确认无创作框且带明确入口后立即短路返回。
+                    doc_busy = "busy" in node_states(doc_acc)
+                    try:
+                        doc_title = (doc_acc.name or "").strip()
+                    except Exception:
+                        doc_title = ""
+                    doc_bbox = node_bbox(doc_acc)
+                    cta_controls = [
+                        {
+                            "in_menu": False,
+                            "in_grid": False,
+                            "index": i,
+                            "role": item["role"],
+                            "name": item["name"],
+                            "text": item["name"],
+                            "description": "",
+                            "states": ["enabled", "sensitive", "showing", "visible"],
+                            "bbox": [0, 0, 0, 0],
+                        }
+                        for i, item in enumerate(probe["marketing_ctas"])
+                    ]
+                    shallow_texts = list(dict.fromkeys([
+                        *[item["name"] for item in probe["marketing_ctas"]],
+                        *probe["signed_out_texts"],
+                    ]))
+                    return {
+                        "window_title": (target.name or "").strip(),
+                        "window_bbox": window_bbox,
+                        "doc_title": doc_title,
+                        "doc_bbox": doc_bbox,
+                        "has_document": True,
+                        "doc_busy": doc_busy,
+                        "address_url": quick_url,
+                        "address_bbox": quick_addr_bbox,
+                        "file_dialogs": dialog_titles,
+                        "texts": shallow_texts,
+                        "controls": cta_controls,
+                        "cards": [],
+                        "history_texts": [],
+                        "music_chat_digests": [],
+                        "video_duration_seconds": None,
+                        "eight_seconds": False,
+                        "marketing_landing": True,
+                    }
     texts, texts_set, controls, cards = [], set(), [], []
-    holder = {"url": "", "doc_title": "", "has_doc": False, "doc_busy": False, "addr_found": False, "addr_bbox": [0, 0, 0, 0]}
+    holder = {
+        "url": "",
+        "doc_title": "",
+        "doc_bbox": [0, 0, 0, 0],
+        "has_doc": False,
+        "doc_busy": False,
+        "addr_found": False,
+        "addr_bbox": [0, 0, 0, 0],
+    }
     holder.update(
         card_roots=[],
         live_controls=live_controls,
@@ -1940,7 +2193,9 @@ def collect(live_controls=None):
             card["card_id"] = f"{prefix}-{occ}"
     return {
         "window_title": (target.name or "").strip(),
+        "window_bbox": window_bbox,
         "doc_title": holder["doc_title"],
+        "doc_bbox": holder["doc_bbox"],
         "has_document": holder["has_doc"],
         "doc_busy": holder["doc_busy"],
         "address_url": holder["url"],
@@ -4040,7 +4295,7 @@ def _is_google_auth_url(current_url: str) -> bool:
     if "://" not in raw:
         raw = f"https://{raw}"
     parsed = urllib.parse.urlsplit(raw)
-    host = parsed.netloc.lower()
+    host = (parsed.hostname or parsed.netloc).lower()
     path = parsed.path.lower()
     return (
         host == "accounts.google.com"
@@ -4048,6 +4303,65 @@ def _is_google_auth_url(current_url: str) -> bool:
         or "/servicelogin" in path
         or "/signin" in path
     )
+
+
+def _is_flow_marketing_or_signed_out_home(
+    snap: Mapping[str, Any],
+    *,
+    channel: str,
+    base_url: str,
+) -> bool:
+    """Detect Flow official signed-out marketing landing page without mistaking real logged-in Flow home."""
+    if channel != "flow_video" or base_url != FLOW_VIDEO_URL:
+        return False
+    raw_url = str(snap.get("address_url") or "").strip()
+    if not re.fullmatch(r"(?:https://)?flow\.google\.com/?(?:[?#][^\s]*)?", raw_url):
+        return False
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    # 有真实创作框、设置触发器、生成按钮、项目卡或已登录入口时，绝不误判为营销未登录首页。
+    if (
+        _find_matching_prompt_entries(controls)
+        or _find_settings_trigger_button(controls)[1]
+        or _is_settings_popover_open(snap)
+        or _find_generate_control(snap, allow_disabled=True) is not None
+        or any(isinstance(c, Mapping) and c.get("is_grid_tile") for c in snap.get("cards", []))
+    ):
+        return False
+    if any(
+        c.get("role") in ("button", "push button", "link")
+        and any(
+            kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
+            for kw in ("新建项目", "new project", "create project", "创建项目", "账号详情", "account details", "google 账号", "google account")
+        )
+        for c in controls
+    ):
+        return False
+    if snap.get("marketing_landing") is True:
+        return True
+    texts_lower = "\n".join(str(t) for t in snap.get("texts", []) if isinstance(t, str)).lower()
+    has_explicit_cta = any(
+        c.get("role") in ("button", "push button", "link")
+        and any(
+            kw in f"{c.get('name', '')} {c.get('text', '')}".strip().lower()
+            for kw in (
+                "create with google flow",
+                "使用 google flow 开启创作",
+                "使用 google flow 创建",
+                "使用 google flow 创作",
+                "sign in",
+                "log in",
+                "sign in with google",
+                "登录",
+                "使用 google 账号登录",
+            )
+        )
+        for c in controls
+    )
+    has_signed_out_hint = any(
+        tok in texts_lower
+        for tok in ("signed out", "sign in to continue", "log in to continue", "choose an account", "账号已退出", "请先登录")
+    )
+    return has_explicit_cta or has_signed_out_hint
 
 
 def resolve_target_model_labels(channel: str, model_id: str) -> tuple[str, ...]:
@@ -4177,7 +4491,17 @@ def check_auth_and_region_gates(snapshot: Mapping[str, Any], *, not_submitted: b
         c.get("role") in ("button", "push button", "link")
         and any(
             kw in f"{c.get('name', '')} {c.get('text', '')}".lower()
-            for kw in ("sign in", "log in", "sign in with google", "get started", "create with google flow", "登录")
+            for kw in (
+                "sign in",
+                "log in",
+                "sign in with google",
+                "get started",
+                "create with google flow",
+                "使用 google flow 开启创作",
+                "使用 google flow 创建",
+                "使用 google flow 创作",
+                "登录",
+            )
         )
         for c in controls
     )
@@ -4433,6 +4757,8 @@ def _classify_failure_code(texts: list[str], *, exclude_unreachable_banner: bool
         if not low:
             continue
         if any(benign in low for benign in _BENIGN_DISCLAIMER_MARKERS):
+            continue
+        if any(marker in low for marker in _TRANSIENT_MEDIA_LOAD_FAILURE_MARKERS):
             continue
         if exclude_unreachable_banner and any(banner in low for banner in _RECAPTCHA_UNREACHABLE_MARKERS):
             continue
@@ -4799,6 +5125,43 @@ def _valid_positive_bbox(raw: Any) -> tuple[int, int, int, int] | None:
     if w <= 0 or h <= 0:
         return None
     return (x, y, w, h)
+
+
+def _snapshot_viewport_bbox(snap: Mapping[str, Any]) -> tuple[int, int, int, int] | None:
+    """Compute real visible browser/document viewport bounds from snapshot (never hardcoded)."""
+    boxes: list[tuple[int, int, int, int]] = []
+    for key in ("doc_bbox", "window_bbox"):
+        box = _valid_positive_bbox(snap.get(key))
+        if box is not None:
+            boxes.append(box)
+    if not boxes:
+        return None
+    left = max(b[0] for b in boxes)
+    top = max(b[1] for b in boxes)
+    right = min(b[0] + b[2] for b in boxes)
+    bottom = min(b[1] + b[3] for b in boxes)
+    if left >= right or top >= bottom:
+        return (0, 0, 0, 0)
+    return (left, top, right - left, bottom - top)
+
+
+def _card_center_within_viewport(bbox: Any, snap: Mapping[str, Any]) -> bool:
+    """Reject degenerate or off-screen candidate centers using real `doc_bbox`/`window_bbox` bounds."""
+    valid = _valid_positive_bbox(bbox)
+    if valid is None:
+        return False
+    x, y, w, h = valid
+    if x < 0 or y < 0:
+        return False
+    viewport = _snapshot_viewport_bbox(snap)
+    if viewport is None:
+        return True
+    vx, vy, vw, vh = viewport
+    if vw <= 0 or vh <= 0:
+        return False
+    cx = x + w // 2
+    cy = y + h // 2
+    return vx <= cx < vx + vw and vy <= cy < vy + vh
 
 
 def _find_prompt_box_entry_bbox(snap: Mapping[str, Any]) -> tuple[int, int, int, int] | None:
@@ -6978,6 +7341,14 @@ class OfficialFlowUiDriver:
             if not_submitted:
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             return snap
+        if channel in ("flow_video", "flow_music"):
+            entry_url = str(snap.get("address_url") or "")
+            if _is_google_auth_url(entry_url):
+                # 当前已在真实 Google 登录/账号选择页（可能正在人工登录）：绝不切标签、绝不新开标签或操作 UI。
+                raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+            if _is_flow_marketing_or_signed_out_home(snap, channel=channel, base_url=base_url):
+                # 官方未登录营销首页（无创作框且带 Create with Google Flow/登录入口）：直接报 AUTH_REQUIRED，不循环开新页。
+                raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
         project_only = False
         if preserve_if_same_origin and _snap_on_target(snap) and (
             _snap_ready(snap)
@@ -7015,6 +7386,16 @@ class OfficialFlowUiDriver:
                 while time.monotonic() < tab_deadline:
                     time.sleep(0.2)
                     tab_snap = self._snapshot(not_submitted=not_submitted)
+                    if tab_snap.get("file_dialogs"):
+                        if not_submitted:
+                            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                        return tab_snap
+                    if channel in ("flow_video", "flow_music"):
+                        tab_url = str(tab_snap.get("address_url") or "")
+                        if _is_google_auth_url(tab_url):
+                            raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+                        if _is_flow_marketing_or_signed_out_home(tab_snap, channel=channel, base_url=base_url):
+                            raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
                     route = _project_route(tab_snap) if project_only else None
                     if project_only:
                         check_auth_and_region_gates(tab_snap, not_submitted=not_submitted)
@@ -7059,13 +7440,20 @@ class OfficialFlowUiDriver:
         while time.monotonic() < deadline:
             time.sleep(0.35)
             last_snap = self._snapshot(not_submitted=not_submitted)
+            if last_snap.get("file_dialogs"):
+                if not_submitted:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                return last_snap
             raw_last_url = last_snap.get("address_url")
             cur = raw_last_url if isinstance(raw_last_url, str) else ""
-            if (
-                last_snap.get("has_document")
-                and (_snap_on_target(last_snap) or _is_google_auth_url(cur))
-            ):
-                if not last_snap.get("doc_busy") and (len(last_snap.get("texts", [])) >= 1 or _is_google_auth_url(cur)):
+            if channel in ("flow_video", "flow_music"):
+                if _is_google_auth_url(cur):
+                    # 新导航落入 Google 登录/账号选择页：立即报 AUTH_REQUIRED，不触碰 UI 也不再新开标签。
+                    raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+                if _is_flow_marketing_or_signed_out_home(last_snap, channel=channel, base_url=base_url):
+                    raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+            if last_snap.get("has_document") and _snap_on_target(last_snap):
+                if not last_snap.get("doc_busy") and len(last_snap.get("texts", [])) >= 1:
                     return self._dismiss_whats_new_modal(
                         _exit_detail_if_needed(last_snap), channel=channel, not_submitted=not_submitted
                     )
@@ -7075,11 +7463,12 @@ class OfficialFlowUiDriver:
                     )
         raw_final_url = last_snap.get("address_url")
         final_url = raw_final_url if isinstance(raw_final_url, str) else ""
-        if (
-            not last_snap.get("has_document")
-            or not _snap_ready(last_snap)
-            or not (_snap_on_target(last_snap) or _is_google_auth_url(final_url))
-        ):
+        if channel in ("flow_video", "flow_music"):
+            if _is_google_auth_url(final_url):
+                raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+            if _is_flow_marketing_or_signed_out_home(last_snap, channel=channel, base_url=base_url):
+                raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+        if not last_snap.get("has_document") or not _snap_ready(last_snap) or not _snap_on_target(last_snap):
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
         return self._dismiss_whats_new_modal(
             _exit_detail_if_needed(last_snap), channel=channel, not_submitted=not_submitted
@@ -11622,9 +12011,10 @@ class OfficialFlowUiDriver:
                 and ("outputCount" not in req.parameters or req.parameters.get("outputCount") == 1)
                 and meta.get("verified_tile_id") is None
                 and meta.get("verified_asset_id") is None
-                and len(candidates) > 1
+                and candidates
             ):
-                # 仅在未绑定单产出 x1 出现多个新视频候选时，用严格更早的同项目已提交记录的 pre_click_card_ids 排除已知旧卡，
+                # 未绑定单产出 x1 无论出现 1 条还是多条可见新视频候选，均用严格更早的同项目已提交记录的 pre_click_card_ids
+                # 排除已知旧卡（防目标卡“视频加载失败。”且 video_thumbnail=False 时误认虚拟网格内唯一旧片）；
                 # 不修改当前 pre_click_card_ids，不使用事后 verified 字段，排除后必须恰剩 1 条才继续核实完整详情。
                 historical_prior_ids = self._historical_prior_project_card_ids(
                     project_id=project,
@@ -11655,7 +12045,7 @@ class OfficialFlowUiDriver:
                     or sum(c["name"] == title for c in cards) != 1):
                 return None, snap
             bbox = card["bbox"]
-            if min(bbox[:2]) < 0 or min(bbox[2:]) <= 0:
+            if not _card_center_within_viewport(bbox, snap):
                 return None, snap
             # 在进入详情页前记录网格页可取得的余额（无账号按钮时零点击、未知留空，绝不伪造）。
             if pre_download_balance is None and self._read_pending_video_download() is None:
@@ -11682,7 +12072,7 @@ class OfficialFlowUiDriver:
                     if refreshed_card is None:
                         return None, snap
                     bbox = refreshed_card["bbox"]
-                    if min(bbox[:2]) < 0 or min(bbox[2:]) <= 0:
+                    if not _card_center_within_viewport(bbox, snap):
                         return None, snap
             cx, cy = bbox[0] + bbox[2] // 2, bbox[1] + bbox[3] // 2
 
@@ -11699,7 +12089,7 @@ class OfficialFlowUiDriver:
             if _center_covered(snap):
                 time.sleep(0.15)
                 snap = self._snapshot(not_submitted=False)
-                if _project_route(snap) != (project, None) or _center_covered(snap):
+                if _project_route(snap) != (project, None) or not _card_center_within_viewport(bbox, snap) or _center_covered(snap):
                     return None, snap
             self._click_bbox(bbox, not_submitted=False)
             deadline = time.monotonic() + 8.0
