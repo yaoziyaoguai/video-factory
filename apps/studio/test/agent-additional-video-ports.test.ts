@@ -451,30 +451,42 @@ describe("MiniMax H3 video port (M2)", () => {
     assert.equal(stub.state.gets, getsBefore, "不拿当前凭据查询旧任务");
   });
 
-  it("H3 已实证规格（768P + 16:9 + 确切 1344×768）：下载 5s 与崩溃恢复 +2 帧因果尾帧均保留原画原声且 usage 真实记 1344×768", async t => {
+  it("H3 已实证规格（768P + 16:9 + 确切 1344×768）：下载与崩溃恢复 +3/+4 帧因果尾帧均保留原画原声且 usage 真实记 1344×768", async t => {
     const mediaDir = await mkdtemp(path.join(tmpdir(), "vf-h3-verified-"));
     t.after(() => rm(mediaDir, { recursive: true, force: true }));
     const exact5sPath = path.join(mediaDir, "h3-5s-1344x768.mp4");
-    const causalPlus2Path = path.join(mediaDir, "h3-5s-plus2f-1344x768.mp4");
-    await makeFrameClip(exact5sPath, 120, true, "1344x768", 24);
-    await makeFrameClip(causalPlus2Path, 122, true, "1344x768", 24);
+    const causalPlus3Path = path.join(mediaDir, "h3-5s-plus3f-1344x768.mp4");
+    const causalPlus4Path = path.join(mediaDir, "h3-5s-plus4f-1344x768.mp4");
+    await Promise.all([
+      makeFrameClip(exact5sPath, 120, true, "1344x768", 24),
+      makeFrameClip(causalPlus3Path, 123, true, "1344x768", 24),
+      makeFrameClip(causalPlus4Path, 124, true, "1344x768", 24),
+    ]);
     const exact5sBuf = readFileSync(exact5sPath);
-    const causalPlus2Buf = readFileSync(causalPlus2Path);
-    const plus2Probe = await probeVideoFile(causalPlus2Path);
-    assert.equal(plus2Probe.width, 1344);
-    assert.equal(plus2Probe.height, 768);
-    assert.equal(plus2Probe.frameCount, 122);
-    assert.equal(plus2Probe.videoDurationMs, 5083, "24fps 122 帧应为 +2 帧因果尾帧 5083ms");
+    const causalPlus3Buf = readFileSync(causalPlus3Path);
+    const causalPlus4Buf = readFileSync(causalPlus4Path);
+    const plus3Probe = await probeVideoFile(causalPlus3Path);
+    assert.equal(plus3Probe.width, 1344);
+    assert.equal(plus3Probe.height, 768);
+    assert.equal(plus3Probe.frameCount, 123);
+    assert.equal(plus3Probe.videoDurationMs, 5125, "24fps 123 帧应为 +3 帧因果尾帧 5125ms");
+    assert.equal(plus3Probe.hasAudio, true);
+    const plus4Probe = await probeVideoFile(causalPlus4Path);
+    assert.equal(plus4Probe.width, 1344);
+    assert.equal(plus4Probe.height, 768);
+    assert.equal(plus4Probe.frameCount, 124);
+    assert.equal(plus4Probe.videoDurationMs, 5167, "24fps 124 帧应为 +4 帧因果尾帧 5167ms");
+    assert.equal(plus4Probe.hasAudio, true);
 
-    // 1) 正常下载路径：MiniMax-H3 768P 16:9 5s native 输出 1344×768。
-    const stub = await startMiniMaxStub(exact5sBuf, exact5sBuf);
+    // 1) 正常下载路径：MiniMax-H3 768P 16:9 5s native 输出 1344×768 且 24fps 124 帧（5167ms，+4 帧）。
+    const stub = await startMiniMaxStub(causalPlus4Buf, exact5sBuf);
     t.after(() => closeServer(stub.server));
     const ctx = await openPort(t, stub.baseUrl);
     const { input, query } = seedProviderAttempt(
       ctx.db,
       videoOperation(ctx.binding, { durationSeconds: 5, resolution: "768P", audioMode: "native" }, TEXT),
       ctx.binding,
-      "h3-1344-dl",
+      "h3-1344-plus4-dl",
     );
     await ctx.port.submit(input, issueSubmitPermit(input.attemptId, 1));
     stub.state.taskStatus = "succeeded";
@@ -486,15 +498,33 @@ describe("MiniMax H3 video port (M2)", () => {
     const receipt = attemptOutput(ctx.db, input.attemptId)!;
     assert.ok(receipt.blob_id && receipt.digest);
     const storedPath = ctx.blobs.filePath(receipt.digest);
-    assert.deepEqual(readFileSync(storedPath), exact5sBuf, "应原样保留供应商画面与音轨字节，不做重编码");
+    assert.deepEqual(readFileSync(storedPath), causalPlus4Buf, "应原样保留供应商画面与音轨字节，不做重编码");
     const storedFacts = await probeVideoFile(storedPath);
     assert.equal(storedFacts.width, 1344);
     assert.equal(storedFacts.height, 768);
+    assert.equal(storedFacts.frameCount, 124);
+    assert.equal(storedFacts.videoDurationMs, 5167);
     assert.equal(storedFacts.hasAudio, true);
     assert.equal(done.usage?.mediaDurationMs, storedFacts.durationMs);
     assert.equal(existsSync(path.join(ctx.workRoot, input.attemptId)), false, "成片入库后释放尝试目录");
 
-    // 2) 崩溃恢复路径（本地已存在 download.mp4，MiniMax-H3-Max 768P 16:9 5s native + 24fps 正向 2 帧因果尾帧）：不重查不重下。
+    // 2) 正常下载路径：精确 5s 120 帧（5000ms）同样正常放行。
+    stub.state.downloadPath = "/dl/wrong.mp4";
+    const exactDl = seedProviderAttempt(
+      ctx.db,
+      videoOperation(ctx.binding, { durationSeconds: 5, resolution: "768P", audioMode: "native" }, TEXT),
+      ctx.binding,
+      "h3-1344-exact-dl",
+    );
+    await ctx.port.submit(exactDl.input, issueSubmitPermit(exactDl.input.attemptId, 1));
+    const exactDone = await ctx.port.query(exactDl.query);
+    assert.equal(exactDone.state, "succeeded", exactDone.message ?? "");
+    assert.equal(exactDone.usage?.width, 1344);
+    assert.equal(exactDone.usage?.height, 768);
+    const exactReceipt = attemptOutput(ctx.db, exactDl.input.attemptId)!;
+    assert.deepEqual(readFileSync(ctx.blobs.filePath(exactReceipt.digest!)), exact5sBuf);
+
+    // 3) 崩溃恢复路径（本地已存在 download.mp4，MiniMax-H3-Max 768P 16:9 5s native + 24fps 正向 4 帧 5167ms）：不重查不重下。
     const maxProfile: MiniMaxVideoProfile = { ...minimaxVideoProfile("MiniMax-H3-Max", "https://api.minimax.cn")!, baseUrl: stub.baseUrl };
     const maxBinding = minimaxVideoBinding(maxProfile, "conn-mm-video-max");
     const maxCurrent = resolverFor(maxProfile, "M2-KEY-mm-video-max");
@@ -503,11 +533,11 @@ describe("MiniMax H3 video port (M2)", () => {
       ctx.db,
       videoOperation(maxBinding, { durationSeconds: 5, resolution: "768P", audioMode: "native" }, TEXT),
       maxBinding,
-      "h3-1344-recover",
+      "h3-1344-recover-plus4",
     );
     const recoverDir = path.join(ctx.workRoot, rec.input.attemptId);
     mkdirSync(recoverDir, { recursive: true });
-    writeFileSync(path.join(recoverDir, "download.mp4"), causalPlus2Buf);
+    writeFileSync(path.join(recoverDir, "download.mp4"), causalPlus4Buf);
     const getsBeforeRecover = stub.state.gets;
     const downloadsBeforeRecover = stub.state.downloads;
     const recovered = await maxPort.query({ ...rec.query, providerTaskId: "task-mm-recovered" });
@@ -518,15 +548,37 @@ describe("MiniMax H3 video port (M2)", () => {
     assert.equal(recovered.usage?.height, 768);
     assert.equal(recovered.usage?.resolution, "768P");
     const recReceipt = attemptOutput(ctx.db, rec.input.attemptId)!;
-    assert.deepEqual(readFileSync(ctx.blobs.filePath(recReceipt.digest!)), causalPlus2Buf);
+    assert.deepEqual(readFileSync(ctx.blobs.filePath(recReceipt.digest!)), causalPlus4Buf);
     assert.equal(existsSync(recoverDir), false, "恢复成功后应清理尝试目录");
     const replayed = await maxPort.query({ ...rec.query, providerTaskId: "task-mm-recovered" });
     assert.equal(replayed.observationId, recovered.observationId);
     assert.equal(replayed.usage?.width, 1344);
     assert.equal(replayed.usage?.height, 768);
+
+    // 4) 正向 3 帧（24fps 123 帧 / 5125ms）按实证同样成功并保留原片字节与真实 usage。
+    const recPlus3 = seedProviderAttempt(
+      ctx.db,
+      videoOperation(maxBinding, { durationSeconds: 5, resolution: "768P", audioMode: "native" }, TEXT),
+      maxBinding,
+      "h3-1344-recover-plus3",
+    );
+    const recoverPlus3Dir = path.join(ctx.workRoot, recPlus3.input.attemptId);
+    mkdirSync(recoverPlus3Dir, { recursive: true });
+    writeFileSync(path.join(recoverPlus3Dir, "download.mp4"), causalPlus3Buf);
+    const recoveredPlus3 = await maxPort.query({ ...recPlus3.query, providerTaskId: "task-mm-recovered-plus3" });
+    assert.equal(recoveredPlus3.state, "succeeded", recoveredPlus3.message ?? "");
+    assert.equal(recoveredPlus3.usage?.width, 1344);
+    assert.equal(recoveredPlus3.usage?.height, 768);
+    assert.equal(recoveredPlus3.usage?.resolution, "768P");
+    const recPlus3Receipt = attemptOutput(ctx.db, recPlus3.input.attemptId)!;
+    const recPlus3StoredPath = ctx.blobs.filePath(recPlus3Receipt.digest!);
+    assert.deepEqual(readFileSync(recPlus3StoredPath), causalPlus3Buf);
+    const recPlus3Facts = await probeVideoFile(recPlus3StoredPath);
+    assert.equal(recoveredPlus3.usage?.mediaDurationMs, recPlus3Facts.durationMs);
+    assert.equal(existsSync(recoverPlus3Dir), false, "恢复成功后应清理尝试目录");
   });
 
-  it("H3 严格拒收回归：错画幅、非该规格、正向 3 帧/欠 2 帧/严重错时长、非 1344×768 正向 2 帧及无音轨均落 failed 收据", async t => {
+  it("H3 严格拒收回归：错画幅、非该规格、正向 5 帧/超 167ms 硬上限/欠 2 帧/严重错时长、非 1344×768 正向 2 帧及无音轨均落 failed 收据", async t => {
     const mediaDir = await mkdtemp(path.join(tmpdir(), "vf-h3-reject-"));
     t.after(() => rm(mediaDir, { recursive: true, force: true }));
 
@@ -534,7 +586,8 @@ describe("MiniMax H3 video port (M2)", () => {
       exact1344_5s: path.join(mediaDir, "exact-1344x768-5s.mp4"),
       wrong1360_5s: path.join(mediaDir, "wrong-1360x768-5s.mp4"),
       square1024_5s: path.join(mediaDir, "square-1024x1024-5s.mp4"),
-      plus3f_1344: path.join(mediaDir, "plus3f-1344x768.mp4"),
+      plus5f_1344: path.join(mediaDir, "plus5f-1344x768.mp4"),
+      over167ms_20fps_1344: path.join(mediaDir, "over167ms-20fps-1344x768.mp4"),
       minus2f_1344: path.join(mediaDir, "minus2f-1344x768.mp4"),
       severe6s_1344: path.join(mediaDir, "severe-6s-1344x768.mp4"),
       plus2f_1280: path.join(mediaDir, "plus2f-1280x720.mp4"),
@@ -544,7 +597,8 @@ describe("MiniMax H3 video port (M2)", () => {
       makeFrameClip(files.exact1344_5s, 120, true, "1344x768", 24),
       makeFrameClip(files.wrong1360_5s, 120, true, "1360x768", 24),
       makeFrameClip(files.square1024_5s, 120, true, "1024x1024", 24),
-      makeFrameClip(files.plus3f_1344, 123, true, "1344x768", 24),
+      makeFrameClip(files.plus5f_1344, 125, true, "1344x768", 24),
+      makeFrameClip(files.over167ms_20fps_1344, 104, true, "1344x768", 20),
       makeFrameClip(files.minus2f_1344, 118, true, "1344x768", 24),
       makeFrameClip(files.severe6s_1344, 144, true, "1344x768", 24),
       makeFrameClip(files.plus2f_1280, 122, true, "1280x720", 24),
@@ -569,7 +623,8 @@ describe("MiniMax H3 video port (M2)", () => {
       { id: "rej-1080p", file: files.exact1344_5s, resolution: "1080P", expected: /输出画幅 1344x768 与冻结比例 16:9 不符/ },
       { id: "rej-9x16", file: files.exact1344_5s, aspectRatio: "9:16", expected: /输出画幅 1344x768 与冻结比例 9:16 不符/ },
       { id: "rej-non-h3", file: files.exact1344_5s, modelId: "MiniMax-Other", expected: /输出画幅 1344x768 与冻结比例 16:9 不符/ },
-      { id: "rej-plus3f", file: files.plus3f_1344, expected: /输出时长 5125 ms 与冻结秒数 5000 ms 不符/ },
+      { id: "rej-plus5f", file: files.plus5f_1344, expected: /输出时长 5208 ms 与冻结秒数 5000 ms 不符（允许 -42\/\+167 ms）/ },
+      { id: "rej-over167ms-20fps", file: files.over167ms_20fps_1344, expected: /输出时长 5200 ms 与冻结秒数 5000 ms 不符（允许 -50\/\+167 ms）/ },
       { id: "rej-minus2f", file: files.minus2f_1344, expected: /输出时长 4917 ms 与冻结秒数 5000 ms 不符/ },
       { id: "rej-severe-6s", file: files.severe6s_1344, expected: /输出时长 6000 ms 与冻结秒数 5000 ms 不符/ },
       { id: "rej-1280-plus2f", file: files.plus2f_1280, expected: /输出时长 5083 ms 与冻结秒数 5000 ms 不符（容差 42 ms）/ },

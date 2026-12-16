@@ -39,12 +39,14 @@ type ProviderRecoveryQuery = Extract<RecoveryQuery, { kind: "provider" }>;
 type MiniMaxVideoOp = Extract<OperationSpec, { kind: "video" }>;
 
 // 生产实测已证实 MiniMax H3 系列（MiniMax-H3 / MiniMax-H3-Max）在 768P + 16:9 下原生输出 1344×768，
-// 且在 24fps 下可出现正向最多 2 帧因果尾帧（实测 15s 输出 362 帧 / 15083ms）。
-// 仅对该已实证规格放行确切 1344×768 与正向 2 帧容差，保留原始画面与音轨、usage 真实记 1344×768；
+// 且在 24fps 下可出现正向最多 4 帧正常因果尾帧（实测 5s 输出 124 帧 / 5167ms，15s 输出 362 帧 / 15083ms）。
+// 仅对该已实证规格放行确切 1344×768 与正向最多 4 帧（硬上限 167ms）容差，保留原始画面与音轨、usage 真实记 1344×768；
 // 其余型号/分辨率/画幅及欠长、严重偏离、无音轨继续严格校验。
 const VERIFIED_H3_768P_WIDTH = 1344;
 const VERIFIED_H3_768P_HEIGHT = 768;
 const VERIFIED_H3_MIN_FPS = 20;
+const VERIFIED_H3_MAX_POSITIVE_FRAMES = 4;
+const VERIFIED_H3_MAX_POSITIVE_MS = 167;
 
 function isVerifiedH3_768p16x9(facts: VideoFileFacts, op: MiniMaxVideoOp): boolean {
   if (!MINIMAX_VIDEO_MODEL_IDS.has(op.model.modelId)) return false;
@@ -63,7 +65,10 @@ function verifiedH3DurationMismatch(facts: VideoFileFacts, expectedSeconds: numb
   const expectedMs = expectedSeconds * 1000;
   const deltaMs = facts.videoDurationMs - expectedMs;
   const oneFrameMs = Math.ceil(1000 / fps);
-  const maxPositiveMs = Math.ceil((2 * 1000) / fps);
+  const maxPositiveMs = Math.min(
+    VERIFIED_H3_MAX_POSITIVE_MS,
+    Math.ceil((VERIFIED_H3_MAX_POSITIVE_FRAMES * 1000) / fps),
+  );
   if (deltaMs < -oneFrameMs || deltaMs > maxPositiveMs) {
     return `输出时长 ${facts.videoDurationMs} ms 与冻结秒数 ${expectedMs} ms 不符（允许 -${oneFrameMs}/+${maxPositiveMs} ms）`;
   }
