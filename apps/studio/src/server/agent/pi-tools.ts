@@ -129,6 +129,61 @@ function requestContext(context: {
   return context as unknown as RequestContext;
 }
 
+const SUBTITLE_QUOTE_PAIR = /「([^「」\r\n]+)」|“([^“”\r\n]+)”|"([^"\r\n]+)"/gu;
+const SUBTITLE_PREFIX_AFFIRM =
+  /(?:显示|加[上]?|配[上]?|带[上]?|生成|制作|打[上出]?|叠加|添加|附上|烧录|用|使用)?(?:中文|英文|双语|配音|底部|同步|软|硬|烧录){0,2}字幕(?:\s*(?:内容|文案|文字|原文)?\s*(?:为|是|用|显示为?|写成|[:：]))?\s*$/u;
+const SUBTITLE_NEGATION =
+  /(?:不要|不用|别|无需|无须|不必|不加|不显示|不生成|去掉|取消|删[掉去]?|移除|不是|并非)/u;
+const SUBTITLE_GLOBAL_NO =
+  /(?:不要|不用|别|无需|无须|不必|不加|不显示|不生成|去掉|取消|删[掉去]?)(?:任何|全部)?(?:中文|英文|双语|配音|软|硬|烧录)?字幕/u;
+const SUBTITLE_AMBIGUOUS =
+  /(?:比如|例如|譬如|示例|举例|参考|类似|像|之类|等等|大概|好像|可能|也许|或者|还是|不确定|听不清|[？?])/u;
+
+/** 仅提取用户消息中唯一肯定要求显示字幕且被「」/“”/"..."包裹的单句文本；存在否定、示例、多句多引号或歧义时返回 undefined。 */
+export function extractExplicitSubtitleReference(text: string): string | undefined {
+  const matches = [...text.matchAll(SUBTITLE_QUOTE_PAIR)];
+  if (matches.length !== 1) return undefined;
+  const match = matches[0]!;
+  const start = match.index!;
+  const end = start + match[0].length;
+  const outer = `${text.slice(0, start)} ${text.slice(end)}`;
+  if (/[「」“”"『』]/u.test(outer) || SUBTITLE_GLOBAL_NO.test(outer)) return undefined;
+
+  const candidate = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+  if (!candidate || /[「」“”"『』]/u.test(candidate) || [...candidate].length > 80 || [...candidate.replace(/[\p{P}\p{S}\s]+/gu, "")].length < 2) return undefined;
+  const body = candidate.replace(/[。！？；!?;….\s]+$/u, "");
+  if (!body || /[。！？；!?;\/|｜]/u.test(body) || /(?<!\d)\.(?!\d)/u.test(body)) return undefined;
+
+  const prefix = text.slice(0, start).split(/[。！？!?\n]/u).at(-1) ?? "";
+  const clause = prefix.split(/[，,；;]/u).at(-1) ?? "";
+  const suffix = text.slice(end).split(/[。！？!?\n]/u)[0] ?? "";
+  const afterClause = suffix.split(/[，,；;]/u)[0] ?? "";
+  const hasExplicitAction = /(?:显示|加|配|带|生成|制作|打|叠加|添加|附上|烧录|为|是|用|写成|[:：])/u.test(clause);
+
+  if (!hasExplicitAction || !SUBTITLE_PREFIX_AFFIRM.test(clause)) return undefined;
+  if (SUBTITLE_NEGATION.test(clause) || /(?:刚才|之前|原字幕|旧字幕|看到|发现)/u.test(clause)) return undefined;
+  if (SUBTITLE_AMBIGUOUS.test(prefix) || SUBTITLE_AMBIGUOUS.test(afterClause)) return undefined;
+  if (/^\s*(?:等(?:等|字幕|字样)?(?:$|[，,。！？!?\s])|(?:有错|错了|不对|太长|太短)|(?:但|不过|先)?(?:不|别)(?:要|用)?(?:显示|加|照抄|用这句|按这句))/u.test(suffix)) return undefined;
+  if (/[？?]/u.test(text.slice(end, end + suffix.length + 1))) return undefined;
+  return candidate;
+}
+
+/** 仅从同会话、本轮可信用户 chat 消息提取明确指定的单句字幕文本，不接受模型自由文本或跨轮/非用户消息。 */
+export function resolveTrustedSubtitleReference(db: AgentDatabase, context: RequestContext): string | undefined {
+  if (!context.actionSourceMessageId) return undefined;
+  const source = getMessageRow(db, context.actorId, context.actionSourceMessageId);
+  if (
+    !source
+    || source.conversation_id !== context.conversationId
+    || source.request_id !== context.requestId
+    || source.role !== "user"
+    || source.kind !== "chat"
+  ) {
+    return undefined;
+  }
+  return extractExplicitSubtitleReference(source.text);
+}
+
 export class BusinessTools implements PiBusinessTools {
   constructor(
     private readonly db: AgentDatabase,
@@ -1025,13 +1080,18 @@ export class BusinessTools implements PiBusinessTools {
     });
   }
 
-  async createSubtitles(context: RequestContext,input:ToolCreateSubtitles,signal?:AbortSignal):Promise<SubtitleReceipt> {
-    const check=()=>{if(this.requireRunningRequest(context).delivery_closed) throw new AgentError("DELIVERY_CLOSED","这次请求已完成交付。");};
+  async createSubtitles(context: RequestContext, input: ToolCreateSubtitles, signal?: AbortSignal): Promise<SubtitleReceipt> {
+    const check = () => { if (this.requireRunningRequest(context).delivery_closed) throw new AgentError("DELIVERY_CLOSED", "这次请求已完成交付。"); };
     check();
     assertContinuationToolAllowed(this.db, context.requestId, "create_subtitles", { workId: input.workId });
-    if(!this.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE","字幕素材存储未装配。");
-    const work=requireWork(this.db,context.actorId,context.conversationId,input.workId);
-    return createSubtitle(this.db,this.blobs,this.clock,context.actorId,work.id,{commandId:digestOf([context.requestId,context.toolCallId]),expectedRevision:work.revision,source:input.source,stylePreset:input.stylePreset ?? "clean_bottom"},{id:context.requestId,check},signal);
+    if (!this.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "字幕素材存储未装配。");
+    const work = requireWork(this.db, context.actorId, context.conversationId, input.workId);
+    const subtitleReference = resolveTrustedSubtitleReference(this.db, context);
+    const subtitleRequest = { id: context.requestId, check, ...(subtitleReference ? { subtitleReference } : {}) };
+    return createSubtitle(this.db, this.blobs, this.clock, context.actorId, work.id, {
+      commandId: digestOf([context.requestId, context.toolCallId]), expectedRevision: work.revision,
+      source: input.source, stylePreset: input.stylePreset ?? "clean_bottom",
+    }, subtitleRequest, signal);
   }
 
   async updateWorkMemory(context: RequestContext, input: DirectorWorkMemoryPatch) {
@@ -1512,10 +1572,16 @@ export function buildAgentTools(
     },
   };
 
-  const createSubtitles:ToolDefinition={
-    name:"create_subtitles",label:"生成字幕",description:"从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可。",
-    parameters:inlineSchema("ToolCreateSubtitles"),
-    async execute(toolCallId,args,signal){const result=await tools.createSubtitles(requireContext(holder,toolCallId),args as ToolCreateSubtitles,signal);return {content:[{type:"text",text:JSON.stringify(result)}],details:result};}
+  const createSubtitles: ToolDefinition = {
+    name: "create_subtitles",
+    label: "生成字幕",
+    description: "从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可（系统会自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本）。生成后请引导用户按工作台真实按钮操作：可点「校对字幕」修改保存，再点「认可 vN」，认可后点「继续下一步」继续合成；界面不存在「确认并继续」按钮。",
+    parameters: inlineSchema("ToolCreateSubtitles"),
+    async execute(toolCallId, args, signal) {
+      const result = await tools.createSubtitles(requireContext(holder, toolCallId), args as ToolCreateSubtitles, signal);
+      const nextStep = `请引导用户在工作台按需点「校对字幕」修改并保存，再点「认可 v${result.revisionNumber}」（校对保存后按新版本号点「认可 vN」），认可后点「继续下一步」继续合成；勿编造「确认并继续」按钮。`;
+      return { content: [{ type: "text", text: JSON.stringify({ ...result, nextStep }) }], details: result };
+    },
   };
   const dubFree: ToolDefinition = {
     name: "dub_free",

@@ -9,6 +9,7 @@ import type {
   RenderSubtitles,
   RevisionRef,
   SaveSubtitleRevision,
+  SubtitleCues,
   SubtitleReceipt,
   SubtitleTrack,
 } from "../../shared/agent/generated/contracts.js";
@@ -233,12 +234,161 @@ export function alignSpeechToPicture(timing: SpeechTiming, audioLeadMs: number):
   };
 }
 
+// 仅短上传配音单句字幕在真实 ASR 可靠匹配时套用用户指定原文，保留真实 ASR 全跨度时码。
+const SHORT_AUDIO_REFERENCE_MAX_MS = 5200;
+const SHORT_AUDIO_REFERENCE_MAX_CHARS = 66;
+const SHORT_AUDIO_REFERENCE_MIN_SIMILARITY = 0.65;
+const SHORT_AUDIO_REFERENCE_MIN_LENGTH_RATIO = 0.75;
+const NUMERIC_TOKEN_RE = /(?:[+\-\u2212]|负)\s*\d+(?:\.\d+)?%?|负\s*[零〇一二两三四五六七八九十百千万亿]+|\d+(?:\.\d+)?%?|[零〇一二两三四五六七八九十百千万亿]+/gu;
+const ZH_PLAIN_DIGITS = "零一二三四五六七八九";
+const NEGATION_MARKER_RE = /(?:[不没别勿非未无否禁]|(?<![a-z])(?:no|not|never|cannot)(?![a-z])|(?<![a-z])[a-z]+n't(?![a-z]))/gu;
+
+function canonicalizeNumbersAndExtract(text: string): { canonical: string; numbers: string[] } {
+  const numbers: string[] = [];
+  // 保留明确正负号/负字与百分比，仅将纯逐字中文数字（不含十百千万亿）映射为阿拉伯数字，绝不推测换算口语单位。
+  const canonical = text.normalize("NFKC").toLowerCase().replace(NUMERIC_TOKEN_RE, (raw) => {
+    const compact = raw.replace(/\s+/g, "");
+    let sign = "";
+    let body = compact;
+    if (body.startsWith("+")) {
+      sign = "+";
+      body = body.slice(1);
+    } else if (body.startsWith("-") || body.startsWith("\u2212") || body.startsWith("负")) {
+      sign = "-";
+      body = body.slice(1);
+    }
+    const normalizedBody = /^[零〇一二两三四五六七八九]+$/u.test(body)
+      ? Array.from(body.replace(/〇/g, "零").replace(/两/g, "二"), (c) => String(ZH_PLAIN_DIGITS.indexOf(c))).join("")
+      : body;
+    const token = `${sign}${normalizedBody}`;
+    numbers.push(token);
+    return token;
+  });
+  return { canonical, numbers };
+}
+
+function editDistance(a: readonly string[], b: readonly string[]): number {
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  let curr = new Array<number>(b.length + 1);
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    const ai = a[i - 1]!;
+    for (let j = 1; j <= b.length; j++) {
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + (ai === b[j - 1] ? 0 : 1));
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[b.length]!;
+}
+
+function isSingleSentenceSubtitleReference(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > SHORT_AUDIO_REFERENCE_MAX_CHARS || /[\r\n]/.test(trimmed)) {
+    return false;
+  }
+  const body = trimmed.replace(/[。！？.!?…]+[”’"'」』》）)]*\s*$/u, "");
+  if (!body || /[。！？!?]/u.test(body)) {
+    return false;
+  }
+  const withoutAbbrev = body.replace(/\b(?:Mr|Ms|Mrs|Dr)\./gi, "");
+  if (/(?<!\d)\.(?!\d)\s+\p{L}/u.test(withoutAbbrev)) {
+    return false;
+  }
+  return normalizeSubtitleText(trimmed).length > 0;
+}
+
+function matchesShortAudioSubtitleReference(asrText: string, reference: string): boolean {
+  const asr = canonicalizeNumbersAndExtract(asrText);
+  const ref = canonicalizeNumbersAndExtract(reference);
+  // 数字事实必须一致，防止把 19/99、三点/五点、30%/20% 等错配成另一事实。
+  if (asr.numbers.length !== ref.numbers.length || asr.numbers.some((value, index) => value !== ref.numbers[index])) {
+    return false;
+  }
+  const asrNegations = asr.canonical.match(NEGATION_MARKER_RE) ?? [];
+  const refNegations = ref.canonical.match(NEGATION_MARKER_RE) ?? [];
+  if (
+    asrNegations.length !== refNegations.length ||
+    asrNegations.some((value, index) => value !== refNegations[index])
+  ) {
+    return false;
+  }
+  const asrNorm = normalizeSubtitleText(asr.canonical);
+  const refNorm = normalizeSubtitleText(ref.canonical);
+  const asrChars = Array.from(asrNorm);
+  const refChars = Array.from(refNorm);
+  const maxLen = Math.max(asrChars.length, refChars.length);
+  const minLen = Math.min(asrChars.length, refChars.length);
+  if (minLen === 0 || minLen / maxLen < SHORT_AUDIO_REFERENCE_MIN_LENGTH_RATIO) {
+    return false;
+  }
+  if (maxLen <= 3) {
+    return asrNorm === refNorm;
+  }
+  const similarity = 1 - editDistance(asrChars, refChars) / maxLen;
+  return similarity >= SHORT_AUDIO_REFERENCE_MIN_SIMILARITY;
+}
+
+/**
+ * 仅用于短上传音频（<= 5.2s、无 TTS 词边界）：在真实 ASR 产物与用户指定单句可靠匹配时，
+ * 以正常 ASR 首末 cues 全跨度合并为 1 条并保留用户原文标点，绕开错字/逗号停顿下 originalWords 丢字或跨句。
+ */
+export function applyShortAudioSubtitleReference(
+  cues: SubtitleCues,
+  durationMs: number,
+  subtitleReference?: string,
+): SubtitleCues {
+  const reference = subtitleReference?.trim();
+  if (!reference || durationMs <= 0 || durationMs > SHORT_AUDIO_REFERENCE_MAX_MS) {
+    return cues;
+  }
+  if (!cues.length || !isSingleSentenceSubtitleReference(reference)) {
+    return cues;
+  }
+  const first = cues[0]!;
+  const last = cues.at(-1)!;
+  if (last.endMs <= first.startMs || last.endMs > durationMs) {
+    return cues;
+  }
+  const asrText = cues.map((cue) => cue.text).join(" ");
+  if (!matchesShortAudioSubtitleReference(asrText, reference)) {
+    return cues;
+  }
+  const merged: SubtitleCues = [
+    {
+      id: "cue-1",
+      startMs: first.startMs,
+      endMs: last.endMs,
+      text: reference,
+    },
+  ];
+  validateCues(merged, durationMs);
+  return merged;
+}
+
+function isUploadedAudioRevision(
+  db: AgentDatabase,
+  revisionId: string,
+  content: MediaContent,
+): boolean {
+  if (!content.mimeType.startsWith("audio/") || content.dub) {
+    return false;
+  }
+  const originKind = db
+    .prepare("SELECT origin_kind FROM artifact_revisions WHERE id=?")
+    .pluck()
+    .get(revisionId);
+  return originKind === "user_upload" || (originKind === "library_import" && Boolean(content.upload));
+}
+
 async function alignMedia(
   file: string,
   content: MediaContent,
   duration: number,
   approvedText: string | undefined,
   signal?: AbortSignal,
+  shortAudioReference?: string,
 ) {
   if (content.dub?.boundaries.length)
     return {
@@ -253,10 +403,13 @@ async function alignMedia(
   const video = content.mimeType.startsWith("video/") ? await probeVideoFile(file, undefined, signal) : null;
   if (video && !video.hasAudio) throw new AgentError("INVALID_INPUT", "这段视频没有可识别的声音轨。");
   const timing = await transcribeSource(file, signal, undefined, video?.audioLeadMs);
+  const rawCues = speechCues(timing, duration);
   return {
     alignment: "local_asr" as const,
     words: timing.words,
-    cues: speechCues(timing, duration),
+    cues: shortAudioReference
+      ? applyShortAudioSubtitleReference(rawCues, duration, shortAudioReference)
+      : rawCues,
   };
 }
 
@@ -852,7 +1005,7 @@ export async function createSubtitle(
   ownerId: string,
   workId: string,
   input: CreateSubtitleTrack,
-  request?: { id: string; check: () => void },
+  request?: { id: string; check: () => void; subtitleReference?: string },
   signal?: AbortSignal,
 ) {
   validateSubtitleCommand("CreateSubtitleTrack", input);
@@ -865,8 +1018,13 @@ export async function createSubtitle(
       targetId: workId,
       commandId: input.commandId,
     };
+  const subtitleReference = request?.subtitleReference?.trim() || undefined;
   const commandBody = request
-    ? { source: input.source, stylePreset: input.stylePreset }
+    ? {
+        source: input.source,
+        stylePreset: input.stylePreset,
+        ...(subtitleReference !== undefined ? { subtitleReference } : {}),
+      }
     : input;
   const prior = checkCommandReceipt<SubtitleReceipt>(db, key, commandBody);
   if (prior.kind === "replay") return prior.receipt;
@@ -889,6 +1047,13 @@ export async function createSubtitle(
       ? linkedTtsNarration(db, scope, workId, input.source, media.row, media.duration)
       : null;
   const alignmentMedia = inheritedTts ?? media.content;
+  const eligibleShortAudioReference =
+    subtitleReference !== undefined &&
+    media.duration > 0 &&
+    media.duration <= SHORT_AUDIO_REFERENCE_MAX_MS &&
+    isUploadedAudioRevision(db, media.row.id, media.content)
+      ? subtitleReference
+      : undefined;
   const timing = await alignMedia(
     blobs.filePath(blob.digest),
     alignmentMedia,
@@ -897,6 +1062,7 @@ export async function createSubtitle(
       ? reviewedNarration(db, work, alignmentMedia.dub.text)
       : undefined,
     signal,
+    eligibleShortAudioReference,
   );
   return db.transaction(() => {
     const again = checkCommandReceipt<SubtitleReceipt>(db, key, commandBody);
