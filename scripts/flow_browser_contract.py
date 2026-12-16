@@ -39,6 +39,16 @@ VALID_TASK_STATES: frozenset[str] = frozenset(
     {"queued", "submitted", "succeeded", "failed", "cancelled", "unknown", "auth_required"}
 )
 TERMINAL_TASK_STATES: frozenset[str] = frozenset({"succeeded", "failed", "cancelled"})
+# 受控下载选项枚举：仅表达点击时的官方选项分类（不含页面原文、不写死付费点数、不代替实测尺寸）。
+VALID_VIDEO_DOWNLOAD_OPTIONS: frozenset[str] = frozenset(
+    {
+        "720p_original",
+        "1080p_zero_credits",
+        "1080p_free",
+        "1080p_included",
+        "1080p_credits",
+    }
+)
 
 # 与 Frame TS `FLOW_CODE_MESSAGES` 逐项一致的共享固定错误码集合。
 VALID_ERROR_CODES: frozenset[str] = frozenset(
@@ -157,6 +167,8 @@ class UiTaskResult:
     observed_balance_before: int | float | None = None
     observed_balance_after: int | float | None = None
     observed_balance_delta: int | float | None = None
+    download_option: str | None = None
+    download_balance_before: int | float | None = None
     media_path: pathlib.Path | str | None = None
     content_type: str | None = None
     code: str | None = None

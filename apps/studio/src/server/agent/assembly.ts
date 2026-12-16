@@ -22,6 +22,7 @@ import { ProductionService } from "./production-service.js";
 import { ProductionWorker, type ProductionWorkerOptions } from "./production-worker.js";
 import { CreativeRunner, editingWorkspace } from "./creative-runner.js";
 import { ensureLibraryInputs } from "./library-inputs.js";
+import { reconcileDirectorContinuations } from "./director/continuation.js";
 
 export interface AgentRuntimeOptions {
   providerConnections?: boolean;
@@ -117,10 +118,12 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   const catalog = channel?.catalog ?? options.catalog ?? (() => ({}));
   const retention = new MediaRetention(db, blobs, clock, mediaRetentionDays(process.env.FRAME_MEDIA_RETENTION_DAYS));
   const production = new ProductionService(db, clock, hub, catalog, blobs, options.media?.crash, Boolean(port));
+  let wakeConversation: ((conversationId: string) => void) | null = null;
   const worker = port ? new ProductionWorker(db, clock, hub, blobs, port, {
     ...(options.media?.pollMs !== undefined ? { pollMs: options.media.pollMs } : {}),
     ...(options.media?.leaseMs !== undefined ? { leaseMs: options.media.leaseMs } : {}),
     ...(options.media?.crash ? { crash: options.media.crash } : {}),
+    onContinuationEnqueued: conversationId => wakeConversation?.(conversationId),
   }) : undefined;
   const skillsRoot = options.skillsRoot;
   const skillPackages = new SkillPackages(options.dataDir, skillsRoot, options.creative?.runner);
@@ -185,7 +188,11 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     ...(production ? { production } : {}),
   });
   const bills=new BillingStatements(db,clock,hub,process.env.FRAME_BILLING_STATEMENT_SOURCE ?? path.join(options.dataDir,"billing-statements.ndjson"));
+  wakeConversation = conversationId => registry.kick(conversationId);
   service.recover();
+  for (const conversationId of reconcileDirectorContinuations(db, clock)) {
+    registry.kick(conversationId);
+  }
   service.startBackground();
   edits.start();
   if (worker && options.media?.autoStart !== false) {

@@ -15,6 +15,7 @@ import email.parser
 import email.policy
 import hashlib
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -315,7 +316,18 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         self.assertIn("ipc: private", compose)
         self.assertNotIn("ipc: host", compose)
         self.assertIn("shm_size: 512m", compose)
-        self.assertIn("mem_limit: 1536m", compose)
+        self.assertIn("mem_limit: ${FLOW_BROWSER_MEM_LIMIT:-1792m}", compose)
+        self.assertNotIn("mem_limit: 1536m", compose)
+        self.assertIn('cpus: "1.5"', compose)
+        self.assertIn("pids_limit: 512", compose)
+        # 核对 Compose 内存预算默认 1792m 与 FLOW_BROWSER_MEM_LIMIT 覆盖语义（空值回落默认，小机器可设 1536m）
+        mem_match = re.search(r"^\s*mem_limit:\s*\$\{([A-Z0-9_]+):-([^}]+)\}\s*$", compose, re.M)
+        self.assertIsNotNone(mem_match)
+        mem_var, mem_default = mem_match.group(1), mem_match.group(2)
+        self.assertEqual((mem_var, mem_default), ("FLOW_BROWSER_MEM_LIMIT", "1792m"))
+        self.assertEqual({}.get(mem_var) or mem_default, "1792m")
+        self.assertEqual({mem_var: ""}.get(mem_var) or mem_default, "1792m")
+        self.assertEqual({mem_var: "1536m"}.get(mem_var) or mem_default, "1536m")
         self.assertNotIn("--no-sandbox", entrypoint)
         self.assertNotIn("--remote-debugging-port", entrypoint)
         self.assertNotIn("--remote-debugging-port", login_sh)
@@ -385,10 +397,29 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
         self.assertNotIn("FLOW_BROWSER_START_URLS", compose)
         self.assertIn("from scripts import flow_browser_api; raise SystemExit(flow_browser_api.main(sys.argv[1:]))", entrypoint)
 
-        # smoke 脚本不得手写 DES 轮函数或 S-box
-        smoke_src = (REPO_ROOT / "scripts" / "smoke-flow-browser-container.py").read_text(encoding="utf-8")
+        # smoke 脚本不得手写 DES 轮函数或 S-box，且内存预算默认 1792m、支持 FLOW_BROWSER_MEM_LIMIT 与 --browser-memory 覆盖
+        smoke_path = REPO_ROOT / "scripts" / "smoke-flow-browser-container.py"
+        smoke_src = smoke_path.read_text(encoding="utf-8")
         for hand_rolled in ("des_encrypt_block", "_PC1", "_PC2"):
             self.assertNotIn(hand_rolled, smoke_src)
+        smoke_spec = importlib.util.spec_from_file_location("smoke_flow_browser_container_mod", smoke_path)
+        self.assertIsNotNone(smoke_spec and smoke_spec.loader)
+        smoke_mod = importlib.util.module_from_spec(smoke_spec)
+        smoke_spec.loader.exec_module(smoke_mod)
+        for subcmd, expected_cpus in (("run", "0.9"), ("run-uds-ui", "0.8")):
+            with self.subTest(smoke_subcmd=subcmd):
+                parsed_default = smoke_mod.build_arg_parser(env={}).parse_args([subcmd])
+                self.assertEqual(parsed_default.browser_memory, "1792m")
+                self.assertEqual(parsed_default.browser_cpus, expected_cpus)
+                parsed_empty_env = smoke_mod.build_arg_parser(env={"FLOW_BROWSER_MEM_LIMIT": "  "}).parse_args([subcmd])
+                self.assertEqual(parsed_empty_env.browser_memory, "1792m")
+                parsed_env = smoke_mod.build_arg_parser(env={"FLOW_BROWSER_MEM_LIMIT": "1536m"}).parse_args([subcmd])
+                self.assertEqual(parsed_env.browser_memory, "1536m")
+                parsed_cli = smoke_mod.build_arg_parser(env={"FLOW_BROWSER_MEM_LIMIT": "2048m"}).parse_args(
+                    [subcmd, "--browser-memory", "1536m"]
+                )
+                self.assertEqual(parsed_cli.browser_memory, "1536m")
+                self.assertEqual(parsed_cli.browser_cpus, expected_cpus)
 
         # 停止时通过 SIGHUP 触发 Chromium chrome::AttemptExit 正常刷盘退出并等待子进程退出，再停密钥环与显示；
         # 严禁直接 SIGTERM（SessionEnding 快退丢 Cookie），也无需手写 X11 WM_DELETE_WINDOW；超时强杀严格区分且返回非零。
@@ -2798,21 +2829,34 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
             self.assertEqual([(c["name"], c["text"], c["description"]) for c in fifteen["controls"] if c["in_menu"]],
                              [(c.name, c.name, "") for c in options])
             hd_index = str(fifteen["controls"][-2]["index"])
+            orig_index = str(fifteen["controls"][-3]["index"])
+            # 无明确 0 点/免费/已含标记的 1080p 视为未知价格，活体复核必须拒点 1080p 并允许回退 720p。
             action_log.clear()
-            _, refused = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "8")
-            self.assertFalse(refused["do_action"])
+            _, unpriced_hd = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "15")
+            self.assertFalse(unpriced_hd["do_action"])
             self.assertEqual(action_log, [])
-            _, clicked_hd = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "15")
-            self.assertTrue(clicked_hd["do_action"])
-            self.assertEqual(action_log, [("click", hd_label)])
+            _, fallback_720 = run_helper("act", orig_index, "click", "menu item", "720p 原始尺寸", target_page, "15")
+            self.assertTrue(fallback_720["do_action"])
+            self.assertEqual(action_log, [("click", "720p 原始尺寸")])
+            # 明确 0 点/免费/已含时才允许活体点击 1080p，且仍须严格校验时长和复合子树。
+            with mock.patch.object(options[1], "description", "0 点"):
+                action_log.clear()
+                _, refused = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "8")
+                self.assertFalse(refused["do_action"])
+                self.assertEqual(action_log, [])
+                _, clicked_hd = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "15")
+                self.assertTrue(clicked_hd["do_action"])
+                self.assertEqual(action_log, [("click", hd_label)])
             parts = [FakeAcc("static", "1080p"), FakeAcc("static", "已高清重塑")]
+            free_parts = [*parts, FakeAcc("static", "0 点")]
             for text, children, allowed in (
-                ("", parts, True), ("\ufffc", [FakeAcc("static", hd_label)], True),
-                ("", [], False), ("\ufffc", parts[:1], False), ("HD", parts, False),
+                ("", free_parts, True), ("\ufffc", [FakeAcc("static", hd_label), FakeAcc("static", "免费")], True),
+                ("", parts, False), ("\ufffc", [FakeAcc("static", hd_label)], False),
+                ("", [], False), ("\ufffc", parts[:1], False), ("HD", free_parts, False),
                 ("\ufffc", [*parts, FakeAcc("static", "10 credits")], False),
-                ("", [*parts, FakeAcc("static", description="Upgrade")], False),
+                ("", [*free_parts, FakeAcc("static", description="Upgrade")], False),
                 ("", [*parts, FakeAcc("static", "免费", text="Costs 5 credits")], False),
-                ("", [*parts, None], False),
+                ("", [*free_parts, None], False),
             ):
                 with (self.subTest(compound=text, children=children),
                       mock.patch.object(options[1], "_text", text),
@@ -2821,17 +2865,18 @@ class FlowBrowserP0OfflineTest(unittest.TestCase):
                     _, result = run_helper("act", hd_index, "click", "menu item", hd_label, target_page, "15")
                     self.assertEqual(result["do_action"], allowed)
                     self.assertEqual(action_log, [("click", hd_label)] if allowed else [])
-            for node, field, change in (
-                (options[1], "description", "Upgrade"), (options[1], "_text", hd_label + " · 消耗 50 个点数"),
-                (options[1], "_children", [FakeAcc("static", "10 credits")]),
-                (options[1], "_states", ["showing"]), (menu, "_children", [*options, options[1]]),
-                (tile_addr, "_text", target_page + "2"),
-            ):
-                with self.subTest(hd_change=change), mock.patch.object(node, field, change):
-                    action_log.clear()
-                    _, refused = run_helper("act", hd_index, "click", "menu item", hd_label, target_page)
-                    self.assertFalse(refused["do_action"])
-                    self.assertEqual(action_log, [])
+            with mock.patch.object(options[1], "description", "0 点"):
+                for node, field, change in (
+                    (options[1], "description", "Upgrade"), (options[1], "_text", hd_label + " · 消耗 50 个点数"),
+                    (options[1], "_children", [FakeAcc("static", "10 credits")]),
+                    (options[1], "_states", ["showing"]), (menu, "_children", [*options, options[1]]),
+                    (tile_addr, "_text", target_page + "2"),
+                ):
+                    with self.subTest(hd_change=change), mock.patch.object(node, field, change):
+                        action_log.clear()
+                        _, refused = run_helper("act", hd_index, "click", "menu item", hd_label, target_page)
+                        self.assertFalse(refused["do_action"])
+                        self.assertEqual(action_log, [])
             _, refused = run_helper("act", str(int(hd_index) + 1), "click", "menu item", four_k, target_page)
             self.assertFalse(refused["do_action"])
             self.assertEqual(action_log, [])
@@ -4095,11 +4140,21 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                              model_id="omni-flash-1.2", parameters={"durationSeconds": 15}, task_id=bound,
                              output_dir=self.driver._media_root / "two" / "raw", meta={}, prompt=prompt)
         hd = {"role": "menu item", "name": "1080p 已高清重塑", "text": "1080p 已高清重塑",
-              "in_menu": True, "states": ["enabled", "sensitive"]}
-        original = {**hd, "name": "720p 原始尺寸", "text": "720p 原始尺寸"}
+              "description": "0 点", "in_menu": True, "states": ["enabled", "sensitive"]}
+        hd_unpriced = {**hd, "description": ""}
+        original = {**hd_unpriced, "name": "720p 原始尺寸", "text": "720p 原始尺寸"}
         ready = {"address_url": addr, "history_texts": [prompt], "video_duration_seconds": 15,
                  "controls": [original, hd]}
         waiting = {**ready, "controls": [original, {**hd, "states": ["showing"]}]}
+        # 无价 1080p（含禁用态）必须立刻回退原生 720p，不触发 pending_hd 轮询也不点 1080p。
+        for unpriced_ctrls in ([original, hd_unpriced], [original, {**hd_unpriced, "states": ["showing"]}]):
+            with (mock.patch.object(self.driver, "_snapshot") as read,
+                  mock.patch.object(self.driver, "_click_control") as click):
+                choice, _ = self.driver._renamed_video_download(req, {**ready, "controls": unpriced_ctrls}, meta, bound)
+                self.assertEqual(choice and choice["name"], original["name"])
+                self.assertEqual(choice and choice["download_option"], "720p_original")
+                read.assert_not_called()
+                click.assert_not_called()
         collapsed = "  ".join(prompt.splitlines())
         for history, expected in (
             ([prompt], hd), ([collapsed], hd), ([prompt.replace("\n", "\r\n\t")], hd),
@@ -4169,8 +4224,10 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         download = button("下载媒体内容")
         original = button("720p 原始尺寸", "menu item")
         paid = button("4K 已高清重塑 · 消耗 50 个点数", "menu item")
-        hd = button("1080p 已高清重塑", "menu item")
-        hd_en = button("1080p Upscaled", "menu item")
+        hd_unpriced = button("1080p 已高清重塑", "menu item")
+        hd_en_unpriced = button("1080p Upscaled", "menu item")
+        hd = {**hd_unpriced, "description": "0 点"}
+        hd_en = {**hd_en_unpriced, "description": "Already included"}
         title_entry = {**button("可编辑文本", "entry"), "text": title}
         old_title = "Earlier sailboat"
         old_id = "tile-" + hashlib.sha256(old_title.encode()).hexdigest()[:16] + "-1"
@@ -4213,7 +4270,8 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             *[(f"hd-fallback-{i}", long_meta, grid,
                [long_detail, {**long_menu, "controls": [original, *items, paid]}], [download, original], 1, True)
               for i, items in enumerate((
-                  [], [hd, hd_en], [button("1080p 已高清重塑 · 消耗 10 个点数", "menu item")],
+                  [], [hd, hd_en], [hd_unpriced], [hd_en_unpriced],
+                  [button("1080p 已高清重塑 · 消耗 10 个点数", "menu item")],
                   [{**hd, "description": "Upgrade to Pro"}], [{**hd, "text": "Costs 5 credits"}],
                   [button("1080p HD", "menu item")],
                   [{**hd, "in_menu": False}], [{**hd, "in_grid": True}], [{**hd, "text": ""}],
@@ -5277,7 +5335,7 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 "duration_seconds": 15, "submitted": True, "task_id": bound, "is_grid_tile": True,
                 "pre_click_cards_observed": True, "pre_click_card_ids": []}
         hd = {"index": 2, "role": "menu item", "name": "1080p 已高清重塑", "text": "1080p 已高清重塑",
-              "description": "", "in_menu": True, "states": ["enabled", "sensitive"]}
+              "description": "免费", "in_menu": True, "states": ["enabled", "sensitive"]}
         detail = {"address_url": addr, "history_texts": [prompt], "video_duration_seconds": 15,
                   "texts": ["Balance: 9940"], "controls": [], "cards": []}
         req = UiQueryRequest(attempt_id="late-hd", channel="flow_video", unit="flow_video_credits",
@@ -5328,6 +5386,7 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             navigate.return_value = detail
             result = recovered.query(req)
             self.assertEqual((result.state, result.task_id), ("succeeded", bound))
+            self.assertEqual((result.download_option, result.download_balance_before), ("1080p_free", 9940))
             self.assertEqual(recovered.query(req).media_path, result.media_path)
             click.assert_not_called()
             key.assert_called_once()

@@ -195,7 +195,7 @@ test("A-24 普通装配工具白名单随合同同步；Skill 读取不再有间
   assert.deepEqual(definitions.map(tool => tool.name).sort(), [
     "confirm_review", "create_subtitles", "deliver_artifacts", "dub_free", "edit_video", "import_material", "list_production", "prepare_production",
     "publish_project", "read_artifact", "read_material_batch", "read_proposal", "read_run",
-    "read_trends", "read_work", "record_work_feedback", "render_project", "search_materials", "start_work",
+    "read_trends", "read_work", "record_work_feedback", "render_project", "search_materials", "start_work", "update_work_memory",
   ]);
 });
 

@@ -1,16 +1,35 @@
 import { musicFilters } from "./music-timeline.js";
-import { cutClock, frame } from "./cut-clock.js";
+import { cutClock } from "./cut-clock.js";
 import { buildVisualNormalizeFilter } from "./visual-normalize.js";
 import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
-import { subtitleAss, subtitleText, type CutParameters } from "./subtitle-track.js";
+import {
+  computeSubtitleSafeBox,
+  inspectSubtitleLayout,
+  subtitleAss,
+  subtitleText,
+  type CutParameters,
+  type SubtitleSafeBox,
+} from "./subtitle-track.js";
 import { renderedCues } from "./subtitle-service.js";
+import {
+  buildDataCardOverlayFilters,
+  renderDataCardImages,
+  resolveDataCardLayout,
+} from "./finishing-cards.js";
+import { resolveAudioMixConfig } from "./finishing-rhythm.js";
+import {
+  inspectFinalCut,
+  parseFinishingQcReceipt,
+  serializeFinishingQcReceipt,
+  type FinalCutExpectation,
+} from "./finishing-qc.js";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { withAttemptFiles } from "./media-port-support.js";
 import path from "node:path";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
-import type { CodeProjectParameters, CreativeProjectContent, ExecutionInput, ExecutionObservation, FramingPreset, MediaContent, RecoveryQuery, RenderFitMode, RenderParameters, StillMotion } from "../../shared/agent/generated/contracts.js";
+import type { CodeProjectParameters, CreativeProjectContent, ExecutionInput, ExecutionObservation, FramingPreset, MediaContent, RecoveryQuery, RenderFitMode, RenderParameters, StillMotion, SubtitleCue, SubtitleLayout, SubtitleStyle } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import type { ProductionBlobs } from "./production-blobs.js";
@@ -49,12 +68,6 @@ function cutVisual(index: number, output: string, sourceMs: number, parameters: 
     ...(segment.kind === "video" && "framing" in segment && segment.framing ? { framing: segment.framing } : {}),
     frames,
   });
-}
-
-// concat 会丢失帧率元数据。FFmpeg 7 未声明 CFR 时，最后一帧可能存在但时长为零。
-function matchesCutClock(facts: VideoFileFacts, ms: number, fps: number) {
-  return facts.frameCount === frame(ms, fps) && Math.abs(facts.videoDurationMs - ms) <= Math.ceil(500 / fps)
-    && facts.audioDurationMs !== undefined && Math.abs(facts.audioDurationMs - ms) <= 1;
 }
 
 // 真实本地 ordered_concat：受控 argv 调 FFmpeg，按输入原顺序机械归一为冻结输出规格。
@@ -177,28 +190,32 @@ export class LocalRenderPort implements MediaExecutionPort {
     if (outcome.kind !== "completed") {
       return this.terminal(input.attemptId, outcome.kind === "terminated" ? "cancelled" : "failed", outcome.detail ?? "本地渲染进程未成功结束。");
     }
-    // 成品先校验再原子落盘：dims/fps 必须等于冻结输出规格，音轨按 audioMode 核对；时长按输入总和加容差。
-    let outputFacts: VideoFileFacts;
-    try { outputFacts = await probeVideoFile(temporary, this.options.ffprobePath); }
-    catch (error) {
-      return this.terminal(input.attemptId, "failed", `拼接输出不可读：${error instanceof Error ? error.message : String(error)}`);
-    }
-    if (outputFacts.width !== parameters.width || outputFacts.height !== parameters.height || !isMatchingFrameRate(outputFacts, parameters.fps) || outputFacts.hasAudio !== preserveAudio) {
-      return this.terminal(input.attemptId, "failed",
-        `拼接输出规格不符（${outputFacts.width}x${outputFacts.height}${outputFacts.hasAudio ? " 含声音轨" : " 无声音轨"}，要求 ${parameters.width}x${parameters.height}${preserveAudio ? " 保留原声" : " 无声"}）。`);
-    }
     const expectedMs = ordered.reduce((sum, file) => sum + file.facts.videoDurationMs, 0);
     // 帧间隔容差；preserve 再加音频帧容差（与 narrated 分支同口径）。
     const toleranceMs = Math.ceil(((ordered.length + 1) * 1000) / parameters.fps) + (preserveAudio ? 40 : 0);
-    if (Math.abs(outputFacts.durationMs - expectedMs) > toleranceMs) {
-      return this.terminal(input.attemptId, "failed",
-        `拼接输出时长 ${outputFacts.durationMs} ms 与输入总和 ${expectedMs} ms 不符。`);
+    const qc = await inspectFinalCut(temporary, {
+      width: parameters.width,
+      height: parameters.height,
+      fps: parameters.fps,
+      expectedDurationMs: expectedMs,
+      durationToleranceMs: toleranceMs,
+      expectAudio: preserveAudio,
+      expectAudibleAudio: preserveAudio && ordered.some(file => file.facts.hasAudio),
+      ...(preserveAudio ? { expectedAudioSampleRate: 32000, expectedAudioChannels: 1 } : {}),
+    }, {
+      ...(this.options.ffmpegPath ? { ffmpegPath: this.options.ffmpegPath } : {}),
+      ...(this.options.ffprobePath ? { ffprobePath: this.options.ffprobePath } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (!qc.ok || !qc.facts) {
+      return this.terminal(input.attemptId, "failed", `拼接输出终剪检查未通过：${qc.blockingIssues.map(issue => issue.message).join(" ")}`);
     }
+    const outputFacts = qc.facts;
     await rename(temporary, finalFile);
     const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, "video/mp4", outputFacts.durationMs);
     this.db.transaction(() => recordAttemptOutput(this.db, this.clock(), input.attemptId,
-      { blobId: blob.id, digest: blob.digest, exitKind: "completed" }))();
-    return this.succeeded(input.attemptId, blob.id, blob.digest);
+      { blobId: blob.id, digest: blob.digest, exitKind: "completed", detail: serializeFinishingQcReceipt(qc) }))();
+    return this.succeeded(input.attemptId, blob.id, blob.digest, "video/mp4", qc.warnings.map(item => item.message));
   }
 
   // §10 narrated_concat：画面按冻结顺序连接（按冻结画幅适配，原声一律丢弃），
@@ -266,44 +283,86 @@ export class LocalRenderPort implements MediaExecutionPort {
     if (outcome.kind !== "completed") {
       return this.terminal(input.attemptId, outcome.kind === "terminated" ? "cancelled" : "failed", outcome.detail ?? "本地渲染进程未成功结束。");
     }
-    // 成品先校验再原子落盘：规格必须等于冻结输出，必须带真实旁白音轨；时长按画面/旁白上限加帧间隔与音频帧容差。
-    let outputFacts: VideoFileFacts;
-    try { outputFacts = await probeVideoFile(temporary, this.options.ffprobePath); }
-    catch (error) {
-      return this.terminal(input.attemptId, "failed", `有声拼接输出不可读：${error instanceof Error ? error.message : String(error)}`);
-    }
-    if (outputFacts.width !== parameters.width || outputFacts.height !== parameters.height || !isMatchingFrameRate(outputFacts, parameters.fps) || !outputFacts.hasAudio) {
-      return this.terminal(input.attemptId, "failed",
-        `有声拼接输出规格不符（${outputFacts.width}x${outputFacts.height}${outputFacts.hasAudio ? "" : " 无声音轨"}，要求 ${parameters.width}x${parameters.height} 含旁白音轨）。`);
-    }
     const toleranceMs = Math.ceil(((ordered.length + 1) * 1000) / parameters.fps) + 40;
-    if (Math.abs(outputFacts.durationMs - targetMs) > toleranceMs) {
-      return this.terminal(input.attemptId, "failed",
-        `有声拼接输出时长 ${outputFacts.durationMs} ms 与画面/旁白上限 ${targetMs} ms 不符。`);
+    const qc = await inspectFinalCut(temporary, {
+      width: parameters.width,
+      height: parameters.height,
+      fps: parameters.fps,
+      expectedDurationMs: targetMs,
+      durationToleranceMs: toleranceMs,
+      expectAudio: true,
+      expectAudibleAudio: true,
+      expectedAudioSampleRate: 32000,
+      expectedAudioChannels: 1,
+    }, {
+      ...(this.options.ffmpegPath ? { ffmpegPath: this.options.ffmpegPath } : {}),
+      ...(this.options.ffprobePath ? { ffprobePath: this.options.ffprobePath } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (!qc.ok || !qc.facts) {
+      return this.terminal(input.attemptId, "failed", `有声拼接输出终剪检查未通过：${qc.blockingIssues.map(issue => issue.message).join(" ")}`);
     }
+    const outputFacts = qc.facts;
     await rename(temporary, finalFile);
     const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, "video/mp4", outputFacts.durationMs);
     this.db.transaction(() => recordAttemptOutput(this.db, this.clock(), input.attemptId,
-      { blobId: blob.id, digest: blob.digest, exitKind: "completed" }))();
-    return this.succeeded(input.attemptId, blob.id, blob.digest);
+      { blobId: blob.id, digest: blob.digest, exitKind: "completed", detail: serializeFinishingQcReceipt(qc) }))();
+    return this.succeeded(input.attemptId, blob.id, blob.digest, "video/mp4", qc.warnings.map(item => item.message));
   }
   // S3-04 timed_narrated_concat：按冻结 segments 顺序裁切视频/停留图片，统一为冻结规格后连接；
   // 原声一律丢弃，旁白从 0 播放并按需补静音；成片时长取 segments.durationMs 之和。
   // 旁白实际长过画面总长时如实失败，不加速、不剪词、不延长画面。
-  private async writeCaptions(input:ExecutionInput,run:ReturnType<typeof runRow>,parameters:CutParameters,args:string[],inputCount:number,dir:string) {
-    if(!parameters.subtitles) return;
-    const slots=new Map(input.resolvedInputs.map(f=>[f.slot,f.blobId]));
-    const {style,cues}=renderedCues(this.db,{ownerId:run.owner_id,conversationId:run.conversation_id},run.work_id,parameters,slots);
-    const filter=args.indexOf("-filter_complex");
-    if(parameters.subtitles.mode==="burn_in"){
-      await writeFile(path.join(dir,"track.ass"),subtitleAss(cues,style,parameters.width,parameters.height),"utf8");
-      args[filter+1]+=";[vout]ass=filename=track.ass[vsub]";
-      args[args.indexOf("[vout]",filter+2)]="[vsub]";
+  private resolveCaptions(
+    input: ExecutionInput,
+    run: ReturnType<typeof runRow>,
+    parameters: CutParameters,
+  ): { mode: "soft" | "burn_in"; style: SubtitleStyle; layout?: SubtitleLayout; cues: SubtitleCue[] } | null {
+    if (!parameters.subtitles) return null;
+    const slots = new Map(input.resolvedInputs.map(f => [f.slot, f.blobId]));
+    const { style, layout, cues } = renderedCues(
+      this.db,
+      { ownerId: run.owner_id, conversationId: run.conversation_id },
+      run.work_id,
+      parameters,
+      slots,
+    );
+    return { mode: parameters.subtitles.mode, style, ...(layout ? { layout } : {}), cues };
+  }
+
+  private async writeCaptions(
+    resolved: { mode: "soft" | "burn_in"; style: SubtitleStyle; layout?: SubtitleLayout; cues: SubtitleCue[] } | null,
+    parameters: CutParameters,
+    args: string[],
+    inputCount: number,
+    dir: string,
+    targetMs: number,
+  ) {
+    if (!resolved) return;
+    const layoutReport = inspectSubtitleLayout(
+      resolved.cues,
+      resolved.style,
+      resolved.layout,
+      parameters.width,
+      parameters.height,
+      targetMs,
+    );
+    if (!layoutReport.ok) {
+      throw new Error(layoutReport.issues.map(issue => issue.message).join(" "));
+    }
+    const filter = args.indexOf("-filter_complex");
+    if (resolved.mode === "burn_in") {
+      await writeFile(
+        path.join(dir, "track.ass"),
+        subtitleAss(resolved.cues, resolved.style, parameters.width, parameters.height, resolved.layout),
+        "utf8",
+      );
+      args[filter + 1] += ";[vout]ass=filename=track.ass[vsub]";
+      args[args.indexOf("[vout]", filter + 2)] = "[vsub]";
     } else {
-      if(!cues.length) throw new Error("剪辑范围内没有可封装的字幕。");
-      await writeFile(path.join(dir,"track.srt"),subtitleText(cues,"srt"),"utf8");
-      args.splice(filter,0,"-f","srt","-i","track.srt");
-      args.splice(args.indexOf("-c:v"),0,"-map",String(inputCount)+":s:0","-c:s","mov_text","-metadata:s:s:0","title=Frame");
+      if (!resolved.cues.length) throw new Error("剪辑范围内没有可封装的字幕。");
+      await writeFile(path.join(dir, "track.srt"), subtitleText(resolved.cues, "srt"), "utf8");
+      args.splice(filter, 0, "-f", "srt", "-i", "track.srt");
+      args.splice(args.indexOf("-c:v"), 0, "-map", String(inputCount) + ":s:0", "-c:s", "mov_text", "-metadata:s:s:0", "title=Frame");
     }
   }
 
@@ -381,8 +440,10 @@ export class LocalRenderPort implements MediaExecutionPort {
       "-movflags", "+faststart", "-f", "mp4", temporary];
     await mkdir(attemptDir, { recursive: true, mode: 0o700 });
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
+    let captions: ReturnType<LocalRenderPort["resolveCaptions"]> = null;
     try {
-      await this.writeCaptions(input, run, parameters, args, inputArgs.length, attemptDir);
+      captions = this.resolveCaptions(input, run, parameters);
+      await this.writeCaptions(captions, parameters, args, inputArgs.length, attemptDir, targetMs);
     } catch (error) {
       // 启动 ffmpeg 前的字幕封装失败必须落明确 failed 收据以释放本地唯一并发槽位，不可上抛变成无收据 unknown 死锁。
       return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
@@ -391,24 +452,31 @@ export class LocalRenderPort implements MediaExecutionPort {
     if (outcome.kind !== "completed") {
       return this.terminal(input.attemptId, outcome.kind === "terminated" ? "cancelled" : "failed", outcome.detail ?? "本地渲染进程未成功结束。");
     }
-    let outputFacts: VideoFileFacts;
-    try { outputFacts = await probeVideoFile(temporary, this.options.ffprobePath); }
-    catch (error) {
-      return this.terminal(input.attemptId, "failed", `剪辑输出不可读：${error instanceof Error ? error.message : String(error)}`);
+    const qc = await inspectFinalCut(temporary, {
+      width: parameters.width,
+      height: parameters.height,
+      fps: parameters.fps,
+      expectedDurationMs: targetMs,
+      exactCutClock: true,
+      expectAudio: true,
+      expectAudibleAudio: true,
+      expectedAudioSampleRate: 32000,
+      expectedAudioChannels: 1,
+      ...(captions ? { subtitles: captions } : {}),
+    }, {
+      ...(this.options.ffmpegPath ? { ffmpegPath: this.options.ffmpegPath } : {}),
+      ...(this.options.ffprobePath ? { ffprobePath: this.options.ffprobePath } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (!qc.ok || !qc.facts) {
+      return this.terminal(input.attemptId, "failed", `剪辑输出终剪检查未通过：${qc.blockingIssues.map(issue => issue.message).join(" ")}`);
     }
-    if (outputFacts.width !== parameters.width || outputFacts.height !== parameters.height || !isMatchingFrameRate(outputFacts, parameters.fps) || !outputFacts.hasAudio) {
-      return this.terminal(input.attemptId, "failed",
-        `剪辑输出规格不符（${outputFacts.width}x${outputFacts.height}${outputFacts.hasAudio ? "" : " 无旁白音轨"}，要求 ${parameters.width}x${parameters.height} 含旁白音轨）。`);
-    }
-    if (!matchesCutClock(outputFacts, targetMs, parameters.fps)) {
-      return this.terminal(input.attemptId, "failed",
-        `剪辑输出 ${outputFacts.frameCount} 帧（${outputFacts.videoDurationMs} ms）、音轨 ${outputFacts.audioDurationMs} ms 与目标 ${frame(targetMs, parameters.fps)} 帧、${targetMs} ms 不符。`);
-    }
+    const outputFacts = qc.facts;
     await rename(temporary, finalFile);
     const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, "video/mp4", outputFacts.durationMs);
     this.db.transaction(() => recordAttemptOutput(this.db, this.clock(), input.attemptId,
-      { blobId: blob.id, digest: blob.digest, exitKind: "completed" }))();
-    return this.succeeded(input.attemptId, blob.id, blob.digest);
+      { blobId: blob.id, digest: blob.digest, exitKind: "completed", detail: serializeFinishingQcReceipt(qc) }))();
+    return this.succeeded(input.attemptId, blob.id, blob.digest, "video/mp4", qc.warnings.map(item => item.message));
   }
 
   // M2：视觉时序、逐段原声、音乐选区与完整独立配音共同冻结；只让独立配音控制音乐避让。
@@ -578,47 +646,128 @@ export class LocalRenderPort implements MediaExecutionPort {
         frames: videoRun.frames,
       }));
     }
+    const mixConfig = resolveAudioMixConfig(parameters.audioMix);
     for (const [index, audioRun] of audioRuns.entries()) {
       const audioStart = audioRun.startMs + audioRun.videoOffsetMs;
       // 以音频源画面入点为零时刻，保留晚到的音轨起始空白；短声轨只补尾，不牵动下一段。
       const sound = audioRun.hasAudio
         ? `[${audioRun.fileIndex}:a:0]atrim=start=${audioStart / 1000}:end=${(audioStart + audioRun.durationMs) / 1000},asetpts=PTS-${audioStart}/1000/TB,aresample=48000:async=1:first_pts=0,volume=${audioRun.originalGain}`
         : "anullsrc=r=48000:cl=stereo";
-      filter.push(`${sound},aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_len=${audioRun.samples},atrim=end_sample=${audioRun.samples},asetpts=N/SR/TB[a${index}]`);
+      const fades: string[] = [];
+      // 仅在相邻切点且该段含可听原声时施加去爆音微淡入淡出，保持总样本数不变。
+      if (mixConfig.cutCrossfadeMs > 0 && audioRuns.length > 1 && audioRun.hasAudio && audioRun.originalGain > 0) {
+        const edgeMs = Math.min(mixConfig.cutCrossfadeMs, Math.floor(audioRun.durationMs / 4));
+        if (edgeMs >= 2) {
+          if (index > 0) fades.push(`afade=t=in:st=0:d=${(edgeMs / 1000).toFixed(4)}`);
+          if (index < audioRuns.length - 1) fades.push(`afade=t=out:st=${((audioRun.durationMs - edgeMs) / 1000).toFixed(4)}:d=${(edgeMs / 1000).toFixed(4)}`);
+        }
+      }
+      const fadeSuffix = fades.length ? `,${fades.join(",")}` : "";
+      filter.push(`${sound},aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_len=${audioRun.samples},atrim=end_sample=${audioRun.samples},asetpts=N/SR/TB${fadeSuffix}[a${index}]`);
     }
-    // 输入旋转已经应用到像素，部分 FFmpeg 版本的 concat 会把首段显示矩阵带回整片。
-    filter.push(`${videoRuns.map((_, index) => `[v${index}]`).join("")}concat=n=${videoRuns.length}:v=1:a=0,settb=1/${parameters.fps},setpts=N,sidedata=mode=delete:type=DISPLAYMATRIX[vout]`);
-    filter.push(`${audioRuns.map((_, index) => `[a${index}]`).join("")}concat=n=${audioRuns.length}:v=0:a=1,asetpts=N/SR/TB[original]`);
-    const mix = ["[original]"];
-    if (music && parameters.music) {
-      const plan = parameters.music;
-      filter.push(...musicFilters(plan, music.index, targetSeconds));
-      mix.push("[music]");
-    }
-    if (narration && parameters.narration) {
-      const plan = parameters.narration;
-      // 配音仅重采样、增益、起播与补尾；不能 atrim、变速或循环完整配音。
-      filter.push(`[${narration.index}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${plan.gain},adelay=delays=${plan.timelineStartMs}:all=1,asetpts=N/SR/TB,apad=whole_dur=${targetSeconds}[narration]`);
-      if (music && parameters.music?.duckUnderNarration && plan.gain > 0) {
-        filter.push("[narration]asplit=2[narrationMix][narrationControl]");
-        filter.push("[music][narrationControl]sidechaincompress=threshold=0.02:ratio=8:attack=10:release=250:makeup=1[duckedMusic]");
-        mix[1] = "[duckedMusic]";
-        mix.push("[narrationMix]");
-      } else mix.push("[narration]");
-    }
-    // 不按轨数归一；limiter 禁用自动增益并补偿 lookahead，保持冻结音量和时间位置。
-    filter.push(`${mix.join("")}amix=inputs=${mix.length}:duration=first:normalize=0,alimiter=limit=0.95:level=false:latency=true[aout]`);
     const attemptDir = path.join(this.options.workRoot, input.attemptId);
     const temporary = path.join(attemptDir, "output.part");
     const finalFile = path.join(attemptDir, "output.mp4");
+    await mkdir(attemptDir, { recursive: true, mode: 0o700 });
+    if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
+
+    let captions: ReturnType<LocalRenderPort["resolveCaptions"]> = null;
+    let subtitleBox: SubtitleSafeBox | undefined;
+    let cardFilters: string[] = [];
+    try {
+      captions = this.resolveCaptions(input, run, parameters);
+      if (captions) {
+        subtitleBox = computeSubtitleSafeBox(captions.style, captions.layout, parameters.width, parameters.height);
+      }
+      if (parameters.dataCards?.length) {
+        const placedCards = resolveDataCardLayout(
+          parameters.dataCards,
+          parameters.width,
+          parameters.height,
+          targetMs,
+          parameters.fps,
+          subtitleBox,
+        );
+        const renderedCards = await renderDataCardImages(placedCards, attemptDir, signal);
+        const cardInputs = renderedCards.map(item => {
+          const inputIndex = inputArgs.length;
+          inputArgs.push(["-i", item.file]);
+          return { placed: item.placed, inputIndex };
+        });
+        cardFilters = buildDataCardOverlayFilters("vbase", cardInputs, "vout");
+      }
+    } catch (error) {
+      if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
+      return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
+    }
+
+    // 输入旋转已经应用到像素，部分 FFmpeg 版本的 concat 会把首段显示矩阵带回整片。
+    const concatVideoLabel = cardFilters.length ? "vbase" : "vout";
+    filter.push(`${videoRuns.map((_, index) => `[v${index}]`).join("")}concat=n=${videoRuns.length}:v=1:a=0,settb=1/${parameters.fps},setpts=N,sidedata=mode=delete:type=DISPLAYMATRIX[${concatVideoLabel}]`);
+    if (cardFilters.length) filter.push(...cardFilters);
+
+    const totalSamples = targetMs * 48;
+    // 显式锁定 48kHz + fltp 位于 apad/atrim 之前：避免下游 loudnorm(192kHz) 经 acompressor 反向协商把上游抬到 192kHz 导致 end_sample 误裁成 1/4 时长；
+    // 侧链控制轨在成片尾后追加 1 秒静音保护，避免 FFmpeg 多路调度时控制端先达 EOF 导致 sidechaincompress 丢弃尾部音乐样本。
+    const lock48k = "aformat=sample_rates=48000:sample_fmts=fltp:channel_layouts=stereo";
+    const sidechainControlPad = `${lock48k},apad=whole_len=${totalSamples + 48_000},atrim=end_sample=${totalSamples + 48_000},asetpts=N/SR/TB,asetnsamples=n=1024:p=0`;
+    const exactTrackTail = `${lock48k},apad=whole_len=${totalSamples},atrim=end_sample=${totalSamples},asetpts=N/SR/TB,asetnsamples=n=1024:p=0`;
+    const hasAudibleOriginal = audioRuns.some(r => r.hasAudio && r.originalGain > 0);
+    const hasAudibleNarration = Boolean(narration && parameters.narration && parameters.narration.gain > 0);
+    const hasAudibleMusic = Boolean(music && parameters.music && parameters.music.gain > 0);
+    const enhanceFilter = mixConfig.dialogueEnhance
+      ? ",highpass=f=85,acompressor=threshold=-20dB:ratio=2.5:attack=12:release=140:makeup=1.5"
+      : "";
+    filter.push(`${audioRuns.map((_, index) => `[a${index}]`).join("")}concat=n=${audioRuns.length}:v=0:a=1,asetpts=N/SR/TB${hasAudibleOriginal ? enhanceFilter : ""},${exactTrackTail}[original]`);
+
+    if (music && parameters.music) {
+      filter.push(...musicFilters(parameters.music, music.index, targetSeconds));
+    }
+    if (narration && parameters.narration) {
+      const plan = parameters.narration;
+      // 配音仅重采样、增益、起播与精确补尾（可选对白清晰化）；不能 atrim、变速或循环完整配音。
+      filter.push(`[${narration.index}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo${hasAudibleNarration ? enhanceFilter : ""},volume=${plan.gain},adelay=delays=${plan.timelineStartMs}:all=1,asetpts=N/SR/TB,${exactTrackTail}[narration]`);
+    }
+
+    const duckByNarration = Boolean(music && parameters.music?.duckUnderNarration && hasAudibleNarration);
+    const duckByOriginal = Boolean(music && mixConfig.duckMusicUnderOriginal && hasAudibleOriginal);
+    const sidechain = `sidechaincompress=threshold=${mixConfig.duckThreshold}:ratio=${mixConfig.duckRatio}:attack=${mixConfig.duckAttackMs}:release=${mixConfig.duckReleaseMs}:makeup=1`;
+    const mix: string[] = [];
+    if (duckByNarration && duckByOriginal) {
+      filter.push("[original]asplit=2[originalMix][originalControl]");
+      filter.push("[narration]asplit=2[narrationMix][narrationControl]");
+      filter.push(`[originalControl][narrationControl]amix=inputs=2:duration=first:normalize=0,${sidechainControlPad}[voiceControl]`);
+      filter.push(`[music][voiceControl]${sidechain},${exactTrackTail}[duckedMusic]`);
+      mix.push("[originalMix]", "[duckedMusic]", "[narrationMix]");
+    } else if (duckByNarration) {
+      filter.push("[narration]asplit=2[narrationMix][narrationControlRaw]");
+      filter.push(`[narrationControlRaw]${sidechainControlPad}[narrationControl]`);
+      filter.push(`[music][narrationControl]${sidechain},${exactTrackTail}[duckedMusic]`);
+      mix.push("[original]", "[duckedMusic]", "[narrationMix]");
+    } else if (duckByOriginal) {
+      filter.push("[original]asplit=2[originalMix][originalControlRaw]");
+      filter.push(`[originalControlRaw]${sidechainControlPad}[originalControl]`);
+      filter.push(`[music][originalControl]${sidechain},${exactTrackTail}[duckedMusic]`);
+      mix.push("[originalMix]", "[duckedMusic]");
+      if (narration && parameters.narration) mix.push("[narration]");
+    } else {
+      mix.push("[original]");
+      if (music && parameters.music) mix.push("[music]");
+      if (narration && parameters.narration) mix.push("[narration]");
+    }
+
+    // 不按轨数归一；可选响度归一后严格按样本裁齐，再由 limiter 禁用自动增益并补偿 lookahead。
+    const loudnormStage = mixConfig.targetLufs !== null && (hasAudibleOriginal || hasAudibleNarration || hasAudibleMusic)
+      ? `,loudnorm=I=${mixConfig.targetLufs}:TP=-1.5:LRA=11,aresample=48000,${lock48k},apad=whole_len=${totalSamples},atrim=end_sample=${totalSamples},asetpts=N/SR/TB`
+      : "";
+    filter.push(`${mix.join("")}amix=inputs=${mix.length}:duration=first:normalize=0${loudnormStage},alimiter=limit=0.95:level=false:latency=true[aout]`);
+
     const args = ["-y", "-hide_banner", "-loglevel", "error", ...inputArgs.flat(),
       "-filter_complex", filter.join(";"), "-map", "[vout]", "-map", "[aout]",
       "-r:v", String(parameters.fps), "-fps_mode:v", "cfr", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", "-ar", "48000", "-ac", "2",
       "-movflags", "+faststart", "-f", "mp4", temporary];
-    await mkdir(attemptDir, { recursive: true, mode: 0o700 });
-    if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     try {
-      await this.writeCaptions(input, run, parameters, args, inputArgs.length, attemptDir);
+      await this.writeCaptions(captions, parameters, args, inputArgs.length, attemptDir, targetMs);
     } catch (error) {
       // 启动 ffmpeg 前的字幕封装失败必须落明确 failed 收据以释放本地唯一并发槽位，不可上抛变成无收据 unknown 死锁。
       return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
@@ -627,22 +776,33 @@ export class LocalRenderPort implements MediaExecutionPort {
     if (outcome.kind !== "completed") {
       return this.terminal(input.attemptId, outcome.kind === "terminated" ? "cancelled" : "failed", outcome.detail ?? "本地渲染进程未成功结束。");
     }
-    let outputFacts: VideoFileFacts;
-    try { outputFacts = await probeVideoFile(temporary, this.options.ffprobePath); }
-    catch (error) {
-      return this.terminal(input.attemptId, "failed", `混音输出不可读：${error instanceof Error ? error.message : String(error)}`);
+    const qcExpectation: FinalCutExpectation = {
+      width: parameters.width,
+      height: parameters.height,
+      fps: parameters.fps,
+      expectedDurationMs: targetMs,
+      exactCutClock: true,
+      expectAudio: true,
+      expectAudibleAudio: hasAudibleOriginal || hasAudibleNarration || hasAudibleMusic,
+      expectedAudioSampleRate: 48000,
+      expectedAudioChannels: 2,
+      ...(captions ? { subtitles: captions } : {}),
+      ...(parameters.dataCards ? { dataCards: parameters.dataCards } : {}),
+    };
+    const qc = await inspectFinalCut(temporary, qcExpectation, {
+      ...(this.options.ffmpegPath ? { ffmpegPath: this.options.ffmpegPath } : {}),
+      ...(this.options.ffprobePath ? { ffprobePath: this.options.ffprobePath } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (!qc.ok || !qc.facts) {
+      return this.terminal(input.attemptId, "failed", `混音输出终剪检查未通过：${qc.blockingIssues.map(issue => issue.message).join(" ")}`);
     }
-    if ((outputFacts.displayWidth ?? outputFacts.width) !== parameters.width || (outputFacts.displayHeight ?? outputFacts.height) !== parameters.height || !isMatchingFrameRate(outputFacts, parameters.fps) || !outputFacts.hasAudio) {
-      return this.terminal(input.attemptId, "failed", `混音输出规格不符，要求 ${parameters.width}×${parameters.height} / ${parameters.fps}fps / 含声音轨。`);
-    }
-    if (!matchesCutClock(outputFacts, targetMs, parameters.fps)) {
-      return this.terminal(input.attemptId, "failed", `混音输出 ${outputFacts.frameCount} 帧（${outputFacts.videoDurationMs} ms）、音轨 ${outputFacts.audioDurationMs} ms 与目标 ${frame(targetMs, parameters.fps)} 帧、${targetMs} ms 不符。`);
-    }
+    const outputFacts = qc.facts;
     await rename(temporary, finalFile);
     const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, "video/mp4", outputFacts.durationMs);
     this.db.transaction(() => recordAttemptOutput(this.db, this.clock(), input.attemptId,
-      { blobId: blob.id, digest: blob.digest, exitKind: "completed" }))();
-    return this.succeeded(input.attemptId, blob.id, blob.digest);
+      { blobId: blob.id, digest: blob.digest, exitKind: "completed", detail: serializeFinishingQcReceipt(qc) }))();
+    return this.succeeded(input.attemptId, blob.id, blob.digest, "video/mp4", qc.warnings.map(item => item.message));
   }
 
   // code_project：冻结工程逐文件恢复到本次 run+operation 的独立工作区执行；媒体输入按槽位落成
@@ -760,7 +920,8 @@ export class LocalRenderPort implements MediaExecutionPort {
         const blob = this.blobs.get(run.owner_id, receipt.blob_id);
         if (blob.digest === receipt.digest) {
           this.blobs.verify(blob);
-          return this.succeeded(query.attemptId, blob.id, blob.digest, blob.mime_type);
+          const qcWarnings = parseFinishingQcReceipt(receipt.detail)?.warnings ?? [];
+          return this.succeeded(query.attemptId, blob.id, blob.digest, blob.mime_type, qcWarnings);
         }
       } catch (error) {
         // 成品已归档或物理文件缺失：如实继续恢复/返回未知，等待人工核对。
@@ -825,7 +986,8 @@ export class LocalRenderPort implements MediaExecutionPort {
     if (receipt?.exit_kind === "completed" && receipt.blob_id && receipt.digest) {
       try {
         const blob = this.blobs.get(runRow(this.db, query.runId).owner_id, receipt.blob_id);
-        return this.succeeded(query.attemptId, receipt.blob_id, receipt.digest, blob.mime_type);
+        const qcWarnings = parseFinishingQcReceipt(receipt.detail)?.warnings ?? [];
+        return this.succeeded(query.attemptId, receipt.blob_id, receipt.digest, blob.mime_type, qcWarnings);
       } catch (error) {
         if (!(error instanceof AgentError)) throw error;
       }
@@ -909,12 +1071,21 @@ export class LocalRenderPort implements MediaExecutionPort {
     };
   }
 
-  private succeeded(attemptId: string, blobId: string, digest: string, mimeType: string = "video/mp4"): ExecutionObservation {
+  private succeeded(
+    attemptId: string,
+    blobId: string,
+    digest: string,
+    mimeType: string = "video/mp4",
+    qcWarnings: readonly string[] = [],
+  ): ExecutionObservation {
     // 行内 mime 由本端口的媒体路径写入（已验证枚举），恢复为契约枚举后返回观测。
+    const message = qcWarnings.length
+      ? `本地拼接完成（质检提示：${qcWarnings.join("；")}）。`
+      : "本地拼接完成。";
     return {
       observationId: this.deterministicId(attemptId, "succeeded"), attemptId, state: "succeeded",
       providerTaskId: null, blob: { id: blobId, digest, mimeType: mimeType as MediaContent["mimeType"] },
-      observedAt: this.stableTime(attemptId), message: "本地拼接完成。", billing: null,
+      observedAt: this.stableTime(attemptId), message, billing: null,
     };
   }
 

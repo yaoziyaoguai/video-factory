@@ -20,6 +20,7 @@ synthetic cookie service, temporary keyring secret) and removes them at the end:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import json
 import os
@@ -37,6 +38,13 @@ import uuid
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROFILE_DIR = "/var/lib/frame-flow/profiles/cloud-1"
+DEFAULT_BROWSER_MEMORY = "1792m"
+
+
+def resolve_default_browser_memory(env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    override = source.get("FLOW_BROWSER_MEM_LIMIT", "").strip()
+    return override or DEFAULT_BROWSER_MEMORY
 
 
 def _openssl_des_ecb(key8: bytes, data: bytes) -> bytes:
@@ -726,6 +734,7 @@ def main_run(args: argparse.Namespace) -> int:
             "FLOW_BROWSER_API_VOLUME": f"{names['missing']}_api",
             "FLOW_KEYRING_SECRET_FILE": str(missing_secret),
             "FLOW_SECCOMP_PROFILE": seccomp,
+            "FLOW_BROWSER_MEM_LIMIT": args.browser_memory,
         }
         missing_up = run(
             ["docker", "compose", "-p", names["missing"], "-f", compose_yml, "up", "-d"],
@@ -1887,7 +1896,8 @@ def main_rfb(args: argparse.Namespace) -> int:
     return 0 if result["auth_ok"] else 1
 
 
-def main() -> int:
+def build_arg_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParser:
+    default_browser_memory = resolve_default_browser_memory(env)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command")
     r = sub.add_parser("run")
@@ -1895,7 +1905,7 @@ def main() -> int:
     r.add_argument("--seccomp", default=str(REPO_ROOT / "docker" / "flow-browser-seccomp.json"))
     r.add_argument("--source-rev", default="")
     r.add_argument("--browser-cpus", default="0.9")
-    r.add_argument("--browser-memory", default="1536m")
+    r.add_argument("--browser-memory", default=default_browser_memory)
     r.add_argument("--service-cpus", default="0.1")
     r.add_argument("--checkpoint-dir")
     r.add_argument("--checkpoint-timeout", type=float, default=900)
@@ -1903,10 +1913,15 @@ def main() -> int:
     u.add_argument("--image", default="frame-flow-browser:p0-local")
     u.add_argument("--seccomp", default=str(REPO_ROOT / "docker" / "flow-browser-seccomp.json"))
     u.add_argument("--browser-cpus", default="0.8")
-    u.add_argument("--browser-memory", default="1536m")
+    u.add_argument("--browser-memory", default=default_browser_memory)
     a = sub.add_parser("rfb-auth", help="RFB VncAuth client: password on stdin; target unix:/path or host:port")
     a.add_argument("target")
     a.add_argument("--hold", type=float, default=0, help="Keep the authenticated connection open for N seconds")
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
     args = parser.parse_args()
     if args.command == "rfb-auth":
         return main_rfb(args)

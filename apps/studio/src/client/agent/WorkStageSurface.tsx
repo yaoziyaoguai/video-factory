@@ -4,7 +4,7 @@ import { Film, MessageSquare, Pencil } from "lucide-react";
 import { motion } from "motion/react";
 import type {
   ArtifactHead, ArtifactRevision, Bootstrap, EditJob, MaterialBatch, MaterialBatchIndexItem,
-  Proposal, RebindProposal, ReviewGroup, Run, Work,
+  Proposal, RebindProposal, RequestProgress, ReviewGroup, Run, Work,
 } from "../../shared/agent/generated/contracts.js";
 import type { FinishedVideoResolution } from "../../shared/agent/edit-presentation.js";
 import type { FramePage } from "./frame-pages.js";
@@ -13,12 +13,21 @@ import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
 import type { EditSession } from "./useEditSession.js";
 import type { FinishedVideoFeedback } from "./EditSuggestions.js";
 import { ArtifactIcon, FrameEmptyPreview, StageSkeleton, stageOwnedLabel } from "./FramePresentation.js";
-import { MediaPreview, ProposalCard, RevisionBody, RunCard } from "./ProductionCards.js";
+import { MediaPreview, ProposalCard, RevisionBody, RunCard, type MediaPlaybackState } from "./ProductionCards.js";
 import { WorkCenter } from "./WorkCenter.js";
 import {
   MaterialBatchCard, StandaloneScriptApproval, WorkStagePanel,
   type AdoptPreview, type ReviewAction, type ReviewEntry, type ReviewNavigation,
 } from "./WorkStagePanel.js";
+import {
+  buildNaturalChatAction,
+  describeAutoEditHint,
+  describeDeliveryFacts,
+  getProposalAutoEdit,
+  type PlaybackAnchor,
+  type ProposalWithAutoEdit,
+  type StageComposeAction,
+} from "./work-workbench-model.js";
 
 const EditReviewStage = lazy(() => import("./EditSuggestions.js").then(module => ({ default: module.EditReviewStage })));
 
@@ -45,6 +54,8 @@ export interface WorkStageSurfaceProps {
   runCursor: string | null;
   workCursor: string | null;
   activeRequestId: string | null;
+  activeWorkId?: string | null | undefined;
+  requestProgress?: RequestProgress | null | undefined;
   activeWork: Work | undefined;
   selectedRun: Run | undefined;
   inspectedRun: string | null;
@@ -123,12 +134,14 @@ export interface WorkStageSurfaceProps {
   onContinueEditModify?: ((job: EditJob) => void) | undefined;
   onOpenFinishedRecut?: ((job: EditJob) => void) | undefined;
   autoExpandRemixRevisionId?: string | null | undefined;
+  onComposeAction?: ((action: StageComposeAction) => void) | undefined;
+  onPlaybackAnchorChange?: ((anchor: PlaybackAnchor | null) => void) | undefined;
 }
 
 export function WorkStageSurface({
   page, conversationId, conversationLoading = false, storageOwner, workMode, focusPreview, focusButton, compactWork, chatHidden, chatUnread, compactProgress, emptyStage,
   works, artifacts, runs, proposals, materialBatches, artifactCursor, proposalCursor, runCursor, workCursor,
-  activeRequestId, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, originalLabels, selection, standaloneScript,
+  activeRequestId, activeWorkId = null, requestProgress = null, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, originalLabels, selection, standaloneScript,
   viewingOldRevision, previewReadOnly, unresolvedVideo, lockedArtifacts, openBatchId, selectedWorkId, lastSelectedWorkId,
   reviewNavigation, reviewBuffers, revisionCache, referenceErrors, unreadArtifactIds, proposalsOpen, onProposalsOpenChange,
   budgetRemaining, mediaPoolModels, accepting, rebindingIds, canSend, isSimulated, materialAdoptDisabled, reviewBusyKeys,
@@ -140,9 +153,42 @@ export function WorkStageSurface({
   onRebindProposal, onReplyProposal, onOpenModelsSettings,
   editSession, activeEditJob = null, finishedVideoFeedback = null, narrow = false, onCloseEdit, onOpenEditJob,
   onPlayEditFinished, onSelectFinishedCandidate, onContinueEditModify, onOpenFinishedRecut, autoExpandRemixRevisionId = null,
+  onComposeAction, onPlaybackAnchorChange,
 }: WorkStageSurfaceProps) {
   const original = openArtifactHead && openRevision
     ? originalLabels.get(`${openRevision.artifactId}:${openRevision.revisionId}`) : undefined;
+  const openWork = openArtifactHead?.workId ? works.find(item => item.id === openArtifactHead.workId) ?? null : null;
+  const openRun = openRevision
+    ? runs.find(run => run.id === (openRevision.runId ?? openRevision.creationBinding?.runId)) ?? null
+    : null;
+  const openProposalId = openRun?.origin.kind === "proposal" ? openRun.origin.proposalId : null;
+  const openProposal = openProposalId
+    ? (proposals.find(item => item.id === openProposalId) as ProposalWithAutoEdit | undefined) ?? null
+    : null;
+  const openAutoEdit = getProposalAutoEdit(openProposal);
+  const openDeliveryFacts = openRevision
+    ? describeDeliveryFacts(openRevision, { run: openRun, proposal: openProposal, revisions: revisionCache })
+    : null;
+  const reportStandalonePlayback = (state: MediaPlaybackState) => {
+    if (!onPlaybackAnchorChange || !openArtifactHead || !openRevision) return;
+    const explicitlyPaused = state.event === "pause" || (state.event === "seeked" && state.paused);
+    if (!explicitlyPaused) return;
+    onPlaybackAnchorChange({
+      workId: openArtifactHead.workId,
+      workTitle: openWork?.title ?? null,
+      artifactId: openArtifactHead.id,
+      revisionId: openRevision.revisionId,
+      revisionNumber: openRevision.revisionNumber,
+      label: original ?? openArtifactHead.title,
+      role: "artifact",
+      currentTimeSec: state.currentTime,
+      durationSec: state.duration,
+      paused: state.paused,
+      explicitlyPaused: true,
+      isCurrentDraft: !viewingOldRevision,
+      updatedAt: Date.now(),
+    });
+  };
   return <>
     {!workMode ? <div className="agent-workspace-status"><Film /><strong>{activeEditJob ? "剪辑建议审片" : focusPreview ? "聚焦审片" : "作品中心"}</strong>{runs.length ? <button type="button" onClick={() => onOpenRun(runs[0]!.id)}>制作记录 · {runs.length}</button> : null}{!compactWork ? focusButton : null}</div> : null}
     {!workMode && !activeEditJob && artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{artifacts.map(artifact => { const activeTab = !inspectedRun && selection?.artifactId === artifact.id; return <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={activeTab} onClick={() => onOpenArtifact(artifact.id)}>{activeTab ? <motion.span layoutId="agent-artifact-tab-pill" className="agent-artifact-tab-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{originalLabels.get(`${artifact.id}:${artifact.revisionId}`) ?? stageOwnedLabel(works, artifact)}就绪</small></span>{unreadArtifactIds?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>; })}{artifactCursor ? <button type="button" onClick={() => onLoadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
@@ -181,9 +227,15 @@ export function WorkStageSurface({
         <div className={standaloneScript ? "agent-standalone-script" : undefined}>
         <section aria-label={standaloneScript ? "草稿与修改" : undefined}>
         {standaloneScript ? <div className="agent-work-pane-title"><h3>草稿与修改</h3>{openRevision ? <span>v{openRevision.revisionNumber}</span> : null}</div> : null}
+        {openDeliveryFacts && (openDeliveryFacts.source || openDeliveryFacts.frameDurationLabel) ? <div className="agent-delivery-meta-bar standalone" aria-label="交付信息">
+          <div className="agent-delivery-facts">
+            {openDeliveryFacts.source ? <span className="agent-source-pill" data-mixed={openDeliveryFacts.source.mixed || undefined}>来源：{openDeliveryFacts.source.label}</span> : null}
+            {openDeliveryFacts.frameDurationLabel ? <span className="agent-stage-muted">{openDeliveryFacts.frameDurationLabel}</span> : null}
+          </div>
+        </div> : null}
         <div className="agent-preview-body">{original && openRevision?.content.format === "media" && !openRevision.archivedAt
-          ? <MediaPreview content={openRevision.content} simulated={isSimulated} />
-          : openRevision ? <RevisionBody title={openArtifactHead.title} revision={openRevision} simulated={isSimulated} />
+          ? <MediaPreview content={openRevision.content} simulated={isSimulated} onPlaybackChange={reportStandalonePlayback} />
+          : openRevision ? <RevisionBody title={openArtifactHead.title} revision={openRevision} simulated={isSimulated} onPlaybackChange={reportStandalonePlayback} />
           : selection && referenceErrors[`revision:${selection.artifactId}:${selection.revisionId}`]
             ? <div className="agent-preview-loading" role="alert">产物修订读取失败。{onRetryRevisionRead ? <button type="button" onClick={onRetryRevisionRead}>重试读取</button> : null}</div>
             : <div className="agent-preview-loading">正在读取…</div>}</div>
@@ -193,7 +245,14 @@ export function WorkStageSurface({
             : <button type="button" className="agent-stage-secondary" disabled={reviewBusyKeys.includes(`standalone:${openArtifactHead.id}`)}
                 onClick={() => onApproveStandalone(openArtifactHead, openRevision)}>认可 v{openRevision.revisionNumber}</button> : null}
           {original ? <>
-            <span className="agent-stage-muted">看完原片后，回到对话告诉我怎么剪辑或合并。</span>
+            <span className="agent-stage-muted">{describeAutoEditHint(openAutoEdit, "original_preview")}</span>
+            {onComposeAction && openRevision && (openAutoEdit === null || openAutoEdit === "stopped") ? <button type="button" className="agent-inline-action-btn" onClick={() => onComposeAction(buildNaturalChatAction({
+              kind: "cut_to_goal",
+              workTitle: openWork?.title ?? openArtifactHead.title,
+              workId: openArtifactHead.workId,
+              readyRefs: [{ label: original, versionNumber: openRevision.revisionNumber }],
+              targetRef: !viewingOldRevision ? { artifactId: openArtifactHead.id, revisionId: openRevision.revisionId } : null,
+            }))}>按原目标剪合</button> : null}
             {chatHidden ? <button className="agent-text-link" type="button" onClick={onShowChat}>展开对话</button> : null}
           </> : previewReadOnly ? <>{openRevision && <span className="agent-stage-muted">{unresolvedVideo ? "未能唯一定位这版视频的审阅事项，当前仅供查看。请从作品中选择要讨论的事项。" : "正在看历史版本，意见和修改请回到最新稿。"}</span>}{feedbackDraft ? <label>旧稿的未发送意见<textarea aria-label="意见" readOnly value={feedbackDraft} /></label> : null}</> : <>
             <button className="agent-text-link" type="button" onClick={onToggleFeedbackOpen}>{lockedArtifacts.has(openArtifactHead.id) ? "留下下一版意见" : "只记录意见"}</button>
@@ -224,16 +283,22 @@ export function WorkStageSurface({
         </div>}
         works={works} selectedWorkId={selectedWorkId} onSelectWork={onSelectWork} onOpenReview={onOpenReview}
         revisions={revisionCache} onRevisionLoaded={onCacheRevision} artifacts={artifacts} onOpenArtifact={onOpenArtifact}
+        runs={runs} proposals={proposals} editJobs={editSession?.jobs}
+        activeRequestId={activeRequestId} requestProgress={requestProgress} activeWorkId={activeWorkId}
+        onOpenRun={onOpenRun} onComposeAction={onComposeAction}
         hasMoreArtifacts={Boolean(artifactCursor)} onMoreArtifacts={() => onLoadMoreOutputs("artifacts")}
         hasMoreWorks={Boolean(workCursor)} onMoreWorks={onLoadMoreWorks}>
       <WorkStagePanel key={conversationId} storageOwner={storageOwner}
         active={page === "chat" && workMode && selectedWorkId !== null} onOpenReview={onOpenReview}
         onBindChatTarget={onBindStageTarget}
+        onComposeAction={onComposeAction}
+        onPlaybackAnchorChange={onPlaybackAnchorChange}
         conversationId={conversationId!}
         works={works} selectedWorkId={selectedWorkId ?? lastSelectedWorkId}
         navigation={reviewNavigation} buffers={reviewBuffers} onOpenSource={ref => onOpenArtifact(ref.artifactId, ref.revisionId)}
         revisions={revisionCache}
-        runs={runs} materialBatches={materialBatches}
+        runs={runs} proposals={proposals} artifacts={artifacts} materialBatches={materialBatches}
+        activeRequestId={activeRequestId} requestProgress={requestProgress} activeWorkId={activeWorkId}
         editJobs={editSession?.jobs}
         editBusyJobId={editSession?.busyJobId}
         editErrors={editSession?.commandErrorByJob}
@@ -253,7 +318,7 @@ export function WorkStageSurface({
         reviewBusyKeys={reviewBusyKeys} reviewRequests={reviewRequests} canContinueText={canSend}
         queueHint={activeRequestId ? activeWork ? `「${activeWork.title}」正在处理` : "当前请求正在处理" : undefined}
         onOpenRun={onOpenRun}
-        onEnsureRun={onEnsureRun} referenceErrors={referenceErrors}
+        onEnsureRun={onEnsureRun} onOpenArtifact={onOpenArtifact} referenceErrors={referenceErrors}
         feedback={feedback}
         simulated={isSimulated} openBatchId={openBatchId}
         onRevisionLoaded={onCacheRevision}

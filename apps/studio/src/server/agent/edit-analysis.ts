@@ -4,6 +4,7 @@ import type { EditCraftSignals, EditDecision, SpeechBoundary, SubtitleCue } from
 import { cutCount, HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS, wantsTrimStaticTail } from "../../shared/agent/edit-selection.js";
 import type { EditCandidate, EditJob, EditSource, ToolEditVideo } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
+import { planDialogueRhythmCuts } from "./finishing-rhythm.js";
 import { speechCues, type SpeechTiming } from "./subtitle-track.js";
 
 export type RequiredRanges = NonNullable<Extract<ToolEditVideo, { action: "suggest" }>["mustKeep"]>;
@@ -72,11 +73,36 @@ export function endsSentence(label: string) {
 
 const unclearSpeechPattern = /[（(\[]?听不清[）)\]]?|^…+$|^\?+$|^？+$/u;
 
-export function speechChoices(slot: number, source: EditSource, timing: SpeechTiming) {
+export function speechChoices(
+  slot: number,
+  source: EditSource,
+  timing: SpeechTiming,
+  options?: { tightenPauses?: boolean },
+) {
   const cues = speechCues(timing, source.durationMs);
   const items: EditCandidate[] = [];
   const seen = new Set<string>();
   const edges = [...timing.starts.map(ms => ({ ms, start: true })), ...timing.ends.map(ms => ({ ms, start: false }))].sort((a, b) => a.ms - b.ms);
+  // 仅当用户显式提出“去停顿/紧凑节奏”时，用词级节奏规划辅助识别 450–799ms 的安静气口；
+  // 仍须经过 VAD 安静边界双重核验且只生成可恢复的 pause 建议项，绝不切词、不改写用户锁定或事实整句。
+  const rhythmGaps: Array<{ startMs: number; endMs: number }> = [];
+  if (options?.tightenPauses && source.durationMs > 0) {
+    const plan = planDialogueRhythmCuts({
+      durationMs: source.durationMs,
+      words: timing.words,
+      cues,
+      maxPauseMs: 450,
+      padBeforeMs: 120,
+      padAfterMs: 140,
+      maxSegments: 24,
+    });
+    for (let idx = 0; idx < plan.cuts.length - 1; idx++) {
+      const gapStart = plan.cuts[idx]!.endMs;
+      const gapEnd = plan.cuts[idx + 1]!.startMs;
+      if (gapEnd - gapStart >= 180) rhythmGaps.push({ startMs: gapStart, endMs: gapEnd });
+    }
+  }
+  const minQuietGapMs = options?.tightenPauses ? 450 : 800;
   let edge = 0;
   let at = 0;
   const add = (endMs: number, kind: EditCandidate["kind"], label: string, reason: string, reviewHint?: EditCandidate["reviewHint"]) => {
@@ -109,19 +135,25 @@ export function speechChoices(slot: number, source: EditSource, timing: SpeechTi
     // 两个词边缘都可能有短暂静音，仍须排除夹在中间、没有被转写的声音。
     while (edge < edges.length && edges[edge]!.ms <= cue.endMs - 150) edge++;
     let quiet = false;
-    for (let i = edge; gap >= 800 && i + 1 < edges.length && edges[i]!.ms < cue.endMs + 150; i++) {
+    for (let i = edge; gap >= minQuietGapMs && i + 1 < edges.length && edges[i]!.ms < cue.endMs + 150; i++) {
       const nextEdge = edges[i + 1]!;
       if (!edges[i]!.start && nextEdge.start && Math.abs(nextEdge.ms - gapEnd) < 150) { quiet = true; break; }
     }
+    const rhythmGap = quiet && gap < 800
+      ? rhythmGaps.find(g => g.startMs >= cue.endMs && g.endMs <= gapEnd)
+      : undefined;
     if (!next) {
       const tail = timing.ends.at(-1);
       if (gap >= 1200 && tail !== undefined && Math.abs(tail - cue.endMs) < 150) {
         voice(cue.endMs + 300, "片尾 · " + reason);
         add(source.durationMs, "pause", "片尾停顿", "最后一个词结束后未检出新的声音，保留 0.3 秒尾音");
       } else voice(source.durationMs, "片尾 · " + reason);
-    } else if (quiet) {
+    } else if (quiet && gap >= 800) {
       voice(cue.endMs + 180);
       add(gapEnd - 180, "pause", "停顿", "词间无语音且音量低，前后各留 0.18 秒，若为刻意留白可恢复");
+    } else if (rhythmGap) {
+      voice(rhythmGap.startMs);
+      add(rhythmGap.endMs, "pause", "紧凑气口停顿", "按去停顿节奏建议切出安静气口（保护完整词句），若需自然留白可恢复");
     } else if (gap >= 800) {
       voice(cue.endMs + 180);
       add(gapEnd - 180, "ambient", "现场声或留白", "没有足够静音依据，保留原声");

@@ -54,11 +54,12 @@ import {
   type QuoteCatalog, type RenderFileProbe,
 } from "./artifact-store.js";
 import { probeRenderInputs } from "./media-probe.js";
-import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
+import { quoteFlowOperations, reboundFlowVideoParameters, type FlowBrowserClient } from "./flow-browser-media.js";
 import { batchWorkProjections, getWorkRow, listWorkPageRows, listWorkRows, parseCreationState, recordReviewConfirmation, requireWork, withStandaloneApproval, withStandaloneApprovals, workInFlight, workProjection } from "./creative-work.js";
 import { adoptPreview } from "./preview-adoption.js";
 import { openCandidateVideo, listMaterialBatches, readMaterialBatch as readMaterialBatchRow } from "./material-store.js";
 import { ConversationRunnerRegistry, recoverInterruptedRequests } from "./executor.js";
+import { batchReadProposalAutoEdits } from "./director/continuation.js";
 import {
   formatTurnDiagnostic,
   parseClientFirstDisplayTiming,
@@ -723,6 +724,10 @@ export class AgentService {
         runOrderById.set(entry.id, entry.ordinal);
       }
     }
+    const autoEditByProposalId = batchReadProposalAutoEdits(
+      this.options.db,
+      parsed.map(({ row }) => ({ id: row.id, state: row.state })),
+    );
     const items = parsed.map(({ row, spec }) => {
       const finalOp = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
       let audioSummary: Proposal["audioSummary"];
@@ -738,7 +743,7 @@ export class AgentService {
       const blocker = catalog && row.state === "ready"
         ? acceptanceBlockerFor(this.options.db, row.owner_id, row, catalog, now)
         : null;
-      return projectProposal(row, spec, audioSummary, blocker);
+      return projectProposal(row, spec, audioSummary, blocker, autoEditByProposalId.get(row.id));
     });
     return {
       items,
@@ -1368,11 +1373,8 @@ export class AgentService {
       const change = rebindChangeByOp.get(op.operationId);
       if (change) {
         if (change.model.providerId !== "flow-browser") return [];
-        const resolution = op.kind === "video" && op.parameters.resolution.toLowerCase() === "720p"
-          ? "720p"
-          : op.kind === "video" ? op.parameters.resolution : undefined;
         return [op.kind === "video"
-          ? { ...op, model: change.model, parameters: { ...op.parameters, resolution: resolution! } }
+          ? { ...op, model: change.model, parameters: reboundFlowVideoParameters(op.model.providerId, op.parameters, change.model) }
           : { ...op, model: change.model }];
       }
       if (op.model.providerId === "flow-browser") {

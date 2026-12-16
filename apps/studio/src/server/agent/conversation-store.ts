@@ -3,6 +3,7 @@ import { AgentError } from "./errors.js";
 import { insertEvent, type EventHub } from "./event-log.js";
 import { canonicalJson, digestOf, newAgentId } from "./util.js";
 import type { Conversation, Message, MessageReferences, RequestExecution, RequestProgress, RequestReceipt, ReviewConfirmation, Target } from "../../shared/agent/generated/contracts.js";
+import { handleRequestStopForContinuations, handleUserMessageForContinuations } from "./director/continuation.js";
 
 // 会话、请求队列与消息的持久操作。全部为短事务内可调用的同步函数；
 // 策略（确认短句、目标绑定、限额）在 AgentService，不在这里。
@@ -299,11 +300,13 @@ export function activeRequestId(db: AgentDatabase, conversationId: string): stri
 
 export function markStopRequested(db: AgentDatabase, now: string, requestId: string): void {
   stmt(db, "UPDATE requests SET stop_requested = 1, updated_at = ? WHERE id = ?").run(now, requestId);
+  handleRequestStopForContinuations(db, now, requestId);
 }
 
 export function stopQueuedRequest(db: AgentDatabase, now: string, request: RequestRow): void {
   stmt(db, "UPDATE requests SET state = 'stopped', updated_at = ? WHERE id = ?").run(now, request.id);
   stmt(db, "UPDATE messages SET state = 'stopped', revision = revision + 1, updated_at = ? WHERE id = ?").run(now, request.message_id);
+  handleRequestStopForContinuations(db, now, request.id);
   insertEvent(db, now, {
     conversationId: request.conversation_id, ownerId: request.owner_id, kind: "message.changed",
     entityId: request.message_id, entityVersion: messageRevision(db, request.message_id),
@@ -367,6 +370,18 @@ export function insertMessage(
     conversationId: input.conversationId, ownerId: input.ownerId, kind: "message.changed",
     entityId: input.id, entityVersion: 1,
   });
+  if (input.role === "user") {
+    handleUserMessageForContinuations(db, now, {
+      ownerId: input.ownerId,
+      conversationId: input.conversationId,
+      kind: input.kind,
+      text: input.text,
+      target: input.target,
+      references: { proposalIds: input.references.proposalIds, runIds: input.references.runIds },
+      reviewContext: input.reviewContext ?? null,
+      reviewConfirmation: input.reviewConfirmation && !("kind" in input.reviewConfirmation) ? input.reviewConfirmation : null,
+    });
+  }
 }
 
 export function getMessageRow(db: AgentDatabase, ownerId: string, messageId: string): MessageRow | undefined {

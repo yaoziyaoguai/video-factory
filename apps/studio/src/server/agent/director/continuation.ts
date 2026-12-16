@@ -1,0 +1,1295 @@
+import type {
+  ProductionSpec,
+  ProposalAutoEditState,
+  RevisionRef,
+  Target,
+  ToolProductionIntent,
+} from "../../../shared/agent/generated/contracts.js";
+import { stmt, type AgentDatabase } from "../db.js";
+import { insertEvent } from "../event-log.js";
+import {
+  emptyReferences,
+  getConversation,
+  getMessageRow,
+  getRequestRow,
+  insertMessage,
+  insertQueuedRequest,
+  nextQueueSeq,
+  nextSeq,
+  stopQueuedRequest,
+  touchConversation,
+  type MessageRow,
+  type RequestRow,
+} from "../conversation-store.js";
+import { AgentToolError } from "../errors.js";
+import type { RunRow } from "../production-store.js";
+import { canonicalJson, newAgentId, type AgentClock } from "../util.js";
+import {
+  detectFullFilmDelegation,
+  isContinuationCancelOrDefer,
+  isPureStatusInquiry,
+} from "./delegation-intent.js";
+
+// 明确全权委托完整成片的持久主动接续状态机。
+// 原则：
+// 1) 仅绑定真实用户消息中的明确完整成片委托 + 指定作品 + 提案 + 获用户确认受理的运行。
+// 2) 唤醒通过既有 requests 队列 + system_notice 触发，Pi 会话内走 custom message，绝不伪造用户发言或确认。
+// 3) 有界单次（max_attempts = 1），幂等状态转移（CAS），重启/反复通知均不重复唤醒。
+// 4) 接续回合内硬拦截一切付费/外呼/换源/确认工具，只允许基于原结果的免费本地混剪与交付。
+
+export type ContinuationState =
+  | "armed_on_proposal"
+  | "waiting_for_run"
+  | "enqueued"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "expired"
+  | "failed";
+
+export interface ContinuationRow {
+  id: string;
+  owner_id: string;
+  conversation_id: string;
+  work_id: string;
+  source_request_id: string;
+  source_message_id: string;
+  source_message_seq: number;
+  proposal_id: string;
+  run_id: string | null;
+  authorization_action_id: string | null;
+  continuation_request_id: string | null;
+  delivery_run_id: string | null;
+  state: ContinuationState;
+  attempt_count: number;
+  max_attempts: number;
+  delegation_json: string;
+  cancel_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ContinuationDelegationPayload {
+  originalText: string;
+  targetDurationSeconds: number | null;
+  proposalTitle: string;
+  proposalPurpose: ProductionSpec["purpose"];
+  sources: Array<{ kind: string; providerId: string | null; modelId: string | null; operationId: string }>;
+  allowedRevisionIds: string[];
+  allowedBlobIds: string[];
+}
+
+export interface ContinuationAllowedRevisionAsset {
+  artifactId: string;
+  revisionId: string;
+  digest: string;
+  kind: string;
+  title: string;
+  blobId?: string;
+  mimeType?: string;
+  durationMs?: number | null;
+}
+
+export interface ContinuationAllowedBlobAsset {
+  blobId: string;
+  digest: string;
+  mimeType: string;
+  durationMs: number | null;
+  candidateId?: string;
+}
+
+export interface ActiveContinuationContext {
+  continuationId: string;
+  workId: string;
+  sourceRequestId: string;
+  sourceMessageId: string;
+  proposalId: string;
+  triggerRunId: string;
+  delegation: ContinuationDelegationPayload;
+  allowedAssets?: {
+    revisions: ContinuationAllowedRevisionAsset[];
+    blobs: ContinuationAllowedBlobAsset[];
+  };
+}
+
+const PROPOSAL_DISCLOSURE_SUFFIX = "\n原片取回后将自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。";
+
+/** 自动接续回合默认仅开放的最小本地工具白名单（Pi 原生工具集与业务入口共用）。 */
+export const CONTINUATION_ACTIVE_TOOLS = [
+  "read_run",
+  "read_proposal",
+  "read_work",
+  "read_artifact",
+  "edit_video",
+  "render_project",
+] as const;
+
+const CONTINUATION_ACTIVE_TOOL_SET = new Set<string>(CONTINUATION_ACTIVE_TOOLS);
+
+export function isContinuationActiveToolName(name: string): boolean {
+  return CONTINUATION_ACTIVE_TOOL_SET.has(name);
+}
+
+function explicitWorkIdFromMessageRow(message: Pick<MessageRow, "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json">): string | null {
+  const target = message.target_json ? JSON.parse(message.target_json) as Target : null;
+  if (target?.workId) return target.workId;
+  const reviewContext = message.review_context_json ? JSON.parse(message.review_context_json) as { workId?: string | null } : null;
+  if (reviewContext?.workId) return reviewContext.workId;
+  const feedback = message.feedback_json ? JSON.parse(message.feedback_json) as { workId?: string | null } : null;
+  if (feedback?.workId) return feedback.workId;
+  const confirmation = message.review_confirmation_json ? JSON.parse(message.review_confirmation_json) as { workId?: string | null } : null;
+  if (confirmation?.workId) return confirmation.workId;
+  return null;
+}
+
+// 精确冻结本委托在准备提案时刻允许复用的素材修订与 blob 白名单：
+// 1) 本次提案冻结的 inputSources 与 op.inputs；
+// 2) 原委托消息自身附带的上传与引用修订；
+// 3) 同作品已认可修订与本作品明确关联的已采用免费素材；
+// 严禁把同作品未认可私有草稿、后续新版本、跨作品或他人素材自动放进白名单。
+function collectAllowedWorkAssets(
+  db: AgentDatabase,
+  ownerId: string,
+  conversationId: string,
+  workId: string,
+  sourceMessage: Pick<MessageRow, "references_json" | "uploads_json">,
+  spec: ProductionSpec,
+): { allowedRevisionIds: string[]; allowedBlobIds: string[] } {
+  const revisionIds = new Set<string>();
+  const blobIds = new Set<string>();
+  const addRevision = (artifactId: string, revisionId: string) => {
+    const row = stmt(db, `
+      SELECT r.id, json_extract(r.content_json, '$.blobId') AS blob_id
+      FROM artifact_revisions r
+      JOIN artifacts a ON a.id = r.artifact_id
+      WHERE a.id = ? AND r.id = ? AND a.owner_id = ? AND a.conversation_id = ?
+        AND (a.work_id IS NULL OR a.work_id = ?)
+    `).get(artifactId, revisionId, ownerId, conversationId, workId) as { id: string; blob_id: string | null } | undefined;
+    if (!row) return;
+    revisionIds.add(row.id);
+    if (row.blob_id) blobIds.add(row.blob_id);
+  };
+  const addBlob = (blobId: string) => {
+    const row = stmt(db, `
+      SELECT id FROM production_blobs
+      WHERE id = ? AND owner_id = ? AND conversation_id = ?
+    `).get(blobId, ownerId, conversationId) as { id: string } | undefined;
+    if (row) blobIds.add(row.id);
+  };
+
+  for (const source of spec.inputSources) {
+    if (source.kind === "artifact_revision") addRevision(source.artifactId, source.revisionId);
+  }
+  for (const op of spec.operations) {
+    for (const input of op.inputs) {
+      if (input.kind === "artifact_revision") addRevision(input.artifactId, input.revisionId);
+      else if (input.kind === "blob") addBlob(input.blobId);
+    }
+  }
+  const msgRefs = JSON.parse(sourceMessage.references_json) as { artifacts?: { artifactId: string; revisionId: string }[] };
+  for (const ref of msgRefs.artifacts ?? []) addRevision(ref.artifactId, ref.revisionId);
+  const uploads = sourceMessage.uploads_json ? JSON.parse(sourceMessage.uploads_json) as { source?: { artifactId: string; revisionId: string }; blobId?: string }[] : [];
+  for (const upload of uploads) {
+    if (upload.source) addRevision(upload.source.artifactId, upload.source.revisionId);
+    if (upload.blobId) addBlob(upload.blobId);
+  }
+  // 同一作品此前已认可的修订（不含未认可草稿）与本作品显式采用的免费素材
+  const confirmed = stmt(db, `
+    SELECT json_extract(subject_json, '$.artifactId') AS artifact_id,
+      json_extract(subject_json, '$.revisionId') AS revision_id
+    FROM work_review_confirmations
+    WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
+      AND json_extract(subject_json, '$.kind') = 'artifact_revision'
+    LIMIT 64
+  `).all(ownerId, conversationId, workId) as { artifact_id: string | null; revision_id: string | null }[];
+  for (const row of confirmed) {
+    if (row.artifact_id && row.revision_id) addRevision(row.artifact_id, row.revision_id);
+  }
+  const imported = stmt(db, `
+    SELECT DISTINCT c.imported_blob_id AS blob_id
+    FROM material_candidates c
+    JOIN material_search_batches b ON b.id = c.batch_id
+    WHERE c.owner_id = ? AND c.conversation_id = ? AND c.imported_blob_id IS NOT NULL
+      AND b.work_id = ?
+    LIMIT 64
+  `).all(ownerId, conversationId, workId) as { blob_id: string }[];
+  for (const row of imported) addBlob(row.blob_id);
+
+  return { allowedRevisionIds: [...revisionIds], allowedBlobIds: [...blobIds] };
+}
+
+/**
+ * 在 prepare_production 同一事务内调用：仅当真实用户原消息包含明确完整成片委托、
+ * 作品绑定一致且提案不含最终 render 时，落库持久待接续绑定并补充提案披露。
+ */
+export function armProposalContinuation(
+  db: AgentDatabase,
+  now: string,
+  params: {
+    ownerId: string;
+    conversationId: string;
+    requestId: string;
+    actionSourceMessageId: string;
+    proposalId: string;
+    proposalState: string;
+    priceDisclosure: string;
+    spec: ProductionSpec;
+    replacesProposalId?: string | null;
+  },
+): { armed: boolean; updatedDisclosure?: string; continuationId?: string } {
+  if (params.replacesProposalId) {
+    stmt(db, `
+      UPDATE director_continuations
+      SET state = 'expired', cancel_reason = 'proposal_replaced', updated_at = ?
+      WHERE proposal_id = ? AND state = 'armed_on_proposal'
+    `).run(now, params.replacesProposalId);
+  }
+  if (params.proposalState !== "ready" || !params.spec.workId) return { armed: false };
+  const finalOp = params.spec.operations.find(
+    op => op.operationId === params.spec.finalOutput.operationId && op.outputSlot === params.spec.finalOutput.outputSlot,
+  );
+  // 提案最终产出本身已是 render（例如已内联完整混剪）时无需再触发二次自动剪辑。
+  if (!finalOp || finalOp.kind === "render") return { armed: false };
+
+  const sourceMessage = getMessageRow(db, params.ownerId, params.actionSourceMessageId);
+  if (!sourceMessage || sourceMessage.conversation_id !== params.conversationId || sourceMessage.role !== "user") {
+    return { armed: false };
+  }
+  const delegation = detectFullFilmDelegation(sourceMessage.text);
+  if (!delegation.delegated) return { armed: false };
+
+  // 跨作品保护：如果原消息显式指向另一个作品，绝不为当前提案作品绑定自动接续。
+  const explicitMsgWork = explicitWorkIdFromMessageRow(sourceMessage);
+  if (explicitMsgWork !== null && explicitMsgWork !== params.spec.workId) {
+    return { armed: false };
+  }
+
+  const assets = collectAllowedWorkAssets(db, params.ownerId, params.conversationId, params.spec.workId, sourceMessage, params.spec);
+  // 保留完整用户原话（不截断尾部强约束）；极端超长时保留头尾两段并显式注明省略中间。
+  const fullText = sourceMessage.text;
+  const preservedOriginalText = fullText.length <= 8000
+    ? fullText
+    : `${fullText.slice(0, 4000)}\n…（中间省略）…\n${fullText.slice(-3600)}`;
+  const payload: ContinuationDelegationPayload = {
+    originalText: preservedOriginalText,
+    targetDurationSeconds: delegation.targetDurationSeconds,
+    proposalTitle: params.spec.title,
+    proposalPurpose: params.spec.purpose,
+    sources: params.spec.operations.map(op => ({
+      kind: op.kind,
+      providerId: op.model?.providerId ?? null,
+      modelId: op.model?.modelId ?? null,
+      operationId: op.operationId,
+    })),
+    allowedRevisionIds: assets.allowedRevisionIds,
+    allowedBlobIds: assets.allowedBlobIds,
+  };
+
+  const existing = stmt(db, "SELECT id FROM director_continuations WHERE proposal_id = ?")
+    .get(params.proposalId) as { id: string } | undefined;
+  const continuationId = existing?.id ?? newAgentId("cnt");
+  if (!existing) {
+    stmt(db, `
+      INSERT INTO director_continuations(
+        id, owner_id, conversation_id, work_id, source_request_id, source_message_id, source_message_seq,
+        proposal_id, run_id, authorization_action_id, continuation_request_id, delivery_run_id,
+        state, attempt_count, max_attempts, delegation_json, cancel_reason, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 'armed_on_proposal', 0, 1, ?, NULL, ?, ?)
+    `).run(
+      continuationId,
+      params.ownerId,
+      params.conversationId,
+      params.spec.workId,
+      params.requestId,
+      sourceMessage.id,
+      sourceMessage.created_seq,
+      params.proposalId,
+      canonicalJson(payload),
+      now,
+      now,
+    );
+  }
+
+  // 对绑定明确完整成片委托的主提案补充简短披露（说明用途与计费边界）；前端主标识以结构化 Proposal.autoEdit 为准。
+  let updatedDisclosure = params.priceDisclosure;
+  if (!updatedDisclosure.includes("自动本地剪成成片")) {
+    const candidate = `${updatedDisclosure}${PROPOSAL_DISCLOSURE_SUFFIX}`;
+    if ([...candidate].length <= 1500) {
+      updatedDisclosure = candidate;
+      stmt(db, "UPDATE proposals SET price_disclosure = ? WHERE id = ?").run(updatedDisclosure, params.proposalId);
+    }
+  }
+  return { armed: true, updatedDisclosure, continuationId };
+}
+
+/** 检查自原委托消息之后是否已有取消/延后/新指令，若有返回取消原因。 */
+function supersedingReasonAfter(
+  db: AgentDatabase,
+  cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "proposal_id" | "run_id" | "source_message_seq">,
+): string | null {
+  const laterUserMessages = stmt(db, `
+    SELECT * FROM messages
+    WHERE conversation_id = ? AND owner_id = ? AND role = 'user' AND created_seq > ?
+    ORDER BY created_seq ASC
+  `).all(cont.conversation_id, cont.owner_id, cont.source_message_seq) as MessageRow[];
+
+  for (const msg of laterUserMessages) {
+    // 豁免仅限已绑定 run 且同时引用该 proposalId + runId 的非取消绑定确认消息（acceptMessage 落库产物）。
+    if (isBoundConfirmationForProposal(msg, cont.proposal_id, cont.run_id)) continue;
+    const msgWorkId = explicitWorkIdFromMessageRow(msg);
+    if (isContinuationCancelOrDefer(msg.text)) {
+      if (msgWorkId === null || msgWorkId === cont.work_id) {
+        return "user_cancelled_or_deferred";
+      }
+      continue;
+    }
+    if (msgWorkId !== null && msgWorkId !== cont.work_id) {
+      // 显式指向其他作品的对话不干扰当前作品。
+      continue;
+    }
+    if (msg.kind === "chat" && !msg.review_confirmation_json && isPureStatusInquiry(msg.text)) {
+      // 纯只读进度询问既不触发编辑，也不取消等待中的接续。
+      continue;
+    }
+    return "superseded_by_new_instruction";
+  }
+  return null;
+}
+
+function isBoundConfirmationForProposal(
+  msg: Pick<MessageRow, "references_json" | "text">,
+  proposalId: string,
+  runId: string | null,
+): boolean {
+  if (!runId || isContinuationCancelOrDefer(msg.text)) return false;
+  const refs = JSON.parse(msg.references_json) as { proposalIds?: string[]; runIds?: string[] };
+  return Boolean(refs.proposalIds?.includes(proposalId) && refs.runIds?.includes(runId));
+}
+
+/**
+ * 在 ProductionService.admit 同一事务内调用：用户确认提案后将待接续记录绑定到获授权的 runId。
+ */
+export function bindContinuationToRun(
+  db: AgentDatabase,
+  now: string,
+  params: {
+    ownerId: string;
+    conversationId: string;
+    workId: string;
+    proposalId: string;
+    runId: string;
+    actionId: string;
+  },
+): { bound: boolean; continuationId?: string } {
+  const row = stmt(db, `
+    SELECT * FROM director_continuations
+    WHERE proposal_id = ? AND state = 'armed_on_proposal'
+  `).get(params.proposalId) as ContinuationRow | undefined;
+  if (!row) return { bound: false };
+  if (row.owner_id !== params.ownerId || row.conversation_id !== params.conversationId || row.work_id !== params.workId) {
+    stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason='scope_mismatch', updated_at=? WHERE id=?")
+      .run(now, row.id);
+    return { bound: false };
+  }
+  const sourceRequest = getRequestRow(db, row.owner_id, row.source_request_id);
+  if (!sourceRequest || sourceRequest.stop_requested) {
+    stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason='source_request_stopped', updated_at=? WHERE id=?")
+      .run(now, row.id);
+    return { bound: false };
+  }
+  const superseded = supersedingReasonAfter(db, row);
+  if (superseded) {
+    stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
+      .run(superseded, now, row.id);
+    return { bound: false };
+  }
+  const changed = stmt(db, `
+    UPDATE director_continuations
+    SET state = 'waiting_for_run', run_id = ?, authorization_action_id = ?, updated_at = ?
+    WHERE id = ? AND state = 'armed_on_proposal'
+  `).run(params.runId, params.actionId, now, row.id);
+  return changed.changes === 1 ? { bound: true, continuationId: row.id } : { bound: false };
+}
+
+function hasContinuationTable(db: AgentDatabase): boolean {
+  // 历史库迁移测试（如 v39 -> v40）在尚未执行 v43 前也会调用 insertMessage 等通用写入口；
+  // 仅在建表前显式跳过接续钩子，不吞运行时正常 SQL 异常。
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'director_continuations'").get());
+}
+
+/** 将持久化的接续状态映射为对外结构化字段 Proposal.autoEdit（取消/失败/未交付统一映射为 stopped）。 */
+export function mapContinuationToAutoEdit(
+  row: Pick<ContinuationRow, "state" | "delivery_run_id">,
+  proposalState?: "ready" | "stale" | "expired" | "accepted",
+): ProposalAutoEditState {
+  if (row.delivery_run_id) return "submitted";
+  if (row.state === "armed_on_proposal") {
+    if (proposalState === "expired" || proposalState === "stale") return "stopped";
+    return "planned";
+  }
+  if (row.state === "waiting_for_run") return "waiting";
+  if (row.state === "enqueued" || row.state === "running") return "processing";
+  return "stopped";
+}
+
+/** 单次读取某提案的 autoEdit 结构化状态（无绑定委托时返回 undefined，不写字段）。 */
+export function readProposalAutoEdit(
+  db: AgentDatabase,
+  proposalId: string,
+  proposalState?: "ready" | "stale" | "expired" | "accepted",
+): ProposalAutoEditState | undefined {
+  if (!hasContinuationTable(db)) return undefined;
+  const row = stmt(db, "SELECT state, delivery_run_id FROM director_continuations WHERE proposal_id = ?")
+    .get(proposalId) as Pick<ContinuationRow, "state" | "delivery_run_id"> | undefined;
+  return row ? mapContinuationToAutoEdit(row, proposalState) : undefined;
+}
+
+/** 批量读取整页/多条提案的 autoEdit 结构化状态（单条查询，避免 N+1）。 */
+export function batchReadProposalAutoEdits(
+  db: AgentDatabase,
+  proposals: readonly { id: string; state?: "ready" | "stale" | "expired" | "accepted" }[],
+): Map<string, ProposalAutoEditState> {
+  const result = new Map<string, ProposalAutoEditState>();
+  if (proposals.length === 0 || !hasContinuationTable(db)) return result;
+  const stateById = new Map(proposals.map(p => [p.id, p.state]));
+  const rows = stmt(db, `
+    SELECT proposal_id, state, delivery_run_id
+    FROM director_continuations
+    WHERE proposal_id IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify([...stateById.keys()])) as {
+    proposal_id: string;
+    state: ContinuationState;
+    delivery_run_id: string | null;
+  }[];
+  for (const row of rows) {
+    result.set(row.proposal_id, mapContinuationToAutoEdit(row, stateById.get(row.proposal_id)));
+  }
+  return result;
+}
+
+function emitProposalAutoEditChanged(db: AgentDatabase, now: string, proposalId: string): void {
+  const proposal = stmt(db, "SELECT id, owner_id, conversation_id, revision FROM proposals WHERE id = ?")
+    .get(proposalId) as { id: string; owner_id: string; conversation_id: string; revision: number } | undefined;
+  if (!proposal) return;
+  const nextRevision = proposal.revision + 1;
+  stmt(db, "UPDATE proposals SET revision = ?, updated_at = ? WHERE id = ?").run(nextRevision, now, proposalId);
+  insertEvent(db, now, {
+    ownerId: proposal.owner_id,
+    conversationId: proposal.conversation_id,
+    kind: "proposal.changed",
+    entityId: proposal.id,
+    entityVersion: nextRevision,
+  });
+}
+
+export function hasWaitingContinuationForRun(db: AgentDatabase, runId: string): boolean {
+  if (!hasContinuationTable(db)) return false;
+  return Boolean(
+    stmt(db, "SELECT 1 FROM director_continuations WHERE run_id = ? AND state = 'waiting_for_run' LIMIT 1").get(runId),
+  );
+}
+
+/** 取消绑定到指定 run 的待接续记录；若已入队且尚未开始运行，一并停止对应排队请求。 */
+export function cancelContinuationForRun(db: AgentDatabase, now: string, runId: string, reason: string): boolean {
+  if (!hasContinuationTable(db)) return false;
+  const row = stmt(db, `
+    SELECT * FROM director_continuations
+    WHERE run_id = ? AND state IN ('waiting_for_run', 'enqueued', 'running')
+  `).get(runId) as ContinuationRow | undefined;
+  if (!row) return false;
+  const prevAutoEdit = mapContinuationToAutoEdit(row);
+  stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
+    .run(reason, now, row.id);
+  const nextAutoEdit = mapContinuationToAutoEdit({ state: "cancelled", delivery_run_id: row.delivery_run_id });
+  if (nextAutoEdit !== prevAutoEdit) {
+    emitProposalAutoEditChanged(db, now, row.proposal_id);
+  }
+  if (row.continuation_request_id) {
+    const req = getRequestRow(db, row.owner_id, row.continuation_request_id);
+    if (req && req.state === "queued") {
+      stopQueuedRequest(db, now, req);
+    }
+  }
+  return true;
+}
+
+/**
+ * 新用户消息落库时（conversation-store.insertMessage 同事务内）调用：
+ * 保护取消、延后、新指令，不误伤跨作品对话、绑定确认消息与纯只读进度查询。
+ */
+export function handleUserMessageForContinuations(
+  db: AgentDatabase,
+  now: string,
+  input: {
+    ownerId: string;
+    conversationId: string;
+    kind: MessageRow["kind"];
+    text: string;
+    target: Target | null;
+    references: { proposalIds: string[]; runIds: string[] };
+    reviewContext?: { workId?: string | null } | null;
+    reviewConfirmation?: { workId?: string | null } | null;
+  },
+): void {
+  if (!hasContinuationTable(db)) return;
+  const active = stmt(db, `
+    SELECT * FROM director_continuations
+    WHERE conversation_id = ? AND owner_id = ?
+      AND state IN ('armed_on_proposal', 'waiting_for_run', 'enqueued', 'running')
+  `).all(input.conversationId, input.ownerId) as ContinuationRow[];
+  if (active.length === 0) return;
+
+  const explicitWorkId = input.target?.workId ?? input.reviewContext?.workId ?? input.reviewConfirmation?.workId ?? null;
+  const isCancelOrDefer = isContinuationCancelOrDefer(input.text);
+  const isStatusOnly = !isCancelOrDefer && input.kind === "chat" && !input.reviewConfirmation && isPureStatusInquiry(input.text);
+
+  for (const cont of active) {
+    // 豁免仅限已绑定 run 且同时引用该 proposalId + runId 的非取消绑定确认消息：
+    // ProductionService.acceptMessage 会先 admit/bindContinuationToRun 写入 cont.run_id，
+    // 再落库同时携带 proposalIds + runIds 的确认消息；只带 proposalId 的回复消息（如“不要自动剪只要原片/改提示词”）绝不豁免。
+    if (
+      !isCancelOrDefer
+      && cont.run_id !== null
+      && input.references.proposalIds.includes(cont.proposal_id)
+      && input.references.runIds.includes(cont.run_id)
+    ) {
+      continue;
+    }
+    if (explicitWorkId !== null && explicitWorkId !== cont.work_id) {
+      // 跨作品隔离：针对其他作品的消息不影响本作品。
+      continue;
+    }
+    if (isStatusOnly) continue;
+
+    const prevAutoEdit = mapContinuationToAutoEdit(cont);
+    const reason = isCancelOrDefer ? "user_cancelled_or_deferred" : "superseded_by_new_instruction";
+    stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
+      .run(reason, now, cont.id);
+    if (mapContinuationToAutoEdit({ state: "cancelled", delivery_run_id: cont.delivery_run_id }) !== prevAutoEdit) {
+      emitProposalAutoEditChanged(db, now, cont.proposal_id);
+    }
+    if (cont.continuation_request_id) {
+      const req = getRequestRow(db, cont.owner_id, cont.continuation_request_id);
+      if (req && req.state === "queued") {
+        stopQueuedRequest(db, now, req);
+      }
+    }
+  }
+}
+
+/** 停止原委托请求或停止接续请求时，同步取消相关待接续状态。 */
+export function handleRequestStopForContinuations(db: AgentDatabase, now: string, requestId: string): void {
+  if (!hasContinuationTable(db)) return;
+  const affected = stmt(db, `
+    SELECT id, proposal_id, state, delivery_run_id FROM director_continuations
+    WHERE (source_request_id = ? AND state = 'armed_on_proposal')
+       OR (continuation_request_id = ? AND state IN ('enqueued', 'running'))
+  `).all(requestId, requestId) as Pick<ContinuationRow, "id" | "proposal_id" | "state" | "delivery_run_id">[];
+  if (affected.length === 0) return;
+  stmt(db, `
+    UPDATE director_continuations
+    SET state = 'cancelled', cancel_reason = 'source_request_stopped', updated_at = ?
+    WHERE source_request_id = ? AND state = 'armed_on_proposal'
+  `).run(now, requestId);
+  stmt(db, `
+    UPDATE director_continuations
+    SET state = 'cancelled', cancel_reason = 'user_stopped', updated_at = ?
+    WHERE continuation_request_id = ? AND state IN ('enqueued', 'running')
+  `).run(now, requestId);
+  for (const row of affected) {
+    if (mapContinuationToAutoEdit(row) !== mapContinuationToAutoEdit({ state: "cancelled", delivery_run_id: row.delivery_run_id })) {
+      emitProposalAutoEditChanged(db, now, row.proposal_id);
+    }
+  }
+}
+
+export interface EnqueuedContinuation {
+  conversationId: string;
+  continuationId: string;
+  requestId: string;
+}
+
+/**
+ * 在 ProductionWorker.refresh 将运行提交到终态的同一 SQLite 事务内调用（也可由重启恢复幂等调用）。
+ * - 非 succeeded：取消待接续。
+ * - succeeded：复核全部安全与边界条件后，原子写入 system_notice + 排队请求，状态 CAS 推进到 enqueued。
+ */
+export function enqueueContinuationOnRunTerminal(
+  db: AgentDatabase,
+  now: string,
+  run: RunRow,
+  outputRevisions: readonly RevisionRef[],
+): EnqueuedContinuation | null {
+  if (!hasContinuationTable(db)) return null;
+  if (run.state !== "succeeded") {
+    cancelContinuationForRun(db, now, run.id, run.state === "cancelled" ? "run_cancelled" : "run_failed");
+    return null;
+  }
+  const cont = stmt(db, `
+    SELECT * FROM director_continuations
+    WHERE run_id = ? AND state = 'waiting_for_run'
+  `).get(run.id) as ContinuationRow | undefined;
+  if (!cont) return null;
+
+  const failGuard = (reason: string): null => {
+    const updated = stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=? AND state='waiting_for_run'")
+      .run(reason, now, cont.id);
+    if (updated.changes === 1) {
+      emitProposalAutoEditChanged(db, now, cont.proposal_id);
+    }
+    return null;
+  };
+
+  if (cont.attempt_count >= cont.max_attempts || cont.continuation_request_id !== null) {
+    return null;
+  }
+  if (cont.owner_id !== run.owner_id || cont.conversation_id !== run.conversation_id || cont.work_id !== run.work_id) {
+    return failGuard("scope_mismatch");
+  }
+  const conv = getConversation(db, cont.owner_id, cont.conversation_id);
+  if (!conv || conv.archived_at) return failGuard("conversation_archived");
+
+  const sourceRequest = getRequestRow(db, cont.owner_id, cont.source_request_id);
+  if (!sourceRequest || sourceRequest.stop_requested || !sourceRequest.model_binding_json) {
+    return failGuard(!sourceRequest || sourceRequest.stop_requested ? "source_request_stopped" : "missing_model_binding");
+  }
+  const sourceMessage = getMessageRow(db, cont.owner_id, cont.source_message_id);
+  if (!sourceMessage || sourceMessage.role !== "user" || sourceMessage.conversation_id !== cont.conversation_id) {
+    return failGuard("invalid_source_message");
+  }
+  if (!detectFullFilmDelegation(sourceMessage.text).delegated) {
+    return failGuard("delegation_invalid");
+  }
+  if (run.proposal_id) {
+    const auth = stmt(db, "SELECT 1 FROM authorizations WHERE run_id = ? AND proposal_id = ? LIMIT 1")
+      .get(run.id, cont.proposal_id);
+    if (!auth) return failGuard("missing_authorization");
+  }
+  // 仅拦截仍在排队/运行/待用户确认的剪辑建议；历史已 failed 的旧 edit_jobs 不永久阻断后续明确委托。
+  const pendingEditJob = stmt(db, `
+    SELECT 1 FROM edit_jobs
+    WHERE work_id = ? AND state IN ('queued','running','ready')
+    LIMIT 1
+  `).get(cont.work_id);
+  if (pendingEditJob) return failGuard("edit_job_pending");
+
+  const superseded = supersedingReasonAfter(db, cont);
+  if (superseded) return failGuard(superseded);
+
+  const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
+  const requestId = newAgentId("req");
+  const noticeMessageId = newAgentId("msg");
+  const noticeText = `“${run.title}”原片已取回，正在自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`;
+  // 直接读真实原消息全文，确保尾部强约束不被截断。
+  const originalRequestText = sourceMessage.text;
+  const promptText = [
+    `[frame-system-continuation] 原片获授权完成后由系统发起的受控续剪（非用户新发言，不代表新的付费、隐私或内容认可）。`,
+    `绑定作品 workId=${cont.work_id}，触发运行 runId=${run.id}，原提案 proposalId=${cont.proposal_id}，原委托消息 sourceMessageId=${cont.source_message_id}。`,
+    `原委托全文：${originalRequestText}`,
+    `请先调用 read_run(runId="${run.id}")（必要时配合 read_proposal / read_work）核对已产出的真实媒体与准确时长，仅使用本次运行产出与本委托冻结的合法素材，调用免费本地 render_project 或 edit_video(action="direct") 完成混剪并简短交付。`,
+    `若原委托涉及需用户单独确认的配音/字幕或正式审阅认可，绝不伪造确认或丢弃要求：保留已就绪素材并向用户给出清晰可恢复的下一步。严禁调用 prepare_production、换源、新增费用、confirm_review、edit_video(patch/suggest) 或跨作品操作。`,
+  ].join("\n");
+
+  // 严格使用 system_notice 作为触发消息，绝不插入 role='user' 的伪造发言。
+  insertMessage(db, now, {
+    id: noticeMessageId,
+    conversationId: cont.conversation_id,
+    ownerId: cont.owner_id,
+    requestId,
+    role: "system_notice",
+    kind: "notice",
+    state: "queued",
+    text: noticeText,
+    target: null,
+    createdSeq: nextSeq(db, "messages", cont.conversation_id),
+    references: {
+      ...emptyReferences(),
+      proposalIds: [cont.proposal_id],
+      runIds: [run.id],
+      artifacts: [...outputRevisions],
+    },
+  });
+  insertQueuedRequest(db, now, {
+    id: requestId,
+    conversationId: cont.conversation_id,
+    ownerId: cont.owner_id,
+    commandId: `cont:${cont.id}`,
+    text: promptText,
+    target: null,
+    skillId: null,
+    modelId: sourceRequest.model_id,
+    queueSeq: nextQueueSeq(db, cont.conversation_id),
+    messageId: noticeMessageId,
+  });
+  stmt(db, "UPDATE requests SET model_binding_json = ? WHERE id = ?")
+    .run(sourceRequest.model_binding_json, requestId);
+
+  const updated = stmt(db, `
+    UPDATE director_continuations
+    SET state = 'enqueued', continuation_request_id = ?, attempt_count = attempt_count + 1, updated_at = ?
+    WHERE id = ? AND state = 'waiting_for_run'
+  `).run(requestId, now, cont.id);
+  if (updated.changes !== 1) {
+    throw new Error(`director continuation CAS failed for ${cont.id}`);
+  }
+  touchConversation(db, now, cont.conversation_id);
+  emitProposalAutoEditChanged(db, now, cont.proposal_id);
+  return { conversationId: cont.conversation_id, continuationId: cont.id, requestId };
+}
+
+/** 启动/重启恢复：清理过期/已终结运行的接续，并补唤醒在崩溃窗口内尚未入队的已完成运行。 */
+export function reconcileDirectorContinuations(db: AgentDatabase, clock: AgentClock): string[] {
+  if (!hasContinuationTable(db)) return [];
+  const toKick = new Set<string>();
+  const now = clock();
+  db.transaction(() => {
+    const expiring = stmt(db, `
+      SELECT id, proposal_id FROM director_continuations
+      WHERE state = 'armed_on_proposal'
+        AND EXISTS (SELECT 1 FROM proposals p WHERE p.id = director_continuations.proposal_id AND p.state IN ('stale','expired'))
+    `).all() as { id: string; proposal_id: string }[];
+    if (expiring.length > 0) {
+      stmt(db, `
+        UPDATE director_continuations
+        SET state = 'expired', cancel_reason = 'proposal_not_ready', updated_at = ?
+        WHERE state = 'armed_on_proposal'
+          AND EXISTS (SELECT 1 FROM proposals p WHERE p.id = director_continuations.proposal_id AND p.state IN ('stale','expired'))
+      `).run(now);
+      for (const row of expiring) emitProposalAutoEditChanged(db, now, row.proposal_id);
+    }
+
+    const waiting = stmt(db, "SELECT * FROM director_continuations WHERE state = 'waiting_for_run' AND run_id IS NOT NULL")
+      .all() as ContinuationRow[];
+    for (const cont of waiting) {
+      const run = stmt(db, "SELECT * FROM production_runs WHERE id = ?").get(cont.run_id!) as RunRow | undefined;
+      if (!run) continue;
+      if (run.state === "succeeded") {
+        const outputs = stmt(db, `
+          SELECT r.artifact_id AS artifactId, r.id AS revisionId
+          FROM production_operations o
+          JOIN artifact_revisions r ON r.id = o.output_revision_id
+          WHERE o.run_id = ?
+          ORDER BY o.rowid ASC
+        `).all(run.id) as RevisionRef[];
+        const enqueued = enqueueContinuationOnRunTerminal(db, now, run, outputs);
+        if (enqueued) toKick.add(enqueued.conversationId);
+      } else if (run.state === "failed" || run.state === "cancelled") {
+        cancelContinuationForRun(db, now, run.id, run.state === "cancelled" ? "run_cancelled" : "run_failed");
+      }
+    }
+
+    const queued = stmt(db, `
+      SELECT c.conversation_id
+      FROM director_continuations c
+      JOIN requests r ON r.id = c.continuation_request_id
+      WHERE c.state = 'enqueued' AND r.state = 'queued'
+    `).all() as { conversation_id: string }[];
+    for (const row of queued) toKick.add(row.conversation_id);
+  }).immediate();
+  return [...toKick];
+}
+
+export function getContinuationForRequest(db: AgentDatabase, requestId: string): ContinuationRow | undefined {
+  if (!hasContinuationTable(db)) return undefined;
+  return stmt(db, "SELECT * FROM director_continuations WHERE continuation_request_id = ?")
+    .get(requestId) as ContinuationRow | undefined;
+}
+
+export function toActiveContinuationContext(row: ContinuationRow): ActiveContinuationContext {
+  return {
+    continuationId: row.id,
+    workId: row.work_id,
+    sourceRequestId: row.source_request_id,
+    sourceMessageId: row.source_message_id,
+    proposalId: row.proposal_id,
+    triggerRunId: row.run_id!,
+    delegation: JSON.parse(row.delegation_json) as ContinuationDelegationPayload,
+  };
+}
+
+/** ConversationRunner 领取接续请求后进入 running；若期间已被取消则拒绝执行。 */
+export function startContinuationTurn(db: AgentDatabase, now: string, requestId: string): ContinuationRow | null {
+  const row = getContinuationForRequest(db, requestId);
+  if (!row) return null;
+  if (row.state !== "enqueued") return null;
+  const superseded = supersedingReasonAfter(db, row);
+  if (superseded) {
+    const changed = stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=? AND state='enqueued'")
+      .run(superseded, now, row.id);
+    if (changed.changes === 1) emitProposalAutoEditChanged(db, now, row.proposal_id);
+    return null;
+  }
+  const changed = stmt(db, `
+    UPDATE director_continuations
+    SET state = 'running', updated_at = ?
+    WHERE id = ? AND state = 'enqueued'
+  `).run(now, row.id);
+  return changed.changes === 1 ? { ...row, state: "running", updated_at: now } : null;
+}
+
+export function finishContinuationTurn(
+  db: AgentDatabase,
+  now: string,
+  requestId: string,
+  outcome: "completed" | "stopped" | "failed",
+  reason?: string,
+): void {
+  const row = getContinuationForRequest(db, requestId);
+  if (!row) return;
+  if (row.state !== "running" && row.state !== "enqueued") return;
+  const prevAutoEdit = mapContinuationToAutoEdit(row);
+  const nextState: ContinuationState = outcome === "completed" ? "completed" : outcome === "stopped" ? "cancelled" : "failed";
+  const cancelReason = outcome === "completed" ? null : (reason ?? (outcome === "stopped" ? "user_stopped" : "turn_failed"));
+  const changed = stmt(db, `
+    UPDATE director_continuations
+    SET state = ?, cancel_reason = COALESCE(cancel_reason, ?), updated_at = ?
+    WHERE id = ? AND state IN ('enqueued', 'running')
+  `).run(nextState, cancelReason, now, row.id);
+  if (changed.changes === 1) {
+    const nextAutoEdit = mapContinuationToAutoEdit({ state: nextState, delivery_run_id: row.delivery_run_id });
+    if (nextAutoEdit !== prevAutoEdit) {
+      emitProposalAutoEditChanged(db, now, row.proposal_id);
+    }
+  }
+}
+
+export function markInterruptedContinuation(db: AgentDatabase, now: string, requestId: string): void {
+  if (!hasContinuationTable(db)) return;
+  const row = stmt(db, `
+    SELECT id, proposal_id, state, delivery_run_id FROM director_continuations
+    WHERE continuation_request_id = ? AND state IN ('enqueued', 'running')
+  `).get(requestId) as Pick<ContinuationRow, "id" | "proposal_id" | "state" | "delivery_run_id"> | undefined;
+  if (!row) return;
+  const prevAutoEdit = mapContinuationToAutoEdit(row);
+  const changed = stmt(db, `
+    UPDATE director_continuations
+    SET state = 'failed', cancel_reason = 'interrupted_on_restart', updated_at = ?
+    WHERE id = ? AND state IN ('enqueued', 'running')
+  `).run(now, row.id);
+  if (changed.changes === 1) {
+    const nextAutoEdit = mapContinuationToAutoEdit({ state: "failed", delivery_run_id: row.delivery_run_id });
+    if (nextAutoEdit !== prevAutoEdit) {
+      emitProposalAutoEditChanged(db, now, row.proposal_id);
+    }
+  }
+}
+
+export function recordContinuationDeliveryRun(db: AgentDatabase, now: string, continuationId: string, deliveryRunId: string): void {
+  const row = stmt(db, "SELECT proposal_id, state, delivery_run_id FROM director_continuations WHERE id = ?")
+    .get(continuationId) as Pick<ContinuationRow, "proposal_id" | "state" | "delivery_run_id"> | undefined;
+  if (!row || row.delivery_run_id) return;
+  const changed = stmt(db, `
+    UPDATE director_continuations
+    SET delivery_run_id = ?, updated_at = ?
+    WHERE id = ? AND delivery_run_id IS NULL
+  `).run(deliveryRunId, now, continuationId);
+  if (changed.changes === 1) {
+    emitProposalAutoEditChanged(db, now, row.proposal_id);
+  }
+}
+
+export function listActiveContinuationsForConversation(db: AgentDatabase, ownerId: string, conversationId: string): {
+  id: string;
+  workId: string;
+  proposalId: string;
+  runId: string | null;
+  state: ContinuationState;
+  targetDurationSeconds: number | null;
+}[] {
+  if (!hasContinuationTable(db)) return [];
+  const rows = stmt(db, `
+    SELECT id, work_id, proposal_id, run_id, state, delegation_json
+    FROM director_continuations
+    WHERE owner_id = ? AND conversation_id = ?
+      AND state IN ('armed_on_proposal', 'waiting_for_run', 'enqueued', 'running')
+    ORDER BY created_at DESC
+    LIMIT 10
+  `).all(ownerId, conversationId) as Pick<ContinuationRow, "id" | "work_id" | "proposal_id" | "run_id" | "state" | "delegation_json">[];
+  return rows.map(row => ({
+    id: row.id,
+    workId: row.work_id,
+    proposalId: row.proposal_id,
+    runId: row.run_id,
+    state: row.state,
+    targetDurationSeconds: (JSON.parse(row.delegation_json) as ContinuationDelegationPayload).targetDurationSeconds,
+  }));
+}
+
+/**
+ * 接续回合内的硬边界校验（在 BusinessTools 各工具入口的 SQLite 事务内调用）：
+ * 1) 实时复核接续仍处于 running 且未被用户新消息/停止撤销；
+ * 2) 封禁一切付费、外呼、换源、审批、新建作品工具；
+ * 3) 限制本地混剪/交付严格限定在原绑定 workId、单次交付且不跨作品引用素材。
+ */
+export function requireLiveContinuation(
+  db: AgentDatabase,
+  requestId: string,
+): ContinuationRow | null {
+  const row = getContinuationForRequest(db, requestId);
+  if (!row) return null;
+  if (row.state !== "running") {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续已被取消或已结束，不能继续执行。");
+  }
+  const superseded = supersedingReasonAfter(db, row);
+  if (superseded) {
+    stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=? WHERE id=? AND state='running'")
+      .run(superseded, row.id);
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "用户已发出取消或新指令，自动接续已中止。");
+  }
+  return row;
+}
+
+function resolveContinuationAllowSet(
+  db: AgentDatabase,
+  cont: Pick<ContinuationRow, "run_id" | "delivery_run_id" | "delegation_json">,
+  includeDeliveryRun: boolean,
+): { allowedRevisions: Set<string>; allowedBlobs: Set<string> } {
+  const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
+  const allowedRevisions = new Set<string>(delegation.allowedRevisionIds ?? []);
+  const allowedBlobs = new Set<string>(delegation.allowedBlobIds ?? []);
+  const runIds = [
+    ...(cont.run_id ? [cont.run_id] : []),
+    ...(includeDeliveryRun && cont.delivery_run_id ? [cont.delivery_run_id] : []),
+  ];
+  for (const runId of runIds) {
+    const runOutputs = stmt(db, `
+      SELECT output_revision_id, output_blob_id
+      FROM production_operations
+      WHERE run_id = ?
+    `).all(runId) as { output_revision_id: string | null; output_blob_id: string | null }[];
+    for (const out of runOutputs) {
+      if (out.output_revision_id) allowedRevisions.add(out.output_revision_id);
+      if (out.output_blob_id) allowedBlobs.add(out.output_blob_id);
+    }
+  }
+  if (allowedRevisions.size > 0) {
+    const linkedBlobs = stmt(db, `
+      SELECT blob_id FROM revision_blob_links
+      WHERE revision_id IN (SELECT value FROM json_each(?))
+    `).pluck().all(JSON.stringify([...allowedRevisions])) as string[];
+    for (const id of linkedBlobs) allowedBlobs.add(id);
+  }
+  return { allowedRevisions, allowedBlobs };
+}
+
+/** 仅在接续回合上下文读取本次允许清单内素材的精确摘要与时长，确保不借助全会话列表即可定位输入。 */
+export function readContinuationAllowedAssets(
+  db: AgentDatabase,
+  cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "run_id" | "delivery_run_id" | "delegation_json">,
+): { revisions: ContinuationAllowedRevisionAsset[]; blobs: ContinuationAllowedBlobAsset[] } {
+  const { allowedRevisions, allowedBlobs } = resolveContinuationAllowSet(db, cont, false);
+  const revisions: ContinuationAllowedRevisionAsset[] = [];
+  if (allowedRevisions.size > 0) {
+    const rows = stmt(db, `
+      SELECT a.id AS artifact_id, r.id AS revision_id, r.digest, a.kind, a.title, r.content_json
+      FROM artifact_revisions r
+      JOIN artifacts a ON a.id = r.artifact_id
+      WHERE r.id IN (SELECT value FROM json_each(?))
+        AND a.owner_id = ? AND a.conversation_id = ?
+        AND (a.work_id IS NULL OR a.work_id = ?)
+        AND a.kind <> 'project'
+      ORDER BY r.rowid ASC
+    `).all(JSON.stringify([...allowedRevisions]), cont.owner_id, cont.conversation_id, cont.work_id) as {
+      artifact_id: string;
+      revision_id: string;
+      digest: string;
+      kind: string;
+      title: string;
+      content_json: string;
+    }[];
+    for (const row of rows) {
+      const content = JSON.parse(row.content_json) as { format?: string; blobId?: string; mimeType?: string; durationMs?: number | null };
+      if (content.format === "project" || content.format === "file") continue;
+      revisions.push({
+        artifactId: row.artifact_id,
+        revisionId: row.revision_id,
+        digest: row.digest,
+        kind: row.kind,
+        title: row.title,
+        ...(typeof content.blobId === "string" ? { blobId: content.blobId } : {}),
+        ...(typeof content.mimeType === "string" ? { mimeType: content.mimeType } : {}),
+        ...(content.durationMs !== undefined ? { durationMs: content.durationMs } : {}),
+      });
+    }
+  }
+  const blobs: ContinuationAllowedBlobAsset[] = [];
+  if (allowedBlobs.size > 0) {
+    const blobRows = stmt(db, `
+      SELECT id, digest, mime_type, duration_ms
+      FROM production_blobs
+      WHERE id IN (SELECT value FROM json_each(?))
+        AND owner_id = ? AND conversation_id = ?
+      ORDER BY rowid ASC
+    `).all(JSON.stringify([...allowedBlobs]), cont.owner_id, cont.conversation_id) as {
+      id: string;
+      digest: string;
+      mime_type: string;
+      duration_ms: number | null;
+    }[];
+    const candidateByBlob = new Map<string, string>();
+    const candRows = stmt(db, `
+      SELECT c.id, c.imported_blob_id
+      FROM material_candidates c
+      JOIN material_search_batches b ON b.id = c.batch_id
+      WHERE c.owner_id = ? AND c.conversation_id = ? AND b.work_id = ?
+        AND c.imported_blob_id IN (SELECT value FROM json_each(?))
+    `).all(cont.owner_id, cont.conversation_id, cont.work_id, JSON.stringify([...allowedBlobs])) as {
+      id: string;
+      imported_blob_id: string;
+    }[];
+    for (const cand of candRows) {
+      if (!candidateByBlob.has(cand.imported_blob_id)) candidateByBlob.set(cand.imported_blob_id, cand.id);
+    }
+    for (const blob of blobRows) {
+      const candidateId = candidateByBlob.get(blob.id);
+      blobs.push({
+        blobId: blob.id,
+        digest: blob.digest,
+        mimeType: blob.mime_type,
+        durationMs: blob.duration_ms,
+        ...(candidateId ? { candidateId } : {}),
+      });
+    }
+  }
+  return { revisions, blobs };
+}
+
+export function assertContinuationToolAllowed(
+  db: AgentDatabase,
+  requestId: string,
+  toolName: string,
+  options?: {
+    workId?: string | null;
+    runId?: string;
+    proposalId?: string;
+    artifactId?: string;
+    revisionId?: string;
+    activate?: boolean;
+    editAction?: "read" | "suggest" | "revise" | "direct" | "recut" | "patch";
+    isLocalRenderAdmission?: boolean;
+    renderPurpose?: ProductionSpec["purpose"];
+    hasReviewInputs?: boolean;
+    hasCodeProject?: boolean;
+    overwritesExistingDraft?: boolean;
+    hasParentRun?: boolean;
+    inputRevisionIds?: readonly string[];
+    inputBlobIds?: readonly string[];
+    musicCandidateIds?: readonly string[];
+  },
+): ContinuationRow | null {
+  const cont = requireLiveContinuation(db, requestId);
+  if (!cont) return null;
+
+  // Fail-closed 白名单：凡不在接续最小工具集内的业务工具（含付费、封存、交付草稿、跨会话检索、审批、外呼等）一律硬拦。
+  if (!CONTINUATION_ACTIVE_TOOL_SET.has(toolName)) {
+    throw new AgentToolError(
+      "AUTHORIZATION_REQUIRED",
+      toolName === "prepare_production"
+        ? "自动接续阶段仅允许基于已有产出做本地免费混剪与交付，不能重新发起付费提案、换源或新增费用。"
+        : toolName === "confirm_review" || toolName === "record_work_feedback"
+          ? "自动接续不能伪造用户审阅认可、定稿或反馈。"
+          : toolName === "publish_project"
+            ? "自动接续阶段仅允许本地免费音视频混剪，禁止封存或修改代码工程。"
+            : toolName === "deliver_artifacts"
+              ? "自动接续只能通过免费本地混剪（render_project / edit_video direct）交付成片，不能使用 deliver_artifacts 写入或覆盖草稿。"
+              : "自动接续阶段仅允许读取本次绑定运行/提案/作品与允许清单内素材，并在原作品内完成本地免费混剪与交付，禁止该操作。",
+    );
+  }
+
+  if (toolName === "read_run") {
+    const runId = options?.runId;
+    const allowedRun = runId !== undefined && (runId === cont.run_id || (cont.delivery_run_id !== null && runId === cont.delivery_run_id));
+    if (!allowedRun) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续仅允许读取本次绑定的运行记录，不能读取其他运行或跨作品记录。");
+    }
+    return cont;
+  }
+
+  if (toolName === "read_proposal") {
+    if (!options?.proposalId || options.proposalId !== cont.proposal_id) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续仅允许读取本次绑定的提案记录，不能读取其他提案。");
+    }
+    return cont;
+  }
+
+  if (toolName === "read_work") {
+    if (!options?.workId || options.workId !== cont.work_id) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续严格绑定原作品，不能跨作品读取。");
+    }
+    if (options.activate) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续阶段不允许激活或切换创作工作区。");
+    }
+    return cont;
+  }
+
+  if (toolName === "read_artifact") {
+    const artifactId = options?.artifactId;
+    const revisionId = options?.revisionId;
+    if (!artifactId || !revisionId) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续读取产物必须指定本次允许清单内的准确修订。");
+    }
+    const revRow = stmt(db, `
+      SELECT a.id AS artifact_id, a.owner_id, a.conversation_id, a.work_id, a.kind, r.content_json
+      FROM artifact_revisions r
+      JOIN artifacts a ON a.id = r.artifact_id
+      WHERE r.id = ?
+    `).get(revisionId) as {
+      artifact_id: string;
+      owner_id: string;
+      conversation_id: string;
+      work_id: string | null;
+      kind: string;
+      content_json: string;
+    } | undefined;
+    if (!revRow || revRow.artifact_id !== artifactId || revRow.owner_id !== cont.owner_id || revRow.conversation_id !== cont.conversation_id) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能读取他人或其他会话的产物修订。");
+    }
+    if (revRow.work_id !== null && revRow.work_id !== cont.work_id) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能读取其他作品的产物修订。");
+    }
+    const contentFormat = (JSON.parse(revRow.content_json) as { format?: string }).format;
+    if (revRow.kind === "project" || contentFormat === "project" || contentFormat === "file") {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续阶段禁止读取代码工程或作品库文件。");
+    }
+    const { allowedRevisions } = resolveContinuationAllowSet(db, cont, true);
+    if (!allowedRevisions.has(revisionId)) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "该产物修订不在本次委托与获授权产出的允许清单内，自动接续禁止读取未绑定或未授权草稿。");
+    }
+    return cont;
+  }
+
+  if (toolName === "edit_video") {
+    const action = options?.editAction;
+    if (action !== "direct") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        action === "patch"
+          ? "自动接续仅按原委托完成本地免费直剪/混剪成片，不能借委托擅自改写既有成片或原片。"
+          : "自动接续阶段仅支持基于本次原片与冻结素材的本地免费直剪（direct），禁止其他剪辑或查询操作。",
+      );
+    }
+    if (!options?.workId || options.workId !== cont.work_id) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续严格绑定原作品，不能跨作品操作。");
+    }
+    return cont;
+  }
+
+  // render_project 强约束：仅限本作品、draft 新建剪辑草稿、无 reviewInputs、非 code_project、不覆盖既有草稿、单次交付、全部输入严格落入白名单。
+  if (!options?.workId || options.workId !== cont.work_id) {
+    throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续严格绑定原作品，不能跨作品操作。");
+  }
+  if (options.renderPurpose !== "draft") {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续仅允许生成本地剪辑草稿（purpose=\"draft\"），不能绕过正式审阅认可。");
+  }
+  if (options.hasReviewInputs) {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续不能引用或消费用户审阅认可依据。");
+  }
+  if (options.hasCodeProject) {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续仅允许本地免费音视频拼接与混剪，禁止代码工程（code_project）渲染。");
+  }
+  if (options.overwritesExistingDraft) {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续必须新建剪辑草稿，禁止覆盖已有或未受理草稿修订。");
+  }
+  if (options.hasParentRun) {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续不能改写或继承既有成片运行。");
+  }
+  if (options.isLocalRenderAdmission && cont.delivery_run_id !== null) {
+    throw new AgentToolError("RUN_BUSY", "本次自动接续已提交过本地成片混剪，不能重复发起多次渲染。");
+  }
+
+  // 严格资产白名单校验：仅允许本次获授权触发运行的产出 + 委托冻结时登记的同 owner/同会话/本作品合法修订与 blob；
+  // 杜绝跨作品、跨账号、同作品未授权新旧版/私有草稿串入接续混剪。
+  if (options.inputRevisionIds?.length || options.inputBlobIds?.length || options.musicCandidateIds?.length) {
+    const { allowedRevisions, allowedBlobs } = resolveContinuationAllowSet(db, cont, false);
+
+    for (const revisionId of options.inputRevisionIds ?? []) {
+      const revRow = stmt(db, `
+        SELECT a.owner_id, a.conversation_id, a.work_id
+        FROM artifact_revisions r
+        JOIN artifacts a ON a.id = r.artifact_id
+        WHERE r.id = ?
+      `).get(revisionId) as { owner_id: string; conversation_id: string; work_id: string | null } | undefined;
+      if (!revRow || revRow.owner_id !== cont.owner_id || revRow.conversation_id !== cont.conversation_id) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能引用他人或其他会话的素材修订。");
+      }
+      if (revRow.work_id !== null && revRow.work_id !== cont.work_id) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能混入其他作品的素材修订。");
+      }
+      if (!allowedRevisions.has(revisionId)) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "该素材修订不在本次委托与获授权产出的允许清单内，不能在自动接续中混入未授权的新旧版或私有草稿。");
+      }
+    }
+
+    for (const blobId of options.inputBlobIds ?? []) {
+      const blobRow = stmt(db, `
+        SELECT owner_id, conversation_id FROM production_blobs WHERE id = ?
+      `).get(blobId) as { owner_id: string; conversation_id: string } | undefined;
+      if (!blobRow || blobRow.owner_id !== cont.owner_id || blobRow.conversation_id !== cont.conversation_id) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能引用他人或其他会话的媒体文件。");
+      }
+      const crossWorkBlob = stmt(db, `
+        SELECT r.work_id FROM production_operations o
+        JOIN production_runs r ON r.id = o.run_id
+        WHERE o.output_blob_id = ? AND r.conversation_id = ? AND r.work_id <> ?
+        LIMIT 1
+      `).get(blobId, cont.conversation_id, cont.work_id) as { work_id: string } | undefined;
+      if (crossWorkBlob) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能混入其他作品的生产输出。");
+      }
+      if (!allowedBlobs.has(blobId)) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "该媒体文件不在本次委托与获授权产出的允许清单内，不能在自动接续中混入未授权素材。");
+      }
+    }
+
+    for (const candidateId of options.musicCandidateIds ?? []) {
+      const candRow = stmt(db, `
+        SELECT c.owner_id, c.conversation_id, c.imported_blob_id, b.work_id
+        FROM material_candidates c
+        JOIN material_search_batches b ON b.id = c.batch_id
+        WHERE c.id = ?
+      `).get(candidateId) as { owner_id: string; conversation_id: string; imported_blob_id: string | null; work_id: string | null } | undefined;
+      if (!candRow || candRow.owner_id !== cont.owner_id || candRow.conversation_id !== cont.conversation_id || candRow.work_id !== cont.work_id) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能引用其他作品或未绑定的音乐候选署名。");
+      }
+      if (!candRow.imported_blob_id || !allowedBlobs.has(candRow.imported_blob_id)) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "该音乐候选不在本次委托冻结的允许素材清单内。");
+      }
+    }
+  }
+
+  return cont;
+}
+
+/**
+ * 校验 Flow 原片是否可在本接续回合内本地混剪：
+ * 仅放行与当前活跃接续精确绑定的已授权 runId + workId；绝不放行普通 20s Flow 或其他运行。
+ */
+export function isFlowRunAuthorizedByContinuation(
+  db: AgentDatabase,
+  request: RequestRow,
+  flowRuns: readonly RunRow[],
+): boolean {
+  if (flowRuns.length === 0) return false;
+  const cont = getContinuationForRequest(db, request.id);
+  if (!cont || cont.state !== "running" || !cont.run_id) return false;
+  if (cont.owner_id !== request.owner_id || cont.conversation_id !== request.conversation_id) return false;
+  if (supersedingReasonAfter(db, cont)) return false;
+
+  const sourceMessage = getMessageRow(db, cont.owner_id, cont.source_message_id);
+  if (!sourceMessage || sourceMessage.role !== "user" || !detectFullFilmDelegation(sourceMessage.text).delegated) {
+    return false;
+  }
+  // 涉及的每一条 Flow 原片运行都必须精确等于本次接续绑定的已获授权 run，且同属绑定作品。
+  return flowRuns.every(run => run.id === cont.run_id && run.work_id === cont.work_id);
+}
+
+/** 仅用于测试或诊断读取某提案的接续记录。 */
+export function getContinuationForProposal(db: AgentDatabase, proposalId: string): ContinuationRow | undefined {
+  return stmt(db, "SELECT * FROM director_continuations WHERE proposal_id = ?")
+    .get(proposalId) as ContinuationRow | undefined;
+}
+
+export function getContinuationForRun(db: AgentDatabase, runId: string): ContinuationRow | undefined {
+  return stmt(db, "SELECT * FROM director_continuations WHERE run_id = ?")
+    .get(runId) as ContinuationRow | undefined;
+}

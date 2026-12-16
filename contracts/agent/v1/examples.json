@@ -12598,5 +12598,102 @@
         }
       }
     }
+  },
+  {
+    "name": "VideoParameters 带 Flow 15s 高清预算 hdMaxCredits=5 合法",
+    "schema": "VideoParameters",
+    "valid": true,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "outputCount": 1,
+      "hdMaxCredits": 5
+    }
+  },
+  {
+    "name": "VideoParameters 带 Flow 8s 高清预算 hdMaxCredits=0 合法",
+    "schema": "VideoParameters",
+    "valid": true,
+    "value": {
+      "durationSeconds": 8,
+      "aspectRatio": "9:16",
+      "resolution": "720p",
+      "audioMode": "none",
+      "hdMaxCredits": 0
+    }
+  },
+  {
+    "name": "VideoParameters 负数 hdMaxCredits 不合法",
+    "schema": "VideoParameters",
+    "valid": false,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "hdMaxCredits": -1
+    }
+  },
+  {
+    "name": "VideoParameters 非整数 hdMaxCredits 不合法",
+    "schema": "VideoParameters",
+    "valid": false,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "hdMaxCredits": 2.5
+    }
+  },
+  {
+    "name": "VideoParameters 超出上限 hdMaxCredits=6 不合法",
+    "schema": "VideoParameters",
+    "valid": false,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "hdMaxCredits": 6
+    }
+  },
+  {
+    "name": "Flow 视频按积分授权取回 1080p_credits 用量证据合法",
+    "schema": "ProviderUsage",
+    "valid": true,
+    "value": {
+      "width": 1920,
+      "height": 1080,
+      "resolution": "1080p",
+      "mediaDurationMs": 15000,
+      "externalUnit": "flow_video_credits",
+      "estimatedExternalAmount": 60,
+      "observedBalanceDelta": -65,
+      "flow": {
+        "channel": "flow_video",
+        "quoteId": "fq-vid-hd-001",
+        "creditsQuoted": 60,
+        "outputCount": 1,
+        "downloadOption": "1080p_credits",
+        "observedBalanceBefore": 1000,
+        "downloadBalanceBefore": 940,
+        "observedBalanceAfter": 935
+      }
+    }
+  },
+  {
+    "name": "FlowExecutionEvidence 音乐通道带 1080p_credits 不合法",
+    "schema": "FlowExecutionEvidence",
+    "valid": false,
+    "value": {
+      "channel": "flow_music",
+      "quoteId": "fq-mus-bad-hd",
+      "creditsQuoted": null,
+      "outputCount": 1,
+      "downloadOption": "1080p_credits"
+    }
   }
 ]

@@ -75,6 +75,7 @@ test("Flow 目标 1–120 秒只展开为独立的 15 秒原片，主输出指�
       assert.equal(shot.parameters.aspectRatio, "9:16");
       assert.equal(shot.parameters.audioMode, "none");
       assert.equal(shot.parameters.outputCount, 1);
+      assert.equal(shot.parameters.hdMaxCredits, 5);
       const input = shot.inputs[0];
       assert.equal(input.kind, "text");
       assert.ok(input.text.includes(subject));
@@ -324,7 +325,8 @@ for (const scenario of [
     assert.equal(proposal.spec.operations.at(-1)!.operationId, spec.finalOutput.operationId);
     assert.equal(quotes.length, sizes.length);
     assert.ok(quotes.every(q => q.parameters.durationSeconds === 15 && q.parameters.resolution === "720p"
-      && q.parameters.audioMode === audioMode && q.parameters.aspectRatio === aspectRatio && q.outputCount === 1));
+      && q.parameters.audioMode === audioMode && q.parameters.aspectRatio === aspectRatio && q.outputCount === 1
+      && q.parameters.hdMaxCredits === 5));
     assert.equal(new Set(quotes.map(q => q.prompt)).size, sizes.length);
     await worker.pollOnce();
     assert.equal(creates.length, 0);

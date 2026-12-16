@@ -42,7 +42,7 @@ export async function readProviderDirectory(connection: ProviderConnection, fetc
       for (const id of COLAB_VIDEO_MODEL_IDS) entries.push({ id, kind: "video" });
     } else if (connection.protocol === "flow-browser") {
       for (const id of FLOW_VIDEO_MODEL_IDS) entries.push({ id, name: id === "omni-flash-1.2" ? "Omni 1.2 Flash" : id, kind: "video" });
-      for (const id of FLOW_MUSIC_MODEL_IDS) entries.push({ id, name: "Flow Music (Lyria)", kind: "music" });
+      for (const id of FLOW_MUSIC_MODEL_IDS) entries.push({ id, name: "Flow Music", kind: "music" });
     } else {
       for (const id of WAN_VIDEO_MODEL_IDS) entries.push({ id, kind: "video" });
     }

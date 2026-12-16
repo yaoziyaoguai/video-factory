@@ -59,12 +59,34 @@ export interface StockProviderAdapter {
 
 const WIKIMEDIA_API = "https://commons.wikimedia.org/w/api.php";
 const CC0_URL = "https://creativecommons.org/publicdomain/zero/1.0/";
+const STOCK_KIND_LABELS: Record<StockKind, string> = {
+  image: "图片",
+  video: "视频",
+  audio: "音乐",
+};
 
-function requireKind(adapter: { label: string; kinds: readonly StockKind[] }, kind: StockKind): void {
+function requireKind(adapter: { label: string; kinds: readonly StockKind[] }, kind: StockKind, suffix = ""): void {
   if (!adapter.kinds.includes(kind)) {
     const supported = adapter.kinds.map(item => item === "image" ? "图片" : item === "video" ? "视频" : "音频").join("和");
-    throw new StockKindUnsupportedError(`${adapter.label} 只提供${supported}素材。`);
+    throw new StockKindUnsupportedError(`${adapter.label} 只提供${supported}素材。${suffix}`);
   }
+}
+
+/** 识别 MediaWiki API 在 HTTP 200 下返回的 error 对象（如 cirrussearch-too-busy-error），避免误报格式不可识别。 */
+function wikimediaApiErrorMessage(error: unknown): string | null {
+  if (!error || typeof error !== "object" || Array.isArray(error)) return null;
+  const record = error as Record<string, unknown>;
+  const code = asText(record.code, 120);
+  const info = asText(record.info, 240);
+  if (!code && !info) return null;
+  const detail = [code, info].filter(Boolean).join("：");
+  if (code && /too-busy|busy|poolcounter|maxlag|readonly|ratelimited|timeout|backend-error|search-backend-error/i.test(code)) {
+    return `Wikimedia Commons 检索服务当前短暂繁忙（${detail}），请稍后重试。`;
+  }
+  if (code && /query-error|invalidtitle|badvalue|missingparam/i.test(code)) {
+    return `Wikimedia Commons 检索拒绝了本次查询（${detail}），请调整关键词后重试。`;
+  }
+  return `Wikimedia Commons 返回错误（${detail}），请稍后重试。`;
 }
 
 async function getJson(url: string, label: string, ctx: StockAdapterContext, headers: Record<string, string> | undefined, signal?: AbortSignal): Promise<unknown> {
@@ -362,7 +384,12 @@ async function searchWikimedia(req: { query: string; kind: StockKind; limit: num
     params.set("viprop", "url|size|mime|mediatype|derivatives|extmetadata");
   }
   const payload = await getJson(`${WIKIMEDIA_API}?${params}`, "Wikimedia Commons", ctx, { accept: "application/json" }, signal);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new StockUnavailableError("Wikimedia 响应格式不可识别。");
+  }
   const response = payload as { batchcomplete?: boolean; query?: unknown; error?: unknown };
+  const apiError = wikimediaApiErrorMessage(response.error);
+  if (apiError) throw new StockUnavailableError(apiError);
   if (response.batchcomplete && !response.query && !response.error) return [];
   const query = response.query;
   const pages = typeof query === "object" && query !== null ? (query as Record<string, unknown>).pages : undefined;
@@ -908,18 +935,19 @@ async function searchPexels(req: { query: string; kind: StockKind; limit: number
 
 // —— 注册表与客户端 ——
 
+// 用 getter 延迟读取来自 free-service-settings / pexels-client 的常量，避免与 conversation-store/continuation 交叉导入时触发 ESM 顶层 TDZ。
 export const STOCK_PROVIDERS: Readonly<Record<MaterialProvider, StockProviderAdapter>> = {
-  pexels: { id: "pexels", label: FREE_SERVICE_LABELS.pexels, kinds: ["image", "video"], keyed: true, mediaHosts: PEXELS_MEDIA_HOSTS, search: searchPexels },
-  pixabay: { id: "pixabay", label: FREE_SERVICE_LABELS.pixabay, kinds: ["image", "video"], keyed: true, mediaHosts: PIXABAY_MEDIA_HOSTS, search: searchPixabay },
-  unsplash: { id: "unsplash", label: FREE_SERVICE_LABELS.unsplash, kinds: ["image"], keyed: true, mediaHosts: UNSPLASH_MEDIA_HOSTS, search: searchUnsplash, prepareImport: prepareUnsplashImport },
-  coverr: { id: "coverr", label: FREE_SERVICE_LABELS.coverr, kinds: ["video"], keyed: true, mediaHosts: COVERR_MEDIA_HOSTS, search: searchCoverr },
-  incompetech: { id: "incompetech", label: FREE_SERVICE_LABELS.incompetech, kinds: ["audio"], keyed: false, mediaHosts: new Set(["incompetech.com"]), search: searchIncompetech },
-  wikimedia: { id: "wikimedia", label: FREE_SERVICE_LABELS.wikimedia, kinds: ["image", "video", "audio"], keyed: false, mediaHosts: WIKIMEDIA_UPLOAD_HOSTS, search: searchWikimedia },
-  nasa: { id: "nasa", label: FREE_SERVICE_LABELS.nasa, kinds: ["image", "video"], keyed: false, mediaHosts: NASA_MEDIA_HOSTS, search: searchNasa },
-  met: { id: "met", label: FREE_SERVICE_LABELS.met, kinds: ["image"], keyed: false, mediaHosts: MET_MEDIA_HOSTS, search: searchMet },
-  cleveland: { id: "cleveland", label: FREE_SERVICE_LABELS.cleveland, kinds: ["image"], keyed: false, mediaHosts: CLEVELAND_MEDIA_HOSTS, search: searchCleveland },
-  archive: { id: "archive", label: FREE_SERVICE_LABELS.archive, kinds: ["video"], keyed: false, mediaHosts: new Set(["archive.org"]), isAllowedHost: archiveAllowedHost, search: searchArchive },
-  freetouse: { id: "freetouse", label: FREE_SERVICE_LABELS.freetouse, kinds: ["audio"], keyed: false, mediaHosts: FREETOUSE_MEDIA_HOSTS, search: searchFreeToUse, prepareImport: prepareFreeToUseImport },
+  pexels: { id: "pexels", get label() { return FREE_SERVICE_LABELS.pexels; }, kinds: ["image", "video"], keyed: true, get mediaHosts() { return PEXELS_MEDIA_HOSTS; }, search: searchPexels },
+  pixabay: { id: "pixabay", get label() { return FREE_SERVICE_LABELS.pixabay; }, kinds: ["image", "video"], keyed: true, mediaHosts: PIXABAY_MEDIA_HOSTS, search: searchPixabay },
+  unsplash: { id: "unsplash", get label() { return FREE_SERVICE_LABELS.unsplash; }, kinds: ["image"], keyed: true, mediaHosts: UNSPLASH_MEDIA_HOSTS, search: searchUnsplash, prepareImport: prepareUnsplashImport },
+  coverr: { id: "coverr", get label() { return FREE_SERVICE_LABELS.coverr; }, kinds: ["video"], keyed: true, mediaHosts: COVERR_MEDIA_HOSTS, search: searchCoverr },
+  incompetech: { id: "incompetech", get label() { return FREE_SERVICE_LABELS.incompetech; }, kinds: ["audio"], keyed: false, mediaHosts: new Set(["incompetech.com"]), search: searchIncompetech },
+  wikimedia: { id: "wikimedia", get label() { return FREE_SERVICE_LABELS.wikimedia; }, kinds: ["image", "video", "audio"], keyed: false, mediaHosts: WIKIMEDIA_UPLOAD_HOSTS, search: searchWikimedia },
+  nasa: { id: "nasa", get label() { return FREE_SERVICE_LABELS.nasa; }, kinds: ["image", "video"], keyed: false, mediaHosts: NASA_MEDIA_HOSTS, search: searchNasa },
+  met: { id: "met", get label() { return FREE_SERVICE_LABELS.met; }, kinds: ["image"], keyed: false, mediaHosts: MET_MEDIA_HOSTS, search: searchMet },
+  cleveland: { id: "cleveland", get label() { return FREE_SERVICE_LABELS.cleveland; }, kinds: ["image"], keyed: false, mediaHosts: CLEVELAND_MEDIA_HOSTS, search: searchCleveland },
+  archive: { id: "archive", get label() { return FREE_SERVICE_LABELS.archive; }, kinds: ["video"], keyed: false, mediaHosts: new Set(["archive.org"]), isAllowedHost: archiveAllowedHost, search: searchArchive },
+  freetouse: { id: "freetouse", get label() { return FREE_SERVICE_LABELS.freetouse; }, kinds: ["audio"], keyed: false, mediaHosts: FREETOUSE_MEDIA_HOSTS, search: searchFreeToUse, prepareImport: prepareFreeToUseImport },
 };
 
 export function enabledStockServices(settings: { id: string; enabled: boolean; configured: boolean }[]) {
@@ -962,14 +990,85 @@ export class StockClient {
     return enabledStockServices(Object.entries(this.configs).map(([id, config]) => ({ id, enabled: config.enabled, configured: config.apiKey != null })));
   }
 
+  /** 当前已启用且就绪（免凭据或已配 Key）的同类来源，按 STOCK_PROVIDERS 固定优先级排序。 */
+  enabledProvidersForKind(kind: StockKind): MaterialProvider[] {
+    return this.enabledServices()
+      .filter(service => service.kinds.includes(kind))
+      .map(service => service.serviceId);
+  }
+
+  private formatProviderList(providers: readonly MaterialProvider[]): string {
+    return providers.map(id => `${STOCK_PROVIDERS[id].label} (${id})`).join("、");
+  }
+
+  /** 为模型生成同类型可用候选提示；严格仅提示已启用就绪来源，绝不自动切换或广播查询。 */
+  alternativesHint(kind: StockKind, exclude?: MaterialProvider): string {
+    const others = this.enabledProvidersForKind(kind).filter(id => id !== exclude);
+    if (others.length === 0) return "";
+    const prefix = exclude && this.ready(exclude) ? "当前其他已启用可用的" : "当前已启用可用的";
+    return ` ${prefix}${STOCK_KIND_LABELS[kind]}素材来源：${this.formatProviderList(others)}；如需改用请显式指定 provider，系统不会自动切换或广播查询。`;
+  }
+
+  /**
+   * 选定本次 search_materials 使用的单一来源：
+   * - 显式指定 provider 时绝不改写（不越权换源、不扩大外发范围）；
+   * - 未指定时复用 enabledServices() 优先已启用且就绪的同类来源（避免 Pexels 未配凭据仍默认命中 Pexels）。
+   */
+  resolveSearchProvider(
+    requested: MaterialProvider | null | undefined,
+    kind: StockKind,
+  ): { ok: true; provider: MaterialProvider } | { ok: false; reason: string } {
+    if (requested != null) return { ok: true, provider: requested };
+    const available = this.enabledProvidersForKind(kind);
+    if (available.length > 0) return { ok: true, provider: available[0]! };
+    if (kind === "audio") {
+      return { ok: false, reason: "没有已启用的音乐素材来源；请在免费服务的音乐素材中查看配置。" };
+    }
+    const missingCreds = (Object.keys(STOCK_PROVIDERS) as MaterialProvider[]).filter(id => {
+      const adapter = STOCK_PROVIDERS[id];
+      const cfg = this.configs[id];
+      return adapter.kinds.includes(kind) && adapter.keyed && Boolean(cfg?.enabled) && cfg?.apiKey == null;
+    });
+    const kindLabel = STOCK_KIND_LABELS[kind];
+    if (missingCreds.length > 0) {
+      return {
+        ok: false,
+        reason: `没有已启用可用的${kindLabel}素材来源（${this.formatProviderList(missingCreds)} 已启用但未配置 API Key）；请在免费服务设置中配置凭据或启用免凭据来源。`,
+      };
+    }
+    return {
+      ok: false,
+      reason: `没有已启用的${kindLabel}素材来源；请在免费服务设置中配置并启用。`,
+    };
+  }
+
+  private unavailableReason(provider: MaterialProvider, kind: StockKind): string {
+    const adapter = this.adapterOf(provider);
+    const config = this.configs[provider];
+    const base = adapter.keyed && config?.enabled && config.apiKey == null
+      ? `${adapter.label}（${provider}）素材服务已启用但未配置 API Key，暂不可用。`
+      : `${adapter.label} 素材服务未启用，请在设置里配置并启用。`;
+    return `${base}${this.alternativesHint(kind, provider)}`;
+  }
+
   async search(provider: MaterialProvider, req: { query: string; kind: StockKind; limit: number; newCandidateId: () => string }, signal?: AbortSignal): Promise<StockCandidateInput[]> {
     const adapter = this.adapterOf(provider);
-    requireKind(adapter, req.kind);
+    requireKind(adapter, req.kind, this.alternativesHint(req.kind, provider));
     if (!this.ready(provider)) {
-      throw new StockUnavailableError(`${adapter.label} 素材服务未启用，请在设置里配置并启用。`);
+      throw new StockUnavailableError(this.unavailableReason(provider, req.kind));
     }
     const config = this.configs[provider]!;
-    return adapter.search(req, { apiKey: config.apiKey, fetchImpl: this.fetchImpl, cacheRoot: this.cacheRoot }, signal);
+    try {
+      return await adapter.search(req, { apiKey: config.apiKey, fetchImpl: this.fetchImpl, cacheRoot: this.cacheRoot }, signal);
+    } catch (error) {
+      if (error instanceof StockUnavailableError) {
+        const hint = this.alternativesHint(req.kind, provider);
+        if (hint && !error.message.includes("请显式指定 provider")) {
+          throw new StockUnavailableError(`${error.message}${hint}`);
+        }
+      }
+      throw error;
+    }
   }
 
   download(provider: MaterialProvider, url: string, maxBytes: number, sink: import("./stock-http.js").StockDownloadSink, signal?: AbortSignal): Promise<void> {

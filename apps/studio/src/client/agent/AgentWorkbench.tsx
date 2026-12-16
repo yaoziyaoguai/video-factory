@@ -12,8 +12,15 @@ import { useComposerUploads } from "./useComposerUploads.js";
 import { hasReadableMarkdownText, MarkdownText } from "./markdown.js";
 import {
   agentStorageKey, appendNotice, clearDraft, clearReadingView, loadDraftText, loadEditableDraft, loadPanelLayout, loadReadingView, mergeArtifacts, mergeConversations, mergeLibraryPicks, mergeMaterialBatches, mergeMessages, mergeProposals, mergeRuns, mergeWorks,
-  mergeDraftFrames, runEnded, saveComposerDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
+  mergeDraftFrames, resolveTerminalRequestIds, runEnded, saveComposerDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
 } from "./workspace-state.js";
+import {
+  applyPausedReferenceToMessage,
+  formatPlaybackAnchorSummary,
+  hasDeicticHereReference,
+  type PlaybackAnchor,
+  type StageComposeAction,
+} from "./work-workbench-model.js";
 import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, moveDraftUploads, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch, type HashedUploadIntent, type PendingUploadIntent } from "./draft-uploads.js";
 import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
 import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
@@ -98,7 +105,7 @@ function flowOriginalLabels(runs: Run[], proposals: Proposal[], artifacts: Artif
       const spec = proposal?.spec.operations[index];
       if (spec) return spec.operationId === op.operationId && spec.kind === "video"
         && spec.model.providerId === "flow-browser" && spec.parameters.durationSeconds === 15;
-      const duration = op.usage?.mediaDurationMs ?? op.media?.durationMs;
+      const duration = op.media?.durationMs ?? op.usage?.mediaDurationMs;
       return op.state !== "succeeded" || (op.usage?.externalUnit === "flow_video_credits" && duration != null && Math.round(duration / 1000) === 15);
     });
     if (!originals) continue;
@@ -366,25 +373,31 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [reviewBusyKeys, setReviewBusyKeys] = useState<string[]>([]);
   const reviewInFlight = useRef(new Set<string>());
   const [reviewReceipts, setReviewReceipts] = useState<Record<string, string>>({});
+  const [playbackAnchor, setPlaybackAnchor] = useState<PlaybackAnchor | null>(null);
+  const terminalRequestIds = useMemo(
+    () => resolveTerminalRequestIds([...view.requestMessages, ...view.messages]),
+    [view.requestMessages, view.messages],
+  );
   const reviewRequests = useMemo(() => {
     const result: Record<string, "queued" | "running"> = {};
     for (const [key, requestId] of Object.entries(reviewReceipts)) {
+      if (terminalRequestIds.has(requestId)) continue;
       const message = view.requestMessages.find(item => item.role === "user" && item.requestId === requestId);
       if (!message || message.state === "queued" || message.state === "running") result[key] = message?.state === "running" ? "running" : "queued";
     }
     for (const message of view.requestMessages) if (message.role === "user" && message.reviewContext?.intent === "continue"
-      && (message.state === "queued" || message.state === "running")) {
+      && (message.state === "queued" || message.state === "running")
+      && !(message.requestId && terminalRequestIds.has(message.requestId))) {
       result[`${message.reviewContext.workId}:${message.reviewContext.groupId}`] = message.state;
     }
     return result;
-  }, [reviewReceipts, view.requestMessages]);
+  }, [reviewReceipts, view.requestMessages, terminalRequestIds]);
   useEffect(() => {
     setReviewReceipts(current => {
-      const finished = new Set(view.requestMessages.filter(message => message.state !== "queued" && message.state !== "running").map(message => message.requestId));
-      const entries = Object.entries(current).filter(([, id]) => !finished.has(id));
+      const entries = Object.entries(current).filter(([, id]) => !terminalRequestIds.has(id));
       return entries.length === Object.keys(current).length ? current : Object.fromEntries(entries);
     });
-  }, [view.requestMessages]);
+  }, [terminalRequestIds]);
   useEffect(() => {
     if (bootstrap && skillId && !bootstrap.skills.some(skill => skill.id === skillId)) {
       setSkillId(null);
@@ -590,8 +603,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (!mounted.current || reads.current.get(id) !== sequence || viewGeneration.current.token !== generation) return false;
       const known = cache.current.get(id);
       const changedMessages = snapshot.messages.items.filter(message => !known?.messages.some(old => old.id === message.id && old.revision >= message.revision));
+      const staleRunOutputArtifactIds = snapshot.runs.items.flatMap(run =>
+        run.outputRevisions
+          .filter(ref => known?.artifacts.some(head => head.id === ref.artifactId && head.revisionId !== ref.revisionId))
+          .map(ref => ref.artifactId),
+      );
       const refresh = {
-        artifacts: [...new Set([...changedArtifactIds, ...changedMessages.flatMap(message => message.references.artifacts.map(ref => ref.artifactId)), ...(resetStream ? known?.artifacts.map(item => item.id) ?? [] : [])])].filter(itemId => !snapshot.artifacts.items.some(item => item.id === itemId)),
+        artifacts: [...new Set([...changedArtifactIds, ...staleRunOutputArtifactIds, ...changedMessages.flatMap(message => message.references.artifacts.map(ref => ref.artifactId)), ...(resetStream ? known?.artifacts.map(item => item.id) ?? [] : [])])].filter(itemId => !snapshot.artifacts.items.some(item => item.id === itemId)),
         proposals: [...new Set([...changedMessages.flatMap(message => message.references.proposalIds), ...(resetStream ? known?.proposals.map(item => item.id) ?? [] : [])])].filter(itemId => !snapshot.proposals.items.some(item => item.id === itemId)),
         runs: [...new Set([...changedMessages.flatMap(message => message.references.runIds), ...(known?.runs.filter(run => resetStream || !runEnded(run.state) || (run.finance != null && run.finance.state !== "settled")).map(run => run.id) ?? [])])].filter(itemId => !snapshot.runs.items.some(item => item.id === itemId)),
       };
@@ -626,15 +644,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       // 请求状态独立于阅读窗口，切回会话重建窗口时仍保留此前的排队事实。
       const requestMessages = mergeMessages(prior.requestMessages, snapshot.messages.items.filter(message => message.requestId));
       const snapshotMessageIds = new Set(snapshot.messages.items.map(message => message.id));
+      const snapshotTerminalRequestIds = resolveTerminalRequestIds([...messages, ...requestMessages]);
       const offPageQueued = (source: readonly Message[]) => source.filter(message => message.state === "queued"
-        && !snapshotMessageIds.has(message.id)).map(message => message.id);
-      // 排队消息回到最新快照页后，已开始的单实体补读仍需等到终态。
+        && !snapshotMessageIds.has(message.id)
+        && !(message.requestId && snapshotTerminalRequestIds.has(message.requestId))).map(message => message.id);
+      // 排队消息回到最新快照页后，已开始的单实体补读仍需等到终态；对应请求已出现终态消息时立即移除残留。
       const resolvedOffPage = new Set([...messages, ...requestMessages]
-        .filter(message => message.state !== "queued" && message.state !== "running").map(message => message.id));
+        .filter(message => (message.state !== "queued" && message.state !== "running")
+          || Boolean(message.requestId && snapshotTerminalRequestIds.has(message.requestId)))
+        .map(message => message.id));
       // 锚点页先于最新快照读取，快照游标可能已越过旧请求的终态事件。
       const queuedOffPageIds = [...new Set([...prior.queuedOffPage, ...offPageQueued(prior.messages),
         ...offPageQueued(prior.requestMessages), ...offPageQueued(anchorPage?.items ?? [])])]
-        .filter(id => !resolvedOffPage.has(id));
+        .filter(messageId => !resolvedOffPage.has(messageId));
       const next: ConversationView = {
         conversation: snapshot.conversation,
         messages,
@@ -737,13 +759,31 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       const message = event.kind === "message.changed" ? entity as Message : null;
       const proposal = event.kind === "proposal.changed" ? entity as Proposal : null;
       const run = event.kind === "run.changed" ? entity as Run : null;
-      // 独立认可可只发用户消息事件，其 head 上的认可投影会变。助手引用与已见 head 指向同版时直接复用。
-      const refreshHeads = message?.references.artifacts.filter(ref => message.role !== "assistant"
-        || known.artifacts.some(head => head.id === ref.artifactId && head.revisionId !== ref.revisionId)).map(ref => ref.artifactId);
+      const work = event.kind === "work.changed" ? entity as Work : null;
+      // 独立认可可只发用户消息事件，其 head 上的认可投影会变。run.changed 产出新修订时同步刷新其 head，避免产物列表滞留旧版。
+      const refreshHeads = [...new Set([
+        ...(message?.references.artifacts.filter(ref => message.role !== "assistant"
+          || known.artifacts.some(head => head.id === ref.artifactId && head.revisionId !== ref.revisionId)).map(ref => ref.artifactId) ?? []),
+        ...(run?.outputRevisions.filter(ref => known.artifacts.some(head => head.id === ref.artifactId && head.revisionId !== ref.revisionId)).map(ref => ref.artifactId) ?? []),
+      ])];
       const refs = message || proposal || run ? await hydrateReferences(message ? [message] : [], {
         artifacts: known.artifacts, proposals: proposal ? mergeProposals(known.proposals, [proposal]) : known.proposals,
         runs: run ? mergeRuns(known.runs, [run]) : known.runs,
-      }, revisionStore.values, { artifacts: refreshHeads ?? [] }, readHead) : null;
+      }, revisionStore.values, { artifacts: refreshHeads }, readHead) : null;
+      // work.changed 发现新产物/升版 head 时只补读 head（不预读未展开作品的修订正文，且保留当前用户选择）。
+      const workArtifactIds = work
+        ? [...new Set(work.reviewGroups.flatMap(group => group.items.flatMap(item =>
+            [item.draft, item.approved, item.finalizedSource].flatMap(src => {
+              if (src?.kind !== "artifact_revision") return [];
+              const existing = known.artifacts.find(head => head.id === src.artifactId);
+              return !existing || existing.revisionId !== src.revisionId ? [src.artifactId] : [];
+            }),
+          )))]
+        : [];
+      const workDiscoveredHeads = workArtifactIds.length
+        ? (await Promise.all(workArtifactIds.map(artifactId => readHead(artifactId).catch(() => null))))
+            .filter((head): head is ArtifactHead => head !== null)
+        : [];
       const batches = event.kind === "material.changed" ? [entity as MaterialBatch] : await Promise.all(
         (message?.references.materialBatchIds ?? []).filter(batchId => !known.materialBatches.some(batch => batch.batchId === batchId)).map(agentApi.readMaterialBatch));
       if (!mounted.current || (!options?.staleGenerationAllowed && viewGeneration.current.token !== generation)) return;
@@ -762,6 +802,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         if (activeId.current === id && Object.keys(refs.errors).length) {
           setReferenceErrors(current => ({...current, ...refs.errors}));
           if (!options?.staleGenerationAllowed) scheduleSnapshot(id, message?.references.artifacts.map(ref => ref.artifactId));
+        }
+      }
+      if (workDiscoveredHeads.length) {
+        next.artifacts = mergeArtifacts(next.artifacts, workDiscoveredHeads);
+        for (const item of workDiscoveredHeads) {
+          const old = prior.artifacts.find(artifact => artifact.id === item.id);
+          if (!old || old.revisionNumber < item.revisionNumber) setNotices(current => appendNotice(current, id, item.id));
         }
       }
       if (batches.length) next.materialBatches = mergeMaterialBatches(prior.materialBatches, batches.map(batch => ({
@@ -792,21 +839,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           }
         }
         const effective = next.requestMessages.find(item => item.id === message.id);
-        if (effective?.requestId && ["completed", "failed", "stopped"].includes(effective.state) && activeId.current === id) {
-          if (streamingId.current === effective.requestId) setStreamingRequest(null);
-        }
-        if (effective?.role === "user" && effective.requestId) {
-          if (effective.state === "running") next.activeRequestId = effective.requestId;
-          if (effective.state !== "running" && effective.state !== "queued") {
-            if (next.activeRequestId === effective.requestId) next.activeRequestId = null;
-            next.queuedOffPage = prior.queuedOffPage.filter(messageId => messageId !== effective.id);
-            if (activeId.current === id) {
-              if (streamingId.current === effective.requestId) setStreamingRequest(null);
-              setDraftPanels(current => Object.fromEntries(Object.entries(current).filter(([, draft]) => draft.requestId !== effective.requestId)));
-              setContextNote(current => current?.requestId === effective.requestId ? null : current);
-              setRequestProgress(current => current?.requestId === effective.requestId ? null : current);
-            }
+        const requestAlreadyTerminal = Boolean(effective?.requestId && resolveTerminalRequestIds(next.requestMessages).has(effective.requestId));
+        if (effective?.requestId && ["completed", "failed", "stopped"].includes(effective.state)) {
+          if (next.activeRequestId === effective.requestId) next.activeRequestId = null;
+          next.queuedOffPage = prior.queuedOffPage.filter(messageId => {
+            if (messageId === effective.id) return false;
+            const queuedMsg = next.requestMessages.find(item => item.id === messageId) ?? next.messages.find(item => item.id === messageId);
+            return queuedMsg?.requestId !== effective.requestId;
+          });
+          if (activeId.current === id) {
+            if (streamingId.current === effective.requestId) setStreamingRequest(null);
+            setDraftPanels(current => Object.fromEntries(Object.entries(current).filter(([, draft]) => draft.requestId !== effective.requestId)));
+            setContextNote(current => current?.requestId === effective.requestId ? null : current);
+            setRequestProgress(current => current?.requestId === effective.requestId ? null : current);
           }
+        } else if (effective?.role === "user" && effective.requestId && effective.state === "running" && !requestAlreadyTerminal) {
+          next.activeRequestId = effective.requestId;
         }
         if (activeId.current === id && !prior.messages.some(old => old.id === message.id)) {
           // 抽屉收起或聚焦审片期间的新回复点亮未读：不受钉底滚动影响（隐藏面板恒钉底）。
@@ -886,7 +934,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setView(conversationId ? cache.current.get(conversationId) ?? EMPTY_VIEW : EMPTY_VIEW);
     openIntent.current++;
     userArtifactOpens.current = 0;
-    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setFinishedVideoFeedback(null); setStreamingRequest(null); setStreamCursor(null);
+    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setFinishedVideoFeedback(null); setPlaybackAnchor(null); setStreamingRequest(null); setStreamCursor(null);
     setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setReviewReceipts({}); setConnectionState(""); setStreamDisconnected(false);
     const navigation = draftNavigation.current;
     draftNavigation.current = null;
@@ -1531,7 +1579,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (intent.uploadId && conversationId) agentApi.cancelUploadSession(conversationId, intent.uploadId);
   };
   const updateDraftText = (text: string) => updateDraft({ text }, false);
-  const unbindTarget = () => updateDraft({ targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null });
+  const unbindTarget = () => updateDraft({ targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null });
   const removeLibrarySelection = (index: number) => updateDraft({ librarySelections: currentDraft.librarySelections?.filter((_, i) => i !== index) ?? [] });
   // §11.7 来源9：库选材并入当前会话草稿后回该会话；无当前会话时并入“新对话”草稿
   // （下一条消息发送时沿用现有建会话流程携带），不猜最近会话、不导航到来源对话。
@@ -1540,7 +1588,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     updateDraft(draft => ({ librarySelections: mergeLibraryPicks(draft.librarySelections, picks) }));
     setPage("chat");
   };
-  const bindTarget = (artifact: ArtifactHead) => updateDraft({ targetArtifactId: artifact.id, targetRevisionId: selection?.revisionId ?? artifact.revisionId, targetWorkId: null, targetSegment: null, proposalId: null, proposalDigest: null });
+  const bindTarget = (artifact: ArtifactHead) => updateDraft({ targetArtifactId: artifact.id, targetRevisionId: selection?.revisionId ?? artifact.revisionId, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null, proposalId: null, proposalDigest: null });
   const defaultTextModel = bootstrap?.models.find(entry => entry.kind === "text" && entry.isDefault);
   const canSend = defaultTextModel?.availability === "configured";
   // 仅聊天输入允许沿用会话选择或直接点名，实际使用哪个模型由服务端决定。
@@ -1569,7 +1617,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     && ["开始制作", "按这份开始", "确认制作"].includes(currentDraft.text.normalize("NFKC").trim().replace(/[。.]$/, "")));
   const replyToProposal = (proposal: Proposal) => {
     setSkillId(null);
-    updateDraft({ proposalId: proposal.id, proposalDigest: proposal.digest, targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null });
+    updateDraft({ proposalId: proposal.id, proposalDigest: proposal.digest, targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null });
   };
   const acceptProposal = async (proposal: Proposal) => {
     if (acceptanceInFlight.current.has(proposal.id)) return;
@@ -1788,9 +1836,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     // 用户提交瞬间预热审阅舞台与 review-workspace.css，不阻塞首屏 /agent 打开，但在首个交付前就绪。
     preloadWorkStageSurface();
     const activeMessage = view.messages.find(message => message.role === "user" && message.requestId === view.activeRequestId);
-    const target = draft.targetArtifactId && draft.targetRevisionId
+    const pausedAnchor = playbackAnchor?.explicitlyPaused ? playbackAnchor : null;
+    const applyPausedHere = !reusing && mode === "new" && pausedAnchor !== null && draft.targetTimeSec == null && hasDeicticHereReference(draft.text);
+    const baseTarget = draft.targetArtifactId && draft.targetRevisionId
       ? { artifactId: draft.targetArtifactId, revisionId: draft.targetRevisionId, workId: draft.targetWorkId ?? null, ...(draft.targetSegment ? { segment: draft.targetSegment } : {}) }
       : null;
+    const anchorHead = pausedAnchor ? view.artifacts.find(artifact => artifact.id === pausedAnchor.artifactId) : undefined;
+    const anchorStillHead = Boolean(pausedAnchor?.isCurrentDraft && (!anchorHead || anchorHead.revisionId === pausedAnchor.revisionId));
+    const target = baseTarget ?? (applyPausedHere && pausedAnchor && anchorStillHead
+      ? { artifactId: pausedAnchor.artifactId, revisionId: pausedAnchor.revisionId, workId: pausedAnchor.workId }
+      : null);
+    const submittedText = applyPausedHere && pausedAnchor
+      ? applyPausedReferenceToMessage(draft.text, pausedAnchor)
+      : draft.text.trim();
     if (!reusing && mode === "new" && target) {
       const head = view.artifacts.find(artifact => artifact.id === target.artifactId);
       if (head && head.revisionId !== target.revisionId) {
@@ -1801,7 +1859,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       setActionError("这份草稿针对另一份产物，请正常发送为新请求，或先清除修改目标。"); setSendingNow(false); return;
     }
     let command: MessageInput = previous?.command ?? {
-      ...messageInput(draft.text.trim(), mode === "steer" ? activeMessage?.target ?? null : target),
+      ...messageInput(submittedText, mode === "steer" ? activeMessage?.target ?? null : target),
       proposalRef: draft.proposalId && draft.proposalDigest ? { proposalId: draft.proposalId, digest: draft.proposalDigest } : null,
       // G4-2：作品库选材只随 new 请求携带（steer 是对在途请求的补充说明）；重试沿用原命令。
       ...(mode === "new" && draft.librarySelections?.length ? { librarySelections: draft.librarySelections.map(pick => pick.selection) } : {}),
@@ -1905,7 +1963,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         if (reusing && command.mode === "new" && saved?.draftSendId !== undefined) return current;
         // 首次干预可继承正在执行的目标；旧格式重试只能依据原 command。
         const submittedTarget = reusing ? command.target : target;
-        if (pending?.text.trim() !== command.text
+        if ((pending?.text.trim() !== command.text && pending?.text.trim() !== draft.text.trim())
           || pending.targetArtifactId !== (submittedTarget?.artifactId ?? null)
           || pending.targetRevisionId !== (submittedTarget?.revisionId ?? null)
           || (pending.targetWorkId ?? null) !== (submittedTarget?.workId ?? null)
@@ -1915,7 +1973,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           || JSON.stringify(pending.librarySelections ?? []) !== JSON.stringify(draft.librarySelections ?? [])) return current;
         // 上传选择分开消费；steer 只发文本，不修改下一条消息的附件或库选材。
         const keepPicks = command.mode === "new" ? [] : pending.librarySelections ?? [];
-        const reset: DraftState = { text: "", targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, librarySelections: keepPicks };
+        const reset: DraftState = { text: "", targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null, librarySelections: keepPicks };
         cancelDraftSave(id);
         if (saved && saved.text !== storedTextAtSubmit && saved.text.trim() !== command.text) return { ...current, [id]: saved };
         if (keepPicks.length || readDraftUploads(id)?.length) saveComposerDraft(id, reset, storageOwner); else clearDraft(id, storageOwner);
@@ -2587,8 +2645,29 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onRetryTurn: (requestId: string | null) => void messageCallbacks.current.retryFailedTurn(requestId),
   }), []);
   const canRetryTurn = canSend && !sendingNow && !view.activeRequestId;
-  const historyRows = useMemo(() => sortedMessages.map(message => <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>),
-    [sortedMessages, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
+  // 同一提案在原提案消息与受理通知中重复引用时，只在首条消息展开完整提案卡，后续引用显示单行关联条。
+  const primaryProposalMessageById = useMemo(() => {
+    const firstByProposal = new Map<string, string>();
+    for (const message of sortedMessages) {
+      for (const proposalId of message.references.proposalIds) {
+        if (!firstByProposal.has(proposalId)) firstByProposal.set(proposalId, message.id);
+      }
+    }
+    return firstByProposal;
+  }, [sortedMessages]);
+  const historyRows = useMemo(() => sortedMessages.map(message => {
+    const collapsedProposalKey = message.references.proposalIds.length
+      ? [...new Set(message.references.proposalIds)].filter(id => primaryProposalMessageById.get(id) !== message.id).join(",")
+      : "";
+    const requestEnded = Boolean(
+      message.role === "user"
+      && (message.state === "queued" || message.state === "running")
+      && message.requestId
+      && terminalRequestIds.has(message.requestId),
+    );
+    return <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
+  }),
+    [sortedMessages, primaryProposalMessageById, terminalRequestIds, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
@@ -2711,7 +2790,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     : reviewBusyKeys.some(key => (selectedWorkId && key.startsWith(`${selectedWorkId}:`)) || (openArtifactHead && key === `standalone:${openArtifactHead.id}`))
       ? "正在提交审阅操作" : null;
   const progressCard = (compact = false) => <TaskProgress submission={submission} activeRequestId={view.activeRequestId} messages={view.requestMessages} progress={requestProgress} runs={activeRuns} editStatus={editSession.statusLabel} editEntries={editSession.taskEntries}
-    contextStatus={contextNote} works={view.works} disconnected={streamDisconnected} compact={compact} showIdle={workMode && !!view.conversation.id} onStop={stopActive} onOpenRun={runId => void openRun(runId)} onOpenWork={selectWork}
+    contextStatus={contextNote} works={view.works} artifacts={view.artifacts} revisions={revisionCache} disconnected={streamDisconnected} compact={compact} showIdle={workMode && !!view.conversation.id} onStop={stopActive} onOpenRun={runId => void openRun(runId)} onOpenWork={selectWork} onOpenArtifact={openArtifact}
     onOpenEdit={target => {
       const targetJob = target?.jobId
         ? editSession.jobs.find(item => item.id === target.jobId)
@@ -2739,7 +2818,36 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   // DECISION-01：舞台「在对话中改这版」把当前稿绑进聊天草稿（含作品与片段上下文）。
   // 只预填目标、绝不代发：舞台备忘草稿与聊天文字都留给用户自己决定是否发送。
   const bindStageTarget = (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => {
-    updateDraft({ targetArtifactId: target.artifactId, targetRevisionId: target.revisionId, targetWorkId: target.workId, targetSegment: target.segment ?? null, proposalId: null, proposalDigest: null });
+    updateDraft({ targetArtifactId: target.artifactId, targetRevisionId: target.revisionId, targetWorkId: target.workId, targetSegment: target.segment ?? null, targetLabel: null, targetTimeSec: null, proposalId: null, proposalDigest: null });
+    showChat();
+    if (!compactWork) composerInput.current?.focus();
+  };
+  // 舞台与作品总览自然操作（换/补一镜、换素材、按原目标剪合、局部修改、恢复旧版）：
+  // 仅写入可编辑聊天草稿（带准确引用与时点），绝不自动发送、绝不触发任何扣费。
+  const composeFromStage = (action: StageComposeAction) => {
+    updateDraft(draft => {
+      const existing = draft.text.trim();
+      const isPreviousAutoStub = Boolean(
+        draft.targetLabel
+        && /^(?:修改|局部修改|基于)「[^」]+」[^：]*：$/.test(existing),
+      );
+      const nextText = !existing || isPreviousAutoStub
+        ? action.text
+        : existing.includes(action.text)
+          ? draft.text
+          : `${draft.text}\n${action.text}`;
+      return {
+        text: nextText,
+        targetArtifactId: action.target?.artifactId ?? null,
+        targetRevisionId: action.target?.revisionId ?? null,
+        targetWorkId: action.target?.workId ?? null,
+        targetSegment: action.target?.segment ?? null,
+        targetLabel: action.targetLabel ?? null,
+        targetTimeSec: action.targetTimeSec ?? null,
+        proposalId: null,
+        proposalDigest: null,
+      };
+    });
     showChat();
     if (!compactWork) composerInput.current?.focus();
   };
@@ -2957,7 +3065,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {skillMutation && canManage ? <p className="agent-config-note" role="status">Skill 目录正在更新，聊天草稿已保留。<button type="button" className="agent-text-link" onClick={() => setPage("skills")}>查看进度</button></p> : null}
               {!transition && <>
               {currentDraft.proposalId ? <div className="agent-target-chip"><span>回复《{replyProposal?.spec.title ?? "已选提案"}》 · {replyProposal?.blockingRun ? `可继续讨论，等「${replyProposal.blockingRun.title}」结束后再确认` : "制作请发送「确认制作」，也可继续讨论"}</span><button type="button" onClick={() => updateDraft({ proposalId: null, proposalDigest: null })} aria-label="清除提案引用"><X /></button></div> : null}
-              {currentDraft.targetArtifactId ? <div className="agent-target-chip">针对：{targetWorkTitle ? `${targetWorkTitle} · ` : ""}{view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}{currentDraft.targetSegment ? " · 片段" : ""}<button type="button" onClick={unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
+              {currentDraft.targetArtifactId || currentDraft.targetLabel ? <div className="agent-target-chip"><span>针对：{currentDraft.targetLabel ?? `${targetWorkTitle ? `${targetWorkTitle} · ` : ""}${view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}${currentDraft.targetSegment ? " · 片段" : ""}`}</span><button type="button" onClick={unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
+              {playbackAnchor?.explicitlyPaused && !(currentDraft.targetArtifactId || currentDraft.targetLabel) && !currentDraft.text.includes("[定位引用：") ? <div className="agent-paused-anchor-chip" data-testid="paused-anchor-chip">
+                <span>暂停位置：{formatPlaybackAnchorSummary(playbackAnchor)}{hasDeicticHereReference(currentDraft.text) ? " · 发送自动附带" : ""}</span>
+                <button type="button" onClick={() => updateDraft(draft => ({
+                  text: applyPausedReferenceToMessage(draft.text || "这里需要调整：", playbackAnchor),
+                }))}>引用</button>
+                <button type="button" onClick={() => setPlaybackAnchor(null)} aria-label="清除暂停定位"><X /></button>
+              </div> : null}
               {currentDraft.librarySelections?.length ? <div className="agent-library-chips">
                 {currentDraft.librarySelections.map((pick, index) => <span className="agent-library-chip" key={index}>作品库 · {pick.label}<button type="button" onClick={() => removeLibrarySelection(index)} aria-label={`移除 ${pick.label}`}><X /></button></span>)}
               </div> : null}
@@ -3112,6 +3227,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               runCursor={view.runCursor}
               workCursor={view.workCursor}
               activeRequestId={view.activeRequestId}
+              activeWorkId={activeWorkId}
+              requestProgress={requestProgress}
               activeWork={activeWork}
               selectedRun={selectedRun}
               inspectedRun={inspectedRun}
@@ -3190,6 +3307,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onContinueEditModify={job => void continueEditModify(job)}
               onOpenFinishedRecut={job => void openFinishedRecut(job)}
               autoExpandRemixRevisionId={autoExpandRemixRevisionId}
+              onComposeAction={composeFromStage}
+              onPlaybackAnchorChange={setPlaybackAnchor}
             /></Suspense> : <>
               <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{focusButton}</div>
               <div className="agent-workspace-scroll">{emptyStage}</div>
@@ -3217,7 +3336,7 @@ function formatConversationTime(iso: string): string {
 
 type MessageRowProps = {
   originalLabels?: ReadonlyMap<string, string>;
-  works: Work[]; message: Message; anchored?: boolean; onOpenArtifact: (artifactId: string, revisionId: string) => void; artifacts: ArtifactHead[];
+  works: Work[]; message: Message; anchored?: boolean; collapsedProposalKey?: string; requestEnded?: boolean; onOpenArtifact: (artifactId: string, revisionId: string) => void; artifacts: ArtifactHead[];
   proposals: Proposal[]; runs: Run[]; onOpenRun: (runId: string) => void; onOpenBatch: (batchId: string) => void; materialBatches: MaterialBatchIndexItem[];
   budgetRemaining?: number | null | undefined;
   poolModels?: Bootstrap["models"] | undefined;
@@ -3258,7 +3377,7 @@ function messageRowSignature({ works, message, artifacts, runs, materialBatches,
 }
 
 function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): boolean {
-  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.canRetryTurn !== next.canRetryTurn) return false;
+  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.collapsedProposalKey !== next.collapsedProposalKey || prev.requestEnded !== next.requestEnded || prev.canRetryTurn !== next.canRetryTurn) return false;
   // 回调经 messageActions 的 ref 转发是稳定引用，出现新引用即视为行为变化。
   if (prev.onOpenArtifact !== next.onOpenArtifact || prev.onOpenRun !== next.onOpenRun || prev.onOpenBatch !== next.onOpenBatch
     || prev.onAccept !== next.onAccept || prev.onRebind !== next.onRebind || prev.onOpenModelsSettings !== next.onOpenModelsSettings
@@ -3270,8 +3389,9 @@ function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): 
   return messageRowSignature(prev) === messageRowSignature(next);
 }
 
-export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, canRetryTurn, onRetryTurn, anchored, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
+export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, canRetryTurn, onRetryTurn, anchored, collapsedProposalKey = "", requestEnded = false, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
   const isUser = message.role === "user", notice = message.role === "system_notice";
+  const collapsedProposals = collapsedProposalKey ? new Set(collapsedProposalKey.split(",")) : null;
   const isTurnFailureNotice = notice && (
     message.text.startsWith("本回合执行失败")
     || message.text.startsWith("文本模型请求超时")
@@ -3302,7 +3422,7 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
       {message.librarySelections.length ? <div className="agent-library-chips">
         {message.librarySelections.map((selection, index) => <span className="agent-library-chip" key={index}>作品库 · {selection.source.kind === "project_file" ? selection.source.relativePath : selection.source.kind === "finalized_video" ? "定稿成片" : "素材"}</span>)}
       </div> : null}
-      {message.state !== "completed" ? <span className="agent-message-state">{{ queued: "已排队", running: "处理中", failed: "未完成", stopped: "已停止" }[message.state]}</span> : null}
+      {message.state !== "completed" && !requestEnded ? <span className="agent-message-state">{{ queued: "已排队", running: "处理中", failed: "未完成", stopped: "已停止" }[message.state]}</span> : null}
       <div className="agent-references">{message.references.artifacts.map(reference => {
         const artifact = artifacts.find(item => item.id === reference.artifactId);
         const revision = revisions[`${reference.artifactId}:${reference.revisionId}`];
@@ -3321,9 +3441,22 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
           <span><strong>{batch?.query.query || "素材搜索"}</strong><small>{batch ? `素材批次 · ${batch.resultCount} 项` : "素材批次"}</small></span><ChevronRight />
         </button>;
       })}</div>
-      {message.references.proposalIds.map(id => {
+      {[...new Set(message.references.proposalIds)].map(id => {
         const proposal = proposals.find(item => item.id === id);
-        return proposal ? <Suspense key={id} fallback={<span role="status">{proposal.acceptanceBlocker ? proposal.acceptanceBlocker.message : "正在加载制作提案…"}</span>}><ProposalCard budgetRemaining={budgetRemaining} poolModels={poolModels} onRebind={onRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAccept} onReply={onReply} busy={accepting.includes(id)} rebinding={rebindingIds?.includes(id) ?? false} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} /></Suspense> : unavailable(`proposal:${id}`, "制作提案");
+        if (collapsedProposals?.has(id)) {
+          if (!proposal) return null;
+          const stateText = { ready: "待确认", accepted: "已受理", stale: "需重新准备", expired: "已过期" }[proposal.state];
+          return <div className="agent-proposal-ref-pill" key={id} data-proposal-ref={id}>
+            <span>关联提案：<strong>{proposal.spec.title}</strong> · {stateText}</span>
+            <button type="button" onClick={() => {
+              document.querySelector<HTMLElement>(`[data-proposal-primary="${CSS.escape(id)}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }}>定位原提案</button>
+            {proposal.acceptedRunId && !message.references.runIds.includes(proposal.acceptedRunId)
+              ? <button type="button" onClick={() => onOpenRun(proposal.acceptedRunId!)}>查看制作记录</button>
+              : null}
+          </div>;
+        }
+        return proposal ? <div key={id} data-proposal-primary={id}><Suspense fallback={<span role="status">{proposal.acceptanceBlocker ? proposal.acceptanceBlocker.message : "正在加载制作提案…"}</span>}><ProposalCard budgetRemaining={budgetRemaining} poolModels={poolModels} onRebind={onRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAccept} onReply={onReply} busy={accepting.includes(id)} rebinding={rebindingIds?.includes(id) ?? false} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} /></Suspense></div> : unavailable(`proposal:${id}`, "制作提案");
       })}
     </div>
   </div>;

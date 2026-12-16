@@ -1,0 +1,1821 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type FauxResponseStep, type TranscriptContext } from "@earendil-works/pi-ai";
+import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
+import { RealMediaGateway } from "../src/server/agent/ark-media.js";
+import {
+  detectFullFilmDelegation,
+  isContinuationCancelOrDefer,
+  isPureStatusInquiry,
+} from "../src/server/agent/director/delegation-intent.js";
+import {
+  CONTINUATION_ACTIVE_TOOLS,
+  getContinuationForProposal,
+  getContinuationForRun,
+} from "../src/server/agent/director/continuation.js";
+import { CreativeRunner, CREATIVE_TOOL_NAMES } from "../src/server/agent/creative-runner.js";
+import { BusinessTools } from "../src/server/agent/pi-tools.js";
+import { PiRuntimeHost } from "../src/server/agent/pi-runtime.js";
+import { EditService } from "../src/server/agent/edit-service.js";
+import { EventHub } from "../src/server/agent/event-log.js";
+import { AgentError, AgentToolError } from "../src/server/agent/errors.js";
+import type { RequestContext } from "../src/shared/agent/ports.js";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { hasExplicitFlowEditInstruction } from "../src/server/agent/flow-edit-intent.js";
+import {
+  FlowMediaPort,
+  flowQuoteInputDigest,
+  type FlowBrowserClient,
+  type FlowCreateTaskRequest,
+  type FlowQuoteRequest,
+} from "../src/server/agent/flow-browser-media.js";
+import { LocalRenderPort } from "../src/server/agent/local-render.js";
+import {
+  FLOW_VIDEO_BASE_URL,
+  flowVideoBinding,
+  flowVideoCatalogEntry,
+  flowVideoProfile,
+  mixedRenderCatalogEntry,
+} from "../src/server/agent/media-config.js";
+import { probeVideoFile } from "../src/server/agent/media-probe.js";
+import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
+import { finalVideoTarget, seedConfirmedWork } from "./helpers/creative-work-fixture.js";
+
+const asJsonArgs = <T,>(value: T): Record<string, never> => JSON.parse(JSON.stringify(value)) as Record<string, never>;
+
+const exec = promisify(execFile);
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+const flowProfile = flowVideoProfile("omni-flash-1.2", FLOW_VIDEO_BASE_URL)!;
+const flowModel = flowVideoBinding(flowProfile, "test-flow");
+const ownerId = "local-owner";
+
+let seq = 0;
+const cmd = () => `cmd-dir-${++seq}`;
+const msgInput = (text: string, overrides: Record<string, unknown> = {}) => ({
+  commandId: cmd(),
+  text,
+  target: null,
+  skillId: null,
+  proposalRef: null,
+  mode: "new" as const,
+  steerRequestId: null,
+  ...overrides,
+});
+
+function parseFrameState(ctx: TranscriptContext): Record<string, unknown> | null {
+  for (let i = ctx.messages.length - 1; i >= 0; i--) {
+    const msg = ctx.messages[i]!;
+    if (msg.role !== "system") continue;
+    const text = typeof msg.content === "string"
+      ? msg.content
+      : Array.isArray(msg.content)
+        ? msg.content.flatMap(b => (typeof b === "object" && b !== null && "text" in b ? [String((b as { text: unknown }).text)] : [])).join("")
+        : "";
+    const line = text.split("\n").find(item => item.startsWith("[frame-current-state]"));
+    if (line) return JSON.parse(line.slice("[frame-current-state]".length)) as Record<string, unknown>;
+  }
+  return null;
+}
+
+async function waitIdle(runtime: AgentRuntime, conversationId: string): Promise<void> {
+  for (let i = 0; i < 600; i++) {
+    const pending = runtime.database.prepare(
+      "SELECT COUNT(*) FROM requests WHERE conversation_id = ? AND state IN ('queued','running')",
+    ).pluck().get(conversationId) as number;
+    if (pending === 0) return;
+    await sleep(10);
+  }
+  throw new Error(`conversation ${conversationId} did not become idle`);
+}
+
+function createMockFlowClient(dir: string) {
+  const quotes: FlowQuoteRequest[] = [];
+  const creates: FlowCreateTaskRequest[] = [];
+  const queries: string[] = [];
+  const downloads: string[] = [];
+  const client: FlowBrowserClient = {
+    async quote(req) {
+      const n = quotes.push(req);
+      return {
+        channel: req.channel,
+        quoteId: `quote-${n}`,
+        credits: 60,
+        maxCredits: 60,
+        unit: "flow_video_credits",
+        outputCount: 1,
+        inputDigest: flowQuoteInputDigest(req),
+      };
+    },
+    async createTask(req) {
+      creates.push(req);
+      return { attemptId: req.attemptId, taskId: req.attemptId, channel: req.channel, unit: req.unit, state: "submitted" };
+    },
+    async getTask(attemptId) {
+      queries.push(attemptId);
+      return { attemptId, taskId: attemptId, channel: "flow_video", unit: "flow_video_credits", state: "succeeded" };
+    },
+    async cancelTask(attemptId) {
+      return { attemptId, taskId: attemptId, channel: "flow_video", unit: "flow_video_credits", state: "cancelled" };
+    },
+    async downloadMedia(attemptId) {
+      downloads.push(attemptId);
+      const index = creates.findIndex(req => req.attemptId === attemptId);
+      const finalFile = path.join(dir, `flow-clip-${index}-${downloads.length}.mp4`);
+      const color = index % 2 === 0 ? "red" : "blue";
+      const freq = index % 2 === 0 ? 440 : 880;
+      await exec("ffmpeg", [
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", `color=c=${color}:s=1280x720:r=24:d=15`,
+        "-f", "lavfi", "-i", `sine=frequency=${freq}:duration=15`,
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", finalFile,
+      ]);
+      const bytes = await readFile(finalFile);
+      return {
+        finalFile,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        contentType: "video/mp4",
+        sizeBytes: bytes.length,
+      };
+    },
+  };
+  return { client, quotes, creates, queries, downloads };
+}
+
+async function openDirectorRuntime(
+  dataDir: string,
+  client: FlowBrowserClient,
+  clock: () => string,
+  fauxResponses?: FauxResponseStep[],
+): Promise<AgentRuntime> {
+  const workRoot = path.join(dataDir, "worker");
+  const catalog = () => ({
+    "video:omni-flash-1.2": flowVideoCatalogEntry(flowProfile, flowModel),
+    "render:mixed_concat": mixedRenderCatalogEntry(),
+  });
+  return createAgentRuntime({
+    dataDir,
+    skillsRoot: defaultSkillsRoot,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [{
+      binding: {
+        providerId: FAUX_PROVIDER,
+        modelId: FAUX_TEXT_MODEL,
+        connectionId: "offline-fixture",
+        configurationRevisionId: "director-test",
+      },
+      name: "Faux Text",
+      kind: "text",
+      features: ["chat", "tools"],
+      availability: "configured",
+      verificationNote: "fixture",
+      isDefault: true,
+    }],
+    defaultModelId: FAUX_TEXT_MODEL,
+    clock,
+    media: {
+      autoStart: false,
+      factory: (db, blobs) => {
+        const flow = new FlowMediaPort(db, blobs, clock, {
+          client,
+          workRoot,
+          resolveVideo: () => ({ profile: flowProfile }),
+          resolveMusic: () => null,
+        });
+        const localRender = new LocalRenderPort(db, blobs, clock, { workRoot });
+        const port = new RealMediaGateway(localRender, { resolveProviderPort: () => flow, clock });
+        return {
+          port,
+          catalog,
+          models: () => [{
+            binding: flowModel,
+            kind: "video",
+            name: "Google Flow Omni Flash 1.2",
+            features: ["t2v"],
+            availability: "configured",
+            verificationNote: "mock flow",
+            isDefault: true,
+          }],
+          flowClient: client,
+        };
+      },
+    },
+    onHostReady: host => {
+      if (fauxResponses && host.faux) host.faux.setResponses(fauxResponses);
+    },
+  });
+}
+
+// —— 1. 完整成片委托意图与护栏（含主控首轮 8 条黑盒用例 + 后期 patch 意图） ——
+
+test("detectFullFilmDelegation 放行自然完整成片委托并严拦历史对比/延后/普通Flow/疑问/条件", () => {
+  const positives = [
+    "帮我做一条完整的宣传片，配音字幕音乐你都搞定",
+    "给我做一条 90 秒的企业宣传片，素材来源你自己考虑。最后我要一条完整的高清视频。",
+    "用 Flow 做20秒，出好后直接帮我合并成片，不用等我",
+    "用Flow，全权委托你做成一条20秒的成片",
+    "素材我上传了，剪辑配音渲染都交给你，直接给我成片",
+    "请你把视频从生成到剪辑全部搞定，最后给我完整视频",
+    "只用免费素材，直接做完整成片，配音、字幕、音乐你来选，全权交给你",
+    "全权委托你用Flow做一条20秒横屏完整成片，出片后自动接续本地合并交付",
+    "全权委托你用 Flow 做一条 10 秒的完整横屏成片。傍晚，一辆红色缆车缓缓穿过弥漫薄雾的松林，镜头平稳跟随，无人、无字，保留环境声。原片生成后直接帮我剪到 10 秒给我看，不用等我。",
+    "做个15秒的完整成片吧，生成和剪辑都由你来，先用现有素材",
+    "就按刚才的脚本，出好原片后直接帮我合并到20秒，不用等我",
+    "I fully delegate the complete final film to you; once clips finish automatically assemble and deliver the final cut.",
+  ];
+  for (const text of positives) {
+    const verdict = detectFullFilmDelegation(text);
+    assert.equal(verdict.delegated, true, `expected delegated=true for: ${text} (reason=${verdict.reason})`);
+  }
+  assert.equal(detectFullFilmDelegation("给我做一条 90 秒的企业宣传片，素材来源你自己考虑。最后我要一条完整的高清视频。").targetDurationSeconds, 90);
+  assert.equal(detectFullFilmDelegation("用 Flow 做20秒，出好后直接帮我合并成片，不用等我").targetDurationSeconds, 20);
+  assert.equal(
+    detectFullFilmDelegation("全权委托你用 Flow 做一条 10 秒的完整横屏成片。傍晚，一辆红色缆车缓缓穿过弥漫薄雾的松林，镜头平稳跟随，无人、无字，保留环境声。原片生成后直接帮我剪到 10 秒给我看，不用等我。").targetDurationSeconds,
+    10,
+  );
+  assert.equal(detectFullFilmDelegation("做个15秒的完整成片吧，生成和剪辑都由你来，先用现有素材").targetDurationSeconds, 15);
+  assert.equal(detectFullFilmDelegation("就按刚才的脚本，出好原片后直接帮我合并到20秒，不用等我").targetDurationSeconds, 20);
+
+  const negatives = [
+    // 主控首轮/V2点名的高危误放句：历史对比、延后暂缓、明确禁止自动剪辑
+    "上次全权委托你做成片，这次只要两段原片",
+    "先别着急剪，之后全权交给你做成片",
+    "不允许自动剪辑或合并，其他都交给你，最终给我完整成片",
+    // 前置审批/待审阅门禁（通用拦截确认/过目/审核再继续）
+    "全权交给你制作完整成片。提示：先给我镜头列表，确认再继续",
+    "全权委托你做完整成片，审核通过才继续下一步",
+    "全权交给你做成片，但每步都要先核对再推进",
+    // 普通 20s / 5s Flow 原片请求（保持既有先交原片规则）
+    "做20秒Flow横屏，晨光下的海湾一艘红帆船向右驶去",
+    "就按刚才的脚本做20秒",
+    "做5秒Flow竖屏，晨光下的海湾剪成5秒。",
+    "帮我用 Flow 生成两条15秒原片",
+    "出好原片后先发我看下，确认再合并到20秒",
+    // 疑问、条件、延后、取消、转述、引文、先小样
+    "如果我全权委托，出片后会自动剪成完整成片吗？",
+    "生成完会自动合并成完整成片吗",
+    "如果第一镜满意就自动合并成20秒完整成片",
+    "先生成两条15秒原片，之后再合并成片",
+    "先出个小样看看，没问题再做成完整成片",
+    "不要自动接续，出片后等我确认",
+    "他说上次全权委托做成完整成片",
+    "文档里写着「全权委托自动剪成完整成片」",
+    "帮我写一份全权委托做成完整成片的方案",
+    "看看进度，先别剪",
+  ];
+  for (const text of negatives) {
+    const verdict = detectFullFilmDelegation(text);
+    assert.equal(verdict.delegated, false, `expected delegated=false for: ${text}`);
+  }
+
+  assert.equal(isContinuationCancelOrDefer("先别着急剪，等我看完原片"), true);
+  assert.equal(isContinuationCancelOrDefer("取消自动接续"), true);
+  assert.equal(isContinuationCancelOrDefer("不用等我，直接合并成片"), false);
+  assert.equal(isPureStatusInquiry("看看进度"), true);
+  assert.equal(isPureStatusInquiry("原片好了吗？"), true);
+  assert.equal(isPureStatusInquiry("看看进度，先别剪"), false);
+  assert.equal(isPureStatusInquiry("改成10秒竖屏"), false);
+});
+
+test("hasExplicitFlowEditInstruction 放行带标题/英文素材名/换镜自然语句与后期 patch，严拦建议/未授权/等确认", () => {
+  for (const text of [
+    "请现在把这条 Flow 咖啡原片和已采用的 Coffee Cup 图剪辑合并成 12 秒，1.5 秒处接入 voice.mp3 旁白，配乐用 daybreak.wav，片头加一张“晨间咖啡”的字卡，给我审片。",
+    "把这些合并成片",
+    "用第一条原片替换第2镜，保留对白",
+    "这里改成刚才生成的那个镜头，保留配音和音乐",
+    "请按原目标剪辑合并「海湾红帆」（引用：原片 1 v1、原片 2 v1）",
+    "把第2镜画面换成这张图，保留原声",
+    "第2镜画面换成这段新素材",
+    "换背景音乐为这首纯音乐",
+    "加上字幕和字卡",
+    "把背景音乐去掉",
+    "调低背景音乐音量",
+    "Replace shot 2 visuals with this clip and keep original audio",
+  ]) {
+    assert.equal(hasExplicitFlowEditInstruction(text), true, `expected true for edit/patch: ${text}`);
+  }
+  for (const text of [
+    "先给建议",
+    "还没让你剪",
+    "等确认",
+    "等我确认后再合并",
+    "请按原目标剪辑合并「海湾红帆」（引用：原片 1 v1），先给出剪辑方案与费用/耗时说明，确认后再开始渲染：",
+    "先别把这里改成刚才生成的那个镜头",
+    "不要替换第2镜",
+    "用第一条原片替换第2镜怎么样？",
+    "能把第2镜画面换成这张图吗？",
+    "先别换背景音乐，等我看完",
+    "全权委托你用Flow做一条20秒完整成片",
+    "上次全权委托你做成片，这次只要两段原片",
+  ]) {
+    assert.equal(hasExplicitFlowEditInstruction(text), false, `expected false for: ${text}`);
+  }
+});
+
+// —— 2. 端到端主动接续闭环（真实 Pi + Flow 20s 分单 + 获授权运行 + 幂等唤醒 + 本地免费 FFmpeg 混剪交付） ——
+
+test("明确完整成片委托：Flow 20s 确认出片后幂等唤醒 Pi，从 read_run 本地免费混剪交付且不伪造用户发言或新增费用", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-cont-e2e-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-15T10:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  let workId = "";
+  let triggerRunId = "";
+  let continuationTurnCount = 0;
+  let capturedForbiddenErrors: string[] = [];
+
+  const runtime = await openDirectorRuntime(dir, mock.client, clock, [
+    // 回合 1：先 start_work
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "海湾红帆成片" })]),
+    // 回合 1：再 prepare_production（Flow 20s 纯原片提案，不带 render）
+    ctx => {
+      const state = parseFrameState(ctx)!;
+      const works = state.works as { id: string }[];
+      workId = works[0]!.id;
+      return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId,
+          title: "海湾红帆 20 秒",
+          purpose: "draft",
+          scope: "按全权委托生成两段海湾原片",
+          inputSources: [],
+          reviewInputs: [],
+          outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "video",
+            outputSlot: "final",
+            kind: "video",
+            model: flowModel,
+            modelSource: "user_named",
+            inputs: [{ kind: "text", text: "晨光海湾白船红帆向右航行。\n镜头1：从码头滑出。\n镜头2：掠过灯塔。" }],
+            parameters: { durationSeconds: 20, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "video", outputSlot: "final" },
+        },
+      }))]);
+    },
+    () => fauxAssistantMessage("已准备好 20 秒 Flow 提案，请确认制作。"),
+
+    // 回合 2（自动接续唤醒）：验证收到 activeContinuation，先 read_run，再尝试违规工具被硬拦，最后用 edit_video direct 本地免费混剪交付
+    ctx => {
+      continuationTurnCount += 1;
+      const state = parseFrameState(ctx)!;
+      const cont = state.activeContinuation as { workId: string; triggerRunId: string; proposalId: string } | undefined;
+      assert.ok(cont, "接续回合必须注入 activeContinuation");
+      assert.equal(cont.workId, workId);
+      assert.equal(cont.triggerRunId, triggerRunId);
+      return fauxAssistantMessage([
+        fauxToolCall("read_run", { runId: cont.triggerRunId }),
+        // 故意尝试违规调用付费提案、伪造确认与 patch：服务端必须全部硬拦！
+        fauxToolCall("prepare_production", asJsonArgs({
+          spec: {
+            workId,
+            title: "不应再付费",
+            purpose: "draft",
+            scope: "违规重发",
+            inputSources: [],
+            reviewInputs: [],
+            outputTarget: finalVideoTarget(),
+            maxSpend: { currency: "CNY", amountMinor: 0 },
+            operations: [{
+              operationId: "v", outputSlot: "o", kind: "video", model: flowModel,
+              inputs: [{ kind: "text", text: "违规重发" }],
+              parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+            }],
+            finalOutput: { operationId: "v", outputSlot: "o" },
+          },
+        })),
+        fauxToolCall("confirm_review", {
+          workId, groupId: "grp-fake", items: [], action: "finalize_video",
+        }),
+        fauxToolCall("edit_video", {
+          action: "patch", runId: cont.triggerRunId, baseRevisionId: "rev-fake", originalGain: 0.5,
+        }),
+      ]);
+    },
+    ctx => {
+      // 核对违规调用全部返回错误，读取 read_run 的真实产出修订提交 edit_video direct
+      const toolResults = ctx.messages.filter(m => m.role === "toolResult");
+      const lastFour = toolResults.slice(-4);
+      const runJson = JSON.parse((lastFour[0]!.content[0] as { text: string }).text) as {
+        outputRevisions: { artifactId: string; revisionId: string }[];
+      };
+      for (const errResult of lastFour.slice(1)) {
+        assert.equal(errResult.isError, true, `tool ${errResult.toolName} must fail in continuation`);
+        capturedForbiddenErrors.push((errResult.content[0] as { text: string }).text);
+      }
+      assert.equal(runJson.outputRevisions.length, 2);
+      return fauxAssistantMessage([
+        fauxToolCall("edit_video", {
+          action: "direct",
+          workId,
+          clips: [
+            { source: runJson.outputRevisions[0]!, startMs: 0, endMs: 15000 },
+            { source: runJson.outputRevisions[1]!, startMs: 0, endMs: 5000 },
+          ],
+        }),
+      ]);
+    },
+    () => fauxAssistantMessage("已按原委托自动完成 20 秒本地免费混剪，成片正在渲染交付。"),
+  ]);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "海湾委托" }).conversation;
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 做20秒，出好后直接帮我合并成片，不用等我"));
+  await waitIdle(runtime, conv.id);
+
+  const proposals = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items;
+  assert.equal(proposals.length, 1);
+  const proposal = proposals[0]!;
+  // 结构化 autoEdit 字段投影为 planned，且披露写明不再重新生成素材并如实说明对话模型仍按正常计费。
+  assert.equal(proposal.autoEdit, "planned");
+  assert.match(proposal.priceDisclosure, /原片取回后将自动本地剪成成片.*对话模型调用按正常计费/);
+  assert.equal(proposal.priceDisclosure.includes("自动接续披露"), false, "面向用户的披露不能暴露工程词");
+  const armedCont = getContinuationForProposal(runtime.database, proposal.id);
+  assert.equal(armedCont?.state, "armed_on_proposal");
+  assert.equal(armedCont?.work_id, workId);
+
+  // 未确认前绝不启动生产或接续
+  await runtime.worker!.pollOnce();
+  assert.equal(mock.creates.length, 0);
+  assert.equal(continuationTurnCount, 0);
+
+  // 用户显式确认提案（支付/积分门独立生效）
+  const accepted = runtime.service.acceptProposal(ownerId, proposal.id, {
+    commandId: cmd(),
+    proposalDigest: proposal.digest,
+  });
+  triggerRunId = accepted.run.id;
+  assert.equal(getContinuationForRun(runtime.database, triggerRunId)?.state, "waiting_for_run");
+  const admissionNotice = runtime.service.snapshot(ownerId, conv.id).messages.items
+    .find(m => m.role === "system_notice" && m.references.runIds.includes(triggerRunId));
+  assert.match(admissionNotice?.text ?? "", /原片取回后将自动本地剪成成片.*对话模型调用按正常计费/);
+
+  // 跑完两镜 Flow 生产（2×2 次 pollOnce）
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
+
+  // 验证自动唤醒正好执行一次，违规工具均被拦截
+  assert.equal(continuationTurnCount, 1);
+  assert.equal(capturedForbiddenErrors.length, 3);
+  assert.equal(mock.quotes.length, 2, "不重新核价");
+  assert.equal(mock.creates.length, 2, "不重发付费生成");
+  assert.equal(runtime.database.prepare("SELECT COUNT(*) FROM proposals").pluck().get(), 1, "不新增提案");
+  assert.equal(runtime.database.prepare("SELECT COUNT(*) FROM authorizations").pluck().get(), 1, "不新增授权");
+  assert.equal(runtime.database.prepare("SELECT COUNT(*) FROM work_review_confirmations").pluck().get(), 0, "不伪造审阅认可");
+
+  // 验证绝未伪造 role='user' 消息，Pi JSONL 里用的是 custom_message
+  const userMessages = runtime.service.snapshot(ownerId, conv.id).messages.items.filter(m => m.role === "user");
+  assert.equal(userMessages.length, 1, "整段接续过程不得插入伪造的 user 消息");
+  const sessionDir = path.join(dir, "pi-sessions", conv.id, "s1");
+  const jsonl = await readFile(path.join(sessionDir, (await readdir(sessionDir)).find(f => f.endsWith(".jsonl"))!), "utf8");
+  assert.ok(jsonl.includes('"type":"custom_message"') && jsonl.includes('"customType":"frame_continuation"'));
+
+  // 反复通知/重复 pollOnce 幂等保护：完成本地混剪运行，并再次 pollOnce 不触发第二次唤醒
+  await runtime.worker!.pollOnce();
+  await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
+  assert.equal(continuationTurnCount, 1, "反复 pollOnce 与本地成片完成不得二次唤醒接续");
+
+  const finalCont = getContinuationForRun(runtime.database, triggerRunId)!;
+  assert.equal(finalCont.state, "completed");
+  assert.equal(finalCont.attempt_count, 1);
+  assert.ok(finalCont.delivery_run_id);
+
+  // 验证本地免费混剪产出的真实 20 秒 MP4
+  const cutRun = runtime.service.getRun(ownerId, finalCont.delivery_run_id!);
+  assert.equal(cutRun.state, "succeeded");
+  assert.equal(cutRun.finance, null);
+  assert.equal(cutRun.outputRevisions.length, 1);
+  const blob = runtime.service.readBlob(ownerId, cutRun.operations[0]!.media!.blobId);
+  const facts = await probeVideoFile(blob.path);
+  assert.equal(facts.videoDurationMs, 20000);
+});
+
+// —— 3. 普通 20s Flow、取消、新指令、跨作品、重启恢复保护 ——
+
+test("普通 20s Flow 只交原片绝不自动接续；取消与新指令均阻断待接续；重启后持久接续单次恢复不丢不重", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-cont-guards-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-15T11:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  let runtime = await openDirectorRuntime(dir, mock.client, clock);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const prepareFlowProposal = async (convId: string, userText: string, workTitle: string) => {
+    let wId = "";
+    runtime.host.faux!.setResponses([
+      () => fauxAssistantMessage([fauxToolCall("start_work", { title: workTitle })]),
+      ctx => {
+        const works = parseFrameState(ctx)!.works as { id: string; title: string }[];
+        wId = works.find(w => w.title === workTitle)!.id;
+        return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+          spec: {
+            workId: wId,
+            title: `${workTitle}提案`,
+            purpose: "draft",
+            scope: workTitle,
+            inputSources: [],
+            reviewInputs: [],
+            outputTarget: finalVideoTarget(),
+            maxSpend: { currency: "CNY", amountMinor: 0 },
+            operations: [{
+              operationId: "video", outputSlot: "final", kind: "video", model: flowModel, modelSource: "user_named",
+              inputs: [{ kind: "text", text: "海面帆船。\n镜头1：启航。\n镜头2：远航。" }],
+              parameters: { durationSeconds: 20, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+            }],
+            finalOutput: { operationId: "video", outputSlot: "final" },
+          },
+        }))]);
+      },
+      () => fauxAssistantMessage("提案已就绪。"),
+    ]);
+    await runtime.service.sendMessage(ownerId, convId, msgInput(userText));
+    await waitIdle(runtime, convId);
+    const proposal = runtime.service.listProposals(ownerId, convId, undefined, 10).items[0]!;
+    return { workId: wId, proposal };
+  };
+
+  // (A) 普通 20s Flow：不挂载接续，出片后仅 1 条 run，不唤醒 Pi；后续未授权查进度时误调 edit_video 被拦且不重复说“请先交付”
+  const convOrdinary = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "普通20s" }).conversation;
+  const ordinary = await prepareFlowProposal(convOrdinary.id, "做20秒Flow横屏，海面帆船", "普通作品");
+  assert.equal(getContinuationForProposal(runtime.database, ordinary.proposal.id), undefined);
+  assert.doesNotMatch(ordinary.proposal.priceDisclosure, /自动剪成成片/);
+  const ordRun = runtime.service.acceptProposal(ownerId, ordinary.proposal.id, { commandId: cmd(), proposalDigest: ordinary.proposal.digest }).run;
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, convOrdinary.id);
+  assert.equal(runtime.service.listRuns(ownerId, convOrdinary.id, undefined, 10).items.length, 1);
+  const ordCompleted = runtime.service.getRun(ownerId, ordRun.id);
+  let unauthFollowupError = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
+      action: "direct",
+      workId: ordinary.workId,
+      clips: [{ source: ordCompleted.outputRevisions[0]!, startMs: 0, endMs: 5000 }],
+    }))]),
+    ctx => {
+      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(err.isError, true);
+      unauthFollowupError = (err.content[0] as { text: string }).text;
+      return fauxAssistantMessage("原片已就绪，等你明确剪辑要求。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, convOrdinary.id, msgInput("先给建议，还没让你剪"));
+  await waitIdle(runtime, convOrdinary.id);
+  assert.match(unauthFollowupError, /尚未获得剪辑或合并授权/);
+  assert.doesNotMatch(unauthFollowupError, /请先交付/);
+
+  // (B) 新指令 / 取消保护：接受提案后、出片前发送新指令或“先别剪”，撤销待接续
+  const convNewInstr = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "新指令撤销" }).conversation;
+  const superseded = await prepareFlowProposal(convNewInstr.id, "全权委托你做成20秒完整成片，出片后自动合并交付", "新指令作品");
+  const supRun = runtime.service.acceptProposal(ownerId, superseded.proposal.id, { commandId: cmd(), proposalDigest: superseded.proposal.digest }).run;
+  assert.equal(getContinuationForRun(runtime.database, supRun.id)?.state, "waiting_for_run");
+  // 先发纯只读进度询问：不应取消待接续
+  runtime.host.faux!.setResponses([() => fauxAssistantMessage("还在生成原片中。")]);
+  await runtime.service.sendMessage(ownerId, convNewInstr.id, msgInput("看看进度"));
+  await waitIdle(runtime, convNewInstr.id);
+  assert.equal(getContinuationForRun(runtime.database, supRun.id)?.state, "waiting_for_run");
+  // 再发新指令：立刻撤销待接续
+  runtime.host.faux!.setResponses([() => fauxAssistantMessage("好的，按新指令等你确认。")]);
+  await runtime.service.sendMessage(ownerId, convNewInstr.id, msgInput("改成10秒竖屏，先别合并"));
+  await waitIdle(runtime, convNewInstr.id);
+  assert.equal(getContinuationForRun(runtime.database, supRun.id)?.state, "cancelled");
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, convNewInstr.id);
+  assert.equal(runtime.service.listRuns(ownerId, convNewInstr.id, undefined, 10).items.length, 1, "撤销后出片不得自动混剪");
+
+  // (C) 运行取消保护
+  const convCancelRun = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "取消运行" }).conversation;
+  const cancelled = await prepareFlowProposal(convCancelRun.id, "用 Flow 做20秒，出好后直接帮我合并成片，不用等我", "取消作品");
+  const cancelRun = runtime.service.acceptProposal(ownerId, cancelled.proposal.id, { commandId: cmd(), proposalDigest: cancelled.proposal.digest }).run;
+  runtime.service.cancelRun(ownerId, cancelRun.id, { commandId: cmd(), expectedRevision: cancelRun.revision });
+  assert.equal(getContinuationForRun(runtime.database, cancelRun.id)?.state, "cancelled");
+
+  // (D) 跨作品保护 + 重启持久恢复：作品 A 接续唤醒后，对作品 B 发 edit_video 被拒；且重启前已 waiting_for_run 的任务重启后仍正常唤醒一次
+  const convRestart = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "重启与跨作品" }).conversation;
+  const workA = await prepareFlowProposal(convRestart.id, "全权委托你做成20秒完整成片，出片后自动合并交付", "作品A");
+  const runA = runtime.service.acceptProposal(ownerId, workA.proposal.id, { commandId: cmd(), proposalDigest: workA.proposal.digest }).run;
+  // 建立另一作品 B
+  let workBId = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "作品B" })]),
+    ctx => {
+      const works = parseFrameState(ctx)!.works as { id: string; title: string }[];
+      workBId = works.find(w => w.title === "作品B")!.id;
+      return fauxAssistantMessage("已新建作品B。");
+    },
+  ]);
+  // 模拟对另一个已存在作品 B 的独立讨论不干扰：先直接在库中建立作品 B 并发送显式带 reviewContext 的消息
+  await runtime.close();
+
+  // 重启实例：验证 waiting_for_run 跨重启保留，跑完 runA 后唤醒 Pi，并拦截跨作品写入
+  let wokeAfterRestart = 0;
+  let crossWorkBlocked = false;
+  runtime = await openDirectorRuntime(dir, mock.client, clock, [
+    ctx => {
+      wokeAfterRestart += 1;
+      const cont = parseFrameState(ctx)!.activeContinuation as { workId: string; triggerRunId: string };
+      assert.equal(cont.workId, workA.workId);
+      assert.equal(cont.triggerRunId, runA.id);
+      return fauxAssistantMessage([
+        fauxToolCall("read_run", { runId: cont.triggerRunId }),
+        fauxToolCall("read_work", { workId: "work-other-nonexistent" }),
+      ]);
+    },
+    ctx => {
+      const results = ctx.messages.filter(m => m.role === "toolResult").slice(-2);
+      assert.equal(results[1]!.isError, true);
+      crossWorkBlocked = (results[1]!.content[0] as { text: string }).text.includes("TARGET_SCOPE_MISMATCH");
+      const runJson = JSON.parse((results[0]!.content[0] as { text: string }).text) as {
+        outputRevisions: { artifactId: string; revisionId: string }[];
+      };
+      return fauxAssistantMessage([
+        fauxToolCall("edit_video", {
+          action: "direct",
+          workId: workA.workId,
+          clips: [
+            { source: runJson.outputRevisions[0]!, startMs: 0, endMs: 15000 },
+            { source: runJson.outputRevisions[1]!, startMs: 0, endMs: 5000 },
+          ],
+        }),
+      ]);
+    },
+    () => fauxAssistantMessage("重启后已自动接续完成混剪。"),
+  ]);
+  void workBId;
+  assert.equal(getContinuationForRun(runtime.database, runA.id)?.state, "waiting_for_run");
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, convRestart.id);
+  assert.equal(wokeAfterRestart, 1);
+  assert.equal(crossWorkBlocked, true);
+  assert.equal(getContinuationForRun(runtime.database, runA.id)?.state, "completed");
+
+  // 再次重启：已 completed 的接续绝不重跑
+  await runtime.close();
+  runtime = await openDirectorRuntime(dir, mock.client, clock, [
+    () => { wokeAfterRestart += 1; return fauxAssistantMessage("不应再次触发"); },
+  ]);
+  await runtime.worker!.pollOnce();
+  await waitIdle(runtime, convRestart.id);
+  assert.equal(wokeAfterRestart, 1, "重启后已完成接续绝不重复唤醒");
+});
+
+test("接续资产白名单实控：阻断同作品未授权私有草稿串入，保留超长委托尾部强约束，且明确后期 patch 放行/原片权限生效", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-cont-allowlist-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-15T12:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  let workId = "";
+  let unapprovedDraftRef: { artifactId: string; revisionId: string } | null = null;
+  let capturedPromptText = "";
+  let unapprovedBlocked = false;
+
+  const tailConstraint = "尾部强约束：严格保留海浪原声、禁止加任何背景音乐、输出精确20秒。";
+  const longDelegation = `${"晨光下的海湾风景与白船红帆分镜背景说明。".repeat(80)}用 Flow 做20秒，出好后直接帮我合并成片，不用等我。${tailConstraint}`;
+  assert.ok(longDelegation.length > 1500);
+
+  const runtime = await openDirectorRuntime(dir, mock.client, clock, [
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "白名单与长约束" })]),
+    ctx => {
+      const works = parseFrameState(ctx)!.works as { id: string }[];
+      workId = works[0]!.id;
+      return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId,
+          title: "白名单测试",
+          purpose: "draft",
+          scope: "生成原片",
+          inputSources: [],
+          reviewInputs: [],
+          outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "video", outputSlot: "final", kind: "video", model: flowModel, modelSource: "user_named",
+            inputs: [{ kind: "text", text: "海湾帆船。\n镜头1：启航。\n镜头2：靠岸。" }],
+            parameters: { durationSeconds: 20, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "video", outputSlot: "final" },
+        },
+      }))]);
+    },
+    () => fauxAssistantMessage("提案已就绪。"),
+    // 接续唤醒：检查尾部强约束完整保留，故意把同作品未授权私有视频草稿塞进 direct 应被白名单硬拦
+    ctx => {
+      capturedPromptText = JSON.stringify(ctx.messages);
+      const cont = parseFrameState(ctx)!.activeContinuation as { triggerRunId: string };
+      return fauxAssistantMessage([fauxToolCall("read_run", { runId: cont.triggerRunId })]);
+    },
+    ctx => {
+      const runJson = JSON.parse((ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content[0] as { text: string }).text) as {
+        outputRevisions: { artifactId: string; revisionId: string }[];
+      };
+      return fauxAssistantMessage([
+        fauxToolCall("edit_video", {
+          action: "direct",
+          workId,
+          clips: [
+            { source: runJson.outputRevisions[0]!, startMs: 0, endMs: 10000 },
+            { source: unapprovedDraftRef!, startMs: 0, endMs: 5000 },
+          ],
+        }),
+      ]);
+    },
+    ctx => {
+      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(err.isError, true);
+      unapprovedBlocked = (err.content[0] as { text: string }).text.includes("不在本次委托与获授权产出的允许清单内");
+      const firstRunText = (ctx.messages.filter(m => m.role === "toolResult" && m.toolName === "read_run").at(-1)!.content[0] as { text: string }).text;
+      const runJson = JSON.parse(firstRunText) as { outputRevisions: { artifactId: string; revisionId: string }[] };
+      return fauxAssistantMessage([
+        fauxToolCall("edit_video", {
+          action: "direct",
+          workId,
+          clips: [
+            { source: runJson.outputRevisions[0]!, startMs: 0, endMs: 15000 },
+            { source: runJson.outputRevisions[1]!, startMs: 0, endMs: 5000 },
+          ],
+        }),
+      ]);
+    },
+    () => fauxAssistantMessage("已仅用获授权素材完成 20 秒成片。"),
+  ]);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "白名单" }).conversation;
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput(longDelegation));
+  await waitIdle(runtime, conv.id);
+
+  // 在提案准备之后向同一作品插入一条未授权私有视频草稿（模拟新/旧私有草稿，不应混入接续）
+  const privateFile = path.join(dir, "private-draft.mp4");
+  await exec("ffmpeg", [
+    "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=green:s=1280x720:r=24:d=6",
+    "-f", "lavfi", "-i", "sine=frequency=520:duration=6",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", privateFile,
+  ]);
+  const privBlob = await runtime.production!.blobs.persistFromFileAsync(ownerId, conv.id, privateFile, "video/mp4", 6000);
+  const privArtId = "art-private-draft";
+  const privRevId = "rev-private-draft";
+  const privContent = JSON.stringify({ format: "media", blobId: privBlob.id, mimeType: "video/mp4", durationMs: 6000 });
+  runtime.database.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,99,?,?)",
+  ).run(privArtId, conv.id, ownerId, "私有未授权草稿", "video", workId, privRevId, clock(), clock());
+  runtime.database.prepare(
+    "INSERT INTO artifact_revisions(id,artifact_id,revision_number,origin_kind,digest,content_json,created_at) VALUES(?,?,1,'delivered',?,?,?)",
+  ).run(privRevId, privArtId, "d".repeat(64), privContent, clock());
+  runtime.database.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(privRevId, privBlob.id);
+  unapprovedDraftRef = { artifactId: privArtId, revisionId: privRevId };
+
+  const proposal = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items[0]!;
+  const run = runtime.service.acceptProposal(ownerId, proposal.id, { commandId: cmd(), proposalDigest: proposal.digest }).run;
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
+
+  assert.ok(capturedPromptText.includes(tailConstraint), "超长原委托的尾部强约束必须完整传入接续回合，不得截断");
+  assert.equal(unapprovedBlocked, true, "同作品未授权私有草稿必须被资产白名单拦截");
+
+  // 跑完接续的本地成片，再测试后续显式 patch（把第2镜换画保声，parent 记原成片 runId）
+  await runtime.worker!.pollOnce();
+  const cont = getContinuationForRun(runtime.database, run.id)!;
+  assert.ok(cont.delivery_run_id);
+  const cutRun = runtime.service.getRun(ownerId, cont.delivery_run_id!);
+  assert.equal(cutRun.state, "succeeded");
+
+  // 后续显式 patch 指令放行，并记录 remix_of_run_id = cutRun.id
+  let patchedRunId = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
+      action: "patch",
+      runId: cutRun.id,
+      baseRevisionId: cutRun.outputRevisions[0]!.revisionId,
+      pictureReplacements: [{ shotIndex: 2, source: unapprovedDraftRef!, preserveOriginalAudio: true }],
+    }))]),
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
+      patchedRunId = (JSON.parse((res.content[0] as { text: string }).text) as { runId: string }).runId;
+      return fauxAssistantMessage("已按你的要求替换第 2 镜画面并保留原声。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("把第2镜画面换成这段绿色素材，保留原声"));
+  await waitIdle(runtime, conv.id);
+  assert.ok(patchedRunId);
+  const remixParent = runtime.database.prepare("SELECT remix_of_run_id FROM production_runs WHERE id = ?").pluck().get(patchedRunId);
+  assert.equal(remixParent, cutRun.id, "patch 必须记录 parent=input.runId 到 remix_of_run_id");
+  await runtime.worker!.pollOnce();
+  assert.equal(runtime.service.getRun(ownerId, patchedRunId).state, "succeeded");
+});
+
+test("Proposal.autoEdit 结构化全周期投影与事件（单读+批量无委托不写）、旧 edit_jobs failed 不拦委托、终剪 QC 警告透出", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-autoedit-qc-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-15T18:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  const runtime = await openDirectorRuntime(dir, mock.client, clock);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "autoEdit与终剪警告" }).conversation;
+
+  // 1) 普通无委托提案：单次读取与批量列表均不写 autoEdit 字段
+  let plainWorkId = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "普通无委托作品" })]),
+    ctx => {
+      plainWorkId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
+      return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId: plainWorkId, title: "普通Flow15秒", purpose: "draft", scope: "原片",
+          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "v1", outputSlot: "out", kind: "video", model: flowModel, modelSource: "user_named",
+            inputs: [{ kind: "text", text: "海浪拍岸。" }],
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "v1", outputSlot: "out" },
+        },
+      }))]);
+    },
+    () => fauxAssistantMessage("普通提案已就绪。"),
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 做15秒海浪原片"));
+  await waitIdle(runtime, conv.id);
+  const plainProposal = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items[0]!;
+  assert.equal("autoEdit" in plainProposal, false, "无委托提案不得输出 autoEdit 字段");
+  assert.equal("autoEdit" in runtime.service.readProposal(ownerId, plainProposal.id), false);
+
+  // 2) 明确完整成片委托（缆车真机句）：planned -> waiting -> processing -> submitted，且旧 edit_jobs failed 不拦委托
+  let cableWorkId = "";
+  const cableText = "全权委托你用 Flow 做一条 10 秒的完整横屏成片。傍晚，一辆红色缆车缓缓穿过弥漫薄雾的松林，镜头平稳跟随，无人、无字，保留环境声。原片生成后直接帮我剪到 10 秒给我看，不用等我。";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "红色缆车" })]),
+    ctx => {
+      const works = parseFrameState(ctx)!.works as { id: string; title: string }[];
+      cableWorkId = works.find(w => w.title === "红色缆车")!.id;
+      return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId: cableWorkId, title: "红色缆车原片", purpose: "draft", scope: "原片",
+          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "v1", outputSlot: "out", kind: "video", model: flowModel, modelSource: "user_named",
+            inputs: [{ kind: "text", text: "傍晚红色缆车穿过薄雾松林。" }],
+            parameters: { durationSeconds: 10, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "v1", outputSlot: "out" },
+        },
+      }))]);
+    },
+    () => fauxAssistantMessage("缆车提案已就绪。"),
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput(cableText));
+  await waitIdle(runtime, conv.id);
+
+  const cableProp = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items.find(p => p.spec.title === "红色缆车原片")!;
+  assert.equal(cableProp.autoEdit, "planned", "刚准备好的明确委托提案应投影 autoEdit=planned");
+  assert.equal(runtime.service.readProposal(ownerId, cableProp.id).autoEdit, "planned");
+  assert.match(cableProp.priceDisclosure, /对话模型调用按正常计费/, "披露须如实说明对话模型仍可能计费");
+
+  // 模拟该作品存在一条历史 failed 的 edit_jobs：不得永久拦截后续明确委托！
+  const someReqId = runtime.database.prepare("SELECT id FROM requests WHERE conversation_id = ? LIMIT 1").pluck().get(conv.id) as string;
+  runtime.database.prepare(`
+    INSERT INTO edit_jobs(id, owner_id, conversation_id, work_id, request_id, state, job_json, constraints_json)
+    VALUES ('job-old-failed', ?, ?, ?, ?, 'failed', '{"id":"job-old-failed","state":"failed"}', '{}')
+  `).run(ownerId, conv.id, cableWorkId, someReqId);
+
+  const eventsCountFor = (proposalId: string) => runtime.database.prepare(
+    "SELECT COUNT(*) FROM events WHERE conversation_id = ? AND kind = 'proposal.changed' AND entity_id = ?",
+  ).pluck().get(conv.id, proposalId) as number;
+  const evBeforeAccept = eventsCountFor(cableProp.id);
+
+  // 确认提案 -> waiting + proposal.changed 事件
+  const cableRun = runtime.service.acceptProposal(ownerId, cableProp.id, {
+    commandId: cmd(),
+    proposalDigest: cableProp.digest,
+  }).run;
+  assert.equal(runtime.service.readProposal(ownerId, cableProp.id).autoEdit, "waiting");
+  assert.equal(runtime.service.listProposals(ownerId, conv.id, undefined, 10).items.find(p => p.id === cableProp.id)?.autoEdit, "waiting");
+  assert.ok(eventsCountFor(cableProp.id) > evBeforeAccept);
+
+  // 推进 Flow 原片完成并触发接续（记录 processing 与 submitted 状态及事件）
+  let observedProcessing = false;
+  runtime.host.faux!.setResponses([
+    ctx => {
+      observedProcessing = runtime.service.readProposal(ownerId, cableProp.id).autoEdit === "processing";
+      const cont = parseFrameState(ctx)!.activeContinuation as { triggerRunId: string };
+      return fauxAssistantMessage([fauxToolCall("read_run", { runId: cont.triggerRunId })]);
+    },
+    ctx => {
+      const runJson = JSON.parse((ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content[0] as { text: string }).text) as {
+        outputRevisions: { artifactId: string; revisionId: string }[];
+      };
+      return fauxAssistantMessage([fauxToolCall("edit_video", {
+        action: "direct",
+        workId: cableWorkId,
+        clips: [{ source: runJson.outputRevisions[0]!, startMs: 0, endMs: 10000 }],
+      })]);
+    },
+    () => fauxAssistantMessage("已自动剪成 10 秒成片。"),
+  ]);
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
+  assert.equal(observedProcessing, true, "接续执行中必须投影 autoEdit=processing");
+  assert.equal(runtime.service.readProposal(ownerId, cableProp.id).autoEdit, "submitted", "提交本地合成后必须投影 autoEdit=submitted");
+  assert.equal(runtime.service.listProposals(ownerId, conv.id, undefined, 10).items.find(p => p.id === cableProp.id)?.autoEdit, "submitted");
+
+  // 跑完无警告的正常本地渲染：完成消息不得堆字出现“终剪检查提示”
+  await runtime.worker!.pollOnce();
+  const noticesAfterClean = runtime.service.snapshot(ownerId, conv.id).messages.items
+    .filter(m => m.role === "system_notice")
+    .map(m => m.text);
+  assert.equal(noticesAfterClean.some(t => t.includes("终剪检查提示")), false, "无警告时完成消息不得堆字");
+
+  // 3) 取消后映射为 stopped 并发出 proposal.changed；再验证有黑帧/静音警告时完成消息具体说明且去重有界
+  const convStop = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "取消与QC警告" }).conversation;
+  let stopWorkId = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "暗场测试" })]),
+    ctx => {
+      stopWorkId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
+      return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId: stopWorkId, title: "取消提案", purpose: "draft", scope: "原片",
+          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "v1", outputSlot: "out", kind: "video", model: flowModel, modelSource: "user_named",
+            inputs: [{ kind: "text", text: "夜晚街道。" }],
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "v1", outputSlot: "out" },
+        },
+      }))]);
+    },
+    () => fauxAssistantMessage("提案就绪。"),
+  ]);
+  await runtime.service.sendMessage(ownerId, convStop.id, msgInput("用 Flow 做15秒完整成片，出好后直接帮我合并成片，不用等我"));
+  await waitIdle(runtime, convStop.id);
+  const stopProp = runtime.service.listProposals(ownerId, convStop.id, undefined, 10).items[0]!;
+  assert.equal(stopProp.autoEdit, "planned");
+  const evBeforeCancel = runtime.database.prepare(
+    "SELECT COUNT(*) FROM events WHERE conversation_id = ? AND kind = 'proposal.changed' AND entity_id = ?",
+  ).pluck().get(convStop.id, stopProp.id) as number;
+  runtime.host.faux!.setResponses([() => fauxAssistantMessage("好的已取消自动接续。")]);
+  await runtime.service.sendMessage(ownerId, convStop.id, msgInput("先别自动剪，取消自动接续"));
+  await waitIdle(runtime, convStop.id);
+  assert.equal(runtime.service.readProposal(ownerId, stopProp.id).autoEdit, "stopped", "取消后必须投影 autoEdit=stopped");
+  const evAfterCancel = runtime.database.prepare(
+    "SELECT COUNT(*) FROM events WHERE conversation_id = ? AND kind = 'proposal.changed' AND entity_id = ?",
+  ).pluck().get(convStop.id, stopProp.id) as number;
+  assert.ok(evAfterCancel > evBeforeCancel, "取消自动接续必须推送 proposal.changed 事件");
+
+  // 真实渲染一条纯黑无声 4 秒视频（必定触发 LocalRenderPort finishing_qc 的黑帧/静音警告），验证完成消息向用户具体说明且无重复堆字
+  const blackSilentFile = path.join(dir, "black-silent.mp4");
+  await exec("ffmpeg", [
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=24:d=4",
+    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=4",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", blackSilentFile,
+  ]);
+  const blackBlob = await runtime.production!.blobs.persistFromFileAsync(ownerId, convStop.id, blackSilentFile, "video/mp4", 4000);
+  const blackArtId = "art-black-silent";
+  const blackRevId = "rev-black-silent";
+  runtime.database.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,0,10,?,?)",
+  ).run(blackArtId, convStop.id, ownerId, "black-silent.mp4", "video", stopWorkId, clock(), clock());
+  const blackContent = JSON.stringify({ format: "media", blobId: blackBlob.id, mimeType: "video/mp4", durationMs: 4000 });
+  runtime.database.prepare(
+    "INSERT INTO artifact_revisions(id,artifact_id,revision_number,origin_kind,digest,content_json,created_at) VALUES(?,?,1,'user_upload',?,?,?)",
+  ).run(blackRevId, blackArtId, "b".repeat(64), blackContent, clock());
+  runtime.database.prepare("UPDATE artifacts SET head_revision_id=?, head_revision_number=1 WHERE id=?").run(blackRevId, blackArtId);
+  runtime.database.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(blackRevId, blackBlob.id);
+
+  let blackRunId = "";
+  let blackRenderErr = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("render_project", asJsonArgs({
+      workId: stopWorkId, title: "黑帧静音成片", scope: "测试质检提示", purpose: "draft",
+      inputSources: [{ kind: "artifact_revision", artifactId: blackArtId, revisionId: blackRevId, digest: "b".repeat(64) }], reviewInputs: [],
+      operations: [{
+        operationId: "mix", outputSlot: "out", target: finalVideoTarget(),
+        inputs: [{ kind: "artifact_revision", artifactId: blackArtId, revisionId: blackRevId, digest: "b".repeat(64) }],
+        parameters: {
+          assembly: "mixed_concat", format: "mp4", width: 1280, height: 720,
+          segmentIds: ["s1"],
+          segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 }],
+        },
+      }],
+    }))]),
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      const raw = (res.content[0] as { text: string }).text;
+      if (res.isError) blackRenderErr = raw;
+      else blackRunId = (JSON.parse(raw.slice(raw.indexOf("{"))) as { runId: string }).runId;
+      return fauxAssistantMessage("已提交黑帧静音测试渲染。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, convStop.id, msgInput("把这段素材渲染成 4 秒成片"));
+  await waitIdle(runtime, convStop.id);
+  assert.equal(blackRenderErr, "", `黑帧静音 render_project 失败：${blackRenderErr}`);
+  await runtime.worker!.pollOnce();
+  assert.equal(runtime.service.getRun(ownerId, blackRunId).state, "succeeded");
+  const qcNotice = runtime.service.snapshot(ownerId, convStop.id).messages.items
+    .find(m => m.role === "system_notice" && m.text.includes("黑帧静音成片"))?.text ?? "";
+  assert.match(qcNotice, /终剪检查提示：/, "有终剪 QC 警告时完成消息必须向用户说明");
+  assert.match(qcNotice, /黑帧|静音/, "终剪检查提示必须给出具体黑帧或静音提醒");
+});
+
+// —— 5. 审计窄返修回归：Pi 原生工具集收窄/恢复、web_search 跳过、creativeRunner 屏蔽与业务出口硬拦 ——
+
+test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；成功、失败与停止后复用会话均恢复普通工具，且仍可定位素材交付", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-cont-narrow-pi-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-16T00:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  const creativeRunner = new CreativeRunner({ socketPath: path.join(dir, "unused-creative.sock") });
+  const workRoot = path.join(dir, "worker");
+  const catalog = () => ({
+    "video:omni-flash-1.2": flowVideoCatalogEntry(flowProfile, flowModel),
+    "render:mixed_concat": mixedRenderCatalogEntry(),
+  });
+  const runtime = await createAgentRuntime({
+    dataDir: dir,
+    skillsRoot: defaultSkillsRoot,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] }, fauxContextWindow: 200_000 },
+    creative: { runner: creativeRunner },
+    transientRetry: { maxRetries: 0, delaysMs: [0] },
+    models: [{
+      binding: {
+        providerId: FAUX_PROVIDER,
+        modelId: FAUX_TEXT_MODEL,
+        connectionId: "offline-fixture",
+        configurationRevisionId: "director-narrow",
+      },
+      name: "Faux Text",
+      kind: "text",
+      features: ["chat", "tools"],
+      availability: "configured",
+      verificationNote: "fixture",
+      isDefault: true,
+    }],
+    defaultModelId: FAUX_TEXT_MODEL,
+    clock,
+    media: {
+      autoStart: false,
+      factory: (db, blobs) => {
+        const flow = new FlowMediaPort(db, blobs, clock, {
+          client: mock.client,
+          workRoot,
+          resolveVideo: () => ({ profile: flowProfile }),
+          resolveMusic: () => null,
+        });
+        const localRender = new LocalRenderPort(db, blobs, clock, { workRoot });
+        const port = new RealMediaGateway(localRender, { resolveProviderPort: () => flow, clock });
+        return {
+          port,
+          catalog,
+          models: () => [{
+            binding: flowModel,
+            kind: "video",
+            name: "Google Flow Omni Flash 1.2",
+            features: ["t2v"],
+            availability: "configured",
+            verificationNote: "mock flow",
+            isDefault: true,
+          }],
+          flowClient: clientFor(mock.client),
+        };
+      },
+    },
+  });
+  function clientFor(c: FlowBrowserClient): FlowBrowserClient { return c; }
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "收窄工具与复用恢复" }).conversation;
+  let openSessionCount = 0;
+  let capturedSession: AgentSession | null = null;
+  const origOpenSession = runtime.host.openConversationSession.bind(runtime.host);
+  t.mock.method(runtime.host, "openConversationSession", async (...args: Parameters<typeof origOpenSession>) => {
+    openSessionCount += 1;
+    const handle = await origOpenSession(...args);
+    capturedSession = handle.session;
+    return handle;
+  });
+  const activeToolNamesNow = (ctx: TranscriptContext) => {
+    assert.ok(capturedSession, "必须已打开复用会话");
+    const active = capturedSession.getActiveToolNames().slice().sort();
+    const stateTools = capturedSession.agent.state.tools.map(tool => tool.name).sort();
+    const transcriptTools = (getCurrentTools(ctx.messages) ?? []).map(tool => tool.name).sort();
+    assert.deepEqual(stateTools, active, "Pi agent.state.tools 必须与 activeToolNames 一致");
+    assert.deepEqual(transcriptTools, active, "发给模型的 transcript tools 必须与 activeToolNames 一致");
+    return active;
+  };
+
+  // 先建立同会话的作品 B（用于验证跨作品隔离）和作品 A 的一条冻结音频素材与一条未认可私有草稿
+  let normalToolsTurn1: string[] = [];
+  let workAId = "";
+  let workBId = "";
+  let workBRevId = "";
+  let workBArtId = "";
+  runtime.host.faux!.setResponses([
+    ctx => {
+      normalToolsTurn1 = activeToolNamesNow(ctx);
+      return fauxAssistantMessage([
+        fauxToolCall("start_work", { title: "作品A" }),
+        fauxToolCall("start_work", { title: "作品B" }),
+      ]);
+    },
+    ctx => {
+      const works = parseFrameState(ctx)!.works as { id: string; title: string }[];
+      workAId = works.find(w => w.title === "作品A")!.id;
+      workBId = works.find(w => w.title === "作品B")!.id;
+      return fauxAssistantMessage([fauxToolCall("deliver_artifacts", asJsonArgs({
+        items: [{ mode: "create", title: "作品B脚本", kind: "script", content: { format: "markdown", text: "作品B机密脚本" } }],
+        reviewGroups: [{
+          workId: workBId,
+          group: { mode: "create", key: "content", title: "脚本", nextIntent: null },
+          items: [{ item: { mode: "create", key: "script", label: "脚本", role: "content", required: true }, itemIndex: 0, inputSources: [], reviewInputs: [], purpose: "draft" }],
+        }],
+      }))]);
+    },
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      const receipt = JSON.parse((res.content[0] as { text: string }).text.replace(/^交付完成：/, "")) as {
+        revisions: { artifactId: string; revisionId: string }[];
+      };
+      workBArtId = receipt.revisions[0]!.artifactId;
+      workBRevId = receipt.revisions[0]!.revisionId;
+      return fauxAssistantMessage("已建立作品A与作品B。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我建作品A和作品B，先给作品B出个脚本草稿"));
+  await waitIdle(runtime, conv.id);
+
+  // 确认普通回合工具集完整包含业务工具与 creativeRunner 原生工具
+  for (const name of ["prepare_production", "deliver_artifacts", "publish_project", "confirm_review", "list_production", ...CREATIVE_TOOL_NAMES]) {
+    assert.ok(normalToolsTurn1.includes(name), `普通回合应包含工具 ${name}`);
+  }
+
+  // 给作品 A 通过真实内核写入一条已认可脚本修订（进入委托冻结白名单），再插入一条同作品未认可私有草稿（严禁读取或混入）
+  const confirmedA = seedConfirmedWork(runtime.database, clock(), { ownerId, conversationId: conv.id }, "作品A已认可稿");
+  workAId = confirmedA.workId;
+  assert.equal(confirmedA.content.kind, "artifact_revision");
+  const frozenScriptArtId = confirmedA.content.artifactId;
+  const frozenScriptRevId = confirmedA.content.revisionId;
+  const frozenDigest = confirmedA.content.digest;
+  const unapprovedArtId = "art-unapproved-draft";
+  const unapprovedRevId = "rev-unapproved-draft";
+  runtime.database.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,21,?,?)",
+  ).run(unapprovedArtId, conv.id, ownerId, "未认可草稿", "script", workAId, unapprovedRevId, clock(), clock());
+  runtime.database.prepare(
+    "INSERT INTO artifact_revisions(id,artifact_id,revision_number,origin_kind,digest,content_json,created_at) VALUES(?,?,1,'delivered',?,?,?)",
+  ).run(unapprovedRevId, unapprovedArtId, "c".repeat(64), JSON.stringify({ format: "markdown", text: "未认可私有草稿" }), clock());
+
+  const prepareWorkAProposal = async (prompt: string) => {
+    runtime.host.faux!.setResponses([
+      () => fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId: workAId,
+          title: "作品A 20秒原片",
+          purpose: "draft",
+          scope: "按委托生成原片",
+          inputSources: [],
+          reviewInputs: [],
+          outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "video", outputSlot: "final", kind: "video", model: flowModel, modelSource: "user_named",
+            inputs: [{ kind: "text", text: "海湾红帆。\n镜头1：启航。\n镜头2：远航。" }],
+            parameters: { durationSeconds: 20, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "video", outputSlot: "final" },
+        },
+      }))]),
+      () => fauxAssistantMessage("作品A提案就绪。"),
+    ]);
+    await runtime.service.sendMessage(ownerId, conv.id, msgInput(prompt));
+    await waitIdle(runtime, conv.id);
+    const prop = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items[0]!;
+    return prop;
+  };
+
+  // —— 子场景 1：续剪回合 Pi 原生工具集收窄、越权硬拦、allowedAssets + 绑定读取定位素材时长并交付 mixed_concat，完成后恢复普通工具 ——
+  const prop1 = await prepareWorkAProposal("用 Flow 做20秒，出好后直接帮我合并成片，不用等我");
+  const run1 = runtime.service.acceptProposal(ownerId, prop1.id, { commandId: cmd(), proposalDigest: prop1.digest }).run;
+
+  let continuationTools: string[] = [];
+  let continuationStateWorks: { id: string }[] = [];
+  let allowedAssetRevisions: { artifactId: string; revisionId: string; digest: string; durationMs?: number | null }[] = [];
+  let boundReadOk = false;
+  let forbiddenInPiErrors = 0;
+
+  runtime.host.faux!.setResponses([
+    ctx => {
+      continuationTools = activeToolNamesNow(ctx);
+      const state = parseFrameState(ctx)!;
+      continuationStateWorks = state.works as { id: string }[];
+      assert.deepEqual(state.mediaModels, [], "续剪上下文不得暴露付费媒体模型列表");
+      assert.deepEqual(state.materialBatches, [], "续剪上下文不得暴露全会话素材搜索批次");
+      assert.deepEqual(state.materialServices, [], "续剪上下文不得暴露外部素材源");
+      const cont = state.activeContinuation as {
+        workId: string;
+        triggerRunId: string;
+        proposalId: string;
+        allowedAssets?: { revisions: typeof allowedAssetRevisions };
+      };
+      allowedAssetRevisions = cont.allowedAssets?.revisions ?? [];
+      return fauxAssistantMessage([
+        // 合法绑定读取：本次 run / proposal / work / 冻结修订
+        fauxToolCall("read_run", { runId: cont.triggerRunId }),
+        fauxToolCall("read_proposal", { proposalId: cont.proposalId }),
+        fauxToolCall("read_work", { workId: cont.workId }),
+        fauxToolCall("read_artifact", { artifactId: frozenScriptArtId, revisionId: frozenScriptRevId }),
+        // 越权/跨作品/非白名单工具与参数探测：全部必须失败
+        fauxToolCall("read_work", { workId: workBId }),
+        fauxToolCall("read_work", { workId: cont.workId, activate: true }),
+        fauxToolCall("read_run", { runId: "run-other" }),
+        fauxToolCall("read_proposal", { proposalId: "prop-other" }),
+        fauxToolCall("read_artifact", { artifactId: workBArtId, revisionId: workBRevId }),
+        fauxToolCall("read_artifact", { artifactId: unapprovedArtId, revisionId: unapprovedRevId }),
+        fauxToolCall("edit_video", { action: "read" }),
+        fauxToolCall("publish_project", { workId: cont.workId, title: "禁止封存", files: ["a.js"], entrypoint: { command: "node", argv: ["a.js"] }, dependencyLocks: [], timelineFiles: [], sourceRevisions: [] }),
+        fauxToolCall("bash", { command: "echo forbidden" }),
+      ]);
+    },
+    ctx => {
+      const results = ctx.messages.filter(m => m.role === "toolResult").slice(-13);
+      for (let i = 0; i < 4; i++) {
+        assert.equal(results[i]!.isError, false, `合法绑定读取 ${results[i]!.toolName} 必须成功`);
+      }
+      const frozenText = (results[3]!.content[0] as { text: string }).text;
+      assert.ok(frozenText.includes(frozenDigest) && frozenText.includes("作品A已认可稿"), "绑定 read_artifact 必须可读到冻结修订摘要");
+      boundReadOk = true;
+      for (const errRes of results.slice(4)) {
+        assert.equal(errRes.isError, true, `越权调用 ${errRes.toolName} 必须报错`);
+        forbiddenInPiErrors += 1;
+      }
+      // 使用 allowedAssets 的 digest 与 read_run 的时长调用 render_project mixed_concat 完成本地免费成片交付
+      const runJson = JSON.parse((results[0]!.content[0] as { text: string }).text) as {
+        outputRevisions: { artifactId: string; revisionId: string }[];
+      };
+      const r0 = allowedAssetRevisions.find(r => r.revisionId === runJson.outputRevisions[0]!.revisionId)!;
+      const r1 = allowedAssetRevisions.find(r => r.revisionId === runJson.outputRevisions[1]!.revisionId)!;
+      assert.equal(r0.durationMs, 15000);
+      assert.equal(r1.durationMs, 15000);
+      return fauxAssistantMessage([fauxToolCall("render_project", asJsonArgs({
+        workId: workAId,
+        title: "作品A 20秒自动成片",
+        scope: "按原委托本地免费混剪",
+        purpose: "draft",
+        inputSources: [
+          { kind: "artifact_revision", artifactId: r0.artifactId, revisionId: r0.revisionId, digest: r0.digest },
+          { kind: "artifact_revision", artifactId: r1.artifactId, revisionId: r1.revisionId, digest: r1.digest },
+        ],
+        reviewInputs: [],
+        operations: [{
+          operationId: "mix",
+          outputSlot: "out",
+          target: finalVideoTarget("20秒自动成片"),
+          inputs: [
+            { kind: "artifact_revision", artifactId: r0.artifactId, revisionId: r0.revisionId, digest: r0.digest },
+            { kind: "artifact_revision", artifactId: r1.artifactId, revisionId: r1.revisionId, digest: r1.digest },
+          ],
+          parameters: {
+            assembly: "mixed_concat",
+            format: "mp4",
+            width: 1280,
+            height: 720,
+            segmentIds: ["s1", "s2"],
+            segments: [
+              { kind: "video", inputSlot: 0, startMs: 0, durationMs: 15000, originalGain: 1 },
+              { kind: "video", inputSlot: 1, startMs: 0, durationMs: 5000, originalGain: 1 },
+            ],
+          },
+        }],
+      }))]);
+    },
+    () => fauxAssistantMessage("已完成本地免费混剪交付。"),
+  ]);
+
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
+
+  assert.deepEqual(continuationTools, [...CONTINUATION_ACTIVE_TOOLS].sort(), "续剪回合 Pi 激活工具集必须严格收窄为最小白名单");
+  const contToolList: readonly string[] = continuationTools;
+  const forbiddenNames: string[] = ["prepare_production", "deliver_artifacts", "publish_project", "confirm_review", "list_production", "read_material_batch", "search_materials", "read_skill_file", ...CREATIVE_TOOL_NAMES];
+  for (const forbidden of forbiddenNames) {
+    assert.equal(contToolList.includes(forbidden), false, `续剪回合 Pi 工具列表不得暴露 ${forbidden}`);
+  }
+  assert.deepEqual(continuationStateWorks.map(w => w.id), [workAId], "续剪上下文只能暴露绑定作品");
+  assert.equal(boundReadOk, true);
+  assert.equal(forbiddenInPiErrors, 9);
+  const cont1 = getContinuationForRun(runtime.database, run1.id)!;
+  assert.equal(cont1.state, "completed");
+  assert.ok(cont1.delivery_run_id);
+  await runtime.worker!.pollOnce();
+  const cutRun1 = runtime.service.getRun(ownerId, cont1.delivery_run_id!);
+  assert.equal(cutRun1.state, "succeeded");
+  assert.equal((await probeVideoFile(runtime.service.readBlob(ownerId, cutRun1.operations[0]!.media!.blobId).path)).videoDurationMs, 20000);
+
+  // —— 验证续剪成功后，同一复用会话的下一轮普通对话恢复完整工具集并可正常交付草稿 ——
+  let restoredAfterSuccess: string[] = [];
+  let normalDeliverOk = false;
+  runtime.host.faux!.setResponses([
+    ctx => {
+      restoredAfterSuccess = activeToolNamesNow(ctx);
+      return fauxAssistantMessage([fauxToolCall("deliver_artifacts", asJsonArgs({
+        items: [{ mode: "create", title: "续剪后新脚本", kind: "script", content: { format: "markdown", text: "恢复正常后的草稿" } }],
+      }))]);
+    },
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      normalDeliverOk = res.isError === false;
+      return fauxAssistantMessage("普通对话工具已恢复。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("给我写一段新的开场脚本草稿"));
+  await waitIdle(runtime, conv.id);
+  assert.deepEqual(restoredAfterSuccess, normalToolsTurn1, "续剪完成后复用会话必须完整恢复普通工具集");
+  assert.equal(normalDeliverOk, true, "恢复后的普通回合必须能正常调用 deliver_artifacts");
+
+  // —— 子场景 2：续剪回合失败后，同一复用会话下一轮仍恢复全部普通工具 ——
+  const prop2 = await prepareWorkAProposal("用 Flow 做20秒，出好后直接帮我合并成片，不用等我");
+  const run2 = runtime.service.acceptProposal(ownerId, prop2.id, { commandId: cmd(), proposalDigest: prop2.digest }).run;
+  let failedContTools: string[] = [];
+  runtime.host.faux!.setResponses([
+    ctx => {
+      failedContTools = activeToolNamesNow(ctx);
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: "simulated continuation failure" });
+    },
+  ]);
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
+  assert.deepEqual(failedContTools, [...CONTINUATION_ACTIVE_TOOLS].sort());
+  assert.equal(getContinuationForRun(runtime.database, run2.id)?.state, "failed");
+
+  let restoredAfterFail: string[] = [];
+  runtime.host.faux!.setResponses([
+    ctx => {
+      restoredAfterFail = activeToolNamesNow(ctx);
+      return fauxAssistantMessage("失败后已恢复普通工具。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("聊聊下一条视频思路"));
+  await waitIdle(runtime, conv.id);
+  assert.deepEqual(restoredAfterFail, normalToolsTurn1, "续剪失败后复用会话必须完整恢复普通工具集");
+
+  // —— 子场景 3：续剪回合被停止/取消后，同一复用会话下一轮仍恢复全部普通工具 ——
+  const prop3 = await prepareWorkAProposal("用 Flow 做20秒，出好后直接帮我合并成片，不用等我");
+  const run3 = runtime.service.acceptProposal(ownerId, prop3.id, { commandId: cmd(), proposalDigest: prop3.digest }).run;
+  let stoppedContTools: string[] = [];
+  runtime.host.faux!.setResponses([
+    ctx => {
+      stoppedContTools = activeToolNamesNow(ctx);
+      const contReqId = (parseFrameState(ctx) as { requestId: string }).requestId;
+      runtime.service.stopRequest(ownerId, contReqId, { commandId: cmd() });
+      return fauxAssistantMessage([fauxToolCall("read_run", { runId: run3.id })]);
+    },
+    () => fauxAssistantMessage("已停止。"),
+  ]);
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
+  assert.deepEqual(stoppedContTools, [...CONTINUATION_ACTIVE_TOOLS].sort());
+  assert.equal(getContinuationForRun(runtime.database, run3.id)?.state, "cancelled");
+
+  let restoredAfterCancel: string[] = [];
+  runtime.host.faux!.setResponses([
+    ctx => {
+      restoredAfterCancel = activeToolNamesNow(ctx);
+      return fauxAssistantMessage("取消后已恢复普通工具。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("继续普通对话"));
+  await waitIdle(runtime, conv.id);
+  assert.deepEqual(restoredAfterCancel, normalToolsTurn1, "续剪停止/取消后复用会话必须完整恢复普通工具集");
+  assert.equal(openSessionCount, 1, "全部正常回合与续剪回合必须复用同一个 Pi AgentSession");
+
+  // —— 子场景 4：OpenAI Responses before_provider_request 在续剪回合跳过 web_search，普通回合照常注入 ——
+  const responsesHost = new PiRuntimeHost({
+    dataDir: path.join(dir, "openai-hook"),
+    skillsRoot: defaultSkillsRoot,
+    textVersions: () => ({
+      providerId: "openai-test",
+      modelId: "gpt-5.4",
+      protocol: "openai-responses",
+      baseUrl: "https://api.example.invalid/v1",
+      apiKey: "test-key",
+      contextWindowTokens: 128_000,
+      maxOutputTokens: 16_384,
+      thinkingLevel: "medium",
+    }),
+  });
+  await responsesHost.init();
+  const responsesSelection = await responsesHost.modelForBinding({
+    providerId: "openai-test",
+    modelId: "gpt-5.4",
+    connectionId: "conn-1",
+    configurationRevisionId: "rev-1",
+  });
+  let inContinuation = true;
+  const { session: responsesSession } = await responsesHost.openConversationSession(
+    "conv-hook",
+    "s1",
+    [],
+    [],
+    responsesSelection,
+    undefined,
+    () => null,
+    () => null,
+    { isContinuationTurn: () => inContinuation },
+  );
+  t.after(() => responsesSession.dispose());
+  const contPayload = await responsesSession.extensionRunner!.emitBeforeProviderRequest({
+    tools: [{ type: "function", name: "read_run" }],
+  }) as { tools?: { type?: string }[] };
+  assert.equal(
+    (contPayload.tools ?? []).some(tool => tool.type === "web_search"),
+    false,
+    "续剪回合 OpenAI Responses 不得注入 web_search",
+  );
+  inContinuation = false;
+  const normalPayload = await responsesSession.extensionRunner!.emitBeforeProviderRequest({
+    tools: [{ type: "function", name: "read_run" }],
+  }) as { tools?: { type?: string }[] };
+  assert.equal(
+    (normalPayload.tools ?? []).some(tool => tool.type === "web_search"),
+    true,
+    "普通回合 OpenAI Responses 应正常保留 web_search 注入",
+  );
+});
+
+test("业务出口层硬拦：即使绕过 Pi 工具裁剪直调 BusinessTools，仍严禁封存/无绑定交付/跨作品读写/审批/覆盖未受理草稿", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-cont-biz-guard-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-16T01:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  const runtime = await openDirectorRuntime(dir, mock.client, clock);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "业务出口硬拦" }).conversation;
+  let workAId = "";
+  let workBId = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([
+      fauxToolCall("start_work", { title: "绑定作品A" }),
+      fauxToolCall("start_work", { title: "无关作品B" }),
+    ]),
+    ctx => {
+      const works = parseFrameState(ctx)!.works as { id: string; title: string }[];
+      workAId = works.find(w => w.title === "绑定作品A")!.id;
+      workBId = works.find(w => w.title === "无关作品B")!.id;
+      return fauxAssistantMessage("建好了。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("建两个作品"));
+  await waitIdle(runtime, conv.id);
+
+  // 通过真实内核建立已认可脚本的作品 A（进入冻结允许清单），以及同作品未授权草稿、代码工程和无关作品 B 的修订
+  const confirmedBizA = seedConfirmedWork(runtime.database, clock(), { ownerId, conversationId: conv.id }, "绑定作品A");
+  workAId = confirmedBizA.workId;
+  assert.equal(confirmedBizA.content.kind, "artifact_revision");
+  const frozenArtId = confirmedBizA.content.artifactId;
+  const frozenRevId = confirmedBizA.content.revisionId;
+
+  const unapprovedArtId = "art-biz-unapproved";
+  const unapprovedRevId = "rev-biz-unapproved";
+  runtime.database.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,31,?,?)",
+  ).run(unapprovedArtId, conv.id, ownerId, "未授权草稿", "script", workAId, unapprovedRevId, clock(), clock());
+  runtime.database.prepare(
+    "INSERT INTO artifact_revisions(id,artifact_id,revision_number,origin_kind,digest,content_json,created_at) VALUES(?,?,1,'delivered',?,?,?)",
+  ).run(unapprovedRevId, unapprovedArtId, "2".repeat(64), JSON.stringify({ format: "markdown", text: "未授权草稿" }), clock());
+
+  const workBArtId = "art-biz-workb";
+  const workBRevId = "rev-biz-workb";
+  runtime.database.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,32,?,?)",
+  ).run(workBArtId, conv.id, ownerId, "作品B脚本", "script", workBId, workBRevId, clock(), clock());
+  runtime.database.prepare(
+    "INSERT INTO artifact_revisions(id,artifact_id,revision_number,origin_kind,digest,content_json,created_at) VALUES(?,?,1,'delivered',?,?,?)",
+  ).run(workBRevId, workBArtId, "3".repeat(64), JSON.stringify({ format: "markdown", text: "作品B正文" }), clock());
+
+  const projArtId = "art-biz-project";
+  const projRevId = "rev-biz-project";
+  runtime.database.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,33,?,?)",
+  ).run(projArtId, conv.id, ownerId, "代码工程", "project", workAId, projRevId, clock(), clock());
+  runtime.database.prepare(
+    "INSERT INTO artifact_revisions(id,artifact_id,revision_number,origin_kind,digest,content_json,created_at) VALUES(?,?,1,'tool_auxiliary',?,?,?)",
+  ).run(projRevId, projArtId, "4".repeat(64), JSON.stringify({
+    format: "project", files: [], entrypoint: { argv: ["node", "index.js"] }, runtimeImage: "img", dependencyLocks: [], timelineFiles: [], sourceRevisions: [],
+  }), clock());
+
+  // 准备作品 A 的委托提案并出片；在续剪回合执行期间用真实 running RequestContext 直接测试 BusinessTools
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+      spec: {
+        workId: workAId,
+        title: "作品A直调测试",
+        purpose: "draft",
+        scope: "直调硬拦验证",
+        inputSources: [],
+        reviewInputs: [],
+        outputTarget: finalVideoTarget(),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "video", outputSlot: "final", kind: "video", model: flowModel, modelSource: "user_named",
+          inputs: [{ kind: "text", text: "海湾。\n镜头1：日出。\n镜头2：帆船。" }],
+          parameters: { durationSeconds: 20, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+        }],
+        finalOutput: { operationId: "video", outputSlot: "final" },
+      },
+    }))]),
+    () => fauxAssistantMessage("提案就绪。"),
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 做20秒，出好后直接帮我合并成片，不用等我"));
+  await waitIdle(runtime, conv.id);
+  const propA = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items[0]!;
+  const runA = runtime.service.acceptProposal(ownerId, propA.id, { commandId: cmd(), proposalDigest: propA.digest }).run;
+
+  const directTools = new BusinessTools(
+    runtime.database,
+    clock,
+    () => ({ "video:omni-flash-1.2": flowVideoCatalogEntry(flowProfile, flowModel), "render:mixed_concat": mixedRenderCatalogEntry() }),
+    undefined,
+    runtime.production!.blobs,
+    undefined,
+    runtime.production!,
+    undefined,
+    false,
+    mock.client,
+    new EditService(runtime.database, clock, new EventHub(), runtime.production!),
+  );
+
+  let directChecksRan = false;
+  let directChecksError: unknown = null;
+  const expectErrCode = async (fn: () => Promise<unknown>, code: string, label: string) => {
+    try {
+      await fn();
+      throw new Error(`预期拒绝但放行了: ${label}`);
+    } catch (error) {
+      assert.ok(error instanceof AgentError || error instanceof AgentToolError, `${label} 必须抛出 AgentError/AgentToolError，实际为 ${String(error)}`);
+      assert.equal(error.code, code, `${label} 期望错误码 ${code}，实际 ${error.code}: ${error.message}`);
+    }
+  };
+
+  runtime.host.faux!.setResponses([
+    async ctx => {
+      try {
+        const state = parseFrameState(ctx) as { requestId: string; actionSourceMessageId: string };
+        const reqRow = runtime.database.prepare("SELECT execution_epoch FROM requests WHERE id = ?").get(state.requestId) as { execution_epoch: number };
+        const reqCtx = {
+          actorId: ownerId,
+          conversationId: conv.id,
+          requestId: state.requestId,
+          executionEpoch: reqRow.execution_epoch,
+          target: null,
+          actionSourceMessageId: state.actionSourceMessageId,
+          toolCallId: "direct-audit-call",
+        } as unknown as RequestContext;
+        const runOutput = runtime.service.getRun(ownerId, runA.id).outputRevisions[0]!;
+        const runOutputDigest = (runtime.database.prepare("SELECT digest FROM artifact_revisions WHERE id = ?").get(runOutput.revisionId) as { digest: string }).digest;
+        const workAProj = await directTools.readWork(reqCtx, { workId: workAId });
+        const existingGroup = workAProj.reviewGroups[0]!;
+        const existingItem = existingGroup.items[0]!;
+
+        // 1) 正向绑定读全部通过
+        assert.equal((await directTools.readRun(reqCtx, { runId: runA.id })).id, runA.id);
+        assert.equal((await directTools.readProposal(reqCtx, { proposalId: propA.id })).id, propA.id);
+        assert.equal((await directTools.readArtifact(reqCtx, { artifactId: frozenArtId, revisionId: frozenRevId })).revisionId, frozenRevId);
+
+        // 2) 非白名单危险工具全部硬拦 AUTHORIZATION_REQUIRED
+        await expectErrCode(() => directTools.publishProject(reqCtx, {
+          workId: workAId, title: "封存", files: ["index.js"], entrypoint: { argv: ["node", "index.js"] },
+          dependencyLocks: [], timelineFiles: [], sourceRevisions: [],
+        }), "AUTHORIZATION_REQUIRED", "publish_project");
+        await expectErrCode(() => directTools.deliverArtifacts(reqCtx, {
+          items: [{ mode: "create", title: "无绑定草稿", kind: "script", content: { format: "markdown", text: "越界" } }],
+        }), "AUTHORIZATION_REQUIRED", "deliver_artifacts 无 reviewGroups");
+        await expectErrCode(() => directTools.deliverArtifacts(reqCtx, {
+          items: [{ mode: "create", title: "带组草稿", kind: "script", content: { format: "markdown", text: "越界" } }],
+          reviewGroups: [{ workId: workAId, group: { mode: "existing", groupId: existingGroup.id }, items: [{ item: { mode: "existing", itemId: existingItem.id }, itemIndex: 0, inputSources: [], reviewInputs: [], purpose: "draft" }] }],
+        }), "AUTHORIZATION_REQUIRED", "deliver_artifacts 带 reviewGroups");
+        await expectErrCode(() => directTools.listProduction(reqCtx, { kind: "runs", limit: 10 }), "AUTHORIZATION_REQUIRED", "list_production");
+        await expectErrCode(() => directTools.readMaterialBatch(reqCtx, { batchId: "batch-any" }), "AUTHORIZATION_REQUIRED", "read_material_batch");
+        await expectErrCode(() => directTools.confirmReview(reqCtx, {
+          workId: workAId,
+          groupId: existingGroup.id,
+          items: [{ itemId: existingItem.id, source: { kind: "artifact_revision", artifactId: runOutput.artifactId, revisionId: runOutput.revisionId, digest: runOutputDigest } }],
+          action: "finalize_video",
+        }), "AUTHORIZATION_REQUIRED", "confirm_review");
+        await expectErrCode(() => directTools.startWork(reqCtx, { title: "新作品" }), "AUTHORIZATION_REQUIRED", "start_work");
+        await expectErrCode(() => directTools.updateWorkMemory(reqCtx, { workId: workAId, constraints: ["越权改记忆"] }), "AUTHORIZATION_REQUIRED", "update_work_memory");
+
+        // 3) 跨作品 / 未绑定读写全部硬拦
+        await expectErrCode(() => directTools.readRun(reqCtx, { runId: "run-other" }), "TARGET_SCOPE_MISMATCH", "read_run 越界");
+        await expectErrCode(() => directTools.readProposal(reqCtx, { proposalId: "prop-other" }), "TARGET_SCOPE_MISMATCH", "read_proposal 越界");
+        await expectErrCode(() => directTools.readWork(reqCtx, { workId: workBId }), "TARGET_SCOPE_MISMATCH", "read_work 跨作品");
+        await expectErrCode(() => directTools.readWork(reqCtx, { workId: workAId, activate: true }), "AUTHORIZATION_REQUIRED", "read_work activate");
+        await expectErrCode(() => directTools.readArtifact(reqCtx, { artifactId: workBArtId, revisionId: workBRevId }), "TARGET_SCOPE_MISMATCH", "read_artifact 跨作品");
+        await expectErrCode(() => directTools.readArtifact(reqCtx, { artifactId: unapprovedArtId, revisionId: unapprovedRevId }), "AUTHORIZATION_REQUIRED", "read_artifact 未授权草稿");
+        await expectErrCode(() => directTools.readArtifact(reqCtx, { artifactId: projArtId, revisionId: projRevId }), "AUTHORIZATION_REQUIRED", "read_artifact 代码工程");
+
+        // 4) edit_video 非 direct 与 render_project 越权参数（code_project / production / 覆盖未受理草稿 / parent）全部硬拦
+        await expectErrCode(() => directTools.editVideo(reqCtx, { action: "read" }), "AUTHORIZATION_REQUIRED", "edit_video read");
+        await expectErrCode(() => directTools.editVideo(reqCtx, { action: "patch", runId: runA.id, baseRevisionId: runOutput.revisionId, originalGain: 0.5 }), "AUTHORIZATION_REQUIRED", "edit_video patch");
+        const validRef = { kind: "artifact_revision" as const, artifactId: runOutput.artifactId, revisionId: runOutput.revisionId, digest: runOutputDigest };
+        await expectErrCode(() => directTools.renderProject(reqCtx, {
+          workId: workAId, title: "禁止代码渲染", scope: "越权", purpose: "draft",
+          inputSources: [validRef], reviewInputs: [],
+          operations: [{
+            operationId: "code", outputSlot: "out", target: finalVideoTarget(),
+            inputs: [{ kind: "artifact_revision", artifactId: projArtId, revisionId: projRevId, digest: "4".repeat(64) }],
+            parameters: {
+              assembly: "code_project",
+              projectRevision: { artifactId: projArtId, revisionId: projRevId },
+              entrypoint: { argv: ["node", "index.js"] },
+              outputPath: "out.mp4",
+              expectedMediaKind: "video",
+              format: "mp4",
+              width: 1280,
+              height: 720,
+              fps: 24,
+            },
+          }],
+        }), "AUTHORIZATION_REQUIRED", "render_project code_project");
+        await expectErrCode(() => directTools.renderProject(reqCtx, {
+          workId: workAId, title: "禁止签发production", scope: "越权", purpose: "production",
+          inputSources: [validRef], reviewInputs: [],
+          operations: [{
+            operationId: "mix", outputSlot: "out", target: finalVideoTarget(), inputs: [validRef],
+            parameters: { assembly: "mixed_concat", format: "mp4", width: 1280, height: 720, segmentIds: ["s1"], segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 5000, originalGain: 1 }] },
+          }],
+        }), "AUTHORIZATION_REQUIRED", "render_project production");
+        await expectErrCode(() => directTools.renderProject(reqCtx, {
+          workId: workAId, title: "禁止覆盖未受理草稿", scope: "越权", purpose: "draft",
+          inputSources: [validRef], reviewInputs: [],
+          operations: [{
+            operationId: "mix", outputSlot: "out",
+            target: { group: { mode: "existing", groupId: existingGroup.id }, item: { mode: "existing", itemId: existingItem.id } },
+            inputs: [validRef],
+            parameters: { assembly: "mixed_concat", format: "mp4", width: 1280, height: 720, segmentIds: ["s1"], segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 5000, originalGain: 1 }] },
+          }],
+        }), "AUTHORIZATION_REQUIRED", "render_project 覆盖既有未受理草稿");
+        await expectErrCode(() => directTools.renderProject(reqCtx, {
+          workId: workAId, title: "禁止带parent继承", scope: "越权", purpose: "draft",
+          inputSources: [validRef], reviewInputs: [],
+          operations: [{
+            operationId: "mix", outputSlot: "out", target: finalVideoTarget(), inputs: [validRef],
+            parameters: { assembly: "mixed_concat", format: "mp4", width: 1280, height: 720, segmentIds: ["s1"], segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 5000, originalGain: 1 }] },
+          }],
+        }, runA.id), "AUTHORIZATION_REQUIRED", "render_project parent");
+
+        directChecksRan = true;
+      } catch (error) {
+        directChecksError = error;
+      }
+      return fauxAssistantMessage("业务出口硬拦测试完毕。");
+    },
+  ]);
+
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
+  if (directChecksError) throw directChecksError;
+  assert.equal(directChecksRan, true, "直调 BusinessTools 硬拦检查必须执行完成");
+});
+
+test("提案 armed 时回复提案发取消或改提示词即时撤销并推送 proposal.changed；回复确认制作（acceptMessage）仍正常绑定并接续", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-cont-proposal-reply-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-16T02:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  const runtime = await openDirectorRuntime(dir, mock.client, clock);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const prepareArmed = async (title: string) => {
+    const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title }).conversation;
+    let wId = "";
+    runtime.host.faux!.setResponses([
+      () => fauxAssistantMessage([fauxToolCall("start_work", { title })]),
+      ctx => {
+        const works = parseFrameState(ctx)!.works as { id: string }[];
+        wId = works[0]!.id;
+        return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+          spec: {
+            workId: wId,
+            title: `${title}提案`,
+            purpose: "draft",
+            scope: "生成原片",
+            inputSources: [],
+            reviewInputs: [],
+            outputTarget: finalVideoTarget(),
+            maxSpend: { currency: "CNY", amountMinor: 0 },
+            operations: [{
+              operationId: "video", outputSlot: "final", kind: "video", model: flowModel, modelSource: "user_named",
+              inputs: [{ kind: "text", text: "海湾帆船。\n镜头1：启航。\n镜头2：远航。" }],
+              parameters: { durationSeconds: 20, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+            }],
+            finalOutput: { operationId: "video", outputSlot: "final" },
+          },
+        }))]);
+      },
+      () => fauxAssistantMessage("提案已就绪。"),
+    ]);
+    await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 做20秒，出好后直接帮我合并成片，不用等我"));
+    await waitIdle(runtime, conv.id);
+    const proposal = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items[0]!;
+    assert.equal(proposal.autoEdit, "planned");
+    assert.equal(getContinuationForProposal(runtime.database, proposal.id)?.state, "armed_on_proposal");
+    return { convId: conv.id, workId: wId, proposal };
+  };
+
+  // (1) 带 proposalRef 回复“不要自动剪只要原片”：必须即时撤销 armed_on_proposal、投影 autoEdit=stopped 并写入 proposal.changed
+  const caseCancel = await prepareArmed("回复提案取消自动剪");
+  const evBefore1 = runtime.database.prepare(
+    "SELECT COUNT(*) FROM events WHERE conversation_id = ? AND kind = 'proposal.changed' AND entity_id = ?",
+  ).pluck().get(caseCancel.convId, caseCancel.proposal.id) as number;
+  runtime.host.faux!.setResponses([() => fauxAssistantMessage("好的，只出原片不自动剪。")]);
+  await runtime.service.sendMessage(ownerId, caseCancel.convId, msgInput("不要自动剪只要原片", {
+    proposalRef: { proposalId: caseCancel.proposal.id, digest: caseCancel.proposal.digest },
+  }));
+  // 在回合刚落库、甚至未等 Pi 回复前即可同步看到撤销结果，等空闲后复核一致
+  assert.equal(getContinuationForProposal(runtime.database, caseCancel.proposal.id)?.state, "cancelled");
+  assert.equal(runtime.service.readProposal(ownerId, caseCancel.proposal.id).autoEdit, "stopped");
+  const evAfter1 = runtime.database.prepare(
+    "SELECT COUNT(*) FROM events WHERE conversation_id = ? AND kind = 'proposal.changed' AND entity_id = ?",
+  ).pluck().get(caseCancel.convId, caseCancel.proposal.id) as number;
+  assert.ok(evAfter1 > evBefore1, "回复提案取消自动剪必须即时写入 proposal.changed 事件");
+  await waitIdle(runtime, caseCancel.convId);
+
+  // (2) 带 proposalRef 回复改提示词：同样必须即时撤销 armed_on_proposal 并写入 proposal.changed
+  const caseModify = await prepareArmed("回复提案改提示词");
+  const evBefore2 = runtime.database.prepare(
+    "SELECT COUNT(*) FROM events WHERE conversation_id = ? AND kind = 'proposal.changed' AND entity_id = ?",
+  ).pluck().get(caseModify.convId, caseModify.proposal.id) as number;
+  runtime.host.faux!.setResponses([() => fauxAssistantMessage("好的，我按新提示词调整。")]);
+  await runtime.service.sendMessage(ownerId, caseModify.convId, msgInput("把第二镜提示词改成金色晚霞", {
+    proposalRef: { proposalId: caseModify.proposal.id, digest: caseModify.proposal.digest },
+  }));
+  assert.equal(getContinuationForProposal(runtime.database, caseModify.proposal.id)?.state, "cancelled");
+  assert.equal(runtime.service.readProposal(ownerId, caseModify.proposal.id).autoEdit, "stopped");
+  const evAfter2 = runtime.database.prepare(
+    "SELECT COUNT(*) FROM events WHERE conversation_id = ? AND kind = 'proposal.changed' AND entity_id = ?",
+  ).pluck().get(caseModify.convId, caseModify.proposal.id) as number;
+  assert.ok(evAfter2 > evBefore2, "回复提案改提示词必须即时写入 proposal.changed 事件");
+  await waitIdle(runtime, caseModify.convId);
+
+  // (3) 带 proposalRef 发送精确确认“确认制作”（走 ProductionService.acceptMessage）：
+  // 先 admit 绑定 cont.run_id，再落库同时带 proposalIds + runIds 的确认消息，不撤销且出片后正常自动接续交付！
+  const caseConfirm = await prepareArmed("回复提案确认制作");
+  const confirmReceipt = await runtime.service.sendMessage(ownerId, caseConfirm.convId, msgInput("确认制作", {
+    proposalRef: { proposalId: caseConfirm.proposal.id, digest: caseConfirm.proposal.digest },
+  }));
+  const confirmedRunId = confirmReceipt.receipt.runId!;
+  assert.ok(confirmedRunId, "acceptMessage 必须受理并创建 run");
+  assert.equal(getContinuationForRun(runtime.database, confirmedRunId)?.state, "waiting_for_run");
+  assert.equal(runtime.service.readProposal(ownerId, caseConfirm.proposal.id).autoEdit, "waiting");
+
+  let wokeOnConfirmMessage = 0;
+  runtime.host.faux!.setResponses([
+    ctx => {
+      wokeOnConfirmMessage += 1;
+      const cont = parseFrameState(ctx)!.activeContinuation as { triggerRunId: string };
+      return fauxAssistantMessage([fauxToolCall("read_run", { runId: cont.triggerRunId })]);
+    },
+    ctx => {
+      const runJson = JSON.parse((ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content[0] as { text: string }).text) as {
+        outputRevisions: { artifactId: string; revisionId: string }[];
+      };
+      return fauxAssistantMessage([fauxToolCall("edit_video", {
+        action: "direct",
+        workId: caseConfirm.workId,
+        clips: [
+          { source: runJson.outputRevisions[0]!, startMs: 0, endMs: 15000 },
+          { source: runJson.outputRevisions[1]!, startMs: 0, endMs: 5000 },
+        ],
+      })]);
+    },
+    () => fauxAssistantMessage("确认制作后自动续剪交付完成。"),
+  ]);
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  await waitIdle(runtime, caseConfirm.convId);
+  assert.equal(wokeOnConfirmMessage, 1, "回复提案确认制作后必须正常唤醒自动接续");
+  const finalConfirmCont = getContinuationForRun(runtime.database, confirmedRunId)!;
+  assert.equal(finalConfirmCont.state, "completed");
+  assert.ok(finalConfirmCont.delivery_run_id);
+  assert.equal(runtime.service.readProposal(ownerId, caseConfirm.proposal.id).autoEdit, "submitted");
+});

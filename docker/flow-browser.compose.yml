@@ -60,7 +60,7 @@ services:
       - no-new-privileges:true
       # 仅容器范围的最小 seccomp（基于 Moby v27.5.1 default.json，仅放行 Chromium 非特权 userns 沙箱所需的 chroot/clone/clone3/setns/unshare）
       - seccomp:${FLOW_SECCOMP_PROFILE:-./flow-browser-seccomp.json}
-    mem_limit: 1536m
+    mem_limit: ${FLOW_BROWSER_MEM_LIMIT:-1792m}
     cpus: "1.5"
     pids_limit: 512
     stop_grace_period: 25s

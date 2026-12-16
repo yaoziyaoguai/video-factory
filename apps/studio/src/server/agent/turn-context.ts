@@ -6,6 +6,8 @@ import type { MaterialBatchIndexItem, ProductionSpec } from "../../shared/agent/
 
 import { contextIndexColumns, contextProductionIndex, type ContextIndexRow } from "./production-index.js";
 import { enabledStockServices } from "./stock-providers.js";
+import { readDirectorContextForTurn, type DirectorWorkView } from "./director/work-memory.js";
+import { batchReadProposalAutoEdits } from "./director/continuation.js";
 
 export const confirmationWorkQuery = `SELECT work_id FROM (
   SELECT work_id FROM work_review_confirmations WHERE subject_scope='work_item' AND source_kind='user_message' AND source_id=@sourceId
@@ -30,18 +32,42 @@ export function readTurnEnvelope(db: AgentDatabase, requestId: string, sourceId:
       (SELECT json_group_array(json_object('batchId',id,'requestId',request_id,'messageId',message_id,
         'query',query_json,'retrievedAt',retrieved_at,'resultCount',json_array_length(results_json))) FROM
         (SELECT id,request_id,message_id,query_json,retrieved_at,results_json FROM material_search_batches
-         WHERE conversation_id=r.conversation_id ORDER BY created_at DESC,rowid DESC LIMIT 100)) AS batches
+         WHERE conversation_id=r.conversation_id ORDER BY created_at DESC,rowid DESC LIMIT 100)) AS batches,
+      (SELECT json_group_array(json_object('id',id,'workId',work_id,'proposalId',proposal_id,'runId',run_id,'state',state,'delegationJson',delegation_json)) FROM
+        (SELECT id,work_id,proposal_id,run_id,state,delegation_json FROM director_continuations
+         WHERE owner_id=r.owner_id AND conversation_id=r.conversation_id
+           AND state IN ('armed_on_proposal','waiting_for_run','enqueued','running')
+         ORDER BY created_at DESC LIMIT 10)) AS active_continuations,
+      (EXISTS (SELECT 1 FROM director_work_memory WHERE owner_id=r.owner_id AND conversation_id=r.conversation_id)
+       OR EXISTS (SELECT 1 FROM production_runs WHERE owner_id=r.owner_id AND conversation_id=r.conversation_id AND state='succeeded')
+       OR EXISTS (SELECT 1 FROM artifacts a JOIN artifact_revisions ar ON ar.id=a.head_revision_id
+         WHERE a.owner_id=r.owner_id AND a.conversation_id=r.conversation_id
+           AND ar.origin_kind IN ('user_upload','library_import') AND json_extract(ar.content_json,'$.format')='media')
+       OR EXISTS (SELECT 1 FROM material_search_batches WHERE owner_id=r.owner_id AND conversation_id=r.conversation_id)) AS has_director_data
     FROM requests r JOIN messages m ON m.id=@sourceId AND m.conversation_id=r.conversation_id
     WHERE r.id=@requestId AND r.execution_epoch=@epoch AND r.state='running' AND r.stop_requested=0`)
     .get({ requestId, sourceId, epoch }) as (ContextMessage & ContextIndexRow & Pick<RequestRow, "id" | "owner_id" | "message_id" | "delivery_closed"> &
-      { conversation_id: string; services: string; request_target: string | null; confirmed_work: string | null; prepared: string; locks: string; inputs: string; batches: string }) | undefined;
+      { conversation_id: string; services: string; request_target: string | null; confirmed_work: string | null; prepared: string; locks: string; inputs: string; batches: string; active_continuations: string; has_director_data: number }) | undefined;
   if (!row) return null;
+  const activeContinuations = (JSON.parse(row.active_continuations) as {
+    id: string; workId: string; proposalId: string; runId: string | null;
+    state: "armed_on_proposal" | "waiting_for_run" | "enqueued" | "running"; delegationJson: string;
+  }[]).map(item => ({
+    id: item.id,
+    workId: item.workId,
+    proposalId: item.proposalId,
+    runId: item.runId,
+    state: item.state,
+    targetDurationSeconds: (JSON.parse(item.delegationJson) as { targetDurationSeconds?: number | null }).targetDurationSeconds ?? null,
+  }));
   return {
     request: { ...row, target_json: row.request_target }, message: row,
     productionIndex: contextProductionIndex(row, row.conversation_id),
     services: enabledStockServices(JSON.parse(row.services) as { id: string; enabled: boolean; configured: boolean }[]),
     confirmedWork: row.confirmed_work, prepared: JSON.parse(row.prepared) as string[], locks: JSON.parse(row.locks) as string[],
     inputs: JSON.parse(row.inputs) as { work: string; source_key: string; path: string }[],
+    activeContinuations,
+    hasDirectorData: Boolean(row.has_director_data),
     batches: (JSON.parse(row.batches) as (Omit<MaterialBatchIndexItem, "query"> & { query: string })[])
       .map(batch => ({ ...batch, query: parseStoredQuery(batch.query) })),
   };
@@ -102,6 +128,17 @@ export function referencedTurnProposals(db: AgentDatabase, ownerId: string, conv
   });
   const mixedIds = proposals.filter(p => p.mixed).map(p => p.row.id);
   const audio = mixedIds.length ? batchAudioInputs(db, ownerId, conversationId, mixedIds) : undefined;
+  const autoEdits = batchReadProposalAutoEdits(db, proposals.map(p => ({ id: p.row.id, state: p.row.state })));
   return proposals.map(({ row, spec, mixed }) => projectProposal(row, spec,
-    mixed ? productionAudioFacts(db, spec, row.accepted_ordinal ?? Number.MAX_SAFE_INTEGER, audio).audioSummary : undefined, null));
+    mixed ? productionAudioFacts(db, spec, row.accepted_ordinal ?? Number.MAX_SAFE_INTEGER, audio).audioSummary : undefined, null, autoEdits.get(row.id)));
+}
+
+export function readTurnDirectorContext(
+  db: AgentDatabase,
+  ownerId: string,
+  conversationId: string,
+  editingWorkId: string | null,
+  enabledFreeKinds: readonly string[] = [],
+): { activeWork: DirectorWorkView } | null {
+  return readDirectorContextForTurn(db, ownerId, conversationId, editingWorkId, enabledFreeKinds);
 }

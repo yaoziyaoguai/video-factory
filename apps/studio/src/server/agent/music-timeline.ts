@@ -55,7 +55,7 @@ export function recutMusic(music: MixedConcatMusic, keep: { startMs: number; end
 export function musicFilters(plan: MixedConcatMusic, index: number, targetSeconds: number) {
   const filters: string[] = [];
   const effects = [
-    "aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=stereo",
+    "aresample=48000", "aformat=sample_rates=48000:sample_fmts=fltp:channel_layouts=stereo",
     `atrim=start=${plan.sourceStartMs / 1000}:duration=${plan.sourceDurationMs / 1000}`, "asetpts=PTS-STARTPTS",
   ];
   // aloop 的 size 是重采样后的每声道样本数；只缓存选区，不循环整份源文件。
@@ -63,15 +63,17 @@ export function musicFilters(plan: MixedConcatMusic, index: number, targetSecond
   effects.push(`atrim=duration=${plan.playDurationMs / 1000}`, "asetpts=N/SR/TB", `volume=${plan.gain}`);
   if (plan.fadeInMs > 0) effects.push(`afade=t=in:st=0:d=${plan.fadeInMs / 1000}`);
   if (plan.fadeOutMs > 0) effects.push(`afade=t=out:st=${(plan.playDurationMs - plan.fadeOutMs) / 1000}:d=${plan.fadeOutMs / 1000}`);
-  // 延迟后的首个静音帧可能没有 PTS；按样本重建时间戳，避免混音提前播放循环选区。
-  const place = (ms: number) => `adelay=delays=${ms}:all=1,asetpts=N/SR/TB,apad=whole_dur=${targetSeconds},atrim=duration=${targetSeconds}`;
+  // 延迟后的首个静音帧可能没有 PTS；显式锁定 48kHz 后按精确样本数与固定帧长重建时间戳，避免下游协商或侧链在尾部产生竞态。
+  const totalSamples = Math.round(targetSeconds * 48_000);
+  const place = (ms: number) =>
+    `adelay=delays=${ms}:all=1,aformat=sample_rates=48000:sample_fmts=fltp:channel_layouts=stereo,asetpts=N/SR/TB,apad=whole_len=${totalSamples},atrim=end_sample=${totalSamples},asetpts=N/SR/TB,asetnsamples=n=1024:p=0`;
   const bed = `[${index}:a]${effects.join(",")}`;
   if (plan.windows) {
     const windows = plan.windows;
     filters.push(`${bed},asplit=${windows.length}${windows.map((_, i) => `[bed${i}]`).join("")}`);
     for (const [i, w] of windows.entries())
       filters.push(`[bed${i}]atrim=start_sample=${w.offsetMs * 48}:end_sample=${(w.offsetMs + w.durationMs) * 48},asetpts=N/SR/TB,${place(w.timelineStartMs)}[part${i}]`);
-    filters.push(`${windows.map((_, i) => `[part${i}]`).join("")}amix=inputs=${windows.length}:normalize=0[music]`);
+    filters.push(`${windows.map((_, i) => `[part${i}]`).join("")}amix=inputs=${windows.length}:duration=first:normalize=0,apad=whole_len=${totalSamples},atrim=end_sample=${totalSamples},asetpts=N/SR/TB,asetnsamples=n=1024:p=0[music]`);
   } else filters.push(`${bed},${place(plan.timelineStartMs)}[music]`);
   return filters;
 }

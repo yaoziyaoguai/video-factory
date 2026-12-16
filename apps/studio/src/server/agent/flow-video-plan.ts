@@ -1,7 +1,7 @@
 import type { ProductionSpec, ToolOperationRequest, ToolProductionIntent, ToolRenderProject } from "../../shared/agent/generated/contracts.js";
 import type { RenderFileProbe } from "./artifact-store.js";
 import { AgentToolError } from "./errors.js";
-import { FLOW_VIDEO_BASE_URL, flowVideoProfile } from "./media-config.js";
+import { FLOW_VIDEO_BASE_URL, flowVideoHdMaxCredits, flowVideoProfile } from "./media-config.js";
 import type { OperationRow } from "./production-store.js";
 import { digestOf } from "./util.js";
 import { videoImageSlots } from "./video-image-inputs.js";
@@ -141,13 +141,26 @@ export function expandFlowVideo(intent: ToolProductionIntent): ToolProductionInt
       throw new AgentToolError("INVALID_INPUT", "Flow 每镜只接受单份输出，不能按镜头扩增多份生成。");
     }
   }
+  const withHdBudget = (op: Video, durationSeconds: number): Video["parameters"] => {
+    const hdMaxCredits = op.parameters.hdMaxCredits ?? flowVideoHdMaxCredits(op.model.modelId, durationSeconds);
+    return {
+      ...op.parameters,
+      durationSeconds,
+      ...(hdMaxCredits !== null ? { hdMaxCredits } : {}),
+    };
+  };
   if (intent.operations.length !== 1) {
-    // 显式操作图不重拆，保留各镜的输入和输出槽。
+    // 显式操作图不重拆，保留各镜的输入和输出槽，并为新 Flow 镜头补齐默认高清预算上限。
     if (videos.some(op => op.parameters.durationSeconds !== longest)) {
       throw new AgentToolError("INVALID_INPUT", `多操作提案须逐镜声明 ${longest} 秒 Flow 原片。普通文生视频只传一个 video，写目标总秒数（1–120）。`);
     }
     if (videos.length * longest > MAX_SECONDS) throw new AgentToolError("INVALID_INPUT", DURATION_ERROR);
-    return describeShots(intent, videos.length, longest);
+    const updatedOps = intent.operations.map(op =>
+      op.kind === "video" && op.model.providerId === "flow-browser"
+        ? { ...op, parameters: withHdBudget(op, op.parameters.durationSeconds) }
+        : op,
+    ) as ToolProductionIntent["operations"];
+    return describeShots({ ...intent, operations: updatedOps }, videos.length, longest);
   }
   const { durationSeconds: total } = video.parameters;
   if (!Number.isInteger(total) || total < 1 || total > MAX_SECONDS) throw new AgentToolError("INVALID_INPUT", DURATION_ERROR);
@@ -167,7 +180,7 @@ export function expandFlowVideo(intent: ToolProductionIntent): ToolProductionInt
     return {
       ...video, ...(index === count - 1 ? {} : { operationId: id, outputSlot: `${id}-clip` }),
       inputs: prompts ? [{ kind: "text", text: prompts[index]! }] : video.inputs,
-      parameters: { ...video.parameters, durationSeconds: longest, outputCount: 1 },
+      parameters: { ...withHdBudget(video, longest), outputCount: 1 },
     };
   }) as [Video, ...Video[]];
   return describeShots({ ...intent, operations: shots }, count, longest, total);

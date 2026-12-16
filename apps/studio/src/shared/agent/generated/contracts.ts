@@ -276,6 +276,8 @@ export type RenderParameters =
       narration?: MixedConcatNarration;
       fitMode?: RenderFitMode;
       subtitles?: RenderSubtitles;
+      audioMix?: MixedConcatAudioMix;
+      dataCards?: MixedConcatDataCards;
     }
   | CodeProjectParameters;
 /**
@@ -474,6 +476,14 @@ export type FramingPreset = "tight_upper" | "tight_center" | "tight_left" | "tig
  * 外部素材候选：仅在音乐来自素材库已采用文件时给出。本地已登记音频（如冻结工程渲染的程序音乐）作为音乐输入时不带本字段，也不得伪造外部候选 ID；来源事实由所引用的音频对象自身携带。
  */
 export type Id1 = string;
+/**
+ * @minItems 1
+ * @maxItems 24
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MixedConcatDataCards".
+ */
+export type MixedConcatDataCards = [TimedDataCard, ...TimedDataCard[]];
 /**
  * 复用 kind=render；每个操作一个主要输出。图片/声音不接受 fps；代码、运行入口和输出路径均从冻结工程解析。
  *
@@ -779,8 +789,17 @@ export type RenderInputParameters =
       narration?: MixedConcatNarration;
       fitMode?: RenderFitMode;
       subtitles?: RenderSubtitles;
+      audioMix?: MixedConcatAudioMix;
+      dataCards?: MixedConcatDataCards;
     }
   | CodeProjectParameters;
+/**
+ * 明确委托完整成片后的结构化自动剪合接续状态；无委托的普通提案省略此字段。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ProposalAutoEditState".
+ */
+export type ProposalAutoEditState = "planned" | "waiting" | "processing" | "submitted" | "stopped";
 /**
  * 历史无 type 的快照只读解释为 paid_production，保持原 JSON 与 digest；新写必须为 ProductionSpec。
  *
@@ -827,6 +846,14 @@ export type RunState = "queued" | "running" | "unknown" | "cancel_requested" | "
  * via the `definition` "ColabGpuTier".
  */
 export type ColabGpuTier = "A100" | "H100" | "G4" | "L4" | "T4";
+/**
+ * Flow 视频实际点击的下载选项分类（受控枚举，不含页面原文）：原生 720p、明确 0 点/免费/已含 1080p，或经授权按积分取回的官方 1080p（1080p_credits，含未显示明确价格的官方标准 1080p 项，仅限已知型号与时长+授权）；不代表实测视频尺寸，实测尺寸以 ProviderUsage.width/height/resolution 为准。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "FlowVideoDownloadOption".
+ */
+export type FlowVideoDownloadOption =
+  "720p_original" | "1080p_zero_credits" | "1080p_free" | "1080p_included" | "1080p_credits";
 /**
  * 对应本 run 冻结方案 section 的 id。
  */
@@ -1296,17 +1323,46 @@ export type ToolEditVideo =
           startMs: number;
           endMs: number;
           gain?: number;
+          fitMode?: RenderFitMode;
+          framing?: FramingPreset;
         },
         ...{
           source: RevisionRef;
           startMs: number;
           endMs: number;
           gain?: number;
+          fitMode?: RenderFitMode;
+          framing?: FramingPreset;
         }[]
       ];
       music?: RevisionRef;
       musicGain?: number;
       subtitles?: RenderSubtitles;
+      audioMix?: MixedConcatAudioMix;
+      dataCards?: MixedConcatDataCards;
+    }
+  | {
+      action: "patch";
+      runId: Id;
+      baseRevisionId: Id;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      pictureReplacements?: [EditPictureReplacement, ...EditPictureReplacement[]];
+      music?: EditMusicPatch | null;
+      originalGain?: number;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      segmentGains?: [EditSegmentGain, ...EditSegmentGain[]];
+      narrationGain?: number;
+      audioMix?: MixedConcatAudioMix | null;
+      subtitles?: RenderSubtitles | null;
+      dataCards?: MixedConcatDataCards | null;
+      restoreRunId?: Id;
+      restoreRevisionId?: Id;
     }
   | {
       action: "recut";
@@ -1470,6 +1526,7 @@ export interface ContractPayloads {
   OperationSpec: OperationSpec;
   ProductionSpec: ProductionSpec;
   PrepareProposal: PrepareProposal;
+  ProposalAutoEditState: ProposalAutoEditState;
   Proposal: Proposal;
   AcceptProposal: AcceptProposal;
   ProposalDefaultsSnapshot: ProposalDefaultsSnapshot;
@@ -1635,6 +1692,13 @@ export interface ContractPayloads {
   MixedConcatSegments: MixedConcatSegments;
   MixedConcatMusic: MixedConcatMusic;
   MixedConcatNarration: MixedConcatNarration;
+  MixedConcatAudioMix: MixedConcatAudioMix;
+  TimedDataCard: TimedDataCard;
+  MixedConcatDataCards: MixedConcatDataCards;
+  SubtitleLayout: SubtitleLayout;
+  EditPictureReplacement: EditPictureReplacement;
+  EditMusicPatch: EditMusicPatch;
+  EditSegmentGain: EditSegmentGain;
   UploadMime: UploadMime;
   UploadRights: UploadRights;
   UploadForm: UploadForm;
@@ -1673,6 +1737,7 @@ export interface ContractPayloads {
   BudgetSummary: BudgetSummary;
   MusicParameters: MusicParameters;
   ExternalMembershipQuote: ExternalMembershipQuote;
+  FlowVideoDownloadOption: FlowVideoDownloadOption;
   FlowExecutionEvidence: FlowExecutionEvidence1;
   EditRange: EditRange;
   EditSource: EditSource;
@@ -2458,6 +2523,20 @@ export interface RenderSubtitles {
    * @maxItems 23
    */
   otherTracks?: [RevisionRef, ...RevisionRef[]];
+  layout?: SubtitleLayout;
+}
+/**
+ * 可选字幕安全区与排版布局；省略时沿用字幕轨默认预设。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SubtitleLayout".
+ */
+export interface SubtitleLayout {
+  position?: "bottom" | "lower_third" | "center" | "top";
+  safeArea?: "standard" | "mobile_vertical" | "cinema";
+  maxLines?: number;
+  fontScale?: number;
+  backgroundBox?: boolean;
 }
 /**
  * 作品库选材带入的二进制或未知类型文件：按原字节共享 blob，仅提供下载，不在客户端解释或执行；path 为来源工程内的原相对路径，mimeType 不限媒体枚举。
@@ -2956,6 +3035,10 @@ export interface VideoParameters {
    * 单次操作官方页面产出数量（优先 1；官方页固定一次返回多份时记录真实数量，单次提交并选取其中一份成品）。
    */
   outputCount?: number;
+  /**
+   * 可选：已授权用于 Flow 官方 1080p 升频下载的额外积分预算上限（按已知型号与冻结时长核定，当前已核实每镜至多 5：如 Omni 1.2 Flash 15 秒<=5、8 秒=0）；缺省表示不授权额外高清扣点，老冻结单不隐式新增授权。
+   */
+  hdMaxCredits?: number;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -3021,6 +3104,37 @@ export interface MixedConcatNarration {
   inputSlot: number;
   timelineStartMs: number;
   gain: number;
+}
+/**
+ * 可选后期混音与节奏对白处理参数：受控人声清晰化、原声避让配乐、剪点去爆音微淡入淡出及受控响度归一。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MixedConcatAudioMix".
+ */
+export interface MixedConcatAudioMix {
+  preset?: "balanced" | "dialogue_first" | "rhythm_punch" | "cinematic";
+  duckMusicUnderOriginal?: boolean;
+  duckDepthDb?: number;
+  dialogueEnhance?: boolean;
+  cutCrossfadeMs?: number;
+  targetLufs?: number;
+}
+/**
+ * 可选时间段数据字卡：在指定成片时间区间展示指标、结论或要点，自动避让字幕安全区，不遮挡字幕。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "TimedDataCard".
+ */
+export interface TimedDataCard {
+  id: Id;
+  startMs: number;
+  endMs: number;
+  label: string;
+  value: string;
+  unit?: string;
+  placement?:
+    "auto" | "top_left" | "top_right" | "top_center" | "upper_left" | "upper_right" | "bottom_left" | "bottom_right";
+  tone?: "dark" | "light" | "accent";
 }
 /**
  * 绑定提案摘要的网页会员报价。只有未标价的单次会员音乐可将报价和上限同时置空。
@@ -3244,6 +3358,7 @@ export interface Proposal {
   acceptedRunId: Id | null;
   revision: number;
   audioSummary?: AudioSummary;
+  autoEdit?: ProposalAutoEditState;
   acceptanceBlocker: AcceptanceBlocker | null;
 }
 /**
@@ -3480,6 +3595,10 @@ export interface FlowExecutionEvidence {
   creditsQuoted: number | null;
   creditsSpent?: number;
   outputCount: number;
+  downloadOption?: FlowVideoDownloadOption;
+  observedBalanceBefore?: number;
+  downloadBalanceBefore?: number;
+  observedBalanceAfter?: number;
 }
 /**
  * 三类金额互斥记账；未知从 reserved 转移，不能重复求和。实际超过预算仍完整记录。
@@ -4957,6 +5076,55 @@ export interface ProviderConnectionProbe {
   checkedAt: string;
 }
 /**
+ * 对已剪成片的准确时间段（startMs+endMs）或某镜（shotIndex 1 起始 / segmentId）替换画面；默认 preserveOriginalAudio=true 保留原声、旁白、配乐与字幕。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditPictureReplacement".
+ */
+export interface EditPictureReplacement {
+  startMs?: number;
+  endMs?: number;
+  shotIndex?: number;
+  segmentId?: Id;
+  source: RevisionRef;
+  sourceStartMs?: number;
+  preserveOriginalAudio?: boolean;
+  replacementGain?: number;
+  fitMode?: RenderFitMode;
+  framing?: FramingPreset;
+  kenBurns?: StillMotion;
+}
+/**
+ * 换音乐或微调当前配乐：传 source 替换为本会话音频修订；省略 source 时微调原版已有配乐参数。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditMusicPatch".
+ */
+export interface EditMusicPatch {
+  source?: RevisionRef;
+  candidateId?: Id;
+  sourceStartMs?: number;
+  sourceDurationMs?: number;
+  timelineStartMs?: number;
+  playDurationMs?: number;
+  repeat?: boolean;
+  gain?: number;
+  fadeInMs?: number;
+  fadeOutMs?: number;
+  duckUnderNarration?: boolean;
+}
+/**
+ * 按镜号（shotIndex，1 起始）或 segmentId 调整单镜原声音量。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditSegmentGain".
+ */
+export interface EditSegmentGain {
+  shotIndex?: number;
+  segmentId?: Id;
+  gain: number;
+}
+/**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "UploadForm".
  */
@@ -5215,7 +5383,7 @@ export interface BudgetSummary {
   effectiveRemainingMinor: number | null;
 }
 /**
- * Google Flow 云端浏览器执行证据：记录真实网页实时报价、扣费与产出数，不含临时网页令牌。
+ * Google Flow 云端浏览器执行证据：记录真实网页实时报价、实际下载选项、各阶段可观测余额与产出数，不含临时网页令牌，不以余额差推算逐笔扣费。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "FlowExecutionEvidence".
@@ -5226,6 +5394,10 @@ export interface FlowExecutionEvidence1 {
   creditsQuoted: number | null;
   creditsSpent?: number;
   outputCount: number;
+  downloadOption?: FlowVideoDownloadOption;
+  observedBalanceBefore?: number;
+  downloadBalanceBefore?: number;
+  observedBalanceAfter?: number;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

@@ -68,8 +68,8 @@ function flowRun(proposal: Proposal): Run {
     outputRevisions: proposal.spec.operations.map((_, i) => ({ artifactId: `art-${i + 1}`, revisionId: `rev-${i + 1}` })),
     operations: proposal.spec.operations.map(({ operationId }, i) => ({
       operationId, kind: "video", state: "succeeded",
-      media: { format: "media", blobId: `blob-${i + 1}`, mimeType: "video/mp4", durationMs: 15040 },
-      usage: { externalUnit: "flow_video_credits", resolution: "1080p", width: 1920, height: 1080, mediaDurationMs: 15000 },
+      media: { format: "media", blobId: `blob-${i + 1}`, mimeType: "video/mp4", durationMs: 15000 },
+      usage: { externalUnit: "flow_video_credits", resolution: "1080p", width: 1920, height: 1080, mediaDurationMs: 15040 },
     })),
   };
 }
@@ -343,14 +343,17 @@ describe("Google Flow 网页连接、双会员积分确认卡与音视频回放�
       };
     }
     run.outputRevisions.reverse();
-    run.operations[1]!.usage = { externalUnit: "flow_video_credits", width: 720, height: 1280, resolution: "720p", mediaDurationMs: 15040 };
+    run.operations[1]!.media = { format: "media", blobId: "blob-2", mimeType: "video/mp4", durationMs: 15040 };
+    run.operations[1]!.usage = { externalUnit: "flow_video_credits", width: 720, height: 1280, resolution: "720p", mediaDurationMs: 15000 };
     const card = render(<RunCard run={run} proposals={[proposal]} revisions={revisions} onCancel={vi.fn()} onOpen={onOpen} simulated={false} />);
     expect(screen.getByText("生成 2 条原片 · 每条 15 秒")).toBeVisible();
     expect(screen.getByText("看完原片后，告诉我怎么剪或合并")).toBeVisible();
     expect(card.container).not.toHaveTextContent(/成片|合成|进行中|后台制作中|等待中/);
     expect(screen.queryByRole("button", { name: "停止制作" })).toBeNull();
     const steps = card.container.querySelectorAll(".agent-run-operations li");
+    // 优先采用真实产物 media.durationMs（例如静音后 15.000s 而非旧 usage.mediaDurationMs 15.04s）；普通 1080p 未带 downloadOption 时绝不误标原生或重塑。
     expect(steps[0]).toHaveTextContent("原片 1 · 实际 15 秒 · 1080p（1920×1080）");
+    expect(steps[0]).not.toHaveTextContent(/原生|官方重塑/);
     expect(steps[1]).toHaveTextContent("原片 2 · 实际 15.04 秒 · 720p（720×1280）");
     expect(card.container.querySelector("video")).toBeNull();
     expect(screen.getAllByRole("button", { name: /查看原片/ }).map(button => button.textContent)).toEqual(["查看原片 1", "查看原片 2"]);
@@ -434,6 +437,7 @@ describe("Google Flow 网页连接、双会员积分确认卡与音视频回放�
     const runCard = (simulated = false) =>
       <RunCard run={run} proposals={[proposal]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={simulated} />;
     delete op.usage;
+    op.media!.durationMs = 15040;
     const card = render(runCard());
     expect(screen.getByText("看完原片后，告诉我怎么剪或合并")).toBeVisible();
     expect(card.container).toHaveTextContent("1 条原片暂不可查看");
@@ -793,5 +797,231 @@ describe("Google Flow 网页连接、双会员积分确认卡与音视频回放�
     expect(audioEl.tagName).toBe("AUDIO");
     expect(audioEl.controls).toBe(true);
     expect(audioEl.getAttribute("src")).toBe("/api/agent/v1/blobs/blob-m1/content");
+  });
+
+  it("RunCard 制作详情短行按 usage.flow.downloadOption 区分官方重塑与 720p 原片，实测宽高为准，余额含 0 有效且不推断单次金额", () => {
+    const proposal = flowProposal(5);
+    const run = flowRun(proposal);
+    run.operations[0]!.usage = {
+      externalUnit: "flow_video_credits", width: 1280, height: 720, resolution: "720p", mediaDurationMs: 15000,
+      flow: { channel: "flow_video", quoteId: "qt-1", creditsQuoted: 10, outputCount: 1, downloadOption: "720p_original", observedBalanceBefore: 100, downloadBalanceBefore: 90, observedBalanceAfter: 90 },
+    };
+    run.operations[1]!.usage = {
+      externalUnit: "flow_video_credits", width: 1920, height: 1080, resolution: "1080p", mediaDurationMs: 15000,
+      flow: { channel: "flow_video", quoteId: "qt-2", creditsQuoted: 20, outputCount: 1, downloadOption: "1080p_zero_credits", downloadBalanceBefore: 0, observedBalanceAfter: 0 },
+    };
+    run.operations[2]!.usage = {
+      externalUnit: "flow_video_credits", width: 1920, height: 1080, resolution: "1080p", mediaDurationMs: 15000,
+      flow: { channel: "flow_video", quoteId: "qt-3", creditsQuoted: 30, outputCount: 1, downloadOption: "1080p_free" },
+    };
+    // 实测宽高为准：即便下载选项或 resolution 标为 1080p，实测 1280×720 时仍以 1280×720 为准
+    run.operations[3]!.usage = {
+      externalUnit: "flow_video_credits", width: 1280, height: 720, resolution: "1080p", mediaDurationMs: 15000,
+      flow: { channel: "flow_video", quoteId: "qt-4", creditsQuoted: 40, outputCount: 1, downloadOption: "1080p_included" },
+    };
+    // 普通 1080p（无 downloadOption）：绝不误标“原生”或“官方重塑”，且无余额字段时不展示观测余额行
+    run.operations[4]!.usage = {
+      externalUnit: "flow_video_credits", width: 1920, height: 1080, resolution: "1080p", mediaDurationMs: 15000,
+      flow: { channel: "flow_video", quoteId: "qt-5", creditsQuoted: 50, outputCount: 1 },
+    };
+
+    const { container } = render(<RunCard run={run} proposals={[proposal]} onCancel={() => {}} onOpen={() => {}} simulated={false} />);
+    const steps = container.querySelectorAll(".agent-run-operations li");
+    expect(steps[0]).toHaveTextContent("原片 1 · 实际 15 秒 · 720p（1280×720） · 720p 原片");
+    expect(steps[1]).toHaveTextContent("原片 2 · 实际 15 秒 · 1080p（1920×1080） · 官方重塑 1080p（0 积分）");
+    expect(steps[2]).toHaveTextContent("原片 3 · 实际 15 秒 · 1080p（1920×1080） · 官方重塑 1080p（免费）");
+    expect(steps[3]).toHaveTextContent("原片 4 · 实际 15 秒 · 1280×720 · 下载项：官方重塑 1080p（会员已含）");
+    expect(steps[3]).not.toHaveTextContent("1080p（1280×720）");
+    expect(steps[4]).toHaveTextContent("原片 5 · 实际 15 秒 · 1080p（1920×1080）");
+    expect(steps[4]).not.toHaveTextContent(/原生|官方重塑|720p 原片/);
+
+    // 余额只在有值时展示，0 有效，绝不推断单次金额
+    expect(container.textContent).toContain("观测余额（不推算单次扣费）：生成前 100 · 下载前 90 · 结束后 90 Flow 视频积分");
+    expect(container.textContent).toContain("观测余额（不推算单次扣费）：下载前 0 · 结束后 0 Flow 视频积分");
+    expect(container.textContent).not.toMatch(/单次扣费 \d|本次实扣 \d|下载花费/);
+  });
+
+  it("ProposalCard 与 RunCard 分开披露 Flow 生成报价与高清预算（按每镜与总计），不暴露内部字段名，区分老冻结单、1080p_credits 与混合未标价音乐", () => {
+    const poolModels: Bootstrap["models"] = [
+      {
+        binding: FLOW_VIDEO_BINDING,
+        name: "Omni 1.2 Flash",
+        kind: "video",
+        features: ["云端浏览器", "15s", "原生 720p", "flow_video_credits"],
+        availability: "configured",
+        verificationNote: "",
+        isDefault: true,
+        externalUnit: "flow_video_credits",
+      },
+      {
+        binding: FLOW_MUSIC_BINDING,
+        name: "Flow Music",
+        kind: "music",
+        features: ["云端浏览器", "WAV / MP3", "flow_music_credits"],
+        availability: "configured",
+        verificationNote: "",
+        isDefault: true,
+        externalUnit: "flow_music_credits",
+      },
+    ];
+
+    // 1) 新 15s 多镜提案（每镜 hdMaxCredits=5，共 2 镜合计 10 点，含页面产出 2 条）：按每镜与总计展示不低报，余额够生成但不够全高清时给非阻塞提示
+    const p15 = flowProposal(2);
+    p15.priceDisclosure = "Flow 视频实时会员总报价 30 flow_video_credits（2 次操作，共含页面产出 4 条）。优先官方 1080p 高清预算：每镜最多另用 5 flow_video_credits，共 2 镜合计最多另用 10 flow_video_credits。Flow 视频与音乐积分独立核算，不计入人民币 API 账单，不使用现金、充值或公开付费 API。";
+    p15.spec.operations.forEach(op => {
+      if (op.kind === "video") {
+        op.parameters.hdMaxCredits = 5;
+        op.parameters.outputCount = 2;
+        op.externalQuote!.outputCount = 2;
+        op.externalQuote!.observedBalance = 35; // 生成共需 30，加 10 点高清共 40 > 35
+      }
+    });
+    const view15 = render(<ProposalCard proposal={p15} artifacts={[]} revisions={{}} poolModels={poolModels} />);
+    expect(view15.container.querySelector(".agent-flow-video-quote-note")).toHaveTextContent("Flow 视频实时总价：30 Flow 视频积分");
+    expect(view15.container.querySelector(".agent-flow-hd-budget-note")).toHaveTextContent(
+      "优先官方 1080p 高清预算：每镜最多另用 5 Flow 视频积分，共 2 镜合计最多另用 10 Flow 视频积分（与生成报价分开核算，每次按最高可用交付单文件，原片保留在官方项目；单次页面产出多条时仅对选定入库的 1 条尝试 1080p）",
+    );
+    expect(view15.container.querySelector(".agent-flow-hd-balance-note")).toHaveTextContent("够生成原片");
+    expect(view15.container.querySelector(".agent-flow-balance-warning")).toBeNull();
+    expect(view15.container.querySelector(".agent-proposal-model-rows")).toHaveTextContent(
+      "+ 1080p 每镜最多另用 5 积分（共 2 镜合计 10 积分）",
+    );
+    expect(view15.container.querySelector(".agent-proposal-operations")).toHaveTextContent("原生720p，优先下载官方1080p（最多另用 5 积分）");
+    expect(view15.container.querySelector(".agent-proposal-operations")).toHaveTextContent("优先 1080p 本镜最多另用 5 积分");
+    expect(view15.container.textContent).not.toContain("hdMaxCredits");
+    // 费用说明已包含独立核算与人民币 API 账单说明时，折叠区不再追加重复尾注
+    expect((view15.container.textContent?.match(/不计入人民币 API 账单/g) ?? []).length).toBe(1);
+    view15.unmount();
+
+    // 2) 新 8s 提案（hdMaxCredits=0）：明确 0 点额外预算；老冻结单（缺省 hdMaxCredits）不显示新增高清预算
+    const p8 = flowProposal(1);
+    if (p8.spec.operations[0]?.kind === "video") {
+      p8.spec.operations[0].parameters.durationSeconds = 8;
+      p8.spec.operations[0].parameters.hdMaxCredits = 0;
+    }
+    const view8 = render(<ProposalCard proposal={p8} artifacts={[]} revisions={{}} poolModels={poolModels} />);
+    expect(view8.container.querySelector(".agent-flow-hd-budget-note")).toHaveTextContent("额外预算上限 0 Flow 视频积分");
+    expect(view8.container.querySelector(".agent-proposal-operations")).toHaveTextContent("原生720p，优先下载官方1080p（额外 0 积分）");
+    expect(view8.container.textContent).not.toContain("hdMaxCredits");
+    view8.unmount();
+
+    const pLegacy = flowProposal(1);
+    const viewLegacy = render(<ProposalCard proposal={pLegacy} artifacts={[]} revisions={{}} poolModels={poolModels} />);
+    expect(viewLegacy.container.querySelector(".agent-flow-hd-budget-note")).toBeNull();
+    viewLegacy.unmount();
+
+    // 3) 混合 Flow Music（1 项未标价 + 1 项已标价）：绝不把未知扣点算成 0 积分
+    const mixedMusic: Proposal = {
+      ...flowProposal(1),
+      id: "plan-music-mixed",
+      spec: {
+        type: "paid_production",
+        requestSource: { requestId: "req-m", messageId: "msg-m" },
+        workId: "work",
+        title: "混合配乐",
+        purpose: "draft",
+        scope: "两首配乐",
+        reviewInputs: [],
+        inputSources: [],
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        finalOutput: { operationId: "m-2", outputSlot: "track-2" },
+        operations: [
+          {
+            kind: "music",
+            model: FLOW_MUSIC_BINDING,
+            operationId: "m-1",
+            outputSlot: "track-1",
+            inputs: [{ kind: "text", text: "清晨吉他" }],
+            parameters: { format: "wav", outputCount: 1 },
+            maxCreateAttempts: 1,
+            quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+            priceKind: "estimate",
+            externalQuote: {
+              channel: "flow_music",
+              quoteId: "qm-1",
+              credits: null,
+              maxCredits: null,
+              unit: "flow_music_credits",
+              outputCount: 1,
+              observedBalance: 500,
+              expiresAt: "2099-12-03T14:30:00.000Z",
+              inputDigest: "dig-m1",
+            },
+          },
+          {
+            kind: "music",
+            model: FLOW_MUSIC_BINDING,
+            operationId: "m-2",
+            outputSlot: "track-2",
+            inputs: [{ kind: "text", text: "午后钢琴" }],
+            parameters: { format: "wav", outputCount: 1 },
+            maxCreateAttempts: 1,
+            quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+            priceKind: "estimate",
+            externalQuote: {
+              channel: "flow_music",
+              quoteId: "qm-2",
+              credits: 12,
+              maxCredits: 12,
+              unit: "flow_music_credits",
+              outputCount: 1,
+              observedBalance: 500,
+              inputDigest: "dig-m2",
+            },
+          },
+        ],
+      },
+    };
+    const viewMusic = render(<ProposalCard proposal={mixedMusic} artifacts={[]} revisions={{}} poolModels={poolModels} />);
+    expect(viewMusic.container.querySelector(".agent-flow-music-quote-note")).toHaveTextContent("本次扣点未知");
+    expect(viewMusic.container.querySelector(".agent-flow-music-quote-note")).toHaveTextContent("另有已标价项目合计 12 积分");
+    expect(viewMusic.container.querySelector(".agent-proposal-model-rows")).toHaveTextContent("已标价 12 Flow Music 积分 + 另有扣点未知");
+    expect(viewMusic.container.textContent).not.toContain("0 Flow Music 积分");
+    viewMusic.unmount();
+
+    // 4) RunCard：1080p_credits 标签、实测宽高优先、高清预算上限与观测余额分开展示，不暴露内部 key
+    const run = flowRun(p15);
+    run.operations[0]!.usage = {
+      externalUnit: "flow_video_credits",
+      width: 1920,
+      height: 1080,
+      resolution: "1080p",
+      mediaDurationMs: 15000,
+      observedBalanceDelta: -15,
+      flow: {
+        channel: "flow_video",
+        quoteId: "qt-1",
+        creditsQuoted: 10,
+        outputCount: 1,
+        downloadOption: "1080p_credits",
+        observedBalanceBefore: 100,
+        downloadBalanceBefore: 90,
+        observedBalanceAfter: 85,
+      },
+    };
+    // 实测 720p 即使 downloadOption 为 1080p_credits 也不误标 1080p
+    run.operations[1]!.usage = {
+      externalUnit: "flow_video_credits",
+      width: 1280,
+      height: 720,
+      resolution: "1080p",
+      mediaDurationMs: 15000,
+      flow: {
+        channel: "flow_video",
+        quoteId: "qt-2",
+        creditsQuoted: 20,
+        outputCount: 1,
+        downloadOption: "1080p_credits",
+      },
+    };
+    const viewRun = render(<RunCard run={run} proposals={[p15]} onCancel={() => {}} onOpen={() => {}} simulated={false} />);
+    const steps = viewRun.container.querySelectorAll(".agent-run-operations li");
+    expect(steps[0]).toHaveTextContent("1080p（1920×1080） · 官方重塑 1080p（积分授权）");
+    expect(steps[1]).toHaveTextContent("1280×720 · 下载项：官方重塑 1080p（积分授权）");
+    expect(steps[1]).not.toHaveTextContent("1080p（1280×720）");
+    expect(viewRun.container.textContent).toContain("下载选项：官方重塑 1080p（积分授权）");
+    expect(viewRun.container.textContent).toContain("确认总报价 10 Flow 视频积分 · 高清预算上限 5 Flow 视频积分 · 实扣未知 · 观测余额差 -15 Flow 视频积分");
+    expect(viewRun.container.textContent).toContain("观测余额（不推算单次扣费）：生成前 100 · 下载前 90 · 结束后 85 Flow 视频积分");
+    expect(viewRun.container.textContent).not.toContain("hdMaxCredits");
   });
 });

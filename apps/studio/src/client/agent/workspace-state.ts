@@ -5,6 +5,17 @@ export { agentStorageKey, type PendingUploadIntent } from "./draft-uploads.js";
 
 export const runEnded = (state: Run["state"]) => ["succeeded", "failed", "cancelled"].includes(state);
 
+/** 已取得终态的请求 ID 集合：任一消息标明 completed/failed/stopped 即视为该请求已结束，消除排队残留。 */
+export function resolveTerminalRequestIds(messages: readonly Message[]): Set<string> {
+  const ended = new Set<string>();
+  for (const message of messages) {
+    if (message.requestId && (message.state === "completed" || message.state === "failed" || message.state === "stopped")) {
+      ended.add(message.requestId);
+    }
+  }
+  return ended;
+}
+
 // 工作台状态合并规则（纯函数，可独立测试）：
 // - 一律按 id + 实体版本合并，旧版本不覆盖新版本（旧页晚到、重复乱序事件都吸收）；
 // - 页面 watermark 只用于继续翻页，不推进 SSE 游标；
@@ -25,6 +36,9 @@ export interface DraftState {
   /** DECISION-01：舞台「在对话中改这版」带入的作品与片段上下文；仅预填聊天草稿，非确认动作。 */
   targetWorkId?: string | null;
   targetSegment?: { runId: string; segmentId: string } | null;
+  /** 可读目标摘要（版本/时点等），仅展示在输入框上方芯片，不改变服务端 Target 契约。 */
+  targetLabel?: string | null;
+  targetTimeSec?: number | null;
   proposalId?: string | null;
   proposalDigest?: string | null;
   /** G4-2：随下一条 new 请求携带的作品库选材；steer 不携带。 */
@@ -204,6 +218,8 @@ export function loadDraftText(conversationId: string, ownerId?: string): DraftSt
       targetSegment: parsed.targetSegment && typeof parsed.targetSegment === "object"
         && typeof parsed.targetSegment.runId === "string" && typeof parsed.targetSegment.segmentId === "string"
         ? { runId: parsed.targetSegment.runId, segmentId: parsed.targetSegment.segmentId } : null,
+      ...(typeof parsed.targetLabel === "string" ? { targetLabel: parsed.targetLabel } : {}),
+      ...(typeof parsed.targetTimeSec === "number" && Number.isFinite(parsed.targetTimeSec) ? { targetTimeSec: parsed.targetTimeSec } : {}),
       ...(typeof parsed.proposalId === "string" && typeof parsed.proposalDigest === "string" ? { proposalId: parsed.proposalId, proposalDigest: parsed.proposalDigest } : {}),
       ...(picks.length ? { librarySelections: picks } : {}),
     };

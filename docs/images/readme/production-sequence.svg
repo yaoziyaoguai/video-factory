@@ -1,65 +1,178 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 610" width="1160" height="610" role="img" aria-labelledby="title description">
-  <title id="title">Frame 的媒体生成时序</title>
-  <desc id="description">工作台发送要求，服务端通过 Pi 生成提案。用户确认后，服务端用一个事务冻结输入和预算、创建运行。Worker 领取任务，校验回传的媒体并保存新修订。服务端推送交付事件。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 842" width="1040" height="842" role="img" aria-labelledby="seq-title seq-desc">
+  <title id="seq-title">Frame 从确认提案到交付</title>
+  <desc id="seq-desc">创作者携带 commandId 确认提案后，Frame Server 在同一事务内锁定版本、模型与预算并创建任务，返回 202 Accepted，重复 commandId 返回原回执。ProductionWorker 领取任务，超时或状态未明时沿原任务核对而不重复提交，取回校验媒体后写入新版本并默认交付原片。仅当已委托自动剪合时，Pi 调用本地剪辑复用原片交付成片草稿，原片与历史版本保持不变。</desc>
   <defs>
-    <linearGradient id="surface" x2="1" y2=".5">
-      <stop stop-color="#182022"/>
-      <stop offset="1" stop-color="#0b0f12"/>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#11222a"/>
+      <stop offset="52%" stop-color="#0c161b"/>
+      <stop offset="100%" stop-color="#091216"/>
     </linearGradient>
-    <pattern id="grid" width="25" height="25" patternUnits="userSpaceOnUse">
-      <circle cx="1" cy="1" r=".95" fill="#87999f" opacity=".19"/>
+    <linearGradient id="accent-bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#62e6c7" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#62e6c7" stop-opacity="0.2"/>
+    </linearGradient>
+    <pattern id="dot-grid" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#62e6c7" opacity="0.085"/>
     </pattern>
-    <marker id="arrow" orient="auto" markerWidth="8" markerHeight="8" refX="7" refY="4">
-      <path fill="#96e7cf" d="M0 0 8 4 0 8 2 4z"/>
+    <marker id="arrow-mint" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M1 1.2 L9 5 L1 8.8 L3 5 Z" fill="#62e6c7"/>
     </marker>
-    <marker id="confirm" orient="auto" markerWidth="8" markerHeight="8" refX="7" refY="4">
-      <path fill="#ffb26b" d="M0 0 8 4 0 8 2 4z"/>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M1 1.2 L9 5 L1 8.8 L3 5 Z" fill="#f2b658"/>
     </marker>
     <style>
-      text { text-anchor:middle; fill:#eef4f2; font: 23px -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif }
-      .actor { font-weight:650; font-size:27px }
-      .role { fill:#b6c4c6; font-size:21px }
-      .event { fill:#96e7cf; font:21px Menlo, Consolas, monospace }
-      .lane { stroke:#728388; stroke-width:1.6; stroke-dasharray:5 7 }
-      .signal { stroke:#96e7cf; stroke-width:2.3; fill:none; marker-end:url(#arrow) }
-      .consent { fill:#ffbf83; font-weight:600 }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .eyebrow { fill: #62e6c7; font-size: 18px; font-weight: 700; letter-spacing: 2px; }
+      .title { fill: #f3f1e8; font-size: 28px; font-weight: 700; }
+      .pill-text { fill: #c6d7da; font-size: 18px; font-weight: 600; text-anchor: middle; }
+      .actor-title { fill: #f3f1e8; font-size: 23px; font-weight: 700; text-anchor: middle; }
+      .actor-sub { fill: #b8cacd; font-size: 18px; text-anchor: middle; }
+      .step-main { fill: #f3f1e8; font-size: 22px; font-weight: 600; text-anchor: middle; }
+      .step-mint { fill: #62e6c7; font-size: 22px; font-weight: 700; text-anchor: middle; }
+      .step-amber { fill: #f7c979; font-size: 22px; font-weight: 700; text-anchor: middle; }
+      .step-sub { fill: #b8cacd; font-size: 18px; text-anchor: middle; }
+      .step-sub-warm { fill: #e0ccb0; font-size: 18px; text-anchor: middle; }
+      .badge-amber { fill: #f2b658; font-size: 18px; font-weight: 700; text-anchor: middle; }
+      .note-text { fill: #b8cacd; font-size: 18px; text-anchor: start; }
+      .note-lead { fill: #62e6c7; font-weight: 700; }
+      .lifeline { stroke: #395660; stroke-width: 1.8; stroke-dasharray: 6 7; }
+      .flow-solid { stroke: #62e6c7; stroke-width: 2.5; fill: none; marker-end: url(#arrow-mint); }
+      .flow-dash { stroke: #62e6c7; stroke-width: 2.3; stroke-dasharray: 8 5; fill: none; marker-end: url(#arrow-mint); }
+      .flow-amber { stroke: #f2b658; stroke-width: 2.7; fill: none; marker-end: url(#arrow-amber); }
     </style>
   </defs>
-  <rect width="1160" height="610" fill="url(#surface)"/>
-  <rect width="1160" height="610" fill="url(#grid)"/>
-  <path d="M40 115H1120" stroke="#455256"/>
-  <g transform="translate(165 57)">
-    <text class="actor">React</text>
-    <text class="role" y="34">工作台</text>
+
+  <!-- Canvas & subtle geometric grid -->
+  <rect width="1040" height="842" fill="url(#bg-grad)"/>
+  <rect width="1040" height="842" fill="url(#dot-grid)"/>
+  <rect x="0" y="0" width="1040" height="4" fill="url(#accent-bar)"/>
+
+  <!-- Header -->
+  <circle cx="46" cy="34" r="4.5" fill="#62e6c7"/>
+  <text class="mono eyebrow" x="62" y="40">FRAME / SEQUENCE</text>
+  <text class="sans title" x="40" y="82">从确认提案到交付</text>
+
+  <rect x="774" y="34" width="226" height="38" rx="19" fill="#12232b" stroke="#2a4c56" stroke-width="1.4"/>
+  <text class="mono pill-text" x="887" y="59">commandId / SSE</text>
+
+  <line x1="40" y1="104" x2="1000" y2="104" stroke="#223a44" stroke-width="1.4"/>
+
+  <!-- Background bands (layered behind lifelines) -->
+  <!-- Step 1: Authorization gate band (sparing amber) -->
+  <rect x="40" y="206" width="960" height="88" rx="10" fill="#1b1812" stroke="#b88234" stroke-width="1.6"/>
+
+  <!-- Step 6: Conditional auto-edit frame -->
+  <rect x="40" y="616" width="960" height="132" rx="10" fill="#0f2027" stroke="#2f665f" stroke-width="1.6" stroke-dasharray="8 5"/>
+
+  <!-- Lifelines -->
+  <line class="lifeline" x1="175" y1="190" x2="175" y2="748"/>
+  <line class="lifeline" x1="520" y1="190" x2="520" y2="748"/>
+  <line class="lifeline" x1="865" y1="190" x2="865" y2="748"/>
+
+  <!-- Actor Headers -->
+  <g>
+    <rect x="52" y="118" width="246" height="72" rx="10" fill="#122229" stroke="#2a4852" stroke-width="1.5"/>
+    <rect x="52" y="118" width="246" height="4" rx="2" fill="#62e6c7" opacity="0.85"/>
+    <text class="sans actor-title" x="175" y="149">React 工作台</text>
+    <text class="sans actor-sub" x="175" y="177">确认与审阅</text>
+
+    <rect x="397" y="118" width="246" height="72" rx="10" fill="#122229" stroke="#2a4852" stroke-width="1.5"/>
+    <rect x="397" y="118" width="246" height="4" rx="2" fill="#62e6c7" opacity="0.85"/>
+    <text class="sans actor-title" x="520" y="149">Frame Server</text>
+    <text class="sans actor-sub" x="520" y="177">Fastify / SQLite / Pi</text>
+
+    <rect x="742" y="118" width="246" height="72" rx="10" fill="#122229" stroke="#2a4852" stroke-width="1.5"/>
+    <rect x="742" y="118" width="246" height="4" rx="2" fill="#62e6c7" opacity="0.85"/>
+    <text class="sans actor-title" x="865" y="149">ProductionWorker</text>
+    <text class="sans actor-sub" x="865" y="177">后台执行与媒体校验</text>
   </g>
-  <g transform="translate(580 57)">
-    <text class="actor">Frame Server</text>
-    <text class="role" y="34">Fastify · Pi · SQLite</text>
+
+  <!-- Activation Bars -->
+  <g>
+    <!-- Workbench -->
+    <rect x="170" y="242" width="10" height="104" rx="3" fill="#214645" stroke="#62e6c7" stroke-width="1.2"/>
+    <rect x="170" y="408" width="10" height="28" rx="3" fill="#214645" stroke="#62e6c7" stroke-width="1.2"/>
+    <rect x="170" y="554" width="10" height="28" rx="3" fill="#214645" stroke="#62e6c7" stroke-width="1.2"/>
+    <rect x="170" y="694" width="10" height="28" rx="3" fill="#214645" stroke="#62e6c7" stroke-width="1.2"/>
+    <!-- Server -->
+    <rect x="515" y="214" width="10" height="222" rx="3" fill="#214645" stroke="#62e6c7" stroke-width="1.2"/>
+    <rect x="515" y="524" width="10" height="200" rx="3" fill="#214645" stroke="#62e6c7" stroke-width="1.2"/>
+    <!-- Worker -->
+    <rect x="860" y="380" width="10" height="168" rx="3" fill="#214645" stroke="#62e6c7" stroke-width="1.2"/>
   </g>
-  <g transform="translate(995 57)">
-    <text class="actor">ProductionWorker</text>
-    <text class="role" y="34">后台制作</text>
+
+  <!-- Step 1: Explicit Confirmation & Atomic Admission -->
+  <g>
+    <rect x="50" y="233" width="104" height="34" rx="6" fill="#292012" stroke="#c88d36" stroke-width="1.3"/>
+    <text class="sans badge-amber" x="102" y="256">授权确认</text>
+
+    <circle cx="180" cy="266" r="4.5" fill="#f2b658"/>
+    <path class="flow-amber" d="M184 266 H509"/>
+    <text class="sans step-amber" x="346" y="249">确认提案 (commandId)</text>
+
+    <line x1="525" y1="250" x2="544" y2="250" stroke="#b88234" stroke-width="1.6"/>
+    <rect x="544" y="214" width="302" height="72" rx="8" fill="#231c12" stroke="#9e6f2c" stroke-width="1.4"/>
+    <text class="sans step-main" x="695" y="243">同一事务创建任务</text>
+    <text class="sans step-sub-warm" x="695" y="274">锁定版本、模型与预算</text>
   </g>
-  <path class="lane" d="M165 115V569M580 115V569M995 115V569"/>
-  <path fill="#96e7cf" d="M160 131h10v115h-10zM575 131h10v115h-10zM990 351h10v143h-10zM575 448h10v127h-10zM160 528h10v47h-10z"/>
-  <path class="signal" d="M170 170H572"/>
-  <text x="372" y="155">提交创作要求</text>
-  <path class="signal" stroke-dasharray="7 5" d="M575 235H173"/>
-  <text class="event" x="372" y="217">proposal.changed</text>
-  <text class="event" x="787" y="181">prepare_production</text>
-  <text class="role" x="787" y="216">准备提案与费用说明</text>
-  <rect x="40" y="263" width="1080" height="74" rx="6" stroke="#8b603b" fill="#2e251e"/>
-  <path d="M165 317H572" stroke="#ffb26b" stroke-width="2.4" marker-end="url(#confirm)"/>
-  <circle cx="165" cy="317" r="5" fill="#ffb26b"/>
-  <text class="consent" x="372" y="301">创作者确认制作</text>
-  <text class="consent" x="787" y="309">锁定版本与额度，创建任务</text>
-  <path class="signal" d="M585 420H987"/>
-  <text x="787" y="403">领取已排队的任务</text>
-  <path class="signal" d="M990 481H588"/>
-  <text x="787" y="465">取回并校验媒体，写入新版本</text>
-  <text class="event" x="372" y="375">202 Accepted</text>
-  <path class="signal" stroke-dasharray="7 5" d="M575 390H173"/>
-  <path class="signal" stroke-dasharray="7 5" d="M575 558H173"/>
-  <text class="event" x="372" y="541">artifact.delivered</text>
-  <text class="role" x="787" y="547">SSE 推送，断线后按游标续订</text>
+
+  <!-- Step 2: 202 Accepted & Idempotent Receipt -->
+  <g>
+    <path class="flow-dash" d="M512 336 H184"/>
+    <text class="mono step-mint" x="346" y="322">202 Accepted</text>
+    <text class="sans step-sub" x="346" y="361">重复 commandId 返回原回执</text>
+  </g>
+
+  <!-- Step 3: Worker Claims Task & Progress Event -->
+  <g>
+    <path class="flow-solid" d="M528 392 H856"/>
+    <text class="sans step-main" x="692" y="378">Worker 领取任务</text>
+
+    <path class="flow-dash" d="M512 422 H184"/>
+    <text class="mono step-mint" x="346" y="408">run.changed</text>
+    <text class="sans step-sub" x="346" y="447">排队 / 制作中 / 核对中</text>
+  </g>
+
+  <!-- Step 4: Timeout / Unknown -> Query Original Task -->
+  <g>
+    <rect x="544" y="418" width="302" height="70" rx="8" fill="#12232c" stroke="#2f665f" stroke-width="1.5"/>
+    <text class="sans step-main" x="695" y="447">超时未明 → 查询原单</text>
+    <text class="sans step-sub" x="695" y="477">沿原任务核对，不重复提交</text>
+    <line x1="846" y1="453" x2="860" y2="453" stroke="#2f665f" stroke-width="1.6"/>
+    <path class="flow-solid" d="M870 434 H916 V472 H874"/>
+  </g>
+
+  <!-- Step 5: Fetch, Validate & Default Raw Clip Delivery -->
+  <g>
+    <path class="flow-solid" d="M856 536 H529"/>
+    <text class="sans step-main" x="692" y="522">取回校验并写入版本</text>
+
+    <path class="flow-dash" d="M512 568 H184"/>
+    <text class="mono step-mint" x="346" y="554">artifact.delivered</text>
+    <text class="sans step-sub" x="346" y="593">默认交付原片，交由审阅</text>
+  </g>
+
+  <!-- Step 6: Conditional Auto-Edit Continuation -->
+  <g>
+    <rect x="52" y="624" width="192" height="32" rx="6" fill="#231c12" stroke="#c88d36" stroke-width="1.3"/>
+    <text class="sans badge-amber" x="148" y="646">已委托自动剪合时</text>
+
+    <line x1="525" y1="684" x2="544" y2="684" stroke="#35736a" stroke-width="1.6"/>
+    <rect x="544" y="650" width="302" height="68" rx="8" fill="#132730" stroke="#35736a" stroke-width="1.5"/>
+    <text class="sans step-main" x="695" y="679">Pi 调用本地剪辑</text>
+    <text class="sans step-sub" x="695" y="708">复用原片，不重新生成</text>
+
+    <path class="flow-dash" d="M512 708 H184"/>
+    <text class="sans step-mint" x="346" y="694">交付可审阅成片草稿</text>
+    <text class="sans step-sub" x="346" y="733">保留原片与版本</text>
+  </g>
+
+  <!-- Single-line Footer Note -->
+  <g>
+    <rect x="40" y="766" width="960" height="54" rx="10" fill="#0f1d23" stroke="#223b45" stroke-width="1.4"/>
+    <text class="sans note-text" x="60" y="799">
+      <tspan class="note-lead">断线恢复：</tspan>页面重连先取最新快照，再按事件游标续订 SSE。
+    </text>
+  </g>
 </svg>

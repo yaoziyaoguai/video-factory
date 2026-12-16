@@ -5,10 +5,16 @@ import { frame } from "./cut-clock.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import type { FramingPreset, MixedConcatMusic } from "../../shared/agent/generated/contracts.js";
+import type {
+  FramingPreset,
+  MediaContent,
+  MixedConcatAudioMix,
+  MixedConcatDataCards,
+  MixedConcatMusic,
+  SubtitleLayout,
+} from "../../shared/agent/generated/contracts.js";
 import { FRAMING_PRESETS, isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import { musicFilters, musicEnvelope, musicWindows } from "./music-timeline.js";
-import type { MediaContent } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import {
@@ -67,6 +73,9 @@ interface Timeline {
   voice: Cut[];
   music: Cut[];
   bed?: MixedConcatMusic;
+  audioMix?: MixedConcatAudioMix;
+  dataCards?: MixedConcatDataCards;
+  subtitleLayout?: SubtitleLayout;
   assets: Asset[];
   subtitles?: string;
 }
@@ -329,6 +338,11 @@ async function timeline(
     voice,
     music,
     ...(pars?.assembly === "mixed_concat" && pars.music ? { bed: pars.music } : {}),
+    ...(pars?.assembly === "mixed_concat" && pars.audioMix ? { audioMix: pars.audioMix } : {}),
+    ...(pars?.assembly === "mixed_concat" && pars.dataCards ? { dataCards: pars.dataCards } : {}),
+    ...((pars?.assembly === "mixed_concat" || pars?.assembly === "timed_narrated_concat") && pars.subtitles?.layout
+      ? { subtitleLayout: pars.subtitles.layout }
+      : {}),
     assets: [...all.values()],
     ...((pars?.assembly === "mixed_concat" || pars?.assembly === "timed_narrated_concat") && pars.subtitles ? {
       subtitles: subtitleText(renderedCues(db, { ownerId: owner, conversationId: run.conversation_id }, run.work_id, pars,
@@ -754,6 +768,9 @@ export async function exportTimeline(
         narration: t.voice.map(cutInfo),
         music: originalMusic.map(cutInfo),
         musicStem: stemPath,
+        ...(t.audioMix ? { audioMix: t.audioMix } : {}),
+        ...(t.dataCards ? { dataCards: t.dataCards } : {}),
+        ...(t.subtitleLayout ? { subtitleLayout: t.subtitleLayout } : {}),
       },
       null,
       2,
