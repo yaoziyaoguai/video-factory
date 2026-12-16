@@ -3145,6 +3145,18 @@
           "minimum": 0,
           "maximum": 5,
           "description": "可选：已授权用于 Flow 官方 1080p 升频下载的额外积分预算上限（按已知型号与冻结时长核定，当前已核实每镜至多 5：如 Omni 1.2 Flash 15 秒<=5、8 秒=0）；缺省表示不授权额外高清扣点，老冻结单不隐式新增授权。"
+        },
+        "sourceVideoSlot": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0
+        },
+        "videoMode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "extend"
+          ]
         }
       },
       "required": [
@@ -3153,6 +3165,14 @@
         "resolution",
         "audioMode"
       ],
+      "dependentRequired": {
+        "sourceVideoSlot": [
+          "videoMode"
+        ],
+        "videoMode": [
+          "sourceVideoSlot"
+        ]
+      },
       "additionalProperties": false,
       "allOf": [
         {
@@ -3181,6 +3201,46 @@
                   ],
                   "properties": {
                     "lastFrameSlot": {}
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "sourceVideoSlot"
+            ],
+            "properties": {
+              "sourceVideoSlot": {}
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "firstFrameSlot"
+                  ],
+                  "properties": {
+                    "firstFrameSlot": {}
+                  }
+                },
+                {
+                  "required": [
+                    "lastFrameSlot"
+                  ],
+                  "properties": {
+                    "lastFrameSlot": {}
+                  }
+                },
+                {
+                  "required": [
+                    "referenceImageSlots"
+                  ],
+                  "properties": {
+                    "referenceImageSlots": {}
                   }
                 }
               ]
@@ -10955,19 +11015,600 @@
       ]
     },
     "LibrarySelection": {
-      "type": "object",
-      "description": "持久化准确已定稿来源视频和准确素材修订/工程文件/run_input 冻结坐标；不是 sourceId、当前 head 或临时路径。发送时核对 sourceVideo 归属、定稿事实及实际消费集合后建立使用引用，选择本身不启动 work/制作。来源视频属于其他账号或不存在时返回 NOT_FOUND。",
-      "properties": {
-        "sourceVideo": {
-          "$ref": "#/$defs/RevisionRef"
+      "description": "作品库持久选材：支持两类严格校验来源——(1) 既有的已定稿来源视频及其冻结留存素材/工程文件/run_input；(2) 作品库「素材」中的可用媒体资产精确坐标（artifact_revision / attempt_output / operation_output）。服务端发送时均重新核实归属、可用性与版本，不放松成片定稿校验；选择本身不启动 work/制作，跨账号或不存在返回 NOT_FOUND。",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "sourceVideo": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "source": {
+              "$ref": "#/$defs/LibrarySelectionSource"
+            }
+          },
+          "required": [
+            "sourceVideo",
+            "source"
+          ],
+          "additionalProperties": false
         },
-        "source": {
-          "$ref": "#/$defs/LibrarySelectionSource"
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "library_asset"
+            },
+            "ref": {
+              "$ref": "#/$defs/LibraryAssetRef"
+            }
+          },
+          "required": [
+            "kind",
+            "ref"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "LibraryAssetMediaKind": {
+      "type": "string",
+      "enum": [
+        "video",
+        "audio",
+        "image"
+      ]
+    },
+    "LibraryAssetSourceCategory": {
+      "type": "string",
+      "enum": [
+        "flow",
+        "colab",
+        "generated",
+        "upload",
+        "stock"
+      ]
+    },
+    "LibraryAssetRef": {
+      "description": "作品库「素材」单版本的不可变服务端坐标：修订引用、未单独发布草稿的尝试产出坐标，或旧记录的操作产出坐标。",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "artifact_revision"
+            },
+            "artifactId": {
+              "$ref": "#/$defs/Id"
+            },
+            "revisionId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "kind",
+            "artifactId",
+            "revisionId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "attempt_output"
+            },
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "attemptId": {
+              "$ref": "#/$defs/Id"
+            },
+            "blobId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "kind",
+            "runId",
+            "operationId",
+            "attemptId",
+            "blobId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "operation_output"
+            },
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "blobId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "kind",
+            "runId",
+            "operationId",
+            "blobId"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "LibraryAssetVersion": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/LibraryAssetRef"
+        },
+        "versionLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "revisionNumber": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blobId": {
+          "$ref": "#/$defs/Id"
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "durationMs": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "previewBlobId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "firstFrameBlobId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceNote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "providerId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modelId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finalized": {
+          "type": "boolean"
+        },
+        "adopted": {
+          "type": "boolean"
+        },
+        "unreferencedAttempt": {
+          "type": "boolean"
         }
       },
       "required": [
-        "sourceVideo",
-        "source"
+        "ref",
+        "versionLabel",
+        "revisionNumber",
+        "blobId",
+        "mimeType",
+        "sizeBytes",
+        "durationMs",
+        "createdAt",
+        "sourceNote",
+        "finalized",
+        "adopted",
+        "unreferencedAttempt"
+      ],
+      "additionalProperties": false
+    },
+    "LibraryAsset": {
+      "type": "object",
+      "description": "作品库「素材」单个逻辑媒体条目（按原产物或未发布操作聚合全部可用版本，仅含当前 owner 未过期清理且文件可读的媒体）。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mediaKind": {
+          "$ref": "#/$defs/LibraryAssetMediaKind"
+        },
+        "sourceCategory": {
+          "$ref": "#/$defs/LibraryAssetSourceCategory"
+        },
+        "sourceLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "sourceDetail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 320
+        },
+        "conversationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "conversationTitle": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "latestVersion": {
+          "$ref": "#/$defs/LibraryAssetVersion"
+        },
+        "versions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LibraryAssetVersion"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MediaProvenance"
+          },
+          "minItems": 0,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "mediaKind",
+        "sourceCategory",
+        "sourceLabel",
+        "sourceDetail",
+        "conversationId",
+        "conversationTitle",
+        "createdAt",
+        "latestVersion",
+        "versions",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "LibraryAssetPage": {
+      "type": "object",
+      "description": "作品库「素材」分页；按最新可用版本创建时间倒序、id 倒序稳定翻页，排除已清理或文件缺失的素材。",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LibraryAsset"
+          },
+          "minItems": 0,
+          "maxItems": 50
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "nextCursor"
+      ],
+      "additionalProperties": false
+    },
+    "ToolListLibraryAssets": {
+      "type": "object",
+      "description": "Pi 只读查询当前账号作品库「素材」可用元数据（支持按关键词、类型、来源与日期范围检索）。仅返回纯文本元数据，不返回像素或文件字节，也不产生隐藏引用或外发授权。",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "mediaKind": {
+          "$ref": "#/$defs/LibraryAssetMediaKind"
+        },
+        "sourceCategory": {
+          "$ref": "#/$defs/LibraryAssetSourceCategory"
+        },
+        "dateRange": {
+          "type": "string",
+          "enum": [
+            "today",
+            "yesterday",
+            "last_7_days",
+            "last_30_days",
+            "all"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "additionalProperties": false
+    },
+    "LibraryAssetMetadataVersion": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/LibraryAssetRef"
+        },
+        "versionLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "durationMs": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "sourceNote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "finalized": {
+          "type": "boolean"
+        },
+        "adopted": {
+          "type": "boolean"
+        },
+        "unreferencedAttempt": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ref",
+        "versionLabel",
+        "createdAt",
+        "durationMs",
+        "mimeType",
+        "sourceNote",
+        "finalized",
+        "adopted",
+        "unreferencedAttempt"
+      ],
+      "additionalProperties": false
+    },
+    "LibraryAssetMetadataItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mediaKind": {
+          "$ref": "#/$defs/LibraryAssetMediaKind"
+        },
+        "sourceCategory": {
+          "$ref": "#/$defs/LibraryAssetSourceCategory"
+        },
+        "sourceLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "sourceDetail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 320
+        },
+        "conversationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "conversationTitle": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inCurrentConversation": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "versionCount": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "latestVersion": {
+          "$ref": "#/$defs/LibraryAssetMetadataVersion"
+        },
+        "versions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LibraryAssetMetadataVersion"
+          },
+          "minItems": 1,
+          "maxItems": 20
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "mediaKind",
+        "sourceCategory",
+        "sourceLabel",
+        "sourceDetail",
+        "conversationId",
+        "conversationTitle",
+        "inCurrentConversation",
+        "createdAt",
+        "versionCount",
+        "latestVersion",
+        "versions"
+      ],
+      "additionalProperties": false
+    },
+    "LibraryAssetSearchResult": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LibraryAssetMetadataItem"
+          },
+          "minItems": 0,
+          "maxItems": 20
+        },
+        "totalMatched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "appliedDateWindow": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "$ref": "#/$defs/Time"
+                },
+                "to": {
+                  "$ref": "#/$defs/Time"
+                }
+              },
+              "required": [
+                "from",
+                "to"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reuseNote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        }
+      },
+      "required": [
+        "items",
+        "totalMatched",
+        "appliedDateWindow",
+        "reuseNote"
       ],
       "additionalProperties": false
     },
@@ -15388,6 +16029,12 @@
             "baseRevisionId": {
               "$ref": "#/$defs/Id"
             },
+            "workId": {
+              "$ref": "#/$defs/Id"
+            },
+            "sourceVideo": {
+              "$ref": "#/$defs/RevisionRef"
+            },
             "pictureReplacements": {
               "type": "array",
               "items": {
@@ -15462,10 +16109,19 @@
             }
           },
           "required": [
-            "action",
-            "runId",
-            "baseRevisionId"
+            "action"
           ],
+          "dependentRequired": {
+            "runId": [
+              "baseRevisionId"
+            ],
+            "baseRevisionId": [
+              "runId"
+            ],
+            "sourceVideo": [
+              "workId"
+            ]
+          },
           "additionalProperties": false
         },
         {

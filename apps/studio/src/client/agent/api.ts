@@ -15,7 +15,7 @@ import type {
   ArtifactDraft, ArtifactHead, ArtifactRevision, Bootstrap, Conversation, ConversationPage, FeedbackInput, FeedbackReceipt,
   Message, MessageInput, MessagePage, Proposal, RequestReceipt, Snapshot, Target, ContextStatus, RequestProgress,
   Error as ContractError, BusinessEvent, TextDelta, ArtifactPage, ProposalPage, Run, RunPage, AdmissionReceipt, AcceptProposal, RebindProposal, CancelReceipt, CancelRun,
-  LibraryVideo, LibraryVideoPage,
+  LibraryVideo, LibraryVideoPage, LibraryAsset, LibraryAssetPage, LibraryAssetMediaKind, LibraryAssetSourceCategory, LibraryAssetRef, LibraryAssetVersion,
   Work, MaterialBatch, ReviewApprovalHistoryPage, WorkPage,
   UserProfile, SaveUserProfile, SaveUserProfileReceipt, StorageUsage, CleanupStorage, StorageCleanupReceipt,
   PexelsSettings, NewsNowSettings, KeyedMaterialSettings, KeylessMaterialSettings, EdgeTtsSettings, FreeServiceSettingsDirectory,
@@ -143,7 +143,7 @@ function cancelUploadSession(conversationId: string, uploadId: string): void {
   }).catch(() => undefined);
 }
 
-const CHUNK_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
+export const CHUNK_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 const CHUNK_SIZE_MODERATE_BYTES = 2 * 1024 * 1024;
 const CHUNK_SIZE_SLOW_BYTES = 1 * 1024 * 1024;
@@ -302,16 +302,69 @@ function recordReceiptLatency(ms: number): void {
   }
 }
 
-// 文件摘要按 File 对象缓存：上传本身与刷新恢复核对共用同一计算结果。
-async function hashFile(file: File, signal?: AbortSignal): Promise<string> {
+// 文件摘要按 File 对象缓存（仅存 64 字节 hex 摘要，绝不缓存文件字节）：上传本身与刷新恢复核对共用同一计算结果。
+async function hashFile(
+  file: File,
+  signal?: AbortSignal,
+  onProgress?: (hashedBytes: number, totalBytes: number) => void,
+): Promise<string> {
   const cached = fileDigests.get(file);
-  if (cached !== undefined) return cached;
-  const digest = await hashBlobSha256(file, signal).catch(error => {
+  if (cached !== undefined) {
+    onProgress?.(file.size, file.size);
+    return cached;
+  }
+  const digest = await hashBlobSha256(file, signal, undefined, onProgress).catch(error => {
     if (signal?.aborted) throw abortError();
     throw error;
   });
   fileDigests.set(file, digest);
   return digest;
+}
+
+export function computeConfirmedSessionBytes(
+  session: Pick<UploadSessionState, "chunkSize" | "totalChunks" | "uploadedChunks">,
+  totalBytes: number,
+): number {
+  const seen = new Set<number>();
+  let sum = 0;
+  for (const index of session.uploadedChunks) {
+    if (!Number.isInteger(index) || index < 0 || index >= session.totalChunks || seen.has(index)) continue;
+    seen.add(index);
+    const size = index === session.totalChunks - 1
+      ? Math.max(0, totalBytes - index * session.chunkSize)
+      : session.chunkSize;
+    sum += size;
+  }
+  return Math.min(totalBytes, sum);
+}
+
+/** 查询已有分片会话状态（复用原 commandId 与摘要，返回服务端已确认分片或已完成回执）。 */
+function queryUploadSession(
+  conversationId: string,
+  input: {
+    commandId: string;
+    expectedRevision: number;
+    rights: UploadForm["rights"];
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    digest: string;
+    chunkSize?: number;
+  },
+  signal?: AbortSignal,
+): Promise<UploadSessionState> {
+  const base = `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/upload-sessions`;
+  const chunkSize = input.chunkSize ?? chooseUploadChunkPlan(input.sizeBytes).chunkSize;
+  return requestJson<UploadSessionState>("POST", base, {
+    commandId: input.commandId,
+    expectedRevision: input.expectedRevision,
+    rights: input.rights,
+    fileName: input.fileName,
+    mimeType: input.mimeType,
+    sizeBytes: input.sizeBytes,
+    chunkSize,
+    digest: input.digest,
+  }, "no-store", signal).then(state => validateSessionState(state, input.sizeBytes));
 }
 
 function readUploadReceipt(conversationId: string, commandId: string, digest: string, signal?: AbortSignal): Promise<UploadReceipt> {
@@ -490,7 +543,12 @@ function uploadSingleFile(
     };
     const abort = () => { clearStall(); xhr.abort(); };
     signal.addEventListener("abort", abort, { once: true });
-    xhr.onloadend = () => { clearStall(); signal.removeEventListener("abort", abort); };
+    xhr.onloadend = () => {
+      clearStall();
+      signal.removeEventListener("abort", abort);
+      xhr.onload = xhr.onerror = xhr.onabort = xhr.onloadend = null;
+      if (xhr.upload) { xhr.upload.onprogress = null; xhr.upload.onload = null; }
+    };
     xhr.upload.onprogress = event => {
       if (event.loaded > lastLoaded) {
         lastLoaded = event.loaded;
@@ -594,7 +652,12 @@ function uploadChunkBlob(
     };
     const abort = () => { clearPhaseTimer(); xhr.abort(); };
     signal.addEventListener("abort", abort, { once: true });
-    xhr.onloadend = () => { clearPhaseTimer(); signal.removeEventListener("abort", abort); };
+    xhr.onloadend = () => {
+      clearPhaseTimer();
+      signal.removeEventListener("abort", abort);
+      xhr.onload = xhr.onerror = xhr.onabort = xhr.ontimeout = xhr.onloadend = null;
+      if (xhr.upload) { xhr.upload.onprogress = null; xhr.upload.onload = null; }
+    };
     xhr.upload.onprogress = event => {
       if (event.loaded > lastLoaded) {
         const clampedLoaded = Math.min(chunk.size, event.loaded);
@@ -1334,6 +1397,7 @@ export const agentApi = {
   uploadFile,
   hashFile,
   readUploadReceipt,
+  queryUploadSession,
   cancelUploadSession,
   createSubtitleTrack: (workId: string, input: CreateSubtitleTrack) =>
     requestJson<SubtitleReceipt>("POST", `/api/agent/v1/works/${encodeURIComponent(workId)}/subtitle-tracks`, input),
@@ -1488,6 +1552,20 @@ export const agentApi = {
     cursor
       ? requestJson<LibraryVideoPage>("GET", `/api/agent/v1/library/videos?cursor=${encodeURIComponent(cursor)}`)
       : coalesceSettingsRead("library-first", () => requestJson<LibraryVideoPage>("GET", "/api/agent/v1/library/videos"), options),
+
+  listLibraryAssets: (
+    params: { q?: string; kind?: LibraryAssetMediaKind; source?: LibraryAssetSourceCategory; cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams();
+    if (params.q?.trim()) query.set("q", params.q.trim());
+    if (params.kind) query.set("kind", params.kind);
+    if (params.source) query.set("source", params.source);
+    if (params.cursor) query.set("cursor", params.cursor);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return requestJson<LibraryAssetPage>("GET", `/api/agent/v1/library/assets${suffix}`, undefined, "no-store", signal);
+  },
 };
 
 export function messageInput(text: string, target: Target | null): MessageInput {
@@ -1574,4 +1652,4 @@ export function subscribeEvents(
   return { close };
 }
 
-export type { ArtifactHead, ArtifactRevision, Bootstrap, Conversation, Message, Proposal, Snapshot, Target, UserProfile, SaveUserProfile, PexelsSettings, NewsNowSettings, KeyedMaterialSettings, KeylessMaterialSettings, EdgeTtsSettings, SavePexelsSettings, SaveNewsNowSettings, SaveKeylessServiceSettings, SaveEdgeTtsSettings, SaveFreeServiceSettingsReceipt, Work, MaterialBatch, LibraryVideo };
+export type { ArtifactHead, ArtifactRevision, Bootstrap, Conversation, Message, Proposal, Snapshot, Target, UserProfile, SaveUserProfile, PexelsSettings, NewsNowSettings, KeyedMaterialSettings, KeylessMaterialSettings, EdgeTtsSettings, SavePexelsSettings, SaveNewsNowSettings, SaveKeylessServiceSettings, SaveEdgeTtsSettings, SaveFreeServiceSettingsReceipt, Work, MaterialBatch, LibraryVideo, LibraryAsset, LibraryAssetMediaKind, LibraryAssetSourceCategory, LibraryAssetRef, LibraryAssetVersion };

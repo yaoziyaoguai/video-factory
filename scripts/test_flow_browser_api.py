@@ -73,16 +73,48 @@ def uds_request(
         conn.close()
 
 
-def make_test_mp4(dest: pathlib.Path) -> pathlib.Path:
+def uds_binary_request(
+    socket_path: pathlib.Path,
+    method: str,
+    route: str,
+    meta: dict[str, Any],
+    raw_media: bytes,
+    *,
+    metadata_length_override: int | None = None,
+    content_length_override: int | None = None,
+    content_type: str = "application/octet-stream",
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = _UnixHttpConnection(socket_path, timeout=timeout)
+    try:
+        meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+        payload = meta_bytes + raw_media
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Content-Type": content_type,
+            "Content-Length": str(len(payload) if content_length_override is None else content_length_override),
+            "X-Frame-Metadata-Length": str(len(meta_bytes) if metadata_length_override is None else metadata_length_override),
+        }
+        conn.request(method, route, body=payload, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, data
+    finally:
+        conn.close()
+
+
+def make_test_mp4(dest: pathlib.Path, *, duration_s: int | float = 1, color: str = "teal", fps: int | None = None) -> pathlib.Path:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
+        rate = fps if fps is not None else (4 if isinstance(duration_s, int) else 25)
         subprocess.run(
             [
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=c=teal:s=320x180:r=12:d=1",
-                "-f", "lavfi", "-i", "sine=frequency=330:duration=1",
+                "-f", "lavfi", "-i", f"color=c={color}:s=320x180:r={rate}:d={duration_s}",
+                "-f", "lavfi", "-i", f"sine=frequency=330:duration={duration_s}",
                 "-map", "0:v", "-map", "1:a",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
                 str(dest),
             ],
             check=True,
@@ -685,7 +717,7 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "prompt": "城市夜景光轨",
                 "parameters": {
                     "durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
-                    "hasFirstFrame": True,
+                    "imageInputs": [{"role": "first_frame", "sha256": sha256_file(self.png_file)}],
                 },
                 "outputCount": 1,
             },
@@ -1407,6 +1439,7 @@ class FlowBrowserApiTests(unittest.TestCase):
 
         # 3) 预提交失败（非法图片与驱动 not_submitted=True 拒绝）必须清理 attempt_dir/inputs
         self.now = "2026-12-03T14:00:00Z"
+        bad_bytes = b"not-a-valid-png-file-at-all-0123456789"
         _, _, q_bad_img_raw = uds_request(
             self.socket_path,
             "POST",
@@ -1415,12 +1448,15 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "channel": "flow_video",
                 "modelId": "omni-flash-1.2",
                 "prompt": "坏图清理",
-                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "parameters": {
+                    "durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                    "imageInputs": [{"role": "first_frame", "sha256": sha256_bytes(bad_bytes)}],
+                },
                 "outputCount": 1,
             },
         )
         q_bad_img = json.loads(q_bad_img_raw)
-        bad_b64 = base64.b64encode(b"not-a-valid-png-file-at-all-0123456789").decode("ascii")
+        bad_b64 = base64.b64encode(bad_bytes).decode("ascii")
         st_bad, _, _ = uds_request(
             self.socket_path,
             "POST",
@@ -1441,6 +1477,22 @@ class FlowBrowserApiTests(unittest.TestCase):
         self.assertEqual(st_bad, 400)
         self.assertFalse((self.media_root / "att-bad-img-clean" / "inputs").exists())
 
+        _, _, q_pre_img_raw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "坏图清理",
+                "parameters": {
+                    "durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                    "imageInputs": [{"role": "first_frame", "sha256": sha256_file(self.png_file)}],
+                },
+                "outputCount": 1,
+            },
+        )
+        q_pre_img = json.loads(q_pre_img_raw)
         png_b64 = base64.b64encode(self.png_file.read_bytes()).decode("ascii")
         self.driver.submit_handler = lambda _req: (_ for _ in ()).throw(
             api.UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
@@ -1454,9 +1506,9 @@ class FlowBrowserApiTests(unittest.TestCase):
                 "channel": "flow_video",
                 "modelId": "omni-flash-1.2",
                 "prompt": "坏图清理",
-                "parameters": q_bad_img["parameters"],
+                "parameters": q_pre_img["parameters"],
                 "outputCount": 1,
-                "quoteId": q_bad_img["quoteId"],
+                "quoteId": q_pre_img["quoteId"],
                 "maxCredits": 20,
                 "unit": contract.VIDEO_CREDIT_UNIT,
                 "images": [{"role": "first_frame", "mimeType": "image/png", "dataBase64": png_b64}],
@@ -1562,6 +1614,870 @@ class FlowBrowserApiTests(unittest.TestCase):
         self.assertNotIn("LEAK_999", logged)
         self.assertNotIn("TOPSECRET", logged)
         self.assertNotIn("storage.googleapis.com", logged)
+
+    def test_media_inputs_image_and_binary_source_video_protocol_and_cleanup(self) -> None:
+        """Verify UDS imageInputs (1-3 refs / first+last) and binary octet-stream source video edit/extend + cleanup."""
+        self.driver.quote_handler = None
+        self.driver.submit_handler = None
+        self.driver.query_handler = None
+
+        png_a = self.png_file
+        png_b = make_test_png(self.tmp / "sample_b.png")
+        png_c = self.tmp / "sample_c.png"
+        if shutil.which("ffmpeg"):
+            subprocess.run(
+                [
+                    shutil.which("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=crimson:s=64x64:d=1",
+                    "-frames:v", "1", str(png_c),
+                ],
+                check=True,
+            )
+        else:
+            png_c.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x02" * 48)
+        sha_a, sha_b, sha_c = sha256_file(png_a), sha256_file(png_b), sha256_file(png_c)
+        b64_a = base64.b64encode(png_a.read_bytes()).decode("ascii")
+        b64_b = base64.b64encode(png_b.read_bytes()).decode("ascii")
+        b64_c = base64.b64encode(png_c.read_bytes()).decode("ascii")
+
+        base_vid = {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"}
+
+        # 1) 纯文本与音乐保持原参数集（绝不注入 imageInputs / videoMode / sourceVideoSha256）
+        st_txt, _, raw_txt = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "纯文本保持原样",
+                "parameters": dict(base_vid),
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_txt, 200)
+        q_txt = json.loads(raw_txt)
+        for forbidden_key in ("imageInputs", "videoMode", "sourceVideoSha256"):
+            self.assertNotIn(forbidden_key, q_txt["parameters"])
+
+        # 2) 1-3 张 reference + 首尾帧 JSON 提交，严格按顺序与 SHA-256 绑定 quote -> submit
+        for tag, img_inputs, img_payloads in (
+            (
+                "3refs",
+                [
+                    {"role": "reference", "sha256": sha_a},
+                    {"role": "reference", "sha256": sha_b},
+                    {"role": "reference", "sha256": sha_c},
+                ],
+                [
+                    {"role": "reference", "mimeType": "image/png", "dataBase64": b64_a},
+                    {"role": "reference", "mimeType": "image/png", "dataBase64": b64_b},
+                    {"role": "reference", "mimeType": "image/png", "dataBase64": b64_c},
+                ],
+            ),
+            (
+                "first-last",
+                [
+                    {"role": "first_frame", "sha256": sha_a},
+                    {"role": "last_frame", "sha256": sha_c},
+                ],
+                [
+                    {"role": "first_frame", "mimeType": "image/png", "dataBase64": b64_a},
+                    {"role": "last_frame", "mimeType": "image/png", "dataBase64": b64_c},
+                ],
+            ),
+        ):
+            with self.subTest(image_combo=tag):
+                st_q, _, raw_q = uds_request(
+                    self.socket_path,
+                    "POST",
+                    "/quote",
+                    {
+                        "channel": "flow_video",
+                        "modelId": "omni-flash-1.2",
+                        "prompt": f"带参考素材 {tag}",
+                        "parameters": {**base_vid, "imageInputs": img_inputs},
+                        "outputCount": 1,
+                    },
+                )
+                self.assertEqual(st_q, 200)
+                q = json.loads(raw_q)
+                self.assertEqual(q["parameters"]["imageInputs"], img_inputs)
+
+                st_t, _, raw_t = uds_request(
+                    self.socket_path,
+                    "POST",
+                    "/tasks",
+                    {
+                        "attemptId": f"att-img-{tag}",
+                        "channel": "flow_video",
+                        "modelId": "omni-flash-1.2",
+                        "prompt": f"带参考素材 {tag}",
+                        "parameters": q["parameters"],
+                        "outputCount": 1,
+                        "quoteId": q["quoteId"],
+                        "maxCredits": 20,
+                        "unit": contract.VIDEO_CREDIT_UNIT,
+                        "images": img_payloads,
+                    },
+                )
+                self.assertEqual(st_t, 200)
+                last_call = self.driver.submit_calls[-1]
+                self.assertEqual([r for r, _ in last_call.image_paths], [x["role"] for x in img_inputs])
+                for idx, (role, p) in enumerate(last_call.image_paths):
+                    self.assertTrue(p.is_file())
+                    self.assertEqual(sha256_file(p), img_inputs[idx]["sha256"])
+                    self.assertTrue(p.name.startswith(f"{idx:02d}_{role}_{img_inputs[idx]['sha256'][:8]}"))
+
+        # 3) 图片参数非法矩阵全部在 quote/submit 前拒绝（混用、孤立尾帧、>3张、大写SHA、无imageInputs带images、/quote带images、音乐带imageInputs、SHA不匹配）
+        for bad_label, bad_params in (
+            ("mix_ref_first", {**base_vid, "imageInputs": [{"role": "reference", "sha256": sha_a}, {"role": "first_frame", "sha256": sha_b}]}),
+            ("standalone_last", {**base_vid, "imageInputs": [{"role": "last_frame", "sha256": sha_a}]}),
+            ("four_refs", {**base_vid, "imageInputs": [{"role": "reference", "sha256": sha_a}] * 4}),
+            ("upper_sha", {**base_vid, "imageInputs": [{"role": "reference", "sha256": sha_a.upper()}]}),
+            ("mix_video_and_image", {**base_vid, "imageInputs": [{"role": "first_frame", "sha256": sha_a}], "videoMode": "edit", "sourceVideoSha256": sha_a}),
+        ):
+            with self.subTest(bad_quote_params=bad_label):
+                st_b, _, raw_b = uds_request(
+                    self.socket_path,
+                    "POST",
+                    "/quote",
+                    {
+                        "channel": "flow_video",
+                        "modelId": "omni-flash-1.2",
+                        "prompt": "非法组合",
+                        "parameters": bad_params,
+                        "outputCount": 1,
+                    },
+                )
+                self.assertEqual(st_b, 400)
+                self.assertEqual(json.loads(raw_b)["code"], "INVALID_INPUT")
+
+        # /quote 严禁附带媒体字节
+        st_qimg, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "报价禁传图",
+                "parameters": {**base_vid, "imageInputs": [{"role": "first_frame", "sha256": sha_a}]},
+                "outputCount": 1,
+                "images": [{"role": "first_frame", "mimeType": "image/png", "dataBase64": b64_a}],
+            },
+        )
+        self.assertEqual(st_qimg, 400)
+
+        # flow_music 严禁带 imageInputs
+        st_mimg, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "音乐禁图",
+                "parameters": {"format": "wav", "imageInputs": [{"role": "reference", "sha256": sha_a}]},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_mimg, 400)
+
+        # images SHA 与 imageInputs 不匹配 -> 400
+        st_q_ref, _, raw_q_ref = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "摘要核对",
+                "parameters": {**base_vid, "imageInputs": [{"role": "reference", "sha256": sha_a}]},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_q_ref, 200)
+        q_ref = json.loads(raw_q_ref)
+        st_bad_sha, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-bad-img-sha",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "摘要核对",
+                "parameters": q_ref["parameters"],
+                "outputCount": 1,
+                "quoteId": q_ref["quoteId"],
+                "maxCredits": 20,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+                "images": [{"role": "reference", "mimeType": "image/png", "dataBase64": b64_c}],
+            },
+        )
+        self.assertEqual(st_bad_sha, 400)
+
+        # 4) 源视频 binary framing (Content-Type: application/octet-stream + X-Frame-Metadata-Length)：edit & extend 端到端 + 临时文件清扫
+        src_mp4 = make_test_mp4(self.tmp / "source_5s.mp4", duration_s=5, color="navy")
+        src_bytes = src_mp4.read_bytes()
+        src_sha = sha256_bytes(src_bytes)
+        observed_during_submit: list[tuple[str, bool, str]] = []
+
+        def inspect_source_submit(req: api.UiSubmitRequest) -> api.UiTaskResult:
+            assert req.source_video_path is not None
+            exists_now = req.source_video_path.is_file()
+            actual_sha = sha256_file(req.source_video_path) if exists_now else ""
+            observed_during_submit.append((str(req.parameters.get("videoMode")), exists_now, actual_sha))
+            out_file = req.output_dir / f"edited_{req.attempt_id}.mp4"
+            shutil.copy2(self.video_file, out_file)
+            return api.UiTaskResult(
+                state="succeeded",
+                task_id=f"ed-{req.attempt_id}",
+                credits_quoted=20,
+                observed_balance_before=1000,
+                observed_balance_after=980,
+                media_path=out_file,
+                content_type="video/mp4",
+                not_submitted=False,
+            )
+
+        self.driver.submit_handler = inspect_source_submit
+        for vmode in ("edit", "extend"):
+            with self.subTest(video_mode=vmode):
+                st_qv, _, raw_qv = uds_request(
+                    self.socket_path,
+                    "POST",
+                    "/quote",
+                    {
+                        "channel": "flow_video",
+                        "modelId": "omni-flash-1.2",
+                        "prompt": f"将人物外套换为深蓝风衣 {vmode}",
+                        "parameters": {
+                            "durationSeconds": 5,
+                            "aspectRatio": "16:9",
+                            "resolution": "720p",
+                            "audioMode": "native",
+                            "videoMode": vmode,
+                            "sourceVideoSha256": src_sha,
+                        },
+                        "outputCount": 1,
+                    },
+                )
+                self.assertEqual(st_qv, 200)
+                qv = json.loads(raw_qv)
+                meta_payload = {
+                    "attemptId": f"att-src-{vmode}",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": f"将人物外套换为深蓝风衣 {vmode}",
+                    "parameters": qv["parameters"],
+                    "outputCount": 1,
+                    "quoteId": qv["quoteId"],
+                    "maxCredits": 20,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                }
+                st_sv, _, raw_sv = uds_binary_request(
+                    self.socket_path, "POST", "/tasks", meta_payload, src_bytes
+                )
+                self.assertEqual(st_sv, 200)
+                sv = json.loads(raw_sv)
+                self.assertEqual(sv["state"], "succeeded")
+                # submit 返回后源视频 MP4 与 .staging 必须立即删除
+                self.assertFalse((self.media_root / f"att-src-{vmode}" / "inputs").exists())
+                staging_dir = self.media_root / ".staging"
+                if staging_dir.exists():
+                    self.assertEqual(list(staging_dir.iterdir()), [])
+
+                # 相同 attemptId + 同参数 binary 重放必须幂等且不二次调用 driver.submit()
+                submit_count_before = len(observed_during_submit)
+                st_rep, _, raw_rep = uds_binary_request(
+                    self.socket_path, "POST", "/tasks", meta_payload, src_bytes
+                )
+                self.assertEqual(st_rep, 200)
+                self.assertEqual(len(observed_during_submit), submit_count_before)
+                self.assertEqual(json.loads(raw_rep)["state"], "succeeded")
+
+                # 相同 attemptId + 不同提示词 -> 409 CONFLICT 且清理 .staging
+                st_conf, _, raw_conf = uds_binary_request(
+                    self.socket_path,
+                    "POST",
+                    "/tasks",
+                    {**meta_payload, "prompt": "冲突提示词"},
+                    src_bytes,
+                )
+                self.assertEqual(st_conf, 409)
+                self.assertEqual(json.loads(raw_conf)["code"], "CONFLICT")
+                if staging_dir.exists():
+                    self.assertEqual(list(staging_dir.iterdir()), [])
+
+        self.assertEqual(
+            observed_during_submit,
+            [("edit", True, src_sha), ("extend", True, src_sha)],
+        )
+        self.driver.submit_handler = None
+
+        # 5) 源视频负例矩阵：超时长 (>15.1s)、SHA不匹配、非MP4(WebM)、JSON传videoMode、无videoMode传octet-stream、/quote传octet-stream、禁用字段、超256KiB元数据、quote模式篡改
+        st_q_ed, _, raw_q_ed = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "编辑边界测试",
+                "parameters": {
+                    "durationSeconds": 5, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                    "videoMode": "edit", "sourceVideoSha256": src_sha,
+                },
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_q_ed, 200)
+        q_ed = json.loads(raw_q_ed)
+        base_meta_ed = {
+            "attemptId": "att-ed-neg-1",
+            "channel": "flow_video",
+            "modelId": "omni-flash-1.2",
+            "prompt": "编辑边界测试",
+            "parameters": q_ed["parameters"],
+            "outputCount": 1,
+            "quoteId": q_ed["quoteId"],
+            "maxCredits": 20,
+            "unit": contract.VIDEO_CREDIT_UNIT,
+        }
+
+        # 5a) JSON POST /tasks 传 videoMode 必须拒绝 (400)
+        st_json_vid, _, _ = uds_request(self.socket_path, "POST", "/tasks", base_meta_ed)
+        self.assertEqual(st_json_vid, 400)
+
+        # 5b) /quote 传 octet-stream 必须拒绝 (400)
+        st_q_bin, _, _ = uds_binary_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {"channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "p", "parameters": dict(base_vid), "outputCount": 1},
+            src_bytes,
+        )
+        self.assertEqual(st_q_bin, 400)
+
+        # 5c) 流式 SHA-256 不匹配 -> 400 且清理 .staging
+        st_sha_mis, _, _ = uds_binary_request(
+            self.socket_path, "POST", "/tasks", {**base_meta_ed, "attemptId": "att-ed-badsha"}, src_bytes + b"\x00"
+        )
+        self.assertEqual(st_sha_mis, 400)
+        if (self.media_root / ".staging").exists():
+            self.assertEqual(list((self.media_root / ".staging").iterdir()), [])
+
+        # 5d) 元数据携带禁用字段 sourceVideoBase64 -> 400
+        st_forb, _, _ = uds_binary_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {**base_meta_ed, "attemptId": "att-ed-forb", "sourceVideoBase64": "AAAA"},
+            src_bytes,
+        )
+        self.assertEqual(st_forb, 400)
+
+        # 5e) X-Frame-Metadata-Length > 256 KiB -> 413
+        st_meta_big, _, _ = uds_binary_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {**base_meta_ed, "attemptId": "att-ed-bigmeta"},
+            src_bytes,
+            metadata_length_override=contract.MAX_BINARY_METADATA_BYTES + 1,
+        )
+        self.assertEqual(st_meta_big, 413)
+
+        # 5f) quote 为 edit，submit 篡改为 extend -> 422 QUOTE_MISMATCH
+        st_q_mis, _, raw_q_mis = uds_binary_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                **base_meta_ed,
+                "attemptId": "att-ed-qmis",
+                "parameters": {**q_ed["parameters"], "videoMode": "extend"},
+            },
+            src_bytes,
+        )
+        self.assertEqual(st_q_mis, 422)
+        self.assertEqual(json.loads(raw_q_mis)["code"], "QUOTE_MISMATCH")
+
+        # 5g) 超过 15.1s 的真实 MP4（16s）必须拒绝 (400) 并释放未消费报价且清理临时文件
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            long_mp4 = make_test_mp4(self.tmp / "source_16s.mp4", duration_s=16, color="olive")
+            long_bytes = long_mp4.read_bytes()
+            long_sha = sha256_bytes(long_bytes)
+            st_ql, _, raw_ql = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "超长源视频拒收",
+                    "parameters": {
+                        "durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                        "videoMode": "edit", "sourceVideoSha256": long_sha,
+                    },
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st_ql, 200)
+            ql = json.loads(raw_ql)
+            st_long, _, raw_long = uds_binary_request(
+                self.socket_path,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": "att-src-16s-rej",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "超长源视频拒收",
+                    "parameters": ql["parameters"],
+                    "outputCount": 1,
+                    "quoteId": ql["quoteId"],
+                    "maxCredits": 20,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                },
+                long_bytes,
+            )
+            self.assertEqual(st_long, 400)
+            self.assertEqual(json.loads(raw_long)["code"], "INVALID_INPUT")
+            self.assertFalse((self.media_root / "att-src-16s-rej" / "inputs").exists())
+
+        # 5h) 伪装为 MP4 的 WebM/EBML 字节必须拒绝 (400)
+        fake_webm = b"\x1a\x45\xdf\xa3" + b"\x00" * 128
+        webm_sha = sha256_bytes(fake_webm)
+        st_qw, _, raw_qw = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "WebM 拒收",
+                "parameters": {
+                    "durationSeconds": 5, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                    "videoMode": "edit", "sourceVideoSha256": webm_sha,
+                },
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_qw, 200)
+        qw = json.loads(raw_qw)
+        st_w, _, _ = uds_binary_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-src-webm-rej",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "WebM 拒收",
+                "parameters": qw["parameters"],
+                "outputCount": 1,
+                "quoteId": qw["quoteId"],
+                "maxCredits": 20,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+            fake_webm,
+        )
+        self.assertEqual(st_w, 400)
+        self.assertFalse((self.media_root / "att-src-webm-rej" / "inputs").exists())
+
+    def test_historical_recovery_existing_file_restart_lost_staging_and_sha_guard(self) -> None:
+        """Verify Phase 2 API recovery: existing verified output, startup .staging cleanup, restart recovery, SHA tamper guard, 404."""
+        self.driver.quote_handler = None
+        self.driver.submit_handler = None
+        self.driver.query_handler = None
+
+        # 1) 已有任务记录 + 成品文件存在：GET /tasks 与重放 POST /tasks 零驱动调用直接返回 200，流媒体通过 SHA-256 校验
+        st_q, _, raw_q = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "历史任务恢复验证",
+                "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_q, 200)
+        q = json.loads(raw_q)
+        create_body = {
+            "attemptId": "att-hist-rec-1",
+            "channel": "flow_video",
+            "modelId": "omni-flash-1.2",
+            "prompt": "历史任务恢复验证",
+            "parameters": q["parameters"],
+            "outputCount": 1,
+            "quoteId": q["quoteId"],
+            "maxCredits": 20,
+            "unit": contract.VIDEO_CREDIT_UNIT,
+        }
+        st_c, _, raw_c = uds_request(self.socket_path, "POST", "/tasks", create_body)
+        self.assertEqual(st_c, 200)
+        orig_sha = json.loads(raw_c)["mediaSha256"]
+
+        queries_before = len(self.driver.query_calls)
+        submits_before = len(self.driver.submit_calls)
+        st_g1, _, raw_g1 = uds_request(self.socket_path, "GET", "/tasks/att-hist-rec-1")
+        self.assertEqual(st_g1, 200)
+        self.assertEqual(json.loads(raw_g1)["state"], "succeeded")
+        st_rep, _, _ = uds_request(self.socket_path, "POST", "/tasks", create_body)
+        self.assertEqual(st_rep, 200)
+        self.assertEqual(len(self.driver.query_calls), queries_before)
+        self.assertEqual(len(self.driver.submit_calls), submits_before)
+
+        # 2) 模拟容器异常重启遗留 .staging/*.mp4：新服务实例启动时自动清扫 .staging，保留历史 raw/ 与 tasks.db
+        staging_dir = self.media_root / ".staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        stale_upload = staging_dir / "upload_crashed_mid_stream.mp4"
+        stale_upload.write_bytes(b"stale-partial-upload")
+        restarted_svc = api.FlowBrowserApiService(
+            ledger=self.ledger,
+            driver=self.driver,
+            media_root=self.media_root,
+            clock=lambda: self.now,
+        )
+        self.assertFalse(stale_upload.exists())
+        self.assertTrue((self.media_root / "att-hist-rec-1" / "raw" / "raw.mp4").is_file())
+
+        # 3) 重启后 output.mp4 丢失但受控 raw/ 文件完好且摘要一致 -> 只读 query 零重提复原 output.mp4
+        out_mp4 = self.media_root / "att-hist-rec-1" / "output.mp4"
+        raw_mp4 = self.media_root / "att-hist-rec-1" / "raw" / "raw.mp4"
+        out_mp4.unlink()
+        self.driver.query_handler = lambda req: api.UiTaskResult(
+            state="succeeded",
+            task_id=req.task_id,
+            credits_quoted=20,
+            media_path=raw_mp4,
+            content_type="video/mp4",
+            not_submitted=False,
+        )
+        st_rec, rec_payload = restarted_svc.handle_get_task("att-hist-rec-1")
+        self.assertEqual(st_rec, 200)
+        self.assertEqual(rec_payload["state"], "succeeded")
+        self.assertEqual(rec_payload["mediaSha256"], orig_sha)
+        self.assertTrue(out_mp4.is_file())
+        self.assertEqual(len(self.driver.submit_calls), submits_before)
+
+        # 4) 重启后 output.mp4 丢失且 raw/ 被异文件篡改 -> 严禁静默覆盖历史摘要，转 unknown + MEDIA_UNAVAILABLE
+        out_mp4.unlink()
+        other_mp4 = make_test_mp4(self.tmp / "tampered_other.mp4", duration_s=2, color="maroon")
+        shutil.copy2(other_mp4, raw_mp4)
+        st_tamper, tamper_payload = restarted_svc.handle_get_task("att-hist-rec-1")
+        self.assertEqual(st_tamper, 200)
+        self.assertEqual(tamper_payload["state"], "unknown")
+        self.assertEqual(tamper_payload["code"], "MEDIA_UNAVAILABLE")
+        self.assertFalse(out_mp4.exists())
+        with self.assertRaises(api.ApiHttpError) as media_err:
+            restarted_svc.resolve_verified_media("att-hist-rec-1")
+        self.assertEqual((media_err.exception.status, media_err.exception.code), (404, "MEDIA_UNAVAILABLE"))
+
+        # 5) 未登记 attemptId 明确返回 404 TASK_NOT_FOUND，绝不冒领其他任务
+        st_404, _, raw_404 = uds_request(self.socket_path, "GET", "/tasks/att-does-not-exist")
+        self.assertEqual(st_404, 404)
+        self.assertEqual(json.loads(raw_404)["code"], "TASK_NOT_FOUND")
+        self.driver.query_handler = None
+
+    def test_source_video_duration_rounding_hd_cap_and_normal_mode_strictness(self) -> None:
+        """UDS API must verify rounded source duration (1..15), enforce max(0, dur-10) hdMaxCredits, and keep normal 15/8 strict."""
+        # 1) 普通文生/图生模式仍仅允许 15s / 旧 8s，传 10s 明确报 422 CAPABILITY_UNAVAILABLE
+        st_norm_10, _, raw_norm_10 = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "普通模式不放开 10 秒",
+                "parameters": {"durationSeconds": 10, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_norm_10, 422)
+        self.assertEqual(json.loads(raw_norm_10)["code"], "CAPABILITY_UNAVAILABLE")
+
+        # 2) 源视频 5s 实测片却谎报 durationSeconds=15 + hdMaxCredits=5 -> 二进制 POST /tasks 核对真实 ffprobe 后报 400 INVALID_INPUT
+        src_5s = make_test_mp4(self.tmp / "api_src_5s.mp4", duration_s=5, color="navy")
+        src_5s_bytes = src_5s.read_bytes()
+        src_5s_sha = sha256_bytes(src_5s_bytes)
+        st_q15, _, raw_q15 = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "谎报 15 秒扩展",
+                "parameters": {
+                    "durationSeconds": 15,
+                    "aspectRatio": "16:9",
+                    "resolution": "720p",
+                    "audioMode": "native",
+                    "videoMode": "extend",
+                    "sourceVideoSha256": src_5s_sha,
+                    "hdMaxCredits": 5,
+                },
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_q15, 200)
+        q15 = json.loads(raw_q15)
+        st_mis, _, raw_mis = uds_binary_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-api-src-dur-mismatch",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "谎报 15 秒扩展",
+                "parameters": q15["parameters"],
+                "outputCount": 1,
+                "quoteId": q15["quoteId"],
+                "maxCredits": 20,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+            src_5s_bytes,
+        )
+        self.assertEqual(st_mis, 400)
+        mis_body = json.loads(raw_mis)
+        self.assertEqual(mis_body["code"], "INVALID_INPUT")
+        self.assertTrue(mis_body["notSubmitted"])
+
+        # 3) 非整秒 9.6s 源视频 -> 四舍五入请求 durationSeconds=10，hdMaxCredits 上限为 0（1 拒收、0 放行）
+        src_9p6 = make_test_mp4(self.tmp / "api_src_9p6s.mp4", duration_s=9.6, color="olive", fps=25)
+        src_9p6_bytes = src_9p6.read_bytes()
+        src_9p6_sha = sha256_bytes(src_9p6_bytes)
+        st_bad_hd, _, raw_bad_hd = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "10 秒编辑超额 HD 预算",
+                "parameters": {
+                    "durationSeconds": 10,
+                    "aspectRatio": "16:9",
+                    "resolution": "720p",
+                    "audioMode": "native",
+                    "videoMode": "edit",
+                    "sourceVideoSha256": src_9p6_sha,
+                    "hdMaxCredits": 1,
+                },
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_bad_hd, 400)
+        self.assertEqual(json.loads(raw_bad_hd)["code"], "INVALID_INPUT")
+
+        st_q10, _, raw_q10 = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "9.6 秒源片编辑",
+                "parameters": {
+                    "durationSeconds": 10,
+                    "aspectRatio": "16:9",
+                    "resolution": "720p",
+                    "audioMode": "native",
+                    "videoMode": "edit",
+                    "sourceVideoSha256": src_9p6_sha,
+                    "hdMaxCredits": 0,
+                },
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_q10, 200)
+        q10 = json.loads(raw_q10)
+        st_ok10, _, raw_ok10 = uds_binary_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-api-src-9p6s-ok",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "9.6 秒源片编辑",
+                "parameters": q10["parameters"],
+                "outputCount": 1,
+                "quoteId": q10["quoteId"],
+                "maxCredits": 20,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+            src_9p6_bytes,
+        )
+        self.assertEqual(st_ok10, 200)
+        self.assertEqual(json.loads(raw_ok10)["state"], "succeeded")
+
+        # 4) 半秒边界复现（视频轨 9.458s / 容器 9.54s）：必须按视频轨取整为 9s（接受 9s、拒绝 10s）；容器超 15100ms 即使视频轨 <=15s 亦拒收
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            split_mp4 = self.tmp / "api_split_9458_954.mp4"
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=navy:s=320x180:r=24:d=9.458333",
+                    "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100:duration=9.54",
+                    "-map", "0:v", "-map", "1:a",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    str(split_mp4),
+                ],
+                check=True,
+            )
+            split_bytes = split_mp4.read_bytes()
+            split_sha = sha256_bytes(split_bytes)
+            st_q9, _, raw_q9 = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "视频轨 9.458s 按 9s 受理",
+                    "parameters": {
+                        "durationSeconds": 9,
+                        "aspectRatio": "16:9",
+                        "resolution": "720p",
+                        "audioMode": "native",
+                        "videoMode": "edit",
+                        "sourceVideoSha256": split_sha,
+                        "hdMaxCredits": 0,
+                    },
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st_q9, 200)
+            q9 = json.loads(raw_q9)
+            st_ok9, _, raw_ok9 = uds_binary_request(
+                self.socket_path,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": "att-api-split-9s-ok",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "视频轨 9.458s 按 9s 受理",
+                    "parameters": q9["parameters"],
+                    "outputCount": 1,
+                    "quoteId": q9["quoteId"],
+                    "maxCredits": 20,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                },
+                split_bytes,
+            )
+            self.assertEqual(st_ok9, 200)
+            self.assertEqual(json.loads(raw_ok9)["state"], "succeeded")
+
+            st_q10_wrong, _, raw_q10_wrong = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "误用容器 10s 应拒收",
+                    "parameters": {
+                        "durationSeconds": 10,
+                        "aspectRatio": "16:9",
+                        "resolution": "720p",
+                        "audioMode": "native",
+                        "videoMode": "edit",
+                        "sourceVideoSha256": split_sha,
+                        "hdMaxCredits": 0,
+                    },
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st_q10_wrong, 200)
+            q10_wrong = json.loads(raw_q10_wrong)
+            st_rej10, _, raw_rej10 = uds_binary_request(
+                self.socket_path,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": "att-api-split-10s-rej",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "误用容器 10s 应拒收",
+                    "parameters": q10_wrong["parameters"],
+                    "outputCount": 1,
+                    "quoteId": q10_wrong["quoteId"],
+                    "maxCredits": 20,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                },
+                split_bytes,
+            )
+            self.assertEqual(st_rej10, 400)
+            self.assertEqual(json.loads(raw_rej10)["code"], "INVALID_INPUT")
+
+            # 容器 15.25s 超 15100ms（即便视频轨仅 15.0s）亦必须拒收
+            cont_over_mp4 = self.tmp / "api_cont_over_15100.mp4"
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=navy:s=320x180:r=10:d=15.0",
+                    "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100:duration=15.25",
+                    "-map", "0:v", "-map", "1:a",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    str(cont_over_mp4),
+                ],
+                check=True,
+            )
+            cont_over_bytes = cont_over_mp4.read_bytes()
+            cont_over_sha = sha256_bytes(cont_over_bytes)
+            st_q_over, _, raw_q_over = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "容器超 15100ms 拒收",
+                    "parameters": {
+                        "durationSeconds": 15,
+                        "aspectRatio": "16:9",
+                        "resolution": "720p",
+                        "audioMode": "native",
+                        "videoMode": "edit",
+                        "sourceVideoSha256": cont_over_sha,
+                        "hdMaxCredits": 5,
+                    },
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st_q_over, 200)
+            q_over = json.loads(raw_q_over)
+            st_rej_over, _, raw_rej_over = uds_binary_request(
+                self.socket_path,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": "att-api-cont-over-15100",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "容器超 15100ms 拒收",
+                    "parameters": q_over["parameters"],
+                    "outputCount": 1,
+                    "quoteId": q_over["quoteId"],
+                    "maxCredits": 20,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                },
+                cont_over_bytes,
+            )
+            self.assertEqual(st_rej_over, 400)
+            self.assertEqual(json.loads(raw_rej_over)["code"], "INVALID_INPUT")
 
 
 if __name__ == "__main__":

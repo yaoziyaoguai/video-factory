@@ -6,7 +6,7 @@ import {createSubtitle,editSubtitles,renderedCues,validateSubtitleCommand} from 
 import {subtitleText} from "./subtitle-track.js";
 import {frozenEdit,readTimeline,remixIntent} from "./remix.js";
 import type {CreateSubtitleTrack,SaveSubtitleRevision,RemixCommand,LocalCreationReceipt} from "../../shared/agent/generated/contracts.js";
-import { videoImageSlots } from "./video-image-inputs.js";
+import { hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import type { Readable } from "node:stream";
 import type { Multipart } from "@fastify/multipart";
 import type { ProductionBlobs } from "./production-blobs.js";
@@ -26,7 +26,7 @@ import {
 } from "./provider-connections.js";
 import type {
   AcceptProposal, RebindProposal, ArtifactHead, ArtifactRevision, Bootstrap, CancelRun, Conversation, ConversationPage,
-  ContentSource, CreateConversation, FeedbackInput, FeedbackReceipt, LibrarySelection, LibraryVideo, LibraryVideoPage, Message,
+  ContentSource, CreateConversation, FeedbackInput, FeedbackReceipt, LibraryAssetPage, LibrarySelection, LibraryVideo, LibraryVideoPage, Message,
   MessageInput, MessagePage, MessageReferences, ModelBinding, Proposal, ProposalPage, RenameConversation,
   RequestReceipt, RevisionRef, RunPage, Snapshot, StopRequest, Target,
   PrepareProposal, ProposalRef, SaveUserProfile, SaveUserProfileReceipt, UserProfile, Work, MaterialBatch, WorkPage,
@@ -58,6 +58,7 @@ import { quoteFlowOperations, reboundFlowVideoParameters, type FlowBrowserClient
 import { batchWorkProjections, getWorkRow, listWorkPageRows, listWorkRows, parseCreationState, recordReviewConfirmation, requireWork, withStandaloneApproval, withStandaloneApprovals, workInFlight, workProjection } from "./creative-work.js";
 import { adoptPreview } from "./preview-adoption.js";
 import { openCandidatePreview, listMaterialBatches, readMaterialBatch as readMaterialBatchRow } from "./material-store.js";
+import { listLibraryAssets as queryLibraryAssets, verifyLibraryAssetSelection, type LibraryAssetQueryOptions } from "./library-assets.js";
 import { ConversationRunnerRegistry, recoverInterruptedRequests } from "./executor.js";
 import { batchReadProposalAutoEdits } from "./director/continuation.js";
 import {
@@ -595,6 +596,11 @@ export class AgentService {
     };
   }
 
+  listLibraryAssets(ownerId: string, query: LibraryAssetQueryOptions = {}): LibraryAssetPage {
+    const blobs = this.options.blobs ?? this.options.production?.blobs;
+    return queryLibraryAssets(this.options.db, blobs, ownerId, query);
+  }
+
   // 单条作品事实：视频修订 → 所属运行 → 提案的 plan binding → 当时 content binding，全部读不可变行；
   // 任一环节缺失就置 null（历史无准确来源标记未记录），不拿当前 head 补齐。产出位置定位到
   // 运行首次终态时插入的 system_notice（references 带同一 run 与该视频修订），没有就 null。
@@ -1001,8 +1007,13 @@ export class AgentService {
   // 只授权本次明确引用进入当前对话；同 owner 其他会话不因此默认可读。
   private planLibrarySelections(ownerId: string, selections: readonly LibrarySelection[]): { kind: string; title: string; content: ArtifactRevision["content"] }[] {
     const db = this.options.db;
+    const blobs = this.options.blobs ?? this.options.production?.blobs;
     const items: { kind: string; title: string; content: ArtifactRevision["content"] }[] = [];
     for (const selection of selections) {
+      if ("kind" in selection) {
+        items.push(verifyLibraryAssetSelection(db, blobs, ownerId, selection.ref));
+        continue;
+      }
       const videoArtifact = getArtifactRow(db, ownerId, selection.sourceVideo.artifactId);
       if (!videoArtifact) throw new AgentError("NOT_FOUND", "没有找到这件作品库视频。");
       const confirmed = stmt(db, `
@@ -1286,12 +1297,12 @@ export class AgentService {
     const intent = bindReviewedVideoImages(this.options.db,{ownerId,conversationId},input.spec);
     // 付费前探测：真实 render 目录（任一 assembly 分支）要求已有输入文件可读（事务外执行）。
     let probes: Map<string, RenderFileProbe> | undefined;
-    if (intent.operations.some(op => op.kind === "video" && videoImageSlots(op.parameters).length) || this.options.catalog()[RENDER_CATALOG_KEY]?.probeRenderInputs || this.options.catalog()[NARRATED_CATALOG_KEY]?.probeRenderInputs
+    if (intent.operations.some(op => op.kind === "video" && (videoImageSlots(op.parameters).length > 0 || hasFlowSourceVideo(op.parameters))) || this.options.catalog()[RENDER_CATALOG_KEY]?.probeRenderInputs || this.options.catalog()[NARRATED_CATALOG_KEY]?.probeRenderInputs
       || this.options.catalog()[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs || this.options.catalog()["render:mixed_concat"]?.probeRenderInputs) {
       if (!this.options.production) throw new AgentError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
       probes = await probeRenderInputs(this.options.db, this.options.production.blobs, { ownerId, conversationId }, intent);
     }
-    const flowQuotes = await quoteFlowOperations(this.options.db, { ownerId, conversationId }, intent, this.options.flowClient, this.options.clock);
+    const flowQuotes = await quoteFlowOperations(this.options.db, { ownerId, conversationId }, intent, this.options.flowClient, this.options.clock, probes);
     const result = this.options.db.transaction(() => {
       const replay = checkCommandReceipt<Proposal>(this.options.db, key, input);
       if (replay.kind === "replay") return { proposal: replay.receipt, replayed: true };
@@ -1356,7 +1367,7 @@ export class AgentService {
     );
     let probes: Map<string, RenderFileProbe> | undefined;
     if (
-      spec.operations.some(op => op.kind === "video" && videoImageSlots(op.parameters).length)
+      spec.operations.some(op => op.kind === "video" && (videoImageSlots(op.parameters).length > 0 || hasFlowSourceVideo(op.parameters)))
       || catalog[RENDER_CATALOG_KEY]?.probeRenderInputs
       || catalog[NARRATED_CATALOG_KEY]?.probeRenderInputs
       || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs
@@ -1385,7 +1396,7 @@ export class AgentService {
     });
     const flowQuotes = await quoteFlowOperations(
       this.options.db, { ownerId, conversationId: existing.conversation_id },
-      { inputSources: spec.inputSources, operations: flowOpsToQuote }, this.options.flowClient, this.options.clock,
+      { inputSources: spec.inputSources, operations: flowOpsToQuote }, this.options.flowClient, this.options.clock, probes,
     );
 
     const result = this.options.db.transaction(() => {

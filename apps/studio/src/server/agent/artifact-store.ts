@@ -1,4 +1,4 @@
-import { videoImageSlots } from "./video-image-inputs.js";
+import { FLOW_EXTEND_MAX_OUTPUT_MS, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { renderedCues } from "./subtitle-service.js";
 import { cutClock } from "./cut-clock.js";
 import { validateMusicTiming } from "./music-timeline.js";
@@ -17,6 +17,7 @@ import type {
 } from "../../shared/agent/generated/contracts.js";
 import { readProposalAutoEdit } from "./director/continuation.js";
 import { buildFlowQuotePayload, expectedUnitForChannel, flowQuoteInputDigest, reboundFlowVideoParameters } from "./flow-browser-media.js";
+import { isSingleShotCandidatePlan } from "./flow-video-plan.js";
 import { blobSources, mergeSources, resolveMediaReference, readAdoptedAudioSource } from "./material-store.js";
 import { assertCreativeFileFits, CODE_PROJECT_INPUT_EXTENSIONS, codeProjectInputPath, MEDIA_INPUT_EXTENSION } from "./creative-runner.js";
 import type { ProductionBlobs } from "./production-blobs.js";
@@ -187,7 +188,7 @@ export function bindReviewedVideoImages(
   intent: ProductionIntent,
 ): ProductionIntent {
   const shots = intent.operations.filter(
-    (op) => op.kind === "video" && videoImageSlots(op.parameters).length === 0 && op.inputs.length === 1,
+    (op) => op.kind === "video" && videoImageSlots(op.parameters).length === 0 && !hasFlowSourceVideo(op.parameters) && op.inputs.length === 1,
   );
   if (!shots.length || !intent.workId || !intent.reviewInputs.length) return intent;
   const state = parseCreationState(requireWork(db, scope.ownerId, scope.conversationId, intent.workId));
@@ -296,6 +297,14 @@ function unapprovedVideoImage(
           adopted = true;
         }
       if (row.origin_kind === "user_upload" || row.origin_kind === "library_import") adopted = true;
+      // 本地明确截帧保存的 tool_auxiliary 静态图已追溯用户已授权视频来源且未挂未审阅草稿项，可直接作为参考/首尾帧使用。
+      if (!adopted && row.origin_kind === "tool_auxiliary") {
+        const revRow = getRevisionRow(db, row.artifact_id, row.id);
+        const parsed = revRow ? JSON.parse(revRow.content_json) as { format?: string; blobId?: string } : null;
+        if (parsed?.format === "media" && parsed.blobId && blobSources(db, parsed.blobId).some(source => source.provider === "user_upload")) {
+          adopted = true;
+        }
+      }
       // 后续草稿可能已替换审阅项指针；原版的准确认可仍有效。
       if (!adopted)
         adopted = !!db
@@ -1012,8 +1021,8 @@ export function proposalPlanSource(
 // 只描述冻结事实本身，模型自报的引用 JSON 形状不进入这里。
 export type TrustedOperationInput =
   | { kind: "text" }
-  | { kind: "artifact_revision"; content: { format: "markdown" } | { format: "media"; blobId: string; mimeType: string } }
-  | { kind: "blob"; blobId: string; mimeType: string }
+  | { kind: "artifact_revision"; content: { format: "markdown" } | { format: "media"; blobId: string; mimeType: string; sizeBytes?: number; durationMs?: number | null } }
+  | { kind: "blob"; blobId: string; mimeType: string; sizeBytes?: number; durationMs?: number | null }
   // 上游图片还没生成：带出它冻结的画幅，供按关键帧决定画幅的视频通道在付费前核对。
   | { kind: "operation_output"; producerKind: Exclude<OperationRequest["kind"], "image"> }
   | { kind: "operation_output"; producerKind: "image"; producerAspectRatio: Extract<OperationRequest, { kind: "image" }>["parameters"]["aspectRatio"] }
@@ -1021,7 +1030,7 @@ export type TrustedOperationInput =
 
 // 付费前对已有渲染输入文件的探测结果（按 blobId 索引）；T6 起按槽位角色区分视频/音频事实。
 export type RenderFileProbe =
-  | { ok: true; kind: "video"; width: number; height: number; displayWidth?: number; displayHeight?: number; durationMs: number; videoDurationMs: number; hasAudio: boolean }
+  | { ok: true; kind: "video"; width: number; height: number; displayWidth?: number; displayHeight?: number; durationMs: number; videoDurationMs: number; hasAudio: boolean; mimeType?: "video/mp4" | "video/webm" | "video/quicktime"; sizeBytes?: number }
   | { ok: true; kind: "audio"; durationMs: number; mimeType?: "audio/mpeg" | "audio/wav" }
   | { ok: true; kind: "image"; width: number; height: number; sizeBytes?: number }
   | { ok: false; reason: string };
@@ -1140,7 +1149,7 @@ export function acceptanceBlockerFor(db: AgentDatabase, ownerId: string, row: Pr
         return { code: "INPUT_CHANGED", message: "Flow 实时网页会员报价已过期，请重新准备提案获取最新报价。", action: "prepare_again" };
       }
       try {
-        const expectedDigest = flowQuoteInputDigest(buildFlowQuotePayload(db, op));
+        const expectedDigest = flowQuoteInputDigest(buildFlowQuotePayload(db, op, { ownerId, conversationId: row.conversation_id }));
         if (expectedDigest !== quote.inputDigest) {
           return { code: "INPUT_CHANGED", message: "Flow 实时报价与冻结输入不一致，请重新准备提案。", action: "prepare_again" };
         }
@@ -1685,7 +1694,7 @@ export function normalizeOperationInputs(
       const music = musicSlots.has(slot);
       const image = imageSlots.has(slot);
       if (input.kind === "blob") {
-        const blob = db.prepare("SELECT mime_type,size_bytes FROM production_blobs WHERE id=? AND digest=? AND owner_id=? AND conversation_id=?").get(input.blobId, input.digest, scope.ownerId, scope.conversationId) as { mime_type: string; size_bytes: number } | undefined;
+        const blob = db.prepare("SELECT mime_type,size_bytes,duration_ms FROM production_blobs WHERE id=? AND digest=? AND owner_id=? AND conversation_id=? AND purged_at IS NULL").get(input.blobId, input.digest, scope.ownerId, scope.conversationId) as { mime_type: string; size_bytes: number; duration_ms: number | null } | undefined;
         if (!blob) throw new AgentError("INVALID_INPUT", "媒体输入不存在或不属于当前会话。");
         if (codeParameters && localWriteBlobs) checkLocalCodeInput(slot, blob);
         if (op.kind === "render" && !codeParameters) {
@@ -1696,7 +1705,7 @@ export function normalizeOperationInputs(
             throw new AgentError("INVALID_INPUT", music ? "音乐槽只接受音频素材。" : audio ? "旁白槽只接受音频素材。" : image ? "图片片段只接受图片素材。" : narrated ? "视频画面槽只接受视频片段。" : "有序拼接只接受视频片段。");
           }
         }
-        facts.push({ kind: "blob", blobId: input.blobId, mimeType: blob.mime_type });
+        facts.push({ kind: "blob", blobId: input.blobId, mimeType: blob.mime_type, sizeBytes: blob.size_bytes, durationMs: blob.duration_ms });
         if (op.kind === "render" && !codeParameters) {
           sources.push(blobSources(db, input.blobId));
           const duration = image ? 0 : blobDurationMs(input.blobId);
@@ -1750,8 +1759,22 @@ export function normalizeOperationInputs(
           const probe = probes?.get(content.blobId);
           slotVerified.push(image ? (!probes || probe?.ok === true && probe.kind === "image") : duration > 0);
         }
+        const mediaMeta = input.kind === "artifact_revision" && content.format === "media"
+          ? db.prepare(`SELECT b.size_bytes, b.duration_ms FROM production_blobs b
+            WHERE b.id=? AND b.owner_id=? AND b.purged_at IS NULL
+              AND (b.conversation_id=? OR EXISTS (SELECT 1 FROM revision_blob_links l WHERE l.revision_id=? AND l.blob_id=b.id))`)
+            .get(content.blobId, scope.ownerId, scope.conversationId, input.revisionId) as { size_bytes: number; duration_ms: number | null } | undefined
+          : undefined;
         facts.push(input.kind === "text" ? { kind: "text" } : content.format === "media"
-          ? { kind: "artifact_revision", content: { format: "media", blobId: content.blobId, mimeType: content.mimeType } }
+          ? {
+            kind: "artifact_revision",
+            content: {
+              format: "media",
+              blobId: content.blobId,
+              mimeType: content.mimeType,
+              ...(mediaMeta ? { sizeBytes: mediaMeta.size_bytes, durationMs: mediaMeta.duration_ms } : {}),
+            },
+          }
           : content.format === "project" ? { kind: "project_revision" }
           : { kind: "artifact_revision", content: { format: "markdown" } });
       } else {
@@ -1890,7 +1913,9 @@ export function normalizeOperationInputs(
       // 待生成输出的时长未知；通道上界只作守卫，不视为已核实。视频按冻结时长参数取上界。
       const boundEntry = lookupCatalogEntry(catalog, op);
       durationBounds.set(id, op.kind === "video"
-        ? op.parameters.durationSeconds * 1000
+        ? (hasFlowSourceVideo(op.parameters) && op.parameters.videoMode === "extend"
+          ? FLOW_EXTEND_MAX_OUTPUT_MS
+          : op.parameters.durationSeconds * 1000)
         : op.kind === "music" && op.parameters.durationSeconds !== undefined
           ? op.parameters.durationSeconds * 1000
           : boundEntry?.outputDurationBoundMs ?? 0);
@@ -2140,20 +2165,23 @@ function buildPriceDisclosure(
   const flowVideoHdMultiOutputNote = flowVideoHdMultiOutput
     ? "单次页面产出多条时仅对选定入库的 1 条尝试 1080p，其余保留在官方项目。"
     : "";
+  const candidatePlan = isSingleShotCandidatePlan(spec);
   const flowVideoHdSummary = (() => {
     if (flowVideoHdOps.length === 1) return `本镜最多另用 ${flowVideoHdMaxTotal} flow_video_credits`;
     const distinct = [...new Set(flowVideoHdPerShot)];
+    const unitLabel = candidatePlan ? "版" : "镜";
+    const totalLabel = candidatePlan ? `${flowVideoHdOps.length} 个候选` : `${flowVideoHdOps.length} 镜`;
     if (distinct.length === 1) {
-      return `每镜最多另用 ${distinct[0]} flow_video_credits，共 ${flowVideoHdOps.length} 镜合计最多另用 ${flowVideoHdMaxTotal} flow_video_credits`;
+      return `每${unitLabel}最多另用 ${distinct[0]} flow_video_credits，共 ${totalLabel}合计最多另用 ${flowVideoHdMaxTotal} flow_video_credits`;
     }
-    return `各镜上限分别为 ${flowVideoHdPerShot.join(" / ")} flow_video_credits，共 ${flowVideoHdOps.length} 镜合计最多另用 ${flowVideoHdMaxTotal} flow_video_credits`;
+    return `各${unitLabel}上限分别为 ${flowVideoHdPerShot.join(" / ")} flow_video_credits，共 ${totalLabel}合计最多另用 ${flowVideoHdMaxTotal} flow_video_credits`;
   })();
   const flowVideoHdNote = flowVideoOps.length === 0 ? ""
     : flowVideoHdOps.length === 0
       ? "未授权额外高清积分（仅明确 0 点/免费/已含时取 1080p，否则交付 720p 原片，不新增扣点）。"
       : flowVideoHdMaxTotal > 0
         ? `优先官方 1080p 高清预算：${flowVideoHdSummary}（前 10 秒 0 点，超出每秒 1 点；每次按最高可用交付单文件，原片保留在官方项目，实际文件与余额差分开核算，不支持 4K）。${flowVideoHdMultiOutputNote}`
-        : `优先官方 1080p（${flowVideoHdOps.length > 1 ? `每镜额外预算上限 0 flow_video_credits，共 ${flowVideoHdOps.length} 镜` : "额外预算上限 0 flow_video_credits"}；每次按最高可用交付单文件，原片保留在官方项目，实际文件与余额差分开核算）。${flowVideoHdMultiOutputNote}`;
+        : `优先官方 1080p（${flowVideoHdOps.length > 1 ? `每${candidatePlan ? "版" : "镜"}额外预算上限 0 flow_video_credits，共 ${candidatePlan ? `${flowVideoHdOps.length} 个候选` : `${flowVideoHdOps.length} 镜`}` : "额外预算上限 0 flow_video_credits"}；每次按最高可用交付单文件，原片保留在官方项目，实际文件与余额差分开核算）。${flowVideoHdMultiOutputNote}`;
   const flowMusicOps = spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "music" }> => op.kind === "music" && op.externalQuote?.unit === "flow_music_credits",
   );
@@ -2198,7 +2226,15 @@ function buildPriceDisclosure(
     : orderedPreserve
     ? "按画面顺序拼接并保留各镜头原声，无音轨片段补等长静音。"
     : hasOrderedRender ? "按画面顺序拼接并输出全片静音，不保留镜头原声。" : "";
-  return `${insufficientReplacement ? "旧报价已撤，本次报价未就绪：授权额度不足以覆盖制作，请按所需费用重新准备。" : ""}${spec.operations.length} 个操作，${estimate ? "估算" : "报价"} ${(totalMinor / 100).toFixed(2)} CNY；本次授权 ${(spec.maxSpend.amountMinor / 100).toFixed(2)} CNY。${estimate ? "估算不代表供应商账单封顶。" : ""}${flowNote}${estimateNotes}${audioPlanNote}${finalDurationBound > 0 ? `按当前输入预计成片约 ${(finalDurationBound / 1000).toFixed(1)} 秒（${spec.operations.some(op => op.kind === "render" && (op.parameters.assembly === "timed_narrated_concat" || op.parameters.assembly === "mixed_concat")) ? "时长取冻结片段之和，按片段顺序裁切" : "拼接完整保留素材与旁白长度，不做裁剪"}）。` : ""}${spec.operations.some(op => op.model?.providerId === "fixture-text") ? "模拟媒体，仅验证流程，不发生真实扣费。" : ""}`;
+  const candidateExtend = Boolean(
+    candidatePlan && spec.operations.some(op => op.kind === "video" && op.parameters.videoMode === "extend"),
+  );
+  const candidateNote = candidatePlan
+    ? candidateExtend
+      ? `单镜 ${candidatePlan.count} 个延伸候选版本（基于约 ${candidatePlan.shotSeconds} 秒源片向后延伸，成品时长以实测为准，各独立计价与回执）。`
+      : `单镜 ${candidatePlan.count} 个候选版本（每版 ${candidatePlan.shotSeconds} 秒，各独立计价与回执，不作总时长累加）。`
+    : "";
+  return `${insufficientReplacement ? "旧报价已撤，本次报价未就绪：授权额度不足以覆盖制作，请按所需费用重新准备。" : ""}${candidateNote}${spec.operations.length} 个操作，${estimate ? "估算" : "报价"} ${(totalMinor / 100).toFixed(2)} CNY；本次授权 ${(spec.maxSpend.amountMinor / 100).toFixed(2)} CNY。${estimate ? "估算不代表供应商账单封顶。" : ""}${flowNote}${estimateNotes}${audioPlanNote}${finalDurationBound > 0 ? `按当前输入预计成片约 ${(finalDurationBound / 1000).toFixed(1)} 秒（${spec.operations.some(op => op.kind === "render" && (op.parameters.assembly === "timed_narrated_concat" || op.parameters.assembly === "mixed_concat")) ? "时长取冻结片段之和，按片段顺序裁切" : "拼接完整保留素材与旁白长度，不做裁剪"}）。` : ""}${spec.operations.some(op => op.model?.providerId === "fixture-text") ? "模拟媒体，仅验证流程，不发生真实扣费。" : ""}`;
 }
 
 // 服务端解析：报价与能力都来自本地核实目录；render 也必须有显式条目，不存在“model=null 即免费可用”。

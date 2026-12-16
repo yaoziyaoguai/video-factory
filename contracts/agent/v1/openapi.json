@@ -2751,6 +2751,92 @@
         ]
       }
     },
+    "/library/assets": {
+      "get": {
+        "operationId": "listLibraryAssets",
+        "description": "只读列出当前账号作品库「素材」中的可用媒体资产（含未定稿或未采用的 Flow/Colab/其他生成视频、音频、图片、上传素材、旧记录与已成功但无独立草稿的 attempt_outputs），支持名称/来源/类型检索与稳定游标分页，排除已清理或文件不可用的记录。跨账号游标返回 404 NOT_FOUND。",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/LibraryAssetPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/LibraryAssetMediaKind"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/LibraryAssetSourceCategory"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Cursor"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 50
+            }
+          }
+        ]
+      }
+    },
     "/works/{workId}/groups/{groupId}/items/{itemId}/approvals": {
       "get": {
         "operationId": "listReviewApprovalHistory",

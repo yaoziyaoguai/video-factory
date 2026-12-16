@@ -22,6 +22,11 @@ import {
   FlowMediaPort, flowQuoteInputDigest, type FlowBrowserClient, type FlowCreateTaskRequest, type FlowQuoteRequest,
 } from "../src/server/agent/flow-browser-media.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
+import {
+  detectMultiCandidateIntent,
+  flowOriginalPlan,
+  isSingleShotCandidatePlan,
+} from "../src/server/agent/flow-video-plan.js";
 import { FLOW_VIDEO_BASE_URL, flowVideoBinding, flowVideoCatalogEntry, flowVideoProfile, mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
 import { probeVideoFile } from "../src/server/agent/media-probe.js";
 import { BusinessTools, expandToolIntent } from "../src/server/agent/pi-tools.js";
@@ -123,10 +128,21 @@ test("优先采用逐镜文案和共用设定，再传已经展开的操作图�
   assert.throws(() => expandToolIntent(intent(20, {}, subject + "\n镜头1：平移\n镜头2：平移"), {}), /不同/);
 });
 
-test("拒绝超限、隐式扩增多份输出与混合输入，保留其他通道", () => {
+test("拒绝超限、隐式扩增多份输出与非法媒体组合，保留其他通道", () => {
+  const imgRef = (n: number) => ({ kind: "blob" as const, blobId: `blob-img-${n}`, digest: String(n).repeat(64).slice(0, 64) });
+  const vidRef = { kind: "blob" as const, blobId: "blob-vid-0", digest: "a".repeat(64) };
   for (const duration of [0, 1.5, 121, 600]) assert.throws(() => expandToolIntent(intent(duration), {}), /120/);
-  assert.throws(() => expandToolIntent(intent(20, { outputCount: 2 }), {}), /多份|单份|outputCount/);
-  assert.throws(() => expandToolIntent(intent(30, { firstFrameSlot: 0 }), {}), /首尾帧|参考图/);
+  assert.throws(() => expandToolIntent(intent(20, { outputCount: 2 }), {}), /单镜多候选|长片|多份|单份|outputCount/);
+  // 首尾帧不支持自动拆多镜；仅尾帧拒绝；超 3 张参考图拒绝；槽位缺输入拒绝
+  const multiFrame = intent(30, { firstFrameSlot: 1 });
+  multiFrame.operations[0].inputs.push(imgRef(1));
+  assert.throws(() => expandToolIntent(multiFrame, {}), /首尾帧.*单镜/);
+  const lastOnly = intent(15, { lastFrameSlot: 1 });
+  lastOnly.operations[0].inputs.push(imgRef(1));
+  assert.throws(() => expandToolIntent(lastOnly, {}), /尾帧须和首帧一起使用/);
+  const fourRefs = intent(15, { referenceImageSlots: [1, 2, 3, 4] });
+  fourRefs.operations[0].inputs.push(imgRef(1), imgRef(2), imgRef(3), imgRef(4));
+  assert.throws(() => expandToolIntent(fourRefs, {}), /最多使用 3 张参考图/);
   const mixed = intent(25);
   mixed.operations[0].inputs.push({ kind: "text", text: "另一条" });
   assert.throws(() => expandToolIntent(mixed, {}), /文本|提示词/);
@@ -140,17 +156,36 @@ test("拒绝超限、隐式扩增多份输出与混合输入，保留其他通�
   const badSlot = intent(15);
   badSlot.finalOutput.outputSlot = "wrong";
   assert.throws(() => expandToolIntent(badSlot, {}), /输出槽/);
+  for (const duration of [20, 120]) {
+    assert.throws(() => expandToolIntent(intent(duration, { outputCount: 2 }), {}), /单镜多候选|长片/);
+  }
   for (const duration of [5, 15, 20, 120]) {
-    assert.throws(() => expandToolIntent(intent(duration, { outputCount: 2 }), {}), /单份/);
+    assert.throws(() => expandToolIntent(intent(duration, { outputCount: 5 }), {}), /多候选|2–4|1–4/);
+    // 只有 1 个 text 输入却把 0 号槽标为图片，缺少独立提示词槽位，必须拒绝
     for (const image of [{ firstFrameSlot: 0 }, { lastFrameSlot: 0 }, { referenceImageSlots: [0] as [number] }]) {
-      assert.throws(() => expandToolIntent(intent(duration, image), {}), /首尾帧|参考图/);
+      assert.throws(() => expandToolIntent(intent(duration, image), {}), /独立输入槽|尾帧须和首帧/);
     }
   }
+  // 源视频编辑/延伸：多镜自动拆分、多操作组合、非 0 槽、混用图片均拒绝
+  const srcTooLong = intent(20, { sourceVideoSlot: 0, videoMode: "edit" });
+  srcTooLong.operations[0].inputs = [vidRef, { kind: "text", text: "把蓝色外套换成红色夹克" }];
+  assert.throws(() => expandToolIntent(srcTooLong, {}), /单镜操作/);
+  const srcWithImg = intent(15, { sourceVideoSlot: 0, videoMode: "edit", referenceImageSlots: [1] });
+  srcWithImg.operations[0].inputs = [vidRef, imgRef(1), { kind: "text", text: "改装" }];
+  assert.throws(() => expandToolIntent(srcWithImg, {}), /不能与首尾帧或参考图混用/);
+  const srcNonZero = intent(15, { sourceVideoSlot: 1 as 0, videoMode: "extend" });
+  srcNonZero.operations[0].inputs = [{ kind: "text", text: "延续镜头" }, vidRef];
+  assert.throws(() => expandToolIntent(srcNonZero, {}), /sourceVideoSlot: 0/);
+  const srcMultiOp = intent(15, { sourceVideoSlot: 0, videoMode: "extend" });
+  srcMultiOp.operations[0].inputs = [vidRef, { kind: "text", text: "向后延伸镜头" }];
+  srcMultiOp.operations.push({ kind: "music", model: { ...model, modelId: "flow-lyria" }, operationId: "music",
+    outputSlot: "audio", inputs: [{ kind: "text", text: "风声" }], parameters: { format: "wav" } });
+  assert.throws(() => expandToolIntent(srcMultiOp, {}), /单镜操作/);
   const explicit = expandToolIntent(intent(20), {});
   const second = explicit.operations[1]!;
   assert.equal(second.kind, "video");
   second.parameters.outputCount = 2;
-  assert.throws(() => expandToolIntent(explicit, {}), /单份/);
+  assert.throws(() => expandToolIntent(explicit, {}), /单镜多候选|多操作|outputCount/);
   assert.throws(() => expandToolIntent(intent(20), {
     "video:omni-flash-1.2": { ...flowVideoCatalogEntry(profile, model), maxCreateAttempts: 2 },
   }), /一次/);
@@ -159,6 +194,192 @@ test("拒绝超限、隐式扩增多份输出与混合输入，保留其他通�
   assert.equal(op.kind, "video");
   op.model = { ...model, providerId: "ark", modelId: "other" };
   assert.deepEqual(expandToolIntent(other, {}).operations, [{ ...op, maxCreateAttempts: 1 }]);
+});
+
+test("Flow 1–3 张参考图保留多镜展开能力，首尾帧与源视频 edit/extend 支持单镜规范化且保持原片意图", () => {
+  const validate = validatorFor("ProductionIntent");
+  const imgRef = (n: number) => ({ kind: "blob" as const, blobId: `blob-img-${n}`, digest: String(n).repeat(64).slice(0, 64) });
+  const vidRef = { kind: "blob" as const, blobId: "blob-vid-0", digest: "b".repeat(64) };
+
+  // 1) 3 张参考图 + 20 秒目标 -> 展开为 2 条 15 秒原片，每镜完整保留相同 3 张参考图和槽位
+  const ref20 = intent(20, { referenceImageSlots: [1, 2, 3] }, subject + "\n镜头1：人物从木屋走出。\n镜头2：在港边回头微笑。");
+  ref20.operations[0].inputs.push(imgRef(1), imgRef(2), imgRef(3));
+  const expandedRefs = expandToolIntent(ref20, {});
+  assert.deepEqual(validate(expandedRefs), { ok: true });
+  assert.deepEqual(expandToolIntent(expandedRefs, {}), expandedRefs);
+  assert.equal(expandedRefs.operations.length, 2);
+  assert.ok(expandedRefs.scope.includes("目标 20 秒"));
+  for (const shot of expandedRefs.operations) {
+    assert.equal(shot.kind, "video");
+    assert.deepEqual(shot.parameters.referenceImageSlots, [1, 2, 3]);
+    assert.equal(shot.parameters.durationSeconds, 15);
+    assert.equal(shot.parameters.hdMaxCredits, 5);
+    assert.equal(shot.inputs.length, 4);
+    assert.equal(shot.inputs[0]!.kind, "text");
+    assert.deepEqual(shot.inputs.slice(1), [imgRef(1), imgRef(2), imgRef(3)]);
+  }
+
+  // 2) 首尾帧单镜（<=15 秒）-> 规范化为 1 条 15 秒原片，保留槽位
+  const firstLast = intent(10, { firstFrameSlot: 1, lastFrameSlot: 2 });
+  firstLast.operations[0].inputs.push(imgRef(1), imgRef(2));
+  const expandedFrames = expandToolIntent(firstLast, {});
+  assert.deepEqual(validate(expandedFrames), { ok: true });
+  assert.deepEqual(expandToolIntent(expandedFrames, {}), expandedFrames);
+  assert.equal(expandedFrames.operations.length, 1);
+  assert.equal(expandedFrames.operations[0].kind, "video");
+  assert.equal(expandedFrames.operations[0].parameters.firstFrameSlot, 1);
+  assert.equal(expandedFrames.operations[0].parameters.lastFrameSlot, 2);
+  assert.equal(expandedFrames.operations[0].parameters.durationSeconds, 15);
+
+  // 3) 源视频 edit / extend 单镜 -> 0 号槽源视频 + 1 号槽提示词，不拆镜，按实际源片时长（1..15）与 hdMaxCredits=max(0, 秒-10)
+  for (const mode of ["edit", "extend"] as const) {
+    const srcIntent = intent(12, { sourceVideoSlot: 0, videoMode: mode });
+    srcIntent.operations[0].inputs = [vidRef, { kind: "text", text: mode === "edit" ? "去掉耳机并换浅灰风衣" : "镜头平稳推远延伸海面日落" }];
+    const planned = expandToolIntent(srcIntent, {});
+    assert.deepEqual(validate(planned), { ok: true });
+    assert.deepEqual(expandToolIntent(planned, {}), planned);
+    assert.equal(planned.operations.length, 1);
+    assert.equal(planned.operations[0].kind, "video");
+    assert.equal(planned.operations[0].parameters.sourceVideoSlot, 0);
+    assert.equal(planned.operations[0].parameters.videoMode, mode);
+    assert.equal(planned.operations[0].parameters.durationSeconds, 12);
+    assert.equal(planned.operations[0].parameters.hdMaxCredits, 2);
+    assert.deepEqual(planned.operations[0].inputs, srcIntent.operations[0].inputs);
+    if (mode === "edit") {
+      assert.match(planned.scope, /先看原片（1 条，每条 12 秒）/);
+    } else {
+      assert.match(planned.scope, /先看延伸原片（1 条，基于约 12 秒源片向后延伸，成品时长以实测为准）/);
+      assert.doesNotMatch(planned.scope, /每条 15 秒/);
+    }
+  }
+
+  // 4) 10 秒源片 edit（模型误填 15s）由实测映射纠正为 10s / hdMaxCredits=0；显式合法 0 在 15s extend 保留；多候选 edit/extend 幂等展开
+  const edit10 = intent(15, { sourceVideoSlot: 0, videoMode: "edit" });
+  edit10.operations[0].inputs = [vidRef, { kind: "text", text: "人物换成米色风衣" }];
+  const plannedEdit10 = expandToolIntent(edit10, {}, { sourceVideoSecondsByOpId: new Map([["video", 10]]) });
+  assert.deepEqual(validate(plannedEdit10), { ok: true });
+  assert.deepEqual(expandToolIntent(plannedEdit10, {}, { sourceVideoSecondsByOpId: new Map([["video", 10]]) }), plannedEdit10);
+  assert.equal(plannedEdit10.operations[0].kind, "video");
+  assert.equal(plannedEdit10.operations[0].parameters.durationSeconds, 10);
+  assert.equal(plannedEdit10.operations[0].parameters.hdMaxCredits, 0);
+  assert.match(plannedEdit10.scope, /先看原片（1 条，每条 10 秒）/);
+
+  const extend15ZeroHd = intent(23, { sourceVideoSlot: 0, videoMode: "extend", hdMaxCredits: 0 });
+  extend15ZeroHd.operations[0].inputs = [vidRef, { kind: "text", text: "镜头顺着街道继续往前推" }];
+  const plannedExtend15Zero = expandToolIntent(extend15ZeroHd, {}, { sourceVideoSecondsByOpId: new Map([["video", 15]]) });
+  assert.deepEqual(validate(plannedExtend15Zero), { ok: true });
+  assert.equal(plannedExtend15Zero.operations[0].kind, "video");
+  assert.equal(plannedExtend15Zero.operations[0].parameters.durationSeconds, 15);
+  assert.equal(plannedExtend15Zero.operations[0].parameters.hdMaxCredits, 0);
+  assert.match(plannedExtend15Zero.scope, /基于约 15 秒源片向后延伸，成品时长以实测为准/);
+
+  const multiEdit10 = intent(15, { sourceVideoSlot: 0, videoMode: "edit", outputCount: 2 });
+  multiEdit10.operations[0].inputs = [vidRef, { kind: "text", text: "去掉耳机并换浅灰风衣" }];
+  const plannedMultiEdit10 = expandToolIntent(multiEdit10, {}, { sourceVideoSecondsByOpId: new Map([["video", 10]]) });
+  assert.deepEqual(validate(plannedMultiEdit10), { ok: true });
+  assert.deepEqual(expandToolIntent(plannedMultiEdit10, {}), plannedMultiEdit10);
+  assert.equal(plannedMultiEdit10.operations.length, 2);
+  for (const op of plannedMultiEdit10.operations) {
+    assert.equal(op.kind, "video");
+    assert.equal(op.parameters.durationSeconds, 10);
+    assert.equal(op.parameters.hdMaxCredits, 0);
+    assert.equal(op.parameters.outputCount, 1);
+  }
+  assert.match(plannedMultiEdit10.scope, /单镜 2 个候选版本（每版 10 秒/);
+
+  const multiExtend15 = intent(23, { sourceVideoSlot: 0, videoMode: "extend", outputCount: 2 });
+  multiExtend15.operations[0].inputs = [vidRef, { kind: "text", text: "红缆车继续驶过松林山谷" }];
+  const plannedMultiExtend15 = expandToolIntent(multiExtend15, {}, { sourceVideoSecondsByOpId: new Map([["video", 15]]) });
+  assert.deepEqual(validate(plannedMultiExtend15), { ok: true });
+  assert.deepEqual(expandToolIntent(plannedMultiExtend15, {}), plannedMultiExtend15);
+  assert.equal(plannedMultiExtend15.operations.length, 2);
+  for (const op of plannedMultiExtend15.operations) {
+    assert.equal(op.kind, "video");
+    assert.equal(op.parameters.durationSeconds, 15);
+    assert.equal(op.parameters.hdMaxCredits, 5);
+    assert.equal(op.parameters.outputCount, 1);
+  }
+  assert.match(plannedMultiExtend15.scope, /单镜 2 个延伸候选版本（基于约 15 秒源片向后延伸，成品时长以实测为准/);
+  assert.doesNotMatch(plannedMultiExtend15.scope, /每版 15 秒/);
+});
+
+test("阶段2 单镜多候选（2–4 版本）：拆分为独立 x1 操作、显式标示候选数、不误算总时长，长片与多操作拒绝", () => {
+  const validate = validatorFor("ProductionIntent");
+  // 意图识别：仅“明确生成意图 + 明确唯一数量（2/3/4）”放行；序数/已有版本选择与询问/否定/单条限定/模糊范围/数量修改冲突一律拒绝
+  assert.deepEqual(detectMultiCandidateIntent("这个镜头给我 2 个版本"), { requested: true, explicitCount: 2, rejected: false });
+  assert.deepEqual(detectMultiCandidateIntent("我要两个版本"), { requested: true, explicitCount: 2, rejected: false });
+  assert.deepEqual(detectMultiCandidateIntent("帮我出三版候选对比下"), { requested: true, explicitCount: 3, rejected: false });
+  assert.deepEqual(detectMultiCandidateIntent("give me 4 variants for this shot"), { requested: true, explicitCount: 4, rejected: false });
+  for (const neg of [
+    "做 2 条 15 秒镜头拼成 30 秒",
+    "用第二版做剪辑",
+    "只做一版，别生成两版",
+    "换装先一条，不用生成三个版本",
+    "昨天的3个版本都不要，拍一条新的",
+    "先用两版里第一版，不要重新生成",
+    "‘第一版’和‘第2版’哪个好",
+    "两三个备选",
+    "多出几个候选版本看看",
+    "做2版，改成3版",
+  ]) {
+    assert.equal(detectMultiCandidateIntent(neg).requested, false, `不应误放行：${neg}`);
+  }
+
+  // Flow 单镜 2 / 3 / 4 个候选：各拆为独立 op id、outputCount=1、不同首 48 字符前缀，幂等重入
+  for (const count of [2, 3, 4] as const) {
+    const spec = intent(15, { outputCount: count });
+    const expanded = expandToolIntent(spec, {});
+    assert.deepEqual(validate(expanded), { ok: true });
+    assert.deepEqual(expandToolIntent(expanded, {}), expanded);
+    assert.equal(expanded.operations.length, count);
+    assert.equal(new Set(expanded.operations.map(op => op.operationId)).size, count);
+    assert.equal(new Set(expanded.operations.map(op => op.outputSlot)).size, count);
+    assert.deepEqual(isSingleShotCandidatePlan(expanded), { count, shotSeconds: 15 });
+    assert.match(expanded.scope, new RegExp(`单镜 ${count} 个候选版本（每版 15 秒，互为独立候选、不累加为总时长）`));
+    assert.doesNotMatch(expanded.scope, new RegExp(`目标 ${count * 15} 秒`));
+    for (const [idx, op] of expanded.operations.entries()) {
+      assert.equal(op.kind, "video");
+      assert.equal(op.parameters.outputCount, 1);
+      assert.equal(op.parameters.durationSeconds, 15);
+      assert.equal(op.parameters.hdMaxCredits, 5);
+      assert.equal(op.inputs[0]?.kind, "text");
+      assert.ok((op.inputs[0] as { text: string }).text.startsWith(`候选${idx + 1}：`));
+    }
+    // 候选原片仍受 Flow 剪辑保护，但 targetMs 必须为 null（不把候选数拼成长片目标）
+    const fakeSpec = { ...expanded, requestSource: { requestId: "req-cand", messageId: "msg-cand" } } as unknown as import("../src/shared/agent/generated/contracts.js").ProductionSpec;
+    assert.deepEqual(flowOriginalPlan(fakeSpec), { requestId: "req-cand", shotMs: 15_000, targetMs: null });
+  }
+
+  // Flow 单镜多候选遇到冻结文稿修订（artifact_revision）提示词时预先拒绝并指引改用直接文字描述，避免 Frame 无法区分同名结果；单候选保持兼容
+  const scriptRef = { kind: "artifact_revision" as const, artifactId: "art-script", revisionId: "rev-script", digest: "sha256:script1" };
+  const flowRevMulti = intent(15, { outputCount: 2 });
+  flowRevMulti.operations[0].inputs = [scriptRef];
+  assert.throws(() => expandToolIntent(flowRevMulti, {}), /Frame 在 Flow 里无法准确区分同名结果.*直接文字描述/);
+  const flowRevSingle = intent(15, { outputCount: 1 });
+  flowRevSingle.operations[0].inputs = [scriptRef];
+  const expandedRevSingle = expandToolIntent(flowRevSingle, {});
+  assert.equal(expandedRevSingle.operations.length, 1);
+  assert.deepEqual(expandedRevSingle.operations[0].inputs, [scriptRef]);
+
+  // 非 Flow（如 Seedance）单镜 3 候选同样拆为 3 个独立操作并剥离 outputCount 兼容传统校验器
+  const arkCand = intent(5, { outputCount: 3 });
+  arkCand.operations[0].model = { ...model, providerId: "ark", modelId: "doubao-seedance-2-5-260628" };
+  const expandedArk = expandToolIntent(arkCand, {});
+  assert.equal(expandedArk.operations.length, 3);
+  assert.deepEqual(isSingleShotCandidatePlan(expandedArk), { count: 3, shotSeconds: 5 });
+  assert.ok(expandedArk.operations.every(op => op.kind === "video" && op.parameters.outputCount === undefined && op.parameters.durationSeconds === 5));
+  assert.equal(new Set(expandedArk.operations.map(op => op.operationId)).size, 3);
+
+  // 多操作歧义 & 超 4 候选拒绝
+  const arkMulti = intent(5, { outputCount: 2 });
+  arkMulti.operations[0].model = { ...model, providerId: "ark", modelId: "doubao-seedance-2-5-260628" };
+  arkMulti.operations.push({
+    operationId: "speech-1", outputSlot: "voice", kind: "speech",
+    model: { ...model, providerId: "edge-tts", modelId: "edge-tts" },
+    inputs: [{ kind: "text", text: "旁白" }],
+    parameters: { voiceId: "zh-CN-XiaoxiaoNeural", format: "mp3" },
+  });
+  assert.throws(() => expandToolIntent(arkMulti, {}), /多操作|单条视频操作/);
 });
 
 function withRender(spec: ToolProductionIntent, final = true): ToolProductionIntent {

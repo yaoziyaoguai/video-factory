@@ -10,6 +10,7 @@ import {
   type UploadProgressStage,
 } from "../src/client/agent/api.js";
 import { hashBlobSha256, Sha256 } from "../src/client/agent/sha256.js";
+import { createUploadRecoveryManager, RECEIPT_RECOVERY_BACKOFF_MS, type UploadRecoveryStatus } from "../src/client/agent/upload-recovery.js";
 import { UploadChips } from "../src/client/agent/UploadChips.js";
 import { useComposerUploads, type PendingUpload } from "../src/client/agent/useComposerUploads.js";
 import type { Conversation, UploadReceipt } from "../src/shared/agent/generated/contracts.js";
@@ -1760,6 +1761,326 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
     expect(storedOnServer.size).toBe(0);
     expect(commandId).not.toBe("");
     thirdHook.unmount();
+  });
+
+  it("hashBlobSha256 保持 <= 1 MiB 切片、超过单帧预算时协作让出主线程并支持进度与中途取消", async () => {
+    const totalBytes = 2 * 1024 * 1024 + 512 * 1024;
+    const raw = new Uint8Array(totalBytes);
+    for (let i = 0; i < totalBytes; i += 4096) raw[i] = (i >>> 12) & 0xff;
+    const blob = new Blob([raw], { type: "video/mp4" });
+    const sliceSizes: number[] = [];
+    const origSlice = Blob.prototype.slice;
+    vi.spyOn(Blob.prototype, "slice").mockImplementation(function (this: Blob, start?: number, end?: number, contentType?: string) {
+      if (this === blob) sliceSizes.push((end ?? this.size) - (start ?? 0));
+      return origSlice.call(this, start, end, contentType);
+    });
+    let fakeNow = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => {
+      fakeNow += 10;
+      return fakeNow;
+    });
+    const progressPoints: number[] = [];
+    let interleavedTimerRanBeforeEnd = false;
+    let hashDone = false;
+    setTimeout(() => {
+      if (!hashDone) interleavedTimerRanBeforeEnd = true;
+    }, 0);
+
+    const hex = await hashBlobSha256(blob, undefined, undefined, (hashed, total) => {
+      expect(total).toBe(totalBytes);
+      progressPoints.push(hashed);
+    });
+    hashDone = true;
+
+    expect(hex).toBe(await referenceSha256Hex(raw));
+    expect(sliceSizes).toEqual([1024 * 1024, 1024 * 1024, 512 * 1024]);
+    expect(progressPoints.length).toBeGreaterThanOrEqual(10);
+    expect(progressPoints.at(-1)).toBe(totalBytes);
+    expect(interleavedTimerRanBeforeEnd).toBe(true);
+
+    const abort = new AbortController();
+    let abortedAtBytes = 0;
+    await expect(hashBlobSha256(blob, abort.signal, undefined, hashed => {
+      abortedAtBytes = hashed;
+      if (hashed >= 512 * 1024) abort.abort();
+    })).rejects.toThrow();
+    expect(abortedAtBytes).toBe(512 * 1024);
+  });
+
+  it("createUploadRecoveryManager 区分未传完分片与完成结果不明：零 404 轮询风暴、有界退避、切后台暂停与终态停止", async () => {
+    vi.useFakeTimers();
+    const convId = "conv-recover";
+    const size100MiB = 100 * 1024 * 1024;
+    const uploadId = "9".repeat(32);
+
+    // 1. 已知仍有未传分片（100 MiB 中断后刷新）：单次查现有 session 显示服务端已确认字节，0 次 404 回执轮询。
+    const statusesA: Record<string, UploadRecoveryStatus>[] = [];
+    const updatedIntentsA: unknown[] = [];
+    const readReceiptA = vi.fn();
+    const querySessionA = vi.fn(async () => ({
+      uploadId,
+      chunkSize: 4 * 1024 * 1024,
+      totalChunks: 25,
+      uploadedChunks: [0, 1, 2, 3, 4],
+    }));
+    const mgrA = createUploadRecoveryManager({
+      conversationId: convId,
+      isSkipped: () => false,
+      onReceipt: () => {},
+      onUpdateIntent: intent => updatedIntentsA.push(intent),
+      onError: () => {},
+      onStatusChange: s => statusesA.push(s),
+      readReceipt: readReceiptA,
+      querySession: querySessionA,
+    });
+    mgrA.sync([{
+      commandId: "cmd-100m",
+      fileName: "clip-100m.mp4",
+      mimeType: "video/mp4",
+      sizeBytes: size100MiB,
+      digest: "d".repeat(64),
+      rights: "owned_or_licensed",
+      createdAt: 1,
+      expectedRevision: 1,
+      uploadId,
+      uploadStage: "uploading",
+      confirmedBytes: 8 * 1024 * 1024,
+      confirmedChunks: 2,
+      totalChunks: 25,
+    }]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(querySessionA).toHaveBeenCalledTimes(1);
+    expect(readReceiptA).not.toHaveBeenCalled();
+    expect(statusesA.at(-1)?.["cmd-100m"]).toEqual({
+      kind: "incomplete",
+      confirmedBytes: 20 * 1024 * 1024,
+      confirmedChunks: 5,
+      totalChunks: 25,
+      serverVerified: true,
+    });
+    expect(updatedIntentsA.at(-1)).toMatchObject({
+      uploadStage: "uploading",
+      confirmedBytes: 20 * 1024 * 1024,
+      confirmedChunks: 5,
+      totalChunks: 25,
+    });
+    mgrA.dispose();
+
+    // 2. 旧草稿（缺 uploadStage）首次 404 后自动查一次 session 发现仍有缺失分片 -> 立刻停询。
+    const readReceiptLegacy = vi.fn(async () => {
+      throw new AgentApiError({ status: 404, code: "NOT_FOUND", message: "尚未入库", requestId: "r-404", retryAction: "none", currentRevisionId: null });
+    });
+    const querySessionLegacy = vi.fn(async () => ({
+      uploadId,
+      chunkSize: 4 * 1024 * 1024,
+      totalChunks: 25,
+      uploadedChunks: [0, 1],
+    }));
+    const legacyStatuses: Record<string, UploadRecoveryStatus>[] = [];
+    const mgrLegacy = createUploadRecoveryManager({
+      conversationId: convId,
+      isSkipped: () => false,
+      onReceipt: () => {},
+      onUpdateIntent: () => {},
+      onError: () => {},
+      onStatusChange: s => legacyStatuses.push(s),
+      readReceipt: readReceiptLegacy,
+      querySession: querySessionLegacy,
+    });
+    mgrLegacy.sync([{
+      commandId: "cmd-legacy-chunk",
+      fileName: "legacy-100m.mp4",
+      mimeType: "video/mp4",
+      sizeBytes: size100MiB,
+      digest: "e".repeat(64),
+      rights: "owned_or_licensed",
+      createdAt: 1,
+      expectedRevision: 1,
+      uploadId,
+    }]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(readReceiptLegacy).toHaveBeenCalledTimes(1);
+    expect(querySessionLegacy).toHaveBeenCalledTimes(1);
+    expect(legacyStatuses.at(-1)?.["cmd-legacy-chunk"]).toMatchObject({
+      kind: "incomplete",
+      confirmedBytes: 8 * 1024 * 1024,
+      confirmedChunks: 2,
+      totalChunks: 25,
+      serverVerified: true,
+    });
+    mgrLegacy.dispose();
+
+    // 3. 完成结果不明（单文件或全分片已发）：有界退避 [4s, 8s, 15s, 30s] 共 5 次后停止；隐藏页暂停；409 立即停止并报错。
+    const readReceiptBackoff = vi.fn(async () => {
+      throw new AgentApiError({ status: 404, code: "NOT_FOUND", message: "尚未入库", requestId: "r-404", retryAction: "none", currentRevisionId: null });
+    });
+    const backoffStatuses: Record<string, UploadRecoveryStatus>[] = [];
+    const mgrBackoff = createUploadRecoveryManager({
+      conversationId: convId,
+      isSkipped: () => false,
+      onReceipt: () => {},
+      onUpdateIntent: () => {},
+      onError: () => {},
+      onStatusChange: s => backoffStatuses.push(s),
+      readReceipt: readReceiptBackoff,
+    });
+    mgrBackoff.sync([{
+      commandId: "cmd-completing",
+      fileName: "small.mp4",
+      mimeType: "video/mp4",
+      sizeBytes: 2 * 1024 * 1024,
+      digest: "f".repeat(64),
+      rights: "owned_or_licensed",
+      createdAt: 1,
+      uploadStage: "completing",
+    }]);
+    // 首次立即查 + 退避 4s/8s/15s/30s 后停止，不再继续请求。
+    const totalBackoffMs = RECEIPT_RECOVERY_BACKOFF_MS.reduce((a, b) => a + b, 0);
+    await vi.advanceTimersByTimeAsync(totalBackoffMs + 120_000);
+    expect(readReceiptBackoff).toHaveBeenCalledTimes(1 + RECEIPT_RECOVERY_BACKOFF_MS.length);
+    expect(backoffStatuses.at(-1)?.["cmd-completing"]).toMatchObject({ kind: "stopped", reason: "exhausted" });
+    mgrBackoff.dispose();
+
+    // 4. 页面不可见时暂停退避计时，恢复可见后再核对一次并立即收齐回执。
+    const visSpy = vi.spyOn(document, "visibilityState", "get");
+    visSpy.mockReturnValue("visible");
+    let visCalls = 0;
+    const recoveredReceipts: UploadReceipt[] = [];
+    const readReceiptVis = vi.fn(async () => {
+      visCalls += 1;
+      if (visCalls === 1) {
+        throw new AgentApiError({ status: 404, code: "NOT_FOUND", message: "尚未入库", requestId: "r-404", retryAction: "none", currentRevisionId: null });
+      }
+      return receiptFixture;
+    });
+    const mgrVis = createUploadRecoveryManager({
+      conversationId: convId,
+      isSkipped: () => false,
+      onReceipt: r => recoveredReceipts.push(r),
+      onUpdateIntent: () => {},
+      onError: () => {},
+      onStatusChange: () => {},
+      readReceipt: readReceiptVis,
+    });
+    mgrVis.sync([{
+      commandId: "cmd-vis",
+      fileName: "vis.mp4",
+      mimeType: "video/mp4",
+      sizeBytes: 1024 * 1024,
+      digest: "a".repeat(64),
+      rights: "owned_or_licensed",
+      createdAt: 1,
+      uploadStage: "completing",
+    }]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(readReceiptVis).toHaveBeenCalledTimes(1);
+    visSpy.mockReturnValue("hidden");
+    mgrVis.handleVisibilityChange();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(readReceiptVis).toHaveBeenCalledTimes(1);
+    visSpy.mockReturnValue("visible");
+    mgrVis.handleVisibilityChange();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(readReceiptVis).toHaveBeenCalledTimes(2);
+    expect(recoveredReceipts).toEqual([receiptFixture]);
+    mgrVis.dispose();
+
+    // 5. 409 冲突立即停止并上报错误。
+    const conflictErrors: string[] = [];
+    const readReceipt409 = vi.fn(async () => {
+      throw new AgentApiError({ status: 409, code: "IDEMPOTENCY_CONFLICT", message: "命令冲突", requestId: "r-409", retryAction: "none", currentRevisionId: null });
+    });
+    const mgr409 = createUploadRecoveryManager({
+      conversationId: convId,
+      isSkipped: () => false,
+      onReceipt: () => {},
+      onUpdateIntent: () => {},
+      onError: (_intent, msg) => conflictErrors.push(msg),
+      onStatusChange: () => {},
+      readReceipt: readReceipt409,
+    });
+    mgr409.sync([{
+      commandId: "cmd-409",
+      fileName: "conflict.mp4",
+      mimeType: "video/mp4",
+      sizeBytes: 1024 * 1024,
+      digest: "b".repeat(64),
+      rights: "owned_or_licensed",
+      createdAt: 1,
+      uploadStage: "completing",
+    }]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(readReceipt409).toHaveBeenCalledTimes(1);
+    expect(conflictErrors).toEqual(["命令冲突"]);
+    mgr409.dispose();
+  });
+
+  it("UploadChips 展示分片哈希校验进度、恢复中已确认分片与停止核对状态", () => {
+    const file = new File([new Uint8Array(1024)], "big.mp4", { type: "video/mp4" });
+    const hashingJob: PendingUpload = {
+      id: "hash-1",
+      owner: "conv-1",
+      file,
+      phase: "queued",
+      stage: "preparing",
+      progress: 0.4,
+      loadedBytes: 40 * 1024 * 1024,
+      totalBytes: 100 * 1024 * 1024,
+      confirmedAt: Date.now(),
+      controller: new AbortController(),
+    };
+    render(<UploadChips
+      pending={[hashingJob]}
+      recovering={[
+        {
+          commandId: "rec-incomplete",
+          fileName: "interrupted.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 100 * 1024 * 1024,
+          digest: "1".repeat(64),
+          rights: "owned_or_licensed",
+          createdAt: 1,
+          uploadStage: "uploading",
+          confirmedBytes: 20 * 1024 * 1024,
+          confirmedChunks: 5,
+          totalChunks: 25,
+        },
+        {
+          commandId: "rec-stopped",
+          fileName: "unknown.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 2 * 1024 * 1024,
+          digest: "2".repeat(64),
+          rights: "owned_or_licensed",
+          createdAt: 1,
+          uploadStage: "completing",
+        },
+        {
+          commandId: "rec-verifying",
+          fileName: "verify.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 50 * 1024 * 1024,
+          digest: "3".repeat(64),
+          rights: "owned_or_licensed",
+          createdAt: 1,
+        },
+      ]}
+      recoveryStatuses={{
+        "rec-incomplete": { kind: "incomplete", confirmedBytes: 20 * 1024 * 1024, confirmedChunks: 5, totalChunks: 25, serverVerified: true },
+        "rec-stopped": { kind: "stopped", reason: "exhausted" },
+      }}
+      verifyingRecovery={{ commandId: "rec-verifying", loadedBytes: 25 * 1024 * 1024, totalBytes: 50 * 1024 * 1024 }}
+      onCancel={() => {}}
+      onResumeRecovering={() => {}}
+      onRemoveRecovering={() => {}}
+    />);
+    expect(screen.getByText(/正在校验文件 40% · 40 MiB \/ 100 MiB/)).toBeVisible();
+    expect(screen.getByText(/已确认 20 MiB \/ 100 MiB（5\/25 片） · 仍有未传分片，选择原文件继续/)).toBeVisible();
+    expect(screen.getByText(/2 MiB · 尚未查到上次上传回执，选择原文件继续或移除/)).toBeVisible();
+    expect(screen.getByText(/正在校验原文件 50% · 25 MiB \/ 50 MiB/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "校验中…" })).toBeDisabled();
   });
 });
 

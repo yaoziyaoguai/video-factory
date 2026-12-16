@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion } from "motion/react";
-import { ArrowLeft, ArrowUpRight, Search, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, AudioLines, FileImage, Film, Search, X } from "lucide-react";
 import { agentApi, type ArtifactRevision, type LibraryVideo } from "./api.js";
-import type { ContentSource, LibraryMaterial, LibraryProjectFile, ReviewInput } from "../../shared/agent/generated/contracts.js";
+import type {
+  ContentSource, LibraryAsset, LibraryAssetMediaKind, LibraryAssetRef, LibraryAssetSourceCategory,
+  LibraryAssetVersion, LibraryMaterial, LibraryProjectFile, ReviewInput,
+} from "../../shared/agent/generated/contracts.js";
 import type { LibraryPick } from "./workspace-state.js";
 import { MarkdownBody, MarkdownText } from "./markdown.js";
 import { AudioSummaryView } from "./AudioSummaryView.js";
 import { MediaPreview, ProjectFileDisclosure, RevisionBody } from "./ProductionCards.js";
-import { RevisionCover } from "./RevisionCover.js";
+import { mediaDuration, RevisionCover } from "./RevisionCover.js";
+import { formatBytes } from "./format-bytes.js";
 import { blobUrl, useNearViewport, useStageRevision } from "./review-content.js";
 import { describeDeliveryFacts } from "./work-workbench-model.js";
 import "./work-library.css";
@@ -78,7 +82,400 @@ function mergeLibraryPages(current: LibraryVideo[], incoming: LibraryVideo[]): L
   return Array.from(revisions.values());
 }
 
+type LibraryTab = "videos" | "assets";
+
+const ASSET_MEDIA_KIND_LABEL: Record<LibraryAssetMediaKind, string> = {
+  video: "视频",
+  audio: "音频",
+  image: "图片",
+};
+
+const ASSET_SOURCE_FILTER_OPTIONS: ReadonlyArray<{ value: "" | LibraryAssetSourceCategory; label: string }> = [
+  { value: "", label: "全部来源" },
+  { value: "flow", label: "Google Flow" },
+  { value: "colab", label: "Colab 视频" },
+  { value: "generated", label: "其他生成" },
+  { value: "upload", label: "本地上传" },
+  { value: "stock", label: "免费素材" },
+];
+
+function libraryAssetRefKey(ref: LibraryAssetRef): string {
+  if (ref.kind === "artifact_revision") return `rev:${ref.artifactId}:${ref.revisionId}`;
+  if (ref.kind === "attempt_output") return `att:${ref.runId}:${ref.operationId}:${ref.attemptId}:${ref.blobId}`;
+  return `op:${ref.runId}:${ref.operationId}:${ref.blobId}`;
+}
+
+function buildLibraryAssetPick(asset: LibraryAsset, version: LibraryAssetVersion): LibraryPick {
+  const kindText = ASSET_MEDIA_KIND_LABEL[asset.mediaKind];
+  const durText = seconds(version.durationMs);
+  return {
+    label: `${asset.title}（${kindText} · ${version.versionLabel}）${durText}`,
+    selection: { kind: "library_asset", ref: version.ref },
+  };
+}
+
+interface SelectedAssetPick {
+  assetId: string;
+  versionKey: string;
+  pick: LibraryPick;
+}
+
+/** 跨检索、筛选与分页持久化勾选集合：严格按用户点击顺序追加与原位换版，绝不随当前列表重排或丢选。 */
+function useOrderedAssetSelection() {
+  const [selectedVersionByAsset, setSelectedVersionByAsset] = useState<Record<string, string>>({});
+  const [selectedPicks, setSelectedPicks] = useState<SelectedAssetPick[]>([]);
+
+  const toggleAsset = useCallback((asset: LibraryAsset, activeVersion: LibraryAssetVersion) => {
+    const versionKey = libraryAssetRefKey(activeVersion.ref);
+    setSelectedPicks(current => {
+      if (current.some(entry => entry.assetId === asset.id)) {
+        return current.filter(entry => entry.assetId !== asset.id);
+      }
+      return [...current, { assetId: asset.id, versionKey, pick: buildLibraryAssetPick(asset, activeVersion) }];
+    });
+  }, []);
+
+  const selectVersion = useCallback((asset: LibraryAsset, nextVersionKey: string) => {
+    setSelectedVersionByAsset(current => ({ ...current, [asset.id]: nextVersionKey }));
+    const nextVersion = asset.versions.find(v => libraryAssetRefKey(v.ref) === nextVersionKey);
+    if (!nextVersion) return;
+    setSelectedPicks(current => current.map(entry => (
+      entry.assetId === asset.id
+        ? { assetId: asset.id, versionKey: nextVersionKey, pick: buildLibraryAssetPick(asset, nextVersion) }
+        : entry
+    )));
+  }, []);
+
+  const removeSelected = useCallback((assetId: string) => {
+    setSelectedPicks(current => current.filter(entry => entry.assetId !== assetId));
+  }, []);
+
+  const clearSelected = useCallback(() => {
+    setSelectedPicks([]);
+  }, []);
+
+  return {
+    selectedVersionByAsset,
+    selectedPicks,
+    toggleAsset,
+    selectVersion,
+    removeSelected,
+    clearSelected,
+  };
+}
+
+/** 卡片已有来源徽章与标题：去掉重复的来源前缀与同名文件名，避免手机窄屏文字堆叠。 */
+function formatCompactSourceNote(asset: LibraryAsset, version: LibraryAssetVersion): string {
+  const normTitle = asset.title.trim().toLocaleLowerCase();
+  const normSource = asset.sourceLabel.trim().toLocaleLowerCase();
+  const parts = version.sourceNote
+    .split(" · ")
+    .map(part => part.trim())
+    .filter(part => {
+      if (!part) return false;
+      const norm = part.toLocaleLowerCase();
+      return norm !== normSource && norm !== normTitle;
+    });
+  return parts.join(" · ");
+}
+
+function SelectedAssetsChips({
+  selectedPicks,
+  onRemove,
+  onClear,
+}: {
+  selectedPicks: readonly SelectedAssetPick[];
+  onRemove: (assetId: string) => void;
+  onClear: () => void;
+}) {
+  if (!selectedPicks.length) return null;
+  return <div className="agent-library-selected-strip" aria-label="已选素材列表">
+    <div className="agent-library-selected-head">
+      <span>已选 {selectedPicks.length} 项（按勾选顺序）</span>
+      <button type="button" className="agent-text-link" onClick={onClear}>清空已选</button>
+    </div>
+    <ul className="agent-library-selected-chips">
+      {selectedPicks.map(entry => <li key={entry.assetId} className="agent-library-selected-chip">
+        <span>{entry.pick.label}</span>
+        <button type="button" aria-label={`移除已选 ${entry.pick.label}`} onClick={() => onRemove(entry.assetId)}><X aria-hidden="true" /></button>
+      </li>)}
+    </ul>
+  </div>;
+}
+
+interface AssetLoadState {
+  phase: "idle" | "loading" | "ready" | "failed";
+  items: LibraryAsset[];
+  nextCursor: string | null;
+}
+
+function mergeAssetPages(current: LibraryAsset[], incoming: LibraryAsset[]): LibraryAsset[] {
+  const byId = new Map(current.map(item => [item.id, item]));
+  for (const item of incoming) byId.set(item.id, item);
+  return Array.from(byId.values());
+}
+
+function useLibraryAssets(enabled: boolean) {
+  const [load, setLoad] = useState<AssetLoadState>({ phase: "idle", items: [], nextCursor: null });
+  const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [kind, setKind] = useState<"" | LibraryAssetMediaKind>("");
+  const [source, setSource] = useState<"" | LibraryAssetSourceCategory>("");
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState("");
+  const [reloadTick, setReloadTick] = useState(0);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(trimmed), 180);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    if (typeof agentApi.listLibraryAssets !== "function") {
+      setLoad({ phase: "ready", items: [], nextCursor: null });
+      return;
+    }
+    const controller = new AbortController();
+    setLoad(current => ({ phase: "loading", items: current.items, nextCursor: null }));
+    setLoadMoreError("");
+    agentApi.listLibraryAssets(
+      {
+        ...(debouncedQuery ? { q: debouncedQuery } : {}),
+        ...(kind ? { kind } : {}),
+        ...(source ? { source } : {}),
+      },
+      controller.signal,
+    )
+      .then(page => {
+        if (!controller.signal.aborted) {
+          setLoad({ phase: "ready", items: page.items, nextCursor: page.nextCursor });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setLoad({ phase: "failed", items: [], nextCursor: null });
+        }
+      });
+    return () => controller.abort();
+  }, [enabled, debouncedQuery, kind, source, reloadTick]);
+
+  const loadMore = useCallback(async () => {
+    if (!load.nextCursor || loadingMore || typeof agentApi.listLibraryAssets !== "function") return;
+    setLoadingMore(true);
+    setLoadMoreError("");
+    try {
+      const page = await agentApi.listLibraryAssets({
+        ...(debouncedQuery ? { q: debouncedQuery } : {}),
+        ...(kind ? { kind } : {}),
+        ...(source ? { source } : {}),
+        cursor: load.nextCursor,
+      });
+      setLoad(current => ({
+        phase: "ready",
+        items: mergeAssetPages(current.items, page.items),
+        nextCursor: page.nextCursor,
+      }));
+    } catch (error) {
+      setLoadMoreError(error instanceof Error ? error.message : "更多素材读取失败，请重试。");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [debouncedQuery, kind, load.nextCursor, loadingMore, source]);
+
+  const retry = useCallback(() => setReloadTick(value => value + 1), []);
+  const clearFilters = useCallback(() => {
+    setQuery("");
+    setDebouncedQuery("");
+    setKind("");
+    setSource("");
+  }, []);
+
+  return {
+    load,
+    query,
+    setQuery,
+    kind,
+    setKind,
+    source,
+    setSource,
+    loadingMore,
+    loadMoreError,
+    loadMore,
+    retry,
+    clearFilters,
+    hasFilters: Boolean(query.trim() || kind || source),
+  };
+}
+
+function AssetThumb({ asset, version }: { asset: LibraryAsset; version: LibraryAssetVersion }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [version.blobId, version.firstFrameBlobId]);
+  const src = asset.mediaKind === "image"
+    ? blobUrl(version.blobId)
+    : asset.mediaKind === "video"
+      ? (version.firstFrameBlobId ? blobUrl(version.firstFrameBlobId) : blobUrl(version.blobId, "poster"))
+      : null;
+  const dur = version.durationMs !== null ? mediaDuration(version.durationMs) : null;
+  return <span className="agent-library-asset-thumb" data-kind={asset.mediaKind}>
+    {src && !failed
+      ? <img src={src} alt="" loading="lazy" onError={() => setFailed(true)} />
+      : asset.mediaKind === "audio"
+        ? <AudioLines aria-hidden="true" />
+        : asset.mediaKind === "image"
+          ? <FileImage aria-hidden="true" />
+          : <Film aria-hidden="true" />}
+    {dur ? <span className="agent-library-duration-badge">{dur}</span> : null}
+  </span>;
+}
+
+function AssetPreviewDisclosure({ asset, version }: { asset: LibraryAsset; version: LibraryAssetVersion }) {
+  const [open, setOpen] = useState(false);
+  const mediaBlob = version.previewBlobId ?? version.blobId;
+  return <details className="agent-library-material-preview agent-library-asset-preview" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>预览与下载</summary>
+    {open ? <div className="agent-preview-media">
+      {asset.mediaKind === "video"
+        ? <video controls playsInline preload="metadata" src={blobUrl(mediaBlob)} poster={version.firstFrameBlobId ? blobUrl(version.firstFrameBlobId) : blobUrl(version.blobId, "poster")} aria-label={`${asset.title} 视频预览`} />
+        : asset.mediaKind === "audio"
+          ? <audio controls preload="metadata" src={blobUrl(version.blobId)} aria-label={`${asset.title} 音频预览`} />
+          : <img src={blobUrl(version.blobId)} alt={asset.title} loading="lazy" />}
+      <div className="agent-library-asset-preview-links">
+        <a href={`${blobUrl(version.blobId)}?download=1`} download>下载原文件</a>
+        {asset.provenance.map((item, idx) => item.sourceUrl
+          ? <a key={`${item.provider}:${item.assetId}:${idx}`} href={item.sourceUrl} target="_blank" rel="noreferrer">来源页（{item.provider}）</a>
+          : null)}
+      </div>
+    </div> : null}
+  </details>;
+}
+
+function LibraryAssetsView({
+  mode,
+  state,
+  bringTarget,
+  selectedVersionByAsset,
+  onSelectVersion,
+  selectedPicks,
+  onTogglePick,
+  onBringSingle,
+}: {
+  mode: "page" | "picker";
+  state: ReturnType<typeof useLibraryAssets>;
+  bringTarget?: "current" | "new";
+  selectedVersionByAsset: Record<string, string>;
+  onSelectVersion: (asset: LibraryAsset, versionKey: string) => void;
+  selectedPicks: readonly SelectedAssetPick[];
+  onTogglePick: (asset: LibraryAsset, activeVersion: LibraryAssetVersion) => void;
+  onBringSingle?: (pick: LibraryPick) => void;
+}) {
+  const { load, query, setQuery, kind, setKind, source, setSource, loadingMore, loadMoreError, loadMore, retry, clearFilters, hasFilters } = state;
+  const selectedByAsset = useMemo(() => new Map(selectedPicks.map(item => [item.assetId, item])), [selectedPicks]);
+  const hasBatchSelection = selectedPicks.length > 0;
+
+  return <div className="agent-library-assets">
+    <div className="agent-library-toolbar agent-library-asset-toolbar">
+      <div className="agent-library-controls agent-library-asset-filters">
+        <label className="agent-library-search">
+          <Search aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="搜索素材"
+            placeholder="搜索名称、来源或对话…"
+            value={query}
+            onChange={event => setQuery(event.target.value)}
+          />
+          {query ? <button type="button" aria-label="清除素材搜索" onClick={() => setQuery("")}><X /></button> : null}
+        </label>
+        <select aria-label="按来源筛选" value={source} onChange={event => setSource(event.target.value as "" | LibraryAssetSourceCategory)}>
+          {ASSET_SOURCE_FILTER_OPTIONS.map(option => <option key={option.value || "all"} value={option.value}>{option.label}</option>)}
+        </select>
+        <select aria-label="按类型筛选" value={kind} onChange={event => setKind(event.target.value as "" | LibraryAssetMediaKind)}>
+          <option value="">全部类型</option>
+          <option value="video">视频</option>
+          <option value="audio">音频</option>
+          <option value="image">图片</option>
+        </select>
+      </div>
+      {load.phase === "ready" ? <span className="agent-library-count">{load.items.length} 项可用素材{load.nextCursor ? "+" : ""}</span> : null}
+    </div>
+
+    {load.phase === "loading" && !load.items.length ? <p className="agent-stage-muted">正在读取素材…</p> : null}
+    {load.phase === "failed" ? <div className="agent-config-note" role="alert"><p>素材列表读取失败。</p><button type="button" className="agent-secondary-button" onClick={retry}>重试读取</button></div> : null}
+    {load.phase === "ready" && !load.items.length ? (
+      hasFilters
+        ? <div className="agent-settings-empty"><Search aria-hidden="true" /><h3>没有匹配的素材</h3><button type="button" className="agent-secondary-button" onClick={clearFilters}>清除筛选</button></div>
+        : <p className="agent-stage-muted">还没有可复用的原片或素材。生成的原片（含未定稿或未采用候选）与上传的音视频/图片会自动出现在这里。</p>
+    ) : null}
+
+    {load.items.length > 0 ? <ul className={mode === "picker" ? "agent-library-asset-picker-list" : "agent-library-asset-grid"} aria-label="作品库素材列表">
+      {load.items.map(asset => {
+        const pickedEntry = selectedByAsset.get(asset.id);
+        const chosenKey = selectedVersionByAsset[asset.id] ?? pickedEntry?.versionKey;
+        const activeVersion = asset.versions.find(v => libraryAssetRefKey(v.ref) === chosenKey) ?? asset.latestVersion;
+        const checked = Boolean(pickedEntry);
+        const compactNote = formatCompactSourceNote(asset, activeVersion);
+        return <li key={asset.id} className="agent-library-asset-card" data-selected={checked || undefined}>
+          <div className="agent-library-asset-row">
+            <label className="agent-library-asset-check">
+              <input
+                type="checkbox"
+                checked={checked}
+                aria-label={`选择素材 ${asset.title}`}
+                onChange={() => onTogglePick(asset, activeVersion)}
+              />
+              <AssetThumb asset={asset} version={activeVersion} />
+              <span className="agent-library-asset-info">
+                <span className="agent-library-asset-heading">
+                  <strong>{asset.title}</strong>
+                  <span className="agent-library-source-badge" data-source={asset.sourceCategory}>{asset.sourceLabel}</span>
+                </span>
+                {compactNote ? <small className="agent-library-asset-provenance">{compactNote}</small> : null}
+                <small className="agent-library-asset-submeta">
+                  {ASSET_MEDIA_KIND_LABEL[asset.mediaKind]} · {activeVersion.versionLabel} · {formatBytes(activeVersion.sizeBytes)} · {formatFinalized(activeVersion.createdAt)}
+                  {asset.conversationTitle ? ` · 来自「${asset.conversationTitle}」` : ""}
+                </small>
+              </span>
+            </label>
+            <div className="agent-library-asset-controls">
+              {asset.versions.length > 1 ? <select
+                className="agent-library-version-select"
+                aria-label={`选择 ${asset.title} 的版本`}
+                value={libraryAssetRefKey(activeVersion.ref)}
+                onChange={event => onSelectVersion(asset, event.target.value)}
+              >
+                {asset.versions.map(version => {
+                  const vKey = libraryAssetRefKey(version.ref);
+                  return <option key={vKey} value={vKey}>
+                    {version.versionLabel} · {formatFinalized(version.createdAt)}{version.unreferencedAttempt ? "（未发布）" : ""}
+                  </option>;
+                })}
+              </select> : null}
+              {mode === "page" && onBringSingle && !hasBatchSelection ? <button
+                type="button"
+                className="agent-secondary-button agent-library-asset-bring"
+                onClick={() => onBringSingle(buildLibraryAssetPick(asset, activeVersion))}
+              >{bringTarget === "current" ? "带入当前对话" : "带入新对话"}</button> : null}
+            </div>
+          </div>
+          <AssetPreviewDisclosure asset={asset} version={activeVersion} />
+        </li>;
+      })}
+    </ul> : null}
+
+    {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
+    {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "加载更多素材"}</button> : null}
+  </div>;
+}
+
 export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: LibraryPick[]) => void; bringTarget: "current" | "new" }) {
+  const [tab, setTab] = useState<LibraryTab>("videos");
+  const userSwitchedTab = useRef(false);
   const [load, setLoad] = useState<LoadState>({ phase: "loading", items: [], nextCursor: null });
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState("");
@@ -86,10 +483,14 @@ export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: Lib
   const [query, setQuery] = useState("");
   const [sortBy, setSortBy] = useState<"recent" | "title">("recent");
   const [revisionCache, setRevisionCache] = useState<Record<string, ArtifactRevision>>({});
+  const assetSelection = useOrderedAssetSelection();
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     setRevisionCache(current => current[key] ? current : { ...current, [key]: revision });
   }, []);
+
+  const shouldLoadAssets = tab === "assets" || (load.phase === "ready" && load.items.length === 0);
+  const assets = useLibraryAssets(shouldLoadAssets);
 
   useEffect(() => {
     let disposed = false;
@@ -98,6 +499,19 @@ export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: Lib
       .catch(() => { if (!disposed) setLoad({ phase: "failed", items: [], nextCursor: null }); });
     return () => { disposed = true; };
   }, []);
+
+  // 没有定稿成片但已有可用素材时自动切到「素材」，不让空成片挡住已生成的原片。
+  useEffect(() => {
+    if (!userSwitchedTab.current && load.phase === "ready" && load.items.length === 0
+      && assets.load.phase === "ready" && assets.load.items.length > 0) {
+      setTab("assets");
+    }
+  }, [load.phase, load.items.length, assets.load.phase, assets.load.items.length]);
+
+  const switchTab = (next: LibraryTab) => {
+    userSwitchedTab.current = true;
+    setTab(next);
+  };
 
   const loadMore = async () => {
     if (!load.nextCursor || loadingMore) return;
@@ -123,29 +537,71 @@ export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: Lib
     return matched;
   }, [load.items, query, sortBy]);
 
+  const pickedAssetPicks = useMemo(
+    () => assetSelection.selectedPicks.map(item => item.pick),
+    [assetSelection.selectedPicks],
+  );
+
   const open = load.items.find(item => item.video.revisionId === openRevisionId) ?? null;
   if (open) return <LibraryDetail entry={open} bringTarget={bringTarget} onBringIn={onBringIn} onBack={() => setOpenRevisionId(null)} revisions={revisionCache} onRevisionLoaded={cacheRevision} />;
 
   return <div className="agent-library">
-    {load.phase === "ready" && load.items.length > 0 ? <div className="agent-library-toolbar">
-      <span className="agent-library-count">{filteredItems.length === load.items.length ? `${load.items.length} 件定稿作品` : `显示 ${filteredItems.length} / ${load.items.length} 件`}</span>
-      <div className="agent-library-controls">
-        <label className="agent-library-search"><Search aria-hidden="true" /><input type="search" aria-label="搜索作品库" placeholder="搜索作品标题…" value={query} onChange={event => setQuery(event.target.value)} />{query ? <button type="button" aria-label="清除作品搜索" onClick={() => setQuery("")}><X /></button> : null}</label>
-        <select aria-label="排序方式" value={sortBy} onChange={event => setSortBy(event.target.value as "recent" | "title")}>
-          <option value="recent">按定稿时间</option>
-          <option value="title">按标题排序</option>
-        </select>
-      </div>
-    </div> : null}
-    {load.phase === "loading" ? <p className="agent-stage-muted">正在读取作品库…</p> : null}
-    {load.phase === "failed" ? <p className="agent-field-error" role="alert">作品库读取失败，请刷新页面重试。</p> : null}
-    {load.phase === "ready" && !load.items.length
-      ? <p className="agent-stage-muted">还没有定稿的视频。在对话里以某一版成片定稿后，它会出现在这里。</p> : null}
-    {load.phase === "ready" && load.items.length > 0 && !filteredItems.length
-      ? <div className="agent-settings-empty"><Search aria-hidden="true" /><h3>没有匹配的定稿作品</h3><button type="button" className="agent-secondary-button" onClick={() => setQuery("")}>清除搜索</button></div> : null}
-    <div className="agent-library-shelf">{filteredItems.map((entry, index) => <LibraryRow key={entry.video.revisionId} index={index} entry={entry} revisions={revisionCache} onRevisionLoaded={cacheRevision} onOpen={() => setOpenRevisionId(entry.video.revisionId)} />)}</div>
-    {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
-    {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "更早的定稿"}</button> : null}
+    <div className="agent-library-tabs" role="tablist" aria-label="作品库分类">
+      <button type="button" role="tab" aria-selected={tab === "videos"} className={tab === "videos" ? "active" : undefined} onClick={() => switchTab("videos")}>
+        成片{load.phase === "ready" ? `（${load.items.length}）` : ""}
+      </button>
+      <button type="button" role="tab" aria-selected={tab === "assets"} className={tab === "assets" ? "active" : undefined} onClick={() => switchTab("assets")}>
+        素材{assets.load.phase === "ready" ? `（${assets.load.items.length}${assets.load.nextCursor ? "+" : ""}）` : ""}
+      </button>
+    </div>
+
+    {tab === "assets" ? <>
+      <LibraryAssetsView
+        mode="page"
+        state={assets}
+        bringTarget={bringTarget}
+        selectedVersionByAsset={assetSelection.selectedVersionByAsset}
+        onSelectVersion={assetSelection.selectVersion}
+        selectedPicks={assetSelection.selectedPicks}
+        onTogglePick={assetSelection.toggleAsset}
+        onBringSingle={pick => onBringIn([pick])}
+      />
+      {pickedAssetPicks.length > 0 ? <div className="agent-library-asset-bar">
+        <SelectedAssetsChips
+          selectedPicks={assetSelection.selectedPicks}
+          onRemove={assetSelection.removeSelected}
+          onClear={assetSelection.clearSelected}
+        />
+        <div className="agent-library-asset-bar-actions">
+          <button type="button" className="agent-library-back" onClick={() => { onBringIn(pickedAssetPicks); assetSelection.clearSelected(); }}>
+            {bringTarget === "current" ? "带入当前对话" : "带入新对话"}（{pickedAssetPicks.length}）
+          </button>
+        </div>
+      </div> : null}
+    </> : <>
+      {load.phase === "ready" && load.items.length > 0 ? <div className="agent-library-toolbar">
+        <span className="agent-library-count">{filteredItems.length === load.items.length ? `${load.items.length} 件定稿作品` : `显示 ${filteredItems.length} / ${load.items.length} 件`}</span>
+        <div className="agent-library-controls">
+          <label className="agent-library-search"><Search aria-hidden="true" /><input type="search" aria-label="搜索作品库" placeholder="搜索作品标题…" value={query} onChange={event => setQuery(event.target.value)} />{query ? <button type="button" aria-label="清除作品搜索" onClick={() => setQuery("")}><X /></button> : null}</label>
+          <select aria-label="排序方式" value={sortBy} onChange={event => setSortBy(event.target.value as "recent" | "title")}>
+            <option value="recent">按定稿时间</option>
+            <option value="title">按标题排序</option>
+          </select>
+        </div>
+      </div> : null}
+      {load.phase === "loading" ? <p className="agent-stage-muted">正在读取作品库…</p> : null}
+      {load.phase === "failed" ? <p className="agent-field-error" role="alert">作品库读取失败，请刷新页面重试。</p> : null}
+      {load.phase === "ready" && !load.items.length
+        ? <div className="agent-library-empty-note">
+          <p className="agent-stage-muted">还没有定稿的视频。在对话里以某一版成片定稿后，它会出现在这里。</p>
+          <button type="button" className="agent-secondary-button" onClick={() => switchTab("assets")}>查看可用素材</button>
+        </div> : null}
+      {load.phase === "ready" && load.items.length > 0 && !filteredItems.length
+        ? <div className="agent-settings-empty"><Search aria-hidden="true" /><h3>没有匹配的定稿作品</h3><button type="button" className="agent-secondary-button" onClick={() => setQuery("")}>清除搜索</button></div> : null}
+      <div className="agent-library-shelf">{filteredItems.map((entry, index) => <LibraryRow key={entry.video.revisionId} index={index} entry={entry} revisions={revisionCache} onRevisionLoaded={cacheRevision} onOpen={() => setOpenRevisionId(entry.video.revisionId)} />)}</div>
+      {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
+      {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "更早的定稿"}</button> : null}
+    </>}
   </div>;
 }
 
@@ -394,13 +850,20 @@ function LibraryReviewSource({ input, ordinal }: { input: ReviewInput; ordinal: 
 // §11.7 来源8：输入框旁“从作品库选择”弹层——选视频→勾素材/制作文件→并入当前输入草稿；
 // 取消不发送、不导航，正文与阅读位置不动。
 export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => void; onConfirm: (picks: LibraryPick[]) => void }) {
+  const [tab, setTab] = useState<LibraryTab>("videos");
+  const userSwitchedTab = useRef(false);
   const [load, setLoad] = useState<LoadState>({ phase: "loading", items: [], nextCursor: null });
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState("");
   const [openRevisionId, setOpenRevisionId] = useState<string | null>(null);
   const [pickedKeys, setPickedKeys] = useState<string[]>([]);
   const [pickerQuery, setPickerQuery] = useState("");
+  const assetSelection = useOrderedAssetSelection();
   const dialog = useRef<HTMLDivElement>(null);
+
+  const shouldLoadAssets = tab === "assets" || (load.phase === "ready" && load.items.length === 0);
+  const assets = useLibraryAssets(shouldLoadAssets);
+
   const loadList = useCallback(async () => {
     setLoad({ phase: "loading", items: [], nextCursor: null });
     setLoadMoreError("");
@@ -410,6 +873,19 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
     } catch { setLoad({ phase: "failed", items: [], nextCursor: null }); }
   }, []);
   useEffect(() => { void loadList(); }, [loadList]);
+
+  useEffect(() => {
+    if (!userSwitchedTab.current && load.phase === "ready" && load.items.length === 0
+      && assets.load.phase === "ready" && assets.load.items.length > 0) {
+      setTab("assets");
+    }
+  }, [load.phase, load.items.length, assets.load.phase, assets.load.items.length]);
+
+  const switchTab = (next: LibraryTab) => {
+    userSwitchedTab.current = true;
+    setTab(next);
+  };
+
   const loadMore = async () => {
     if (!load.nextCursor || loadingMore) return;
     setLoadingMore(true);
@@ -424,7 +900,12 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
     }
   };
   const entry = load.items.find(item => item.video.revisionId === openRevisionId) ?? null;
-  const picks = entry ? buildLibraryPicks(entry, pickedKeys) : [];
+  const videoPicks = entry ? buildLibraryPicks(entry, pickedKeys) : [];
+  const assetPicks = useMemo(
+    () => assetSelection.selectedPicks.map(item => item.pick),
+    [assetSelection.selectedPicks],
+  );
+  const picks = tab === "assets" ? assetPicks : videoPicks;
   const togglePick = (key: string) => setPickedKeys(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -452,7 +933,7 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
     if (dialog.current && !dialog.current.contains(document.activeElement)) {
       dialog.current.focus();
     }
-  }, [openRevisionId, load.phase]);
+  }, [openRevisionId, load.phase, tab]);
   const onKeyDown = (event: ReactKeyboardEvent) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); return; }
     if (event.key !== "Tab") return;
@@ -468,7 +949,30 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
         <div><h3 id="agent-library-picker-title">从作品库选择</h3><p>勾选只加入当前输入草稿，随下一条消息带入，不会自动发送</p></div>
         <button type="button" className="agent-icon-button" aria-label="关闭作品库选择" autoFocus onClick={onClose}><X aria-hidden="true" /></button>
       </header>
-      {entry ? <div className="agent-library-picker-body">
+      <div className="agent-library-tabs agent-picker-tabs" role="tablist" aria-label="作品库选择分类">
+        <button type="button" role="tab" aria-selected={tab === "videos"} className={tab === "videos" ? "active" : undefined} onClick={() => switchTab("videos")}>
+          成片{load.phase === "ready" ? `（${load.items.length}）` : ""}
+        </button>
+        <button type="button" role="tab" aria-selected={tab === "assets"} className={tab === "assets" ? "active" : undefined} onClick={() => switchTab("assets")}>
+          素材{assets.load.phase === "ready" ? `（${assets.load.items.length}${assets.load.nextCursor ? "+" : ""}）` : ""}
+        </button>
+      </div>
+      {tab === "assets" ? <div className="agent-library-picker-body">
+        <LibraryAssetsView
+          mode="picker"
+          state={assets}
+          selectedVersionByAsset={assetSelection.selectedVersionByAsset}
+          onSelectVersion={assetSelection.selectVersion}
+          selectedPicks={assetSelection.selectedPicks}
+          onTogglePick={assetSelection.toggleAsset}
+        />
+        <SelectedAssetsChips
+          selectedPicks={assetSelection.selectedPicks}
+          onRemove={assetSelection.removeSelected}
+          onClear={assetSelection.clearSelected}
+        />
+      </div>
+      : entry ? <div className="agent-library-picker-body">
         <button type="button" className="agent-text-link" onClick={() => { setOpenRevisionId(null); setPickedKeys([]); }}><ArrowLeft />换一个视频</button>
         <h4>{entry.title}</h4>
         {entry.durationMs != null || entry.materials.length || entry.projectFiles.length
@@ -485,7 +989,10 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
               <strong>{item.title}</strong><small>定稿于 {formatFinalized(item.finalizedAt)} · {item.materials.length} 项素材 · {item.projectFiles.length} 个制作文件</small>
             </button></li>)}
           </ul> : <p className="agent-stage-muted">没有匹配的定稿作品。</p>;
-        })() : <p className="agent-stage-muted">还没有定稿的视频，暂时没有可带入的素材。</p>}
+        })() : <div className="agent-library-empty-note">
+          <p className="agent-stage-muted">还没有定稿的视频，可切换到「素材」选择未定稿原片或上传素材。</p>
+          <button type="button" className="agent-secondary-button" onClick={() => switchTab("assets")}>查看可用素材</button>
+        </div>}
         {loadMoreError ? <p className="agent-field-error" role="alert">{loadMoreError}</p> : null}
         {load.nextCursor ? <button type="button" className="agent-load-older" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "读取中…" : "更早的定稿"}</button> : null}
       </div>

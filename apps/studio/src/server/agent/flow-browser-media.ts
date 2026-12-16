@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync } from "node:fs";
-import { mkdir, readFile, rename, rm } from "node:fs/promises";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -22,7 +22,7 @@ import type {
 } from "../../shared/agent/generated/contracts.js";
 import { markdownFullText } from "../../shared/agent/markdown.js";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
-import { getRevisionRow } from "./artifact-store.js";
+import { getRevisionRow, type RenderFileProbe } from "./artifact-store.js";
 import { requireConversation } from "./conversation-store.js";
 import { resolveContentSource, sameContentSource } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
@@ -46,12 +46,23 @@ import {
   probeAudioOutputFile,
   probeImageFile,
   probeVideoFile,
+  type VideoFileFacts,
 } from "./media-probe.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { attemptOutput, attemptsFor, completedUsage, mergeAttemptUsage, operationsFor, recordAttemptOutput, runRow, specFor } from "./production-store.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
 import { canonicalJson, digestOf, type AgentClock } from "./util.js";
-import { videoImageSlots } from "./video-image-inputs.js";
+import {
+  FLOW_EDIT_DURATION_TOLERANCE_MS,
+  FLOW_EXTEND_MAX_OUTPUT_MS,
+  FLOW_MAX_IMAGE_RAW_BYTES,
+  FLOW_MAX_SOURCE_VIDEO_MS,
+  FLOW_MAX_UDS_BODY_BYTES,
+  FLOW_MAX_UDS_METADATA_BYTES,
+  flowSourceVideoSeconds,
+  hasFlowSourceVideo,
+  videoImageSlots,
+} from "./video-image-inputs.js";
 
 // Google Flow 云端浏览器 UDS 执行端口：
 // - 仅通过本机受限 Unix Domain Socket 与北京隔离浏览器侧车通信（零公网/TCP 端口、零任意 URL/脚本接口）；
@@ -98,8 +109,15 @@ export interface FlowQuoteRequest {
   outputCount: number;
 }
 
+export type FlowTaskImageRole = "first_frame" | "last_frame" | "reference";
+
+export interface FlowQuoteImageInput {
+  role: FlowTaskImageRole;
+  sha256: string;
+}
+
 export interface FlowTaskImageInput {
-  role: "first_frame" | "last_frame" | "reference";
+  role: FlowTaskImageRole;
   mimeType: string;
   dataBase64: string;
 }
@@ -115,6 +133,8 @@ export interface FlowCreateTaskRequest {
   maxCredits: number | null;
   unit: FlowCreditUnit;
   images?: FlowTaskImageInput[];
+  /** 仅 TS 客户端内部用于流式读取并上传源视频 MP4 原始字节，绝不写入 JSON 元数据。 */
+  sourceVideoPath?: string;
 }
 
 export interface FlowTaskReply {
@@ -276,6 +296,60 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     this.maxDownloadBytes = options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
   }
 
+  private attachJsonResponse(
+    req: http.ClientRequest,
+    stage: "quote" | "submit" | "query" | "cancel",
+    res: http.IncomingMessage,
+    resolve: (value: Record<string, unknown>) => void,
+    reject: (reason?: unknown) => void,
+  ): void {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const MAX_JSON_BYTES = 1024 * 1024;
+    res.on("data", (chunk: Buffer) => {
+      total += chunk.byteLength;
+      if (total > MAX_JSON_BYTES) {
+        req.destroy(new Error("Flow 侧车 JSON 响应超出上限。"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    res.on("error", reject);
+    res.on("end", () => {
+      const status = res.statusCode ?? 0;
+      const text = Buffer.concat(chunks).toString("utf8");
+      let parsed: unknown = {};
+      if (text.trim()) {
+        try { parsed = JSON.parse(text); }
+        catch {
+          if (status < 200 || status >= 300) {
+            reject(new FlowSidecarHttpError(stage, status, null, null, undefined));
+            return;
+          }
+          reject(new Error("Flow 侧车返回了无法解析的 JSON。"));
+          return;
+        }
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        reject(new Error("Flow 侧车响应格式无效。"));
+        return;
+      }
+      const record = parsed as Record<string, unknown>;
+      if (status < 200 || status >= 300) {
+        const code = parseSidecarCode(record.code);
+        const rawState = typeof record.state === "string" ? record.state.trim() : "";
+        // 有任务标识或无法识别的状态时，不能把提交错误当成建账前的无状态拒绝。
+        const hasTaskContext = stage === "submit" && ("state" in record || "attemptId" in record || "taskId" in record);
+        const state = ALLOWED_STATES.has(rawState) || ALLOWED_QUOTE_STATES.has(rawState) ? rawState
+          : hasTaskContext ? "unknown" : null;
+        const notSubmitted = typeof record.notSubmitted === "boolean" ? record.notSubmitted : undefined;
+        reject(new FlowSidecarHttpError(stage, status, code, state, notSubmitted));
+        return;
+      }
+      resolve(record);
+    });
+  }
+
   private requestJson(
     stage: "quote" | "submit" | "query" | "cancel",
     method: "GET" | "POST",
@@ -283,8 +357,11 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     body?: unknown,
     timeoutMs = this.requestTimeoutMs,
   ): Promise<Record<string, unknown>> {
+    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), "utf8");
+    if (stage === "submit" && payload && payload.byteLength > FLOW_MAX_UDS_BODY_BYTES) {
+      return Promise.reject(new AgentError("CAPABILITY_UNAVAILABLE", "Flow 任务请求封包超过 64 MiB 上限，请缩小参考图。"));
+    }
     return new Promise((resolve, reject) => {
-      const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), "utf8");
       const req = http.request(
         {
           socketPath: this.socketPath,
@@ -296,53 +373,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
             ...(payload ? { "content-type": "application/json", "content-length": String(payload.byteLength) } : {}),
           },
         },
-        res => {
-          const chunks: Buffer[] = [];
-          let total = 0;
-          const MAX_JSON_BYTES = 1024 * 1024;
-          res.on("data", (chunk: Buffer) => {
-            total += chunk.byteLength;
-            if (total > MAX_JSON_BYTES) {
-              req.destroy(new Error("Flow 侧车 JSON 响应超出上限。"));
-              return;
-            }
-            chunks.push(chunk);
-          });
-          res.on("error", reject);
-          res.on("end", () => {
-            const status = res.statusCode ?? 0;
-            const text = Buffer.concat(chunks).toString("utf8");
-            let parsed: unknown = {};
-            if (text.trim()) {
-              try { parsed = JSON.parse(text); }
-              catch {
-                if (status < 200 || status >= 300) {
-                  reject(new FlowSidecarHttpError(stage, status, null, null, undefined));
-                  return;
-                }
-                reject(new Error("Flow 侧车返回了无法解析的 JSON。"));
-                return;
-              }
-            }
-            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-              reject(new Error("Flow 侧车响应格式无效。"));
-              return;
-            }
-            const record = parsed as Record<string, unknown>;
-            if (status < 200 || status >= 300) {
-              const code = parseSidecarCode(record.code);
-              const rawState = typeof record.state === "string" ? record.state.trim() : "";
-              // 有任务标识或无法识别的状态时，不能把提交错误当成建账前的无状态拒绝。
-              const hasTaskContext = stage === "submit" && ("state" in record || "attemptId" in record || "taskId" in record);
-              const state = ALLOWED_STATES.has(rawState) || ALLOWED_QUOTE_STATES.has(rawState) ? rawState
-                : hasTaskContext ? "unknown" : null;
-              const notSubmitted = typeof record.notSubmitted === "boolean" ? record.notSubmitted : undefined;
-              reject(new FlowSidecarHttpError(stage, status, code, state, notSubmitted));
-              return;
-            }
-            resolve(record);
-          });
-        },
+        res => this.attachJsonResponse(req, stage, res, resolve, reject),
       );
       req.setTimeout(timeoutMs, () => {
         req.destroy(Object.assign(new Error("Flow 侧车 UDS 请求超时。"), { code: "ETIMEDOUT" }));
@@ -350,6 +381,122 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       req.on("error", reject);
       if (payload) req.end(payload);
       else req.end();
+    });
+  }
+
+  private async measureSourceVideoFile(filePath: string): Promise<{ sizeBytes: number; sha256: string }> {
+    let handle;
+    try {
+      handle = await open(filePath, "r");
+    } catch {
+      throw new AgentError("INVALID_INPUT", "源视频文件缺失或不可读，未发起 Flow 任务。");
+    }
+    const hash = createHash("sha256");
+    const block = Buffer.allocUnsafe(256 * 1024);
+    let sizeBytes = 0;
+    try {
+      for (;;) {
+        const { bytesRead } = await handle.read(block, 0, block.length, null);
+        if (bytesRead === 0) break;
+        sizeBytes += bytesRead;
+        if (sizeBytes > FLOW_MAX_UDS_BODY_BYTES) {
+          throw new AgentError("CAPABILITY_UNAVAILABLE", "源视频文件超过 64 MiB 传输上限，未发起 Flow 任务。");
+        }
+        hash.update(block.subarray(0, bytesRead));
+      }
+    } finally {
+      await handle.close();
+    }
+    if (sizeBytes === 0) {
+      throw new AgentError("INVALID_INPUT", "源视频文件为空（0 字节），未发起 Flow 任务。");
+    }
+    return { sizeBytes, sha256: hash.digest("hex") };
+  }
+
+  private async requestBinaryTask(
+    metadata: Omit<FlowCreateTaskRequest, "sourceVideoPath" | "images">,
+    sourceVideoPath: string,
+    timeoutMs = this.requestTimeoutMs,
+  ): Promise<Record<string, unknown>> {
+    const expectedSha = typeof metadata.parameters.sourceVideoSha256 === "string"
+      ? metadata.parameters.sourceVideoSha256.trim().toLowerCase()
+      : "";
+    if (!SHA256_RE.test(expectedSha)) {
+      throw new AgentError("INVALID_INPUT", "源视频提交缺少有效的 sourceVideoSha256 摘要，未发起 Flow 任务。");
+    }
+    if (metadata.parameters.videoMode !== "edit" && metadata.parameters.videoMode !== "extend") {
+      throw new AgentError("INVALID_INPUT", "源视频提交缺少有效的 videoMode（edit/extend），未发起 Flow 任务。");
+    }
+    const metaBuf = Buffer.from(JSON.stringify(metadata), "utf8");
+    if (metaBuf.byteLength > FLOW_MAX_UDS_METADATA_BYTES) {
+      throw new AgentError("INVALID_INPUT", "Flow 源视频提交元数据超过 256 KiB 上限，未发起任务。");
+    }
+    const { sizeBytes, sha256 } = await this.measureSourceVideoFile(sourceVideoPath);
+    if (sha256 !== expectedSha) {
+      throw new AgentError("INVALID_INPUT", "源视频文件 SHA-256 与冻结报价摘要不一致，未发起 Flow 任务。");
+    }
+    if (metaBuf.byteLength + sizeBytes > FLOW_MAX_UDS_BODY_BYTES) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频提交总大小超过 64 MiB 上限，未发起任务。");
+    }
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          socketPath: this.socketPath,
+          agent: false,
+          path: "/tasks",
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            "content-type": "application/octet-stream",
+            "content-length": String(metaBuf.byteLength + sizeBytes),
+            "x-frame-metadata-length": String(metaBuf.byteLength),
+          },
+        },
+        res => this.attachJsonResponse(req, "submit", res, resolve, reject),
+      );
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(Object.assign(new Error("Flow 侧车 UDS 源视频上传超时。"), { code: "ETIMEDOUT" }));
+      });
+      const fileStream = createReadStream(sourceVideoPath, { highWaterMark: 256 * 1024 });
+      const streamHash = createHash("sha256");
+      let streamedBytes = 0;
+      const cleanupStream = () => {
+        if (!fileStream.destroyed) fileStream.destroy();
+      };
+      req.on("error", err => {
+        cleanupStream();
+        reject(err);
+      });
+      req.on("close", cleanupStream);
+      fileStream.on("error", err => {
+        req.destroy(err);
+      });
+      fileStream.on("data", (chunk: string | Buffer) => {
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        streamedBytes += buf.byteLength;
+        if (streamedBytes > sizeBytes) {
+          fileStream.destroy();
+          req.destroy(new Error("源视频在流式上传期间大小发生变化。"));
+          return;
+        }
+        streamHash.update(buf);
+        if (!req.write(buf)) {
+          fileStream.pause();
+        }
+      });
+      req.on("drain", () => {
+        if (!fileStream.destroyed) fileStream.resume();
+      });
+      fileStream.on("end", () => {
+        if (streamedBytes !== sizeBytes || streamHash.digest("hex") !== expectedSha) {
+          req.destroy(new Error("源视频在流式上传期间 SHA-256 校验不一致。"));
+          return;
+        }
+        req.end();
+      });
+      if (!req.write(metaBuf)) {
+        fileStream.pause();
+      }
     });
   }
 
@@ -545,7 +692,19 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
   }
 
   async createTask(req: FlowCreateTaskRequest): Promise<FlowTaskReply> {
-    const raw = await this.requestJson("submit", "POST", "/tasks", req);
+    const { sourceVideoPath, ...wireBody } = req;
+    if (sourceVideoPath !== undefined) {
+      if (wireBody.images !== undefined) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频提交不能与图片输入混用，未发起任务。");
+      }
+      if (wireBody.channel !== "flow_video") {
+        throw new AgentError("INVALID_INPUT", "仅 Flow 视频通道支持源视频二进制流提交。");
+      }
+      const { images: _ignoredImages, ...metadata } = wireBody;
+      const raw = await this.requestBinaryTask(metadata, sourceVideoPath);
+      return this.parseTaskReply(raw, req.attemptId);
+    }
+    const raw = await this.requestJson("submit", "POST", "/tasks", wireBody);
     return this.parseTaskReply(raw, req.attemptId);
   }
 
@@ -686,13 +845,30 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
 
 // —— 提案准备与换绑共用的实时核价解析 ——
 
-function readOperationPrompt(db: AgentDatabase, inputs: readonly InputRef[], imageSlots: ReadonlySet<number>): string {
-  const textRef = inputs.find((_, idx) => !imageSlots.has(idx));
+interface ResolvedFlowMediaBlob {
+  blobId: string;
+  digest: string;
+  mimeType: string;
+  sizeBytes: number;
+  durationMs: number | null;
+}
+
+function readOperationPrompt(
+  db: AgentDatabase,
+  inputs: readonly InputRef[],
+  mediaSlots: ReadonlySet<number>,
+  scope?: { ownerId: string; conversationId: string },
+): string {
+  const textRef = inputs.find((_, idx) => !mediaSlots.has(idx));
   if (!textRef) throw new AgentError("INVALID_INPUT", "缺少生成提示词文本。");
   if (textRef.kind === "text") return textRef.text;
   if (textRef.kind === "artifact_revision") {
-    const rev = getRevisionRow(db, textRef.artifactId, textRef.revisionId);
-    if (!rev) throw new AgentError("PROPOSAL_STALE", "提示词修订不存在。");
+    const rev = scope
+      ? db.prepare(`SELECT r.content_json, r.digest FROM artifact_revisions r JOIN artifacts a ON a.id=r.artifact_id
+        WHERE r.artifact_id=? AND r.id=? AND a.owner_id=? AND a.conversation_id=?`)
+        .get(textRef.artifactId, textRef.revisionId, scope.ownerId, scope.conversationId) as { content_json: string; digest: string } | undefined
+      : getRevisionRow(db, textRef.artifactId, textRef.revisionId);
+    if (!rev || rev.digest !== textRef.digest) throw new AgentError("PROPOSAL_STALE", "提示词修订不存在或摘要已变化。");
     const content = JSON.parse(rev.content_json) as MarkdownContent;
     if (content.format !== "markdown") throw new AgentError("INVALID_INPUT", "提示词输入必须是文稿或文本。");
     return markdownFullText(content);
@@ -700,33 +876,177 @@ function readOperationPrompt(db: AgentDatabase, inputs: readonly InputRef[], ima
   throw new AgentError("INVALID_INPUT", "提示词输入必须是文稿或文本。");
 }
 
-const FLOW_VIDEO_IMAGE_UNSUPPORTED_MESSAGE =
-  "Flow 视频通道当前仅支持纯文本生视频，暂不支持首尾帧或人物/场景参考图；已拒绝丢图降级，请改用支持参考图的视频型号。";
+function resolveFlowMediaBlob(
+  db: AgentDatabase,
+  input: InputRef,
+  scope?: { ownerId: string; conversationId: string },
+): ResolvedFlowMediaBlob {
+  if (input.kind === "operation_output") {
+    throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 仅支持已存在的图片或 MP4 视频，不支持尚未生成的上游输出。");
+  }
+  if (input.kind === "blob") {
+    const row = (scope
+      ? db.prepare(`SELECT id, digest, mime_type, size_bytes, duration_ms FROM production_blobs
+        WHERE id=? AND digest=? AND owner_id=? AND conversation_id=? AND purged_at IS NULL`)
+        .get(input.blobId, input.digest, scope.ownerId, scope.conversationId)
+      : db.prepare(`SELECT id, digest, mime_type, size_bytes, duration_ms FROM production_blobs
+        WHERE id=? AND digest=? AND purged_at IS NULL`)
+        .get(input.blobId, input.digest)) as { id: string; digest: string; mime_type: string; size_bytes: number; duration_ms: number | null } | undefined;
+    if (!row) throw new AgentError("INVALID_INPUT", "媒体输入不存在、已归档或不属于当前会话。");
+    const digest = row.digest.trim().toLowerCase();
+    if (!SHA256_RE.test(digest)) throw new AgentError("INVALID_INPUT", "媒体文件摘要格式无效。");
+    return { blobId: row.id, digest, mimeType: row.mime_type, sizeBytes: row.size_bytes, durationMs: row.duration_ms };
+  }
+  if (input.kind === "artifact_revision") {
+    const rev = scope
+      ? db.prepare(`SELECT r.content_json, r.digest FROM artifact_revisions r JOIN artifacts a ON a.id=r.artifact_id
+        WHERE r.artifact_id=? AND r.id=? AND a.owner_id=? AND a.conversation_id=?`)
+        .get(input.artifactId, input.revisionId, scope.ownerId, scope.conversationId) as { content_json: string; digest: string } | undefined
+      : getRevisionRow(db, input.artifactId, input.revisionId);
+    if (!rev || rev.digest !== input.digest) {
+      throw new AgentError("INVALID_INPUT", "引用的媒体修订不存在、摘要不匹配或不属于当前会话。");
+    }
+    const content = JSON.parse(rev.content_json) as { format?: string; blobId?: string; mimeType?: string };
+    if (content.format !== "media" || !content.blobId) {
+      throw new AgentError("INVALID_INPUT", "该输入槽必须是媒体修订。");
+    }
+    const row = (scope
+      ? db.prepare(`SELECT b.id, b.digest, b.mime_type, b.size_bytes, b.duration_ms FROM production_blobs b
+        WHERE b.id=? AND b.owner_id=? AND b.purged_at IS NULL
+          AND (b.conversation_id=? OR EXISTS (SELECT 1 FROM revision_blob_links l WHERE l.revision_id=? AND l.blob_id=b.id))`)
+        .get(content.blobId, scope.ownerId, scope.conversationId, input.revisionId)
+      : db.prepare(`SELECT id, digest, mime_type, size_bytes, duration_ms FROM production_blobs
+        WHERE id=? AND purged_at IS NULL`)
+        .get(content.blobId)) as { id: string; digest: string; mime_type: string; size_bytes: number; duration_ms: number | null } | undefined;
+    if (!row) throw new AgentError("INVALID_INPUT", "媒体修订关联的文件不存在、已归档或不属于当前用户。");
+    if (content.mimeType && row.mime_type !== content.mimeType) {
+      throw new AgentError("INVALID_INPUT", "媒体修订记录的格式与底层文件不一致。");
+    }
+    const digest = row.digest.trim().toLowerCase();
+    if (!SHA256_RE.test(digest)) throw new AgentError("INVALID_INPUT", "媒体文件摘要格式无效。");
+    return { blobId: row.id, digest, mimeType: row.mime_type, sizeBytes: row.size_bytes, durationMs: row.duration_ms };
+  }
+  throw new AgentError("INVALID_INPUT", "媒体槽位必须引用本会话可用的图片或 MP4 视频。");
+}
 
-function assertFlowVideoTextOnly(
+function assertFlowVideoMediaInputs(
   db: AgentDatabase,
   op: Extract<OperationRequest | OperationSpec, { kind: "video" }>,
-): void {
-  if (videoImageSlots(op.parameters).length > 0) {
-    throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_VIDEO_IMAGE_UNSUPPORTED_MESSAGE);
+  scope?: { ownerId: string; conversationId: string },
+  probes?: ReadonlyMap<string, RenderFileProbe>,
+): {
+  prompt: string;
+  imageInputs?: FlowQuoteImageInput[];
+  sourceVideo?: { mode: "edit" | "extend"; blob: ResolvedFlowMediaBlob };
+} {
+  const imageSlots = videoImageSlots(op.parameters);
+  const withSourceVideo = hasFlowSourceVideo(op.parameters);
+  if (imageSlots.length > 0 && withSourceVideo) {
+    throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸不能与首尾帧或参考图混用。");
   }
+  if (imageSlots.length > 0) {
+    const slotSet = new Set(imageSlots.map(item => item.slot));
+    const prompt = readOperationPrompt(db, op.inputs, slotSet, scope);
+    let totalRawBytes = 0;
+    let estimatedBase64Bytes = 0;
+    const imageInputs: FlowQuoteImageInput[] = [];
+    for (const { slot, role } of imageSlots) {
+      const ref = op.inputs[slot];
+      if (!ref) throw new AgentError("INVALID_INPUT", "视频图片输入槽缺失。");
+      const blob = resolveFlowMediaBlob(db, ref, scope);
+      if (!["image/png", "image/jpeg", "image/webp"].includes(blob.mimeType)) {
+        throw new AgentError("INVALID_INPUT", "Flow 参考图或首尾帧仅支持 PNG、JPEG、WebP 图片。");
+      }
+      totalRawBytes += blob.sizeBytes;
+      estimatedBase64Bytes += 4 * Math.ceil(blob.sizeBytes / 3);
+      imageInputs.push({
+        role: role === "reference_image" ? "reference" : role,
+        sha256: blob.digest,
+      });
+    }
+    if (totalRawBytes > FLOW_MAX_IMAGE_RAW_BYTES) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 参考图合计原始大小不能超过 40 MiB，请缩小图片。");
+    }
+    if (estimatedBase64Bytes + Buffer.byteLength(prompt, "utf8") + 4096 > FLOW_MAX_UDS_BODY_BYTES) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 图片任务封包超过 64 MiB 上限，请缩小图片。");
+    }
+    return { prompt, imageInputs };
+  }
+  if (withSourceVideo) {
+    if (op.parameters.sourceVideoSlot !== 0 || (op.parameters.videoMode !== "edit" && op.parameters.videoMode !== "extend")) {
+      throw new AgentError("INVALID_INPUT", "Flow 源视频编辑或延伸必须同时提供 sourceVideoSlot: 0 和 videoMode（edit/extend）。");
+    }
+    if (op.inputs.length !== 2) {
+      throw new AgentError("INVALID_INPUT", "Flow 源视频编辑或延伸必须包含 0 号槽源视频和 1 号槽文字提示词。");
+    }
+    const blob = resolveFlowMediaBlob(db, op.inputs[0]!, scope);
+    if (blob.mimeType !== "video/mp4") {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸当前仅支持已存在的 MP4（video/mp4）视频，不支持该格式。");
+    }
+    const probe = probes?.get(blob.blobId);
+    if (probe) {
+      if (!probe.ok || probe.kind !== "video") {
+        throw new AgentError("INVALID_INPUT", "源视频无法解码或不是有效的 MP4 文件。");
+      }
+      if (probe.mimeType && probe.mimeType !== "video/mp4") {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸当前仅支持已存在的 MP4（video/mp4）视频，不支持该格式。");
+      }
+      if (Math.max(probe.videoDurationMs, probe.durationMs) > FLOW_MAX_SOURCE_VIDEO_MS) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸当前仅支持不超过 15.1 秒的单条 MP4 视频。");
+      }
+      const expectedSeconds = flowSourceVideoSeconds(probe.videoDurationMs);
+      if (op.parameters.durationSeconds !== expectedSeconds) {
+        throw new AgentError(
+          "INVALID_INPUT",
+          `Flow 源视频编辑或延伸的冻结时长须与实际源片时长一致（当前源片实测约 ${expectedSeconds} 秒，请使用 durationSeconds=${expectedSeconds}）。`,
+        );
+      }
+    } else if (blob.durationMs !== null) {
+      if (blob.durationMs > FLOW_MAX_SOURCE_VIDEO_MS) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸当前仅支持不超过 15.1 秒的单条 MP4 视频。");
+      }
+      const expectedSeconds = flowSourceVideoSeconds(blob.durationMs);
+      // 同步路径（如 acceptanceBlockerFor）无 ffprobe 探测缓存：容器与视频轨可能有毫秒级边界差，
+      // 仅拦截明显偏离（差值 > 1 秒）；异步准备/换绑/提交全走真实 ffprobe 严格相等校验。
+      if (Math.abs(op.parameters.durationSeconds - expectedSeconds) > 1) {
+        throw new AgentError(
+          "INVALID_INPUT",
+          `Flow 源视频编辑或延伸的冻结时长须与实际源片时长一致（当前源片实测约 ${expectedSeconds} 秒）。`,
+        );
+      }
+    }
+    const prompt = readOperationPrompt(db, op.inputs, new Set([0]), scope);
+    return { prompt, sourceVideo: { mode: op.parameters.videoMode, blob } };
+  }
+  // 纯文本路径：禁止未声明槽位的图片或视频偷渡进 Flow。
   for (const input of op.inputs) {
     if (input.kind === "blob" || input.kind === "operation_output") {
-      throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_VIDEO_IMAGE_UNSUPPORTED_MESSAGE);
+      throw new AgentError(
+        "INVALID_INPUT",
+        "Flow 视频传入图片或源视频时必须显式指定对应输入槽（firstFrameSlot/lastFrameSlot/referenceImageSlots 或 sourceVideoSlot + videoMode）。",
+      );
     }
     if (input.kind === "artifact_revision") {
-      const rev = getRevisionRow(db, input.artifactId, input.revisionId);
+      const rev = scope
+        ? db.prepare(`SELECT r.content_json FROM artifact_revisions r JOIN artifacts a ON a.id=r.artifact_id
+          WHERE r.artifact_id=? AND r.id=? AND a.owner_id=? AND a.conversation_id=?`)
+          .get(input.artifactId, input.revisionId, scope.ownerId, scope.conversationId) as { content_json: string } | undefined
+        : getRevisionRow(db, input.artifactId, input.revisionId);
       if (rev) {
         const content = JSON.parse(rev.content_json) as { format?: string };
         if (content.format === "media") {
-          throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_VIDEO_IMAGE_UNSUPPORTED_MESSAGE);
+          throw new AgentError(
+            "INVALID_INPUT",
+            "Flow 视频传入图片或源视频时必须显式指定对应输入槽（firstFrameSlot/lastFrameSlot/referenceImageSlots 或 sourceVideoSlot + videoMode）。",
+          );
         }
       }
     }
   }
   if (op.inputs.length !== 1) {
-    throw new AgentError("INVALID_INPUT", "Flow 视频操作必须仅包含一份文本或文稿提示词输入。");
+    throw new AgentError("INVALID_INPUT", "Flow 纯文本视频操作必须仅包含一份文本或文稿提示词输入。");
   }
+  return { prompt: readOperationPrompt(db, op.inputs, new Set(), scope) };
 }
 
 /**
@@ -752,7 +1072,9 @@ export function reboundFlowVideoParameters(
   if (previousProviderId === "flow-browser") {
     return { ...parameters, resolution };
   }
-  const hdMaxCredits = flowVideoHdMaxCredits(nextModel.modelId, parameters.durationSeconds);
+  const hdMaxCredits = flowVideoHdMaxCredits(nextModel.modelId, parameters.durationSeconds, {
+    sourceVideo: hasFlowSourceVideo(parameters),
+  });
   return {
     ...parameters,
     resolution,
@@ -763,16 +1085,17 @@ export function reboundFlowVideoParameters(
 export function buildFlowQuotePayload(
   db: AgentDatabase,
   op: Extract<OperationRequest | OperationSpec, { kind: "video" | "music" }>,
+  scope?: { ownerId: string; conversationId: string },
+  probes?: ReadonlyMap<string, RenderFileProbe>,
 ): FlowQuoteRequest {
   const requestedCount = op.parameters.outputCount ?? 1;
   if (op.kind === "video") {
-    assertFlowVideoTextOnly(db, op);
     const profile = flowVideoProfile(op.model.modelId, FLOW_VIDEO_BASE_URL);
     if (op.model.providerId !== "flow-browser" || !profile) {
       throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 视频型号未经核实，无法生成。");
     }
     flowVideoValidator(profile)(op);
-    const prompt = readOperationPrompt(db, op.inputs, new Set());
+    const resolved = assertFlowVideoMediaInputs(db, op, scope, probes);
     const parameters: Record<string, unknown> = {
       modelId: op.model.modelId,
       durationSeconds: op.parameters.durationSeconds,
@@ -782,13 +1105,33 @@ export function buildFlowQuotePayload(
       outputCount: requestedCount,
       // 仅当操作显式带有 hdMaxCredits 时写入并签入 inputDigest；旧请求缺省该字段时不写入、不新增高清扣点。
       ...(op.parameters.hdMaxCredits !== undefined ? { hdMaxCredits: op.parameters.hdMaxCredits } : {}),
+      // 仅当有图片或源视频时才写入新增参数；纯文本请求字段集合与旧协议完全一致。
+      ...(resolved.imageInputs ? { imageInputs: resolved.imageInputs } : {}),
+      ...(resolved.sourceVideo ? { videoMode: resolved.sourceVideo.mode, sourceVideoSha256: resolved.sourceVideo.blob.digest } : {}),
     };
-    return { channel: "flow_video", modelId: op.model.modelId, prompt, parameters, outputCount: requestedCount };
+    const payload: FlowQuoteRequest = {
+      channel: "flow_video",
+      modelId: op.model.modelId,
+      prompt: resolved.prompt,
+      parameters,
+      outputCount: requestedCount,
+    };
+    if (resolved.sourceVideo) {
+      // 预估 POST /tasks 元数据前缀 JSON 大小（含 attemptId/quoteId/maxCredits/unit 等定长字段约 512 字节余量）。
+      const estimatedMetaBytes = Buffer.byteLength(JSON.stringify(payload), "utf8") + 512;
+      if (estimatedMetaBytes > FLOW_MAX_UDS_METADATA_BYTES) {
+        throw new AgentError("INVALID_INPUT", "Flow 源视频提交元数据超过 256 KiB 上限，请精简提示词。");
+      }
+      if (estimatedMetaBytes + resolved.sourceVideo.blob.sizeBytes > FLOW_MAX_UDS_BODY_BYTES) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频提交总大小超过 64 MiB 上限。");
+      }
+    }
+    return payload;
   }
   if (op.inputs.length !== 1) {
     throw new AgentError("INVALID_INPUT", "Flow Music 操作必须仅包含一份文本或文稿提示词输入。");
   }
-  const prompt = readOperationPrompt(db, op.inputs, new Set());
+  const prompt = readOperationPrompt(db, op.inputs, new Set(), scope);
   const parameters: Record<string, unknown> = {
     modelId: op.model.modelId,
     format: op.parameters.format,
@@ -809,6 +1152,7 @@ export async function quoteFlowOperations(
   { inputSources, operations }: { inputSources: readonly ContentSourceInput[]; operations: readonly (OperationRequest | OperationSpec)[] },
   client: FlowBrowserClient | undefined,
   clock: AgentClock,
+  probes?: ReadonlyMap<string, RenderFileProbe>,
 ): Promise<Map<string, ExternalMembershipQuote>> {
   const quotes = new Map<string, ExternalMembershipQuote>();
   const flowOps = operations.filter(
@@ -817,7 +1161,11 @@ export async function quoteFlowOperations(
   );
   if (flowOps.length === 0) return quotes;
   for (const op of flowOps) {
-    if (op.kind === "video") assertFlowVideoTextOnly(db, op);
+    if (op.kind === "video") {
+      const profile = flowVideoProfile(op.model.modelId, FLOW_VIDEO_BASE_URL);
+      if (!profile) throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 视频型号未经核实，无法生成。");
+      flowVideoValidator(profile)(op);
+    }
   }
   if (!client) {
     throw new AgentError("CAPABILITY_UNAVAILABLE", "当前部署未接入北京云端 Flow 浏览器侧车，无法获取真实网页报价；未回退公开计费 API。");
@@ -832,7 +1180,23 @@ export async function quoteFlowOperations(
       }
     }
   }
-  const requests = flowOps.map(op => ({ id: op.operationId, payload: buildFlowQuotePayload(db, op) }));
+  const requests = flowOps.map(op => ({ id: op.operationId, payload: buildFlowQuotePayload(db, op, scope, probes) }));
+  // Frame 的侧车在 Flow 项目网格按提示词分词区分成片卡片：同提案里多条 flow_video 描述相同会导致首条扣分后后续无法区分结果，在首次核价前拦截。
+  const seenVideoPrompts = new Map<string, number>();
+  let videoIndex = 0;
+  for (const { payload } of requests) {
+    if (payload.channel !== "flow_video") continue;
+    videoIndex += 1;
+    const normalizedPrompt = payload.prompt.trim().split(/\s+/u).join(" ");
+    const priorIndex = seenVideoPrompts.get(normalizedPrompt);
+    if (priorIndex !== undefined) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `第 ${priorIndex} 镜和第 ${videoIndex} 镜的描述相同，Frame 在 Flow 里无法准确区分同名结果。请给每镜补上不同的动作或景别后再准备提案。`,
+      );
+    }
+    seenVideoPrompts.set(normalizedPrompt, videoIndex);
+  }
   for (const { id, payload } of requests) {
     quotes.set(id, await client.quote(payload, clock));
   }
@@ -875,7 +1239,51 @@ function isFlowCreditHdAuthorized(op: Extract<OperationSpec, { kind: "video" | "
   return op.kind === "video"
     && op.model.providerId === "flow-browser"
     && op.parameters.hdMaxCredits !== undefined
-    && flowVideoHdMaxCredits(op.model.modelId, op.parameters.durationSeconds) !== null;
+    && op.parameters.hdMaxCredits > 0
+    && flowVideoHdMaxCredits(op.model.modelId, op.parameters.durationSeconds, { sourceVideo: hasFlowSourceVideo(op.parameters) }) !== null;
+}
+
+function validateFlowVideoOutputDuration(
+  facts: VideoFileFacts,
+  op: Extract<OperationSpec, { kind: "video" }>,
+  sourceVideoDurationMs: number | null,
+): string | null {
+  const { durationSeconds, videoMode } = op.parameters;
+  if (!hasFlowSourceVideo(op.parameters)) {
+    const issue = durationMismatch(facts, durationSeconds);
+    if (issue) return issue;
+    // AAC 封装可比画面略长（真实 8 秒原片常见 8.043–8.2 秒），视频轨已由 durationMismatch 严格核对。
+    if (Math.abs(facts.durationMs - durationSeconds * 1000) > FLOW_EDIT_DURATION_TOLERANCE_MS) {
+      return `容器时长 ${facts.durationMs} ms 与冻结时长 ${durationSeconds} 秒不符。`;
+    }
+    return null;
+  }
+  const baseMs = sourceVideoDurationMs ?? durationSeconds * 1000;
+  if (videoMode === "edit") {
+    if (Math.abs(facts.videoDurationMs - baseMs) > FLOW_EDIT_DURATION_TOLERANCE_MS) {
+      return `编辑成片画面时长 ${(facts.videoDurationMs / 1000).toFixed(2)} 秒与源片实测时长 ${(baseMs / 1000).toFixed(2)} 秒不符（允许误差 ±${FLOW_EDIT_DURATION_TOLERANCE_MS} ms）。`;
+    }
+    if (Math.abs(facts.durationMs - baseMs) > FLOW_EDIT_DURATION_TOLERANCE_MS) {
+      return `编辑成片容器时长 ${(facts.durationMs / 1000).toFixed(2)} 秒与源片实测时长 ${(baseMs / 1000).toFixed(2)} 秒不符（允许误差 ±${FLOW_EDIT_DURATION_TOLERANCE_MS} ms）。`;
+    }
+    return null;
+  }
+  if (videoMode === "extend") {
+    if (facts.videoDurationMs <= baseMs + FLOW_EDIT_DURATION_TOLERANCE_MS) {
+      return `延伸成片画面时长 ${(facts.videoDurationMs / 1000).toFixed(2)} 秒未明显长于源片实测时长 ${(baseMs / 1000).toFixed(2)} 秒（须严格长于源片并超出 ${FLOW_EDIT_DURATION_TOLERANCE_MS} ms 容差）。`;
+    }
+    if (facts.durationMs <= baseMs + FLOW_EDIT_DURATION_TOLERANCE_MS) {
+      return `延伸成片容器时长 ${(facts.durationMs / 1000).toFixed(2)} 秒未明显长于源片实测时长 ${(baseMs / 1000).toFixed(2)} 秒。`;
+    }
+    if (facts.videoDurationMs > FLOW_EXTEND_MAX_OUTPUT_MS || facts.durationMs > FLOW_EXTEND_MAX_OUTPUT_MS) {
+      return `延伸成片时长（画面 ${(facts.videoDurationMs / 1000).toFixed(2)} 秒 / 容器 ${(facts.durationMs / 1000).toFixed(2)} 秒）超过 ${(FLOW_EXTEND_MAX_OUTPUT_MS / 1000).toFixed(2)} 秒上限。`;
+    }
+    if (Math.abs(facts.durationMs - facts.videoDurationMs) > FLOW_EDIT_DURATION_TOLERANCE_MS) {
+      return `延伸成片容器时长 ${(facts.durationMs / 1000).toFixed(2)} 秒与画面时长 ${(facts.videoDurationMs / 1000).toFixed(2)} 秒偏差过大。`;
+    }
+    return null;
+  }
+  return "Flow 源视频操作缺少有效的 videoMode（edit/extend）。";
 }
 
 function flowUsageFrom(
@@ -948,38 +1356,83 @@ export class FlowMediaPort implements MediaExecutionPort {
   }
 
   private async encodeVideoImages(
-    ownerId: string,
+    scope: { ownerId: string; conversationId: string },
     op: Extract<OperationSpec, { kind: "video" }>,
-    resolvedInputs: ExecutionInput["resolvedInputs"],
+    expectedInputs: readonly FlowQuoteImageInput[] | undefined,
   ): Promise<FlowTaskImageInput[] | undefined> {
     const slots = videoImageSlots(op.parameters);
     if (slots.length === 0) return undefined;
+    if (!expectedInputs || expectedInputs.length !== slots.length) {
+      throw new AgentError("INVALID_INPUT", "参考图清单与报价摘要不一致，未发起任务。");
+    }
     const images: FlowTaskImageInput[] = [];
-    for (const { slot, role } of slots) {
+    let totalRawBytes = 0;
+    for (const [idx, { slot, role }] of slots.entries()) {
       const ref = op.inputs[slot];
       if (!ref) throw new AgentError("INVALID_INPUT", "视频参考图输入槽缺失。");
-      let blobId: string | null = null;
-      if (ref.kind === "blob") blobId = ref.blobId;
-      else if (ref.kind === "artifact_revision") {
-        const rev = getRevisionRow(this.db, ref.artifactId, ref.revisionId);
-        const content = rev ? JSON.parse(rev.content_json) as { format?: string; blobId?: string } : null;
-        if (content?.format === "media" && content.blobId) blobId = content.blobId;
-      } else if (ref.kind === "operation_output") {
-        const hit = resolvedInputs.find(item => item.slot === slot);
-        if (hit) blobId = hit.blobId;
-      }
-      if (!blobId) throw new AgentError("INVALID_INPUT", "无法解析视频参考图媒体对象。");
-      const blob = this.blobs.get(ownerId, blobId);
+      const resolved = resolveFlowMediaBlob(this.db, ref, scope);
+      const blob = this.blobs.get(scope.ownerId, resolved.blobId);
       const file = this.blobs.filePath(blob.digest);
       const facts = await probeImageFile(file);
+      if (facts.mimeType !== blob.mime_type) {
+        throw new AgentError("INVALID_INPUT", "视频参考图实际解码格式与冻结版本不一致。");
+      }
       const bytes = await readFile(file);
+      totalRawBytes += bytes.byteLength;
+      if (totalRawBytes > FLOW_MAX_IMAGE_RAW_BYTES) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 参考图合计原始大小超过 40 MiB 上限，未发起任务。");
+      }
+      const actualSha = createHash("sha256").update(bytes).digest("hex");
+      const expected = expectedInputs[idx]!;
+      const wireRole: FlowTaskImageRole = role === "reference_image" ? "reference" : role;
+      if (actualSha !== blob.digest.toLowerCase() || actualSha !== expected.sha256 || wireRole !== expected.role) {
+        throw new AgentError("INVALID_INPUT", "视频参考图文件内容或顺序与冻结报价摘要不一致，未发起任务。");
+      }
       images.push({
-        role: role === "reference_image" ? "reference" : role,
+        role: wireRole,
         mimeType: facts.mimeType,
         dataBase64: bytes.toString("base64"),
       });
     }
     return images;
+  }
+
+  private async prepareSourceVideo(
+    scope: { ownerId: string; conversationId: string },
+    op: Extract<OperationSpec, { kind: "video" }>,
+    expectedSha256: string | undefined,
+  ): Promise<string | undefined> {
+    if (!hasFlowSourceVideo(op.parameters)) return undefined;
+    if (!expectedSha256 || !SHA256_RE.test(expectedSha256)) {
+      throw new AgentError("INVALID_INPUT", "冻结报价缺少有效的源视频摘要，未发起任务。");
+    }
+    const ref = op.inputs[0];
+    if (!ref) throw new AgentError("INVALID_INPUT", "源视频 0 号输入槽缺失。");
+    const resolved = resolveFlowMediaBlob(this.db, ref, scope);
+    const blob = this.blobs.get(scope.ownerId, resolved.blobId);
+    const file = this.blobs.filePath(blob.digest);
+    const facts = await probeVideoFile(file);
+    if (facts.mimeType !== "video/mp4") {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸当前仅支持 MP4 容器，未发起任务。");
+    }
+    if (Math.max(facts.videoDurationMs, facts.durationMs) > FLOW_MAX_SOURCE_VIDEO_MS) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频超过 15.1 秒上限，未发起任务。");
+    }
+    const expectedSeconds = flowSourceVideoSeconds(facts.videoDurationMs);
+    if (op.parameters.durationSeconds !== expectedSeconds) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `源视频实测时长（约 ${expectedSeconds} 秒）与冻结时长（${op.parameters.durationSeconds} 秒）不一致，未发起任务。`,
+      );
+    }
+    const prepared = await this.blobs.prepareFile(file);
+    if (prepared.sizeBytes <= 0 || prepared.sizeBytes >= FLOW_MAX_UDS_BODY_BYTES) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频文件大小超出有效范围，未发起任务。");
+    }
+    if (prepared.digest !== blob.digest.toLowerCase() || prepared.digest !== expectedSha256) {
+      throw new AgentError("INVALID_INPUT", "源视频文件 SHA-256 与冻结报价摘要不一致，未发起任务。");
+    }
+    return file;
   }
 
   private canRenewVideo(input: ExecutionInput, permit: SubmitPermit, expiresAt: string): boolean {
@@ -1053,17 +1506,20 @@ export class FlowMediaPort implements MediaExecutionPort {
 
     let quotePayload: FlowQuoteRequest;
     let images: FlowTaskImageInput[] | undefined;
+    let sourceVideoPath: string | undefined;
     try {
-      quotePayload = buildFlowQuotePayload(this.db, op);
+      const run = runRow(this.db, input.runId);
+      const scope = { ownerId: run.owner_id, conversationId: run.conversation_id };
+      quotePayload = buildFlowQuotePayload(this.db, op, scope);
       if (flowQuoteInputDigest(quotePayload) !== quote.inputDigest) {
         return this.preRefusal(input.attemptId, "冻结输入与报价摘要不一致；未提交任何请求。");
       }
       if (op.kind === "video") {
-        const run = runRow(this.db, input.runId);
-        images = await this.encodeVideoImages(run.owner_id, op, input.resolvedInputs);
+        images = await this.encodeVideoImages(scope, op, quotePayload.parameters.imageInputs as FlowQuoteImageInput[] | undefined);
+        sourceVideoPath = await this.prepareSourceVideo(scope, op, quotePayload.parameters.sourceVideoSha256 as string | undefined);
       }
     } catch (error) {
-      if (error instanceof AgentError || error instanceof InvalidImageFile) {
+      if (error instanceof AgentError || error instanceof InvalidImageFile || error instanceof InvalidVideoFile) {
         return this.preRefusal(input.attemptId, error.message);
       }
       throw error;
@@ -1080,6 +1536,7 @@ export class FlowMediaPort implements MediaExecutionPort {
       maxCredits: quote.maxCredits,
       unit: quote.unit,
       ...(images ? { images } : {}),
+      ...(sourceVideoPath ? { sourceVideoPath } : {}),
     });
 
     const expiresAt = op.kind === "video" ? quote.expiresAt : undefined;
@@ -1091,6 +1548,9 @@ export class FlowMediaPort implements MediaExecutionPort {
       try {
         reply = await createTask(quote.quoteId);
       } catch (error) {
+        if (error instanceof AgentError) {
+          return this.preRefusal(input.attemptId, error.message);
+        }
         // 侧车等锁后验价过期会在建账前回滚。带任务状态的驱动拒绝已落账，不能换报价重发。
         const expiredBeforeClaim = error instanceof FlowSidecarHttpError && error.stage === "submit" && error.status === 422
           && error.code === "QUOTE_EXPIRED" && error.notSubmitted === true && error.state === null;
@@ -1122,6 +1582,9 @@ export class FlowMediaPort implements MediaExecutionPort {
       try {
         reply = await createTask(fresh.quoteId);
       } catch (error) {
+        if (error instanceof AgentError) {
+          return this.preRefusal(input.attemptId, error.message);
+        }
         return this.submitError(input.attemptId, error);
       }
     }
@@ -1443,12 +1906,16 @@ export class FlowMediaPort implements MediaExecutionPort {
       let mimeType: "video/mp4" | "video/webm" | "audio/mpeg" | "audio/wav";
       let durationMs: number;
       let stripSound = false;
+      let sourceVideoDurationMs: number | null = null;
       let usageMediaFacts: { durationMs: number; width?: number; height?: number; resolution?: string };
 
       try {
         if (op.kind === "video") {
+          if (hasFlowSourceVideo(op.parameters)) {
+            sourceVideoDurationMs = await this.resolveSourceVideoDurationMs(query.runId, op);
+          }
           const facts = await probeVideoFile(downloaded.finalFile);
-          const { aspectRatio, resolution, durationSeconds } = op.parameters;
+          const { aspectRatio, resolution } = op.parameters;
           // 生成规格仍为原生 720p。仅 Omni 原任务可交付官方高清文件，编码尺寸和显示方向须同时匹配。
           const [landscapeWidth, landscapeHeight] = aspectRatio === "9:16" ? [facts.height, facts.width] : [facts.width, facts.height];
           const native = landscapeWidth === 1280 && landscapeHeight === 720;
@@ -1460,13 +1927,8 @@ export class FlowMediaPort implements MediaExecutionPort {
             return failNonCompliant(
               `输出尺寸或显示方向与冻结规格 ${resolution} ${aspectRatio} 不符（编码尺寸 ${facts.width}×${facts.height}）。`);
           }
-          const durationIssue = durationMismatch(facts, durationSeconds);
+          const durationIssue = validateFlowVideoOutputDuration(facts, op, sourceVideoDurationMs);
           if (durationIssue) return failNonCompliant(durationIssue);
-          // AAC 封装可比画面略长（真实 8 秒原片常见 8.043–8.2 秒），视频轨已由 durationMismatch 严格核对。
-          if (Math.abs(facts.durationMs - durationSeconds * 1000) > 250) {
-            return failNonCompliant(
-              `容器时长 ${facts.durationMs} ms 与冻结时长 ${durationSeconds} 秒不符。`);
-          }
           stripSound = op.parameters.audioMode === "none" && facts.hasAudio;
           if (op.parameters.audioMode === "native") {
             const audioIssue = audioModeMismatch(facts, "native");
@@ -1545,7 +2007,7 @@ export class FlowMediaPort implements MediaExecutionPort {
         }
         const audioIssue = audioModeMismatch(silent, "none");
         if (audioIssue) return failNonCompliant(audioIssue);
-        const durationIssue = durationMismatch(silent, op.parameters.durationSeconds);
+        const durationIssue = validateFlowVideoOutputDuration(silent, op, sourceVideoDurationMs);
         if (durationIssue) return failNonCompliant(durationIssue);
         if (silent.mimeType !== mimeType || silent.width !== usageMediaFacts.width || silent.height !== usageMediaFacts.height
             || (silent.displayWidth ?? silent.width) !== silent.width || (silent.displayHeight ?? silent.height) !== silent.height)
@@ -1553,6 +2015,40 @@ export class FlowMediaPort implements MediaExecutionPort {
         return commitOutput(await this.blobs.prepareFile(target), silent.durationMs);
       });
     });
+  }
+
+  private async resolveSourceVideoDurationMs(
+    runId: string,
+    op: Extract<OperationSpec, { kind: "video" }>,
+  ): Promise<number> {
+    const run = runRow(this.db, runId);
+    const scope = { ownerId: run.owner_id, conversationId: run.conversation_id };
+    const ref = op.inputs[0];
+    if (!ref) throw new InvalidVideoFile("冻结的源视频输入槽缺失，无法核对成片时长。");
+    const resolved = resolveFlowMediaBlob(this.db, ref, scope);
+    try {
+      const blob = this.blobs.get(scope.ownerId, resolved.blobId);
+      const facts = await probeVideoFile(this.blobs.filePath(blob.digest));
+      if (Math.max(facts.videoDurationMs, facts.durationMs) > FLOW_MAX_SOURCE_VIDEO_MS) {
+        throw new InvalidVideoFile("冻结的源视频超过 15.1 秒上限，无法核对成片时长。");
+      }
+      return facts.videoDurationMs;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      const missingFile = error instanceof AgentError || code === "ENOENT";
+      if (
+        missingFile
+        && resolved.durationMs !== null
+        && Number.isFinite(resolved.durationMs)
+        && resolved.durationMs > 0
+        && resolved.durationMs <= FLOW_MAX_SOURCE_VIDEO_MS
+      ) {
+        return resolved.durationMs;
+      }
+      if (error instanceof InvalidVideoFile) throw error;
+      if (missingFile) throw new InvalidVideoFile("无法核实源视频实际时长，不能验收编辑或延伸成品。");
+      throw error;
+    }
   }
 
   private preRefusal(attemptId: string, message: string): ExecutionObservation {

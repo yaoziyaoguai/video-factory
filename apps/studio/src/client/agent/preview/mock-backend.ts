@@ -154,7 +154,7 @@ const CONNECTION_MODEL_META = new Map<string, ConnectionCatalogMeta>([
       resolutions: ["720p"],
       aspectRatios: ["16:9", "9:16"],
       requiresFirstFrame: false,
-      supportsReferenceImages: false,
+      supportsReferenceImages: true,
       audioModes: ["none", "native"],
     },
     thinking: null,
@@ -1892,10 +1892,19 @@ function handleProposalRebind(proposalId: string, input: RebindProposal): RouteR
       if (!catalogEntry || catalogEntry.kind !== op.kind || catalogEntry.availability !== "configured") {
         return errorResult(409, "CAPABILITY_UNAVAILABLE", "所选模型在当前目录中不可用，请改选池内其他型号。");
       }
+      if (op.kind === "video" && (op.parameters.sourceVideoSlot !== undefined || op.parameters.videoMode !== undefined)
+        && catalogEntry.binding.providerId !== "flow-browser") {
+        return errorResult(400, "INVALID_INPUT", "源视频编辑或延伸仅 Google Flow 支持。");
+      }
       if (op.kind === "video" && catalogEntry.binding.providerId === "flow-browser"
         && (op.parameters.durationSeconds !== 15 || op.parameters.resolution.toLowerCase() !== "720p"
-          || op.parameters.firstFrameSlot !== undefined || op.parameters.lastFrameSlot !== undefined || op.parameters.referenceImageSlots?.length))
-        return errorResult(400, "INVALID_INPUT", "Flow 视频要求 15 秒、原生 720p 的纯文本镜头。");
+          || (op.parameters.referenceImageSlots?.length ?? 0) > 3
+          || (op.parameters.lastFrameSlot !== undefined && op.parameters.firstFrameSlot === undefined)
+          || (Boolean(op.parameters.referenceImageSlots?.length) && (op.parameters.firstFrameSlot !== undefined || op.parameters.lastFrameSlot !== undefined))
+          || ((op.parameters.sourceVideoSlot !== undefined || op.parameters.videoMode !== undefined)
+            && (op.parameters.firstFrameSlot !== undefined || op.parameters.lastFrameSlot !== undefined || Boolean(op.parameters.referenceImageSlots?.length))))) {
+        return errorResult(400, "INVALID_INPUT", "Flow 视频要求 15 秒、原生 720p，最多 3 张参考图或首尾帧（不混用），或单独 0 号槽源视频编辑/延伸。");
+      }
       if (op.kind === "video" && catalogEntry.binding.providerId === "colab" && (op.parameters.durationSeconds !== 5 || op.parameters.firstFrameSlot === undefined))
         return errorResult(400, "INVALID_INPUT", "Colab 需要固定 5 秒的首帧和提示词。");
       const updatedOp = quoteOperationForModel(op, catalogEntry.binding, change.voiceId);

@@ -11922,6 +11922,51 @@
     "valid": true
   },
   {
+    "name": "ToolEditVideo patch 独立视频按时间段换画面合法",
+    "schema": "ToolEditVideo",
+    "value": {
+      "action": "patch",
+      "workId": "work-1",
+      "sourceVideo": {
+        "artifactId": "art-mp4",
+        "revisionId": "rev-mp4"
+      },
+      "pictureReplacements": [
+        {
+          "startMs": 2000,
+          "endMs": 5000,
+          "source": {
+            "artifactId": "art-new",
+            "revisionId": "rev-new"
+          },
+          "preserveOriginalAudio": true
+        }
+      ]
+    },
+    "valid": true
+  },
+  {
+    "name": "ToolEditVideo patch 缺少 workId 单独传 sourceVideo 不合法",
+    "schema": "ToolEditVideo",
+    "value": {
+      "action": "patch",
+      "sourceVideo": {
+        "artifactId": "art-mp4",
+        "revisionId": "rev-mp4"
+      }
+    },
+    "valid": false
+  },
+  {
+    "name": "ToolEditVideo patch 缺少 baseRevisionId 单独传 runId 不合法",
+    "schema": "ToolEditVideo",
+    "value": {
+      "action": "patch",
+      "runId": "run-1"
+    },
+    "valid": false
+  },
+  {
     "name": "internal HTTP ArchiveConversationBody",
     "schema": "ArchiveConversationBody",
     "value": {},
@@ -12661,6 +12706,99 @@
     }
   },
   {
+    "name": "VideoParameters Flow 源视频编辑 edit + 0号槽合法",
+    "schema": "VideoParameters",
+    "valid": true,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "sourceVideoSlot": 0,
+      "videoMode": "edit"
+    }
+  },
+  {
+    "name": "VideoParameters Flow 源视频延伸 extend + 0号槽合法",
+    "schema": "VideoParameters",
+    "valid": true,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "9:16",
+      "resolution": "720p",
+      "audioMode": "native",
+      "sourceVideoSlot": 0,
+      "videoMode": "extend"
+    }
+  },
+  {
+    "name": "VideoParameters 缺少 videoMode 时单独 sourceVideoSlot 不合法",
+    "schema": "VideoParameters",
+    "valid": false,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "sourceVideoSlot": 0
+    }
+  },
+  {
+    "name": "VideoParameters 缺少 sourceVideoSlot 时单独 videoMode 不合法",
+    "schema": "VideoParameters",
+    "valid": false,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "videoMode": "edit"
+    }
+  },
+  {
+    "name": "VideoParameters 非 0 号 sourceVideoSlot 不合法",
+    "schema": "VideoParameters",
+    "valid": false,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "sourceVideoSlot": 1,
+      "videoMode": "edit"
+    }
+  },
+  {
+    "name": "VideoParameters 源视频与参考图混用不合法",
+    "schema": "VideoParameters",
+    "valid": false,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "sourceVideoSlot": 0,
+      "videoMode": "edit",
+      "referenceImageSlots": [
+        1
+      ]
+    }
+  },
+  {
+    "name": "VideoParameters 源视频与首帧混用不合法",
+    "schema": "VideoParameters",
+    "valid": false,
+    "value": {
+      "durationSeconds": 15,
+      "aspectRatio": "16:9",
+      "resolution": "720p",
+      "audioMode": "native",
+      "sourceVideoSlot": 0,
+      "videoMode": "extend",
+      "firstFrameSlot": 1
+    }
+  },
+  {
     "name": "Flow 视频按积分授权取回 1080p_credits 用量证据合法",
     "schema": "ProviderUsage",
     "valid": true,
@@ -12694,6 +12832,202 @@
       "creditsQuoted": null,
       "outputCount": 1,
       "downloadOption": "1080p_credits"
+    }
+  },
+  {
+    "name": "LibraryAssetPage 返回含多版本与未发布 attempt_output 的作品库素材页",
+    "schema": "LibraryAssetPage",
+    "valid": true,
+    "value": {
+      "items": [
+        {
+          "id": "art:art_flow_1",
+          "title": "海边日落原片",
+          "mediaKind": "video",
+          "sourceCategory": "flow",
+          "sourceLabel": "Google Flow",
+          "sourceDetail": "Google Flow · omni-flash-1.2 · 未定稿原片",
+          "conversationId": "conv_yesterday",
+          "conversationTitle": "昨天海边试片",
+          "createdAt": "2026-12-15T10:00:00.000Z",
+          "latestVersion": {
+            "ref": {
+              "kind": "artifact_revision",
+              "artifactId": "art_flow_1",
+              "revisionId": "rev_flow_2"
+            },
+            "versionLabel": "v2",
+            "revisionNumber": 2,
+            "blobId": "blob_flow_2",
+            "mimeType": "video/mp4",
+            "sizeBytes": 4200000,
+            "durationMs": 15000,
+            "createdAt": "2026-12-15T10:00:00.000Z",
+            "previewBlobId": null,
+            "firstFrameBlobId": null,
+            "sourceNote": "Google Flow · omni-flash-1.2 · 15秒",
+            "providerId": "flow-browser",
+            "modelId": "omni-flash-1.2",
+            "finalized": false,
+            "adopted": false,
+            "unreferencedAttempt": false
+          },
+          "versions": [
+            {
+              "ref": {
+                "kind": "artifact_revision",
+                "artifactId": "art_flow_1",
+                "revisionId": "rev_flow_2"
+              },
+              "versionLabel": "v2",
+              "revisionNumber": 2,
+              "blobId": "blob_flow_2",
+              "mimeType": "video/mp4",
+              "sizeBytes": 4200000,
+              "durationMs": 15000,
+              "createdAt": "2026-12-15T10:00:00.000Z",
+              "previewBlobId": null,
+              "firstFrameBlobId": null,
+              "sourceNote": "Google Flow · omni-flash-1.2 · 15秒",
+              "providerId": "flow-browser",
+              "modelId": "omni-flash-1.2",
+              "finalized": false,
+              "adopted": false,
+              "unreferencedAttempt": false
+            },
+            {
+              "ref": {
+                "kind": "attempt_output",
+                "runId": "run_flow_1",
+                "operationId": "shot_1",
+                "attemptId": "att_flow_1",
+                "blobId": "blob_flow_1"
+              },
+              "versionLabel": "尝试 #1",
+              "revisionNumber": null,
+              "blobId": "blob_flow_1",
+              "mimeType": "video/mp4",
+              "sizeBytes": 3900000,
+              "durationMs": 15000,
+              "createdAt": "2026-12-15T09:50:00.000Z",
+              "previewBlobId": null,
+              "firstFrameBlobId": null,
+              "sourceNote": "Google Flow · 尝试产出（未单独发布草稿）",
+              "providerId": "flow-browser",
+              "modelId": "omni-flash-1.2",
+              "finalized": false,
+              "adopted": false,
+              "unreferencedAttempt": true
+            }
+          ],
+          "provenance": []
+        }
+      ],
+      "nextCursor": null
+    }
+  },
+  {
+    "name": "LibrarySelection 支持独立作品库素材精确坐标",
+    "schema": "LibrarySelection",
+    "valid": true,
+    "value": {
+      "kind": "library_asset",
+      "ref": {
+        "kind": "attempt_output",
+        "runId": "run_flow_1",
+        "operationId": "shot_1",
+        "attemptId": "att_flow_1",
+        "blobId": "blob_flow_1"
+      }
+    }
+  },
+  {
+    "name": "LibrarySelection 禁止把 library_asset 与 sourceVideo 混写",
+    "schema": "LibrarySelection",
+    "valid": false,
+    "value": {
+      "kind": "library_asset",
+      "sourceVideo": {
+        "artifactId": "video_1",
+        "revisionId": "video_v1"
+      },
+      "ref": {
+        "kind": "artifact_revision",
+        "artifactId": "art_flow_1",
+        "revisionId": "rev_flow_2"
+      }
+    }
+  },
+  {
+    "name": "ToolListLibraryAssets 按关键词和日期查询可用素材元数据合法",
+    "schema": "ToolListLibraryAssets",
+    "valid": true,
+    "value": {
+      "query": "海边",
+      "mediaKind": "video",
+      "sourceCategory": "flow",
+      "dateRange": "yesterday",
+      "limit": 10
+    }
+  },
+  {
+    "name": "LibraryAssetSearchResult 仅返回只读元数据与确认提示合法",
+    "schema": "LibraryAssetSearchResult",
+    "valid": true,
+    "value": {
+      "items": [
+        {
+          "id": "art:art_flow_1",
+          "title": "海边日落原片",
+          "mediaKind": "video",
+          "sourceCategory": "flow",
+          "sourceLabel": "Google Flow",
+          "sourceDetail": "Google Flow · omni-flash-1.2 · 未定稿原片",
+          "conversationId": "conv_yesterday",
+          "conversationTitle": "昨天海边试片",
+          "inCurrentConversation": false,
+          "createdAt": "2026-12-15T10:00:00.000Z",
+          "versionCount": 1,
+          "latestVersion": {
+            "ref": {
+              "kind": "artifact_revision",
+              "artifactId": "art_flow_1",
+              "revisionId": "rev_flow_2"
+            },
+            "versionLabel": "v2",
+            "createdAt": "2026-12-15T10:00:00.000Z",
+            "durationMs": 15000,
+            "mimeType": "video/mp4",
+            "sourceNote": "Google Flow · omni-flash-1.2 · 15秒",
+            "finalized": false,
+            "adopted": false,
+            "unreferencedAttempt": false
+          },
+          "versions": [
+            {
+              "ref": {
+                "kind": "artifact_revision",
+                "artifactId": "art_flow_1",
+                "revisionId": "rev_flow_2"
+              },
+              "versionLabel": "v2",
+              "createdAt": "2026-12-15T10:00:00.000Z",
+              "durationMs": 15000,
+              "mimeType": "video/mp4",
+              "sourceNote": "Google Flow · omni-flash-1.2 · 15秒",
+              "finalized": false,
+              "adopted": false,
+              "unreferencedAttempt": false
+            }
+          ]
+        }
+      ],
+      "totalMatched": 1,
+      "appliedDateWindow": {
+        "from": "2026-12-15T00:00:00.000Z",
+        "to": "2026-12-15T23:59:59.999Z"
+      },
+      "reuseNote": "以上仅为只读元数据，不会自动加入本对话，也不代表允许外发画面。请先确认要复用的条目与版本，再通过输入框「作品库 → 素材」选入并发送。"
     }
   }
 ]

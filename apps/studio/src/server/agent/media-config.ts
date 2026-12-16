@@ -1,4 +1,11 @@
-import { validateVideoImages, videoImageFeatures } from "./video-image-inputs.js";
+import {
+  flowSourceVideoSeconds,
+  hasFlowSourceVideo,
+  resolvedFlowSourceDurationMs,
+  validateFlowSourceVideo,
+  validateVideoImages,
+  videoImageFeatures,
+} from "./video-image-inputs.js";
 import type { Bootstrap, ModelBinding } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
 import { renderSlotRole, validateRenderCanvas } from "./render-inputs.js";
@@ -73,7 +80,11 @@ export function rangedQuoteMinor(quote: RangedVideoQuoteConfig, durationSeconds:
 /** 参数校验（M2 参数化通道共用）：整数时长区间、画幅/分辨率等于冻结值、原声开关属于能力集合。 */
 export function validateRangedVideoParameters(capability: RangedVideoCapability, parameters: {
   durationSeconds: number; aspectRatio: string; resolution: string; audioMode: string; hdMaxCredits?: number;
+  sourceVideoSlot?: number; videoMode?: string;
 }, channelLabel: string, imageMode = false): void {
+  if (hasFlowSourceVideo(parameters as { sourceVideoSlot?: number; videoMode?: "edit" | "extend" })) {
+    throw new AgentError("CAPABILITY_UNAVAILABLE", `${channelLabel} 视频不支持源视频编辑或延伸，请改用支持源视频编辑/延伸的 Flow 型号。`);
+  }
   if (parameters.hdMaxCredits !== undefined) {
     throw new AgentError("INVALID_INPUT", `${channelLabel} 视频不支持 Flow 专属高清额外积分预算设置。`);
   }
@@ -227,6 +238,9 @@ export function arkVideoValidator(profile: ArkVideoProfile): NonNullable<QuoteCa
       validateRangedVideoParameters(profile.video, op.parameters, "Seedance", withImages);
       if (!withImages) requireSingleTextInput(op, inputs);
       return;
+    }
+    if (hasFlowSourceVideo(op.parameters)) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Seedance 视频不支持源视频编辑或延伸，请改用支持源视频编辑/延伸的 Flow 型号。");
     }
     if (canonicalJson(op.parameters) !== canonicalJson(profile.video)) {
       throw new AgentError("CAPABILITY_UNAVAILABLE", `视频参数与已核实的启用组合不一致（${profile.video.durationSeconds}s/${profile.video.resolution}/${profile.video.aspectRatio}/${profile.video.audioMode}）。`);
@@ -1036,11 +1050,21 @@ export const FLOW_MUSIC_BASE_URL = "https://www.flowmusic.app";
 
 /**
  * 已知 Flow 视频型号与冻结时长的官方 1080p 升频积分预算上限：
- * Omni 1.2 Flash 前 10 秒 0 点，超出部分每秒 1 点（15 秒=5，8 秒=0）；
+ * Omni 1.2 Flash 前 10 秒 0 点，超出部分每秒 1 点：
+ * - 普通文生/图生/首尾帧模式仅支持 15 秒（=5）与旧 8 秒（=0）；
+ * - 源视频 edit/extend 模式（options.sourceVideo=true）支持 1–15 整数秒（max(0, 秒-10)，如 10 秒=0、15 秒=5）；
  * 未知型号或其他时长返回 null，绝不猜测。
  */
-export function flowVideoHdMaxCredits(modelId: string, durationSeconds: number): number | null {
+export function flowVideoHdMaxCredits(
+  modelId: string,
+  durationSeconds: number,
+  options?: { sourceVideo?: boolean },
+): number | null {
   if (modelId !== "omni-flash-1.2") return null;
+  if (options?.sourceVideo) {
+    if (!Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > FLOW_VIDEO_CLIP_SECONDS) return null;
+    return Math.max(0, durationSeconds - FLOW_VIDEO_HD_FREE_SECONDS);
+  }
   if (durationSeconds !== FLOW_VIDEO_CLIP_SECONDS && durationSeconds !== 8) return null;
   return Math.max(0, durationSeconds - FLOW_VIDEO_HD_FREE_SECONDS);
 }
@@ -1151,18 +1175,35 @@ export function flowVideoValidator(profile: FlowVideoProfile): NonNullable<Quote
     if (op.kind !== "video") throw new AgentError("CAPABILITY_UNAVAILABLE", "该目录条目只支持 video 操作。");
     if (op.maxCreateAttempts !== 1) throw new AgentError("INVALID_INPUT", "Flow 视频通道每个操作只允许一次创建尝试。");
     const withImages = validateVideoImages(profile.modelId, op, inputs, context);
-    if (
-      op.inputs.some(ref => ref.kind === "blob" || ref.kind === "operation_output")
-      || inputs?.some(fact => fact.kind === "blob" || fact.kind === "operation_output" || (fact.kind === "artifact_revision" && fact.content.format === "media"))
-    ) {
-      throw new AgentError(
-        "CAPABILITY_UNAVAILABLE",
-        "Flow 视频通道当前仅支持纯文本生视频，暂不支持首尾帧或人物/场景参考图；已拒绝丢图降级，请改用支持参考图的视频型号。",
-      );
+    const withSourceVideo = validateFlowSourceVideo(op, inputs, context);
+    if (!withImages && !withSourceVideo) {
+      if (
+        op.inputs.some(ref => ref.kind === "blob" || ref.kind === "operation_output")
+        || inputs?.some(fact => fact.kind === "blob" || fact.kind === "operation_output" || (fact.kind === "artifact_revision" && fact.content.format === "media"))
+      ) {
+        throw new AgentError(
+          "INVALID_INPUT",
+          "Flow 视频传入图片或源视频时必须显式指定对应输入槽（firstFrameSlot/lastFrameSlot/referenceImageSlots 或 sourceVideoSlot + videoMode）。",
+        );
+      }
+      requireSingleTextInput(op, inputs);
     }
-    if (!withImages) requireSingleTextInput(op, inputs);
     const p = op.parameters;
-    if (p.durationSeconds !== FLOW_VIDEO_CLIP_SECONDS && p.durationSeconds !== 8) {
+    if (withSourceVideo) {
+      if (!Number.isInteger(p.durationSeconds) || p.durationSeconds < 1 || p.durationSeconds > FLOW_VIDEO_CLIP_SECONDS) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸的源片时长须为 1–15 整数秒（源视频不超过 15.1 秒）。");
+      }
+      const sourceMs = resolvedFlowSourceDurationMs(op, inputs, context);
+      if (sourceMs !== null) {
+        const expectedSeconds = flowSourceVideoSeconds(sourceMs);
+        if (p.durationSeconds !== expectedSeconds) {
+          throw new AgentError(
+            "INVALID_INPUT",
+            `Flow 源视频编辑或延伸的冻结时长须与实际源片时长一致（当前源片实测约 ${expectedSeconds} 秒，请使用 durationSeconds=${expectedSeconds}）。`,
+          );
+        }
+      }
+    } else if (p.durationSeconds !== FLOW_VIDEO_CLIP_SECONDS && p.durationSeconds !== 8) {
       throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 视频每镜生成 15 秒，兼容旧 8 秒规格。");
     }
     if (!profile.video.aspectRatios.includes(p.aspectRatio as "16:9" | "9:16")) {
@@ -1184,7 +1225,7 @@ export function flowVideoValidator(profile: FlowVideoProfile): NonNullable<Quote
       if (!Number.isInteger(p.hdMaxCredits) || p.hdMaxCredits < 0) {
         throw new AgentError("INVALID_INPUT", "Flow 视频高清额外积分预算须为非负整数。");
       }
-      const expectedHd = flowVideoHdMaxCredits(profile.modelId, p.durationSeconds);
+      const expectedHd = flowVideoHdMaxCredits(profile.modelId, p.durationSeconds, { sourceVideo: withSourceVideo });
       if (expectedHd === null) {
         throw new AgentError("CAPABILITY_UNAVAILABLE", "当前 Flow 视频型号或时长尚未核定官方 1080p 升频规则，不能设置高清额外积分预算。");
       }
@@ -1241,9 +1282,19 @@ export function flowMusicCatalogEntry(profile: FlowMusicProfile, binding: ModelB
 export function flowVideoModelView(profile: FlowVideoProfile, binding: ModelBinding, displayName: string): Bootstrap["models"][number] {
   return {
     binding, name: displayName, kind: "video",
-    features: ["云端浏览器", "文生视频", `${profile.video.durationSecondsMax}s`, "原生 720p", "优先官方 1080p（15s 最多另用 5 点）", "flow_video_credits"],
+    features: [
+      "云端浏览器",
+      "文生/图生视频",
+      "首尾帧",
+      "参考图(1–3张)",
+      "源视频编辑/延伸",
+      `${profile.video.durationSecondsMax}s`,
+      "原生 720p",
+      "优先官方 1080p（15s 最多另用 5 点）",
+      "flow_video_credits",
+    ],
     availability: "configured",
-    verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；准备提案时向真实官方页面实时核价（flow_video_credits），优先官方 1080p 预算与生成报价分开披露（15 秒最多另用 5 点，8 秒 0 点，原片保留在官方项目），不使用现金、4K 或公开付费 API（人民币 API 费用 ¥0.00）。",
+    verificationNote: "经本机受限 Unix Socket 绑定北京云端浏览器会话；支持纯文本、1–3 张参考图、首帧/首尾帧（不与参考图混用）以及单条不超过 15.1 秒已有 MP4 源视频编辑（edit）或延伸（extend，不与图片混用）。准备提案时向真实官方页面实时核价（flow_video_credits），优先官方 1080p 预算与生成报价分开披露（前 10 秒 0 点，超出每秒 1 点：15 秒最多另用 5 点，10 秒及以下 0 点，原片保留在官方项目），不使用现金、4K 或公开付费 API（人民币 API 费用 ¥0.00）。",
     isDefault: false,
     costSummary: "实时页面报价 + 优先 1080p 额外预算分开核算（flow_video_credits · 人民币 API ¥0.00）",
     externalUnit: "flow_video_credits",
@@ -1253,8 +1304,7 @@ export function flowVideoModelView(profile: FlowVideoProfile, binding: ModelBind
       resolutions: [...profile.video.resolutions] as [string, ...string[]],
       aspectRatios: [...profile.video.aspectRatios] as ["16:9" | "9:16" | "1:1", ...("16:9" | "9:16" | "1:1")[]],
       requiresFirstFrame: false,
-      // flow_browser_ui.py 提交阶段尚不支持实名参考图/首尾帧槽位上传，如实标 false 避免前端误放行。
-      supportsReferenceImages: false,
+      supportsReferenceImages: true,
       audioModes: [...profile.video.audioModes] as ["none" | "native", ...("none" | "native")[]],
     },
   };

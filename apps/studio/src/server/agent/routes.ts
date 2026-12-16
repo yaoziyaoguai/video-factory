@@ -259,6 +259,28 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     return service.listLibraryVideos(requireOwner(request), query.cursor, query.limit);
   });
 
+  app.get("/library/assets", async request => {
+    const page = pageQuery(request);
+    const raw = request.query as { q?: string; kind?: string; source?: string };
+    const q = typeof raw.q === "string" && raw.q.trim() ? raw.q.trim() : undefined;
+    if (q && q.length > 120) throw new AgentError("INVALID_INPUT", "检索关键词不能超过 120 个字符。");
+    const kind = raw.kind === undefined || raw.kind === "" ? undefined : raw.kind;
+    if (kind !== undefined && kind !== "video" && kind !== "audio" && kind !== "image") {
+      throw new AgentError("INVALID_INPUT", "素材类型筛选只支持 video、audio 或 image。");
+    }
+    const source = raw.source === undefined || raw.source === "" ? undefined : raw.source;
+    if (source !== undefined && source !== "flow" && source !== "colab" && source !== "generated" && source !== "upload" && source !== "stock") {
+      throw new AgentError("INVALID_INPUT", "素材来源筛选只支持 flow、colab、generated、upload 或 stock。");
+    }
+    return service.listLibraryAssets(requireOwner(request), {
+      q,
+      kind,
+      source,
+      cursor: page.cursor,
+      limit: page.limit,
+    });
+  });
+
   app.patch("/conversations/:conversationId", async (request, reply) => {
     const params = request.params as { conversationId: string };
     return reply.send(service.renameConversation(requireOwner(request), params.conversationId, body(request)));

@@ -7,7 +7,9 @@ import {
 } from "../../shared/agent/edit-presentation.js";
 import type { EditService } from "./edit-service.js";
 import type { ToolEditVideo, EditJob } from "../../shared/agent/generated/contracts.js";
-import { videoImageSlots } from "./video-image-inputs.js";
+import { captureVideoFrameSnapshot, type CaptureVideoFrameInput, type CaptureVideoFrameResult } from "./director/frame-snapshot.js";
+import { readRunContinuityDetail, type RunContinuityDetail } from "./director/run-continuity.js";
+import { FLOW_MAX_SOURCE_VIDEO_MS, flowSourceVideoSeconds, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { projectMimeForExtension } from "../../shared/agent/project-files.js";
 import { VIDEO_TOPIC_CHARTS } from "../../shared/agent/video-topics.js";
 import { formatDimensionNote, type ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -27,6 +29,7 @@ import type {
   ProductionIntent, Proposal, Target, ToolConfirmReview, ToolDelivery, ToolImportMaterial, ToolPrepareProposal,
   ToolReadArtifact, ToolReadMaterialBatch, ToolReadProposal, ToolReadRun, ToolReadWork, ToolRecordWorkFeedback,
   ToolReadTrends, ToolSearchMaterials, ToolStartWork, ToolListProduction, ProductionIndexPage, Run, TrendReadResult,
+  ToolListLibraryAssets, LibraryAssetSearchResult,
   TrendSnapshot, FeedbackReceipt, Work, ToolPublishProject, ToolRenderProject, LocalCreationReceipt,
   CreativeProjectContent, ProjectFile, FileContent,
   ToolDubFree, DubFreeResult, SpeechBoundary, DubbedSpeechMeta,
@@ -44,7 +47,7 @@ import { extractVideoFrames, probeAudioFile, probeRenderInputs, probeVideoFile, 
 import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
 import { hasExplicitFlowEditInstruction } from "./flow-edit-intent.js";
 import { isRenderWaitingForConfirmation } from "./render-wait-intent.js";
-import { alignFlowOriginals, expandFlowVideo, flowOriginalPlan, matchFlowOriginals } from "./flow-video-plan.js";
+import { alignFlowOriginals, expandFlowVideo, flowOriginalPlan, matchFlowOriginals, type ExpandFlowVideoOptions } from "./flow-video-plan.js";
 import { captureEdgeTtsConfig, captureNewsNowConfig, captureStockConfigs, FREE_SERVICE_LABELS, readFreeServiceSettings } from "./free-service-settings.js";
 import { insertEvent } from "./event-log.js";
 import { importMaterial, persistSearchBatch, readMaterialBatch } from "./material-store.js";
@@ -60,6 +63,7 @@ import { NewsNowClient } from "./newsnow-client.js";
 import { StockClient, type StockCandidateInput } from "./stock-providers.js";
 import { StockKindUnsupportedError, StockUnavailableError } from "./stock-http.js";
 import { getScopedProposal, getScopedRunRow, listProductionIndex } from "./production-index.js";
+import { searchLibraryAssetMetadata } from "./library-assets.js";
 import { operationsFor, specFor, toRun, runSegments, type RunRow } from "./production-store.js";
 import { getMessageRow, getRequestRow, nextSeq, saveAssistantMessage, type RequestRow } from "./conversation-store.js";
 import {
@@ -105,8 +109,9 @@ const noopCrashPoint: CrashPointHook = () => {};
 export function expandToolIntent(
   intent: import("../../shared/agent/generated/contracts.js").ToolProductionIntent,
   catalog: QuoteCatalog,
+  options?: ExpandFlowVideoOptions,
 ): ProductionIntent {
-  const planned = expandFlowVideo(intent);
+  const planned = expandFlowVideo(intent, options);
   return {
     ...planned,
     operations: planned.operations.map((op): OperationRequest => {
@@ -119,6 +124,58 @@ export function expandToolIntent(
       return { ...op, maxCreateAttempts: attempts };
     }) as [OperationRequest, ...OperationRequest[]],
   };
+}
+
+// Flow 源视频编辑/延伸在展开前按本地实测时长（ffprobe 视频轨时长）解析源片整数秒（1..15），
+// 防止模型误报 15s 或把延伸预期时长填成源片时长导致报价与高清预算偏差。
+function resolveFlowSourceSecondsMap(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  spec: import("../../shared/agent/generated/contracts.js").ToolProductionIntent,
+  probes: ReadonlyMap<string, RenderFileProbe>,
+): Map<string, number> {
+  const result = new Map<string, number>();
+  for (const op of spec.operations) {
+    if (op.kind !== "video" || op.model.providerId !== "flow-browser" || !hasFlowSourceVideo(op.parameters)) continue;
+    if (op.parameters.sourceVideoSlot !== 0 || (op.parameters.videoMode !== "edit" && op.parameters.videoMode !== "extend")) continue;
+    const ref = op.inputs[0];
+    if (!ref) continue;
+    let blobId: string | undefined;
+    if (ref.kind === "blob") {
+      const row = db.prepare(`SELECT id FROM production_blobs
+        WHERE id = ? AND digest = ? AND owner_id = ? AND conversation_id = ? AND purged_at IS NULL`)
+        .get(ref.blobId, ref.digest, scope.ownerId, scope.conversationId) as { id: string } | undefined;
+      blobId = row?.id;
+    } else if (ref.kind === "artifact_revision") {
+      const rev = db.prepare(`SELECT r.content_json, r.digest FROM artifact_revisions r JOIN artifacts a ON a.id = r.artifact_id
+        WHERE r.artifact_id = ? AND r.id = ? AND a.owner_id = ? AND a.conversation_id = ?`)
+        .get(ref.artifactId, ref.revisionId, scope.ownerId, scope.conversationId) as { content_json: string; digest: string } | undefined;
+      if (rev && rev.digest === ref.digest) {
+        const parsed = JSON.parse(rev.content_json) as { format?: string; blobId?: string };
+        if (parsed.format === "media" && parsed.blobId) {
+          const row = db.prepare(`SELECT b.id FROM production_blobs b
+            WHERE b.id = ? AND b.owner_id = ? AND b.purged_at IS NULL
+              AND (b.conversation_id = ? OR EXISTS (SELECT 1 FROM revision_blob_links l WHERE l.revision_id = ? AND l.blob_id = b.id))`)
+            .get(parsed.blobId, scope.ownerId, scope.conversationId, ref.revisionId) as { id: string } | undefined;
+          blobId = row?.id;
+        }
+      }
+    }
+    if (!blobId) continue;
+    const probe = probes.get(blobId);
+    if (!probe) continue;
+    if (!probe.ok || probe.kind !== "video") {
+      throw new AgentToolError("INVALID_INPUT", "源视频无法解码或不是有效的 MP4 文件。");
+    }
+    if (probe.mimeType && probe.mimeType !== "video/mp4") {
+      throw new AgentToolError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸当前仅支持已存在的 MP4（video/mp4）视频，不支持该格式。");
+    }
+    if (Math.max(probe.videoDurationMs, probe.durationMs) > FLOW_MAX_SOURCE_VIDEO_MS) {
+      throw new AgentToolError("CAPABILITY_UNAVAILABLE", "Flow 源视频编辑或延伸当前仅支持不超过 15.1 秒的单条 MP4 视频。");
+    }
+    result.set(op.operationId, flowSourceVideoSeconds(probe.videoDurationMs));
+  }
+  return result;
 }
 
 function requestContext(context: {
@@ -184,6 +241,156 @@ export function resolveTrustedSubtitleReference(db: AgentDatabase, context: Requ
   return extractExplicitSubtitleReference(source.text);
 }
 
+// 隐私/本地/禁读约束：分全局禁止外发/本地限定与按媒体类型禁读（如“只看字幕、不要看画面”）。
+const GLOBAL_MEDIA_RESTRICTED =
+  /(?:不(?:要|想|许|能|愿|希望)|(?:请)?勿|别|拒绝|禁止)[^。！？!?\n，,；;]{0,12}(?:外发|上传|发送|发[给到]?|传[给到]?|交[给到]?|提供给|云端|模型|出站)|(?:仅|只(?:要|在|能)?|留?在|请?在)本地|本地(?:粗剪|处理|查看|看看|剪辑)|不出站|禁止(?:读|看|抽帧)/u;
+const VIDEO_MEDIA_RESTRICTED =
+  /(?:不(?:要|想|许|能)|(?:请)?勿|别)[^。！？!?\n，,；;]{0,6}(?:(?:看|读)(?!\s*(?:字幕|文案|脚本|文字|台词))|抽帧)|(?:只|仅)(?:查看|看一下|看看|读取|读出|核对|检查|看|读)[^。！？!?\n，,；;]{0,8}(?:字幕|文案|脚本|文字|台词)/u;
+const SUBTITLE_MEDIA_RESTRICTED =
+  /(?:不(?:要|想|许|能)|(?:请)?勿|别)[^。！？!?\n，,；;]{0,6}(?:看|读)[^。！？!?\n，,；;]{0,6}字幕|(?:只|仅)(?:查看|看一下|看看|读取|核对|检查|看|读)[^。！？!?\n，,；;]{0,8}(?:画面|帧)/u;
+
+const NUM_SRC = String.raw`\d+(?:\.\d+)?`;
+const SEC_UNIT_SRC = String.raw`(?:毫秒|秒钟?|ms(?![A-Za-z0-9_])|s(?![A-Za-z0-9_]))`;
+const TIME_UNIT_SRC = String.raw`(?:毫秒|秒钟?|分钟?|ms(?![A-Za-z0-9_])|s(?![A-Za-z0-9_]))`;
+const TIMECODE_SRC = String.raw`\d{1,2}\s*[:：]\s*[0-5]\d(?:\s*[:：]\s*[0-5]\d)?(?:\.\d+)?`;
+const LIST_SEP_SRC = String.raw`\s*(?:[、,，/]|和|与|及)\s*`;
+const TIME_LIST_SRC = String.raw`(?:第\s*(${NUM_SRC}(?:${LIST_SEP_SRC}第?\s*${NUM_SRC})*)|(${NUM_SRC}(?:${LIST_SEP_SRC}${NUM_SRC})*))`;
+const MEDIA_NOUN_SRC = String.raw`(?:短?视频|样片|成片|原片|短片|片子|片段|镜头|素材|video(?![A-Za-z0-9_])|clip(?![A-Za-z0-9_]))`;
+
+// 标准画幅比例先剥离：1 位右值（16:9/4:3/1:1 等）与电影小数比不可能与 MM:SS 混淆；
+// 2 位右值（9:16 等无前导零）仅在比例/媒体语境或非时刻语境按画幅处理，时刻语境仍按时间码保守约束。
+const UNAMBIGUOUS_ASPECT_RATIO =
+  /(?<![\d:：])(?:(?:2\.35|2\.39|2\.40?|1\.85)\s*[:：]\s*1|16\s*[:：]\s*9|4\s*[:：]\s*3|3\s*[:：]\s*4|1\s*[:：]\s*1|21\s*[:：]\s*9|3\s*[:：]\s*2|2\s*[:：]\s*3|4\s*[:：]\s*5|5\s*[:：]\s*4|18\s*[:：]\s*9)(?!\s*[:：]|\d)/gu;
+const TWO_DIGIT_ASPECT_RATIO =
+  /(?<![\d:：])(?:9\s*[:：]\s*(?:16|18|21)|16\s*[:：]\s*10|10\s*[:：]\s*16)(?!\s*[:：]|\d)/gu;
+const RATIO_BEFORE_CONTEXT = /(?:比例|画幅|宽高比|横屏|竖屏|宽屏|尺寸|格式|aspect|ratio)\s*(?:为|是|[:：])?\s*$/iu;
+const RATIO_AFTER_CONTEXT = new RegExp(
+  String.raw`^\s*(?:的\s*)?(?:(?:${NUM_SRC}\s*${TIME_UNIT_SRC}\s*(?:长|左右)?\s*(?:的\s*)?)?(?:(?:横屏|竖屏|方屏|高清|无声|原声|完整|整条|测试|参考|粗剪|混剪|合成|新|旧)\s*)*(?:比例|画幅|宽高比|横屏|竖屏|宽屏|${MEDIA_NOUN_SRC}))`,
+  "iu",
+);
+const TIME_BEFORE_CONTEXT = /(?:第|在|从|到|至|查看|看一下|看看|读取|核对|检查|帮我看|抽(?:一下)?帧?|t\s*=|@)\s*$/iu;
+const TIME_AFTER_CONTEXT = /^\s*(?:处|时|那?一?帧|的?\s*(?:画面|帧)|[-–—~～]|到|至)/u;
+
+// 明确时长描述先剥离并保留媒体名词，避免“90秒视频”“15秒样片”“时长90秒”误当采样时刻。
+const EXPLICIT_DURATION_LABEL = new RegExp(
+  String.raw`(?:总?时长|总长|片长|全长|视频长度|长度)\s*(?:为|是|约|大约|大概|[:：])?\s*(?:${TIMECODE_SRC}|\d+\s*分(?:钟)?\s*${NUM_SRC}\s*秒钟?|${NUM_SRC}\s*${TIME_UNIT_SRC})(?!\s*(?:处|时|那?一?帧|的?\s*(?:画面|帧)))`,
+  "giu",
+);
+const MEDIA_DURATION_PREFIX = new RegExp(
+  String.raw`(?<!\d)(?:\d+\s*分(?:钟)?\s*${NUM_SRC}\s*秒钟?|${NUM_SRC}\s*(?:分钟?|秒钟?|s(?![A-Za-z0-9_])))\s*(?:长|左右)?\s*(?:的\s*)?(?:(?:横屏|竖屏|方屏|高清|无声|原声|完整|整条|测试|参考|粗剪|混剪|合成|新|旧)\s*)*(${MEDIA_NOUN_SRC})`,
+  "giu",
+);
+const NON_DURATION_BEFORE = /(?:第|在|从|到|至|前|后|最后|开头|结尾|开始|结束|每隔?|[-–—~～])\s*$/u;
+
+// 区间、相对窗口、模糊时刻、中文数字/序数时刻与非秒帧号：保守标记歧义，绝不放开全片抽帧。
+const AMBIGUOUS_TIME_EXPR = new RegExp(
+  [
+    String.raw`(?<!\d)${NUM_SRC}\s*${TIME_UNIT_SRC}?\s*(?:[-–—~～]|到|至)\s*第?\s*${NUM_SRC}\s*${TIME_UNIT_SRC}`,
+    String.raw`(?<!\d)\d{1,2}\s*[:：]\s*\d{1,2}(?:\s*[:：]\s*\d{1,2})?(?:\.\d+)?\s*(?:[-–—~～]|到|至)\s*\d{1,2}\s*[:：]\s*\d{1,2}(?:\s*[:：]\s*\d{1,2})?(?:\.\d+)?`,
+    String.raw`(?:前|后|最后|开头|结尾|末尾|每隔?|大约|大概|约)\s*第?\s*(?:${NUM_SRC}\s*${TIME_UNIT_SRC}|${TIMECODE_SRC})`,
+    String.raw`(?<!\d)(?:${NUM_SRC}\s*${TIME_UNIT_SRC}|${TIMECODE_SRC})\s*(?:左右|前后|附近|以后|之后|之前|以前|以内|以上)`,
+    String.raw`(?:第\s*)?[零〇一二两三四五六七八九十百千半几]+\s*(?:毫秒|秒钟?|分钟?)`,
+    String.raw`第\s*(?:${NUM_SRC}|[零〇一二两三四五六七八九十百千]+)\s*帧`,
+  ].join("|"),
+  "iu",
+);
+const TIMECODE_MATCH = /(?<![\d:：])(\d{1,2})[:：]([0-5]\d)(?:[:：]([0-5]\d))?(?:\.(\d{1,3}))?(?![\d:：])/gu;
+const MIN_SEC_MATCH = new RegExp(String.raw`(?<!\d)第?\s*(\d+)\s*分(?:钟)?\s*(${NUM_SRC})\s*秒钟?`, "gu");
+const MIN_LIST_MATCH = new RegExp(String.raw`(?<!\d)${TIME_LIST_SRC}\s*分钟`, "gu");
+const SEC_LIST_MATCH = new RegExp(String.raw`(?<!\d)${TIME_LIST_SRC}\s*(${SEC_UNIT_SRC})`, "giu");
+const TRAILING_BARE_TIME_LIST = new RegExp(String.raw`__TIME__${LIST_SEP_SRC}第?\s*\d`, "u");
+const INDEX_LABEL_BEFORE = /(?:镜头|分镜|片段|版本|场|景|幕|v)\s*$/iu;
+
+export interface MediaReadGateAssessment {
+  restricted: boolean;
+  requested: boolean;
+  allowedTimesMs: number[];
+  ambiguousTime: boolean;
+}
+
+/** 评估本轮用户消息对视频帧/字幕读取的授权与精确采样时刻约束；时长与画幅比例不视作采样时刻，区间或歧义表达保守拒绝。 */
+export function assessMediaReadGate(text: string, format: "video" | "subtitles"): MediaReadGateAssessment {
+  const restricted = GLOBAL_MEDIA_RESTRICTED.test(text)
+    || (format === "video" ? VIDEO_MEDIA_RESTRICTED.test(text) : SUBTITLE_MEDIA_RESTRICTED.test(text));
+  let cleaned = text
+    .replace(UNAMBIGUOUS_ASPECT_RATIO, " ")
+    .replace(TWO_DIGIT_ASPECT_RATIO, (match, offset: number, full: string) => {
+      const before = full.slice(Math.max(0, offset - 16), offset);
+      const after = full.slice(offset + match.length, offset + match.length + 16);
+      if (TIME_AFTER_CONTEXT.test(after)) return match;
+      if (RATIO_BEFORE_CONTEXT.test(before) || RATIO_AFTER_CONTEXT.test(after)) return " ";
+      if (TIME_BEFORE_CONTEXT.test(before)) return match;
+      return " ";
+    })
+    .replace(EXPLICIT_DURATION_LABEL, " ")
+    .replace(MEDIA_DURATION_PREFIX, (match, mediaNoun: string, offset: number, full: string) => {
+      const before = full.slice(Math.max(0, offset - 12), offset);
+      if (NON_DURATION_BEFORE.test(before)) return match;
+      return ` ${mediaNoun}`;
+    });
+
+  const ambiguousRange = AMBIGUOUS_TIME_EXPR.test(cleaned);
+  const times = new Set<number>();
+  const addList = (list: string, scaleMs: number): void => {
+    for (const part of list.matchAll(/\d+(?:\.\d+)?/gu)) {
+      times.add(Math.round(Number(part[0]) * scaleMs));
+    }
+  };
+  if (!ambiguousRange) {
+    cleaned = cleaned.replace(TIMECODE_MATCH, (_m, a: string, b: string, c?: string, frac?: string) => {
+      const sec = c !== undefined ? Number(a) * 3600 + Number(b) * 60 + Number(c) : Number(a) * 60 + Number(b);
+      times.add(sec * 1000 + (frac ? Math.round(Number(`0.${frac}`) * 1000) : 0));
+      return " __TIME__ ";
+    });
+  }
+  const hasStrayColon = /\d\s*[:：]\s*\d/u.test(cleaned);
+  let ambiguousList = false;
+  if (!ambiguousRange && !hasStrayColon) {
+    cleaned = cleaned
+      .replace(MIN_SEC_MATCH, (_m, m: string, s: string) => {
+        times.add(Math.round((Number(m) * 60 + Number(s)) * 1000));
+        return " __TIME__ ";
+      })
+      .replace(MIN_LIST_MATCH, (match, ordList?: string, bareList?: string, offset?: number, full?: string) => {
+        if (!ordList && bareList && offset !== undefined && full && INDEX_LABEL_BEFORE.test(full.slice(Math.max(0, offset - 8), offset))) {
+          ambiguousList = true;
+          return match;
+        }
+        addList((ordList ?? bareList)!, 60_000);
+        return " __TIME__ ";
+      })
+      .replace(SEC_LIST_MATCH, (match, ordList: string | undefined, bareList: string | undefined, unit: string, offset: number, full: string) => {
+        const scale = /^(?:ms|毫秒)$/iu.test(unit) ? 1 : 1000;
+        if (!ordList && bareList && INDEX_LABEL_BEFORE.test(full.slice(Math.max(0, offset - 8), offset))) {
+          ambiguousList = true;
+          return match;
+        }
+        addList((ordList ?? bareList)!, scale);
+        return " __TIME__ ";
+      });
+  }
+
+  const hasTrailingBareList = TRAILING_BARE_TIME_LIST.test(cleaned);
+  const ambiguousTime = ambiguousRange || hasStrayColon || hasTrailingBareList || ambiguousList;
+  const explicitTimeClause = times.size > 0
+    ? cleaned.match(/(?:查看|看一下|看看|读取|核对|检查|帮我看)[^。！？!?\n，,；;]{0,10}__TIME__[^。！？!?\n，,；;]*/u)?.[0]
+    : undefined;
+  const explicitTimeRequestsVideo = Boolean(
+    explicitTimeClause && (
+      /(?:画面|帧|短?视频|镜头|片段|样片|成片|原片)/u.test(explicitTimeClause)
+      || !/(?:字幕|文案|脚本|台词|配音|音频|旁白|文字)/u.test(explicitTimeClause)
+    ),
+  );
+  const requested = format === "subtitles"
+    ? /(?:查看|读取|读出|看一下|看下|看看|核对|检查|读一下|帮我看|(?:只|仅)(?:看|读))[^。！？!?\n，,；;]{0,12}字幕/u.test(cleaned)
+    : /^(?:请查看|读这个素材)[。！]?$/u.test(text.trim())
+      || /抽(?:一下|几)?帧/u.test(text)
+      || /(?:查看|看一下|看看|读取|核对|检查|帮我看)[^。！？!?\n，,；;]{0,18}(?:画面|帧|短?视频|镜头|片段|样片|成片|原片)(?!\s*的?\s*(?:字幕|文案|脚本|台词|配音|音频|旁白|文字))/u.test(cleaned)
+      || explicitTimeRequestsVideo;
+
+  return { restricted, requested, allowedTimesMs: [...times], ambiguousTime };
+}
+
 export class BusinessTools implements PiBusinessTools {
   constructor(
     private readonly db: AgentDatabase,
@@ -223,20 +430,15 @@ export class BusinessTools implements PiBusinessTools {
       if (content.format === "subtitles" || (content.format === "media" && content.mimeType.startsWith("video/"))) {
         const message = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
         const text = message?.text ?? "";
-        const restricted = /不(?:要|许|能)?(?:外发|上传|发送|读|看)|禁止|仅本地|本地粗剪|不出站|别(?:发|看|读|传)|只(?:要|在)?本地|不要.*(?:模型|看|读)/u.test(text);
-        const requested = content.format === "subtitles"
-          ? /(?:查看|读取|读出|看一下|核对|检查|读一下|帮我看).{0,8}字幕/u.test(text)
-          : /^(?:请查看|读这个素材)[。！]?$|(?:查看|看一下|看看|读取|核对|检查|帮我看).{0,10}(?:画面|帧|视频|镜头|片段)|抽帧/u.test(text.trim());
+        const gate = assessMediaReadGate(text, content.format === "subtitles" ? "subtitles" : "video");
         const selected = message?.library_selections_json && /改编|只读/u.test(text)
           && (JSON.parse(message.references_json) as { artifacts: {artifactId:string;revisionId:string}[] }).artifacts.some(ref =>
             ref.artifactId === input.artifactId && ref.revisionId === input.revisionId);
-        if (message?.conversation_id !== context.conversationId || message.role !== "user" || restricted || (!requested && !selected)) {
+        if (message?.conversation_id !== context.conversationId || message.role !== "user" || gate.restricted || (!gate.requested && !selected)) {
           throw new AgentError("INVALID_INPUT", "本轮未明确要求读取该视频画面或字幕，请留在本地剪辑。按目标精选需在建议卡确认范围。");
         }
-        const times = [...text.matchAll(/(\d+(?:\.\d+)?)\s*(毫秒|秒|ms|s\b)/giu)]
-          .map(([, n, unit]) => Math.round(Number(n) * (/^(?:ms|毫秒)$/iu.test(unit!) ? 1 : 1000)));
-        if ((times.length && (content.format === "subtitles" || !input.frameTimesMs?.length ||
-            input.frameTimesMs.some(time => !times.includes(time)))) || /\d[:：]\d/u.test(text)) {
+        if (gate.ambiguousTime || (gate.allowedTimesMs.length > 0 && (content.format === "subtitles" || !input.frameTimesMs?.length ||
+            input.frameTimesMs.some(time => !gate.allowedTimesMs.includes(time))))) {
           throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间，请按秒指定单帧。");
         }
       }
@@ -265,10 +467,34 @@ export class BusinessTools implements PiBusinessTools {
     return toRun(this.db, row);
   }
 
+  readRunContinuity(context: RequestContext, runId: string): RunContinuityDetail {
+    return readRunContinuityDetail(this.db, this.blobs, context.actorId, runId);
+  }
+
+  async captureVideoFrame(context: RequestContext, input: CaptureVideoFrameInput, signal?: AbortSignal): Promise<CaptureVideoFrameResult> {
+    this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "capture_video_frame");
+    if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地媒体存储未装配，无法截取视频静态帧。");
+    return captureVideoFrameSnapshot(this.db, this.blobs, this.clock, context, input, signal);
+  }
+
   async listProduction(context: RequestContext, input: ToolListProduction): Promise<ProductionIndexPage> {
     this.requireRunningRequest(context);
     assertContinuationToolAllowed(this.db, context.requestId, "list_production");
     return listProductionIndex(this.db, context.conversationId, input);
+  }
+
+  async listLibraryAssets(context: RequestContext, input: ToolListLibraryAssets): Promise<LibraryAssetSearchResult> {
+    this.requireRunningRequest(context);
+    assertContinuationToolAllowed(this.db, context.requestId, "list_library_assets");
+    return searchLibraryAssetMetadata(
+      this.db,
+      this.blobs,
+      context.actorId,
+      context.conversationId,
+      this.clock(),
+      input,
+    );
   }
 
   async searchMaterials(context: RequestContext, input: ToolSearchMaterials, signal?: AbortSignal): Promise<MaterialSearchResult> {
@@ -606,16 +832,29 @@ export class BusinessTools implements PiBusinessTools {
     const catalog = this.catalog();
     const scope = { ownerId: context.actorId, conversationId: context.conversationId };
     assertPreExpandDirectorGuards(this.db, scope, context.actionSourceMessageId, input.spec, catalog);
-    const intent = bindReviewedVideoImages(this.db, scope, expandToolIntent(input.spec, catalog));
+    const hasFlowSourceOp = input.spec.operations.some(
+      op => op.kind === "video" && op.model.providerId === "flow-browser" && hasFlowSourceVideo(op.parameters),
+    );
+    let probes: Map<string, RenderFileProbe> | undefined;
+    let sourceVideoSecondsByOpId: Map<string, number> | undefined;
+    if (hasFlowSourceOp) {
+      if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
+      probes = await probeRenderInputs(this.db, this.blobs, scope, input.spec);
+      sourceVideoSecondsByOpId = resolveFlowSourceSecondsMap(this.db, scope, input.spec, probes);
+    }
+    const intent = bindReviewedVideoImages(
+      this.db,
+      scope,
+      expandToolIntent(input.spec, catalog, sourceVideoSecondsByOpId ? { sourceVideoSecondsByOpId } : undefined),
+    );
     const enabledFreeKinds = [...new Set(this.stockClient().enabledServices().flatMap(service => service.kinds))];
     const directorGuard = assertPostBindDirectorGuards(this.db, scope, context.actionSourceMessageId, intent, enabledFreeKinds);
-    let probes: Map<string, RenderFileProbe> | undefined;
-    if (intent.operations.some(op => op.kind === "video" && videoImageSlots(op.parameters).length) || catalog[RENDER_CATALOG_KEY]?.probeRenderInputs || catalog[NARRATED_CATALOG_KEY]?.probeRenderInputs
-      || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs || catalog[MIXED_CATALOG_KEY]?.probeRenderInputs) {
+    if (!probes && (intent.operations.some(op => op.kind === "video" && (videoImageSlots(op.parameters).length > 0 || hasFlowSourceVideo(op.parameters))) || catalog[RENDER_CATALOG_KEY]?.probeRenderInputs || catalog[NARRATED_CATALOG_KEY]?.probeRenderInputs
+      || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs || catalog[MIXED_CATALOG_KEY]?.probeRenderInputs)) {
       if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
-      probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, intent);
+      probes = await probeRenderInputs(this.db, this.blobs, scope, intent);
     }
-    const flowQuotes = await quoteFlowOperations(this.db, { ownerId: context.actorId, conversationId: context.conversationId }, intent, this.flowClient, this.clock);
+    const flowQuotes = await quoteFlowOperations(this.db, scope, intent, this.flowClient, this.clock, probes);
 
     const apply = this.db.transaction((): Proposal => {
       const request = this.requireRunningRequest(context);
@@ -877,15 +1116,27 @@ export class BusinessTools implements PiBusinessTools {
       const batch = originals.length === 1 ? originals[0] : undefined;
       return !!batch && !!matchFlowOriginals(project, activeContinuation ? "按原目标" : request.text, batch.plan, operationsFor(this.db, batch.run.id));
     }) : input.action === "patch" ? (() => {
-      // patch 替换画面若引用 Flow 原片，同样先受 Flow 原片权限校验，不能借旧委托改原片。
-      const replacementRevisions = (input.pictureReplacements ?? []).map(item => item.source.revisionId);
-      if (replacementRevisions.length > 0) {
-        this.requireFlowEditAuthorization(request, replacementRevisions);
+      // patch 替换画面或独立源视频若引用 Flow 原片，同样先受 Flow 原片权限校验，不能借旧委托改原片。
+      const flowCheckRevisions = [
+        ...(input.sourceVideo ? [input.sourceVideo.revisionId] : []),
+        ...(input.pictureReplacements ?? []).map(item => item.source.revisionId),
+      ];
+      if (flowCheckRevisions.length > 0) {
+        this.requireFlowEditAuthorization(request, flowCheckRevisions);
       }
       return patchEdit(this.db, this.blobs!, scope, input);
     })() : recutEdit(this.db, this.blobs, scope, input);
-    const parent = input.action === "recut" || input.action === "patch" ? input.runId : undefined;
+    const parent = input.action === "recut" || (input.action === "patch" && input.runId) ? input.runId : undefined;
     const receipt = await this.renderProject(context, intent, parent);
+    if (input.action === "patch" && input.sourceVideo) {
+      return {
+        runId: receipt.run.id,
+        state: receipt.run.state,
+        standaloneSource: true,
+        hasEditableProject: false,
+        note: "该视频为独立视频文件（无原始分镜工程与底稿），已保留原文件与来源并在选定时间段替换画面；未宣称找回原始分镜底稿。",
+      };
+    }
     return { runId: receipt.run.id, state: receipt.run.state };
   }
 
@@ -1297,9 +1548,10 @@ export function buildAgentTools(
     })()
     : null;
 
-  // 同一批工具共享字段说明去重集：相同字段说明在首次出现的工具内完整保留，后续工具不重复抄写同一说明。
+  // 同一批工具共享字段说明去重集：相同字段说明在首次出现的工具内完整保留，后续工具不重复抄写同一说明；
+  // 各工具已有 ToolDefinition.description，注册参数 Schema 时不再重复抄写顶层根对象 description。
   const sharedDescriptions = new Set<string>();
-  const schemaOf = (defName: string) => inlineSchema(defName, sharedDescriptions);
+  const schemaOf = (defName: string) => inlineSchema(defName, sharedDescriptions, { stripRootDescription: true });
 
   const readArtifact: ToolDefinition = {
     name: "read_artifact",
@@ -1349,10 +1601,9 @@ export function buildAgentTools(
   const prepareProduction: ToolDefinition = {
     name: "prepare_production",
     label: "准备制作提案",
-    description: "用户明确委托付费制作或新配音后创建待确认提案（含服务端报价与有效期），不能自签授权。纯本地合成/混音/code_project 走 render_project；含付费媒体的整批一次提案（可内联 ordered_concat/narrated_concat/timed_narrated_concat/mixed_concat）。"
-      + "模型取自 frame-current-state.mediaModels；点名通道（如 Flow/Colab/MiniMax/Edge）传精确 binding 与 modelSource=\"user_named\"，未启用时如实说明不暗换。render 为本地合成（model:null）。"
-      + 'Flow 视频禁与 render 同批：单 video + 单 text，原生 720p、outputCount=1，durationSeconds 填目标总秒数（1–120，默认 15，每 15 秒一镜，新提案自动附带 hdMaxCredits 优先取官方 1080p，15s=5/8s=0），普通请求用 purpose="draft" 先交原片。最终输出为视频必带非空 workId 与 outputTarget；正式整片（purpose="production"）另须带已认可 reviewInputs（confirmationId）。'
-      + "独立配音全文放方案 narrationText 且 speech 原文逐字一致；换台词先交新方案。明确替换旧报价传 replacesProposal；新版本先 read_run/read_proposal 复用未变素材，不重生成未改动段落。详见 flow-video 与 multi-source-director 技能。",
+    description: "用户明确委托付费制作或新配音后创建待确认提案（含报价与有效期）。纯本地合成/混音/code_project 走 render_project。"
+      + "模型取自 frame-current-state.mediaModels；点名通道传精确 binding 与 modelSource=\"user_named\"，未启用如实说明不暗换。render 为本地合成（model:null）。"
+      + 'Flow 视频禁与 render 同批：支持纯文、1–3 张参考图、首帧/首尾帧（不与参考图混用）或单条 <=15.1s 源视频 edit/extend（sourceVideoSlot=0 + videoMode，不与图混用）。默认 outputCount=1；仅用户明确要求“单镜生成 2/3/4 个版本”时填 outputCount=2..4 拆为独立 x1 候选（不与长分镜混用）。最终为视频须带 workId 与 outputTarget；正式整片须带已认可 reviewInputs。详见 flow-video、video-generation 与 multi-source-director 技能。',
     parameters: schemaOf("ToolPrepareProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -1381,10 +1632,10 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑现有素材（Flow 原片须另发明确剪辑/合并/后期修改指令，或处于明确完整成片委托的 activeContinuation 内执行 direct；用户本轮要求先确认/暂不出片时禁调 direct/patch/recut，精确剪辑先在对话报切点等确认，勿改走 suggest）。先 read_run/read_proposal 核准修订与可用时长，剪点超界不擅改。"
-      + "direct：按 clips 区间新建剪辑草稿（可配 music/musicGain/subtitles/audioMix/dataCards），保留原片。"
-      + "patch：局部修改成片，传 runId + baseRevisionId（恢复旧版另传 restoreRunId/restoreRevisionId）；pictureReplacements 按 1 基 shotIndex、segmentId 或 startMs+endMs 换画保声音（preserveOriginalAudio 默认保原声），并支持改/去 music、originalGain、segmentGains、narrationGain、audioMix、subtitles、dataCards；不借旧委托改原片。"
-      + "recut：在成片时间轴 keep 内裁切。suggest：需取舍时先给建议等确认（短剧/实拍/保对白用 highlights，口播/校对字幕用 speech）。read 仅返回公开元数据，歧义先列候选供选；revise 提交完整 order/locked；找回未入选原素材指引工作台“回到原片调整”。",
+    description: "剪辑现有素材（Flow 原片须另发明确剪辑/合并/后期修改指令，或处于明确完整成片委托的 activeContinuation 内执行 direct；用户要求先确认/暂不出片时禁调 direct/patch/recut）。先 read_run/read_proposal 核准修订与时长。"
+      + "direct：按 clips 区间新建剪辑草稿，保留原片。"
+      + "patch：已有混剪成片传 runId + baseRevisionId（按 1 基 shotIndex/segmentId/startMs+endMs 换画保原声，可调 music/音量/audioMix/subtitles/dataCards 或 restore）；独立上传 MP4（无工程底稿）传 workId + sourceVideo，仅按 startMs+endMs 换画保原声并保留原文件，绝不宣称找回底稿。"
+      + "recut：在成片时间轴 keep 内裁切。suggest：需取舍时先给建议等确认。read/revise 维护选段版本。",
     parameters: schemaOf("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
@@ -1411,7 +1662,7 @@ export function buildAgentTools(
     name: "read_proposal",
     label: "读取制作提案",
     description: "读取当前会话指定提案的完整范围（操作、输入修订绑定、顺序、报价与有效期）。回答制作状态或费用前先用它核对事实。",
-    parameters: inlineSchema("ToolReadProposal"),
+    parameters: schemaOf("ToolReadProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const proposal = await tools.readProposal(context, args as ToolReadProposal);
@@ -1425,13 +1676,14 @@ export function buildAgentTools(
   const readRun: ToolDefinition = {
     name: "read_run",
     label: "读取制作运行",
-    description: "读取当前会话指定制作运行的完整事实：状态、失败原因（issue）、输入/输出修订、按播放顺序的片段（segments：每段对应方案/内容段落、媒体与执行状态）与费用口径（finance）。不要猜测失败、费用或片段事实，先读它。",
-    parameters: inlineSchema("ToolReadRun"),
+    description: "读取当前会话指定制作运行的完整事实：状态、失败原因（issue）、输入/输出修订、分段与费用（finance），以及每项输出的实测分辨率/时长、可局部修改时间线（镜号/segmentId/时码/原素材/配音/音乐/字幕/字卡）与核验边界。汇报或接续修改前先读它。",
+    parameters: schemaOf("ToolReadRun"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const run = await tools.readRun(context, args as ToolReadRun);
+      const continuity = tools instanceof BusinessTools ? tools.readRunContinuity(context, run.id) : undefined;
       return {
-        content: [{ type: "text" as const, text: JSON.stringify(run) }],
+        content: [{ type: "text" as const, text: JSON.stringify(continuity ? { ...run, continuity } : run) }],
         details: { runId: run.id },
       };
     },
@@ -1441,7 +1693,7 @@ export function buildAgentTools(
     name: "list_production",
     label: "列出制作索引",
     description: "分页列出当前会话的制作对象（kind=proposals 或 runs，默认每页 10 条）。用 nextCursor 翻页发现更早对象，再用 read_proposal / read_run 读取详情。",
-    parameters: inlineSchema("ToolListProduction"),
+    parameters: schemaOf("ToolListProduction"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const page = await tools.listProduction(context, args as ToolListProduction);
@@ -1452,11 +1704,26 @@ export function buildAgentTools(
     },
   };
 
+  const listLibraryAssets: ToolDefinition = {
+    name: "list_library_assets",
+    label: "查找作品库素材",
+    description: "只读检索当前账号作品库「素材」媒体元数据（支持关键词、类型、来源与日期筛选，含未定稿或未采用的生成原片与上传素材）。只返回纯文本元数据，不含画面或文件字节，不授予外发权限也不自动加入本对话；确认复用后引导用户从「作品库 → 素材」选入发送。",
+    parameters: schemaOf("ToolListLibraryAssets"),
+    async execute(toolCallId, args) {
+      const context = requireContext(holder, toolCallId);
+      const result = await tools.listLibraryAssets(context, (args ?? {}) as ToolListLibraryAssets);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(result) }],
+        details: { count: result.items.length, totalMatched: result.totalMatched },
+      };
+    },
+  };
+
   const searchMaterials: ToolDefinition = {
     name: "search_materials",
     label: "搜索免费素材",
     description: "搜索已启用来源的图片/视频/音乐（kind=image|video|audio，limit 1-10）。省略 provider 时图/视默认 Pexels、音乐默认首个已启用曲源；指定来源不暗换。候选按批次存库，跨轮用 read_material_batch 读原批次；为正式视频找素材带 workId。不冒称已听过音频。",
-    parameters: inlineSchema("ToolSearchMaterials"),
+    parameters: schemaOf("ToolSearchMaterials"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       const input = args as ToolSearchMaterials;
@@ -1472,7 +1739,7 @@ export function buildAgentTools(
     name: "read_material_batch",
     label: "读取素材批次",
     description: "按 batchId 读回当前会话某次搜索的完整候选（原查询、时间与原始顺序，空结果也可读）。用户说“第二个”时要先读原批次再选，不要取最近一次搜索的第二个。",
-    parameters: inlineSchema("ToolReadMaterialBatch"),
+    parameters: schemaOf("ToolReadMaterialBatch"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const batch = await tools.readMaterialBatch(context, args as ToolReadMaterialBatch);
@@ -1487,7 +1754,7 @@ export function buildAgentTools(
     name: "start_work",
     label: "开始视频创作",
     description: "用户明确要做一条视频时建立创作事项（标题由内容概括）；同时采用已有独立脚本或原文时传 adoptContent 一步建事项并记认可。普通聊天、热点或单独写脚本不调用。",
-    parameters: inlineSchema("ToolStartWork"),
+    parameters: schemaOf("ToolStartWork"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const work = await tools.startWork(context, args as ToolStartWork);
@@ -1502,7 +1769,7 @@ export function buildAgentTools(
     name: "read_work",
     label: "读取视频创作状态",
     description: "读取视频创作的审阅组、当前稿/已认可对象（confirmationId 与 action）、关联运行与意见。默认只读；切换本回合原生工具服务的作品时传 activate: true。",
-    parameters: inlineSchema("ToolReadWork"),
+    parameters: schemaOf("ToolReadWork"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const input = args as ToolReadWork;
@@ -1534,7 +1801,7 @@ export function buildAgentTools(
     name: "record_work_feedback",
     label: "记录稿件意见",
     description: "将用户本轮对某稿件/成片/片段（read_run 的 runId+segmentId）的具体修改意见关联到准确修订（内容为聊天原文时传 workId 且 artifactId/baseRevisionId 传 null），不改原稿，仅作下一版依据。",
-    parameters: inlineSchema("ToolRecordWorkFeedback"),
+    parameters: schemaOf("ToolRecordWorkFeedback"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const receipt = await tools.recordWorkFeedback(context, args as ToolRecordWorkFeedback);
@@ -1546,7 +1813,7 @@ export function buildAgentTools(
     name: "read_trends",
     label: "查看平台榜单",
     description: `找短视频选题时读已配置的 NewsNow 榜单：${Object.entries(VIDEO_TOPIC_CHARTS).map(([id, label]) => label + "=" + id).join("、")}。用户指定平台时传相应 sourceIds；省略时读全部已配置来源。保留榜单时间、标题与原链接。找热门配乐才用 musicChart：douyin-music 给曲名搜索页，tiktok-sounds 给 Kabo 公开前五与原声页；两榜分别读取，均不授予音频使用许可。limit 1–20。`,
-    parameters: inlineSchema("ToolReadTrends"),
+    parameters: schemaOf("ToolReadTrends"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       const result = await tools.readTrends(context, args as ToolReadTrends, signal);
@@ -1561,7 +1828,7 @@ export function buildAgentTools(
     name: "import_material",
     label: "采用候选素材",
     description: "采用本会话原批次的准确 candidateId 并登记真实来源（重复采用复用原文件；为视频采用带 workId，不代表认可或授权）。FreeToUse 仅限个人 UGC（usage=personal_social_ugc），商业/未知用途先问清；下载失败如实报告。",
-    parameters: inlineSchema("ToolImportMaterial"),
+    parameters: schemaOf("ToolImportMaterial"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       const result = await tools.importMaterial(context, args as ToolImportMaterial, signal);
@@ -1576,7 +1843,7 @@ export function buildAgentTools(
     name: "create_subtitles",
     label: "生成字幕",
     description: "从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可（系统会自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本）。生成后请引导用户按工作台真实按钮操作：可点「校对字幕」修改保存，再点「认可 vN」，认可后点「继续下一步」继续合成；界面不存在「确认并继续」按钮。",
-    parameters: inlineSchema("ToolCreateSubtitles"),
+    parameters: schemaOf("ToolCreateSubtitles"),
     async execute(toolCallId, args, signal) {
       const result = await tools.createSubtitles(requireContext(holder, toolCallId), args as ToolCreateSubtitles, signal);
       const nextStep = `请引导用户在工作台按需点「校对字幕」修改并保存，再点「认可 v${result.revisionNumber}」（校对保存后按新版本号点「认可 vN」），认可后点「继续下一步」继续合成；勿编造「确认并继续」按钮。`;
@@ -1587,7 +1854,7 @@ export function buildAgentTools(
     name: "dub_free",
     label: "免费配音",
     description: "仅无统一确认池的离线环境直调 Edge 免费配音；常规创作请用 prepare_production 提交 kind=speech（含 edge-tts），由用户确认后生成 MP3、词级边界与字幕。",
-    parameters: inlineSchema("ToolDubFree"),
+    parameters: schemaOf("ToolDubFree"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       const result = await tools.dubFree(context, args as ToolDubFree, signal);
@@ -1651,8 +1918,32 @@ export function buildAgentTools(
     },
   };
 
-  return [readArtifact, deliverArtifacts, prepareProduction, publishProject, renderProject, editVideo, readProposal, readRun, listProduction,
-    searchMaterials, readMaterialBatch, readTrends, importMaterial, dubFree, createSubtitles, startWork, readWork, confirmReview, recordWorkFeedback, updateWorkMemory,
+  const captureVideoFrame: ToolDefinition = {
+    name: "capture_video_frame",
+    label: "截取视频静态帧",
+    description: "仅在用户明确要求截取本会话视频指定时刻（或首/尾帧）保存为图片素材时调用：本地 ffmpeg 截 PNG 存为可引用修订（不外发给模型），可供后续参考图或首尾帧使用。",
+    parameters: Type.Object({
+      artifactId: Type.String({ minLength: 1, maxLength: 64 }),
+      revisionId: Type.String({ minLength: 1, maxLength: 64 }),
+      timeMs: Type.Integer({ minimum: 0, maximum: 86_400_000 }),
+      title: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+      workId: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 64 }), Type.Null()])),
+    }),
+    async execute(toolCallId, args, signal) {
+      const context = requireContext(holder, toolCallId);
+      if (!(tools instanceof BusinessTools)) {
+        throw new AgentToolError("CAPABILITY_UNAVAILABLE", "当前工具层未启用本地视频截帧。");
+      }
+      const snapshot = await tools.captureVideoFrame(context, args as CaptureVideoFrameInput, signal);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
+        details: { artifactId: snapshot.artifactId, revisionId: snapshot.revisionId, blobId: snapshot.blobId, outboundSent: false },
+      };
+    },
+  };
+
+  return [readArtifact, deliverArtifacts, prepareProduction, publishProject, renderProject, editVideo, readProposal, readRun, listProduction, listLibraryAssets,
+    searchMaterials, readMaterialBatch, readTrends, importMaterial, dubFree, createSubtitles, startWork, readWork, confirmReview, recordWorkFeedback, updateWorkMemory, captureVideoFrame,
     ...(readSkillFile ? [readSkillFile] : [])];
 }
 
@@ -1664,16 +1955,21 @@ function requireContext(holder: { current: ActiveRequestContext | null }, toolCa
 
 // 把契约 $defs 内联为独立 JSON Schema（供 TypeBox 参数声明），避免第二份 DTO。
 // 只解析契约内部的 #/$defs/... 引用；出现外部引用或循环直接报错。
-export function inlineSchema(defName: string, descriptions: Set<string> = new Set<string>()): TSchema {
+export function inlineSchema(
+  defName: string,
+  descriptions: Set<string> = new Set<string>(),
+  options: { stripRootDescription?: boolean } = {},
+): TSchema {
   const defs = (contractsSchema as { $defs: Record<string, unknown> }).$defs;
   if (!defs[defName]) throw new Error(`契约中没有 ${defName}`);
-  // 统计同一工具内契约原生命名 $ref 的出现次数；在大型工具里出现 >=2 次且体量非微小的命名定义
-  // 保留在工具局部 $defs 中，100% 保持原契约严格校验与 Ajv/Gemini 兼容，避免重复内联触发首轮误压缩。
-  const refCounts = new Map<string, number>();
-  const countRefs = (node: unknown, stack: readonly string[]): void => {
+  // 发现本工具可达的全部契约原生命名 $ref，按实际输出体积做不动点裁剪：
+  // 只有抽取到工具局部 $defs 后严格节省序列化字符（含 ToolDelivery 等多分支大工具）才保留 $ref，
+  // 避免单次传递引用或短定义被误抽反增上下文体积；校验语义与 Ajv/Gemini 净化 100% 等价。
+  const referenced = new Set<string>();
+  const discoverRefs = (node: unknown, stack: readonly string[]): void => {
     if (node === null || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) countRefs(item, stack);
+      for (const item of node) discoverRefs(item, stack);
       return;
     }
     const ref = (node as Record<string, unknown>).$ref;
@@ -1684,60 +1980,75 @@ export function inlineSchema(defName: string, descriptions: Set<string> = new Se
       if (stack.includes(name)) throw new Error(`契约定义循环引用：${name}`);
       const target = defs[name];
       if (!target) throw new Error(`契约缺少定义：${name}`);
-      refCounts.set(name, (refCounts.get(name) ?? 0) + 1);
-      countRefs(target, [...stack, name]);
+      referenced.add(name);
+      discoverRefs(target, [...stack, name]);
       return;
     }
-    for (const value of Object.values(node as Record<string, unknown>)) countRefs(value, stack);
+    for (const value of Object.values(node as Record<string, unknown>)) discoverRefs(value, stack);
   };
-  countRefs(defs[defName], [defName]);
+  discoverRefs(defs[defName], [defName]);
 
-  const shared = new Map<string, unknown>();
-  const compact = [
-    "ToolDelivery", "ToolPrepareProposal", "ToolRenderProject", "ToolEditVideo",
-    "ToolConfirmReview", "ToolPublishProject",
-  ].includes(defName);
-  const resolve = (node: unknown, stack: readonly string[], field = defName): unknown => {
-    if (typeof node === "string") return node;
-    if (Array.isArray(node)) return node.map(item => resolve(item, stack, field));
-    if (node === null || typeof node !== "object") return node;
-    const record = node as Record<string, unknown>;
-    const ref = record.$ref;
-    if (typeof ref === "string") {
-      const match = /^#\/\$defs\/([A-Za-z0-9_]+)$/.exec(ref);
-      if (!match) throw new Error(`契约中出现不支持的引用：${ref}`);
-      const name = match[1];
-      if (!name || stack.includes(name)) throw new Error(`契约定义循环引用：${name}`);
-      const target = defs[name] as Record<string, unknown> | undefined;
-      if (!target) throw new Error(`契约缺少定义：${name}`);
-      const shouldShare = compact && (
-        name === "Id"
-        || name === "RevisionRef"
-        || (defName === "ToolPrepareProposal" && name === "InputRef")
-        || (defName !== "ToolDelivery" && (refCounts.get(name) ?? 0) >= 2 && JSON.stringify(target).length >= 36)
-      );
-      if (shouldShare) {
-        if (!shared.has(name)) {
-          const resolvedTarget = resolve(target, [...stack, name], field);
-          shared.set(name, resolvedTarget);
+  const build = (allowShare: ReadonlySet<string>, seenDescriptions: Set<string>) => {
+    const shared = new Map<string, unknown>();
+    const refUses = new Map<string, number>();
+    const resolve = (node: unknown, stack: readonly string[], field = defName, isRoot = false): unknown => {
+      if (typeof node === "string") return node;
+      if (Array.isArray(node)) return node.map(item => resolve(item, stack, field, false));
+      if (node === null || typeof node !== "object") return node;
+      const record = node as Record<string, unknown>;
+      const ref = record.$ref;
+      if (typeof ref === "string") {
+        const match = /^#\/\$defs\/([A-Za-z0-9_]+)$/.exec(ref);
+        if (!match) throw new Error(`契约中出现不支持的引用：${ref}`);
+        const name = match[1];
+        if (!name || stack.includes(name)) throw new Error(`契约定义循环引用：${name}`);
+        const target = defs[name] as Record<string, unknown> | undefined;
+        if (!target) throw new Error(`契约缺少定义：${name}`);
+        if (allowShare.has(name)) {
+          refUses.set(name, (refUses.get(name) ?? 0) + 1);
+          if (!shared.has(name)) {
+            shared.set(name, resolve(target, [...stack, name], field, false));
+          }
+          return { $ref: ref };
         }
-        return { $ref: ref };
+        return resolve(target, [...stack, name], field, false);
       }
-      return resolve(target, [...stack, name], field);
-    }
-    const result: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(record)) {
-      // const 和同型枚举已经精确限定标量类型，联合内联无需再付一份 type 的提示词成本。
-      if (key==="type" && typeof value==="string" && (typeof record.const===value || (Array.isArray(record.enum) && record.enum.length>0 && record.enum.every(v=>typeof v===value)))) continue;
-      if (key === "description" && typeof value === "string") {
-        const identity = JSON.stringify([field, value]);
-        if (descriptions.has(identity)) continue;
-        descriptions.add(identity);
+      const result: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(record)) {
+        // const 和同型枚举已经精确限定标量类型，联合内联无需再付一份 type 的提示词成本。
+        if (key==="type" && typeof value==="string" && (typeof record.const===value || (Array.isArray(record.enum) && record.enum.length>0 && record.enum.every(v=>typeof v===value)))) continue;
+        if (key === "description" && typeof value === "string") {
+          if (isRoot && options.stripRootDescription) continue;
+          const identity = JSON.stringify([field, value]);
+          if (seenDescriptions.has(identity)) continue;
+          seenDescriptions.add(identity);
+        }
+        result[key] = resolve(value, stack, key, false);
       }
-      result[key] = resolve(value, stack, key);
-    }
-    return result;
+      return result;
+    };
+    const rootSchema = resolve(defs[defName], [defName], defName, true) as TSchema;
+    const schema = shared.size ? { ...rootSchema, $defs: Object.fromEntries(shared) } as TSchema : rootSchema;
+    return { schema, shared, refUses };
   };
-  const schema = resolve(defs[defName], [defName]) as TSchema;
-  return shared.size ? { ...schema, $defs: Object.fromEntries(shared) } as TSchema : schema;
+
+  const allowShare = new Set<string>(referenced);
+  // ToolDelivery 的 MarkdownContent 留在 oneOf 分支内联，保持 Ajv coerceTypes 路径与 beforeToolCall 严格拦截一致。
+  if (defName === "ToolDelivery") allowShare.delete("MarkdownContent");
+  while (allowShare.size > 0) {
+    const { shared, refUses } = build(allowShare, new Set(descriptions));
+    let pruned = false;
+    for (const [name, value] of shared.entries()) {
+      const uses = refUses.get(name) ?? 0;
+      const defLen = JSON.stringify(value).length;
+      const refLen = 19 + name.length;
+      const sharedCost = (name.length + 4 + defLen) + uses * refLen;
+      if (sharedCost >= uses * defLen) {
+        allowShare.delete(name);
+        pruned = true;
+      }
+    }
+    if (!pruned) break;
+  }
+  return build(allowShare, descriptions).schema;
 }

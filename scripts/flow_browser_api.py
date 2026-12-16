@@ -22,6 +22,7 @@ import binascii
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import http.server
 import importlib
 import json
@@ -50,6 +51,11 @@ from scripts.flow_browser_contract import (  # noqa: E402
     CHANNEL_TO_UNIT,
     FLOW_MUSIC_MODEL_IDS,
     FLOW_VIDEO_MODEL_IDS,
+    MAX_BINARY_METADATA_BYTES,
+    MAX_IMAGE_TOTAL_BYTES,
+    MAX_REFERENCE_IMAGES,
+    MAX_SOURCE_VIDEO_DURATION_MS,
+    MAX_TASK_BODY_BYTES as CONTRACT_MAX_TASK_BODY_BYTES,
     OPAQUE_ID_RE,
     TERMINAL_TASK_STATES,
     VALID_ERROR_CODES,
@@ -63,6 +69,8 @@ from scripts.flow_browser_contract import (  # noqa: E402
     UiQuoteResult,
     UiSubmitRequest,
     UiTaskResult,
+    normalize_flow_video_media_parameters,
+    source_video_request_duration_seconds,
 )
 from scripts.ultra_media_common import (  # noqa: E402
     DEFAULT_STATE_DIR,
@@ -118,11 +126,21 @@ PRE_SUBMIT_ERROR_STATUS: dict[str, int] = {
 }
 
 MAX_QUOTE_BODY_BYTES = 256 * 1024
-MAX_TASK_BODY_BYTES = 64 * 1024 * 1024
+MAX_TASK_BODY_BYTES = CONTRACT_MAX_TASK_BODY_BYTES
 # 未知路由仅为保持连接干净而排空请求体，不需要容纳大体积上传。
 MAX_UNKNOWN_ROUTE_BODY_BYTES = 64 * 1024
-MAX_IMAGES_PER_TASK = 5
-MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGES_PER_TASK = MAX_REFERENCE_IMAGES
+MAX_IMAGE_BYTES = MAX_IMAGE_TOTAL_BYTES
+MAX_TOTAL_IMAGE_BYTES = MAX_IMAGE_TOTAL_BYTES
+FORBIDDEN_BINARY_META_FIELDS = frozenset(
+    {"images", "sourceVideo", "sourceVideoPath", "sourceVideoBase64", "videoBase64", "videoBytes", "filePath", "path"}
+)
+FORBIDDEN_QUOTE_MEDIA_FIELDS = frozenset(
+    {"images", "sourceVideo", "sourceVideoPath", "sourceVideoBase64", "videoBase64", "videoBytes"}
+)
+FORBIDDEN_JSON_TASK_VIDEO_FIELDS = frozenset(
+    {"sourceVideo", "sourceVideoPath", "sourceVideoBase64", "videoBase64", "videoBytes"}
+)
 DEFAULT_QUOTE_TTL_SECONDS = 900
 FLOW_VIDEO_DURATION_SECONDS = 15
 # 与官方 1080p 重塑计费（前 10 秒 0 点、超出每秒 1 点）及 TS 端严格对齐：15s 0..5，8s 0。
@@ -306,18 +324,30 @@ def _validate_channel_model(channel: str, model_id: Any) -> str:
 def _validate_channel_parameters(channel: str, parameters: Any) -> dict[str, Any]:
     if not isinstance(parameters, dict):
         raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
-    if channel != "flow_video" and "hdMaxCredits" in parameters:
+    if channel != "flow_video" and any(
+        k in parameters for k in ("hdMaxCredits", "imageInputs", "videoMode", "sourceVideoSha256")
+    ):
         raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
     if channel == "flow_video":
+        try:
+            image_inputs, video_mode, source_video_sha256 = normalize_flow_video_media_parameters(parameters)
+        except ValueError as err:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
         duration = parameters.get("durationSeconds")
         aspect = parameters.get("aspectRatio")
         resolution = parameters.get("resolution")
         audio_mode = parameters.get("audioMode")
         if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
             raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
-        # 单镜用最长 15 秒，兼容已冻结的 8 秒任务，整片分镜与裁剪由上游处理。
-        if duration not in (FLOW_VIDEO_DURATION_SECONDS, 8):
-            raise ApiHttpError(422, "CAPABILITY_UNAVAILABLE", not_submitted=True)
+        # 普通文生/参考图沿用已核实单镜 15s / 8s；源视频编辑/延伸支持 <=15s 单镜。
+        if video_mode is None:
+            if duration not in (FLOW_VIDEO_DURATION_SECONDS, 8):
+                raise ApiHttpError(422, "CAPABILITY_UNAVAILABLE", not_submitted=True)
+            max_hd_for_duration = FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION[duration]
+        else:
+            if duration > FLOW_VIDEO_DURATION_SECONDS:
+                raise ApiHttpError(422, "CAPABILITY_UNAVAILABLE", not_submitted=True)
+            max_hd_for_duration = max(0, duration - 10)
         # 仅放行已核实单步能力：Omni 1.2 Flash 原生 720p（1080p 另需放大步骤，不混作一步）。
         if (
             aspect not in ("16:9", "9:16")
@@ -329,7 +359,6 @@ def _validate_channel_parameters(channel: str, parameters: Any) -> dict[str, Any
         hd_max_credits: int | None = None
         if "hdMaxCredits" in parameters:
             raw_hd = parameters.get("hdMaxCredits")
-            max_hd_for_duration = FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION[duration]
             if (
                 isinstance(raw_hd, bool)
                 or not isinstance(raw_hd, int)
@@ -342,6 +371,11 @@ def _validate_channel_parameters(channel: str, parameters: Any) -> dict[str, Any
         normalized["resolution"] = "720p"
         if hd_max_credits is not None:
             normalized["hdMaxCredits"] = hd_max_credits
+        if image_inputs is not None:
+            normalized["imageInputs"] = image_inputs
+        if video_mode is not None and source_video_sha256 is not None:
+            normalized["videoMode"] = video_mode
+            normalized["sourceVideoSha256"] = source_video_sha256
         return normalized
     if channel == "flow_music":
         fmt = parameters.get("format")
@@ -386,6 +420,17 @@ class FlowBrowserApiService:
         self._thread_lock = threading.Lock()
         self._last_cleanup_monotonic = time.monotonic()
         self._init_quotes_table()
+        self._cleanup_stale_staging()
+
+    def _cleanup_stale_staging(self) -> None:
+        """Remove leftover binary-upload temp files in `.staging/` after an abrupt restart."""
+        staging_dir = self.media_root / ".staging"
+        if not staging_dir.is_dir() or staging_dir.is_symlink():
+            return
+        for entry in staging_dir.iterdir():
+            if entry.is_file() and not entry.is_symlink():
+                with contextlib.suppress(OSError):
+                    entry.unlink()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.ledger.db_path), timeout=30.0, isolation_level=None)
@@ -430,6 +475,8 @@ class FlowBrowserApiService:
     # -- POST /quote --
 
     def handle_quote(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if any(body.get(k) is not None for k in FORBIDDEN_QUOTE_MEDIA_FIELDS):
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
         channel = body.get("channel")
         if channel not in CHANNEL_TO_UNIT:
             raise ApiHttpError(400, "INVALID_INPUT")
@@ -555,13 +602,20 @@ class FlowBrowserApiService:
 
     # -- POST /tasks --
 
-    def handle_create_task(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def handle_create_task(
+        self,
+        body: dict[str, Any],
+        *,
+        staged_source_video: tuple[pathlib.Path, str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
         attempt_id = _parse_opaque_id(body.get("attemptId"))
         channel = body.get("channel")
         if not attempt_id or channel not in CHANNEL_TO_UNIT:
             raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
         expected_unit = CHANNEL_TO_UNIT[channel]
         if body.get("unit") != expected_unit:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        if any(k in body for k in FORBIDDEN_JSON_TASK_VIDEO_FIELDS):
             raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
 
         model_id = _validate_channel_model(channel, body.get("modelId"))
@@ -578,6 +632,24 @@ class FlowBrowserApiService:
             raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
         prompt = prompt.strip()
         parameters = _validate_channel_parameters(channel, body.get("parameters"))
+        image_inputs: list[dict[str, str]] | None = None
+        video_mode: str | None = None
+        source_video_sha256: str | None = None
+        if channel == "flow_video":
+            image_inputs, video_mode, source_video_sha256 = normalize_flow_video_media_parameters(parameters)
+
+        # 严格校验传输形态与媒体参数绑定：有源视频仅允许 binary framing，且绝不与图片混用。
+        if video_mode is not None:
+            if (
+                channel != "flow_video"
+                or staged_source_video is None
+                or body.get("images") is not None
+                or staged_source_video[1] != source_video_sha256
+            ):
+                raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        elif staged_source_video is not None:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+
         parameters["modelId"] = model_id
         output_count = _parse_output_count(body.get("outputCount", parameters.get("outputCount", 1)))
         if output_count is None:
@@ -599,13 +671,19 @@ class FlowBrowserApiService:
                 output_count=output_count,
             )
 
-        # 2. 解码并校验可选参考图（仅允许 video 渠道的合法 PNG/JPEG/WebP）
+        # 2. 解码并校验图片输入（必须与 parameters.imageInputs 顺序、role、SHA-256 逐项一致且总原始字节 <= 40 MiB）
         raw_images = body.get("images")
-        decoded_images: list[tuple[str, str, bytes]] = []
-        if raw_images is not None:
-            if channel != "flow_video" or not isinstance(raw_images, list) or len(raw_images) > MAX_IMAGES_PER_TASK:
+        decoded_images: list[tuple[str, str, bytes, str]] = []
+        if image_inputs is not None:
+            if (
+                channel != "flow_video"
+                or not isinstance(raw_images, list)
+                or len(raw_images) != len(image_inputs)
+                or len(raw_images) > MAX_IMAGES_PER_TASK
+            ):
                 raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
-            for item in raw_images:
+            total_image_bytes = 0
+            for idx, item in enumerate(raw_images):
                 if not isinstance(item, dict):
                     raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
                 role = item.get("role")
@@ -613,6 +691,7 @@ class FlowBrowserApiService:
                 b64 = item.get("dataBase64")
                 if (
                     role not in ALLOWED_IMAGE_ROLES
+                    or role != image_inputs[idx]["role"]
                     or mime not in ALLOWED_IMAGE_MIMES
                     or not isinstance(b64, str)
                     or not b64
@@ -622,9 +701,17 @@ class FlowBrowserApiService:
                     raw_bytes = base64.b64decode(b64, validate=True)
                 except (binascii.Error, ValueError) as err:
                     raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
-                if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
+                if not raw_bytes:
                     raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
-                decoded_images.append((role, mime, raw_bytes))
+                total_image_bytes += len(raw_bytes)
+                if len(raw_bytes) > MAX_IMAGE_BYTES or total_image_bytes > MAX_TOTAL_IMAGE_BYTES:
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+                actual_sha = sha256_bytes(raw_bytes)
+                if actual_sha != image_inputs[idx]["sha256"]:
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+                decoded_images.append((role, mime, raw_bytes, actual_sha))
+        elif raw_images is not None:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
 
         # 3. 串行锁内复核报价归属 + 真实点击前原子落账 `submitting`
         with self._account_lock():
@@ -654,9 +741,12 @@ class FlowBrowserApiService:
             input_dir = _ensure_dir(attempt_dir / "inputs", 0o700)
             raw_output_dir = _ensure_dir(attempt_dir / "raw", 0o700)
             image_paths: list[tuple[str, pathlib.Path]] = []
-            for idx, (role, mime, raw_bytes) in enumerate(decoded_images):
-                img_path = input_dir / f"{idx:02d}_{role}{ALLOWED_IMAGE_MIMES[mime]}"
+            source_video_path: pathlib.Path | None = None
+            for idx, (role, mime, raw_bytes, img_sha) in enumerate(decoded_images):
+                img_path = input_dir / f"{idx:02d}_{role}_{img_sha[:8]}{ALLOWED_IMAGE_MIMES[mime]}"
                 img_path.write_bytes(raw_bytes)
+                with contextlib.suppress(OSError):
+                    os.chmod(img_path, 0o600)
                 try:
                     verify_media_file(img_path, "image", probe_timeout_s=self.probe_timeout_s)
                 except MediaProbeTimeoutError as err:
@@ -668,6 +758,62 @@ class FlowBrowserApiService:
                     shutil.rmtree(input_dir, ignore_errors=True)
                     raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
                 image_paths.append((role, img_path))
+
+            if staged_source_video is not None and video_mode is not None and source_video_sha256 is not None:
+                staged_path, _ = staged_source_video
+                source_video_path = input_dir / f"source_{video_mode}_{source_video_sha256[:8]}.mp4"
+                try:
+                    os.replace(staged_path, source_video_path)
+                    with contextlib.suppress(OSError):
+                        os.chmod(source_video_path, 0o600)
+                    facts = verify_media_file(source_video_path, "video", probe_timeout_s=self.probe_timeout_s)
+                except MediaProbeTimeoutError as err:
+                    self._release_unused_quote(quote_id, attempt_id)
+                    shutil.rmtree(input_dir, ignore_errors=True)
+                    raise ApiHttpError(503, "INTERNAL_ERROR", not_submitted=True) from err
+                except (MediaValidationError, OSError) as err:
+                    self._release_unused_quote(quote_id, attempt_id)
+                    shutil.rmtree(input_dir, ignore_errors=True)
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
+
+                has_ffprobe = shutil.which("ffprobe") is not None
+                dur_ms = facts.get("duration_ms")
+                video_dur_ms = facts.get("video_duration_ms")
+                width = facts.get("width")
+                height = facts.get("height")
+                dur_valid = isinstance(dur_ms, int) and not isinstance(dur_ms, bool) and 1 <= dur_ms <= MAX_SOURCE_VIDEO_DURATION_MS
+                video_dur_valid = (
+                    isinstance(video_dur_ms, int)
+                    and not isinstance(video_dur_ms, bool)
+                    and 1 <= video_dur_ms <= MAX_SOURCE_VIDEO_DURATION_MS
+                )
+                canonical_source_ms = video_dur_ms if video_dur_valid else (dur_ms if (not has_ffprobe and dur_valid) else None)
+                expected_req_duration = (
+                    source_video_request_duration_seconds(canonical_source_ms)
+                    if canonical_source_ms is not None
+                    else None
+                )
+                if (
+                    facts.get("mime_type") != "video/mp4"
+                    or facts.get("sha256") != source_video_sha256
+                    or (dur_ms is not None and not dur_valid)
+                    or (video_dur_ms is not None and not video_dur_valid)
+                    or (expected_req_duration is not None and parameters.get("durationSeconds") != expected_req_duration)
+                    or (
+                        has_ffprobe
+                        and (
+                            not dur_valid
+                            or not video_dur_valid
+                            or not isinstance(width, int)
+                            or width <= 0
+                            or not isinstance(height, int)
+                            or height <= 0
+                        )
+                    )
+                ):
+                    self._release_unused_quote(quote_id, attempt_id)
+                    shutil.rmtree(input_dir, ignore_errors=True)
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
 
             # 实际点击前先原子写入 TaskLedger（status="submitting"），断电/崩溃重启绝不双扣。
             quoted_credits = quote_row["credits"]
@@ -698,6 +844,7 @@ class FlowBrowserApiService:
                 },
             )
             if not created:
+                shutil.rmtree(input_dir, ignore_errors=True)
                 return self._replay_existing_task_locked(
                     task_row,
                     channel=channel,
@@ -720,6 +867,7 @@ class FlowBrowserApiService:
                 unit=expected_unit,
                 image_paths=tuple(image_paths),
                 output_dir=raw_output_dir,
+                source_video_path=source_video_path,
             )
             try:
                 result = self.driver.submit(submit_req)
@@ -758,6 +906,14 @@ class FlowBrowserApiService:
                     error="INTERNAL_ERROR",
                 )
                 return 202, self._serialize_task(updated)
+            finally:
+                # 源视频 MP4 体积可达 64 MiB，提交结束后立即清理临时文件（单次提交后仅靠 query 恢复，不再重传）。
+                if source_video_path is not None:
+                    with contextlib.suppress(OSError):
+                        source_video_path.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        if input_dir.is_dir() and not any(input_dir.iterdir()):
+                            input_dir.rmdir()
 
             updated = self._apply_driver_result(task_row, result, raw_output_dir)
             http_status = 200 if updated["status"] in TERMINAL_TASK_STATES else 202
@@ -1107,6 +1263,7 @@ class FlowBrowserApiService:
                         parameters=row["request"]["parameters"],
                         source_path=pathlib.Path(result.media_path),
                         allowed_source_dir=raw_output_dir,
+                        expected_sha256=row.get("file_sha256"),
                     )
                     meta_patch["contentType"] = content_type
                 except MediaProbeTimeoutError:
@@ -1114,7 +1271,8 @@ class FlowBrowserApiService:
                     state = "unknown"
                     meta_patch["code"] = "MEDIA_UNAVAILABLE"
                 except MediaValidationError:
-                    state = "failed"
+                    # 历史已成功任务重启复原时若文件摘要不符，保留 unknown 明确提示，绝不以异文件覆盖。
+                    state = "unknown" if row.get("file_sha256") else "failed"
                     meta_patch["code"] = "MEDIA_UNAVAILABLE"
 
         return self.ledger.update(
@@ -1135,6 +1293,7 @@ class FlowBrowserApiService:
         parameters: dict[str, Any],
         source_path: pathlib.Path,
         allowed_source_dir: pathlib.Path,
+        expected_sha256: str | None = None,
     ) -> tuple[pathlib.Path, str, str]:
         resolved = source_path.resolve()
         if not resolved.is_file():
@@ -1145,6 +1304,8 @@ class FlowBrowserApiService:
 
         expected_kind = CHANNEL_TO_MEDIA_KIND[channel]
         facts = verify_media_file(resolved, expected_kind, probe_timeout_s=self.probe_timeout_s)
+        if expected_sha256 is not None and facts["sha256"] != expected_sha256:
+            raise MediaValidationError("Recovered media SHA-256 does not match historical ledger")
         mime_type = str(facts["mime_type"])
         if mime_type not in ALLOWED_MEDIA_CONTENT_TYPES[channel]:
             raise MediaValidationError(f"Unsupported MIME type for {channel}: {mime_type}")
@@ -1353,9 +1514,29 @@ class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
             raise ApiHttpError(413, "INVALID_INPUT", not_submitted=True)
         return length
 
+    def _read_exact(self, length: int) -> bytes:
+        if length <= 0:
+            return b""
+        buf = bytearray()
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+            buf.extend(chunk)
+            remaining -= len(chunk)
+        return bytes(buf)
+
+    def _drain_stream(self, remaining: int) -> None:
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
     def _read_json(self, max_bytes: int) -> dict[str, Any]:
         length = self._content_length(max_bytes)
-        raw = self.rfile.read(length) if length > 0 else b""
+        raw = self._read_exact(length) if length > 0 else b""
         if not raw.strip():
             return {}
         try:
@@ -1366,6 +1547,83 @@ class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
             raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
         return parsed
 
+    def _read_binary_task(self) -> tuple[dict[str, Any], pathlib.Path, str]:
+        if self.headers.get("Transfer-Encoding") is not None:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        if self.headers.get("Content-Length") is None:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        total_len = self._content_length(MAX_TASK_BODY_BYTES)
+        if total_len <= 0:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+
+        meta_header = self.headers.get("X-Frame-Metadata-Length")
+        if meta_header is None:
+            self._drain_stream(total_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        try:
+            meta_len = int(meta_header.strip())
+        except ValueError as err:
+            self._drain_stream(total_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
+        if meta_len > MAX_BINARY_METADATA_BYTES:
+            self._drain_stream(total_len)
+            raise ApiHttpError(413, "INVALID_INPUT", not_submitted=True)
+        if meta_len <= 0 or meta_len >= total_len:
+            self._drain_stream(total_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        video_len = total_len - meta_len
+        if video_len < 32:
+            self._drain_stream(total_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+
+        meta_raw = self._read_exact(meta_len)
+        try:
+            body = json.loads(meta_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            self._drain_stream(video_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
+        if not isinstance(body, dict) or any(k in body for k in FORBIDDEN_BINARY_META_FIELDS):
+            self._drain_stream(video_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        if body.get("channel") != "flow_video":
+            self._drain_stream(video_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        try:
+            _, video_mode, expected_sha = normalize_flow_video_media_parameters(body.get("parameters"))
+        except ValueError as err:
+            self._drain_stream(video_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True) from err
+        if video_mode is None or expected_sha is None:
+            self._drain_stream(video_len)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+
+        # 流式写盘并增量计算 SHA-256，绝不在内存中整包缓冲或 Base64 源视频。
+        staging_dir = _ensure_dir(self.server.service.media_root / ".staging", 0o700)
+        staged_path = staging_dir / f"src-{time.time_ns()}-{os.urandom(6).hex()}.mp4"
+        hasher = hashlib.sha256()
+        remaining = video_len
+        fd = os.open(str(staged_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+                    hasher.update(chunk)
+                    out.write(chunk)
+                    remaining -= len(chunk)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                staged_path.unlink(missing_ok=True)
+            raise
+
+        actual_sha = hasher.hexdigest()
+        if actual_sha != expected_sha:
+            with contextlib.suppress(OSError):
+                staged_path.unlink(missing_ok=True)
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        return body, staged_path, actual_sha
+
     def _dispatch(self, method: str) -> None:
         parsed_url = urllib.parse.urlsplit(self.path)
         route = parsed_url.path
@@ -1374,11 +1632,34 @@ class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "ok", "transport": "unix"})
                 return
             if method == "POST" and route == "/quote":
+                ctype = (self.headers.get("Content-Type") or "application/json").split(";", 1)[0].strip().lower()
+                if ctype != "application/json" or self.headers.get("X-Frame-Metadata-Length") is not None:
+                    length = self._content_length(MAX_QUOTE_BODY_BYTES)
+                    if length > 0:
+                        self._drain_stream(length)
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
                 body = self._read_json(MAX_QUOTE_BODY_BYTES)
                 status, reply = self.server.service.handle_quote(body)
                 self._send_json(status, reply)
                 return
             if method == "POST" and route == "/tasks":
+                ctype = (self.headers.get("Content-Type") or "application/json").split(";", 1)[0].strip().lower()
+                if ctype == "application/octet-stream":
+                    body, staged_path, actual_sha = self._read_binary_task()
+                    try:
+                        status, reply = self.server.service.handle_create_task(
+                            body, staged_source_video=(staged_path, actual_sha)
+                        )
+                    finally:
+                        with contextlib.suppress(OSError):
+                            staged_path.unlink(missing_ok=True)
+                    self._send_json(status, reply)
+                    return
+                if ctype != "application/json" or self.headers.get("X-Frame-Metadata-Length") is not None:
+                    length = self._content_length(MAX_UNKNOWN_ROUTE_BODY_BYTES)
+                    if length > 0:
+                        self._drain_stream(length)
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
                 body = self._read_json(MAX_TASK_BODY_BYTES)
                 status, reply = self.server.service.handle_create_task(body)
                 self._send_json(status, reply)

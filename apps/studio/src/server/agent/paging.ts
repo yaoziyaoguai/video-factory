@@ -8,7 +8,9 @@ import { AgentError } from "./errors.js";
 type ListCursorPayload = { v: 1; c: string; k: string; p: number; w: number };
 type EventCursorPayload = { v: 1; c: string; s: number };
 
-export type CollectionKind = "conversations" | "messages" | "artifacts" | "proposals" | "runs" | "library" | "review_approvals" | "works";
+export type CollectionKind = "conversations" | "messages" | "artifacts" | "proposals" | "runs" | "library" | "library_assets" | "review_approvals" | "works";
+
+type LibraryAssetCursorPayload = { v: 1; c: string; k: "library_assets"; f: string; t: string; i: string };
 
 function encode(value: unknown): string {
   return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
@@ -69,4 +71,27 @@ export function decodeEventCursor(cursor: string, conversationId: string): numbe
     throw new AgentError("FORBIDDEN", "事件游标不属于这个会话。");
   }
   return value.s;
+}
+
+export function encodeLibraryAssetCursor(ownerId: string, filterDigest: string, createdAt: string, id: string): string {
+  return encode({ v: 1, c: ownerId, k: "library_assets", f: filterDigest, t: createdAt, i: id } satisfies LibraryAssetCursorPayload);
+}
+
+export function decodeLibraryAssetCursor(cursor: string, ownerId: string, filterDigest: string): { createdAt: string; id: string } {
+  const value = decode(cursor) as Partial<LibraryAssetCursorPayload>;
+  if (
+    !value || typeof value !== "object" || value.v !== 1 || value.k !== "library_assets"
+    || typeof value.c !== "string" || typeof value.f !== "string"
+    || typeof value.t !== "string" || typeof value.i !== "string"
+    || !value.t.length || !value.i.length
+  ) {
+    throw new AgentError("INVALID_INPUT", "素材分页游标格式不正确，请重新读取。");
+  }
+  if (value.c !== ownerId) {
+    throw new AgentError("NOT_FOUND", "没有找到这页素材。");
+  }
+  if (value.f !== filterDigest) {
+    throw new AgentError("INVALID_INPUT", "筛选条件已变化，请从第一页重新读取素材。");
+  }
+  return { createdAt: value.t, id: value.i };
 }

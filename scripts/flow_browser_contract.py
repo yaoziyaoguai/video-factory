@@ -35,6 +35,15 @@ FLOW_MODEL_DISPLAY_NAMES: dict[str, str] = {
 }
 
 OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+VALID_IMAGE_INPUT_ROLES: frozenset[str] = frozenset({"reference", "first_frame", "last_frame"})
+VALID_VIDEO_MODES: frozenset[str] = frozenset({"edit", "extend"})
+MAX_REFERENCE_IMAGES = 3
+MAX_IMAGE_TOTAL_BYTES = 40 * 1024 * 1024
+MAX_BINARY_METADATA_BYTES = 256 * 1024
+MAX_TASK_BODY_BYTES = 64 * 1024 * 1024
+MAX_SOURCE_VIDEO_DURATION_MS = 15_100
+MAX_EXTENDED_VIDEO_DURATION_MS = 30_250
 VALID_TASK_STATES: frozenset[str] = frozenset(
     {"queued", "submitted", "succeeded", "failed", "cancelled", "unknown", "auth_required"}
 )
@@ -100,6 +109,87 @@ class UiDriverError(RuntimeError):
         super().__init__(self.code)
 
 
+def normalize_flow_video_media_parameters(
+    parameters: Any,
+) -> tuple[list[dict[str, str]] | None, str | None, str | None]:
+    """Validate and normalize Flow video media parameters (`imageInputs` OR `videoMode` + `sourceVideoSha256`).
+
+    Returns `(image_inputs, video_mode, source_video_sha256)`. Pure text requests return `(None, None, None)`.
+    Raises `ValueError` on malformed payloads, uppercase/invalid SHA-256, or forbidden mixing.
+    """
+    if not isinstance(parameters, dict):
+        raise ValueError("parameters must be a dict")
+
+    has_image_inputs = "imageInputs" in parameters
+    has_video_mode = "videoMode" in parameters
+    has_source_sha = "sourceVideoSha256" in parameters
+
+    if has_video_mode != has_source_sha:
+        raise ValueError("videoMode and sourceVideoSha256 must appear together")
+
+    if has_image_inputs and (has_video_mode or has_source_sha):
+        raise ValueError("imageInputs cannot be combined with videoMode/sourceVideoSha256")
+
+    legacy_image_flags = (
+        bool(parameters.get("hasFirstFrame"))
+        or bool(parameters.get("hasLastFrame"))
+        or bool(parameters.get("referenceImageCount"))
+    )
+    if (has_video_mode or has_source_sha) and legacy_image_flags:
+        raise ValueError("source video mode cannot be combined with image flags")
+
+    image_inputs: list[dict[str, str]] | None = None
+    if has_image_inputs:
+        raw_items = parameters.get("imageInputs")
+        if not isinstance(raw_items, list) or not raw_items or len(raw_items) > MAX_REFERENCE_IMAGES:
+            raise ValueError("imageInputs must be a non-empty list of 1..3 items")
+        normalized_items: list[dict[str, str]] = []
+        roles: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, dict) or set(item.keys()) != {"role", "sha256"}:
+                raise ValueError("each imageInputs item must have exact keys {role, sha256}")
+            role = item.get("role")
+            sha = item.get("sha256")
+            if not isinstance(role, str) or role not in VALID_IMAGE_INPUT_ROLES:
+                raise ValueError("invalid image role")
+            if not isinstance(sha, str) or not SHA256_HEX_RE.fullmatch(sha):
+                raise ValueError("invalid lowercase 64-hex sha256")
+            normalized_items.append({"role": role, "sha256": sha})
+            roles.append(role)
+        # 严格禁止参考图与首尾帧混用，且禁止仅尾帧无首帧或重复首/尾帧。
+        if all(r == "reference" for r in roles):
+            if not (1 <= len(roles) <= MAX_REFERENCE_IMAGES):
+                raise ValueError("reference image count must be 1..3")
+        elif roles == ["first_frame"] or (len(roles) == 2 and set(roles) == {"first_frame", "last_frame"}):
+            pass
+        else:
+            raise ValueError("invalid image role combination")
+        image_inputs = normalized_items
+
+    video_mode: str | None = None
+    source_video_sha256: str | None = None
+    if has_video_mode:
+        raw_mode = parameters.get("videoMode")
+        raw_sha = parameters.get("sourceVideoSha256")
+        if not isinstance(raw_mode, str) or raw_mode not in VALID_VIDEO_MODES:
+            raise ValueError("videoMode must be 'edit' or 'extend'")
+        if not isinstance(raw_sha, str) or not SHA256_HEX_RE.fullmatch(raw_sha):
+            raise ValueError("sourceVideoSha256 must be lowercase 64-hex sha256")
+        video_mode = raw_mode
+        source_video_sha256 = raw_sha
+
+    return image_inputs, video_mode, source_video_sha256
+
+
+def source_video_request_duration_seconds(source_duration_ms: int) -> int:
+    """Compute canonical request durationSeconds (1..15) by half-up rounding measured source_duration_ms."""
+    if isinstance(source_duration_ms, bool) or not isinstance(source_duration_ms, int):
+        raise ValueError("source_duration_ms must be an integer")
+    if source_duration_ms <= 0 or source_duration_ms > MAX_SOURCE_VIDEO_DURATION_MS:
+        raise ValueError("source_duration_ms out of allowed 1..15100ms range")
+    return min(15, max(1, (source_duration_ms + 500) // 1000))
+
+
 @dataclasses.dataclass(frozen=True)
 class UiQuoteRequest:
     channel: str
@@ -134,6 +224,7 @@ class UiSubmitRequest:
     unit: str
     image_paths: tuple[tuple[str, pathlib.Path], ...]
     output_dir: pathlib.Path
+    source_video_path: pathlib.Path | None = None
 
 
 @dataclasses.dataclass(frozen=True)

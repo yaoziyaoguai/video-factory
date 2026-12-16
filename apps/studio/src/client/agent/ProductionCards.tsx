@@ -42,7 +42,8 @@ const MOTION_LABEL = { zoom_in: "推近", zoom_out: "拉远", pan: "平移" };
 const OP_STATE_LABEL = { pending: "等待中", running: "进行中", succeeded: "已完成", failed: "未完成", cancelled: "已停止" } as const;
 
 // 步骤命名与冻结规格同序：同 kind 依次编号（如“视频 2”），与 HTTP/SSE/read_run 同一事实。
-function operationLabel(operation: Run["operations"][number], all: Run["operations"], originals = false): string {
+function operationLabel(operation: Run["operations"][number], all: Run["operations"], originals = false, candidates = false): string {
+  if (candidates) return `候选 ${all.indexOf(operation) + 1}`;
   if (originals) return `原片 ${all.indexOf(operation) + 1}`;
   const peers = all.filter(item => item.kind === operation.kind);
   return peers.length > 1 ? `${KINDS[operation.kind]} ${peers.indexOf(operation) + 1}` : KINDS[operation.kind];
@@ -126,9 +127,75 @@ const specReusesMedia = (spec: Proposal["spec"]) => {
     || narration?.kind === "blob" || narration?.kind === "artifact_revision" || narration?.kind === "project_revision";
 };
 
+interface SourceVideoPlanInfo {
+  mode: "edit" | "extend";
+  sourceSeconds: number;
+  count: number;
+}
+
+function sourceVideoPlan(spec: Proposal["spec"]): SourceVideoPlanInfo | null {
+  if (spec.operations.length === 0 || spec.operations.length > MAX_FLOW_ORIGINALS) return null;
+  if (!spec.operations.every(op =>
+    op.kind === "video"
+    && op.model.providerId === "flow-browser"
+    && (op.parameters.sourceVideoSlot !== undefined || op.parameters.videoMode !== undefined)
+    && (op.parameters.videoMode === "edit" || op.parameters.videoMode === "extend")
+    && Number.isInteger(op.parameters.durationSeconds)
+    && op.parameters.durationSeconds >= 1
+    && op.parameters.durationSeconds <= FLOW_ORIGINAL_SECONDS)) {
+    return null;
+  }
+  const videos = spec.operations as Extract<OperationSpec, { kind: "video" }>[];
+  const mode = videos[0]!.parameters.videoMode!;
+  const sourceSeconds = videos[0]!.parameters.durationSeconds;
+  if (!videos.every(op => op.parameters.videoMode === mode && op.parameters.durationSeconds === sourceSeconds)) return null;
+  return { mode, sourceSeconds, count: videos.length };
+}
+
 function isFlowOriginalPlan(spec: Proposal["spec"]) {
+  if (sourceVideoPlan(spec) !== null) return true;
   return spec.operations.length > 0 && spec.operations.length <= MAX_FLOW_ORIGINALS && spec.operations.every(op =>
     op.kind === "video" && op.model.providerId === "flow-browser" && op.parameters.durationSeconds === FLOW_ORIGINAL_SECONDS);
+}
+
+function singleShotCandidatePlan(spec: Proposal["spec"]): {
+  count: number;
+  shotSeconds: number;
+  sourceVideoMode: "edit" | "extend" | null;
+} | null {
+  if (spec.operations.length < 2 || spec.operations.length > 4) return null;
+  if (!spec.operations.every(op => op.kind === "video")) return null;
+  const videos = spec.operations as Extract<OperationSpec, { kind: "video" }>[];
+  const shotSeconds = videos[0]!.parameters.durationSeconds;
+  if (!videos.every(op => op.parameters.durationSeconds === shotSeconds)) return null;
+  const hasCandidateOpId = videos.some(op => op.operationId.startsWith("flow-cand-") || op.operationId.startsWith("cand-"));
+  const scopeText = "scope" in spec ? spec.scope : "";
+  const hasCandidateNote = /单镜(?:生成)?\s*\d+\s*个候选版本/u.test(`${scopeText}\n${spec.title}`);
+  const srcPlan = sourceVideoPlan(spec);
+  if (!hasCandidateOpId && !hasCandidateNote && !srcPlan) return null;
+  return { count: videos.length, shotSeconds, sourceVideoMode: srcPlan?.mode ?? null };
+}
+
+function singleShotCandidateRun(
+  run: Run,
+  proposal: Proposal | null | undefined,
+): { count: number; shotSeconds: number | null; sourceVideoMode: "edit" | "extend" | null } | null {
+  if (proposal) {
+    const plan = singleShotCandidatePlan(proposal.spec);
+    if (plan && plan.count === run.operations.length) return plan;
+    return null;
+  }
+  const ops = run.operations;
+  if (run.origin.kind !== "proposal" || ops.length < 2 || ops.length > 4 || !ops.every(op => op.kind === "video")) return null;
+  if (!ops.some(op => op.operationId.startsWith("flow-cand-") || op.operationId.startsWith("cand-"))) return null;
+  const durations = ops
+    .map(op => op.media?.durationMs ?? op.usage?.mediaDurationMs)
+    .filter((ms): ms is number => typeof ms === "number" && Number.isFinite(ms) && ms > 0)
+    .map(ms => Math.round(ms / 1000));
+  const distinct = [...new Set(durations)];
+  // 刷新缺原提案时，仅当全部已实测候选均为标准 15s 才标“每版 15 秒”；延伸等超 15s 产出不推算固定每版时长。
+  const fixedSeconds = distinct.length === 1 && distinct[0] === FLOW_ORIGINAL_SECONDS ? distinct[0]! : null;
+  return { count: ops.length, shotSeconds: fixedSeconds, sourceVideoMode: null };
 }
 
 function FlowOriginalSummary({
@@ -138,6 +205,11 @@ function FlowOriginalSummary({
   context = "proposal",
   proposalAccepted = false,
   hasSucceededOriginals = false,
+  isCandidate = false,
+  candidateSeconds = null,
+  sourceVideoMode = null,
+  sourceSeconds = null,
+  actualDurationOnly = false,
 }: {
   count: number;
   showHint?: boolean;
@@ -145,9 +217,32 @@ function FlowOriginalSummary({
   context?: "proposal" | "run";
   proposalAccepted?: boolean;
   hasSucceededOriginals?: boolean;
+  isCandidate?: boolean;
+  candidateSeconds?: number | null;
+  sourceVideoMode?: "edit" | "extend" | null;
+  sourceSeconds?: number | null;
+  actualDurationOnly?: boolean;
 }) {
+  let headline: string;
+  if (isCandidate || candidateSeconds !== null) {
+    if (sourceVideoMode === "edit") {
+      headline = `单镜生成 ${count} 个候选版本 · 基于同一条${sourceSeconds !== null ? ` ${sourceSeconds} 秒` : ""}源片编辑（各独立报价与回执，不累加为总时长）`;
+    } else if (sourceVideoMode === "extend") {
+      headline = `单镜生成 ${count} 个候选版本 · 基于同一条${sourceSeconds !== null ? ` ${sourceSeconds} 秒` : ""}源片延伸（延伸后按各版实际产出时长，独立报价与回执，不累加为总时长）`;
+    } else {
+      headline = `单镜生成 ${count} 个候选版本${candidateSeconds !== null ? ` · 每版 ${candidateSeconds} 秒` : ""}（独立报价与回执，不累加为总时长）`;
+    }
+  } else if (sourceVideoMode === "edit") {
+    headline = `源视频编辑${sourceSeconds !== null ? ` · 源片 ${sourceSeconds} 秒` : ""}（产出 ${count} 条原片）`;
+  } else if (sourceVideoMode === "extend") {
+    headline = `源视频延伸${sourceSeconds !== null ? ` · 源片 ${sourceSeconds} 秒` : ""}（延伸后按实际产出时长）`;
+  } else if (actualDurationOnly) {
+    headline = `生成 ${count} 条原片（按实际产出时长）`;
+  } else {
+    headline = `生成 ${count} 条原片 · 每条 ${FLOW_ORIGINAL_SECONDS} 秒`;
+  }
   return <>
-    <p className="agent-proposal-final">生成 {count} 条原片 · 每条 {FLOW_ORIGINAL_SECONDS} 秒</p>
+    <p className="agent-proposal-final">{headline}</p>
     {showHint ? <p className="agent-operation-order">{describeAutoEditHint(autoEdit, context, { proposalAccepted, hasSucceededOriginals })}</p> : null}
   </>;
 }
@@ -165,19 +260,45 @@ function renderSummary(parameters: RenderParameters): string {
 }
 function operationSummary(op: OperationSpec): string {
   if (op.kind === "video") {
-    const outputCount = op.externalQuote?.outputCount ?? op.parameters.outputCount;
+    const p = op.parameters;
+    const modeLabel = p.videoMode === "edit"
+      ? "源视频编辑"
+      : p.videoMode === "extend"
+        ? "源视频延伸"
+        : p.referenceImageSlots?.length
+          ? `参考图 ${p.referenceImageSlots.length} 张`
+          : p.firstFrameSlot !== undefined && p.lastFrameSlot !== undefined
+            ? "首尾帧"
+            : p.firstFrameSlot !== undefined
+              ? "首帧图生"
+              : p.lastFrameSlot !== undefined
+                ? "尾帧图生"
+                : undefined;
+    const outputCount = op.externalQuote?.outputCount ?? p.outputCount;
     const countLabel = outputCount !== undefined
-      ? (outputCount > 1 ? ` · 页面产出 ${outputCount} 条（取 1 条入库）` : " · 单次产出 1 条")
-      : "";
+      ? (outputCount > 1 ? `页面产出 ${outputCount} 条（取 1 条入库）` : "单次产出 1 条")
+      : undefined;
     const resolution = op.model.providerId === "flow-browser" && op.model.modelId === "omni-flash-1.2"
-      && op.parameters.resolution.toLowerCase() === "720p"
-      ? op.parameters.hdMaxCredits !== undefined
-        ? op.parameters.hdMaxCredits > 0
-          ? `原生720p，优先下载官方1080p（最多另用 ${op.parameters.hdMaxCredits} 积分）`
+      && p.resolution.toLowerCase() === "720p"
+      ? p.hdMaxCredits !== undefined
+        ? p.hdMaxCredits > 0
+          ? `原生720p，优先下载官方1080p（最多另用 ${p.hdMaxCredits} 积分）`
           : "原生720p，优先下载官方1080p（额外 0 积分）"
         : "原生720p，优先下载官方1080p"
-      : op.parameters.resolution;
-    return `${op.parameters.durationSeconds} 秒 · ${op.parameters.aspectRatio} · ${resolution} · ${op.parameters.audioMode === "none" ? "无声" : "原生音频"}${countLabel}`;
+      : p.resolution;
+    const durationLabel = p.videoMode === "edit"
+      ? `源片 ${p.durationSeconds} 秒`
+      : p.videoMode === "extend"
+        ? `源片 ${p.durationSeconds} 秒（延伸后按实际产出时长）`
+        : `${p.durationSeconds} 秒`;
+    return [
+      modeLabel,
+      durationLabel,
+      p.aspectRatio,
+      resolution,
+      p.audioMode === "none" ? "无声" : "原生音频",
+      countLabel,
+    ].filter(Boolean).join(" · ");
   }
   if (op.kind === "music") {
     const outputCount = op.externalQuote?.outputCount ?? op.parameters.outputCount ?? 1;
@@ -219,18 +340,25 @@ function VideoAnchors({ spec, works, artifacts, revisions, onOpen }: {
   spec: Proposal["spec"]; works: Work[]; artifacts: ArtifactHead[]; revisions: RevisionCache; onOpen: ScopeProps["onOpen"];
 }) {
   const videos = spec.operations.filter(op => op.kind === "video");
+  const candidatePlan = singleShotCandidatePlan(spec);
   const groups = works.find(work => work.id === spec.workId)?.reviewGroups;
   return videos.map((op, index) => {
-    const { firstFrameSlot, lastFrameSlot, referenceImageSlots } = op.parameters;
-    const anchors: { label: string; slot: number }[] = [];
-    if (firstFrameSlot !== undefined) anchors.push({ label: "首帧参考", slot: firstFrameSlot });
-    if (lastFrameSlot !== undefined) anchors.push({ label: "尾帧参考", slot: lastFrameSlot });
-    for (const slot of referenceImageSlots ?? []) anchors.push({ label: "参考图", slot });
+    const { firstFrameSlot, lastFrameSlot, referenceImageSlots, sourceVideoSlot, videoMode } = op.parameters;
+    const anchors: { label: string; slot: number; isImage: boolean }[] = [];
+    if (sourceVideoSlot !== undefined) {
+      anchors.push({ label: videoMode === "extend" ? "源视频（延伸）" : "源视频（编辑）", slot: sourceVideoSlot, isImage: false });
+    }
+    if (firstFrameSlot !== undefined) anchors.push({ label: "首帧参考", slot: firstFrameSlot, isImage: true });
+    if (lastFrameSlot !== undefined) anchors.push({ label: "尾帧参考", slot: lastFrameSlot, isImage: true });
+    for (const slot of referenceImageSlots ?? []) anchors.push({ label: "参考图", slot, isImage: true });
     if (!anchors.length) return null;
-    return <div className="agent-video-anchors" key={op.operationId} role="group" aria-label={`镜头 ${index + 1} 参考图`}>
-      {videos.length > 1 ? <strong>镜头 {index + 1}</strong> : null}
-      {anchors.map(({ slot, label }) => {
-        const source = op.inputs[slot]!;
+    const itemNoun = candidatePlan ? "候选" : "镜头";
+    const groupSuffix = sourceVideoSlot !== undefined && anchors.every(a => !a.isImage) ? "源视频" : "参考图";
+    return <div className="agent-video-anchors" key={op.operationId} role="group" aria-label={`${itemNoun} ${index + 1} ${groupSuffix}`}>
+      {videos.length > 1 ? <strong>{itemNoun} {index + 1}</strong> : null}
+      {anchors.map(({ slot, label, isImage }) => {
+        const source = op.inputs[slot];
+        if (!source) return null;
         const key = `${label}:${slot}`;
         if (source.kind === "artifact_revision") {
           const revision = revisions[`${source.artifactId}:${source.revisionId}`];
@@ -244,13 +372,13 @@ function VideoAnchors({ spec, works, artifacts, revisions, onOpen }: {
           const item = candidates?.length === 1 ? candidates[0] : undefined;
           const roleLabel = label === "参考图" && item?.role === "character" ? "角色参考" : label === "参考图" && item?.role === "scene" ? "场景参考" : label;
           const content = revision?.content;
-          const thumb = content?.format === "media" && content.mimeType.startsWith("image/") ? blobUrl(content.blobId) : null;
-          const caption = `${roleLabel}：${item?.label ?? head?.title ?? "图片"} · ${version === null ? "绑定修订待读取" : `v${version}`}`;
+          const thumb = isImage && content?.format === "media" && content.mimeType.startsWith("image/") ? blobUrl(content.blobId) : null;
+          const caption = `${roleLabel}：${item?.label ?? head?.title ?? (isImage ? "图片" : "视频")} · ${version === null ? "绑定修订待读取" : `v${version}`}`;
           return <button type="button" key={key} disabled={!onOpen} onClick={() => onOpen?.(source.artifactId, source.revisionId)}>
             {thumb ? <img src={thumb} alt="" loading="lazy" /> : null}<span>{caption}</span>
           </button>;
         }
-        return <span key={key}>{source.kind === "blob" ? <img src={blobUrl(source.blobId)} alt="" loading="lazy" /> : null}
+        return <span key={key}>{isImage && source.kind === "blob" ? <img src={blobUrl(source.blobId)} alt="" loading="lazy" /> : null}
           <span>{label}：{inputLabel(source, spec, artifacts, revisions)}</span></span>;
       })}
     </div>;
@@ -330,21 +458,58 @@ function operationCompatibilityReason(entry: PoolModelEntry, op: MediaOperationS
   if (op.kind === "speech" && op.parameters.rate && op.parameters.rate !== "+0%" && entry.binding.providerId !== "edge-tts") {
     return "自定义语速仅 Edge 免费配音支持 — 请回对话调整";
   }
+  if (op.kind === "video") {
+    const p = op.parameters;
+    const isSourceVideo = p.sourceVideoSlot !== undefined || p.videoMode !== undefined;
+    if (isSourceVideo && entry.binding.providerId !== "flow-browser") {
+      return "源视频编辑或延伸仅 Google Flow 支持 — 请回对话调整";
+    }
+    if (entry.binding.providerId === "flow-browser") {
+      if (isSourceVideo && (p.firstFrameSlot !== undefined || p.lastFrameSlot !== undefined || p.referenceImageSlots?.length)) {
+        return "Flow 源视频不能与首尾帧或参考图混用 — 请回对话调整";
+      }
+      if ((p.referenceImageSlots?.length ?? 0) > 3) {
+        return "Flow 每次最多支持 3 张参考图 — 请回对话调整";
+      }
+      if (p.lastFrameSlot !== undefined && p.firstFrameSlot === undefined) {
+        return "Flow 尾帧须与首帧一起使用 — 请回对话调整";
+      }
+      if (p.referenceImageSlots?.length && (p.firstFrameSlot !== undefined || p.lastFrameSlot !== undefined)) {
+        return "Flow 首尾帧与参考图不能混用 — 请回对话调整";
+      }
+      const mediaSlots = [
+        ...(p.firstFrameSlot !== undefined ? [p.firstFrameSlot] : []),
+        ...(p.lastFrameSlot !== undefined ? [p.lastFrameSlot] : []),
+        ...(p.referenceImageSlots ?? []),
+        ...(p.sourceVideoSlot !== undefined ? [p.sourceVideoSlot] : []),
+      ];
+      if (mediaSlots.some(slot => op.inputs[slot]?.kind === "operation_output")) {
+        return "Flow 仅支持已存在的图片或视频，不支持上游待生成产出 — 请回对话调整";
+      }
+    } else if (p.lastFrameSlot !== undefined && p.firstFrameSlot === undefined && entry.binding.providerId !== "minimax") {
+      return "尾帧须与首帧一起使用 — 请回对话调整";
+    }
+  }
   const cap = entry.capabilitySummary;
   if (!cap) return null;
   if (op.kind === "video") {
     const p = op.parameters;
-    if (entry.binding.providerId === "flow-browser" && p.firstFrameSlot !== undefined) {
-      return "Flow 只支持纯文本镜头，请回对话调整";
-    }
     if (cap.requiresFirstFrame && p.firstFrameSlot === undefined) {
       return "需单张首帧图 — 请回对话上传或审阅分镜";
     }
     if (cap.supportsReferenceImages === false && (p.referenceImageSlots?.length || p.lastFrameSlot !== undefined)) {
       return "不支持尾帧或多参考图 — 请回对话调整";
     }
+    if (cap.supportsReferenceImages === false && !cap.requiresFirstFrame && p.firstFrameSlot !== undefined && entry.binding.providerId !== "colab") {
+      return "不支持参考图或关键帧输入 — 请回对话调整";
+    }
+    const isFlowSourceVideo = entry.binding.providerId === "flow-browser" && (p.sourceVideoSlot !== undefined || p.videoMode !== undefined);
     const legacyFlow = p.durationSeconds === 8 && op.model.providerId === "flow-browser" && sameBinding(op.model, entry.binding);
-    if (!legacyFlow && cap.durationSecondsMin !== undefined && cap.durationSecondsMax !== undefined) {
+    if (isFlowSourceVideo) {
+      if (!Number.isInteger(p.durationSeconds) || p.durationSeconds < 1 || p.durationSeconds > FLOW_ORIGINAL_SECONDS) {
+        return `Flow 源视频仅支持 1–${FLOW_ORIGINAL_SECONDS}s（当前 ${p.durationSeconds}s）— 请回对话调整`;
+      }
+    } else if (!legacyFlow && cap.durationSecondsMin !== undefined && cap.durationSecondsMax !== undefined) {
       if (p.durationSeconds < cap.durationSecondsMin || p.durationSeconds > cap.durationSecondsMax) {
         const range = cap.durationSecondsMin === cap.durationSecondsMax
           ? `固定 ${cap.durationSecondsMin}s`
@@ -499,6 +664,7 @@ function ProposalScope({
 }) {
   const final = spec.operations.find(item => item.operationId === spec.finalOutput.operationId);
   const originals = isFlowOriginalPlan(spec);
+  const candidatePlan = singleShotCandidatePlan(spec);
   const [scopeOpen, setScopeOpen] = useState(false);
   const reuses = specReusesMedia(spec);
   const targetLine = outputTargetLabel(spec, works);
@@ -521,11 +687,11 @@ function ProposalScope({
     keptLine = parts.join(" · ");
   }
   return <>
-    {!originals ? <p className="agent-proposal-final">最终产出：{final?.kind === "render"
+    {!originals && !candidatePlan ? <p className="agent-proposal-final">最终产出：{final?.kind === "render"
       ? final.parameters.assembly === "code_project" ? `工程产出${reuses ? " · 重新渲染" : ""}`
       : `视频成片${reuses ? " · 重新合成" : ""}` : final ? KINDS[final.kind] : "作品"}</p> : null}
     {final?.kind === "render" && final.parameters.assembly !== "code_project" ? <p className="agent-operation-order">{canvasLabel(final.parameters)}</p> : null}
-    {!originals && targetLine ? <p className="agent-operation-order">交付到：{targetLine}</p> : null}
+    {!originals && !candidatePlan && targetLine ? <p className="agent-operation-order">交付到：{targetLine}</p> : null}
     <VideoAnchors spec={spec} works={works} artifacts={artifacts} revisions={revisions} onOpen={onOpen} />
     {keptLine ? <p className="agent-operation-order">{keptLine}</p> : null}
     {audioSummary ? <AudioSummaryView summary={audioSummary} />
@@ -535,7 +701,7 @@ function ProposalScope({
         ? final.parameters.audioMode === "preserve" ? "保留镜头原声，无音轨片段补等长静音" : "全片静音，不保留镜头原声"
         : final.parameters.assembly === "timed_narrated_concat" ? "旁白替换原声；旁白不足补静音，超出画面时长则不生成"
         : "旁白替换原声；保留完整内容，必要时停留尾帧或补静音"}</p>
-      : final?.kind === "video" && !originals ? <p className="agent-operation-order">声音：{final.parameters.audioMode === "native" ? "原生音频" : "全片静音"}</p> : null}
+      : final?.kind === "video" && !originals && !candidatePlan ? <p className="agent-operation-order">声音：{final.parameters.audioMode === "native" ? "原生音频" : "全片静音"}</p> : null}
     {spec.operations.filter(op => op.kind === "render").map(op => <p className="agent-operation-order" key={op.operationId}>
       {op.parameters.assembly === "code_project" ? <>工程渲染：输出 {op.parameters.outputPath} · {op.parameters.expectedMediaKind === "video" ? "视频" : op.parameters.expectedMediaKind === "image" ? "图片" : "音频"}</>
         : op.parameters.assembly === "mixed_concat" || op.parameters.assembly === "timed_narrated_concat"
@@ -547,7 +713,10 @@ function ProposalScope({
     </p>)}
     <details className="agent-scope-details" onToggle={event => setScopeOpen(event.currentTarget.open)}><summary>查看制作范围 · {spec.operations.length} 项操作</summary>
       <ul className="agent-proposal-operations">{spec.operations.map((op, index) => {
-        const opTitle = originals ? `原片 ${index + 1}` : operationDisplayName(op, spec.operations, reuses);
+        const opTitle = candidatePlan && op.kind === "video"
+          ? `候选 ${index + 1}`
+          : originals ? `原片 ${index + 1}` : operationDisplayName(op, spec.operations, reuses);
+        const hdUnit = candidatePlan && op.kind === "video" ? "本版" : "本镜";
         const kindPool = op.kind !== "render" ? poolModels.filter(m => m.kind === op.kind && m.availability === "configured") : [];
         const modelInfo = op.model ? modelLabelOf(op.model, spec, poolModels) : null;
         const isColabOp = op.model?.providerId === "colab" || modelInfo?.externalUnit === "colab_cu";
@@ -555,15 +724,15 @@ function ProposalScope({
         const flowQuote = (op.kind === "video" || op.kind === "music") ? op.externalQuote : undefined;
         return <li key={op.operationId}>
           <strong>{opTitle}</strong><span className="agent-operation-line">{operationSummary(op)}</span>
-          {originals && op === final && targetLine ? <span className="agent-operation-line">交付到：{targetLine}</span> : null}
+          {(originals || candidatePlan) && op === final && targetLine ? <span className="agent-operation-line">交付到：{targetLine}</span> : null}
           <span className="agent-operation-line">
             {flowQuote
               ? flowQuote.credits === null ? "会员未标价 · 本次扣点未知 · 仅提交一次"
               : `本次${simulated ? "模拟" : "实时"}总价 ${flowQuote.credits} ${flowUnitLabel(flowQuote.unit)}${
                 op.kind === "video" && op.parameters.hdMaxCredits !== undefined
                   ? op.parameters.hdMaxCredits > 0
-                    ? ` · 优先 1080p 本镜最多另用 ${op.parameters.hdMaxCredits} 积分`
-                    : " · 优先 1080p 本镜额外 0 积分"
+                    ? ` · 优先 1080p ${hdUnit}最多另用 ${op.parameters.hdMaxCredits} 积分`
+                    : ` · 优先 1080p ${hdUnit}额外 0 积分`
                   : ""
               } · 最多 ${op.maxCreateAttempts} 次`
               : isFlowOp
@@ -615,6 +784,8 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   const speechMinor = speech.reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
   const colabCount = proposal.spec.operations.filter(op => op.model?.providerId === "colab").length;
   const allFlowOps = proposal.spec.operations.filter(op => op.model?.providerId === "flow-browser");
+  const candidatePlan = singleShotCandidatePlan(proposal.spec);
+  const hdUnit = candidatePlan ? "版" : "镜";
   const flowVideoOps = proposal.spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "video" }> => op.kind === "video" && op.externalQuote?.unit === "flow_video_credits",
   );
@@ -625,10 +796,10 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   const flowVideoHdMultiOutput = flowVideoHdOps.some(op => (op.externalQuote?.outputCount ?? op.parameters.outputCount ?? 1) > 1);
   const flowVideoHdDistinct = [...new Set(flowVideoHdPerShot)];
   const flowVideoHdScopeText = flowVideoHdOps.length === 1 && flowVideoOps.length === 1
-    ? `本镜最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`
+    ? `本${hdUnit}最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`
     : flowVideoHdDistinct.length === 1
-      ? `每镜最多另用 ${flowVideoHdDistinct[0]} Flow 视频积分，共 ${flowVideoHdOps.length} 镜合计最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`
-      : `各镜最多另用 ${flowVideoHdPerShot.join(" / ")} 积分，共 ${flowVideoHdOps.length} 镜合计最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`;
+      ? `每${hdUnit}最多另用 ${flowVideoHdDistinct[0]} Flow 视频积分，共 ${flowVideoHdOps.length} ${hdUnit}合计最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`
+      : `各${hdUnit}最多另用 ${flowVideoHdPerShot.join(" / ")} 积分，共 ${flowVideoHdOps.length} ${hdUnit}合计最多另用 ${flowVideoHdMaxCredits} Flow 视频积分`;
   const flowMusicOps = proposal.spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "music" }> => op.kind === "music" && op.externalQuote?.unit === "flow_music_credits",
   );
@@ -647,7 +818,9 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
     && flowVideoCredits + flowVideoHdMaxCredits > flowVideoBalance;
   const flowMusicInsufficient = flowMusicBalance !== undefined && flowMusicCredits > flowMusicBalance;
   const flowMissingQuote = allFlowOps.some(op => (op.kind !== "video" && op.kind !== "music") || !op.externalQuote);
-  const multiShot = isFlowOriginalPlan(proposal.spec) && !flowMissingQuote && flowVideoOps.length > 1
+  const multiCandidate = Boolean(candidatePlan) && !flowMissingQuote && flowVideoOps.length === candidatePlan!.count
+    && flowVideoOps.every(op => op.externalQuote!.outputCount === 1);
+  const multiShot = !multiCandidate && isFlowOriginalPlan(proposal.spec) && !flowMissingQuote && flowVideoOps.length > 1
     && flowVideoOps.every(op => op.externalQuote!.outputCount === 1);
   const hasCnyPaidOps = proposal.spec.maxSpend.amountMinor > 0 || proposal.spec.operations.some(
     op => op.model?.providerId !== "flow-browser" && op.model?.providerId !== "colab" && (op.quotePerAttempt.amountMinor ?? 0) > 0,
@@ -659,14 +832,19 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
       <p className="agent-proposal-price-headline">{estimated ? "估算" : "报价"} {money(totalMinor)} · 本次授权 {money(proposal.spec.maxSpend.amountMinor)}。{estimated ? "估算不代表实际账单或供应商账单封顶。" : "报价不代表实际账单。"}</p>
     ) : null}
     {flowVideoOps.length > 0 ? <p className={`agent-model-note agent-flow-video-quote-note${pureFlowProposal ? " agent-proposal-price-headline" : ""}`}>
-      Flow 视频{simulated ? "模拟" : "实时"}总价：{flowVideoCredits} Flow 视频积分（{multiShot
-        ? `确认一次，分 ${flowVideoOps.length} 镜各生成一次` : flowOutputSummary(flowVideoOps, "条")}）
+      Flow 视频{simulated ? "模拟" : "实时"}总价：{flowVideoCredits} Flow 视频积分（{multiCandidate
+        ? candidatePlan?.sourceVideoMode
+          ? `确认一次，基于同一条源片生成 ${flowVideoOps.length} 个候选（各独立生成一次）`
+          : `确认一次，单镜 ${flowVideoOps.length} 个候选各生成一次`
+        : multiShot
+          ? `确认一次，分 ${flowVideoOps.length} 镜各生成一次`
+          : flowOutputSummary(flowVideoOps, "条")}）
       {flowVideoBalance !== undefined ? ` · 账户余额 ${flowVideoBalance} 积分` : ""}
     </p> : null}
     {flowVideoHdOps.length > 0 ? <p className="agent-model-note agent-flow-hd-budget-note">
       {flowVideoHdMaxCredits > 0
         ? `优先官方 1080p 高清预算：${flowVideoHdScopeText}（与生成报价分开核算，每次按最高可用交付单文件，原片保留在官方项目${flowVideoHdMultiOutput ? "；单次页面产出多条时仅对选定入库的 1 条尝试 1080p" : ""}）`
-        : `优先官方 1080p：${flowVideoHdOps.length > 1 ? `每镜额外预算上限 0 Flow 视频积分（共 ${flowVideoHdOps.length} 镜）` : "额外预算上限 0 Flow 视频积分"}（原片保留在官方项目${flowVideoHdMultiOutput ? "；单次页面产出多条时仅对选定入库的 1 条尝试 1080p" : ""}）`}
+        : `优先官方 1080p：${flowVideoHdOps.length > 1 ? `每${hdUnit}额外预算上限 0 Flow 视频积分（共 ${flowVideoHdOps.length} ${hdUnit}）` : "额外预算上限 0 Flow 视频积分"}（原片保留在官方项目${flowVideoHdMultiOutput ? "；单次页面产出多条时仅对选定入库的 1 条尝试 1080p" : ""}）`}
     </p> : null}
     {flowVideoHdBalanceTight ? <p className="agent-model-note agent-flow-hd-balance-note">
       当前余额 {flowVideoBalance} 积分够生成原片，可能不足以覆盖全部 1080p 高清预算（最多另用 {flowVideoHdMaxCredits} 积分），不足时按 720p 原片交付。
@@ -896,6 +1074,8 @@ export const ProposalCard = memo(function ProposalCard({
       : "按本次选择开始制作"
     : "确认制作";
 
+  const candidatePlan = singleShotCandidatePlan(proposal.spec);
+  const srcVideoPlan = sourceVideoPlan(proposal.spec);
   const showPrimaryButton = offerReady || proposal.state === "accepted" || rebinding || (ready && (needsInitialSelection || quoteExpired));
   const showRefreshQuoteButton = Boolean(
     onRebind
@@ -908,11 +1088,38 @@ export const ProposalCard = memo(function ProposalCard({
 
   return <div className="frame-production-proposal" data-state={proposal.state}>
     <header><strong>{proposal.spec.title}</strong><span>{expired ? "已过期" : quoteExpired ? "报价已过期" : blockingRun ? "暂不可确认" : PROPOSAL_STATE_LABEL[proposal.state]}</span></header>
-    {isFlowOriginalPlan(proposal.spec)
-      ? <FlowOriginalSummary count={proposal.spec.operations.length} autoEdit={proposalAutoEdit} context="proposal" proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null} />
-      : proposalAutoEdit !== null
-      ? <p className="agent-model-note" role="note">{describeAutoEditHint(proposalAutoEdit, "proposal", { proposalAccepted: proposal.state === "accepted" || proposal.acceptedRunId !== null })}</p>
-      : null}
+    {(() => {
+      if (candidatePlan) {
+        return <FlowOriginalSummary
+          count={candidatePlan.count}
+          isCandidate
+          candidateSeconds={candidatePlan.sourceVideoMode ? null : candidatePlan.shotSeconds}
+          sourceVideoMode={candidatePlan.sourceVideoMode}
+          sourceSeconds={candidatePlan.sourceVideoMode ? candidatePlan.shotSeconds : null}
+          showHint={isFlowOriginalPlan(proposal.spec)}
+          autoEdit={proposalAutoEdit}
+          context="proposal"
+          proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null}
+        />;
+      }
+      if (srcVideoPlan) {
+        return <FlowOriginalSummary
+          count={srcVideoPlan.count}
+          sourceVideoMode={srcVideoPlan.mode}
+          sourceSeconds={srcVideoPlan.sourceSeconds}
+          autoEdit={proposalAutoEdit}
+          context="proposal"
+          proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null}
+        />;
+      }
+      if (isFlowOriginalPlan(proposal.spec)) {
+        return <FlowOriginalSummary count={proposal.spec.operations.length} autoEdit={proposalAutoEdit} context="proposal" proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null} />;
+      }
+      if (proposalAutoEdit !== null) {
+        return <p className="agent-model-note" role="note">{describeAutoEditHint(proposalAutoEdit, "proposal", { proposalAccepted: proposal.state === "accepted" || proposal.acceptedRunId !== null })}</p>;
+      }
+      return null;
+    })()}
     <ProposalScope
       simulated={proposal.priceDisclosure.startsWith("【模拟报价】")} spec={proposal.spec}
       audioSummary={proposal.audioSummary}
@@ -1003,12 +1210,13 @@ export const ProposalCard = memo(function ProposalCard({
                 const hdPerShot = hdOps.map(op => (op.parameters.hdMaxCredits ?? 0) * op.maxCreateAttempts);
                 const hdExtra = hdPerShot.reduce((sum, credits) => sum + credits, 0);
                 const hdDistinct = [...new Set(hdPerShot)];
+                const hdUnit = candidatePlan ? "版" : "镜";
                 const hdSuffix = hdExtra > 0
                   ? hdOps.length === 1
-                    ? ` + 1080p 本镜最多另用 ${hdExtra} 积分`
+                    ? ` + 1080p 本${hdUnit}最多另用 ${hdExtra} 积分`
                     : hdDistinct.length === 1
-                      ? ` + 1080p 每镜最多另用 ${hdDistinct[0]} 积分（共 ${hdOps.length} 镜合计 ${hdExtra} 积分）`
-                      : ` + 1080p 各镜最多另用 ${hdPerShot.join(" / ")} 积分（合计 ${hdExtra} 积分）`
+                      ? ` + 1080p 每${hdUnit}最多另用 ${hdDistinct[0]} 积分（共 ${hdOps.length} ${hdUnit}合计 ${hdExtra} 积分）`
+                      : ` + 1080p 各${hdUnit}最多另用 ${hdPerShot.join(" / ")} 积分（合计 ${hdExtra} 积分）`
                   : "";
                 costParts.push(`${flowCredits} ${flowUnitLabel(flowUnit)}（产出 ${flowOutputs} ${unitNoun}）${hdSuffix}`);
               }
@@ -1032,8 +1240,9 @@ export const ProposalCard = memo(function ProposalCard({
             const exceptionOps = distinctRevs.length > 1
               ? ops.filter(op => op.model.configurationRevisionId !== baseRev)
               : [];
-            const unitKindNoun = kind === "video" ? "镜" : "项";
-            const unitItemLabel = kind === "video" ? "镜头" : KINDS[kind];
+            const isVideoCandidate = kind === "video" && Boolean(candidatePlan);
+            const unitKindNoun = isVideoCandidate ? "版" : kind === "video" ? "镜" : "项";
+            const unitItemLabel = isVideoCandidate ? "候选" : kind === "video" ? "镜头" : KINDS[kind];
 
             return <li key={kind} className="agent-proposal-model-row">
               <div className="agent-proposal-model-main">
@@ -1056,7 +1265,7 @@ export const ProposalCard = memo(function ProposalCard({
                     <>
                       <strong>主选：{baseInfo.full}</strong>
                       <span className="agent-proposal-shot-exceptions">
-                        {kind === "video" ? "单镜例外" : "单项例外"}：{exceptionOps.map(ex => {
+                        {isVideoCandidate ? "单版例外" : kind === "video" ? "单镜例外" : "单项例外"}：{exceptionOps.map(ex => {
                           const idx = ops.indexOf(ex) + 1;
                           return `${unitItemLabel} ${idx} 用 ${modelLabelOf(ex.model, proposal.spec, poolModels).full}`;
                         }).join("；")}
@@ -1105,8 +1314,9 @@ export const ProposalCard = memo(function ProposalCard({
               const unifyChosen = kindPool.find(m => sameBinding(m.binding, representativeOp.model));
               const unifyReason = unifyChosen ? batchCompatibilityReason(unifyChosen, ops) : "当前型号不可用";
               const hasIncompatibleOption = kindPool.some(entry => batchCompatibilityReason(entry, batchTargetOps) !== null);
-              const unitShort = kind === "video" ? "镜" : "项";
-              const unitNoun = kind === "video" ? "镜头" : "项目";
+              const isVideoCandidate = kind === "video" && Boolean(candidatePlan);
+              const unitShort = isVideoCandidate ? "版" : kind === "video" ? "镜" : "项";
+              const unitNoun = isVideoCandidate ? "候选" : kind === "video" ? "镜头" : "项目";
 
               if (kindPool.length === 0) {
                 return <div key={kind} className="agent-proposal-empty-pool">
@@ -1351,7 +1561,9 @@ function formatFlowObservedBalances(flow: FlowExecutionEvidence | undefined, uni
   return `观测余额（不推算单次扣费）：${parts.join(" · ")} ${unitLabel}`;
 }
 
-function FlowRunEvidence({ run, proposal, originals }: { run: Run; proposal: Proposal | null | undefined; originals: boolean }) {
+function FlowRunEvidence({ run, proposal, originals, candidates = false }: {
+  run: Run; proposal: Proposal | null | undefined; originals: boolean; candidates?: boolean;
+}) {
   const ops = run.operations.filter(
     op => op.usage?.externalUnit === "flow_video_credits" || op.usage?.externalUnit === "flow_music_credits",
   );
@@ -1400,7 +1612,7 @@ function FlowRunEvidence({ run, proposal, originals }: { run: Run; proposal: Pro
         : null;
       const receipt = usage.providerReceiptId ? `回执 ${usage.providerReceiptId}` : null;
       return <div key={op.operationId}>
-        <p>{[operationLabel(op, run.operations, originals), channelLabel, countLabel, downloadTag, media].filter(Boolean).join(" · ")}</p>
+        <p>{[operationLabel(op, run.operations, originals, candidates), channelLabel, countLabel, downloadTag, media].filter(Boolean).join(" · ")}</p>
         <p>{[quoted, hdCap, "实扣未知", delta, balances, receipt].filter(Boolean).join(" · ")}</p>
       </div>;
     })}
@@ -1414,11 +1626,12 @@ function isFlowOriginalRun(run: Run, proposal: Proposal | null | undefined) {
     return isFlowOriginalPlan(proposal.spec) && proposal.spec.operations.length === ops.length
       && ops.every((op, i) => op.operationId === proposal.spec.operations[i]!.operationId);
   }
-  // 刷新时提案可能尚未读到。只按已落盘的 Flow 视频和实测时长识别，旧 8 秒任务沿用原展示。
+  // 刷新时提案可能尚未读到：识别 15s 标准 Flow 原片与超 15s 延伸原片；旧 8 秒任务沿用原展示不误认。
   return ops.some(op => op.state === "succeeded") && ops.every(op => {
     if (op.state !== "succeeded") return !op.usage || op.usage.externalUnit === "flow_video_credits";
     const duration = op.media?.durationMs ?? op.usage?.mediaDurationMs;
-    return op.usage?.externalUnit === "flow_video_credits" && duration != null && Math.round(duration / 1000) === FLOW_ORIGINAL_SECONDS;
+    if (op.usage?.externalUnit !== "flow_video_credits" || duration == null) return false;
+    return Math.round(duration / 1000) === FLOW_ORIGINAL_SECONDS || duration > 15_500;
   });
 }
 
@@ -1469,7 +1682,14 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
   const originProposalId = run.origin.kind === "proposal" ? run.origin.proposalId : null;
   const proposal = originProposalId ? proposals.find(item => item.id === originProposalId) : null;
   const originals = isFlowOriginalRun(run, proposal);
-  const outputs = originals ? flowOriginalOutputs(run, revisions) : run.outputRevisions.map(ref => ({ ref, number: undefined }));
+  const candidateRun = singleShotCandidateRun(run, proposal);
+  const srcVideoRun = proposal ? sourceVideoPlan(proposal.spec) : null;
+  const isCandidate = candidateRun !== null;
+  const hasExtendedOriginal = !proposal && originals && run.operations.some(op => {
+    const ms = op.media?.durationMs ?? op.usage?.mediaDurationMs;
+    return typeof ms === "number" && ms > 15_500;
+  });
+  const outputs = originals || isCandidate ? flowOriginalOutputs(run, revisions) : run.outputRevisions.map(ref => ({ ref, number: undefined }));
   const finished = run.operations.filter(op => op.state === "succeeded").length;
   const ended = runEnded(run.state);
   const videoOps = run.operations.filter(op => op.kind === "video");
@@ -1480,23 +1700,59 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
   return <div className="agent-run" data-state={run.state}>
     <header><strong>{run.title}</strong><span>{RUN_STATE_LABEL[run.state]}</span></header>
     {run.state === "unknown" ? <p className="agent-run-unknown-note" role="status">执行结果待核实，尚未确认成功；核对完成前请勿重复提交制作。</p> : null}
-    {originals ? <FlowOriginalSummary count={run.operations.length} showHint={!ended || finished > 0 || getProposalAutoEdit(proposal as ProposalWithAutoEdit) !== null} autoEdit={getProposalAutoEdit(proposal as ProposalWithAutoEdit)} context="run" hasSucceededOriginals={finished > 0} /> : null}
+    {(() => {
+      if (candidateRun) {
+        return <FlowOriginalSummary
+          count={candidateRun.count}
+          isCandidate
+          candidateSeconds={candidateRun.sourceVideoMode ? null : candidateRun.shotSeconds}
+          sourceVideoMode={candidateRun.sourceVideoMode}
+          sourceSeconds={candidateRun.sourceVideoMode ? candidateRun.shotSeconds : null}
+          showHint={originals && (!ended || finished > 0 || getProposalAutoEdit(proposal as ProposalWithAutoEdit) !== null)}
+          autoEdit={getProposalAutoEdit(proposal as ProposalWithAutoEdit)}
+          context="run"
+          hasSucceededOriginals={finished > 0}
+        />;
+      }
+      if (srcVideoRun && srcVideoRun.count === run.operations.length) {
+        return <FlowOriginalSummary
+          count={srcVideoRun.count}
+          sourceVideoMode={srcVideoRun.mode}
+          sourceSeconds={srcVideoRun.sourceSeconds}
+          showHint={!ended || finished > 0 || getProposalAutoEdit(proposal as ProposalWithAutoEdit) !== null}
+          autoEdit={getProposalAutoEdit(proposal as ProposalWithAutoEdit)}
+          context="run"
+          hasSucceededOriginals={finished > 0}
+        />;
+      }
+      if (originals) {
+        return <FlowOriginalSummary
+          count={run.operations.length}
+          actualDurationOnly={hasExtendedOriginal}
+          showHint={!ended || finished > 0 || getProposalAutoEdit(proposal as ProposalWithAutoEdit) !== null}
+          autoEdit={getProposalAutoEdit(proposal as ProposalWithAutoEdit)}
+          context="run"
+          hasSucceededOriginals={finished > 0}
+        />;
+      }
+      return null;
+    })()}
     <p>{run.operations.length} 个制作步骤 · 已完成 {finished}{percent !== null ? `（${percent}%）` : ""}
-      {videoOps.length > 0 ? ` · 已可播放 ${playableShots}/${videoOps.length} 镜` : null}
-      {originals && finished > outputs.length ? ` · ${finished - outputs.length} 条原片暂不可查看` : null}</p>
+      {videoOps.length > 0 ? ` · 已可播放 ${playableShots}/${videoOps.length} ${isCandidate ? "版" : "镜"}` : null}
+      {(originals || isCandidate) && finished > outputs.length ? ` · ${finished - outputs.length} ${isCandidate ? "个候选" : "条原片"}暂不可查看` : null}</p>
     <ol className="agent-run-operations">{run.operations.map(op => {
       const opStateLabel = op.state === "pending" && ended ? "未执行"
         : run.state === "unknown" && op.state !== "succeeded" ? "结果待核实"
         : OP_STATE_LABEL[op.state];
       return <li key={op.operationId} data-state={run.state === "unknown" && op.state !== "succeeded" ? "unknown" : op.state}>
-      <span>{operationLabel(op, run.operations, originals)}{originals ? flowOriginalFacts(op, simulated) : flowVideoOutputFacts(op, simulated)}</span><small>{opStateLabel}</small>
+      <span>{operationLabel(op, run.operations, originals, isCandidate)}{originals || isCandidate ? flowOriginalFacts(op, simulated) : flowVideoOutputFacts(op, simulated)}</span><small>{opStateLabel}</small>
     </li>;
     })}</ol>
     {simulated ? <p className="agent-model-note">模拟执行 · 无真实媒体扣费</p> : null}
     {run.issue ? <p role="status">{run.issue.message}</p> : null}
     {run.audioSummary ? <AudioSummaryView summary={run.audioSummary} title="本次制作的声音" /> : null}
     <ColabRunEvidence run={run} />
-    <FlowRunEvidence run={run} proposal={proposal} originals={originals} />
+    <FlowRunEvidence run={run} proposal={proposal} originals={originals} candidates={isCandidate} />
     <p>{run.finance == null ? "本次制作无供应商费用记账。"
       : run.finance.state === "settled" ? `费用已核对 · ${money(run.finance.settledMinor)}`
       : run.finance.state === "pending_reconciliation"
@@ -1511,7 +1767,8 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
         const rev = revisions?.[`${ref.artifactId}:${ref.revisionId}`];
         const isVideo = artifact?.kind === "video" || (rev?.content.format === "media" && rev.content.mimeType.startsWith("video/"));
         const versionTag = rev ? ` v${rev.revisionNumber}` : "";
-        const label = originals ? number === undefined ? `查看产出 ${index + 1}` : `查看原片 ${number}`
+        const label = isCandidate ? (number === undefined ? `查看候选 ${index + 1}` : `查看候选 ${number}`)
+          : originals ? number === undefined ? `查看产出 ${index + 1}` : `查看原片 ${number}`
           : run.outputRevisions.length > 1
           ? artifact
             ? `查看${isVideo ? "成片视频" : artifact.title}${versionTag}`

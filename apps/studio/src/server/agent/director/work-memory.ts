@@ -9,7 +9,8 @@ import { requireWork } from "../creative-work.js";
 import { stmt, type AgentDatabase } from "../db.js";
 import { AgentToolError } from "../errors.js";
 import { canonicalJson } from "../util.js";
-import { videoImageFeatures, videoImageSlots } from "../video-image-inputs.js";
+import { detectMultiCandidateIntent } from "../flow-video-plan.js";
+import { hasFlowSourceVideo, videoImageFeatures, videoImageSlots } from "../video-image-inputs.js";
 
 // 同作品精简创作记忆 + 实时来源进度投影 + prepare_production 薄护栏。
 // 纯数据与只读投影，不建自定义工作流引擎或步骤状态机；执行仍完全沿用现有 Pi 会话与业务工具。
@@ -936,6 +937,34 @@ export function assertPreExpandDirectorGuards(
   const videoOps = rawSpec.operations.filter((op): op is Extract<ToolProductionIntent["operations"][number], { kind: "video" }> => op.kind === "video");
   if (videoOps.length === 0) return;
 
+  // 0) 单镜多候选防暗重复：仅在用户本轮明确要求 2–4 个版本/候选时才允许 outputCount > 1 或同镜重复操作。
+  const multiCountOps = videoOps.filter(op => (op.parameters.outputCount ?? 1) > 1);
+  const candidateIntent = detectMultiCandidateIntent(cleaned);
+  if (multiCountOps.length > 0) {
+    if (!candidateIntent.requested) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        "本轮未明确要求单镜生成多个候选版本，默认仅生成 1 条（outputCount=1）；严禁暗自重复生成。需要多版本对比时请由用户明确指定 2–4 个版本。",
+      );
+    }
+    const requestedCount = multiCountOps[0]!.parameters.outputCount!;
+    if (candidateIntent.explicitCount !== null && requestedCount !== candidateIntent.explicitCount) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `本轮用户明确要求 ${candidateIntent.explicitCount} 个候选版本，但提案传入了 outputCount=${requestedCount}；请严格按用户要求的版本数提交。`,
+      );
+    }
+  } else if (videoOps.length > 1 && !candidateIntent.requested) {
+    // 防止绕过 outputCount，暗自提交完全相同的视频操作副本。
+    const signatures = new Set(videoOps.map(op => canonicalJson({ model: op.model, inputs: op.inputs, parameters: op.parameters })));
+    if (signatures.size < videoOps.length) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        "检测到同一提案中存在完全重复的视频镜头操作，且本轮未明确要求多候选版本；已拒绝暗自重复生成。",
+      );
+    }
+  }
+
   // 1) 单镜缺口而非整片时长采购
   const gapMatch = EXPLICIT_GAP_REQUEST.exec(cleaned);
   let explicitGapSec: number | null = gapMatch ? Number(gapMatch[1] ?? gapMatch[2] ?? gapMatch[3]) : null;
@@ -1023,8 +1052,11 @@ export function assertPostBindDirectorGuards(
       const hasBoundImage = (op: Extract<OperationRequest, { kind: "video" }>): boolean =>
         videoImageSlots(op.parameters).length > 0
         || op.inputs.some(inp => inp.kind === "operation_output" && imageProducerIds.has(inp.producerOperationId));
-      const boundOps = videoOps.filter(hasBoundImage);
-      const unboundOps = videoOps.filter(op => !hasBoundImage(op));
+      // Flow 源视频编辑/延伸本身以 sourceVideoSlot 作为视觉锚点且协议禁止与图片混用，不得将其原片输入误判为丢图。
+      const hasBoundVisual = (op: Extract<OperationRequest, { kind: "video" }>): boolean =>
+        hasBoundImage(op) || hasFlowSourceVideo(op.parameters);
+      const boundOps = videoOps.filter(hasBoundVisual);
+      const unboundOps = videoOps.filter(op => !hasBoundVisual(op));
       const opPrompt = (op: Extract<OperationRequest, { kind: "video" }>): string =>
         op.inputs.flatMap(inp => inp.kind === "text" ? [inp.text] : []).join("\n");
 
@@ -1100,10 +1132,28 @@ export function assertPostBindDirectorGuards(
     const hasRisk = (stored?.memory.referenceSamples ?? []).some(s => s.status !== "approved" && usedKeys.has(s.referenceKey))
       || EXPLICIT_SAMPLE_RISK_CUE.test(cleaned);
     if (hasRisk) {
-      if (!(videoOps.length === 1 && intent.purpose === "draft" && videoOps[0]!.parameters.durationSeconds <= 6)) {
+      const singleOp = videoOps.length === 1 ? videoOps[0]! : null;
+      const isFlowSingleSample = Boolean(
+        singleOp
+        && intent.purpose === "draft"
+        && singleOp.model.providerId === "flow-browser"
+        && (singleOp.parameters.outputCount ?? 1) === 1
+        && singleOp.parameters.durationSeconds <= 15,
+      );
+      const isNonFlowSmallSample = Boolean(
+        singleOp
+        && intent.purpose === "draft"
+        && singleOp.model.providerId !== "flow-browser"
+        && (singleOp.parameters.outputCount ?? 1) === 1
+        && singleOp.parameters.durationSeconds <= 6,
+      );
+      if (!isFlowSingleSample && !isNonFlowSmallSample) {
+        const flowOnly = videoOps.every(op => op.model.providerId === "flow-browser");
         throw new AgentToolError(
           "INVALID_INPUT",
-          "所选参考图存在一致性/画面风险且尚未通过小样验证：请先准备 1 条短小样（1 镜、≤6 秒、purpose=\"draft\"）验证参考图效果，待用户确认小样后再提交整批制作；若用户明确要求跳过小样直接全量生成可再提交。",
+          flowOnly
+            ? "所选参考图存在一致性/画面风险且尚未通过小样验证：Flow 渠道请先准备 1 条小样（1 镜、单候选、最长 15 秒、purpose=\"draft\"）验证参考图效果，待用户确认小样后再提交多镜、多候选或整批制作；若用户明确要求跳过小样直接全量生成可再提交。"
+            : "所选参考图存在一致性/画面风险且尚未通过小样验证：请先准备 1 条短小样（1 镜、≤6 秒、purpose=\"draft\"；若为 Flow 渠道须 1 镜、单候选、最长 15 秒 draft）验证参考图效果，待用户确认小样后再提交整批制作；若用户明确要求跳过小样直接全量生成可再提交。",
         );
       }
       isSmallSample = true;

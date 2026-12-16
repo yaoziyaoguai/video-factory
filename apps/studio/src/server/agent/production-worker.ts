@@ -16,6 +16,7 @@ import { issueSubmitPermit } from "./submit-permit.js";
 import { getWorkRow, parseCreationState, setReviewItemDraft, setVideoOutput, type WorkRow } from "./creative-work.js";
 import { parseEdgeAttemptDub } from "./edge-speech.js";
 import { parseFinishingQcReceipt } from "./finishing-qc.js";
+import { isSingleShotCandidatePlan } from "./flow-video-plan.js";
 import { registerSubtitle, registerTtsVoiceAndSubtitle, reviewedNarration } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
 import { enqueueContinuationOnRunTerminal, hasWaitingContinuationForRun } from "./director/continuation.js";
@@ -492,7 +493,11 @@ export class ProductionWorker {
       : op.kind === "render" && op.parameters.assembly === "code_project"
         ? { image: "图片", audio: "音频", video: "合成视频" }[op.parameters.expectedMediaKind]
       : "合成视频";
-    const title = final ? run.title : `${run.title} · ${kindLabel} ${snapshot.spec.operations.filter(item => item.kind === op.kind).findIndex(item => item.operationId === op.operationId) + 1}`;
+    const candidatePlan = "scope" in snapshot.spec ? isSingleShotCandidatePlan(snapshot.spec) : null;
+    const peerIndex = snapshot.spec.operations.filter(item => item.kind === op.kind).findIndex(item => item.operationId === op.operationId) + 1;
+    const title = candidatePlan && op.kind === "video"
+      ? `${run.title} · 候选 ${peerIndex}`
+      : final ? run.title : `${run.title} · ${kindLabel} ${peerIndex}`;
     const artifactKind = op.kind === "speech" || op.kind === "music" ? "audio" : op.kind === "image" ? "image" : op.kind === "video" ? "video"
       : op.kind === "render" && op.parameters.assembly === "code_project" ? op.parameters.expectedMediaKind
       : "video";

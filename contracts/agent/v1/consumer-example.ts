@@ -278,3 +278,13 @@ export const modelSelectionRequiredBlocker = {
   message: "请先选择本次使用的视频模型。",
   action: "select_model",
 } satisfies AcceptanceBlocker;
+
+export const reuseLibraryAsset = {
+  kind: "library_asset",
+  ref: { kind: "attempt_output", runId: "run_flow_1", operationId: "shot_1", attemptId: "att_flow_1", blobId: "blob_flow_1" },
+} satisfies LibrarySelection;
+
+// 混合分支的运行时排他性由 examples.json 的 oneOf 反例校验；此处验证独立素材分支必须带 ref。
+// @ts-expect-error 独立素材选择缺少精确 ref 坐标不合法。
+const incompleteLibraryAssetSelection: LibrarySelection = { kind: "library_asset", sourceVideo: { artifactId: "video_1", revisionId: "video_v1" } };
+void incompleteLibraryAssetSelection;

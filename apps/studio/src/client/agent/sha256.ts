@@ -13,6 +13,67 @@ const K = new Uint32Array([
 ]);
 
 const DEFAULT_SLICE_BYTES = 1024 * 1024;
+const HASH_YIELD_STEP_BYTES = 256 * 1024;
+const HASH_YIELD_BUDGET_MS = 8;
+
+function monotonicNow(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+interface MainThreadYielder {
+  yieldNow: (signal?: AbortSignal) => Promise<void>;
+  close: () => void;
+}
+
+/** 协作式让出主线程：优先使用 scheduler.yield，其次复用单条 MessageChannel 宏任务，避免大文件哈希阻塞渲染或被 fake timers 挂起。 */
+function createMainThreadYielder(): MainThreadYielder {
+  const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+  if (typeof scheduler?.yield === "function") {
+    const yieldFn = scheduler.yield.bind(scheduler);
+    return {
+      yieldNow: async (signal?: AbortSignal) => {
+        signal?.throwIfAborted();
+        await yieldFn();
+        signal?.throwIfAborted();
+      },
+      close: () => {},
+    };
+  }
+  if (typeof MessageChannel === "function") {
+    const channel = new MessageChannel();
+    return {
+      yieldNow: (signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) { reject(signal.reason ?? new DOMException("Aborted", "AbortError")); return; }
+        const onAbort = () => {
+          channel.port1.onmessage = null;
+          reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        channel.port1.onmessage = () => {
+          channel.port1.onmessage = null;
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        channel.port2.postMessage(null);
+      }),
+      close: () => {
+        channel.port1.onmessage = null;
+        channel.port1.close();
+        channel.port2.close();
+      },
+    };
+  }
+  return {
+    yieldNow: async (signal?: AbortSignal) => {
+      signal?.throwIfAborted();
+      await Promise.resolve();
+      signal?.throwIfAborted();
+    },
+    close: () => {},
+  };
+}
 
 export class Sha256 {
   private h0 = 0x6a09e667;
@@ -169,18 +230,36 @@ export async function hashBlobSha256(
   blob: Blob,
   signal?: AbortSignal,
   sliceBytes = DEFAULT_SLICE_BYTES,
+  onProgress?: (hashedBytes: number, totalBytes: number) => void,
 ): Promise<string> {
   if (!Number.isSafeInteger(sliceBytes) || sliceBytes <= 0) {
     throw new RangeError("sliceBytes must be a positive safe integer");
   }
   signal?.throwIfAborted();
   const hasher = new Sha256();
-  for (let offset = 0; offset < blob.size; offset += sliceBytes) {
-    signal?.throwIfAborted();
-    const end = Math.min(blob.size, offset + sliceBytes);
-    const buffer = await blob.slice(offset, end).arrayBuffer();
-    signal?.throwIfAborted();
-    hasher.update(new Uint8Array(buffer));
+  const yielder = createMainThreadYielder();
+  let lastYieldAt = monotonicNow();
+  try {
+    for (let offset = 0; offset < blob.size; offset += sliceBytes) {
+      signal?.throwIfAborted();
+      const end = Math.min(blob.size, offset + sliceBytes);
+      const buffer = await blob.slice(offset, end).arrayBuffer();
+      signal?.throwIfAborted();
+      const bytes = new Uint8Array(buffer);
+      for (let sub = 0; sub < bytes.byteLength; sub += HASH_YIELD_STEP_BYTES) {
+        signal?.throwIfAborted();
+        const subEnd = Math.min(bytes.byteLength, sub + HASH_YIELD_STEP_BYTES);
+        hasher.update(bytes.subarray(sub, subEnd));
+        const processed = offset + subEnd;
+        onProgress?.(processed, blob.size);
+        if (processed < blob.size && monotonicNow() - lastYieldAt >= HASH_YIELD_BUDGET_MS) {
+          await yielder.yieldNow(signal);
+          lastYieldAt = monotonicNow();
+        }
+      }
+    }
+    return hasher.digestHex();
+  } finally {
+    yielder.close();
   }
-  return hasher.digestHex();
 }

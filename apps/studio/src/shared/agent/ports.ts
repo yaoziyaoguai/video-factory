@@ -3,6 +3,7 @@ import type {
   ToolPrepareProposal, Proposal, AcceptProposal, AdmissionReceipt,
   ExecutionInput, RecoveryQuery, ExecutionObservation,
   ToolReadProposal, ToolReadRun, ToolListProduction, ProductionIndexPage, Run,
+  ToolListLibraryAssets, LibraryAssetSearchResult,
   ToolSearchMaterials, MaterialSearchResult, ToolReadTrends, TrendReadResult,
   ToolImportMaterial, MaterialImportResult,
   ToolStartWork, ToolReadWork, ToolConfirmReview, ToolReadMaterialBatch, ToolRecordWorkFeedback,
@@ -66,6 +67,7 @@ export interface PiBusinessTools {
   readProposal(context: RequestContext, input: ToolReadProposal): Promise<Proposal>;
   readRun(context: RequestContext, input: ToolReadRun): Promise<Run>;
   listProduction(context: RequestContext, input: ToolListProduction): Promise<ProductionIndexPage>;
+  listLibraryAssets(context: RequestContext, input: ToolListLibraryAssets): Promise<LibraryAssetSearchResult>;
   // T3 免费素材/资讯三工具：signal 接 Pi 回合中止（用户停止或回合超时取消网络流）。
   searchMaterials(context: RequestContext, input: ToolSearchMaterials, signal?: AbortSignal): Promise<MaterialSearchResult>;
   readTrends(context: RequestContext, input: ToolReadTrends, signal?: AbortSignal): Promise<TrendReadResult>;

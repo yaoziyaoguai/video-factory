@@ -159,13 +159,44 @@ export function savePanelLayout(layout: PanelLayout): void {
 
 // —— 草稿 —— 按会话持久；绑定目标随草稿一起保存，切换会话/刷新不丢（A-07）。
 
-// G4-2 作品库“带入对话”可能连续触发（同一会话多次选材）：同一来源定稿下的同一素材/工程文件只保留一份。
-const libraryPickKey = ({ selection: { source, sourceVideo } }: LibraryPick) => JSON.stringify([
-  sourceVideo.artifactId, sourceVideo.revisionId,
-  source.kind === "finalized_video" ? [source.kind] : source.kind === "artifact_revision" ? [source.kind, source.artifactId, source.revisionId]
-    : source.kind === "run_input" ? [source.kind, source.runId, source.operationId, source.inputIndex, source.blobId]
-    : [source.kind, source.project.artifactId, source.project.revisionId, source.relativePath],
-]);
+function libraryAssetRefKey(ref: Extract<LibrarySelection, { kind: "library_asset" }>["ref"]): string[] {
+  if (ref.kind === "artifact_revision") return [ref.kind, ref.artifactId, ref.revisionId];
+  if (ref.kind === "attempt_output") return [ref.kind, ref.runId, ref.operationId, ref.attemptId, ref.blobId];
+  return [ref.kind, ref.runId, ref.operationId, ref.blobId];
+}
+
+// G4-2 作品库“带入对话”可能连续触发（同一会话多次选材）：同一来源定稿下的同一素材/工程文件或同一素材版本只保留一份。
+const libraryPickKey = ({ selection }: LibraryPick) => {
+  if ("kind" in selection) {
+    return JSON.stringify(["library_asset", ...libraryAssetRefKey(selection.ref)]);
+  }
+  const { source, sourceVideo } = selection;
+  return JSON.stringify([
+    sourceVideo.artifactId, sourceVideo.revisionId,
+    source.kind === "finalized_video" ? [source.kind] : source.kind === "artifact_revision" ? [source.kind, source.artifactId, source.revisionId]
+      : source.kind === "run_input" ? [source.kind, source.runId, source.operationId, source.inputIndex, source.blobId]
+      : [source.kind, source.project.artifactId, source.project.revisionId, source.relativePath],
+  ]);
+};
+
+function isValidStoredLibrarySelection(selection: unknown): selection is LibrarySelection {
+  if (!selection || typeof selection !== "object") return false;
+  const record = selection as Record<string, unknown>;
+  if (record.kind === "library_asset") {
+    const ref = record.ref as Record<string, unknown> | undefined;
+    if (!ref || typeof ref !== "object" || typeof ref.kind !== "string") return false;
+    if (ref.kind === "artifact_revision") return typeof ref.artifactId === "string" && typeof ref.revisionId === "string";
+    if (ref.kind === "attempt_output") {
+      return typeof ref.runId === "string" && typeof ref.operationId === "string"
+        && typeof ref.attemptId === "string" && typeof ref.blobId === "string";
+    }
+    if (ref.kind === "operation_output") {
+      return typeof ref.runId === "string" && typeof ref.operationId === "string" && typeof ref.blobId === "string";
+    }
+    return false;
+  }
+  return Boolean(record.source && record.sourceVideo);
+}
 
 export function mergeLibraryPicks(existing: readonly LibraryPick[] | undefined, incoming: readonly LibraryPick[]): LibraryPick[] {
   const seen = new Set((existing ?? []).map(libraryPickKey));
@@ -207,7 +238,7 @@ export function loadDraftText(conversationId: string, ownerId?: string): DraftSt
     if (draftSendId !== undefined && (wasDraftAccepted(draftSendScope(conversationId, draftSendId, ownerId), draftSendId, ownerId)
       || (conversationId === "new" && welcomeConversation(draftSendId, ownerId) !== null))) return null;
     const picks = Array.isArray(parsed.librarySelections)
-      ? parsed.librarySelections.filter(pick => typeof pick?.label === "string" && !!pick.selection?.source && !!pick.selection?.sourceVideo)
+      ? parsed.librarySelections.filter(pick => typeof pick?.label === "string" && isValidStoredLibrarySelection(pick.selection))
       : [];
     return {
       text: parsed.text,

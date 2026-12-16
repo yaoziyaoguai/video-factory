@@ -339,3 +339,185 @@ it("U1.1 端到端: 真实路由丢 200 回执 0 重复完成，且流式取消�
     await rm(dir, { recursive: true, force: true });
   }
 }, 25000);
+
+it("分片中断刷新后单次查 session 零 404 轮询、补传剩余分片且传完仅发一次；真完成丢回执自动恢复", async () => {
+  resetUploadNetworkProfile();
+  localStorage.clear();
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-upload-refresh-recovery-"));
+  const runtime = await buildLocalRuntime(dir);
+  const origin = "http://batch.test", owner = "batch-owner";
+  const app = buildFrameApp({ agent: { service: runtime.service, uiOrigin: origin, resolveOwner: () => owner } });
+  const receiptGets: string[] = [];
+  const sessionPosts: string[] = [];
+  const putChunks: string[] = [];
+  const messagesSent: MessageInput[] = [];
+  let holdChunk2 = true;
+  let markChunk1Done!: () => void;
+  const chunk1Done = new Promise<void>(resolve => { markChunk1Done = resolve; });
+  let markChunk2Hit!: () => void;
+  const chunk2Hit = new Promise<void>(resolve => { markChunk2Hit = resolve; });
+  let releaseChunk2!: () => void;
+  const chunk2Release = new Promise<void>(resolve => { releaseChunk2 = resolve; });
+
+  try {
+    const conversation = runtime.service.createConversation(owner, { commandId: "create-refresh", title: "分片刷新恢复" }).conversation;
+    runtime.host.faux!.setResponses([fauxAssistantMessage("已收到续传后的完整音频。")]);
+
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const method = (init?.method ?? "GET") as "GET" | "POST" | "DELETE";
+      const payload = typeof init?.body === "string" ? init.body : undefined;
+      if (method === "GET" && url.includes("/uploads/")) receiptGets.push(url);
+      if (method === "POST" && url.endsWith("/upload-sessions")) sessionPosts.push(url);
+      if (method === "POST" && url.endsWith("/messages")) messagesSent.push(JSON.parse(payload!));
+      const res = await app.inject({
+        method,
+        url,
+        headers: { ...Object.fromEntries(new Headers(init?.headers)), origin },
+        ...(payload === undefined ? {} : { payload }),
+      });
+      return new Response(res.statusCode === 204 ? null : res.body, {
+        status: res.statusCode,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    vi.stubGlobal("XMLHttpRequest", class {
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+      status = 0;
+      response: unknown;
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      onloadend?: () => void;
+      url = "";
+      aborted = false;
+      headers: Record<string, string> = { origin };
+      open(_method: string, url: string) { this.url = url; }
+      setRequestHeader(key: string, value: string) { this.headers[key] = value; }
+      abort() { this.aborted = true; this.onabort?.(); this.onloadend?.(); }
+      async send(blob: Blob) {
+        if (holdChunk2 && this.url.endsWith("/chunks/2")) {
+          holdChunk2 = false;
+          markChunk2Hit();
+          await chunk2Release;
+          if (this.aborted) return;
+        }
+        putChunks.push(this.url);
+        const bytes = Buffer.from(await blob.arrayBuffer());
+        const res = await app.inject({ method: "PUT", url: this.url, headers: this.headers, payload: bytes });
+        if (this.aborted) return;
+        this.upload.onprogress?.({ lengthComputable: true, loaded: blob.size, total: blob.size });
+        this.upload.onload?.();
+        this.status = res.statusCode;
+        this.response = res.json();
+        this.onload?.();
+        this.onloadend?.();
+        if (this.url.endsWith("/chunks/1")) markChunk1Done();
+      }
+    });
+    vi.stubGlobal("EventSource", class { addEventListener() {} close() {} });
+
+    const wavPath = path.join(dir, "clip.wav");
+    await promisify(execFile)("ffmpeg", ["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+      "sine=frequency=440:duration=24", "-ar", "48000", "-ac", "2", "-bitexact", wavPath]);
+    const wavBytes = new Uint8Array(await readFile(wavPath));
+    const wavFile = new File([wavBytes], "long-voice.wav", { type: "audio/wav" });
+
+    // 1. 首次挂载：传完第 0、1 片后在第 2 片中断并模拟刷新（卸载组件）。
+    const firstRender = render(<MemoryRouter initialEntries={[`/agent/${conversation.id}`]}><Routes>
+      <Route path="/agent/:conversationId" element={<AgentWorkbench />} />
+    </Routes></MemoryRouter>);
+    await screen.findByRole("heading", { name: conversation.title });
+    const composer1 = screen.getByRole("textbox", { name: "消息输入" });
+    await userEvent.type(composer1, "用续传音频剪片");
+    fireEvent.drop(composer1, { dataTransfer: { files: [wavFile] } });
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+    await Promise.all([chunk1Done, chunk2Hit]);
+    expect(putChunks).toHaveLength(2);
+    firstRender.unmount();
+    releaseChunk2();
+
+    // 2. 刷新后重新挂载：单次查 session 拿到服务端已确认字节（2/5 片），0 次 GET /uploads 404，发送按钮禁用不丢附件。
+    receiptGets.length = 0;
+    sessionPosts.length = 0;
+    const secondRender = render(<MemoryRouter initialEntries={[`/agent/${conversation.id}`]}><Routes>
+      <Route path="/agent/:conversationId" element={<AgentWorkbench />} />
+    </Routes></MemoryRouter>);
+    await screen.findByRole("heading", { name: conversation.title });
+    await screen.findByText(/已确认 2 MiB \/ 4\.4 MiB（2\/5 片） · 仍有未传分片，选择原文件继续/);
+    expect(sessionPosts).toHaveLength(1);
+    expect(receiptGets).toEqual([]);
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+
+    // 3. 重选原文件继续：仅补传剩余第 2、3、4 片并预约「上传完成后自动发送」，最终只发 1 条带附件消息。
+    putChunks.length = 0;
+    await userEvent.click(screen.getByRole("button", { name: "选择原文件继续" }));
+    fireEvent.change(screen.getByLabelText("选择原文件继续上传"), { target: { files: [wavFile] } });
+    const autoSendBtn = await screen.findByRole("button", { name: "上传完成后自动发送" }).catch(() => null);
+    if (autoSendBtn) {
+      await userEvent.click(autoSendBtn);
+    } else {
+      await screen.findByRole("button", { name: "移除 long-voice.wav" }, { timeout: 6000 });
+      await userEvent.click(screen.getByRole("button", { name: "发送" }));
+    }
+    await waitFor(() => expect(messagesSent).toHaveLength(1), { timeout: 6000 });
+    expect(putChunks.map(url => url.split("/").at(-1))).toEqual(["2", "3", "4"]);
+    expect(messagesSent[0]?.uploads).toHaveLength(1);
+    secondRender.unmount();
+
+    // 4. 已在服务端真正完成但本地回执丢失的刷新恢复：无需重选，自动查回执转为就绪附件。
+    const completedConv = runtime.service.createConversation(owner, { commandId: "create-completed-lost", title: "丢回执自动恢复" }).conversation;
+    const completedCmd = "cmd-already-committed";
+    const smallWavPath = path.join(dir, "small-1s.wav");
+    await promisify(execFile)("ffmpeg", ["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+      "sine=frequency=440:duration=1", "-ar", "48000", "-ac", "2", "-bitexact", smallWavPath]);
+    const smallBytes = new Uint8Array(await readFile(smallWavPath));
+    // 直接通过真实服务端接口完成一次小文件上传，再仅在本地写入 completing 草稿意图模拟响应丢失。
+    const smallFile = new File([smallBytes], "done-on-server.wav", { type: "audio/wav" });
+    const smallHash = await (await import("../src/client/agent/sha256.js")).hashBlobSha256(smallFile);
+    const boundary = "----frame-test-boundary";
+    const head = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="commandId"\r\n\r\n${completedCmd}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="expectedRevision"\r\n\r\n${completedConv.revision}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="rights"\r\n\r\nowned_or_licensed\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="done-on-server.wav"\r\nContent-Type: audio/wav\r\n\r\n`,
+    );
+    const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const uploadRes = await app.inject({
+      method: "POST",
+      url: `/api/agent/v1/conversations/${completedConv.id}/uploads`,
+      headers: { origin, "x-video-factory-request": "studio", "content-type": `multipart/form-data; boundary=${boundary}` },
+      payload: Buffer.concat([head, Buffer.from(smallBytes), tail]),
+    });
+    expect(uploadRes.statusCode, uploadRes.body).toBe(201);
+    const { writeUploadBatch } = await import("../src/client/agent/draft-uploads.js");
+    writeUploadBatch(completedConv.id, [{
+      commandId: completedCmd,
+      fileName: "done-on-server.wav",
+      mimeType: "audio/wav",
+      sizeBytes: smallBytes.length,
+      digest: smallHash,
+      rights: "owned_or_licensed",
+      expectedRevision: completedConv.revision,
+      uploadStage: "completing",
+      createdAt: Date.now(),
+    }]);
+
+    receiptGets.length = 0;
+    const thirdRender = render(<MemoryRouter initialEntries={[`/agent/${completedConv.id}`]}><Routes>
+      <Route path="/agent/:conversationId" element={<AgentWorkbench />} />
+    </Routes></MemoryRouter>);
+    await screen.findByRole("button", { name: "移除 done-on-server.wav" }, { timeout: 6000 });
+    expect(receiptGets.length).toBe(1);
+    thirdRender.unmount();
+  } finally {
+    releaseChunk2();
+    cleanup();
+    localStorage.clear();
+    resetUploadNetworkProfile();
+    vi.unstubAllGlobals();
+    await app.close();
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 25000);

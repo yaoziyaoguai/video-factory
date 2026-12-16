@@ -8,7 +8,7 @@ import type { AgentDatabase } from "./db.js";
 import { renderSlotRole } from "./render-inputs.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import type { RenderFileProbe } from "./artifact-store.js";
-import type { ProductionIntent, ToolRenderProject } from "../../shared/agent/generated/contracts.js";
+import type { ProductionIntent, ToolProductionIntent, ToolRenderProject } from "../../shared/agent/generated/contracts.js";
 
 const run = promisify(execFile);
 const localMediaFormats = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,image2,image2pipe,jpeg_pipe,mjpeg,png_pipe,webp_pipe,webp,mp3,wav"];
@@ -580,28 +580,37 @@ export async function probeRenderInputs(
   db: AgentDatabase,
   blobs: ProductionBlobs,
   scope: { ownerId: string; conversationId: string },
-  intent: Pick<ProductionIntent, "operations"> | Pick<ToolRenderProject, "operations">,
+  intent: Pick<ProductionIntent, "operations"> | Pick<ToolProductionIntent, "operations"> | Pick<ToolRenderProject, "operations">,
   ffprobePath?: string,
 ): Promise<Map<string, RenderFileProbe>> {
   const targets = new Map<string, { digest: string; role: "video" | "image" | "audio" }>();
   const blobDigest = (blobId: string): string | undefined =>
-    (db.prepare("SELECT digest FROM production_blobs WHERE id=? AND owner_id=? AND conversation_id=?")
+    (db.prepare("SELECT digest FROM production_blobs WHERE id=? AND owner_id=? AND conversation_id=? AND purged_at IS NULL")
       .get(blobId, scope.ownerId, scope.conversationId) as { digest: string } | undefined)?.digest;
+  const revisionBlobDigest = (revisionId: string, blobId: string): string | undefined =>
+    (db.prepare(`SELECT b.digest FROM production_blobs b
+      WHERE b.id=? AND b.owner_id=? AND b.purged_at IS NULL
+        AND (b.conversation_id=? OR EXISTS (SELECT 1 FROM revision_blob_links l WHERE l.revision_id=? AND l.blob_id=b.id))`)
+      .get(blobId, scope.ownerId, scope.conversationId, revisionId) as { digest: string } | undefined)?.digest;
   for (const op of intent.operations) {
     if ("kind" in op && op.kind !== "render" && op.kind !== "video") continue;
     const imageSlots = "kind" in op && op.kind === "video" ? new Set(videoImageSlots(op.parameters).map(entry => entry.slot)) : null;
+    const sourceVideoSlot = "kind" in op && op.kind === "video" ? op.parameters.sourceVideoSlot : undefined;
     for (const [slot, input] of op.inputs.entries()) {
-      const role = "kind" in op && op.kind === "video" ? (imageSlots!.has(slot) ? "image" : "none") : renderSlotRole(op.parameters, slot);
+      const role = "kind" in op && op.kind === "video"
+        ? (imageSlots!.has(slot) ? "image" : sourceVideoSlot === slot ? "video" : "none")
+        : renderSlotRole(op.parameters, slot);
       if (role === "none") continue;
       if (input.kind === "blob") {
         const digest = blobDigest(input.blobId);
         if (digest) targets.set(input.blobId, { digest, role });
       } else if (input.kind === "artifact_revision") {
-        const content = db.prepare("SELECT content_json FROM artifact_revisions WHERE artifact_id=? AND id=?")
-          .get(input.artifactId, input.revisionId) as { content_json: string } | undefined;
+        const content = db.prepare(`SELECT r.content_json FROM artifact_revisions r JOIN artifacts a ON a.id=r.artifact_id
+          WHERE r.artifact_id=? AND r.id=? AND a.owner_id=? AND a.conversation_id=?`)
+          .get(input.artifactId, input.revisionId, scope.ownerId, scope.conversationId) as { content_json: string } | undefined;
         const parsed = content ? JSON.parse(content.content_json) as { format?: string; blobId?: string } : undefined;
         if (parsed?.format === "media" && parsed.blobId) {
-          const digest = blobDigest(parsed.blobId);
+          const digest = revisionBlobDigest(input.revisionId, parsed.blobId);
           if (digest) targets.set(parsed.blobId, { digest, role });
         }
       }
@@ -622,7 +631,7 @@ export async function probeRenderInputs(
         probes.set(blobId, { ok: true, kind: "image", width: facts.width, height: facts.height, sizeBytes: blobs.get(scope.ownerId,blobId).size_bytes });
       } else {
         const facts = await probeVideoFile(blobs.filePath(digest), ffprobePath);
-        probes.set(blobId, { ok: true, kind: "video", ...facts });
+        probes.set(blobId, { ok: true, kind: "video", ...facts, sizeBytes: blobs.get(scope.ownerId, blobId).size_bytes });
       }
     } catch (error) {
       if (!(error instanceof InvalidVideoFile || error instanceof InvalidAudioFile || error instanceof InvalidAudioOutput || error instanceof InvalidImageFile)) throw error;

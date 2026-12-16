@@ -3,6 +3,7 @@ import { AudioLines, FileImage, Film, Paperclip, X } from "lucide-react";
 import type { UploadAttachment } from "../../shared/agent/generated/contracts.js";
 import type { PendingUpload } from "./useComposerUploads.js";
 import type { PendingUploadIntent } from "./workspace-state.js";
+import type { UploadRecoveryStatus } from "./upload-recovery.js";
 import { blobUrl } from "./review-content.js";
 import { mediaDuration } from "./RevisionCover.js";
 import { formatBytes } from "./format-bytes.js";
@@ -100,6 +101,15 @@ function uploadingDetail(job: PendingUpload): string {
   return parts.join(" · ");
 }
 
+function preparingDetail(job: PendingUpload): string {
+  const total = job.totalBytes ?? job.file.size;
+  if (typeof job.loadedBytes === "number" && total > 0 && job.loadedBytes > 0) {
+    const pct = Math.min(99, Math.floor((job.loadedBytes / total) * 100));
+    return `准备上传 · 正在校验文件 ${pct}% · ${formatBytes(job.loadedBytes)} / ${formatBytes(total)}`;
+  }
+  return "准备上传 · 正在校验文件";
+}
+
 function PendingChip({ job, onRemove }: { job: PendingUpload; onRemove: () => void }) {
   const [thumbnail, setThumbnail] = useState<string | null>(null);
   useEffect(() => {
@@ -114,9 +124,11 @@ function PendingChip({ job, onRemove }: { job: PendingUpload; onRemove: () => vo
     : job.phase === "selected"
       ? formatBytes(job.file.size)
       : job.phase === "queued"
-        ? (job.stage === "preparing" ? "准备上传 · 正在校验文件" : "等待上传")
+        ? (job.stage === "preparing" ? preparingDetail(job) : "等待上传")
         : uploadingDetail(job);
   const announce = job.phase === "failed" || job.progress === 1 || job.stage === "reconciling" || job.stage === "retrying" || job.stage === "verifying";
+  const showProgressBar = (job.phase === "uploading" && job.progress !== 1 && job.stage !== "verifying")
+    || (job.phase === "queued" && job.stage === "preparing" && typeof job.progress === "number");
   const showSlowHint = job.phase === "uploading"
     && job.progress !== 1
     && job.stage !== "verifying"
@@ -129,19 +141,61 @@ function PendingChip({ job, onRemove }: { job: PendingUpload; onRemove: () => vo
   return <li data-upload-state={job.phase} data-upload-stage={job.stage}><div className="agent-upload-chip">
     <ChipBody name={job.file.name} type={job.file.type} thumbnail={thumbnail} detail={detail} announce={announce} />
     <RemoveUpload name={job.file.name} cancel={sending} onRemove={onRemove} /></div>
-    {job.phase === "uploading" && job.progress !== 1 && job.stage !== "verifying" ? <progress value={job.progress ?? undefined} max={1} aria-label={`${job.file.name} 上传进度`} /> : null}
+    {showProgressBar ? <progress value={job.progress ?? undefined} max={1} aria-label={`${job.file.name} 上传进度`} /> : null}
     {showSlowHint ? <p className="agent-upload-slow-hint" role="status">上传速度偏慢，如开启了系统代理，建议将当前域名加入直连规则。</p> : null}
   </li>;
 }
 
-function RecoveringChip({ intent, selected, onResume, onRemove, onConfirmReselection }: {
-  intent: PendingUploadIntent; selected: File | null; onResume: () => void; onRemove: () => void; onConfirmReselection: () => void;
+function recoveringDetail(
+  intent: PendingUploadIntent,
+  status?: UploadRecoveryStatus,
+  verifying?: { loadedBytes: number; totalBytes: number } | null,
+): string {
+  if (verifying && verifying.totalBytes > 0) {
+    const pct = Math.min(99, Math.floor((verifying.loadedBytes / verifying.totalBytes) * 100));
+    return `正在校验原文件 ${pct}% · ${formatBytes(verifying.loadedBytes)} / ${formatBytes(verifying.totalBytes)}`;
+  }
+  if (intent.error) return `${formatBytes(intent.sizeBytes)} · ${intent.error}`;
+  if (intent.digest === undefined) return `${formatBytes(intent.sizeBytes)} · 尚未完成校验，需重新选择`;
+  const confirmedBytes = status && status.kind !== "done" && status.confirmedBytes !== undefined
+    ? status.confirmedBytes
+    : intent.confirmedBytes;
+  const confirmedChunks = status && status.kind !== "done" && status.confirmedChunks !== undefined
+    ? status.confirmedChunks
+    : intent.confirmedChunks;
+  const totalChunks = status && status.kind !== "done" && status.totalChunks !== undefined
+    ? status.totalChunks
+    : intent.totalChunks;
+  if (status?.kind === "incomplete" || intent.uploadStage === "uploading") {
+    const confirmedPart = typeof confirmedBytes === "number"
+      ? `已确认 ${formatBytes(confirmedBytes)} / ${formatBytes(intent.sizeBytes)}${confirmedChunks !== undefined && totalChunks !== undefined ? `（${confirmedChunks}/${totalChunks} 片）` : ""}`
+      : formatBytes(intent.sizeBytes);
+    return `${confirmedPart} · 仍有未传分片，选择原文件继续`;
+  }
+  if (status?.kind === "stopped" && status.reason === "exhausted") {
+    const prefix = typeof confirmedBytes === "number" && confirmedBytes >= intent.sizeBytes
+      ? `已确认 ${formatBytes(intent.sizeBytes)} / ${formatBytes(intent.sizeBytes)}`
+      : formatBytes(intent.sizeBytes);
+    return `${prefix} · 尚未查到上次上传回执，选择原文件继续或移除`;
+  }
+  if (typeof confirmedBytes === "number" && confirmedBytes >= intent.sizeBytes) {
+    return `已确认 ${formatBytes(intent.sizeBytes)} / ${formatBytes(intent.sizeBytes)} · 上次上传结果待核对`;
+  }
+  return `${formatBytes(intent.sizeBytes)} · 上次上传结果待核对`;
+}
+
+function RecoveringChip({ intent, status, verifying, selected, onResume, onRemove, onConfirmReselection }: {
+  intent: PendingUploadIntent;
+  status?: UploadRecoveryStatus | undefined;
+  verifying?: { loadedBytes: number; totalBytes: number } | null;
+  selected: File | null; onResume: () => void; onRemove: () => void; onConfirmReselection: () => void;
 }) {
-  const detail = `${formatBytes(intent.sizeBytes)} · ${intent.error ?? (intent.digest === undefined ? "尚未完成校验，需重新选择" : "上次上传结果待核对")}`;
-  return <li data-upload-state="recovering"><div className="agent-upload-chip">
-    <ChipBody name={intent.fileName} type={intent.mimeType} thumbnail={null} detail={detail} announce={Boolean(intent.error)} />
-    <button type="button" className="agent-upload-secondary agent-upload-resume" onClick={onResume}>{intent.digest === undefined ? "重新选择文件" : "选择原文件继续"}</button>
+  const detail = recoveringDetail(intent, status, verifying);
+  return <li data-upload-state="recovering" data-recovery-kind={status?.kind}><div className="agent-upload-chip">
+    <ChipBody name={intent.fileName} type={intent.mimeType} thumbnail={null} detail={detail} announce={Boolean(intent.error || status?.kind === "stopped")} />
+    <button type="button" className="agent-upload-secondary agent-upload-resume" disabled={Boolean(verifying)} onClick={onResume}>{verifying ? "校验中…" : intent.digest === undefined ? "重新选择文件" : "选择原文件继续"}</button>
     <RemoveUpload name={intent.fileName} onRemove={onRemove} /></div>
+    {verifying && verifying.totalBytes > 0 ? <progress value={Math.min(0.999, verifying.loadedBytes / verifying.totalBytes)} max={1} aria-label={`${intent.fileName} 校验进度`} /> : null}
     {selected ? <div className="agent-upload-actions">
       <span>将使用：{selected.name} · {formatBytes(selected.size)}</span>
       <button type="button" className="agent-upload-consent" onClick={onConfirmReselection}>确认使用这个文件</button>
@@ -149,8 +203,10 @@ function RecoveringChip({ intent, selected, onResume, onRemove, onConfirmReselec
   </li>;
 }
 
-export function UploadChips({ attachments = [], pending = [], recovering = [], reselection, onOpen, onRemove, onCancel, onClearFailed, onConfirm, onResumeRecovering, onRemoveRecovering, onConfirmReselection }: {
+export function UploadChips({ attachments = [], pending = [], recovering = [], recoveryStatuses, verifyingRecovery, reselection, onOpen, onRemove, onCancel, onClearFailed, onConfirm, onResumeRecovering, onRemoveRecovering, onConfirmReselection }: {
   attachments?: UploadAttachment[] | undefined; pending?: PendingUpload[]; recovering?: PendingUploadIntent[];
+  recoveryStatuses?: Record<string, UploadRecoveryStatus> | undefined;
+  verifyingRecovery?: { commandId: string; loadedBytes: number; totalBytes: number } | null;
   reselection?: { commandId: string; file: File } | null;
   onOpen?: (id: string, revision: string) => void;
   onRemove?: (attachment: UploadAttachment) => void; onCancel?: (id: string) => void; onClearFailed?: () => void; onConfirm?: () => void;
@@ -187,6 +243,8 @@ export function UploadChips({ attachments = [], pending = [], recovering = [], r
       </div></li>;
     })}{pending.map(job => <PendingChip key={job.id} job={job} onRemove={() => onCancel!(job.id)} />)}
     {recovering.map(intent => <RecoveringChip key={intent.commandId} intent={intent}
+      status={recoveryStatuses?.[intent.commandId]}
+      verifying={verifyingRecovery?.commandId === intent.commandId ? verifyingRecovery : null}
       selected={reselection?.commandId === intent.commandId ? reselection.file : null}
       onConfirmReselection={() => onConfirmReselection!()}
       onResume={() => onResumeRecovering!(intent)} onRemove={() => onRemoveRecovering!(intent)} />)}</ul>

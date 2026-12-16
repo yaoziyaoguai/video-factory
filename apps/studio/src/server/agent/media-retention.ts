@@ -115,6 +115,84 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
     }
     for (const output of outputs.all(run.id, run.id) as { id: string }[]) drafts.add(output.id);
   }
+  // 已生成的原始外部媒体（Flow/Colab/其他视频、音频、图片）所有成功结果永久受保护，不因超过保留期被误清；
+  // 仅保护生成输出本体（含旧记录、未选候选、部分失败运行与 attempt_outputs 落地结果），不拉入上游非原片草稿，也不保护本地 render 临时产物。
+  const opKindExpr = `COALESCE(
+    json_extract(o.spec_json, '$.kind'),
+    (SELECT json_extract(op.value, '$.kind')
+      FROM production_snapshots s, json_each(s.spec_json, '$.operations') op
+      WHERE s.id = r.snapshot_id AND json_extract(op.value, '$.operationId') = o.id
+      LIMIT 1)
+  )`;
+  const externalMediaSql = `
+    SELECT o.output_blob_id AS id
+      FROM production_operations o
+      JOIN production_runs r ON r.id = o.run_id
+      JOIN production_blobs b ON b.id = o.output_blob_id AND b.owner_id = r.owner_id AND b.purged_at IS NULL
+     WHERE r.owner_id = ?
+       AND o.output_blob_id IS NOT NULL
+       AND o.state = 'succeeded'
+       AND ${opKindExpr} IN ('video', 'image', 'speech', 'music')
+       AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
+    UNION
+    SELECT ao.blob_id AS id
+      FROM production_attempt_outputs ao
+      JOIN production_attempts a ON a.id = ao.attempt_id
+      JOIN production_operations o ON o.run_id = a.run_id AND o.id = a.operation_id
+      JOIN production_runs r ON r.id = a.run_id
+      JOIN production_blobs b ON b.id = ao.blob_id AND b.owner_id = r.owner_id AND b.purged_at IS NULL
+     WHERE r.owner_id = ?
+       AND ao.blob_id IS NOT NULL
+       AND (ao.digest IS NULL OR ao.digest = b.digest)
+       AND (ao.exit_kind IS NULL OR ao.exit_kind = 'completed')
+       AND a.state NOT IN ('failed', 'cancelled')
+       AND ${opKindExpr} IN ('video', 'image', 'speech', 'music')
+       AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
+    UNION
+    SELECT b.id AS id
+      FROM ledger_observations l
+      JOIN production_attempts a ON a.id = l.attempt_id
+      JOIN production_operations o ON o.run_id = a.run_id AND o.id = a.operation_id
+      JOIN production_runs r ON r.id = a.run_id
+      JOIN production_blobs b
+        ON b.id = json_extract(l.observation_json, '$.blob.id')
+       AND b.owner_id = r.owner_id
+       AND b.conversation_id = r.conversation_id
+       AND b.digest = json_extract(l.observation_json, '$.blob.digest')
+       AND b.purged_at IS NULL
+     WHERE r.owner_id = ?
+       AND json_extract(l.observation_json, '$.state') = 'succeeded'
+       AND a.state NOT IN ('failed', 'cancelled')
+       AND ${opKindExpr} IN ('video', 'image', 'speech', 'music')
+       AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
+    UNION
+    SELECT b.id AS id
+      FROM artifact_revisions ar
+      JOIN artifacts art ON art.id = ar.artifact_id
+      JOIN production_runs r ON r.id = ar.run_id
+      JOIN production_snapshots s ON s.id = r.snapshot_id
+      JOIN production_blobs b
+        ON b.id = json_extract(ar.content_json, '$.blobId')
+       AND b.owner_id = r.owner_id
+       AND b.purged_at IS NULL
+     WHERE r.owner_id = ?
+       AND art.owner_id = r.owner_id
+       AND r.proposal_id IS NOT NULL
+       AND json_extract(ar.content_json, '$.format') = 'media'
+       AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
+       AND EXISTS (
+         SELECT 1 FROM json_each(s.spec_json, '$.operations') op
+         WHERE json_extract(op.value, '$.kind') IN ('video', 'image', 'speech', 'music')
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM json_each(s.spec_json, '$.operations') op
+         WHERE json_extract(op.value, '$.kind') IS NULL
+            OR json_extract(op.value, '$.kind') NOT IN ('video', 'image', 'speech', 'music')
+       )
+  `;
+  for (const row of db.prepare(externalMediaSql).all(ownerId, ownerId, ownerId, ownerId) as { id: string }[]) {
+    drafts.add(row.id);
+  }
   return { finals, drafts };
 }
 

@@ -121,10 +121,20 @@ interface StoredTask {
   notSubmitted?: boolean;
 }
 
+interface RecordedRawTaskRequest {
+  contentType: string;
+  contentLength: number | null;
+  metadataLength: number | null;
+  metadata: Record<string, unknown>;
+  binaryBytes: Buffer | null;
+  binarySha256: string | null;
+}
+
 interface FakeFlowSidecar {
   socketPath: string;
   quoteCalls: Record<string, unknown>[];
   createCalls: Record<string, unknown>[];
+  createRawCalls: RecordedRawTaskRequest[];
   queryCalls: string[];
   cancelCalls: string[];
   mediaCalls: string[];
@@ -143,6 +153,7 @@ async function startFakeFlowSidecar(
   const tasks = new Map<string, StoredTask>();
   const quoteCalls: Record<string, unknown>[] = [];
   const createCalls: Record<string, unknown>[] = [];
+  const createRawCalls: RecordedRawTaskRequest[] = [];
   const queryCalls: string[] = [];
   const cancelCalls: string[] = [];
   const mediaCalls: string[] = [];
@@ -152,6 +163,7 @@ async function startFakeFlowSidecar(
     socketPath,
     quoteCalls,
     createCalls,
+    createRawCalls,
     queryCalls,
     cancelCalls,
     mediaCalls,
@@ -244,7 +256,37 @@ async function startFakeFlowSidecar(
       return;
     }
     if (req.method === "POST" && url === "/tasks") {
-      const body = await readJsonBody(req);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const rawBuf = Buffer.concat(chunks);
+      const contentType = String(req.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase();
+      const contentLength = req.headers["content-length"] ? Number(req.headers["content-length"]) : null;
+      let body: Record<string, unknown>;
+      if (contentType === "application/octet-stream") {
+        const metaLen = Number(req.headers["x-frame-metadata-length"] ?? Number.NaN);
+        assert.ok(Number.isInteger(metaLen) && metaLen > 0 && metaLen <= rawBuf.byteLength, "X-Frame-Metadata-Length 无效");
+        body = JSON.parse(rawBuf.subarray(0, metaLen).toString("utf8")) as Record<string, unknown>;
+        const binaryBytes = rawBuf.subarray(metaLen);
+        createRawCalls.push({
+          contentType,
+          contentLength,
+          metadataLength: metaLen,
+          metadata: body,
+          binaryBytes,
+          binarySha256: createHash("sha256").update(binaryBytes).digest("hex"),
+        });
+      } else {
+        const text = rawBuf.toString("utf8");
+        body = text.trim() ? JSON.parse(text) as Record<string, unknown> : {};
+        createRawCalls.push({
+          contentType,
+          contentLength,
+          metadataLength: null,
+          metadata: body,
+          binaryBytes: null,
+          binarySha256: null,
+        });
+      }
       createCalls.push(body);
       await sidecar.onCreate(body, req, res);
       return;
@@ -2587,10 +2629,10 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     assert.match(obsA.message ?? "", /MEDIA_UNAVAILABLE/);
   });
 
-  it("Flow 视频核价前拒绝首尾帧、人物参考图、已审阅绑定图及带图换绑，零 UDS /quote 调用且绝不丢图转纯文本", async (t: TestContext) => {
+  it("Flow 视频支持 1–3 张参考图、首尾帧、已审阅自动绑图与 Ark 换绑，核价前拒绝非法图片组合", async (t: TestContext) => {
     const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-no-ref-img-"));
     const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
-    const now = "2026-12-15T10:00:00.000Z";
+    const now = "2026-12-03T12:00:00.000Z";
     const sidecar = await startFakeFlowSidecar(dir, sharedFixtures);
     process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
     t.after(async () => {
@@ -2609,17 +2651,19 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     t.after(() => runtime.close());
     assert.ok(arkVideoBinding);
 
-    // Bootstrap 模型列表应如实标明「文生视频」与 supportsReferenceImages: false
+    // Bootstrap 模型列表应如实标明支持参考图、首尾帧和源视频编辑/延伸
     const { conversation: conv } = runtime.service.createConversation("owner-1", {
       commandId: "cmd-conv-img-guard",
-      title: "Flow 参考图核价前拦截",
+      title: "Flow 参考图与源视频全链验证",
     });
     const boot = runtime.service.bootstrap("owner-1");
     const flowModel = boot.models.find(m => m.binding.providerId === "flow-browser" && m.kind === "video");
     assert.ok(flowModel);
-    assert.equal(flowModel.capabilitySummary?.supportsReferenceImages, false);
-    assert.ok(flowModel.features.includes("文生视频"));
-    assert.ok(!flowModel.features.includes("文生/图生视频"));
+    assert.equal(flowModel.capabilitySummary?.supportsReferenceImages, true);
+    assert.ok(flowModel.features.includes("文生/图生视频"));
+    assert.ok(flowModel.features.includes("参考图(1–3张)"));
+    assert.ok(flowModel.features.includes("首尾帧"));
+    assert.ok(flowModel.features.includes("源视频编辑/延伸"));
 
     const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "带参考图作品");
     const pngPath = path.join(dir, "char-ref.png");
@@ -2728,32 +2772,73 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
       confirmationId: charApproved!.confirmationId,
     };
 
-    // 1) 显式 firstFrameSlot / lastFrameSlot / referenceImageSlots 与未标槽位传入图片：全部在调 UDS /quote 前拒绝
-    const explicitCases: Array<{
+    // 准备 3 张不同内容的图片和 1 条 <=15.1s MP4 源视频，覆盖三图、首尾帧、换绑、源视频 edit/extend 及全部负例
+    const makePngBlob = async (name: string, color: string) => {
+      const p = path.join(dir, name);
+      await execFileAsync("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", `color=c=${color}:s=640x360`,
+        "-frames:v", "1",
+        p,
+      ]);
+      const blob = await runtime.production!.blobs.persistFromFileAsync("owner-1", conv.id, p, "image/png", null);
+      recordBlobSources(runtime.database, blob.id, [{
+        provider: "user_upload",
+        assetId: blob.digest,
+        sourceUrl: `/api/agent/v1/blobs/${blob.id}/content`,
+        creatorName: null,
+        creatorUrl: null,
+        licenseUrl: null,
+        licenseName: `测试上传参考图-${name}`,
+        acquiredAt: now,
+        title: name,
+      }]);
+      return { blob, ref: { kind: "blob" as const, blobId: blob.id, digest: blob.digest } };
+    };
+    const img2 = await makePngBlob("ref2.png", "crimson");
+    const img3 = await makePngBlob("ref3.png", "forestgreen");
+    const img4 = await makePngBlob("ref4.png", "gold");
+
+    // 1) 负例：未标槽位传入图片、仅尾帧、4 张参考图、首尾帧与参考图混用、上游 operation_output -> 全部在调 UDS /quote 前拒绝
+    const badImageCases: Array<{
       label: string;
       extraParams: Partial<import("../src/shared/agent/generated/contracts.js").VideoParameters>;
       inputs: [import("../src/shared/agent/generated/contracts.js").InputRef, ...import("../src/shared/agent/generated/contracts.js").InputRef[]];
+      inputSources: import("../src/shared/agent/generated/contracts.js").ContentSourceInput[];
+      expectedCode: "INVALID_INPUT" | "CAPABILITY_UNAVAILABLE";
     }> = [
-      { label: "firstFrame", extraParams: { firstFrameSlot: 1 }, inputs: [{ kind: "text", text: "推镜" }, charSource] },
-      { label: "firstLastFrame", extraParams: { firstFrameSlot: 1, lastFrameSlot: 2 }, inputs: [{ kind: "text", text: "推镜" }, charSource, charSource] },
-      { label: "referenceImage", extraParams: { referenceImageSlots: [1] }, inputs: [{ kind: "text", text: "主角出场" }, charSource] },
-      { label: "unslottedImage", extraParams: {}, inputs: [{ kind: "text", text: "未标槽位但传入图片" }, charSource] },
+      { label: "unslottedImage", extraParams: {}, inputs: [{ kind: "text", text: "未标槽位但传入图片" }, charSource], inputSources: [charSource], expectedCode: "INVALID_INPUT" },
+      { label: "lastOnly", extraParams: { lastFrameSlot: 1 }, inputs: [{ kind: "text", text: "仅尾帧" }, charSource], inputSources: [charSource], expectedCode: "CAPABILITY_UNAVAILABLE" },
+      {
+        label: "fourRefs",
+        extraParams: { referenceImageSlots: [1, 2, 3, 4] },
+        inputs: [{ kind: "text", text: "四张参考图" }, charSource, img2.ref, img3.ref, img4.ref],
+        inputSources: [charSource],
+        expectedCode: "CAPABILITY_UNAVAILABLE",
+      },
+      {
+        label: "mixFrameAndRef",
+        extraParams: { firstFrameSlot: 1, referenceImageSlots: [2] },
+        inputs: [{ kind: "text", text: "首帧和参考图混用" }, charSource, img2.ref],
+        inputSources: [charSource],
+        expectedCode: "INVALID_INPUT",
+      },
     ];
-    for (const { label, extraParams, inputs } of explicitCases) {
+    for (const { label, extraParams, inputs, inputSources, expectedCode } of badImageCases) {
       await assert.rejects(
         () => runtime.service.prepareProposal("owner-1", conv.id, {
-          commandId: `cmd-flow-img-${label}`,
+          commandId: `cmd-flow-img-bad-${label}`,
           spec: {
             workId: work.workId,
-            title: `Flow 图生拦截-${label}`,
+            title: `Flow 非法图生-${label}`,
             purpose: "production",
             scope: "1 条视频",
             reviewInputs: [work.reviewInput],
-            inputSources: [charSource],
+            inputSources,
             outputTarget: finalVideoTarget("成片"),
             maxSpend: { currency: "CNY", amountMinor: 0 },
             operations: [{
-              operationId: `op-${label}`,
+              operationId: `op-bad-${label}`,
               kind: "video",
               outputSlot: "video",
               inputs,
@@ -2768,45 +2853,153 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
                 ...extraParams,
               },
             }],
-            finalOutput: { operationId: `op-${label}`, outputSlot: "video" },
+            finalOutput: { operationId: `op-bad-${label}`, outputSlot: "video" },
           },
         }),
-        (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE" && /不支持首尾帧|参考图/.test(err.message),
+        (err: unknown) => err instanceof AgentError && err.code === expectedCode,
       );
     }
-    assert.equal(sidecar.quoteCalls.length, 0, "显式带图请求不得向侧车发出任何 /quote 请求");
+    assert.equal(sidecar.quoteCalls.length, 0, "非法图片组合不得向侧车发出任何 /quote 请求");
 
-    // 2) bindReviewedVideoImages 自动从已审阅人物/参考图绑定 referenceImageSlots 后同样拒绝，绝不静默丢图按纯文本核价
-    await assert.rejects(
-      () => runtime.service.prepareProposal("owner-1", conv.id, {
-        commandId: "cmd-flow-reviewed-img",
-        spec: {
-          workId: work.workId,
-          title: "已审阅人物图自动绑定拦截",
-          purpose: "production",
-          scope: "1 条视频",
-          reviewInputs: [work.reviewInput, charReviewInput],
-          inputSources: [],
-          outputTarget: finalVideoTarget("成片"),
-          maxSpend: { currency: "CNY", amountMinor: 0 },
-          operations: [{
-            operationId: "op-reviewed-bind",
-            kind: "video",
-            outputSlot: "video",
-            inputs: [{ kind: "text", text: "主角在街角回眸" }],
-            maxCreateAttempts: 1,
-            model: flowVideoBinding,
-            modelSource: "user_named",
-            parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
-          }],
-          finalOutput: { operationId: "op-reviewed-bind", outputSlot: "video" },
-        },
-      }),
-      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE" && /拒绝丢图降级/.test(err.message),
+    // 2) 正例：3 张参考图全链（quote 只传 parameters.imageInputs 不传 base64，submit 传 images + imageInputs 同顺序同 sha256）
+    const { proposal: threeRefProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-flow-3refs",
+      spec: {
+        workId: work.workId,
+        title: "Flow 三图参考生成",
+        purpose: "production",
+        scope: "1 条 3 图参考视频",
+        reviewInputs: [work.reviewInput, charReviewInput],
+        inputSources: [charSource],
+        outputTarget: finalVideoTarget("三图成片"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-flow-3refs",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "主角穿藏青风衣穿过雨巷" }, charSource, img2.ref, img3.ref],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: {
+            durationSeconds: 8,
+            aspectRatio: "16:9",
+            resolution: "720p",
+            audioMode: "native",
+            referenceImageSlots: [1, 2, 3],
+          },
+        }],
+        finalOutput: { operationId: "op-flow-3refs", outputSlot: "video" },
+      },
+    });
+    assert.equal(sidecar.quoteCalls.length, 1);
+    const threeRefQuote = sidecar.quoteCalls[0]!;
+    assert.equal("images" in threeRefQuote, false, "POST /quote 不得携带图片 base64 字节");
+    const expectedThreeImageInputs = [
+      { role: "reference", sha256: pngBlob.digest },
+      { role: "reference", sha256: img2.blob.digest },
+      { role: "reference", sha256: img3.blob.digest },
+    ];
+    assert.deepEqual((threeRefQuote.parameters as Record<string, unknown>).imageInputs, expectedThreeImageInputs);
+
+    const { run: threeRefRun } = runtime.service.acceptProposal("owner-1", threeRefProposal.id, {
+      commandId: "cmd-accept-flow-3refs",
+      proposalDigest: threeRefProposal.digest,
+    });
+    const threeRefDone = await runUntilTerminal(runtime, threeRefRun.id);
+    assert.equal(threeRefDone.state, "succeeded", threeRefDone.issue?.message);
+    assert.equal(sidecar.createRawCalls.length, 1);
+    const threeRefTask = sidecar.createRawCalls[0]!;
+    assert.equal(threeRefTask.contentType, "application/json");
+    assert.deepEqual((threeRefTask.metadata.parameters as Record<string, unknown>).imageInputs, expectedThreeImageInputs);
+    const sentImages = threeRefTask.metadata.images as Array<{ role: string; mimeType: string; dataBase64: string }>;
+    assert.equal(sentImages.length, 3);
+    assert.deepEqual(
+      sentImages.map(item => ({
+        role: item.role,
+        mimeType: item.mimeType,
+        sha256: createHash("sha256").update(Buffer.from(item.dataBase64, "base64")).digest("hex"),
+      })),
+      expectedThreeImageInputs.map(item => ({ role: item.role, mimeType: "image/png", sha256: item.sha256 })),
     );
-    assert.equal(sidecar.quoteCalls.length, 0, "自动绑定已审阅参考图后同样零 UDS /quote 请求");
 
-    // 3) 先用支持参考图的 Ark 建好带图提案，再尝试 rebindProposal 切到 Flow -> 同样在调 UDS 前以 CAPABILITY_UNAVAILABLE 拦截
+    // 3) 正例：首尾帧全链（first_frame + last_frame）与已审阅参考图自动绑定（bindReviewedVideoImages）均走通 Flow
+    const { proposal: flProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-flow-first-last",
+      spec: {
+        workId: work.workId,
+        title: "Flow 首尾帧生成",
+        purpose: "production",
+        scope: "1 条首尾帧视频",
+        reviewInputs: [work.reviewInput, charReviewInput],
+        inputSources: [charSource],
+        outputTarget: finalVideoTarget("首尾帧成片"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-flow-fl",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "从起幅平稳推向落幅" }, charSource, img2.ref],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: {
+            durationSeconds: 8,
+            aspectRatio: "16:9",
+            resolution: "720p",
+            audioMode: "native",
+            firstFrameSlot: 1,
+            lastFrameSlot: 2,
+          },
+        }],
+        finalOutput: { operationId: "op-flow-fl", outputSlot: "video" },
+      },
+    });
+    const flQuote = sidecar.quoteCalls.at(-1)!;
+    assert.deepEqual((flQuote.parameters as Record<string, unknown>).imageInputs, [
+      { role: "first_frame", sha256: pngBlob.digest },
+      { role: "last_frame", sha256: img2.blob.digest },
+    ]);
+    const { run: flRun } = runtime.service.acceptProposal("owner-1", flProposal.id, {
+      commandId: "cmd-accept-flow-fl",
+      proposalDigest: flProposal.digest,
+    });
+    const flDone = await runUntilTerminal(runtime, flRun.id);
+    assert.equal(flDone.state, "succeeded", flDone.issue?.message);
+    const flSentImages = sidecar.createRawCalls.at(-1)!.metadata.images as Array<{ role: string }>;
+    assert.deepEqual(flSentImages.map(i => i.role), ["first_frame", "last_frame"]);
+
+    // bindReviewedVideoImages 自动带入已审阅人物参考图并写入 Flow quote.parameters.imageInputs
+    const { proposal: reviewedBindProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-flow-reviewed-img",
+      spec: {
+        workId: work.workId,
+        title: "已审阅人物图自动绑定 Flow",
+        purpose: "production",
+        scope: "1 条视频",
+        reviewInputs: [work.reviewInput, charReviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("自动绑图成片"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-reviewed-bind",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "主角在街角回眸" }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+        }],
+        finalOutput: { operationId: "op-reviewed-bind", outputSlot: "video" },
+      },
+    });
+    assert.ok(reviewedBindProposal.id);
+    assert.deepEqual((sidecar.quoteCalls.at(-1)!.parameters as Record<string, unknown>).imageInputs, [
+      { role: "reference", sha256: pngBlob.digest },
+    ]);
+
+    // 4) 换绑：Ark 带 1 张参考图可成功 rebindProposal 切到 Flow；Ark 带 4 张参考图切到 Flow 被拒绝且不发 /quote
     const { proposal: arkImgProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
       commandId: "cmd-ark-with-ref",
       spec: {
@@ -2814,7 +3007,7 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
         title: "Ark 带参考图提案",
         purpose: "production",
         scope: "1 条带参考图视频",
-        reviewInputs: [work.reviewInput],
+        reviewInputs: [work.reviewInput, charReviewInput],
         inputSources: [charSource],
         outputTarget: finalVideoTarget("Ark 成片"),
         maxSpend: { currency: "CNY", amountMinor: 5000 },
@@ -2836,15 +3029,562 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
         finalOutput: { operationId: "op-ark-ref", outputSlot: "video" },
       },
     });
+    const { proposal: reboundFlow } = await runtime.service.rebindProposal("owner-1", arkImgProposal.id, {
+      commandId: "cmd-rebind-ark-img-to-flow",
+      expectedDigest: arkImgProposal.digest,
+      changes: [{ operationId: "op-ark-ref", model: flowVideoBinding }],
+    });
+    assert.equal(reboundFlow.state, "ready");
+    assert.deepEqual((sidecar.quoteCalls.at(-1)!.parameters as Record<string, unknown>).imageInputs, [
+      { role: "reference", sha256: pngBlob.digest },
+    ]);
+
+    const { proposal: ark4RefProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-ark-with-4refs",
+      spec: {
+        workId: work.workId,
+        title: "Ark 4 图提案",
+        purpose: "production",
+        scope: "1 条 4 图视频",
+        reviewInputs: [work.reviewInput, charReviewInput],
+        inputSources: [charSource],
+        outputTarget: finalVideoTarget("Ark 4 图成片"),
+        maxSpend: { currency: "CNY", amountMinor: 5000 },
+        operations: [{
+          operationId: "op-ark-4refs",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "四图场景" }, charSource, img2.ref, img3.ref, img4.ref],
+          maxCreateAttempts: 1,
+          model: arkVideoBinding,
+          parameters: {
+            durationSeconds: 8,
+            aspectRatio: "16:9",
+            resolution: "720p",
+            audioMode: "native",
+            referenceImageSlots: [1, 2, 3, 4],
+          },
+        }],
+        finalOutput: { operationId: "op-ark-4refs", outputSlot: "video" },
+      },
+    });
+    const quotesBefore4RefRebind = sidecar.quoteCalls.length;
     await assert.rejects(
-      () => runtime.service.rebindProposal("owner-1", arkImgProposal.id, {
-        commandId: "cmd-rebind-ark-img-to-flow",
-        expectedDigest: arkImgProposal.digest,
-        changes: [{ operationId: "op-ark-ref", model: flowVideoBinding }],
+      () => runtime.service.rebindProposal("owner-1", ark4RefProposal.id, {
+        commandId: "cmd-rebind-ark-4refs-to-flow",
+        expectedDigest: ark4RefProposal.digest,
+        changes: [{ operationId: "op-ark-4refs", model: flowVideoBinding }],
       }),
       (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
     );
-    assert.equal(sidecar.quoteCalls.length, 0, "带图提案换绑到 Flow 必须在 UDS /quote 前拒绝");
+    assert.equal(sidecar.quoteCalls.length, quotesBefore4RefRebind, "超 3 张参考图换绑 Flow 必须在 /quote 前拒绝");
+
+    // 5) 负例：图片合计原始大小超 40 MiB -> 在 /quote 前拒绝
+    const bigBlobId1 = "blob-big-img-1";
+    const bigBlobId2 = "blob-big-img-2";
+    const bigDigest1 = "1".repeat(64);
+    const bigDigest2 = "2".repeat(64);
+    runtime.database.prepare(
+      "INSERT INTO production_blobs(id, owner_id, conversation_id, digest, mime_type, size_bytes, duration_ms, created_at) VALUES (?, 'owner-1', ?, ?, 'image/png', ?, NULL, ?)",
+    ).run(bigBlobId1, conv.id, bigDigest1, 21 * 1024 * 1024, now);
+    runtime.database.prepare(
+      "INSERT INTO production_blobs(id, owner_id, conversation_id, digest, mime_type, size_bytes, duration_ms, created_at) VALUES (?, 'owner-1', ?, ?, 'image/png', ?, NULL, ?)",
+    ).run(bigBlobId2, conv.id, bigDigest2, 21 * 1024 * 1024, now);
+    const quotesBefore40MiB = sidecar.quoteCalls.length;
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, {
+        commandId: "cmd-flow-over-40mib",
+        spec: {
+          workId: work.workId,
+          title: "Flow 超 40MiB 图片拦截",
+          purpose: "production",
+          scope: "1 条视频",
+          reviewInputs: [work.reviewInput],
+          inputSources: [],
+          outputTarget: finalVideoTarget("超 40MiB"),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "op-over-40mib",
+            kind: "video",
+            outputSlot: "video",
+            inputs: [
+              { kind: "text", text: "两张超大参考图" },
+              { kind: "blob", blobId: bigBlobId1, digest: bigDigest1 },
+              { kind: "blob", blobId: bigBlobId2, digest: bigDigest2 },
+            ],
+            maxCreateAttempts: 1,
+            model: flowVideoBinding,
+            modelSource: "user_named",
+            parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native", referenceImageSlots: [1, 2] },
+          }],
+          finalOutput: { operationId: "op-over-40mib", outputSlot: "video" },
+        },
+      }),
+      (err: unknown) => err instanceof AgentError && (err.code === "CAPABILITY_UNAVAILABLE" || err.code === "INVALID_INPUT"),
+    );
+    assert.equal(sidecar.quoteCalls.length, quotesBefore40MiB, "超 40 MiB 图片合计必须在 /quote 前拒绝");
+  });
+
+  it("Flow 源视频 edit/extend 全链二进制流式 UDS 提交（不含路径与 Base64）、单镜校验、权限隔离与旧协议兼容", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-srcvid-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    let now = "2026-12-03T12:00:00.000Z";
+    const outVideo = path.join(dir, "flow-out-8s.mp4");
+    const editOutVideo = path.join(dir, "flow-edit-10s.mp4");
+    const extendOutVideo = path.join(dir, "flow-extend-18s.mp4");
+    const srcMp4 = path.join(dir, "src-10s.mp4");
+    const longMp4 = path.join(dir, "src-16s.mp4");
+    const srcWebm = path.join(dir, "src-5s.webm");
+    const wavFile = path.join(dir, "music.wav");
+    const outSha = await makeVideoFixture(outVideo, "1280x720", 8, 8.043);
+    const editOutSha = await makeVideoFixture(editOutVideo, "1280x720", 10, 10.04);
+    const extendOutSha = await makeVideoFixture(extendOutVideo, "1280x720", 18, 18.04);
+    const srcSha = await makeVideoFixture(srcMp4, "1280x720", 10, 10.02);
+    await makeVideoFixture(longMp4, "1280x720", 16, 16.02);
+    await execFileAsync("ffmpeg", [
+      "-y", "-hide_banner", "-loglevel", "error",
+      "-f", "lavfi", "-i", "color=c=olive:s=640x360:r=24:d=5",
+      "-c:v", "libvpx",
+      srcWebm,
+    ]);
+    const wavSha = await makeWavFixture(wavFile);
+    const sidecar = await startFakeFlowSidecar(dir, { videoFile: outVideo, videoSha256: outSha, wavFile, wavSha256: wavSha });
+    const defaultCreate = sidecar.onCreate;
+    sidecar.onCreate = (body, req, res) => {
+      const params = (body.parameters ?? {}) as Record<string, unknown>;
+      const attemptId = String(body.attemptId);
+      if (body.channel === "flow_video" && (params.videoMode === "edit" || params.videoMode === "extend")) {
+        const isExtend = params.videoMode === "extend";
+        const mediaFile = isExtend ? extendOutVideo : editOutVideo;
+        const mediaSha256 = isExtend ? extendOutSha : editOutSha;
+        sidecar.tasks.set(attemptId, {
+          attemptId,
+          taskId: `flow-task-${attemptId.slice(-8)}`,
+          channel: "flow_video",
+          unit: "flow_video_credits",
+          state: "succeeded",
+          creditsQuoted: Number(body.maxCredits),
+          creditsSpent: Number(body.maxCredits),
+          observedBalanceBefore: 1000,
+          observedBalanceAfter: 1000 - Number(body.maxCredits),
+          observedBalanceDelta: -Number(body.maxCredits),
+          mediaFile,
+          mediaSha256,
+          headerSha256: mediaSha256,
+          contentType: "video/mp4",
+        });
+      }
+      return defaultCreate(body, req, res);
+    };
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const { runtime, flowVideoBinding, flowMusicBinding, arkVideoBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+      includeArk: true,
+    });
+    t.after(() => runtime.close());
+    assert.ok(arkVideoBinding && flowMusicBinding);
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", {
+      commandId: "cmd-conv-srcvid",
+      title: "Flow 源视频编辑延伸",
+    });
+    const { conversation: otherConv } = runtime.service.createConversation("owner-1", {
+      commandId: "cmd-conv-srcvid-other",
+      title: "另一会话",
+    });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "原镜改装");
+
+    const srcBlob = await runtime.production!.blobs.persistFromFileAsync("owner-1", conv.id, srcMp4, "video/mp4", 10_020);
+    const longBlob = await runtime.production!.blobs.persistFromFileAsync("owner-1", conv.id, longMp4, "video/mp4", 16_020);
+    const webmBlob = await runtime.production!.blobs.persistFromFileAsync("owner-1", conv.id, srcWebm, "video/webm", 5_000);
+    const foreignBlob = await runtime.production!.blobs.persistFromFileAsync("owner-1", otherConv.id, srcMp4, "video/mp4", 10_020);
+    const srcRef = { kind: "blob" as const, blobId: srcBlob.id, digest: srcBlob.digest };
+
+    // 1) 正例：edit 与 extend 均完整走通 prepare -> quote (无视频字节) -> accept -> submit (octet-stream 流式+SHA256) -> succeed
+    for (const mode of ["edit", "extend"] as const) {
+      const promptText = mode === "edit" ? "去掉人物耳机，把深蓝夹克换成米白风衣" : "镜头顺着街道平稳向前延伸";
+      const { proposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+        commandId: `cmd-flow-src-${mode}`,
+        spec: {
+          workId: work.workId,
+          title: `源视频-${mode}`,
+          purpose: "production",
+          scope: `源视频 ${mode}`,
+          reviewInputs: [work.reviewInput],
+          inputSources: [],
+          outputTarget: finalVideoTarget(`原镜-${mode}`),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: `op-src-${mode}`,
+            kind: "video",
+            outputSlot: "video",
+            inputs: [srcRef, { kind: "text", text: promptText }],
+            maxCreateAttempts: 1,
+            model: flowVideoBinding,
+            modelSource: "user_named",
+            parameters: {
+              durationSeconds: 10,
+              aspectRatio: "16:9",
+              resolution: "720p",
+              audioMode: "native",
+              sourceVideoSlot: 0,
+              videoMode: mode,
+              ...(mode === "edit" ? { hdMaxCredits: 0 } : {}),
+            },
+          }],
+          finalOutput: { operationId: `op-src-${mode}`, outputSlot: "video" },
+        },
+      });
+      const quoteReq = sidecar.quoteCalls.at(-1)!;
+      const quoteParams = quoteReq.parameters as Record<string, unknown>;
+      assert.equal(quoteParams.durationSeconds, 10);
+      assert.equal(quoteParams.videoMode, mode);
+      assert.equal(quoteParams.sourceVideoSha256, srcSha);
+      if (mode === "edit") assert.equal(quoteParams.hdMaxCredits, 0);
+      else assert.equal("hdMaxCredits" in quoteParams, false, "缺省 hdMaxCredits 不隐式补写");
+      assert.equal("imageInputs" in quoteParams, false);
+      assert.equal("sourceVideoPath" in quoteReq, false);
+
+      const { run } = runtime.service.acceptProposal("owner-1", proposal.id, {
+        commandId: `cmd-accept-src-${mode}`,
+        proposalDigest: proposal.digest,
+      });
+      const settled = await runUntilTerminal(runtime, run.id);
+      assert.equal(settled.state, "succeeded", settled.issue?.message);
+      const settledDuration = settled.operations[0]?.usage?.mediaDurationMs ?? 0;
+      if (mode === "edit") {
+        assert.ok(Math.abs(settledDuration - 10_000) <= 250, `edit 实测时长应约 10s，实际 ${settledDuration}ms`);
+      } else {
+        assert.ok(settledDuration > 17_500 && settledDuration <= 18_300, `extend 实测时长应约 18s，实际 ${settledDuration}ms`);
+      }
+
+      const rawCall = sidecar.createRawCalls.at(-1)!;
+      assert.equal(rawCall.contentType, "application/octet-stream");
+      assert.ok(rawCall.metadataLength && rawCall.metadataLength <= 256 * 1024);
+      assert.equal(rawCall.contentLength, rawCall.metadataLength + statSync(srcMp4).size);
+      assert.equal(rawCall.binarySha256, srcSha);
+      assert.deepEqual(rawCall.binaryBytes, readFileSync(srcMp4));
+      assert.equal("sourceVideoPath" in rawCall.metadata, false, "绝不能把本地文件路径序列化进元数据");
+      assert.equal("images" in rawCall.metadata, false, "源视频提交 JSON 不得包含 images 字段");
+      const metaParams = rawCall.metadata.parameters as Record<string, unknown>;
+      assert.equal(metaParams.videoMode, mode);
+      assert.equal(metaParams.sourceVideoSha256, srcSha);
+      assert.equal(JSON.stringify(rawCall.metadata).includes(srcMp4), false);
+    }
+
+    // 2) 负例：非 Flow 模型（Ark）直接传或换绑 sourceVideoSlot/videoMode 必须被拒绝
+    const quotesBeforeNeg = sidecar.quoteCalls.length;
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, {
+        commandId: "cmd-ark-src-reject",
+        spec: {
+          workId: work.workId,
+          title: "Ark 拒绝源视频",
+          purpose: "production",
+          scope: "1 条视频",
+          reviewInputs: [work.reviewInput],
+          inputSources: [],
+          outputTarget: finalVideoTarget("Ark 拒绝"),
+          maxSpend: { currency: "CNY", amountMinor: 5000 },
+          operations: [{
+            operationId: "op-ark-src",
+            kind: "video",
+            outputSlot: "video",
+            inputs: [srcRef, { kind: "text", text: "换装" }],
+            maxCreateAttempts: 1,
+            model: arkVideoBinding,
+            parameters: {
+              durationSeconds: 8,
+              aspectRatio: "16:9",
+              resolution: "720p",
+              audioMode: "native",
+              sourceVideoSlot: 0,
+              videoMode: "edit",
+            },
+          }],
+          finalOutput: { operationId: "op-ark-src", outputSlot: "video" },
+        },
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
+    );
+
+    // 准备一条 Flow 源视频提案，尝试换绑到 Ark -> 拒绝（不可剥离 sourceVideoSlot/videoMode）
+    const { proposal: flowSrcForRebind } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-flow-src-rebind-prep",
+      spec: {
+        workId: work.workId,
+        title: "Flow 源视频待换绑",
+        purpose: "production",
+        scope: "1 条视频",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("换绑测试"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-flow-src-rebind",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [srcRef, { kind: "text", text: "换装测试" }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: {
+            durationSeconds: 10,
+            aspectRatio: "16:9",
+            resolution: "720p",
+            audioMode: "native",
+            sourceVideoSlot: 0,
+            videoMode: "edit",
+          },
+        }],
+        finalOutput: { operationId: "op-flow-src-rebind", outputSlot: "video" },
+      },
+    });
+    await assert.rejects(
+      () => runtime.service.rebindProposal("owner-1", flowSrcForRebind.id, {
+        commandId: "cmd-rebind-src-to-ark",
+        expectedDigest: flowSrcForRebind.digest,
+        changes: [{ operationId: "op-flow-src-rebind", model: arkVideoBinding }],
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
+    );
+
+    // 3) 负例：>15.1s MP4、非 MP4 (WebM)、跨会话 blob、缺 videoMode/sourceVideoSlot -> 全在调 UDS 前拒绝
+    const quotesAfterRebindPrep = sidecar.quoteCalls.length;
+    for (const bad of [
+      { label: "over15s", ref: { kind: "blob" as const, blobId: longBlob.id, digest: longBlob.digest }, code: "CAPABILITY_UNAVAILABLE" as const },
+      { label: "webm", ref: { kind: "blob" as const, blobId: webmBlob.id, digest: webmBlob.digest }, code: "CAPABILITY_UNAVAILABLE" as const },
+      { label: "foreignConv", ref: { kind: "blob" as const, blobId: foreignBlob.id, digest: foreignBlob.digest }, code: "INVALID_INPUT" as const },
+    ]) {
+      await assert.rejects(
+        () => runtime.service.prepareProposal("owner-1", conv.id, {
+          commandId: `cmd-flow-src-bad-${bad.label}`,
+          spec: {
+            workId: work.workId,
+            title: `源视频拦截-${bad.label}`,
+            purpose: "production",
+            scope: "1 条视频",
+            reviewInputs: [work.reviewInput],
+            inputSources: [],
+            outputTarget: finalVideoTarget(`拦截-${bad.label}`),
+            maxSpend: { currency: "CNY", amountMinor: 0 },
+            operations: [{
+              operationId: `op-src-bad-${bad.label}`,
+              kind: "video",
+              outputSlot: "video",
+              inputs: [bad.ref, { kind: "text", text: "编辑" }],
+              maxCreateAttempts: 1,
+              model: flowVideoBinding,
+              modelSource: "user_named",
+              parameters: {
+                durationSeconds: 10,
+                aspectRatio: "16:9",
+                resolution: "720p",
+                audioMode: "native",
+                sourceVideoSlot: 0,
+                videoMode: "edit",
+              },
+            }],
+            finalOutput: { operationId: `op-src-bad-${bad.label}`, outputSlot: "video" },
+          },
+        }),
+        (err: unknown) => err instanceof AgentError && err.code === bad.code,
+      );
+    }
+    // 3b) 直接 HTTP 绕过防护：10s 源片伪造 durationSeconds=15 或超额 hdMaxCredits=5 必须在 /quote 前拒绝
+    for (const forged of [
+      { label: "wrongDur15", durationSeconds: 15, hdMaxCredits: 0 },
+      { label: "overHd5", durationSeconds: 10, hdMaxCredits: 5 },
+    ]) {
+      await assert.rejects(
+        () => runtime.service.prepareProposal("owner-1", conv.id, {
+          commandId: `cmd-flow-src-forged-${forged.label}`,
+          spec: {
+            workId: work.workId,
+            title: `源视频绕过拦截-${forged.label}`,
+            purpose: "production",
+            scope: "1 条视频",
+            reviewInputs: [work.reviewInput],
+            inputSources: [],
+            outputTarget: finalVideoTarget(`绕过-${forged.label}`),
+            maxSpend: { currency: "CNY", amountMinor: 0 },
+            operations: [{
+              operationId: `op-src-forged-${forged.label}`,
+              kind: "video",
+              outputSlot: "video",
+              inputs: [srcRef, { kind: "text", text: "换装" }],
+              maxCreateAttempts: 1,
+              model: flowVideoBinding,
+              modelSource: "user_named",
+              parameters: {
+                durationSeconds: forged.durationSeconds,
+                aspectRatio: "16:9",
+                resolution: "720p",
+                audioMode: "native",
+                sourceVideoSlot: 0,
+                videoMode: "edit",
+                hdMaxCredits: forged.hdMaxCredits,
+              },
+            }],
+            finalOutput: { operationId: `op-src-forged-${forged.label}`, outputSlot: "video" },
+          },
+        }),
+        (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT",
+      );
+    }
+    // 普通文生 10s 仍被拒绝（仅源视频放开 1..15 整数秒，普通模式保持 15s / 旧 8s）
+    await assert.rejects(
+      () => runtime.service.prepareProposal("owner-1", conv.id, {
+        commandId: "cmd-flow-t2v-10s-reject",
+        spec: {
+          workId: work.workId,
+          title: "普通文生10s拦截",
+          purpose: "production",
+          scope: "1 条视频",
+          reviewInputs: [work.reviewInput],
+          inputSources: [],
+          outputTarget: finalVideoTarget("普通10s"),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "op-t2v-10s",
+            kind: "video",
+            outputSlot: "video",
+            inputs: [{ kind: "text", text: "普通文生十秒不得放行" }],
+            maxCreateAttempts: 1,
+            model: flowVideoBinding,
+            modelSource: "user_named",
+            parameters: { durationSeconds: 10, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "op-t2v-10s", outputSlot: "video" },
+        },
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
+    );
+    assert.equal(sidecar.quoteCalls.length, quotesAfterRebindPrep, "超长/非MP4/跨会话/伪造时长或超额高清/普通10s均不得触发任何 /quote");
+
+    // 4) 客户端边界直测：元数据超 256 KiB 或源视频 SHA-256 不匹配均在发往 UDS 前拒绝，绝不建任务
+    const directClient = new FlowBrowserUdsClient({ socketPath: sidecar.socketPath });
+    const rawCountBeforeDirect = sidecar.createRawCalls.length;
+    await assert.rejects(
+      () => directClient.createTask({
+        attemptId: "att-oversize-meta",
+        channel: "flow_video",
+        modelId: "omni-flash-1.2",
+        prompt: "x".repeat(260 * 1024),
+        parameters: { modelId: "omni-flash-1.2", videoMode: "edit", sourceVideoSha256: srcSha },
+        outputCount: 1,
+        quoteId: "qt-direct-1",
+        maxCredits: 20,
+        unit: "flow_video_credits",
+        sourceVideoPath: srcMp4,
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT" && /256 KiB/.test(err.message),
+    );
+    await assert.rejects(
+      () => directClient.createTask({
+        attemptId: "att-sha-mismatch",
+        channel: "flow_video",
+        modelId: "omni-flash-1.2",
+        prompt: "编辑镜头",
+        parameters: { modelId: "omni-flash-1.2", videoMode: "edit", sourceVideoSha256: "f".repeat(64) },
+        outputCount: 1,
+        quoteId: "qt-direct-2",
+        maxCredits: 20,
+        unit: "flow_video_credits",
+        sourceVideoPath: srcMp4,
+      }),
+      (err: unknown) => err instanceof AgentError && err.code === "INVALID_INPUT" && /SHA-256/.test(err.message),
+    );
+    assert.equal(sidecar.createRawCalls.length, rawCountBeforeDirect);
+
+    // 5) 向后兼容：纯文本视频与 Flow Music 沿用原 JSON 协议，不附带 imageInputs/videoMode/sourceVideoSha256/images
+    const { proposal: textOnlyProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-flow-text-compat",
+      spec: {
+        workId: work.workId,
+        title: "纯文本兼容",
+        purpose: "production",
+        scope: "1 条纯文本视频",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("纯文本兼容"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-text-compat",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "清晨雾林红缆车" }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+        }],
+        finalOutput: { operationId: "op-text-compat", outputSlot: "video" },
+      },
+    });
+    const textQuoteParams = sidecar.quoteCalls.at(-1)!.parameters as Record<string, unknown>;
+    assert.equal("imageInputs" in textQuoteParams, false);
+    assert.equal("videoMode" in textQuoteParams, false);
+    assert.equal("sourceVideoSha256" in textQuoteParams, false);
+    const { run: textRun } = runtime.service.acceptProposal("owner-1", textOnlyProposal.id, {
+      commandId: "cmd-accept-text-compat",
+      proposalDigest: textOnlyProposal.digest,
+    });
+    const textDone = await runUntilTerminal(runtime, textRun.id);
+    assert.equal(textDone.state, "succeeded", textDone.issue?.message);
+    const textRaw = sidecar.createRawCalls.at(-1)!;
+    assert.equal(textRaw.contentType, "application/json");
+    assert.equal("images" in textRaw.metadata, false);
+    assert.equal("sourceVideoPath" in textRaw.metadata, false);
+    const textTaskParams = textRaw.metadata.parameters as Record<string, unknown>;
+    assert.equal("imageInputs" in textTaskParams, false);
+    assert.equal("videoMode" in textTaskParams, false);
+    assert.equal("sourceVideoSha256" in textTaskParams, false);
+    assert.ok(quotesBeforeNeg >= 0);
+
+    const { proposal: musicProposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-flow-music-compat",
+      spec: {
+        workId: work.workId,
+        title: "音乐兼容",
+        purpose: "draft",
+        scope: "1 首配乐",
+        reviewInputs: [],
+        inputSources: [],
+        outputTarget: null,
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-music-compat",
+          kind: "music",
+          outputSlot: "bgm",
+          inputs: [{ kind: "text", text: "温暖钢琴轻音乐" }],
+          maxCreateAttempts: 1,
+          model: flowMusicBinding,
+          modelSource: "user_named",
+          parameters: { format: "wav", instrumental: true, durationSeconds: 15 },
+        }],
+        finalOutput: { operationId: "op-music-compat", outputSlot: "bgm" },
+      },
+    });
+    const { run: musicRun } = runtime.service.acceptProposal("owner-1", musicProposal.id, {
+      commandId: "cmd-accept-music-compat",
+      proposalDigest: musicProposal.digest,
+    });
+    const musicDone = await runUntilTerminal(runtime, musicRun.id);
+    assert.equal(musicDone.state, "succeeded", musicDone.issue?.message);
+    const musicRaw = sidecar.createRawCalls.at(-1)!;
+    assert.equal(musicRaw.contentType, "application/json");
+    assert.equal("images" in musicRaw.metadata, false);
+    assert.equal("sourceVideoPath" in musicRaw.metadata, false);
   });
 
   it("Flow 视频下载选项与前后余额完整透传至 Run.usage.flow，过滤非法选项，且 Flow Music 422 CAPABILITY_UNAVAILABLE 不误报缺少报价", async t => {
@@ -3191,7 +3931,7 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     assert.equal(baseVideoOp.kind, "video");
     multiSpec.operations = [
       { ...baseVideoOp, operationId: "v-shot-1", outputSlot: "clip-1", parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
-      { ...baseVideoOp, operationId: "v-shot-2", outputSlot: "clip-2", parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+      { ...baseVideoOp, operationId: "v-shot-2", outputSlot: "clip-2", inputs: [{ kind: "text", text: "第2镜：红缆车穿过山谷到达站点" }], parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
     ];
     multiSpec.finalOutput = { operationId: "v-shot-2", outputSlot: "clip-2" };
     const prevQuote = setup.flowClient.quote;
@@ -3209,6 +3949,22 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
       commandId: "cmd-prep-hd-multi-2x2",
       spec: multiSpec,
     });
+    // 6b-dup) 同名多镜（复用同一原修订描述）核价前即拦住且零报价，避免首条扣分后第二条无法区分结果，文案不暴露内部字段
+    const dupSpec = structuredClone(multiSpec);
+    dupSpec.operations[1] = { ...dupSpec.operations[1]!, inputs: structuredClone(baseVideoOp.inputs) };
+    const quotesBeforeDup = seenQuotes.length;
+    await assert.rejects(
+      () => setup.runtime.service.prepareProposal(setup.ownerId, setup.conversationId, {
+        commandId: "cmd-prep-hd-multi-dup",
+        spec: dupSpec,
+      }),
+      (err: Error) => {
+        assert.match(err.message, /第 1 镜和第 2 镜的描述相同，Frame 在 Flow 里无法准确区分同名结果/);
+        assert.doesNotMatch(err.message, /v-shot-|operationId|slot|kind=/i);
+        return true;
+      },
+    );
+    assert.equal(seenQuotes.length, quotesBeforeDup, "同名多镜应在首次核价前拦截，零报价调用");
     setup.flowClient.quote = prevQuote;
     assert.match(multiProposal.priceDisclosure, /120 flow_video_credits/);
     assert.match(multiProposal.priceDisclosure, /每镜最多另用 5 flow_video_credits，共 2 镜合计最多另用 10 flow_video_credits/);

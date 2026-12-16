@@ -32,6 +32,7 @@
 | [flow_browser_ui.py](../scripts/flow_browser_ui.py) | 官方可见网页驱动：经 AT-SPI2 + X11 操作提示框 `Settings` 核实模型与实时总价、单次点击生成、按原回执 `card_id`/`task_id` 独立归入 `req.output_dir` 下载校验（绝不用 `~/Downloads` 最近文件代替原回执） |
 | [flow_browser_p0.py](../scripts/flow_browser_p0.py) | 运行态健康检查（`healthcheck`、`preflight`、`graceful-close-browser`）及人工观测兜底回流 CLI（`begin`、`record-receipt`、`ingest`、`status`） |
 | [test_flow_browser_p0.py](../scripts/test_flow_browser_p0.py) | 侧车隔离契约、`SIGHUP` 优雅退出/`FORCED_KILL` 区分、驱动类型契约统一、模型/报价门控与回执绑定离线单测 |
+| [test_flow_media_inputs.py](../scripts/test_flow_media_inputs.py) | 参考图/首尾帧槽位身份校验、原生 GTK 文件选择器 AT-SPI 辅助、源视频可见编辑器 edit/extend、历史恢复与 1080p 防冒充、x1 固定多份拦截离线单测 |
 | [smoke-flow-browser-container.py](../scripts/smoke-flow-browser-container.py) | 真实 Linux Docker 生命周期验证（幂等宿主密钥、VncAuth 握手、断线同 PID、快停/长停 `v11` 加密持久 Cookie 跨容器保持及自控网页端到端 UDS 回归） |
 
 不挂载 `/data/factory`、`/var/run/docker.sock`、`/run/frame-creative/runner.sock`；Frame 主站仅以只读方式挂载独立卷 `frame_flow_browser_api`（`/run/frame-flow-api:ro`），与浏览器 profile 和 VNC socket 彻底隔离。
@@ -116,7 +117,7 @@ docker exec "$sidecar" python3 /opt/frame-flow/scripts/flow_browser_p0.py health
 
 视频项目页出现「本网站受 reCAPTCHA 保护」等页脚声明，仍可能处于正常登录状态。核价前，驱动先确认当前项目和可见控件，在能够确定页面状态时退出账号面板、智能体设置或空白的智能体输入区，回到普通视频创作页。若有草稿或控件归属不明确，请先在原项目中核对并保留自己的输入。遇到登录要求、验证挑战或地区限制时会停止。仅出现验证服务断连横幅时，即使能读到报价，提交后也可能被拒绝。
 
-浏览器能读取报价只说明当前页面可以核价。请分别核对任务回执、文件下载和媒体校验结果。Flow 视频目前仅支持纯文本输入。需要保留人物照片、首帧或尾帧时，请选择明确支持对应图片槽位的通道。
+浏览器能读取报价只说明当前页面可以核价。请分别核对任务回执、文件下载和媒体校验结果。Flow 视频支持纯文本、1–3 张参考图（`reference`）、首帧或首尾帧（`first_frame` / `last_frame`，不与参考图混用）以及单条授权既有 MP4（`<= 15.1 秒`）的可见编辑器 `edit` / `extend`；图片与源视频绝不混用，且全部通过官方可见控件与容器内原生 GTK 文件选择器（AT-SPI2 + X11 `Ctrl+L`，零 CDP / 零私有接口）完成挂载与选后复核，无法验证具体槽位与文件对应关系时拒绝点击生成。
 
 当且仅当首次登录或 Frame 网页提示 `AUTH_REQUIRED`（账号掉线、Google 本人核验、首次开启 Flow Music 的 Google One benefits）时接入：
 
@@ -149,18 +150,27 @@ AGENT_FLOW_BROWSER_SOCKET=/run/frame-flow-api/flow.sock
 
 启用网页端独立执行链路（Mac 关机可独立运行，未配置该变量时旧部署照常启动）：
 
-1. **提案准备（实时核价 `POST /quote`）**：用户在 Frame 网页对话发起 Flow 视频（`flow_video_credits`，`Omni 1.2 Flash` 原生 `720p`，新镜头使用最长 `15 秒`，兼容已冻结的 `8 秒` 任务。北京实测滑块从位置 5 调至 12 后，页面从 8 秒 24 点变为 15 秒 60 点。该数字仅为一次观测）或 Flow Music（`flow_music_credits`，作曲面板或 Producer 聊天，WAV/MP3）需求时，Frame 经本机 UDS 请求侧车在真实可见网页读取同次操作总积分、真实产出份数与账号面板余额（若页面一次固定产出多份，确认卡如实冻结总价与份数；缺明确总价报 `QUOTE_UNAVAILABLE`，需登录核查报 `AUTH_REQUIRED`；仅 reCAPTCHA 服务断连时核价仍可返回真实点数与余额）。
+1. **提案准备（实时核价 `POST /quote`）**：用户在 Frame 网页对话发起 Flow 视频（`flow_video_credits`，`Omni 1.2 Flash` 原生 `720p`，新镜头使用最长 `15 秒`，兼容已冻结的 `8 秒` 任务，源视频 `edit`/`extend` 支持 `<= 15 秒` 单镜。北京实测滑块从位置 5 调至 12 后，页面从 8 秒 24 点变为 15 秒 60 点。该数字仅为一次观测）或 Flow Music（`flow_music_credits`，作曲面板或 Producer 聊天，WAV/MP3）需求时，Frame 经本机 UDS 请求侧车在真实可见网页读取同次操作总积分、真实产出份数与账号面板余额（`POST /quote` 仅传参数摘要，不传图片或视频字节；纯文本和音乐不附带新增媒体字段；多候选由主站拆分为独立已批准的 `x1` 任务分别归档，若新 `x1` 视频核价观察到页面无 `x1` 切换组且固定报 `x2+`，侧车直接报 `CAPABILITY_UNAVAILABLE` 停止，绝不静默丢弃第二份成片；缺明确总价报 `QUOTE_UNAVAILABLE`，需登录核查报 `AUTH_REQUIRED`；仅 reCAPTCHA 服务断连时核价仍可返回真实点数与余额）。
+   - **媒体参数与 UDS 传输边界**：
+     - **图片输入（JSON `POST /tasks`）**：`parameters.imageInputs` 按顺序声明 `[{role, sha256}]`（小写 64 位 SHA-256；1–3 张 `reference`，或 `first_frame` / `first_frame`+`last_frame`，禁止混用与孤立 `last_frame`），`payload.images` 传 `[{role, mimeType, dataBase64}]`（解码总原始大小 `<= 40 MiB`，整包 `<= 64 MiB`），并与 `POST /quote` 的 `inputDigest` 一致绑定。提交前通过原生 GTK 文件选择器写入并回读精确路径，逐槽确认非网格、非菜单、非上传列表的真实提示框槽位与文件身份一致，点击生成前再次复核，结束后清理受控 `inputs/` 临时文件。
+     - **源视频编辑/延伸（二进制 `POST /tasks`）**：`parameters.videoMode` 取 `'edit'` 或 `'extend'` 并配套 `parameters.sourceVideoSha256`（与图片互斥），仅此类提交使用 `Content-Type: application/octet-stream`、`Content-Length`（`<= 64 MiB`）、`X-Frame-Metadata-Length`（`1..256 KiB`），正文为 UTF-8 JSON 元数据（不含 `images`、本地路径或视频字节字段）紧接原始 MP4 字节（`<= 15.1 秒`，严禁 Base64）。请求 `durationSeconds` 按源片首视频轨实测时长四舍五入夹到 `1..15` 秒（视频轨与容器时长均不得超过 `15100ms`），`hdMaxCredits` 授权上限为 `max(0, 请求秒 - 10)`，并在 UDS 入站与提交前用真实源片 `ffprobe` 核准一致（普通文生/图生仍保持 `15 秒` 与兼容旧 `8 秒` 不变）。侧车流式写盘并增量校验 SHA-256 与 `ffprobe`，上传后按本次唯一源文件名精确绑定新片段并核验编辑页标题一致（核实「描述如何编辑此视频…」/「添加片段」/「完成场景编辑」/「开始生成」等可见控件并复核实时报价），点击后立即删除临时源视频，容器异常重启启动时自动清扫残留 `.staging/`；取片时严格排除原上传片段 `source_asset_id` 与原网格卡，`edit` 核验成片画面与容器分别对源视频轨在 `±250ms` 内，`extend` 核验画面与容器均严格大于源视频轨 `+250ms`、不超过 `30250ms` 且彼此误差 `<= 250ms`（不要求等于 15 秒，绝不冒领同长/短片）并保留 `ffprobe` 实测时长。
    - Flow Music 优先读取生成按钮总价。未标明单次点数时，只在会员、正余额、单份产出和官方入口均可验证时返回 `credits: null`。作曲面板需确认 Lyria 与 Generate，聊天需确认官方 Producer 和可用的新会话。聊天未展示底层型号时，`flow-lyria` 仅表示通道。确认卡提示扣点未知，确认后显式发送 `maxCredits: null`。缺字段、零和 null 分别处理。价格状态变化时作废确认。
 2. **确认后单次幂等执行（`POST /tasks` + `GET /tasks/{attemptId}`）**：侧车在点击生成按钮前再次核实两级模型菜单、有总价时不超过已批准上限，未标价音乐按上述例外再次检查，先将 `attemptId` 原子写入 `tasks.db`（`submitting`）与本机尝试记录（含点击前文本快照用于识别点击后新增报错），再正常点击「开始生成」（若页面存在 reCAPTCHA 断连横幅，仅在 `stderr` 记 `flow_submit_recaptcha_unreachable=1` 并在本机 meta 标记，由 Flow 自行裁决）；双渠道同账号由文件锁与线程锁严格串行；遇断连或超时绝不重发点击，仅通过 `GET /tasks/{attemptId}` 查询原回执卡或点击后新增失败提示。
 3. **原回执成品流回传（`GET /tasks/{attemptId}/media`）**：仅从绑定的原回执卡片或同会话的唯一曲名菜单触发下载并归入任务专属 `raw/` 目录，经 `ffprobe` 解码与全量 SHA-256 校验后流式交回 Frame 登记为当前会话 `ProductionBlobs` 成品，直接用于网页播放与混音合成。
 
 同一提案生成多镜时，每一镜有自己的报价、尝试编号和回执。确认时仍有效的后续镜头，若排队时过期，只有在尚未发送或侧车明确返回 `QUOTE_EXPIRED` 且 `notSubmitted=true` 时才可重新核价一次。输入、份数、计价单位和原授权上限仍须逐项复核。回执不明时只查询原任务。
 
-点击前先检查项目中是否已有同提示的冲突卡片。无法唯一识别新片时，停止提交。若生成中的卡片在完成后改名，恢复时只读检查同项目新增卡片的 `flow-editor-history-panel`，在内存中核对原始完整提示。只有原项目、成片、提示和请求时长相符时才可重新绑定。缺少原提示或匹配有歧义时保持 `unknown`，不重发生成或点击收费项。
+点击前先检查项目中是否已有同提示的冲突卡片。无法唯一识别新片时，停止提交。若生成中的卡片在完成后改名，恢复时只读检查同项目新增卡片的 `flow-editor-history-panel`，在内存中核对原始完整提示。只有原项目、成片、提示和请求时长相符时才可重新绑定；单份 `x1` 任务在网格出现多个未绑定新候选且无精确 `bound_id` 命中、或全局设置/文件对话框打开时，停止点击并保持 `unknown`，绝不按“最近一张”或相似标题冒领他人/他单卡片。缺少原提示或匹配有歧义时保持 `unknown`，不重发生成或点击收费项。
 
-新视频提案分别冻结生成报价和每镜高清预算。按 [Omni Flash 1.2 官方积分说明](https://support.google.com/flow/answer/16526234?hl=en)，前 10 秒升 1080p 不另扣点，后续每秒 1 点。15 秒镜头的 `parameters.hdMaxCredits` 默认是 5。显式零预算不能花额外积分，旧提案没有此字段时仅下载明确零点、免费或已含的高清项。原生生成规格仍为 720p。
+历史任务恢复遵循分层只读复用：已有终态记录且 `output.mp4` 校验完整时，`GET /tasks/{attemptId}` 与相同 `attemptId` 重放直接返回 `200`（零浏览器交互）；若重启后 `output.mp4` 丢失但受控 `raw/` 暂存文件完整且与历史 `tasks.db` SHA-256 一致，只读复原 `output.mp4`，摘要不符则报 `unknown` + `MEDIA_UNAVAILABLE` 绝不覆盖；若已完成下载的暂存文件同样丢失，则报 `unknown` + `MEDIA_UNAVAILABLE` 且绝不重新点击下载菜单，防止二次扣点；若重启中断了下载搬运或 `ffprobe` 校验，按 `pending_video_download.json` 与 `pending_probe_media_path` 续接；未登记任务明确返回 `404 TASK_NOT_FOUND`。
 
-取片时只检查绑定镜头的 1080p 选项，页面显示的积分价格优先。已授权且没有明码标价时，仅限已知型号、时长和标准重塑项。超预算、余额不足、要求购买或无法识别时，优先保留 720p。绝不选 4K。点击前持久化本次下载归属，结果不明时只查原单，防止二次扣点。原片保留在官方项目。Frame 交付一个已验证文件，`downloadOption` 表示实际选择，`1080p_credits` 表示使用了积分授权。成片尺寸取自媒体探测。`downloadBalanceBefore` 与后续余额之差仅供对账，不能当作逐单费用。
+新视频提案分别冻结生成报价和每镜高清预算。按 [Omni Flash 1.2 官方积分说明](https://support.google.com/flow/answer/16526234?hl=en)，前 10 秒升 1080p 不另扣点，后续每秒 1 点。普通文生/图生 15 秒镜头的 `parameters.hdMaxCredits` 默认是 5（兼容旧 8 秒为 0）；源视频 `edit`/`extend` 的 `parameters.hdMaxCredits` 上限为 `max(0, 请求秒 - 10)`。显式零预算不能花额外积分，旧提案没有此字段时仅下载明确零点、免费或已含的高清项。原生生成规格仍为 720p。
+
+取片时只检查绑定镜头的 1080p 选项，选择与 AT-SPI 活体复核统一使用实测输出时长、源时长与已授权预算，页面显示的积分价格优先。普通镜头与 `<= 15 秒` `edit` 在已授权且无明码标价时仅限已知型号、时长与标准重塑项；`16..30 秒` 延伸成片在网页明码标价且未超原授权与余额时可选 `1080p_credits`，超价或无可靠明码标价时绝不猜测，必须回退 `720p_original` 且绝不额外授权或自动重发。绝不选 4K。点击前持久化本次下载归属，结果不明时只查原单，防止二次扣点。原片保留在官方项目。Frame 交付一个已验证文件，`downloadOption` 表示实际选择，`1080p_credits` 表示使用了积分授权。成片尺寸取自 `ffprobe` 媒体探测：若点击 `1080p_*` 但实测短边不足 `1080`（如实际回传 `720p`），驱动绝不标称 `1080p_*`，按实测诚实降记为 `720p_original` 并保留原尝试记录；短边不足 `720` 直接拒收 `MEDIA_UNAVAILABLE`。`downloadBalanceBefore` 与后续余额之差仅供对账，不能当作逐单费用。
+
+> [!NOTE]
+> **容器能力与真机未实证项**
+> 容器镜像（[flow-browser.Dockerfile](./flow-browser.Dockerfile)）与入口脚本（[flow-browser-entrypoint.sh](./flow-browser-entrypoint.sh)）已内置 `at-spi2-core`、`python3-pyatspi`、`GTK_MODULES=gail:atk-bridge`、`GNOME_ACCESSIBILITY=1`、`xdotool`、`xclip`、`openbox` 与 `ffmpeg`/`ffprobe`，支持在无桌面常驻环境下通过 AT-SPI2 + X11 驱动原生 GTK 文件选择器。上述新增的参考图/首尾帧槽位名称、GTK 文件选择器在真实北京 Linux Chromium 上的焦点与回传时序、源视频上传进入真实 Flow 编辑器后 `edit`/`extend` 报价刷新与新片段路由，尚需上线部署后在真实 `cloud-1` 会话中只读实证核对；未命中明确实名控件时驱动均按 `notSubmitted=true` 失败关闭。
 
 各镜头独立入库。默认等用户看过后再按指令剪辑。明确委托完整成片且提案已披露接续范围时，原片就绪后由 Pi 在同一作品内发起本地剪辑。浏览器不承担合成，也不会为剪辑重新生成镜头。
 

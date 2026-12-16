@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { it } from "node:test";
 import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
+import { assessMediaReadGate } from "../src/server/agent/pi-tools.js";
 import { probeImageFile, probeVideoFile } from "../src/server/agent/media-probe.js";
 import { canonicalJson, digestOf, newAgentId } from "../src/server/agent/util.js";
 import { FAUX_PROVIDER, FAUX_TEXT_MODEL, defaultSkillsRoot } from "../src/server/agent/offline.js";
@@ -269,6 +270,143 @@ it("read_artifact：30fps 视频的末帧毫秒取整不使整次看帧失败", 
       artifactId: video.artifactId, revisionId: video.revisionId, frameTimesMs: [3500],
     });
     assert.equal(beyond.isError, true, "超出视频时长的请求不能伪装成末帧成功");
+  } finally {
+    await runtime.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("read_artifact 读帧门：区分时长/画幅比例与精确采样时刻，严守禁读与歧义保守边界", async () => {
+  const { runtime, conversationId, blobs, directory } = await setup();
+  try {
+    const file = path.join(directory, "gate.mp4");
+    await run("ffmpeg", ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=3:size=160x90:rate=10",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", file]);
+    const video = await mediaRevision(blobs, runtime, conversationId, file, "video/mp4", 3000);
+    const ref = { artifactId: video.artifactId, revisionId: video.revisionId };
+
+    // 同步建一条字幕修订，验证“视频的字幕”与视频读帧互相隔离。
+    const subArtId = newAgentId("art"), subRevId = newAgentId("rev"), now = clock();
+    const subContent = { format: "subtitles" as const, source: ref, alignment: "asr_word" as const, stylePreset: "clean_bottom" as const,
+      cues: [{ startMs: 0, endMs: 1000, text: "测试字幕" }] };
+    runtime.database.prepare("INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,NULL,?,1,?,?,?)")
+      .run(subArtId, conversationId, "local-owner", "测试字幕", "script", subRevId, 99, now, now);
+    runtime.database.prepare("INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,digest,content_json,created_at) VALUES(?,?,1,NULL,?,?,?)")
+      .run(subRevId, subArtId, digestOf(subContent), canonicalJson(subContent), now);
+
+    const callWithText = async (
+      text: string,
+      target: { artifactId: string; revisionId: string },
+      frameTimesMs?: number[],
+    ): Promise<CapturedParts> => {
+      let captured: CapturedParts | undefined;
+      await send(runtime, conversationId, [
+        fauxAssistantMessage([fauxToolCall("read_artifact", { ...target, ...(frameTimesMs ? { frameTimesMs } : {}) })]),
+        context => {
+          captured = partsOf(context);
+          return fauxAssistantMessage("完成。");
+        },
+      ], text);
+      return captured!;
+    };
+
+    // 1) 时长与画幅比例不误当采样时刻：允许默认头/中/尾代表帧。
+    for (const text of [
+      "看看这条90秒视频",
+      "检查15秒样片",
+      "看看这条16:9的90秒视频",
+      "检查15秒样片，16:9",
+      "检查 9:16 竖屏 15 秒样片",
+      "看看这条时长 90 秒、比例 16:9 的成片",
+    ]) {
+      const res = await callWithText(text, ref);
+      assert.equal(res.isError, false, `${text}: ${describeParts(res)}`);
+      assert.equal(imagesOf(res.parts).length, 3, `${text} 应返回 3 个代表帧`);
+    }
+
+    // 2) 明确第 X 秒 / 列表秒 / 时间码（含与时长、比例同句）：仅允许所指定时刻，禁止缺省代表帧或越界时刻。
+    for (const [text, okTimes, badTimes] of [
+      ["看看这条90秒视频的第1秒", [1000], [1000, 2000]],
+      ["请查看视频的第0.5、1、2秒", [500, 1000, 2000], [500, 1500]],
+      ["看看这条16:9视频 00:01 和 00:02 的画面", [1000, 2000], [1000, 1500]],
+      ["检查 0:01.5 画面", [1500], [2000]],
+      ["检查 00:00:02 的帧", [2000], [1000]],
+      ["看看第 0 秒画面", [0], [1000]],
+    ] as const) {
+      const ok = await callWithText(text, ref, [...okTimes]);
+      assert.equal(ok.isError, false, `${text} 合法时刻应通过: ${describeParts(ok)}`);
+      assert.equal(imagesOf(ok.parts).length, okTimes.length, text);
+
+      const omitted = await callWithText(text, ref);
+      assert.equal(omitted.isError, true, `${text} 省略 frameTimesMs 必须拒绝`);
+      assert.equal(imagesOf(omitted.parts).length, 0);
+
+      const extra = await callWithText(text, ref, [...badTimes]);
+      assert.equal(extra.isError, true, `${text} 越界时刻 ${badTimes.join(",")} 必须拒绝`);
+      assert.equal(imagesOf(extra.parts).length, 0);
+    }
+
+    // 3) 禁读/不外发、只看字幕/不要看画面、中文序数、区间/模糊时刻、畸形冒号与未授权聊天：全部保守拒绝且零图外发。
+    for (const [text, times] of [
+      ["不要外发，看看这条90秒视频", undefined],
+      ["我不想把视频发给模型，请在本地看看画面", undefined],
+      ["不希望把视频传给云端，看看15秒样片", undefined],
+      ["只看字幕，不要看画面", undefined],
+      ["禁止读取，检查第1秒画面", [1000]],
+      ["请勿抽帧，看看15秒样片", undefined],
+      ["仅本地粗剪，检查16:9样片", undefined],
+      ["看看这条视频的第十秒", undefined],
+      ["看看第三秒和第五秒画面", [1000]],
+      ["请查看视频的第1秒、2", [1000]],
+      ["看看镜头 1、2 秒画面", [2000]],
+      ["看看第 2 帧画面", undefined],
+      ["看看 1 到 2 秒的画面", [1000, 2000]],
+      ["看看 00:01-00:02 画面", [1000, 2000]],
+      ["看看前2秒视频", undefined],
+      ["检查最后1秒样片", undefined],
+      ["看看第1秒左右画面", [1000]],
+      ["看看 1:5 画面", [1000]],
+      ["看看 00:65 画面", [1000]],
+      ["看看这条视频，检查 9:16", undefined],
+      ["聊聊这条16:9的90秒视频", undefined],
+      ["看看文案，15秒样片待会儿再说", undefined],
+      ["看看这条90秒视频的字幕", undefined],
+      ["看看第1秒和第2秒的字幕", [1000]],
+    ] as const) {
+      const blocked = await callWithText(text, ref, times ? [...times] : undefined);
+      assert.equal(blocked.isError, true, `${text} 应被读帧门拒绝`);
+      assert.equal(imagesOf(blocked.parts).length, 0, `${text} 拒绝后不得外发图像`);
+    }
+
+    // 4) 字幕边界：时长与比例及“只看字幕不要看画面”允许读字幕；全局不外发或带精确采样时刻的字幕请求仍保守拒绝。
+    const subOk = await callWithText("看看这条90秒视频的字幕，16:9", { artifactId: subArtId, revisionId: subRevId });
+    assert.equal(subOk.isError, false, describeParts(subOk));
+    const subOnlyOk = await callWithText("只看字幕，不要看画面", { artifactId: subArtId, revisionId: subRevId });
+    assert.equal(subOnlyOk.isError, false, describeParts(subOnlyOk));
+    const subNoUpload = await callWithText("不要外发，只看字幕", { artifactId: subArtId, revisionId: subRevId });
+    assert.equal(subNoUpload.isError, true, "全局禁止外发必须同时拦截字幕读取");
+    const subTimed = await callWithText("看看第1秒的字幕", { artifactId: subArtId, revisionId: subRevId });
+    assert.equal(subTimed.isError, true, "指定时刻读取字幕仍保守拒绝");
+
+    // 5) 纯函数快速核对常见长视频时间码、列表秒数、中文序数与隐私边界。
+    assert.deepEqual(assessMediaReadGate("看看这条16:9的90秒视频，看 01:15 和第 3.5 秒", "video"), {
+      restricted: false, requested: true, allowedTimesMs: [75_000, 3_500], ambiguousTime: false,
+    });
+    assert.deepEqual(assessMediaReadGate("请查看视频的第3、5、7秒", "video"), {
+      restricted: false, requested: true, allowedTimesMs: [3_000, 5_000, 7_000], ambiguousTime: false,
+    });
+    assert.deepEqual(assessMediaReadGate("看看这条视频的第十秒", "video"), {
+      restricted: false, requested: true, allowedTimesMs: [], ambiguousTime: true,
+    });
+    assert.equal(assessMediaReadGate("我不想把视频发给模型，请在本地看看画面", "video").restricted, true);
+    assert.equal(assessMediaReadGate("只看字幕，不要看画面", "video").restricted, true);
+    assert.equal(assessMediaReadGate("只看字幕，不要看画面", "subtitles").restricted, false);
+    assert.equal(assessMediaReadGate("不要外发，只看字幕", "subtitles").restricted, true);
+    assert.deepEqual(assessMediaReadGate("检查 9:16 竖屏 15 秒样片", "video"), {
+      restricted: false, requested: true, allowedTimesMs: [], ambiguousTime: false,
+    });
+    assert.equal(assessMediaReadGate("看看这条视频，检查 9:16", "video").allowedTimesMs[0], 556_000);
+    assert.equal(assessMediaReadGate("看看 01:05-01:10 画面", "video").ambiguousTime, true);
   } finally {
     await runtime.close();
     await rm(directory, { recursive: true, force: true });

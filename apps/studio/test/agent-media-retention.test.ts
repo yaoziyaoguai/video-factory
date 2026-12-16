@@ -96,3 +96,215 @@ test("OPT-04 真实文件按定稿来源、当前认可或活动制作留存，�
   t.diagnostic(JSON.stringify({protected:rootIds.length,retained:rootIds.length,oldBytes:reclaimed.reduce((sum,blob)=>sum+blob.size_bytes,0),reclaimedBytes:result.freedBytes,
     otherOwnerIntact:true,replay:result.usage.revision}));
 });
+
+test("已生成外部媒体原片永久受保护（含旧记录/未选候选/部分失败/attempt_outputs），本地渲染与非原片照常回收并严守 owner 隔离", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-external-retention-"));
+  const old = "2026-08-01T10:00:00.000Z", now = "2026-11-22T10:00:00.000Z";
+  const app = await assembleOfflineAgent({ dataDir: dir, uiOrigin: "http://127.0.0.1:4319", clock: () => now });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+  const db = app.database;
+  const blobs = new ProductionBlobs(db, dir, () => old);
+  const retention = new MediaRetention(db, blobs, () => now, 30);
+
+  const ownerA = "owner-a", ownerB = "owner-b";
+  const convA = app.service.createConversation(ownerA, { commandId: "ext-conv-a", title: "外部生成 A" }).conversation.id;
+  const convB = app.service.createConversation(ownerB, { commandId: "ext-conv-b", title: "外部生成 B" }).conversation.id;
+  const workA = createWork(db, old, { ownerId: ownerA, conversationId: convA }, "作品 A");
+  const workB = createWork(db, old, { ownerId: ownerB, conversationId: convB }, "作品 B");
+
+  let seq = 0;
+  const blobOf = (owner: string, conv: string, label: string, mime: string, size: number) => {
+    const bytes = Buffer.alloc(size);
+    bytes.write(label);
+    return blobs.persist(owner, conv, bytes, mime, mime.startsWith("image/") ? null : 5000);
+  };
+  const makeProposal = (owner: string, conv: string, id: string, spec: unknown) => {
+    db.prepare("INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'accepted','报价',?,?,?,?)")
+      .run(id, conv, owner, digestOf(spec), JSON.stringify(spec), now, ++seq, old, old);
+  };
+  const makeRun = (
+    owner: string, conv: string, workId: string, id: string, state: string, spec: unknown, proposalId: string | null = null,
+  ) => {
+    const snapId = `snap-${id}`;
+    if (proposalId) makeProposal(owner, conv, proposalId, spec);
+    db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)")
+      .run(snapId, JSON.stringify(spec), digestOf({ id, spec }), old);
+    db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,title,state,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+      .run(id, owner, conv, workId, snapId, proposalId, `运行-${id}`, state, ++seq, old, old);
+  };
+  const makeOp = (runId: string, opId: string, spec: unknown, state: string, outputBlobId: string | null, outputRevId: string | null = null) => {
+    db.prepare("INSERT INTO production_operations(run_id,id,spec_json,state,output_blob_id,output_revision_id) VALUES(?,?,?,?,?,?)")
+      .run(runId, opId, JSON.stringify(spec), state, outputBlobId, outputRevId);
+  };
+  const makeAttempt = (
+    id: string, runId: string, opId: string, state: string,
+    output?: { blobId?: string; digest?: string; exitKind?: "completed" | "failed" | "terminated" },
+  ) => {
+    db.prepare("INSERT INTO production_attempts(id,run_id,operation_id,ordinal,request_identity,phase,state,reserve_minor,billing_final) VALUES(?,?,?,1,?,'observed',?,10,1)")
+      .run(id, runId, opId, `req-${id}`, state);
+    if (output) {
+      db.prepare("INSERT INTO production_attempt_outputs(attempt_id,blob_id,digest,exit_kind,created_at,updated_at) VALUES(?,?,?,?,?,?)")
+        .run(id, output.blobId ?? null, output.digest ?? null, output.exitKind ?? null, old, old);
+    }
+  };
+
+  // —— 应永久受保护的外部生成原片（均超过 30 天、均未定稿、均非当前草稿） ——
+  // 1) Flow 视频、Colab 视频、未选候选视频、Flow 音乐、外部配音、外部图片
+  const flowVideo = blobOf(ownerA, convA, "flow-video-orig", "video/mp4", 4096);
+  const colabUnselected = blobOf(ownerA, convA, "colab-unselected", "video/mp4", 4128);
+  const flowMusic = blobOf(ownerA, convA, "flow-music-orig", "audio/wav", 2048);
+  const extSpeech = blobOf(ownerA, convA, "ext-speech-orig", "audio/mpeg", 1536);
+  const extImage = blobOf(ownerA, convA, "ext-image-orig", "image/png", 1024);
+
+  const flowSpec = { operations: [
+    { operationId: "op-flow-v", kind: "video", model: { providerId: "flow-browser", modelId: "omni" } },
+    { operationId: "op-colab-v", kind: "video", model: { providerId: "colab", modelId: "ltx" } },
+    { operationId: "op-flow-m", kind: "music", model: { providerId: "flow-browser", modelId: "lyria" } },
+    { operationId: "op-speech", kind: "speech", model: { providerId: "openai", modelId: "tts" } },
+    { operationId: "op-image", kind: "image", model: { providerId: "openai", modelId: "gpt-image" } },
+  ] };
+  makeRun(ownerA, convA, workA.id, "run-ext-all", "succeeded", flowSpec, "prop-ext-all");
+  makeOp("run-ext-all", "op-flow-v", flowSpec.operations[0], "succeeded", flowVideo.id);
+  makeOp("run-ext-all", "op-colab-v", flowSpec.operations[1], "succeeded", colabUnselected.id);
+  makeOp("run-ext-all", "op-flow-m", flowSpec.operations[2], "succeeded", flowMusic.id);
+  makeOp("run-ext-all", "op-speech", flowSpec.operations[3], "succeeded", extSpeech.id);
+  makeOp("run-ext-all", "op-image", flowSpec.operations[4], "succeeded", extImage.id);
+
+  // 2) 部分失败运行（run.state='failed'，镜头 1 成功，镜头 2 失败）：镜头 1 原片受保护
+  const partialShot1 = blobOf(ownerA, convA, "partial-shot-1", "video/mp4", 3072);
+  const partialSpec = { operations: [
+    { operationId: "shot-1", kind: "video", model: { providerId: "wan", modelId: "wan2" } },
+    { operationId: "shot-2", kind: "video", model: { providerId: "wan", modelId: "wan2" } },
+  ] };
+  makeRun(ownerA, convA, workA.id, "run-partial-fail", "failed", partialSpec, "prop-partial");
+  makeOp("run-partial-fail", "shot-1", partialSpec.operations[0], "succeeded", partialShot1.id);
+  makeOp("run-partial-fail", "shot-2", partialSpec.operations[1], "failed", null);
+
+  // 3) attempt_outputs 落地但尚未写 output_blob_id（如发布失败转 unknown / 崩溃中断）
+  const attemptOnlyBlob = blobOf(ownerA, convA, "attempt-output-only", "video/mp4", 2560);
+  const attemptSpec = { operations: [{ operationId: "op-ao", kind: "video", model: { providerId: "flow-browser", modelId: "omni" } }] };
+  makeRun(ownerA, convA, workA.id, "run-attempt-only", "failed", attemptSpec, "prop-ao");
+  makeOp("run-attempt-only", "op-ao", attemptSpec.operations[0], "failed", null);
+  makeAttempt("att-ao-1", "run-attempt-only", "op-ao", "unknown", { blobId: attemptOnlyBlob.id, digest: attemptOnlyBlob.digest });
+
+  // 4) 旧记录：
+  //    4a) pre-v24 无 output_revision_id，且 operation spec_json 缺 kind（从 snapshot 回查）
+  const legacyOpBlob = blobOf(ownerA, convA, "legacy-op-only", "video/mp4", 2304);
+  const legacyOpSpec = { operations: [{ operationId: "legacy-v", kind: "video", model: { providerId: "ark", modelId: "seedance" } }] };
+  makeRun(ownerA, convA, workA.id, "run-legacy-op", "succeeded", legacyOpSpec, "prop-legacy-op");
+  makeOp("run-legacy-op", "legacy-v", {}, "succeeded", legacyOpBlob.id, null);
+
+  //    4b) 仅留存旧 artifact_revisions（纯外部 run、无 render 操作）
+  const legacyRevBlob = blobOf(ownerA, convA, "legacy-rev-only", "image/png", 1792);
+  const legacyRevSpec = { operations: [{ operationId: "legacy-img", kind: "image", model: { providerId: "ark", modelId: "seedream" } }] };
+  makeRun(ownerA, convA, workA.id, "run-legacy-rev", "succeeded", legacyRevSpec, "prop-legacy-rev");
+  const legacyContent = { format: "media" as const, blobId: legacyRevBlob.id, mimeType: "image/png" as const, durationMs: null };
+  db.prepare("INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES('art-legacy',?,?, '旧图','image',?,'rev-legacy',1,?,?,?)")
+    .run(convA, ownerA, workA.id, ++seq, old, old);
+  db.prepare("INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,digest,content_json,created_at) VALUES('rev-legacy','art-legacy',1,'run-legacy-rev',?,?,?)")
+    .run(digestOf(legacyContent), JSON.stringify(legacyContent), old);
+
+  //    4c) 仅有 ledger_observations 成功观测（旧适配未写 attempt_outputs 且发布失败）
+  const legacyObsBlob = blobOf(ownerA, convA, "legacy-obs-only", "audio/mpeg", 1280);
+  const legacyObsSpec = { operations: [{ operationId: "legacy-sp", kind: "speech", model: { providerId: "minimax", modelId: "speech" } }] };
+  makeRun(ownerA, convA, workA.id, "run-legacy-obs", "failed", legacyObsSpec, "prop-legacy-obs");
+  makeOp("run-legacy-obs", "legacy-sp", legacyObsSpec.operations[0], "failed", null);
+  makeAttempt("att-legacy-obs", "run-legacy-obs", "legacy-sp", "unknown");
+  db.prepare("INSERT INTO ledger_observations(attempt_id,digest,observation_json,applied) VALUES('att-legacy-obs','obs-d1',?,1)")
+    .run(JSON.stringify({ state: "succeeded", blob: { id: legacyObsBlob.id, digest: legacyObsBlob.digest, mimeType: "audio/mpeg" } }));
+
+  // 5) 混合运行（[外部 video, 本地 render]）：只保护外部原片，本地 render 临时成片照常回收！
+  const mixedExtVideo = blobOf(ownerA, convA, "mixed-ext-video", "video/mp4", 3584);
+  const mixedLocalRender = blobOf(ownerA, convA, "mixed-local-render", "video/mp4", 6144);
+  const mixedSpec = { operations: [
+    { operationId: "m-video", kind: "video", model: { providerId: "flow-browser", modelId: "omni" } },
+    { operationId: "m-render", kind: "render", model: null },
+  ] };
+  makeRun(ownerA, convA, workA.id, "run-mixed", "succeeded", mixedSpec, "prop-mixed");
+  makeOp("run-mixed", "m-video", mixedSpec.operations[0], "succeeded", mixedExtVideo.id);
+  makeOp("run-mixed", "m-render", mixedSpec.operations[1], "succeeded", mixedLocalRender.id);
+  makeAttempt("att-m-render", "run-mixed", "m-render", "succeeded", {
+    blobId: mixedLocalRender.id, digest: mixedLocalRender.digest, exitKind: "completed",
+  });
+
+  // —— 应照常回收的非原片（超 30 天、未定稿、非当前草稿） ——
+  // 6) 纯本地临时渲染（带 output_blob_id 和 completed attempt_outputs）
+  const localRenderBlob = blobOf(ownerA, convA, "local-temp-render", "video/mp4", 8192);
+  const localSpec = { type: "local_creation", operations: [{ operationId: "local-r", kind: "render", model: null }] };
+  makeRun(ownerA, convA, workA.id, "run-local-render", "succeeded", localSpec, null);
+  makeOp("run-local-render", "local-r", localSpec.operations[0], "succeeded", localRenderBlob.id);
+  makeAttempt("att-local-r", "run-local-render", "local-r", "succeeded", {
+    blobId: localRenderBlob.id, digest: localRenderBlob.digest, exitKind: "completed",
+  });
+
+  // 7) 失败的外部尝试（a.state='failed' / exit_kind='failed'）不得误保护
+  const failedAttemptBlob = blobOf(ownerA, convA, "failed-attempt-blob", "video/mp4", 5120);
+  const failSpec = { operations: [{ operationId: "fail-v", kind: "video", model: { providerId: "flow-browser", modelId: "omni" } }] };
+  makeRun(ownerA, convA, workA.id, "run-failed-att", "failed", failSpec, "prop-fail-att");
+  makeOp("run-failed-att", "fail-v", failSpec.operations[0], "failed", null);
+  makeAttempt("att-fail-v", "run-failed-att", "fail-v", "failed", {
+    blobId: failedAttemptBlob.id, digest: failedAttemptBlob.digest, exitKind: "failed",
+  });
+
+  // 8) 过期未引用素材下载 & 已手动删除（purged_at 非空）记录
+  const discardedStock = blobOf(ownerA, convA, "old-stock-download", "video/mp4", 7168);
+  const manuallyDeleted = blobOf(ownerA, convA, "manually-deleted-flow", "video/mp4", 3333);
+  const manualSpec = { operations: [{ operationId: "man-v", kind: "video", model: { providerId: "flow-browser", modelId: "omni" } }] };
+  makeRun(ownerA, convA, workA.id, "run-manual-del", "succeeded", manualSpec, "prop-manual-del");
+  makeOp("run-manual-del", "man-v", manualSpec.operations[0], "succeeded", manuallyDeleted.id);
+  db.prepare("UPDATE production_blobs SET purged_at=? WHERE id=?").run("2026-10-01T00:00:00.000Z", manuallyDeleted.id);
+
+  // 9) Owner 隔离：ownerB 有自己的 Flow 原片（不受 ownerA 清理影响），且 ownerB 有同字节未保护草稿与 ownerA 的 Flow 原片共享文件
+  const ownerBFlow = blobOf(ownerB, convB, "owner-b-flow-orig", "video/mp4", 9216);
+  const ownerBSpec = { operations: [{ operationId: "b-v", kind: "video", model: { providerId: "flow-browser", modelId: "omni" } }] };
+  makeRun(ownerB, convB, workB.id, "run-b-flow", "succeeded", ownerBSpec, "prop-b-flow");
+  makeOp("run-b-flow", "b-v", ownerBSpec.operations[0], "succeeded", ownerBFlow.id);
+  const ownerBDupOfA = blobs.persist(ownerB, convB, await readFile(blobs.filePath(flowVideo.digest)), "video/mp4", 5000);
+
+  const protectedA = [
+    flowVideo, colabUnselected, flowMusic, extSpeech, extImage,
+    partialShot1, attemptOnlyBlob, legacyOpBlob, legacyRevBlob, legacyObsBlob, mixedExtVideo,
+  ];
+  const reclaimableA = [mixedLocalRender, localRenderBlob, failedAttemptBlob, discardedStock];
+  const expectedProtectedBytesA = protectedA.reduce((sum, b) => sum + b.size_bytes, 0);
+  const expectedReclaimableBytesA = reclaimableA.reduce((sum, b) => sum + b.size_bytes, 0);
+
+  // 准确存储反馈：外部原片未定稿不虚报进 finalBytes，计入 draftBytes 且绝不计入 reclaimableBytes；已手动删除的不计入。
+  const usageBeforeA = retention.usage(ownerA);
+  assert.equal(usageBeforeA.finalBytes, 0);
+  assert.equal(usageBeforeA.reclaimableBytes, expectedReclaimableBytesA);
+  assert.equal(usageBeforeA.draftBytes, expectedProtectedBytesA + expectedReclaimableBytesA);
+
+  // 执行自动/手动清理：只清非原片，原片与磁盘文件完好，手动删除的不复活。
+  const sweptA = retention.sweepUnpinnedDraftBlobs(ownerA, { commandId: "cleanup-ext-a", expectedRevision: 0 });
+  assert.equal(sweptA.freedBytes, expectedReclaimableBytesA);
+  assert.equal(sweptA.freedFiles, reclaimableA.length);
+  assert.equal(sweptA.usage.finalBytes, 0);
+  assert.equal(sweptA.usage.draftBytes, expectedProtectedBytesA);
+  assert.equal(sweptA.usage.reclaimableBytes, 0);
+  assert.equal(sweptA.usage.revision, 1);
+
+  for (const blob of protectedA) {
+    assert.ok(existsSync(blobs.filePath(blob.digest)), `外部生成原片 ${blob.id} 物理文件应保留`);
+    assert.equal(blobs.get(ownerA, blob.id).id, blob.id);
+  }
+  for (const blob of reclaimableA) {
+    assert.equal(existsSync(blobs.filePath(blob.digest)), false, `非原片 ${blob.id} 应已回收`);
+    assert.throws(() => blobs.get(ownerA, blob.id), /已归档/);
+  }
+  assert.throws(() => blobs.get(ownerA, manuallyDeleted.id), /已归档/, "已手动删除记录不得被误复活");
+
+  // Owner 隔离：ownerB 清理时保留自身 Flow 原片，回收自己未受保护的重复行，但不误删 ownerA 共享的物理文件。
+  const usageBeforeB = retention.usage(ownerB);
+  assert.equal(usageBeforeB.finalBytes, 0);
+  assert.equal(usageBeforeB.draftBytes, ownerBFlow.size_bytes + ownerBDupOfA.size_bytes);
+  assert.equal(usageBeforeB.reclaimableBytes, 0, "与 ownerA 共享物理文件的草稿不可虚报可释放物理字节");
+  const sweptB = retention.sweepUnpinnedDraftBlobs(ownerB);
+  assert.equal(sweptB.freedBytes, 0);
+  assert.equal(sweptB.freedFiles, 0);
+  assert.equal(blobs.get(ownerB, ownerBFlow.id).id, ownerBFlow.id);
+  assert.ok(existsSync(blobs.filePath(ownerBFlow.digest)));
+  assert.throws(() => blobs.get(ownerB, ownerBDupOfA.id), /已归档/, "ownerB 未保护重复行应按自身策略归档");
+  assert.ok(existsSync(blobs.filePath(flowVideo.digest)), "ownerA 的外部生成原片物理文件必须完好");
+  assert.equal(blobs.get(ownerA, flowVideo.id).id, flowVideo.id);
+});

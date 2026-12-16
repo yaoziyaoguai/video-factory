@@ -1,0 +1,2906 @@
+#!/usr/bin/env python3
+"""Offline tests for Flow visible-UI media inputs (reference/frames/source-video edit & extend),
+native GTK file-chooser AT-SPI helpers, Phase 2 historical task recovery, 1080p priority & anti-spoofing,
+and the x1 fixed-x2+ quote guard.
+
+Zero network calls, zero real Chromium, zero credit spend.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from contextlib import redirect_stdout
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import flow_browser_ui as ui  # noqa: E402
+from scripts.flow_browser_contract import (  # noqa: E402
+    VIDEO_CREDIT_UNIT,
+    UiDriverError,
+    UiQueryRequest,
+    UiQuoteRequest,
+    UiSubmitRequest,
+)
+from scripts.ultra_media_common import sha256_file, verify_media_file  # noqa: E402
+
+
+def _make_png(dest: pathlib.Path, color: str = "navy") -> pathlib.Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c={color}:s=64x64:d=1",
+                "-frames:v", "1", str(dest),
+            ],
+            check=True,
+        )
+    else:
+        dest.write_bytes(b"\x89PNG\r\n\x1a\n" + color.encode("utf-8").ljust(48, b"\x00"))
+    return dest
+
+
+def _make_mp4(
+    dest: pathlib.Path, duration_s: int | float, height: int = 720, color: str = "navy", *, fps: int | None = None
+) -> pathlib.Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    width = (height * 16) // 9
+    rate = fps if fps is not None else (2 if isinstance(duration_s, int) else 25)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c={color}:s={width}x{height}:r={rate}:d={duration_s}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                str(dest),
+            ],
+            check=True,
+        )
+    else:
+        dest.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64)
+    return dest
+
+
+def _menu_item(
+    name: str,
+    *,
+    index: int,
+    description: str = "",
+    states: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "index": index,
+        "role": "menu item",
+        "name": name,
+        "text": name,
+        "description": description,
+        "in_menu": True,
+        "in_grid": False,
+        "bbox": [40, 40, 140, 32],
+        "states": ["enabled", "focusable", "sensitive", "showing", "visible"] if states is None else states,
+        "menu_texts": [],
+        "menu_extra_texts": [],
+    }
+
+
+class _FakeAtspiDesktop:
+    """In-process fake pyatspi tree executing the real compiled `_ATSPI_HELPER_SCRIPT`."""
+
+    def __init__(
+        self,
+        *,
+        address_url: str,
+        duration_str: str = "00:12:00",
+        with_file_dialog: bool = True,
+        history_prompt: str | None = None,
+        balance_text: str | None = None,
+    ) -> None:
+        self.action_log: list[tuple[str, str]] = []
+        self.dialog_path = ""
+        self.dialog_open = with_file_dialog
+        self.dialog_error = ""
+        self._address_url = address_url
+        self._duration_str = duration_str
+        self._history_prompt = history_prompt
+        self._balance_text = balance_text
+        self._menu_items: list[Any] = []
+        self._extra_doc_children: list[Any] = []
+        self._rebuild()
+
+    def _node(
+        self,
+        role: str,
+        name: str = "",
+        *,
+        text: str = "",
+        description: str = "",
+        states: list[str] | None = None,
+        attrs: dict[str, str] | None = None,
+        children: list[Any] | None = None,
+        editable_text: bool = False,
+        on_action: Any = None,
+    ) -> Any:
+        action_log = self.action_log
+
+        class _StateSet:
+            def __init__(self, vals: list[str]) -> None:
+                self._vals = vals
+
+            def getStates(self) -> list[str]:
+                return list(self._vals)
+
+        class _TextIface:
+            def __init__(self, node_ref: Any) -> None:
+                self._node_ref = node_ref
+
+            @property
+            def characterCount(self) -> int:
+                return len(self._node_ref.text)
+
+            def getText(self, start: int, end: int) -> str:
+                return self._node_ref.text[start:end]
+
+        class _EditableTextIface:
+            def __init__(self, node_ref: Any) -> None:
+                self._node_ref = node_ref
+
+            def setTextContents(self, value: str) -> bool:
+                self._node_ref.text = value
+                action_log.append(("setTextContents", value))
+                return True
+
+        class _ActionIface:
+            def __init__(self, node_ref: Any) -> None:
+                self._node_ref = node_ref
+                self.nActions = 1
+
+            def getName(self, _idx: int) -> str:
+                return "click"
+
+            def doAction(self, _idx: int) -> bool:
+                action_log.append(("click", self._node_ref.name))
+                if on_action is not None:
+                    on_action()
+                return True
+
+        class _CompIface:
+            def getExtents(self, _coord: int) -> Any:
+                return types.SimpleNamespace(x=20, y=30, width=180, height=36)
+
+            def grabFocus(self) -> bool:
+                action_log.append(("focus", name))
+                return True
+
+        class _Node:
+            def __init__(self) -> None:
+                self._role = role
+                self.name = name
+                self.text = text
+                self.description = description
+                self._states = list(states or ["enabled", "sensitive", "showing", "visible"])
+                self._attrs = dict(attrs or {})
+                self._children = list(children or [])
+
+            @property
+            def childCount(self) -> int:
+                return len(self._children)
+
+            def getChildAtIndex(self, idx: int) -> Any:
+                return self._children[idx]
+
+            def getRoleName(self) -> str:
+                return self._role
+
+            def getState(self) -> Any:
+                return _StateSet(self._states)
+
+            def getAttributes(self) -> list[str]:
+                return [f"{k}:{v}" for k, v in self._attrs.items()]
+
+            def queryText(self) -> Any:
+                if not self.text and not editable_text:
+                    raise NotImplementedError
+                return _TextIface(self)
+
+            def queryEditableText(self) -> Any:
+                if not editable_text:
+                    raise NotImplementedError
+                return _EditableTextIface(self)
+
+            def queryAction(self) -> Any:
+                return _ActionIface(self)
+
+            def queryComponent(self) -> Any:
+                return _CompIface()
+
+        return _Node()
+
+    def _rebuild(self) -> None:
+        addr = self._node("entry", "Address and search bar", text=self._address_url)
+        timeline = self._node(
+            "section",
+            attrs={"class": "editor-area"},
+            children=[
+                self._node("video", "生成的视频", attrs={"tag": "video"}),
+                self._node("static", "当前时间："),
+                self._node("static", "00:00:00"),
+                self._node("static", "总时长："),
+                self._node("static", self._duration_str),
+            ],
+        )
+        doc_children: list[Any] = [timeline]
+        if self._balance_text:
+            doc_children.append(self._node("static", self._balance_text, text=self._balance_text))
+        if self._history_prompt:
+            hist_panel = self._node(
+                "panel",
+                attrs={"tag": "flow-editor-history-panel"},
+                children=[
+                    self._node(
+                        "landmark",
+                        "历史记录",
+                        children=[self._node("text", text=self._history_prompt)],
+                    )
+                ],
+            )
+            doc_children.append(hist_panel)
+        doc_children.extend(self._extra_doc_children)
+        if self._menu_items:
+            doc_children.append(self._node("popup menu", children=self._menu_items))
+        doc = self._node("document web", "Flow", children=doc_children)
+        chrome_frame = self._node("frame", "Flow - Chromium", states=["showing", "visible"], children=[addr, doc])
+
+        top_windows = [chrome_frame]
+        if self.dialog_open:
+            loc_entry = self._node(
+                "entry",
+                "Location",
+                text=self.dialog_path,
+                states=["enabled", "sensitive", "editable", "showing", "visible"],
+                editable_text=True,
+            )
+
+            def _confirm() -> None:
+                self.dialog_path = loc_entry.text
+                self.dialog_open = False
+                self._rebuild()
+
+            def _cancel() -> None:
+                self.dialog_open = False
+                self._rebuild()
+
+            dlg_children = [
+                loc_entry,
+                self._node("push button", "Open", on_action=_confirm),
+                self._node("push button", "Cancel", on_action=_cancel),
+            ]
+            if self.dialog_error:
+                dlg_children.append(self._node("label", self.dialog_error, text=self.dialog_error))
+            file_dlg = self._node(
+                "file chooser",
+                "Open File",
+                states=["active", "showing", "visible"],
+                children=dlg_children,
+            )
+            top_windows.append(file_dlg)
+
+        app = self._node("application", "chromium", children=top_windows)
+        self.desktop = self._node("desktop", "desktop", children=[app])
+
+    def run(self, *args: str) -> tuple[int, dict[str, Any]]:
+        fake_pyatspi = types.ModuleType("pyatspi")
+        fake_pyatspi.DESKTOP_COORDS = 0
+        fake_pyatspi.stateToString = lambda s: str(s)
+        fake_pyatspi.Registry = types.SimpleNamespace(getDesktop=lambda _i: self.desktop)
+
+        class _GError(Exception):
+            pass
+
+        fake_gi = types.ModuleType("gi")
+        fake_gi_repo = types.ModuleType("gi.repository")
+        fake_gi_repo.GLib = types.SimpleNamespace(Error=_GError)
+        fake_gi.repository = fake_gi_repo
+
+        ns: dict[str, Any] = {"__name__": "__main__"}
+        buf = io.StringIO()
+        code = compile(ui._ATSPI_HELPER_SCRIPT, "<atspi_helper>", "exec")
+        with (
+            mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi, "gi": fake_gi, "gi.repository": fake_gi_repo}),
+            mock.patch.object(sys, "argv", ["atspi_helper", *args]),
+            redirect_stdout(buf),
+        ):
+            rc = 0
+            try:
+                exec(code, ns)
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else 1
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        return rc, json.loads(lines[-1]) if lines else {}
+
+
+class AtspiFileDialogAndEditorHelperTests(unittest.TestCase):
+    def test_file_dialog_never_hijacks_target_frame_and_supports_set_confirm_cancel(self) -> None:
+        editor_path = "flow.google.com/project/ed1/edit/clip2"
+        desktop = _FakeAtspiDesktop(address_url=f"https://{editor_path}", duration_str="00:12:00", with_file_dialog=True)
+
+        # 1) 即使 GTK 文件选择器是 active 窗口，snapshot 仍选中 Chromium document web 并上报 file_dialogs
+        rc, snap = desktop.run("snapshot")
+        self.assertEqual(rc, 0)
+        self.assertTrue(snap["ok"])
+        self.assertEqual(snap["address_url"], f"https://{editor_path}")
+        self.assertEqual(snap["file_dialogs"], ["Open File"])
+        self.assertEqual(snap["video_duration_seconds"], 12)
+
+        # 2) inspect_file_dialog 提取位置栏与 Open / Cancel 按钮，set_path 写并回读精确路径，confirm 关闭窗口
+        rc_i, info = desktop.run("inspect_file_dialog")
+        self.assertEqual(rc_i, 0)
+        self.assertTrue(info["found"])
+        self.assertEqual(len(info["location_entries"]), 1)
+        self.assertEqual(len(info["open_buttons"]), 1)
+        self.assertEqual(len(info["cancel_buttons"]), 1)
+
+        want = "/var/lib/frame-flow/state/media/att1/inputs/00_reference_a1b2c3d4.png"
+        rc_s, set_res = desktop.run("file_dialog_act", "set_path", want)
+        self.assertEqual(rc_s, 0)
+        self.assertTrue(set_res["set_text"])
+        self.assertEqual(set_res["text"], want)
+
+        rc_c, conf_res = desktop.run("file_dialog_act", "confirm")
+        self.assertEqual(rc_c, 0)
+        self.assertTrue(conf_res["do_action"])
+        self.assertFalse(desktop.dialog_open)
+
+        rc_after, info_after = desktop.run("inspect_file_dialog")
+        self.assertEqual(rc_after, 0)
+        self.assertFalse(info_after["found"])
+
+        # 3) extend 超过 15 秒（如 23 秒）的时间轴解析与 12 秒 edit 的 allow_edit_duration 1080p 预算上限 (12-10=2)
+        desktop_ext = _FakeAtspiDesktop(address_url=f"https://{editor_path}", duration_str="00:23:00", with_file_dialog=False)
+        rc_e, snap_e = desktop_ext.run("snapshot")
+        self.assertEqual(rc_e, 0)
+        self.assertEqual(snap_e["video_duration_seconds"], 23)
+
+        desktop_hd = _FakeAtspiDesktop(address_url=f"https://{editor_path}", duration_str="00:12:00", with_file_dialog=False)
+        hd_2 = desktop_hd._node("menu item", "1080p 已高清重塑 · 消耗 2 个点数", text="1080p 已高清重塑 · 消耗 2 个点数")
+        orig = desktop_hd._node("menu item", "720p 原始尺寸", text="720p 原始尺寸")
+        desktop_hd._menu_items = [orig, hd_2]
+        desktop_hd._rebuild()
+        _, snap_hd = desktop_hd.run("snapshot")
+        idx_hd = next(c["index"] for c in snap_hd["controls"] if "1080p" in c.get("name", ""))
+
+        # 12s edit 上限为 2 点：hd_max_credits=2 放行，hd_max_credits=3 拒点
+        ok_pol = json.dumps(
+            {"hd_max_credits": 2, "model_id": "omni-flash-1.2", "duration_seconds": 12, "allow_edit_duration": True},
+            separators=(",", ":"),
+        )
+        _, r_ok = desktop_hd.run("act", str(idx_hd), "click", "menu item", "1080p 已高清重塑 · 消耗 2 个点数", editor_path, "12", ok_pol)
+        self.assertTrue(r_ok["do_action"])
+
+        over_pol = json.dumps(
+            {"hd_max_credits": 3, "model_id": "omni-flash-1.2", "duration_seconds": 12, "allow_edit_duration": True},
+            separators=(",", ":"),
+        )
+        _, r_over = desktop_hd.run("act", str(idx_hd), "click", "menu item", "1080p 已高清重塑 · 消耗 2 个点数", editor_path, "12", over_pol)
+        self.assertFalse(r_over["do_action"])
+        self.assertIs(r_over["action_attempted"], False)
+
+
+class ComposerSlotEvidenceAndVerificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state",
+            media_root=self.root / "media",
+            home_override=str(self.root),
+            download_timeout_s=0.35,
+        )
+
+    @staticmethod
+    def _slot_btn(index: int, name: str, *, in_grid: bool = False, in_menu: bool = False, role: str = "button") -> dict[str, Any]:
+        return {
+            "index": index,
+            "role": role,
+            "name": name,
+            "text": "",
+            "description": "",
+            "in_grid": in_grid,
+            "in_menu": in_menu,
+            "states": ["enabled", "sensitive", "showing", "visible"],
+        }
+
+    def test_grid_texts_and_upload_lists_never_count_as_composer_slots(self) -> None:
+        # 主控精确复现例：in_grid 图片 + 全局 texts 文件名绝不能误记为 reference_items
+        repro = ui._inspect_composer_media_slots(
+            {
+                "controls": [{"in_grid": True, "name": "00_reference_7890abcd.png", "role": "image"}],
+                "texts": ["00_reference_7890abcd.png"],
+            }
+        )
+        self.assertEqual(repro["reference_items"], [])
+        self.assertEqual(repro["reference_slots"], [])
+        self.assertFalse(repro["first_frame_attached"])
+        self.assertFalse(repro["last_frame_attached"])
+        self.assertEqual(repro["attached_filenames"], [])
+
+        # 上传列表 / 媒体库项（非提示框移除槽位控件，或 in_menu=True）同样绝不计为已挂提示框槽位
+        upload_list = ui._inspect_composer_media_slots(
+            {
+                "controls": [
+                    {"in_grid": False, "in_menu": False, "name": "00_first_frame_11112222.png", "role": "image", "states": ["enabled"]},
+                    {"in_grid": False, "in_menu": False, "name": "00_reference_7890abcd.png", "role": "list item", "states": ["enabled"]},
+                    self._slot_btn(3, "移除参考图 00_reference_7890abcd.png", in_menu=True),
+                    self._slot_btn(4, "移除参考图 00_reference_7890abcd.png", in_grid=True),
+                ],
+                "texts": ["00_first_frame_11112222.png", "00_reference_7890abcd.png"],
+            }
+        )
+        self.assertEqual(upload_list["reference_items"], [])
+        self.assertFalse(upload_list["first_frame_attached"])
+        self.assertEqual(upload_list["attached_filenames"], [])
+
+    def test_verify_attached_images_ready_rejects_swapped_file_wrong_first_frame_mixed_roles_and_bare_slots(self) -> None:
+        sha1 = "a1b2c3d4" + "0" * 56
+        sha2 = "e5f60718" + "0" * 56
+        sha_wrong = "deadbeef" + "0" * 56
+        ref_inputs = [{"role": "reference", "sha256": sha1}, {"role": "reference", "sha256": sha2}]
+        frame_inputs = [{"role": "first_frame", "sha256": sha1}]
+        pair_inputs = [{"role": "first_frame", "sha256": sha1}, {"role": "last_frame", "sha256": sha2}]
+
+        ref_ev = [
+            {
+                "role": "reference",
+                "sha256": sha1,
+                "filename": f"00_reference_{sha1[:8]}.png",
+                "stem": f"00_reference_{sha1[:8]}",
+                "slot_signature": ("button", f"移除参考图 00_reference_{sha1[:8]}.png", "", ""),
+            },
+            {
+                "role": "reference",
+                "sha256": sha2,
+                "filename": f"01_reference_{sha2[:8]}.png",
+                "stem": f"01_reference_{sha2[:8]}",
+                "slot_signature": ("button", f"移除参考图 01_reference_{sha2[:8]}.png", "", ""),
+            },
+        ]
+
+        # 正例：精确匹配（带 expected_evidence 与直调不带 expected_evidence 均通过）
+        good_ref_snap = {
+            "controls": [
+                self._slot_btn(10, f"移除参考图 00_reference_{sha1[:8]}.png"),
+                self._slot_btn(11, f"移除参考图 01_reference_{sha2[:8]}.png"),
+            ],
+            "texts": [],
+        }
+        self.driver._verify_attached_images_ready(good_ref_snap, ref_inputs, expected_evidence=ref_ev)
+        self.driver._verify_attached_images_ready(good_ref_snap, ref_inputs)
+
+        good_pair_snap = {
+            "controls": [
+                self._slot_btn(10, f"移除首帧 00_first_frame_{sha1[:8]}.png"),
+                self._slot_btn(11, f"移除尾帧 01_last_frame_{sha2[:8]}.png"),
+            ],
+            "texts": [],
+        }
+        self.driver._verify_attached_images_ready(good_pair_snap, pair_inputs)
+
+        # 负例矩阵：末次文件换掉、错首帧、混入 reference、混入 frame、重复槽位、无文件标识裸按钮
+        neg_cases: list[tuple[str, dict[str, Any], list[dict[str, str]], list[dict[str, Any]] | None]] = [
+            (
+                "swapped_last_ref_with_ev",
+                {
+                    "controls": [
+                        self._slot_btn(10, f"移除参考图 00_reference_{sha1[:8]}.png"),
+                        self._slot_btn(11, f"移除参考图 01_reference_{sha_wrong[:8]}.png"),
+                    ],
+                    "texts": [],
+                },
+                ref_inputs,
+                ref_ev,
+            ),
+            (
+                "swapped_last_ref_direct",
+                {
+                    "controls": [
+                        self._slot_btn(10, f"移除参考图 00_reference_{sha1[:8]}.png"),
+                        self._slot_btn(11, "移除参考图 rogue_photo.png"),
+                    ],
+                    "texts": [],
+                },
+                ref_inputs,
+                None,
+            ),
+            (
+                "duplicate_first_ref_instead_of_two_distinct",
+                {
+                    "controls": [
+                        self._slot_btn(10, f"移除参考图 00_reference_{sha1[:8]}.png"),
+                        self._slot_btn(11, f"移除参考图 00_reference_{sha1[:8]}.png"),
+                    ],
+                    "texts": [],
+                },
+                ref_inputs,
+                None,
+            ),
+            (
+                "wrong_first_frame",
+                {
+                    "controls": [self._slot_btn(10, f"移除首帧 00_first_frame_{sha_wrong[:8]}.png")],
+                    "texts": [],
+                },
+                frame_inputs,
+                None,
+            ),
+            (
+                "bare_first_frame_without_file_identity",
+                {
+                    "controls": [self._slot_btn(10, "移除首帧")],
+                    "texts": [f"00_first_frame_{sha1[:8]}.png"],
+                },
+                frame_inputs,
+                None,
+            ),
+            (
+                "first_frame_mixed_with_reference",
+                {
+                    "controls": [
+                        self._slot_btn(10, f"移除首帧 00_first_frame_{sha1[:8]}.png"),
+                        self._slot_btn(11, f"移除参考图 00_reference_{sha2[:8]}.png"),
+                    ],
+                    "texts": [],
+                },
+                frame_inputs,
+                None,
+            ),
+            (
+                "first_last_mixed_with_reference",
+                {
+                    "controls": [
+                        self._slot_btn(10, f"移除首帧 00_first_frame_{sha1[:8]}.png"),
+                        self._slot_btn(11, f"移除尾帧 01_last_frame_{sha2[:8]}.png"),
+                        self._slot_btn(12, f"移除参考图 00_reference_{sha_wrong[:8]}.png"),
+                    ],
+                    "texts": [],
+                },
+                pair_inputs,
+                None,
+            ),
+            (
+                "reference_mixed_with_first_frame",
+                {
+                    "controls": [
+                        self._slot_btn(10, f"移除参考图 00_reference_{sha1[:8]}.png"),
+                        self._slot_btn(11, f"移除参考图 01_reference_{sha2[:8]}.png"),
+                        self._slot_btn(12, f"移除首帧 00_first_frame_{sha_wrong[:8]}.png"),
+                    ],
+                    "texts": [],
+                },
+                ref_inputs,
+                None,
+            ),
+        ]
+        for label, bad_snap, inputs, ev in neg_cases:
+            with self.subTest(neg=label):
+                with self.assertRaises(UiDriverError) as err:
+                    self.driver._verify_attached_images_ready(bad_snap, inputs, expected_evidence=ev)
+                self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+
+
+class FlowMediaInputsStatefulDriverTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state",
+            media_root=self.root / "media",
+            home_override=str(self.root),
+            download_timeout_s=0.5,
+        )
+
+    def _run_image_flow_scenario(
+        self,
+        *,
+        attempt_id: str,
+        roles: list[str],
+        swap_last_before_click: bool = False,
+        dirty_initial: bool = False,
+        dialog_error: str = "",
+        editable_text_fails_on_idx: int | None = None,
+    ) -> dict[str, Any]:
+        input_dir = self.driver._media_root / attempt_id / "inputs"
+        colors = ["navy", "crimson", "olive"]
+        image_paths: list[tuple[str, pathlib.Path]] = []
+        image_inputs: list[dict[str, str]] = []
+        for idx, role in enumerate(roles):
+            tmp_png = _make_png(self.root / f"src_{attempt_id}_{idx}.png", color=colors[idx % len(colors)])
+            digest = sha256_file(tmp_png)
+            staged = input_dir / f"{idx:02d}_{role}_{digest[:8]}.png"
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tmp_png, staged)
+            image_paths.append((role, staged))
+            image_inputs.append({"role": role, "sha256": digest})
+
+        state: dict[str, Any] = {
+            "mode": "reference" if all(r == "reference" for r in roles) else "frames",
+            "popover_open": False,
+            "settings_open": False,
+            "model_menu_open": False,
+            "dialog_open": False,
+            "dialog_location_visible": False,
+            "dialog_path": "",
+            "pending_slot_role": None,
+            "attached_refs": [f"00_reference_old00000.png"] if dirty_initial else [],
+            "attached_first": None,
+            "attached_last": None,
+            "prompt": "",
+            "generate_clicks": 0,
+            "dialog_cancels": 0,
+            "upload_count": 0,
+            "cards": [],
+        }
+
+        def build_snap() -> dict[str, Any]:
+            ctrls: list[dict[str, Any]] = []
+
+            def add(role: str, name: str, *, text: str = "", states: list[str] | None = None, in_menu: bool = False) -> int:
+                idx = len(ctrls)
+                ctrls.append(
+                    {
+                        "index": idx,
+                        "role": role,
+                        "name": name,
+                        "text": text,
+                        "description": "",
+                        "in_grid": False,
+                        "in_menu": in_menu,
+                        "bbox": [40, 40 + idx * 10, 120, 32],
+                        "states": ["enabled", "sensitive", "showing", "visible"] if states is None else states,
+                    }
+                )
+                return idx
+
+            add("entry", "您希望创作什么？", text=state["prompt"], states=["enabled", "sensitive", "editable", "multi line", "showing", "visible"])
+            if state["mode"] == "reference":
+                add("button", "在提示框中添加素材")
+            else:
+                add("button", "添加首帧")
+                add("button", "添加尾帧")
+            for ref_name in state["attached_refs"]:
+                add("button", f"移除参考图 {ref_name}")
+            if state["attached_first"]:
+                add("button", f"移除首帧 {state['attached_first']}")
+            if state["attached_last"]:
+                add("button", f"移除尾帧 {state['attached_last']}")
+            if state["popover_open"]:
+                add("menu item", "上传图片", in_menu=True)
+            add("button", "设置触发器", text="Omni 1.2 Flash 8 秒 x1")
+            gen_states = ["enabled", "sensitive", "showing", "visible"] if state["prompt"] else ["showing", "visible"]
+            add("button", "开始生成", states=gen_states)
+
+            texts = ["1,000 个 Google Flow 点数", "Omni 1.2 Flash"]
+            if state["settings_open"]:
+                add("radio button", "视频", states=["enabled", "sensitive", "checked", "showing", "visible"])
+                add("radio button", "16:9", states=["enabled", "sensitive", "checked", "showing", "visible"])
+                add("radio button", "720p", states=["enabled", "sensitive", "checked", "showing", "visible"])
+                add("radio button", "x1", states=["enabled", "sensitive", "checked", "showing", "visible"])
+                add("button", "选择模型系列")
+                texts.extend(["时长", "8 秒", "时长 8 秒 生成将消耗", "24 个点数"])
+            if state["model_menu_open"]:
+                add("menu item", "Omni 1.2 Flash", in_menu=True)
+
+            return {
+                "ok": True,
+                "address_url": "https://flow.google.com/project/proj-media-1",
+                "has_document": True,
+                "doc_busy": False,
+                "file_dialogs": ["Open File"] if state["dialog_open"] else [],
+                "texts": texts,
+                "controls": ctrls,
+                "cards": list(state["cards"]),
+                "history_texts": [],
+            }
+
+        def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            cmd = args[0]
+            if cmd == "snapshot":
+                return build_snap()
+            if cmd == "inspect_file_dialog":
+                if not state["dialog_open"]:
+                    return {"ok": True, "found": False}
+                return {
+                    "ok": True,
+                    "found": True,
+                    "location_entries": (
+                        [{"text": state["dialog_path"], "bbox": [100, 100, 300, 30]}]
+                        if state["dialog_location_visible"]
+                        else []
+                    ),
+                    "open_buttons": [{"name": "Open", "bbox": [420, 100, 80, 30]}],
+                    "cancel_buttons": [{"name": "Cancel", "bbox": [330, 100, 80, 30]}],
+                    "error_texts": [dialog_error] if dialog_error else [],
+                }
+            if cmd == "file_dialog_act":
+                action = args[1]
+                if not state["dialog_open"]:
+                    return {"ok": True, "found": False}
+                if action == "set_path":
+                    want_path = args[2]
+                    if editable_text_fails_on_idx is not None and state["upload_count"] == editable_text_fails_on_idx:
+                        # 模拟 EditableText 失败 -> 驱动必须降级走 ctrl+a + paste 并二次核实路径
+                        return {"ok": True, "found": True, "has_entry": True, "set_ok": False, "text": "", "bbox": [100, 100, 300, 30]}
+                    state["dialog_path"] = want_path
+                    return {"ok": True, "found": True, "has_entry": True, "set_ok": True, "text": want_path, "bbox": [100, 100, 300, 30]}
+                if action == "confirm":
+                    if dialog_error:
+                        return {"ok": True, "found": True, "do_action": True}
+                    picked_name = pathlib.Path(state["dialog_path"]).name
+                    if state["pending_slot_role"] == "reference":
+                        state["attached_refs"].append(picked_name)
+                    elif state["pending_slot_role"] == "first_frame":
+                        state["attached_first"] = picked_name
+                    elif state["pending_slot_role"] == "last_frame":
+                        state["attached_last"] = picked_name
+                    state["upload_count"] += 1
+                    state["dialog_open"] = False
+                    state["dialog_location_visible"] = False
+                    state["dialog_path"] = ""
+                    return {"ok": True, "found": True, "do_action": True}
+                if action == "cancel":
+                    state["dialog_cancels"] += 1
+                    state["dialog_open"] = False
+                    state["dialog_location_visible"] = False
+                    return {"ok": True, "found": True, "do_action": True}
+            if cmd == "act":
+                idx = int(args[1])
+                mode = args[2]
+                snap = build_snap()
+                ctrl = snap["controls"][idx]
+                cname = ctrl["name"]
+                if mode == "focus":
+                    return {"ok": True, "focused": True, "has_draft": bool(state["prompt"]), "name": cname, "bbox": ctrl["bbox"]}
+                if mode == "click":
+                    if cname == "在提示框中添加素材":
+                        state["pending_slot_role"] = "reference"
+                        state["popover_open"] = True
+                    elif cname == "上传图片":
+                        state["popover_open"] = False
+                        state["dialog_open"] = True
+                        state["dialog_location_visible"] = False  # 必须按 ctrl+l 呼出位置栏
+                    elif cname == "添加首帧":
+                        state["pending_slot_role"] = "first_frame"
+                        state["dialog_open"] = True
+                        state["dialog_location_visible"] = True
+                    elif cname == "添加尾帧":
+                        state["pending_slot_role"] = "last_frame"
+                        state["dialog_open"] = True
+                        state["dialog_location_visible"] = True
+                    elif cname == "设置触发器":
+                        state["settings_open"] = True
+                    elif cname == "选择模型系列":
+                        state["model_menu_open"] = True
+                    elif cname == "Omni 1.2 Flash":
+                        state["model_menu_open"] = False
+                    elif cname == "开始生成":
+                        state["generate_clicks"] += 1
+                        state["cards"].append(
+                            {
+                                "card_id": ui._video_tile_id(state["prompt"]),
+                                "name": state["prompt"],
+                                "is_grid_tile": True,
+                                "video_thumbnail": False,
+                                "texts": [state["prompt"], "Generating"],
+                                "control_indices": [],
+                                "bbox": [100, 100, 240, 140],
+                            }
+                        )
+                    return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
+            raise AssertionError(f"Unexpected atspi args: {args!r}")
+
+        def fake_press_key(key: str, *, not_submitted: bool) -> None:
+            if key == "ctrl+l" and state["dialog_open"]:
+                state["dialog_location_visible"] = True
+            elif key == "Escape":
+                state["model_menu_open"] = False
+                state["settings_open"] = False
+                state["popover_open"] = False
+
+        def fake_paste(text: str, *, not_submitted: bool = True) -> None:
+            if state["dialog_open"]:
+                state["dialog_path"] = text
+            else:
+                state["prompt"] = text
+                if swap_last_before_click:
+                    if state["attached_refs"]:
+                        state["attached_refs"][-1] = "01_reference_deadbeef.png"
+                    elif state["attached_last"]:
+                        state["attached_last"] = "01_last_frame_deadbeef.png"
+                    elif state["attached_first"]:
+                        state["attached_first"] = "00_first_frame_deadbeef.png"
+
+        req = UiSubmitRequest(
+            attempt_id=attempt_id,
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt=f"带图创作 {attempt_id}",
+            parameters={
+                "durationSeconds": 8,
+                "aspectRatio": "16:9",
+                "resolution": "720p",
+                "audioMode": "native",
+                "imageInputs": image_inputs,
+            },
+            output_count=1,
+            quote_id=f"qt-{attempt_id}",
+            max_credits=24,
+            unit=VIDEO_CREDIT_UNIT,
+            image_paths=tuple(image_paths),
+            output_dir=self.driver._media_root / attempt_id / "raw",
+        )
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+            mock.patch.object(self.driver, "_click_bbox", return_value=None),
+            mock.patch.object(self.driver, "_press_key", side_effect=fake_press_key),
+            mock.patch.object(self.driver, "_paste_text", side_effect=fake_paste),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            try:
+                res = self.driver.submit(req)
+                return {"ok": True, "result": res, "state": state, "input_dir": input_dir, "req": req}
+            except UiDriverError as exc:
+                return {"ok": False, "error": exc, "state": state, "input_dir": input_dir, "req": req}
+
+    def test_reference_images_and_first_last_frames_submit_cleanup_and_failure_gates(self) -> None:
+        # 1) 2 张参考图（第 1 张 ctrl+l + EditableText，第 2 张 EditableText 失败后降级粘贴回读）-> 单次点击并清理 inputs/
+        r_refs = self._run_image_flow_scenario(
+            attempt_id="att-ui-2refs",
+            roles=["reference", "reference"],
+            editable_text_fails_on_idx=1,
+        )
+        self.assertTrue(r_refs["ok"])
+        self.assertEqual(r_refs["result"].state, "submitted")
+        self.assertEqual(r_refs["state"]["generate_clicks"], 1)
+        self.assertFalse(r_refs["input_dir"].exists())
+        saved = self.driver._load_attempt_meta("att-ui-2refs")
+        self.assertEqual(len(saved["attached_images"]), 2)
+        self.assertEqual(saved["output_count"], 1)
+
+        # 2) 首尾帧提交成功并清理 inputs/
+        r_pair = self._run_image_flow_scenario(
+            attempt_id="att-ui-pair",
+            roles=["first_frame", "last_frame"],
+        )
+        self.assertTrue(r_pair["ok"])
+        self.assertEqual(r_pair["state"]["generate_clicks"], 1)
+        self.assertFalse(r_pair["input_dir"].exists())
+
+        # 3) 点击前末次文件被静默换掉 -> 最终复核拦截，0 次生成点击，not_submitted=True，清理 inputs/
+        r_swap = self._run_image_flow_scenario(
+            attempt_id="att-ui-swap-last",
+            roles=["reference", "reference"],
+            swap_last_before_click=True,
+        )
+        self.assertFalse(r_swap["ok"])
+        self.assertEqual((r_swap["error"].code, r_swap["error"].not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(r_swap["state"]["generate_clicks"], 0)
+        self.assertFalse(r_swap["input_dir"].exists())
+
+        # 4) 脏草稿（提示框已有遗留参考图）-> 拒绝挂载，0 次生成点击，清理 inputs/
+        r_dirty = self._run_image_flow_scenario(
+            attempt_id="att-ui-dirty",
+            roles=["reference"],
+            dirty_initial=True,
+        )
+        self.assertFalse(r_dirty["ok"])
+        self.assertEqual((r_dirty["error"].code, r_dirty["error"].not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(r_dirty["state"]["generate_clicks"], 0)
+        self.assertFalse(r_dirty["input_dir"].exists())
+
+        # 5) GTK 文件选择器报错 -> 自动取消关闭对话框，返回 INVALID_INPUT + not_submitted=True，清理 inputs/
+        r_dlg_err = self._run_image_flow_scenario(
+            attempt_id="att-ui-dlg-err",
+            roles=["first_frame"],
+            dialog_error="Unsupported file format",
+        )
+        self.assertFalse(r_dlg_err["ok"])
+        self.assertEqual((r_dlg_err["error"].code, r_dlg_err["error"].not_submitted), ("INVALID_INPUT", True))
+        self.assertEqual(r_dlg_err["state"]["dialog_cancels"], 1)
+        self.assertEqual(r_dlg_err["state"]["generate_clicks"], 0)
+        self.assertFalse(r_dlg_err["input_dir"].exists())
+
+    def test_source_video_edit_and_extend_visible_editor_recovery_and_failure_cleanup(self) -> None:
+        """Drive real Mac-verified Flow editor controls for source MP4 edit & extend, plus failure exit & source-exclusion."""
+        for vmode, out_dur, price_jump, expect_ok in (
+            ("edit", 5, False, True),
+            ("extend", 13, False, True),
+            ("edit", 5, True, False),
+        ):
+            with self.subTest(video_mode=vmode, price_jump=price_jump):
+                attempt_id = f"att-vid-{vmode}-{'jump' if price_jump else 'ok'}"
+                input_dir = self.driver._media_root / attempt_id / "inputs"
+                src_mp4 = _make_mp4(self.root / f"src_{attempt_id}.mp4", duration_s=5, height=720)
+                src_sha = sha256_file(src_mp4)
+                staged_src = input_dir / f"source_{vmode}_{src_sha[:8]}.mp4"
+                staged_src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_mp4, staged_src)
+
+                prompt = f"去除人物耳机并换为浅灰外套 {attempt_id}"
+                uploaded_tile_id = "tile-" + hashlib.sha256(staged_src.stem.encode()).hexdigest()[:16] + "-1"
+                new_tile_title = f"Edited Result {attempt_id}"
+                new_tile_id = "tile-" + hashlib.sha256(new_tile_title.encode()).hexdigest()[:16] + "-1"
+
+                state: dict[str, Any] = {
+                    "route": "grid",  # grid | edit_source | edit_new
+                    "dialog_open": False,
+                    "dialog_path": "",
+                    "popover_open": False,
+                    "extend_active": False,
+                    "prompt": "",
+                    "download_menu_open": False,
+                    "generate_clicks": 0,
+                    "finish_edit_clicks": 0,
+                    "cards": [
+                        {
+                            "card_id": "tile-existing00000001-1",
+                            "name": "Existing Historical Shot",
+                            "is_grid_tile": True,
+                            "video_thumbnail": True,
+                            "texts": ["Existing Historical Shot"],
+                            "control_indices": [],
+                            "bbox": [50, 50, 200, 120],
+                        }
+                    ],
+                }
+
+                def build_snap() -> dict[str, Any]:
+                    ctrls: list[dict[str, Any]] = []
+
+                    def add(role: str, name: str, *, text: str = "", states: list[str] | None = None, in_menu: bool = False) -> int:
+                        idx = len(ctrls)
+                        ctrls.append(
+                            {
+                                "index": idx,
+                                "role": role,
+                                "name": name,
+                                "text": text,
+                                "description": "",
+                                "in_grid": False,
+                                "in_menu": in_menu,
+                                "bbox": [40, 40 + idx * 10, 140, 32],
+                                "states": ["enabled", "sensitive", "showing", "visible"] if states is None else states,
+                            }
+                        )
+                        return idx
+
+                    if state["route"] == "grid":
+                        add("button", "在提示框中添加素材")
+                        if state["popover_open"]:
+                            add("menu item", "上传视频", in_menu=True)
+                        return {
+                            "ok": True,
+                            "address_url": "https://flow.google.com/project/proj-ed-1",
+                            "has_document": True,
+                            "doc_busy": False,
+                            "file_dialogs": ["Open File"] if state["dialog_open"] else [],
+                            "texts": ["24,000 个 Google Flow 点数"],
+                            "controls": ctrls,
+                            "cards": list(state["cards"]),
+                            "history_texts": [],
+                        }
+
+                    asset_id = "src-asset-1" if state["route"] == "edit_source" else "new-asset-2"
+                    title_val = staged_src.stem if state["route"] == "edit_source" else new_tile_title
+                    add("entry", "可编辑文本", text=title_val, states=["enabled", "sensitive", "editable", "single line", "showing", "visible"])
+                    add("button", "完成场景编辑")
+                    add("button", "保存快照")
+                    add("button", "隐藏历史记录")
+                    add("button", "添加片段")
+                    entry_label = "描述下一片段" if state["extend_active"] else "描述如何编辑此视频…"
+                    add("entry", entry_label, text=state["prompt"], states=["enabled", "sensitive", "editable", "multi line", "showing", "visible"])
+                    gen_states = ["enabled", "sensitive", "showing", "visible"] if state["prompt"] else ["showing", "visible"]
+                    add("button", "开始生成", states=gen_states)
+                    add("button", "下载媒体内容")
+                    if state["download_menu_open"]:
+                        ctrls.append(_menu_item("720p 原始尺寸", index=len(ctrls)))
+                        ctrls.append(_menu_item("1080p 已高清重塑 · 0 点", index=len(ctrls)))
+
+                    quoted = 99 if price_jump else 24
+                    return {
+                        "ok": True,
+                        "address_url": f"https://flow.google.com/project/proj-ed-1/edit/{asset_id}",
+                        "has_document": True,
+                        "doc_busy": False,
+                        "file_dialogs": [],
+                        "texts": [
+                            "24,000 个 Google Flow 点数",
+                            "Model: Omni 1.2 Flash",
+                            "生成将消耗",
+                            f"{quoted} 个点数",
+                        ],
+                        "controls": ctrls,
+                        "cards": [],
+                        "history_texts": [prompt] if state["route"] == "edit_new" else ["source uploaded clip"],
+                        "video_duration_seconds": out_dur if state["route"] == "edit_new" else 5,
+                    }
+
+                def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+                    cmd = args[0]
+                    if cmd == "snapshot":
+                        return build_snap()
+                    if cmd == "inspect_file_dialog":
+                        if not state["dialog_open"]:
+                            return {"ok": True, "found": False}
+                        return {
+                            "ok": True,
+                            "found": True,
+                            "location_entries": [{"text": state["dialog_path"], "bbox": [100, 100, 300, 30]}],
+                            "open_buttons": [{"name": "Open", "bbox": [420, 100, 80, 30]}],
+                            "cancel_buttons": [{"name": "Cancel", "bbox": [330, 100, 80, 30]}],
+                            "error_texts": [],
+                        }
+                    if cmd == "file_dialog_act":
+                        act = args[1]
+                        if act == "set_path":
+                            state["dialog_path"] = args[2]
+                            return {"ok": True, "found": True, "has_entry": True, "set_ok": True, "text": args[2], "bbox": [100, 100, 300, 30]}
+                        if act == "confirm":
+                            state["dialog_open"] = False
+                            state["cards"].insert(
+                                0,
+                                {
+                                    "card_id": uploaded_tile_id,
+                                    "name": staged_src.stem,
+                                    "is_grid_tile": True,
+                                    "video_thumbnail": True,
+                                    "texts": [staged_src.stem],
+                                    "control_indices": [],
+                                    "bbox": [300, 50, 200, 120],
+                                },
+                            )
+                            return {"ok": True, "found": True, "do_action": True}
+                        if act == "cancel":
+                            state["dialog_open"] = False
+                            return {"ok": True, "found": True, "do_action": True}
+                    if cmd == "act":
+                        idx = int(args[1])
+                        mode = args[2]
+                        snap = build_snap()
+                        ctrl = snap["controls"][idx]
+                        cname = ctrl["name"]
+                        if mode == "focus":
+                            return {"ok": True, "focused": True, "has_draft": bool(state["prompt"]), "name": cname, "bbox": ctrl["bbox"]}
+                        if mode == "click":
+                            if cname == "在提示框中添加素材":
+                                state["popover_open"] = True
+                            elif cname == "上传视频":
+                                state["popover_open"] = False
+                                state["dialog_open"] = True
+                            elif cname == "添加片段":
+                                state["extend_active"] = True
+                            elif cname == "完成场景编辑":
+                                state["finish_edit_clicks"] += 1
+                                state["route"] = "grid"
+                                state["download_menu_open"] = False
+                            elif cname == "开始生成":
+                                state["generate_clicks"] += 1
+                            elif cname == "下载媒体内容":
+                                state["download_menu_open"] = True
+                            elif cname.startswith("1080p"):
+                                _make_mp4(self.driver._browser_downloads_dir / f"out_{attempt_id}.mp4", out_dur, height=1080)
+                            return {"ok": True, "do_action": True, "action_attempted": True, "bbox": ctrl["bbox"]}
+                    raise AssertionError(f"Unexpected atspi args: {args!r}")
+
+                def fake_click_bbox(bbox: list[int], *, not_submitted: bool) -> None:
+                    if bbox == [300, 50, 200, 120]:
+                        state["route"] = "edit_source"
+                    elif bbox == [560, 50, 200, 120]:
+                        state["route"] = "edit_new"
+
+                def fake_paste(text: str, *, not_submitted: bool = True) -> None:
+                    state["prompt"] = text
+
+                req = UiSubmitRequest(
+                    attempt_id=attempt_id,
+                    channel="flow_video",
+                    model_id="omni-flash-1.2",
+                    prompt=prompt,
+                    parameters={
+                        "durationSeconds": 5,
+                        "aspectRatio": "16:9",
+                        "resolution": "720p",
+                        "audioMode": "native",
+                        "videoMode": vmode,
+                        "sourceVideoSha256": src_sha,
+                    },
+                    output_count=1,
+                    quote_id=f"qt-{attempt_id}",
+                    max_credits=24,
+                    unit=VIDEO_CREDIT_UNIT,
+                    image_paths=(),
+                    output_dir=self.driver._media_root / attempt_id / "raw",
+                    source_video_path=staged_src,
+                )
+                with (
+                    mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+                    mock.patch.object(self.driver, "_click_bbox", side_effect=fake_click_bbox),
+                    mock.patch.object(self.driver, "_move_mouse", return_value=None),
+                    mock.patch.object(self.driver, "_paste_text", side_effect=fake_paste),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    if not expect_ok:
+                        with self.assertRaises(UiDriverError) as err:
+                            self.driver.submit(req)
+                        self.assertEqual((err.exception.code, err.exception.not_submitted), ("PRICE_EXCEEDED", True))
+                        self.assertEqual(state["generate_clicks"], 0)
+                        # 提交前失败后自动通过「完成场景编辑」退出回网格并清理临时源视频
+                        self.assertEqual(state["finish_edit_clicks"], 1)
+                        self.assertEqual(state["route"], "grid")
+                        self.assertFalse(input_dir.exists())
+                        continue
+
+                    sub_res = self.driver.submit(req)
+                    self.assertEqual(sub_res.state, "submitted")
+                    self.assertEqual(state["generate_clicks"], 1)
+                    self.assertFalse(input_dir.exists())
+
+                    saved_meta = self.driver._load_attempt_meta(attempt_id)
+                    # 必须同时排除旧卡和刚上传的源视频网格卡，绝不把原片当新成品下载
+                    self.assertIn("tile-existing00000001-1", saved_meta["pre_click_card_ids"])
+                    self.assertIn(uploaded_tile_id, saved_meta["pre_click_card_ids"])
+                    self.assertEqual(saved_meta["source_asset_id"], "src-asset-1")
+
+                    # 仍在原视频详情页时 query 严禁下载原视频，且重复 submit 只能转只读 query（0 次重复点击）
+                    q_req = UiQueryRequest(
+                        attempt_id=attempt_id,
+                        channel="flow_video",
+                        unit=VIDEO_CREDIT_UNIT,
+                        model_id="omni-flash-1.2",
+                        parameters=req.parameters,
+                        task_id=sub_res.task_id,
+                        output_dir=req.output_dir,
+                        meta={},
+                        prompt=prompt,
+                    )
+                    still_src = self.driver.submit(req)
+                    self.assertEqual(still_src.state, "unknown")
+                    self.assertEqual(state["generate_clicks"], 1)
+
+                    # 新成品卡出现在网格 -> 退出源片段，进入新成品页，优先下载 1080p
+                    state["cards"].insert(
+                        0,
+                        {
+                            "card_id": new_tile_id,
+                            "name": new_tile_title,
+                            "is_grid_tile": True,
+                            "video_thumbnail": True,
+                            "texts": [new_tile_title],
+                            "control_indices": [],
+                            "bbox": [560, 50, 200, 120],
+                        },
+                    )
+                    done = self.driver.query(q_req)
+                    self.assertEqual(done.state, "succeeded")
+                    self.assertEqual(done.download_option, "1080p_zero_credits")
+                    self.assertIsNotNone(done.media_path)
+                    self.assertTrue(done.media_path.is_file())
+
+    def test_uploaded_video_clip_target_and_editor_binding_exact_filename_gates(self) -> None:
+        """Exact filename/binding evidence required: reject unrelated thumbnail, generic clip button, duplicate match, or spoofed editor."""
+        hist_id = "tile-history000000001-1"
+        other_card = {
+            "card_id": "tile-other00000000002-1",
+            "name": "Other project video",
+            "is_grid_tile": True,
+            "video_thumbnail": True,
+            "texts": ["Other project video"],
+            "control_indices": [],
+            "bbox": [120, 80, 200, 120],
+        }
+        hist_card = {
+            "card_id": hist_id,
+            "name": "src-116-d08",
+            "is_grid_tile": True,
+            "video_thumbnail": True,
+            "texts": ["src-116-d08"],
+            "control_indices": [],
+            "bbox": [20, 80, 200, 120],
+        }
+        exact_card = {
+            "card_id": "tile-match00000000003-1",
+            "name": "src-116-d08",
+            "is_grid_tile": True,
+            "video_thumbnail": True,
+            "texts": ["src-116-d08"],
+            "control_indices": [],
+            "bbox": [360, 80, 200, 120],
+        }
+        exact_card_dup = {
+            "card_id": "tile-match00000000004-1",
+            "name": "src-116-d08.mp4",
+            "is_grid_tile": True,
+            "video_thumbnail": True,
+            "texts": ["src-116-d08.mp4"],
+            "control_indices": [],
+            "bbox": [600, 80, 200, 120],
+        }
+        near_miss_card = {
+            "card_id": "tile-near000000000005-1",
+            "name": "src-116-d080",
+            "is_grid_tile": True,
+            "video_thumbnail": True,
+            "texts": ["src-116-d080"],
+            "control_indices": [],
+            "bbox": [360, 80, 200, 120],
+        }
+
+        # 1) 唯一新增无关视频缩略图（即使全局 texts 含文件名 toast）绝不可误选
+        snap_unrelated = {
+            "cards": [hist_card, other_card],
+            "controls": [],
+            "texts": ["已上传 src-116-d08.mp4"],
+        }
+        self.assertIsNone(
+            ui._find_uploaded_video_clip_target(
+                snap_unrelated,
+                pre_upload_card_ids={hist_id},
+                source_filename_stem="src-116-d08",
+            )
+        )
+
+        # 2) 同时出现两张新卡，其中仅一张精确匹配本次源文件名 -> 必须精准选中该卡
+        snap_two_one_match = {
+            "cards": [hist_card, other_card, exact_card],
+            "controls": [],
+            "texts": [],
+        }
+        picked = ui._find_uploaded_video_clip_target(
+            snap_two_one_match,
+            pre_upload_card_ids={hist_id},
+            source_filename_stem="src-116-d08",
+        )
+        self.assertIsNotNone(picked)
+        assert picked is not None
+        self.assertEqual(picked["kind"], "card_bbox")
+        self.assertEqual(picked["card_id"], exact_card["card_id"])
+        self.assertEqual(picked["bbox"], exact_card["bbox"])
+
+        # 3) 两张新增卡均精确匹配同一源文件名 -> 拒绝（返回 None 且标记 ambiguous=True）
+        snap_two_exact = {
+            "cards": [hist_card, exact_card, exact_card_dup],
+            "controls": [],
+            "texts": [],
+        }
+        self.assertIsNone(
+            ui._find_uploaded_video_clip_target(
+                snap_two_exact,
+                pre_upload_card_ids={hist_id},
+                source_filename_stem="src-116-d08",
+            )
+        )
+        t_amb, is_amb = ui._inspect_uploaded_video_clip_targets(
+            snap_two_exact,
+            pre_upload_card_ids={hist_id},
+            source_filename_stem="src-116-d08",
+        )
+        self.assertIsNone(t_amb)
+        self.assertTrue(is_amb)
+
+        # 4) 前缀近邻文件名（src-116-d080）与通用「选择片段 / Select clip / Select video」控件均拒选
+        snap_generic = {
+            "cards": [hist_card, near_miss_card],
+            "controls": [
+                {
+                    "index": 0,
+                    "role": "button",
+                    "name": "选择片段",
+                    "text": "选择片段",
+                    "description": "",
+                    "in_grid": False,
+                    "in_menu": False,
+                    "bbox": [40, 40, 120, 32],
+                    "states": ["enabled", "sensitive", "showing", "visible"],
+                },
+                {
+                    "index": 1,
+                    "role": "button",
+                    "name": "Select clip",
+                    "text": "Select clip",
+                    "description": "",
+                    "in_grid": False,
+                    "in_menu": False,
+                    "bbox": [40, 80, 120, 32],
+                    "states": ["enabled", "sensitive", "showing", "visible"],
+                },
+            ],
+            "texts": [],
+        }
+        self.assertIsNone(
+            ui._find_uploaded_video_clip_target(
+                snap_generic,
+                pre_upload_card_ids={hist_id},
+                source_filename_stem="src-116-d08",
+            )
+        )
+
+        # 5) 编辑器源片绑定校验：任意自动跳转（无匹配标题/无关标题/缺编辑器控件/已排除 asset）一律拒认
+        base_controls = [
+            {"index": 0, "role": "button", "name": "完成场景编辑", "text": "", "description": "", "in_grid": False, "in_menu": False, "states": ["enabled"]},
+            {"index": 1, "role": "entry", "name": "可编辑文本", "text": "src-116-d08", "description": "", "in_grid": False, "in_menu": False, "states": ["enabled", "editable"]},
+        ]
+        ok_bound, aid, reason = ui._verify_editor_bound_to_source_video(
+            {"address_url": "https://flow.google.com/project/p1/edit/a-new", "controls": base_controls, "texts": []},
+            project_id="p1",
+            source_filename_stem="src-116-d08",
+        )
+        self.assertEqual((ok_bound, aid, reason), (True, "a-new", "bound"))
+
+        wrong_title_controls = [
+            base_controls[0],
+            {**base_controls[1], "text": "Other project video"},
+        ]
+        self.assertEqual(
+            ui._verify_editor_bound_to_source_video(
+                {"address_url": "https://flow.google.com/project/p1/edit/a-other", "controls": wrong_title_controls, "texts": ["src-116-d08"]},
+                project_id="p1",
+                source_filename_stem="src-116-d08",
+            ),
+            (False, "a-other", "wrong_title"),
+        )
+        self.assertEqual(
+            ui._verify_editor_bound_to_source_video(
+                {"address_url": "https://flow.google.com/project/p1/edit/a-blank", "controls": [base_controls[0]], "texts": ["src-116-d08"]},
+                project_id="p1",
+                source_filename_stem="src-116-d08",
+            ),
+            (False, "a-blank", "missing_title"),
+        )
+        self.assertEqual(
+            ui._verify_editor_bound_to_source_video(
+                {"address_url": "https://flow.google.com/project/p1/edit/a-old", "controls": base_controls, "texts": []},
+                project_id="p1",
+                source_filename_stem="src-116-d08",
+                excluded_asset_ids={"a-old"},
+            ),
+            (False, "a-old", "wrong_asset"),
+        )
+
+    def test_source_video_submit_rejects_unverified_binding_and_picks_unique_match_among_two_new_cards(self) -> None:
+        """Submit must refuse generate on unrelated card, duplicate match, generic button, or wrong editor; succeed only on unique verified binding."""
+        scenarios = (
+            ("unrelated_only", False),
+            ("duplicate_exact", False),
+            ("generic_select_only", False),
+            ("auto_redirect_wrong_title", False),
+            ("auto_redirect_missing_title", False),
+            ("auto_redirect_ambiguous_with_prior_same_name", False),
+            ("clicked_opens_wrong_editor", False),
+            ("two_new_one_exact_match", True),
+        )
+        for scenario, expect_submit in scenarios:
+            with self.subTest(scenario=scenario):
+                attempt_id = f"att-bind-{scenario}"
+                input_dir = self.driver._media_root / attempt_id / "inputs"
+                src_mp4 = _make_mp4(self.root / f"src_{attempt_id}.mp4", duration_s=5, height=720)
+                src_sha = sha256_file(src_mp4)
+                staged_src = input_dir / f"source_edit_{src_sha[:8]}.mp4"
+                staged_src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_mp4, staged_src)
+
+                prompt = f"去除背景路人并保持光线 {attempt_id}"
+                uploaded_tile_id = "tile-" + hashlib.sha256(f"{staged_src.stem}-{scenario}".encode()).hexdigest()[:16] + "-1"
+                other_tile_id = "tile-" + hashlib.sha256(f"other-{scenario}".encode()).hexdigest()[:16] + "-1"
+                dup_tile_id = "tile-" + hashlib.sha256(f"dup-{scenario}".encode()).hexdigest()[:16] + "-1"
+
+                state: dict[str, Any] = {
+                    "route": "grid",
+                    "dialog_open": False,
+                    "dialog_path": "",
+                    "popover_open": False,
+                    "prompt": "",
+                    "generate_clicks": 0,
+                    "finish_edit_clicks": 0,
+                    "clicked_bboxes": [],
+                    "generic_clicks": 0,
+                    "editor_title": staged_src.stem,
+                    "editor_include_title": True,
+                    "cards": [
+                        {
+                            "card_id": "tile-existing00000009-1",
+                            "name": staged_src.stem if scenario == "auto_redirect_ambiguous_with_prior_same_name" else "Existing Historical Shot",
+                            "is_grid_tile": True,
+                            "video_thumbnail": True,
+                            "texts": [staged_src.stem if scenario == "auto_redirect_ambiguous_with_prior_same_name" else "Existing Historical Shot"],
+                            "control_indices": [],
+                            "bbox": [50, 50, 200, 120],
+                        }
+                    ],
+                }
+
+                def build_snap() -> dict[str, Any]:
+                    ctrls: list[dict[str, Any]] = []
+
+                    def add(role: str, name: str, *, text: str = "", states: list[str] | None = None, in_menu: bool = False) -> int:
+                        idx = len(ctrls)
+                        ctrls.append(
+                            {
+                                "index": idx,
+                                "role": role,
+                                "name": name,
+                                "text": text,
+                                "description": "",
+                                "in_grid": False,
+                                "in_menu": in_menu,
+                                "bbox": [40, 40 + idx * 10, 140, 32],
+                                "states": ["enabled", "sensitive", "showing", "visible"] if states is None else states,
+                            }
+                        )
+                        return idx
+
+                    if state["route"] == "grid":
+                        add("button", "在提示框中添加素材")
+                        if state["popover_open"]:
+                            add("menu item", "上传视频", in_menu=True)
+                        if scenario == "generic_select_only" and state["dialog_path"]:
+                            add("button", "选择片段")
+                        return {
+                            "ok": True,
+                            "address_url": "https://flow.google.com/project/proj-bind-1",
+                            "has_document": True,
+                            "doc_busy": False,
+                            "file_dialogs": ["Open File"] if state["dialog_open"] else [],
+                            "texts": ["24,000 个 Google Flow 点数", staged_src.stem],
+                            "controls": ctrls,
+                            "cards": list(state["cards"]),
+                            "history_texts": [],
+                        }
+
+                    if state["editor_include_title"]:
+                        add("entry", "可编辑文本", text=state["editor_title"], states=["enabled", "sensitive", "editable", "single line", "showing", "visible"])
+                    add("button", "完成场景编辑")
+                    add("button", "保存快照")
+                    add("button", "隐藏历史记录")
+                    add("button", "添加片段")
+                    add("entry", "描述如何编辑此视频…", text=state["prompt"], states=["enabled", "sensitive", "editable", "multi line", "showing", "visible"])
+                    gen_states = ["enabled", "sensitive", "showing", "visible"] if state["prompt"] else ["showing", "visible"]
+                    add("button", "开始生成", states=gen_states)
+                    return {
+                        "ok": True,
+                        "address_url": "https://flow.google.com/project/proj-bind-1/edit/src-bind-asset-1",
+                        "has_document": True,
+                        "doc_busy": False,
+                        "file_dialogs": [],
+                        "texts": [
+                            "24,000 个 Google Flow 点数",
+                            "Model: Omni 1.2 Flash",
+                            "生成将消耗",
+                            "24 个点数",
+                            staged_src.stem,
+                        ],
+                        "controls": ctrls,
+                        "cards": [],
+                        "history_texts": ["source uploaded clip"],
+                        "video_duration_seconds": 5,
+                    }
+
+                def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+                    cmd = args[0]
+                    if cmd == "snapshot":
+                        return build_snap()
+                    if cmd == "inspect_file_dialog":
+                        if not state["dialog_open"]:
+                            return {"ok": True, "found": False}
+                        return {
+                            "ok": True,
+                            "found": True,
+                            "location_entries": [{"text": state["dialog_path"], "bbox": [100, 100, 300, 30]}],
+                            "open_buttons": [{"name": "Open", "bbox": [420, 100, 80, 30]}],
+                            "cancel_buttons": [{"name": "Cancel", "bbox": [330, 100, 80, 30]}],
+                            "error_texts": [],
+                        }
+                    if cmd == "file_dialog_act":
+                        act = args[1]
+                        if act == "set_path":
+                            state["dialog_path"] = args[2]
+                            return {"ok": True, "found": True, "has_entry": True, "set_ok": True, "text": args[2], "bbox": [100, 100, 300, 30]}
+                        if act == "confirm":
+                            state["dialog_open"] = False
+                            if scenario == "unrelated_only":
+                                state["cards"].insert(
+                                    0,
+                                    {
+                                        "card_id": other_tile_id,
+                                        "name": "Other project video",
+                                        "is_grid_tile": True,
+                                        "video_thumbnail": True,
+                                        "texts": ["Other project video"],
+                                        "control_indices": [],
+                                        "bbox": [300, 50, 200, 120],
+                                    },
+                                )
+                            elif scenario == "duplicate_exact":
+                                state["cards"].insert(
+                                    0,
+                                    {
+                                        "card_id": uploaded_tile_id,
+                                        "name": staged_src.stem,
+                                        "is_grid_tile": True,
+                                        "video_thumbnail": True,
+                                        "texts": [staged_src.stem],
+                                        "control_indices": [],
+                                        "bbox": [300, 50, 200, 120],
+                                    },
+                                )
+                                state["cards"].insert(
+                                    0,
+                                    {
+                                        "card_id": dup_tile_id,
+                                        "name": f"{staged_src.stem}.mp4",
+                                        "is_grid_tile": True,
+                                        "video_thumbnail": True,
+                                        "texts": [f"{staged_src.stem}.mp4"],
+                                        "control_indices": [],
+                                        "bbox": [520, 50, 200, 120],
+                                    },
+                                )
+                            elif scenario == "auto_redirect_wrong_title":
+                                state["route"] = "editor"
+                                state["editor_title"] = "Other project video"
+                            elif scenario == "auto_redirect_missing_title":
+                                state["route"] = "editor"
+                                state["editor_include_title"] = False
+                            elif scenario == "auto_redirect_ambiguous_with_prior_same_name":
+                                state["route"] = "editor"
+                                state["editor_title"] = staged_src.stem
+                            elif scenario in ("clicked_opens_wrong_editor", "two_new_one_exact_match"):
+                                state["cards"].insert(
+                                    0,
+                                    {
+                                        "card_id": other_tile_id,
+                                        "name": "Other project video",
+                                        "is_grid_tile": True,
+                                        "video_thumbnail": True,
+                                        "texts": ["Other project video"],
+                                        "control_indices": [],
+                                        "bbox": [300, 50, 200, 120],
+                                    },
+                                )
+                                state["cards"].insert(
+                                    0,
+                                    {
+                                        "card_id": uploaded_tile_id,
+                                        "name": staged_src.stem,
+                                        "is_grid_tile": True,
+                                        "video_thumbnail": True,
+                                        "texts": [staged_src.stem],
+                                        "control_indices": [],
+                                        "bbox": [520, 50, 200, 120],
+                                    },
+                                )
+                            return {"ok": True, "found": True, "do_action": True}
+                        if act == "cancel":
+                            state["dialog_open"] = False
+                            return {"ok": True, "found": True, "do_action": True}
+                    if cmd == "act":
+                        idx = int(args[1])
+                        mode = args[2]
+                        snap = build_snap()
+                        ctrl = snap["controls"][idx]
+                        cname = ctrl["name"]
+                        if mode == "focus":
+                            return {"ok": True, "focused": True, "has_draft": bool(state["prompt"]), "name": cname, "bbox": ctrl["bbox"]}
+                        if mode == "click":
+                            if cname == "在提示框中添加素材":
+                                state["popover_open"] = True
+                            elif cname == "上传视频":
+                                state["popover_open"] = False
+                                state["dialog_open"] = True
+                            elif cname == "选择片段":
+                                state["generic_clicks"] += 1
+                            elif cname == "完成场景编辑":
+                                state["finish_edit_clicks"] += 1
+                                state["route"] = "grid"
+                            elif cname == "开始生成":
+                                state["generate_clicks"] += 1
+                            return {"ok": True, "do_action": True, "action_attempted": True, "bbox": ctrl["bbox"]}
+                    raise AssertionError(f"Unexpected atspi args: {args!r}")
+
+                def fake_click_bbox(bbox: list[int], *, not_submitted: bool) -> None:
+                    state["clicked_bboxes"].append(list(bbox))
+                    if bbox == [520, 50, 200, 120]:
+                        state["route"] = "editor"
+                        if scenario == "clicked_opens_wrong_editor":
+                            state["editor_title"] = "Other project video"
+
+                def fake_paste(text: str, *, not_submitted: bool = True) -> None:
+                    state["prompt"] = text
+
+                req = UiSubmitRequest(
+                    attempt_id=attempt_id,
+                    channel="flow_video",
+                    model_id="omni-flash-1.2",
+                    prompt=prompt,
+                    parameters={
+                        "durationSeconds": 5,
+                        "aspectRatio": "16:9",
+                        "resolution": "720p",
+                        "audioMode": "native",
+                        "videoMode": "edit",
+                        "sourceVideoSha256": src_sha,
+                    },
+                    output_count=1,
+                    quote_id=f"qt-{attempt_id}",
+                    max_credits=24,
+                    unit=VIDEO_CREDIT_UNIT,
+                    image_paths=(),
+                    output_dir=self.driver._media_root / attempt_id / "raw",
+                    source_video_path=staged_src,
+                )
+                with (
+                    mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+                    mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+                    mock.patch.object(self.driver, "_click_bbox", side_effect=fake_click_bbox),
+                    mock.patch.object(self.driver, "_move_mouse", return_value=None),
+                    mock.patch.object(self.driver, "_paste_text", side_effect=fake_paste),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    if not expect_submit:
+                        with self.assertRaises(UiDriverError) as err:
+                            self.driver.submit(req)
+                        self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                        self.assertEqual(state["generate_clicks"], 0)
+                        self.assertEqual(state["generic_clicks"], 0)
+                        if scenario != "clicked_opens_wrong_editor":
+                            self.assertEqual(state["clicked_bboxes"], [])
+                        else:
+                            self.assertEqual(state["clicked_bboxes"], [[520, 50, 200, 120]])
+                            self.assertEqual(state["finish_edit_clicks"], 1)
+                        self.assertFalse(input_dir.exists())
+                    else:
+                        res = self.driver.submit(req)
+                        self.assertEqual(res.state, "submitted")
+                        self.assertEqual(state["clicked_bboxes"][0], [520, 50, 200, 120])
+                        self.assertNotIn([300, 50, 200, 120], state["clicked_bboxes"])
+                        self.assertNotIn([50, 50, 200, 120], state["clicked_bboxes"])
+                        self.assertEqual(state["generate_clicks"], 1)
+                        self.assertFalse(input_dir.exists())
+                        saved_meta = self.driver._load_attempt_meta(attempt_id)
+                        self.assertEqual(saved_meta["source_asset_id"], "src-bind-asset-1")
+                        self.assertIn(uploaded_tile_id, saved_meta["pre_click_card_ids"])
+
+
+class FlowHistoricalRecoveryAndHdPriorityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state",
+            media_root=self.root / "media",
+            home_override=str(self.root),
+            download_timeout_s=0.4,
+        )
+
+    def test_x1_video_quote_stops_when_page_lacks_x1_switcher_and_reports_fixed_x2(self) -> None:
+        """New x1 video quote must stop (CAPABILITY_UNAVAILABLE) if page reports fixed x2+ with no x1 switcher."""
+        fixed_x2_inline_snap = {
+            "ok": True,
+            "address_url": "https://flow.google.com/project/fixed-x2-proj",
+            "has_document": True,
+            "doc_busy": False,
+            "file_dialogs": [],
+            "texts": [
+                "Model: Omni 1.2 Flash",
+                "8s",
+                "2 outputs",
+                "This generation will cost 48 credits",
+                "1,000 credits remaining",
+            ],
+            "controls": [
+                {
+                    "index": 0,
+                    "role": "entry",
+                    "name": "Describe the video",
+                    "text": "",
+                    "description": "",
+                    "in_grid": False,
+                    "in_menu": False,
+                    "states": ["enabled", "sensitive", "editable", "multi line", "showing", "visible"],
+                }
+            ],
+            "cards": [],
+        }
+        with mock.patch.object(self.driver, "_navigate_to_channel", return_value=fixed_x2_inline_snap):
+            with self.assertRaises(UiDriverError) as err_inline:
+                self.driver.quote(
+                    UiQuoteRequest(
+                        channel="flow_video",
+                        model_id="omni-flash-1.2",
+                        prompt="固定两份拦截测试",
+                        parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                        output_count=1,
+                    )
+                )
+        self.assertEqual((err_inline.exception.code, err_inline.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+
+        # 弹层无 x1/x2 切换组但触发器摘要固定报 x2 -> 同样明确拒绝，绝不静默丢弃第二份
+        fixed_x2_popover = {
+            "ok": True,
+            "address_url": "https://flow.google.com/project/fixed-x2-pop",
+            "has_document": True,
+            "doc_busy": False,
+            "file_dialogs": [],
+            "texts": ["时长", "8 秒", "时长 8 秒 生成将消耗", "48 个点数", "1,000 个 Google Flow 点数"],
+            "controls": [
+                {
+                    "index": 0, "role": "button", "name": "设置触发器", "text": "Omni 1.2 Flash 8 秒 x2",
+                    "description": "", "in_grid": False, "in_menu": False,
+                    "states": ["enabled", "sensitive", "showing", "visible"],
+                },
+                {
+                    "index": 1, "role": "radio button", "name": "视频", "text": "视频",
+                    "description": "", "in_grid": False, "in_menu": False,
+                    "states": ["enabled", "sensitive", "checked", "showing", "visible"],
+                },
+                {
+                    "index": 2, "role": "radio button", "name": "16:9", "text": "16:9",
+                    "description": "", "in_grid": False, "in_menu": False,
+                    "states": ["enabled", "sensitive", "checked", "showing", "visible"],
+                },
+                {
+                    "index": 3, "role": "radio button", "name": "720p", "text": "720p",
+                    "description": "", "in_grid": False, "in_menu": False,
+                    "states": ["enabled", "sensitive", "checked", "showing", "visible"],
+                },
+                {
+                    "index": 4, "role": "button", "name": "选择模型系列", "text": "Omni 1.2 Flash",
+                    "description": "", "in_grid": False, "in_menu": False,
+                    "states": ["enabled", "sensitive", "showing", "visible"],
+                },
+            ],
+            "cards": [],
+        }
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fixed_x2_popover),
+            mock.patch.object(self.driver, "_select_model_from_family_menu", return_value=(fixed_x2_popover, "Omni 1.2 Flash")),
+            mock.patch.object(self.driver, "_close_settings_popover", return_value=fixed_x2_popover),
+        ):
+            with self.assertRaises(UiDriverError) as err_pop:
+                self.driver.quote(
+                    UiQuoteRequest(
+                        channel="flow_video",
+                        model_id="omni-flash-1.2",
+                        prompt="弹层固定两份拦截",
+                        parameters={"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                        output_count=1,
+                    )
+                )
+        self.assertEqual((err_pop.exception.code, err_pop.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+
+        # 音乐渠道不受视频 x1 限制影响（保持原多份报价行为）
+        music_x2_snap = {
+            "ok": True,
+            "address_url": "https://www.flowmusic.app/",
+            "has_document": True,
+            "doc_busy": False,
+            "file_dialogs": [],
+            "texts": ["Model: Lyria", "2 outputs", "500 credits remaining"],
+            "controls": [
+                {
+                    "index": 0, "role": "button", "name": "Generate - 10 credits", "text": "Generate - 10 credits",
+                    "description": "", "in_grid": False, "in_menu": False,
+                    "states": ["enabled", "sensitive", "showing", "visible"],
+                }
+            ],
+            "cards": [],
+        }
+        with mock.patch.object(self.driver, "_navigate_to_channel", return_value=music_x2_snap):
+            q_music = self.driver.quote(
+                UiQuoteRequest(
+                    channel="flow_music",
+                    model_id="flow-lyria",
+                    prompt="Warm acoustic sunrise",
+                    parameters={"format": "mp3"},
+                    output_count=1,
+                )
+            )
+        self.assertEqual((q_music.output_count, q_music.credits), (2, 10))
+
+    def test_historical_bound_card_recovery_1080p_priority_legacy_compat_and_anti_spoofing(self) -> None:
+        """Verify bound historical recovery across projects/overlays, 1080p priority, legacy 720p compat, and low-res anti-spoof."""
+        prompt = "Sunlit ceramic mug on walnut desk with morning steam"
+        expected_tile = ui._video_tile_id(prompt)
+        bound_title = "Ceramic Mug Morning Steam"
+        bound_tile = "tile-" + hashlib.sha256(bound_title.encode()).hexdigest()[:16] + "-1"
+        newer_title = "Ceramic Mug Morning Steam v2"
+        newer_tile = "tile-" + hashlib.sha256(newer_title.encode()).hexdigest()[:16] + "-1"
+        project_id = "proj-hist-1"
+
+        back_btn = {
+            "index": 1, "role": "button", "name": "完成场景编辑", "text": "", "description": "",
+            "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive", "showing", "visible"],
+        }
+        dl_btn = {
+            "index": 2, "role": "button", "name": "下载媒体内容", "text": "", "description": "",
+            "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive", "showing", "visible"],
+        }
+        title_entry = {
+            "index": 3, "role": "entry", "name": "可编辑文本", "text": bound_title, "description": "",
+            "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive", "editable", "single line", "showing", "visible"],
+        }
+        orig_item = _menu_item("720p 原始尺寸", index=10)
+        hd_item = _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11)
+        four_k = _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12)
+
+        # 1) 本人已绑定 project/task 的历史结果卡：当前停在他人/其他镜头编辑页，退出后忽略排在前面的更新相似标题卡，精准取回 1080p_credits
+        att_hd = "att-hist-1080p"
+        self.driver._save_attempt_meta(
+            att_hd,
+            {
+                "attempt_id": att_hd,
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "output_count": 1,
+                "submitted": True,
+                "project_id": project_id,
+                "verified_asset_id": "asset-hist-A",
+                "verified_tile_id": bound_tile,
+                "expected_tile_id": expected_tile,
+                "task_id": expected_tile,
+                "is_grid_tile": True,
+                "pre_click_cards_observed": True,
+                "pre_click_card_ids": [],
+                "duration_seconds": 15,
+                "hd_max_credits": 5,
+                "credits_quoted": 60,
+                "observed_balance_before": 1200,
+                "staged_media_path": None,
+            },
+        )
+        other_detail = {
+            "address_url": f"https://flow.google.com/project/{project_id}/edit/other-asset-99",
+            "texts": ["1,140 个 Google Flow 点数"],
+            "controls": [back_btn],
+            "cards": [],
+            "history_texts": ["Unrelated prompt"],
+            "video_duration_seconds": 15,
+        }
+        grid_with_newer = {
+            "address_url": f"https://flow.google.com/project/{project_id}",
+            "texts": ["1,140 个 Google Flow 点数"],
+            "controls": [],
+            "cards": [
+                {"card_id": newer_tile, "name": newer_title, "is_grid_tile": True, "video_thumbnail": True, "bbox": [10, 10, 200, 120], "texts": [newer_title], "control_indices": []},
+                {"card_id": bound_tile, "name": bound_title, "is_grid_tile": True, "video_thumbnail": True, "bbox": [240, 10, 200, 120], "texts": [bound_title], "control_indices": []},
+            ],
+            "history_texts": [],
+        }
+        detail_closed = {
+            "address_url": f"https://flow.google.com/project/{project_id}/edit/asset-hist-A",
+            "texts": ["1,140 个 Google Flow 点数"],
+            "controls": [back_btn, dl_btn, title_entry],
+            "cards": [],
+            "history_texts": [prompt],
+            "video_duration_seconds": 15,
+        }
+        detail_menu = {
+            **detail_closed,
+            "controls": [back_btn, title_entry, orig_item, hd_item, four_k],
+        }
+        clicked_names: list[str] = []
+        clicked_boxes: list[list[int]] = []
+
+        def fake_click(ctrl: dict[str, Any], *, not_submitted: bool) -> None:
+            clicked_names.append(str(ctrl["name"]))
+            if ctrl["name"] == hd_item["name"]:
+                _make_mp4(self.driver._browser_downloads_dir / "hist_1080p.mp4", 15, height=1080)
+
+        snaps = iter([grid_with_newer, detail_closed, detail_menu])
+        req_hd = UiQueryRequest(
+            attempt_id=att_hd,
+            channel="flow_video",
+            unit=VIDEO_CREDIT_UNIT,
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+            task_id=expected_tile,
+            output_dir=self.driver._media_root / att_hd / "raw",
+            meta={},
+            prompt=prompt,
+        )
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=other_detail),
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps)),
+            mock.patch.object(self.driver, "_move_mouse", return_value=None),
+            mock.patch.object(self.driver, "_click_bbox", side_effect=lambda b, *, not_submitted: clicked_boxes.append(b)),
+            mock.patch.object(self.driver, "_click_control", side_effect=fake_click),
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=grid_with_newer),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(1135, grid_with_newer)),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_hd = self.driver.query(req_hd)
+        self.assertEqual(res_hd.state, "succeeded")
+        self.assertEqual(res_hd.download_option, "1080p_credits")
+        self.assertEqual(res_hd.download_balance_before, 1140)
+        self.assertEqual(res_hd.observed_balance_after, 1135)
+        self.assertEqual(clicked_boxes, [[240, 10, 200, 120]])
+        self.assertEqual(clicked_names, ["完成场景编辑", "下载媒体内容", "1080p 已高清重塑 · 消耗 5 个点数"])
+
+        # 2) 旧历史单（缺省 hdMaxCredits）：绝不点击收费 1080p，兼容回退 720p_original
+        att_legacy = "att-hist-legacy"
+        self.driver._save_attempt_meta(
+            att_legacy,
+            {
+                "attempt_id": att_legacy,
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "output_count": 1,
+                "submitted": True,
+                "project_id": project_id,
+                "verified_asset_id": "asset-hist-A",
+                "verified_tile_id": bound_tile,
+                "expected_tile_id": expected_tile,
+                "task_id": expected_tile,
+                "is_grid_tile": True,
+                "pre_click_cards_observed": True,
+                "pre_click_card_ids": [],
+                "duration_seconds": 15,
+                "hd_max_credits": None,
+                "staged_media_path": None,
+            },
+        )
+        legacy_clicks: list[str] = []
+
+        def click_legacy(ctrl: dict[str, Any], *, not_submitted: bool) -> None:
+            legacy_clicks.append(str(ctrl["name"]))
+            if ctrl["name"] == orig_item["name"]:
+                _make_mp4(self.driver._browser_downloads_dir / "hist_legacy_720p.mp4", 15, height=720)
+
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=detail_menu),
+            mock.patch.object(self.driver, "_click_control", side_effect=click_legacy),
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=grid_with_newer),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_leg = self.driver.query(
+                UiQueryRequest(
+                    attempt_id=att_legacy,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=expected_tile,
+                    output_dir=self.driver._media_root / att_legacy / "raw",
+                    meta={},
+                    prompt=prompt,
+                )
+            )
+        self.assertEqual((res_leg.state, res_leg.download_option), ("succeeded", "720p_original"))
+        self.assertEqual(legacy_clicks, ["720p 原始尺寸"])
+
+        # 3) 防低清冒充 1080p：点中 1080p_credits 但实际落地 1280x720 -> 绝不报 1080p_credits，诚实降记 720p_original；落地 640x360 -> 拒收 MEDIA_UNAVAILABLE
+        if shutil.which("ffprobe"):
+            att_spoof720 = "att-hd-spoof-720"
+            self.driver._save_attempt_meta(
+                att_spoof720,
+                {
+                    "attempt_id": att_spoof720,
+                    "channel": "flow_video",
+                    "model_id": "omni-flash-1.2",
+                    "output_count": 1,
+                    "submitted": True,
+                    "project_id": project_id,
+                    "verified_asset_id": "asset-hist-A",
+                    "verified_tile_id": bound_tile,
+                    "expected_tile_id": expected_tile,
+                    "task_id": expected_tile,
+                    "is_grid_tile": True,
+                    "pre_click_cards_observed": True,
+                    "pre_click_card_ids": [],
+                    "duration_seconds": 15,
+                    "hd_max_credits": 5,
+                    "staged_media_path": None,
+                },
+            )
+            with (
+                mock.patch.object(self.driver, "_navigate_to_channel", return_value=detail_menu),
+                mock.patch.object(
+                    self.driver,
+                    "_click_control",
+                    side_effect=lambda c, *, not_submitted: _make_mp4(self.driver._browser_downloads_dir / "spoof_720.mp4", 15, height=720),
+                ),
+                mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=grid_with_newer),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res_s720 = self.driver.query(
+                    UiQueryRequest(
+                        attempt_id=att_spoof720,
+                        channel="flow_video",
+                        unit=VIDEO_CREDIT_UNIT,
+                        model_id="omni-flash-1.2",
+                        parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                        task_id=expected_tile,
+                        output_dir=self.driver._media_root / att_spoof720 / "raw",
+                        meta={},
+                        prompt=prompt,
+                    )
+                )
+            self.assertEqual(res_s720.state, "succeeded")
+            self.assertEqual(res_s720.download_option, "720p_original")
+            saved_s720 = self.driver._load_attempt_meta(att_spoof720)
+            self.assertTrue(saved_s720["hd_delivery_downgraded"])
+            self.assertEqual(saved_s720["hd_download_attempt"]["code"], "1080p_credits")
+            self.assertEqual(saved_s720["download_facts"]["height"], 720)
+
+            att_spoof360 = "att-hd-spoof-360"
+            self.driver._save_attempt_meta(
+                att_spoof360,
+                {
+                    **self.driver._load_attempt_meta(att_legacy),
+                    "attempt_id": att_spoof360,
+                    "hd_max_credits": 5,
+                    "staged_media_path": None,
+                    "downloaded_tile_ids": [],
+                    "download_sha256": None,
+                },
+            )
+            with (
+                mock.patch.object(self.driver, "_navigate_to_channel", return_value=detail_menu),
+                mock.patch.object(
+                    self.driver,
+                    "_click_control",
+                    side_effect=lambda c, *, not_submitted: _make_mp4(self.driver._browser_downloads_dir / "spoof_360.mp4", 15, height=360),
+                ),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                with self.assertRaises(UiDriverError) as err_360:
+                    self.driver.query(
+                        UiQueryRequest(
+                            attempt_id=att_spoof360,
+                            channel="flow_video",
+                            unit=VIDEO_CREDIT_UNIT,
+                            model_id="omni-flash-1.2",
+                            parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                            task_id=expected_tile,
+                            output_dir=self.driver._media_root / att_spoof360 / "raw",
+                            meta={},
+                            prompt=prompt,
+                        )
+                    )
+            self.assertEqual(err_360.exception.code, "MEDIA_UNAVAILABLE")
+            self.driver._pending_video_path.unlink(missing_ok=True)
+
+    def test_new_ui_multi_candidate_similar_title_missing_bound_and_global_settings_never_misclaim(self) -> None:
+        """Verify x1 historical recovery refuses ambiguous new-UI candidates, similar titles, missing bound cards, and overlays."""
+        prompt = "Rain over quiet Kyoto alleyway at dusk"
+        expected_tile = ui._video_tile_id(prompt)
+        project_id = "proj-safe-1"
+        cand_a_title = "Kyoto Alleyway Rain"
+        cand_a_id = "tile-" + hashlib.sha256(cand_a_title.encode()).hexdigest()[:16] + "-1"
+        cand_b_title = "Kyoto Alleyway Rain Take 2"
+        cand_b_id = "tile-" + hashlib.sha256(cand_b_title.encode()).hexdigest()[:16] + "-1"
+
+        # 1) 单份 x1 任务已改名且新 UI 网格出现 2 张新候选（均非 bound_id）-> 零点击拒绝，绝不猜选第一张！
+        att_x1 = "att-x1-ambig"
+        self.driver._save_attempt_meta(
+            att_x1,
+            {
+                "attempt_id": att_x1,
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "output_count": 1,
+                "submitted": True,
+                "project_id": project_id,
+                "expected_tile_id": expected_tile,
+                "task_id": expected_tile,
+                "is_grid_tile": True,
+                "pre_click_cards_observed": True,
+                "pre_click_card_ids": [],
+                "duration_seconds": 15,
+                "staged_media_path": None,
+            },
+        )
+        ambig_grid = {
+            "address_url": f"https://flow.google.com/project/{project_id}",
+            "texts": [],
+            "controls": [],
+            "cards": [
+                {"card_id": cand_b_id, "name": cand_b_title, "is_grid_tile": True, "video_thumbnail": True, "bbox": [10, 10, 200, 120], "texts": [cand_b_title], "control_indices": []},
+                {"card_id": cand_a_id, "name": cand_a_title, "is_grid_tile": True, "video_thumbnail": True, "bbox": [240, 10, 200, 120], "texts": [cand_a_title], "control_indices": []},
+            ],
+            "history_texts": [],
+        }
+        req_x1 = UiQueryRequest(
+            attempt_id=att_x1,
+            channel="flow_video",
+            unit=VIDEO_CREDIT_UNIT,
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "outputCount": 1},
+            task_id=expected_tile,
+            output_dir=self.driver._media_root / att_x1 / "raw",
+            meta={},
+            prompt=prompt,
+        )
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=ambig_grid),
+            mock.patch.object(self.driver, "_click_bbox") as click_box,
+            mock.patch.object(self.driver, "_click_control") as click_ctrl,
+        ):
+            res_ambig = self.driver.query(req_x1)
+        self.assertEqual(res_ambig.state, "unknown")
+        click_box.assert_not_called()
+        click_ctrl.assert_not_called()
+
+        # 2) 已绑定历史卡片丢失，网格仅剩相似标题的“最新一张” -> 零点击拒绝
+        att_missing = "att-hist-missing"
+        self.driver._save_attempt_meta(
+            att_missing,
+            {
+                "attempt_id": att_missing,
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "output_count": 1,
+                "submitted": True,
+                "project_id": project_id,
+                "verified_asset_id": "asset-orig-gone",
+                "verified_tile_id": cand_a_id,
+                "expected_tile_id": expected_tile,
+                "task_id": expected_tile,
+                "is_grid_tile": True,
+                "pre_click_cards_observed": True,
+                "pre_click_card_ids": [],
+                "duration_seconds": 15,
+                "staged_media_path": None,
+            },
+        )
+        only_similar_latest = {
+            "address_url": f"https://flow.google.com/project/{project_id}",
+            "texts": [],
+            "controls": [],
+            "cards": [
+                {"card_id": cand_b_id, "name": cand_b_title, "is_grid_tile": True, "video_thumbnail": True, "bbox": [10, 10, 200, 120], "texts": [cand_b_title], "control_indices": []},
+            ],
+            "history_texts": [],
+        }
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=only_similar_latest),
+            mock.patch.object(self.driver, "_click_bbox") as click_box2,
+            mock.patch.object(self.driver, "_click_control") as click_ctrl2,
+        ):
+            res_missing = self.driver.query(
+                UiQueryRequest(
+                    attempt_id=att_missing,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=expected_tile,
+                    output_dir=self.driver._media_root / att_missing / "raw",
+                    meta={},
+                    prompt=prompt,
+                )
+            )
+        self.assertEqual(res_missing.state, "unknown")
+        click_box2.assert_not_called()
+        click_ctrl2.assert_not_called()
+
+        # 3) 全局设置打开（使用新的 Flow 智能体）或文件对话框打开 -> 恢复安全暂停，零点击
+        for overlay_snap in (
+            {**only_similar_latest, "texts": ["使用新的 Flow 智能体"]},
+            {**only_similar_latest, "file_dialogs": ["Open File"]},
+        ):
+            with (
+                mock.patch.object(self.driver, "_navigate_to_channel", return_value=overlay_snap),
+                mock.patch.object(self.driver, "_click_bbox") as click_ov,
+                mock.patch.object(self.driver, "_click_control") as ctrl_ov,
+            ):
+                res_ov = self.driver.query(req_x1)
+            self.assertEqual(res_ov.state, "unknown")
+            click_ov.assert_not_called()
+            ctrl_ov.assert_not_called()
+
+        # 4) 详情页历史提示词相似但不完全一致（他人/他单） -> 零下载点击
+        single_grid = {
+            "address_url": f"https://flow.google.com/project/{project_id}",
+            "texts": [],
+            "controls": [],
+            "cards": [
+                {"card_id": cand_a_id, "name": cand_a_title, "is_grid_tile": True, "video_thumbnail": True, "bbox": [10, 10, 200, 120], "texts": [cand_a_title], "control_indices": []},
+            ],
+            "history_texts": [],
+        }
+        similar_prompt_detail = {
+            "address_url": f"https://flow.google.com/project/{project_id}/edit/other-user-asset",
+            "texts": [],
+            "controls": [
+                {"index": 0, "role": "entry", "name": "可编辑文本", "text": cand_a_title, "states": ["enabled", "editable"]},
+                {"index": 1, "role": "button", "name": "下载媒体内容", "text": "", "states": ["enabled", "sensitive"]},
+            ],
+            "cards": [],
+            "history_texts": [prompt + " with red umbrella"],
+            "video_duration_seconds": 15,
+        }
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=single_grid),
+            mock.patch.object(self.driver, "_snapshot", return_value=similar_prompt_detail),
+            mock.patch.object(self.driver, "_move_mouse", return_value=None),
+            mock.patch.object(self.driver, "_click_bbox", return_value=None),
+            mock.patch.object(self.driver, "_click_control") as click_dl,
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_sim = self.driver.query(req_x1)
+        self.assertEqual(res_sim.state, "unknown")
+        click_dl.assert_not_called()
+
+
+class FlowSourceVideoDurationAndRealAtspiHdTests(unittest.TestCase):
+    """Unified source-video duration & HD budget tests exercising the REAL compiled `_ATSPI_HELPER_SCRIPT`."""
+
+    def setUp(self) -> None:
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state",
+            media_root=self.root / "media",
+            home_override=str(self.root),
+            download_timeout_s=0.4,
+            hd_fallback_wait_s=1.0,
+        )
+
+    def _seed_verified_source_task(
+        self,
+        *,
+        attempt_id: str,
+        project_id: str,
+        asset_id: str,
+        prompt: str,
+        video_mode: str,
+        request_duration_s: int,
+        hd_max_credits: int | None,
+        source_duration_ms: int | None = None,
+        source_sha: str = "a" * 64,
+    ) -> tuple[str, UiQueryRequest]:
+        tile_id = ui._video_tile_id(prompt)
+        meta: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "output_count": 1,
+            "submitted": True,
+            "credits_quoted": 60 if request_duration_s > 8 else 24,
+            "observed_balance_before": 1000,
+            "pre_click_card_ids": ["tile-preexisting00001-1"],
+            "pre_click_cards_observed": True,
+            "duration_seconds": request_duration_s,
+            "expected_tile_id": tile_id,
+            "task_id": tile_id,
+            "verified_tile_id": tile_id,
+            "verified_asset_id": asset_id,
+            "is_grid_tile": True,
+            "project_id": project_id,
+            "video_mode": video_mode,
+            "source_video_sha256": source_sha,
+            "source_asset_id": "src-uploaded-asset-0",
+            "hd_max_credits": hd_max_credits,
+        }
+        if source_duration_ms is not None:
+            meta["source_duration_ms"] = source_duration_ms
+        self.driver._save_attempt_meta(attempt_id, meta)
+        params: dict[str, Any] = {
+            "durationSeconds": request_duration_s,
+            "aspectRatio": "16:9",
+            "resolution": "720p",
+            "audioMode": "native",
+            "outputCount": 1,
+            "videoMode": video_mode,
+            "sourceVideoSha256": source_sha,
+        }
+        if hd_max_credits is not None:
+            params["hdMaxCredits"] = hd_max_credits
+        req = UiQueryRequest(
+            attempt_id=attempt_id,
+            channel="flow_video",
+            unit=VIDEO_CREDIT_UNIT,
+            model_id="omni-flash-1.2",
+            parameters=params,
+            task_id=tile_id,
+            output_dir=self.driver._media_root / attempt_id / "raw",
+            meta={},
+            prompt=prompt,
+        )
+        return f"flow.google.com/project/{project_id}/edit/{asset_id}", req
+
+    def _run_real_atspi_query(
+        self,
+        *,
+        desktop: _FakeAtspiDesktop,
+        req: UiQueryRequest,
+    ) -> UiTaskResult:
+        def _real_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            rc, payload = desktop.run(*args)
+            if rc != 0:
+                raise ui.UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+            return payload
+
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=_real_atspi),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            return self.driver.query(req)
+
+    def test_15s_to_23s_extend_real_atspi_helper_5credits_overpriced_unpriced_and_fallback(self) -> None:
+        """15s->23s extend with hdMaxCredits=5: 5-credit HD clicks 1080p; overpriced or unpriced falls back to 720p_original through REAL AT-SPI helper."""
+        cases = (
+            ("priced_5_credits", "1080p 已高清重塑 · 消耗 5 个点数", "1080p_credits", 1080, "1080p 已高清重塑 · 消耗 5 个点数"),
+            ("overpriced_13_credits", "1080p 已高清重塑 · 消耗 13 个点数", "720p_original", 720, "720p 原始尺寸"),
+            ("unpriced_bare_1080p", "1080p 已高清重塑", "720p_original", 720, "720p 原始尺寸"),
+        )
+        for case_name, hd_label, expected_option, expected_height, expected_clicked in cases:
+            with self.subTest(case=case_name):
+                attempt_id = f"att-ext-23s-{case_name}"
+                prompt = f"延续街道雨景镜头至 23 秒 {case_name}"
+                editor_path, req = self._seed_verified_source_task(
+                    attempt_id=attempt_id,
+                    project_id="proj-ext23",
+                    asset_id=f"asset-ext-{case_name}",
+                    prompt=prompt,
+                    video_mode="extend",
+                    request_duration_s=15,
+                    hd_max_credits=5,
+                    source_duration_ms=15_000,
+                )
+                desktop = _FakeAtspiDesktop(
+                    address_url=f"https://{editor_path}",
+                    duration_str="00:23:00",
+                    with_file_dialog=False,
+                    history_prompt=prompt,
+                    balance_text="1,000 个 Google Flow 点数",
+                )
+                out_name = f"ext23_{case_name}.mp4"
+
+                def _drop(h: int, name: str = out_name) -> None:
+                    _make_mp4(self.driver._browser_downloads_dir / name, duration_s=23, height=h)
+
+                menu_nodes = [
+                    desktop._node("menu item", "720p 原始尺寸", text="720p 原始尺寸", on_action=lambda: _drop(720)),
+                    desktop._node("menu item", hd_label, text=hd_label, on_action=lambda: _drop(1080)),
+                ]
+
+                def _open_menu(nodes: list[Any] = menu_nodes) -> None:
+                    desktop._menu_items = list(nodes)
+                    desktop._rebuild()
+
+                desktop._extra_doc_children = [
+                    desktop._node("button", "下载媒体内容", text="下载媒体内容", on_action=_open_menu)
+                ]
+                desktop._rebuild()
+
+                # 端到端走真实 _prepare_video_download -> _click_control -> 真实编译后的 _ATSPI_HELPER_SCRIPT
+                res = self._run_real_atspi_query(desktop=desktop, req=req)
+                self.assertEqual(res.state, "succeeded")
+                self.assertEqual(res.download_option, expected_option)
+                self.assertIsNotNone(res.media_path)
+                assert res.media_path is not None
+                facts = verify_media_file(pathlib.Path(res.media_path), "video")
+                self.assertEqual(min(int(facts["width"]), int(facts["height"])), expected_height)
+                self.assertGreater(int(facts["duration_ms"]), 15_250)
+                self.assertLessEqual(int(facts["duration_ms"]), 30_250)
+                self.assertEqual(
+                    desktop.action_log,
+                    [("click", "下载媒体内容"), ("click", expected_clicked)],
+                )
+
+                # 直接向真实 _ATSPI_HELPER_SCRIPT 注入越权/超价/无价 1080p 点击意图，确认底层 helper 严格拒点。
+                _, snap_menu = desktop.run("snapshot")
+                idx_hd = next(c["index"] for c in snap_menu["controls"] if c.get("in_menu") and "1080p" in c.get("name", ""))
+                desktop.action_log.clear()
+                if case_name == "priced_5_credits":
+                    bad_cap_pol = json.dumps(
+                        {
+                            "hd_max_credits": 6,
+                            "model_id": "omni-flash-1.2",
+                            "duration_seconds": 23,
+                            "video_mode": "extend",
+                            "source_duration_seconds": 15,
+                            "allow_edit_duration": True,
+                            "download_option": "1080p_credits",
+                            "expected_credits": 5,
+                        },
+                        separators=(",", ":"),
+                    )
+                    _, r_bad = desktop.run("act", str(idx_hd), "click", "menu item", hd_label, editor_path, "23", bad_cap_pol)
+                    self.assertFalse(r_bad["do_action"])
+                    self.assertIs(r_bad["action_attempted"], False)
+                    self.assertEqual(desktop.action_log, [])
+                else:
+                    forced_hd_pol = json.dumps(
+                        {
+                            "hd_max_credits": 5,
+                            "model_id": "omni-flash-1.2",
+                            "duration_seconds": 23,
+                            "video_mode": "extend",
+                            "source_duration_seconds": 15,
+                            "allow_edit_duration": True,
+                            "download_option": "1080p_credits",
+                        },
+                        separators=(",", ":"),
+                    )
+                    _, r_refuse = desktop.run("act", str(idx_hd), "click", "menu item", hd_label, editor_path, "23", forced_hd_pol)
+                    self.assertFalse(r_refuse["do_action"])
+                    self.assertIs(r_refuse["action_attempted"], False)
+                    self.assertEqual(desktop.action_log, [])
+
+        # 额外验证：15s->23s 高清下载卡住超时后的免单 720p 兜底同样经真实 _ATSPI_HELPER_SCRIPT 放行 720p_original。
+        fb_attempt = "att-ext-23s-stalled-fb"
+        fb_prompt = "延伸 23 秒高清卡顿兜底原片"
+        fb_editor, fb_req = self._seed_verified_source_task(
+            attempt_id=fb_attempt,
+            project_id="proj-extfb",
+            asset_id="asset-ext-fb",
+            prompt=fb_prompt,
+            video_mode="extend",
+            request_duration_s=15,
+            hd_max_credits=5,
+            source_duration_ms=15_000,
+        )
+        fb_desktop = _FakeAtspiDesktop(
+            address_url=f"https://{fb_editor}",
+            duration_str="00:23:00",
+            with_file_dialog=False,
+            history_prompt=fb_prompt,
+            balance_text="1,000 个 Google Flow 点数",
+        )
+        fb_menu = [
+            fb_desktop._node("menu item", "720p 原始尺寸", text="720p 原始尺寸"),
+            fb_desktop._node("menu item", "1080p 已高清重塑 · 消耗 5 个点数", text="1080p 已高清重塑 · 消耗 5 个点数"),
+        ]
+        fb_desktop._menu_items = fb_menu
+        fb_desktop._rebuild()
+        pending = {
+            "attempt_id": fb_attempt,
+            "editor": fb_editor,
+            "name": "1080p 已高清重塑 · 消耗 5 个点数",
+            "download_option": {"name": "1080p 已高清重塑 · 消耗 5 个点数", "tier": "1080p", "pricing": "explicit_credits", "code": "1080p_credits"},
+            "download_balance_before": 1000,
+            "started_at": ui.time.time() - 60.0,
+            "before": {},
+            "capture_sha256": None,
+        }
+        self.driver._save_private_json(self.driver._pending_video_path, pending)
+        with (
+            mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+            mock.patch.object(self.driver, "_run_atspi", side_effect=lambda *a, **kw: fb_desktop.run(*a)[1]),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            fb_next = self.driver._try_fallback_stalled_hd_to_720p(
+                attempt_id=fb_attempt,
+                editor=fb_editor,
+                verified_prompt=fb_prompt,
+                pending=pending,
+                before={},
+                output_dir=fb_req.output_dir,
+                editor_meta=None,
+            )
+        self.assertIsNotNone(fb_next)
+        self.assertEqual(fb_desktop.action_log, [("click", "720p 原始尺寸")])
+
+    def test_10s_edit_and_non_integer_source_duration_real_atspi_and_legacy_compat(self) -> None:
+        """10s edit (hdMaxCredits<=0), 9.6s non-integer edit (editor floors to 9s), and legacy meta without source_duration_ms."""
+        self.assertEqual(ui.source_video_request_duration_seconds(400), 1)
+        self.assertEqual(ui.source_video_request_duration_seconds(9_500), 10)
+        self.assertEqual(ui.source_video_request_duration_seconds(9_600), 10)
+        self.assertEqual(ui.source_video_request_duration_seconds(10_499), 10)
+        self.assertEqual(ui.source_video_request_duration_seconds(10_500), 11)
+        self.assertEqual(ui.source_video_request_duration_seconds(15_100), 15)
+
+        # 1) 10s edit: hdMaxCredits=1 在 quote/submit 均拒收；源片时长与 durationSeconds 不一致在 submit 拒收。
+        src_5s = _make_mp4(self.root / "src_5s_mismatch.mp4", duration_s=5)
+        src_5s_sha = sha256_file(src_5s)
+        with self.assertRaises(UiDriverError) as q_bad_hd:
+            self.driver.quote(
+                UiQuoteRequest(
+                    channel="flow_video",
+                    model_id="omni-flash-1.2",
+                    prompt="10 秒编辑超额高清预算",
+                    parameters={
+                        "durationSeconds": 10,
+                        "aspectRatio": "16:9",
+                        "resolution": "720p",
+                        "audioMode": "native",
+                        "videoMode": "edit",
+                        "sourceVideoSha256": src_5s_sha,
+                        "hdMaxCredits": 1,
+                    },
+                    output_count=1,
+                )
+            )
+        self.assertEqual((q_bad_hd.exception.code, q_bad_hd.exception.not_submitted), ("INVALID_INPUT", True))
+
+        with self.assertRaises(UiDriverError) as s_mismatch:
+            self.driver.submit(
+                UiSubmitRequest(
+                    attempt_id="att-dur-mismatch",
+                    channel="flow_video",
+                    model_id="omni-flash-1.2",
+                    prompt="用 5 秒片谎报 10 秒",
+                    parameters={
+                        "durationSeconds": 10,
+                        "aspectRatio": "16:9",
+                        "resolution": "720p",
+                        "audioMode": "native",
+                        "videoMode": "edit",
+                        "sourceVideoSha256": src_5s_sha,
+                        "hdMaxCredits": 0,
+                    },
+                    output_count=1,
+                    quote_id="qt-mismatch",
+                    max_credits=24,
+                    unit=VIDEO_CREDIT_UNIT,
+                    image_paths=(),
+                    output_dir=self.driver._media_root / "att-dur-mismatch" / "raw",
+                    source_video_path=src_5s,
+                )
+            )
+        self.assertEqual((s_mismatch.exception.code, s_mismatch.exception.not_submitted), ("INVALID_INPUT", True))
+
+        # 2) 10s edit + 真实 AT-SPI helper：0 点 HD 放行 1080p_zero_credits；1 点超预算回退 720p_original；无价 10s 估算 0 点放行 1080p_credits
+        for case_name, hd_label, expected_opt, out_h, expected_click in (
+            ("zero_hd", "1080p 已高清重塑 · 0 点", "1080p_zero_credits", 1080, "1080p 已高清重塑 · 0 点"),
+            ("over_1cr", "1080p 已高清重塑 · 消耗 1 个点数", "720p_original", 720, "720p 原始尺寸"),
+            ("bare_10s", "1080p 已高清重塑", "1080p_credits", 1080, "1080p 已高清重塑"),
+        ):
+            with self.subTest(edit10=case_name):
+                attempt_id = f"att-edit10-{case_name}"
+                prompt = f"10 秒源片换装 {case_name}"
+                editor_path, req = self._seed_verified_source_task(
+                    attempt_id=attempt_id,
+                    project_id="proj-ed10",
+                    asset_id=f"asset-ed10-{case_name}",
+                    prompt=prompt,
+                    video_mode="edit",
+                    request_duration_s=10,
+                    hd_max_credits=0,
+                    source_duration_ms=10_000,
+                )
+                desktop = _FakeAtspiDesktop(
+                    address_url=f"https://{editor_path}",
+                    duration_str="00:10:00",
+                    with_file_dialog=False,
+                    history_prompt=prompt,
+                    balance_text="500 个 Google Flow 点数",
+                )
+                out_name = f"ed10_{case_name}.mp4"
+                desktop._menu_items = [
+                    desktop._node("menu item", "720p 原始尺寸", text="720p 原始尺寸", on_action=lambda n=out_name: _make_mp4(self.driver._browser_downloads_dir / n, duration_s=10, height=720)),
+                    desktop._node("menu item", hd_label, text=hd_label, on_action=lambda n=out_name: _make_mp4(self.driver._browser_downloads_dir / n, duration_s=10, height=1080)),
+                ]
+                desktop._rebuild()
+                res = self._run_real_atspi_query(desktop=desktop, req=req)
+                self.assertEqual(res.state, "succeeded")
+                self.assertEqual(res.download_option, expected_opt)
+                self.assertEqual(desktop.action_log, [("click", expected_click)])
+
+        # 3) 非整秒 9.6s edit（请求 durationSeconds=10, hdMaxCredits=0），播放器整秒截断显示 00:09:00 且产物 9.6s -> 通过并保留真实毫秒数
+        attempt_frac = "att-edit-9p6s"
+        prompt_frac = "非整秒 9.6s 源片局部去杂物"
+        editor_frac, req_frac = self._seed_verified_source_task(
+            attempt_id=attempt_frac,
+            project_id="proj-frac",
+            asset_id="asset-frac-1",
+            prompt=prompt_frac,
+            video_mode="edit",
+            request_duration_s=10,
+            hd_max_credits=0,
+            source_duration_ms=9_600,
+        )
+        desktop_frac = _FakeAtspiDesktop(
+            address_url=f"https://{editor_frac}",
+            duration_str="00:09:00",
+            with_file_dialog=False,
+            history_prompt=prompt_frac,
+            balance_text="500 个 Google Flow 点数",
+        )
+        desktop_frac._menu_items = [
+            desktop_frac._node(
+                "menu item",
+                "720p 原始尺寸",
+                text="720p 原始尺寸",
+                on_action=lambda: _make_mp4(self.driver._browser_downloads_dir / "ed9p6.mp4", duration_s=9.6, height=720, fps=25),
+            ),
+            desktop_frac._node("menu item", "1080p 已高清重塑 · 消耗 1 个点数", text="1080p 已高清重塑 · 消耗 1 个点数"),
+        ]
+        desktop_frac._rebuild()
+        res_frac = self._run_real_atspi_query(desktop=desktop_frac, req=req_frac)
+        self.assertEqual(res_frac.state, "succeeded")
+        self.assertEqual(res_frac.download_option, "720p_original")
+        assert res_frac.media_path is not None
+        frac_facts = verify_media_file(pathlib.Path(res_frac.media_path), "video")
+        self.assertLessEqual(abs(int(frac_facts["duration_ms"]) - 9_600), 250)
+
+        # 4) 老任务兼容：历史 meta 无 source_duration_ms 字段仍可正常完成 15s->23s extend 取片
+        attempt_legacy = "att-ext-legacy-meta"
+        prompt_legacy = "老任务无 source_duration_ms 延伸恢复"
+        editor_legacy, req_legacy = self._seed_verified_source_task(
+            attempt_id=attempt_legacy,
+            project_id="proj-leg",
+            asset_id="asset-leg-1",
+            prompt=prompt_legacy,
+            video_mode="extend",
+            request_duration_s=15,
+            hd_max_credits=None,
+            source_duration_ms=None,
+        )
+        desktop_leg = _FakeAtspiDesktop(
+            address_url=f"https://{editor_legacy}",
+            duration_str="00:23:00",
+            with_file_dialog=False,
+            history_prompt=prompt_legacy,
+        )
+        desktop_leg._menu_items = [
+            desktop_leg._node(
+                "menu item",
+                "720p 原始尺寸",
+                text="720p 原始尺寸",
+                on_action=lambda: _make_mp4(self.driver._browser_downloads_dir / "leg23.mp4", duration_s=23, height=720),
+            ),
+            desktop_leg._node("menu item", "1080p 已高清重塑", text="1080p 已高清重塑"),
+        ]
+        desktop_leg._rebuild()
+        res_leg = self._run_real_atspi_query(desktop=desktop_leg, req=req_legacy)
+        self.assertEqual(res_leg.state, "succeeded")
+        self.assertEqual(res_leg.download_option, "720p_original")
+        self.assertEqual(desktop_leg.action_log, [("click", "720p 原始尺寸")])
+
+    def test_extend_blocks_same_length_shorter_and_over_30250ms_and_keeps_normal_mode_strict(self) -> None:
+        """Extend must never claim same-length/shorter/>30250ms clips; non-integer 22.6s extend passes; normal 15s/8s stays strict."""
+        # 1) 编辑器层：15s extend 绝不能匹配同长 15s 或更短 8s/12s 片段，且真实 AT-SPI helper 同步拒点
+        for bad_dur_str, bad_sec in (("00:15:00", 15), ("00:12:00", 12), ("00:08:00", 8)):
+            with self.subTest(bad_extend_editor_sec=bad_sec):
+                attempt_id = f"att-ext-bad-{bad_sec}"
+                prompt = f"禁止冒领同长短片 {bad_sec}"
+                editor_path, req = self._seed_verified_source_task(
+                    attempt_id=attempt_id,
+                    project_id="proj-badext",
+                    asset_id=f"asset-bad-{bad_sec}",
+                    prompt=prompt,
+                    video_mode="extend",
+                    request_duration_s=15,
+                    hd_max_credits=5,
+                    source_duration_ms=15_000,
+                )
+                desktop = _FakeAtspiDesktop(
+                    address_url=f"https://{editor_path}",
+                    duration_str=bad_dur_str,
+                    with_file_dialog=False,
+                    history_prompt=prompt,
+                    balance_text="1,000 个 Google Flow 点数",
+                )
+                desktop._menu_items = [
+                    desktop._node("menu item", "720p 原始尺寸", text="720p 原始尺寸"),
+                    desktop._node("menu item", "1080p 已高清重塑 · 消耗 5 个点数", text="1080p 已高清重塑 · 消耗 5 个点数"),
+                ]
+                desktop._rebuild()
+                res = self._run_real_atspi_query(desktop=desktop, req=req)
+                self.assertEqual(res.state, "unknown")
+                self.assertEqual(desktop.action_log, [])
+
+                # 直接调用真实 AT-SPI helper 对同长/短片尝试点击，也必须拒绝
+                _, snap = desktop.run("snapshot")
+                idx_720 = next(c["index"] for c in snap["controls"] if c.get("in_menu") and "720p" in c.get("name", ""))
+                pol = json.dumps(
+                    {
+                        "hd_max_credits": 5,
+                        "model_id": "omni-flash-1.2",
+                        "duration_seconds": bad_sec,
+                        "video_mode": "extend",
+                        "source_duration_seconds": 15,
+                        "allow_edit_duration": True,
+                        "download_option": "720p_original",
+                    },
+                    separators=(",", ":"),
+                )
+                _, r_bad = desktop.run("act", str(idx_720), "click", "menu item", "720p 原始尺寸", editor_path, str(bad_sec), pol)
+                self.assertFalse(r_bad["do_action"])
+                self.assertIs(r_bad["action_attempted"], False)
+                self.assertEqual(desktop.action_log, [])
+
+        # 2) 文件落地核验层：严格对齐主站 validateFlowVideoOutputDuration（±250ms / >源+250ms / <=30250ms / 画面容器偏差<=250ms / 旧记录不减校验）
+        base_meta = {
+            "attempt_id": "att-fin-ext",
+            "duration_seconds": 15,
+            "source_duration_ms": 15_000,
+            "observed_editor_duration_seconds": 23,
+            "video_mode": "extend",
+            "verified_tile_id": "tile-0123456789abcdef-1",
+        }
+        for label, dur_s, fps_val, expect_ok in (
+            ("same_15s", 15, 2, False),
+            ("same_aac_15p08s", 15.08, 25, False),
+            ("shorter_10s", 10, 2, False),
+            ("over_31s", 31, 2, False),
+            ("valid_nonint_22p6s", 22.6, 25, True),
+        ):
+            with self.subTest(finish_extend=label):
+                mp4 = _make_mp4(self.root / f"fin_{label}.mp4", duration_s=dur_s, height=720, fps=fps_val)
+                digest = sha256_file(mp4)
+                staged = self.root / f"staged_{label}.mp4"
+                pending = {"attempt_id": "att-fin-ext", "capture_sha256": digest, "name": "720p 原始尺寸"}
+                meta_copy = dict(base_meta)
+                if label == "valid_nonint_22p6s":
+                    meta_copy["observed_editor_duration_seconds"] = 22
+                if expect_ok:
+                    self.driver._save_private_json(self.driver._pending_video_path, pending)
+                    self.driver._finish_editor_video(pending, meta_copy, mp4, staged)
+                    self.assertTrue(staged.is_file())
+                    self.assertGreater(meta_copy["download_facts"]["duration_ms"], 22_000)
+                    self.assertLessEqual(meta_copy["download_facts"]["duration_ms"], 30_250)
+                else:
+                    with self.assertRaises(ui.MediaValidationError):
+                        self.driver._finish_editor_video(pending, meta_copy, mp4, staged)
+
+        # 2b) 画面轨与容器偏差边界（半秒边界 9.458s 视频轨 / 9.54s 容器，edit 严守 ±250ms，extend 严守画面容器偏差 <=250ms 且 <=30250ms）
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            frac_mp4 = self.root / "frac_9458_vid_954_cont.mp4"
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=navy:s=1280x720:r=24:d=9.458333",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=9.54",
+                    "-map", "0:v", "-map", "1:a",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    str(frac_mp4),
+                ],
+                check=True,
+            )
+            frac_facts = verify_media_file(frac_mp4, "video")
+            self.assertEqual(frac_facts["video_duration_ms"], 9458)
+            self.assertGreaterEqual(frac_facts["duration_ms"], 9530)
+            self.assertEqual(ui.source_video_request_duration_seconds(frac_facts["video_duration_ms"]), 9)
+            # edit 对源视频轨 9458ms：画面 9458ms 与容器 ~9540ms 均在 ±250ms 内 -> 通过
+            frac_sha = frac_facts["sha256"]
+            frac_meta = {
+                "attempt_id": "att-fin-frac-edit",
+                "duration_seconds": 9,
+                "source_duration_ms": 9458,
+                "observed_editor_duration_seconds": 9,
+                "video_mode": "edit",
+                "verified_tile_id": "tile-0123456789abcdef-1",
+            }
+            staged_frac = self.root / "staged_frac_edit.mp4"
+            frac_pending = {"attempt_id": "att-fin-frac-edit", "capture_sha256": frac_sha, "name": "720p 原始尺寸"}
+            self.driver._save_private_json(self.driver._pending_video_path, frac_pending)
+            self.driver._finish_editor_video(
+                frac_pending,
+                frac_meta,
+                frac_mp4,
+                staged_frac,
+            )
+            self.assertTrue(staged_frac.is_file())
+
+            # edit 偏差 350ms (>250ms) 及音频拖尾导致容器偏出 >250ms 均拒收；老 edit 记录无 source_duration_ms 同样严守 ±250ms
+            edit_350_mp4 = _make_mp4(self.root / "edit_9808.mp4", duration_s=9.808, height=720, fps=25)
+            with self.assertRaises(ui.MediaValidationError):
+                self.driver._finish_editor_video(
+                    {"attempt_id": "att-fin-edit-350", "capture_sha256": sha256_file(edit_350_mp4), "name": "720p 原始尺寸"},
+                    {
+                        "attempt_id": "att-fin-edit-350",
+                        "duration_seconds": 9,
+                        "source_duration_ms": 9458,
+                        "observed_editor_duration_seconds": 10,
+                        "video_mode": "edit",
+                        "verified_tile_id": "tile-0123456789abcdef-1",
+                    },
+                    edit_350_mp4,
+                    self.root / "staged_edit_350.mp4",
+                )
+            edit_cont_skew = self.root / "edit_cont_skew.mp4"
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=navy:s=1280x720:r=24:d=9.458333",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=9.85",
+                    "-map", "0:v", "-map", "1:a",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    str(edit_cont_skew),
+                ],
+                check=True,
+            )
+            with self.assertRaises(ui.MediaValidationError):
+                self.driver._finish_editor_video(
+                    {"attempt_id": "att-fin-edit-skew", "capture_sha256": sha256_file(edit_cont_skew), "name": "720p 原始尺寸"},
+                    {
+                        "attempt_id": "att-fin-edit-skew",
+                        "duration_seconds": 9,
+                        "source_duration_ms": 9458,
+                        "observed_editor_duration_seconds": 10,
+                        "video_mode": "edit",
+                        "verified_tile_id": "tile-0123456789abcdef-1",
+                    },
+                    edit_cont_skew,
+                    self.root / "staged_edit_skew.mp4",
+                )
+            legacy_edit_350 = _make_mp4(self.root / "legacy_edit_1036.mp4", duration_s=10.36, height=720, fps=25)
+            with self.assertRaises(ui.MediaValidationError):
+                self.driver._finish_editor_video(
+                    {"attempt_id": "att-fin-leg-350", "capture_sha256": sha256_file(legacy_edit_350), "name": "720p 原始尺寸"},
+                    {
+                        "attempt_id": "att-fin-leg-350",
+                        "duration_seconds": 10,
+                        "video_mode": "edit",
+                        "verified_tile_id": "tile-0123456789abcdef-1",
+                    },
+                    legacy_edit_350,
+                    self.root / "staged_leg_350.mp4",
+                )
+
+            # extend 画面与容器偏差 >250ms（画面 22s / 容器 22.5s）或仅音频拉长（画面 15s / 容器 16s）或容器超 30250ms 均拒收
+            for bad_ext_name, v_dur, a_dur, obs_s in (
+                ("ext_skew_500ms", 22.0, 22.5, 22),
+                ("ext_audio_only", 15.0, 16.0, 16),
+                ("ext_cont_over_30250", 30.1, 30.4, 30),
+            ):
+                with self.subTest(bad_ext_track=bad_ext_name):
+                    bad_ext_mp4 = self.root / f"{bad_ext_name}.mp4"
+                    subprocess.run(
+                        [
+                            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                            "-f", "lavfi", "-i", f"color=c=navy:s=1280x720:r=10:d={v_dur}",
+                            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={a_dur}",
+                            "-map", "0:v", "-map", "1:a",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                            str(bad_ext_mp4),
+                        ],
+                        check=True,
+                    )
+                    with self.assertRaises(ui.MediaValidationError):
+                        self.driver._finish_editor_video(
+                            {"attempt_id": f"att-{bad_ext_name}", "capture_sha256": sha256_file(bad_ext_mp4), "name": "720p 原始尺寸"},
+                            {**base_meta, "attempt_id": f"att-{bad_ext_name}", "observed_editor_duration_seconds": obs_s},
+                            bad_ext_mp4,
+                            self.root / f"staged_{bad_ext_name}.mp4",
+                        )
+
+        # 3) 普通文生/图生模式保持 15s / 旧 8s 严格边界：10s 不得放行普通 hdMaxCredits，真实 AT-SPI helper 亦拒认普通模式 10s
+        self.assertIsNone(ui._parse_hd_max_credits(0, duration_seconds=10, allow_edit_duration=False))
+        self.assertEqual(ui._parse_hd_max_credits(0, duration_seconds=8, allow_edit_duration=False), 0)
+        self.assertEqual(ui._parse_hd_max_credits(5, duration_seconds=15, allow_edit_duration=False), 5)
+        self.assertIsNone(ui._parse_hd_max_credits(1, duration_seconds=8, allow_edit_duration=False))
+        self.assertIsNone(ui._parse_hd_max_credits(6, duration_seconds=15, allow_edit_duration=False))
+
+        normal_desktop = _FakeAtspiDesktop(
+            address_url="https://flow.google.com/project/pnorm/edit/a10",
+            duration_str="00:10:00",
+            with_file_dialog=False,
+        )
+        normal_desktop._menu_items = [
+            normal_desktop._node("menu item", "720p 原始尺寸", text="720p 原始尺寸"),
+            normal_desktop._node("menu item", "1080p 已高清重塑", text="1080p 已高清重塑"),
+        ]
+        normal_desktop._rebuild()
+        _, norm_snap = normal_desktop.run("snapshot")
+        norm_idx = next(c["index"] for c in norm_snap["controls"] if c.get("in_menu") and "1080p" in c.get("name", ""))
+        norm_pol = json.dumps(
+            {"hd_max_credits": 0, "model_id": "omni-flash-1.2", "duration_seconds": 10},
+            separators=(",", ":"),
+        )
+        _, r_norm = normal_desktop.run(
+            "act", str(norm_idx), "click", "menu item", "1080p 已高清重塑", "flow.google.com/project/pnorm/edit/a10", "10", norm_pol
+        )
+        self.assertFalse(r_norm["do_action"])
+        self.assertIs(r_norm["action_attempted"], False)
+        self.assertEqual(normal_desktop.action_log, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

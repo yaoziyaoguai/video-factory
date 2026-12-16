@@ -21,7 +21,8 @@ Strict architectural invariants:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+import contextlib
 import hashlib
 import inspect
 import json
@@ -47,6 +48,8 @@ from scripts.flow_browser_contract import (  # noqa: E402
     CHANNEL_TO_UNIT,
     FLOW_MUSIC_MODEL_IDS,
     FLOW_VIDEO_MODEL_IDS,
+    MAX_EXTENDED_VIDEO_DURATION_MS,
+    MAX_SOURCE_VIDEO_DURATION_MS,
     OPAQUE_ID_RE,
     VALID_VIDEO_DOWNLOAD_OPTIONS,
     FlowUiDriver,
@@ -57,6 +60,8 @@ from scripts.flow_browser_contract import (  # noqa: E402
     UiQuoteResult,
     UiSubmitRequest,
     UiTaskResult,
+    normalize_flow_video_media_parameters,
+    source_video_request_duration_seconds,
 )
 from scripts.flow_browser_p0 import (  # noqa: E402
     DEFAULT_PROFILE,
@@ -548,10 +553,13 @@ def _video_duration_slider(controls: list[dict], output_count: int) -> dict | No
     return slider
 
 
-def _parse_hd_max_credits(value: Any, *, duration_seconds: Any) -> int | None:
+def _parse_hd_max_credits(value: Any, *, duration_seconds: Any, allow_edit_duration: bool = False) -> int | None:
     if isinstance(duration_seconds, bool) or not isinstance(duration_seconds, int):
         return None
-    max_allowed = _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(duration_seconds)
+    if allow_edit_duration and 1 <= duration_seconds <= 15:
+        max_allowed: int | None = max(0, duration_seconds - 10)
+    else:
+        max_allowed = _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(duration_seconds)
     if max_allowed is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
@@ -561,13 +569,80 @@ def _parse_hd_max_credits(value: Any, *, duration_seconds: Any) -> int | None:
     return value
 
 
-def _expected_flow_video_hd_credits(model_id: str | None, duration_seconds: int | None) -> int | None:
+def _resolve_video_download_budget(
+    *,
+    hd_max_credits: int | None,
+    duration_seconds: int | None,
+    allow_edit_duration: bool = False,
+    video_mode: str | None = None,
+    source_duration_seconds: int | None = None,
+) -> tuple[int | None, int | None, bool]:
+    """Return (duration_hd_cap, hd_budget, valid_duration_context).
+
+    Unifies normal (8/15s), source-video edit (1..15s), and source-video extend
+    (source 1..15s, output > source and <= 30s) across driver selection and AT-SPI helper verification.
+    """
+    if isinstance(duration_seconds, bool) or not isinstance(duration_seconds, int):
+        return None, None, False
+    if video_mode is not None and video_mode not in ("edit", "extend"):
+        return None, None, False
+
+    if video_mode == "extend":
+        if (
+            isinstance(source_duration_seconds, bool)
+            or not isinstance(source_duration_seconds, int)
+            or not (1 <= source_duration_seconds <= 15)
+            or not (source_duration_seconds < duration_seconds <= 30)
+        ):
+            return None, None, False
+        duration_hd_cap: int | None = max(0, source_duration_seconds - 10)
+    elif video_mode == "edit" or allow_edit_duration:
+        if not (1 <= duration_seconds <= 15):
+            return None, None, False
+        if source_duration_seconds is not None:
+            if (
+                isinstance(source_duration_seconds, bool)
+                or not isinstance(source_duration_seconds, int)
+                or not (1 <= source_duration_seconds <= 15)
+                or abs(duration_seconds - source_duration_seconds) > 1
+            ):
+                return None, None, False
+            auth_dur = source_duration_seconds
+        else:
+            auth_dur = duration_seconds
+        duration_hd_cap = max(0, auth_dur - 10)
+    else:
+        if source_duration_seconds is not None and source_duration_seconds != duration_seconds:
+            return None, None, False
+        duration_hd_cap = _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(duration_seconds)
+        if duration_hd_cap is None:
+            return None, None, False
+
+    if hd_max_credits is None:
+        return duration_hd_cap, None, True
+    if isinstance(hd_max_credits, bool) or not isinstance(hd_max_credits, int):
+        return duration_hd_cap, None, False
+    if hd_max_credits < 0 or hd_max_credits > duration_hd_cap:
+        return duration_hd_cap, None, False
+    return duration_hd_cap, hd_max_credits, True
+
+
+def _expected_flow_video_hd_credits(
+    model_id: str | None,
+    duration_seconds: int | None,
+    *,
+    allow_edit_duration: bool = False,
+    video_mode: str | None = None,
+) -> int | None:
+    # 延伸视频（尤其 16..30s）绝不凭估算猜测无标价 1080p 费用；仅明码标价或明示 0 点/免费/已含时可选 1080p。
+    if video_mode == "extend":
+        return None
     if (
         not isinstance(model_id, str)
         or model_id not in _FLOW_VIDEO_HD_INCLUDED_SECONDS
         or isinstance(duration_seconds, bool)
         or not isinstance(duration_seconds, int)
-        or duration_seconds not in (8, 15)
+        or (not (1 <= duration_seconds <= 15) if (allow_edit_duration or video_mode == "edit") else duration_seconds not in (8, 15))
     ):
         return None
     included = _FLOW_VIDEO_HD_INCLUDED_SECONDS[model_id]
@@ -657,27 +732,25 @@ def _video_download_options(
     duration_seconds: int | None = None,
     available_balance: int | float | None = None,
     native_720p_only: bool = False,
+    allow_edit_duration: bool = False,
+    video_mode: str | None = None,
+    source_duration_seconds: int | None = None,
 ) -> tuple[dict | None, bool]:
     # 只查当前选项自己的完整说明和子树。4K 兄弟项的费用不属于 1080p 或原片；
     # 免费/0点/已含 1080p 始终优先；显式授权 hd_max_credits 时按“页面明确正价优先于估算”与可见余额放行 1080p_credits；
     # 货币/购买/冲突/不明子树/超预算/超余额或未授权均跳过并安全回退原生 720p；
     # native_720p_only=True 专用于高清长时间无回传后的一次性免单原片兜底，绝不触碰任何 1080p/4K/收费项。
-    duration_hd_cap = (
-        _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(duration_seconds)
-        if isinstance(duration_seconds, int) and not isinstance(duration_seconds, bool)
-        else None
-    )
-    hd_budget = (
-        hd_max_credits
-        if (
-            not native_720p_only
-            and duration_hd_cap is not None
-            and isinstance(hd_max_credits, int)
-            and not isinstance(hd_max_credits, bool)
-            and 0 <= hd_max_credits <= duration_hd_cap
+    if duration_seconds is not None or video_mode is not None or source_duration_seconds is not None:
+        _duration_hd_cap, resolved_budget, dur_ok = _resolve_video_download_budget(
+            hd_max_credits=None if native_720p_only else hd_max_credits,
+            duration_seconds=duration_seconds,
+            allow_edit_duration=allow_edit_duration,
+            video_mode=video_mode,
+            source_duration_seconds=source_duration_seconds,
         )
-        else None
-    )
+        hd_budget = resolved_budget if (dur_ok and not native_720p_only) else None
+    else:
+        hd_budget = None
     balance_cap = (
         available_balance
         if isinstance(available_balance, (int, float))
@@ -837,12 +910,27 @@ def _video_download_options(
                 pricing, option_code = "explicit_credits", "1080p_credits"
                 expected_hd_credits = page_credits
             else:
-                # 裸标准项：禁止 extra 子树夹带任何未验证的隐藏价格或免费文案；仅限已知型号与时长 + 明确授权。
+                # 裸标准项：禁止 extra 子树夹带任何未验证的隐藏价格或免费文案；仅限已知型号与时长 + 明确授权（extend 绝不估算）。
                 if extra_tokens:
                     continue
                 if hd_budget is None:
                     continue
-                estimated = _expected_flow_video_hd_credits(model_id, duration_seconds)
+                est_duration = (
+                    max(duration_seconds, source_duration_seconds)
+                    if (
+                        isinstance(duration_seconds, int)
+                        and not isinstance(duration_seconds, bool)
+                        and isinstance(source_duration_seconds, int)
+                        and not isinstance(source_duration_seconds, bool)
+                    )
+                    else duration_seconds
+                )
+                estimated = _expected_flow_video_hd_credits(
+                    model_id,
+                    est_duration,
+                    allow_edit_duration=allow_edit_duration,
+                    video_mode=video_mode,
+                )
                 if estimated is None or estimated > hd_budget:
                     continue
                 if balance_cap is not None and estimated > balance_cap:
@@ -910,6 +998,7 @@ _RECEIPT_FEE_HINT = re.compile(""" + repr(_RECEIPT_FEE_HINT.pattern) + r""", re.
 """ + inspect.getsource(_settings_trigger_index) + r"""
 """ + inspect.getsource(_is_direct_video_command_popover) + r"""
 """ + inspect.getsource(_video_duration_slider) + r"""
+""" + inspect.getsource(_resolve_video_download_budget) + r"""
 """ + inspect.getsource(_expected_flow_video_hd_credits) + r"""
 """ + inspect.getsource(_classify_download_token) + r"""
 """ + inspect.getsource(_classify_download_proof) + r"""
@@ -1038,16 +1127,125 @@ def find_chromium_frames():
                 frames.append(win)
     return frames
 
+def _is_file_dialog_window(win):
+    try:
+        role = win.getRoleName()
+    except Exception:
+        role = ""
+    try:
+        title = (win.name or "").strip().lower()
+    except Exception:
+        title = ""
+    if role == "file chooser":
+        return True
+    if role == "dialog" and any(k in title for k in ("open", "file", "upload", "choose", "select", "打开", "选择", "上传")):
+        return True
+    if role != "frame" and any(k in title for k in ("open file", "open files", "select file", "file upload", "打开文件", "选择文件")):
+        return True
+    return False
+
+def find_file_dialog_windows(frames):
+    dialogs = [w for w in frames if _is_file_dialog_window(w)]
+    if dialogs:
+        return dialogs
+    desktop = pyatspi.Registry.getDesktop(0)
+    for i in range(desktop.childCount):
+        try:
+            app = desktop.getChildAtIndex(i)
+            if app is None:
+                continue
+            app_name = (app.name or "").lower()
+            if not any(k in app_name for k in ("portal", "zenity", "gtk", "file")):
+                continue
+            for j in range(app.childCount):
+                win = app.getChildAtIndex(j)
+                if win is not None and _is_file_dialog_window(win):
+                    dialogs.append(win)
+        except Exception:
+            continue
+    return dialogs
+
 def select_target_frame():
     frames = find_chromium_frames()
     if not frames:
         return None, []
-    target = frames[0]
-    for win in frames:
+    browser_frames = [w for w in frames if not _is_file_dialog_window(w)]
+    pool = browser_frames or frames
+    target = pool[0]
+    for win in pool:
         if "active" in node_states(win):
             target = win
             break
     return target, frames
+
+def _collect_file_dialog_controls(dialog):
+    entries, open_btns, cancel_btns, errors = [], [], [], []
+    live_entries, live_open, live_cancel = [], [], []
+
+    def scan(node, depth):
+        if node is None or depth > 18:
+            return
+        try:
+            role = node.getRoleName()
+        except Exception:
+            return
+        try:
+            name = (node.name or "").strip()
+        except Exception:
+            name = ""
+        states = node_states(node)
+        n_low = name.lower()
+        if role in ("entry", "text") and "editable" in states and "enabled" in states and "showing" in states:
+            txt = node_text(node, full=True).strip()
+            is_search = any(k in n_low for k in ("search", "搜索", "filter", "筛选"))
+            is_loc = (not is_search) and (
+                any(k in n_low for k in ("location", "位置", "file name", "文件名", "name", "路径", "path"))
+                or not n_low
+            )
+            if not is_search:
+                entries.append({
+                    "index": len(entries),
+                    "name": name,
+                    "text": txt,
+                    "states": states,
+                    "bbox": node_bbox(node),
+                    "is_location": is_loc,
+                })
+                live_entries.append(node)
+        elif role in ("push button", "button") and "enabled" in states and "showing" in states:
+            txt = node_text(node).strip()
+            lbl = (name or txt).strip().lower()
+            if lbl in ("open", "打开", "choose", "选择", "select", "ok", "确定"):
+                open_btns.append({"index": len(open_btns), "name": name or txt, "bbox": node_bbox(node)})
+                live_open.append(node)
+            elif lbl in ("cancel", "取消", "close", "关闭"):
+                cancel_btns.append({"index": len(cancel_btns), "name": name or txt, "bbox": node_bbox(node)})
+                live_cancel.append(node)
+        elif role in ("alert", "label", "static") and "showing" in states:
+            txt = (name or node_text(node)).strip()
+            if txt and any(k in txt.lower() for k in ("not found", "does not exist", "cannot", "permission", "找不到", "不存在", "无法打开")):
+                errors.append(txt[:200])
+        try:
+            count = min(node.childCount, 120)
+        except Exception:
+            count = 0
+        for i in range(count):
+            try:
+                child = node.getChildAtIndex(i)
+            except Exception:
+                continue
+            scan(child, depth + 1)
+
+    scan(dialog, 0)
+    return {
+        "title": (dialog.name or "").strip(),
+        "role": dialog.getRoleName(),
+        "bbox": node_bbox(dialog),
+        "location_entries": entries,
+        "open_buttons": open_btns,
+        "cancel_buttons": cancel_btns,
+        "error_texts": errors,
+    }, live_entries, live_open, live_cancel
 
 def extract_card_id(name, desc, attrs, texts):
     for key in ("id", "data-task-id", "data-receipt-id"):
@@ -1494,7 +1692,7 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                 and address_holder["player_video_count"] > player_videos_before
                 and "editor-area" in attrs.get("class", "").split()
                 and (timeline := re.fullmatch(
-                    r"(?:当前时间[：:]\s*\d{2}:\d{2}:\d{2}\s+总时长[：:]|Current time:\s*\d{2}:\d{2}:\d{2}\s+Total duration:)\s*00:(08|15):00",
+                    r"(?:当前时间[：:]\s*\d{2}:\d{2}:\d{2}\s+总时长[：:]|Current time:\s*\d{2}:\d{2}:\d{2}\s+Total duration:)\s*00:(0[1-9]|[12][0-9]|30):00",
                     joined, re.I,
                 ))):
             address_holder["player_durations"].append(int(timeline[1]))
@@ -1685,11 +1883,11 @@ def collect(live_controls=None):
     target, frames = select_target_frame()
     if target is None:
         return None
-    # 同时记录是否存在打开的文件选择对话框窗口（用于首尾帧/参考图本地文件选择）
+    # 同时记录是否存在打开的文件选择对话框窗口（用于首尾帧/参考图/源视频本地文件选择）
     dialog_titles = [
-        (w.name or "").strip()
-        for w in frames
-        if w is not target and any(k in (w.name or "").lower() for k in ("open", "file", "upload", "打开", "选择"))
+        ((w.name or "").strip() or w.getRoleName())
+        for w in find_file_dialog_windows(frames)
+        if w is not target
     ]
     texts, texts_set, controls, cards = [], set(), [], []
     holder = {"url": "", "doc_title": "", "has_doc": False, "doc_busy": False, "addr_found": False, "addr_bbox": [0, 0, 0, 0]}
@@ -1791,6 +1989,83 @@ def match_channel_tab_rank(channel, title):
 
 def main():
     cmd = sys.argv[1]
+    if cmd == "inspect_file_dialog":
+        frames = find_chromium_frames()
+        dialogs = find_file_dialog_windows(frames)
+        if not dialogs:
+            print(json.dumps({"ok": True, "found": False}))
+            return 0
+        dlg = next((d for d in dialogs if "active" in node_states(d)), dialogs[0])
+        info, _, _, _ = _collect_file_dialog_controls(dlg)
+        info["ok"] = True
+        info["found"] = True
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+    if cmd == "file_dialog_act":
+        op = sys.argv[2] if len(sys.argv) >= 3 else ""
+        frames = find_chromium_frames()
+        dialogs = find_file_dialog_windows(frames)
+        if not dialogs:
+            print(json.dumps({"ok": True, "found": False}))
+            return 0
+        dlg = next((d for d in dialogs if "active" in node_states(d)), dialogs[0])
+        info, live_entries, live_open, live_cancel = _collect_file_dialog_controls(dlg)
+        if op == "set_path":
+            want_path = sys.argv[3] if len(sys.argv) >= 4 else ""
+            chosen_idx = next((e["index"] for e in info["location_entries"] if e.get("is_location")), None)
+            if chosen_idx is None and len(info["location_entries"]) == 1:
+                chosen_idx = 0
+            if chosen_idx is None or chosen_idx >= len(live_entries):
+                print(json.dumps({"ok": True, "found": True, "has_entry": False}))
+                return 0
+            acc = live_entries[chosen_idx]
+            focused = False
+            try:
+                focused = bool(acc.queryComponent().grabFocus())
+            except Exception:
+                focused = False
+            set_ok = False
+            try:
+                ed = acc.queryEditableText()
+                set_ok = bool(ed.setTextContents(want_path))
+            except Exception:
+                set_ok = False
+            readback = node_text(acc, full=True).strip()
+            print(json.dumps({
+                "ok": True, "found": True, "has_entry": True,
+                "focused": focused, "set_text": set_ok, "text": readback, "bbox": node_bbox(acc),
+            }, ensure_ascii=False))
+            return 0
+        if op == "confirm":
+            if len(live_open) != 1:
+                print(json.dumps({"ok": True, "found": True, "do_action": False, "open_count": len(live_open)}))
+                return 0
+            acc = live_open[0]
+            acted = False
+            try:
+                act = acc.queryAction()
+                if act.nActions > 0:
+                    acted = bool(act.doAction(0))
+            except Exception:
+                acted = False
+            print(json.dumps({"ok": True, "found": True, "do_action": acted, "bbox": node_bbox(acc)}))
+            return 0
+        if op == "cancel":
+            if not live_cancel:
+                print(json.dumps({"ok": True, "found": True, "do_action": False}))
+                return 0
+            acc = live_cancel[0]
+            acted = False
+            try:
+                act = acc.queryAction()
+                if act.nActions > 0:
+                    acted = bool(act.doAction(0))
+            except Exception:
+                acted = False
+            print(json.dumps({"ok": True, "found": True, "do_action": acted, "bbox": node_bbox(acc)}))
+            return 0
+        print(json.dumps({"ok": False, "reason": "BAD_FILE_DIALOG_OP"}))
+        return 1
     if cmd == "snapshot":
         snap = collect()
         if snap is None:
@@ -2042,10 +2317,38 @@ def main():
                     "download_option",
                     "expected_credits",
                     "native_720p_only",
+                    "allow_edit_duration",
+                    "video_mode",
+                    "source_duration_seconds",
                 }
                 if not isinstance(raw_policy, dict) or not set(raw_policy.keys()).issubset(allowed_keys):
                     policy_valid = False
                 else:
+                    raw_allow_edit = raw_policy.get("allow_edit_duration")
+                    allow_edit_dur = False
+                    if raw_allow_edit is not None:
+                        if not isinstance(raw_allow_edit, bool):
+                            policy_valid = False
+                        else:
+                            allow_edit_dur = raw_allow_edit
+                            if allow_edit_dur:
+                                hd_policy["allow_edit_duration"] = True
+                    raw_video_mode = raw_policy.get("video_mode")
+                    pol_video_mode = None
+                    if raw_video_mode is not None:
+                        if not isinstance(raw_video_mode, str) or raw_video_mode not in ("edit", "extend"):
+                            policy_valid = False
+                        else:
+                            pol_video_mode = raw_video_mode
+                            hd_policy["video_mode"] = pol_video_mode
+                    raw_src_dur = raw_policy.get("source_duration_seconds")
+                    pol_src_dur = None
+                    if raw_src_dur is not None:
+                        if isinstance(raw_src_dur, bool) or not isinstance(raw_src_dur, int) or not (1 <= raw_src_dur <= 15):
+                            policy_valid = False
+                        else:
+                            pol_src_dur = raw_src_dur
+                            hd_policy["source_duration_seconds"] = pol_src_dur
                     raw_dur = raw_policy.get("duration_seconds")
                     if raw_dur is not None:
                         if isinstance(raw_dur, bool) or not isinstance(raw_dur, int) or str(raw_dur) != sys.argv[7] or page.get("video_duration_seconds") != raw_dur:
@@ -2054,19 +2357,21 @@ def main():
                             hd_policy["duration_seconds"] = raw_dur
                     elif page.get("video_duration_seconds") is not None and str(page.get("video_duration_seconds")) == sys.argv[7]:
                         hd_policy["duration_seconds"] = page["video_duration_seconds"]
-                    duration_hd_cap = _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(hd_policy.get("duration_seconds"))
+                    pol_dur = hd_policy.get("duration_seconds")
+                    if "hd_max_credits" in raw_policy and raw_policy.get("hd_max_credits") is None:
+                        policy_valid = False
                     raw_budget = raw_policy.get("hd_max_credits")
-                    if raw_budget is not None:
-                        if (
-                            duration_hd_cap is None
-                            or isinstance(raw_budget, bool)
-                            or not isinstance(raw_budget, int)
-                            or raw_budget < 0
-                            or raw_budget > duration_hd_cap
-                        ):
-                            policy_valid = False
-                        else:
-                            hd_policy["hd_max_credits"] = raw_budget
+                    duration_hd_cap, resolved_budget, dur_ok = _resolve_video_download_budget(
+                        hd_max_credits=raw_budget,
+                        duration_seconds=pol_dur,
+                        allow_edit_duration=allow_edit_dur,
+                        video_mode=pol_video_mode,
+                        source_duration_seconds=pol_src_dur,
+                    )
+                    if not dur_ok:
+                        policy_valid = False
+                    elif resolved_budget is not None:
+                        hd_policy["hd_max_credits"] = resolved_budget
                     raw_model = raw_policy.get("model_id")
                     if raw_model is not None:
                         if not isinstance(raw_model, str) or not raw_model.strip():
@@ -2096,6 +2401,10 @@ def main():
                             or (
                                 "hd_max_credits" in hd_policy
                                 and raw_exp > hd_policy["hd_max_credits"]
+                            )
+                            or (
+                                raw_exp > 0
+                                and "hd_max_credits" not in hd_policy
                             )
                         ):
                             policy_valid = False
@@ -3604,9 +3913,44 @@ def _project_route(snap: Mapping[str, Any]) -> tuple[str, str | None] | None:
     return (route[1], route[2]) if route else None
 
 
-def _editor_duration_matches(snap: Mapping[str, Any], duration: int) -> bool:
+def _editor_duration_matches(
+    snap: Mapping[str, Any],
+    duration: int,
+    *,
+    allow_edit_duration: bool = False,
+    video_mode: str | None = None,
+    source_duration_ms: int | None = None,
+) -> bool:
     # 老版快照只有八秒布尔证据，不能把缺少证据解释成十五秒。
     observed = snap.get("video_duration_seconds", 8 if snap.get("eight_seconds") is True else None)
+    if isinstance(observed, bool) or not isinstance(observed, int):
+        return False
+    if video_mode == "extend":
+        if isinstance(duration, bool) or not isinstance(duration, int) or not (1 <= duration <= 15):
+            return False
+        min_source_sec = (
+            max(duration, (source_duration_ms + 500) // 1000)
+            if isinstance(source_duration_ms, int)
+            and not isinstance(source_duration_ms, bool)
+            and source_duration_ms > 0
+            else duration
+        )
+        return min_source_sec < observed <= 30
+    if allow_edit_duration or video_mode == "edit":
+        if isinstance(duration, bool) or not isinstance(duration, int) or not (1 <= duration <= 15):
+            return False
+        if not (1 <= observed <= 15):
+            return False
+        if (
+            isinstance(source_duration_ms, int)
+            and not isinstance(source_duration_ms, bool)
+            and 1 <= source_duration_ms <= MAX_SOURCE_VIDEO_DURATION_MS
+        ):
+            # 播放器总时长为整秒显示（截断或四舍五入），非整秒源片允许落在对应整秒读数区间内。
+            lo = max(1, (source_duration_ms - 250) // 1000)
+            hi = min(15, (source_duration_ms + 750) // 1000)
+            return lo <= observed <= hi
+        return observed == duration
     return duration in (8, 15) and observed == duration and not (duration == 15 and snap.get("eight_seconds"))
 
 
@@ -4200,6 +4544,629 @@ def _sanitize_stderr_snippet(raw: str, limit: int = 240) -> str:
     if len(cleaned) > limit:
         return cleaned[:limit] + "..."
     return cleaned
+
+
+# --- 官方可见媒体挂载（参考图 / 首尾帧）与视频编辑器（编辑 / 延伸）控件识别 -------------------
+
+_MEDIA_CONTROL_EXCLUDED_MARKERS: tuple[str, ...] = (
+    "开始生成",
+    "生成视频",
+    "generate",
+    "create",
+    "下载",
+    "download",
+    "删除项目",
+    "delete project",
+    "账号详情",
+    "account",
+    "设置触发器",
+    "settings trigger",
+    "使用新的 flow 智能体",
+    "完成场景编辑",
+    "save snapshot",
+    "保存快照",
+    "隐藏历史记录",
+    "显示历史记录",
+    "hide history",
+    "show history",
+)
+_FRAMES_MODE_MARKERS: tuple[str, ...] = ("首尾帧", "帧转视频", "frames to video", "frames")
+_REFERENCE_MODE_MARKERS: tuple[str, ...] = ("参考图", "素材转视频", "成分转视频", "ingredients to video", "ingredients", "reference images")
+_FIRST_FRAME_TRIGGER_MARKERS: tuple[str, ...] = (
+    "添加首帧", "上传首帧", "选择首帧", "首帧", "起始帧", "开始帧",
+    "add start frame", "upload start frame", "start frame", "first frame", "add first frame",
+)
+_LAST_FRAME_TRIGGER_MARKERS: tuple[str, ...] = (
+    "添加尾帧", "上传尾帧", "选择尾帧", "尾帧", "结束帧", "末帧",
+    "add end frame", "upload end frame", "end frame", "last frame", "add last frame",
+)
+_REFERENCE_TRIGGER_MARKERS: tuple[str, ...] = (
+    "在提示框中添加素材", "添加参考图", "上传参考图", "添加素材", "添加成分", "添加图片", "上传图片", "添加媒体",
+    "add assets to prompt", "add media to prompt", "add ingredients to prompt",
+    "add reference", "upload reference", "add ingredient", "add asset", "add image", "upload image", "add media",
+)
+_UPLOAD_ACTION_MARKERS: tuple[str, ...] = (
+    "从设备上传", "从电脑上传", "上传图片", "上传视频", "上传文件", "上传素材", "上传",
+    "upload from device", "upload from computer", "upload image", "upload video", "upload file", "upload asset", "upload",
+)
+_FIRST_FRAME_REMOVE_MARKERS: tuple[str, ...] = (
+    "移除首帧", "删除首帧", "清除首帧", "替换首帧", "移除起始帧", "移除开始帧",
+    "remove start frame", "remove first frame", "clear start frame", "clear first frame", "replace start frame",
+)
+_LAST_FRAME_REMOVE_MARKERS: tuple[str, ...] = (
+    "移除尾帧", "删除尾帧", "清除尾帧", "替换尾帧", "移除结束帧", "移除末帧",
+    "remove end frame", "remove last frame", "clear end frame", "clear last frame", "replace end frame",
+)
+_REFERENCE_REMOVE_MARKERS: tuple[str, ...] = (
+    "移除参考图", "删除参考图", "移除素材", "移除成分", "移除图片", "移除媒体", "移除附件",
+    "remove reference", "delete reference", "remove ingredient", "remove asset", "remove image", "remove media",
+)
+_UPLOAD_IN_PROGRESS_MARKERS: tuple[str, ...] = (
+    "正在上传", "上传中", "正在处理媒体", "uploading", "processing upload", "uploading media",
+)
+_UPLOAD_ERROR_MARKERS: tuple[str, ...] = (
+    "上传失败", "不支持的文件", "不支持的格式", "文件过大", "无法上传",
+    "upload failed", "failed to upload", "unsupported file", "unsupported format", "file too large", "invalid file",
+)
+_VIDEO_UPLOAD_TRIGGER_MARKERS: tuple[str, ...] = (
+    "上传视频", "导入视频", "在提示框中添加素材", "添加媒体", "添加素材", "上传素材", "上传文件", "上传",
+    "upload video", "import video", "add assets to prompt", "add media to prompt", "add media", "upload media", "upload",
+)
+_VIDEO_EDITOR_CHROME_MARKERS: tuple[str, ...] = (
+    "完成场景编辑", "保存快照", "隐藏历史记录", "显示历史记录", "添加片段", "描述如何编辑此视频",
+    "finish scene editing", "done editing scene", "save snapshot", "hide history", "show history", "add clip",
+    "describe how to edit this video",
+)
+_VIDEO_EDITOR_EDIT_ENTRY_MARKERS: tuple[str, ...] = (
+    "描述如何编辑此视频", "describe how to edit this video", "describe how to edit", "编辑此视频",
+)
+_VIDEO_EDITOR_EDIT_MODE_MARKERS: tuple[str, ...] = (
+    "编辑视频", "编辑片段", "编辑", "edit video", "edit clip", "edit",
+)
+_VIDEO_EDITOR_EXTEND_TRIGGER_MARKERS: tuple[str, ...] = (
+    "添加片段", "延伸此视频", "延伸视频", "延长视频", "延伸", "延长", "扩展视频",
+    "add clip", "add shot", "extend video", "extend scene", "extend clip", "extend",
+)
+_VIDEO_EDITOR_EXTEND_ENTRY_MARKERS: tuple[str, ...] = (
+    "描述如何延伸此视频", "描述下一片段", "描述新片段", "请描述视频内容", "描述如何编辑此视频",
+    "describe how to extend", "describe the next clip", "describe next scene", "describe the video",
+)
+_STAGED_FILENAME_RE = re.compile(r"\b(?:0[0-2]_(?:reference|first_frame|last_frame)_[0-9a-f]{8}|source_(?:edit|extend)_[0-9a-f]{8})\b", re.IGNORECASE)
+_IMAGE_FILENAME_TOKEN_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(?:png|jpe?g|webp)\b", re.IGNORECASE)
+_COMPOSER_SLOT_EXCLUDED_MARKERS: tuple[str, ...] = (
+    *_MEDIA_CONTROL_EXCLUDED_MARKERS,
+    "remove style", "remove lyrics", "移除风格", "移除歌词", "删除风格", "删除歌词",
+    "delete project", "删除项目", "删除视频", "delete video", "delete clip", "删除片段",
+)
+
+
+def _extract_slot_file_tokens(ctrl: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract filename and staged-stem tokens strictly from one composer slot control (never global texts)."""
+    parts: list[str] = []
+    for key in ("name", "text", "description"):
+        val = ctrl.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    children = ctrl.get("children_texts")
+    if isinstance(children, (list, tuple)):
+        for ch in children:
+            if isinstance(ch, str) and ch.strip():
+                parts.append(ch.strip())
+    joined = " ".join(parts)
+    filenames: list[str] = []
+    seen_fn: set[str] = set()
+    for m in _IMAGE_FILENAME_TOKEN_RE.finditer(joined):
+        tok = m.group(0).lower()
+        if tok not in seen_fn:
+            seen_fn.add(tok)
+            filenames.append(tok)
+    stems: list[str] = []
+    seen_st: set[str] = set()
+    for m in _STAGED_FILENAME_RE.finditer(joined):
+        stem = m.group(0).lower()
+        if stem not in seen_st:
+            seen_st.add(stem)
+            stems.append(stem)
+    return tuple(filenames), tuple(stems)
+
+
+def _slot_file_identity_matches(
+    slot: Mapping[str, Any],
+    *,
+    expected_role: str,
+    expected_filename: str | None = None,
+    expected_stem: str | None = None,
+    expected_sha8: str | None = None,
+) -> bool:
+    """Require concrete, non-conflicting file identity on the actual composer slot control."""
+    if slot.get("role") != expected_role:
+        return False
+    filenames = tuple(str(x).lower() for x in (slot.get("filenames") or ()) if isinstance(x, str) and x)
+    stems = tuple(str(x).lower() for x in (slot.get("staged_stems") or ()) if isinstance(x, str) and x)
+    if not filenames and not stems:
+        # 槽位控件没有任何文件名/标识证据，无法证明具体挂入哪个文件，严格拒点。
+        return False
+    if expected_filename is not None or expected_stem is not None:
+        want_name = expected_filename.lower() if expected_filename else None
+        want_stem = expected_stem.lower() if expected_stem else (
+            pathlib.Path(want_name).stem.lower() if want_name else None
+        )
+        matched = False
+        for fn in filenames:
+            fn_stem = pathlib.Path(fn).stem.lower()
+            if (want_name is not None and fn == want_name) or (want_stem is not None and fn_stem == want_stem):
+                matched = True
+            else:
+                return False
+        for st in stems:
+            if want_stem is not None and st == want_stem:
+                matched = True
+            else:
+                return False
+        return matched
+
+    if not expected_sha8:
+        return False
+    sha8 = expected_sha8.lower()
+    role_suffix = f"_{expected_role}_{sha8}"
+    matched = False
+    for fn in filenames:
+        fn_stem = pathlib.Path(fn).stem.lower()
+        if role_suffix in fn_stem or fn_stem == sha8 or fn_stem.endswith(f"_{sha8}"):
+            matched = True
+        else:
+            return False
+    for st in stems:
+        if role_suffix in st:
+            matched = True
+        else:
+            return False
+    return matched
+
+
+def _ctrl_label_low(ctrl: Mapping[str, Any]) -> str:
+    return " ".join(
+        str(ctrl.get(k, "")).strip()
+        for k in ("name", "text", "description")
+        if isinstance(ctrl.get(k), str) and str(ctrl.get(k)).strip()
+    ).lower()
+
+
+def _is_enabled_non_grid_control(ctrl: Mapping[str, Any], roles: tuple[str, ...]) -> bool:
+    if ctrl.get("in_grid") or ctrl.get("role") not in roles:
+        return False
+    states = set(ctrl.get("states", ()))
+    if "enabled" not in states:
+        return False
+    if "showing" in states or "visible" in states:
+        return True
+    return "enabled" in states
+
+
+def _classify_upload_error(texts: list[str], controls: list[Mapping[str, Any]]) -> str | None:
+    combined = [t for t in texts if isinstance(t, str)]
+    combined.extend(_ctrl_label_low(c) for c in controls if not c.get("in_grid"))
+    for raw in combined:
+        low = raw.lower()
+        if any(mk in low for mk in _POLICY_BLOCKED_MARKERS):
+            return "POLICY_BLOCKED"
+        if any(mk in low for mk in _UPLOAD_ERROR_MARKERS):
+            return "INVALID_INPUT"
+    return None
+
+
+def _inspect_composer_media_slots(snap: Mapping[str, Any]) -> dict[str, Any]:
+    """Read concrete AT-SPI evidence strictly from attached composer slot controls.
+
+    Never counts project-grid items (`in_grid=True`), global `snap["texts"]`, popup menu items,
+    or bare upload-list/library `image`/`list item` rows as attached prompt slots.
+    """
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
+    first_slots: list[dict[str, Any]] = []
+    last_slots: list[dict[str, Any]] = []
+    ref_slots: list[dict[str, Any]] = []
+    attached_filenames: list[str] = []
+    seen_files: set[str] = set()
+
+    for ctrl in controls:
+        if ctrl.get("in_grid") or ctrl.get("in_menu"):
+            continue
+        role = ctrl.get("role")
+        if role not in ("button", "push button", "toggle button"):
+            continue
+        states = set(ctrl.get("states", ()))
+        if "enabled" not in states or ({"hidden", "invisible"} & states):
+            continue
+        low = _ctrl_label_low(ctrl)
+        if not low or any(bad in low for bad in _COMPOSER_SLOT_EXCLUDED_MARKERS):
+            continue
+
+        slot_role: str | None = None
+        if any(mk in low for mk in _FIRST_FRAME_REMOVE_MARKERS) and not any(
+            mk in low for mk in _LAST_FRAME_REMOVE_MARKERS
+        ):
+            slot_role = "first_frame"
+        elif any(mk in low for mk in _LAST_FRAME_REMOVE_MARKERS) and not any(
+            mk in low for mk in _FIRST_FRAME_REMOVE_MARKERS
+        ):
+            slot_role = "last_frame"
+        elif any(mk in low for mk in _REFERENCE_REMOVE_MARKERS):
+            slot_role = "reference"
+        if slot_role is None:
+            continue
+
+        filenames, staged_stems = _extract_slot_file_tokens(ctrl)
+        for token in (*filenames, *staged_stems):
+            if token not in seen_files:
+                seen_files.add(token)
+                attached_filenames.append(token)
+        signature = (
+            str(role),
+            " ".join(str(ctrl.get("name") or "").strip().split()).lower(),
+            " ".join(str(ctrl.get("text") or "").strip().split()).lower(),
+            " ".join(str(ctrl.get("description") or "").strip().split()).lower(),
+        )
+        slot_obj: dict[str, Any] = {
+            "role": slot_role,
+            "index": ctrl.get("index"),
+            "signature": signature,
+            "filenames": filenames,
+            "staged_stems": staged_stems,
+            "label_key": f"ctrl:{ctrl.get('index')}:{low[:64]}",
+        }
+        if slot_role == "first_frame":
+            first_slots.append(slot_obj)
+        elif slot_role == "last_frame":
+            last_slots.append(slot_obj)
+        else:
+            ref_slots.append(slot_obj)
+
+    uploading = any(
+        any(mk in t.lower() for mk in _UPLOAD_IN_PROGRESS_MARKERS)
+        for t in texts
+    )
+    upload_error = _classify_upload_error(texts, controls)
+    return {
+        "first_frame_attached": bool(first_slots),
+        "last_frame_attached": bool(last_slots),
+        "first_frame_slots": first_slots,
+        "last_frame_slots": last_slots,
+        "reference_slots": ref_slots,
+        "reference_items": [s["label_key"] for s in ref_slots],
+        "attached_filenames": attached_filenames,
+        "uploading": uploading,
+        "upload_error": upload_error,
+    }
+
+
+def _find_image_mode_control(snap: Mapping[str, Any], mode: str) -> Mapping[str, Any] | None:
+    """Locate explicit Frames (`first_frame`/`last_frame`) or Reference/Ingredients mode selector if present."""
+    markers = _FRAMES_MODE_MARKERS if mode == "frames" else _REFERENCE_MODE_MARKERS
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    matches: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        if not _is_enabled_non_grid_control(ctrl, ("radio button", "toggle button", "page tab", "menu item")):
+            continue
+        low = _ctrl_label_low(ctrl)
+        if any(bad in low for bad in _MEDIA_CONTROL_EXCLUDED_MARKERS):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        if any(name_low == mk or mk in low for mk in markers):
+            matches.append(ctrl)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _find_image_slot_upload_trigger(snap: Mapping[str, Any], role: str) -> Mapping[str, Any] | None:
+    """Locate the unique unambiguous visible composer upload trigger for `first_frame` / `last_frame` / `reference`."""
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    if role == "first_frame":
+        markers = _FIRST_FRAME_TRIGGER_MARKERS
+        forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, *_FIRST_FRAME_REMOVE_MARKERS, *_LAST_FRAME_TRIGGER_MARKERS, "尾帧", "end frame", "last frame")
+    elif role == "last_frame":
+        markers = _LAST_FRAME_TRIGGER_MARKERS
+        forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, *_LAST_FRAME_REMOVE_MARKERS, *_FIRST_FRAME_TRIGGER_MARKERS, "首帧", "start frame", "first frame")
+    elif role == "reference":
+        markers = _REFERENCE_TRIGGER_MARKERS
+        forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, *_REFERENCE_REMOVE_MARKERS, *_FIRST_FRAME_TRIGGER_MARKERS, *_LAST_FRAME_TRIGGER_MARKERS)
+    else:
+        return None
+
+    exact: list[Mapping[str, Any]] = []
+    partial: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        if not _is_enabled_non_grid_control(ctrl, ("button", "push button", "combo box", "toggle button", "menu item")):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        low = _ctrl_label_low(ctrl)
+        if not low or any(bad in low for bad in forbid):
+            continue
+        if name_low in markers:
+            exact.append(ctrl)
+        elif any(mk in low for mk in markers):
+            partial.append(ctrl)
+    if len(exact) == 1:
+        return exact[0]
+    if not exact and len(partial) == 1:
+        return partial[0]
+    return None
+
+
+def _find_upload_popover_action(snap: Mapping[str, Any], *, media_kind: str) -> Mapping[str, Any] | None:
+    """Locate the unique explicit local-file Upload item inside an opened media-picker popup/menu."""
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    preferred = (
+        ("上传视频", "upload video", "从设备上传", "从电脑上传", "upload from device", "upload from computer", "上传文件", "upload file", "上传", "upload")
+        if media_kind == "video"
+        else ("上传图片", "upload image", "从设备上传", "从电脑上传", "upload from device", "upload from computer", "上传文件", "upload file", "上传", "upload")
+    )
+    other_kind_forbid = ("上传图片", "upload image") if media_kind == "video" else ("上传视频", "upload video")
+    forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, *other_kind_forbid)
+    exact: list[Mapping[str, Any]] = []
+    partial: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        if not _is_enabled_non_grid_control(ctrl, ("menu item", "list item", "button", "push button")):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        low = _ctrl_label_low(ctrl)
+        if not low or any(bad in low for bad in forbid):
+            continue
+        if name_low in preferred:
+            exact.append(ctrl)
+        elif any(mk in low for mk in preferred):
+            partial.append(ctrl)
+    if len(exact) == 1:
+        return exact[0]
+    if not exact and len(partial) == 1:
+        return partial[0]
+    return None
+
+
+def _has_image_mode_capability(snap: Mapping[str, Any], image_inputs: list[dict[str, str]]) -> bool:
+    """Check during quote whether the current visible Flow page exposes the requested image slot/mode controls."""
+    roles = [item["role"] for item in image_inputs]
+    if all(r == "reference" for r in roles):
+        return (
+            _find_image_slot_upload_trigger(snap, "reference") is not None
+            or _find_image_mode_control(snap, "reference") is not None
+        )
+    if _find_image_mode_control(snap, "frames") is not None:
+        return True
+    if "last_frame" in roles:
+        return (
+            _find_image_slot_upload_trigger(snap, "first_frame") is not None
+            and _find_image_slot_upload_trigger(snap, "last_frame") is not None
+        )
+    return _find_image_slot_upload_trigger(snap, "first_frame") is not None
+
+
+def _is_verified_video_editor_view(snap: Mapping[str, Any], *, project_id: str | None = None) -> tuple[bool, str | None]:
+    route = _project_route(snap)
+    if route is None:
+        return False, None
+    pid, asset_id = route
+    if project_id is not None and pid != project_id:
+        return False, None
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    texts = [str(t).lower() for t in snap.get("texts", []) if isinstance(t, str)]
+    has_chrome = any(
+        any(mk in _ctrl_label_low(c) for mk in _VIDEO_EDITOR_CHROME_MARKERS)
+        for c in controls
+        if not c.get("in_grid")
+    ) or any(any(mk in t for mk in _VIDEO_EDITOR_CHROME_MARKERS) for t in texts)
+    if asset_id is not None:
+        return True, asset_id
+    return has_chrome, None
+
+
+def _find_video_upload_trigger(snap: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Locate the unique visible upload/add-asset button to import a user MP4 into a Flow project."""
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, "上传图片", "upload image", "移除", "remove")
+    exact: list[Mapping[str, Any]] = []
+    partial: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        if not _is_enabled_non_grid_control(ctrl, ("button", "push button", "combo box", "toggle button", "menu item")):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        low = _ctrl_label_low(ctrl)
+        if not low or any(bad in low for bad in forbid):
+            continue
+        if name_low in _VIDEO_UPLOAD_TRIGGER_MARKERS:
+            exact.append(ctrl)
+        elif any(mk in low for mk in _VIDEO_UPLOAD_TRIGGER_MARKERS):
+            partial.append(ctrl)
+    if len(exact) == 1:
+        return exact[0]
+    if not exact and len(partial) == 1:
+        return partial[0]
+    return None
+
+
+def _matches_uploaded_source_name(text: str, source_filename_stem: str) -> bool:
+    """Return True only when text contains the exact uploaded video filename stem (optionally with .mp4)."""
+    stem = source_filename_stem.strip()
+    if not stem or not isinstance(text, str) or not text.strip():
+        return False
+    pattern = rf"(?<![A-Za-z0-9_.-]){re.escape(stem)}(?:\.mp4)?(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])"
+    return re.search(pattern, text.strip(), re.IGNORECASE) is not None
+
+
+def _card_matches_uploaded_source(
+    card: Mapping[str, Any],
+    controls: Sequence[Mapping[str, Any]],
+    source_filename_stem: str,
+) -> bool:
+    """Check whether a card's own name, texts, or owned controls carry the exact uploaded source filename."""
+    owned_texts: list[str] = []
+    name = card.get("name")
+    if isinstance(name, str) and name.strip():
+        owned_texts.append(name)
+    for t in card.get("texts") or ():
+        if isinstance(t, str) and t.strip():
+            owned_texts.append(t)
+    for ci in card.get("control_indices", ()):
+        if isinstance(ci, int) and 0 <= ci < len(controls):
+            c = controls[ci]
+            for key in ("name", "text", "description"):
+                v = c.get(key)
+                if isinstance(v, str) and v.strip():
+                    owned_texts.append(v)
+    return any(_matches_uploaded_source_name(t, source_filename_stem) for t in owned_texts)
+
+
+def _inspect_uploaded_video_clip_targets(
+    snap: Mapping[str, Any],
+    *,
+    pre_upload_card_ids: set[str],
+    source_filename_stem: str,
+) -> tuple[Mapping[str, Any] | None, bool]:
+    """Locate the unique newly uploaded video clip by exact source filename; returns (target, ambiguous)."""
+    stem = source_filename_stem.strip()
+    if not stem:
+        return None, False
+    cards = [c for c in snap.get("cards", []) if isinstance(c, Mapping)]
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+
+    # 仅认可本次新增且自身标题/文本精确匹配本次源视频文件名的卡片，绝不凭唯一新视频缩略图或“video/视频”兜底选中无关片。
+    matched_cards: list[Mapping[str, Any]] = []
+    for card in cards:
+        cid = str(card.get("card_id") or "")
+        if not cid or cid in pre_upload_card_ids:
+            continue
+        if _card_matches_uploaded_source(card, controls, stem):
+            matched_cards.append(card)
+    if len(matched_cards) > 1:
+        return None, True
+    if len(matched_cards) == 1:
+        card = matched_cards[0]
+        if _valid_bbox(card.get("bbox")):
+            return {"kind": "card_bbox", "card_id": card["card_id"], "bbox": card["bbox"]}, False
+        for ci in card.get("control_indices", ()):
+            if isinstance(ci, int) and 0 <= ci < len(controls):
+                c = controls[ci]
+                if "enabled" in c.get("states", ()):
+                    return {"kind": "control", "card_id": card["card_id"], "control": c}, False
+        return None, False
+
+    # 非网格片段选择项同样必须精确匹配本次源文件名，绝不凭通用「选择片段 / select clip / select video」猜测。
+    forbid = (*_COMPOSER_SLOT_EXCLUDED_MARKERS, "完成场景编辑", "done editing", "保存快照", "save snapshot", "下载", "download")
+    named_clip_ctrls = [
+        c for c in controls
+        if _is_enabled_non_grid_control(c, ("button", "push button", "list item", "toggle button"))
+        and not any(bad in _ctrl_label_low(c) for bad in forbid)
+        and _matches_uploaded_source_name(_ctrl_label_low(c), stem)
+    ]
+    if len(named_clip_ctrls) > 1:
+        return None, True
+    if len(named_clip_ctrls) == 1:
+        return {"kind": "control", "card_id": None, "control": named_clip_ctrls[0]}, False
+    return None, False
+
+
+def _find_uploaded_video_clip_target(
+    snap: Mapping[str, Any],
+    *,
+    pre_upload_card_ids: set[str],
+    source_filename_stem: str,
+) -> Mapping[str, Any] | None:
+    """Locate the newly uploaded video clip to select/enter the visible Flow editor (never random existing clips)."""
+    target, _ambiguous = _inspect_uploaded_video_clip_targets(
+        snap,
+        pre_upload_card_ids=pre_upload_card_ids,
+        source_filename_stem=source_filename_stem,
+    )
+    return target
+
+
+def _verify_editor_bound_to_source_video(
+    snap: Mapping[str, Any],
+    *,
+    project_id: str,
+    source_filename_stem: str,
+    expected_asset_id: str | None = None,
+    excluded_asset_ids: set[str] | None = None,
+) -> tuple[bool, str | None, str]:
+    """Verify the current Flow editor view is bound to THIS uploaded source video (never arbitrary auto-redirect)."""
+    route = _project_route(snap)
+    if route is None or route[0] != project_id or not route[1]:
+        return False, None, "not_editor"
+    asset_id = route[1]
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    has_editor_chrome = any(
+        any(mk in _ctrl_label_low(c) for mk in _VIDEO_EDITOR_CHROME_MARKERS)
+        for c in controls
+        if not c.get("in_grid")
+    )
+    if not has_editor_chrome:
+        return False, asset_id, "not_editor"
+    if excluded_asset_ids and asset_id in excluded_asset_ids:
+        return False, asset_id, "wrong_asset"
+    if expected_asset_id is not None and asset_id != expected_asset_id:
+        return False, asset_id, "wrong_asset"
+    title_entries = [
+        str(c.get("text") or "").strip()
+        for c in controls
+        if not c.get("in_grid")
+        and c.get("role") in ("entry", "text")
+        and str(c.get("name") or "").strip().casefold() in ("可编辑文本", "editable text")
+    ]
+    non_empty_titles = [t for t in title_entries if t]
+    if not non_empty_titles:
+        return False, asset_id, "missing_title"
+    if len(title_entries) != 1 or not _matches_uploaded_source_name(non_empty_titles[0], source_filename_stem):
+        return False, asset_id, "wrong_title"
+    return True, asset_id, "bound"
+
+
+def _find_editor_prompt_entry(snap: Mapping[str, Any], *, video_mode: str) -> Mapping[str, Any] | None:
+    """Locate the exact verified Flow video editor prompt textarea (e.g. '描述如何编辑此视频…')."""
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    markers = _VIDEO_EDITOR_EDIT_ENTRY_MARKERS if video_mode == "edit" else _VIDEO_EDITOR_EXTEND_ENTRY_MARKERS
+    matches: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        if ctrl.get("in_grid") or ctrl.get("role") not in ("entry", "text"):
+            continue
+        states = set(ctrl.get("states", ()))
+        if "editable" not in states or "enabled" not in states or _is_excluded_header_entry(ctrl):
+            continue
+        low = _ctrl_label_low(ctrl)
+        if any(mk in low for mk in markers):
+            matches.append(ctrl)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _find_editor_mode_trigger(snap: Mapping[str, Any], *, video_mode: str) -> Mapping[str, Any] | None:
+    """Locate explicit Edit or Extend/添加片段 trigger inside the visible Flow video editor."""
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    if video_mode == "edit":
+        markers = _VIDEO_EDITOR_EDIT_MODE_MARKERS
+        forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, *_VIDEO_EDITOR_EXTEND_TRIGGER_MARKERS, "完成场景编辑", "done editing")
+    elif video_mode == "extend":
+        markers = _VIDEO_EDITOR_EXTEND_TRIGGER_MARKERS
+        forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, "完成场景编辑", "保存快照", "隐藏历史记录", "显示历史记录")
+        # 「添加片段」明确允许，不放在 forbid 里
+        forbid = tuple(x for x in forbid if x not in ("添加片段", "add clip"))
+    else:
+        return None
+    exact: list[Mapping[str, Any]] = []
+    partial: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        if not _is_enabled_non_grid_control(ctrl, ("button", "push button", "toggle button", "radio button", "page tab", "menu item")):
+            continue
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        low = _ctrl_label_low(ctrl)
+        if not low or any(bad in low for bad in forbid):
+            continue
+        if name_low in markers:
+            exact.append(ctrl)
+        elif any(mk in low for mk in markers):
+            partial.append(ctrl)
+    if len(exact) == 1:
+        return exact[0]
+    if not exact and len(partial) == 1:
+        return partial[0]
+    return None
 
 
 class OfficialFlowUiDriver:
@@ -4813,7 +5780,10 @@ class OfficialFlowUiDriver:
                     and "enabled" in c.get("states", [])
                     and any(
                         kw in f"{c.get('name', '')} {c.get('text', '')} {c.get('description', '')}".strip().lower()
-                        for kw in ("返回按钮", "返回上一页", "go back", "back to project", "返回")
+                        for kw in (
+                            "返回按钮", "返回上一页", "完成场景编辑",
+                            "go back", "back to project", "finish scene editing", "done editing scene", "返回",
+                        )
                     )
                     and not any(
                         bad in f"{c.get('name', '')} {c.get('text', '')} {c.get('description', '')}".strip().lower()
@@ -6838,8 +7808,10 @@ class OfficialFlowUiDriver:
         prompt: str,
         *,
         allow_music_title: str | None = None,
+        resolve_entry: Any = None,
     ) -> dict[str, Any]:
-        self._focus_blank_entry(snap, self._find_prompt_entry, allow_music_title=allow_music_title)
+        entry_resolver = self._find_prompt_entry if resolve_entry is None else resolve_entry
+        self._focus_blank_entry(snap, entry_resolver, allow_music_title=allow_music_title)
         self._paste_text(prompt, not_submitted=True)
         time.sleep(0.15)
         post_paste = self._snapshot(not_submitted=True)
@@ -6925,10 +7897,77 @@ class OfficialFlowUiDriver:
         if any(digest is not None and digest != facts["sha256"] for digest in (captured, recorded)):
             raise MediaValidationError("Unexpected Flow video digest")
         # 容器尾部可能含 AAC 填充，按交付层同一容差核对。下载标签不能证明文件尺寸。
-        if (facts["mime_type"] != content_type or duration not in (8, 15)
-                or not facts.get("width") or not facts.get("height") or not facts.get("duration_ms")
-                or abs(facts["duration_ms"] - duration * 1000) > 250):
+        video_mode = meta.get("video_mode")
+        if (
+            facts["mime_type"] != content_type
+            or not facts.get("width")
+            or not facts.get("height")
+            or not facts.get("duration_ms")
+        ):
             raise MediaValidationError("Unexpected Flow video")
+        measured_short_edge = min(int(facts["width"]), int(facts["height"]))
+        if measured_short_edge < 720:
+            raise MediaValidationError("Unexpected low-resolution Flow video")
+        container_ms = facts.get("duration_ms")
+        raw_video_ms = facts.get("video_duration_ms")
+        has_ffprobe = shutil.which("ffprobe") is not None
+        if video_mode in ("edit", "extend"):
+            if (
+                content_type == "video/mp4"
+                and has_ffprobe
+                and (isinstance(raw_video_ms, bool) or not isinstance(raw_video_ms, int) or raw_video_ms <= 0)
+            ):
+                raise MediaValidationError("Unexpected Flow video duration")
+        video_ms = (
+            raw_video_ms
+            if isinstance(raw_video_ms, int) and not isinstance(raw_video_ms, bool) and raw_video_ms > 0
+            else container_ms
+        )
+        if video_mode == "extend":
+            obs_dur = meta.get("observed_editor_duration_seconds")
+            src_dur_ms = meta.get("source_duration_ms")
+            if isinstance(duration, bool) or not isinstance(duration, int) or not (1 <= duration <= 15):
+                raise MediaValidationError("Unexpected Flow video duration")
+            base_source_ms = (
+                src_dur_ms
+                if isinstance(src_dur_ms, int) and not isinstance(src_dur_ms, bool) and 1 <= src_dur_ms <= MAX_SOURCE_VIDEO_DURATION_MS
+                else duration * 1000
+            )
+            # 与主站 validateFlowVideoOutputDuration 对齐：画面与容器均须严格 > 源视频轨 + 250ms 且 <= 30250ms，彼此偏差 <= 250ms。
+            if (
+                video_ms <= base_source_ms + 250
+                or container_ms <= base_source_ms + 250
+                or video_ms > MAX_EXTENDED_VIDEO_DURATION_MS
+                or container_ms > MAX_EXTENDED_VIDEO_DURATION_MS
+                or abs(container_ms - video_ms) > 250
+            ):
+                raise MediaValidationError("Unexpected Flow video duration")
+            if isinstance(obs_dur, int) and not isinstance(obs_dur, bool):
+                if (
+                    obs_dur <= duration
+                    or abs(video_ms - obs_dur * 1000) > 1_250
+                    or abs(container_ms - obs_dur * 1000) > 1_250
+                ):
+                    raise MediaValidationError("Unexpected Flow video duration")
+        elif video_mode == "edit":
+            obs_dur = meta.get("observed_editor_duration_seconds")
+            src_dur_ms = meta.get("source_duration_ms")
+            if isinstance(duration, bool) or not isinstance(duration, int) or not (1 <= duration <= 15):
+                raise MediaValidationError("Unexpected Flow video duration")
+            base_source_ms = (
+                src_dur_ms
+                if isinstance(src_dur_ms, int) and not isinstance(src_dur_ms, bool) and 1 <= src_dur_ms <= MAX_SOURCE_VIDEO_DURATION_MS
+                else duration * 1000
+            )
+            # 与主站 validateFlowVideoOutputDuration 对齐：编辑成片画面与容器分别对源视频轨 ±250ms（旧记录无源毫秒时按冻结秒数 ±250ms，不减校验）。
+            if abs(video_ms - base_source_ms) > 250 or abs(container_ms - base_source_ms) > 250:
+                raise MediaValidationError("Unexpected Flow video duration")
+            if isinstance(obs_dur, int) and not isinstance(obs_dur, bool):
+                if abs(video_ms - obs_dur * 1000) > 1_250 or abs(container_ms - obs_dur * 1000) > 1_250:
+                    raise MediaValidationError("Unexpected Flow video duration")
+        else:
+            if duration not in (8, 15) or abs(container_ms - duration * 1000) > 250:
+                raise MediaValidationError("Unexpected Flow video")
         if path != staged:
             os.chmod(path, 0o600)
             path.replace(staged)
@@ -6986,6 +8025,22 @@ class OfficialFlowUiDriver:
         else:
             final_opt_record = meta.get("download_option") or opt_record
             final_opt_code = meta.get("download_option_code") or opt_code
+            # 严禁低清文件冒充 1080p：非兜底路径点击了 1080p 选项但实测短边 < 1080 时，按实测诚实降记为 720p_original 并保留原尝试记录。
+            is_claimed_hd = (
+                final_opt_code in ("1080p_credits", "1080p_free", "1080p_zero_credits", "1080p_included")
+                or (isinstance(final_opt_record, Mapping) and final_opt_record.get("tier") == "1080p")
+            )
+            if is_claimed_hd and measured_short_edge < 1080:
+                if meta.get("hd_download_attempt") is None:
+                    meta["hd_download_attempt"] = dict(final_opt_record) if isinstance(final_opt_record, Mapping) else dict(opt_record)
+                meta["hd_delivery_downgraded"] = True
+                final_opt_code = "720p_original"
+                final_opt_record = {
+                    "name": str(final_opt_record.get("name", "")) if isinstance(final_opt_record, Mapping) else str(opt_record["name"]),
+                    "tier": "720p",
+                    "pricing": "native_original",
+                    "code": "720p_original",
+                }
         meta.update(
             staged_media_path=str(staged),
             content_type=content_type,
@@ -7222,7 +8277,13 @@ class OfficialFlowUiDriver:
 
         # 多次等待超时才刷新一次原详情页，仍须核验原成品和任务时长。
         snap = self._snapshot(not_submitted=False)
-        if _project_route(snap) != (project, asset) or not _editor_duration_matches(snap, meta.get("duration_seconds", 8)):
+        if _project_route(snap) != (project, asset) or not _editor_duration_matches(
+            snap,
+            meta.get("duration_seconds", 8),
+            allow_edit_duration=meta.get("video_mode") in ("edit", "extend"),
+            video_mode=meta.get("video_mode"),
+            source_duration_ms=meta.get("source_duration_ms"),
+        ):
             return
         if not _editor_history_matches(snap, prompt) or not _video_receipt_matches(meta, prompt):
             return
@@ -7289,6 +8350,14 @@ class OfficialFlowUiDriver:
         task_id = meta.get("task_id")
         pre_cards = meta.get("pre_click_card_ids")
         duration = meta.get("duration_seconds", 8)
+        video_mode = meta.get("video_mode")
+        is_source_video_task = video_mode in ("edit", "extend")
+        source_duration_ms = meta.get("source_duration_ms")
+        valid_duration = (
+            isinstance(duration, int) and not isinstance(duration, bool) and 1 <= duration <= 15
+            if is_source_video_task
+            else duration in (8, 15)
+        )
         if (
             meta.get("submitted") is not True
             or meta.get("attempt_id", attempt_id) != attempt_id
@@ -7311,7 +8380,7 @@ class OfficialFlowUiDriver:
             )
             or not verified_prompt.strip()
             or not _video_receipt_matches(meta, verified_prompt)
-            or duration not in (8, 15)
+            or not valid_duration
         ):
             return None
         if self._snapshot_browser_downloads() != before:
@@ -7323,7 +8392,13 @@ class OfficialFlowUiDriver:
         def _page_safe_for_fallback(page: Mapping[str, Any]) -> bool:
             if _project_route(page) != (project, asset):
                 return False
-            if not _editor_duration_matches(page, duration) or not _editor_history_matches(page, verified_prompt):
+            if not _editor_duration_matches(
+                page,
+                duration,
+                allow_edit_duration=is_source_video_task,
+                video_mode=video_mode,
+                source_duration_ms=source_duration_ms,
+            ) or not _editor_history_matches(page, verified_prompt):
                 return False
             if any(_VIDEO_DOWNLOAD_ACTIVE_TEXT_RE.search(t) for t in page.get("texts", []) if isinstance(t, str)):
                 return False
@@ -7368,10 +8443,19 @@ class OfficialFlowUiDriver:
             if fresh_bal is not None:
                 fallback_bal = fresh_bal
 
+        obs_fallback_dur = snap.get("video_duration_seconds")
+        effective_fallback_duration = (
+            obs_fallback_dur
+            if is_source_video_task and isinstance(obs_fallback_dur, int) and not isinstance(obs_fallback_dur, bool)
+            else duration
+        )
         choice, _ = _video_download_options(
             snap.get("controls", []),
-            duration_seconds=duration,
+            duration_seconds=effective_fallback_duration,
             native_720p_only=True,
+            allow_edit_duration=is_source_video_task,
+            video_mode=video_mode,
+            source_duration_seconds=duration if is_source_video_task else None,
         )
         if not choice or choice.get("download_option") != "720p_original" or choice.get("download_pricing") != "native_original":
             return None
@@ -7408,15 +8492,20 @@ class OfficialFlowUiDriver:
             "fallback_from_hd": hd_attempt,
             "fallback_attempted": True,
         }
+        fallback_policy: dict[str, Any] = {
+            "duration_seconds": effective_fallback_duration,
+            "download_option": "720p_original",
+            "native_720p_only": True,
+        }
+        if is_source_video_task:
+            fallback_policy["allow_edit_duration"] = True
+            fallback_policy["video_mode"] = video_mode
+            fallback_policy["source_duration_seconds"] = duration
         fallback_choice: dict[str, Any] = {
             **choice,
             "verified_editor": editor,
-            "duration_seconds": duration,
-            "hd_download_policy": {
-                "duration_seconds": duration,
-                "download_option": "720p_original",
-                "native_720p_only": True,
-            },
+            "duration_seconds": effective_fallback_duration,
+            "hd_download_policy": fallback_policy,
         }
         # 点击前先原子登记单次兜底标记并转移 pending，确保崩溃/重启后绝不重复点击 720p 或再次点击收费高清。
         meta["hd_fallback_attempted"] = True
@@ -7749,19 +8838,714 @@ class OfficialFlowUiDriver:
         self._save_attempt_meta(attempt_id, meta_record)
         return cid, card
 
+    # --- 原生 GTK 文件选择器驱动与官方可见媒体挂载 / 视频编辑器操作 --------------------------
+
+    def _cleanup_attempt_input_files(self, req: UiSubmitRequest) -> None:
+        """Remove temporary staged input files inside this attempt's controlled `inputs/` dir only."""
+        controlled_inputs = (self._media_root / req.attempt_id / "inputs").resolve(strict=False)
+        candidates: list[pathlib.Path] = [p for _, p in req.image_paths]
+        if req.source_video_path is not None:
+            candidates.append(req.source_video_path)
+        for path in candidates:
+            try:
+                resolved = path.resolve(strict=False)
+                resolved.relative_to(controlled_inputs)
+            except ValueError:
+                continue
+            try:
+                if resolved.is_file() and not resolved.is_symlink():
+                    resolved.unlink(missing_ok=True)
+            except OSError:
+                continue
+        try:
+            if controlled_inputs.is_dir() and not any(controlled_inputs.iterdir()):
+                controlled_inputs.rmdir()
+        except OSError:
+            pass
+
+    def _cancel_open_file_dialog(self, *, not_submitted: bool = True) -> None:
+        """Close any open native GTK file chooser so modal dialogs never stall future attempts."""
+        try:
+            res = self._run_atspi("file_dialog_act", "cancel", not_submitted=not_submitted)
+            if not res.get("found"):
+                return
+            if not res.get("do_action"):
+                self._press_escape(not_submitted=not_submitted)
+        except UiDriverError:
+            return
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            time.sleep(0.12)
+            try:
+                chk = self._run_atspi("inspect_file_dialog", not_submitted=not_submitted)
+            except UiDriverError:
+                return
+            if not chk.get("found"):
+                return
+            self._press_escape(not_submitted=not_submitted)
+
+    def _select_file_in_native_dialog(self, file_path: pathlib.Path, *, timeout_s: float = 8.0) -> None:
+        """Drive Linux GTK3/GTK4 file chooser via AT-SPI2 + X11 and verify exact path before Open."""
+        resolved = file_path.resolve(strict=False)
+        if not resolved.is_file() or resolved.is_symlink():
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+        want_path = str(resolved)
+
+        deadline = time.monotonic() + timeout_s
+        dlg: dict[str, Any] | None = None
+        first = True
+        while True:
+            if not first:
+                time.sleep(0.15)
+            first = False
+            info = self._run_atspi("inspect_file_dialog", not_submitted=True)
+            if info.get("found"):
+                dlg = info
+                break
+            if time.monotonic() >= deadline:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        try:
+            # GTK3 文件选择器默认可能隐藏位置栏，先按 Ctrl+L 显式呼出路径输入框。
+            if not dlg.get("location_entries"):
+                self._press_key("ctrl+l", not_submitted=True)
+                loc_deadline = time.monotonic() + 2.0
+                while time.monotonic() < loc_deadline:
+                    time.sleep(0.12)
+                    info = self._run_atspi("inspect_file_dialog", not_submitted=True)
+                    if not info.get("found"):
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                    if info.get("location_entries"):
+                        dlg = info
+                        break
+            if not dlg.get("location_entries"):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            set_res = self._run_atspi("file_dialog_act", "set_path", want_path, not_submitted=True)
+            if not set_res.get("found") or not set_res.get("has_entry"):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            readback = str(set_res.get("text") or "").strip()
+            if readback != want_path:
+                bbox = set_res.get("bbox")
+                if _valid_bbox(bbox):
+                    self._click_bbox(bbox, not_submitted=True)
+                    time.sleep(0.08)
+                self._press_key("ctrl+a", not_submitted=True)
+                time.sleep(0.05)
+                self._paste_text(want_path, not_submitted=True)
+                time.sleep(0.12)
+                verify_dlg = self._run_atspi("inspect_file_dialog", not_submitted=True)
+                entries = [e for e in verify_dlg.get("location_entries", []) if isinstance(e, Mapping)]
+                matched_entry = next(
+                    (e for e in entries if str(e.get("text") or "").strip() == want_path),
+                    None,
+                )
+                if matched_entry is None:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            confirm_res = self._run_atspi("file_dialog_act", "confirm", not_submitted=True)
+            if not confirm_res.get("found"):
+                return
+            if not confirm_res.get("do_action"):
+                c_bbox = confirm_res.get("bbox")
+                if _valid_bbox(c_bbox):
+                    self._click_bbox(c_bbox, not_submitted=True)
+                else:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            close_deadline = time.monotonic() + 4.0
+            while time.monotonic() < close_deadline:
+                time.sleep(0.15)
+                after = self._run_atspi("inspect_file_dialog", not_submitted=True)
+                if not after.get("found"):
+                    return
+                if after.get("error_texts"):
+                    raise UiDriverError("INVALID_INPUT", not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        except BaseException:
+            self._cancel_open_file_dialog(not_submitted=True)
+            raise
+
+    def _trigger_upload_and_select_file(
+        self,
+        snap: dict[str, Any],
+        trigger_ctrl: Mapping[str, Any],
+        file_path: pathlib.Path,
+        *,
+        media_kind: str,
+    ) -> dict[str, Any]:
+        """Click official slot/upload trigger (1-step dialog OR 2-step menu->Upload) and pick verified local file."""
+        self._click_control(trigger_ctrl, not_submitted=True)
+        deadline = time.monotonic() + 2.5
+        dialog_ready = False
+        popover_clicked = False
+        first = True
+        while True:
+            if not first:
+                time.sleep(0.15)
+            first = False
+            dlg_info = self._run_atspi("inspect_file_dialog", not_submitted=True)
+            if dlg_info.get("found"):
+                dialog_ready = True
+                break
+            cur_snap = self._snapshot(not_submitted=True)
+            check_auth_and_region_gates(cur_snap, not_submitted=True)
+            if cur_snap.get("file_dialogs"):
+                dialog_ready = True
+                break
+            if not popover_clicked:
+                upload_action = _find_upload_popover_action(cur_snap, media_kind=media_kind)
+                if upload_action is not None and upload_action.get("index") != trigger_ctrl.get("index"):
+                    popover_clicked = True
+                    self._click_control(upload_action, not_submitted=True)
+                    deadline = time.monotonic() + 3.0
+                    continue
+            if time.monotonic() >= deadline:
+                break
+        if not dialog_ready:
+            self._press_escape(not_submitted=True)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        self._select_file_in_native_dialog(file_path)
+        return self._snapshot(not_submitted=True)
+
+    def _ensure_image_composer_mode(
+        self, snap: dict[str, Any], image_inputs: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        """Select explicit Frames or Reference/Ingredients mode if the official page exposes a mode switcher."""
+        want_mode = "reference" if all(item["role"] == "reference" for item in image_inputs) else "frames"
+        mode_ctrl = _find_image_mode_control(snap, want_mode)
+        if mode_ctrl is not None and not ({"checked", "selected", "pressed"} & set(mode_ctrl.get("states", ()))):
+            self._click_control(mode_ctrl, not_submitted=True)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                time.sleep(0.15)
+                snap = self._snapshot(not_submitted=True)
+                check_auth_and_region_gates(snap, not_submitted=True)
+                refreshed = _find_image_mode_control(snap, want_mode)
+                if refreshed is None or ({"checked", "selected", "pressed"} & set(refreshed.get("states", ()))):
+                    break
+        if not _has_image_mode_capability(snap, image_inputs):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        return snap
+
+    def _attach_and_verify_images(
+        self,
+        snap: dict[str, Any],
+        *,
+        image_inputs: list[dict[str, str]],
+        image_paths: tuple[tuple[str, pathlib.Path], ...],
+        upload_timeout_s: float = 15.0,
+    ) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        """Attach each verified image to its named Flow slot and require concrete post-selection slot evidence."""
+        if len(image_paths) != len(image_inputs):
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+        for idx, (role, img_path) in enumerate(image_paths):
+            if (
+                role != image_inputs[idx]["role"]
+                or not img_path.is_file()
+                or img_path.is_symlink()
+                or sha256_file(img_path) != image_inputs[idx]["sha256"]
+            ):
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
+        snap = self._ensure_image_composer_mode(snap, image_inputs)
+        initial_slots = _inspect_composer_media_slots(snap)
+        if (
+            initial_slots["first_frame_attached"]
+            or initial_slots["last_frame_attached"]
+            or initial_slots["reference_items"]
+            or initial_slots["uploading"]
+        ):
+            # 严禁在已有遗留附件的脏草稿上继续挂载，防止错图混入或覆盖用户原草稿。
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        evidence: list[dict[str, Any]] = []
+        for idx, (role, img_path) in enumerate(image_paths):
+            before_slots = _inspect_composer_media_slots(snap)
+            trigger = _find_image_slot_upload_trigger(snap, role)
+            if trigger is None:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            snap = self._trigger_upload_and_select_file(snap, trigger, img_path, media_kind="image")
+
+            # 逐槽等待上传结束并核验真实可见槽位占用 + 文件身份对应证据（绝不假设对话框关闭或全局文案即绑定成功）。
+            deadline = time.monotonic() + upload_timeout_s
+            matched_slot: dict[str, Any] | None = None
+            first = True
+            while True:
+                if not first:
+                    time.sleep(0.2)
+                    snap = self._snapshot(not_submitted=True)
+                first = False
+                check_auth_and_region_gates(snap, not_submitted=True)
+                after_slots = _inspect_composer_media_slots(snap)
+                if after_slots["upload_error"] is not None:
+                    raise UiDriverError(after_slots["upload_error"], not_submitted=True)
+                if after_slots["uploading"] or snap.get("file_dialogs"):
+                    if time.monotonic() >= deadline:
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                    continue
+                if role == "first_frame":
+                    if (
+                        len(after_slots["first_frame_slots"]) == 1
+                        and len(before_slots["first_frame_slots"]) == 0
+                        and after_slots["last_frame_slots"] == before_slots["last_frame_slots"]
+                        and after_slots["reference_slots"] == before_slots["reference_slots"]
+                    ):
+                        cand = after_slots["first_frame_slots"][0]
+                        if _slot_file_identity_matches(
+                            cand,
+                            expected_role="first_frame",
+                            expected_filename=img_path.name,
+                            expected_stem=img_path.stem,
+                        ):
+                            matched_slot = cand
+                elif role == "last_frame":
+                    if (
+                        len(after_slots["last_frame_slots"]) == 1
+                        and len(before_slots["last_frame_slots"]) == 0
+                        and after_slots["first_frame_slots"] == before_slots["first_frame_slots"]
+                        and after_slots["reference_slots"] == before_slots["reference_slots"]
+                    ):
+                        cand = after_slots["last_frame_slots"][0]
+                        if _slot_file_identity_matches(
+                            cand,
+                            expected_role="last_frame",
+                            expected_filename=img_path.name,
+                            expected_stem=img_path.stem,
+                        ):
+                            matched_slot = cand
+                elif role == "reference":
+                    if (
+                        len(after_slots["reference_slots"]) == len(before_slots["reference_slots"]) + 1
+                        and after_slots["first_frame_slots"] == before_slots["first_frame_slots"]
+                        and after_slots["last_frame_slots"] == before_slots["last_frame_slots"]
+                    ):
+                        # 逐个复核此前已挂参考图槽位仍在，剩余唯一新增槽位必须与当前文件精确匹配。
+                        remaining = list(after_slots["reference_slots"])
+                        prev_ok = True
+                        for prev in evidence:
+                            hit_idx = next(
+                                (
+                                    ri
+                                    for ri, s in enumerate(remaining)
+                                    if s["signature"] == prev["slot_signature"]
+                                    and _slot_file_identity_matches(
+                                        s,
+                                        expected_role="reference",
+                                        expected_filename=prev["filename"],
+                                        expected_stem=prev["stem"],
+                                    )
+                                ),
+                                None,
+                            )
+                            if hit_idx is None:
+                                prev_ok = False
+                                break
+                            remaining.pop(hit_idx)
+                        if prev_ok and len(remaining) == 1:
+                            cand = remaining[0]
+                            if _slot_file_identity_matches(
+                                cand,
+                                expected_role="reference",
+                                expected_filename=img_path.name,
+                                expected_stem=img_path.stem,
+                            ):
+                                matched_slot = cand
+                if matched_slot is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            evidence.append(
+                {
+                    "role": role,
+                    "sha256": image_inputs[idx]["sha256"],
+                    "filename": img_path.name,
+                    "stem": img_path.stem,
+                    "slot_signature": matched_slot["signature"],
+                }
+            )
+        return snap, evidence
+
+    def _verify_attached_images_ready(
+        self,
+        snap: Mapping[str, Any],
+        image_inputs: list[dict[str, str]],
+        *,
+        expected_evidence: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Final pre-click verification of exact role exclusivity and per-slot file identity (never count-only)."""
+        if snap.get("file_dialogs"):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        slots = _inspect_composer_media_slots(snap)
+        if slots["uploading"]:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        if slots["upload_error"] is not None:
+            raise UiDriverError(slots["upload_error"], not_submitted=True)
+
+        roles = [item["role"] for item in image_inputs]
+        first_slots = list(slots["first_frame_slots"])
+        last_slots = list(slots["last_frame_slots"])
+        ref_slots = list(slots["reference_slots"])
+
+        if all(r == "reference" for r in roles):
+            if first_slots or last_slots or len(ref_slots) != len(roles):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        elif roles == ["first_frame"]:
+            if len(first_slots) != 1 or last_slots or ref_slots:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        elif len(roles) == 2 and set(roles) == {"first_frame", "last_frame"}:
+            if len(first_slots) != 1 or len(last_slots) != 1 or ref_slots:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        else:
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
+        buckets: dict[str, list[dict[str, Any]]] = {
+            "first_frame": first_slots,
+            "last_frame": last_slots,
+            "reference": ref_slots,
+        }
+
+        if expected_evidence is not None:
+            if len(expected_evidence) != len(image_inputs):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            for idx, ev in enumerate(expected_evidence):
+                if ev.get("role") != image_inputs[idx]["role"] or ev.get("sha256") != image_inputs[idx]["sha256"]:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                bucket = buckets[ev["role"]]
+                hit_idx = next(
+                    (
+                        bi
+                        for bi, slot in enumerate(bucket)
+                        if slot["signature"] == ev.get("slot_signature")
+                        and _slot_file_identity_matches(
+                            slot,
+                            expected_role=ev["role"],
+                            expected_filename=ev.get("filename"),
+                            expected_stem=ev.get("stem"),
+                        )
+                    ),
+                    None,
+                )
+                if hit_idx is None:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                bucket.pop(hit_idx)
+        else:
+            for idx, item in enumerate(image_inputs):
+                role = item["role"]
+                sha8 = str(item.get("sha256") or "")[:8].lower()
+                if len(sha8) != 8:
+                    raise UiDriverError("INVALID_INPUT", not_submitted=True)
+                bucket = buckets[role]
+                hit_idx = next(
+                    (
+                        bi
+                        for bi, slot in enumerate(bucket)
+                        if _slot_file_identity_matches(
+                            slot,
+                            expected_role=role,
+                            expected_sha8=sha8,
+                        )
+                    ),
+                    None,
+                )
+                if hit_idx is None:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                bucket.pop(hit_idx)
+
+        if any(buckets.values()):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _upload_source_video_and_prepare_editor(
+        self,
+        snap: dict[str, Any],
+        *,
+        req: UiSubmitRequest,
+        video_mode: str,
+        source_video_sha256: str,
+        expected_tile_id: str | None = None,
+        upload_timeout_s: float = 30.0,
+    ) -> tuple[dict[str, Any], str, str, Mapping[str, Any], dict[str, Any], int | float | None, list[str]]:
+        """Upload authorized source MP4, select uploaded clip into visible editor, choose edit/extend, verify quote."""
+        src = req.source_video_path
+        if src is None or not src.is_file() or src.is_symlink() or sha256_file(src) != source_video_sha256:
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
+        route = _project_route(snap)
+        if route is None:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        project_id, cur_asset_id = route
+        pre_upload_asset_ids: set[str] = {cur_asset_id} if cur_asset_id else set()
+        if cur_asset_id is not None:
+            snap = self._return_from_asset_detail_to_project_grid(snap, project_id=project_id, not_submitted=True)
+            if _project_route(snap) != (project_id, None):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        snap = self._dismiss_flow_feature_tour_overlay(snap, not_submitted=True)
+        snap = self._recover_native_video_project_mode(snap, not_submitted=True)
+        snap = self._switch_new_agent_to_direct_video_mode(snap, not_submitted=True)
+        if _is_global_flow_settings_open(snap):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        pre_upload_checked = _checked_pre_click_card_ids(snap, expected_tile_id, req.prompt)
+        pre_upload_card_ids = {
+            cid for cid in pre_upload_checked if isinstance(cid, str) and cid
+        }
+        pre_cards = [c for c in snap.get("cards", []) if isinstance(c, Mapping)]
+        pre_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        pre_upload_had_same_source_name = any(
+            _card_matches_uploaded_source(c, pre_controls, src.stem) for c in pre_cards
+        )
+        uploaded_card_ids: set[str] = set()
+        upload_trigger = _find_video_upload_trigger(snap)
+        if upload_trigger is None:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        snap = self._trigger_upload_and_select_file(snap, upload_trigger, src, media_kind="video")
+
+        # 等待源视频上传完成并按本次唯一文件名/精确绑定证据定位进入对应编辑页，绝不误点历史或无关片段。
+        deadline = time.monotonic() + upload_timeout_s
+        max_polls = max(3, int(upload_timeout_s / 0.25) + 2)
+        source_asset_id: str | None = None
+        clip_clicked = False
+        mismatched_editor_polls = 0
+        missing_title_editor_polls = 0
+        polls = 0
+        first = True
+        while True:
+            if not first:
+                time.sleep(0.25)
+                snap = self._snapshot(not_submitted=True)
+            first = False
+            polls += 1
+            check_auth_and_region_gates(snap, not_submitted=True)
+            upload_err = _classify_upload_error(
+                [str(t) for t in snap.get("texts", []) if isinstance(t, str)],
+                [c for c in snap.get("controls", []) if isinstance(c, Mapping)],
+            )
+            if upload_err is not None:
+                raise UiDriverError(upload_err, not_submitted=True)
+            bound, asset_id, bind_reason = _verify_editor_bound_to_source_video(
+                snap,
+                project_id=project_id,
+                source_filename_stem=src.stem,
+                excluded_asset_ids=pre_upload_asset_ids,
+            )
+            if bound and asset_id:
+                # 若未点击本次新增卡片而是页面自动跳入编辑器，仅在项目上传前无同名旧卡且编辑器标题精确绑定本次源文件名时放行。
+                if clip_clicked or not pre_upload_had_same_source_name:
+                    source_asset_id = asset_id
+                    break
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if bind_reason in ("wrong_title", "wrong_asset"):
+                mismatched_editor_polls += 1
+                if mismatched_editor_polls >= 2:
+                    if clip_clicked and asset_id is not None:
+                        with contextlib.suppress(UiDriverError):
+                            self._return_from_asset_detail_to_project_grid(snap, project_id=project_id, not_submitted=True)
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            elif bind_reason == "missing_title":
+                missing_title_editor_polls += 1
+                if missing_title_editor_polls >= 12:
+                    if clip_clicked and asset_id is not None:
+                        with contextlib.suppress(UiDriverError):
+                            self._return_from_asset_detail_to_project_grid(snap, project_id=project_id, not_submitted=True)
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            else:
+                mismatched_editor_polls = 0
+                missing_title_editor_polls = 0
+
+            if not clip_clicked and bind_reason == "not_editor":
+                clip_target, ambiguous = _inspect_uploaded_video_clip_targets(
+                    snap,
+                    pre_upload_card_ids=pre_upload_card_ids,
+                    source_filename_stem=src.stem,
+                )
+                if ambiguous:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if clip_target is not None:
+                    if isinstance(clip_target.get("card_id"), str) and clip_target["card_id"]:
+                        uploaded_card_ids.add(clip_target["card_id"])
+                    clip_clicked = True
+                    if clip_target["kind"] == "card_bbox":
+                        self._click_bbox(clip_target["bbox"], not_submitted=True)
+                    else:
+                        self._click_control(clip_target["control"], not_submitted=True)
+                    continue
+            if time.monotonic() >= deadline or polls >= max_polls:
+                cur_route = _project_route(snap)
+                if clip_clicked and cur_route is not None and cur_route[1] is not None:
+                    with contextlib.suppress(UiDriverError):
+                        self._return_from_asset_detail_to_project_grid(snap, project_id=project_id, not_submitted=True)
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        assert source_asset_id is not None
+        pre_click_grid_card_ids = sorted(
+            cid for cid in (pre_upload_card_ids | uploaded_card_ids) if OPAQUE_ID_RE.fullmatch(cid)
+        )
+        if expected_tile_id and any(cid.startswith(expected_tile_id[:-1]) for cid in pre_click_grid_card_ids):
+            raise UiDriverError("CONFLICT", not_submitted=True)
+
+        def _assert_same_bound_editor(cur_snap: Mapping[str, Any]) -> None:
+            still_bound, _, _ = _verify_editor_bound_to_source_video(
+                cur_snap,
+                project_id=project_id,
+                source_filename_stem=src.stem,
+                expected_asset_id=source_asset_id,
+                excluded_asset_ids=pre_upload_asset_ids,
+            )
+            if not still_bound:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        # 确认并切入目标编辑动作：edit 对应「描述如何编辑此视频…」，extend 对应「添加片段」/「延伸」。
+        try:
+            if video_mode == "edit":
+                editor_entry = _find_editor_prompt_entry(snap, video_mode="edit")
+                if editor_entry is None:
+                    edit_trigger = _find_editor_mode_trigger(snap, video_mode="edit")
+                    if edit_trigger is None:
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                    self._click_control(edit_trigger, not_submitted=True)
+                    mode_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < mode_deadline:
+                        time.sleep(0.15)
+                        snap = self._snapshot(not_submitted=True)
+                        editor_entry = _find_editor_prompt_entry(snap, video_mode="edit")
+                        if editor_entry is not None:
+                            break
+                if editor_entry is None:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            else:
+                # video_mode == "extend"：显式定位并点击「添加片段」/「延伸」入口，再核验延伸提示框出现。
+                extend_trigger = _find_editor_mode_trigger(snap, video_mode="extend")
+                if extend_trigger is None:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if not ({"checked", "selected", "pressed"} & set(extend_trigger.get("states", ()))):
+                    self._click_control(extend_trigger, not_submitted=True)
+                    mode_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < mode_deadline:
+                        time.sleep(0.15)
+                        snap = self._snapshot(not_submitted=True)
+                        if _find_editor_prompt_entry(snap, video_mode="extend") is not None:
+                            break
+                if _find_editor_prompt_entry(snap, video_mode="extend") is None:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+            # 在可见编辑器内复核活跃模型、参数与实时积分报价，防止未核价或涨价直接提交。
+            controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+            settings_btn, is_popover_trigger = _find_settings_trigger_button(controls, official_flow_project=True)
+            if _is_settings_popover_open(snap) or (is_popover_trigger and settings_btn is not None):
+                editor_params = dict(req.parameters)
+                if editor_params.get("durationSeconds") not in (8, 15):
+                    editor_params.pop("durationSeconds", None)
+                snap, verified_model_label, is_popover = self._ensure_settings_and_apply_parameters(
+                    snap,
+                    channel=req.channel,
+                    model_id=req.model_id,
+                    parameters=editor_params,
+                    output_count=req.output_count,
+                )
+                try:
+                    live_quote = extract_verifiable_quote(
+                        snap,
+                        channel=req.channel,
+                        model_id=req.model_id,
+                        verified_model_label=verified_model_label,
+                    )
+                finally:
+                    if is_popover:
+                        snap = self._close_settings_popover(snap, not_submitted=True)
+            else:
+                verified_model_label = verify_active_model_in_snapshot(snap, channel=req.channel, model_id=req.model_id)
+                live_quote = extract_verifiable_quote(
+                    snap,
+                    channel=req.channel,
+                    model_id=req.model_id,
+                    verified_model_label=verified_model_label,
+                )
+
+            live_credits = live_quote["credits"]
+            actual_outputs = (
+                live_quote["observed_output_count"]
+                if live_quote["observed_output_count"] is not None
+                else req.output_count
+            )
+            if actual_outputs != req.output_count:
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+            if live_credits is None or req.max_credits is None:
+                raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+            if live_credits > req.max_credits:
+                raise UiDriverError("PRICE_EXCEEDED", not_submitted=True)
+            obs_before = live_quote["observed_balance"]
+            if obs_before is None:
+                obs_before, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
+            if obs_before is not None and obs_before < live_credits:
+                raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+
+            # 填入编辑/延伸指令并复核仍停留在同一源片段编辑器中（严格绑定编辑器提示框与本次源文件名，绝不命中标题「可编辑文本」或串片）。
+            _assert_same_bound_editor(snap)
+
+            def _resolve_editor_entry(cur_snap: Mapping[str, Any]) -> Mapping[str, Any]:
+                entry = _find_editor_prompt_entry(cur_snap, video_mode=video_mode)
+                if entry is None:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                return entry
+
+            target_entry = _resolve_editor_entry(snap)
+            if not _is_editable_entry_verified_blank(target_entry):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            snap = self._enter_prompt(snap, req.prompt, resolve_entry=_resolve_editor_entry)
+            _assert_same_bound_editor(snap)
+            gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=2.5)
+            _assert_same_bound_editor(snap)
+            return snap, project_id, source_asset_id, gen_btn, live_quote, obs_before, pre_click_grid_card_ids
+        except BaseException:
+            # 编辑器内任意提交前失败：尽力关闭弹层并退出回项目网格，防止残留状态污染下一次任务。
+            with contextlib.suppress(UiDriverError):
+                cur = self._snapshot(not_submitted=True)
+                if _is_settings_popover_open(cur):
+                    cur = self._close_settings_popover(cur, not_submitted=True)
+                if _project_route(cur) == (project_id, source_asset_id):
+                    self._return_from_asset_detail_to_project_grid(cur, project_id=project_id, not_submitted=True)
+            raise
+
     # --- FlowUiDriver 4-Method Contract -------------------------------------------------------
 
     def quote(self, req: UiQuoteRequest) -> UiQuoteResult:
         if req.channel not in CHANNEL_TO_UNIT or not (1 <= req.output_count <= 8) or not req.prompt.strip():
             raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
+        image_inputs: list[dict[str, str]] | None = None
+        video_mode: str | None = None
+        source_video_sha256: str | None = None
+        if req.channel == "flow_video":
+            try:
+                image_inputs, video_mode, source_video_sha256 = normalize_flow_video_media_parameters(req.parameters)
+            except ValueError as err:
+                raise UiDriverError("INVALID_INPUT", not_submitted=True) from err
+        elif any(k in req.parameters for k in ("imageInputs", "videoMode", "sourceVideoSha256")):
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
+        if req.channel == "flow_video" and video_mode is not None:
+            raw_q_dur = req.parameters.get("durationSeconds")
+            if isinstance(raw_q_dur, bool) or not isinstance(raw_q_dur, int) or raw_q_dur <= 0:
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+            if raw_q_dur > 15:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
         if "hdMaxCredits" in req.parameters:
             if req.channel != "flow_video":
                 raise UiDriverError("INVALID_INPUT", not_submitted=True)
             req_duration = req.parameters.get("durationSeconds", 8)
-            if _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=req_duration) is None:
+            if _parse_hd_max_credits(
+                req.parameters.get("hdMaxCredits"),
+                duration_seconds=req_duration,
+                allow_edit_duration=video_mode is not None,
+            ) is None:
                 raise UiDriverError("INVALID_INPUT", not_submitted=True)
-        # 核价前同步拦截首尾帧与人物/场景参考图，绝不先按纯文本核价等到提交再失败，更不静默丢图降级。
-        if (
+
+        # 旧版无摘要的裸标记（hasFirstFrame/hasLastFrame/referenceImageCount）仍同步拦截，不接触浏览器。
+        if image_inputs is None and (
             req.parameters.get("hasFirstFrame")
             or req.parameters.get("hasLastFrame")
             or req.parameters.get("referenceImageCount")
@@ -7771,11 +9555,32 @@ class OfficialFlowUiDriver:
         snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=True)
         if req.channel == "flow_music" and _is_flow_music_official_side_chat_view(snap):
             return self._quote_flow_music_side_chat(req, snap)
+
+        quote_params = dict(req.parameters)
+        if req.channel == "flow_video" and (image_inputs is not None or video_mode is not None):
+            if _is_global_flow_settings_open(snap):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            snap = self._dismiss_flow_feature_tour_overlay(snap, not_submitted=True)
+            if _inspect_flow_feature_tour(snap)[0]:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            snap = self._recover_native_video_project_mode(snap, not_submitted=True)
+            snap = self._switch_new_agent_to_direct_video_mode(snap, not_submitted=True)
+            if image_inputs is not None:
+                snap = self._ensure_image_composer_mode(snap, image_inputs)
+            elif video_mode is not None:
+                in_editor, _ = _is_verified_video_editor_view(snap)
+                if not in_editor and _find_video_upload_trigger(snap) is None:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                # 源视频 edit 时长如非 8/15s（如 10s），核价时按不低于原片的上界档位（<=8 取 8，9..15 取 15）取真实网页价，绝不低报。
+                raw_dur = quote_params.get("durationSeconds")
+                if isinstance(raw_dur, int) and not isinstance(raw_dur, bool) and raw_dur not in (8, 15):
+                    quote_params["durationSeconds"] = 8 if raw_dur <= 8 else 15
+
         snap, verified_model_label, is_popover = self._ensure_settings_and_apply_parameters(
             snap,
             channel=req.channel,
             model_id=req.model_id,
-            parameters=req.parameters,
+            parameters=quote_params,
             output_count=req.output_count,
         )
         try:
@@ -7792,6 +9597,9 @@ class OfficialFlowUiDriver:
         actual_outputs = parsed["observed_output_count"] if parsed["observed_output_count"] is not None else req.output_count
         if not (1 <= actual_outputs <= 8):
             raise UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+        if req.channel == "flow_video" and req.output_count == 1 and actual_outputs != req.output_count:
+            # 生产侧车单笔仅下载并归档 1 件成片：新 x1 视频核价若页面无 x1 切换且固定产出 x2+，明确停止，绝不静默丢弃其余成品。
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
         obs_bal = parsed["observed_balance"]
         if obs_bal is None:
@@ -7817,6 +9625,12 @@ class OfficialFlowUiDriver:
         )
 
     def submit(self, req: UiSubmitRequest) -> UiTaskResult:
+        try:
+            return self._submit_impl(req)
+        finally:
+            self._cleanup_attempt_input_files(req)
+
+    def _submit_impl(self, req: UiSubmitRequest) -> UiTaskResult:
         existing_meta = self._load_attempt_meta(req.attempt_id)
         if existing_meta is not None and existing_meta.get("submitted"):
             # 防双扣硬约束：若同一 attempt_id 已执行过点击，绝不再次点击，直接转只读 query
@@ -7834,24 +9648,246 @@ class OfficialFlowUiDriver:
                 )
             )
 
+        image_inputs: list[dict[str, str]] | None = None
+        video_mode: str | None = None
+        source_video_sha256: str | None = None
+        if req.channel == "flow_video":
+            try:
+                image_inputs, video_mode, source_video_sha256 = normalize_flow_video_media_parameters(req.parameters)
+            except ValueError as err:
+                raise UiDriverError("INVALID_INPUT", not_submitted=True) from err
+        elif any(k in req.parameters for k in ("imageInputs", "videoMode", "sourceVideoSha256")) or req.source_video_path is not None:
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+
         if "hdMaxCredits" in req.parameters:
             if req.channel != "flow_video":
                 raise UiDriverError("INVALID_INPUT", not_submitted=True)
             submit_duration = req.parameters.get("durationSeconds", 8)
-            if _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=submit_duration) is None:
+            if _parse_hd_max_credits(
+                req.parameters.get("hdMaxCredits"),
+                duration_seconds=submit_duration,
+                allow_edit_duration=video_mode is not None,
+            ) is None:
                 raise UiDriverError("INVALID_INPUT", not_submitted=True)
 
-        # 尚无官方可见证据能把每个所选文件与实名槽位对应，拒绝在该草稿上上传或生成。
-        if (req.image_paths or req.parameters.get("hasFirstFrame") or req.parameters.get("hasLastFrame")
-                or req.parameters.get("referenceImageCount")):
+        # 未带合法 imageInputs 摘要的旧式 image_paths 或裸标记，不接触浏览器直接拒绝。
+        if image_inputs is None and (
+            req.image_paths
+            or req.parameters.get("hasFirstFrame")
+            or req.parameters.get("hasLastFrame")
+            or req.parameters.get("referenceImageCount")
+        ):
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        if image_inputs is not None:
+            if req.source_video_path is not None or len(req.image_paths) != len(image_inputs):
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+            for idx, (role, img_path) in enumerate(req.image_paths):
+                if (
+                    role != image_inputs[idx]["role"]
+                    or not img_path.is_file()
+                    or img_path.is_symlink()
+                    or sha256_file(img_path) != image_inputs[idx]["sha256"]
+                ):
+                    raise UiDriverError("INVALID_INPUT", not_submitted=True)
+        source_duration_ms: int | None = None
+        if video_mode is not None:
+            submit_duration = req.parameters.get("durationSeconds")
+            if isinstance(submit_duration, bool) or not isinstance(submit_duration, int) or submit_duration <= 0:
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+            if submit_duration > 15:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if (
+                req.image_paths
+                or req.source_video_path is None
+                or not req.source_video_path.is_file()
+                or req.source_video_path.is_symlink()
+                or sha256_file(req.source_video_path) != source_video_sha256
+            ):
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+            try:
+                src_facts = verify_media_file(req.source_video_path, "video", probe_timeout_s=self._probe_timeout_s)
+            except MediaProbeTimeoutError as err:
+                raise UiDriverError("INTERNAL_ERROR", not_submitted=True) from err
+            except MediaValidationError as err:
+                raise UiDriverError("INVALID_INPUT", not_submitted=True) from err
+            src_dur_ms = src_facts.get("duration_ms")
+            src_video_dur_ms = src_facts.get("video_duration_ms")
+            has_ffprobe = shutil.which("ffprobe") is not None
+            src_dur_valid = (
+                isinstance(src_dur_ms, int) and not isinstance(src_dur_ms, bool) and 1 <= src_dur_ms <= MAX_SOURCE_VIDEO_DURATION_MS
+            )
+            src_video_valid = (
+                isinstance(src_video_dur_ms, int)
+                and not isinstance(src_video_dur_ms, bool)
+                and 1 <= src_video_dur_ms <= MAX_SOURCE_VIDEO_DURATION_MS
+            )
+            canonical_src_ms = src_video_dur_ms if src_video_valid else (src_dur_ms if (not has_ffprobe and src_dur_valid) else None)
+            if (
+                src_facts.get("mime_type") != "video/mp4"
+                or src_facts.get("sha256") != source_video_sha256
+                or (src_dur_ms is not None and not src_dur_valid)
+                or (src_video_dur_ms is not None and not src_video_valid)
+                or (has_ffprobe and (not src_dur_valid or not src_video_valid))
+            ):
+                raise UiDriverError("INVALID_INPUT", not_submitted=True)
+            if canonical_src_ms is not None:
+                if submit_duration != source_video_request_duration_seconds(canonical_src_ms):
+                    raise UiDriverError("INVALID_INPUT", not_submitted=True)
+                source_duration_ms = canonical_src_ms
+        elif req.source_video_path is not None:
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
 
         snap = self._navigate_to_channel(req.channel, preserve_if_same_origin=True, not_submitted=True)
         if req.channel == "flow_music" and _is_flow_music_official_side_chat_view(snap):
             return self._submit_flow_music_side_chat(req, snap)
         expected_tile_id = _video_tile_id(req.prompt) if req.channel == "flow_video" else None
+
+        # --- 分支 A：授权源视频上传进入可见编辑器进行 edit / extend ---
+        if req.channel == "flow_video" and video_mode is not None and source_video_sha256 is not None:
+            snap, project_id, source_asset_id, gen_btn, live_quote, obs_before, pre_click_grid_card_ids = (
+                self._upload_source_video_and_prepare_editor(
+                    snap,
+                    req=req,
+                    video_mode=video_mode,
+                    source_video_sha256=source_video_sha256,
+                    expected_tile_id=expected_tile_id,
+                )
+            )
+            live_credits = live_quote["credits"]
+            recaptcha_unreachable = has_recaptcha_service_unreachable(snap)
+            if recaptcha_unreachable:
+                print("flow_submit_recaptcha_unreachable=1", file=sys.stderr, flush=True)
+            editor_card_ids = _checked_pre_click_card_ids(snap, expected_tile_id, req.prompt)
+            pre_click_card_ids = sorted(set(pre_click_grid_card_ids) | {cid for cid in editor_card_ids if OPAQUE_ID_RE.fullmatch(cid)})
+            pre_click_texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
+            pre_click_history = [str(t) for t in snap.get("history_texts", []) if isinstance(t, str)]
+            meta_record: dict[str, Any] = {
+                "attempt_id": req.attempt_id,
+                "channel": req.channel,
+                "model_id": req.model_id,
+                "output_count": req.output_count,
+                "requested_format": None,
+                "submitted": True,
+                "clicked_at_ns": time.time_ns(),
+                "credits_quoted": live_credits,
+                "observed_balance_before": obs_before,
+                "pre_click_card_ids": pre_click_card_ids,
+                "pre_click_cards_observed": True,
+                "pre_click_texts": pre_click_texts,
+                "pre_click_history_texts": pre_click_history,
+                "recaptcha_service_unreachable": recaptcha_unreachable,
+                "prompt_snippet": req.prompt.strip()[:_PROMPT_SNIPPET_LENGTH],
+                "task_id": None,
+                "staged_media_path": None,
+                "content_type": None,
+                "duration_seconds": req.parameters.get("durationSeconds", 8),
+                "expected_tile_id": expected_tile_id,
+                "project_id": project_id,
+                "video_mode": video_mode,
+                "source_video_sha256": source_video_sha256,
+                "source_asset_id": source_asset_id,
+                **({"source_duration_ms": source_duration_ms} if source_duration_ms is not None else {}),
+                "hd_max_credits": (
+                    _parse_hd_max_credits(
+                        req.parameters.get("hdMaxCredits"),
+                        duration_seconds=req.parameters.get("durationSeconds", 8),
+                        allow_edit_duration=True,
+                    )
+                    if "hdMaxCredits" in req.parameters
+                    else None
+                ),
+            }
+            check_auth_and_region_gates(snap, not_submitted=True)
+            self._save_attempt_meta(req.attempt_id, meta_record)
+            self._click_control(gen_btn, not_submitted=False, submitting=True)
+
+            bound_id: str | None = None
+            target_card: Mapping[str, Any] | None = None
+            post_snap: dict[str, Any] | None = None
+            observed_page_fail: str | None = None
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                time.sleep(0.3)
+                post_snap = self._snapshot(not_submitted=False)
+                post_route = _project_route(post_snap)
+                if post_route and post_route[0] == project_id and post_route[1] and post_route[1] != source_asset_id:
+                    # 编辑器生成新产物并切入新片段 ID（严格排除源视频 source_asset_id），直接绑定用于后续只读取片。
+                    if _editor_history_matches(post_snap, req.prompt):
+                        bound_id = expected_tile_id
+                        meta_record["verified_asset_id"] = post_route[1]
+                        meta_record["verified_tile_id"] = expected_tile_id
+                        meta_record["task_id"] = expected_tile_id
+                        meta_record["is_grid_tile"] = True
+                        self._save_attempt_meta(req.attempt_id, meta_record)
+                        break
+                if post_route == (project_id, None):
+                    bound_id, target_card = self._resolve_bound_card(
+                        post_snap,
+                        attempt_id=req.attempt_id,
+                        explicit_task_id=None,
+                        meta_record=meta_record,
+                        during_submit=True,
+                    )
+                    if bound_id is not None:
+                        break
+                page_fail = _detect_post_click_page_failure(post_snap, meta_record)
+                if page_fail is not None:
+                    observed_page_fail = page_fail
+                    break
+
+            if post_snap is None:
+                return UiTaskResult(
+                    state="unknown",
+                    credits_quoted=live_credits,
+                    observed_balance_before=obs_before,
+                    code="BROWSER_UNAVAILABLE",
+                    not_submitted=False,
+                )
+            obs_after = _extract_observed_balance(post_snap)
+            if observed_page_fail is not None and target_card is None:
+                if obs_after is None:
+                    obs_after, post_snap = self._read_balance_from_account_panel(post_snap, not_submitted=False)
+                meta_record["submit_page_failure_code"] = observed_page_fail
+                if obs_after is not None:
+                    meta_record["observed_balance_after"] = obs_after
+                self._save_attempt_meta(req.attempt_id, meta_record)
+                return UiTaskResult(
+                    state="failed",
+                    task_id=bound_id,
+                    credits_quoted=live_credits,
+                    observed_balance_before=obs_before,
+                    observed_balance_after=obs_after,
+                    code=observed_page_fail,
+                    not_submitted=False,
+                )
+            return UiTaskResult(
+                state="submitted",
+                task_id=bound_id,
+                credits_quoted=live_credits,
+                observed_balance_before=obs_before,
+                observed_balance_after=obs_after,
+                not_submitted=False,
+            )
+
+        # --- 分支 B：纯文本 / 带实名槽位图片（1-3 参考图或首帧/首尾帧）视频 & 音乐 ---
         if expected_tile_id and _project_route(snap):
             _checked_pre_click_card_ids(snap, expected_tile_id, req.prompt)
+
+        attached_image_evidence: list[dict[str, Any]] = []
+        if req.channel == "flow_video" and image_inputs is not None:
+            if _is_global_flow_settings_open(snap):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            snap = self._dismiss_flow_feature_tour_overlay(snap, not_submitted=True)
+            if _inspect_flow_feature_tour(snap)[0]:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            snap = self._recover_native_video_project_mode(snap, not_submitted=True)
+            snap = self._switch_new_agent_to_direct_video_mode(snap, not_submitted=True)
+            snap, attached_image_evidence = self._attach_and_verify_images(
+                snap,
+                image_inputs=image_inputs,
+                image_paths=req.image_paths,
+            )
+
         snap, verified_model_label, is_popover = self._ensure_settings_and_apply_parameters(
             snap,
             channel=req.channel,
@@ -7921,7 +9957,13 @@ class OfficialFlowUiDriver:
             if live_credits is not None and obs_before is not None and obs_before < live_credits:
                 raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
 
+        # 点击生成前最终复核已挂图片槽位与文件对应证据，防止切换设置或填词导致附件丢失/替换/混入。
+        if req.channel == "flow_video" and image_inputs is not None:
+            self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
+
         gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=2.5)
+        if req.channel == "flow_video" and image_inputs is not None:
+            self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
         if req.channel == "flow_music":
             # 报价模式变化也需重新确认。未标价只允许会员单次提交且必须能对账。
             button_credits = _music_generation_credits(gen_btn)
@@ -7955,6 +9997,7 @@ class OfficialFlowUiDriver:
             "attempt_id": req.attempt_id,
             "channel": req.channel,
             "model_id": req.model_id,
+            "output_count": req.output_count,
             "requested_format": req.parameters.get("format") if req.channel == "flow_music" else None,
             "submitted": True,
             "clicked_at_ns": time.time_ns(),
@@ -7972,6 +10015,15 @@ class OfficialFlowUiDriver:
         if req.channel == "flow_video":
             meta_record["duration_seconds"] = req.parameters.get("durationSeconds", 8)
             meta_record["expected_tile_id"] = expected_tile_id
+            if attached_image_evidence:
+                meta_record["attached_images"] = [
+                    {
+                        "role": ev["role"],
+                        "sha256": ev["sha256"],
+                        "filename": ev["filename"],
+                    }
+                    for ev in attached_image_evidence
+                ]
             if "hdMaxCredits" in req.parameters:
                 parsed_hd = _parse_hd_max_credits(
                     req.parameters.get("hdMaxCredits"),
@@ -8128,7 +10180,11 @@ class OfficialFlowUiDriver:
         route = _project_route(snap)
         if not project or not route or route[0] != project:
             return None, snap
+        if _is_global_flow_settings_open(snap) or snap.get("file_dialogs"):
+            return None, snap
 
+        video_mode = meta.get("video_mode")
+        is_source_video_task = video_mode in ("edit", "extend")
         duration = req.parameters.get("durationSeconds", meta.get("duration_seconds", 8))
         if duration != meta.get("duration_seconds", duration):
             return None, snap
@@ -8137,15 +10193,25 @@ class OfficialFlowUiDriver:
             if raw_meta_hd is None:
                 hd_max_credits = None
             else:
-                hd_max_credits = _parse_hd_max_credits(raw_meta_hd, duration_seconds=duration)
+                hd_max_credits = _parse_hd_max_credits(
+                    raw_meta_hd, duration_seconds=duration, allow_edit_duration=is_source_video_task
+                )
                 if hd_max_credits is None:
                     return None, snap
             if "hdMaxCredits" in req.parameters:
-                req_hd = _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=duration)
+                req_hd = _parse_hd_max_credits(
+                    req.parameters.get("hdMaxCredits"),
+                    duration_seconds=duration,
+                    allow_edit_duration=is_source_video_task,
+                )
                 if req_hd is None or req_hd != hd_max_credits:
                     return None, snap
         elif "hdMaxCredits" in req.parameters:
-            hd_max_credits = _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=duration)
+            hd_max_credits = _parse_hd_max_credits(
+                req.parameters.get("hdMaxCredits"),
+                duration_seconds=duration,
+                allow_edit_duration=is_source_video_task,
+            )
             if hd_max_credits is None:
                 return None, snap
         else:
@@ -8177,7 +10243,10 @@ class OfficialFlowUiDriver:
 
         # 旧版本只记录详情 ID，首次恢复时仍需从网格核实标题。
         if route[1] and (route[1] != meta.get("verified_asset_id") or not meta.get("verified_tile_id")):
-            back = button(snap, ("返回按钮，用于前往上一页", "back", "go back"))
+            back = button(
+                snap,
+                ("返回按钮，用于前往上一页", "完成场景编辑", "back", "go back", "finish scene editing", "done editing scene"),
+            )
             if not back:
                 return None, snap
             self._click_control(back, not_submitted=False)
@@ -8209,7 +10278,19 @@ class OfficialFlowUiDriver:
             ]
             if not candidates or (bound_id is None and len(candidates) != 1):
                 return None, snap
-            card = next((c for c in candidates if c["card_id"] == bound_id), candidates[0])
+            exact_matches = [c for c in candidates if bound_id is not None and c["card_id"] == bound_id]
+            raw_out_count = meta.get("output_count", req.parameters.get("outputCount"))
+            is_single_output = isinstance(raw_out_count, int) and not isinstance(raw_out_count, bool) and raw_out_count == 1
+            if len(exact_matches) == 1:
+                card = exact_matches[0]
+            elif not exact_matches and len(candidates) == 1:
+                card = candidates[0]
+            elif not exact_matches and not is_single_output:
+                # 保护旧版多产出测试兼容（未记录 outputCount=1 时仍进入首张再经完整历史与时长复核）。
+                card = candidates[0]
+            else:
+                # 明确单份 x1 任务在网格出现多个未绑定的新候选且无精确 bound_id 命中时，严禁猜选其他候选。
+                return None, snap
             title = card["name"]
             title_hash = hashlib.sha256(title.encode()).hexdigest()[:16]
             if (not title or card["card_id"] != f"tile-{title_hash}-1"
@@ -8282,10 +10363,25 @@ class OfficialFlowUiDriver:
                 return None, snap
             selected_tile_id = card["card_id"]
 
+        if meta.get("source_asset_id") and route[1] == meta.get("source_asset_id"):
+            # 严禁把刚上传的原视频当作编辑/延伸后的新成品下载交付。
+            return None, snap
         if meta.get("verified_asset_id") not in (None, route[1]):
             return None, snap
-        if not _editor_history_matches(snap, prompt) or not _editor_duration_matches(snap, duration):
+        source_duration_ms = meta.get("source_duration_ms")
+        if not _editor_history_matches(snap, prompt) or not _editor_duration_matches(
+            snap,
+            duration,
+            allow_edit_duration=is_source_video_task,
+            video_mode=video_mode,
+            source_duration_ms=source_duration_ms,
+        ):
             return None, snap
+        observed_editor_duration = snap.get("video_duration_seconds")
+        if is_source_video_task and isinstance(observed_editor_duration, int) and not isinstance(observed_editor_duration, bool):
+            if meta.get("observed_editor_duration_seconds") != observed_editor_duration:
+                meta["observed_editor_duration_seconds"] = observed_editor_duration
+                self._save_attempt_meta(req.attempt_id, meta)
         if duration == 15 and "duration_seconds" not in meta:
             meta["duration_seconds"] = duration
             self._save_attempt_meta(req.attempt_id, meta)
@@ -8363,10 +10459,32 @@ class OfficialFlowUiDriver:
         # 高清项可能稍后才启用。只重读当前菜单，桥接器超时也计入等待预算。
         deadline = time.monotonic() + 2.5
         effective_balance: int | float | None = None
+        effective_download_duration = (
+            observed_editor_duration
+            if is_source_video_task
+            and isinstance(observed_editor_duration, int)
+            and not isinstance(observed_editor_duration, bool)
+            else duration
+        )
         for attempt in range(5):
-            if (_project_route(snap) != route or not _editor_duration_matches(snap, duration)
-                    or not _editor_history_matches(snap, prompt)):
+            if (
+                _project_route(snap) != route
+                or not _editor_duration_matches(
+                    snap,
+                    duration,
+                    allow_edit_duration=is_source_video_task,
+                    video_mode=video_mode,
+                    source_duration_ms=source_duration_ms,
+                )
+                or not _editor_history_matches(snap, prompt)
+            ):
                 return None, snap
+            cur_obs_dur = snap.get("video_duration_seconds")
+            if is_source_video_task and isinstance(cur_obs_dur, int) and not isinstance(cur_obs_dur, bool):
+                effective_download_duration = cur_obs_dur
+                if meta.get("observed_editor_duration_seconds") != cur_obs_dur:
+                    meta["observed_editor_duration_seconds"] = cur_obs_dur
+                    self._save_attempt_meta(req.attempt_id, meta)
             snap_bal = _valid_balance(_extract_observed_balance(snap))
             if snap_bal is not None:
                 pre_download_balance = snap_bal
@@ -8376,8 +10494,11 @@ class OfficialFlowUiDriver:
                 snap["controls"],
                 hd_max_credits=hd_max_credits,
                 model_id=model_id,
-                duration_seconds=duration,
+                duration_seconds=effective_download_duration,
                 available_balance=effective_balance,
+                allow_edit_duration=is_source_video_task,
+                video_mode=video_mode,
+                source_duration_seconds=duration if is_source_video_task else None,
             )
             if not pending_hd or attempt == 4 or deadline - time.monotonic() < 0.75:
                 break
@@ -8397,17 +10518,23 @@ class OfficialFlowUiDriver:
         result: dict[str, Any] = {
             **choice,
             "verified_editor": editor,
-            "duration_seconds": duration,
+            "duration_seconds": effective_download_duration,
             "download_balance_before": effective_balance,
         }
-        if hd_max_credits is not None:
-            result["hd_max_credits"] = hd_max_credits
+        if hd_max_credits is not None or is_source_video_task:
+            if hd_max_credits is not None:
+                result["hd_max_credits"] = hd_max_credits
             policy: dict[str, Any] = {
-                "hd_max_credits": hd_max_credits,
                 "model_id": model_id,
-                "duration_seconds": duration,
+                "duration_seconds": effective_download_duration,
                 "download_option": choice.get("download_option"),
             }
+            if hd_max_credits is not None:
+                policy["hd_max_credits"] = hd_max_credits
+            if is_source_video_task:
+                policy["allow_edit_duration"] = True
+                policy["video_mode"] = video_mode
+                policy["source_duration_seconds"] = duration
             if effective_balance is not None:
                 policy["available_balance"] = effective_balance
             if choice.get("download_expected_credits") is not None:
@@ -8421,15 +10548,23 @@ class OfficialFlowUiDriver:
             pending = self._read_pending_video_download()
             owns_download = pending is not None and pending["attempt_id"] == req.attempt_id
             saved_duration = meta_record.get("duration_seconds", 8)
+            is_edit_task = meta_record.get("video_mode") in ("edit", "extend")
             if ((req.task_id and meta_record.get("task_id") not in (None, req.task_id))
                     or (req.prompt and meta_record.get("expected_tile_id") not in (None, _video_tile_id(req.prompt)))
                     or (req.parameters.get("durationSeconds", saved_duration) != saved_duration
                         and (owns_download or "duration_seconds" in meta_record or meta_record.get("staged_media_path")))
                     or ("hdMaxCredits" in req.parameters and (
-                        _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=saved_duration) is None
+                        _parse_hd_max_credits(
+                            req.parameters.get("hdMaxCredits"),
+                            duration_seconds=saved_duration,
+                            allow_edit_duration=is_edit_task,
+                        ) is None
                         or ("hd_max_credits" in meta_record
-                            and _parse_hd_max_credits(req.parameters.get("hdMaxCredits"), duration_seconds=saved_duration)
-                            != meta_record.get("hd_max_credits"))
+                            and _parse_hd_max_credits(
+                                req.parameters.get("hdMaxCredits"),
+                                duration_seconds=saved_duration,
+                                allow_edit_duration=is_edit_task,
+                            ) != meta_record.get("hd_max_credits"))
                     ))):
                 return UiTaskResult(state="unknown", task_id=meta_record.get("task_id"), not_submitted=False)
             if owns_download:

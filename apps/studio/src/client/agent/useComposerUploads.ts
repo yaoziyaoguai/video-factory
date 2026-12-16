@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Conversation, UploadReceipt } from "../../shared/agent/generated/contracts.js";
-import { agentApi, AgentApiError, UPLOAD_PAUSE_ABORT_REASON, type UploadProgressMetrics, type UploadProgressStage } from "./api.js";
+import { agentApi, AgentApiError, CHUNK_UPLOAD_THRESHOLD_BYTES, UPLOAD_PAUSE_ABORT_REASON, type UploadProgressMetrics, type UploadProgressStage } from "./api.js";
 import type { HashedUploadIntent, PendingUploadIntent } from "./draft-uploads.js";
 
 export interface PendingUpload {
@@ -140,21 +140,36 @@ export function useComposerUploads() {
     for (const job of selection) {
       const { controller } = job;
       if (controller.signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
-      updateFor(job.id, controller, { stage: "preparing" });
+      updateFor(job.id, controller, { stage: "preparing", progress: 0, loadedBytes: 0, totalBytes: job.file.size });
+      let lastHashEmitAt = 0;
       try {
-        const digest = await agentApi.hashFile(job.file, controller.signal);
+        const digest = await agentApi.hashFile(job.file, controller.signal, (hashedBytes, totalBytes) => {
+          if (controller.signal.aborted || jobs.current.get(job.id)?.controller !== controller) return;
+          const now = performance.now();
+          if (hashedBytes < totalBytes && lastHashEmitAt > 0 && now - lastHashEmitAt < 120) return;
+          lastHashEmitAt = now;
+          updateFor(job.id, controller, {
+            stage: "preparing",
+            loadedBytes: hashedBytes,
+            totalBytes,
+            progress: totalBytes > 0 ? Math.min(0.999, hashedBytes / totalBytes) : 0,
+          });
+        });
         controller.signal.throwIfAborted();
         if (jobs.current.get(job.id)?.controller !== controller) continue;
-        const intent = { ...metadata(job), digest,
+        const intent: HashedUploadIntent = { ...metadata(job), digest,
           ...(job.expectedRevision !== undefined ? { expectedRevision: job.expectedRevision } : {}),
           ...(job.uploadSession ? { uploadId: job.uploadSession.uploadId } : {}),
+          ...(job.confirmedBytes !== undefined ? { confirmedBytes: job.confirmedBytes } : {}),
+          ...(job.confirmedChunks !== undefined ? { confirmedChunks: job.confirmedChunks } : {}),
+          ...(job.totalChunks !== undefined ? { totalChunks: job.totalChunks } : {}),
         };
         if (onIntent?.(job.owner, intent) === false) { deleteFor(job.id, controller); continue; }
         intents.set(job.id, intent);
-        updateFor(job.id, controller, { stage: undefined });
+        updateFor(job.id, controller, { stage: undefined, progress: null, loadedBytes: undefined });
       } catch (error) {
         if (!controller.signal.aborted && jobs.current.get(job.id)?.controller === controller) {
-          updateFor(job.id, controller, { phase: "failed", stage: undefined, error: (error as Error).message });
+          updateFor(job.id, controller, { phase: "failed", stage: undefined, progress: null, error: (error as Error).message });
         }
       }
     }
@@ -189,7 +204,13 @@ export function useComposerUploads() {
           : (await agentApi.readConversation(conversation.id, signal)).revision);
         signal.throwIfAborted();
         if (jobs.current.get(job.id)?.controller !== controller) continue;
-        let bound: HashedUploadIntent = { ...intent, expectedRevision };
+        const isChunkedFile = job.file.size > CHUNK_UPLOAD_THRESHOLD_BYTES;
+        let bound: HashedUploadIntent = {
+          ...intent,
+          expectedRevision,
+          // 单文件 <= 4 MiB 发起即可能直达服务端落库，标记为完成阶段待核对；分片文件待会话建立后按分片进度落盘。
+          ...(isChunkedFile ? {} : { uploadStage: "completing" as const }),
+        };
         intent = bound;
         if (onIntent?.(conversation.id, bound) === false) { deleteFor(job.id, controller); continue; }
         updateFor(job.id, controller, { phase: "uploading", stage: "preparing", expectedRevision, bytesPerSecond: null });
@@ -220,8 +241,32 @@ export function useComposerUploads() {
                   : {}),
             } : {}),
           });
-          if (metrics?.uploadId && metrics.uploadId !== bound.uploadId) {
-            bound = { ...bound, uploadId: metrics.uploadId };
+          const nextUploadStage: HashedUploadIntent["uploadStage"] =
+            nextStage === "verifying" || nextStage === "stored" || progress === 1
+            || (metrics?.confirmedChunks !== undefined && metrics.totalChunks !== undefined && metrics.confirmedChunks >= metrics.totalChunks)
+              ? "completing"
+              : metrics?.uploadId || isChunkedFile
+                ? "uploading"
+                : bound.uploadStage;
+          const nextUploadId = metrics?.uploadId ?? bound.uploadId;
+          const nextConfirmedBytes = metrics?.confirmedBytes !== undefined ? metrics.confirmedBytes : bound.confirmedBytes;
+          const nextConfirmedChunks = metrics?.confirmedChunks !== undefined ? metrics.confirmedChunks : bound.confirmedChunks;
+          const nextTotalChunks = metrics?.totalChunks !== undefined ? metrics.totalChunks : bound.totalChunks;
+          if (
+            nextUploadId !== bound.uploadId
+            || nextUploadStage !== bound.uploadStage
+            || nextConfirmedBytes !== bound.confirmedBytes
+            || nextConfirmedChunks !== bound.confirmedChunks
+            || nextTotalChunks !== bound.totalChunks
+          ) {
+            bound = {
+              ...bound,
+              ...(nextUploadId !== undefined ? { uploadId: nextUploadId } : {}),
+              ...(nextUploadStage !== undefined ? { uploadStage: nextUploadStage } : {}),
+              ...(nextConfirmedBytes !== undefined ? { confirmedBytes: nextConfirmedBytes } : {}),
+              ...(nextConfirmedChunks !== undefined ? { confirmedChunks: nextConfirmedChunks } : {}),
+              ...(nextTotalChunks !== undefined ? { totalChunks: nextTotalChunks } : {}),
+            };
             intent = bound;
             onIntent?.(conversation.id, bound);
           }
@@ -234,6 +279,7 @@ export function useComposerUploads() {
         activeSessionBound.current.delete(job.id);
         if (!signal.aborted && jobs.current.get(job.id)?.controller === controller) {
           const staleRevision = error instanceof AgentApiError && error.payload.code === "STALE_REVISION";
+          const sessionExpired = error instanceof AgentApiError && error.payload.status === 404;
           updateFor(job.id, controller, {
             phase: "failed",
             stage: undefined,
@@ -242,12 +288,15 @@ export function useComposerUploads() {
             retryAttempt: undefined,
             error: (error as Error).message,
             ...(staleRevision ? { expectedRevision: undefined } : {}),
+            ...(sessionExpired ? { confirmedBytes: undefined, confirmedChunks: undefined } : {}),
           });
-          const { expectedRevision: _expectedRevision, ...unbound } = intent;
-          onIntent?.(conversation.id, {
-            ...(staleRevision ? unbound : intent),
-            error: (error as Error).message,
-          });
+          const nextFailedIntent: HashedUploadIntent = { ...intent, error: (error as Error).message };
+          if (staleRevision) delete nextFailedIntent.expectedRevision;
+          if (sessionExpired) {
+            delete nextFailedIntent.confirmedBytes;
+            delete nextFailedIntent.confirmedChunks;
+          }
+          onIntent?.(conversation.id, nextFailedIntent);
         }
       }
     }
@@ -271,6 +320,9 @@ export function useComposerUploads() {
       id: intent.commandId, owner, file, phase: "selected", progress: null,
       expectedRevision: intent.expectedRevision,
       ...(intent.uploadId ? { uploadSession: { conversationId: owner, uploadId: intent.uploadId } } : {}),
+      ...(intent.confirmedBytes !== undefined ? { confirmedBytes: intent.confirmedBytes } : {}),
+      ...(intent.confirmedChunks !== undefined ? { confirmedChunks: intent.confirmedChunks } : {}),
+      ...(intent.totalChunks !== undefined ? { totalChunks: intent.totalChunks } : {}),
       controller: new AbortController(), confirmedAt: intent.createdAt,
     });
     return upload(owner, getConversation, onReceipt, onIntent, undefined, intent.commandId);

@@ -22,6 +22,7 @@ import {
   type StageComposeAction,
 } from "./work-workbench-model.js";
 import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, moveDraftUploads, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch, type HashedUploadIntent, type PendingUploadIntent } from "./draft-uploads.js";
+import { createUploadRecoveryManager, type UploadRecoveryStatus } from "./upload-recovery.js";
 import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
 import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
 import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
@@ -224,6 +225,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const recoveryFilePicker = useRef<HTMLInputElement>(null);
   const recoveryIntentRef = useRef<{ draftId: string; intent: PendingUploadIntent } | null>(null);
   const [reselectedFile, setReselectedFile] = useState<{ draftId: string; commandId: string; file: File } | null>(null);
+  const [recoveryStatuses, setRecoveryStatuses] = useState<Record<string, UploadRecoveryStatus>>({});
+  const [verifyingRecovery, setVerifyingRecovery] = useState<{ draftId: string; commandId: string; loadedBytes: number; totalBytes: number } | null>(null);
+  const recoveryManagerRef = useRef<ReturnType<typeof createUploadRecoveryManager> | null>(null);
+  const autoSendTriggered = useRef(new WeakSet<object>());
   const resumeChecks = useRef(new Map<string, AbortController>());
   const [attachmentVersion, setAttachmentVersion] = useState(0);
   const refreshDraftUploads = useCallback(() => setAttachmentVersion(version => version + 1), []);
@@ -1476,39 +1481,47 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     preloadWorkStageSurface();
     return uploads.upload(draftId, getUploadConversation, applyUploadReceipt, patchUploadIntent, confirmUploadBatch);
   };
+  const recoveryIntentsKey = orphanIntents
+    .filter((intent): intent is HashedUploadIntent => intent.digest !== undefined)
+    .map(intent => `${intent.commandId}:${intent.digest}:${intent.uploadId ?? ""}:${intent.uploadStage ?? ""}:${intent.confirmedBytes ?? ""}:${intent.confirmedChunks ?? ""}:${intent.totalChunks ?? ""}`)
+    .join("|");
+  useEffect(() => {
+    if (!conversationId || !hasPendingRecovery) {
+      setRecoveryStatuses({});
+      return;
+    }
+    const manager = createUploadRecoveryManager({
+      conversationId,
+      isSkipped: commandId => resumeChecks.current.has(commandId)
+        || uploadsEntriesRef.current.some(job => job.owner === conversationId && job.id === commandId),
+      onReceipt: (receipt, intent) => applyUploadReceipt(receipt, intent, conversationId),
+      onUpdateIntent: intent => patchUploadIntent(conversationId, intent),
+      onError: (intent, message) => markUploadRecoveryError(conversationId, intent, message),
+      onStatusChange: setRecoveryStatuses,
+    });
+    recoveryManagerRef.current = manager;
+    window.addEventListener("online", manager.handleOnline);
+    document.addEventListener("visibilitychange", manager.handleVisibilityChange);
+    return () => {
+      window.removeEventListener("online", manager.handleOnline);
+      document.removeEventListener("visibilitychange", manager.handleVisibilityChange);
+      manager.dispose();
+      if (recoveryManagerRef.current === manager) recoveryManagerRef.current = null;
+      setRecoveryStatuses({});
+    };
+  }, [conversationId, hasPendingRecovery, applyUploadReceipt, patchUploadIntent, markUploadRecoveryError]);
   useEffect(() => {
     if (!conversationId || !hasPendingRecovery) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    const inFlight = new Set<string>();
-    const reconcile = () => {
-      for (const { intent } of readDraftUploads(conversationId) ?? []) {
-        if (intent?.digest === undefined) continue;
-        const { commandId, digest } = intent;
-        if (inFlight.has(commandId) || resumeChecks.current.has(commandId)
-          || uploadsEntriesRef.current.some(job => job.owner === conversationId && job.id === commandId)) continue;
-        inFlight.add(commandId);
-        void agentApi.readUploadReceipt(conversationId, commandId, digest, signal).then(receipt => {
-          if (!signal.aborted && !resumeChecks.current.has(commandId)) applyUploadReceipt(receipt, { ...intent, digest }, conversationId);
-        }, error => {
-          if (!signal.aborted && error instanceof AgentApiError && error.payload.status === 409) {
-            markUploadRecoveryError(conversationId, intent, error.message);
-          }
-        }).finally(() => inFlight.delete(commandId));
-      }
-    };
-    reconcile();
-    const timer = window.setInterval(reconcile, 4000);
-    const onVisible = () => { if (document.visibilityState === "visible") reconcile(); };
-    window.addEventListener("online", reconcile);
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-      window.removeEventListener("online", reconcile);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [conversationId, hasPendingRecovery, applyUploadReceipt, markUploadRecoveryError, readDraftUploads]);
+    const manager = recoveryManagerRef.current;
+    if (!manager) return;
+    const hashed: HashedUploadIntent[] = [];
+    for (const { intent } of readDraftUploads(conversationId) ?? []) {
+      if (intent?.digest === undefined) continue;
+      if (uploadsEntriesRef.current.some(job => job.owner === conversationId && job.id === intent.commandId)) continue;
+      hashed.push({ ...intent, digest: intent.digest });
+    }
+    manager.sync(hashed);
+  }, [conversationId, hasPendingRecovery, recoveryIntentsKey, readDraftUploads]);
   const resumeRecovering = (intent: PendingUploadIntent) => {
     recoveryIntentRef.current = { draftId, intent };
     recoveryFilePicker.current?.click();
@@ -1536,7 +1549,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     preloadWorkStageSurface();
     try {
       const original = new File([file], intent.fileName, { type: intent.mimeType });
-      const selectedDigest = await agentApi.hashFile(original, signal);
+      let lastVerifyAt = 0;
+      setVerifyingRecovery({ draftId, commandId, loadedBytes: 0, totalBytes: original.size });
+      const selectedDigest = await agentApi.hashFile(original, signal, (loadedBytes, totalBytes) => {
+        const now = Date.now();
+        if (loadedBytes < totalBytes && now - lastVerifyAt < 120) return;
+        lastVerifyAt = now;
+        if (mounted.current && !signal.aborted) {
+          setVerifyingRecovery({ draftId, commandId, loadedBytes, totalBytes });
+        }
+      });
       if (!currentIntent()) return;
       if (selectedDigest !== digest) {
         markUploadRecoveryError(draftId, intent, "所选文件与原上传不一致，请选择原文件。");
@@ -1557,6 +1579,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (currentIntent() && error instanceof Error) markUploadRecoveryError(draftId, intent, error.message);
     } finally {
       resumeChecks.current.delete(commandId);
+      if (mounted.current) {
+        setVerifyingRecovery(current => current?.commandId === commandId ? null : current);
+      }
     }
   };
   const confirmReselectedFile = () => {
@@ -2591,6 +2616,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       }
       return;
     }
+    if (autoSendTriggered.current.has(autoSendReservation)) return;
+    autoSendTriggered.current.add(autoSendReservation);
     disarmAutoSend(draftId);
     if (currentDraft.text.trim() || readyUploads.length) {
       void sendMessage("new", false, page === "chat" ? attachmentTiming : null, selectionKeys);
@@ -3078,6 +3105,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               </div> : null}
               {readyUploads.length || pendingFiles.length || orphanIntents.length ? <Suspense fallback={null}>
                 <UploadChips attachments={readyUploads} pending={pendingFiles} recovering={orphanIntents}
+                  recoveryStatuses={recoveryStatuses}
+                  verifyingRecovery={verifyingRecovery?.draftId === draftId ? verifyingRecovery : null}
                   reselection={reselectedFile?.draftId === draftId ? reselectedFile : null}
                   onConfirmReselection={confirmReselectedFile}
                   onRemove={attachment => {
@@ -3420,7 +3449,7 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
       </div> : null}
       {message.uploads?.length ? <Suspense fallback={null}><UploadChips attachments={message.uploads} onOpen={onOpenArtifact} /></Suspense> : null}
       {message.librarySelections.length ? <div className="agent-library-chips">
-        {message.librarySelections.map((selection, index) => <span className="agent-library-chip" key={index}>作品库 · {selection.source.kind === "project_file" ? selection.source.relativePath : selection.source.kind === "finalized_video" ? "定稿成片" : "素材"}</span>)}
+        {message.librarySelections.map((selection, index) => <span className="agent-library-chip" key={index}>作品库 · {"kind" in selection ? "素材" : selection.source.kind === "project_file" ? selection.source.relativePath : selection.source.kind === "finalized_video" ? "定稿成片" : "素材"}</span>)}
       </div> : null}
       {message.state !== "completed" && !requestEnded ? <span className="agent-message-state">{{ queued: "已排队", running: "处理中", failed: "未完成", stopped: "已停止" }[message.state]}</span> : null}
       <div className="agent-references">{message.references.artifacts.map(reference => {

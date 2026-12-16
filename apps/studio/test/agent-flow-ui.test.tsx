@@ -1024,4 +1024,692 @@ describe("Google Flow 网页连接、双会员积分确认卡与音视频回放�
     expect(viewRun.container.textContent).toContain("观测余额（不推算单次扣费）：生成前 100 · 下载前 90 · 结束后 85 Flow 视频积分");
     expect(viewRun.container.textContent).not.toContain("hdMaxCredits");
   });
+
+  it("ProposalCard 与 RunCard 区分单镜多候选（2–4 版本）与普通分镜，并严格校验 Flow 参考图/首尾帧/源视频换绑不丢输入", async () => {
+    // 1) 单镜 3 个 15s 候选版本（flow-cand-1..3）：提案与运行中/刷新无提案均独立计长并标「候选 1..3」，不与普通 3 镜混同
+    const candidateProposal = flowProposal(3);
+    if (!("scope" in candidateProposal.spec)) throw new Error("expected paid_production spec");
+    candidateProposal.spec.scope = "单镜生成 3 个候选版本（每版 15 秒，各独立生成一次供挑选）";
+    candidateProposal.spec.operations.forEach((op, idx) => {
+      if (op.kind === "video") {
+        op.operationId = `flow-cand-${idx + 1}-abc`;
+        op.inputs = [{ kind: "text", text: `候选${idx + 1}：傍晚红缆车穿过松林` }];
+        op.parameters.hdMaxCredits = 5;
+      }
+    });
+    candidateProposal.spec.finalOutput.operationId = "flow-cand-3-abc";
+
+    const candView = render(<ProposalCard proposal={candidateProposal} poolModels={FLOW_BOOTSTRAP.models} />);
+    expect(candView.container.textContent).toContain("单镜生成 3 个候选版本 · 每版 15 秒（独立报价与回执，不累加为总时长）");
+    expect(candView.container.textContent).not.toMatch(/45\s*秒|生成 3 条原片|分 3 镜/);
+    expect(candView.container.querySelector(".agent-flow-video-quote-note")).toHaveTextContent("确认一次，单镜 3 个候选各生成一次");
+    expect(candView.container.querySelector(".agent-flow-hd-budget-note")).toHaveTextContent("每版最多另用 5 Flow 视频积分，共 3 版合计最多另用 15 Flow 视频积分");
+    expect(candView.container.querySelector(".agent-proposal-model-rows")).toHaveTextContent("视频 · 3 版");
+    expect(candView.container.querySelector(".agent-proposal-model-rows")).toHaveTextContent("+ 1080p 每版最多另用 5 积分（共 3 版合计 15 积分）");
+    const items = candView.container.querySelectorAll(".agent-proposal-operations > li");
+    expect(items).toHaveLength(3);
+    expect(items[0]?.querySelector("strong")).toHaveTextContent("候选 1");
+    expect(items[1]?.querySelector("strong")).toHaveTextContent("候选 2");
+    expect(items[2]?.querySelector("strong")).toHaveTextContent("候选 3");
+    expect(items[0]).toHaveTextContent("15 秒");
+    expect(items[0]).toHaveTextContent("优先 1080p 本版最多另用 5 积分");
+    candView.unmount();
+
+    // 非 15s 单镜 2 候选（如 8s）：准确展示独立每版 8 秒，不重复出现「最终产出：视频」
+    const cand8s = flowProposal(2);
+    if (!("scope" in cand8s.spec)) throw new Error("expected paid_production spec");
+    cand8s.spec.scope = "单镜生成 2 个候选版本（每版 8 秒）";
+    cand8s.spec.operations.forEach((op, idx) => {
+      if (op.kind === "video") {
+        op.operationId = `flow-cand-${idx + 1}-8s`;
+        op.parameters.durationSeconds = 8;
+      }
+    });
+    cand8s.spec.finalOutput.operationId = "flow-cand-2-8s";
+    const cand8sView = render(<ProposalCard proposal={cand8s} poolModels={FLOW_BOOTSTRAP.models} />);
+    expect(cand8sView.container.querySelectorAll(".agent-proposal-final")).toHaveLength(1);
+    expect(cand8sView.container.querySelector(".agent-proposal-final")).toHaveTextContent("单镜生成 2 个候选版本 · 每版 8 秒");
+    expect(cand8sView.container.textContent).not.toContain("16 秒");
+    cand8sView.unmount();
+
+    // 运行中 RunCard（1 完成 / 1 进行中 / 1 等待中）与刷新无提案态均准确标为「候选 1..3」与「查看候选 1」
+    const candRunning = flowRun(candidateProposal);
+    candRunning.state = "running";
+    candRunning.outputRevisions = candRunning.outputRevisions.slice(0, 1);
+    candRunning.operations[1] = { operationId: "flow-cand-2-abc", kind: "video", state: "running", media: null };
+    candRunning.operations[2] = { operationId: "flow-cand-3-abc", kind: "video", state: "pending", media: null };
+    const onOpenCand = vi.fn();
+    const candRunView = render(
+      <RunCard run={candRunning} proposals={[candidateProposal]} onCancel={vi.fn()} onOpen={onOpenCand} simulated={false} />,
+    );
+    expect(candRunView.container.querySelector(".agent-proposal-final")).toHaveTextContent("单镜生成 3 个候选版本 · 每版 15 秒");
+    expect(candRunView.container).toHaveTextContent("已可播放 1/3 版");
+    const runSteps = candRunView.container.querySelectorAll(".agent-run-operations li");
+    expect(runSteps[0]).toHaveTextContent("候选 1 · 实际 15 秒");
+    expect(runSteps[1]).toHaveTextContent("候选 2进行中");
+    expect(runSteps[2]).toHaveTextContent("候选 3等待中");
+    expect(candRunView.container).not.toHaveTextContent(/原片 1|查看原片|45 秒/);
+    await userEvent.click(candRunView.getByRole("button", { name: "查看候选 1" }));
+    expect(onOpenCand).toHaveBeenCalledWith("art-1", "rev-1");
+    candRunView.unmount();
+
+    // 刷新后原提案暂不可读（proposals=[]），仍能凭 flow-cand-* 区分候选而不是退回「原片 1..3」
+    const candRestoredView = render(
+      <RunCard run={candRunning} proposals={[]} onCancel={vi.fn()} onOpen={onOpenCand} simulated={false} />,
+    );
+    expect(candRestoredView.container.querySelector(".agent-proposal-final")).toHaveTextContent("单镜生成 3 个候选版本 · 每版 15 秒");
+    expect(candRestoredView.container.querySelectorAll(".agent-run-operations li")[1]).toHaveTextContent("候选 2进行中");
+    expect(candRestoredView.getByRole("button", { name: "查看候选 1" })).toBeVisible();
+    candRestoredView.unmount();
+
+    // 对照：普通 3 镜分镜（非单镜候选）在提案与运行中仍准确显示「生成 3 条原片」「分 3 镜」「原片 1..3」
+    const normalThree = flowProposal(3);
+    const normalPropView = render(<ProposalCard proposal={normalThree} poolModels={FLOW_BOOTSTRAP.models} />);
+    expect(normalPropView.container.querySelector(".agent-proposal-final")).toHaveTextContent("生成 3 条原片 · 每条 15 秒");
+    expect(normalPropView.container.querySelector(".agent-flow-video-quote-note")).toHaveTextContent("确认一次，分 3 镜各生成一次");
+    expect(normalPropView.container.querySelectorAll(".agent-proposal-operations > li")[0]?.querySelector("strong")).toHaveTextContent("原片 1");
+    normalPropView.unmount();
+
+    const normalRun = flowRun(normalThree);
+    normalRun.state = "running";
+    normalRun.outputRevisions = normalRun.outputRevisions.slice(0, 1);
+    normalRun.operations[1] = { operationId: "shot-2", kind: "video", state: "running", media: null };
+    normalRun.operations[2] = { operationId: "shot-3", kind: "video", state: "pending", media: null };
+    const normalRunView = render(<RunCard run={normalRun} proposals={[normalThree]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={false} />);
+    expect(normalRunView.container.querySelector(".agent-proposal-final")).toHaveTextContent("生成 3 条原片 · 每条 15 秒");
+    expect(normalRunView.container).toHaveTextContent("已可播放 1/3 镜");
+    expect(normalRunView.container.querySelectorAll(".agent-run-operations li")[0]).toHaveTextContent("原片 1");
+    expect(normalRunView.getByRole("button", { name: "查看原片 1" })).toBeVisible();
+    normalRunView.unmount();
+
+    // 2) 参考图 / 首尾帧 / 源视频（edit & extend）兼容规则 + 真实「调整模型」换绑不丢输入
+    const flowVideoAltBinding: ModelBinding = {
+      providerId: "flow-browser",
+      modelId: "omni-flash-1.2",
+      connectionId: "conn-flow-2",
+      configurationRevisionId: "cfg-flow-video-2",
+    };
+    const arkVideoBinding: ModelBinding = {
+      providerId: "ark",
+      modelId: "doubao-seedance-2-5-260628",
+      connectionId: "conn-ark-1",
+      configurationRevisionId: "cfg-ark-1",
+    };
+    const colabVideoBinding: ModelBinding = {
+      providerId: "colab",
+      modelId: "Lightricks/LTX-2.5-distilled",
+      connectionId: "conn-colab-1",
+      configurationRevisionId: "cfg-colab-1",
+    };
+    const poolModels: Bootstrap["models"] = [
+      {
+        ...FLOW_BOOTSTRAP.models[0]!,
+        capabilitySummary: {
+          durationSecondsMin: 15,
+          durationSecondsMax: 15,
+          aspectRatios: ["16:9", "9:16"],
+          resolutions: ["720p"],
+          audioModes: ["native", "none"],
+          supportsReferenceImages: true,
+        },
+      },
+      {
+        binding: flowVideoAltBinding,
+        name: "Omni 1.2 Flash（备用账号）",
+        connectionName: "Google Flow 备用",
+        kind: "video",
+        features: ["云端浏览器", "15s", "原生 720p", "flow_video_credits"],
+        availability: "configured",
+        verificationNote: "实时网页核价",
+        isDefault: false,
+        costSummary: "实时页面报价（flow_video_credits）",
+        externalUnit: "flow_video_credits",
+        capabilitySummary: {
+          durationSecondsMin: 15,
+          durationSecondsMax: 15,
+          aspectRatios: ["16:9", "9:16"],
+          resolutions: ["720p"],
+          audioModes: ["native", "none"],
+          supportsReferenceImages: true,
+        },
+      },
+      {
+        binding: arkVideoBinding,
+        name: "Seedance 2.5",
+        connectionName: "火山方舟",
+        kind: "video",
+        features: ["图生视频"],
+        availability: "configured",
+        verificationNote: "ark",
+        isDefault: false,
+        capabilitySummary: {
+          durationSecondsMin: 5,
+          durationSecondsMax: 15,
+          aspectRatios: ["16:9", "9:16"],
+          resolutions: ["720p"],
+          audioModes: ["native", "none"],
+          supportsReferenceImages: true,
+        },
+      },
+      {
+        binding: colabVideoBinding,
+        name: "LTX-2.5 Distilled",
+        connectionName: "Google Colab",
+        kind: "video",
+        features: ["i2v"],
+        availability: "configured",
+        verificationNote: "colab",
+        isDefault: false,
+        capabilitySummary: {
+          durationSecondsMin: 5,
+          durationSecondsMax: 15,
+          aspectRatios: ["16:9"],
+          resolutions: ["720p"],
+          audioModes: ["native", "none"],
+          requiresFirstFrame: true,
+          supportsReferenceImages: false,
+        },
+      },
+    ];
+
+    // 模拟真实服务端 rebind：仅更新 model（并刷新摘要），严格保留原 inputs 与参考图/首尾帧/源视频槽位。
+    const applyRebindPreservingInputs = (p: Proposal, changes: Array<{ operationId: string; model: ModelBinding }>): Proposal => {
+      const next = structuredClone(p);
+      next.revision += 1;
+      next.digest = `${p.digest}-r${next.revision}`;
+      for (const ch of changes) {
+        const target = next.spec.operations.find(op => op.operationId === ch.operationId);
+        if (target && target.kind !== "render") target.model = ch.model;
+      }
+      return next;
+    };
+
+    // 2a) 源视频编辑（edit）：非 Flow 禁选；同渠道换绑 Flow 备用连接后完整保留 sourceVideoSlot/videoMode/源视频输入
+    const sourceEditProposal = flowProposal(1);
+    const editOp = sourceEditProposal.spec.operations[0]!;
+    if (editOp.kind !== "video") throw new Error("expected video op");
+    editOp.inputs = [
+      { kind: "artifact_revision", artifactId: "art-src", revisionId: "rev-src", digest: "d-src" },
+      { kind: "text", text: "去掉耳机，换成红色夹克" },
+    ];
+    editOp.parameters = {
+      durationSeconds: 15,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audioMode: "native",
+      outputCount: 1,
+      sourceVideoSlot: 0,
+      videoMode: "edit",
+    };
+    const editArtifacts = [{ id: "art-src", kind: "video" as const, title: "咖啡馆原片.mp4", revisionId: "rev-src", revisionNumber: 1, workId: "work", updatedAt: "2026-12-03T14:00:00Z" }];
+    let currentEditProposal = sourceEditProposal;
+    const onRebindEdit = vi.fn(async (p: Proposal, changes: Array<{ operationId: string; model: ModelBinding }>) => {
+      currentEditProposal = applyRebindPreservingInputs(p, changes);
+      return currentEditProposal;
+    });
+    const editView = render(
+      <ProposalCard proposal={currentEditProposal} artifacts={editArtifacts} poolModels={poolModels} onRebind={onRebindEdit} />,
+    );
+    expect(editView.container.querySelector(".agent-proposal-operations")).toHaveTextContent("源视频编辑");
+    expect(editView.getByRole("group", { name: "镜头 1 源视频" })).toHaveTextContent("源视频（编辑）：咖啡馆原片.mp4 · v1");
+    await userEvent.click(editView.getByRole("button", { name: "调整模型" }));
+    const editSelect = editView.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    const arkOption = [...editSelect.options].find(opt => opt.value === arkVideoBinding.configurationRevisionId);
+    const flowOption = [...editSelect.options].find(opt => opt.value === FLOW_VIDEO_BINDING.configurationRevisionId);
+    const flowAltOption = [...editSelect.options].find(opt => opt.value === flowVideoAltBinding.configurationRevisionId);
+    expect(flowOption?.disabled).toBe(false);
+    expect(flowAltOption?.disabled).toBe(false);
+    expect(arkOption?.disabled).toBe(true);
+    expect(arkOption?.textContent).toContain("源视频编辑或延伸仅 Google Flow 支持");
+
+    await userEvent.selectOptions(editSelect, flowVideoAltBinding.configurationRevisionId);
+    expect(onRebindEdit).toHaveBeenCalledWith(sourceEditProposal, [{ operationId: "shot-1", model: flowVideoAltBinding }]);
+    editView.rerender(<ProposalCard proposal={currentEditProposal} artifacts={editArtifacts} poolModels={poolModels} onRebind={onRebindEdit} />);
+    const reboundEditOp = currentEditProposal.spec.operations[0]!;
+    expect(reboundEditOp.kind === "video" && reboundEditOp.parameters.sourceVideoSlot).toBe(0);
+    expect(reboundEditOp.kind === "video" && reboundEditOp.parameters.videoMode).toBe("edit");
+    expect(reboundEditOp.inputs).toEqual(editOp.inputs);
+    expect(editView.getByRole("group", { name: "镜头 1 源视频" })).toHaveTextContent("源视频（编辑）：咖啡馆原片.mp4 · v1");
+    expect(editView.container.querySelector(".agent-proposal-operations")).toHaveTextContent("去掉耳机，换成红色夹克");
+    editView.unmount();
+
+    // 2b) 源视频延伸（extend）+ 源视频与参考图混用均受保护
+    const extendProposal = structuredClone(sourceEditProposal);
+    const extendOp = extendProposal.spec.operations[0]!;
+    if (extendOp.kind !== "video") throw new Error("expected video op");
+    extendOp.parameters.videoMode = "extend";
+    const extendView = render(<ProposalCard proposal={extendProposal} artifacts={editArtifacts} poolModels={poolModels} onRebind={async p => p} />);
+    expect(extendView.container.querySelector(".agent-proposal-operations")).toHaveTextContent("源视频延伸");
+    expect(extendView.getByRole("group", { name: "镜头 1 源视频" })).toHaveTextContent("源视频（延伸）：咖啡馆原片.mp4 · v1");
+    await userEvent.click(extendView.getByRole("button", { name: "调整模型" }));
+    const extendSelect = extendView.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    expect([...extendSelect.options].find(opt => opt.value === arkVideoBinding.configurationRevisionId)?.disabled).toBe(true);
+    extendView.unmount();
+
+    const mixedSourceRef = structuredClone(sourceEditProposal);
+    const mixedSrcOp = mixedSourceRef.spec.operations[0]!;
+    if (mixedSrcOp.kind !== "video") throw new Error("expected video op");
+    mixedSrcOp.parameters.referenceImageSlots = [1];
+    const mixedSrcView = render(<ProposalCard proposal={mixedSourceRef} poolModels={poolModels} onRebind={async p => p} />);
+    await userEvent.click(mixedSrcView.getByRole("button", { name: "调整模型" }));
+    const mixedSrcSelect = mixedSrcView.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    const mixedFlowOpt = [...mixedSrcSelect.options].find(opt => opt.value === FLOW_VIDEO_BINDING.configurationRevisionId);
+    expect(mixedFlowOpt?.disabled).toBe(true);
+    expect(mixedFlowOpt?.textContent).toContain("Flow 源视频不能与首尾帧或参考图混用");
+    mixedSrcView.unmount();
+
+    // 2c) 参考图 3 张：Flow/Ark 均可换绑，Colab 禁用；Flow -> Ark 换绑后保留全部 3 张参考图与提示词；4 张参考图禁 Flow
+    const threeRefProposal = flowProposal(1);
+    const refOp = threeRefProposal.spec.operations[0]!;
+    if (refOp.kind !== "video") throw new Error("expected video op");
+    refOp.inputs = [
+      { kind: "artifact_revision", artifactId: "art-1", revisionId: "rev-1", digest: "d1" },
+      { kind: "artifact_revision", artifactId: "art-2", revisionId: "rev-2", digest: "d2" },
+      { kind: "artifact_revision", artifactId: "art-3", revisionId: "rev-3", digest: "d3" },
+      { kind: "text", text: "保持同一人物走过街头" },
+    ];
+    refOp.parameters = {
+      durationSeconds: 15,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audioMode: "native",
+      outputCount: 1,
+      referenceImageSlots: [0, 1, 2],
+    };
+    const refArtifacts = [
+      { id: "art-1", kind: "image" as const, title: "角色正脸", revisionId: "rev-1", revisionNumber: 1, workId: "work", updatedAt: "2026-12-03T14:00:00Z" },
+      { id: "art-2", kind: "image" as const, title: "服装参考", revisionId: "rev-2", revisionNumber: 1, workId: "work", updatedAt: "2026-12-03T14:00:00Z" },
+      { id: "art-3", kind: "image" as const, title: "街景参考", revisionId: "rev-3", revisionNumber: 1, workId: "work", updatedAt: "2026-12-03T14:00:00Z" },
+    ];
+    let currentRefProposal = threeRefProposal;
+    const onRebindRef = vi.fn(async (p: Proposal, changes: Array<{ operationId: string; model: ModelBinding }>) => {
+      currentRefProposal = applyRebindPreservingInputs(p, changes);
+      return currentRefProposal;
+    });
+    const refView = render(
+      <ProposalCard proposal={currentRefProposal} artifacts={refArtifacts} poolModels={poolModels} onRebind={onRebindRef} />,
+    );
+    expect(refView.container.querySelector(".agent-proposal-operations")).toHaveTextContent("参考图 3 张");
+    await userEvent.click(refView.getByRole("button", { name: "调整模型" }));
+    const refSelect = refView.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    expect([...refSelect.options].find(opt => opt.value === FLOW_VIDEO_BINDING.configurationRevisionId)?.disabled).toBe(false);
+    expect([...refSelect.options].find(opt => opt.value === arkVideoBinding.configurationRevisionId)?.disabled).toBe(false);
+    expect([...refSelect.options].find(opt => opt.value === colabVideoBinding.configurationRevisionId)?.disabled).toBe(true);
+
+    // 真实换绑 Flow -> Ark，重渲染后验证 3 张参考图槽位、锚点与提示词均未丢失
+    await userEvent.selectOptions(refSelect, arkVideoBinding.configurationRevisionId);
+    expect(onRebindRef).toHaveBeenCalledWith(threeRefProposal, [{ operationId: "shot-1", model: arkVideoBinding }]);
+    refView.rerender(<ProposalCard proposal={currentRefProposal} artifacts={refArtifacts} poolModels={poolModels} onRebind={onRebindRef} />);
+    const reboundRefOp = currentRefProposal.spec.operations[0]!;
+    expect(reboundRefOp.kind === "video" && reboundRefOp.parameters.referenceImageSlots).toEqual([0, 1, 2]);
+    expect(reboundRefOp.inputs).toEqual(refOp.inputs);
+    const refAnchorGroup = refView.getByRole("group", { name: "镜头 1 参考图" });
+    expect(refAnchorGroup).toHaveTextContent("角色正脸 · v1");
+    expect(refAnchorGroup).toHaveTextContent("服装参考 · v1");
+    expect(refAnchorGroup).toHaveTextContent("街景参考 · v1");
+    expect(refView.container.querySelector(".agent-proposal-operations")).toHaveTextContent("参考图 3 张");
+    refView.unmount();
+
+    // 4 张参考图：Flow 禁用（上限 3 张），Ark 仍可选
+    const fourRefProposal = structuredClone(threeRefProposal);
+    const fourRefOp = fourRefProposal.spec.operations[0]!;
+    if (fourRefOp.kind !== "video") throw new Error("expected video op");
+    fourRefOp.inputs.splice(3, 0, { kind: "artifact_revision", artifactId: "art-4", revisionId: "rev-4", digest: "d4" });
+    fourRefOp.parameters.referenceImageSlots = [0, 1, 2, 3];
+    const fourRefView = render(<ProposalCard proposal={fourRefProposal} poolModels={poolModels} onRebind={async p => p} />);
+    await userEvent.click(fourRefView.getByRole("button", { name: "调整模型" }));
+    const fourRefSelect = fourRefView.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    const flowFourOpt = [...fourRefSelect.options].find(opt => opt.value === FLOW_VIDEO_BINDING.configurationRevisionId);
+    expect(flowFourOpt?.disabled).toBe(true);
+    expect(flowFourOpt?.textContent).toContain("Flow 每次最多支持 3 张参考图");
+    expect([...fourRefSelect.options].find(opt => opt.value === arkVideoBinding.configurationRevisionId)?.disabled).toBe(false);
+    fourRefView.unmount();
+
+    // 2d) 首尾帧：Ark -> Flow 换绑保留首尾帧锚点与输入；Colab 禁用；上游待生成首帧图与首尾帧混参考图禁 Flow
+    const flProposal = flowProposal(1);
+    const flOp = flProposal.spec.operations[0]!;
+    if (flOp.kind !== "video") throw new Error("expected video op");
+    flOp.model = arkVideoBinding;
+    delete flOp.externalQuote;
+    flOp.inputs = [
+      { kind: "artifact_revision", artifactId: "art-1", revisionId: "rev-1", digest: "d1" },
+      { kind: "artifact_revision", artifactId: "art-2", revisionId: "rev-2", digest: "d2" },
+      { kind: "text", text: "从晴天街角平稳过渡到夜景霓虹" },
+    ];
+    flOp.parameters = {
+      durationSeconds: 15,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audioMode: "native",
+      firstFrameSlot: 0,
+      lastFrameSlot: 1,
+    };
+    let currentFlProposal = flProposal;
+    const onRebindFl = vi.fn(async (p: Proposal, changes: Array<{ operationId: string; model: ModelBinding }>) => {
+      currentFlProposal = applyRebindPreservingInputs(p, changes);
+      return currentFlProposal;
+    });
+    const flView = render(
+      <ProposalCard proposal={currentFlProposal} artifacts={refArtifacts} poolModels={poolModels} onRebind={onRebindFl} />,
+    );
+    expect(flView.container.querySelector(".agent-proposal-operations")).toHaveTextContent("首尾帧");
+    await userEvent.click(flView.getByRole("button", { name: "调整模型" }));
+    const flSelect = flView.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    expect([...flSelect.options].find(opt => opt.value === FLOW_VIDEO_BINDING.configurationRevisionId)?.disabled).toBe(false);
+    expect([...flSelect.options].find(opt => opt.value === colabVideoBinding.configurationRevisionId)?.disabled).toBe(true);
+
+    await userEvent.selectOptions(flSelect, FLOW_VIDEO_BINDING.configurationRevisionId);
+    expect(onRebindFl).toHaveBeenCalledWith(flProposal, [{ operationId: "shot-1", model: FLOW_VIDEO_BINDING }]);
+    flView.rerender(<ProposalCard proposal={currentFlProposal} artifacts={refArtifacts} poolModels={poolModels} onRebind={onRebindFl} />);
+    const reboundFlOp = currentFlProposal.spec.operations[0]!;
+    expect(reboundFlOp.kind === "video" && reboundFlOp.parameters.firstFrameSlot).toBe(0);
+    expect(reboundFlOp.kind === "video" && reboundFlOp.parameters.lastFrameSlot).toBe(1);
+    expect(reboundFlOp.inputs).toEqual(flOp.inputs);
+    const flAnchors = flView.getByRole("group", { name: "镜头 1 参考图" });
+    expect(flAnchors).toHaveTextContent("首帧参考：角色正脸 · v1");
+    expect(flAnchors).toHaveTextContent("尾帧参考：服装参考 · v1");
+    flView.unmount();
+
+    // 上游 operation_output 首帧图不可直接换绑到 Flow
+    const upstreamFl = structuredClone(flProposal);
+    const upstreamOp = upstreamFl.spec.operations[0]!;
+    if (upstreamOp.kind !== "video") throw new Error("expected video op");
+    upstreamOp.inputs[0] = { kind: "operation_output", producerOperationId: "img-1", outputSlot: "image" };
+    const upstreamView = render(<ProposalCard proposal={upstreamFl} poolModels={poolModels} onRebind={async p => p} />);
+    await userEvent.click(upstreamView.getByRole("button", { name: "调整模型" }));
+    const upstreamSelect = upstreamView.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    const flowUpOpt = [...upstreamSelect.options].find(opt => opt.value === FLOW_VIDEO_BINDING.configurationRevisionId);
+    expect(flowUpOpt?.disabled).toBe(true);
+    expect(flowUpOpt?.textContent).toContain("Flow 仅支持已存在的图片或视频");
+    upstreamView.unmount();
+  });
+
+  it("源视频 edit/extend 新时长协议：10s 编辑显示源片时长与 0 高清预算、15s 延伸不固定产出 15s 且按实测 23s 展示、多候选标明基于同一条源片", async () => {
+    const flowVideoAltBinding: ModelBinding = {
+      providerId: "flow-browser",
+      modelId: "omni-flash-1.2",
+      connectionId: "conn-flow-2",
+      configurationRevisionId: "cfg-flow-video-2",
+    };
+    const arkVideoBinding: ModelBinding = {
+      providerId: "ark",
+      modelId: "doubao-seedance-2-5-260628",
+      connectionId: "conn-ark-1",
+      configurationRevisionId: "cfg-ark-1",
+    };
+    const poolModels: Bootstrap["models"] = [
+      {
+        ...FLOW_BOOTSTRAP.models[0]!,
+        capabilitySummary: {
+          durationSecondsMin: 15,
+          durationSecondsMax: 15,
+          aspectRatios: ["16:9", "9:16"],
+          resolutions: ["720p"],
+          audioModes: ["native", "none"],
+          supportsReferenceImages: true,
+        },
+      },
+      {
+        binding: flowVideoAltBinding,
+        name: "Omni 1.2 Flash（备用）",
+        connectionName: "Google Flow 备用",
+        kind: "video",
+        features: ["云端浏览器", "15s", "原生 720p", "flow_video_credits"],
+        availability: "configured",
+        verificationNote: "实时网页核价",
+        isDefault: false,
+        costSummary: "实时页面报价（flow_video_credits）",
+        externalUnit: "flow_video_credits",
+        capabilitySummary: {
+          durationSecondsMin: 15,
+          durationSecondsMax: 15,
+          aspectRatios: ["16:9", "9:16"],
+          resolutions: ["720p"],
+          audioModes: ["native", "none"],
+          supportsReferenceImages: true,
+        },
+      },
+      {
+        binding: arkVideoBinding,
+        name: "Seedance 2.5",
+        connectionName: "火山方舟",
+        kind: "video",
+        features: ["图生视频"],
+        availability: "configured",
+        verificationNote: "ark",
+        isDefault: false,
+        capabilitySummary: {
+          durationSecondsMin: 5,
+          durationSecondsMax: 15,
+          aspectRatios: ["16:9", "9:16"],
+          resolutions: ["720p"],
+          audioModes: ["native", "none"],
+          supportsReferenceImages: true,
+        },
+      },
+    ];
+    const srcArtifacts = [
+      { id: "art-src-10", kind: "video" as const, title: "街角10秒原片.mp4", revisionId: "rev-src-10", revisionNumber: 1, workId: "work", updatedAt: "2026-12-03T14:00:00Z" },
+      { id: "art-src-15", kind: "video" as const, title: "海边15秒原片.mp4", revisionId: "rev-src-15", revisionNumber: 1, workId: "work", updatedAt: "2026-12-03T14:00:00Z" },
+    ];
+
+    // 1) 10 秒源视频编辑：durationSeconds=10，hdMaxCredits=max(0,10-10)=0，不被 15s 固定时长误拦，也不误标每条 15 秒
+    const edit10 = flowProposal(1);
+    const edit10Op = edit10.spec.operations[0]!;
+    if (edit10Op.kind !== "video") throw new Error("expected video op");
+    edit10Op.inputs = [
+      { kind: "artifact_revision", artifactId: "art-src-10", revisionId: "rev-src-10", digest: "d-10" },
+      { kind: "text", text: "把天色改成黄昏暖光" },
+    ];
+    edit10Op.parameters = {
+      durationSeconds: 10,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audioMode: "native",
+      outputCount: 1,
+      hdMaxCredits: 0,
+      sourceVideoSlot: 0,
+      videoMode: "edit",
+    };
+    let currentEdit10 = edit10;
+    const onRebindEdit10 = vi.fn(async (p: Proposal, changes: Array<{ operationId: string; model: ModelBinding }>) => {
+      const next = structuredClone(p);
+      next.revision += 1;
+      next.digest = `${p.digest}-r${next.revision}`;
+      const target = next.spec.operations[0]!;
+      if (target.kind === "video") target.model = changes[0]!.model;
+      currentEdit10 = next;
+      return next;
+    });
+    const edit10View = render(
+      <ProposalCard proposal={currentEdit10} artifacts={srcArtifacts} poolModels={poolModels} onRebind={onRebindEdit10} />,
+    );
+    expect(edit10View.container.querySelector(".agent-proposal-final")).toHaveTextContent("源视频编辑 · 源片 10 秒（产出 1 条原片）");
+    expect(edit10View.container.textContent).not.toMatch(/每条 15 秒|固定 15/);
+    expect(edit10View.container.querySelector(".agent-flow-hd-budget-note")).toHaveTextContent("额外预算上限 0 Flow 视频积分");
+    expect(edit10View.container.querySelector(".agent-proposal-operations")).toHaveTextContent("源视频编辑 · 源片 10 秒");
+    expect(edit10View.container.querySelector(".agent-proposal-operations")).toHaveTextContent("原生720p，优先下载官方1080p（额外 0 积分）");
+
+    // 真实交互：展开「调整模型」，验证 10s 源视频允许保留/切换到 Flow 备用连接（不受 15s 限制误禁用），仍禁用非 Flow
+    await userEvent.click(edit10View.getByRole("button", { name: "调整模型" }));
+    const edit10Select = edit10View.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    expect([...edit10Select.options].find(opt => opt.value === FLOW_VIDEO_BINDING.configurationRevisionId)?.disabled).toBe(false);
+    expect([...edit10Select.options].find(opt => opt.value === flowVideoAltBinding.configurationRevisionId)?.disabled).toBe(false);
+    expect([...edit10Select.options].find(opt => opt.value === arkVideoBinding.configurationRevisionId)?.disabled).toBe(true);
+    await userEvent.selectOptions(edit10Select, flowVideoAltBinding.configurationRevisionId);
+    expect(onRebindEdit10).toHaveBeenCalledWith(edit10, [{ operationId: "shot-1", model: flowVideoAltBinding }]);
+    edit10View.rerender(<ProposalCard proposal={currentEdit10} artifacts={srcArtifacts} poolModels={poolModels} onRebind={onRebindEdit10} />);
+    expect(edit10View.getByRole("group", { name: "镜头 1 源视频" })).toHaveTextContent("源视频（编辑）：街角10秒原片.mp4 · v1");
+    edit10View.unmount();
+
+    const edit10Run = flowRun(edit10);
+    edit10Run.operations[0]!.media = { format: "media", blobId: "blob-edit-10", mimeType: "video/mp4", durationMs: 10040 };
+    edit10Run.operations[0]!.usage = {
+      externalUnit: "flow_video_credits", width: 1920, height: 1080, resolution: "1080p", mediaDurationMs: 10040,
+      flow: { channel: "flow_video", quoteId: "qt-1", creditsQuoted: 10, outputCount: 1, downloadOption: "1080p_zero_credits" },
+    };
+    const onOpenEdit10 = vi.fn();
+    const edit10RunView = render(
+      <RunCard run={edit10Run} proposals={[edit10]} onCancel={vi.fn()} onOpen={onOpenEdit10} simulated={false} />,
+    );
+    expect(edit10RunView.container.querySelector(".agent-proposal-final")).toHaveTextContent("源视频编辑 · 源片 10 秒（产出 1 条原片）");
+    expect(edit10RunView.container.querySelector(".agent-run-operations")).toHaveTextContent("原片 1 · 实际 10.04 秒 · 1080p（1920×1080） · 官方重塑 1080p（0 积分）");
+    expect(edit10RunView.container.textContent).not.toContain("每条 15 秒");
+    await userEvent.click(edit10RunView.getByRole("button", { name: "查看原片 1" }));
+    expect(onOpenEdit10).toHaveBeenCalledWith("art-1", "rev-1");
+    edit10RunView.unmount();
+
+    // 2) 15 秒源视频延伸：hdMaxCredits=max(0,15-10)=5，提案不标“每条 15 秒”，结束后按实测 23 秒显示（含刷新无提案态）
+    const extend15 = flowProposal(1);
+    const extend15Op = extend15.spec.operations[0]!;
+    if (extend15Op.kind !== "video") throw new Error("expected video op");
+    extend15Op.inputs = [
+      { kind: "artifact_revision", artifactId: "art-src-15", revisionId: "rev-src-15", digest: "d-15" },
+      { kind: "text", text: "镜头继续向前推进，海浪拍岸" },
+    ];
+    extend15Op.parameters = {
+      durationSeconds: 15,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audioMode: "native",
+      outputCount: 1,
+      hdMaxCredits: 5,
+      sourceVideoSlot: 0,
+      videoMode: "extend",
+    };
+    const extend15View = render(<ProposalCard proposal={extend15} artifacts={srcArtifacts} poolModels={poolModels} />);
+    expect(extend15View.container.querySelector(".agent-proposal-final")).toHaveTextContent("源视频延伸 · 源片 15 秒（延伸后按实际产出时长）");
+    expect(extend15View.container.textContent).not.toContain("每条 15 秒");
+    expect(extend15View.container.querySelector(".agent-proposal-operations")).toHaveTextContent("源视频延伸 · 源片 15 秒（延伸后按实际产出时长）");
+    expect(extend15View.container.querySelector(".agent-flow-hd-budget-note")).toHaveTextContent("本镜最多另用 5 Flow 视频积分");
+    extend15View.unmount();
+
+    const extend15Run = flowRun(extend15);
+    extend15Run.operations[0]!.media = { format: "media", blobId: "blob-ext-23", mimeType: "video/mp4", durationMs: 23000 };
+    extend15Run.operations[0]!.usage = {
+      externalUnit: "flow_video_credits", width: 1920, height: 1080, resolution: "1080p", mediaDurationMs: 23000,
+      flow: { channel: "flow_video", quoteId: "qt-1", creditsQuoted: 10, outputCount: 1, downloadOption: "1080p_credits" },
+    };
+    const extendRunWithProp = render(
+      <RunCard run={extend15Run} proposals={[extend15]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={false} />,
+    );
+    expect(extendRunWithProp.container.querySelector(".agent-proposal-final")).toHaveTextContent("源视频延伸 · 源片 15 秒（延伸后按实际产出时长）");
+    expect(extendRunWithProp.container.querySelector(".agent-run-operations")).toHaveTextContent("原片 1 · 实际 23 秒 · 1080p（1920×1080） · 官方重塑 1080p（积分授权）");
+    expect(extendRunWithProp.container.textContent).not.toMatch(/每条 15 秒|实际 15 秒/);
+    expect(extendRunWithProp.getByRole("button", { name: "查看原片 1" })).toBeVisible();
+    extendRunWithProp.unmount();
+
+    // 刷新后原提案暂不可读时，23s 实测产出也不误标「每条 15 秒」
+    const extendRunRestored = render(
+      <RunCard run={extend15Run} proposals={[]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={false} />,
+    );
+    expect(extendRunRestored.container.querySelector(".agent-proposal-final")).toHaveTextContent("生成 1 条原片（按实际产出时长）");
+    expect(extendRunRestored.container.textContent).not.toContain("每条 15 秒");
+    expect(extendRunRestored.container.querySelector(".agent-run-operations")).toHaveTextContent("原片 1 · 实际 23 秒");
+    expect(extendRunRestored.getByRole("button", { name: "查看原片 1" })).toBeVisible();
+    extendRunRestored.unmount();
+
+    // 3) 源视频多候选：10s 编辑 3 候选 & 15s 延伸 2 候选，明确「基于同一条源片」、不与普通分镜混同、无假合计
+    const editCand3 = flowProposal(3);
+    editCand3.spec.operations.forEach((op, idx) => {
+      if (op.kind === "video") {
+        op.operationId = `flow-cand-${idx + 1}-edit10`;
+        op.inputs = [
+          { kind: "artifact_revision", artifactId: "art-src-10", revisionId: "rev-src-10", digest: "d-10" },
+          { kind: "text", text: `编辑候选 ${idx + 1}：改为冷色雨夜` },
+        ];
+        op.parameters = {
+          durationSeconds: 10,
+          aspectRatio: "16:9",
+          resolution: "720p",
+          audioMode: "native",
+          outputCount: 1,
+          hdMaxCredits: 0,
+          sourceVideoSlot: 0,
+          videoMode: "edit",
+        };
+      }
+    });
+    editCand3.spec.finalOutput.operationId = "flow-cand-3-edit10";
+    const editCand3View = render(<ProposalCard proposal={editCand3} artifacts={srcArtifacts} poolModels={poolModels} />);
+    expect(editCand3View.container.querySelector(".agent-proposal-final")).toHaveTextContent(
+      "单镜生成 3 个候选版本 · 基于同一条 10 秒源片编辑（各独立报价与回执，不累加为总时长）",
+    );
+    expect(editCand3View.container.querySelector(".agent-flow-video-quote-note")).toHaveTextContent("确认一次，基于同一条源片生成 3 个候选（各独立生成一次）");
+    expect(editCand3View.container.querySelector(".agent-flow-hd-budget-note")).toHaveTextContent("每版额外预算上限 0 Flow 视频积分（共 3 版）");
+    expect(editCand3View.container.textContent).not.toMatch(/30\s*秒|45\s*秒|每条 15 秒|分 3 镜/);
+    const editCandItems = editCand3View.container.querySelectorAll(".agent-proposal-operations > li");
+    expect(editCandItems).toHaveLength(3);
+    expect(editCandItems[0]?.querySelector("strong")).toHaveTextContent("候选 1");
+    editCand3View.unmount();
+
+    const extendCand2 = flowProposal(2);
+    extendCand2.spec.operations.forEach((op, idx) => {
+      if (op.kind === "video") {
+        op.operationId = `flow-cand-${idx + 1}-ext15`;
+        op.inputs = [
+          { kind: "artifact_revision", artifactId: "art-src-15", revisionId: "rev-src-15", digest: "d-15" },
+          { kind: "text", text: `延伸候选 ${idx + 1}：镜头抬升展示海岸线` },
+        ];
+        op.parameters = {
+          durationSeconds: 15,
+          aspectRatio: "16:9",
+          resolution: "720p",
+          audioMode: "native",
+          outputCount: 1,
+          hdMaxCredits: 5,
+          sourceVideoSlot: 0,
+          videoMode: "extend",
+        };
+      }
+    });
+    extendCand2.spec.finalOutput.operationId = "flow-cand-2-ext15";
+    const extendCand2View = render(<ProposalCard proposal={extendCand2} artifacts={srcArtifacts} poolModels={poolModels} />);
+    expect(extendCand2View.container.querySelector(".agent-proposal-final")).toHaveTextContent(
+      "单镜生成 2 个候选版本 · 基于同一条 15 秒源片延伸（延伸后按各版实际产出时长，独立报价与回执，不累加为总时长）",
+    );
+    expect(extendCand2View.container.querySelector(".agent-flow-hd-budget-note")).toHaveTextContent("每版最多另用 5 Flow 视频积分，共 2 版合计最多另用 10 Flow 视频积分");
+    expect(extendCand2View.container.textContent).not.toMatch(/每版 15 秒|30\s*秒|分 2 镜/);
+    extendCand2View.unmount();
+
+    const extendCandRun = flowRun(extendCand2);
+    extendCandRun.operations[0]!.media = { format: "media", blobId: "blob-c1", mimeType: "video/mp4", durationMs: 22800 };
+    extendCandRun.operations[0]!.usage = { externalUnit: "flow_video_credits", width: 1920, height: 1080, resolution: "1080p", mediaDurationMs: 22800 };
+    extendCandRun.operations[1]!.media = { format: "media", blobId: "blob-c2", mimeType: "video/mp4", durationMs: 23400 };
+    extendCandRun.operations[1]!.usage = { externalUnit: "flow_video_credits", width: 1920, height: 1080, resolution: "1080p", mediaDurationMs: 23400 };
+    const extendCandRunView = render(
+      <RunCard run={extendCandRun} proposals={[extendCand2]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={false} />,
+    );
+    expect(extendCandRunView.container.querySelector(".agent-proposal-final")).toHaveTextContent("单镜生成 2 个候选版本 · 基于同一条 15 秒源片延伸");
+    const candSteps = extendCandRunView.container.querySelectorAll(".agent-run-operations li");
+    expect(candSteps[0]).toHaveTextContent("候选 1 · 实际 22.8 秒");
+    expect(candSteps[1]).toHaveTextContent("候选 2 · 实际 23.4 秒");
+    expect(extendCandRunView.container.textContent).not.toMatch(/每版 15 秒|46\.2\s*秒/);
+    expect(extendCandRunView.getByRole("button", { name: "查看候选 1" })).toBeVisible();
+    expect(extendCandRunView.getByRole("button", { name: "查看候选 2" })).toBeVisible();
+    extendCandRunView.unmount();
+
+    // 刷新无提案的延伸多候选也不伪造固定每版时长
+    const extendCandRestored = render(
+      <RunCard run={extendCandRun} proposals={[]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={false} />,
+    );
+    expect(extendCandRestored.container.querySelector(".agent-proposal-final")).toHaveTextContent("单镜生成 2 个候选版本（独立报价与回执，不累加为总时长）");
+    expect(extendCandRestored.container.textContent).not.toMatch(/每版 \d+ 秒/);
+    extendCandRestored.unmount();
+
+    // 4) 普通文字/图像 10s 不放宽：换绑到 Flow 仍严格受 15s 限制阻断
+    const plainText10 = flowProposal(1);
+    const plainOp = plainText10.spec.operations[0]!;
+    if (plainOp.kind !== "video") throw new Error("expected video op");
+    plainOp.model = arkVideoBinding;
+    delete plainOp.externalQuote;
+    plainOp.parameters.durationSeconds = 10;
+    const plainView = render(<ProposalCard proposal={plainText10} poolModels={poolModels} onRebind={async p => p} />);
+    await userEvent.click(plainView.getByRole("button", { name: "调整模型" }));
+    const plainSelect = plainView.getByLabelText("选择本次视频模型") as HTMLSelectElement;
+    const flowPlainOpt = [...plainSelect.options].find(opt => opt.value === FLOW_VIDEO_BINDING.configurationRevisionId);
+    expect(flowPlainOpt?.disabled).toBe(true);
+    expect(flowPlainOpt?.textContent).toContain("仅支持 固定 15s（当前 10s）");
+    plainView.unmount();
+  });
 });

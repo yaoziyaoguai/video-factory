@@ -32,7 +32,7 @@
 | 交付与目标 | `ToolDelivery`、`LocalOutputInput`、`ReviewGroupTarget`、`ReviewItemTarget`、`ReviewTarget`、`FrozenReviewTarget`；同次分配新身份 |
 | 工程工具 | `CreativeProjectContent`、`ProjectFile`、`ToolPublishProject`、`CodeProjectParameters`、`ToolRenderProject`、`LocalCreationReceipt` |
 | 运行与快照 | `RunOrigin`、`ProductionSpec`、`LocalCreationSpec`、`ExecutionSnapshotSpec`、`StoredExecutionSnapshot`、`ExecutionInput`；本地财务为 null |
-| 作品库引用 | `LibraryVideo`、`LibraryMaterial`、`LibrarySelection`、`LibrarySelectionSource`；Message 持久回传准确选材 |
+| 作品库引用 | `LibraryVideo`、`LibraryMaterial`、`LibraryAsset`、`LibraryAssetPage`、`LibrarySelection`、`LibrarySelectionSource`、`ToolListLibraryAssets`、`LibraryAssetSearchResult`；Message 持久回传准确选材 |
 | 可操作状态 | `SkillPackage.runtimeStatus/runtimeMissing`、`Proposal.acceptanceBlocker` 与 `AcceptanceBlocker` |
 | 免费配音 | `ToolDubFree`、`DubFreeResult`、`DubbedSpeechMeta`、`SpeechBoundary`；准确音频修订保存原文、生成参数与源时间边界 |
 

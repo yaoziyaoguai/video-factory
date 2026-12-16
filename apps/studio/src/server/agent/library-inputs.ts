@@ -38,6 +38,39 @@ export async function ensureLibraryInputs(
 // 发送时 planLibrarySelections 已验证选材落在定稿留存清单里；这里只按冻结修订重新解析
 // 输入位置。修订行不存在（历史数据被外部清理）就没有可准备的原字节，跳过该来源。
 function libraryInputItem(db: AgentDatabase, selection: LibrarySelection): { sourceKey: string; path: string; blobId: string } | null {
+  if ("kind" in selection) {
+    const { ref } = selection;
+    if (ref.kind === "artifact_revision") {
+      const revision = getRevisionRow(db, ref.artifactId, ref.revisionId);
+      if (!revision) return null;
+      const content = JSON.parse(revision.content_json) as { format?: string; blobId?: string; mimeType?: MediaContent["mimeType"] };
+      const extension = content.format === "media" && content.mimeType ? MEDIA_INPUT_EXTENSION[content.mimeType] : undefined;
+      if (content.format !== "media" || !content.blobId || !extension) return null;
+      const blob = db.prepare("SELECT purged_at FROM production_blobs WHERE id=?").get(content.blobId) as { purged_at: string | null } | undefined;
+      if (!blob || blob.purged_at !== null) return null;
+      return {
+        sourceKey: `asset-rev:${ref.artifactId}:${ref.revisionId}`,
+        path: `inputs/library/asset-${ref.revisionId}${extension}`,
+        blobId: content.blobId,
+      };
+    }
+    const blob = db.prepare("SELECT mime_type, purged_at FROM production_blobs WHERE id=?")
+      .get(ref.blobId) as { mime_type: MediaContent["mimeType"]; purged_at: string | null } | undefined;
+    const extension = blob && blob.purged_at === null ? MEDIA_INPUT_EXTENSION[blob.mime_type] : undefined;
+    if (!extension) return null;
+    if (ref.kind === "attempt_output") {
+      return {
+        sourceKey: `asset-attempt:${ref.runId}:${ref.operationId}:${ref.attemptId}:${ref.blobId}`,
+        path: `inputs/library/attempt-${ref.attemptId}${extension}`,
+        blobId: ref.blobId,
+      };
+    }
+    return {
+      sourceKey: `asset-op:${ref.runId}:${ref.operationId}:${ref.blobId}`,
+      path: `inputs/library/op-${ref.runId}-${ref.operationId}${extension}`,
+      blobId: ref.blobId,
+    };
+  }
   const source = selection.source.kind === "finalized_video" ? { kind: "artifact_revision" as const, ...selection.sourceVideo } : selection.source;
   if (source.kind === "run_input") {
     const blob = db.prepare("SELECT mime_type FROM production_blobs WHERE id=?").get(source.blobId) as { mime_type: MediaContent["mimeType"] } | undefined;

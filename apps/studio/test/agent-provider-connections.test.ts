@@ -751,7 +751,7 @@ test("目录同步与探活拦截私网 IP 字面量及解析到内网的自定�
   assert.equal(calls, 0);
 });
 
-test("视频模型参考图能力声明：方舟/MiniMax/万相支持参考图与尾帧，Flow 如实标为不支持", () => {
+test("视频模型参考图能力声明：方舟/MiniMax/万相/Flow 支持参考图与首尾帧", () => {
   const mm = minimaxVideoProfile("MiniMax-H3", "https://api.minimax.cn")!;
   const mmView = rangedVideoModelView(minimaxVideoBinding(mm, "conn-mm"), "MiniMax H3", mm.video, mm.quote, "MiniMax");
   assert.equal(mmView.capabilitySummary?.supportsReferenceImages, true);
@@ -766,5 +766,9 @@ test("视频模型参考图能力声明：方舟/MiniMax/万相支持参考图�
 
   const flow = flowVideoProfile("omni-flash-1.2", "https://flow.google.com")!;
   const flowView = flowVideoModelView(flow, flowVideoBinding(flow, "conn-flow"), "Omni 1.2 Flash");
-  assert.equal(flowView.capabilitySummary?.supportsReferenceImages, false);
+  assert.equal(flowView.capabilitySummary?.supportsReferenceImages, true);
+  assert.ok(flowView.features.includes("文生/图生视频"));
+  assert.ok(flowView.features.includes("参考图(1–3张)"));
+  assert.ok(flowView.features.includes("首尾帧"));
+  assert.ok(flowView.features.includes("源视频编辑/延伸"));
 });

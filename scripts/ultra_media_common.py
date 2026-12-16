@@ -407,7 +407,7 @@ def verify_media_file(
                     "-v",
                     "error",
                     "-show_entries",
-                    "format=duration:stream=codec_type,width,height,sample_rate,channels",
+                    "format=duration:stream=codec_type,duration,width,height,sample_rate,channels",
                     "-of",
                     "json",
                     str(path),
@@ -425,13 +425,30 @@ def verify_media_file(
             raise MediaValidationError(f"ffprobe rejected {path}: {proc.stderr.strip()}")
         try:
             probe = json.loads(proc.stdout)
-            duration_s = float((probe.get("format") or {}).get("duration") or 0.0)
-            if duration_s > 0:
-                facts["duration_ms"] = round(duration_s * 1000)
+            raw_fmt_dur = (probe.get("format") or {}).get("duration")
+            if raw_fmt_dur is not None:
+                try:
+                    duration_s = float(raw_fmt_dur)
+                except (ValueError, TypeError):
+                    duration_s = 0.0
+                if math.isfinite(duration_s) and duration_s > 0:
+                    # 与 JS Math.round(duration_s * 1000) 对齐（正数半入，避免 Python 银行家舍入在 .5ms 处偏差）。
+                    facts["duration_ms"] = math.floor(duration_s * 1000 + 0.5)
+            saw_video_stream = False
             for stream in probe.get("streams") or []:
                 if stream.get("codec_type") == "video":
-                    facts["width"] = stream.get("width")
-                    facts["height"] = stream.get("height")
+                    if not saw_video_stream:
+                        saw_video_stream = True
+                        facts["width"] = stream.get("width")
+                        facts["height"] = stream.get("height")
+                        raw_v_dur = stream.get("duration")
+                        if raw_v_dur is not None:
+                            try:
+                                v_duration_s = float(raw_v_dur)
+                            except (ValueError, TypeError):
+                                v_duration_s = 0.0
+                            if math.isfinite(v_duration_s) and v_duration_s > 0:
+                                facts["video_duration_ms"] = math.floor(v_duration_s * 1000 + 0.5)
                 elif stream.get("codec_type") == "audio":
                     facts["has_audio"] = True
                     if stream.get("sample_rate"):

@@ -9,7 +9,7 @@ import type {
   ToolEditVideo,
   ToolRenderProject,
 } from "../../shared/agent/generated/contracts.js";
-import { getWorkRow } from "./creative-work.js";
+import { getWorkRow, requireWork } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import {
@@ -67,6 +67,7 @@ export function formatDirectEditTitle(
 /** 供权限门预先收集 patch 新引入的媒体修订 ID（完整复用与新增输入亦都在编译结果的 op.inputs 内）。 */
 export function patchSourceRevisionIds(input: Patch): string[] {
   const ids = new Set<string>();
+  if (input.sourceVideo) ids.add(input.sourceVideo.revisionId);
   for (const item of input.pictureReplacements ?? []) ids.add(item.source.revisionId);
   if (input.music && input.music.source) ids.add(input.music.source.revisionId);
   return [...ids];
@@ -423,7 +424,300 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
 }
 
 /**
- * 基于已剪的 mixed_concat / timed_narrated_concat 受理版做局部补丁：
+ * 独立上传/单条视频（无 Frame 原始分镜工程与底稿）的局部换画：
+ * 仅允许按明确毫秒区间 startMs+endMs 替换画面（默认保留原声）、整体调原声或加新音乐/字幕/字卡；
+ * 保留原视频文件与全部来源，生成新的剪辑草稿，绝不宣称找回原始分镜底稿。
+ */
+function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scope, input: Patch): ToolRenderProject {
+  if (!input.workId || !input.sourceVideo) {
+    throw new AgentError("INVALID_INPUT", "对独立视频局部换画须同时提供 workId 和 sourceVideo。");
+  }
+  if (input.restoreRunId !== undefined || input.restoreRevisionId !== undefined) {
+    throw new AgentError("INVALID_INPUT", "独立视频没有可恢复的原始分镜工程版本，不能使用 restoreRunId/restoreRevisionId。");
+  }
+  if (input.segmentGains?.length) {
+    throw new AgentError("INVALID_INPUT", "上传的独立视频没有原始分镜工程与底稿，无法按镜号或 segmentId 逐镜调音量；请改用 originalGain 或按时间段换画。");
+  }
+  if (input.narrationGain !== undefined) {
+    throw new AgentError("INVALID_INPUT", "上传的独立视频没有可分离的独立旁白工程轨，无法单独调整 narrationGain；请使用 originalGain。");
+  }
+  requireWork(db, scope.ownerId, scope.conversationId, input.workId);
+
+  const { row: baseRow, content: baseContent } = scopedRevision(db, scope, input.sourceVideo);
+  if (baseContent.format !== "media" || !ALLOWED_VIDEO_MIMES.has(baseContent.mimeType)) {
+    throw new AgentError("INVALID_INPUT", "sourceVideo 必须是本会话中的视频原件（MP4/WebM/MOV）。");
+  }
+  const baseBlob = blobs.get(scope.ownerId, baseContent.blobId);
+  if (baseBlob.conversation_id !== scope.conversationId) {
+    const linked = db.prepare("SELECT 1 FROM revision_blob_links WHERE revision_id=? AND blob_id=? LIMIT 1")
+      .get(baseRow.id, baseBlob.id);
+    if (!linked) throw new AgentError("NOT_FOUND", "源视频不属于当前会话。");
+  }
+  blobs.verify(baseBlob);
+  const totalDurationMs = baseContent.durationMs ?? baseBlob.duration_ms;
+  if (totalDurationMs === null || totalDurationMs <= 0) {
+    throw new AgentError("INVALID_INPUT", "无法核对独立视频的实际时长，不能执行局部换画。");
+  }
+  if (totalDurationMs > 120_000) {
+    throw new AgentError("INVALID_INPUT", "独立视频总长超过 120 秒上限，请先用 direct 或 recut 裁出 120 秒以内的范围。");
+  }
+
+  const nextInputs: InputRef[] = [
+    { kind: "artifact_revision", artifactId: input.sourceVideo.artifactId, revisionId: input.sourceVideo.revisionId, digest: baseRow.digest },
+  ];
+  const nextSlotKinds = new Map<number, "video" | "image" | "audio">([[0, "video"]]);
+  const addMediaRevision = (
+    ref: RevisionRef,
+    allowedKinds: readonly ("video" | "image" | "audio")[],
+  ): { inputSlot: number; kind: "video" | "image" | "audio"; durationMs: number | null } => {
+    const { row, content } = scopedRevision(db, scope, ref);
+    if (content.format !== "media") throw new AgentError("INVALID_INPUT", "替换素材必须是本会话中的媒体修订。");
+    let kind: "video" | "image" | "audio";
+    if (ALLOWED_VIDEO_MIMES.has(content.mimeType)) kind = "video";
+    else if (ALLOWED_IMAGE_MIMES.has(content.mimeType)) kind = "image";
+    else if (ALLOWED_AUDIO_MIMES.has(content.mimeType)) kind = "audio";
+    else throw new AgentError("INVALID_INPUT", `不支持的替换媒体格式：${content.mimeType}。`);
+    if (!allowedKinds.includes(kind)) {
+      const expected = allowedKinds.includes("audio") ? "音频（MP3/WAV）" : "视频或图片";
+      throw new AgentError("INVALID_INPUT", `请选择本会话中的${expected}修订。`);
+    }
+    const blob = blobs.get(scope.ownerId, content.blobId);
+    if (blob.conversation_id !== scope.conversationId) {
+      const linked = db.prepare("SELECT 1 FROM revision_blob_links WHERE revision_id=? AND blob_id=? LIMIT 1")
+        .get(row.id, blob.id);
+      if (!linked) throw new AgentError("NOT_FOUND", "替换素材不属于当前会话。");
+    }
+    blobs.verify(blob);
+    const durationMs = content.durationMs ?? blob.duration_ms;
+    if ((kind === "video" || kind === "audio") && (durationMs === null || durationMs <= 0)) {
+      throw new AgentError("INVALID_INPUT", kind === "audio" ? "无法核对替换音乐的实际时长。" : "无法核对替换视频的实际时长。");
+    }
+    const existingIdx = nextInputs.findIndex(
+      (entry, idx) => entry.kind === "artifact_revision" && entry.revisionId === row.id && nextSlotKinds.get(idx) === kind,
+    );
+    const inputSlot = existingIdx >= 0
+      ? existingIdx
+      : nextInputs.push({ kind: "artifact_revision", artifactId: ref.artifactId, revisionId: ref.revisionId, digest: row.digest }) - 1;
+    nextSlotKinds.set(inputSlot, kind);
+    return { inputSlot, kind, durationMs };
+  };
+
+  type StandaloneRep = {
+    index: number;
+    targetStartMs: number;
+    targetEndMs: number;
+    mediaKind: "video" | "image";
+    inputSlot: number;
+    sourceStartMs: number;
+    preserveOriginalAudio: boolean;
+    replacementGain?: number;
+    fitMode?: NonNullable<Patch["pictureReplacements"]>[number]["fitMode"];
+    framing?: NonNullable<Patch["pictureReplacements"]>[number]["framing"];
+    kenBurns?: NonNullable<Patch["pictureReplacements"]>[number]["kenBurns"];
+  };
+  const replacements: StandaloneRep[] = [];
+  for (const [idx, item] of (input.pictureReplacements ?? []).entries()) {
+    if (item.shotIndex !== undefined || item.segmentId !== undefined) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        "上传的独立视频没有原始工程和分镜时间线，无法按镜号（shotIndex）或底稿片段（segmentId）定位；请改用明确的 startMs 和 endMs 时间区间换画面。",
+      );
+    }
+    if (item.startMs === undefined || item.endMs === undefined) {
+      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面必须同时给出 startMs 与 endMs。`);
+    }
+    if (item.startMs < 0 || item.startMs >= item.endMs || item.endMs > totalDurationMs) {
+      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面区间（${item.startMs}–${item.endMs} ms）超出独立视频总时长 ${totalDurationMs} ms。`);
+    }
+    if (item.framing !== undefined && !isFramingPreset(item.framing)) {
+      throw new AgentError("INVALID_INPUT", "视频构图预设不受支持。");
+    }
+    const media = addMediaRevision(item.source, ["video", "image"]);
+    const targetDuration = item.endMs - item.startMs;
+    const sourceStartMs = item.sourceStartMs ?? 0;
+    if (media.kind === "video") {
+      if (item.kenBurns !== undefined) throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换视频不支持静帧动态预设 kenBurns。`);
+      if (sourceStartMs < 0 || sourceStartMs + targetDuration > media.durationMs!) {
+        throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换视频可用时长不足（需 ${targetDuration} ms，自 ${sourceStartMs} ms 起实际仅剩 ${Math.max(0, media.durationMs! - sourceStartMs)} ms）。`);
+      }
+    } else if (item.sourceStartMs !== undefined || item.framing !== undefined || item.replacementGain !== undefined) {
+      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换图片不支持 sourceStartMs、framing 或 replacementGain。`);
+    }
+    const preserveOriginalAudio = item.preserveOriginalAudio ?? true;
+    if (preserveOriginalAudio && item.replacementGain !== undefined) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `第 ${idx + 1} 项换画面在保留原声时不能设置 replacementGain；若需改用替换素材原声，请设 preserveOriginalAudio=false。`,
+      );
+    }
+    replacements.push({
+      index: idx,
+      targetStartMs: item.startMs,
+      targetEndMs: item.endMs,
+      mediaKind: media.kind as "video" | "image",
+      inputSlot: media.inputSlot,
+      sourceStartMs,
+      preserveOriginalAudio,
+      ...(item.replacementGain !== undefined ? { replacementGain: item.replacementGain } : {}),
+      ...(item.fitMode !== undefined ? { fitMode: item.fitMode } : {}),
+      ...(item.framing !== undefined ? { framing: item.framing } : {}),
+      ...(item.kenBurns !== undefined ? { kenBurns: item.kenBurns } : {}),
+    });
+  }
+  replacements.sort((a, b) => a.targetStartMs - b.targetStartMs);
+  for (let i = 1; i < replacements.length; i++) {
+    if (replacements[i]!.targetStartMs < replacements[i - 1]!.targetEndMs) {
+      throw new AgentError("INVALID_INPUT", "多个换画面目标区间存在重叠，请使用互不重叠的时间区间。");
+    }
+  }
+
+  const baseGain = input.originalGain ?? 1;
+  const points = new Set<number>([0, totalDurationMs]);
+  for (const rep of replacements) {
+    points.add(rep.targetStartMs);
+    points.add(rep.targetEndMs);
+  }
+  const sortedPoints = [...points].sort((a, b) => a - b);
+  const cuts: { key: string; segment: MixedConcatSegments[number] }[] = [];
+  for (let p = 0; p < sortedPoints.length - 1; p++) {
+    const pieceStart = sortedPoints[p]!;
+    const pieceEnd = sortedPoints[p + 1]!;
+    const pieceDuration = pieceEnd - pieceStart;
+    if (pieceDuration <= 0) continue;
+    const rep = replacements.find(item => item.targetStartMs <= pieceStart && item.targetEndMs >= pieceEnd);
+    if (!rep) {
+      cuts.push({
+        key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "keep"]).slice(0, 20)}`,
+        segment: { kind: "video", inputSlot: 0, startMs: pieceStart, durationMs: pieceDuration, originalGain: baseGain },
+      });
+      continue;
+    }
+    const repShift = pieceStart - rep.targetStartMs;
+    if (rep.mediaKind === "video") {
+      if (rep.preserveOriginalAudio) {
+        cuts.push({
+          key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "pic", rep.inputSlot, rep.sourceStartMs + repShift]).slice(0, 20)}`,
+          segment: {
+            kind: "video",
+            inputSlot: 0,
+            startMs: pieceStart,
+            durationMs: pieceDuration,
+            originalGain: baseGain,
+            pictureSource: { inputSlot: rep.inputSlot, startMs: rep.sourceStartMs + repShift },
+            ...(rep.fitMode ? { fitMode: rep.fitMode } : {}),
+            ...(rep.framing ? { framing: rep.framing } : {}),
+          },
+        });
+      } else {
+        const nextGain = rep.replacementGain ?? 1;
+        cuts.push({
+          key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "full", rep.inputSlot, rep.sourceStartMs + repShift, nextGain]).slice(0, 20)}`,
+          segment: {
+            kind: "video",
+            inputSlot: rep.inputSlot,
+            startMs: rep.sourceStartMs + repShift,
+            durationMs: pieceDuration,
+            originalGain: nextGain,
+            ...(rep.fitMode ? { fitMode: rep.fitMode } : {}),
+            ...(rep.framing ? { framing: rep.framing } : {}),
+          },
+        });
+      }
+    } else {
+      if (baseGain > 0 && rep.preserveOriginalAudio) {
+        throw new AgentError(
+          "INVALID_INPUT",
+          `第 ${rep.index + 1} 项目标区间需保留独立视频原声，暂不支持直接用静帧图片覆盖有声段；请换用视频素材，或显式设 preserveOriginalAudio=false。`,
+        );
+      }
+      cuts.push({
+        key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "img", rep.inputSlot]).slice(0, 20)}`,
+        segment: {
+          kind: "image",
+          inputSlot: rep.inputSlot,
+          durationMs: pieceDuration,
+          ...(rep.fitMode ? { fitMode: rep.fitMode } : {}),
+          ...(rep.kenBurns ? { kenBurns: rep.kenBurns } : {}),
+        },
+      });
+    }
+  }
+
+  const { segments, segmentIds, duration } = assemble(nextInputs, cuts);
+  if (input.music === null) {
+    throw new AgentError("INVALID_INPUT", "上传的独立视频没有可分离的工程配乐轨，无法单独移除背景音乐。");
+  }
+  let music: MixedConcatMusic | undefined;
+  if (input.music !== undefined && input.music !== null) {
+    if (!input.music.source) {
+      throw new AgentError("INVALID_INPUT", "上传的独立视频没有可独立微调的工程配乐轨，添加配乐请提供音频 source。");
+    }
+    const media = addMediaRevision(input.music.source, ["audio"]);
+    const audioLength = media.durationMs!;
+    const sourceStartMs = input.music.sourceStartMs ?? 0;
+    const timelineStartMs = input.music.timelineStartMs ?? 0;
+    if (sourceStartMs >= audioLength) throw new AgentError("INVALID_INPUT", "新音乐的起播位置超出音频实际时长。");
+    if (timelineStartMs >= duration) throw new AgentError("INVALID_INPUT", "新音乐的成片入点超出画面总时长。");
+    const repeat = input.music.repeat ?? false;
+    const availableSource = audioLength - sourceStartMs;
+    const remainingTimeline = duration - timelineStartMs;
+    const sourceDurationMs = input.music.sourceDurationMs ?? (repeat ? availableSource : Math.min(availableSource, remainingTimeline));
+    if (sourceStartMs + sourceDurationMs > audioLength) throw new AgentError("INVALID_INPUT", "新音乐选区超出实际音频时长。");
+    const playDurationMs = input.music.playDurationMs ?? (repeat ? remainingTimeline : Math.min(sourceDurationMs, remainingTimeline));
+    music = {
+      inputSlot: media.inputSlot,
+      ...(input.music.candidateId ? { candidateId: input.music.candidateId } : {}),
+      sourceStartMs,
+      sourceDurationMs,
+      timelineStartMs,
+      playDurationMs,
+      repeat,
+      gain: input.music.gain ?? 0.2,
+      fadeInMs: input.music.fadeInMs ?? 0,
+      fadeOutMs: input.music.fadeOutMs ?? 0,
+      duckUnderNarration: input.music.duckUnderNarration ?? false,
+    };
+    validateMusicTiming(music, duration);
+  }
+  if (input.dataCards) validateDataCardsTiming(input.dataCards, { durationMs: duration });
+  if (nextInputs.length > 24) {
+    throw new AgentError("INVALID_INPUT", "合并后的输入总数超过 24 个上限，请减少替换或音轨输入。");
+  }
+
+  const title = formatDirectEditTitle(db, scope, input.workId, duration);
+  const intent: ToolRenderProject = {
+    workId: input.workId,
+    title,
+    scope: "对独立视频（无原始分镜工程）按选定时间段局部换画并保留原文件",
+    purpose: "draft",
+    inputSources: nextInputs.filter(ref => ref.kind === "artifact_revision"),
+    reviewInputs: [],
+    operations: [{
+      operationId: "patch",
+      outputSlot: "video",
+      inputs: nextInputs as [InputRef, ...InputRef[]],
+      parameters: {
+        assembly: "mixed_concat",
+        format: "mp4",
+        segmentIds,
+        segments,
+        ...(music ? { music } : {}),
+        ...(input.audioMix ? { audioMix: input.audioMix } : {}),
+        ...(input.subtitles ? { subtitles: input.subtitles } : {}),
+        ...(input.dataCards ? { dataCards: input.dataCards } : {}),
+      },
+      target: {
+        group: { mode: "create", key: "cut", title: "局部换画草稿", nextIntent: null },
+        item: { mode: "create", key: "video", label: title, role: "video", required: false },
+      },
+    }],
+  };
+  validateSubtitleCommand("ToolRenderProject", intent);
+  return intent;
+}
+
+/**
+ * 基于已剪的 mixed_concat / timed_narrated_concat 受理版（或独立视频按时间段）做局部补丁：
  * 支持准确成片时点或指定镜号/segmentId 换画面（默认保留原声/旁白/配乐/字幕）、
  * 只换音乐或微调配乐、调原声/旁白增益、配置混音/字幕布局与数据字卡。
  * 严格校验归属/时长/越界，复用未变原素材，沿同一审阅事项续版不覆盖历史版本。
@@ -443,13 +737,27 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
   if (!hasChange) {
     throw new AgentError("INVALID_INPUT", "请至少指定一项要调整的画面、音乐、音量、混音、字幕或数据字卡。");
   }
+  const hasRunTarget = input.runId !== undefined || input.baseRevisionId !== undefined;
+  const hasStandaloneTarget = input.sourceVideo !== undefined || input.workId !== undefined;
+  if (hasRunTarget === hasStandaloneTarget) {
+    throw new AgentError("INVALID_INPUT", "局部修改请二选一：已有剪辑成片传 runId + baseRevisionId，上传的独立视频传 workId + sourceVideo。");
+  }
+  if (hasStandaloneTarget) {
+    return standalonePatchEdit(db, blobs, scope, input);
+  }
+  if (!input.runId || !input.baseRevisionId) {
+    throw new AgentError("INVALID_INPUT", "请同时提供成片的 runId 与 baseRevisionId。");
+  }
   if ((input.restoreRunId === undefined) !== (input.restoreRevisionId === undefined)) {
     throw new AgentError("INVALID_INPUT", "请成对指定要恢复的制作运行与修订版本。");
   }
   const load = (runId: string, revisionId: string) => {
     const frozen = frozenEdit(db, blobs, scope.ownerId, runId, revisionId);
     if (!frozen || frozen.scope.conversationId !== scope.conversationId) {
-      throw new AgentError("NOT_FOUND", "找不到这版剪辑的原始时间线。");
+      throw new AgentError(
+        "NOT_FOUND",
+        "找不到这版剪辑的可局部修改原始时间线（若为独立上传视频或未走混剪工程的单条视频，没有原始分镜底稿，请改传 workId + sourceVideo 按选定 startMs+endMs 时间段替换画面）。",
+      );
     }
     return frozen;
   };
@@ -560,7 +868,9 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     }
     const blob = blobs.get(scope.ownerId, content.blobId);
     if (blob.conversation_id !== scope.conversationId) {
-      throw new AgentError("NOT_FOUND", "替换素材不属于当前会话。");
+      const linked = db.prepare("SELECT 1 FROM revision_blob_links WHERE revision_id=? AND blob_id=? LIMIT 1")
+        .get(row.id, blob.id);
+      if (!linked) throw new AgentError("NOT_FOUND", "替换素材不属于当前会话。");
     }
     blobs.verify(blob);
     const durationMs = content.durationMs ?? blob.duration_ms;

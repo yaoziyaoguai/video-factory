@@ -1,0 +1,1211 @@
+import { statSync } from "node:fs";
+import type {
+  ArtifactRevision,
+  LibraryAsset,
+  LibraryAssetMediaKind,
+  LibraryAssetMetadataItem,
+  LibraryAssetMetadataVersion,
+  LibraryAssetPage,
+  LibraryAssetRef,
+  LibraryAssetSearchResult,
+  LibraryAssetSourceCategory,
+  LibraryAssetVersion,
+  MediaContent,
+  MediaProvenance,
+  ToolListLibraryAssets,
+} from "../../shared/agent/generated/contracts.js";
+import { getArtifactRow, getRevisionRow } from "./artifact-store.js";
+import type { AgentDatabase } from "./db.js";
+import { AgentError } from "./errors.js";
+import { blobSources } from "./material-store.js";
+import { decodeLibraryAssetCursor, encodeLibraryAssetCursor } from "./paging.js";
+import type { BlobRow, ProductionBlobs } from "./production-blobs.js";
+import { budgetWindowUtc } from "./studio-accounts.js";
+import { digestOf } from "./util.js";
+
+const REUSABLE_MEDIA_MIMES = new Set<MediaContent["mimeType"]>([
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "audio/mpeg",
+  "audio/wav",
+]);
+
+const EXTERNAL_OP_KINDS = new Set(["video", "image", "speech", "music"]);
+
+const PROVIDER_DISPLAY_LABELS: Record<string, string> = {
+  "flow-browser": "Google Flow",
+  colab: "Colab 视频",
+  "colab-ltx": "Colab 视频",
+  ark: "火山方舟",
+  openai: "OpenAI",
+  minimax: "MiniMax",
+  wan: "通义万相",
+  "edge-tts": "Edge 免费配音",
+  faux: "模拟生成",
+};
+
+const STOCK_PROVIDER_LABELS: Record<string, string> = {
+  pexels: "Pexels",
+  pixabay: "Pixabay",
+  unsplash: "Unsplash",
+  coverr: "Coverr",
+  wikimedia: "Wikimedia",
+  nasa: "NASA",
+  met: "Met Museum",
+  cleveland: "Cleveland Museum",
+  archive: "Internet Archive",
+  freetouse: "FreeToUse",
+  incompetech: "Incompetech",
+};
+
+const MEDIA_KIND_ALIASES: Record<LibraryAssetMediaKind, string> = {
+  video: "video 视频 原片 镜头 片段 成片",
+  audio: "audio 音频 音乐 配乐 配音 旁白 声音",
+  image: "image 图片 静帧 人物 场景 分镜 封面",
+};
+
+const SOURCE_CATEGORY_ALIASES: Record<LibraryAssetSourceCategory, string> = {
+  flow: "flow google flow flow-browser flow video flow music 原片 积分",
+  colab: "colab ltx colab-ltx ltx-2.5 视频 原片",
+  generated: "generated 生成 ai 配音 音乐 渲染 原片",
+  upload: "upload 上传 本地上传 用户上传",
+  stock: "stock 免费素材 pexels pixabay unsplash coverr freetouse incompetech",
+};
+
+const PI_REUSE_NOTE =
+  "以上仅为只读元数据。查询不会把跨会话素材自动加入本对话，也不代表允许外发画面或音频。请先在对话中向用户确认要复用哪一条及哪个版本，再请用户点击输入框旁的「作品库 → 素材」选入并发送。";
+
+/** 统一 UTF-16 码位降序比较：排序与游标过滤共用同一偏序，避免大小写/下划线 ID 在同时间戳下漏项或重复。 */
+function compareCodepointDesc(left: string, right: string): number {
+  if (left === right) return 0;
+  return left > right ? -1 : 1;
+}
+
+function compareAssetKeyDesc(
+  left: { createdAt: string; id: string },
+  right: { createdAt: string; id: string },
+): number {
+  return compareCodepointDesc(left.createdAt, right.createdAt)
+    || compareCodepointDesc(left.id, right.id);
+}
+
+function localDateKey(iso: string, timeZone = process.env.FRAME_BUDGET_TZ ?? "Asia/Shanghai"): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso.slice(0, 10);
+  try {
+    const parts = new Intl.DateTimeFormat("en", {
+      timeZone,
+      calendar: "iso8601",
+      numberingSystem: "latn",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(ms);
+    const map = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return `${map.year}-${map.month}-${map.day}`;
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+function isTimestampInWindow(iso: string, window: { from: string; to: string }): boolean {
+  const valueMs = Date.parse(iso);
+  const fromMs = Date.parse(window.from);
+  const toMs = Date.parse(window.to);
+  if (!Number.isNaN(valueMs) && !Number.isNaN(fromMs) && !Number.isNaN(toMs)) {
+    return valueMs >= fromMs && valueMs <= toMs;
+  }
+  return iso >= window.from && iso <= window.to;
+}
+
+export interface LibraryAssetQueryOptions {
+  q?: string | undefined;
+  kind?: LibraryAssetMediaKind | undefined;
+  source?: LibraryAssetSourceCategory | undefined;
+  cursor?: string | undefined;
+  limit?: number | undefined;
+  dateWindow?: { from: string; to: string } | null | undefined;
+}
+
+interface ParsedOpMeta {
+  kind: string | null;
+  providerId: string | null;
+  modelId: string | null;
+  durationSeconds: number | null;
+  resolution: string | null;
+}
+
+interface InternalVersion extends LibraryAssetVersion {
+  groupId: string;
+  title: string;
+  mediaKind: LibraryAssetMediaKind;
+  sourceCategory: LibraryAssetSourceCategory;
+  sourceLabel: string;
+  sourceDetail: string;
+  conversationId: string;
+  conversationTitle: string | null;
+  provenance: MediaProvenance[];
+  searchableExtras: string;
+}
+
+function isReusableMediaMime(mime: string): mime is MediaContent["mimeType"] {
+  return REUSABLE_MEDIA_MIMES.has(mime as MediaContent["mimeType"]);
+}
+
+function mediaKindForMime(mime: string): LibraryAssetMediaKind | null {
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  if (mime.startsWith("image/")) return "image";
+  return null;
+}
+
+function isBlobAvailableOnDisk(blobs: ProductionBlobs | undefined, digest: string, sizeBytes: number): boolean {
+  if (!blobs) return true;
+  try {
+    return statSync(blobs.filePath(digest)).size === sizeBytes;
+  } catch {
+    return false;
+  }
+}
+
+function liveSubBlobId(
+  db: AgentDatabase,
+  blobs: ProductionBlobs | undefined,
+  ownerId: string,
+  blobId: string | null | undefined,
+): string | null {
+  if (!blobId) return null;
+  const row = db.prepare("SELECT digest, size_bytes, purged_at FROM production_blobs WHERE id=? AND owner_id=?")
+    .get(blobId, ownerId) as { digest: string; size_bytes: number; purged_at: string | null } | undefined;
+  if (!row || row.purged_at !== null) return null;
+  return isBlobAvailableOnDisk(blobs, row.digest, row.size_bytes) ? blobId : null;
+}
+
+function safeParseJson<T>(raw: string | null | undefined): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+interface RawOpSpec {
+  kind?: string;
+  model?: { providerId?: string; modelId?: string } | null;
+  parameters?: { durationSeconds?: number; resolution?: string };
+}
+
+function parseOpMeta(opSpecRaw: string | null | undefined, snapshotSpecRaw: string | null | undefined, operationId: string | null | undefined): ParsedOpMeta {
+  const fromOp = safeParseJson<RawOpSpec>(opSpecRaw);
+  let opObj: RawOpSpec | null = fromOp;
+  if ((!opObj?.kind || !opObj?.model) && snapshotSpecRaw && operationId) {
+    const snap = safeParseJson<{ operations?: Array<Record<string, unknown>> }>(snapshotSpecRaw);
+    const matched = snap?.operations?.find(entry => entry.operationId === operationId);
+    if (matched) {
+      const matchedKind = typeof matched.kind === "string" ? matched.kind : undefined;
+      const matchedModel = matched.model && typeof matched.model === "object"
+        ? matched.model as { providerId?: string; modelId?: string }
+        : null;
+      const matchedParams = matched.parameters && typeof matched.parameters === "object"
+        ? matched.parameters as { durationSeconds?: number; resolution?: string }
+        : undefined;
+      opObj = {
+        ...(opObj ?? {}),
+        ...(opObj?.kind !== undefined ? { kind: opObj.kind } : matchedKind !== undefined ? { kind: matchedKind } : {}),
+        ...(opObj?.model !== undefined ? { model: opObj.model } : matchedModel !== null ? { model: matchedModel } : {}),
+        ...(opObj?.parameters !== undefined ? { parameters: opObj.parameters } : matchedParams !== undefined ? { parameters: matchedParams } : {}),
+      };
+    }
+  }
+  const kind = typeof opObj?.kind === "string" ? opObj.kind : null;
+  const providerId = opObj?.model && typeof opObj.model.providerId === "string" ? opObj.model.providerId : null;
+  const modelId = opObj?.model && typeof opObj.model.modelId === "string" ? opObj.model.modelId : null;
+  const durationSeconds = typeof opObj?.parameters?.durationSeconds === "number" ? opObj.parameters.durationSeconds : null;
+  const resolution = typeof opObj?.parameters?.resolution === "string" ? opObj.parameters.resolution : null;
+  return { kind, providerId, modelId, durationSeconds, resolution };
+}
+
+function parseFlowDownloadResolution(usageRaw: string | null | undefined): string | null {
+  const usage = safeParseJson<{ resolution?: string; flow?: { downloadOption?: string } }>(usageRaw);
+  if (!usage) return null;
+  if (typeof usage.resolution === "string" && usage.resolution.trim()) return usage.resolution.trim();
+  const opt = usage.flow?.downloadOption;
+  if (opt === "1080p_free" || opt === "1080p_included" || opt === "1080p_credits") return "1080p";
+  if (opt === "720p_native") return "720p";
+  return null;
+}
+
+function formatDurationShort(durationMs: number | null): string | null {
+  if (durationMs === null || !Number.isFinite(durationMs) || durationMs <= 0) return null;
+  const sec = Math.round(durationMs / 100) / 10;
+  return `${sec}秒`;
+}
+
+function classifySource(params: {
+  originKind?: string | null;
+  opMeta: ParsedOpMeta | null;
+  content?: MediaContent | null;
+  provenance: readonly MediaProvenance[];
+  usageResolution?: string | null;
+  durationMs: number | null;
+  finalized: boolean;
+  adopted: boolean;
+  unreferencedAttempt: boolean;
+}): {
+  sourceCategory: LibraryAssetSourceCategory;
+  sourceLabel: string;
+  sourceNote: string;
+  sourceDetail: string;
+} {
+  const { opMeta, content, provenance, usageResolution, durationMs, finalized, adopted, unreferencedAttempt } = params;
+  const providerId = opMeta?.providerId ?? null;
+  const modelId = opMeta?.modelId ?? null;
+  const dur = formatDurationShort(durationMs) ?? (opMeta?.durationSeconds ? `${opMeta.durationSeconds}秒` : null);
+  const res = usageResolution ?? opMeta?.resolution ?? null;
+  const statusTag = unreferencedAttempt
+    ? "尝试产出（未单独发布草稿）"
+    : finalized
+      ? "已定稿"
+      : adopted
+        ? "已认可"
+        : null;
+
+  if (providerId === "flow-browser") {
+    const isMusic = opMeta?.kind === "music" || content?.mimeType.startsWith("audio/");
+    const label = isMusic ? "Google Flow 音乐" : "Google Flow";
+    const parts = [label, modelId, dur, res, statusTag ?? "未定稿原片"].filter(Boolean);
+    return {
+      sourceCategory: "flow",
+      sourceLabel: label,
+      sourceNote: parts.join(" · ").slice(0, 240),
+      sourceDetail: parts.join(" · ").slice(0, 320),
+    };
+  }
+  if (providerId === "colab" || providerId === "colab-ltx" || (modelId && /ltx/i.test(modelId) && /colab/i.test(providerId ?? ""))) {
+    const parts = ["Colab 视频", modelId, dur, res, statusTag ?? "未定稿原片"].filter(Boolean);
+    return {
+      sourceCategory: "colab",
+      sourceLabel: "Colab 视频",
+      sourceNote: parts.join(" · ").slice(0, 240),
+      sourceDetail: parts.join(" · ").slice(0, 320),
+    };
+  }
+  const uploadProv = provenance.find(item => item.provider === "user_upload");
+  if (params.originKind === "user_upload" || content?.upload || uploadProv) {
+    const fileName = content?.upload?.fileName ?? uploadProv?.title ?? null;
+    const parts = ["本地上传", fileName, dur].filter(Boolean);
+    return {
+      sourceCategory: "upload",
+      sourceLabel: "本地上传",
+      sourceNote: parts.join(" · ").slice(0, 240),
+      sourceDetail: parts.join(" · ").slice(0, 320),
+    };
+  }
+  const stockProv = provenance.find(item => item.provider !== "user_upload");
+  if (stockProv && !providerId) {
+    const stockName = STOCK_PROVIDER_LABELS[stockProv.provider] ?? stockProv.provider;
+    const parts = ["免费素材", stockName, stockProv.creatorName, dur].filter(Boolean);
+    return {
+      sourceCategory: "stock",
+      sourceLabel: `免费素材 · ${stockName}`,
+      sourceNote: parts.join(" · ").slice(0, 240),
+      sourceDetail: parts.join(" · ").slice(0, 320),
+    };
+  }
+  if (content?.dub) {
+    const parts = ["配音", content.dub.voice, dur, statusTag].filter(Boolean);
+    return {
+      sourceCategory: "generated",
+      sourceLabel: "AI 配音",
+      sourceNote: parts.join(" · ").slice(0, 240),
+      sourceDetail: parts.join(" · ").slice(0, 320),
+    };
+  }
+  if (opMeta?.kind === "render") {
+    const parts = ["本地剪辑草稿", dur, statusTag].filter(Boolean);
+    return {
+      sourceCategory: "generated",
+      sourceLabel: "本地剪辑草稿",
+      sourceNote: parts.join(" · ").slice(0, 240),
+      sourceDetail: parts.join(" · ").slice(0, 320),
+    };
+  }
+  const providerName = providerId ? (PROVIDER_DISPLAY_LABELS[providerId] ?? providerId) : "AI 生成";
+  const parts = [providerName, modelId, dur, res, statusTag].filter(Boolean);
+  return {
+    sourceCategory: "generated",
+    sourceLabel: providerName,
+    sourceNote: (parts.length ? parts.join(" · ") : "已保存媒体").slice(0, 240),
+    sourceDetail: (parts.length ? parts.join(" · ") : "已保存媒体").slice(0, 320),
+  };
+}
+
+function collectConfirmationRevisionSets(db: AgentDatabase, ownerId: string): { finalized: Set<string>; adopted: Set<string> } {
+  const finalized = new Set<string>();
+  const adopted = new Set<string>();
+  const rows = db.prepare(`
+    SELECT action, json_extract(subject_json, '$.revisionId') AS rev_id
+    FROM work_review_confirmations
+    WHERE owner_id = ? AND json_extract(subject_json, '$.revisionId') IS NOT NULL
+    UNION ALL
+    SELECT action, json_extract(subject_json, '$.revisionId') AS rev_id
+    FROM work_stage_confirmations
+    WHERE owner_id = ? AND json_extract(subject_json, '$.revisionId') IS NOT NULL
+  `).all(ownerId, ownerId) as { action: string; rev_id: string | null }[];
+  for (const row of rows) {
+    if (!row.rev_id) continue;
+    adopted.add(row.rev_id);
+    if (row.action === "finalize_video") finalized.add(row.rev_id);
+  }
+  return { finalized, adopted };
+}
+
+function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefined, ownerId: string): Array<LibraryAsset & { _search: string }> {
+  const { finalized, adopted } = collectConfirmationRevisionSets(db, ownerId);
+  const groups = new Map<string, InternalVersion[]>();
+  const coveredRunBlobs = new Set<string>();
+  const coveredRunOpBlobs = new Set<string>();
+  const revisionIdToArtifactId = new Map<string, string>();
+  const nonAuxConversationBlobs = new Set<string>();
+
+  const pushVersion = (item: InternalVersion) => {
+    const list = groups.get(item.groupId);
+    if (list) list.push(item);
+    else groups.set(item.groupId, [item]);
+  };
+
+  // 1) 所有归属当前 owner 的媒体 artifact_revisions（排除 library_import 避免复用循环倍增，支持旧记录与上传/生成/免费素材）。
+  const revRows = db.prepare(`
+    SELECT
+      r.id AS revision_id,
+      r.artifact_id,
+      r.revision_number,
+      r.content_json,
+      r.run_id,
+      r.origin_kind,
+      r.created_at AS rev_created_at,
+      a.title AS artifact_title,
+      a.conversation_id,
+      c.title AS conversation_title,
+      b.id AS blob_id,
+      b.digest,
+      b.mime_type,
+      b.size_bytes,
+      b.duration_ms,
+      b.created_at AS blob_created_at,
+      run.title AS run_title,
+      snap.spec_json AS snapshot_spec_json
+    FROM artifact_revisions r
+    JOIN artifacts a ON a.id = r.artifact_id
+    LEFT JOIN conversations c ON c.id = a.conversation_id
+    JOIN production_blobs b
+      ON b.id = json_extract(r.content_json, '$.blobId')
+     AND b.owner_id = a.owner_id
+     AND b.purged_at IS NULL
+    LEFT JOIN production_runs run ON run.id = r.run_id AND run.owner_id = a.owner_id
+    LEFT JOIN production_snapshots snap ON snap.id = run.snapshot_id
+    WHERE a.owner_id = ?
+      AND r.origin_kind <> 'library_import'
+      AND json_extract(r.content_json, '$.format') = 'media'
+      AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
+    ORDER BY r.created_at DESC, r.revision_number DESC, r.id DESC
+  `).all(ownerId) as Array<{
+    revision_id: string;
+    artifact_id: string;
+    revision_number: number;
+    content_json: string;
+    run_id: string | null;
+    origin_kind: string;
+    rev_created_at: string;
+    artifact_title: string;
+    conversation_id: string;
+    conversation_title: string | null;
+    blob_id: string;
+    digest: string;
+    mime_type: string;
+    size_bytes: number;
+    duration_ms: number | null;
+    blob_created_at: string;
+    run_title: string | null;
+    snapshot_spec_json: string | null;
+  }>;
+
+  // 先标记非 tool_auxiliary 的 (conversationId, blobId)，避免 dub_free 的 tool_auxiliary 与正式交付版本重复出现。
+  for (const row of revRows) {
+    if (row.origin_kind !== "tool_auxiliary") {
+      nonAuxConversationBlobs.add(`${row.conversation_id}:${row.blob_id}`);
+    }
+  }
+
+  // 预取本 owner 的运行操作与用量（用于精确标记 Flow / Colab / 模型与 1080p 分辨率，兼顾旧记录无 output_revision_id）。
+  const opByRevision = new Map<string, { opId: string; specJson: string; usageJson: string | null }>();
+  const opByRunBlob = new Map<string, { opId: string; specJson: string; usageJson: string | null }>();
+  const opRows = db.prepare(`
+    SELECT o.run_id, o.id AS op_id, o.spec_json, o.output_blob_id, o.output_revision_id,
+      (SELECT a.usage_json FROM production_attempts a
+        WHERE a.run_id = o.run_id AND a.operation_id = o.id AND a.usage_json IS NOT NULL
+        ORDER BY a.ordinal DESC LIMIT 1) AS usage_json
+    FROM production_operations o
+    JOIN production_runs r ON r.id = o.run_id
+    WHERE r.owner_id = ?
+  `).all(ownerId) as Array<{
+    run_id: string;
+    op_id: string;
+    spec_json: string;
+    output_blob_id: string | null;
+    output_revision_id: string | null;
+    usage_json: string | null;
+  }>;
+  for (const op of opRows) {
+    const info = { opId: op.op_id, specJson: op.spec_json, usageJson: op.usage_json };
+    if (op.output_revision_id) opByRevision.set(op.output_revision_id, info);
+    if (op.output_blob_id) opByRunBlob.set(`${op.run_id}:${op.output_blob_id}`, info);
+  }
+
+  for (const row of revRows) {
+    if (row.origin_kind === "tool_auxiliary" && nonAuxConversationBlobs.has(`${row.conversation_id}:${row.blob_id}`)) {
+      continue;
+    }
+    if (!isReusableMediaMime(row.mime_type)) continue;
+    const mediaKind = mediaKindForMime(row.mime_type);
+    if (!mediaKind) continue;
+    if (!isBlobAvailableOnDisk(blobs, row.digest, row.size_bytes)) continue;
+
+    const content = safeParseJson<MediaContent>(row.content_json);
+    if (!content || content.format !== "media") continue;
+    const provenance = content.sources?.length ? content.sources : blobSources(db, row.blob_id);
+    const opRow = opByRevision.get(row.revision_id)
+      ?? (row.run_id ? opByRunBlob.get(`${row.run_id}:${row.blob_id}`) : undefined);
+    const opMeta = opRow
+      ? parseOpMeta(opRow.specJson, row.snapshot_spec_json, opRow.opId)
+      : row.run_id && row.snapshot_spec_json
+        ? inferSingleSnapshotOpMeta(row.snapshot_spec_json, mediaKind)
+        : null;
+    const usageResolution = parseFlowDownloadResolution(opRow?.usageJson);
+    const durationMs = content.durationMs ?? row.duration_ms ?? null;
+    const isFinalized = finalized.has(row.revision_id);
+    const isAdopted = adopted.has(row.revision_id);
+    const source = classifySource({
+      originKind: row.origin_kind,
+      opMeta,
+      content,
+      provenance,
+      usageResolution,
+      durationMs,
+      finalized: isFinalized,
+      adopted: isAdopted,
+      unreferencedAttempt: false,
+    });
+
+    revisionIdToArtifactId.set(row.revision_id, row.artifact_id);
+    if (row.run_id) {
+      coveredRunBlobs.add(`${row.run_id}:${row.blob_id}`);
+      if (opRow) coveredRunOpBlobs.add(`${row.run_id}:${opRow.opId}:${row.blob_id}`);
+    }
+
+    const title = (row.artifact_title || content.upload?.fileName || row.run_title || "未命名素材").trim().slice(0, 200);
+    pushVersion({
+      groupId: `art:${row.artifact_id}`,
+      title,
+      mediaKind,
+      sourceCategory: source.sourceCategory,
+      sourceLabel: source.sourceLabel,
+      sourceDetail: source.sourceDetail,
+      conversationId: row.conversation_id,
+      conversationTitle: row.conversation_title?.trim() || null,
+      provenance,
+      searchableExtras: [
+        content.upload?.fileName ?? "",
+        content.dub?.text ?? "",
+        row.run_title ?? "",
+        opMeta?.providerId ?? "",
+        opMeta?.modelId ?? "",
+      ].filter(Boolean).join(" "),
+      ref: { kind: "artifact_revision", artifactId: row.artifact_id, revisionId: row.revision_id },
+      versionLabel: `v${row.revision_number}`,
+      revisionNumber: row.revision_number,
+      blobId: row.blob_id,
+      mimeType: row.mime_type,
+      sizeBytes: row.size_bytes,
+      durationMs,
+      createdAt: row.rev_created_at || row.blob_created_at,
+      previewBlobId: liveSubBlobId(db, blobs, ownerId, content.upload?.previewBlobId),
+      firstFrameBlobId: liveSubBlobId(db, blobs, ownerId, content.upload?.firstFrame?.blobId),
+      sourceNote: source.sourceNote,
+      providerId: opMeta?.providerId ?? null,
+      modelId: opMeta?.modelId ?? null,
+      finalized: isFinalized,
+      adopted: isAdopted,
+      unreferencedAttempt: false,
+    });
+  }
+
+  // 2) 已成功但无独立可见 artifact（或同操作有未选中的额外候选 blob）的 production_attempt_outputs。
+  const attemptRows = db.prepare(`
+    SELECT
+      ao.attempt_id,
+      ao.blob_id,
+      ao.digest AS output_digest,
+      ao.created_at AS output_created_at,
+      a.run_id,
+      a.operation_id,
+      a.ordinal,
+      a.usage_json,
+      o.spec_json AS op_spec_json,
+      o.output_revision_id,
+      r.conversation_id,
+      r.title AS run_title,
+      snap.spec_json AS snapshot_spec_json,
+      c.title AS conversation_title,
+      b.digest,
+      b.mime_type,
+      b.size_bytes,
+      b.duration_ms,
+      b.created_at AS blob_created_at
+    FROM production_attempt_outputs ao
+    JOIN production_attempts a ON a.id = ao.attempt_id
+    JOIN production_operations o ON o.run_id = a.run_id AND o.id = a.operation_id
+    JOIN production_runs r ON r.id = a.run_id
+    LEFT JOIN production_snapshots snap ON snap.id = r.snapshot_id
+    LEFT JOIN conversations c ON c.id = r.conversation_id
+    JOIN production_blobs b
+      ON b.id = ao.blob_id
+     AND b.owner_id = r.owner_id
+     AND b.purged_at IS NULL
+    WHERE r.owner_id = ?
+      AND ao.blob_id IS NOT NULL
+      AND (ao.digest IS NULL OR ao.digest = b.digest)
+      AND (ao.exit_kind IS NULL OR ao.exit_kind = 'completed')
+      AND a.state NOT IN ('failed', 'cancelled')
+      AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
+    ORDER BY ao.created_at DESC, a.ordinal DESC, ao.attempt_id DESC
+  `).all(ownerId) as Array<{
+    attempt_id: string;
+    blob_id: string;
+    output_digest: string | null;
+    output_created_at: string;
+    run_id: string;
+    operation_id: string;
+    ordinal: number;
+    usage_json: string | null;
+    op_spec_json: string;
+    output_revision_id: string | null;
+    conversation_id: string;
+    run_title: string;
+    snapshot_spec_json: string | null;
+    conversation_title: string | null;
+    digest: string;
+    mime_type: string;
+    size_bytes: number;
+    duration_ms: number | null;
+    blob_created_at: string;
+  }>;
+
+  for (const row of attemptRows) {
+    if (coveredRunBlobs.has(`${row.run_id}:${row.blob_id}`)) continue;
+    if (coveredRunOpBlobs.has(`${row.run_id}:${row.operation_id}:${row.blob_id}`)) continue;
+    if (!isReusableMediaMime(row.mime_type)) continue;
+    const mediaKind = mediaKindForMime(row.mime_type);
+    if (!mediaKind) continue;
+    const opMeta = parseOpMeta(row.op_spec_json, row.snapshot_spec_json, row.operation_id);
+    if (!opMeta.kind || !EXTERNAL_OP_KINDS.has(opMeta.kind)) continue;
+    if (!isBlobAvailableOnDisk(blobs, row.digest, row.size_bytes)) continue;
+
+    coveredRunBlobs.add(`${row.run_id}:${row.blob_id}`);
+    coveredRunOpBlobs.add(`${row.run_id}:${row.operation_id}:${row.blob_id}`);
+
+    const provenance = blobSources(db, row.blob_id);
+    const source = classifySource({
+      opMeta,
+      provenance,
+      usageResolution: parseFlowDownloadResolution(row.usage_json),
+      durationMs: row.duration_ms,
+      finalized: false,
+      adopted: false,
+      unreferencedAttempt: true,
+    });
+    const linkedArtifactId = row.output_revision_id ? revisionIdToArtifactId.get(row.output_revision_id) : undefined;
+    const groupId = linkedArtifactId ? `art:${linkedArtifactId}` : `op:${row.run_id}:${row.operation_id}`;
+    const baseTitle = row.run_title?.trim() || "未发布原片";
+    const title = baseTitle.includes(row.operation_id) ? baseTitle : `${baseTitle} · ${row.operation_id}`;
+
+    pushVersion({
+      groupId,
+      title: title.slice(0, 200),
+      mediaKind,
+      sourceCategory: source.sourceCategory,
+      sourceLabel: source.sourceLabel,
+      sourceDetail: source.sourceDetail,
+      conversationId: row.conversation_id,
+      conversationTitle: row.conversation_title?.trim() || null,
+      provenance,
+      searchableExtras: [row.run_title, row.operation_id, opMeta.providerId ?? "", opMeta.modelId ?? ""].filter(Boolean).join(" "),
+      ref: {
+        kind: "attempt_output",
+        runId: row.run_id,
+        operationId: row.operation_id,
+        attemptId: row.attempt_id,
+        blobId: row.blob_id,
+      },
+      versionLabel: `尝试 #${row.ordinal}`,
+      revisionNumber: null,
+      blobId: row.blob_id,
+      mimeType: row.mime_type,
+      sizeBytes: row.size_bytes,
+      durationMs: row.duration_ms,
+      createdAt: row.output_created_at || row.blob_created_at,
+      previewBlobId: null,
+      firstFrameBlobId: null,
+      sourceNote: source.sourceNote,
+      providerId: opMeta.providerId,
+      modelId: opMeta.modelId,
+      finalized: false,
+      adopted: false,
+      unreferencedAttempt: true,
+    });
+  }
+
+  // 3) 旧记录/直写 operation_output：已成功且 output_blob_id 可用，但既无 artifact_revision 也无 attempt_output。
+  const directOpRows = db.prepare(`
+    SELECT
+      o.run_id,
+      o.id AS operation_id,
+      o.spec_json AS op_spec_json,
+      o.output_blob_id AS blob_id,
+      r.conversation_id,
+      r.title AS run_title,
+      r.updated_at AS run_updated_at,
+      snap.spec_json AS snapshot_spec_json,
+      c.title AS conversation_title,
+      b.digest,
+      b.mime_type,
+      b.size_bytes,
+      b.duration_ms,
+      b.created_at AS blob_created_at,
+      (SELECT a.usage_json FROM production_attempts a
+        WHERE a.run_id = o.run_id AND a.operation_id = o.id AND a.usage_json IS NOT NULL
+        ORDER BY a.ordinal DESC LIMIT 1) AS usage_json
+    FROM production_operations o
+    JOIN production_runs r ON r.id = o.run_id
+    LEFT JOIN production_snapshots snap ON snap.id = r.snapshot_id
+    LEFT JOIN conversations c ON c.id = r.conversation_id
+    JOIN production_blobs b
+      ON b.id = o.output_blob_id
+     AND b.owner_id = r.owner_id
+     AND b.purged_at IS NULL
+    WHERE r.owner_id = ?
+      AND o.state = 'succeeded'
+      AND o.output_blob_id IS NOT NULL
+      AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
+    ORDER BY b.created_at DESC, o.run_id DESC, o.id DESC
+  `).all(ownerId) as Array<{
+    run_id: string;
+    operation_id: string;
+    op_spec_json: string;
+    blob_id: string;
+    conversation_id: string;
+    run_title: string;
+    run_updated_at: string;
+    snapshot_spec_json: string | null;
+    conversation_title: string | null;
+    digest: string;
+    mime_type: string;
+    size_bytes: number;
+    duration_ms: number | null;
+    blob_created_at: string;
+    usage_json: string | null;
+  }>;
+
+  for (const row of directOpRows) {
+    if (coveredRunBlobs.has(`${row.run_id}:${row.blob_id}`)) continue;
+    if (coveredRunOpBlobs.has(`${row.run_id}:${row.operation_id}:${row.blob_id}`)) continue;
+    if (!isReusableMediaMime(row.mime_type)) continue;
+    const mediaKind = mediaKindForMime(row.mime_type);
+    if (!mediaKind) continue;
+    const opMeta = parseOpMeta(row.op_spec_json, row.snapshot_spec_json, row.operation_id);
+    if (!opMeta.kind || !EXTERNAL_OP_KINDS.has(opMeta.kind)) continue;
+    if (!isBlobAvailableOnDisk(blobs, row.digest, row.size_bytes)) continue;
+
+    coveredRunBlobs.add(`${row.run_id}:${row.blob_id}`);
+    coveredRunOpBlobs.add(`${row.run_id}:${row.operation_id}:${row.blob_id}`);
+
+    const provenance = blobSources(db, row.blob_id);
+    const source = classifySource({
+      opMeta,
+      provenance,
+      usageResolution: parseFlowDownloadResolution(row.usage_json),
+      durationMs: row.duration_ms,
+      finalized: false,
+      adopted: false,
+      unreferencedAttempt: true,
+    });
+    const baseTitle = row.run_title?.trim() || "未发布原片";
+    const title = baseTitle.includes(row.operation_id) ? baseTitle : `${baseTitle} · ${row.operation_id}`;
+
+    pushVersion({
+      groupId: `op:${row.run_id}:${row.operation_id}`,
+      title: title.slice(0, 200),
+      mediaKind,
+      sourceCategory: source.sourceCategory,
+      sourceLabel: source.sourceLabel,
+      sourceDetail: source.sourceDetail,
+      conversationId: row.conversation_id,
+      conversationTitle: row.conversation_title?.trim() || null,
+      provenance,
+      searchableExtras: [row.run_title, row.operation_id, opMeta.providerId ?? "", opMeta.modelId ?? ""].filter(Boolean).join(" "),
+      ref: {
+        kind: "operation_output",
+        runId: row.run_id,
+        operationId: row.operation_id,
+        blobId: row.blob_id,
+      },
+      versionLabel: "原片产出",
+      revisionNumber: null,
+      blobId: row.blob_id,
+      mimeType: row.mime_type,
+      sizeBytes: row.size_bytes,
+      durationMs: row.duration_ms,
+      createdAt: row.blob_created_at || row.run_updated_at,
+      previewBlobId: null,
+      firstFrameBlobId: null,
+      sourceNote: source.sourceNote,
+      providerId: opMeta.providerId,
+      modelId: opMeta.modelId,
+      finalized: false,
+      adopted: false,
+      unreferencedAttempt: true,
+    });
+  }
+
+  const assets: Array<LibraryAsset & { _search: string }> = [];
+  for (const [groupId, list] of groups) {
+    list.sort((left, right) =>
+      compareCodepointDesc(left.createdAt, right.createdAt)
+      || (right.revisionNumber ?? -1) - (left.revisionNumber ?? -1)
+      || compareCodepointDesc(left.blobId, right.blobId),
+    );
+    const limited = list.slice(0, 64);
+    const latest = limited[0]!;
+    const versions = limited.map((item): LibraryAssetVersion => ({
+      ref: item.ref,
+      versionLabel: item.versionLabel,
+      revisionNumber: item.revisionNumber,
+      blobId: item.blobId,
+      mimeType: item.mimeType,
+      sizeBytes: item.sizeBytes,
+      durationMs: item.durationMs,
+      createdAt: item.createdAt,
+      previewBlobId: item.previewBlobId ?? null,
+      firstFrameBlobId: item.firstFrameBlobId ?? null,
+      sourceNote: item.sourceNote,
+      providerId: item.providerId ?? null,
+      modelId: item.modelId ?? null,
+      finalized: item.finalized,
+      adopted: item.adopted,
+      unreferencedAttempt: item.unreferencedAttempt,
+    }));
+    const nonEmptyVersions: [LibraryAssetVersion, ...LibraryAssetVersion[]] = [versions[0]!, ...versions.slice(1)];
+    const searchBlob = [
+      latest.title,
+      latest.sourceLabel,
+      latest.sourceDetail,
+      latest.conversationTitle ?? "",
+      latest.createdAt.slice(0, 10),
+      localDateKey(latest.createdAt),
+      MEDIA_KIND_ALIASES[latest.mediaKind],
+      SOURCE_CATEGORY_ALIASES[latest.sourceCategory],
+      ...limited.map(v => `${v.versionLabel} ${v.sourceNote} ${v.searchableExtras} ${v.createdAt.slice(0, 10)} ${localDateKey(v.createdAt)}`),
+    ].join(" ").toLocaleLowerCase();
+
+    assets.push({
+      id: groupId,
+      title: latest.title,
+      mediaKind: latest.mediaKind,
+      sourceCategory: latest.sourceCategory,
+      sourceLabel: latest.sourceLabel,
+      sourceDetail: latest.sourceDetail,
+      conversationId: latest.conversationId,
+      conversationTitle: latest.conversationTitle,
+      createdAt: latest.createdAt,
+      latestVersion: nonEmptyVersions[0],
+      versions: nonEmptyVersions,
+      provenance: latest.provenance.slice(0, 32),
+      _search: searchBlob,
+    });
+  }
+
+  assets.sort(compareAssetKeyDesc);
+  return assets;
+}
+
+function inferSingleSnapshotOpMeta(snapshotSpecRaw: string, mediaKind: LibraryAssetMediaKind): ParsedOpMeta | null {
+  const snap = safeParseJson<{ operations?: Array<Record<string, unknown>> }>(snapshotSpecRaw);
+  const ops = snap?.operations;
+  if (!Array.isArray(ops) || ops.length === 0) return null;
+  const matched = ops.filter(op => {
+    const kind = op.kind;
+    if (mediaKind === "video") return kind === "video" || kind === "render";
+    if (mediaKind === "image") return kind === "image" || kind === "render";
+    return kind === "speech" || kind === "music" || kind === "render";
+  });
+  if (matched.length !== 1) return null;
+  const op = matched[0]!;
+  const model = op.model && typeof op.model === "object" ? op.model as { providerId?: string; modelId?: string } : null;
+  const params = op.parameters && typeof op.parameters === "object" ? op.parameters as { durationSeconds?: number; resolution?: string } : null;
+  return {
+    kind: typeof op.kind === "string" ? op.kind : null,
+    providerId: typeof model?.providerId === "string" ? model.providerId : null,
+    modelId: typeof model?.modelId === "string" ? model.modelId : null,
+    durationSeconds: typeof params?.durationSeconds === "number" ? params.durationSeconds : null,
+    resolution: typeof params?.resolution === "string" ? params.resolution : null,
+  };
+}
+
+function matchesSearchQuery(haystack: string, rawQuery: string | undefined): boolean {
+  const trimmed = rawQuery?.trim();
+  if (!trimmed) return true;
+  const tokens = trimmed.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  return tokens.every(token => haystack.includes(token));
+}
+
+function resolveDateRange(
+  nowIso: string,
+  dateRange: ToolListLibraryAssets["dateRange"],
+  timeZone = process.env.FRAME_BUDGET_TZ ?? "Asia/Shanghai",
+): { from: string; to: string } | null {
+  if (!dateRange || dateRange === "all") return null;
+  const parsed = Date.parse(nowIso);
+  if (Number.isNaN(parsed)) return null;
+  // 与工作空间预算窗口共用同一本地自然日时区口径（默认 Asia/Shanghai，可由 FRAME_BUDGET_TZ 配置）。
+  const todayWindow = budgetWindowUtc(nowIso, timeZone);
+  const todayStartMs = Date.parse(todayWindow.dayStart);
+  const todayEndMs = Date.parse(todayWindow.dayEnd);
+  if (dateRange === "today") {
+    return {
+      from: todayWindow.dayStart,
+      to: new Date(todayEndMs - 1).toISOString(),
+    };
+  }
+  if (dateRange === "yesterday") {
+    const yesterdayWindow = budgetWindowUtc(new Date(todayStartMs - 1).toISOString(), timeZone);
+    return {
+      from: yesterdayWindow.dayStart,
+      to: new Date(Date.parse(yesterdayWindow.dayEnd) - 1).toISOString(),
+    };
+  }
+  // last_7_days / last_30_days 按包含今天的连续本地自然日向前回溯（处理 23/25h 夏令时跳变）。
+  const backDays = dateRange === "last_7_days" ? 6 : 29;
+  let cursorStartMs = todayStartMs;
+  for (let i = 0; i < backDays; i++) {
+    cursorStartMs = Date.parse(budgetWindowUtc(new Date(cursorStartMs - 1).toISOString(), timeZone).dayStart);
+  }
+  return {
+    from: new Date(cursorStartMs).toISOString(),
+    to: new Date(todayEndMs - 1).toISOString(),
+  };
+}
+
+export function listLibraryAssets(
+  db: AgentDatabase,
+  blobs: ProductionBlobs | undefined,
+  ownerId: string,
+  options: LibraryAssetQueryOptions = {},
+): LibraryAssetPage {
+  const pageSize = options.limit === undefined ? 50 : options.limit;
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 50) {
+    throw new AgentError("INVALID_INPUT", "limit 必须在 1..50 之间。");
+  }
+  const normalizedQuery = options.q?.trim() || undefined;
+  if (normalizedQuery && normalizedQuery.length > 120) {
+    throw new AgentError("INVALID_INPUT", "检索关键词不能超过 120 个字符。");
+  }
+  const filterDigest = digestOf({
+    q: normalizedQuery ?? null,
+    kind: options.kind ?? null,
+    source: options.source ?? null,
+  }).slice(0, 16);
+  const decodedCursor = options.cursor === undefined
+    ? null
+    : decodeLibraryAssetCursor(options.cursor, ownerId, filterDigest);
+
+  const all = collectOwnerAssets(db, blobs, ownerId);
+  const filtered = all.filter(asset => {
+    if (options.kind && asset.mediaKind !== options.kind) return false;
+    if (options.source && asset.sourceCategory !== options.source) return false;
+    if (options.dateWindow) {
+      const inWindow = asset.versions.some(v => isTimestampInWindow(v.createdAt, options.dateWindow!));
+      if (!inWindow) return false;
+    }
+    return matchesSearchQuery(asset._search, normalizedQuery);
+  });
+
+  const afterCursor = decodedCursor
+    ? filtered.filter(item => compareAssetKeyDesc(item, decodedCursor) > 0)
+    : filtered;
+
+  const visible = afterCursor.slice(0, pageSize).map(({ _search: _, ...asset }) => asset);
+  const last = visible.at(-1);
+  return {
+    items: visible,
+    nextCursor: afterCursor.length > pageSize && last
+      ? encodeLibraryAssetCursor(ownerId, filterDigest, last.createdAt, last.id)
+      : null,
+  };
+}
+
+export function searchLibraryAssetMetadata(
+  db: AgentDatabase,
+  blobs: ProductionBlobs | undefined,
+  ownerId: string,
+  currentConversationId: string,
+  nowIso: string,
+  input: ToolListLibraryAssets,
+): LibraryAssetSearchResult {
+  const limit = input.limit ?? 10;
+  const dateWindow = resolveDateRange(nowIso, input.dateRange);
+  const normalizedQuery = input.query?.trim() || undefined;
+  const all = collectOwnerAssets(db, blobs, ownerId);
+  const matched = all.filter(asset => {
+    if (input.mediaKind && asset.mediaKind !== input.mediaKind) return false;
+    if (input.sourceCategory && asset.sourceCategory !== input.sourceCategory) return false;
+    if (dateWindow) {
+      const inWindow = asset.versions.some(v => isTimestampInWindow(v.createdAt, dateWindow));
+      if (!inWindow) return false;
+    }
+    return matchesSearchQuery(asset._search, normalizedQuery);
+  });
+
+  const items: LibraryAssetMetadataItem[] = matched.slice(0, limit).map(asset => {
+    const versions = asset.versions.slice(0, 20).map((v): LibraryAssetMetadataVersion => ({
+      ref: v.ref,
+      versionLabel: v.versionLabel,
+      createdAt: v.createdAt,
+      durationMs: v.durationMs,
+      mimeType: v.mimeType,
+      sourceNote: v.sourceNote,
+      finalized: v.finalized,
+      adopted: v.adopted,
+      unreferencedAttempt: v.unreferencedAttempt,
+    }));
+    const nonEmptyVersions: [LibraryAssetMetadataVersion, ...LibraryAssetMetadataVersion[]] = [versions[0]!, ...versions.slice(1)];
+    return {
+      id: asset.id,
+      title: asset.title,
+      mediaKind: asset.mediaKind,
+      sourceCategory: asset.sourceCategory,
+      sourceLabel: asset.sourceLabel,
+      sourceDetail: asset.sourceDetail,
+      conversationId: asset.conversationId,
+      conversationTitle: asset.conversationTitle,
+      inCurrentConversation: asset.conversationId === currentConversationId,
+      createdAt: asset.createdAt,
+      versionCount: asset.versions.length,
+      latestVersion: nonEmptyVersions[0],
+      versions: nonEmptyVersions,
+    };
+  });
+
+  return {
+    items,
+    totalMatched: matched.length,
+    appliedDateWindow: dateWindow,
+    reuseNote: PI_REUSE_NOTE,
+  };
+}
+
+function requireVerifiedMediaBlob(
+  db: AgentDatabase,
+  blobs: ProductionBlobs | undefined,
+  ownerId: string,
+  blobId: string,
+  expectedDigest?: string | null,
+): BlobRow & { mime_type: MediaContent["mimeType"] } {
+  const row = db.prepare("SELECT * FROM production_blobs WHERE id=? AND owner_id=?")
+    .get(blobId, ownerId) as BlobRow | undefined;
+  if (!row) throw new AgentError("NOT_FOUND", "没有找到这件作品库素材。");
+  if (row.purged_at) throw new AgentError("INVALID_INPUT", "所选素材已被清理或归档，当前不可用。");
+  if (expectedDigest && row.digest !== expectedDigest) {
+    throw new AgentError("INVALID_INPUT", "所选素材内容摘要与记录不一致，无法引用。");
+  }
+  if (!isReusableMediaMime(row.mime_type)) {
+    throw new AgentError("INVALID_INPUT", "所选素材不是可复用的音视频或图片文件。");
+  }
+  if (blobs) {
+    try {
+      blobs.verify(row);
+    } catch {
+      throw new AgentError("INVALID_INPUT", "所选素材文件已缺失或不可读，当前不可用。");
+    }
+  }
+  return row as BlobRow & { mime_type: MediaContent["mimeType"] };
+}
+
+/**
+ * 服务端入口严格重核作品库「素材」引用：校验 owner 归属、来源真实性、版本/尝试存在、未清理且物理文件完整，
+ * 并返回可物化进目标会话的只读媒体内容；绝不放宽既有定稿成片（sourceVideo）引用校验。
+ */
+export function verifyLibraryAssetSelection(
+  db: AgentDatabase,
+  blobs: ProductionBlobs | undefined,
+  ownerId: string,
+  ref: LibraryAssetRef,
+): { kind: LibraryAssetMediaKind; title: string; content: ArtifactRevision["content"] } {
+  if (ref.kind === "artifact_revision") {
+    const artifact = getArtifactRow(db, ownerId, ref.artifactId);
+    if (!artifact) throw new AgentError("NOT_FOUND", "没有找到这件作品库素材。");
+    const revision = getRevisionRow(db, ref.artifactId, ref.revisionId);
+    if (!revision) throw new AgentError("NOT_FOUND", "没有找到所选素材版本。");
+    const originKind = db.prepare("SELECT origin_kind FROM artifact_revisions WHERE id=?").pluck().get(ref.revisionId) as string | undefined;
+    if (originKind === "library_import") {
+      throw new AgentError("INVALID_INPUT", "请从素材的原始版本选择引用，不能嵌套引用二次导入副本。");
+    }
+    const content = safeParseJson<ArtifactRevision["content"]>(revision.content_json);
+    if (!content || content.format !== "media") {
+      throw new AgentError("INVALID_INPUT", "所选版本不是可复用的媒体素材。");
+    }
+    const blob = requireVerifiedMediaBlob(db, blobs, ownerId, content.blobId);
+    if (blob.mime_type !== content.mimeType) {
+      throw new AgentError("INVALID_INPUT", "所选素材版本与底层媒体文件类型不一致。");
+    }
+    const mediaKind = mediaKindForMime(blob.mime_type);
+    if (!mediaKind) throw new AgentError("INVALID_INPUT", "所选素材不是可复用的媒体类型。");
+    const sources = content.sources?.length ? content.sources : blobSources(db, blob.id);
+    const safeUpload = content.upload
+      ? (() => {
+          const { previewBlobId, firstFrame, ...rest } = content.upload;
+          const livePreview = liveSubBlobId(db, blobs, ownerId, previewBlobId);
+          const liveFirstFrame = firstFrame && liveSubBlobId(db, blobs, ownerId, firstFrame.blobId)
+            ? firstFrame
+            : undefined;
+          return {
+            ...rest,
+            ...(livePreview ? { previewBlobId: livePreview } : {}),
+            ...(liveFirstFrame ? { firstFrame: liveFirstFrame } : {}),
+          };
+        })()
+      : undefined;
+    return {
+      kind: mediaKind,
+      title: `${artifact.title}（素材 v${revision.revision_number}）`.slice(0, 200),
+      content: {
+        format: "media",
+        blobId: blob.id,
+        mimeType: blob.mime_type,
+        durationMs: content.durationMs ?? blob.duration_ms,
+        ...(sources.length ? { sources } : {}),
+        ...(content.dub ? { dub: content.dub } : {}),
+        ...(safeUpload ? { upload: safeUpload } : {}),
+      },
+    };
+  }
+
+  if (ref.kind === "attempt_output") {
+    const row = db.prepare(`
+      SELECT
+        ao.blob_id,
+        ao.digest AS output_digest,
+        ao.exit_kind,
+        a.state AS attempt_state,
+        a.ordinal,
+        o.spec_json AS op_spec_json,
+        r.owner_id,
+        r.title AS run_title,
+        snap.spec_json AS snapshot_spec_json
+      FROM production_attempt_outputs ao
+      JOIN production_attempts a ON a.id = ao.attempt_id
+      JOIN production_operations o ON o.run_id = a.run_id AND o.id = a.operation_id
+      JOIN production_runs r ON r.id = a.run_id
+      LEFT JOIN production_snapshots snap ON snap.id = r.snapshot_id
+      WHERE ao.attempt_id = ? AND a.run_id = ? AND a.operation_id = ? AND ao.blob_id = ?
+    `).get(ref.attemptId, ref.runId, ref.operationId, ref.blobId) as {
+      blob_id: string | null;
+      output_digest: string | null;
+      exit_kind: string | null;
+      attempt_state: string;
+      ordinal: number;
+      op_spec_json: string;
+      run_title: string;
+      owner_id: string;
+      snapshot_spec_json: string | null;
+    } | undefined;
+    if (!row || row.owner_id !== ownerId || !row.blob_id) {
+      throw new AgentError("NOT_FOUND", "没有找到这件原片尝试产出。");
+    }
+    if ((row.exit_kind && row.exit_kind !== "completed") || row.attempt_state === "failed" || row.attempt_state === "cancelled") {
+      throw new AgentError("INVALID_INPUT", "该尝试产出未成功完成，不能作为素材引用。");
+    }
+    const opMeta = parseOpMeta(row.op_spec_json, row.snapshot_spec_json, ref.operationId);
+    if (!opMeta.kind || !EXTERNAL_OP_KINDS.has(opMeta.kind)) {
+      throw new AgentError("INVALID_INPUT", "该操作产出不属于可复用的原始生成媒体。");
+    }
+    const blob = requireVerifiedMediaBlob(db, blobs, ownerId, row.blob_id, row.output_digest);
+    const mediaKind = mediaKindForMime(blob.mime_type);
+    if (!mediaKind) throw new AgentError("INVALID_INPUT", "所选尝试产出不是可复用的媒体类型。");
+    const sources = blobSources(db, blob.id);
+    const baseTitle = row.run_title?.trim() || "原片产出";
+    return {
+      kind: mediaKind,
+      title: `${baseTitle} · 尝试 #${row.ordinal}（素材引用）`.slice(0, 200),
+      content: {
+        format: "media",
+        blobId: blob.id,
+        mimeType: blob.mime_type,
+        durationMs: blob.duration_ms,
+        ...(sources.length ? { sources } : {}),
+      },
+    };
+  }
+
+  // ref.kind === "operation_output"
+  const opRow = db.prepare(`
+    SELECT
+      o.state,
+      o.spec_json AS op_spec_json,
+      o.output_blob_id,
+      r.owner_id,
+      r.title AS run_title,
+      snap.spec_json AS snapshot_spec_json
+    FROM production_operations o
+    JOIN production_runs r ON r.id = o.run_id
+    LEFT JOIN production_snapshots snap ON snap.id = r.snapshot_id
+    WHERE o.run_id = ? AND o.id = ? AND o.output_blob_id = ?
+  `).get(ref.runId, ref.operationId, ref.blobId) as {
+    state: string;
+    op_spec_json: string;
+    output_blob_id: string | null;
+    owner_id: string;
+    run_title: string;
+    snapshot_spec_json: string | null;
+  } | undefined;
+  if (!opRow || opRow.owner_id !== ownerId || !opRow.output_blob_id) {
+    throw new AgentError("NOT_FOUND", "没有找到这件原片产出。");
+  }
+  if (opRow.state !== "succeeded") {
+    throw new AgentError("INVALID_INPUT", "该操作产出尚未成功完成，不能作为素材引用。");
+  }
+  const opMeta = parseOpMeta(opRow.op_spec_json, opRow.snapshot_spec_json, ref.operationId);
+  if (!opMeta.kind || !EXTERNAL_OP_KINDS.has(opMeta.kind)) {
+    throw new AgentError("INVALID_INPUT", "该操作产出不属于可复用的原始生成媒体。");
+  }
+  const blob = requireVerifiedMediaBlob(db, blobs, ownerId, opRow.output_blob_id);
+  const mediaKind = mediaKindForMime(blob.mime_type);
+  if (!mediaKind) throw new AgentError("INVALID_INPUT", "所选操作产出不是可复用的媒体类型。");
+  const sources = blobSources(db, blob.id);
+  const baseTitle = opRow.run_title?.trim() || "原片产出";
+  return {
+    kind: mediaKind,
+    title: `${baseTitle} · ${ref.operationId}（素材引用）`.slice(0, 200),
+    content: {
+      format: "media",
+      blobId: blob.id,
+      mimeType: blob.mime_type,
+      durationMs: blob.duration_ms,
+      ...(sources.length ? { sources } : {}),
+    },
+  };
+}

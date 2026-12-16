@@ -111,6 +111,21 @@ export type ContentSourceInput =
       text: string;
     };
 /**
+ * 作品库持久选材：支持两类严格校验来源——(1) 既有的已定稿来源视频及其冻结留存素材/工程文件/run_input；(2) 作品库「素材」中的可用媒体资产精确坐标（artifact_revision / attempt_output / operation_output）。服务端发送时均重新核实归属、可用性与版本，不放松成片定稿校验；选择本身不启动 work/制作，跨账号或不存在返回 NOT_FOUND。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibrarySelection".
+ */
+export type LibrarySelection =
+  | {
+      sourceVideo: RevisionRef;
+      source: LibrarySelectionSource;
+    }
+  | {
+      kind: "library_asset";
+      ref: LibraryAssetRef;
+    };
+/**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "LibrarySelectionSource".
  */
@@ -136,6 +151,31 @@ export type LibrarySelectionSource =
  * via the `definition` "RelativeProjectPath".
  */
 export type RelativeProjectPath = string;
+/**
+ * 作品库「素材」单版本的不可变服务端坐标：修订引用、未单独发布草稿的尝试产出坐标，或旧记录的操作产出坐标。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAssetRef".
+ */
+export type LibraryAssetRef =
+  | {
+      kind: "artifact_revision";
+      artifactId: Id;
+      revisionId: Id;
+    }
+  | {
+      kind: "attempt_output";
+      runId: Id;
+      operationId: Id;
+      attemptId: Id;
+      blobId: Id;
+    }
+  | {
+      kind: "operation_output";
+      runId: Id;
+      operationId: Id;
+      blobId: Id;
+    };
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "ContentSource".
@@ -1131,6 +1171,16 @@ export type ExecutionSnapshotSpec = ProductionSpec | LocalCreationSpec;
  */
 export type StoredExecutionSnapshot = ProductionSpec | LocalCreationSpec | LegacyProductionSpec;
 /**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAssetMediaKind".
+ */
+export type LibraryAssetMediaKind = "video" | "audio" | "image";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAssetSourceCategory".
+ */
+export type LibraryAssetSourceCategory = "flow" | "colab" | "generated" | "upload" | "stock";
+/**
  * 下载可播放媒体。工程文件始终使用 attachment。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -1343,8 +1393,10 @@ export type ToolEditVideo =
     }
   | {
       action: "patch";
-      runId: Id;
-      baseRevisionId: Id;
+      runId?: Id;
+      baseRevisionId?: Id;
+      workId?: Id;
+      sourceVideo?: RevisionRef;
       /**
        * @minItems 1
        * @maxItems 24
@@ -1662,6 +1714,16 @@ export interface ContractPayloads {
   LibraryRunInputSource: LibraryRunInputSource;
   LibrarySelectionSource: LibrarySelectionSource;
   LibrarySelection: LibrarySelection;
+  LibraryAssetMediaKind: LibraryAssetMediaKind;
+  LibraryAssetSourceCategory: LibraryAssetSourceCategory;
+  LibraryAssetRef: LibraryAssetRef;
+  LibraryAssetVersion: LibraryAssetVersion;
+  LibraryAsset: LibraryAsset;
+  LibraryAssetPage: LibraryAssetPage;
+  ToolListLibraryAssets: ToolListLibraryAssets;
+  LibraryAssetMetadataVersion: LibraryAssetMetadataVersion;
+  LibraryAssetMetadataItem: LibraryAssetMetadataItem;
+  LibraryAssetSearchResult: LibraryAssetSearchResult;
   LibraryMaterial: LibraryMaterial;
   AcceptanceBlocker: AcceptanceBlocker;
   LibraryProjectFile: LibraryProjectFile;
@@ -2233,16 +2295,6 @@ export interface AdoptPreviewConfirmation {
   itemId: Id;
   source: RevisionRef;
   action: "finalize_video";
-}
-/**
- * 持久化准确已定稿来源视频和准确素材修订/工程文件/run_input 冻结坐标；不是 sourceId、当前 head 或临时路径。发送时核对 sourceVideo 归属、定稿事实及实际消费集合后建立使用引用，选择本身不启动 work/制作。来源视频属于其他账号或不存在时返回 NOT_FOUND。
- *
- * This interface was referenced by `ContractPayloads`'s JSON-Schema
- * via the `definition` "LibrarySelection".
- */
-export interface LibrarySelection {
-  sourceVideo: RevisionRef;
-  source: LibrarySelectionSource;
 }
 /**
  * 指向成片实际消费的准确冻结 operation.inputs 位置；inputIndex 为零起始索引，上限随现有每操作最多 24 个输入。blobId 必须匹配该位置；坐标不单独授予 blob 访问权。
@@ -3039,6 +3091,8 @@ export interface VideoParameters {
    * 可选：已授权用于 Flow 官方 1080p 升频下载的额外积分预算上限（按已知型号与冻结时长核定，当前已核实每镜至多 5：如 Omni 1.2 Flash 15 秒<=5、8 秒=0）；缺省表示不授权额外高清扣点，老冻结单不隐式新增授权。
    */
   hdMaxCredits?: number;
+  sourceVideoSlot?: number;
+  videoMode?: "edit" | "extend";
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -4996,6 +5050,138 @@ export interface LocalCreationReceipt {
       itemId: Id;
     }[]
   ];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAssetVersion".
+ */
+export interface LibraryAssetVersion {
+  ref: LibraryAssetRef;
+  versionLabel: string;
+  revisionNumber: number | null;
+  blobId: Id;
+  mimeType: string;
+  sizeBytes: number;
+  durationMs: number | null;
+  createdAt: Time;
+  previewBlobId?: Id | null;
+  firstFrameBlobId?: Id | null;
+  sourceNote: string;
+  providerId?: string | null;
+  modelId?: string | null;
+  finalized: boolean;
+  adopted: boolean;
+  unreferencedAttempt: boolean;
+}
+/**
+ * 作品库「素材」单个逻辑媒体条目（按原产物或未发布操作聚合全部可用版本，仅含当前 owner 未过期清理且文件可读的媒体）。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAsset".
+ */
+export interface LibraryAsset {
+  id: string;
+  title: string;
+  mediaKind: LibraryAssetMediaKind;
+  sourceCategory: LibraryAssetSourceCategory;
+  sourceLabel: string;
+  sourceDetail: string;
+  conversationId: Id;
+  conversationTitle: string | null;
+  createdAt: Time;
+  latestVersion: LibraryAssetVersion;
+  /**
+   * @minItems 1
+   * @maxItems 64
+   */
+  versions: [LibraryAssetVersion, ...LibraryAssetVersion[]];
+  /**
+   * @minItems 0
+   * @maxItems 32
+   */
+  provenance: MediaProvenance[];
+}
+/**
+ * 作品库「素材」分页；按最新可用版本创建时间倒序、id 倒序稳定翻页，排除已清理或文件缺失的素材。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAssetPage".
+ */
+export interface LibraryAssetPage {
+  /**
+   * @minItems 0
+   * @maxItems 50
+   */
+  items: LibraryAsset[];
+  nextCursor: Cursor | null;
+}
+/**
+ * Pi 只读查询当前账号作品库「素材」可用元数据（支持按关键词、类型、来源与日期范围检索）。仅返回纯文本元数据，不返回像素或文件字节，也不产生隐藏引用或外发授权。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ToolListLibraryAssets".
+ */
+export interface ToolListLibraryAssets {
+  query?: string;
+  mediaKind?: LibraryAssetMediaKind;
+  sourceCategory?: LibraryAssetSourceCategory;
+  dateRange?: "today" | "yesterday" | "last_7_days" | "last_30_days" | "all";
+  limit?: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAssetMetadataVersion".
+ */
+export interface LibraryAssetMetadataVersion {
+  ref: LibraryAssetRef;
+  versionLabel: string;
+  createdAt: Time;
+  durationMs: number | null;
+  mimeType: string;
+  sourceNote: string;
+  finalized: boolean;
+  adopted: boolean;
+  unreferencedAttempt: boolean;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAssetMetadataItem".
+ */
+export interface LibraryAssetMetadataItem {
+  id: string;
+  title: string;
+  mediaKind: LibraryAssetMediaKind;
+  sourceCategory: LibraryAssetSourceCategory;
+  sourceLabel: string;
+  sourceDetail: string;
+  conversationId: Id;
+  conversationTitle: string | null;
+  inCurrentConversation: boolean;
+  createdAt: Time;
+  versionCount: number;
+  latestVersion: LibraryAssetMetadataVersion;
+  /**
+   * @minItems 1
+   * @maxItems 20
+   */
+  versions: [LibraryAssetMetadataVersion, ...LibraryAssetMetadataVersion[]];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "LibraryAssetSearchResult".
+ */
+export interface LibraryAssetSearchResult {
+  /**
+   * @minItems 0
+   * @maxItems 20
+   */
+  items: LibraryAssetMetadataItem[];
+  totalMatched: number;
+  appliedDateWindow: {
+    from: Time;
+    to: Time;
+  } | null;
+  reuseNote: string;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

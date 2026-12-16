@@ -15,6 +15,11 @@ export interface PendingUploadIntent {
   digest?: string;
   expectedRevision?: number;
   uploadId?: string;
+  /** 区分仍有未传分片（uploading）与已进入完成校验但结果不明（completing）；旧记录缺省按结果不明保守核对。 */
+  uploadStage?: "uploading" | "completing";
+  confirmedBytes?: number;
+  confirmedChunks?: number;
+  totalChunks?: number;
   error?: string;
 }
 
@@ -32,6 +37,10 @@ function isIntent(item: unknown): item is PendingUploadIntent {
       : typeof intent.digest === "string" && /^[a-f0-9]{64}$/.test(intent.digest))
     && (intent.expectedRevision === undefined || (Number.isSafeInteger(intent.expectedRevision) && intent.expectedRevision >= 0))
     && (intent.uploadId === undefined || (typeof intent.uploadId === "string" && /^[a-f0-9]{32}$/.test(intent.uploadId)))
+    && (intent.uploadStage === undefined || intent.uploadStage === "uploading" || intent.uploadStage === "completing")
+    && (intent.confirmedBytes === undefined || (Number.isSafeInteger(intent.confirmedBytes) && intent.confirmedBytes >= 0 && intent.confirmedBytes <= intent.sizeBytes))
+    && (intent.confirmedChunks === undefined || (Number.isSafeInteger(intent.confirmedChunks) && intent.confirmedChunks >= 0))
+    && (intent.totalChunks === undefined || (Number.isSafeInteger(intent.totalChunks) && intent.totalChunks > 0))
     && (intent.error === undefined || typeof intent.error === "string");
 }
 

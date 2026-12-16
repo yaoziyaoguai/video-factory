@@ -7,6 +7,7 @@
 - `lCuts` 让下镜画面先出现，上一句原声继续播放。`covers` 在删段留下的短句中使用紧邻下镜的反应画面。二者仅消耗已入选下镜的无词前导，播过的画面不会再次从头播放。在紧凑剪辑中，短句前经核验的无词部分可以缩短（`trimStartMs`），反应镜头可从该段内更靠后的位置起播（`coverOffsetMs`）。`framings` 仅允许规定的近景预设。
 - `order` 仍引用原始候选。方案的 `durationMs` 扣除了画面重叠和已缩短的空白。确认使用同一修订、同一组字幕引用。变更选段和分割会让旧的衔接失效。
 - `mixed_concat` 的视频段保留 `inputSlot` 与 `startMs` 作为原声、字幕的基准。可选 `pictureSource` 只指定画面使用的已绑定视频槽与毫秒入点。声画使用同一个 `durationMs`，各自校验素材边界。可选 `framing` 对画面生效。
+- 作品库新增「素材」查询 `GET /library/assets`（`LibraryAssetPage`）与只读工具 `list_library_assets`（`ToolListLibraryAssets` / `LibraryAssetSearchResult`），用于跨会话找回当前账号下未定稿/未采用的生成原片（Flow/Colab/其他视频、音频、图片）、上传素材、旧记录与已成功但无独立草稿的 `production_attempt_outputs`；排除已过期清理或文件不可用的记录，支持名称/来源/类型筛选、多版本选择与来源说明。`LibrarySelection` 新增排他分支 `{ kind: "library_asset", ref }`，发送时服务端重核归属、版本与文件完整性后物化进新会话，绝不放宽既有已定稿 `sourceVideo` 校验。Pi 查询只返回纯文本元数据，不构成外发授权，也不伪造隐藏引用。
 
 **0.1.66 会员音乐未标价。** 仅 Flow Music 会员在可核对正余额且生成按钮未标价时，允许一次操作的提案显式携带 `credits: null` 和 `maxCredits: null`。提案须显示扣点未知，确认后单次提交。报价模式发生变化需重做提案。执行证据 `creditsQuoted: null` 时不填预估金额，账户差额单列，不当作逐笔实扣。视频仍必须有数字报价。
 

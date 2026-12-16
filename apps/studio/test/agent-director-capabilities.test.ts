@@ -476,7 +476,7 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
   assert.match(gapBlocked, /单个缺口镜头.*5 秒/);
   assert.equal(runtime.service.listProposals(ownerId, conv.id, undefined, 10).items.length, 1);
 
-  // (B) 指定模型不可用不暗换 + 不丢参考图：点名未启用的 Colab 并要求用参考图，试图暗换纯文生 Flow -> 被拦！
+  // (B) 指定模型不可用不暗换 + 不丢参考图：点名未启用的 Colab 并要求用参考图，试图暗换其他模型或丢图降级 -> 被拦！
   let namedModelBlocked = "";
   let dropImgBlocked = "";
   runtime.host.faux!.setResponses([
@@ -511,7 +511,7 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
   await waitIdle(runtime, conv.id);
   assert.match(namedModelBlocked, /Google Colab.*未启用|不可用/);
 
-  // 要求用参考图却丢图调用纯文生 Flow -> 被拦！
+  // 要求用参考图却整批丢图调用 Flow 纯文生 -> 被拦！
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
       fauxToolCall("prepare_production", asJsonArgs({
@@ -532,12 +532,42 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
       const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
       assert.equal(err.isError, true);
       dropImgBlocked = (err.content[0] as { text: string }).text;
-      return fauxAssistantMessage("Flow 不支持参考图，已拒绝丢图降级，请改选支持参考图的模型。");
+      return fauxAssistantMessage("不能丢弃参考图转为纯文生视频，请绑定参考图槽位后再准备提案。");
     },
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("按这张参考图用 Flow 生成一个5秒镜头"));
   await waitIdle(runtime, conv.id);
-  assert.match(dropImgBlocked, /拒绝丢图降级/);
+  assert.match(dropImgBlocked, /整批丢弃图片|拒绝丢图降级/);
+
+  // 要求用参考图却丢图调用不支持参考图的旧纯文生型号 -> 触发「拒绝丢图降级」护栏！
+  let unsupportedDropBlocked = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([
+      fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId, title: "不支持参考图型号丢图降级", purpose: "draft", scope: "不支持参考图丢图",
+          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 2000 },
+          operations: [{
+            operationId: "v", outputSlot: "out", kind: "video",
+            model: { ...arkModel, modelId: "legacy-text-only-v1" },
+            inputs: [{ kind: "text", text: "没有图片的纯文生视频。" }],
+            parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+          }],
+          finalOutput: { operationId: "v", outputSlot: "out" },
+        },
+      })),
+    ]),
+    ctx => {
+      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(err.isError, true);
+      unsupportedDropBlocked = (err.content[0] as { text: string }).text;
+      return fauxAssistantMessage("所选型号不支持参考图，已拒绝丢图降级。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("按这张参考图生成一个5秒镜头"));
+  await waitIdle(runtime, conv.id);
+  assert.match(unsupportedDropBlocked, /不支持参考图.*拒绝丢图降级/);
 
   // (C) 参考图风险先小样：带参考图风险时直接发 2 镜 10 秒整批 -> 被拦；先发 1 镜 4 秒 draft 小样 -> 放行并落记忆
   let sampleBlocked = "";
@@ -1594,7 +1624,7 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
   assert.equal(allFollowDropped.ok, false);
   assert.match(allFollowDropped.text, /每个镜头都绑定参考图/);
 
-  // 7) 反例：不支持参考图的指定模型（全用 Flow）不能暗换 Ark，也不能整批丢图降级
+  // 7) 反例：明确指定全用 Flow 时不能暗换 Ark 偷跑，也不能整批丢图降级
   const sneakySwap = await tryPrepare("用这张参考图，全用 Flow 生成2镜", {
     workId, title: "指定Flow却暗换Ark", purpose: "draft", scope: "暗换",
     inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
