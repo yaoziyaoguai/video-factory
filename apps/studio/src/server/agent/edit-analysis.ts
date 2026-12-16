@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { speechSelection } from "./speech-selection.js";
 import type { EditCraftSignals, EditDecision, SpeechBoundary, SubtitleCue } from "../../shared/agent/generated/contracts.js";
-import { cutCount, HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS, wantsTrimStaticTail } from "../../shared/agent/edit-selection.js";
+import { cutCount, HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS, wantsHighlightsDialogue, wantsTrimStaticTail } from "../../shared/agent/edit-selection.js";
 import type { EditCandidate, EditJob, EditSource, ToolEditVideo } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
 import { planDialogueRhythmCuts } from "./finishing-rhythm.js";
@@ -473,6 +473,57 @@ function findPauseCutMs(buckets: readonly AudioBucket[], minMs: number, maxMs: n
   return candidates[0]!;
 }
 
+const DEFAULT_SCENE_SOFT_WINDOW_MS = 6000;
+const MIN_ADAPTIVE_SOFT_WINDOW_MS = 3000;
+const MAX_ADAPTIVE_CANDIDATE_ESTIMATE = 24;
+
+// 仅用于区分“明确不要旁白/对白的视觉任务”与真实对白需求，不影响既有本地 ASR 触发口径。
+const NEGATED_DIALOGUE_PHRASE =
+  /(?:不加|不要|不用|别加|别配|无需|不需要|免|无|没有)(?:[^，。！？；,.!?;]{0,12}?(?:旁白|对白|台词|口播|人声|语音))+/gu;
+
+export function hasEffectiveHighlightsDialogueIntent(goal: string, sourceGoal?: string): boolean {
+  const cleanGoal = goal.replace(NEGATED_DIALOGUE_PHRASE, "");
+  const cleanSourceGoal = sourceGoal?.replace(NEGATED_DIALOGUE_PHRASE, "");
+  return wantsHighlightsDialogue(cleanGoal, cleanSourceGoal);
+}
+
+/**
+ * 仅针对多源无对白短片（highlights 非对白意图或本地 ASR 全量证实无词无存疑）自适应缩小软窗，使 12s 等短目标可容纳多镜（如 A-B-A）：
+ * - 软窗 = clamp(3000, 6000, floor_250(targetMs / max(3, min(4, sources.length))))；
+ * - 仅在至少一个来源长于 6000ms 时生效（本身 <=6s 的短镜头不强行劈碎）；
+ * - 若按该软窗估算总候选数超过 24，回落 6000ms 以避免长片候选膨胀；
+ * - 单源、非 highlights、存在未证无对白的对白意图或已有本地 ASR 对白/存疑时一律保持 6000ms。
+ */
+export function resolveVisualSoftWindowMs(params: {
+  mode: EditJob["mode"];
+  sources: ReadonlyArray<Pick<EditSource, "durationMs">>;
+  targetMs: number;
+  dialogueIntent: boolean;
+  hasAsrDialogue?: boolean;
+}): number {
+  const { mode, sources, targetMs, dialogueIntent, hasAsrDialogue = false } = params;
+  if (mode !== "highlights" || sources.length < 2 || dialogueIntent || hasAsrDialogue) {
+    return DEFAULT_SCENE_SOFT_WINDOW_MS;
+  }
+  if (!Number.isFinite(targetMs) || targetMs <= 0) {
+    return DEFAULT_SCENE_SOFT_WINDOW_MS;
+  }
+  if (!sources.some(source => source.durationMs > DEFAULT_SCENE_SOFT_WINDOW_MS)) {
+    return DEFAULT_SCENE_SOFT_WINDOW_MS;
+  }
+  const slots = Math.max(3, Math.min(4, sources.length));
+  const aligned = Math.floor(targetMs / slots / 250) * 250;
+  const windowMs = Math.max(MIN_ADAPTIVE_SOFT_WINDOW_MS, Math.min(DEFAULT_SCENE_SOFT_WINDOW_MS, aligned));
+  if (windowMs >= DEFAULT_SCENE_SOFT_WINDOW_MS) {
+    return DEFAULT_SCENE_SOFT_WINDOW_MS;
+  }
+  const estimatedCandidates = sources.reduce(
+    (sum, source) => sum + Math.max(1, Math.ceil(Math.max(0, source.durationMs) / windowMs)),
+    0,
+  );
+  return estimatedCandidates > MAX_ADAPTIVE_CANDIDATE_ESTIMATE ? DEFAULT_SCENE_SOFT_WINDOW_MS : windowMs;
+}
+
 export interface SceneChoicesOptions {
   /**
    * 仅多段剧情实拍最后来源且未明确要求立即结束/去掉退场时启用：
@@ -483,6 +534,8 @@ export interface SceneChoicesOptions {
     maxSegmentDurationMs?: number;
     protectedRanges?: ReadonlyArray<{ startMs: number; endMs: number }>;
   };
+  /** 仅多源无对白短片使用的自适应软窗（3000–6000ms，250ms 对齐）；缺省或本源含本地对白时保持 6000ms。 */
+  softWindowMs?: number;
 }
 
 // 低分辨率逐窗扫描配合本地音量/停顿及可选本地识音特征；绝不将对白原文写入 label 或 reason。
@@ -708,13 +761,27 @@ export async function sceneChoices(
     return candidates[0]!;
   };
 
+  // 仅在无本地对白且无存疑语音时间戳时采用调用方传入的短片自适应软窗；含对白或存疑语音一律保持 6000ms 与既有停顿半径。
+  const hasUncertainSpeech = Boolean(speechTiming?.uncertainMs?.length);
+  const softWindowMs =
+    dialogueCues.length === 0 && !hasUncertainSpeech && options?.softWindowMs !== undefined && Number.isFinite(options.softWindowMs)
+      ? Math.max(
+        MIN_ADAPTIVE_SOFT_WINDOW_MS,
+        Math.min(DEFAULT_SCENE_SOFT_WINDOW_MS, Math.floor(options.softWindowMs / 250) * 250),
+      )
+      : DEFAULT_SCENE_SOFT_WINDOW_MS;
+  const pauseSearchRadiusMs =
+    softWindowMs === DEFAULT_SCENE_SOFT_WINDOW_MS
+      ? 1750
+      : Math.floor((softWindowMs * 0.25) / 250) * 250;
+
   while (startMs < activeLimitMs) {
     const startIdx = Math.min(allFrames.length - 1, Math.floor(startMs / 250));
     let cutMs = activeLimitMs;
     let crossedAudio = false;
 
     // 1. 先检查画面突变切点（>42），并跳过单帧 250ms 闪白/快速转场帧。
-    const softMaxMs = Math.min(activeLimitMs, startMs + 7750);
+    const softMaxMs = Math.min(activeLimitMs, startMs + softWindowMs + pauseSearchRadiusMs);
     for (let i = startIdx + 1; i < allFrames.length; i++) {
       const ms = i * 250;
       if (ms >= activeLimitMs) break;
@@ -729,8 +796,8 @@ export async function sceneChoices(
         if (dialogueCues.length > 0 && cueContaining(settledMs)) crossedAudio = true;
         break;
       }
-      if (ms - startMs >= 6000) {
-        // 2. 6 秒软窗：有本地对白时优先避开句内硬切（最多放宽到 10 秒以保全完整句），再回退到停顿对齐。
+      if (ms - startMs >= softWindowMs) {
+        // 2. 软窗：有本地对白时恒为 6 秒并优先避开句内硬切（最多放宽到 10 秒以保全完整句），再回退到停顿对齐。
         if (dialogueCues.length > 0) {
           const activeCue = cueContaining(ms);
           if (activeCue) {
@@ -763,9 +830,9 @@ export async function sceneChoices(
         if (audioBuckets.length > 0 && hasActiveAudioNear(audioBuckets, ms, 200)) {
           const snapped = findPauseCutMs(
             audioBuckets,
-            startMs + 4250,
+            Math.max(startMs + 1500, startMs + softWindowMs - pauseSearchRadiusMs),
             Math.min(activeLimitMs - 500, softMaxMs),
-            startMs + 6000,
+            startMs + softWindowMs,
           );
           if (snapped !== null && (!dialogueCues.length || !cueContaining(snapped))) {
             cutMs = snapped;

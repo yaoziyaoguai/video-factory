@@ -272,7 +272,7 @@ function decode<K extends keyof JudgeResult>(
   return { value: data as JudgeResult[K], droppedCraft };
 }
 
-const instructions = `逐条判断候选，只输出 JSON 数组。每个输入 id 恰出现一次，保留与舍弃的每一行都必须包含以下六个字段，不可多、少或填 null。示例 [{"id":"原编号A","label":"集合地点","reason":"交代用户要求的地点","keep":true,"required":true,"position":1},{"id":"原编号B","label":"重复语","reason":"不含新增信息","keep":false,"required":false,"position":0}]。id 原样照抄，label 用 1–180 字概括，reason 用 1–420 字说明依据。keep 和 required 只能用布尔值。position 必须是整数，未入选一律填 0，入选从 1 开始按成片顺序编号且不能重复。locked 必须保留。required 仅表示用户明确必留或维持该事实不可缺少的上下文。不能改写台词或虚构未见动作。以目标和时长为准，按完整句意或完整动作选择相邻区间，不删否定、金额、条件或关键结论来缩短。口误、重复和冗余是待核对候选；不要删掉强调、笑声和刻意留白。构图、主体、叙事、景别和内容多样性优先于运动强度；安静的风景也可入选。时长是上限，不得为体现剪辑而固定删去一半；没有足够删减依据时保留并注明待核对。面向用户的 label 和 reason 用人能读懂的描述（如「来源 1 · 0–6 秒」），不要写入 v2-12000 这类内部编号。`;
+const instructions = `逐条判断候选，只输出 JSON 数组。每个输入 id 恰出现一次，保留与舍弃的每一行都必须包含以下六个字段，不可多、少或填 null。示例 [{"id":"原编号A","label":"集合地点","reason":"交代用户要求的地点","keep":true,"required":true,"position":1},{"id":"原编号B","label":"重复语","reason":"不含新增信息","keep":false,"required":false,"position":0}]。id 原样照抄，label 用 1–180 字概括，reason 用 1–420 字说明依据。keep 和 required 只能用布尔值。position 必须是整数，未入选一律填 0，入选从 1 开始按成片顺序编号且不能重复。locked 必须保留。required 仅表示用户明确必留或维持该事实不可缺少的上下文。不能改写台词或虚构未见动作。每条候选均提供 durationMs（毫秒）与 sourceIndex（来源序号）。以目标和 targetMs 为准，按完整句意或完整动作选择区间，严禁截半句话或删去否定、金额、条件、关键结论来缩短。口误、重复和冗余是待核对候选；不要删掉强调、笑声和刻意留白。构图、主体、叙事、景别和内容多样性优先于运动强度；安静的风景也可入选。targetMs 是成片总时长的硬上限（不用凑满，也不得为体现剪辑而固定删去一半）；没有足够删减依据时保留并注明待核对。面向用户的 label 和 reason 用人能读懂的描述（如「来源 1 · 0–6 秒」），不要写入 v2-12000 这类内部编号。`;
 // 全范围联合精选允许模型按画面证据附带 framing / reactionHead / exitRole 三个可选字段，避免与“六个字段不可多”自相矛盾。
 const instructionsWithCraft = instructions.replace(
   "必须包含以下六个字段，不可多、少或填 null",
@@ -313,8 +313,18 @@ const visualAndDialogueComposeCraftNote =
   + "当为保短对白（<=2500ms）出现同源前跳切且相邻跨源下镜 speechLeadInMs >= 短段时长且 reactionHead 不为 false 时，可用 covers 将该短段画面折叠覆盖到下镜反应头部（可选视觉批已批准的近景预设）；"
   + "framings 仅能从批判断已批准的 tight_upper / tight_center / tight_left / tight_right 未锁候选中克制选用（侧向近景限制次数且同一场景不左右反复切）。"
   + "summary 只如实概括内容取舍与尚存风险并控制在 180 字以内，不要手写估算成片总时长或精确衔接/近景处理次数（时长与生效修饰计数由程序另行计算展示），未输出对应 craft 时严禁宣称已用提前切镜、镜头覆盖或近景构图。";
+function batchBudgetAndNarrativeNote(batches: number, multiSource: boolean): string {
+  if (batches === 1) {
+    return "硬时长约束：本批包含全部候选，所有入选片段（keep=true、required=true 或 locked=true）的 durationMs 之和必须严格不超过 targetMs（超限将导致本版不被采用）；若在 targetMs 内难以兼顾全部要求，宁可少选一段也不要超限，并在 reason 中如实说明未满足的限制。"
+      + (multiSource
+        ? "多来源叙事编排：不必死守原素材顺序，请按目标叙事节奏用 position 编排最终播放顺序，需要时可跨来源穿插或首尾呼应（如先用某来源开场、中段切至另一来源、结尾回到前来源的另一段收尾）。"
+        : "");
+  }
+  return `跨批衔接提示：本轮共 ${batches} 批，后续跨批统筹会合并排序并把全片入选片段的 durationMs 之和严格控制在 targetMs 以内；本批请结合每段 durationMs 与目标，在 reason 中写清主体、变化及适合承担的叙事位置（如开场、中段过渡或结尾呼应），去除明显冗余，同时不要因看不到其他批次而误删${multiSource ? "跨来源" : "全片"}首尾呼应所需候选。`;
+}
 const grouping = "together 每组编号必须全部不选或全部连续入选并保持组内原序，不得只留半句。时长是上限，不用凑满；删去闲聊时优先保留直接表达目标的内容。";
-const compose = `通读全部候选摘要和局部判断。按创作目标、必留项、完整动作和上下文确定全片顺序，识别并去掉跨批重复动作或重复内容，尽量不超过 targetMs；不能通过截半句话、丢失必要结论或固定裁半来达标。summary 用人能读懂的来源描述（如「来源 1 · 0–6 秒」），不要输出 v2-12000 这类内部编号；若无足够删减依据请明确说明「初筛全部保留」或「可能重复，待核对」。只输出 JSON 对象 {"order":["入选编号"],"required":["必须保留的入选编号"],"summary":"整体取舍和未满足的限制"}。`;
+const compose = `通读全部候选摘要和局部判断，结合 times 中的 sourceIndex、起止时码与 durationMs 以及各批判断 results，按创作目标、必留项、完整句意或完整动作与上下文确定全片顺序。硬时长约束：所选 order 全部片段的 durationMs 之和必须严格不超过 targetMs（超限将导致整版不被采用，且不用硬凑满）；严禁通过截半句话、拆分 together 组、丢失必要结论或固定裁半来达标。识别并去掉跨批重复动作或重复内容；summary 用人能读懂的来源描述（如「来源 1 · 0–6 秒」），不要输出 v2-12000 这类内部编号；若在 targetMs 内无法同时满足全部要求或无足够删减依据，请在 summary 如实说明未满足的限制、标明「初筛全部保留」或「可能重复，待核对」。只输出 JSON 对象 {"order":["入选编号"],"required":["必须保留的入选编号"],"summary":"整体取舍和未满足的限制"}。`;
+const composeMultiSourceNote = "多来源叙事编排：不必机械沿用素材原序，请按目标的起承转合主动编排 order，需要时跨来源穿插或首尾回扣（如开场来源、中段切换另一来源、结尾回到前来源的另一段收尾），同时兼顾镜头多样性、完整动作与总时长 <= targetMs。";
 
 const NEUTRAL_SCENE_LABEL = /^(?:分割片段 · )?(?:镜头|尾镜) \d+$/u;
 const ENDING_HOLD_KEEP_OR_NEGATED =
@@ -527,6 +537,7 @@ export async function judgeSelection(
   const together = visual ? [] : sentenceGroups(items, new Set()).filter(rows => rows.length > 1).map(rows => rows.map(c => c.id));
   // 严格只发送 job.goal 与 targetMs，绝不暗发 job.sourceGoal、原文件名或原始音视频。
   const goal = { goal: job.goal, targetMs: job.targetMs };
+  const multiSource = new Set(items.map(c => c.slot)).size > 1;
   const batchVisualNote = includeDialogue
     ? (allowAssembly ? visualAndDialogueNote + visualAndDialogueBatchCraftNote : visualAndDialogueNote)
     : visualOnlyNote;
@@ -556,6 +567,7 @@ export async function judgeSelection(
         sourceIndex: slot + 1,
         startMs,
         endMs,
+        durationMs: endMs - startMs,
         // 实拍模式（含联合精选后重选更小范围）一律清洗候选 label 为中性镜头号，避免前次更大范围改写的 label 串区间泄密。
         label: visual ? visualSafeLabel(item, index * size + batchIdx) : label,
         kind,
@@ -573,7 +585,12 @@ export async function judgeSelection(
     const expected = new Set(batch.map(c => c.id));
     const links = together.map(ids => ids.filter(id => expected.has(id))).filter(ids => ids.length > 1);
     const input = { ...goal, ...(links.length ? { together: links } : {}), batches, candidates };
-    const prompt = (allowAssembly ? instructionsWithCraft : instructions) + (visual ? batchVisualNote : "") + (links.length ? grouping : "") + "\n" + JSON.stringify(input);
+    const prompt = (allowAssembly ? instructionsWithCraft : instructions)
+      + batchBudgetAndNarrativeNote(batches, multiSource)
+      + (visual ? batchVisualNote : "")
+      + (links.length ? grouping : "")
+      + "\n"
+      + JSON.stringify(input);
     const raw = await judge(binding, prompt, images, signal);
     const { value: rows } = decode("EditJudgments", raw);
     if (rows.length !== batch.length || rows.some(c => !expected.delete(c.id)))
@@ -601,6 +618,7 @@ export async function judgeSelection(
       sourceIndex: slot + 1,
       startMs,
       endMs,
+      durationMs: endMs - startMs,
       locked,
       ...(visual && audioState ? { audioState } : {}),
       ...(visual && distinctAudio ? { distinctAudio: true } : {}),
@@ -609,7 +627,13 @@ export async function judgeSelection(
       ...(duplicateOf ? { duplicateOf } : {}),
       ...(reviewHint ? { reviewHint } : {}),
     }));
-    const raw = await judge(binding, compose + (visual ? composeVisualNote : "") + (together.length ? grouping : "") + "\n" + JSON.stringify({ ...goal, ...(together.length ? { together } : {}), times, results }), [], signal);
+    const composePrompt = compose
+      + (multiSource ? composeMultiSourceNote : "")
+      + (visual ? composeVisualNote : "")
+      + (together.length ? grouping : "")
+      + "\n"
+      + JSON.stringify({ ...goal, ...(together.length ? { together } : {}), times, results });
+    const raw = await judge(binding, composePrompt, [], signal);
     const decoded = decode("EditNarrative", raw, { validIds: new Set(items.map(c => c.id)), allowCraft: allowAssembly });
     narrative = decoded.value;
     droppedModelCraft = decoded.droppedCraft;

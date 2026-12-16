@@ -1716,12 +1716,14 @@ describe("短剧实拍对白保护：窄路由纠正、拖尾物理切点、双�
       assert.deepEqual(Object.keys(batchCall.payload).sort(), ["batches", "candidates", "goal", "targetMs"]);
     }
     const batch0CandKeys = Object.keys((multiJoint[0]!.payload.candidates as Array<Record<string, unknown>>)[0]!).sort();
-    assert.deepEqual(batch0CandKeys, ["audioState", "dialogue", "endMs", "hasAudio", "id", "kind", "label", "locked", "quality", "slot", "sourceIndex", "startMs"]);
+    assert.deepEqual(batch0CandKeys, ["audioState", "dialogue", "durationMs", "endMs", "hasAudio", "id", "kind", "label", "locked", "quality", "slot", "sourceIndex", "startMs"]);
+    assert.equal((multiJoint[0]!.payload.candidates as Array<{ durationMs: number; startMs: number; endMs: number }>)[0]!.durationMs, 500);
     assert.equal(multiJoint[0]!.imageCount, 18);
     assert.equal(multiJoint[1]!.imageCount, 6);
 
     const composeCall = multiJoint[2]!;
     assert.equal(composeCall.imageCount, 0);
+    assert.equal((composeCall.payload.times as Array<{ durationMs: number }>)[0]!.durationMs, 500);
     assert.match(composeCall.head, /起止姿态.*同源中间删段.*跨素材重复动作/);
     assert.match(composeCall.head, /必留（locked）.*关键问答/);
     assert.match(composeCall.head, /非关键尾句.*画面连续性/);
@@ -1761,5 +1763,171 @@ describe("短剧实拍对白保护：窄路由纠正、拖尾物理切点、双�
     assert.equal(speechCalls[0]!.imageCount, 0);
     assert.ok(!speechCalls[0]!.head.includes("手中关键物件变化"), "口播路径不得混入联合提示");
     assert.ok(!speechCalls[0]!.head.includes("代理帧"), "口播路径不得混入实拍视觉提示");
+  });
+
+  test("多源单批与跨批统筹：显式 durationMs、硬时长约束与跨来源穿插指引，零额外调用/泄密且不放松验证与整句保护", async () => {
+    const clipA = await makeClip(
+      "multi-src-a",
+      4,
+      "color=c=#3d5a3d:s=320x180:r=8:d=4,drawbox=x=20:y=20:w=80:h=60:color=#c8c8c8:t=fill",
+      "aevalsrc='0.06*sin(2*PI*220*t)':s=16000:d=4",
+    );
+    const clipB = await makeClip(
+      "multi-src-b",
+      4,
+      "color=c=#284b6e:s=320x180:r=8:d=4,drawbox=x=120:y=40:w=90:h=70:color=#d8e8f8:t=fill",
+      "aevalsrc='0.06*sin(2*PI*330*t)':s=16000:d=4",
+    );
+    const srcA: EditSource = { ...clipA.source, name: "SECRET_SRC_A.mp4", durationMs: 17_551 };
+    const srcB: EditSource = { ...clipB.source, name: "SECRET_SRC_B.webm", durationMs: 11_445 };
+    const binding = { providerId: "vision-provider", modelId: "vision-pro", configurationRevisionId: "cfg-m", connectionId: "conn-m" };
+    const signal = new AbortController().signal;
+
+    // 1) 多源多批（8 段：来源 1 占 5 段、来源 2 占 3 段 -> 2 批 + 1 次统筹，共 3 次调用）：
+    const realMulti8: EditCandidate[] = [
+      { id: "v0-0", slot: 0, startMs: 0, endMs: 3900, frameMs: 1950, kind: "scene", label: "镜头 1", reason: "曝光正常", quality: 82, audioState: "ambient", locked: false },
+      { id: "v0-100", slot: 0, startMs: 100, endMs: 3900, frameMs: 2000, kind: "scene", label: "镜头 2", reason: "曝光正常", quality: 80, audioState: "ambient", locked: false },
+      { id: "v0-200", slot: 0, startMs: 200, endMs: 3751, frameMs: 1975, kind: "scene", label: "镜头 3", reason: "曝光正常", quality: 85, audioState: "ambient", locked: false },
+      { id: "v0-300", slot: 0, startMs: 300, endMs: 3600, frameMs: 1950, kind: "scene", label: "镜头 4", reason: "曝光正常", quality: 78, audioState: "ambient", locked: false },
+      { id: "v0-400", slot: 0, startMs: 400, endMs: 3800, frameMs: 2100, kind: "scene", label: "镜头 5", reason: "曝光正常", quality: 79, audioState: "ambient", locked: false },
+      { id: "v1-0", slot: 1, startMs: 0, endMs: 3900, frameMs: 1950, kind: "scene", label: "镜头 6", reason: "曝光正常", quality: 84, audioState: "ambient", locked: false },
+      { id: "v1-100", slot: 1, startMs: 100, endMs: 3900, frameMs: 2000, kind: "scene", label: "镜头 7", reason: "曝光正常", quality: 81, audioState: "ambient", locked: false },
+      { id: "v1-200", slot: 1, startMs: 200, endMs: 3645, frameMs: 1920, kind: "scene", label: "镜头 8", reason: "曝光正常", quality: 83, audioState: "ambient", locked: false },
+    ];
+
+    const multiCalls: Array<{ head: string; payload: Record<string, unknown>; imageCount: number }> = [];
+    const multiResult = await judgeSelection(
+      makeJob("highlights", [srcA, srcB], 12_000, "约 12 秒横屏短片，先呈现主体开场，中段切到环境过渡，结尾回到主体呼应，保留原声", "SECRET_SOURCE_GOAL_MULTI"),
+      structuredClone(realMulti8),
+      binding,
+      async (_m, brief, images) => {
+        const splitAt = brief.lastIndexOf("\n");
+        const head = brief.slice(0, splitAt);
+        const payload = JSON.parse(brief.slice(splitAt + 1)) as Record<string, unknown>;
+        multiCalls.push({ head, payload, imageCount: images.length });
+        if (Array.isArray(payload.candidates)) {
+          return JSON.stringify(
+            (payload.candidates as Array<{ id: string }>).map((c, idx) => ({
+              id: c.id,
+              label: `画面 ${c.id}`,
+              reason: "主体清晰，适合叙事穿插",
+              keep: true,
+              required: false,
+              position: idx + 1,
+            })),
+          );
+        }
+        // 统筹按目标跨来源穿插 A -> B -> A'，总长 3900 + 3900 + 3551 = 11351ms <= 12000ms。
+        return JSON.stringify({
+          order: ["v0-0", "v1-0", "v0-200"],
+          required: [],
+          summary: "按目标跨来源编排：来源 1 开场、来源 2 过渡、来源 1 收尾呼应。",
+        });
+      },
+      slot => (slot === 0 ? clipA.file : clipB.file),
+      () => {},
+      signal,
+      { contentScope: "visual_only" },
+    );
+
+    assert.equal(multiCalls.length, 3, "8 段多批必须保持 2 批 + 1 次统筹，零额外调用");
+    assert.equal(multiCalls[0]!.imageCount, 18);
+    assert.equal(multiCalls[1]!.imageCount, 6);
+    assert.equal(multiCalls[2]!.imageCount, 0);
+    assert.deepEqual(multiResult.order, ["v0-0", "v1-0", "v0-200"]);
+
+    for (const batchCall of multiCalls.slice(0, 2)) {
+      assert.deepEqual(Object.keys(batchCall.payload).sort(), ["batches", "candidates", "goal", "targetMs"]);
+      const cands = batchCall.payload.candidates as Array<{ startMs: number; endMs: number; durationMs: number; sourceIndex: number }>;
+      for (const c of cands) {
+        assert.equal(c.durationMs, c.endMs - c.startMs, "单批每条候选必须带精确 durationMs");
+      }
+      assert.match(batchCall.head, /durationMs.*硬上限/);
+      assert.match(batchCall.head, /严禁截半句话/);
+      assert.match(batchCall.head, /跨来源.*首尾呼应/);
+      assert.ok(!JSON.stringify(batchCall.payload).includes("SECRET_SRC_"));
+      assert.ok(!JSON.stringify(batchCall.payload).includes("SECRET_SOURCE_GOAL_MULTI"));
+    }
+
+    const composeCall = multiCalls[2]!;
+    assert.deepEqual(Object.keys(composeCall.payload).sort(), ["goal", "results", "targetMs", "times"]);
+    const times = composeCall.payload.times as Array<{ startMs: number; endMs: number; durationMs: number; sourceIndex: number }>;
+    assert.equal(times.length, 8);
+    for (const t of times) {
+      assert.equal(t.durationMs, t.endMs - t.startMs, "跨批统筹 times 每条必须带精确 durationMs");
+    }
+    assert.match(composeCall.head, /durationMs 之和必须严格不超过 targetMs/);
+    assert.doesNotMatch(composeCall.head, /尽量不超过 targetMs/, "统筹不得再弱化为「尽量不超过」");
+    assert.match(composeCall.head, /严禁通过截半句话、拆分 together 组/);
+    assert.match(composeCall.head, /多来源叙事编排.*跨来源穿插或首尾回扣/);
+
+    // 2) 多源单批（<=6 段 -> 仅 1 次调用）：直接提示单批硬时长约束与跨来源 position 穿插编排。
+    const singleMultiItems = realMulti8.slice(0, 4).concat(realMulti8.slice(5, 7)); // 6 段跨 2 来源
+    const singleMultiCalls: Array<{ head: string; payload: Record<string, unknown>; imageCount: number }> = [];
+    const singleMultiRes = await judgeSelection(
+      makeJob("highlights", [srcA, srcB], 12_000, "约 12 秒横屏短片，先来源 1、再来源 2、最后回到来源 1"),
+      structuredClone(singleMultiItems),
+      binding,
+      async (_m, brief, images) => {
+        const splitAt = brief.lastIndexOf("\n");
+        const head = brief.slice(0, splitAt);
+        const payload = JSON.parse(brief.slice(splitAt + 1)) as Record<string, unknown>;
+        singleMultiCalls.push({ head, payload, imageCount: images.length });
+        const picked = new Map<string, number>([["v0-0", 1], ["v1-0", 2], ["v0-200", 3]]);
+        return JSON.stringify(
+          (payload.candidates as Array<{ id: string }>).map(c => ({
+            id: c.id,
+            label: `单批画面 ${c.id}`,
+            reason: "按目标穿插编排且不超 12 秒",
+            keep: picked.has(c.id),
+            required: false,
+            position: picked.get(c.id) ?? 0,
+          })),
+        );
+      },
+      slot => (slot === 0 ? clipA.file : clipB.file),
+      () => {},
+      signal,
+      { contentScope: "visual_only" },
+    );
+    assert.equal(singleMultiCalls.length, 1, "6 段单批必须仅调用 1 次");
+    assert.equal(singleMultiCalls[0]!.imageCount, 18);
+    assert.match(singleMultiCalls[0]!.head, /硬时长约束：本批包含全部候选.*durationMs 之和必须严格不超过 targetMs/);
+    assert.match(singleMultiCalls[0]!.head, /多来源叙事编排.*跨来源穿插或首尾呼应/);
+    assert.deepEqual(singleMultiRes.order, ["v0-0", "v1-0", "v0-200"]);
+
+    // 3) 单源单批与口播不剪半句保护：单源不注入多来源穿插噪声；拆半句仍被服务端硬拒绝。
+    const singleSourceCalls: string[] = [];
+    const speechItems: EditCandidate[] = [
+      { id: "s0-0", slot: 0, startMs: 0, endMs: 1200, kind: "speech", label: "这件事并不", reason: "前句", locked: false },
+      { id: "s0-1200", slot: 0, startMs: 1200, endMs: 2500, kind: "speech", label: "建议立刻上线。", reason: "后句", locked: false },
+    ];
+    await assert.rejects(
+      judgeSelection(
+        makeJob("speech", [srcA], 2000, "讲清结论"),
+        structuredClone(speechItems),
+        binding,
+        async (_m, brief) => {
+          singleSourceCalls.push(brief);
+          const payload = JSON.parse(brief.slice(brief.lastIndexOf("\n") + 1)) as {
+            candidates: Array<{ id: string; startMs: number; endMs: number; durationMs: number }>;
+            together?: string[][];
+          };
+          assert.deepEqual(payload.candidates.map(c => c.durationMs), [1200, 1300]);
+          assert.deepEqual(payload.together, [["s0-0", "s0-1200"]]);
+          // 试图为凑时长删前半句、只留后半句 -> 必须被服务端硬拒绝。
+          return JSON.stringify([
+            { id: "s0-0", label: "这件事并不", reason: "超时尝试删去前半句", keep: false, required: false, position: 0 },
+            { id: "s0-1200", label: "建议立刻上线。", reason: "只留后半句", keep: true, required: false, position: 1 },
+          ]);
+        },
+        () => { throw new Error("口播不得抽帧"); },
+        () => {},
+        signal,
+      ),
+      /未完句|同句/,
+    );
+    assert.equal(singleSourceCalls.length, 1);
+    assert.ok(!singleSourceCalls[0]!.includes("多来源叙事编排"), "单源请求不应注入多余的多来源穿插提示");
   });
 });

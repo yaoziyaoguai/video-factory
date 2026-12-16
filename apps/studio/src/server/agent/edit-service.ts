@@ -5,7 +5,7 @@ import { getArtifactRow, insertRevision, type RenderFileProbe } from "./artifact
 import { checkCommandReceipt, emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq, requireActiveConversation, storeCommandReceipt, touchConversation } from "./conversation-store.js";
 import { parseCreationState, recordWorkReviewConfirmation, requireWork, workInFlight, writeWorkState } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
-import { localChoices, sceneChoices, speechChoices, type EditChoices, type RequiredRanges } from "./edit-analysis.js";
+import { hasEffectiveHighlightsDialogueIntent, localChoices, resolveVisualSoftWindowMs, sceneChoices, speechChoices, type EditChoices, type RequiredRanges } from "./edit-analysis.js";
 import { wantsTightenSpeechPauses } from "./finishing-rhythm.js";
 import { judgeSelection, reconcileCraftSummary, wantsForbidEndingHold, type JudgeEdit } from "./edit-judgment.js";
 import { speechSelection } from "./speech-selection.js";
@@ -49,6 +49,36 @@ type Scope = { ownerId: string; conversationId: string };
 type Suggest = Extract<ToolEditVideo, { action: "suggest" }>;
 type Row = { owner_id: string; conversation_id: string; request_id: string; constraints_json: string; job_json: string };
 const stale = () => new AgentError("STALE_REVISION", "这份选段已有变化，请查看当前版本再操作。");
+
+// 模型精选未通过提交校验时，明确区分“模型建议未采用”与“当前仍保留的原版”，避免误导用户以为原版超限。
+function modelSelectionRejectionMessage(params: {
+  decision: Pick<EditDecision, "revision" | "durationMs" | "budgetMs">;
+  targetMs: number;
+  kept: EditCandidate[];
+  compiledDurationMs: number;
+  physicalSegmentCount: number;
+  orderIssue: string | null;
+  integrityIssue: string | null;
+}): string | null {
+  const { decision, targetMs, kept, compiledDurationMs, physicalSegmentCount, orderIssue, integrityIssue } = params;
+  const keptNote = `已保留第 ${decision.revision} 版（${formatDurationText(decision.durationMs)}），可按当前版本继续核对或改选。`;
+  if (orderIssue) {
+    return `模型建议顺序无效（${orderIssue.replace(/[。！!]+$/, "")}）未采用，${keptNote}`;
+  }
+  const budgetMs = decision.budgetMs ?? targetMs;
+  const effectiveLimitMs = Math.min(budgetMs, MAX_COMPILED_DURATION_MS);
+  if (compiledDurationMs > effectiveLimitMs) {
+    return `模型建议 ${formatDurationText(compiledDurationMs)}超出上限（${formatDurationText(effectiveLimitMs)}）未采用，${keptNote}`;
+  }
+  if (physicalSegmentCount > MAX_PHYSICAL_SEGMENTS) {
+    return `模型建议合并后超过 24 段上限（共 ${physicalSegmentCount} 段）未采用，${keptNote}`;
+  }
+  const baseIssue = selectionIssue(kept, compiledDurationMs, budgetMs) ?? integrityIssue;
+  if (baseIssue) {
+    return `模型建议未采用（${baseIssue.replace(/[。！!]+$/, "")}），${keptNote}`;
+  }
+  return null;
+}
 
 // 分析不占聊天回合，也不创建虚构的媒体运行。每次发布的执行决定仅对应一份不可变审阅修订。
 export class EditService {
@@ -304,7 +334,20 @@ export class EditService {
         ) throw stale();
         // 队列行只存进度。必须以获准的不可变决定为基准升版，不能把异步结果另建为 v1。
         const orderIssue = editOrderIntegrityIssue(job.sources, choice.items, choice.order);
-        if (orderIssue) throw new AgentError("INVALID_INPUT", orderIssue);
+        if (orderIssue) {
+          throw new AgentError(
+            "INVALID_INPUT",
+            modelSelectionRejectionMessage({
+              decision,
+              targetMs: job.targetMs,
+              kept: [],
+              compiledDurationMs: 0,
+              physicalSegmentCount: 0,
+              orderIssue,
+              integrityIssue: null,
+            })!,
+          );
+        }
         const byId = new Map(choice.items.map(c => [c.id, c]));
         const kept = choice.order.map(id => byId.get(id)!);
         const compiled = compileEditPlan(
@@ -314,11 +357,16 @@ export class EditService {
           allowAssembly ? choice.assembly : undefined,
           editCanvas(job.sources, kept, decision.canvas ?? "auto"),
         );
-        const issue = selectionIssue(kept, compiled.totalDurationMs, decision.budgetMs ?? job.targetMs)
-          ?? (compiledPhysicalSegmentCount(compiled.segments) > MAX_PHYSICAL_SEGMENTS ? "合并后超过 24 段上限，请减少剪点或改选。" : null)
-          ?? (compiled.totalDurationMs > MAX_COMPILED_DURATION_MS ? "成片超过 120 秒上限，请改选。" : null)
-          ?? sentenceIssue(choice.items, choice.order) ?? dependencyIssue(choice.items, choice.order);
-        if (issue) throw new AgentError("INVALID_INPUT", issue);
+        const rejection = modelSelectionRejectionMessage({
+          decision,
+          targetMs: job.targetMs,
+          kept,
+          compiledDurationMs: compiled.totalDurationMs,
+          physicalSegmentCount: compiledPhysicalSegmentCount(compiled.segments),
+          orderIssue: null,
+          integrityIssue: sentenceIssue(choice.items, choice.order) ?? dependencyIssue(choice.items, choice.order),
+        });
+        if (rejection) throw new AgentError("INVALID_INPUT", rejection);
         job.decision = decision;
         job.contentAnalysisMs = Math.round(performance.now() - start);
         this.publish(scope, job, choice, consent.captions, null);
@@ -352,6 +400,7 @@ export class EditService {
       const audioSources = probed.filter(entry => entry.source.hasAudio);
       const totalAudioMs = audioSources.reduce((sum, entry) => sum + entry.source.durationMs, 0);
       const dialogueIntent = wantsHighlightsDialogue(job.goal, job.sourceGoal);
+      const effectiveDialogueIntent = hasEffectiveHighlightsDialogueIntent(job.goal, job.sourceGoal);
       const shouldTryAsr = dialogueIntent && audioSources.length >= 2 && totalAudioMs <= HIGHLIGHTS_DIALOGUE_MAX_AUDIO_MS;
       if (dialogueIntent && audioSources.length >= 2 && totalAudioMs > HIGHLIGHTS_DIALOGUE_MAX_AUDIO_MS) {
         highlightsAsrStatus = "skipped_limit";
@@ -364,10 +413,14 @@ export class EditService {
       let asrAnyWords = false;
       let asrAnyUncertain = false;
 
-      for (const { slot, source, file, audioLeadMs } of probed) {
-        signal.throwIfAborted();
-        let timing: SpeechTiming | undefined;
-        if (shouldTryAsr && source.hasAudio && asrDegraded !== "unavailable" && asrDegraded !== "busy") {
+      // 先完成本地识音阶段，再统一决策短多源无对白自适应软窗：
+      // 即使目标中写“不加旁白”等触发了本地 ASR，只要全部有声源均成功识音且无任何可定位对白/存疑语音，仍安全放行缩窗；
+      // 任何识音失败/降级/超限跳过、存在真实词或存疑语音均保守维持 6000ms。
+      if (shouldTryAsr) {
+        for (const { slot, source, file, audioLeadMs } of probed) {
+          signal.throwIfAborted();
+          if (!source.hasAudio || asrDegraded === "unavailable" || asrDegraded === "busy") continue;
+          let timing: SpeechTiming | undefined;
           const key = digestOf([
             source.digest,
             "a:0",
@@ -423,6 +476,25 @@ export class EditService {
             if (timing.uncertainMs?.length) asrAnyUncertain = true;
           }
         }
+      }
+
+      const asrProvenNoDialogue =
+        shouldTryAsr
+        && asrDegraded === null
+        && asrSucceeded === audioSources.length
+        && !asrAnyWords
+        && !asrAnyUncertain;
+      const adaptiveSoftWindowMs = resolveVisualSoftWindowMs({
+        mode: job.mode,
+        sources: probed.map(entry => entry.source),
+        targetMs: job.targetMs,
+        dialogueIntent: effectiveDialogueIntent && !asrProvenNoDialogue,
+        hasAsrDialogue: asrAnyWords || asrAnyUncertain || (shouldTryAsr && !asrProvenNoDialogue),
+      });
+
+      for (const { slot, source, file } of probed) {
+        signal.throwIfAborted();
+        const timing = highlightsTimings.get(slot);
         const progress = (ms: number) => {
           if (signal.aborted) return;
           job.stage = `扫描镜头 ${slot + 1}/${job.sources.length} · ${Math.round(ms / 1000)}/${Math.ceil(source.durationMs / 1000)} 秒`;
@@ -436,6 +508,9 @@ export class EditService {
           && timing !== undefined
           && !wantsForbidEndingHold(job.goal, job.sourceGoal);
         let sceneOptions: Parameters<typeof sceneChoices>[7];
+        if (adaptiveSoftWindowMs < 6000) {
+          sceneOptions = { softWindowMs: adaptiveSoftWindowMs };
+        }
         if (isLastDramaSourceWithBreath) {
           const priorFixedMs = items
             .filter(c =>
@@ -449,6 +524,7 @@ export class EditService {
             .reduce((sum, c) => sum + (c.endMs - c.startMs), 0);
           const maxSegmentDurationMs = Math.max(0, Math.min(job.targetMs, MAX_COMPILED_DURATION_MS) - priorFixedMs);
           sceneOptions = {
+            ...sceneOptions,
             finalDialogueBreath: {
               maxSegmentDurationMs,
               protectedRanges: ranges.filter(r => r.slot === slot),

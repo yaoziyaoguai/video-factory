@@ -126,6 +126,19 @@ function describeSelectionOrigin(
   };
 }
 
+/**
+ * ready 态仍保留当前版选段，但带有非默认 stage（如上次模型精选超限/中断回退）时：
+ * 若后端已写明未采用/保留原选段则原样展示；若仅为未包装的校验提示且当前保留版实际合规，
+ * 明确说明是上次分析未采用且当前版仍可继续使用，避免误导用户以为眼前原版超限或不可确认。
+ */
+function formatReadyStageNotice(stage: string, revision: number, currentPlanValid: boolean): string {
+  const trimmed = stage.trim();
+  if (!trimmed || trimmed === "等待确认选段") return "";
+  if (!currentPlanValid) return trimmed;
+  if (/(?:未采用|已保留(?:原|第)|原选段未变|原建议)/u.test(trimmed)) return trimmed;
+  return `上次模型分析结果未采用（${trimmed}），当前仍保留第 ${revision} 版，可直接预览、调整或确认剪辑。`;
+}
+
 export interface FinishedVideoFeedback {
   jobId: string;
   runId: string;
@@ -575,7 +588,8 @@ function EditSummaryCard({
   const selectionProblem = overSummaryPhysical
     ?? overHardDuration
     ?? selectionIssue(kept, summaryTimeline.totalDurationMs, plan.budgetMs ?? job.targetMs);
-  const hasIssue = Boolean(captionChanged || hasCoverageIssue || selectionProblem || (job.stage && job.stage !== "等待确认选段"));
+  const hasBlockingIssue = Boolean(captionChanged || hasCoverageIssue || selectionProblem);
+  const stageNotice = formatReadyStageNotice(job.stage, plan.revision, !hasBlockingIssue);
   const hasAudio = kept.some(item => job.sources[item.slot]?.hasAudio);
   const selectionOriginLabel = describeSelectionOrigin(job.mode, plan).tag;
   const oldSummaryDurationMs = viewingOld && session.activeDecision
@@ -601,21 +615,21 @@ function EditSummaryCard({
     >
       <header className="edit-summary-head">
         <strong>{heading} · 第 {plan.revision} 版</strong>
-        <span className="edit-status-pill" data-tone="amber">{hasIssue ? "需核对" : "待确认"}</span>
+        <span className="edit-status-pill" data-tone="amber">{hasBlockingIssue ? "需核对" : "待确认"}</span>
       </header>
       <p className="edit-summary-metrics">
         原片 {formatDurationText(stats.sourceTotalMs)} → 这版 {formatDurationText(stats.outputDurationMs)}
         {stats.removedDurationMs > 0 ? `，移除 ${formatDurationText(stats.removedDurationMs)}` : "，未删减"}
         {hasAudio ? " · 保留原声" : " · 无声原片"} · {selectionOriginLabel}
       </p>
-      <p className="edit-summary-copy">
+      <p className="edit-summary-copy" role={!hasBlockingIssue && stageNotice ? "status" : undefined}>
         {captionChanged
           ? "字幕已更新，请先按校对版更新依据再确认剪辑。"
           : hasCoverageIssue
             ? "存在未定位、未保留或说法冲突的核对事项，请定位原声核对。"
             : selectionProblem
               ? selectionProblem
-              : summarizeRemovals(job.sources, kept)}
+              : stageNotice || summarizeRemovals(job.sources, kept)}
       </p>
       {viewingOld && session.activeDecision && (
         <p className="edit-summary-history-note">
@@ -631,9 +645,9 @@ function EditSummaryCard({
           type="button"
           className="edit-primary-btn"
           data-edit-trigger={job.id}
-          onClick={() => onOpenJob(job.id, { workId: job.workId, focusIssue: hasIssue })}
+          onClick={() => onOpenJob(job.id, { workId: job.workId, focusIssue: hasBlockingIssue })}
         >
-          {hasIssue ? "定位核对" : `预览这版 · ${formatDurationText(stats.outputDurationMs)}`}
+          {hasBlockingIssue ? "定位核对" : `预览这版 · ${formatDurationText(stats.outputDurationMs)}`}
         </button>
       </div>
     </section>
@@ -1826,7 +1840,9 @@ function EditReviewBody({
           合并相邻同源区间后仍有 {timeline.groups.length} 个物理段（上限 24 段），当前无法确认剪辑。请恢复相邻间隙或删去零散片段。
         </p>
       )}
-      {!old && job.state === "ready" && job.stage !== "等待确认选段" && <p role="alert">{job.stage}</p>}
+      {!old && job.state === "ready" && formatReadyStageNotice(job.stage, plan.revision, issue === null) && (
+        <p role="alert">{formatReadyStageNotice(job.stage, plan.revision, issue === null)}</p>
+      )}
       {!old && failed && (
         <p role="alert">
           {run?.issue?.message ?? "本次剪辑未完成。"}

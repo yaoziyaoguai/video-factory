@@ -1071,4 +1071,164 @@ describe("FIELD-P0 白屏 hooks 一致性、联合精选授权与 #5 精修分�
     expect(screen.queryByRole("group", { name: "同源跳切衔接核对" })).toBeNull();
     expect(screen.queryByText(/看跳切/)).toBeNull();
   });
+
+  it("模型精选超限未采用回退原版 v1（11.55s <= 12s）：摘要卡与主区不误导原版超限，且原版仍可直接确认剪辑、不自动重发", async () => {
+    const user = userEvent.setup();
+    const submitCommand = vi.fn().mockResolvedValue(null);
+    const onOpenJob = vi.fn();
+
+    const makeTravelJob = (stage: string, overrides?: Partial<EditJob["decision"]>): EditJob => {
+      const sources: [EditSource, ...EditSource[]] = [
+        { ...makeSource(0, 17_551), name: "bison.mp4", width: 1280, height: 720 },
+        { ...makeSource(1, 11_445), name: "creek.webm", width: 1280, height: 720 },
+      ];
+      const items: [EditCandidate, ...EditCandidate[]] = [
+        { id: "v0-0", slot: 0, startMs: 0, endMs: 6000, frameMs: 3000, quality: 82, label: "镜头 1", reason: "曝光正常", kind: "scene", audioState: "ambient", locked: false },
+        { id: "v0-6000", slot: 0, startMs: 6000, endMs: 12_000, frameMs: 9000, quality: 80, label: "镜头 2", reason: "曝光正常", kind: "scene", audioState: "ambient", locked: false },
+        { id: "v0-12000", slot: 0, startMs: 12_000, endMs: 17_551, frameMs: 14_750, quality: 85, label: "镜头 3", reason: "曝光正常", kind: "scene", audioState: "ambient", locked: false },
+        { id: "v1-0", slot: 1, startMs: 0, endMs: 6000, frameMs: 3000, quality: 84, label: "镜头 4", reason: "曝光正常", kind: "scene", audioState: "ambient", locked: false },
+        { id: "v1-6000", slot: 1, startMs: 6000, endMs: 11_445, frameMs: 8700, quality: 79, label: "镜头 5", reason: "曝光正常", kind: "scene", audioState: "ambient", locked: false },
+      ];
+      return {
+        id: "edit-travel-12s",
+        workId: "work-travel-12s",
+        revision: 4,
+        mode: "highlights",
+        goal: "约 12 秒横屏旅行短片，先给野牛，再给流动溪水，结尾回到野牛，保留原声",
+        targetMs: 12_000,
+        state: "ready",
+        stage,
+        sentCalls: 1,
+        createdAt: now,
+        updatedAt: now,
+        model: modelBinding,
+        sources,
+        decision: {
+          revision: 1,
+          plan: { artifactId: "plan-travel-1", revisionId: "plan-travel-v1" },
+          order: ["v0-12000", "v1-0"],
+          captions: [],
+          semantic: false,
+          semanticScope: "none",
+          canvas: "landscape",
+          durationMs: 11_551,
+          summary: "画质与原声初筛，尚未核对主体和动作。",
+          items,
+          ...overrides,
+        },
+      };
+    };
+
+    // 1) 后端明确回退文案：原版 v1（11.55s <= 12s）合法，摘要卡不误标「需核对/定位核对」且直接展示原因；主区可直接点「确认剪辑 · 11.55 秒」。
+    const explicitNotice = "模型建议 17 秒 超出上限（12 秒）未采用，已保留第 1 版（11.55 秒），可按当前版本继续核对或改选。";
+    const explicitFallback = makeTravelJob(explicitNotice);
+    const { rerender } = render(
+      <>
+        <EditSummaryList
+          session={makeSession(explicitFallback, submitCommand)}
+          works={[]}
+          artifacts={[]}
+          revisions={{}}
+          runs={[]}
+          onOpenJob={onOpenJob}
+          onPlayFinished={vi.fn()}
+          onOpenRun={vi.fn()}
+        />
+        <EditReviewStage
+          session={makeSession(explicitFallback, submitCommand)}
+          job={explicitFallback}
+          artifacts={[]}
+          revisions={{}}
+          runs={[]}
+          openArtifact={vi.fn()}
+          openRun={vi.fn()}
+        />
+      </>,
+    );
+
+    const summaryCard = document.querySelector(".frame-edit-summary") as HTMLElement;
+    expect(within(summaryCard).getByText("待确认")).toBeInTheDocument();
+    expect(within(summaryCard).queryByText("需核对")).toBeNull();
+    expect(within(summaryCard).getByText(explicitNotice)).toBeInTheDocument();
+    expect(within(summaryCard).getByRole("button", { name: "预览这版 · 11.55 秒" })).toBeInTheDocument();
+    expect(within(summaryCard).queryByRole("button", { name: "定位核对" })).toBeNull();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(explicitNotice);
+    expect(screen.getByRole("heading", { name: /第 1 版/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "核对并剪辑" }));
+    const confirmBtn = screen.getByRole("button", { name: "确认剪辑 · 11.55 秒" });
+    await user.click(confirmBtn);
+    expect(submitCommand).toHaveBeenCalledTimes(1);
+    expect(submitCommand).toHaveBeenCalledWith(explicitFallback, expect.objectContaining({
+      action: "confirm",
+      plan: explicitFallback.decision!.plan,
+    }));
+
+    // 2) 未包装的超限 stage 文本（旧线上误导形态）：当前第 1 版实际合规，界面明确说明「上次模型分析结果未采用…当前仍保留第 1 版」，绝不误导眼前 v1 超限。
+    submitCommand.mockClear();
+    const rawLimitFallback = makeTravelJob("超出本版上限 5 秒，请改选后再确认。");
+    rerender(
+      <>
+        <EditSummaryList
+          session={makeSession(rawLimitFallback, submitCommand)}
+          works={[]}
+          artifacts={[]}
+          revisions={{}}
+          runs={[]}
+          onOpenJob={onOpenJob}
+          onPlayFinished={vi.fn()}
+          onOpenRun={vi.fn()}
+        />
+        <EditReviewStage
+          session={makeSession(rawLimitFallback, submitCommand)}
+          job={rawLimitFallback}
+          artifacts={[]}
+          revisions={{}}
+          runs={[]}
+          openArtifact={vi.fn()}
+          openRun={vi.fn()}
+        />
+      </>,
+    );
+    const wrappedNotice = "上次模型分析结果未采用（超出本版上限 5 秒，请改选后再确认。），当前仍保留第 1 版，可直接预览、调整或确认剪辑。";
+    expect(within(document.querySelector(".frame-edit-summary") as HTMLElement).getByText(wrappedNotice)).toBeInTheDocument();
+    expect(within(document.querySelector(".frame-edit-summary") as HTMLElement).getByRole("button", { name: "预览这版 · 11.55 秒" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(wrappedNotice);
+    expect(screen.getByRole("button", { name: "确认剪辑 · 11.55 秒" })).toBeInTheDocument();
+    expect(submitCommand).not.toHaveBeenCalled();
+
+    // 3) 反例：若当前保留的选段本身确实超出 12 秒上限（如 17.6 秒），摘要卡仍须显示「需核对 / 定位核对」，主区核对抽屉必须阻断确认剪辑。
+    const genuinelyOverBudget = makeTravelJob("等待确认选段", {
+      order: ["v0-0", "v0-6000", "v1-0"],
+      durationMs: 18_000,
+    });
+    rerender(
+      <>
+        <EditSummaryList
+          session={makeSession(genuinelyOverBudget, submitCommand)}
+          works={[]}
+          artifacts={[]}
+          revisions={{}}
+          runs={[]}
+          onOpenJob={onOpenJob}
+          onPlayFinished={vi.fn()}
+          onOpenRun={vi.fn()}
+        />
+        <EditReviewStage
+          session={makeSession(genuinelyOverBudget, submitCommand)}
+          job={genuinelyOverBudget}
+          artifacts={[]}
+          revisions={{}}
+          runs={[]}
+          openArtifact={vi.fn()}
+          openRun={vi.fn()}
+        />
+      </>,
+    );
+    const overCard = document.querySelector(".frame-edit-summary") as HTMLElement;
+    expect(within(overCard).getByText("需核对")).toBeInTheDocument();
+    expect(within(overCard).getByRole("button", { name: "定位核对" })).toBeInTheDocument();
+    expect(within(overCard).getByText(/超出本版上限 6 秒/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /确认剪辑/ })).toBeNull();
+  });
 });
