@@ -1273,6 +1273,7 @@ STATS = {
     "real_video_downloads": 0,
     "real_music_downloads": 0,
     "file_upload_picked_names": [],
+    "file_upload_picked_counts": [],
     "file_upload_cancels": 0,
     "real_mp4_sha256": hashlib.sha256(REAL_MP4.read_bytes()).hexdigest(),
     "real_wav_sha256": hashlib.sha256(REAL_WAV.read_bytes()).hexdigest(),
@@ -1465,9 +1466,9 @@ function doMusic() {
     "/file-upload": '''<!doctype html><html><head><title>Flow Upload Fixture</title></head><body>
 <h1>Native File Upload Fixture</h1>
 <button type="button" id="upload-btn" onclick="document.getElementById('file-input').click()">Upload image</button>
-<input id="file-input" type="file" style="display:none"
+<input id="file-input" type="file" multiple style="display:none"
   oncancel="document.getElementById('upload-status').textContent='Cancelled'; fetch('/api/file-upload-result?status=cancelled', {method:'POST'});"
-  onchange="const n=(this.files&&this.files[0])?this.files[0].name:''; document.getElementById('upload-status').textContent='Picked '+n; fetch('/api/file-upload-result?status=picked&name='+encodeURIComponent(n), {method:'POST'});">
+  onchange="const cnt=this.files?this.files.length:0; const n=(cnt===1&&this.files[0])?this.files[0].name:''; document.getElementById('upload-status').textContent=(cnt===1?'Picked '+n:'Picked count='+cnt); fetch('/api/file-upload-result?status=picked&count='+cnt+'&name='+encodeURIComponent(n), {method:'POST'});">
 <h2 id="upload-status">Not picked</h2>
 </body></html>''',
 }
@@ -1486,6 +1487,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(parsed.query)
                 status = (qs.get("status") or [""])[0]
                 if status == "picked":
+                    raw_cnt = (qs.get("count") or ["0"])[0]
+                    STATS["file_upload_picked_counts"].append(int(raw_cnt) if raw_cnt.isdigit() else -1)
                     picked_name = (qs.get("name") or [""])[0]
                     if picked_name:
                         STATS["file_upload_picked_names"].append(picked_name)
@@ -1916,6 +1919,7 @@ def main_uds_ui(args: argparse.Namespace) -> int:
         assert svc_stats["real_video_downloads"] == 1 and svc_stats["real_music_downloads"] == 1, svc_stats
         assert len(native_upload_res["files"]) == 2 and native_upload_res["files"][0] != native_upload_res["files"][1], native_upload_res
         assert svc_stats["file_upload_picked_names"] == native_upload_res["files"], (svc_stats, native_upload_res)
+        assert svc_stats["file_upload_picked_counts"] == [1, 1], (svc_stats, native_upload_res)
         assert svc_stats["file_upload_cancels"] == 0, svc_stats
         assert e2e_res["video"]["media_sha256"] == svc_stats["real_mp4_sha256"], (e2e_res, svc_stats)
         assert e2e_res["music"]["media_sha256"] == svc_stats["real_wav_sha256"], (e2e_res, svc_stats)

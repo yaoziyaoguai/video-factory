@@ -1727,7 +1727,60 @@ class FlowBrowserApiTests(unittest.TestCase):
                 for idx, (role, p) in enumerate(last_call.image_paths):
                     self.assertTrue(p.is_file())
                     self.assertEqual(sha256_file(p), img_inputs[idx]["sha256"])
-                    self.assertTrue(p.name.startswith(f"{idx:02d}_{role}_{img_inputs[idx]['sha256'][:8]}"))
+                    self.assertRegex(
+                        p.name,
+                        rf"^{idx:02d}_{role}_{img_inputs[idx]['sha256'][:8]}_[0-9a-f]{{8}}\.(?:png|jpg|webp)$",
+                    )
+
+        # 2b) 复用同一参考图发起两次独立任务：保持相同内容摘要/SHA-256 绑定，同时每次落盘文件名带独立随机后缀防媒体库同名冲突
+        reused_params = {**base_vid, "imageInputs": [{"role": "reference", "sha256": sha_a}]}
+        reused_names: list[str] = []
+        reused_digests: list[str] = []
+        for run_idx in range(2):
+            st_rq, _, raw_rq = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "复用同一参考图生成新镜头",
+                    "parameters": reused_params,
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st_rq, 200)
+            rq = json.loads(raw_rq)
+            st_rt, _, raw_rt = uds_request(
+                self.socket_path,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": f"att-reuse-ref-{run_idx}",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "复用同一参考图生成新镜头",
+                    "parameters": rq["parameters"],
+                    "outputCount": 1,
+                    "quoteId": rq["quoteId"],
+                    "maxCredits": 20,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                    "images": [{"role": "reference", "mimeType": "image/png", "dataBase64": b64_a}],
+                },
+            )
+            self.assertEqual(st_rt, 200)
+            reused_call = self.driver.submit_calls[-1]
+            self.assertEqual(len(reused_call.image_paths), 1)
+            r_role, r_path = reused_call.image_paths[0]
+            self.assertEqual(r_role, "reference")
+            self.assertEqual(sha256_file(r_path), sha_a)
+            self.assertRegex(r_path.name, rf"^00_reference_{sha_a[:8]}_[0-9a-f]{{8}}\.png$")
+            reused_names.append(r_path.name)
+            row = self.service.ledger.get(f"att-reuse-ref-{run_idx}")
+            assert row is not None
+            reused_digests.append(row["request"]["inputDigest"])
+        self.assertEqual(reused_digests[0], reused_digests[1])
+        self.assertNotEqual(reused_names[0], reused_names[1])
 
         # 3) 图片参数非法矩阵全部在 quote/submit 前拒绝（混用、孤立尾帧、>3张、大写SHA、无imageInputs带images、/quote带images、音乐带imageInputs、SHA不匹配）
         for bad_label, bad_params in (

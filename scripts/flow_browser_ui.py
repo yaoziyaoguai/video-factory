@@ -1436,7 +1436,7 @@ def entry_has_visible_draft(entry_acc):
             return True
     return False
 
-def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_cards, address_holder, in_doc, history="", editable=False, in_menu=False, edit_document=False, inside_grid=False, music_chat_document=False):
+def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_cards, address_holder, in_doc, history="", editable=False, in_menu=False, edit_document=False, inside_grid=False, music_chat_document=False, in_prompt_box=False):
     # 后序聚合 DOM 子树并剪枝非必要 D-Bus IPC，既保障重页快照速度，又避免内层 div 抢走卡片按钮或外层合并兄弟卡片。
     if acc is None or depth > max_depth:
         return [], [], False, ""
@@ -1528,7 +1528,11 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
     attrs = node_attrs(acc) if not inside_grid and (count or role in CARD_ROLES or role in INTERACTIVE_ROLES) else {}
     is_grid_tile = attrs.get("tag") == "flow-grid-tile-container"
     in_grid = inside_grid or is_grid_tile
+    is_prompt_box = (not in_grid and role == "section" and attrs.get("tag") == "flow-base-prompt-box")
+    now_in_prompt_box = (in_prompt_box or is_prompt_box) and not in_grid
     thumbnails_before = address_holder["thumbnail_count"]
+    prompt_asset_imgs_before = address_holder.get("prompt_asset_image_count", 0)
+    ctrl_obj = None
     if role != "document web":
         try:
             raw_name = acc.name or ""
@@ -1551,6 +1555,14 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
             and node_attrs(acc).get("tag") == "video"
         ):
             address_holder["thumbnail_count"] += 1
+        if (
+            now_in_prompt_box
+            and not in_grid
+            and not in_menu
+            and role == "image"
+            and name.casefold() in ("素材图片", "asset image", "ingredient image", "reference image")
+        ):
+            address_holder["prompt_asset_image_count"] = address_holder.get("prompt_asset_image_count", 0) + 1
         if not in_grid and "/edit/" in address_holder["url"]:
             editable = editable or role in ("entry", "password text") or "editable" in node_states(acc)
             if not editable:
@@ -1611,6 +1623,8 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                 "states": states,
                 "bbox": node_bbox(acc),
             }
+            if now_in_prompt_box and not in_grid and not in_menu:
+                ctrl_obj["in_prompt_box"] = True
             if role in ("entry", "text") and "multi line" in states:
                 ctrl_obj["has_draft"] = entry_has_visible_draft(acc)
             if role == "slider" and name.casefold() in ("时长", "duration") and not in_grid:
@@ -1647,7 +1661,7 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                 out_controls,
                 out_cards,
                 address_holder,
-                now_in_doc, history, editable, in_menu, edit_document, in_grid, music_chat_document,
+                now_in_doc, history, editable, in_menu, edit_document, in_grid, music_chat_document, now_in_prompt_box,
             )
             if c_leaf:
                 direct_static_texts.append(c_leaf)
@@ -1662,6 +1676,16 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                     if ci not in sub_controls_set:
                         sub_controls_set.add(ci)
                         sub_controls.append(ci)
+
+    if (
+        ctrl_obj is not None
+        and now_in_prompt_box
+        and not in_grid
+        and not in_menu
+        and role in ("button", "push button")
+        and address_holder.get("prompt_asset_image_count", 0) - prompt_asset_imgs_before == 1
+    ):
+        ctrl_obj["has_prompt_asset_image"] = True
 
     if role == "menu item" and in_menu and not in_grid:
         ctrl_obj["menu_texts"] = receipt_texts(acc, max_depth - depth, (), menu_item=ctrl_obj)
@@ -1896,6 +1920,7 @@ def collect(live_controls=None):
         card_roots=[],
         live_controls=live_controls,
         thumbnail_count=0,
+        prompt_asset_image_count=0,
         history_texts=[],
         player_durations=[],
         player_video_count=0,
@@ -4632,12 +4657,21 @@ _VIDEO_EDITOR_EXTEND_ENTRY_MARKERS: tuple[str, ...] = (
     "描述如何延伸此视频", "描述下一片段", "描述新片段", "请描述视频内容", "描述如何编辑此视频",
     "describe how to extend", "describe the next clip", "describe next scene", "describe the video",
 )
-_STAGED_FILENAME_RE = re.compile(r"\b(?:0[0-2]_(?:reference|first_frame|last_frame)_[0-9a-f]{8}|source_(?:edit|extend)_[0-9a-f]{8})\b", re.IGNORECASE)
+_STAGED_FILENAME_RE = re.compile(
+    r"\b(?:0[0-2]_(?:reference|first_frame|last_frame)_[0-9a-f]{8}(?:_[0-9a-f]{8})?|source_(?:edit|extend)_[0-9a-f]{8})\b",
+    re.IGNORECASE,
+)
 _IMAGE_FILENAME_TOKEN_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(?:png|jpe?g|webp)\b", re.IGNORECASE)
+_PROMPT_BOX_ASSET_CHIP_NAMES: tuple[str, ...] = ("素材", "asset", "ingredient")
+_PICKER_ADD_TO_PROMPT_MARKERS: tuple[str, ...] = ("添加到提示", "添加到提示词", "添加到提示框", "add to prompt")
+_PICKER_IMAGE_TYPE_MARKERS: tuple[str, ...] = ("图片", "图像", "image", "photo")
+_PICKER_NON_IMAGE_TYPE_MARKERS: tuple[str, ...] = ("视频", "video", "音频", "audio", "音乐", "music")
+_CLEAR_PROMPT_MARKERS: tuple[str, ...] = ("清除提示", "clear prompt")
 _COMPOSER_SLOT_EXCLUDED_MARKERS: tuple[str, ...] = (
     *_MEDIA_CONTROL_EXCLUDED_MARKERS,
     "remove style", "remove lyrics", "移除风格", "移除歌词", "删除风格", "删除歌词",
     "delete project", "删除项目", "删除视频", "delete video", "delete clip", "删除片段",
+    *_CLEAR_PROMPT_MARKERS,
 )
 
 
@@ -4756,17 +4790,261 @@ def _classify_upload_error(texts: list[str], controls: list[Mapping[str, Any]]) 
     return None
 
 
+def _valid_positive_bbox(raw: Any) -> tuple[int, int, int, int] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in raw):
+        return None
+    x, y, w, h = int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3])
+    if w <= 0 or h <= 0:
+        return None
+    return (x, y, w, h)
+
+
+def _find_prompt_box_entry_bbox(snap: Mapping[str, Any]) -> tuple[int, int, int, int] | None:
+    """Return the bbox of the unique visible prompt entry inside `flow-base-prompt-box` if present."""
+    controls = [
+        c for c in snap.get("controls", [])
+        if isinstance(c, Mapping) and c.get("in_prompt_box") is True and not c.get("in_grid") and not c.get("in_menu")
+    ]
+    matched = _find_matching_prompt_entries(controls)
+    if len(matched) != 1:
+        return None
+    return _valid_positive_bbox(matched[0].get("bbox"))
+
+
+def _chip_is_valid_in_prompt_box(
+    chip: Mapping[str, Any],
+    entry_bbox: tuple[int, int, int, int] | None,
+) -> bool:
+    if chip.get("slot_kind") != "prompt_box_asset_chip":
+        return False
+    bbox = _valid_positive_bbox(chip.get("bbox"))
+    if bbox is None:
+        return False
+    if entry_bbox is not None:
+        _, cy, _, _ = bbox
+        _, ey, _, _ = entry_bbox
+        # 实测已挂“素材”chip 始终位于 flow-base-prompt-box 输入框上方；填词撑高提示框会一起平移 y，但 cy < ey 恒成立。
+        if cy >= ey:
+            return False
+    return True
+
+
+def _matches_picker_image_filename(raw: str, *, filename: str, stem: str) -> tuple[bool, str]:
+    """Require exact boundary-delimited filename or bare stem (rejecting wrong extension or prefix/suffix)."""
+    fn = filename.strip()
+    st = stem.strip()
+    if not fn or not st or not isinstance(raw, str):
+        return False, ""
+    cleaned = " ".join(raw.replace("\ufffc", " ").split())
+    if not cleaned:
+        return False, ""
+    pattern = rf"(?<![A-Za-z0-9_.-])(?:{re.escape(fn)}|{re.escape(st)})(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])"
+    match = re.search(pattern, cleaned, re.IGNORECASE)
+    if match is None:
+        return False, ""
+    remainder = (cleaned[: match.start()] + " " + cleaned[match.end() :]).strip()
+    return True, " ".join(remainder.split()).lower()
+
+
+def _looks_like_media_picker_list_item(ctrl: Mapping[str, Any]) -> bool:
+    raw = f"{ctrl.get('name') or ''} {ctrl.get('text') or ''}".replace("\ufffc", " ").lower()
+    if any(mk in raw for mk in (*_PICKER_IMAGE_TYPE_MARKERS, *_PICKER_NON_IMAGE_TYPE_MARKERS)):
+        return True
+    return _IMAGE_FILENAME_TOKEN_RE.search(raw) is not None or ".mp4" in raw or ".webm" in raw
+
+
+def _inspect_reference_picker_rows(
+    snap: Mapping[str, Any],
+    *,
+    filename: str,
+    stem: str,
+) -> dict[str, Any]:
+    """Inspect non-grid/non-menu asset-picker `list item` rows for an exact uploaded image."""
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    uploading_rows: list[Mapping[str, Any]] = []
+    ready_rows: list[Mapping[str, Any]] = []
+    other_matching_rows: list[Mapping[str, Any]] = []
+    all_picker_list_items: list[Mapping[str, Any]] = []
+
+    for ctrl in controls:
+        if ctrl.get("in_grid") or ctrl.get("in_menu") or ctrl.get("role") != "list item":
+            continue
+        states = set(ctrl.get("states", ()))
+        if {"hidden", "invisible"} & states:
+            continue
+        all_picker_list_items.append(ctrl)
+
+        matched_rem: str | None = None
+        for key in ("name", "text"):
+            val = ctrl.get(key)
+            if isinstance(val, str) and val.strip():
+                ok, rem = _matches_picker_image_filename(val, filename=filename, stem=stem)
+                if ok:
+                    matched_rem = rem
+                    break
+        if matched_rem is None:
+            continue
+
+        # 剥离文件名后的行文案必须明确标注图片类型且绝不能带视频/音频类型，防止同名不同类型误选。
+        if any(bad in matched_rem for bad in _PICKER_NON_IMAGE_TYPE_MARKERS):
+            continue
+        if not any(mk in matched_rem for mk in _PICKER_IMAGE_TYPE_MARKERS):
+            continue
+
+        is_uploading = any(mk in matched_rem for mk in _UPLOAD_IN_PROGRESS_MARKERS)
+        if is_uploading or "enabled" not in states:
+            uploading_rows.append(ctrl)
+        elif "selectable" in states or "focusable" in states:
+            ready_rows.append(ctrl)
+        else:
+            other_matching_rows.append(ctrl)
+
+    return {
+        "uploading_rows": uploading_rows,
+        "ready_rows": ready_rows,
+        "other_matching_rows": other_matching_rows,
+        "all_picker_list_items": all_picker_list_items,
+    }
+
+
+def _find_picker_add_to_prompt_button(
+    snap: Mapping[str, Any],
+    *,
+    require_enabled: bool = True,
+) -> Mapping[str, Any] | None:
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    matches: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        if ctrl.get("in_grid") or ctrl.get("in_menu") or ctrl.get("has_prompt_asset_image"):
+            continue
+        if ctrl.get("role") not in ("button", "push button"):
+            continue
+        states = set(ctrl.get("states", ()))
+        if {"hidden", "invisible"} & states:
+            continue
+        if require_enabled and "enabled" not in states:
+            continue
+        name_low = " ".join(str(ctrl.get("name") or "").strip().split()).lower()
+        if name_low in _PICKER_ADD_TO_PROMPT_MARKERS:
+            matches.append(ctrl)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _is_reference_picker_open(
+    snap: Mapping[str, Any],
+    *,
+    filename: str | None = None,
+    stem: str | None = None,
+    check_filenames: Sequence[tuple[str, str]] = (),
+) -> bool:
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    for ctrl in controls:
+        if ctrl.get("in_grid") or ctrl.get("in_menu") or ctrl.get("has_prompt_asset_image"):
+            continue
+        states = set(ctrl.get("states", ()))
+        if {"hidden", "invisible"} & states:
+            continue
+        name_low = " ".join(str(ctrl.get("name") or "").strip().split()).lower()
+        if ctrl.get("role") in ("button", "push button") and name_low in _PICKER_ADD_TO_PROMPT_MARKERS:
+            return True
+        if (
+            ctrl.get("role") in ("button", "push button", "combo box", "toggle button")
+            and name_low in _REFERENCE_TRIGGER_MARKERS
+            and "expanded" in states
+        ):
+            return True
+    pairs: list[tuple[str, str]] = list(check_filenames)
+    if filename and stem:
+        pairs.append((filename, stem))
+    for fn, st in pairs:
+        rows = _inspect_reference_picker_rows(snap, filename=fn, stem=st)
+        if rows["uploading_rows"] or rows["ready_rows"] or rows["other_matching_rows"]:
+            return True
+    return False
+
+
+def _match_prompt_box_chips_continuity(
+    current_chips: Sequence[Mapping[str, Any]],
+    expected_evidence: Sequence[Mapping[str, Any]],
+    *,
+    entry_bbox: tuple[int, int, int, int] | None,
+    allow_extra_one: bool = False,
+) -> tuple[bool, dict[str, Any] | None, list[tuple[int, int, int, int]]]:
+    """Verify prompt-box asset chips against prior evidence (allowing vertical `y` shift from prompt typing)."""
+    expected_count = len(expected_evidence) + (1 if allow_extra_one else 0)
+    if len(current_chips) != expected_count:
+        return False, None, []
+    for chip in current_chips:
+        if not _chip_is_valid_in_prompt_box(chip, entry_bbox):
+            return False, None, []
+
+    remaining = [dict(c) for c in current_chips]
+    matched_pairs: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    for ev in expected_evidence:
+        if ev.get("slot_kind") != "prompt_box_asset_chip":
+            return False, None, []
+        ev_bbox = _valid_positive_bbox(ev.get("bbox"))
+        if ev_bbox is None:
+            return False, None, []
+        ev_x, ev_y, ev_w, ev_h = ev_bbox
+        best_idx: int | None = None
+        best_dist: int | None = None
+        for ri, chip in enumerate(remaining):
+            if chip.get("signature") != ev.get("slot_signature"):
+                continue
+            cx, cy, cw, ch = chip["bbox"]
+            if abs(cw - ev_w) > 4 or abs(ch - ev_h) > 4:
+                continue
+            if not allow_extra_one and abs(cx - ev_x) > 12:
+                continue
+            dist = abs(cx - ev_x) + abs(cy - ev_y)
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_idx = ri
+        if best_idx is None:
+            return False, None, []
+        matched_pairs.append((ev, remaining.pop(best_idx)))
+
+    if not allow_extra_one and len(matched_pairs) >= 2:
+        dys = [cur["bbox"][1] - ev["bbox"][1] for ev, cur in matched_pairs]
+        if max(dys) - min(dys) > 8:
+            return False, None, []
+        for i in range(len(matched_pairs)):
+            ev_i, cur_i = matched_pairs[i]
+            for j in range(i + 1, len(matched_pairs)):
+                ev_j, cur_j = matched_pairs[j]
+                if abs(ev_i["bbox"][1] - ev_j["bbox"][1]) <= 6 and abs(cur_i["bbox"][1] - cur_j["bbox"][1]) > 8:
+                    return False, None, []
+                if ev_i["bbox"][0] < ev_j["bbox"][0] and cur_i["bbox"][0] >= cur_j["bbox"][0]:
+                    return False, None, []
+                if ev_i["bbox"][0] > ev_j["bbox"][0] and cur_i["bbox"][0] <= cur_j["bbox"][0]:
+                    return False, None, []
+
+    updated_prior_bboxes = [cur["bbox"] for _, cur in matched_pairs]
+    if allow_extra_one:
+        if len(remaining) != 1:
+            return False, None, []
+        return True, remaining[0], updated_prior_bboxes
+    if remaining:
+        return False, None, []
+    return True, None, updated_prior_bboxes
+
+
 def _inspect_composer_media_slots(snap: Mapping[str, Any]) -> dict[str, Any]:
     """Read concrete AT-SPI evidence strictly from attached composer slot controls.
 
     Never counts project-grid items (`in_grid=True`), global `snap["texts"]`, popup menu items,
-    or bare upload-list/library `image`/`list item` rows as attached prompt slots.
+    bare upload-list/library `image`/`list item` rows, or stray buttons lacking strict
+    `flow-base-prompt-box` + child `素材图片` markers as attached prompt slots.
     """
     controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
     texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
     first_slots: list[dict[str, Any]] = []
     last_slots: list[dict[str, Any]] = []
     ref_slots: list[dict[str, Any]] = []
+    prompt_box_chips: list[dict[str, Any]] = []
     attached_filenames: list[str] = []
     seen_files: set[str] = set()
 
@@ -4781,6 +5059,34 @@ def _inspect_composer_media_slots(snap: Mapping[str, Any]) -> dict[str, Any]:
             continue
         low = _ctrl_label_low(ctrl)
         if not low or any(bad in low for bad in _COMPOSER_SLOT_EXCLUDED_MARKERS):
+            continue
+        name_low = " ".join(str(ctrl.get("name") or "").strip().split()).lower()
+
+        if (
+            ctrl.get("in_prompt_box") is True
+            and ctrl.get("has_prompt_asset_image") is True
+            and role in ("button", "push button")
+            and name_low in _PROMPT_BOX_ASSET_CHIP_NAMES
+        ):
+            chip_bbox = _valid_positive_bbox(ctrl.get("bbox"))
+            if chip_bbox is not None:
+                chip_sig = (
+                    str(role),
+                    name_low,
+                    " ".join(str(ctrl.get("description") or "").strip().split()).lower(),
+                )
+                prompt_box_chips.append(
+                    {
+                        "role": "reference",
+                        "slot_kind": "prompt_box_asset_chip",
+                        "index": ctrl.get("index"),
+                        "signature": chip_sig,
+                        "bbox": chip_bbox,
+                        "filenames": (),
+                        "staged_stems": (),
+                        "label_key": f"chip:{ctrl.get('index')}:{chip_bbox[0]},{chip_bbox[1]},{chip_bbox[2]},{chip_bbox[3]}",
+                    }
+                )
             continue
 
         slot_role: str | None = None
@@ -4804,12 +5110,13 @@ def _inspect_composer_media_slots(snap: Mapping[str, Any]) -> dict[str, Any]:
                 attached_filenames.append(token)
         signature = (
             str(role),
-            " ".join(str(ctrl.get("name") or "").strip().split()).lower(),
+            name_low,
             " ".join(str(ctrl.get("text") or "").strip().split()).lower(),
             " ".join(str(ctrl.get("description") or "").strip().split()).lower(),
         )
         slot_obj: dict[str, Any] = {
             "role": slot_role,
+            "slot_kind": "named_remove_slot",
             "index": ctrl.get("index"),
             "signature": signature,
             "filenames": filenames,
@@ -4835,6 +5142,7 @@ def _inspect_composer_media_slots(snap: Mapping[str, Any]) -> dict[str, Any]:
         "last_frame_slots": last_slots,
         "reference_slots": ref_slots,
         "reference_items": [s["label_key"] for s in ref_slots],
+        "prompt_box_asset_chips": prompt_box_chips,
         "attached_filenames": attached_filenames,
         "uploading": uploading,
         "upload_error": upload_error,
@@ -4876,9 +5184,14 @@ def _find_image_slot_upload_trigger(snap: Mapping[str, Any], role: str) -> Mappi
     exact: list[Mapping[str, Any]] = []
     partial: list[Mapping[str, Any]] = []
     for ctrl in controls:
+        if ctrl.get("has_prompt_asset_image"):
+            # 实测点击已挂上的“素材”按钮会删除该挂图，绝不允许当作上传触发器点击。
+            continue
         if not _is_enabled_non_grid_control(ctrl, ("button", "push button", "combo box", "toggle button", "menu item")):
             continue
         name_low = str(ctrl.get("name", "")).strip().lower()
+        if name_low in _PROMPT_BOX_ASSET_CHIP_NAMES or name_low in _CLEAR_PROMPT_MARKERS:
+            continue
         low = _ctrl_label_low(ctrl)
         if not low or any(bad in low for bad in forbid):
             continue
@@ -4897,15 +5210,17 @@ def _find_upload_popover_action(snap: Mapping[str, Any], *, media_kind: str) -> 
     """Locate the unique explicit local-file Upload item inside an opened media-picker popup/menu."""
     controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
     preferred = (
-        ("上传视频", "upload video", "从设备上传", "从电脑上传", "upload from device", "upload from computer", "上传文件", "upload file", "上传", "upload")
+        ("上传视频", "upload video", "上传媒体", "upload media", "从设备上传", "从电脑上传", "upload from device", "upload from computer", "上传文件", "upload file", "上传", "upload")
         if media_kind == "video"
-        else ("上传图片", "upload image", "从设备上传", "从电脑上传", "upload from device", "upload from computer", "上传文件", "upload file", "上传", "upload")
+        else ("上传图片", "upload image", "上传媒体", "upload media", "从设备上传", "从电脑上传", "upload from device", "upload from computer", "上传文件", "upload file", "上传", "upload")
     )
     other_kind_forbid = ("上传图片", "upload image") if media_kind == "video" else ("上传视频", "upload video")
-    forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, *other_kind_forbid)
+    forbid = (*_MEDIA_CONTROL_EXCLUDED_MARKERS, *_UPLOAD_IN_PROGRESS_MARKERS, *other_kind_forbid)
     exact: list[Mapping[str, Any]] = []
     partial: list[Mapping[str, Any]] = []
     for ctrl in controls:
+        if ctrl.get("has_prompt_asset_image"):
+            continue
         if not _is_enabled_non_grid_control(ctrl, ("menu item", "list item", "button", "push button")):
             continue
         name_low = str(ctrl.get("name", "")).strip().lower()
@@ -5174,8 +5489,8 @@ _X11_BROWSER_WM_CLASSES: frozenset[str] = frozenset(
     {"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"}
 )
 _X11_FILE_DIALOG_ROLE = "GtkFileChooserDialog"
-# 仅放行已实证的英文 GTK3 "Open File" 弹窗（确认键 alt+o 对应 _Open 助记符）。
-_X11_FILE_DIALOG_ALLOWED_TITLES: frozenset[str] = frozenset({"open file"})
+# 仅放行已实证的严格英文 GTK3 "Open File" / "Open Files" 弹窗（确认键 alt+o 对应 _Open 助记符）。
+_X11_FILE_DIALOG_ALLOWED_TITLES: frozenset[str] = frozenset({"Open File", "Open Files"})
 _X11_XPROP_ACTIVE_FIELDS: tuple[str, ...] = (
     "WM_CLASS",
     "_NET_WM_PID",
@@ -5366,7 +5681,7 @@ def _verify_x11_file_dialog_props(
         else (wm_name.strip() if isinstance(wm_name, str) else "")
     )
     if not allow_any_title:
-        if not title or title.casefold() not in _X11_FILE_DIALOG_ALLOWED_TITLES:
+        if not title or title not in _X11_FILE_DIALOG_ALLOWED_TITLES:
             return {"found": False, "reason": "title_not_allowed"}
         if (
             isinstance(net_name, str)
@@ -5374,7 +5689,7 @@ def _verify_x11_file_dialog_props(
             and isinstance(wm_name, str)
             and wm_name.strip()
             and wm_name.isascii()
-            and wm_name.strip().casefold() != title.casefold()
+            and wm_name.strip() != title
         ):
             return {"found": False, "reason": "title_contradiction"}
 
@@ -5403,6 +5718,27 @@ def _verify_x11_file_dialog_props(
         "title": title,
         "window_role": _X11_FILE_DIALOG_ROLE,
     }
+
+
+def _validate_single_canonical_local_file_path(file_path: pathlib.Path) -> str:
+    """Return the single canonical absolute POSIX path of an existing non-symlink regular file."""
+    if file_path.is_symlink():
+        raise UiDriverError("INVALID_INPUT", not_submitted=True)
+    try:
+        resolved = file_path.resolve(strict=True)
+    except OSError as exc:
+        raise UiDriverError("INVALID_INPUT", not_submitted=True) from exc
+    if not resolved.is_absolute() or not resolved.is_file() or resolved.is_symlink():
+        raise UiDriverError("INVALID_INPUT", not_submitted=True)
+    want_path = str(resolved)
+    if (
+        not want_path
+        or not want_path.startswith("/")
+        or any(ch in want_path for ch in ("\n", "\r", "\x00"))
+        or str(pathlib.Path(want_path).resolve(strict=False)) != want_path
+    ):
+        raise UiDriverError("INVALID_INPUT", not_submitted=True)
+    return want_path
 
 
 class OfficialFlowUiDriver:
@@ -9336,6 +9672,13 @@ class OfficialFlowUiDriver:
 
     def _select_file_in_x11_dialog(self, x11_dlg: Mapping[str, Any], want_path: str) -> None:
         """Drive a strictly verified active Chromium GTK file-chooser X11 window with verbatim clipboard readback."""
+        if (
+            not isinstance(want_path, str)
+            or not want_path.startswith("/")
+            or any(ch in want_path for ch in ("\n", "\r", "\x00"))
+            or _validate_single_canonical_local_file_path(pathlib.Path(want_path)) != want_path
+        ):
+            raise UiDriverError("INVALID_INPUT", not_submitted=True)
         dialog_wid = int(x11_dlg["window_id"])
         parent_wid = int(x11_dlg["parent_window_id"])
         browser_pid = int(x11_dlg["pid"])
@@ -9434,12 +9777,7 @@ class OfficialFlowUiDriver:
         owned_x11_dialog: Mapping[str, Any] | None = None,
     ) -> None:
         """Drive Linux GTK3/GTK4 file chooser via AT-SPI2 (primary) or strictly verified X11 fallback."""
-        resolved = file_path.resolve(strict=False)
-        if not resolved.is_file() or resolved.is_symlink():
-            raise UiDriverError("INVALID_INPUT", not_submitted=True)
-        want_path = str(resolved)
-        if not want_path or any(ch in want_path for ch in ("\n", "\r", "\x00")):
-            raise UiDriverError("INVALID_INPUT", not_submitted=True)
+        want_path = _validate_single_canonical_local_file_path(file_path)
 
         if owned_x11_dialog is not None:
             self._select_file_in_x11_dialog(owned_x11_dialog, want_path)
@@ -9626,15 +9964,159 @@ class OfficialFlowUiDriver:
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
         return snap
 
+    def _wait_for_picker_attach_confirmed(
+        self,
+        *,
+        before_slots: Mapping[str, Any],
+        evidence: Sequence[Mapping[str, Any]],
+        img_path: pathlib.Path,
+        initial_project_id: str | None,
+        deadline: float,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[tuple[int, int, int, int]]]:
+        """Wait after clicking `添加到提示` until popover closes, project is unchanged, and prompt-box chips grow by +1."""
+        while True:
+            time.sleep(0.15)
+            snap = self._snapshot(not_submitted=True)
+            check_auth_and_region_gates(snap, not_submitted=True)
+            if snap.get("file_dialogs"):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            after_slots = _inspect_composer_media_slots(snap)
+            if after_slots["upload_error"] is not None:
+                raise UiDriverError(after_slots["upload_error"], not_submitted=True)
+            picker_open = _is_reference_picker_open(snap, filename=img_path.name, stem=img_path.stem)
+            cur_route = _project_route(snap)
+            same_project = (
+                (cur_route is None or cur_route[1] is None)
+                and (initial_project_id is None or cur_route == (initial_project_id, None))
+            )
+            if (
+                not picker_open
+                and same_project
+                and not after_slots["uploading"]
+                and not after_slots["first_frame_slots"]
+                and not after_slots["last_frame_slots"]
+                and after_slots["reference_slots"] == before_slots["reference_slots"]
+            ):
+                ok_cont, new_chip, updated_prior_bboxes = _match_prompt_box_chips_continuity(
+                    after_slots["prompt_box_asset_chips"],
+                    evidence,
+                    entry_bbox=_find_prompt_box_entry_bbox(snap),
+                    allow_extra_one=True,
+                )
+                if ok_cont and new_chip is not None:
+                    return snap, new_chip, updated_prior_bboxes
+            if time.monotonic() >= deadline:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _select_uploaded_reference_in_picker(
+        self,
+        target_row: Mapping[str, Any],
+        *,
+        before_slots: Mapping[str, Any],
+        evidence: Sequence[Mapping[str, Any]],
+        img_path: pathlib.Path,
+        initial_project_id: str | None,
+        step_deadline: float,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[tuple[int, int, int, int]]]:
+        """Click the unique uploaded image row ONCE and handle both real Flow picker paths safely.
+
+        - Path A (first selection / previous item previewed): row becomes uniquely `focused`/`selected`
+          with zero ambiguity on other picker rows and `添加到提示` becomes uniquely enabled -> click
+          `添加到提示` once, then verify popover closed, same project, and strictly +1 prompt-box chip.
+        - Path B (reopened picker with prior selection): clicking the exact row closes the popover
+          directly and adds +1 prompt-box chip -> verify strictly without clicking `添加到提示`.
+        """
+        self._click_control(target_row, not_submitted=True)
+        post_click_deadline = min(time.monotonic() + 8.0, step_deadline)
+        while True:
+            time.sleep(0.15)
+            snap = self._snapshot(not_submitted=True)
+            check_auth_and_region_gates(snap, not_submitted=True)
+            if snap.get("file_dialogs"):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            after_slots = _inspect_composer_media_slots(snap)
+            if after_slots["upload_error"] is not None:
+                raise UiDriverError(after_slots["upload_error"], not_submitted=True)
+
+            picker_open = _is_reference_picker_open(snap, filename=img_path.name, stem=img_path.stem)
+            cur_route = _project_route(snap)
+            same_project = (
+                (cur_route is None or cur_route[1] is None)
+                and (initial_project_id is None or cur_route == (initial_project_id, None))
+            )
+
+            # 路径 B：点击精确 list item 后弹层已直接关闭且严格新增 1 枚提示框“素材”片 -> 绝不补点“添加到提示”。
+            if (
+                not picker_open
+                and same_project
+                and not after_slots["uploading"]
+                and not after_slots["first_frame_slots"]
+                and not after_slots["last_frame_slots"]
+                and after_slots["reference_slots"] == before_slots["reference_slots"]
+            ):
+                ok_cont, new_chip, updated_prior_bboxes = _match_prompt_box_chips_continuity(
+                    after_slots["prompt_box_asset_chips"],
+                    evidence,
+                    entry_bbox=_find_prompt_box_entry_bbox(snap),
+                    allow_extra_one=True,
+                )
+                if ok_cont and new_chip is not None:
+                    return snap, new_chip, updated_prior_bboxes
+
+            # 路径 A：弹层仍在且芯片数尚未变化 -> 复核仅此唯一匹配行处于 focused/selected、无其他歧义行且“添加到提示”唯一可用。
+            if picker_open and len(after_slots["prompt_box_asset_chips"]) == len(before_slots["prompt_box_asset_chips"]):
+                post_rows = _inspect_reference_picker_rows(snap, filename=img_path.name, stem=img_path.stem)
+                total_matches = (
+                    len(post_rows["ready_rows"])
+                    + len(post_rows["uploading_rows"])
+                    + len(post_rows["other_matching_rows"])
+                )
+                if total_matches > 1:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if len(post_rows["ready_rows"]) == 1 and not post_rows["uploading_rows"] and not post_rows["other_matching_rows"]:
+                    picked = post_rows["ready_rows"][0]
+                    picked_states = set(picked.get("states", ()))
+                    if {"focused", "selected"} & picked_states:
+                        ambiguous_other = False
+                        for other in post_rows["all_picker_list_items"]:
+                            if other.get("index") == picked.get("index"):
+                                continue
+                            other_states = set(other.get("states", ()))
+                            if "focused" in other_states:
+                                ambiguous_other = True
+                                break
+                            if "selected" in other_states and (
+                                "selectable" in other_states or _looks_like_media_picker_list_item(other)
+                            ):
+                                ambiguous_other = True
+                                break
+                        if not ambiguous_other:
+                            add_btn = _find_picker_add_to_prompt_button(snap, require_enabled=True)
+                            if add_btn is not None:
+                                if not same_project:
+                                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                                self._click_control(add_btn, not_submitted=True)
+                                return self._wait_for_picker_attach_confirmed(
+                                    before_slots=before_slots,
+                                    evidence=evidence,
+                                    img_path=img_path,
+                                    initial_project_id=initial_project_id,
+                                    deadline=min(time.monotonic() + 8.0, step_deadline),
+                                )
+
+            if time.monotonic() >= post_click_deadline:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
     def _attach_and_verify_images(
         self,
         snap: dict[str, Any],
         *,
         image_inputs: list[dict[str, str]],
         image_paths: tuple[tuple[str, pathlib.Path], ...],
-        upload_timeout_s: float = 15.0,
-    ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-        """Attach each verified image to its named Flow slot and require concrete post-selection slot evidence."""
+        upload_timeout_s: float = 45.0,
+        total_timeout_s: float | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Attach each verified image to its named Flow slot or verified reference picker chip."""
         if len(image_paths) != len(image_inputs):
             raise UiDriverError("INVALID_INPUT", not_submitted=True)
         for idx, (role, img_path) in enumerate(image_paths):
@@ -9647,18 +10129,42 @@ class OfficialFlowUiDriver:
                 raise UiDriverError("INVALID_INPUT", not_submitted=True)
 
         snap = self._ensure_image_composer_mode(snap, image_inputs)
+        if _has_non_empty_user_draft(snap):
+            # 挂载图片前已有用户文本草稿，绝不覆盖或在其上追加素材。
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        initial_route = _project_route(snap)
+        if initial_route is not None and initial_route[1] is not None:
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        initial_project_id = initial_route[0] if initial_route is not None else None
+
         initial_slots = _inspect_composer_media_slots(snap)
         if (
             initial_slots["first_frame_attached"]
             or initial_slots["last_frame_attached"]
             or initial_slots["reference_items"]
+            or initial_slots["prompt_box_asset_chips"]
             or initial_slots["uploading"]
+            or _is_reference_picker_open(snap)
         ):
-            # 严禁在已有遗留附件的脏草稿上继续挂载，防止错图混入或覆盖用户原草稿。
+            # 严禁在已有遗留附件、脏素材片或未关闭弹层的页面上继续挂载，防止错图混入或覆盖用户原草稿。
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        loop_start = time.monotonic()
+        if total_timeout_s is not None:
+            effective_total_s = total_timeout_s
+        else:
+            per_step_overhead = min(10.0, max(0.0, upload_timeout_s))
+            effective_total_s = min((upload_timeout_s + per_step_overhead) * max(1, len(image_paths)), 165.0)
+        total_deadline = loop_start + effective_total_s
 
         evidence: list[dict[str, Any]] = []
         for idx, (role, img_path) in enumerate(image_paths):
+            if time.monotonic() >= total_deadline:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if idx > 0:
+                # 挂载第 2/3 张前复核前序已挂槽位/素材片仍在同一提示框中且未被清掉。
+                self._verify_attached_images_ready(snap, image_inputs[:idx], expected_evidence=evidence)
+
             before_slots = _inspect_composer_media_slots(snap)
             trigger = _find_image_slot_upload_trigger(snap, role)
             if trigger is None:
@@ -9666,8 +10172,9 @@ class OfficialFlowUiDriver:
             snap = self._trigger_upload_and_select_file(snap, trigger, img_path, media_kind="image")
 
             # 逐槽等待上传结束并核验真实可见槽位占用 + 文件身份对应证据（绝不假设对话框关闭或全局文案即绑定成功）。
-            deadline = time.monotonic() + upload_timeout_s
+            step_deadline = min(time.monotonic() + upload_timeout_s, total_deadline)
             matched_slot: dict[str, Any] | None = None
+            updated_prior_bboxes: list[tuple[int, int, int, int]] | None = None
             first = True
             while True:
                 if not first:
@@ -9678,8 +10185,42 @@ class OfficialFlowUiDriver:
                 after_slots = _inspect_composer_media_slots(snap)
                 if after_slots["upload_error"] is not None:
                     raise UiDriverError(after_slots["upload_error"], not_submitted=True)
-                if after_slots["uploading"] or snap.get("file_dialogs"):
-                    if time.monotonic() >= deadline:
+                if snap.get("file_dialogs"):
+                    if time.monotonic() >= step_deadline:
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                    continue
+                if role == "reference":
+                    picker_rows = _inspect_reference_picker_rows(snap, filename=img_path.name, stem=img_path.stem)
+                    total_picker_matches = (
+                        len(picker_rows["uploading_rows"])
+                        + len(picker_rows["ready_rows"])
+                        + len(picker_rows["other_matching_rows"])
+                    )
+                    if total_picker_matches > 1:
+                        # 存在多条同名匹配项时存在歧义，严格拒绝，绝不猜测。
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                    picker_open = _is_reference_picker_open(snap, filename=img_path.name, stem=img_path.stem)
+                    if picker_open or total_picker_matches > 0:
+                        if (
+                            len(picker_rows["ready_rows"]) == 1
+                            and not picker_rows["uploading_rows"]
+                            and not picker_rows["other_matching_rows"]
+                            and not after_slots["uploading"]
+                        ):
+                            snap, matched_slot, updated_prior_bboxes = self._select_uploaded_reference_in_picker(
+                                picker_rows["ready_rows"][0],
+                                before_slots=before_slots,
+                                evidence=evidence,
+                                img_path=img_path,
+                                initial_project_id=initial_project_id,
+                                step_deadline=step_deadline,
+                            )
+                            break
+                        if time.monotonic() >= step_deadline:
+                            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                        continue
+                if after_slots["uploading"]:
+                    if time.monotonic() >= step_deadline:
                         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
                     continue
                 if role == "first_frame":
@@ -9688,6 +10229,7 @@ class OfficialFlowUiDriver:
                         and len(before_slots["first_frame_slots"]) == 0
                         and after_slots["last_frame_slots"] == before_slots["last_frame_slots"]
                         and after_slots["reference_slots"] == before_slots["reference_slots"]
+                        and not after_slots["prompt_box_asset_chips"]
                     ):
                         cand = after_slots["first_frame_slots"][0]
                         if _slot_file_identity_matches(
@@ -9703,6 +10245,7 @@ class OfficialFlowUiDriver:
                         and len(before_slots["last_frame_slots"]) == 0
                         and after_slots["first_frame_slots"] == before_slots["first_frame_slots"]
                         and after_slots["reference_slots"] == before_slots["reference_slots"]
+                        and not after_slots["prompt_box_asset_chips"]
                     ):
                         cand = after_slots["last_frame_slots"][0]
                         if _slot_file_identity_matches(
@@ -9714,11 +10257,13 @@ class OfficialFlowUiDriver:
                             matched_slot = cand
                 elif role == "reference":
                     if (
-                        len(after_slots["reference_slots"]) == len(before_slots["reference_slots"]) + 1
+                        not any(ev.get("slot_kind") == "prompt_box_asset_chip" for ev in evidence)
+                        and not after_slots["prompt_box_asset_chips"]
+                        and len(after_slots["reference_slots"]) == len(before_slots["reference_slots"]) + 1
                         and after_slots["first_frame_slots"] == before_slots["first_frame_slots"]
                         and after_slots["last_frame_slots"] == before_slots["last_frame_slots"]
                     ):
-                        # 逐个复核此前已挂参考图槽位仍在，剩余唯一新增槽位必须与当前文件精确匹配。
+                        # 兼容旧版直接上屏的实名参考图槽位：逐个复核此前已挂槽位仍在，剩余唯一新增槽位必须精确匹配当前文件。
                         remaining = list(after_slots["reference_slots"])
                         prev_ok = True
                         for prev in evidence:
@@ -9751,18 +10296,26 @@ class OfficialFlowUiDriver:
                                 matched_slot = cand
                 if matched_slot is not None:
                     break
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= step_deadline:
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
-            evidence.append(
-                {
-                    "role": role,
-                    "sha256": image_inputs[idx]["sha256"],
-                    "filename": img_path.name,
-                    "stem": img_path.stem,
-                    "slot_signature": matched_slot["signature"],
-                }
-            )
+            if updated_prior_bboxes is not None:
+                for prev_ev, new_bbox in zip(evidence, updated_prior_bboxes):
+                    prev_ev["bbox"] = new_bbox
+
+            ev_record: dict[str, Any] = {
+                "role": role,
+                "sha256": image_inputs[idx]["sha256"],
+                "filename": img_path.name,
+                "stem": img_path.stem,
+                "slot_kind": matched_slot.get("slot_kind", "named_remove_slot"),
+                "slot_signature": matched_slot["signature"],
+            }
+            if matched_slot.get("slot_kind") == "prompt_box_asset_chip":
+                ev_record["bbox"] = matched_slot["bbox"]
+                ev_record["project_id"] = initial_project_id
+                ev_record["picker_verified_filename"] = img_path.name
+            evidence.append(ev_record)
         return snap, evidence
 
     def _verify_attached_images_ready(
@@ -9785,6 +10338,63 @@ class OfficialFlowUiDriver:
         first_slots = list(slots["first_frame_slots"])
         last_slots = list(slots["last_frame_slots"])
         ref_slots = list(slots["reference_slots"])
+        prompt_box_chips = list(slots["prompt_box_asset_chips"])
+
+        using_prompt_box_chips = bool(
+            expected_evidence is not None
+            and any(ev.get("slot_kind") == "prompt_box_asset_chip" for ev in expected_evidence)
+        )
+        if using_prompt_box_chips:
+            # 仅限纯 reference 且必须持有本轮经精确文件名弹层核验的链路证据，绝不接受孤立无身份按钮。
+            if (
+                not all(r == "reference" for r in roles)
+                or expected_evidence is None
+                or len(expected_evidence) != len(image_inputs)
+                or first_slots
+                or last_slots
+                or ref_slots
+            ):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            check_pairs: list[tuple[str, str]] = []
+            expected_project_id: str | None = None
+            for idx, ev in enumerate(expected_evidence):
+                if (
+                    ev.get("slot_kind") != "prompt_box_asset_chip"
+                    or ev.get("role") != "reference"
+                    or ev.get("sha256") != image_inputs[idx]["sha256"]
+                    or not isinstance(ev.get("filename"), str)
+                    or not ev.get("filename")
+                    or ev.get("picker_verified_filename") != ev.get("filename")
+                ):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                ev_pid = ev.get("project_id")
+                if ev_pid is not None:
+                    if expected_project_id is None:
+                        expected_project_id = str(ev_pid)
+                    elif expected_project_id != str(ev_pid):
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if isinstance(ev.get("stem"), str) and ev.get("stem"):
+                    check_pairs.append((ev["filename"], ev["stem"]))
+            if _is_reference_picker_open(snap, check_filenames=check_pairs):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            cur_route = _project_route(snap)
+            if cur_route is not None and cur_route[1] is not None:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if expected_project_id is not None and cur_route != (expected_project_id, None):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            ok_cont, _, _ = _match_prompt_box_chips_continuity(
+                prompt_box_chips,
+                expected_evidence,
+                entry_bbox=_find_prompt_box_entry_bbox(snap),
+                allow_extra_one=False,
+            )
+            if not ok_cont:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            return
+
+        if prompt_box_chips:
+            # 未持本轮弹层精确绑定证据时（或首尾帧/实名参考图模式），绝不把无文件名素材片视为已绑定或忽略。
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
         if all(r == "reference" for r in roles):
             if first_slots or last_slots or len(ref_slots) != len(roles):
@@ -10528,8 +11138,18 @@ class OfficialFlowUiDriver:
                 obs_before, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
             if live_credits is not None and obs_before is not None and obs_before < live_credits:
                 raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+            if req.channel == "flow_video":
+                if image_inputs is not None:
+                    self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
+                elif _inspect_composer_media_slots(snap)["prompt_box_asset_chips"]:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             snap = self._enter_prompt(snap, req.prompt, **enter_kwargs)
         else:
+            if req.channel == "flow_video":
+                if image_inputs is not None:
+                    self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
+                elif _inspect_composer_media_slots(snap)["prompt_box_asset_chips"]:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             snap = self._enter_prompt(snap, req.prompt, **enter_kwargs)
             live_quote = extract_verifiable_quote(
                 snap,
@@ -10560,8 +11180,11 @@ class OfficialFlowUiDriver:
             self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
 
         gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=2.5)
-        if req.channel == "flow_video" and image_inputs is not None:
-            self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
+        if req.channel == "flow_video":
+            if image_inputs is not None:
+                self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
+            elif _inspect_composer_media_slots(snap)["prompt_box_asset_chips"]:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
         if req.channel == "flow_music":
             # 报价模式变化也需重新确认。未标价只允许会员单次提交且必须能对账。
             button_credits = _music_generation_credits(gen_btn)

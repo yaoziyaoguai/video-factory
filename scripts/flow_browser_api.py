@@ -30,6 +30,7 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import signal
 import socketserver
@@ -743,7 +744,9 @@ class FlowBrowserApiService:
             image_paths: list[tuple[str, pathlib.Path]] = []
             source_video_path: pathlib.Path | None = None
             for idx, (role, mime, raw_bytes, img_sha) in enumerate(decoded_images):
-                img_path = input_dir / f"{idx:02d}_{role}_{img_sha[:8]}{ALLOWED_IMAGE_MIMES[mime]}"
+                # 每次落盘附加独立 8 位随机十六进制后缀，保留相同内容摘要/SHA-256 绑定，同时避免重复用图在官方媒体库同名冲突。
+                upload_nonce = secrets.token_hex(4)
+                img_path = input_dir / f"{idx:02d}_{role}_{img_sha[:8]}_{upload_nonce}{ALLOWED_IMAGE_MIMES[mime]}"
                 img_path.write_bytes(raw_bytes)
                 with contextlib.suppress(OSError):
                     os.chmod(img_path, 0o600)
