@@ -6,11 +6,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from contextlib import redirect_stdout
@@ -1822,6 +1824,518 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
         ):
             self.assertFalse(run_set_duration(bad_controls, req_dur)["do_action"])
             self.assertEqual(slider_val.currentValue, 5)
+
+    def _seed_stalled_beijing_hd_attempt(
+        self,
+        tag: str,
+        *,
+        age_s: float = 720.0,
+        legacy_no_started_at: bool = True,
+        download_stalled: bool = True,
+        download_reloaded: bool = True,
+        before_files: dict | None = None,
+    ) -> dict:
+        prompt = f"Beijing 15s landscape omni shot {tag}"
+        expected_tile = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        project_id = f"proj_{tag}"
+        asset_id = f"asset_{tag}"
+        editor = f"flow.google.com/project/{project_id}/edit/{asset_id}"
+        attempt_id = f"att-hd-rec-{tag}"
+        raw_dir = self.driver._media_root / attempt_id / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        self.driver._browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+        started_at = now_ts - age_s
+        hd_opt = {
+            "name": "1080p 已高清重塑 · 消耗 5 个点数",
+            "tier": "1080p",
+            "pricing": "explicit_credits",
+            "code": "1080p_credits",
+            "hd_max_credits": 5,
+            "expected_credits": 5,
+        }
+        meta = {
+            "attempt_id": attempt_id,
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "submitted": True,
+            "project_id": project_id,
+            "verified_asset_id": asset_id,
+            "verified_tile_id": f"tile-renamed-{tag}-1",
+            "expected_tile_id": expected_tile,
+            "task_id": expected_tile,
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": [],
+            "duration_seconds": 15,
+            "hd_max_credits": 5,
+            "credits_quoted": 60,
+            "observed_balance_before": 24130,
+            "download_option": hd_opt,
+            "download_option_code": "1080p_credits",
+            "download_balance_before": 24070,
+            "download_stalled": download_stalled,
+            "download_reloaded": download_reloaded,
+            "staged_media_path": None,
+        }
+        if not legacy_no_started_at:
+            meta["download_started_at"] = started_at
+        self.driver._save_attempt_meta(attempt_id, meta)
+        pending = {
+            "attempt_id": attempt_id,
+            "editor": editor,
+            "name": hd_opt["name"],
+            "download_option": hd_opt,
+            "download_balance_before": 24070,
+            "before": {} if before_files is None else before_files,
+            "capture_sha256": None,
+        }
+        if not legacy_no_started_at:
+            pending["started_at"] = started_at
+        self.driver._save_private_json(self.driver._pending_video_path, pending)
+        os.utime(self.driver._pending_video_path, (started_at, started_at))
+
+        dl_btn = {
+            "index": 4,
+            "role": "button",
+            "name": "下载媒体内容",
+            "text": "",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+        }
+        back_btn = {
+            "index": 1,
+            "role": "button",
+            "name": "返回按钮，用于前往上一页",
+            "text": "",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+        }
+        menu_items = [
+            _menu_item("720p 原始尺寸", index=10),
+            _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11),
+            _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12),
+        ]
+        detail_closed = {
+            "address_url": f"https://{editor}",
+            "history_texts": [prompt],
+            "video_duration_seconds": 15,
+            "texts": ["24,065 个 Google Flow 点数"],
+            "controls": [back_btn, dl_btn],
+            "cards": [],
+        }
+        detail_menu = {
+            "address_url": f"https://{editor}",
+            "history_texts": [prompt],
+            "video_duration_seconds": 15,
+            "texts": ["24,065 个 Google Flow 点数"],
+            "controls": [back_btn, *menu_items],
+            "cards": [],
+        }
+        grid_after = {
+            "address_url": f"https://flow.google.com/project/{project_id}",
+            "history_texts": [],
+            "texts": ["24,065 个 Google Flow 点数"],
+            "controls": [],
+            "cards": [],
+        }
+        req = UiQueryRequest(
+            attempt_id=attempt_id,
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=expected_tile,
+            output_dir=raw_dir,
+            meta={},
+            prompt=prompt,
+        )
+        return {
+            "req": req,
+            "meta": meta,
+            "pending": pending,
+            "editor": editor,
+            "prompt": prompt,
+            "detail_closed": detail_closed,
+            "detail_menu": detail_menu,
+            "grid_after": grid_after,
+            "menu_items": menu_items,
+            "back_btn": back_btn,
+        }
+
+    def test_stalled_hd_recovery_beijing_57c6ee9_one_shot_720p_fallback_honest_reporting_and_crash_safety(self) -> None:
+        """Reproduce Beijing 57c6ee9 (12m stalled 1080p_credits): atomic one-shot 720p fallback, crash safety, late HD & conflict."""
+        # 1) 真实北京 57c6ee9 形态：旧版 pending（无 started_at，mtime 12 分钟前）、已 stalled/reloaded、余额 24065。
+        #    仅打开一次原生菜单并点击免单 720p，绝不再点 1080p/4K；结果诚实报 720p_original 并保留原 HD 尝试与余额。
+        fx = self._seed_stalled_beijing_hd_attempt("bj1", age_s=720.0, legacy_no_started_at=True)
+        clicked: list[dict] = []
+        pending_at_720_click: list[dict] = []
+
+        def fake_click(ctrl: dict, *, not_submitted: bool) -> None:
+            clicked.append(dict(ctrl))
+            if ctrl.get("name") == "720p 原始尺寸":
+                pending_at_720_click.append(json.loads(self.driver._pending_video_path.read_text(encoding="utf-8")))
+                _write_mp4(self.driver._browser_downloads_dir / "bj1_fallback_720p.mp4", 15, height=720)
+
+        snaps = iter([fx["detail_closed"], fx["detail_menu"]])
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx["detail_closed"]),
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps)),
+            mock.patch.object(self.driver, "_click_control", side_effect=fake_click),
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=fx["grid_after"]),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(24065, fx["grid_after"])),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res = self.driver.query(fx["req"])
+
+        self.assertEqual([c["name"] for c in clicked], ["下载媒体内容", "720p 原始尺寸"])
+        self.assertEqual(
+            clicked[1]["hd_download_policy"],
+            {"duration_seconds": 15, "download_option": "720p_original", "native_720p_only": True},
+        )
+        # 点击 720p 前 pending 已原子转移，保留原 HD 尝试与原基线
+        self.assertEqual(len(pending_at_720_click), 1)
+        self.assertTrue(pending_at_720_click[0]["fallback_attempted"])
+        self.assertEqual(pending_at_720_click[0]["download_option"]["code"], "720p_original")
+        self.assertEqual(pending_at_720_click[0]["fallback_from_hd"]["download_option"]["code"], "1080p_credits")
+        self.assertEqual(pending_at_720_click[0]["fallback_from_hd"]["fallback_balance_before"], 24065)
+
+        self.assertEqual(res.state, "succeeded")
+        self.assertEqual(res.download_option, "720p_original")
+        self.assertEqual(res.download_balance_before, 24070)
+        self.assertEqual(res.observed_balance_before, 24130)
+        self.assertEqual(res.observed_balance_after, 24065)
+        self.assertFalse(self.driver._pending_video_path.exists())
+        saved_meta = self.driver._load_attempt_meta(fx["req"].attempt_id)
+        self.assertEqual(saved_meta["download_facts"]["height"], 720)
+        self.assertEqual(saved_meta["hd_download_attempt"]["download_option"]["code"], "1080p_credits")
+        self.assertEqual(saved_meta["hd_fallback_outcome"], "fallback_720p_delivered")
+
+        # 2) 崩溃/重启幂等：点击 720p 后进程崩溃，重启后绝不重复点击 720p 或 1080p；720p 落盘后直接收口。
+        fx_crash = self._seed_stalled_beijing_hd_attempt("crash", age_s=400.0, legacy_no_started_at=False)
+        self.driver._download_timeout_s = 0.0
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_crash["detail_menu"]),
+            mock.patch.object(self.driver, "_snapshot", return_value=fx_crash["detail_menu"]),
+            mock.patch.object(self.driver, "_click_control") as click_first,
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            with self.assertRaises(UiDriverError) as err1:
+                self.driver.query(fx_crash["req"])
+        self.assertEqual(err1.exception.code, "MEDIA_UNAVAILABLE")
+        click_first.assert_called_once()
+        self.assertEqual(click_first.call_args[0][0]["name"], "720p 原始尺寸")
+
+        restarted = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state",
+            media_root=self.root / "media",
+            home_override=str(self.root),
+            download_timeout_s=0.35,
+        )
+        with (
+            mock.patch.object(restarted, "_navigate_to_channel", return_value=fx_crash["detail_menu"]),
+            mock.patch.object(restarted, "_snapshot", return_value=fx_crash["detail_menu"]),
+            mock.patch.object(restarted, "_click_control") as click_retry,
+            mock.patch.object(restarted, "_press_key"),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            with self.assertRaises(UiDriverError) as err2:
+                restarted.query(fx_crash["req"])
+        self.assertEqual(err2.exception.code, "MEDIA_UNAVAILABLE")
+        click_retry.assert_not_called()
+
+        # 720p 文件稍后落盘 -> 重启实例零点击收口，诚实报 720p_original
+        _write_mp4(restarted._browser_downloads_dir / "crash_720p.mp4", 15, height=720)
+        with (
+            mock.patch.object(restarted, "_navigate_to_channel", return_value=fx_crash["detail_closed"]),
+            mock.patch.object(restarted, "_click_control") as click_done,
+            mock.patch.object(restarted, "_return_from_asset_detail_to_project_grid", return_value=fx_crash["grid_after"]),
+            mock.patch.object(restarted, "_read_balance_from_account_panel", return_value=(24065, fx_crash["grid_after"])),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_crash = restarted.query(fx_crash["req"])
+        click_done.assert_not_called()
+        self.assertEqual((res_crash.state, res_crash.download_option, res_crash.download_balance_before), ("succeeded", "720p_original", 24070))
+
+        # 3) AT-SPI 明确未执行点击（MEDIA_UNAVAILABLE）时安全回滚 pending 与 hd_fallback_attempted，不丢原单追踪
+        fx_rb = self._seed_stalled_beijing_hd_attempt("rollback", age_s=400.0, legacy_no_started_at=False)
+        self.driver._download_timeout_s = 0.35
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_rb["detail_menu"]),
+            mock.patch.object(self.driver, "_snapshot", return_value=fx_rb["detail_menu"]),
+            mock.patch.object(self.driver, "_click_control", side_effect=UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            with self.assertRaises(UiDriverError) as err_rb:
+                self.driver.query(fx_rb["req"])
+        self.assertEqual(err_rb.exception.code, "MEDIA_UNAVAILABLE")
+        rb_pending = json.loads(self.driver._pending_video_path.read_text(encoding="utf-8"))
+        self.assertNotIn("fallback_attempted", rb_pending)
+        self.assertEqual(rb_pending["download_option"]["code"], "1080p_credits")
+        self.assertNotIn("hd_fallback_attempted", self.driver._load_attempt_meta(fx_rb["req"].attempt_id))
+
+        # 4) 迟到 1080p（超 5 分钟后但在兜底前到达）直接认领 1080p，零兜底点击
+        fx_late = self._seed_stalled_beijing_hd_attempt("latehd", age_s=720.0, legacy_no_started_at=True)
+        _write_mp4(self.driver._browser_downloads_dir / "late_1080p.mp4", 15, height=1080)
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_late["detail_closed"]),
+            mock.patch.object(self.driver, "_click_control") as click_late,
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=fx_late["grid_after"]),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(24065, fx_late["grid_after"])),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_late = self.driver.query(fx_late["req"])
+        click_late.assert_not_called()
+        self.assertEqual((res_late.state, res_late.download_option), ("succeeded", "1080p_credits"))
+        self.assertEqual(self.driver._load_attempt_meta(fx_late["req"].attempt_id)["download_facts"]["height"], 1080)
+
+        # 5) 兜底后若同时落盘迟到 1080p 与 720p 两文件 -> 严格 CONFLICT 防串单；若仅迟到 1080p 唯一落盘 -> 诚实报 1080p_credits
+        fx_dual = self._seed_stalled_beijing_hd_attempt("dual", age_s=400.0, legacy_no_started_at=False)
+
+        def click_drops_both(ctrl: dict, *, not_submitted: bool) -> None:
+            _write_mp4(self.driver._browser_downloads_dir / "dual_1080p.mp4", 15, height=1080)
+            _write_mp4(self.driver._browser_downloads_dir / "dual_720p.mp4", 15, height=720)
+
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_dual["detail_menu"]),
+            mock.patch.object(self.driver, "_snapshot", return_value=fx_dual["detail_menu"]),
+            mock.patch.object(self.driver, "_click_control", side_effect=click_drops_both),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            with self.assertRaises(UiDriverError) as err_dual:
+                self.driver.query(fx_dual["req"])
+        self.assertEqual(err_dual.exception.code, "CONFLICT")
+        self.assertTrue(self.driver._pending_video_path.is_file())
+        # 清掉 720p 只留唯一 1080p（模拟兜底后只有原 1080p 迟到落盘）-> 零二次点击，诚实报 1080p_credits
+        (self.driver._browser_downloads_dir / "dual_720p.mp4").unlink()
+        with (
+            mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_dual["detail_closed"]),
+            mock.patch.object(self.driver, "_click_control") as click_after_dual,
+            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=fx_dual["grid_after"]),
+            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(24065, fx_dual["grid_after"])),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_late_after_fb = self.driver.query(fx_dual["req"])
+        click_after_dual.assert_not_called()
+        self.assertEqual((res_late_after_fb.state, res_late_after_fb.download_option), ("succeeded", "1080p_credits"))
+        self.assertEqual(self.driver._load_attempt_meta(fx_dual["req"].attempt_id)["hd_fallback_outcome"], "late_hd_delivered")
+
+    def test_stalled_hd_fallback_gates_identity_baseline_wait_reload_grace_and_atspi_720p_only(self) -> None:
+        """Verify HD reload grace vs normal 720p, <5m wait, strict identity/baseline/menu rejection, and AT-SPI native_720p_only."""
+        # 1) 避免过早刷新打断在途 HD，同时不阻塞普通 720p 下载刷新
+        grace_driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "state",
+            media_root=self.root / "media",
+            home_override=str(self.root),
+            download_timeout_s=0.0,
+            hd_reload_wait_s=180.0,
+            hd_fallback_wait_s=300.0,
+        )
+        fx_wait = self._seed_stalled_beijing_hd_attempt("grace", age_s=120.0, legacy_no_started_at=False, download_stalled=True, download_reloaded=False)
+        with (
+            mock.patch.object(grace_driver, "_navigate_to_channel", return_value=fx_wait["detail_closed"]),
+            mock.patch.object(grace_driver, "_snapshot", return_value=fx_wait["detail_closed"]),
+            mock.patch.object(grace_driver, "_press_key") as press_hd_early,
+            mock.patch.object(grace_driver, "_click_control") as click_hd_early,
+        ):
+            with self.assertRaises(UiDriverError):
+                grace_driver.query(fx_wait["req"])
+        press_hd_early.assert_not_called()
+        click_hd_early.assert_not_called()
+
+        # 普通 720p 下载不受 HD 180s 保护期阻塞，仍按原机制及时刷新一次
+        p720 = json.loads(grace_driver._pending_video_path.read_text(encoding="utf-8"))
+        p720["name"] = "720p 原始尺寸"
+        p720["download_option"] = {"name": "720p 原始尺寸", "tier": "720p", "pricing": "native_original", "code": "720p_original"}
+        grace_driver._save_private_json(grace_driver._pending_video_path, p720)
+        with (
+            mock.patch.object(grace_driver, "_navigate_to_channel", return_value=fx_wait["detail_closed"]),
+            mock.patch.object(grace_driver, "_snapshot", return_value=fx_wait["detail_closed"]),
+            mock.patch.object(grace_driver, "_press_key") as press_720,
+            mock.patch.object(grace_driver, "_click_control") as click_720,
+        ):
+            with self.assertRaises(UiDriverError):
+                grace_driver.query(fx_wait["req"])
+        press_720.assert_called_once_with("ctrl+r", not_submitted=False)
+        click_720.assert_not_called()
+
+        # 超过 180s 但未满 300s 的 HD：仍在高清重塑文案时禁止刷新；空闲后允许刷新一次但仍不提前兜底
+        fx_mid = self._seed_stalled_beijing_hd_attempt("mid", age_s=200.0, legacy_no_started_at=False, download_stalled=True, download_reloaded=False)
+        busy_snap = {**fx_mid["detail_closed"], "texts": ["正在高清重塑…"]}
+        with (
+            mock.patch.object(grace_driver, "_navigate_to_channel", return_value=busy_snap),
+            mock.patch.object(grace_driver, "_snapshot", return_value=busy_snap),
+            mock.patch.object(grace_driver, "_press_key") as press_busy,
+            mock.patch.object(grace_driver, "_click_control") as click_busy,
+        ):
+            with self.assertRaises(UiDriverError):
+                grace_driver.query(fx_mid["req"])
+        press_busy.assert_not_called()
+        click_busy.assert_not_called()
+
+        with (
+            mock.patch.object(grace_driver, "_navigate_to_channel", return_value=fx_mid["detail_closed"]),
+            mock.patch.object(grace_driver, "_snapshot", return_value=fx_mid["detail_closed"]),
+            mock.patch.object(grace_driver, "_press_key") as press_idle,
+            mock.patch.object(grace_driver, "_click_control") as click_idle,
+        ):
+            with self.assertRaises(UiDriverError):
+                grace_driver.query(fx_mid["req"])
+        press_idle.assert_called_once_with("ctrl+r", not_submitted=False)
+        click_idle.assert_not_called()
+
+        # 2) 超 5 分钟后的严校验负例矩阵：身份不清/活跃重塑/草稿/部分文件/基线变动/无免单 720p -> 零点击、保持 unknown/MEDIA_UNAVAILABLE
+        fx_neg = self._seed_stalled_beijing_hd_attempt("neg", age_s=420.0, legacy_no_started_at=False)
+        neg_snaps = {
+            "wrong_asset": {**fx_neg["detail_menu"], "address_url": f"https://flow.google.com/project/proj_neg/edit/other_asset"},
+            "wrong_history": {**fx_neg["detail_menu"], "history_texts": ["Unrelated shot prompt"]},
+            "wrong_duration": {**fx_neg["detail_menu"], "video_duration_seconds": 8},
+            "active_upscaling": {**fx_neg["detail_menu"], "texts": ["正在高清重塑…"]},
+            "focused_editable": {
+                **fx_neg["detail_menu"],
+                "controls": [
+                    *fx_neg["detail_menu"]["controls"],
+                    {"index": 20, "role": "entry", "name": "prompt", "text": "", "states": ["focused", "editable"]},
+                ],
+            },
+            "unsaved_draft": {
+                **fx_neg["detail_menu"],
+                "controls": [
+                    *fx_neg["detail_menu"]["controls"],
+                    {"index": 21, "role": "entry", "name": "prompt", "text": "未发送草稿", "states": ["multi line", "editable"]},
+                ],
+            },
+            "paid_options_only_no_720p": {
+                **fx_neg["detail_menu"],
+                "controls": [
+                    fx_neg["back_btn"],
+                    _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11),
+                    _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12),
+                ],
+            },
+            "paid_720p_refused": {
+                **fx_neg["detail_menu"],
+                "controls": [
+                    fx_neg["back_btn"],
+                    _menu_item("720p 原始尺寸 · 消耗 1 个点数", index=10),
+                    _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11),
+                ],
+            },
+        }
+        for label, bad_snap in neg_snaps.items():
+            with self.subTest(neg_fallback=label):
+                with (
+                    mock.patch.object(grace_driver, "_navigate_to_channel", return_value=fx_neg["detail_closed"]),
+                    mock.patch.object(grace_driver, "_snapshot", return_value=bad_snap),
+                    mock.patch.object(grace_driver, "_click_control") as click_bad,
+                ):
+                    with self.assertRaises(UiDriverError) as err_bad:
+                        grace_driver.query(fx_neg["req"])
+                self.assertEqual(err_bad.exception.code, "MEDIA_UNAVAILABLE")
+                click_bad.assert_not_called()
+                self.assertNotIn("hd_fallback_attempted", grace_driver._load_attempt_meta(fx_neg["req"].attempt_id))
+
+        # 存在 .crdownload 部分文件或基线新增无关文件 -> 严禁触发 720p 兜底
+        part_file = grace_driver._browser_downloads_dir / "in_flight.mp4.crdownload"
+        part_file.write_bytes(b"partial")
+        try:
+            with (
+                mock.patch.object(grace_driver, "_navigate_to_channel", return_value=fx_neg["detail_menu"]),
+                mock.patch.object(grace_driver, "_snapshot", return_value=fx_neg["detail_menu"]),
+                mock.patch.object(grace_driver, "_click_control") as click_part,
+            ):
+                with self.assertRaises(UiDriverError):
+                    grace_driver.query(fx_neg["req"])
+            click_part.assert_not_called()
+        finally:
+            part_file.unlink(missing_ok=True)
+
+        extra_file = grace_driver._browser_downloads_dir / "unrelated.txt"
+        extra_file.write_text("other", encoding="utf-8")
+        try:
+            with (
+                mock.patch.object(grace_driver, "_navigate_to_channel", return_value=fx_neg["detail_menu"]),
+                mock.patch.object(grace_driver, "_snapshot", return_value=fx_neg["detail_menu"]),
+                mock.patch.object(grace_driver, "_click_control") as click_extra,
+            ):
+                with self.assertRaises(UiDriverError):
+                    grace_driver.query(fx_neg["req"])
+            click_extra.assert_not_called()
+        finally:
+            extra_file.unlink(missing_ok=True)
+
+        # 其他任务绝不能借用或触发当前 pending 的兜底
+        other_req = UiQueryRequest(
+            attempt_id="other-shot",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15},
+            task_id="tile-other-1",
+            output_dir=self.driver._media_root / "other-shot" / "raw",
+            meta={},
+            prompt="Other shot",
+        )
+        with self.assertRaises(UiDriverError) as err_other:
+            grace_driver._pending_video_download(other_req.attempt_id, fx_neg["editor"])
+        self.assertEqual((err_other.exception.code, err_other.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+
+        # 3) _video_download_options(native_720p_only=True) 与真实编译的 _ATSPI_HELPER_SCRIPT 现场复核
+        free_1080_menu = [
+            _menu_item("720p 原始尺寸", index=10),
+            _menu_item("1080p 已高清重塑", index=11, description="免费"),
+            _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12),
+        ]
+        only_720, pend_hd = ui._video_download_options(free_1080_menu, duration_seconds=15, native_720p_only=True)
+        self.assertFalse(pend_hd)
+        self.assertIsNotNone(only_720)
+        self.assertEqual((only_720["name"], only_720["download_option"]), ("720p 原始尺寸", "720p_original"))
+
+        addr = f"https://{fx_neg['editor']}"
+        harness = _FakeAtspiHarness(
+            address_url=addr,
+            duration_str="00:15:00",
+            balance_text="24,065 个 Google Flow 点数",
+            menu_items=[],
+        )
+        harness._menu_items = [
+            harness._make_node("menu item", "720p 原始尺寸", text="720p 原始尺寸", states=["enabled", "focusable", "sensitive", "showing", "visible"]),
+            harness._make_node("menu item", "1080p 已高清重塑 · 消耗 5 个点数", text="1080p 已高清重塑 · 消耗 5 个点数", states=["enabled", "focusable", "sensitive", "showing", "visible"]),
+            harness._make_node("menu item", "4K 已高清重塑 · 消耗 75 个点数", text="4K 已高清重塑 · 消耗 75 个点数", states=["enabled", "focusable", "sensitive", "showing", "visible"]),
+        ]
+        harness._build_tree()
+        _, snap_h = harness.run("snapshot")
+        idx_720 = next(c["index"] for c in snap_h["controls"] if c.get("name") == "720p 原始尺寸")
+        idx_1080 = next(c["index"] for c in snap_h["controls"] if "1080p" in c.get("name", ""))
+
+        # 篡改策略（同时带 hd_max_credits 或指向 1080p）必须被 AT-SPI 现场拒绝
+        for bad_idx, bad_name, bad_pol in (
+            (idx_1080, "1080p 已高清重塑 · 消耗 5 个点数", {"duration_seconds": 15, "download_option": "720p_original", "native_720p_only": True}),
+            (idx_720, "720p 原始尺寸", {"duration_seconds": 15, "hd_max_credits": 5, "download_option": "720p_original", "native_720p_only": True}),
+            (idx_720, "720p 原始尺寸", {"duration_seconds": 15, "download_option": "1080p_credits", "native_720p_only": True}),
+        ):
+            _, r_bad = harness.run("act", str(bad_idx), "click", "menu item", bad_name, fx_neg["editor"], "15", json.dumps(bad_pol, ensure_ascii=False))
+            self.assertEqual((r_bad["do_action"], r_bad["action_attempted"]), (False, False))
+
+        ok_pol = json.dumps({"duration_seconds": 15, "download_option": "720p_original", "native_720p_only": True}, ensure_ascii=False)
+        _, r_ok = harness.run("act", str(idx_720), "click", "menu item", "720p 原始尺寸", fx_neg["editor"], "15", ok_pol)
+        self.assertTrue(r_ok["do_action"])
+        self.assertEqual(harness.action_log, [("click", "720p 原始尺寸")])
+
+        # 即使菜单里同屏存在免费的 1080p，native_720p_only=True 仍只在 AT-SPI 现场点击 720p 原片
+        harness.action_log.clear()
+        harness._menu_items[1] = harness._make_node(
+            "menu item", "1080p 已高清重塑", text="1080p 已高清重塑", description="免费",
+            states=["enabled", "focusable", "sensitive", "showing", "visible"],
+        )
+        harness._build_tree()
+        _, r_ok_free_sibling = harness.run("act", str(idx_720), "click", "menu item", "720p 原始尺寸", fx_neg["editor"], "15", ok_pol)
+        self.assertTrue(r_ok_free_sibling["do_action"])
+        self.assertEqual(harness.action_log, [("click", "720p 原始尺寸")])
 
 
 if __name__ == "__main__":

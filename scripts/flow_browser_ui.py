@@ -627,6 +627,28 @@ def _split_label_and_proof(raw: str, labels: tuple[str, ...]) -> tuple[str | Non
     return None, None
 
 
+FLOW_VIDEO_HD_RELOAD_WAIT_S = 180.0
+FLOW_VIDEO_HD_FALLBACK_WAIT_S = 300.0
+_VIDEO_DOWNLOAD_ACTIVE_TEXT_RE = re.compile(
+    r"正在下载|下载中|downloading|正在高清重塑|高清重塑中|正在重塑|高清处理中|准备下载|upscaling|enhancing|preparing",
+    re.IGNORECASE,
+)
+
+
+def _is_pending_hd_download(pending: Mapping[str, Any] | None) -> bool:
+    if not isinstance(pending, Mapping):
+        return False
+    pending_opt = pending.get("download_option")
+    if isinstance(pending_opt, Mapping):
+        if pending_opt.get("tier") == "1080p":
+            return True
+        if pending_opt.get("code") in ("1080p_credits", "1080p_free", "1080p_zero_credits", "1080p_included"):
+            return True
+        if pending_opt.get("tier") == "720p" or pending_opt.get("code") == "720p_original":
+            return False
+    return str(pending.get("name", "")).strip().casefold().startswith("1080p")
+
+
 def _video_download_options(
     controls: list[dict],
     *,
@@ -634,10 +656,12 @@ def _video_download_options(
     model_id: str | None = None,
     duration_seconds: int | None = None,
     available_balance: int | float | None = None,
+    native_720p_only: bool = False,
 ) -> tuple[dict | None, bool]:
     # 只查当前选项自己的完整说明和子树。4K 兄弟项的费用不属于 1080p 或原片；
     # 免费/0点/已含 1080p 始终优先；显式授权 hd_max_credits 时按“页面明确正价优先于估算”与可见余额放行 1080p_credits；
-    # 货币/购买/冲突/不明子树/超预算/超余额或未授权均跳过并安全回退原生 720p。
+    # 货币/购买/冲突/不明子树/超预算/超余额或未授权均跳过并安全回退原生 720p；
+    # native_720p_only=True 专用于高清长时间无回传后的一次性免单原片兜底，绝不触碰任何 1080p/4K/收费项。
     duration_hd_cap = (
         _FLOW_VIDEO_HD_MAX_CREDITS_BY_DURATION.get(duration_seconds)
         if isinstance(duration_seconds, int) and not isinstance(duration_seconds, bool)
@@ -646,7 +670,8 @@ def _video_download_options(
     hd_budget = (
         hd_max_credits
         if (
-            duration_hd_cap is not None
+            not native_720p_only
+            and duration_hd_cap is not None
             and isinstance(hd_max_credits, int)
             and not isinstance(hd_max_credits, bool)
             and 0 <= hd_max_credits <= duration_hd_cap
@@ -664,6 +689,8 @@ def _video_download_options(
     items = [c for c in controls if c.get("role") == "menu item" and c.get("in_menu") and not c.get("in_grid")]
     pending_hd = False
     for size, labels in _VIDEO_DOWNLOAD_OPTIONS:
+        if native_720p_only and size != "720p":
+            continue
         matching = [c for c in items if c.get("name", "").strip().casefold().startswith(size)]
         if len(matching) != 1:
             continue
@@ -2014,6 +2041,7 @@ def main():
                     "available_balance",
                     "download_option",
                     "expected_credits",
+                    "native_720p_only",
                 }
                 if not isinstance(raw_policy, dict) or not set(raw_policy.keys()).issubset(allowed_keys):
                     policy_valid = False
@@ -2073,6 +2101,15 @@ def main():
                             policy_valid = False
                         else:
                             expected_credits = raw_exp
+                    raw_720_only = raw_policy.get("native_720p_only")
+                    if raw_720_only is not None:
+                        if not isinstance(raw_720_only, bool):
+                            policy_valid = False
+                        elif raw_720_only:
+                            if "hd_max_credits" in raw_policy or expected_option != "720p_original" or expected_credits is not None:
+                                policy_valid = False
+                            else:
+                                hd_policy["native_720p_only"] = True
             if policy_valid:
                 live_bal = _extract_live_balance(page.get("texts", ()))
                 if live_bal is not None:
@@ -4181,6 +4218,8 @@ class OfficialFlowUiDriver:
         download_timeout_s: float = 60.0,
         atspi_timeout_s: float = 20.0,
         probe_timeout_s: float = FLOW_FFPROBE_TIMEOUT_S,
+        hd_reload_wait_s: float | None = None,
+        hd_fallback_wait_s: float = FLOW_VIDEO_HD_FALLBACK_WAIT_S,
     ) -> None:
         self._home = resolve_home(home_override)
         self._profile = profile
@@ -4200,6 +4239,13 @@ class OfficialFlowUiDriver:
         self._download_timeout_s = download_timeout_s
         self._atspi_timeout_s = atspi_timeout_s
         self._probe_timeout_s = probe_timeout_s
+        # 高清重塑准备时间长于普通 720p，避免首轮/次轮超时即刷新打断在途重塑；普通 720p 与 0s 单元测试不受阻塞。
+        self._hd_reload_wait_s = (
+            min(FLOW_VIDEO_HD_RELOAD_WAIT_S, max(0.0, download_timeout_s * 3.0))
+            if hd_reload_wait_s is None
+            else max(0.0, float(hd_reload_wait_s))
+        )
+        self._hd_fallback_wait_s = max(0.0, float(hd_fallback_wait_s))
         self._cached_chrome_pid: int | None = None
 
     def _channel_url(self, channel: str) -> str:
@@ -6919,14 +6965,35 @@ class OfficialFlowUiDriver:
             if isinstance(pending_bal, (int, float)) and not isinstance(pending_bal, bool) and math.isfinite(pending_bal) and pending_bal >= 0
             else None
         )
+        fallback_from_hd = pending.get("fallback_from_hd")
+        if isinstance(fallback_from_hd, Mapping):
+            # 曾触发过一次免单 720p 兜底：按实际交付尺寸诚实登记 downloadOption，同时保留原 HD 尝试与观测余额，绝不谎报 1080p。
+            measured_short_edge = min(int(facts["width"]), int(facts["height"]))
+            hd_opt = fallback_from_hd.get("download_option")
+            if measured_short_edge >= 1080 and isinstance(hd_opt, Mapping) and isinstance(hd_opt.get("name"), str):
+                hd_code = hd_opt.get("code")
+                final_opt_code = hd_code if isinstance(hd_code, str) and hd_code in VALID_VIDEO_DOWNLOAD_OPTIONS else None
+                final_opt_record: dict[str, Any] = dict(hd_opt)
+                final_opt_record["code"] = final_opt_code
+                meta["hd_fallback_outcome"] = "late_hd_delivered"
+            else:
+                final_opt_record = opt_record
+                final_opt_code = opt_code
+                meta["hd_fallback_outcome"] = "fallback_720p_delivered"
+            meta["hd_fallback_attempted"] = True
+            if meta.get("hd_download_attempt") is None:
+                meta["hd_download_attempt"] = dict(fallback_from_hd)
+        else:
+            final_opt_record = meta.get("download_option") or opt_record
+            final_opt_code = meta.get("download_option_code") or opt_code
         meta.update(
             staged_media_path=str(staged),
             content_type=content_type,
             downloaded_tile_ids=downloaded,
             download_sha256=facts["sha256"],
             download_facts={k: facts[k] for k in ("width", "height", "duration_ms")},
-            download_option=meta.get("download_option") or opt_record,
-            download_option_code=meta.get("download_option_code") or opt_code,
+            download_option=final_opt_record,
+            download_option_code=final_opt_code,
             download_balance_before=(
                 meta["download_balance_before"]
                 if meta.get("download_balance_before") is not None
@@ -7101,8 +7168,36 @@ class OfficialFlowUiDriver:
             raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
         return pending
 
+    def _pending_started_at(
+        self, pending: Mapping[str, Any] | None, meta: Mapping[str, Any] | None = None,
+    ) -> float | None:
+        for candidate in (
+            pending.get("started_at") if isinstance(pending, Mapping) else None,
+            meta.get("download_started_at") if isinstance(meta, Mapping) else None,
+        ):
+            if (
+                isinstance(candidate, (int, float))
+                and not isinstance(candidate, bool)
+                and math.isfinite(candidate)
+                and candidate > 0
+            ):
+                return float(candidate)
+        try:
+            st = self._pending_video_path.lstat()
+        except OSError:
+            return None
+        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and math.isfinite(st.st_mtime) and st.st_mtime > 0:
+            return float(st.st_mtime)
+        return None
+
     def _recover_stalled_video_download(
-        self, attempt_id: str, editor: str, prompt: str, before: Mapping[str, tuple[int, int, int]],
+        self,
+        attempt_id: str,
+        editor: str,
+        prompt: str,
+        before: Mapping[str, tuple[int, int, int]],
+        *,
+        pending: Mapping[str, Any] | None = None,
     ) -> None:
         meta = self._load_attempt_meta(attempt_id)
         if not meta or not meta.get("submitted") or meta.get("staged_media_path") or meta.get("download_reloaded"):
@@ -7114,6 +7209,16 @@ class OfficialFlowUiDriver:
         if not meta.get("download_stalled"):
             self._save_attempt_meta(attempt_id, {**meta, "download_stalled": True})
             return
+
+        active_pending = pending if pending is not None else self._read_pending_video_download()
+        if (
+            _is_pending_hd_download(active_pending)
+            and not (isinstance(active_pending, Mapping) and active_pending.get("fallback_attempted"))
+            and self._hd_reload_wait_s > 0
+        ):
+            started_at = self._pending_started_at(active_pending, meta)
+            if started_at is None or (time.time() - started_at) < self._hd_reload_wait_s:
+                return
 
         # 多次等待超时才刷新一次原详情页，仍须核验原成品和任务时长。
         snap = self._snapshot(not_submitted=False)
@@ -7127,12 +7232,247 @@ class OfficialFlowUiDriver:
                 return
             if "multi line" in states and str(ctrl.get("text", "")).strip(" \n\t\ufffc\u200b"):
                 return
-        if any(re.search("正在下载|下载中|downloading", t, re.I) for t in snap.get("texts", []) if isinstance(t, str)):
+        if any(_VIDEO_DOWNLOAD_ACTIVE_TEXT_RE.search(t) for t in snap.get("texts", []) if isinstance(t, str)):
             return
         if self._snapshot_browser_downloads() != before:
             return
         self._save_attempt_meta(attempt_id, {**meta, "download_reloaded": True})
         self._press_key("ctrl+r", not_submitted=False)
+
+    def _can_consider_hd_fallback(
+        self,
+        pending: Mapping[str, Any] | None,
+        meta: Mapping[str, Any] | None,
+        before: Mapping[str, tuple[int, int, int]],
+        output_dir: pathlib.Path,
+    ) -> bool:
+        if not pending or not meta or self._hd_fallback_wait_s <= 0:
+            return False
+        if not _is_pending_hd_download(pending):
+            return False
+        if (
+            pending.get("fallback_attempted") is True
+            or "fallback_from_hd" in pending
+            or pending.get("capture_sha256") is not None
+            or meta.get("hd_fallback_attempted") is True
+            or meta.get("hd_download_attempt") is not None
+            or meta.get("staged_media_path") is not None
+        ):
+            return False
+        if any(name.endswith((".crdownload", ".part", ".tmp")) for name in before):
+            return False
+        if self._video_stage_candidate(output_dir) is not None:
+            return False
+        started_at = self._pending_started_at(pending, meta)
+        if started_at is None:
+            return False
+        return (time.time() - started_at) >= self._hd_fallback_wait_s
+
+    def _try_fallback_stalled_hd_to_720p(
+        self,
+        *,
+        attempt_id: str,
+        editor: str,
+        verified_prompt: str,
+        pending: dict[str, Any],
+        before: Mapping[str, tuple[int, int, int]],
+        output_dir: pathlib.Path,
+        editor_meta: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """高清长时间无回传且无任何部分/新增文件时，在严格身份核验下仅一次免单兜底下载原生 720p。"""
+        meta = self._load_attempt_meta(attempt_id)
+        if not self._can_consider_hd_fallback(pending, meta, before, output_dir) or meta is None:
+            return None
+        project, asset = meta.get("project_id"), meta.get("verified_asset_id")
+        verified_tile = meta.get("verified_tile_id")
+        expected_tile = meta.get("expected_tile_id", meta.get("task_id"))
+        task_id = meta.get("task_id")
+        pre_cards = meta.get("pre_click_card_ids")
+        duration = meta.get("duration_seconds", 8)
+        if (
+            meta.get("submitted") is not True
+            or meta.get("attempt_id", attempt_id) != attempt_id
+            or meta.get("channel", "flow_video") != "flow_video"
+            or meta.get("is_grid_tile") is False
+            or not isinstance(project, str) or not project
+            or not isinstance(asset, str) or not asset
+            or editor != f"flow.google.com/project/{project}/edit/{asset}"
+            or pending.get("editor") != editor
+            or not isinstance(verified_tile, str) or not OPAQUE_ID_RE.fullmatch(verified_tile)
+            or verified_tile in (meta.get("downloaded_tile_ids") or ())
+            or task_id not in (expected_tile, verified_tile)
+            or not isinstance(expected_tile, str) or not _GRID_TILE_ID.fullmatch(expected_tile) or not expected_tile.endswith("-1")
+            or meta.get("pre_click_cards_observed") is not True
+            or not isinstance(pre_cards, list)
+            or any(
+                not isinstance(cid, str) or not OPAQUE_ID_RE.fullmatch(cid)
+                or cid.startswith(expected_tile[:-1]) or cid == verified_tile
+                for cid in pre_cards
+            )
+            or not verified_prompt.strip()
+            or not _video_receipt_matches(meta, verified_prompt)
+            or duration not in (8, 15)
+        ):
+            return None
+        if self._snapshot_browser_downloads() != before:
+            return None
+
+        snap = self._snapshot(not_submitted=False)
+        check_auth_and_region_gates(snap, not_submitted=False)
+
+        def _page_safe_for_fallback(page: Mapping[str, Any]) -> bool:
+            if _project_route(page) != (project, asset):
+                return False
+            if not _editor_duration_matches(page, duration) or not _editor_history_matches(page, verified_prompt):
+                return False
+            if any(_VIDEO_DOWNLOAD_ACTIVE_TEXT_RE.search(t) for t in page.get("texts", []) if isinstance(t, str)):
+                return False
+            for ctrl in page.get("controls", []):
+                states = set(ctrl.get("states", []))
+                if {"focused", "editable"} <= states:
+                    return False
+                if "multi line" in states and str(ctrl.get("text", "")).strip(" \n\t\ufffc\u200b"):
+                    return False
+            return True
+
+        if not _page_safe_for_fallback(snap):
+            return None
+
+        def _valid_bal(val: Any) -> int | float | None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return None
+            return val if math.isfinite(val) and val >= 0 else None
+
+        fallback_bal = _valid_bal(_extract_observed_balance(snap))
+
+        if not any(c.get("in_menu") for c in snap.get("controls", [])):
+            dl_matches = [
+                ctrl for ctrl in snap.get("controls", [])
+                if not ctrl.get("in_grid")
+                and ctrl.get("role") in ("button", "push button")
+                and str(ctrl.get("name", "")).casefold() in ("下载媒体内容", "download media")
+                and {"enabled", "sensitive"} <= set(ctrl.get("states", ()))
+            ]
+            if len(dl_matches) != 1 or self._snapshot_browser_downloads() != before:
+                return None
+            self._click_control({**dl_matches[0], "verified_editor": editor}, not_submitted=False)
+            snap = self._snapshot(not_submitted=False)
+            check_auth_and_region_gates(snap, not_submitted=False)
+            if not any(c.get("in_menu") for c in snap.get("controls", [])):
+                time.sleep(0.25)
+                snap = self._snapshot(not_submitted=False)
+                check_auth_and_region_gates(snap, not_submitted=False)
+            if not _page_safe_for_fallback(snap) or self._snapshot_browser_downloads() != before:
+                return None
+            fresh_bal = _valid_bal(_extract_observed_balance(snap))
+            if fresh_bal is not None:
+                fallback_bal = fresh_bal
+
+        choice, _ = _video_download_options(
+            snap.get("controls", []),
+            duration_seconds=duration,
+            native_720p_only=True,
+        )
+        if not choice or choice.get("download_option") != "720p_original" or choice.get("download_pricing") != "native_original":
+            return None
+        if self._snapshot_browser_downloads() != before or self._video_stage_candidate(output_dir) is not None:
+            return None
+
+        started_at = self._pending_started_at(pending, meta)
+        fallback_now = time.time()
+        hd_attempt: dict[str, Any] = {
+            "name": str(pending.get("name", "")),
+            "download_option": pending.get("download_option"),
+            "download_balance_before": pending.get("download_balance_before"),
+            "started_at": started_at,
+            "fallback_at": fallback_now,
+            "fallback_balance_before": fallback_bal,
+        }
+        fallback_opt_record: dict[str, Any] = {
+            "name": str(choice["name"]),
+            "tier": "720p",
+            "pricing": "native_original",
+            "code": "720p_original",
+        }
+        original_pending = dict(pending)
+        original_meta_snapshot = dict(meta)
+        next_pending: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "editor": editor,
+            "name": str(choice["name"]),
+            "download_option": fallback_opt_record,
+            "download_balance_before": pending.get("download_balance_before"),
+            "started_at": fallback_now,
+            "before": pending["before"],
+            "capture_sha256": None,
+            "fallback_from_hd": hd_attempt,
+            "fallback_attempted": True,
+        }
+        fallback_choice: dict[str, Any] = {
+            **choice,
+            "verified_editor": editor,
+            "duration_seconds": duration,
+            "hd_download_policy": {
+                "duration_seconds": duration,
+                "download_option": "720p_original",
+                "native_720p_only": True,
+            },
+        }
+        # 点击前先原子登记单次兜底标记并转移 pending，确保崩溃/重启后绝不重复点击 720p 或再次点击收费高清。
+        meta["hd_fallback_attempted"] = True
+        meta["hd_download_attempt"] = hd_attempt
+        meta["hd_fallback_started_at"] = fallback_now
+        self._save_attempt_meta(attempt_id, meta)
+        if editor_meta is not None:
+            editor_meta.update(meta)
+        self._save_private_json(self._pending_video_path, next_pending)
+        try:
+            self._click_control(fallback_choice, not_submitted=False)
+        except UiDriverError as err:
+            if err.code == "MEDIA_UNAVAILABLE":
+                # 桥接器明确未执行 doAction：安全还原原 pending 与兜底标记，不丢原单跟踪。
+                self._save_private_json(self._pending_video_path, original_pending)
+                self._save_attempt_meta(attempt_id, original_meta_snapshot)
+                if editor_meta is not None:
+                    editor_meta.clear()
+                    editor_meta.update(original_meta_snapshot)
+                return None
+            raise
+        return next_pending
+
+    def _wait_for_browser_download(
+        self,
+        *,
+        before: Mapping[str, tuple[int, int, int]],
+        editor: str | None,
+        allowed_exts: tuple[str, ...],
+    ) -> pathlib.Path | None:
+        deadline = time.monotonic() + self._download_timeout_s
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            after = self._snapshot_browser_downloads()
+            if editor and any(name.endswith((".crdownload", ".part", ".tmp")) for name in after):
+                continue
+            # 只考察本次点击之后新增或重写的非临时文件
+            changed: list[pathlib.Path] = []
+            for fname, sig in after.items():
+                if fname.startswith(".") or fname.endswith((".crdownload", ".part", ".tmp")):
+                    continue
+                if pathlib.Path(fname).suffix.lower() not in allowed_exts:
+                    continue
+                if fname not in before or before[fname] != sig:
+                    changed.append(self._browser_downloads_dir / fname)
+            if len(changed) > 1:
+                raise UiDriverError("CONFLICT", not_submitted=False)
+            if len(changed) == 1:
+                cand = changed[0]
+                s1 = cand.stat().st_size
+                time.sleep(0.15)
+                if cand.is_file():
+                    s2 = cand.stat().st_size
+                    if s1 > 0 and s1 == s2 and (not editor or self._snapshot_browser_downloads() == after):
+                        return cand
+        return None
 
     def _download_bound_card_to_output_dir(
         self,
@@ -7165,7 +7505,16 @@ class OfficialFlowUiDriver:
         os.chmod(output_dir, 0o700)
         before = self._snapshot_browser_downloads()
         if pending:
-            before = {name: tuple(sig) for name, sig in pending["before"].items()}
+            raw_before = pending["before"]
+            if any(
+                not isinstance(name, str)
+                or not isinstance(sig, (list, tuple))
+                or len(sig) != 3
+                or any(isinstance(x, bool) or not isinstance(x, int) for x in sig)
+                for name, sig in raw_before.items()
+            ):
+                raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+            before = {name: tuple(sig) for name, sig in raw_before.items()}
         else:
             if editor:
                 if chosen.get("resume") or any(name.endswith((".crdownload", ".part", ".tmp")) for name in before):
@@ -7194,6 +7543,7 @@ class OfficialFlowUiDriver:
                     and raw_dl_bal >= 0
                     else None
                 )
+                started_at = time.time()
                 # 账号锁只涵盖单次调用。先登记共享目录归属与实际选项/点击前余额，超时、重启或回执丢失后仍只等原下载。
                 pending = {
                     "attempt_id": attempt_id,
@@ -7201,6 +7551,7 @@ class OfficialFlowUiDriver:
                     "name": raw_opt_name,
                     "download_option": opt_record,
                     "download_balance_before": dl_bal_before,
+                    "started_at": started_at,
                     "before": before,
                     "capture_sha256": None,
                 }
@@ -7215,49 +7566,79 @@ class OfficialFlowUiDriver:
                     editor_meta["download_option"] = pending["download_option"]
                     editor_meta["download_option_code"] = pending["download_option"]["code"]
                     editor_meta["download_balance_before"] = pending["download_balance_before"]
+                    editor_meta["download_started_at"] = pending["started_at"]
                     self._save_attempt_meta(attempt_id, editor_meta)
                 raise
             if editor and editor_meta is not None:
                 editor_meta["download_option"] = pending["download_option"]
                 editor_meta["download_option_code"] = pending["download_option"]["code"]
                 editor_meta["download_balance_before"] = pending["download_balance_before"]
+                editor_meta["download_started_at"] = pending["started_at"]
                 self._save_attempt_meta(attempt_id, editor_meta)
 
         allowed_exts = ("." + chosen["format"],) if "receipt_id" in chosen or channel == "flow_music" else (".mp4", ".webm")
         captured: pathlib.Path | None = None
-        deadline = time.monotonic() + self._download_timeout_s
-        while time.monotonic() < deadline:
-            time.sleep(0.25)
-            after = self._snapshot_browser_downloads()
-            if editor and any(name.endswith((".crdownload", ".part", ".tmp")) for name in after):
-                continue
-            # 只考察本次点击之后新增或重写的非临时文件
-            changed: list[pathlib.Path] = []
-            for fname, sig in after.items():
-                if fname.startswith(".") or fname.endswith((".crdownload", ".part", ".tmp")):
-                    continue
-                if pathlib.Path(fname).suffix.lower() not in allowed_exts:
-                    continue
-                if fname not in before or before[fname] != sig:
-                    changed.append(self._browser_downloads_dir / fname)
-            if len(changed) > 1:
-                raise UiDriverError("CONFLICT", not_submitted=False)
-            if len(changed) == 1:
-                cand = changed[0]
-                s1 = cand.stat().st_size
-                time.sleep(0.15)
-                if cand.is_file():
-                    s2 = cand.stat().st_size
-                    if s1 > 0 and s1 == s2 and (not editor or self._snapshot_browser_downloads() == after):
-                        captured = cand
-                        break
+        fallback_triggered = False
+        already_past_hd_wait = (
+            channel == "flow_video"
+            and bool(editor)
+            and bool(verified_prompt)
+            and pending is not None
+            and self._can_consider_hd_fallback(pending, self._load_attempt_meta(attempt_id), before, output_dir)
+            and self._snapshot_browser_downloads() == before
+        )
+        if already_past_hd_wait and pending is not None and editor and verified_prompt:
+            # 高清挂起已超过 5 分钟且下载目录与基线完全一致：跳过无意义空等，直接核验身份并尝试单次 720p 原片兜底。
+            next_pending = self._try_fallback_stalled_hd_to_720p(
+                attempt_id=attempt_id,
+                editor=editor,
+                verified_prompt=verified_prompt,
+                pending=pending,
+                before=before,
+                output_dir=output_dir,
+                editor_meta=editor_meta,
+            )
+            if next_pending is not None:
+                pending = next_pending
+                fallback_triggered = True
+                captured = self._wait_for_browser_download(before=before, editor=editor, allowed_exts=allowed_exts)
+            else:
+                raise UiDriverError("MEDIA_UNAVAILABLE", state="unknown", not_submitted=False)
+        else:
+            captured = self._wait_for_browser_download(before=before, editor=editor, allowed_exts=allowed_exts)
 
         if captured is None or not captured.is_file():
-            if (channel == "flow_video" and chosen.get("verified_editor") and verified_prompt and captured is None
-                    and not any(name.endswith((".crdownload", ".part", ".tmp")) for name in before)
-                    and self._snapshot_browser_downloads() == before):
-                self._recover_stalled_video_download(attempt_id, chosen["verified_editor"], verified_prompt, before)
-            raise UiDriverError("MEDIA_UNAVAILABLE", not_submitted=False)
+            if (
+                not fallback_triggered
+                and channel == "flow_video"
+                and chosen.get("verified_editor")
+                and verified_prompt
+                and captured is None
+                and not any(name.endswith((".crdownload", ".part", ".tmp")) for name in before)
+                and self._snapshot_browser_downloads() == before
+            ):
+                if pending is not None and self._can_consider_hd_fallback(
+                    pending, self._load_attempt_meta(attempt_id), before, output_dir
+                ):
+                    next_pending = self._try_fallback_stalled_hd_to_720p(
+                        attempt_id=attempt_id,
+                        editor=chosen["verified_editor"],
+                        verified_prompt=verified_prompt,
+                        pending=pending,
+                        before=before,
+                        output_dir=output_dir,
+                        editor_meta=editor_meta,
+                    )
+                    if next_pending is not None:
+                        pending = next_pending
+                        fallback_triggered = True
+                        captured = self._wait_for_browser_download(before=before, editor=editor, allowed_exts=allowed_exts)
+                if captured is None and not fallback_triggered:
+                    self._recover_stalled_video_download(
+                        attempt_id, chosen["verified_editor"], verified_prompt, before, pending=pending,
+                    )
+            if captured is None or not captured.is_file():
+                raise UiDriverError("MEDIA_UNAVAILABLE", not_submitted=False)
 
         ext = captured.suffix.lower()
         content_type = _CONTENT_TYPE_BY_EXT.get((channel, ext))
