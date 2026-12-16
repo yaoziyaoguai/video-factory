@@ -5793,6 +5793,10 @@ class OfficialFlowUiDriver:
             raise UiDriverError("INVALID_INPUT", not_submitted=True)
         return self._urls[channel]
 
+    _ATTEMPT_META_FILENAME_RE = re.compile(r"^[0-9a-f]{28}\.json$")
+    _MAX_HISTORY_ATTEMPT_FILES_SCAN = 256
+    _MAX_HISTORY_ATTEMPT_FILE_BYTES = 2 * 1024 * 1024
+
     def _attempt_meta_path(self, attempt_id: str) -> pathlib.Path:
         digest = hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()[:28]
         return self._attempts_dir / f"{digest}.json"
@@ -5805,6 +5809,100 @@ class OfficialFlowUiDriver:
 
     def _save_attempt_meta(self, attempt_id: str, payload: dict[str, Any]) -> None:
         self._save_private_json(self._attempt_meta_path(attempt_id), payload)
+
+    def _historical_prior_project_card_ids(
+        self,
+        *,
+        project_id: str,
+        current_attempt_id: str,
+        current_channel: Any,
+        current_clicked_at_ns: Any,
+    ) -> set[str]:
+        """Collect `pre_click_card_ids` strictly from earlier submitted same-project/same-channel attempts."""
+        if (
+            not isinstance(project_id, str)
+            or not project_id
+            or current_channel != "flow_video"
+            or isinstance(current_clicked_at_ns, bool)
+            or not isinstance(current_clicked_at_ns, int)
+            or current_clicked_at_ns <= 0
+        ):
+            return set()
+        attempts_dir = self._attempts_dir
+        if attempts_dir.is_symlink() or not attempts_dir.is_dir():
+            return set()
+
+        self_filename = self._attempt_meta_path(current_attempt_id).name
+        entries: list[tuple[int, str, pathlib.Path]] = []
+        try:
+            with os.scandir(attempts_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == self_filename or self._ATTEMPT_META_FILENAME_RE.fullmatch(name) is None:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        print(
+                            f"[flow-browser-ui] history_meta_stat_failed file={name} exc={type(exc).__name__}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_size <= 0 or st.st_size > self._MAX_HISTORY_ATTEMPT_FILE_BYTES:
+                        print(
+                            f"[flow-browser-ui] history_meta_size_rejected file={name} size={st.st_size}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
+                    entries.append((st.st_mtime_ns, name, pathlib.Path(entry.path)))
+        except OSError as exc:
+            print(
+                f"[flow-browser-ui] history_meta_scan_failed exc={type(exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return set()
+
+        # 按修改时间倒序仅扫描最近有限条私有记录；绝不输出或读取其他任务的提示词/标题等正文。
+        entries.sort(key=lambda item: (-item[0], item[1]))
+        prior_ids: set[str] = set()
+        for _, name, path in entries[: self._MAX_HISTORY_ATTEMPT_FILES_SCAN]:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                print(
+                    f"[flow-browser-ui] history_meta_unreadable file={name} exc={type(exc).__name__}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("attempt_id") == current_attempt_id:
+                continue
+            if raw.get("channel") != "flow_video" or raw.get("project_id") != project_id:
+                continue
+            if raw.get("submitted") is not True or raw.get("pre_click_cards_observed") is not True:
+                continue
+            clicked_at = raw.get("clicked_at_ns")
+            if (
+                isinstance(clicked_at, bool)
+                or not isinstance(clicked_at, int)
+                or not (0 < clicked_at < current_clicked_at_ns)
+            ):
+                continue
+            hist_before = raw.get("pre_click_card_ids")
+            if not isinstance(hist_before, list) or not all(
+                isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in hist_before
+            ):
+                continue
+            # 仅采信历史点击前观测到的 pre_click_card_ids，绝不使用事后 verified_tile_id/task_id 等字段。
+            prior_ids.update(hist_before)
+        return prior_ids
 
     @staticmethod
     def _save_private_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
@@ -11453,21 +11551,39 @@ class OfficialFlowUiDriver:
 
         pre_download_balance = _valid_balance(_extract_observed_balance(snap))
 
-        def button(page: Mapping[str, Any], labels: tuple[str, ...]) -> dict[str, Any] | None:
-            matches = [
-                ctrl for ctrl in page["controls"] if not ctrl.get("in_grid") and ctrl["role"] in ("button", "push button")
-                and ctrl["name"].casefold() in labels and {"enabled", "sensitive"} <= set(ctrl["states"])
+        def matching_buttons(
+            page: Mapping[str, Any],
+            labels: tuple[str, ...],
+            *,
+            require_enabled: bool = True,
+        ) -> list[dict[str, Any]]:
+            return [
+                ctrl for ctrl in page["controls"]
+                if not ctrl.get("in_grid")
+                and ctrl["role"] in ("button", "push button")
+                and ctrl["name"].casefold() in labels
+                and (not require_enabled or {"enabled", "sensitive"} <= set(ctrl["states"]))
             ]
+
+        def button(page: Mapping[str, Any], labels: tuple[str, ...]) -> dict[str, Any] | None:
+            matches = matching_buttons(page, labels)
             if len(matches) != 1:
                 return None
             return {**matches[0], "verified_editor": f"flow.google.com/project/{project}/edit/{route[1]}"}
 
         # 旧版本只记录详情 ID，首次恢复时仍需从网格核实标题。
         if route[1] and (route[1] != meta.get("verified_asset_id") or not meta.get("verified_tile_id")):
-            back = button(
-                snap,
-                ("返回按钮，用于前往上一页", "完成场景编辑", "back", "go back", "finish scene editing", "done editing scene"),
-            )
+            back_labels = ("返回按钮，用于前往上一页", "back", "go back")
+            finish_labels = ("完成场景编辑", "finish scene editing", "done editing scene")
+            all_back = matching_buttons(snap, back_labels, require_enabled=False)
+            enabled_back = matching_buttons(snap, back_labels, require_enabled=True)
+            if len(all_back) == 1 and len(enabled_back) == 1:
+                back = {**enabled_back[0], "verified_editor": f"flow.google.com/project/{project}/edit/{route[1]}"}
+            elif not all_back:
+                # 仅在页面不存在任何返回控件时，才沿用唯一的“完成场景编辑”兜底，绝不因多个/禁用返回按钮误点完成。
+                back = button(snap, finish_labels)
+            else:
+                return None, snap
             if not back:
                 return None, snap
             self._click_control(back, not_submitted=False)
@@ -11497,11 +11613,30 @@ class OfficialFlowUiDriver:
                 and card.get("video_thumbnail")
                 and meta.get("verified_tile_id") in (None, card["card_id"])
             ]
+            raw_out_count = meta.get("output_count", req.parameters.get("outputCount"))
+            is_single_output = isinstance(raw_out_count, int) and not isinstance(raw_out_count, bool) and raw_out_count == 1
+            historical_prior_ids: set[str] = set()
+            if (
+                bound_id is None
+                and is_single_output
+                and ("outputCount" not in req.parameters or req.parameters.get("outputCount") == 1)
+                and meta.get("verified_tile_id") is None
+                and meta.get("verified_asset_id") is None
+                and len(candidates) > 1
+            ):
+                # 仅在未绑定单产出 x1 出现多个新视频候选时，用严格更早的同项目已提交记录的 pre_click_card_ids 排除已知旧卡，
+                # 不修改当前 pre_click_card_ids，不使用事后 verified 字段，排除后必须恰剩 1 条才继续核实完整详情。
+                historical_prior_ids = self._historical_prior_project_card_ids(
+                    project_id=project,
+                    current_attempt_id=req.attempt_id,
+                    current_channel=meta["channel"] if "channel" in meta else req.channel,
+                    current_clicked_at_ns=meta.get("clicked_at_ns"),
+                )
+                if historical_prior_ids:
+                    candidates = [card for card in candidates if card["card_id"] not in historical_prior_ids]
             if not candidates or (bound_id is None and len(candidates) != 1):
                 return None, snap
             exact_matches = [c for c in candidates if bound_id is not None and c["card_id"] == bound_id]
-            raw_out_count = meta.get("output_count", req.parameters.get("outputCount"))
-            is_single_output = isinstance(raw_out_count, int) and not isinstance(raw_out_count, bool) and raw_out_count == 1
             if len(exact_matches) == 1:
                 card = exact_matches[0]
             elif not exact_matches and len(candidates) == 1:
@@ -11516,6 +11651,7 @@ class OfficialFlowUiDriver:
             title_hash = hashlib.sha256(title.encode()).hexdigest()[:16]
             if (not title or card["card_id"] != f"tile-{title_hash}-1"
                     or any(cid.startswith(f"tile-{title_hash}-") for cid in before)
+                    or any(cid.startswith(f"tile-{title_hash}-") for cid in historical_prior_ids)
                     or sum(c["name"] == title for c in cards) != 1):
                 return None, snap
             bbox = card["bbox"]
@@ -11566,13 +11702,13 @@ class OfficialFlowUiDriver:
                 if _project_route(snap) != (project, None) or _center_covered(snap):
                     return None, snap
             self._click_bbox(bbox, not_submitted=False)
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 8.0
             while True:
                 snap = self._snapshot(not_submitted=False)
                 route = _project_route(snap)
                 if not route or route[0] != project or time.monotonic() >= deadline:
                     break
-                if route[1] and snap["history_texts"]:
+                if route[1] and snap["history_texts"] and not snap.get("doc_busy"):
                     break
                 time.sleep(0.2)
             if not route or route[0] != project or not route[1]:

@@ -4437,5 +4437,738 @@ class OfficialReferencePickerAndPromptBoxChipTests(unittest.TestCase):
         mock_click.assert_not_called()
 
 
+class FlowUnboundMultiCandidateHistoryAndBackButtonTests(unittest.TestCase):
+    """Regressions for unbound x1 same-project historical pre_click_card_ids exclusion
+    and unbound detail-page back-button priority over finish-editing fallback."""
+
+    PROJECT_ID = "proj-frame-d-hist"
+    # 605+ 字符非隐私完整提示词样本（超过 512 字符截断边界，验证详情单条完整历史精确匹配）
+    LONG_PROMPT = (
+        "Medium front-facing 16:9 shot inside a sunlit coastal design workshop during late afternoon. "
+        "The presenter stands behind a pale oak workbench wearing a tailored slate-blue linen overshirt "
+        "over a crisp cream tee, speaking steadily toward the lens with natural eye contact and clear lip motion.\n"
+        "Warm sunlight enters from tall north-east windows, casting soft highlights across brass calipers, "
+        "rolled architectural drawings, and a matte terracotta mug resting beside a linen notebook. "
+        "Camera stays locked on a tripod with subtle shallow depth of field, natural room acoustics only, "
+        "no text overlays, clean motion through the entire fifteen-second take."
+    )
+
+    def _new_driver(self, root: pathlib.Path) -> ui.OfficialFlowUiDriver:
+        return ui.OfficialFlowUiDriver(
+            state_dir=root / "state",
+            media_root=root / "media",
+            home_override=str(root),
+            download_timeout_s=0.4,
+        )
+
+    @staticmethod
+    def _tile_id(title: str, suffix: int = 1) -> str:
+        return f"tile-{hashlib.sha256(title.encode()).hexdigest()[:16]}-{suffix}"
+
+    @classmethod
+    def _grid_card(
+        cls,
+        title: str,
+        bbox: list[int],
+        *,
+        video: bool = True,
+        card_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "card_id": card_id or cls._tile_id(title),
+            "name": title,
+            "is_grid_tile": True,
+            "video_thumbnail": video,
+            "bbox": list(bbox),
+            "texts": [title],
+            "control_indices": [],
+        }
+
+    @staticmethod
+    def _btn(name: str, *, index: int, states: list[str] | None = None) -> dict[str, Any]:
+        return {
+            "index": index,
+            "role": "button",
+            "name": name,
+            "text": "",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "states": ["enabled", "sensitive", "showing", "visible"] if states is None else states,
+        }
+
+    def _build_14_to_17_fixture(
+        self,
+        *,
+        new_on_top: bool = True,
+        extra_new_video: bool = False,
+        duplicate_new_title_in_grid: bool = False,
+        new_title_prefix_in_before: bool = False,
+    ) -> dict[str, Any]:
+        """Construct the 14-old -> 17-card grid where one older video and one image
+        were seen in earlier same-project pre_click_card_ids, leaving one genuinely new video."""
+        old_14_cards = [
+            self._grid_card(f"Archive Studio Take {i:02d}", [20 + (i % 4) * 210, 420 + (i // 4) * 140, 190, 110], video=(i % 3 != 0))
+            for i in range(1, 15)
+        ]
+        old_14_ids = [c["card_id"] for c in old_14_cards]
+
+        new_title = "Sunlit Workshop Presenter Take"
+        old_video_title = "Harbor Dawn Walk"
+        old_image_title = "Linen Overshirt Reference Still"
+        second_new_title = "Second Unseen Workshop Take"
+
+        new_video_id = self._tile_id(new_title)
+        old_video_id = self._tile_id(old_video_title)
+        old_image_id = self._tile_id(old_image_title)
+
+        if new_title_prefix_in_before:
+            old_14_ids[0] = self._tile_id(new_title, suffix=2)
+            old_14_cards[0]["card_id"] = old_14_ids[0]
+
+        top_bbox = [20, 20, 200, 120]
+        lower_bbox = [20, 200, 200, 120]
+        new_video_card = self._grid_card(new_title, top_bbox if new_on_top else lower_bbox, video=True, card_id=new_video_id)
+        old_video_card = self._grid_card(old_video_title, lower_bbox if new_on_top else top_bbox, video=True, card_id=old_video_id)
+        old_image_card = self._grid_card(old_image_title, [250, 200, 200, 120], video=False, card_id=old_image_id)
+
+        lead_cards = [new_video_card, old_video_card] if new_on_top else [old_video_card, new_video_card]
+        if extra_new_video:
+            lead_cards.append(self._grid_card(second_new_title, [250, 20, 200, 120], video=True))
+        if duplicate_new_title_in_grid:
+            old_image_card["name"] = new_title
+
+        cards = [*lead_cards, old_image_card, *old_14_cards]
+        grid_snap = {
+            "address_url": f"https://flow.google.com/project/{self.PROJECT_ID}",
+            "texts": ["1,140 个 Google Flow 点数"],
+            "controls": [],
+            "cards": cards,
+            "history_texts": [],
+        }
+        return {
+            "old_14_ids": old_14_ids,
+            "new_title": new_title,
+            "new_video_id": new_video_id,
+            "new_video_card": new_video_card,
+            "old_video_id": old_video_id,
+            "old_image_id": old_image_id,
+            "grid_snap": grid_snap,
+        }
+
+    def _save_current_attempt(
+        self,
+        driver: ui.OfficialFlowUiDriver,
+        *,
+        attempt_id: str,
+        old_14_ids: list[str],
+        clicked_at_ns: int | None = 2_000_000_000,
+        task_id: str | None = None,
+        output_count: int = 1,
+        project_id: str | None = None,
+    ) -> None:
+        expected_tile = ui._video_tile_id(self.LONG_PROMPT)
+        payload: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "output_count": output_count,
+            "submitted": True,
+            "project_id": self.PROJECT_ID if project_id is None else project_id,
+            "expected_tile_id": expected_tile,
+            "task_id": task_id,
+            "is_grid_tile": task_id is not None,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": list(old_14_ids),
+            "duration_seconds": 15,
+            "hd_max_credits": None,
+            "credits_quoted": 60,
+            "observed_balance_before": 1200,
+            "staged_media_path": None,
+        }
+        if clicked_at_ns is not None:
+            payload["clicked_at_ns"] = clicked_at_ns
+        driver._save_attempt_meta(attempt_id, payload)
+
+    def _save_earlier_attempts(
+        self,
+        driver: ui.OfficialFlowUiDriver,
+        *,
+        old_video_id: str,
+        old_image_id: str,
+        old_14_ids: list[str],
+        overrides: dict[str, Any] | None = None,
+        omit_keys: tuple[str, ...] = (),
+        count: int = 3,
+    ) -> None:
+        for idx in range(count):
+            att_id = f"att-earlier-{idx + 1}"
+            record: dict[str, Any] = {
+                "attempt_id": att_id,
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "output_count": 1,
+                "submitted": True,
+                "clicked_at_ns": 1_000_000_000 + idx * 200_000_000,
+                "project_id": self.PROJECT_ID,
+                "expected_tile_id": ui._video_tile_id(f"earlier synthetic prompt {idx + 1}"),
+                "task_id": None,
+                "pre_click_cards_observed": True,
+                "pre_click_card_ids": [old_video_id, old_image_id, *old_14_ids[:4]],
+                "duration_seconds": 15,
+                "hd_max_credits": None,
+                "staged_media_path": None,
+            }
+            if overrides:
+                record.update(overrides)
+            for key in omit_keys:
+                record.pop(key, None)
+            driver._save_attempt_meta(att_id, record)
+
+    def _detail_snaps(
+        self,
+        *,
+        title: str,
+        asset_id: str = "asset-frame-d-new",
+        project_id: str | None = None,
+        history_texts: list[str] | None = None,
+        duration_s: int = 15,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        proj = self.PROJECT_ID if project_id is None else project_id
+        back_btn = self._btn("返回按钮，用于前往上一页", index=1)
+        dl_btn = self._btn("下载媒体内容", index=2)
+        title_entry = {
+            "index": 3,
+            "role": "entry",
+            "name": "可编辑文本",
+            "text": title,
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "states": ["enabled", "sensitive", "editable", "single line", "showing", "visible"],
+        }
+        orig_item = _menu_item("720p 原始尺寸", index=10)
+        detail_closed = {
+            "address_url": f"https://flow.google.com/project/{proj}/edit/{asset_id}",
+            "texts": ["1,140 个 Google Flow 点数"],
+            "controls": [back_btn, dl_btn, title_entry],
+            "cards": [],
+            "history_texts": [self.LONG_PROMPT] if history_texts is None else history_texts,
+            "video_duration_seconds": duration_s,
+        }
+        detail_menu = {
+            **detail_closed,
+            "controls": [back_btn, title_entry, orig_item],
+        }
+        return detail_closed, detail_menu, orig_item
+
+    def test_unbound_x1_history_pre_click_exclusion_recovers_unique_new_video_and_preserves_pre_click_meta(self) -> None:
+        """Unbound x1 multi-candidate recovery excludes cards proven old by strictly earlier
+        same-project pre_click_card_ids, verifies full 605+ char detail history + title + 15s,
+        never relies on grid position, and keeps current pre_click_card_ids unmodified."""
+        self.assertGreaterEqual(len(self.LONG_PROMPT), 600)
+        for order_label, new_on_top in (("new_on_top", True), ("new_below_old", False)):
+            with self.subTest(order=order_label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(new_on_top=new_on_top)
+                self._save_earlier_attempts(
+                    driver,
+                    old_video_id=fx["old_video_id"],
+                    old_image_id=fx["old_image_id"],
+                    old_14_ids=fx["old_14_ids"],
+                )
+                att_id = f"att-unbound-{order_label}"
+                self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+                detail_closed, detail_menu, orig_item = self._detail_snaps(title=fx["new_title"])
+
+                clicked_boxes: list[list[int]] = []
+                clicked_controls: list[dict[str, Any]] = []
+
+                def fake_click(ctrl: dict[str, Any], *, not_submitted: bool) -> None:
+                    clicked_controls.append(dict(ctrl))
+                    if ctrl["name"] == orig_item["name"]:
+                        _make_mp4(driver._browser_downloads_dir / f"{att_id}.mp4", 15, height=720)
+
+                snaps = iter([detail_closed, detail_menu])
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=fx["grid_snap"]),
+                    mock.patch.object(driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps)),
+                    mock.patch.object(driver, "_move_mouse", return_value=None),
+                    mock.patch.object(driver, "_click_bbox", side_effect=lambda b, *, not_submitted: clicked_boxes.append(list(b))),
+                    mock.patch.object(driver, "_click_control", side_effect=fake_click),
+                    mock.patch.object(driver, "_return_from_asset_detail_to_project_grid", return_value=fx["grid_snap"]),
+                    mock.patch.object(driver, "_read_balance_from_account_panel", return_value=(1140, fx["grid_snap"])),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "succeeded")
+                self.assertEqual(res.task_id, fx["new_video_id"])
+                self.assertIsNotNone(res.media_path)
+                self.assertTrue(pathlib.Path(res.media_path).is_file())
+                self.assertEqual(clicked_boxes, [fx["new_video_card"]["bbox"]])
+                self.assertEqual([c["name"] for c in clicked_controls], ["下载媒体内容", "720p 原始尺寸"])
+
+                saved = driver._load_attempt_meta(att_id)
+                self.assertIsNotNone(saved)
+                self.assertEqual(saved["task_id"], fx["new_video_id"])
+                self.assertEqual(saved["verified_tile_id"], fx["new_video_id"])
+                self.assertEqual(saved["verified_asset_id"], "asset-frame-d-new")
+                # 严禁回写或篡改当前尝试的 pre_click_card_ids
+                self.assertEqual(saved["pre_click_card_ids"], fx["old_14_ids"])
+
+    def test_unbound_x1_history_exclusion_rejects_unqualified_history_ambiguity_and_title_conflicts(self) -> None:
+        """Historical pre_click_card_ids exclusion must remain closed (unknown, 0 clicks)
+        for missing/unqualified history, bound tasks, non-x1, non-attempt files, multi-remaining,
+        post-hoc verified-only evidence, and title conflicts."""
+        expected_tile = ui._video_tile_id(self.LONG_PROMPT)
+        cases: list[tuple[str, dict[str, Any]]] = [
+            ("no_earlier_history", {"save_earlier": False}),
+            ("already_bound_task_id", {"current_task_id": expected_tile}),
+            ("non_x1_output_count_2", {"output_count": 2}),
+            ("different_project_id", {"earlier_overrides": {"project_id": "proj-other-tenant"}}),
+            ("same_clicked_at_ns", {"earlier_overrides": {"clicked_at_ns": 2_000_000_000}}),
+            ("later_clicked_at_ns", {"earlier_overrides": {"clicked_at_ns": 2_500_000_000}}),
+            ("earlier_missing_clicked_at_ns", {"earlier_omit": ("clicked_at_ns",)}),
+            ("earlier_bool_clicked_at_ns", {"earlier_overrides": {"clicked_at_ns": True}}),
+            ("current_missing_clicked_at_ns", {"current_clicked_at_ns": None}),
+            ("unsubmitted_earlier", {"earlier_overrides": {"submitted": False}}),
+            ("wrong_channel_earlier", {"earlier_overrides": {"channel": "flow_music"}}),
+            ("pre_click_cards_not_observed", {"earlier_overrides": {"pre_click_cards_observed": False}}),
+            ("pre_click_cards_observed_missing", {"earlier_omit": ("pre_click_cards_observed",)}),
+            ("earlier_pre_click_not_list", {"earlier_overrides": {"pre_click_card_ids": None}}),
+            ("post_hoc_verified_and_task_id_only", {"post_hoc_only": True}),
+            ("still_two_candidates_after_exclusion", {"extra_new_video": True}),
+            ("non_attempt_filename_ignored", {"save_earlier": False, "write_non_attempt_files": True}),
+            ("symlink_attempt_file_ignored", {"save_earlier": False, "write_symlink_attempt": True}),
+            ("corrupt_28hex_history_file_logged_not_swallowed", {"save_earlier": False, "write_corrupt_28hex": True}),
+            ("title_conflict_duplicate_in_grid", {"duplicate_new_title_in_grid": True}),
+            ("title_conflict_prefix_in_before", {"new_title_prefix_in_before": True}),
+            ("title_conflict_prefix_in_historical_pre_click", {"historical_new_title_prefix": True}),
+        ]
+
+        for label, cfg in cases:
+            with self.subTest(neg=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(
+                    extra_new_video=bool(cfg.get("extra_new_video")),
+                    duplicate_new_title_in_grid=bool(cfg.get("duplicate_new_title_in_grid")),
+                    new_title_prefix_in_before=bool(cfg.get("new_title_prefix_in_before")),
+                )
+                if cfg.get("save_earlier", True):
+                    overrides = dict(cfg.get("earlier_overrides") or {})
+                    if cfg.get("post_hoc_only"):
+                        overrides.update(
+                            {
+                                "pre_click_card_ids": list(fx["old_14_ids"][:2]),
+                                "verified_tile_id": fx["old_video_id"],
+                                "task_id": fx["old_video_id"],
+                                "downloaded_tile_ids": [fx["old_video_id"]],
+                            }
+                        )
+                    if cfg.get("historical_new_title_prefix"):
+                        overrides["pre_click_card_ids"] = [
+                            fx["old_video_id"],
+                            fx["old_image_id"],
+                            self._tile_id(fx["new_title"], suffix=2),
+                        ]
+                    self._save_earlier_attempts(
+                        driver,
+                        old_video_id=fx["old_video_id"],
+                        old_image_id=fx["old_image_id"],
+                        old_14_ids=fx["old_14_ids"],
+                        overrides=overrides,
+                        omit_keys=tuple(cfg.get("earlier_omit") or ()),
+                        count=1 if overrides or cfg.get("earlier_omit") else 3,
+                    )
+                if cfg.get("write_non_attempt_files"):
+                    stray_payload = json.dumps(
+                        {
+                            "attempt_id": "att-stray",
+                            "channel": "flow_video",
+                            "submitted": True,
+                            "clicked_at_ns": 1_000_000_000,
+                            "project_id": self.PROJECT_ID,
+                            "pre_click_cards_observed": True,
+                            "pre_click_card_ids": [fx["old_video_id"], fx["old_image_id"]],
+                        }
+                    )
+                    for bad_name in (
+                        "stray_history.json",
+                        "nothex_zzzzzzzzzzzzzzzzzzzzz.json",
+                        "0123456789abcdef0123456789ab.json.tmp",
+                    ):
+                        (driver._attempts_dir / bad_name).write_text(stray_payload, encoding="utf-8")
+                if cfg.get("write_symlink_attempt"):
+                    external_target = pathlib.Path(td) / "external_history.json"
+                    external_target.write_text(
+                        json.dumps(
+                            {
+                                "attempt_id": "att-symlink-target",
+                                "channel": "flow_video",
+                                "submitted": True,
+                                "clicked_at_ns": 1_000_000_000,
+                                "project_id": self.PROJECT_ID,
+                                "pre_click_cards_observed": True,
+                                "pre_click_card_ids": [fx["old_video_id"], fx["old_image_id"]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    (driver._attempts_dir / "deadbeefdeadbeefdeadbeef0001.json").symlink_to(external_target)
+                corrupt_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+                if cfg.get("write_corrupt_28hex"):
+                    (driver._attempts_dir / corrupt_name).write_text("{corrupt-json", encoding="utf-8")
+
+                att_id = f"att-neg-{label}"
+                current_task_id = cfg.get("current_task_id")
+                output_count = int(cfg.get("output_count", 1))
+                self._save_current_attempt(
+                    driver,
+                    attempt_id=att_id,
+                    old_14_ids=fx["old_14_ids"],
+                    clicked_at_ns=cfg.get("current_clicked_at_ns", 2_000_000_000),
+                    task_id=current_task_id,
+                    output_count=output_count,
+                )
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": output_count},
+                    task_id=current_task_id,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch("sys.stderr", new=stderr_buf),
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=fx["grid_snap"]),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "unknown")
+                click_box.assert_not_called()
+                click_ctrl.assert_not_called()
+                if cfg.get("write_corrupt_28hex"):
+                    err_text = stderr_buf.getvalue()
+                    self.assertIn(corrupt_name, err_text)
+                    self.assertNotIn(self.LONG_PROMPT[:40], err_text)
+                saved = driver._load_attempt_meta(att_id)
+                self.assertEqual(saved["task_id"], current_task_id)
+                self.assertIsNone(saved.get("verified_tile_id"))
+                self.assertEqual(saved["pre_click_card_ids"], fx["old_14_ids"])
+
+    def test_unbound_x1_history_exclusion_requires_full_detail_prompt_title_duration_and_project_match(self) -> None:
+        """Even after historical exclusion isolates 1 video tile, detail verification must reject
+        tail prompt mismatch (>512 chars), title mismatch, duration mismatch, or project drift
+        with zero download clicks and without binding task_id."""
+        altered_tail_prompt = self.LONG_PROMPT.replace("fifteen-second take.", "eight-second take.")
+        self.assertNotEqual(altered_tail_prompt, self.LONG_PROMPT)
+        detail_neg_cases: list[tuple[str, dict[str, Any]]] = [
+            ("detail_prompt_tail_mismatch", {"history_texts": [altered_tail_prompt]}),
+            ("detail_title_mismatch", {"title": "Completely Different Detail Title"}),
+            ("detail_duration_mismatch", {"duration_s": 8}),
+            ("detail_wrong_project_route", {"project_id": "proj-other-drifted"}),
+        ]
+
+        for label, d_overrides in detail_neg_cases:
+            with self.subTest(detail_neg=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(new_on_top=True)
+                self._save_earlier_attempts(
+                    driver,
+                    old_video_id=fx["old_video_id"],
+                    old_image_id=fx["old_image_id"],
+                    old_14_ids=fx["old_14_ids"],
+                )
+                att_id = f"att-detail-neg-{label}"
+                self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+                detail_closed, _, _ = self._detail_snaps(
+                    title=d_overrides.get("title", fx["new_title"]),
+                    project_id=d_overrides.get("project_id", self.PROJECT_ID),
+                    history_texts=d_overrides.get("history_texts", [self.LONG_PROMPT]),
+                    duration_s=d_overrides.get("duration_s", 15),
+                )
+                clicked_boxes: list[list[int]] = []
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=fx["grid_snap"]),
+                    mock.patch.object(driver, "_snapshot", return_value=detail_closed),
+                    mock.patch.object(driver, "_move_mouse", return_value=None),
+                    mock.patch.object(driver, "_click_bbox", side_effect=lambda b, *, not_submitted: clicked_boxes.append(list(b))),
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "unknown")
+                self.assertEqual(clicked_boxes, [fx["new_video_card"]["bbox"]])
+                click_ctrl.assert_not_called()
+                saved = driver._load_attempt_meta(att_id)
+                self.assertIsNone(saved["task_id"])
+                self.assertIsNone(saved.get("verified_tile_id"))
+                self.assertEqual(saved["pre_click_card_ids"], fx["old_14_ids"])
+
+    def test_unbound_detail_page_prioritizes_unique_back_button_over_finish_editing_and_guards_ambiguity(self) -> None:
+        """Unbound detail page exit must prefer a unique back button (keeping verified_editor),
+        fall back to finish-editing only when zero back buttons exist, never fall back when
+        multiple back buttons exist, and re-verify project grid route after clicking back."""
+        other_asset_id = "other-asset-unbound-1"
+        expected_editor = f"flow.google.com/project/{self.PROJECT_ID}/edit/{other_asset_id}"
+
+        def _unbound_detail_snap(controls: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "address_url": f"https://flow.google.com/project/{self.PROJECT_ID}/edit/{other_asset_id}",
+                "texts": ["1,140 个 Google Flow 点数"],
+                "controls": controls,
+                "cards": [],
+                "history_texts": ["Earlier unrelated shot prompt"],
+                "video_duration_seconds": 15,
+            }
+
+        # 1) 正例：双按钮并存优先唯一返回按钮（含单候选与 14->17 历史排除端到端），无返回按钮时回退完成场景编辑
+        positive_cases = [
+            (
+                "dual_zh_back_and_finish_single_candidate",
+                [self._btn("返回按钮，用于前往上一页", index=0), self._btn("完成场景编辑", index=1)],
+                "返回按钮，用于前往上一页",
+                False,
+            ),
+            (
+                "dual_zh_back_and_finish_with_history_exclusion",
+                [self._btn("返回按钮，用于前往上一页", index=0), self._btn("完成场景编辑", index=1)],
+                "返回按钮，用于前往上一页",
+                True,
+            ),
+            (
+                "dual_en_back_and_finish",
+                [self._btn("Back", index=0), self._btn("Finish scene editing", index=1)],
+                "Back",
+                False,
+            ),
+            (
+                "finish_fallback_when_zero_back_buttons",
+                [self._btn("完成场景编辑", index=0)],
+                "完成场景编辑",
+                False,
+            ),
+        ]
+        for label, controls, expected_first_btn, use_history_grid in positive_cases:
+            with self.subTest(pos=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(new_on_top=True)
+                if use_history_grid:
+                    self._save_earlier_attempts(
+                        driver,
+                        old_video_id=fx["old_video_id"],
+                        old_image_id=fx["old_image_id"],
+                        old_14_ids=fx["old_14_ids"],
+                    )
+                    grid_snap = fx["grid_snap"]
+                else:
+                    # 仅保留 14 张旧卡 + 1 张唯一新视频卡，独立验证返回按钮逻辑不依赖历史排除
+                    grid_snap = {
+                        **fx["grid_snap"],
+                        "cards": [
+                            c
+                            for c in fx["grid_snap"]["cards"]
+                            if c["card_id"] != fx["old_video_id"]
+                        ],
+                    }
+                att_id = f"att-back-pos-{label}"
+                self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+                detail_closed, detail_menu, orig_item = self._detail_snaps(title=fx["new_title"])
+
+                clicked_controls: list[dict[str, Any]] = []
+                clicked_boxes: list[list[int]] = []
+
+                def fake_click(ctrl: dict[str, Any], *, not_submitted: bool) -> None:
+                    clicked_controls.append(dict(ctrl))
+                    if ctrl["name"] == orig_item["name"]:
+                        _make_mp4(driver._browser_downloads_dir / f"{att_id}.mp4", 15, height=720)
+
+                snaps = iter([grid_snap, detail_closed, detail_menu])
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=_unbound_detail_snap(controls)),
+                    mock.patch.object(driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps)),
+                    mock.patch.object(driver, "_move_mouse", return_value=None),
+                    mock.patch.object(driver, "_click_bbox", side_effect=lambda b, *, not_submitted: clicked_boxes.append(list(b))),
+                    mock.patch.object(driver, "_click_control", side_effect=fake_click),
+                    mock.patch.object(driver, "_return_from_asset_detail_to_project_grid", return_value=grid_snap),
+                    mock.patch.object(driver, "_read_balance_from_account_panel", return_value=(1140, grid_snap)),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "succeeded")
+                self.assertEqual(res.task_id, fx["new_video_id"])
+                self.assertEqual(clicked_controls[0]["name"], expected_first_btn)
+                self.assertEqual(clicked_controls[0].get("verified_editor"), expected_editor)
+                self.assertEqual(
+                    [c["name"] for c in clicked_controls],
+                    [expected_first_btn, "下载媒体内容", "720p 原始尺寸"],
+                )
+                self.assertEqual(clicked_boxes, [fx["new_video_card"]["bbox"]])
+
+        # 2) 负例：多个返回按钮绝不能回退点击完成场景编辑；多个完成按钮或宽泛无关按钮也不得误点
+        zero_click_neg_cases = [
+            (
+                "duplicate_zh_back_never_falls_back_to_finish",
+                [
+                    self._btn("返回按钮，用于前往上一页", index=0),
+                    self._btn("返回按钮，用于前往上一页", index=1),
+                    self._btn("完成场景编辑", index=2),
+                ],
+            ),
+            (
+                "mixed_zh_en_back_never_falls_back_to_finish",
+                [
+                    self._btn("返回按钮，用于前往上一页", index=0),
+                    self._btn("Back", index=1),
+                    self._btn("完成场景编辑", index=2),
+                ],
+            ),
+            (
+                "disabled_back_never_falls_back_to_finish",
+                [
+                    self._btn("返回按钮，用于前往上一页", index=0, states=["showing", "visible"]),
+                    self._btn("完成场景编辑", index=1),
+                ],
+            ),
+            (
+                "duplicate_finish_when_zero_back_buttons",
+                [
+                    self._btn("完成场景编辑", index=0),
+                    self._btn("Finish scene editing", index=1),
+                ],
+            ),
+            (
+                "wider_unmatched_labels_rejected",
+                [
+                    self._btn("返回首页", index=0),
+                    self._btn("完成编辑", index=1),
+                ],
+            ),
+        ]
+        for label, controls in zero_click_neg_cases:
+            with self.subTest(zero_click_neg=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(new_on_top=True)
+                att_id = f"att-back-neg-{label}"
+                self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=_unbound_detail_snap(controls)),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "unknown")
+                click_ctrl.assert_not_called()
+                click_box.assert_not_called()
+
+        # 3) 负例：点击唯一返回按钮后若路由漂移到异项目或仍停在详情页，必须停下且零网格点击
+        post_back_route_neg_cases = [
+            (
+                "drifted_to_other_project_grid",
+                {
+                    "address_url": "https://flow.google.com/project/proj-other-drifted",
+                    "texts": ["1,140 个 Google Flow 点数"],
+                    "controls": [],
+                    "cards": [],
+                    "history_texts": [],
+                },
+            ),
+            (
+                "stayed_on_detail_page",
+                _unbound_detail_snap([self._btn("返回按钮，用于前往上一页", index=0), self._btn("完成场景编辑", index=1)]),
+            ),
+        ]
+        for label, post_snap in post_back_route_neg_cases:
+            with self.subTest(post_back_neg=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                fx = self._build_14_to_17_fixture(new_on_top=True)
+                att_id = f"att-back-route-{label}"
+                self._save_current_attempt(driver, attempt_id=att_id, old_14_ids=fx["old_14_ids"])
+                clicked_controls: list[dict[str, Any]] = []
+                req = UiQueryRequest(
+                    attempt_id=att_id,
+                    channel="flow_video",
+                    unit=VIDEO_CREDIT_UNIT,
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=None,
+                    output_dir=driver._media_root / att_id / "raw",
+                    meta={},
+                    prompt=self.LONG_PROMPT,
+                )
+                start_snap = _unbound_detail_snap(
+                    [self._btn("返回按钮，用于前往上一页", index=0), self._btn("完成场景编辑", index=1)]
+                )
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=start_snap),
+                    mock.patch.object(driver, "_snapshot", return_value=post_snap),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_click_control", side_effect=lambda c, *, not_submitted: clicked_controls.append(dict(c))),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "unknown")
+                self.assertEqual(len(clicked_controls), 1)
+                self.assertEqual(clicked_controls[0]["name"], "返回按钮，用于前往上一页")
+                self.assertEqual(clicked_controls[0].get("verified_editor"), expected_editor)
+                click_box.assert_not_called()
+                saved = driver._load_attempt_meta(att_id)
+                self.assertIsNone(saved["task_id"])
+
+
 if __name__ == "__main__":
     unittest.main()
