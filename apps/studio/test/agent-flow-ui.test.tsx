@@ -3,7 +3,11 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelConnectionsPanel } from "../src/client/agent/ModelConnectionsPanel.js";
 import { MediaPreview, ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
+import { TaskProgress } from "../src/client/agent/TaskProgress.js";
+import { WorkRunProgressStrip } from "../src/client/agent/WorkRunProgressStrip.js";
+import { resolveUniqueRunningUnknownVideo, summarizeWorkStageStatus } from "../src/client/agent/work-workbench-model.js";
 import type {
+  ArtifactHead,
   ArtifactRevision,
   Bootstrap,
   ModelBinding,
@@ -11,6 +15,7 @@ import type {
   Proposal,
   ProviderConnectionSettings,
   Run,
+  Work,
 } from "../src/shared/agent/generated/contracts.js";
 
 afterEach(() => {
@@ -1711,5 +1716,149 @@ describe("Google Flow 网页连接、双会员积分确认卡与音视频回放�
     expect(flowPlainOpt?.disabled).toBe(true);
     expect(flowPlainOpt?.textContent).toContain("仅支持 固定 15s（当前 10s）");
     plainView.unmount();
+  });
+
+  describe("多视频 unknown 逐镜核对显示", () => {
+    const proposal3 = flowProposal(3);
+    const work: Work = {
+      id: "work", title: "导览三镜", revision: 1, reviewGroups: [],
+      createdAt: "2026-12-03T14:00:00Z", updatedAt: "2026-12-03T14:01:00Z",
+    };
+    const art1: ArtifactHead = {
+      id: "art-1", kind: "video", title: "导览原片 1", workId: "work",
+      revisionId: "rev-1", revisionNumber: 1, updatedAt: "2026-12-03T14:00:40Z",
+    };
+    const rev1: ArtifactRevision = {
+      artifactId: "art-1", revisionId: "rev-1", revisionNumber: 1, baseRevisionId: null, requestId: "req", runId: "run",
+      digest: "sha256:rev1", createdAt: "2026-12-03T14:00:40Z",
+      content: { format: "media", blobId: "blob-1", mimeType: "video/mp4", durationMs: 15000 },
+    };
+    const flowUnknownIssue: NonNullable<Run["issue"]> = {
+      code: "PROVIDER_UNKNOWN",
+      message: "Flow 任务结果尚未核实；保留原任务号继续查询，绝不重新提交。",
+    };
+    const authIssue: NonNullable<Run["issue"]> = {
+      code: "PROVIDER_UNKNOWN",
+      message: "Flow 云端浏览器需要重新核查 Google 账号（AUTH_REQUIRED）；未补发生成，完成登录后可继续查询原任务。",
+    };
+    const makeUnknownRun = (
+      states: ReadonlyArray<Run["operations"][number]["state"]>,
+      issue: Run["issue"] = flowUnknownIssue,
+      proposal: Proposal = proposal3,
+    ): Run => {
+      const base = flowRun(proposal);
+      return {
+        ...base,
+        state: "unknown",
+        issue,
+        outputRevisions: states[0] === "succeeded" ? [{ artifactId: "art-1", revisionId: "rev-1" }] : [],
+        operations: base.operations.map((op, i) => ({
+          ...op,
+          state: states[i]!,
+          media: states[i] === "succeeded" ? op.media : null,
+        })),
+      };
+    };
+
+    it.each([
+      {
+        name: "[running,pending,pending] 核对第 1/3 镜且后续保持等待中",
+        states: ["running", "pending", "pending"] as const,
+        k: 1,
+        opStates: ["unknown", "pending", "pending"] as const,
+        shotStates: [["unknown", "结果待核实", false], ["pending", "等待中", false], ["pending", "等待中", false]],
+        playable: 0,
+      },
+      {
+        name: "[succeeded,running,pending] 核对第 2/3 镜并保留已完成播放入口",
+        states: ["succeeded", "running", "pending"] as const,
+        k: 2,
+        opStates: ["succeeded", "unknown", "pending"] as const,
+        shotStates: [["ready", "已就绪", true], ["unknown", "结果待核实", false], ["pending", "等待中", false]],
+        playable: 1,
+      },
+    ])("$name", async ({ states, k, opStates, shotStates, playable }) => {
+      const run = makeUnknownRun(states);
+      const onOpen = vi.fn();
+      const revisions = playable ? { "art-1:rev-1": rev1 } : {};
+      const artifacts = playable ? [art1] : [];
+
+      const card = render(<RunCard run={run} proposals={[proposal3]} artifacts={artifacts} revisions={revisions} onCancel={vi.fn()} onOpen={onOpen} simulated={false} />);
+      expect(card.container.querySelector(".agent-run > header > span")).toHaveTextContent(`正在核对第 ${k}/3 镜`);
+      expect(card.container.textContent?.match(new RegExp(`正在核对第 ${k}/3 镜`, "g"))).toHaveLength(1);
+      const notices = card.container.querySelectorAll('[role="status"]');
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.textContent).toBe(flowUnknownIssue.message);
+      expect(card.container.textContent).not.toContain("已提交");
+      expect([...card.container.querySelectorAll(".agent-run-operations li")].map(el => el.getAttribute("data-state"))).toEqual([...opStates]);
+      if (playable) {
+        await userEvent.click(card.getByRole("button", { name: "查看原片 1" }));
+        expect(onOpen).toHaveBeenCalledWith("art-1", "rev-1");
+      }
+      card.unmount();
+
+      const onOpenRun = vi.fn();
+      const onOpenArtifact = vi.fn();
+      const prog = render(
+        <TaskProgress activeRequestId={null} messages={[]} progress={null} runs={[run]} works={[work]} artifacts={artifacts} revisions={revisions} onStop={async () => true} onOpenRun={onOpenRun} onOpenWork={vi.fn()} onOpenArtifact={onOpenArtifact} />,
+      );
+      expect(prog.container.querySelector(".agent-task-heading strong")).toHaveTextContent(`正在核对第 ${k}/3 镜（结果未确认）`);
+      expect(prog.container.querySelector(".agent-task-run > span")).toHaveTextContent(`正在核对第 ${k}/3 镜（结果未确认）`);
+      await userEvent.click(prog.getByRole("button", { name: run.title }));
+      expect(onOpenRun).toHaveBeenCalledWith(run.id);
+      if (playable) {
+        await userEvent.click(prog.getByRole("button", { name: "导览原片 1 v1" }));
+        expect(onOpenArtifact).toHaveBeenCalledWith("art-1", "rev-1");
+      }
+      prog.unmount();
+
+      const status = summarizeWorkStageStatus({ work, runs: [run], proposals: [proposal3], artifacts, revisions });
+      expect(status.stepLabel).toBe(`正在核对第 ${k}/3 镜（结果未确认，保留原任务不重发）`);
+      expect(status.playableShots).toBe(playable);
+      expect(status.shots.map(s => [s.state, s.stateLabel, s.playable])).toEqual(shotStates);
+      const strip = render(<WorkRunProgressStrip work={work} status={status} revisions={revisions} onOpenRun={vi.fn()} />);
+      expect(strip.container.querySelectorAll('.agent-work-shot-chip[data-state="unknown"]')).toHaveLength(1);
+      expect(strip.container.querySelectorAll('.agent-work-shot-chip[data-state="pending"]')).toHaveLength(3 - k);
+      strip.unmount();
+    });
+
+    it("主卡单行直出 AUTH 登录原文且不叠加重复警告，无 issue 时回退默认待核实提示，进度栏不重复长原因", () => {
+      const authRun = makeUnknownRun(["running", "pending", "pending"], authIssue);
+      const card = render(<RunCard run={authRun} proposals={[proposal3]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={false} />);
+      expect(card.container.querySelector(".agent-run > header > span")).toHaveTextContent("正在核对第 1/3 镜");
+      expect(card.container.textContent?.match(/正在核对第 1\/3 镜/g)).toHaveLength(1);
+      const notices = card.container.querySelectorAll('[role="status"]');
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.textContent).toBe(authIssue.message);
+      card.unmount();
+
+      const prog = render(<TaskProgress activeRequestId={null} messages={[]} progress={null} runs={[authRun]} works={[work]} onStop={async () => true} onOpenRun={vi.fn()} onOpenWork={vi.fn()} />);
+      expect(prog.container.querySelector(".agent-task-heading strong")).toHaveTextContent("正在核对第 1/3 镜（结果未确认）");
+      expect(prog.container.textContent).not.toContain("AUTH_REQUIRED");
+      prog.unmount();
+
+      const noIssueCard = render(<RunCard run={makeUnknownRun(["running", "pending", "pending"], null)} proposals={[proposal3]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={false} />);
+      expect(noIssueCard.container.querySelectorAll('[role="status"]')).toHaveLength(1);
+      expect(noIssueCard.container.querySelector('[role="status"]')).toHaveTextContent(/执行结果待核实，尚未确认成功.*请勿重复提交/);
+      noIssueCard.unmount();
+    });
+
+    it.each([
+      { label: "无 running 不猜首个 pending", states: ["pending", "pending", "pending"] as const, proposal: proposal3, issue: flowUnknownIssue },
+      { label: "双 running 歧义保留原行为", states: ["running", "running", "pending"] as const, proposal: proposal3, issue: flowUnknownIssue },
+      { label: "pending 在 running 前歧义保留原行为", states: ["pending", "running", "pending"] as const, proposal: proposal3, issue: flowUnknownIssue },
+      { label: "单步运行保留原行为并直出 AUTH 原因", states: ["running"] as const, proposal: flowProposal(1), issue: authIssue },
+      { label: "含失败步骤保留原行为", states: ["failed", "running", "pending"] as const, proposal: proposal3, issue: flowUnknownIssue },
+    ])("$label", ({ states, proposal, issue }) => {
+      const run = makeUnknownRun(states, issue, proposal);
+      expect(resolveUniqueRunningUnknownVideo(run)).toBeNull();
+      const card = render(<RunCard run={run} proposals={[proposal]} onCancel={vi.fn()} onOpen={vi.fn()} simulated={false} />);
+      expect(card.container.querySelector(".agent-run > header > span")).toHaveTextContent("结果待核实");
+      expect(card.container.querySelectorAll('[role="status"]')).toHaveLength(1);
+      expect(card.container.querySelector('[role="status"]')?.textContent).toBe(issue.message);
+      expect(card.container.querySelectorAll('.agent-run-operations li[data-state="unknown"]')).toHaveLength(states.length);
+      card.unmount();
+      expect(summarizeWorkStageStatus({ work, runs: [run], proposals: [proposal], artifacts: [], revisions: {} }).stepLabel).toBe("结果待核实（正在核对原任务，尚未确认成功）");
+    });
   });
 });

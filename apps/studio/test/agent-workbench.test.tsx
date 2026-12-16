@@ -5037,3 +5037,279 @@ it("首字上报暂时失败后离页会取消待发重试", async () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   } finally { vi.useRealTimers(); }
 });
+
+describe("SSE 断流有界慢试与业务快照完整重连", () => {
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const snapshotCount = (calls: FetchCall[], id: string) => calls.filter(call => call.url.endsWith(`/${id}/snapshot`)).length;
+
+  function stubPageState() {
+    let visibility: DocumentVisibilityState = "visible", online = true;
+    const origVis = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    const origOnline = Object.getOwnPropertyDescriptor(navigator, "onLine");
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+    Object.defineProperty(navigator, "onLine", { configurable: true, get: () => online });
+    return {
+      setVisibility(next: DocumentVisibilityState) { visibility = next; document.dispatchEvent(new Event("visibilitychange")); },
+      setOnline(next: boolean, dispatch = true) { online = next; if (dispatch) window.dispatchEvent(new Event(next ? "online" : "offline")); },
+      restore() {
+        if (origVis) Object.defineProperty(document, "visibilityState", origVis);
+        else delete (document as unknown as Record<string, unknown>).visibilityState;
+        if (origOnline) Object.defineProperty(navigator, "onLine", origOnline);
+        else delete (navigator as unknown as Record<string, unknown>).onLine;
+      },
+    };
+  }
+
+  it("维护 2 分钟不切页由有界慢试自愈，保留草稿且只订阅一次", async () => {
+    const conv = conversationFixture("maint-2m", "维护恢复");
+    const f = productionFixture(conv);
+    const run: Run = { ...f.run, id: "run-maint", state: "running", revision: 1 };
+    f.snapshot.runs.items = [run];
+    let maintenance = false, cursor = "cursor-init";
+    const calls = installWorkbenchRoutes({
+      conversations: [conv],
+      snapshots: { [conv.id]: f.snapshot },
+      onRequest: url => {
+        if (url.endsWith("/bootstrap")) return { status: 200, body: f.bootstrap };
+        if (url.endsWith(`/${conv.id}/snapshot`)) {
+          return maintenance ? { status: 503, body: { code: "UNAVAILABLE", message: "维护中" } } : { status: 200, body: { ...f.snapshot, eventCursor: cursor } };
+        }
+        if (url.endsWith(`/runs/${run.id}`)) return { status: 200, body: { ...run, state: "succeeded", revision: 2 } };
+        return null;
+      },
+    });
+    const env = stubPageState();
+    vi.useFakeTimers();
+    try {
+      renderAt(`/agent/${conv.id}`);
+      await advance(0);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      fireEvent.change(screen.getByRole("textbox", { name: "消息输入" }), { target: { value: "保留草稿" } });
+      const base = snapshotCount(calls, conv.id);
+
+      maintenance = true;
+      act(() => FakeEventSource.instances[0]!.onerror?.());
+      expect(screen.getByText("进展暂未同步")).toBeInTheDocument();
+      // 300ms 延迟 + 6 次指数快退（30s）后露出耗尽提示与手工重连入口。
+      await advance(30_300);
+      expect(snapshotCount(calls, conv.id) - base).toBe(6);
+      expect(screen.getByText(/连接尚未恢复/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "重新连接" })).toBeInTheDocument();
+
+      // 维护延续至 2 分钟：前两次 30s 慢试仍失败且保持耗尽提示；2 分钟后恢复，第 3 次慢试自动重建单条 SSE。
+      await advance(60_000);
+      expect(snapshotCount(calls, conv.id) - base).toBe(8);
+      expect(screen.getByText(/连接尚未恢复/)).toBeInTheDocument();
+      maintenance = false; cursor = "cursor-after-2m";
+      await advance(30_000);
+      expect(snapshotCount(calls, conv.id) - base).toBe(9);
+      expect(FakeEventSource.instances).toHaveLength(2);
+      expect(FakeEventSource.instances.filter(s => !s.closed)).toEqual([FakeEventSource.instances[1]]);
+      expect(FakeEventSource.instances[1]!.url).toContain("cursor=cursor-after-2m");
+      expect(screen.queryByText("进展暂未同步")).toBeNull();
+      expect(screen.queryByRole("button", { name: "重新连接" })).toBeNull();
+      expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("保留草稿");
+
+      // 恢复后慢试定时器已清，后续 SSE 实时事件正常同步。
+      await advance(120_000);
+      expect(snapshotCount(calls, conv.id) - base).toBe(9);
+      expect(FakeEventSource.instances).toHaveLength(2);
+      FakeEventSource.instances[1]!.emit("business", {
+        eventId: "ev-maint-done", cursor: "c2", conversationId: conv.id, kind: "run.changed", entityId: run.id, entityVersion: 2, notification: "quiet", createdAt: "2026-01-01T00:02:10Z",
+      });
+      await advance(0);
+      expect(calls.some(call => call.url.endsWith(`/runs/${run.id}`))).toBe(true);
+    } finally { vi.useRealTimers(); env.restore(); }
+  });
+
+  it("断流时同会话业务快照走完整 reset 并清慢试，正常连接不重连，断流前在途快照不覆盖或空清提示", async () => {
+    const conv = conversationFixture("biz-reset", "业务重连");
+    const f = productionFixture(conv);
+    const offArt = artifactFixture("art-off", "旧页外稿", "rev-off-1", 1);
+    const offRun: Run = { ...f.run, id: "run-off", state: "succeeded", revision: 1 };
+    f.snapshot.artifacts.items = [...f.snapshot.artifacts.items, offArt];
+    f.snapshot.runs.items = [offRun];
+    let outage = false, cursor = "cursor-1", omitOffPage = false, rev = conv.revision, title = conv.title;
+    let deferNextSnapshot = false;
+    let resolveDeferred!: (r: RouteResult) => void;
+
+    const calls = installWorkbenchRoutes({
+      conversations: [conv],
+      snapshots: { [conv.id]: f.snapshot },
+      onRename: (_id, call) => { title = (call.body as { title: string }).title; rev++; return { status: 200, body: { ...conv, title, revision: rev } }; },
+      onRequest: (url, call) => {
+        if (url.endsWith("/bootstrap")) return { status: 200, body: f.bootstrap };
+        if (url.endsWith(`/${conv.id}/snapshot`)) {
+          if (deferNextSnapshot) { deferNextSnapshot = false; return new Promise<RouteResult>(resolve => { resolveDeferred = resolve; }); }
+          if (outage) return { status: 503, body: { code: "UNAVAILABLE", message: "维护中" } };
+          return {
+            status: 200,
+            body: {
+              ...f.snapshot,
+              conversation: { ...conv, title, revision: rev },
+              artifacts: { ...f.snapshot.artifacts, items: omitOffPage ? f.snapshot.artifacts.items.filter(i => i.id !== offArt.id) : f.snapshot.artifacts.items },
+              runs: { ...f.snapshot.runs, items: omitOffPage ? [f.run] : f.snapshot.runs.items },
+              eventCursor: cursor,
+            },
+          };
+        }
+        if (call.method === "POST" && url.endsWith("/acceptances")) {
+          f.snapshot.proposals.items = [{ ...f.proposal, state: "accepted", revision: 2, acceptedRunId: f.run.id }];
+          omitOffPage = true; cursor = "cursor-accepted";
+          return { status: 202, body: { receiptId: "rec-1", replayed: false, run: f.run } };
+        }
+        if (url.endsWith(`/artifacts/${offArt.id}`)) return { status: 200, body: { ...offArt, title: "新页外稿", revisionId: "rev-off-2", revisionNumber: 2 } };
+        if (url.endsWith(`/runs/${offRun.id}`)) return { status: 200, body: { ...offRun, revision: 2 } };
+        return null;
+      },
+    });
+    const env = stubPageState();
+    vi.useFakeTimers();
+    try {
+      renderAt(`/agent/${conv.id}`);
+      await advance(0);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      const rename = (nextTitle: string) => {
+        fireEvent.click(screen.getByRole("button", { name: "重命名当前对话" }));
+        const input = screen.getByRole("textbox", { name: "会话名称" });
+        fireEvent.change(input, { target: { value: nextTitle } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      };
+
+      // 1) 正常连接时普通业务刷新不重订阅 SSE。
+      rename("正常改名");
+      await advance(0);
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(FakeEventSource.instances[0]!.closed).toBe(false);
+
+      // 2) 断流前已在途的普通快照在断流后返回：不覆盖视图、不重订阅、不空清重连提示。
+      fireEvent.change(screen.getByRole("textbox", { name: "消息输入" }), { target: { value: "保留业务草稿" } });
+      deferNextSnapshot = true;
+      rename("断流前在途改名");
+      await advance(0);
+      outage = true;
+      act(() => FakeEventSource.instances[0]!.onerror?.());
+      await act(async () => {
+        resolveDeferred({
+          status: 200,
+          body: { ...f.snapshot, messages: { ...f.snapshot.messages, items: [messageFixture({ id: "m-stale", role: "assistant", text: "断流前过时内容" })] }, eventCursor: "cursor-stale" },
+        });
+      });
+      expect(screen.queryByText("断流前过时内容")).toBeNull();
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(screen.getByText("进展暂未同步")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "重新连接" })).toBeInTheDocument();
+
+      // 3) 耗尽快退进入慢试后，服务端恢复，点「确认制作」触发普通 refreshSnapshot：补读页外引用、推游标只订阅一次并清慢试。
+      await advance(30_300);
+      expect(screen.getByText(/连接尚未恢复/)).toBeInTheDocument();
+      outage = false;
+      const artReads = calls.filter(c => c.url.endsWith(`/artifacts/${offArt.id}`)).length;
+      const runReads = calls.filter(c => c.url.endsWith(`/runs/${offRun.id}`)).length;
+      fireEvent.click(screen.getAllByRole("button", { name: "确认制作" })[0]!);
+      await advance(0);
+      expect(calls.filter(c => c.url.endsWith(`/artifacts/${offArt.id}`)).length).toBe(artReads + 1);
+      expect(calls.filter(c => c.url.endsWith(`/runs/${offRun.id}`)).length).toBe(runReads + 1);
+      expect(FakeEventSource.instances).toHaveLength(2);
+      expect(FakeEventSource.instances[1]!.url).toContain("cursor=cursor-accepted");
+      expect(screen.queryByText("进展暂未同步")).toBeNull();
+      expect(screen.queryByRole("button", { name: "重新连接" })).toBeNull();
+      expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("保留业务草稿");
+
+      const afterReset = snapshotCount(calls, conv.id);
+      await advance(120_000);
+      expect(snapshotCount(calls, conv.id)).toBe(afterReset);
+      expect(FakeEventSource.instances).toHaveLength(2);
+    } finally { vi.useRealTimers(); env.restore(); }
+  });
+
+  it("慢试每 30 秒最多 6 次封顶，后台与离线暂停、前台与 online 立即恢复，切会话与卸载清理", async () => {
+    const convA = conversationFixture("cap-a", "慢试 A"), convB = conversationFixture("cap-b", "慢试 B");
+    let failA = false, failB = false, cursorA = "ca-1", cursorB = "cb-1";
+    const calls = installWorkbenchRoutes({
+      conversations: [convA, convB],
+      snapshots: { [convA.id]: snapshotFixture(convA), [convB.id]: snapshotFixture(convB) },
+      onRequest: url => {
+        if (url.endsWith(`/${convA.id}/snapshot`)) return failA ? { status: 503, body: { code: "UNAVAILABLE", message: "A 维护" } } : { status: 200, body: { ...snapshotFixture(convA), eventCursor: cursorA } };
+        if (url.endsWith(`/${convB.id}/snapshot`)) return failB ? { status: 503, body: { code: "UNAVAILABLE", message: "B 维护" } } : { status: 200, body: { ...snapshotFixture(convB), eventCursor: cursorB } };
+        return null;
+      },
+    });
+    const stabilize = async () => { FakeEventSource.instances.at(-1)!.emit("open", null); await advance(1500); };
+    const env = stubPageState();
+    vi.useFakeTimers();
+    try {
+      const rendered = renderAt(`/agent/${convA.id}`);
+      await advance(0);
+      await stabilize();
+
+      // 1) 6 次快退 + 6 次每 30 秒慢试后停止，耗尽状态与手工入口保留。
+      failA = true;
+      const baseA = snapshotCount(calls, convA.id);
+      act(() => FakeEventSource.instances.at(-1)!.onerror?.());
+      await advance(30_300);
+      expect(snapshotCount(calls, convA.id) - baseA).toBe(6);
+      await advance(180_000);
+      expect(snapshotCount(calls, convA.id) - baseA).toBe(12);
+      expect(screen.getByText(/连接尚未恢复/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "重新连接" })).toBeInTheDocument();
+      await advance(180_000);
+      expect(snapshotCount(calls, convA.id) - baseA).toBe(12);
+
+      // 2) 慢试期切后台不发请求，回前台立即恢复并只订阅一次。
+      await act(async () => { env.setOnline(true, true); });
+      await advance(30_000);
+      const beforeHidden = snapshotCount(calls, convA.id);
+      act(() => { env.setVisibility("hidden"); });
+      await advance(120_000);
+      expect(snapshotCount(calls, convA.id)).toBe(beforeHidden);
+      failA = false; cursorA = "ca-visible";
+      const streamsBeforeVis = FakeEventSource.instances.length;
+      await act(async () => { env.setVisibility("visible"); });
+      expect(snapshotCount(calls, convA.id)).toBe(beforeHidden + 1);
+      expect(FakeEventSource.instances).toHaveLength(streamsBeforeVis + 1);
+      expect(FakeEventSource.instances.at(-1)!.url).toContain("cursor=ca-visible");
+      await stabilize();
+
+      // 3) 慢试期离线不发请求（可见事件也不发），online 立即恢复。
+      failA = true;
+      act(() => FakeEventSource.instances.at(-1)!.onerror?.());
+      await advance(30_300);
+      const beforeOffline = snapshotCount(calls, convA.id);
+      act(() => { env.setOnline(false, true); });
+      await advance(120_000);
+      await act(async () => { env.setVisibility("visible"); });
+      expect(snapshotCount(calls, convA.id)).toBe(beforeOffline);
+      failA = false; cursorA = "ca-online";
+      const streamsBeforeOnline = FakeEventSource.instances.length;
+      await act(async () => { env.setOnline(true, true); });
+      expect(snapshotCount(calls, convA.id)).toBe(beforeOffline + 1);
+      expect(FakeEventSource.instances).toHaveLength(streamsBeforeOnline + 1);
+      expect(FakeEventSource.instances.at(-1)!.url).toContain("cursor=ca-online");
+      await stabilize();
+
+      // 4) 切会话与卸载均彻底清理慢试定时器与事件监听。
+      failA = true;
+      act(() => FakeEventSource.instances.at(-1)!.onerror?.());
+      await advance(30_300);
+      const aBeforeSwitch = snapshotCount(calls, convA.id);
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: convB.title })); });
+      await advance(120_000);
+      expect(snapshotCount(calls, convA.id)).toBe(aBeforeSwitch);
+      expect(FakeEventSource.instances.filter(s => !s.closed)).toHaveLength(1);
+      expect(FakeEventSource.instances.at(-1)!.url).toContain(convB.id);
+
+      failB = true;
+      act(() => FakeEventSource.instances.at(-1)!.onerror?.());
+      await advance(30_300);
+      const bBeforeUnmount = snapshotCount(calls, convB.id);
+      const streamsBeforeUnmount = FakeEventSource.instances.length;
+      rendered.unmount();
+      failB = false;
+      await advance(120_000);
+      act(() => { env.setOnline(true, true); env.setVisibility("visible"); });
+      expect(snapshotCount(calls, convB.id)).toBe(bBeforeUnmount);
+      expect(FakeEventSource.instances).toHaveLength(streamsBeforeUnmount);
+    } finally { vi.useRealTimers(); env.restore(); }
+  });
+});

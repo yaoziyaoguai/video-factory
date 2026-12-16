@@ -649,10 +649,44 @@ function findReviewTargetForRef(
   return null;
 }
 
+export interface ActiveUnknownVideoShot {
+  /** 1-based 镜次（仅统计 kind === "video" 操作）。 */
+  index: number;
+  /** 视频操作总数（严格大于 1）。 */
+  total: number;
+  /** 在 run.operations 中的 0-based 下标，用于仅放行其后的 pending 步骤保持等待中。 */
+  operationIndex: number;
+}
+
+/**
+ * 仅在 run.state === "unknown"、无失败/取消步骤、存在多个视频步骤且全 run 恰好只有 1 个明确 running 的视频步骤
+ * （且此前视频步骤均已 succeeded，无乱序歧义）时返回该镜次；其余情况返回 null，绝不猜测首个 pending。
+ */
+export function resolveUniqueRunningUnknownVideo(run: Run): ActiveUnknownVideoShot | null {
+  if (run.state !== "unknown") return null;
+  if (run.operations.some(op => op.state === "failed" || op.state === "cancelled")) return null;
+  const videoOps = run.operations.filter(op => op.kind === "video");
+  if (videoOps.length <= 1) return null;
+  const runningOps = run.operations.filter(op => op.state === "running");
+  if (runningOps.length !== 1) return null;
+  const runningOp = runningOps[0]!;
+  if (runningOp.kind !== "video") return null;
+  const videoIndex = videoOps.indexOf(runningOp);
+  const operationIndex = run.operations.indexOf(runningOp);
+  if (videoIndex < 0 || operationIndex < 0) return null;
+  if (!videoOps.slice(0, videoIndex).every(op => op.state === "succeeded")) return null;
+  return {
+    index: videoIndex + 1,
+    total: videoOps.length,
+    operationIndex,
+  };
+}
+
 function mapShotState(
   rawState: "pending" | "running" | "succeeded" | "failed" | "cancelled",
   runState: Run["state"],
   hasPlayableMedia: boolean,
+  pendingAfterActiveUnknown = false,
 ): { state: ShotVisualState; stateLabel: string; playable: boolean } {
   if (rawState === "succeeded") {
     if (hasPlayableMedia) return { state: "ready", stateLabel: "已就绪", playable: true };
@@ -660,6 +694,9 @@ function mapShotState(
     return { state: "pending", stateLabel: "媒体待读取", playable: false };
   }
   if (runState === "unknown") {
+    if (rawState === "pending" && pendingAfterActiveUnknown) {
+      return { state: "pending", stateLabel: "等待中", playable: false };
+    }
     return { state: "unknown", stateLabel: "结果待核实", playable: false };
   }
   if (rawState === "running") return { state: "running", stateLabel: "制作中", playable: false };
@@ -941,12 +978,19 @@ export function summarizeWorkStageStatus(params: {
       }
       return null;
     };
+    const primaryUnknownVideo = resolveUniqueRunningUnknownVideo(primaryRun);
     videoOps.forEach((op, index) => {
       const outputRef = op.state === "succeeded" ? matchOutputRef(op) : null;
       const outputRev = outputRef ? revisions[`${outputRef.artifactId}:${outputRef.revisionId}`] : undefined;
       const media = op.media ?? (outputRev?.content.format === "media" && !outputRev.archivedAt ? outputRev.content : null);
       const playableMedia = Boolean((media?.blobId && !outputRev?.archivedAt) || (outputRef && !outputRev?.archivedAt));
-      const mapped = mapShotState(op.state, primaryRun.state, playableMedia);
+      const opIndexInRun = primaryRun.operations.indexOf(op);
+      const pendingAfterActiveUnknown = Boolean(
+        primaryUnknownVideo
+        && op.state === "pending"
+        && opIndexInRun > primaryUnknownVideo.operationIndex,
+      );
+      const mapped = mapShotState(op.state, primaryRun.state, playableMedia, pendingAfterActiveUnknown);
       shots.push({
         id: `${primaryRun.id}:op:${op.operationId}`,
         index: index + 1,
@@ -1064,7 +1108,10 @@ export function summarizeWorkStageStatus(params: {
     if (activeRun.state === "unknown") {
       isUnknown = true;
       stepTone = "warning";
-      stepLabel = "结果待核实（正在核对原任务，尚未确认成功）";
+      const unknownVideo = resolveUniqueRunningUnknownVideo(activeRun);
+      stepLabel = unknownVideo
+        ? `正在核对第 ${unknownVideo.index}/${unknownVideo.total} 镜（结果未确认，保留原任务不重发）`
+        : "结果待核实（正在核对原任务，尚未确认成功）";
     } else if (activeRun.state === "cancel_requested") {
       stepTone = "warning";
       stepLabel = "正在确认停止结果";

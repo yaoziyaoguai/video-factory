@@ -1588,31 +1588,76 @@ export interface EventSubscription {
   close(): void;
 }
 
-// 快照成功后才重建 SSE；失败退避，网络恢复或回到页面时立即再试。
+const FAST_RECOVERY_ATTEMPTS = 6;
+const MAX_RECOVERY_ATTEMPTS = FAST_RECOVERY_ATTEMPTS + 6;
+const SLOW_RECOVERY_INTERVAL_MS = 30_000;
+
+// 快照成功后才重建 SSE；先 6 次指数退避，耗尽后仅在页面可见且在线时每 30 秒慢试最多 6 次，
+// 切后台或离线暂停慢试，网络恢复或回到前台时立即再试。
 export function recoverSnapshot(read: () => Promise<boolean>, onExhausted: () => void): () => void {
   let stopped = false, reading = false, attempts = 0;
   let timer: number | undefined;
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  const canSlowRetry = () => document.visibilityState === "visible" && navigator.onLine !== false;
+  const schedule = (delayMs: number, slow: boolean) => {
+    clearTimer();
+    if (stopped || (slow && !canSlowRetry())) return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      if (stopped || (slow && !canSlowRetry())) return;
+      void retry();
+    }, delayMs);
+  };
   const stop = () => {
     stopped = true;
-    window.clearTimeout(timer);
+    clearTimer();
     window.removeEventListener("online", resume);
-    document.removeEventListener("visibilitychange", visible);
+    window.removeEventListener("offline", onOffline);
+    document.removeEventListener("visibilitychange", onVisibility);
   };
   const retry = async () => {
     if (stopped || reading) return;
     reading = true;
-    const success = await read();
-    reading = false;
+    let success = false;
+    try {
+      success = await read();
+    } finally {
+      reading = false;
+    }
     if (stopped) return;
     if (success) { stop(); return; }
     attempts++;
-    if (attempts >= 6) { onExhausted(); return; }
-    timer = window.setTimeout(() => void retry(), Math.min(1000 * 2 ** (attempts - 1), 15000));
+    if (attempts >= FAST_RECOVERY_ATTEMPTS) {
+      onExhausted();
+      if (attempts < MAX_RECOVERY_ATTEMPTS) schedule(SLOW_RECOVERY_INTERVAL_MS, true);
+      return;
+    }
+    schedule(Math.min(1000 * 2 ** (attempts - 1), 15000), false);
   };
-  const resume = () => { if (!stopped) { attempts = 0; window.clearTimeout(timer); void retry(); } };
-  const visible = () => { if (document.visibilityState === "visible") resume(); };
+  const resume = () => {
+    if (stopped) return;
+    attempts = 0;
+    clearTimer();
+    void retry();
+  };
+  const onOffline = () => {
+    if (attempts >= FAST_RECOVERY_ATTEMPTS) clearTimer();
+  };
+  const onVisibility = () => {
+    if (document.visibilityState === "visible") {
+      if (navigator.onLine !== false) resume();
+    } else if (attempts >= FAST_RECOVERY_ATTEMPTS) {
+      clearTimer();
+    }
+  };
   window.addEventListener("online", resume);
-  document.addEventListener("visibilitychange", visible);
+  window.addEventListener("offline", onOffline);
+  document.addEventListener("visibilitychange", onVisibility);
   void retry();
   return stop;
 }

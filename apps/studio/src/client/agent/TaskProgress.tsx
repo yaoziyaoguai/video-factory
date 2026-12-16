@@ -2,6 +2,7 @@ import { memo, useEffect, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Clock3, Square, TriangleAlert, WifiOff } from "lucide-react";
 import type { ArtifactHead, ArtifactRevision, ContextStatus, EditJob, Message, RequestProgress, Run, Work } from "../../shared/agent/generated/contracts.js";
 import type { EditTaskEntry } from "./useEditSession.js";
+import { resolveUniqueRunningUnknownVideo } from "./work-workbench-model.js";
 import { resolveTerminalRequestIds } from "./workspace-state.js";
 
 function elapsed(since: string, now: number): string {
@@ -91,12 +92,16 @@ export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, 
   const waiting = !disconnected && !stopping && !compacting && current?.phase === "thinking"
     && current.label === "等待模型响应" && now - Date.parse(current.updatedAt) >= 8000;
   const unknownRuns = runs.filter(run => run.state === "unknown");
+  const singleUnknownVideo = unknownRuns.length === 1 && runs.length === 1
+    ? resolveUniqueRunningUnknownVideo(unknownRuns[0]!)
+    : null;
   const label = disconnected ? "进展暂未同步" : stopping ? "正在停止本轮"
     : compacting ? "正在整理会话历史"
     : current ? current.phase === "tool_completed" ? `${scope}${current.label}已完成，正在处理下一步`
       : current.phase === "tool_failed" ? `${scope}${current.label}未完成，正在处理结果`
       : `正在${scope ? `为${scope}` : ""}${current.label}`
     : activeRequestId ? "正在处理请求"
+    : singleUnknownVideo ? `正在核对第 ${singleUnknownVideo.index}/${singleUnknownVideo.total} 镜（结果未确认）`
     : unknownRuns.length === 1 && runs.length === 1 ? "正在核对原任务"
     : unknownRuns.length > 0 ? `${unknownRuns.length} 项制作结果待核实`
     : runs.length ? "后台制作中" : "等待开始";
@@ -128,7 +133,10 @@ export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, 
       const videoOps = run.operations.filter(operation => operation.kind === "video");
       const playableVideoOps = videoOps.filter(operation => operation.state === "succeeded" && Boolean(operation.media?.blobId)).length;
       const operation = run.operations.find(item => item.state === "running");
-      const phase = run.state === "unknown" ? "执行结果待核实" : run.state === "cancel_requested" ? "正在确认停止结果"
+      const unknownVideo = resolveUniqueRunningUnknownVideo(run);
+      const phase = run.state === "unknown"
+        ? (unknownVideo ? `正在核对第 ${unknownVideo.index}/${unknownVideo.total} 镜（结果未确认）` : "执行结果待核实")
+        : run.state === "cancel_requested" ? "正在确认停止结果"
         : run.state === "queued" ? "等待制作" : operation ? { video: "正在生成视频", music: "正在生成音乐", image: "正在生成图片", speech: "正在生成配音", render: "正在渲染成片" }[operation.kind] : "制作中";
       return <div className="agent-task-run" key={run.id} data-state={run.state}>
         <button type="button" onClick={() => onOpenRun(run.id)}>{run.title}<ChevronRight /></button><span data-state={run.state}>{phase}</span>

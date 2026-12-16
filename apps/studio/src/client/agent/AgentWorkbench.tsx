@@ -495,6 +495,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [unseenMessages, setUnseenMessages] = useState(false);
   const [streamCursor, setStreamCursor] = useState<{ id: string; cursor: string; generation: number } | null>(null);
   const streamFailures = useRef<{ id: string; count: number } | null>(null);
+  // 同步记录断流中的会话与视图代际及当前恢复句柄，供业务快照发请求前判断是否升级为完整重连并及时停掉旧恢复。
+  const disconnectedStream = useRef<{ id: string; generation: number } | null>(null);
+  const activeRecoveryStop = useRef<(() => void) | null>(null);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -596,10 +599,18 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const generation = viewGeneration.current.token;
     const sequence = (reads.current.get(id) ?? 0) + 1;
     reads.current.set(id, sequence);
+    const isAnchorWindow = typeof windowMode === "string" && windowMode !== "latest";
+    // 在发请求前捕获断流事实：只有当前会话最新快照在断流后发起时才升级为完整 reset，
+    // 断流前已在途、后台轮询或锚点窗口的快照不得误触发重订阅。
+    const disconnectedBeforeRead = !isAnchorWindow
+      && activeId.current === id
+      && disconnectedStream.current?.id === id
+      && disconnectedStream.current.generation === generation;
+    const effectiveReset = resetStream || disconnectedBeforeRead;
     try {
       let anchorId: string | null = null;
       let anchorPage: Awaited<ReturnType<typeof agentApi.anchorMessages>> | null = null;
-      if (typeof windowMode === "string" && windowMode !== "latest") {
+      if (isAnchorWindow) {
         anchorId = windowMode;
         anchorPage = await agentApi.anchorMessages(id, windowMode);
       }
@@ -614,9 +625,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
           .map(ref => ref.artifactId),
       );
       const refresh = {
-        artifacts: [...new Set([...changedArtifactIds, ...staleRunOutputArtifactIds, ...changedMessages.flatMap(message => message.references.artifacts.map(ref => ref.artifactId)), ...(resetStream ? known?.artifacts.map(item => item.id) ?? [] : [])])].filter(itemId => !snapshot.artifacts.items.some(item => item.id === itemId)),
-        proposals: [...new Set([...changedMessages.flatMap(message => message.references.proposalIds), ...(resetStream ? known?.proposals.map(item => item.id) ?? [] : [])])].filter(itemId => !snapshot.proposals.items.some(item => item.id === itemId)),
-        runs: [...new Set([...changedMessages.flatMap(message => message.references.runIds), ...(known?.runs.filter(run => resetStream || !runEnded(run.state) || (run.finance != null && run.finance.state !== "settled")).map(run => run.id) ?? [])])].filter(itemId => !snapshot.runs.items.some(item => item.id === itemId)),
+        artifacts: [...new Set([...changedArtifactIds, ...staleRunOutputArtifactIds, ...changedMessages.flatMap(message => message.references.artifacts.map(ref => ref.artifactId)), ...(effectiveReset ? known?.artifacts.map(item => item.id) ?? [] : [])])].filter(itemId => !snapshot.artifacts.items.some(item => item.id === itemId)),
+        proposals: [...new Set([...changedMessages.flatMap(message => message.references.proposalIds), ...(effectiveReset ? known?.proposals.map(item => item.id) ?? [] : [])])].filter(itemId => !snapshot.proposals.items.some(item => item.id === itemId)),
+        runs: [...new Set([...changedMessages.flatMap(message => message.references.runIds), ...(known?.runs.filter(run => effectiveReset || !runEnded(run.state) || (run.finance != null && run.finance.state !== "settled")).map(run => run.id) ?? [])])].filter(itemId => !snapshot.runs.items.some(item => item.id === itemId)),
       };
       // 同一补读入口用于快照、历史页和事件；一项失败不会拒绝整页。
       const refs = await hydrateReferences(snapshot.messages.items, {
@@ -713,11 +724,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       const arrived = snapshot.messages.items.filter(item => !prior.messages.some(old => old.id === item.id));
       if (windowSeq === null && !pinnedBottom.current && arrived.length) setUnseenMessages(true);
       if (chatHiddenRef.current && arrived.some(item => item.role !== "user")) setChatUnread(true);
-      setStreamCursor(current => !current || current.id !== id || resetStream
+      if (effectiveReset) {
+        if (disconnectedStream.current?.id === id && disconnectedStream.current.generation === generation) {
+          disconnectedStream.current = null;
+        }
+        activeRecoveryStop.current?.();
+      }
+      setStreamCursor(current => !current || current.id !== id || effectiveReset
         ? { id, cursor: snapshot.eventCursor, generation: (current?.generation ?? 0) + 1 } : current);
       const unsynced = refresh.artifacts.some(itemId => refs.errors[`artifact:${itemId}`])
         || refresh.proposals.some(itemId => refs.errors[`proposal:${itemId}`]) || refresh.runs.some(itemId => refs.errors[`run:${itemId}`]);
-      setConnectionState(unsynced ? "部分最新状态尚未同步，请重新连接。当前阅读和草稿已保留。" : "");
+      const stillDisconnected = disconnectedStream.current?.id === id && disconnectedStream.current.generation === generation;
+      if (!stillDisconnected) {
+        setConnectionState(unsynced ? "部分最新状态尚未同步，请重新连接。当前阅读和草稿已保留。" : "");
+      } else if (unsynced) {
+        setConnectionState("部分最新状态尚未同步，请重新连接。当前阅读和草稿已保留。");
+      }
       return true;
     } catch (error) {
       if (!mounted.current || activeId.current !== id || reads.current.get(id) !== sequence || viewGeneration.current.token !== generation) return false;
@@ -940,6 +962,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     openIntent.current++;
     userArtifactOpens.current = 0;
     setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setFinishedVideoFeedback(null); setPlaybackAnchor(null); setStreamingRequest(null); setStreamCursor(null);
+    disconnectedStream.current = null;
+    activeRecoveryStop.current?.();
     setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setReviewReceipts({}); setConnectionState(""); setStreamDisconnected(false);
     const navigation = draftNavigation.current;
     draftNavigation.current = null;
@@ -963,8 +987,18 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const batch = snapshotBatch.current;
     window.clearTimeout(batch.timer);
     snapshotBatch.current = { pending: false, reading: false, artifacts: new Set() };
-    const stopRecovery = recoverSnapshot(() => refreshSnapshot(conversationId, true, anchorParam ?? "latest"),
-      () => setConnectionState("暂时无法恢复连接。草稿已保留，可以重新连接；网络恢复或回到页面时会再次尝试。"));
+    const entryGeneration = viewGeneration.current.token;
+    const stopEntryRecovery = recoverSnapshot(() => refreshSnapshot(conversationId, true, anchorParam ?? "latest"),
+      () => {
+        if (activeId.current === conversationId && viewGeneration.current.token === entryGeneration) {
+          setConnectionState("暂时无法恢复连接。草稿已保留，可以重新连接；网络恢复或回到页面时会再次尝试。");
+        }
+      });
+    const stopRecovery = () => {
+      stopEntryRecovery();
+      if (activeRecoveryStop.current === stopRecovery) activeRecoveryStop.current = null;
+    };
+    activeRecoveryStop.current = stopRecovery;
     return () => { stopRecovery(); window.clearTimeout(snapshotBatch.current.timer); };
   }, [conversationId, anchorParam, refreshSnapshot]);
 
@@ -982,6 +1016,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     let deltaRequest = "";
     const seen = new Set<string>();
     const id = streamCursor.id;
+    const streamGeneration = viewGeneration.current.token;
+    const stopThisRecovery = () => {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+      stopRecovery?.();
+      stopRecovery = undefined;
+      if (activeRecoveryStop.current === stopThisRecovery) activeRecoveryStop.current = null;
+    };
     const readingMessages = new Map<string, Promise<number | undefined>>();
     const readingHeads = new Map<string, Promise<ArtifactHead>>();
     const readHead = (artifactId: string, version?: number) => {
@@ -996,6 +1038,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     };
     const contextSequences = new Map<string, number>();
     const live = (requestId: string) => !cache.current.get(id)?.requestMessages.some(message => message.requestId === requestId && ["completed", "failed", "stopped"].includes(message.state));
+    if (disconnectedStream.current?.id === id && disconnectedStream.current.generation === streamGeneration) {
+      disconnectedStream.current = null;
+    }
+    activeRecoveryStop.current?.();
     setStreamDisconnected(false);
     const activeOnSubscribe = cache.current.get(id)?.activeRequestId ?? null;
     const subscription = subscribeEvents(id, streamCursor.cursor, {
@@ -1096,6 +1142,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       onReset: reason => {
         if (disposed || disconnected || activeId.current !== id) return;
         disconnected = true;
+        disconnectedStream.current = { id, generation: streamGeneration };
+        // 推进本会话快照序号，确保断流前已在途的普通快照返回时被丢弃，不覆盖视图或空清重连提示。
+        reads.current.set(id, (reads.current.get(id) ?? 0) + 1);
         setStreamDisconnected(true);
         window.clearTimeout(stableTimer);
         window.clearTimeout(deltaTimer);
@@ -1103,10 +1152,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         timingTracker.handleStreamReset(id);
         forgetAutoSendTiming(id);
         setStreamingRequest(null); setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setConnectionState("连接已中断，正在重新同步…");
+        activeRecoveryStop.current?.();
+        activeRecoveryStop.current = stopThisRecovery;
         const recover = () => {
-          if (disposed || activeId.current !== id) return;
+          if (disposed || activeId.current !== id || disconnectedStream.current?.id !== id || disconnectedStream.current.generation !== streamGeneration) return;
           stopRecovery = recoverSnapshot(() => refreshSnapshot(id, true),
-            () => setConnectionState("连接尚未恢复，当前阅读和草稿已保留。可手动重连；网络恢复后也会再试。"));
+            () => {
+              if (disposed || activeId.current !== id || disconnectedStream.current?.id !== id || disconnectedStream.current.generation !== streamGeneration) return;
+              setConnectionState("连接尚未恢复，当前阅读和草稿已保留。可手动重连；网络恢复后也会再试。");
+            });
         };
         const failures = streamFailures.current?.id === id ? streamFailures.current.count : 0;
         if (reason !== "offline") streamFailures.current = { id, count: failures + 1 };
@@ -1118,8 +1172,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     return () => {
       disposed = true;
       subscription.close();
-      stopRecovery?.();
-      window.clearTimeout(reconnectTimer);
+      stopThisRecovery();
       window.clearTimeout(stableTimer);
       window.clearTimeout(deltaTimer);
       if (!disconnected) timingTracker.abandonConversation(id);

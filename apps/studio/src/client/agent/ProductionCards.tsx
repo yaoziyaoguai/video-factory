@@ -6,7 +6,13 @@ import type {
 } from "../../shared/agent/generated/contracts.js";
 import { projectFileMime } from "../../shared/agent/project-files.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
-import { describeAutoEditHint, getProposalAutoEdit, type ProposalAutoEditState, type ProposalWithAutoEdit } from "./work-workbench-model.js";
+import {
+  describeAutoEditHint,
+  getProposalAutoEdit,
+  resolveUniqueRunningUnknownVideo,
+  type ProposalAutoEditState,
+  type ProposalWithAutoEdit,
+} from "./work-workbench-model.js";
 import { runEnded } from "./workspace-state.js";
 import { blobUrl } from "./review-content.js";
 import { RevisionExports } from "./RevisionExports.js";
@@ -1697,9 +1703,17 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
   const percent = run.state === "succeeded" ? 100
     : run.state === "unknown" ? null
     : finished < run.operations.length ? Math.round((finished / run.operations.length) * 100) : null;
+  const activeUnknownVideo = resolveUniqueRunningUnknownVideo(run);
+  const runHeaderStateLabel = activeUnknownVideo
+    ? `正在核对第 ${activeUnknownVideo.index}/${activeUnknownVideo.total} 镜`
+    : RUN_STATE_LABEL[run.state];
+  // unknown 单行提示优先展示后端具体说明原文（避免叠加前缀或与底部 issue 重复两遍警告），无具体说明时回退默认核对提示。
+  const unknownNote = run.state === "unknown"
+    ? (run.issue?.message.trim() || "执行结果待核实，尚未确认成功；核对完成前请勿重复提交制作。")
+    : null;
   return <div className="agent-run" data-state={run.state}>
-    <header><strong>{run.title}</strong><span>{RUN_STATE_LABEL[run.state]}</span></header>
-    {run.state === "unknown" ? <p className="agent-run-unknown-note" role="status">执行结果待核实，尚未确认成功；核对完成前请勿重复提交制作。</p> : null}
+    <header><strong>{run.title}</strong><span>{runHeaderStateLabel}</span></header>
+    {unknownNote ? <p className="agent-run-unknown-note" role="status">{unknownNote}</p> : null}
     {(() => {
       if (candidateRun) {
         return <FlowOriginalSummary
@@ -1740,16 +1754,22 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
     <p>{run.operations.length} 个制作步骤 · 已完成 {finished}{percent !== null ? `（${percent}%）` : ""}
       {videoOps.length > 0 ? ` · 已可播放 ${playableShots}/${videoOps.length} ${isCandidate ? "版" : "镜"}` : null}
       {(originals || isCandidate) && finished > outputs.length ? ` · ${finished - outputs.length} ${isCandidate ? "个候选" : "条原片"}暂不可查看` : null}</p>
-    <ol className="agent-run-operations">{run.operations.map(op => {
+    <ol className="agent-run-operations">{run.operations.map((op, index) => {
+      const pendingAfterActiveUnknown = Boolean(
+        activeUnknownVideo
+        && op.state === "pending"
+        && index > activeUnknownVideo.operationIndex,
+      );
+      const isUnknownOp = run.state === "unknown" && op.state !== "succeeded" && !pendingAfterActiveUnknown;
       const opStateLabel = op.state === "pending" && ended ? "未执行"
-        : run.state === "unknown" && op.state !== "succeeded" ? "结果待核实"
+        : isUnknownOp ? "结果待核实"
         : OP_STATE_LABEL[op.state];
-      return <li key={op.operationId} data-state={run.state === "unknown" && op.state !== "succeeded" ? "unknown" : op.state}>
+      return <li key={op.operationId} data-state={isUnknownOp ? "unknown" : op.state}>
       <span>{operationLabel(op, run.operations, originals, isCandidate)}{originals || isCandidate ? flowOriginalFacts(op, simulated) : flowVideoOutputFacts(op, simulated)}</span><small>{opStateLabel}</small>
     </li>;
     })}</ol>
     {simulated ? <p className="agent-model-note">模拟执行 · 无真实媒体扣费</p> : null}
-    {run.issue ? <p role="status">{run.issue.message}</p> : null}
+    {run.issue && run.state !== "unknown" ? <p role="status">{run.issue.message}</p> : null}
     {run.audioSummary ? <AudioSummaryView summary={run.audioSummary} title="本次制作的声音" /> : null}
     <ColabRunEvidence run={run} />
     <FlowRunEvidence run={run} proposal={proposal} originals={originals} candidates={isCandidate} />
