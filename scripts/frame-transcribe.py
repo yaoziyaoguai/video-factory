@@ -26,7 +26,9 @@ def speech_edges(pcm):
 
 def transcribe_window(model, samples, language):
     # 保留词边缘所需的短上下文。默认较长的补边在安静片尾可能重复上一次起词。
-    decode_options = dict(beam_size=3, word_timestamps=True, condition_on_previous_text=False,
+    # 限制回退温度到 (0.0, 0.2) 且单次采样，避免默认 0.4–1.0×best_of=5 在重复句或安静片尾触发多轮采样卡顿与随机幻觉。
+    decode_options = dict(beam_size=3, best_of=1, temperature=(0.0, 0.2),
+                          word_timestamps=True, condition_on_previous_text=False,
                           vad_filter=True, vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 160})
     segments, info = model.transcribe(samples, language=language,
                                       initial_prompt=CHINESE_PROMPT if language == "zh" else None,

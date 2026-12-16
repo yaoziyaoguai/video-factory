@@ -375,7 +375,7 @@ export class EditService {
             process.env.FRAME_ASR_MODEL_REVISION ?? "default",
             process.env.FRAME_ASR_LANGUAGE ?? "auto",
             audioLeadMs,
-            "words-vad-v4",
+            "words-vad-v5",
           ]);
           const cached = this.db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?")
             .pluck()
@@ -491,7 +491,7 @@ export class EditService {
         source.hasAudio = facts.hasAudio;
         source.durationMs = facts.videoDurationMs;
         if (!source.hasAudio) throw new AgentError("INVALID_INPUT", `第 ${slot + 1} 个视频没有声音轨，请改用实拍选段。`);
-        const key = digestOf([source.digest, "a:0", process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base", process.env.FRAME_ASR_MODEL_REVISION ?? "default", process.env.FRAME_ASR_LANGUAGE ?? "auto", facts.audioLeadMs, "words-vad-v4"]);
+        const key = digestOf([source.digest, "a:0", process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base", process.env.FRAME_ASR_MODEL_REVISION ?? "default", process.env.FRAME_ASR_LANGUAGE ?? "auto", facts.audioLeadMs, "words-vad-v5"]);
         const cached = this.db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?").pluck().get(scope.ownerId, scope.conversationId, key) as string | undefined;
         if (cached !== undefined) job.cacheHits++;
         const timing: SpeechTiming = cached === undefined ? await this.transcribe(file, signal, progress, facts.audioLeadMs) : JSON.parse(cached);
