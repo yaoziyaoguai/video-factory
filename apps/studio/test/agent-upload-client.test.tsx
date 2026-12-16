@@ -2082,6 +2082,64 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
     expect(screen.getByText(/正在校验原文件 50% · 25 MiB \/ 50 MiB/)).toBeVisible();
     expect(screen.getByRole("button", { name: "校验中…" })).toBeDisabled();
   });
+
+  it("UploadChips 对预计剩余时间统一取整一次再进位，不出现 60 秒且保留合法零值", () => {
+    const file = new File([new Uint8Array(1024)], "clip.mp4", { type: "video/mp4" });
+    const totalBytes = 64 * 1024 * 1024;
+    const speed = 1000;
+    const renderDetail = (overrides: Partial<PendingUpload>) => {
+      const view = render(<UploadChips
+        pending={[{
+          id: "eta-1",
+          owner: "conv-1",
+          file,
+          phase: "uploading",
+          stage: "sending",
+          progress: 0.25,
+          totalBytes,
+          confirmedBytes: 0,
+          inFlightBytes: 0,
+          bytesPerSecond: speed,
+          confirmedAt: Date.now(),
+          controller: new AbortController(),
+          ...overrides,
+        }]}
+        onCancel={() => {}}
+      />);
+      const text = view.container.querySelector(".agent-upload-caption small")?.textContent ?? "";
+      view.unmount();
+      return text;
+    };
+
+    const cases: ReadonlyArray<readonly [number, string]> = [
+      [400, "约 1 秒"],
+      [45_000, "约 45 秒"],
+      [59_600, "约 1 分"],
+      [119_600, "约 2 分"],
+      [125_000, "约 2 分 5 秒"],
+      [359_600, "约 6 分"],
+      [3_599_600, "约 1.0 小时"],
+      [5_400_000, "约 1.5 小时"],
+    ];
+    for (const [remainingBytes, expectedEta] of cases) {
+      const detail = renderDetail({ confirmedBytes: totalBytes - remainingBytes, inFlightBytes: 0 });
+      expect(detail.split(" · ").at(-1)).toBe(expectedEta);
+      expect(detail).not.toContain("60 秒");
+    }
+
+    // 保留合法零值：confirmedBytes=0 正常展示 0% 与进位 ETA；remaining=0 或 0/负数/非有限速率不显示 ETA
+    const zeroConfirmed = renderDetail({ totalBytes: 359_600, confirmedBytes: 0, inFlightBytes: 0 });
+    expect(zeroConfirmed).toContain("正在发送 0%");
+    expect(zeroConfirmed.split(" · ").at(-1)).toBe("约 6 分");
+    expect(renderDetail({ totalBytes: 1_000_000, confirmedBytes: 600_000, inFlightBytes: 400_000 })).not.toContain("约 ");
+    for (const badSpeed of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(renderDetail({ totalBytes: 1_000_000, confirmedBytes: 0, bytesPerSecond: badSpeed })).not.toContain("约 ");
+    }
+
+    // 非分片 loadedBytes 路径共用同一进位规则
+    const loadedDetail = renderDetail({ confirmedBytes: undefined, inFlightBytes: undefined, totalBytes: 359_600, loadedBytes: 0 });
+    expect(loadedDetail.split(" · ").at(-1)).toBe("约 6 分");
+  });
 });
 
 function buildWavBytes(totalBytes: number, seed: number): Uint8Array<ArrayBuffer> {

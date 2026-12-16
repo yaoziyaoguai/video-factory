@@ -21,13 +21,15 @@ function formatSpeed(bytesPerSecond: number): string {
 
 function formatEta(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "";
-  if (seconds < 60) return `约 ${Math.max(1, Math.round(seconds))} 秒`;
-  if (seconds < 3600) {
-    const minutes = Math.floor(seconds / 60);
-    const remain = Math.round(seconds % 60);
+  // 先对总秒数取整一次再拆分进位，避免余秒单独四舍五入出现“约 5 分 60 秒”等异常显示。
+  const totalSeconds = Math.max(1, Math.round(seconds));
+  if (totalSeconds < 60) return `约 ${totalSeconds} 秒`;
+  if (totalSeconds < 3600) {
+    const minutes = Math.floor(totalSeconds / 60);
+    const remain = totalSeconds % 60;
     return remain > 0 ? `约 ${minutes} 分 ${remain} 秒` : `约 ${minutes} 分`;
   }
-  return `约 ${(seconds / 3600).toFixed(1)} 小时`;
+  return `约 ${(totalSeconds / 3600).toFixed(1)} 小时`;
 }
 
 function FileIcon({ type }: { type: string }) {
