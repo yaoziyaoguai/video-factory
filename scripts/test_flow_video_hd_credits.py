@@ -1593,6 +1593,236 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
                 self.assertNotIn("available_balance", choice["hd_download_policy"])
                 self.assertEqual(choice["download_option"], "1080p_credits")
 
+    def test_direct_video_command_popover_mode_and_slider_matrix(self) -> None:
+        """Verify direct /video command (prod-pop.json structure) in popover mode, duration slider, and compiled AT-SPI helper."""
+        base_states = ["enabled", "focusable", "sensitive", "showing", "visible"]
+
+        def ctrl(index: int, role: str, name: str, *, extra_states: tuple[str, ...] = (), **extra: object) -> dict:
+            return {
+                "index": index,
+                "role": role,
+                "name": name,
+                "text": "",
+                "description": "",
+                "states": sorted([*base_states, *extra_states]),
+                "in_grid": False,
+                "in_menu": False,
+                **extra,
+            }
+
+        def build_controls(
+            *,
+            grid_video_pressed: bool = False,
+            prompt: str = "请描述视频内容",
+            remove_pos: str = "before",
+            trigger: str | None = "设置触发器",
+            model_family: str | None = "选择模型系列",
+            res_checked: str | None = "720p",
+            slider_dur: object = 15,
+            slider_pos: str = "after",
+            slider_tag: str = "input",
+            x_checked: str | None = "x1",
+            extra_before: tuple[dict, ...] = (),
+            extra_panel: tuple[dict, ...] = (),
+        ) -> list[dict]:
+            items = [
+                ctrl(3, "link", "所有媒体", extra_states=("active", "visited")),
+                ctrl(17, "toggle button", "所有媒体", extra_states=() if grid_video_pressed else ("pressed",)),
+                ctrl(18, "toggle button", "图片"),
+                ctrl(19, "toggle button", "视频", extra_states=("pressed",) if grid_video_pressed else ()),
+                ctrl(32, "entry", prompt, text="\ufffc", has_draft=False, extra_states=("editable", "multi line", "selectable text")),
+                *extra_before,
+            ]
+            if remove_pos == "before":
+                items.append(ctrl(34, "button", "移除命令"))
+            slider_ctrl = ctrl(42, "slider", "时长", tag=slider_tag, duration_seconds=slider_dur, extra_states=("horizontal",))
+            if slider_pos == "before":
+                items.append(slider_ctrl)
+            if trigger is not None:
+                items.append(ctrl(35, "button", trigger, text="Omni 1.2 Flash15 秒x1", extra_states=("focused",)))
+            if remove_pos == "after":
+                items.append(ctrl(36, "button", "移除命令"))
+            items.extend([
+                ctrl(36, "button", "开始生成", states=["showing", "visible"]),
+                ctrl(37, "radio button", "16:9", text="16:9", extra_states=("checkable", "checked")),
+                ctrl(38, "radio button", "9:16", text="9:16", extra_states=("checkable",)),
+            ])
+            if model_family is not None:
+                items.append(ctrl(39, "button", model_family, extra_states=("expandable", "has popup")))
+            if res_checked is not None:
+                items.extend([
+                    ctrl(40, "radio button", "360p 360p 分辨率的清晰度较低，生成速度较快", extra_states=("checkable", *(["checked"] if res_checked == "360p" else []))),
+                    ctrl(41, "radio button", "720p", text="720p", extra_states=("checkable", *(["checked"] if res_checked == "720p" else []))),
+                ])
+            if slider_pos == "after":
+                items.append(slider_ctrl)
+            if x_checked is not None:
+                items.extend(
+                    ctrl(43 + i, "radio button", f"x{i + 1}", text=f"x{i + 1}", extra_states=("checkable", *(["checked"] if x_checked == f"x{i + 1}" else [])))
+                    for i in range(4)
+                )
+            items.append(ctrl(47, "link", "60 个点数", text="60 个点数"))
+            items.extend(extra_panel)
+            return items
+
+        project_url = "https://flow.google.com/project/direct-video-1"
+
+        def snap_of(controls: list[dict]) -> dict:
+            return {"address_url": project_url, "texts": ["60 个点数"], "controls": controls}
+
+        # 1) 正例：真实 prod-pop.json 直接 /video 命令态（网格「视频」未按/已按、8s/15s）均零误点放行，并识别时长滑块
+        for grid_pressed, dur in ((False, 8), (False, 15), (True, 8), (True, 15)):
+            with self.subTest(positive=(grid_pressed, dur)):
+                controls = build_controls(grid_video_pressed=grid_pressed, slider_dur=dur)
+                snap = snap_of(controls)
+                self.assertTrue(ui._is_direct_video_command_popover(controls))
+                with (
+                    mock.patch.object(self.driver, "_click_control") as click_mock,
+                    mock.patch.object(self.driver, "_close_settings_popover", return_value=snap) as close_mock,
+                ):
+                    self.assertIs(self.driver._ensure_popover_video_mode(snap), snap)
+                click_mock.assert_not_called()
+                close_mock.assert_not_called()
+                slider = ui._video_duration_slider(controls, 1)
+                self.assertIsNotNone(slider)
+                self.assertEqual((slider["index"], slider["duration_seconds"]), (42, dur))
+
+        # 2) 旧版弹层显式 radio「视频」：仍点击弹层单选（绝不点网格 toggle），未选中时滑块被拒
+        old_unchecked = build_controls(
+            prompt="您希望创作什么？",
+            remove_pos="none",
+            extra_panel=(ctrl(50, "radio button", "图片"), ctrl(51, "radio button", "视频")),
+        )
+        old_checked = build_controls(
+            prompt="您希望创作什么？",
+            remove_pos="none",
+            extra_panel=(ctrl(50, "radio button", "图片"), ctrl(51, "radio button", "视频", extra_states=("checked",))),
+        )
+        self.assertIsNone(ui._video_duration_slider(old_unchecked, 1))
+        self.assertIsNotNone(ui._video_duration_slider(old_checked, 1))
+        clicked_indices: list[int] = []
+        with (
+            mock.patch.object(self.driver, "_click_control", side_effect=lambda c, *, not_submitted: clicked_indices.append(c["index"])),
+            mock.patch.object(self.driver, "_snapshot", return_value=snap_of(old_checked)),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            self.driver._ensure_popover_video_mode(snap_of(old_unchecked))
+        self.assertEqual(clicked_indices, [51])
+
+        # 3) 反例矩阵：图片命令/比例、无命令旧页、缺控件、智能体、顺序错乱、无触发器网格筛选，双入口一律拒绝且零点击
+        neg_cases = {
+            "image_cmd_grid_unpressed": build_controls(prompt="请描述图片内容", grid_video_pressed=False),
+            "image_cmd_grid_pressed": build_controls(prompt="请描述图片内容", grid_video_pressed=True),
+            "image_ratio_1x1_in_panel": build_controls(extra_panel=(ctrl(48, "radio button", "1:1", extra_states=("checkable",)),)),
+            "image_ratio_4x3_in_panel": build_controls(extra_panel=(ctrl(48, "radio button", "4:3", extra_states=("checkable",)),)),
+            "generic_prompt_grid_video_pressed": build_controls(prompt="您希望创作什么？", remove_pos="none", grid_video_pressed=True),
+            "missing_remove_cmd": build_controls(remove_pos="none", grid_video_pressed=True),
+            "remove_after_trigger": build_controls(remove_pos="after", grid_video_pressed=True),
+            "duplicate_multiline_entry": build_controls(extra_before=(ctrl(33, "entry", "额外输入", extra_states=("editable", "multi line")),)),
+            "duplicate_trigger": build_controls(extra_panel=(ctrl(52, "button", "设置触发器"),)),
+            "flow_agent_pressed": build_controls(
+                extra_before=(ctrl(10, "toggle button", "Flow 智能体", extra_states=("pressed",)),),
+                grid_video_pressed=True,
+            ),
+            "panel_image_radio_checked": build_controls(
+                extra_panel=(ctrl(50, "radio button", "图片", extra_states=("checked",)),),
+                grid_video_pressed=True,
+            ),
+            "missing_model_family": build_controls(model_family=None, grid_video_pressed=True),
+            "missing_720p": build_controls(res_checked=None, grid_video_pressed=True),
+            "missing_slider": build_controls(slider_pos="none", grid_video_pressed=True),
+            "missing_output_x": build_controls(x_checked=None, grid_video_pressed=True),
+            "no_trigger_with_grid_video_pressed": build_controls(trigger=None, grid_video_pressed=True),
+        }
+        for label, controls in neg_cases.items():
+            with self.subTest(neg=label):
+                snap = snap_of(controls)
+                self.assertFalse(ui._is_direct_video_command_popover(controls))
+                with (
+                    mock.patch.object(self.driver, "_click_control") as click_mock,
+                    mock.patch.object(self.driver, "_close_settings_popover", return_value=snap) as close_mock,
+                ):
+                    with self.assertRaises(UiDriverError) as ctx:
+                        self.driver._ensure_popover_video_mode(snap)
+                self.assertEqual((ctx.exception.code, ctx.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                click_mock.assert_not_called()
+                close_mock.assert_called_once()
+                self.assertIsNone(ui._video_duration_slider(controls, 1))
+
+        # 4) 滑块专项边界：缺失/非法/越界时长、分辨率非 720p、份数不符、滑块位于触发器前、非 input/in_menu 均拒绝
+        slider_bad_cases = {
+            "none_duration": build_controls(slider_dur=None),
+            "bool_duration": build_controls(slider_dur=True),
+            "too_short_duration": build_controls(slider_dur=2),
+            "too_long_duration": build_controls(slider_dur=16),
+            "res_360p_checked": build_controls(res_checked="360p"),
+            "output_x2_mismatch": build_controls(x_checked="x2"),
+            "slider_before_trigger": build_controls(slider_pos="before"),
+            "slider_non_input_tag": build_controls(slider_tag="div"),
+            "slider_in_menu": build_controls(slider_pos="none", extra_panel=(ctrl(42, "slider", "时长", tag="input", duration_seconds=8, in_menu=True),)),
+        }
+        for label, controls in slider_bad_cases.items():
+            with self.subTest(slider_bad=label):
+                self.assertIsNone(ui._video_duration_slider(controls, 1))
+
+        # 5) 内联 _ATSPI_HELPER_SCRIPT 编译与同源 helper / set_video_duration 执行回归（防止 inspect.getsource 漏注入）
+        fake_pyatspi = types.ModuleType("pyatspi")
+        fake_gi = types.ModuleType("gi")
+        fake_gi_repo = types.ModuleType("gi.repository")
+        fake_gi_repo.GLib = types.SimpleNamespace(Error=Exception)
+        fake_gi.repository = fake_gi_repo
+        atspi_ns: dict = {"__name__": "atspi_helper_test"}
+        code = compile(ui._ATSPI_HELPER_SCRIPT, "<atspi_helper>", "exec")
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi, "gi": fake_gi, "gi.repository": fake_gi_repo}):
+            exec(code, atspi_ns)
+
+        for helper_name in ("_settings_trigger_index", "_is_direct_video_command_popover", "_video_duration_slider"):
+            self.assertIn(helper_name, atspi_ns)
+
+        direct_8s = build_controls(grid_video_pressed=False, slider_dur=8)
+        self.assertEqual(atspi_ns["_video_duration_slider"](direct_8s, 1)["index"], 42)
+        for bad_label in ("image_cmd_grid_pressed", "image_ratio_1x1_in_panel", "flow_agent_pressed"):
+            self.assertIsNone(atspi_ns["_video_duration_slider"](neg_cases[bad_label], 1))
+        for bad_label in ("none_duration", "too_short_duration", "too_long_duration"):
+            self.assertIsNone(atspi_ns["_video_duration_slider"](slider_bad_cases[bad_label], 1))
+
+        # 通过已编译脚本的 main("set_video_duration", ...) 验证 8s->15s 写入 offset=12，及非法态拒绝写入
+        slider_val = types.SimpleNamespace(currentValue=5)
+        live_slider = types.SimpleNamespace(queryValue=lambda: slider_val)
+
+        def run_set_duration(controls: list[dict], requested: str) -> dict:
+            def fake_collect(live_out=None):
+                if live_out is not None:
+                    live_out.extend([live_slider if i == 42 else None for i in range(48)])
+                return {"address_url": project_url, "controls": controls}
+
+            buf = io.StringIO()
+            atspi_ns["collect"] = fake_collect
+            with (
+                mock.patch.object(sys, "argv", ["atspi_helper", "set_video_duration", project_url, "42", "8", requested, "1"]),
+                redirect_stdout(buf),
+            ):
+                rc = atspi_ns["main"]()
+            self.assertEqual(rc, 0)
+            return json.loads(buf.getvalue().splitlines()[-1])
+
+        self.assertTrue(run_set_duration(direct_8s, "15")["do_action"])
+        self.assertEqual(slider_val.currentValue, 12)
+
+        slider_val.currentValue = 5
+        for bad_controls, req_dur in (
+            (neg_cases["image_cmd_grid_pressed"], "15"),
+            (neg_cases["image_ratio_1x1_in_panel"], "15"),
+            (neg_cases["missing_remove_cmd"], "15"),
+            (neg_cases["flow_agent_pressed"], "15"),
+            (slider_bad_cases["none_duration"], "15"),
+            (slider_bad_cases["too_short_duration"], "15"),
+            (slider_bad_cases["too_long_duration"], "15"),
+            (direct_8s, "12"),
+        ):
+            self.assertFalse(run_set_duration(bad_controls, req_dur)["do_action"])
+            self.assertEqual(slider_val.currentValue, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

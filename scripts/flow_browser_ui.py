@@ -173,6 +173,20 @@ _AGENT_SIDEBAR_HISTORY_MARKERS: tuple[str, ...] = (
     "open session history",
     "open chat history",
 )
+_GLOBAL_FLOW_SETTINGS_MARKERS: tuple[str, ...] = (
+    "使用新的 flow 智能体",
+    "use new flow agent",
+    "use the new flow agent",
+)
+_FLOW_TOUR_STEP_RE = re.compile(r"第\s*([1-9]\d*)\s*步\s*[（(]\s*共\s*([1-9]\d*)\s*步\s*[）)]")
+_FLOW_TOUR_FORBIDDEN_RE = re.compile(
+    r"(?:登录|账号已退出|密码|付款|支付|充值|结算|银行卡|订阅|购买|条款|隐私政策|隐私权政策|同意|授权|验证码"
+    r"|\b(?:sign in|log in|signed out|choose an account|password|payment|billing|subscribe|purchase|buy credits|"
+    r"checkout|credit card|pay now|free trial|terms|privacy policy|consent|accept|agree|captcha)\b)",
+    re.IGNORECASE,
+)
+_SLASH_VIDEO_EXACT_LABEL = "/video generate a video directly"
+_SLASH_ANY_CMD_RE = re.compile(r"^/[a-z][a-z0-9_-]*(?:\s|$)", re.IGNORECASE)
 _POLICY_BLOCKED_MARKERS: tuple[str, ...] = (
     "violates our policy",
     "policy violation",
@@ -416,25 +430,120 @@ def _receipt_has_unassigned_fee(texts: list[str]) -> bool:
     return bool(_RECEIPT_FEE_HINT.search(remaining))
 
 
+def _settings_trigger_index(controls: list[dict]) -> int | None:
+    # 返回唯一「设置触发器」在 controls 中的位置；缺失返回 None，多于一个返回 -1。
+    matches = [
+        pos for pos, c in enumerate(controls)
+        if not c.get("in_grid") and not c.get("in_menu")
+        and c.get("role") in ("button", "push button", "toggle button")
+        and "enabled" in c.get("states", ())
+        and ("设置触发器" in str(c.get("name", "")).strip().casefold()
+             or "settings trigger" in str(c.get("name", "")).strip().casefold())
+    ]
+    if not matches:
+        return None
+    return matches[0] if len(matches) == 1 else -1
+
+
+def _is_direct_video_command_popover(controls: list[dict]) -> bool:
+    # 确证新版 /video 直接视频命令弹层：触发器前有唯一视频专用提示框与移除命令，
+    # 触发器后不含图片/视频模式切换且具备视频弹层参数控件；绝不采信触发器前网格筛选。
+    trigger_pos = _settings_trigger_index(controls)
+    if trigger_pos is None or trigger_pos < 0:
+        return False
+    multiline_entries = []
+    remove_positions = []
+    for pos, c in enumerate(controls):
+        if c.get("in_grid") or c.get("in_menu"):
+            continue
+        role = c.get("role")
+        states = set(c.get("states", ()))
+        name_low = str(c.get("name", "")).strip().casefold()
+        if role in ("radio button", "toggle button") and name_low in ("flow 智能体", "flow agent") and (
+            {"checked", "pressed", "selected"} & states
+        ):
+            return False
+        if role == "radio button" and name_low in ("视频", "video", "图片", "image"):
+            return False
+        if role == "entry" and {"editable", "enabled", "multi line"} <= states:
+            multiline_entries.append((pos, name_low))
+        elif role in ("button", "push button") and "enabled" in states and name_low in ("移除命令", "remove command"):
+            remove_positions.append(pos)
+    if len(multiline_entries) != 1 or len(remove_positions) != 1:
+        return False
+    entry_pos, entry_name = multiline_entries[0]
+    remove_pos = remove_positions[0]
+    if entry_name not in ("请描述视频内容", "describe the video") or not (entry_pos < remove_pos < trigger_pos):
+        return False
+
+    panel = [c for c in controls[trigger_pos + 1:] if not c.get("in_grid") and not c.get("in_menu")]
+    has_aspect = has_model_family = has_720p = has_slider = has_output_x = False
+    for c in panel:
+        role = c.get("role")
+        states = set(c.get("states", ()))
+        name_low = str(c.get("name", "")).strip().casefold()
+        if role in ("radio button", "toggle button"):
+            if name_low in ("视频", "video", "图片", "image", "所有媒体", "all media"):
+                return False
+            if name_low in ("16:9", "9:16"):
+                has_aspect = True
+            elif re.match(r"^\d+:\d+(?:\s|$)", name_low):
+                return False
+            if name_low == "720p" or name_low.startswith("720p "):
+                has_720p = True
+            if re.fullmatch(r"x[1-8]", name_low):
+                has_output_x = True
+        elif role in ("button", "push button", "combo box") and "enabled" in states:
+            if any(mk in name_low for mk in ("选择模型系列", "select model", "model family")):
+                has_model_family = True
+        elif role == "slider" and name_low in ("时长", "duration") and {"enabled", "focusable"} <= states:
+            has_slider = True
+    return has_aspect and has_model_family and has_720p and has_slider and has_output_x
+
+
 def _video_duration_slider(controls: list[dict], output_count: int) -> dict | None:
-    # 写入前在同一棵树复核原生视频弹层；详情播放器、网格及智能体设置不能充当时长控件。
-    sliders = [c for c in controls if c.get("role") == "slider" and not c.get("in_grid")]
+    # 写入前在同一棵树复核原生视频弹层；详情播放器、网格筛选及智能体设置不能充当时长控件。
+    sliders = [(pos, c) for pos, c in enumerate(controls) if c.get("role") == "slider" and not c.get("in_grid")]
     if len(sliders) != 1:
         return None
-    slider = sliders[0]
+    slider_pos, slider = sliders[0]
+    dur = slider.get("duration_seconds")
     if (slider.get("name", "").casefold() not in ("时长", "duration")
             or slider.get("tag") != "input" or slider.get("in_menu")
+            or isinstance(dur, bool) or not isinstance(dur, int) or not 3 <= dur <= 15
             or not {"enabled", "focusable"} <= set(slider.get("states", []))):
         return None
-    checked = {
+    checked_all = {
         c.get("name", "").strip().casefold() for c in controls
         if not c.get("in_grid") and c.get("role") in ("radio button", "toggle button")
         and {"checked", "pressed", "selected"} & set(c.get("states", []))
     }
-    if (not checked.intersection(("视频", "video")) or checked.intersection(("flow 智能体", "flow agent"))
+    if (checked_all.intersection(("flow 智能体", "flow agent"))
             or any(c.get("role") == "radio button" and c.get("name", "").casefold() in ("图片", "image")
-                   and "checked" in c.get("states", []) for c in controls)
-            or not any(n == "720p" or n.startswith("720p ") for n in checked) or f"x{output_count}" not in checked):
+                   and "checked" in c.get("states", []) for c in controls)):
+        return None
+
+    trigger_pos = _settings_trigger_index(controls)
+    if trigger_pos == -1 or (trigger_pos is not None and slider_pos <= trigger_pos):
+        return None
+    panel = [c for c in (controls[trigger_pos + 1:] if trigger_pos is not None else controls) if not c.get("in_grid")]
+    panel_checked = {
+        c.get("name", "").strip().casefold() for c in panel
+        if c.get("role") in ("radio button", "toggle button")
+        and {"checked", "pressed", "selected"} & set(c.get("states", []))
+    }
+    if (not any(n == "720p" or n.startswith("720p ") for n in panel_checked)
+            or f"x{output_count}" not in panel_checked
+            or panel_checked.intersection(("图片", "image"))):
+        return None
+    has_all_media = any(c.get("name", "").strip().casefold() in ("所有媒体", "all media") for c in panel)
+    video_in_panel = any(
+        c.get("name", "").strip().casefold() in ("视频", "video")
+        and {"checked", "pressed", "selected"} & set(c.get("states", []))
+        and (c.get("role") == "radio button" or (c.get("role") == "toggle button" and not has_all_media))
+        for c in panel
+    )
+    if not video_in_panel and not _is_direct_video_command_popover(controls):
         return None
     return slider
 
@@ -771,6 +880,8 @@ RECEIPT_LABELS = """ + repr(_RECEIPT_LABELS) + r"""
 _KNOWN_RECEIPT_PRICE = re.compile(""" + repr(_KNOWN_RECEIPT_PRICE.pattern) + r""", re.IGNORECASE)
 _RECEIPT_FEE_HINT = re.compile(""" + repr(_RECEIPT_FEE_HINT.pattern) + r""", re.IGNORECASE)
 """ + inspect.getsource(_receipt_has_unassigned_fee) + r"""
+""" + inspect.getsource(_settings_trigger_index) + r"""
+""" + inspect.getsource(_is_direct_video_command_popover) + r"""
 """ + inspect.getsource(_video_duration_slider) + r"""
 """ + inspect.getsource(_expected_flow_video_hd_credits) + r"""
 """ + inspect.getsource(_classify_download_token) + r"""
@@ -3153,7 +3264,121 @@ def _is_music_side_chat_in_progress(
     return False
 
 
-def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Mapping[str, Any] | None, bool]:
+def _valid_bbox(bbox: Any) -> bool:
+    return isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0
+
+
+def _is_global_flow_settings_open(snap: Mapping[str, Any]) -> bool:
+    """识别 Flow 全局设置（含「使用新的 Flow 智能体」），严禁操作其中任何开关。"""
+    if any(isinstance(t, str) and any(mk in t.lower() for mk in _GLOBAL_FLOW_SETTINGS_MARKERS) for t in snap.get("texts", [])):
+        return True
+    return any(
+        isinstance(c, Mapping)
+        and any(mk in f"{c.get('name', '')} {c.get('text', '')} {c.get('description', '')}".lower() for mk in _GLOBAL_FLOW_SETTINGS_MARKERS)
+        for c in snap.get("controls", [])
+    )
+
+
+def _is_new_agent_entry(ctrl: Mapping[str, Any]) -> bool:
+    name = " ".join(str(ctrl.get("name", "")).strip().split())
+    return (
+        ctrl.get("role") == "entry"
+        and {"enabled", "sensitive", "editable"} <= set(ctrl.get("states", []))
+        and "描述您的目标" in name
+        and ("输入 /" in name or "输入/" in name)
+        and "提示词" in name
+    )
+
+
+def _is_new_agent_settings_btn(ctrl: Mapping[str, Any]) -> bool:
+    if ctrl.get("role") not in ("button", "push button") or "enabled" not in ctrl.get("states", []):
+        return False
+    name_low = str(ctrl.get("name", "")).strip().lower()
+    desc_low = str(ctrl.get("description", "")).strip().lower()
+    return (
+        desc_low in ("智能体设置", "agent settings")
+        or name_low in ("智能体设置", "agent settings")
+        or name_low.startswith(("agent settings,", "agent settings ", "智能体设置，", "智能体设置,", "智能体设置 "))
+    )
+
+
+def _is_exact_slash_video_item(ctrl: Mapping[str, Any]) -> bool:
+    """仅精确匹配 enabled `list item` '/video Generate a video directly'，拒绝 `/video Delete ...` 等前缀伪装。"""
+    states = set(ctrl.get("states", []))
+    if ctrl.get("role") != "list item" or ctrl.get("in_grid") or "enabled" not in states or ({"hidden", "invisible"} & states):
+        return False
+    name_norm = " ".join(str(ctrl.get("name", "")).strip().split()).lower()
+    text_norm = " ".join(str(ctrl.get("text", "")).strip().split()).lower()
+    desc_norm = " ".join(str(ctrl.get("description", "")).strip().split()).lower()
+    return (
+        name_norm == _SLASH_VIDEO_EXACT_LABEL
+        and text_norm in ("", _SLASH_VIDEO_EXACT_LABEL)
+        and desc_norm in ("", _SLASH_VIDEO_EXACT_LABEL)
+    )
+
+
+def _has_slash_command_menu(controls: list[Mapping[str, Any]]) -> bool:
+    return any(
+        ctrl.get("role") == "list item"
+        and not ctrl.get("in_grid")
+        and not ({"hidden", "invisible"} & set(ctrl.get("states", [])))
+        and _SLASH_ANY_CMD_RE.match(" ".join(str(ctrl.get("name") or ctrl.get("text") or "").strip().split()))
+        for ctrl in controls
+    )
+
+
+def _inspect_flow_feature_tour(snap: Mapping[str, Any]) -> tuple[bool, Mapping[str, Any] | None]:
+    """返回 `(has_tour, unique_safe_skip_btn)`：严格仅在无编辑草稿、无登录/条款/交易提示的项目导览中返回唯一「跳过」。"""
+    raw_texts = [str(t) for t in snap.get("texts", []) if isinstance(t, str)]
+    has_tour = any("flow 的新功能" in t.lower() or "flow的新功能" in t.lower() for t in raw_texts) and any(
+        (m := _FLOW_TOUR_STEP_RE.search(t)) is not None and 1 <= int(m.group(1)) <= int(m.group(2)) and int(m.group(2)) >= 2
+        for t in raw_texts
+    )
+    if not has_tour:
+        return False, None
+    route = _project_route(snap)
+    if (
+        route is None
+        or route[1] is not None
+        or snap.get("has_document") is False
+        or snap.get("doc_busy") is True
+        or snap.get("file_dialogs")
+        or _is_global_flow_settings_open(snap)
+        or _has_non_empty_user_draft(snap)
+    ):
+        return True, None
+
+    controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+    has_recaptcha_footer = any(_STATIC_RECAPTCHA_DISCLAIMER_RE.search(t) for t in raw_texts)
+    if any(_FLOW_TOUR_FORBIDDEN_RE.search(_STATIC_RECAPTCHA_DISCLAIMER_RE.sub("", t)) for t in raw_texts):
+        return True, None
+
+    footer_links = frozenset({"隐私权政策", "隐私政策", "服务条款", "privacy policy", "terms of service"})
+    skip_btns: list[Mapping[str, Any]] = []
+    next_btns: list[Mapping[str, Any]] = []
+    for ctrl in controls:
+        role, states = ctrl.get("role"), set(ctrl.get("states", []))
+        name_low = str(ctrl.get("name", "")).strip().lower()
+        text_low = str(ctrl.get("text", "")).strip().lower()
+        desc_low = str(ctrl.get("description", "")).strip().lower()
+        if not (has_recaptcha_footer and role == "link" and name_low in footer_links and text_low in ("", name_low) and not desc_low):
+            if _FLOW_TOUR_FORBIDDEN_RE.search(f"{name_low} {text_low} {desc_low}"):
+                return True, None
+        if role not in ("button", "push button") or "enabled" not in states or ({"hidden", "invisible"} & states):
+            continue
+        label = name_low or text_low
+        if label == "跳过" and text_low in ("", "跳过"):
+            skip_btns.append(ctrl)
+        elif label == "下一步" and text_low in ("", "下一步"):
+            next_btns.append(ctrl)
+    return True, (skip_btns[0] if len(skip_btns) == 1 and len(next_btns) == 1 else None)
+
+
+def _find_settings_trigger_button(
+    controls: list[Mapping[str, Any]],
+    *,
+    official_flow_project: bool = False,
+) -> tuple[Mapping[str, Any] | None, bool]:
     # 1) 优先匹配主提示框设置弹层触发器，排除顶栏“设置/查看设置”、账号入口和智能体设置
     for ctrl in controls:
         if ctrl.get("role") not in ("button", "push button", "toggle button"):
@@ -3166,9 +3391,20 @@ def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Ma
         desc_low = str(ctrl.get("description", "")).strip().lower()
         label_low = f"{name_low} {text_raw.lower()}"
         full_low = f"{label_low} {desc_low}"
-        if any(bad in desc_low for bad in ("查看设置", "view settings", "account", "账号")):
+        if any(bad in desc_low for bad in ("查看设置", "view settings", "account", "账号", "全局设置", "global settings")):
             continue
-        if any(bad in full_low for bad in ("智能体", "agent", "默认设置", "default video settings", "default image settings", "default settings")):
+        if any(
+            bad in full_low
+            for bad in (
+                "智能体",
+                "agent",
+                "默认设置",
+                "default video settings",
+                "default image settings",
+                "default settings",
+                *_GLOBAL_FLOW_SETTINGS_MARKERS,
+            )
+        ):
             continue
         if any(bad in label_low for bad in ("generate", "create", "download", "chrome", "开始生成")):
             continue
@@ -3177,7 +3413,16 @@ def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Ma
         if ({"has popup", "expandable"} & states) and _TRIGGER_MODE_SUMMARY_RE.search(text_raw):
             return ctrl, True
 
-    # 2) 兼容内联合成页的 Settings 展开按钮（严禁误点智能体设置、视频默认设置或 Side chat options 等会话菜单）
+    # 官方 Flow 项目页只允许明确的弹层触发器，绝不回退匹配顶栏普通「设置 / Settings」按钮。
+    if official_flow_project:
+        return None, False
+
+    has_agent_controls = bool(
+        any(_is_new_agent_settings_btn(c) or _is_new_agent_entry(c) for c in controls)
+        or _find_pressed_flow_agent_toggles(controls)
+    )
+
+    # 2) 兼容内联合成页的 Settings 展开按钮（严禁误点顶栏「设置」、智能体设置、视频默认设置或会话菜单）
     for ctrl in controls:
         if ctrl.get("role") not in ("button", "push button", "toggle button"):
             continue
@@ -3187,9 +3432,35 @@ def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Ma
         text_low = str(ctrl.get("text", "")).strip().lower()
         desc_low = str(ctrl.get("description", "")).strip().lower()
         label_low = f"{name_low} {text_low} {desc_low}"
-        if any(bad in desc_low for bad in ("查看设置", "view settings", "account", "账号", "添加素材", "更多选项")):
+        if name_low == "设置" and text_low in ("", "设置"):
             continue
-        if any(bad in label_low for bad in ("智能体", "agent", "默认设置", "default video settings", "default image settings", "default settings", "side chat", "chat options", "more options", "song options", "track options", "session options")):
+        if has_agent_controls and name_low == "settings" and text_low in ("", "settings"):
+            continue
+        if any(bad in desc_low for bad in ("查看设置", "view settings", "account", "账号", "添加素材", "更多选项", "全局设置", "global settings")):
+            continue
+        if any(
+            bad in label_low
+            for bad in (
+                "智能体",
+                "agent",
+                "默认设置",
+                "default video settings",
+                "default image settings",
+                "default settings",
+                "全局设置",
+                "应用设置",
+                "global settings",
+                "app settings",
+                "general settings",
+                "side chat",
+                "chat options",
+                "more options",
+                "song options",
+                "track options",
+                "session options",
+                *_GLOBAL_FLOW_SETTINGS_MARKERS,
+            )
+        ):
             continue
         if any(
             bad in f"{name_low} {text_low}"
@@ -3224,11 +3495,11 @@ def _find_settings_trigger_button(controls: list[Mapping[str, Any]]) -> tuple[Ma
 
 
 def _is_settings_popover_open(snap: Mapping[str, Any]) -> bool:
-    # 智能体设置 -> 视频默认设置 内部同样带有模型与画幅/数量单选，绝不可误判为原生提示框设置弹层。
-    if _has_flow_agent_settings_panel(snap):
+    # 智能体设置 -> 视频默认设置 或全局设置内部可能带有模型与画幅/数量单选，绝不可误判为原生提示框设置弹层。
+    if _has_flow_agent_settings_panel(snap) or _is_global_flow_settings_open(snap):
         return False
     controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
-    if _find_pressed_flow_agent_toggles(controls):
+    if _find_pressed_flow_agent_toggles(controls) or any(_is_new_agent_settings_btn(c) for c in controls):
         return False
     if _find_model_family_button(controls) is not None:
         return True
@@ -4211,6 +4482,8 @@ class OfficialFlowUiDriver:
                     )
                 ]
         if len(modes) != 1 or "enabled" not in modes[0].get("states", []):
+            if not modes and _is_direct_video_command_popover(controls):
+                return snap
             self._close_settings_popover(snap, not_submitted=True)
             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
         mode = modes[0]
@@ -4671,23 +4944,50 @@ class OfficialFlowUiDriver:
         if channel != "flow_video":
             return snap
 
-        def _announcement_only(cur_snap: Mapping[str, Any]) -> bool:
+        forbidden_kws = (
+            "sign in", "password", "payment", "billing", "subscribe",
+            "terms", "privacy policy", "consent", "accept", "agree",
+            "登录", "密码", "付款", "订阅", "购买", "条款", "同意", "授权", "隐私政策",
+        )
+        # 仅在项目页纯通知双按钮 Esc 路径识别静态会员身份文本，不豁免控件或长句。
+        static_member_identities = frozenset({"flow ultra subscriber", "google ai ultra subscriber"})
+        project_esc_button_sets = (
+            frozenset({"查看所有更新日志", "开始使用"}),
+            frozenset({"view all updates", "get started"}),
+        )
+
+        def _announcement_only(cur_snap: Mapping[str, Any], *, allow_member_identity: bool = False) -> bool:
             raw_texts = [t.strip().lower() for t in cur_snap.get("texts", []) if isinstance(t, str) and t.strip()]
             controls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
-            joined = " ".join(raw_texts + [str(c.get("name", "")).lower() for c in controls])
-            if any(
-                kw in joined
-                for kw in (
-                    "sign in", "password", "payment", "billing", "subscribe",
-                    "terms", "privacy policy", "consent", "accept", "agree",
-                    "登录", "密码", "付款", "订阅", "购买", "条款", "同意", "授权", "隐私政策",
-                )
-            ):
+            if allow_member_identity:
+                raw_texts = [t for t in raw_texts if " ".join(t.split()) not in static_member_identities]
+            ctrl_texts = [
+                " ".join(str(c.get(k, "")).strip().lower() for k in ("name", "text", "description") if c.get(k))
+                for c in controls
+            ]
+            joined = " ".join(raw_texts + ctrl_texts)
+            if any(kw in joined for kw in forbidden_kws):
                 return False
             # 若工作台输入区已可直接编辑，说明当前并非阻塞性公告浮层。
             if any(c.get("role") in ("entry", "text") and "editable" in c.get("states", []) for c in controls):
                 return False
             return True
+
+        def _is_benign_project_notice_control(ctrl: Mapping[str, Any], expected_buttons: frozenset[str]) -> bool:
+            role = ctrl.get("role")
+            states = ctrl.get("states", [])
+            if not isinstance(states, list) or "editable" in states:
+                return False
+            name = str(ctrl.get("name", "")).strip().casefold()
+            if role in ("button", "push button"):
+                return "enabled" in states and name in expected_buttons
+            if role == "link":
+                return True
+            if role == "list item":
+                return name == ""
+            if role == "internal frame":
+                return name in ("更新日志", "changelog")
+            return False
 
         def _click_modal_btn(ctrl: Mapping[str, Any]) -> None:
             bbox = ctrl.get("bbox")
@@ -4697,23 +4997,48 @@ class OfficialFlowUiDriver:
             self._click_control(ctrl, not_submitted=not_submitted)
 
         for _ in range(6):
-            if not _announcement_only(snap):
+            raw_controls = snap.get("controls")
+            raw_texts = snap.get("texts")
+            if (
+                not isinstance(snap.get("address_url", ""), str)
+                or not isinstance(raw_controls, list)
+                or not isinstance(raw_texts, list)
+                or not all(isinstance(c, Mapping) and isinstance(c.get("states", []), list) for c in raw_controls)
+                or not all(isinstance(t, str) for t in raw_texts)
+            ):
                 return snap
             buttons = [
                 c
-                for c in snap.get("controls", [])
-                if isinstance(c, Mapping)
-                and c.get("role") in ("button", "push button")
-                and "enabled" in c.get("states", [])
+                for c in raw_controls
+                if c.get("role") in ("button", "push button") and "enabled" in c.get("states", [])
             ]
-            text_set = {t.strip().casefold() for t in snap.get("texts", []) if isinstance(t, str)}
-            names = {str(c.get("name", "")).strip().casefold() for c in buttons}
-            if _project_route(snap) and names in ({"查看所有更新日志", "开始使用"}, {"view all updates", "get started"}):
-                # 从成片详情返回后，新版公告可能只有两个按钮。只按 Esc，不执行“开始使用”。
+            all_button_names = frozenset(
+                str(c.get("name", "")).strip().casefold()
+                for c in raw_controls
+                if c.get("role") in ("button", "push button")
+            )
+            text_set = {t.strip().casefold() for t in raw_texts if t.strip()}
+            names = frozenset(str(c.get("name", "")).strip().casefold() for c in buttons)
+            has_news_header = {"最新资讯", "更新日志"} <= text_set or {"what's new", "changelog"} <= text_set
+            route = _project_route(snap)
+            if route is not None and route[1] is None and any(pair <= all_button_names for pair in project_esc_button_sets):
+                # 项目页双按钮公告仅按 Esc 退出；出现额外/禁用/未知控件或敏感词时直接返回，绝不兜底点击“开始使用”。
+                if (
+                    snap.get("has_document") is False
+                    or snap.get("doc_busy") is True
+                    or snap.get("file_dialogs")
+                    or len(buttons) != 2
+                    or names not in project_esc_button_sets
+                    or not all(_is_benign_project_notice_control(c, names) for c in raw_controls)
+                    or not _announcement_only(snap, allow_member_identity=has_news_header)
+                ):
+                    return snap
                 self._press_escape(not_submitted=not_submitted)
                 time.sleep(0.4)
                 return self._snapshot(not_submitted=not_submitted)
-            if not ({"最新资讯", "更新日志"} <= text_set or {"what's new", "changelog"} <= text_set):
+            if not _announcement_only(snap):
+                return snap
+            if not has_news_header:
                 return snap
             label_of = lambda c: " ".join(
                 part for part in (str(c.get("name") or "").strip(), str(c.get("text") or "").strip()) if part
@@ -4952,6 +5277,9 @@ class OfficialFlowUiDriver:
                     out.append(c)
             return out
 
+        if _is_global_flow_settings_open(snap):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
+
         controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
         pressed_toggles = _find_pressed_flow_agent_toggles(controls)
         layers = _classify_flow_agent_layers(snap)
@@ -4988,6 +5316,8 @@ class OfficialFlowUiDriver:
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
 
         def _native_restored(cur_snap: Mapping[str, Any]) -> bool:
+            if _is_global_flow_settings_open(cur_snap):
+                return False
             cur_ctrls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
             cur_layers = _classify_flow_agent_layers(cur_snap)
             if (
@@ -4998,12 +5328,18 @@ class OfficialFlowUiDriver:
                 or _find_pressed_flow_agent_toggles(cur_ctrls)
             ):
                 return False
+            if (
+                not saw_flow_agent
+                and sum(1 for c in cur_ctrls if _is_new_agent_entry(c)) == 1
+                and sum(1 for c in cur_ctrls if _is_new_agent_settings_btn(c)) == 1
+            ):
+                return True
             if saw_flow_agent and not _has_unpressed_flow_agent_toggle(cur_ctrls):
                 return False
             if not _find_matching_prompt_entries(cur_ctrls):
                 return False
-            trig_btn, is_pop_trig = _find_settings_trigger_button(cur_ctrls)
-            return trig_btn is not None and (is_pop_trig or not saw_flow_agent)
+            trig_btn, is_pop_trig = _find_settings_trigger_button(cur_ctrls, official_flow_project=True)
+            return trig_btn is not None and is_pop_trig
 
         drift_retries = 0
         steps_taken = 0
@@ -5096,6 +5432,180 @@ class OfficialFlowUiDriver:
             return snap
         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
 
+    def _dismiss_flow_feature_tour_overlay(
+        self,
+        snap: dict[str, Any],
+        *,
+        not_submitted: bool,
+    ) -> dict[str, Any]:
+        """严格仅在无编辑草稿的同项目「Flow 的新功能，第 X 步（共 Y 步）」导览中点击唯一「跳过」。"""
+        if not not_submitted:
+            return snap
+        has_tour, skip_btn = _inspect_flow_feature_tour(snap)
+        if not has_tour or skip_btn is None:
+            return snap
+        route = _project_route(snap)
+        if route is None or route[1] is not None:
+            return snap
+        project_id = route[0]
+        if _valid_bbox(skip_btn.get("bbox")):
+            self._click_bbox(skip_btn["bbox"], not_submitted=True)
+        else:
+            self._click_control(skip_btn, not_submitted=True)
+        deadline = time.monotonic() + 2.0
+        while True:
+            time.sleep(0.15)
+            cur = self._snapshot(not_submitted=True)
+            if _project_route(cur) != (project_id, None) or _is_global_flow_settings_open(cur):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            check_auth_and_region_gates(cur, not_submitted=True)
+            if not _inspect_flow_feature_tour(cur)[0]:
+                return cur
+            if time.monotonic() >= deadline:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _switch_new_agent_to_direct_video_mode(
+        self,
+        snap: dict[str, Any],
+        *,
+        not_submitted: bool,
+    ) -> dict[str, Any]:
+        """在同项目空白新版 Flow 智能体对话页，通过单键 `/` -> 点击唯一 `/video` bbox 切入原生视频模式。"""
+        if not not_submitted:
+            return snap
+        if _is_global_flow_settings_open(snap):
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+        route = _project_route(snap)
+        if route is None or route[1] is not None:
+            return snap
+        project_id = route[0]
+
+        def _has_remove_cmd(ctrls: list[Mapping[str, Any]]) -> bool:
+            return any(
+                c.get("role") in ("button", "push button")
+                and "enabled" in c.get("states", [])
+                and any(
+                    str(c.get(k, "")).strip().lower() in ("移除命令", "remove command")
+                    for k in ("name", "text", "description")
+                )
+                for c in ctrls
+            )
+
+        def _is_verified_direct_video_native(cur_snap: Mapping[str, Any]) -> bool:
+            if _project_route(cur_snap) != (project_id, None) or _is_global_flow_settings_open(cur_snap):
+                return False
+            ctrls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
+            if (
+                any(_is_new_agent_settings_btn(c) or _is_new_agent_entry(c) for c in ctrls)
+                or _find_pressed_flow_agent_toggles(ctrls)
+                or _has_flow_agent_settings_panel(cur_snap)
+            ):
+                return False
+            direct = [
+                c for c in ctrls
+                if c.get("role") == "entry"
+                and {"enabled", "sensitive", "editable"} <= set(c.get("states", []))
+                and " ".join(str(c.get("name", "")).strip().split()).startswith("请描述视频内容")
+            ]
+            trig_btn, is_pop = _find_settings_trigger_button(ctrls, official_flow_project=True)
+            return (
+                len(direct) == 1
+                and _is_editable_entry_verified_blank(direct[0])
+                and not _has_non_empty_user_draft(cur_snap)
+                and _has_remove_cmd(ctrls)
+                and trig_btn is not None
+                and is_pop
+            )
+
+        def _require_blank_new_agent_entry(cur_snap: Mapping[str, Any]) -> Mapping[str, Any]:
+            if (
+                _project_route(cur_snap) != (project_id, None)
+                or _is_global_flow_settings_open(cur_snap)
+                or cur_snap.get("has_document") is False
+                or cur_snap.get("file_dialogs")
+            ):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            ctrls = [c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]
+            if (
+                _find_settings_trigger_button(ctrls, official_flow_project=True)[1]
+                or _is_settings_popover_open(cur_snap)
+                or _has_remove_cmd(ctrls)
+                or _find_pressed_flow_agent_toggles(ctrls)
+                or _has_flow_agent_settings_panel(cur_snap)
+            ):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            entries = [c for c in ctrls if _is_new_agent_entry(c)]
+            agent_btns = [c for c in ctrls if _is_new_agent_settings_btn(c)]
+            gen_btn = _find_generate_control(cur_snap, allow_disabled=True)
+            if (
+                len(entries) != 1
+                or len(agent_btns) != 1
+                or gen_btn is None
+                or "enabled" in gen_btn.get("states", [])
+                or not _is_editable_entry_verified_blank(entries[0])
+                or _has_non_empty_user_draft(cur_snap)
+            ):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            return entries[0]
+
+        def _dismiss_slash_menu_if_open(cur_snap: Mapping[str, Any]) -> None:
+            # 实测按 `/` 后输入框 AT-SPI text 为 `\ufffc` 且 has_draft=True；失败时只按 Esc 关菜单，绝不误删不明输入。
+            if _project_route(cur_snap) != (project_id, None) or _is_global_flow_settings_open(cur_snap):
+                return
+            if _has_slash_command_menu([c for c in cur_snap.get("controls", []) if isinstance(c, Mapping)]):
+                self._press_escape(not_submitted=True)
+
+        controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        if not any(_is_new_agent_entry(c) or _is_new_agent_settings_btn(c) for c in controls):
+            return snap
+
+        cur_snap = self._focus_blank_entry(snap, _require_blank_new_agent_entry, require_focus_check=True)
+
+        # 仅发送单键 `/`（粘贴无效，绝不按 Return 或发消息），并只点击唯一精确 `/video` list item 的 bbox。
+        self._press_key("slash", not_submitted=True)
+        menu_snap = cur_snap
+        target_video_item: Mapping[str, Any] | None = None
+        menu_deadline = time.monotonic() + 2.0
+        while True:
+            time.sleep(0.15)
+            menu_snap = self._snapshot(not_submitted=True)
+            check_auth_and_region_gates(menu_snap, not_submitted=True)
+            if _project_route(menu_snap) != (project_id, None) or _is_global_flow_settings_open(menu_snap):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            video_items = [
+                c for c in menu_snap.get("controls", [])
+                if isinstance(c, Mapping) and _is_exact_slash_video_item(c)
+            ]
+            if len(video_items) > 1:
+                _dismiss_slash_menu_if_open(menu_snap)
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if len(video_items) == 1 and _valid_bbox(video_items[0].get("bbox")):
+                target_video_item = video_items[0]
+                break
+            if time.monotonic() >= menu_deadline:
+                break
+
+        if target_video_item is None or not _valid_bbox(target_video_item.get("bbox")):
+            _dismiss_slash_menu_if_open(menu_snap)
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        self._click_bbox(target_video_item["bbox"], not_submitted=True)
+        switch_deadline = time.monotonic() + 2.5
+        after_snap = menu_snap
+        while True:
+            time.sleep(0.15)
+            after_snap = self._snapshot(not_submitted=True)
+            check_auth_and_region_gates(after_snap, not_submitted=True)
+            if _project_route(after_snap) != (project_id, None) or _is_global_flow_settings_open(after_snap):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if _is_verified_direct_video_native(after_snap):
+                return after_snap
+            if time.monotonic() >= switch_deadline:
+                break
+
+        _dismiss_slash_menu_if_open(after_snap)
+        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
     def _ensure_settings_and_apply_parameters(
         self,
         snap: dict[str, Any],
@@ -5112,8 +5622,18 @@ class OfficialFlowUiDriver:
         """
         acceptable_models = resolve_target_model_labels(channel, model_id)
         check_auth_and_region_gates(snap, not_submitted=True)
+        is_official_project = channel == "flow_video" and _project_route(snap) is not None
         if channel == "flow_video":
+            if _is_global_flow_settings_open(snap):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            snap = self._dismiss_flow_feature_tour_overlay(snap, not_submitted=True)
+            if _inspect_flow_feature_tour(snap)[0]:
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             snap = self._recover_native_video_project_mode(snap, not_submitted=True)
+            snap = self._switch_new_agent_to_direct_video_mode(snap, not_submitted=True)
+            is_official_project = _project_route(snap) is not None
+            if _is_global_flow_settings_open(snap):
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
         def has_model_option(cur_snap: Mapping[str, Any]) -> bool:
             all_text = "\n".join(str(t).lower() for t in cur_snap.get("texts", []))
@@ -5136,7 +5656,10 @@ class OfficialFlowUiDriver:
 
         is_popover = _is_settings_popover_open(snap)
         if not is_popover:
-            settings_btn, is_popover_trigger = _find_settings_trigger_button(controls)
+            settings_btn, is_popover_trigger = _find_settings_trigger_button(
+                controls,
+                official_flow_project=is_official_project,
+            )
             if is_popover_trigger and settings_btn is not None:
                 is_popover = True
                 self._click_control(settings_btn, not_submitted=True)
@@ -5151,6 +5674,45 @@ class OfficialFlowUiDriver:
                         break
                 if not _is_settings_popover_open(snap):
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            elif is_official_project:
+                # 旧版内联项目页仅在非卡片独立文本明确标明当前模型、有明确实际时长且可直接核价时放行，绝不点击普通「设置」。
+                card_texts = {
+                    str(t).strip()
+                    for card in snap.get("cards", [])
+                    if isinstance(card, Mapping)
+                    for t in (card.get("name"), *(card.get("texts") or ()))
+                    if isinstance(t, str) and t.strip()
+                }
+                explicit_inline_model = any(
+                    isinstance(t, str)
+                    and t.strip() not in card_texts
+                    and (
+                        m := re.fullmatch(
+                            r"(?:(?:active|current|selected)\s+)?model\s*[:：]\s*(.+)|(?:当前|已选)?模型\s*[:：]\s*(.+)",
+                            t.strip(),
+                            re.IGNORECASE,
+                        )
+                    ) is not None
+                    and not _is_disallowed_model_label(val := (m.group(1) or m.group(2)).strip().lower())
+                    and val in acceptable_models
+                    for t in snap.get("texts", [])
+                )
+                obs_dur = _extract_observed_video_duration_seconds(snap)
+                req_dur = parameters.get("durationSeconds")
+                if (
+                    not explicit_inline_model
+                    or obs_dur not in (8, 15)
+                    or (req_dur is not None and obs_dur != int(req_dur))
+                ):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                verified_model_label = verify_active_model_in_snapshot(snap, channel=channel, model_id=model_id)
+                extract_verifiable_quote(
+                    snap,
+                    channel=channel,
+                    model_id=model_id,
+                    verified_model_label=verified_model_label,
+                )
+                return snap, verified_model_label, False
             elif not has_model_option(snap) and settings_btn is not None:
                 self._click_control(settings_btn, not_submitted=True)
                 for i in range(8):
@@ -6161,18 +6723,22 @@ class OfficialFlowUiDriver:
             not_submitted=False,
         )
 
-    def _enter_prompt(
+    def _focus_blank_entry(
         self,
         snap: Mapping[str, Any],
-        prompt: str,
+        resolve_entry: Any,
         *,
         allow_music_title: str | None = None,
+        require_focus_check: bool = False,
     ) -> dict[str, Any]:
+        """复用空白输入框的 `require_blank` 聚焦、bbox 点击与刷新防漂移校验。"""
         cur_snap: Mapping[str, Any] = snap
         for attempt in range(3):
             check_auth_and_region_gates(cur_snap, not_submitted=True)
-            entry = self._find_prompt_entry(cur_snap)
-            if not _is_editable_entry_verified_blank(entry) or _has_non_empty_user_draft(cur_snap, allow_music_title=allow_music_title):
+            entry = resolve_entry(cur_snap)
+            if not _is_editable_entry_verified_blank(entry) or _has_non_empty_user_draft(
+                cur_snap, allow_music_title=allow_music_title
+            ):
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             expected_name = str(entry.get("name", "")).strip()
             focus_res = self._run_atspi("act", str(int(entry["index"])), "focus", "require_blank", not_submitted=True)
@@ -6186,27 +6752,53 @@ class OfficialFlowUiDriver:
                     continue
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             bbox = focus_res.get("bbox") if isinstance(focus_res.get("bbox"), list) else entry.get("bbox")
-            valid_bbox = isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0
+            valid_bbox = _valid_bbox(bbox)
             if not focus_res.get("focused", False) and not valid_bbox:
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             if valid_bbox:
                 self._click_bbox(bbox, not_submitted=True)
             refreshed = self._snapshot(not_submitted=True)
             check_auth_and_region_gates(refreshed, not_submitted=True)
-            refreshed_entry = self._find_prompt_entry(refreshed)
-            if not _is_editable_entry_verified_blank(refreshed_entry) or _has_non_empty_user_draft(refreshed, allow_music_title=allow_music_title):
+            refreshed_entry = resolve_entry(refreshed)
+            if not _is_editable_entry_verified_blank(refreshed_entry) or _has_non_empty_user_draft(
+                refreshed, allow_music_title=allow_music_title
+            ):
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             if int(refreshed_entry["index"]) != int(entry["index"]) or str(refreshed_entry.get("name", "")).strip() != expected_name:
                 if attempt < 2:
                     cur_snap = refreshed
                     continue
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-            self._paste_text(prompt, not_submitted=True)
-            time.sleep(0.15)
-            post_paste = self._snapshot(not_submitted=True)
-            check_auth_and_region_gates(post_paste, not_submitted=True)
-            return post_paste
+            if require_focus_check:
+                other_focused = any(
+                    isinstance(c, Mapping)
+                    and int(c.get("index", -1)) != int(refreshed_entry["index"])
+                    and "focused" in c.get("states", [])
+                    for c in refreshed.get("controls", [])
+                )
+                if other_focused or (
+                    not focus_res.get("focused", False) and "focused" not in set(refreshed_entry.get("states", []))
+                ):
+                    if attempt < 2:
+                        cur_snap = refreshed
+                        continue
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            return refreshed
         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    def _enter_prompt(
+        self,
+        snap: Mapping[str, Any],
+        prompt: str,
+        *,
+        allow_music_title: str | None = None,
+    ) -> dict[str, Any]:
+        self._focus_blank_entry(snap, self._find_prompt_entry, allow_music_title=allow_music_title)
+        self._paste_text(prompt, not_submitted=True)
+        time.sleep(0.15)
+        post_paste = self._snapshot(not_submitted=True)
+        check_auth_and_region_gates(post_paste, not_submitted=True)
+        return post_paste
 
     def _receipt_status(
         self, card: Mapping[str, Any], snap: Mapping[str, Any], channel: str, parameters: Mapping[str, Any],

@@ -5109,6 +5109,223 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 esc.assert_not_called()
                 click.assert_not_called()
 
+    def test_project_whats_new_eight_controls_ultra_subscriber_esc_and_guards(self) -> None:
+        live_states = ["enabled", "sensitive", "showing", "visible"]
+
+        def make_live_snap(
+            *,
+            address_url: str = "https://flow.google.com/project/p-live",
+            texts: list[str] | None = None,
+            controls: list[dict[str, object]] | None = None,
+            **extra: object,
+        ) -> dict[str, object]:
+            base_controls: list[dict[str, object]] = [
+                {"index": 0, "role": "internal frame", "name": "更新日志", "text": "", "description": "", "states": list(live_states)},
+                {"index": 1, "role": "list item", "name": "", "text": "", "description": "", "states": list(live_states)},
+                {"index": 2, "role": "list item", "name": "", "text": "", "description": "", "states": list(live_states)},
+                {"index": 3, "role": "list item", "name": "", "text": "", "description": "", "states": list(live_states)},
+                {"index": 4, "role": "link", "name": "Discord", "text": "Discord", "description": "", "states": list(live_states)},
+                {"index": 5, "role": "link", "name": "paid research study", "text": "paid research study", "description": "", "states": list(live_states)},
+                {"index": 6, "role": "button", "name": "查看所有更新日志", "text": "查看所有更新日志", "description": "", "states": list(live_states), "bbox": [520, 720, 140, 36]},
+                {"index": 7, "role": "button", "name": "开始使用", "text": "开始使用", "description": "", "states": list(live_states), "bbox": [700, 720, 96, 36]},
+            ]
+            snap: dict[str, object] = {
+                "address_url": address_url,
+                "has_document": True,
+                "doc_busy": False,
+                "texts": list(
+                    texts
+                    if texts is not None
+                    else [
+                        "最新资讯",
+                        "更新日志",
+                        "EARLY ACCESS · GOOGLE AI ULTRA",
+                        "Flow Ultra subscriber",
+                        "Discord",
+                        "paid research study",
+                        "查看所有更新日志",
+                        "开始使用",
+                    ]
+                ),
+                "controls": list(controls if controls is not None else base_controls),
+            }
+            snap.update(extra)
+            return snap
+
+        workspace = {
+            "address_url": "https://flow.google.com/project/p-live",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Flow", "视频"],
+            "controls": [{"index": 0, "role": "entry", "name": "输入提示词", "text": "", "states": ["enabled", "editable"]}],
+        }
+
+        # 1) 正例：真实 8 控件顺序（中文 + 无协议前缀 + 英文 + _navigate_to_channel 入口），仅按 Esc 退出且不点链接或“开始使用”。
+        en_snap = make_live_snap(
+            texts=[
+                "What's New",
+                "Changelog",
+                "EARLY ACCESS · GOOGLE AI ULTRA",
+                "Google AI Ultra subscriber",
+                "Discord",
+                "paid research study",
+                "View all updates",
+                "Get started",
+            ],
+            controls=[
+                {"index": 0, "role": "internal frame", "name": "Changelog", "text": "", "description": "", "states": list(live_states)},
+                {"index": 1, "role": "list item", "name": "", "text": "", "description": "", "states": list(live_states)},
+                {"index": 2, "role": "list item", "name": "", "text": "", "description": "", "states": list(live_states)},
+                {"index": 3, "role": "list item", "name": "", "text": "", "description": "", "states": list(live_states)},
+                {"index": 4, "role": "link", "name": "Discord", "text": "Discord", "description": "", "states": list(live_states)},
+                {"index": 5, "role": "link", "name": "paid research study", "text": "paid research study", "description": "", "states": list(live_states)},
+                {"index": 6, "role": "button", "name": "View all updates", "text": "View all updates", "description": "", "states": list(live_states), "bbox": [520, 720, 140, 36]},
+                {"index": 7, "role": "button", "name": "Get started", "text": "Get started", "description": "", "states": list(live_states), "bbox": [700, 720, 96, 36]},
+            ],
+        )
+        for label, modal in (
+            ("zh_https", make_live_snap()),
+            ("zh_bare_url", make_live_snap(address_url="flow.google.com/project/p-live")),
+            ("en_https", en_snap),
+        ):
+            with (
+                self.subTest(positive=label),
+                mock.patch.object(self.driver, "_press_escape") as esc,
+                mock.patch.object(self.driver, "_click_control") as click_ctrl,
+                mock.patch.object(self.driver, "_click_bbox") as click_bbox,
+                mock.patch.object(self.driver, "_snapshot", return_value=workspace),
+                mock.patch("scripts.flow_browser_ui.time.sleep"),
+            ):
+                got = self.driver._dismiss_whats_new_modal(modal, channel="flow_video", not_submitted=True)
+                self.assertIs(got, workspace)
+                esc.assert_called_once_with(not_submitted=True)
+                click_ctrl.assert_not_called()
+                click_bbox.assert_not_called()
+
+        live_snaps = iter([make_live_snap(), workspace])
+        with (
+            mock.patch.object(self.driver, "_snapshot", side_effect=lambda *, not_submitted: next(live_snaps)),
+            mock.patch.object(self.driver, "_press_escape") as esc,
+            mock.patch.object(self.driver, "_click_control") as click_ctrl,
+            mock.patch.object(self.driver, "_click_bbox") as click_bbox,
+            mock.patch("scripts.flow_browser_ui.time.sleep"),
+        ):
+            got_nav = self.driver._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+        self.assertIs(got_nav, workspace)
+        esc.assert_called_once_with(not_submitted=True)
+        click_ctrl.assert_not_called()
+        click_bbox.assert_not_called()
+
+        # 2) 反例：以下均须原样返回且 0 Esc、0 点击（包括绝不兜底点击“开始使用”）。
+        def assert_blocked(case: str, snap: dict[str, object], *, channel: str = "flow_video") -> None:
+            with (
+                self.subTest(blocked=case),
+                mock.patch.object(self.driver, "_press_escape") as esc,
+                mock.patch.object(self.driver, "_click_control") as click_ctrl,
+                mock.patch.object(self.driver, "_click_bbox") as click_bbox,
+                mock.patch("scripts.flow_browser_ui.time.sleep"),
+            ):
+                got = self.driver._dismiss_whats_new_modal(snap, channel=channel, not_submitted=True)
+                self.assertIs(got, snap)
+                esc.assert_not_called()
+                click_ctrl.assert_not_called()
+                click_bbox.assert_not_called()
+
+        for sensitive in (
+            "Subscribe",
+            "Subscribe now",
+            "Become a Flow Ultra subscriber",
+            "Flow Ultra subscriber payment",
+            "payment",
+            "billing",
+            "terms",
+            "privacy policy",
+            "consent",
+            "accept",
+            "agree",
+            "sign in",
+            "password",
+            "登录",
+            "付款",
+            "订阅",
+            "购买",
+            "条款",
+            "同意",
+            "授权",
+            "隐私政策",
+        ):
+            base = make_live_snap()
+            base["texts"] = [*base["texts"], sensitive]
+            assert_blocked(f"sensitive_text:{sensitive}", base)
+
+        # 控件文本中的 subscriber / subscribe 绝不豁免
+        link_sub = make_live_snap()
+        link_sub["controls"][4] = {"index": 4, "role": "link", "name": "Flow Ultra subscriber", "text": "Flow Ultra subscriber", "description": "", "states": list(live_states)}
+        assert_blocked("link_subscriber", link_sub)
+
+        list_item_sub = make_live_snap()
+        list_item_sub["controls"][1] = {"index": 1, "role": "list item", "name": "", "text": "Subscribe now", "description": "", "states": list(live_states)}
+        assert_blocked("list_item_subscribe_text", list_item_sub)
+
+        # 缺少“最新资讯 + 更新日志”标题时，静态会员身份不得豁免
+        assert_blocked(
+            "missing_news_header_with_subscriber",
+            make_live_snap(texts=["EARLY ACCESS · GOOGLE AI ULTRA", "Flow Ultra subscriber", "查看所有更新日志", "开始使用"]),
+        )
+
+        # 禁用按钮、额外按钮、输入框或未知角色，绝不按 Esc 也绝不兜底点击“开始使用”
+        disabled_updates = make_live_snap()
+        disabled_updates["controls"][6] = {**disabled_updates["controls"][6], "states": ["showing", "visible"]}
+        assert_blocked("disabled_view_updates_no_fallthrough", disabled_updates)
+
+        disabled_start = make_live_snap()
+        disabled_start["controls"][7] = {**disabled_start["controls"][7], "states": ["showing", "visible"]}
+        assert_blocked("disabled_start_no_fallthrough", disabled_start)
+
+        for label, extra_ctrl in (
+            ("disabled_extra_button", {"index": 8, "role": "button", "name": "Next", "text": "", "states": ["showing"]}),
+            ("extra_enabled_button", {"index": 8, "role": "button", "name": "关闭", "text": "关闭", "states": list(live_states)}),
+            ("duplicate_start_button", {"index": 8, "role": "button", "name": "开始使用", "text": "开始使用", "states": list(live_states)}),
+            ("editable_entry", {"index": 8, "role": "entry", "name": "输入", "text": "", "states": ["enabled", "editable"]}),
+            ("readonly_entry", {"index": 8, "role": "entry", "name": "邮箱", "text": "", "states": ["enabled"]}),
+            ("password_text", {"index": 8, "role": "password text", "name": "密码", "text": "", "states": ["enabled"]}),
+            ("checkbox", {"index": 8, "role": "check box", "name": "不再显示", "text": "", "states": list(live_states)}),
+            ("radio_button", {"index": 8, "role": "radio button", "name": "选项", "text": "", "states": list(live_states)}),
+            ("toggle_button", {"index": 8, "role": "toggle button", "name": "开关", "text": "", "states": list(live_states)}),
+            ("combo_box", {"index": 8, "role": "combo box", "name": "国家", "text": "", "states": list(live_states)}),
+            ("menu_item", {"index": 8, "role": "menu item", "name": "菜单", "text": "", "states": list(live_states)}),
+            ("named_list_item", {"index": 8, "role": "list item", "name": "Plan A", "text": "", "states": list(live_states)}),
+            ("unknown_internal_frame", {"index": 8, "role": "internal frame", "name": "reCAPTCHA", "text": "", "states": list(live_states)}),
+            ("unknown_role_panel", {"index": 8, "role": "panel", "name": "验证区", "text": "", "states": list(live_states)}),
+        ):
+            extra_snap = make_live_snap()
+            extra_snap["controls"] = [*extra_snap["controls"], extra_ctrl]
+            assert_blocked(label, extra_snap)
+
+        # 非项目根页、异常状态与非 flow_video 通道
+        assert_blocked("home_url", make_live_snap(address_url="https://flow.google.com/"))
+        assert_blocked("edit_subroute", make_live_snap(address_url="https://flow.google.com/project/p-live/edit/asset1"))
+        assert_blocked("http_url", make_live_snap(address_url="http://flow.google.com/project/p-live"))
+        assert_blocked("music_channel", make_live_snap(), channel="flow_music")
+        assert_blocked("no_document", make_live_snap(has_document=False))
+        assert_blocked("doc_busy", make_live_snap(doc_busy=True))
+        assert_blocked("file_dialog", make_live_snap(file_dialogs=["Open"]))
+        assert_blocked("non_str_url", make_live_snap(address_url=None))  # type: ignore[arg-type]
+        assert_blocked("bad_states_type", make_live_snap(controls=[{"role": "button", "name": "开始使用", "states": "enabled"}]))
+
+        # 旧多页点击路径不放宽 subscriber 豁免
+        legacy_with_sub = {
+            "address_url": "https://flow.google.com/project/p-live",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["最新资讯", "更新日志", "Flow Ultra subscriber", "Next", "开始使用"],
+            "controls": [
+                {"index": 5, "role": "button", "name": "Next", "text": "", "states": ["enabled"], "bbox": [533, 690, 290, 37]},
+                {"index": 7, "role": "button", "name": "开始使用", "text": "开始使用", "states": ["showing"], "bbox": [758, 757, 73, 35]},
+            ],
+        }
+        assert_blocked("legacy_multislide_does_not_allow_subscriber", legacy_with_sub)
+
     def test_stalled_verified_editor_refreshes_once_and_never_clicks_generate(self) -> None:
         from scripts.flow_browser_contract import UiDriverError
         prompt = "Coffee by a river"
