@@ -9,6 +9,8 @@ import { fetchApiJsonWithMetadata, stockValueHelpers, StockUnavailableError, typ
 // 缓存内容不含 Key）。缓存目录不可用或文件损坏时降级为直接检索，不改变检索语义。
 
 const TTL_MS = 24 * 60 * 60 * 1000;
+// Incompetech 全量目录约 0.9MB，冷读偶发超过普通 API 15s 上限；仅对整目录请求放宽至 30s，不重试、不回退过期目录。
+const INCOMPETECH_CATALOG_TIMEOUT_MS = 30_000;
 
 interface CachedEnvelope {
   fetchedAt: number;
@@ -96,7 +98,7 @@ export async function incompetechCatalog(url: string, fetchImpl: HttpFetch, root
   const headers: Record<string, string> = { accept: "application/json" };
   if (saved?.metadata.etag) headers["if-none-match"] = saved.metadata.etag;
   if (saved?.metadata.modified) headers["if-modified-since"] = saved.metadata.modified;
-  const result = await fetchApiJsonWithMetadata({ url, label: "Incompetech", fetchImpl, headers, signal });
+  const result = await fetchApiJsonWithMetadata({ url, label: "Incompetech", fetchImpl, headers, signal, timeoutMs: INCOMPETECH_CATALOG_TIMEOUT_MS });
   if (result.status === 304) {
     if (!saved) throw new StockUnavailableError("Incompetech 返回 304，但没有可复用的目录。");
     saved = { ...saved, metadata: { ...saved.metadata, fetchedAt: Date.now() } };

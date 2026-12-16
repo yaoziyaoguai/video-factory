@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { StockClient } from "../src/server/agent/stock-providers.js";
 import { orderedResults } from "../src/server/agent/ordered-results.js";
+import { fetchApiJson, StockUnavailableError } from "../src/server/agent/stock-http.js";
 
 const ids = [1,2,3,4,5,6];
 const json = (body: unknown) => Response.json(body);
@@ -93,4 +94,71 @@ test("OPT-03 Incompetech 24h 内存与磁盘命中，过期用 ETag 和修改时
   assert.equal(network,2);
   assert.ok(JSON.parse(await readFile(file,"utf8")).fetchedAt>disk.fetchedAt);
   t.diagnostic(JSON.stringify({catalogTracks:tracks.length,warmMs,network}));
+});
+
+test("Incompetech 整目录注册 30s 超时且超时不重试不回退旧目录，普通 API 维持 15s 且支持调用方取消", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "frame-music-timeout-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const timeouts: Array<{ ms: number; controller: AbortController }> = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const controller = new AbortController();
+    timeouts.push({ ms, controller });
+    return controller.signal;
+  });
+  const pendingFetch = () => {
+    let entered!: () => void;
+    const started = new Promise<void>(r => { entered = r; });
+    let calls = 0;
+    const fetchImpl = async (_url: string, init?: RequestInit) => {
+      calls++;
+      entered();
+      return await new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener("abort", () => rej(init.signal!.reason), { once: true });
+      });
+    };
+    return { fetchImpl, started, get calls() { return calls; } };
+  };
+
+  // 普通 API 默认注册 15s，超时映射为 StockUnavailableError 且不重试
+  const api = pendingFetch();
+  const apiCall = fetchApiJson({ url: "https://example.invalid/api", label: "StockAPI", fetchImpl: api.fetchImpl });
+  await api.started;
+  assert.deepEqual(timeouts.map(item => item.ms), [15_000]);
+  timeouts.at(-1)!.controller.abort(new DOMException("timeout", "TimeoutError"));
+  await assert.rejects(apiCall, (err: unknown) => err instanceof StockUnavailableError && /暂时不可用/.test(err.message));
+  assert.equal(api.calls, 1);
+
+  const settings = { incompetech: { enabled: true, apiKey: null } };
+  const req = { query: "Beachfront", kind: "audio" as const, limit: 1, newCandidateId: () => "c1" };
+  const track = { title: "Beachfront Celebration", isrc: "USUAN1600022", filename: "Beachfront Celebration.mp3", instruments: "marimba", length: "00:03:07" };
+
+  // Incompetech 整目录冷读注册 30s 并完整读完
+  const cold = new StockClient(settings, async () => json([track]), root);
+  assert.equal((await cold.search("incompetech", req))[0]!.candidate.durationMs, 187_000);
+  assert.equal(timeouts.at(-1)!.ms, 30_000);
+
+  // 磁盘目录过期后触发 30s 超时：真实失败、零重试、绝不回退旧目录
+  const cacheFile = path.join(root, "incompetech-pieces.json");
+  const disk = JSON.parse(await readFile(cacheFile, "utf8"));
+  disk.fetchedAt = Date.now() - 86_400_001;
+  await writeFile(cacheFile, JSON.stringify(disk));
+
+  const expired = pendingFetch();
+  const expiredSearch = new StockClient(settings, expired.fetchImpl, root).search("incompetech", req);
+  await expired.started;
+  assert.equal(timeouts.at(-1)!.ms, 30_000);
+  timeouts.at(-1)!.controller.abort(new DOMException("timeout", "TimeoutError"));
+  await assert.rejects(expiredSearch, (err: unknown) => err instanceof StockUnavailableError && /暂时不可用/.test(err.message));
+  assert.equal(expired.calls, 1);
+
+  // 调用方通过 search 第 3 参数 signal 取消，未到超时即以 AbortError 中止
+  const external = new AbortController();
+  const aborted = pendingFetch();
+  const abortSearch = new StockClient(settings, aborted.fetchImpl, root).search("incompetech", req, external.signal);
+  await aborted.started;
+  assert.equal(timeouts.at(-1)!.ms, 30_000);
+  external.abort();
+  await assert.rejects(abortSearch, { name: "AbortError" });
+  assert.equal(aborted.calls, 1);
 });

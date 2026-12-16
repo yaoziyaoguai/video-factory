@@ -8,6 +8,7 @@ import { getGlobalDispatcher, interceptors, request } from "undici";
 export type HttpFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 const API_TIMEOUT_MS = 15_000;
+const CATALOG_TIMEOUT_MS = 30_000;
 const MAX_REDIRECTS = 5;
 
 /** 免费素材来源暂时不可用（限流、网络、响应不可识别）；由工具层映射为对应错误码。 */
@@ -76,8 +77,8 @@ export async function fetchApiJson(input: ApiGet): Promise<unknown> {
   return response.payload;
 }
 
-export async function fetchApiJsonWithMetadata(input: ApiGet): Promise<ApiJsonResult> {
-  const timeout = AbortSignal.timeout(API_TIMEOUT_MS);
+export async function fetchApiJsonWithMetadata(input: ApiGet & { timeoutMs?: typeof CATALOG_TIMEOUT_MS | undefined }): Promise<ApiJsonResult> {
+  const timeout = AbortSignal.timeout(input.timeoutMs === CATALOG_TIMEOUT_MS ? CATALOG_TIMEOUT_MS : API_TIMEOUT_MS);
   try {
     const response = await input.fetchImpl(input.url, {
       ...(input.headers ? { headers: input.headers } : {}),
