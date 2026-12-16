@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import pathlib
 import shutil
 import subprocess
@@ -6851,7 +6852,7 @@ class FlowUnboundFailedCardReuseVerifyTests(unittest.TestCase):
 
             def _fake_sleep(dt: float) -> None:
                 slept.append(dt)
-                clock["t"] += dt
+                clock["t"] = 100.0 + math.fsum(slept)
 
             with (
                 mock.patch.object(driver, "_ensure_browser_alive", return_value=None),
@@ -6864,7 +6865,7 @@ class FlowUnboundFailedCardReuseVerifyTests(unittest.TestCase):
 
             self.assertEqual((res.state, res.code, res.task_id), ("failed", "POLICY_BLOCKED", state["failed_card_id"]))
             # 确认未提前短路：至少等满 3.0s 等待窗口
-            self.assertGreaterEqual(sum(slept), 3.0)
+            self.assertGreaterEqual(math.fsum(slept), 3.0)
             clear_calls2 = [c for c in calls2 if c and c[0] == "clear_reused_prompt"]
             self.assertEqual(len(clear_calls2), 1)
             self.assertEqual(clear_calls2[0][3], "0")
