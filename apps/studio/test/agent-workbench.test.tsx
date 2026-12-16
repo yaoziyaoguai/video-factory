@@ -1542,9 +1542,14 @@ it("音乐候选保留原批次顺序，采用第二首用准确引用且重试�
   expect(within(pane).getByText(/采用后试听/)).toBeInTheDocument();
   expect(within(pane).getByRole("textbox", { name: "发布署名" })).toHaveValue(batch.results[0]!.attributionText);
   expect(pane.querySelectorAll("audio")).toHaveLength(1);
-  expect(pane.querySelector("audio")).toHaveAttribute("src", "https://cdn.example.com/preview.mp3");
-  expect(pane.querySelector("audio")).not.toHaveAttribute("autoplay");
+  const audio = pane.querySelector("audio");
+  expect(audio).toHaveAttribute("src", "/api/agent/v1/material-batches/audio-old/candidates/old-song-1/preview");
+  expect(audio?.getAttribute("src")).not.toContain("cdn.example.com");
+  expect(audio).toHaveAttribute("controls");
+  expect(audio).toHaveAttribute("preload", "none");
+  expect(audio).not.toHaveAttribute("autoplay");
   expect(pane.querySelector("img")).toBeNull();
+  expect(calls.filter(call => call.method === "POST")).toEqual([]);
   const adopt = within(pane).getByRole("button", { name: "采用「未标声乐的曲目」" });
   await userEvent.click(adopt);
   await screen.findByText("连接暂不可用，请检查服务后重试。");
@@ -1565,6 +1570,95 @@ it("音乐候选保留原批次顺序，采用第二首用准确引用且重试�
   expect(input).toHaveValue("下一条还没发的想法");
   expect(screen.queryByRole("tab", { name: /内容草稿/ })).toBeNull();
   expect(calls.filter(call => call.url.includes("/material-batches/")).map(call => call.url)).toEqual(["/api/agent/v1/material-batches/audio-old"]);
+});
+
+it("音乐候选同源试听：ID 编码、无外站直连、预览失败提示、收起停播且零采用写入", async () => {
+  const batchId = "batch/incompetech#1";
+  const candidateId = "track:beachfront 100%#a";
+  const encodedBatchId = encodeURIComponent(batchId);
+  const encodedCandidateId = encodeURIComponent(candidateId);
+  const conversation = conversationFixture("conv-music-preview", "海边配乐");
+  const snapshot = snapshotFixture(conversation, {
+    messages: [messageFixture({
+      id: "msg-incompetech", role: "assistant", text: "找到两首免费配乐。",
+      references: { artifacts: [], proposalIds: [], runIds: [], materialBatchIds: [batchId] },
+    })],
+  });
+  const batch: MaterialBatch = {
+    batchId, revision: 1, requestId: "req-incompetech", toolCallId: "call-incompetech", messageId: "msg-incompetech",
+    query: { provider: "incompetech", kind: "audio", query: "beachfront", limit: 2 }, retrievedAt: "2026-01-01T00:00:00Z",
+    results: [
+      {
+        candidateId, provider: "incompetech", providerAssetId: "beachfront-celebration", kind: "audio", title: "Beachfront Celebration",
+        creatorName: "Kevin MacLeod", creatorUrl: "https://incompetech.com",
+        sourceUrl: "https://incompetech.com/music/royalty-free/music.html",
+        previewUrl: "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Beachfront%20Celebration.mp3",
+        width: null, height: null, durationMs: 187000,
+        licenseUrl: "https://creativecommons.org/licenses/by/4.0/", licenseName: "CC BY 4.0",
+        usageScope: "需署名", attributionText: "Beachfront Celebration by Kevin MacLeod (CC BY 4.0)", vocalKind: "instrumental",
+      },
+      {
+        candidateId: "track:no-preview", provider: "incompetech", providerAssetId: "no-preview", kind: "audio", title: "无试听地址曲目",
+        creatorName: "Kevin MacLeod", creatorUrl: null,
+        sourceUrl: "https://incompetech.com/music/royalty-free/music.html",
+        previewUrl: null, width: null, height: null, durationMs: 95000,
+        licenseUrl: "https://creativecommons.org/licenses/by/4.0/", licenseName: "CC BY 4.0",
+      },
+    ],
+  };
+  const calls = installWorkbenchRoutes({
+    conversations: [conversation],
+    snapshots: { "conv-music-preview": snapshot },
+    onRequest: url => url.endsWith(`/material-batches/${encodedBatchId}`) ? { status: 200, body: batch } : null,
+  });
+  renderAt("/agent/conv-music-preview");
+  const message = await waitFor(() => {
+    const row = document.querySelector('[data-message-id="msg-incompetech"]') as HTMLElement | null;
+    expect(row).not.toBeNull();
+    return row!;
+  });
+  await userEvent.click(within(message).getByRole("button", { name: /素材/ }));
+  const pane = await screen.findByTestId("standalone-batch");
+  await within(pane).findByText("Beachfront Celebration");
+
+  const expectedPreviewSrc = `/api/agent/v1/material-batches/${encodedBatchId}/candidates/${encodedCandidateId}/preview`;
+  const playableItem = within(pane).getByText("Beachfront Celebration").closest("li")!;
+  const noPreviewItem = within(pane).getByText("无试听地址曲目").closest("li")!;
+
+  const audio = within(playableItem).getByLabelText("试听 Beachfront Celebration") as HTMLAudioElement;
+  expect(audio).toHaveAttribute("src", expectedPreviewSrc);
+  expect(audio.getAttribute("src")).not.toContain("incompetech.com");
+  expect(audio).toHaveAttribute("controls");
+  expect(audio).toHaveAttribute("preload", "none");
+  expect(audio).not.toHaveAttribute("autoplay");
+  expect(within(playableItem).getByRole("link", { name: "原素材" })).toHaveAttribute("href", batch.results[0]!.sourceUrl);
+  expect(within(playableItem).getByRole("textbox", { name: "发布署名" })).toHaveValue(batch.results[0]!.attributionText);
+
+  expect(noPreviewItem.querySelector("audio")).toBeNull();
+  expect(within(noPreviewItem).getByText(/采用后试听/)).toBeInTheDocument();
+
+  fireEvent.error(audio);
+  expect(within(playableItem).getByRole("status")).toHaveTextContent("音频预览加载失败");
+
+  // 收起批次时暂停正在播放的音频并卸载播放器，不继续播放。
+  Object.defineProperty(audio, "paused", { value: false, configurable: true });
+  const pauseSpy = vi.spyOn(audio, "pause").mockImplementation(() => {});
+  const details = pane.querySelector("details.agent-batch") as HTMLDetailsElement;
+  details.open = false;
+  fireEvent(details, new Event("toggle"));
+  await waitFor(() => expect(pane.querySelector("audio")).toBeNull());
+  expect(pauseSpy).toHaveBeenCalledTimes(1);
+  expect(within(pane).queryByText(/音频预览加载失败/)).toBeNull();
+
+  // 重新展开后按需恢复同源播放器，且不保留陈旧报错。
+  details.open = true;
+  fireEvent(details, new Event("toggle"));
+  const reopenedAudio = await within(pane).findByLabelText("试听 Beachfront Celebration");
+  expect(reopenedAudio).toHaveAttribute("src", expectedPreviewSrc);
+  expect(within(pane).queryByText(/音频预览加载失败/)).toBeNull();
+
+  // 全程仅只读预览，不触发采用或任何写请求。
+  expect(calls.filter(call => call.method === "POST")).toEqual([]);
 });
 
 it("S1-08 恢复首页外旧修订时，不能丢弃快于快照的 head 读取", async () => {

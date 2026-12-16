@@ -104,6 +104,10 @@ interface BatchState {
 // 索引外批次（历史消息点开）直接按所读详情渲染，不重发搜索。组审阅与无事项视图共用。
 type AdoptMaterial = (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number) => void | Promise<boolean>;
 
+function materialCandidatePreviewUrl(batchId: string, candidateId: string): string {
+  return `/api/agent/v1/material-batches/${encodeURIComponent(batchId)}/candidates/${encodeURIComponent(candidateId)}/preview`;
+}
+
 export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, adoptDisabled = false, works, active = true }: {
   batchId: string;
   summary: MaterialBatchIndexItem | null;
@@ -116,33 +120,57 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
 }) {
   const [state, setState] = useState<BatchState>({ batch: null, error: null });
   const [attempt, setAttempt] = useState(0);
+  const [detailsOpen, setDetailsOpen] = useState(open);
   const [previewErrors, setPreviewErrors] = useState<Record<string, boolean>>({});
   const [adoptedIds, setAdoptedIds] = useState<Record<string, boolean>>({});
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const batchIdRef = useRef(batchId);
+  const mediaNodesRef = useRef(new Set<HTMLMediaElement>());
   batchIdRef.current = batchId;
+  useEffect(() => { setDetailsOpen(open); }, [open]);
+  const mediaOpen = active && detailsOpen;
+  const stopMedia = () => {
+    mediaNodesRef.current.forEach(media => { if (!media.paused) media.pause(); });
+    mediaNodesRef.current.clear();
+  };
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
   useEffect(() => {
-    if (!active || !open || (state.batch?.batchId === batchId && !state.error)) return;
+    if (!mediaOpen) {
+      stopMedia();
+      setPreviewErrors({});
+    }
+  }, [mediaOpen]);
+  useEffect(() => {
+    setPreviewErrors({});
+    return () => stopMedia();
+  }, [batchId]);
+  useEffect(() => {
+    if (!active || !detailsOpen || (state.batch?.batchId === batchId && !state.error)) return;
     let disposed = false;
     setState({ batch: null, error: null });
     void agentApi.readMaterialBatch(batchId)
       .then(batch => { if (!disposed) setState({ batch, error: null }); })
       .catch(() => { if (!disposed) setState({ batch: null, error: "读取失败" }); });
     return () => { disposed = true; };
-  }, [batchId, open, attempt, active]);
+  }, [batchId, detailsOpen, attempt, active]);
   const detail = state.batch?.batchId === batchId ? state.batch : null;
   const title = summary?.query.query || detail?.query.query || "（无关键词）";
   const kind = summary?.query.kind ?? detail?.query.kind;
   const resultCount = summary?.resultCount ?? detail?.results.length;
   const isOriginal = (summary?.messageId ?? detail?.messageId) != null;
   const workId = detail?.workId;
-  return <details className="agent-batch" open={open}
-    onToggle={event => onToggle((event.target as HTMLDetailsElement).open)}>
+  return <details className="agent-batch" open={detailsOpen}
+    onToggle={event => {
+      if (event.target !== event.currentTarget) return;
+      const nextOpen = (event.target as HTMLDetailsElement).open;
+      if (!nextOpen) stopMedia();
+      setDetailsOpen(nextOpen);
+      onToggle(nextOpen);
+    }}>
     <summary>
       <span>{title}</span>
       <small>{{ image: "图片", video: "视频", audio: "音乐" }[kind ?? "video"]} · {resultCount ?? "…"} 项{isOriginal ? " · 原始批次" : ""}</small>
@@ -155,20 +183,25 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
         const adopted = Boolean(adoptedIds[candidate.candidateId]);
         const adopting = adoptingId === candidate.candidateId;
         const aspect = candidate.width && candidate.height ? `${candidate.width} / ${candidate.height}` : undefined;
+        const previewSrc = materialCandidatePreviewUrl(batchId, candidate.candidateId);
+        const hasAudioPreview = Boolean(candidate.previewUrl?.trim());
         return <li key={candidate.candidateId}>
         {candidate.kind === "image" && candidate.previewUrl ? <img src={candidate.previewUrl} alt="" loading="lazy" style={aspect ? { aspectRatio: aspect } : undefined} /> : null}
-        {candidate.kind === "video" && open ? <video controls playsInline preload="none" poster={candidate.previewUrl ?? undefined}
-          src={`/api/agent/v1/material-batches/${encodeURIComponent(batchId)}/candidates/${encodeURIComponent(candidate.candidateId)}/preview`}
+        {candidate.kind === "video" && mediaOpen ? <video ref={node => { if (node) mediaNodesRef.current.add(node); }} controls playsInline preload="none" poster={candidate.previewUrl ?? undefined}
+          src={previewSrc}
           aria-label={`预览 ${candidate.title || `第 ${index + 1} 段视频`}`}
+          onCanPlay={() => setPreviewErrors(current => current[candidate.candidateId] ? { ...current, [candidate.candidateId]: false } : current)}
           onError={() => setPreviewErrors(current => ({ ...current, [candidate.candidateId]: true }))} /> : null}
         <div>
           <strong>{candidate.title || MATERIAL_DEFAULT_TITLES[candidate.kind]}</strong>
           {candidate.kind === "audio" ? <>
             <small>{candidate.durationMs !== null ? `${(candidate.durationMs / 1000).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} 秒` : "时长未知"} · {candidate.vocalKind === "instrumental" ? "纯音乐（来源标注）" : candidate.vocalKind === "song" ? "歌曲（来源标注）" : "声乐未知"}{candidate.lyricsLanguage ? ` · 歌词语言：${candidate.lyricsLanguage}` : ""}</small>
-            {candidate.previewUrl ? <audio key={candidate.previewUrl} controls preload="none" src={candidate.previewUrl} aria-label={`试听 ${candidate.title || `第 ${index + 1} 首音乐`}`}
-              onError={() => setPreviewErrors(current => ({ ...current, [candidate.candidateId]: true }))} />
+            {hasAudioPreview
+              ? (mediaOpen ? <audio ref={node => { if (node) mediaNodesRef.current.add(node); }} key={previewSrc} controls preload="none" src={previewSrc} aria-label={`试听 ${candidate.title || `第 ${index + 1} 首音乐`}`}
+                  onCanPlay={() => setPreviewErrors(current => current[candidate.candidateId] ? { ...current, [candidate.candidateId]: false } : current)}
+                  onError={() => setPreviewErrors(current => ({ ...current, [candidate.candidateId]: true }))} /> : null)
               : <small>采用后试听，完整下载成功后可播放。</small>}
-            {previewErrors[candidate.candidateId] ? <p className="agent-field-error" role="status">音频预览加载失败，请查看来源；采用仍需完整下载。</p> : null}
+            {mediaOpen && previewErrors[candidate.candidateId] ? <p className="agent-field-error" role="status">音频预览加载失败，请查看来源；采用仍需完整下载。</p> : null}
             <MediaSourceDetails source={candidate} />
             {!candidate.attributionText ? <small>署名内容未记录，请核对来源许可。</small> : null}
           </> : <>
@@ -418,9 +451,9 @@ export const WorkStagePanel = memo(function WorkStagePanel({
         {materialBatches.length || openBatchId ? <details className="agent-draft-materials" open={materialsOpen} onToggle={event => {
           if (event.target === event.currentTarget) setMaterialsOpen(event.currentTarget.open);
         }}><summary>会话参考素材</summary>
-          <div>{materialBatches.map(batch => <MaterialBatchCard key={batch.batchId} batchId={batch.batchId} summary={batch} works={works} active={active}
+          <div>{materialBatches.map(batch => <MaterialBatchCard key={batch.batchId} batchId={batch.batchId} summary={batch} works={works} active={active && materialsOpen}
             open={expandedBatch === batch.batchId} onAdopt={onAdoptMaterial} adoptDisabled={adoptDisabled} onToggle={open => setExpandedBatch(open ? batch.batchId : null)} />)}
-          {openBatchId && !materialBatches.some(batch => batch.batchId === openBatchId) ? <MaterialBatchCard batchId={openBatchId} summary={null} works={works} active={active} open onAdopt={onAdoptMaterial} adoptDisabled={adoptDisabled} onToggle={open => setExpandedBatch(open ? openBatchId : null)} /> : null}</div>
+          {openBatchId && !materialBatches.some(batch => batch.batchId === openBatchId) ? <MaterialBatchCard batchId={openBatchId} summary={null} works={works} active={active && materialsOpen} open onAdopt={onAdoptMaterial} adoptDisabled={adoptDisabled} onToggle={open => setExpandedBatch(open ? openBatchId : null)} /> : null}</div>
         </details> : null}
       </aside>
     </div>

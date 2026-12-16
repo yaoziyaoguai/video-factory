@@ -2176,7 +2176,14 @@ describe("独立验收反例", () => {
       expect(player).toHaveAttribute("controls");
       expect(player).not.toHaveAttribute("autoplay");
     } else if (kind === "image") expect(li.querySelector("img")).toHaveAttribute("src", batch.results[1]!.previewUrl);
-    else expect(li.querySelector("audio")).toHaveAttribute("preload", "none");
+    else {
+      const player = within(li).getByLabelText(`试听 ${title}`);
+      expect(player).toHaveAttribute("src", "/api/agent/v1/material-batches/batch-coast/candidates/coast-2/preview");
+      expect(player.getAttribute("src")).not.toContain("cdn.example.com");
+      expect(player).toHaveAttribute("preload", "none");
+      expect(player).toHaveAttribute("controls");
+      expect(player).not.toHaveAttribute("autoplay");
+    }
     const adopt = within(li).getByRole("button", { name: `采用「${title}」` });
     expect(adopt).toHaveTextContent(`采用这${unit}`);
     expect(calls.filter(c => c.method === "POST")).toEqual([]);
@@ -2188,6 +2195,107 @@ describe("独立验收反例", () => {
     expect(command.text).toContain(`原批次第 2 ${unit}「${title}」`);
     expect(command.text).toContain("/material-batches/batch-coast#candidate=coast-2");
     expect(command.reviewConfirmation).toBeUndefined();
+  });
+
+  it("工作台侧栏音乐候选收起不挂载播放器，展开走同源预览并处理失败/无 URL/收起停播且不采用", async () => {
+    const batchId = "batch/bgm#2";
+    const candidateId = "inc:beachfront celebration#2";
+    const encodedBatchId = encodeURIComponent(batchId);
+    const encodedCandidateId = encodeURIComponent(candidateId);
+    const draft = { kind: "message_text" as const, messageId: "m-script", text: "海边短片脚本", author: "user" as const };
+    const work = workFixture({ id: "work-bgm", title: "海边短片", content: { draft } });
+    const audioBatchIndex: MaterialBatchIndexItem = {
+      batchId, requestId: "req-bgm", messageId: "msg-bgm",
+      query: { provider: "incompetech", kind: "audio", query: "beachfront", limit: 2 },
+      retrievedAt: "2026-01-01T00:00:00.000Z", resultCount: 2,
+    };
+    const audioBatch: MaterialBatch = {
+      batchId, revision: 1, requestId: "req-bgm", toolCallId: "call-bgm", messageId: "msg-bgm",
+      query: { provider: "incompetech", kind: "audio", query: "beachfront", limit: 2 },
+      retrievedAt: "2026-01-01T00:00:00.000Z",
+      results: [
+        {
+          candidateId, provider: "incompetech", providerAssetId: "beachfront", kind: "audio", title: "Beachfront Celebration",
+          creatorName: "Kevin MacLeod", creatorUrl: "https://incompetech.com",
+          sourceUrl: "https://incompetech.com/music/royalty-free/music.html",
+          previewUrl: "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Beachfront%20Celebration.mp3",
+          width: null, height: null, durationMs: 187000,
+          licenseUrl: "https://creativecommons.org/licenses/by/4.0/", licenseName: "CC BY 4.0",
+          attributionText: "Beachfront Celebration by Kevin MacLeod", vocalKind: "instrumental",
+        },
+        {
+          candidateId: "inc:no-preview", provider: "incompetech", providerAssetId: "no-preview", kind: "audio", title: "无试听地址曲目",
+          creatorName: null, creatorUrl: null,
+          sourceUrl: "https://incompetech.com/music/royalty-free/music.html",
+          previewUrl: null, width: null, height: null, durationMs: null,
+          licenseUrl: "https://creativecommons.org/licenses/by/4.0/",
+        },
+      ],
+    };
+    const { calls } = installStageRoutes({
+      works: [work],
+      materialBatches: [audioBatchIndex],
+      batchDetails: { [encodedBatchId]: audioBatch },
+    });
+    renderAt("/agent/conv-w");
+    await findCanvasText("海边短片脚本");
+
+    // 默认收起时不读取批次、不挂载任何 <audio>。
+    const materialsDrawer = document.querySelector("details.agent-draft-materials") as HTMLDetailsElement;
+    expect(materialsDrawer).not.toBeNull();
+    expect(materialsDrawer.open).toBe(false);
+    expect(materialsDrawer.querySelector("audio")).toBeNull();
+    expect(calls.filter(call => call.url.includes("/material-batches/"))).toEqual([]);
+
+    // 打开外层“会话参考素材”，批次仍收起时依然不挂载 <audio>。
+    materialsDrawer.open = true;
+    fireEvent(materialsDrawer, new Event("toggle"));
+    const batchDetails = materialsDrawer.querySelector("details.agent-batch") as HTMLDetailsElement;
+    expect(batchDetails.open).toBe(false);
+    expect(batchDetails.querySelector("audio")).toBeNull();
+
+    // 展开该音乐批次：仅真实 previewUrl 挂载同源 <audio>，null 保持“采用后试听”。
+    batchDetails.open = true;
+    fireEvent(batchDetails, new Event("toggle"));
+    await within(batchDetails).findByText("Beachfront Celebration");
+    const expectedSrc = `/api/agent/v1/material-batches/${encodedBatchId}/candidates/${encodedCandidateId}/preview`;
+    const audio = within(batchDetails).getByLabelText("试听 Beachfront Celebration") as HTMLAudioElement;
+    expect(batchDetails.querySelectorAll("audio")).toHaveLength(1);
+    expect(audio).toHaveAttribute("src", expectedSrc);
+    expect(audio.getAttribute("src")).not.toContain("incompetech.com");
+    expect(audio).toHaveAttribute("controls");
+    expect(audio).toHaveAttribute("preload", "none");
+    expect(audio).not.toHaveAttribute("autoplay");
+    const nullLi = within(batchDetails).getByText("无试听地址曲目").closest("li")!;
+    expect(nullLi.querySelector("audio")).toBeNull();
+    expect(within(nullLi).getByText("采用后试听，完整下载成功后可播放。")).toBeInTheDocument();
+
+    // 预览失败给出明确提示。
+    fireEvent.error(audio);
+    expect(within(batchDetails).getByRole("status")).toHaveTextContent("音频预览加载失败");
+
+    // 收起外层“会话参考素材”时立即停止并卸载音频播放器。
+    Object.defineProperty(audio, "paused", { value: false, configurable: true });
+    const outerPause = vi.spyOn(audio, "pause").mockImplementation(() => {});
+    materialsDrawer.open = false;
+    fireEvent(materialsDrawer, new Event("toggle"));
+    await waitFor(() => expect(materialsDrawer.querySelector("audio")).toBeNull());
+    expect(outerPause).toHaveBeenCalledTimes(1);
+
+    // 重新展开外层并再收起单个批次时同样停播并卸载。
+    materialsDrawer.open = true;
+    fireEvent(materialsDrawer, new Event("toggle"));
+    const reopenedAudio = await within(batchDetails).findByLabelText("试听 Beachfront Celebration") as HTMLAudioElement;
+    expect(reopenedAudio).toHaveAttribute("src", expectedSrc);
+    Object.defineProperty(reopenedAudio, "paused", { value: false, configurable: true });
+    const innerPause = vi.spyOn(reopenedAudio, "pause").mockImplementation(() => {});
+    batchDetails.open = false;
+    fireEvent(batchDetails, new Event("toggle"));
+    await waitFor(() => expect(batchDetails.querySelector("audio")).toBeNull());
+    expect(innerPause).toHaveBeenCalledTimes(1);
+
+    // 全程仅只读试听，零 POST 写入/采用。
+    expect(calls.filter(call => call.method === "POST")).toEqual([]);
   });
 
   it("CAP-01 提案显示冻结的竖屏画幅，逐镜覆盖和静帧动效对应实际镜头", () => {

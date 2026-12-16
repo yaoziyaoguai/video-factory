@@ -161,25 +161,135 @@ function getCandidate(db: AgentDatabase, scope: Pick<MaterialScope, "ownerId" | 
     .get(candidateId, scope.ownerId, scope.conversationId) as CandidateRow | undefined;
 }
 
-/** 预览使用已登记的视频变体；播放与采用分开，没有任何制作写入。 */
-export function openCandidateVideo(db: AgentDatabase, ownerId: string, batchId: string, candidateId: string, signal: AbortSignal, fetchImpl?: typeof fetch) {
-  const row = db.prepare("SELECT metadata_json, download_url FROM material_candidates WHERE owner_id=? AND batch_id=? AND id=? AND kind='video'")
-    .get(ownerId, batchId, candidateId) as Pick<CandidateRow, "metadata_json" | "download_url"> | undefined;
-  if (!row) throw new AgentError("NOT_FOUND", "没有找到这段候选视频。");
+const AUDIO_PREVIEW_PROVIDERS: ReadonlySet<MaterialProvider> = new Set(["incompetech", "wikimedia"]);
+const MAX_ID3_SNIFF_BYTES = 65_536;
+const MAX_ID3_ZERO_PADDING_SCAN = 256;
+
+function isValidMpegAudioHeader(buf: Uint8Array, offset: number): boolean {
+  if (offset + 4 > buf.length) return false;
+  const b0 = buf[offset]!;
+  const b1 = buf[offset + 1]!;
+  const b2 = buf[offset + 2]!;
+  if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) return false;
+  const version = (b1 >> 3) & 0x03;
+  const layer = (b1 >> 1) & 0x03;
+  const bitrateIndex = (b2 >> 4) & 0x0f;
+  const sampleRateIndex = (b2 >> 2) & 0x03;
+  // MPEG 音频帧：排除保留版本(01)、保留层(00，含 AAC ADTS)、非法码率(0000/1111)与保留采样率(11)。
+  return version !== 1 && layer !== 0 && bitrateIndex !== 0 && bitrateIndex !== 0x0f && sampleRateIndex !== 3;
+}
+
+function parseId3v2TagEnd(buf: Uint8Array): number | null {
+  if (buf.length < 10) return null;
+  if (buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return null;
+  const major = buf[3]!;
+  const revision = buf[4]!;
+  const flags = buf[5]!;
+  if (major < 2 || major > 4 || revision === 0xff) return null;
+  const b6 = buf[6]!, b7 = buf[7]!, b8 = buf[8]!, b9 = buf[9]!;
+  if ((b6 | b7 | b8 | b9) >= 0x80) return null;
+  const bodySize = (b6 << 21) | (b7 << 14) | (b8 << 7) | b9;
+  const footerSize = major === 4 && (flags & 0x10) !== 0 ? 10 : 0;
+  return 10 + bodySize + footerSize;
+}
+
+/** 预览使用已登记的视频或已适配音频变体；播放与采用分开，没有任何制作写入。 */
+export function openCandidatePreview(
+  db: AgentDatabase,
+  ownerId: string,
+  batchId: string,
+  candidateId: string,
+  signal: AbortSignal,
+  fetchImpl?: typeof fetch,
+) {
+  const row = db.prepare(
+    "SELECT kind, provider_asset_id, metadata_json, download_url FROM material_candidates WHERE owner_id=? AND batch_id=? AND id=?",
+  ).get(ownerId, batchId, candidateId) as
+    | Pick<CandidateRow, "kind" | "provider_asset_id" | "metadata_json" | "download_url">
+    | undefined;
+  if (!row || (row.kind !== "video" && row.kind !== "audio")) {
+    throw new AgentError("NOT_FOUND", "没有找到可预览的候选媒体。");
+  }
   const metadata = JSON.parse(row.metadata_json) as CandidateMetadata;
-  return new Promise<{ stream: Readable; mimeType: "video/mp4" | "video/webm" }>((resolve, reject) => {
-    void downloadStockMedia(metadata.provider ?? "pexels", row.download_url, MAX_VIDEO_BYTES, async chunks => {
+  let provider: MaterialProvider;
+  let previewUrl: string;
+  let maxBytes: number;
+  if (row.kind === "audio") {
+    // metadata_json 不保存 previewUrl：音频必须核对同一 owner/batch 批次结果里真实非空 previewUrl，
+    // 且仅限 Incompetech/Wikimedia 已适配 MP3 并与候选登记地址一致，禁止客户端传入 URL 或放行 FreeToUse/null。
+    const batch = readMaterialBatch(db, ownerId, batchId);
+    const batchCandidate = batch?.results.find(entry => entry.candidateId === candidateId);
+    const candidateProvider = metadata.provider;
+    if (
+      !batchCandidate
+      || batchCandidate.kind !== "audio"
+      || batchCandidate.providerAssetId !== row.provider_asset_id
+      || !candidateProvider
+      || batchCandidate.provider !== candidateProvider
+      || !AUDIO_PREVIEW_PROVIDERS.has(candidateProvider)
+      || typeof batchCandidate.previewUrl !== "string"
+      || !batchCandidate.previewUrl.startsWith("https://")
+      || batchCandidate.previewUrl !== row.download_url
+    ) {
+      throw new AgentError("NOT_FOUND", "这个候选没有可播放的预览音频。");
+    }
+    provider = candidateProvider;
+    previewUrl = batchCandidate.previewUrl;
+    maxBytes = MAX_AUDIO_BYTES;
+  } else {
+    provider = metadata.provider ?? "pexels";
+    previewUrl = row.download_url;
+    maxBytes = MAX_VIDEO_BYTES;
+  }
+  return new Promise<{ stream: Readable; mimeType: "video/mp4" | "video/webm" | "audio/mpeg" }>((resolve, reject) => {
+    void downloadStockMedia(provider, previewUrl, maxBytes, async chunks => {
       const iterator = chunks[Symbol.asyncIterator]();
       const head: Uint8Array[] = [];
       let length = 0;
-      while (length < 12) {
-        const chunk = await iterator.next();
-        if (chunk.done) throw new StockUnavailableError("候选视频文件不完整。");
-        head.push(chunk.value); length += chunk.value.byteLength;
+      const readUntil = async (target: number): Promise<boolean> => {
+        while (length < target) {
+          const chunk = await iterator.next();
+          if (chunk.done) return false;
+          head.push(chunk.value);
+          length += chunk.value.byteLength;
+        }
+        return true;
+      };
+      let mimeType: "video/mp4" | "video/webm" | "audio/mpeg";
+      if (row.kind === "video") {
+        if (!(await readUntil(12))) throw new StockUnavailableError("候选视频文件不完整。");
+        const signature = Buffer.concat(head, 12);
+        const detected = signature.toString("ascii", 4, 8) === "ftyp" ? "video/mp4"
+          : signature.readUInt32BE(0) === 0x1a45dfa3 ? "video/webm" : null;
+        if (!detected) throw new StockUnavailableError("这个候选没有可播放的 MP4 或 WebM 内容。");
+        mimeType = detected;
+      } else {
+        await readUntil(12);
+        if (length < 4) throw new StockUnavailableError("候选音频文件不完整。");
+        const prefix = Buffer.concat(head, Math.min(length, 12));
+        if (!isValidMpegAudioHeader(prefix, 0)) {
+          const tagEnd = parseId3v2TagEnd(prefix);
+          if (tagEnd === null || tagEnd >= MAX_AUDIO_BYTES) {
+            throw new StockUnavailableError("这个候选没有可播放的 MP3 内容。");
+          }
+          if (tagEnd + 4 <= MAX_ID3_SNIFF_BYTES) {
+            const scanLimit = Math.min(tagEnd + MAX_ID3_ZERO_PADDING_SCAN, MAX_ID3_SNIFF_BYTES);
+            // 有界一次读到 min(tagEnd+256, 64KiB) 或短文件 EOF，仅做一次 concat 后跳过零填充并校验 MPEG 帧。
+            await readUntil(scanLimit);
+            if (length < tagEnd + 4) throw new StockUnavailableError("候选音频文件不完整。");
+            const buf = Buffer.concat(head, Math.min(length, scanLimit));
+            let offset = tagEnd;
+            while (offset + 4 <= buf.length && buf[offset] === 0x00) offset++;
+            if (!isValidMpegAudioHeader(buf, offset)) {
+              throw new StockUnavailableError("这个候选没有可播放的 MP3 内容。");
+            }
+          } else {
+            // 带大图封面的合法 ID3v2 标签可超 64KiB：校验至少包含完整前 64KiB 标签载荷，避免把极短伪造头当成音频放行。
+            if (!(await readUntil(MAX_ID3_SNIFF_BYTES))) throw new StockUnavailableError("候选音频文件不完整。");
+          }
+        }
+        mimeType = "audio/mpeg";
       }
-      const signature = Buffer.concat(head, 12);
-      const mimeType = signature.toString("ascii", 4, 8) === "ftyp" ? "video/mp4" : signature.readUInt32BE(0) === 0x1a45dfa3 ? "video/webm" : null;
-      if (!mimeType) throw new StockUnavailableError("这个候选没有可播放的 MP4 或 WebM 内容。");
       const stream = Readable.from((async function* () {
         yield* head;
         for (let chunk = await iterator.next(); !chunk.done; chunk = await iterator.next()) yield chunk.value;
@@ -189,6 +299,8 @@ export function openCandidateVideo(db: AgentDatabase, ownerId: string, batchId: 
     }, fetchImpl, signal).catch((error: unknown) => reject(error instanceof StockUnavailableError ? new AgentError("TEMPORARILY_UNAVAILABLE", error.message) : error));
   });
 }
+
+export const openCandidateVideo = openCandidatePreview;
 
 function provenanceOf(metadata: CandidateMetadata, acquiredAt: string): MediaProvenance {
   return {

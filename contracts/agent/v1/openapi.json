@@ -3189,10 +3189,10 @@
     "/material-batches/{batchId}/candidates/{candidateId}/preview": {
       "get": {
         "operationId": "previewMaterialVideo",
-        "description": "归属批次的视频候选按需流式预览。播放不登记采用，不签发供应商凭据。",
+        "description": "归属批次的视频与已适配音频候选按需流式预览。播放不登记采用，不签发供应商凭据。",
         "responses": {
           "200": {
-            "description": "所选候选的视频字节",
+            "description": "所选候选的视频或音频字节",
             "content": {
               "video/mp4": {
                 "schema": {
@@ -3201,6 +3201,12 @@
                 }
               },
               "video/webm": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/mpeg": {
                 "schema": {
                   "type": "string",
                   "format": "binary"

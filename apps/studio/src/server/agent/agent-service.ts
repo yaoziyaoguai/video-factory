@@ -57,7 +57,7 @@ import { probeRenderInputs } from "./media-probe.js";
 import { quoteFlowOperations, reboundFlowVideoParameters, type FlowBrowserClient } from "./flow-browser-media.js";
 import { batchWorkProjections, getWorkRow, listWorkPageRows, listWorkRows, parseCreationState, recordReviewConfirmation, requireWork, withStandaloneApproval, withStandaloneApprovals, workInFlight, workProjection } from "./creative-work.js";
 import { adoptPreview } from "./preview-adoption.js";
-import { openCandidateVideo, listMaterialBatches, readMaterialBatch as readMaterialBatchRow } from "./material-store.js";
+import { openCandidatePreview, listMaterialBatches, readMaterialBatch as readMaterialBatchRow } from "./material-store.js";
 import { ConversationRunnerRegistry, recoverInterruptedRequests } from "./executor.js";
 import { batchReadProposalAutoEdits } from "./director/continuation.js";
 import {
@@ -429,9 +429,9 @@ export class AgentService {
     })();
   }
 
-  // 批次详情与 Pi read_material_batch 共用同一只读内核；不让当前消息分页截断历史候选。
+  // 批次详情与 Pi read_material_batch 共用同一只读内核；预览方法名保持向后兼容，支持视频与已适配音频候选。
   previewMaterialVideo(ownerId: string, batchId: string, candidateId: string, signal: AbortSignal) {
-    return openCandidateVideo(this.options.db, ownerId, batchId, candidateId, signal, this.options.stockFetch);
+    return openCandidatePreview(this.options.db, ownerId, batchId, candidateId, signal, this.options.stockFetch);
   }
 
   readMaterialBatch(ownerId: string, batchId: string): MaterialBatch {

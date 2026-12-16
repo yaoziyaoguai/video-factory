@@ -618,9 +618,9 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     const { batchId, candidateId } = request.params as { batchId: string; candidateId: string };
     const controller = new AbortController();
     reply.raw.once("close", () => controller.abort());
-    const video = await service.previewMaterialVideo(requireOwner(request), batchId, candidateId, controller.signal);
+    const media = await service.previewMaterialVideo(requireOwner(request), batchId, candidateId, controller.signal);
     return reply.header("cache-control", "private, no-store").header("x-content-type-options", "nosniff")
-      .header("content-security-policy", "default-src 'none'; sandbox").type(video.mimeType).send(video.stream);
+      .header("content-security-policy", "default-src 'none'; sandbox").type(media.mimeType).send(media.stream);
   });
 
   app.get("/material-batches/:batchId", async request => {
