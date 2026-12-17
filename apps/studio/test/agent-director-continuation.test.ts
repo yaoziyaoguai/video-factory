@@ -1882,3 +1882,134 @@ test("提案 armed 时回复提案发取消或改提示词即时撤销并推送 
   assert.ok(finalConfirmCont.delivery_run_id);
   assert.equal(runtime.service.readProposal(ownerId, caseConfirm.proposal.id).autoEdit, "submitted");
 });
+
+test("历史 Flow 原片后续返修：只看与单独交付成片仍被 render_project 阻断，明确「只精修这一镜/完成剪辑并交付新的高清成片」放行本地渲染", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-flow-followup-refine-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-17T03:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  const runtime = await openDirectorRuntime(dir, mock.client, clock);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "历史Flow原片后续返修" }).conversation;
+  let workId = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "展台演示后续返修" })]),
+    ctx => {
+      workId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
+      return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId,
+          title: "Flow 15 秒原片",
+          purpose: "draft",
+          scope: "生成单镜原片",
+          inputSources: [],
+          reviewInputs: [],
+          outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "video", outputSlot: "final", kind: "video", model: flowModel, modelSource: "user_named",
+            inputs: [{ kind: "text", text: "展台讲解员正面出镜介绍工艺。" }],
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          }],
+          finalOutput: { operationId: "video", outputSlot: "final" },
+        },
+      }))]);
+    },
+    () => fauxAssistantMessage("原片提案已准备好。"),
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我用 Flow 生成一条15秒原片"));
+  await waitIdle(runtime, conv.id);
+
+  const proposal = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items[0]!;
+  const flowRun = runtime.service.acceptProposal(ownerId, proposal.id, { commandId: cmd(), proposalDigest: proposal.digest }).run;
+  for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
+  const completedFlowRun = runtime.service.getRun(ownerId, flowRun.id);
+  assert.equal(completedFlowRun.state, "succeeded");
+  const flowOutput = completedFlowRun.outputRevisions[0]!;
+  const flowDigest = runtime.service.readRevision(ownerId, flowOutput.artifactId, flowOutput.revisionId).digest;
+  const flowRef = { kind: "artifact_revision" as const, artifactId: flowOutput.artifactId, revisionId: flowOutput.revisionId, digest: flowDigest };
+
+  const renderCall = (title: string) => fauxToolCall("render_project", asJsonArgs({
+    workId,
+    title,
+    scope: "本地精修合成",
+    purpose: "draft",
+    inputSources: [flowRef],
+    reviewInputs: [],
+    operations: [{
+      operationId: "mix",
+      outputSlot: "out",
+      target: finalVideoTarget(),
+      inputs: [flowRef],
+      parameters: {
+        assembly: "mixed_concat",
+        format: "mp4",
+        width: 1280,
+        height: 720,
+        segmentIds: ["s1"],
+        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 5000, originalGain: 1 }],
+      },
+    }],
+  }));
+
+  // (1) 反例：仅看问题不改，仍被阻断
+  let watchBlocked = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([renderCall("只看不应渲染")]),
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(res.isError, true);
+      watchBlocked = (res.content[0] as { text: string }).text;
+      return fauxAssistantMessage("仅查看问题，未执行渲染。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("先只看这一镜和前后出镜的问题，别动手"));
+  await waitIdle(runtime, conv.id);
+  assert.match(watchBlocked, /尚未获得剪辑或合并授权|只看|仅诊断|先别修改/);
+
+  // (2) 反例：单独“交付新的高清成片”无剪辑/合并/精修动词，绝不松动授权
+  let deliverOnlyBlocked = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([renderCall("仅交付不应渲染")]),
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(res.isError, true);
+      deliverOnlyBlocked = (res.content[0] as { text: string }).text;
+      return fauxAssistantMessage("缺少明确剪辑指令，暂不渲染。");
+    },
+  ]);
+  await runtime.service.sendMessage(
+    ownerId,
+    conv.id,
+    msgInput("沿用刚才选对的人物和素材，原来其他镜头不变，直接交付新的高清成片，保留旧版，不重新生成素材。"),
+  );
+  await waitIdle(runtime, conv.id);
+  assert.match(deliverOnlyBlocked, /当前已有 Flow 原片，但本轮尚未获得剪辑或合并授权/);
+
+  // (3) 正例：后续返修明确「只精修这一镜」+「请直接完成剪辑并交付新的高清成片」，本地渲染正常受理并完成
+  let refinedRunId = "";
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([renderCall("精修后的高清成片")]),
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
+      const text = (res.content[0] as { text: string }).text;
+      const jsonStart = text.indexOf("{");
+      refinedRunId = (JSON.parse(text.slice(jsonStart)) as { runId: string }).runId;
+      return fauxAssistantMessage("已按要求精修该镜并提交高清成片渲染。");
+    },
+  ]);
+  await runtime.service.sendMessage(
+    ownerId,
+    conv.id,
+    msgInput(
+      "这一版脸已经对了，刚才换的展台这一个镜头还有穿帮。领夹麦跑到了画面左边，胸牌突然多了照片，人物也比前后小。请把这一镜的麦克风方向、胸牌样式、人物大小和前后出镜统一，胸牌要随人移动，别出现反字或多余小字。字幕和右上角提示的内容、位置、颜色、大小、节奏都要跟原片一致，特别是“传统工艺介绍”这句和嘴型。可以使用本片前后出镜、这一镜和此前选定备选的必要画面与对白片段给当前模型比对。沿用刚才选对的人物和素材，只精修这一镜，原来其他镜头、配音、音乐不变。请直接完成剪辑并交付新的高清成片，保留旧版，不重新生成素材。",
+    ),
+  );
+  await waitIdle(runtime, conv.id);
+  assert.ok(refinedRunId, "后续明确精修并完成剪辑交付时 render_project 必须成功受理");
+  await runtime.worker!.pollOnce();
+  assert.equal(runtime.service.getRun(ownerId, refinedRunId).state, "succeeded");
+});

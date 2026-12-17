@@ -48,6 +48,17 @@ test("拦截中文明确等确认、暂不出片与只看方案（含线上原�
     "提示：先给我切点列表",
     "按刚才的切点，确认后再出片",
     "刚才说先别剪，但还是等我确认后再出片吧",
+    "等我确认刚才的字幕再渲染",
+    "确认刚才的切点才渲染",
+    "确认刚才的配音无误才渲染",
+    "确认后再渲染",
+    "未确认前不要出片",
+    "未确认前不要再出片",
+    "我确认字幕前请勿再出片",
+    "请确认不要再渲染",
+    "确认后不再出片",
+    "确认以后不要再剪辑",
+    "我确认这版不用再渲染",
   ];
   for (const text of blocked) {
     assert.equal(isRenderWaitingForConfirmation(text), true, `expected true (block) for: ${text}`);
@@ -115,6 +126,11 @@ test("放行常规直接剪、参数否定、后置交付/发布确认、一般�
     "请现在把这条 Flow 咖啡原片和已采用的 Coffee Cup 图剪辑合并成 12 秒，1.5 秒处接入 voice.mp3 旁白，配乐用 daybreak.wav，片头加一张“晨间咖啡”的字卡，给我审片。",
     "认可方案，继续下一步。",
     "认可并继续",
+    "我确认用刚才的配音",
+    "我确认用这一版字幕和刚才的画面",
+    "我确认这版字幕无需再改",
+    "我确认这版字幕无需再修改",
+    "我认可这版配音不用再重做",
     "按原目标合并成 20 秒，保留原声。",
     "Trim the first 3 seconds, keep original audio, no music, don't change the aspect ratio.",
     "Do not cut the original audio, trim the first 3s and export now.",
@@ -214,6 +230,12 @@ test("细分仅等字幕（subtitle_only）与一般等待/混合待审（genera
     "先把字幕和配音给我确认。",
     "确认字幕后再渲染，镜头也需要先确认",
     "字幕确认后再渲染，音乐我还要先听",
+    "我确认字幕前请勿再出片",
+    "请确认不要再渲染",
+    "确认后不再出片",
+    "确认以后不要再剪辑",
+    "等我确认刚才的字幕再渲染",
+    "确认刚才的切点才渲染",
   ];
   for (const text of generalWaits) {
     assert.deepEqual(
@@ -230,6 +252,8 @@ test("后续已消费补充授权强绑定：仅放行明确剪辑渲染交付�
     "字幕已认可，现在直接剪辑渲染并交付成片。",
     "请帮我用这版字幕继续渲染出片。",
     "用这版字幕合并成片。",
+    "我确认用刚才的配音。请用现有素材直接剪辑、渲染并交付完整导览片。",
+    "我确认这版字幕无需再改。请直接剪辑渲染并交付成片。",
   ];
   for (const text of resumeAuthorized) {
     assert.equal(isExplicitResumeRenderAfterSubtitle(text), true, `expected resume authorized for: ${text}`);
@@ -248,6 +272,10 @@ test("后续已消费补充授权强绑定：仅放行明确剪辑渲染交付�
     "请渲染一张封面图",
     "我认可这版字幕。",
     "我认可这版字幕和配音。",
+    "我确认用刚才的配音",
+    "我确认用这一版字幕和刚才的画面",
+    "我确认这版字幕无需再改",
+    "我认可这版配音不用再重做",
     "认可字幕 v2",
     "好的，可以，没问题。",
     "字幕通过了",
@@ -340,6 +368,29 @@ test("evaluateTurnRenderWait 按已消费顺序推进：支持补充授权与中
     ]),
     { kind: "general" },
   );
+
+  // 单独认可“刚才的配音/无需再改”不误判为 general，但也绝不成为渲染授权
+  for (const ackOnly of [
+    "我确认用刚才的配音",
+    "我确认用这一版字幕和刚才的画面",
+    "我确认这版字幕无需再改",
+    "我认可这版配音不用再重做",
+  ]) {
+    assert.deepEqual(
+      evaluateTurnRenderWait([
+        { id: "m1", text: onlineInitial, createdSeq: 10 },
+        { id: "m2", text: ackOnly, createdSeq: 12 },
+      ]),
+      {
+        kind: "subtitle_only",
+        waitMessageId: "m1",
+        waitMessageSeq: 10,
+        renderContinuationAuthorized: false,
+        authorizationSource: null,
+      },
+      `单独认可不得误升 general 或成为授权: ${ackOnly}`,
+    );
+  }
 
   // 初始就是混合/泛等待时，后续补充不得泛化解锁
   assert.deepEqual(
