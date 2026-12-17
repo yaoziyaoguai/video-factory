@@ -68,12 +68,28 @@ class FakeEventSource {
     existing.add(listener);
     this.listeners.set(type, existing);
   }
+  hasListener(type: string) {
+    return (this.listeners.get(type)?.size ?? 0) > 0;
+  }
   close() { this.closed = true; }
   emit(type: string, data: unknown) {
     act(() => {
       for (const listener of this.listeners.get(type) ?? []) listener({ data: JSON.stringify(data) });
     });
   }
+}
+
+// SSE 订阅位于 AgentWorkbench 的被动 useEffect；等待对应会话的未关闭连接并确认监听已挂接后再发事件，避免 DOM 已提交但 effect 尚未 flush 的竞态。
+async function waitForActiveEventSource(conversationId = "conv-p0"): Promise<FakeEventSource> {
+  const pathFragment = `/conversations/${encodeURIComponent(conversationId)}/events?`;
+  let active: FakeEventSource | undefined;
+  await waitFor(() => {
+    active = [...FakeEventSource.instances]
+      .reverse()
+      .find(source => !source.closed && source.url.includes(pathFragment) && source.hasListener("business"));
+    expect(active).toBeDefined();
+  });
+  return active!;
 }
 
 const BOOTSTRAP: Bootstrap = {
@@ -746,6 +762,7 @@ describe("EXEC2 P0 工作台体验验收", () => {
     await waitFor(() => {
       expect(document.querySelector(".agent-stage-body video")?.getAttribute("src")).toContain("blob-a-v1");
     });
+    const sse = await waitForActiveEventSource();
 
     // 后台同时发生：作品甲 run-a2 产出 v2，作品乙新增 art-b 产物
     harness.snapshot.artifacts.items = [
@@ -793,7 +810,6 @@ describe("EXEC2 P0 工作台体验验收", () => {
       }],
     };
 
-    const sse = FakeEventSource.instances.find(source => !source.closed)!;
     sse.emit("business", { eventId: "e-run-a2", kind: "run.changed", entityId: "run-a2", entityVersion: 2 });
     sse.emit("business", { eventId: "e-work-a", kind: "work.changed", entityId: "work-a", entityVersion: 2 });
     sse.emit("business", { eventId: "e-work-b", kind: "work.changed", entityId: "work-b", entityVersion: 2 });
@@ -1827,10 +1843,7 @@ describe("EXEC2 P0 工作台体验验收", () => {
     renderWorkbench();
 
     // 先由 SSE 推送「等待模型响应」进展（与真机截屏一致）
-    await waitFor(() => {
-      expect(FakeEventSource.instances.length).toBeGreaterThan(0);
-    });
-    const sse = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
+    const sse = await waitForActiveEventSource();
     sse.emit("progress", waitingProgress);
 
     await waitFor(() => {
@@ -2058,13 +2071,13 @@ describe("EXEC2 P0 工作台体验验收", () => {
     await waitFor(() => {
       expect(document.querySelector(".agent-stage-body video")?.getAttribute("src")).toContain("blob-b-v1");
     });
+    const sse = await waitForActiveEventSource();
     harness.snapshot.works[0] = makeBranchWork(aV3Ref);
     harness.snapshot.runs.items.unshift(runA3);
     harness.snapshot.artifacts.items[0] = {
       ...artifactFixture(aV3Ref.artifactId, "分支 A 成片", aV3Ref.revisionId, 3, "video", "work-branches"),
       updatedAt: "2026-01-01T00:05:10.000Z",
     };
-    const sse = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
     sse.emit("business", { eventId: "ev-a3-work", kind: "work.changed", entityId: "work-branches", entityVersion: 4 });
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /审阅分支 A 成片 v3/ })).toBeVisible();
