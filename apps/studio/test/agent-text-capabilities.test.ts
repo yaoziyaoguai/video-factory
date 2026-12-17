@@ -18,6 +18,7 @@ import { defaultTextBindingOf, initializeTextModelSettings, textModelsView, text
 import { readProviderConnections } from "../src/server/agent/provider-connections.js";
 import { createAgentRuntime } from "../src/server/agent/assembly.js";
 import { findOpenAIChatModel, openaiChatCatalog, resolveThinkingLevel, thinkingCapabilityOf } from "../src/server/agent/text-model.js";
+import type { ModelBinding } from "../src/shared/agent/generated/contracts.js";
 
 // 阶段一（OpenAI Responses 收敛）的文本能力验收：目录精确匹配、推理档位三分支、
 // Pi 原生 openai-responses 真实序列化与冻结执行。所有 HTTP 由本地替身承接，
@@ -671,4 +672,72 @@ test("R09 Skill reload 后就地复用会话并保持本次档位、压缩参数
   const changes = entries.filter(entry => entry.type === "thinking_level_change");
   assert.ok(changes.length >= 2, "档位变化写入原生会话记录");
   assert.ok(JSON.stringify(entries.slice(0, 4)).includes("medium"), "历史保留原 medium 记录，不改写");
+});
+
+test("compaction 余量随冻结模型窗口与最大输出动态更新：首次开会话与切模型覆盖 16k / 272k / 1M 且显式 overrides 仍优先", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-cap-window-"));
+  const skillsRoot = path.join(dataDir, "skills");
+  await mkdir(skillsRoot, { recursive: true });
+  const registrations: PiTextRegistration[] = [
+    {
+      providerId: "conn-1m-32k", protocol: "openai-responses", baseUrl: "http://127.0.0.1:9/v1", apiKey: "sk-1m",
+      modelId: "model-1m-32k", contextWindowTokens: 1_048_576, maxOutputTokens: 32_768, thinkingLevel: "medium",
+    },
+    {
+      providerId: "conn-272k-32k", protocol: "openai-responses", baseUrl: "http://127.0.0.1:9/v1", apiKey: "sk-272k-a",
+      modelId: "model-272k-32k", contextWindowTokens: 272_000, maxOutputTokens: 32_768, thinkingLevel: "medium",
+    },
+    {
+      providerId: "conn-272k-4k", protocol: "openai-responses", baseUrl: "http://127.0.0.1:9/v1", apiKey: "sk-272k-b",
+      modelId: "model-272k-4k", contextWindowTokens: 272_000, maxOutputTokens: 4_096, thinkingLevel: "medium",
+    },
+    {
+      providerId: "conn-16k-4k", protocol: "openai-responses", baseUrl: "http://127.0.0.1:9/v1", apiKey: "sk-16k",
+      modelId: "model-16k-4k", contextWindowTokens: 16_384, maxOutputTokens: 4_096, thinkingLevel: "medium",
+    },
+  ];
+  const byProvider = new Map(registrations.map(item => [item.providerId, item]));
+  const bindingOf = (item: PiTextRegistration): ModelBinding => ({
+    providerId: item.providerId, modelId: item.modelId, connectionId: item.providerId, configurationRevisionId: "rev-w",
+  });
+
+  const host = new PiRuntimeHost({ dataDir, skillsRoot, textVersions: binding => byProvider.get(binding.providerId) ?? null });
+  await host.init();
+  t.after(async () => { host.dispose(); await rm(dataDir, { recursive: true, force: true }); });
+
+  // 1) 首次开会话：真实 1M 窗口 + 32768 输出 => reserveTokens = max(32768, 32768+16384) = 49152（临界 999424），keepRecentTokens = 12000
+  const sel1M = await host.modelForBinding(bindingOf(registrations[0]!));
+  const { session } = await host.openConversationSession("conv-window-switch", "s1", undefined, [], sel1M);
+  t.after(() => session.dispose());
+  const compactionOf = (s = session) => {
+    const value = s.settingsManager.getCompactionSettings();
+    return { enabled: value.enabled, reserveTokens: value.reserveTokens, keepRecentTokens: value.keepRecentTokens };
+  };
+  assert.deepEqual(compactionOf(), { enabled: true, reserveTokens: 49_152, keepRecentTokens: 12_000 });
+
+  // 2) 同会话切换模型：1M(32k) -> 272k(32k) -> 272k(4k) -> 16k(4k) -> 1M(32k) 均实时重算
+  await host.applySessionModel(session, await host.modelForBinding(bindingOf(registrations[1]!)));
+  assert.deepEqual(compactionOf(), { enabled: true, reserveTokens: 49_152, keepRecentTokens: 12_000 });
+  await host.applySessionModel(session, await host.modelForBinding(bindingOf(registrations[2]!)));
+  assert.deepEqual(compactionOf(), { enabled: true, reserveTokens: 32_768, keepRecentTokens: 12_000 });
+  await host.applySessionModel(session, await host.modelForBinding(bindingOf(registrations[3]!)));
+  assert.deepEqual(compactionOf(), { enabled: true, reserveTokens: 4_096, keepRecentTokens: 4_096 });
+  await host.applySessionModel(session, sel1M);
+  assert.deepEqual(compactionOf(), { enabled: true, reserveTokens: 49_152, keepRecentTokens: 12_000 });
+
+  // 3) 显式 compaction overrides 在首次开会话与切换模型后依然优先
+  const overrideHost = new PiRuntimeHost({
+    dataDir: path.join(dataDir, "override"),
+    skillsRoot,
+    compaction: { reserveTokens: 7_777, keepRecentTokens: 1_234 },
+    textVersions: binding => byProvider.get(binding.providerId) ?? null,
+  });
+  await overrideHost.init();
+  t.after(() => overrideHost.dispose());
+  const ovSel1M = await overrideHost.modelForBinding(bindingOf(registrations[0]!));
+  const ovOpen = await overrideHost.openConversationSession("conv-window-ov", "s1", undefined, [], ovSel1M);
+  t.after(() => ovOpen.session.dispose());
+  assert.deepEqual(compactionOf(ovOpen.session), { enabled: true, reserveTokens: 7_777, keepRecentTokens: 1_234 });
+  await overrideHost.applySessionModel(ovOpen.session, await overrideHost.modelForBinding(bindingOf(registrations[3]!)));
+  assert.deepEqual(compactionOf(ovOpen.session), { enabled: true, reserveTokens: 7_777, keepRecentTokens: 1_234 });
 });

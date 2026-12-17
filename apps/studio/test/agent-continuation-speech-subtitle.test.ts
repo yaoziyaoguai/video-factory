@@ -588,7 +588,7 @@ test("端到端配音成功→原生同源自动生成未认可同步字幕草�
   const subReviewItem = workState.groups.flatMap(g => g.items).find(item => item.role === "subtitle");
   assert.ok(subReviewItem?.draft && subReviewItem.approved === null);
 
-  // 5) 助手回复指引用户校对/认可 v1/继续下一步，且零泄露 ASR 哨兵原词
+  // 5) 助手回复指引用户校对/认可 v1，空闲时「用这版字幕继续制作」或对话明确要求出片，不再引导旧「继续下一步」，且零泄露 ASR 哨兵原词
   const contFinal = getContinuationForRun(assembly.database, runId)!;
   assert.equal(contFinal.state, "completed");
   const allMessages = assembly.database.prepare("SELECT role, text FROM messages WHERE conversation_id = ? ORDER BY created_seq ASC")
@@ -596,7 +596,11 @@ test("端到端配音成功→原生同源自动生成未认可同步字幕草�
   const lastAssistant = [...allMessages].reverse().find(m => m.role === "assistant")!;
   assert.match(lastAssistant.text, /校对字幕/);
   assert.match(lastAssistant.text, /认可 v1/);
-  assert.match(lastAssistant.text, /继续下一步/);
+  assert.match(lastAssistant.text, /待审项/);
+  assert.match(lastAssistant.text, /无需重复提交/);
+  assert.match(lastAssistant.text, /用这版字幕继续制作/);
+  assert.match(lastAssistant.text, /对话中明确要求出片/);
+  assert.doesNotMatch(lastAssistant.text, /继续下一步/);
   assert.ok(allMessages.every(m => !m.text.includes(ASR_SENTINEL)), "不得向对话或模型外发 ASR 原词");
 
   // 6) 重启恢复/重放严格幂等：不重复唤醒、不重跑 ASR

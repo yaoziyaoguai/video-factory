@@ -1455,11 +1455,19 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
   padding: 9px var(--desk-pad);
   min-height: 54px;
   margin: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
-.agent-review-action-status { flex: 1; min-width: 0; color: var(--frame-muted); font-size: 12px; line-height: 1.45; }
+.agent-review-action-status {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--frame-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 
-/* 四级动作权重：反转白/黑胶囊=推进下一步；翡翠绿实心=终局定稿入库；翡翠绿微光描边=认可当前版 */
+/* 三级动作权重：反转白/黑胶囊=审阅下一项或明确衔接；翡翠绿实心=终局定稿入库；翡翠绿微光描边=认可当前版 */
 .agent-review-actions .agent-stage-primary {
   flex: none;
   min-width: 116px;
@@ -1471,6 +1479,7 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
   border-radius: var(--radius-sm);
   font-size: 12.5px;
   font-weight: 650;
+  white-space: nowrap;
 }
 .agent-root .agent-stage-primary:not(.agent-stage-finalize):hover:not(:disabled),
 .agent-root .agent-stage-primary:not(.agent-stage-finalize):focus-visible {
@@ -1510,6 +1519,13 @@ html[data-theme="light"] .agent-review-actions .agent-stage-primary.agent-stage-
   color: var(--frame-green);
   font-size: 12.5px;
   font-weight: 650;
+  white-space: nowrap;
+}
+.agent-review-actions .agent-stage-secondary {
+  flex: none;
+  min-height: 36px;
+  padding: 6px 12px;
+  white-space: nowrap;
 }
 .agent-root .agent-stage-approve:hover:not(:disabled),
 .agent-root .agent-stage-approve:focus-visible {
@@ -1525,22 +1541,6 @@ html[data-theme="light"] .agent-root .agent-stage-approve:focus-visible {
   background: var(--frame-disabled-bg);
   border-color: var(--frame-line);
 }
-.agent-approval-plate {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 26px;
-  padding: 2px 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--frame-green-border);
-  background: var(--frame-green-tint);
-  color: var(--frame-green);
-  font-size: 11.5px;
-  font-weight: 650;
-}
-.agent-approval-plate svg { width: 13.5px; height: 13.5px; }
-.agent-approval-plate,
 .agent-review-index .agent-delivery-card[data-state=approved] .agent-delivery-footer {
   animation: agent-fade-in 180ms var(--ease-spring);
 }
@@ -1734,7 +1734,7 @@ html[data-theme="light"] .agent-root .agent-stage-approve:focus-visible {
 @media (max-height: 650px) {
   .agent-center-toolbar { min-height: 46px; }
   .agent-review-actions { min-height: 44px; padding-block: 4px; }
-  .agent-review-actions .agent-stage-primary, .agent-review-actions .agent-stage-approve { min-height: 32px; }
+  .agent-review-actions .agent-stage-primary, .agent-review-actions .agent-stage-approve, .agent-review-actions .agent-stage-secondary { min-height: 32px; }
   .agent-review-index-section > header { padding-block: 6px 3px; }
   .agent-board-headings { min-height: 40px; }
 }
@@ -1746,8 +1746,10 @@ html[data-theme="light"] .agent-root .agent-stage-approve:focus-visible {
   .agent-review-item h4 { font-size: 15px; max-width: 100%; }
   .agent-review-actions { flex-wrap: wrap; gap: 6px 8px; padding: 8px 12px; min-height: 48px; }
   .agent-review-action-status { flex: 1 1 100%; order: -1; font-size: 11.5px; }
+  .agent-review-action-status:empty { display: none; }
   .agent-review-actions > .agent-last-note { border-right: 0; padding-right: 0; }
   .agent-review-actions .agent-stage-primary, .agent-review-actions .agent-stage-approve { min-width: 92px; padding: 6px 10px; font-size: 12px; }
+  .agent-review-actions .agent-stage-secondary { min-height: 34px; padding: 6px 10px; font-size: 12px; }
   .agent-work-canvas { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) auto; }
   .agent-review-index {
     border-left: 0;

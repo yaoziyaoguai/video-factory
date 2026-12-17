@@ -139,6 +139,7 @@ export function readTurnDirectorContext(
   conversationId: string,
   editingWorkId: string | null,
   enabledFreeKinds: readonly string[] = [],
+  contextWindow?: number,
 ): { activeWork: DirectorWorkView } | null {
-  return readDirectorContextForTurn(db, ownerId, conversationId, editingWorkId, enabledFreeKinds);
+  return readDirectorContextForTurn(db, ownerId, conversationId, editingWorkId, enabledFreeKinds, contextWindow);
 }

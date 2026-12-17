@@ -119,7 +119,7 @@ describe("可信消息来源与 create_subtitles 工具返回 JSON / 按钮指�
     assert.equal(resolveTrustedSubtitleReference(db, ctxOf("msg-missing")), undefined);
   });
 
-  test("create_subtitles 工具描述与可 JSON.parse 的返回准确引导 校对字幕 → 认可 vN → 继续下一步，不开放自由文本入参", async () => {
+  test("create_subtitles 工具描述与可 JSON.parse 的返回准确引导 校对字幕 → 认可 vN → 空闲时「用这版字幕继续制作」或对话要求出片，不开放自由文本入参且无旧「继续下一步」", async () => {
     const fakeReceipt: SubtitleReceipt = {
       artifact: { artifactId: "art-sub-1", revisionId: "rev-sub-1" },
       revisionNumber: 1,
@@ -137,8 +137,11 @@ describe("可信消息来源与 create_subtitles 工具返回 JSON / 按钮指�
     const createSubtitlesTool = buildAgentTools(holder, stubTools).find(t => t.name === "create_subtitles")!;
     const props = (createSubtitlesTool.parameters as { properties?: Record<string, unknown> }).properties ?? {};
     assert.ok(!("subtitleReference" in props), "不开放模型自由文本入参");
-    assert.match(createSubtitlesTool.description, /校对字幕.*认可 vN.*继续下一步/);
-    assert.match(createSubtitlesTool.description, /不存在「确认并继续」/);
+    assert.match(createSubtitlesTool.description, /校对字幕.*认可 vN/);
+    assert.match(createSubtitlesTool.description, /用这版字幕继续制作.*对话中明确要求出片/);
+    assert.match(createSubtitlesTool.description, /无需重复提交/);
+    assert.match(createSubtitlesTool.description, /勿编造「确认并继续」/);
+    assert.doesNotMatch(createSubtitlesTool.description, /继续下一步/);
 
     const out = await createSubtitlesTool.execute(
       "tc-1",
@@ -153,7 +156,10 @@ describe("可信消息来源与 create_subtitles 工具返回 JSON / 按钮指�
     assert.deepEqual(parsed.artifact, fakeReceipt.artifact);
     assert.equal(parsed.revisionNumber, 1);
     assert.equal(parsed.workId, "work-1");
-    assert.match(parsed.nextStep ?? "", /校对字幕.*认可 v1.*认可 vN.*继续下一步/);
-    assert.match(parsed.nextStep ?? "", /勿编造「确认并继续」/);
+    assert.match(parsed.nextStep ?? "", /校对字幕.*认可 v1.*认可 vN/);
+    assert.match(parsed.nextStep ?? "", /待审项.*无需重复提交/);
+    assert.match(parsed.nextStep ?? "", /用这版字幕继续制作.*对话中明确要求出片/);
+    assert.match(parsed.nextStep ?? "", /不保证总有按钮.*勿编造「确认并继续」/);
+    assert.doesNotMatch(parsed.nextStep ?? "", /继续下一步/);
   });
 });

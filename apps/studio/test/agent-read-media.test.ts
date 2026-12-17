@@ -427,6 +427,93 @@ it("read_artifact 读帧门：区分时长/画幅比例与精确采样时刻，�
     assert.equal(rangeGate.ambiguousTime, false);
     assert.deepEqual(rangeGate.allowedRangesMs, [{ startMs: 65_000, endMs: 70_000 }]);
     assert.equal(assessMediaReadGate("看看 01:10-01:05 画面", "video").ambiguousTime, true);
+
+    // 6) 回指/处置同一短句强绑定目标时长剥离（有无 1080p/横屏规格均通用，不枚举体裁名词，严守前后禁区、裸量词与仅看画拦截）。
+    for (const text of [
+      "把原来那条约90秒的1080p导览片做完，注意人物一致、说话口型、工牌穿帮、配乐音量和字幕。允许用本次素材必要的缩略图和对白片段给当前模型核对",
+      "把原来那条约90秒的导览片做完，允许用本次素材必要的缩略图和对白片段给当前模型核对",
+      "把那一条约90秒的导览片做完，允许用本次素材必要的缩略图给当前模型核对",
+      "把上一支约45秒的1080p访谈样稿完成，允许使用必要缩略图给当前模型核对",
+      "把上支约45秒的访谈样稿完成，允许使用必要缩略图给当前模型核对",
+      "把这一支约45秒的访谈样稿完成，允许使用必要缩略图给当前模型核对",
+      "把这条2分钟的横屏演示做完，检查画面",
+      "把这条2分钟的演示做完，核对画面",
+      "将上回那条约60秒的宣传稿交付，检查画面",
+      "把原来那条约90秒的16:9导览片做完，看看画面",
+    ]) {
+      const res = await callWithText(text, ref);
+      assert.equal(res.isError, false, `${text}: ${describeParts(res)}`);
+      assert.equal(imagesOf(res.parts).length, 3, `${text} 仅剥离成片时长，应返回 3 个代表帧`);
+    }
+
+    // “把这条2分钟的横屏演示做完，检查素材配图”只剥时长、不把 2 分钟误当 120s 时刻，同时保持原 requested 合同不放宽。
+    const demoGate = assessMediaReadGate("把这条2分钟的横屏演示做完，检查素材配图", "video");
+    assert.equal(demoGate.restricted, false);
+    assert.equal(demoGate.ambiguousTime, false);
+    assert.deepEqual(demoGate.allowedTimesMs, []);
+    assert.equal(demoGate.allowedRangesMs, undefined);
+
+    // 同句独立指定精确时刻或区间：剥离目标时长后仍严格保留精确限制（含 read_artifact 真实越界拒绝）。
+    const pointOk = await callWithText("把原来那条约90秒的导览片做完，请看第 1 秒画面", ref, [1000]);
+    assert.equal(pointOk.isError, false, describeParts(pointOk));
+    assert.equal(imagesOf(pointOk.parts).length, 1);
+    assert.equal((await callWithText("把原来那条约90秒的导览片做完，请看第 1 秒画面", ref)).isError, true, "同句指定第 1 秒时省略 frameTimesMs 仍须拒绝");
+    assert.equal((await callWithText("把原来那条约90秒的导览片做完，请看第 1 秒画面", ref, [2000])).isError, true, "同句指定第 1 秒时越界时刻仍须拒绝");
+
+    assert.deepEqual(assessMediaReadGate("把原来那条约90秒的导览片做完，请看第 5 秒画面", "video").allowedTimesMs, [5_000]);
+    assert.deepEqual(assessMediaReadGate("把上支约45秒的访谈样稿完成，请看 3–7秒 的画面", "video").allowedRangesMs, [{ startMs: 3_000, endMs: 7_000 }]);
+    const mixedGate = assessMediaReadGate("把这条2分钟的演示做完，检查第 5 秒和 3–7秒 的画面", "video");
+    assert.equal(mixedGate.ambiguousTime, false);
+    assert.deepEqual(mixedGate.allowedTimesMs, [5_000]);
+    assert.deepEqual(mixedGate.allowedRangesMs, [{ startMs: 3_000, endMs: 7_000 }]);
+
+    // 仅看画、裸规格、裸量词与画面/帧/时间点禁区绝不扩范围或吞掉精确时刻。
+    for (const [text, expectedMs] of [
+      ["看上一条第12秒的画面", [12_000]],
+      ["把这条12秒的画面修好", [12_000]],
+      ["把这条12秒的画面做完，看看画面", [12_000]],
+      ["查看第12秒的1080p画面", [12_000]],
+      ["查看12秒的1080p画面", [12_000]],
+      ["查看这条12秒的1080p画面", [12_000]],
+      ["查看这条12秒的横屏演示", [12_000]],
+      ["看看上一支12秒的1080p画面", [12_000]],
+      ["把那条5秒处的演示做完，看看画面", [5_000]],
+    ] as const) {
+      const gate = assessMediaReadGate(text, "video");
+      assert.equal(gate.ambiguousTime, false, text);
+      assert.deepEqual(gate.allowedTimesMs, [...expectedMs], `${text} 必须严格保留精确时刻限制`);
+    }
+
+    // 前后/开头、倒序、歧义、仅看画回指与裸量词约数仍须保守拦截为 ambiguousTime。
+    for (const text of [
+      "看看一条约10秒的画面",
+      "看看原来那条约90秒的导览片",
+      "把一条约10秒的导览片做完，看看画面",
+      "把这条前5秒的演示做完，看看画面",
+      "把这条开头5秒的演示做完，看看画面",
+      "把原来那条约90秒的导览片做完，看看前5秒画面",
+      "把原来那条约90秒的导览片做完，看看开头3秒画面",
+      "把原来那条约90秒的导览片做完，看看 7 到 3 秒画面",
+      "把这条 7-3 秒的演示做完，看看画面",
+      "把原来那条约90秒的导览片做完，看看第10秒左右画面",
+    ]) {
+      const gate = assessMediaReadGate(text, "video");
+      assert.equal(gate.ambiguousTime, true, `${text} 必须判定为歧义/非法时间`);
+      const blocked = await callWithText(text, ref);
+      assert.equal(blocked.isError, true, `${text} 必须被读帧门拒绝`);
+      assert.equal(imagesOf(blocked.parts).length, 0);
+    }
+
+    // 禁止外发与仅本地约束始终优先于时长剥离与正向缩略图允许。
+    for (const text of [
+      "不要外发，把原来那条约90秒的导览片做完，允许用本次素材必要的缩略图和对白片段给当前模型核对",
+      "仅本地处理，把上支约45秒的访谈样稿完成，允许使用必要缩略图给当前模型核对",
+    ]) {
+      assert.equal(assessMediaReadGate(text, "video").restricted, true, text);
+      const blocked = await callWithText(text, ref);
+      assert.equal(blocked.isError, true, `${text} 禁外发必须优先拦截`);
+      assert.equal(imagesOf(blocked.parts).length, 0);
+    }
   } finally {
     await runtime.close();
     await rm(directory, { recursive: true, force: true });

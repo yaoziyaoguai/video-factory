@@ -549,12 +549,12 @@ it("R45-CLOSE-1 旧继续缓存缺少组目标时不发送，保留原命令并�
   localStorage.setItem(storageKey, saved);
   renderAt(`/agent/${conversation.id}`);
   await userEvent.click(await screen.findByRole("button", { name: `审阅${snapshot.works[0]!.title}` }));
-  await screen.findByRole("button", { name: "继续下一步" });
-  await userEvent.click(screen.getByRole("button", { name: "继续下一步" }));
+  await screen.findByRole("button", { name: "用这版脚本继续制作" });
+  await userEvent.click(screen.getByRole("button", { name: "用这版脚本继续制作" }));
   expect(calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(0);
   expect(localStorage.getItem(storageKey)).toBe(saved);
   expect(await screen.findByRole("alert")).toHaveTextContent("这是旧版留下的继续操作");
-  expect(screen.getByRole("button", { name: "继续下一步" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "用这版脚本继续制作" })).toBeEnabled();
 });
 
 // —— 纯逻辑 ——

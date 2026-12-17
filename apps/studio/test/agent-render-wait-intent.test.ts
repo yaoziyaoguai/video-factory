@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isRenderWaitingForConfirmation } from "../src/server/agent/render-wait-intent.js";
+import {
+  classifyRenderWaitIntent,
+  evaluateTurnRenderWait,
+  isExplicitResumeRenderAfterSubtitle,
+  isRenderWaitingForConfirmation,
+} from "../src/server/agent/render-wait-intent.js";
 
 test("拦截中文明确等确认、暂不出片与只看方案（含线上原话、全半角与跨逗号）", () => {
   const blocked = [
@@ -87,6 +92,7 @@ test("放行常规直接剪、参数否定、后置交付/发布确认、一般�
     "先按原方案把前 3 秒剪掉再导出。",
     "先看一下参数，然后直接剪掉片头 3 秒。",
     "直接剪好成片给我确认。",
+    "剪好给我看。",
     "剪好后给我确认成片。",
     "不需要我确认，直接做。",
     "请直接渲染，等我确认后再发布。",
@@ -142,4 +148,212 @@ test("去引用与历史转折不误拦（引号内字卡/片名与“刚才…�
   for (const text of allowed) {
     assert.equal(isRenderWaitingForConfirmation(text), false, `expected false (allow) for: ${text}`);
   }
+});
+
+test("细分仅等字幕（subtitle_only）与一般等待/混合待审（general），并严格区分是否自带续渲染委托", () => {
+  // 线上完整原话（含“请查看本片各段视频画面并核对对白”）：仅等字幕，且未自带字幕通过后自动渲染委托
+  const onlineInitial = "把原来那条约90秒的1080p导览片做完。请查看本片各段视频画面并核对对白。需要我确认字幕时就给我看。";
+  assert.deepEqual(classifyRenderWaitIntent(onlineInitial), {
+    kind: "subtitle_only",
+    delegatesRenderAfterSubtitle: false,
+  });
+
+  const subtitleOnlyNoDelegate = [
+    "把原来那条约90秒的1080p导览片做完。需要我确认字幕时就给我看。",
+    "需要我确认字幕时就给我看。",
+    "先给我确认字幕。",
+    "先给我看字幕",
+    "我看完字幕再出片",
+    "先看字幕再出片",
+    "先把字幕给我确认。",
+    "这版字幕先发给我确认。",
+    "等我确认字幕后再说。",
+    "等我确认字幕后再决定。",
+    "渲染前先让我确认字幕。",
+    "确认字幕前不要出片。",
+    "如果配音没问题，字幕确认后再渲染出片。",
+  ];
+  for (const text of subtitleOnlyNoDelegate) {
+    assert.deepEqual(
+      classifyRenderWaitIntent(text),
+      { kind: "subtitle_only", delegatesRenderAfterSubtitle: false },
+      `expected subtitle_only(no delegate) for: ${text}`,
+    );
+  }
+
+  const subtitleOnlyWithDelegate = [
+    "字幕确认后再渲染出片。",
+    "把导览片剪完，等我确认字幕后再继续剪辑渲染成片。",
+    "字幕通过后继续渲染交付成片。",
+    "保留原声，等我确认字幕后，再直接渲染交付。",
+    "把原来那条导览片做完，等我认可这版字幕后直接剪辑渲染交付。",
+  ];
+  for (const text of subtitleOnlyWithDelegate) {
+    assert.deepEqual(
+      classifyRenderWaitIntent(text),
+      { kind: "subtitle_only", delegatesRenderAfterSubtitle: true },
+      `expected subtitle_only(with delegate) for: ${text}`,
+    );
+    assert.equal(isRenderWaitingForConfirmation(text), true, `未认可字幕前必须拦截: ${text}`);
+  }
+
+  // 混合待审、无条件暂不出片、切点/方案优先或未限定仅字幕的泛等待：一律保持 general
+  const generalWaits = [
+    "把原来那条约90秒的1080p导览片做完。需要我确认字幕和配音时就给我看。",
+    "等我确认字幕和切点后再出片。",
+    "先别渲染，需要我确认字幕时就给我看。",
+    "先把切点报给我，字幕也要等我确认。",
+    "只看字幕，不要渲染。",
+    "剪掉片头 3 秒，确认后再出片。",
+    "把字幕做好，确认后再出片。",
+    "未经我确认字幕和配音前不要出片。",
+    "字幕我确认以后再渲染，但我也得确认配音。",
+    "字幕我确认以后再渲染，但我也得确认配音",
+    "我确认字幕和配音后再渲染",
+    "先给我字幕和方案，等我确认字幕后再渲染",
+    "先把字幕和配音给我确认。",
+    "确认字幕后再渲染，镜头也需要先确认",
+    "字幕确认后再渲染，音乐我还要先听",
+  ];
+  for (const text of generalWaits) {
+    assert.deepEqual(
+      classifyRenderWaitIntent(text),
+      { kind: "general", delegatesRenderAfterSubtitle: false },
+      `expected general wait for: ${text}`,
+    );
+  }
+});
+
+test("后续已消费补充授权强绑定：仅放行明确剪辑渲染交付祈使，拒绝对普通认可、否定、引用、条件与疑问误放", () => {
+  const resumeAuthorized = [
+    "我认可这版字幕和配音。请用现有素材直接剪辑、渲染并交付完整导览片，无需重新生成原片或配音。",
+    "字幕已认可，现在直接剪辑渲染并交付成片。",
+    "请帮我用这版字幕继续渲染出片。",
+    "用这版字幕合并成片。",
+  ];
+  for (const text of resumeAuthorized) {
+    assert.equal(isExplicitResumeRenderAfterSubtitle(text), true, `expected resume authorized for: ${text}`);
+  }
+
+  const resumeRejected = [
+    "请导出字幕",
+    "请导出 SRT",
+    "请剪辑师看看脚本",
+    "请合并字幕",
+    "请交付文案",
+    "请合并两段配乐",
+    "现在渲染之前先把方案给我",
+    "请出片，等等，先给我看字幕",
+    "请出片，等等",
+    "请渲染一张封面图",
+    "我认可这版字幕。",
+    "我认可这版字幕和配音。",
+    "认可字幕 v2",
+    "好的，可以，没问题。",
+    "字幕通过了",
+    "请继续下一步",
+    "我不是说现在直接剪辑、渲染并交付",
+    "他让我请用现有素材直接剪辑、渲染并交付",
+    "还没决定直接剪辑、渲染并交付",
+    "不要用现有素材直接剪辑、渲染并交付",
+    "不用渲染成片",
+    "我之前说过“请用现有素材直接剪辑、渲染并交付完整导览片”",
+    "把「直接剪辑渲染交付」写进台词",
+    "如果配音也没问题就请直接剪辑、渲染并交付",
+    "要是没问题就渲染出片",
+    "现在可以直接剪辑、渲染并交付吗？",
+    "只看这版字幕效果，别修改",
+    "剪辑方案不错，我认可字幕",
+  ];
+  for (const text of resumeRejected) {
+    assert.equal(isExplicitResumeRenderAfterSubtitle(text), false, `expected resume rejected for: ${text}`);
+  }
+});
+
+test("evaluateTurnRenderWait 按已消费顺序推进：支持补充授权与中间再次阻止，普通认可与旧泛等待不解锁", () => {
+  const onlineInitial = "把原来那条约90秒的1080p导览片做完。请查看本片各段视频画面并核对对白。需要我确认字幕时就给我看。";
+  const onlineSteer = "我认可这版字幕和配音。请用现有素材直接剪辑、渲染并交付完整导览片，无需重新生成原片或配音。";
+
+  assert.deepEqual(
+    evaluateTurnRenderWait([{ id: "m1", text: onlineInitial, createdSeq: 10 }]),
+    {
+      kind: "subtitle_only",
+      waitMessageId: "m1",
+      waitMessageSeq: 10,
+      renderContinuationAuthorized: false,
+      authorizationSource: null,
+    },
+  );
+
+  // 普通认可消息绝不新增渲染授权
+  assert.deepEqual(
+    evaluateTurnRenderWait([
+      { id: "m1", text: onlineInitial, createdSeq: 10 },
+      { id: "m2", text: "认可并直接渲染交付", createdSeq: 11, plainReviewApprovalOnly: true },
+    ]),
+    {
+      kind: "subtitle_only",
+      waitMessageId: "m1",
+      waitMessageSeq: 10,
+      renderContinuationAuthorized: false,
+      authorizationSource: null,
+    },
+  );
+
+  // 真实消费线上补充后授予 consumed_steer 授权，同时保留原始等待顺序号 10 供 DB 校验
+  assert.deepEqual(
+    evaluateTurnRenderWait([
+      { id: "m1", text: onlineInitial, createdSeq: 10 },
+      { id: "m2", text: onlineSteer, createdSeq: 12 },
+    ]),
+    {
+      kind: "subtitle_only",
+      waitMessageId: "m1",
+      waitMessageSeq: 10,
+      renderContinuationAuthorized: true,
+      authorizationSource: "consumed_steer",
+    },
+  );
+
+  // 中间再次提出字幕等待：重置顺序号并撤销早先授权
+  assert.deepEqual(
+    evaluateTurnRenderWait([
+      { id: "m1", text: onlineInitial, createdSeq: 10 },
+      { id: "m2", text: onlineSteer, createdSeq: 12 },
+      { id: "m3", text: "等等，字幕第 2 句有错，需要我确认字幕时就给我看。", createdSeq: 14 },
+    ]),
+    {
+      kind: "subtitle_only",
+      waitMessageId: "m3",
+      waitMessageSeq: 14,
+      renderContinuationAuthorized: false,
+      authorizationSource: null,
+    },
+  );
+
+  // 中间再次提出一般等待：升级为 general
+  assert.deepEqual(
+    evaluateTurnRenderWait([
+      { id: "m1", text: onlineInitial, createdSeq: 10 },
+      { id: "m2", text: onlineSteer, createdSeq: 12 },
+      { id: "m3", text: "等等，先别渲染，确认后再出片。", createdSeq: 14 },
+    ]),
+    { kind: "general" },
+  );
+
+  // 初始就是混合/泛等待时，后续补充不得泛化解锁
+  assert.deepEqual(
+    evaluateTurnRenderWait([
+      { id: "m1", text: "需要我确认字幕和配音时就给我看。", createdSeq: 10 },
+      { id: "m2", text: onlineSteer, createdSeq: 12 },
+    ]),
+    { kind: "general" },
+  );
+  assert.deepEqual(
+    evaluateTurnRenderWait([
+      { id: "m1", text: "剪掉片头 3 秒，确认后再出片。", createdSeq: 10 },
+      { id: "m2", text: onlineSteer, createdSeq: 12 },
+    ]),
+    { kind: "general" },
+  );
 });

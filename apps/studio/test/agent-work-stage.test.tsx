@@ -7,7 +7,7 @@ import { loadReadingView, saveReadingView } from "../src/client/agent/workspace-
 import { MarkdownBody, MarkdownText } from "../src/client/agent/markdown.js";
 import { ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
 import type {
-  ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, Conversation, InputRef, LibraryVideo, MarkdownContent, MaterialBatch, MaterialBatchIndexItem, Message, MessageInput, Proposal, ReviewItem, Run, RunSegment, Snapshot, Work,
+  ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, Conversation, EditJob, InputRef, LibraryVideo, MarkdownContent, MaterialBatch, MaterialBatchIndexItem, Message, MessageInput, Proposal, ReviewItem, Run, RunSegment, Snapshot, Work,
 } from "../src/shared/agent/generated/contracts.js";
 
 // R2 组审阅工作台：works.reviewGroups 的组页签与事项卡、认可按钮走 MessageInput.reviewConfirmation、
@@ -331,7 +331,7 @@ it("PC 首次打开定位待审组，后续交付不会抢走未点击过页签�
   expect(canvas().queryByText("新方案")).toBeNull();
 });
 
-it("PC 继续在排队期间保持禁用，刷新恢复处理状态且不锁另一作品", async () => {
+it("PC 继续在排队期间不再重复派发，刷新恢复处理状态且不锁另一作品", async () => {
   const source = { kind: "message_text" as const, messageId: "approved-message", text: "已认可脚本", author: "user" as const };
   const a = workFixture({ id: "work-a", title: "作品 A", content: { draft: source, approved: source } });
   const b = workFixture({ id: "work-b", title: "作品 B", content: { draft: source, approved: source } });
@@ -345,14 +345,15 @@ it("PC 继续在排队期间保持禁用，刷新恢复处理状态且不锁另�
     return null;
   } });
   const first = renderAt("/agent/conv-w");
-  await userEvent.click(await screen.findByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ }));
+  await userEvent.click(await screen.findByRole("button", { name: "用这版脚本继续制作" }));
   await waitFor(() => expect(accepted).toBe(true));
-  expect(screen.getByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
   expect(await screen.findByText("已加入队列，等待前面的请求完成。")).toBeInTheDocument();
   first.unmount(); renderAt("/agent/conv-w");
-  expect(await screen.findByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ })).toBeDisabled();
+  expect(await screen.findByText("已加入队列，等待前面的请求完成。")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
   await switchWork("作品 B");
-  expect(screen.getByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ })).toBeEnabled();
+  expect(await screen.findByRole("button", { name: "用这版脚本继续制作" })).toBeEnabled();
   expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(1);
 });
 
@@ -558,7 +559,7 @@ describe("R2 组审阅工作台", () => {
     expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("我还没想好，先留着");
   });
 
-  it("整组认可后仍有普通继续入口：继续是不带认可命令的一次普通消息，不动聊天草稿", async () => {
+  it("整组认可后空闲中间稿保留明确对象继续入口：不带认可命令且不动聊天草稿，底部无重复已认可徽标", async () => {
     const source = { kind: "artifact_revision" as const, artifactId: "art-script", revisionId: "art-script-rev-2", digest: "sha256:art-script-rev-2" };
     const work = workFixture({
       id: "work-1", title: "城市短片", stage: "content",
@@ -566,12 +567,13 @@ describe("R2 组审阅工作台", () => {
     });
     const harness = installStageRoutes({ works: [work], artifacts: [artifactFixture("art-script", "城市短片脚本", "art-script-rev-2", 2)] });
     renderAt("/agent/conv-w");
-    expect(await screen.findByRole("button", { name: "继续下一步" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "用这版脚本继续制作" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "继续下一步" })).toBeNull();
     expect(screen.queryByRole("button", { name: "认可整组" })).toBeNull();
     expect(screen.queryByRole("button", { name: "认可并继续" })).toBeNull();
-    expect(screen.getByRole("button", { name: "继续下一步" })).toBeInTheDocument();
+    expect(document.querySelector(".agent-approval-plate")).toBeNull();
     await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "先聊两句别的");
-    await userEvent.click(screen.getByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ }));
+    await userEvent.click(screen.getByRole("button", { name: "用这版脚本继续制作" }));
     const command = harness.calls.filter(call => call.method === "POST" && call.url.endsWith("/messages")).at(-1)!.body as Record<string, unknown>;
     expect(command.reviewConfirmation).toBeNull();
     expect(command.mode).toBe("new");
@@ -617,7 +619,7 @@ describe("R2 组审阅工作台", () => {
       items: [{ itemId: "item-video", source: { kind: "artifact_revision", revisionId: "video-rev-2", digest: "v2" } }] });
   });
 
-  it("UIUX-08 成片已认可未定稿时底部原位给出主按钮「定稿并入库」，继续下一步降为次级；双击不重复提交", async () => {
+  it("UIUX-08 成片已认可未定稿时底部仅保留主按钮「定稿并入库」，不显示泛继续与重复已认可；双击不重复提交", async () => {
     const v1 = { kind: "artifact_revision" as const, artifactId: "video", revisionId: "video-rev-1", digest: "v1" };
     const harness = installStageRoutes({ works: [workFixture({ id: "work-1", title: "城市短片", stage: "video",
       video: { draft: v1, approved: v1, approvedAt: "2026-01-01T00:00:00.000Z", confirmationId: "conf-approve" } })],
@@ -626,10 +628,9 @@ describe("R2 组审阅工作台", () => {
     await screen.findByText("已认可，可定稿");
     const finalize = await screen.findByRole("button", { name: "以 v1 定稿并入库 · 视频初稿" });
     expect(finalize).toHaveClass("agent-stage-primary");
-    const actionBar = finalize.closest(".agent-review-actions")!;
-    const continueButton = within(actionBar as HTMLElement).getByRole("button", { name: "继续下一步" });
-    expect(continueButton).toHaveClass("agent-stage-secondary");
-    expect(finalize.compareDocumentPosition(continueButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const actionBar = finalize.closest(".agent-review-actions") as HTMLElement;
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(actionBar.querySelector(".agent-approval-plate")).toBeNull();
     // 同一连击的第二次点击不重复发送定稿命令。
     fireEvent.click(finalize, { detail: 2 });
     expect(harness.calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(0);
@@ -639,12 +640,12 @@ describe("R2 组审阅工作台", () => {
       items: [{ itemId: "item-video", source: { kind: "artifact_revision", artifactId: "video", revisionId: "video-rev-1" } }] });
   });
 
-  it("UIUX-08 组声明后续意图时继续下一步保持主按钮，定稿以次级呈现；非视频角色不出现底部定稿", async () => {
+  it("UIUX-08 成片组带 nextIntent 时定稿仍保持唯一主按钮且不复读旧提示；已有下游成片的上游方案不显示继续与定稿", async () => {
     const nextIntent = "定稿后我会整理入库信息";
     const v1 = { kind: "artifact_revision" as const, artifactId: "art-video", revisionId: "video-rev-1", digest: "sha256:v1" };
     const base = workFixture({ id: "work-1", title: "意图节奏" });
     const approved = (artifactId: string, revisionId: string, digest: string) => ({ kind: "artifact_revision" as const, artifactId, revisionId, digest });
-    const harness = installStageRoutes({
+    installStageRoutes({
       works: [{ ...base, reviewGroups: [
         { id: "group-video", title: "视频初稿", revision: 1, nextIntent,
           items: [{ id: "item-video", label: "视频初稿", role: "video" as const, required: true,
@@ -658,16 +659,15 @@ describe("R2 组审阅工作台", () => {
     renderAt("/agent/conv-w");
     await screen.findByText("已认可，可定稿");
     const finalize = await screen.findByRole("button", { name: "以 v1 定稿并入库 · 视频初稿" });
-    expect(finalize).toHaveClass("agent-stage-secondary");
-    const actionBar = finalize.closest(".agent-review-actions")!;
-    expect(within(actionBar as HTMLElement).getByRole("button", { name: "继续下一步" })).toHaveClass("agent-stage-primary");
-    // 切到已认可的非视频组：底部动作栏没有定稿入口。
+    expect(finalize).toHaveClass("agent-stage-primary");
+    const actionBar = finalize.closest(".agent-review-actions") as HTMLElement;
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(screen.queryByText(nextIntent)).toBeNull();
+    // 切到已认可的上游方案组：已有下游成片，底部不出现继续也不出现定稿入口。
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "审阅组" }), screen.getByRole("option", { name: /画面与声音/ }));
-    const planBar = await waitFor(() => {
-      const bar = document.querySelector(".agent-review-actions") as HTMLElement;
-      expect(within(bar).getByRole("button", { name: "继续下一步" })).toBeInTheDocument();
-      return bar;
-    });
+    await findCanvasText("art-plan 正文 plan-rev-1");
+    const planBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(within(planBar).queryByRole("button", { name: /继续/ })).toBeNull();
     expect(within(planBar).queryByRole("button", { name: /定稿并入库/ })).toBeNull();
   });
 
@@ -777,13 +777,13 @@ describe("R2 组审阅工作台", () => {
     renderAt("/agent/conv-w");
     await findCanvasText("art-script 正文 art-script-rev-2");
     expect(screen.getByRole("button", { name: "认可整组" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "继续下一步" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "认可整组" }));
     await waitFor(() => expect(harness.calls.some(call => call.method === "POST" && call.url.endsWith("/messages"))).toBe(true));
     const item = work.reviewGroups[0]!.items[0]!;
     harness.snapshot.works[0] = { ...work, revision: 2, reviewGroups: [{ ...work.reviewGroups[0]!, items: [{ ...item, approved: item.draft }] }] };
     FakeEventSource.instances.find(source => !source.closed)!.emit("business", { eventId: "approval", kind: "work.changed", entityId: work.id, entityVersion: 2 });
-    expect(await screen.findByRole("button", { name: "继续下一步" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "用这版脚本继续制作" })).toBeDisabled();
     expect(screen.getByText("继续需要可用的文本模型")).toBeInTheDocument();
   });
 
@@ -882,8 +882,9 @@ describe("R2 组审阅工作台", () => {
     expect(screen.queryByRole("button", { name: "确认制作" })).toBeNull();
   });
 
-  it("认可后新组可查看但不抢阅读位置；只有明确继续才发继续命令", async () => {
+  it("认可后新组可查看但不抢阅读位置；有跨组待审时优先本地审阅下一项，全审完才发明确继续命令", async () => {
     const source = { kind: "artifact_revision" as const, artifactId: "art-script", revisionId: "art-script-rev-2", digest: "sha256:art-script-rev-2" };
+    const planSource = { kind: "artifact_revision" as const, artifactId: "art-plan", revisionId: "art-plan-rev-1", digest: "sha256:art-plan-rev-1" };
     const work = workFixture({
       id: "work-1", title: "城市短片", stage: "content",
       content: { draft: source },
@@ -892,11 +893,20 @@ describe("R2 组审阅工作台", () => {
       works: [work], artifacts: [artifactFixture("art-script", "城市短片脚本", "art-script-rev-2", 2), artifactFixture("art-plan", "画面方案", "art-plan-rev-1", 1)],
       onRequest: (url, call) => {
         if (call.method === "POST" && url.endsWith("/messages")) {
-          harness.snapshot.works = [workFixture({
-            id: "work-1", title: "城市短片", stage: "plan", revision: 2, updatedAt: "2026-01-02T00:00:00.000Z",
-            content: { draft: source, approved: source, approvedAt: "2026-01-02T00:00:00.000Z", confirmationId: "conf-2" },
-            plan: { draft: { kind: "artifact_revision", artifactId: "art-plan", revisionId: "art-plan-rev-1", digest: "sha256:art-plan-rev-1" } },
-          })];
+          const confirmation = (call.body as MessageInput).reviewConfirmation;
+          if (confirmation && !("kind" in confirmation) && confirmation.groupId === "group-content") {
+            harness.snapshot.works = [workFixture({
+              id: "work-1", title: "城市短片", stage: "plan", revision: 2, updatedAt: "2026-01-02T00:00:00.000Z",
+              content: { draft: source, approved: source, approvedAt: "2026-01-02T00:00:00.000Z", confirmationId: "conf-2" },
+              plan: { draft: planSource },
+            })];
+          } else if (confirmation && !("kind" in confirmation) && confirmation.groupId === "group-plan") {
+            harness.snapshot.works = [workFixture({
+              id: "work-1", title: "城市短片", stage: "plan", revision: 3, updatedAt: "2026-01-03T00:00:00.000Z",
+              content: { draft: source, approved: source, approvedAt: "2026-01-02T00:00:00.000Z", confirmationId: "conf-2" },
+              plan: { draft: planSource, approved: planSource, approvedAt: "2026-01-03T00:00:00.000Z", confirmationId: "conf-3" },
+            })];
+          }
         }
         return null;
       },
@@ -909,21 +919,23 @@ describe("R2 组审阅工作台", () => {
       workId: "work-1", groupId: "group-content", action: "approve",
       items: [{ itemId: "item-content", source: { kind: "artifact_revision", artifactId: "art-script", revisionId: "art-script-rev-2", digest: "sha256:art-script-rev-2" } }],
     });
-    // 新组到达后仍保留原内容和未发送意见，认可不隐式发起制作。
+    // 新组到达后仍保留原内容，认可不隐式发起制作，且有跨组待审时优先本地「审阅下一项」。
     expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(1);
     await waitFor(() => expect(within(screen.getByRole("region", { name: "未确认" })).getByText("1 项")).toBeInTheDocument());
-    const planTab = screen.getByRole("option", { name: /画面与声音/ });
     expect(screen.getByRole("option", { name: /内容草稿/ })).toHaveProperty("selected", true);
-    await userEvent.selectOptions(screen.getByRole("combobox", { name: "审阅组" }), planTab);
+    expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
+    const reviewNext = await screen.findByRole("button", { name: "审阅下一项" });
+    await waitFor(() => expect(reviewNext).toBeEnabled());
+    await userEvent.click(reviewNext);
     await findCanvasText("art-plan 正文 art-plan-rev-1");
-    await userEvent.selectOptions(screen.getByRole("combobox", { name: "审阅组" }), screen.getByRole("option", { name: /内容草稿/ }));
-    expect(screen.getByRole("button", { name: "继续下一步" })).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "继续下一步" })).toBeEnabled());
-    await userEvent.click(screen.getByRole("button", { name: "继续下一步" }));
+    expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: /^(?:认可 v\d+ · 画面与声音|认可「画面与声音」)$/ }));
+    const continuePlan = await screen.findByRole("button", { name: "用这版方案继续制作" });
+    await waitFor(() => expect(continuePlan).toBeEnabled());
+    await userEvent.click(continuePlan);
     const continued = harness.calls.filter(call => call.method === "POST").at(-1)!.body as MessageInput;
     expect(continued.reviewConfirmation).toBeNull();
-    expect(continued.reviewContext).toEqual({ workId: "work-1", groupId: "group-content", intent: "continue" });
-    // 成功后命令持久被清理，不留下重放痕迹
+    expect(continued.reviewContext).toEqual({ workId: "work-1", groupId: "group-plan", intent: "continue" });
     expect(window.localStorage.getItem("vf:agent-review:conv-w:work-1:group-content:approve_and_continue:art-script:art-script-rev-2")).toBeNull();
   });
 
@@ -1131,7 +1143,7 @@ describe("R2 组审阅工作台", () => {
     expect((harness.calls.filter(call => call.method === "POST").at(-1)!.body as MessageInput).commandId).toBe(first.commandId);
     await waitFor(() => expect(approve()).toBeEnabled());
     await userEvent.click(approve());
-    const next = await screen.findByRole("button", { name: "继续下一步" });
+    const next = await screen.findByRole("button", { name: "用这版方案继续制作" });
     await waitFor(() => expect(next).toBeEnabled());
     await userEvent.click(next);
     const continued = harness.calls.filter(call => call.method === "POST").at(-1)!.body as MessageInput;
@@ -1794,7 +1806,7 @@ describe("E1 片段阅读身份（AUD-01）", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: /^(?:认可 v\d+ · 内容草稿|认可「内容草稿」)$/ })).toBeEnabled());
   });
 
-  it("D3 组指引说明认可后的继续动作，认可本身不自动推进", async () => {
+  it("D3 组指引在未认可时显示；认可后收起旧指引不复读，仅提供明确衔接操作且不自动推进", async () => {
     const nextIntent = "认可后我会准备画面与声音方案";
     const pending = { kind: "artifact_revision" as const, artifactId: "art-script", revisionId: "rev-1", digest: "sha256:r1" };
     const approved = { kind: "artifact_revision" as const, artifactId: "art-script", revisionId: "rev-1", digest: "sha256:r1" };
@@ -1812,11 +1824,12 @@ describe("E1 片段阅读身份（AUD-01）", () => {
     renderAt("/agent/conv-w");
     await findCanvasText("art-script 正文 rev-1");
     expect(screen.getByText(nextIntent)).toBeInTheDocument();
-    // 全部认可后仍说明下一步；等待用户明确继续。
+    // 全部认可后不再复读过期的“认可后…”旧指引；等待用户主动点击明确衔接按钮，绝不自动派发。
     harness.snapshot.works[0] = { ...base, revision: 2, reviewGroups: groupOf(pending, { approved, approvedAt: "2026-01-02T00:00:00.000Z", confirmationId: "conf-1" }) };
     FakeEventSource.instances.find(source => !source.closed)!.emit("business", { eventId: "approved", kind: "work.changed", entityId: "work-1", entityVersion: 2 });
-    await screen.findByRole("button", { name: "继续下一步" });
-    expect(screen.getByText(nextIntent)).toBeInTheDocument();
+    await screen.findByRole("button", { name: "用这版脚本继续制作" });
+    expect(screen.queryByText(nextIntent)).toBeNull();
+    expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(0);
   });
 
   it("D3 视频定稿后指引隐藏并标已定稿；新未认可稿到达后指引恢复", async () => {
@@ -1871,8 +1884,8 @@ describe("E1 片段阅读身份（AUD-01）", () => {
     await findCanvasText("art-script 正文 rev-1");
     // 双作品同名组：点 B 的继续，消息必须指向 B 的（作品, 组），不靠服务端猜。
     await switchWork("城市动画");
-    await screen.findByRole("button", { name: "继续下一步" });
-    await userEvent.click(screen.getByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ }));
+    await screen.findByRole("button", { name: "用这版脚本继续制作" });
+    await userEvent.click(screen.getByRole("button", { name: "用这版脚本继续制作" }));
     const continued = harness.calls.filter(call => call.method === "POST" && call.url.endsWith("/messages")).at(-1)!.body as Record<string, unknown>;
     expect(continued.reviewContext).toEqual({ workId: "work-b", groupId: "group-content", intent: "continue" });
     expect(continued.reviewConfirmation).toBeNull();
@@ -2638,11 +2651,12 @@ it.each(["completed", "failed", "stopped"] as const)("Oracle P1-02 历史消息�
     return null;
   } });
   renderAt("/agent/conv-w?anchor=anchor");
-  await userEvent.click(await screen.findByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ }));
-  await waitFor(() => expect(screen.getByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ })).toBeDisabled());
+  await userEvent.click(await screen.findByRole("button", { name: "用这版脚本继续制作" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "用这版脚本继续制作" })).toBeNull());
+  expect(await screen.findByText("已加入队列，等待前面的请求完成。")).toBeInTheDocument();
   continuing.state = state; continuing.revision = 2; harness.snapshot.activeRequestId = null;
   FakeEventSource.instances.find(item => !item.closed)!.emit("business", { eventId: `finish-${state}`, kind: "message.changed", entityId: continuing.id, entityVersion: 2 });
-  await waitFor(() => expect(screen.getByRole("button", { name: /^(继续下一步|已排队|继续处理中)$/ })).toBeEnabled());
+  await waitFor(() => expect(screen.getByRole("button", { name: "用这版脚本继续制作" })).toBeEnabled());
   expect(screen.getByText("这是历史阅读位置")).toBeVisible();
   expect(screen.queryByText("窗口之后的继续请求")).toBeNull();
   expect(screen.getByRole("button", { name: "回到最新消息" })).toBeVisible();
@@ -2953,7 +2967,7 @@ it("R5 库详情依据读取失败如实报错，不显示成未记录", async (
   expect(screen.queryByText("这条定稿没有记录制作依据。")).toBeNull();
 });
 
-it("稳定画布：双击认可只记录一次，保留播放器与意见，之后才明确继续", async () => {
+it("稳定画布：双击认可只记录一次，保留播放器与意见，成片认可后仅保留定稿主操作", async () => {
   const source: ContentSource = { kind: "artifact_revision", artifactId: "stable-video", revisionId: "stable-v3", digest: "v3" };
   const work = workFixture({ id: "stable-work", title: "稳定审片", stage: "video", video: { draft: source } });
   const harness = installStageRoutes({ works: [work, workFixture({ id: "other-stable-work", title: "另一件作品" })], onRequest: (url, call) => {
@@ -2968,19 +2982,20 @@ it("稳定画布：双击认可只记录一次，保留播放器与意见，之�
   video.currentTime = 1.25;
   await userEvent.type(screen.getByRole("textbox", { name: "意见" }), "这句留着，稍后再讨论");
   await userEvent.dblClick(screen.getByRole("button", { name: /^(?:认可 v\d+ · 视频初稿|认可「视频初稿」)$/ }));
-  const next = await screen.findByRole("button", { name: "继续下一步" });
-  await waitFor(() => expect(next).toBeEnabled());
+  const finalize = await screen.findByRole("button", { name: /以 v1 定稿并入库/ });
+  expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
+  expect(document.querySelector(".agent-approval-plate")).toBeNull();
+  await waitFor(() => expect(finalize).toBeEnabled());
   expect(canvas().getByLabelText("视频预览")).toBe(video);
   expect(video.currentTime).toBe(1.25);
   expect(screen.getByRole("textbox", { name: "意见" })).toHaveValue("这句留着，稍后再讨论");
   expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(1);
   expect(within(screen.getByRole("region", { name: "未确认" })).getByText("暂无待确认内容")).toBeVisible();
   expect(within(screen.getByRole("region", { name: "已确认成果" })).getByRole("button", { name: "审阅已确认视频初稿" })).toBeVisible();
-  await userEvent.click(next);
+  await userEvent.click(finalize);
   const commands = harness.calls.filter(call => call.method === "POST").map(call => call.body as MessageInput);
   expect(commands).toHaveLength(2);
-  expect(commands[1]!.reviewConfirmation).toBeNull();
-  expect(commands[1]!.reviewContext).toEqual({ workId: work.id, groupId: "group-video", intent: "continue" });
+  expect(commands[1]!.reviewConfirmation).toMatchObject({ workId: work.id, groupId: "group-video", action: "finalize_video" });
   expect(commands[1]!.text).not.toContain("这句留着");
   fireEvent.timeUpdate(video);
   await switchWork("另一件作品");
@@ -3095,4 +3110,413 @@ it("P2-6 回归：收起单个素材批次不会联动关闭外层『会话参�
   // 收起内层批次后，外层「会话参考素材」仍保持展开
   await userEvent.click(innerSummary);
   expect(outerDetails.open).toBe(true);
+});
+
+describe("审阅认可与后续动作收敛回归", () => {
+  it("同作品制作运行中时顶部单一已认可、底部不并列继续且显示真实状态与查看制作记录；同名另一空闲作品不受误伤", async () => {
+    const sourceA: ContentSource = { kind: "artifact_revision", artifactId: "art-a", revisionId: "art-a-rev-2", digest: "sha256:a2" };
+    const sourceB: ContentSource = { kind: "artifact_revision", artifactId: "art-b", revisionId: "art-b-rev-2", digest: "sha256:b2" };
+    const workA = workFixture({
+      id: "work-same-a",
+      title: "同名导览",
+      stage: "content",
+      content: { draft: sourceA, approved: sourceA, confirmationId: "conf-a", approvedAt: "2026-01-01T00:00:00.000Z" },
+    });
+    const workB = workFixture({
+      id: "work-same-b",
+      title: "同名导览",
+      stage: "content",
+      content: { draft: sourceB, approved: sourceB, confirmationId: "conf-b", approvedAt: "2026-01-01T00:00:00.000Z" },
+    });
+    const activeRun: Run = {
+      ...runFixture("run-live-a", "画面制作", "art-v", "art-v-rev-1", [], "running"),
+      workId: workA.id,
+      outputRevisions: [],
+      operations: [{ operationId: "op-v1", kind: "video", state: "running", media: null }],
+    };
+    const harness = installStageRoutes({
+      works: [workA, workB],
+      artifacts: [
+        artifactFixture("art-a", "导览脚本 A", "art-a-rev-2", 2, "script", workA.id),
+        artifactFixture("art-b", "导览脚本 B", "art-b-rev-2", 2, "script", workB.id),
+      ],
+      onRequest: url => url.endsWith(`/runs/${activeRun.id}`) ? { status: 200, body: activeRun } : null,
+    });
+    harness.snapshot.runs.items = [activeRun];
+    renderAt("/agent/conv-w");
+    await findCanvasText("art-a 正文 art-a-rev-2");
+
+    // 单一认可标识只在头部，底部不重复显示 v2 已认可，也不出现任何继续派发按钮。
+    const header = document.querySelector(".agent-review-item > header") as HTMLElement;
+    expect(within(header).getByText("已认可")).toBeInTheDocument();
+    const actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(actionBar.querySelector(".agent-approval-plate")).toBeNull();
+    expect(within(actionBar).queryByText(/已认可/)).toBeNull();
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(within(actionBar).getByText("正在生成视频")).toBeInTheDocument();
+    const viewRunButton = within(actionBar).getByRole("button", { name: "查看制作记录" });
+    await userEvent.click(viewRunButton);
+    await screen.findByRole("heading", { name: "制作记录" });
+    expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(0);
+
+    // 返回作品并按精确 ID 切到同名作品 B：不受 A 运行态误伤，可正常主动衔接。
+    await userEvent.click(screen.getByRole("button", { name: "回到作品" }));
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "切换作品" }), workB.id);
+    await findCanvasText("art-b 正文 art-b-rev-2");
+    const continueB = await screen.findByRole("button", { name: "用这版脚本继续制作" });
+    expect(continueB).toBeEnabled();
+    await userEvent.click(continueB);
+    const post = harness.calls.find(call => call.method === "POST" && call.url.endsWith("/messages"))!.body as MessageInput;
+    expect(post.reviewContext).toEqual({ workId: workB.id, groupId: "group-content", intent: "continue" });
+    expect(post.reviewConfirmation).toBeNull();
+  });
+
+  it("同作品存在待确认提案、待确认剪辑、剪辑分析中或进行中请求时均不派发继续，其他空闲作品不受阻塞", async () => {
+    const scriptA: ContentSource = { kind: "artifact_revision", artifactId: "art-prop-a", revisionId: "art-prop-a-rev-1", digest: "sha256:pa1" };
+    const scriptB: ContentSource = { kind: "artifact_revision", artifactId: "art-prop-b", revisionId: "art-prop-b-rev-1", digest: "sha256:pb1" };
+    const workA: Work = {
+      ...workFixture({
+        id: "work-busy-a",
+        title: "作品甲",
+        stage: "content",
+        content: { draft: scriptA, approved: scriptA, confirmationId: "conf-a" },
+      }),
+      editJobId: "edit-a",
+    };
+    const workB = workFixture({
+      id: "work-idle-b",
+      title: "作品乙",
+      stage: "content",
+      content: { draft: scriptB, approved: scriptB, confirmationId: "conf-b" },
+    });
+    const readyProposal = proposalFixture("prop-a", "作品甲制作提案", workA.id);
+    let editJobsBody: EditJob[] = [];
+
+    const harness = installStageRoutes({
+      works: [workA, workB],
+      proposals: [readyProposal],
+      artifacts: [
+        artifactFixture("art-prop-a", "脚本甲", "art-prop-a-rev-1", 1, "script", workA.id),
+        artifactFixture("art-prop-b", "脚本乙", "art-prop-b-rev-1", 1, "script", workB.id),
+      ],
+      onRequest: url => {
+        if (url.endsWith("/edits")) return { status: 200, body: { items: editJobsBody } };
+        return null;
+      },
+    });
+    const view = renderAt("/agent/conv-w");
+    await findCanvasText("art-prop-a 正文 art-prop-a-rev-1");
+
+    // 1) 同作品待确认提案：不显示继续，给出真实状态与查看制作提案入口。
+    let actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(within(actionBar).getByText("有制作提案待确认")).toBeInTheDocument();
+    await userEvent.click(within(actionBar).getByRole("button", { name: "查看制作提案" }));
+    expect(document.querySelector<HTMLDetailsElement>(".agent-proposals-list")?.open).toBe(true);
+
+    // 切到空闲作品乙：不受作品甲待提案影响。
+    await switchWork("作品乙");
+    await findCanvasText("art-prop-b 正文 art-prop-b-rev-1");
+    expect(screen.getByRole("button", { name: "用这版脚本继续制作" })).toBeEnabled();
+
+    // 2) 同作品有待确认剪辑任务（ready）与分析中剪辑任务（running）
+    const makeEdit = (state: "ready" | "running", stage: string): EditJob => ({
+      id: "edit-a",
+      workId: workA.id,
+      revision: 1,
+      mode: "highlights",
+      goal: "12 秒旅行短片",
+      targetMs: 12000,
+      sources: [{
+        ref: { artifactId: "art-src", revisionId: "rev-src" },
+        name: "溪水原片.mp4",
+        blobId: "blob-src",
+        previewBlobId: "blob-preview-src",
+        digest: "sha256:src",
+        durationMs: 15000,
+        width: 1280,
+        height: 720,
+        hasAudio: true,
+      }],
+      state,
+      stage,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    view.unmount();
+    harness.snapshot.proposals.items = [];
+    editJobsBody = [makeEdit("ready", "选段等待确认")];
+    const viewEditReady = renderAt("/agent/conv-w");
+    await switchWork("作品甲");
+    await findCanvasText("art-prop-a 正文 art-prop-a-rev-1");
+    actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(await within(actionBar).findByRole("button", { name: "查看并确认剪辑" })).toBeEnabled();
+    expect(within(actionBar).getByText("选段方案待确认")).toBeInTheDocument();
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+
+    viewEditReady.unmount();
+    editJobsBody = [makeEdit("running", "正在分析镜头节奏")];
+    const viewEditRunning = renderAt("/agent/conv-w");
+    await findCanvasText("art-prop-a 正文 art-prop-a-rev-1");
+    actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(await within(actionBar).findByText("正在分析镜头节奏")).toBeInTheDocument();
+    expect(within(actionBar).getByRole("button", { name: "查看剪辑进度" })).toBeEnabled();
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+
+    // 3) 同作品进行中普通请求（按 target.workId 结构化归属）阻断甲，但乙仍可继续并仅在乙上提示将排队。
+    viewEditRunning.unmount();
+    editJobsBody = [];
+    harness.snapshot.activeRequestId = "req-target-a";
+    harness.snapshot.messages.items = [
+      messageFixture({
+        id: "msg-target-a",
+        requestId: "req-target-a",
+        role: "user",
+        state: "running",
+        text: "按原脚本继续整理分镜",
+        target: { artifactId: "art-prop-a", revisionId: "art-prop-a-rev-1", workId: workA.id },
+      }),
+    ];
+    renderAt("/agent/conv-w");
+    await findCanvasText("art-prop-a 正文 art-prop-a-rev-1");
+    actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(within(actionBar).getByText("正在处理本作品")).toBeInTheDocument();
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+
+    await switchWork("作品乙");
+    await findCanvasText("art-prop-b 正文 art-prop-b-rev-1");
+    actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(within(actionBar).getByText("继续「作品乙」将排队")).toBeInTheDocument();
+    expect(within(actionBar).getByRole("button", { name: "用这版脚本继续制作" })).toBeEnabled();
+    expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(0);
+  });
+
+  it("跨组配音与字幕：已认可配音优先本地审阅待审字幕；校对提示仅未认可时显示，认可后收起且双击不误发，下游成片到达后收敛", async () => {
+    const voiceSource: ContentSource = { kind: "artifact_revision", artifactId: "art-voice", revisionId: "voice-rev-1", digest: "sha256:v1" };
+    const subSource: ContentSource = { kind: "artifact_revision", artifactId: "art-sub", revisionId: "sub-rev-1", digest: "sha256:s1" };
+    const videoSource: ContentSource = { kind: "artifact_revision", artifactId: "art-final", revisionId: "final-rev-1", digest: "sha256:f1" };
+    const calibrationNotice = "配音字幕校对提示：第 2 句 00:04–00:07 转写「2021」↔ 原稿「2011」。系统未核听实际读音，本草稿尚未认可；请试听本组配音核实，按需点「校对字幕」修改保存后再「认可 vN」。";
+    const makeWork = (opts: { subApproved: boolean; withVideo?: boolean; revision?: number }): Work => ({
+      id: "work-vs",
+      title: "跨组口播短片",
+      revision: opts.revision ?? 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      reviewGroups: [
+        {
+          id: "grp-voice",
+          title: "配音",
+          revision: 1,
+          nextIntent: null,
+          items: [{
+            id: "item-voice",
+            label: "普通话配音",
+            role: "voice",
+            required: true,
+            draft: voiceSource,
+            approved: voiceSource,
+            finalizedSource: null,
+            confirmationId: "conf-voice",
+            approvedAt: "2026-01-01T00:00:00.000Z",
+          }],
+        },
+        {
+          id: "grp-sub",
+          title: "字幕",
+          revision: 1,
+          nextIntent: calibrationNotice,
+          items: [{
+            id: "item-sub",
+            label: "同步字幕",
+            role: "subtitle",
+            required: true,
+            draft: subSource,
+            approved: opts.subApproved ? subSource : null,
+            finalizedSource: null,
+            confirmationId: opts.subApproved ? "conf-sub" : null,
+            approvedAt: opts.subApproved ? "2026-01-02T00:00:00.000Z" : null,
+          }],
+        },
+        ...(opts.withVideo ? [{
+          id: "grp-video",
+          title: "成片",
+          revision: 1,
+          nextIntent: null,
+          items: [{
+            id: "item-video",
+            label: "横屏成片",
+            role: "video" as const,
+            required: true,
+            draft: videoSource,
+            approved: videoSource,
+            finalizedSource: null,
+            confirmationId: "conf-video",
+            approvedAt: "2026-01-03T00:00:00.000Z",
+          }],
+        }] : []),
+      ],
+    });
+
+    const subRevision: ArtifactRevision = {
+      ...revisionFixture("art-sub", "sub-rev-1", 1, ""),
+      content: {
+        format: "subtitles",
+        source: { artifactId: "art-voice", revisionId: "voice-rev-1" },
+        alignment: "local_asr",
+        stylePreset: "clean_bottom",
+        cues: [{ id: "c1", startMs: 0, endMs: 3000, text: "二〇一一年建厂至今。" }],
+      },
+    };
+    const voiceRevision: ArtifactRevision = {
+      ...revisionFixture("art-voice", "voice-rev-1", 1, ""),
+      content: { format: "media", blobId: "blob-voice-1", mimeType: "audio/mpeg", durationMs: 8000 },
+    };
+
+    const harness = installStageRoutes({
+      works: [makeWork({ subApproved: false })],
+      artifacts: [
+        artifactFixture("art-voice", "普通话配音", "voice-rev-1", 1, "audio", "work-vs"),
+        artifactFixture("art-sub", "同步字幕", "sub-rev-1", 1, "file", "work-vs"),
+      ],
+      onRequest: (url, call) => {
+        if (url.endsWith("/revisions/voice-rev-1")) return { status: 200, body: voiceRevision };
+        if (url.endsWith("/revisions/sub-rev-1")) return { status: 200, body: subRevision };
+        if (url.endsWith("/revisions/final-rev-1")) return { status: 200, body: videoRevisionFixture("art-final", "final-rev-1", "run-final", "blob-final") };
+        if (call.method === "POST" && url.endsWith("/messages")) {
+          const confirmation = (call.body as MessageInput).reviewConfirmation;
+          if (confirmation && !("kind" in confirmation) && confirmation.groupId === "grp-sub") {
+            harness.snapshot.works = [makeWork({ subApproved: true, revision: 2 })];
+          }
+        }
+        return null;
+      },
+    });
+    renderAt("/agent/conv-w");
+    // 初始落在待审字幕组；手动切到已认可的配音组验证跨组优先「审阅下一项」。
+    await screen.findByText(calibrationNotice);
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "审阅组" }), "grp-voice");
+    const voiceBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(await within(voiceBar).findByText("还有「同步字幕」待确认")).toBeInTheDocument();
+    expect(within(voiceBar).queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(voiceBar.querySelector(".agent-approval-plate")).toBeNull();
+
+    // 点击「审阅下一项」本地切回组 2 字幕，零请求。
+    await userEvent.click(within(voiceBar).getByRole("button", { name: "审阅下一项" }));
+    expect(await screen.findByText(calibrationNotice)).toBeInTheDocument();
+    expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(0);
+
+    // 双击「认可 v1」只记录一次 approve，认可后收起过期校对提示，不自动派发；等 500ms 防连击期后「用这版字幕继续制作」才可用。
+    await userEvent.dblClick(screen.getByRole("button", { name: "认可 v1 · 同步字幕" }));
+    const continueSub = await screen.findByRole("button", { name: "用这版字幕继续制作" });
+    expect(screen.queryByText(/配音字幕校对提示/)).toBeNull();
+    expect(screen.queryByText(/本草稿尚未认可/)).toBeNull();
+    expect(document.querySelector(".agent-approval-plate")).toBeNull();
+    expect(harness.calls.filter(call => call.method === "POST")).toHaveLength(1);
+    await waitFor(() => expect(continueSub).toBeEnabled());
+    await userEvent.click(continueSub);
+    const posts = harness.calls.filter(call => call.method === "POST").map(call => call.body as MessageInput);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.reviewConfirmation).toBeNull();
+    expect(posts[1]!.reviewContext).toEqual({ workId: "work-vs", groupId: "grp-sub", intent: "continue" });
+
+    // 下游成片到达并认可后：字幕与配音均不再显示继续按钮；成片仅保留唯一主操作「定稿并入库」。
+    harness.snapshot.works = [makeWork({ subApproved: true, withVideo: true, revision: 3 })];
+    harness.snapshot.artifacts.items.push(artifactFixture("art-final", "横屏成片", "final-rev-1", 1, "video", "work-vs"));
+    FakeEventSource.instances.find(source => !source.closed)!.emit("business", { eventId: "video-arrived", kind: "work.changed", entityId: "work-vs", entityVersion: 3 });
+    await waitFor(() => expect(screen.queryByRole("button", { name: /继续/ })).toBeNull());
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "审阅组" }), "grp-voice");
+    expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "审阅组" }), "grp-video");
+    const finalize = await screen.findByRole("button", { name: "以 v1 定稿并入库 · 横屏成片" });
+    expect(finalize).toHaveClass("agent-stage-primary");
+    expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
+  });
+
+  it("同组可选待审项优先审阅下一项；独立片段 clip 与已定稿成片在无模型与他作品忙碌时均不出现继续或虚假提示", async () => {
+    const voiceSrc: ContentSource = { kind: "message_text", messageId: "m-v", text: "已认可配音", author: "assistant" };
+    const optSubSrc: ContentSource = { kind: "message_text", messageId: "m-s", text: "同组可选待审字幕", author: "assistant" };
+    const clipSrc: ContentSource = { kind: "artifact_revision", artifactId: "art-clip", revisionId: "clip-rev-1", digest: "sha256:c1" };
+    const finalSrc: ContentSource = { kind: "artifact_revision", artifactId: "art-done", revisionId: "done-rev-1", digest: "sha256:d1" };
+
+    const optionalGroupWork: Work = {
+      id: "work-opt",
+      title: "同组可选字幕",
+      revision: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      reviewGroups: [{
+        id: "grp-vs",
+        title: "配音与字幕",
+        revision: 1,
+        nextIntent: null,
+        items: [
+          { id: "item-v", label: "配音", role: "voice", required: true, draft: voiceSrc, approved: voiceSrc, finalizedSource: null, confirmationId: "cv", approvedAt: "2026-01-01T00:00:00.000Z" },
+          { id: "item-s", label: "可选字幕", role: "subtitle", required: false, draft: optSubSrc, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+        ],
+      }],
+    };
+    const clipWork: Work = {
+      id: "work-clip",
+      title: "独立片段预览",
+      revision: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      reviewGroups: [{
+        id: "grp-clip",
+        title: "原片预览",
+        revision: 1,
+        nextIntent: null,
+        items: [{ id: "item-clip", label: "开场片段", role: "clip", required: true, draft: clipSrc, approved: clipSrc, finalizedSource: null, confirmationId: "cc", approvedAt: "2026-01-01T00:00:00.000Z" }],
+      }],
+    };
+    const finalizedWork = workFixture({
+      id: "work-done",
+      title: "已定稿短片",
+      stage: "video",
+      video: { draft: finalSrc, approved: finalSrc, finalizedSource: finalSrc, confirmationId: "cf", approvedAt: "2026-01-01T00:00:00.000Z" },
+    });
+
+    const harness = installStageRoutes({
+      works: [optionalGroupWork, clipWork, finalizedWork],
+      bootstrap: NO_TEXT_BOOTSTRAP,
+      artifacts: [
+        artifactFixture("art-clip", "开场片段", "clip-rev-1", 1, "video", clipWork.id),
+        artifactFixture("art-done", "定稿成片", "done-rev-1", 1, "video", finalizedWork.id),
+      ],
+      onRequest: url => {
+        if (url.endsWith("/revisions/clip-rev-1")) return { status: 200, body: videoRevisionFixture("art-clip", "clip-rev-1", "run-clip", "blob-clip") };
+        if (url.endsWith("/revisions/done-rev-1")) return { status: 200, body: videoRevisionFixture("art-done", "done-rev-1", "run-done", "blob-done") };
+        return null;
+      },
+    });
+    // 模拟会话中另一未知归属请求活跃，验证 clip 与 finalized 绝不漏出虚假排队提示或“继续需要可用的文本模型”。
+    harness.snapshot.activeRequestId = "req-other";
+    renderAt("/agent/conv-w");
+
+    // 1) 同组可选字幕未认可：切换到已认可配音时优先「审阅下一项」，不跳到继续。
+    await userEvent.click(await screen.findByRole("button", { name: "审阅已确认配音" }));
+    expect(await screen.findByText("本组还有「可选字幕」待确认")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "审阅下一项" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
+
+    // 2) 独立已认可片段 clip：无继续、无重复已认可、无虚假排队/无模型提示。
+    await switchWork("独立片段预览");
+    await screen.findByLabelText("视频预览");
+    let actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(actionBar.querySelector(".agent-approval-plate")).toBeNull();
+    expect(screen.queryByText("继续需要可用的文本模型")).toBeNull();
+    expect(screen.queryByText(/将排队/)).toBeNull();
+
+    // 3) 已定稿视频：仅显示「已定稿并入库」，无继续、无定稿按钮、无虚假排队/无模型提示。
+    await switchWork("已定稿短片");
+    await screen.findByText("已定稿并入库");
+    actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    expect(within(actionBar).queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(within(actionBar).queryByRole("button", { name: /定稿并入库/ })).toBeNull();
+    expect(actionBar.querySelector(".agent-approval-plate")).toBeNull();
+    expect(screen.queryByText("继续需要可用的文本模型")).toBeNull();
+    expect(screen.queryByText(/将排队/)).toBeNull();
+  });
 });

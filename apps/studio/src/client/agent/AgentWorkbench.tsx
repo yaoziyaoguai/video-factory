@@ -404,6 +404,33 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     }
     return result;
   }, [reviewReceipts, view.requestMessages, terminalRequestIds]);
+  // 仅依据结构化 workId 关联汇总各作品的排队/执行中请求，不按标题或自由文本猜测，避免误伤其他作品。
+  const workRequests = useMemo(() => {
+    const result: Record<string, "queued" | "running"> = {};
+    const record = (workId: string | null | undefined, state: "queued" | "running") => {
+      if (!workId || result[workId] === "running") return;
+      result[workId] = state;
+    };
+    for (const [key, state] of Object.entries(reviewRequests)) {
+      if (key.startsWith("standalone:")) continue;
+      const separator = key.indexOf(":");
+      if (separator > 0) record(key.slice(0, separator), state);
+    }
+    for (const message of view.requestMessages) {
+      if (message.role !== "user" || (message.state !== "queued" && message.state !== "running")) continue;
+      if (message.requestId && terminalRequestIds.has(message.requestId)) continue;
+      const scopedWorkId = message.reviewContext?.workId
+        ?? message.target?.workId
+        ?? message.execution?.progress?.workId
+        ?? null;
+      record(scopedWorkId, message.state);
+    }
+    if (view.activeRequestId && requestProgress?.requestId === view.activeRequestId) {
+      record(requestProgress.workId ?? requestProgress.steps?.find(step => step.workId)?.workId, "running");
+    }
+    return result;
+  }, [reviewRequests, view.requestMessages, terminalRequestIds, view.activeRequestId, requestProgress]);
+  const editJobsRef = useRef<readonly EditJob[]>([]);
   useEffect(() => {
     setReviewReceipts(current => {
       const entries = Object.entries(current).filter(([, id]) => !terminalRequestIds.has(id));
@@ -1801,7 +1828,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     // 组内任一认可在途时整组禁用；独立稿各自拥有忙态。
     const busy = "workId" in scope ? `${scope.workId}:${scope.groupId}` : `standalone:${scope.artifactId}`;
     const continues = !reviewConfirmation || reviewConfirmation.action === "approve_and_continue";
-    if (!id || reviewInFlight.current.has(busy) || (continues && reviewRequests[busy])) return false;
+    const sameWorkBusyForContinue = continues && "workId" in scope && (
+      Boolean(workRequests[scope.workId])
+      || activeRuns.some(run => run.workId === scope.workId)
+      || view.proposals.some(proposal => proposal.spec.workId === scope.workId && proposal.state === "ready")
+      || editJobsRef.current.some(job => job.workId === scope.workId && (job.state === "queued" || job.state === "running" || job.state === "ready"))
+    );
+    if (!id || reviewInFlight.current.has(busy) || (continues && reviewRequests[busy]) || sameWorkBusyForContinue) return false;
     const storageKey = agentStorageKey("review", `${id}:${busy}:${keySuffix}`, storageOwner);
     const buildCommand = (): MessageInput => ({
       commandId: agentApi.newCommandId(), text: label, target: null, skillId: null, proposalRef: null, mode: "new", steerRequestId: null,
@@ -2203,6 +2236,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     deepLinkJobId: deepLinkEditJob,
     deepLinkRevision: deepLinkEditRev,
   });
+  editJobsRef.current = editSession.jobs;
   const [autoExpandRemixRevisionId, setAutoExpandRemixRevisionId] = useState<string | null>(null);
 
   const dismissMobileChatDrawer = () => {
@@ -2685,7 +2719,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
 
   const openConversation = (id: string) => { abandonTransfer(); preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
   const activeMessage = view.requestMessages.find(message => message.requestId === view.activeRequestId && message.role === "user");
-  const activeWorkId = requestProgress?.requestId === view.activeRequestId ? requestProgress.workId : activeMessage?.reviewContext?.workId;
+  const activeWorkId = (requestProgress?.requestId === view.activeRequestId
+    ? (requestProgress.workId ?? requestProgress.steps?.find(step => step.workId)?.workId)
+    : undefined)
+    ?? activeMessage?.reviewContext?.workId
+    ?? activeMessage?.target?.workId
+    ?? activeMessage?.execution?.progress?.workId
+    ?? null;
   const activeWork = view.works.find(work => work.id === activeWorkId);
   const selectedRun = view.runs.find(run => run.id === inspectedRun);
   const activeEditJob = editSession.activeJob;
@@ -3381,6 +3421,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               materialAdoptDisabled={materialAdoptDisabled}
               reviewBusyKeys={reviewBusyKeys}
               reviewRequests={reviewRequests}
+              workRequests={workRequests}
               feedback={feedback}
               feedbackOpen={feedbackOpen}
               onToggleFeedbackOpen={() => setFeedbackOpen(value => !value)}

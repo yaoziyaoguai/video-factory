@@ -31,7 +31,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { contractsSchema } from "../../shared/agent/generated/contracts-schema.js";
-import { registerSubtitle, createSubtitle, reviewedNarration, transcribeSource } from "./subtitle-service.js";
+import { registerSubtitle, createSubtitle, reviewedNarration, transcribeSource, verifyApprovedSubtitlesForRenderWaitUnlock } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
 import type { ToolCreateSubtitles, SubtitleReceipt } from "../../shared/agent/generated/contracts.js";
 import type {
@@ -56,7 +56,7 @@ import {
 import { extractVideoFrames, probeAudioFile, probeRenderInputs, probeVideoFile, InvalidAudioFile } from "./media-probe.js";
 import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
 import { hasExplicitFlowEditInstruction } from "./flow-edit-intent.js";
-import { isRenderWaitingForConfirmation } from "./render-wait-intent.js";
+import { classifyRenderWaitIntent, evaluateTurnRenderWait, type TurnWaitMessage } from "./render-wait-intent.js";
 import { alignFlowOriginals, expandFlowVideo, flowOriginalPlan, matchFlowOriginals, type ExpandFlowVideoOptions } from "./flow-video-plan.js";
 import { captureEdgeTtsConfig, captureNewsNowConfig, captureStockConfigs, FREE_SERVICE_LABELS, readFreeServiceSettings } from "./free-service-settings.js";
 import { insertEvent } from "./event-log.js";
@@ -82,7 +82,7 @@ import {
   type LocalLibraryReuseResult,
 } from "./library-reuse.js";
 import { operationsFor, specFor, toRun, runSegments, type RunRow } from "./production-store.js";
-import { getMessageRow, getRequestRow, nextSeq, saveAssistantMessage, type RequestRow } from "./conversation-store.js";
+import { getMessageRow, getRequestRow, nextSeq, saveAssistantMessage, type MessageRow, type RequestRow } from "./conversation-store.js";
 import {
   armProposalContinuation,
   assertContinuationToolAllowed,
@@ -96,6 +96,7 @@ import {
 import {
   assertPostBindDirectorGuards,
   assertPreExpandDirectorGuards,
+  readWorkDirectorMemoryRow,
   recordReferenceSampleProposal,
   upsertWorkDirectorMemory,
   type DirectorWorkMemoryPatch,
@@ -1559,27 +1560,177 @@ export class BusinessTools implements PiBusinessTools {
     return { runId: receipt.run.id, state: receipt.run.state };
   }
 
-  private collectTurnUserTexts(request: RequestRow, context: RequestContext): string[] {
-    const texts: string[] = [request.text];
-    // 无 steer 变更来源时不额外查库；仅在 Pi 实际消费后续同会话用户消息时，收集截至当前已消费来源的全部本轮有效用户消息。
-    if (!context.actionSourceMessageId || context.actionSourceMessageId === request.message_id) return texts;
-    const source = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
-    if (!source || source.conversation_id !== context.conversationId || source.request_id !== request.id || source.role !== "user") {
-      return texts;
+  private explicitWorkIdOfMessage(
+    message: Pick<MessageRow, "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json"> | undefined,
+    fallbackTargetJson: string | null,
+    scope: { ownerId: string; conversationId: string },
+  ): string | null {
+    const parseJson = <T,>(raw: string | null | undefined): T | null => {
+      if (!raw) return null;
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as T : null;
+      } catch {
+        return null;
+      }
+    };
+    const target = parseJson<Target>(message?.target_json) ?? parseJson<Target>(fallbackTargetJson);
+    if (target?.workId) return target.workId;
+    if (target?.artifactId) {
+      const art = getArtifactRow(this.db, scope.ownerId, target.artifactId);
+      if (art && art.conversation_id === scope.conversationId && art.work_id) return art.work_id;
     }
-    const priorSteers = this.db.prepare(
-      `SELECT text FROM messages
-       WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
-         AND id <> ? AND id <> ? AND created_seq <= ?
-       ORDER BY created_seq ASC`,
-    ).all(request.id, context.actorId, context.conversationId, request.message_id, source.id, source.created_seq) as { text: string }[];
-    for (const row of priorSteers) texts.push(row.text);
-    texts.push(source.text);
-    return texts;
+    return parseJson<{ workId?: string | null }>(message?.feedback_json)?.workId
+      ?? parseJson<{ workId?: string | null }>(message?.review_context_json)?.workId
+      ?? parseJson<{ workId?: string | null }>(message?.review_confirmation_json)?.workId
+      ?? null;
   }
 
-  private hasRenderWaitInstruction(request: RequestRow, context: RequestContext): boolean {
-    return this.collectTurnUserTexts(request, context).some(text => isRenderWaitingForConfirmation(text));
+  private isPlainApproveMessage(reviewConfirmationJson: string | null | undefined): boolean {
+    if (!reviewConfirmationJson) return false;
+    try {
+      const parsed = JSON.parse(reviewConfirmationJson) as { action?: unknown };
+      return parsed?.action === "approve";
+    } catch {
+      return false;
+    }
+  }
+
+  private collectTurnUserMessages(
+    request: RequestRow,
+    context: RequestContext,
+  ): Array<TurnWaitMessage & { explicitWorkId: string | null }> {
+    const scope = { ownerId: context.actorId, conversationId: context.conversationId };
+    const initialRow = getMessageRow(this.db, context.actorId, request.message_id);
+    const messages: Array<TurnWaitMessage & { explicitWorkId: string | null }> = [{
+      id: request.message_id,
+      text: request.text,
+      // 缺失原始消息行时保守取最大顺序号，确保无法借任意历史认可绕过等待门。
+      createdSeq: initialRow?.conversation_id === context.conversationId ? initialRow.created_seq : Number.MAX_SAFE_INTEGER,
+      plainReviewApprovalOnly: this.isPlainApproveMessage(initialRow?.review_confirmation_json),
+      explicitWorkId: this.explicitWorkIdOfMessage(initialRow, request.target_json, scope),
+    }];
+    // 无 steer 变更来源时不额外查库；仅在 Pi 实际消费后续同会话用户消息时，收集截至当前已消费来源的全部本轮有效用户消息。
+    if (!context.actionSourceMessageId || context.actionSourceMessageId === request.message_id) return messages;
+    const source = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
+    if (!source || source.conversation_id !== context.conversationId || source.request_id !== request.id || source.role !== "user") {
+      return messages;
+    }
+    const priorSteers = this.db.prepare(
+      `SELECT id, text, created_seq, target_json, feedback_json, review_context_json, review_confirmation_json
+       FROM messages
+       WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
+         AND id <> ? AND id <> ? AND created_seq <= ?
+       ORDER BY created_seq ASC, rowid ASC`,
+    ).all(request.id, context.actorId, context.conversationId, request.message_id, source.id, source.created_seq) as Array<
+      Pick<MessageRow, "id" | "text" | "created_seq" | "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json">
+    >;
+    for (const row of priorSteers) {
+      messages.push({
+        id: row.id,
+        text: row.text,
+        createdSeq: row.created_seq,
+        plainReviewApprovalOnly: this.isPlainApproveMessage(row.review_confirmation_json),
+        explicitWorkId: this.explicitWorkIdOfMessage(row, null, scope),
+      });
+    }
+    messages.push({
+      id: source.id,
+      text: source.text,
+      createdSeq: source.created_seq,
+      plainReviewApprovalOnly: this.isPlainApproveMessage(source.review_confirmation_json),
+      explicitWorkId: this.explicitWorkIdOfMessage(source, null, scope),
+    });
+    return messages;
+  }
+
+  private collectTurnUserTexts(request: RequestRow, context: RequestContext): string[] {
+    return this.collectTurnUserMessages(request, context).map(msg => msg.text);
+  }
+
+  private assertRenderWaitCleared(
+    request: RequestRow,
+    context: RequestContext,
+    input: ToolRenderProject,
+    probes?: ReadonlyMap<string, RenderFileProbe>,
+  ): void {
+    const turnMessages = this.collectTurnUserMessages(request, context);
+    const decision = evaluateTurnRenderWait(turnMessages);
+
+    // 探测后落单前复核：若同请求期间落库了新的等待/只看补充消息，只收紧不放宽（未消费补充绝不用于解锁）。
+    if (probes) {
+      const lastSeq = turnMessages.reduce((max, msg) => (msg.createdSeq < Number.MAX_SAFE_INTEGER ? Math.max(max, msg.createdSeq) : max), 0);
+      if (lastSeq > 0) {
+        const newerRows = this.db.prepare(
+          `SELECT text FROM messages
+           WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user' AND created_seq > ?
+           ORDER BY created_seq ASC, rowid ASC`,
+        ).all(request.id, context.actorId, context.conversationId, lastSeq) as { text: string }[];
+        for (const row of newerRows) {
+          if (isWatchOnlyInstruction(row.text)) {
+            throw new AgentToolError(
+              "AUTHORIZATION_REQUIRED",
+              "本轮用户刚刚补充要求只看、仅诊断或先别修改，已取消本次本地渲染。请先汇报审片结论并等待用户明确授权。",
+            );
+          }
+          const newerWait = classifyRenderWaitIntent(row.text);
+          if (newerWait.kind === "general") {
+            throw new AgentToolError(
+              "AUTHORIZATION_REQUIRED",
+              "本轮用户明确要求先确认方案或暂不出片，不能立即渲染或生成剪辑草稿。请按用户原参数直接在对话中先报切点、保留区间与音画设定，等待用户确认后再渲染；不要擅自改走 suggest 挑选（仅需代为取舍选段时才用 suggest）。",
+            );
+          }
+          if (newerWait.kind === "subtitle_only") {
+            throw new AgentToolError(
+              "AUTHORIZATION_REQUIRED",
+              "本轮用户刚刚补充要求先确认字幕，请先向用户展示最新字幕并等待重新确认后再渲染。",
+            );
+          }
+        }
+      }
+    }
+
+    if (decision.kind === "none") return;
+    if (decision.kind === "general") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户明确要求先确认方案或暂不出片，不能立即渲染或生成剪辑草稿。请按用户原参数直接在对话中先报切点、保留区间与音画设定，等待用户确认后再渲染；不要擅自改走 suggest 挑选（仅需代为取舍选段时才用 suggest）。",
+      );
+    }
+
+    // 本轮发送记录显式绑定了作品时，必须与本次渲染目标作品一致，防止跨作品借用他作的已认可字幕解锁。
+    const mismatchedWork = turnMessages.some(
+      msg => msg.explicitWorkId !== null && msg.explicitWorkId !== input.workId,
+    );
+    if (mismatchedWork) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮仍在等待字幕确认，暂不能渲染出片：本轮发送记录绑定的作品与本次渲染目标作品不一致，不能跨作品沿用字幕认可。",
+      );
+    }
+
+    const subtitleCheck = verifyApprovedSubtitlesForRenderWaitUnlock(
+      this.db,
+      { ownerId: context.actorId, conversationId: context.conversationId },
+      input.workId,
+      input,
+      decision.waitMessageSeq,
+      probes,
+    );
+    if (!decision.renderContinuationAuthorized) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        subtitleCheck.ok
+          ? "本轮请告知字幕已认可，等待用户明确要求出片；普通认可不新增渲染授权，请勿重复提交渲染。"
+          : `本轮需先确认字幕，请暂停渲染并将当前待审字幕稿展示给用户等待确认，不要重试相同渲染提交（原因：${subtitleCheck.reason}）。`,
+      );
+    }
+    if (!subtitleCheck.ok) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮仍在等待字幕确认，请暂停渲染并将当前待审字幕稿展示给用户等待确认，不要重试相同渲染提交（原因：${subtitleCheck.reason}）。`,
+      );
+    }
   }
 
   private hasWatchOnlyInstruction(request: RequestRow, context: RequestContext): boolean {
@@ -1749,17 +1900,23 @@ export class BusinessTools implements PiBusinessTools {
         "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
       );
     }
-    if (!activeContinuation && this.hasRenderWaitInstruction(request, context)) {
-      throw new AgentToolError(
-        "AUTHORIZATION_REQUIRED",
-        "本轮用户明确要求先确认方案或暂不出片，不能立即渲染或生成剪辑草稿。请按用户原参数直接在对话中先报切点、保留区间与音画设定，等待用户确认后再渲染；不要擅自改走 suggest 挑选（仅需代为取舍选段时才用 suggest）。",
-      );
+    if (!activeContinuation) {
+      this.assertRenderWaitCleared(request, context, input);
     }
     const probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, input);
     const current = this.requireRunningRequest(context);
     if (current.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     if (activeContinuation) {
       assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
+    } else {
+      // 探测期间可能发生字幕改版、新增待审字幕或新补充指令，落单前再核实一次防止竞态绕过。
+      if (this.hasWatchOnlyInstruction(current, context)) {
+        throw new AgentToolError(
+          "AUTHORIZATION_REQUIRED",
+          "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
+        );
+      }
+      this.assertRenderWaitCleared(current, context, input, probes);
     }
     const batch = originals.length === 1 && !parent ? originals[0] : undefined;
     const alignText = activeContinuation ? "按原目标" : request.text;
@@ -1897,6 +2054,10 @@ export class BusinessTools implements PiBusinessTools {
       );
     });
     return write();
+  }
+
+  readWorkDirectorMemory(context: RequestContext, workId: string) {
+    return readWorkDirectorMemoryRow(this.db, context.actorId, context.conversationId, workId);
   }
 
   private requireRequest(context: RequestContext): RequestRow {
@@ -2215,7 +2376,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑已有素材（Flow 原片须另获明确剪辑指令或处于 activeContinuation；等确认/先看方案禁调 direct/patch/recut）。先 read_run 核准修订与时间线：direct 区间直剪；patch 已有工程传 runId+baseRevisionId，孤立 MP4 传 workId+sourceVideo 区间换画保声；recut 裁切；suggest 取舍；read/revise 维护选段。",
+    description: "剪辑已有素材（Flow 原片须另获明确剪辑指令或处于 activeContinuation；等确认/先看方案禁调 direct/patch/recut）。先 read_run 核准修订与时间线：direct 区间直剪；patch 已有工程传 runId+baseRevisionId，孤立 MP4 传 workId+sourceVideo 区间换画保声；timeAnchors 须用段内相对毫秒（0 起，禁传整片绝对时刻）；有可见文字/商标勿直接 flipHorizontal 反字；audioProtection 仅护兼容音频直拷贝，视频仍全画面转码；recut 裁切；suggest 取舍；read/revise 维护选段。",
     parameters: schemaOf("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
@@ -2404,7 +2565,12 @@ export function buildAgentTools(
         // §11.7 来源7：显式切换作品后按新目标准备输入；默认只读 read_work 不写入。
         if (libraryInputs) await libraryInputs.ensure(context.actorId, context.conversationId, work.id);
       }
-      return { content: [{ type: "text" as const, text: JSON.stringify(work) }], details: { workId: work.id, groups: work.reviewGroups.length, feedback: work.relatedFeedback.length } };
+      // 仅在该作品存在创作记忆时附带完整持久化记忆，供主动注入明示省略后取回全文。
+      const directorMemory = tools instanceof BusinessTools ? tools.readWorkDirectorMemory(context, work.id) : null;
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(directorMemory ? { ...work, directorMemory } : work) }],
+        details: { workId: work.id, groups: work.reviewGroups.length, feedback: work.relatedFeedback.length },
+      };
     },
   };
 
@@ -2425,7 +2591,7 @@ export function buildAgentTools(
   const recordWorkFeedback: ToolDefinition = {
     name: "record_work_feedback",
     label: "记录稿件意见",
-    description: "将用户对某稿件/成片/片段（runId+segmentId）的修改意见关联到准确修订（聊天原文传 null），不改原稿。",
+    description: "将用户对稿件/成片/片段的修改意见关联到准确修订（聊天原文传 null），不改原稿。传 segment 时 segmentId 仅能取自 read_run 实际 run.segments，严禁用时间线 segmentId 猜测，无匹配则省略 segment。",
     parameters: schemaOf("ToolRecordWorkFeedback"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -2467,11 +2633,11 @@ export function buildAgentTools(
   const createSubtitles: ToolDefinition = {
     name: "create_subtitles",
     label: "生成字幕",
-    description: "从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可（系统会自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本）。生成后请引导用户按工作台真实按钮操作：可点「校对字幕」修改保存，再点「认可 vN」，认可后点「继续下一步」继续合成；界面不存在「确认并继续」按钮。",
+    description: "从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可（自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本）。引导用户按需点「校对字幕」修改保存并点「认可 vN」；其他待审项优先，处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。",
     parameters: schemaOf("ToolCreateSubtitles"),
     async execute(toolCallId, args, signal) {
       const result = await tools.createSubtitles(requireContext(holder, toolCallId), args as ToolCreateSubtitles, signal);
-      const nextStep = `请引导用户在工作台按需点「校对字幕」修改并保存，再点「认可 v${result.revisionNumber}」（校对保存后按新版本号点「认可 vN」），认可后点「继续下一步」继续合成；勿编造「确认并继续」按钮。`;
+      const nextStep = `请引导用户按需点「校对字幕」修改保存，再点「认可 v${result.revisionNumber}」（保存新版后点对应「认可 vN」）；有其他待审项先审阅、处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。`;
       return { content: [{ type: "text", text: JSON.stringify({ ...result, nextStep }) }], details: result };
     },
   };
@@ -2498,37 +2664,37 @@ export function buildAgentTools(
       workId: Type.String({ minLength: 1, maxLength: 64 }),
       mode: Type.Optional(stringEnum(["merge", "replace"])),
       goal: Type.Optional(Type.Object({
-        targetDurationSeconds: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 120 }), Type.Null()])),
+        targetDurationSeconds: Type.Optional(Type.Union([Type.Number({ exclusiveMinimum: 0 }), Type.Null()])),
         aspectRatio: Type.Optional(nullableStringEnum(["16:9", "9:16", "1:1"])),
-        audioPreference: Type.Optional(Type.Union([Type.String({ maxLength: 120 }), Type.Null()])),
-        notes: Type.Optional(Type.Union([Type.String({ maxLength: 300 }), Type.Null()])),
+        audioPreference: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+        notes: Type.Optional(Type.Union([Type.String(), Type.Null()])),
       })),
       characters: Type.Optional(Type.Array(Type.Object({
-        name: Type.String({ minLength: 1, maxLength: 60 }),
-        wardrobe: Type.String({ minLength: 1, maxLength: 200 }),
-        appearance: Type.Optional(Type.String({ maxLength: 200 })),
+        name: Type.String({ minLength: 1 }),
+        wardrobe: Type.String({ minLength: 1 }),
+        appearance: Type.Optional(Type.String()),
         referenceArtifactId: Type.Optional(Type.String({ maxLength: 64 })),
         referenceRevisionId: Type.Optional(Type.String({ maxLength: 64 })),
-      }), { maxItems: 12 })),
+      }))),
       dialogues: Type.Optional(Type.Array(Type.Object({
-        shotLabel: Type.Optional(Type.String({ maxLength: 60 })),
-        speaker: Type.Optional(Type.String({ maxLength: 60 })),
-        line: Type.String({ minLength: 1, maxLength: 400 }),
-      }), { maxItems: 24 })),
+        shotLabel: Type.Optional(Type.String()),
+        speaker: Type.Optional(Type.String()),
+        line: Type.String({ minLength: 1 }),
+      }))),
       shots: Type.Optional(Type.Array(Type.Object({
-        label: Type.String({ minLength: 1, maxLength: 120 }),
-        durationSeconds: Type.Integer({ minimum: 1, maximum: 120 }),
+        label: Type.String({ minLength: 1 }),
+        durationSeconds: Type.Number({ exclusiveMinimum: 0 }),
         sourceKind: stringEnum(["existing", "free_stock", "generated", "gap"]),
-        notes: Type.Optional(Type.String({ maxLength: 160 })),
-      }), { maxItems: 24 })),
-      constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 160 }), { maxItems: 16 })),
+        notes: Type.Optional(Type.String()),
+      }))),
+      constraints: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
       referenceSamples: Type.Optional(Type.Array(Type.Object({
         referenceKey: Type.String({ minLength: 1, maxLength: 120 }),
-        riskNote: Type.String({ minLength: 1, maxLength: 200 }),
+        riskNote: Type.String({ minLength: 1 }),
         sampleProposalId: Type.Optional(Type.Union([Type.String({ maxLength: 64 }), Type.Null()])),
         sampleRunId: Type.Optional(Type.Union([Type.String({ maxLength: 64 }), Type.Null()])),
         status: stringEnum(["pending_sample", "sample_ready", "approved"]),
-      }), { maxItems: 12 })),
+      }))),
     }),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);

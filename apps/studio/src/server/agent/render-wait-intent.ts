@@ -27,8 +27,9 @@ const ZH_POST_DELIVERY_WAIT = new RegExp(`(?:再|才)\\s*${ZH_POST_DELIVERY_ACT}
 const ZH_AFTER_RENDER_DELIVERY = /(?:剪好|做好|拼好|合成好|渲染完|渲染好|出片后|出片完|导出后|成片)/;
 
 const ZH_ALREADY_CONFIRMED = /(?:已|已经|我都|我已)(?:经)?(?:确认|同意|批准|看过|看完|核对)/;
-const ZH_CONFIRM_THEN_ACT =
-  /(?:确认|同意|批准|审批|审阅|审核|过目|点头|核对|看过|看完)(?:好|完|无误|没问题|通过|过关|了)?(?:之?后)?\s*(?:再|才)/;
+const ZH_CONFIRM_THEN_ACT = new RegExp(
+  `(?:确认|同意|认可|批准|审批|审阅|审核|过目|点头|核对|看过|看完)(?:好|完|无误|没问题|通过|过关|了)?(?:(?:[之以]?后)?\\s*(?:再|才)|[^,。!?;；\\n]{1,12}(?:[之以]?后)?\\s*(?:再|才)(?!\\s*${ZH_POST_DELIVERY_ACT}))`,
+);
 const ZH_CONFIRM_AFTER_COMMA = new RegExp(
   `(?:确认|同意|批准|审批|审阅|审核|过目|点头|核对|看过|看完)(?:好|完|无误|没问题|通过|过关)?之?后\\s*,\\s*(?:再|才)\\s*(?!${ZH_POST_DELIVERY_ACT})`,
 );
@@ -37,7 +38,7 @@ const ZH_WAIT_USER =
 const ZH_BEFORE_RENDER_CONFIRM =
   /(?:出片|渲染|导出|剪辑|合并|合成|动手)(?:之)?前[^,\n]{0,8}(?:让我?|给我?|要我?|需(?:要)?|得|请|先)?(?:确认|同意|批准|审批|审阅|审核|过目|核对|看一?下)/;
 const ZH_REQUIRE_USER_REVIEW =
-  /(?:先|请先|要|需|需要|得|必须)(?:让|给)?(?:我|用户|我们)(?:先)?(?:确认|过目|审阅|审核|审批|批准|核对|把关)/;
+  /(?:(?:先|请先|要|需|需要|得|必须)(?:让|给)?(?:我|用户|我们)|(?:我|用户|我们)(?:也|还)?(?<!不)(?:要|需|需要|得|必须))(?:先)?(?:确认|过目|审阅|审核|审批|批准|核对|把关)|先(?:把)?[^,\n]{1,12}(?:发给|发|给)(?:我|用户)(?:确认|过目|审阅|审核|核对)/;
 
 // 仅覆盖出片/渲染/剪辑动作，严格排除“剪掉/剪去/剪除”以及“裁剪画幅/比例”等剪辑参数否定。
 const ZH_RENDER_ACTION =
@@ -46,7 +47,7 @@ const ZH_RENDER_ACTION_RE = new RegExp(ZH_RENDER_ACTION);
 const ZH_HOLD_PREFIX =
   "(?:先别|先不要|先不用|先不必|先不|暂不|暂时不|暂时别|暂时不要|别先|别急着|别着急|不要急着|先别急着|先别着急|还别|还不|还没让你?|先暂停|暂缓|先停下?别|不要现在|现在先?别|现在先?不要|不要直接|别直接|不要立刻|别立刻|不要马上|别马上|不要自动|别自动|别擅自|不要擅自)";
 const ZH_BEFORE_CONFIRM_HOLD =
-  "(?:(?:未经|没有经?过?)(?:我|用户)?(?:确认|同意|批准|过目)(?:前|之前)?|(?:我|用户)?(?:确认|同意|批准|过目)(?:前|之前)|(?:别|不要|不得|不可|不能)(?:在)?(?:我|用户)?(?:确认|同意|批准|过目)(?:前|之前)(?:就)?)(?:先)?(?:别|不要|不得|不可|不能|暂不|先不|勿|不要直接|别直接|别急着|就?别)?";
+  "(?:(?:未经|没有经?过?)(?:我|用户)?(?:确认|同意|认可|批准|过目)[^,。!?;；\\n]{0,12}(?:前|之前)?|(?:我|用户)?(?:确认|同意|认可|批准|过目)[^,。!?;；\\n]{0,12}(?:前|之前)|(?:别|不要|不得|不可|不能)(?:在)?(?:我|用户)?(?:确认|同意|认可|批准|过目)[^,。!?;；\\n]{0,12}(?:前|之前)(?:就)?)(?:先)?(?:别|不要|不得|不可|不能|暂不|先不|勿|不要直接|别直接|别急着|就?别)?";
 const ZH_HOLD_RENDER = new RegExp(`(?:${ZH_HOLD_PREFIX}|${ZH_BEFORE_CONFIRM_HOLD})\\s*${ZH_RENDER_ACTION}`);
 const ZH_NO_RENDER_NOW = /(?:^|\s)(?:别|不要|不|勿)(?:去|先|直接|立刻|马上)?(?:出片|渲染|导出)(?:了|吧|啊|哈|$|\s)/;
 
@@ -65,7 +66,7 @@ const ZH_PLAN_FIRST = new RegExp(
   + `|${ZH_PLAN_NOUN}[^,\\n]{0,4}先(?:发|报|列|给)?给?(?:我|用户)(?:看|过目|确认|核对)?`,
 );
 const ZH_SHORT_PLAN_FIRST = new RegExp(
-  `^(?:(?:提示|注|注意|说明)\\s*:\\s*)?(?:请|麻烦)?先(?:把)?${ZH_REPORT_VERB}(?:个|一下|一份)?${ZH_PLAN_NOUN}(?:给我(?:看(?:一?下|看)?)?|吧|看看|一下)?$`,
+  `^(?:(?:提示|注|注意|说明)\\s*:\\s*)?(?:请|麻烦)?先(?:把)?${ZH_REPORT_VERB}(?:(?:个|一下|一份)|[^,\\n]{1,6}[和与及、])?${ZH_PLAN_NOUN}(?:给我(?:看(?:一?下|看)?)?|吧|看看|一下)?$`,
 );
 
 // —— 英文窄规则 ——
@@ -125,11 +126,7 @@ function matchesEnWaitClause(clause: string): boolean {
   return EN_WAIT_PATTERNS.some(pattern => pattern.test(clause));
 }
 
-/**
- * 判断本轮用户请求是否明确要求“等确认后再出片 / 暂不渲染 / 只看方案”。
- * 命中时应阻止立即本地渲染（edit_video direct/patch/recut 与 render_project），让助手先在对话汇报方案等确认。
- */
-export function isRenderWaitingForConfirmation(text: string): boolean {
+function hasGeneralRenderWait(text: string): boolean {
   const prepared = preprocess(text);
   if (!prepared) return false;
   const sentences = prepared.split(SENTENCE_SPLIT).map(part => part.trim()).filter(Boolean);
@@ -149,4 +146,203 @@ export function isRenderWaitingForConfirmation(text: string): boolean {
     }
   }
   return false;
+}
+
+export type RenderWaitKind = "none" | "subtitle_only" | "general";
+
+export interface RenderWaitClassification {
+  kind: RenderWaitKind;
+  /** 仅当消息本身明确下达“字幕通过/确认后再继续渲染/出片/交付”委托时为 true；单点普通认可或仅看字幕为 false。 */
+  delegatesRenderAfterSubtitle: boolean;
+}
+
+export interface TurnWaitMessage {
+  id: string;
+  text: string;
+  createdSeq: number;
+  /** 是否为面板普通「认可」（approve）结构化消息；普通认可不新增渲染授权。 */
+  plainReviewApprovalOnly?: boolean;
+}
+
+export type TurnRenderWaitDecision =
+  | { kind: "none" }
+  | { kind: "general" }
+  | {
+      kind: "subtitle_only";
+      waitMessageId: string;
+      waitMessageSeq: number;
+      renderContinuationAuthorized: boolean;
+      authorizationSource: "initial_delegation" | "consumed_steer" | null;
+    };
+
+// 仅匹配无歧义、完整的“仅等字幕确认”子句（整句/整子句锚定，杜绝“字幕和配音”“字幕与切点”等混合待审漏判）。
+const SUBTITLE_NOUN = "(?:(?:这|该|当前)?版?字幕)";
+const SUBTITLE_ALREADY_APPROVED = /(?:已|已经|我都|我已)(?:经)?(?:确认|同意|认可|批准|通过|看过|看完|核对)/;
+const SUBTITLE_ONLY_REVIEW_CLAUSE_RE = new RegExp(
+  `^(?:请|麻烦)?(?:`
+    + `(?:如果|若)?需要(?:我|用户)(?:先)?确认${SUBTITLE_NOUN}时(?:就)?(?:先)?(?:发给|发|给)(?:我|用户)?(?:看(?:一?下|看)?|确认|核对)?`
+    + `|(?:请)?先(?:让|给)(?:我|用户)(?:确认|过目|核对|审核|审阅|看(?:一?下|看)?)(?:一?下)?${SUBTITLE_NOUN}`
+    + `|先(?:把)?${SUBTITLE_NOUN}(?:发给|发|给)(?:我|用户)(?:看(?:一?下|看)?|确认|过目|核对)`
+    + `|${SUBTITLE_NOUN}(?:先)?(?:发给|发|给)(?:我|用户)(?:看(?:一?下|看)?|确认|过目|核对)`
+    + `|(?:我|用户)?(?:先)?看(?:完|过|一?下|看)?${SUBTITLE_NOUN}(?:[之以]?后)?\\s*,?\\s*(?:再|才)(?:出片|渲染|导出|剪辑|合并|合成|交付|继续|说|决定|定)`
+    + `|(?:等(?:一?下)?(?:我|用户)?(?:先)?(?:确认|核对|看过|看完)(?:好|完)?${SUBTITLE_NOUN}|${SUBTITLE_NOUN}(?:经?(?:我|用户))?(?:确认|认可|通过)(?:好|完)?)(?:[之以]?后)?(?:再说|再决定|再定)?`
+    + `|(?:渲染|出片|导出|剪辑)(?:之)?前(?:先)?(?:让|给)(?:我|用户)(?:确认|过目|核对|看(?:一?下|看)?)(?:一?下)?${SUBTITLE_NOUN}`
+    + `|(?:未经(?:我|用户)?确认|(?:我|用户)?确认)${SUBTITLE_NOUN}(?:之)?前(?:先)?(?:别|不要|不得|不可|不能)(?:直接)?(?:出片|渲染|导出|剪辑)`
+    + `)$`,
+);
+const SUBTITLE_ONLY_DELEGATE_CLAUSE_RE = new RegExp(
+  `^(?:请|麻烦)?(?:等(?:一?下)?(?:我|用户)?(?:确认|认可|批准|核对)(?:好|完)?${SUBTITLE_NOUN}|(?:我|用户)?(?:确认|认可|批准|核对)(?:好|完)?${SUBTITLE_NOUN}|${SUBTITLE_NOUN}(?:经?(?:我|用户))?(?:确认|认可|批准|通过|过关))(?:通过|过关|无误|没问题|完|好|了)?(?:[之以]?后)?\\s*,?\\s*(?:再|才|就|直接|继续|接着)(?:直接|继续|接着|帮我|给我)?(?:剪辑|剪合|混剪|重剪|合并|拼接|合成|渲染|出片|导出|交付|做完)(?:(?:、|并|和)?(?:剪辑|渲染|出片|导出|交付)){0,2}(?:完整|最终|这[条版份个])?(?:导览片|成片|视频|短片|作品|片子)?(?:吧)?$`,
+);
+// 剥离“仅等字幕”子句后，若剩余子句仍表达用户还需审阅/确认/先看/先听（不穷举具体素材名），保守归入 general。
+const REMAINING_USER_REVIEW_WAIT_RE =
+  /(?:(?<!不)(?:也|还)?(?:要|需|需要|得|必须)(?:先|让|给)?(?:我|用户|我们)?(?:先)?(?:确认|过目|审阅|审核|审批|批准|核对|把关|看(?:一?下|看|完|过)?|听(?:一?下|听|完|过)?|试听)|先(?:让|给)?(?:我|用户|我们)(?:确认|过目|审阅|审核|审批|批准|核对|把关|看(?:一?下|看)?|听(?:一?下|听)?|试听)|(?:我|用户|我们)(?:也|还)?(?:先)?(?:看(?:一?下|看|完|过)?|听(?:一?下|听|完|过)?|试听|确认|过目|核对)(?:一?下)?(?:再|才|$))/;
+const CONDITIONAL_OR_QUESTION_RE =
+  /[?？]|(?:吗|(?<![这那怎什多])么(?=$|[\s,。!;；])|呢(?=$|[\s,。!;；])|要不要|能不能|可不可以|是否|如果|要是|假如|倘若|万一|除非|若(?:是|有|能|没问题)|再说|再决定|再定|暂缓|暂停|(?:^|[,。!?;；\s])等(?:一?下|等)(?=$|[,。!?;；\s]))/;
+
+function hasRemainingReviewWait(remainingSentences: readonly string[]): boolean {
+  for (const sentence of remainingSentences) {
+    for (const clause of sentence.split(",").map(part => part.trim()).filter(Boolean)) {
+      if (ZH_AFTER_RENDER_DELIVERY.test(clause) || SUBTITLE_ALREADY_APPROVED.test(clause)) continue;
+      if (ZH_POST_DELIVERY_WAIT.test(clause) && !ZH_RENDER_ACTION_RE.test(clause)) continue;
+      if (REMAINING_USER_REVIEW_WAIT_RE.test(clause)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 细分单条消息的等待意图：先剥离无歧义完整的“仅等字幕”子句，对其余部分原样复用 hasGeneralRenderWait；
+ * 只要其余部分仍命中一般等待/暂不出片/混合待审，即保持 general 不放宽。
+ */
+export function classifyRenderWaitIntent(text: string): RenderWaitClassification {
+  const prepared = preprocess(text);
+  if (!prepared) return { kind: "none", delegatesRenderAfterSubtitle: false };
+  const sentences = prepared.split(SENTENCE_SPLIT).map(part => part.trim()).filter(Boolean);
+  let sawSubtitleOnly = false;
+  let delegatesRender = false;
+  const remainingSentences: string[] = [];
+
+  for (let sIndex = 0; sIndex < sentences.length; sIndex++) {
+    const rawClauses = sentences[sIndex]!.split(",").map(part => part.trim()).filter(Boolean);
+    const hasLaterSentence = sIndex < sentences.length - 1;
+    const activeClauses = rawClauses.filter(
+      (clause, index) => !((hasLaterSentence || index < rawClauses.length - 1) && HISTORY_REPORTED_CLAUSE.test(clause)),
+    );
+    const kept: string[] = [];
+    for (let i = 0; i < activeClauses.length; i++) {
+      const clause = activeClauses[i]!;
+      const pair = i + 1 < activeClauses.length ? `${clause}, ${activeClauses[i + 1]!}` : null;
+      if (pair && !SUBTITLE_ALREADY_APPROVED.test(pair) && SUBTITLE_ONLY_DELEGATE_CLAUSE_RE.test(pair)) {
+        sawSubtitleOnly = true;
+        delegatesRender = true;
+        i += 1;
+        continue;
+      }
+      if (pair && !SUBTITLE_ALREADY_APPROVED.test(pair) && SUBTITLE_ONLY_REVIEW_CLAUSE_RE.test(pair)) {
+        sawSubtitleOnly = true;
+        i += 1;
+        continue;
+      }
+      if (!SUBTITLE_ALREADY_APPROVED.test(clause) && SUBTITLE_ONLY_DELEGATE_CLAUSE_RE.test(clause)) {
+        sawSubtitleOnly = true;
+        delegatesRender = true;
+        continue;
+      }
+      if (!SUBTITLE_ALREADY_APPROVED.test(clause) && SUBTITLE_ONLY_REVIEW_CLAUSE_RE.test(clause)) {
+        sawSubtitleOnly = true;
+        continue;
+      }
+      kept.push(clause);
+    }
+    if (kept.length > 0) remainingSentences.push(kept.join(", "));
+  }
+
+  const remainingText = remainingSentences.join("。");
+  if (!sawSubtitleOnly) {
+    return { kind: hasGeneralRenderWait(text) ? "general" : "none", delegatesRenderAfterSubtitle: false };
+  }
+  if (remainingText && (hasGeneralRenderWait(remainingText) || hasRemainingReviewWait(remainingSentences))) {
+    return { kind: "general", delegatesRenderAfterSubtitle: false };
+  }
+  return {
+    kind: "subtitle_only",
+    delegatesRenderAfterSubtitle: delegatesRender && !CONDITIONAL_OR_QUESTION_RE.test(prepared),
+  };
+}
+
+/**
+ * 判断本轮用户请求是否明确要求“等确认后再出片 / 暂不渲染 / 只看方案”。
+ * 命中时应阻止立即本地渲染（edit_video direct/patch/recut 与 render_project），让助手先在对话汇报方案等确认。
+ */
+export function isRenderWaitingForConfirmation(text: string): boolean {
+  return classifyRenderWaitIntent(text).kind !== "none";
+}
+
+// 强绑定的后续补充授权判定：整子句正向约束（^...$），仅放行明确指向出片/视频交付或“直接渲染”的完整祈使句，
+// 拒绝“导出字幕/SRT”“合并字幕/配乐”“交付文案”“剪辑师看看脚本”“渲染之前先给方案”及普通认可、引用、疑问、条件与否定。
+const RESUME_RENDER_NEGATION_OR_WATCH_RE =
+  /(?:别|不要|不用|不必|无需|无须|勿|不能|不可|不得|暂不|先不|停止|取消|没(?:有)?(?:让|叫|要|授权))[^,。!?;；\n]{0,14}(?:出片|渲染|导出|剪辑|剪合|混剪|重剪|合并|拼接|合成|交付)|(?:只看|仅看|先看|只查|仅查|不要改|别改)/;
+const RESUME_VIDEO_TARGET = "(?:完整|最终|这[条版份个])?(?:导览片|成片|视频|短片|影片|作品|片子)";
+const RESUME_SOURCE_PREFIX =
+  "(?:(?:就)?(?:用|按|照|把)(?:现有(?:的)?素材|这版(?:字幕(?:和配音)?|配音|素材)?|当前(?:素材|字幕|版本)?|已认可(?:的)?(?:字幕|素材|版本)?|原(?:有)?素材|上面(?:的)?素材|这条(?:视频|导览片|成片|片子)?|导览片|成片|视频)(?:(?:和|与|及)(?:这版)?(?:字幕|配音|素材))?)";
+const RESUME_DIRECT_RENDER_CLAUSE_RE = new RegExp(
+  `^(?:(?:好的?|行|嗯|那|那就|可以)?\\s*)?(?:(?:请|麻烦)?(?:帮我|给我)|请|麻烦)?(?:现在|直接|立刻|马上|继续|开始)?${RESUME_SOURCE_PREFIX}?(?:直接|现在|立刻|马上|继续|接着)?(?:`
+    + `(?:剪辑|剪合|混剪|重剪|合并|拼接|合成)(?:[、和与并及](?:剪辑|渲染|出片|导出|交付))*[、和与并及]?(?:渲染|出片|导出|交付)(?:[、和与并及](?:渲染|出片|导出|交付))*(?:${RESUME_VIDEO_TARGET})?`
+    + `|(?:剪辑|剪合|混剪|重剪|合并|拼接|合成)(?:成|为|完|好)?${RESUME_VIDEO_TARGET}`
+    + `|(?:渲染|导出|交付)(?:[、和与并及](?:渲染|出片|导出|交付))*${RESUME_VIDEO_TARGET}`
+    + `|(?:直接|现在|继续|开始|立刻|马上)?(?:渲染|出片)(?:(?:、|并|和)?(?:渲染|出片|导出|交付))?(?:${RESUME_VIDEO_TARGET})?`
+    + `)(?:吧|了)?$`,
+);
+
+export function isExplicitResumeRenderAfterSubtitle(text: string): boolean {
+  const unquoted = text.normalize("NFKC").trim().replace(QUOTED_SPAN, " ").replace(/\s+/g, " ").trim();
+  if (!unquoted) return false;
+  if (classifyRenderWaitIntent(text).kind !== "none") return false;
+  if (CONDITIONAL_OR_QUESTION_RE.test(unquoted) || RESUME_RENDER_NEGATION_OR_WATCH_RE.test(unquoted)) return false;
+
+  const sentences = unquoted.split(SENTENCE_SPLIT).map(part => part.trim()).filter(Boolean);
+  for (const sentence of sentences) {
+    const clauses = sentence.split(",").map(part => part.trim()).filter(Boolean);
+    for (const clause of clauses) {
+      if (HISTORY_REPORTED_CLAUSE.test(clause)) continue;
+      if (RESUME_DIRECT_RENDER_CLAUSE_RE.test(clause)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 按本轮已消费真实用户消息先后顺序评估渲染等待状态：
+ * - 任一已消费消息命中一般等待/混合待审（general），整轮保持 general；
+ * - 仅等字幕（subtitle_only）记录等待消息顺序号，后续再次等待会刷新顺序号并重新收紧；
+ * - 仅当具备“字幕通过后继续渲染委托”或后续已消费非普通认可补充明确要求继续剪辑交付时，才允许进入数据库核验解锁。
+ */
+export function evaluateTurnRenderWait(messages: readonly TurnWaitMessage[]): TurnRenderWaitDecision {
+  let state: TurnRenderWaitDecision = { kind: "none" };
+  for (const msg of messages) {
+    const wait = classifyRenderWaitIntent(msg.text);
+    if (wait.kind === "general") {
+      state = { kind: "general" };
+      continue;
+    }
+    if (wait.kind === "subtitle_only") {
+      if (state.kind === "general") continue;
+      state = {
+        kind: "subtitle_only",
+        waitMessageId: msg.id,
+        waitMessageSeq: msg.createdSeq,
+        renderContinuationAuthorized: wait.delegatesRenderAfterSubtitle,
+        authorizationSource: wait.delegatesRenderAfterSubtitle ? "initial_delegation" : null,
+      };
+      continue;
+    }
+    if (state.kind === "subtitle_only" && !msg.plainReviewApprovalOnly && isExplicitResumeRenderAfterSubtitle(msg.text)) {
+      state = {
+        ...state,
+        renderContinuationAuthorized: true,
+        authorizationSource: "consumed_steer",
+      };
+    }
+  }
+  return state;
 }

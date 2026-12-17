@@ -14,6 +14,7 @@ import type {
   SubtitleCues,
   SubtitleReceipt,
   SubtitleTrack,
+  ToolRenderProject,
 } from "../../shared/agent/generated/contracts.js";
 import { speechText } from "../../shared/agent/markdown.js";
 import {
@@ -23,6 +24,7 @@ import {
   rowToArtifactRevision,
   type ArtifactRevisionRow,
   type ArtifactRow,
+  type RenderFileProbe,
 } from "./artifact-store.js";
 import {
   checkCommandReceipt,
@@ -34,6 +36,7 @@ import {
   getWorkRow,
   parseCreationState,
   requireWork,
+  sameContentSource,
   setReviewItemDraft,
   writeWorkState,
   type StoredReviewGroup,
@@ -62,8 +65,8 @@ import { validatorFor } from "./validate.js";
 
 type Scope = { ownerId: string; conversationId: string };
 const runAsr = promisify(execFile);
-// 识音子进程（faster-whisper + ffmpeg 解码）峰值约 0.5~0.65GB，而生产容器的内存上限是 2GB，还要容纳
-// Node、SQLite 与本地渲染：同一时刻只放行一个识音任务，多出来的请求当场得到可重试的答复，而不是叠加后触发 OOM。
+// 识音子进程（faster-whisper + ffmpeg 解码）峰值约 0.5~0.65GB，且需与其他任务共享主机内存（含
+// Node、SQLite 与本地渲染）：同一时刻只放行一个识音任务，多出来的请求当场得到可重试的答复，而不是叠加后触发 OOM。
 let activeAsrCount = 0;
 export function validateSubtitleCommand(schema: string, input: unknown) {
   const result = validatorFor(schema)(input);
@@ -141,7 +144,161 @@ export function resolvedSubtitle(
     track: content,
     sourceBlob: subtitleMedia(db, scope, content.source).content.blobId,
     subject,
+    artifact,
+    binding,
   };
+}
+
+export type SubtitleWaitUnlockCheck =
+  | { ok: true }
+  | { ok: false; reason: string };
+
+/**
+ * 仅用于解锁“仅等字幕确认”的渲染等待门（普通请求沿用原规则）：
+ * 复用 resolvedSubtitle 与 scopedRevision，额外核对：最终输出操作引用字幕、头版与当前草稿/认可一致、
+ * 认可来源消息晚于等待指令、字幕源为本次最终渲染实际采用的有声音轨、且同作品无其他待审字幕。
+ */
+export function verifyApprovedSubtitlesForRenderWaitUnlock(
+  db: AgentDatabase,
+  scope: Scope,
+  workId: string,
+  input: Pick<ToolRenderProject, "operations">,
+  waitMessageSeq: number,
+  probes?: ReadonlyMap<string, RenderFileProbe>,
+): SubtitleWaitUnlockCheck {
+  const work = getWorkRow(db, scope.ownerId, workId);
+  if (!work || work.conversation_id !== scope.conversationId) {
+    return { ok: false, reason: "目标作品不存在或不属于当前会话。" };
+  }
+  const finalOp = input.operations[input.operations.length - 1];
+  const params = finalOp?.parameters;
+  if (!finalOp || (params?.assembly !== "mixed_concat" && params?.assembly !== "timed_narrated_concat") || !params.subtitles) {
+    return { ok: false, reason: "最终渲染输出未绑定已认可字幕。" };
+  }
+
+  // 解析最终操作实际采用的有声音源 blob（复用 scopedRevision，不重复校验物理文件与归属）。
+  const slotBlobs = new Map<number, string>();
+  const slotNoAudio = new Set<number>();
+  for (const [slot, opInput] of finalOp.inputs.entries()) {
+    if (opInput.kind === "blob") {
+      slotBlobs.set(slot, opInput.blobId);
+      continue;
+    }
+    if (opInput.kind !== "artifact_revision") continue;
+    try {
+      const { artifact, row, content } = scopedRevision(db, scope, opInput);
+      if ((artifact.work_id !== null && artifact.work_id !== workId) || row.digest !== opInput.digest || content.format !== "media") {
+        continue;
+      }
+      slotBlobs.set(slot, content.blobId);
+      if (content.mimeType.startsWith("video/") && content.upload?.hasAudio === false) slotNoAudio.add(slot);
+    } catch (error) {
+      if (!(error instanceof AgentError)) throw error;
+      return { ok: false, reason: `最终渲染引用的媒体输入无效或已失效：${error.message}` };
+    }
+  }
+
+  const activeAudioBlobs = new Set<string>();
+  if (params.assembly === "timed_narrated_concat") {
+    const narrationBlob = slotBlobs.get(params.narrationInputSlot);
+    if (narrationBlob) activeAudioBlobs.add(narrationBlob);
+  } else {
+    if (params.narration && (params.narration.gain ?? 1) > 0) {
+      const narrationBlob = slotBlobs.get(params.narration.inputSlot);
+      if (narrationBlob) activeAudioBlobs.add(narrationBlob);
+    }
+    for (const segment of params.segments) {
+      if (segment.kind !== "video" || (segment.originalGain ?? 1) <= 0 || slotNoAudio.has(segment.inputSlot)) continue;
+      const blobId = slotBlobs.get(segment.inputSlot);
+      if (!blobId) continue;
+      const probe = probes?.get(blobId);
+      if (probe && (!probe.ok || (probe.kind === "video" && !probe.hasAudio))) continue;
+      activeAudioBlobs.add(blobId);
+    }
+  }
+
+  const state = parseCreationState(work);
+  const refs = [params.subtitles.track, ...(params.subtitles.otherTracks ?? [])];
+  const timingQuery = db.prepare(
+    `SELECT c.source_kind, m.created_seq AS source_seq
+     FROM work_review_confirmations c
+     LEFT JOIN messages m
+       ON c.source_kind = 'user_message'
+      AND m.id = c.source_id
+      AND m.owner_id = c.owner_id
+      AND m.conversation_id = c.conversation_id
+      AND m.role = 'user'
+     WHERE c.id = ? AND c.owner_id = ? AND c.conversation_id = ?
+       AND c.subject_scope = 'work_item' AND c.work_id = ? AND c.group_id = ? AND c.item_id = ?
+       AND c.subject_json = ? AND c.action IN ('approve', 'approve_and_continue')
+     LIMIT 1`,
+  );
+
+  for (const ref of refs) {
+    let resolved: ReturnType<typeof resolvedSubtitle>;
+    try {
+      resolved = resolvedSubtitle(db, scope, workId, { track: ref, mode: params.subtitles.mode });
+    } catch (error) {
+      if (!(error instanceof AgentError)) throw error;
+      return { ok: false, reason: `最终渲染引用的字幕待审或已失效：${error.message}` };
+    }
+    if (resolved.binding.workId !== workId) {
+      return { ok: false, reason: "字幕绑定归属其他作品。" };
+    }
+    if (resolved.artifact.head_revision_id !== ref.revisionId) {
+      return { ok: false, reason: "引用的不是最新头版字幕。" };
+    }
+    const group = state.groups.find(g => g.id === resolved.binding.groupId);
+    const item = group?.items.find(i => i.id === resolved.binding.itemId);
+    if (!group || !item || item.role !== "subtitle" || !sameContentSource(item.draft, resolved.subject as ContentSource)) {
+      return { ok: false, reason: "引用的字幕不是该审阅项的当前草稿。" };
+    }
+    if (!sameContentSource(item.approved, resolved.subject as ContentSource) || !item.confirmationId) {
+      return { ok: false, reason: "当前最新版字幕尚未认可。" };
+    }
+    const confirmed = timingQuery.get(
+      item.confirmationId,
+      scope.ownerId,
+      scope.conversationId,
+      workId,
+      resolved.binding.groupId,
+      resolved.binding.itemId,
+      canonicalJson(resolved.subject),
+    ) as { source_kind: string; source_seq: number | null } | undefined;
+    if (!confirmed || confirmed.source_kind !== "user_message" || typeof confirmed.source_seq !== "number" || confirmed.source_seq <= waitMessageSeq) {
+      return { ok: false, reason: "字幕认可记录不晚于本轮字幕确认要求。" };
+    }
+    if (!activeAudioBlobs.has(resolved.sourceBlob)) {
+      return { ok: false, reason: "字幕音源不是本次最终渲染实际采用的声音。" };
+    }
+  }
+
+  // 同作品所有字幕审阅项均须为最新头版且草稿与认可一致，复用 resolvedSubtitle 核实真实认可行。
+  for (const group of state.groups) {
+    for (const item of group.items) {
+      if (item.role !== "subtitle") continue;
+      if (!item.draft || !item.approved || !sameContentSource(item.draft, item.approved) || !item.confirmationId) {
+        return { ok: false, reason: "同一作品仍有其他待审或未认可的字幕。" };
+      }
+      if (item.draft.kind !== "artifact_revision") {
+        return { ok: false, reason: "同一作品存在无效字幕审阅项。" };
+      }
+      try {
+        const checked = resolvedSubtitle(db, scope, workId, {
+          track: { artifactId: item.draft.artifactId, revisionId: item.draft.revisionId },
+          mode: params.subtitles.mode,
+        });
+        if (checked.artifact.head_revision_id !== item.draft.revisionId) {
+          return { ok: false, reason: "同一作品存在未认可最新头版的字幕。" };
+        }
+      } catch (error) {
+        if (!(error instanceof AgentError)) throw error;
+        return { ok: false, reason: `同一作品仍有待审或失效字幕：${error.message}` };
+      }
+    }
+  }
+
+  return { ok: true };
 }
 
 export function renderedCues(

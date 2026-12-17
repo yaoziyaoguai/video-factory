@@ -106,6 +106,20 @@ export interface DirectorProductionGap {
   replacementCandidates: WorkAlternativeCandidate[];
 }
 
+export interface DirectorMemoryOmissionSummary {
+  fullChars: number;
+  shownChars: number;
+  budgetChars: number;
+  omittedSections: {
+    goalText?: boolean;
+    characters?: number;
+    dialogues?: number;
+    shots?: number;
+    constraints?: number;
+  };
+  restoreTool: "read_work";
+}
+
 export interface DirectorHistorySummary {
   totalRuns: number;
   shownRuns: number;
@@ -115,6 +129,7 @@ export interface DirectorHistorySummary {
   deduplicatedAlternatives: number;
   totalEditableVersions: number;
   omittedEditableVersions: number;
+  memoryOmitted?: DirectorMemoryOmissionSummary;
   restoreHint: string;
 }
 
@@ -142,7 +157,48 @@ export interface DirectorWorkView {
   historySummary: DirectorHistorySummary;
 }
 
-const clamp = (value: string | undefined | null, maxLen: number): string => (value ?? "").trim().slice(0, maxLen);
+const MAX_ID_LENGTH = 64;
+const MAX_REFERENCE_KEY_LENGTH = 120;
+const DEFAULT_PROACTIVE_CONTEXT_WINDOW = 64_000;
+
+/** 仅用于每轮主动注入 [frame-current-state].directorContext 的预算（按模型上下文窗口比例计算），不限制正常写入与读取。 */
+export function proactiveMemoryBudgetChars(contextWindow?: number): number {
+  const windowTokens = typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
+    ? contextWindow
+    : DEFAULT_PROACTIVE_CONTEXT_WINDOW;
+  return Math.max(4_000, Math.floor(windowTokens / 8));
+}
+
+const VALID_ASPECT_RATIOS = new Set<string>(["16:9", "9:16", "1:1"]);
+const VALID_SHOT_SOURCE_KINDS = new Set<DirectorShotNote["sourceKind"]>(["existing", "free_stock", "generated", "gap"]);
+const VALID_SAMPLE_STATUSES = new Set<DirectorReferenceSample["status"]>(["pending_sample", "sample_ready", "approved"]);
+
+const trimText = (value: string | undefined | null): string => (value ?? "").trim();
+
+function validateOptionalId(value: string | undefined, fieldLabel: string): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = trimText(value);
+  if (!trimmed) return undefined;
+  if (trimmed.length > MAX_ID_LENGTH) {
+    throw new AgentToolError("INVALID_INPUT", `${fieldLabel} 长度不能超过 ${MAX_ID_LENGTH} 字符。`);
+  }
+  return trimmed;
+}
+
+function validateNullableId(value: string | null | undefined, fieldLabel: string): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const trimmed = trimText(value);
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_ID_LENGTH) {
+    throw new AgentToolError("INVALID_INPUT", `${fieldLabel} 长度不能超过 ${MAX_ID_LENGTH} 字符。`);
+  }
+  return trimmed;
+}
+
+function isPositiveFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
 
 function hasDirectorWorkMemoryTable(db: AgentDatabase): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'director_work_memory'").get());
@@ -155,53 +211,115 @@ function emptyMemory(): DirectorWorkMemory {
 function sanitizeMemory(raw: Partial<DirectorWorkMemory>): DirectorWorkMemory {
   const goal = raw.goal
     ? {
-        ...(raw.goal.targetDurationSeconds !== undefined ? { targetDurationSeconds: raw.goal.targetDurationSeconds } : {}),
-        ...(raw.goal.aspectRatio !== undefined ? { aspectRatio: raw.goal.aspectRatio } : {}),
-        ...(raw.goal.audioPreference !== undefined ? { audioPreference: raw.goal.audioPreference ? clamp(raw.goal.audioPreference, 120) : null } : {}),
-        ...(raw.goal.notes !== undefined ? { notes: raw.goal.notes ? clamp(raw.goal.notes, 300) : null } : {}),
+        ...(raw.goal.targetDurationSeconds !== undefined
+          ? { targetDurationSeconds: isPositiveFiniteNumber(raw.goal.targetDurationSeconds) ? raw.goal.targetDurationSeconds : null }
+          : {}),
+        ...(raw.goal.aspectRatio !== undefined
+          ? { aspectRatio: raw.goal.aspectRatio !== null && VALID_ASPECT_RATIOS.has(raw.goal.aspectRatio) ? raw.goal.aspectRatio : null }
+          : {}),
+        ...(raw.goal.audioPreference !== undefined ? { audioPreference: trimText(raw.goal.audioPreference) || null } : {}),
+        ...(raw.goal.notes !== undefined ? { notes: trimText(raw.goal.notes) || null } : {}),
       }
     : undefined;
   return {
     ...(goal && Object.keys(goal).length > 0 ? { goal } : {}),
     characters: (raw.characters ?? [])
-      .filter(c => c && clamp(c.name, 60) && clamp(c.wardrobe, 200))
-      .slice(0, 12)
-      .map(c => ({
-        name: clamp(c.name, 60),
-        wardrobe: clamp(c.wardrobe, 200),
-        ...(c.appearance ? { appearance: clamp(c.appearance, 200) } : {}),
-        ...(c.referenceArtifactId ? { referenceArtifactId: c.referenceArtifactId } : {}),
-        ...(c.referenceRevisionId ? { referenceRevisionId: c.referenceRevisionId } : {}),
-      })),
+      .filter(c => c && trimText(c.name) && trimText(c.wardrobe))
+      .map(c => {
+        const appearance = trimText(c.appearance);
+        const referenceArtifactId = trimText(c.referenceArtifactId);
+        const referenceRevisionId = trimText(c.referenceRevisionId);
+        return {
+          name: trimText(c.name),
+          wardrobe: trimText(c.wardrobe),
+          ...(appearance ? { appearance } : {}),
+          ...(referenceArtifactId ? { referenceArtifactId } : {}),
+          ...(referenceRevisionId ? { referenceRevisionId } : {}),
+        };
+      }),
     dialogues: (raw.dialogues ?? [])
-      .filter(d => d && clamp(d.line, 400))
-      .slice(0, 24)
-      .map(d => ({
-        ...(d.shotLabel ? { shotLabel: clamp(d.shotLabel, 60) } : {}),
-        ...(d.speaker ? { speaker: clamp(d.speaker, 60) } : {}),
-        line: clamp(d.line, 400),
-      })),
+      .filter(d => d && trimText(d.line))
+      .map(d => {
+        const shotLabel = trimText(d.shotLabel);
+        const speaker = trimText(d.speaker);
+        return {
+          ...(shotLabel ? { shotLabel } : {}),
+          ...(speaker ? { speaker } : {}),
+          line: trimText(d.line),
+        };
+      }),
     shots: (raw.shots ?? [])
-      .filter(s => s && clamp(s.label, 120) && Number.isFinite(s.durationSeconds) && s.durationSeconds > 0)
-      .slice(0, 24)
-      .map(s => ({
-        label: clamp(s.label, 120),
-        durationSeconds: Math.min(120, Math.max(1, Math.round(s.durationSeconds))),
-        sourceKind: s.sourceKind,
-        ...(s.notes ? { notes: clamp(s.notes, 160) } : {}),
-      })),
-    constraints: [...new Set((raw.constraints ?? []).map(c => clamp(c, 160)).filter(Boolean))].slice(0, 16),
+      .filter(s => s && trimText(s.label) && isPositiveFiniteNumber(s.durationSeconds) && VALID_SHOT_SOURCE_KINDS.has(s.sourceKind))
+      .map(s => {
+        const notes = trimText(s.notes);
+        return {
+          label: trimText(s.label),
+          durationSeconds: s.durationSeconds,
+          sourceKind: s.sourceKind,
+          ...(notes ? { notes } : {}),
+        };
+      }),
+    constraints: [...new Set((raw.constraints ?? []).map(c => trimText(c)).filter(Boolean))],
     referenceSamples: (raw.referenceSamples ?? [])
-      .filter(r => r && clamp(r.referenceKey, 120))
-      .slice(0, 12)
+      .filter(r => r && trimText(r.referenceKey) && VALID_SAMPLE_STATUSES.has(r.status))
       .map(r => ({
-        referenceKey: clamp(r.referenceKey, 120),
-        riskNote: clamp(r.riskNote, 200) || "参考图一致性风险",
-        ...(r.sampleProposalId !== undefined ? { sampleProposalId: r.sampleProposalId } : {}),
-        ...(r.sampleRunId !== undefined ? { sampleRunId: r.sampleRunId } : {}),
+        referenceKey: trimText(r.referenceKey),
+        riskNote: trimText(r.riskNote),
+        ...(r.sampleProposalId !== undefined ? { sampleProposalId: r.sampleProposalId ? trimText(r.sampleProposalId) : null } : {}),
+        ...(r.sampleRunId !== undefined ? { sampleRunId: r.sampleRunId ? trimText(r.sampleRunId) : null } : {}),
         status: r.status,
       })),
     lastSourceMessageId: raw.lastSourceMessageId ?? null,
+  };
+}
+
+/**
+ * 仅用于每轮主动注入 [frame-current-state].directorContext 的有界投影：
+ * 常规记忆全量注入；仅在超出模型窗口比例预算时整项省略正文列表，始终保留 referenceSamples 审批状态与目标核心字段，
+ * 不改动数据库持久化内容，也不影响 read_work 取回完整数据。
+ */
+function projectMemoryForProactiveContext(
+  memory: DirectorWorkMemory,
+  budgetChars: number,
+): { memory: DirectorWorkMemory; memoryOmitted?: DirectorMemoryOmissionSummary } {
+  const fullChars = JSON.stringify(memory).length;
+  if (fullChars <= budgetChars) return { memory };
+
+  const projected: DirectorWorkMemory = {
+    ...(memory.goal ? { goal: { ...memory.goal } } : {}),
+    characters: memory.characters,
+    dialogues: memory.dialogues,
+    shots: memory.shots,
+    constraints: memory.constraints,
+    referenceSamples: memory.referenceSamples,
+    lastSourceMessageId: memory.lastSourceMessageId ?? null,
+  };
+  const omittedSections: DirectorMemoryOmissionSummary["omittedSections"] = {};
+  for (const key of ["shots", "dialogues", "constraints", "characters"] as const) {
+    if (JSON.stringify(projected).length <= budgetChars) break;
+    if (projected[key].length === 0) continue;
+    omittedSections[key] = projected[key].length;
+    projected[key] = [];
+  }
+  if (JSON.stringify(projected).length > budgetChars && projected.goal && (projected.goal.notes || projected.goal.audioPreference)) {
+    const { targetDurationSeconds, aspectRatio } = projected.goal;
+    projected.goal = {
+      ...(targetDurationSeconds !== undefined ? { targetDurationSeconds } : {}),
+      ...(aspectRatio !== undefined ? { aspectRatio } : {}),
+    };
+    if (Object.keys(projected.goal).length === 0) delete projected.goal;
+    omittedSections.goalText = true;
+  }
+  if (Object.keys(omittedSections).length === 0) return { memory };
+  return {
+    memory: projected,
+    memoryOmitted: {
+      fullChars,
+      shownChars: JSON.stringify(projected).length,
+      budgetChars,
+      omittedSections,
+      restoreTool: "read_work",
+    },
   };
 }
 
@@ -257,10 +375,104 @@ export function upsertWorkDirectorMemory(
   patch: DirectorWorkMemoryPatch,
   sourceMessageId?: string | null,
 ): { workId: string; revision: number; memory: DirectorWorkMemory } {
+  if (typeof patch.workId !== "string" || !trimText(patch.workId) || patch.workId.length > MAX_ID_LENGTH) {
+    throw new AgentToolError("INVALID_INPUT", `workId 必须为 1–${MAX_ID_LENGTH} 字符的合法标识。`);
+  }
   requireWork(db, scope.ownerId, scope.conversationId, patch.workId);
   const existing = readWorkDirectorMemoryRow(db, scope.ownerId, scope.conversationId, patch.workId);
   const mode = patch.mode ?? "merge";
+  if (mode !== "merge" && mode !== "replace") {
+    throw new AgentToolError("INVALID_INPUT", "mode 仅支持 merge 或 replace。");
+  }
   const priorSamplesByKey = new Map((existing?.memory.referenceSamples ?? []).map(r => [r.referenceKey, r]));
+
+  // 严格校验入参合法性（ID / 关联键 / 枚举 / 严格正时长 / 必填非空），不对正常描述与条数做截断或静默丢弃。
+  let normalizedGoalPatch: DirectorWorkMemory["goal"] | undefined;
+  if (patch.goal !== undefined) {
+    normalizedGoalPatch = {};
+    if (patch.goal.targetDurationSeconds !== undefined) {
+      if (patch.goal.targetDurationSeconds !== null && !isPositiveFiniteNumber(patch.goal.targetDurationSeconds)) {
+        throw new AgentToolError("INVALID_INPUT", "goal.targetDurationSeconds 必须是大于 0 的有限数字或 null。");
+      }
+      normalizedGoalPatch.targetDurationSeconds = patch.goal.targetDurationSeconds;
+    }
+    if (patch.goal.aspectRatio !== undefined) {
+      if (patch.goal.aspectRatio !== null && !VALID_ASPECT_RATIOS.has(patch.goal.aspectRatio)) {
+        throw new AgentToolError("INVALID_INPUT", "goal.aspectRatio 必须是 16:9、9:16、1:1 或 null。");
+      }
+      normalizedGoalPatch.aspectRatio = patch.goal.aspectRatio;
+    }
+    if (patch.goal.audioPreference !== undefined) {
+      normalizedGoalPatch.audioPreference = patch.goal.audioPreference === null ? null : (trimText(patch.goal.audioPreference) || null);
+    }
+    if (patch.goal.notes !== undefined) {
+      normalizedGoalPatch.notes = patch.goal.notes === null ? null : (trimText(patch.goal.notes) || null);
+    }
+  }
+
+  const normalizedIncomingChars: DirectorCharacterMemory[] = [];
+  for (const rawChar of patch.characters ?? []) {
+    const name = trimText(rawChar?.name);
+    const wardrobe = trimText(rawChar?.wardrobe);
+    if (!name || !wardrobe) {
+      throw new AgentToolError("INVALID_INPUT", "characters 每条记录必须包含非空 name 与 wardrobe。");
+    }
+    const appearance = trimText(rawChar.appearance);
+    const referenceArtifactId = validateOptionalId(rawChar.referenceArtifactId, "characters.referenceArtifactId");
+    const referenceRevisionId = validateOptionalId(rawChar.referenceRevisionId, "characters.referenceRevisionId");
+    normalizedIncomingChars.push({
+      name,
+      wardrobe,
+      ...(appearance ? { appearance } : {}),
+      ...(referenceArtifactId ? { referenceArtifactId } : {}),
+      ...(referenceRevisionId ? { referenceRevisionId } : {}),
+    });
+  }
+
+  const normalizedIncomingDialogues: DirectorDialogueMemory[] = [];
+  for (const rawDialogue of patch.dialogues ?? []) {
+    const line = trimText(rawDialogue?.line);
+    if (!line) {
+      throw new AgentToolError("INVALID_INPUT", "dialogues.line 不能为空。");
+    }
+    const shotLabel = trimText(rawDialogue.shotLabel);
+    const speaker = trimText(rawDialogue.speaker);
+    normalizedIncomingDialogues.push({
+      ...(shotLabel ? { shotLabel } : {}),
+      ...(speaker ? { speaker } : {}),
+      line,
+    });
+  }
+
+  const normalizedIncomingShots: DirectorShotNote[] = [];
+  for (const rawShot of patch.shots ?? []) {
+    const label = trimText(rawShot?.label);
+    if (!label) {
+      throw new AgentToolError("INVALID_INPUT", "shots.label 不能为空。");
+    }
+    if (!isPositiveFiniteNumber(rawShot.durationSeconds)) {
+      throw new AgentToolError("INVALID_INPUT", `镜头「${label}」的 durationSeconds 必须是大于 0 的有限数字。`);
+    }
+    if (!VALID_SHOT_SOURCE_KINDS.has(rawShot.sourceKind)) {
+      throw new AgentToolError("INVALID_INPUT", `镜头「${label}」的 sourceKind 不合法。`);
+    }
+    const notes = trimText(rawShot.notes);
+    normalizedIncomingShots.push({
+      label,
+      durationSeconds: rawShot.durationSeconds,
+      sourceKind: rawShot.sourceKind,
+      ...(notes ? { notes } : {}),
+    });
+  }
+
+  const normalizedIncomingConstraints: string[] = [];
+  for (const rawConstraint of patch.constraints ?? []) {
+    const trimmed = trimText(rawConstraint);
+    if (!trimmed) {
+      throw new AgentToolError("INVALID_INPUT", "constraints 不能包含空白条目。");
+    }
+    normalizedIncomingConstraints.push(trimmed);
+  }
 
   const cleanedUserText = readUserMessageText(db, scope.ownerId, sourceMessageId);
   const userExplicitlyApprovedSample = cleanedUserText !== null
@@ -269,27 +481,24 @@ export function upsertWorkDirectorMemory(
   const userExplicitlyWaivedSample = cleanedUserText !== null
     && (EXPLICIT_SKIP_SAMPLE_WAIVER.test(cleanedUserText) || EXPLICIT_DROP_IMAGE_WAIVER.test(cleanedUserText));
 
-  // 安全防线：不允许通过 replace 静默清空未获认可的样片风险记录，也不允许在无真实成功小样+用户明确认可时自报 approved/sample_ready。
-  if (mode === "replace" && existing) {
-    const incomingKeys = new Set((patch.referenceSamples ?? []).map(r => clamp(r.referenceKey, 120)));
-    const droppedUnapproved = existing.memory.referenceSamples.filter(
-      prior => prior.status !== "approved" && !incomingKeys.has(prior.referenceKey),
-    );
-    if (droppedUnapproved.length > 0 && !userExplicitlyWaivedSample) {
-      throw new AgentToolError(
-        "AUTHORIZATION_REQUIRED",
-        "不能通过 replace 抹去尚未获用户认可的参考图小样风险记录；请先完成小样并由用户明确认可，或改用 merge 模式仅更新其他记忆字段。",
-      );
-    }
-  }
-
   const validatedIncomingSamples: DirectorReferenceSample[] = [];
   for (const rawSample of patch.referenceSamples ?? []) {
-    const key = clamp(rawSample.referenceKey, 120);
-    if (!key) continue;
+    const key = trimText(rawSample?.referenceKey);
+    if (!key || key.length > MAX_REFERENCE_KEY_LENGTH) {
+      throw new AgentToolError("INVALID_INPUT", `referenceSamples.referenceKey 必须为 1–${MAX_REFERENCE_KEY_LENGTH} 字符的合法关联键。`);
+    }
+    if (!VALID_SAMPLE_STATUSES.has(rawSample.status)) {
+      throw new AgentToolError("INVALID_INPUT", "referenceSamples.status 仅支持 pending_sample、sample_ready 或 approved。");
+    }
+    const riskNote = trimText(rawSample.riskNote);
+    if (!riskNote) {
+      throw new AgentToolError("INVALID_INPUT", "referenceSamples.riskNote 不能为空。");
+    }
+    const validatedProposalId = validateNullableId(rawSample.sampleProposalId, "referenceSamples.sampleProposalId");
+    const validatedRunId = validateNullableId(rawSample.sampleRunId, "referenceSamples.sampleRunId");
     const prior = priorSamplesByKey.get(key);
-    const effectiveProposalId = rawSample.sampleProposalId ?? prior?.sampleProposalId ?? null;
-    const effectiveRunId = rawSample.sampleRunId ?? prior?.sampleRunId ?? null;
+    const effectiveProposalId = validatedProposalId ?? prior?.sampleProposalId ?? null;
+    const effectiveRunId = validatedRunId ?? prior?.sampleRunId ?? null;
 
     if (rawSample.status === "approved") {
       const alreadyApproved = prior?.status === "approved";
@@ -318,48 +527,62 @@ export function upsertWorkDirectorMemory(
 
     validatedIncomingSamples.push({
       ...prior,
-      ...rawSample,
       referenceKey: key,
+      riskNote,
       sampleProposalId: effectiveProposalId,
       sampleRunId: effectiveRunId,
+      status: rawSample.status,
     });
+  }
+
+  // 安全防线：不允许通过 replace 静默清空未获认可的样片风险记录，也不允许在无真实成功小样+用户明确认可时自报 approved/sample_ready。
+  if (mode === "replace" && existing) {
+    const incomingKeys = new Set(validatedIncomingSamples.map(r => r.referenceKey));
+    const droppedUnapproved = existing.memory.referenceSamples.filter(
+      prior => prior.status !== "approved" && !incomingKeys.has(prior.referenceKey),
+    );
+    if (droppedUnapproved.length > 0 && !userExplicitlyWaivedSample) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "不能通过 replace 抹去尚未获用户认可的参考图小样风险记录；请先完成小样并由用户明确认可，或改用 merge 模式仅更新其他记忆字段。",
+      );
+    }
   }
 
   let next: DirectorWorkMemory;
   if (mode === "replace" || !existing) {
     next = sanitizeMemory({
-      ...(patch.goal ? { goal: patch.goal } : {}),
-      characters: patch.characters ?? [],
-      dialogues: patch.dialogues ?? [],
-      shots: patch.shots ?? [],
-      constraints: patch.constraints ?? [],
+      ...(normalizedGoalPatch ? { goal: normalizedGoalPatch } : {}),
+      characters: normalizedIncomingChars,
+      dialogues: normalizedIncomingDialogues,
+      shots: normalizedIncomingShots,
+      constraints: normalizedIncomingConstraints,
       referenceSamples: validatedIncomingSamples,
       lastSourceMessageId: sourceMessageId ?? existing?.memory.lastSourceMessageId ?? null,
     });
   } else {
     const base = existing.memory;
     const charsByName = new Map(base.characters.map(c => [c.name, c]));
-    for (const c of patch.characters ?? []) charsByName.set(clamp(c.name, 60), c);
+    for (const c of normalizedIncomingChars) charsByName.set(c.name, c);
     const dialogues = [...base.dialogues];
-    for (const d of patch.dialogues ?? []) {
-      const idx = dialogues.findIndex(item => (d.shotLabel && item.shotLabel === d.shotLabel && item.line === d.line)
-        || (!d.shotLabel && !item.shotLabel && item.line === d.line));
+    for (const d of normalizedIncomingDialogues) {
+      const idx = dialogues.findIndex(item => (item.shotLabel ?? "") === (d.shotLabel ?? "") && item.line === d.line);
       if (idx >= 0) dialogues[idx] = d;
       else dialogues.push(d);
     }
     const shotsByLabel = new Map(base.shots.map(s => [s.label, s]));
-    for (const s of patch.shots ?? []) shotsByLabel.set(clamp(s.label, 120), s);
+    for (const s of normalizedIncomingShots) shotsByLabel.set(s.label, s);
     const samplesByKey = new Map(base.referenceSamples.map(r => [r.referenceKey, r]));
     for (const r of validatedIncomingSamples) {
       samplesByKey.set(r.referenceKey, r);
     }
-    const mergedGoal = patch.goal ? { ...(base.goal ?? {}), ...patch.goal } : base.goal;
+    const mergedGoal = normalizedGoalPatch ? { ...(base.goal ?? {}), ...normalizedGoalPatch } : base.goal;
     next = sanitizeMemory({
       ...(mergedGoal ? { goal: mergedGoal } : {}),
       characters: [...charsByName.values()],
       dialogues,
       shots: [...shotsByLabel.values()],
-      constraints: [...base.constraints, ...(patch.constraints ?? [])],
+      constraints: [...base.constraints, ...normalizedIncomingConstraints],
       referenceSamples: [...samplesByKey.values()],
       lastSourceMessageId: sourceMessageId ?? base.lastSourceMessageId ?? null,
     });
@@ -406,9 +629,14 @@ export function readWorkDirectorView(
   conversationId: string,
   workId: string,
   enabledFreeKinds: readonly string[] = [],
+  options?: { proactiveMemoryBudgetChars?: number },
 ): DirectorWorkView {
   const stored = readWorkDirectorMemoryRow(db, ownerId, conversationId, workId);
-  const memory = stored?.memory ?? emptyMemory();
+  const fullMemory = stored?.memory ?? emptyMemory();
+  const projectedMemory = options?.proactiveMemoryBudgetChars
+    ? projectMemoryForProactiveContext(fullMemory, options.proactiveMemoryBudgetChars)
+    : { memory: fullMemory, memoryOmitted: undefined };
+  const memory = projectedMemory.memory;
   const confirmations = readWorkConfirmations(db, ownerId, conversationId, workId);
 
   // 1) 最新 1 版成片与使用索引（单次 SQL，不扫 24 版历史）；2) 统一收集当前作品素材与去重统计（与 read_run 共用）。
@@ -509,13 +737,16 @@ export function readWorkDirectorView(
     .filter((k): k is string => Boolean(k));
 
   const readyVideoMs = collected.rawVideoMs > 0 ? collected.rawVideoMs : collected.latestRenderedVideoMs;
-  const targetDurationSeconds = memory.goal?.targetDurationSeconds ?? null;
+  const targetDurationSeconds = fullMemory.goal?.targetDurationSeconds ?? null;
   // 分层预算截断：保护原片/候选与最新成片，确保 20+ 素材与多次渲染不会挤走原片。
   const shownReadySources = capWorkReadySources(collected.readySources, 24);
   const omittedReadySources = Math.max(0, collected.readySources.length - shownReadySources.length);
   const editableVersions = cutProjection.latestEditableVersion ? [cutProjection.latestEditableVersion] : [];
   const omittedEditableVersions = Math.max(0, cutProjection.totalEditableVersions - editableVersions.length);
   const shownRuns = Math.min(totalRuns, Math.max(authorizations.length, editableVersions.length));
+  const restoreHint = projectedMemory.memoryOmitted
+    ? "创作记忆超出当前模型窗口的主动注入比例预算，已按整项明示省略部分记忆段（数据库已完整保存）；需要完整创作记忆请调用 read_work 取回全文。更早运行、旧版本、完整账务或历史备选可按需用 list_production / read_run / read_artifact / list_library_assets 恢复。"
+    : "此处仅展示当前作品精简去重摘要与最新成片；更早运行、旧版本、完整账务或历史备选可按需用 list_production / read_run / read_artifact / list_library_assets 恢复。";
 
   return {
     workId,
@@ -547,7 +778,8 @@ export function readWorkDirectorView(
       deduplicatedAlternatives: collected.deduplicatedAlternatives,
       totalEditableVersions: cutProjection.totalEditableVersions,
       omittedEditableVersions,
-      restoreHint: "此处仅展示当前作品精简去重摘要与最新成片；更早运行、旧版本、完整账务或历史备选可按需用 list_production / read_run / read_artifact / list_library_assets 恢复。",
+      ...(projectedMemory.memoryOmitted ? { memoryOmitted: projectedMemory.memoryOmitted } : {}),
+      restoreHint,
     },
   };
 }
@@ -558,9 +790,12 @@ export function readDirectorContextForTurn(
   conversationId: string,
   editingWorkId: string | null,
   enabledFreeKinds: readonly string[] = [],
+  contextWindow?: number,
 ): { activeWork: DirectorWorkView } | null {
   if (!editingWorkId) return null;
-  const view = readWorkDirectorView(db, ownerId, conversationId, editingWorkId, enabledFreeKinds);
+  const view = readWorkDirectorView(db, ownerId, conversationId, editingWorkId, enabledFreeKinds, {
+    proactiveMemoryBudgetChars: proactiveMemoryBudgetChars(contextWindow),
+  });
   if (
     view.revision === 0
     && view.sourceProgress.readySources.length === 0

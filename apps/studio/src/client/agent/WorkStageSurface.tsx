@@ -87,6 +87,7 @@ export interface WorkStageSurfaceProps {
   materialAdoptDisabled: boolean;
   reviewBusyKeys: string[];
   reviewRequests: Record<string, "queued" | "running">;
+  workRequests?: Readonly<Record<string, "queued" | "running">> | undefined;
   feedback: FeedbackDrafts;
   feedbackOpen: boolean;
   onToggleFeedbackOpen: () => void;
@@ -145,7 +146,7 @@ export function WorkStageSurface({
   viewingOldRevision, previewReadOnly, unresolvedVideo, lockedArtifacts, openBatchId, selectedWorkId, lastSelectedWorkId,
   reviewNavigation, reviewBuffers, revisionCache, referenceErrors, unreadArtifactIds, proposalsOpen, onProposalsOpenChange,
   budgetRemaining, mediaPoolModels, accepting, rebindingIds, canSend, isSimulated, materialAdoptDisabled, reviewBusyKeys,
-  reviewRequests, feedback, feedbackOpen, onToggleFeedbackOpen, feedbackDraft, feedbackSaved, savingFeedback,
+  reviewRequests, workRequests = {}, feedback, feedbackOpen, onToggleFeedbackOpen, feedbackDraft, feedbackSaved, savingFeedback,
   onUpdateFeedback, onSaveFeedback, onOpenRun, onCloseRun, onRetryRunRead, onRetryRevisionRead, onCancelRun, onOpenArtifact,
   onLoadMoreOutputs, onLoadMoreWorks, onBackToWork, onDiscussArtifact, onApproveStandalone, onPrepareSimulatedProposal,
   onCloseBatch, onAdoptMaterial, onShowChat, onSelectWork, onOpenReview, onCacheRevision, onBindStageTarget,
@@ -341,8 +342,16 @@ export function WorkStageSurface({
         onConfirmReview={onConfirmReview}
         onContinueReview={onContinueReview}
         onAdoptPreview={onAdoptPreview}
-        reviewBusyKeys={reviewBusyKeys} reviewRequests={reviewRequests} canContinueText={canSend}
-        queueHint={activeRequestId ? activeWork ? `「${activeWork.title}」正在处理` : "当前请求正在处理" : undefined}
+        reviewBusyKeys={reviewBusyKeys} reviewRequests={reviewRequests} workRequests={workRequests} canContinueText={canSend}
+        queueHint={activeRequestId && activeWorkId !== (selectedWorkId ?? lastSelectedWorkId)
+          ? (activeWork ? `「${activeWork.title}」正在处理` : "当前请求正在处理")
+          : undefined}
+        onOpenProposals={proposals.length ? () => {
+          onProposalsOpenChange(true);
+          requestAnimationFrame(() => {
+            document.querySelector<HTMLElement>(".agent-proposals-list")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+          });
+        } : undefined}
         onOpenRun={onOpenRun}
         onEnsureRun={onEnsureRun} onOpenArtifact={onOpenArtifact} referenceErrors={referenceErrors}
         feedback={feedback}

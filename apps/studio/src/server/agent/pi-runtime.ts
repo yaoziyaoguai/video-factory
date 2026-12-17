@@ -204,7 +204,7 @@ export class PiRuntimeHost {
     const current = session.model;
     if (!current || current.provider !== model.provider || current.id !== model.id) await session.setModel(model, { persist: false });
     session.setThinkingLevel(thinkingLevel, { persist: false });
-    session.settingsManager.applyOverrides({ compaction: this.compactionSettings(model.contextWindow) });
+    session.settingsManager.applyOverrides({ compaction: this.compactionSettings(model.contextWindow, model.maxTokens) });
   }
 
   private resourceLoaderFor(cwd: string, currentContext: () => string | null, turnHooks?: PiTurnDiagnosticHooks): DefaultResourceLoader {
@@ -339,21 +339,21 @@ export class PiRuntimeHost {
     return this.options.fauxContextWindow ?? 64_000;
   }
 
-  private compactionSettings(capacity: number) {
-    // 线上整理后仍有约 68k 的工具、业务帧和近期内容；留出续轮余量，避免立即再次摘要。
-    // 大窗口在 96k 整理，仍早于十几万历史反复重放；小窗口保留原比例。
-    // 由 Pi 原生摘要追加记录，作品事实仍从数据库注入，不删历史或降低模型档位。
-    const reserveTokens = Math.max(Math.min(16_384, Math.floor(capacity / 4)), capacity - 96_000);
+  private compactionSettings(capacity: number, maxOutputTokens = 0) {
+    // 按冻结模型真实输入窗口与最大输出预留安全余量（兼顾工具与续轮开销），不再对大窗口硬卡固定 96k 触发线；
+    // 小窗口保持 capacity/4 比例与原 keepRecentTokens 策略，显式 compaction overrides 仍优先。
+    const safeOutput = Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : 0;
+    const reserveTokens = Math.min(Math.floor(capacity / 4), Math.max(32_768, safeOutput + 16_384));
     const keepRecentTokens = Math.min(12_000, Math.floor(capacity / 4));
     return { enabled: true as const, reserveTokens, keepRecentTokens, ...this.options.compaction };
   }
 
-  private settingsManager(capacity: number): SettingsManager {
+  private settingsManager(capacity: number, maxOutputTokens = 0): SettingsManager {
     return SettingsManager.inMemory({
       // 线上长会话首响应曾触发 45s SDK 截止；允许整理/首响应完成，仍可随时停止且不盲目重发。
       retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0, timeoutMs: 120_000 } },
       // 保留 SDK 原生压缩与恢复；测试只调整窗口和预留量，不替换调度。
-      compaction: this.compactionSettings(capacity),
+      compaction: this.compactionSettings(capacity, maxOutputTokens),
       cacheWarming: "off",
     });
   }
@@ -386,7 +386,7 @@ export class PiRuntimeHost {
     }
     const resourceLoader = this.resourceLoaderFor(workspaceDir, currentContext, turnHooks);
     await resourceLoader.reload();
-    const settingsManager = this.settingsManager(selection.model.contextWindow);
+    const settingsManager = this.settingsManager(selection.model.contextWindow, selection.model.maxTokens);
     const rawNativeTools = this.options.creativeRunner?.tools(currentCreativeContext) ?? [];
     const nativeTools = turnHooks?.wrapTool ? rawNativeTools.map(tool => turnHooks.wrapTool!(tool)) : rawNativeTools;
     const { session } = await createAgentSession({

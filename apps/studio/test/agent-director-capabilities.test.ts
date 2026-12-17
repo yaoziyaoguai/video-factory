@@ -11,7 +11,14 @@ import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assem
 import { RealMediaGateway } from "../src/server/agent/ark-media.js";
 import { getArtifactRow, insertRevision } from "../src/server/agent/artifact-store.js";
 import { nextSeq } from "../src/server/agent/conversation-store.js";
-import { readWorkDirectorView, resolveRequestedVideoProviders } from "../src/server/agent/director/work-memory.js";
+import {
+  proactiveMemoryBudgetChars,
+  readDirectorContextForTurn,
+  readWorkDirectorMemoryRow,
+  readWorkDirectorView,
+  resolveRequestedVideoProviders,
+  upsertWorkDirectorMemory,
+} from "../src/server/agent/director/work-memory.js";
 import {
   FlowMediaPort,
   flowQuoteInputDigest,
@@ -1817,4 +1824,330 @@ test("视频渠道识别与锁渠：裸词 water/traffic/cash flow、诺亚方�
   assert.match(colloquialFlowLocked.text, /Google Flow.*不能暗自改换/);
   const colloquialFlowOk = await trySingleVideo("今儿就Flow吧", flowModel, "山谷晨雾航拍。");
   assert.equal(colloquialFlowOk.ok, true, colloquialFlowOk.text);
+});
+
+// —— 9. 创作记忆撤销人工文本/条数/120秒封顶：同前缀、亚秒与超长时长、merge/replace、审批与超量明示省略 + read_work 全文 ——
+
+test("update_work_memory 撤销人工文本/条数/120秒整数封顶：长备注、同前缀、亚秒与超120秒在 merge/replace 全量持久", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-mem-nolimit-"));
+  let nowMs = Date.parse("2026-12-17T11:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  const runtime = await openCapabilityRuntime(dir, clock);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "创作记忆无人工上限" }).conversation;
+
+  const longAudioPref = `保留全片原声并同步自然环境底噪与轻柔配乐铺底，细节要求：${"音色清澈不压人声、转场自然过渡。".repeat(12)}`;
+  const longGoalNotes = `全片创作目标说明：${"镜头衔接平滑、光线统一、人物朝向与景别连续。".repeat(22)}`;
+  assert.ok(longAudioPref.length > 120 && longGoalNotes.length > 300);
+
+  const charPrefix = "核心人物设定统一长前缀".repeat(7); // > 60 字
+  const shotPrefix = "分镜序列统一场景长前缀".repeat(12); // > 120 字
+  const constraintPrefix = "跨镜创作约束统一长前缀".repeat(16); // > 160 字
+  const dialoguePrefix = "标准完整口播稿统一长前缀".repeat(36); // > 400 字
+  assert.ok(charPrefix.length > 60 && shotPrefix.length > 120 && constraintPrefix.length > 160 && dialoguePrefix.length > 400);
+
+  const shot7Notes = `第8镜详细调度与连续性备注：${"核对人物朝向、随身配件位置、景别比例及字幕角标样式，避免可见文字反字。".repeat(10)}`;
+  assert.ok(shot7Notes.length > 300);
+
+  let workId = "";
+  let firstSaveOk = false;
+  let mergeSaveOk = false;
+  let replaceSaveOk = false;
+
+  // 1) 首轮写入超过原全部文本与条数上限（含 shots[7].notes > 160、亚秒 0.5/2.75、>120s 150.5/240）
+  const longWardrobe = `固定服装细节-${"浅灰西装外套配深蓝内搭与银色徽章。".repeat(13)}`;
+  const longAppearance = `固定外观细节-${"利落中长发、自然淡妆、平视镜头。".repeat(14)}`;
+  const longRiskNote = `参考图一致性风险说明-${"复杂衣领纹理与侧面轮廓须先小样验证。".repeat(13)}`;
+  assert.ok(longWardrobe.length > 200 && longAppearance.length > 200 && longRiskNote.length > 200);
+  const initialChars = Array.from({ length: 13 }, (_, i) => ({
+    name: i === 0 ? `${charPrefix}-甲` : `角色-${i + 1}`,
+    wardrobe: i === 0 ? longWardrobe : `固定服装-${i + 1}`,
+    ...(i === 0 ? { appearance: longAppearance } : {}),
+  }));
+  const initialDialogues = Array.from({ length: 25 }, (_, i) => ({
+    shotLabel: i === 0 ? `${charPrefix}-镜甲` : `分镜-${i + 1}`,
+    speaker: i === 0 ? `${charPrefix}-讲述者` : `讲述者-${i + 1}`,
+    line: i === 0 ? `${dialoguePrefix}-结尾甲` : `第${i + 1}句台词。`,
+  }));
+  const initialShots = Array.from({ length: 26 }, (_, i) => ({
+    label: i === 0 ? `${shotPrefix}-镜甲` : `镜次-${i + 1}`,
+    durationSeconds: i === 0 ? 0.5 : i === 1 ? 2.75 : i === 2 ? 150.5 : i === 3 ? 240 : 4 + (i % 5) * 0.25,
+    sourceKind: (i % 4 === 0 ? "existing" : i % 4 === 1 ? "free_stock" : i % 4 === 2 ? "generated" : "gap") as "existing" | "free_stock" | "generated" | "gap",
+    ...(i === 7 ? { notes: shot7Notes } : { notes: `镜${i + 1}备注` }),
+  }));
+  const initialConstraints = Array.from({ length: 17 }, (_, i) =>
+    i === 0 ? `${constraintPrefix}-条款甲` : `创作约束-${i + 1}`,
+  );
+  const initialSamples = Array.from({ length: 13 }, (_, i) => ({
+    referenceKey: `ref-key-${i + 1}`,
+    riskNote: i === 0 ? longRiskNote : `样片风险-${i + 1}`,
+    status: "pending_sample" as const,
+  }));
+
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "长片创作记忆验证" })]),
+    ctx => {
+      workId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
+      return fauxAssistantMessage([fauxToolCall("update_work_memory", asJsonArgs({
+        workId,
+        goal: { targetDurationSeconds: 185.5, aspectRatio: "16:9", audioPreference: longAudioPref, notes: longGoalNotes },
+        characters: initialChars,
+        dialogues: initialDialogues,
+        shots: initialShots,
+        constraints: initialConstraints,
+        referenceSamples: initialSamples,
+      }))]);
+    },
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      firstSaveOk = !res.isError;
+      // 2) 同前缀 merge：字符名/镜次标签/约束/台词均共享超长前缀但结尾不同，不得碰撞覆盖或丢条
+      return fauxAssistantMessage([fauxToolCall("update_work_memory", asJsonArgs({
+        workId,
+        mode: "merge",
+        characters: [{ name: `${charPrefix}-乙`, wardrobe: "藏青风衣、白色衬衣" }],
+        dialogues: [{ shotLabel: `${charPrefix}-镜甲`, speaker: "讲述者乙", line: `${dialoguePrefix}-结尾乙` }],
+        shots: [{ label: `${shotPrefix}-镜乙`, durationSeconds: 0.75, sourceKind: "existing", notes: "同前缀第二镜亚秒时长" }],
+        constraints: [`${constraintPrefix}-条款乙`],
+        referenceSamples: [{ referenceKey: "ref-key-14", riskNote: `第14条样本风险-${"细节".repeat(120)}`, status: "pending_sample" }],
+      }))]);
+    },
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      mergeSaveOk = !res.isError;
+      return fauxAssistantMessage("已全量保存并合并同前缀条目。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我新建作品并记录完整长分镜记忆"));
+  await waitIdle(runtime, conv.id);
+
+  assert.equal(firstSaveOk, true, "超过原 160/200/400 字、条数和 120 秒限制的写入必须通过 Pi 工具校验");
+  assert.equal(mergeSaveOk, true, "同前缀 merge 必须成功");
+
+  const storedAfterMerge = readWorkDirectorMemoryRow(runtime.database, ownerId, conv.id, workId);
+  assert.ok(storedAfterMerge);
+  assert.equal(storedAfterMerge.memory.goal?.targetDurationSeconds, 185.5);
+  assert.equal(storedAfterMerge.memory.goal?.audioPreference, longAudioPref);
+  assert.equal(storedAfterMerge.memory.goal?.notes, longGoalNotes);
+  assert.equal(storedAfterMerge.memory.characters.length, 14, "13 + 1 同前缀角色均保留，无 12 条截断");
+  assert.ok(storedAfterMerge.memory.characters.some(c => c.name === `${charPrefix}-甲`));
+  assert.ok(storedAfterMerge.memory.characters.some(c => c.name === `${charPrefix}-乙`));
+  assert.equal(storedAfterMerge.memory.dialogues.length, 26, "25 + 1 同前缀对白均保留，无 24 条截断");
+  assert.ok(storedAfterMerge.memory.dialogues.some(d => d.line === `${dialoguePrefix}-结尾甲`));
+  assert.ok(storedAfterMerge.memory.dialogues.some(d => d.line === `${dialoguePrefix}-结尾乙`));
+  assert.equal(storedAfterMerge.memory.shots.length, 27, "26 + 1 同前缀分镜均保留，无 24 条截断");
+  assert.equal(storedAfterMerge.memory.shots[0]!.durationSeconds, 0.5, "亚秒时长原样保存");
+  assert.equal(storedAfterMerge.memory.shots[1]!.durationSeconds, 2.75, "小数时长原样保存");
+  assert.equal(storedAfterMerge.memory.shots[2]!.durationSeconds, 150.5, "超过 120 秒时长原样保存");
+  assert.equal(storedAfterMerge.memory.shots[3]!.durationSeconds, 240, "超过 120 秒整数时长原样保存");
+  assert.equal(storedAfterMerge.memory.shots[7]!.notes, shot7Notes, "shots[7].notes 原样保存不截断");
+  assert.equal(storedAfterMerge.memory.shots.at(-1)!.label, `${shotPrefix}-镜乙`);
+  assert.equal(storedAfterMerge.memory.shots.at(-1)!.durationSeconds, 0.75);
+  assert.equal(storedAfterMerge.memory.constraints.length, 18, "17 + 1 同前缀约束均保留，无 16 条截断");
+  assert.ok(storedAfterMerge.memory.constraints.includes(`${constraintPrefix}-条款甲`));
+  assert.ok(storedAfterMerge.memory.constraints.includes(`${constraintPrefix}-条款乙`));
+  assert.equal(storedAfterMerge.memory.referenceSamples.length, 14, "14 条小样风险记录均保留，无 12 条截断");
+  assert.equal(storedAfterMerge.memory.referenceSamples[0]!.riskNote, initialSamples[0]!.riskNote);
+
+  // 3) mode="replace" 保留全部未认可小样记录时，可完整替换 >24 条分镜与亚秒/超120秒目标时长
+  const replaceShots = Array.from({ length: 28 }, (_, i) => ({
+    label: `替换镜-${i + 1}`,
+    durationSeconds: i === 0 ? 0.25 : 130.5,
+    sourceKind: "existing" as const,
+    notes: i === 27 ? `替换备注-${i + 1}-${"完整说明".repeat(60)}` : `替换备注-${i + 1}`,
+  }));
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("update_work_memory", asJsonArgs({
+      workId,
+      mode: "replace",
+      goal: { targetDurationSeconds: 0.75, aspectRatio: "9:16" },
+      shots: replaceShots,
+      referenceSamples: storedAfterMerge.memory.referenceSamples,
+    }))]),
+    ctx => {
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      replaceSaveOk = !res.isError;
+      return fauxAssistantMessage("已完成 replace。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("替换分镜表为 28 镜版本"));
+  await waitIdle(runtime, conv.id);
+
+  assert.equal(replaceSaveOk, true);
+  const storedAfterReplace = readWorkDirectorMemoryRow(runtime.database, ownerId, conv.id, workId)!;
+  assert.equal(storedAfterReplace.memory.goal?.targetDurationSeconds, 0.75);
+  assert.equal(storedAfterReplace.memory.shots.length, 28);
+  assert.equal(storedAfterReplace.memory.shots[0]!.durationSeconds, 0.25);
+  assert.equal(storedAfterReplace.memory.shots[27]!.durationSeconds, 130.5);
+  assert.equal(storedAfterReplace.memory.shots[27]!.notes, replaceShots[27]!.notes);
+  assert.equal(storedAfterReplace.memory.referenceSamples.length, 14);
+});
+
+test("创作记忆常规全量主动注入、超量仅主动注入明示省略且 read_work 取回全文，并保留 ID/正时长/审批安全门禁", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-mem-proactive-"));
+  let nowMs = Date.parse("2026-12-17T11:30:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+
+  const runtime = await openCapabilityRuntime(dir, clock);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "主动注入与全文取回" }).conversation;
+
+  // 1) 常规体量但单字段超过旧 160/400 字上限 -> 主动注入全量、无 memoryOmitted
+  let workId = "";
+  const normalLongNote = `常规长备注：${"需要核对前景光线与机位衔接细节。".repeat(16)}`; // ~260 字 (>160)
+  const normalLongLine = `常规长对白：${"这里完整记录超过旧四百字限制的单句口播内容，用于核对节奏与停顿。".repeat(16)}`; // ~520 字 (>400)
+  let normalProactiveActiveWork: Record<string, unknown> | undefined;
+
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "常规与超量注入作品" })]),
+    ctx => {
+      workId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
+      return fauxAssistantMessage([fauxToolCall("update_work_memory", asJsonArgs({
+        workId,
+        goal: { targetDurationSeconds: 95.5, aspectRatio: "16:9" },
+        dialogues: [{ shotLabel: "镜1", line: normalLongLine }],
+        shots: [{ label: "镜1", durationSeconds: 3.5, sourceKind: "existing", notes: normalLongNote }],
+      }))]);
+    },
+    () => fauxAssistantMessage("已记录常规长文本记忆。"),
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("创建作品并保存常规长文本记忆"));
+  await waitIdle(runtime, conv.id);
+
+  runtime.host.faux!.setResponses([
+    ctx => {
+      const dc = parseFrameState(ctx)!.directorContext as { activeWork?: Record<string, unknown> } | undefined;
+      normalProactiveActiveWork = dc?.activeWork;
+      return fauxAssistantMessage("已收到全量记忆。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("核对当前记忆"));
+  await waitIdle(runtime, conv.id);
+
+  assert.ok(normalProactiveActiveWork);
+  const normalMem = normalProactiveActiveWork.memory as { shots: { notes?: string }[]; dialogues: { line: string }[] };
+  const normalHist = normalProactiveActiveWork.historySummary as { memoryOmitted?: unknown };
+  assert.equal(normalMem.shots[0]!.notes, normalLongNote, "常规体量主动注入保留超 160 字备注全文");
+  assert.equal(normalMem.dialogues[0]!.line, normalLongLine, "常规体量主动注入保留超 400 字对白全文");
+  assert.equal(normalHist.memoryOmitted, undefined, "常规体量不触发省略标记");
+
+  // 2) 写入超量记忆（> DIRECTOR_MEMORY_PROACTIVE_BUDGET_CHARS）：主动注入明示省略，但数据库、readWorkDirectorView 与 read_work 返回完整全文
+  const hugeTailMarker = "END_MARKER_UNTRUNCATED_DETAIL";
+  const hugeShots = Array.from({ length: 30 }, (_, i) => ({
+    label: `超量镜-${i + 1}`,
+    durationSeconds: 1.5 + i,
+    sourceKind: "existing" as const,
+    notes: `第${i + 1}镜超长细节说明-${"构图与光影衔接要点。".repeat(45)}-${hugeTailMarker}-${i + 1}`,
+  }));
+  const hugeSamples = Array.from({ length: 14 }, (_, i) => ({
+    referenceKey: `huge-ref-${i + 1}`,
+    riskNote: `第${i + 1}条样片风险-${"须核实人物服装与正面特征。".repeat(25)}`,
+    status: "pending_sample" as const,
+  }));
+  upsertWorkDirectorMemory(runtime.database, clock(), { ownerId, conversationId: conv.id }, {
+    workId,
+    mode: "replace",
+    goal: { targetDurationSeconds: 210.5, aspectRatio: "16:9", notes: `总目标超长说明-${"细节".repeat(300)}-${hugeTailMarker}` },
+    shots: hugeShots,
+    referenceSamples: hugeSamples,
+  });
+
+  const fullDirectView = readWorkDirectorView(runtime.database, ownerId, conv.id, workId);
+  assert.equal(fullDirectView.historySummary.memoryOmitted, undefined);
+  assert.equal(fullDirectView.memory.shots.length, 30);
+  assert.equal(fullDirectView.memory.shots[29]!.notes, hugeShots[29]!.notes);
+
+  // 同一 ~16k 记忆：在 64k 窗口触发整项省略，而在 272k / 1M 大窗口下完全全量注入不截短
+  const budget64k = proactiveMemoryBudgetChars(64_000);
+  const proactive64k = readDirectorContextForTurn(runtime.database, ownerId, conv.id, workId, [], 64_000);
+  assert.ok(proactive64k?.activeWork.historySummary.memoryOmitted, "64k 窗口超比例预算时主动注入须明示 memoryOmitted");
+  assert.ok(proactive64k.activeWork.historySummary.memoryOmitted.fullChars > budget64k);
+  assert.ok(proactive64k.activeWork.historySummary.memoryOmitted.shownChars <= budget64k);
+  assert.equal(proactive64k.activeWork.historySummary.memoryOmitted.budgetChars, budget64k);
+  assert.equal(proactive64k.activeWork.historySummary.memoryOmitted.omittedSections.shots, 30, "整项省略准确报告被省略的 30 条分镜");
+  assert.equal(proactive64k.activeWork.memory.shots.length, 0);
+  assert.equal(proactive64k.activeWork.historySummary.memoryOmitted.restoreTool, "read_work");
+  assert.match(proactive64k.activeWork.historySummary.restoreHint, /read_work/);
+  assert.equal(proactive64k.activeWork.memory.referenceSamples.length, 14, "主动注入省略绝不丢弃未认可小样审批条目");
+  assert.equal(proactive64k.activeWork.memory.goal?.targetDurationSeconds, 210.5);
+
+  const proactive272k = readDirectorContextForTurn(runtime.database, ownerId, conv.id, workId, [], 272_000);
+  assert.equal(proactive272k?.activeWork.historySummary.memoryOmitted, undefined, "272k 大窗口下常规超万字记忆全量注入不提前省略");
+  assert.equal(proactive272k?.activeWork.memory.shots.length, 30);
+  assert.equal(proactive272k?.activeWork.memory.shots[29]!.notes, hugeShots[29]!.notes);
+
+  const proactive1M = readDirectorContextForTurn(runtime.database, ownerId, conv.id, workId, [], 1_048_576);
+  assert.equal(proactive1M?.activeWork.historySummary.memoryOmitted, undefined, "1M 大窗口下全量注入不提前省略");
+  assert.equal(proactive1M?.activeWork.memory.shots.length, 30);
+
+  let injectedMemoryOmitted: unknown;
+  let readWorkResultText = "";
+  let badCallsErrors: string[] = [];
+  runtime.host.faux!.setResponses([
+    ctx => {
+      const dc = parseFrameState(ctx)!.directorContext as { activeWork?: { historySummary?: { memoryOmitted?: unknown } } } | undefined;
+      injectedMemoryOmitted = dc?.activeWork?.historySummary?.memoryOmitted;
+      return fauxAssistantMessage([
+        fauxToolCall("read_work", asJsonArgs({ workId })),
+        // 负例：非正时长、超长 ID / referenceKey、越权 approved、replace 丢弃第 14 条未认可小样均必须拒绝
+        fauxToolCall("update_work_memory", asJsonArgs({
+          workId, shots: [{ label: "零秒非法", durationSeconds: 0, sourceKind: "gap" }],
+        })),
+        fauxToolCall("update_work_memory", asJsonArgs({
+          workId, goal: { targetDurationSeconds: -5 },
+        })),
+        fauxToolCall("update_work_memory", asJsonArgs({
+          workId, characters: [{ name: "角色", wardrobe: "蓝外套", referenceArtifactId: "a".repeat(65) }],
+        })),
+        fauxToolCall("update_work_memory", asJsonArgs({
+          workId, referenceSamples: [{ referenceKey: "k".repeat(121), riskNote: "超长键", status: "pending_sample" }],
+        })),
+        fauxToolCall("update_work_memory", asJsonArgs({
+          workId, referenceSamples: [{ referenceKey: "huge-ref-14", riskNote: "尝试擅自认可", status: "approved" }],
+        })),
+        fauxToolCall("update_work_memory", asJsonArgs({
+          workId, mode: "replace", shots: [{ label: "清空小样", durationSeconds: 2, sourceKind: "gap" }], referenceSamples: hugeSamples.slice(0, 13),
+        })),
+      ]);
+    },
+    ctx => {
+      const results = ctx.messages.filter(m => m.role === "toolResult").slice(-7);
+      assert.equal(results[0]!.isError, false, "read_work 取回全文必须成功");
+      readWorkResultText = (results[0]!.content[0] as { text: string }).text;
+      badCallsErrors = results.slice(1).map(r => {
+        assert.equal(r.isError, true, `${r.toolName} 非法/越权参数必须被拦截`);
+        return (r.content[0] as { text: string }).text;
+      });
+      return fauxAssistantMessage("已通过 read_work 取回完整记忆并校验安全边界。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("查看完整创作记忆"));
+  await waitIdle(runtime, conv.id);
+
+  assert.ok(injectedMemoryOmitted, "Pi 回合收到的 directorContext 应带明示省略标记");
+  const parsedReadWork = JSON.parse(readWorkResultText) as {
+    directorMemory?: { revision: number; memory: { goal?: { notes?: string | null }; shots: { notes?: string }[]; referenceSamples: { referenceKey: string }[] } };
+  };
+  assert.ok(parsedReadWork.directorMemory, "read_work 必须返回完整 directorMemory");
+  assert.equal(parsedReadWork.directorMemory.memory.shots.length, 30, "read_work 不丢任何分镜条目");
+  assert.equal(parsedReadWork.directorMemory.memory.shots[29]!.notes, hugeShots[29]!.notes, "read_work 完整取回尾部超长备注");
+  assert.ok(parsedReadWork.directorMemory.memory.goal?.notes?.endsWith(hugeTailMarker), "read_work 完整取回目标长说明");
+  assert.equal(parsedReadWork.directorMemory.memory.referenceSamples.length, 14);
+  assert.equal(badCallsErrors.length, 6);
+  assert.match(badCallsErrors[4]!, /approved|明确认可/);
+  assert.match(badCallsErrors[5]!, /replace|小样/);
+
+  // 3) 直接调用 upsertWorkDirectorMemory 也拒绝 NaN / Infinity / 0 / 超长关联键 / 空白 riskNote，不静默丢弃、截断或填充占位
+  for (const invalidDur of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => upsertWorkDirectorMemory(runtime.database, clock(), { ownerId, conversationId: conv.id }, {
+      workId, shots: [{ label: "非法时长", durationSeconds: invalidDur, sourceKind: "gap" }],
+    }));
+  }
+  assert.throws(() => upsertWorkDirectorMemory(runtime.database, clock(), { ownerId, conversationId: conv.id }, {
+    workId, referenceSamples: [{ referenceKey: "k".repeat(121), riskNote: "超长键", status: "pending_sample" }],
+  }));
+  assert.throws(() => upsertWorkDirectorMemory(runtime.database, clock(), { ownerId, conversationId: conv.id }, {
+    workId, referenceSamples: [{ referenceKey: "valid-key", riskNote: "   ", status: "pending_sample" }],
+  }));
 });

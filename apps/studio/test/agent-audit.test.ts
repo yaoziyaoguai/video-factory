@@ -383,6 +383,254 @@ test("A-16 同因无进展重试保护：3次同因中止并给具体安全恢�
   assert.equal(freshDiag.failureCategory, "tool_loop");
 });
 
+test("A-16 Pi 执行前 schema 校验同因3次中止：去 Received arguments/私密内容、修正/异参异因/进展/新输入重置、普通工具不双计且按请求隔离", async t => {
+  const { classifyPreExecutionValidationFailure, noticeFor } = await import("../src/server/agent/executor.js");
+
+  // 1) 纯函数边界：仅匹配明确的 Validation failed for tool "..."，剥离 Received arguments 与私密字段，忽略瞬时/SIG/非校验错误
+  const val1 = classifyPreExecutionValidationFailure("read_proposal", {
+    content: [{
+      type: "text",
+      text: 'Validation failed for tool "read_proposal":\n  - proposalId: must be string\n\nReceived arguments:\n{\n  "proposalId": { "apiKey": "sk-val-unit-secret-111" },\n  "commandId": "cmd-val-a"\n}',
+    }],
+  });
+  const val2 = classifyPreExecutionValidationFailure("read_proposal", {
+    content: [{
+      type: "text",
+      text: 'Validation failed for tool "read_proposal":\n  - proposalId: must be string\n\nReceived arguments:\n{\n  "proposalId": { "apiKey": "sk-val-unit-secret-222" },\n  "commandId": "cmd-val-b"\n}',
+    }],
+  });
+  const valDifferentReason = classifyPreExecutionValidationFailure("read_proposal", {
+    content: [{
+      type: "text",
+      text: 'Validation failed for tool "read_proposal":\n  - proposalId: must have required property \'proposalId\'\n\nReceived arguments:\n{}',
+    }],
+  });
+  assert.ok(val1 && val2 && valDifferentReason);
+  assert.equal(val1.code, "INVALID_INPUT");
+  assert.equal(val1.causeHash, val2.causeHash);
+  assert.notEqual(val1.causeHash, valDifferentReason.causeHash);
+  const valNotice = noticeFor("failed", "tool_loop", undefined, undefined, null, val1.context)!;
+  assert.match(valNotice, /核对制作提案/);
+  assert.match(valNotice, /调用参数不符合当前工具校验要求/);
+  assert.doesNotMatch(valNotice, /sk-val-unit-secret|Received arguments|cmd-val-/);
+
+  for (const ignored of [
+    'Validation failed for tool "other_tool":\n  - proposalId: must be string',
+    'Validation failed for tool "read_proposal":\n\nReceived arguments:\n{}',
+    'Tool read_proposal not found',
+    'Operation aborted',
+    'SIGKILL',
+    'Service unavailable: validation failed upstream',
+    'Invalid arguments for tool "read_proposal": Unexpected end of JSON input',
+    '工具参数不符合严格类型合同，不能隐式转换或删除字段。请按声明重新提供。',
+  ]) {
+    assert.equal(
+      classifyPreExecutionValidationFailure("read_proposal", { content: [{ type: "text", text: ignored }] }),
+      null,
+      `不应误计入非 Pi schema 校验错误: ${ignored}`,
+    );
+  }
+
+  const a = await fixture(t);
+
+  // 2) 真实 Pi schema 校验连续 3 次同因失败中止（跨不同动态 commandId），第 4 次不执行且无私密信息外泄
+  const idAbort = create(a, "pi validation loop abort");
+  const secretPayload = { token: "sk-live-validation-secret-999" };
+  let fourthCalled = false;
+  a.faux!.setResponses([
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: secretPayload, commandId: "cmd-pv-1" }, { id: "pv-1" })]),
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: secretPayload, commandId: "cmd-pv-2" }, { id: "pv-2" })]),
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: secretPayload, commandId: "cmd-pv-3" }, { id: "pv-3" })]),
+    () => {
+      fourthCalled = true;
+      return fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: secretPayload, commandId: "cmd-pv-4" }, { id: "pv-4" })]);
+    },
+  ]);
+  const abortedTurn = await a.service.sendMessage("local-owner", idAbort, input("触发真实 Pi 校验三次中止"));
+  await done(a, idAbort);
+  assert.equal(fourthCalled, false, "第 3 次校验失败中止后不得继续发起第 4 步模型调用");
+  assert.equal(a.service.readMessage("local-owner", abortedTurn.receipt.messageId).state, "failed");
+  const abortDiag = JSON.parse(
+    (a.database.prepare("SELECT server_json FROM turn_diagnostics WHERE request_id=?").get(abortedTurn.receipt.requestId) as { server_json: string }).server_json,
+  ) as { failureCategory: string; abortReason: string };
+  assert.equal(abortDiag.abortReason, "tool_loop");
+  assert.equal(abortDiag.failureCategory, "tool_loop");
+  const abortNotice = snap(a, idAbort).messages.items.find(
+    message => message.role === "system_notice" && message.requestId === abortedTurn.receipt.requestId,
+  );
+  assert.match(abortNotice?.text ?? "", /核对制作提案/);
+  assert.match(abortNotice?.text ?? "", /调用参数不符合当前工具校验要求/);
+  assert.doesNotMatch(abortNotice?.text ?? "", /sk-live-validation-secret-999|Received arguments|cmd-pv-/);
+  const abortSession = await a.host.openConversationSession(idAbort, "s1", undefined, [], await a.host.modelForBinding(a.service.bootstrap("local-owner").models[0]!.binding));
+  try {
+    const valResults = abortSession.session.messages.filter(
+      (message): message is Extract<(typeof abortSession.session.messages)[number], { role: "toolResult" }> =>
+        message.role === "toolResult" && message.isError,
+    );
+    assert.equal(valResults.length, 3);
+    for (const item of valResults) {
+      const text = item.content.filter((block): block is { type: "text"; text: string } => block.type === "text").map(block => block.text).join("\n");
+      assert.match(text, /^Validation failed for tool "read_proposal":/);
+    }
+  } finally { abortSession.session.dispose(); }
+
+  // 3) 校验失败 2 次后修正为合法参数 → 正常完成；且不同实质参数/不同校验原因不会误中止
+  const idRecover = create(a, "pi validation recover and varied");
+  a.faux!.setResponses([
+    fauxAssistantMessage([fauxToolCall("list_production", { kind: "bad-recover" }, { id: "rec-1" })]),
+    fauxAssistantMessage([fauxToolCall("list_production", { kind: "bad-recover" }, { id: "rec-2" })]),
+    fauxAssistantMessage([fauxToolCall("list_production", { kind: "proposals" }, { id: "rec-ok" })]),
+    fauxAssistantMessage("修正参数后已成功读取提案列表。"),
+  ]);
+  const recovered = await a.service.sendMessage("local-owner", idRecover, input("两次校验失败后修正成功"));
+  await done(a, idRecover);
+  assert.equal(a.service.readMessage("local-owner", recovered.receipt.messageId).execution?.completionReason, "finished");
+
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("list_production", {}, { id: "var-missing" }),
+      fauxToolCall("list_production", { kind: "bad-enum-a" }, { id: "var-enum-a" }),
+      fauxToolCall("list_production", { kind: "bad-enum-b" }, { id: "var-enum-b" }),
+      fauxToolCall("list_production", { kind: { wrong: "type" } }, { id: "var-type" }),
+      fauxToolCall("list_production", { kind: "bad-enum-c" }, { id: "var-enum-c" }),
+    ]),
+    fauxAssistantMessage("不同参数与校验原因均未误中止。"),
+  ]);
+  const variedVal = await a.service.sendMessage("local-owner", idRecover, input("不同校验参数与原因不误杀"));
+  await done(a, idRecover);
+  assert.equal(a.service.readMessage("local-owner", variedVal.receipt.messageId).execution?.completionReason, "finished");
+
+  // 4) 普通进入 wrapper 的工具错误不双计：2 次失败可完成，3 次相同失败才在恰好第 3 次中止
+  const idNoDouble = create(a, "no double count for wrapper tool error");
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("read_proposal", { proposalId: "prp-no-double-2" }, { id: "nd-1" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-no-double-2" }, { id: "nd-2" }),
+      fauxToolCall("start_work", { title: "   " }, { id: "nd-inv-1" }),
+      fauxToolCall("start_work", { title: "   " }, { id: "nd-inv-2" }),
+    ]),
+    fauxAssistantMessage("两次普通工具失败未被双计，正常完成。"),
+  ]);
+  const twoWrapperFails = await a.service.sendMessage("local-owner", idNoDouble, input("验证普通工具失败不双计-2次"));
+  await done(a, idNoDouble);
+  assert.equal(a.service.readMessage("local-owner", twoWrapperFails.receipt.messageId).execution?.completionReason, "finished");
+
+  let thirdWrapperCalled = false, fourthWrapperCalled = false;
+  a.faux!.setResponses([
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-no-double-3" }, { id: "nd3-1" })]),
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-no-double-3" }, { id: "nd3-2" })]),
+    () => {
+      thirdWrapperCalled = true;
+      return fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-no-double-3" }, { id: "nd3-3" })]);
+    },
+    () => {
+      fourthWrapperCalled = true;
+      return fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-no-double-3" }, { id: "nd3-4" })]);
+    },
+  ]);
+  const threeWrapperFails = await a.service.sendMessage("local-owner", idNoDouble, input("验证普通工具失败恰好第3次中止"));
+  await done(a, idNoDouble);
+  assert.equal(thirdWrapperCalled, true, "前两次进入 wrapper 的普通工具错误不得因双计提前中止");
+  assert.equal(fourthWrapperCalled, false, "恰好第 3 次同因失败后不得继续发起第 4 步");
+  assert.equal(a.service.readMessage("local-owner", threeWrapperFails.receipt.messageId).state, "failed");
+  const noDoubleSession = await a.host.openConversationSession(idNoDouble, "s1", undefined, [], await a.host.modelForBinding(a.service.bootstrap("local-owner").models[0]!.binding));
+  try {
+    const nd3Results = noDoubleSession.session.messages.filter(
+      message => message.role === "toolResult" && message.toolCallId.startsWith("nd3-"),
+    );
+    assert.equal(nd3Results.length, 3, "进入 wrapper 的普通工具错误应在恰好第 3 次（而非第 2 次）中止");
+  } finally { noDoubleSession.session.dispose(); }
+
+  // 5) 真实进展（写入进展与纯读新状态）重置校验计数，同态纯读不清零，且按 request 隔离（跨请求不累计）
+  const idReset = create(a, "pi validation progress and request isolation");
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("list_production", { kind: "bad-progress-reset" }, { id: "pr-1" }),
+      fauxToolCall("list_production", { kind: "bad-progress-reset" }, { id: "pr-2" }),
+    ]),
+    fauxAssistantMessage([fauxToolCall("start_work", { title: "写入重置校验计数作品" }, { id: "pr-write" })]),
+    fauxAssistantMessage([
+      fauxToolCall("list_production", { kind: "bad-progress-reset" }, { id: "pr-3" }),
+      fauxToolCall("list_production", { kind: "bad-progress-reset" }, { id: "pr-4" }),
+    ]),
+    fauxAssistantMessage("真实写入进展已重置校验失败计数。"),
+  ]);
+  const writeReset = await a.service.sendMessage("local-owner", idReset, input("写入进展重置 Pi 校验计数"));
+  await done(a, idReset);
+  assert.equal(a.service.readMessage("local-owner", writeReset.receipt.messageId).execution?.completionReason, "finished");
+
+  // 纯读观测到真实状态变化也重置校验计数
+  const resetWorkId = a.database.prepare("SELECT id FROM works WHERE conversation_id=? LIMIT 1").pluck().get(idReset) as string;
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("read_work", { workId: resetWorkId }, { id: "pr-obs-0" }),
+      fauxToolCall("list_production", { kind: "bad-read-reset" }, { id: "pr-obs-1" }),
+      fauxToolCall("list_production", { kind: "bad-read-reset" }, { id: "pr-obs-2" }),
+    ]),
+    () => {
+      a.database.prepare("UPDATE works SET revision = revision + 1, title = '推进后重置校验作品' WHERE id = ?").run(resetWorkId);
+      return fauxAssistantMessage([
+        fauxToolCall("read_work", { workId: resetWorkId }, { id: "pr-obs-read" }),
+      ]);
+    },
+    fauxAssistantMessage([
+      fauxToolCall("list_production", { kind: "bad-read-reset" }, { id: "pr-obs-3" }),
+      fauxToolCall("list_production", { kind: "bad-read-reset" }, { id: "pr-obs-4" }),
+    ]),
+    fauxAssistantMessage("纯读观测新状态后已重置校验计数。"),
+  ]);
+  const readReset = await a.service.sendMessage("local-owner", idReset, input("纯读新状态重置 Pi 校验计数"));
+  await done(a, idReset);
+  assert.equal(a.service.readMessage("local-owner", readReset.receipt.messageId).execution?.completionReason, "finished");
+
+  // 同会话下一个新请求再次出现 2 次相同校验失败：跨 request 独立计数不串用
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("list_production", { kind: "bad-read-reset" }, { id: "iso-1" }),
+      fauxToolCall("list_production", { kind: "bad-read-reset" }, { id: "iso-2" }),
+    ]),
+    fauxAssistantMessage("新请求独立计数正常完成。"),
+  ]);
+  const nextReq = await a.service.sendMessage("local-owner", idReset, input("验证按 request 隔离校验计数"));
+  await done(a, idReset);
+  assert.equal(a.service.readMessage("local-owner", nextReq.receipt.messageId).execution?.completionReason, "finished");
+
+  // 6) 同一请求内收到新用户输入（steer）重置 schema 校验失败计数
+  const idSteer = create(a, "pi validation steer reset");
+  const enteredStep2 = latch(), steerQueued = latch();
+  let sawSteer = false;
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("list_production", { kind: "bad-steer-reset" }, { id: "sr-v1" }),
+      fauxToolCall("list_production", { kind: "bad-steer-reset" }, { id: "sr-v2" }),
+    ]),
+    async () => {
+      enteredStep2.release();
+      await steerQueued.ready;
+      return fauxAssistantMessage("等待补充指引。");
+    },
+    ctx => {
+      sawSteer = ctx.messages.some(message => message.role === "user" && JSON.stringify(message).includes("补充新要求重置校验"));
+      return fauxAssistantMessage([
+        fauxToolCall("list_production", { kind: "bad-steer-reset" }, { id: "sr-v3" }),
+        fauxToolCall("list_production", { kind: "bad-steer-reset" }, { id: "sr-v4" }),
+      ]);
+    },
+    fauxAssistantMessage("新用户输入后校验失败计数已重置并完成。"),
+  ]);
+  try {
+    const steered = await a.service.sendMessage("local-owner", idSteer, input("初始校验失败两次后接收 steer"));
+    await enteredStep2.ready;
+    await a.service.sendMessage("local-owner", idSteer, input("补充新要求重置校验", { mode: "steer", steerRequestId: steered.receipt.requestId }));
+    steerQueued.release();
+    await done(a, idSteer);
+    assert.equal(sawSteer, true, "steer 消息应在同一请求内被 Pi 消费");
+    assert.equal(a.service.readMessage("local-owner", steered.receipt.messageId).execution?.completionReason, "finished");
+  } finally {
+    steerQueued.release();
+  }
+});
+
 test("A-16 跨步瞬时恢复上限仅约束无进展期间：有真实进展超过旧累计门槛可完成且无重复写入，同态重复读与失败交织仍有界", async t => {
   // maxRetries=1 => 无进展跨步恢复兜底上限为 maxRetries + 3 = 4
   const a = await fixture(t, { transientRetry: { maxRetries: 1, delaysMs: [5] } });

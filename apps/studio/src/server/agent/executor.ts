@@ -132,6 +132,8 @@ const PURE_READ_TOOL_NAMES = new Set<string>([
 
 const NATIVE_CREATIVE_TOOL_NAMES = new Set<string>(CREATIVE_TOOL_NAMES);
 const NATIVE_TRANSIENT_ERROR_RE = /创作宿主返回了不完整的结果|^\s*aborted\s*$|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|timed?\s*out/i;
+const PI_VALIDATION_FAILED_PREFIX_RE = /^Validation failed for tool "([^"]+)":\s*/;
+const PI_VALIDATION_RECEIVED_ARGS_RE = /(?:^|\r?\n)\s*Received arguments:[\s\S]*$/i;
 
 export interface ToolLoopAbortContext {
   toolLabel: string;
@@ -139,9 +141,17 @@ export interface ToolLoopAbortContext {
   recoveryHint: string;
 }
 
+interface PendingPreValidationCall {
+  toolName: string;
+  argsHash: string;
+  sourceMessageId: string;
+}
+
 interface ToolRetryGuardState {
   failureCounts: Map<string, number>;
   lastReadResultDigests: Map<string, string>;
+  /** 仅记录尚未进入 wrapGuardedTool 的工具调用去动态参数哈希；进入 wrapper 或结束时立即删除，避免双重计数。 */
+  pendingValidationCalls: Map<string, PendingPreValidationCall>;
   lastSourceMessageId: string;
   abortContext: ToolLoopAbortContext | null;
   /** 本回合已观测到的真实进展序号（实质写入、首次不同参数纯读、或纯读观测到状态变化时递增），仅用于重置无进展期间的跨步恢复预算。 */
@@ -255,10 +265,11 @@ function describeSafeToolLoopCause(toolName: string, code: AgentErrorCode, norma
   }
 }
 
-function extractToolResultErrorMessage(result: unknown): string | null {
+function extractToolResultText(result: unknown): string | null {
+  if (typeof result === "string") return result;
+  if (result instanceof Error) return result.message;
   if (!result || typeof result !== "object") return null;
-  const rec = result as { isError?: unknown; content?: unknown };
-  if (rec.isError !== true) return null;
+  const rec = result as { content?: unknown };
   if (typeof rec.content === "string") return rec.content;
   if (Array.isArray(rec.content)) {
     const text = rec.content
@@ -268,7 +279,39 @@ function extractToolResultErrorMessage(result: unknown): string | null {
       .join("\n");
     if (text) return text;
   }
-  return "tool returned error";
+  return null;
+}
+
+function extractToolResultErrorMessage(result: unknown): string | null {
+  if (!result || typeof result !== "object") return null;
+  if ((result as { isError?: unknown }).isError !== true) return null;
+  return extractToolResultText(result) ?? "tool returned error";
+}
+
+// 仅识别 Pi 在进入 tool.execute 前触发的明确 schema 校验拒绝（Validation failed for tool "..."）：
+// 剥离 Received arguments 原文与动态/私密片段后再哈希归因，其他瞬时/SIG/未知或已进入包装器的错误一律不处理。
+export function classifyPreExecutionValidationFailure(toolName: string, result: unknown): {
+  code: AgentErrorCode;
+  causeHash: string;
+  context: ToolLoopAbortContext;
+} | null {
+  const rawText = extractToolResultText(result);
+  if (!rawText) return null;
+  const trimmed = rawText.trim();
+  const prefixMatch = PI_VALIDATION_FAILED_PREFIX_RE.exec(trimmed);
+  if (!prefixMatch || prefixMatch[1] !== toolName) return null;
+  const reasonBody = trimmed.slice(prefixMatch[0].length).replace(PI_VALIDATION_RECEIVED_ARGS_RE, "");
+  const normalizedReason = reasonBody
+    .replace(/\b(?:cmd|req|tc|call|attempt)[-_][A-Za-z0-9_-]{4,}\b/gi, "<id>")
+    .replace(/\b(?:sk|pk|tok|key|token|bearer)[-_][A-Za-z0-9._-]{6,}\b/gi, "<secret>")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalizedReason) return null;
+  return {
+    code: "INVALID_INPUT",
+    causeHash: digestOf({ validation: true, tool: toolName, reason: normalizedReason }),
+    context: describeSafeToolLoopCause(toolName, "INVALID_INPUT", ""),
+  };
 }
 
 export function classifyToolFailureCause(toolName: string, error: unknown): {
@@ -452,6 +495,38 @@ export class ConversationRunner {
     }
   }
 
+  private getOrCreateToolRetryGuard(requestId: string, sourceMessageId: string): ToolRetryGuardState {
+    const existing = this.toolRetryGuards.get(requestId);
+    if (existing && existing.lastSourceMessageId === sourceMessageId) return existing;
+    const guard: ToolRetryGuardState = {
+      failureCounts: new Map(),
+      lastReadResultDigests: new Map(),
+      pendingValidationCalls: existing?.pendingValidationCalls ?? new Map(),
+      lastSourceMessageId: sourceMessageId,
+      abortContext: null,
+      recoveryProgressSeq: existing?.recoveryProgressSeq ?? 0,
+    };
+    this.toolRetryGuards.set(requestId, guard);
+    return guard;
+  }
+
+  private recordToolLoopFailure(
+    requestId: string,
+    guard: ToolRetryGuardState,
+    failureKey: string,
+    context: ToolLoopAbortContext,
+  ): boolean {
+    if (this.current?.requestId !== requestId || this.current.abortReason) return false;
+    const nextCount = (guard.failureCounts.get(failureKey) ?? 0) + 1;
+    guard.failureCounts.set(failureKey, nextCount);
+    if (nextCount >= SAME_CAUSE_RETRY_LIMIT) {
+      guard.abortContext = context;
+      this.endEarly("tool_loop");
+      return true;
+    }
+    return false;
+  }
+
   // 业务工具与原生创作工具共用同一守卫包装（各仅包装一次不重复计数）：
   // 统一记录调用计数、显式 maxToolCalls、同因三次止与跨步恢复进度；仅业务工具触发 hub.notifyCommitted。
   private wrapGuardedTool(tool: ToolDefinition, kind: "business" | "native"): ToolDefinition {
@@ -459,6 +534,11 @@ export class ConversationRunner {
       ...tool,
       execute: async (...args) => {
         const current = this.current;
+        const toolCallId = typeof args[0] === "string" ? args[0] : "";
+        // 进入包装器即已通过 Pi 执行前参数校验，立刻移除待验登记，确保后续 tool_execution_end 绝不双重计数。
+        if (current && toolCallId) {
+          this.toolRetryGuards.get(current.requestId)?.pendingValidationCalls.delete(toolCallId);
+        }
         if (!current || current.abortReason || !this.holder.current) throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合已结束。");
         const count = this.toolCallCounts.get(current.requestId) ?? 0;
         const maxToolCalls = this.options.limits?.maxToolCalls;
@@ -469,17 +549,7 @@ export class ConversationRunner {
         const sourceMessageId = this.holder.current.actionSourceMessageId;
         const substantiveArgs = stripNonSubstantiveToolArgs(args[1] ?? null);
         const pureRead = isPureReadToolCall(tool.name, args[1]);
-        let guard = this.toolRetryGuards.get(current.requestId);
-        if (!guard || guard.lastSourceMessageId !== sourceMessageId) {
-          guard = {
-            failureCounts: new Map(),
-            lastReadResultDigests: new Map(),
-            lastSourceMessageId: sourceMessageId,
-            abortContext: null,
-            recoveryProgressSeq: guard?.recoveryProgressSeq ?? 0,
-          };
-          this.toolRetryGuards.set(current.requestId, guard);
-        }
+        const guard = this.getOrCreateToolRetryGuard(current.requestId, sourceMessageId);
         const recordDeterministicFailure = (err: unknown): boolean => {
           if (this.current?.requestId !== current.requestId || this.current.abortReason) return false;
           const classified = classifyToolFailureCause(tool.name, err);
@@ -490,14 +560,7 @@ export class ConversationRunner {
             causeHash: classified.causeHash,
             source: sourceMessageId,
           });
-          const nextCount = (guard.failureCounts.get(failureKey) ?? 0) + 1;
-          guard.failureCounts.set(failureKey, nextCount);
-          if (nextCount >= SAME_CAUSE_RETRY_LIMIT) {
-            guard.abortContext = classified.context;
-            this.endEarly("tool_loop");
-            return true;
-          }
-          return false;
+          return this.recordToolLoopFailure(current.requestId, guard, failureKey, classified.context);
         };
         this.toolCallCounts.set(current.requestId, count + 1);
         try {
@@ -624,6 +687,37 @@ export class ConversationRunner {
       if (delta.type === "thinking_start") this.reportModelProgress("分析下一步");
       if (delta.type === "text_start") this.reportModelProgress("生成回复");
       if (delta.type === "toolcall_start") this.reportModelProgress("准备工具操作");
+    }
+    if (event.type === "tool_execution_start" && !current.abortReason && this.holder.current && event.toolCallId) {
+      const sourceMessageId = this.holder.current.actionSourceMessageId;
+      const guard = this.getOrCreateToolRetryGuard(requestId, sourceMessageId);
+      // 仅记录去动态参数后的哈希供执行前 schema 校验失败复用同因计数；正常进入 wrapGuardedTool 后立即删除。
+      guard.pendingValidationCalls.set(event.toolCallId, {
+        toolName: event.toolName,
+        argsHash: digestOf(stripNonSubstantiveToolArgs(event.args ?? null)),
+        sourceMessageId,
+      });
+    }
+    if (event.type === "tool_execution_end" && event.toolCallId) {
+      const existingGuard = this.toolRetryGuards.get(requestId);
+      const pending = existingGuard?.pendingValidationCalls.get(event.toolCallId);
+      if (pending) existingGuard!.pendingValidationCalls.delete(event.toolCallId);
+      if (pending && event.isError === true && !current.abortReason && this.holder.current) {
+        const sourceMessageId = this.holder.current.actionSourceMessageId;
+        if (pending.toolName === event.toolName && pending.sourceMessageId === sourceMessageId) {
+          const classified = classifyPreExecutionValidationFailure(event.toolName, event.result);
+          if (classified) {
+            const guard = this.getOrCreateToolRetryGuard(requestId, sourceMessageId);
+            const failureKey = digestOf({
+              tool: event.toolName,
+              argsHash: pending.argsHash,
+              causeHash: classified.causeHash,
+              source: sourceMessageId,
+            });
+            this.recordToolLoopFailure(requestId, guard, failureKey, classified.context);
+          }
+        }
+      }
     }
     if (!current.abortReason && (event.type === "tool_execution_start" || event.type === "tool_execution_end")) {
       if (event.type === "tool_execution_start") this.stepToolCalls += 1;
@@ -855,7 +949,7 @@ export class ConversationRunner {
     const activeContinuations = envelope.activeContinuations;
     const enabledFreeKinds = [...new Set(envelope.services.flatMap(service => service.kinds))];
     const directorContext = envelope.hasDirectorData
-      ? readTurnDirectorContext(this.options.db, request.owner_id, this.conversationId, editingWorkId, enabledFreeKinds)
+      ? readTurnDirectorContext(this.options.db, request.owner_id, this.conversationId, editingWorkId, enabledFreeKinds, this.session?.model?.contextWindow)
       : null;
     const activeCont = this.holder.current.continuation;
     const contRow = activeCont ? getContinuationForRequest(this.options.db, request.id) : undefined;
@@ -972,7 +1066,7 @@ export class ConversationRunner {
         }
         if (speechSubtitleHandoff.kind === "existing_unapproved_draft") {
           const revNo = speechSubtitleHandoff.subtitle.revisionNumber;
-          assistantText = `配音已完成，同步字幕草稿 v${revNo} 已就绪。请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${revNo}」，认可后点击「继续下一步」完成最终混剪成片。`;
+          assistantText = `配音已完成，同步字幕草稿 v${revNo} 已就绪。请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${revNo}」；如本作品还有其他待审项请先完成审阅，处理中无需重复提交，全部确认且空闲后可点「用这版字幕继续制作」或在对话中明确要求出片。`;
           outcome = "completed";
           return;
         }
@@ -1016,7 +1110,7 @@ export class ConversationRunner {
             controller.signal,
           );
           this.reportProgress("tool_completed", "识别音轨并生成字幕", speechSubtitleHandoff.workId);
-          assistantText = `配音已完成，已基于本次配音生成同步字幕草稿 v${receipt.revisionNumber}。请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${receipt.revisionNumber}」，认可后点击「继续下一步」完成最终混剪成片。`;
+          assistantText = `配音已完成，已基于本次配音生成同步字幕草稿 v${receipt.revisionNumber}。请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${receipt.revisionNumber}」；如本作品还有其他待审项请先完成审阅，处理中无需重复提交，全部确认且空闲后可点「用这版字幕继续制作」或在对话中明确要求出片。`;
           outcome = "completed";
           return;
         } catch (error) {

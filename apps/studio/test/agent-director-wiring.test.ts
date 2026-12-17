@@ -1535,6 +1535,19 @@ test("6. 生产隔离装配（creativeRunner）系统提示词替换为原生 /s
   for (const def of defs) {
     assertGeminiClean(sanitizeGeminiToolSchema(def.parameters as Record<string, unknown>), def.name);
   }
+  const editVideoDef = defs.find(def => def.name === "edit_video");
+  const feedbackDef = defs.find(def => def.name === "record_work_feedback");
+  assert.ok(editVideoDef?.description.includes("段内相对毫秒") && editVideoDef.description.includes("flipHorizontal") && editVideoDef.description.includes("全画面转码"));
+  assert.ok(feedbackDef?.description.includes("run.segments") && feedbackDef.description.includes("时间线"));
+  const directorSkill = await readFile(path.join(defaultSkillsRoot, "multi-source-director/SKILL.md"), "utf8");
+  assert.match(directorSkill, /可见文字.*商标.*反字/);
+  assert.match(directorSkill, /受授权.*相邻.*朝向.*附件.*景别/);
+  assert.match(directorSkill, /硬字幕.*角标.*样式/);
+  assert.match(directorSkill, /段内相对毫秒.*0 -> 0.*绝对时间码/);
+  assert.match(directorSkill, /音频.*直拷贝.*视频.*全画面转码/);
+  assert.match(directorSkill, /run\.segments.*时间线.*segmentId/);
+  assert.match(directorSkill, /异步.*自动唤醒.*成片已就绪.*当轮.*授权/);
+  assert.match(directorSkill, /人脸口播选段.*整句词义.*词界.*空镜衔接.*不同对白硬对口型/);
 });
 
 test("5. W0 失败关闭回归：损坏的 target/scope 元数据与审片底层损坏记录（continuity/字幕/备选/文稿）绝不静默放行或伪装无底稿且错误脱敏", { timeout: 120_000 }, async (t: TestContext) => {

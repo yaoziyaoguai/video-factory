@@ -69,7 +69,7 @@ test("首次进展写入失败如实结束请求，下一条请求仍可执行",
   assert.equal(app.service.snapshot("local-owner", id).messages.items.find(message => message.requestId === nextId && message.role === "user")?.state, "completed");
 });
 
-test("长会话在继续前由 Pi 整理历史，不等到 272k 窗口耗尽且不重写原记录", async t => {
+test("长会话临近 272k 窗口余量时在继续前由 Pi 整理历史，不等到窗口耗尽且不重写原记录", async t => {
   const { app, id, dataDir } = await fixture(t, { fauxContextWindow: 272_000 });
   const selection = await app.host.modelForBinding(app.service.bootstrap("local-owner").models[0]!.binding);
   const seed = await app.host.openConversationSession(id, "s1", undefined, [], selection);
@@ -77,7 +77,8 @@ test("长会话在继续前由 Pi 整理历史，不等到 272k 窗口耗尽且�
     seed.session.sessionManager.appendMessage({ role: "user", content: `旧讨论 ${index} ` + "历史内容 ".repeat(2000), timestamp: Date.now() });
     const answer = fauxAssistantMessage(`旧答复 ${index}`);
     answer.provider = selection.model.provider; answer.model = selection.model.id;
-    answer.usage = { ...answer.usage, input: 140_000, totalTokens: 140_000 };
+    // 272k 窗口（Faux maxTokens=4000 => reserveTokens=32768，临界 239232）：245000 尚未耗尽 272k 但已越过真实预留阈值。
+    answer.usage = { ...answer.usage, input: 245_000, totalTokens: 245_000 };
     seed.session.sessionManager.appendMessage(answer);
   }
   seed.session.dispose();
@@ -104,45 +105,91 @@ test("长会话在继续前由 Pi 整理历史，不等到 272k 窗口耗尽且�
   assert.equal(app.service.snapshot("local-owner", id).runs.items.length, 0);
 });
 
-test("大窗口整理后保留工具与业务上下文余量，不在核对续轮立刻重复整理", async t => {
-  const { app, id } = await fixture(t, { fauxContextWindow: 272_000 });
-  const selection = await app.host.modelForBinding(app.service.bootstrap("local-owner").models[0]!.binding);
-  const seed = await app.host.openConversationSession(id, "s1", undefined, [], selection);
-  for (let index = 0; index < 6; index++) {
-    seed.session.sessionManager.appendMessage({ role: "user", content: "旧讨论 ".repeat(5000), timestamp: Date.now() });
-    const answer = fauxAssistantMessage("已有讨论");
-    answer.provider = selection.model.provider; answer.model = selection.model.id;
-    answer.usage = { ...answer.usage, input: 147_000, totalTokens: 147_000 };
-    seed.session.sessionManager.appendMessage(answer);
-  }
-  seed.session.dispose();
-  // 线上整理后工具声明、业务帧和近期内容仍约 68k；这些开销不应立刻触发第二次摘要。
-  const currentFacts = "作品依据 ".repeat(14_000);
-  const { session } = await app.host.openConversationSession(id, "s1", [{ name: "inspect", label: "核对",
-    description: "只读核对", parameters: Type.Object({}),
-    execute: async () => ({ content: [{ type: "text" as const, text: "核对结果 ".repeat(6000) }], details: {} }),
-  }], ["inspect"], selection, undefined, () => currentFacts);
-  t.after(() => session.dispose());
-  let compactions = 0, answers = 0;
-  const usages: number[] = [];
-  session.subscribe(event => {
-    if (event.type === "compaction_end" && event.result) compactions++;
-    if (event.type === "message_end" && event.message.role === "assistant") usages.push(event.message.usage.totalTokens);
-  });
-  const respond: FauxResponseStep = async context => {
-    app.faux!.appendResponses([respond]);
-    if (isSummary(context)) return fauxAssistantMessage("保留已确认作品，继续核对。");
-    // 原生 SDK 会忽略时间戳不晚于摘要的旧 usage；真实模型续轮必然发生在摘要之后。
-    await sleep(5);
-    answers++;
-    return answers === 1 ? fauxAssistantMessage([fauxToolCall("inspect", {})]) : fauxAssistantMessage("核对完成。");
+test("大窗口按模型真实容量与输出余量触发整理：272k/1M 中等输入零整理，真正临界仅整理一次且续轮不重复整理", async t => {
+  const runCase = async (params: {
+    contextWindow: number;
+    seededUsages: number[];
+    expectedCompactions: number;
+    expectedReserveTokens: number;
+  }) => {
+    const { app, id } = await fixture(t, { fauxContextWindow: params.contextWindow });
+    const selection = await app.host.modelForBinding(app.service.bootstrap("local-owner").models[0]!.binding);
+    const seed = await app.host.openConversationSession(id, "s1", undefined, [], selection);
+    for (const total of params.seededUsages) {
+      seed.session.sessionManager.appendMessage({ role: "user", content: "旧讨论 ".repeat(5000), timestamp: Date.now() });
+      const answer = fauxAssistantMessage("已有讨论");
+      answer.provider = selection.model.provider; answer.model = selection.model.id;
+      answer.usage = { ...answer.usage, input: total, totalTokens: total };
+      seed.session.sessionManager.appendMessage(answer);
+    }
+    seed.session.dispose();
+    const currentFacts = "作品依据 ".repeat(14_000);
+    const { session } = await app.host.openConversationSession(id, "s1", [{ name: "inspect", label: "核对",
+      description: "只读核对", parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text" as const, text: "核对结果 ".repeat(6000) }], details: {} }),
+    }], ["inspect"], selection, undefined, () => currentFacts);
+    try {
+      const settings = session.settingsManager.getCompactionSettings();
+      assert.equal(settings.enabled, true);
+      assert.equal(settings.reserveTokens, params.expectedReserveTokens);
+      assert.equal(settings.keepRecentTokens, 12_000);
+      let compactions = 0, answers = 0;
+      const usages: number[] = [];
+      session.subscribe(event => {
+        if (event.type === "compaction_end" && event.result) compactions++;
+        if (event.type === "message_end" && event.message.role === "assistant") usages.push(event.message.usage.totalTokens);
+      });
+      const respond: FauxResponseStep = async context => {
+        app.faux!.appendResponses([respond]);
+        if (isSummary(context)) return fauxAssistantMessage("保留已确认作品，继续核对。");
+        await sleep(5);
+        answers++;
+        return answers === 1 ? fauxAssistantMessage([fauxToolCall("inspect", {})]) : fauxAssistantMessage("核对完成。");
+      };
+      app.faux!.setResponses([respond]);
+      await session.prompt("核对作品，不修改");
+      t.diagnostic(JSON.stringify({ contextWindow: params.contextWindow, seededMax: Math.max(...params.seededUsages), compactions, usages, answers }));
+      assert.equal(answers, 2, "完成真实工具续轮");
+      assert.equal(compactions, params.expectedCompactions);
+      return { usages, threshold: params.contextWindow - params.expectedReserveTokens };
+    } finally {
+      session.dispose();
+    }
   };
-  app.faux!.setResponses([respond]);
-  await session.prompt("核对作品，不修改");
-  t.diagnostic(JSON.stringify({ compactions, usages, answers }));
-  assert.ok(usages[0]! > 64_000 && usages[0]! < 96_000, "样本须覆盖真实整理后约 68k 的上下文量级");
-  assert.equal(answers, 2, "完成真实工具续轮");
-  assert.equal(compactions, 1, "只整理过大的旧历史，核对步骤后不再次付出摘要等待");
+
+  // 1) 272k 窗口（Faux maxTokens=4000 => reserveTokens=32768，临界 239232）：原 147000 属中等输入，必须零整理。
+  await runCase({
+    contextWindow: 272_000,
+    seededUsages: [147_000, 147_000, 147_000, 147_000, 147_000, 147_000],
+    expectedCompactions: 0,
+    expectedReserveTokens: 32_768,
+  });
+
+  // 2) 272k 窗口真正临界（245000 > 239232）：整理一次，续轮保留 ~68k 上下文不立刻重复整理。
+  const near272 = await runCase({
+    contextWindow: 272_000,
+    seededUsages: [245_000, 245_000, 245_000, 245_000, 245_000, 245_000],
+    expectedCompactions: 1,
+    expectedReserveTokens: 32_768,
+  });
+  assert.ok(near272.usages[0]! > 64_000 && near272.usages[0]! < near272.threshold, "272k 整理后约 68k 续轮不触发二次整理");
+
+  // 3) 1M 窗口（1048576，真实线上估算 99744 / 114191 / 120464 / 101760）：必须零整理。
+  await runCase({
+    contextWindow: 1_048_576,
+    seededUsages: [99_744, 114_191, 120_464, 101_760],
+    expectedCompactions: 0,
+    expectedReserveTokens: 32_768,
+  });
+
+  // 4) 1M 窗口真正临界（1020000 > 1015808）：仍由 Pi 原生 compaction 整理一次且续轮不重复整理。
+  const near1M = await runCase({
+    contextWindow: 1_048_576,
+    seededUsages: [1_020_000, 1_020_000, 1_020_000, 1_020_000],
+    expectedCompactions: 1,
+    expectedReserveTokens: 32_768,
+  });
+  assert.ok(near1M.usages[0]! > 64_000 && near1M.usages[0]! < near1M.threshold, "1M 整理后续轮保持在临界下且不重复整理");
 });
 
 test("PC 真实步骤进展可重连，新的答复替换前文并与最终持久文字一致", async t => {

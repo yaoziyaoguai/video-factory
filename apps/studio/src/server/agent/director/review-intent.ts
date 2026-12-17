@@ -98,17 +98,27 @@ const RATIO_AFTER_CONTEXT = new RegExp(
 const TIME_BEFORE_CONTEXT = /(?:第|在|从|到|至|请看|查看|看一下|看下|看看|看一看|读取|核对|核查|检查|排查|帮我看|审一下|对比|比较|对照|抽(?:一下)?帧?|t\s*=|@)\s*$/iu;
 const TIME_AFTER_CONTEXT = /^\s*(?:处|时|那?一?帧|的?\s*(?:画面|帧|角色|人物|镜头)|[-–—~～]|到|至)/u;
 
-// 明确时长与成片目标时长描述先剥离，避免“90秒视频”“剪成一条约90秒的横屏1080p导览”“时长90秒”误当采样时刻或模糊时间。
+// 明确时长与成片目标时长描述先剥离，避免“90秒视频”“剪成一条约90秒的横屏1080p导览”“把原来那条约90秒的导览片做完”“时长90秒”误当采样时刻或模糊时间。
+const DURATION_VALUE_SRC = String.raw`(?:\d+\s*分(?:钟)?\s*${NUM_SRC}\s*秒钟?|${NUM_SRC}\s*(?:分钟?|秒钟?|s(?![A-Za-z0-9_])))`;
+const REF_CLASSIFIER_SRC = String.raw`(?:(?:原来|原先|原本|之前|先前|上次|上回|刚才|刚刚|上面|前面)\s*(?:(?:那|这)一?|一)?|上一?|(?:这|那|该)一?)\s*[条支段个部]`;
+const COMPLETION_DELIVERY_VERB_SRC = String.raw`(?:做完|做成|完成|做好|剪完|剪成|剪好|拼完|拼成|合成|交付|导出|输出|渲染|出片|做出来|剪出来|弄完|收尾|补完|完善)`;
 const EXPLICIT_DURATION_LABEL = new RegExp(
   String.raw`(?:总?时长|总长|片长|全长|视频长度|长度)\s*(?:为|是|约|大约|大概|[:：])?\s*(?:${TIMECODE_SRC}|\d+\s*分(?:钟)?\s*${NUM_SRC}\s*秒钟?|${NUM_SRC}\s*${TIME_UNIT_SRC})(?!\s*(?:处|时|那?一?帧|的?\s*(?:画面|帧)))`,
   "giu",
 );
 const TARGET_DURATION_CLAUSE_RE = new RegExp(
-  String.raw`(?:(?:剪成|做成|剪到|裁成|裁到|合并成|合并到|拼成|拼到|合成|制作|生成|做|拍)\s*(?:一?[条段个部支])?|(?<![第在从到至看查核抽])(?:一条|一段|一个|一部|一支))\s*(?:约|大约|大概|左右)?\s*(?:\d+\s*分(?:钟)?\s*${NUM_SRC}\s*秒钟?|${NUM_SRC}\s*(?:分钟?|秒钟?|s(?![A-Za-z0-9_])))(?:\s*左右)?(?!\s*(?:处|时|那?一?帧|[-–—~～]|到|至))`,
+  String.raw`((?:剪成|做成|剪到|裁成|裁到|合并成|合并到|拼成|拼到|合成|制作|生成|做完|完成|继续(?:做|剪|制作|完成)|接着(?:做|剪|制作|完成)|做|拍)\s*(?:${REF_CLASSIFIER_SRC}|一?[条段个部支])?)\s*(?:约|大约|大概|左右)?\s*${DURATION_VALUE_SRC}(?:\s*(?:长|左右))?(?!\s*(?:处|时|那?一?帧|的?\s*(?:画面|帧|角色|人物|主角|口型|嘴型|穿帮|字幕|台词|对白|配音|音频|旁白|声音)|[-–—~～]|到|至|\bto\b))`,
   "giu",
 );
+// 同一短句前后强绑定：把/将 + 明确回指/指示量词 + 时长 + 的 + 有界短作品描述（≤16字、不含画面/帧/时间禁区）+ 明确完成/交付动词。
+// 只剥时长，不枚举体裁/片名，绝不因裸量词、仅看画或裸规格扩范围。
+const DISPOSAL_TARGET_DURATION_RE = new RegExp(
+  String.raw`((?:把|将)\s*${REF_CLASSIFIER_SRC})\s*(?:约|大约|大概)?\s*${DURATION_VALUE_SRC}(?:\s*(?:长|左右))?(\s*的\s*([^，,。！？!?;；\n]{1,16}?)\s*${COMPLETION_DELIVERY_VERB_SRC})`,
+  "giu",
+);
+const WORK_DESC_FORBIDDEN_RE = /(?:画面|帧|角色|人物|主角|口型|嘴型|穿帮|字幕|台词|对白|配音|音频|旁白|声音|处|时|第\s*\d|[-–—~～]|到|至|\bto\b|\d\s*(?:毫秒|秒钟?|分钟?|ms(?![A-Za-z0-9_])|s(?![A-Za-z0-9_])|[:：]))/iu;
 const MEDIA_DURATION_PREFIX = new RegExp(
-  String.raw`(?<!\d)(?:约|大约|大概)?\s*(?:\d+\s*分(?:钟)?\s*${NUM_SRC}\s*秒钟?|${NUM_SRC}\s*(?:分钟?|秒钟?|s(?![A-Za-z0-9_])))\s*(?:长|左右)?\s*(?:的\s*)?(?:(?:横屏|竖屏|方屏|高清|1080p|720p|4k|无声|原声|完整|整条|测试|参考|粗剪|混剪|合成|新|旧)\s*)*(${MEDIA_NOUN_SRC})`,
+  String.raw`(?<!\d)(?:约|大约|大概)?\s*${DURATION_VALUE_SRC}\s*(?:长|左右)?\s*(?:的\s*)?(?:(?:横屏|竖屏|方屏|高清|1080p|720p|4k|无声|原声|完整|整条|测试|参考|粗剪|混剪|合成|新|旧)\s*)*(${MEDIA_NOUN_SRC})`,
   "giu",
 );
 const NON_DURATION_BEFORE = /(?:第|在|从|到|至|前|后|最后|开头|结尾|开始|结束|每隔?|[-–—~～])\s*$/u;
@@ -506,7 +516,11 @@ export function assessMediaReadIntent(text: string, format: "video" | "subtitles
       return " ";
     })
     .replace(EXPLICIT_DURATION_LABEL, " ")
-    .replace(TARGET_DURATION_CLAUSE_RE, " ")
+    .replace(TARGET_DURATION_CLAUSE_RE, (_match, prefix: string) => `${prefix} `)
+    .replace(DISPOSAL_TARGET_DURATION_RE, (match, lead: string, tail: string, desc: string) => {
+      if (WORK_DESC_FORBIDDEN_RE.test(desc)) return match;
+      return `${lead}${tail}`;
+    })
     .replace(MEDIA_DURATION_PREFIX, (match, mediaNoun: string, offset: number, full: string) => {
       const before = full.slice(Math.max(0, offset - 12), offset);
       if (NON_DURATION_BEFORE.test(before)) return match;
