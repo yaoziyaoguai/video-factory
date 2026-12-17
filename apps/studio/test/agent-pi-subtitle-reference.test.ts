@@ -134,14 +134,20 @@ describe("可信消息来源与 create_subtitles 工具返回 JSON / 按钮指�
         target: null, actionSourceMessageId: "msg-live",
       },
     };
-    const createSubtitlesTool = buildAgentTools(holder, stubTools).find(t => t.name === "create_subtitles")!;
+    const builtTools = buildAgentTools(holder, stubTools);
+    const createSubtitlesTool = builtTools.find(t => t.name === "create_subtitles")!;
+    const deliverTool = builtTools.find(t => t.name === "deliver_artifacts")!;
     const props = (createSubtitlesTool.parameters as { properties?: Record<string, unknown> }).properties ?? {};
     assert.ok(!("subtitleReference" in props), "不开放模型自由文本入参");
+    assert.match(createSubtitlesTool.description, /以工作台当前审阅状态为准/);
     assert.match(createSubtitlesTool.description, /校对字幕.*认可 vN/);
+    assert.match(createSubtitlesTool.description, /不要点名旧版或催促重复认可/);
+    assert.match(createSubtitlesTool.description, /勿用 deliver_artifacts 替代校对字幕/);
     assert.match(createSubtitlesTool.description, /用这版字幕继续制作.*对话中明确要求出片/);
     assert.match(createSubtitlesTool.description, /无需重复提交/);
     assert.match(createSubtitlesTool.description, /勿编造「确认并继续」/);
     assert.doesNotMatch(createSubtitlesTool.description, /继续下一步/);
+    assert.match(deliverTool.description, /勿用本工具替代校对字幕/);
 
     const out = await createSubtitlesTool.execute(
       "tc-1",
@@ -156,7 +162,9 @@ describe("可信消息来源与 create_subtitles 工具返回 JSON / 按钮指�
     assert.deepEqual(parsed.artifact, fakeReceipt.artifact);
     assert.equal(parsed.revisionNumber, 1);
     assert.equal(parsed.workId, "work-1");
-    assert.match(parsed.nextStep ?? "", /校对字幕.*认可 v1.*认可 vN/);
+    assert.match(parsed.nextStep ?? "", /以工作台当前字幕审阅状态为准/);
+    assert.match(parsed.nextStep ?? "", /校对字幕.*若仍为刚生成的未认可版才点「认可 v1」，已保存新版时只认对应的「认可 vN」/);
+    assert.match(parsed.nextStep ?? "", /已认可则按当前工作台状态为准.*不要点名旧版或催促重复认可.*勿用 deliver_artifacts 替代校对字幕/);
     assert.match(parsed.nextStep ?? "", /待审项.*无需重复提交/);
     assert.match(parsed.nextStep ?? "", /用这版字幕继续制作.*对话中明确要求出片/);
     assert.match(parsed.nextStep ?? "", /不保证总有按钮.*勿编造「确认并继续」/);

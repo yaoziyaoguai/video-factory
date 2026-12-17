@@ -980,6 +980,7 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
 .agent-root .agent-delivery-open:focus-visible { outline-offset: -2px; }
 .agent-delivery-title { min-width: 0; display: flex; gap: 6px; align-items: center; }
 .agent-delivery-title strong {
+  min-width: 0;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--frame-ink);
@@ -994,6 +995,27 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
   font-variant-numeric: tabular-nums;
 }
 .agent-delivery-title > span { margin-left: 0; }
+.agent-video-slot-tag,
+.agent-delivery-title .agent-video-slot-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--frame-line-strong);
+  background: var(--frame-soft);
+  color: var(--frame-ink);
+  font: 650 11px/1.35 var(--font-mono);
+  letter-spacing: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.agent-review-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .agent-delivery-title svg { width: 15px; height: 15px; color: var(--frame-muted); }
 .agent-delivery-excerpt, .agent-item-duration {
   margin-left: 21px;
@@ -1149,6 +1171,12 @@ html[data-theme="light"] .approved .agent-lane-marker { color: #ffffff; }
   font-weight: 650;
   letter-spacing: -0.015em;
   color: var(--frame-ink);
+}
+.agent-review-item h4[data-has-slot-tag] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
 }
 .agent-review-item .agent-stage-state {
   flex: none;
@@ -1590,13 +1618,21 @@ html[data-theme="light"] .agent-root .agent-stage-approve:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   width: 100%;
   padding: 7px 8px;
   border-radius: var(--radius-sm);
   font-size: 12px;
   color: var(--frame-muted);
 }
-.agent-index-waiting small { font-size: 11px; color: var(--frame-muted); }
+.agent-index-waiting-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.agent-index-waiting small { flex: none; font-size: 11px; color: var(--frame-muted); }
 
 .agent-review-index .agent-delivery-card { margin-bottom: 3px; }
 .agent-review-index .agent-delivery-open { padding: 7px 7px; min-height: 38px; border-radius: var(--radius-sm); }

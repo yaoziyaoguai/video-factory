@@ -15,6 +15,7 @@ import { getMessageRow, getRequestRow, nextSeq, type MessageRow } from "./conver
 import { requireWork } from "./creative-work.js";
 import { stmt, type AgentDatabase } from "./db.js";
 import { requireLiveContinuation } from "./director/continuation.js";
+import { EDGE_TTS_VOICES } from "./edge-speech.js";
 import { AgentError, AgentToolError } from "./errors.js";
 import { insertEvent } from "./event-log.js";
 import {
@@ -125,6 +126,97 @@ const COMPARISON_CANDIDATE_NOUN_CUE = new RegExp(
 const COMPARISON_ACTION_CUE = /(?:对照|比对|对比|比选|核对|甄选|筛选|哪[条段个]更(?:像|好|合适|匹配|贴合|一致)|挑[选一]?更?(?:像|合适|匹配|好)|选[择一]?更?(?:像|合适|匹配|好)|\b(?:compare|comparison|check\s+against|pick\s+the\s+best)\b)/iu;
 
 const LOOKUP_OR_REUSE_INTENT_CUE = /(?:复用|沿用|导入|引入|调入|取用|作品库|素材库|库里|(?:找|查|搜|列|检索|调出|看看)[^。!！?？;；\n]{0,28}(?:上次|上回|之前|先前|昨天|昨日|历史|备选|候选|原片|素材|口播|镜头|片段|视频|音频|图片))/iu;
+
+// 明确仅针对“本次/本轮/当前/现有”保留既有原片、配乐或选镜的分句（不含引号标题与任何历史/作品库/版本/镜号/备选/来源锚点）：
+// 仅在引号外按原分句边界剔除命中项，绝不改写无保留句的原文、换行、英文逗号或标题内标点。
+const CURRENT_TURN_RETENTION_EXCLUDED_ANCHOR = /(?:作品库|素材库|库里|历史|昨天|昨日|前天|上次|上回|上轮|上一轮|之前|先前|以前|旧会话|原会话|另一个对话|刚才|刚刚|前面|上面|最近\s*\d+\s*天|近\s*\d+\s*天|(?<!\d)\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?(?!\d)|(?<![a-z0-9])v\d+(?![a-z0-9])|第\s*\d+\s*版|尝试\s*#?\s*\d+|最新(?:一?版)?|\blatest\b|镜号\s*(?:[A-Za-z]\d*|\d+[A-Za-z]?)|备选|候选|google\s*flow|\bflow\b|\bcolab\b|\bltx(?:-?2\.5)?\b|免费素材|本地上传|用户上传)/iu;
+const RETENTION_SCOPE = String.raw`(?:这次|本次|这轮|本轮|这回|本回|当前|现有|既有)`;
+const RETENTION_COUNT = String.raw`(?:(?:(?:全部|所有)\s*)?(?:(?:这|那)\s*)?(?:[1-9]\d*|[二三四五六七八九]十[一二三四五六七八九]?|十[一二三四五六七八九]?|一|两|俩|二|三|四|五|六|七|八|九|几|多)\s*[条段个份支镜首张套]\s*|(?:全部|所有)\s*)?`;
+const RETENTION_NOUN = String.raw`(?:原片|视频|画面|镜头|片段|素材|配乐|背景音乐|音乐|配音|旁白|音频|图片|封面|字幕|选镜|切点)`;
+const CURRENT_TURN_RETENTION_CLAUSE_RE = new RegExp(
+  `^(?:请|麻烦|先|就|直接|仍然|继续|还是|顺便|另外|再|也|并|并且|同时)?(?:`
+    + `(?:沿用|复用|继续用|继续使用|保留|维持|保持)\\s*${RETENTION_SCOPE}(?:的)?\\s*${RETENTION_COUNT}${RETENTION_NOUN}(?:\\s*(?:[、]|和|与|及|以及|还有)\\s*(?:${RETENTION_SCOPE}(?:的)?)?\\s*${RETENTION_COUNT}${RETENTION_NOUN})*`
+    + `|(?:沿用|复用|继续用|继续使用|保留|维持|保持)\\s*(?:${RETENTION_SCOPE}|原有?)?(?:的)?(?:选镜|镜头选择|选片)(?:方案|顺序|清单|列表)?`
+    + `)(?:吧|即可|就行)?$`,
+  "u",
+);
+
+const QUOTE_CLOSE_BY_OPEN: Record<string, string> = {
+  "“": "”",
+  "‘": "’",
+  "「": "」",
+  "『": "』",
+  "《": "》",
+  "\"": "\"",
+  "`": "`",
+};
+
+function isCurrentTurnRetentionClause(rawClause: string): boolean {
+  const clause = rawClause.normalize("NFKC").trim();
+  if (!clause) return false;
+  if (extractQuotedSubjectSpans(clause).length > 0) return false;
+  if (CURRENT_TURN_RETENTION_EXCLUDED_ANCHOR.test(clause)) return false;
+  return CURRENT_TURN_RETENTION_CLAUSE_RE.test(clause);
+}
+
+function stripCurrentTurnRetentionClauses(rawText: string): string {
+  if (!rawText) return rawText;
+  const segments: Array<{ start: number; end: number; sepEnd: number; isCommaSep: boolean; drop: boolean }> = [];
+  let segStart = 0;
+  let i = 0;
+  while (i < rawText.length) {
+    const ch = rawText[i]!;
+    const closeQuote = QUOTE_CLOSE_BY_OPEN[ch];
+    if (closeQuote) {
+      const closeIdx = rawText.indexOf(closeQuote, i + 1);
+      if (closeIdx !== -1 && !/[\r\n]/u.test(rawText.slice(i + 1, closeIdx))) {
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    if (/[,，。!！?？;；\r\n]/u.test(ch)) {
+      const end = i;
+      let sepEnd = i + 1;
+      let hasSentenceBreak = /[。!！?？;；\r\n]/u.test(ch);
+      while (sepEnd < rawText.length && /[,，。!！?？;；\r\n]/u.test(rawText[sepEnd]!)) {
+        if (/[。!！?？;；\r\n]/u.test(rawText[sepEnd]!)) hasSentenceBreak = true;
+        sepEnd += 1;
+      }
+      segments.push({
+        start: segStart,
+        end,
+        sepEnd,
+        isCommaSep: !hasSentenceBreak,
+        drop: isCurrentTurnRetentionClause(rawText.slice(segStart, end)),
+      });
+      segStart = sepEnd;
+      i = sepEnd;
+      continue;
+    }
+    i += 1;
+  }
+  if (segStart < rawText.length) {
+    segments.push({
+      start: segStart,
+      end: rawText.length,
+      sepEnd: rawText.length,
+      isCommaSep: false,
+      drop: isCurrentTurnRetentionClause(rawText.slice(segStart)),
+    });
+  }
+  if (!segments.some(seg => seg.drop)) return rawText;
+
+  const out: string[] = [];
+  for (const seg of segments) {
+    if (!seg.drop) {
+      out.push(rawText.slice(seg.start, seg.sepEnd));
+    } else if (!seg.isCommaSep && seg.sepEnd > seg.end) {
+      // 被剔除小句位于句末时保留其句末分隔符（如换行/句号），避免把前后独立句子粘成一句。
+      out.push(rawText.slice(seg.end, seg.sepEnd));
+    }
+  }
+  return out.join("");
+}
 
 function hasReportedOrQuestionOnlyReuse(cleanedText: string): boolean {
   const sentences = cleanedText
@@ -289,6 +381,85 @@ function extractSubjectDescriptor(reuseClauseText: string): string {
     .replace(BOILERPLATE_WORDS, " ")
     .replace(/[\s,，、；;·|/+()（）【】[\]「」『』《》"'`\-—_:.。!！?？]+/gu, " ")
     .trim();
+}
+
+type UserEdgeVoiceCue =
+  | { status: "none"; strippedText: string }
+  | { status: "ambiguous" }
+  | { status: "explicit"; voiceId: string; label: string; strippedText: string };
+
+function escapeRegExpLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function edgeVoiceTokenPattern(token: string): string {
+  const escaped = escapeRegExpLiteral(token);
+  return /^[a-z0-9_-]+$/iu.test(token) ? `(?<![a-z0-9])${escaped}(?![a-z0-9])` : escaped;
+}
+
+// 直接基于现有 EDGE_TTS_VOICES 名单构建单一窄声线正则（不新增字典、不扩至其他提供商）：
+// 短名仅在紧邻明确语音名词（原声/配音/旁白/人声/声音/声线/音频）时生效，避免把无关英文名或人名误作声线授权。
+const EDGE_VOICE_BY_TOKEN = new Map<string, { id: string; label: string }>();
+const edgeVoiceIds: string[] = [];
+const edgeVoiceShorts: string[] = [];
+for (const item of EDGE_TTS_VOICES) {
+  EDGE_VOICE_BY_TOKEN.set(item.id.toLocaleLowerCase(), item);
+  edgeVoiceIds.push(edgeVoiceTokenPattern(item.id));
+  const shortName = (item.label.split("·")[0] ?? "").trim();
+  if (shortName) {
+    EDGE_VOICE_BY_TOKEN.set(shortName.toLocaleLowerCase(), item);
+    edgeVoiceShorts.push(edgeVoiceTokenPattern(shortName));
+  }
+}
+const EDGE_VOICE_ROLE = "(?:原声|配音|旁白|人声|声音|声线|音频)";
+const EDGE_VOICE_PHRASE_RE = new RegExp(
+  `(${edgeVoiceIds.join("|")})(?:\\s*(?:的|版)?\\s*${EDGE_VOICE_ROLE})?`
+    + `|(${edgeVoiceShorts.join("|")})(?:\\s*(?:的|版)?\\s*)${EDGE_VOICE_ROLE}`,
+  "giu",
+);
+
+/** 在去引号的单条复用小句中提取明确 Edge TTS 声线组合，原地剥离已转为结构化约束的片段，不全局删词。 */
+function extractUserEdgeVoiceCue(unquotedReuseClauseText: string): UserEdgeVoiceCue {
+  const beforeActionTail = unquotedReuseClauseText.normalize("NFKC").replace(POST_REUSE_ACTION_TAIL, " ");
+  const matched = new Map<string, string>();
+  const strippedText = beforeActionTail.replace(
+    EDGE_VOICE_PHRASE_RE,
+    (full, idToken: string | undefined, shortToken: string | undefined) => {
+      const voice = EDGE_VOICE_BY_TOKEN.get((idToken ?? shortToken ?? "").toLocaleLowerCase());
+      if (!voice) return full;
+      matched.set(voice.id, voice.label);
+      return " ";
+    },
+  );
+  if (matched.size === 0) return { status: "none", strippedText: beforeActionTail };
+  if (matched.size > 1) return { status: "ambiguous" };
+  const [voiceId, label] = [...matched.entries()][0]!;
+  return { status: "explicit", voiceId, label, strippedText };
+}
+
+function versionDubVoice(
+  entry: OwnerLibraryIndexedAsset,
+  version: OwnerLibraryIndexedAsset["asset"]["versions"][number],
+): string | null {
+  return version.ref.kind === "artifact_revision"
+    ? (entry.dubVoiceByRevisionId[version.ref.revisionId] ?? null)
+    : null;
+}
+
+function entryMatchesEdgeVoiceCue(
+  entry: OwnerLibraryIndexedAsset,
+  voiceId: string,
+  userVersionCue: UserVersionCue,
+): boolean {
+  if (entry.asset.mediaKind !== "audio") return false;
+  if (userVersionCue.status === "explicit") {
+    if (userVersionCue.value === "latest") {
+      return versionDubVoice(entry, entry.asset.latestVersion) === voiceId;
+    }
+    const matched = entry.asset.versions.find(v => normalizeVersionLabel(v.versionLabel) === userVersionCue.value);
+    return matched ? versionDubVoice(entry, matched) === voiceId : false;
+  }
+  return entry.asset.versions.some(v => versionDubVoice(entry, v) === voiceId);
 }
 
 function refsEqual(left: LibraryAssetRef, right: LibraryAssetRef): boolean {
@@ -498,6 +669,8 @@ export function evaluateLibraryReuseAuthorization(
   }
   const effectiveWorkId = workId ?? explicitSelectedWorkId ?? defaultSingleWorkId;
   const cleaned = stripQuoted(msg.text);
+  const effectiveText = stripCurrentTurnRetentionClauses(msg.text);
+  const effectiveForReuse = effectiveText === msg.text ? cleaned : stripQuoted(effectiveText);
   if (BULK_ACCOUNT_IMPORT_CUE.test(cleaned)) {
     return {
       allowed: false,
@@ -514,7 +687,7 @@ export function evaluateLibraryReuseAuthorization(
       explicitVersionCue: { status: "none" },
     };
   }
-  if (!EXPLICIT_LOCAL_REUSE_CUE.test(cleaned)) {
+  if (!EXPLICIT_LOCAL_REUSE_CUE.test(effectiveForReuse)) {
     return {
       allowed: false,
       reason: `本轮未见明确的本地复用指令（仅检索不等于授权引入）；${NATIVE_PICKER_HINT}`,
@@ -522,7 +695,7 @@ export function evaluateLibraryReuseAuthorization(
       explicitVersionCue: { status: "none" },
     };
   }
-  if (hasReportedOrQuestionOnlyReuse(cleaned)) {
+  if (hasReportedOrQuestionOnlyReuse(cleaned) || (effectiveForReuse !== cleaned && hasReportedOrQuestionOnlyReuse(effectiveForReuse))) {
     return {
       allowed: false,
       reason: `本轮仅属于转述、假设或疑问询问，并非当前用户本人的明确本地复用授权；${NATIVE_PICKER_HINT}`,
@@ -1559,19 +1732,24 @@ function resolveBackRefComparisonCandidate(params: {
 
   const combinedPrevText = prevUserMsgs.map(m => m.text).join("\n");
   const combinedPrevUnquoted = stripQuoted(combinedPrevText);
-  const prevLookupSentences = extractMatchingSentences(combinedPrevText, LOOKUP_OR_REUSE_INTENT_CUE);
+  const effectivePrevText = stripCurrentTurnRetentionClauses(combinedPrevText);
+  const effectivePrevUnquoted = effectivePrevText === combinedPrevText ? combinedPrevUnquoted : stripQuoted(effectivePrevText);
+  const prevLookupSentences = extractMatchingSentences(effectivePrevText, LOOKUP_OR_REUSE_INTENT_CUE);
   const prevLookupUnquoted = stripQuoted(prevLookupSentences);
-  if (!LOOKUP_OR_REUSE_INTENT_CUE.test(combinedPrevUnquoted)) {
+  if (!LOOKUP_OR_REUSE_INTENT_CUE.test(effectivePrevUnquoted)) {
     throw new AgentToolError(
       "AUTHORIZATION_REQUIRED",
       `上一轮真实用户消息并非作品库检索或复用委托，不能凭助手回复中的标题直接取用；${NATIVE_PICKER_HINT}`,
     );
   }
-  const prevIntentParts = combinedPrevUnquoted
-    .split(/(?<=[。!！?？;；\n])/u)
-    .map(s => s.trim())
-    .filter(s => s && LOOKUP_OR_REUSE_INTENT_CUE.test(s));
-  if (prevIntentParts.length > 0 && prevIntentParts.every(part => THIRD_PARTY_REPORTED_CUE.test(part))) {
+  const hasOnlyReportedPrevIntent = (text: string): boolean => {
+    const parts = text
+      .split(/(?<=[。!！?？;；\n])/u)
+      .map(s => s.trim())
+      .filter(s => s && LOOKUP_OR_REUSE_INTENT_CUE.test(s));
+    return parts.length > 0 && parts.every(part => THIRD_PARTY_REPORTED_CUE.test(part));
+  };
+  if (hasOnlyReportedPrevIntent(combinedPrevUnquoted) || (effectivePrevUnquoted !== combinedPrevUnquoted && hasOnlyReportedPrevIntent(effectivePrevUnquoted))) {
     throw new AgentToolError(
       "AUTHORIZATION_REQUIRED",
       `上一轮仅属于第三方转述而非用户本人委托检索，不能据此取用作品库候选；${NATIVE_PICKER_HINT}`,
@@ -1831,20 +2009,22 @@ export function importLibraryAssetLocally(
   }
 
   // 4) 按三条严格隔离通道独立重解析：B2（次轮精准回指） > B1（首轮单源多候选比选） > A（既有单条唯一复用）。
+  // 先隔离明确仅针对本轮的保留/选镜分句，避免污染单条目标或让“沿用这次的 N 条原片”误触发 B1 多候选比选。
   const allAssets = collectOwnerLibraryIndex(db, blobs, context.actorId);
   const currentReq = getRequestRow(db, context.actorId, context.requestId);
   const currentReqTarget = currentReq && context.actionSourceMessageId === currentReq.message_id
     ? parseOptionalJsonObject<Target>(currentReq.target_json, "请求 target_json")
     : null;
-  const fullUnquotedCurrent = stripQuoted(sourceMsg.text);
-  const reuseSentenceText = extractMatchingSentences(sourceMsg.text, EXPLICIT_LOCAL_REUSE_CUE);
+  const effectiveCurrentText = stripCurrentTurnRetentionClauses(sourceMsg.text);
+  const fullUnquotedCurrent = stripQuoted(effectiveCurrentText);
+  const reuseSentenceText = extractMatchingSentences(effectiveCurrentText, EXPLICIT_LOCAL_REUSE_CUE);
   const unquotedReuseSentence = stripQuoted(reuseSentenceText);
   const backRefSpec = extractBackReferenceCandidateCount(fullUnquotedCurrent);
   if (backRefSpec.kind === "invalid") {
     throw new AgentToolError("INVALID_INPUT", backRefSpec.reason);
   }
 
-  const singleReuseClauseText = extractReuseClauses(sourceMsg.text);
+  const singleReuseClauseText = extractReuseClauses(effectiveCurrentText);
   const singleUnquotedReuse = stripQuoted(singleReuseClauseText);
   const isDirectQuotedSingleReuse = /(?:复用|沿用|导入|引入|调入|取用|就用)\s*[「『《“"‘`]/u.test(singleReuseClauseText);
   const isFirstTurnComparison = COMPARISON_ACTION_CUE.test(fullUnquotedCurrent) && (
@@ -1852,6 +2032,7 @@ export function importLibraryAssetLocally(
     || (COMPARISON_CANDIDATE_NOUN_CUE.test(unquotedReuseSentence) && !isDirectQuotedSingleReuse)
   );
 
+  let requiredEdgeVoice: { voiceId: string; label: string } | null = null;
   let targetResolved: ResolvedReuseTarget;
   if (backRefSpec.kind === "matched") {
     targetResolved = resolveBackRefComparisonCandidate({
@@ -1871,13 +2052,26 @@ export function importLibraryAssetLocally(
       throw new AgentToolError("INVALID_INPUT", `本轮消息同时包含多个日期范围，存在歧义，不能猜测复用；${NATIVE_PICKER_HINT}`);
     }
     const singleMediaKind = extractUserMediaKind(singleUnquotedReuse);
+    const userVoiceCue = extractUserEdgeVoiceCue(singleUnquotedReuse);
+    if (userVoiceCue.status === "ambiguous") {
+      throw new AgentToolError("INVALID_INPUT", `本轮消息同时指定了多个不同配音声线，存在歧义，不能猜测复用；${NATIVE_PICKER_HINT}`);
+    }
+    if (userVoiceCue.status === "explicit") {
+      requiredEdgeVoice = { voiceId: userVoiceCue.voiceId, label: userVoiceCue.label };
+    }
+    const effectiveSingleMediaKind = singleMediaKind ?? (userVoiceCue.status === "explicit" ? "audio" : null);
     const singleSourceCategory = extractUserSourceCategory(singleUnquotedReuse);
     const userQuotedSpans = extractQuotedSubjectSpans(singleReuseClauseText);
-    const userDescriptor = extractSubjectDescriptor(singleReuseClauseText);
+    const userDescriptor = extractSubjectDescriptor(
+      userVoiceCue.status === "explicit" ? userVoiceCue.strippedText : singleReuseClauseText,
+    );
 
     let pool = allAssets.filter(entry => {
-      if (singleMediaKind && entry.asset.mediaKind !== singleMediaKind) return false;
+      if (effectiveSingleMediaKind && entry.asset.mediaKind !== effectiveSingleMediaKind) return false;
       if (singleSourceCategory && entry.asset.sourceCategory !== singleSourceCategory) return false;
+      if (userVoiceCue.status === "explicit" && !entryMatchesEdgeVoiceCue(entry, userVoiceCue.voiceId, authCheck.explicitVersionCue)) {
+        return false;
+      }
       return entryMatchesDateFilter(entry, singleDateFilter);
     });
 
@@ -1930,7 +2124,7 @@ export function importLibraryAssetLocally(
       );
     }
 
-    // 6) 版本解析：用户明确版本绝对优先，模型 versionLabel / latest / ref 不可覆盖或绕过多版本确认。
+    // 6) 版本解析：用户明确版本绝对优先，模型 versionLabel / latest / ref 不可覆盖或绕过多版本确认（所选修订声线在写事务内对真实 content.dub.voice 统一终审）。
     targetResolved = {
       resolvedEntry: singleEntry,
       pickedVersion: resolveVersionForTargetAsset({
@@ -1957,6 +2151,12 @@ export function importLibraryAssetLocally(
       throw new AgentToolError("INVALID_INPUT", "所选素材不是可复用的音视频或图片文件。");
     }
     const mediaContent = verified.content;
+    if (requiredEdgeVoice && mediaContent.dub?.voice !== requiredEdgeVoice.voiceId) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `所选修订的实际声线与用户指定的「${requiredEdgeVoice.label}」不一致，已拒绝导入。`,
+      );
+    }
     const flowOrigin = isBlobFromFlowRawRun(db, context.actorId, mediaContent.blobId);
     const provenance: MediaProvenance[] = mediaContent.sources ? [...mediaContent.sources] : [];
 

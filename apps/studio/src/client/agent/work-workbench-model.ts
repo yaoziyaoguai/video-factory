@@ -264,6 +264,45 @@ export function formatScopedItemLabel(workTitle: string | null | undefined, item
   return `${work} · ${item}`;
 }
 
+const normalizeReviewItemTitle = (label: string): string => label.trim().replace(/\s+/g, " ");
+
+/**
+ * 仅为同作品、同名、不同 item 的独立视频审阅项（role === "video"）按 work.reviewGroups -> items
+ * 原始树序分配稳定前置短标识（如「成片 1」「成片 2」）。
+ * 不随审批状态、更新时间排序、切换旧版或未确认/已确认分组而跳动；
+ * 单个视频、异名视频、同一 item 的 v1/v2 升版及其他角色均保持原样。
+ */
+export function buildDuplicateVideoReviewPrefixes(work: Work): ReadonlyMap<string, string> {
+  const buckets = new Map<string, string[]>();
+  for (const group of work.reviewGroups) {
+    for (const item of group.items) {
+      if (item.role !== "video") continue;
+      const titleKey = normalizeReviewItemTitle(item.label);
+      const entryKey = `${group.id}:${item.id}`;
+      const list = buckets.get(titleKey);
+      if (list) list.push(entryKey);
+      else buckets.set(titleKey, [entryKey]);
+    }
+  }
+  const prefixes = new Map<string, string>();
+  for (const keys of buckets.values()) {
+    if (keys.length < 2) continue;
+    keys.forEach((entryKey, index) => {
+      prefixes.set(entryKey, `成片 ${index + 1}`);
+    });
+  }
+  return prefixes;
+}
+
+export function formatReviewItemDisplayLabel(
+  item: Pick<ReviewItem, "label">,
+  prefix: string | null | undefined,
+): string {
+  const title = item.label.trim();
+  if (!prefix) return item.label;
+  return title ? `${prefix} · ${title}` : prefix;
+}
+
 /**
  * 精确到毫秒的时间格式化：绝不把 5.375 舍入成 00:05 或 5.4，绝不把 5.9 误报为 00:05。
  */

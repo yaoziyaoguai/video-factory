@@ -14,10 +14,12 @@ import { RevisionBody, type MediaPlaybackState } from "./ProductionCards.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
 import { WorkRunProgressStrip } from "./WorkRunProgressStrip.js";
 import {
+  buildDuplicateVideoReviewPrefixes,
   buildNaturalChatAction,
   describeDeliveryFacts,
   findCoSourcedTtsPair,
   formatPlaybackTimestamp,
+  formatReviewItemDisplayLabel,
   isFlowOriginalsRunForWork,
   summarizeWorkStageStatus,
   type PlaybackAnchor,
@@ -72,18 +74,84 @@ const CONTINUABLE_INTERMEDIATE_ROLE_OBJECT: Partial<Record<ReviewRole, string>> 
   subtitle: "字幕",
 };
 
+function videoReferencesSubtitle(
+  videoRev: ArtifactRevision,
+  subtitleArtifactId: string,
+  runs: readonly Run[],
+): boolean {
+  if (videoRev.content.format === "media" && videoRev.content.subtitles) {
+    if (videoRev.content.subtitles.track.artifactId === subtitleArtifactId) return true;
+    if (videoRev.content.subtitles.otherTracks?.some(track => track.artifactId === subtitleArtifactId)) return true;
+  }
+  const binding = videoRev.creationBinding;
+  if (binding) {
+    if (binding.inputSources.some(src => src.kind === "artifact_revision" && src.artifactId === subtitleArtifactId)) return true;
+    if (binding.reviewInputs.some(ri => ri.source.kind === "artifact_revision" && ri.source.artifactId === subtitleArtifactId)) return true;
+  }
+  const videoRunId = videoRev.runId ?? binding?.runId ?? null;
+  if (videoRunId) {
+    const videoRun = runs.find(run => run.id === videoRunId) ?? null;
+    if (videoRun?.inputRevisions.some(ref => ref.artifactId === subtitleArtifactId)) return true;
+  }
+  return false;
+}
+
+// 统一保守判定：仅当当前项是“已认可且已加载的字幕修订”，且候选是另一项明确早于该字幕、已加载、未引用该字幕的独立 video 稿
+// （非同组必需项、无待确认剪辑计划）时返回 true；其余（含未加载、时序缺失/相同或更新、已引用当前字幕、非 video）一律保守返回 false。
+function isPriorIndependentVideoForSubtitle(params: {
+  work: Work;
+  currentGroup: ReviewGroup;
+  currentItem: ReviewItem;
+  currentRevision: ArtifactRevision | null;
+  candidateGroup: ReviewGroup;
+  candidateItem: ReviewItem;
+  revisions: Readonly<Record<string, ArtifactRevision>>;
+  runs: readonly Run[];
+  editJobs: readonly EditJob[];
+}): boolean {
+  const { work, currentGroup, currentItem, currentRevision, candidateGroup, candidateItem, revisions, runs, editJobs } = params;
+  if (currentItem.role !== "subtitle" || !approvedCurrent(currentItem)) return false;
+  if (currentItem.draft?.kind !== "artifact_revision") return false;
+  if (
+    !currentRevision
+    || currentRevision.content.format !== "subtitles"
+    || currentRevision.artifactId !== currentItem.draft.artifactId
+    || currentRevision.revisionId !== currentItem.draft.revisionId
+  ) {
+    return false;
+  }
+  if (candidateItem.id === currentItem.id || candidateItem.role !== "video") return false;
+  if (candidateGroup.id === currentGroup.id && candidateItem.required) return false;
+  if (matchPendingEditPlan(work, candidateItem, editJobs) !== null) return false;
+
+  const videoSource = candidateItem.draft ?? candidateItem.approved;
+  if (!videoSource || videoSource.kind !== "artifact_revision") return false;
+  const videoRev = revisions[`${videoSource.artifactId}:${videoSource.revisionId}`] ?? null;
+  if (!videoRev || videoRev.content.format !== "media") return false;
+  if (videoReferencesSubtitle(videoRev, currentRevision.artifactId, runs)) return false;
+
+  const subtitleCreatedMs = Date.parse(currentRevision.createdAt);
+  const videoCreatedMs = Date.parse(videoRev.createdAt);
+  if (!Number.isFinite(subtitleCreatedMs) || !Number.isFinite(videoCreatedMs)) return false;
+  return videoCreatedMs < subtitleCreatedMs;
+}
+
 // 严格按契约 ReviewRole 判断同作品是否已有更下游产物（不靠标题或自由文本猜测）：
 // content -> plan/设定/声画/片段/成片；plan -> 设定/声画/片段/成片；
 // character/scene/storyboard -> clip/video；voice/music -> video；
-// subtitle -> 除自身上游来源视频外的任意 video（原片 clip 与配音/音乐/字幕并行作为原料，不算下游成片）。
+// subtitle -> 除自身上游来源视频与明确早于当前已认可字幕且未引用它的独立旧 video 稿外的任意 video。
 function hasMoreDownstreamArtifact(
   work: Work,
+  currentGroup: ReviewGroup,
   currentItem: ReviewItem,
   currentRevision: ArtifactRevision | null,
+  revisions: Readonly<Record<string, ArtifactRevision>>,
+  runs: readonly Run[],
+  editJobs: readonly EditJob[],
 ): boolean {
-  const items = work.reviewGroups.flatMap(candidateGroup => candidateGroup.items);
+  const entries = work.reviewGroups.flatMap(candidateGroup => candidateGroup.items.map(candidate => ({ candidateGroup, candidate })));
   const hasDeliveredOrApproved = (roles: ReadonlySet<ReviewRole>) =>
-    items.some(candidate => candidate.id !== currentItem.id && roles.has(candidate.role) && (candidate.draft != null || candidate.approved != null));
+    entries.some(({ candidate }) => candidate.id !== currentItem.id && roles.has(candidate.role) && (candidate.draft != null || candidate.approved != null));
 
   if (currentItem.role === "content") {
     return hasDeliveredOrApproved(new Set<ReviewRole>(["plan", "character", "scene", "storyboard", "voice", "music", "subtitle", "clip", "video"]));
@@ -99,7 +167,7 @@ function hasMoreDownstreamArtifact(
   }
   if (currentItem.role === "subtitle") {
     const sourceRef = currentRevision?.content.format === "subtitles" ? currentRevision.content.source : null;
-    return items.some(candidate => {
+    return entries.some(({ candidateGroup, candidate }) => {
       if (candidate.id === currentItem.id || candidate.role !== "video") return false;
       const videoSource = candidate.draft ?? candidate.approved;
       if (!videoSource) return false;
@@ -109,6 +177,19 @@ function hasMoreDownstreamArtifact(
         && videoSource.artifactId === sourceRef.artifactId
         && videoSource.revisionId === sourceRef.revisionId
       ) {
+        return false;
+      }
+      if (isPriorIndependentVideoForSubtitle({
+        work,
+        currentGroup,
+        currentItem,
+        currentRevision,
+        candidateGroup,
+        candidateItem: candidate,
+        revisions,
+        runs,
+        editJobs,
+      })) {
         return false;
       }
       return true;
@@ -356,6 +437,10 @@ export const WorkStagePanel = memo(function WorkStagePanel({
     }) : null,
     [work, runs, proposals, artifacts, revisions, editJobs, activeRequestId, requestProgress, activeWorkId],
   );
+  const videoPrefixes = useMemo(
+    () => work ? buildDuplicateVideoReviewPrefixes(work) : new Map<string, string>(),
+    [work],
+  );
   // 多视频分支复用统一排序事实（workStatus.rankedVideos）：未手工选择时优先真实最新有效视频，
   // 归档/失败绝不冒充有效；一旦用户手工选择某组/事项（shownGroups/shownItems），严格保持不覆盖。
   const rankedVideos = workStatus?.rankedVideos ?? [];
@@ -408,6 +493,9 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   const selectedDraftRef = selectedItem?.draft?.kind === "artifact_revision"
     ? { artifactId: selectedItem.draft.artifactId, revisionId: selectedItem.draft.revisionId }
     : null;
+  const selectedDraftRevision = selectedDraftRef
+    ? revisions[`${selectedDraftRef.artifactId}:${selectedDraftRef.revisionId}`] ?? null
+    : null;
   const itemKey = selectedItem ? `${groupKey}:${selectedItem.id}` : "";
   const groupBusy = reviewBusyKeys.includes(groupKey);
   const continuing = reviewRequests[groupKey];
@@ -433,11 +521,30 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   const waiting = allItems.filter(({ item }) => !item.draft && !item.approved);
   const pendingEditFor = (item: ReviewItem) => matchPendingEditPlan(work, item, editJobs);
   const groupComplete = Boolean(group?.items.length && group.items.filter(item => item.required).every(item => approvedCurrent(item) || (!item.draft && item.approved)));
-  // 优先定位本组另一条待审项（包含可选待审项），再跨组定位同作品下一条确切待审项，先本地审阅而非盲目继续。
-  const nextInGroup = group?.items.find(item => item.id !== selectedItem?.id && item.draft && !approvedCurrent(item)) ?? null;
+  const skipPriorVideoForApprovedSubtitle = (candidateGroup: ReviewGroup, candidateItem: ReviewItem) => Boolean(
+    group
+    && selectedItem
+    && isPriorIndependentVideoForSubtitle({
+      work,
+      currentGroup: group,
+      currentItem: selectedItem,
+      currentRevision: selectedDraftRevision,
+      candidateGroup,
+      candidateItem,
+      revisions,
+      runs,
+      editJobs,
+    }),
+  );
+  // 优先定位本组另一条待审项（包含可选待审项），再跨组定位同作品下一条确切待审项，先本地审阅而非盲目继续；
+  // 仅已认可当前字幕时，跳过明确早于该字幕、已加载且未引用它的独立旧 video 稿（旧视频仍保留在侧栏可查看）。
+  const nextInGroup = group?.items.find(
+    item => item.id !== selectedItem?.id && item.draft && !approvedCurrent(item) && !skipPriorVideoForApprovedSubtitle(group, item),
+  ) ?? null;
   const nextPendingEntry: { group: ReviewGroup; item: ReviewItem } | null = nextInGroup && group
     ? { group, item: nextInGroup }
-    : pending.find(entry => !(entry.group.id === group?.id && entry.item.id === selectedItem?.id)) ?? null;
+    : pending.find(entry => !(entry.group.id === group?.id && entry.item.id === selectedItem?.id)
+      && !skipPriorVideoForApprovedSubtitle(entry.group, entry.item)) ?? null;
   const workFinalized = workStatus.rankedVideos.some(
     entry => entry.item.draft != null && sameSource(entry.item.finalizedSource, entry.item.draft),
   );
@@ -485,12 +592,13 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   const groupEntries = group?.items.filter(item => item.draft && !approvedCurrent(item) && pendingEditFor(item) === null).map(item => ({ itemId: item.id, source: contentSubjectInput(item.draft!) })) ?? [];
   const groupUnread = group?.items.flatMap(item => {
     if (pendingEditFor(item) !== null) return [];
-    if (!item.draft) return item.required && !item.approved ? [`「${item.label}」还在等待产出`] : [];
+    const label = formatReviewItemDisplayLabel(item, videoPrefixes.get(`${group.id}:${item.id}`));
+    if (!item.draft) return item.required && !item.approved ? [`「${label}」还在等待产出`] : [];
     if (approvedCurrent(item)) return [];
     const shown = shownRevisions[`${groupKey}:${item.id}`];
-    if (shown && !sourceMatchesReading(item.draft, shown)) return [`「${item.label}」正在看旧版`];
+    if (shown && !sourceMatchesReading(item.draft, shown)) return [`「${label}」正在看旧版`];
     if (item.draft.kind !== "artifact_revision") return [];
-    return revisions[`${item.draft.artifactId}:${item.draft.revisionId}`] ? [] : [`「${item.label}」的最新稿还没打开`];
+    return revisions[`${item.draft.artifactId}:${item.draft.revisionId}`] ? [] : [`「${label}」的最新稿还没打开`];
   }) ?? [];
   const openItem = (targetGroup: ReviewGroup, item: ReviewItem, source: ContentSource | null) => onOpenReview({
     workId: work.id, groupId: targetGroup.id, itemId: item.id,
@@ -525,7 +633,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
           currentDraftRef={selectedDraftRef}
         /> : null}
         {group && selectedItem ? <ReviewItemCard key={`${work.id}:${group.id}:${selectedItem.id}`} groupPicker={groupPicker} active={active} work={work} group={group} item={selectedItem}
-          workStatus={workStatus} proposals={proposals}
+          workStatus={workStatus} videoPrefixes={videoPrefixes} proposals={proposals}
           revisions={revisions} runs={runs} editJobs={editJobs} editBusyJobId={editBusyJobId} editErrors={editErrors} autoExpandRemixRevisionId={autoExpandRemixRevisionId} onOpenEditJob={onOpenEditJob} onPlayEditFinished={onPlayEditFinished} onDeriveEditJob={onDeriveEditJob} simulated={simulated} feedback={feedback} playbackPositions={playbackPositions.current} buffers={buffers} onOpenSource={onOpenSource}
           feedbackSegment={feedbackSegments[itemKey]} onPickSegment={segment => setFeedbackSegments(current => ({ ...current, [itemKey]: segment }))}
           referenceErrors={referenceErrors} onEnsureRun={onEnsureRun} onOpenRun={onOpenRun}
@@ -549,18 +657,30 @@ export const WorkStagePanel = memo(function WorkStagePanel({
           <header><span className="agent-lane-marker" /><h3>未确认</h3><span>{pending.length} 项</span></header>
           <div className="agent-review-index-scroll">
             {pending.map(({ group, item }) => <ReviewContentSummary key={`${group.id}:${item.id}`} item={item} group={group} source={item.draft!} approved={false} compact active={active}
+              prefixBadge={videoPrefixes.get(`${group.id}:${item.id}`) ?? null}
               selected={selectedItem?.id === item.id && sourceMatchesReading(item.draft!, shownRevisions[`${work.id}:${group.id}:${item.id}`])} revisions={revisions} onRevisionLoaded={onRevisionLoaded}
               onOpen={source => openItem(group, item, source)} />)}
             {!pending.length ? <p className="agent-index-empty">暂无待确认内容</p> : null}
-            {waiting.map(({ group, item }) => <button type="button" className="agent-index-waiting" key={`${group.id}:${item.id}`} onClick={() => openItem(group, item, null)}>{item.label}<small>等待产出</small></button>)}
+            {waiting.map(({ group, item }) => {
+              const prefix = videoPrefixes.get(`${group.id}:${item.id}`) ?? null;
+              return <button type="button" className="agent-index-waiting" key={`${group.id}:${item.id}`} onClick={() => openItem(group, item, null)}>
+                {prefix ? <span className="agent-index-waiting-title"><span className="agent-video-slot-tag">{prefix}</span>{" "}<span className="agent-review-title-text">{item.label}</span></span> : item.label}
+                <small>等待产出</small>
+              </button>;
+            })}
           </div>
         </section>
         <section className="agent-review-index-section approved" aria-label="已确认成果" data-empty={!confirmed.length || undefined}>
           <header><span className="agent-lane-marker"><Check /></span><h3>已确认</h3><span>{confirmed.length} 项</span></header>
           <div className="agent-review-index-scroll">
-            {confirmed.map(({ group, item }) => <ReviewContentSummary key={`${group.id}:${item.id}`} item={item} group={group} source={item.approved!} approved compact active={active}
-              selected={selectedItem?.id === item.id && sourceMatchesReading(item.approved!, shownRevisions[`${work.id}:${group.id}:${item.id}`])}
-              accessibleLabel={`审阅已确认${item.label}`} revisions={revisions} onRevisionLoaded={onRevisionLoaded} onOpen={source => openItem(group, item, source)} />)}
+            {confirmed.map(({ group, item }) => {
+              const prefix = videoPrefixes.get(`${group.id}:${item.id}`) ?? null;
+              const displayLabel = formatReviewItemDisplayLabel(item, prefix);
+              return <ReviewContentSummary key={`${group.id}:${item.id}`} item={item} group={group} source={item.approved!} approved compact active={active}
+                prefixBadge={prefix}
+                selected={selectedItem?.id === item.id && sourceMatchesReading(item.approved!, shownRevisions[`${work.id}:${group.id}:${item.id}`])}
+                accessibleLabel={`审阅已确认${displayLabel}`} revisions={revisions} onRevisionLoaded={onRevisionLoaded} onOpen={source => openItem(group, item, source)} />;
+            })}
             {group && selectedItem?.approved ? <ReviewApprovalHistory workId={work.id} groupId={group.id} item={selectedItem} active={active} onOpen={source => openItem(group, selectedItem, source)} /> : null}
             {!confirmed.length ? <p className="agent-index-empty">认可后的内容会保留在这里</p> : null}
           </div>
@@ -577,12 +697,13 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   </section>;
 });
 
-function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers, onOpenSource, groupPicker, revisions, runs, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob, simulated, feedback, active, playbackPositions,
+function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposals = [], buffers, onOpenSource, groupPicker, revisions, runs, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob, simulated, feedback, active, playbackPositions,
   feedbackSegment: selectedSegment, onPickSegment, referenceErrors, onEnsureRun, onOpenRun, onConfirmReview, onAdoptPreview, groupBusy, reviewBusyKeys = [],
   viewingRevision, onViewingRevision, onRevisionLoaded, onContinueReview, canContinueText, workExecution, onOpenProposals, queueHint, groupComplete, workFinalized, nextPendingEntry, onOpenItem, onOpenGroupItem, groupUnread, hasGroupEntries, groupExcludedEditCount = 0, onApproveGroup, onBindChatTarget, onComposeAction, onPlaybackAnchorChange }: {
   buffers: ReviewBuffers; onOpenSource: (ref: RevisionRef) => void;
   work: Work; group: ReviewGroup; item: ReviewItem;
   workStatus: WorkStageStatusSummary;
+  videoPrefixes: ReadonlyMap<string, string>;
   proposals?: Proposal[];
   active: boolean;
   groupPicker: ReactNode;
@@ -851,15 +972,19 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
     approvalCompletedAt.current = performance.now();
     approvalTimer.current = setTimeout(() => setApprovalSettling(false), 500);
   };
+  const videoPrefix = videoPrefixes.get(`${group.id}:${item.id}`) ?? null;
+  const itemDisplayLabel = formatReviewItemDisplayLabel(item, videoPrefix);
   // UIUX-08 成片已认可未定稿时，底部原位始终以「定稿并入库」为主操作（不再在旁边堆泛「继续下一步」，
   // 也不受 nextIntent 干扰降级）。修订未载入时按钮禁用，可访问名回退为不带版本号的写法。
   const canFinalize = draft != null && item.role === "video" && draftApproved && !finalizedCurrent && !viewingOld && !hearingPrevious;
   const finalizeEntry = canFinalize ? <button type="button"
     className="agent-stage-primary agent-stage-finalize"
     disabled={groupBusy || approvalSettling || !currentRead}
-    aria-label={revision ? `以 v${revision.revisionNumber} 定稿并入库 · ${item.label}` : `以当前版定稿并入库 · ${item.label}`}
+    aria-label={revision
+      ? (videoPrefix ? `以 ${videoPrefix} v${revision.revisionNumber} 定稿并入库 · ${item.label}` : `以 v${revision.revisionNumber} 定稿并入库 · ${item.label}`)
+      : `以当前版定稿并入库 · ${itemDisplayLabel}`}
     onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
-    onClick={event => { if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) void confirmItem("finalize_video", `以这版「${item.label}」定稿。`); }}>{revision ? `以 v${revision.revisionNumber} 定稿并入库` : "定稿并入库"}</button> : null;
+    onClick={event => { if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) void confirmItem("finalize_video", `以这版「${item.label}」定稿。`); }}>{revision ? (videoPrefix ? `以 ${videoPrefix} v${revision.revisionNumber} 定稿并入库` : `以 v${revision.revisionNumber} 定稿并入库`) : (videoPrefix ? `以 ${videoPrefix} 定稿并入库` : "定稿并入库")}</button> : null;
 
   const feedbackVersionTag = revision && !item.label.includes(`v${revision.revisionNumber}`) ? ` v${revision.revisionNumber}` : "";
   const shownRunId = shown?.runId ?? shown?.creationBinding?.runId ?? null;
@@ -1164,7 +1289,9 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
   );
   const nextPendingEditJob = nextPendingEntry ? matchPendingEditPlan(work, nextPendingEntry.item, editJobs) : null;
   const intermediateRoleObject = CONTINUABLE_INTERMEDIATE_ROLE_OBJECT[item.role] ?? null;
-  const hasDownstream = intermediateRoleObject ? hasMoreDownstreamArtifact(work, item, revision) : true;
+  const hasDownstream = intermediateRoleObject
+    ? hasMoreDownstreamArtifact(work, group, item, latestDraftRevision ?? revision, effectiveRevisions, runs, editJobs)
+    : true;
   const canOfferIntermediateContinue = Boolean(
     draft != null
     && draftApproved
@@ -1216,17 +1343,24 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
     footerAction = <button type="button" className="agent-stage-primary" onClick={() => onOpenEditJob(pendingEditJob.id, { workId: work.id, focusConfirm: true })}>查看并确认剪辑</button>;
   } else if (!draftApproved) {
     footerStatusText = group.nextIntent ?? "只认可这版，不会自动开始制作。";
-    footerAction = <button type="button" className="agent-stage-approve" disabled={groupBusy || approvalSettling || !currentRead} aria-label={revision ? `认可 v${revision.revisionNumber} · ${item.label}` : `认可「${item.label}」`}
-      onClick={event => { if (event.detail < 2) void confirmItem("approve", `认可「${item.label}」这一版。`); }} onKeyDown={event => { if (event.repeat) event.preventDefault(); }}>{groupBusy ? "正在认可…" : revision ? `认可 v${revision.revisionNumber}` : "认可这一版"}</button>;
+    footerAction = <button type="button" className="agent-stage-approve" disabled={groupBusy || approvalSettling || !currentRead}
+      aria-label={revision
+        ? (videoPrefix ? `认可 ${videoPrefix} v${revision.revisionNumber} · ${item.label}` : `认可 v${revision.revisionNumber} · ${item.label}`)
+        : `认可「${itemDisplayLabel}」`}
+      onClick={event => { if (event.detail < 2) void confirmItem("approve", `认可「${item.label}」这一版。`); }} onKeyDown={event => { if (event.repeat) event.preventDefault(); }}>{groupBusy ? "正在认可…" : revision ? (videoPrefix ? `认可 ${videoPrefix} v${revision.revisionNumber}` : `认可 v${revision.revisionNumber}`) : (videoPrefix ? `认可 ${videoPrefix}` : "认可这一版")}</button>;
   } else if (finalizedCurrent) {
     footerStatusText = "已定稿并入库";
     footerAction = nextPendingAction;
   } else if (nextPendingEntry) {
+    const nextPendingDisplayLabel = formatReviewItemDisplayLabel(
+      nextPendingEntry.item,
+      videoPrefixes.get(`${nextPendingEntry.group.id}:${nextPendingEntry.item.id}`),
+    );
     footerStatusText = nextPendingEditJob && onOpenEditJob
       ? "选段方案待确认"
       : nextPendingEntry.group.id === group.id
-        ? `本组还有「${nextPendingEntry.item.label}」待确认`
-        : `还有「${nextPendingEntry.item.label}」待确认`;
+        ? `本组还有「${nextPendingDisplayLabel}」待确认`
+        : `还有「${nextPendingDisplayLabel}」待确认`;
     footerAction = nextPendingAction;
   } else if (workExecution.activeRun || workExecution.autoEditActive) {
     const runToOpen = workExecution.activeRun ?? workStatus.primaryRun;
@@ -1272,7 +1406,12 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
       onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
       onClick={event => {
         if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) {
-          void onContinueReview(work, group, `已认可「${group.title}」这版${intermediateRoleObject}，请继续制作。`);
+          const continueLabel = item.role === "subtitle"
+            ? (revision
+              ? `已认可「${item.label}」v${revision.revisionNumber} 这版字幕，请用这版字幕继续制作。`
+              : `已认可「${item.label}」这版字幕，请用这版字幕继续制作。`)
+            : `已认可「${group.title}」这版${intermediateRoleObject}，请继续制作。`;
+          void onContinueReview(work, group, continueLabel);
         }
       }}>{`用这版${intermediateRoleObject}继续制作`}</button>;
   } else if (workFinalized) {
@@ -1281,14 +1420,16 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
 
   return <article className="agent-review-item" id={`review-item-${work.id}-${group.id}-${item.id}`} tabIndex={-1} data-compact-feedback={feedbackOpen || undefined} data-approved={draftApproved || undefined} data-pending={!draftApproved && draft != null || undefined} data-settling={approvalSettling || undefined}>
     <header>
-      <h4>{item.label}</h4>
+      {videoPrefix
+        ? <h4 title={itemDisplayLabel} data-has-slot-tag="true"><span className="agent-video-slot-tag">{videoPrefix}</span>{" "}<span className="agent-review-title-text">{item.label}</span></h4>
+        : <h4>{item.label}</h4>}
       {displayedSource?.kind === "artifact_revision" ? <span className="agent-review-version">v{shown?.revisionNumber ?? "…"}</span> : null}
       <span className="agent-stage-state">{hearingPrevious ? (compareAgainstLatest ? "当前最新 · 对照试听" : "上一版 · 对照试听") : statusLabel}</span>
       {groupPicker}
       <div className="agent-review-header-tools">
         {canCompare ? <button type="button" className="agent-version-compare-toggle" aria-expanded={compareOpen} onClick={() => { if (hearingPrevious) switchCut(false); setCompareOpen(value => !value); }}><Columns2 />{compareOpen ? "收起对比" : "比较版本"}</button> : null}
         <details className="agent-review-more" ref={moreMenuRef}><summary aria-label="更多审阅操作"><Ellipsis /></summary><div>
-          {draft && item.role === "video" && !finalizedCurrent ? <button type="button" disabled={groupBusy || approvalSettling || viewingOld || !currentRead} aria-label={`以这版「${item.label}」定稿并入库`} onClick={() => { closeMoreMenu(); void confirmItem("finalize_video", `以这版「${item.label}」定稿。`); }}>定稿并入库</button> : null}
+          {draft && item.role === "video" && !finalizedCurrent ? <button type="button" disabled={groupBusy || approvalSettling || viewingOld || !currentRead} aria-label={`以这版「${itemDisplayLabel}」定稿并入库`} onClick={() => { closeMoreMenu(); void confirmItem("finalize_video", `以这版「${item.label}」定稿。`); }}>{videoPrefix ? `以 ${videoPrefix} 定稿并入库` : "定稿并入库"}</button> : null}
           {item.role === "clip" && !viewingOld && draft?.kind === "artifact_revision" && revision?.content.format === "media" && revision.content.mimeType.startsWith("video/") ? <button type="button" disabled={groupBusy || hearingPrevious} aria-label={`以这版「${item.label}」定稿并入库`} onClick={() => { closeMoreMenu(); void onAdoptPreview(work, group, item, { artifactId: draft.artifactId, revisionId: draft.revisionId }); }}>以这版定稿并入库</button> : null}
           {revision?.baseRevisionId ? <button type="button" onClick={() => { closeMoreMenu(); onViewingRevision({ artifactId: revision.artifactId, revisionId: revision.baseRevisionId! }); }}>看上一版</button> : null}
           {hasGroupEntries ? <button type="button" disabled={groupBusy || hearingPrevious || approvalSettling || Boolean(groupUnread.length)} onClick={async () => {
@@ -1664,8 +1805,8 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
         <label>{hearingPrevious
           ? `正在对照 v${previous.revision?.revisionNumber ?? "…"} 试听，意见将绑定到当前版 v${revision?.revisionNumber ?? "…"}`
           : viewingOld && feedbackSegment
-          ? `正在查看 v${revision?.revisionNumber ?? "…"} 的片段，意见记录到「${work.title}」${item.label}的当前${draftRef && revisions[`${draftRef.artifactId}:${draftRef.revisionId}`] ? ` v${revisions[`${draftRef.artifactId}:${draftRef.revisionId}`]!.revisionNumber}` : "稿"}`
-          : `给「${work.title}」${item.label}${feedbackVersionTag} 提意见`}
+          ? `正在查看 v${revision?.revisionNumber ?? "…"} 的片段，意见记录到「${work.title}」${itemDisplayLabel}的当前${draftRef && revisions[`${draftRef.artifactId}:${draftRef.revisionId}`] ? ` v${revisions[`${draftRef.artifactId}:${draftRef.revisionId}`]!.revisionNumber}` : "稿"}`
+          : `给「${work.title}」${itemDisplayLabel}${feedbackVersionTag} 提意见`}
           <textarea ref={feedbackInput} readOnly={feedbackReadOnly} value={feedbackText} onChange={event => { if (feedbackSubmitTarget && !feedbackReadOnly) feedback.edit(feedbackSubmitTarget, event.target.value); }} placeholder="写下这版需要调整的地方…" aria-label="意见" />
         </label>
         {feedbackReadOnly ? <p>旧稿意见仅供查看，可以复制后继续讨论。</p> : feedbackText.trim() ? <p>意见尚未发送；认可和继续不会提交这份草稿。</p> : null}

@@ -291,6 +291,10 @@ export class CreativeRunner {
     const definitions = make({ conversationId: "descriptor", workId: "descriptor", executionId: "descriptor", deliveryClosed: true, skills: [] }, "");
     return definitions.map((definition, index) => ({
       ...definition,
+      // 原生写副作用工具（write/edit/bash）标记串行，避免同消息写后读抢跑；纯 read 保留默认并行。
+      ...(definition.name === "write" || definition.name === "edit" || definition.name === "bash"
+        ? { executionMode: "sequential" as const }
+        : {}),
       execute: async (id, input, signal, onUpdate) => {
         const context = current();
         if (!context) throw new AgentError("REQUEST_NOT_RUNNING", "当前没有明确的创作工作区。");

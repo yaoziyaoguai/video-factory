@@ -2332,7 +2332,7 @@ export function buildAgentTools(
   const deliverArtifacts: ToolDefinition = {
     name: "deliver_artifacts",
     label: "交付本轮草稿",
-    description: "交付 1-8 项草稿/修订到工作台（不等于确认，完成后停等）。revise 须先 read_artifact；视频用 reviewGroups 绑定事项与组，按需附 inputSources/reviewInputs/sections/local_output；采用原文用 confirm_review。",
+    description: "交付 1-8 项草稿/修订到工作台（不等于确认，完成后停等）。revise 须先 read_artifact；视频用 reviewGroups 绑定事项与组，按需附 inputSources/reviewInputs/sections/local_output；采用原文用 confirm_review；字幕须经 create_subtitles 生成并在工作台校对，勿用本工具替代校对字幕。",
     parameters: schemaOf("ToolDelivery"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -2376,7 +2376,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑已有素材（Flow 原片须另获明确剪辑指令或处于 activeContinuation；等确认/先看方案禁调 direct/patch/recut）。先 read_run 核准修订与时间线：direct 区间直剪；patch 已有工程传 runId+baseRevisionId，孤立 MP4 传 workId+sourceVideo 区间换画保声；timeAnchors 须用段内相对毫秒（0 起，禁传整片绝对时刻）；有可见文字/商标勿直接 flipHorizontal 反字；audioProtection 仅护兼容音频直拷贝，视频仍全画面转码；recut 裁切；suggest 取舍；read/revise 维护选段。",
+    description: "剪辑已有素材（Flow 原片须另获明确剪辑指令或 activeContinuation；等确认/先看方案禁调 direct/patch/recut）。先 read_run 核准修订与参数支持：返修已有剪辑稿优先 patch(runId+baseRevisionId) 继承切点，孤立 MP4/独立重剪才传 workId+sourceVideo；硬切 endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒（0 起）；有可见文字/商标勿直接 flipHorizontal 反字；audioProtection 仅护兼容音频直拷贝，视频仍全画面转码；direct 直剪；recut 裁切；suggest 取舍；read/revise 查看/调整选段。",
     parameters: schemaOf("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
@@ -2633,11 +2633,11 @@ export function buildAgentTools(
   const createSubtitles: ToolDefinition = {
     name: "create_subtitles",
     label: "生成字幕",
-    description: "从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可（自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本）。引导用户按需点「校对字幕」修改保存并点「认可 vN」；其他待审项优先，处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。",
+    description: "从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可（自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本；勿用 deliver_artifacts 替代校对字幕）。引导用户以工作台当前审阅状态为准：按需点「校对字幕」修改保存并点「认可 vN」，不要点名旧版或催促重复认可；其他待审项优先，处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。",
     parameters: schemaOf("ToolCreateSubtitles"),
     async execute(toolCallId, args, signal) {
       const result = await tools.createSubtitles(requireContext(holder, toolCallId), args as ToolCreateSubtitles, signal);
-      const nextStep = `请引导用户按需点「校对字幕」修改保存，再点「认可 v${result.revisionNumber}」（保存新版后点对应「认可 vN」）；有其他待审项先审阅、处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。`;
+      const nextStep = `请以工作台当前字幕审阅状态为准引导用户：可按需点「校对字幕」修改保存；若仍为刚生成的未认可版才点「认可 v${result.revisionNumber}」，已保存新版时只认对应的「认可 vN」；已认可则按当前工作台状态为准，不要点名旧版或催促重复认可，也勿用 deliver_artifacts 替代校对字幕；有其他待审项先审阅、处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。`;
       return { content: [{ type: "text", text: JSON.stringify({ ...result, nextStep }) }], details: result };
     },
   };

@@ -16,6 +16,7 @@ import type {
 } from "../../shared/agent/generated/contracts.js";
 import { getArtifactRow, getRevisionRow } from "./artifact-store.js";
 import type { AgentDatabase } from "./db.js";
+import { EDGE_TTS_VOICES } from "./edge-speech.js";
 import { AgentError } from "./errors.js";
 import { blobSources } from "./material-store.js";
 import { decodeLibraryAssetCursor, encodeLibraryAssetCursor } from "./paging.js";
@@ -164,6 +165,8 @@ interface ParsedOpMeta {
   promptSearchText: string;
 }
 
+const EDGE_VOICE_LABEL_BY_ID = new Map(EDGE_TTS_VOICES.map(item => [item.id, item.label]));
+
 interface InternalVersion extends LibraryAssetVersion {
   groupId: string;
   title: string;
@@ -178,6 +181,7 @@ interface InternalVersion extends LibraryAssetVersion {
   runTitle: string | null;
   provenance: MediaProvenance[];
   searchableExtras: string;
+  dubVoice: string | null;
 }
 
 function isReusableMediaMime(mime: string): mime is MediaContent["mimeType"] {
@@ -461,6 +465,7 @@ type CollectedOwnerAsset = LibraryAsset & {
   _workTitle: string | null;
   _localDate: string;
   _versionLocalDates: string[];
+  _dubVoiceByRevisionId: Record<string, string>;
 };
 
 function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefined, ownerId: string): CollectedOwnerAsset[] {
@@ -652,6 +657,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
         opMeta?.providerId ?? "",
         opMeta?.modelId ?? "",
       ].filter(Boolean).join(" ")),
+      dubVoice: typeof content.dub?.voice === "string" && content.dub.voice.trim() ? content.dub.voice.trim() : null,
       ref: { kind: "artifact_revision", artifactId: row.artifact_id, revisionId: row.revision_id },
       versionLabel: `v${row.revision_number}`,
       revisionNumber: row.revision_number,
@@ -786,6 +792,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
         opMeta.providerId ?? "",
         opMeta.modelId ?? "",
       ].filter(Boolean).join(" ")),
+      dubVoice: null,
       ref: {
         kind: "attempt_output",
         runId: row.run_id,
@@ -914,6 +921,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
         opMeta.providerId ?? "",
         opMeta.modelId ?? "",
       ].filter(Boolean).join(" ")),
+      dubVoice: null,
       ref: {
         kind: "operation_output",
         runId: row.run_id,
@@ -983,7 +991,10 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       localDateKey(latest.createdAt),
       MEDIA_KIND_ALIASES[latest.mediaKind],
       SOURCE_CATEGORY_ALIASES[latest.sourceCategory],
-      ...limited.map(v => `${v.versionLabel} ${v.workTitle ?? ""} ${v.sourceNote} ${v.searchableExtras} ${v.createdAt.slice(0, 10)} ${localDateKey(v.createdAt)}`),
+      ...limited.map(v => {
+        const voiceLabel = v.dubVoice ? (EDGE_VOICE_LABEL_BY_ID.get(v.dubVoice) ?? "") : "";
+        return `${v.versionLabel} ${v.workTitle ?? ""} ${v.sourceNote} ${voiceLabel} ${v.searchableExtras} ${v.createdAt.slice(0, 10)} ${localDateKey(v.createdAt)}`;
+      }),
     ].join(" ").normalize("NFKC").toLocaleLowerCase();
     // 来源作品身份语料仅保留作品名、会话名、运行标题与素材标题，排除提示词/字幕全文，避免锁源时被无关作品正文误命中。
     const sourceScopeBlob = [
@@ -993,6 +1004,12 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       ...limited.flatMap(v => [v.workTitle ?? "", v.runTitle ?? ""]),
     ].join(" ").normalize("NFKC").toLocaleLowerCase();
     const versionLocalDates = [...new Set(limited.flatMap(v => [v.createdAt.slice(0, 10), localDateKey(v.createdAt)]))];
+    const dubVoiceByRevisionId: Record<string, string> = {};
+    for (const v of limited) {
+      if (v.ref.kind === "artifact_revision" && v.dubVoice) {
+        dubVoiceByRevisionId[v.ref.revisionId] = v.dubVoice;
+      }
+    }
 
     assets.push({
       id: groupId,
@@ -1018,6 +1035,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       _workTitle: latest.workTitle,
       _localDate: localDateKey(latest.createdAt),
       _versionLocalDates: versionLocalDates,
+      _dubVoiceByRevisionId: dubVoiceByRevisionId,
     });
   }
 
@@ -1224,6 +1242,8 @@ export interface OwnerLibraryIndexedAsset {
   sourceScopeSearch: string;
   sourceScopeCompact: string;
   titleKey: string;
+  /** 仅记录本资产各 artifact_revision 的真实 content.dub.voice（精确到修订本人，用于核实声线）。 */
+  dubVoiceByRevisionId: Readonly<Record<string, string>>;
 }
 
 /** 仅供同进程受控复用使用：返回当前账号全量可用作品库索引（无分页截断，避免仅用前 6 条充当去重全集）。 */
@@ -1245,6 +1265,7 @@ export function collectOwnerLibraryIndex(
       _workTitle,
       _localDate,
       _versionLocalDates,
+      _dubVoiceByRevisionId,
       ...asset
     } = entry;
     return {
@@ -1260,6 +1281,7 @@ export function collectOwnerLibraryIndex(
       sourceScopeSearch: _sourceScopeSearch,
       sourceScopeCompact: _sourceScopeCompact,
       titleKey: _titleKey,
+      dubVoiceByRevisionId: _dubVoiceByRevisionId,
     };
   });
 }
@@ -1314,6 +1336,7 @@ export function listLibraryAssets(
     _workTitle: _wt,
     _localDate: _ld,
     _versionLocalDates: _vld,
+    _dubVoiceByRevisionId: _dv,
     ...asset
   }) => asset);
   const last = visible.at(-1);

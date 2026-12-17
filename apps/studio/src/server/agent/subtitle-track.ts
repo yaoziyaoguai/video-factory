@@ -45,79 +45,227 @@ export function validateCues(
   }
 }
 
+const MAX_CUE_MS = 5200;
+const MAX_CUE_CHARS = 66;
+const PAUSE_BREAK_MS = 420;
+const EDGE_SNAP_MS = 380;
+
+const HARD_END_RE = /[。！？.!?][”’"'）)》】」』]?\s*$/u;
+const CLAUSE_END_RE = /[，,；;：:—–][”’"'）)》】」』]?\s*$/u;
+const ABBREV_END_RE =
+  /(?:^|[\s(（“"'「『【《])(?:Mr|Ms|Mrs|Dr|Prof|Sr|Jr|St|vs|No|Fig|Inc|Ltd|Co|etc|e\.g|i\.e|a\.m|p\.m|(?:[A-Za-z]\.)+[A-Za-z])\.$/i;
+const INITIAL_DOT_RE = /(?:^|[\s(（“"'「『【《])[A-Za-z]\.$/;
+const NUMBER_TAIL_RE = /(?:\d|%|‰|[零一二两三四五六七八九十百千万亿])\s*$/u;
+const UNIT_HEAD_RE =
+  /^(?:[年月天日周时分秒度米元块件台个家种步层批段句名位项次倍套座条栋间辆架艘棵株支根张片颗粒箱袋瓶杯克斤吨升亩顷瓦伏安赫兹万亿千百%‰]|公里|千米|厘米|毫米|微米|纳米|平米|平方米|平方公里|毫秒|分钟|小时|周年|余年|余座|余条|余家|余名|余万|以上|以下|以内|左右|(?:km|cm|mm|kg|mg|ml|gb|mb|kb|hz|khz|mhz|ghz|fps|ms|px)\b)/iu;
+
+const needsJoinSpace = (left: string, right: string) =>
+  Boolean(left && right && /[\p{Script=Latin}\d]$/u.test(left) && /^[\p{Script=Latin}\d]/u.test(right));
+
+function isAbbrevEnd(piece: string, prev: string, next: string): boolean {
+  const t = piece.trim();
+  if (!t.endsWith(".")) return false;
+  if (ABBREV_END_RE.test(t)) return true;
+  if (!INITIAL_DOT_RE.test(t)) return false;
+  const nt = next.trim();
+  return /^[A-Za-z]\./.test(nt) || (INITIAL_DOT_RE.test(prev.trim()) && /^[a-z\p{Script=Han}]/u.test(nt));
+}
+
+function isAtomicBoundary(left: string, prev: string, right: string): boolean {
+  const rt = right.trim();
+  return (
+    (NUMBER_TAIL_RE.test(left) && UNIT_HEAD_RE.test(rt)) ||
+    (/\d[.,]?\s*$/u.test(left) && /^[.,]?\d/u.test(rt)) ||
+    /[“‘（(《【「『\[]\s*$/u.test(left) ||
+    isAbbrevEnd(left, prev, right)
+  );
+}
+
 export function speechCues(
   timing: SpeechTiming,
   duration: number,
   script?: string,
 ): SubtitleCues {
-  const words = timing.words.filter(
-    (w) => w.durationMs > 0 && w.offsetMs < duration,
-  );
-  const labels =
-    script === undefined
-      ? words.map((w) => w.text)
-      : originalWords(words, script);
+  const words = timing.words.filter((w) => w.durationMs > 0 && w.offsetMs < duration);
   const cues: SubtitleCue[] = [];
-  let from = 0,
-    label = "";
-  for (let i = 0; i < words.length; i++) {
-    const word = words[i]!,
-      next = words[i + 1];
-    const piece = labels[i]!;
-    if (
-      label &&
-      /[\p{Script=Latin}\d]$/u.test(label) &&
-      /^[\p{Script=Latin}\d]/u.test(piece)
-    )
-      label += " ";
-    label += piece;
-    const end = Math.min(duration, word.offsetMs + word.durationMs);
-    if (
-      next &&
-      next.offsetMs - end < 420 &&
-      (!/[。！？.!?][”’"']?\s*$/u.test(piece) ||
-        /^(Mr|Ms|Mrs|Dr)\.$/i.test(piece.trim())) &&
-      label.length < 66 &&
-      end - words[from]!.offsetMs < 5200
-    )
-      continue;
+  const nearest = (value: number, edges: number[], other: number) => {
+    const matches = edges.filter(
+      (e) => Math.abs(e - value) <= EDGE_SNAP_MS && (value <= other ? e < other : e > other),
+    );
+    return matches.reduce(
+      (best, e) => (Math.abs(e - value) < Math.abs(best - value) ? e : best),
+      matches[0] ?? value,
+    );
+  };
+  const emitCue = (from: number, to: number, text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
     const first = words[from]!.offsetMs;
-    const nearest = (value: number, edges: number[], other: number) => {
-      const matches = edges.filter(
-        (e) =>
-          Math.abs(e - value) <= 380 &&
-          (value <= other ? e < other : e > other),
-      );
-      return matches.reduce(
-        (best, e) => (Math.abs(e - value) < Math.abs(best - value) ? e : best),
-        matches[0] ?? value,
-      );
-    };
+    const end = Math.min(duration, words[to]!.offsetMs + words[to]!.durationMs);
     const onset =
-      from === 0 &&
-      first === 0 &&
-      timing.starts[0] !== undefined &&
-      timing.starts[0] < end
+      from === 0 && first === 0 && timing.starts[0] !== undefined && timing.starts[0] < end
         ? timing.starts[0]
         : nearest(first, timing.starts, end);
     const start = Math.max(cues.at(-1)?.endMs ?? 0, onset);
-    const finish = Math.min(
-      duration,
-      nearest(end, timing.ends, start),
-      next?.offsetMs ?? duration,
-    );
-    if (finish > start && label.trim())
-      cues.push({
-        id: `cue-${cues.length + 1}`,
-        startMs: start,
-        endMs: finish,
-        text: label.trim(),
-      });
-    label = "";
-    from = i + 1;
+    const finish = Math.min(duration, nearest(end, timing.ends, start), words[to + 1]?.offsetMs ?? duration);
+    if (finish > start) cues.push({ id: `cue-${cues.length + 1}`, startMs: start, endMs: finish, text: trimmed });
+  };
+
+  if (script === undefined) {
+    let from = 0, label = "";
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i]!, next = words[i + 1], piece = word.text;
+      if (needsJoinSpace(label, piece)) label += " ";
+      label += piece;
+      const end = Math.min(duration, word.offsetMs + word.durationMs);
+      if (
+        next &&
+        next.offsetMs - end < PAUSE_BREAK_MS &&
+        (!/[。！？.!?][”’"']?\s*$/u.test(piece) || /^(Mr|Ms|Mrs|Dr)\.$/i.test(piece.trim())) &&
+        label.length < MAX_CUE_CHARS &&
+        end - words[from]!.offsetMs < MAX_CUE_MS
+      )
+        continue;
+      emitCue(from, i, label);
+      label = "";
+      from = i + 1;
+    }
+    validateCues(cues, duration);
+    return cues;
+  }
+
+  // 带原稿时按强句末和真实停顿分自然句段，超长句做线性无递归的均衡切分（优先句内自然标点）。
+  const labels = originalWords(words, script);
+  let spanStart = 0, prevNonEmpty = "", pendingHardEnd = false;
+  for (let i = 0; i < words.length; i++) {
+    const next = words[i + 1], piece = labels[i]!, nextPiece = labels[i + 1] ?? "";
+    const end = Math.min(duration, words[i]!.offsetMs + words[i]!.durationMs);
+    const realPause = Boolean(next && next.offsetMs - end >= PAUSE_BREAK_MS);
+    if (HARD_END_RE.test(piece) && !isAbbrevEnd(piece, prevNonEmpty, nextPiece) && !(/\d\.\s*$/u.test(piece) && /^\s*\d/u.test(nextPiece))) {
+      pendingHardEnd = true;
+    }
+    if (piece.trim()) prevNonEmpty = piece;
+    if (!next || realPause || (pendingHardEnd && Boolean(nextPiece.trim()))) {
+      emitScriptSpan(words, labels, spanStart, i, duration, emitCue);
+      spanStart = i + 1;
+      prevNonEmpty = "";
+      pendingHardEnd = false;
+    }
   }
   validateCues(cues, duration);
   return cues;
+}
+
+function emitScriptSpan(
+  words: readonly SpeechBoundary[],
+  labels: readonly string[],
+  spanStart: number,
+  spanEnd: number,
+  duration: number,
+  emitCue: (from: number, to: number, text: string) => void,
+) {
+  // 折叠 originalWords 的空续延词进非空词块，保护多词口语数字时长，并使单窗口上限<=65项保证 O(N)。
+  const units: Array<{ startIdx: number; endIdx: number; offsetMs: number; endMs: number; text: string; chars: number }> = [];
+  let leadEmpty: number | null = null;
+  for (let i = spanStart; i <= spanEnd; i++) {
+    const piece = labels[i]!, endMs = Math.min(duration, words[i]!.offsetMs + words[i]!.durationMs);
+    if (!piece.trim()) {
+      const prev = units.at(-1);
+      if (prev) {
+        prev.endIdx = i;
+        prev.endMs = Math.max(prev.endMs, endMs);
+        prev.text += piece;
+      } else if (leadEmpty === null) leadEmpty = i;
+      continue;
+    }
+    const startIdx = leadEmpty ?? i;
+    const text = (leadEmpty === null ? "" : labels.slice(leadEmpty, i).join("")) + piece;
+    leadEmpty = null;
+    units.push({ startIdx, endIdx: i, offsetMs: words[startIdx]!.offsetMs, endMs, text, chars: text.replace(/[^\p{L}\p{N}]/gu, "").length });
+  }
+  if (!units.length) return;
+
+  const count = units.length;
+  const spaceBefore = new Uint8Array(count);
+  const prefLen = new Int32Array(count + 1);
+  const prefChars = new Int32Array(count + 1);
+  const leadWs = new Int32Array(count);
+  const trailWs = new Int32Array(count);
+  for (let u = 0; u < count; u++) {
+    const text = units[u]!.text;
+    const sp = u > 0 && needsJoinSpace(units[u - 1]!.text, text) ? 1 : 0;
+    spaceBefore[u] = sp;
+    prefLen[u + 1] = prefLen[u]! + sp + text.length;
+    prefChars[u + 1] = prefChars[u]! + units[u]!.chars;
+    leadWs[u] = text.length - text.trimStart().length;
+    trailWs[u] = text.length - text.trimEnd().length;
+  }
+  const spanLen = (a: number, b: number) =>
+    prefLen[b + 1]! - prefLen[a]! - spaceBefore[a]! - leadWs[a]! - trailWs[b]!;
+  const spanChars = (a: number, b: number) => prefChars[b + 1]! - prefChars[a]!;
+  const spanDur = (a: number, b: number) => units[b]!.endMs - units[a]!.offsetMs;
+  const emitUnits = (a: number, b: number) => {
+    let text = "";
+    for (let u = a; u <= b; u++) {
+      if (needsJoinSpace(text, units[u]!.text)) text += " ";
+      text += units[u]!.text;
+    }
+    emitCue(units[a]!.startIdx, units[b]!.endIdx, text);
+  };
+
+  const last = count - 1;
+  for (let cur = 0; cur <= last; ) {
+    const remDur = spanDur(cur, last), remLen = spanLen(cur, last);
+    if (cur === last || (remDur < MAX_CUE_MS && remLen < MAX_CUE_CHARS) || (spanChars(cur, last) <= 5 && remLen <= MAX_CUE_CHARS)) {
+      emitUnits(cur, last);
+      break;
+    }
+    let maxCut = cur - 1, strictMaxCut = cur - 1;
+    while (maxCut + 1 < last && spanDur(cur, maxCut + 1) < MAX_CUE_MS && spanLen(cur, maxCut + 1) <= MAX_CUE_CHARS) {
+      maxCut++;
+      if (spanLen(cur, maxCut) < MAX_CUE_CHARS) strictMaxCut = maxCut;
+    }
+    if (maxCut < cur) {
+      emitUnits(cur, cur);
+      cur++;
+      continue;
+    }
+
+    const pieces = Math.max(2, Math.ceil(remDur / (MAX_CUE_MS - 1)), Math.ceil(remLen / (MAX_CUE_CHARS - 1)));
+    const byDur = remDur / MAX_CUE_MS >= remLen / MAX_CUE_CHARS;
+    const target = (byDur ? remDur : remLen) / pieces;
+    const curStartMs = units[cur]!.offsetMs;
+
+    let bestPunct = -1, bestPunctScore = Infinity;
+    let bestPlain = -1, bestPlainScore = Infinity;
+    let bestSafe = -1, bestSafeScore = Infinity;
+    for (let k = cur; k <= maxCut; k++) {
+      const nextUnit = units[k + 1]!;
+      if (nextUnit.offsetMs <= curStartMs) continue;
+      const leftText = units[k]!.text, rightText = nextUnit.text;
+      if (isAtomicBoundary(leftText, k > cur ? units[k - 1]!.text : "", rightText)) continue;
+
+      const leftLen = spanLen(cur, k);
+      const score = Math.abs((byDur ? spanDur(cur, k) : leftLen) - target);
+      if (leftLen < MAX_CUE_CHARS && score < bestSafeScore) { bestSafeScore = score; bestSafe = k; }
+
+      const leftChars = spanChars(cur, k), rightChars = spanChars(k + 1, last), rightDur = spanDur(k + 1, last);
+      if (leftChars < 3 || rightChars < 3 || (rightDur < 450 && rightChars <= 3)) continue;
+
+      const isClause = CLAUSE_END_RE.test(leftText) && !(/\d,\s*$/u.test(leftText) && /^\s*\d/u.test(rightText));
+      if (isClause) {
+        // 允许自然标点断点恰好落在 66 字符处，避免错过句内逗号。
+        if (score < bestPunctScore) { bestPunctScore = score; bestPunct = k; }
+      } else if (leftLen < MAX_CUE_CHARS && score < bestPlainScore) {
+        bestPlainScore = score;
+        bestPlain = k;
+      }
+    }
+    const fallbackCut = strictMaxCut >= cur ? strictMaxCut : maxCut;
+    const chosen = bestPunct >= 0 ? bestPunct : bestPlain >= 0 ? bestPlain : bestSafe >= 0 ? bestSafe : fallbackCut;
+    emitUnits(cur, chosen);
+    cur = chosen + 1;
+  }
 }
 
 export function projectCues(

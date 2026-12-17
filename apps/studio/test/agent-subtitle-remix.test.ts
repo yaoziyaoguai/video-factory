@@ -121,6 +121,279 @@ test("CAP-03 字幕保留数字原稿、真实停顿、重复镜头的剪点和�
   });
 });
 
+test("CAP-03 带原稿逐词字幕：长句优先自然标点均衡切分，保护数字单位与无极短尾，保持短句/无稿/缩写/超长稳健", () => {
+  const buildWords = (
+    items: Array<readonly [string, number]>,
+    startMs = 0,
+    gapMs = 10,
+  ) => {
+    let cursor = startMs;
+    return items.map(([text, durationMs]) => {
+      const word = { text, offsetMs: cursor, durationMs };
+      cursor += durationMs + gapMs;
+      return word;
+    });
+  };
+
+  // 1) 三类虚构同形长句（>5.2s 且含句内逗号）：必须优先在逗号切分，绝不跨逗号硬切到词中或留极短尾。
+  {
+    // 形态一：“…品牌，经典｜产品…”
+    const script = "作为深耕工艺二十余年的匠心品牌，经典手作点心一直深受各地食客喜爱。";
+    const words = buildWords([
+      ["作为", 380], ["深耕", 420], ["工艺", 420], ["二十", 420], ["余年", 420],
+      ["的", 200], ["匠心", 480], ["品牌", 520],
+      ["经典", 520], ["手作", 520], ["点心", 520], ["一直", 420], ["深受", 420],
+      ["各地", 420], ["食客", 420], ["喜爱", 460],
+    ], 100);
+    const duration = words.at(-1)!.offsetMs + words.at(-1)!.durationMs + 120;
+    const cues = speechCues({ words, starts: [], ends: [] }, duration, script);
+    assert.deepEqual(
+      cues.map((c) => c.text),
+      ["作为深耕工艺二十余年的匠心品牌，", "经典手作点心一直深受各地食客喜爱。"],
+    );
+    assert.equal(cues[0]!.startMs, words[0]!.offsetMs);
+    assert.equal(cues[0]!.endMs, words[7]!.offsetMs + words[7]!.durationMs);
+    assert.equal(cues[1]!.startMs, words[8]!.offsetMs);
+    assert.equal(cues[1]!.endMs, words.at(-1)!.offsetMs + words.at(-1)!.durationMs);
+    assert.equal(cues.map((c) => c.text).join(""), script);
+  }
+
+  {
+    // 形态二：“我们通过…，把…发展成现代化｜食品工业。”
+    const script = "我们通过全链路温控与标准烘焙工艺，把传统手工作坊发展成现代化食品园区。";
+    const words = buildWords([
+      ["我们", 340], ["通过", 360], ["全链路", 520], ["温控", 420], ["与", 180],
+      ["标准", 420], ["烘焙", 420], ["工艺", 460],
+      ["把", 180], ["传统", 400], ["手工", 400], ["作坊", 420], ["发展成", 500],
+      ["现代化", 500], ["食品", 380], ["园区", 420],
+    ], 0);
+    const duration = words.at(-1)!.offsetMs + words.at(-1)!.durationMs + 100;
+    const cues = speechCues({ words, starts: [], ends: [] }, duration, script);
+    assert.deepEqual(
+      cues.map((c) => c.text),
+      ["我们通过全链路温控与标准烘焙工艺，", "把传统手工作坊发展成现代化食品园区。"],
+    );
+    assert.equal(cues.map((c) => c.text).join(""), script);
+  }
+
+  {
+    // 形态三：“…基地，全球｜11座…”且原稿数字由口语多词 ["十", "一"] 映射。
+    const script = "目前园区已在国内外建成原料生态基地，全球11座智能工厂同步协同运转。";
+    const words = buildWords([
+      ["目前", 400], ["园区", 420], ["已在", 380], ["国内外", 540], ["建成", 420],
+      ["原料", 420], ["生态", 420], ["基地", 480],
+      ["全球", 460], ["十", 240], ["一", 260], ["座", 280], ["智能", 420],
+      ["工厂", 420], ["同步", 420], ["协同", 420], ["运转", 460],
+    ], 50);
+    const duration = words.at(-1)!.offsetMs + words.at(-1)!.durationMs + 100;
+    const cues = speechCues({ words, starts: [], ends: [] }, duration, script);
+    assert.deepEqual(
+      cues.map((c) => c.text),
+      ["目前园区已在国内外建成原料生态基地，", "全球11座智能工厂同步协同运转。"],
+    );
+    assert.equal(cues[1]!.startMs, words[8]!.offsetMs);
+    assert.equal(cues.map((c) => c.text).join(""), script);
+  }
+
+  // 2) 短句不碎；含顿号与逗号的长句优先在逗号切分，避免拆散顿号并列短语。
+  {
+    const shortScript = "经过三道清选，颗粒更加饱满，香气也更醇厚。";
+    const shortWords = buildWords([
+      ["经过", 320], ["三道", 360], ["清选", 420], ["颗粒", 380],
+      ["更加", 340], ["饱满", 420], ["香气", 380], ["也更", 340], ["醇厚", 440],
+    ], 120);
+    const shortDur = shortWords.at(-1)!.offsetMs + shortWords.at(-1)!.durationMs + 100;
+    const shortCues = speechCues(
+      { words: shortWords, starts: [100], ends: [shortDur - 80] },
+      shortDur,
+      shortScript,
+    );
+    assert.deepEqual(shortCues, [
+      { id: "cue-1", startMs: 100, endMs: shortDur - 80, text: shortScript },
+    ]);
+
+    const listScript = "我们先后建成了原料基地、烘焙车间、品控中心，打造出覆盖全国的现代供应链体系。";
+    const listWords = buildWords([
+      ["我们", 340], ["先后", 340], ["建成了", 460], ["原料", 420], ["基地", 420],
+      ["烘焙", 420], ["车间", 440], ["品控", 440], ["中心", 460],
+      ["打造出", 480], ["覆盖", 400], ["全国", 400], ["的", 180], ["现代", 420],
+      ["供应链", 520], ["体系", 440],
+    ], 0);
+    const listDur = listWords.at(-1)!.offsetMs + listWords.at(-1)!.durationMs + 100;
+    const listCues = speechCues({ words: listWords, starts: [], ends: [] }, listDur, listScript);
+    assert.deepEqual(
+      listCues.map((c) => c.text),
+      ["我们先后建成了原料基地、烘焙车间、品控中心，", "打造出覆盖全国的现代供应链体系。"],
+    );
+  }
+
+  // 3) 无标点长句：绝不割断“数字+单位”（11座 / 2018年 / 3.5 km / 98.5%），不留极短尾，保留原稿全字。
+  {
+    const noPunctScript =
+      "如今这套自主研发的柔性装配系统已经稳定服务全球11座主力园区和2018年投产的精密车间。";
+    const words = buildWords([
+      ["如今", 340], ["这套", 340], ["自主", 360], ["研发", 360], ["的", 180],
+      ["柔性", 360], ["装配", 360], ["系统", 360], ["已经", 340], ["稳定", 340],
+      ["服务", 340], ["全球", 340], ["十", 180], ["一", 180], ["座", 260],
+      ["主力", 360], ["园区", 360], ["和", 180], ["二零一八", 480], ["年", 240],
+      ["投产", 360], ["的", 180], ["精密", 360], ["车间", 400],
+    ], 0);
+    const duration = words.at(-1)!.offsetMs + words.at(-1)!.durationMs + 100;
+    const cues = speechCues({ words, starts: [], ends: [] }, duration, noPunctScript);
+    assert.equal(cues.length, 2);
+    assert.equal(cues.map((c) => c.text).join(""), noPunctScript);
+    for (const cue of cues) {
+      assert.doesNotMatch(cue.text, /(?:11|2018)$/);
+      assert.doesNotMatch(cue.text, /^[座年]/);
+      assert.ok(cue.text.replace(/[^\p{L}\p{N}]/gu, "").length >= 6, cue.text);
+    }
+  }
+
+  {
+    // 英文小数+单位无标点超长句：three point five -> "3.5 "，绝不在 "3.5" 和 "km" 或 "98.5" 和 "%" 之间割断。
+    const enUnitScript =
+      "Our automated delivery line runs across 3.5 km of closed rails with 98.5% stability every single morning.";
+    const words = buildWords([
+      ["Our", 280], ["automated", 460], ["delivery", 460], ["line", 360], ["runs", 360],
+      ["across", 420], ["three", 240], ["point", 220], ["five", 260], ["km", 360],
+      ["of", 200], ["closed", 400], ["rails", 420], ["with", 280], ["ninety", 240],
+      ["eight", 220], ["point", 220], ["five", 240], ["percent", 320],
+      ["stability", 480], ["every", 360], ["single", 380], ["morning", 460],
+    ], 0);
+    const duration = words.at(-1)!.offsetMs + words.at(-1)!.durationMs + 100;
+    const cues = speechCues({ words, starts: [], ends: [] }, duration, enUnitScript);
+    assert.equal(cues.length, 2);
+    assert.equal(cues.map((c) => c.text).join(" "), enUnitScript);
+    for (const cue of cues) {
+      assert.doesNotMatch(cue.text, /3\.5$/);
+      assert.doesNotMatch(cue.text, /^km\b/i);
+      assert.doesNotMatch(cue.text, /98\.5$/);
+      assert.doesNotMatch(cue.text, /^%/);
+    }
+  }
+
+  // 4) 无稿（script === undefined）保持原 ASR/贪心切分与 nearest 时码吸附，丝毫不受新逻辑影响。
+  {
+    const words = buildWords([
+      ["作为", 500], ["深耕", 500], ["工艺", 500], ["品牌，", 500],
+      ["经典", 500], ["手作", 500], ["点心", 500], ["一直", 500],
+      ["深受", 500], ["各地", 500], ["食客", 500], ["喜爱。", 500],
+    ], 100, 10);
+    const duration = words.at(-1)!.offsetMs + words.at(-1)!.durationMs + 100;
+    const starts = [80, 5715];
+    const ends = [5700, 6220];
+    const asrCues = speechCues({ words, starts, ends }, duration);
+    assert.equal(asrCues.length, 2);
+    // 无稿仍按原 5200ms 贪心在 11 词（5600ms）处切，不在第 4 词逗号处提前切，且保留 nearest 吸附。
+    assert.equal(asrCues[0]!.text, "作为深耕工艺品牌，经典手作点心一直深受各地食客");
+    assert.equal(asrCues[0]!.startMs, 80);
+    assert.equal(asrCues[0]!.endMs, 5700);
+    assert.equal(asrCues[1]!.text, "喜爱。");
+    assert.equal(asrCues[1]!.startMs, 5715);
+    assert.equal(asrCues[1]!.endMs, 6220);
+  }
+
+  // 5) 英文缩写（Dr. / Ms. / U.S.）与小数点不误断句；超长时在自然逗号切分。
+  {
+    const abbrevShort = "Dr. Lin and Ms. Wu inspected 3.5 km of the U.S. test track today.";
+    const words = buildWords([
+      ["Dr", 240], ["Lin", 260], ["and", 180], ["Ms", 240], ["Wu", 240],
+      ["inspected", 440], ["three", 200], ["point", 180], ["five", 220], ["km", 280],
+      ["of", 160], ["the", 160], ["U", 160], ["S", 180], ["test", 300],
+      ["track", 300], ["today", 360],
+    ], 0);
+    const duration = words.at(-1)!.offsetMs + words.at(-1)!.durationMs + 100;
+    const cues = speechCues({ words, starts: [], ends: [] }, duration, abbrevShort);
+    assert.deepEqual(cues.map((c) => c.text), [abbrevShort]);
+
+    const abbrevLong =
+      "Dr. Lin and Prof. Chen reviewed the U.S. lab data, and they confirmed stable output across every unit.";
+    const longWords = buildWords([
+      ["Dr", 260], ["Lin", 300], ["and", 200], ["Prof", 280], ["Chen", 320],
+      ["reviewed", 440], ["the", 200], ["U", 180], ["S", 200], ["lab", 320],
+      ["data", 420], ["and", 240], ["they", 260], ["confirmed", 480],
+      ["stable", 420], ["output", 420], ["across", 400], ["every", 380], ["unit", 420],
+    ], 0);
+    const longDur = longWords.at(-1)!.offsetMs + longWords.at(-1)!.durationMs + 100;
+    const longCues = speechCues({ words: longWords, starts: [], ends: [] }, longDur, abbrevLong);
+    assert.deepEqual(longCues.map((c) => c.text), [
+      "Dr. Lin and Prof. Chen reviewed the U.S. lab data,",
+      "and they confirmed stable output across every unit.",
+    ]);
+  }
+
+  // 6) 超长无标点大段（2400 词）：无递归、线性完成、全字不漏、无数字单位割断、无极短尾。
+  {
+    const tokenPairs: Array<readonly [string, number]> = [];
+    const scriptParts: string[] = [];
+    for (let i = 0; i < 800; i++) {
+      if (i % 10 === 5) {
+        tokenPairs.push(["十二", 120], ["座", 100], ["车间", 120]);
+        scriptParts.push("12座车间");
+      } else {
+        tokenPairs.push(["智能", 120], ["温控", 110], ["工序", 110]);
+        scriptParts.push("智能温控工序");
+      }
+    }
+    const hugeScript = scriptParts.join("");
+    const hugeWords = buildWords(tokenPairs, 0, 5);
+    const hugeDur = hugeWords.at(-1)!.offsetMs + hugeWords.at(-1)!.durationMs + 100;
+    const t0 = performance.now();
+    const hugeCues = speechCues({ words: hugeWords, starts: [], ends: [] }, hugeDur, hugeScript);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 500, `2400 词无标点段落切分耗时过长: ${elapsedMs.toFixed(1)}ms`);
+    validateCues(hugeCues, hugeDur);
+    assert.equal(hugeCues.map((c) => c.text).join(""), hugeScript);
+    for (const cue of hugeCues) {
+      assert.ok(cue.endMs - cue.startMs < 5200, `单条超长: ${cue.endMs - cue.startMs}ms`);
+      assert.ok(cue.text.length < 66, `单条超字数: ${cue.text.length}`);
+      assert.doesNotMatch(cue.text, /12$/);
+      assert.doesNotMatch(cue.text, /^座/);
+    }
+    assert.ok(hugeCues.at(-1)!.text.length >= 6, `末尾出现极短尾: ${hugeCues.at(-1)!.text}`);
+  }
+
+  // 7) 边界：短句分号不碎、时长未到 5.2s 但字符数 >= 66 在逗号切、句末数字口语多词保留断句。
+  {
+    const semiShort = "左侧负责分选；右侧负责包装。";
+    const semiWords = buildWords([
+      ["左侧", 320], ["负责", 320], ["分选", 400], ["右侧", 320], ["负责", 320], ["包装", 400],
+    ], 0);
+    const semiDur = semiWords.at(-1)!.offsetMs + semiWords.at(-1)!.durationMs + 100;
+    assert.deepEqual(
+      speechCues({ words: semiWords, starts: [], ends: [] }, semiDur, semiShort).map((c) => c.text),
+      [semiShort],
+    );
+
+    const fastCharScript =
+      "Every workshop updates real-time telemetry across thirty stations, and local monitors log steady thermal curves.";
+    const fastWords = buildWords([
+      ["Every", 180], ["workshop", 220], ["updates", 220], ["real", 160], ["time", 160],
+      ["telemetry", 260], ["across", 200], ["thirty", 200], ["stations", 240],
+      ["and", 140], ["local", 180], ["monitors", 240], ["log", 160], ["steady", 200],
+      ["thermal", 220], ["curves", 240],
+    ], 0);
+    const fastDur = fastWords.at(-1)!.offsetMs + fastWords.at(-1)!.durationMs + 100;
+    assert.ok(fastDur < 5200);
+    const fastCues = speechCues({ words: fastWords, starts: [], ends: [] }, fastDur, fastCharScript);
+    assert.deepEqual(fastCues.map((c) => c.text), [
+      "Every workshop updates real-time telemetry across thirty stations,",
+      "and local monitors log steady thermal curves.",
+    ]);
+
+    const numEndScript = "本次检测共完成12。下一阶段立即启动。";
+    const numEndWords = buildWords([
+      ["本次", 320], ["检测", 320], ["共", 180], ["完成", 340], ["十", 200], ["二", 220],
+      ["下一", 320], ["阶段", 340], ["立即", 320], ["启动", 360],
+    ], 0);
+    const numEndDur = numEndWords.at(-1)!.offsetMs + numEndWords.at(-1)!.durationMs + 100;
+    const numEndCues = speechCues({ words: numEndWords, starts: [], ends: [] }, numEndDur, numEndScript);
+    assert.deepEqual(numEndCues.map((c) => c.text), ["本次检测共完成12。", "下一阶段立即启动。"]);
+    assert.equal(numEndCues[0]!.endMs, numEndWords[5]!.offsetMs + numEndWords[5]!.durationMs);
+    assert.equal(numEndCues[1]!.startMs, numEndWords[6]!.offsetMs);
+  }
+});
+
 test("CAP-03/05 字幕校对和认可后，不经 Pi、报价与授权，直接重合成同一事项", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "frame-remix-"));
   const ffmpeg = process.env.FRAME_TEST_CAPTION_FFMPEG;

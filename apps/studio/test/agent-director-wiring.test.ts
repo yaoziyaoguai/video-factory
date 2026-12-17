@@ -1499,7 +1499,7 @@ test("6. 生产隔离装配（creativeRunner）系统提示词替换为原生 /s
     },
   ]);
   assert.match(observedSystemPrompt, /阅读技能参考文件用原生 read（\/skills 下只读资源）；代码工程在 \/workspace 用 write\/edit\/bash 准备和执行/);
-  assert.match(observedSystemPrompt, /创作工程位于 \/workspace，Skill 资源位于 \/skills 且只读/);
+  assert.match(observedSystemPrompt, /创作工程位于 \/workspace，Skill 资源位于 \/skills 且只读；跨工具读写的文件存 \/workspace，\/tmp 只在单次 bash 有效，等写完再读/);
   assert.ok(!observedSystemPrompt.includes("read_skill_file"), "真实生产装配进入模型的系统提示词不得残留 read_skill_file");
   for (const skillName of ["multi-source-director", "flow-video", "video-generation", "flow-music", "colab-ltx-video"]) {
     assert.ok(observedSystemPrompt.includes(`<name>${skillName}</name>`), `生产装配应保留可见技能 ${skillName}`);
@@ -1537,9 +1537,20 @@ test("6. 生产隔离装配（creativeRunner）系统提示词替换为原生 /s
   }
   const editVideoDef = defs.find(def => def.name === "edit_video");
   const feedbackDef = defs.find(def => def.name === "record_work_feedback");
-  assert.ok(editVideoDef?.description.includes("段内相对毫秒") && editVideoDef.description.includes("flipHorizontal") && editVideoDef.description.includes("全画面转码"));
+  assert.ok(
+    editVideoDef?.description.includes("patch(runId+baseRevisionId)")
+      && editVideoDef.description.includes("nextShotFirstFrameMs")
+      && editVideoDef.description.includes("targetLastFrameMs")
+      && editVideoDef.description.includes("段内相对毫秒")
+      && editVideoDef.description.includes("flipHorizontal")
+      && editVideoDef.description.includes("全画面转码"),
+  );
   assert.ok(feedbackDef?.description.includes("run.segments") && feedbackDef.description.includes("时间线"));
   const directorSkill = await readFile(path.join(defaultSkillsRoot, "multi-source-director/SKILL.md"), "utf8");
+  assert.match(directorSkill, /返修上一版原生剪辑稿优先用.*runId, baseRevisionId.*继承.*切点/);
+  assert.match(directorSkill, /实际 API 支持的参数与可行性.*如实分流/);
+  assert.match(directorSkill, /左闭右开.*nextShotFirstFrameMs.*targetLastFrameMs/);
+  assert.match(directorSkill, /framing.*前、中、后帧.*头顶留白.*工牌.*硬字幕.*遮挡/);
   assert.match(directorSkill, /可见文字.*商标.*反字/);
   assert.match(directorSkill, /受授权.*相邻.*朝向.*附件.*景别/);
   assert.match(directorSkill, /硬字幕.*角标.*样式/);

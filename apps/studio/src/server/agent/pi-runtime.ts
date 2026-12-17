@@ -328,7 +328,7 @@ export class PiRuntimeHost {
       systemPrompt: buildAgentSystemPrompt(Boolean(this.options.creativeRunner)),
       // 原生 read 已让 SDK 自己展示 Skill 目录；旧装配仍使用间接读取目录。
       appendSystemPromptOverride: base => this.options.creativeRunner
-        ? [...base, "创作工程位于 /workspace，Skill 资源位于 /skills 且只读。隔离镜像有 Node.js、Python3/Pillow、Chromium CLI 与 FFmpeg；执行区无网络和宿主凭据。Skill 的其他依赖或宿主专有工具缺失时如实说明，供应商能力走 Frame 已有业务工具。",
+        ? [...base, "创作工程位于 /workspace，Skill 资源位于 /skills 且只读；跨工具读写的文件存 /workspace，/tmp 只在单次 bash 有效，等写完再读。隔离镜像有 Node.js、Python3/Pillow、Chromium CLI 与 FFmpeg；执行区无网络和宿主凭据。Skill 的其他依赖或宿主专有工具缺失时如实说明，供应商能力走 Frame 已有业务工具。",
           "用户明确委托代码渲染时，沿用目标作品，没有作品先 start_work。用 publish_project 封存工程，拿到修订后用 render_project 提交渲染。"]
         : [...base, formatSkillsForPrompt(loader.getSkills().skills, "indirect")],
     });

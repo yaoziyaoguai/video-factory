@@ -3519,4 +3519,379 @@ describe("审阅认可与后续动作收敛回归", () => {
     expect(screen.queryByText("继续需要可用的文本模型")).toBeNull();
     expect(screen.queryByText(/将排队/)).toBeNull();
   });
+
+  it("同作品同名独立视频项按原树序固定标出「成片 1」「成片 2」，不随排序/审批/升版/看旧版跳号且不改发往服务端的载荷与业务文案", async () => {
+    const longTitle = "透明工厂全景导览横屏高清成片（含字幕配音完整交付版）";
+    const vid1v1: ContentSource = { kind: "artifact_revision", artifactId: "art-dup-1", revisionId: "dup-1-rev-1", digest: "sha256:d1v1" };
+    const vid1v2: ContentSource = { kind: "artifact_revision", artifactId: "art-dup-1", revisionId: "dup-1-rev-2", digest: "sha256:d1v2" };
+    const vid2v1: ContentSource = { kind: "artifact_revision", artifactId: "art-dup-2", revisionId: "dup-2-rev-1", digest: "sha256:d2v1" };
+    const clipA: ContentSource = { kind: "artifact_revision", artifactId: "art-clip-a", revisionId: "clip-a-rev-1", digest: "sha256:ca1" };
+    const clipB: ContentSource = { kind: "artifact_revision", artifactId: "art-clip-b", revisionId: "clip-b-rev-1", digest: "sha256:cb1" };
+
+    // 同作品下两条同名 role=video 独立项（均 v1），且第 2 条时间更新（rankedVideos 会将其排在上方）；
+    // 另附两条同名 role=clip 与一个单视频对照作品，验证只有同名独立 video 才出现「成片 1」「成片 2」。
+    let dupWork: Work = {
+      id: "work-dup-video",
+      title: "导览成片返修",
+      revision: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:02:00.000Z",
+      reviewGroups: [{
+        id: "grp-video",
+        title: "成片审阅",
+        revision: 1,
+        nextIntent: null,
+        items: [
+          { id: "item-vid-1", label: longTitle, role: "video", required: true, draft: vid1v1, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+          { id: "item-vid-2", label: longTitle, role: "video", required: true, draft: vid2v1, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+          { id: "item-clip-1", label: "开场原片", role: "clip", required: false, draft: clipA, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+          { id: "item-clip-2", label: "开场原片", role: "clip", required: false, draft: clipB, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+        ],
+      }],
+    };
+    const singleVideoWork: Work = {
+      id: "work-single-video",
+      title: "单成片对照",
+      revision: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      reviewGroups: [{
+        id: "grp-single",
+        title: "成片审阅",
+        revision: 1,
+        nextIntent: null,
+        items: [
+          { id: "item-single", label: longTitle, role: "video", required: true, draft: vid1v2, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+        ],
+      }],
+    };
+
+    const rev1v1: ArtifactRevision = { ...videoRevisionFixture("art-dup-1", "dup-1-rev-1", "run-dup-1", "blob-dup-1v1"), revisionNumber: 1, createdAt: "2026-01-01T00:01:00.000Z" };
+    const rev1v2: ArtifactRevision = { ...videoRevisionFixture("art-dup-1", "dup-1-rev-2", "run-dup-1b", "blob-dup-1v2"), revisionNumber: 2, baseRevisionId: "dup-1-rev-1", createdAt: "2026-01-01T00:03:00.000Z" };
+    const rev2v1: ArtifactRevision = { ...videoRevisionFixture("art-dup-2", "dup-2-rev-1", "run-dup-2", "blob-dup-2v1"), revisionNumber: 1, createdAt: "2026-01-01T00:02:00.000Z" };
+    const revClipA: ArtifactRevision = { ...videoRevisionFixture("art-clip-a", "clip-a-rev-1", "run-clip-a", "blob-ca"), revisionNumber: 1 };
+    const revClipB: ArtifactRevision = { ...videoRevisionFixture("art-clip-b", "clip-b-rev-1", "run-clip-b", "blob-cb"), revisionNumber: 1 };
+
+    const harness = installStageRoutes({
+      works: [dupWork, singleVideoWork],
+      artifacts: [
+        { ...artifactFixture("art-dup-1", longTitle, "dup-1-rev-1", 1, "video", dupWork.id), updatedAt: "2026-01-01T00:01:00.000Z" },
+        { ...artifactFixture("art-dup-2", longTitle, "dup-2-rev-1", 1, "video", dupWork.id), updatedAt: "2026-01-01T00:02:00.000Z" },
+        artifactFixture("art-clip-a", "开场原片", "clip-a-rev-1", 1, "video", dupWork.id),
+        artifactFixture("art-clip-b", "开场原片", "clip-b-rev-1", 1, "video", dupWork.id),
+      ],
+      onRequest: (url, call) => {
+        if (url.endsWith("/revisions/dup-1-rev-1")) return { status: 200, body: rev1v1 };
+        if (url.endsWith("/revisions/dup-1-rev-2")) return { status: 200, body: rev1v2 };
+        if (url.endsWith("/revisions/dup-2-rev-1")) return { status: 200, body: rev2v1 };
+        if (url.endsWith("/revisions/clip-a-rev-1")) return { status: 200, body: revClipA };
+        if (url.endsWith("/revisions/clip-b-rev-1")) return { status: 200, body: revClipB };
+        if (call.method === "POST" && url.endsWith("/messages")) {
+          const payload = call.body as MessageInput;
+          const confirmation = payload.reviewConfirmation;
+          if (confirmation && !("kind" in confirmation) && confirmation.action === "approve" && confirmation.items.some(entry => entry.itemId === "item-vid-1")) {
+            dupWork = {
+              ...dupWork,
+              revision: dupWork.revision + 1,
+              reviewGroups: dupWork.reviewGroups.map(g => ({
+                ...g,
+                items: g.items.map(it => it.id === "item-vid-1"
+                  ? { ...it, approved: it.draft, confirmationId: "conf-dup-1", approvedAt: "2026-01-01T00:02:30.000Z" }
+                  : it),
+              })),
+            };
+            harness.snapshot.works = [dupWork, singleVideoWork];
+          }
+        }
+        return null;
+      },
+    });
+
+    const view = renderAt("/agent/conv-w");
+    // 较新的 item-vid-2 会被 rankedVideos 排在首位并自动打开，但按原始树序仍固定是「成片 2」。
+    await screen.findByRole("heading", { level: 4, name: `成片 2 ${longTitle}` });
+    const pendingLane = screen.getByRole("region", { name: "未确认" });
+    const openVid2 = within(pendingLane).getByRole("button", { name: new RegExp(`审阅成片 2 · ${longTitle}`) });
+    const openVid1 = within(pendingLane).getByRole("button", { name: new RegExp(`审阅成片 1 · ${longTitle}`) });
+    expect(openVid2).toBeInTheDocument();
+    expect(openVid1).toBeInTheDocument();
+    // 确认 clip 角色同名项不加「成片 N」前缀。
+    expect(within(pendingLane).queryByText("成片 3")).toBeNull();
+    expect(within(pendingLane).getAllByText("开场原片")).toHaveLength(2);
+    // 底部确认按钮清晰指向「成片 2 v1」。
+    expect(await screen.findByRole("button", { name: `认可 成片 2 v1 · ${longTitle}` })).toHaveTextContent("认可 成片 2 v1");
+
+    // 实点切到「成片 1」，核对标题、认可按钮与发往服务端的精确载荷/原业务文案。
+    await userEvent.click(openVid1);
+    await screen.findByRole("heading", { level: 4, name: `成片 1 ${longTitle}` });
+    const approveBtn1 = await screen.findByRole("button", { name: `认可 成片 1 v1 · ${longTitle}` });
+    expect(approveBtn1).toHaveTextContent("认可 成片 1 v1");
+    await userEvent.click(approveBtn1);
+
+    const approvePost = harness.calls.find(call => call.method === "POST" && call.url.endsWith("/messages"))!.body as MessageInput;
+    expect(approvePost.text).toBe(`认可「${longTitle}」这一版。`);
+    expect(approvePost.reviewConfirmation).toEqual({
+      workId: dupWork.id,
+      groupId: "grp-video",
+      action: "approve",
+      items: [{ itemId: "item-vid-1", source: { kind: "artifact_revision", artifactId: "art-dup-1", revisionId: "dup-1-rev-1", digest: "sha256:d1v1" } }],
+    });
+
+    // 认可后：成片 1 进入「已确认」仍为「成片 1」，成片 2 留在「未确认」仍为「成片 2」，不跳号；底部提示明确指向成片 2。
+    const approvedLane = screen.getByRole("region", { name: "已确认成果" });
+    expect(await within(approvedLane).findByRole("button", { name: `审阅已确认成片 1 · ${longTitle}` })).toBeInTheDocument();
+    expect(within(pendingLane).getByRole("button", { name: new RegExp(`审阅成片 2 · ${longTitle}`) })).toBeInTheDocument();
+    expect(screen.getByText(`本组还有「成片 2 · ${longTitle}」待确认`)).toBeInTheDocument();
+
+    // 成片 1 升版至 v2 且在 v1/v2 间切换：同一 item 升版不增号、不跳号，始终是「成片 1」。
+    view.unmount();
+    dupWork = {
+      ...dupWork,
+      revision: dupWork.revision + 1,
+      reviewGroups: dupWork.reviewGroups.map(g => ({
+        ...g,
+        items: g.items.map(it => it.id === "item-vid-1" ? { ...it, draft: vid1v2 } : it),
+      })),
+    };
+    harness.snapshot.works = [dupWork, singleVideoWork];
+    harness.snapshot.artifacts.items[0] = { ...artifactFixture("art-dup-1", longTitle, "dup-1-rev-2", 2, "video", dupWork.id), updatedAt: "2026-01-01T00:03:00.000Z" };
+    renderAt("/agent/conv-w");
+    await screen.findByRole("heading", { level: 4, name: `成片 1 ${longTitle}` });
+    await userEvent.click(await screen.findByRole("button", { name: "查看最新稿" }));
+    expect(await screen.findByRole("button", { name: `认可 成片 1 v2 · ${longTitle}` })).toHaveTextContent("认可 成片 1 v2");
+    // 在已确认区点回成片 1 的旧认可版 v1，标题仍为「成片 1」。
+    await userEvent.click(within(screen.getByRole("region", { name: "已确认成果" })).getByRole("button", { name: `审阅已确认成片 1 · ${longTitle}` }));
+    expect(await screen.findByRole("heading", { level: 4, name: `成片 1 ${longTitle}` })).toBeInTheDocument();
+    expect(screen.getByText("历史版本 · 只读")).toBeInTheDocument();
+
+    // 切到单视频对照作品：单个视频保持原样，不显示「成片 1」。
+    await switchWork("单成片对照");
+    await screen.findByRole("heading", { level: 4, name: longTitle });
+    expect(screen.queryByText("成片 1")).toBeNull();
+    expect(await screen.findByRole("button", { name: `认可 v2 · ${longTitle}` })).toHaveTextContent("认可 v2");
+  });
+
+  it("已认可当前字幕且其他待审仅剩早于它、已加载且未引用它的旧视频稿：处理中显示进展、闲置给「用这版字幕继续制作」且旧视频仍可看", async () => {
+    const oldVideoSrc: ContentSource = { kind: "artifact_revision", artifactId: "art-old-vid", revisionId: "old-vid-rev-1", digest: "sha256:oldv1" };
+    const subV2Src: ContentSource = { kind: "artifact_revision", artifactId: "art-sub-cur", revisionId: "sub-cur-rev-2", digest: "sha256:subv2" };
+    const work: Work = {
+      id: "work-sub-resume",
+      title: "字幕续作验证",
+      revision: 2,
+      createdAt: "2026-01-01T10:00:00.000Z",
+      updatedAt: "2026-01-01T10:05:00.000Z",
+      reviewGroups: [
+        {
+          id: "grp-old-vid",
+          title: "成片审阅",
+          revision: 1,
+          nextIntent: null,
+          items: [{
+            id: "item-old-vid",
+            label: "旧版横屏草稿",
+            role: "video",
+            required: true,
+            draft: oldVideoSrc,
+            approved: null,
+            finalizedSource: null,
+            confirmationId: null,
+            approvedAt: null,
+          }],
+        },
+        {
+          id: "grp-sub-cur",
+          title: "字幕",
+          revision: 2,
+          nextIntent: null,
+          items: [{
+            id: "item-sub-cur",
+            label: "同步字幕",
+            role: "subtitle",
+            required: true,
+            draft: subV2Src,
+            approved: subV2Src,
+            finalizedSource: null,
+            confirmationId: "conf-sub-v2",
+            approvedAt: "2026-01-01T10:05:10.000Z",
+          }],
+        },
+      ],
+    };
+    const oldVideoRev: ArtifactRevision = {
+      ...videoRevisionFixture("art-old-vid", "old-vid-rev-1", "run-old-vid", "blob-old-vid"),
+      createdAt: "2026-01-01T10:00:00.000Z",
+    };
+    const subV2Rev: ArtifactRevision = {
+      ...revisionFixture("art-sub-cur", "sub-cur-rev-2", 2, "", "sub-cur-rev-1"),
+      createdAt: "2026-01-01T10:05:00.000Z",
+      content: {
+        format: "subtitles",
+        source: { artifactId: "art-voice-new", revisionId: "voice-new-rev-1" },
+        alignment: "local_asr",
+        stylePreset: "clean_bottom",
+        cues: [{ id: "c1", startMs: 0, endMs: 3000, text: "已校对后的新版字幕。" }],
+      },
+    };
+    const harness = installStageRoutes({
+      works: [work],
+      artifacts: [
+        { ...artifactFixture("art-old-vid", "旧版横屏草稿", "old-vid-rev-1", 1, "video", work.id), updatedAt: oldVideoRev.createdAt },
+        { ...artifactFixture("art-sub-cur", "同步字幕", "sub-cur-rev-2", 2, "file", work.id), updatedAt: subV2Rev.createdAt },
+      ],
+      messages: [
+        messageFixture({
+          id: "msg-busy",
+          role: "user",
+          requestId: "req-busy",
+          state: "running",
+          text: "重剪并生成新版字幕",
+          target: { artifactId: "art-sub-cur", revisionId: "sub-cur-rev-2", workId: work.id },
+        }),
+      ],
+      onRequest: url => {
+        if (url.endsWith("/revisions/old-vid-rev-1")) return { status: 200, body: oldVideoRev };
+        if (url.endsWith("/revisions/sub-cur-rev-2")) return { status: 200, body: subV2Rev };
+        return null;
+      },
+    });
+    const view = renderAt("/agent/conv-w");
+    await userEvent.selectOptions(await screen.findByRole("combobox", { name: "审阅组" }), "grp-sub-cur");
+    await screen.findByRole("heading", { level: 4, name: "同步字幕" });
+    await waitFor(() => expect(screen.getAllByText("已校对后的新版字幕。").length).toBeGreaterThan(0));
+
+    // 1) 在途处理中：显示既有进展，不导向「审阅下一项」旧视频，也不允许重复提交「继续制作」
+    const actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+    await waitFor(() => expect(within(actionBar).getByText("正在处理本作品")).toBeInTheDocument());
+    expect(within(actionBar).queryByRole("button", { name: "审阅下一项" })).toBeNull();
+    expect(within(actionBar).queryByRole("button", { name: "用这版字幕继续制作" })).toBeNull();
+
+    // 2) 请求完成后闲置：给出唯一动作「用这版字幕继续制作」，明确带上当前字幕对象与版本号，不触发 approve
+    view.unmount();
+    harness.snapshot.messages.items = [
+      messageFixture({
+        id: "msg-busy",
+        role: "user",
+        requestId: "req-busy",
+        state: "completed",
+        text: "重剪并生成新版字幕",
+        target: { artifactId: "art-sub-cur", revisionId: "sub-cur-rev-2", workId: work.id },
+      }),
+    ];
+    renderAt("/agent/conv-w");
+    await screen.findByRole("heading", { level: 4, name: "同步字幕" });
+    await waitFor(() => expect(screen.getAllByText("已校对后的新版字幕。").length).toBeGreaterThan(0));
+    const continueBtn = await screen.findByRole("button", { name: "用这版字幕继续制作" });
+    expect(screen.queryByRole("button", { name: "审阅下一项" })).toBeNull();
+    await userEvent.click(continueBtn);
+
+    const post = harness.calls.find(call => call.method === "POST" && call.url.endsWith("/messages"))!.body as MessageInput;
+    expect(post.reviewConfirmation).toBeNull();
+    expect(post.reviewContext).toEqual({ workId: work.id, groupId: "grp-sub-cur", intent: "continue" });
+    expect(post.text).toMatch(/同步字幕.*v2.*用这版字幕继续制作/);
+
+    // 3) 侧栏「未确认」仍保留旧视频入口且可点击查看
+    const pendingLane = screen.getByRole("region", { name: "未确认" });
+    const oldVideoEntry = within(pendingLane).getByRole("button", { name: /审阅旧版横屏草稿/ });
+    await userEvent.click(oldVideoEntry);
+    await screen.findByRole("heading", { level: 4, name: "旧版横屏草稿" });
+  });
+
+  it("字幕续作保守边界：视频更新、已引用当前字幕或修订未加载时一律保守保留「审阅下一项」不出继续按钮", async () => {
+    const subV2Src: ContentSource = { kind: "artifact_revision", artifactId: "art-sub-b", revisionId: "sub-b-rev-2", digest: "sha256:sb2" };
+    const vidSrc: ContentSource = { kind: "artifact_revision", artifactId: "art-vid-b", revisionId: "vid-b-rev-1", digest: "sha256:vb1" };
+    const subV2Rev: ArtifactRevision = {
+      ...revisionFixture("art-sub-b", "sub-b-rev-2", 2, "", "sub-b-rev-1"),
+      createdAt: "2026-01-01T10:05:00.000Z",
+      content: {
+        format: "subtitles",
+        source: { artifactId: "art-voice-b", revisionId: "voice-b-rev-1" },
+        alignment: "local_asr",
+        stylePreset: "clean_bottom",
+        cues: [{ id: "c1", startMs: 0, endMs: 2000, text: "保守边界测试字幕。" }],
+      },
+    };
+    const makeBoundaryWork = (): Work => ({
+      id: "work-sub-guard",
+      title: "保守边界作品",
+      revision: 1,
+      createdAt: "2026-01-01T10:00:00.000Z",
+      updatedAt: "2026-01-01T10:05:00.000Z",
+      reviewGroups: [
+        {
+          id: "grp-sub-b",
+          title: "字幕",
+          revision: 1,
+          nextIntent: null,
+          items: [{
+            id: "item-sub-b", label: "同步字幕", role: "subtitle", required: true,
+            draft: subV2Src, approved: subV2Src, finalizedSource: null, confirmationId: "conf-sb2", approvedAt: "2026-01-01T10:05:05.000Z",
+          }],
+        },
+        {
+          id: "grp-vid-b",
+          title: "成片",
+          revision: 1,
+          nextIntent: null,
+          items: [{
+            id: "item-vid-b", label: "候选成片", role: "video", required: true,
+            draft: vidSrc, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null,
+          }],
+        },
+      ],
+    });
+
+    const cases: Array<{ label: string; videoReply: { status: number; body: unknown } }> = [
+      {
+        label: "更新视频（createdAt 晚于字幕）",
+        videoReply: {
+          status: 200,
+          body: { ...videoRevisionFixture("art-vid-b", "vid-b-rev-1", "run-vb", "blob-vb"), createdAt: "2026-01-01T10:06:00.000Z" },
+        },
+      },
+      {
+        label: "早于字幕但已引用该字幕产物",
+        videoReply: {
+          status: 200,
+          body: {
+            ...videoRevisionFixture("art-vid-b", "vid-b-rev-1", "run-vb", "blob-vb"),
+            createdAt: "2026-01-01T10:02:00.000Z",
+            content: {
+              format: "media" as const,
+              blobId: "blob-vb",
+              mimeType: "video/mp4" as const,
+              durationMs: 3000,
+              subtitles: { track: { artifactId: "art-sub-b", revisionId: "sub-b-rev-1" }, mode: "burn_in" as const },
+            },
+          },
+        },
+      },
+      {
+        label: "视频修订未加载/读取失败（时序未知）",
+        videoReply: { status: 503, body: { code: "UNAVAILABLE", message: "暂不可读" } },
+      },
+    ];
+
+    for (const scenario of cases) {
+      window.localStorage.clear();
+      installStageRoutes({
+        works: [makeBoundaryWork()],
+        artifacts: [
+          artifactFixture("art-sub-b", "同步字幕", "sub-b-rev-2", 2, "file", "work-sub-guard"),
+          artifactFixture("art-vid-b", "候选成片", "vid-b-rev-1", 1, "video", "work-sub-guard"),
+        ],
+        onRequest: url => {
+          if (url.endsWith("/revisions/sub-b-rev-2")) return { status: 200, body: subV2Rev };
+          if (url.endsWith("/revisions/vid-b-rev-1")) return scenario.videoReply;
+          return null;
+        },
+      });
+      const view = renderAt("/agent/conv-w");
+      await userEvent.selectOptions(await screen.findByRole("combobox", { name: "审阅组" }), "grp-sub-b");
+      await screen.findByRole("heading", { level: 4, name: "同步字幕" });
+      await waitFor(() => expect(screen.getAllByText("保守边界测试字幕。").length).toBeGreaterThan(0));
+      expect(await screen.findByRole("button", { name: "审阅下一项" }), scenario.label).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "用这版字幕继续制作" }), scenario.label).toBeNull();
+      view.unmount();
+    }
+  });
 });

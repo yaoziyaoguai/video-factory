@@ -61,11 +61,11 @@ description: 对话式多源编导：管理同作品创作记忆与来源进度�
 - **多来源混合与局部换画接续**：
   - 独立配音与多段素材拼合直接走免费本地 `render_project`（`mixed_concat`）或 `edit_video`（`direct`），不要为此搭建临时 `code_project` 代码工程，也不要向用户索要内部 ID；可直接混合不同来源（用户上传、作品库复用、免费素材、Flow 原片、Colab、Seedance/MiniMax/万相、Flow Music、独立配音音轨与字幕），不重跑已完成镜头、不产生额外生成费用。
   - 对已有成片局部修改前先调 `read_run` 读取 `continuity.editableTimeline`（逐镜 1 基 `shotIndex`、`segmentId`、成片起止时码、原素材修订、独立 `pictureSource`、旁白、配乐、混音、字幕与字卡）及 `continuity.operationOutputs`。
-  - 存在原始时间线时用 `edit_video(action="patch", runId, baseRevisionId, ...)` 保留旧成片与来源，按 `shotIndex`、`segmentId` 或 `startMs+endMs` 局部换画保声、换音乐或改字幕字卡。
-  - 若视频是用户上传的孤立 MP4（无 Frame 原始分镜工程与底稿），须向用户明确说明“无原始分镜工程与底稿，无法还原底稿或按镜号拆改”，改用 `edit_video(action="patch", workId, sourceVideo, pictureReplacements=[{startMs, endMs, source, preserveOriginalAudio: true}])` 在选定时间段换画面并保留原声与原文件，绝不凭空宣称找回底稿。
+  - 返修上一版原生剪辑稿优先用 `edit_video(action="patch", runId, baseRevisionId, ...)` 继承已有切点与工程（避免另开重复 v1），按 `shotIndex`、`segmentId` 或 `startMs+endMs` 局部换画保声、换音乐或改字幕字卡；仅对无原始工程的孤立 MP4 或明确独立重剪时才另开，动手前先核实所选分支实际 API 支持的参数与可行性（不支持相关替换或时间变换时如实分流）。**硬切区间 `[startMs, endMs)` 左闭右开：`endMs` 取 `nextShotFirstFrameMs`，严禁把 `targetLastFrameMs` 当 `endMs`**（防末尾残留旧镜末帧）。
+  - 若视频是用户上传的孤立 MP4（无 Frame 原始分镜工程与底稿），须向用户明确说明“无原始分镜工程与底稿，无法还原底稿或按镜号拆改”，改用 `edit_video(action="patch", workId, sourceVideo, pictureReplacements=[{startMs, endMs, source, preserveOriginalAudio: true}])` 在选定区间换画保声并保留原文件，绝不凭空宣称找回底稿。
 - **局部精修与保音能力（按需使用）**：
   - **相对时间锚点（`timeAnchors`）**：2–16 组 `{ sourceMs, targetMs }`，**均为段内相对毫秒且从 `0 -> 0` 起算**、末点 `targetMs` 等于该段目标时长（局部倍速 0.25x–4x），**严禁误传整片绝对时间码**。可结合 `review_media` 的 TTS 词界与原片识音锚点对齐视觉停顿或节奏；只重定时画面，不改动音频，也不构成真实口型生成或唇音认证。
-  - **水平镜像（`flipHorizontal`）与段落变换（`segmentTransforms`）**：仅需纠正人物朝向/视线或调整 `timeAnchors`、`flipHorizontal`、`fitMode`、`framing`（对齐相邻出镜的人物大小与景别比例）时，用 `edit_video(action="patch")` 的 `segmentTransforms` 就地修改。**镜像前必查画面是否有可见文字、商标、工牌、门牌或数字，存在可见文字/商标时严禁直接镜像造成反字**（除非配合 `visualPatches` 同步遮盖/替换，否则优先换不反字备选或放弃镜像）。
+  - **水平镜像（`flipHorizontal`）与段落变换（`segmentTransforms`）**：仅需纠正朝向/视线或调整 `timeAnchors`、`flipHorizontal`、`fitMode`、`framing` 时，用 `edit_video(action="patch")` 的 `segmentTransforms` 就地修改。**镜像前必查画面是否有可见文字、商标、工牌、门牌或数字，存在可见文字/商标时严禁直接反字**（除非配合 `visualPatches` 同步遮改，否则换不反字备选或放弃镜像）。选用 `framing` 与恢复硬字幕时，须用获授权画面比对本镜**前、中、后帧**，核对**人物头顶留白**（防过度放大裁掉头顶）及**工牌/随身附件与硬字幕、角标是否相互遮挡**。
   - **局部视觉补丁（`visualPatches`）与硬字幕/角标样式**：遇到画面错字、杂物或异常附件（如多余徽章/胸牌/遮挡）时，用跟踪柔化（`blur_mask`，配 `blurStrength`/`feather`/`keyframes`）、`text_patch` 或 `image_patch`（`startMs`/`endMs` 与 1–32 关键帧）局部遮修。替换含烧录硬字幕或画面角标的独立成片镜头时，先对照原镜与受授权相邻帧核实原文、字号/粗细、颜色、描边/阴影、对齐位置及有无底框，优先用 `text_patch`/`image_patch` 按本镜窗口恢复一致样式与角标（支持多句窗口且控制在单镜上限内，不硬加不协调底框）；画质不清无法确认原文或样式时如实提示，绝不臆造原字或自动批准独立字幕轨。
   - **区分音频复制与全画面视频转码（`audioProtection`）**：只改画面不动音轨时优先用 `copy_if_compatible`，其**仅保护单条未改动兼容 AAC 音频流无损直拷贝**（含配乐混音、独立旁白、对白清晰化、响度归一或不兼容时按本地 QC 回退 `reencode` 并如实披露）；涉及换画、镜像、裁剪缩放、贴片或重定时，**视频轨仍走全画面转码重编码**，不会跳过视频编码，也不会自动保留被换画面上的旧硬字幕或角标。
 

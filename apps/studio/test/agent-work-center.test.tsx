@@ -3,6 +3,8 @@ import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { WorkCenter } from "../src/client/agent/WorkCenter.js";
+import { stageOwnedLabel } from "../src/client/agent/FramePresentation.js";
+import { buildDuplicateVideoReviewPrefixes } from "../src/client/agent/work-workbench-model.js";
 import { agentApi, subscribeEvents } from "../src/client/agent/api.js";
 import { ExecutionRecord, TaskProgress } from "../src/client/agent/TaskProgress.js";
 import type { ArtifactRevision, ContentSource, Message, RequestProgress, UploadMime, Work } from "../src/shared/agent/generated/contracts.js";
@@ -357,4 +359,72 @@ it("Oracle P2-08 本批没有交付而后面有时解释计数并可直接展开
   expect(screen.getByRole("heading", { name: "未确认 1 项" })).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: /再显示 1 件作品/ }));
   expect(within(screen.getByRole("region", { name: "batch-8 · 未确认" })).getByText("batch-8第3版正文")).toBeVisible();
+});
+
+it("作品总览与消息归属标签复用稳定前置「成片 1」「成片 2」，单个视频与非视频项保持原样", async () => {
+  const title = "企业导览成片";
+  const src1: ContentSource = { kind: "artifact_revision", artifactId: "vid-1", revisionId: "vid-1-v1", digest: "1".repeat(64) };
+  const src2: ContentSource = { kind: "artifact_revision", artifactId: "vid-2", revisionId: "vid-2-v1", digest: "2".repeat(64) };
+  const srcSingle: ContentSource = { kind: "artifact_revision", artifactId: "vid-single", revisionId: "vid-single-v1", digest: "3".repeat(64) };
+  const dupWork: Work = {
+    id: "work-dup",
+    title: "同名双成片作品",
+    revision: 1,
+    createdAt: time,
+    updatedAt: time,
+    reviewGroups: [{
+      id: "grp-1",
+      title: "成片",
+      revision: 1,
+      nextIntent: null,
+      items: [
+        { id: "v1", label: title, role: "video", required: true, draft: src1, approved: src1, finalizedSource: null, confirmationId: "c1", approvedAt: time },
+        { id: "v2", label: title, role: "video", required: true, draft: src2, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+      ],
+    }],
+  };
+  const singleWork: Work = {
+    id: "work-one",
+    title: "单成片作品",
+    revision: 1,
+    createdAt: time,
+    updatedAt: time,
+    reviewGroups: [{
+      id: "grp-one",
+      title: "成片",
+      revision: 1,
+      nextIntent: null,
+      items: [
+        { id: "v-only", label: title, role: "video", required: true, draft: srcSingle, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+      ],
+    }],
+  };
+  expect([...buildDuplicateVideoReviewPrefixes(dupWork).entries()]).toEqual([["grp-1:v1", "成片 1"], ["grp-1:v2", "成片 2"]]);
+  expect(buildDuplicateVideoReviewPrefixes(singleWork).size).toBe(0);
+
+  const head = (id: string, workId: string) => ({
+    id, title, kind: "video" as const, workId, revisionId: `${id}-v1`, revisionNumber: 1,
+    archivedAt: null, updatedAt: time,
+  });
+  expect(stageOwnedLabel([dupWork, singleWork], head("vid-1", "work-dup"))).toBe("成片 1");
+  expect(stageOwnedLabel([dupWork, singleWork], head("vid-2", "work-dup"))).toBe("成片 2");
+  expect(stageOwnedLabel([dupWork, singleWork], head("vid-single", "work-one"))).toBe("成片");
+
+  const videoRev = (id: string): ArtifactRevision => ({
+    artifactId: id, revisionId: `${id}-v1`, revisionNumber: 1, baseRevisionId: null, requestId: null, runId: null,
+    digest: "a".repeat(64), content: { format: "media", blobId: `blob-${id}`, mimeType: "video/mp4", durationMs: 15000 }, createdAt: time,
+  });
+  const props = propsFor([dupWork, singleWork]);
+  render(<WorkCenter {...props} revisions={{ "vid-1:vid-1-v1": videoRev("vid-1"), "vid-2:vid-2-v1": videoRev("vid-2"), "vid-single:vid-single-v1": videoRev("vid-single") }} />);
+
+  const dupPending = within(screen.getByRole("region", { name: "同名双成片作品 · 未确认" }));
+  const dupApproved = within(screen.getByRole("region", { name: "同名双成片作品 · 已确认" }));
+  expect(dupPending.getByRole("button", { name: `审阅成片 2 · ${title} v1` })).toBeVisible();
+  expect(dupApproved.getByRole("button", { name: `查看已确认成片 1 · ${title} v1` })).toBeVisible();
+  await userEvent.click(dupPending.getByRole("button", { name: `审阅成片 2 · ${title} v1` }));
+  expect(props.onOpenReview).toHaveBeenCalledWith({ workId: "work-dup", groupId: "grp-1", itemId: "v2", artifactId: "vid-2", revisionId: "vid-2-v1" });
+
+  const onePending = within(screen.getByRole("region", { name: "单成片作品 · 未确认" }));
+  expect(onePending.getByRole("button", { name: `审阅${title} v1` })).toBeVisible();
+  expect(onePending.queryByText("成片 1")).toBeNull();
 });

@@ -6,7 +6,7 @@ import { ReviewContentSummary } from "./ReviewContentSummary.js";
 import { RevisionCover } from "./RevisionCover.js";
 import type { ReviewNavigation } from "./WorkStagePanel.js";
 import { WorkRunProgressStrip } from "./WorkRunProgressStrip.js";
-import { rankWorkVideoDeliveries, summarizeWorkStageStatus, type StageComposeAction } from "./work-workbench-model.js";
+import { buildDuplicateVideoReviewPrefixes, rankWorkVideoDeliveries, summarizeWorkStageStatus, type StageComposeAction } from "./work-workbench-model.js";
 
 const PAGE_SIZE = 8;
 const isPending = (item: ReviewItem) => item.draft !== null && !sameSource(item.draft, item.approved);
@@ -71,6 +71,7 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
   }, [works, artifacts]);
   const visibleRows = useMemo(() => visible.map(work => {
     const progress = countsByWork.get(work.id)!;
+    const videoPrefixes = buildDuplicateVideoReviewPrefixes(work);
     const liveStatus = summarizeWorkStageStatus({
       work,
       runs,
@@ -134,7 +135,7 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
           return a.index - b.index;
         }),
     };
-    return { work, coverSource, progress, liveStatus, lanes };
+    return { work, coverSource, progress, liveStatus, lanes, videoPrefixes };
   }), [visible, countsByWork, runs, proposals, artifacts, revisions, editJobs, activeRequestId, requestProgress, activeWorkId]);
   const hasAnyLiveActivity = visibleRows.some(row => row.liveStatus.primaryRun !== null || row.liveStatus.totalShots > 0 || row.liveStatus.stepTone === "active" || row.liveStatus.isUnknown);
   const selected = works.find(work => work.id === selectedWorkId);
@@ -176,7 +177,7 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
       </div>
       <div className="agent-board-scroll">
         {!matching.length ? <div className="agent-center-empty" role="status"><Search /><h3>{hasMoreWorks ? "已载作品里没有符合条件的" : "没有符合条件的作品"}</h3>{hasMoreWorks ? <button type="button" onClick={() => onMoreWorks?.()}>在更早的作品中搜索</button> : null}<button type="button" onClick={() => { setQuery(""); setFilter("all"); setLimit(PAGE_SIZE); }}>显示全部作品</button></div> : null}
-        {visibleRows.map(({ work, coverSource, progress, liveStatus, lanes }) => {
+        {visibleRows.map(({ work, coverSource, progress, liveStatus, lanes, videoPrefixes }) => {
           const rowProgressText = liveStatus.isUnknown
             ? `${liveStatus.stepLabel}${liveStatus.totalShots > 0 ? ` · 已可播放 ${liveStatus.playableShots}/${liveStatus.totalShots} 镜` : ""}`
             : liveStatus.requestRenderedVideoTarget
@@ -197,7 +198,7 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
             {(["pending", "approved"] as const).map(kind => {
               const items = lanes[kind];
               return <section key={kind} className={`agent-work-deliveries ${kind}`} aria-label={`${work.title} · ${kind === "pending" ? "未确认" : "已确认"}`}>
-                <div className="agent-delivery-grid">{(expandedLanes[`${work.id}:${kind}`] ? items : items.slice(0, 2)).map(({ group, item }) => <ReviewContentSummary key={`${group.id}:${item.id}`} active={active} item={item} group={group} source={(kind === "pending" ? item.draft : item.approved)!} approved={kind === "approved"} revisions={revisions} onRevisionLoaded={onRevisionLoaded} rowCover={coverSource} onOpen={source => openItem(work, group, item, source)} />)}</div>
+                <div className="agent-delivery-grid">{(expandedLanes[`${work.id}:${kind}`] ? items : items.slice(0, 2)).map(({ group, item }) => <ReviewContentSummary key={`${group.id}:${item.id}`} active={active} item={item} group={group} source={(kind === "pending" ? item.draft : item.approved)!} approved={kind === "approved"} revisions={revisions} onRevisionLoaded={onRevisionLoaded} prefixBadge={videoPrefixes.get(`${group.id}:${item.id}`) ?? null} rowCover={coverSource} onOpen={source => openItem(work, group, item, source)} />)}</div>
                 {!items.length ? <p className="agent-lane-empty">{kind === "pending" ? "暂无待确认内容" : "认可后的内容会留在这里"}</p> : null}
                 {items.length > 2 ? <button type="button" className="agent-delivery-more" aria-expanded={!!expandedLanes[`${work.id}:${kind}`]} onClick={() => setExpandedLanes(old => ({ ...old, [`${work.id}:${kind}`]: !old[`${work.id}:${kind}`] }))}>{expandedLanes[`${work.id}:${kind}`] ? "收起" : `另 ${items.length - 2} 项`}<ChevronRight /></button> : null}
               </section>;

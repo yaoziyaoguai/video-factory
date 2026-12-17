@@ -3,6 +3,7 @@ import { ChevronRight, FileText, Film, Image, AudioLines, Sparkles, MessageCircl
 import type { ArtifactHead } from "./api.js";
 import type { PendingUpload } from "./useComposerUploads.js";
 import type { Work } from "../../shared/agent/generated/contracts.js";
+import { buildDuplicateVideoReviewPrefixes } from "./work-workbench-model.js";
 
 export function ArtifactIcon({ kind }: { kind: ArtifactHead["kind"] }) {
   const Icon = kind === "video" ? Film : kind === "image" ? Image : kind === "audio" ? AudioLines : FileText;
@@ -16,13 +17,18 @@ export const REVIEW_ROLE_LABELS = {
   voice: "配音", music: "音乐", clip: "片段", video: "成片", subtitle: "字幕", other: "素材",
 } as const;
 
-// 归属派生标签：被某个审阅事项引用的产物按角色称呼；其余产物沿用 kind 标签。
-// 同一产物先后承担多个角色时取最新归属（后面的覆盖前面的）。
+// 归属派生标签：被某个审阅事项引用的产物按角色称呼（同作品同名独立视频复用稳定前置序「成片 1」「成片 2」）；
+// 其余产物沿用 kind 标签。同一产物先后承担多个角色时取最新归属（后面的覆盖前面的）。
 export function stageOwnedLabel(works: readonly Work[], artifact: ArtifactHead): string {
   let owned: string | null = null;
-  for (const work of works) for (const group of work.reviewGroups) for (const item of group.items) {
-    for (const source of [item.draft, item.approved]) {
-      if (source?.kind === "artifact_revision" && source.artifactId === artifact.id) owned = REVIEW_ROLE_LABELS[item.role];
+  for (const work of works) {
+    const videoPrefixes = buildDuplicateVideoReviewPrefixes(work);
+    for (const group of work.reviewGroups) for (const item of group.items) {
+      for (const source of [item.draft, item.approved]) {
+        if (source?.kind === "artifact_revision" && source.artifactId === artifact.id) {
+          owned = videoPrefixes.get(`${group.id}:${item.id}`) ?? REVIEW_ROLE_LABELS[item.role];
+        }
+      }
     }
   }
   return owned ?? artifactLabel(artifact.kind);

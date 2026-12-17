@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { assembleOfflineAgent } from "../src/server/agent/offline.js";
-import { searchLibraryAssetMetadata } from "../src/server/agent/library-assets.js";
+import { collectOwnerLibraryIndex, listLibraryAssets, searchLibraryAssetMetadata } from "../src/server/agent/library-assets.js";
 import { importLibraryAssetLocally, isBlobFromFlowRawRun } from "../src/server/agent/library-reuse.js";
 import { copyBlobFileToWritableDir, ensureLibraryInputs } from "../src/server/agent/library-inputs.js";
 import {
@@ -1916,4 +1916,471 @@ test("多同名导览作品按明确「口播」体裁唯一收窄：展厅空�
     () => importLibraryAssetLocally(db, blobs, clock, ctxDualOralAmbig, { ref: oralClip2.ref, workId: workNow }),
     /命中多件不同来源作品（共 2 处），存在跨作品歧义/,
   );
+});
+
+function seedHistoricalEdgeVoiceAudio(
+  app: Awaited<ReturnType<typeof assembleOfflineAgent>>,
+  params: {
+    ownerId: string;
+    conversationId: string;
+    workTitle: string;
+    artifactTitle: string;
+    createdAt: string;
+    revisions: Array<{
+      voice: string;
+      text: string;
+      boundaries?: Array<{ text: string; startMs: number; endMs: number }>;
+      createdAt?: string;
+      durationMs?: number;
+      bytes?: Buffer;
+    }>;
+  },
+) {
+  const db = app.database;
+  const blobs = app.production!.blobs;
+  const workId = createWork(db, params.createdAt, { ownerId: params.ownerId, conversationId: params.conversationId }, params.workTitle).id;
+  const snapId = nextId("snp");
+  const propId = nextId("prop");
+  const runId = nextId("run");
+  const artifactId = nextId("art");
+  const firstVoice = params.revisions[0]!.voice;
+  const opSpec = {
+    operationId: "speech-1",
+    outputSlot: "out-1",
+    kind: "speech",
+    model: { providerId: "edge-tts", modelId: "edge-tts", connectionId: "free-service-edge-tts", configurationRevisionId: "cfg-edge" },
+    inputs: [{ kind: "text", text: params.revisions[0]!.text }],
+    maxCreateAttempts: 1,
+    quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+    priceKind: "bounded",
+    parameters: { voiceId: firstVoice, format: "mp3" },
+  };
+  const snapSpec = {
+    type: "paid_production",
+    workId,
+    title: params.workTitle,
+    requestSource: { requestId: "req-edge", messageId: "msg-edge" },
+    scope: params.workTitle,
+    purpose: "draft",
+    inputSources: [],
+    reviewInputs: [],
+    operations: [opSpec],
+    finalOutput: { operationId: opSpec.operationId, outputSlot: "out-1" },
+    maxSpend: { currency: "CNY", amountMinor: 0 },
+  };
+  const rSeq = (db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 FROM production_runs WHERE conversation_id=?").pluck().get(params.conversationId) as number);
+  db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)").run(snapId, JSON.stringify(snapSpec), "a".repeat(64), params.createdAt);
+  db.prepare("INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'accepted','报价','2099-01-01T00:00:00.000Z',1,?,?,?)")
+    .run(propId, params.conversationId, params.ownerId, "b".repeat(64), JSON.stringify(snapSpec), rSeq, params.createdAt, params.createdAt);
+  db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,title,state,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'succeeded',1,?,?,?)")
+    .run(runId, params.ownerId, params.conversationId, workId, snapId, propId, params.workTitle, rSeq, params.createdAt, params.createdAt);
+
+  const aSeq = (db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 FROM artifacts WHERE conversation_id=?").pluck().get(params.conversationId) as number);
+  db.prepare("INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,NULL,0,?,?,?)")
+    .run(artifactId, params.conversationId, params.ownerId, params.artifactTitle, "audio", workId, aSeq, params.createdAt, params.createdAt);
+
+  const revIds: string[] = [];
+  const blobIds: string[] = [];
+  for (let i = 0; i < params.revisions.length; i++) {
+    const rev = params.revisions[i]!;
+    const revAt = rev.createdAt ?? params.createdAt;
+    const durationMs = rev.durationMs ?? 12000;
+    const blob = blobs.persist(params.ownerId, params.conversationId, rev.bytes ?? Buffer.from(`edge-audio-${nextId("a")}`), "audio/mpeg", durationMs);
+    db.prepare("UPDATE production_blobs SET created_at=? WHERE id=?").run(revAt, blob.id);
+    const revId = nextId("rev");
+    const content = {
+      format: "media",
+      blobId: blob.id,
+      mimeType: "audio/mpeg",
+      durationMs,
+      dub: {
+        text: rev.text,
+        voice: rev.voice,
+        rate: "+0%",
+        granularity: "word",
+        boundaries: rev.boundaries ?? [],
+      },
+    };
+    db.prepare("INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,origin_kind,digest,content_json,created_at) VALUES(?,?,?,?,'production_output',?,?,?)")
+      .run(revId, artifactId, i + 1, runId, `${nextId("d")}`.padEnd(64, "c").slice(0, 64), JSON.stringify(content), revAt);
+    db.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(revId, blob.id);
+    db.prepare("UPDATE artifacts SET head_revision_id=?, head_revision_number=?, updated_at=? WHERE id=?")
+      .run(revId, i + 1, revAt, artifactId);
+    revIds.push(revId);
+    blobIds.push(blob.id);
+  }
+  const latestRevId = revIds.at(-1)!;
+  const latestBlobId = blobIds.at(-1)!;
+  db.prepare("INSERT INTO production_operations(run_id,id,spec_json,state,output_blob_id,output_revision_id) VALUES(?,?,?,'succeeded',?,?)")
+    .run(runId, opSpec.operationId, JSON.stringify(opSpec), latestBlobId, latestRevId);
+
+  return {
+    workId,
+    runId,
+    artifactId,
+    revIds,
+    blobIds,
+    ref: { kind: "artifact_revision" as const, artifactId, revisionId: latestRevId },
+    refAt: (idx: number) => ({ kind: "artifact_revision" as const, artifactId, revisionId: revIds[idx]! }),
+  };
+}
+
+test("G3 作品库语音标题+声线原声复用：隔离本次保留/选镜分句与多条数字防 B1 误判，核实修订本人声线并保留词界", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-lib-g3-audio-"));
+  let nowIso = "2026-12-17T10:00:00.000Z";
+  const clock = () => nowIso;
+  const app = await assembleOfflineAgent({ dataDir: dir, uiOrigin: ORIGIN, clock, media: { autoStart: false, delayMs: 0 } });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const db = app.database;
+  const blobs = app.production!.blobs;
+  const convOld = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "历史配音对话" }).conversation;
+  const boundaries = [
+    { text: "星夜", startMs: 0, endMs: 420 },
+    { text: "解说", startMs: 420, endMs: 900 },
+    { text: "开始", startMs: 900, endMs: 1400 },
+  ];
+  const starAudio = seedHistoricalEdgeVoiceAudio(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "星夜解说",
+    artifactTitle: "星夜解说",
+    createdAt: "2026-12-16T12:00:00.000Z",
+    revisions: [{
+      voice: "zh-CN-XiaoyiNeural",
+      text: "星夜解说开始，欢迎来到天文馆。",
+      boundaries,
+    }],
+  });
+
+  // 1) 脱敏原形：带正确 ref 与不带 ref 均应正常导入，且完整保留 content.dub（含 voice 与词界 boundaries）
+  const promptBase = "请从作品库复用《星夜解说》里的晓伊原声，我已听过。请沿用这次的原片和配乐，复用选镜，别重新生成。";
+
+  const convWithRef = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "当前对话带ref" }).conversation;
+  const workWithRef = createWork(db, clock(), { ownerId: "alice", conversationId: convWithRef.id }, "当前作品带ref").id;
+  const ctxWithRef = seedUserTurn(app, "alice", convWithRef.id, promptBase, clock(), { reviewContextWorkId: workWithRef });
+  const resWithRef = importLibraryAssetLocally(db, blobs, clock, ctxWithRef, {
+    query: "星夜解说",
+    mediaKind: "audio",
+    ref: starAudio.ref,
+    workId: workWithRef,
+  });
+  assert.equal(resWithRef.imported, true);
+  assert.equal(resWithRef.mediaKind, "audio");
+  assert.equal(resWithRef.sourceCategory, "generated");
+  const importedRevWithRef = app.service.readRevision("alice", resWithRef.artifactId, resWithRef.revisionId);
+  assert.equal(importedRevWithRef.content.format, "media");
+  assert.equal(importedRevWithRef.content.dub?.voice, "zh-CN-XiaoyiNeural");
+  assert.deepEqual(importedRevWithRef.content.dub?.boundaries, boundaries, "带 ref 导入必须完整保留词界 boundaries");
+
+  const convNoRef = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "当前对话无ref" }).conversation;
+  const workNoRef = createWork(db, clock(), { ownerId: "alice", conversationId: convNoRef.id }, "当前作品无ref").id;
+  const ctxNoRef = seedUserTurn(app, "alice", convNoRef.id, promptBase, clock(), { reviewContextWorkId: workNoRef });
+  const resNoRef = importLibraryAssetLocally(db, blobs, clock, ctxNoRef, {
+    query: "星夜解说",
+    mediaKind: "audio",
+    workId: workNoRef,
+  });
+  assert.equal(resNoRef.imported, true);
+  assert.equal(resNoRef.mediaKind, "audio");
+  const importedRevNoRef = app.service.readRevision("alice", resNoRef.artifactId, resNoRef.revisionId);
+  assert.equal(importedRevNoRef.content.format, "media");
+  assert.equal(importedRevNoRef.content.dub?.voice, "zh-CN-XiaoyiNeural");
+  assert.deepEqual(importedRevNoRef.content.dub?.boundaries, boundaries, "不带 ref 导入必须完整保留词界 boundaries");
+
+  // 2) 本轮保留含多条数字 + 全文含“核对” + 英文逗号/换行：绝不能误触发 B1 多候选比选或破坏原格式
+  const convMultiRetention = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "当前对话6条原片" }).conversation;
+  const workMultiRetention = createWork(db, clock(), { ownerId: "alice", conversationId: convMultiRetention.id }, "当前作品6条原片").id;
+  const promptWithSixAndCheck = "请从作品库复用《星夜解说》里的晓伊原声, 我已听过并核对过对白.\n请沿用这次的 6 条原片和配乐, 复用选镜, 别重新生成.";
+  const ctxSix = seedUserTurn(app, "alice", convMultiRetention.id, promptWithSixAndCheck, clock(), { reviewContextWorkId: workMultiRetention });
+  const resSix = importLibraryAssetLocally(db, blobs, clock, ctxSix, {
+    query: "星夜解说",
+    mediaKind: "audio",
+    workId: workMultiRetention,
+  });
+  assert.equal(resSix.imported, true);
+  assert.equal(resSix.mediaKind, "audio");
+
+  // 3) 仅当轮保留/复用选镜（无历史作品库复用指令）：绝不能授权导入历史素材，也不能作为 B2 上轮委托触发回抓
+  for (const retentionOnlyPrompt of [
+    "请沿用这次的原片和配乐，复用选镜，别重新生成。",
+    "请沿用这次的 6 条原片和配乐，复用选镜，核对字幕后直接剪，别重新生成。",
+    "沿用本次原片和配乐。",
+    "复用选镜，别重新生成。",
+  ]) {
+    const ctxOnly = seedUserTurn(app, "alice", convMultiRetention.id, retentionOnlyPrompt, clock(), { reviewContextWorkId: workMultiRetention });
+    assert.throws(
+      () => importLibraryAssetLocally(db, blobs, clock, ctxOnly, { query: "星夜解说", mediaKind: "audio", ref: starAudio.ref, workId: workMultiRetention }),
+      /未见明确的本地复用指令/,
+      `仅当轮保留/复用选镜绝不得授权历史素材: ${retentionOnlyPrompt}`,
+    );
+  }
+
+  // B2 上轮仅为本次保留/复用选镜时，次轮“刚找到的两条都可以直接取用”不得触发回抓
+  const convNoBackRef = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "本次保留禁回抓" }).conversation;
+  const workNoBackRef = createWork(db, clock(), { ownerId: "alice", conversationId: convNoBackRef.id }, "本次保留禁回抓").id;
+  seedCompletedExchange(
+    app, "alice", convNoBackRef.id,
+    "请沿用这次的 6 条原片和配乐，复用选镜，别重新生成。",
+    "我找到了 2 条历史音频：\n1. 《星夜解说》\n2. 《月光旁白》",
+    clock(), { reviewContextWorkId: workNoBackRef },
+  );
+  const ctxBackRefBlocked = seedUserTurn(
+    app, "alice", convNoBackRef.id,
+    "你刚找到的那两条都可以直接取用。",
+    clock(), { reviewContextWorkId: workNoBackRef },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxBackRefBlocked, { ref: starAudio.ref, workId: workNoBackRef }),
+    /上一轮真实用户消息并非作品库检索或复用委托/,
+  );
+
+  // 4) 疑问/转述主依据与表意不明的多候选仍保守拦截，且引号内“复用选镜”不被误删
+  const ctxQuestionWithRetention = seedUserTurn(
+    app, "alice", convMultiRetention.id,
+    "可以复用作品库里的《星夜解说》吗？请沿用这次的原片和配乐，复用选镜。",
+    clock(), { reviewContextWorkId: workMultiRetention },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxQuestionWithRetention, { query: "星夜解说", mediaKind: "audio", ref: starAudio.ref, workId: workMultiRetention }),
+    /转述、假设或疑问询问/,
+  );
+
+  for (const ambiguousMultiPrompt of [
+    "把这 6 条原片拿来核对并复用。",
+    "请沿用上次的 6 条原片和配乐，核对复用。",
+    "请沿用这次的 6 条备选原片，核对复用。",
+    "把《星夜解说》和这次的 6 条原片一起复用。",
+  ]) {
+    const ctxAmb = seedUserTurn(app, "alice", convMultiRetention.id, ambiguousMultiPrompt, clock(), { reviewContextWorkId: workMultiRetention });
+    assert.throws(
+      () => importLibraryAssetLocally(db, blobs, clock, ctxAmb, { query: "星夜解说", mediaKind: "audio", workId: workMultiRetention }),
+      /INVALID_INPUT|NOT_FOUND|AUTHORIZATION_REQUIRED|必须先通过 list_library_assets|没有找到/,
+      `表意不明的多候选或混写不得放行: ${ambiguousMultiPrompt}`,
+    );
+  }
+
+  // 引号标题本身叫「复用选镜」时绝不被 stripCurrentTurnRetentionClauses 误剔除
+  const quotedTitleClip = seedHistoricalVideo(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "剪辑演示作品",
+    artifactTitle: "复用选镜",
+    promptText: "演示剪辑选镜过程",
+    providerId: "flow-browser",
+    modelId: "omni-flash-1.2",
+    createdAt: "2026-12-16T10:00:00.000Z",
+  });
+  const convQuotedKeep = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "引号复用选镜" }).conversation;
+  const workQuotedKeep = createWork(db, clock(), { ownerId: "alice", conversationId: convQuotedKeep.id }, "引号复用选镜").id;
+  const ctxQuotedKeep = seedUserTurn(
+    app, "alice", convQuotedKeep.id,
+    "请从作品库复用「复用选镜」视频，保留原声。",
+    clock(), { reviewContextWorkId: workQuotedKeep },
+  );
+  const resQuotedKeep = importLibraryAssetLocally(db, blobs, clock, ctxQuotedKeep, {
+    query: "复用选镜",
+    mediaKind: "video",
+    workId: workQuotedKeep,
+  });
+  assert.equal(resQuotedKeep.imported, true);
+  assert.equal(resQuotedKeep.blobId, quotedTitleClip.latestBlobId);
+
+  // 5) 声线核实：防错声线、防配音文稿偶含姓名误导、防旧版声线冒充最新版、防多声线与未登记声线删词、防裸英文名误作声线
+  // 5a) 错声线：用户要云希原声，但《星夜解说》实际是晓伊 -> 无论带/不带 ref 均拒绝
+  const ctxWrongVoice = seedUserTurn(
+    app, "alice", convMultiRetention.id,
+    "请从作品库复用《星夜解说》里的云希原声。请沿用这次的原片和配乐，复用选镜。",
+    clock(), { reviewContextWorkId: workMultiRetention },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxWrongVoice, { query: "星夜解说", mediaKind: "audio", ref: starAudio.ref, workId: workMultiRetention }),
+    /没有找到与本轮用户线索匹配的历史素材/,
+  );
+
+  // 5b) 配音文稿偶含姓名防误导：独立《晨雾独白》实际是云希配音，但 dub.text 偶含“晓伊” -> 用户要晓伊原声必须拒绝
+  const decoyByTextAudio = seedHistoricalEdgeVoiceAudio(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "晨雾独白",
+    artifactTitle: "晨雾独白",
+    createdAt: "2026-12-16T11:00:00.000Z",
+    revisions: [{
+      voice: "zh-CN-YunxiNeural",
+      text: "大家好，我是晓伊的朋友，欢迎收听晨雾独白。",
+      boundaries: [{ text: "晓伊", startMs: 300, endMs: 600 }],
+    }],
+  });
+  const ctxDecoyText = seedUserTurn(
+    app, "alice", convMultiRetention.id,
+    "请从作品库复用《晨雾独白》里的晓伊原声。",
+    clock(), { reviewContextWorkId: workMultiRetention },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxDecoyText, { query: "晨雾独白", mediaKind: "audio", ref: decoyByTextAudio.ref, workId: workMultiRetention }),
+    /没有找到与本轮用户线索匹配的历史素材/,
+  );
+
+  // 5c) 同名多资产（一条真晓伊 + 一条云希文稿含晓伊 + 一条视频）：用户要《星夜解说》晓伊原声时精准唯一命中真晓伊
+  const starDecoyYunxi = seedHistoricalEdgeVoiceAudio(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "星夜解说",
+    artifactTitle: "星夜解说",
+    createdAt: "2026-12-16T13:00:00.000Z",
+    revisions: [{
+      voice: "zh-CN-YunxiNeural",
+      text: "晓伊昨晚也听过这段星夜解说。",
+      boundaries: [{ text: "晓伊", startMs: 0, endMs: 350 }],
+    }],
+  });
+  seedHistoricalVideo(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "星夜解说",
+    artifactTitle: "星夜解说",
+    promptText: "星空延时摄影",
+    providerId: "flow-browser",
+    modelId: "omni-flash-1.2",
+    createdAt: "2026-12-16T13:10:00.000Z",
+  });
+  const convDisambig = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "同名按声线消歧" }).conversation;
+  const workDisambig = createWork(db, clock(), { ownerId: "alice", conversationId: convDisambig.id }, "同名按声线消歧").id;
+  const ctxDisambig = seedUserTurn(app, "alice", convDisambig.id, promptBase, clock(), { reviewContextWorkId: workDisambig });
+  const resDisambig = importLibraryAssetLocally(db, blobs, clock, ctxDisambig, { query: "星夜解说", mediaKind: "audio", workId: workDisambig });
+  assert.equal(resDisambig.blobId, starAudio.blobIds[0], "必须精准命中真晓伊修订而非文稿偶含晓伊的云希修订或同名视频");
+  // 模型若强传云希 ref 冒充晓伊 -> 必须拒绝跨素材替换
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxDisambig, { query: "星夜解说", mediaKind: "audio", ref: starDecoyYunxi.ref, workId: workDisambig }),
+    /禁止跨素材替换|与本轮用户明确要求复用/,
+  );
+
+  // 5d) 旧版防误导：《月光旁白》v1=晓伊（有词界），v2=云希（最新版）
+  const v1Boundaries = [{ text: "月光", startMs: 0, endMs: 500 }];
+  const multiVerAudio = seedHistoricalEdgeVoiceAudio(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "月光旁白",
+    artifactTitle: "月光旁白",
+    createdAt: "2026-12-16T14:00:00.000Z",
+    revisions: [
+      { voice: "zh-CN-XiaoyiNeural", text: "第一版月光旁白。", boundaries: v1Boundaries, createdAt: "2026-12-16T14:00:00.000Z" },
+      { voice: "zh-CN-YunxiNeural", text: "第二版月光旁白。", boundaries: [{ text: "第二版", startMs: 0, endMs: 500 }], createdAt: "2026-12-16T14:05:00.000Z" },
+    ],
+  });
+  const convVer = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "旧版声线核验" }).conversation;
+  const workVer = createWork(db, clock(), { ownerId: "alice", conversationId: convVer.id }, "旧版声线核验").id;
+  // 指定最新版要晓伊原声 -> v2 是云希，绝不能凭旧版 v1 放行
+  const ctxLatestMismatch = seedUserTurn(app, "alice", convVer.id, "请从作品库复用《月光旁白》最新版里的晓伊原声。", clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxLatestMismatch, { query: "月光旁白", mediaKind: "audio", workId: workVer }),
+    /没有找到与本轮用户线索匹配的历史素材/,
+  );
+  // 指定 v2 要晓伊原声 -> 拒绝
+  const ctxV2Mismatch = seedUserTurn(app, "alice", convVer.id, "请从作品库复用《月光旁白》v2 里的晓伊原声。", clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxV2Mismatch, { query: "月光旁白", mediaKind: "audio", ref: multiVerAudio.refAt(1), workId: workVer }),
+    /没有找到与本轮用户线索匹配的历史素材/,
+  );
+  // 未指定版本 -> 多版本确认护栏仍生效，不绕过多版本确认
+  const ctxNoVer = seedUserTurn(app, "alice", convVer.id, "请从作品库复用《月光旁白》里的晓伊原声。", clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxNoVer, { query: "月光旁白", mediaKind: "audio", workId: workVer }),
+    /存在多个版本.*用户未指明具体版本/,
+  );
+  // 明确指定 v1 -> 精准导入 v1（晓伊）并保留 v1 词界
+  const ctxV1Ok = seedUserTurn(app, "alice", convVer.id, "请从作品库复用《月光旁白》v1里的晓伊原声。请沿用这次的原片和配乐，复用选镜。", clock(), { reviewContextWorkId: workVer });
+  const resV1 = importLibraryAssetLocally(db, blobs, clock, ctxV1Ok, { query: "月光旁白", mediaKind: "audio", ref: multiVerAudio.refAt(0), workId: workVer });
+  assert.equal(resV1.imported, true);
+  assert.equal(resV1.blobId, multiVerAudio.blobIds[0]);
+  const revV1 = app.service.readRevision("alice", resV1.artifactId, resV1.revisionId);
+  assert.equal(revV1.content.format, "media");
+  assert.equal(revV1.content.dub?.voice, "zh-CN-XiaoyiNeural");
+  assert.deepEqual(revV1.content.dub?.boundaries, v1Boundaries);
+
+  // 5e) 多声线歧义、非名单声线词、裸英文名、模型篡改与否定约束均严格拒绝
+  const ctxMultiVoice = seedUserTurn(app, "alice", convVer.id, "请从作品库复用《星夜解说》里的晓伊原声和云希原声。", clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxMultiVoice, { query: "星夜解说", mediaKind: "audio", workId: workVer }),
+    /同时指定了多个不同配音声线/,
+  );
+  const ctxUnknownVoice = seedUserTurn(app, "alice", convVer.id, "请从作品库复用《星夜解说》里的阿明原声。", clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxUnknownVoice, { query: "星夜解说", mediaKind: "audio", workId: workVer }),
+    /没有找到与本轮用户线索匹配的历史素材/,
+  );
+  const ctxBareEnglishName = seedUserTurn(app, "alice", convVer.id, "请从作品库复用《星夜解说》里的 Guy。", clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxBareEnglishName, { query: "星夜解说", mediaKind: "audio", workId: workVer }),
+    /没有找到与本轮用户线索匹配的历史素材/,
+  );
+  const ctxNegated = seedUserTurn(app, "alice", convVer.id, "不要复用作品库《星夜解说》里的晓伊原声，请沿用这次的原片和配乐。", clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxNegated, { query: "星夜解说", mediaKind: "audio", ref: starAudio.ref, workId: workVer }),
+    /否定复用/,
+  );
+  const ctxWrongModelFilter = seedUserTurn(app, "alice", convVer.id, promptBase, clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxWrongModelFilter, { query: "星夜解说", mediaKind: "video", workId: workVer }),
+    /模型传入的检索条件与本轮用户明确要求复用.*不一致/,
+  );
+
+  // 5f) 同标题同声线出现第二条独立音频 -> 全库唯一性仍严格报歧义，不猜测
+  seedHistoricalEdgeVoiceAudio(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "星夜解说二期",
+    artifactTitle: "星夜解说",
+    createdAt: "2026-12-16T15:00:00.000Z",
+    revisions: [{ voice: "zh-CN-XiaoyiNeural", text: "另一条星夜解说晓伊配音。" }],
+  });
+  const ctxDupXiaoyi = seedUserTurn(app, "alice", convVer.id, promptBase, clock(), { reviewContextWorkId: workVer });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxDupXiaoyi, { query: "星夜解说", mediaKind: "audio", workId: workVer }),
+    /命中多条（共 2 条）素材，存在歧义/,
+  );
+
+  // 6) 保留普通“视频保留原声”语义：同名视频与音频并存时，视频保留原声仍精确复用视频
+  const rainVideo = seedHistoricalVideo(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "雨夜街景作品",
+    artifactTitle: "雨夜街景",
+    promptText: "雨夜霓虹街景",
+    providerId: "flow-browser",
+    modelId: "omni-flash-1.2",
+    createdAt: "2026-12-16T16:00:00.000Z",
+  });
+  seedHistoricalEdgeVoiceAudio(app, {
+    ownerId: "alice",
+    conversationId: convOld.id,
+    workTitle: "雨夜街景作品",
+    artifactTitle: "雨夜街景",
+    createdAt: "2026-12-16T16:05:00.000Z",
+    revisions: [{ voice: "zh-CN-XiaoyiNeural", text: "雨夜街景配音。" }],
+  });
+  const convVideoOrigAudio = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "视频保留原声" }).conversation;
+  const workVideoOrigAudio = createWork(db, clock(), { ownerId: "alice", conversationId: convVideoOrigAudio.id }, "视频保留原声").id;
+  const ctxVideoOrigAudio = seedUserTurn(
+    app, "alice", convVideoOrigAudio.id,
+    "请从作品库复用《雨夜街景》视频，保留原声，不要配乐。",
+    clock(), { reviewContextWorkId: workVideoOrigAudio },
+  );
+  const resVideoOrigAudio = importLibraryAssetLocally(db, blobs, clock, ctxVideoOrigAudio, {
+    query: "雨夜街景",
+    mediaKind: "video",
+    workId: workVideoOrigAudio,
+  });
+  assert.equal(resVideoOrigAudio.mediaKind, "video");
+  assert.equal(resVideoOrigAudio.blobId, rainVideo.latestBlobId);
+
+  // 7) 索引与公开列表检查：按修订精确记录 dubVoiceByRevisionId，listLibraryAssets 不泄漏内部字段
+  const indexed = collectOwnerLibraryIndex(db, blobs, "alice").find(e => e.asset.id === `art:${multiVerAudio.artifactId}`);
+  assert.ok(indexed);
+  assert.equal(indexed.dubVoiceByRevisionId[multiVerAudio.revIds[0]!], "zh-CN-XiaoyiNeural");
+  assert.equal(indexed.dubVoiceByRevisionId[multiVerAudio.revIds[1]!], "zh-CN-YunxiNeural");
+  const publicPage = listLibraryAssets(db, blobs, "alice", { kind: "audio", q: "晓伊" });
+  assert.ok(publicPage.items.some(item => item.id === `art:${multiVerAudio.artifactId}`));
+  assert.ok(publicPage.items[0]);
+  assert.equal("_dubVoiceByRevisionId" in publicPage.items[0], false);
 });

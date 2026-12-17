@@ -341,3 +341,142 @@ print(json.dumps([[f["path"], base64.b64decode(handle({"action":"read","path":st
   const { stdout } = await promisify(execFile)("python3", ["-I", "-c", script, path.join(root, "docker/creative-operations.py"), directory]);
   assert.deepEqual(JSON.parse(stdout), [["copy.py", "sample"], ["main.py", "sample"]]);
 });
+
+test("G_ORDER 原生写工具（bash/write/edit）同消息写后读严格按声明顺序不抢跑，纯 read 仍保持并行", { timeout: 15_000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "frame-native-order-"));
+  const skillsRoot = path.join(directory, "skills");
+  await mkdir(skillsRoot, { recursive: true });
+  const socketPath = path.join(directory, "runner.sock");
+
+  const files = new Map<string, Buffer>([
+    ["/workspace/a.txt", Buffer.from("alpha")],
+    ["/workspace/b.txt", Buffer.from("beta")],
+  ]);
+  let activeParallelReads = 0;
+  let maxConcurrentReads = 0;
+  let resolveBothReads!: () => void;
+  const bothReadsEntered = new Promise<void>(resolve => { resolveBothReads = resolve; });
+
+  const listener = http.createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+      action: string; path?: string; data?: string; command?: string;
+    };
+    const reply = (status: number, payload: Record<string, unknown>) => {
+      response.statusCode = status;
+      response.end(`${JSON.stringify(payload)}\n`);
+    };
+    if (body.action === "skills") { reply(200, { needed: false }); return; }
+    if (body.action === "mkdir") { reply(200, {}); return; }
+    if (body.action === "execute") {
+      files.set("/workspace/from-bash.txt", Buffer.from("written-by-bash"));
+      reply(200, { exitCode: 0 });
+      return;
+    }
+    if (body.action === "write" && body.path && body.data !== undefined) {
+      files.set(body.path, Buffer.from(body.data, "base64"));
+      reply(200, {});
+      return;
+    }
+    if (body.action === "access" && body.path) {
+      if (!files.has(body.path)) { reply(400, { error: `ENOENT: ${body.path}` }); return; }
+      reply(200, {});
+      return;
+    }
+    if (body.action === "image_type") { reply(200, {}); return; }
+    if (body.action === "read" && body.path) {
+      if (body.path === "/workspace/a.txt" || body.path === "/workspace/b.txt") {
+        activeParallelReads += 1;
+        maxConcurrentReads = Math.max(maxConcurrentReads, activeParallelReads);
+        if (activeParallelReads === 2) resolveBothReads();
+        // 同步双读屏障：若 read 被误改为串行，此处无法汇合，无需任何 sleep 即可证伪并行性。
+        await bothReadsEntered;
+        activeParallelReads -= 1;
+      }
+      const content = files.get(body.path);
+      if (!content) { reply(400, { error: `ENOENT: ${body.path}` }); return; }
+      reply(200, { data: content.toString("base64") });
+      return;
+    }
+    reply(400, { error: `unexpected action: ${body.action}` });
+  });
+  await new Promise<void>(resolve => listener.listen(socketPath, resolve));
+
+  const runner = new CreativeRunner({ socketPath });
+  const host = new PiRuntimeHost({
+    dataDir: path.join(directory, "app"),
+    skillsRoot,
+    creativeRunner: runner,
+    faux: { provider: "order-local", modelIds: ["controlled"] },
+  });
+  await host.init();
+  t.after(async () => {
+    host.dispose();
+    await new Promise<void>(resolve => listener.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const selection = await host.modelForBinding({
+    providerId: "order-local", modelId: "controlled", connectionId: "local", configurationRevisionId: "1",
+  });
+  const context: CreativeToolContext = {
+    conversationId: "conv-order", workId: "work-order", executionId: "run-order", deliveryClosed: false, skills: [],
+  };
+  const { session } = await host.openConversationSession("conv-order", "s1", [], [], selection, undefined, () => null, () => context);
+  t.after(() => session.dispose());
+
+  const events: string[] = [];
+  const results: Array<{ name: string; error: boolean; text: string }> = [];
+  session.subscribe(event => {
+    if (event.type === "tool_execution_start") events.push(`start:${event.toolName}`);
+    if (event.type === "tool_execution_end") {
+      events.push(`end:${event.toolName}`);
+      const text = (event.result?.content ?? []).map((b: { text?: string }) => b.text ?? "").join("");
+      results.push({ name: event.toolName, error: event.isError, text });
+    }
+  });
+
+  // 1) 同消息 [bash, read] / [write, read] / [edit, read] 均按声明顺序完成前序写入后再执行 read
+  host.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("bash", { command: "echo written-by-bash > /workspace/from-bash.txt" }),
+      fauxToolCall("read", { path: "/workspace/from-bash.txt" }),
+    ]),
+    fauxAssistantMessage([
+      fauxToolCall("write", { path: "/workspace/from-write.txt", content: "v1-from-write" }),
+      fauxToolCall("read", { path: "/workspace/from-write.txt" }),
+    ]),
+    fauxAssistantMessage([
+      fauxToolCall("edit", { path: "/workspace/from-write.txt", edits: [{ oldText: "v1-from-write", newText: "v2-from-edit" }] }),
+      fauxToolCall("read", { path: "/workspace/from-write.txt" }),
+    ]),
+    // 2) 同消息纯读 [read, read] 仍走并行，由双读同步屏障实证同时在途
+    fauxAssistantMessage([
+      fauxToolCall("read", { path: "/workspace/a.txt" }),
+      fauxToolCall("read", { path: "/workspace/b.txt" }),
+    ]),
+    fauxAssistantMessage("顺序与并行校验完成。"),
+  ]);
+  await session.prompt("核验同消息写后读顺序与纯读并行。");
+
+  assert.deepEqual(events.slice(0, 12), [
+    "start:bash", "end:bash", "start:read", "end:read",
+    "start:write", "end:write", "start:read", "end:read",
+    "start:edit", "end:edit", "start:read", "end:read",
+  ]);
+  assert.deepEqual(events.slice(12, 14), ["start:read", "start:read"], "纯读批次两路 read 并发启动");
+  assert.equal(maxConcurrentReads, 2, "双读屏障确认两路 read 真正并发在途");
+  assert.equal(results.every(r => !r.error), true, JSON.stringify(results));
+  assert.match(results[1]!.text, /written-by-bash/);
+  assert.match(results[3]!.text, /v1-from-write/);
+  assert.match(results[5]!.text, /v2-from-edit/);
+  assert.match(results[6]!.text + results[7]!.text, /alpha/);
+  assert.match(results[6]!.text + results[7]!.text, /beta/);
+
+  const defs = runner.tools(() => null);
+  assert.equal(defs.find(d => d.name === "read")?.executionMode, undefined, "原生 read 保持默认并行");
+  for (const name of ["write", "edit", "bash"] as const) {
+    assert.equal(defs.find(d => d.name === name)?.executionMode, "sequential", `原生 ${name} 须声明 sequential`);
+  }
+});
