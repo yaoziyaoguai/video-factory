@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import pathlib
 import shutil
 import subprocess
@@ -6691,13 +6692,13 @@ class FlowUnboundFailedCardReuseVerifyTests(unittest.TestCase):
             self.assertEqual((q2.state, q2.code, q2.task_id), ("failed", "POLICY_BLOCKED", state["h_id"]))
             self.assertEqual((c1.state, c1.code, c1.task_id), ("failed", "POLICY_BLOCKED", state["h_id"]))
 
-        # 2) 同标题安全负例：旧同名卡失败/无缩略图/不在可见网格、同原始提示词冲突、以及成功下载分支保持严格拒绝
+        # 2) 同标题安全负例：旧同名卡失败/无缩略图/不在可见网格、同原始提示词冲突、以及弱证据同名成功卡（旧卡不可见）仍保持 0 点击严格拒绝
         neg_same_title = (
             ("older_d2_also_failed", {"d2_failed": True, "d2_has_thumbnail": True}, False),
             ("older_d2_missing_thumbnail", {"d2_has_thumbnail": False}, False),
             ("older_d2_scrolled_off_grid", {"d2_visible": False}, False),
             ("same_original_prompt_in_pre", {}, True),
-            ("success_video_same_title_still_blocked", {"h_is_video_success": True}, False),
+            ("success_video_same_title_missing_older_blocked", {"h_is_video_success": True, "d2_visible": False}, False),
         )
         for label, build_kw, poison_expected_in_pre in neg_same_title:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
@@ -7199,6 +7200,736 @@ class FlowUnboundFailedCardReuseVerifyTests(unittest.TestCase):
             rc_end, snap_end = desktop.run("snapshot")
             self.assertEqual(rc_end, 0)
             self.assertTrue(ui._inspect_prompt_box_state(snap_end)["is_blank"])
+
+
+class FlowSameTitleSuccessRecoveryTests(unittest.TestCase):
+    """强证据同自动标题多镜成功卡恢复、历史资产防复领、历史不完整 fail-closed 与详情页续查防绕过测试。"""
+
+    PROJECT_ID = "proj-same-title-tour"
+    SHARED_TITLE = "Digital presenter spea"
+    SHOT2_PROMPT = (
+        "Wide studio shot of the same presenter in a navy blazer introducing chapter two beside an interactive map wall, "
+        "steady camera pan left, crisp voice narration and subtle room ambiance."
+    )
+    SHOT3_PROMPT = (
+        "Medium close-up of the same presenter in a navy blazer closing chapter three with calm hand gestures, "
+        "soft rim lighting, warm depth of field and clean studio audio."
+    )
+    UNIQUE_PROMPT = (
+        "Drone tracking shot gliding over misty pine valley at sunrise with gentle river reflections and birdsong."
+    )
+
+    @staticmethod
+    def _tile_id(title: str, suffix: int) -> str:
+        return f"tile-{hashlib.sha256(title.encode('utf-8')).hexdigest()[:16]}-{suffix}"
+
+    @staticmethod
+    def _new_driver(root: pathlib.Path) -> ui.OfficialFlowUiDriver:
+        return ui.OfficialFlowUiDriver(
+            state_dir=root / "state",
+            media_root=root / "media",
+            channel_urls=ui.PRODUCTION_CHANNEL_URLS,
+            download_timeout_s=1.0,
+            hd_reload_wait_s=0.0,
+            hd_fallback_wait_s=0.0,
+        )
+
+    def _card(
+        self,
+        title: str,
+        suffix: int,
+        *,
+        y: int,
+        video_thumbnail: bool = True,
+        texts: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "card_id": self._tile_id(title, suffix),
+            "name": title,
+            "is_grid_tile": True,
+            "video_thumbnail": video_thumbnail,
+            "texts": list(texts) if texts is not None else [title],
+            "control_indices": [],
+            "bbox": [40, y, 220, 140],
+        }
+
+    def _grid_snap(self, cards: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "address_url": f"https://flow.google.com/project/{self.PROJECT_ID}",
+            "has_document": True,
+            "doc_busy": False,
+            "file_dialogs": [],
+            "texts": ["1,140 个 Google Flow 点数"],
+            "controls": [],
+            "cards": list(cards),
+            "history_texts": [],
+            "doc_bbox": [0, 80, 1280, 820],
+            "frame_bbox": [0, 0, 1280, 900],
+        }
+
+    def _detail_snaps(
+        self,
+        *,
+        asset_id: str,
+        title: str,
+        prompt: str,
+        duration_s: int = 15,
+        include_title_entry: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+        title_entry = {
+            "index": 0,
+            "role": "entry",
+            "name": "可编辑文本",
+            "text": title,
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "bbox": [120, 90, 260, 28],
+            "states": ["enabled", "sensitive", "editable", "single line", "showing", "visible"],
+        }
+        download_btn = {
+            "index": 1,
+            "role": "button",
+            "name": "下载媒体内容",
+            "text": "",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "bbox": [920, 90, 120, 34],
+            "states": ["enabled", "sensitive", "showing", "visible"],
+        }
+        orig_item = _menu_item("720p 原始尺寸", index=2)
+        hd_item = _menu_item("1080p 已高清重塑 · 0 点", index=3)
+        base_controls = ([title_entry] if include_title_entry else []) + [download_btn]
+        detail_closed = {
+            "ok": True,
+            "address_url": f"https://flow.google.com/project/{self.PROJECT_ID}/edit/{asset_id}",
+            "has_document": True,
+            "doc_busy": False,
+            "file_dialogs": [],
+            "texts": ["1,140 个 Google Flow 点数"],
+            "controls": base_controls,
+            "cards": [],
+            "history_texts": [prompt],
+            "video_duration_seconds": duration_s,
+            "eight_seconds": duration_s == 8,
+            "doc_bbox": [0, 80, 1280, 820],
+            "frame_bbox": [0, 0, 1280, 900],
+        }
+        detail_menu = {**detail_closed, "controls": [*base_controls, orig_item, hd_item]}
+        return detail_closed, detail_menu, orig_item, hd_item
+
+    def _save_meta(
+        self,
+        driver: ui.OfficialFlowUiDriver,
+        *,
+        attempt_id: str,
+        prompt: str,
+        pre_click_card_ids: list[str],
+        clicked_at_ns: int = 2_000_000_000,
+        output_count: int = 1,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "output_count": output_count,
+            "submitted": True,
+            "clicked_at_ns": clicked_at_ns,
+            "project_id": self.PROJECT_ID,
+            "task_id": None,
+            "expected_tile_id": ui._video_tile_id(prompt),
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": list(pre_click_card_ids),
+            "duration_seconds": 15,
+            "hd_max_credits": 0,
+            "credits_quoted": 60,
+            "observed_balance_before": 1200,
+            "staged_media_path": None,
+        }
+        if extra:
+            payload.update(extra)
+        driver._save_attempt_meta(attempt_id, payload)
+        return payload
+
+    def _make_req(
+        self,
+        driver: ui.OfficialFlowUiDriver,
+        *,
+        attempt_id: str,
+        prompt: str,
+        output_count: int = 1,
+        task_id: str | None = None,
+    ) -> UiQueryRequest:
+        return UiQueryRequest(
+            attempt_id=attempt_id,
+            channel="flow_video",
+            unit=VIDEO_CREDIT_UNIT,
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "outputCount": output_count, "hdMaxCredits": 0},
+            task_id=task_id,
+            output_dir=driver._media_root / attempt_id / "raw",
+            meta={},
+            prompt=prompt,
+        )
+
+    def test_same_title_success_top_card_recovers_k2_k3_and_after_relogin(self) -> None:
+        """强证据同名顶卡（k=2、k=3）经完整 prompt/时长/未领 asset 核实后成功下载；登录后不丢原单可继续恢复。"""
+        for k, prompt in ((2, self.SHOT2_PROMPT), (3, self.SHOT3_PROMPT)):
+            with self.subTest(k=k), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                older_same = [self._card(self.SHARED_TITLE, n, y=260 + (k - 1 - n) * 160) for n in range(k - 1, 0, -1)]
+                other_old = self._card("Other intro shot", 1, y=260 + k * 160)
+                pre_ids = [c["card_id"] for c in older_same] + [other_old["card_id"]]
+                top_new = self._card(self.SHARED_TITLE, k, y=100)
+
+                # 先写入早先已完成同项目记录（认领不同旧 asset ID），验证不会误伤新 asset。
+                for idx in range(1, k):
+                    self._save_meta(
+                        driver,
+                        attempt_id=f"att-old-{idx}",
+                        prompt=f"Older unique prompt number {idx} for same presenter",
+                        pre_click_card_ids=[other_old["card_id"]],
+                        clicked_at_ns=1_000_000_000 + idx * 1000,
+                        extra={
+                            "task_id": self._tile_id(self.SHARED_TITLE, idx),
+                            "verified_tile_id": self._tile_id(self.SHARED_TITLE, idx),
+                            "verified_asset_id": f"asset-old-{idx}",
+                        },
+                    )
+
+                att_id = f"att-same-k{k}"
+                self._save_meta(driver, attempt_id=att_id, prompt=prompt, pre_click_card_ids=pre_ids)
+                grid = self._grid_snap([top_new, *older_same, other_old])
+                new_asset = f"asset-new-k{k}"
+                detail_closed, detail_menu, _, hd_item = self._detail_snaps(
+                    asset_id=new_asset, title=self.SHARED_TITLE, prompt=prompt, duration_s=15
+                )
+
+                # 先模拟会话掉登录：报 AUTH_REQUIRED 且保留原单不丢失、不点击网格。
+                auth_snap = {
+                    "ok": True,
+                    "address_url": "https://accounts.google.com/v3/signin/identifier",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "file_dialogs": [],
+                    "texts": ["Sign in"],
+                    "controls": [],
+                    "cards": [],
+                    "history_texts": [],
+                }
+                req = self._make_req(driver, attempt_id=att_id, prompt=prompt)
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=auth_snap),
+                    mock.patch.object(driver, "_click_bbox") as click_auth,
+                ):
+                    with self.assertRaises(UiDriverError) as auth_err:
+                        driver.query(req)
+                self.assertEqual((auth_err.exception.code, auth_err.exception.not_submitted), ("AUTH_REQUIRED", False))
+                click_auth.assert_not_called()
+                self.assertIsNone(driver._load_attempt_meta(att_id).get("verified_asset_id"))
+
+                # 用户自行重新登录后，再次 query 原单 -> 核实完整 prompt/时长/未领 asset 后取回 1080p。
+                clicked_boxes: list[list[int]] = []
+                clicked_ctrls: list[str] = []
+
+                def fake_click(ctrl: dict[str, Any], *, not_submitted: bool) -> None:
+                    clicked_ctrls.append(str(ctrl["name"]))
+                    if ctrl["name"] == hd_item["name"]:
+                        _make_mp4(driver._browser_downloads_dir / f"{att_id}.mp4", 15, height=1080)
+
+                snaps = iter([detail_closed, detail_menu])
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=grid),
+                    mock.patch.object(driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps)),
+                    mock.patch.object(driver, "_move_mouse", return_value=None),
+                    mock.patch.object(driver, "_click_bbox", side_effect=lambda b, *, not_submitted: clicked_boxes.append(list(b))),
+                    mock.patch.object(driver, "_click_control", side_effect=fake_click),
+                    mock.patch.object(driver, "_return_from_asset_detail_to_project_grid", return_value=grid),
+                    mock.patch.object(driver, "_read_balance_from_account_panel", return_value=(1140, grid)),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+
+                self.assertEqual(res.state, "succeeded")
+                self.assertEqual(res.task_id, top_new["card_id"])
+                self.assertEqual(res.download_option, "1080p_zero_credits")
+                self.assertTrue(pathlib.Path(res.media_path).is_file())
+                self.assertEqual(clicked_boxes, [top_new["bbox"]])
+                self.assertEqual(clicked_ctrls, ["下载媒体内容", hd_item["name"]])
+                saved = driver._load_attempt_meta(att_id)
+                self.assertEqual(saved["verified_asset_id"], new_asset)
+                self.assertEqual(saved["verified_tile_id"], top_new["card_id"])
+                self.assertTrue(saved["verified_via_same_title_anchor"])
+                self.assertEqual(saved["verified_title"], self.SHARED_TITLE)
+                self.assertEqual(saved["pre_click_card_ids"], pre_ids)
+
+    def test_same_title_success_negative_grid_and_detail_guards(self) -> None:
+        """同名成功卡负例：缺旧卡/网格错位/多新卡/非顶卡/旧卡失败/非x1/详情错词错时长/历史已领资产均必须拒绝。"""
+        d1 = self._card(self.SHARED_TITLE, 1, y=260)
+        d2_new = self._card(self.SHARED_TITLE, 2, y=100)
+        other_old = self._card("Other intro shot", 1, y=420)
+        pre_ids = [d1["card_id"], other_old["card_id"]]
+
+        grid_reject_cases: list[tuple[str, list[dict[str, Any]], list[str], int, list[str]]] = [
+            ("missing_older_tile_virtual_grid_shift", [d2_new, other_old], pre_ids, 1, []),
+            ("two_new_cards_above_anchor", [d2_new, self._card("Extra new card", 1, y=180), d1, other_old], pre_ids, 1, []),
+            ("new_card_below_anchor", [other_old, d2_new, d1], pre_ids, 1, []),
+            (
+                "older_same_title_failed",
+                [d2_new, self._card(self.SHARED_TITLE, 1, y=260, texts=[self.SHARED_TITLE, "失败"]), other_old],
+                pre_ids,
+                1,
+                [],
+            ),
+            (
+                "older_same_title_no_thumbnail",
+                [d2_new, self._card(self.SHARED_TITLE, 1, y=260, video_thumbnail=False), other_old],
+                pre_ids,
+                1,
+                [],
+            ),
+            ("multi_output_count_2", [d2_new, d1, other_old], pre_ids, 2, []),
+            ("same_original_prompt_in_historical_prior", [d2_new, d1, other_old], pre_ids, 1, [ui._video_tile_id(self.SHOT2_PROMPT)]),
+        ]
+        for label, cards, cur_pre, out_cnt, hist_prior in grid_reject_cases:
+            with self.subTest(grid_neg=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                if hist_prior:
+                    self._save_meta(
+                        driver,
+                        attempt_id="att-earlier-prior",
+                        prompt="Earlier unrelated prompt",
+                        pre_click_card_ids=hist_prior,
+                        clicked_at_ns=1_000_000_000,
+                    )
+                att_id = f"att-grid-neg-{label}"
+                self._save_meta(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, pre_click_card_ids=cur_pre, output_count=out_cnt)
+                req = self._make_req(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, output_count=out_cnt)
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=self._grid_snap(cards)),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                ):
+                    res = driver.query(req)
+                self.assertEqual((res.state, res.task_id), ("unknown", None))
+                click_box.assert_not_called()
+                click_ctrl.assert_not_called()
+                self.assertIsNone(driver._load_attempt_meta(att_id).get("verified_asset_id"))
+
+        # 详情阶段负例：错 prompt、错时长、历史已认领 asset（含普通记录、缺失 channel 老记录、balance 记录）
+        detail_reject_cases = (
+            ("wrong_prompt", "Different prompt in detail history", 15, None),
+            ("wrong_duration", self.SHOT2_PROMPT, 8, None),
+            ("claimed_by_earlier_attempt", self.SHOT2_PROMPT, 15, {"verified_asset_id": "asset-dup"}),
+            ("claimed_by_balance_record", self.SHOT2_PROMPT, 15, {"verified_download_balance": {"asset_id": "asset-dup"}}),
+            ("claimed_by_legacy_no_channel", self.SHOT2_PROMPT, 15, {"channel": None, "submitted": False, "verified_asset_id": "asset-dup"}),
+        )
+        for label, detail_prompt, detail_dur, claim_extra in detail_reject_cases:
+            with self.subTest(detail_neg=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                if claim_extra is not None:
+                    self._save_meta(
+                        driver,
+                        attempt_id="att-prior-owner",
+                        prompt="Earlier claimed shot prompt",
+                        pre_click_card_ids=[other_old["card_id"]],
+                        clicked_at_ns=1_000_000_000,
+                        extra=claim_extra,
+                    )
+                att_id = f"att-detail-neg-{label}"
+                self._save_meta(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, pre_click_card_ids=pre_ids)
+                detail_closed, _, _, _ = self._detail_snaps(
+                    asset_id="asset-dup", title=self.SHARED_TITLE, prompt=detail_prompt, duration_s=detail_dur
+                )
+                req = self._make_req(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT)
+                with (
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=self._grid_snap([d2_new, d1, other_old])),
+                    mock.patch.object(driver, "_snapshot", return_value=detail_closed),
+                    mock.patch.object(driver, "_move_mouse", return_value=None),
+                    mock.patch.object(driver, "_click_bbox"),
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = driver.query(req)
+                self.assertEqual((res.state, res.task_id), ("unknown", None))
+                click_ctrl.assert_not_called()
+                saved = driver._load_attempt_meta(att_id)
+                self.assertIsNone(saved.get("verified_asset_id"))
+                self.assertIsNone(saved.get("verified_tile_id"))
+
+    def test_incomplete_history_fail_closed_for_same_title_but_preserves_unique_title_and_large_history_cache(self) -> None:
+        """历史存在不可核对/超上限记录时，同名放宽（含失败卡）必须 fail-closed，而原唯一标题仍可正常找回；
+        同时超过旧 256 上限的完整历史（如 280 条）能精准拦住第 279 条已领资产，且二次扫描命中缓存。"""
+        d1 = self._card(self.SHARED_TITLE, 1, y=260)
+        d2_new = self._card(self.SHARED_TITLE, 2, y=100)
+        other_old = self._card("Other intro shot", 1, y=420)
+        pre_ids = [d1["card_id"], other_old["card_id"]]
+
+        # 1) 无法充分核对历史时的各种异常：损坏 JSON、symlink、0 字节、缺 project_id 旧记录、缺 clicked_at_ns、超扫描上限 -> 同名放宽一律 0 点击拒绝
+        incomplete_cases = ("corrupt_json", "symlink_entry", "zero_byte", "missing_project_id", "missing_clicked_at", "exceeds_scan_limit")
+        for kind in incomplete_cases:
+            with self.subTest(incomplete=kind), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                if kind == "corrupt_json":
+                    (driver._attempts_dir / "aaaaaaaaaaaaaaaaaaaaaaaaaaaa.json").write_text("{broken", encoding="utf-8")
+                elif kind == "symlink_entry":
+                    ext = pathlib.Path(td) / "ext.json"
+                    ext.write_text("{}", encoding="utf-8")
+                    (driver._attempts_dir / "bbbbbbbbbbbbbbbbbbbbbbbbbbbb.json").symlink_to(ext)
+                elif kind == "zero_byte":
+                    (driver._attempts_dir / "cccccccccccccccccccccccccccc.json").write_text("", encoding="utf-8")
+                elif kind == "missing_project_id":
+                    self._save_meta(
+                        driver,
+                        attempt_id="att-old-noproj",
+                        prompt="Old prompt without project",
+                        pre_click_card_ids=[],
+                        extra={"project_id": None, "verified_asset_id": "asset-other"},
+                    )
+                elif kind == "missing_clicked_at":
+                    self._save_meta(
+                        driver,
+                        attempt_id="att-old-noclick",
+                        prompt="Old prompt without clicked_at",
+                        pre_click_card_ids=[],
+                        extra={"clicked_at_ns": None},
+                    )
+                elif kind == "exceeds_scan_limit":
+                    driver._MAX_HISTORY_ATTEMPT_FILES_SCAN = 2
+                    for idx in range(3):
+                        self._save_meta(
+                            driver,
+                            attempt_id=f"att-many-{idx}",
+                            prompt=f"Unrelated music/other shot {idx}",
+                            pre_click_card_ids=[],
+                            extra={"project_id": f"other-proj-{idx}", "verified_asset_id": f"asset-o-{idx}"},
+                        )
+
+                att_id = f"att-same-inc-{kind}"
+                self._save_meta(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, pre_click_card_ids=pre_ids)
+                req = self._make_req(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT)
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch("sys.stderr", new=stderr_buf),
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=self._grid_snap([d2_new, d1, other_old])),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                ):
+                    res = driver.query(req)
+                self.assertEqual((res.state, res.task_id), ("unknown", None))
+                click_box.assert_not_called()
+                click_ctrl.assert_not_called()
+
+        # 2) 超扫描上限或存在损坏历史文件时，原唯一标题（-1）仍保持正常找回
+        with self.subTest(case="unique_title_preserved_when_history_truncated_or_corrupt"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            driver._MAX_HISTORY_ATTEMPT_FILES_SCAN = 1
+            (driver._attempts_dir / "dddddddddddddddddddddddddddd.json").write_text("{broken", encoding="utf-8")
+            for idx in range(3):
+                self._save_meta(
+                    driver,
+                    attempt_id=f"att-other-{idx}",
+                    prompt=f"Other prompt {idx}",
+                    pre_click_card_ids=[],
+                    extra={"project_id": f"other-proj-{idx}"},
+                )
+            uniq_title = "Misty pine valley sunrise"
+            uniq_card = self._card(uniq_title, 1, y=100)
+            att_u = "att-unique-ok"
+            self._save_meta(driver, attempt_id=att_u, prompt=self.UNIQUE_PROMPT, pre_click_card_ids=[other_old["card_id"]])
+            grid_u = self._grid_snap([uniq_card, other_old])
+            detail_closed, detail_menu, _, hd_item = self._detail_snaps(
+                asset_id="asset-uniq-1", title=uniq_title, prompt=self.UNIQUE_PROMPT, duration_s=15
+            )
+            snaps = iter([detail_closed, detail_menu])
+
+            def click_u(ctrl: dict[str, Any], *, not_submitted: bool) -> None:
+                if ctrl["name"] == hd_item["name"]:
+                    _make_mp4(driver._browser_downloads_dir / "uniq.mp4", 15, height=1080)
+
+            with (
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.object(driver, "_navigate_to_channel", return_value=grid_u),
+                mock.patch.object(driver, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: next(snaps)),
+                mock.patch.object(driver, "_move_mouse", return_value=None),
+                mock.patch.object(driver, "_click_bbox"),
+                mock.patch.object(driver, "_click_control", side_effect=click_u),
+                mock.patch.object(driver, "_return_from_asset_detail_to_project_grid", return_value=grid_u),
+                mock.patch.object(driver, "_read_balance_from_account_panel", return_value=(1140, grid_u)),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res_u = driver.query(self._make_req(driver, attempt_id=att_u, prompt=self.UNIQUE_PROMPT))
+            self.assertEqual(res_u.state, "succeeded")
+            self.assertEqual(res_u.task_id, uniq_card["card_id"])
+
+        # 3) 280 条历史（超过旧 256 截断线）：第 0 条最旧记录认领了 asset-very-old，同名放宽必须精准检出并拦截，且二次扫描命中缓存
+        with self.subTest(case="over_256_history_detects_old_claimed_asset_and_uses_cache"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            oldest_path = driver._attempt_meta_path("att-oldest-claimed")
+            self._save_meta(
+                driver,
+                attempt_id="att-oldest-claimed",
+                prompt="Very old claimed shot",
+                pre_click_card_ids=[other_old["card_id"]],
+                clicked_at_ns=1_000_000_000,
+                extra={"verified_asset_id": "asset-very-old"},
+            )
+            os.utime(oldest_path, ns=(1_000_000_000, 1_000_000_000))
+            for idx in range(279):
+                p = driver._attempt_meta_path(f"att-filler-{idx}")
+                driver._save_attempt_meta(
+                    f"att-filler-{idx}",
+                    {"attempt_id": f"att-filler-{idx}", "channel": "flow_music", "submitted": True},
+                )
+                ts = 2_000_000_000 + idx * 1_000_000
+                os.utime(p, ns=(ts, ts))
+
+            att_id = "att-same-280"
+            self._save_meta(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, pre_click_card_ids=pre_ids)
+            detail_old, _, _, _ = self._detail_snaps(
+                asset_id="asset-very-old", title=self.SHARED_TITLE, prompt=self.SHOT2_PROMPT, duration_s=15
+            )
+            with (
+                mock.patch.object(driver, "_navigate_to_channel", return_value=self._grid_snap([d2_new, d1, other_old])),
+                mock.patch.object(driver, "_snapshot", return_value=detail_old),
+                mock.patch.object(driver, "_move_mouse", return_value=None),
+                mock.patch.object(driver, "_click_bbox"),
+                mock.patch.object(driver, "_click_control") as click_ctrl,
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res_280 = driver.query(self._make_req(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT))
+            self.assertEqual((res_280.state, res_280.task_id), ("unknown", None))
+            click_ctrl.assert_not_called()
+
+            # 二次扫描应完全命中进程内摘要缓存，0 次 json.loads 重读磁盘历史
+            with mock.patch.object(ui.json, "loads", side_effect=AssertionError("should hit history summary cache")):
+                _, claimed2, complete2 = driver._scan_project_attempt_history(
+                    project_id=self.PROJECT_ID,
+                    current_attempt_id=att_id,
+                    current_channel="flow_video",
+                    current_clicked_at_ns=2_000_000_000,
+                )
+            self.assertTrue(complete2)
+            self.assertIn("asset-very-old", claimed2)
+
+    def test_already_in_detail_page_next_query_cannot_bypass_same_title_and_history_guards(self) -> None:
+        """已进入详情页后的下一次 query 续查：合法完整条件可正常恢复下载，但绝不能绕过已认领资产、
+        历史不完整、详情页标题篡改、缺失连续旧卡或非 x1 等同名条件。"""
+        d1 = self._card(self.SHARED_TITLE, 1, y=260)
+        d2_id = self._tile_id(self.SHARED_TITLE, 2)
+        other_old = self._card("Other intro shot", 1, y=420)
+        pre_ids = [d1["card_id"], other_old["card_id"]]
+
+        def _seed_detail_bound(
+            driver: ui.OfficialFlowUiDriver,
+            att_id: str,
+            *,
+            asset_id: str = "asset-detail-k2",
+            pre: list[str] | None = None,
+            output_count: int = 1,
+            extra: dict[str, Any] | None = None,
+        ) -> None:
+            merged_extra: dict[str, Any] = {
+                "task_id": d2_id,
+                "verified_tile_id": d2_id,
+                "verified_asset_id": asset_id,
+                "verified_via_same_title_anchor": True,
+                "verified_title": self.SHARED_TITLE,
+            }
+            if extra:
+                merged_extra.update(extra)
+            self._save_meta(
+                driver,
+                attempt_id=att_id,
+                prompt=self.SHOT2_PROMPT,
+                pre_click_card_ids=pre_ids if pre is None else pre,
+                output_count=output_count,
+                extra=merged_extra,
+            )
+
+        # 1) 正常续查：已停在详情页、历史完整、资产未复领、标题/prompt/时长一致 -> 正常下载 1080p
+        with self.subTest(detail_resume="valid_same_title_detail_resume"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            att_id = "att-resume-ok"
+            _seed_detail_bound(driver, att_id)
+            detail_closed, detail_menu, _, hd_item = self._detail_snaps(
+                asset_id="asset-detail-k2", title=self.SHARED_TITLE, prompt=self.SHOT2_PROMPT, duration_s=15
+            )
+
+            def click_ok(ctrl: dict[str, Any], *, not_submitted: bool) -> None:
+                if ctrl["name"] == hd_item["name"]:
+                    _make_mp4(driver._browser_downloads_dir / "resume_ok.mp4", 15, height=1080)
+
+            with (
+                mock.patch.object(driver, "_navigate_to_channel", return_value=detail_closed),
+                mock.patch.object(driver, "_snapshot", return_value=detail_menu),
+                mock.patch.object(driver, "_click_control", side_effect=click_ok),
+                mock.patch.object(driver, "_return_from_asset_detail_to_project_grid", return_value=detail_closed),
+                mock.patch.object(driver, "_read_balance_from_account_panel", return_value=(1140, detail_closed)),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                res = driver.query(self._make_req(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, task_id=d2_id))
+            self.assertEqual(res.state, "succeeded")
+            self.assertEqual(res.download_option, "1080p_zero_credits")
+
+        # 2) 已在详情页续查的 5 类防绕过负例：一律拒绝且 0 次下载点击
+        bypass_cases = (
+            "claimed_by_other_attempt",
+            "corrupt_history_file",
+            "truncated_history_scan",
+            "detail_title_mismatch",
+            "missing_contiguous_older_in_before",
+            "legacy_meta_without_flag_still_enforced_by_tile2",
+        )
+        for label in bypass_cases:
+            with self.subTest(detail_bypass_neg=label), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                att_id = f"att-resume-neg-{label}"
+                detail_title = self.SHARED_TITLE
+                if label == "claimed_by_other_attempt":
+                    self._save_meta(
+                        driver,
+                        attempt_id="att-earlier-owner",
+                        prompt="Older claimed shot",
+                        pre_click_card_ids=[other_old["card_id"]],
+                        clicked_at_ns=1_000_000_000,
+                        extra={"verified_asset_id": "asset-detail-k2"},
+                    )
+                    _seed_detail_bound(driver, att_id)
+                elif label == "corrupt_history_file":
+                    (driver._attempts_dir / "eeeeeeeeeeeeeeeeeeeeeeeeeeee.json").write_text("{corrupt", encoding="utf-8")
+                    _seed_detail_bound(driver, att_id)
+                elif label == "truncated_history_scan":
+                    driver._MAX_HISTORY_ATTEMPT_FILES_SCAN = 1
+                    for idx in range(2):
+                        driver._save_attempt_meta(
+                            f"att-extra-{idx}",
+                            {"attempt_id": f"att-extra-{idx}", "channel": "flow_music", "submitted": True},
+                        )
+                    _seed_detail_bound(driver, att_id)
+                elif label == "detail_title_mismatch":
+                    detail_title = "Completely different title"
+                    _seed_detail_bound(driver, att_id)
+                elif label == "missing_contiguous_older_in_before":
+                    _seed_detail_bound(driver, att_id, pre=[other_old["card_id"]])
+                elif label == "legacy_meta_without_flag_still_enforced_by_tile2":
+                    # 即使旧 meta 没写 verified_via_same_title_anchor，只要 verified_tile_id 是 tile-<16hex>-2，仍强制拦截复领。
+                    self._save_meta(
+                        driver,
+                        attempt_id="att-earlier-owner",
+                        prompt="Older claimed shot",
+                        pre_click_card_ids=[other_old["card_id"]],
+                        clicked_at_ns=1_000_000_000,
+                        extra={"verified_asset_id": "asset-detail-k2"},
+                    )
+                    _seed_detail_bound(
+                        driver,
+                        att_id,
+                        extra={"verified_via_same_title_anchor": False, "verified_title": None},
+                    )
+
+                detail_closed, _, _, _ = self._detail_snaps(
+                    asset_id="asset-detail-k2", title=detail_title, prompt=self.SHOT2_PROMPT, duration_s=15
+                )
+                with (
+                    mock.patch("sys.stderr", new=io.StringIO()),
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=detail_closed),
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                ):
+                    res = driver.query(self._make_req(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, task_id=d2_id))
+                self.assertEqual(res.state, "unknown")
+                click_ctrl.assert_not_called()
+                click_box.assert_not_called()
+
+        # 3) 已绑定同名卡从网格页重入：历史损坏或资产被其他尝试认领时，在网格阶段即 0 点击拒绝
+        for reentry_neg in ("grid_reentry_corrupt_history", "grid_reentry_claimed_by_other"):
+            with self.subTest(reentry_neg=reentry_neg), tempfile.TemporaryDirectory() as td:
+                driver = self._new_driver(pathlib.Path(td))
+                att_id = f"att-{reentry_neg}"
+                if reentry_neg == "grid_reentry_corrupt_history":
+                    (driver._attempts_dir / "ffffffffffffffffffffffffffff.json").write_text("{broken", encoding="utf-8")
+                else:
+                    self._save_meta(
+                        driver,
+                        attempt_id="att-other-claim",
+                        prompt="Earlier claimed shot",
+                        pre_click_card_ids=[other_old["card_id"]],
+                        clicked_at_ns=1_000_000_000,
+                        extra={"verified_asset_id": "asset-detail-k2"},
+                    )
+                _seed_detail_bound(driver, att_id)
+                d2_card = self._card(self.SHARED_TITLE, 2, y=100)
+                with (
+                    mock.patch("sys.stderr", new=io.StringIO()),
+                    mock.patch.object(driver, "_navigate_to_channel", return_value=self._grid_snap([d2_card, d1, other_old])),
+                    mock.patch.object(driver, "_click_bbox") as click_box,
+                    mock.patch.object(driver, "_click_control") as click_ctrl,
+                ):
+                    res = driver.query(self._make_req(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, task_id=d2_id))
+                self.assertEqual(res.state, "unknown")
+                click_box.assert_not_called()
+                click_ctrl.assert_not_called()
+
+        # 4) 同名失败卡（tile-<hash>-2）遇历史损坏时同样 fail-closed，绝不触发「重复使用提示」
+        with self.subTest(failed_same_title_neg="corrupt_history_blocks_same_title_failed_reuse"), tempfile.TemporaryDirectory() as td:
+            driver = self._new_driver(pathlib.Path(td))
+            (driver._attempts_dir / "1234567890abcdef1234567890ab.json").write_text("{broken", encoding="utf-8")
+            att_id = "att-failed-same-corrupt"
+            self._save_meta(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT, pre_click_card_ids=pre_ids)
+            failed_top = {
+                "card_id": d2_id,
+                "name": self.SHARED_TITLE,
+                "is_grid_tile": True,
+                "video_thumbnail": False,
+                "texts": [
+                    self.SHARED_TITLE,
+                    "失败",
+                    "This result was blocked because it may include a prominent person.",
+                    "我们将退还本次生成的费用。",
+                ],
+                "control_indices": [0],
+                "bbox": [40, 100, 220, 140],
+            }
+            reuse_ctrl = {
+                "index": 0,
+                "role": "button",
+                "name": "重复使用提示",
+                "text": "\ufffc",
+                "description": "",
+                "in_grid": True,
+                "in_menu": False,
+                "bbox": [60, 180, 32, 32],
+                "states": ["enabled", "sensitive", "showing", "visible"],
+            }
+            prompt_entry = {
+                "index": 1,
+                "role": "entry",
+                "name": "请描述视频内容",
+                "text": "",
+                "description": "",
+                "in_grid": False,
+                "in_menu": False,
+                "in_prompt_box": True,
+                "has_draft": False,
+                "bbox": [300, 740, 480, 40],
+                "states": ["enabled", "sensitive", "editable", "multi line", "showing", "visible"],
+            }
+            failed_grid = {**self._grid_snap([failed_top, d1, other_old]), "controls": [reuse_ctrl, prompt_entry]}
+            with (
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.object(driver, "_navigate_to_channel", return_value=failed_grid),
+                mock.patch.object(driver, "_run_atspi") as run_atspi,
+                mock.patch.object(driver, "_click_bbox") as click_box,
+            ):
+                res = driver.query(self._make_req(driver, attempt_id=att_id, prompt=self.SHOT2_PROMPT))
+            self.assertEqual((res.state, res.task_id), ("unknown", None))
+            run_atspi.assert_not_called()
+            click_box.assert_not_called()
 
 
 if __name__ == "__main__":

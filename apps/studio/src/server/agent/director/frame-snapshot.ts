@@ -11,8 +11,13 @@ import { extractVideoFrames, InvalidImageFile, InvalidVideoFile, probeImageFile,
 import type { ProductionBlobs } from "../production-blobs.js";
 import { scopedRevision } from "../subtitle-service.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "../util.js";
+import { extractExplicitVersionNumbers } from "./review-intent.js";
 
 const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
+const SNAPSHOT_QUOTED_SPAN_RE =
+  /“[^“”\n]*”|‘[^‘’\n]*’|「[^「」\n]*」|『[^『』\n]*』|《[^《》\n]*》|"[^"\n]*"|`[^`\n]*`|(?<![a-z0-9])'[^'\n]*'(?![a-z0-9])/giu;
+const SNAPSHOT_REPORTED_PREFIX_RE =
+  /(?:^|[，,。！？!?;；\n]\s*)(?:(?:他|她|他们|她们|别人|同事|老板|客户|朋友|导演|产品|文档里?|系统里?|上面|前面)(?:刚才|刚刚|之前|上次|上轮|有|曾)?(?:说|提到|提过|写着|写道|让|叫|建议|要求)|原话是|举例(?:来说|说)?|比如(?:说)?|(?:he|she|they|someone|boss|client|colleague|the\s+doc)\s+(?:said|told|asked|mentioned|wrote|suggested)\b)/iu;
 
 // 仅校验“保存本地视频帧快照为图片素材”的显式请求（100% 本地 ffmpeg 落库，不外发给模型）；
 // 与 read_artifact 的外发读帧门控完全独立，互不干扰。
@@ -100,10 +105,18 @@ export function assertFrameSnapshotAuthorized(
   if (!message || message.conversation_id !== scope.conversationId || message.role !== "user" || message.kind !== "chat") {
     throw new AgentToolError("AUTHORIZATION_REQUIRED", "缺少本轮明确要求截取视频帧的用户消息，不能自动截帧保存图片。");
   }
-  const text = message.text.normalize("NFKC");
-  if (SNAPSHOT_FORBIDDEN_RE.test(text) || !SNAPSHOT_REQUEST_RE.test(text)) {
+  const rawText = message.text.normalize("NFKC");
+  const stripped = rawText.replace(SNAPSHOT_QUOTED_SPAN_RE, " ").replace(/\s+/g, " ").trim();
+  const activeText = stripped
+    .split(/(?<=[。！？!?;；\n])/u)
+    .filter(sentence => sentence.trim() && !SNAPSHOT_REPORTED_PREFIX_RE.test(sentence.trim()))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!activeText || SNAPSHOT_FORBIDDEN_RE.test(activeText) || !SNAPSHOT_REQUEST_RE.test(activeText)) {
     throw new AgentToolError("AUTHORIZATION_REQUIRED", "本轮用户未明确要求从视频截取静态帧作为图片素材；请先等用户明确指定截帧时间点。");
   }
+  const text = activeText;
   const cleaned = text
     .replace(SNAPSHOT_ASPECT_RATIO_RE, " ")
     .replace(SNAPSHOT_DURATION_PREFIX_RE, " ");
@@ -183,6 +196,14 @@ export async function captureVideoFrameSnapshot(
     artifactId: input.artifactId,
     revisionId: input.revisionId,
   });
+  const sourceMessage = getMessageRow(db, scope.ownerId, context.actionSourceMessageId);
+  const mentionedVersions = sourceMessage ? extractExplicitVersionNumbers(sourceMessage.text) : [];
+  if (mentionedVersions.length > 0 && !mentionedVersions.includes(sourceRow.revision_number)) {
+    throw new AgentError(
+      "INVALID_INPUT",
+      `本轮用户明确指向版本 v${mentionedVersions.join("/v")}，当前截帧源修订为 v${sourceRow.revision_number}，请核对版本后再截帧。`,
+    );
+  }
   if (content.format !== "media" || !ALLOWED_VIDEO_MIMES.has(content.mimeType)) {
     throw new AgentError("INVALID_INPUT", "只能从本会话已有的视频修订（MP4/WebM/MOV）截取静态帧。");
   }

@@ -15,9 +15,10 @@ import {
   mergeDraftFrames, resolveTerminalRequestIds, runEnded, saveComposerDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
 } from "./workspace-state.js";
 import {
-  applyPausedReferenceToMessage,
-  formatPlaybackAnchorSummary,
-  hasDeicticHereReference,
+  applyPausedAnchorQuoteToDraft,
+  isRevisionCurrentHead,
+  resolvePausedAnchorChipState,
+  resolvePausedAnchorOnSend,
   type PlaybackAnchor,
   type StageComposeAction,
 } from "./work-workbench-model.js";
@@ -1914,24 +1915,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     // 用户提交瞬间预热审阅舞台与 review-workspace.css，不阻塞首屏 /agent 打开，但在首个交付前就绪。
     preloadWorkStageSurface();
     const activeMessage = view.messages.find(message => message.role === "user" && message.requestId === view.activeRequestId);
-    const pausedAnchor = playbackAnchor?.explicitlyPaused ? playbackAnchor : null;
-    const applyPausedHere = !reusing && mode === "new" && pausedAnchor !== null && draft.targetTimeSec == null && hasDeicticHereReference(draft.text);
-    const baseTarget = draft.targetArtifactId && draft.targetRevisionId
-      ? { artifactId: draft.targetArtifactId, revisionId: draft.targetRevisionId, workId: draft.targetWorkId ?? null, ...(draft.targetSegment ? { segment: draft.targetSegment } : {}) }
-      : null;
-    const anchorHead = pausedAnchor ? view.artifacts.find(artifact => artifact.id === pausedAnchor.artifactId) : undefined;
-    const anchorStillHead = Boolean(pausedAnchor?.isCurrentDraft && (!anchorHead || anchorHead.revisionId === pausedAnchor.revisionId));
-    const target = baseTarget ?? (applyPausedHere && pausedAnchor && anchorStillHead
-      ? { artifactId: pausedAnchor.artifactId, revisionId: pausedAnchor.revisionId, workId: pausedAnchor.workId }
-      : null);
-    const submittedText = applyPausedHere && pausedAnchor
-      ? applyPausedReferenceToMessage(draft.text, pausedAnchor)
-      : draft.text.trim();
-    if (!reusing && mode === "new" && target) {
-      const head = view.artifacts.find(artifact => artifact.id === target.artifactId);
-      if (head && head.revisionId !== target.revisionId) {
-        setActionError("绑定的修改目标已过期，请查看最新版本，再决定是否修改。"); setSendingNow(false); return;
-      }
+    const anchorContext = { artifacts: view.artifacts, works: view.works, runs: view.runs };
+    const { text: submittedText, target } = resolvePausedAnchorOnSend({
+      draft,
+      anchor: playbackAnchor,
+      mode,
+      reusing,
+      context: anchorContext,
+    });
+    if (!reusing && mode === "new" && target && !isRevisionCurrentHead(target, view.artifacts, view.works)) {
+      setActionError("绑定的修改目标已过期，请查看最新版本，再决定是否修改。"); setSendingNow(false); return;
     }
     if (!reusing && mode === "steer" && target && (activeMessage?.target?.artifactId !== target.artifactId || activeMessage.target.revisionId !== target.revisionId)) {
       setActionError("这份草稿针对另一份产物，请正常发送为新请求，或先清除修改目标。"); setSendingNow(false); return;
@@ -3146,13 +3139,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {!transition && <>
               {currentDraft.proposalId ? <div className="agent-target-chip"><span>回复《{replyProposal?.spec.title ?? "已选提案"}》 · {replyProposal?.blockingRun ? `可继续讨论，等「${replyProposal.blockingRun.title}」结束后再确认` : "制作请发送「确认制作」，也可继续讨论"}</span><button type="button" onClick={() => updateDraft({ proposalId: null, proposalDigest: null })} aria-label="清除提案引用"><X /></button></div> : null}
               {currentDraft.targetArtifactId || currentDraft.targetLabel ? <div className="agent-target-chip"><span>针对：{currentDraft.targetLabel ?? `${targetWorkTitle ? `${targetWorkTitle} · ` : ""}${view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}${currentDraft.targetSegment ? " · 片段" : ""}`}</span><button type="button" onClick={unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
-              {playbackAnchor?.explicitlyPaused && !(currentDraft.targetArtifactId || currentDraft.targetLabel) && !currentDraft.text.includes("[定位引用：") ? <div className="agent-paused-anchor-chip" data-testid="paused-anchor-chip">
-                <span>暂停位置：{formatPlaybackAnchorSummary(playbackAnchor)}{hasDeicticHereReference(currentDraft.text) ? " · 发送自动附带" : ""}</span>
-                <button type="button" onClick={() => updateDraft(draft => ({
-                  text: applyPausedReferenceToMessage(draft.text || "这里需要调整：", playbackAnchor),
-                }))}>引用</button>
-                <button type="button" onClick={() => setPlaybackAnchor(null)} aria-label="清除暂停定位"><X /></button>
-              </div> : null}
+              {(() => {
+                const anchorContext = { artifacts: view.artifacts, works: view.works, runs: view.runs };
+                const chip = resolvePausedAnchorChipState(currentDraft, playbackAnchor, anchorContext);
+                if (!chip?.visible) return null;
+                return <div className="agent-paused-anchor-chip" data-testid="paused-anchor-chip">
+                  <span>暂停位置：{chip.resolved.summary}{chip.autoAttachOnSend ? " · 发送自动附带" : ""}</span>
+                  <button type="button" onClick={() => updateDraft(draft => applyPausedAnchorQuoteToDraft(draft, playbackAnchor, anchorContext))}>引用</button>
+                  <button type="button" onClick={() => setPlaybackAnchor(null)} aria-label="清除暂停定位"><X /></button>
+                </div>;
+              })()}
               {currentDraft.librarySelections?.length ? <div className="agent-library-chips">
                 {currentDraft.librarySelections.map((pick, index) => <span className="agent-library-chip" key={index}>作品库 · {pick.label}<button type="button" onClick={() => removeLibrarySelection(index)} aria-label={`移除 ${pick.label}`}><X /></button></span>)}
               </div> : null}

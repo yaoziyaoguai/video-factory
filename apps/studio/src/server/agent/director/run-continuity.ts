@@ -3,11 +3,13 @@ import type {
   MixedConcatAudioMix,
   MixedConcatDataCards,
   MixedConcatMusic,
+  OperationSpec,
   ProviderUsage,
   RenderSubtitles,
 } from "../../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "../db.js";
-import { parseFinishingQcReceipt } from "../finishing-qc.js";
+import { AgentError } from "../errors.js";
+import { parseFinishingQcReceipt, type FinishingQcReceipt } from "../finishing-qc.js";
 import { isSingleShotCandidatePlan } from "../flow-video-plan.js";
 import type { ProductionBlobs } from "../production-blobs.js";
 import {
@@ -18,8 +20,24 @@ import {
   operationsFor,
   runRow,
   snapshotFor,
+  type AttemptRow,
+  type OperationRow,
 } from "../production-store.js";
 import { frozenEdit } from "../remix.js";
+import {
+  assessOperationStatus,
+  classifyAssetUsageStatus,
+  collectWorkReadySources,
+  projectLatestWorkCut,
+  readRunAuthorizationSummary,
+  readWorkConfirmations,
+  selectSameWorkReplacementCandidates,
+  toAlternativePool,
+  type AssetUsageStatus,
+  type OperationSubmissionStatus,
+  type WorkAlternativeCandidate,
+  type WorkAuthorizationSummary,
+} from "./work-assets-projection.js";
 
 export interface ContinuitySourceRef {
   kind: "artifact_revision" | "blob";
@@ -33,6 +51,13 @@ export interface ContinuityOperationOutput {
   operationId: string;
   kind: string;
   state: string;
+  providerId: string | null;
+  modelId: string | null;
+  sourceCategory: "flow" | "colab" | "generated" | "local_render" | "unknown";
+  requestedDurationSeconds: number | null;
+  submissionStatus: OperationSubmissionStatus;
+  usageStatus: AssetUsageStatus;
+  replaceable: boolean;
   artifactId: string | null;
   revisionId: string | null;
   blobId: string | null;
@@ -45,7 +70,83 @@ export interface ContinuityOperationOutput {
   promptExcerpt: string | null;
   dubText?: string;
   qcWarnings?: string[];
+  issueCode?: string;
+  issueMessage?: string;
+  duplicateOfOperationId?: string;
 }
+
+export interface ContinuityPreservedOutput {
+  operationId: string;
+  kind: string;
+  providerId: string | null;
+  artifactId: string | null;
+  revisionId: string | null;
+  blobId: string;
+  mimeType: string | null;
+  durationMs: number | null;
+  usageStatus: AssetUsageStatus;
+}
+
+export interface ContinuityReplaceableGap {
+  operationId: string;
+  kind: string;
+  providerId: string | null;
+  modelId: string | null;
+  submissionStatus: OperationSubmissionStatus;
+  replaceable: boolean;
+  issueCode: string | null;
+  issueMessage: string | null;
+  requestedDurationSeconds: number | null;
+  sameWorkAlternatives: WorkAlternativeCandidate[];
+  nextSteps: string[];
+}
+
+export interface ContinuityQualityWarning {
+  operationId: string;
+  artifactId: string | null;
+  revisionId: string | null;
+  warnings: string[];
+}
+
+export interface ContinuityVisualTimeAnchor {
+  sourceMs: number;
+  targetMs: number;
+}
+
+export interface ContinuityVisualPatchKeyframe {
+  timeMs: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotationDeg?: number;
+}
+
+export interface ContinuityVisualPatch {
+  id?: string;
+  kind: "blur_mask" | "text_patch" | "image_patch";
+  startMs: number;
+  endMs: number;
+  keyframeCount: number;
+  keyframes: ContinuityVisualPatchKeyframe[];
+  keyframesTruncated?: boolean;
+  opacity?: number;
+  blurStrength?: number;
+  backdropBlur?: number;
+  feather?: number;
+  fitMode?: "contain" | "cover" | "stretch";
+  textColor?: string;
+  backgroundColor?: string;
+  backgroundOpacity?: number;
+  fontWeight?: "regular" | "bold";
+  /** 仅标明文字贴片存在与字数，不向按需读运行视图泄露文字原文。 */
+  hasText?: boolean;
+  textLength?: number;
+  /** image_patch 的可追溯图片资产来源（经冻结 inputSlot 解析）。 */
+  source?: ContinuitySourceRef;
+}
+
+export type ContinuityAudioProtection = "copy_if_compatible" | "reencode";
 
 export interface ContinuityShot {
   shotIndex: number;
@@ -66,6 +167,8 @@ export interface ContinuityShot {
   fitMode?: string;
   framing?: string;
   kenBurns?: string;
+  flipHorizontal?: boolean;
+  timeAnchors?: ContinuityVisualTimeAnchor[];
 }
 
 export type ContinuityEditableTimeline =
@@ -86,6 +189,8 @@ export type ContinuityEditableTimeline =
       audioMix: MixedConcatAudioMix | null;
       subtitles: RenderSubtitles | null;
       dataCards: MixedConcatDataCards | null;
+      visualPatches?: ContinuityVisualPatch[];
+      audioProtection?: ContinuityAudioProtection;
     }
   | {
       available: false;
@@ -94,7 +199,12 @@ export type ContinuityEditableTimeline =
 
 export interface RunContinuityDetail {
   candidatePlan: { count: number; shotSeconds: number } | null;
+  authorization: WorkAuthorizationSummary | null;
   operationOutputs: ContinuityOperationOutput[];
+  preservedOutputs: ContinuityPreservedOutput[];
+  replaceableGaps: ContinuityReplaceableGap[];
+  qualityWarnings: ContinuityQualityWarning[];
+  deduplicatedAlternatives: number;
   editableTimeline: ContinuityEditableTimeline;
   verificationNotice: {
     videoWatched: false;
@@ -112,14 +222,101 @@ function summarizePrompt(inputs: readonly InputRef[]): string | null {
   return chars.length > 160 ? `${chars.slice(0, 159).join("")}…` : normalized;
 }
 
+function projectSegmentTimeAnchors(raw: unknown): ContinuityVisualTimeAnchor[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const anchors: ContinuityVisualTimeAnchor[] = [];
+  for (const item of raw.slice(0, 16)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { sourceMs?: unknown; targetMs?: unknown };
+    if (typeof rec.sourceMs === "number" && Number.isFinite(rec.sourceMs) && typeof rec.targetMs === "number" && Number.isFinite(rec.targetMs)) {
+      anchors.push({ sourceMs: rec.sourceMs, targetMs: rec.targetMs });
+    }
+  }
+  return anchors.length > 0 ? anchors : undefined;
+}
+
+function projectVisualPatches(
+  db: AgentDatabase,
+  ownerId: string,
+  rawPatches: unknown,
+  inputs: readonly InputRef[],
+  slots: ReadonlyMap<number, string>,
+): ContinuityVisualPatch[] | undefined {
+  if (!Array.isArray(rawPatches) || rawPatches.length === 0) return undefined;
+  const result: ContinuityVisualPatch[] = [];
+  for (const item of rawPatches.slice(0, 12)) {
+    if (!item || typeof item !== "object") continue;
+    const p = item as Record<string, unknown>;
+    if (p.kind !== "blur_mask" && p.kind !== "text_patch" && p.kind !== "image_patch") continue;
+    if (typeof p.startMs !== "number" || typeof p.endMs !== "number" || !Array.isArray(p.keyframes)) continue;
+
+    const allFrames: ContinuityVisualPatchKeyframe[] = [];
+    for (const kf of p.keyframes) {
+      if (!kf || typeof kf !== "object") continue;
+      const k = kf as Record<string, unknown>;
+      if (
+        typeof k.timeMs === "number"
+        && typeof k.x === "number"
+        && typeof k.y === "number"
+        && typeof k.width === "number"
+        && typeof k.height === "number"
+      ) {
+        allFrames.push({
+          timeMs: k.timeMs,
+          x: k.x,
+          y: k.y,
+          width: k.width,
+          height: k.height,
+          ...(typeof k.rotationDeg === "number" ? { rotationDeg: k.rotationDeg } : {}),
+        });
+      }
+    }
+    const maxKeyframes = 16;
+    const patchOut: ContinuityVisualPatch = {
+      ...(typeof p.id === "string" && p.id ? { id: p.id } : {}),
+      kind: p.kind,
+      startMs: p.startMs,
+      endMs: p.endMs,
+      keyframeCount: allFrames.length,
+      keyframes: allFrames.slice(0, maxKeyframes),
+      ...(allFrames.length > maxKeyframes ? { keyframesTruncated: true } : {}),
+      ...(typeof p.opacity === "number" ? { opacity: p.opacity } : {}),
+      ...(typeof p.blurStrength === "number" ? { blurStrength: p.blurStrength } : {}),
+      ...(typeof p.backdropBlur === "number" ? { backdropBlur: p.backdropBlur } : {}),
+      ...(typeof p.feather === "number" ? { feather: p.feather } : {}),
+      ...(p.fitMode === "contain" || p.fitMode === "cover" || p.fitMode === "stretch" ? { fitMode: p.fitMode } : {}),
+      ...(typeof p.textColor === "string" ? { textColor: p.textColor } : {}),
+      ...(typeof p.backgroundColor === "string" ? { backgroundColor: p.backgroundColor } : {}),
+      ...(typeof p.backgroundOpacity === "number" ? { backgroundOpacity: p.backgroundOpacity } : {}),
+      ...(p.fontWeight === "regular" || p.fontWeight === "bold" ? { fontWeight: p.fontWeight } : {}),
+    };
+    if (typeof p.text === "string" && p.text.length > 0) {
+      // 严禁把文字贴片原文直接回传给模型；仅回传有限元信息供二次修改判断是否已有文字贴片。
+      patchOut.hasText = true;
+      patchOut.textLength = [...p.text].length;
+    }
+    if (typeof p.inputSlot === "number" && Number.isInteger(p.inputSlot) && p.inputSlot >= 0) {
+      patchOut.source = toSourceRef(db, ownerId, inputs[p.inputSlot], slots.get(p.inputSlot));
+    }
+    result.push(patchOut);
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+function projectAudioProtection(raw: unknown): ContinuityAudioProtection | undefined {
+  return raw === "copy_if_compatible" || raw === "reencode" ? raw : undefined;
+}
+
 function toSourceRef(
   db: AgentDatabase,
+  ownerId: string,
   ref: InputRef | undefined,
   blobId: string | undefined,
 ): ContinuitySourceRef {
   if (ref?.kind === "artifact_revision") {
     const title = (
-      db.prepare("SELECT title FROM artifacts WHERE id=?").get(ref.artifactId) as { title: string } | undefined
+      db.prepare("SELECT title FROM artifacts WHERE id=? AND owner_id=?")
+        .get(ref.artifactId, ownerId) as { title: string } | undefined
     )?.title;
     return {
       kind: "artifact_revision",
@@ -135,10 +332,79 @@ function toSourceRef(
   };
 }
 
+function gapNextSteps(
+  submissionStatus: OperationSubmissionStatus,
+  replaceable: boolean,
+  hasAlternatives: boolean,
+  hasPreservedOutputs: boolean,
+): string[] {
+  if (!replaceable) {
+    if (submissionStatus === "submitted_unknown") {
+      return [
+        "该操作已提交但结果待核实，严禁静默重发或重复扣费；请先保留原片并等待或查询原任务结果。",
+      ];
+    }
+    return [
+      "该操作处于已提交后停止或在途状态，暂不自动替换或重发；已保留本批其他成功产出。",
+    ];
+  }
+  const steps: string[] = [];
+  if (hasAlternatives) {
+    steps.push("优先从 sameWorkAlternatives 选择本作品已有/预先授权候选进行免费本地剪辑或换画，不额外产生费用。");
+  }
+  if (hasPreservedOutputs) {
+    steps.push("本批已成功的原片均已完整保留，可在获授权范围内直接剪辑已有原片，绝不用空白画面填补缺口。");
+  }
+  steps.push("如需补拍或改换文案/渠道重新生成，请向用户说明失败或未提交原因并等待明确指令后再准备新提案，不能悄悄重发。");
+  return steps;
+}
+
+function positiveIntOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function positiveFiniteOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * 仅按精确的运行、操作、成功尝试、completed 收据、实际输出 blobId+digest 与 ok=true 核对本地终剪实测回执；
+ * 缺收据或任一项不匹配均返回 null，绝不用声明参数或默认值冒充实测，也不做同步解码。
+ */
+function verifiedLocalQcReceiptForOutput(
+  db: AgentDatabase,
+  runId: string,
+  opRow: OperationRow,
+  opAttempts: readonly AttemptRow[],
+  outputBlob: { id: string; digest: string } | undefined,
+): FinishingQcReceipt | null {
+  if (opRow.state !== "succeeded" || !outputBlob || opRow.output_blob_id !== outputBlob.id) {
+    return null;
+  }
+  for (let i = opAttempts.length - 1; i >= 0; i -= 1) {
+    const attempt = opAttempts[i]!;
+    if (attempt.run_id !== runId || attempt.operation_id !== opRow.id || attempt.state !== "succeeded") {
+      continue;
+    }
+    const receipt = attemptOutput(db, attempt.id);
+    if (
+      !receipt
+      || receipt.exit_kind !== "completed"
+      || receipt.blob_id !== outputBlob.id
+      || receipt.digest !== outputBlob.digest
+    ) {
+      continue;
+    }
+    const parsed = parseFinishingQcReceipt(receipt.detail);
+    if (parsed && parsed.ok) return parsed;
+  }
+  return null;
+}
+
 /**
  * 为 Pi 的 read_run 组装接续制作只读视图：
- * 暴露每项操作的实测分辨率/时长/产出修订、可局部换画的原始时间线（镜号/segmentId/成片时码/素材修订/音轨/字幕/字卡）
- * 以及明确的“未看画/未听音”核验边界，绝不编造不存在的工程底稿。
+ * 暴露关联授权、每项操作的来源/提交状态/实测分辨率与时长/使用状态/失败与未提交缺口、
+ * 同批保留原片与同作品去重可替换候选、可局部换画的原始时间线，以及明确的“未看画/未听音”核验边界。
  */
 export function readRunContinuityDetail(
   db: AgentDatabase,
@@ -147,24 +413,48 @@ export function readRunContinuityDetail(
   runId: string,
 ): RunContinuityDetail {
   const row = runRow(db, runId);
+  if (row.owner_id !== ownerId) {
+    throw new AgentError("NOT_FOUND", "没有找到这个运行。");
+  }
   const snapshot = snapshotFor(db, row);
   const opRows = operationsFor(db, runId);
   const attempts = attemptsFor(db, runId);
-  const opSpecById = new Map(snapshot.spec.operations.map(op => [op.operationId, op]));
+  const opSpecById = new Map<string, OperationSpec>(snapshot.spec.operations.map(op => [op.operationId, op as OperationSpec]));
+  const confirmations = readWorkConfirmations(db, ownerId, row.conversation_id, row.work_id);
+  const { usage: workUsage } = projectLatestWorkCut(db, ownerId, row.conversation_id, row.work_id, confirmations);
+  const authorization = readRunAuthorizationSummary(db, row, opRows, attempts);
+
+  const firstOpByDigest = new Map<string, string>();
+  const preservedOutputs: ContinuityPreservedOutput[] = [];
+  const qualityWarnings: ContinuityQualityWarning[] = [];
+  let inRunDuplicates = 0;
 
   const operationOutputs: ContinuityOperationOutput[] = opRows.map(opRow => {
     const spec = opSpecById.get(opRow.id);
     const outRev = opRow.output_revision_id ? operationOutputRevision(db, runId, opRow.id) : undefined;
     const blob = opRow.output_blob_id
-      ? (db.prepare("SELECT id, mime_type, duration_ms FROM production_blobs WHERE id=? AND owner_id=?")
-          .get(opRow.output_blob_id, ownerId) as { id: string; mime_type: string; duration_ms: number | null } | undefined)
+      ? (db.prepare("SELECT id, mime_type, duration_ms, digest, purged_at FROM production_blobs WHERE id=? AND owner_id=?")
+          .get(opRow.output_blob_id, ownerId) as {
+            id: string; mime_type: string; duration_ms: number | null; digest: string; purged_at: string | null;
+          } | undefined)
       : undefined;
+    const liveBlob = blob && blob.purged_at === null ? blob : undefined;
     const opAttempts = attempts.filter(a => a.operation_id === opRow.id);
     const latestAttempt = opAttempts.at(-1);
     const usage: ProviderUsage | undefined = latestAttempt ? completedUsage(db, latestAttempt.id).usage : undefined;
-    const receipt = latestAttempt ? attemptOutput(db, latestAttempt.id) : undefined;
-    const qc = receipt?.detail ? parseFinishingQcReceipt(receipt.detail) : null;
+    const latestReceipt = latestAttempt ? attemptOutput(db, latestAttempt.id) : undefined;
+    const verifiedLocalQc = verifiedLocalQcReceiptForOutput(db, runId, opRow, opAttempts, blob);
+    const qc = verifiedLocalQc ?? (latestReceipt?.detail ? parseFinishingQcReceipt(latestReceipt.detail) : null);
     const qcWarnings = qc?.warnings?.length ? [...qc.warnings] : undefined;
+    const qcWidth = positiveIntOrNull(verifiedLocalQc?.width);
+    const qcHeight = positiveIntOrNull(verifiedLocalQc?.height);
+    const hasVerifiedQcDims = qcWidth !== null && qcHeight !== null;
+    const qcDurationMs = positiveFiniteOrNull(verifiedLocalQc?.durationMs);
+    const usageWidth = positiveIntOrNull(usage?.width);
+    const usageHeight = positiveIntOrNull(usage?.height);
+    const measuredWidth = usageWidth ?? (hasVerifiedQcDims ? qcWidth : null);
+    const measuredHeight = usageHeight ?? (hasVerifiedQcDims ? qcHeight : null);
+    const assessed = assessOperationStatus(db, opRow, spec, opAttempts, row.issue_json);
 
     let dubText: string | undefined;
     if (outRev) {
@@ -178,22 +468,107 @@ export function readRunContinuityDetail(
       }
     }
 
+    const isRenderedCut = spec?.kind === "render" && Boolean(liveBlob?.mime_type.startsWith("video/"));
+    const usageStatus: AssetUsageStatus = opRow.state === "succeeded" && liveBlob
+      ? classifyAssetUsageStatus(workUsage, {
+          revisionId: outRev?.id ?? null,
+          blobId: liveBlob.id,
+          digest: liveBlob.digest,
+          isRenderedCut,
+        })
+      : "unused";
+
+    let duplicateOfOperationId: string | undefined;
+    if (opRow.state === "succeeded" && liveBlob) {
+      const priorOp = firstOpByDigest.get(liveBlob.digest);
+      if (priorOp) {
+        duplicateOfOperationId = priorOp;
+        inRunDuplicates += 1;
+      } else {
+        firstOpByDigest.set(liveBlob.digest, opRow.id);
+        preservedOutputs.push({
+          operationId: opRow.id,
+          kind: spec?.kind ?? "unknown",
+          providerId: assessed.providerId,
+          artifactId: outRev?.artifact_id ?? null,
+          revisionId: outRev?.id ?? null,
+          blobId: liveBlob.id,
+          mimeType: liveBlob.mime_type,
+          durationMs: liveBlob.duration_ms ?? qcDurationMs ?? usage?.mediaDurationMs ?? null,
+          usageStatus,
+        });
+      }
+    }
+
+    if (qcWarnings?.length) {
+      qualityWarnings.push({
+        operationId: opRow.id,
+        artifactId: outRev?.artifact_id ?? null,
+        revisionId: outRev?.id ?? null,
+        warnings: qcWarnings,
+      });
+    }
+
     return {
       operationId: opRow.id,
       kind: spec?.kind ?? "unknown",
       state: opRow.state,
+      providerId: assessed.providerId,
+      modelId: assessed.modelId,
+      sourceCategory: assessed.sourceCategory,
+      requestedDurationSeconds: assessed.requestedDurationSeconds,
+      submissionStatus: assessed.submissionStatus,
+      usageStatus,
+      replaceable: assessed.replaceable,
       artifactId: outRev?.artifact_id ?? null,
       revisionId: outRev?.id ?? null,
-      blobId: blob?.id ?? opRow.output_blob_id ?? null,
-      mimeType: blob?.mime_type ?? null,
-      durationMs: usage?.mediaDurationMs ?? blob?.duration_ms ?? null,
-      width: usage?.width ?? null,
-      height: usage?.height ?? null,
+      blobId: liveBlob?.id ?? opRow.output_blob_id ?? null,
+      mimeType: liveBlob?.mime_type ?? blob?.mime_type ?? null,
+      // 真实落盘媒体时长优先，缺省时复用精确匹配输出的本地终剪实测或供应商实测时长。
+      durationMs: liveBlob?.duration_ms ?? blob?.duration_ms ?? qcDurationMs ?? usage?.mediaDurationMs ?? null,
+      width: measuredWidth,
+      height: measuredHeight,
       resolution: usage?.resolution ?? null,
       downloadOption: usage?.flow?.downloadOption ?? null,
       promptExcerpt: spec ? summarizePrompt(spec.inputs) : null,
       ...(dubText ? { dubText } : {}),
       ...(qcWarnings ? { qcWarnings } : {}),
+      ...(assessed.issueCode ? { issueCode: assessed.issueCode } : {}),
+      ...(assessed.issueMessage ? { issueMessage: assessed.issueMessage } : {}),
+      ...(duplicateOfOperationId ? { duplicateOfOperationId } : {}),
+    };
+  });
+
+  const nonSucceededOps = operationOutputs.filter(op => op.submissionStatus !== "succeeded");
+  let workCandidates: WorkAlternativeCandidate[] = [];
+  let workDeduplicated = 0;
+  if (nonSucceededOps.length > 0 || qualityWarnings.length > 0) {
+    const collected = collectWorkReadySources(db, ownerId, row.conversation_id, row.work_id, workUsage, confirmations);
+    workCandidates = toAlternativePool(collected.readySources);
+    workDeduplicated = collected.deduplicatedAlternatives;
+  }
+
+  const replaceableGaps: ContinuityReplaceableGap[] = nonSucceededOps.map(op => {
+    const targetMediaKind: "video" | "image" | "audio" = op.kind === "image"
+      ? "image"
+      : op.kind === "speech" || op.kind === "music"
+        ? "audio"
+        : "video";
+    const sameWorkAlternatives = op.replaceable
+      ? selectSameWorkReplacementCandidates(workCandidates, targetMediaKind, op.operationId, runId, 5)
+      : [];
+    return {
+      operationId: op.operationId,
+      kind: op.kind,
+      providerId: op.providerId,
+      modelId: op.modelId,
+      submissionStatus: op.submissionStatus,
+      replaceable: op.replaceable,
+      issueCode: op.issueCode ?? null,
+      issueMessage: op.issueMessage ?? null,
+      requestedDurationSeconds: op.requestedDurationSeconds,
+      sameWorkAlternatives,
+      nextSteps: gapNextSteps(op.submissionStatus, op.replaceable, sameWorkAlternatives.length > 0, preservedOutputs.length > 0),
     };
   });
 
@@ -223,6 +598,9 @@ export function readRunContinuityDetail(
             const timelineEndMs = cursorMs + seg.durationMs;
             cursorMs = timelineEndMs;
             const picSrc = seg.kind === "video" && "pictureSource" in seg && seg.pictureSource ? seg.pictureSource : undefined;
+            const segExtras = seg as Record<string, unknown>;
+            const flipHorizontal = segExtras.flipHorizontal === true ? true : undefined;
+            const timeAnchors = seg.kind === "video" ? projectSegmentTimeAnchors(segExtras.timeAnchors) : undefined;
             return {
               shotIndex: idx + 1,
               segmentId: viewSeg.id,
@@ -234,11 +612,11 @@ export function readRunContinuityDetail(
               sourceStartMs: seg.kind === "video" ? seg.startMs : 0,
               sourceDurationMs: viewSeg.sourceDurationMs ?? null,
               originalGain: viewSeg.originalGain,
-              source: toSourceRef(db, frozen.inputs[seg.inputSlot], frozen.slots.get(seg.inputSlot)),
+              source: toSourceRef(db, ownerId, frozen.inputs[seg.inputSlot], frozen.slots.get(seg.inputSlot)),
               ...(picSrc
                 ? {
                     pictureSource: {
-                      source: toSourceRef(db, frozen.inputs[picSrc.inputSlot], frozen.slots.get(picSrc.inputSlot)),
+                      source: toSourceRef(db, ownerId, frozen.inputs[picSrc.inputSlot], frozen.slots.get(picSrc.inputSlot)),
                       sourceStartMs: picSrc.startMs,
                     },
                   }
@@ -246,17 +624,22 @@ export function readRunContinuityDetail(
               ...(seg.fitMode ? { fitMode: seg.fitMode } : {}),
               ...(seg.kind === "video" && "framing" in seg && seg.framing ? { framing: seg.framing } : {}),
               ...(seg.kind === "image" && "kenBurns" in seg && seg.kenBurns ? { kenBurns: seg.kenBurns } : {}),
+              ...(flipHorizontal ? { flipHorizontal } : {}),
+              ...(timeAnchors ? { timeAnchors } : {}),
             };
           });
+          const rawParams = frozen.parameters as Record<string, unknown>;
+          const visualPatches = projectVisualPatches(db, ownerId, rawParams.visualPatches, frozen.inputs, frozen.slots);
+          const audioProtection = projectAudioProtection(rawParams.audioProtection);
           const music = frozen.music
             ? (() => {
                 const { inputSlot, ...rest } = frozen.music;
-                return { ...rest, source: toSourceRef(db, frozen.inputs[inputSlot], frozen.slots.get(inputSlot)) };
+                return { ...rest, source: toSourceRef(db, ownerId, frozen.inputs[inputSlot], frozen.slots.get(inputSlot)) };
               })()
             : null;
           const narration = frozen.narration
             ? {
-                source: toSourceRef(db, frozen.inputs[frozen.narration.inputSlot], frozen.slots.get(frozen.narration.inputSlot)),
+                source: toSourceRef(db, ownerId, frozen.inputs[frozen.narration.inputSlot], frozen.slots.get(frozen.narration.inputSlot)),
                 timelineStartMs: frozen.narration.timelineStartMs,
                 gain: frozen.narration.gain,
               }
@@ -279,6 +662,8 @@ export function readRunContinuityDetail(
             audioMix: frozen.audioMix ?? null,
             subtitles: frozen.parameters.subtitles ?? null,
             dataCards: frozen.dataCards ?? null,
+            ...(visualPatches ? { visualPatches } : {}),
+            ...(audioProtection ? { audioProtection } : {}),
           };
         }
       } catch {
@@ -288,7 +673,9 @@ export function readRunContinuityDetail(
   } else if (finalOpSpec?.kind === "video") {
     editableTimeline = {
       available: false,
-      reason: "本次运行产出的是独立生成的原片（不含混剪时间线）；如获用户明确换画或剪辑指令，可按选定区间使用 edit_video(action=\"patch\", workId, sourceVideo, pictureReplacements=[{startMs,endMs,...}]) 换画保原声，或用 edit_video(action=\"direct\") 新建可编辑剪辑副本。",
+      reason: preservedOutputs.length > 0 && replaceableGaps.length > 0
+        ? `本次批次运行未全部完成，已保留 ${preservedOutputs.length} 项成功原片（见 preservedOutputs）并列出 ${replaceableGaps.length} 项失败/未提交缺口（见 replaceableGaps）；可在获授权范围内使用已有原片或同作品替代候选本地剪辑，不要静默重发或用空白填补。`
+        : "本次运行产出的是独立生成的原片（不含混剪时间线）；如获用户明确换画或剪辑指令，可按选定区间使用 edit_video(action=\"patch\", workId, sourceVideo, pictureReplacements=[{startMs,endMs,...}]) 换画保原声，或用 edit_video(action=\"direct\") 新建可编辑剪辑副本。",
     };
   } else if (finalOpSpec?.kind === "render") {
     editableTimeline = {
@@ -299,7 +686,12 @@ export function readRunContinuityDetail(
 
   return {
     candidatePlan: "scope" in snapshot.spec ? isSingleShotCandidatePlan(snapshot.spec) : null,
+    authorization,
     operationOutputs,
+    preservedOutputs,
+    replaceableGaps,
+    qualityWarnings,
+    deduplicatedAlternatives: Math.max(inRunDuplicates, workDeduplicated),
     editableTimeline,
     verificationNotice: {
       videoWatched: false,

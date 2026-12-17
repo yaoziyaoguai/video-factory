@@ -16,8 +16,9 @@ import { codeProjectInputPath } from "./creative-runner.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { blobSources, mergeSources } from "./material-store.js";
-import type { ProductionBlobs } from "./production-blobs.js";
+import type { BlobRow, ProductionBlobs } from "./production-blobs.js";
 import { runRow, snapshotFor } from "./production-store.js";
+import { resolveVerifiedMediaBlob } from "./remix.js";
 import { validatorFor } from "./validate.js";
 
 export type ArchiveEntry =
@@ -245,22 +246,43 @@ export function archiveBlob(
   cnv: string,
   input: InputRef,
   runId: string,
+  workId?: string | null,
 ) {
-  let id: string;
-  if (input.kind === "blob") id = input.blobId;
-  else if (input.kind === "artifact_revision") {
+  if (input.kind === "blob") {
+    const blob = resolveVerifiedMediaBlob(
+      db,
+      blobs,
+      { ownerId: owner, conversationId: cnv, workId },
+      input.blobId,
+      undefined,
+      "冻结媒体不属于这次制作。",
+    );
+    if (input.digest !== blob.digest)
+      throw new AgentError("NOT_FOUND", "冻结媒体不属于这次制作。");
+    return blob;
+  }
+  if (input.kind === "artifact_revision") {
     const a = getArtifactRow(db, owner, input.artifactId),
       r =
         a?.conversation_id === cnv
           ? getRevisionRow(db, a.id, input.revisionId)
           : undefined;
-    if (!r || r.digest !== input.digest)
+    if (!a || !r || r.digest !== input.digest)
       throw new AgentError("NOT_FOUND", "冻结输入修订不存在。");
     const content = rowToArtifactRevision(r).content;
     if (content.format !== "media")
       throw new AgentError("INVALID_INPUT", "冻结输入不是媒体。");
-    id = content.blobId;
-  } else if (input.kind === "operation_output") {
+    const effectiveWorkId = workId !== undefined ? workId : runRow(db, runId).work_id;
+    return resolveVerifiedMediaBlob(
+      db,
+      blobs,
+      { ownerId: owner, conversationId: cnv, workId: effectiveWorkId },
+      content.blobId,
+      { artifact: a, row: r, expectedDigest: input.digest },
+      "冻结媒体不属于这次制作。",
+    );
+  }
+  if (input.kind === "operation_output") {
     const found = db
       .prepare(
         "SELECT output_blob_id FROM production_operations WHERE run_id=? AND id=? AND state='succeeded'",
@@ -268,17 +290,16 @@ export function archiveBlob(
       .pluck()
       .get(runId, input.producerOperationId) as string | undefined;
     if (!found) throw new AgentError("NOT_FOUND", "冻结的上游输出尚未就绪。");
-    id = found;
-  } else
-    throw new AgentError("INVALID_INPUT", "工程导出不能把文稿当作媒体文件。");
-  const blob = blobs.get(owner, id);
-  if (
-    blob.conversation_id !== cnv ||
-    (input.kind === "blob" && input.digest !== blob.digest)
-  )
-    throw new AgentError("NOT_FOUND", "冻结媒体不属于这次制作。");
-  blobs.verify(blob);
-  return blob;
+    return resolveVerifiedMediaBlob(
+      db,
+      blobs,
+      { ownerId: owner, conversationId: cnv },
+      found,
+      undefined,
+      "冻结媒体不属于这次制作。",
+    );
+  }
+  throw new AgentError("INVALID_INPUT", "工程导出不能把文稿当作媒体文件。");
 }
 
 export function attribution(groups: MediaProvenance[][]) {
@@ -322,15 +343,19 @@ export function frozenArchive(
   const entries: ArchiveEntry[] = [],
     sources: MediaProvenance[][] = [];
   const files = new Map<string, string>();
-  const include = (name: string, id: string) => {
+  const appendBlob = (name: string, blob: BlobRow) => {
+    if (files.get(name) === blob.digest) return;
+    entries.push({ name, file: blobs.filePath(blob.digest) });
+    files.set(name, blob.digest);
+    sources.push(blobSources(db, blob.id));
+  };
+  // 工程普通文件严格限定本会话自有 blob，绝不通过跨会话链接放宽。
+  const includeProjectFile = (name: string, id: string) => {
     const blob = blobs.get(owner, id);
     if (blob.conversation_id !== artifact.conversation_id)
       throw new AgentError("NOT_FOUND", "没有找到这个工程文件。");
     blobs.verify(blob);
-    if (files.get(name) === blob.digest) return;
-    entries.push({ name, file: blobs.filePath(blob.digest) });
-    files.set(name, blob.digest);
-    sources.push(blobSources(db, id));
+    appendBlob(name, blob);
   };
   for (const file of project.files) {
     if (!validatorFor("RelativeProjectPath")(file.relativePath).ok)
@@ -341,7 +366,7 @@ export function frozenArchive(
       (file.sizeBytes !== undefined && blob.size_bytes !== file.sizeBytes)
     )
       throw new AgentError("INVALID_INPUT", "冻结清单与登记的原件不一致。");
-    include("project/" + file.relativePath, blob.id);
+    includeProjectFile("project/" + file.relativePath, blob.id);
   }
   for (const [i, source] of project.sourceRevisions.entries()) {
     const sourceArtifact = getArtifactRow(db, owner, source.artifactId),
@@ -349,14 +374,22 @@ export function frozenArchive(
         sourceArtifact?.conversation_id === artifact.conversation_id
           ? getRevisionRow(db, source.artifactId, source.revisionId)
           : undefined;
-    if (!row) throw new AgentError("NOT_FOUND", "没有找到工程引用的来源修订。");
+    if (!sourceArtifact || !row) throw new AgentError("NOT_FOUND", "没有找到工程引用的来源修订。");
     const doc = rowToArtifactRevision(row);
-    if (doc.content.format === "media")
-      include(
-        "sources/" + codeProjectInputPath(i, doc.content.mimeType),
+    if (doc.content.format === "media") {
+      const blob = resolveVerifiedMediaBlob(
+        db,
+        blobs,
+        { ownerId: owner, conversationId: artifact.conversation_id, workId: artifact.work_id },
         doc.content.blobId,
+        { artifact: sourceArtifact, row },
+        "没有找到工程引用的来源修订。",
       );
-    else
+      appendBlob(
+        "sources/" + codeProjectInputPath(i, doc.content.mimeType),
+        blob,
+      );
+    } else
       entries.push({
         name: "sources/" + String(i) + ".json",
         text: JSON.stringify(doc, null, 2),
@@ -390,11 +423,12 @@ export function frozenArchive(
         artifact.conversation_id,
         input,
         run.id,
+        run.work_id,
       );
-      include(
+      appendBlob(
         "project/" +
           codeProjectInputPath(i, blob.mime_type as MediaContent["mimeType"]),
-        blob.id,
+        blob,
       );
     });
   }

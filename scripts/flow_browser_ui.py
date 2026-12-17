@@ -6778,6 +6778,8 @@ class OfficialFlowUiDriver:
         self._hd_fallback_wait_s = max(0.0, float(hd_fallback_wait_s))
         self._cached_chrome_pid: int | None = None
         self._cached_normal_x11_window: tuple[int, int] | None = None
+        # 仅缓存在盘只读 attempt 记录的脱敏结构摘要（不含 prompt/标题正文），以 (mtime_ns, size, ino) 校验失效。
+        self._history_meta_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 
     def _channel_url(self, channel: str) -> str:
         if channel not in self._urls:
@@ -6785,7 +6787,8 @@ class OfficialFlowUiDriver:
         return self._urls[channel]
 
     _ATTEMPT_META_FILENAME_RE = re.compile(r"^[0-9a-f]{28}\.json$")
-    _MAX_HISTORY_ATTEMPT_FILES_SCAN = 256
+    _MAX_HISTORY_ATTEMPT_FILES_SCAN = 2048
+    _MAX_HISTORY_CACHE_ENTRIES = 4096
     _MAX_HISTORY_ATTEMPT_FILE_BYTES = 2 * 1024 * 1024
 
     def _attempt_meta_path(self, attempt_id: str) -> pathlib.Path:
@@ -6801,30 +6804,98 @@ class OfficialFlowUiDriver:
     def _save_attempt_meta(self, attempt_id: str, payload: dict[str, Any]) -> None:
         self._save_private_json(self._attempt_meta_path(attempt_id), payload)
 
-    def _historical_prior_project_card_ids(
+    @staticmethod
+    def _summarize_history_meta_record(raw: Mapping[str, Any]) -> dict[str, Any]:
+        """提取历史 attempt 记录的脱敏摘要与完整性标记（绝不保留 prompt/标题正文）。"""
+        attempt_id = raw.get("attempt_id")
+        channel = raw.get("channel")
+        project_id = raw.get("project_id")
+        record_valid = (
+            (attempt_id is None or (isinstance(attempt_id, str) and bool(attempt_id)))
+            and (channel is None or channel in ("flow_video", "flow_music"))
+            and (project_id is None or (isinstance(project_id, str) and bool(project_id)))
+        )
+
+        claimed_assets: list[str] = []
+        claimed_valid = True
+        raw_verified_asset = raw.get("verified_asset_id")
+        if raw_verified_asset is not None:
+            if isinstance(raw_verified_asset, str) and OPAQUE_ID_RE.fullmatch(raw_verified_asset):
+                claimed_assets.append(raw_verified_asset)
+            else:
+                claimed_valid = False
+        raw_saved_bal = raw.get("verified_download_balance")
+        if raw_saved_bal is not None:
+            if not isinstance(raw_saved_bal, Mapping):
+                claimed_valid = False
+            else:
+                bal_asset = raw_saved_bal.get("asset_id")
+                if bal_asset is not None:
+                    if isinstance(bal_asset, str) and OPAQUE_ID_RE.fullmatch(bal_asset):
+                        claimed_assets.append(bal_asset)
+                    else:
+                        claimed_valid = False
+
+        submitted = raw.get("submitted") is True
+        pre_observed = raw.get("pre_click_cards_observed") is True
+        raw_clicked = raw.get("clicked_at_ns")
+        clicked_at_ns = (
+            raw_clicked
+            if isinstance(raw_clicked, int) and not isinstance(raw_clicked, bool) and raw_clicked > 0
+            else None
+        )
+        prior_cards: tuple[str, ...] | None = None
+        if submitted and pre_observed:
+            hist_before = raw.get("pre_click_card_ids")
+            if isinstance(hist_before, list) and all(
+                isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in hist_before
+            ):
+                prior_cards = tuple(hist_before)
+
+        return {
+            "record_valid": record_valid,
+            "attempt_id": attempt_id,
+            "channel": channel,
+            "project_id": project_id,
+            "submitted": submitted,
+            "pre_click_cards_observed": pre_observed,
+            "clicked_at_ns": clicked_at_ns,
+            "prior_cards": prior_cards,
+            "claimed_assets": tuple(dict.fromkeys(claimed_assets)),
+            "claimed_valid": claimed_valid,
+        }
+
+    def _scan_project_attempt_history(
         self,
         *,
         project_id: str,
         current_attempt_id: str,
         current_channel: Any,
-        current_clicked_at_ns: Any,
-    ) -> set[str]:
-        """Collect `pre_click_card_ids` strictly from earlier submitted same-project/same-channel attempts."""
-        if (
-            not isinstance(project_id, str)
-            or not project_id
-            or current_channel != "flow_video"
-            or isinstance(current_clicked_at_ns, bool)
-            or not isinstance(current_clicked_at_ns, int)
-            or current_clicked_at_ns <= 0
-        ):
-            return set()
-        attempts_dir = self._attempts_dir
-        if attempts_dir.is_symlink() or not attempts_dir.is_dir():
-            return set()
+        current_clicked_at_ns: Any = None,
+    ) -> tuple[set[str], set[str], bool]:
+        """单次扫描同项目历史 attempt 私有记录，返回 `(prior_card_ids, claimed_asset_ids, complete)`。
 
+        仅当目录可读且全部其他 28-hex 历史记录均未超上限、未损坏、无符号链接与关键字段异常时
+        `complete` 才为 True；同名放宽场景遇 `complete=False` 必须 fail-closed 拒绝，绝不当作已核实未见。
+        """
+        if not isinstance(project_id, str) or not project_id or current_channel != "flow_video":
+            return set(), set(), False
+        attempts_dir = self._attempts_dir
+        if attempts_dir.is_symlink():
+            return set(), set(), False
+        if not attempts_dir.exists():
+            return set(), set(), True
+        if not attempts_dir.is_dir():
+            return set(), set(), False
+
+        want_prior = (
+            not isinstance(current_clicked_at_ns, bool)
+            and isinstance(current_clicked_at_ns, int)
+            and current_clicked_at_ns > 0
+        )
         self_filename = self._attempt_meta_path(current_attempt_id).name
-        entries: list[tuple[int, str, pathlib.Path]] = []
+        entries: list[tuple[int, str, pathlib.Path, tuple[int, int, int]]] = []
+        complete = True
         try:
             with os.scandir(attempts_dir) as it:
                 for entry in it:
@@ -6834,6 +6905,7 @@ class OfficialFlowUiDriver:
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError as exc:
+                        complete = False
                         print(
                             f"[flow-browser-ui] history_meta_stat_failed file={name} exc={type(exc).__name__}",
                             file=sys.stderr,
@@ -6841,59 +6913,143 @@ class OfficialFlowUiDriver:
                         )
                         continue
                     if not stat.S_ISREG(st.st_mode):
+                        complete = False
                         continue
                     if st.st_size <= 0 or st.st_size > self._MAX_HISTORY_ATTEMPT_FILE_BYTES:
+                        complete = False
                         print(
                             f"[flow-browser-ui] history_meta_size_rejected file={name} size={st.st_size}",
                             file=sys.stderr,
                             flush=True,
                         )
                         continue
-                    entries.append((st.st_mtime_ns, name, pathlib.Path(entry.path)))
+                    entries.append(
+                        (st.st_mtime_ns, name, pathlib.Path(entry.path), (st.st_mtime_ns, st.st_size, st.st_ino))
+                    )
         except OSError as exc:
             print(
                 f"[flow-browser-ui] history_meta_scan_failed exc={type(exc).__name__}",
                 file=sys.stderr,
                 flush=True,
             )
-            return set()
+            return set(), set(), False
 
-        # 按修改时间倒序仅扫描最近有限条私有记录；绝不输出或读取其他任务的提示词/标题等正文。
+        # 按修改时间倒序仅扫描有界条数；超过上限时继续采集最新记录用于防重，但明确标记 complete=False。
         entries.sort(key=lambda item: (-item[0], item[1]))
+        scan_limit = max(0, int(self._MAX_HISTORY_ATTEMPT_FILES_SCAN))
+        if len(entries) > scan_limit:
+            complete = False
+
+        cache = self._history_meta_cache
+        seen_names: set[str] = set()
         prior_ids: set[str] = set()
-        for _, name, path in entries[: self._MAX_HISTORY_ATTEMPT_FILES_SCAN]:
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                print(
-                    f"[flow-browser-ui] history_meta_unreadable file={name} exc={type(exc).__name__}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+        claimed_ids: set[str] = set()
+        for _, name, path, stat_sig in entries[:scan_limit]:
+            seen_names.add(name)
+            cached = cache.get(name)
+            if cached is not None and cached[0] == stat_sig:
+                summary = cached[1]
+            else:
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    complete = False
+                    cache.pop(name, None)
+                    print(
+                        f"[flow-browser-ui] history_meta_unreadable file={name} exc={type(exc).__name__}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                if not isinstance(raw, dict):
+                    complete = False
+                    cache.pop(name, None)
+                    continue
+                summary = self._summarize_history_meta_record(raw)
+                if summary["record_valid"] and summary["claimed_valid"]:
+                    cache[name] = (stat_sig, summary)
+                else:
+                    cache.pop(name, None)
+
+            if not summary["record_valid"]:
+                complete = False
                 continue
-            if not isinstance(raw, dict):
+            if summary["attempt_id"] == current_attempt_id:
+                complete = False
                 continue
-            if raw.get("attempt_id") == current_attempt_id:
+            rec_channel = summary["channel"]
+            rec_project = summary["project_id"]
+            if rec_channel not in (None, "flow_video"):
                 continue
-            if raw.get("channel") != "flow_video" or raw.get("project_id") != project_id:
+            if rec_project is None:
+                # 缺失 project_id 的极老视频记录：仍把已认领资产并入防重集合，但不能确认归属，同名放宽保守降级。
+                if not summary["claimed_valid"]:
+                    complete = False
+                claimed_ids.update(summary["claimed_assets"])
+                if summary["submitted"] or summary["claimed_assets"]:
+                    complete = False
                 continue
-            if raw.get("submitted") is not True or raw.get("pre_click_cards_observed") is not True:
+            if rec_project != project_id:
                 continue
-            clicked_at = raw.get("clicked_at_ns")
-            if (
-                isinstance(clicked_at, bool)
-                or not isinstance(clicked_at, int)
-                or not (0 < clicked_at < current_clicked_at_ns)
-            ):
-                continue
-            hist_before = raw.get("pre_click_card_ids")
-            if not isinstance(hist_before, list) or not all(
-                isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in hist_before
-            ):
-                continue
-            # 仅采信历史点击前观测到的 pre_click_card_ids，绝不使用事后 verified_tile_id/task_id 等字段。
-            prior_ids.update(hist_before)
+
+            if not summary["claimed_valid"]:
+                complete = False
+            claimed_ids.update(summary["claimed_assets"])
+            if rec_channel is None and summary["submitted"]:
+                complete = False
+            elif rec_channel == "flow_video" and summary["submitted"]:
+                clicked_at = summary["clicked_at_ns"]
+                if not want_prior or clicked_at is None:
+                    complete = False
+                elif 0 < clicked_at < current_clicked_at_ns and summary["pre_click_cards_observed"]:
+                    if summary["prior_cards"] is None:
+                        complete = False
+                    else:
+                        # 仅采信历史点击前观测到的 pre_click_card_ids，绝不使用事后 verified_tile_id/task_id 等字段。
+                        prior_ids.update(summary["prior_cards"])
+
+        if len(cache) > self._MAX_HISTORY_CACHE_ENTRIES:
+            for stale_name in list(cache.keys()):
+                if stale_name not in seen_names:
+                    cache.pop(stale_name, None)
+                if len(cache) <= self._MAX_HISTORY_CACHE_ENTRIES:
+                    break
+            while len(cache) > self._MAX_HISTORY_CACHE_ENTRIES:
+                cache.pop(next(iter(cache)))
+
+        return prior_ids, claimed_ids, complete
+
+    def _historical_prior_project_card_ids(
+        self,
+        *,
+        project_id: str,
+        current_attempt_id: str,
+        current_channel: Any,
+        current_clicked_at_ns: Any,
+    ) -> set[str]:
+        """Collect `pre_click_card_ids` strictly from earlier submitted same-project/same-channel attempts."""
+        prior_ids, _, _ = self._scan_project_attempt_history(
+            project_id=project_id,
+            current_attempt_id=current_attempt_id,
+            current_channel=current_channel,
+            current_clicked_at_ns=current_clicked_at_ns,
+        )
         return prior_ids
+
+    def _historical_project_claimed_asset_ids(
+        self,
+        *,
+        project_id: str,
+        current_attempt_id: str,
+        current_channel: Any,
+    ) -> tuple[set[str], bool]:
+        """Collect already-claimed `verified_asset_id` values and whether full history verification succeeded."""
+        _, claimed_ids, complete = self._scan_project_attempt_history(
+            project_id=project_id,
+            current_attempt_id=current_attempt_id,
+            current_channel=current_channel,
+        )
+        return claimed_ids, complete
 
     @staticmethod
     def _save_private_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
@@ -12495,6 +12651,97 @@ class OfficialFlowUiDriver:
             not_submitted=False,
         )
 
+    @staticmethod
+    def _is_clean_succeeded_video_grid_tile(card: Mapping[str, Any], stripped_title: str) -> bool:
+        """判断网格卡是否为无失败信号的可见成功视频卡（供同名旧卡锚点与新顶卡校验共用）。"""
+        if card.get("is_grid_tile") is not True or card.get("video_thumbnail") is not True:
+            return False
+        status_texts = [
+            t.strip() for t in card.get("texts", ())
+            if isinstance(t, str) and t.strip() and t.strip() != stripped_title
+        ]
+        return (
+            _classify_strong_failed_grid_tile(card) is None
+            and _classify_failure_code(status_texts, exclude_unreachable_banner=False) is None
+            and not any(t.lower() in _EXPLICIT_FAILED_TILE_HEADINGS for t in status_texts)
+        )
+
+    @classmethod
+    def _match_same_title_top_grid_card(
+        cls,
+        cards: Sequence[Mapping[str, Any]],
+        *,
+        before_set: set[str],
+        historical_prior_ids: set[str],
+        downloaded_set: set[str],
+        require_succeeded_top: bool,
+        min_same_title_count: int = 1,
+    ) -> tuple[Mapping[str, Any], str, int] | None:
+        """校验网格顶部第一张预点击锚点上方是否恰有唯一新卡，且同名编号 1..k 连续、旧同名卡全部可见且为无歧义成功视频卡。"""
+        all_cards = [c for c in cards if isinstance(c, Mapping) and isinstance(c.get("card_id"), str)]
+        all_ids = [c["card_id"] for c in all_cards]
+        if len(set(all_ids)) != len(all_ids):
+            return None
+        grid_cards = [c for c in all_cards if c.get("is_grid_tile") is True]
+        if not grid_cards:
+            return None
+
+        if before_set:
+            anchor_idx = next((i for i, c in enumerate(grid_cards) if c["card_id"] in before_set), None)
+            if anchor_idx is None:
+                return None
+            before_anchor = grid_cards[:anchor_idx]
+        else:
+            if min_same_title_count > 1:
+                return None
+            anchor_idx = len(grid_cards)
+            before_anchor = grid_cards
+
+        known_old = before_set | historical_prior_ids | downloaded_set
+        fresh_before_anchor = [c for c in before_anchor if c["card_id"] not in known_old]
+        if len(before_anchor) != 1 or len(fresh_before_anchor) != 1 or fresh_before_anchor[0] is not grid_cards[0]:
+            return None
+
+        top_card = fresh_before_anchor[0]
+        card_id = top_card["card_id"]
+        raw_name = top_card.get("name")
+        if not isinstance(raw_name, str):
+            return None
+        stripped_title = raw_name.strip()
+        if not stripped_title:
+            return None
+        if require_succeeded_top:
+            if raw_name != stripped_title or not cls._is_clean_succeeded_video_grid_tile(top_card, stripped_title):
+                return None
+
+        title_hash = hashlib.sha256(stripped_title.encode("utf-8")).hexdigest()[:16]
+        title_prefix = f"tile-{title_hash}-"
+        same_title_grid = [(i, c) for i, c in enumerate(grid_cards) if str(c.get("name") or "").strip() == stripped_title]
+        same_k = len(same_title_grid)
+        if same_k < min_same_title_count:
+            return None
+        if sum(str(c.get("name") or "").strip() == stripped_title for c in all_cards) != same_k:
+            return None
+
+        expected_older_ids = {f"{title_prefix}{n}" for n in range(1, same_k)}
+        before_same_title_ids = {cid for cid in before_set if cid.startswith(title_prefix)}
+        prior_same_title_ids = {cid for cid in historical_prior_ids if cid.startswith(title_prefix)}
+        if (
+            same_title_grid[0][0] != 0
+            or same_title_grid[0][1] is not top_card
+            or card_id != f"{title_prefix}{same_k}"
+            or before_same_title_ids != expected_older_ids
+            or not (prior_same_title_ids <= expected_older_ids)
+            or {c["card_id"] for _, c in same_title_grid[1:]} != expected_older_ids
+        ):
+            return None
+
+        for idx_in_grid, older_card in same_title_grid[1:]:
+            if idx_in_grid < anchor_idx or not cls._is_clean_succeeded_video_grid_tile(older_card, stripped_title):
+                return None
+
+        return top_card, stripped_title, anchor_idx
+
     def _renamed_video_download(
         self, req: UiQueryRequest, snap: dict[str, Any], meta: dict[str, Any], bound_id: str | None,
     ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
@@ -12610,10 +12857,48 @@ class OfficialFlowUiDriver:
             route = (project, None)
             pre_download_balance = _valid_balance(_extract_observed_balance(snap))
 
+        before_set = set(before)
+        downloaded_set = set(meta.get("downloaded_tile_ids") or ())
+        raw_out_count = meta.get("output_count", req.parameters.get("outputCount"))
+        is_single_output = isinstance(raw_out_count, int) and not isinstance(raw_out_count, bool) and raw_out_count == 1
+        same_title_eligible = (
+            req.channel == "flow_video"
+            and meta.get("channel") in (None, "flow_video")
+            and is_single_output
+            and ("outputCount" not in req.parameters or req.parameters.get("outputCount") == 1)
+        )
+        history_scanned = False
+        historical_prior_ids: set[str] = set()
+        claimed_assets: set[str] = set()
+        history_complete = False
+
+        def _ensure_history_scanned() -> tuple[set[str], set[str], bool]:
+            nonlocal history_scanned, historical_prior_ids, claimed_assets, history_complete
+            if not history_scanned:
+                historical_prior_ids, claimed_assets, history_complete = self._scan_project_attempt_history(
+                    project_id=project,
+                    current_attempt_id=req.attempt_id,
+                    current_channel=meta["channel"] if "channel" in meta else req.channel,
+                    current_clicked_at_ns=meta.get("clicked_at_ns"),
+                )
+                history_scanned = True
+            return historical_prior_ids, claimed_assets, history_complete
+
+        def _parse_same_title_tile(tile_id: Any) -> tuple[str, int] | None:
+            if not isinstance(tile_id, str):
+                return None
+            m = _GRID_TILE_ID.fullmatch(tile_id)
+            if not m:
+                return None
+            num = int(m.group(2))
+            if num < 2:
+                return None
+            return f"tile-{m.group(1)}-", num
+
         selected_tile_id = None
+        selected_title: str | None = None
+        used_same_title_anchor = False
         if route[1] is None:
-            before_set = set(before)
-            downloaded_set = set(meta.get("downloaded_tile_ids") or ())
             cards = snap["cards"]
             ids = [card["card_id"] for card in cards]
             if len(set(ids)) != len(ids):
@@ -12630,9 +12915,6 @@ class OfficialFlowUiDriver:
                 and card.get("video_thumbnail")
                 and meta.get("verified_tile_id") in (None, card["card_id"])
             ]
-            raw_out_count = meta.get("output_count", req.parameters.get("outputCount"))
-            is_single_output = isinstance(raw_out_count, int) and not isinstance(raw_out_count, bool) and raw_out_count == 1
-            historical_prior_ids: set[str] = set()
             if (
                 bound_id is None
                 and is_single_output
@@ -12644,12 +12926,7 @@ class OfficialFlowUiDriver:
                 # 未绑定单产出 x1 无论出现 1 条还是多条可见新视频候选，均用严格更早的同项目已提交记录的 pre_click_card_ids
                 # 排除已知旧卡（防目标卡“视频加载失败。”且 video_thumbnail=False 时误认虚拟网格内唯一旧片）；
                 # 不修改当前 pre_click_card_ids，不使用事后 verified 字段，排除后必须恰剩 1 条才继续核实完整详情。
-                historical_prior_ids = self._historical_prior_project_card_ids(
-                    project_id=project,
-                    current_attempt_id=req.attempt_id,
-                    current_channel=meta["channel"] if "channel" in meta else req.channel,
-                    current_clicked_at_ns=meta.get("clicked_at_ns"),
-                )
+                _ensure_history_scanned()
                 if historical_prior_ids:
                     candidates = [card for card in candidates if card["card_id"] not in historical_prior_ids]
             if not candidates or (bound_id is None and len(candidates) != 1):
@@ -12667,11 +12944,63 @@ class OfficialFlowUiDriver:
                 return None, snap
             title = card["name"]
             title_hash = hashlib.sha256(title.encode()).hexdigest()[:16]
-            if (not title or card["card_id"] != f"tile-{title_hash}-1"
-                    or any(cid.startswith(f"tile-{title_hash}-") for cid in before)
-                    or any(cid.startswith(f"tile-{title_hash}-") for cid in historical_prior_ids)
-                    or sum(c["name"] == title for c in cards) != 1):
-                return None, snap
+            title_prefix = f"tile-{title_hash}-"
+            is_unique_title_card = (
+                bool(title)
+                and card["card_id"] == f"{title_prefix}1"
+                and not any(cid.startswith(title_prefix) for cid in before)
+                and not any(cid.startswith(title_prefix) for cid in historical_prior_ids)
+                and sum(c["name"] == title for c in cards) == 1
+            )
+            is_already_verified_tile = (
+                bound_id is not None
+                and isinstance(meta.get("verified_asset_id"), str)
+                and bool(meta.get("verified_asset_id"))
+                and meta.get("verified_tile_id") == card["card_id"]
+                and bound_id == card["card_id"]
+                and bool(title)
+            )
+            if is_already_verified_tile:
+                parsed_verified = _parse_same_title_tile(card["card_id"])
+                if meta.get("verified_via_same_title_anchor") is True or parsed_verified is not None:
+                    # 已绑定同名卡从网格重入时同样要求完整历史防重与单产出连续性校验，0 点击拒绝存疑状态。
+                    _ensure_history_scanned()
+                    if (
+                        not same_title_eligible
+                        or not history_complete
+                        or meta.get("verified_asset_id") in claimed_assets
+                        or parsed_verified is None
+                        or card["card_id"] in before_set
+                        or card["card_id"] in historical_prior_ids
+                        or any(cid.startswith(expected[:-1]) for cid in historical_prior_ids)
+                    ):
+                        return None, snap
+            if not is_unique_title_card and not is_already_verified_tile:
+                # 同角色多镜短标题重合时，仅单产出 x1 且历史完整可核、满足严格顶部锚点、连续编号 1..k、
+                # 全部旧同名卡均在锚点下方可见且为无歧义成功视频卡时放行；任何历史残缺或存疑直接 0 点击拒绝。
+                if not (
+                    same_title_eligible
+                    and len(candidates) == 1
+                    and candidates[0] is card
+                    and (bound_id is None or bound_id == card["card_id"])
+                ):
+                    return None, snap
+                _ensure_history_scanned()
+                if not history_complete:
+                    return None, snap
+                if any(cid.startswith(expected[:-1]) for cid in historical_prior_ids):
+                    return None, snap
+                matched_top = self._match_same_title_top_grid_card(
+                    cards,
+                    before_set=before_set,
+                    historical_prior_ids=historical_prior_ids,
+                    downloaded_set=downloaded_set,
+                    require_succeeded_top=True,
+                    min_same_title_count=2,
+                )
+                if matched_top is None or matched_top[0] is not card:
+                    return None, snap
+                used_same_title_anchor = True
             bbox = card["bbox"]
             if not _card_center_within_viewport(bbox, snap):
                 return None, snap
@@ -12685,18 +13014,31 @@ class OfficialFlowUiDriver:
                     snap = snap_after_bal
                     if _project_route(snap) != (project, None):
                         return None, snap
-                    refreshed_card = next(
-                        (
-                            c
-                            for c in snap.get("cards", [])
-                            if isinstance(c, Mapping)
-                            and c.get("card_id") == card["card_id"]
-                            and c.get("name") == title
-                            and c.get("is_grid_tile")
-                            and c.get("video_thumbnail")
-                        ),
-                        None,
-                    )
+                    if used_same_title_anchor:
+                        rematched = self._match_same_title_top_grid_card(
+                            snap.get("cards", []),
+                            before_set=before_set,
+                            historical_prior_ids=historical_prior_ids,
+                            downloaded_set=downloaded_set,
+                            require_succeeded_top=True,
+                            min_same_title_count=2,
+                        )
+                        if rematched is None or rematched[0].get("card_id") != card["card_id"]:
+                            return None, snap
+                        refreshed_card = rematched[0]
+                    else:
+                        refreshed_card = next(
+                            (
+                                c
+                                for c in snap.get("cards", [])
+                                if isinstance(c, Mapping)
+                                and c.get("card_id") == card["card_id"]
+                                and c.get("name") == title
+                                and c.get("is_grid_tile")
+                                and c.get("video_thumbnail")
+                            ),
+                            None,
+                        )
                     if refreshed_card is None:
                         return None, snap
                     bbox = refreshed_card["bbox"]
@@ -12719,6 +13061,21 @@ class OfficialFlowUiDriver:
                 snap = self._snapshot(not_submitted=False)
                 if _project_route(snap) != (project, None) or not _card_center_within_viewport(bbox, snap) or _center_covered(snap):
                     return None, snap
+                if used_same_title_anchor:
+                    rematched_after_hover = self._match_same_title_top_grid_card(
+                        snap.get("cards", []),
+                        before_set=before_set,
+                        historical_prior_ids=historical_prior_ids,
+                        downloaded_set=downloaded_set,
+                        require_succeeded_top=True,
+                        min_same_title_count=2,
+                    )
+                    if (
+                        rematched_after_hover is None
+                        or rematched_after_hover[0].get("card_id") != card["card_id"]
+                        or rematched_after_hover[0].get("bbox") != bbox
+                    ):
+                        return None, snap
             self._click_bbox(bbox, not_submitted=False)
             deadline = time.monotonic() + 8.0
             while True:
@@ -12737,12 +13094,60 @@ class OfficialFlowUiDriver:
             if titles != [title]:
                 return None, snap
             selected_tile_id = card["card_id"]
+            selected_title = title
 
         if meta.get("source_asset_id") and route[1] == meta.get("source_asset_id"):
             # 严禁把刚上传的原视频当作编辑/延伸后的新成品下载交付。
             return None, snap
         if meta.get("verified_asset_id") not in (None, route[1]):
             return None, snap
+        verified_tile_id = selected_tile_id if selected_tile_id is not None else meta.get("verified_tile_id")
+        parsed_same_title = _parse_same_title_tile(verified_tile_id)
+        requires_same_title_guards = (
+            used_same_title_anchor
+            or meta.get("verified_via_same_title_anchor") is True
+            or parsed_same_title is not None
+        )
+        if requires_same_title_guards:
+            # 同名放宽场景（无论首次进入详情页还是已停在详情页的下一次 query）均无条件核查完整历史与已认领资产，
+            # 绝不因历史残缺或跳过网格而绕过同名防重约束；原唯一标题路径保持既有找回契约不受大历史阻断。
+            _ensure_history_scanned()
+            if (
+                not same_title_eligible
+                or not history_complete
+                or route[1] in claimed_assets
+                or parsed_same_title is None
+                or not isinstance(verified_tile_id, str)
+                or verified_tile_id in before_set
+                or verified_tile_id in historical_prior_ids
+                or any(cid.startswith(expected[:-1]) for cid in historical_prior_ids)
+            ):
+                return None, snap
+            st_prefix, st_num = parsed_same_title
+            expected_older_ids = {f"{st_prefix}{n}" for n in range(1, st_num)}
+            before_same_ids = {cid for cid in before_set if cid.startswith(st_prefix)}
+            prior_same_ids = {cid for cid in historical_prior_ids if cid.startswith(st_prefix)}
+            if before_same_ids != expected_older_ids or not (prior_same_ids <= expected_older_ids):
+                return None, snap
+            if selected_tile_id is None:
+                detail_titles = [
+                    c["text"]
+                    for c in snap["controls"]
+                    if c["role"] == "entry" and c["name"].casefold() in ("可编辑文本", "editable text")
+                ]
+                if (
+                    len(detail_titles) != 1
+                    or not isinstance(detail_titles[0], str)
+                    or not detail_titles[0]
+                    or detail_titles[0] != detail_titles[0].strip()
+                ):
+                    return None, snap
+                detail_prefix = f"tile-{hashlib.sha256(detail_titles[0].encode('utf-8')).hexdigest()[:16]}-"
+                if detail_prefix != st_prefix:
+                    return None, snap
+                saved_title = meta.get("verified_title")
+                if isinstance(saved_title, str) and saved_title and detail_titles[0] != saved_title:
+                    return None, snap
         source_duration_ms = meta.get("source_duration_ms")
         if not _editor_history_matches(snap, prompt) or not _editor_duration_matches(
             snap,
@@ -12763,7 +13168,6 @@ class OfficialFlowUiDriver:
         detail_fresh_bal = _valid_balance(_extract_observed_balance(snap))
         if detail_fresh_bal is not None:
             pre_download_balance = detail_fresh_bal
-        verified_tile_id = selected_tile_id if selected_tile_id is not None else meta.get("verified_tile_id")
 
         def _make_shot_balance_record(bal: int | float) -> dict[str, Any]:
             return {
@@ -12804,6 +13208,10 @@ class OfficialFlowUiDriver:
                 meta.update(task_id=selected_tile_id, is_grid_tile=True)
             meta["verified_asset_id"] = route[1]
             meta["verified_tile_id"] = selected_tile_id
+            if used_same_title_anchor:
+                meta["verified_via_same_title_anchor"] = True
+                if isinstance(selected_title, str) and selected_title:
+                    meta["verified_title"] = selected_title
             # 与本单本镜头核验结果原子落盘，避免详情页重查读不到余额时回落为 None 误选收费高清。
             if pre_download_balance is not None:
                 meta["verified_download_balance"] = _make_shot_balance_record(pre_download_balance)
@@ -12969,17 +13377,9 @@ class OfficialFlowUiDriver:
         if not box_before["is_blank"]:
             return None, snap
 
-        all_cards = [c for c in snap.get("cards", ()) if isinstance(c, Mapping) and isinstance(c.get("card_id"), str)]
-        all_ids = [c["card_id"] for c in all_cards]
-        if len(set(all_ids)) != len(all_ids):
-            return None, snap
-        grid_cards = [c for c in all_cards if c.get("is_grid_tile") is True]
-        if not grid_cards:
-            return None, snap
-
         before_set = set(before)
         downloaded_set = set(meta.get("downloaded_tile_ids") or ())
-        historical_prior_ids = self._historical_prior_project_card_ids(
+        historical_prior_ids, _, history_complete = self._scan_project_attempt_history(
             project_id=project,
             current_attempt_id=req.attempt_id,
             current_channel=meta["channel"] if "channel" in meta else req.channel,
@@ -12988,61 +13388,26 @@ class OfficialFlowUiDriver:
         if any(cid.startswith(expected_tile_id[:-1]) for cid in historical_prior_ids):
             return None, snap
 
-        # 严格只看旧锚点之前的新增卡：Flow 新卡插在网格顶部，旧锚点之后滚动出现的旧卡一律忽略。
-        if before_set:
-            anchor_idx = next((i for i, c in enumerate(grid_cards) if c["card_id"] in before_set), None)
-            if anchor_idx is None:
-                return None, snap
-            before_anchor = grid_cards[:anchor_idx]
-        else:
-            anchor_idx = len(grid_cards)
-            before_anchor = grid_cards
-
-        known_old = before_set | historical_prior_ids | downloaded_set
-        fresh_before_anchor = [c for c in before_anchor if c["card_id"] not in known_old]
-        if len(before_anchor) != 1 or len(fresh_before_anchor) != 1 or fresh_before_anchor[0] is not grid_cards[0]:
+        matched_failed = self._match_same_title_top_grid_card(
+            snap.get("cards", ()),
+            before_set=before_set,
+            historical_prior_ids=historical_prior_ids,
+            downloaded_set=downloaded_set,
+            require_succeeded_top=False,
+            min_same_title_count=1,
+        )
+        if matched_failed is None:
             return None, snap
-
-        card = fresh_before_anchor[0]
+        card, title, _ = matched_failed
         card_id = card["card_id"]
+        # 同名放宽的失败卡（后缀 >= 2）同样要求历史记录完整可核，无法充分核对时绝不点击复用。
+        if not card_id.endswith("-1") and not history_complete:
+            return None, snap
         probed_ids = meta.get("probed_failed_card_ids")
         if isinstance(probed_ids, list) and card_id in probed_ids:
             return None, snap
-
-        title = str(card.get("name") or "").strip()
-        if not title or not _card_center_within_viewport(card.get("bbox"), snap):
+        if not _card_center_within_viewport(card.get("bbox"), snap):
             return None, snap
-        title_hash = hashlib.sha256(title.encode("utf-8")).hexdigest()[:16]
-        title_prefix = f"tile-{title_hash}-"
-        # 仅失败卡验证专属分支允许与下方既有已成功视频卡共享同一 33 字自动标题：
-        # 要求全部旧同名卡均为 pre_click_card_ids、仍在锚点下方可见、非失败且带视频缩略图、编号 1..k-1 连续，新卡仅增末号 k。
-        same_title_grid = [(i, c) for i, c in enumerate(grid_cards) if str(c.get("name") or "").strip() == title]
-        same_k = len(same_title_grid)
-        expected_older_ids = {f"{title_prefix}{n}" for n in range(1, same_k)}
-        before_same_title_ids = {cid for cid in before_set if cid.startswith(title_prefix)}
-        prior_same_title_ids = {cid for cid in historical_prior_ids if cid.startswith(title_prefix)}
-        if (
-            same_k < 1
-            or same_title_grid[0][0] != 0
-            or card_id != f"{title_prefix}{same_k}"
-            or before_same_title_ids != expected_older_ids
-            or not (prior_same_title_ids <= expected_older_ids)
-            or {c["card_id"] for _, c in same_title_grid[1:]} != expected_older_ids
-        ):
-            return None, snap
-        for idx_in_grid, older_card in same_title_grid[1:]:
-            older_status_texts = [
-                t.strip() for t in older_card.get("texts", ())
-                if isinstance(t, str) and t.strip() and t.strip() != title
-            ]
-            if (
-                idx_in_grid < anchor_idx
-                or older_card.get("video_thumbnail") is not True
-                or _classify_strong_failed_grid_tile(older_card) is not None
-                or _classify_failure_code(older_status_texts, exclude_unreachable_banner=False) is not None
-                or any(t.lower() in _EXPLICIT_FAILED_TILE_HEADINGS for t in older_status_texts)
-            ):
-                return None, snap
 
         fail_code = _classify_strong_failed_grid_tile(card)
         if fail_code not in ("POLICY_BLOCKED", "PROVIDER_REJECTED"):

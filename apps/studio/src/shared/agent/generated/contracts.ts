@@ -199,6 +199,14 @@ export type ContentSource =
  */
 export type UploadRights = "owned_or_licensed";
 /**
+ * @minItems 1
+ * @maxItems 12
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SubtitleWindows".
+ */
+export type SubtitleWindows = [EditRange, ...EditRange[]];
+/**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "SubtitleStyle".
  */
@@ -318,6 +326,8 @@ export type RenderParameters =
       subtitles?: RenderSubtitles;
       audioMix?: MixedConcatAudioMix;
       dataCards?: MixedConcatDataCards;
+      visualPatches?: MixedConcatVisualPatches;
+      audioProtection?: MixedConcatAudioProtection;
     }
   | CodeProjectParameters;
 /**
@@ -470,6 +480,8 @@ export type MixedConcatSegments = [
           startMs: number;
         };
         framing?: FramingPreset;
+        timeAnchors?: VisualTimeAnchors;
+        flipHorizontal?: boolean;
       }
     | {
         kind: "image";
@@ -477,6 +489,7 @@ export type MixedConcatSegments = [
         durationMs: number;
         fitMode?: RenderFitMode;
         kenBurns?: StillMotion;
+        flipHorizontal?: boolean;
       }
   ),
   ...(
@@ -495,6 +508,8 @@ export type MixedConcatSegments = [
           startMs: number;
         };
         framing?: FramingPreset;
+        timeAnchors?: VisualTimeAnchors;
+        flipHorizontal?: boolean;
       }
     | {
         kind: "image";
@@ -502,6 +517,7 @@ export type MixedConcatSegments = [
         durationMs: number;
         fitMode?: RenderFitMode;
         kenBurns?: StillMotion;
+        flipHorizontal?: boolean;
       }
   )[]
 ];
@@ -512,6 +528,16 @@ export type MixedConcatSegments = [
  * via the `definition` "FramingPreset".
  */
 export type FramingPreset = "tight_upper" | "tight_center" | "tight_left" | "tight_right";
+/**
+ * 单调受限(0.25x-4x)分段画面重定时锚点，不改原声。
+ *
+ * @minItems 2
+ * @maxItems 16
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "VisualTimeAnchors".
+ */
+export type VisualTimeAnchors = [VisualTimeAnchor, VisualTimeAnchor, ...VisualTimeAnchor[]];
 /**
  * 外部素材候选：仅在音乐来自素材库已采用文件时给出。本地已登记音频（如冻结工程渲染的程序音乐）作为音乐输入时不带本字段，也不得伪造外部候选 ID；来源事实由所引用的音频对象自身携带。
  */
@@ -524,6 +550,49 @@ export type Id1 = string;
  * via the `definition` "MixedConcatDataCards".
  */
 export type MixedConcatDataCards = [TimedDataCard, ...TimedDataCard[]];
+/**
+ * 归一化移动柔化遮罩/安全文字/图片贴片，先于字卡与字幕合成。
+ *
+ * @minItems 1
+ * @maxItems 32
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MixedConcatVisualPatches".
+ */
+export type MixedConcatVisualPatches = [MixedConcatVisualPatch, ...MixedConcatVisualPatch[]];
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "VisualPatchKind".
+ */
+export type VisualPatchKind = "blur_mask" | "text_patch" | "image_patch";
+/**
+ * @minItems 1
+ * @maxItems 32
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "VisualPatchKeyframes".
+ */
+export type VisualPatchKeyframes = [NormalizedTrackKeyframe, ...NormalizedTrackKeyframe[]];
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "HexColor".
+ */
+export type HexColor = string;
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "VisualPatchFitMode".
+ */
+export type VisualPatchFitMode = "contain" | "cover" | "stretch";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "VisualPatchAlign".
+ */
+export type VisualPatchAlign = "left" | "center" | "right";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MixedConcatAudioProtection".
+ */
+export type MixedConcatAudioProtection = "copy_if_compatible" | "reencode";
 /**
  * 复用 kind=render；每个操作一个主要输出。图片/声音不接受 fps；代码、运行入口和输出路径均从冻结工程解析。
  *
@@ -831,6 +900,8 @@ export type RenderInputParameters =
       subtitles?: RenderSubtitles;
       audioMix?: MixedConcatAudioMix;
       dataCards?: MixedConcatDataCards;
+      visualPatches?: MixedConcatVisualPatches;
+      audioProtection?: MixedConcatAudioProtection;
     }
   | CodeProjectParameters;
 /**
@@ -1375,6 +1446,8 @@ export type ToolEditVideo =
           gain?: number;
           fitMode?: RenderFitMode;
           framing?: FramingPreset;
+          timeAnchors?: VisualTimeAnchors;
+          flipHorizontal?: boolean;
         },
         ...{
           source: RevisionRef;
@@ -1383,6 +1456,8 @@ export type ToolEditVideo =
           gain?: number;
           fitMode?: RenderFitMode;
           framing?: FramingPreset;
+          timeAnchors?: VisualTimeAnchors;
+          flipHorizontal?: boolean;
         }[]
       ];
       music?: RevisionRef;
@@ -1390,6 +1465,8 @@ export type ToolEditVideo =
       subtitles?: RenderSubtitles;
       audioMix?: MixedConcatAudioMix;
       dataCards?: MixedConcatDataCards;
+      visualPatches?: EditVisualPatches;
+      audioProtection?: MixedConcatAudioProtection;
     }
   | {
       action: "patch";
@@ -1415,6 +1492,13 @@ export type ToolEditVideo =
       dataCards?: MixedConcatDataCards | null;
       restoreRunId?: Id;
       restoreRevisionId?: Id;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      segmentTransforms?: [EditSegmentTransform, ...EditSegmentTransform[]];
+      visualPatches?: EditVisualPatches | null;
+      audioProtection?: MixedConcatAudioProtection | null;
     }
   | {
       action: "recut";
@@ -1477,6 +1561,16 @@ export type ToolEditVideo =
        */
       locked: Id[];
     };
+/**
+ * 归一化移动贴片；image_patch 须引用本会话图片 source。
+ *
+ * @minItems 1
+ * @maxItems 32
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditVisualPatches".
+ */
+export type EditVisualPatches = [EditVisualPatch, ...EditVisualPatch[]];
 /**
  * @minItems 1
  * @maxItems 48
@@ -1825,6 +1919,21 @@ export interface ContractPayloads {
   RequestDiagnostics: RequestDiagnostics;
   EditJudgments: EditJudgments;
   EditNarrative: EditNarrative;
+  HexColor: HexColor;
+  VisualTimeAnchor: VisualTimeAnchor;
+  VisualTimeAnchors: VisualTimeAnchors;
+  NormalizedTrackKeyframe: NormalizedTrackKeyframe;
+  VisualPatchFitMode: VisualPatchFitMode;
+  MixedConcatVisualPatch: MixedConcatVisualPatch;
+  MixedConcatVisualPatches: MixedConcatVisualPatches;
+  EditVisualPatch: EditVisualPatch;
+  EditVisualPatches: EditVisualPatches;
+  EditSegmentTransform: EditSegmentTransform;
+  MixedConcatAudioProtection: MixedConcatAudioProtection;
+  VisualPatchKind: VisualPatchKind;
+  VisualPatchKeyframes: VisualPatchKeyframes;
+  VisualPatchAlign: VisualPatchAlign;
+  SubtitleWindows: SubtitleWindows;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2576,6 +2685,7 @@ export interface RenderSubtitles {
    */
   otherTracks?: [RevisionRef, ...RevisionRef[]];
   layout?: SubtitleLayout;
+  windows?: SubtitleWindows;
 }
 /**
  * 可选字幕安全区与排版布局；省略时沿用字幕轨默认预设。
@@ -2589,6 +2699,14 @@ export interface SubtitleLayout {
   maxLines?: number;
   fontScale?: number;
   backgroundBox?: boolean;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditRange".
+ */
+export interface EditRange {
+  startMs: number;
+  endMs: number;
 }
 /**
  * 作品库选材带入的二进制或未知类型文件：按原字节共享 blob，仅提供下载，不在客户端解释或执行；path 为来源工程内的原相对路径，mimeType 不限媒体枚举。
@@ -3119,6 +3237,14 @@ export interface SpeechParameters {
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "VisualTimeAnchor".
+ */
+export interface VisualTimeAnchor {
+  sourceMs: number;
+  targetMs: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "MixedConcatMusic".
  */
 export interface MixedConcatMusic {
@@ -3189,6 +3315,45 @@ export interface TimedDataCard {
   placement?:
     "auto" | "top_left" | "top_right" | "top_center" | "upper_left" | "upper_right" | "bottom_left" | "bottom_right";
   tone?: "dark" | "light" | "accent";
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MixedConcatVisualPatch".
+ */
+export interface MixedConcatVisualPatch {
+  id?: Id;
+  kind: VisualPatchKind;
+  startMs: number;
+  endMs: number;
+  keyframes: VisualPatchKeyframes;
+  opacity?: number;
+  blurStrength?: number;
+  backdropBlur?: number;
+  feather?: number;
+  text?: string;
+  textColor?: HexColor;
+  backgroundColor?: HexColor;
+  backgroundOpacity?: number;
+  fontWeight?: "regular" | "bold";
+  fitMode?: VisualPatchFitMode;
+  inputSlot?: number;
+  fontSize?: number;
+  outlineColor?: HexColor;
+  outlineWidth?: number;
+  shadow?: boolean;
+  align?: VisualPatchAlign;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "NormalizedTrackKeyframe".
+ */
+export interface NormalizedTrackKeyframe {
+  timeMs: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotationDeg?: number;
 }
 /**
  * 绑定提案摘要的网页会员报价。只有未标价的单次会员音乐可将报价和上限同时置空。
@@ -5279,6 +5444,8 @@ export interface EditPictureReplacement {
   fitMode?: RenderFitMode;
   framing?: FramingPreset;
   kenBurns?: StillMotion;
+  timeAnchors?: VisualTimeAnchors;
+  flipHorizontal?: boolean;
 }
 /**
  * 换音乐或微调当前配乐：传 source 替换为本会话音频修订；省略 source 时微调原版已有配乐参数。
@@ -5587,14 +5754,6 @@ export interface FlowExecutionEvidence1 {
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
- * via the `definition` "EditRange".
- */
-export interface EditRange {
-  startMs: number;
-  endMs: number;
-}
-/**
- * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "EditSource".
  */
 export interface EditSource {
@@ -5860,6 +6019,47 @@ export interface EditJobs {
    * @maxItems 100
    */
   items: EditJob[];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditVisualPatch".
+ */
+export interface EditVisualPatch {
+  id?: Id;
+  kind: VisualPatchKind;
+  startMs: number;
+  endMs: number;
+  keyframes: VisualPatchKeyframes;
+  opacity?: number;
+  blurStrength?: number;
+  backdropBlur?: number;
+  feather?: number;
+  text?: string;
+  textColor?: HexColor;
+  backgroundColor?: HexColor;
+  backgroundOpacity?: number;
+  fontWeight?: "regular" | "bold";
+  fitMode?: VisualPatchFitMode;
+  source?: RevisionRef;
+  fontSize?: number;
+  outlineColor?: HexColor;
+  outlineWidth?: number;
+  shadow?: boolean;
+  align?: VisualPatchAlign;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditSegmentTransform".
+ */
+export interface EditSegmentTransform {
+  startMs?: number;
+  endMs?: number;
+  shotIndex?: number;
+  segmentId?: Id;
+  timeAnchors?: VisualTimeAnchors | null;
+  flipHorizontal?: boolean;
+  fitMode?: RenderFitMode;
+  framing?: FramingPreset | null;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

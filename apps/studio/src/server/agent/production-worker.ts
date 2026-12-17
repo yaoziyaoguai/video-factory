@@ -34,9 +34,19 @@ export interface ProductionWorkerOptions {
 // 单节点有界后台：一个运行串行处理其操作图，不占 Pi 的前台队列。
 // 租约只转移处理权，submit_started 之后永不凭租约重试 create。
 // reconcileTerminalBilling=false（Ark）：执行已终态且只剩账务未核的运行不再进入周期供应商查询。
+interface FlowUnknownBackoffState {
+  attemptId: string;
+  fingerprint: string;
+  unchangedStreak: number;
+  nextAllowedAtMs: number;
+}
+
+const FLOW_UNKNOWN_BACKOFF_SCHEDULE_MS = [0, 0, 3_000, 6_000, 12_000, 20_000] as const;
+
 export class ProductionWorker {
   private readonly identity = newAgentId("worker");
   private readonly active = new Map<string, { kind: "provider" | "local"; promise: Promise<void>; stop: AbortController }>();
+  private readonly flowUnknownBackoff = new Map<string, FlowUnknownBackoffState>();
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   private started = false;
@@ -111,18 +121,49 @@ export class ProductionWorker {
         AND NOT (a.state='unknown' AND a.provider_task_id IS NULL AND COALESCE((SELECT json_extract(l.observation_json,'$.recoveryExhausted')
           FROM ledger_observations l WHERE l.attempt_id=a.id AND l.applied=1 ORDER BY l.id DESC LIMIT 1),0)=1)
     ) AND (r.lease_until IS NULL OR r.lease_until<=@now)
-    ORDER BY CASE WHEN r.state NOT IN ('succeeded','failed','cancelled') THEN 0 ELSE 1 END, COALESCE(r.lease_until,r.created_at), r.created_seq LIMIT 32`).all({ now: this.clock() }) as RunRow[];
+    ORDER BY CASE
+      WHEN r.state = 'cancel_requested' THEN 0
+      WHEN r.state IN ('queued','running') THEN 1
+      WHEN r.state = 'unknown' THEN 2
+      ELSE 3
+    END, COALESCE(r.lease_until,r.created_at), r.created_seq LIMIT 32`).all({ now: this.clock() }) as RunRow[];
     // 按冻结绑定过滤掉已终结且不再具备真实查询渠道的候选，避免多通道网关下对无解终态尝试触发 1Hz 空转与无效 epoch 递增。
-    const unappliedRunIds = rawCandidates.some(run => terminal(run.state))
+    const unappliedRunIds = rawCandidates.some(run => terminal(run.state)) || this.flowUnknownBackoff.size > 0
       ? new Set(
           this.db.prepare("SELECT DISTINCT a.run_id FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id WHERE l.applied=0")
             .pluck().all() as string[],
         )
       : null;
-    const candidates = rawCandidates.filter(run =>
+    const rawCandidateIds = new Set(rawCandidates.map(run => run.id));
+    for (const runId of this.flowUnknownBackoff.keys()) {
+      if (!rawCandidateIds.has(runId) && !this.active.has(runId)) this.flowUnknownBackoff.delete(runId);
+    }
+    const allCandidates = rawCandidates.filter(run =>
       !terminal(run.state) || (unappliedRunIds?.has(run.id) ?? false) || this.nextOperation(run) !== undefined,
     );
-    if (this.started) this.schedule(candidates.length || this.active.size ? (this.options.pollMs ?? 1000) : 30_000);
+    const nowMs = Date.parse(this.clock());
+    let earliestDeferredAtMs: number | null = null;
+    const candidates = allCandidates.filter(run => {
+      if (run.state !== "unknown" || (unappliedRunIds?.has(run.id) ?? false)) {
+        this.flowUnknownBackoff.delete(run.id);
+        return true;
+      }
+      const backoff = this.flowUnknownBackoff.get(run.id);
+      if (!backoff || !Number.isFinite(nowMs) || nowMs >= backoff.nextAllowedAtMs) return true;
+      if (earliestDeferredAtMs === null || backoff.nextAllowedAtMs < earliestDeferredAtMs) {
+        earliestDeferredAtMs = backoff.nextAllowedAtMs;
+      }
+      return false;
+    });
+    if (this.started) {
+      const pollMs = this.options.pollMs ?? 1000;
+      const nextDelay = candidates.length || this.active.size
+        ? pollMs
+        : earliestDeferredAtMs !== null && Number.isFinite(nowMs)
+          ? Math.max(pollMs, Math.min(30_000, earliestDeferredAtMs - nowMs))
+          : 30_000;
+      this.schedule(nextDelay);
+    }
     if (!candidates.length) { await this.reconcileRunResources(); return; }
     // 本地并发1同时覆盖：本进程在途的渲染、以及跨重启尚未确认退出的本地尝试（收据缺失即占用）。
     // 占用只计“其他 run”：run 自身的未决尝试必须继续被轮询查询，否则永远轮不到发现其退出证据。
@@ -283,6 +324,7 @@ export class ProductionWorker {
           && !terminal(attempt.state) && this.canRecoverByAttemptId(spec);
         const observation = await this.call(attempt.id, () => releaseStoppedRun ? this.port.cancel(query) : this.port.query(query));
         this.observe(lease, observation, releaseStoppedRun);
+        this.updateFlowUnknownBackoff(run.id, spec, attempt.id, observation, releaseStoppedRun);
       }
       // submit 已退出后再核对全部已提交尝试；active 是整段 execute，不能拿它阻断自己的收敛。
       if (this.owns(lease) && runRow(this.db, lease.runId).state === "cancel_requested") await this.cancelSubmitted(lease);
@@ -291,6 +333,58 @@ export class ProductionWorker {
       this.hub.notifyCommitted(runRow(this.db, lease.runId).conversation_id);
       this.flushContinuationWakeups();
     }
+  }
+  // 仅对连续多次返回同一未变化远端 Flow unknown 的在途运行做进程内有界退避（3s→6s→12s→20s），
+  // 释放单账号 Flow 浏览器 UI 锁给新报价与新提交，绝不影响正常任务、取消、重登后的自动恢复或终态账本对账。
+  private updateFlowUnknownBackoff(
+    runId: string,
+    spec: OperationSpec,
+    attemptId: string,
+    observation: ExecutionObservation,
+    releaseStoppedRun: boolean,
+  ): void {
+    if (releaseStoppedRun || spec.kind === "render" || spec.model.providerId !== "flow-browser") {
+      this.flowUnknownBackoff.delete(runId);
+      return;
+    }
+    const latestRun = runRow(this.db, runId);
+    const latestAttempt = attemptsFor(this.db, runId).find(a => a.id === attemptId);
+    if (
+      latestRun.state !== "unknown"
+      || observation.state !== "unknown"
+      || !latestAttempt
+      || latestAttempt.state !== "unknown"
+    ) {
+      this.flowUnknownBackoff.delete(runId);
+      return;
+    }
+    const nowMs = Date.parse(this.clock());
+    if (!Number.isFinite(nowMs)) {
+      this.flowUnknownBackoff.delete(runId);
+      return;
+    }
+    const fingerprint = canonicalJson([
+      attemptId,
+      latestAttempt.provider_task_id ?? null,
+      observation.providerTaskId ?? null,
+      observation.message ?? null,
+      observation.recoveryExhausted === true,
+      observation.billing ?? null,
+      observation.usage ?? null,
+    ]);
+    const prev = this.flowUnknownBackoff.get(runId);
+    const unchangedStreak = prev && prev.attemptId === attemptId && prev.fingerprint === fingerprint
+      ? prev.unchangedStreak + 1
+      : 1;
+    const delayMs = FLOW_UNKNOWN_BACKOFF_SCHEDULE_MS[
+      Math.min(unchangedStreak - 1, FLOW_UNKNOWN_BACKOFF_SCHEDULE_MS.length - 1)
+    ]!;
+    this.flowUnknownBackoff.set(runId, {
+      attemptId,
+      fingerprint,
+      unchangedStreak,
+      nextAllowedAtMs: nowMs + delayMs,
+    });
   }
   // 停止先经 query 消费全部已有完成事实，再考虑远端取消；中途 observe/refresh 不释放输入锁。
   private async cancelSubmitted(lease: Lease): Promise<void> {

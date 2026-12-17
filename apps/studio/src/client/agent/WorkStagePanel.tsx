@@ -527,6 +527,12 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
   const latestDraftRevision = draftRef ? revisions[`${draftRef.artifactId}:${draftRef.revisionId}`] ?? null : null;
   const playbackTime = useRef(0);
   const playbackPausedRef = useRef(false);
+  const suppressedPauseRevisionRef = useRef<string | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const onPlaybackAnchorChangeRef = useRef(onPlaybackAnchorChange);
+  onPlaybackAnchorChangeRef.current = onPlaybackAnchorChange;
+  const prevPlaybackKeyRef = useRef("");
   const [playbackUiSec, setPlaybackUiSec] = useState<number | null>(null);
   const [measuredMedia, setMeasuredMedia] = useState<{ revisionId: string; width: number; height: number; durationSec: number | null } | null>(null);
   const [restoreBusy, setRestoreBusy] = useState(false);
@@ -553,10 +559,18 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
     setCoApprovalNotice("");
     setStep2Recovery(null);
     playbackPausedRef.current = false;
+    suppressedPauseRevisionRef.current = null;
+    if (prevPlaybackKeyRef.current && prevPlaybackKeyRef.current !== playbackKey) {
+      onPlaybackAnchorChangeRef.current?.(null);
+    }
+    prevPlaybackKeyRef.current = playbackKey;
     const savedTime = playbackPositions.get(playbackKey) ?? 0;
     playbackTime.current = savedTime;
     setPlaybackUiSec(savedTime > 0 ? savedTime : null);
   }, [playbackKey, playbackPositions]);
+  useEffect(() => () => {
+    onPlaybackAnchorChangeRef.current?.(null);
+  }, []);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const feedbackTrigger = useRef<HTMLButtonElement>(null);
   const moreMenuRef = useRef<HTMLDetailsElement>(null);
@@ -610,10 +624,16 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
     const from = cutPlayer(!older), to = cutPlayer(older);
     if (from && to) {
       const position = { time: from.currentTime, playing: !from.paused, older };
-      if (position.playing) from.pause();
+      if (position.playing) {
+        // 对照切换由程序暂停切出侧，不能误记为用户的暂停引用，避免新旧版串位。
+        suppressedPauseRevisionRef.current = (older ? revision?.revisionId : previous.revision?.revisionId) ?? null;
+        from.pause();
+      }
       if (to.readyState >= 1) { switchAt.current = null; restoreCut(to, position); }
       else switchAt.current = position;
     }
+    playbackPausedRef.current = false;
+    onPlaybackAnchorChangeRef.current?.(null);
     setPreviousSelected(older);
   };
   const [approvalSettling, setApprovalSettling] = useState(false);
@@ -777,6 +797,15 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
 
   const reportPlayback = (targetRev: ArtifactRevision | null | undefined, state: MediaPlaybackState) => {
     if (!targetRev) return;
+    if (state.event === "pause") {
+      if (suppressedPauseRevisionRef.current === targetRev.revisionId) {
+        suppressedPauseRevisionRef.current = null;
+        return;
+      }
+      if (!activeRef.current) return;
+    } else if (state.event === "play" && suppressedPauseRevisionRef.current === targetRev.revisionId) {
+      suppressedPauseRevisionRef.current = null;
+    }
     setPlaybackUiSec(state.currentTime);
     const nextExplicitPaused = state.event === "pause"
       ? true
@@ -788,6 +817,7 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
     playbackPausedRef.current = nextExplicitPaused;
     if (!onPlaybackAnchorChange) return;
     const isCurrent = Boolean(draftRef && targetRev.artifactId === draftRef.artifactId && targetRev.revisionId === draftRef.revisionId);
+    const revMediaKind = mediaKind(targetRev);
     onPlaybackAnchorChange({
       workId: work.id,
       workTitle: work.title,
@@ -796,6 +826,9 @@ function ReviewItemCard({ work, group, item, workStatus, proposals = [], buffers
       revisionNumber: targetRev.revisionNumber,
       label: item.label,
       role: item.role,
+      runId: cutRunIdOf(targetRev),
+      mediaDurationMs: cutDurationOf(targetRev),
+      mediaKind: revMediaKind === "video" ? "video" : revMediaKind === "audio" ? "audio" : null,
       currentTimeSec: state.currentTime,
       durationSec: state.duration,
       paused: state.paused,

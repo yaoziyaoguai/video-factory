@@ -1,6 +1,8 @@
 import type {
   OperationRequest,
+  OperationSpec,
   ProductionIntent,
+  ProductionSpec,
   ToolProductionIntent,
 } from "../../../shared/agent/generated/contracts.js";
 import type { QuoteCatalog } from "../artifact-store.js";
@@ -10,7 +12,23 @@ import { stmt, type AgentDatabase } from "../db.js";
 import { AgentToolError } from "../errors.js";
 import { canonicalJson } from "../util.js";
 import { detectMultiCandidateIntent } from "../flow-video-plan.js";
+import { attemptsFor, type OperationRow, type RunRow } from "../production-store.js";
 import { hasFlowSourceVideo, videoImageFeatures, videoImageSlots } from "../video-image-inputs.js";
+import {
+  assessOperationStatus,
+  capWorkReadySources,
+  collectWorkReadySources,
+  projectLatestWorkCut,
+  readWorkAuthorizationDigests,
+  readWorkConfirmations,
+  selectSameWorkReplacementCandidates,
+  toAlternativePool,
+  type OperationSubmissionStatus,
+  type WorkAlternativeCandidate,
+  type WorkAuthorizationDigest,
+  type WorkEditableVersionSummary,
+  type WorkReadySourceItem,
+} from "./work-assets-projection.js";
 
 // 同作品精简创作记忆 + 实时来源进度投影 + prepare_production 薄护栏。
 // 纯数据与只读投影，不建自定义工作流引擎或步骤状态机；执行仍完全沿用现有 Pi 会话与业务工具。
@@ -71,16 +89,33 @@ export interface DirectorWorkMemoryPatch {
   referenceSamples?: DirectorReferenceSample[];
 }
 
-export interface DirectorReadySource {
-  sourceKind: "user_upload" | "library_import" | "free_stock" | "production_output";
-  mediaKind: "video" | "image" | "audio";
-  provider: string | null;
-  artifactId: string | null;
-  revisionId: string | null;
-  blobId: string;
-  durationMs: number | null;
-  title: string;
-  runId?: string | null;
+export type DirectorReadySource = WorkReadySourceItem;
+
+export interface DirectorProductionGap {
+  runId: string;
+  runState: RunRow["state"];
+  operationId: string;
+  kind: string;
+  providerId: string | null;
+  modelId: string | null;
+  submissionStatus: OperationSubmissionStatus;
+  replaceable: boolean;
+  issueCode: string | null;
+  issueMessage: string | null;
+  requestedDurationSeconds: number | null;
+  replacementCandidates: WorkAlternativeCandidate[];
+}
+
+export interface DirectorHistorySummary {
+  totalRuns: number;
+  shownRuns: number;
+  olderRunsAvailable: boolean;
+  totalReadySources: number;
+  omittedReadySources: number;
+  deduplicatedAlternatives: number;
+  totalEditableVersions: number;
+  omittedEditableVersions: number;
+  restoreHint: string;
 }
 
 export interface DirectorWorkView {
@@ -97,6 +132,14 @@ export interface DirectorWorkView {
     freeSearchKindsDone: string[];
     enabledFreeKinds: string[];
   };
+  editableVersions: WorkEditableVersionSummary[];
+  productionGaps: DirectorProductionGap[];
+  authorizations: WorkAuthorizationDigest[];
+  reviewConfirmations: {
+    adoptedRevisionIds: string[];
+    finalizedRevisionIds: string[];
+  };
+  historySummary: DirectorHistorySummary;
 }
 
 const clamp = (value: string | undefined | null, maxLen: number): string => (value ?? "").trim().slice(0, maxLen);
@@ -357,87 +400,6 @@ export function syncReferenceSampleOnRunSucceeded(
     .run(canonicalJson(sanitizeMemory({ ...existing.memory, referenceSamples: updated })), now, scope.workId);
 }
 
-/**
- * 收集本会话中各作品明确引用过的 artifactId / blobId（来自已绑定作品的 proposals 与 production_runs），
- * 用于判断 work_id IS NULL 的上传/采用素材究竟归属当前作品、已被其他作品占用，还是纯未归属会话素材。
- */
-function collectWorkScopedUsage(
-  db: AgentDatabase,
-  ownerId: string,
-  conversationId: string,
-  workId: string,
-): {
-  conversationWorkCount: number;
-  usedByCurrentArtifacts: Set<string>;
-  usedByCurrentBlobs: Set<string>;
-  usedByOtherArtifacts: Set<string>;
-  usedByOtherBlobs: Set<string>;
-} {
-  const conversationWorkCount = stmt(
-    db,
-    "SELECT COUNT(*) FROM works WHERE owner_id = ? AND conversation_id = ?",
-  ).pluck().get(ownerId, conversationId) as number;
-
-  const usedByCurrentArtifacts = new Set<string>();
-  const usedByCurrentBlobs = new Set<string>();
-  const usedByOtherArtifacts = new Set<string>();
-  const usedByOtherBlobs = new Set<string>();
-
-  const recordSpec = (targetWorkId: string, specJson: string) => {
-    const artSet = targetWorkId === workId ? usedByCurrentArtifacts : usedByOtherArtifacts;
-    const blobSet = targetWorkId === workId ? usedByCurrentBlobs : usedByOtherBlobs;
-    const parsed = JSON.parse(specJson) as {
-      inputSources?: { kind?: string; artifactId?: string; blobId?: string }[];
-      operations?: { inputs?: { kind?: string; artifactId?: string; blobId?: string }[] }[];
-    };
-    for (const src of parsed.inputSources ?? []) {
-      if (src.artifactId) artSet.add(src.artifactId);
-      if (src.blobId) blobSet.add(src.blobId);
-    }
-    for (const op of parsed.operations ?? []) {
-      for (const inp of op.inputs ?? []) {
-        if (inp.artifactId) artSet.add(inp.artifactId);
-        if (inp.blobId) blobSet.add(inp.blobId);
-      }
-    }
-  };
-
-  const runRows = stmt(db, `
-    SELECT r.work_id, o.spec_json
-    FROM production_runs r
-    JOIN production_operations o ON o.run_id = r.id
-    WHERE r.owner_id = ? AND r.conversation_id = ? AND r.work_id IS NOT NULL
-    ORDER BY r.created_seq DESC, o.rowid DESC LIMIT 96
-  `).all(ownerId, conversationId) as { work_id: string; spec_json: string }[];
-  for (const row of runRows) {
-    const op = JSON.parse(row.spec_json) as { inputs?: { kind?: string; artifactId?: string; blobId?: string }[] };
-    const artSet = row.work_id === workId ? usedByCurrentArtifacts : usedByOtherArtifacts;
-    const blobSet = row.work_id === workId ? usedByCurrentBlobs : usedByOtherBlobs;
-    for (const inp of op.inputs ?? []) {
-      if (inp.artifactId) artSet.add(inp.artifactId);
-      if (inp.blobId) blobSet.add(inp.blobId);
-    }
-  }
-
-  const propRows = stmt(db, `
-    SELECT json_extract(spec_json, '$.workId') AS work_id, spec_json
-    FROM proposals
-    WHERE owner_id = ? AND conversation_id = ? AND json_extract(spec_json, '$.workId') IS NOT NULL
-    ORDER BY created_seq DESC LIMIT 48
-  `).all(ownerId, conversationId) as { work_id: string; spec_json: string }[];
-  for (const row of propRows) {
-    recordSpec(row.work_id, row.spec_json);
-  }
-
-  return {
-    conversationWorkCount,
-    usedByCurrentArtifacts,
-    usedByCurrentBlobs,
-    usedByOtherArtifacts,
-    usedByOtherBlobs,
-  };
-}
-
 export function readWorkDirectorView(
   db: AgentDatabase,
   ownerId: string,
@@ -447,138 +409,95 @@ export function readWorkDirectorView(
 ): DirectorWorkView {
   const stored = readWorkDirectorMemoryRow(db, ownerId, conversationId, workId);
   const memory = stored?.memory ?? emptyMemory();
-  const readySources: DirectorReadySource[] = [];
-  const unscopedSessionSources: DirectorReadySource[] = [];
-  const seenBlobs = new Set<string>();
-  const seenArtifacts = new Set<string>();
-  const sourceKinds = new Set<string>();
-  let rawVideoMs = 0;
-  let latestRenderedVideoMs = 0;
+  const confirmations = readWorkConfirmations(db, ownerId, conversationId, workId);
 
-  const usage = collectWorkScopedUsage(db, ownerId, conversationId, workId);
+  // 1) 最新 1 版成片与使用索引（单次 SQL，不扫 24 版历史）；2) 统一收集当前作品素材与去重统计（与 read_run 共用）。
+  const cutProjection = projectLatestWorkCut(db, ownerId, conversationId, workId, confirmations);
+  const collected = collectWorkReadySources(
+    db,
+    ownerId,
+    conversationId,
+    workId,
+    cutProjection.usage,
+    confirmations,
+    cutProjection.latestCutRows,
+  );
 
-  // 1) 当前作品已成功运行产出：按最新优先（created_seq DESC），同 artifact / blob 只计最近一版，重渲染不重复累加。
-  const runOutputs = stmt(db, `
-    SELECT r.id AS run_id, o.spec_json, o.output_blob_id AS blob_id, o.output_revision_id AS revision_id,
-      ar.artifact_id, a.title, b.mime_type, b.duration_ms
+  // 3) 仅在存在非成功操作时才读取对应运行的尝试与缺口，普通全成功聊天零额外查询。
+  const totalRuns = stmt(db, `
+    SELECT COUNT(*) FROM production_runs
+    WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
+  `).pluck().get(ownerId, conversationId, workId) as number;
+
+  const nonSucceededOpRows = stmt(db, `
+    SELECT
+      r.id AS run_id,
+      r.state AS run_state,
+      r.issue_json AS run_issue_json,
+      o.id,
+      o.spec_json,
+      o.state,
+      o.output_blob_id,
+      o.output_revision_id
     FROM production_runs r
     JOIN production_operations o ON o.run_id = r.id
-    JOIN production_blobs b ON b.id = o.output_blob_id
-    LEFT JOIN artifact_revisions ar ON ar.id = o.output_revision_id
-    LEFT JOIN artifacts a ON a.id = ar.artifact_id
     WHERE r.owner_id = ? AND r.conversation_id = ? AND r.work_id = ?
-      AND r.state = 'succeeded' AND o.output_blob_id IS NOT NULL
-    ORDER BY r.created_seq DESC, o.rowid DESC LIMIT 64
-  `).all(ownerId, conversationId, workId) as {
-    run_id: string; spec_json: string; blob_id: string; revision_id: string | null;
-    artifact_id: string | null; title: string | null; mime_type: string; duration_ms: number | null;
-  }[];
-  for (const row of runOutputs) {
-    if (seenBlobs.has(row.blob_id)) continue;
-    if (row.artifact_id && seenArtifacts.has(row.artifact_id)) continue;
-    seenBlobs.add(row.blob_id);
-    if (row.artifact_id) seenArtifacts.add(row.artifact_id);
-    const op = JSON.parse(row.spec_json) as { kind: string; model?: { providerId?: string } | null };
-    const mediaKind: "video" | "image" | "audio" = row.mime_type.startsWith("audio/") ? "audio" : row.mime_type.startsWith("image/") ? "image" : "video";
-    const provider = op.kind === "render" ? "local_render" : (op.model?.providerId ?? op.kind);
-    readySources.push({
-      sourceKind: "production_output", mediaKind, provider,
-      artifactId: row.artifact_id, revisionId: row.revision_id, blobId: row.blob_id,
-      durationMs: row.duration_ms, title: row.title ?? provider, runId: row.run_id,
-    });
-    sourceKinds.add(provider);
-    if (mediaKind === "video" && row.duration_ms) {
-      if (op.kind === "render") {
-        // 成片重渲染版本只取最近一版的时长，不把多版成片叠加成虚高时长。
-        if (latestRenderedVideoMs === 0) latestRenderedVideoMs = row.duration_ms;
-      } else {
-        rawVideoMs += row.duration_ms;
+      AND r.state != 'succeeded'
+      AND o.state != 'succeeded'
+    ORDER BY r.created_seq DESC, o.rowid DESC
+    LIMIT 6
+  `).all(ownerId, conversationId, workId) as Array<OperationRow & {
+    run_state: RunRow["state"];
+    run_issue_json: string | null;
+  }>;
+
+  const productionGaps: DirectorProductionGap[] = [];
+  if (nonSucceededOpRows.length > 0) {
+    const alternativePool = toAlternativePool(collected.readySources);
+    const attemptsByRun = new Map<string, ReturnType<typeof attemptsFor>>();
+    for (const opRow of nonSucceededOpRows) {
+      let runAttempts = attemptsByRun.get(opRow.run_id);
+      if (!runAttempts) {
+        runAttempts = attemptsFor(db, opRow.run_id);
+        attemptsByRun.set(opRow.run_id, runAttempts);
       }
+      let spec: OperationSpec | undefined;
+      try {
+        spec = JSON.parse(opRow.spec_json) as OperationSpec;
+      } catch {
+        spec = undefined;
+      }
+      const opAttempts = runAttempts.filter(a => a.operation_id === opRow.id);
+      const assessed = assessOperationStatus(db, opRow, spec, opAttempts, opRow.run_issue_json);
+      if (assessed.submissionStatus === "succeeded") continue;
+      const targetMediaKind: "video" | "image" | "audio" = spec?.kind === "image"
+        ? "image"
+        : spec?.kind === "speech" || spec?.kind === "music"
+          ? "audio"
+          : "video";
+      productionGaps.push({
+        runId: opRow.run_id,
+        runState: opRow.run_state,
+        operationId: opRow.id,
+        kind: spec?.kind ?? "unknown",
+        providerId: assessed.providerId,
+        modelId: assessed.modelId,
+        submissionStatus: assessed.submissionStatus,
+        replaceable: assessed.replaceable,
+        issueCode: assessed.issueCode,
+        issueMessage: assessed.issueMessage,
+        requestedDurationSeconds: assessed.requestedDurationSeconds,
+        replacementCandidates: assessed.replaceable
+          ? selectSameWorkReplacementCandidates(alternativePool, targetMediaKind, opRow.id, opRow.run_id, 2)
+          : [],
+      });
     }
   }
 
-  // 2) 上传 / 库导入素材：严格区分归属当前作品 vs 会话级未归属素材；不把其他作品已用或跨作品未绑定素材算入当前作品缺口。
-  const uploads = stmt(db, `
-    SELECT a.id AS artifact_id, a.work_id, r.id AS revision_id, a.title, r.origin_kind,
-      json_extract(r.content_json, '$.blobId') AS blob_id,
-      json_extract(r.content_json, '$.mimeType') AS mime_type,
-      json_extract(r.content_json, '$.durationMs') AS duration_ms
-    FROM artifacts a JOIN artifact_revisions r ON r.id = a.head_revision_id
-    WHERE a.owner_id = ? AND a.conversation_id = ?
-      AND (a.work_id = ? OR a.work_id IS NULL)
-      AND r.origin_kind IN ('user_upload', 'library_import')
-      AND json_extract(r.content_json, '$.format') = 'media'
-    ORDER BY a.created_seq DESC LIMIT 48
-  `).all(ownerId, conversationId, workId) as {
-    artifact_id: string; work_id: string | null; revision_id: string; title: string; origin_kind: "user_upload" | "library_import";
-    blob_id: string | null; mime_type: string | null; duration_ms: number | null;
-  }[];
-  for (const row of uploads) {
-    if (!row.blob_id || !row.mime_type || seenBlobs.has(row.blob_id) || seenArtifacts.has(row.artifact_id)) continue;
-    const mediaKind: "video" | "image" | "audio" = row.mime_type.startsWith("audio/") ? "audio" : row.mime_type.startsWith("image/") ? "image" : "video";
-    const entry: DirectorReadySource = {
-      sourceKind: row.origin_kind, mediaKind, provider: row.origin_kind,
-      artifactId: row.artifact_id, revisionId: row.revision_id, blobId: row.blob_id,
-      durationMs: row.duration_ms, title: row.title,
-    };
-    const belongsToCurrent = row.work_id === workId
-      || usage.usedByCurrentArtifacts.has(row.artifact_id)
-      || usage.usedByCurrentBlobs.has(row.blob_id)
-      || (row.work_id === null && usage.conversationWorkCount <= 1
-        && !usage.usedByOtherArtifacts.has(row.artifact_id)
-        && !usage.usedByOtherBlobs.has(row.blob_id));
-    if (belongsToCurrent) {
-      seenBlobs.add(row.blob_id);
-      seenArtifacts.add(row.artifact_id);
-      readySources.push(entry);
-      sourceKinds.add(row.origin_kind);
-      if (mediaKind === "video" && row.duration_ms) rawVideoMs += row.duration_ms;
-    } else if (
-      row.work_id === null
-      && !usage.usedByOtherArtifacts.has(row.artifact_id)
-      && !usage.usedByOtherBlobs.has(row.blob_id)
-    ) {
-      // 未绑定任何作品的会话级上传素材仅作提示列出，不计入当前作品的就绪时长与缺口。
-      unscopedSessionSources.push(entry);
-    }
-  }
+  // 4) 单次 SQL 读取轻量关联授权摘要（完整账务与余额变动按需通过 read_run 获取）。
+  const authorizations = readWorkAuthorizationDigests(db, ownerId, conversationId, workId, 5);
 
-  // 3) 免费素材采用：同样严格按 work_id 隔离，不把未绑定其他作品的免费图库算进当前作品缺口。
-  const adopted = stmt(db, `
-    SELECT c.imported_blob_id AS blob_id, c.kind, c.metadata_json, b.duration_ms,
-      sb.work_id, json_extract(sb.query_json, '$.provider') AS provider
-    FROM material_candidates c
-    JOIN production_blobs b ON b.id = c.imported_blob_id
-    LEFT JOIN material_search_batches sb ON sb.id = c.batch_id
-    WHERE c.owner_id = ? AND c.conversation_id = ? AND c.imported_blob_id IS NOT NULL
-      AND (sb.work_id = ? OR sb.work_id IS NULL)
-    ORDER BY c.rowid DESC LIMIT 48
-  `).all(ownerId, conversationId, workId) as {
-    blob_id: string; kind: "video" | "image" | "audio"; metadata_json: string; duration_ms: number | null;
-    work_id: string | null; provider: string | null;
-  }[];
-  for (const row of adopted) {
-    if (seenBlobs.has(row.blob_id)) continue;
-    const meta = JSON.parse(row.metadata_json) as { title?: string; provider?: string };
-    const entry: DirectorReadySource = {
-      sourceKind: "free_stock", mediaKind: row.kind, provider: row.provider ?? meta.provider ?? "free_stock",
-      artifactId: null, revisionId: null, blobId: row.blob_id,
-      durationMs: row.duration_ms, title: meta.title ?? "免费素材",
-    };
-    const belongsToCurrent = row.work_id === workId
-      || usage.usedByCurrentBlobs.has(row.blob_id)
-      || (row.work_id === null && usage.conversationWorkCount <= 1 && !usage.usedByOtherBlobs.has(row.blob_id));
-    if (belongsToCurrent) {
-      seenBlobs.add(row.blob_id);
-      readySources.push(entry);
-      sourceKinds.add("free_stock");
-      if (row.kind === "video" && row.duration_ms) rawVideoMs += row.duration_ms;
-    } else if (row.work_id === null && !usage.usedByOtherBlobs.has(row.blob_id)) {
-      unscopedSessionSources.push(entry);
-    }
-  }
-
-  const freeSearchKindsDone = (stmt(db, usage.conversationWorkCount <= 1
+  const freeSearchKindsDone = (stmt(db, collected.conversationWorkCount <= 1
     ? `SELECT DISTINCT json_extract(query_json, '$.kind') AS kind
        FROM material_search_batches
        WHERE owner_id = ? AND conversation_id = ? AND (work_id = ? OR work_id IS NULL)`
@@ -589,8 +508,15 @@ export function readWorkDirectorView(
     .map(r => r.kind)
     .filter((k): k is string => Boolean(k));
 
-  const readyVideoMs = rawVideoMs > 0 ? rawVideoMs : latestRenderedVideoMs;
+  const readyVideoMs = collected.rawVideoMs > 0 ? collected.rawVideoMs : collected.latestRenderedVideoMs;
   const targetDurationSeconds = memory.goal?.targetDurationSeconds ?? null;
+  // 分层预算截断：保护原片/候选与最新成片，确保 20+ 素材与多次渲染不会挤走原片。
+  const shownReadySources = capWorkReadySources(collected.readySources, 24);
+  const omittedReadySources = Math.max(0, collected.readySources.length - shownReadySources.length);
+  const editableVersions = cutProjection.latestEditableVersion ? [cutProjection.latestEditableVersion] : [];
+  const omittedEditableVersions = Math.max(0, cutProjection.totalEditableVersions - editableVersions.length);
+  const shownRuns = Math.min(totalRuns, Math.max(authorizations.length, editableVersions.length));
+
   return {
     workId,
     revision: stored?.revision ?? 0,
@@ -599,11 +525,29 @@ export function readWorkDirectorView(
       targetDurationSeconds,
       readyVideoMs,
       remainingGapSeconds: targetDurationSeconds !== null ? Math.max(0, Math.ceil((targetDurationSeconds * 1000 - readyVideoMs) / 1000)) : null,
-      sourceKindsPresent: [...sourceKinds],
-      readySources: readySources.slice(0, 24),
-      unscopedSessionSources: unscopedSessionSources.slice(0, 12),
+      sourceKindsPresent: [...collected.sourceKinds],
+      readySources: shownReadySources,
+      unscopedSessionSources: collected.unscopedSessionSources.slice(0, 8),
       freeSearchKindsDone,
       enabledFreeKinds: [...new Set(enabledFreeKinds)],
+    },
+    editableVersions,
+    productionGaps,
+    authorizations,
+    reviewConfirmations: {
+      adoptedRevisionIds: confirmations.adoptedRevisionIds,
+      finalizedRevisionIds: confirmations.finalizedRevisionIds,
+    },
+    historySummary: {
+      totalRuns,
+      shownRuns,
+      olderRunsAvailable: totalRuns > shownRuns,
+      totalReadySources: collected.readySources.length,
+      omittedReadySources,
+      deduplicatedAlternatives: collected.deduplicatedAlternatives,
+      totalEditableVersions: cutProjection.totalEditableVersions,
+      omittedEditableVersions,
+      restoreHint: "此处仅展示当前作品精简去重摘要与最新成片；更早运行、旧版本、完整账务或历史备选可按需用 list_production / read_run / read_artifact / list_library_assets 恢复。",
     },
   };
 }
@@ -622,6 +566,9 @@ export function readDirectorContextForTurn(
     && view.sourceProgress.readySources.length === 0
     && view.sourceProgress.unscopedSessionSources.length === 0
     && view.sourceProgress.freeSearchKindsDone.length === 0
+    && view.productionGaps.length === 0
+    && view.authorizations.length === 0
+    && view.editableVersions.length === 0
   ) {
     return null;
   }

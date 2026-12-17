@@ -193,9 +193,9 @@ test("A-24 普通装配工具白名单随合同同步；Skill 读取不再有间
   const definitions = buildAgentTools({ current: null }, new BusinessTools(a.database, () => new Date().toISOString(), () => ({})));
   // Skill 参考文件读取已收敛到隔离创作环境的原生 read（/skills）；普通装配只保留业务工具白名单。
   assert.deepEqual(definitions.map(tool => tool.name).sort(), [
-    "capture_video_frame", "confirm_review", "create_subtitles", "deliver_artifacts", "dub_free", "edit_video", "import_material", "list_library_assets", "list_production", "prepare_production",
+    "capture_video_frame", "confirm_review", "create_subtitles", "deliver_artifacts", "dub_free", "edit_video", "import_library_asset", "import_material", "list_library_assets", "list_production", "prepare_production",
     "publish_project", "read_artifact", "read_material_batch", "read_proposal", "read_run",
-    "read_trends", "read_work", "record_work_feedback", "render_project", "search_materials", "start_work", "update_work_memory",
+    "read_trends", "read_work", "record_work_feedback", "render_project", "review_media", "search_materials", "start_work", "update_work_memory",
   ]);
 });
 

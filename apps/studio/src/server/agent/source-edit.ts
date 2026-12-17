@@ -1,13 +1,19 @@
 import type {
   EditJob,
+  EditSegmentTransform,
   EditSource,
+  EditVisualPatch,
   InputRef,
+  MixedConcatAudioProtection,
   MixedConcatMusic,
   MixedConcatSegments,
+  MixedConcatVisualPatch,
+  MixedConcatVisualPatches,
   RemixCommand,
   RevisionRef,
   ToolEditVideo,
   ToolRenderProject,
+  VisualTimeAnchors,
 } from "../../shared/agent/generated/contracts.js";
 import { getWorkRow, requireWork } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
@@ -17,9 +23,19 @@ import {
   projectDataCardsOnRecut,
   validateDataCardsTiming,
 } from "./finishing-cards.js";
+import {
+  clampSubtitleWindowsToDuration,
+  clampVisualPatchesToDuration,
+  projectSubtitleWindowsOnRecut,
+  projectVisualPatchesOnRecut,
+  sliceTimeAnchors,
+  validateSubtitleWindows,
+  validateTimeAnchors,
+  validateVisualPatches,
+} from "./finishing-transforms.js";
 import { recutMusic, validateMusicTiming } from "./music-timeline.js";
 import type { ProductionBlobs } from "./production-blobs.js";
-import { frozenEdit, remixIntent } from "./remix.js";
+import { frozenEdit, remixIntentWithSlots, resolveVerifiedMediaBlob } from "./remix.js";
 import { resolvedSubtitle, scopedRevision, validateSubtitleCommand } from "./subtitle-service.js";
 import { digestOf } from "./util.js";
 import { formatDurationText } from "../../shared/agent/edit-presentation.js";
@@ -70,14 +86,58 @@ export function patchSourceRevisionIds(input: Patch): string[] {
   if (input.sourceVideo) ids.add(input.sourceVideo.revisionId);
   for (const item of input.pictureReplacements ?? []) ids.add(item.source.revisionId);
   if (input.music && input.music.source) ids.add(input.music.source.revisionId);
+  for (const patch of input.visualPatches ?? []) {
+    if (patch.kind === "image_patch" && patch.source) ids.add(patch.source.revisionId);
+  }
   return [...ids];
 }
 
+function compileEditVisualPatches(
+  patches: readonly EditVisualPatch[],
+  durationMs: number,
+  resolveImageSlot: (ref: RevisionRef) => number,
+  canvas?: { width: number; height: number },
+): MixedConcatVisualPatches {
+  const compiled: MixedConcatVisualPatch[] = patches.map((patch, idx) => {
+    const { source, ...rest } = patch;
+    if (patch.kind === "image_patch") {
+      if (!source) {
+        throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 个画面贴片为图片贴片（image_patch），必须提供本会话图片 source。`);
+      }
+      const inputSlot = resolveImageSlot(source);
+      return { ...rest, inputSlot };
+    }
+    if (source !== undefined) {
+      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 个画面贴片不是图片贴片，不接受 source 字段。`);
+    }
+    return { ...rest };
+  });
+  validateVisualPatches(compiled, canvas?.width ?? 640, canvas?.height ?? 360, durationMs);
+  return compiled as MixedConcatVisualPatches;
+}
+
+function hasTransformPayload(item: EditSegmentTransform): boolean {
+  return (
+    item.timeAnchors !== undefined
+    || item.flipHorizontal !== undefined
+    || item.fitMode !== undefined
+    || item.framing !== undefined
+  );
+}
+
 export function videoSource(db: AgentDatabase, blobs: ProductionBlobs, scope: Scope, ref: RevisionRef): EditSource {
-  const { artifact, content } = scopedRevision(db, scope, ref);
+  const { artifact, row, content } = scopedRevision(db, scope, ref);
   if (content.format !== "media" || !content.mimeType.startsWith("video/") || content.durationMs === null)
     throw new AgentError("INVALID_INPUT", "请选择这段对话中的视频原件。");
-  const blob = blobs.get(scope.ownerId, content.blobId);
+  const blob = resolveVerifiedMediaBlob(
+    db,
+    blobs,
+    scope,
+    content.blobId,
+    { artifact, row },
+    "请选择这段对话中的视频原件。",
+    { verifyFile: false },
+  );
   return { ref, name: artifact.title, digest: blob.digest, blobId: blob.id,
     previewBlobId: content.upload?.previewBlobId ?? blob.id, durationMs: content.durationMs,
     hasAudio: content.upload?.hasAudio === true };
@@ -93,10 +153,13 @@ function assemble(inputs: InputRef[], cuts: { key: string; segment: MixedConcatS
   const merged: typeof cuts = [];
   for (const cut of cuts) {
     const current = cut.segment, previous = merged.at(-1)?.segment;
-    // 物理段仅在音频、画面双连续且同增益、同画幅适配、同构图时合并。
-    if (current.kind === "video" && previous?.kind === "video" && current.inputSlot === previous.inputSlot
+    // 物理段仅在音频、画面双连续、无分段重定时且同增益、同画幅适配、同构图、同镜像状态时合并。
+    if (current.kind === "video" && previous?.kind === "video"
+      && !current.timeAnchors && !previous.timeAnchors
+      && current.inputSlot === previous.inputSlot
       && previous.startMs + previous.durationMs === current.startMs && previous.originalGain === current.originalGain
-      && previous.fitMode === current.fitMode && previous.framing === current.framing) {
+      && previous.fitMode === current.fitMode && previous.framing === current.framing
+      && Boolean(previous.flipHorizontal) === Boolean(current.flipHorizontal)) {
       const prevPic = effectivePicture(previous), curPic = effectivePicture(current);
       if (prevPic.inputSlot === curPic.inputSlot && prevPic.startMs + previous.durationMs === curPic.startMs) {
         previous.durationMs += current.durationMs;
@@ -105,8 +168,12 @@ function assemble(inputs: InputRef[], cuts: { key: string; segment: MixedConcatS
     }
     merged.push({
       key: cut.key,
-      segment: current.kind === "video" && current.pictureSource
-        ? { ...current, pictureSource: { ...current.pictureSource } }
+      segment: current.kind === "video"
+        ? {
+            ...current,
+            ...(current.pictureSource ? { pictureSource: { ...current.pictureSource } } : {}),
+            ...(current.timeAnchors ? { timeAnchors: current.timeAnchors.map(a => ({ ...a })) as VisualTimeAnchors } : {}),
+          }
         : { ...current },
     });
   }
@@ -121,41 +188,79 @@ function assemble(inputs: InputRef[], cuts: { key: string; segment: MixedConcatS
 export function directEdit(db: AgentDatabase, scope: Scope, input: Direct,
   canProbeOriginals?: (project: ToolRenderProject) => boolean): ToolRenderProject {
   const inputs: Extract<InputRef, { kind: "artifact_revision" }>[] = [];
-  const slot = (ref: RevisionRef, audio: boolean) => {
+  const slotKinds = new Map<number, "video" | "audio" | "image">();
+  const slot = (ref: RevisionRef, kind: "video" | "audio" | "image") => {
     const { row, content } = scopedRevision(db, scope, ref);
-    if (content.format !== "media" || !content.mimeType.startsWith(audio ? "audio/" : "video/") || content.durationMs === null)
-      throw new AgentError("INVALID_INPUT", audio ? "请选择已提供的音轨。" : "请选择视频原片。");
-    const i = inputs.findIndex(source => source.revisionId === row.id);
+    const valid = content.format === "media" && (
+      kind === "video" ? ALLOWED_VIDEO_MIMES.has(content.mimeType) && content.durationMs !== null
+        : kind === "audio" ? ALLOWED_AUDIO_MIMES.has(content.mimeType) && content.durationMs !== null
+        : ALLOWED_IMAGE_MIMES.has(content.mimeType)
+    );
+    if (!valid) {
+      throw new AgentError("INVALID_INPUT", kind === "audio" ? "请选择已提供的音轨。" : kind === "image" ? "请选择本会话中的图片修订。" : "请选择视频原片。");
+    }
+    const i = inputs.findIndex((source, idx) => source.revisionId === row.id && slotKinds.get(idx) === kind);
     const inputSlot = i < 0 ? inputs.push({ kind: "artifact_revision", ...ref, digest: row.digest }) - 1 : i;
-    return { inputSlot, duration: content.durationMs };
+    slotKinds.set(inputSlot, kind);
+    return { inputSlot, duration: content.durationMs ?? 0 };
   };
   let overrun: AgentError | undefined;
-  const cuts = input.clips.map(({ source, startMs, endMs, gain, fitMode, framing }, i) => {
-    const { inputSlot, duration } = slot(source, false);
-    if (startMs >= endMs || endMs > duration) {
+  const cuts = input.clips.map(({ source, startMs, endMs, gain, fitMode, framing, timeAnchors, flipHorizontal }, i) => {
+    const { inputSlot, duration } = slot(source, "video");
+    if (startMs >= endMs) {
+      throw new AgentError("INVALID_INPUT", `第 ${i + 1} 段超出原片范围。`);
+    }
+    const clipDuration = endMs - startMs;
+    if (timeAnchors) {
+      validateTimeAnchors(timeAnchors, clipDuration, 24, {
+        sourceAvailableMs: Math.max(0, duration - startMs),
+        label: `第 ${i + 1} 段`,
+      });
+      if ((gain ?? 1) > 0 && endMs > duration) {
+        const error = new AgentError("INVALID_INPUT", `第 ${i + 1} 段原声区间超出原片范围。`);
+        if (!canProbeOriginals) throw error;
+        overrun ??= error;
+      }
+    } else if (endMs > duration) {
       const error = new AgentError("INVALID_INPUT", `第 ${i + 1} 段超出原片范围。`);
-      if (startMs >= endMs || !canProbeOriginals) throw error;
+      if (!canProbeOriginals) throw error;
       overrun ??= error;
     }
     if (framing !== undefined && !isFramingPreset(framing)) {
       throw new AgentError("INVALID_INPUT", "视频构图预设不受支持。");
     }
     return {
-      key: `s-${digestOf([source.revisionId, startMs, endMs, i, ...(fitMode ? [fitMode] : []), ...(framing ? [framing] : [])]).slice(0, 20)}`,
+      key: `s-${digestOf([
+        source.revisionId,
+        startMs,
+        endMs,
+        i,
+        ...(fitMode ? [fitMode] : []),
+        ...(framing ? [framing] : []),
+        ...(flipHorizontal ? ["flip"] : []),
+        ...(timeAnchors ? [timeAnchors] : []),
+      ]).slice(0, 20)}`,
       segment: {
         kind: "video" as const,
         inputSlot,
         startMs,
-        durationMs: endMs - startMs,
+        durationMs: clipDuration,
         originalGain: gain ?? 1,
         ...(fitMode ? { fitMode } : {}),
         ...(framing ? { framing } : {}),
+        ...(flipHorizontal ? { flipHorizontal: true } : {}),
+        ...(timeAnchors ? { timeAnchors } : {}),
       },
     };
   });
-  const bed = input.music ? slot(input.music, true) : null;
+  const bed = input.music ? slot(input.music, "audio") : null;
   if (!bed && input.musicGain !== undefined) throw new AgentError("INVALID_INPUT", "请指定要调整的音乐。");
   const { segments, segmentIds, duration } = assemble(inputs, cuts);
+  const visualPatches = input.visualPatches
+    ? compileEditVisualPatches(input.visualPatches, duration, ref => slot(ref, "image").inputSlot)
+    : undefined;
+  if (inputs.length > 24) throw new AgentError("INVALID_INPUT", "合并后的输入总数超过 24 个上限，请减少片段或贴片素材。");
+  if (input.subtitles?.windows) validateSubtitleWindows(input.subtitles.windows, duration);
   if (input.dataCards) validateDataCardsTiming(input.dataCards, { durationMs: duration });
   const title = formatDirectEditTitle(db, scope, input.workId, duration);
   const intent: ToolRenderProject = { workId: input.workId, title, scope: "按指定区间剪辑现有素材", purpose: "draft",
@@ -164,6 +269,8 @@ export function directEdit(db: AgentDatabase, scope: Scope, input: Direct,
         ...(input.subtitles ? { subtitles: input.subtitles } : {}),
         ...(input.audioMix ? { audioMix: input.audioMix } : {}),
         ...(input.dataCards ? { dataCards: input.dataCards } : {}),
+        ...(visualPatches ? { visualPatches } : {}),
+        ...(input.audioProtection ? { audioProtection: input.audioProtection } : {}),
         ...(bed ? { music: { inputSlot: bed.inputSlot, sourceStartMs: 0, sourceDurationMs: Math.min(bed.duration, duration),
           timelineStartMs: 0, playDurationMs: Math.min(bed.duration, duration), gain: input.musicGain ?? 0.2, repeat: false,
           fadeInMs: 0, fadeOutMs: 0, duckUnderNarration: false } } : {}) },
@@ -317,9 +424,10 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
   const source = input.restoreRunId ? load(input.restoreRunId, input.restoreRevisionId!) : base;
   if (source.run.work_id !== base.run.work_id || source.binding.itemId !== base.binding.itemId)
     throw new AgentError("INVALID_INPUT", "不能用其他作品或事项的版本覆盖当前剪辑。");
-  const intent = remixIntent(source, { commandId: "recut", expectedRevision: source.view.revision, baseRevisionId: source.view.base.revisionId,
+  const { intent, slots: baseSlots, lengths: baseLengths } = remixIntentWithSlots(source, { commandId: "recut", expectedRevision: source.view.revision, baseRevisionId: source.view.base.revisionId,
     segments: source.view.segments.map(({ id, startMs, durationMs }) => ({ id, startMs, durationMs })) as RemixCommand["segments"],
     ...(input.gain !== undefined ? { originalGain: input.gain } : {}) });
+  void baseLengths;
   const op = intent.operations[0];
   op.baseRevisionId = base.view.base.revisionId;
   const params = op.parameters;
@@ -338,22 +446,47 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
       const begin = Math.max(offset, startMs), length = Math.min(at, endMs) - begin;
       if (length <= 0) return [];
       const shift = begin - offset;
-      const segment = seg.kind === "video"
-        ? {
+      let segment: MixedConcatSegments[number];
+      if (seg.kind === "video") {
+        const nextAudioStart = seg.startMs + shift;
+        const basePicSlot = seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
+        const basePicStart = seg.pictureSource ? seg.pictureSource.startMs : seg.startMs;
+        if (seg.timeAnchors) {
+          const sliced = sliceTimeAnchors(seg.timeAnchors, shift, shift + length, basePicStart);
+          const needsPicSource = Boolean(seg.pictureSource) || sliced.sourceStartMs !== nextAudioStart;
+          const nextSeg: Extract<MixedConcatSegments[number], { kind: "video" }> = {
             ...seg,
             durationMs: length,
             inputSlot: slot(seg.inputSlot),
-            startMs: seg.startMs + shift,
+            startMs: nextAudioStart,
+            ...(needsPicSource ? { pictureSource: { inputSlot: slot(basePicSlot), startMs: sliced.sourceStartMs } } : {}),
+          };
+          if (!needsPicSource) delete nextSeg.pictureSource;
+          if (sliced.timeAnchors) nextSeg.timeAnchors = sliced.timeAnchors;
+          else delete nextSeg.timeAnchors;
+          segment = nextSeg;
+        } else {
+          segment = {
+            ...seg,
+            durationMs: length,
+            inputSlot: slot(seg.inputSlot),
+            startMs: nextAudioStart,
             ...(seg.pictureSource
               ? { pictureSource: { inputSlot: slot(seg.pictureSource.inputSlot), startMs: seg.pictureSource.startMs + shift } }
               : {}),
-          }
-        : { ...seg, durationMs: length, inputSlot: slot(seg.inputSlot) };
+          };
+        }
+      } else {
+        segment = { ...seg, durationMs: length, inputSlot: slot(seg.inputSlot) };
+      }
       return [{ segment, key: `r-${digestOf([params.segmentIds[i], k, begin, length]).slice(0, 20)}` }];
     });
   });
   if (input.restoreHeadMs !== undefined) {
     const first = cuts[0]!.segment;
+    if (first.kind === "video" && first.timeAnchors) {
+      throw new AgentError("INVALID_INPUT", "首段启用了分段重定时，不能直接使用 restoreHeadMs 向前回推。");
+    }
     if (first.kind !== "video" || first.startMs < input.restoreHeadMs
       || (first.pictureSource && first.pictureSource.startMs < input.restoreHeadMs))
       throw new AgentError("INVALID_INPUT", "这一段之前没有足够的原片可恢复。");
@@ -366,7 +499,7 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
   const { segments, segmentIds } = assemble(inputs, cuts);
   if (params.narration) {
     const voice = params.narration;
-    const length = blobs.get(scope.ownerId, source.slots.get(voice.inputSlot)!).duration_ms;
+    const length = blobs.get(scope.ownerId, baseSlots.get(voice.inputSlot)!).duration_ms;
     if (length === null) throw new AgentError("INVALID_INPUT", "无法核对独立旁白的实际时长。");
     let at = input.restoreHeadMs ?? 0;
     const positions: number[] = [];
@@ -392,8 +525,20 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     if (projectedCards) params.dataCards = projectedCards;
     else delete params.dataCards;
   }
+  if (params.visualPatches) {
+    const projectedPatches = projectVisualPatchesOnRecut(params.visualPatches, input.keep, input.restoreHeadMs ?? 0);
+    if (projectedPatches) {
+      params.visualPatches = projectedPatches.map(patch =>
+        patch.kind === "image_patch" && typeof patch.inputSlot === "number"
+          ? { ...patch, inputSlot: slot(patch.inputSlot) }
+          : patch,
+      ) as MixedConcatVisualPatches;
+    } else {
+      delete params.visualPatches;
+    }
+  }
   if (params.subtitles) {
-    const { track, otherTracks = [], mode, layout } = params.subtitles;
+    const { track, otherTracks = [], mode, layout, windows } = params.subtitles;
     // 字幕仅绑定原声/旁白槽位；只留桥接段时，仅作覆盖画面的槽位不保留其字幕轨。
     const audioSlots = new Set<number>();
     for (const seg of segments) {
@@ -401,17 +546,19 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     }
     if (params.narration) audioSlots.add(params.narration.inputSlot);
     const reverseSlot = new Map(Array.from(slots.entries(), ([oldSlot, newSlot]) => [newSlot, oldSlot]));
-    const retainedBlobs = new Set(Array.from(audioSlots, newSlot => source.slots.get(reverseSlot.get(newSlot)!)!));
+    const retainedBlobs = new Set(Array.from(audioSlots, newSlot => baseSlots.get(reverseSlot.get(newSlot)!)!));
     const [first, ...others] = [track, ...otherTracks].filter(ref => {
       const { sourceBlob } = resolvedSubtitle(db, scope, source.run.work_id, { track: ref, mode });
       return retainedBlobs.has(sourceBlob);
     });
-    if (first) {
+    const projectedWindows = windows ? projectSubtitleWindowsOnRecut(windows, input.keep, input.restoreHeadMs ?? 0) : undefined;
+    if (first && (!windows || projectedWindows)) {
       params.subtitles = {
         track: first,
         mode,
         ...(others.length ? { otherTracks: others as [RevisionRef, ...RevisionRef[]] } : {}),
         ...(layout ? { layout } : {}),
+        ...(projectedWindows ? { windows: projectedWindows } : {}),
       };
     } else delete params.subtitles;
   }
@@ -443,17 +590,18 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
   }
   requireWork(db, scope.ownerId, scope.conversationId, input.workId);
 
-  const { row: baseRow, content: baseContent } = scopedRevision(db, scope, input.sourceVideo);
+  const { artifact: baseArtifact, row: baseRow, content: baseContent } = scopedRevision(db, scope, input.sourceVideo);
   if (baseContent.format !== "media" || !ALLOWED_VIDEO_MIMES.has(baseContent.mimeType)) {
     throw new AgentError("INVALID_INPUT", "sourceVideo 必须是本会话中的视频原件（MP4/WebM/MOV）。");
   }
-  const baseBlob = blobs.get(scope.ownerId, baseContent.blobId);
-  if (baseBlob.conversation_id !== scope.conversationId) {
-    const linked = db.prepare("SELECT 1 FROM revision_blob_links WHERE revision_id=? AND blob_id=? LIMIT 1")
-      .get(baseRow.id, baseBlob.id);
-    if (!linked) throw new AgentError("NOT_FOUND", "源视频不属于当前会话。");
-  }
-  blobs.verify(baseBlob);
+  const baseBlob = resolveVerifiedMediaBlob(
+    db,
+    blobs,
+    { ...scope, workId: input.workId },
+    baseContent.blobId,
+    { artifact: baseArtifact, row: baseRow },
+    "源视频不属于当前会话。",
+  );
   const totalDurationMs = baseContent.durationMs ?? baseBlob.duration_ms;
   if (totalDurationMs === null || totalDurationMs <= 0) {
     throw new AgentError("INVALID_INPUT", "无法核对独立视频的实际时长，不能执行局部换画。");
@@ -470,7 +618,7 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     ref: RevisionRef,
     allowedKinds: readonly ("video" | "image" | "audio")[],
   ): { inputSlot: number; kind: "video" | "image" | "audio"; durationMs: number | null } => {
-    const { row, content } = scopedRevision(db, scope, ref);
+    const { artifact, row, content } = scopedRevision(db, scope, ref);
     if (content.format !== "media") throw new AgentError("INVALID_INPUT", "替换素材必须是本会话中的媒体修订。");
     let kind: "video" | "image" | "audio";
     if (ALLOWED_VIDEO_MIMES.has(content.mimeType)) kind = "video";
@@ -481,13 +629,14 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
       const expected = allowedKinds.includes("audio") ? "音频（MP3/WAV）" : "视频或图片";
       throw new AgentError("INVALID_INPUT", `请选择本会话中的${expected}修订。`);
     }
-    const blob = blobs.get(scope.ownerId, content.blobId);
-    if (blob.conversation_id !== scope.conversationId) {
-      const linked = db.prepare("SELECT 1 FROM revision_blob_links WHERE revision_id=? AND blob_id=? LIMIT 1")
-        .get(row.id, blob.id);
-      if (!linked) throw new AgentError("NOT_FOUND", "替换素材不属于当前会话。");
-    }
-    blobs.verify(blob);
+    const blob = resolveVerifiedMediaBlob(
+      db,
+      blobs,
+      { ...scope, workId: input.workId },
+      content.blobId,
+      { artifact, row },
+      "替换素材不属于当前会话。",
+    );
     const durationMs = content.durationMs ?? blob.duration_ms;
     if ((kind === "video" || kind === "audio") && (durationMs === null || durationMs <= 0)) {
       throw new AgentError("INVALID_INPUT", kind === "audio" ? "无法核对替换音乐的实际时长。" : "无法核对替换视频的实际时长。");
@@ -514,6 +663,8 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     fitMode?: NonNullable<Patch["pictureReplacements"]>[number]["fitMode"];
     framing?: NonNullable<Patch["pictureReplacements"]>[number]["framing"];
     kenBurns?: NonNullable<Patch["pictureReplacements"]>[number]["kenBurns"];
+    timeAnchors?: VisualTimeAnchors;
+    flipHorizontal?: boolean;
   };
   const replacements: StandaloneRep[] = [];
   for (const [idx, item] of (input.pictureReplacements ?? []).entries()) {
@@ -535,15 +686,24 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     const media = addMediaRevision(item.source, ["video", "image"]);
     const targetDuration = item.endMs - item.startMs;
     const sourceStartMs = item.sourceStartMs ?? 0;
+    const preserveOriginalAudio = item.preserveOriginalAudio ?? true;
     if (media.kind === "video") {
       if (item.kenBurns !== undefined) throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换视频不支持静帧动态预设 kenBurns。`);
-      if (sourceStartMs < 0 || sourceStartMs + targetDuration > media.durationMs!) {
+      if (sourceStartMs < 0) throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换视频起点无效。`);
+      if (item.timeAnchors) {
+        validateTimeAnchors(item.timeAnchors, targetDuration, 24, {
+          sourceAvailableMs: Math.max(0, media.durationMs! - sourceStartMs),
+          label: `第 ${idx + 1} 项换画面`,
+        });
+        if (!preserveOriginalAudio && sourceStartMs + targetDuration > media.durationMs!) {
+          throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换视频可用时长不足（需 ${targetDuration} ms，自 ${sourceStartMs} ms 起实际仅剩 ${Math.max(0, media.durationMs! - sourceStartMs)} ms）。`);
+        }
+      } else if (sourceStartMs + targetDuration > media.durationMs!) {
         throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换视频可用时长不足（需 ${targetDuration} ms，自 ${sourceStartMs} ms 起实际仅剩 ${Math.max(0, media.durationMs! - sourceStartMs)} ms）。`);
       }
-    } else if (item.sourceStartMs !== undefined || item.framing !== undefined || item.replacementGain !== undefined) {
-      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换图片不支持 sourceStartMs、framing 或 replacementGain。`);
+    } else if (item.sourceStartMs !== undefined || item.framing !== undefined || item.replacementGain !== undefined || item.timeAnchors !== undefined) {
+      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项替换图片不支持 sourceStartMs、framing、timeAnchors 或 replacementGain。`);
     }
-    const preserveOriginalAudio = item.preserveOriginalAudio ?? true;
     if (preserveOriginalAudio && item.replacementGain !== undefined) {
       throw new AgentError(
         "INVALID_INPUT",
@@ -562,6 +722,8 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
       ...(item.fitMode !== undefined ? { fitMode: item.fitMode } : {}),
       ...(item.framing !== undefined ? { framing: item.framing } : {}),
       ...(item.kenBurns !== undefined ? { kenBurns: item.kenBurns } : {}),
+      ...(item.timeAnchors !== undefined ? { timeAnchors: item.timeAnchors } : {}),
+      ...(item.flipHorizontal ? { flipHorizontal: true } : {}),
     });
   }
   replacements.sort((a, b) => a.targetStartMs - b.targetStartMs);
@@ -571,11 +733,72 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     }
   }
 
+  type StandaloneTransform = {
+    index: number;
+    targetStartMs: number;
+    targetEndMs: number;
+    timeAnchors?: VisualTimeAnchors | null;
+    flipHorizontal?: boolean;
+    fitMode?: EditSegmentTransform["fitMode"];
+    framing?: EditSegmentTransform["framing"];
+  };
+  const transforms: StandaloneTransform[] = [];
+  for (const [idx, item] of (input.segmentTransforms ?? []).entries()) {
+    if (item.shotIndex !== undefined || item.segmentId !== undefined) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        "上传的独立视频没有原始工程和分镜时间线，无法按镜号（shotIndex）或底稿片段（segmentId）定位；请改用明确的 startMs 和 endMs 时间区间。",
+      );
+    }
+    if (!hasTransformPayload(item)) {
+      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项画面变换至少须指定 timeAnchors、flipHorizontal、fitMode 或 framing 之一。`);
+    }
+    if (item.startMs === undefined || item.endMs === undefined) {
+      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项画面变换必须同时给出 startMs 与 endMs。`);
+    }
+    if (item.startMs < 0 || item.startMs >= item.endMs || item.endMs > totalDurationMs) {
+      throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项画面变换区间（${item.startMs}–${item.endMs} ms）超出独立视频总时长 ${totalDurationMs} ms。`);
+    }
+    if (item.framing !== undefined && item.framing !== null && !isFramingPreset(item.framing)) {
+      throw new AgentError("INVALID_INPUT", "视频构图预设不受支持。");
+    }
+    if (item.timeAnchors) {
+      validateTimeAnchors(item.timeAnchors, item.endMs - item.startMs, 24, {
+        sourceAvailableMs: Math.max(0, totalDurationMs - item.startMs),
+        label: `第 ${idx + 1} 项画面变换`,
+      });
+    }
+    transforms.push({
+      index: idx,
+      targetStartMs: item.startMs,
+      targetEndMs: item.endMs,
+      ...(item.timeAnchors !== undefined ? { timeAnchors: item.timeAnchors } : {}),
+      ...(item.flipHorizontal !== undefined ? { flipHorizontal: item.flipHorizontal } : {}),
+      ...(item.fitMode !== undefined ? { fitMode: item.fitMode } : {}),
+      ...(item.framing !== undefined ? { framing: item.framing } : {}),
+    });
+  }
+  transforms.sort((a, b) => a.targetStartMs - b.targetStartMs);
+  for (let i = 1; i < transforms.length; i++) {
+    if (transforms[i]!.targetStartMs < transforms[i - 1]!.targetEndMs) {
+      throw new AgentError("INVALID_INPUT", "多个画面变换目标区间存在重叠，请使用互不重叠的时间区间。");
+    }
+  }
+  for (const tr of transforms) {
+    if (replacements.some(rep => rep.targetStartMs < tr.targetEndMs && rep.targetEndMs > tr.targetStartMs)) {
+      throw new AgentError("INVALID_INPUT", "同一时间区间不能同时指定 pictureReplacements 与 segmentTransforms；替换画面请直接在该替换项上填写 timeAnchors 或 flipHorizontal。");
+    }
+  }
+
   const baseGain = input.originalGain ?? 1;
   const points = new Set<number>([0, totalDurationMs]);
   for (const rep of replacements) {
     points.add(rep.targetStartMs);
     points.add(rep.targetEndMs);
+  }
+  for (const tr of transforms) {
+    points.add(tr.targetStartMs);
+    points.add(tr.targetEndMs);
   }
   const sortedPoints = [...points].sort((a, b) => a - b);
   const cuts: { key: string; segment: MixedConcatSegments[number] }[] = [];
@@ -585,10 +808,21 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     const pieceDuration = pieceEnd - pieceStart;
     if (pieceDuration <= 0) continue;
     const rep = replacements.find(item => item.targetStartMs <= pieceStart && item.targetEndMs >= pieceEnd);
+    const tr = transforms.find(item => item.targetStartMs <= pieceStart && item.targetEndMs >= pieceEnd);
     if (!rep) {
       cuts.push({
-        key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "keep"]).slice(0, 20)}`,
-        segment: { kind: "video", inputSlot: 0, startMs: pieceStart, durationMs: pieceDuration, originalGain: baseGain },
+        key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, tr ? "tr" : "keep", ...(tr?.flipHorizontal ? ["flip"] : []), ...(tr?.timeAnchors ? [tr.timeAnchors] : [])]).slice(0, 20)}`,
+        segment: {
+          kind: "video",
+          inputSlot: 0,
+          startMs: pieceStart,
+          durationMs: pieceDuration,
+          originalGain: baseGain,
+          ...(tr?.fitMode ? { fitMode: tr.fitMode } : {}),
+          ...(tr?.framing ? { framing: tr.framing } : {}),
+          ...(tr?.flipHorizontal ? { flipHorizontal: true } : {}),
+          ...(tr?.timeAnchors ? { timeAnchors: tr.timeAnchors } : {}),
+        },
       });
       continue;
     }
@@ -596,7 +830,7 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     if (rep.mediaKind === "video") {
       if (rep.preserveOriginalAudio) {
         cuts.push({
-          key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "pic", rep.inputSlot, rep.sourceStartMs + repShift]).slice(0, 20)}`,
+          key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "pic", rep.inputSlot, rep.sourceStartMs + repShift, ...(rep.flipHorizontal ? ["flip"] : []), ...(rep.timeAnchors ? [rep.timeAnchors] : [])]).slice(0, 20)}`,
           segment: {
             kind: "video",
             inputSlot: 0,
@@ -606,12 +840,14 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
             pictureSource: { inputSlot: rep.inputSlot, startMs: rep.sourceStartMs + repShift },
             ...(rep.fitMode ? { fitMode: rep.fitMode } : {}),
             ...(rep.framing ? { framing: rep.framing } : {}),
+            ...(rep.flipHorizontal ? { flipHorizontal: true } : {}),
+            ...(rep.timeAnchors ? { timeAnchors: rep.timeAnchors } : {}),
           },
         });
       } else {
         const nextGain = rep.replacementGain ?? 1;
         cuts.push({
-          key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "full", rep.inputSlot, rep.sourceStartMs + repShift, nextGain]).slice(0, 20)}`,
+          key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "full", rep.inputSlot, rep.sourceStartMs + repShift, nextGain, ...(rep.flipHorizontal ? ["flip"] : []), ...(rep.timeAnchors ? [rep.timeAnchors] : [])]).slice(0, 20)}`,
           segment: {
             kind: "video",
             inputSlot: rep.inputSlot,
@@ -620,6 +856,8 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
             originalGain: nextGain,
             ...(rep.fitMode ? { fitMode: rep.fitMode } : {}),
             ...(rep.framing ? { framing: rep.framing } : {}),
+            ...(rep.flipHorizontal ? { flipHorizontal: true } : {}),
+            ...(rep.timeAnchors ? { timeAnchors: rep.timeAnchors } : {}),
           },
         });
       }
@@ -631,13 +869,14 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
         );
       }
       cuts.push({
-        key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "img", rep.inputSlot]).slice(0, 20)}`,
+        key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "img", rep.inputSlot, ...(rep.flipHorizontal ? ["flip"] : [])]).slice(0, 20)}`,
         segment: {
           kind: "image",
           inputSlot: rep.inputSlot,
           durationMs: pieceDuration,
           ...(rep.fitMode ? { fitMode: rep.fitMode } : {}),
           ...(rep.kenBurns ? { kenBurns: rep.kenBurns } : {}),
+          ...(rep.flipHorizontal ? { flipHorizontal: true } : {}),
         },
       });
     }
@@ -679,10 +918,17 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     };
     validateMusicTiming(music, duration);
   }
+  const visualPatches = input.visualPatches
+    ? compileEditVisualPatches(input.visualPatches, duration, ref => addMediaRevision(ref, ["image"]).inputSlot)
+    : undefined;
+  if (input.subtitles?.windows) validateSubtitleWindows(input.subtitles.windows, duration);
   if (input.dataCards) validateDataCardsTiming(input.dataCards, { durationMs: duration });
   if (nextInputs.length > 24) {
     throw new AgentError("INVALID_INPUT", "合并后的输入总数超过 24 个上限，请减少替换或音轨输入。");
   }
+  // 独立上传成片默认开启音轨无损保护（兼容 AAC 全长原声走码流复制，不兼容时回退并在质检披露）。
+  const audioProtection: MixedConcatAudioProtection | undefined =
+    input.audioProtection === null ? undefined : (input.audioProtection ?? "copy_if_compatible");
 
   const title = formatDirectEditTitle(db, scope, input.workId, duration);
   const intent: ToolRenderProject = {
@@ -705,6 +951,8 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
         ...(input.audioMix ? { audioMix: input.audioMix } : {}),
         ...(input.subtitles ? { subtitles: input.subtitles } : {}),
         ...(input.dataCards ? { dataCards: input.dataCards } : {}),
+        ...(visualPatches ? { visualPatches } : {}),
+        ...(audioProtection ? { audioProtection } : {}),
       },
       target: {
         group: { mode: "create", key: "cut", title: "局部换画草稿", nextIntent: null },
@@ -725,6 +973,7 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
 export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scope, input: Patch): ToolRenderProject {
   const hasChange = Boolean(
     input.pictureReplacements?.length
+    || input.segmentTransforms?.length
     || input.music !== undefined
     || input.originalGain !== undefined
     || input.segmentGains?.length
@@ -732,10 +981,12 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     || input.audioMix !== undefined
     || input.subtitles !== undefined
     || input.dataCards !== undefined
+    || input.visualPatches !== undefined
+    || input.audioProtection !== undefined
     || input.restoreRunId !== undefined,
   );
   if (!hasChange) {
-    throw new AgentError("INVALID_INPUT", "请至少指定一项要调整的画面、音乐、音量、混音、字幕或数据字卡。");
+    throw new AgentError("INVALID_INPUT", "请至少指定一项要调整的画面、画面变换、贴片、音乐、音量、混音、字幕、数据字卡或音轨保护。");
   }
   const hasRunTarget = input.runId !== undefined || input.baseRevisionId !== undefined;
   const hasStandaloneTarget = input.sourceVideo !== undefined || input.workId !== undefined;
@@ -767,7 +1018,7 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     throw new AgentError("INVALID_INPUT", "不能用其他作品或事项的版本覆盖当前剪辑。");
   }
 
-  const intent = remixIntent(source, {
+  const { intent, slots: baseSlots, lengths: baseLengths } = remixIntentWithSlots(source, {
     commandId: "patch",
     expectedRevision: source.view.revision,
     baseRevisionId: source.view.base.revisionId,
@@ -840,7 +1091,7 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
       return existing;
     }
     const ref = op.inputs[oldSlot];
-    const blobId = source.slots.get(oldSlot);
+    const blobId = baseSlots.get(oldSlot);
     if (!ref || !blobId) throw new AgentError("INVALID_INPUT", "原时间线素材槽位缺失。");
     const newSlot = nextInputs.push(ref) - 1;
     oldToNewSlot.set(oldSlot, newSlot);
@@ -853,7 +1104,7 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     ref: RevisionRef,
     allowedKinds: readonly ("video" | "image" | "audio")[],
   ): { inputSlot: number; kind: "video" | "image" | "audio"; durationMs: number | null; blobId: string } => {
-    const { row, content } = scopedRevision(db, scope, ref);
+    const { artifact, row, content } = scopedRevision(db, scope, ref);
     if (content.format !== "media") {
       throw new AgentError("INVALID_INPUT", "替换素材必须是本会话中的媒体修订。");
     }
@@ -866,13 +1117,14 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
       const expected = allowedKinds.includes("audio") ? "音频（MP3/WAV）" : "视频或图片";
       throw new AgentError("INVALID_INPUT", `请选择本会话中的${expected}修订。`);
     }
-    const blob = blobs.get(scope.ownerId, content.blobId);
-    if (blob.conversation_id !== scope.conversationId) {
-      const linked = db.prepare("SELECT 1 FROM revision_blob_links WHERE revision_id=? AND blob_id=? LIMIT 1")
-        .get(row.id, blob.id);
-      if (!linked) throw new AgentError("NOT_FOUND", "替换素材不属于当前会话。");
-    }
-    blobs.verify(blob);
+    const blob = resolveVerifiedMediaBlob(
+      db,
+      blobs,
+      { ...scope, workId: source.run.work_id },
+      content.blobId,
+      { artifact, row },
+      "替换素材不属于当前会话。",
+    );
     const durationMs = content.durationMs ?? blob.duration_ms;
     if ((kind === "video" || kind === "audio") && (durationMs === null || durationMs <= 0)) {
       throw new AgentError("INVALID_INPUT", kind === "audio" ? "无法核对替换音乐的实际时长。" : "无法核对替换视频的实际时长。");
@@ -889,6 +1141,42 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
   };
 
   // 解析并校验所有换画面请求（支持精确成片区间 startMs/endMs、镜号 shotIndex、镜头编号 segmentId）。
+  const resolveTargetRange = (
+    item: { startMs?: number; endMs?: number; shotIndex?: number; segmentId?: string },
+    label: string,
+  ): { targetStartMs: number; targetEndMs: number } => {
+    const hasRange = item.startMs !== undefined || item.endMs !== undefined;
+    const hasShot = item.shotIndex !== undefined;
+    const hasSegId = item.segmentId !== undefined;
+    const selectorCount = Number(hasRange) + Number(hasShot) + Number(hasSegId);
+    if (selectorCount !== 1) {
+      throw new AgentError("INVALID_INPUT", `${label}须准确指定 startMs+endMs、shotIndex 或 segmentId 其中之一。`);
+    }
+    if (hasRange) {
+      if (item.startMs === undefined || item.endMs === undefined) {
+        throw new AgentError("INVALID_INPUT", `${label}必须同时给出 startMs 与 endMs。`);
+      }
+      if (item.startMs < 0 || item.startMs >= item.endMs || item.endMs > totalDurationMs) {
+        throw new AgentError("INVALID_INPUT", `${label}区间（${item.startMs}–${item.endMs} ms）超出成片总时长 ${totalDurationMs} ms。`);
+      }
+      return { targetStartMs: item.startMs, targetEndMs: item.endMs };
+    }
+    if (hasShot) {
+      const segIdx = item.shotIndex! - 1;
+      const bound = segBounds[segIdx];
+      if (!bound) {
+        throw new AgentError("INVALID_INPUT", `${label}指定的第 ${item.shotIndex} 镜超出当前镜头数（共 ${origSegments.length} 镜）。`);
+      }
+      return { targetStartMs: bound.startMs, targetEndMs: bound.endMs };
+    }
+    const segIdx = origSegmentIds.indexOf(item.segmentId!);
+    const bound = segIdx >= 0 ? segBounds[segIdx] : undefined;
+    if (!bound) {
+      throw new AgentError("INVALID_INPUT", `${label}指定的镜头编号「${item.segmentId}」不在当前时间线内。`);
+    }
+    return { targetStartMs: bound.startMs, targetEndMs: bound.endMs };
+  };
+
   type ResolvedReplacement = {
     index: number;
     targetStartMs: number;
@@ -901,59 +1189,19 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     fitMode?: NonNullable<Patch["pictureReplacements"]>[number]["fitMode"];
     framing?: NonNullable<Patch["pictureReplacements"]>[number]["framing"];
     kenBurns?: NonNullable<Patch["pictureReplacements"]>[number]["kenBurns"];
+    timeAnchors?: VisualTimeAnchors;
+    flipHorizontal?: boolean;
   };
   const replacements: ResolvedReplacement[] = [];
+  const targetFps = params.fps ?? 24;
   for (const [idx, item] of (input.pictureReplacements ?? []).entries()) {
-    const hasRange = item.startMs !== undefined || item.endMs !== undefined;
-    const hasShot = item.shotIndex !== undefined;
-    const hasSegId = item.segmentId !== undefined;
-    const selectorCount = Number(hasRange) + Number(hasShot) + Number(hasSegId);
-    if (selectorCount !== 1) {
-      throw new AgentError(
-        "INVALID_INPUT",
-        `第 ${idx + 1} 项换画面须准确指定 startMs+endMs、shotIndex 或 segmentId 其中之一。`,
-      );
-    }
-    let targetStartMs: number;
-    let targetEndMs: number;
-    if (hasRange) {
-      if (item.startMs === undefined || item.endMs === undefined) {
-        throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面必须同时给出 startMs 与 endMs。`);
-      }
-      if (item.startMs < 0 || item.startMs >= item.endMs || item.endMs > totalDurationMs) {
-        throw new AgentError(
-          "INVALID_INPUT",
-          `第 ${idx + 1} 项换画面区间（${item.startMs}–${item.endMs} ms）超出成片总时长 ${totalDurationMs} ms。`,
-        );
-      }
-      targetStartMs = item.startMs;
-      targetEndMs = item.endMs;
-    } else if (hasShot) {
-      const segIdx = item.shotIndex! - 1;
-      const bound = segBounds[segIdx];
-      if (!bound) {
-        throw new AgentError(
-          "INVALID_INPUT",
-          `第 ${idx + 1} 项换画面指定的第 ${item.shotIndex} 镜超出当前镜头数（共 ${origSegments.length} 镜）。`,
-        );
-      }
-      targetStartMs = bound.startMs;
-      targetEndMs = bound.endMs;
-    } else {
-      const segIdx = origSegmentIds.indexOf(item.segmentId!);
-      const bound = segIdx >= 0 ? segBounds[segIdx] : undefined;
-      if (!bound) {
-        throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面指定的镜头编号「${item.segmentId}」不在当前时间线内。`);
-      }
-      targetStartMs = bound.startMs;
-      targetEndMs = bound.endMs;
-    }
-
+    const label = `第 ${idx + 1} 项换画面`;
+    const { targetStartMs, targetEndMs } = resolveTargetRange(item, label);
     const preserveOriginalAudio = item.preserveOriginalAudio ?? true;
     if (preserveOriginalAudio && item.replacementGain !== undefined) {
       throw new AgentError(
         "INVALID_INPUT",
-        `第 ${idx + 1} 项换画面在保留原声时不能设置 replacementGain；若需改用替换素材原声，请设 preserveOriginalAudio=false。`,
+        `${label}在保留原声时不能设置 replacementGain；若需改用替换素材原声，请设 preserveOriginalAudio=false。`,
       );
     }
     const media = addMediaRevision(item.source, ["video", "image"]);
@@ -961,26 +1209,40 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     const sourceStartMs = item.sourceStartMs ?? 0;
     if (media.kind === "video") {
       if (item.kenBurns !== undefined) {
-        throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面是视频素材，不支持静帧运动（kenBurns）。`);
+        throw new AgentError("INVALID_INPUT", `${label}是视频素材，不支持静帧运动（kenBurns）。`);
       }
       if (item.framing !== undefined && !isFramingPreset(item.framing)) {
         throw new AgentError("INVALID_INPUT", "视频构图预设不受支持。");
       }
-      if (sourceStartMs < 0 || sourceStartMs + spanMs > media.durationMs!) {
+      if (sourceStartMs < 0) {
+        throw new AgentError("INVALID_INPUT", `${label}替换视频起点无效。`);
+      }
+      if (item.timeAnchors) {
+        validateTimeAnchors(item.timeAnchors, spanMs, targetFps, {
+          sourceAvailableMs: Math.max(0, media.durationMs! - sourceStartMs),
+          label,
+        });
+        if (!preserveOriginalAudio && sourceStartMs + spanMs > media.durationMs!) {
+          throw new AgentError("INVALID_INPUT", `${label}替换视频从 ${sourceStartMs} ms 起需要 ${spanMs} ms，超出可用时长 ${media.durationMs} ms。`);
+        }
+      } else if (sourceStartMs + spanMs > media.durationMs!) {
         throw new AgentError(
           "INVALID_INPUT",
-          `第 ${idx + 1} 项替换视频从 ${sourceStartMs} ms 起需要 ${spanMs} ms，超出可用时长 ${media.durationMs} ms。`,
+          `${label}替换视频从 ${sourceStartMs} ms 起需要 ${spanMs} ms，超出可用时长 ${media.durationMs} ms。`,
         );
       }
     } else {
       if (sourceStartMs !== 0) {
-        throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面是图片素材，sourceStartMs 必须为 0 或省略。`);
+        throw new AgentError("INVALID_INPUT", `${label}是图片素材，sourceStartMs 必须为 0 或省略。`);
       }
       if (item.framing !== undefined) {
-        throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面是图片素材，不支持视频构图预设（framing）。`);
+        throw new AgentError("INVALID_INPUT", `${label}是图片素材，不支持视频构图预设（framing）。`);
+      }
+      if (item.timeAnchors !== undefined) {
+        throw new AgentError("INVALID_INPUT", `${label}是图片素材，不支持分段重定时（timeAnchors）。`);
       }
       if (item.replacementGain !== undefined) {
-        throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面是图片素材，没有原声音量可设置。`);
+        throw new AgentError("INVALID_INPUT", `${label}是图片素材，没有原声音量可设置。`);
       }
     }
     replacements.push({
@@ -995,6 +1257,8 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
       ...(item.fitMode !== undefined ? { fitMode: item.fitMode } : {}),
       ...(item.framing !== undefined ? { framing: item.framing } : {}),
       ...(item.kenBurns !== undefined ? { kenBurns: item.kenBurns } : {}),
+      ...(item.timeAnchors !== undefined ? { timeAnchors: item.timeAnchors } : {}),
+      ...(item.flipHorizontal ? { flipHorizontal: true } : {}),
     });
   }
 
@@ -1005,17 +1269,69 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     }
   }
 
-  // 按换画面边界切分原始时间线并拼装新物理段。
+  // 解析并校验所有镜头级画面变换（分段重定时 / 水平镜像 / 画幅适配 / 构图预设，不更换素材）。
+  type ResolvedTransform = {
+    index: number;
+    targetStartMs: number;
+    targetEndMs: number;
+    timeAnchors?: VisualTimeAnchors | null;
+    flipHorizontal?: boolean;
+    fitMode?: EditSegmentTransform["fitMode"];
+    framing?: EditSegmentTransform["framing"];
+  };
+  const transforms: ResolvedTransform[] = [];
+  for (const [idx, item] of (input.segmentTransforms ?? []).entries()) {
+    const label = `第 ${idx + 1} 项画面变换`;
+    if (!hasTransformPayload(item)) {
+      throw new AgentError("INVALID_INPUT", `${label}至少须指定 timeAnchors、flipHorizontal、fitMode 或 framing 之一。`);
+    }
+    const { targetStartMs, targetEndMs } = resolveTargetRange(item, label);
+    if (item.framing !== undefined && item.framing !== null && !isFramingPreset(item.framing)) {
+      throw new AgentError("INVALID_INPUT", "视频构图预设不受支持。");
+    }
+    if (item.timeAnchors) {
+      validateTimeAnchors(item.timeAnchors, targetEndMs - targetStartMs, targetFps, { label });
+    }
+    transforms.push({
+      index: idx,
+      targetStartMs,
+      targetEndMs,
+      ...(item.timeAnchors !== undefined ? { timeAnchors: item.timeAnchors } : {}),
+      ...(item.flipHorizontal !== undefined ? { flipHorizontal: item.flipHorizontal } : {}),
+      ...(item.fitMode !== undefined ? { fitMode: item.fitMode } : {}),
+      ...(item.framing !== undefined ? { framing: item.framing } : {}),
+    });
+  }
+  transforms.sort((a, b) => a.targetStartMs - b.targetStartMs);
+  for (let i = 1; i < transforms.length; i++) {
+    if (transforms[i]!.targetStartMs < transforms[i - 1]!.targetEndMs) {
+      throw new AgentError("INVALID_INPUT", "多个画面变换目标区间存在重叠，请使用互不重叠的时间区间或镜头。");
+    }
+  }
+  for (const tr of transforms) {
+    if (replacements.some(rep => rep.targetStartMs < tr.targetEndMs && rep.targetEndMs > tr.targetStartMs)) {
+      throw new AgentError("INVALID_INPUT", "同一区间不能同时指定 pictureReplacements 与 segmentTransforms；替换画面请直接在替换项上填写 timeAnchors 或 flipHorizontal。");
+    }
+  }
+
+  // 按换画面及画面变换边界切分原始时间线并拼装新物理段。
   const cuts: { key: string; segment: MixedConcatSegments[number] }[] = [];
   for (const [segIdx, seg] of origSegments.entries()) {
     const segBound = segBounds[segIdx]!;
-    const overlapping = replacements.filter(
+    const overlappingReps = replacements.filter(
       rep => rep.targetStartMs < segBound.endMs && rep.targetEndMs > segBound.startMs,
     );
+    const overlappingTrs = transforms.filter(
+      tr => tr.targetStartMs < segBound.endMs && tr.targetEndMs > segBound.startMs,
+    );
     const points = new Set<number>([segBound.startMs, segBound.endMs]);
-    for (const rep of overlapping) {
+    for (const rep of overlappingReps) {
       points.add(Math.max(segBound.startMs, rep.targetStartMs));
       points.add(Math.min(segBound.endMs, rep.targetEndMs));
+    }
+    for (const tr of overlappingTrs) {
+      points.add(Math.max(segBound.startMs, tr.targetStartMs));
+      points.add(Math.min(segBound.endMs, tr.targetEndMs));
     }
     const sortedPoints = [...points].sort((a, b) => a - b);
     for (let p = 0; p < sortedPoints.length - 1; p++) {
@@ -1024,38 +1340,98 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
       const pieceDuration = pieceEnd - pieceStart;
       if (pieceDuration <= 0) continue;
       const shift = pieceStart - segBound.startMs;
-      const rep = overlapping.find(item => item.targetStartMs <= pieceStart && item.targetEndMs >= pieceEnd);
+      const rep = overlappingReps.find(item => item.targetStartMs <= pieceStart && item.targetEndMs >= pieceEnd);
+      const tr = overlappingTrs.find(item => item.targetStartMs <= pieceStart && item.targetEndMs >= pieceEnd);
 
       if (!rep) {
-        const segment: MixedConcatSegments[number] = seg.kind === "video"
-          ? {
-              ...seg,
-              inputSlot: reuseOldSlot(seg.inputSlot, "video"),
-              startMs: seg.startMs + shift,
-              durationMs: pieceDuration,
-              ...(seg.pictureSource
-                ? {
-                    pictureSource: {
-                      inputSlot: reuseOldSlot(seg.pictureSource.inputSlot, "video"),
-                      startMs: seg.pictureSource.startMs + shift,
-                    },
-                  }
-                : {}),
+        if (seg.kind === "video") {
+          const nextAudioStart = seg.startMs + shift;
+          const basePicOldSlot = seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
+          const basePicStart = seg.pictureSource ? seg.pictureSource.startMs : seg.startMs;
+          let nextPicStart = basePicStart + shift;
+          let nextAnchors: VisualTimeAnchors | undefined;
+          let needsPicSource = Boolean(seg.pictureSource);
+
+          if (tr && tr.timeAnchors !== undefined) {
+            if (tr.timeAnchors === null) {
+              nextAnchors = undefined;
+            } else {
+              const trShift = pieceStart - tr.targetStartMs;
+              const sliced = sliceTimeAnchors(tr.timeAnchors, trShift, trShift + pieceDuration, basePicStart + shift);
+              nextPicStart = sliced.sourceStartMs;
+              nextAnchors = sliced.timeAnchors;
+              if (nextPicStart !== nextAudioStart) needsPicSource = true;
+              const picAvailable = baseLengths.get(basePicOldSlot);
+              if (picAvailable !== null && picAvailable !== undefined && nextAnchors) {
+                validateTimeAnchors(nextAnchors, pieceDuration, targetFps, {
+                  sourceAvailableMs: Math.max(0, picAvailable - nextPicStart),
+                  label: `第 ${tr.index + 1} 项画面变换`,
+                });
+              }
             }
-          : {
-              ...seg,
-              inputSlot: reuseOldSlot(seg.inputSlot, "image"),
-              durationMs: pieceDuration,
-            };
-        cuts.push({
-          key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, "keep"]).slice(0, 20)}`,
-          segment,
-        });
+          } else if (seg.timeAnchors) {
+            const sliced = sliceTimeAnchors(seg.timeAnchors, shift, shift + pieceDuration, basePicStart);
+            nextPicStart = sliced.sourceStartMs;
+            nextAnchors = sliced.timeAnchors;
+            if (nextPicStart !== nextAudioStart) needsPicSource = true;
+          }
+
+          const nextFlip = tr?.flipHorizontal !== undefined ? tr.flipHorizontal : seg.flipHorizontal;
+          const nextFit = tr?.fitMode ?? seg.fitMode;
+          const nextFraming = tr?.framing === null ? undefined : (tr?.framing ?? seg.framing);
+          const segment: Extract<MixedConcatSegments[number], { kind: "video" }> = {
+            ...seg,
+            inputSlot: reuseOldSlot(seg.inputSlot, "video"),
+            startMs: nextAudioStart,
+            durationMs: pieceDuration,
+            ...(needsPicSource
+              ? { pictureSource: { inputSlot: reuseOldSlot(basePicOldSlot, "video"), startMs: nextPicStart } }
+              : {}),
+          };
+          if (!needsPicSource) delete segment.pictureSource;
+          if (nextAnchors) segment.timeAnchors = nextAnchors;
+          else delete segment.timeAnchors;
+          if (nextFlip) segment.flipHorizontal = true;
+          else delete segment.flipHorizontal;
+          if (nextFit) segment.fitMode = nextFit;
+          else delete segment.fitMode;
+          if (nextFraming) segment.framing = nextFraming;
+          else delete segment.framing;
+          cuts.push({
+            key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, tr ? "tr" : "keep", ...(nextFlip ? ["flip"] : []), ...(nextAnchors ? [nextAnchors] : [])]).slice(0, 20)}`,
+            segment,
+          });
+        } else {
+          if (tr?.timeAnchors) {
+            throw new AgentError("INVALID_INPUT", `第 ${tr.index + 1} 项画面变换指向静帧图片，不支持分段重定时（timeAnchors）。`);
+          }
+          if (tr?.framing) {
+            throw new AgentError("INVALID_INPUT", `第 ${tr.index + 1} 项画面变换指向静帧图片，不支持视频构图预设（framing）。`);
+          }
+          const nextFlip = tr?.flipHorizontal !== undefined ? tr.flipHorizontal : seg.flipHorizontal;
+          const nextFit = tr?.fitMode ?? seg.fitMode;
+          const segment: Extract<MixedConcatSegments[number], { kind: "image" }> = {
+            ...seg,
+            inputSlot: reuseOldSlot(seg.inputSlot, "image"),
+            durationMs: pieceDuration,
+          };
+          if (nextFlip) segment.flipHorizontal = true;
+          else delete segment.flipHorizontal;
+          if (nextFit) segment.fitMode = nextFit;
+          else delete segment.fitMode;
+          cuts.push({
+            key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, tr ? "tr" : "keep", ...(nextFlip ? ["flip"] : [])]).slice(0, 20)}`,
+            segment,
+          });
+        }
         continue;
       }
 
       const repShift = pieceStart - rep.targetStartMs;
       if (rep.mediaKind === "video") {
+        const slicedRep = rep.timeAnchors
+          ? sliceTimeAnchors(rep.timeAnchors, repShift, repShift + pieceDuration, rep.sourceStartMs)
+          : { sourceStartMs: rep.sourceStartMs + repShift };
         if (seg.kind === "video" && rep.preserveOriginalAudio) {
           const segment: Extract<MixedConcatSegments[number], { kind: "video" }> = {
             kind: "video",
@@ -1065,30 +1441,36 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
             originalGain: seg.originalGain ?? 1,
             pictureSource: {
               inputSlot: rep.inputSlot,
-              startMs: rep.sourceStartMs + repShift,
+              startMs: slicedRep.sourceStartMs,
             },
             ...((rep.fitMode ?? seg.fitMode) ? { fitMode: rep.fitMode ?? seg.fitMode } : {}),
             ...(rep.framing ? { framing: rep.framing } : {}),
+            ...(rep.flipHorizontal ? { flipHorizontal: true } : {}),
+            ...(slicedRep.timeAnchors ? { timeAnchors: slicedRep.timeAnchors } : {}),
           };
           cuts.push({
-            key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, "pic", rep.inputSlot, rep.sourceStartMs + repShift]).slice(0, 20)}`,
+            key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, "pic", rep.inputSlot, slicedRep.sourceStartMs, ...(rep.flipHorizontal ? ["flip"] : []), ...(slicedRep.timeAnchors ? [slicedRep.timeAnchors] : [])]).slice(0, 20)}`,
             segment,
           });
         } else {
           const nextGain = seg.kind === "image"
             ? (rep.preserveOriginalAudio ? 0 : (rep.replacementGain ?? 1))
             : (rep.replacementGain ?? 1);
+          const needsPicSource = slicedRep.sourceStartMs !== rep.sourceStartMs + repShift;
           const segment: Extract<MixedConcatSegments[number], { kind: "video" }> = {
             kind: "video",
             inputSlot: rep.inputSlot,
             startMs: rep.sourceStartMs + repShift,
             durationMs: pieceDuration,
             originalGain: nextGain,
+            ...(needsPicSource ? { pictureSource: { inputSlot: rep.inputSlot, startMs: slicedRep.sourceStartMs } } : {}),
             ...((rep.fitMode ?? seg.fitMode) ? { fitMode: rep.fitMode ?? seg.fitMode } : {}),
             ...(rep.framing ? { framing: rep.framing } : {}),
+            ...(rep.flipHorizontal ? { flipHorizontal: true } : {}),
+            ...(slicedRep.timeAnchors ? { timeAnchors: slicedRep.timeAnchors } : {}),
           };
           cuts.push({
-            key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, "full", rep.inputSlot, rep.sourceStartMs + repShift, nextGain]).slice(0, 20)}`,
+            key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, "full", rep.inputSlot, slicedRep.sourceStartMs, nextGain, ...(rep.flipHorizontal ? ["flip"] : []), ...(slicedRep.timeAnchors ? [slicedRep.timeAnchors] : [])]).slice(0, 20)}`,
             segment,
           });
         }
@@ -1106,9 +1488,10 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
           durationMs: pieceDuration,
           ...((rep.fitMode ?? seg.fitMode) ? { fitMode: rep.fitMode ?? seg.fitMode } : {}),
           ...(rep.kenBurns ? { kenBurns: rep.kenBurns } : {}),
+          ...(rep.flipHorizontal ? { flipHorizontal: true } : {}),
         };
         cuts.push({
-          key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, "img", rep.inputSlot]).slice(0, 20)}`,
+          key: `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, "img", rep.inputSlot, ...(rep.flipHorizontal ? ["flip"] : [])]).slice(0, 20)}`,
           segment,
         });
       }
@@ -1178,7 +1561,7 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
         throw new AgentError("INVALID_INPUT", "这版成片没有可调整的配乐，请先提供新音乐修订。");
       }
       const oldSlot = params.music.inputSlot;
-      const oldLength = source.lengths.get(oldSlot);
+      const oldLength = baseLengths.get(oldSlot);
       if (oldLength === null || oldLength === undefined) {
         throw new AgentError("INVALID_INPUT", "无法核对原配乐的实际时长。");
       }
@@ -1222,9 +1605,12 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
   if (input.subtitles === null) {
     delete params.subtitles;
   } else if (input.subtitles !== undefined) {
+    if (input.subtitles.windows) {
+      validateSubtitleWindows(input.subtitles.windows, duration, params.fps);
+    }
     params.subtitles = input.subtitles;
   } else if (params.subtitles) {
-    const { track, otherTracks = [], mode, layout } = params.subtitles;
+    const { track, otherTracks = [], mode, layout, windows } = params.subtitles;
     const retainedBlobs = new Set<string>();
     for (const seg of segments) {
       if (seg.kind === "video") {
@@ -1240,12 +1626,14 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
       const { sourceBlob } = resolvedSubtitle(db, scope, source.run.work_id, { track: ref, mode });
       return retainedBlobs.has(sourceBlob);
     });
-    if (first) {
+    const clampedWindows = windows ? clampSubtitleWindowsToDuration(windows, duration) : undefined;
+    if (first && (!windows || clampedWindows)) {
       params.subtitles = {
         track: first,
         mode,
         ...(others.length ? { otherTracks: others as [RevisionRef, ...RevisionRef[]] } : {}),
         ...(layout ? { layout } : {}),
+        ...(clampedWindows ? { windows: clampedWindows } : {}),
       };
     } else {
       delete params.subtitles;
@@ -1262,6 +1650,36 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     const clamped = clampDataCardsToDuration(params.dataCards, duration);
     if (clamped) params.dataCards = clamped;
     else delete params.dataCards;
+  }
+
+  // 画面贴片处理：支持替换、null 清空或默认继承（重映射保留的图片贴片槽位）。
+  if (input.visualPatches === null) {
+    delete params.visualPatches;
+  } else if (input.visualPatches !== undefined) {
+    params.visualPatches = compileEditVisualPatches(
+      input.visualPatches,
+      duration,
+      ref => addMediaRevision(ref, ["image"]).inputSlot,
+      params.width !== undefined && params.height !== undefined ? { width: params.width, height: params.height } : undefined,
+    );
+  } else if (params.visualPatches) {
+    const clampedPatches = clampVisualPatchesToDuration(params.visualPatches, duration);
+    if (clampedPatches) {
+      params.visualPatches = clampedPatches.map(patch =>
+        patch.kind === "image_patch" && typeof patch.inputSlot === "number"
+          ? { ...patch, inputSlot: reuseOldSlot(patch.inputSlot, "image") }
+          : patch,
+      ) as MixedConcatVisualPatches;
+    } else {
+      delete params.visualPatches;
+    }
+  }
+
+  // 音轨保护策略处理：支持显式覆盖或 null 清空。
+  if (input.audioProtection === null) {
+    delete params.audioProtection;
+  } else if (input.audioProtection !== undefined) {
+    params.audioProtection = input.audioProtection;
   }
 
   if (nextInputs.length > 24) {

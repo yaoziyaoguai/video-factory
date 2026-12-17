@@ -5,7 +5,7 @@ import type {
   StandaloneArtifactConfirmation, AdoptPreviewConfirmation, ArtifactHead,
   ToolStartWork, ToolPublishProject, ToolRenderProject, CodeProjectParameters, RenderParameters,
   ProjectRenderRequestOperation, LocalRenderOperation,
-  LocalCreationSpec, LibrarySelection, LibraryRunInputSource, LibraryMaterial, Run, Proposal,
+  LocalCreationSpec, LibrarySelection, LibraryRunInputSource, LibraryMaterial, Run, Proposal, ToolEditVideo,
 } from "../../../apps/studio/src/shared/agent/generated/contracts.js";
 
 export const requestPrompts = {
@@ -288,3 +288,36 @@ export const reuseLibraryAsset = {
 // @ts-expect-error 独立素材选择缺少精确 ref 坐标不合法。
 const incompleteLibraryAssetSelection: LibrarySelection = { kind: "library_asset", sourceVideo: { artifactId: "video_1", revisionId: "video_v1" } };
 void incompleteLibraryAssetSelection;
+
+export const retimedPatchedEdit = {
+  action: "patch",
+  workId: "work_1",
+  sourceVideo: { artifactId: "video_1", revisionId: "video_v1" },
+  segmentTransforms: [
+    {
+      startMs: 0,
+      endMs: 3000,
+      flipHorizontal: true,
+      timeAnchors: [
+        { sourceMs: 0, targetMs: 0 },
+        { sourceMs: 1400, targetMs: 1500 },
+        { sourceMs: 3000, targetMs: 3000 },
+      ],
+    },
+  ],
+  visualPatches: [
+    {
+      kind: "blur_mask",
+      startMs: 0,
+      endMs: 3000,
+      keyframes: [{ timeMs: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.1 }],
+      blurStrength: 12,
+      feather: 0.2,
+    },
+  ],
+  audioProtection: "copy_if_compatible",
+} satisfies ToolEditVideo;
+
+// @ts-expect-error 图片贴片只能引用本会话 RevisionRef，不能传裸路径。
+const illegalImagePatchPath: ToolEditVideo = { ...retimedPatchedEdit, visualPatches: [{ kind: "image_patch", startMs: 0, endMs: 1000, keyframes: [{ timeMs: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.1 }], path: "/tmp/x.png" }] };
+void illegalImagePatchPath;

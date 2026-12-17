@@ -22,7 +22,8 @@ import {
   type RequestRow,
 } from "../conversation-store.js";
 import { AgentToolError } from "../errors.js";
-import type { RunRow } from "../production-store.js";
+import { parseFinishingQcReceipt } from "../finishing-qc.js";
+import { attemptOutput, attemptsFor, type RunRow } from "../production-store.js";
 import { canonicalJson, newAgentId, type AgentClock } from "../util.js";
 import {
   detectFullFilmDelegation,
@@ -162,8 +163,10 @@ function collectAllowedWorkAssets(
       SELECT r.id, json_extract(r.content_json, '$.blobId') AS blob_id
       FROM artifact_revisions r
       JOIN artifacts a ON a.id = r.artifact_id
+      LEFT JOIN production_blobs b ON b.id = json_extract(r.content_json, '$.blobId') AND b.owner_id = a.owner_id
       WHERE a.id = ? AND r.id = ? AND a.owner_id = ? AND a.conversation_id = ?
         AND (a.work_id IS NULL OR a.work_id = ?)
+        AND (json_extract(r.content_json, '$.blobId') IS NULL OR (b.id IS NOT NULL AND b.purged_at IS NULL))
     `).get(artifactId, revisionId, ownerId, conversationId, workId) as { id: string; blob_id: string | null } | undefined;
     if (!row) return;
     revisionIds.add(row.id);
@@ -172,7 +175,7 @@ function collectAllowedWorkAssets(
   const addBlob = (blobId: string) => {
     const row = stmt(db, `
       SELECT id FROM production_blobs
-      WHERE id = ? AND owner_id = ? AND conversation_id = ?
+      WHERE id = ? AND owner_id = ? AND conversation_id = ? AND purged_at IS NULL
     `).get(blobId, ownerId, conversationId) as { id: string } | undefined;
     if (row) blobIds.add(row.id);
   };
@@ -200,15 +203,38 @@ function collectAllowedWorkAssets(
     FROM work_review_confirmations
     WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
       AND json_extract(subject_json, '$.kind') = 'artifact_revision'
+    UNION ALL
+    SELECT json_extract(subject_json, '$.artifactId') AS artifact_id,
+      json_extract(subject_json, '$.revisionId') AS revision_id
+    FROM work_stage_confirmations
+    WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
+      AND json_extract(subject_json, '$.artifactId') IS NOT NULL
+      AND json_extract(subject_json, '$.revisionId') IS NOT NULL
     LIMIT 64
-  `).all(ownerId, conversationId, workId) as { artifact_id: string | null; revision_id: string | null }[];
+  `).all(ownerId, conversationId, workId, ownerId, conversationId, workId) as { artifact_id: string | null; revision_id: string | null }[];
   for (const row of confirmed) {
     if (row.artifact_id && row.revision_id) addRevision(row.artifact_id, row.revision_id);
   }
+  // 同一作品此前经用户明确授权的非 Flow 成功制作产出（排除未认可私有 delivered 草稿，且不扩大跨 run Flow 原片权限）。
+  const priorAuthorizedNonFlow = stmt(db, `
+    SELECT ar.artifact_id, o.output_revision_id AS revision_id
+    FROM production_runs r
+    JOIN authorizations auth ON auth.run_id = r.id
+    JOIN production_operations o ON o.run_id = r.id
+    JOIN artifact_revisions ar ON ar.id = o.output_revision_id
+    WHERE r.owner_id = ? AND r.conversation_id = ? AND r.work_id = ?
+      AND o.state = 'succeeded' AND o.output_revision_id IS NOT NULL
+      AND ar.origin_kind = 'production_output'
+      AND COALESCE(json_extract(o.spec_json, '$.model.providerId'), '') <> 'flow-browser'
+    ORDER BY r.created_seq DESC, o.rowid DESC
+    LIMIT 32
+  `).all(ownerId, conversationId, workId) as { artifact_id: string; revision_id: string }[];
+  for (const row of priorAuthorizedNonFlow) addRevision(row.artifact_id, row.revision_id);
   const imported = stmt(db, `
     SELECT DISTINCT c.imported_blob_id AS blob_id
     FROM material_candidates c
     JOIN material_search_batches b ON b.id = c.batch_id
+    JOIN production_blobs pb ON pb.id = c.imported_blob_id AND pb.owner_id = c.owner_id AND pb.purged_at IS NULL
     WHERE c.owner_id = ? AND c.conversation_id = ? AND c.imported_blob_id IS NOT NULL
       AND b.work_id = ?
     LIMIT 64
@@ -609,9 +635,50 @@ export interface EnqueuedContinuation {
   requestId: string;
 }
 
+/** 统计批次运行中实际保留的成功产出、失败与未提交项，以及质量检查警告，用于部分失败/质量异常的受控恢复。 */
+function inspectRunRecoveryFacts(db: AgentDatabase, runId: string, ownerId: string): {
+  succeededCount: number;
+  failedCount: number;
+  unsubmittedCount: number;
+  hasUnknownAttempt: boolean;
+  qcWarningCount: number;
+} {
+  const ops = stmt(db, `
+    SELECT o.id, o.state, o.output_blob_id, b.purged_at
+    FROM production_operations o
+    LEFT JOIN production_blobs b ON b.id = o.output_blob_id AND b.owner_id = ?
+    WHERE o.run_id = ?
+  `).all(ownerId, runId) as Array<{ id: string; state: string; output_blob_id: string | null; purged_at: string | null }>;
+  const attempts = attemptsFor(db, runId);
+  const hasUnknownAttempt = attempts.some(a => a.state === "unknown");
+  let succeededCount = 0;
+  let failedCount = 0;
+  let unsubmittedCount = 0;
+  let qcWarningCount = 0;
+  for (const op of ops) {
+    const opAttempts = attempts.filter(a => a.operation_id === op.id);
+    if (op.state === "succeeded" && op.output_blob_id && op.purged_at === null) {
+      succeededCount += 1;
+      const latest = opAttempts.at(-1);
+      const receipt = latest ? attemptOutput(db, latest.id) : undefined;
+      const qc = receipt?.detail ? parseFinishingQcReceipt(receipt.detail) : null;
+      if (qc?.warnings?.length) qcWarningCount += qc.warnings.length;
+    } else if (op.state === "failed") {
+      failedCount += 1;
+    } else if (op.state === "cancelled" || op.state === "pending") {
+      const submitted = opAttempts.some(a => a.phase !== "prepared");
+      if (!submitted) unsubmittedCount += 1;
+      else failedCount += 1;
+    }
+  }
+  return { succeededCount, failedCount, unsubmittedCount, hasUnknownAttempt, qcWarningCount };
+}
+
 /**
  * 在 ProductionWorker.refresh 将运行提交到终态的同一 SQLite 事务内调用（也可由重启恢复幂等调用）。
- * - 非 succeeded：取消待接续。
+ * - cancelled：始终取消待接续（尊重用户停止）。
+ * - failed：若存在已保留成功产出或本委托原范围内预先授权的可用素材（且无 unknown 未决尝试），
+ *   唤醒单次受控恢复接续回合（仅用已有素材续剪或向用户返回可操作下一步，绝不悄悄重发或填空白）；否则取消待接续。
  * - succeeded：复核全部安全与边界条件后，原子写入 system_notice + 排队请求，状态 CAS 推进到 enqueued。
  */
 export function enqueueContinuationOnRunTerminal(
@@ -621,8 +688,12 @@ export function enqueueContinuationOnRunTerminal(
   outputRevisions: readonly RevisionRef[],
 ): EnqueuedContinuation | null {
   if (!hasContinuationTable(db)) return null;
-  if (run.state !== "succeeded") {
-    cancelContinuationForRun(db, now, run.id, run.state === "cancelled" ? "run_cancelled" : "run_failed");
+  if (run.state === "cancelled") {
+    cancelContinuationForRun(db, now, run.id, "run_cancelled");
+    return null;
+  }
+  if (run.state !== "succeeded" && run.state !== "failed") {
+    cancelContinuationForRun(db, now, run.id, "run_failed");
     return null;
   }
   const cont = stmt(db, `
@@ -646,6 +717,20 @@ export function enqueueContinuationOnRunTerminal(
   if (cont.owner_id !== run.owner_id || cont.conversation_id !== run.conversation_id || cont.work_id !== run.work_id) {
     return failGuard("scope_mismatch");
   }
+
+  const recoveryFacts = inspectRunRecoveryFacts(db, run.id, cont.owner_id);
+  const isPartialFailureRecovery = run.state === "failed";
+  if (isPartialFailureRecovery) {
+    if (recoveryFacts.hasUnknownAttempt) {
+      return failGuard("run_has_unknown_attempt");
+    }
+    const existingAllowed = readContinuationAllowedAssets(db, cont);
+    const hasPreAuthorizedMedia = existingAllowed.revisions.some(r => Boolean(r.blobId)) || existingAllowed.blobs.length > 0;
+    if (recoveryFacts.succeededCount === 0 && !hasPreAuthorizedMedia) {
+      return failGuard("run_failed");
+    }
+  }
+
   const conv = getConversation(db, cont.owner_id, cont.conversation_id);
   if (!conv || conv.archived_at) return failGuard("conversation_archived");
 
@@ -676,19 +761,33 @@ export function enqueueContinuationOnRunTerminal(
   const superseded = supersedingReasonAfter(db, cont);
   if (superseded) return failGuard(superseded);
 
-  const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
   const requestId = newAgentId("req");
   const noticeMessageId = newAgentId("msg");
-  const noticeText = `“${run.title}”原片已取回，正在自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`;
+  const noticeText = isPartialFailureRecovery
+    ? `“${run.title}”部分未完成（已保留 ${recoveryFacts.succeededCount} 项产出，${recoveryFacts.failedCount} 项失败，${recoveryFacts.unsubmittedCount} 项未提交）；正在按原委托核对已有素材与预先授权候选，不再重发付费生成，也不用空白画面填补。`
+    : `“${run.title}”原片已取回，正在自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`;
   // 直接读真实原消息全文，确保尾部强约束不被截断。
   const originalRequestText = sourceMessage.text;
-  const promptText = [
-    `[frame-system-continuation] 原片获授权完成后由系统发起的受控续剪（非用户新发言，不代表新的付费、隐私或内容认可）。`,
-    `绑定作品 workId=${cont.work_id}，触发运行 runId=${run.id}，原提案 proposalId=${cont.proposal_id}，原委托消息 sourceMessageId=${cont.source_message_id}。`,
-    `原委托全文：${originalRequestText}`,
-    `请先调用 read_run(runId="${run.id}")（必要时配合 read_proposal / read_work）核对已产出的真实媒体与准确时长，仅使用本次运行产出与本委托冻结的合法素材，调用免费本地 render_project 或 edit_video(action="direct") 完成混剪并简短交付。`,
-    `若原委托涉及需用户单独确认的配音/字幕或正式审阅认可，绝不伪造确认或丢弃要求：保留已就绪素材并向用户给出清晰可恢复的下一步。严禁调用 prepare_production、换源、新增费用、confirm_review、edit_video(patch/suggest) 或跨作品操作。`,
-  ].join("\n");
+  const promptText = isPartialFailureRecovery
+    ? [
+        `[frame-system-continuation] 批次运行部分失败/拒单后的受控恢复接续（非用户新发言，不代表新的付费、隐私或内容认可）。`,
+        `绑定作品 workId=${cont.work_id}，触发运行 runId=${run.id}（state=failed，已保留 ${recoveryFacts.succeededCount} 项成功产出，${recoveryFacts.failedCount} 项失败，${recoveryFacts.unsubmittedCount} 项未提交），原提案 proposalId=${cont.proposal_id}，原委托消息 sourceMessageId=${cont.source_message_id}。`,
+        `原委托全文：${originalRequestText}`,
+        `请先调用 read_run(runId="${run.id}") 核对 continuity.preservedOutputs、continuity.replaceableGaps（含失败/未提交原因与 sameWorkAlternatives）和本次允许清单 allowedAssets：`,
+        `1) 严禁悄悄重发付费生成、严禁调 prepare_production/换源/跨作品，严禁用黑屏或空白画面填补缺口。`,
+        `2) 若原范围内已保留原片与预先授权候选足以如实完成当前剪辑目标，可仅用允许清单内素材调用免费本地 render_project 或 edit_video(action="direct") 完成续剪，并向用户清楚说明采用了哪些已有素材、哪些镜头失败/未提交。`,
+        `3) 若现有已授权素材不足以如实补齐缺口，不要硬凑空洞成片，直接向用户汇报已保留的原片、失败/未提交原因、现有候选替代方案及可操作的下一步等待用户确认。`,
+      ].join("\n")
+    : [
+        `[frame-system-continuation] 原片获授权完成后由系统发起的受控续剪（非用户新发言，不代表新的付费、隐私或内容认可）。`,
+        `绑定作品 workId=${cont.work_id}，触发运行 runId=${run.id}，原提案 proposalId=${cont.proposal_id}，原委托消息 sourceMessageId=${cont.source_message_id}。`,
+        `原委托全文：${originalRequestText}`,
+        `请先调用 read_run(runId="${run.id}")（必要时配合 read_proposal / read_work）核对已产出的真实媒体、准确时长与 continuity.qualityWarnings，仅使用本次运行产出与本委托冻结的合法素材，调用免费本地 render_project 或 edit_video(action="direct") 完成混剪并简短交付。`,
+        ...(recoveryFacts.qcWarningCount > 0
+          ? [`注意：本次运行存在 ${recoveryFacts.qcWarningCount} 条质量提醒（见 continuity.qualityWarnings），须如实评估并在交付或下一步建议中明确告知用户，严禁隐瞒质量问题、悄悄重发或用空白填补。`]
+          : []),
+        `若原委托涉及需用户单独确认的配音/字幕或正式审阅认可，绝不伪造确认或丢弃要求：保留已就绪素材并向用户给出清晰可恢复的下一步。严禁调用 prepare_production、换源、新增费用、confirm_review、edit_video(patch/suggest) 或跨作品操作。`,
+      ].join("\n");
 
   // 严格使用 system_notice 作为触发消息，绝不插入 role='user' 的伪造发言。
   insertMessage(db, now, {
@@ -763,18 +862,18 @@ export function reconcileDirectorContinuations(db: AgentDatabase, clock: AgentCl
     for (const cont of waiting) {
       const run = stmt(db, "SELECT * FROM production_runs WHERE id = ?").get(cont.run_id!) as RunRow | undefined;
       if (!run) continue;
-      if (run.state === "succeeded") {
+      if (run.state === "succeeded" || run.state === "failed") {
         const outputs = stmt(db, `
           SELECT r.artifact_id AS artifactId, r.id AS revisionId
           FROM production_operations o
           JOIN artifact_revisions r ON r.id = o.output_revision_id
-          WHERE o.run_id = ?
+          WHERE o.run_id = ? AND o.state = 'succeeded'
           ORDER BY o.rowid ASC
         `).all(run.id) as RevisionRef[];
         const enqueued = enqueueContinuationOnRunTerminal(db, now, run, outputs);
         if (enqueued) toKick.add(enqueued.conversationId);
-      } else if (run.state === "failed" || run.state === "cancelled") {
-        cancelContinuationForRun(db, now, run.id, run.state === "cancelled" ? "run_cancelled" : "run_failed");
+      } else if (run.state === "cancelled") {
+        cancelContinuationForRun(db, now, run.id, "run_cancelled");
       }
     }
 
@@ -955,7 +1054,7 @@ function resolveContinuationAllowSet(
     const runOutputs = stmt(db, `
       SELECT output_revision_id, output_blob_id
       FROM production_operations
-      WHERE run_id = ?
+      WHERE run_id = ? AND state = 'succeeded'
     `).all(runId) as { output_revision_id: string | null; output_blob_id: string | null }[];
     for (const out of runOutputs) {
       if (out.output_revision_id) allowedRevisions.add(out.output_revision_id);
@@ -1014,13 +1113,36 @@ export function readContinuationAllowedAssets(
   }
   const blobs: ContinuationAllowedBlobAsset[] = [];
   if (allowedBlobs.size > 0) {
+    // 仅允许同会话活体 blob，或经本会话允许清单中 library_import 修订显式链接的同账号活体 blob。
     const blobRows = stmt(db, `
-      SELECT id, digest, mime_type, duration_ms
-      FROM production_blobs
-      WHERE id IN (SELECT value FROM json_each(?))
-        AND owner_id = ? AND conversation_id = ?
-      ORDER BY rowid ASC
-    `).all(JSON.stringify([...allowedBlobs]), cont.owner_id, cont.conversation_id) as {
+      SELECT b.id, b.digest, b.mime_type, b.duration_ms
+      FROM production_blobs b
+      WHERE b.id IN (SELECT value FROM json_each(?))
+        AND b.owner_id = ?
+        AND b.purged_at IS NULL
+        AND (
+          b.conversation_id = ?
+          OR EXISTS (
+            SELECT 1 FROM revision_blob_links l
+            JOIN artifact_revisions r ON r.id = l.revision_id
+            JOIN artifacts a ON a.id = r.artifact_id
+            WHERE l.blob_id = b.id
+              AND r.origin_kind = 'library_import'
+              AND r.id IN (SELECT value FROM json_each(?))
+              AND a.owner_id = ? AND a.conversation_id = ?
+              AND (a.work_id IS NULL OR a.work_id = ?)
+          )
+        )
+      ORDER BY b.rowid ASC
+    `).all(
+      JSON.stringify([...allowedBlobs]),
+      cont.owner_id,
+      cont.conversation_id,
+      JSON.stringify([...allowedRevisions]),
+      cont.owner_id,
+      cont.conversation_id,
+      cont.work_id,
+    ) as {
       id: string;
       digest: string;
       mime_type: string;
@@ -1222,10 +1344,29 @@ export function assertContinuationToolAllowed(
 
     for (const blobId of options.inputBlobIds ?? []) {
       const blobRow = stmt(db, `
-        SELECT owner_id, conversation_id FROM production_blobs WHERE id = ?
-      `).get(blobId) as { owner_id: string; conversation_id: string } | undefined;
-      if (!blobRow || blobRow.owner_id !== cont.owner_id || blobRow.conversation_id !== cont.conversation_id) {
-        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能引用他人或其他会话的媒体文件。");
+        SELECT owner_id, conversation_id, purged_at FROM production_blobs WHERE id = ?
+      `).get(blobId) as { owner_id: string; conversation_id: string; purged_at: string | null } | undefined;
+      if (!blobRow || blobRow.owner_id !== cont.owner_id || blobRow.purged_at !== null) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能引用他人、已清理或不存在的媒体文件。");
+      }
+      if (blobRow.conversation_id !== cont.conversation_id) {
+        // 跨会话同账号 blob 仅允许经由本次允许清单内的 library_import 修订合法引入；裸跨会话 blob 仍严格拦截。
+        const viaAllowedImport = allowedRevisions.size > 0 && Boolean(
+          stmt(db, `
+            SELECT 1 FROM revision_blob_links l
+            JOIN artifact_revisions r ON r.id = l.revision_id
+            JOIN artifacts a ON a.id = r.artifact_id
+            WHERE l.blob_id = ?
+              AND r.origin_kind = 'library_import'
+              AND r.id IN (SELECT value FROM json_each(?))
+              AND a.owner_id = ? AND a.conversation_id = ?
+              AND (a.work_id IS NULL OR a.work_id = ?)
+            LIMIT 1
+          `).get(blobId, JSON.stringify([...allowedRevisions]), cont.owner_id, cont.conversation_id, cont.work_id),
+        );
+        if (!viaAllowedImport) {
+          throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续不能引用他人或其他会话的媒体文件。");
+        }
       }
       const crossWorkBlob = stmt(db, `
         SELECT r.work_id FROM production_operations o
@@ -1279,8 +1420,12 @@ export function isFlowRunAuthorizedByContinuation(
   if (!sourceMessage || sourceMessage.role !== "user" || !detectFullFilmDelegation(sourceMessage.text).delegated) {
     return false;
   }
-  // 涉及的每一条 Flow 原片运行都必须精确等于本次接续绑定的已获授权 run，且同属绑定作品。
-  return flowRuns.every(run => run.id === cont.run_id && run.work_id === cont.work_id);
+  // 涉及的每一条 Flow 原片运行都必须精确等于本次接续绑定的已获授权 run，且同属绑定作品（允许部分失败批次中保留的已成功原片）。
+  return flowRuns.every(run =>
+    run.id === cont.run_id
+    && run.work_id === cont.work_id
+    && (run.state === "succeeded" || run.state === "failed"),
+  );
 }
 
 /** 仅用于测试或诊断读取某提案的接续记录。 */

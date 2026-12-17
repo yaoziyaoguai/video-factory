@@ -4283,4 +4283,349 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     assert.equal(fourKRun.state, "failed");
     assert.match(fourKRun.issue?.message ?? "", /3840×2160|尺寸/);
   });
+
+  it("长期未变化远端 Flow unknown 按有界退避释锁，不抢占新镜且不拖慢正常任务、取消、重登与非 Flow 恢复", async t => {
+    let nowMs = Date.parse("2026-12-03T14:00:00.000Z");
+    const clock = () => new Date(nowMs).toISOString();
+    const stepMs = (deltaMs: number) => { nowMs += deltaMs; };
+
+    const { runtime, flowClient, ownerId, conversationId, spec } = await offlineVideo(t, clock);
+    const baseOp = spec.operations[0]!;
+    assert.equal(baseOp.kind, "video");
+    baseOp.parameters.durationSeconds = 15;
+    const clip = await longClip("1920x1080");
+
+    const flowQueryTimes = new Map<string, number[]>();
+    const flowCreateOrder: string[] = [];
+    const flowCancelIds: string[] = [];
+    const runStateByAttempt = new Map<string, "unknown" | "auth_required" | "submitted" | "succeeded">();
+    let quoteSeq = 0;
+
+    flowClient.quote = async req => ({
+      channel: req.channel,
+      quoteId: `qt-backoff-${++quoteSeq}`,
+      credits: 24,
+      maxCredits: 24,
+      unit: "flow_video_credits",
+      outputCount: 1,
+      inputDigest: flowQuoteInputDigest(req),
+    });
+    flowClient.createTask = async req => {
+      flowCreateOrder.push(req.attemptId);
+      const mode = runStateByAttempt.get("next-create") ?? "unknown";
+      runStateByAttempt.set(req.attemptId, mode);
+      if (mode === "succeeded") {
+        return {
+          attemptId: req.attemptId,
+          taskId: `tile-${req.attemptId}`,
+          channel: req.channel,
+          unit: req.unit,
+          state: "succeeded",
+          creditsQuoted: 24,
+          mediaSha256: clip.sha256,
+          contentType: "video/mp4",
+        };
+      }
+      return {
+        attemptId: req.attemptId,
+        ...(mode === "submitted" ? { taskId: `tile-${req.attemptId}` } : {}),
+        channel: req.channel,
+        unit: req.unit,
+        state: mode === "submitted" ? "submitted" : "unknown",
+        creditsQuoted: 24,
+        ...(mode === "auth_required" ? { code: "AUTH_REQUIRED" as const } : {}),
+      };
+    };
+    flowClient.getTask = async (attemptId, channel) => {
+      assert.equal(channel, "flow_video");
+      const list = flowQueryTimes.get(attemptId) ?? [];
+      list.push(nowMs);
+      flowQueryTimes.set(attemptId, list);
+      const mode = runStateByAttempt.get(attemptId) ?? "unknown";
+      if (mode === "succeeded") {
+        return {
+          attemptId,
+          taskId: `tile-${attemptId}`,
+          channel,
+          unit: "flow_video_credits",
+          state: "succeeded",
+          creditsQuoted: 24,
+          mediaSha256: clip.sha256,
+          contentType: "video/mp4",
+        };
+      }
+      if (mode === "submitted") {
+        return {
+          attemptId,
+          taskId: `tile-${attemptId}`,
+          channel,
+          unit: "flow_video_credits",
+          state: "submitted",
+          creditsQuoted: 24,
+        };
+      }
+      if (mode === "auth_required") {
+        return {
+          attemptId,
+          channel,
+          unit: "flow_video_credits",
+          state: "auth_required",
+          code: "AUTH_REQUIRED",
+          notSubmitted: false,
+        };
+      }
+      return {
+        attemptId,
+        channel,
+        unit: "flow_video_credits",
+        state: "unknown",
+        code: "MEDIA_UNAVAILABLE",
+      };
+    };
+    flowClient.cancelTask = async attemptId => {
+      flowCancelIds.push(attemptId);
+      return {
+        attemptId,
+        channel: "flow_video",
+        unit: "flow_video_credits",
+        state: "cancelled",
+        notSubmitted: false,
+      };
+    };
+    flowClient.downloadMedia = async () => clip;
+
+    const acceptShot = async (cmdSuffix: string, mode: "unknown" | "auth_required" | "submitted" | "succeeded") => {
+      const work = seedConfirmedWork(
+        runtime.database,
+        clock(),
+        { ownerId, conversationId },
+        `独立镜头 ${cmdSuffix}`,
+      );
+      assert.equal(work.content.kind, "artifact_revision");
+      const shotSpec = structuredClone(spec);
+      shotSpec.workId = work.workId;
+      shotSpec.reviewInputs = [work.reviewInput];
+      shotSpec.inputSources = [work.content];
+      shotSpec.operations[0]!.inputs = [work.content];
+      const { proposal } = await runtime.service.prepareProposal(ownerId, conversationId, {
+        commandId: `cmd-prep-${cmdSuffix}`,
+        spec: shotSpec,
+      });
+      runStateByAttempt.set("next-create", mode);
+      return runtime.service.acceptProposal(ownerId, proposal.id, {
+        commandId: `cmd-acc-${cmdSuffix}`,
+        proposalDigest: proposal.digest,
+      }).run;
+    };
+
+    // 1) 长期未变化 Flow unknown（auth_required）：前 2 次 query 立即，之后按 3s->6s->12s->20s 有界退避，绝不 1Hz 抢锁
+    const stuckRun = await acceptShot("stuck-auth", "auth_required");
+    await runtime.worker!.pollOnce(); // submit -> unknown
+    const stuckAttemptId = flowCreateOrder[0]!;
+    assert.equal(runtime.service.getRun(ownerId, stuckRun.id).state, "unknown");
+    const t0 = nowMs;
+    for (let sec = 1; sec <= 45; sec++) {
+      stepMs(1_000);
+      await runtime.worker!.pollOnce();
+    }
+    const queriedOffsetsSec = (flowQueryTimes.get(stuckAttemptId) ?? []).map(ts => Math.round((ts - t0) / 1000));
+    // sec=1 (streak1,0s), sec=2 (streak2,0s), sec=3 (streak3,+3s->6), sec=6 (streak4,+6s->12),
+    // sec=12 (streak5,+12s->24), sec=24 (streak6,+20s->44), sec=44 (streak7,+20s->64)
+    assert.deepEqual(queriedOffsetsSec, [1, 2, 3, 6, 12, 24, 44], "应按有界退避释锁而非 1Hz 45 次抢锁");
+    assert.equal(flowCreateOrder.length, 1, "unknown 期间严禁重复提交");
+
+    // 2) 新镜头 queued 在老 unknown 存在期间立即优先执行并完成，不被老 unknown 抢占
+    const freshRun = await acceptShot("fresh-shot", "succeeded");
+    stepMs(1_000);
+    await runtime.worker!.pollOnce();
+    assert.equal(runtime.service.getRun(ownerId, freshRun.id).state, "succeeded");
+
+    // 3) 正常 running（submitted）Flow 任务不受退避影响，每次 1Hz 轮询都立即跟进，且完成后收敛
+    const runningRun = await acceptShot("normal-running", "submitted");
+    stepMs(1_000);
+    await runtime.worker!.pollOnce(); // submit -> submitted(running)
+    const runningAttemptId = flowCreateOrder.at(-1)!;
+    assert.equal(runtime.service.getRun(ownerId, runningRun.id).state, "running");
+    for (let i = 0; i < 4; i++) {
+      stepMs(1_000);
+      await runtime.worker!.pollOnce();
+    }
+    assert.equal((flowQueryTimes.get(runningAttemptId) ?? []).length, 4, "正常 running 任务不得被退避拖慢");
+    runStateByAttempt.set(runningAttemptId, "succeeded");
+    stepMs(1_000);
+    await runtime.worker!.pollOnce();
+    assert.equal(runtime.service.getRun(ownerId, runningRun.id).state, "succeeded");
+
+    // 4) 用户重新登录后，原 stuckRun 在下一次到期轮询发现状态恢复（先变 submitted 再 succeeded），立即清空退避并收敛
+    const beforeReloginQueries = (flowQueryTimes.get(stuckAttemptId) ?? []).length;
+    runStateByAttempt.set(stuckAttemptId, "submitted");
+    stepMs(20_000); // 推进到下一次有界退避窗口（<=20s）
+    await runtime.worker!.pollOnce();
+    assert.equal(runtime.service.getRun(ownerId, stuckRun.id).state, "running");
+    assert.equal((flowQueryTimes.get(stuckAttemptId) ?? []).length, beforeReloginQueries + 1);
+    runStateByAttempt.set(stuckAttemptId, "succeeded");
+    stepMs(1_000); // 恢复后 1s 内即收敛，无残留退避
+    await runtime.worker!.pollOnce();
+    assert.equal(runtime.service.getRun(ownerId, stuckRun.id).state, "succeeded");
+
+    // 5) 退避中的 Flow unknown 收到用户 cancel_requested 时，0 延迟立即清除退避执行 query+cancel
+    const cancelTarget = await acceptShot("cancel-while-backed-off", "unknown");
+    await runtime.worker!.pollOnce(); // submit -> unknown
+    const cancelAttemptId = flowCreateOrder.at(-1)!;
+    for (let i = 0; i < 4; i++) {
+      stepMs(1_000);
+      await runtime.worker!.pollOnce();
+    }
+    const queriesBeforeCancel = (flowQueryTimes.get(cancelAttemptId) ?? []).length;
+    // 此时处于 3s 退避窗内，推进 1s 不触发普通轮询
+    stepMs(1_000);
+    await runtime.worker!.pollOnce();
+    assert.equal((flowQueryTimes.get(cancelAttemptId) ?? []).length, queriesBeforeCancel);
+    // 发起 cancelRun：无需等待退避到期，下一次 pollOnce 立即响应
+    const curRun = runtime.service.getRun(ownerId, cancelTarget.id);
+    runtime.service.cancelRun(ownerId, cancelTarget.id, {
+      commandId: "cmd-cancel-backed-off",
+      expectedRevision: curRun.revision,
+    });
+    await runtime.worker!.pollOnce();
+    assert.equal(runtime.service.getRun(ownerId, cancelTarget.id).state, "cancelled");
+    assert.deepEqual(flowCancelIds, [cancelAttemptId]);
+
+    // 6) 两个到期可查的旧 Flow unknown 与 1 个新 queued 并存时，新 queued 排在最先拿到并发槽位
+    const oldU1 = await acceptShot("old-unk-1", "unknown");
+    await runtime.worker!.pollOnce();
+    const oldU2 = await acceptShot("old-unk-2", "unknown");
+    await runtime.worker!.pollOnce();
+    assert.equal(runtime.service.getRun(ownerId, oldU1.id).state, "unknown");
+    assert.equal(runtime.service.getRun(ownerId, oldU2.id).state, "unknown");
+    const prioNew = await acceptShot("prio-queued", "succeeded");
+    stepMs(1_000);
+    await runtime.worker!.pollOnce();
+    assert.equal(runtime.service.getRun(ownerId, prioNew.id).state, "succeeded", "新 queued 任务不得被 2 个老 unknown 挤占并发槽");
+
+    // 7) 退避期间写入未应用 ledger_observations（applied=0）时立即唤醒消费，不等待退避到期
+    for (let i = 0; i < 4; i++) {
+      stepMs(1_000);
+      await runtime.worker!.pollOnce();
+    }
+    const u1Attempt = runtime.database.prepare("SELECT id FROM production_attempts WHERE run_id=? ORDER BY ordinal DESC LIMIT 1")
+      .pluck().get(oldU1.id) as string;
+    const u1QueriesBeforeObs = (flowQueryTimes.get(u1Attempt) ?? []).length;
+    stepMs(1_000);
+    await runtime.worker!.pollOnce();
+    assert.equal((flowQueryTimes.get(u1Attempt) ?? []).length, u1QueriesBeforeObs, "退避窗内普通 pollOnce 不外呼");
+    runStateByAttempt.set(u1Attempt, "submitted");
+    runtime.database.prepare(
+      "INSERT INTO ledger_observations (attempt_id, digest, observation_json, applied) VALUES (?, ?, ?, 0)",
+    ).run(
+      u1Attempt,
+      "obs-unapplied-wake-digest",
+      JSON.stringify({
+        observationId: "obs-unapplied-wake",
+        attemptId: u1Attempt,
+        state: "running",
+        providerTaskId: `tile-${u1Attempt}`,
+        blob: null,
+        observedAt: clock(),
+        message: "迟到观测已到达",
+        billing: null,
+      }),
+    );
+    await runtime.worker!.pollOnce();
+    assert.equal(runtime.service.getRun(ownerId, oldU1.id).state, "running", "未应用观测应绕过退避立即生效");
+
+    // 8) 非 Flow（ark）unknown 任务不受 Flow 退避影响，每次 pollOnce 都立即查询
+    const nonFlowQueries: number[] = [];
+    const nonFlowDir = await mkdtemp(path.join(tmpdir(), "frame-nonflow-backoff-"));
+    t.after(() => rm(nonFlowDir, { recursive: true, force: true }));
+    const { runtime: arkRuntime } = await createFlowRuntime({
+      dataDir: nonFlowDir,
+      clock,
+      socketPath: null,
+      includeArk: true,
+    });
+    t.after(() => arkRuntime.close());
+    const arkPort = {
+      queryRequiresProviderTaskId: false,
+      reconcileTerminalBilling: true,
+      async submit(input: { attemptId: string }) {
+        return {
+          observationId: `obs-ark-sub-${nonFlowQueries.length}`,
+          attemptId: input.attemptId,
+          state: "unknown" as const,
+          providerTaskId: "ark-task-1",
+          blob: null,
+          observedAt: clock(),
+          message: "ark unknown",
+          billing: null,
+        };
+      },
+      async query(query: { attemptId: string }) {
+        nonFlowQueries.push(nowMs);
+        return {
+          observationId: `obs-ark-q-${nonFlowQueries.length}`,
+          attemptId: query.attemptId,
+          state: "unknown" as const,
+          providerTaskId: "ark-task-1",
+          blob: null,
+          observedAt: clock(),
+          message: "ark unknown",
+          billing: null,
+        };
+      },
+      async cancel(query: { attemptId: string }) {
+        return {
+          observationId: `obs-ark-c-${nonFlowQueries.length}`,
+          attemptId: query.attemptId,
+          state: "cancelled" as const,
+          providerTaskId: "ark-task-1",
+          blob: null,
+          observedAt: clock(),
+          message: null,
+          billing: null,
+        };
+      },
+    };
+    const arkConv = arkRuntime.service.createConversation(ownerId, { commandId: "cmd-ark-conv", title: "ark" }).conversation.id;
+    const arkWork = seedConfirmedWork(arkRuntime.database, clock(), { ownerId, conversationId: arkConv });
+    assert.equal(arkWork.content.kind, "artifact_revision");
+    const arkBinding = connectedMediaPool(arkRuntime.database, await localRenderAvailability())
+      .models.find(m => m.binding.providerId === "ark" && m.kind === "video")!.binding;
+    const { proposal: arkProp } = await arkRuntime.service.prepareProposal(ownerId, arkConv, {
+      commandId: "cmd-ark-prep",
+      spec: {
+        workId: arkWork.workId,
+        title: "ark unknown 回归",
+        purpose: "production",
+        scope: "非 Flow 不受退避",
+        reviewInputs: [arkWork.reviewInput],
+        inputSources: [arkWork.content],
+        outputTarget: finalVideoTarget(),
+        maxSpend: { currency: "CNY", amountMinor: 5000 },
+        operations: [{
+          operationId: "op-ark-video",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [arkWork.content],
+          maxCreateAttempts: 1,
+          model: arkBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+        }],
+        finalOutput: { operationId: "op-ark-video", outputSlot: "video" },
+      },
+    });
+    arkRuntime.service.acceptProposal(ownerId, arkProp.id, {
+      commandId: "cmd-ark-acc",
+      proposalDigest: arkProp.digest,
+    });
+    const arkWorker = new ProductionWorker(arkRuntime.database, clock, new EventHub(), arkRuntime.production!.blobs, arkPort as never);
+    t.after(() => arkWorker.close());
+    await arkWorker.pollOnce(); // submit -> unknown
+    for (let i = 0; i < 5; i++) {
+      stepMs(1_000);
+      await arkWorker.pollOnce();
+    }
+    assert.equal(nonFlowQueries.length, 5, "非 Flow provider 的 unknown 不得进入 Flow 退避");
+  });
 });

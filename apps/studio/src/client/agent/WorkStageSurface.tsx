@@ -1,5 +1,5 @@
 import "./review-workspace.css";
-import { lazy, Suspense, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, type ReactNode } from "react";
 import { Film, MessageSquare, Pencil } from "lucide-react";
 import { motion } from "motion/react";
 import type {
@@ -169,10 +169,33 @@ export function WorkStageSurface({
   const openDeliveryFacts = openRevision
     ? describeDeliveryFacts(openRevision, { run: openRun, proposal: openProposal, revisions: revisionCache })
     : null;
+  const standalonePausedRef = useRef(false);
+  const onPlaybackAnchorChangeRef = useRef(onPlaybackAnchorChange);
+  onPlaybackAnchorChangeRef.current = onPlaybackAnchorChange;
+  const standaloneKey = openArtifactHead && openRevision ? `${openArtifactHead.id}:${openRevision.revisionId}` : "";
+  const prevStandaloneKeyRef = useRef("");
+  useEffect(() => {
+    if (prevStandaloneKeyRef.current && prevStandaloneKeyRef.current !== standaloneKey) {
+      standalonePausedRef.current = false;
+      onPlaybackAnchorChangeRef.current?.(null);
+    }
+    prevStandaloneKeyRef.current = standaloneKey;
+  }, [standaloneKey]);
   const reportStandalonePlayback = (state: MediaPlaybackState) => {
     if (!onPlaybackAnchorChange || !openArtifactHead || !openRevision) return;
-    const explicitlyPaused = state.event === "pause" || (state.event === "seeked" && state.paused);
-    if (!explicitlyPaused) return;
+    const nextExplicitPaused = state.event === "pause"
+      ? true
+      : state.event === "play"
+        ? false
+        : state.event === "seeked" && state.paused
+          ? true
+          : standalonePausedRef.current;
+    standalonePausedRef.current = nextExplicitPaused;
+    if (state.event !== "pause" && state.event !== "play" && !(state.event === "seeked" && state.paused) && !nextExplicitPaused) {
+      return;
+    }
+    const media = openRevision.content.format === "media" ? openRevision.content : null;
+    const editableStandalone = !viewingOldRevision && !(unresolvedVideo && !original);
     onPlaybackAnchorChange({
       workId: openArtifactHead.workId,
       workTitle: openWork?.title ?? null,
@@ -181,11 +204,14 @@ export function WorkStageSurface({
       revisionNumber: openRevision.revisionNumber,
       label: original ?? openArtifactHead.title,
       role: "artifact",
+      runId: openRevision.runId ?? openRevision.creationBinding?.runId ?? null,
+      mediaDurationMs: media?.durationMs ?? null,
+      mediaKind: media?.mimeType.startsWith("video/") ? "video" : media?.mimeType.startsWith("audio/") ? "audio" : null,
       currentTimeSec: state.currentTime,
       durationSec: state.duration,
       paused: state.paused,
-      explicitlyPaused: true,
-      isCurrentDraft: !viewingOldRevision,
+      explicitlyPaused: nextExplicitPaused && state.paused,
+      isCurrentDraft: editableStandalone,
       updatedAt: Date.now(),
     });
   };

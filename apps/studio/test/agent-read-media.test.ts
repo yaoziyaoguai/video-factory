@@ -360,8 +360,7 @@ it("read_artifact 读帧门：区分时长/画幅比例与精确采样时刻，�
       ["请查看视频的第1秒、2", [1000]],
       ["看看镜头 1、2 秒画面", [2000]],
       ["看看第 2 帧画面", undefined],
-      ["看看 1 到 2 秒的画面", [1000, 2000]],
-      ["看看 00:01-00:02 画面", [1000, 2000]],
+      ["看看 2 到 1 秒的画面", [1000]],
       ["看看前2秒视频", undefined],
       ["检查最后1秒样片", undefined],
       ["看看第1秒左右画面", [1000]],
@@ -376,6 +375,24 @@ it("read_artifact 读帧门：区分时长/画幅比例与精确采样时刻，�
       const blocked = await callWithText(text, ref, times ? [...times] : undefined);
       assert.equal(blocked.isError, true, `${text} 应被读帧门拒绝`);
       assert.equal(imagesOf(blocked.parts).length, 0, `${text} 拒绝后不得外发图像`);
+    }
+
+    // 3b) 明确合法时间区间（由 P0 审片按范围自动抽帧需求取代旧区间禁止）：区间内指定帧与自动按范围抽帧允许，越界时刻仍拒绝。
+    for (const [text, okTimes, badTimes] of [
+      ["看看 1 到 2 秒的画面", [1000, 2000], [500, 2500]],
+      ["看看 00:01-00:02 画面", [1000, 2000], [500]],
+    ] as const) {
+      const explicitOk = await callWithText(text, ref, [...okTimes]);
+      assert.equal(explicitOk.isError, false, `${text} 区间内显式时刻应通过: ${describeParts(explicitOk)}`);
+      assert.equal(imagesOf(explicitOk.parts).length, okTimes.length, text);
+
+      const autoRangeOk = await callWithText(text, ref);
+      assert.equal(autoRangeOk.isError, false, `${text} 省略 frameTimesMs 应按授权区间自动抽代表帧: ${describeParts(autoRangeOk)}`);
+      assert.ok(imagesOf(autoRangeOk.parts).length >= 1 && imagesOf(autoRangeOk.parts).length <= 8, text);
+
+      const outOfRange = await callWithText(text, ref, [...badTimes]);
+      assert.equal(outOfRange.isError, true, `${text} 区间外越界时刻必须拒绝`);
+      assert.equal(imagesOf(outOfRange.parts).length, 0, `${text} 越界拒绝不得外发图像`);
     }
 
     // 4) 字幕边界：时长与比例及“只看字幕不要看画面”允许读字幕；全局不外发或带精确采样时刻的字幕请求仍保守拒绝。
@@ -406,7 +423,10 @@ it("read_artifact 读帧门：区分时长/画幅比例与精确采样时刻，�
       restricted: false, requested: true, allowedTimesMs: [], ambiguousTime: false,
     });
     assert.equal(assessMediaReadGate("看看这条视频，检查 9:16", "video").allowedTimesMs[0], 556_000);
-    assert.equal(assessMediaReadGate("看看 01:05-01:10 画面", "video").ambiguousTime, true);
+    const rangeGate = assessMediaReadGate("看看 01:05-01:10 画面", "video");
+    assert.equal(rangeGate.ambiguousTime, false);
+    assert.deepEqual(rangeGate.allowedRangesMs, [{ startMs: 65_000, endMs: 70_000 }]);
+    assert.equal(assessMediaReadGate("看看 01:10-01:05 画面", "video").ambiguousTime, true);
   } finally {
     await runtime.close();
     await rm(directory, { recursive: true, force: true });

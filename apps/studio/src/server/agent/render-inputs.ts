@@ -17,6 +17,7 @@ export function renderSlotRole(parameters: RenderInputParameters, slot: number):
     const direct = parameters.segments.find(segment => segment.inputSlot === slot);
     if (direct) return direct.kind;
     if (parameters.segments.some(segment => segment.kind === "video" && segment.pictureSource?.inputSlot === slot)) return "video";
+    if (parameters.visualPatches?.some(patch => patch.kind === "image_patch" && patch.inputSlot === slot)) return "image";
     return "none";
   }
   return "video";

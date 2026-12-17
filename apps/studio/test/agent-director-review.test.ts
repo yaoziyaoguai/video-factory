@@ -1,0 +1,1327 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type FauxResponseStep, type TranscriptContext } from "@earendil-works/pi-ai";
+import { createAgentRuntime, type AgentRuntime, type AgentRuntimeOptions } from "../src/server/agent/assembly.js";
+import { RealMediaGateway } from "../src/server/agent/ark-media.js";
+import { getArtifactRow, insertRevision, type QuoteCatalog } from "../src/server/agent/artifact-store.js";
+import { nextSeq } from "../src/server/agent/conversation-store.js";
+import { requireWork } from "../src/server/agent/creative-work.js";
+import { getContinuationForProposal } from "../src/server/agent/director/continuation.js";
+import type { ReviewMediaResult } from "../src/server/agent/director/media-review.js";
+import {
+  assessMediaReadIntent,
+  extractExplicitVersionNumbers,
+  forbidsExtraPaidProduction,
+  hasExplicitRevisionInstruction,
+  isTranscriptInspectionAuthorized,
+  isWatchOnlyInstruction,
+} from "../src/server/agent/director/review-intent.js";
+import { hasExplicitFlowEditInstruction } from "../src/server/agent/flow-edit-intent.js";
+import { LocalRenderPort } from "../src/server/agent/local-render.js";
+import {
+  FLOW_VIDEO_BASE_URL,
+  flowVideoBinding,
+  flowVideoCatalogEntry,
+  flowVideoProfile,
+  mixedRenderCatalogEntry,
+} from "../src/server/agent/media-config.js";
+import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
+import type { ProductionBlobs } from "../src/server/agent/production-blobs.js";
+import { consumeSubmitPermit } from "../src/server/agent/submit-permit.js";
+import { createSubtitle } from "../src/server/agent/subtitle-service.js";
+import { canonicalJson, digestOf, newAgentId } from "../src/server/agent/util.js";
+import type { MediaExecutionPort } from "../src/shared/agent/ports.js";
+import { finalVideoTarget, seedConfirmedWork } from "./helpers/creative-work-fixture.js";
+
+const runExec = promisify(execFile);
+const ownerId = "local-owner";
+const clock = () => "2026-12-17T00:00:00.000Z";
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+let seq = 0;
+const cmd = () => `dir-rev-${++seq}`;
+const asJsonArgs = <T,>(value: T): Record<string, never> => JSON.parse(JSON.stringify(value)) as Record<string, never>;
+
+const FAUX_TEXT_ENTRY = {
+  binding: {
+    providerId: FAUX_PROVIDER,
+    modelId: FAUX_TEXT_MODEL,
+    connectionId: "offline-fixture",
+    configurationRevisionId: "director-review-test",
+  },
+  name: "Faux 文本模型",
+  kind: "text" as const,
+  features: ["chat", "tools"],
+  availability: "configured" as const,
+  verificationNote: "离线 Faux 文本",
+  isDefault: true,
+};
+
+type ToolPart = { type: string; text?: string; data?: string; mimeType?: string };
+type CapturedToolResult = { isError: boolean; parts: ToolPart[] };
+
+function lastToolResult(ctx: TranscriptContext): CapturedToolResult {
+  const result = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+  return { isError: result.isError, parts: result.content as ToolPart[] };
+}
+
+function textsOf(parts: readonly ToolPart[]): string[] {
+  return parts.filter(p => p.type === "text").map(p => p.text ?? "");
+}
+
+function imagesOf(parts: readonly ToolPart[]): ToolPart[] {
+  return parts.filter(p => p.type === "image");
+}
+
+async function waitIdle(runtime: AgentRuntime, conversationId: string): Promise<void> {
+  for (let i = 0; i < 600; i++) {
+    const pending = runtime.database.prepare(
+      "SELECT COUNT(*) FROM requests WHERE conversation_id = ? AND state IN ('queued','running')",
+    ).pluck().get(conversationId) as number;
+    if (pending === 0) return;
+    await sleep(15);
+  }
+  throw new Error(`conversation ${conversationId} did not become idle`);
+}
+
+async function sendTurn(
+  runtime: AgentRuntime,
+  conversationId: string,
+  text: string,
+  steps: FauxResponseStep[],
+  extra: Record<string, unknown> = {},
+): Promise<string> {
+  runtime.host.faux!.setResponses(steps);
+  const sent = await runtime.service.sendMessage(ownerId, conversationId, {
+    commandId: cmd(),
+    text,
+    target: null,
+    skillId: null,
+    proposalRef: null,
+    mode: "new",
+    steerRequestId: null,
+    ...extra,
+  });
+  await waitIdle(runtime, conversationId);
+  const req = runtime.database.prepare("SELECT state FROM requests WHERE id = ?").get(sent.receipt.requestId) as { state: string };
+  assert.equal(req.state, "completed", `请求应完成: ${text}`);
+  return sent.receipt.requestId;
+}
+
+async function seedMediaArtifact(
+  runtime: AgentRuntime,
+  blobs: ProductionBlobs,
+  conversationId: string,
+  file: string,
+  mimeType: "video/mp4" | "audio/wav" | "audio/mpeg" | "image/png",
+  durationMs: number | null,
+  options: {
+    title?: string;
+    workId?: string | null;
+    secondFile?: string;
+    dub?: { text: string; boundaries: Array<{ text: string; offsetMs: number; durationMs: number }> };
+  } = {},
+): Promise<{ artifactId: string; revisionId: string; v2RevisionId?: string; blobId: string; digest: string }> {
+  const bytes = await readFile(file);
+  const blob = blobs.persist(ownerId, conversationId, bytes, mimeType, durationMs);
+  const content: Record<string, unknown> = {
+    format: "media",
+    blobId: blob.id,
+    mimeType,
+    durationMs,
+    ...(options.dub
+      ? {
+          dub: {
+            text: options.dub.text,
+            voice: "zh-CN-XiaoxiaoNeural",
+            rate: "+0%",
+            granularity: "word",
+            boundaries: options.dub.boundaries,
+          },
+        }
+      : {}),
+  };
+  const artifactId = newAgentId("art");
+  const revisionId = newAgentId("rev");
+  const now = clock();
+  const db = runtime.database;
+  const kind = mimeType.startsWith("video/") ? "video" : mimeType.startsWith("image/") ? "image" : "audio";
+  db.prepare(
+    `INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    artifactId,
+    conversationId,
+    ownerId,
+    options.title ?? "测试媒体",
+    kind,
+    options.workId ?? null,
+    revisionId,
+    1,
+    nextSeq(db, "artifacts", conversationId),
+    now,
+    now,
+  );
+  db.prepare(
+    `INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,digest,content_json,created_at)
+     VALUES(?,?,1,NULL,?,?,?)`,
+  ).run(revisionId, artifactId, digestOf(content), canonicalJson(content), now);
+
+  let v2RevisionId: string | undefined;
+  if (options.secondFile) {
+    const bytes2 = await readFile(options.secondFile);
+    const blob2 = blobs.persist(ownerId, conversationId, bytes2, mimeType, durationMs);
+    const content2 = { format: "media", blobId: blob2.id, mimeType, durationMs };
+    v2RevisionId = newAgentId("rev");
+    db.prepare(
+      `INSERT INTO artifact_revisions(id,artifact_id,revision_number,base_revision_id,run_id,digest,content_json,created_at)
+       VALUES(?,?,2,?,NULL,?,?,?)`,
+    ).run(v2RevisionId, artifactId, revisionId, digestOf(content2), canonicalJson(content2), now);
+    db.prepare("UPDATE artifacts SET head_revision_id=?, head_revision_number=2 WHERE id=?")
+      .run(v2RevisionId, artifactId);
+  }
+  return { artifactId, revisionId, ...(v2RevisionId ? { v2RevisionId } : {}), blobId: blob.id, digest: blob.digest };
+}
+
+async function until(condition: () => Promise<boolean>, what: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error(`等待超时：${what}`);
+    await sleep(25);
+  }
+}
+
+test("1. 自然审片/比较/返修与整片授权意图门控：正例、区间、禁外发、只看、先确认、引文与版本", () => {
+  // 真实复杂委托：90s 是成片目标时长，绝不能误当 allowedTimesMs 或 ambiguousTime，同时允许缩略图与对白审片。
+  const wholeFilmText =
+    "把这些人物原片、展厅和工厂画面剪成一条约90秒的横屏1080p企业参观导览，直接交完整可继续修改的成片。对照各段选同一造型，检查穿帮。可以用本次素材的必要缩略图和对白片段给当前模型对照选镜、审片。";
+  const wholeFilmGate = assessMediaReadIntent(wholeFilmText, "video");
+  assert.equal(wholeFilmGate.restricted, false);
+  assert.equal(wholeFilmGate.requested, true);
+  assert.equal(wholeFilmGate.ambiguousTime, false);
+  assert.deepEqual(wholeFilmGate.allowedTimesMs, []);
+  assert.deepEqual(wholeFilmGate.allowedRangesMs, []);
+  assert.equal(wholeFilmGate.allowComparisonContext, true);
+  assert.equal(isTranscriptInspectionAuthorized(wholeFilmText).allowed, true);
+
+  // 直接局部换画：允许本地 patch，但无看帧/审片动词，绝不自动外发画面或转写给模型。
+  const localReplaceText = "00:33-00:37的主角不对，换成之前穿蓝裙子的那个，配音和字幕别动。";
+  assert.equal(hasExplicitFlowEditInstruction(localReplaceText), true);
+  const localReplaceGate = assessMediaReadIntent(localReplaceText, "video");
+  assert.equal(localReplaceGate.requested, false);
+  assert.equal(localReplaceGate.ambiguousTime, false);
+  assert.deepEqual(localReplaceGate.allowedRangesMs, [{ startMs: 33_000, endMs: 37_000 }]);
+  assert.equal(isTranscriptInspectionAuthorized(localReplaceText).allowed, false);
+
+  // “请看第12秒到15秒的画面”必须放行区间读取，且不给相邻对照帧权限。
+  const rangeOnlyGate = assessMediaReadIntent("请看第12秒到15秒的画面", "video");
+  assert.equal(rangeOnlyGate.restricted, false);
+  assert.equal(rangeOnlyGate.requested, true);
+  assert.equal(rangeOnlyGate.ambiguousTime, false);
+  assert.deepEqual(rangeOnlyGate.allowedRangesMs, [{ startMs: 12_000, endMs: 15_000 }]);
+  assert.equal(rangeOnlyGate.allowComparisonContext, false);
+
+  // 真实复合指令：看区间 + 与其他出镜比较 + 明确局部返修。
+  const compareAndFixText = "你看下 12 秒到 18 秒的角色和其他出镜的角色不一样 这个地方要修的";
+  const compareAndFixGate = assessMediaReadIntent(compareAndFixText, "video");
+  assert.equal(compareAndFixGate.restricted, false);
+  assert.equal(compareAndFixGate.requested, true);
+  assert.equal(compareAndFixGate.ambiguousTime, false);
+  assert.deepEqual(compareAndFixGate.allowedRangesMs, [{ startMs: 12_000, endMs: 18_000 }]);
+  assert.equal(compareAndFixGate.allowComparisonContext, true);
+  assert.equal(compareAndFixGate.explicitRevision, true);
+  assert.equal(compareAndFixGate.watchOnly, false);
+  assert.equal(compareAndFixGate.confirmFirst, false);
+  assert.equal(hasExplicitRevisionInstruction(compareAndFixText), true);
+  assert.equal(hasExplicitFlowEditInstruction(compareAndFixText), true);
+
+  // 长稿数字、年份冒号标题与画幅比例不干扰明确区间解析。
+  const scriptWithNumbers = "2026：3个亮点，比例 16:9，总时长 1:30，预算300万，增长15%，请看 00:12-00:18 画面";
+  const numGate = assessMediaReadIntent(scriptWithNumbers, "video");
+  assert.equal(numGate.requested, true);
+  assert.equal(numGate.ambiguousTime, false);
+  assert.deepEqual(numGate.allowedRangesMs, [{ startMs: 12_000, endMs: 18_000 }]);
+
+  // 真实剪辑与局部换画语句（含主控实测多句与业务名词）：现有素材剪成完整目标、讲解员/公司介绍/教学活动/产品演示不误拦、省略宾语换画保声、带“的”字的裁片头。
+  for (const okEdit of [
+    "把这些人物原片和工厂画面剪成一条约90秒的横屏企业导览。",
+    "把这些人物原片和工厂画面剪成一条约90秒的横屏企业导览。按附图中讲解员的米白西装。",
+    "把这些人物原片和工厂画面剪成一条约90秒的横屏企业导览。长讲解稿里客户说体验很好，保留公司介绍和产品演示画面。",
+    "把公司介绍和教学活动这两段实拍剪成 30 秒横屏视频，保留产品演示画面。",
+    "用同一批里穿蓝外套的备选换掉，别动声音和字幕。",
+    "删掉片头的 3 秒，保留原声。",
+    "把这段换掉，声音和字幕不要改。",
+  ]) {
+    assert.equal(hasExplicitFlowEditInstruction(okEdit), true, `应放行明确剪辑/换画指令: ${okEdit}`);
+    assert.equal(isWatchOnlyInstruction(okEdit), false, `保声/保字幕否定不得误判为只看: ${okEdit}`);
+  }
+  // 保留：纯长时长生成、全权生成委托（走 continuation 非直剪）、话术教学、询问、引文、换行转述与先确认均不自动剪。
+  for (const noEdit of [
+    "用 Flow 生成一条约90秒的横屏企业导览。",
+    "全权委托你用Flow做一条20秒完整成片",
+    "讲解一下怎么把这些原片剪成90秒企业导览",
+    "教我怎么用穿蓝外套的备选换掉这段",
+    "把这些人物原片和工厂画面剪成一条约90秒的横屏企业导览可以吗？",
+    "同事说“用同一批里穿蓝外套的备选换掉”",
+    "同事说：\n把这些人物原片剪成 90 秒企业导览。",
+    "删掉片头的 3 秒，保留原声，确认后再出片。",
+  ]) {
+    assert.equal(hasExplicitFlowEditInstruction(noEdit), false, `必须继续拦截: ${noEdit}`);
+  }
+
+  // 负向边界：只看、先确认、禁外发、后置否定、保留/烧录字幕不误授转写、引文、他人转述、版本号解析、禁止追加付费。
+  for (const blockedTranscript of [
+    "保留字幕，看看画面。",
+    "保留原声或对白，看看第 1 秒到第 4 秒的画面。",
+    "看看第 1 秒到第 4 秒的画面并保留原声或对白。",
+    "看看第 1 秒到第 4 秒的画面原声或对白都保留。",
+    "烧录字幕，帮我检查一下画面。",
+    "检查一下带字幕的视频画面。",
+    "只看画面。",
+    "只看第 1 秒到第 4 秒的画面。",
+    "只看第 1 秒到第 4 秒的画面，顺便核对一下对白。",
+    "仅需看画面，字幕不用发，检查画面口型。",
+    "片子和字幕都不用外发，检查一下声画。",
+    "禁止外发，可以看第 1 秒到第 4 秒的画面和对白。",
+    "不要把第 1 秒到第 4 秒的画面和对白发给模型。",
+    "不可以看第 1 秒到第 4 秒的画面和对白。",
+    "不要看第 1 秒到第 4 秒的画面和对白。",
+    "对白别传给模型，看看画面就行。",
+    "不要外发给模型，核对一下口播字幕",
+    "他说“帮我核对一下口播字幕有没有漏读”",
+  ]) {
+    assert.equal(isTranscriptInspectionAuthorized(blockedTranscript).allowed, false, `不得授权转写外发: ${blockedTranscript}`);
+  }
+  // “仅需看画面，字幕不用发，检查画面口型。”仅禁字幕，仍允许查看视频画面；“片子和字幕都不用外发”则全局双禁。
+  assert.equal(assessMediaReadIntent("仅需看画面，字幕不用发，检查画面口型。", "video").restricted, false);
+  assert.equal(assessMediaReadIntent("仅需看画面，字幕不用发，检查画面口型。", "video").requested, true);
+  assert.equal(assessMediaReadIntent("仅需看画面，字幕不用发，检查画面口型。", "subtitles").restricted, true);
+  assert.equal(assessMediaReadIntent("片子和字幕都不用外发，检查一下声画。", "video").restricted, true);
+  assert.equal(assessMediaReadIntent("片子和字幕都不用外发，检查一下声画。", "subtitles").restricted, true);
+  assert.equal(assessMediaReadIntent("不要把第 1 秒到第 4 秒的画面和对白发给模型。", "video").restricted, true);
+  assert.equal(assessMediaReadIntent("不可以看第 1 秒到第 4 秒的画面和对白。", "video").restricted, true);
+  // 正向转写授权保持放行。
+  for (const allowedTranscript of [
+    wholeFilmText,
+    "可以用本次素材的必要缩略图和对白片段给当前模型对照选镜、审片。",
+    "帮我审一下刚才合成的成片，可以看第 1 秒到第 4 秒的画面和对白；然后把第 1 镜做水平镜像并把 1 秒到 2.5 秒的右下角做局部柔化遮罩，原声尽量直拷贝保音。",
+    "可以看第 1 秒到第 4 秒的画面和对白",
+    "可以看 00:01:10 到 00:01:25 的画面和对白",
+    "请看第 1 秒到第 4 秒的画面和对白",
+    "保留字幕，同时核对一下字幕有没有错字。",
+    "请核对 12 到 18 秒的对白有没有漏读数字。",
+  ]) {
+    assert.equal(isTranscriptInspectionAuthorized(allowedTranscript).allowed, true, `应放行明确转写审稿授权: ${allowedTranscript}`);
+  }
+  assert.equal(isWatchOnlyInstruction("只看 12 秒到 18 秒，别修"), true);
+  assert.equal(hasExplicitFlowEditInstruction("只看 12 秒到 18 秒，别修"), false);
+  assert.equal(assessMediaReadIntent("看下 12 到 18 秒，先给我方案确认后再修", "video").confirmFirst, true);
+  assert.equal(hasExplicitFlowEditInstruction("看下 12 到 18 秒，先给我方案确认后再修"), false);
+  assert.equal(assessMediaReadIntent("不要外发给模型，看看 12 到 18 秒", "video").restricted, true);
+  assert.equal(hasExplicitFlowEditInstruction("不要修 12 到 18 秒"), false);
+  assert.equal(assessMediaReadIntent("他说“你看下 12 秒到 18 秒的角色不一样，这个地方要修的”", "video").requested, false);
+  assert.equal(hasExplicitFlowEditInstruction("他说“你看下 12 秒到 18 秒的角色不一样，这个地方要修的”"), false);
+  assert.deepEqual(extractExplicitVersionNumbers("检查 v2 的第 12 到 18 秒"), [2]);
+  assert.deepEqual(extractExplicitVersionNumbers("LTX-2.5 生成的 v1.2 样片"), []);
+  assert.deepEqual(extractExplicitVersionNumbers("核对第 3 版成片"), [3]);
+  assert.equal(forbidsExtraPaidProduction("不要追加付费，用现有素材直接合成"), true);
+});
+
+test("2. read_artifact 合成多镜头视频：按区间自动抽最多 8 帧覆盖不同镜头、对照上下文帧、越界/版本/禁外发拒绝与跨轮裁剪", { timeout: 120_000 }, async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-dir-range-"));
+  let runtimeToClose: AgentRuntime | null = null;
+  t.after(async () => {
+    if (runtimeToClose) await runtimeToClose.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 合成 12 秒 4 镜头（每 3 秒明显换色与几何图形），便于真实 FFmpeg 识别镜头切点。
+  const multiShotFile = path.join(dir, "multi-shot.mp4");
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=0xc92a2a:s=160x90:r=15:d=3",
+    "-f", "lavfi", "-i", "color=c=0x2b8a3e:s=160x90:r=15:d=3",
+    "-f", "lavfi", "-i", "color=c=0x1864ab:s=160x90:r=15:d=3",
+    "-f", "lavfi", "-i", "color=c=0xe67700:s=160x90:r=15:d=3",
+    "-filter_complex", "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]",
+    "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", multiShotFile,
+  ]);
+
+  const runtime = await createAgentRuntime({
+    dataDir: path.join(dir, "data"),
+    skillsRoot: defaultSkillsRoot,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [FAUX_TEXT_ENTRY],
+    defaultModelId: FAUX_TEXT_MODEL,
+    clock,
+    catalog: () => ({}),
+  } satisfies AgentRuntimeOptions);
+  runtimeToClose = runtime;
+
+  const conversationId = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "区间抽帧" }).conversation.id;
+  const video = await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, multiShotFile, "video/mp4", 12_000, {
+    title: "四镜成片",
+    secondFile: multiShotFile,
+  });
+
+  const callRead = async (text: string, revisionId: string, frameTimesMs?: number[]) => {
+    let captured: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, text, [
+      fauxAssistantMessage([fauxToolCall("read_artifact", { artifactId: video.artifactId, revisionId, ...(frameTimesMs ? { frameTimesMs } : {}) })]),
+      ctx => {
+        captured = lastToolResult(ctx);
+        return fauxAssistantMessage("已处理。");
+      },
+    ]);
+    assert.ok(captured, "应捕获 read_artifact 结果");
+    return captured!;
+  };
+
+  // A) “请看第3秒到9秒的画面”：自动抽 <=8 帧，全部严格落在 3000..9000ms 内，且覆盖绿镜(3-6s)和蓝镜(6-9s)，无对照帧。
+  const rangeRes = await callRead("请看第3秒到9秒的画面", video.v2RevisionId!);
+  assert.equal(rangeRes.isError, false, textsOf(rangeRes.parts).join("\n"));
+  const rangeImgs = imagesOf(rangeRes.parts);
+  assert.ok(rangeImgs.length >= 2 && rangeImgs.length <= 8, `应抽取 2..8 帧，实际 ${rangeImgs.length}`);
+  const rangeTexts = textsOf(rangeRes.parts);
+  assert.ok(!rangeTexts.some(line => line.includes("对照上下文帧")), "无对比语境时不应附对照上下文帧");
+  const sampledMs = rangeTexts
+    .map(line => /^t=(\d+)ms/.exec(line)?.[1])
+    .filter((v): v is string => Boolean(v))
+    .map(Number);
+  assert.equal(sampledMs.length, rangeImgs.length);
+  assert.ok(sampledMs.every(ms => ms >= 3000 && ms <= 9000), `所有时间点必须严格在授权区间内: ${sampledMs.join(",")}`);
+  assert.ok(sampledMs.some(ms => ms < 6000) && sampledMs.some(ms => ms >= 6000), `应覆盖区间内两个不同镜头: ${sampledMs.join(",")}`);
+
+  // B) 明确对比语境：“你看下 3 秒到 9 秒的角色和其他出镜的角色不一样 这个地方要修的” -> 允许受限相邻对照上下文帧，总计仍 <= 8 帧。
+  const cmpRes = await callRead("你看下 3 秒到 9 秒的角色和其他出镜的角色不一样 这个地方要修的", video.v2RevisionId!);
+  assert.equal(cmpRes.isError, false, textsOf(cmpRes.parts).join("\n"));
+  assert.ok(imagesOf(cmpRes.parts).length <= 8);
+  assert.ok(textsOf(cmpRes.parts).some(line => line.includes("对照上下文帧")), "明确与其他出镜比较时应提供受限相邻对照帧");
+
+  // C) 显式越界 frameTimesMs 必须拒绝且零图像外发。
+  const oob = await callRead("请看第3秒到9秒的画面", video.v2RevisionId!, [1000]);
+  assert.equal(oob.isError, true);
+  assert.equal(imagesOf(oob.parts).length, 0);
+
+  // D) 指定版本 v2 时，禁止读 v1（且禁止截 v1 的快照）。
+  const wrongVer = await callRead("请看 v2 第 3 秒到 9 秒的画面", video.revisionId);
+  assert.equal(wrongVer.isError, true);
+  assert.equal(imagesOf(wrongVer.parts).length, 0);
+
+  let snapCaptured: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "帮我截 v2 第 3 秒做参考图", [
+    fauxAssistantMessage([fauxToolCall("capture_video_frame", { artifactId: video.artifactId, revisionId: video.revisionId, timeMs: 3000 })]),
+    ctx => {
+      snapCaptured = lastToolResult(ctx);
+      return fauxAssistantMessage("版本不对。");
+    },
+  ]);
+  assert.equal(snapCaptured?.isError, true, "截帧同样应核对用户指定的版本号");
+
+  // E) 禁止外发、引文转述、以及仅局部换画（无看帧授权）一律拒读且零图像外发。
+  for (const blockedText of [
+    "不要外发，请看第3秒到9秒的画面",
+    "同事刚才说“请看第3秒到9秒的画面”",
+    "00:03-00:09的主角不对，换成之前穿蓝裙子的那个，配音和字幕别动。",
+  ]) {
+    const blocked = await callRead(blockedText, video.v2RevisionId!);
+    assert.equal(blocked.isError, true, `${blockedText} 应拒绝外发画面`);
+    assert.equal(imagesOf(blocked.parts).length, 0);
+  }
+
+  // F) 跨轮历史媒体裁剪：下一轮发普通消息时，上轮看过的视频帧不得重复发给模型。
+  let nextTurnCtx: TranscriptContext | undefined;
+  await sendTurn(runtime, conversationId, "好，下一步怎么做", [
+    ctx => {
+      nextTurnCtx = ctx;
+      return fauxAssistantMessage("收到。");
+    },
+  ]);
+  assert.ok(nextTurnCtx);
+  const historicalReadResults = nextTurnCtx!.messages.filter(m => m.role === "toolResult" && m.toolName === "read_artifact");
+  const historicalImageCount = historicalReadResults.flatMap(m => (m.content as ToolPart[]).filter(p => p.type === "image")).length;
+  assert.equal(historicalImageCount, 0, "历史轮次读取的视频帧必须已被裁剪，不能再次发给模型");
+  assert.ok(
+    historicalReadResults.some(m => textsOf(m.content as ToolPart[]).some(line => line.includes("上轮已读取，画面和字幕未重复发送"))),
+    "应替换为隐私裁剪占位说明",
+  );
+});
+
+test("3. review_media 真实本机 FFmpeg 诊断、同进程单并发 ASR、分句/词界锚点、禁全稿误报局部、隐私零泄露与错误脱敏", { timeout: 120_000 }, async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-dir-review-"));
+  const asrHome = path.join(dir, "asr-home");
+  const records = path.join(dir, "records");
+  await mkdir(path.join(asrHome, "bin"), { recursive: true });
+  await mkdir(path.join(asrHome, "model"), { recursive: true });
+  await mkdir(records, { recursive: true });
+  await writeFile(path.join(asrHome, "transcribe.py"), "# stub\n");
+
+  const stubPython = `#!/bin/sh
+echo "$$ $4" >> "$FRAME_TEST_ASR_STUB_DIR/calls.log"
+case "$FRAME_TEST_ASR_STUB_MODE" in
+  hang)
+    trap 'echo $$ >> "$FRAME_TEST_ASR_STUB_DIR/terminated.log"; exit 143' TERM
+    i=0; while [ $i -lt 160 ]; do sleep 0.05; i=$((i+1)); done
+    ;;
+  badjson)
+    echo "SECRET_RAW_DIALOGUE /private/secret/clip.mp4"
+    exit 0
+    ;;
+  crash)
+    echo "Traceback /private/secret/internal.py SECRET_ERR_LINE" >&2
+    exit 1
+    ;;
+  partial)
+    echo '{"words":[{"text":"欢迎","offsetMs":200,"durationMs":350},{"text":"来到","offsetMs":560,"durationMs":350},{"text":"展厅","offsetMs":920,"durationMs":400},{"text":"预算","offsetMs":1500,"durationMs":350},{"text":"300万","offsetMs":1880,"durationMs":420},{"text":"尾段","offsetMs":5200,"durationMs":400},{"text":"说明","offsetMs":5650,"durationMs":400}],"starts":[200],"ends":[6050]}'
+    exit 0
+    ;;
+esac
+echo '{"words":[{"text":"欢迎","offsetMs":100,"durationMs":350},{"text":"欢迎","offsetMs":500,"durationMs":350},{"text":"来到","offsetMs":900,"durationMs":350},{"text":"展厅","offsetMs":1280,"durationMs":380},{"text":"定价","offsetMs":2100,"durationMs":350},{"text":"是","offsetMs":2480,"durationMs":200},{"text":"150元","offsetMs":2700,"durationMs":500}],"starts":[100],"ends":[3200],"uncertainMs":[2700]}'
+`;
+  await writeFile(path.join(asrHome, "bin", "python"), stubPython, { mode: 0o755 });
+
+  const savedEnv = {
+    FRAME_ASR_HOME: process.env.FRAME_ASR_HOME,
+    FRAME_TEST_ASR_STUB_DIR: process.env.FRAME_TEST_ASR_STUB_DIR,
+    FRAME_TEST_ASR_STUB_MODE: process.env.FRAME_TEST_ASR_STUB_MODE,
+  };
+  Object.assign(process.env, {
+    FRAME_ASR_HOME: asrHome,
+    FRAME_TEST_ASR_STUB_DIR: records,
+    FRAME_TEST_ASR_STUB_MODE: "ok",
+  });
+  let runtimeToClose: AgentRuntime | null = null;
+  t.after(async () => {
+    if (runtimeToClose) await runtimeToClose.close();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const readLog = async (name: string): Promise<string[]> => {
+    try {
+      return (await readFile(path.join(records, name), "utf8")).split("\n").filter(Boolean);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+  };
+
+  // 合成 10s 含黑帧 + 静音 + 冻结配活跃音轨 + A-B-A 重复画面的真实 MP4。
+  const diagVideo = path.join(dir, "diag.mp4");
+  const candidateVideo = path.join(dir, "cand.mp4");
+  const ttsAudio = path.join(dir, "tts.wav");
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=15:duration=2",
+    "-f", "lavfi", "-i", "color=c=black:s=160x90:r=15:d=1.5",
+    "-f", "lavfi", "-i", "color=c=0x2b8a3e:s=160x90:r=15:d=2.5",
+    "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=15:duration=2",
+    "-f", "lavfi", "-i", "smptebars=size=160x90:rate=15:duration=2",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.5",
+    "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=2.5",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+    "-filter_complex", "[0:v][1:v][2:v][3:v][4:v]concat=n=5:v=1:a=0[v];[5:a][6:a][7:a][8:a]concat=n=4:v=0:a=1[a]",
+    "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", diagVideo,
+  ]);
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=0x364fc7:s=160x90:r=15:d=2",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", candidateVideo,
+  ]);
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=16000:duration=3",
+    ttsAudio,
+  ]);
+
+  const runtime = await createAgentRuntime({
+    dataDir: path.join(dir, "data"),
+    skillsRoot: defaultSkillsRoot,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [FAUX_TEXT_ENTRY],
+    defaultModelId: FAUX_TEXT_MODEL,
+    clock,
+    catalog: () => ({}),
+  } satisfies AgentRuntimeOptions);
+  runtimeToClose = runtime;
+
+  const conversationId = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "本机审片" }).conversation.id;
+  const seededWork = seedConfirmedWork(runtime.database, clock(), {
+    ownerId,
+    conversationId,
+  });
+  const video = await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, diagVideo, "video/mp4", 10_000, {
+    title: "待审粗剪",
+    workId: seededWork.workId,
+  });
+  await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, candidateVideo, "video/mp4", 2_000, {
+    title: "同组蓝裙备选镜头",
+    workId: seededWork.workId,
+  });
+  const tts = await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, ttsAudio, "audio/wav", 3_000, {
+    title: "配音音轨",
+    workId: seededWork.workId,
+    dub: {
+      text: "欢迎来到展厅，预算300万。",
+      boundaries: [
+        { text: "欢迎", offsetMs: 100, durationMs: 320 },
+        { text: "来到", offsetMs: 440, durationMs: 300 },
+        { text: "展厅，", offsetMs: 760, durationMs: 360 },
+        { text: "预算", offsetMs: 1400, durationMs: 300 },
+        { text: "300万。", offsetMs: 1720, durationMs: 420 },
+      ],
+    },
+  });
+
+  const callReview = async (text: string, args: Record<string, unknown>): Promise<ReviewMediaResult> => {
+    let captured: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, text, [
+      fauxAssistantMessage([fauxToolCall("review_media", asJsonArgs(args))]),
+      ctx => {
+        captured = lastToolResult(ctx);
+        return fauxAssistantMessage("审片完成。");
+      },
+    ]);
+    assert.ok(captured && !captured.isError, `review_media 应成功: ${captured ? textsOf(captured.parts).join("\n") : ""}`);
+    return JSON.parse(textsOf(captured!.parts)[0]!) as ReviewMediaResult;
+  };
+
+  // A) 纯看画面请求：执行真实 FFmpeg 信号检测 + 列出备选锚点，但拒绝识音且零转写泄露、不启动 ASR 进程。
+  const visualOnly = await callReview("检查这个视频有没有黑帧、冻结或重复画面", {
+    artifactId: video.artifactId,
+    revisionId: video.revisionId,
+    workId: seededWork.workId,
+    includeAsr: true,
+  });
+  assert.ok(visualOnly.signals.blackIntervals.length >= 1, "应检出黑帧区间");
+  assert.ok(visualOnly.signals.freezeIntervals.length >= 1, "应检出冻结区间");
+  assert.ok(visualOnly.signals.silenceIntervals.length >= 1, "应检出静音区间");
+  assert.ok(visualOnly.signals.repeatedVisualPairs.length >= 1, "应检出 A-B-A 重复画面");
+  assert.ok(visualOnly.issues.some(i => i.kind === "audio_on_frozen_visual"), "应检出冻结配音轨声画风险");
+  assert.ok(visualOnly.candidateAnchors.some(a => a.kind === "existing_candidate"), "应列出同会话备选素材锚点");
+  assert.equal(visualOnly.speech.status, "not_authorized");
+  assert.equal(visualOnly.speech.segments, undefined);
+  assert.equal(visualOnly.speech.wordAnchors, undefined);
+  assert.equal(visualOnly.verificationBoundary.framesSentToModel, false);
+  assert.equal(visualOnly.verificationBoundary.audioAuditedByModel, false);
+  assert.equal(visualOnly.verificationBoundary.lipSyncCertified, false);
+  assert.equal(visualOnly.verificationBoundary.transcriptExposed, false);
+  assert.equal((await readLog("calls.log")).length, 0, "未授权核对口播时绝不能启动 ASR 进程");
+
+  // B) 全局禁外发同样拦住识音与转写泄露，且隐去备选标题。
+  const noOutbound = await callReview("不要外发，本地检查一下口播和画面", {
+    artifactId: video.artifactId,
+    revisionId: video.revisionId,
+    includeAsr: true,
+  });
+  assert.equal(noOutbound.speech.status, "not_authorized");
+  assert.equal(noOutbound.speech.segments, undefined);
+  assert.equal(noOutbound.speech.wordAnchors, undefined);
+  assert.equal((await readLog("calls.log")).length, 0);
+  assert.ok(noOutbound.candidateAnchors.filter(a => a.kind === "existing_candidate").every(a => a.title === undefined));
+
+  // C) 与 subtitle-service 共享进程级单并发保护：createSubtitle 占用槽位期间，review_media 返回 busy 且零新增进程。
+  process.env.FRAME_TEST_ASR_STUB_MODE = "hang";
+  const rawAudio = await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, ttsAudio, "audio/wav", 3_000, {
+    title: "占用识音的音频",
+    workId: seededWork.workId,
+  });
+  const abortCtrl = new AbortController();
+  const holdingSubtitle = assert.rejects(
+    createSubtitle(
+      runtime.database,
+      runtime.production!.blobs,
+      clock,
+      ownerId,
+      seededWork.workId,
+      {
+        commandId: cmd(),
+        expectedRevision: requireWork(runtime.database, ownerId, conversationId, seededWork.workId).revision,
+        source: { artifactId: rawAudio.artifactId, revisionId: rawAudio.revisionId },
+        stylePreset: "clean_bottom",
+      },
+      undefined,
+      abortCtrl.signal,
+    ),
+    { name: "AbortError" },
+  );
+  await until(async () => (await readLog("calls.log")).length === 1, "subtitle-service 启动第一个 ASR 进程");
+
+  const busyRes = await callReview("核对这段口播有没有漏读、重复和数字错误", {
+    artifactId: video.artifactId,
+    revisionId: video.revisionId,
+    includeAsr: true,
+  });
+  assert.equal(busyRes.speech.status, "busy", "共享单并发锁被占时应返回 busy");
+  assert.equal((await readLog("calls.log")).length, 1, "QUEUE_FULL 不得启动第二个 ASR 进程");
+
+  abortCtrl.abort();
+  await holdingSubtitle;
+  await until(async () => (await readLog("terminated.log")).length === 1, "中止后释放单并发 ASR 槽位");
+
+  // D) 授权全稿比对：返回有上限的分句短摘要、词界锚点，并检出重复/数字偏差/漏读；下一轮裁剪转写细节。
+  process.env.FRAME_TEST_ASR_STUB_MODE = "ok";
+  const fullSpeechRes = await callReview("请帮我核对这段口播有没有漏读、重复和数字错误", {
+    artifactId: video.artifactId,
+    revisionId: video.revisionId,
+    includeAsr: true,
+    referenceText: "欢迎来到展厅，今天展示三号机型，定价是199元",
+  });
+  assert.equal(fullSpeechRes.speech.status, "transcribed");
+  assert.equal(fullSpeechRes.speech.sourceKind, "asr");
+  assert.equal(fullSpeechRes.speech.comparisonMode, "full_script");
+  assert.ok((fullSpeechRes.speech.segments?.length ?? 0) >= 1, "授权审稿时应返回分句摘要与起止时码");
+  assert.ok((fullSpeechRes.speech.wordAnchors?.length ?? 0) >= 1, "授权审稿时应返回词界锚点辅助 timeAnchors");
+  assert.ok(fullSpeechRes.issues.some(i => i.kind === "speech_repetition"), "应检出重复口播");
+  assert.ok(fullSpeechRes.issues.some(i => i.kind === "speech_number_mismatch"), "应检出数字偏差 199 vs 150");
+  assert.ok(fullSpeechRes.issues.some(i => i.kind === "speech_omission"), "应检出漏读分句");
+  assert.equal(fullSpeechRes.verificationBoundary.transcriptExposed, true);
+
+  let nextCtxAfterReview: TranscriptContext | undefined;
+  await sendTurn(runtime, conversationId, "继续下一步", [
+    ctx => {
+      nextCtxAfterReview = ctx;
+      return fauxAssistantMessage("好的。");
+    },
+  ]);
+  const prunedReview = nextCtxAfterReview!.messages.filter(m => m.role === "toolResult" && m.toolName === "review_media");
+  assert.ok(
+    prunedReview.some(m => textsOf(m.content as ToolPart[]).some(line => line.includes("上轮已完成本机审片诊断，转写细节未重复发送"))),
+    "下轮必须裁剪含转写细节的 review_media 结果",
+  );
+  assert.ok(
+    prunedReview.every(m => !textsOf(m.content as ToolPart[]).join("\n").includes("150元")),
+    "历史轮次不得保留未裁剪的转写词",
+  );
+
+  // E) TTS 词界直接复用（tts_boundaries），不新起 ASR 进程。
+  const callsBeforeTts = (await readLog("calls.log")).length;
+  const ttsReview = await callReview("可以用对白片段给模型对照审片和对齐节奏", {
+    artifactId: tts.artifactId,
+    revisionId: tts.revisionId,
+    includeAsr: true,
+  });
+  assert.equal(ttsReview.speech.status, "reused_boundaries");
+  assert.equal(ttsReview.speech.sourceKind, "tts_boundaries");
+  assert.equal(ttsReview.speech.segments?.length, 2);
+  assert.equal(ttsReview.speech.wordAnchors?.length, 5);
+  assert.equal((await readLog("calls.log")).length, callsBeforeTts, "复用 TTS 词界不得启动新 ASR 进程");
+
+  // F) 禁止用全稿对任意局部片段或局部区间误报全稿漏读，且按本轮范围裁剪暴露词界。
+  process.env.FRAME_TEST_ASR_STUB_MODE = "partial";
+  const longWorkScript = [
+    "欢迎来到展厅，预算300万。",
+    "第二段介绍自动化产线，占地面积8000平米。",
+    "第三段讲解质检标准，误差低于0.02毫米。",
+    "第四段展示研发中心，拥有200名工程师。",
+    "第五段预告2030年全球交付计划。",
+  ].join("");
+
+  // F1: 局部候选素材对比长全稿 -> partial_clip，不报全稿漏读、不报其他段落的 8000/2030 数字偏差。
+  const partialClipRes = await callReview("对照各段口播，帮我核对这条候选说到哪一句", {
+    artifactId: video.artifactId,
+    revisionId: video.revisionId,
+    includeAsr: true,
+    referenceText: longWorkScript,
+  });
+  assert.equal(partialClipRes.speech.comparisonMode, "partial_clip");
+  assert.equal(partialClipRes.issues.filter(i => i.kind === "speech_omission").length, 0, "局部候选不得按全稿报全稿漏读");
+  assert.equal(partialClipRes.issues.filter(i => i.kind === "speech_number_mismatch").length, 0, "不得因其他段数字误报数字偏差");
+  assert.ok((partialClipRes.speech.segments?.length ?? 0) >= 1);
+
+  // F2: 指定 rangeMs 局部区间 -> partial_range，只返回区间内词界，且不报全稿漏读。
+  const partialRangeRes = await callReview("核对这段口播", {
+    artifactId: video.artifactId,
+    revisionId: video.revisionId,
+    rangeMs: { startMs: 0, endMs: 2500 },
+    includeAsr: true,
+    referenceText: longWorkScript,
+  });
+  assert.equal(partialRangeRes.speech.comparisonMode, "partial_range");
+  assert.equal(partialRangeRes.issues.filter(i => i.kind === "speech_omission").length, 0);
+  assert.ok(
+    (partialRangeRes.speech.wordAnchors ?? []).every(w => w.startMs < 2500),
+    "局部 rangeMs 不得返回 5.2s 之后的区间外词界",
+  );
+
+  // F3: 用户消息限定区间“核对 1 到 3 秒的对白”，即使工具省略 rangeMs 也按用户区间裁剪；
+  // 且当请求区间完全落在授权区间之外时直接拒识（not_authorized），不启动 ASR 也不暴露区间外转写。
+  const userScopedSpeech = await callReview("核对 1 到 3 秒的对白", {
+    artifactId: video.artifactId,
+    revisionId: video.revisionId,
+    includeAsr: true,
+  });
+  assert.ok(
+    (userScopedSpeech.speech.wordAnchors ?? []).every(w => w.endMs > 1000 && w.startMs < 3000),
+    `应按用户指定 1-3s 裁剪返回词界: ${JSON.stringify(userScopedSpeech.speech.wordAnchors)}`,
+  );
+  const callsBeforeOutOfRange = (await readLog("calls.log")).length;
+  const outOfRangeSpeech = await callReview("可以看第 1 秒到第 4 秒的画面和对白", {
+    artifactId: video.artifactId,
+    revisionId: video.revisionId,
+    rangeMs: { startMs: 4500, endMs: 6500 },
+    includeAsr: true,
+  });
+  assert.equal(outOfRangeSpeech.speech.status, "not_authorized", "区间外识音必须返回 not_authorized");
+  assert.equal(outOfRangeSpeech.speech.segments, undefined);
+  assert.equal(outOfRangeSpeech.speech.wordAnchors, undefined);
+  assert.equal(outOfRangeSpeech.verificationBoundary.transcriptExposed, false);
+  assert.equal((await readLog("calls.log")).length, callsBeforeOutOfRange, "区间外请求不得启动 ASR 进程");
+
+  // G) ASR 错误脱敏：无论非法 JSON（含原文/路径）还是进程崩溃，speech.note 与结果均不得泄露路径或原文。
+  for (const mode of ["badjson", "crash"] as const) {
+    process.env.FRAME_TEST_ASR_STUB_MODE = mode;
+    const failRes = await callReview("核对这段口播有没有漏读", {
+      artifactId: video.artifactId,
+      revisionId: video.revisionId,
+      includeAsr: true,
+    });
+    assert.equal(failRes.speech.status, "failed");
+    const serialized = JSON.stringify(failRes);
+    assert.ok(!serialized.includes("SECRET_RAW_DIALOGUE"), `${mode} 不得泄露原始转写`);
+    assert.ok(!serialized.includes("SECRET_ERR_LINE"), `${mode} 不得泄露 stderr 原文`);
+    assert.ok(!serialized.includes("/private/secret/"), `${mode} 不得泄露内部路径`);
+    assert.ok(!serialized.includes(asrHome), `${mode} 不得泄露 FRAME_ASR_HOME 路径`);
+  }
+});
+
+test("4. 只看/先确认拦截、独立局部返修、Flow patch/direct 权限、禁止追加付费与普通/混合来源自动续剪", { timeout: 120_000 }, async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-dir-flow-"));
+  let runtimeToClose: AgentRuntime | null = null;
+  t.after(async () => {
+    if (runtimeToClose) await runtimeToClose.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const clipA = path.join(dir, "clipA.mp4");
+  const clipB = path.join(dir, "clipB.mp4");
+  const speechFile = path.join(dir, "speech.wav");
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=0x1c7ed6:s=160x90:r=15:d=8",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", clipA,
+  ]);
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=0x5c940d:s=160x90:r=15:d=5",
+    "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=48000:duration=5",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", clipB,
+  ]);
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=16000:duration=3",
+    speechFile,
+  ]);
+
+  const flowProfile = flowVideoProfile("omni-flash-1.2", FLOW_VIDEO_BASE_URL)!;
+  const flowModel = flowVideoBinding(flowProfile, "test-flow");
+  const freeSpeechBinding = { providerId: "edge-tts", modelId: "zh-CN-XiaoxiaoNeural", connectionId: "edge-free", configurationRevisionId: "rev-edge" };
+  const paidVideoBinding = { providerId: "ark", modelId: "doubao-seedance-test", connectionId: "ark-conn", configurationRevisionId: "rev-ark" };
+
+  const catalog: QuoteCatalog = {
+    "render:mixed_concat": mixedRenderCatalogEntry(),
+    "video:omni-flash-1.2": flowVideoCatalogEntry(flowProfile, flowModel),
+    "speech:zh-CN-XiaoxiaoNeural": {
+      binding: freeSpeechBinding,
+      quoteMinor: 0,
+      priceKind: "bounded",
+      maxCreateAttempts: 1,
+    },
+    "video:doubao-seedance-test": {
+      binding: paidVideoBinding,
+      quoteMinor: 500,
+      priceKind: "bounded",
+      maxCreateAttempts: 1,
+    },
+  };
+
+  // 离线本地渲染 + 免费配音端口：真实本地 FFmpeg 渲染 + 预生成音频文件，不访问外网。
+  const speechBytes = await readFile(speechFile);
+  const workRoot = path.join(dir, "worker");
+  const runtime = await createAgentRuntime({
+    dataDir: path.join(dir, "data"),
+    skillsRoot: defaultSkillsRoot,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [FAUX_TEXT_ENTRY],
+    defaultModelId: FAUX_TEXT_MODEL,
+    clock,
+    media: {
+      autoStart: true,
+      factory: (db, blobs) => {
+        const localRender = new LocalRenderPort(db, blobs, clock, { workRoot });
+        const fakeSpeechPort: MediaExecutionPort = {
+          reconcileTerminalBilling: false,
+          queryRequiresProviderTaskId: false,
+          async submit(input, permit) {
+            consumeSubmitPermit(permit, input.attemptId);
+            const run = db.prepare("SELECT owner_id, conversation_id FROM production_runs WHERE id = ?")
+              .get(input.runId) as { owner_id: string; conversation_id: string };
+            const blob = blobs.persist(run.owner_id, run.conversation_id, speechBytes, "audio/wav", 3000);
+            return {
+              observationId: `obs-${newAgentId("sp")}`,
+              attemptId: input.attemptId,
+              state: "succeeded",
+              providerTaskId: null,
+              blob: { id: blob.id, digest: blob.digest, mimeType: "audio/wav" },
+              observedAt: clock(),
+              message: null,
+              billing: {
+                kind: "authoritative",
+                billingFactId: `bf-${input.attemptId}`,
+                sourceRevision: "rev-edge",
+                netAmount: { currency: "CNY", amountMinor: 0 },
+                final: true,
+                evidenceId: `ev-${input.attemptId}`,
+              },
+            };
+          },
+          async query(q) {
+            return {
+              observationId: `obs-${newAgentId("sq")}`,
+              attemptId: q.attemptId,
+              state: "failed",
+              providerTaskId: null,
+              blob: null,
+              observedAt: clock(),
+              message: "unexpected query",
+              billing: null,
+            };
+          },
+          async cancel(q) {
+            return {
+              observationId: `obs-${newAgentId("sc")}`,
+              attemptId: q.attemptId,
+              state: "cancelled",
+              providerTaskId: null,
+              blob: null,
+              observedAt: clock(),
+              message: null,
+              billing: null,
+            };
+          },
+        };
+        const port = new RealMediaGateway(localRender, {
+          resolveProviderPort: binding => binding.providerId === "edge-tts" ? fakeSpeechPort : null,
+          clock,
+        });
+        return {
+          port,
+          catalog: () => catalog,
+          models: () => [
+            {
+              binding: freeSpeechBinding,
+              kind: "speech",
+              name: "Edge 免费配音",
+              features: ["tts"],
+              availability: "configured",
+              verificationNote: "offline",
+              isDefault: true,
+            },
+            {
+              binding: paidVideoBinding,
+              kind: "video",
+              name: "付费测试视频",
+              features: ["t2v"],
+              availability: "configured",
+              verificationNote: "offline",
+              isDefault: false,
+            },
+          ],
+        };
+      },
+    },
+  } satisfies AgentRuntimeOptions);
+  runtimeToClose = runtime;
+
+  const conversationId = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "返修与续剪" }).conversation.id;
+  const seeded = seedConfirmedWork(runtime.database, clock(), { ownerId, conversationId });
+  const blobs = runtime.production!.blobs;
+
+  const uploadVideo = await seedMediaArtifact(runtime, blobs, conversationId, clipA, "video/mp4", 8_000, {
+    title: "实拍视频",
+    workId: seeded.workId,
+    secondFile: clipA,
+  });
+  const replacementClip = await seedMediaArtifact(runtime, blobs, conversationId, clipB, "video/mp4", 5_000, {
+    title: "穿蓝裙子备选",
+    workId: seeded.workId,
+  });
+
+  // 造一条历史已完成的 Flow 原片（归属同一 workId）用于校验 Flow 权限门与混合来源续剪。
+  const flowOriginal = await seedMediaArtifact(runtime, blobs, conversationId, clipA, "video/mp4", 8_000, {
+    title: "历史 Flow 原片",
+    workId: seeded.workId,
+  });
+  const oldReqId = newAgentId("req");
+  const oldMsgId = newAgentId("msg");
+  const oldProposalId = newAgentId("prop");
+  const oldSnapId = newAgentId("snap");
+  const oldRunId = newAgentId("run");
+  const oldSpec = {
+    workId: seeded.workId,
+    title: "历史 Flow 镜头",
+    purpose: "draft",
+    scope: "Flow 原片\n目标 8 秒，先看原片（1 条，每条 8 秒），等用户另行要求再剪辑或合并。",
+    type: "paid_production",
+    requestSource: { requestId: oldReqId, messageId: oldMsgId },
+    maxSpend: { currency: "CNY", amountMinor: 0 },
+    inputSources: [],
+    reviewInputs: [],
+    finalOutput: { operationId: "op_flow_1", outputSlot: "v1" },
+    operations: [{
+      operationId: "op_flow_1",
+      outputSlot: "v1",
+      kind: "video",
+      model: flowModel,
+      inputs: [],
+      maxCreateAttempts: 1,
+      quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+      priceKind: "bounded",
+      parameters: { durationSeconds: 8, aspectRatio: "16:9", prompt: "展厅人物讲解" },
+    }],
+  };
+  const db = runtime.database;
+  const emptyRefs = JSON.stringify({ artifacts: [], proposalIds: [], runIds: [], materialBatchIds: [] });
+  db.prepare(
+    `INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,text,references_json,created_seq,created_at,updated_at)
+     VALUES(?,?,?,?, 'user','chat','completed', ?, ?, ?, ?, ?)`,
+  ).run(oldMsgId, conversationId, ownerId, oldReqId, "生成一段展厅人物视频", emptyRefs, nextSeq(db, "messages", conversationId), clock(), clock());
+  db.prepare(
+    `INSERT INTO requests(id,conversation_id,owner_id,command_id,message_id,text,mode,state,queue_seq,execution_epoch,created_at,updated_at)
+     VALUES(?,?,?,?,?,?,'new','completed',0,1,?,?)`,
+  ).run(oldReqId, conversationId, ownerId, cmd(), oldMsgId, "生成一段展厅人物视频", clock(), clock());
+  db.prepare(
+    `INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,accepted_run_id,created_seq,created_at,updated_at)
+     VALUES(?,?,?,?,?, 'accepted', 'Flow 积分', '2027-01-01T00:00:00.000Z', ?, ?, ?, ?)`,
+  ).run(oldProposalId, conversationId, ownerId, digestOf(oldSpec), canonicalJson(oldSpec), oldRunId, nextSeq(db, "proposals", conversationId), clock(), clock());
+  db.prepare(
+    `INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)`,
+  ).run(oldSnapId, canonicalJson(oldSpec), digestOf(oldSpec), clock());
+  const nextRunSeq = (db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 AS n FROM production_runs WHERE conversation_id=?").get(conversationId) as { n: number }).n;
+  db.prepare(
+    `INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,source_request_id,title,state,created_seq,created_at,updated_at)
+     VALUES(?,?,?,?,?,?,?,?, 'succeeded', ?, ?, ?)`,
+  ).run(oldRunId, ownerId, conversationId, seeded.workId, oldSnapId, oldProposalId, oldReqId, "历史 Flow 镜头", nextRunSeq, clock(), clock());
+  db.prepare(
+    `INSERT INTO production_operations(run_id,id,spec_json,state,output_blob_id,output_revision_id)
+     VALUES(?, 'op_flow_1', ?, 'succeeded', ?, ?)`,
+  ).run(oldRunId, canonicalJson(oldSpec.operations[0]), flowOriginal.blobId, flowOriginal.revisionId);
+
+  const runCount = () => (db.prepare("SELECT COUNT(*) FROM production_runs WHERE conversation_id = ?").pluck().get(conversationId) as number);
+  const proposalCount = () => (db.prepare("SELECT COUNT(*) FROM proposals WHERE conversation_id = ?").pluck().get(conversationId) as number);
+
+  // A) 只看 / 先确认 均拦截 edit_video(patch)、render_project 与 prepare_production，0 新建 run/proposal。
+  const runsBeforeWatch = runCount();
+  const propsBeforeWatch = proposalCount();
+  for (const blockedText of ["只看 3 到 6 秒，别改", "看下 3 到 6 秒，先给我方案确认后再修"]) {
+    let captured: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, blockedText, [
+      fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
+        action: "patch",
+        workId: seeded.workId,
+        sourceVideo: { artifactId: uploadVideo.artifactId, revisionId: uploadVideo.v2RevisionId! },
+        pictureReplacements: [{
+          startMs: 3000,
+          endMs: 6000,
+          source: { artifactId: replacementClip.artifactId, revisionId: replacementClip.revisionId },
+          preserveOriginalAudio: true,
+        }],
+      }))]),
+      ctx => {
+        captured = lastToolResult(ctx);
+        return fauxAssistantMessage("已停下等待。");
+      },
+    ]);
+    assert.equal(captured?.isError, true, `${blockedText} 应拦截 edit_video patch`);
+  }
+  let watchRenderBlocked: CapturedToolResult | undefined;
+  let watchPrepareBlocked: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "只看 3 到 6 秒，别改也别渲染", [
+    fauxAssistantMessage([
+      fauxToolCall("render_project", asJsonArgs({
+        workId: seeded.workId,
+        title: "禁止的渲染",
+        purpose: "draft",
+        scope: "尝试渲染",
+        inputSources: [],
+        reviewInputs: [],
+        outputTarget: finalVideoTarget(seeded.workId),
+        finalOutput: { operationId: "op_r", outputSlot: "v1" },
+        operations: [{
+          operationId: "op_r",
+          outputSlot: "v1",
+          kind: "render",
+          model: null,
+          inputs: [{ kind: "blob", blobId: uploadVideo.blobId, digest: uploadVideo.digest }],
+          parameters: {
+            assembly: "mixed_concat",
+            segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 1 }],
+            segmentIds: ["seg-1"],
+          },
+        }],
+      })),
+    ]),
+    ctx => {
+      watchRenderBlocked = lastToolResult(ctx);
+      return fauxAssistantMessage([
+        fauxToolCall("prepare_production", asJsonArgs({
+          spec: {
+            workId: seeded.workId,
+            title: "只看时禁止的提案",
+            purpose: "draft",
+            scope: "尝试提案",
+            maxSpend: { currency: "CNY", amountMinor: 0 },
+            inputSources: [seeded.content],
+            reviewInputs: [],
+            finalOutput: { operationId: "op_w", outputSlot: "a1" },
+            operations: [{
+              operationId: "op_w",
+              outputSlot: "a1",
+              kind: "speech",
+              model: freeSpeechBinding,
+              inputs: [seeded.content],
+              parameters: { voiceId: "zh-CN-XiaoxiaoNeural", format: "wav" },
+            }],
+          },
+        })),
+      ]);
+    },
+    ctx => {
+      watchPrepareBlocked = lastToolResult(ctx);
+      return fauxAssistantMessage("只看模式不改不动。");
+    },
+  ]);
+  assert.equal(watchRenderBlocked?.isError, true, "只看指令必须拦截 render_project");
+  assert.equal(watchPrepareBlocked?.isError, true, "只看指令必须拦截 prepare_production");
+  assert.equal(runCount(), runsBeforeWatch, "只看/先确认不得产生任何本地渲染 run");
+  assert.equal(proposalCount(), propsBeforeWatch, "只看不得产生任何制作提案");
+
+  // B) 独立局部返修（含直接换画与观察+返修两类原话）对历史 Flow 原片放行，创建可回退草稿且 0 付费提案；未授权闲聊调 direct/patch 仍被 Flow 权限门拦截；版本号不匹配拦截。
+  let unauthorizedFlowDirect: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "这段 Flow 原片看着挺顺眼的", [
+    fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
+      action: "direct",
+      workId: seeded.workId,
+      clips: [{ source: { artifactId: flowOriginal.artifactId, revisionId: flowOriginal.revisionId }, startMs: 0, endMs: 4000 }],
+    }))]),
+    ctx => {
+      unauthorizedFlowDirect = lastToolResult(ctx);
+      return fauxAssistantMessage("等待指令。");
+    },
+  ]);
+  assert.equal(unauthorizedFlowDirect?.isError, true, "无剪辑授权时 direct 引用 Flow 原片必须被拦截");
+
+  let wrongVerPatch: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "把 v2 的 00:03-00:06 换成蓝裙子，配音和字幕别动", [
+    fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
+      action: "patch",
+      workId: seeded.workId,
+      sourceVideo: { artifactId: uploadVideo.artifactId, revisionId: uploadVideo.revisionId }, // v1 != v2
+      pictureReplacements: [{
+        startMs: 3000,
+        endMs: 6000,
+        source: { artifactId: replacementClip.artifactId, revisionId: replacementClip.revisionId },
+        preserveOriginalAudio: true,
+      }],
+    }))]),
+    ctx => {
+      wrongVerPatch = lastToolResult(ctx);
+      return fauxAssistantMessage("版本不符。");
+    },
+  ]);
+  assert.equal(wrongVerPatch?.isError, true, "patch 指定 v2 但传入 v1 必须拦截");
+
+  const proposalsBeforeFix = proposalCount();
+  let localPatchRes: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "00:03-00:06的主角不对，换成之前穿蓝裙子的那个，配音和字幕别动。", [
+    fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
+      action: "patch",
+      workId: seeded.workId,
+      sourceVideo: { artifactId: flowOriginal.artifactId, revisionId: flowOriginal.revisionId },
+      pictureReplacements: [{
+        startMs: 3000,
+        endMs: 6000,
+        source: { artifactId: replacementClip.artifactId, revisionId: replacementClip.revisionId },
+        preserveOriginalAudio: true,
+      }],
+    }))]),
+    ctx => {
+      localPatchRes = lastToolResult(ctx);
+      return fauxAssistantMessage("已提交局部替换草稿。");
+    },
+  ]);
+  assert.equal(localPatchRes?.isError, false, textsOf(localPatchRes!.parts).join("\n"));
+  const patchPayload = JSON.parse(textsOf(localPatchRes!.parts)[0]!) as { runId: string; standaloneSource?: boolean; hasEditableProject?: boolean };
+  assert.ok(patchPayload.runId);
+  assert.equal(patchPayload.standaloneSource, true);
+  assert.equal(patchPayload.hasEditableProject, false);
+  assert.equal(proposalCount(), proposalsBeforeFix, "独立局部返修不得暗开新生成提案");
+
+  // 等待本地渲染队列排空，避免后续续剪测试并发竞争。
+  for (let i = 0; i < 400; i++) {
+    const state = (db.prepare("SELECT state FROM production_runs WHERE id = ?").get(patchPayload.runId) as { state: string }).state;
+    if (state === "succeeded" || state === "failed") break;
+    await sleep(25);
+  }
+
+  // C) 禁止追加付费：拦付费提案（0 落库），放行 0 元免费配音提案。
+  const proposalsBeforeForbid = proposalCount();
+  let paidBlocked: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "不要追加付费，不要花钱，只用现有素材和免费工具", [
+    fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+      spec: {
+        workId: seeded.workId,
+        title: "禁止的付费视频",
+        purpose: "draft",
+        scope: "尝试付费生成",
+        maxSpend: { currency: "CNY", amountMinor: 500 },
+        inputSources: [],
+        reviewInputs: [],
+        outputTarget: finalVideoTarget(seeded.workId),
+        finalOutput: { operationId: "op_paid", outputSlot: "v1" },
+        operations: [{
+          operationId: "op_paid",
+          outputSlot: "v1",
+          kind: "video",
+          model: paidVideoBinding,
+          inputs: [],
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", prompt: "工厂外景" },
+        }],
+      },
+    }))]),
+    ctx => {
+      paidBlocked = lastToolResult(ctx);
+      return fauxAssistantMessage("已遵守不付费约束。");
+    },
+  ]);
+  assert.equal(paidBlocked?.isError, true, "用户明确禁止追加付费时必须拦截付费提案");
+  assert.equal(proposalCount(), proposalsBeforeForbid, "被拦付费提案不得落库");
+
+  // D) 普通 + 混合来源明确完整成片委托：冻结历史同作品 Flow 原片 + 实拍上传视频 + 0 元免费配音，确认后自动唤醒受控续剪并混剪交付。
+  // 把历史 Flow 原片与实拍视频登记为同作品已认可素材，使其合法进入本委托冻结清单。
+  for (const [itemId, ref] of [
+    ["i_flow", { artifactId: flowOriginal.artifactId, revisionId: flowOriginal.revisionId }],
+    ["i_upload", { artifactId: uploadVideo.artifactId, revisionId: uploadVideo.v2RevisionId! }],
+  ] as const) {
+    db.prepare(
+      `INSERT INTO work_review_confirmations(id,owner_id,conversation_id,subject_scope,work_id,group_id,item_id,action,subject_json,source_kind,source_id,created_at)
+       VALUES(?,?,?, 'work_item', ?, 'g_assets', ?, 'approve', ?, 'user_message', ?, ?)`,
+    ).run(
+      newAgentId("conf"),
+      ownerId,
+      conversationId,
+      seeded.workId,
+      itemId,
+      JSON.stringify({ kind: "artifact_revision", ...ref }),
+      oldMsgId,
+      clock(),
+    );
+  }
+
+  let prepareRes: CapturedToolResult | undefined;
+  await sendTurn(
+    runtime,
+    conversationId,
+    "把这段免费配音、实拍视频和已认可原片全权交给你做成完整成片，出好后直接合并成 10 秒成片，不用等我，不要追加付费",
+    [
+      fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId: seeded.workId,
+          title: "导览免费配音",
+          purpose: "draft",
+          scope: "生成免费旁白",
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          inputSources: [seeded.content],
+          reviewInputs: [],
+          finalOutput: { operationId: "op_tts", outputSlot: "a1" },
+          operations: [{
+            operationId: "op_tts",
+            outputSlot: "a1",
+            kind: "speech",
+            model: freeSpeechBinding,
+            inputs: [seeded.content],
+            parameters: { voiceId: "zh-CN-XiaoxiaoNeural", format: "wav" },
+          }],
+        },
+      }))]),
+      ctx => {
+        prepareRes = lastToolResult(ctx);
+        return fauxAssistantMessage("免费配音提案已准备好，请确认。");
+      },
+    ],
+  );
+  assert.ok(prepareRes && !prepareRes.isError, `0 元免费配音提案应获准创建: ${prepareRes ? textsOf(prepareRes.parts).join("\n") : ""}`);
+  const preparedProposalId = /"proposalId":"([^"]+)"/.exec(textsOf(prepareRes!.parts)[0] ?? "")?.[1] ?? null;
+  assert.ok(preparedProposalId, "应返回 proposalId");
+  const armed = getContinuationForProposal(db, preparedProposalId!);
+  assert.equal(armed?.state, "armed_on_proposal", "混合来源明确完整成片委托应武装自动续剪");
+
+  // 预置续剪回合的 Faux 响应：检查工具白名单收窄（不含 review_media/prepare_production），再执行混合来源 direct 剪辑。
+  let continuationTools: string[] = [];
+  let continuationEditRes: CapturedToolResult | undefined;
+  runtime.host.faux!.setResponses([
+    ctx => {
+      continuationTools = getCurrentTools(ctx.messages).map(tool => tool.name);
+      return fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
+        action: "direct",
+        workId: seeded.workId,
+        clips: [
+          { source: { artifactId: uploadVideo.artifactId, revisionId: uploadVideo.v2RevisionId! }, startMs: 0, endMs: 5000 },
+          { source: { artifactId: flowOriginal.artifactId, revisionId: flowOriginal.revisionId }, startMs: 0, endMs: 5000 },
+        ],
+      }))]);
+    },
+    ctx => {
+      continuationEditRes = lastToolResult(ctx);
+      return fauxAssistantMessage("已自动完成混合来源本地成片剪辑。");
+    },
+  ]);
+
+  const proposalRow = db.prepare("SELECT digest FROM proposals WHERE id = ?").get(preparedProposalId!) as { digest: string };
+  await runtime.service.acceptProposal(ownerId, preparedProposalId!, {
+    commandId: cmd(),
+    proposalDigest: proposalRow.digest,
+  });
+
+  // 等待配音运行成功并自动触发续剪完成。
+  await until(async () => {
+    const row = getContinuationForProposal(db, preparedProposalId!);
+    return row?.state === "completed";
+  }, "混合来源自动续剪完成");
+  await waitIdle(runtime, conversationId);
+
+  assert.ok(!continuationTools.includes("review_media"), "自动续剪回合不得暴露 review_media");
+  assert.ok(!continuationTools.includes("prepare_production"), "自动续剪回合不得暴露 prepare_production");
+  assert.ok(continuationTools.includes("edit_video") && continuationTools.includes("render_project"));
+  assert.equal(continuationEditRes?.isError, false, `混合来源自动续剪 direct 应成功: ${continuationEditRes ? textsOf(continuationEditRes.parts).join("\n") : ""}`);
+
+  // 等待续剪产出的本地渲染完成，验证成片确实落盘且避免清理时残留子进程。
+  const contFinal = getContinuationForProposal(db, preparedProposalId!);
+  assert.ok(contFinal?.delivery_run_id, "自动续剪应登记 delivery_run_id");
+  await until(async () => {
+    const state = (db.prepare("SELECT state FROM production_runs WHERE id = ?").get(contFinal!.delivery_run_id!) as { state: string }).state;
+    return state === "succeeded" || state === "failed";
+  }, "续剪交付本地渲染结束");
+  const deliveryRunState = (db.prepare("SELECT state FROM production_runs WHERE id = ?").get(contFinal!.delivery_run_id!) as { state: string }).state;
+  assert.equal(deliveryRunState, "succeeded", "混合来源续剪本地成片应成功落盘");
+
+  // 下一轮普通对话应恢复完整工具集（含 review_media）。
+  let normalToolsAfter: string[] = [];
+  await sendTurn(runtime, conversationId, "帮我看看成片", [
+    ctx => {
+      normalToolsAfter = getCurrentTools(ctx.messages).map(tool => tool.name);
+      return fauxAssistantMessage("好的。");
+    },
+  ]);
+  assert.ok(normalToolsAfter.includes("review_media"), "续剪结束后下一轮普通对话应恢复 review_media");
+});

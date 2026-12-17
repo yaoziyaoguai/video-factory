@@ -13029,5 +13029,330 @@
       },
       "reuseNote": "以上仅为只读元数据，不会自动加入本对话，也不代表允许外发画面。请先确认要复用的条目与版本，再通过输入框「作品库 → 素材」选入并发送。"
     }
+  },
+  {
+    "name": "mixed_concat with timeAnchors flipHorizontal visualPatches and audioProtection",
+    "schema": "RenderParameters",
+    "valid": true,
+    "value": {
+      "assembly": "mixed_concat",
+      "format": "mp4",
+      "width": 1280,
+      "height": 720,
+      "fps": 24,
+      "segments": [
+        {
+          "kind": "video",
+          "inputSlot": 0,
+          "startMs": 0,
+          "durationMs": 4000,
+          "originalGain": 1,
+          "flipHorizontal": true,
+          "timeAnchors": [
+            {
+              "sourceMs": 0,
+              "targetMs": 0
+            },
+            {
+              "sourceMs": 1800,
+              "targetMs": 2000
+            },
+            {
+              "sourceMs": 3600,
+              "targetMs": 4000
+            }
+          ]
+        }
+      ],
+      "segmentIds": [
+        "seg_1"
+      ],
+      "visualPatches": [
+        {
+          "id": "patch_blur_1",
+          "kind": "blur_mask",
+          "startMs": 500,
+          "endMs": 3500,
+          "keyframes": [
+            {
+              "timeMs": 500,
+              "x": 0.1,
+              "y": 0.12,
+              "width": 0.2,
+              "height": 0.08
+            },
+            {
+              "timeMs": 3500,
+              "x": 0.16,
+              "y": 0.14,
+              "width": 0.2,
+              "height": 0.08,
+              "rotationDeg": 4
+            }
+          ],
+          "blurStrength": 14,
+          "feather": 0.2,
+          "opacity": 1
+        },
+        {
+          "id": "patch_text_1",
+          "kind": "text_patch",
+          "startMs": 500,
+          "endMs": 3500,
+          "keyframes": [
+            {
+              "timeMs": 500,
+              "x": 0.1,
+              "y": 0.12,
+              "width": 0.2,
+              "height": 0.08
+            }
+          ],
+          "text": "示例标签",
+          "textColor": "#FFFFFF",
+          "backgroundColor": "#141923",
+          "backgroundOpacity": 0.85,
+          "backdropBlur": 8,
+          "fontWeight": "bold"
+        },
+        {
+          "id": "patch_img_1",
+          "kind": "image_patch",
+          "startMs": 1000,
+          "endMs": 3000,
+          "keyframes": [
+            {
+              "timeMs": 1000,
+              "x": 0.72,
+              "y": 0.08,
+              "width": 0.18,
+              "height": 0.12
+            }
+          ],
+          "inputSlot": 1,
+          "fitMode": "contain",
+          "opacity": 0.9
+        }
+      ],
+      "audioProtection": "copy_if_compatible"
+    }
+  },
+  {
+    "name": "mixed_concat rejects timeAnchors with single anchor",
+    "schema": "RenderParameters",
+    "valid": false,
+    "value": {
+      "assembly": "mixed_concat",
+      "format": "mp4",
+      "width": 1280,
+      "height": 720,
+      "fps": 24,
+      "segments": [
+        {
+          "kind": "video",
+          "inputSlot": 0,
+          "startMs": 0,
+          "durationMs": 4000,
+          "timeAnchors": [
+            {
+              "sourceMs": 0,
+              "targetMs": 0
+            }
+          ]
+        }
+      ],
+      "segmentIds": [
+        "seg_1"
+      ]
+    }
+  },
+  {
+    "name": "mixed_concat rejects visualPatch with invalid hex color",
+    "schema": "RenderParameters",
+    "valid": false,
+    "value": {
+      "assembly": "mixed_concat",
+      "format": "mp4",
+      "width": 1280,
+      "height": 720,
+      "fps": 24,
+      "segments": [
+        {
+          "kind": "video",
+          "inputSlot": 0,
+          "startMs": 0,
+          "durationMs": 4000
+        }
+      ],
+      "segmentIds": [
+        "seg_1"
+      ],
+      "visualPatches": [
+        {
+          "kind": "text_patch",
+          "startMs": 0,
+          "endMs": 2000,
+          "keyframes": [
+            {
+              "timeMs": 0,
+              "x": 0.1,
+              "y": 0.1,
+              "width": 0.2,
+              "height": 0.1
+            }
+          ],
+          "text": "标题",
+          "textColor": "red;rm -rf /"
+        }
+      ]
+    }
+  },
+  {
+    "name": "edit_video patch with segmentTransforms visualPatches and audioProtection",
+    "schema": "ToolEditVideo",
+    "valid": true,
+    "value": {
+      "action": "patch",
+      "workId": "work_1",
+      "sourceVideo": {
+        "artifactId": "video_1",
+        "revisionId": "video_v1"
+      },
+      "segmentTransforms": [
+        {
+          "startMs": 1000,
+          "endMs": 3000,
+          "flipHorizontal": true,
+          "timeAnchors": [
+            {
+              "sourceMs": 0,
+              "targetMs": 0
+            },
+            {
+              "sourceMs": 900,
+              "targetMs": 1000
+            },
+            {
+              "sourceMs": 2000,
+              "targetMs": 2000
+            }
+          ]
+        }
+      ],
+      "visualPatches": [
+        {
+          "kind": "image_patch",
+          "startMs": 1000,
+          "endMs": 3000,
+          "keyframes": [
+            {
+              "timeMs": 1000,
+              "x": 0.15,
+              "y": 0.15,
+              "width": 0.2,
+              "height": 0.1
+            }
+          ],
+          "source": {
+            "artifactId": "logo_1",
+            "revisionId": "logo_v1"
+          },
+          "fitMode": "contain"
+        }
+      ],
+      "audioProtection": "copy_if_compatible"
+    }
+  },
+  {
+    "name": "edit_video patch rejects image_patch with raw path instead of source revision",
+    "schema": "ToolEditVideo",
+    "valid": false,
+    "value": {
+      "action": "patch",
+      "workId": "work_1",
+      "sourceVideo": {
+        "artifactId": "video_1",
+        "revisionId": "video_v1"
+      },
+      "visualPatches": [
+        {
+          "kind": "image_patch",
+          "startMs": 0,
+          "endMs": 2000,
+          "keyframes": [
+            {
+              "timeMs": 0,
+              "x": 0.1,
+              "y": 0.1,
+              "width": 0.2,
+              "height": 0.1
+            }
+          ],
+          "filePath": "/etc/passwd"
+        }
+      ]
+    }
+  },
+  {
+    "name": "edit_video patch with styled caption text_patch and windowed same-source subtitles",
+    "schema": "ToolEditVideo",
+    "valid": true,
+    "value": {
+      "action": "patch",
+      "workId": "work_1",
+      "sourceVideo": {
+        "artifactId": "video_1",
+        "revisionId": "video_v1"
+      },
+      "visualPatches": [
+        {
+          "kind": "text_patch",
+          "startMs": 1020,
+          "endMs": 2980,
+          "keyframes": [
+            {
+              "timeMs": 1020,
+              "x": 0.1,
+              "y": 0.82,
+              "width": 0.8,
+              "height": 0.1
+            }
+          ],
+          "text": "替换区间配字",
+          "textColor": "#FFFFFF",
+          "fontSize": 42,
+          "outlineColor": "#000000",
+          "outlineWidth": 3,
+          "shadow": true,
+          "align": "center"
+        }
+      ],
+      "subtitles": {
+        "track": {
+          "artifactId": "sub_1",
+          "revisionId": "sub_v1"
+        },
+        "mode": "burn_in",
+        "windows": [
+          {
+            "startMs": 1020,
+            "endMs": 2980
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "RenderSubtitles rejects empty windows array",
+    "schema": "RenderSubtitles",
+    "valid": false,
+    "value": {
+      "track": {
+        "artifactId": "sub_1",
+        "revisionId": "sub_v1"
+      },
+      "mode": "burn_in",
+      "windows": []
+    }
   }
 ]

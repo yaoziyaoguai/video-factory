@@ -3,7 +3,16 @@ import { FRAMING_PRESETS, isFramingPreset } from "../../shared/agent/edit-assemb
 import { AgentError } from "./errors.js";
 
 type Target = { width: number; height: number; fps: RenderFrameRate; fitMode?: RenderFitMode };
-type SegmentStyle = { fitMode?: RenderFitMode; kenBurns?: StillMotion; framing?: FramingPreset; durationMs?: number; frames?: number };
+type SegmentStyle = {
+  fitMode?: RenderFitMode;
+  kenBurns?: StillMotion;
+  framing?: FramingPreset;
+  durationMs?: number;
+  frames?: number;
+  flipHorizontal?: boolean;
+  /** true 时上游分段重定时已完成 fps 与精确帧预算锁定，本层只做画幅归一化与镜像。 */
+  preTimed?: boolean;
+};
 
 // 使用方传入内部 FFmpeg 流标签和已经冻结的毫秒裁切。外部输入的样式仅能选择契约枚举。
 export function buildVisualNormalizeFilter(input: string, output: string, trim: string, target: Target, segment: SegmentStyle = {}): string {
@@ -18,7 +27,10 @@ export function buildVisualNormalizeFilter(input: string, output: string, trim: 
   const frameH = preset ? Math.max(height + 2, Math.round((height * preset.scale) / 2) * 2) : height;
   const budget = segment.frames === undefined ? "" :
     `:start_time=0:eof_action=pass,tpad=stop_mode=clone:stop=${segment.frames},trim=end_frame=${segment.frames},settb=1/${fps},setpts=N`;
-  const base = `[${input}]${trim},fps=${fps}${budget},scale=w='max(2,trunc(iw*if(gt(sar,0),sar,1)/2)*2)':h=ih,setsar=1`;
+  const timingPrefix = segment.preTimed
+    ? (trim ? `${trim},` : "")
+    : `${trim},fps=${fps}${budget},`;
+  const base = `[${input}]${timingPrefix}scale=w='max(2,trunc(iw*if(gt(sar,0),sar,1)/2)*2)':h=ih,setsar=1`;
   const scale = (w: number, h: number, how: "increase" | "decrease") =>
     `scale=${w}:${h}:force_original_aspect_ratio=${how}:force_divisible_by=2:out_color_matrix=bt709:out_range=tv`;
   const front = scale(frameW, frameH, "decrease");
@@ -43,5 +55,10 @@ export function buildVisualNormalizeFilter(input: string, output: string, trim: 
     const x = segment.kenBurns === "pan" ? `(iw-iw/zoom)*${progress}` : "(iw-iw/zoom)/2";
     graph += `,zoompan=z='${z}':x='${x}':y='(ih-ih/zoom)/2':d=1:s=${width}x${height}:fps=${fps}`;
   }
-  return `${graph},setsar=1,format=yuv420p[${output}]`;
+  // 水平镜像放在画幅/构图之后、贴片/字卡/字幕之前，确保贴片与字幕按最终正方向可读叠加。
+  if (segment.flipHorizontal) {
+    graph += ",hflip";
+  }
+  const timebaseTail = segment.preTimed ? `,settb=1/${fps},setpts=N` : "";
+  return `${graph},setsar=1${timebaseTail},format=yuv420p[${output}]`;
 }

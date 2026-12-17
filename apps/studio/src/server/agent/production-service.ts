@@ -22,6 +22,7 @@ import { validatorFor } from "./validate.js";
 import { ProductionBlobs } from "./production-blobs.js";
 import { runRow, terminal, toRun, type RunRow } from "./production-store.js";
 import { bindContinuationToRun, cancelContinuationForRun, hasWaitingContinuationForRun } from "./director/continuation.js";
+import { readRunContinuityDetail, type RunContinuityDetail } from "./director/run-continuity.js";
 
 export type ProductionCrashPoint = "before-admission-commit" | "after-admission-commit" | "after-attempt-prepared" | "after-submit-started" | "before-result-commit" | "after-result-commit";
 export type ProductionCrashHook = (point: ProductionCrashPoint) => void;
@@ -219,8 +220,32 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       if (workInFlight(this.db, work.id)) throw new AgentError("RUN_BUSY", "这件作品已经在制作中。");
       if (this.db.prepare("SELECT 1 FROM edit_jobs WHERE (work_id=? OR request_id=?) AND state IN ('queued','running','ready')").get(work.id, request.requestId))
         throw new AgentError("AUTHORIZATION_REQUIRED", "请先确认这版选段或取消建议，不能直接提交渲染。");
+      if (parent) {
+        const parentRow = runRow(this.db, parent);
+        if (parentRow.owner_id !== ownerId || parentRow.conversation_id !== conversationId || parentRow.work_id !== work.id) {
+          throw new AgentError("TARGET_SCOPE_MISMATCH", "继承或局部修改的原运行不属于当前作品。");
+        }
+      }
       const scope = { ownerId, conversationId };
       const inputSources = intent.inputSources.map(source => resolveContentSource(this.db, scope, source));
+      // 严禁跨作品误选：绑定到其他作品的媒体修订不得静默混入当前作品的本地渲染（会话级上传/库导入 work_id=NULL 照常放行）。
+      const assertSameWorkRevision = (artifactId: string) => {
+        const art = getArtifactRow(this.db, ownerId, artifactId);
+        if (!art || art.conversation_id !== conversationId) {
+          throw new AgentError("NOT_FOUND", "引用的素材修订不存在或不属于当前会话。");
+        }
+        if (art.work_id !== null && art.work_id !== work.id) {
+          throw new AgentError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属产物直接混入当前作品渲染。");
+        }
+      };
+      for (const source of inputSources) {
+        if (source.kind === "artifact_revision") assertSameWorkRevision(source.artifactId);
+      }
+      for (const op of intent.operations) {
+        for (const inp of op.inputs) {
+          if (inp.kind === "artifact_revision") assertSameWorkRevision(inp.artifactId);
+        }
+      }
       const reviewInputs = intent.reviewInputs.map(input => verifyReviewInput(this.db, scope, input, { workId: work.id }));
       const lastOperation = intent.operations[intent.operations.length - 1]!;
       // 认可门覆盖整个受理批次：视频输出不在最后一项时（如成片后追加封面图）同样受正式认可约束。
@@ -364,6 +389,10 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
   }
 
   get(ownerId: string, id: string): Run { return toRun(this.db, this.requireRun(ownerId, id)); }
+  readRunContinuity(ownerId: string, id: string): RunContinuityDetail {
+    this.requireRun(ownerId, id);
+    return readRunContinuityDetail(this.db, this.blobs, ownerId, id);
+  }
   requireRun(ownerId: string, id: string): RunRow {
     const row = runRow(this.db, id);
     if (row.owner_id !== ownerId) throw new AgentError("NOT_FOUND", "没有找到这个运行。");

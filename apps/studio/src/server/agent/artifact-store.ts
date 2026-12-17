@@ -1,6 +1,13 @@
 import { FLOW_EXTEND_MAX_OUTPUT_MS, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { renderedCues } from "./subtitle-service.js";
 import { cutClock } from "./cut-clock.js";
+import {
+  clipCuesToWindows,
+  collectVisualPatchSlots,
+  validateSubtitleWindows,
+  validateTimeAnchors,
+  validateVisualPatches,
+} from "./finishing-transforms.js";
 import { validateMusicTiming } from "./music-timeline.js";
 import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import type { AgentDatabase } from "./db.js";
@@ -1655,8 +1662,13 @@ export function normalizeOperationInputs(
         slotKinds.set(segment.inputSlot, segment.kind);
         const maybePicture = "pictureSource" in segment ? segment.pictureSource : undefined;
         const maybeFraming = "framing" in segment ? segment.framing : undefined;
-        if ((!mixedParameters || segment.kind !== "video") && (maybePicture !== undefined || maybeFraming !== undefined)) {
-          throw new AgentError("INVALID_INPUT", "仅 mixed_concat 视频片段支持覆盖画面或构图预设。");
+        const maybeTimeAnchors = "timeAnchors" in segment ? segment.timeAnchors : undefined;
+        const maybeFlip = "flipHorizontal" in segment ? segment.flipHorizontal : undefined;
+        if ((!mixedParameters || segment.kind !== "video") && (maybePicture !== undefined || maybeFraming !== undefined || maybeTimeAnchors !== undefined)) {
+          throw new AgentError("INVALID_INPUT", "仅 mixed_concat 视频片段支持分段重定时、覆盖画面或构图预设。");
+        }
+        if (!mixedParameters && maybeFlip !== undefined) {
+          throw new AgentError("INVALID_INPUT", "仅 mixed_concat 片段支持水平镜像。");
         }
         if (mixedParameters && segment.kind === "video") {
           if (maybeFraming !== undefined && !isFramingPreset(maybeFraming)) {
@@ -1672,6 +1684,20 @@ export function normalizeOperationInputs(
               throw new AgentError("INVALID_INPUT", "覆盖画面槽位只能引用视频输入，不能与图片槽位冲突。");
             }
             slotKinds.set(picSlot, "video");
+          }
+        }
+      }
+      if (mixedParameters?.visualPatches) {
+        for (const patch of mixedParameters.visualPatches) {
+          if (patch.kind === "image_patch") {
+            if (typeof patch.inputSlot !== "number" || !Number.isInteger(patch.inputSlot) || patch.inputSlot < 0) {
+              throw new AgentError("INVALID_INPUT", "图片贴片必须指定有效的非负整数输入槽位。");
+            }
+            const existingPatch = slotKinds.get(patch.inputSlot);
+            if (existingPatch && existingPatch !== "image") {
+              throw new AgentError("INVALID_INPUT", "图片贴片槽位只能引用图片输入，不能与视频槽位冲突。");
+            }
+            slotKinds.set(patch.inputSlot, "image");
           }
         }
       }
@@ -1799,23 +1825,57 @@ export function normalizeOperationInputs(
     }
     const frozenParameters: RenderParameters | null = !parameters || parameters.assembly === "code_project" ? parameters
       : { ...parameters, ...resolveRenderCanvas(parameters, op.inputs, facts, operations, renderParameters, probes) };
-    if (frozenParameters?.assembly === "timed_narrated_concat" || frozenParameters?.assembly === "mixed_concat")
-      cutClock(frozenParameters.segments, frozenParameters.fps);
+    const frozenClock = frozenParameters?.assembly === "timed_narrated_concat" || frozenParameters?.assembly === "mixed_concat"
+      ? cutClock(frozenParameters.segments, frozenParameters.fps)
+      : null;
     if (timelineParameters) {
       // 视频裁切必须落在源文件真实时长内；图片只接受实际可解码的图片。
       const seconds = (ms: number) => `${(ms / 1000).toFixed(ms % 100 === 0 ? 1 : 3)}s`;
-      for (const segment of timelineParameters.segments) {
+      for (const [order, segment] of timelineParameters.segments.entries()) {
         if (segment.kind !== "video") continue;
         const available = durations[segment.inputSlot] ?? 0;
-        if (available < segment.startMs + segment.durationMs) {
+        const mixedSeg = mixedParameters?.segments[order];
+        const maybeAnchors = mixedSeg?.kind === "video" ? mixedSeg.timeAnchors : undefined;
+        const picSource = mixedSeg?.kind === "video" ? mixedSeg.pictureSource : undefined;
+        const segFact = facts[segment.inputSlot];
+        const segBlobId = segFact?.kind === "blob" ? segFact.blobId
+          : segFact?.kind === "artifact_revision" && segFact.content.format === "media" ? segFact.content.blobId : null;
+        const segProbe = segBlobId ? probes?.get(segBlobId) : null;
+        const segInput = op.inputs[segment.inputSlot];
+        const segProducer = segInput?.kind === "operation_output" ? operations.get(segInput.producerOperationId) : null;
+        const segSilent = (segProbe?.ok && segProbe.kind === "video" && !segProbe.hasAudio)
+          || (segProducer?.kind === "video" && segProducer.parameters.audioMode === "none")
+          || ("originalGain" in segment && segment.originalGain === 0);
+        const usesBaseAudio = !segSilent || Boolean(picSource) || !maybeAnchors;
+        if (usesBaseAudio && available < segment.startMs + segment.durationMs) {
           throw new AgentError("INVALID_INPUT", `片段从 ${seconds(segment.startMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(available)}。`);
         }
-        if (mixedParameters && "pictureSource" in segment && segment.pictureSource) {
-          const picAvailable = durations[segment.pictureSource.inputSlot] ?? 0;
-          if (picAvailable < segment.pictureSource.startMs + segment.durationMs) {
-            throw new AgentError("INVALID_INPUT", `覆盖画面从 ${seconds(segment.pictureSource.startMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(picAvailable)}。`);
+        const picSlot = picSource ? picSource.inputSlot : segment.inputSlot;
+        const picStartMs = picSource ? picSource.startMs : segment.startMs;
+        const picAvailable = durations[picSlot] ?? 0;
+        if (maybeAnchors && frozenParameters?.assembly === "mixed_concat" && frozenClock) {
+          validateTimeAnchors(maybeAnchors, segment.durationMs, frozenParameters.fps, {
+            sourceAvailableMs: Math.max(0, picAvailable - picStartMs),
+            segmentStartMs: frozenClock[order]!.start,
+            expectedFrames: frozenClock[order]!.frames,
+            label: `第 ${order + 1} 段`,
+          });
+        } else if (picSource) {
+          if (picAvailable < picStartMs + segment.durationMs) {
+            throw new AgentError("INVALID_INPUT", `覆盖画面从 ${seconds(picStartMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(picAvailable)}。`);
           }
         }
+      }
+      if (frozenParameters?.assembly === "mixed_concat" && frozenParameters.visualPatches) {
+        for (const slot of collectVisualPatchSlots(frozenParameters.visualPatches)) {
+          if (slotVerified[slot] === false) {
+            throw new AgentError("INVALID_INPUT", "图片贴片输入不可读或不是有效图片。");
+          }
+        }
+        validateVisualPatches(frozenParameters.visualPatches, frozenParameters.width, frozenParameters.height, timedTargetMs, {
+          availableImageSlots: imageSlots,
+          fps: frozenParameters.fps,
+        });
       }
       const narration = narrationSlot === undefined ? 0 : durations[narrationSlot] ?? 0;
       const narrationStart = mixedParameters?.narration?.timelineStartMs ?? 0;
@@ -1897,6 +1957,7 @@ export function normalizeOperationInputs(
           }),
           ...(narrationSlot === undefined || (normalizedMixed.narration?.gain ?? 0) <= 0 ? [] : [sources[narrationSlot]!]),
           ...(isAudibleMixedMusic(normalizedMixed.music) ? [sources[normalizedMixed.music!.inputSlot]!] : []),
+          ...[...collectVisualPatchSlots(normalizedMixed.visualPatches)].map(slot => sources[slot]!),
         ]));
       } else {
         operationSources.set(id, mergeSources(timelineParameters
@@ -1955,7 +2016,12 @@ export function normalizeOperationInputs(
       }
       const slots=new Map<number,string>();
       facts.forEach((f,i)=>{if(f.kind==="blob")slots.set(i,f.blobId);else if(f.kind==="artifact_revision" && f.content.format==="media") slots.set(i,f.content.blobId);});
-      renderedCues(db, scope, workId, op.parameters, slots);
+      const projected = renderedCues(db, scope, workId, op.parameters, slots);
+      if (config.windows) {
+        const subFps = frozenParameters && "fps" in frozenParameters ? frozenParameters.fps : undefined;
+        validateSubtitleWindows(config.windows, timedTargetMs, subFps);
+        clipCuesToWindows(projected.cues, config.windows);
+      }
     }
     trusted.set(id, facts);
     visiting.delete(id); visited.add(id);

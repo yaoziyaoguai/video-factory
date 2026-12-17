@@ -39,7 +39,10 @@ export type FinalCutQcIssueCode =
   | "DATA_CARD_INVALID"
   | "BLACK_FRAMES"
   | "ALL_SILENT_AUDIO"
-  | "LONG_SILENCE_GAP";
+  | "LONG_SILENCE_GAP"
+  | "AUDIO_STREAM_COPY_FALLBACK";
+
+export type FinishingAudioMode = "reencoded" | "stream_copy" | "reencoded_fallback";
 
 export interface FinalCutQcIssue {
   code: FinalCutQcIssueCode;
@@ -60,6 +63,11 @@ export interface FinalCutExpectation {
   expectAudibleAudio?: boolean;
   expectedAudioSampleRate?: number;
   expectedAudioChannels?: number;
+  /** true 时表示本轮采用原音轨码流复制（-c:a copy），音频时长允许容器 AAC 帧级容差。 */
+  audioStreamCopied?: boolean;
+  /** 本次渲染实际采用的音轨模式及回退披露。 */
+  audioMode?: FinishingAudioMode;
+  audioFallbackReason?: string;
   /** 软字幕时验证容器确实封装了 mov_text 字幕流；硬字幕/软字幕同时核对字幕时间与布局边界。 */
   subtitles?: {
     mode: "soft" | "burn_in";
@@ -97,6 +105,8 @@ export interface FinalCutQcReport {
   placedDataCards: PlacedDataCard[];
   blockingIssues: FinalCutQcIssue[];
   warnings: FinalCutQcIssue[];
+  audioMode?: FinishingAudioMode;
+  audioFallbackReason?: string;
 }
 
 export interface FinishingQcReceipt {
@@ -106,11 +116,14 @@ export interface FinishingQcReceipt {
   width: number | null;
   height: number | null;
   fps: number | null;
+  frameCount?: number | null;
   durationMs: number | null;
   hasAudio: boolean;
   faststart: boolean;
   blackCount: number;
   silentRatio: number;
+  audioMode?: FinishingAudioMode;
+  audioFallbackReason?: string;
   warningCodes: FinalCutQcIssueCode[];
   blockingCodes: FinalCutQcIssueCode[];
   warnings: string[];
@@ -244,7 +257,8 @@ export async function inspectFinalCut(
         `画面 ${facts.frameCount ?? "?"} 帧（${facts.videoDurationMs} ms）与目标 ${expectedFrames} 帧（${targetMs} ms）不符。`,
       );
     }
-    if (expectation.expectAudio && (facts.audioDurationMs === undefined || Math.abs(facts.audioDurationMs - targetMs) > 1)) {
+    const audioToleranceMs = expectation.audioStreamCopied ? 80 : 1;
+    if (expectation.expectAudio && (facts.audioDurationMs === undefined || Math.abs(facts.audioDurationMs - targetMs) > audioToleranceMs)) {
       pushIssue(
         "AV_SYNC_DRIFT",
         "blocking",
@@ -360,6 +374,15 @@ export async function inspectFinalCut(
     }
   }
 
+  // 7) 音轨码流复制回退时必须显式记录非阻断披露，禁止静默忽略 audioProtection。
+  if (expectation.audioMode === "reencoded_fallback" && expectation.audioFallbackReason) {
+    pushIssue(
+      "AUDIO_STREAM_COPY_FALLBACK",
+      "warning",
+      `已请求保护原音轨码流，但${expectation.audioFallbackReason}，已回退为 48kHz 立体声重编码。`,
+    );
+  }
+
   return {
     ok: blockingIssues.length === 0,
     checkedAt,
@@ -373,6 +396,8 @@ export async function inspectFinalCut(
     placedDataCards,
     blockingIssues,
     warnings,
+    ...(expectation.audioMode ? { audioMode: expectation.audioMode } : {}),
+    ...(expectation.audioFallbackReason ? { audioFallbackReason: expectation.audioFallbackReason } : {}),
   };
 }
 
@@ -385,11 +410,14 @@ export function serializeFinishingQcReceipt(report: FinalCutQcReport): string {
     width: report.facts ? (report.facts.displayWidth ?? report.facts.width) : null,
     height: report.facts ? (report.facts.displayHeight ?? report.facts.height) : null,
     fps: report.facts?.frameRate ?? null,
+    ...(report.facts?.frameCount !== undefined ? { frameCount: report.facts.frameCount } : {}),
     durationMs: report.facts?.videoDurationMs ?? null,
     hasAudio: Boolean(report.facts?.hasAudio),
     faststart: Boolean(report.faststart?.faststart),
     blackCount: report.blackIntervals.length,
     silentRatio: report.silentRatio,
+    ...(report.audioMode ? { audioMode: report.audioMode } : {}),
+    ...(report.audioFallbackReason ? { audioFallbackReason: report.audioFallbackReason } : {}),
     warningCodes: report.warnings.map(item => item.code),
     blockingCodes: report.blockingIssues.map(item => item.code),
     warnings: report.warnings.map(item => item.message),

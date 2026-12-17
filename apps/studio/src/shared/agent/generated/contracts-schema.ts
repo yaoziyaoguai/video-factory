@@ -3487,6 +3487,12 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "dataCards": {
               "$ref": "#/$defs/MixedConcatDataCards"
+            },
+            "visualPatches": {
+              "$ref": "#/$defs/MixedConcatVisualPatches"
+            },
+            "audioProtection": {
+              "$ref": "#/$defs/MixedConcatAudioProtection"
             }
           },
           "required": [
@@ -12369,6 +12375,12 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "dataCards": {
               "$ref": "#/$defs/MixedConcatDataCards"
+            },
+            "visualPatches": {
+              "$ref": "#/$defs/MixedConcatVisualPatches"
+            },
+            "audioProtection": {
+              "$ref": "#/$defs/MixedConcatAudioProtection"
             }
           },
           "required": [
@@ -12601,6 +12613,12 @@ export const contractsSchema: Record<string, unknown> = {
               },
               "framing": {
                 "$ref": "#/$defs/FramingPreset"
+              },
+              "timeAnchors": {
+                "$ref": "#/$defs/VisualTimeAnchors"
+              },
+              "flipHorizontal": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -12633,6 +12651,9 @@ export const contractsSchema: Record<string, unknown> = {
               },
               "kenBurns": {
                 "$ref": "#/$defs/StillMotion"
+              },
+              "flipHorizontal": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -12961,6 +12982,12 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "kenBurns": {
           "$ref": "#/$defs/StillMotion"
+        },
+        "timeAnchors": {
+          "$ref": "#/$defs/VisualTimeAnchors"
+        },
+        "flipHorizontal": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -13338,6 +13365,9 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "layout": {
           "$ref": "#/$defs/SubtitleLayout"
+        },
+        "windows": {
+          "$ref": "#/$defs/SubtitleWindows"
         }
       },
       "required": [
@@ -15979,6 +16009,12 @@ export const contractsSchema: Record<string, unknown> = {
                   },
                   "framing": {
                     "$ref": "#/$defs/FramingPreset"
+                  },
+                  "timeAnchors": {
+                    "$ref": "#/$defs/VisualTimeAnchors"
+                  },
+                  "flipHorizontal": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -16007,6 +16043,12 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "dataCards": {
               "$ref": "#/$defs/MixedConcatDataCards"
+            },
+            "visualPatches": {
+              "$ref": "#/$defs/EditVisualPatches"
+            },
+            "audioProtection": {
+              "$ref": "#/$defs/MixedConcatAudioProtection"
             }
           },
           "required": [
@@ -16107,6 +16149,34 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "restoreRevisionId": {
               "$ref": "#/$defs/Id"
+            },
+            "segmentTransforms": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EditSegmentTransform"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "visualPatches": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EditVisualPatches"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "audioProtection": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MixedConcatAudioProtection"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -16883,6 +16953,397 @@ export const contractsSchema: Record<string, unknown> = {
         "summary"
       ],
       "additionalProperties": false
+    },
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "VisualTimeAnchor": {
+      "type": "object",
+      "properties": {
+        "sourceMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        },
+        "targetMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        }
+      },
+      "required": [
+        "sourceMs",
+        "targetMs"
+      ],
+      "additionalProperties": false
+    },
+    "VisualTimeAnchors": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/VisualTimeAnchor"
+      },
+      "minItems": 2,
+      "maxItems": 16,
+      "description": "单调受限(0.25x-4x)分段画面重定时锚点，不改原声。"
+    },
+    "NormalizedTrackKeyframe": {
+      "type": "object",
+      "properties": {
+        "timeMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "height": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "rotationDeg": {
+          "type": "number",
+          "minimum": -45,
+          "maximum": 45
+        }
+      },
+      "required": [
+        "timeMs",
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false
+    },
+    "VisualPatchFitMode": {
+      "type": "string",
+      "enum": [
+        "contain",
+        "cover",
+        "stretch"
+      ]
+    },
+    "MixedConcatVisualPatch": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/VisualPatchKind"
+        },
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 119999
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "keyframes": {
+          "$ref": "#/$defs/VisualPatchKeyframes"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "blurStrength": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 40
+        },
+        "backdropBlur": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 40
+        },
+        "feather": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.45
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "textColor": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "backgroundColor": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "backgroundOpacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "fontWeight": {
+          "type": "string",
+          "enum": [
+            "regular",
+            "bold"
+          ]
+        },
+        "fitMode": {
+          "$ref": "#/$defs/VisualPatchFitMode"
+        },
+        "inputSlot": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 23
+        },
+        "fontSize": {
+          "type": "integer",
+          "minimum": 12,
+          "maximum": 120
+        },
+        "outlineColor": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "outlineWidth": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 8
+        },
+        "shadow": {
+          "type": "boolean"
+        },
+        "align": {
+          "$ref": "#/$defs/VisualPatchAlign"
+        }
+      },
+      "required": [
+        "kind",
+        "startMs",
+        "endMs",
+        "keyframes"
+      ],
+      "additionalProperties": false
+    },
+    "MixedConcatVisualPatches": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MixedConcatVisualPatch"
+      },
+      "minItems": 1,
+      "maxItems": 32,
+      "description": "归一化移动柔化遮罩/安全文字/图片贴片，先于字卡与字幕合成。"
+    },
+    "EditVisualPatch": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/VisualPatchKind"
+        },
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 119999
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "keyframes": {
+          "$ref": "#/$defs/VisualPatchKeyframes"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "blurStrength": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 40
+        },
+        "backdropBlur": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 40
+        },
+        "feather": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.45
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "textColor": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "backgroundColor": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "backgroundOpacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "fontWeight": {
+          "type": "string",
+          "enum": [
+            "regular",
+            "bold"
+          ]
+        },
+        "fitMode": {
+          "$ref": "#/$defs/VisualPatchFitMode"
+        },
+        "source": {
+          "$ref": "#/$defs/RevisionRef"
+        },
+        "fontSize": {
+          "type": "integer",
+          "minimum": 12,
+          "maximum": 120
+        },
+        "outlineColor": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "outlineWidth": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 8
+        },
+        "shadow": {
+          "type": "boolean"
+        },
+        "align": {
+          "$ref": "#/$defs/VisualPatchAlign"
+        }
+      },
+      "required": [
+        "kind",
+        "startMs",
+        "endMs",
+        "keyframes"
+      ],
+      "additionalProperties": false
+    },
+    "EditVisualPatches": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EditVisualPatch"
+      },
+      "minItems": 1,
+      "maxItems": 32,
+      "description": "归一化移动贴片；image_patch 须引用本会话图片 source。"
+    },
+    "EditSegmentTransform": {
+      "type": "object",
+      "properties": {
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 119999
+        },
+        "endMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "shotIndex": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24
+        },
+        "segmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "timeAnchors": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VisualTimeAnchors"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "flipHorizontal": {
+          "type": "boolean"
+        },
+        "fitMode": {
+          "$ref": "#/$defs/RenderFitMode"
+        },
+        "framing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FramingPreset"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "MixedConcatAudioProtection": {
+      "type": "string",
+      "enum": [
+        "copy_if_compatible",
+        "reencode"
+      ]
+    },
+    "VisualPatchKind": {
+      "type": "string",
+      "enum": [
+        "blur_mask",
+        "text_patch",
+        "image_patch"
+      ]
+    },
+    "VisualPatchKeyframes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NormalizedTrackKeyframe"
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "VisualPatchAlign": {
+      "type": "string",
+      "enum": [
+        "left",
+        "center",
+        "right"
+      ]
+    },
+    "SubtitleWindows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EditRange"
+      },
+      "minItems": 1,
+      "maxItems": 12
     }
   }
 };

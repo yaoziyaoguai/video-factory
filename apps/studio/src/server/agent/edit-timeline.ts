@@ -11,6 +11,8 @@ import type {
   MixedConcatAudioMix,
   MixedConcatDataCards,
   MixedConcatMusic,
+  MixedConcatVisualPatches,
+  RenderParameters,
   SubtitleLayout,
 } from "../../shared/agent/generated/contracts.js";
 import { FRAMING_PRESETS, isFramingPreset } from "../../shared/agent/edit-assembly.js";
@@ -62,6 +64,39 @@ interface Cut {
   motion?: string;
   framing?: FramingPreset;
 }
+type UnsupportedFinishingEffect = "timeAnchors" | "flipHorizontal" | "visualPatches";
+
+interface FinishingExportFallback {
+  effects: UnsupportedFinishingEffect[];
+  notice: string;
+  renderedMaster: string;
+  originalMedia: Array<{ slot: number; name: string; media: string; kind: Asset["kind"] }>;
+  visualPatches?: MixedConcatVisualPatches;
+}
+
+const FINISHING_EFFECT_LABELS: Record<UnsupportedFinishingEffect, string> = {
+  timeAnchors: "分段画面重定时",
+  flipHorizontal: "水平镜像",
+  visualPatches: "画面遮罩与贴片",
+};
+
+function detectNonLosslessFinishingEffects(
+  pars: RenderParameters | undefined,
+): UnsupportedFinishingEffect[] {
+  if (!pars || pars.assembly !== "mixed_concat") return [];
+  const effects: UnsupportedFinishingEffect[] = [];
+  if (pars.segments.some((s) => s.kind === "video" && "timeAnchors" in s && Boolean(s.timeAnchors?.length))) {
+    effects.push("timeAnchors");
+  }
+  if (pars.segments.some((s) => "flipHorizontal" in s && s.flipHorizontal === true)) {
+    effects.push("flipHorizontal");
+  }
+  if (pars.visualPatches?.length) {
+    effects.push("visualPatches");
+  }
+  return effects;
+}
+
 interface Timeline {
   name: string;
   fps: number;
@@ -76,6 +111,7 @@ interface Timeline {
   audioMix?: MixedConcatAudioMix;
   dataCards?: MixedConcatDataCards;
   subtitleLayout?: SubtitleLayout;
+  finishingFallback?: FinishingExportFallback;
   assets: Asset[];
   subtitles?: string;
 }
@@ -178,6 +214,7 @@ async function timeline(
     });
     at += length;
   }
+  let finishingFallback: FinishingExportFallback | undefined;
   if (!pars || pars.assembly === "code_project")
     picture(await asset(base, run.title), 0, final.durationMs, 1);
   else {
@@ -189,6 +226,7 @@ async function timeline(
         run.conversation_id,
         ref,
         runId,
+        run.work_id,
       );
       const name =
         ref.kind === "artifact_revision"
@@ -199,121 +237,142 @@ async function timeline(
           : "素材 " + (i + 1);
       slots.push(await asset(blob, name));
     }
-    if (pars.assembly === "ordered_concat")
-      for (const [i, a] of slots.entries())
-        picture(
-          a,
-          0,
-          a.duration!,
-          pars.audioMode === "preserve" ? 1 : 0,
-          pars.visualStyles?.find((style) => style.inputSlot === i)?.fitMode ??
-            pars.fitMode,
-        );
-    else if (pars.assembly === "narrated_concat")
-      for (const slot of pars.videoInputSlots) {
-        const a = slots[slot]!;
-        picture(
-          a,
-          0,
-          a.duration!,
-          0,
-          pars.visualStyles?.find((style) => style.inputSlot === slot)
-            ?.fitMode ?? pars.fitMode,
-        );
-      }
-    else
-      for (const s of pars.segments) {
-        const originalGain =
-          pars.assembly === "mixed_concat" && s.kind === "video"
-            ? "originalGain" in s
-              ? (s.originalGain ?? 1)
-              : 1
-            : 0;
-        const framing = pars.assembly === "mixed_concat" && s.kind === "video" && "framing" in s ? s.framing : undefined;
-        const picSource = pars.assembly === "mixed_concat" && s.kind === "video" && "pictureSource" in s ? s.pictureSource : undefined;
-        const splitPicture = s.kind === "video" && picSource !== undefined && (picSource.inputSlot !== s.inputSlot || picSource.startMs !== s.startMs);
-        if (splitPicture && s.kind === "video" && picSource) {
-          const audioAsset = slots[s.inputSlot]!;
-          if (originalGain > 0 && audioAsset.audio) {
-            bridgeAudio.push({
-              asset: audioAsset,
-              at,
-              start: s.startMs,
-              length: s.durationMs,
-              gain: originalGain,
-            });
-          }
+    const nonLosslessEffects = detectNonLosslessFinishingEffects(pars);
+    if (nonLosslessEffects.length > 0 && pars.assembly === "mixed_concat") {
+      // 外部工程（FCPXML/OTIO/剪映草稿）无法无损表达分段重定时/镜像/贴片；
+      // 沿用成片扁平化主轨机制保留可播放精修成片与全部原始素材，不冒充原生可分层效果、不静默丢改动。
+      const master = await asset(base, `${run.title}（主轨成片）`);
+      picture(master, 0, final.durationMs, 1);
+      const labels = nonLosslessEffects.map((effect) => FINISHING_EFFECT_LABELS[effect]).join("、");
+      finishingFallback = {
+        effects: nonLosslessEffects,
+        notice: `${labels} 已合入主轨成片，在外部剪辑软件中无法单独调整。原素材保存在 media/ 目录，署名见 ATTRIBUTION.txt。要修改这些效果，请回到 Frame 的原作品。`,
+        renderedMaster: master.path,
+        originalMedia: slots.map((item, slot) => ({
+          slot,
+          name: item.name,
+          media: item.path,
+          kind: item.kind,
+        })),
+        ...(pars.visualPatches?.length ? { visualPatches: pars.visualPatches } : {}),
+      };
+    } else {
+      if (pars.assembly === "ordered_concat")
+        for (const [i, a] of slots.entries())
           picture(
-            slots[picSource.inputSlot]!,
-            picSource.startMs,
-            s.durationMs,
+            a,
             0,
-            s.fitMode ?? pars.fitMode,
-            undefined,
-            framing,
+            a.duration!,
+            pars.audioMode === "preserve" ? 1 : 0,
+            pars.visualStyles?.find((style) => style.inputSlot === i)?.fitMode ??
+              pars.fitMode,
           );
-        } else {
+      else if (pars.assembly === "narrated_concat")
+        for (const slot of pars.videoInputSlots) {
+          const a = slots[slot]!;
           picture(
-            slots[s.inputSlot]!,
-            s.kind === "video" ? s.startMs : 0,
-            s.durationMs,
-            originalGain,
-            s.fitMode ?? pars.fitMode,
-            s.kind === "image" ? s.kenBurns : undefined,
-            framing,
+            a,
+            0,
+            a.duration!,
+            0,
+            pars.visualStyles?.find((style) => style.inputSlot === slot)
+              ?.fitMode ?? pars.fitMode,
           );
         }
+      else
+        for (const s of pars.segments) {
+          const originalGain =
+            pars.assembly === "mixed_concat" && s.kind === "video"
+              ? "originalGain" in s
+                ? (s.originalGain ?? 1)
+                : 1
+              : 0;
+          const framing = pars.assembly === "mixed_concat" && s.kind === "video" && "framing" in s ? s.framing : undefined;
+          const picSource = pars.assembly === "mixed_concat" && s.kind === "video" && "pictureSource" in s ? s.pictureSource : undefined;
+          const splitPicture = s.kind === "video" && picSource !== undefined && (picSource.inputSlot !== s.inputSlot || picSource.startMs !== s.startMs);
+          if (splitPicture && s.kind === "video" && picSource) {
+            const audioAsset = slots[s.inputSlot]!;
+            if (originalGain > 0 && audioAsset.audio) {
+              bridgeAudio.push({
+                asset: audioAsset,
+                at,
+                start: s.startMs,
+                length: s.durationMs,
+                gain: originalGain,
+              });
+            }
+            picture(
+              slots[picSource.inputSlot]!,
+              picSource.startMs,
+              s.durationMs,
+              0,
+              s.fitMode ?? pars.fitMode,
+              undefined,
+              framing,
+            );
+          } else {
+            picture(
+              slots[s.inputSlot]!,
+              s.kind === "video" ? s.startMs : 0,
+              s.durationMs,
+              originalGain,
+              s.fitMode ?? pars.fitMode,
+              s.kind === "image" ? s.kenBurns : undefined,
+              framing,
+            );
+          }
+        }
+      if (
+        pars.assembly === "narrated_concat" &&
+        frame(final.videoDurationMs - at, pars.fps) > 0
+      ) {
+        // 最后一帧停留来自已经冻结的成片，源镜头不必虚构额外的可播放时段。
+        picture(
+          await asset(base, "旁白尾帧停留"),
+          at,
+          final.videoDurationMs - at,
+          0,
+        );
       }
-    if (
-      pars.assembly === "narrated_concat" &&
-      frame(final.videoDurationMs - at, pars.fps) > 0
-    ) {
-      // 最后一帧停留来自已经冻结的成片，源镜头不必虚构额外的可播放时段。
-      picture(
-        await asset(base, "旁白尾帧停留"),
-        at,
-        final.videoDurationMs - at,
-        0,
-      );
-    }
-    const narrator =
-      pars.assembly === "mixed_concat"
-        ? pars.narration
-        : "narrationInputSlot" in pars
-          ? { inputSlot: pars.narrationInputSlot, timelineStartMs: 0, gain: 1 }
-          : undefined;
-    if (narrator) {
-      const a = slots[narrator.inputSlot]!;
-      voice.push({
-        asset: a,
-        at: narrator.timelineStartMs,
-        start: 0,
-        length: Math.min(
-          a.duration!,
-          final.durationMs - narrator.timelineStartMs,
-        ),
-        gain: narrator.gain,
-      });
-    }
-    if (pars.assembly === "mixed_concat" && pars.music) {
-      const m = pars.music,
-        a = slots[m.inputSlot]!;
-      for (const w of musicWindows(m)) {
-        for (let done = 0; done < w.durationMs;) {
-          const offset = w.offsetMs + done;
-          const phase = offset % m.sourceDurationMs;
-          const len = Math.min(m.sourceDurationMs - phase, w.durationMs - done);
-          music.push({
-            asset: a,
-            at: w.timelineStartMs + done,
-            start: m.sourceStartMs + phase,
-            length: len,
-            gain: m.gain, offsetMs: offset, envelope: musicEnvelope(m, offset, len),
-            fadeIn: Math.min(len, Math.max(0, m.fadeInMs - offset)),
-            fadeOut: Math.min(len, Math.max(0, offset + len - (m.playDurationMs - m.fadeOutMs))),
-            duck: m.duckUnderNarration,
-          });
-          done += len;
+      const narrator =
+        pars.assembly === "mixed_concat"
+          ? pars.narration
+          : "narrationInputSlot" in pars
+            ? { inputSlot: pars.narrationInputSlot, timelineStartMs: 0, gain: 1 }
+            : undefined;
+      if (narrator) {
+        const a = slots[narrator.inputSlot]!;
+        voice.push({
+          asset: a,
+          at: narrator.timelineStartMs,
+          start: 0,
+          length: Math.min(
+            a.duration!,
+            final.durationMs - narrator.timelineStartMs,
+          ),
+          gain: narrator.gain,
+        });
+      }
+      if (pars.assembly === "mixed_concat" && pars.music) {
+        const m = pars.music,
+          a = slots[m.inputSlot]!;
+        for (const w of musicWindows(m)) {
+          for (let done = 0; done < w.durationMs;) {
+            const offset = w.offsetMs + done;
+            const phase = offset % m.sourceDurationMs;
+            const len = Math.min(m.sourceDurationMs - phase, w.durationMs - done);
+            music.push({
+              asset: a,
+              at: w.timelineStartMs + done,
+              start: m.sourceStartMs + phase,
+              length: len,
+              gain: m.gain, offsetMs: offset, envelope: musicEnvelope(m, offset, len),
+              fadeIn: Math.min(len, Math.max(0, m.fadeInMs - offset)),
+              fadeOut: Math.min(len, Math.max(0, offset + len - (m.playDurationMs - m.fadeOutMs))),
+              duck: m.duckUnderNarration,
+            });
+            done += len;
+          }
         }
       }
     }
@@ -337,12 +396,13 @@ async function timeline(
     bridgeAudio,
     voice,
     music,
-    ...(pars?.assembly === "mixed_concat" && pars.music ? { bed: pars.music } : {}),
+    ...(pars?.assembly === "mixed_concat" && pars.music && !finishingFallback ? { bed: pars.music } : {}),
     ...(pars?.assembly === "mixed_concat" && pars.audioMix ? { audioMix: pars.audioMix } : {}),
     ...(pars?.assembly === "mixed_concat" && pars.dataCards ? { dataCards: pars.dataCards } : {}),
     ...((pars?.assembly === "mixed_concat" || pars?.assembly === "timed_narrated_concat") && pars.subtitles?.layout
       ? { subtitleLayout: pars.subtitles.layout }
       : {}),
+    ...(finishingFallback ? { finishingFallback } : {}),
     assets: [...all.values()],
     ...((pars?.assembly === "mixed_concat" || pars?.assembly === "timed_narrated_concat") && pars.subtitles ? {
       subtitles: subtitleText(renderedCues(db, { ownerId: owner, conversationId: run.conversation_id }, run.work_id, pars,
@@ -513,7 +573,17 @@ function otio(t: Timeline) {
     {
       OTIO_SCHEMA: "Timeline.1",
       name: t.name,
-      metadata: {},
+      metadata: t.finishingFallback
+        ? {
+            Frame: {
+              exportMode: "flattened_finishing_master",
+              unsupportedEffects: t.finishingFallback.effects,
+              exportLimitation: t.finishingFallback.notice,
+              renderedMaster: t.finishingFallback.renderedMaster,
+              originalMedia: t.finishingFallback.originalMedia,
+            },
+          }
+        : {},
       global_start_time: rt(0),
       tracks: {
         OTIO_SCHEMA: "Stack.1",
@@ -771,11 +841,27 @@ export async function exportTimeline(
         ...(t.audioMix ? { audioMix: t.audioMix } : {}),
         ...(t.dataCards ? { dataCards: t.dataCards } : {}),
         ...(t.subtitleLayout ? { subtitleLayout: t.subtitleLayout } : {}),
+        ...(t.finishingFallback
+          ? {
+              exportMode: "flattened_finishing_master",
+              unsupportedEffects: t.finishingFallback.effects,
+              exportLimitation: t.finishingFallback.notice,
+              renderedMaster: t.finishingFallback.renderedMaster,
+              originalMedia: t.finishingFallback.originalMedia,
+              ...(t.finishingFallback.visualPatches ? { visualPatches: t.finishingFallback.visualPatches } : {}),
+            }
+          : {}),
       },
       null,
       2,
     ),
   });
+  if (t.finishingFallback) {
+    entries.push({
+      name: prefix + "EXPORT-LIMITATIONS.txt",
+      text: `Frame · 导出说明\n\n${t.finishingFallback.notice}\n\n主轨成片：${t.finishingFallback.renderedMaster}\n原素材：\n${t.finishingFallback.originalMedia.map((m) => `- [${m.slot}] ${m.name} (${m.kind}) -> ${m.media}`).join("\n")}\n`,
+    });
+  }
   entries.push({
     name: "ATTRIBUTION.txt",
     text: attribution(t.assets.filter(a => a.id !== "bed").map((a) => blobSources(db, a.blobId))),

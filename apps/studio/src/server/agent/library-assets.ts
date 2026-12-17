@@ -77,7 +77,26 @@ const SOURCE_CATEGORY_ALIASES: Record<LibraryAssetSourceCategory, string> = {
 };
 
 const PI_REUSE_NOTE =
-  "以上仅为只读元数据。查询不会把跨会话素材自动加入本对话，也不代表允许外发画面或音频。请先在对话中向用户确认要复用哪一条及哪个版本，再请用户点击输入框旁的「作品库 → 素材」选入并发送。";
+  "以上仅为只读有限元数据（不含敏感原文，不授予外发画面/音频或付费生成权限）。检索不会自动将跨会话素材加入当前对话；仅当用户本轮明确要求复用且唯一命中时才可在本地按 library_import 引用，否则请先向用户确认具体条目标题与版本，或引导用户通过输入框旁的「作品库 → 素材」选入。";
+
+// 凭据/密钥特征脱敏：既防止敏感凭据进入公开元数据，也防止通过关键词检索侧信道探测密钥片段。
+const SENSITIVE_SECRET_PATTERN = /(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|xox[a-z]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|authorization)\s*[:=]\s*[^\s,;'"`]{6,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi;
+
+function stripSensitivePatterns(text: string): string {
+  return text.replace(SENSITIVE_SECRET_PATTERN, " ");
+}
+
+function sanitizePublicTitle(text: string, fallback: string, maxLen = 200): string {
+  const cleaned = stripSensitivePatterns(text).replace(/\s+/gu, " ").trim();
+  return (cleaned || fallback).slice(0, maxLen);
+}
+
+function compactSearchText(text: string): string {
+  return text
+    .normalize("NFKC")
+    .toLocaleLowerCase()
+    .replace(/[\s,，、；;·|/+()（）【】[\]「」『』《》"'`\-—_:.。!！?？]+/gu, "");
+}
 
 /** 统一 UTF-16 码位降序比较：排序与游标过滤共用同一偏序，避免大小写/下划线 ID 在同时间戳下漏项或重复。 */
 function compareCodepointDesc(left: string, right: string): number {
@@ -137,6 +156,7 @@ interface ParsedOpMeta {
   modelId: string | null;
   durationSeconds: number | null;
   resolution: string | null;
+  promptSearchText: string;
 }
 
 interface InternalVersion extends LibraryAssetVersion {
@@ -148,6 +168,8 @@ interface InternalVersion extends LibraryAssetVersion {
   sourceDetail: string;
   conversationId: string;
   conversationTitle: string | null;
+  workId: string | null;
+  workTitle: string | null;
   provenance: MediaProvenance[];
   searchableExtras: string;
 }
@@ -197,13 +219,34 @@ function safeParseJson<T>(raw: string | null | undefined): T | null {
 interface RawOpSpec {
   kind?: string;
   model?: { providerId?: string; modelId?: string } | null;
-  parameters?: { durationSeconds?: number; resolution?: string };
+  parameters?: { durationSeconds?: number; resolution?: string; prompt?: string };
+  inputs?: Array<{ kind?: string; text?: string }>;
+}
+
+function extractOpPromptSearchText(opObj: RawOpSpec | null, snapshotSpecRaw: string | null | undefined): string {
+  const parts: string[] = [];
+  if (Array.isArray(opObj?.inputs)) {
+    for (const inp of opObj.inputs) {
+      if (inp?.kind === "text" && typeof inp.text === "string" && inp.text.trim()) {
+        parts.push(inp.text.trim().slice(0, 1500));
+      }
+    }
+  }
+  if (typeof opObj?.parameters?.prompt === "string" && opObj.parameters.prompt.trim()) {
+    parts.push(opObj.parameters.prompt.trim().slice(0, 1500));
+  }
+  if (snapshotSpecRaw) {
+    const snap = safeParseJson<{ title?: string; scope?: string }>(snapshotSpecRaw);
+    if (typeof snap?.title === "string" && snap.title.trim()) parts.push(snap.title.trim().slice(0, 240));
+    if (typeof snap?.scope === "string" && snap.scope.trim()) parts.push(snap.scope.trim().slice(0, 400));
+  }
+  return stripSensitivePatterns(parts.join(" "));
 }
 
 function parseOpMeta(opSpecRaw: string | null | undefined, snapshotSpecRaw: string | null | undefined, operationId: string | null | undefined): ParsedOpMeta {
   const fromOp = safeParseJson<RawOpSpec>(opSpecRaw);
   let opObj: RawOpSpec | null = fromOp;
-  if ((!opObj?.kind || !opObj?.model) && snapshotSpecRaw && operationId) {
+  if ((!opObj?.kind || !opObj?.model || !opObj?.inputs?.length) && snapshotSpecRaw && operationId) {
     const snap = safeParseJson<{ operations?: Array<Record<string, unknown>> }>(snapshotSpecRaw);
     const matched = snap?.operations?.find(entry => entry.operationId === operationId);
     if (matched) {
@@ -212,13 +255,17 @@ function parseOpMeta(opSpecRaw: string | null | undefined, snapshotSpecRaw: stri
         ? matched.model as { providerId?: string; modelId?: string }
         : null;
       const matchedParams = matched.parameters && typeof matched.parameters === "object"
-        ? matched.parameters as { durationSeconds?: number; resolution?: string }
+        ? matched.parameters as { durationSeconds?: number; resolution?: string; prompt?: string }
+        : undefined;
+      const matchedInputs = Array.isArray(matched.inputs)
+        ? matched.inputs as Array<{ kind?: string; text?: string }>
         : undefined;
       opObj = {
         ...(opObj ?? {}),
         ...(opObj?.kind !== undefined ? { kind: opObj.kind } : matchedKind !== undefined ? { kind: matchedKind } : {}),
         ...(opObj?.model !== undefined ? { model: opObj.model } : matchedModel !== null ? { model: matchedModel } : {}),
         ...(opObj?.parameters !== undefined ? { parameters: opObj.parameters } : matchedParams !== undefined ? { parameters: matchedParams } : {}),
+        ...(opObj?.inputs?.length ? { inputs: opObj.inputs } : matchedInputs?.length ? { inputs: matchedInputs } : {}),
       };
     }
   }
@@ -227,7 +274,8 @@ function parseOpMeta(opSpecRaw: string | null | undefined, snapshotSpecRaw: stri
   const modelId = opObj?.model && typeof opObj.model.modelId === "string" ? opObj.model.modelId : null;
   const durationSeconds = typeof opObj?.parameters?.durationSeconds === "number" ? opObj.parameters.durationSeconds : null;
   const resolution = typeof opObj?.parameters?.resolution === "string" ? opObj.parameters.resolution : null;
-  return { kind, providerId, modelId, durationSeconds, resolution };
+  const promptSearchText = extractOpPromptSearchText(opObj, snapshotSpecRaw);
+  return { kind, providerId, modelId, durationSeconds, resolution, promptSearchText };
 }
 
 function parseFlowDownloadResolution(usageRaw: string | null | undefined): string | null {
@@ -235,8 +283,8 @@ function parseFlowDownloadResolution(usageRaw: string | null | undefined): strin
   if (!usage) return null;
   if (typeof usage.resolution === "string" && usage.resolution.trim()) return usage.resolution.trim();
   const opt = usage.flow?.downloadOption;
-  if (opt === "1080p_free" || opt === "1080p_included" || opt === "1080p_credits") return "1080p";
-  if (opt === "720p_native") return "720p";
+  if (opt === "1080p_zero_credits" || opt === "1080p_free" || opt === "1080p_included" || opt === "1080p_credits") return "1080p";
+  if (opt === "720p_original" || opt === "720p_native") return "720p";
   return null;
 }
 
@@ -365,8 +413,50 @@ function collectConfirmationRevisionSets(db: AgentDatabase, ownerId: string): { 
   return { finalized, adopted };
 }
 
-function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefined, ownerId: string): Array<LibraryAsset & { _search: string }> {
+function collectSubtitleSearchByRevision(db: AgentDatabase, ownerId: string): {
+  bySourceRev: Map<string, string>;
+  bySubtitleRev: Map<string, string>;
+} {
+  const bySourceRev = new Map<string, string>();
+  const bySubtitleRev = new Map<string, string>();
+  const rows = db.prepare(`
+    SELECT r.id AS subtitle_rev_id, json_extract(r.content_json, '$.source.revisionId') AS source_rev_id, r.content_json
+    FROM artifact_revisions r
+    JOIN artifacts a ON a.id = r.artifact_id
+    WHERE a.owner_id = ?
+      AND json_extract(r.content_json, '$.format') = 'subtitles'
+    ORDER BY r.created_at DESC
+    LIMIT 256
+  `).all(ownerId) as Array<{ subtitle_rev_id: string; source_rev_id: string | null; content_json: string }>;
+  for (const row of rows) {
+    const parsed = safeParseJson<{ cues?: Array<{ text?: string }> }>(row.content_json);
+    const cueText = (parsed?.cues ?? [])
+      .map(cue => (typeof cue.text === "string" ? cue.text.trim() : ""))
+      .filter(Boolean)
+      .join(" ")
+      .slice(0, 1500);
+    if (!cueText) continue;
+    const clean = stripSensitivePatterns(cueText);
+    if (!bySubtitleRev.has(row.subtitle_rev_id)) bySubtitleRev.set(row.subtitle_rev_id, clean);
+    if (row.source_rev_id && !bySourceRev.has(row.source_rev_id)) bySourceRev.set(row.source_rev_id, clean);
+  }
+  return { bySourceRev, bySubtitleRev };
+}
+
+type CollectedOwnerAsset = LibraryAsset & {
+  _search: string;
+  _searchCompact: string;
+  _subjectSearch: string;
+  _subjectCompact: string;
+  _workId: string | null;
+  _workTitle: string | null;
+  _localDate: string;
+  _versionLocalDates: string[];
+};
+
+function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefined, ownerId: string): CollectedOwnerAsset[] {
   const { finalized, adopted } = collectConfirmationRevisionSets(db, ownerId);
+  const subtitleSearch = collectSubtitleSearchByRevision(db, ownerId);
   const groups = new Map<string, InternalVersion[]>();
   const coveredRunBlobs = new Set<string>();
   const coveredRunOpBlobs = new Set<string>();
@@ -390,6 +480,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       r.origin_kind,
       r.created_at AS rev_created_at,
       a.title AS artifact_title,
+      a.work_id AS artifact_work_id,
       a.conversation_id,
       c.title AS conversation_title,
       b.id AS blob_id,
@@ -399,6 +490,8 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       b.duration_ms,
       b.created_at AS blob_created_at,
       run.title AS run_title,
+      run.work_id AS run_work_id,
+      w.title AS work_title,
       snap.spec_json AS snapshot_spec_json
     FROM artifact_revisions r
     JOIN artifacts a ON a.id = r.artifact_id
@@ -408,6 +501,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
      AND b.owner_id = a.owner_id
      AND b.purged_at IS NULL
     LEFT JOIN production_runs run ON run.id = r.run_id AND run.owner_id = a.owner_id
+    LEFT JOIN works w ON w.id = COALESCE(a.work_id, run.work_id) AND w.owner_id = a.owner_id
     LEFT JOIN production_snapshots snap ON snap.id = run.snapshot_id
     WHERE a.owner_id = ?
       AND r.origin_kind <> 'library_import'
@@ -423,6 +517,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
     origin_kind: string;
     rev_created_at: string;
     artifact_title: string;
+    artifact_work_id: string | null;
     conversation_id: string;
     conversation_title: string | null;
     blob_id: string;
@@ -432,6 +527,8 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
     duration_ms: number | null;
     blob_created_at: string;
     run_title: string | null;
+    run_work_id: string | null;
+    work_title: string | null;
     snapshot_spec_json: string | null;
   }>;
 
@@ -508,7 +605,18 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       if (opRow) coveredRunOpBlobs.add(`${row.run_id}:${opRow.opId}:${row.blob_id}`);
     }
 
-    const title = (row.artifact_title || content.upload?.fileName || row.run_title || "未命名素材").trim().slice(0, 200);
+    const title = sanitizePublicTitle(row.artifact_title || content.upload?.fileName || row.run_title || "未命名素材", "未命名素材");
+    const linkedSubtitleSearch = subtitleSearch.bySourceRev.get(row.revision_id) ?? "";
+    const embeddedSubtitleSearch = content.subtitles
+      ? [content.subtitles.track, ...(content.subtitles.otherTracks ?? [])]
+          .map(ref => subtitleSearch.bySubtitleRev.get(ref.revisionId) ?? "")
+          .filter(Boolean)
+          .join(" ")
+      : "";
+    const provenanceSearch = provenance
+      .flatMap(item => [item.title ?? "", item.creatorName ?? "", item.provider ?? ""])
+      .filter(Boolean)
+      .join(" ");
     pushVersion({
       groupId: `art:${row.artifact_id}`,
       title,
@@ -517,15 +625,23 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       sourceLabel: source.sourceLabel,
       sourceDetail: source.sourceDetail,
       conversationId: row.conversation_id,
-      conversationTitle: row.conversation_title?.trim() || null,
+      conversationTitle: row.conversation_title?.trim() ? sanitizePublicTitle(row.conversation_title, "", 200) || null : null,
+      workId: row.artifact_work_id ?? row.run_work_id ?? null,
+      workTitle: row.work_title?.trim() ? sanitizePublicTitle(row.work_title, "", 200) || null : null,
       provenance,
-      searchableExtras: [
+      // 仅用于服务端检索（标题、作品名、提示词、已留存配音/字幕文本与署名），绝不把原始提示词或敏感原文返回给模型。
+      searchableExtras: stripSensitivePatterns([
         content.upload?.fileName ?? "",
         content.dub?.text ?? "",
+        linkedSubtitleSearch,
+        embeddedSubtitleSearch,
+        opMeta?.promptSearchText ?? "",
+        row.work_title ?? "",
         row.run_title ?? "",
+        provenanceSearch,
         opMeta?.providerId ?? "",
         opMeta?.modelId ?? "",
-      ].filter(Boolean).join(" "),
+      ].filter(Boolean).join(" ")),
       ref: { kind: "artifact_revision", artifactId: row.artifact_id, revisionId: row.revision_id },
       versionLabel: `v${row.revision_number}`,
       revisionNumber: row.revision_number,
@@ -559,7 +675,9 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       o.spec_json AS op_spec_json,
       o.output_revision_id,
       r.conversation_id,
+      r.work_id,
       r.title AS run_title,
+      w.title AS work_title,
       snap.spec_json AS snapshot_spec_json,
       c.title AS conversation_title,
       b.digest,
@@ -571,6 +689,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
     JOIN production_attempts a ON a.id = ao.attempt_id
     JOIN production_operations o ON o.run_id = a.run_id AND o.id = a.operation_id
     JOIN production_runs r ON r.id = a.run_id
+    LEFT JOIN works w ON w.id = r.work_id AND w.owner_id = r.owner_id
     LEFT JOIN production_snapshots snap ON snap.id = r.snapshot_id
     LEFT JOIN conversations c ON c.id = r.conversation_id
     JOIN production_blobs b
@@ -596,7 +715,9 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
     op_spec_json: string;
     output_revision_id: string | null;
     conversation_id: string;
+    work_id: string | null;
     run_title: string;
+    work_title: string | null;
     snapshot_spec_json: string | null;
     conversation_title: string | null;
     digest: string;
@@ -631,7 +752,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
     });
     const linkedArtifactId = row.output_revision_id ? revisionIdToArtifactId.get(row.output_revision_id) : undefined;
     const groupId = linkedArtifactId ? `art:${linkedArtifactId}` : `op:${row.run_id}:${row.operation_id}`;
-    const baseTitle = row.run_title?.trim() || "未发布原片";
+    const baseTitle = sanitizePublicTitle(row.run_title || "未发布原片", "未发布原片");
     const title = baseTitle.includes(row.operation_id) ? baseTitle : `${baseTitle} · ${row.operation_id}`;
 
     pushVersion({
@@ -642,9 +763,18 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       sourceLabel: source.sourceLabel,
       sourceDetail: source.sourceDetail,
       conversationId: row.conversation_id,
-      conversationTitle: row.conversation_title?.trim() || null,
+      conversationTitle: row.conversation_title?.trim() ? sanitizePublicTitle(row.conversation_title, "", 200) || null : null,
+      workId: row.work_id ?? null,
+      workTitle: row.work_title?.trim() ? sanitizePublicTitle(row.work_title, "", 200) || null : null,
       provenance,
-      searchableExtras: [row.run_title, row.operation_id, opMeta.providerId ?? "", opMeta.modelId ?? ""].filter(Boolean).join(" "),
+      searchableExtras: stripSensitivePatterns([
+        row.run_title,
+        row.work_title ?? "",
+        row.operation_id,
+        opMeta.promptSearchText,
+        opMeta.providerId ?? "",
+        opMeta.modelId ?? "",
+      ].filter(Boolean).join(" ")),
       ref: {
         kind: "attempt_output",
         runId: row.run_id,
@@ -678,7 +808,9 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       o.spec_json AS op_spec_json,
       o.output_blob_id AS blob_id,
       r.conversation_id,
+      r.work_id,
       r.title AS run_title,
+      w.title AS work_title,
       r.updated_at AS run_updated_at,
       snap.spec_json AS snapshot_spec_json,
       c.title AS conversation_title,
@@ -692,6 +824,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
         ORDER BY a.ordinal DESC LIMIT 1) AS usage_json
     FROM production_operations o
     JOIN production_runs r ON r.id = o.run_id
+    LEFT JOIN works w ON w.id = r.work_id AND w.owner_id = r.owner_id
     LEFT JOIN production_snapshots snap ON snap.id = r.snapshot_id
     LEFT JOIN conversations c ON c.id = r.conversation_id
     JOIN production_blobs b
@@ -709,7 +842,9 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
     op_spec_json: string;
     blob_id: string;
     conversation_id: string;
+    work_id: string | null;
     run_title: string;
+    work_title: string | null;
     run_updated_at: string;
     snapshot_spec_json: string | null;
     conversation_title: string | null;
@@ -744,7 +879,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       adopted: false,
       unreferencedAttempt: true,
     });
-    const baseTitle = row.run_title?.trim() || "未发布原片";
+    const baseTitle = sanitizePublicTitle(row.run_title || "未发布原片", "未发布原片");
     const title = baseTitle.includes(row.operation_id) ? baseTitle : `${baseTitle} · ${row.operation_id}`;
 
     pushVersion({
@@ -755,9 +890,18 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       sourceLabel: source.sourceLabel,
       sourceDetail: source.sourceDetail,
       conversationId: row.conversation_id,
-      conversationTitle: row.conversation_title?.trim() || null,
+      conversationTitle: row.conversation_title?.trim() ? sanitizePublicTitle(row.conversation_title, "", 200) || null : null,
+      workId: row.work_id ?? null,
+      workTitle: row.work_title?.trim() ? sanitizePublicTitle(row.work_title, "", 200) || null : null,
       provenance,
-      searchableExtras: [row.run_title, row.operation_id, opMeta.providerId ?? "", opMeta.modelId ?? ""].filter(Boolean).join(" "),
+      searchableExtras: stripSensitivePatterns([
+        row.run_title,
+        row.work_title ?? "",
+        row.operation_id,
+        opMeta.promptSearchText,
+        opMeta.providerId ?? "",
+        opMeta.modelId ?? "",
+      ].filter(Boolean).join(" ")),
       ref: {
         kind: "operation_output",
         runId: row.run_id,
@@ -782,7 +926,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
     });
   }
 
-  const assets: Array<LibraryAsset & { _search: string }> = [];
+  const assets: CollectedOwnerAsset[] = [];
   for (const [groupId, list] of groups) {
     list.sort((left, right) =>
       compareCodepointDesc(left.createdAt, right.createdAt)
@@ -810,8 +954,16 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       unreferencedAttempt: item.unreferencedAttempt,
     }));
     const nonEmptyVersions: [LibraryAssetVersion, ...LibraryAssetVersion[]] = [versions[0]!, ...versions.slice(1)];
+    // 主题检索语料不含通用类型/渠道英文别名，避免单字母或短词误命中 "generated" / "video" 等泛词。
+    const subjectBlob = [
+      latest.title,
+      latest.workTitle ?? "",
+      latest.conversationTitle ?? "",
+      ...limited.map(v => `${v.workTitle ?? ""} ${v.searchableExtras}`),
+    ].join(" ").normalize("NFKC").toLocaleLowerCase();
     const searchBlob = [
       latest.title,
+      latest.workTitle ?? "",
       latest.sourceLabel,
       latest.sourceDetail,
       latest.conversationTitle ?? "",
@@ -819,8 +971,9 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       localDateKey(latest.createdAt),
       MEDIA_KIND_ALIASES[latest.mediaKind],
       SOURCE_CATEGORY_ALIASES[latest.sourceCategory],
-      ...limited.map(v => `${v.versionLabel} ${v.sourceNote} ${v.searchableExtras} ${v.createdAt.slice(0, 10)} ${localDateKey(v.createdAt)}`),
-    ].join(" ").toLocaleLowerCase();
+      ...limited.map(v => `${v.versionLabel} ${v.workTitle ?? ""} ${v.sourceNote} ${v.searchableExtras} ${v.createdAt.slice(0, 10)} ${localDateKey(v.createdAt)}`),
+    ].join(" ").normalize("NFKC").toLocaleLowerCase();
+    const versionLocalDates = [...new Set(limited.flatMap(v => [v.createdAt.slice(0, 10), localDateKey(v.createdAt)]))];
 
     assets.push({
       id: groupId,
@@ -836,6 +989,13 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       versions: nonEmptyVersions,
       provenance: latest.provenance.slice(0, 32),
       _search: searchBlob,
+      _searchCompact: compactSearchText(searchBlob),
+      _subjectSearch: subjectBlob,
+      _subjectCompact: compactSearchText(subjectBlob),
+      _workId: latest.workId,
+      _workTitle: latest.workTitle,
+      _localDate: localDateKey(latest.createdAt),
+      _versionLocalDates: versionLocalDates,
     });
   }
 
@@ -856,24 +1016,67 @@ function inferSingleSnapshotOpMeta(snapshotSpecRaw: string, mediaKind: LibraryAs
   if (matched.length !== 1) return null;
   const op = matched[0]!;
   const model = op.model && typeof op.model === "object" ? op.model as { providerId?: string; modelId?: string } : null;
-  const params = op.parameters && typeof op.parameters === "object" ? op.parameters as { durationSeconds?: number; resolution?: string } : null;
+  const params = op.parameters && typeof op.parameters === "object" ? op.parameters as { durationSeconds?: number; resolution?: string; prompt?: string } : null;
+  const inputs = Array.isArray(op.inputs) ? op.inputs as Array<{ kind?: string; text?: string }> : undefined;
   return {
     kind: typeof op.kind === "string" ? op.kind : null,
     providerId: typeof model?.providerId === "string" ? model.providerId : null,
     modelId: typeof model?.modelId === "string" ? model.modelId : null,
     durationSeconds: typeof params?.durationSeconds === "number" ? params.durationSeconds : null,
     resolution: typeof params?.resolution === "string" ? params.resolution : null,
+    promptSearchText: extractOpPromptSearchText({ ...(params ? { parameters: params } : {}), ...(inputs ? { inputs } : {}) }, snapshotSpecRaw),
   };
 }
 
-function matchesSearchQuery(haystack: string, rawQuery: string | undefined): boolean {
-  const trimmed = rawQuery?.trim();
-  if (!trimmed) return true;
-  const tokens = trimmed.toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  return tokens.every(token => haystack.includes(token));
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function resolveDateRange(
+function matchesToken(haystack: string, compactHaystack: string, token: string, strictShortAscii: boolean): boolean {
+  if (strictShortAscii && /^[a-z0-9]{1,2}$/.test(token)) {
+    const pattern = new RegExp(`(?<![a-z0-9])${escapeRegExp(token)}(?![a-z0-9])`);
+    return pattern.test(haystack);
+  }
+  if (haystack.includes(token)) return true;
+  const compactToken = compactSearchText(token);
+  if (!compactToken) return false;
+  if (strictShortAscii && /^[a-z0-9]{1,2}$/.test(compactToken)) {
+    const pattern = new RegExp(`(?<![a-z0-9])${escapeRegExp(compactToken)}(?![a-z0-9])`);
+    return pattern.test(haystack);
+  }
+  return compactHaystack.includes(compactToken);
+}
+
+function matchesSearchQuery(haystack: string, compactHaystack: string, rawQuery: string | undefined): boolean {
+  const trimmed = rawQuery?.trim();
+  if (!trimmed) return true;
+  const tokens = trimmed
+    .normalize("NFKC")
+    .toLocaleLowerCase()
+    .split(/[\s,，、；;·|/+()（）【】[\]「」『』《》"']+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  return tokens.every(token => matchesToken(haystack, compactHaystack, token, false));
+}
+
+/** 仅供同进程受控本地复用做用户主题线索匹配（对 1-2 位 ASCII 短词加边界，避免单字母误命中无关英文单词）。 */
+export function matchesLibrarySubjectQuery(
+  subjectHaystack: string,
+  subjectCompact: string,
+  rawQuery: string | undefined,
+): boolean {
+  const trimmed = rawQuery?.trim();
+  if (!trimmed) return true;
+  const tokens = trimmed
+    .normalize("NFKC")
+    .toLocaleLowerCase()
+    .split(/[\s,，、；;·|/+()（）【】[\]「」『』《》"']+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  return tokens.every(token => matchesToken(subjectHaystack, subjectCompact, token, true));
+}
+
+export function resolveLibraryDateRange(
   nowIso: string,
   dateRange: ToolListLibraryAssets["dateRange"],
   timeZone = process.env.FRAME_BUDGET_TZ ?? "Asia/Shanghai",
@@ -910,6 +1113,54 @@ function resolveDateRange(
   };
 }
 
+export function isTimestampInLibraryWindow(iso: string, window: { from: string; to: string }): boolean {
+  return isTimestampInWindow(iso, window);
+}
+
+export interface OwnerLibraryIndexedAsset {
+  asset: LibraryAsset;
+  workId: string | null;
+  workTitle: string | null;
+  localDate: string;
+  versionLocalDates: string[];
+  searchText: string;
+  searchCompact: string;
+  subjectSearch: string;
+  subjectCompact: string;
+}
+
+/** 仅供同进程受控复用使用：返回当前账号全量可用作品库索引（无分页截断，避免仅用前 6 条充当去重全集）。 */
+export function collectOwnerLibraryIndex(
+  db: AgentDatabase,
+  blobs: ProductionBlobs | undefined,
+  ownerId: string,
+): OwnerLibraryIndexedAsset[] {
+  return collectOwnerAssets(db, blobs, ownerId).map(entry => {
+    const {
+      _search,
+      _searchCompact,
+      _subjectSearch,
+      _subjectCompact,
+      _workId,
+      _workTitle,
+      _localDate,
+      _versionLocalDates,
+      ...asset
+    } = entry;
+    return {
+      asset,
+      workId: _workId,
+      workTitle: _workTitle,
+      localDate: _localDate,
+      versionLocalDates: _versionLocalDates,
+      searchText: _search,
+      searchCompact: _searchCompact,
+      subjectSearch: _subjectSearch,
+      subjectCompact: _subjectCompact,
+    };
+  });
+}
+
 export function listLibraryAssets(
   db: AgentDatabase,
   blobs: ProductionBlobs | undefined,
@@ -941,14 +1192,24 @@ export function listLibraryAssets(
       const inWindow = asset.versions.some(v => isTimestampInWindow(v.createdAt, options.dateWindow!));
       if (!inWindow) return false;
     }
-    return matchesSearchQuery(asset._search, normalizedQuery);
+    return matchesSearchQuery(asset._search, asset._searchCompact, normalizedQuery);
   });
 
   const afterCursor = decodedCursor
     ? filtered.filter(item => compareAssetKeyDesc(item, decodedCursor) > 0)
     : filtered;
 
-  const visible = afterCursor.slice(0, pageSize).map(({ _search: _, ...asset }) => asset);
+  const visible = afterCursor.slice(0, pageSize).map(({
+    _search: _s,
+    _searchCompact: _sc,
+    _subjectSearch: _ss,
+    _subjectCompact: _ssc,
+    _workId: _w,
+    _workTitle: _wt,
+    _localDate: _ld,
+    _versionLocalDates: _vld,
+    ...asset
+  }) => asset);
   const last = visible.at(-1);
   return {
     items: visible,
@@ -967,7 +1228,7 @@ export function searchLibraryAssetMetadata(
   input: ToolListLibraryAssets,
 ): LibraryAssetSearchResult {
   const limit = input.limit ?? 10;
-  const dateWindow = resolveDateRange(nowIso, input.dateRange);
+  const dateWindow = resolveLibraryDateRange(nowIso, input.dateRange);
   const normalizedQuery = input.query?.trim() || undefined;
   const all = collectOwnerAssets(db, blobs, ownerId);
   const matched = all.filter(asset => {
@@ -977,7 +1238,7 @@ export function searchLibraryAssetMetadata(
       const inWindow = asset.versions.some(v => isTimestampInWindow(v.createdAt, dateWindow));
       if (!inWindow) return false;
     }
-    return matchesSearchQuery(asset._search, normalizedQuery);
+    return matchesSearchQuery(asset._search, asset._searchCompact, normalizedQuery);
   });
 
   const items: LibraryAssetMetadataItem[] = matched.slice(0, limit).map(asset => {
@@ -1016,6 +1277,34 @@ export function searchLibraryAssetMetadata(
     appliedDateWindow: dateWindow,
     reuseNote: PI_REUSE_NOTE,
   };
+}
+
+/** 仅供同进程受控本地复用模块复核指定 ref 的来源会话与来源分类（与 list_library_assets 共用同一所有权与可用性索引）。 */
+export function inspectOwnerLibraryAssetByRef(
+  db: AgentDatabase,
+  blobs: ProductionBlobs | undefined,
+  ownerId: string,
+  ref: LibraryAssetRef,
+): { asset: LibraryAsset; version: LibraryAssetVersion } | null {
+  const all = collectOwnerLibraryIndex(db, blobs, ownerId);
+  for (const entry of all) {
+    const matchedVersion = entry.asset.versions.find(v => {
+      if (v.ref.kind !== ref.kind) return false;
+      if (v.ref.kind === "artifact_revision" && ref.kind === "artifact_revision") {
+        return v.ref.artifactId === ref.artifactId && v.ref.revisionId === ref.revisionId;
+      }
+      if (v.ref.kind === "attempt_output" && ref.kind === "attempt_output") {
+        return v.ref.runId === ref.runId && v.ref.operationId === ref.operationId
+          && v.ref.attemptId === ref.attemptId && v.ref.blobId === ref.blobId;
+      }
+      if (v.ref.kind === "operation_output" && ref.kind === "operation_output") {
+        return v.ref.runId === ref.runId && v.ref.operationId === ref.operationId && v.ref.blobId === ref.blobId;
+      }
+      return false;
+    });
+    if (matchedVersion) return { asset: entry.asset, version: matchedVersion };
+  }
+  return null;
 }
 
 function requireVerifiedMediaBlob(

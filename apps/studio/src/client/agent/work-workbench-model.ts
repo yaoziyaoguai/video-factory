@@ -44,6 +44,12 @@ export interface PlaybackAnchor {
   revisionNumber: number;
   label: string;
   role: ReviewRole | "artifact";
+  /** 当前所看修订归属的 runId；独立上传 MP4 为 null。 */
+  runId?: string | null;
+  /** 当前所看修订契约记录的媒体总时长（毫秒），用于校验 run.segments 是否完整覆盖成片。 */
+  mediaDurationMs?: number | null;
+  /** 当前所看媒体主类型，音频预览绝不套用视频 run.segments。 */
+  mediaKind?: "video" | "audio" | null;
   currentTimeSec: number;
   durationSec: number | null;
   paused: boolean;
@@ -1432,6 +1438,62 @@ function evaluateTtsPair(
 }
 
 const DEICTIC_HERE_PATTERN = /(?:这里|这儿|此处|这一帧|这个画面|这个位置|这个地方|这一秒|这秒|当前这处|停在这)/;
+const LEADING_PAUSED_REFERENCE_PATTERN = /^\[定位引用：[^\n\]]+\](?:\r?\n)?/;
+const INLINE_PAUSED_REFERENCE_PATTERN = /\[定位引用：[^\n\]]+\]/;
+const SEGMENT_TOTAL_DURATION_TOLERANCE_MS = 120;
+
+export interface PlaybackAnchorContext {
+  artifacts: readonly ArtifactHead[];
+  works: readonly Work[];
+  runs: readonly Run[];
+}
+
+export interface DraftTargetSnapshot {
+  text: string;
+  targetArtifactId: string | null;
+  targetRevisionId: string | null;
+  targetWorkId?: string | null;
+  targetSegment?: { runId: string; segmentId: string } | null;
+  targetLabel?: string | null;
+  targetTimeSec?: number | null;
+  proposalId?: string | null;
+  proposalDigest?: string | null;
+}
+
+export interface ResolvedPlaybackSegment {
+  ref: { runId: string; segmentId: string };
+  title: string;
+  index: number;
+}
+
+export interface ResolvedPlaybackTarget {
+  artifactId: string;
+  revisionId: string;
+  workId: string | null;
+  segment?: { runId: string; segmentId: string };
+}
+
+export interface ResolvedPlaybackAnchor {
+  anchor: PlaybackAnchor;
+  /** 结合实时 artifacts/works 核验后的有效锚点；暂停后版本若已前进，自动降为只读历史态。 */
+  effectiveAnchor: PlaybackAnchor;
+  /** 是否仍指向当前可修改最新稿；旧版或暂停后换版一律为 false。 */
+  editable: boolean;
+  /** 暂停时曾是最新稿，但在那之后已有新版本出现。 */
+  staleAfterPause: boolean;
+  summary: string;
+  /** 仅当 editable 且 run.segments 唯一可证覆盖完整成片区间时返回；否则一律为 null。 */
+  segment: ResolvedPlaybackSegment | null;
+  /** 可用于消息发送的 Target；旧版与过期版一律为 null。 */
+  target: ResolvedPlaybackTarget | null;
+}
+
+export interface PausedAnchorChipState {
+  visible: boolean;
+  resolved: ResolvedPlaybackAnchor;
+  sameEditableTarget: boolean;
+  autoAttachOnSend: boolean;
+}
 
 export function hasDeicticHereReference(text: string): boolean {
   const trimmed = text.trim();
@@ -1447,10 +1509,294 @@ export function formatPlaybackAnchorSummary(anchor: PlaybackAnchor): string {
   return `${title} v${anchor.revisionNumber} · ${stamp.clock}${historyTag}`;
 }
 
-export function applyPausedReferenceToMessage(text: string, anchor: PlaybackAnchor): string {
+export function upsertPausedReferenceInText(text: string, anchor: PlaybackAnchor, emptyFallback = ""): string {
   const trimmed = text.trim();
-  if (!trimmed || trimmed.includes("[定位引用：")) return trimmed;
-  return `[定位引用：${formatPlaybackAnchorSummary(anchor)}]\n${trimmed}`;
+  const header = `[定位引用：${formatPlaybackAnchorSummary(anchor)}]`;
+  if (!trimmed) return emptyFallback ? `${header}\n${emptyFallback}` : "";
+  if (LEADING_PAUSED_REFERENCE_PATTERN.test(trimmed)) {
+    const body = trimmed.replace(LEADING_PAUSED_REFERENCE_PATTERN, "").trim();
+    const effectiveBody = body || emptyFallback;
+    return effectiveBody ? `${header}\n${effectiveBody}` : header;
+  }
+  if (INLINE_PAUSED_REFERENCE_PATTERN.test(trimmed)) {
+    return trimmed.replace(INLINE_PAUSED_REFERENCE_PATTERN, header);
+  }
+  return `${header}\n${trimmed}`;
+}
+
+export function applyPausedReferenceToMessage(text: string, anchor: PlaybackAnchor): string {
+  return upsertPausedReferenceInText(text, anchor);
+}
+
+/**
+ * 校验修订是否仍为当前可修改最新稿：同时核对 artifacts head 与 work 审阅事项当前 draft，
+ * 防止暂停后新版本已发布却仍按最新稿误改旧版或静默改到新版。
+ */
+export function isRevisionCurrentHead(
+  ref: { artifactId: string; revisionId: string; workId?: string | null },
+  artifacts: readonly ArtifactHead[],
+  works: readonly Work[],
+): boolean {
+  const head = artifacts.find(item => item.id === ref.artifactId);
+  if (head && head.revisionId !== ref.revisionId) return false;
+  if (ref.workId) {
+    const work = works.find(item => item.id === ref.workId);
+    if (work) {
+      const matchedItems = work.reviewGroups
+        .flatMap(group => group.items)
+        .filter(item =>
+          (item.draft?.kind === "artifact_revision" && item.draft.artifactId === ref.artifactId)
+          || (item.approved?.kind === "artifact_revision" && item.approved.artifactId === ref.artifactId),
+        );
+      if (matchedItems.length > 0) {
+        const matchesCurrentDraft = matchedItems.some(item =>
+          item.draft?.kind === "artifact_revision"
+          && item.draft.artifactId === ref.artifactId
+          && item.draft.revisionId === ref.revisionId,
+        );
+        if (!matchesCurrentDraft) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * 仅在有唯一可证的 run.segments 完整顺序区间时才返回 targetSegment：
+ * - 独立上传 MP4（无 runId）、单镜原片（clip）或音频预览一律返回 null；
+ * - 任一段未完成、缺少正有限 durationMs、segmentId 重复，或当前修订本身是输入切片/不在输出列表时返回 null；
+ * - 各段时长之和与成片已知总时长偏差超过容差（如缺段、转场缩时或短切片）时返回 null，绝不猜段。
+ */
+export function resolveUniquePlaybackSegment(
+  anchor: PlaybackAnchor,
+  runs: readonly Run[],
+): ResolvedPlaybackSegment | null {
+  if (!anchor.runId) return null;
+  if (anchor.role !== "video" && anchor.role !== "artifact") return null;
+  if (anchor.mediaKind === "audio") return null;
+  if (!Number.isFinite(anchor.currentTimeSec) || anchor.currentTimeSec < 0) return null;
+
+  const run = runs.find(item => item.id === anchor.runId);
+  if (!run || run.segments.length === 0) return null;
+
+  if (run.segments.some(seg =>
+    seg.revision?.artifactId === anchor.artifactId && seg.revision?.revisionId === anchor.revisionId,
+  )) {
+    return null;
+  }
+  if (run.outputRevisions.length > 0 && !run.outputRevisions.some(ref =>
+    ref.artifactId === anchor.artifactId && ref.revisionId === anchor.revisionId,
+  )) {
+    return null;
+  }
+
+  const seenIds = new Set<string>();
+  let totalSegmentsMs = 0;
+  for (const seg of run.segments) {
+    if (seg.state !== "succeeded") return null;
+    if (typeof seg.durationMs !== "number" || !Number.isFinite(seg.durationMs) || seg.durationMs <= 0) return null;
+    if (!seg.segmentId || seenIds.has(seg.segmentId)) return null;
+    seenIds.add(seg.segmentId);
+    totalSegmentsMs += seg.durationMs;
+  }
+
+  const knownDurationMs = typeof anchor.mediaDurationMs === "number" && Number.isFinite(anchor.mediaDurationMs) && anchor.mediaDurationMs > 0
+    ? anchor.mediaDurationMs
+    : typeof anchor.durationSec === "number" && Number.isFinite(anchor.durationSec) && anchor.durationSec > 0
+      ? Math.round(anchor.durationSec * 1000)
+      : null;
+  if (knownDurationMs === null) return null;
+  if (Math.abs(totalSegmentsMs - knownDurationMs) > SEGMENT_TOTAL_DURATION_TOLERANCE_MS) return null;
+
+  const timeMs = Math.round(anchor.currentTimeSec * 1000);
+  if (timeMs > totalSegmentsMs) return null;
+
+  let cursorMs = 0;
+  for (let index = 0; index < run.segments.length; index++) {
+    const seg = run.segments[index]!;
+    const endMs = cursorMs + seg.durationMs!;
+    const isLast = index === run.segments.length - 1;
+    if (timeMs >= cursorMs && (timeMs < endMs || (isLast && timeMs === endMs))) {
+      return {
+        ref: { runId: run.id, segmentId: seg.segmentId },
+        title: seg.title,
+        index,
+      };
+    }
+    cursorMs = endMs;
+  }
+  return null;
+}
+
+export function resolvePlaybackAnchorState(
+  anchor: PlaybackAnchor,
+  context: PlaybackAnchorContext,
+): ResolvedPlaybackAnchor {
+  const stillHead = isRevisionCurrentHead(
+    { artifactId: anchor.artifactId, revisionId: anchor.revisionId, workId: anchor.workId },
+    context.artifacts,
+    context.works,
+  );
+  const editable = Boolean(anchor.isCurrentDraft && stillHead);
+  const staleAfterPause = Boolean(anchor.isCurrentDraft && !stillHead);
+  const effectiveAnchor: PlaybackAnchor = editable
+    ? anchor
+    : { ...anchor, isCurrentDraft: false };
+  const summary = formatPlaybackAnchorSummary(effectiveAnchor);
+  const segment = editable ? resolveUniquePlaybackSegment(anchor, context.runs) : null;
+  const target: ResolvedPlaybackTarget | null = editable
+    ? {
+        artifactId: anchor.artifactId,
+        revisionId: anchor.revisionId,
+        workId: anchor.workId,
+        ...(segment ? { segment: segment.ref } : {}),
+      }
+    : null;
+  return { anchor, effectiveAnchor, editable, staleAfterPause, summary, segment, target };
+}
+
+function sameAnchorTimestamp(leftSec: number | null | undefined, rightSec: number): boolean {
+  if (leftSec == null || !Number.isFinite(leftSec) || !Number.isFinite(rightSec)) return false;
+  return formatPlaybackTimestamp(leftSec).clock === formatPlaybackTimestamp(rightSec).clock;
+}
+
+function formatQuotedTargetLabel(resolved: ResolvedPlaybackAnchor): string {
+  if (!resolved.segment) return resolved.summary;
+  const segTitle = resolved.segment.title.trim();
+  return segTitle ? `${resolved.summary} · 片段「${segTitle}」` : `${resolved.summary} · 片段`;
+}
+
+function classifyDraftAgainstAnchor(draft: DraftTargetSnapshot, resolved: ResolvedPlaybackAnchor): {
+  hasOtherTarget: boolean;
+  sameEditableTarget: boolean;
+  alreadySameQuote: boolean;
+} {
+  if (draft.proposalId) {
+    return { hasOtherTarget: true, sameEditableTarget: false, alreadySameQuote: false };
+  }
+  const hasBoundTarget = Boolean(draft.targetArtifactId || draft.targetLabel);
+  const matchesTargetIdentity = Boolean(
+    draft.targetArtifactId
+    && draft.targetRevisionId
+    && draft.targetArtifactId === resolved.anchor.artifactId
+    && draft.targetRevisionId === resolved.anchor.revisionId
+    && (draft.targetWorkId ?? null) === (resolved.anchor.workId ?? null),
+  );
+  if (hasBoundTarget && !matchesTargetIdentity) {
+    return { hasOtherTarget: true, sameEditableTarget: false, alreadySameQuote: false };
+  }
+  // 草稿已绑定此目标但暂停后已换版：保留原绑定交由发送时过期校验拦截，不暗改目标。
+  if (matchesTargetIdentity && !resolved.editable) {
+    return { hasOtherTarget: true, sameEditableTarget: false, alreadySameQuote: false };
+  }
+  const header = `[定位引用：${resolved.summary}]`;
+  const hasExactHeader = draft.text.includes(header);
+  if (matchesTargetIdentity) {
+    const sameTime = sameAnchorTimestamp(draft.targetTimeSec, resolved.anchor.currentTimeSec);
+    return {
+      hasOtherTarget: false,
+      sameEditableTarget: true,
+      alreadySameQuote: sameTime,
+    };
+  }
+  return {
+    hasOtherTarget: false,
+    sameEditableTarget: false,
+    alreadySameQuote: !resolved.editable && hasExactHeader,
+  };
+}
+
+export function resolvePausedAnchorChipState(
+  draft: DraftTargetSnapshot,
+  anchor: PlaybackAnchor | null,
+  context: PlaybackAnchorContext,
+): PausedAnchorChipState | null {
+  if (!anchor?.explicitlyPaused) return null;
+  const resolved = resolvePlaybackAnchorState(anchor, context);
+  const relation = classifyDraftAgainstAnchor(draft, resolved);
+  if (relation.hasOtherTarget || relation.alreadySameQuote) {
+    return {
+      visible: false,
+      resolved,
+      sameEditableTarget: relation.sameEditableTarget,
+      autoAttachOnSend: false,
+    };
+  }
+  const autoAttachOnSend = draft.targetTimeSec == null && hasDeicticHereReference(draft.text);
+  return {
+    visible: true,
+    resolved,
+    sameEditableTarget: relation.sameEditableTarget,
+    autoAttachOnSend,
+  };
+}
+
+export function applyPausedAnchorQuoteToDraft(
+  draft: DraftTargetSnapshot,
+  anchor: PlaybackAnchor | null,
+  context: PlaybackAnchorContext,
+): Partial<DraftTargetSnapshot> | null {
+  if (!anchor?.explicitlyPaused) return null;
+  const resolved = resolvePlaybackAnchorState(anchor, context);
+  const relation = classifyDraftAgainstAnchor(draft, resolved);
+  if (relation.hasOtherTarget) return null;
+  const nextText = upsertPausedReferenceInText(draft.text, resolved.effectiveAnchor, "这里需要调整：");
+  if (!resolved.editable) {
+    return { text: nextText };
+  }
+  return {
+    text: nextText,
+    targetArtifactId: resolved.anchor.artifactId,
+    targetRevisionId: resolved.anchor.revisionId,
+    targetWorkId: resolved.anchor.workId,
+    targetSegment: resolved.segment?.ref ?? null,
+    targetLabel: formatQuotedTargetLabel(resolved),
+    targetTimeSec: resolved.anchor.currentTimeSec,
+    proposalId: null,
+    proposalDigest: null,
+  };
+}
+
+/**
+ * 发送阶段与「引用」预填共用同一套判定规则：
+ * - 不带“这里”类指代（例如仅写显式时间“把 00:08 到 00:12 换掉”）绝不附带暂停锚点；
+ * - 已有其他草稿目标、提案或已锁定时点（targetTimeSec != null）绝不覆盖或暗改 target；
+ * - 仅当当前暂停锚点仍为可改最新稿时才附带 target 与唯一可证 segment；旧版与暂停后已升版保持只读（target: null）。
+ */
+export function resolvePausedAnchorOnSend(params: {
+  draft: DraftTargetSnapshot;
+  anchor: PlaybackAnchor | null;
+  mode: "new" | "steer";
+  reusing: boolean;
+  context: PlaybackAnchorContext;
+}): {
+  text: string;
+  target: ResolvedPlaybackTarget | null;
+} {
+  const { draft, anchor, mode, reusing, context } = params;
+  const baseTarget: ResolvedPlaybackTarget | null = draft.targetArtifactId && draft.targetRevisionId
+    ? {
+        artifactId: draft.targetArtifactId,
+        revisionId: draft.targetRevisionId,
+        workId: draft.targetWorkId ?? null,
+        ...(draft.targetSegment ? { segment: draft.targetSegment } : {}),
+      }
+    : null;
+  if (reusing || mode !== "new" || !anchor?.explicitlyPaused) {
+    return { text: draft.text.trim(), target: baseTarget };
+  }
+  const resolved = resolvePlaybackAnchorState(anchor, context);
+  const relation = classifyDraftAgainstAnchor(draft, resolved);
+  const shouldAutoAttach = !relation.hasOtherTarget
+    && !relation.alreadySameQuote
+    && draft.targetTimeSec == null
+    && hasDeicticHereReference(draft.text);
+  if (!shouldAutoAttach) {
+    return { text: draft.text.trim(), target: baseTarget };
+  }
+  const nextText = upsertPausedReferenceInText(draft.text, resolved.effectiveAnchor);
+  const nextTarget = resolved.editable ? resolved.target : null;
+  return { text: nextText, target: nextTarget };
 }
 
 export function buildNaturalChatAction(params:
