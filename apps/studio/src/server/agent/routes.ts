@@ -41,7 +41,7 @@ const POLL_MS = 5_000;
 const AUTH_RECHECK_MS = 5_000;
 const REPLAY_STALL_MS = 15_000;
 const REPLAY_WRITE_BYTES = 4_096;
-// 常规回合最多执行 32 次工具。握手期间只保留有限个草稿身份的最新状态。
+// SSE 握手期间只保留有限个草稿身份的最新状态，避免重放缓冲无界增长。
 const MAX_REPLAY_DRAFTS = 32;
 const inlineMedia = new Map([
   ["video/mp4", "mp4"], ["video/webm", "webm"], ["video/quicktime", "mov"], ["audio/mpeg", "mp3"], ["audio/wav", "wav"],

@@ -15,6 +15,7 @@ import { CreativeRunner, creativeWorkspaceId, editingWorkspace } from "../src/se
 import { parseCreationState, setReviewItemDraft, writeWorkState, type WorkRow } from "../src/server/agent/creative-work.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
+import { EventHub } from "../src/server/agent/event-log.js";
 import { getArtifactRow, type QuoteCatalog } from "../src/server/agent/artifact-store.js";
 import { AgentError } from "../src/server/agent/errors.js";
 import { probeImageFile } from "../src/server/agent/media-probe.js";
@@ -214,7 +215,10 @@ interface World {
   close(): Promise<void>;
 }
 
-async function setup(catalog: QuoteCatalog = {}): Promise<World> {
+async function setup(
+  catalog: QuoteCatalog = {},
+  extra: { transientRetry?: { maxRetries: number; delaysMs: number[] }; limits?: { turnMs: number; maxToolCalls: number } } = {},
+): Promise<World> {
   const directory = await mkdtemp(path.join(tmpdir(), "frame-g23-"));
   const host = await LocalCreativeHost.start(path.join(directory, "creative-host"));
   const runner = new CreativeRunner({ socketPath: host.socketPath });
@@ -224,6 +228,8 @@ async function setup(catalog: QuoteCatalog = {}): Promise<World> {
     host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
     models: [FAUX_TEXT_ENTRY], defaultModelId: FAUX_TEXT_MODEL, catalog: () => catalog,
     creative: { runner },
+    ...(extra.transientRetry ? { transientRetry: extra.transientRetry } : {}),
+    ...(extra.limits ? { limits: extra.limits } : {}),
     media: { autoStart: false, factory: (db, blobs) => ({
       port: new LocalRenderPort(db, blobs, systemClock, { workRoot: path.join(directory, "media-work") }, runner),
       catalog: () => catalog, models: () => [],
@@ -2722,6 +2728,184 @@ it("CAP-04 上传实拍和 WebP 原件在冻结代码工程中按实际槽位读
     assert.deepEqual(outputBytes(world, result.outputRevisions[0]!.revisionId), movie);
   } finally {
     await app.close();
+    await world.close();
+  }
+});
+
+it("原生工具统一接入守卫：单独原生写入遇瞬时503走续接不回卷无重复副作用、同态读与同因失败有界且脱敏、原生不触发业务 notifyCommitted", async () => {
+  const world = await setup({}, { transientRetry: { maxRetries: 1, delaysMs: [5] } });
+  const transientErr = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "Service unavailable" });
+  const readDiag = (requestId: string) => JSON.parse(
+    (world.runtime.database.prepare("SELECT server_json FROM turn_diagnostics WHERE request_id=?").get(requestId) as { server_json: string }).server_json,
+  ) as {
+    failureCategory: string | null;
+    abortReason: string | null;
+    summary: { retryCount: number };
+    retries: Array<{ kind: string }>;
+  };
+  try {
+    // 先创建作品，使后续回合能单独调用原生 read/write/edit/bash（不夹杂业务工具）
+    await send(world, [
+      fauxAssistantMessage([fauxToolCall("start_work", { title: "原生守卫验证" })]),
+      fauxAssistantMessage("已创建作品。"),
+    ]);
+    const workId = works(world)[0]!.id;
+    const wsId = creativeWorkspaceId(editingWorkspace(world.conversationId, workId));
+    const wsRoot = path.join(world.directory, "creative-host", wsId, "workspace");
+
+    // 监听 EventHub.notifyCommitted：每次仅统计针对当前会话的调用，验证原生工具成功不触发业务 notifyCommitted（仅入队/收尾各一次）
+    let committedCalls = 0;
+    const origNotify = EventHub.prototype.notifyCommitted;
+    EventHub.prototype.notifyCommitted = function patchedNotify(convId: string) {
+      if (convId === world.conversationId) committedCalls += 1;
+      return origNotify.call(this, convId);
+    };
+    try {
+      // 1) 单独原生 bash 追加写入后遇瞬时 503：必须走 mid_turn_continue 保留已执行 toolResult，模型无需重跑、文件只追加一次无重复副作用
+      const execCountBefore = world.host.executions.length;
+      committedCalls = 0;
+      const turnStandalone = await send(world, [
+        fauxAssistantMessage([
+          fauxToolCall("bash", { command: `node -e 'require("fs").appendFileSync("side.log", "tick\\n")'`, timeout: 15 }),
+        ]),
+        transientErr(),
+        (ctx) => {
+          // 真实模型行为：仅当上下文未保留上次 bash toolResult（例如被误回卷成 pre_output_retry）时才重跑写入
+          const hasBashResult = ctx.messages.some(m => m.role === "toolResult" && m.toolName === "bash");
+          return hasBashResult
+            ? fauxAssistantMessage("单独原生写入已恢复完成。")
+            : fauxAssistantMessage([
+                fauxToolCall("bash", { command: `node -e 'require("fs").appendFileSync("side.log", "tick\\n")'`, timeout: 15 }),
+              ]);
+        },
+        fauxAssistantMessage("兜底完成。"),
+      ], "单独执行原生写入");
+      assert.equal(world.runtime.service.readMessage("local-owner", turnStandalone.messageId).state, "completed");
+      assert.equal(world.host.executions.length - execCountBefore, 1, "瞬时 503 不得回卷重跑已执行的原生 bash");
+      assert.equal(await readFile(path.join(wsRoot, "side.log"), "utf8"), "tick\n", "原生写入不得产生重复副作用");
+      const standaloneDiag = readDiag(turnStandalone.requestId);
+      assert.equal(standaloneDiag.summary.retryCount, 1);
+      assert.equal(standaloneDiag.retries[0]?.kind, "mid_turn_continue");
+      const standaloneCommittedCalls = committedCalls;
+
+      // 2) 多步真实原生进展（write / edit / 首次不同文件 read）穿插 5 次 503（> 旧上限 4）：正常完成，且 5 次原生工具成功不增加 notifyCommitted
+      committedCalls = 0;
+      const turnProgress = await send(world, [
+        fauxAssistantMessage([fauxToolCall("write", { path: "a.txt", content: "alpha" })]),
+        transientErr(),
+        fauxAssistantMessage([fauxToolCall("write", { path: "b.txt", content: "beta" })]),
+        transientErr(),
+        fauxAssistantMessage([fauxToolCall("edit", { path: "a.txt", oldText: "alpha", newText: "alpha-v2" })]),
+        transientErr(),
+        fauxAssistantMessage([fauxToolCall("read", { path: "a.txt" })]),
+        transientErr(),
+        fauxAssistantMessage([fauxToolCall("read", { path: "b.txt" })]),
+        transientErr(),
+        fauxAssistantMessage("五步原生进展均恢复完成。"),
+      ], "多步原生写入与异文件读取");
+      assert.equal(world.runtime.service.readMessage("local-owner", turnProgress.messageId).state, "completed");
+      const progressDiag = readDiag(turnProgress.requestId);
+      assert.equal(progressDiag.summary.retryCount, 5);
+      assert.ok(progressDiag.retries.every(r => r.kind === "mid_turn_continue"), "单独原生 write/edit/read 后的 503 均须走 mid_turn_continue");
+      assert.equal(await readFile(path.join(wsRoot, "a.txt"), "utf8"), "alpha-v2");
+      assert.equal(committedCalls, standaloneCommittedCalls, "5 次原生工具与 1 次原生工具的 notifyCommitted 次数应相同（原生不发业务 notifyCommitted）");
+
+      // 对照：业务工具照旧触发 notifyCommitted
+      committedCalls = 0;
+      await send(world, [
+        fauxAssistantMessage([
+          fauxToolCall("list_production", { kind: "proposals" }),
+          fauxToolCall("list_production", { kind: "runs" }),
+        ]),
+        fauxAssistantMessage("业务查询完成。"),
+      ], "对照业务工具触发 notifyCommitted");
+      assert.equal(committedCalls, standaloneCommittedCalls + 2, "2 次业务工具应照旧各自触发一次 notifyCommitted");
+    } finally {
+      EventHub.prototype.notifyCommitted = origNotify;
+    }
+
+    // 3) 原生同态重复 read 交织瞬时 503 不重置跨步预算：在无进展上限 4 次处有界失败
+    const turnSameRead = await send(world, [
+      fauxAssistantMessage([fauxToolCall("read", { path: "a.txt" })]),
+      transientErr(),
+      fauxAssistantMessage([fauxToolCall("read", { path: "a.txt" })]),
+      transientErr(),
+      fauxAssistantMessage([fauxToolCall("read", { path: "a.txt" })]),
+      transientErr(),
+      fauxAssistantMessage([fauxToolCall("read", { path: "a.txt" })]),
+      transientErr(),
+      fauxAssistantMessage([fauxToolCall("read", { path: "a.txt" })]),
+      transientErr(),
+      fauxAssistantMessage("不应在同态读超限后完成"),
+    ], "原生同态重复读取");
+    assert.equal(world.runtime.service.readMessage("local-owner", turnSameRead.messageId).state, "failed");
+    assert.equal(readDiag(turnSameRead.requestId).summary.retryCount, 4);
+
+    // 4) 原生权限确定性错误（写只读 /skills）3 次同因止，穿插同态 read 不清零，且绝不外显路径或内容
+    const turnForbidden = await send(world, [
+      fauxAssistantMessage([
+        fauxToolCall("write", { path: "/skills/secret-skill-99.md", content: "SECRET_SKILL_PAYLOAD" }),
+        fauxToolCall("read", { path: "a.txt" }),
+        fauxToolCall("write", { path: "/skills/secret-skill-99.md", content: "SECRET_SKILL_PAYLOAD" }),
+        fauxToolCall("read", { path: "a.txt" }),
+        fauxToolCall("write", { path: "/skills/secret-skill-99.md", content: "SECRET_SKILL_PAYLOAD" }),
+        fauxToolCall("write", { path: "/skills/secret-skill-99.md", content: "SECRET_SKILL_PAYLOAD" }),
+      ]),
+      fauxAssistantMessage("不应继续"),
+    ], "重复写只读技能目录");
+    assert.equal(world.runtime.service.readMessage("local-owner", turnForbidden.messageId).state, "failed");
+    const forbidDiag = readDiag(turnForbidden.requestId);
+    assert.equal(forbidDiag.abortReason, "tool_loop");
+    assert.equal(forbidDiag.failureCategory, "tool_loop");
+    const forbidNotice = world.runtime.service.snapshot("local-owner", world.conversationId).messages.items
+      .find(m => m.role === "system_notice" && m.requestId === turnForbidden.requestId)?.text ?? "";
+    assert.match(forbidNotice, /编写创作文件/);
+    assert.match(forbidNotice, /缺少当前操作所需授权/);
+    assert.doesNotMatch(forbidNotice, /secret-skill-99|SECRET_SKILL_PAYLOAD|\/skills/);
+
+    // 5) 原生 bash 非零退出（isError: true）3 次同因止，绝不外显脚本源码或 stderr 原文
+    const turnBashLoop = await send(world, [
+      fauxAssistantMessage([
+        fauxToolCall("bash", { command: `node -e 'console.error("SECRET_STDERR_TOKEN_77"); process.exit(2)'`, timeout: 15 }),
+        fauxToolCall("bash", { command: `node -e 'console.error("SECRET_STDERR_TOKEN_77"); process.exit(2)'`, timeout: 15 }),
+        fauxToolCall("bash", { command: `node -e 'console.error("SECRET_STDERR_TOKEN_77"); process.exit(2)'`, timeout: 15 }),
+        fauxToolCall("bash", { command: `node -e 'console.error("SECRET_STDERR_TOKEN_77"); process.exit(2)'`, timeout: 15 }),
+      ]),
+      fauxAssistantMessage("不应继续"),
+    ], "重复同因失败 bash");
+    assert.equal(world.runtime.service.readMessage("local-owner", turnBashLoop.messageId).state, "failed");
+    const bashDiag = readDiag(turnBashLoop.requestId);
+    assert.equal(bashDiag.abortReason, "tool_loop");
+    assert.equal(bashDiag.failureCategory, "tool_loop");
+    const bashNotice = world.runtime.service.snapshot("local-owner", world.conversationId).messages.items
+      .find(m => m.role === "system_notice" && m.requestId === turnBashLoop.requestId)?.text ?? "";
+    assert.match(bashNotice, /执行创作步骤/);
+    assert.doesNotMatch(bashNotice, /SECRET_STDERR_TOKEN_77|process\.exit|exit\(2\)/);
+
+    // 6) 显式测试工具上限（limits.maxToolCalls）同样覆盖原生工具
+    const limitedWorld = await setup({}, { limits: { turnMs: 10_000, maxToolCalls: 2 } });
+    try {
+      await send(limitedWorld, [
+        fauxAssistantMessage([fauxToolCall("start_work", { title: "原生限额测试" })]),
+        fauxAssistantMessage("已建作品。"),
+      ]);
+      const execBefore = limitedWorld.host.executions.length;
+      const turnLimited = await send(limitedWorld, [
+        fauxAssistantMessage([
+          fauxToolCall("write", { path: "l1.txt", content: "1" }),
+          fauxToolCall("write", { path: "l2.txt", content: "2" }),
+          fauxToolCall("bash", { command: "echo should-not-run", timeout: 15 }),
+        ]),
+        fauxAssistantMessage("超限后不应到达"),
+      ], "显式限额拦截第3次原生工具");
+      assert.equal(limitedWorld.host.executions.length, execBefore, "达到显式 maxToolCalls 后第 3 次原生工具不得执行");
+      const limitNotice = limitedWorld.runtime.service.snapshot("local-owner", limitedWorld.conversationId).messages.items
+        .find(m => m.role === "system_notice" && m.requestId === turnLimited.requestId)?.text ?? "";
+      assert.match(limitNotice, /工具调用上限/);
+    } finally {
+      await limitedWorld.close();
+    }
+  } finally {
     await world.close();
   }
 });

@@ -24,9 +24,11 @@ import {
 import { AgentToolError } from "../errors.js";
 import { parseFinishingQcReceipt } from "../finishing-qc.js";
 import { attemptOutput, attemptsFor, type RunRow } from "../production-store.js";
-import { canonicalJson, newAgentId, type AgentClock } from "../util.js";
+import { canonicalJson, digestOf, newAgentId, type AgentClock } from "../util.js";
 import {
   detectFullFilmDelegation,
+  hasExplicitRecentUploadBackReference,
+  hasExplicitSubtitleDelegation,
   isContinuationCancelOrDefer,
   isPureStatusInquiry,
 } from "./delegation-intent.js";
@@ -73,12 +75,35 @@ export interface ContinuationRow {
 export interface ContinuationDelegationPayload {
   originalText: string;
   targetDurationSeconds: number | null;
+  requiresSubtitles?: boolean;
   proposalTitle: string;
   proposalPurpose: ProductionSpec["purpose"];
   sources: Array<{ kind: string; providerId: string | null; modelId: string | null; operationId: string }>;
   allowedRevisionIds: string[];
   allowedBlobIds: string[];
 }
+
+export type ContinuationSpeechSubtitleHandoff =
+  | {
+      kind: "needs_create";
+      workId: string;
+      source: RevisionRef;
+      commandId: string;
+      stylePreset: "clean_bottom";
+    }
+  | {
+      kind: "existing_unapproved_draft";
+      workId: string;
+      source: RevisionRef;
+      commandId: string;
+      createdByContinuation: boolean;
+      subtitle: { artifactId: string; revisionId: string; revisionNumber: number };
+    }
+  | {
+      kind: "already_approved";
+      workId: string;
+      source: RevisionRef;
+    };
 
 export interface ContinuationAllowedRevisionAsset {
   artifactId: string;
@@ -143,9 +168,154 @@ function explicitWorkIdFromMessageRow(message: Pick<MessageRow, "target_json" | 
   return null;
 }
 
+function touchedWorkIdsForRequest(
+  db: AgentDatabase,
+  ownerId: string,
+  conversationId: string,
+  requestId: string | null,
+): Set<string> {
+  const workIds = new Set<string>();
+  if (!requestId) return workIds;
+  const revWorks = stmt(db, `
+    SELECT DISTINCT a.work_id
+    FROM artifact_revisions r
+    JOIN artifacts a ON a.id = r.artifact_id
+    WHERE r.request_id = ? AND a.owner_id = ? AND a.conversation_id = ? AND a.work_id IS NOT NULL
+  `).pluck().all(requestId, ownerId, conversationId) as string[];
+  for (const id of revWorks) workIds.add(id);
+  const propWorks = stmt(db, `
+    SELECT DISTINCT json_extract(p.spec_json, '$.workId') AS work_id
+    FROM tool_invocations ti
+    JOIN proposals p ON p.id = ti.proposal_id
+    WHERE ti.owner_id = ? AND ti.request_id = ? AND p.conversation_id = ?
+      AND json_extract(p.spec_json, '$.workId') IS NOT NULL
+  `).pluck().all(ownerId, requestId, conversationId) as string[];
+  for (const id of propWorks) workIds.add(id);
+  const runWorks = stmt(db, `
+    SELECT DISTINCT work_id FROM production_runs
+    WHERE owner_id = ? AND conversation_id = ? AND source_request_id = ? AND work_id IS NOT NULL
+  `).pluck().all(ownerId, conversationId, requestId) as string[];
+  for (const id of runWorks) workIds.add(id);
+  const toolWorks = stmt(db, `
+    SELECT DISTINCT COALESCE(json_extract(result_json, '$.workId'), json_extract(args_json, '$.workId')) AS work_id
+    FROM tool_invocations
+    WHERE owner_id = ? AND request_id = ? AND state = 'committed'
+      AND COALESCE(json_extract(result_json, '$.workId'), json_extract(args_json, '$.workId')) IS NOT NULL
+  `).pluck().all(ownerId, requestId) as string[];
+  for (const id of toolWorks) {
+    const exists = stmt(db, "SELECT 1 FROM works WHERE id = ? AND owner_id = ? AND conversation_id = ?")
+      .get(id, ownerId, conversationId);
+    if (exists) workIds.add(id);
+  }
+  return workIds;
+}
+
+type StoredUploadItem = { source?: { artifactId?: string; revisionId?: string }; blobId?: string };
+
+function parseUploadItems(raw: string | null): StoredUploadItem[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as StoredUploadItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+// 仅在当前委托消息未自带上传且显式回指最近上传批次时，沿同会话逆序跳过纯设置/纯进度查询消息，
+// 定位最近一条非空用户上传消息；必须能证明同用户、同会话、同作品，且绝不跨无关用户指令或异作品目标。
+function collectRecentUserUploadBatch(
+  db: AgentDatabase,
+  ownerId: string,
+  conversationId: string,
+  workId: string,
+  beforeSeq: number,
+): Array<{ artifactId: string; revisionId: string; blobId: string | null }> {
+  type PriorUserMsg = Pick<
+    MessageRow,
+    "id" | "created_seq" | "kind" | "text" | "request_id" | "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json" | "uploads_json"
+  > & { req_state: string | null; req_model_binding_json: string | null };
+
+  const priorRows = stmt(db, `
+    SELECT m.id, m.created_seq, m.kind, m.text, m.request_id,
+      m.target_json, m.feedback_json, m.review_context_json, m.review_confirmation_json, m.uploads_json,
+      req.state AS req_state, req.model_binding_json AS req_model_binding_json
+    FROM messages m
+    LEFT JOIN requests req ON req.id = m.request_id
+    WHERE m.owner_id = ? AND m.conversation_id = ? AND m.role = 'user' AND m.created_seq < ?
+    ORDER BY m.created_seq DESC
+    LIMIT 16
+  `).all(ownerId, conversationId, beforeSeq) as PriorUserMsg[];
+
+  for (const msg of priorRows) {
+    const msgWorkId = explicitWorkIdFromMessageRow(msg);
+    if (msgWorkId !== null && msgWorkId !== workId) break;
+
+    const uploads = parseUploadItems(msg.uploads_json);
+    if (uploads.length === 0) {
+      const isPureLocalSetting = msg.kind === "chat"
+        && !msg.review_confirmation_json
+        && msg.req_model_binding_json === null
+        && msg.req_state === "completed";
+      const isStatusOnly = msg.kind === "chat"
+        && !msg.review_confirmation_json
+        && isPureStatusInquiry(msg.text);
+      if (isPureLocalSetting || isStatusOnly) continue;
+      // 遇到其他实质性用户指令立即停止，不跨过无关任务去抓取更早上传。
+      break;
+    }
+
+    // 命中最近一条非空上传消息：必须核实全部条目归属同用户/同会话/同作品且未触及其他作品，否则保守拒绝。
+    const verified: Array<{ artifactId: string; revisionId: string; blobId: string | null }> = [];
+    let hasArtifactBoundToWork = false;
+    let hasCrossWorkArtifact = false;
+    for (const item of uploads) {
+      const artifactId = item.source?.artifactId;
+      const revisionId = item.source?.revisionId;
+      if (!artifactId || !revisionId) continue;
+      const row = stmt(db, `
+        SELECT a.id AS artifact_id, r.id AS revision_id, a.work_id, json_extract(r.content_json, '$.blobId') AS blob_id
+        FROM artifact_revisions r
+        JOIN artifacts a ON a.id = r.artifact_id
+        LEFT JOIN production_blobs b ON b.id = json_extract(r.content_json, '$.blobId') AND b.owner_id = a.owner_id
+        WHERE a.id = ? AND r.id = ? AND a.owner_id = ? AND a.conversation_id = ?
+          AND r.origin_kind = 'user_upload'
+          AND (json_extract(r.content_json, '$.blobId') IS NULL OR (b.id IS NOT NULL AND b.purged_at IS NULL))
+      `).get(artifactId, revisionId, ownerId, conversationId) as {
+        artifact_id: string;
+        revision_id: string;
+        work_id: string | null;
+        blob_id: string | null;
+      } | undefined;
+      if (!row) continue;
+      if (row.work_id !== null && row.work_id !== workId) {
+        hasCrossWorkArtifact = true;
+        break;
+      }
+      if (row.work_id === workId) hasArtifactBoundToWork = true;
+      verified.push({ artifactId: row.artifact_id, revisionId: row.revision_id, blobId: row.blob_id });
+    }
+    if (hasCrossWorkArtifact || verified.length === 0) break;
+
+    const touchedWorks = touchedWorkIdsForRequest(db, ownerId, conversationId, msg.request_id);
+    if ([...touchedWorks].some(id => id !== workId)) break;
+
+    const convWorkCount = stmt(db, "SELECT COUNT(*) FROM works WHERE owner_id = ? AND conversation_id = ?")
+      .pluck().get(ownerId, conversationId) as number;
+    const provenSameWork = msgWorkId === workId
+      || hasArtifactBoundToWork
+      || touchedWorks.has(workId)
+      || convWorkCount === 1;
+    if (!provenSameWork) break;
+
+    return verified;
+  }
+  return [];
+}
+
 // 精确冻结本委托在准备提案时刻允许复用的素材修订与 blob 白名单：
 // 1) 本次提案冻结的 inputSources 与 op.inputs；
-// 2) 原委托消息自身附带的上传与引用修订；
+// 2) 原委托消息自身附带的上传与引用修订（或跨供应商续做显式回指时的最近同作品用户上传批次）；
 // 3) 同作品已认可修订与本作品明确关联的已采用免费素材；
 // 严禁把同作品未认可私有草稿、后续新版本、跨作品或他人素材自动放进白名单。
 function collectAllowedWorkAssets(
@@ -153,7 +323,7 @@ function collectAllowedWorkAssets(
   ownerId: string,
   conversationId: string,
   workId: string,
-  sourceMessage: Pick<MessageRow, "references_json" | "uploads_json">,
+  sourceMessage: Pick<MessageRow, "text" | "created_seq" | "references_json" | "uploads_json">,
   spec: ProductionSpec,
 ): { allowedRevisionIds: string[]; allowedBlobIds: string[] } {
   const revisionIds = new Set<string>();
@@ -191,10 +361,16 @@ function collectAllowedWorkAssets(
   }
   const msgRefs = JSON.parse(sourceMessage.references_json) as { artifacts?: { artifactId: string; revisionId: string }[] };
   for (const ref of msgRefs.artifacts ?? []) addRevision(ref.artifactId, ref.revisionId);
-  const uploads = sourceMessage.uploads_json ? JSON.parse(sourceMessage.uploads_json) as { source?: { artifactId: string; revisionId: string }; blobId?: string }[] : [];
+  const uploads = parseUploadItems(sourceMessage.uploads_json);
   for (const upload of uploads) {
-    if (upload.source) addRevision(upload.source.artifactId, upload.source.revisionId);
+    if (upload.source?.artifactId && upload.source?.revisionId) addRevision(upload.source.artifactId, upload.source.revisionId);
     if (upload.blobId) addBlob(upload.blobId);
+  }
+  if (uploads.length === 0 && hasExplicitRecentUploadBackReference(sourceMessage.text)) {
+    for (const recent of collectRecentUserUploadBatch(db, ownerId, conversationId, workId, sourceMessage.created_seq)) {
+      addRevision(recent.artifactId, recent.revisionId);
+      if (recent.blobId) addBlob(recent.blobId);
+    }
   }
   // 同一作品此前已认可的修订（不含未认可草稿）与本作品显式采用的免费素材
   const confirmed = stmt(db, `
@@ -296,9 +472,11 @@ export function armProposalContinuation(
   const preservedOriginalText = fullText.length <= 8000
     ? fullText
     : `${fullText.slice(0, 4000)}\n…（中间省略）…\n${fullText.slice(-3600)}`;
+  const requiresSubtitles = hasExplicitSubtitleDelegation(sourceMessage.text);
   const payload: ContinuationDelegationPayload = {
     originalText: preservedOriginalText,
     targetDurationSeconds: delegation.targetDurationSeconds,
+    ...(requiresSubtitles ? { requiresSubtitles: true } : {}),
     proposalTitle: params.spec.title,
     proposalPurpose: params.spec.purpose,
     sources: params.spec.operations.map(op => ({
@@ -761,11 +939,18 @@ export function enqueueContinuationOnRunTerminal(
   const superseded = supersedingReasonAfter(db, cont);
   if (superseded) return failGuard(superseded);
 
+  const speechSubtitleHandoff = !isPartialFailureRecovery
+    ? resolveContinuationSpeechSubtitleTarget(db, cont, { allowWaitingOrEnqueued: true })
+    : null;
   const requestId = newAgentId("req");
   const noticeMessageId = newAgentId("msg");
   const noticeText = isPartialFailureRecovery
     ? `“${run.title}”部分未完成（已保留 ${recoveryFacts.succeededCount} 项产出，${recoveryFacts.failedCount} 项失败，${recoveryFacts.unsubmittedCount} 项未提交）；正在按原委托核对已有素材与预先授权候选，不再重发付费生成，也不用空白画面填补。`
-    : `“${run.title}”原片已取回，正在自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`;
+    : speechSubtitleHandoff?.kind === "needs_create"
+      ? `“${run.title}”配音已完成，正在本地生成同步字幕草稿供你核对认可（不再重新生成配音，本地识音免费）。`
+      : speechSubtitleHandoff?.kind === "existing_unapproved_draft"
+        ? `“${run.title}”配音与同步字幕草稿已就绪，请核对并认可后继续完成成片。`
+        : `“${run.title}”原片已取回，正在自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`;
   // 直接读真实原消息全文，确保尾部强约束不被截断。
   const originalRequestText = sourceMessage.text;
   const promptText = isPartialFailureRecovery
@@ -1176,6 +1361,170 @@ export function readContinuationAllowedAssets(
   return { revisions, blobs };
 }
 
+export function continuationSubtitleCommandId(
+  continuationId: string,
+  runId: string,
+  source: RevisionRef,
+): string {
+  return digestOf(["cont-subtitle", continuationId, runId, source.artifactId, source.revisionId]);
+}
+
+/**
+ * 核实当前受控接续是否满足“本轮真实委托明确要求同步字幕 + 触发运行成功产出唯一配音修订”条件，
+ * 并检查该配音修订在本作品内是否已有已认可字幕或未认可字幕草稿（严格同源、同作品、不覆盖已认可、至多一次幂等）。
+ */
+export function resolveContinuationSpeechSubtitleTarget(
+  db: AgentDatabase,
+  cont: Pick<
+    ContinuationRow,
+    "id" | "owner_id" | "conversation_id" | "work_id" | "source_message_id" | "source_message_seq" | "proposal_id" | "run_id" | "delivery_run_id" | "state" | "delegation_json"
+  >,
+  options?: { allowWaitingOrEnqueued?: boolean },
+): ContinuationSpeechSubtitleHandoff | null {
+  const validState = options?.allowWaitingOrEnqueued
+    ? cont.state === "waiting_for_run" || cont.state === "enqueued" || cont.state === "running"
+    : cont.state === "running";
+  if (!validState || !cont.run_id || cont.delivery_run_id !== null) return null;
+  if (supersedingReasonAfter(db, cont)) return null;
+
+  const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
+  const sourceMessage = getMessageRow(db, cont.owner_id, cont.source_message_id);
+  if (!sourceMessage || sourceMessage.role !== "user" || sourceMessage.conversation_id !== cont.conversation_id) {
+    return null;
+  }
+  if (!detectFullFilmDelegation(sourceMessage.text).delegated) return null;
+  if (!hasExplicitSubtitleDelegation(sourceMessage.text)) return null;
+  if (delegation.requiresSubtitles === false) return null;
+
+  const run = stmt(db, `
+    SELECT id, owner_id, conversation_id, work_id, proposal_id, state
+    FROM production_runs WHERE id = ?
+  `).get(cont.run_id) as {
+    id: string;
+    owner_id: string;
+    conversation_id: string;
+    work_id: string | null;
+    proposal_id: string | null;
+    state: string;
+  } | undefined;
+  if (
+    !run
+    || run.state !== "succeeded"
+    || run.owner_id !== cont.owner_id
+    || run.conversation_id !== cont.conversation_id
+    || run.work_id !== cont.work_id
+  ) {
+    return null;
+  }
+  if (run.proposal_id) {
+    const auth = stmt(db, "SELECT 1 FROM authorizations WHERE run_id = ? AND proposal_id = ? LIMIT 1")
+      .get(run.id, cont.proposal_id);
+    if (!auth) return null;
+  }
+
+  const succeededOps = stmt(db, `
+    SELECT o.spec_json, o.output_revision_id, o.output_blob_id,
+      ar.artifact_id, ar.content_json, a.owner_id, a.conversation_id, a.work_id, pb.purged_at
+    FROM production_operations o
+    JOIN artifact_revisions ar ON ar.id = o.output_revision_id
+    JOIN artifacts a ON a.id = ar.artifact_id
+    JOIN production_blobs pb ON pb.id = o.output_blob_id AND pb.owner_id = a.owner_id
+    WHERE o.run_id = ? AND o.state = 'succeeded'
+      AND o.output_revision_id IS NOT NULL AND o.output_blob_id IS NOT NULL
+  `).all(run.id) as Array<{
+    spec_json: string;
+    output_revision_id: string;
+    output_blob_id: string;
+    artifact_id: string;
+    content_json: string;
+    owner_id: string;
+    conversation_id: string;
+    work_id: string | null;
+    purged_at: string | null;
+  }>;
+
+  const speechOutputs: RevisionRef[] = [];
+  for (const op of succeededOps) {
+    const spec = JSON.parse(op.spec_json) as { kind?: string };
+    if (spec.kind !== "speech") continue;
+    if (
+      op.owner_id !== cont.owner_id
+      || op.conversation_id !== cont.conversation_id
+      || (op.work_id !== null && op.work_id !== cont.work_id)
+      || op.purged_at !== null
+    ) {
+      continue;
+    }
+    const content = JSON.parse(op.content_json) as { format?: string; mimeType?: string; durationMs?: number | null };
+    if (content.format !== "media" || !content.mimeType?.startsWith("audio/") || content.durationMs == null) continue;
+    speechOutputs.push({ artifactId: op.artifact_id, revisionId: op.output_revision_id });
+  }
+  // 仅在触发运行产出唯一可证语音修订时启用；多条歧义或无语音产出保守返回 null。
+  if (speechOutputs.length !== 1) return null;
+  const source = speechOutputs[0]!;
+  const commandId = continuationSubtitleCommandId(cont.id, run.id, source);
+
+  const existingSubtitles = stmt(db, `
+    SELECT a.id AS artifact_id, r.id AS revision_id, r.revision_number, r.digest
+    FROM artifact_revisions r
+    JOIN artifacts a ON a.id = r.artifact_id
+    WHERE a.owner_id = ? AND a.conversation_id = ? AND a.work_id = ?
+      AND json_extract(r.content_json, '$.format') = 'subtitles'
+      AND json_extract(r.content_json, '$.source.artifactId') = ?
+      AND json_extract(r.content_json, '$.source.revisionId') = ?
+    ORDER BY r.rowid DESC
+  `).all(cont.owner_id, cont.conversation_id, cont.work_id, source.artifactId, source.revisionId) as Array<{
+    artifact_id: string;
+    revision_id: string;
+    revision_number: number;
+    digest: string;
+  }>;
+
+  for (const sub of existingSubtitles) {
+    const approved = stmt(db, `
+      SELECT 1 FROM work_review_confirmations
+      WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
+        AND action IN ('approve', 'approve_and_continue')
+        AND json_extract(subject_json, '$.kind') = 'artifact_revision'
+        AND json_extract(subject_json, '$.artifactId') = ?
+        AND json_extract(subject_json, '$.revisionId') = ?
+      LIMIT 1
+    `).get(cont.owner_id, cont.conversation_id, cont.work_id, sub.artifact_id, sub.revision_id);
+    if (approved) {
+      return { kind: "already_approved", workId: cont.work_id, source };
+    }
+  }
+
+  if (existingSubtitles.length > 0) {
+    const latest = existingSubtitles[0]!;
+    const receiptRow = stmt(db, `
+      SELECT 1 FROM command_receipts
+      WHERE owner_id = ? AND operation = 'createSubtitleTrack' AND target_id = ? AND command_id = ?
+      LIMIT 1
+    `).get(cont.owner_id, cont.work_id, commandId);
+    return {
+      kind: "existing_unapproved_draft",
+      workId: cont.work_id,
+      source,
+      commandId,
+      createdByContinuation: Boolean(receiptRow),
+      subtitle: {
+        artifactId: latest.artifact_id,
+        revisionId: latest.revision_id,
+        revisionNumber: latest.revision_number,
+      },
+    };
+  }
+
+  return {
+    kind: "needs_create",
+    workId: cont.work_id,
+    source,
+    commandId,
+    stylePreset: "clean_bottom",
+  };
+}
+
 export function assertContinuationToolAllowed(
   db: AgentDatabase,
   requestId: string,
@@ -1186,6 +1535,7 @@ export function assertContinuationToolAllowed(
     proposalId?: string;
     artifactId?: string;
     revisionId?: string;
+    subtitleSource?: RevisionRef;
     activate?: boolean;
     editAction?: "read" | "suggest" | "revise" | "direct" | "recut" | "patch";
     isLocalRenderAdmission?: boolean;
@@ -1201,6 +1551,29 @@ export function assertContinuationToolAllowed(
 ): ContinuationRow | null {
   const cont = requireLiveContinuation(db, requestId);
   if (!cont) return null;
+
+  // 受控例外：仅当本轮真实委托明确要求同步字幕且触发运行成功产出唯一配音修订时，
+  // 准许对触发运行的该确切语音修订复用本地 create_subtitles（至多一次幂等，未确认，绝不扩大其他工具或素材范围）。
+  if (toolName === "create_subtitles") {
+    if (!options?.workId || options.workId !== cont.work_id) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续生成同步字幕严格绑定原作品，不能跨作品操作。");
+    }
+    const handoff = resolveContinuationSpeechSubtitleTarget(db, cont);
+    if (!handoff) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "本次自动接续未获同步字幕授权或触发运行无唯一成功配音修订，禁止调用字幕生成。");
+    }
+    const src = options.subtitleSource;
+    if (!src || src.artifactId !== handoff.source.artifactId || src.revisionId !== handoff.source.revisionId) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续仅允许基于本次触发运行产出的确切配音修订生成同步字幕，禁止使用其他素材或修订。");
+    }
+    if (handoff.kind === "already_approved") {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "该配音已存在已认可的同步字幕，自动接续禁止覆盖或重复生成。");
+    }
+    if (handoff.kind === "existing_unapproved_draft" && !handoff.createdByContinuation) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "该配音已存在待认可的同步字幕草稿，请先等待用户在工作台核对并认可。");
+    }
+    return cont;
+  }
 
   // Fail-closed 白名单：凡不在接续最小工具集内的业务工具（含付费、封存、交付草稿、跨会话检索、审批、外呼等）一律硬拦。
   if (!CONTINUATION_ACTIVE_TOOL_SET.has(toolName)) {

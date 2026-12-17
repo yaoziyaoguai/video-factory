@@ -227,8 +227,8 @@ test("A-16 timeout ends the turn and the next queued request still completes", a
   assert.deepEqual(refreshed.json<Snapshot>().messages.items.find(message => message.id === limited.id)?.execution, limited.execution);
 });
 
-test("A-16 the 33rd tool cannot execute; no retry or automatic next turn", async t => {
-  const a = await fixture(t), id = create(a, "tool limit");
+test("A-16 explicit maxToolCalls still stops the 33rd tool; no retry or automatic next turn", async t => {
+  const a = await fixture(t, { limits: { turnMs: 60_000, maxToolCalls: 32 } }), id = create(a, "tool limit");
   a.faux!.setResponses([fauxAssistantMessage(Array.from({ length: 33 }, (_, i) => fauxToolCall("list_production", { kind: "proposals" }, { id: `call-${i}` })))]);
   const { receipt } = await a.service.sendMessage("local-owner", id, input("many tools")); await done(a, id);
   const handle = await a.host.openConversationSession(id, "s1", undefined, [], await a.host.modelForBinding(a.service.bootstrap("local-owner").models[0]!.binding));
@@ -241,6 +241,228 @@ test("A-16 the 33rd tool cannot execute; no retry or automatic next turn", async
     assert.equal(limited.execution?.completionReason, "tool_limit");
     assert.equal((a.database.prepare("SELECT COUNT(*) AS n FROM requests WHERE conversation_id=?").get(id) as { n: number }).n, 1);
   } finally { handle.session.dispose(); }
+});
+
+test("A-16 生产默认无正常回合 32 次工具硬上限：超过 32 次真实工具调用自然完成", async t => {
+  const a = await fixture(t), id = create(a, "unlimited default tools");
+  a.faux!.setResponses([
+    fauxAssistantMessage(Array.from({ length: 18 }, (_, i) => fauxToolCall("list_production", { kind: "proposals" }, { id: `step1-${i}` }))),
+    fauxAssistantMessage(Array.from({ length: 18 }, (_, i) => fauxToolCall("list_production", { kind: "runs" }, { id: `step2-${i}` }))),
+    fauxAssistantMessage("36 次工具调用已全部完成。"),
+  ]);
+  const { receipt } = await a.service.sendMessage("local-owner", id, input("多步正常执行超过 32 次工具"));
+  await done(a, id);
+  const handle = await a.host.openConversationSession(id, "s1", undefined, [], await a.host.modelForBinding(a.service.bootstrap("local-owner").models[0]!.binding));
+  try {
+    const results = handle.session.messages.filter(message => message.role === "toolResult" && !message.isError);
+    assert.equal(results.length, 36);
+    const completed = a.service.readMessage("local-owner", receipt.messageId);
+    assert.equal(completed.state, "completed");
+    assert.equal(completed.execution?.completionReason, "finished");
+    const items = snap(a, id).messages.items;
+    const reply = items.find(message => message.role === "assistant" && message.requestId === receipt.requestId);
+    assert.equal(reply?.text, "36 次工具调用已全部完成。");
+    assert.equal(items.filter(message => message.role === "system_notice").length, 0);
+  } finally { handle.session.dispose(); }
+});
+
+test("A-16 同因无进展重试保护：3次同因中止并给具体安全恢复提示；纯读同态不清零、写入/新状态/异参/异因可继续", async t => {
+  const { classifyToolFailureCause, stripNonSubstantiveToolArgs, noticeFor } = await import("../src/server/agent/executor.js");
+  const { AgentToolError } = await import("../src/server/agent/errors.js");
+
+  // 1) 忽略 commandId/callId 等非实质键，且区分同一错误码下的不同业务失败原因（指纹不回显敏感原文）
+  assert.deepEqual(
+    stripNonSubstantiveToolArgs({ proposalId: "prp-1", commandId: "cmd-a", callId: "call-1", nested: { toolCallId: "tc-9", workId: "wrk-1" } }),
+    { proposalId: "prp-1", nested: { workId: "wrk-1" } },
+  );
+  const causeA = classifyToolFailureCause("render_project", new AgentToolError("INVALID_INPUT", "这一版字幕尚未认可，secret=sk-loop-1"));
+  const causeASameWithNewCmd = classifyToolFailureCause("render_project", new AgentToolError("INVALID_INPUT", "这一版字幕尚未认可，secret=sk-loop-1"));
+  const causeBDifferentReason = classifyToolFailureCause("render_project", new AgentToolError("INVALID_INPUT", "输出时长超出单镜限制"));
+  assert.ok(causeA && causeASameWithNewCmd && causeBDifferentReason);
+  assert.equal(causeA.causeHash, causeASameWithNewCmd.causeHash);
+  assert.notEqual(causeA.causeHash, causeBDifferentReason.causeHash);
+  const safeMsg = noticeFor("failed", "tool_loop", undefined, undefined, null, causeA.context)!;
+  assert.match(safeMsg, /提交视频渲染/);
+  assert.match(safeMsg, /字幕修订尚未认可/);
+  assert.match(safeMsg, /校对并认可/);
+  assert.doesNotMatch(safeMsg, /sk-loop-1/);
+
+  const a = await fixture(t), id = create(a, "tool failure loop guard");
+  // 2) 不同实质参数失败不误杀
+  a.faux!.setResponses([
+    fauxAssistantMessage(Array.from({ length: 5 }, (_, i) => fauxToolCall("read_proposal", { proposalId: `prp-miss-${i}` }, { id: `diff-${i}` }))),
+    fauxAssistantMessage("已核对完 5 个提案 ID，均不存在。"),
+  ]);
+  const varied = await a.service.sendMessage("local-owner", id, input("核对不同提案"));
+  await done(a, id);
+  assert.equal(a.service.readMessage("local-owner", varied.receipt.messageId).execution?.completionReason, "finished");
+
+  // 3) 写入类进展（start_work）会清零旧失败计数：2 次失败 + 真实写入进展 + 2 次失败仍正常完成
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("read_proposal", { proposalId: "prp-after-write" }, { id: "wr-1" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-after-write" }, { id: "wr-2" }),
+      fauxToolCall("start_work", { title: "新建作品推进状态" }, { id: "wr-progress" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-after-write" }, { id: "wr-3" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-after-write" }, { id: "wr-4" }),
+    ]),
+    fauxAssistantMessage("已新建作品并核对完毕。"),
+  ]);
+  const writeProg = await a.service.sendMessage("local-owner", id, input("写入进展重置测试"));
+  await done(a, id);
+  assert.equal(a.service.readMessage("local-owner", writeProg.receipt.messageId).execution?.completionReason, "finished");
+
+  // 4) 纯读观测到真实新状态变化会清零失败计数：先读 read_work → 失败2次 → 外部状态推进（revision/title 变化）再读到新状态 → 再失败2次仍完成
+  const existingWorkId = (a.database.prepare("SELECT id FROM works WHERE conversation_id=? LIMIT 1").pluck().get(id) as string);
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("read_work", { workId: existingWorkId }, { id: "obs-0" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-obs" }, { id: "obs-f1" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-obs" }, { id: "obs-f2" }),
+    ]),
+    () => {
+      // 模拟外部推进作品版本，使下一次 read_work 纯读真实观测到新状态
+      a.database.prepare("UPDATE works SET revision = revision + 1, title = '推进后的作品状态' WHERE id = ?").run(existingWorkId);
+      return fauxAssistantMessage([
+        fauxToolCall("read_work", { workId: existingWorkId }, { id: "obs-1" }),
+        fauxToolCall("read_proposal", { proposalId: "prp-obs" }, { id: "obs-f3" }),
+        fauxToolCall("read_proposal", { proposalId: "prp-obs" }, { id: "obs-f4" }),
+      ]);
+    },
+    fauxAssistantMessage("读到新进展后已完成检查。"),
+  ]);
+  const readProg = await a.service.sendMessage("local-owner", id, input("读到新状态重置测试"));
+  await done(a, id);
+  assert.equal(a.service.readMessage("local-owner", readProg.receipt.messageId).execution?.completionReason, "finished");
+
+  // 5) 反复读到相同状态的纯读（list_production）不能清零失败计数：第 3 次同因失败即中止并报具体安全原因与恢复指引
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("read_proposal", { proposalId: "prp-stuck-secret-99" }, { id: "loop-1" }),
+      fauxToolCall("list_production", { kind: "proposals" }, { id: "noop-read-1" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-stuck-secret-99" }, { id: "loop-2" }),
+      fauxToolCall("list_production", { kind: "proposals" }, { id: "noop-read-2" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-stuck-secret-99" }, { id: "loop-3" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-stuck-secret-99" }, { id: "loop-4" }),
+    ]),
+    fauxAssistantMessage("不应再执行"),
+  ]);
+  const stuck = await a.service.sendMessage("local-owner", id, input("重复同因穿插无效纯读"));
+  await done(a, id);
+  const failed = a.service.readMessage("local-owner", stuck.receipt.messageId);
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.execution?.completionReason, undefined);
+  const notice = snap(a, id).messages.items.find(message => message.role === "system_notice" && message.requestId === stuck.receipt.requestId);
+  assert.match(notice?.text ?? "", /核对制作提案/);
+  assert.match(notice?.text ?? "", /不存在或已归档/);
+  assert.match(notice?.text ?? "", /刷新查看/);
+  assert.doesNotMatch(notice?.text ?? "", /prp-stuck-secret-99/);
+  const diagRow = a.database.prepare("SELECT server_json FROM turn_diagnostics WHERE request_id=?").get(stuck.receipt.requestId) as { server_json: string };
+  const diag = JSON.parse(diagRow.server_json) as { failureCategory: string; abortReason: string };
+  assert.equal(diag.abortReason, "tool_loop");
+  assert.equal(diag.failureCategory, "tool_loop");
+
+  // 6) 首次不同参数纯读（list_production proposals -> runs）不可清理既有确定性工具失败计数，第 3 次同因失败仍中止
+  a.faux!.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("read_proposal", { proposalId: "prp-fresh-read-cant-clear" }, { id: "fr-1" }),
+      fauxToolCall("list_production", { kind: "proposals" }, { id: "fr-read-1" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-fresh-read-cant-clear" }, { id: "fr-2" }),
+      fauxToolCall("list_production", { kind: "runs" }, { id: "fr-read-2" }),
+      fauxToolCall("read_proposal", { proposalId: "prp-fresh-read-cant-clear" }, { id: "fr-3" }),
+    ]),
+    fauxAssistantMessage("不应再执行"),
+  ]);
+  const freshReadLoop = await a.service.sendMessage("local-owner", id, input("首次异参纯读不清零同因失败"));
+  await done(a, id);
+  assert.equal(a.service.readMessage("local-owner", freshReadLoop.receipt.messageId).state, "failed");
+  const freshDiag = JSON.parse(
+    (a.database.prepare("SELECT server_json FROM turn_diagnostics WHERE request_id=?").get(freshReadLoop.receipt.requestId) as { server_json: string }).server_json,
+  ) as { failureCategory: string; abortReason: string };
+  assert.equal(freshDiag.abortReason, "tool_loop");
+  assert.equal(freshDiag.failureCategory, "tool_loop");
+});
+
+test("A-16 跨步瞬时恢复上限仅约束无进展期间：有真实进展超过旧累计门槛可完成且无重复写入，同态重复读与失败交织仍有界", async t => {
+  // maxRetries=1 => 无进展跨步恢复兜底上限为 maxRetries + 3 = 4
+  const a = await fixture(t, { transientRetry: { maxRetries: 1, delaysMs: [5] } });
+  const transientErr = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "Service unavailable" });
+  const readRetryCount = (requestId: string) => (
+    JSON.parse(
+      (a.database.prepare("SELECT server_json FROM turn_diagnostics WHERE request_id=?").get(requestId) as { server_json: string }).server_json,
+    ) as { summary: { retryCount: number } }
+  ).summary.retryCount;
+
+  // 1) 正例：实质写入 + 首次不同素材纯读 + 纯读观测到状态变化，每次推进后均遇瞬时 503（累计 6 次恢复 > 旧门槛 4），无重复写入并顺利完成
+  const idProgress = create(a, "stalled recovery reset on real progress");
+  const listWorks = () => a.database.prepare("SELECT id, title FROM works WHERE conversation_id=? ORDER BY rowid ASC").all(idProgress) as Array<{ id: string; title: string }>;
+  a.faux!.setResponses([
+    fauxAssistantMessage([fauxToolCall("start_work", { title: "长链作品-1" }, { id: "lc-w1" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("start_work", { title: "长链作品-2" }, { id: "lc-w2" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("start_work", { title: "长链作品-3" }, { id: "lc-w3" })]),
+    transientErr(),
+    () => fauxAssistantMessage([fauxToolCall("read_work", { workId: listWorks()[0]!.id }, { id: "lc-r1" })]),
+    transientErr(),
+    () => fauxAssistantMessage([fauxToolCall("read_work", { workId: listWorks()[1]!.id }, { id: "lc-r2" })]),
+    transientErr(),
+    () => {
+      const firstId = listWorks()[0]!.id;
+      a.database.prepare("UPDATE works SET revision = revision + 1, title = '长链作品-1-更新' WHERE id = ?").run(firstId);
+      return fauxAssistantMessage([fauxToolCall("read_work", { workId: firstId }, { id: "lc-r1-mut" })]);
+    },
+    transientErr(),
+    fauxAssistantMessage("长链多步进展后全部恢复完成。"),
+  ]);
+  const progressed = await a.service.sendMessage("local-owner", idProgress, input("长链多步真实进展瞬时恢复"));
+  await done(a, idProgress);
+  const doneMsg = a.service.readMessage("local-owner", progressed.receipt.messageId);
+  assert.equal(doneMsg.state, "completed");
+  assert.equal(doneMsg.execution?.completionReason, "finished");
+  assert.equal(readRetryCount(progressed.receipt.requestId), 6);
+  // 校验回卷仅撤回尾随失败步，绝未重复执行已提交写入
+  assert.deepEqual(listWorks().map(item => item.title), ["长链作品-1-更新", "长链作品-2", "长链作品-3"]);
+
+  // 2) 反例：同态重复纯读穿插瞬时 503 不重置跨步预算，达 4 次无进展兜底即停止
+  const idSameRead = create(a, "stalled recovery bounded on same-state read");
+  a.faux!.setResponses([
+    fauxAssistantMessage([fauxToolCall("list_production", { kind: "proposals" }, { id: "sr-0" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("list_production", { kind: "proposals" }, { id: "sr-1" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("list_production", { kind: "proposals" }, { id: "sr-2" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("list_production", { kind: "proposals" }, { id: "sr-3" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("list_production", { kind: "proposals" }, { id: "sr-4" })]),
+    transientErr(),
+    fauxAssistantMessage("不应在无进展超限后继续完成"),
+  ]);
+  const stalledSameRead = await a.service.sendMessage("local-owner", idSameRead, input("同态重复读交织瞬时失败"));
+  await done(a, idSameRead);
+  assert.equal(a.service.readMessage("local-owner", stalledSameRead.receipt.messageId).state, "failed");
+  assert.equal(readRetryCount(stalledSameRead.receipt.requestId), 4);
+
+  // 3) 反例：工具调用持续失败（异参不触发 3 次同因）穿插瞬时 503 不重置跨步预算，达 4 次无进展兜底即停止
+  const idFailedTool = create(a, "stalled recovery bounded on tool failures");
+  a.faux!.setResponses([
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-stalled-1" }, { id: "sf-1" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-stalled-2" }, { id: "sf-2" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-stalled-3" }, { id: "sf-3" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-stalled-4" }, { id: "sf-4" })]),
+    transientErr(),
+    fauxAssistantMessage([fauxToolCall("read_proposal", { proposalId: "prp-stalled-5" }, { id: "sf-5" })]),
+    transientErr(),
+    fauxAssistantMessage("不应在失败交织超限后继续完成"),
+  ]);
+  const stalledFail = await a.service.sendMessage("local-owner", idFailedTool, input("工具失败交织瞬时失败"));
+  await done(a, idFailedTool);
+  assert.equal(a.service.readMessage("local-owner", stalledFail.receipt.messageId).state, "failed");
+  assert.equal(readRetryCount(stalledFail.receipt.requestId), 4);
 });
 
 test("A-16 provider failure remains failed without a completion reason", async t => {

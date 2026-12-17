@@ -47,8 +47,6 @@ services:
       - /tmp:rw,nosuid,mode=1777,size=512m
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    mem_limit: 2g
-    cpus: 2
     stop_grace_period: 45s
     logging:
       driver: json-file

@@ -707,3 +707,137 @@ test("审计回归：saveEdgeTtsServiceSettings 幂等重放不受后续 isDefau
   assert.equal(current.serviceId, "edge-tts");
   assert.equal(current.isDefault, false);
 });
+
+test("Stage3-1 回归：供应商余额不足与 HTTP 402 归入 quota_exceeded，固定脱敏提示含供应商与余额不足且不误伤 429/上下文/输出上限", () => {
+  const realCreditsMsg =
+    "You have no credits remaining. Add credits to continue using the API at https://billing.example.test/topup?secret=tok-9981";
+  const cases: Array<[string | undefined, number | null | undefined]> = [
+    [realCreditsMsg, 200],
+    ["402 Payment Required", 402],
+    ["Request failed", 402],
+    [undefined, 402],
+    ["400 {\"type\":\"error\",\"error\":{\"message\":\"Your credit balance is too low to access the Anthropic API.\"}}", 400],
+    ["Insufficient Balance: account balance is 0", 402],
+    ["账户欠费，当前余额不足，请充值后重试", 200],
+  ];
+  for (const [msg, status] of cases) {
+    const classified = classifyProviderFailure(msg, status);
+    assert.equal(classified?.category, "quota_exceeded", `msg=${String(msg)} status=${String(status)}`);
+    const notice = noticeFor("failed", null, msg, "error", status)!;
+    assert.match(notice, /当前供应商 API 余额不足/);
+    assert.match(notice, /供应商/);
+    assert.match(notice, /余额不足/);
+    assert.match(notice, /同一供应商下切换其他型号不会恢复额度/);
+    assert.match(notice, /充值/);
+    assert.match(notice, /另一家已配置供应商/);
+    assert.doesNotMatch(notice, /请稍后重试|billing\.example\.test|tok-9981|工具调用上限/);
+    assert.equal(safeErrorText(msg, status), "本回合执行失败 [category=quota_exceeded]");
+  }
+
+  // 速率限流 429、单模型免费层 429、输出长度上限、上下文超长与十六进制内嵌 402 保持清晰区分
+  assert.equal(classifyProviderFailure("429 Too Many Requests: rate_limit_exceeded", 429)?.category, "rate_limited");
+  assert.doesNotMatch(noticeFor("failed", null, "429 Too Many Requests: rate_limit_exceeded", "error", 429)!, /余额不足/);
+  const freeTier = '429 [{"error":{"code":429,"message":"You exceeded your current quota, limit: 0, quotaId: FreeTier"}}]';
+  assert.equal(classifyProviderFailure(freeTier, 429)?.category, "quota_exceeded");
+  assert.match(noticeFor("failed", null, freeTier, "error", 429)!, /免费层/);
+  assert.equal(classifyProviderFailure("413 context_length_exceeded: maximum context length is 128000 tokens", 413)?.category, "context_too_long");
+  assert.match(noticeFor("failed", null, undefined, "length", 200)!, /输出长度达到上限/);
+  assert.equal(classifyProviderFailure("unexpected blob id=req402abc", 200), null);
+});
+
+test("Stage3-1 端到端回归：25 次工具成功后第 27 步遭遇 HTTP 200 欠费帧，归入 quota_exceeded、零重试且不回显原文", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-credits-exhausted-"));
+  const assembly = await assembleOfflineAgent({
+    dataDir,
+    uiOrigin: "http://localhost:5173",
+    transientRetry: { maxRetries: 2, delaysMs: [10, 10] },
+  });
+  t.after(async () => {
+    await assembly.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const headers = {
+    origin: "http://localhost:5173",
+    "x-video-factory-request": "studio",
+    "content-type": "application/json",
+  };
+  const convId = ((await assembly.app.inject({
+    method: "POST",
+    url: "/api/agent/v1/conversations",
+    headers,
+    payload: { commandId: "cmd-cred-c", title: "欠费回归" },
+  })).json() as { id: string }).id;
+
+  const billingUrl = "https://billing.example.invalid/credits?key=sk-live-secret-402";
+  let upstreamCalls = 0;
+  assembly.faux!.setResponses([
+    () => {
+      upstreamCalls += 1;
+      return fauxAssistantMessage(
+        Array.from({ length: 13 }, (_, i) => fauxToolCall("list_production", { kind: "proposals" }, { id: `ok1-${i}` })),
+      );
+    },
+    () => {
+      upstreamCalls += 1;
+      return fauxAssistantMessage(
+        Array.from({ length: 12 }, (_, i) => fauxToolCall("list_production", { kind: "runs" }, { id: `ok2-${i}` })),
+      );
+    },
+    () => {
+      upstreamCalls += 1;
+      return fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: `You have no credits remaining. Add credits to continue using the API at ${billingUrl}`,
+      });
+    },
+    () => {
+      upstreamCalls += 1;
+      return fauxAssistantMessage("绝不应触发重试");
+    },
+  ]);
+
+  const sendRes = await assembly.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/conversations/${convId}/messages`,
+    headers,
+    payload: {
+      commandId: "cmd-cred-m",
+      text: "帮我继续处理这批素材",
+      mode: "new",
+      target: null,
+      skillId: null,
+      proposalRef: null,
+      steerRequestId: null,
+    },
+  });
+  assert.equal(sendRes.statusCode, 202);
+  const reqId = (sendRes.json() as { requestId: string }).requestId;
+
+  await waitUntil(async () => {
+    const snap = (await assembly.app.inject({ method: "GET", url: `/api/agent/v1/conversations/${convId}/snapshot`, headers })).json() as { activeRequestId: string | null };
+    return snap.activeRequestId === null;
+  });
+
+  assert.equal(upstreamCalls, 3, "欠费不可自动重试，第 3 次上游失败后应立即停止");
+  assert.equal((assembly.database.prepare("SELECT state FROM requests WHERE id = ?").get(reqId) as { state: string }).state, "failed");
+  const snap = (await assembly.app.inject({ method: "GET", url: `/api/agent/v1/conversations/${convId}/snapshot`, headers })).json() as {
+    messages: { items: { role: string; text: string; requestId?: string | null }[] };
+  };
+  const notice = snap.messages.items.find(m => m.role === "system_notice" && m.requestId === reqId)?.text ?? "";
+  assert.match(notice, /当前供应商 API 余额不足/);
+  assert.match(notice, /供应商/);
+  assert.match(notice, /余额不足/);
+  assert.match(notice, /同一供应商下切换其他型号不会恢复额度/);
+  assert.doesNotMatch(notice, /billing\.example\.invalid|sk-live-secret-402|请稍后重试/);
+
+  const diagRow = assembly.database.prepare("SELECT server_json FROM turn_diagnostics WHERE request_id = ?").get(reqId) as { server_json: string };
+  const diag = JSON.parse(diagRow.server_json) as {
+    failureCategory: string | null;
+    summary: { toolCallCount: number; retryCount: number };
+  };
+  assert.equal(diag.failureCategory, "quota_exceeded");
+  assert.equal(diag.summary.toolCallCount, 25);
+  assert.equal(diag.summary.retryCount, 0);
+  assert.doesNotMatch(diagRow.server_json, /billing\.example\.invalid|sk-live-secret-402/);
+});

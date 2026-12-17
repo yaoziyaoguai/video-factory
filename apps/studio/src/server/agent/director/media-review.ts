@@ -7,8 +7,17 @@ import { getWorkRow, parseCreationState, requireWork } from "../creative-work.js
 import type { AgentDatabase } from "../db.js";
 import { AgentError, AgentToolError } from "../errors.js";
 import {
+  createAbortError,
+  createExecutionSignal,
+  LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+  LOCAL_AV_MEDIA_FORMATS,
+  runInMediaLane,
+} from "../local-media-scheduler.js";
+import {
   InvalidAudioOutput,
   InvalidVideoFile,
+  parseBlackIntervals,
+  parseSilenceIntervals,
   probeAudioOutputFile,
   probeVideoFile,
   type SignalInterval,
@@ -17,22 +26,29 @@ import {
 import type { ProductionBlobs } from "../production-blobs.js";
 import { scopedRevision, transcribeSource } from "../subtitle-service.js";
 import type { SpeechTiming } from "../subtitle-track.js";
+import {
+  grayFrameMad,
+  grayMeanLuma,
+  scanShotBoundaries,
+  subsampleFramesByStep,
+  type CutBoundaryConfidence,
+  type CutBoundaryDetail,
+  type RefinedPatchWindow,
+  type ShotBoundaryAnalysis,
+} from "./cut-boundaries.js";
 import { assessMediaReadIntent, extractExplicitVersionNumbers, isTranscriptInspectionAuthorized, type TimeRangeMs } from "./review-intent.js";
 import { readRunContinuityDetail } from "./run-continuity.js";
 
+export type { CutBoundaryConfidence, CutBoundaryDetail, RefinedPatchWindow, ShotBoundaryAnalysis };
+
 const runExec = promisify(execFile);
-const LOCAL_MEDIA_FORMATS = [
-  "-protocol_whitelist", "file,pipe",
-  "-format_whitelist", "mov,matroska,webm,mp3,wav",
-];
 const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
 const ALLOWED_AUDIO_MIMES = new Set(["audio/mpeg", "audio/wav"]);
-const SCAN_WIDTH = 32;
-const SCAN_HEIGHT = 18;
-const SCAN_FRAME_BYTES = SCAN_WIDTH * SCAN_HEIGHT;
+const SIGNAL_BOUNDARY_PAD_MS = 1000;
 const AUDIO_BUCKET_MS = 250;
 const AUDIO_BUCKET_SAMPLES = 2000; // 8 kHz × 250 ms
 const AUDIO_BUCKET_BYTES = AUDIO_BUCKET_SAMPLES * 2;
+const REVIEW_FFMPEG_TIMEOUT_MS = 120_000;
 const HARD_FORBID_LOCAL_CHECK_RE =
   /(?:禁止(?:读|看|检查|审片|诊断)|(?:不要|别|请勿|勿)(?:动|检查|审片|诊断)[^。！？!?\n，,；;]{0,8}(?:这个|这条|该)?(?:视频|素材|成片|原片))/u;
 
@@ -121,6 +137,7 @@ export interface ReviewMediaResult {
     freezeIntervals: SignalInterval[];
     repeatedVisualPairs: Array<{ first: TimeRangeMs; second: TimeRangeMs; similarityDiff: number }>;
     shotBoundariesMs: number[];
+    shotBoundaryAnalysis?: ShotBoundaryAnalysis;
   };
   speech: {
     status: "skipped" | "not_authorized" | "no_audio" | "reused_boundaries" | "transcribed" | "busy" | "unavailable" | "failed";
@@ -170,16 +187,6 @@ function clipIntervals(intervals: readonly SignalInterval[], scope: TimeRangeMs)
   return out;
 }
 
-function parseBlackIntervals(stderr: string, durationMs: number): SignalInterval[] {
-  const out: SignalInterval[] = [];
-  for (const m of stderr.matchAll(/black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)/g)) {
-    const startMs = Math.max(0, Math.round(Number(m[1]) * 1000));
-    const endMs = Math.min(durationMs, Math.round(Number(m[2]) * 1000));
-    if (endMs > startMs) out.push({ startMs, endMs, durationMs: endMs - startMs });
-  }
-  return out;
-}
-
 function parseFreezeIntervals(stderr: string, durationMs: number): SignalInterval[] {
   const out: SignalInterval[] = [];
   let pendingStartMs: number | null = null;
@@ -203,46 +210,27 @@ function parseFreezeIntervals(stderr: string, durationMs: number): SignalInterva
   return out;
 }
 
-function parseSilenceIntervals(stderr: string, durationMs: number): SignalInterval[] {
-  const out: SignalInterval[] = [];
-  let pendingStartMs: number | null = null;
-  for (const line of stderr.split(/\r?\n/)) {
-    const startMatch = /silence_start:\s*(-?[\d.]+)/.exec(line);
-    if (startMatch) {
-      pendingStartMs = Math.max(0, Math.round(Number(startMatch[1]) * 1000));
-      continue;
-    }
-    const endMatch = /silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/.exec(line);
-    if (endMatch) {
-      const endMs = Math.min(durationMs, Math.round(Number(endMatch[1]) * 1000));
-      const rawDur = Math.round(Number(endMatch[2]) * 1000);
-      const startMs = pendingStartMs ?? Math.max(0, endMs - rawDur);
-      pendingStartMs = null;
-      if (endMs > startMs) out.push({ startMs, endMs, durationMs: endMs - startMs });
-    }
-  }
-  if (pendingStartMs !== null && durationMs > pendingStartMs) {
-    out.push({ startMs: pendingStartMs, endMs: durationMs, durationMs: durationMs - pendingStartMs });
-  }
-  return out;
-}
-
-/** 单遍 FFmpeg 信号检测：同步采集黑帧、画面冻结与静音区间。 */
+/** 单遍 FFmpeg 信号检测：按作用域裁剪时域并降采样视频，同步采集黑帧、画面冻结与静音区间，避免小区间扫描整片。 */
 async function scanBlackFreezeSilence(
   file: string,
   durationMs: number,
-  options: { isVideo: boolean; hasAudio: boolean; signal?: AbortSignal },
+  options: { isVideo: boolean; hasAudio: boolean; scope: TimeRangeMs; isScoped: boolean; signal?: AbortSignal },
 ): Promise<RawSignalScan> {
+  const scanStartMs = options.isScoped ? Math.max(0, options.scope.startMs - SIGNAL_BOUNDARY_PAD_MS) : 0;
+  const scanEndMs = options.isScoped ? Math.min(durationMs, options.scope.endMs + SIGNAL_BOUNDARY_PAD_MS) : durationMs;
+  const useScopedSeek = options.isScoped && (scanStartMs > 0 || scanEndMs < durationMs);
   const args = [
     "-nostdin",
     "-hide_banner",
     "-loglevel", "info",
     "-xerror",
-    ...LOCAL_MEDIA_FORMATS,
-    "-threads", "2",
+    ...LOCAL_AV_MEDIA_FORMATS,
+    ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+    ...(useScopedSeek ? ["-ss", (scanStartMs / 1000).toFixed(3)] : []),
     "-i", file,
+    ...(useScopedSeek ? ["-copyts", "-start_at_zero", "-to", (scanEndMs / 1000).toFixed(3)] : []),
     ...(options.isVideo
-      ? ["-map", "0:v:0", "-vf", "blackdetect=d=0.35:pic_th=0.98:pix_th=0.05,freezedetect=n=0.003:d=0.6"]
+      ? ["-map", "0:v:0", "-vf", "scale=min(iw\\,320):-2:flags=area,blackdetect=d=0.35:pic_th=0.98:pix_th=0.05,freezedetect=n=0.003:d=0.6"]
       : ["-vn"]),
     ...(options.hasAudio
       ? ["-map", "0:a:0", "-af", "silencedetect=noise=-45dB:d=0.6"]
@@ -250,28 +238,21 @@ async function scanBlackFreezeSilence(
     "-f", "null",
     "-",
   ];
-  const { stderr } = await runExec("ffmpeg", args, {
-    timeout: 120_000,
-    maxBuffer: 8 * 1024 * 1024,
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
+  const { stderr } = await runInMediaLane(
+    "ffmpeg",
+    () => runExec("ffmpeg", args, {
+      timeout: REVIEW_FFMPEG_TIMEOUT_MS,
+      maxBuffer: 8 * 1024 * 1024,
+      ...(options.signal ? { signal: options.signal } : {}),
+    }),
+    options.signal,
+  );
+  const upperMs = useScopedSeek ? scanEndMs : durationMs;
   return {
-    blackIntervals: options.isVideo ? parseBlackIntervals(stderr, durationMs) : [],
-    freezeIntervals: options.isVideo ? parseFreezeIntervals(stderr, durationMs) : [],
-    silenceIntervals: options.hasAudio ? parseSilenceIntervals(stderr, durationMs) : [],
+    blackIntervals: options.isVideo ? parseBlackIntervals(stderr, upperMs) : [],
+    freezeIntervals: options.isVideo ? parseFreezeIntervals(stderr, upperMs) : [],
+    silenceIntervals: options.hasAudio ? parseSilenceIntervals(stderr, upperMs) : [],
   };
-}
-
-function frameMad(a: Buffer, b: Buffer): number {
-  let sum = 0;
-  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i]! - b[i]!);
-  return sum / Math.max(1, a.length);
-}
-
-function meanLuma(buf: Buffer): number {
-  let sum = 0;
-  for (let i = 0; i < buf.length; i++) sum += buf[i]!;
-  return sum / Math.max(1, buf.length);
 }
 
 async function scanAudioRmsBuckets(
@@ -280,54 +261,63 @@ async function scanAudioRmsBuckets(
   signal?: AbortSignal,
 ): Promise<number[]> {
   const spanSec = Math.max(0.25, (scope.endMs - scope.startMs) / 1000);
-  const child = spawn("ffmpeg", [
-    "-nostdin",
-    "-v", "error",
-    "-protocol_whitelist", "file,pipe",
-    "-threads", "2",
-    "-ss", (scope.startMs / 1000).toFixed(3),
-    "-t", spanSec.toFixed(3),
-    "-i", file,
-    "-vn",
-    "-map", "0:a:0?",
-    "-ac", "1",
-    "-ar", "8000",
-    "-f", "s16le",
-    "pipe:1",
-  ], { signal, stdio: ["ignore", "pipe", "ignore"] });
-  const closed = new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", resolve);
-  });
-  const rmsList: number[] = [];
-  let pending = Buffer.alloc(0);
-  const pushBucket = (buf: Buffer, offset: number, sampleCount: number) => {
-    if (sampleCount <= 0) return;
-    let sq = 0;
-    for (let i = 0; i < sampleCount; i++) {
-      const s = buf.readInt16LE(offset + i * 2) / 32768;
-      sq += s * s;
-    }
-    rmsList.push(Math.sqrt(sq / sampleCount));
-  };
-  const readAudio = async () => {
-    for await (const chunk of child.stdout) {
-      pending = pending.length ? Buffer.concat([pending, chunk]) : Buffer.from(chunk);
-      let offset = 0;
-      while (offset + AUDIO_BUCKET_BYTES <= pending.length) {
-        pushBucket(pending, offset, AUDIO_BUCKET_SAMPLES);
-        offset += AUDIO_BUCKET_BYTES;
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, REVIEW_FFMPEG_TIMEOUT_MS);
+    const child = spawn("ffmpeg", [
+      "-nostdin",
+      "-v", "error",
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      "-ss", (scope.startMs / 1000).toFixed(3),
+      "-i", file,
+      "-t", spanSec.toFixed(3),
+      "-vn",
+      "-map", "0:a:0?",
+      "-ac", "1",
+      "-ar", "8000",
+      "-f", "s16le",
+      "pipe:1",
+    ], { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const rmsList: number[] = [];
+    let pending = Buffer.alloc(0);
+    const pushBucket = (buf: Buffer, offset: number, sampleCount: number) => {
+      if (sampleCount <= 0) return;
+      let sq = 0;
+      for (let i = 0; i < sampleCount; i++) {
+        const s = buf.readInt16LE(offset + i * 2) / 32768;
+        sq += s * s;
       }
-      if (offset > 0) pending = pending.subarray(offset);
+      rmsList.push(Math.sqrt(sq / sampleCount));
+    };
+    const readAudio = async () => {
+      for await (const chunk of child.stdout) {
+        pending = pending.length ? Buffer.concat([pending, chunk]) : Buffer.from(chunk);
+        let offset = 0;
+        while (offset + AUDIO_BUCKET_BYTES <= pending.length) {
+          pushBucket(pending, offset, AUDIO_BUCKET_SAMPLES);
+          offset += AUDIO_BUCKET_BYTES;
+        }
+        if (offset > 0) pending = pending.subarray(offset);
+      }
+      if (pending.length >= AUDIO_BUCKET_BYTES / 2) pushBucket(pending, 0, Math.floor(pending.length / 2));
+    };
+    try {
+      const [code] = await Promise.all([closed, readAudio()]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (execScope.timedOut()) throw execScope.signal.reason;
+      return code === 0 ? rmsList : [];
+    } catch (error) {
+      if (signal?.aborted) throw createAbortError(signal);
+      throw error;
+    } finally {
+      execScope.cleanup();
+      if (child.exitCode === null && !child.killed) child.kill();
     }
-    if (pending.length >= AUDIO_BUCKET_BYTES / 2) pushBucket(pending, 0, Math.floor(pending.length / 2));
-  };
-  try {
-    const [code] = await Promise.all([closed, readAudio()]);
-    return code === 0 ? rmsList : [];
-  } finally {
-    if (child.exitCode === null && !child.killed) child.kill();
-  }
+  }, signal);
 }
 
 interface VisualMotionScan {
@@ -335,94 +325,74 @@ interface VisualMotionScan {
   repeatedPairs: Array<{ first: TimeRangeMs; second: TimeRangeMs; similarityDiff: number }>;
   audioOnFrozen: SignalInterval[];
   silentActiveMotion: SignalInterval[];
+  shotBoundaryAnalysis?: ShotBoundaryAnalysis;
 }
 
-/** 低清灰度扫描 + 音量包络比对：检测重复画面/重复镜头与声画动作脱节风险（纯本地）。 */
+/** 统一本地视觉扫描：复用单次解码帧流同时完成精确硬切定位、重复镜头检测与声画动作脱节风险排查。 */
 async function scanVisualAndAvRisks(
   file: string,
   scope: TimeRangeMs,
+  durationMs: number,
   hasAudio: boolean,
   freezeIntervals: readonly SignalInterval[],
   silenceIntervals: readonly SignalInterval[],
-  signal?: AbortSignal,
+  options: { isScoped: boolean; frameRate: number | null; signal?: AbortSignal },
 ): Promise<VisualMotionScan> {
-  const spanMs = scope.endMs - scope.startMs;
-  const fps = spanMs <= 45_000 ? 4 : 2;
-  const stepMs = Math.round(1000 / fps);
-  const maxFrames = Math.min(360, Math.max(2, Math.ceil((spanMs / 1000) * fps) + 2));
-
-  const child = spawn("ffmpeg", [
-    "-nostdin",
-    "-v", "error",
-    "-protocol_whitelist", "file,pipe",
-    "-threads", "2",
-    "-ss", (scope.startMs / 1000).toFixed(3),
-    "-t", Math.max(0.25, spanMs / 1000).toFixed(3),
-    "-i", file,
-    "-an",
-    "-vf", `fps=${fps},scale=${SCAN_WIDTH}:${SCAN_HEIGHT}:flags=area,format=gray`,
-    "-frames:v", String(maxFrames),
-    "-f", "rawvideo",
-    "pipe:1",
-  ], { signal, stdio: ["ignore", "pipe", "ignore"] });
-  const closed = new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", resolve);
+  // 顺序执行镜头扫描与音频能量分桶，避免单次 review_media 内层 Promise.all 同时抢占双槽位；
+  // 跨调用并发仍由进程级 ffmpeg 通道统一调度。
+  const boundaryScan = await scanShotBoundaries(file, scope, durationMs, {
+    isScoped: options.isScoped,
+    frameRate: options.frameRate,
+    padOutsideScope: options.isScoped,
+    ...(options.signal ? { signal: options.signal } : {}),
   });
+  const rmsBuckets = hasAudio
+    ? await scanAudioRmsBuckets(file, scope, options.signal)
+    : [];
 
-  const frames: { timeMs: number; buf: Buffer }[] = [];
-  let pending = Buffer.alloc(0);
-  const readFrames = async () => {
-    for await (const chunk of child.stdout) {
-      pending = pending.length ? Buffer.concat([pending, chunk]) : Buffer.from(chunk);
-      let offset = 0;
-      while (offset + SCAN_FRAME_BYTES <= pending.length && frames.length < maxFrames) {
-        const timeMs = Math.min(scope.endMs, scope.startMs + frames.length * stepMs);
-        frames.push({ timeMs, buf: Buffer.from(pending.subarray(offset, offset + SCAN_FRAME_BYTES)) });
-        offset += SCAN_FRAME_BYTES;
-      }
-      if (offset > 0) pending = pending.subarray(offset);
-    }
-  };
+  const allFrames = boundaryScan.frames;
+  const inScopeAll = allFrames.filter(f => f.timeMs >= scope.startMs && f.timeMs <= scope.endMs);
+  const sampled = boundaryScan.analysis.precision === "exact_frame"
+    ? subsampleFramesByStep(allFrames, scope, 240)
+    : inScopeAll;
+  const frames = sampled.length >= 2 ? sampled : inScopeAll;
 
-  let rmsBuckets: number[] = [];
-  try {
-    const [code, , audioRms] = await Promise.all([
-      closed,
-      readFrames(),
-      hasAudio ? scanAudioRmsBuckets(file, scope, signal) : Promise.resolve<number[]>([]),
-    ]);
-    if (code !== 0 || frames.length === 0) {
-      return { shotSegments: [], repeatedPairs: [], audioOnFrozen: [], silentActiveMotion: [] };
-    }
-    rmsBuckets = audioRms;
-  } finally {
-    if (child.exitCode === null && !child.killed) child.kill();
+  if (frames.length === 0) {
+    return {
+      shotSegments: [],
+      repeatedPairs: [],
+      audioOnFrozen: [],
+      silentActiveMotion: [],
+      shotBoundaryAnalysis: boundaryScan.analysis,
+    };
   }
 
   const diffs: number[] = [0];
   for (let i = 1; i < frames.length; i++) {
-    diffs.push(frameMad(frames[i - 1]!.buf, frames[i]!.buf));
+    diffs.push(grayFrameMad(frames[i - 1]!.luma, frames[i]!.luma));
   }
 
-  // 1) 按帧间明显跳变切分镜头段
-  const cuts: number[] = [0];
-  let lastCutMs = frames[0]!.timeMs;
-  for (let i = 1; i < frames.length; i++) {
-    if (diffs[i]! >= 14 && frames[i]!.timeMs - lastCutMs >= 400) {
-      cuts.push(i);
-      lastCutMs = frames[i]!.timeMs;
+  // 1) 按区间内可靠硬切点切分镜头段（保留精确真实 PTS；无精确切点时仅作单段，不以低频错帧臆造切点）。
+  const insideCutTimes = boundaryScan.analysis.cuts
+    .filter(c => c.relation === "inside" && c.atMs > scope.startMs && c.atMs < scope.endMs)
+    .map(c => c.atMs);
+  const segBounds: number[] = [scope.startMs, ...insideCutTimes, scope.endMs];
+  const shotSegments = segBounds.slice(0, -1).map((startMs, s) => {
+    const endMs = segBounds[s + 1]!;
+    const segPool = inScopeAll.filter(f => f.timeMs >= startMs && (s + 1 === segBounds.length - 1 ? f.timeMs <= endMs : f.timeMs < endMs));
+    const sigSource = segPool.length ? segPool : frames.filter(f => f.timeMs >= startMs && f.timeMs <= endMs);
+    const midFrame = sigSource.length ? sigSource[Math.floor(sigSource.length / 2)]! : frames[0]!;
+    const segSampleIndices: number[] = [];
+    for (let i = 0; i < frames.length; i++) {
+      const t = frames[i]!.timeMs;
+      if (t >= startMs && (s + 1 === segBounds.length - 1 ? t <= endMs : t < endMs)) {
+        segSampleIndices.push(i);
+      }
     }
-  }
-  const shotSegments = cuts.map((fromIdx, s) => {
-    const toIdx = s + 1 < cuts.length ? cuts[s + 1]! - 1 : frames.length - 1;
-    const startMs = s === 0 ? scope.startMs : frames[fromIdx]!.timeMs;
-    const endMs = s + 1 < cuts.length ? frames[cuts[s + 1]!]!.timeMs : scope.endMs;
-    const midIdx = Math.floor((fromIdx + toIdx) / 2);
-    const segDiffs = diffs.slice(fromIdx + 1, toIdx + 1);
+    const segDiffs = segSampleIndices.slice(1).map(idx => diffs[idx]!);
     const meanMotion = segDiffs.length ? segDiffs.reduce((a, b) => a + b, 0) / segDiffs.length : 0;
-    const sig = frames[midIdx]!.buf;
-    return { startMs, endMs, meanMotion, midLuma: meanLuma(sig), signature: sig };
+    const sig = midFrame.luma;
+    return { startMs, endMs, meanMotion, midLuma: grayMeanLuma(sig), signature: sig };
   });
 
   // 2) 检测重复画面/重复镜头：
@@ -436,7 +406,7 @@ async function scanVisualAndAvRisks(
       const b = shotSegments[j]!;
       if (b.endMs - b.startMs < 600 || b.midLuma < 14) continue;
       if (j === i + 1 && (a.meanMotion < 1.5 || b.meanMotion < 1.5)) continue;
-      const sim = frameMad(a.signature, b.signature);
+      const sim = grayFrameMad(a.signature, b.signature);
       if (sim <= 4.5 && Math.abs(a.meanMotion - b.meanMotion) <= 2.5) {
         repeatedPairs.push({
           first: { startMs: a.startMs, endMs: a.endMs },
@@ -494,7 +464,7 @@ async function scanVisualAndAvRisks(
     }
   }
 
-  return { shotSegments, repeatedPairs, audioOnFrozen, silentActiveMotion };
+  return { shotSegments, repeatedPairs, audioOnFrozen, silentActiveMotion, shotBoundaryAnalysis: boundaryScan.analysis };
 }
 
 // —— 受控文稿/词界比对（仅在允许暴露转写时运行） ——
@@ -1041,6 +1011,8 @@ export async function runLocalMediaReview(
   options: {
     signal?: AbortSignal;
     transcribe?: typeof transcribeSource;
+    /** 仅限服务端内部（pi-tools）受控传入，禁止暴露为工具或模型参数；true 仅跳过非该候选的主片时码范围限制，不绕过本轮真实授权与工具限额。 */
+    candidateReview?: boolean | undefined;
   } = {},
 ): Promise<{ result: ReviewMediaResult; privateEditMedia: boolean }> {
   const scope = { ownerId: context.actorId, conversationId: context.conversationId };
@@ -1125,9 +1097,12 @@ export async function runLocalMediaReview(
       })()
     : { startMs: 0, endMs: durationMs };
 
+  const isScoped = Boolean(input.rangeMs);
   const rawSignals = await scanBlackFreezeSilence(file, durationMs, {
     isVideo,
     hasAudio,
+    scope: scopeRangeMs,
+    isScoped,
     ...(options.signal ? { signal: options.signal } : {}),
   });
   const blackIntervals = clipIntervals(rawSignals.blackIntervals, scopeRangeMs);
@@ -1135,7 +1110,11 @@ export async function runLocalMediaReview(
   const silenceIntervals = clipIntervals(rawSignals.silenceIntervals, scopeRangeMs);
 
   const visualScan = isVideo
-    ? await scanVisualAndAvRisks(file, scopeRangeMs, hasAudio, freezeIntervals, silenceIntervals, options.signal)
+    ? await scanVisualAndAvRisks(file, scopeRangeMs, durationMs, hasAudio, freezeIntervals, silenceIntervals, {
+        isScoped,
+        frameRate: videoFacts ? (videoFacts.nominalFrameRate ?? videoFacts.frameRate) : null,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
     : { shotSegments: [], repeatedPairs: [], audioOnFrozen: [], silentActiveMotion: [] };
 
   const issues: ReviewDiagnosticIssue[] = [];
@@ -1286,7 +1265,10 @@ export async function runLocalMediaReview(
 
   if (input.includeAsr) {
     // 先校验本轮授权区间交集；请求范围完全落在用户授权区间之外时直接拒识且不启动 ASR。
-    const hasScopedSpeechLimit = subtitleGate.allowedRangesMs.length > 0 && !WHOLE_MEDIA_SPEECH_RE.test(userText);
+    // candidateReview=true 仅由服务端内部传入，仅跳过主片时码范围对候选素材的错位限制，绝不绕过本轮真实转写授权、禁外发或限额。
+    const hasScopedSpeechLimit = options.candidateReview !== true
+      && subtitleGate.allowedRangesMs.length > 0
+      && !WHOLE_MEDIA_SPEECH_RE.test(userText);
     const speechRanges = hasScopedSpeechLimit
       ? intersectRanges(scopeRangeMs, subtitleGate.allowedRangesMs)
       : [scopeRangeMs];
@@ -1316,14 +1298,20 @@ export async function runLocalMediaReview(
         } else {
           const runAsr = options.transcribe ?? transcribeSource;
           try {
-            const timing: SpeechTiming = await runAsr(file, options.signal, undefined, videoFacts?.audioLeadMs ?? 0);
+            // 并发 review_media(includeAsr=true) 通过进程级 asr 通道有序排队，避免互相撞上 QUEUE_FULL 静默漏掉台词；
+            // 若外部独立字幕任务已占用 subtitle-service 单并发锁，仍会如实返回 busy 而不启动第二进程。
+            const timing: SpeechTiming = await runInMediaLane(
+              "asr",
+              () => runAsr(file, options.signal, undefined, videoFacts?.audioLeadMs ?? 0),
+              options.signal,
+            );
             words = timing.words;
             uncertainMs = timing.uncertainMs;
             speechStatus = "transcribed";
             speechSourceKind = "asr";
             speechNote = "已通过本机受控单并发识音服务提取词边界并完成范围比对。";
           } catch (error) {
-            if (options.signal?.aborted) throw error;
+            if (options.signal?.aborted) throw createAbortError(options.signal);
             // ASR 错误严禁透传宿主路径、命令行或未解析转写原文，统一映射为受控固定说明。
             if (error instanceof AgentError && error.code === "QUEUE_FULL") {
               speechStatus = "busy";
@@ -1383,9 +1371,17 @@ export async function runLocalMediaReview(
   issues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
 
   // 摘要只汇总计数与时间跨度，绝不夹带未许可转写文本或私密内容。
+  const boundarySummary = visualScan.shotBoundaryAnalysis
+    ? visualScan.shotBoundaryAnalysis.refinedPatchWindow
+      ? `精准硬切边界 ${visualScan.shotBoundaryAnalysis.refinedPatchWindow.startMs}–${visualScan.shotBoundaryAnalysis.refinedPatchWindow.endMs}ms（可信度 ${visualScan.shotBoundaryAnalysis.refinedPatchWindow.startConfidence}/${visualScan.shotBoundaryAnalysis.refinedPatchWindow.endConfidence}）`
+      : visualScan.shotBoundaryAnalysis.precision === "exact_frame"
+        ? `逐帧切点检测命中 ${visualScan.shotBoundaryAnalysis.cuts.length} 处可靠硬切`
+        : `长片低频粗扫切点 ${visualScan.shotBoundaryAnalysis.cuts.length} 处（需帧级换镜边界请按小区间重查）`
+    : null;
   const summaryParts = [
     `本机审片诊断完成（v${sourceRow.revision_number}，范围 ${(scopeRangeMs.startMs / 1000).toFixed(1)}–${(scopeRangeMs.endMs / 1000).toFixed(1)}s）`,
     `黑帧 ${blackIntervals.length} 处、冻结 ${freezeIntervals.length} 处、静音 ${silenceIntervals.length} 处、重复画面 ${visualScan.repeatedPairs.length} 组`,
+    ...(boundarySummary ? [boundarySummary] : []),
     `声画动作风险 ${visualScan.audioOnFrozen.length + visualScan.silentActiveMotion.length} 处`,
     `识音状态：${speechStatus}`,
     editableDraft.available
@@ -1419,6 +1415,7 @@ export async function runLocalMediaReview(
         freezeIntervals,
         repeatedVisualPairs: visualScan.repeatedPairs,
         shotBoundariesMs: visualScan.shotSegments.map(s => s.startMs),
+        ...(visualScan.shotBoundaryAnalysis ? { shotBoundaryAnalysis: visualScan.shotBoundaryAnalysis } : {}),
       },
       speech: {
         status: speechStatus,

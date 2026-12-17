@@ -568,3 +568,195 @@ test("HTTP 注入到 Pi 序列化：未登记型号遇到 503 后仍用原版本
   assert.deepEqual(calls, ["gpt-6-astra", "gpt-6-astra", luna.modelId, sol.modelId]);
   assert.equal(runtime.database.prepare("SELECT count(*) FROM requests WHERE state='completed'").pluck().get(), 5);
 });
+
+test("换供应商优先异厂明确型号，纯切换零外发，带任务或素材拒绝自动跨厂，歧义列出异厂选项", async t => {
+  const f = fixture(t);
+  // 当前默认在 OpenAI（sol、luna），异厂 Gemini 只有唯一型号 carbon：纯切换本地生效且零外发。
+  const switched = await f.send("换供应商");
+  assert.equal(switched.state, "completed");
+  assert.equal(f.kicks.length, 0);
+  const reply = f.db.prepare("SELECT text FROM messages WHERE request_id=? AND role='assistant'").pluck().get(switched.id) as string;
+  assert.match(reply, /Gemini/);
+  assert.match(reply, /gemini-4-carbon/);
+  assert.match(reply, /未发送任何消息或素材/);
+  assert.equal((await f.send("继续")).model_id, carbon.modelId);
+  assert.equal(f.kicks.length, 1);
+
+  // 当前在 Gemini（carbon），异厂 OpenAI 有 2 个型号（sol、luna）：纯歧义抛出具体异厂型号选项且不切模型。
+  await assert.rejects(f.send("不是，换provider"), err => {
+    assert.equal((err as { code?: string }).code, "INVALID_INPUT");
+    const msg = (err as Error).message;
+    assert.match(msg, /gpt-6\.1-sol/);
+    assert.match(msg, /gpt-6-luna/);
+    assert.doesNotMatch(msg, /gemini-4-carbon/);
+    return true;
+  });
+  assert.equal((await f.send("继续")).model_id, carbon.modelId);
+
+  // 切回默认 OpenAI 后，带任务或带附件的泛指“换供应商”绝不自动跨厂发送。
+  await f.send("恢复默认");
+  const kicksBefore = f.kicks.length;
+  await assert.rejects(f.send("换供应商，帮我继续写脚本"), err => {
+    assert.equal((err as { code?: string }).code, "INVALID_INPUT");
+    assert.match((err as Error).message, /不会自动跨供应商发送/);
+    assert.match((err as Error).message, /gemini-4-carbon/);
+    return true;
+  });
+  await assert.rejects(f.send("不是 换provider 一家供应商某个模型没钱了 就是这家供应商没钱了"), err => {
+    assert.equal((err as { code?: string }).code, "INVALID_INPUT");
+    assert.match((err as Error).message, /不会自动跨供应商发送/);
+    assert.match((err as Error).message, /gemini-4-carbon/);
+    return true;
+  });
+  await assert.rejects(
+    async () => await f.service.sendMessage(owner, f.id, {
+      ...message("换供应商"),
+      uploads: [{ artifactId: "art-1", revisionId: "rev-1" }],
+    }),
+    (err: unknown) => {
+      assert.equal((err as { code?: string }).code, "INVALID_INPUT");
+      assert.match((err as Error).message, /不会自动跨供应商发送/);
+      return true;
+    },
+  );
+  assert.equal(f.kicks.length, kicksBefore);
+  assert.equal((await f.send("继续")).model_id, sol.modelId);
+
+  // 停用异厂 Gemini 后，仅剩同厂 OpenAI（即使有 2 个型号）：明确拒绝，不暗切同厂另一型号。
+  f.save({ ...google([carbon]), enabled: false });
+  await assert.rejects(f.send("换一家供应商"), { code: "CAPABILITY_UNAVAILABLE" });
+  assert.equal((await f.send("继续")).model_id, sol.modelId);
+});
+
+test("按供应商名称或别名切换支持唯一选中、多型号歧义提示、尊重同厂点名与恢复默认，不误伤询问否定与媒体任务", async t => {
+  const claude = text("claude", "claude-sonnet-4-6", "Claude Sonnet");
+  const anthropic: ProviderConnection = {
+    id: "provider-anthropic",
+    name: "备用主力",
+    baseUrl: "https://api.anthropic.com",
+    protocol: "anthropic-messages",
+    enabled: true,
+    credentialConfigured: true,
+    apiKey: randomUUID(),
+    models: [claude],
+  };
+  const f = fixture(t);
+  f.save(anthropic);
+
+  // 按官方域名别名（Google）唯一命中 Gemini 连接
+  assert.equal((await f.send("切换到 Google")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, carbon.modelId);
+
+  // 按自定义连接名与协议别名（Anthropic / 备用主力）切换，且带任务显式点名放行
+  assert.equal((await f.send("换供应商到备用主力")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, claude.modelId);
+  assert.equal((await f.send("换供应商到 Google，帮我写标题")).model_id, carbon.modelId);
+  assert.equal((await f.send("继续")).model_id, carbon.modelId);
+
+  // 多型号供应商点名给出该供应商下的具体型号选项
+  await assert.rejects(f.send("切换到 OpenAI"), err => {
+    assert.equal((err as { code?: string }).code, "INVALID_INPUT");
+    assert.match((err as Error).message, /gpt-6\.1-sol/);
+    assert.match((err as Error).message, /gpt-6-luna/);
+    return true;
+  });
+
+  // 尊重用户明确点名同厂模型、单型号同厂供应商以及“恢复默认”
+  f.save(openAI([sol]));
+  assert.equal((await f.send("切换到 OpenAI")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, sol.modelId);
+  assert.equal((await f.send("换供应商到 OpenAI")).state, "completed");
+  assert.equal((await f.send("恢复默认")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, sol.modelId);
+
+  // 明确点名不存在的供应商拒绝
+  await assert.rejects(f.send("换供应商到不存在的厂商"), { code: "CAPABILITY_UNAVAILABLE" });
+
+  // 询问、否定、引文、网页搜索与媒体任务一律走原聊天，不改偏好
+  await f.send("切换到 Google");
+  for (const body of [
+    "要不要换供应商？",
+    "可以换供应商吗",
+    "不要换供应商",
+    "先别换provider",
+    "换供应商和换模型有什么区别？",
+    "“换供应商”",
+    "请翻译这句：换供应商",
+    "用 Google 搜一下最新新闻",
+    "用 OpenAI 生成一张图",
+    "用 OpenAI 帮我配音",
+    "切换到 OpenAI 可以吗？",
+    "不要切换到 OpenAI",
+    "换供应商，先别换",
+  ]) {
+    const row = await f.send(body);
+    assert.equal(row.model_id, carbon.modelId, body);
+    assert.equal(row.text, body);
+  }
+  assert.equal((await f.send("继续")).model_id, carbon.modelId);
+});
+
+test("泛指换供应商按真实 HTTP 服务域区分：同 host 多连接不充当另一家，同兼容协议异域视为不同家，显式点名仍放行", async t => {
+  const deepseekModel = text("ds-chat", "deepseek-chat", "DeepSeek Chat");
+  const relayModel = text("relay-m", "claude-relay-1", "中转文本");
+  const openaiCompatSameHost: ProviderConnection = {
+    id: "provider-openai-compat",
+    name: "OpenAI 兼容通道",
+    baseUrl: "https://api.openai.com/v1",
+    protocol: "openai-chat-completions",
+    enabled: true,
+    credentialConfigured: true,
+    apiKey: randomUUID(),
+    models: [luna],
+  };
+  const deepseek: ProviderConnection = {
+    id: "provider-deepseek",
+    name: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    protocol: "openai-chat-completions",
+    enabled: true,
+    credentialConfigured: true,
+    apiKey: randomUUID(),
+    models: [deepseekModel],
+  };
+  const thirdPartyAnthropicProtocol: ProviderConnection = {
+    id: "provider-relay",
+    name: "中转站",
+    baseUrl: "https://relay.example.test/v1",
+    protocol: "anthropic-messages",
+    enabled: true,
+    credentialConfigured: true,
+    apiKey: randomUUID(),
+    models: [relayModel],
+  };
+
+  // 1) 同官方服务同 host（api.openai.com）两条不同协议连接：泛指“换供应商”不能把同 host 另一条连接当成异厂
+  const f = fixture(t, [sol]);
+  f.save(openaiCompatSameHost);
+  // 停用 Gemini 后仅剩两条同指 api.openai.com 的连接：泛指换供应商必须拒绝
+  f.save({ ...google([carbon]), enabled: false });
+  await assert.rejects(f.send("换供应商"), { code: "CAPABILITY_UNAVAILABLE" });
+  // 显式点名同 host 另一条连接/型号仍正常放行（不增加正常限制）
+  assert.equal((await f.send("切换到 OpenAI 兼容通道")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, luna.modelId);
+  await f.send("恢复默认");
+
+  // 启用 Gemini 后（异域 generativelanguage.googleapis.com），泛指“换供应商”直接跳过同 host 的两条 OpenAI 连接选中 Gemini
+  f.save(google([carbon]));
+  assert.equal((await f.send("换供应商")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, carbon.modelId);
+
+  // 2) 同兼容协议（openai-chat-completions）但 HTTP 服务域不同（Gemini vs DeepSeek）：必须视为不同供应商
+  f.save({ ...openAI([sol]), enabled: false });
+  f.save({ ...openaiCompatSameHost, enabled: false });
+  f.save(deepseek);
+  // 当前在 Gemini（generativelanguage.googleapis.com），DeepSeek（api.deepseek.com）是唯一异域供应商 → 泛指换供应商切到 DeepSeek
+  assert.equal((await f.send("换供应商")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, deepseekModel.modelId);
+
+  // 3) 兼容 anthropic-messages 协议但异域（relay.example.test）不盲认官方 Anthropic，按自定义连接名与异域换供应商正常生效
+  f.save(thirdPartyAnthropicProtocol);
+  await assert.rejects(f.send("换供应商到 Anthropic"), { code: "CAPABILITY_UNAVAILABLE" });
+  assert.equal((await f.send("切换到中转站")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, relayModel.modelId);
+});

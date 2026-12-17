@@ -33,6 +33,15 @@ export interface MediaReadIntentAssessment {
   ambiguousTime: boolean;
 }
 
+export interface CandidateReviewIntentAssessment {
+  /** 是否存在全局禁外发/仅本地约束，或定向禁止查看/比对备选素材。 */
+  restricted: boolean;
+  /** 本轮用户是否明确授权查看/比对备选候选的画面（缩略图/帧/人物/口型等）。 */
+  visualAllowed: boolean;
+  /** 本轮用户是否明确授权核对/比对备选候选的对白/口播/台词/字幕转写。 */
+  transcriptAllowed: boolean;
+}
+
 const QUOTED_SPAN_RE =
   /“[^“”\n]*”|‘[^‘’\n]*’|「[^「」\n]*」|『[^『』\n]*』|《[^《》\n]*》|"[^"\n]*"|`[^`\n]*`|(?<![a-z0-9])'[^'\n]*'(?![a-z0-9])/giu;
 
@@ -41,9 +50,9 @@ const REPORTED_OR_META_PREFIX_RE =
   /(?:^|[，,。！？!?;；\n]\s*)(?:(?:他|她|他们|她们|别人|同事|老板|客户|朋友|导演|产品|文档里?|系统里?|上面|前面)(?:刚才|刚刚|之前|上次|上轮|有|曾)?(?:说|提到|提过|写着|写道|让|叫|建议|要求)|原话是|举例(?:来说|说)?|比如(?:说)?|(?:he|she|they|someone|boss|client|colleague|the\s+doc)\s+(?:said|told|asked|mentioned|wrote|suggested)\b)/iu;
 
 // 隐私/本地/禁读约束：分全局禁止外发/本地限定与按媒体类型禁读（支持前置与后置否定，如“字幕不用发”“仅需看画面”“片子和字幕都不用外发”）。
-const OUTBOUND_NEG_PREFIX = "(?:不(?:要|用|必|需|须|想|许|能|可(?:以)?|准|得|愿|希望)|(?:无|不)(?:需|须)|(?:请)?勿|别|拒绝|禁止)";
+const OUTBOUND_NEG_PREFIX = "(?:不(?:要|用|必|需|须|想|许|能|可(?:以)?|准|得|允许|愿|希望)|(?:无|不)(?:需|须)|(?:请)?勿|别|拒绝|禁止)";
 const GLOBAL_OUTBOUND_HARD_RE = new RegExp(
-  `${OUTBOUND_NEG_PREFIX}[^。！？!?\\n，,；;]{0,12}(?:外发|上传|发送|发[给到]?|传[给到]?|交[给到]?|提供给|云端|模型|出站)|不出站|\\b(?:do\\s+not|don'?t|never|forbid|refuse|no)\\b[^.!?\\n,;]{0,20}\\b(?:upload|send|share|transmit|expose)\\b[^.!?\\n,;]{0,20}\\b(?:model|cloud|external|frames?|video|audio|subtitles?|transcript)\\b`,
+  `${OUTBOUND_NEG_PREFIX}[^。！？!?\\n，,；;]{0,12}(?:外发|上传|发送|发[给到]?|传[给到]?|交[给到]?|提供给|云端|模型|出站)|${OUTBOUND_NEG_PREFIX}(?:把|将)[^。！？!?\\n，,；;]{0,36}(?:外发|上传|发送|发[给到]|传[给到]|交[给到]|提供给)(?:当前)?(?:模型|云端)|不出站|\\b(?:do\\s+not|don'?t|never|forbid|refuse|no)\\b[^.!?\\n,;]{0,20}\\b(?:upload|send|share|transmit|expose)\\b[^.!?\\n,;]{0,20}\\b(?:model|cloud|external|frames?|video|audio|subtitles?|transcript)\\b`,
   "iu",
 );
 const GLOBAL_MEDIA_RESTRICTED_RE = new RegExp(
@@ -141,9 +150,9 @@ const EXPLICIT_VERSION_EN_RE = /\bversion\s*(\d{1,3})\b/giu;
 
 // 明确授权将缩略图/画面或对白片段交给当前模型用于选镜/审片
 const MODEL_MEDIA_ALLOW_VIDEO_RE =
-  /(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,24}(?:缩略图|画面|帧|视频|原片|镜头)[^。！？!?\n]{0,20}(?:给|发给|传给|提供给)?(?:当前)?模型/u;
+  /(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,36}(?:缩略图|画面|帧|视频|原片|镜头)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)?(?:当前)?模型/u;
 const MODEL_MEDIA_ALLOW_TRANSCRIPT_RE =
-  /(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,28}(?:对白|台词|字幕|转写|口播|旁白)[^。！？!?\n]{0,20}(?:给|发给|传给|提供给)?(?:当前)?模型/u;
+  /(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,40}(?:对白|台词|字幕|转写|口播|旁白)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)?(?:当前)?模型/u;
 
 // 明确观看/审片/比较动词
 const ZH_VIEW_VERB =
@@ -181,9 +190,19 @@ const ZH_REVISION_QUESTION_RE =
 const ZH_EXPLICIT_REVISION_RE =
   /(?:(?:这个地方|这地方|这里|这儿|此处|这处|这段|这一段|这镜|这一镜|这个镜头|该段|该处|那段|那里|这个问题|这处问题|这个穿帮|__RANGE__|__TIME__)[^。！？!?\n，,；;]{0,12}(?:要|需要|得|必须|帮我|给我|请|麻烦)?(?:修(?:一下|下|掉|正|复|改|好)?的?|返修(?:一下|下)?|改(?:一下|下|掉|正|好)|换掉|替换(?:掉|一下|下)?)|(?:帮我|给我|请|麻烦|直接)?(?:修(?:一下|下|掉|复|正|改|好)|返修(?:一下|下)?|修正|改(?:一下|下|掉|正)|替换掉|换掉)[^。！？!?\n，,；;]{0,14}(?:这个地方|这地方|这里|这儿|此处|这处|这段|这一段|这镜|这一镜|这个镜头|穿帮|问题|不一致|角色|人物|画面|口型|字幕|__RANGE__|__TIME__)|(?:\b(?:please\s+|go\s+ahead\s+and\s+)?(?:fix|repair|patch|correct|replace)\b[^.!?\n,;]{0,36}\b(?:this\s+(?:part|spot|shot|clip|segment|mismatch|issue|character)|that\s+(?:part|shot|segment)|__RANGE__|__TIME__)\b))/iu;
 
-// 明确禁止追加付费/花钱/扣积分
-const FORBID_EXTRA_PAID_RE =
-  /(?:(?:不要|别|不用|不必|无需|无须|禁止|不可|不能|绝不|不准|不再|严禁)(?:再|去|额外|继续)?(?:追加付费|额外付费|另行付费|新增付费|付费(?:生成|制作|购买|采购|调用)?|花钱|再花钱|多花钱|花积分|扣积分|消耗积分|产生(?:额外|新)?费用|新增费用)|零费用|不花(?:一分)?钱|\b(?:no|don'?t|do\s+not|without|avoid|forbid)\b[^,.;!?\n]{0,20}\b(?:extra\s+(?:cost|spend|paid|charges?)|additional\s+(?:cost|spend|paid|charges?)|paid\s+(?:generation|models?|api|calls?)|spending\s+(?:more|extra))\b)/iu;
+// 明确禁止追加付费/花钱/扣积分，或明确禁止重新生成/再生成新素材与音视频（不含“不要生成配乐/字幕/多版本”等局部排除）
+const FORBID_REGEN_PREFIX =
+  "(?:不要|别|不用|不必|无需|无须|禁止|不可|不可以|不能|绝不|不准|不再|严禁)(?:再|去|额外|继续|另行?)?(?:搜(?:索)?(?:新)?素材[或与及和、])?";
+const FORBID_REGEN_EXCLUDE =
+  "(?!\\s*(?:配乐|音乐|背景音乐|bgm|字幕|字卡|(?:[两三四2-4]|[一二三四\\d]+)\\s*(?:个|条|段|份)?(?:版本|候选|备选)))";
+const FORBID_EXTRA_PAID_RE = new RegExp(
+  `(?:(?:不要|别|不用|不必|无需|无须|禁止|不可|不可以|不能|绝不|不准|不再|严禁)(?:再|去|额外|继续)?(?:追加付费|额外付费|另行付费|新增付费|付费(?:生成|制作|购买|采购|调用)?|花钱|再花钱|多花钱|花积分|扣积分|消耗积分|产生(?:额外|新)?费用|新增费用)`
+  + `|${FORBID_REGEN_PREFIX}(?:(?:重新|重|再|另行?|额外)(?:生成|拍(?:摄)?)${FORBID_REGEN_EXCLUDE}|生成(?:新|额外|更多)(?:素材|镜头|视频|画面|片段|原片|音视频|内容)|生成(?:素材|音视频))`
+  + `|不再(?:重新|重)?(?:生成|拍(?:摄)?)${FORBID_REGEN_EXCLUDE}`
+  + `|零费用|不花(?:一分)?钱`
+  + `|\\b(?:no|don'?t|do\\s+not|without|avoid|forbid|never)\\b[^,.;!?\\n]{0,20}\\b(?:extra\\s+(?:cost|spend|paid|charges?)|additional\\s+(?:cost|spend|paid|charges?)|paid\\s+(?:generation|models?|api|calls?)|spending\\s+(?:more|extra)|re-?generat(?:e|ing|ion)|generat(?:e|ing)\\s+(?:new\\s+|more\\s+|extra\\s+)?(?:assets?|clips?|shots?|footage|media|videos?))\\b)`,
+  "iu",
+);
 
 // 明确授权检查/核对字幕/口播/对白/转写（必须同分句动词直指对白/字幕/口播核查目标，保留/烧录/仅提名词绝不放行）
 const TRANSCRIPT_INSPECT_VERB_SRC =
@@ -200,6 +219,37 @@ const TRANSCRIPT_CLAUSE_EN_RE =
   /\b(?:check|inspect|verify|audit|review|compare|read|transcribe|spot|find)\b[^.!?\n,;]{0,28}\b(?:subtitles?|captions?|transcript|transcription|asr|speech|voiceover|narration|dialogue|spoken\s+words?|omissions?|repetitions?|numbers?|typos?)\b/iu;
 const TRANSCRIPT_CLAUSE_PRESERVE_ONLY_RE =
   /(?:(?:保留|留着|烧录|加[上入]?|添加|同步显示|打[上出]?|别动|不要动|不用动|不动)[^。！？!?\n，,；;]{0,8}(?:字幕|台词|对白|配音|旁白)|(?:字幕|台词|对白|配音|旁白)(?:都|也|先|尽量)?(?:保留|留着|别动|不要动|不用动|不动|不变|直拷贝|保音))/u;
+
+// 候选比对授权信号（定义在视觉/转写动词之后，复用同一批词表并通过 _CAND_ 占位避免重复正则）：
+// 将“主片时码/前后对照”与“明确同意看备选画面或对白”分离，绝不把主片时码套到备选或对未授权备选扩权。
+const CANDIDATE_EXPLICIT_NOUN_RE =
+  /(?:(?:本片|同场景|同源|历史|已有|现有|这些|那些|这[两三四几][条段个份]|那[两三四几][条段个份])?(?:备选|候选|可选|替代)(?:素材|片段|镜头|原片|视频|空镜|条目)?|(?:刚才?|刚刚)(?:找到|查到|检索到|列出|引入|导入|复用)的(?:那|这)?(?:[两三四几多一2-4])?(?:[条段个份])?(?:素材|片段|镜头|原片|视频|空镜|备选|候选)?|作品库(?:里|中)?(?:的|找到的)?(?:那|这)?(?:[两三四几多一2-4])?(?:[条段个份])?(?:素材|片段|镜头|原片|视频|空镜|备选|候选)|(?:昨天|上次|之前)(?:那|这)?(?:[两三四几一2-4])?[条段个份](?:素材|片段|镜头|原片|视频|空镜|备选|候选)?|(?:这|那)(?:[两三四几2-4])[条段个份](?=口播|原片|镜头|片段|素材|视频|空镜)|\b(?:candidates?|alternatives?|backups?|library\s+(?:clips?|assets?|videos?)|those\s+(?:two|three|four|\d+|clips?|takes?|recordings?))\b)/giu;
+const CANDIDATE_PLURAL_ANAPHORA_RE = /(?:它们|两者|这[两三四几][条段个份]|那[两三四几][条段个份]|每条|各个|各自|\bthem\b)/giu;
+const CANDIDATE_PLAIN_TARGET_SRC =
+  "(?:备选(?:素材|片段|镜头|原片|视频|口播|条目)?|候选(?:素材|片段|镜头|原片|视频|口播|条目)?|其他素材|其它素材|别的素材|作品库(?:素材|原片|视频)?|这两[条段个份](?:备选|候选|口播|原片|素材)?|那两[条段个份](?:备选|候选|口播|原片|素材)?|它们)";
+const CANDIDATE_HARD_RESTRICTED_RE = new RegExp(
+  `(?:${OUTBOUND_NEG_PREFIX}[^。！？!?\\n，,；;]{0,8}(?:看|读|查看|检查|核对|比对|对比|外发|上传|发送|发[给到]?|传[给到]?|交[给到]?|提供给)[^。！？!?\\n，,；;]{0,10}${CANDIDATE_PLAIN_TARGET_SRC}(?!\\s*(?:的)?\\s*(?:画面|帧|缩略图|对白|台词|字幕|口播|转写|旁白))`
+  + `|${CANDIDATE_PLAIN_TARGET_SRC}(?!\\s*(?:的)?\\s*(?:画面|帧|缩略图|对白|台词|字幕|口播|转写|旁白))[^。！？!?\\n，,；;]{0,6}${OUTBOUND_NEG_PREFIX}(?:看|读|查看|检查|核对|比对|对比|外发|上传|发送|发(?:给|到|出去)?|传(?:给|到)?|交(?:给|到)?|提供给|暴露)`
+  + `|(?:只|仅)(?:需|需要|要)?(?:看|读|查看|检查|核对)[^。！？!?\\n，,；;]{0,10}(?:主片|旧片|当前(?:视频|成片)|这一帧|那?一帧|_T_|_R_)(?!\\s*(?:的?[^。！？!?\\n，,；;]{0,6}(?:和|与|及|、)[^。！？!?\\n，,；;]{0,12}(?:备选|候选|它们|这两|那两|这几|那几)))`
+  + `|\\b(?:do\\s+not|don'?t|never|skip|forbid)\\b[^.!?\\n,;]{0,16}\\b(?:inspect|view|watch|read|compare|send|upload|expose)\\b[^.!?\\n,;]{0,16}\\b(?:candidates?|alternatives?|backups?|library\\s+(?:clips?|assets?|videos?))\\b)`,
+  "iu",
+);
+const CANDIDATE_VISUAL_MODEL_ALLOW_RE =
+  /(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,36}_CAND_[^。！？!?\n]{0,24}(?:画面|缩略图|帧|视频|镜头|片段)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)(?:当前)?模型/u;
+const CANDIDATE_VISUAL_CLAUSE_RE = new RegExp(
+  `${ZH_VIEW_VERB}[^。！？!?\\n，,；;]{0,18}_CAND_[^。！？!?\\n，,；;]{0,14}(?:画面|缩略图|帧|角色|人物|造型|服装|衣着|口型|嘴型|表情|视频|镜头|片段|像不像|更像|哪条|哪个|是否一致)`
+  + `|_CAND_[^。！？!?\\n，,；;]{0,12}(?:画面|缩略图|帧)[^。！？!?\\n，,；;]{0,12}(?<![不别勿未没禁否])(?:(?:可以|允许|准许|授权)(?:查看|看(?:一下|下|看)?|核对|核查|检查|对比|比对|对照|发给|传给|交给)|查看|核对|核查|检查|对比|比对|对照|发给模型|传给模型|交给模型)`
+  + `|\\b(?:inspect|view|watch|check|compare|review|send|share|pass)\\b[^.!?\\n,;]{0,36}_CAND_[^.!?\\n,;]{0,28}\\b(?:frames?|visuals?|thumbnails?|clips?|videos?|shots?|appearances?|faces?|outfits?)\\b`,
+  "iu",
+);
+const CANDIDATE_TRANSCRIPT_MODEL_ALLOW_RE =
+  /(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,36}_CAND_[^。！？!?\n]{0,28}(?:对白|台词|口播|字幕|转写|旁白)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)(?:当前)?模型/u;
+const CANDIDATE_TRANSCRIPT_CLAUSE_RE = new RegExp(
+  `${TRANSCRIPT_INSPECT_VERB_SRC}(?!\\s*(?:保留|留着|烧录|加上|添加))[^。！？!?\\n，,；;]{0,18}_CAND_[^。！？!?\\n，,；;]{0,14}${TRANSCRIPT_TARGET_SRC}`
+  + `|_CAND_[^。！？!?\\n，,；;]{0,12}(?:对白|台词|口播|字幕|转写|旁白)[^。！？!?\\n，,；;]{0,12}(?<![不别勿未没禁否])(?:(?:可以|允许|准许|授权)(?:查看|看|读取|核对|核查|检查|对比|比对|对照|校对|发给|传给|交给)|核对|核查|检查|对比|比对|对照|校对|发给模型|传给模型|交给模型)`
+  + `|\\b(?:inspect|check|compare|review|read|transcribe|send|share|pass)\\b[^.!?\\n,;]{0,36}_CAND_[^.!?\\n,;]{0,28}\\b(?:dialogue|transcript|transcription|speech|spoken|subtitles?|captions?|lines?)\\b`,
+  "iu",
+);
 
 function unitScaleMs(unit: string): number {
   const lower = unit.toLowerCase();
@@ -332,6 +382,79 @@ export function isTranscriptInspectionAuthorized(text: string): { allowed: boole
     return { allowed: true, reason: "本轮明确授权核对字幕、口播或语音对白文本。" };
   }
   return { allowed: false, reason: "本轮未明确要求核对字幕、口播或语音文本，不向模型暴露未许可转写。" };
+}
+
+/**
+ * 单独评估本轮用户消息是否明确允许比对/核验跨会话引入的备选候选画面或对白。
+ * 与主片的时码范围（如 33–37s）及前后对照相互独立：
+ * - 任一全局禁外发、仅本地或定向禁看备选约束都会 fail-closed 拦截；
+ * - 未明确指向备选/候选对象的看画或识音指令（如仅看主片 33–37s）绝不扩权到备选；
+ * - 备选画面与备选对白分别校验，遵循各自的定向禁用与保留-only 边界。
+ */
+export function assessCandidateReviewIntent(text: string): CandidateReviewIntentAssessment {
+  const normalized = text.normalize("NFKC");
+  const stripped = stripQuoted(normalized);
+  if (!stripped) {
+    return { restricted: false, visualAllowed: false, transcriptAllowed: false };
+  }
+  const collapsedNormalized = collapseExplicitTimeTokens(normalized);
+  const collapsedStripped = collapseExplicitTimeTokens(stripped);
+  const globalRestricted = hasGlobalOutboundRestriction(collapsedNormalized, collapsedStripped);
+  const candidateHardRestricted = CANDIDATE_HARD_RESTRICTED_RE.test(collapsedStripped);
+  if (globalRestricted || candidateHardRestricted) {
+    return { restricted: true, visualAllowed: false, transcriptAllowed: false };
+  }
+  const active = removeReportedClauses(stripped);
+  if (!active) {
+    return { restricted: false, visualAllowed: false, transcriptAllowed: false };
+  }
+  const collapsedActive = collapseExplicitTimeTokens(active);
+  const videoRestricted = VIDEO_MEDIA_RESTRICTED_RE.test(collapsedStripped);
+  const subtitleRestricted = SUBTITLE_MEDIA_RESTRICTED_RE.test(collapsedStripped);
+  const transcriptBaseAllowed = !subtitleRestricted && isTranscriptInspectionAuthorized(text).allowed;
+
+  const sentences = collapsedActive.split(/[。！？!?\n；;]+/u).map(s => s.trim()).filter(Boolean);
+  let visualAllowed = false;
+  let transcriptAllowed = false;
+  let seenCandidateBeforeSentence = false;
+
+  for (const sentence of sentences) {
+    CANDIDATE_EXPLICIT_NOUN_RE.lastIndex = 0;
+    const sentenceHasExplicitNoun = CANDIDATE_EXPLICIT_NOUN_RE.test(sentence);
+    const allowPlural = seenCandidateBeforeSentence || sentenceHasExplicitNoun;
+
+    // 按出现顺序将受控候选指代归一为 _CAND_：显式候选名词恒归一；复数指代（它们等）仅在已出现候选后生效；单数“它”仅限同句后续分句。
+    let seenInSentence = false;
+    const normalizedClauses = sentence
+      .split(/[，,]+/u)
+      .map(c => c.trim())
+      .filter(Boolean)
+      .map(clause => {
+        CANDIDATE_EXPLICIT_NOUN_RE.lastIndex = 0;
+        const hadExplicit = CANDIDATE_EXPLICIT_NOUN_RE.test(clause);
+        let out = clause.replace(CANDIDATE_EXPLICIT_NOUN_RE, " _CAND_ ");
+        if (allowPlural) out = out.replace(CANDIDATE_PLURAL_ANAPHORA_RE, " _CAND_ ");
+        if (seenInSentence) out = out.replace(/它/gu, " _CAND_ ");
+        if (hadExplicit) seenInSentence = true;
+        return out.replace(/\s+/g, " ").trim();
+      });
+    const normalizedSentence = normalizedClauses.join("，");
+
+    if (!videoRestricted && !visualAllowed) {
+      visualAllowed = CANDIDATE_VISUAL_MODEL_ALLOW_RE.test(normalizedSentence)
+        || normalizedClauses.some(clause => CANDIDATE_VISUAL_CLAUSE_RE.test(clause));
+    }
+    if (transcriptBaseAllowed && !transcriptAllowed) {
+      transcriptAllowed = CANDIDATE_TRANSCRIPT_MODEL_ALLOW_RE.test(normalizedSentence)
+        || normalizedClauses.some(clause =>
+          !TRANSCRIPT_CLAUSE_PRESERVE_ONLY_RE.test(clause) && CANDIDATE_TRANSCRIPT_CLAUSE_RE.test(clause),
+        );
+    }
+
+    if (sentenceHasExplicitNoun) seenCandidateBeforeSentence = true;
+  }
+
+  return { restricted: false, visualAllowed, transcriptAllowed };
 }
 
 /**

@@ -1058,3 +1058,105 @@ it("逐次上游记录可见文本最大空窗，忽略空白且不跨工具轮"
   assert.deepEqual(timing.upstreamCalls.map(c => [c.firstTextOffsetMs, c.textChunks, c.lastTextOffsetMs, c.longestGapMs, c.gapBeforeChunk]),
     [[50,3,1560,1500,3],[4000,1,4000,null,null]]);
 });
+
+it("真实 HTTP 上游：HTTP 200 SSE 欠费帧与 HTTP 402 均归入 quota_exceeded，零重试且诊断与通知脱敏", async () => {
+  let callIndex = 0;
+  const secretUrl = "https://vendor.example.invalid/billing?token=sk-leak-402";
+  const upstream = await startControllableUpstream(({ response }) => {
+    callIndex += 1;
+    if (callIndex === 1) {
+      // 场景 A：HTTP 200 SSE 中返回 stopReason=error 欠费帧（还原真实案例）
+      response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+      const events: SseEvent[] = [
+        ["response.created", { response: { id: "resp_no_credits" } }],
+        ["response.failed", {
+          response: {
+            id: "resp_no_credits",
+            status: "failed",
+            error: {
+              code: "insufficient_credits",
+              message: `You have no credits remaining. Add credits to continue using the API at ${secretUrl}`,
+            },
+          },
+        }],
+      ];
+      response.end(events.map(sseFrame).join(""));
+      return;
+    }
+    // 场景 B：HTTP 402 搭配简短未知正文，依赖真实 HTTP 响应状态码透传识别
+    response.writeHead(402, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: `billing blocked ${secretUrl}` } }));
+  });
+
+  try {
+    await withDiagnosticApp({ upstreamUrl: upstream.baseUrl, transientRetry: { maxRetries: 2, delaysMs: [10, 10] } }, async world => {
+      await configureTextModel(world.baseUrl, { apiKey: "sk-diag-402-key" });
+      const conv = await apiJson("POST", world.baseUrl, "/api/agent/v1/conversations", { commandId: nextCmd(), title: "欠费诊断验证" });
+      const convId: string = conv.body.id;
+
+      for (const [idx, expectedStatus] of [[1, 200], [2, 402]] as const) {
+        const sent = await apiJson("POST", world.baseUrl, `/api/agent/v1/conversations/${convId}/messages`, {
+          commandId: nextCmd(),
+          text: `第 ${idx} 次触发欠费`,
+          target: null,
+          skillId: null,
+          proposalRef: null,
+          mode: "new",
+          steerRequestId: null,
+        });
+        assert.equal(sent.status, 202);
+        const reqId: string = sent.body.requestId;
+        assert.equal(await waitForTerminalRequest(world.db, reqId), "failed");
+
+        const diagRes = await apiJson("GET", world.baseUrl, `/api/agent/v1/requests/${reqId}/diagnostics`);
+        assert.equal(diagRes.status, 200);
+        const diag = diagRes.body.diagnostic as TurnDiagnostic;
+        assert.equal(diag.failureCategory, "quota_exceeded");
+        assert.equal(diag.summary.retryCount, 0);
+        assert.equal(diag.upstreamCalls.length, 1);
+        if (expectedStatus === 200) {
+          assert.equal(diag.upstreamCalls[0]!.responseStatus, 200);
+        }
+        assert.equal(diag.upstreamCalls[0]!.failureCategory, "quota_exceeded");
+
+        const snapshotRes = await apiJson("GET", world.baseUrl, `/api/agent/v1/conversations/${convId}/snapshot`);
+        const items = (snapshotRes.body.messages as { items: Array<{ role: string; text: string; requestId?: string | null }> }).items;
+        const notice = items.find(item => item.role === "system_notice" && item.requestId === reqId)?.text ?? "";
+        assert.match(notice, /当前供应商 API 余额不足/);
+        assert.match(notice, /供应商/);
+        assert.match(notice, /余额不足/);
+        assert.doesNotMatch(notice, /vendor\.example\.invalid|sk-leak-402|sk-diag-402-key|请稍后重试/);
+      }
+      assert.equal(upstream.calls.length, 2, "两次欠费均不得自动重试");
+      assert.ok(world.logs.every(line => !line.includes("sk-leak-402") && !line.includes("vendor.example.invalid")));
+    });
+  } finally {
+    await upstream.close();
+  }
+
+  // 直接验证 NativeTurnTiming 将 responseStatus=402 透传给分类器（即使正文无 "402" 或欠费词）
+  const { classifyProviderFailure } = await import("../src/server/agent/executor.js");
+  const timing = new NativeTurnTiming(0, () => "2026-12-17T08:00:00.000Z", (raw, status) => classifyProviderFailure(raw, status)?.category ?? null);
+  timing.startPrompt(0);
+  timing.onProviderRequest();
+  timing.onProviderResponse(402);
+  timing.closeOpenUpstreamOnThrow("Request failed", false);
+  const diag402 = timing.buildDiagnostic({
+    requestId: "req-402",
+    conversationId: "cnv-402",
+    messageId: "msg-402",
+    epoch: 1,
+    acceptedAt: "2026-12-17T08:00:00.000Z",
+    claimedAt: "2026-12-17T08:00:00.000Z",
+    finalizedAt: "2026-12-17T08:00:01.000Z",
+    finalizedPerfMs: 1000,
+    turnElapsedMs: 1000,
+    outcome: "failed",
+    abortReason: null,
+    finalRawError: "Request failed",
+    finalStopReason: "error",
+  });
+  assert.equal(diag402.upstreamCalls[0]!.responseStatus, 402);
+  assert.equal(diag402.upstreamCalls[0]!.failureCategory, "quota_exceeded");
+  assert.equal(diag402.failureCategory, "quota_exceeded");
+});

@@ -9,6 +9,13 @@ import { renderSlotRole } from "./render-inputs.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import type { RenderFileProbe } from "./artifact-store.js";
 import type { ProductionIntent, ToolProductionIntent, ToolRenderProject } from "../../shared/agent/generated/contracts.js";
+import {
+  createAbortError,
+  createExecutionSignal,
+  LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+  LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+  runInMediaLane,
+} from "./local-media-scheduler.js";
 
 const run = promisify(execFile);
 const localMediaFormats = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,image2,image2pipe,jpeg_pipe,mjpeg,png_pipe,webp_pipe,webp,mp3,wav"];
@@ -104,13 +111,24 @@ export async function mediaDecodeAvailability(
 export async function probeImageFile(file: string, signal?: AbortSignal): Promise<ImageFileFacts> {
   let stdout: string;
   try {
-    ({ stdout } = await run("ffprobe", [
-      "-v", "error", ...localMediaFormats, "-select_streams", "v:0", "-count_packets",
-      "-show_entries", "stream=codec_name,width,height,nb_read_packets:format=format_name", "-of", "json", file,
-    ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }));
-    await run("ffmpeg", ["-v", "error", ...localMediaFormats, "-xerror", "-i", file, "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
-      { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) });
+    ({ stdout } = await runInMediaLane(
+      "probe",
+      () => run("ffprobe", [
+        "-v", "error", ...localMediaFormats, "-select_streams", "v:0", "-count_packets",
+        "-show_entries", "stream=codec_name,width,height,nb_read_packets:format=format_name", "-of", "json", file,
+      ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }),
+      signal,
+    ));
+    await runInMediaLane(
+      "ffmpeg",
+      () => run("ffmpeg", [
+        "-nostdin", "-v", "error", ...localMediaFormats, ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+        "-xerror", "-i", file, "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-",
+      ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }),
+      signal,
+    );
   } catch (error) {
+    if (signal?.aborted) throw createAbortError(signal);
     if (typeof (error as { code?: unknown }).code === "number") throw new InvalidImageFile("图片无法解码。");
     throw error;
   }
@@ -128,18 +146,61 @@ export async function probeImageFile(file: string, signal?: AbortSignal): Promis
 }
 
 // read_artifact 的视频抽帧：按反馈目标毫秒位抽单帧 PNG；不执行任意命令、不接受模型参数。
-// 先在 FFmpeg 内把帧限制到 SDK 的默认缩放上限，避免原始超大 PNG 在 resizeImage 前顶满 stdout 缓冲区。
+// 先在 FFmpeg 内把帧限制到 SDK 的默认缩放上限，避免原始超大 PNG 在 resizeImage 前顶满 stdout 缓冲区；
+// 所有抽帧一律经进程级 ffmpeg 调度通道排队并使用单线程解码/滤镜/编码，防止并发 read_artifact 拉爆内存。
 export async function extractVideoFrames(file: string, timesMs: readonly number[], signal?: AbortSignal, format: "analysis" | "poster" | "reference" = "analysis"): Promise<Buffer[]> {
+  if (timesMs.length === 0) return [];
+  if (signal?.aborted) throw createAbortError(signal);
   const side = format === "poster" ? 512 : format === "reference" ? 1280 : 2000;
-  return Promise.all(timesMs.map(async timeMs => {
-    const { stdout } = await run("ffmpeg", [
-      "-v", "error", "-ss", (Math.max(0, timeMs) / 1000).toFixed(3), "-i", file,
-      "-vf", `scale=w='min(iw,${side})':h='min(ih,${side})':force_original_aspect_ratio=decrease`,
-      "-frames:v", "1", "-f", "image2", "-c:v", format === "analysis" ? "png" : "mjpeg", "pipe:1",
-    ], { timeout: 30_000, maxBuffer: 16 * 1024 * 1024, encoding: "buffer", ...(signal ? { signal } : {}) });
-    if (!stdout.length) throw new InvalidVideoFile("指定时间点没有可抽取的画面。");
-    return stdout;
-  }));
+  const codec = format === "analysis" ? "png" : "mjpeg";
+  const extractOne = (timeMs: number, frameSignal?: AbortSignal): Promise<Buffer> =>
+    runInMediaLane("ffmpeg", async () => {
+      const { stdout } = await run("ffmpeg", [
+        "-nostdin",
+        "-v", "error",
+        ...localMediaFormats,
+        ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+        "-ss", (Math.max(0, timeMs) / 1000).toFixed(3),
+        "-i", file,
+        "-vf", `scale=w='min(iw,${side})':h='min(ih,${side})':force_original_aspect_ratio=decrease`,
+        "-frames:v", "1",
+        ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+        "-f", "image2",
+        "-c:v", codec,
+        "pipe:1",
+      ], { timeout: 30_000, maxBuffer: 16 * 1024 * 1024, encoding: "buffer", ...(frameSignal ? { signal: frameSignal } : {}) });
+      if (!stdout.length) throw new InvalidVideoFile("指定时间点没有可抽取的画面。");
+      return stdout;
+    }, frameSignal);
+
+  if (timesMs.length === 1) {
+    return [await extractOne(timesMs[0]!, signal)];
+  }
+
+  const batchAbort = new AbortController();
+  const onParentAbort = () => batchAbort.abort(createAbortError(signal));
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+  let firstError: unknown;
+  try {
+    const results = new Array<Buffer>(timesMs.length);
+    // 同一批的帧按原顺序连续入队，单调用享受控并发、多调用按批依次完成并尽早释放原始 PNG；
+    // 任一帧失败时立即中止同批剩余帧，并等全部同批子任务退出释放槽位后再抛错，避免孤儿进程。
+    await Promise.allSettled(timesMs.map(async (timeMs, index) => {
+      try {
+        results[index] = await extractOne(timeMs, batchAbort.signal);
+      } catch (error) {
+        if (firstError === undefined) {
+          firstError = error;
+          batchAbort.abort(error);
+        }
+      }
+    }));
+    if (signal?.aborted) throw createAbortError(signal);
+    if (firstError !== undefined) throw firstError;
+    return results;
+  } finally {
+    signal?.removeEventListener("abort", onParentAbort);
+  }
 }
 
 // 一次只处理一个镜头，沿用逐点精确 seek，首中尾三张图按传入次序交付。
@@ -147,25 +208,42 @@ export function scenePosters(file: string, times: [number, number, number], sign
   return extractVideoFrames(file, times, signal, "poster");
 }
 
+interface RawAudioProbe {
+  streams?: { codec_name?: string; channels?: number; sample_rate?: string }[];
+  format?: { duration?: string; format_name?: string };
+}
+
+async function runAudioProbeAndDecode(file: string, signal?: AbortSignal): Promise<RawAudioProbe> {
+  const { stdout } = await runInMediaLane(
+    "probe",
+    () => run("ffprobe", [
+      "-v", "error", ...localMediaFormats, "-select_streams", "a:0",
+      "-show_entries", "stream=codec_name,channels,sample_rate:format=duration,format_name", "-of", "json", file,
+    ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }),
+    signal,
+  );
+  await runInMediaLane(
+    "ffmpeg",
+    () => run("ffmpeg", [
+      "-nostdin", "-v", "error", ...localMediaFormats, ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      "-xerror", "-i", file, "-map", "0:a:0", "-f", "null", "-",
+    ], { timeout: 60_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }),
+    signal,
+  );
+  return JSON.parse(stdout) as RawAudioProbe;
+}
+
 // §9.3：ffprobe 只读元数据；再用 ffmpeg 实际解码一遍，截断/坏字节 MP3 必须在这里被拒绝，
 // 不相信扩展名或供应商 extra_info 代替文件本身。
 export async function probeAudioFile(file: string, signal?: AbortSignal): Promise<AudioFileFacts> {
-  let stdout: string;
+  let parsed: RawAudioProbe;
   try {
-    ({ stdout } = await run("ffprobe", [
-      "-v", "error", ...localMediaFormats, "-select_streams", "a:0",
-      "-show_entries", "stream=codec_name,channels,sample_rate:format=duration,format_name", "-of", "json", file,
-    ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }));
-    await run("ffmpeg", ["-v", "error", ...localMediaFormats, "-xerror", "-i", file, "-map", "0:a:0", "-f", "null", "-"],
-      { timeout: 60_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) });
+    parsed = await runAudioProbeAndDecode(file, signal);
   } catch (error) {
+    if (signal?.aborted) throw createAbortError(signal);
     if (typeof (error as { code?: unknown }).code === "number") throw new InvalidAudioFile("音频无法解码。");
     throw error;
   }
-  const parsed = JSON.parse(stdout) as {
-    streams?: { codec_name?: string; channels?: number; sample_rate?: string }[];
-    format?: { duration?: string; format_name?: string };
-  };
   const audio = parsed.streams?.[0];
   if (!audio || audio.codec_name !== "mp3") throw new InvalidAudioFile("不是可解码的 MP3 音频。");
   if (!parsed.format?.format_name?.split(",").includes("mp3")) throw new InvalidAudioFile("输出不是 MP3 容器。");
@@ -186,22 +264,14 @@ export class InvalidAudioOutput extends Error {}
 // 已登记音频（code_project 成品与本地渲染的音乐/旁白输入）核验：契约只允许 wav 与 mp3，
 // 事实按文件本身核对；与 probeAudioFile 的供应商 MP3 旁白契约分开，不改变其语义。
 export async function probeAudioOutputFile(file: string, signal?: AbortSignal): Promise<AudioOutputFacts> {
-  let stdout: string;
+  let parsed: RawAudioProbe;
   try {
-    ({ stdout } = await run("ffprobe", [
-      "-v", "error", ...localMediaFormats, "-select_streams", "a:0",
-      "-show_entries", "stream=codec_name,channels,sample_rate:format=duration,format_name", "-of", "json", file,
-    ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }));
-    await run("ffmpeg", ["-v", "error", ...localMediaFormats, "-xerror", "-i", file, "-map", "0:a:0", "-f", "null", "-"],
-      { timeout: 60_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) });
+    parsed = await runAudioProbeAndDecode(file, signal);
   } catch (error) {
+    if (signal?.aborted) throw createAbortError(signal);
     if (typeof (error as { code?: unknown }).code === "number") throw new InvalidAudioOutput("音频无法解码。");
     throw error;
   }
-  const parsed = JSON.parse(stdout) as {
-    streams?: { codec_name?: string; channels?: number; sample_rate?: string }[];
-    format?: { duration?: string; format_name?: string };
-  };
   const audio = parsed.streams?.[0];
   const container = parsed.format?.format_name?.split(",") ?? [];
   const wav = container.includes("wav");
@@ -224,33 +294,52 @@ function parseFrameRate(value: string | undefined): number | null {
 
 // 部分 WebM 只有容器时长，音频可能更长。流式读视频包而非整片解码，也不把长视频包列表留在内存里。
 async function packetSpan(file: string, ffprobe: string, signal?: AbortSignal) {
-  const child = spawn(ffprobe, ["-v", "error", ...localMediaFormats, "-select_streams", "v:0", "-show_entries",
-    "packet=pts_time,duration_time", "-of", "csv=p=0", file], { signal, timeout: 60_000, stdio: ["ignore", "pipe", "ignore"] });
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  let first = Infinity, last = -Infinity, end = -Infinity;
-  lines.on("line", line => {
-    const [pts, duration] = line.split(",").map(Number);
-    if (pts === undefined || !Number.isFinite(pts)) return;
-    first = Math.min(first, pts);
-    if (pts > last) {
-      last = pts;
-      end = duration !== undefined && duration > 0 ? pts + duration : Number.NaN;
+  return runInMediaLane("probe", async () => {
+    const execScope = createExecutionSignal(signal, 60_000);
+    const child = spawn(ffprobe, ["-v", "error", ...localMediaFormats, "-select_streams", "v:0", "-show_entries",
+      "packet=pts_time,duration_time", "-of", "csv=p=0", file], { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let first = Infinity, last = -Infinity, end = -Infinity;
+    lines.on("line", line => {
+      const [pts, duration] = line.split(",").map(Number);
+      if (pts === undefined || !Number.isFinite(pts)) return;
+      first = Math.min(first, pts);
+      if (pts > last) {
+        last = pts;
+        end = duration !== undefined && duration > 0 ? pts + duration : Number.NaN;
+      }
+    });
+    try {
+      const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+      if (signal?.aborted) throw createAbortError(signal);
+      if (execScope.timedOut()) throw execScope.signal.reason;
+      if (code !== 0 || !Number.isFinite(end - first) || end <= first) throw new InvalidVideoFile("视频包时间不完整，无法确认真实画面区间。");
+      return end - first;
+    } catch (error) {
+      if (signal?.aborted) throw createAbortError(signal);
+      throw error;
+    } finally {
+      execScope.cleanup();
+      lines.close();
+      if (child.exitCode === null && !child.killed) child.kill();
     }
-  });
-  const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
-  if (code !== 0 || !Number.isFinite(end - first) || end <= first) throw new InvalidVideoFile("视频包时间不完整，无法确认真实画面区间。");
-  return end - first;
+  }, signal);
 }
 
 export async function probeVideoFile(file: string, ffprobePath = "ffprobe", signal?: AbortSignal): Promise<VideoFileFacts> {
   let stdout: string;
   try {
-    ({ stdout } = await run(ffprobePath, [
-      "-v", "error", ...localMediaFormats, "-show_entries",
-      "format=duration,start_time,format_name:format_tags=major_brand:stream=codec_type,codec_name,pix_fmt,color_transfer,start_time,nb_frames,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration,channels,sample_rate:stream_side_data=rotation:stream_tags=DURATION",
-      "-of", "json", file,
-    ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }));
+    ({ stdout } = await runInMediaLane(
+      "probe",
+      () => run(ffprobePath, [
+        "-v", "error", ...localMediaFormats, "-show_entries",
+        "format=duration,start_time,format_name:format_tags=major_brand:stream=codec_type,codec_name,pix_fmt,color_transfer,start_time,nb_frames,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration,channels,sample_rate:stream_side_data=rotation:stream_tags=DURATION",
+        "-of", "json", file,
+      ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }),
+      signal,
+    ));
   } catch (error) {
+    if (signal?.aborted) throw createAbortError(signal);
     if (typeof (error as { code?: unknown }).code === "number") throw new InvalidVideoFile("媒体文件不可读。");
     throw error;
   }
@@ -358,7 +447,7 @@ export async function inspectMp4Faststart(file: string): Promise<Mp4FaststartFac
   }
 }
 
-function parseBlackIntervals(stderr: string, durationMs: number): SignalInterval[] {
+export function parseBlackIntervals(stderr: string, durationMs: number): SignalInterval[] {
   const intervals: SignalInterval[] = [];
   for (const match of stderr.matchAll(/black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)/g)) {
     const startMs = Math.max(0, Math.round(Number(match[1]) * 1000));
@@ -369,7 +458,7 @@ function parseBlackIntervals(stderr: string, durationMs: number): SignalInterval
   return intervals;
 }
 
-function parseSilenceIntervals(stderr: string, durationMs: number): SignalInterval[] {
+export function parseSilenceIntervals(stderr: string, durationMs: number): SignalInterval[] {
   const intervals: SignalInterval[] = [];
   let pendingStartMs: number | null = null;
   for (const line of stderr.split(/\r?\n/)) {
@@ -423,7 +512,7 @@ export async function inspectMediaSignals(
     "-loglevel", "info",
     "-xerror",
     ...localMediaFormats,
-    "-threads", "2",
+    ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
     "-i", file,
     "-map", "0:v:0",
     "-vf", `blackdetect=d=${blackMin}:pic_th=${blackPic}:pix_th=${blackPix}`,
@@ -435,13 +524,17 @@ export async function inspectMediaSignals(
   ];
   let stderr: string;
   try {
-    ({ stderr } = await run(ffmpeg, args, {
-      timeout: 180_000,
-      maxBuffer: 8 * 1024 * 1024,
-      ...(options.signal ? { signal: options.signal } : {}),
-    }));
+    ({ stderr } = await runInMediaLane(
+      "ffmpeg",
+      () => run(ffmpeg, args, {
+        timeout: 180_000,
+        maxBuffer: 8 * 1024 * 1024,
+        ...(options.signal ? { signal: options.signal } : {}),
+      }),
+      options.signal,
+    ));
   } catch (error) {
-    if (options.signal?.aborted) throw error;
+    if (options.signal?.aborted) throw createAbortError(options.signal);
     if (typeof (error as NodeJS.ErrnoException).code === "number") {
       const detail = ((error as { stderr?: string }).stderr ?? "").trim().slice(-240);
       throw new InvalidVideoFile(`视频或音轨无法完整解码${detail ? `：${detail}` : "。"}`);
@@ -474,7 +567,7 @@ export async function detectAudioSilences(
     "-loglevel", "info",
     "-xerror",
     ...localMediaFormats,
-    "-threads", "2",
+    ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
     "-i", file,
     "-vn",
     "-map", "0:a:0",
@@ -482,20 +575,27 @@ export async function detectAudioSilences(
     "-f", "null",
     "-",
   ];
-  const { stderr } = await run(ffmpeg, args, {
-    timeout: 120_000,
-    maxBuffer: 4 * 1024 * 1024,
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
+  const { stderr } = await runInMediaLane(
+    "ffmpeg",
+    () => run(ffmpeg, args, {
+      timeout: 120_000,
+      maxBuffer: 4 * 1024 * 1024,
+      ...(options.signal ? { signal: options.signal } : {}),
+    }),
+    options.signal,
+  );
   return parseSilenceIntervals(stderr, durationMs);
 }
 
 /** 仅复制主视频轨。目标位于私有暂存目录，不能覆盖下载回执对应的原文件。 */
 export async function copySilentVideo(file: string, output: string) {
-  await run("ffmpeg", ["-nostdin", "-n", "-v", "error", "-xerror", ...localMediaFormats, "-i", file,
-    "-map", "0:v:0", "-c:v", "copy", "-an", "-map_chapters", "-1", "-map_metadata", "-1",
-    ...(output.endsWith(".mp4") ? ["-movflags", "+faststart"] : []), output],
-    { timeout: 60_000, maxBuffer: 64 * 1024 });
+  await runInMediaLane(
+    "ffmpeg",
+    () => run("ffmpeg", ["-nostdin", "-n", "-v", "error", "-xerror", ...localMediaFormats, ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS, "-i", file,
+      "-map", "0:v:0", "-c:v", "copy", "-an", "-map_chapters", "-1", "-map_metadata", "-1",
+      ...(output.endsWith(".mp4") ? ["-movflags", "+faststart"] : []), output],
+      { timeout: 60_000, maxBuffer: 64 * 1024 }),
+  );
   return probeVideoFile(output);
 }
 
@@ -507,13 +607,18 @@ export async function createVideoPreview(file: string, output: string, bytes: nu
   const picture = video.h264Preview ? ["-c:v", "copy"] : ["-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
     "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2", "-preset", "veryfast", "-maxrate", "2M", "-bufsize", "4M"];
   try {
-    await run("ffmpeg", ["-nostdin", "-v", "error", "-xerror", ...localMediaFormats, "-threads", "2", "-i", file,
-      "-map", "0:v:0", "-map", "0:a:0?", ...picture, "-c:a", video.aacPreview ? "copy" : "aac",
-      "-map_metadata", "-1", "-movflags", "+faststart", "-fs", String(budget), output], { signal, timeout: 900_000 });
+    await runInMediaLane(
+      "ffmpeg",
+      () => run("ffmpeg", ["-nostdin", "-v", "error", "-xerror", ...localMediaFormats, "-threads", "2", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", file,
+        "-map", "0:v:0", "-map", "0:a:0?", ...picture, "-c:a", video.aacPreview ? "copy" : "aac",
+        "-map_metadata", "-1", "-movflags", "+faststart", "-fs", String(budget), output], { signal, timeout: 900_000 }),
+      signal,
+    );
     const result = await probeVideoFile(output, "ffprobe", signal);
     if (!result.h264Preview || !result.aacPreview || result.hasAudio !== video.hasAudio || Math.abs(result.videoDurationMs - video.videoDurationMs) > 50)
       throw new InvalidVideoFile("预览副本与原片轨道或时长不符。");
   } catch (error) {
+    if (signal.aborted) throw createAbortError(signal);
     if (error instanceof InvalidVideoFile || typeof (error as NodeJS.ErrnoException).code === "number")
       throw new AgentError("INVALID_INPUT", "无法生成完整的浏览器预览，请导出 H.264/AAC 的 SDR 版本。");
     throw error;
@@ -542,32 +647,36 @@ export async function decodeUploadedVideo(
     await handle.close();
   }
   try {
-    await run(
+    await runInMediaLane(
       "ffmpeg",
-      [
-        "-nostdin",
-        "-v",
-        "error",
-        "-xerror",
-        "-format_whitelist",
-        "mov,matroska,webm",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-threads",
-        "2",
-        "-i",
-        file,
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a?",
-        "-f",
-        "null",
-        "-",
-      ],
-      { signal, timeout: 300000, maxBuffer: 256 * 1024 },
+      () => run(
+        "ffmpeg",
+        [
+          "-nostdin",
+          "-v",
+          "error",
+          "-xerror",
+          "-format_whitelist",
+          "mov,matroska,webm",
+          "-protocol_whitelist",
+          "file,pipe",
+          ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+          "-i",
+          file,
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a?",
+          "-f",
+          "null",
+          "-",
+        ],
+        { signal, timeout: 300000, maxBuffer: 256 * 1024 },
+      ),
+      signal,
     );
   } catch (error) {
+    if (signal.aborted) throw createAbortError(signal);
     if (typeof (error as NodeJS.ErrnoException).code === "number")
       throw new InvalidVideoFile("视频或音轨无法完整解码。");
     throw error;

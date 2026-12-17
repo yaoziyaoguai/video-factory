@@ -2,7 +2,7 @@ import { imagesForUploads } from "./conversation-uploads.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { ArtifactDraftStream } from "./artifact-drafts.js";
-import { AgentError, AgentToolError } from "./errors.js";
+import { AgentError, AgentToolError, type AgentErrorCode } from "./errors.js";
 import type { AgentDatabase } from "./db.js";
 import { splitUtf16Safe, type EventHub } from "./event-log.js";
 import type { PiModelSelection, PiRuntimeHost, ConversationSession } from "./pi-runtime.js";
@@ -15,8 +15,9 @@ import {
   markRequestTerminal, nextSeq, touchConversation, saveAssistantMessage, recordRequestProgress, type RequestRow,
 } from "./conversation-store.js";
 import { batchReadRevisionDigests } from "./artifact-store.js";
-import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections } from "./creative-work.js";
-import type { CreativeSkill, CreativeToolContext } from "./creative-runner.js";
+import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections, requireWork } from "./creative-work.js";
+import { createSubtitle } from "./subtitle-service.js";
+import { CREATIVE_TOOL_NAMES, type CreativeSkill, type CreativeToolContext } from "./creative-runner.js";
 import { confirmationWorkQuery, readTurnDirectorContext, readTurnEnvelope, referencedTurnProposals } from "./turn-context.js";
 import {
   CONTINUATION_ACTIVE_TOOLS,
@@ -25,10 +26,13 @@ import {
   listActiveContinuationsForConversation,
   markInterruptedContinuation,
   readContinuationAllowedAssets,
+  requireLiveContinuation,
+  resolveContinuationSpeechSubtitleTarget,
   startContinuationTurn,
   toActiveContinuationContext,
 } from "./director/continuation.js";
-import type { AgentClock } from "./util.js";
+import { digestOf, type AgentClock } from "./util.js";
+import { recommendCrossProviderTextModel } from "./chat-model-selection.js";
 import {
   publishTurnDiagnostic,
   NativeTurnTiming,
@@ -65,7 +69,7 @@ export interface ExecutorOptions {
   creativeSkills?: () => CreativeSkill[];
   /** 作品库选材输入准备（§11.7 来源6/7）：回合开始且动作来源消息明确指向作品时触发；不提供时无输入准备。 */
   prepareLibraryInputs?: (ownerId: string, conversationId: string, workId: string) => Promise<void>;
-  limits?: { turnMs: number; maxToolCalls: number };
+  limits?: { turnMs?: number; maxToolCalls?: number };
   /** 上游零输出瞬时 5xx / 限流自动退避策略；仅在零工具调用、零输出文本时触发。 */
   transientRetry?: TransientRetryPolicy;
   /** 实例级单行脱敏诊断日志出口（生产入口注入 console.info；测试按需注入，默认静默）。 */
@@ -74,7 +78,241 @@ export interface ExecutorOptions {
   crashPoint?: CrashPointHook;
 }
 
-type AbortReason = "timeout" | "tool_limit" | "stopped_pending" | null;
+type AbortReason = "timeout" | "tool_limit" | "tool_loop" | "stopped_pending" | null;
+
+// 同因无进展防重试保护：仅对“同一操作 + 同一实质参数 + 同一失败原因”反复达到 3 次且无新进展时中止，
+// 绝不限制正常长回合、轮询等待、参数/版本变化或有实际进展的调用。
+const SAME_CAUSE_RETRY_LIMIT = 3;
+const DETERMINISTIC_LOOP_ERROR_CODES = new Set<AgentErrorCode>([
+  "INVALID_INPUT",
+  "AUTHORIZATION_REQUIRED",
+  "TARGET_SCOPE_MISMATCH",
+  "FORBIDDEN",
+  "NOT_FOUND",
+  "STALE_REVISION",
+  "DELIVERY_CLOSED",
+  "CAPABILITY_UNAVAILABLE",
+  "MEDIA_ARCHIVED",
+  "BUDGET_LIMIT_EXCEEDED",
+  "BUDGET_INSUFFICIENT",
+  "PROPOSAL_STALE",
+  "IDEMPOTENCY_CONFLICT",
+]);
+
+const NON_SUBSTANTIVE_ARG_KEYS = new Set([
+  "commandId",
+  "command_id",
+  "callId",
+  "call_id",
+  "toolCallId",
+  "tool_call_id",
+  "clientRequestId",
+  "requestId",
+  "nonce",
+  "idempotencyKey",
+  "idempotency_key",
+]);
+
+// 纯只读查询工具（含原生创作 read）：重复读到完全相同的状态摘要不算产生新进展，不能让同因失败计数无限清零；
+// 一旦读到新状态（结果摘要变化）或执行写入类工具成功，即视为真实进展并清零失败计数。
+const PURE_READ_TOOL_NAMES = new Set<string>([
+  "read",
+  "read_run",
+  "read_proposal",
+  "read_work",
+  "read_artifact",
+  "read_material_batch",
+  "read_trends",
+  "read_skill_file",
+  "list_production",
+  "list_library_assets",
+  "search_materials",
+  "review_media",
+]);
+
+const NATIVE_CREATIVE_TOOL_NAMES = new Set<string>(CREATIVE_TOOL_NAMES);
+const NATIVE_TRANSIENT_ERROR_RE = /创作宿主返回了不完整的结果|^\s*aborted\s*$|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|timed?\s*out/i;
+
+export interface ToolLoopAbortContext {
+  toolLabel: string;
+  reasonSummary: string;
+  recoveryHint: string;
+}
+
+interface ToolRetryGuardState {
+  failureCounts: Map<string, number>;
+  lastReadResultDigests: Map<string, string>;
+  lastSourceMessageId: string;
+  abortContext: ToolLoopAbortContext | null;
+  /** 本回合已观测到的真实进展序号（实质写入、首次不同参数纯读、或纯读观测到状态变化时递增），仅用于重置无进展期间的跨步恢复预算。 */
+  recoveryProgressSeq: number;
+}
+
+export function stripNonSubstantiveToolArgs(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripNonSubstantiveToolArgs);
+  if (value === null || typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (NON_SUBSTANTIVE_ARG_KEYS.has(key) || item === undefined) continue;
+    out[key] = stripNonSubstantiveToolArgs(item);
+  }
+  return out;
+}
+
+function isPureReadToolCall(toolName: string, rawArgs: unknown): boolean {
+  const rec = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+    ? (rawArgs as Record<string, unknown>) : null;
+  if (toolName === "read_work") return rec?.activate !== true;
+  if (toolName === "edit_video") return rec?.action === "read";
+  return PURE_READ_TOOL_NAMES.has(toolName);
+}
+
+function describeSafeToolLoopCause(toolName: string, code: AgentErrorCode, normalizedReason: string): ToolLoopAbortContext {
+  const toolLabel = Object.hasOwn(TOOL_PROGRESS_LABELS, toolName)
+    ? TOOL_PROGRESS_LABELS[toolName]!
+    : "当前工具操作";
+  switch (code) {
+    case "AUTHORIZATION_REQUIRED":
+    case "FORBIDDEN":
+      if (/字幕|认可|审阅/.test(normalizedReason)) {
+        return {
+          toolLabel,
+          reasonSummary: "缺少用户审阅或字幕认可",
+          recoveryHint: "请先在工作台核对并认可对应草稿或字幕后再继续。",
+        };
+      }
+      if (/确认|等待|暂不/.test(normalizedReason)) {
+        return {
+          toolLabel,
+          reasonSummary: "当前步骤需要等待用户明确确认",
+          recoveryHint: "请先回复确认方案或明确指示继续执行。",
+        };
+      }
+      return {
+        toolLabel,
+        reasonSummary: "缺少当前操作所需授权",
+        recoveryHint: "请明确授权该操作范围，或在工作台完成对应确认后重试。",
+      };
+    case "TARGET_SCOPE_MISMATCH":
+      return {
+        toolLabel,
+        reasonSummary: "引用素材或目标不在当前作品与会话允许范围内",
+        recoveryHint: "请核对所选作品与素材范围，或明确指定要使用的素材后重试。",
+      };
+    case "NOT_FOUND":
+    case "MEDIA_ARCHIVED":
+      return {
+        toolLabel,
+        reasonSummary: "目标记录或媒体素材不存在或已归档",
+        recoveryHint: "请刷新查看当前可用的作品、提案或素材后重新发起请求。",
+      };
+    case "STALE_REVISION":
+    case "PROPOSAL_STALE":
+      return {
+        toolLabel,
+        reasonSummary: "目标版本或提案已过期",
+        recoveryHint: "请刷新当前最新版本或重新准备提案后再继续。",
+      };
+    case "CAPABILITY_UNAVAILABLE":
+      return {
+        toolLabel,
+        reasonSummary: "对应模型或本地服务能力当前未启用或不可用",
+        recoveryHint: "请前往模型配置检查对应通道启用状态与凭据，或改用其他可用能力。",
+      };
+    case "BUDGET_LIMIT_EXCEEDED":
+    case "BUDGET_INSUFFICIENT":
+      return {
+        toolLabel,
+        reasonSummary: "超出当前费用预算或额度限制",
+        recoveryHint: "请调整制作方案降低费用，或更新预算设置后再试。",
+      };
+    case "DELIVERY_CLOSED":
+      return {
+        toolLabel,
+        reasonSummary: "本轮请求已完成正式交付，不能继续写入",
+        recoveryHint: "请发送新消息发起下一轮修改或制作。",
+      };
+    case "IDEMPOTENCY_CONFLICT":
+      return {
+        toolLabel,
+        reasonSummary: "重复提交了参数不一致的同名操作",
+        recoveryHint: "请重新发送清晰指令以发起新的操作。",
+      };
+    case "INVALID_INPUT":
+    default:
+      if (/字幕.*认可|尚未认可/.test(normalizedReason)) {
+        return {
+          toolLabel,
+          reasonSummary: "所引用的字幕修订尚未认可",
+          recoveryHint: "请先在工作台校对并认可该版字幕，再继续合成。",
+        };
+      }
+      return {
+        toolLabel,
+        reasonSummary: "调用参数不符合当前工具校验要求",
+        recoveryHint: "请补充或调整具体要求，或切换文本模型后重试。",
+      };
+  }
+}
+
+function extractToolResultErrorMessage(result: unknown): string | null {
+  if (!result || typeof result !== "object") return null;
+  const rec = result as { isError?: unknown; content?: unknown };
+  if (rec.isError !== true) return null;
+  if (typeof rec.content === "string") return rec.content;
+  if (Array.isArray(rec.content)) {
+    const text = rec.content
+      .filter((block): block is { type: "text"; text: string } =>
+        typeof block === "object" && block !== null && (block as { type?: unknown }).type === "text" && typeof (block as { text?: unknown }).text === "string")
+      .map(block => block.text)
+      .join("\n");
+    if (text) return text;
+  }
+  return "tool returned error";
+}
+
+export function classifyToolFailureCause(toolName: string, error: unknown): {
+  code: AgentErrorCode;
+  causeHash: string;
+  context: ToolLoopAbortContext;
+} | null {
+  const code = error instanceof AgentToolError || error instanceof AgentError ? error.code : null;
+  if (code) {
+    if (!DETERMINISTIC_LOOP_ERROR_CODES.has(code)) return null;
+    const rawMsg = error instanceof Error ? error.message : "";
+    // 剔除动态命令/请求/调用 ID 后取 SHA-256 指纹以区分同错误码下的不同业务原因，绝不外显原始错误正文。
+    const normalizedReason = rawMsg
+      .replace(/\b(?:cmd|req|tc|call|attempt)[-_][A-Za-z0-9_-]{4,}\b/gi, "<id>")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      code,
+      causeHash: digestOf({ code, reason: normalizedReason }),
+      context: describeSafeToolLoopCause(toolName, code, normalizedReason),
+    };
+  }
+  // 原生创作工具（read/write/edit/bash）的非瞬时确定性错误同样参与三次同因止，但仅做哈希归因、固定脱敏文案绝不外显脚本或路径原文。
+  if (error instanceof Error && NATIVE_CREATIVE_TOOL_NAMES.has(toolName) && !NATIVE_TRANSIENT_ERROR_RE.test(error.message)) {
+    const normalizedReason = error.message.replace(/\s+/g, " ").trim();
+    const toolLabel = Object.hasOwn(TOOL_PROGRESS_LABELS, toolName) ? TOOL_PROGRESS_LABELS[toolName]! : "执行创作步骤";
+    return {
+      code: "INVALID_INPUT",
+      causeHash: digestOf({ native: true, tool: toolName, reason: normalizedReason }),
+      context: toolName === "read"
+        ? {
+            toolLabel,
+            reasonSummary: "目标创作文件无法读取或不存在",
+            recoveryHint: "请核对工作区或技能目录中的实际文件路径后重试。",
+          }
+        : {
+            toolLabel,
+            reasonSummary: "创作环境执行该操作持续失败",
+            recoveryHint: "请核对创作文件路径或脚本内容并调整方案后重试。",
+          },
+    };
+  }
+  return null;
+}
 
 interface CurrentTurn {
   requestId: string;
@@ -214,6 +452,99 @@ export class ConversationRunner {
     }
   }
 
+  // 业务工具与原生创作工具共用同一守卫包装（各仅包装一次不重复计数）：
+  // 统一记录调用计数、显式 maxToolCalls、同因三次止与跨步恢复进度；仅业务工具触发 hub.notifyCommitted。
+  private wrapGuardedTool(tool: ToolDefinition, kind: "business" | "native"): ToolDefinition {
+    return {
+      ...tool,
+      execute: async (...args) => {
+        const current = this.current;
+        if (!current || current.abortReason || !this.holder.current) throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合已结束。");
+        const count = this.toolCallCounts.get(current.requestId) ?? 0;
+        const maxToolCalls = this.options.limits?.maxToolCalls;
+        if (maxToolCalls !== undefined && count >= maxToolCalls) {
+          this.endEarly("tool_limit");
+          throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合达到工具调用上限。");
+        }
+        const sourceMessageId = this.holder.current.actionSourceMessageId;
+        const substantiveArgs = stripNonSubstantiveToolArgs(args[1] ?? null);
+        const pureRead = isPureReadToolCall(tool.name, args[1]);
+        let guard = this.toolRetryGuards.get(current.requestId);
+        if (!guard || guard.lastSourceMessageId !== sourceMessageId) {
+          guard = {
+            failureCounts: new Map(),
+            lastReadResultDigests: new Map(),
+            lastSourceMessageId: sourceMessageId,
+            abortContext: null,
+            recoveryProgressSeq: guard?.recoveryProgressSeq ?? 0,
+          };
+          this.toolRetryGuards.set(current.requestId, guard);
+        }
+        const recordDeterministicFailure = (err: unknown): boolean => {
+          if (this.current?.requestId !== current.requestId || this.current.abortReason) return false;
+          const classified = classifyToolFailureCause(tool.name, err);
+          if (!classified) return false;
+          const failureKey = digestOf({
+            tool: tool.name,
+            args: substantiveArgs,
+            causeHash: classified.causeHash,
+            source: sourceMessageId,
+          });
+          const nextCount = (guard.failureCounts.get(failureKey) ?? 0) + 1;
+          guard.failureCounts.set(failureKey, nextCount);
+          if (nextCount >= SAME_CAUSE_RETRY_LIMIT) {
+            guard.abortContext = classified.context;
+            this.endEarly("tool_loop");
+            return true;
+          }
+          return false;
+        };
+        this.toolCallCounts.set(current.requestId, count + 1);
+        try {
+          const result = await tool.execute(...args);
+          const resultError = extractToolResultErrorMessage(result);
+          if (resultError !== null) {
+            // 如原生 bash 非零退出以 isError:true 返回：按失败计入同因守卫，绝不视作成功进展。
+            if (recordDeterministicFailure(new Error(resultError))) {
+              throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合因同一操作反复以同一原因失败且无新进展已中止。");
+            }
+            return result;
+          }
+          if (this.current?.requestId === current.requestId && !this.current.abortReason) {
+            if (!pureRead) {
+              // 写入/推进类操作成功视为真实进展，清零同因失败累计、旧只读快照并推进跨步恢复进度。
+              guard.failureCounts.clear();
+              guard.lastReadResultDigests.clear();
+              guard.recoveryProgressSeq += 1;
+            } else {
+              const readKey = digestOf({ tool: tool.name, args: substantiveArgs });
+              const resultDigest = digestOf(result);
+              const prevDigest = guard.lastReadResultDigests.get(readKey);
+              guard.lastReadResultDigests.set(readKey, resultDigest);
+              if (prevDigest === undefined) {
+                // 首次不同素材/参数的有效纯读仅推进跨步恢复进度，不可清理既有确定性工具失败计数。
+                guard.recoveryProgressSeq += 1;
+              } else if (prevDigest !== resultDigest) {
+                // 同一纯读参数观测到真实新状态变化：既清零确定性失败累计，也推进跨步恢复进度。
+                guard.failureCounts.clear();
+                guard.recoveryProgressSeq += 1;
+              }
+            }
+          }
+          if (kind === "business") {
+            this.options.hub.notifyCommitted(this.conversationId);
+          }
+          return result;
+        } catch (error) {
+          if (recordDeterministicFailure(error)) {
+            throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合因同一操作反复以同一原因失败且无新进展已中止。");
+          }
+          throw error;
+        }
+      },
+    };
+  }
+
   private async ensureSession(piSessionId: string, recoveryCheckpoint: string | undefined, selection: PiModelSelection): Promise<AgentSession> {
     if (this.sessionHandle) {
       // 已有会话空闲时切换到本请求的冻结模型与推理档位；同一模型也要应用本请求档位。
@@ -223,22 +554,7 @@ export class ConversationRunner {
     const handle = await this.options.host.openConversationSession(
       this.conversationId,
       piSessionId,
-      this.options.toolFactory(this.holder).map(tool => ({
-        ...tool,
-        execute: async (...args) => {
-          const current = this.current;
-          if (!current || current.abortReason || !this.holder.current) throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合已结束。");
-          const count = this.toolCallCounts.get(current.requestId) ?? 0;
-          if (count >= (this.options.limits?.maxToolCalls ?? 32)) {
-            this.endEarly("tool_limit");
-            throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合达到工具调用上限。");
-          }
-          this.toolCallCounts.set(current.requestId, count + 1);
-          const result = await tool.execute(...args);
-          this.options.hub.notifyCommitted(this.conversationId);
-          return result;
-        },
-      })),
+      this.options.toolFactory(this.holder).map(tool => this.wrapGuardedTool(tool, "business")),
       [...TOOL_NAMES],
       selection,
       recoveryCheckpoint,
@@ -249,6 +565,7 @@ export class ConversationRunner {
         onProviderRequest: () => this.nativeTiming?.onProviderRequest(),
         onProviderResponse: status => this.nativeTiming?.onProviderResponse(status),
         isContinuationTurn: () => Boolean(this.holder.current?.continuation),
+        wrapTool: tool => this.wrapGuardedTool(tool, "native"),
       },
     );
     if (!this.subscribed) {
@@ -402,7 +719,9 @@ export class ConversationRunner {
   private nativeTiming: NativeTurnTiming | null = null;
   private readonly deltaSequences = new Map<string, number>();
   private readonly toolCallCounts = new Map<string, number>();
+  private readonly toolRetryGuards = new Map<string, ToolRetryGuardState>();
   private retryAbort: AbortController | null = null;
+  private nativeContinuationAbort: AbortController | null = null;
   /** Pi 可能在 steer 的 Promise 返回前消费消息，以同一受理动作绑定确切的用户来源。 */
   private readonly pendingSteerSources: { text: string; accept: () => string }[] = [];
 
@@ -413,6 +732,7 @@ export class ConversationRunner {
     this.draftStream?.close();
     this.holder.current = null;
     this.retryAbort?.abort();
+    this.nativeContinuationAbort?.abort();
     void this.abortSession();
   }
 
@@ -604,7 +924,7 @@ export class ConversationRunner {
     const timing = this.nativeTiming = new NativeTurnTiming(
       claimPerfNow,
       this.options.clock,
-      rawError => classifyProviderFailure(rawError)?.category ?? null,
+      (rawError, responseStatus) => classifyProviderFailure(rawError, responseStatus)?.category ?? null,
     );
     let outcome: "completed" | "stopped" | "failed" = "completed";
     let assistantText = "";
@@ -638,6 +958,88 @@ export class ConversationRunner {
         } : {}),
       };
       this.pendingSteerSources.length = 0;
+
+      // 原生同源受控接续：当本轮真实委托明确含同步字幕且触发运行成功产出唯一配音修订时，
+      // 直接调用既有本地字幕服务生成待认可草稿，不扩大 Pi 工具集、不外发 ASR 原词、不伪造确认。
+      const speechSubtitleHandoff = startedContinuation
+        ? resolveContinuationSpeechSubtitleTarget(this.options.db, startedContinuation)
+        : null;
+      if (startedContinuation && speechSubtitleHandoff && speechSubtitleHandoff.kind !== "already_approved") {
+        const beforeNative = this.freshRequest(request.id);
+        if (!beforeNative || beforeNative.state !== "running" || beforeNative.execution_epoch !== epoch || beforeNative.stop_requested) {
+          outcome = "stopped";
+          return;
+        }
+        if (speechSubtitleHandoff.kind === "existing_unapproved_draft") {
+          const revNo = speechSubtitleHandoff.subtitle.revisionNumber;
+          assistantText = `配音已完成，同步字幕草稿 v${revNo} 已就绪。请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${revNo}」，认可后点击「继续下一步」完成最终混剪成片。`;
+          outcome = "completed";
+          return;
+        }
+        if (!this.options.blobs) {
+          outcome = "failed";
+          failureNotice = "配音已完成，但本地字幕素材存储未装配，无法自动生成同步字幕；已保留本次配音。";
+          return;
+        }
+        const work = requireWork(this.options.db, request.owner_id, this.conversationId, speechSubtitleHandoff.workId);
+        const controller = new AbortController();
+        this.nativeContinuationAbort = controller;
+        const turnMs = this.options.limits?.turnMs;
+        const timer = turnMs !== undefined ? setTimeout(() => {
+          if (this.current?.requestId === request.id && this.current.abortReason === null) {
+            this.endEarly("timeout");
+          }
+        }, turnMs) : undefined;
+        const startedAt = performance.now();
+        try {
+          this.reportProgress("tool_running", "识别音轨并生成字幕", speechSubtitleHandoff.workId);
+          const check = () => {
+            const liveReq = this.freshRequest(request.id);
+            if (!liveReq || liveReq.state !== "running" || liveReq.execution_epoch !== epoch || liveReq.stop_requested || liveReq.delivery_closed) {
+              throw new AgentError("REQUEST_NOT_RUNNING", "自动接续请求已结束或被停止。");
+            }
+            requireLiveContinuation(this.options.db, request.id);
+          };
+          const receipt = await createSubtitle(
+            this.options.db,
+            this.options.blobs,
+            this.options.clock,
+            request.owner_id,
+            work.id,
+            {
+              commandId: speechSubtitleHandoff.commandId,
+              expectedRevision: work.revision,
+              source: speechSubtitleHandoff.source,
+              stylePreset: speechSubtitleHandoff.stylePreset,
+            },
+            { id: request.id, check },
+            controller.signal,
+          );
+          this.reportProgress("tool_completed", "识别音轨并生成字幕", speechSubtitleHandoff.workId);
+          assistantText = `配音已完成，已基于本次配音生成同步字幕草稿 v${receipt.revisionNumber}。请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${receipt.revisionNumber}」，认可后点击「继续下一步」完成最终混剪成片。`;
+          outcome = "completed";
+          return;
+        } catch (error) {
+          abortReason = this.current?.requestId === request.id ? this.current.abortReason : null;
+          const after = this.freshRequest(request.id);
+          if (after?.stop_requested || abortReason === "stopped_pending" || controller.signal.aborted) {
+            outcome = abortReason === "timeout" ? "failed" : "stopped";
+            if (abortReason === "timeout") {
+              failureNotice = "配音已完成，但本地生成同步字幕超过时间上限；已保留本次配音，请稍后在工作台重新生成字幕。";
+            }
+            return;
+          }
+          outcome = "failed";
+          failureNotice = error instanceof AgentError
+            ? `配音已完成，但自动生成同步字幕未完成：${error.message}已保留本次配音，请稍后在工作台重新生成字幕。`
+            : "配音已完成，但自动生成同步字幕未完成；已保留本次配音，请稍后重试。";
+          return;
+        } finally {
+          clearTimeout(timer);
+          if (this.nativeContinuationAbort === controller) this.nativeContinuationAbort = null;
+          turnElapsedMs = Math.round(performance.now() - startedAt);
+        }
+      }
 
       // §11.7 来源7：动作来源消息明确指向作品时，回合开始即补齐该作品的选材输入
       // （覆盖“先发送选材、之后回合才明确作品”）；无明确指向的只读回退不写入任何作品。
@@ -690,11 +1092,12 @@ export class ConversationRunner {
       } else {
         // 正常对话交给 Pi 与各 I/O 自身的超时；不因工具等待超过两分钟取消整轮。
         // 显式注入的期限只供有意设置了回合预算的调用方使用。
-        const timer = this.options.limits ? setTimeout(() => {
+        const turnMs = this.options.limits?.turnMs;
+        const timer = turnMs !== undefined ? setTimeout(() => {
           if (this.current?.requestId === request.id && this.current.abortReason === null) {
             this.endEarly("timeout");
           }
-        }, this.options.limits.turnMs) : undefined;
+        }, turnMs) : undefined;
         let thrownErrorMessage: string | undefined;
         let preOutputRetryTimedOut = false;
         let preOutputRetryError: string | undefined;
@@ -727,8 +1130,10 @@ export class ConversationRunner {
               let useContinuation = false;
               let stepRetryCount = 0;
               let lastStepToolCount = 0;
-              let totalRecoveries = 0;
-              const maxTotalRecoveries = retryPolicy.maxRetries + 3;
+              // 跨步恢复上限仅约束连续无实质进展期间，避免长任务在多次真实进展后提前耗尽恢复机会。
+              let stalledRecoveries = 0;
+              let lastRecoveryProgressSeq = 0;
+              const maxStalledRecoveries = retryPolicy.maxRetries + 3;
               for (;;) {
                 thrownErrorMessage = undefined;
                 let thrownError: unknown = null;
@@ -768,6 +1173,11 @@ export class ConversationRunner {
                   lastStepToolCount = currentToolCount;
                   stepRetryCount = 0;
                 }
+                const currentRecoveryProgressSeq = this.toolRetryGuards.get(request.id)?.recoveryProgressSeq ?? 0;
+                if (currentRecoveryProgressSeq > lastRecoveryProgressSeq) {
+                  lastRecoveryProgressSeq = currentRecoveryProgressSeq;
+                  stalledRecoveries = 0;
+                }
                 const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
                 const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
                 const stopRequested = Boolean(this.freshRequest(request.id)?.stop_requested);
@@ -781,7 +1191,7 @@ export class ConversationRunner {
                 const stepHadNoOutput = this.stepToolCalls === 0 && !this.stepStreamedText;
                 const rawError = end?.stopReason === "error" ? end.errorMessage : thrownErrorMessage;
                 const failureCategory = !selfAborted && !stopRequested
-                  ? classifyProviderFailure(rawError)?.category
+                  ? classifyProviderFailure(rawError, timing.lastResponseStatus)?.category
                   : undefined;
                 const isRecoverableCategory = failureCategory === "upstream_unavailable"
                   || failureCategory === "rate_limited"
@@ -814,11 +1224,11 @@ export class ConversationRunner {
                     preOutputRetryError = rawError;
                     break;
                   }
-                  if (rewound && stepRetryCount < maxStepRetries && totalRecoveries < maxTotalRecoveries) {
+                  if (rewound && stepRetryCount < maxStepRetries && stalledRecoveries < maxStalledRecoveries) {
                     const baseDelayMs = retryPolicy.delaysMs[Math.min(stepRetryCount, retryPolicy.delaysMs.length - 1)] ?? 2000;
                     const delayMs = failureCategory === "malformed_tool_call" ? Math.min(baseDelayMs, 800) : baseDelayMs;
                     stepRetryCount += 1;
-                    totalRecoveries += 1;
+                    stalledRecoveries += 1;
                     const waitSec = Math.max(1, Math.round(delayMs / 1000));
                     const reasonLabel = failureCategory === "malformed_tool_call"
                       ? "模型工具调用格式异常"
@@ -884,7 +1294,7 @@ export class ConversationRunner {
             outcome = "failed";
             finalRawError = preOutputRetryError;
             finalStopReason = "error";
-            failureNotice = noticeFor("failed", null, preOutputRetryError);
+            failureNotice = noticeFor("failed", null, preOutputRetryError, undefined, timing.lastResponseStatus);
           } else if (end) {
             assistantText = end.text;
             if (!selfAborted && (end.stopReason === "error" || end.stopReason === "length")) {
@@ -892,7 +1302,7 @@ export class ConversationRunner {
               finalRawError = end.errorMessage;
               finalStopReason = end.stopReason;
               // stopReason=error 可能来自模型、运行时或回调。只记录 SDK 固定文本或脱敏分类标签。
-              process.emitWarning(`agent turn ${request.id} 失败: ${end.stopReason === "length" ? "输出长度超限" : safeErrorText(end.errorMessage)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, end.durationMs)}`);
+              process.emitWarning(`agent turn ${request.id} 失败: ${end.stopReason === "length" ? "输出长度超限" : safeErrorText(end.errorMessage, timing.lastResponseStatus)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, end.durationMs)}`);
             }
           }
         } catch (error) {
@@ -904,7 +1314,7 @@ export class ConversationRunner {
             outcome = "failed";
             finalRawError = thrownErrorMessage;
             finalStopReason = "error";
-            process.emitWarning(`agent turn ${request.id} 失败: ${safeErrorText(thrownErrorMessage)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, undefined, error)}`);
+            process.emitWarning(`agent turn ${request.id} 失败: ${safeErrorText(thrownErrorMessage, timing.lastResponseStatus)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, undefined, error)}`);
           }
         } finally {
           clearTimeout(timer);
@@ -912,13 +1322,14 @@ export class ConversationRunner {
         abortReason = this.current?.requestId === request.id ? this.current.abortReason : null;
         const after = this.freshRequest(request.id);
         if (after?.stop_requested || abortReason === "stopped_pending") outcome = "stopped";
+        else if (abortReason === "tool_loop") outcome = "failed";
         else if (outcome !== "failed" && (abortReason === "timeout" || abortReason === "tool_limit")) {
           // 超限保存已发生事实并结束本回合；不自动新开回合补做。
           outcome = "completed";
         }
         const finalEnd = this.assistantEnd as { errorMessage?: string } | null;
-        if (outcome === "failed" && failureNotice === null && !finalEnd?.errorMessage && thrownErrorMessage) {
-          failureNotice = noticeFor(outcome, abortReason, thrownErrorMessage);
+        if (outcome === "failed" && failureNotice === null && abortReason !== "tool_loop" && !finalEnd?.errorMessage && thrownErrorMessage) {
+          failureNotice = noticeFor(outcome, abortReason, thrownErrorMessage, undefined, timing.lastResponseStatus);
         }
       }
     } catch (error) {
@@ -935,13 +1346,15 @@ export class ConversationRunner {
       this.nativeTiming = null;
       this.holder.current = null;
       this.draftStream?.close(); this.draftStream = null;
+      const toolLoopContext = this.toolRetryGuards.get(request.id)?.abortContext ?? null;
       this.deltaSequences.delete(request.id);
       this.toolCallCounts.delete(request.id);
+      this.toolRetryGuards.delete(request.id);
       this.options.hub.clearProgress(this.conversationId, request.id);
 
       // 崩溃窗口：回合事实已产生、finalize 事务尚未执行。
       this.options.crashPoint?.("before-finalize");
-      const finalizedAt = this.finalizeTurn(request, epoch, outcome, assistantText, abortReason, failureNotice);
+      const finalizedAt = this.finalizeTurn(request, epoch, outcome, assistantText, abortReason, failureNotice, timing.lastResponseStatus, toolLoopContext);
       if (!finalizedAt) {
         this.options.hub.clearDeltas(this.conversationId, request.id);
       } else {
@@ -974,6 +1387,8 @@ export class ConversationRunner {
     request: RequestRow, epoch: number,
     outcome: "completed" | "stopped" | "failed", assistantText: string, abortReason: AbortReason,
     failureNotice: string | null = null,
+    responseStatus: number | null = null,
+    toolLoopContext: ToolLoopAbortContext | null = null,
   ): string | undefined {
     const now = this.options.clock();
     const committed = this.options.db.transaction(() => {
@@ -986,7 +1401,10 @@ export class ConversationRunner {
       markRequestTerminal(this.options.db, now, request, outcome, completionReason);
       finalizeRequestMessages(this.options.db, now, request, outcome);
       finishContinuationTurn(this.options.db, now, request.id, outcome, abortReason ?? undefined);
-      const notice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
+      const baseNotice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason, responseStatus, toolLoopContext) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
+      const notice = baseNotice === PROVIDER_BALANCE_EXHAUSTED_NOTICE
+        ? formatBalanceExhaustedNotice(this.options.db, fresh.model_binding_json)
+        : baseNotice;
       if (notice) {
         insertMessage(this.options.db, now, {
           id: `ntc-${request.id.slice(4)}`, conversationId: this.conversationId, ownerId: request.owner_id,
@@ -1134,81 +1552,229 @@ function userMessageText(message: { content: unknown }): string {
 export interface ClassifiedProviderFailure {
   category: ProviderFailureCategory;
   notice: string;
+  /** 仅当确认属于当前供应商账户余额/点数耗尽或 HTTP 402 时为 true（与免费层/当日限额 429 严格区分）。 */
+  balanceExhausted?: true;
 }
 
 // 供应商正文和回调错误都可能回显凭据或私有内容。日志只放行 SDK 固定错误文本或脱敏分类标签。
 const SAFE_ERROR_TEXTS = new Set(["Request timed out.", "Connection error.", "Request was aborted."]);
 
+// 仅在缺失真实 HTTP 状态码时匹配正文中的显式 HTTP 402 状态语义，禁止把普通数字 402（如 "in 402 seconds"、"by 402 tokens"、"request 402"）误认作欠费。
+// 仅接受明确的 HTTP 状态码语境（SDK 开头错误码、pi-ai "<provider> API error (NNN):"、HTTP/status 标注或 JSON status/code 字段），
+// 严格避免正文数字（如 "in 402 seconds" / "by 402 tokens" / "(request 402)"）或 URL 里的数字被误判为状态码。
+function buildHttpStatusInTextRe(codes: string, extraLabel?: string): RegExp {
+  const labelPart = extraLabel ? `http(?:\\s+status)?|status(?:\\s+code)?|${extraLabel}` : "http(?:\\s+status)?|status(?:\\s+code)?";
+  return new RegExp(
+    [
+      `^(?:(?:[A-Za-z0-9_]*Error):\\s*)?(?:http\\/[\\d.]+\\s+)?(?:http\\s+|status(?:\\s+code)?[:=\\s]+|error\\s+)?(?:${codes})(?:\\b|$)`,
+      `^(?:[^\\s\\n:()<>][^\\n:()<>]{0,79}\\s+)?API\\s+error\\s*\\((?:${codes})\\)\\s*:`,
+      `\\b(?:${labelPart})\\s*[:=]?\\s*(?:${codes})\\b`,
+      `["'](?:status|statusCode|status_code|code)["']\\s*:\\s*(?:${codes})\\b`,
+    ].join("|"),
+    "i",
+  );
+}
+
+const HTTP_402_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("402");
+const HTTP_429_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("429", "rate[\\s_-]?limit");
+const HTTP_401_403_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("401|403");
+const HTTP_404_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("404");
+const HTTP_413_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("413");
+const HTTP_400_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("400");
+const HTTP_5XX_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("500|502|503|504");
+const URL_IN_ERROR_TEXT_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+
+// 单模型免费层、按日/按周期限额或模型配额：即使出现“额度已用完”也不得当成供应商账户余额不足/欠费。
+const FREE_TIER_OR_PERIODIC_QUOTA_RE = new RegExp(
+  [
+    "free[\\s_-]?tier",
+    "model[\\s_-]?allowance",
+    "(?:daily|hourly|monthly|per[\\s_-]?day|per[\\s_-]?minute)[\\s_-]?(?:quota|limit|allowance|cap)",
+    "quotaId[\"']?\\s*[:=]\\s*[\"']?FreeTier",
+    "exceeded\\s+your\\s+current\\s+quota",
+    "insufficient[\\s_-]?quota",
+    "limit:\\s*0\\b",
+    "(?:今日|当日|今天|每日|单日|每天|免费(?:层|版)?)[\\s\\S]{0,12}(?:额度|配额|次数)",
+    "(?:请)?明天(?:再|重)试|resets?\\s+(?:tomorrow|daily|at\\s+midnight)|try\\s+again\\s+tomorrow",
+  ].join("|"),
+  "i",
+);
+
+// 供应商账户余额/点数耗尽：要求明确的账余额、credits 耗尽或欠费措辞，不含孤立 402 与宽泛“额度已用完”。
+const PROVIDER_BALANCE_EXHAUSTED_TEXT_RE = new RegExp(
+  [
+    "payment[\\s_-]?required",
+    "no\\s+credits?\\s+remaining",
+    "out\\s+of\\s+credits?",
+    "add\\s+credits?\\s+to\\s+continue",
+    "credits?\\s+(?:have\\s+)?(?:been\\s+)?(?:exhausted|depleted|used\\s+up|run\\s+out)",
+    "credit[\\s_-]?balance(?:\\s+is)?\\s+too\\s+low",
+    "insufficient[\\s_-]?(?:balance|credits?|funds)",
+    "(?:account[\\s_-]?)?balance(?:\\s+is)?\\s+(?:insufficient|exhausted|too\\s+low|not\\s+enough|depleted|zero|0(?![.\\d]))",
+    "billing[\\s_-]?hard[\\s_-]?limit",
+    "hard\\s+limit\\s+has\\s+been\\s+reached",
+    "(?:account|billing)[\\s_-]?(?:is\\s+)?(?:in\\s+arrears|overdue|arrearage)",
+    "(?:账户|账号|接口|api)?\\s*余额不足|账户欠费|账号欠费|欠费停服|欠费|(?:账户|账号|充值|计费|付费)额度已用完",
+  ].join("|"),
+  "i",
+);
+
+const CONTEXT_TOO_LONG_TEXT_RE =
+  /context[_\s-]?(?:length|window)[_\s-]?(?:exceeded|error|limit|overflow)|context[_\s-]?length\b[^\n]{0,40}(?:exceed|error|limit|reduce|too\s+long)|maximum context length|too many tokens|token count exceeds|payload too large/i;
+
+const CONTENT_FILTERED_TEXT_RE =
+  /content[_\s-]?filter|PROHIBITED_CONTENT|content[_\s-]?policy|finish_reason:\s*content_filter|stopped with:\s*(?:SAFETY|PROHIBITED_CONTENT|BLOCKLIST)/i;
+
+const MALFORMED_TOOL_CALL_TEXT_RE = /MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL|TOO_MANY_TOOL_CALLS/i;
+
+const PROVIDER_BALANCE_EXHAUSTED_NOTICE =
+  "本回合执行失败（当前供应商 API 余额不足），已提交的内容保持不变；同一供应商下切换其他型号不会恢复额度，请为当前供应商充值，或直接在当前对话中点名切换到另一家已配置供应商的文本模型后继续。";
+
+const FREE_TIER_OR_QUOTA_429_NOTICE =
+  "本回合执行失败（当前文本模型配额耗尽或仍处于免费层 HTTP 429），已提交的内容保持不变；请在供应商后台绑定计费额度，或在模型配置中切换文本模型。";
+const RATE_LIMITED_NOTICE =
+  "本回合执行失败（文本模型触发请求速率限制 HTTP 429），已提交的内容保持不变；请稍后重试，或在模型配置中切换备选模型。";
+const AUTH_FAILED_NOTICE =
+  "本回合执行失败（文本模型鉴权未通过 HTTP 401/403），已提交的内容保持不变；请前往模型配置检查 API Key 或服务权限。";
+const MODEL_NOT_FOUND_NOTICE =
+  "本回合执行失败（文本模型不存在或当前账号不可用 HTTP 404），已提交的内容保持不变；请前往模型配置核对型号。";
+const CONTEXT_TOO_LONG_NOTICE =
+  "本回合执行失败（会话上下文超出文本模型上限），已提交的内容保持不变；请新建会话或切换更大窗口的文本模型。";
+const CONTENT_FILTERED_NOTICE =
+  "本回合执行失败（内容触发上游模型安全策略拦截），已提交的内容保持不变；请调整表述后重试。";
+const MALFORMED_TOOL_CALL_NOTICE =
+  "本回合执行失败（文本模型生成的工具调用格式异常），已提交的内容保持不变；请重试本轮或切换备选文本模型。";
+const THOUGHT_SIGNATURE_NOTICE =
+  "本回合执行失败（文本模型工具调用缺少推理签名 HTTP 400），已提交的内容保持不变；请重试或切换文本模型。";
+const BAD_REQUEST_NOTICE =
+  "本回合执行失败（文本模型拒绝了当前请求参数 HTTP 400），已提交的内容保持不变；请重试或切换备选文本模型。";
+const UPSTREAM_UNAVAILABLE_NOTICE =
+  "本回合执行失败（文本模型上游服务暂时不可用 HTTP 5xx），已提交的内容保持不变；请稍后重试或切换备选模型。";
+const NETWORK_INTERRUPTED_NOTICE =
+  "本回合执行失败（文本模型流式连接中途断开），已提交的内容保持不变；请稍后重试。";
+
+/**
+ * 仅针对余额不足固定脱敏通知，按本次请求冻结的 model_binding_json 与当前有效文本投影安全追加独立尾句「可改用「MODEL_ID」。」；
+ * 无法安全确认或查询异常时原样保留固定报错，绝不影响故障降级与请求收尾清理。
+ */
+export function formatBalanceExhaustedNotice(db: AgentDatabase, modelBindingJson: string | null): string {
+  if (!modelBindingJson) return PROVIDER_BALANCE_EXHAUSTED_NOTICE;
+  try {
+    const binding = JSON.parse(modelBindingJson) as ModelBinding;
+    const recommended = recommendCrossProviderTextModel(db, binding);
+    if (!recommended) return PROVIDER_BALANCE_EXHAUSTED_NOTICE;
+    return `${PROVIDER_BALANCE_EXHAUSTED_NOTICE}可改用「${recommended}」。`;
+  } catch {
+    return PROVIDER_BALANCE_EXHAUSTED_NOTICE;
+  }
+}
+
 // 脱敏分类上游文本模型失败原因：不回显任何原文、凭据、URL 或提示词，只映射为固定分类与可操作提示。
-export function classifyProviderFailure(providerError: string | undefined): ClassifiedProviderFailure | null {
-  if (!providerError) return null;
-  const text = providerError.trim();
-  if (!text || SAFE_ERROR_TEXTS.has(text)) return null;
-  if (/(?<![a-z0-9])429(?![a-z0-9])|RESOURCE_EXHAUSTED|rate[_\s-]?limit|too many requests|quota/i.test(text)) {
-    if (/free[_\s-]?tier|exceeded your current quota|billing|insufficient[_\s-]?quota|limit:\s*0/i.test(text)) {
-      return {
-        category: "quota_exceeded",
-        notice: "本回合执行失败（当前文本模型配额耗尽或仍处于免费层 HTTP 429），已提交的内容保持不变；请在供应商后台绑定计费额度，或在模型配置中切换文本模型。",
-      };
+// 优先尊重真实 HTTP 状态码与明确账户余额/欠费语义，避免孤立数字 402、免费层/当日限额误报为供应商余额不足。
+export function classifyProviderFailure(
+  providerError: string | undefined,
+  responseStatus?: number | null,
+): ClassifiedProviderFailure | null {
+  const text = providerError?.trim() ?? "";
+  if (text && SAFE_ERROR_TEXTS.has(text)) return null;
+
+  // 1) 确凿 HTTP 402：归入供应商账户余额不足。
+  if (responseStatus === 402) {
+    return { category: "quota_exceeded", notice: PROVIDER_BALANCE_EXHAUSTED_NOTICE, balanceExhausted: true };
+  }
+
+  // 2) 优先按明确的非 402 HTTP 状态码分流，防止正文里的随机数字或无关词反向劫持分类。
+  if (responseStatus === 401) {
+    return { category: "auth_failed", notice: AUTH_FAILED_NOTICE };
+  }
+  if (responseStatus === 404) {
+    return { category: "model_not_found", notice: MODEL_NOT_FOUND_NOTICE };
+  }
+  if (responseStatus === 413) {
+    return { category: "context_too_long", notice: CONTEXT_TOO_LONG_NOTICE };
+  }
+  if (responseStatus === 500 || responseStatus === 502 || responseStatus === 503 || responseStatus === 504) {
+    return { category: "upstream_unavailable", notice: UPSTREAM_UNAVAILABLE_NOTICE };
+  }
+
+  // 剥离 URL 再做正文兜底匹配，避免 URL 查询参数或路径片段中的数字/词（如 ?status=402 或 /payment-required）误触发状态码分类。
+  const scanText = text ? text.replace(URL_IN_ERROR_TEXT_RE, "<url>") : "";
+
+  const isFreeOrPeriodicQuota = Boolean(scanText && FREE_TIER_OR_PERIODIC_QUOTA_RE.test(scanText));
+  const hasExplicitBalanceText = Boolean(scanText && PROVIDER_BALANCE_EXHAUSTED_TEXT_RE.test(scanText));
+  const hasExplicitHttp402Text = responseStatus == null && Boolean(scanText && HTTP_402_STATUS_IN_TEXT_RE.test(scanText));
+
+  // 3) 明确的账户余额/credits 耗尽（覆盖 HTTP 200 SSE 欠费帧、Anthropic HTTP 400 credit balance too low、无状态码时的显式 HTTP 402）；
+  //    但免费层/当日额度提示（如 "free tier model allowance: 额度已用完，请明天再试"）绝不误判为欠费。
+  if (hasExplicitHttp402Text || (!isFreeOrPeriodicQuota && hasExplicitBalanceText)) {
+    return { category: "quota_exceeded", notice: PROVIDER_BALANCE_EXHAUSTED_NOTICE, balanceExhausted: true };
+  }
+
+  if (responseStatus === 429) {
+    if (isFreeOrPeriodicQuota || (scanText && /billing|额度已用完|配额已用完/i.test(scanText))) {
+      return { category: "quota_exceeded", notice: FREE_TIER_OR_QUOTA_429_NOTICE };
     }
-    return {
-      category: "rate_limited",
-      notice: "本回合执行失败（文本模型触发请求速率限制 HTTP 429），已提交的内容保持不变；请稍后重试，或在模型配置中切换备选模型。",
-    };
+    return { category: "rate_limited", notice: RATE_LIMITED_NOTICE };
   }
-  if (/(?<![a-z0-9])(?:401|403)(?![a-z0-9])|UNAUTHENTICATED|PERMISSION_DENIED|invalid[_\s-]?api[_\s-]?key|API key not valid|authentication failed|incorrect api key/i.test(text)) {
-    return {
-      category: "auth_failed",
-      notice: "本回合执行失败（文本模型鉴权未通过 HTTP 401/403），已提交的内容保持不变；请前往模型配置检查 API Key 或服务权限。",
-    };
-  }
-  if (/(?<![a-z0-9])404(?![a-z0-9])|NOT_FOUND|model[_\s-]?not[_\s-]?found|does not exist|not found for API version/i.test(text)) {
-    return {
-      category: "model_not_found",
-      notice: "本回合执行失败（文本模型不存在或当前账号不可用 HTTP 404），已提交的内容保持不变；请前往模型配置核对型号。",
-    };
-  }
-  if (/(?<![a-z0-9])413(?![a-z0-9])|context[_\s-]?length[_\s-]?exceeded|maximum context length|too many tokens|token count exceeds|payload too large/i.test(text)) {
-    return {
-      category: "context_too_long",
-      notice: "本回合执行失败（会话上下文超出文本模型上限），已提交的内容保持不变；请新建会话或切换更大窗口的文本模型。",
-    };
-  }
-  if (/content[_\s-]?filter|PROHIBITED_CONTENT|content[_\s-]?policy|finish_reason:\s*content_filter|stopped with:\s*(?:SAFETY|PROHIBITED_CONTENT|BLOCKLIST)/i.test(text)) {
-    return {
-      category: "content_filtered",
-      notice: "本回合执行失败（内容触发上游模型安全策略拦截），已提交的内容保持不变；请调整表述后重试。",
-    };
-  }
-  if (/MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL|TOO_MANY_TOOL_CALLS/i.test(text)) {
-    return {
-      category: "malformed_tool_call",
-      notice: "本回合执行失败（文本模型生成的工具调用格式异常），已提交的内容保持不变；请重试本轮或切换备选文本模型。",
-    };
-  }
-  if (/(?<![a-z0-9])400(?![a-z0-9])|INVALID_ARGUMENT|invalid[_\s-]?request|bad[_\s-]?request|thought_signature|reasoning_content/i.test(text)) {
-    if (/thought_signature/i.test(text)) {
-      return {
-        category: "bad_request",
-        notice: "本回合执行失败（文本模型工具调用缺少推理签名 HTTP 400），已提交的内容保持不变；请重试或切换文本模型。",
-      };
+
+  if (responseStatus === 403) {
+    if (scanText && CONTENT_FILTERED_TEXT_RE.test(scanText)) {
+      return { category: "content_filtered", notice: CONTENT_FILTERED_NOTICE };
     }
-    return {
-      category: "bad_request",
-      notice: "本回合执行失败（文本模型拒绝了当前请求参数 HTTP 400），已提交的内容保持不变；请重试或切换备选文本模型。",
-    };
+    return { category: "auth_failed", notice: AUTH_FAILED_NOTICE };
   }
-  if (/(?<![a-z0-9])(?:500|502|503|504)(?![a-z0-9])|UNAVAILABLE|overloaded|high demand|at capacity|server_busy|internal error|bad gateway|service unavailable/i.test(text)) {
-    return {
-      category: "upstream_unavailable",
-      notice: "本回合执行失败（文本模型上游服务暂时不可用 HTTP 5xx），已提交的内容保持不变；请稍后重试或切换备选模型。",
-    };
+
+  if (responseStatus === 400) {
+    if (scanText && CONTEXT_TOO_LONG_TEXT_RE.test(scanText)) {
+      return { category: "context_too_long", notice: CONTEXT_TOO_LONG_NOTICE };
+    }
+    if (scanText && CONTENT_FILTERED_TEXT_RE.test(scanText)) {
+      return { category: "content_filtered", notice: CONTENT_FILTERED_NOTICE };
+    }
+    if (scanText && MALFORMED_TOOL_CALL_TEXT_RE.test(scanText)) {
+      return { category: "malformed_tool_call", notice: MALFORMED_TOOL_CALL_NOTICE };
+    }
+    if (scanText && /thought_signature/i.test(scanText)) {
+      return { category: "bad_request", notice: THOUGHT_SIGNATURE_NOTICE };
+    }
+    return { category: "bad_request", notice: BAD_REQUEST_NOTICE };
   }
-  if (/ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|ended before message_stop|ended without a finish reason|finish_reason:\s*network_error|other side closed/i.test(text)) {
-    return {
-      category: "network_interrupted",
-      notice: "本回合执行失败（文本模型流式连接中途断开），已提交的内容保持不变；请稍后重试。",
-    };
+
+  if (!scanText) return null;
+
+  // 4) 缺失 HTTP 状态码或 HTTP 200 载荷报错时的文本兜底分类（所有数字状态码均要求显式 HTTP/status/code/SDK 错误头语境）。
+  if (isFreeOrPeriodicQuota || HTTP_429_STATUS_IN_TEXT_RE.test(scanText) || /RESOURCE_EXHAUSTED|rate[_\s-]?limit|too many requests|quota/i.test(scanText)) {
+    if (isFreeOrPeriodicQuota || /billing|额度已用完|配额已用完/i.test(scanText)) {
+      return { category: "quota_exceeded", notice: FREE_TIER_OR_QUOTA_429_NOTICE };
+    }
+    return { category: "rate_limited", notice: RATE_LIMITED_NOTICE };
+  }
+  if (HTTP_401_403_STATUS_IN_TEXT_RE.test(scanText) || /UNAUTHENTICATED|PERMISSION_DENIED|invalid[_\s-]?api[_\s-]?key|API key not valid|authentication failed|incorrect api key/i.test(scanText)) {
+    return { category: "auth_failed", notice: AUTH_FAILED_NOTICE };
+  }
+  if (HTTP_404_STATUS_IN_TEXT_RE.test(scanText) || /NOT_FOUND|model[_\s-]?not[_\s-]?found|does not exist|not found for API version/i.test(scanText)) {
+    return { category: "model_not_found", notice: MODEL_NOT_FOUND_NOTICE };
+  }
+  if (HTTP_413_STATUS_IN_TEXT_RE.test(scanText) || CONTEXT_TOO_LONG_TEXT_RE.test(scanText)) {
+    return { category: "context_too_long", notice: CONTEXT_TOO_LONG_NOTICE };
+  }
+  if (CONTENT_FILTERED_TEXT_RE.test(scanText)) {
+    return { category: "content_filtered", notice: CONTENT_FILTERED_NOTICE };
+  }
+  if (MALFORMED_TOOL_CALL_TEXT_RE.test(scanText)) {
+    return { category: "malformed_tool_call", notice: MALFORMED_TOOL_CALL_NOTICE };
+  }
+  if (HTTP_400_STATUS_IN_TEXT_RE.test(scanText) || /INVALID_ARGUMENT|invalid[_\s-]?request|bad[_\s-]?request|thought_signature|reasoning_content/i.test(scanText)) {
+    if (/thought_signature/i.test(scanText)) {
+      return { category: "bad_request", notice: THOUGHT_SIGNATURE_NOTICE };
+    }
+    return { category: "bad_request", notice: BAD_REQUEST_NOTICE };
+  }
+  if (HTTP_5XX_STATUS_IN_TEXT_RE.test(scanText) || /UNAVAILABLE|overloaded|high demand|at capacity|server_busy|internal error|bad gateway|service unavailable/i.test(scanText)) {
+    return { category: "upstream_unavailable", notice: UPSTREAM_UNAVAILABLE_NOTICE };
+  }
+  if (/ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|ended before message_stop|ended without a finish reason|finish_reason:\s*network_error|other side closed/i.test(scanText)) {
+    return { category: "network_interrupted", notice: NETWORK_INTERRUPTED_NOTICE };
   }
   return null;
 }
@@ -1218,24 +1784,32 @@ export function noticeFor(
   abortReason: AbortReason,
   providerError: string | undefined,
   stopReason?: string,
+  responseStatus?: number | null,
+  toolLoop?: ToolLoopAbortContext | null,
 ): string | null {
   if (outcome === "stopped") return "本回合已停止；停止前已完成的事实保持不变。";
   if (abortReason === "tool_limit") return "本回合达到工具调用上限，已提前结束；已完成的交付与提案保持不变，可继续发起新请求。";
   if (abortReason === "timeout") return "本回合超过时间上限，已提前结束；已完成的交付与提案保持不变，可继续发起新请求。";
+  if (abortReason === "tool_loop") {
+    if (toolLoop) {
+      return `本回合因「${toolLoop.toolLabel}」连续多次因同一原因（${toolLoop.reasonSummary}）失败且无新进展已中止，已提交的内容保持不变；${toolLoop.recoveryHint}`;
+    }
+    return "本回合因同一操作连续多次因同一原因失败且无新进展已中止，已提交的内容保持不变；请调整指令或切换模型后重试。";
+  }
   if (outcome === "failed" && stopReason === "length") return "本回合输出长度达到上限，已提交的内容保持不变；请拆分任务或调大最大输出长度后重试。";
   if (outcome === "failed" && providerError === "Request timed out.") return "文本模型请求超时，消息已保留；请稍后重试，或检查网络与代理。";
   if (outcome === "failed") {
     if (providerError === "Connection error.") return "暂时无法连接文本模型，消息已保留；请稍后重试。";
-    const classified = classifyProviderFailure(providerError);
+    const classified = classifyProviderFailure(providerError, responseStatus);
     if (classified) return classified.notice;
     return "本回合执行失败，已提交的内容保持不变；请稍后重试。";
   }
   return null;
 }
 
-export function safeErrorText(message: string | undefined): string {
+export function safeErrorText(message: string | undefined, responseStatus?: number | null): string {
   if (message !== undefined && SAFE_ERROR_TEXTS.has(message)) return message;
-  const classified = classifyProviderFailure(message);
+  const classified = classifyProviderFailure(message, responseStatus);
   return classified ? `本回合执行失败 [category=${classified.category}]` : "本回合执行失败";
 }
 

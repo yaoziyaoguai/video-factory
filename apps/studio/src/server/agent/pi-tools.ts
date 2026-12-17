@@ -11,6 +11,7 @@ import { captureVideoFrameSnapshot, type CaptureVideoFrameInput, type CaptureVid
 import { planRangeRepresentativeFrames } from "./director/frame-sampling.js";
 import { runLocalMediaReview, type ReviewMediaInput, type ReviewMediaResult } from "./director/media-review.js";
 import {
+  assessCandidateReviewIntent,
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
   forbidsExtraPaidProduction,
@@ -85,6 +86,7 @@ import { getMessageRow, getRequestRow, nextSeq, saveAssistantMessage, type Reque
 import {
   armProposalContinuation,
   assertContinuationToolAllowed,
+  continuationSubtitleCommandId,
   isFlowRunAuthorizedByContinuation,
   recordContinuationDeliveryRun,
   type ActiveContinuationContext,
@@ -287,7 +289,18 @@ export function assessMediaReadGate(text: string, format: "video" | "subtitles")
   };
 }
 
+interface RequestImportedCandidate {
+  artifactId: string;
+  revisionId: string;
+  blobId: string;
+  sourceConversationId: string;
+  mediaKind: LocalLibraryReuseResult["mediaKind"];
+}
+
 export class BusinessTools implements PiBusinessTools {
+  /** 本请求经 import_library_asset 真实成功的跨会话 library_import 有限候选集（生命周期严格绑定 actor+conversation+request）。 */
+  private readonly requestImportedCandidates = new Map<string, Map<string, RequestImportedCandidate>>();
+
   constructor(
     private readonly db: AgentDatabase,
     private readonly clock: AgentClock,
@@ -308,6 +321,14 @@ export class BusinessTools implements PiBusinessTools {
     private readonly edits?: EditService,
     /** 可选识音函数覆盖（缺省直接复用 subtitle-service 同源进程级单并发 transcribeSource）。 */
     private readonly transcribe: typeof transcribeSource = transcribeSource,
+    /** 可选审片执行器覆写（仅用于单测观察内部 options.candidateReview 透传，缺省直接调用 runLocalMediaReview）。 */
+    private readonly reviewRunner: (
+      db: AgentDatabase,
+      blobs: import("./production-blobs.js").ProductionBlobs,
+      context: RequestContext,
+      input: ReviewMediaInput,
+      options?: NonNullable<Parameters<typeof runLocalMediaReview>[4]> & { candidateReview?: boolean },
+    ) => Promise<{ result: ReviewMediaResult; privateEditMedia: boolean }> = runLocalMediaReview,
   ) {}
 
   async readArtifact(context: RequestContext, input: ToolReadArtifact): Promise<ArtifactRevision> {
@@ -325,12 +346,17 @@ export class BusinessTools implements PiBusinessTools {
       if (activeContinuation && (content.format === "project" || content.format === "file")) {
         throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续阶段禁止读取代码工程或作品库文件。");
       }
+      const candidateAuth = !activeContinuation && content.format === "media"
+        ? this.resolveTurnCandidateReviewAuth(context, input.artifactId, input.revisionId)
+        : { isApprovedCandidate: false, visualAllowed: false, transcriptAllowed: false };
       if (!activeContinuation && (content.format === "subtitles" || content.format === "media")) {
         this.assertMediaTargetScope(context, {
           artifactId: input.artifactId,
+          revisionId: input.revisionId,
           artifactWorkId: artifact.work_id,
           artifactRunId: revision.run_id,
           subtitleSourceArtifactId: content.format === "subtitles" ? content.source.artifactId : null,
+          allowApprovedCandidate: content.format === "media" && candidateAuth.visualAllowed,
         });
       }
       if (content.format === "subtitles" || (content.format === "media" && content.mimeType.startsWith("video/"))) {
@@ -356,32 +382,39 @@ export class BusinessTools implements PiBusinessTools {
         const selected = Boolean(message?.library_selections_json) && /改编|只读/u.test(text)
           && parseSelectedRefs().some(ref =>
             ref.artifactId === input.artifactId && ref.revisionId === input.revisionId);
-        if (message?.conversation_id !== context.conversationId || message.role !== "user" || gate.restricted || (!gate.requested && !selected)) {
-          throw new AgentError("INVALID_INPUT", "本轮未明确要求读取该视频画面或字幕，请留在本地剪辑。按目标精选需在建议卡确认范围。");
-        }
-        if (gate.mentionedVersions.length > 0 && !gate.mentionedVersions.includes(revision.revision_number)) {
-          throw new AgentError("INVALID_INPUT", `本轮用户明确指定版本 v${gate.mentionedVersions.join("/v")}，当前读取目标为 v${revision.revision_number}，请先核对准确版本。`);
-        }
-        if (gate.ambiguousTime) {
-          throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间，请按秒指定单帧或明确时间区间。");
-        }
-        const hasPointConstraint = gate.allowedTimesMs.length > 0;
-        const hasRangeConstraint = gate.allowedRangesMs.length > 0;
-        if (content.format === "subtitles") {
-          if (hasPointConstraint || hasRangeConstraint) {
-            throw new AgentError("INVALID_INPUT", "指定时刻或区间读取字幕请改用 review_media 按范围核对，暂不直接整份外发字幕。");
+        if (content.format === "media" && candidateAuth.isApprovedCandidate) {
+          if (message?.conversation_id !== context.conversationId || message.role !== "user" || gate.restricted || (!candidateAuth.visualAllowed && !selected)) {
+            throw new AgentError("INVALID_INPUT", "该视频仅通过作品库本地复用引入，本轮未明确授权向模型外发查看该备选画面；请先获得用户明确授权。");
           }
-        } else if (hasPointConstraint || hasRangeConstraint) {
-          const timeAllowed = (time: number): boolean =>
-            gate.allowedTimesMs.includes(time)
-            || gate.allowedRangesMs.some(range => time >= range.startMs && time <= range.endMs);
-          if (input.frameTimesMs?.length) {
-            if (input.frameTimesMs.some(time => !timeAllowed(time))) {
-              throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间或区间，请只读取允许范围内的帧。");
+          // 本请求经 import_library_asset 核准的跨会话候选在获明确备选看画授权后按自身时长采样（≤8 帧），不套用主片时码区间/单点或主片版本号。
+        } else {
+          if (message?.conversation_id !== context.conversationId || message.role !== "user" || gate.restricted || (!gate.requested && !selected)) {
+            throw new AgentError("INVALID_INPUT", "本轮未明确要求读取该视频画面或字幕，请留在本地剪辑。按目标精选需在建议卡确认范围。");
+          }
+          if (gate.mentionedVersions.length > 0 && !gate.mentionedVersions.includes(revision.revision_number)) {
+            throw new AgentError("INVALID_INPUT", `本轮用户明确指定版本 v${gate.mentionedVersions.join("/v")}，当前读取目标为 v${revision.revision_number}，请先核对准确版本。`);
+          }
+          if (gate.ambiguousTime) {
+            throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间，请按秒指定单帧或明确时间区间。");
+          }
+          const hasPointConstraint = gate.allowedTimesMs.length > 0;
+          const hasRangeConstraint = gate.allowedRangesMs.length > 0;
+          if (content.format === "subtitles") {
+            if (hasPointConstraint || hasRangeConstraint) {
+              throw new AgentError("INVALID_INPUT", "指定时刻或区间读取字幕请改用 review_media 按范围核对，暂不直接整份外发字幕。");
             }
-          } else if (!hasRangeConstraint) {
-            // 仅指定离散单点时刻（无区间）时仍必须显式传入允许的 frameTimesMs，防止省略后退回全片头/中/尾抽帧。
-            throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间，请按秒指定单帧。");
+          } else if (hasPointConstraint || hasRangeConstraint) {
+            const timeAllowed = (time: number): boolean =>
+              gate.allowedTimesMs.includes(time)
+              || gate.allowedRangesMs.some(range => time >= range.startMs && time <= range.endMs);
+            if (input.frameTimesMs?.length) {
+              if (input.frameTimesMs.some(time => !timeAllowed(time))) {
+                throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间或区间，请只读取允许范围内的帧。");
+              }
+            } else if (!hasRangeConstraint) {
+              // 仅指定离散单点时刻（无区间）时仍必须显式传入允许的 frameTimesMs，防止省略后退回全片头/中/尾抽帧。
+              throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间，请按秒指定单帧。");
+            }
           }
         }
       } else if (!activeContinuation && content.format === "media" && content.mimeType.startsWith("image/")) {
@@ -409,7 +442,10 @@ export class BusinessTools implements PiBusinessTools {
             attachedViaPicker = ((artifacts ?? []) as Array<{ artifactId?: string; revisionId?: string }>).some(ref =>
               ref.artifactId === input.artifactId && ref.revisionId === input.revisionId);
           }
-          if (message?.conversation_id !== context.conversationId || message.role !== "user" || (!gate.requested && !attachedViaPicker)) {
+          const allowedImportedImage = candidateAuth.isApprovedCandidate
+            ? (candidateAuth.visualAllowed || attachedViaPicker)
+            : (gate.requested || attachedViaPicker);
+          if (message?.conversation_id !== context.conversationId || message.role !== "user" || !allowedImportedImage) {
             throw new AgentError("INVALID_INPUT", "该图片仅通过作品库本地复用引入，本轮未明确授权向模型外发查看；如需对照画面请先获得用户明确授权。");
           }
         }
@@ -419,8 +455,18 @@ export class BusinessTools implements PiBusinessTools {
     return load();
   }
 
-  /** 为 read_artifact 视频自动按范围抽帧解析本轮用户授权的时间区间与对照上下文权限。 */
-  resolveVideoRangePlan(context: RequestContext): { ranges: TimeRangeMs[]; allowComparisonContext: boolean } | undefined {
+  /** 为 read_artifact 视频自动按范围抽帧解析本轮用户授权的时间区间与对照上下文权限；本请求核准比对的跨会话候选按自身时长采样，不套用主片时码区间。 */
+  resolveVideoRangePlan(
+    context: RequestContext,
+    artifactId?: string,
+    revisionId?: string,
+  ): { ranges: TimeRangeMs[]; allowComparisonContext: boolean } | undefined {
+    if (artifactId && revisionId) {
+      const candidateAuth = this.resolveTurnCandidateReviewAuth(context, artifactId, revisionId);
+      if (candidateAuth.isApprovedCandidate && candidateAuth.visualAllowed) {
+        return undefined;
+      }
+    }
     const message = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
     if (!message || message.conversation_id !== context.conversationId || message.role !== "user") return undefined;
     const gate = assessMediaReadIntent(message.text, "video");
@@ -494,22 +540,148 @@ export class BusinessTools implements PiBusinessTools {
        JOIN artifact_revisions r ON r.artifact_id = a.id
        WHERE a.id = ? AND r.id = ? AND a.conversation_id = ? AND a.owner_id = ?`,
     ).get(input.artifactId, input.revisionId, context.conversationId, context.actorId) as { id: string; work_id: string | null; run_id: string | null } | undefined;
+    const candidateAuth = this.resolveTurnCandidateReviewAuth(context, input.artifactId, input.revisionId);
+    const allowCandidateScope = candidateAuth.isApprovedCandidate && (candidateAuth.visualAllowed || candidateAuth.transcriptAllowed);
     let effectiveInput = input;
     if (targetRow) {
       const bound = this.assertMediaTargetScope(context, {
         artifactId: targetRow.id,
+        revisionId: input.revisionId,
         artifactWorkId: targetRow.work_id,
         artifactRunId: targetRow.run_id,
         explicitInputWorkId: input.workId ?? null,
+        allowApprovedCandidate: allowCandidateScope,
       });
       if (!input.workId && bound.boundWorkId) {
         effectiveInput = { ...input, workId: bound.boundWorkId };
       }
     }
-    return runLocalMediaReview(this.db, this.blobs, context, effectiveInput, {
+    // 仅对本请求经 import_library_asset 核准的跨会话候选在获本轮比对授权时传内部 candidateReview 标志（禁止模型参数传入）。
+    // 若用户未明确授权核对备选对白，即使本轮允许核对主片对白，也绝不对备选启动 ASR 或暴露备选转写。
+    const blockCandidateAsr = Boolean(candidateAuth.isApprovedCandidate && effectiveInput.includeAsr && !candidateAuth.transcriptAllowed);
+    const candidateReview = Boolean(
+      candidateAuth.isApprovedCandidate
+      && (effectiveInput.includeAsr ? candidateAuth.transcriptAllowed : allowCandidateScope),
+    );
+    const reviewOptions: NonNullable<Parameters<typeof runLocalMediaReview>[4]> & { candidateReview?: boolean } = {
       ...(signal ? { signal } : {}),
       transcribe: this.transcribe,
+      ...(candidateReview ? { candidateReview: true } : {}),
+    };
+    const reviewed = await this.reviewRunner(
+      this.db,
+      this.blobs,
+      context,
+      blockCandidateAsr ? { ...effectiveInput, includeAsr: false } : effectiveInput,
+      reviewOptions,
+    );
+    if (blockCandidateAsr) {
+      return {
+        result: {
+          ...reviewed.result,
+          speech: {
+            status: "not_authorized",
+            sourceKind: "none",
+            note: "本轮未明确授权核对备选素材的对白或语音转写，不执行备选识音。",
+            wordCount: 0,
+            referenceCompared: false,
+            comparisonMode: "none",
+          },
+          summary: reviewed.result.summary.replace("识音状态：skipped", "识音状态：not_authorized"),
+        },
+        privateEditMedia: false,
+      };
+    }
+    return reviewed;
+  }
+
+  private requestCandidateScopeKey(context: RequestContext): string {
+    return `${context.actorId}\0${context.conversationId}\0${context.requestId}`;
+  }
+
+  private recordApprovedRequestCandidate(context: RequestContext, result: LocalLibraryReuseResult): void {
+    const key = this.requestCandidateScopeKey(context);
+    let entries = this.requestImportedCandidates.get(key);
+    if (!entries) {
+      if (this.requestImportedCandidates.size >= 64) {
+        const oldest = this.requestImportedCandidates.keys().next().value;
+        if (oldest !== undefined) this.requestImportedCandidates.delete(oldest);
+      }
+      entries = new Map();
+      this.requestImportedCandidates.set(key, entries);
+    }
+    entries.set(`${result.artifactId}\0${result.revisionId}`, {
+      artifactId: result.artifactId,
+      revisionId: result.revisionId,
+      blobId: result.blobId,
+      sourceConversationId: result.sourceConversationId,
+      mediaKind: result.mediaKind,
     });
+  }
+
+  private isApprovedRequestCandidate(context: RequestContext, artifactId: string, revisionId: string): boolean {
+    const key = this.requestCandidateScopeKey(context);
+    const entries = this.requestImportedCandidates.get(key);
+    if (!entries || !entries.has(`${artifactId}\0${revisionId}`)) return false;
+    const req = getRequestRow(this.db, context.actorId, context.requestId);
+    if (
+      !req
+      || req.conversation_id !== context.conversationId
+      || req.state !== "running"
+      || req.execution_epoch !== context.executionEpoch
+      || req.stop_requested
+    ) {
+      this.requestImportedCandidates.delete(key);
+      return false;
+    }
+    const verified = this.db.prepare(
+      `SELECT 1 FROM artifact_revisions r
+       JOIN artifacts a ON a.id = r.artifact_id
+       WHERE r.id = ? AND r.artifact_id = ? AND r.origin_kind = 'library_import'
+         AND a.owner_id = ? AND a.conversation_id = ?
+       LIMIT 1`,
+    ).get(revisionId, artifactId, context.actorId, context.conversationId);
+    return Boolean(verified);
+  }
+
+  private resolveTurnCandidateReviewAuth(
+    context: RequestContext,
+    artifactId: string,
+    revisionId: string,
+  ): { isApprovedCandidate: boolean; visualAllowed: boolean; transcriptAllowed: boolean } {
+    if (!this.isApprovedRequestCandidate(context, artifactId, revisionId)) {
+      return { isApprovedCandidate: false, visualAllowed: false, transcriptAllowed: false };
+    }
+    const request = getRequestRow(this.db, context.actorId, context.requestId);
+    const msg = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
+    if (!request || request.conversation_id !== context.conversationId || !msg || msg.conversation_id !== context.conversationId || msg.role !== "user") {
+      return { isApprovedCandidate: false, visualAllowed: false, transcriptAllowed: false };
+    }
+    // 若当前消息绑定的主目标产物就是本产物，则归属主片而非外部候选；坏 target_json 留给 assertMediaTargetScope 失败关闭。
+    let boundTargetId: string | null = context.target?.artifactId ?? null;
+    if (!boundTargetId && msg.target_json) {
+      try {
+        const parsed = JSON.parse(msg.target_json) as { artifactId?: unknown };
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.artifactId === "string") {
+          boundTargetId = parsed.artifactId;
+        }
+      } catch {
+        return { isApprovedCandidate: false, visualAllowed: false, transcriptAllowed: false };
+      }
+    }
+    if (boundTargetId && boundTargetId === artifactId) {
+      return { isApprovedCandidate: false, visualAllowed: false, transcriptAllowed: false };
+    }
+    const turnTexts = this.collectTurnUserTexts(request, context);
+    if (turnTexts.some(text => assessCandidateReviewIntent(text).restricted)) {
+      return { isApprovedCandidate: true, visualAllowed: false, transcriptAllowed: false };
+    }
+    const current = assessCandidateReviewIntent(msg.text);
+    return {
+      isApprovedCandidate: true,
+      visualAllowed: current.visualAllowed,
+      transcriptAllowed: current.transcriptAllowed,
+    };
   }
 
   /**
@@ -520,10 +692,12 @@ export class BusinessTools implements PiBusinessTools {
     context: RequestContext,
     targetInfo: {
       artifactId: string;
+      revisionId?: string | null;
       artifactWorkId: string | null;
       artifactRunId: string | null;
       subtitleSourceArtifactId?: string | null;
       explicitInputWorkId?: string | null;
+      allowApprovedCandidate?: boolean;
     },
   ): { boundWorkId: string | null; boundTargetArtifactId: string | null } {
     // 已存非空范围元数据（target/feedback/reviewContext/reviewConfirmation/references/uploads）若为坏 JSON 或非预期结构，
@@ -619,7 +793,12 @@ export class BusinessTools implements PiBusinessTools {
         refs?.artifacts?.some(item => item.artifactId === targetInfo.artifactId)
         || uploads?.some(item => item.source?.artifactId === targetInfo.artifactId),
       );
-      if (!isSubtitleOfTarget && !isSameRun && !isReferenced) {
+      const isApprovedCandidate = Boolean(
+        targetInfo.allowApprovedCandidate
+        && targetInfo.revisionId
+        && this.isApprovedRequestCandidate(context, targetInfo.artifactId, targetInfo.revisionId),
+      );
+      if (!isSubtitleOfTarget && !isSameRun && !isReferenced && !isApprovedCandidate) {
         throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息明确指向另一份产物，禁止读取或外发无关产物的画面、字幕或对白。");
       }
     }
@@ -655,7 +834,16 @@ export class BusinessTools implements PiBusinessTools {
       throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续引入作品库素材。");
     }
     assertContinuationToolAllowed(this.db, context.requestId, "import_library_asset", { workId: input.workId ?? null });
-    return importLibraryAssetLocally(this.db, this.blobs, this.clock, context, input, options);
+    const result = importLibraryAssetLocally(this.db, this.blobs, this.clock, context, input, options);
+    // 仅登记本请求真实成功的跨会话 library_import 修订（含幂等复用），生命周期绑定本请求，绝不放开同作品其他未核准素材。
+    if (
+      !result.inOriginalConversation
+      && result.sourceConversationId !== context.conversationId
+      && this.isLibraryImportRevision(result.revisionId)
+    ) {
+      this.recordApprovedRequestCandidate(context, result);
+    }
+    return result;
   }
 
   async searchMaterials(context: RequestContext, input: ToolSearchMaterials, signal?: AbortSignal): Promise<MaterialSearchResult> {
@@ -1021,13 +1209,7 @@ export class BusinessTools implements PiBusinessTools {
       if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
       probes = await probeRenderInputs(this.db, this.blobs, scope, intent);
     }
-    const sourceMsgBeforeQuote = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
-    const forbidPaidBeforeQuote = Boolean(
-      sourceMsgBeforeQuote
-      && sourceMsgBeforeQuote.conversation_id === context.conversationId
-      && sourceMsgBeforeQuote.role === "user"
-      && forbidsExtraPaidProduction(sourceMsgBeforeQuote.text),
-    );
+    const forbidPaidBeforeQuote = this.collectTurnUserTexts(request, context).some(text => forbidsExtraPaidProduction(text));
     if (forbidPaidBeforeQuote && intent.operations.some(op => op.model?.providerId === "flow-browser")) {
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
@@ -1046,13 +1228,7 @@ export class BusinessTools implements PiBusinessTools {
       const { proposal } = applyPrepareProposal(this.db, now, {
         ownerId: context.actorId, conversationId: context.conversationId,
       }, intent, catalog, { requestId: context.requestId, messageId: context.actionSourceMessageId }, probes, input.replacesProposal, request.skill_id, flowQuotes);
-      const sourceMsg = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
-      const forbidPaid = Boolean(
-        sourceMsg
-        && sourceMsg.conversation_id === context.conversationId
-        && sourceMsg.role === "user"
-        && forbidsExtraPaidProduction(sourceMsg.text),
-      );
+      const forbidPaid = this.collectTurnUserTexts(request, context).some(text => forbidsExtraPaidProduction(text));
       const proposalSpec = JSON.parse(proposal.spec_json) as import("../../shared/agent/generated/contracts.js").ProductionSpec;
       if (forbidPaid) {
         const hasMoneyCharge = proposalSpec.maxSpend.amountMinor > 0
@@ -1690,13 +1866,19 @@ export class BusinessTools implements PiBusinessTools {
   async createSubtitles(context: RequestContext, input: ToolCreateSubtitles, signal?: AbortSignal): Promise<SubtitleReceipt> {
     const check = () => { if (this.requireRunningRequest(context).delivery_closed) throw new AgentError("DELIVERY_CLOSED", "这次请求已完成交付。"); };
     check();
-    assertContinuationToolAllowed(this.db, context.requestId, "create_subtitles", { workId: input.workId });
+    const cont = assertContinuationToolAllowed(this.db, context.requestId, "create_subtitles", {
+      workId: input.workId,
+      subtitleSource: input.source,
+    });
     if (!this.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "字幕素材存储未装配。");
     const work = requireWork(this.db, context.actorId, context.conversationId, input.workId);
-    const subtitleReference = resolveTrustedSubtitleReference(this.db, context);
+    const subtitleReference = cont ? undefined : resolveTrustedSubtitleReference(this.db, context);
+    const commandId = cont
+      ? continuationSubtitleCommandId(cont.id, cont.run_id!, input.source)
+      : digestOf([context.requestId, context.toolCallId]);
     const subtitleRequest = { id: context.requestId, check, ...(subtitleReference ? { subtitleReference } : {}) };
     return createSubtitle(this.db, this.blobs, this.clock, context.actorId, work.id, {
-      commandId: digestOf([context.requestId, context.toolCallId]), expectedRevision: work.revision,
+      commandId, expectedRevision: work.revision,
       source: input.source, stylePreset: input.stylePreset ?? "clean_bottom",
     }, subtitleRequest, signal);
   }
@@ -1957,7 +2139,7 @@ export function buildAgentTools(
       const content = revision.content;
       const isContinuation = Boolean(holder.current?.continuation);
       const rangePlan = !isContinuation && content.format === "media" && content.mimeType.startsWith("video/") && !input.frameTimesMs?.length && tools instanceof BusinessTools
-        ? tools.resolveVideoRangePlan(context)
+        ? tools.resolveVideoRangePlan(context, input.artifactId, input.revisionId)
         : undefined;
       // 接续回合只允许读取允许清单内素材的结构化元数据/时长，绝不向模型外发图片像素、视频帧或作品库文件字节。
       const mediaPresentation = !isContinuation && media && content.format === "media"
@@ -2119,7 +2301,7 @@ export function buildAgentTools(
   const importLibraryAsset: ToolDefinition = {
     name: "import_library_asset",
     label: "本地复用作品库素材",
-    description: "本轮明确要求复用当前账号唯一历史素材时，本地以 library_import 引入（免抄 ID，可幂等，不授外发/付费权，保留 Flow 边界；接续禁用；歧义/跨作品拒绝）。",
+    description: "本轮明确复用唯一素材或授权比对同源有限备选时，本地以 library_import 引入（免抄 ID，可幂等，不授外发/付费权，保留 Flow 边界；接续禁用；真歧义/跨作品拒绝）。",
     parameters: Type.Unsafe<LocalLibraryReuseInput>({
       type: "object",
       additionalProperties: false,

@@ -95,7 +95,12 @@ function compactSearchText(text: string): string {
   return text
     .normalize("NFKC")
     .toLocaleLowerCase()
-    .replace(/[\s,，、；;·|/+()（）【】[\]「」『』《》"'`\-—_:.。!！?？]+/gu, "");
+    .replace(/[\s,，、；;·•・|/+()（）【】[\]「」『』《》"'`\-—_:.。!！?？]+/gu, "");
+}
+
+/** 仅用于受控同源标题重对：归一化空白与分隔符（使“视频片段1”与“视频片段 1”全等），绝不做前缀截断匹配。 */
+export function normalizeLibraryTitleKey(title: string): string {
+  return compactSearchText(title);
 }
 
 /** 统一 UTF-16 码位降序比较：排序与游标过滤共用同一偏序，避免大小写/下划线 ID 在同时间戳下漏项或重复。 */
@@ -170,6 +175,7 @@ interface InternalVersion extends LibraryAssetVersion {
   conversationTitle: string | null;
   workId: string | null;
   workTitle: string | null;
+  runTitle: string | null;
   provenance: MediaProvenance[];
   searchableExtras: string;
 }
@@ -448,6 +454,9 @@ type CollectedOwnerAsset = LibraryAsset & {
   _searchCompact: string;
   _subjectSearch: string;
   _subjectCompact: string;
+  _sourceScopeSearch: string;
+  _sourceScopeCompact: string;
+  _titleKey: string;
   _workId: string | null;
   _workTitle: string | null;
   _localDate: string;
@@ -628,6 +637,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       conversationTitle: row.conversation_title?.trim() ? sanitizePublicTitle(row.conversation_title, "", 200) || null : null,
       workId: row.artifact_work_id ?? row.run_work_id ?? null,
       workTitle: row.work_title?.trim() ? sanitizePublicTitle(row.work_title, "", 200) || null : null,
+      runTitle: row.run_title?.trim() ? sanitizePublicTitle(row.run_title, "", 200) || null : null,
       provenance,
       // 仅用于服务端检索（标题、作品名、提示词、已留存配音/字幕文本与署名），绝不把原始提示词或敏感原文返回给模型。
       searchableExtras: stripSensitivePatterns([
@@ -766,6 +776,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       conversationTitle: row.conversation_title?.trim() ? sanitizePublicTitle(row.conversation_title, "", 200) || null : null,
       workId: row.work_id ?? null,
       workTitle: row.work_title?.trim() ? sanitizePublicTitle(row.work_title, "", 200) || null : null,
+      runTitle: row.run_title?.trim() ? sanitizePublicTitle(row.run_title, "", 200) || null : null,
       provenance,
       searchableExtras: stripSensitivePatterns([
         row.run_title,
@@ -893,6 +904,7 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       conversationTitle: row.conversation_title?.trim() ? sanitizePublicTitle(row.conversation_title, "", 200) || null : null,
       workId: row.work_id ?? null,
       workTitle: row.work_title?.trim() ? sanitizePublicTitle(row.work_title, "", 200) || null : null,
+      runTitle: row.run_title?.trim() ? sanitizePublicTitle(row.run_title, "", 200) || null : null,
       provenance,
       searchableExtras: stripSensitivePatterns([
         row.run_title,
@@ -973,6 +985,13 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       SOURCE_CATEGORY_ALIASES[latest.sourceCategory],
       ...limited.map(v => `${v.versionLabel} ${v.workTitle ?? ""} ${v.sourceNote} ${v.searchableExtras} ${v.createdAt.slice(0, 10)} ${localDateKey(v.createdAt)}`),
     ].join(" ").normalize("NFKC").toLocaleLowerCase();
+    // 来源作品身份语料仅保留作品名、会话名、运行标题与素材标题，排除提示词/字幕全文，避免锁源时被无关作品正文误命中。
+    const sourceScopeBlob = [
+      latest.workTitle ?? "",
+      latest.conversationTitle ?? "",
+      latest.title,
+      ...limited.flatMap(v => [v.workTitle ?? "", v.runTitle ?? ""]),
+    ].join(" ").normalize("NFKC").toLocaleLowerCase();
     const versionLocalDates = [...new Set(limited.flatMap(v => [v.createdAt.slice(0, 10), localDateKey(v.createdAt)]))];
 
     assets.push({
@@ -992,6 +1011,9 @@ function collectOwnerAssets(db: AgentDatabase, blobs: ProductionBlobs | undefine
       _searchCompact: compactSearchText(searchBlob),
       _subjectSearch: subjectBlob,
       _subjectCompact: compactSearchText(subjectBlob),
+      _sourceScopeSearch: sourceScopeBlob,
+      _sourceScopeCompact: compactSearchText(sourceScopeBlob),
+      _titleKey: normalizeLibraryTitleKey(latest.title),
       _workId: latest.workId,
       _workTitle: latest.workTitle,
       _localDate: localDateKey(latest.createdAt),
@@ -1032,6 +1054,66 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const HAN_CHAR_GLOBAL = /\p{Script=Han}/gu;
+const ASCII_ALNUM_CHAR = /^[a-z0-9]$/;
+const MAX_CJK_INSERTION_GAP = 6;
+
+/**
+ * 受控中文复合词有序分块匹配：
+ * 当真实作品标题比用户点名项目词多了额外地名/题材修饰（例如中间插入 2~6 字）时，
+ * 仅对含至少 4 个汉字的复合词尝试 2~3 段无缝有序覆盖（每段 >= 2 字符，绝不拆断连续 ASCII/数字词，块间插入间隔 <= 6 字），
+ * 严禁对短词、纯英文、版本号、ID 或密钥放宽匹配。
+ */
+function matchesCjkSegmentedToken(compactHaystack: string, compactToken: string): boolean {
+  const len = compactToken.length;
+  if (len < 4 || len > 40) return false;
+  const hanCount = compactToken.match(HAN_CHAR_GLOBAL)?.length ?? 0;
+  if (hanCount < 4) return false;
+
+  const isSafeCut = (cut: number): boolean =>
+    !(ASCII_ALNUM_CHAR.test(compactToken[cut - 1]!) && ASCII_ALNUM_CHAR.test(compactToken[cut]!));
+
+  // 2 段有序切分：100% 覆盖原词，允许两段间插入最多 6 字额外修饰。
+  for (let cut = 2; cut <= len - 2; cut++) {
+    if (!isSafeCut(cut)) continue;
+    const first = compactToken.slice(0, cut);
+    const second = compactToken.slice(cut);
+    let idx1 = compactHaystack.indexOf(first);
+    while (idx1 !== -1) {
+      const from2 = idx1 + first.length;
+      const hit2 = compactHaystack.indexOf(second, from2);
+      if (hit2 !== -1 && hit2 <= from2 + MAX_CJK_INSERTION_GAP) return true;
+      idx1 = compactHaystack.indexOf(first, idx1 + 1);
+    }
+  }
+
+  if (len < 6) return false;
+  // 3 段有序切分：允许最多两处、每处不超过 6 字的修饰插入。
+  for (let cut1 = 2; cut1 <= len - 4; cut1++) {
+    if (!isSafeCut(cut1)) continue;
+    const first = compactToken.slice(0, cut1);
+    let idx1 = compactHaystack.indexOf(first);
+    if (idx1 === -1) continue;
+    while (idx1 !== -1) {
+      const from2 = idx1 + first.length;
+      for (let cut2 = cut1 + 2; cut2 <= len - 2; cut2++) {
+        if (!isSafeCut(cut2)) continue;
+        const second = compactToken.slice(cut1, cut2);
+        const third = compactToken.slice(cut2);
+        let idx2 = compactHaystack.indexOf(second, from2);
+        while (idx2 !== -1 && idx2 <= from2 + MAX_CJK_INSERTION_GAP) {
+          const from3 = idx2 + second.length;
+          const hit3 = compactHaystack.indexOf(third, from3);
+          if (hit3 !== -1 && hit3 <= from3 + MAX_CJK_INSERTION_GAP) return true;
+          idx2 = compactHaystack.indexOf(second, idx2 + 1);
+        }
+      }
+      idx1 = compactHaystack.indexOf(first, idx1 + 1);
+    }
+  }
+  return false;
+}
+
 function matchesToken(haystack: string, compactHaystack: string, token: string, strictShortAscii: boolean): boolean {
   if (strictShortAscii && /^[a-z0-9]{1,2}$/.test(token)) {
     const pattern = new RegExp(`(?<![a-z0-9])${escapeRegExp(token)}(?![a-z0-9])`);
@@ -1044,8 +1126,11 @@ function matchesToken(haystack: string, compactHaystack: string, token: string, 
     const pattern = new RegExp(`(?<![a-z0-9])${escapeRegExp(compactToken)}(?![a-z0-9])`);
     return pattern.test(haystack);
   }
-  return compactHaystack.includes(compactToken);
+  if (compactHaystack.includes(compactToken)) return true;
+  return matchesCjkSegmentedToken(compactHaystack, compactToken);
 }
+
+const QUERY_SPLIT_PATTERN = /[\s,，、；;·•・|/+()（）【】[\]「」『』《》"']+/;
 
 function matchesSearchQuery(haystack: string, compactHaystack: string, rawQuery: string | undefined): boolean {
   const trimmed = rawQuery?.trim();
@@ -1053,7 +1138,7 @@ function matchesSearchQuery(haystack: string, compactHaystack: string, rawQuery:
   const tokens = trimmed
     .normalize("NFKC")
     .toLocaleLowerCase()
-    .split(/[\s,，、；;·|/+()（）【】[\]「」『』《》"']+/)
+    .split(QUERY_SPLIT_PATTERN)
     .filter(Boolean);
   if (tokens.length === 0) return true;
   return tokens.every(token => matchesToken(haystack, compactHaystack, token, false));
@@ -1070,10 +1155,19 @@ export function matchesLibrarySubjectQuery(
   const tokens = trimmed
     .normalize("NFKC")
     .toLocaleLowerCase()
-    .split(/[\s,，、；;·|/+()（）【】[\]「」『』《》"']+/)
+    .split(QUERY_SPLIT_PATTERN)
     .filter(Boolean);
   if (tokens.length === 0) return true;
   return tokens.every(token => matchesToken(subjectHaystack, subjectCompact, token, true));
+}
+
+/** 仅供同进程受控本地复用锁定来源作品（仅比对作品/会话/运行/素材标题语料，排除正文噪声）。 */
+export function matchesLibraryProjectScopeQuery(
+  sourceScopeHaystack: string,
+  sourceScopeCompact: string,
+  rawQuery: string | undefined,
+): boolean {
+  return matchesLibrarySubjectQuery(sourceScopeHaystack, sourceScopeCompact, rawQuery);
 }
 
 export function resolveLibraryDateRange(
@@ -1127,6 +1221,9 @@ export interface OwnerLibraryIndexedAsset {
   searchCompact: string;
   subjectSearch: string;
   subjectCompact: string;
+  sourceScopeSearch: string;
+  sourceScopeCompact: string;
+  titleKey: string;
 }
 
 /** 仅供同进程受控复用使用：返回当前账号全量可用作品库索引（无分页截断，避免仅用前 6 条充当去重全集）。 */
@@ -1141,6 +1238,9 @@ export function collectOwnerLibraryIndex(
       _searchCompact,
       _subjectSearch,
       _subjectCompact,
+      _sourceScopeSearch,
+      _sourceScopeCompact,
+      _titleKey,
       _workId,
       _workTitle,
       _localDate,
@@ -1157,6 +1257,9 @@ export function collectOwnerLibraryIndex(
       searchCompact: _searchCompact,
       subjectSearch: _subjectSearch,
       subjectCompact: _subjectCompact,
+      sourceScopeSearch: _sourceScopeSearch,
+      sourceScopeCompact: _sourceScopeCompact,
+      titleKey: _titleKey,
     };
   });
 }
@@ -1204,6 +1307,9 @@ export function listLibraryAssets(
     _searchCompact: _sc,
     _subjectSearch: _ss,
     _subjectCompact: _ssc,
+    _sourceScopeSearch: _sss,
+    _sourceScopeCompact: _sssc,
+    _titleKey: _tk,
     _workId: _w,
     _workTitle: _wt,
     _localDate: _ld,

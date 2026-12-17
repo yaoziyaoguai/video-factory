@@ -24,6 +24,7 @@ export type DiagnosticFailureCategory =
   | "request_timeout"
   | "connection_error"
   | "output_length_limit"
+  | "tool_loop"
   | "init_error"
   | "unknown_error";
 
@@ -202,14 +203,21 @@ export class NativeTurnTiming {
   private pendingContextReadyPerfMs: number | null = null;
   private pendingCompactionStart: { startedAt: string; startPerfMs: number; startOffsetMs: number } | null = null;
   private openUpstream: OpenUpstreamCall | null = null;
+  private lastAssistantResponseStatus: number | null = null;
   private readonly tools = new Map<string, number>();
   private readonly openTools = new Map<string, OpenToolCall>();
 
   constructor(
     private readonly claimPerfMs: number,
     private readonly clock: AgentClock,
-    private readonly classifyProvider: (rawError: string | undefined) => ProviderFailureCategory | null,
+    private readonly classifyProvider: (rawError: string | undefined, responseStatus?: number | null) => ProviderFailureCategory | null,
   ) {}
+
+  get lastResponseStatus(): number | null {
+    return this.openUpstream?.purpose === "assistant"
+      ? this.openUpstream.responseStatus
+      : this.lastAssistantResponseStatus;
+  }
 
   setModel(info: TurnModelDiagnostic): void {
     this.model = info;
@@ -238,6 +246,8 @@ export class NativeTurnTiming {
     this.pendingContextReadyPerfMs = null;
     if (this.inCompaction) {
       this.pendingCompactionStart = null;
+    } else {
+      this.lastAssistantResponseStatus = null;
     }
     if (this.openUpstream !== null) {
       this.closeOpenUpstreamAt(now, "aborted", null, null, null);
@@ -260,6 +270,9 @@ export class NativeTurnTiming {
   onProviderResponse(status: number): void {
     if (this.openUpstream !== null) {
       this.openUpstream.responseStatus = status;
+      if (this.openUpstream.purpose === "assistant") {
+        this.lastAssistantResponseStatus = status;
+      }
     }
   }
 
@@ -312,11 +325,12 @@ export class NativeTurnTiming {
     if (this.openUpstream === null) return;
     const now = performance.now();
     const isAborted = aborted || this.aborted;
+    const responseStatus = this.openUpstream.responseStatus;
     this.closeOpenUpstreamAt(
       now,
       isAborted ? "aborted" : "error",
       null,
-      isAborted ? null : this.classifyError(rawError, "error"),
+      isAborted ? null : this.classifyError(rawError, "error", responseStatus),
       null,
     );
   }
@@ -355,8 +369,9 @@ export class NativeTurnTiming {
           ? { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }
           : null;
         const stopReason = event.aborted ? "aborted" : event.result ? "stop" : "error";
+        const compactionStatus = this.openUpstream?.purpose === "compaction" ? this.openUpstream.responseStatus : null;
         const failureCategory = !event.aborted && !event.result
-          ? this.classifyError(event.errorMessage, "error")
+          ? this.classifyError(event.errorMessage, "error", compactionStatus)
           : null;
         if (this.openUpstream?.purpose === "compaction") {
           this.closeOpenUpstreamAt(now, stopReason, null, failureCategory, tokens);
@@ -387,9 +402,11 @@ export class NativeTurnTiming {
           this.textObserved = false;
           this.native.push({ event: "assistant_start", offsetMs });
           if (this.openUpstream === null) {
-            // fauxProvider 不触发 before_provider_request，用最近一次未消费的 context_with_system 时间戳补齐起点。
+            // fauxProvider 不触发 before_provider_request，用最近一次未消费的 context_with_system 时间戳补齐起点，
+            // 并清空上一轮 assistant 的响应状态，防止残留上一状态干扰本轮错误分类。
             const startPerf = this.pendingContextReadyPerfMs ?? now;
             this.pendingContextReadyPerfMs = null;
+            this.lastAssistantResponseStatus = null;
             this.openUpstream = {
               ordinal: ++this.nextUpstream,
               purpose: "assistant",
@@ -431,8 +448,15 @@ export class NativeTurnTiming {
           const tokens = hasTokens
             ? { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }
             : null;
+          // 若 openUpstream 尚未开启（如 setup 阶段直接报错），视为新一次未拿到 HTTP 响应的调用，绝不沿用上一轮状态码。
+          if (this.openUpstream === null) {
+            this.lastAssistantResponseStatus = null;
+          }
+          const responseStatus = this.openUpstream?.purpose === "assistant"
+            ? this.openUpstream.responseStatus
+            : null;
           const failureCategory = !this.aborted && (stopReason === "error" || stopReason === "length")
-            ? this.classifyError(event.message.errorMessage, stopReason)
+            ? this.classifyError(event.message.errorMessage, stopReason, responseStatus)
             : null;
           if (this.openUpstream === null) {
             const startPerf = this.pendingContextReadyPerfMs ?? now;
@@ -511,11 +535,12 @@ export class NativeTurnTiming {
     const now = input.finalizedPerfMs;
     if (this.openUpstream !== null) {
       const isAborted = input.outcome === "stopped" || input.abortReason !== null || this.aborted;
+      const responseStatus = this.openUpstream.responseStatus;
       this.closeOpenUpstreamAt(
         now,
         isAborted ? "aborted" : "error",
         null,
-        isAborted ? null : this.classifyError(input.finalRawError, "error"),
+        isAborted ? null : this.classifyError(input.finalRawError, "error", responseStatus),
         null,
       );
     }
@@ -543,9 +568,11 @@ export class NativeTurnTiming {
       : null;
     const failureCategory: DiagnosticFailureCategory | null = input.outcome !== "failed"
       ? null
-      : this.promptStart === null
-        ? "init_error"
-        : this.classifyError(input.finalRawError, input.finalStopReason);
+      : input.abortReason === "tool_loop"
+        ? "tool_loop"
+        : this.promptStart === null
+          ? "init_error"
+          : this.classifyError(input.finalRawError, input.finalStopReason, this.lastAssistantResponseStatus);
 
     const summary: TurnDiagnosticSummary = {
       upstreamCallCount: this.upstreamCalls.length,
@@ -592,11 +619,15 @@ export class NativeTurnTiming {
     return Math.max(0, Math.round(perfNow - this.promptStart));
   }
 
-  private classifyError(rawError: string | undefined, stopReason: string | undefined): DiagnosticFailureCategory {
+  private classifyError(
+    rawError: string | undefined,
+    stopReason: string | undefined,
+    responseStatus?: number | null,
+  ): DiagnosticFailureCategory {
     if (stopReason === "length") return "output_length_limit";
     if (rawError === "Request timed out.") return "request_timeout";
     if (rawError === "Connection error.") return "connection_error";
-    const classified = this.classifyProvider(rawError);
+    const classified = this.classifyProvider(rawError, responseStatus);
     return classified ?? "unknown_error";
   }
 
@@ -620,6 +651,7 @@ export class NativeTurnTiming {
     this.openUpstream = null;
     if (open.purpose === "assistant") {
       this.currentStepAttempt = 1;
+      this.lastAssistantResponseStatus = open.responseStatus;
     }
     this.upstreamCalls.push({
       ordinal: open.ordinal,

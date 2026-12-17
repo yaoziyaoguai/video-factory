@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { assembleOfflineAgent } from "../src/server/agent/offline.js";
 import { buildFrameApp } from "../src/server/agent/app.js";
+import { searchLibraryAssetMetadata } from "../src/server/agent/library-assets.js";
 import type { LibraryAssetPage, LibraryAssetSearchResult, LibrarySelection, MessageInput } from "../src/shared/agent/generated/contracts.js";
 
 const ORIGIN = "http://127.0.0.1:4399";
@@ -659,6 +660,140 @@ it("Pi list_library_assets 按用户本地自然日检索昨天原片，只回�
   } finally {
     if (prevTz === undefined) delete process.env.FRAME_BUDGET_TZ;
     else process.env.FRAME_BUDGET_TZ = prevTz;
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("list_library_assets 同源多状态检索：地名修饰插入与空格差异可准确查出同作品下已交付单镜和取消运行中的成功片段，不放宽无关词与密钥边界", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-lib-segmented-"));
+  const nowIso = "2026-12-16T08:00:00.000Z";
+  const app = await assembleOfflineAgent({ dataDir: dir, uiOrigin: ORIGIN, clock: () => nowIso, media: { autoStart: false, delayMs: 0 } });
+
+  try {
+    const db = app.database;
+    const blobs = app.production!.blobs;
+    const convTour = app.service.createConversation("alice", {
+      commandId: nextId("cmd"),
+      title: "星芒苏州智能车间导览片｜镜号D独立口播原片",
+    }).conversation;
+    const convCurrent = app.service.createConversation("alice", {
+      commandId: nextId("cmd"),
+      title: "成片替换修剪",
+    }).conversation;
+
+    // 1. 同作品已交付单镜（标题本身不含总项目地名，靠所属 workTitle / conversationTitle 归属同源）
+    const singleShot = seedGeneratedRun(app, {
+      ownerId: "alice",
+      conversationId: convTour.id,
+      title: "星芒苏州智能车间导览片｜镜号D独立口播原片",
+      createdAt: "2026-12-15T10:00:00.000Z",
+      opKind: "video",
+      providerId: "flow-browser",
+      modelId: "omni-flash-1.2",
+      mimeType: "video/mp4",
+      bytes: Buffer.from("tour-shot-d-single"),
+      durationMs: 15000,
+      publishArtifact: { artifactId: "art-tour-shot-d", title: "镜号D｜15秒独立口播原片·重新核价" },
+      attemptOutput: { attemptId: "att-tour-shot-d", usageJson: JSON.stringify({ resolution: "1080p" }) },
+    });
+    const sharedWorkId = db.prepare("SELECT work_id FROM production_runs WHERE id=?").pluck().get(singleShot.runId) as string;
+
+    // 2. 同一作品下经历取消的多镜运行，但已成功完成“视频片段 1”（标题数字前有空格）与未发布草稿的 attempt_output“视频片段 2”
+    const cancelledRun = seedGeneratedRun(app, {
+      ownerId: "alice",
+      conversationId: convTour.id,
+      title: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片",
+      createdAt: "2026-12-15T11:00:00.000Z",
+      opKind: "video",
+      providerId: "flow-browser",
+      modelId: "omni-flash-1.2",
+      mimeType: "video/mp4",
+      bytes: Buffer.from("tour-batch-clip-1"),
+      durationMs: 15000,
+      publishArtifact: {
+        artifactId: "art-tour-clip-1",
+        title: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 1",
+      },
+      attemptOutput: { attemptId: "att-tour-clip-1", usageJson: JSON.stringify({ resolution: "1080p" }) },
+    });
+    // 归入同一件来源作品并将运行标为 cancelled，模拟真实多镜批运行中途停止但首镜已落盘
+    db.prepare("UPDATE production_runs SET work_id=?, state='cancelled' WHERE id=?").run(sharedWorkId, cancelledRun.runId);
+    db.prepare("UPDATE artifacts SET work_id=? WHERE id=?").run(sharedWorkId, "art-tour-clip-1");
+
+    const cancelledAttemptOnly = seedGeneratedRun(app, {
+      ownerId: "alice",
+      conversationId: convTour.id,
+      title: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片",
+      createdAt: "2026-12-15T11:10:00.000Z",
+      opKind: "video",
+      providerId: "flow-browser",
+      modelId: "omni-flash-1.2",
+      mimeType: "video/mp4",
+      bytes: Buffer.from("tour-batch-clip-2-attempt"),
+      durationMs: 15000,
+      attemptOutput: { attemptId: "att-tour-clip-2", ordinal: 1, createOpOutputBlob: false },
+    });
+    db.prepare("UPDATE production_runs SET work_id=?, state='cancelled' WHERE id=?").run(sharedWorkId, cancelledAttemptOnly.runId);
+
+    // 3. 同作品参考图与无关作品对照
+    seedUploadedAsset(app, {
+      ownerId: "alice",
+      conversationId: convTour.id,
+      artifactId: "art-tour-ref-img",
+      revisionId: "rev-tour-ref-img",
+      fileName: "主角正面参考.png",
+      mimeType: "image/png",
+      bytes: Buffer.from("tour-ref-png"),
+      createdAt: "2026-12-15T09:00:00.000Z",
+    });
+    db.prepare("UPDATE artifacts SET work_id=? WHERE id=?").run(sharedWorkId, "art-tour-ref-img");
+
+    seedGeneratedRun(app, {
+      ownerId: "alice",
+      conversationId: convCurrent.id,
+      title: "火星轨道漫游记录片",
+      createdAt: "2026-12-15T12:00:00.000Z",
+      opKind: "video",
+      providerId: "colab",
+      modelId: "ltx-2.5",
+      mimeType: "video/mp4",
+      bytes: Buffer.from("mars-clip"),
+      durationMs: 5000,
+      publishArtifact: { artifactId: "art-mars-clip", title: "火星轨道镜头" },
+    });
+
+    // 用户省略地名修饰“苏州”查“星芒智能车间导览”：必须召回同源全部 3 条视频（含无总标题的镜号D单镜、取消运行里的片段1与未发布attempt），不混入图片或无关作品
+    const byProject = searchLibraryAssetMetadata(db, blobs, "alice", convCurrent.id, nowIso, {
+      query: "星芒智能车间导览",
+      mediaKind: "video",
+    });
+    assert.equal(byProject.totalMatched, 3);
+    const titles = byProject.items.map(item => item.title);
+    assert.ok(titles.includes("镜号D｜15秒独立口播原片·重新核价"));
+    assert.ok(titles.includes("星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 1"));
+    assert.ok(byProject.items.some(item => item.latestVersion.ref.kind === "attempt_output"));
+    assert.equal(titles.includes("火星轨道镜头"), false);
+
+    // 编号与“片段”间无空格也能精确召回带空格的实际标题
+    const byCompactSpace = searchLibraryAssetMetadata(db, blobs, "alice", convCurrent.id, nowIso, {
+      query: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1",
+      mediaKind: "video",
+    });
+    assert.deepEqual(byCompactSpace.items.map(i => i.title), [
+      "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 1",
+    ]);
+
+    // 严禁把无关词或错字词靠分块误匹配
+    assert.equal(
+      searchLibraryAssetMetadata(db, blobs, "alice", convCurrent.id, nowIso, { query: "星芒雨景车间导览" }).totalMatched,
+      0,
+    );
+    assert.equal(
+      searchLibraryAssetMetadata(db, blobs, "alice", convCurrent.id, nowIso, { query: "火星智能车间" }).totalMatched,
+      0,
+    );
+  } finally {
     await app.close();
     await rm(dir, { recursive: true, force: true });
   }

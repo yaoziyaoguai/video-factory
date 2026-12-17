@@ -1,18 +1,15 @@
-import { spawn } from "node:child_process";
 import { AgentError } from "../errors.js";
+import { createAbortError } from "../local-media-scheduler.js";
 import type { VideoFileFacts } from "../media-probe.js";
+import { scanShotBoundaries } from "./cut-boundaries.js";
 import type { TimeRangeMs } from "./review-intent.js";
 
-// 基于本机低分辨率灰度帧差对授权区间进行真实镜头边界检测与代表帧选点（上限 8 帧）：
-// - 优先落在区间内的不同镜头（绝不越出用户授权范围）；
+// 基于本机真实帧差与精确 PTS 对授权区间进行镜头边界检测与代表帧选点（上限 8 帧）：
+// - 短区间复用精确硬切边界（严格限授权区间内，不越界外扩），优先覆盖不同镜头并避开切换边闪帧；
+// - 长区间保持低频有界扫描（<= 240 帧），严格控制资源；
 // - 仅当用户明确要求与其他镜头/前后画面对照时，才在预算内分配至多 2 个受限相邻对照帧。
 
 export const MAX_RANGE_SAMPLE_FRAMES = 8;
-const SCAN_WIDTH = 32;
-const SCAN_HEIGHT = 18;
-const SCAN_FRAME_BYTES = SCAN_WIDTH * SCAN_HEIGHT;
-const SHOT_CUT_MAD_THRESHOLD = 14;
-const MIN_SHOT_SPAN_MS = 400;
 const MIN_SAMPLE_SPACING_MS = 300;
 const MAX_COMPARISON_CONTEXT_FRAMES = 2;
 
@@ -39,16 +36,11 @@ interface DetectedShot {
   internalTimesMs: number[];
 }
 
-function frameMad(a: Buffer, b: Buffer): number {
-  let sum = 0;
-  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i]! - b[i]!);
-  return sum / Math.max(1, a.length);
-}
-
-/** 扫描指定区间内的 32×18 灰度低清帧，按真实画面跳变切分不同镜头，仅在本机执行。 */
+/** 扫描授权区间内的真实解码帧并按可靠硬切切分不同镜头（绝不越出授权区间，仅在本机执行）。 */
 async function scanRangeShots(
   file: string,
   range: TimeRangeMs,
+  facts: Pick<VideoFileFacts, "videoDurationMs" | "frameRate">,
   lastFrameMs: number,
   signal?: AbortSignal,
 ): Promise<DetectedShot[]> {
@@ -59,84 +51,36 @@ async function scanRangeShots(
     return [{ startMs, endMs, anchorMs: Math.round((startMs + endMs) / 2), internalTimesMs: [startMs, endMs] }];
   }
 
-  const fps = spanMs <= 30_000 ? 4 : spanMs <= 120_000 ? 2 : 1;
-  const stepMs = Math.round(1000 / fps);
-  const maxFrames = Math.min(240, Math.max(2, Math.ceil((spanMs / 1000) * fps) + 2));
-  const durationSec = Math.max(0.25, (spanMs + stepMs) / 1000);
-
-  const child = spawn("ffmpeg", [
-    "-nostdin",
-    "-v", "error",
-    "-protocol_whitelist", "file,pipe",
-    "-threads", "2",
-    "-ss", (startMs / 1000).toFixed(3),
-    "-t", durationSec.toFixed(3),
-    "-i", file,
-    "-an",
-    "-vf", `fps=${fps},scale=${SCAN_WIDTH}:${SCAN_HEIGHT}:flags=area,format=gray`,
-    "-frames:v", String(maxFrames),
-    "-f", "rawvideo",
-    "pipe:1",
-  ], { signal, stdio: ["ignore", "pipe", "ignore"] });
-
-  const closed = new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", resolve);
+  const { frames, analysis } = await scanShotBoundaries(file, { startMs, endMs }, facts.videoDurationMs, {
+    isScoped: false,
+    frameRate: facts.frameRate,
+    padOutsideScope: false,
+    maxCoarseFrames: 240,
+    ...(signal ? { signal } : {}),
   });
-
-  const frames: { timeMs: number; buf: Buffer }[] = [];
-  let pending = Buffer.alloc(0);
-  const readFrames = async () => {
-    for await (const chunk of child.stdout) {
-      pending = pending.length ? Buffer.concat([pending, chunk]) : Buffer.from(chunk);
-      let offset = 0;
-      while (offset + SCAN_FRAME_BYTES <= pending.length && frames.length < maxFrames) {
-        const timeMs = Math.min(endMs, startMs + frames.length * stepMs);
-        frames.push({ timeMs, buf: Buffer.from(pending.subarray(offset, offset + SCAN_FRAME_BYTES)) });
-        offset += SCAN_FRAME_BYTES;
-      }
-      if (offset > 0) pending = pending.subarray(offset);
-    }
-  };
-
-  try {
-    const [code] = await Promise.all([closed, readFrames()]);
-    if (code !== 0 || frames.length === 0) {
-      return [{
-        startMs,
-        endMs,
-        anchorMs: Math.round((startMs + endMs) / 2),
-        internalTimesMs: [startMs, Math.round((startMs + endMs) / 2), endMs],
-      }];
-    }
-  } finally {
-    if (child.exitCode === null && !child.killed) child.kill();
+  const inRangeFrames = frames.filter(f => f.timeMs >= startMs && f.timeMs <= endMs);
+  if (inRangeFrames.length === 0) {
+    return [{
+      startMs,
+      endMs,
+      anchorMs: Math.round((startMs + endMs) / 2),
+      internalTimesMs: [startMs, Math.round((startMs + endMs) / 2), endMs],
+    }];
   }
 
-  // 检测镜头切点（帧间 MAD 超过阈值且满足最小镜头时长）
-  const cutIndices: number[] = [0];
-  let lastCutMs = frames[0]!.timeMs;
-  for (let i = 1; i < frames.length; i++) {
-    const diff = frameMad(frames[i - 1]!.buf, frames[i]!.buf);
-    if (diff >= SHOT_CUT_MAD_THRESHOLD && frames[i]!.timeMs - lastCutMs >= MIN_SHOT_SPAN_MS) {
-      cutIndices.push(i);
-      lastCutMs = frames[i]!.timeMs;
-    }
-  }
-
+  const insideCuts = analysis.cuts.filter(c => c.relation === "inside" && c.atMs > startMs && c.atMs < endMs);
   const shots: DetectedShot[] = [];
-  for (let s = 0; s < cutIndices.length; s++) {
-    const fromIdx = cutIndices[s]!;
-    const toIdx = s + 1 < cutIndices.length ? cutIndices[s + 1]! - 1 : frames.length - 1;
-    const shotStartMs = s === 0 ? startMs : frames[fromIdx]!.timeMs;
-    const shotEndMs = s + 1 < cutIndices.length ? Math.max(shotStartMs, frames[toIdx]!.timeMs) : endMs;
-    const midIdx = Math.floor((fromIdx + toIdx) / 2);
-    const anchorMs = Math.max(startMs, Math.min(endMs, frames[midIdx]!.timeMs));
-    const internal = new Set<number>([
-      Math.max(startMs, Math.min(endMs, frames[fromIdx]!.timeMs)),
-      anchorMs,
-      Math.max(startMs, Math.min(endMs, frames[toIdx]!.timeMs)),
-    ]);
+  for (let s = 0; s <= insideCuts.length; s++) {
+    const shotStartMs = s === 0 ? startMs : Math.max(startMs, Math.min(endMs, insideCuts[s - 1]!.atMs));
+    const rawEndMs = s < insideCuts.length ? insideCuts[s]!.beforeMs : endMs;
+    const shotEndMs = Math.max(shotStartMs, Math.min(endMs, rawEndMs));
+    const segFrames = inRangeFrames.filter(f => f.timeMs >= shotStartMs && f.timeMs <= shotEndMs);
+    const anchorMs = segFrames.length
+      ? Math.max(startMs, Math.min(endMs, segFrames[Math.floor(segFrames.length / 2)]!.timeMs))
+      : Math.round((shotStartMs + shotEndMs) / 2);
+    const firstMs = segFrames.length ? Math.max(startMs, Math.min(endMs, segFrames[0]!.timeMs)) : shotStartMs;
+    const lastMs = segFrames.length ? Math.max(startMs, Math.min(endMs, segFrames.at(-1)!.timeMs)) : shotEndMs;
+    const internal = new Set<number>([firstMs, anchorMs, lastMs]);
     shots.push({
       startMs: shotStartMs,
       endMs: shotEndMs,
@@ -205,6 +149,7 @@ export async function planRangeRepresentativeFrames(
     signal?: AbortSignal;
   } = {},
 ): Promise<RangeSamplePlan> {
+  if (options.signal?.aborted) throw createAbortError(options.signal);
   const maxFrames = Math.max(1, Math.min(MAX_RANGE_SAMPLE_FRAMES, options.maxFrames ?? MAX_RANGE_SAMPLE_FRAMES));
   const lastFrameMs = facts.frameRate
     ? Math.max(0, Math.floor((Math.round((facts.videoDurationMs * facts.frameRate) / 1000) - 1) * 1000 / facts.frameRate))
@@ -255,7 +200,8 @@ export async function planRangeRepresentativeFrames(
   const allShots: Array<{ shot: DetectedShot; range: TimeRangeMs; shotIndex: number }> = [];
   let shotCounter = 0;
   for (const range of clampedRanges) {
-    const shots = await scanRangeShots(file, range, lastFrameMs, options.signal);
+    if (options.signal?.aborted) throw createAbortError(options.signal);
+    const shots = await scanRangeShots(file, range, facts, lastFrameMs, options.signal);
     for (const shot of shots) {
       shotCounter += 1;
       allShots.push({ shot, range, shotIndex: shotCounter });

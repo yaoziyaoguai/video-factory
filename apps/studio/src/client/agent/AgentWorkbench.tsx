@@ -153,7 +153,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (bootstrap?.accountRole === "creator" && adminPage(requestedPage)) setParams({ page: "profile" }, { replace: true });
   }, [bootstrap?.accountRole, requestedPage, setParams]);
   const anchorParam = params.get("anchor");
-  const setPage = (value: FramePage) => setParams(value === "chat" ? (anchorParam ? { anchor: anchorParam } : {}) : { page: value });
+  const setPage = useCallback(
+    (value: FramePage) => setParams(value === "chat" ? (anchorParam ? { anchor: anchorParam } : {}) : { page: value }),
+    [setParams, anchorParam],
+  );
+  // 供稳定回调转发，避免从 /agent 新建上传跳到 /agent/:id 后仍闭包持有初始空路径 setParams。
+  const setPageRef = useRef(setPage);
+  setPageRef.current = setPage;
   // 首屏可输入并完成字体结算后，在空闲期温和预热设置模块（不预取 API 数据、不拉取 WorkLibrary）。
   useEffect(() => {
     if (!bootstrap || page !== "chat" || authLostRef.current) return;
@@ -1668,10 +1674,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setPage("chat");
   };
   const bindTarget = (artifact: ArtifactHead) => updateDraft({ targetArtifactId: artifact.id, targetRevisionId: selection?.revisionId ?? artifact.revisionId, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null, proposalId: null, proposalDigest: null });
-  const defaultTextModel = bootstrap?.models.find(entry => entry.kind === "text" && entry.isDefault);
+  const configuredTextModels = useMemo(
+    () => (bootstrap?.models ?? []).filter(entry => entry.kind === "text" && entry.availability === "configured"),
+    [bootstrap?.models],
+  );
+  const defaultTextModel = configuredTextModels.find(entry => entry.isDefault)
+    ?? bootstrap?.models.find(entry => entry.kind === "text" && entry.isDefault);
   const canSend = defaultTextModel?.availability === "configured";
   // 仅聊天输入允许沿用会话选择或直接点名，实际使用哪个模型由服务端决定。
-  const canChatWithoutDefault = !defaultTextModel && bootstrap?.models.some(entry => entry.kind === "text" && entry.availability === "configured") === true;
+  const canChatWithoutDefault = !defaultTextModel && configuredTextModels.length > 0;
   const canSendChat = canSend || canChatWithoutDefault;
   const mediaPoolModels = useMemo(
     () => (bootstrap?.models ?? []).filter(entry => entry.kind !== "text" && !entry.features.includes("offline-fixture")),
@@ -2703,9 +2714,30 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   };
   const selectWork = (id: string | null) => { backToWork(); setReviewNavigation(null); setSelectedWorkId(id); };
   const openReview = (target: ReviewNavigation) => { dismissMobileChatDrawer(); backToWork(); setSelectedWorkId(target.workId); setReviewNavigation(target); };
-  const openModelsSettings = useCallback(() => setPage("models"), []);
-  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn });
-  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn };
+  const prefillSwitchTextModel = (modelId: string) => {
+    const cleanId = modelId.trim();
+    if (!cleanId) return;
+    // 仅预填“切换到 MODEL_ID”，绝不自动发送、不改模型池，并完整保留用户已有草稿。
+    updateDraft(draft => {
+      const existing = draft.text;
+      const trimmed = existing.trim();
+      if (!trimmed || /^切换到\s+[A-Za-z0-9][A-Za-z0-9._-]{0,79}\s*$/u.test(trimmed)) {
+        return { text: `切换到 ${cleanId}` };
+      }
+      const prefixed = /^切换到\s+[A-Za-z0-9][A-Za-z0-9._-]{0,79}，请继续处理：\n([\s\S]*)$/u.exec(existing);
+      if (prefixed) {
+        return { text: `切换到 ${cleanId}，请继续处理：\n${prefixed[1]}` };
+      }
+      return { text: `切换到 ${cleanId}，请继续处理：\n${existing}` };
+    }, false);
+    composerInput.current?.focus();
+  };
+  const openModelsSettings = useCallback(() => {
+    preloadFrameSettings();
+    setPageRef.current("models");
+  }, []);
+  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn, prefillSwitchTextModel });
+  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn, prefillSwitchTextModel };
   const messageActions = useMemo(() => ({
     onOpenArtifact: (id: string, rev?: string) => messageCallbacks.current.openArtifact(id, rev),
     onOpenRun: (id: string) => void messageCallbacks.current.openRun(id),
@@ -2716,8 +2748,18 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onReply: (proposal: Proposal) => { messageCallbacks.current.replyToProposal(proposal); composerInput.current?.focus(); },
     onRetry: () => void messageCallbacks.current.retryReferences(),
     onRetryTurn: (requestId: string | null) => void messageCallbacks.current.retryFailedTurn(requestId),
+    onPrefillSwitchModel: (modelId: string) => messageCallbacks.current.prefillSwitchTextModel(modelId),
   }), []);
   const canRetryTurn = canSend && !sendingNow && !view.activeRequestId;
+  // 仅从服务端固定“供应商余额不足” system_notice 末尾解析「可改用「MODEL_ID」。」并对照当前可用文本模型唯一核实；绝不从历史/默认/上游文本猜测。
+  const providerBalanceHintsByMessageId = useMemo(() => {
+    const map = new Map<string, ProviderBalanceFallback>();
+    for (const msg of sortedMessages) {
+      if (!isProviderBalanceExhaustedNotice(msg)) continue;
+      map.set(msg.id, resolveNoticeBalanceFallback(msg, configuredTextModels));
+    }
+    return map;
+  }, [sortedMessages, configuredTextModels]);
   // 同一提案在原提案消息与受理通知中重复引用时，只在首条消息展开完整提案卡，后续引用显示单行关联条。
   const primaryProposalMessageById = useMemo(() => {
     const firstByProposal = new Map<string, string>();
@@ -2738,9 +2780,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       && message.requestId
       && terminalRequestIds.has(message.requestId),
     );
-    return <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
+    const providerBalanceHint = providerBalanceHintsByMessageId.get(message.id);
+    return <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} providerBalanceHint={providerBalanceHint} canManage={canManage} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
   }),
-    [sortedMessages, primaryProposalMessageById, terminalRequestIds, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
+    [sortedMessages, primaryProposalMessageById, terminalRequestIds, providerBalanceHintsByMessageId, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
@@ -3412,6 +3455,55 @@ function formatConversationTime(iso: string): string {
   return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, "0")}`;
 }
 
+interface ProviderBalanceFallback {
+  recommended: Bootstrap["models"][number] | null;
+}
+
+const TURN_FAILURE_NOTICE_PREFIX = (text: string): boolean =>
+  text.startsWith("本回合执行失败")
+  || text.startsWith("文本模型请求超时")
+  || text.startsWith("暂时无法连接文本模型");
+
+const BALANCE_NOTICE_RECOMMEND_RE = /可改用「([A-Za-z0-9][A-Za-z0-9._-]{0,79})」。\s*$/u;
+
+const normalizeModelKey = (raw: string): string => raw.normalize("NFKC").toLowerCase().replace(/[\s_-]+/gu, "");
+
+function isProviderBalanceExhaustedNotice(message: Pick<Message, "role" | "text">): boolean {
+  return message.role === "system_notice"
+    && TURN_FAILURE_NOTICE_PREFIX(message.text)
+    && message.text.includes("供应商")
+    && message.text.includes("余额不足");
+}
+
+// 仅解析服务端在余额不足 system_notice 末尾追加的固定推荐句「可改用「MODEL_ID」。」；
+// 结合当前可用文本模型列表做唯一核实（已停用/过期/重复同名均不建议），绝不从历史消息、当前默认或非系统文本猜测。
+function resolveNoticeBalanceFallback(
+  message: Pick<Message, "role" | "text">,
+  configuredTextModels: readonly Bootstrap["models"][number][],
+): ProviderBalanceFallback {
+  if (!isProviderBalanceExhaustedNotice(message)) {
+    return { recommended: null };
+  }
+  const match = BALANCE_NOTICE_RECOMMEND_RE.exec(message.text.trimEnd());
+  if (!match) {
+    return { recommended: null };
+  }
+  const recommendedId = match[1]!;
+  const exact = configuredTextModels.filter(item => item.binding.modelId === recommendedId);
+  if (exact.length !== 1) {
+    return { recommended: null };
+  }
+  // 同时确认该 MODEL_ID 在当前可用文本模型中不会与其它条目的规范化型号或显示名碰撞（保证“切换到 MODEL_ID”唯一可达）。
+  const reqKey = normalizeModelKey(recommendedId);
+  const matchingLabels = configuredTextModels.filter(
+    item => normalizeModelKey(item.binding.modelId) === reqKey || normalizeModelKey(item.name) === reqKey,
+  );
+  if (matchingLabels.length !== 1) {
+    return { recommended: null };
+  }
+  return { recommended: exact[0]! };
+}
+
 type MessageRowProps = {
   originalLabels?: ReadonlyMap<string, string>;
   works: Work[]; message: Message; anchored?: boolean; collapsedProposalKey?: string; requestEnded?: boolean; onOpenArtifact: (artifactId: string, revisionId: string) => void; artifacts: ArtifactHead[];
@@ -3420,6 +3512,9 @@ type MessageRowProps = {
   poolModels?: Bootstrap["models"] | undefined;
   onRebind?: ((proposal: Proposal, changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"]) => Promise<Proposal>) | undefined;
   onOpenModelsSettings?: (() => void) | undefined;
+  providerBalanceHint?: ProviderBalanceFallback | undefined;
+  canManage?: boolean | undefined;
+  onPrefillSwitchModel?: ((modelId: string) => void) | undefined;
   canRetryTurn?: boolean | undefined;
   onRetryTurn?: ((requestId: string | null) => void) | undefined;
   onAccept?: ((proposal: Proposal) => void) | undefined; onReply: (proposal: Proposal) => void; accepting: string[];
@@ -3455,10 +3550,11 @@ function messageRowSignature({ works, message, artifacts, runs, materialBatches,
 }
 
 function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): boolean {
-  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.collapsedProposalKey !== next.collapsedProposalKey || prev.requestEnded !== next.requestEnded || prev.canRetryTurn !== next.canRetryTurn) return false;
+  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.collapsedProposalKey !== next.collapsedProposalKey || prev.requestEnded !== next.requestEnded || prev.canRetryTurn !== next.canRetryTurn || prev.canManage !== next.canManage || prev.providerBalanceHint !== next.providerBalanceHint) return false;
   // 回调经 messageActions 的 ref 转发是稳定引用，出现新引用即视为行为变化。
   if (prev.onOpenArtifact !== next.onOpenArtifact || prev.onOpenRun !== next.onOpenRun || prev.onOpenBatch !== next.onOpenBatch
     || prev.onAccept !== next.onAccept || prev.onRebind !== next.onRebind || prev.onOpenModelsSettings !== next.onOpenModelsSettings
+    || prev.onPrefillSwitchModel !== next.onPrefillSwitchModel
     || prev.onReply !== next.onReply || prev.onRetry !== next.onRetry || prev.onRetryTurn !== next.onRetryTurn) return false;
   if (next.message.references.proposalIds.length) {
     for (const key of ["works", "artifacts", "proposals", "runs", "materialBatches", "revisions", "errors", "accepting", "rebindingIds", "budgetRemaining", "poolModels"] as const) if (prev[key] !== next[key]) return false;
@@ -3467,14 +3563,11 @@ function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): 
   return messageRowSignature(prev) === messageRowSignature(next);
 }
 
-export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, canRetryTurn, onRetryTurn, anchored, collapsedProposalKey = "", requestEnded = false, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
+export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, providerBalanceHint, canManage, onPrefillSwitchModel, canRetryTurn, onRetryTurn, anchored, collapsedProposalKey = "", requestEnded = false, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
   const isUser = message.role === "user", notice = message.role === "system_notice";
   const collapsedProposals = collapsedProposalKey ? new Set(collapsedProposalKey.split(",")) : null;
-  const isTurnFailureNotice = notice && (
-    message.text.startsWith("本回合执行失败")
-    || message.text.startsWith("文本模型请求超时")
-    || message.text.startsWith("暂时无法连接文本模型")
-  );
+  const isTurnFailureNotice = notice && TURN_FAILURE_NOTICE_PREFIX(message.text);
+  const isProviderBalanceExhausted = Boolean(providerBalanceHint);
   const targetTitle = message.feedback?.workId ? works.find(work => work.id === message.feedback?.workId)?.title ?? "已选创作"
     : message.target ? artifacts.find(artifact => artifact.id === message.target?.artifactId)?.title ?? "已选作品" : null;
   // 片段针对（B1）：按 runId+segmentId 找回该次运行里的片段标题；找不到就说明段已不在，不猜。
@@ -3492,7 +3585,25 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
       {message.feedback ? <span className="agent-feedback-tag">{message.feedback.disposition === "next_version" ? "意见（留给下一版）" : "修改意见"}</span> : null}
       {targetTitle ? <span className="agent-message-target">针对：{targetTitle}{segment ? ` · 片段「${segmentTitle ?? "已不在当前版本"}」` : ""}</span> : null}
       <MarkdownText text={message.text} />
-      {isTurnFailureNotice && (onRetryTurn || onOpenModelsSettings) ? <div className="agent-notice-actions">
+      {isTurnFailureNotice && isProviderBalanceExhausted && providerBalanceHint ? <>
+        {providerBalanceHint.recommended ? <p className="agent-config-note">
+          当前供应商余额不足，可预填切换到服务端已核实的另一家供应商文本模型（不会自动发送或改动默认模型池）：
+        </p> : !canManage ? <p className="agent-config-note">
+          当前供应商余额不足；请在对话开头指定其他已配置供应商的文本模型，或联系管理员配置其他供应商后再继续。
+        </p> : null}
+        {(providerBalanceHint.recommended || onOpenModelsSettings) ? <div className="agent-notice-actions">
+          {providerBalanceHint.recommended ? (
+            <button
+              type="button"
+              title={`预填「切换到 ${providerBalanceHint.recommended.binding.modelId}」`}
+              onClick={() => onPrefillSwitchModel?.(providerBalanceHint.recommended!.binding.modelId)}
+            >
+              切到 {providerBalanceHint.recommended.name}
+            </button>
+          ) : null}
+          {onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
+        </div> : null}
+      </> : isTurnFailureNotice && (onRetryTurn || onOpenModelsSettings) ? <div className="agent-notice-actions">
         {onRetryTurn && message.requestId ? <button type="button" disabled={!canRetryTurn} onClick={() => onRetryTurn(message.requestId)}>重试本轮</button> : null}
         {onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
       </div> : null}

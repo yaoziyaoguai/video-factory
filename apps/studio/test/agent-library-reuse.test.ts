@@ -799,4 +799,1121 @@ test("library-reuse：消息或请求的 target/feedback/reviewContext 非空坏
   });
   assert.equal(ok.imported, true);
   assert.equal(ok.blobId, oldAsset.latestBlobId);
+
+  // 单条逗号分句与虚词回归：同句逗号前后含切换作品、混剪配音等无关指令或“优先在作品库里复用「…」”均不得挤入主题词导致误报 NOT_FOUND
+  const convCombo = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "单条逗号分句回归" }).conversation;
+  const workCombo = createWork(db, clock(), { ownerId: "alice", conversationId: convCombo.id }, "作品一号").id;
+  const ctxComma = seedUserTurn(
+    app, "alice", convCombo.id,
+    "先进入作品一号，复用昨天的灯塔清晨镜头，和本作品的讲解片段、独立配音直接合成一条横屏草稿，关原声只保留完整配音",
+    clock(),
+    { reviewContextWorkId: workCombo },
+  );
+  const commaOk = importLibraryAssetLocally(db, blobs, clock, ctxComma, { query: "灯塔清晨镜头", dateRange: "yesterday", workId: workCombo });
+  assert.equal(commaOk.imported, true);
+  assert.equal(commaOk.blobId, oldAsset.latestBlobId);
+
+  const ctxPrefer = seedUserTurn(
+    app, "alice", convCombo.id,
+    "你看下 9 秒到 13 秒的画面。优先在作品库里复用「灯塔清晨镜头」，允许把本片备选的画面发给当前模型比对。",
+    clock(),
+    { reviewContextWorkId: workCombo },
+  );
+  const preferOk = importLibraryAssetLocally(db, blobs, clock, ctxPrefer, {
+    ref: { kind: "artifact_revision", artifactId: oldAsset.artifactId, revisionId: oldAsset.latestRevId },
+    workId: workCombo,
+  });
+  assert.equal(preferOk.reusedExisting, true);
+  assert.equal(preferOk.blobId, oldAsset.latestBlobId);
+});
+
+function seedCompletedExchange(
+  app: Awaited<ReturnType<typeof assembleOfflineAgent>>,
+  ownerId: string,
+  conversationId: string,
+  userText: string,
+  assistantText: string,
+  now: string,
+  opts: {
+    target?: Target | null;
+    reviewContextWorkId?: string | null;
+    uploadArtifactIds?: string[];
+    assistantState?: "completed" | "failed" | "stopped";
+  } = {},
+) {
+  const db = app.database;
+  const reqId = nextId("req");
+  const uMsgId = nextId("msg");
+  const aMsgId = nextId("amsg");
+  const targetJson = opts.target ? JSON.stringify(opts.target) : null;
+  const reviewContextJson = opts.reviewContextWorkId
+    ? JSON.stringify({ workId: opts.reviewContextWorkId, groupId: "grp-1", groupRevision: 1 })
+    : null;
+  const uploadsJson = opts.uploadArtifactIds?.length
+    ? JSON.stringify(opts.uploadArtifactIds.map(artifactId => ({ source: { artifactId } })))
+    : null;
+  const refsJson = JSON.stringify({ artifacts: [], proposalIds: [], runIds: [], materialBatches: [] });
+  const uSeq = (db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 FROM messages WHERE conversation_id=?").pluck().get(conversationId) as number);
+  const qSeq = (db.prepare("SELECT COALESCE(MAX(queue_seq),0)+1 FROM requests WHERE conversation_id=?").pluck().get(conversationId) as number);
+  const finalState = opts.assistantState ?? "completed";
+  db.prepare(
+    "INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,text,target_json,review_context_json,uploads_json,references_json,created_seq,created_at,updated_at) VALUES(?,?,?,?,'user','chat',?,?,?,?,?,?,?,?,?)",
+  ).run(uMsgId, conversationId, ownerId, reqId, finalState, userText, targetJson, reviewContextJson, uploadsJson, refsJson, uSeq, now, now);
+  db.prepare(
+    "INSERT INTO requests(id,conversation_id,owner_id,command_id,message_id,mode,text,target_json,state,queue_seq,execution_epoch,model_binding_json,created_at,updated_at) VALUES(?,?,?,?,?,'new',?,?,?,?,1,?,?,?)",
+  ).run(reqId, conversationId, ownerId, nextId("cmd"), uMsgId, userText, targetJson, finalState, qSeq, JSON.stringify({ providerId: "faux", modelId: "faux-1" }), now, now);
+  db.prepare(
+    "INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,text,target_json,references_json,created_seq,created_at,updated_at) VALUES(?,?,?,?,'assistant','chat',?,?,NULL,?,?,?,?)",
+  ).run(aMsgId, conversationId, ownerId, reqId, finalState, assistantText, refsJson, uSeq + 1, now, now);
+  return { reqId, uMsgId, aMsgId };
+}
+
+function seedWorkMediaClip(
+  app: Awaited<ReturnType<typeof assembleOfflineAgent>>,
+  params: {
+    ownerId: string;
+    conversationId: string;
+    workId: string | null;
+    runTitle: string;
+    artifactTitle: string;
+    promptText: string;
+    mimeType?: "video/mp4" | "image/png" | "audio/mpeg";
+    providerId?: string;
+    runState?: "succeeded" | "cancelled";
+    createdAt: string;
+    revisions?: Array<{ bytes: Buffer; createdAt: string; durationMs: number | null }>;
+  },
+) {
+  const db = app.database;
+  const blobs = app.production!.blobs;
+  const mimeType = params.mimeType ?? "video/mp4";
+  const kind = mimeType.startsWith("video/") ? "video" : mimeType.startsWith("image/") ? "image" : "audio";
+  const providerId = params.providerId ?? "flow-browser";
+  const snapId = nextId("snp");
+  const propId = nextId("prop");
+  const runId = nextId("run");
+  const artifactId = nextId("art");
+  const opId = kind === "image" ? "img-1" : kind === "audio" ? "aud-1" : "shot-1";
+
+  const opSpec = {
+    operationId: opId,
+    outputSlot: "out-1",
+    kind: kind === "audio" ? "speech" : kind,
+    model: { providerId, modelId: providerId === "flow-browser" ? "omni-flash-1.2" : "demo-1", connectionId: "c1", configurationRevisionId: "cfg1" },
+    inputs: [{ kind: "text", text: params.promptText }],
+    maxCreateAttempts: 1,
+    quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+    priceKind: "bounded",
+    parameters: kind === "video" ? { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" } : {},
+  };
+  const snapSpec = {
+    type: "paid_production",
+    workId: params.workId,
+    title: params.runTitle,
+    requestSource: { requestId: "req-h", messageId: "msg-h" },
+    scope: params.runTitle,
+    purpose: "draft",
+    inputSources: [],
+    reviewInputs: [],
+    operations: [opSpec],
+    finalOutput: { operationId: opId, outputSlot: "out-1" },
+    maxSpend: { currency: "CNY", amountMinor: 0 },
+  };
+  const rSeq = (db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 FROM production_runs WHERE conversation_id=?").pluck().get(params.conversationId) as number);
+  db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)").run(snapId, JSON.stringify(snapSpec), "a".repeat(64), params.createdAt);
+  db.prepare("INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'accepted','报价','2099-01-01T00:00:00.000Z',1,?,?,?)")
+    .run(propId, params.conversationId, params.ownerId, "b".repeat(64), JSON.stringify(snapSpec), rSeq, params.createdAt, params.createdAt);
+  db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,title,state,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,?,?,?)")
+    .run(runId, params.ownerId, params.conversationId, params.workId, snapId, propId, params.runTitle, params.runState ?? "succeeded", rSeq, params.createdAt, params.createdAt);
+
+  const versions = params.revisions ?? [{ bytes: Buffer.from(`clip-${nextId("b")}`), createdAt: params.createdAt, durationMs: kind === "video" ? 15000 : null }];
+  const aSeq = (db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 FROM artifacts WHERE conversation_id=?").pluck().get(params.conversationId) as number);
+  db.prepare("INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,NULL,0,?,?,?)")
+    .run(artifactId, params.conversationId, params.ownerId, params.artifactTitle, kind, params.workId, aSeq, params.createdAt, params.createdAt);
+  const revIds: string[] = [];
+  const blobIds: string[] = [];
+  for (let i = 0; i < versions.length; i++) {
+    const v = versions[i]!;
+    const blob = blobs.persist(params.ownerId, params.conversationId, v.bytes, mimeType, v.durationMs);
+    db.prepare("UPDATE production_blobs SET created_at=? WHERE id=?").run(v.createdAt, blob.id);
+    const revId = nextId("rev");
+    const content = {
+      format: "media",
+      blobId: blob.id,
+      mimeType,
+      durationMs: v.durationMs,
+      sources: [{ provider: "pexels", title: `${params.artifactTitle}署名`, creatorName: "SyntheticAuthor" }],
+    };
+    db.prepare("INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,origin_kind,digest,content_json,created_at) VALUES(?,?,?,?,'production_output',?,?,?)")
+      .run(revId, artifactId, i + 1, runId, `${nextId("d")}`.padEnd(64, "c").slice(0, 64), JSON.stringify(content), v.createdAt);
+    db.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(revId, blob.id);
+    db.prepare("UPDATE artifacts SET head_revision_id=?, head_revision_number=?, updated_at=? WHERE id=?")
+      .run(revId, i + 1, v.createdAt, artifactId);
+    revIds.push(revId);
+    blobIds.push(blob.id);
+  }
+  const latestRevId = revIds.at(-1)!;
+  const latestBlobId = blobIds.at(-1)!;
+  db.prepare("INSERT INTO production_operations(run_id,id,spec_json,state,output_blob_id,output_revision_id) VALUES(?,?,?,'succeeded',?,?)")
+    .run(runId, opId, JSON.stringify(opSpec), latestBlobId, latestRevId);
+  return {
+    artifactId,
+    revIds,
+    blobIds,
+    latestRevId,
+    latestBlobId,
+    ref: { kind: "artifact_revision" as const, artifactId, revisionId: latestRevId },
+  };
+}
+
+test("首轮同源多候选比选复用（Channel B1）：去固定4条上限改按主题/口播/镜号/媒体精确范围校验，5条合规全过且严拦同作非口播/私密/成片/泛词/跨作品/缺ref/多版本", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-lib-b1-"));
+  let ts = Date.parse("2026-12-16T09:00:00.000Z");
+  const clock = () => { ts += 1000; return new Date(ts).toISOString(); };
+  const app = await assembleOfflineAgent({ dataDir: dir, uiOrigin: ORIGIN, clock, media: { autoStart: false, delayMs: 0 } });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const db = app.database;
+  const blobs = app.production!.blobs;
+  const convSource = app.service.createConversation("alice", {
+    commandId: nextId("cmd"),
+    title: "星芒苏州智能车间导览片｜镜号D独立口播原片",
+  }).conversation;
+  const convNow = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "当前修片会话" }).conversation;
+  const workSource = createWork(db, clock(), { ownerId: "alice", conversationId: convSource.id }, "星芒苏州智能车间导览片｜镜号D独立口播原片").id;
+  const workNow = createWork(db, clock(), { ownerId: "alice", conversationId: convNow.id }, "当前修片作品").id;
+
+  // 同一来源作品下共 7 条素材：含已交付单镜、已取消多镜运行成功片段、多版本视频、参考图与其余同源镜头
+  const cand1 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "镜号D｜15秒独立口播原片·重新核价",
+    artifactTitle: "镜号D｜15秒独立口播原片·重新核价",
+    promptText: "车间内主持人正面口播镜头D",
+    createdAt: "2026-12-15T10:00:00.000Z",
+  });
+  const cand2 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片",
+    artifactTitle: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 1",
+    promptText: "车间内主持人正面口播片段1",
+    runState: "cancelled",
+    createdAt: "2026-12-15T10:10:00.000Z",
+  });
+  const cand3 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片",
+    artifactTitle: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 2",
+    promptText: "车间内主持人正面口播片段2",
+    runState: "cancelled",
+    createdAt: "2026-12-15T10:20:00.000Z",
+  });
+  const cand4 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "星芒苏州智能车间导览片｜备选镜号I",
+    artifactTitle: "镜号I｜15秒独立口播原片",
+    promptText: "车间内主持人正面口播镜头I",
+    createdAt: "2026-12-15T10:30:00.000Z",
+  });
+  const cand5 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "星芒苏州智能车间导览片｜备选镜号J",
+    artifactTitle: "镜号J｜15秒独立口播原片",
+    promptText: "车间内主持人正面口播镜头J",
+    createdAt: "2026-12-15T10:40:00.000Z",
+  });
+  const multiVerCand = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "镜号H｜双版本口播原片",
+    artifactTitle: "镜号H｜双版本口播原片",
+    promptText: "双版本口播",
+    createdAt: "2026-12-15T10:50:00.000Z",
+    revisions: [
+      { bytes: Buffer.from("shot-h-v1"), createdAt: "2026-12-15T10:45:00.000Z", durationMs: 15000 },
+      { bytes: Buffer.from("shot-h-v2"), createdAt: "2026-12-15T10:50:00.000Z", durationMs: 15000 },
+    ],
+  });
+  const refImg = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "主角造型参考图",
+    artifactTitle: "主角正面参考.png",
+    promptText: "参考图",
+    mimeType: "image/png",
+    createdAt: "2026-12-15T09:50:00.000Z",
+  });
+  // 同来源作品内额外放入 3 条非口播/成片/无关私密视频：验证“单纯来源作品唯一不构成整件作品均可取用”
+  const sameWorkBroll = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "展厅走廊空镜",
+    artifactTitle: "星芒苏州智能车间导览片｜展厅走廊空镜",
+    promptText: "展厅空镜",
+    createdAt: "2026-12-15T10:52:00.000Z",
+  });
+  const sameWorkMontage = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "星芒苏州智能车间导览片｜90秒混剪成片",
+    artifactTitle: "星芒苏州智能车间导览片｜90秒混剪成片",
+    promptText: "成片混剪",
+    createdAt: "2026-12-15T10:54:00.000Z",
+  });
+  const sameWorkUnrelated = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSource.id, workId: workSource,
+    runTitle: "团队日常记录",
+    artifactTitle: "园区午餐私密随拍",
+    promptText: "团队午餐记录",
+    createdAt: "2026-12-15T10:56:00.000Z",
+  });
+
+  // 模拟当前会话用户上传了同名待修成片作为 target（锁源时必须自动排除正在编辑的本片自身，不能误报跨作品歧义）
+  const uploadedTargetBlob = blobs.persist("alice", convNow.id, Buffer.from("editing-target-film"), "video/mp4", 90000);
+  const targetArtId = nextId("art");
+  const targetRevId = nextId("rev");
+  db.prepare("INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,1,?,?)")
+    .run(targetArtId, convNow.id, "alice", "星芒苏州智能车间导览片_待修成片.mp4", "video", workNow, targetRevId, clock(), clock());
+  db.prepare("INSERT INTO artifact_revisions(id,artifact_id,revision_number,origin_kind,digest,content_json,created_at) VALUES(?,?,1,'user_upload',?,?,?)")
+    .run(targetRevId, targetArtId, uploadedTargetBlob.digest, JSON.stringify({ format: "media", blobId: uploadedTargetBlob.id, mimeType: "video/mp4", durationMs: 90000, upload: { fileName: "星芒苏州智能车间导览片_待修成片.mp4", sizeBytes: 19, rights: "owned_or_licensed" } }), clock());
+
+  const turn1Text =
+    "你看下33秒到37秒的角色和其他出镜的角色不一样，这个地方要修的。请对照前后出镜，把这一镜换成同一个角色。"
+    + "优先在作品库里找我们上次做星芒智能车间导览时拍好的同场景口播备选，直接复用。"
+    + "可以用这段、前后对照镜头和本片备选的必要画面、对白片段给当前模型核对。"
+    + "保留原配音、配乐、字幕和其它镜头，口型要对，修好给我新片，旧版保留。不要重新生成素材。";
+
+  const ctx1 = seedUserTurn(app, "alice", convNow.id, turn1Text, clock(), {
+    target: { artifactId: targetArtId, revisionId: targetRevId, workId: workNow },
+  });
+  db.prepare("UPDATE messages SET uploads_json=? WHERE id=?")
+    .run(JSON.stringify([{ source: { artifactId: targetArtId } }]), ctx1.actionSourceMessageId);
+
+  // 1) 正例：先经 list_library_assets 查出两段真实同源候选 ref，再逐条 importLibraryAssetLocally
+  const listed = searchLibraryAssetMetadata(db, blobs, "alice", convNow.id, clock(), {
+    query: "星芒智能车间导览",
+    mediaKind: "video",
+  });
+  const listedRef1 = listed.items.find(i => i.title === "镜号D｜15秒独立口播原片·重新核价")?.latestVersion.ref;
+  const listedRef2 = listed.items.find(i => i.title === "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 1")?.latestVersion.ref;
+  assert.ok(listedRef1 && listedRef2, "首轮检索必须拿到两条真实同源候选的 exact ref");
+
+  // 缺 ref 仅传 query -> 严禁模糊导入
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctx1, { query: "星芒智能车间导览", workId: workNow }),
+    /确切素材引用（ref）/,
+  );
+  // 传正在修的目标成片本身 / 图片 / 未指定版本的多版本视频 -> 均必须拒绝
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctx1, {
+      ref: { kind: "artifact_revision", artifactId: targetArtId, revisionId: targetRevId },
+      workId: workNow,
+    }),
+    /当前正在编辑的目标附件|不属于本轮用户点名锁定/,
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: refImg.ref, workId: workNow }),
+    /媒体类型.*不一致/,
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: multiVerCand.ref, workId: workNow }),
+    /存在多个版本.*作品库 → 素材/,
+  );
+
+  // 逐条引入前两条，验证 Flow 原片边界、provenance 与幂等复用
+  const r1 = importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: listedRef1, workId: workNow });
+  const r2 = importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: listedRef2, workId: workNow });
+  const r1Repeat = importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: listedRef1, workId: workNow });
+  assert.equal(r1.imported, true);
+  assert.equal(r2.imported, true);
+  assert.equal(r1.permissions.flowRawOrigin, true);
+  assert.equal(r1.permissions.externalTransferAuthorized, false);
+  assert.equal(r1.permissions.paidGenerationAuthorized, false);
+  assert.equal(r2.permissions.flowRawOrigin, true);
+  assert.equal(r1Repeat.reusedExisting, true);
+  assert.equal(r1Repeat.revisionId, r1.revisionId);
+
+  // 去固定 4 条上限：5 条符合同源+口播+唯一版本条件的候选全部放行，不再被人为 4 条上限截断
+  const r3 = importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: cand3.ref, workId: workNow });
+  const r4 = importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: cand4.ref, workId: workNow });
+  const r5 = importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: cand5.ref, workId: workNow });
+  assert.equal(r3.imported, true);
+  assert.equal(r4.imported, true);
+  assert.equal(r5.imported, true);
+
+  // 同来源作品内不符合“口播”范围的第 6/7/8 条（空镜 / 混剪成片 / 无关私密随拍）仍必须严格拒绝
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: sameWorkBroll.ref, workId: workNow }),
+    /与本轮明确指定的「口播」内容范围冲突/,
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: sameWorkMontage.ref, workId: workNow }),
+    /成片\/混剪草稿|「口播」内容范围冲突/,
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctx1, { ref: sameWorkUnrelated.ref, workId: workNow }),
+    /未体现本轮明确指定的「口播」范围.*不构成整件作品均可取用/,
+  );
+
+  // 明确镜号范围（镜号D）：仅放行镜号D，拒绝同作其他镜号（镜号I）
+  const ctxShotD = seedUserTurn(
+    app, "alice", convNow.id,
+    "请对照前后出镜，优先在作品库里找我们上次做星芒苏州智能车间导览时拍好的镜号D口播备选，直接复用。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  const shotDOk = importLibraryAssetLocally(db, blobs, clock, ctxShotD, { ref: cand1.ref, workId: workNow });
+  assert.equal(shotDOk.reusedExisting, true);
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxShotD, { ref: cand4.ref, workId: workNow }),
+    /不在本轮明确点名的「镜号D」选镜范围内/,
+  );
+
+  // 首轮自然表述“5条口播”（不带“备选”二字、数量>4）：通用数量识别仍可进入 B1 精确校验，并拒非口播项
+  const ctxFiveOral = seedUserTurn(
+    app, "alice", convNow.id,
+    "请对照前后出镜，优先在作品库里找我们上次做星芒苏州智能车间导览时拍好的5条口播，直接复用。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  assert.equal(importLibraryAssetLocally(db, blobs, clock, ctxFiveOral, { ref: cand5.ref, workId: workNow }).reusedExisting, true);
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxFiveOral, { ref: sameWorkUnrelated.ref, workId: workNow }),
+    /未体现本轮明确指定的「口播」范围/,
+  );
+
+  // 首轮仅锁定唯一作品名但无媒体/内容/选镜范围，以及批量导入整件作品，均必须拒绝
+  const ctxUnscopedWork = seedUserTurn(
+    app, "alice", convNow.id,
+    "请对照一下，优先在作品库里找上次做星芒苏州智能车间导览的备选素材，直接复用。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxUnscopedWork, { ref: sameWorkUnrelated.ref, workId: workNow }),
+    /仅锁定来源作品不足以授权导入整件作品的全部素材/,
+  );
+  const ctxBulkWork = seedUserTurn(
+    app, "alice", convNow.id,
+    "请把星芒苏州智能车间导览整个作品里的全部视频都导入过来对比。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxBulkWork, { ref: cand1.ref, workId: workNow }),
+    /批量复制全账号/,
+  );
+
+  // 2) 泛词负例：只说“同场景口播备选”、“导览片”或“这5条同场景口播备选”，绝不允许锁源放行
+  const ctxGenericCount = seedUserTurn(
+    app, "alice", convNow.id,
+    "请对照前后出镜，优先在作品库里找上次拍好的这5条同场景口播备选，直接复用。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxGenericCount, { ref: cand5.ref, workId: workNow }),
+    /不能仅凭泛词锁定/,
+  );
+  const ctxGeneric1 = seedUserTurn(
+    app, "alice", convNow.id,
+    "请对照前后出镜，优先在作品库里找上次拍好的同场景口播备选，直接复用。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxGeneric1, { ref: cand5.ref, workId: workNow }),
+    /不能仅凭泛词锁定/,
+  );
+  const ctxGeneric2 = seedUserTurn(
+    app, "alice", convNow.id,
+    "请对照前后出镜，优先在作品库里找上次做导览片时拍好的同场景口播备选，直接复用。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxGeneric2, { ref: cand5.ref, workId: workNow }),
+    /不能仅凭泛词锁定/,
+  );
+
+  // 3) 跨作品负例：加入另一件同项目关键词的作品（南京版），首轮锁源必须报跨作品歧义拒绝，传他作品 ref 同样拒绝
+  const convOther = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "星芒南京智能车间导览片" }).conversation;
+  const workOther = createWork(db, clock(), { ownerId: "alice", conversationId: convOther.id }, "星芒南京智能车间导览片").id;
+  const otherCand = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convOther.id, workId: workOther,
+    runTitle: "星芒南京智能车间导览片 · 片段1",
+    artifactTitle: "南京车间口播备选",
+    promptText: "南京车间口播",
+    createdAt: "2026-12-15T12:00:00.000Z",
+  });
+  const ctxCrossAmbig = seedUserTurn(app, "alice", convNow.id, turn1Text, clock(), { reviewContextWorkId: workNow });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxCrossAmbig, { ref: cand5.ref, workId: workNow }),
+    /命中多件不同来源作品.*跨作品歧义/,
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxCrossAmbig, { ref: otherCand.ref, workId: workNow }),
+    /命中多件不同来源作品.*跨作品歧义/,
+  );
+  // 精准点名苏州后只锁苏州作品，但模型偷传南京作品 ref 必须拒绝
+  const ctxSuzhouOnly = seedUserTurn(
+    app, "alice", convNow.id,
+    "请对照前后出镜，优先在作品库里找我们上次做星芒苏州智能车间导览时拍好的同场景口播备选，直接复用。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxSuzhouOnly, { ref: otherCand.ref, workId: workNow }),
+    /不属于本轮用户点名锁定的同一来源作品.*禁止跨作品引入/,
+  );
+});
+
+test("二轮精准回指复用（Channel B2）：支持《》/「」/“”/**…**与空格变体按确切条数同源取用，严防串话/无上文/越界第3条/编造缩水/跨作品/转述疑问/否定与多版本", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-lib-b2-"));
+  let ts = Date.parse("2026-12-16T10:00:00.000Z");
+  const clock = () => { ts += 1000; return new Date(ts).toISOString(); };
+  const app = await assembleOfflineAgent({ dataDir: dir, uiOrigin: ORIGIN, clock, media: { autoStart: false, delayMs: 0 } });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const db = app.database;
+  const blobs = app.production!.blobs;
+  const convSrc = app.service.createConversation("alice", {
+    commandId: nextId("cmd"),
+    title: "星芒苏州智能车间导览片｜镜号D独立口播原片",
+  }).conversation;
+  const convOtherSrc = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "蓝湾码头纪录片" }).conversation;
+  const workSrc = createWork(db, clock(), { ownerId: "alice", conversationId: convSrc.id }, "星芒苏州智能车间导览片｜镜号D独立口播原片").id;
+  const workOtherSrc = createWork(db, clock(), { ownerId: "alice", conversationId: convOtherSrc.id }, "蓝湾码头纪录片").id;
+
+  const cand1 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "镜号D｜15秒独立口播原片·重新核价",
+    artifactTitle: "镜号D｜15秒独立口播原片·重新核价",
+    promptText: "镜号D口播",
+    createdAt: "2026-12-15T10:00:00.000Z",
+  });
+  const cand2 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片",
+    artifactTitle: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 1",
+    promptText: "片段1口播",
+    runState: "cancelled",
+    createdAt: "2026-12-15T10:10:00.000Z",
+  });
+  const cand3Unlisted = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片",
+    artifactTitle: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 2",
+    promptText: "片段2口播",
+    runState: "cancelled",
+    createdAt: "2026-12-15T10:20:00.000Z",
+  });
+  const cand4 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "星芒苏州智能车间导览片｜备选镜号I",
+    artifactTitle: "镜号I｜15秒独立口播原片",
+    promptText: "镜号I口播",
+    createdAt: "2026-12-15T10:22:00.000Z",
+  });
+  const cand5 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "星芒苏州智能车间导览片｜备选镜号J",
+    artifactTitle: "镜号J｜15秒独立口播原片",
+    promptText: "镜号J口播",
+    createdAt: "2026-12-15T10:24:00.000Z",
+  });
+  const cand6Unlisted = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "星芒苏州智能车间导览片｜备选镜号K",
+    artifactTitle: "镜号K｜15秒独立口播原片",
+    promptText: "镜号K口播",
+    createdAt: "2026-12-15T10:26:00.000Z",
+  });
+  const sameWorkEmptyShot = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "展厅空镜补充",
+    artifactTitle: "展厅入口空镜镜头",
+    promptText: "展厅空镜",
+    createdAt: "2026-12-15T10:28:00.000Z",
+  });
+  const multiVer = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "镜号H｜多版口播",
+    artifactTitle: "镜号H｜多版口播",
+    promptText: "多版口播",
+    createdAt: "2026-12-15T10:30:00.000Z",
+    revisions: [
+      { bytes: Buffer.from("mh-v1"), createdAt: "2026-12-15T10:25:00.000Z", durationMs: 15000 },
+      { bytes: Buffer.from("mh-v2"), createdAt: "2026-12-15T10:30:00.000Z", durationMs: 15000 },
+    ],
+  });
+  const dupTitleA = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convSrc.id, workId: workSrc,
+    runTitle: "同名冲突片段",
+    artifactTitle: "同名冲突口播",
+    promptText: "同名A",
+    createdAt: "2026-12-15T10:35:00.000Z",
+  });
+  seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convOtherSrc.id, workId: workOtherSrc,
+    runTitle: "同名冲突片段",
+    artifactTitle: "同名冲突口播",
+    promptText: "同名B",
+    createdAt: "2026-12-15T10:36:00.000Z",
+  });
+  const otherWorkClip = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convOtherSrc.id, workId: workOtherSrc,
+    runTitle: "蓝湾码头纪录片",
+    artifactTitle: "蓝湾晨雾镜头",
+    promptText: "码头晨雾",
+    createdAt: "2026-12-15T10:40:00.000Z",
+  });
+
+  const turn1User =
+    "优先在作品库里找我们上次做星芒智能车间导览时拍好的同场景口播备选，直接复用。保留原配音、配乐、字幕，不要重新生成素材。";
+  const turn2User =
+    "你刚找到的这两条口播都可以直接取用，允许把它们和旧片相关段的必要画面、对白交给当前模型比对。哪条更像前后的角色就用哪条，按刚才的要求直接修好发我。";
+
+  // 1) 正例：4 种定界符（《》、「」、“”、**…** 以及嵌套 **《…》** 与编号前缀）均支持无空格变体精确重对，且拒绝未列出的第 3 条
+  const formatCases = [
+    {
+      label: "书名号与嵌套粗体+作品容器名+UI提示",
+      assistantText:
+        "在作品「星芒苏州智能车间导览片｜镜号D独立口播原片」下找到 2 条候选：\n"
+        + "1. **候选 1** — **《镜号D｜15秒独立口播原片·重新核价》**（Google Flow · 15秒）\n"
+        + "2. **《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》**（Google Flow · 15秒）\n"
+        + "也可从「作品库 → 素材」选入。",
+      prevUser: turn1User,
+    },
+    {
+      label: "直角引号「」+上轮先查后取",
+      assistantText:
+        "查到两条同源备选：\n- 「镜号D｜15秒独立口播原片·重新核价」\n- 「星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1」",
+      prevUser: "先帮我在作品库里找上次做星芒智能车间导览时拍好的同场景口播备选，列出来给我看看？",
+    },
+    {
+      label: "中文弯引号“”并列句",
+      assistantText:
+        "找到两条口播：“镜号D｜15秒独立口播原片·重新核价”和“星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1”。",
+      prevUser: turn1User,
+    },
+    {
+      label: "Markdown粗体**…**列表",
+      assistantText:
+        "**已找到 2 条候选**：\n1. **镜号D｜15秒独立口播原片·重新核价**\n2. **星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1**",
+      prevUser: turn1User,
+    },
+  ];
+
+  for (const item of formatCases) {
+    const conv = app.service.createConversation("alice", { commandId: nextId("cmd"), title: `二轮正例-${item.label}` }).conversation;
+    const wNow = createWork(db, clock(), { ownerId: "alice", conversationId: conv.id }, "当前修片").id;
+    seedCompletedExchange(app, "alice", conv.id, item.prevUser, item.assistantText, clock(), { reviewContextWorkId: wNow });
+    const ctx2 = seedUserTurn(app, "alice", conv.id, turn2User, clock(), { reviewContextWorkId: wNow });
+
+    const imp1 = importLibraryAssetLocally(db, blobs, clock, ctx2, { ref: cand1.ref, workId: wNow });
+    const imp2 = importLibraryAssetLocally(db, blobs, clock, ctx2, {
+      ref: cand2.ref,
+      query: "星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1",
+      workId: wNow,
+    });
+    assert.equal(imp1.imported, true, item.label);
+    assert.equal(imp2.imported, true, item.label);
+    assert.equal(imp1.blobId, cand1.latestBlobId);
+    assert.equal(imp2.blobId, cand2.latestBlobId);
+
+    // 同作品但上轮助手未列出的第 3 条 -> 必须拒绝！
+    assert.throws(
+      () => importLibraryAssetLocally(db, blobs, clock, ctx2, { ref: cand3Unlisted.ref, workId: wNow }),
+      /不在上一轮助手确切列出的 2 条同源候选集合内/,
+      `${item.label} 不得放行未列出的第 3 条`,
+    );
+    // 缺 ref 仅传 query -> 必须拒绝！
+    assert.throws(
+      () => importLibraryAssetLocally(db, blobs, clock, ctx2, { query: "镜号D｜15秒独立口播原片·重新核价", workId: wNow }),
+      /确切素材引用（ref）/,
+    );
+  }
+
+  // 1b) 正例：二轮用户明确“刚找到的5条都可以取用”且与上轮助手精确列出的 5 条同源候选完全一致 -> 5 条全部放行，未列出的第 6 条仍严格禁止
+  const convFive = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "二轮5条精确放行" }).conversation;
+  const wFive = createWork(db, clock(), { ownerId: "alice", conversationId: convFive.id }, "当前修片5条").id;
+  seedCompletedExchange(
+    app, "alice", convFive.id,
+    "先帮我在作品库里找上次做星芒智能车间导览时拍好的同场景口播备选，列出来给我看看？",
+    "在作品「星芒苏州智能车间导览片｜镜号D独立口播原片」下找到 5 条口播候选：\n"
+    + "1. 《镜号D｜15秒独立口播原片·重新核价》\n"
+    + "2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 1》\n"
+    + "3. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段 2》\n"
+    + "4. 《镜号I｜15秒独立口播原片》\n"
+    + "5. 《镜号J｜15秒独立口播原片》",
+    clock(), { reviewContextWorkId: wFive },
+  );
+  const ctxFiveB2 = seedUserTurn(
+    app, "alice", convFive.id,
+    "刚找到的5条都可以取用，允许把它们和旧片相关段的必要画面、对白交给当前模型比对，按刚才的要求直接修好发我。",
+    clock(), { reviewContextWorkId: wFive },
+  );
+  for (const cand of [cand1, cand2, cand3Unlisted, cand4, cand5]) {
+    const res = importLibraryAssetLocally(db, blobs, clock, ctxFiveB2, { ref: cand.ref, workId: wFive });
+    assert.equal(res.imported, true, `5 条已授权同源候选中的 ${cand.artifactId} 应放行`);
+    assert.equal(res.blobId, cand.latestBlobId);
+  }
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxFiveB2, { ref: cand6Unlisted.ref, workId: wFive }),
+    /不在上一轮助手确切列出的 5 条同源候选集合内/,
+    "未在上轮助手列表中出现的第 6 条即使同源同口播也绝不可放行",
+  );
+
+  // 2) 全套负例：新建干净会话逐项校验，确认全部拒绝且 0 library_import 落库
+  const runNegativeCase = (
+    name: string,
+    setup: (convId: string, wNow: string, wOther: string) => RequestContext,
+    expectedErr: RegExp,
+    targetRef = cand1.ref,
+  ) => {
+    const conv = app.service.createConversation("alice", { commandId: nextId("cmd"), title: `二轮负例-${name}` }).conversation;
+    const wNow = createWork(db, clock(), { ownerId: "alice", conversationId: conv.id }, "作品A").id;
+    const wOther = createWork(db, clock(), { ownerId: "alice", conversationId: conv.id }, "作品B").id;
+    const ctx = setup(conv.id, wNow, wOther);
+    assert.throws(
+      () => importLibraryAssetLocally(db, blobs, clock, ctx, { ref: targetRef, workId: wNow }),
+      expectedErr,
+      `负例「${name}」必须被拒绝`,
+    );
+    const cnt = db.prepare(
+      "SELECT COUNT(*) FROM artifact_revisions r JOIN artifacts a ON a.id=r.artifact_id WHERE a.conversation_id=? AND r.origin_kind='library_import'",
+    ).pluck().get(conv.id) as number;
+    assert.equal(cnt, 0, `负例「${name}」不得落库任何 library_import`);
+  };
+
+  // (a) 无上文（完全没有上轮，以及仅有孤立 assistant 消息没有真实 prevUserMsg）
+  runNegativeCase("无任何上文", (convId, wNow) => seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow }), /缺少紧邻的已完成上轮/);
+  runNegativeCase(
+    "无真实用户委托的孤立助手消息",
+    (convId, wNow) => seedUserTurn(app, "alice", convId, turn2User, clock(), {
+      reviewContextWorkId: wNow,
+      priorAssistantText: "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+    }),
+    /缺少对应的真实用户委托/,
+  );
+
+  // (b) 跨轮串话（Turn 1 找候选 -> Turn 2 闲聊 -> Turn 3 回指）
+  runNegativeCase("跨轮串话", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    seedCompletedExchange(app, "alice", convId, "顺便问下这支成片总时长多少秒？", "成片总时长约 90 秒。", clock(), { reviewContextWorkId: wNow });
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /并非作品库检索或复用委托/);
+
+  // (c) 条数不符（助手列出 3 条真实同源资产，用户说这两条）
+  runNegativeCase("条数不符(3条vs2条)", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》\n3. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段2》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /精确核实到的唯一候选为 3 条，与本轮用户指定的 2 条不符/);
+
+  // (d) 编造标题防缩水（2 条真实 + 1 条编造，用户说这两条；以及引号并列 1 真 1 编造）
+  runNegativeCase("书名号编造标题防缩水", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》\n3. 《不存在的伪造口播标题》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /未精确匹配到真实素材/);
+  runNegativeCase("引号并列编造标题", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "找到：「镜号D｜15秒独立口播原片·重新核价」、「星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1」和「伪造第三条」。",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /未精确匹配到真实素材/);
+
+  // (e) 模糊回指无具体条数 / 区间约数 / 条数大于助手实际列出数
+  runNegativeCase("模糊回指无条数(这些)", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, "你刚找到的这些口播都可以直接取用。", clock(), { reviewContextWorkId: wNow });
+  }, /必须明确具体条数/);
+  runNegativeCase("模糊区间条数(3-5条)", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, "你刚找到的这 3-5 条口播都可以直接取用。", clock(), { reviewContextWorkId: wNow });
+  }, /必须明确具体条数/);
+  runNegativeCase("条数不符(2条vs5条)", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, "你刚找到的这 5 条口播都可以直接取用。", clock(), { reviewContextWorkId: wNow });
+  }, /精确核实到的唯一候选为 2 条，与本轮用户指定的 5 条不符/);
+  runNegativeCase("二轮内容约束与上轮冲突(口播vs空镜)", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, "你刚找到的这两条空镜都可以直接取用。", clock(), { reviewContextWorkId: wNow });
+  }, /与上一轮冲突/);
+  runNegativeCase("助手混入同作相反体裁(空镜混入口播列表)", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《展厅入口空镜镜头》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, "刚找到的2条都可以取用。", clock(), { reviewContextWorkId: wNow });
+  }, /与本轮明确指定的「口播」内容范围冲突/, sameWorkEmptyShot.ref);
+
+  // (f) 助手跨作品混列（1 条来自星芒作品、1 条来自蓝湾作品）
+  runNegativeCase("助手跨作品混列", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《蓝湾晨雾镜头》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /不属于上轮真实委托锁定的同一来源作品/);
+
+  // (g) 上轮仅靠泛词无项目名
+  runNegativeCase("上轮仅泛词无项目名", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, "帮我在作品库里找上次拍好的同场景口播备选",
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /不能仅凭泛词锁定/);
+
+  // (h) 上轮明确否定复用 / 上轮针对另一件作品（跨作品）
+  runNegativeCase("上轮明确禁止复用", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, "不要复用上次星芒智能车间导览的历史素材，禁止导入。",
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /上一轮用户明确禁止复用/);
+  runNegativeCase("上轮与本轮跨作品", (convId, wNow, wOther) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+      clock(), { reviewContextWorkId: wOther },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /上一轮检索针对的是另一件作品/);
+
+  // (i) 转述与疑问拦截
+  for (const [label, badText] of [
+    ["第三方转述-同事说", "同事说你刚找到的这两条口播都可以直接取用。"],
+    ["文档转述-文档写着", "文档里写着你刚找到的这两条口播都可以直接复用。"],
+    ["纯疑问句-吗", "你刚找到的这两条口播都可以直接取用吗？"],
+    ["纯疑问句-能不能", "能不能把你刚找到的这两条口播直接取用？"],
+  ] as const) {
+    runNegativeCase(label, (convId, wNow) => {
+      seedCompletedExchange(
+        app, "alice", convId, turn1User,
+        "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《星芒苏州智能车间导览片｜D1、D2、H、I四条独立口播原片 · 视频片段1》",
+        clock(), { reviewContextWorkId: wNow },
+      );
+      return seedUserTurn(app, "alice", convId, badText, clock(), { reviewContextWorkId: wNow });
+    }, /转述、假设或疑问询问/);
+  }
+
+  // (j) 全库同名歧义：助手列出的某标题在全库命中 2 条同名不同作品资产
+  runNegativeCase("全库同名标题单选歧义", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《同名冲突口播》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /命中多条同名素材.*单选歧义/, dupTitleA.ref);
+
+  // (k) 未指定版本的多版本候选（即便助手括号写了 (v1)，用户未指定仍必须拒绝！）
+  runNegativeCase("多版本候选未指定版本", (convId, wNow) => {
+    seedCompletedExchange(
+      app, "alice", convId, turn1User,
+      "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《镜号H｜多版口播（v1）》",
+      clock(), { reviewContextWorkId: wNow },
+    );
+    return seedUserTurn(app, "alice", convId, turn2User, clock(), { reviewContextWorkId: wNow });
+  }, /存在多个版本.*作品库 → 素材/, { kind: "artifact_revision", artifactId: multiVer.artifactId, revisionId: multiVer.revIds[0]! });
+
+  // 对照正例：用户在二轮显式指定 v1 时，对应 v1 ref 放行，v2 ref 拒绝
+  const convVerOk = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "二轮显式版本" }).conversation;
+  const wVerOk = createWork(db, clock(), { ownerId: "alice", conversationId: convVerOk.id }, "当前修片").id;
+  seedCompletedExchange(
+    app, "alice", convVerOk.id, turn1User,
+    "1. 《镜号D｜15秒独立口播原片·重新核价》\n2. 《镜号H｜多版口播》",
+    clock(), { reviewContextWorkId: wVerOk },
+  );
+  const ctxVerV1 = seedUserTurn(app, "alice", convVerOk.id, "你刚找到的这两条口播的 v1 都可以直接取用比对。", clock(), { reviewContextWorkId: wVerOk });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxVerV1, {
+      ref: { kind: "artifact_revision", artifactId: multiVer.artifactId, revisionId: multiVer.revIds[1]! },
+      workId: wVerOk,
+    }),
+    /禁止覆盖用户版本/,
+  );
+  const okV1 = importLibraryAssetLocally(db, blobs, clock, ctxVerV1, {
+    ref: { kind: "artifact_revision", artifactId: multiVer.artifactId, revisionId: multiVer.revIds[0]! },
+    workId: wVerOk,
+  });
+  assert.equal(okV1.imported, true);
+  assert.equal(okV1.blobId, multiVer.blobIds[0]);
+  assert.ok(otherWorkClip.latestBlobId);
+});
+
+test("旧片无 workId 源会话隔离边界：唯一源会话无 workId 允许同源比选，跨无 workId 源会话及多作品会话内未归属旧片严格拒绝", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-lib-legacy-scope-"));
+  let ts = Date.parse("2026-12-16T12:00:00.000Z");
+  const clock = () => { ts += 1000; return new Date(ts).toISOString(); };
+  const app = await assembleOfflineAgent({ dataDir: dir, uiOrigin: ORIGIN, clock, media: { autoStart: false, delayMs: 0 } });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const db = app.database;
+  const blobs = app.production!.blobs;
+
+  const seedLegacyNullWorkVideo = (conversationId: string, artifactTitle: string, createdAt: string) => {
+    const artifactId = nextId("art");
+    const revId = nextId("rev");
+    const blob = blobs.persist("alice", conversationId, Buffer.from(`legacy-${artifactId}`), "video/mp4", 12000);
+    db.prepare("UPDATE production_blobs SET created_at=? WHERE id=?").run(createdAt, blob.id);
+    const aSeq = (db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 FROM artifacts WHERE conversation_id=?").pluck().get(conversationId) as number);
+    db.prepare(
+      "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,NULL,?,1,?,?,?)",
+    ).run(artifactId, conversationId, "alice", artifactTitle, "video", revId, aSeq, createdAt, createdAt);
+    const content = {
+      format: "media",
+      blobId: blob.id,
+      mimeType: "video/mp4",
+      durationMs: 12000,
+      upload: { fileName: `${artifactTitle}.mp4`, sizeBytes: blob.size_bytes, rights: "owned_or_licensed" },
+    };
+    db.prepare(
+      "INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,origin_kind,digest,content_json,created_at) VALUES(?,?,1,NULL,'user_upload',?,?,?)",
+    ).run(revId, artifactId, blob.digest, JSON.stringify(content), createdAt);
+    db.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(revId, blob.id);
+    return {
+      artifactId,
+      revId,
+      blobId: blob.id,
+      ref: { kind: "artifact_revision" as const, artifactId, revisionId: revId },
+    };
+  };
+
+  const convLegacy1 = app.service.createConversation("alice", {
+    commandId: nextId("cmd"),
+    title: "青松杭州茶园纪录片｜口播原片",
+  }).conversation;
+  const convNow = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "当前修片" }).conversation;
+  const workNow = createWork(db, clock(), { ownerId: "alice", conversationId: convNow.id }, "当前修片").id;
+
+  // 1) 唯一旧会话无 works 记录，下有 2 条 workId=null 单版本视频 -> 首轮 B1 与二轮 B2 均放行
+  const legacyA = seedLegacyNullWorkVideo(convLegacy1.id, "茶园口播镜A", "2026-12-15T09:00:00.000Z");
+  const legacyB = seedLegacyNullWorkVideo(convLegacy1.id, "茶园口播镜B", "2026-12-15T09:10:00.000Z");
+
+  const legacyTurn1 = "请对照前后出镜，优先在作品库里找我们上次做青松茶园纪录片时拍好的同场景口播备选，直接复用。";
+  const ctxLegacyB1 = seedUserTurn(app, "alice", convNow.id, legacyTurn1, clock(), { reviewContextWorkId: workNow });
+  const rA = importLibraryAssetLocally(db, blobs, clock, ctxLegacyB1, { ref: legacyA.ref, workId: workNow });
+  const rB = importLibraryAssetLocally(db, blobs, clock, ctxLegacyB1, { ref: legacyB.ref, workId: workNow });
+  assert.equal(rA.imported, true);
+  assert.equal(rB.imported, true);
+
+  // 二轮回指在唯一无 workId 源会话内同样放行
+  const convNow2 = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "当前修片二轮" }).conversation;
+  const workNow2 = createWork(db, clock(), { ownerId: "alice", conversationId: convNow2.id }, "当前修片二轮").id;
+  seedCompletedExchange(
+    app, "alice", convNow2.id, legacyTurn1,
+    "1. 《茶园口播镜A》\n2. 《茶园口播镜B》",
+    clock(), { reviewContextWorkId: workNow2 },
+  );
+  const ctxLegacyB2 = seedUserTurn(app, "alice", convNow2.id, "你刚找到的这两条口播都可以直接取用比对。", clock(), { reviewContextWorkId: workNow2 });
+  const rA2 = importLibraryAssetLocally(db, blobs, clock, ctxLegacyB2, { ref: legacyA.ref, workId: workNow2 });
+  const rB2 = importLibraryAssetLocally(db, blobs, clock, ctxLegacyB2, { ref: legacyB.ref, workId: workNow2 });
+  assert.equal(rA2.imported, true);
+  assert.equal(rB2.imported, true);
+
+  // 2) 新增第二个无 workId 旧会话同样匹配“青松茶园纪录片” -> 必须报跨来源歧义拒绝，绝不跨源会话合并！
+  const convLegacy2 = app.service.createConversation("alice", {
+    commandId: nextId("cmd"),
+    title: "青松安吉茶园纪录片｜补拍原片",
+  }).conversation;
+  const legacyOther = seedLegacyNullWorkVideo(convLegacy2.id, "安吉茶园口播", "2026-12-15T10:00:00.000Z");
+  const ctxLegacyAmbig = seedUserTurn(app, "alice", convNow.id, legacyTurn1, clock(), { reviewContextWorkId: workNow });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxLegacyAmbig, { ref: legacyOther.ref, workId: workNow }),
+    /命中多件不同来源作品.*跨作品歧义/,
+  );
+
+  // 3) 同一旧会话存在 2 件不同作品（w1, w2）+ 1 条 workId=null 未归属旧片：严禁把未归属旧片并入 w1 放行！
+  const convMulti = app.service.createConversation("alice", {
+    commandId: nextId("cmd"),
+    title: "红枫工作室历史会话",
+  }).conversation;
+  const w1 = createWork(db, clock(), { ownerId: "alice", conversationId: convMulti.id }, "银杏京都秋景导览片").id;
+  createWork(db, clock(), { ownerId: "alice", conversationId: convMulti.id }, "冬日温泉vlog").id;
+  seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convMulti.id, workId: w1,
+    runTitle: "银杏秋景镜1",
+    artifactTitle: "银杏京都秋景导览片 · 片段 1",
+    promptText: "银杏镜1",
+    createdAt: "2026-12-15T11:00:00.000Z",
+  });
+  const unassignedClip = seedLegacyNullWorkVideo(convMulti.id, "银杏京都秋景导览片 · 未归属旧镜", "2026-12-15T11:05:00.000Z");
+  const ctxMultiUnassigned = seedUserTurn(
+    app, "alice", convNow.id,
+    "请对照前后出镜，优先在作品库里找我们上次做银杏秋景导览时拍好的同场景口播备选，直接复用。",
+    clock(),
+    { reviewContextWorkId: workNow },
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxMultiUnassigned, { ref: unassignedClip.ref, workId: workNow }),
+    /命中多件不同来源作品|不属于本轮用户点名锁定/,
+  );
+});
+
+test("多同名导览作品按明确「口播」体裁唯一收窄：展厅空镜/混剪成片不干扰口播锁源，5条口播全过且严拦他作/同作空镜与私密随拍及双口播源歧义", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-lib-narrow-oral-"));
+  let ts = Date.parse("2026-12-16T14:00:00.000Z");
+  const clock = () => { ts += 1000; return new Date(ts).toISOString(); };
+  const app = await assembleOfflineAgent({ dataDir: dir, uiOrigin: ORIGIN, clock, media: { autoStart: false, delayMs: 0 } });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const db = app.database;
+  const blobs = app.production!.blobs;
+
+  // 同一主题“青禾生态茶园导览”下存在 3 个同名导览项目：展厅空镜项目、混剪成片项目、明确标题含口播原片的项目
+  const convEmpty = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "青禾生态茶园导览｜展厅空镜" }).conversation;
+  const workEmpty = createWork(db, clock(), { ownerId: "alice", conversationId: convEmpty.id }, "青禾生态茶园导览｜展厅空镜").id;
+  const emptyShot1 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convEmpty.id, workId: workEmpty,
+    runTitle: "青禾生态茶园导览｜展厅空镜",
+    artifactTitle: "茶园展厅入口空镜",
+    promptText: "茶园展厅无人空镜",
+    createdAt: "2026-12-15T09:00:00.000Z",
+  });
+
+  const convMontage = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "青禾生态茶园导览｜混剪成片" }).conversation;
+  const workMontage = createWork(db, clock(), { ownerId: "alice", conversationId: convMontage.id }, "青禾生态茶园导览｜混剪成片").id;
+  const montageClip = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convMontage.id, workId: workMontage,
+    runTitle: "青禾生态茶园导览｜90秒混剪成片",
+    artifactTitle: "青禾生态茶园导览｜90秒混剪成片",
+    promptText: "导览混剪成片",
+    createdAt: "2026-12-15T09:10:00.000Z",
+  });
+
+  const convOral = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "青禾生态茶园导览｜独立口播原片" }).conversation;
+  const workOral = createWork(db, clock(), { ownerId: "alice", conversationId: convOral.id }, "青禾生态茶园导览｜独立口播原片").id;
+  const oralClips = ["A", "B", "C", "D", "E"].map((code, idx) =>
+    seedWorkMediaClip(app, {
+      ownerId: "alice", conversationId: convOral.id, workId: workOral,
+      runTitle: `青禾生态茶园导览｜镜号${code}独立口播原片`,
+      artifactTitle: `镜号${code}｜15秒独立口播原片`,
+      promptText: `茶园现场口播镜号${code}`,
+      createdAt: `2026-12-15T10:0${idx}:00.000Z`,
+    }),
+  );
+  // 同口播作品内额外放一条非口播空镜与一条无关私密视频
+  const oralWorkBroll = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convOral.id, workId: workOral,
+    runTitle: "茶园展厅过道空镜",
+    artifactTitle: "茶园展厅过道空镜",
+    promptText: "过道空镜",
+    createdAt: "2026-12-15T10:15:00.000Z",
+  });
+  const oralWorkPrivate = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convOral.id, workId: workOral,
+    runTitle: "内部团建记录",
+    artifactTitle: "内部团建聚餐随拍",
+    promptText: "团建聚餐",
+    createdAt: "2026-12-15T10:20:00.000Z",
+  });
+
+  const convNow = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "当前返修" }).conversation;
+  const workNow = createWork(db, clock(), { ownerId: "alice", conversationId: convNow.id }, "当前返修").id;
+
+  // 1) 首轮 B1：用户指定“青禾生态茶园导览之前拍好的同场景口播备选”，即便模型传入短项目词 + 中性 mediaKind=video，口播约束不被冲掉
+  const turn1Prompt =
+    "请对照前后出镜，优先在作品库里找青禾生态茶园导览之前拍好的同场景口播备选，直接复用。保留原配音和字幕，不要重新生成素材。";
+  const ctxB1 = seedUserTurn(app, "alice", convNow.id, turn1Prompt, clock(), { reviewContextWorkId: workNow });
+  for (const clip of oralClips) {
+    const res = importLibraryAssetLocally(db, blobs, clock, ctxB1, {
+      ref: clip.ref,
+      query: "青禾生态茶园导览",
+      mediaKind: "video",
+      workId: workNow,
+    });
+    assert.equal(res.imported, true, `首轮收窄后 5 条口播原片 ${clip.artifactId} 均应放行`);
+    assert.equal(res.blobId, clip.latestBlobId);
+  }
+  // 其他同名项目的空镜 / 混剪成片 -> 跨作品拒绝
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxB1, { ref: emptyShot1.ref, mediaKind: "video", workId: workNow }),
+    /不属于本轮用户点名锁定的同一来源作品/,
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxB1, { ref: montageClip.ref, mediaKind: "video", workId: workNow }),
+    /不属于本轮用户点名锁定的同一来源作品/,
+  );
+  // 同一口播作品内的空镜 / 无关私密随拍 -> 仍严格拒绝
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxB1, { ref: oralWorkBroll.ref, mediaKind: "video", workId: workNow }),
+    /与本轮明确指定的「口播」内容范围冲突/,
+  );
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxB1, { ref: oralWorkPrivate.ref, mediaKind: "video", workId: workNow }),
+    /未体现本轮明确指定的「口播」范围/,
+  );
+
+  // 2) 二轮 B2：同样在 3 个同名导览项目并存下，上轮检索口播备选并列出 5 条，二轮“刚找到的5条都可以取用”全部放行
+  const convB2 = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "多同名项目二轮5条" }).conversation;
+  const workB2 = createWork(db, clock(), { ownerId: "alice", conversationId: convB2.id }, "当前返修二轮").id;
+  seedCompletedExchange(
+    app, "alice", convB2.id,
+    "先帮我在作品库里找青禾生态茶园导览之前拍好的同场景口播备选，列出来给我看看？",
+    "在「青禾生态茶园导览｜独立口播原片」下找到 5 条：\n"
+    + "1. 《镜号A｜15秒独立口播原片》\n"
+    + "2. 《镜号B｜15秒独立口播原片》\n"
+    + "3. 《镜号C｜15秒独立口播原片》\n"
+    + "4. 《镜号D｜15秒独立口播原片》\n"
+    + "5. 《镜号E｜15秒独立口播原片》",
+    clock(), { reviewContextWorkId: workB2 },
+  );
+  const ctxB2 = seedUserTurn(app, "alice", convB2.id, "刚找到的5条都可以取用，按刚才的要求比对修好发我。", clock(), { reviewContextWorkId: workB2 });
+  for (const clip of oralClips) {
+    const res = importLibraryAssetLocally(db, blobs, clock, ctxB2, { ref: clip.ref, workId: workB2 });
+    assert.equal(res.imported, true);
+  }
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxB2, { ref: emptyShot1.ref, workId: workB2 }),
+    /不在上一轮助手确切列出的 5 条同源候选集合内/,
+  );
+
+  // 3) 多口播源歧义保护：再加第二件同主题且同样含“口播”的独立作品 -> 必须重新报跨作品歧义，绝不猜测
+  const convOral2 = app.service.createConversation("alice", { commandId: nextId("cmd"), title: "青禾生态茶园导览｜二期独立口播原片" }).conversation;
+  const workOral2 = createWork(db, clock(), { ownerId: "alice", conversationId: convOral2.id }, "青禾生态茶园导览｜二期独立口播原片").id;
+  const oralClip2 = seedWorkMediaClip(app, {
+    ownerId: "alice", conversationId: convOral2.id, workId: workOral2,
+    runTitle: "青禾生态茶园导览｜二期口播",
+    artifactTitle: "二期镜号F｜15秒独立口播原片",
+    promptText: "二期茶园口播",
+    createdAt: "2026-12-15T11:00:00.000Z",
+  });
+  const ctxDualOralAmbig = seedUserTurn(app, "alice", convNow.id, turn1Prompt, clock(), { reviewContextWorkId: workNow });
+  assert.throws(
+    () => importLibraryAssetLocally(db, blobs, clock, ctxDualOralAmbig, { ref: oralClip2.ref, workId: workNow }),
+    /命中多件不同来源作品（共 2 处），存在跨作品歧义/,
+  );
 });

@@ -109,7 +109,7 @@ export interface LocalRenderOptions {
   workRoot: string;
   ffmpegPath?: string;
   ffprobePath?: string;
-  /** 单次拼接的最长执行时间；超时终止并记 failed 收据。 */
+  /** 显式单次执行硬超时（毫秒）；省略时 Frame 本地 FFmpeg 仅在持续无真实进展时超时（默认 10 分钟），隔离代码工程仍沿用默认 10 分钟上限。 */
   timeoutMs?: number;
   /** 可选覆盖 FFmpeg 滤镜与编码线程数（1..16）；省略时读取 FRAME_FFMPEG_THREADS 或默认 2。 */
   ffmpegThreads?: number;
@@ -119,6 +119,217 @@ interface TrackedChild { child: ChildProcess; done: Promise<void>; markCancelled
 
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const run = promisify(execFile);
+
+export interface FfmpegProgressSnapshot {
+  bestFrame: number;
+  bestOutTimeUs: number;
+}
+
+/** 解析 FFmpeg -progress 输出中的 out_time_us / out_time_ms / out_time（统一转为非负微秒）。 */
+export function parseFfmpegOutTimeUs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "N/A") return null;
+  if (/^\d+$/.test(trimmed)) {
+    const us = Number(trimmed);
+    return Number.isSafeInteger(us) ? us : null;
+  }
+  const hms = /^(\d+):([0-5]\d):([0-5]\d)(?:\.(\d+))?$/.exec(trimmed);
+  if (!hms) return null;
+  const hours = Number(hms[1]);
+  const minutes = Number(hms[2]);
+  const seconds = Number(hms[3]);
+  const frac = (hms[4] ?? "").slice(0, 6).padEnd(6, "0");
+  const us = (hours * 3600 + minutes * 60 + seconds) * 1_000_000 + Number(frac);
+  return Number.isSafeInteger(us) ? us : null;
+}
+
+/**
+ * 追踪 FFmpeg -progress pipe:1 的真实前向进展：
+ * 仅当 frame 或 out_time 严格向前增长（且 > 0）时判定为有效进展；重复心跳、0 值、N/A 或 progress=continue 均不续命。
+ */
+export class FfmpegProgressTracker {
+  private bestFrame = 0;
+  private bestOutTimeUs = 0;
+  private pending = "";
+
+  feed(chunk: string): boolean {
+    this.pending += chunk;
+    if (this.pending.length > 8192 && !this.pending.includes("\n") && !this.pending.includes("\r")) {
+      this.pending = this.pending.slice(-1024);
+      return false;
+    }
+    const lines = this.pending.split(/\r?\n/);
+    this.pending = lines.pop() ?? "";
+    let advanced = false;
+    for (const line of lines) {
+      if (this.consumeLine(line)) advanced = true;
+    }
+    return advanced;
+  }
+
+  private consumeLine(line: string): boolean {
+    const eq = line.indexOf("=");
+    if (eq <= 0) return false;
+    const key = line.slice(0, eq).trim();
+    const value = line.slice(eq + 1).trim();
+    if (key === "frame") {
+      if (!/^\d+$/.test(value)) return false;
+      const frame = Number(value);
+      if (Number.isSafeInteger(frame) && frame > this.bestFrame) {
+        this.bestFrame = frame;
+        return true;
+      }
+      return false;
+    }
+    if (key === "out_time_us" || key === "out_time_ms" || key === "out_time") {
+      const us = parseFfmpegOutTimeUs(value);
+      if (us !== null && us > this.bestOutTimeUs) {
+        this.bestOutTimeUs = us;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  snapshot(): FfmpegProgressSnapshot {
+    return { bestFrame: this.bestFrame, bestOutTimeUs: this.bestOutTimeUs };
+  }
+}
+
+export async function runMonitoredFfmpeg(
+  command: string,
+  args: string[],
+  options: {
+    cwd?: string;
+    signal?: AbortSignal;
+    /** 显式总耗时上限（毫秒）；设置时保留硬总超时语义，不启用无限总时长。 */
+    hardTimeoutMs?: number;
+    /** 默认停滞超时门槛（毫秒）；仅在未设 hardTimeoutMs 时生效，有真实 frame/out_time 推进即重置。 */
+    stallTimeoutMs?: number;
+    onSpawn?: (tracked: TrackedChild) => void;
+  } = {},
+): Promise<{ kind: "completed" } | { kind: "failed" | "terminated"; detail?: string }> {
+  const argv = args.includes("-progress") ? args : ["-nostats", "-progress", "pipe:1", ...args];
+  const child = spawn(command, argv, { cwd: options.cwd, stdio: ["ignore", "pipe", "pipe"] });
+  let cancelledByCaller = false;
+  let timedOutKind: "hard" | "stall" | null = null;
+  let stopKillTimer: NodeJS.Timeout | undefined;
+  let watchdogTimer: NodeJS.Timeout | undefined;
+  const tracker = new FfmpegProgressTracker();
+
+  const clearWatchdog = () => {
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = undefined;
+    }
+  };
+
+  const markCancelled = () => {
+    cancelledByCaller = true;
+    clearWatchdog();
+  };
+
+  const stop = () => {
+    markCancelled();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    if (!stopKillTimer) {
+      stopKillTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }, 5_000);
+      stopKillTimer.unref();
+    }
+  };
+
+  const hardTimeoutMs = options.hardTimeoutMs;
+  const stallTimeoutMs = hardTimeoutMs === undefined ? (options.stallTimeoutMs ?? DEFAULT_TIMEOUT_MS) : undefined;
+
+  const armWatchdog = (kind: "hard" | "stall", delayMs: number) => {
+    clearWatchdog();
+    if (cancelledByCaller) return;
+    // 检查真实退出态而非 child.killed（发送 SIGTERM 后 child.killed 即为 true，会导致超时 SIGKILL 失效）。
+    watchdogTimer = setTimeout(() => {
+      if (cancelledByCaller) return;
+      if (child.exitCode === null && child.signalCode === null) {
+        timedOutKind = kind;
+        child.kill("SIGKILL");
+      }
+    }, delayMs);
+  };
+
+  if (hardTimeoutMs !== undefined) {
+    armWatchdog("hard", hardTimeoutMs);
+  } else if (stallTimeoutMs !== undefined) {
+    armWatchdog("stall", stallTimeoutMs);
+  }
+
+  options.signal?.addEventListener("abort", stop, { once: true });
+  let stderr = "";
+  let spawnError: Error | null = null;
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (tracker.feed(chunk.toString("utf8")) && stallTimeoutMs !== undefined && !cancelledByCaller && !timedOutKind) {
+      armWatchdog("stall", stallTimeoutMs);
+    }
+  });
+  child.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 8192) stderr += chunk.toString("utf8"); });
+  const done = new Promise<void>(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    child.once("exit", finish);
+    child.once("error", error => {
+      spawnError = error;
+      finish();
+    });
+  });
+  options.onSpawn?.({ child, done, markCancelled });
+  if (options.signal?.aborted) stop();
+
+  try {
+    await done;
+  } finally {
+    clearWatchdog();
+    if (stopKillTimer) clearTimeout(stopKillTimer);
+    options.signal?.removeEventListener("abort", stop);
+  }
+
+  if (spawnError) {
+    const err = spawnError as NodeJS.ErrnoException;
+    return { kind: "failed", detail: `本地渲染进程启动失败（${err.code ?? "SPAWN_ERROR"}）：${err.message}` };
+  }
+  const exitCode = child.exitCode;
+  const exitSignal = child.signalCode;
+  if (exitCode === 0) return { kind: "completed" };
+  // 用户主动取消（含 SIGTERM 或升级 SIGKILL）记 terminated；单纯超时 SIGKILL 归为 failed。
+  const terminated = !timedOutKind && (cancelledByCaller || exitSignal === "SIGTERM");
+  if (!terminated && timedOutKind === "stall") {
+    const snap = tracker.snapshot();
+    const waitLabel = stallTimeoutMs !== undefined && stallTimeoutMs >= 1000
+      ? `${Math.round(stallTimeoutMs / 1000)} 秒`
+      : `${stallTimeoutMs ?? DEFAULT_TIMEOUT_MS}ms`;
+    return {
+      kind: "failed",
+      detail: `本地渲染持续 ${waitLabel}无真实进展（末次 frame=${snap.bestFrame}，out_time=${(snap.bestOutTimeUs / 1_000_000).toFixed(2)}s），已终止渲染进程。`,
+    };
+  }
+  if (!terminated && timedOutKind === "hard") {
+    const limitLabel = hardTimeoutMs !== undefined && hardTimeoutMs >= 1000
+      ? `${Math.round(hardTimeoutMs / 1000)} 秒`
+      : `${hardTimeoutMs ?? DEFAULT_TIMEOUT_MS}ms`;
+    return {
+      kind: "failed",
+      detail: `本地渲染超过显式超时上限（${limitLabel}），已终止渲染进程。`,
+    };
+  }
+  if (!terminated && stderr.includes("No such filter: 'ass'")) {
+    return { kind: "failed", detail: "当前服务不支持烧录字幕。可改选软字幕后重新确认，或请管理员启用 FFmpeg 的 libass 支持。" };
+  }
+  const detail = `本地渲染进程退出异常（exit=${exitCode ?? "null"} signal=${exitSignal ?? "null"}）：${stderr.trim().slice(0, 400) || "无 stderr 输出"}。`;
+  return { kind: terminated ? "terminated" : "failed", detail };
+}
 
 // code_project 成品的确定性文件名；执行、恢复与收据补齐共用同一映射。
 function codeProjectOutputFile(parameters: CodeProjectParameters): string {
@@ -1214,63 +1425,20 @@ export class LocalRenderPort implements MediaExecutionPort {
   // —— 内部 ——
 
   private async runFfmpeg(attemptId: string, args: string[], signal?: AbortSignal, cwd?: string): Promise<{ kind: "completed" } | { kind: "failed" | "terminated"; detail?: string }> {
-    const child = spawn(this.options.ffmpegPath ?? "ffmpeg", args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
-    let cancelledByCaller = false;
-    let stopKillTimer: NodeJS.Timeout | undefined;
-    const stop = () => {
-      cancelledByCaller = true;
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-      if (!stopKillTimer) {
-        stopKillTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-        }, 5_000);
-        stopKillTimer.unref();
-      }
-    };
-    signal?.addEventListener("abort", stop, { once: true });
-    let stderr = "";
-    let spawnError: Error | null = null;
-    child.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 8192) stderr += chunk.toString("utf8"); });
-    const done = new Promise<void>(resolve => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      child.once("exit", finish);
-      child.once("error", error => {
-        spawnError = error;
-        finish();
-      });
-    });
-    this.tracked.set(attemptId, { child, done, markCancelled: () => { cancelledByCaller = true; } });
-    // 检查真实退出态而非 child.killed（发送 SIGTERM 后 child.killed 即为 true，会导致超时 SIGKILL 失效）。
-    const timeout = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    }, this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     try {
-      await done;
+      return await runMonitoredFfmpeg(this.options.ffmpegPath ?? "ffmpeg", args, {
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(signal ? { signal } : {}),
+        ...(this.options.timeoutMs !== undefined
+          ? { hardTimeoutMs: this.options.timeoutMs }
+          : { stallTimeoutMs: DEFAULT_TIMEOUT_MS }),
+        onSpawn: tracked => {
+          this.tracked.set(attemptId, tracked);
+        },
+      });
     } finally {
-      clearTimeout(timeout);
-      if (stopKillTimer) clearTimeout(stopKillTimer);
-      signal?.removeEventListener("abort", stop);
       this.tracked.delete(attemptId);
     }
-    if (spawnError) {
-      const err = spawnError as NodeJS.ErrnoException;
-      return { kind: "failed", detail: `本地渲染进程启动失败（${err.code ?? "SPAWN_ERROR"}）：${err.message}` };
-    }
-    const exitCode = child.exitCode;
-    const exitSignal = child.signalCode;
-    if (exitCode === 0) return { kind: "completed" };
-    // 用户主动取消（含 SIGTERM 或升级 SIGKILL）记 terminated；单纯超时 SIGKILL 归为 failed。
-    const terminated = cancelledByCaller || exitSignal === "SIGTERM";
-    if (!terminated && stderr.includes("No such filter: 'ass'")) {
-      return { kind: "failed", detail: "当前服务不支持烧录字幕。可改选软字幕后重新确认，或请管理员启用 FFmpeg 的 libass 支持。" };
-    }
-    const detail = `本地渲染进程退出异常（exit=${exitCode ?? "null"} signal=${exitSignal ?? "null"}）：${stderr.trim().slice(0, 400) || "无 stderr 输出"}。`;
-    return { kind: terminated ? "terminated" : "failed", detail };
   }
 
   // 失败/取消的确定性观测：同一 attempt 反复查询得到同一条观测（observedAt 取运行创建时间）。

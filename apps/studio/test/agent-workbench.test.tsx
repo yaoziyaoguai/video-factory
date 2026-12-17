@@ -1,7 +1,7 @@
 import { ConversationCache, RevisionCache } from "../src/client/agent/reading-cache.js";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { agentApi, AgentApiError } from "../src/client/agent/api.js";
@@ -5311,5 +5311,256 @@ describe("SSE 断流有界慢试与业务快照完整重连", () => {
       expect(snapshotCount(calls, convB.id)).toBe(bBeforeUnmount);
       expect(FakeEventSource.instances).toHaveLength(streamsBeforeUnmount);
     } finally { vi.useRealTimers(); env.restore(); }
+  });
+});
+
+describe("设置页往返保原会话与供应商余额不足跨供应商切换", () => {
+  function LocationProbe() {
+    const location = useLocation();
+    return <output data-testid="router-location">{location.pathname}{location.search}</output>;
+  }
+
+  function renderTrackedAt(path: string) {
+    return render(
+      <MemoryRouter initialEntries={[path]}>
+        <LocationProbe />
+        <Routes>
+          <Route path="/agent" element={<AgentWorkbench />} />
+          <Route path="/agent/:conversationId" element={<AgentWorkbench />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+  }
+
+  it("从 /agent 新建上传跳 /agent/:id 后，点失败条「切换文本模型」及其他设置页再返回，精准留在原会话并保留已上传与草稿", async () => {
+    const created = conversationFixture("conv-upload-stay", "上传后新会话", 1);
+    const snap = snapshotFixture(created, {
+      messages: [
+        messageFixture({ id: "msg-stay-u1", requestId: "req-stay-fail", role: "user", text: "帮我审一下这段素材", state: "failed" }),
+        messageFixture({
+          id: "ntc-stay-fail",
+          requestId: "req-stay-fail",
+          role: "system_notice",
+          kind: "notice",
+          text: "本回合执行失败（当前文本模型供应商余额不足 HTTP 429），已提交的内容保持不变；请切换其他供应商文本模型。",
+        }),
+      ],
+    });
+    const calls = installWorkbenchRoutes({
+      conversations: [],
+      snapshots: { [created.id]: snap },
+      onCreate: () => ({ status: 201, body: created }),
+    });
+    vi.spyOn(agentApi, "uploadFile").mockResolvedValue({
+      conversation: { ...created, revision: 2 },
+      attachment: {
+        source: { artifactId: "art-stay-up1", revisionId: "rev-stay-up1" },
+        blobId: "blob-stay-up1",
+        mimeType: "image/png",
+        durationMs: null,
+        facts: {
+          fileName: "stay-ref.png",
+          sizeBytes: 128,
+          rights: "owned_or_licensed",
+          width: 256,
+          height: 144,
+        },
+      },
+    });
+
+    renderTrackedAt("/agent");
+    expect(screen.getByTestId("router-location")).toHaveTextContent("/agent");
+    const composer = await screen.findByRole("textbox", { name: "消息输入" });
+    await userEvent.type(composer, "保留中的草稿内容");
+
+    // 1) 在 /agent 发起上传并确认，路由跳至 /agent/conv-upload-stay，且加载该会话失败通知
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][aria-label="选择本地素材"]')!;
+    await userEvent.upload(fileInput, new File([new Uint8Array([137, 80, 78, 71])], "stay-ref.png", { type: "image/png" }));
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+
+    await waitFor(() => expect(screen.getByTestId("router-location")).toHaveTextContent(`/agent/${created.id}`));
+    expect(await screen.findByText("stay-ref.png")).toBeVisible();
+    const switchBtn = await screen.findByRole("button", { name: "切换文本模型" });
+
+    // 2) 点击失败条「切换文本模型」（修复 openModelsSettings 陈旧空路径闭包）：必须停留在 /agent/:id?page=models
+    await userEvent.click(switchBtn);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(screen.getByTestId("router-location")).toHaveTextContent(`/agent/${created.id}?page=models`);
+    await screen.findByRole("region", { name: "模型配置" });
+
+    // 3) 点设置页「返回对话」：必须回到 /agent/:id 原会话，保留已上传附件与草稿，不落回 /agent 新对话
+    await userEvent.click(screen.getByRole("button", { name: "返回对话" }));
+    expect(screen.getByTestId("router-location")).toHaveTextContent(`/agent/${created.id}`);
+    expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("保留中的草稿内容");
+    expect(screen.getByText("stay-ref.png")).toBeVisible();
+    expect(screen.getByText("帮我审一下这段素材")).toBeVisible();
+
+    // 4) 核验其他设置页路径（左侧栏「打开免费服务」→「返回当前对话」）同样精准回到 /agent/:id
+    const nav = within(screen.getByRole("navigation", { name: "主导航" }));
+    await userEvent.click(nav.getByRole("button", { name: "打开免费服务" }));
+    expect(screen.getByTestId("router-location")).toHaveTextContent(`/agent/${created.id}?page=services`);
+    await userEvent.click(nav.getByRole("button", { name: "返回当前对话" }));
+    expect(screen.getByTestId("router-location")).toHaveTextContent(`/agent/${created.id}`);
+    expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("保留中的草稿内容");
+    expect(screen.getByText("stay-ref.png")).toBeVisible();
+    expect(calls.filter(c => c.method === "POST" && c.url.endsWith("/conversations"))).toHaveLength(1);
+  });
+
+  it("余额不足系统通知仅依据末尾「可改用『MODEL_ID』。」结合当前可用文本模型预填，不猜测历史/默认、过期不建议、非系统消息只当文本", async () => {
+    const cfgAlphaPro = {
+      binding: { providerId: "cfg-aaaa11111111111111111111", modelId: "alpha-pro", connectionId: "conn-ephemeral-1", configurationRevisionId: "cfg-aaaa11111111111111111111" },
+      name: "Alpha Pro",
+      kind: "text" as const,
+      features: [],
+      availability: "configured" as const,
+      verificationNote: "",
+      isDefault: true,
+    };
+    const cfgAlphaMini = {
+      binding: { providerId: "cfg-aaaa22222222222222222222", modelId: "alpha-mini", connectionId: "conn-ephemeral-2", configurationRevisionId: "cfg-aaaa22222222222222222222" },
+      name: "Alpha Mini",
+      kind: "text" as const,
+      features: [],
+      availability: "configured" as const,
+      verificationNote: "",
+      isDefault: false,
+    };
+    const cfgBetaFlash = {
+      binding: { providerId: "cfg-bbbb11111111111111111111", modelId: "beta-flash", connectionId: "conn-ephemeral-3", configurationRevisionId: "cfg-bbbb11111111111111111111" },
+      name: "Beta Flash",
+      kind: "text" as const,
+      features: [],
+      availability: "configured" as const,
+      verificationNote: "",
+      isDefault: false,
+    };
+    const cfgBetaUnavailable = {
+      ...cfgBetaFlash,
+      binding: { ...cfgBetaFlash.binding, modelId: "retired-beta" },
+      name: "Retired Beta",
+      availability: "unavailable" as const,
+    };
+
+    const noticeWithRec = "本回合执行失败（当前文本模型供应商余额不足 HTTP 429），已提交的内容保持不变。可改用「beta-flash」。";
+    const noticeWithoutRec = "本回合执行失败（当前文本模型供应商余额不足 HTTP 429），已提交的内容保持不变；请切换其他供应商文本模型。";
+
+    // 1) 真实余额不足 system_notice 末尾含「可改用「beta-flash」。」且当前唯一可用 -> 展示预填按钮、不发管理员连接查询、不自动发送、保留原草稿、隐藏「重试本轮」
+    const convRec = conversationFixture("conv-quota-rec", "余额不足带系统推荐", 1);
+    const snapRec = snapshotFixture(convRec, {
+      messages: [
+        messageFixture({ id: "msg-qr-u1", requestId: "req-qr-1", role: "user", text: "帮我继续改这段镜头", state: "failed" }),
+        messageFixture({ id: "ntc-qr-1", requestId: "req-qr-1", role: "system_notice", kind: "notice", text: noticeWithRec }),
+      ],
+    });
+    const callsRec = installWorkbenchRoutes({
+      conversations: [convRec],
+      snapshots: { [convRec.id]: snapRec },
+      onRequest: url => url.endsWith("/bootstrap")
+        ? { status: 200, body: { ...BOOTSTRAP, accountRole: "creator", models: [cfgAlphaPro, cfgAlphaMini, cfgBetaFlash] } }
+        : null,
+    });
+    const view1 = renderTrackedAt(`/agent/${convRec.id}`);
+    const switchBetaBtn = await screen.findByRole("button", { name: "切到 Beta Flash" });
+    expect(screen.queryByRole("button", { name: /Alpha Mini/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
+    expect(callsRec.some(c => c.url.includes("/settings/model-connections"))).toBe(false);
+
+    const composer1 = screen.getByRole("textbox", { name: "消息输入" });
+    await userEvent.type(composer1, "把第3秒换成另一个镜头");
+    await userEvent.click(switchBetaBtn);
+    expect(composer1).toHaveValue("切换到 beta-flash，请继续处理：\n把第3秒换成另一个镜头");
+    expect(callsRec.filter(c => c.method === "POST" || c.method === "PUT" || c.method === "PATCH")).toHaveLength(0);
+
+    await userEvent.clear(composer1);
+    await userEvent.click(switchBetaBtn);
+    expect(composer1).toHaveValue("切换到 beta-flash");
+    view1.unmount();
+
+    // 2) 无推荐句的余额不足通知（即使全局配置了多型号、默认已变更或有切模型历史）-> 绝不自行猜测推荐任何型号，保留「切换文本模型」入口
+    const convNoRec = conversationFixture("conv-quota-norec", "无推荐余额不足", 1);
+    const snapNoRec = snapshotFixture(convNoRec, {
+      messages: [
+        messageFixture({ id: "msg-qnr-u0", requestId: "req-qnr-0", role: "user", text: "切换到 alpha-pro", state: "completed" }),
+        messageFixture({ id: "msg-qnr-a0", requestId: "req-qnr-0", role: "assistant", text: "本对话后续将使用文本模型 alpha-pro。", state: "completed" }),
+        messageFixture({ id: "msg-qnr-u1", requestId: "req-qnr-1", role: "user", text: "继续剪片", state: "failed" }),
+        messageFixture({ id: "ntc-qnr-1", requestId: "req-qnr-1", role: "system_notice", kind: "notice", text: noticeWithoutRec }),
+      ],
+    });
+    installWorkbenchRoutes({
+      conversations: [convNoRec],
+      snapshots: { [convNoRec.id]: snapNoRec },
+      onRequest: url => url.endsWith("/bootstrap")
+        ? { status: 200, body: { ...BOOTSTRAP, models: [{ ...cfgAlphaPro, isDefault: false }, cfgAlphaMini, { ...cfgBetaFlash, isDefault: true }] } }
+        : null,
+    });
+    const view2 = renderTrackedAt(`/agent/${convNoRec.id}`);
+    expect(await screen.findByRole("button", { name: "切换文本模型" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /切到 / })).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
+    view2.unmount();
+
+    // 3) 推荐型号已停用/不在当前可用池或同名重复（歧义）-> 过期/歧义不建议
+    const convStale = conversationFixture("conv-quota-stale", "过期或同名推荐拦截", 1);
+    const snapStale = snapshotFixture(convStale, {
+      messages: [
+        messageFixture({ id: "msg-qs-u1", requestId: "req-qs-1", role: "user", text: "继续处理", state: "failed" }),
+        messageFixture({
+          id: "ntc-qs-1",
+          requestId: "req-qs-1",
+          role: "system_notice",
+          kind: "notice",
+          text: "本回合执行失败（当前文本模型供应商余额不足 HTTP 429）。可改用「retired-beta」。",
+        }),
+      ],
+    });
+    installWorkbenchRoutes({
+      conversations: [convStale],
+      snapshots: { [convStale.id]: snapStale },
+      onRequest: url => url.endsWith("/bootstrap")
+        ? { status: 200, body: { ...BOOTSTRAP, models: [cfgAlphaPro, cfgBetaUnavailable] } }
+        : null,
+    });
+    const view3 = renderTrackedAt(`/agent/${convStale.id}`);
+    expect(await screen.findByRole("button", { name: "切换文本模型" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /切到 / })).toBeNull();
+    view3.unmount();
+
+    // 同名重复（两个已配置条目共用 beta-flash）-> 不给有歧义的预填按钮
+    const cfgBetaDup = {
+      ...cfgBetaFlash,
+      binding: { ...cfgBetaFlash.binding, providerId: "cfg-bbbb22222222222222222222", connectionId: "conn-ephemeral-4", configurationRevisionId: "cfg-bbbb22222222222222222222" },
+    };
+    installWorkbenchRoutes({
+      conversations: [convRec],
+      snapshots: { [convRec.id]: snapRec },
+      onRequest: url => url.endsWith("/bootstrap")
+        ? { status: 200, body: { ...BOOTSTRAP, models: [cfgAlphaPro, cfgBetaFlash, cfgBetaDup] } }
+        : null,
+    });
+    const view4 = renderTrackedAt(`/agent/${convRec.id}`);
+    expect(await screen.findByRole("button", { name: "切换文本模型" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /切到 / })).toBeNull();
+    view4.unmount();
+
+    // 4) 非 system_notice 消息（user / assistant 正文含相同字样）-> 严格只当普通文本展示，绝不渲染切换按钮
+    const convNonSys = conversationFixture("conv-quota-nonsys", "非系统消息不误触发", 1);
+    const snapNonSys = snapshotFixture(convNonSys, {
+      messages: [
+        messageFixture({ id: "msg-qns-u1", requestId: "req-qns-1", role: "user", text: noticeWithRec, state: "completed" }),
+        messageFixture({ id: "msg-qns-a1", requestId: "req-qns-1", role: "assistant", text: noticeWithRec, state: "completed" }),
+      ],
+    });
+    installWorkbenchRoutes({
+      conversations: [convNonSys],
+      snapshots: { [convNonSys.id]: snapNonSys },
+      onRequest: url => url.endsWith("/bootstrap")
+        ? { status: 200, body: { ...BOOTSTRAP, models: [cfgAlphaPro, cfgBetaFlash] } }
+        : null,
+    });
+    const view5 = renderTrackedAt(`/agent/${convNonSys.id}`);
+    expect(await screen.findAllByText(/可改用「beta-flash」/)).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /切到 / })).toBeNull();
+    expect(screen.queryByRole("button", { name: "切换文本模型" })).toBeNull();
+    view5.unmount();
   });
 });
