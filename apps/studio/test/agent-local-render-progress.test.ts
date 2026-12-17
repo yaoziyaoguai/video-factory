@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -67,90 +67,245 @@ test("1. FfmpegProgressTracker 仅认严格递增的 frame/out_time，拒绝重�
 
 test("2. runMonitoredFfmpeg 真实子进程实测：有进展超过短门槛继续完成，重复心跳/静默停滞会停，显式硬超时与取消均保留", async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "vf-render-prog-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  type SpawnedTrack = Parameters<NonNullable<NonNullable<Parameters<typeof runMonitoredFfmpeg>[2]>["onSpawn"]>>[0];
+  const spawnedChildren = new Set<SpawnedTrack>();
+  t.after(async () => {
+    const pendingExits: Promise<void>[] = [];
+    for (const tracked of spawnedChildren) {
+      if (tracked.child.exitCode === null && tracked.child.signalCode === null) {
+        tracked.child.kill("SIGKILL");
+        pendingExits.push(tracked.done);
+      }
+    }
+    await Promise.allSettled(pendingExits);
+    await rm(dir, { recursive: true, force: true });
+  });
 
-  const writeShScript = (name: string, body: string): string => {
+  // 捕获真实 setTimeout 仅用于阶段握手等待与测试兜底超时，与受控看门狗时钟完全解耦，彻底消除 macOS 子进程冷启动竞速。
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const writeNodeScript = (name: string, body: string): string => {
     const file = path.join(dir, name);
-    writeFileSync(file, `#!/bin/sh\n${body}\n`, "utf8");
+    writeFileSync(file, `#!${process.execPath}\nsetTimeout(() => process.exit(99), 30_000);\n${body}\n`, "utf8");
     chmodSync(file, 0o755);
     return file;
   };
+  const signalGo = (file: string): void => {
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, "1", "utf8");
+    renameSync(tmp, file);
+  };
+  const waitFile = async (file: string, timeoutMs = 15_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!existsSync(file)) {
+      if (Date.now() >= deadline) {
+        assert.fail(`等待子进程就绪文件超时（${timeoutMs}ms）：${file}`);
+      }
+      await new Promise<void>(resolve => { realSetTimeout(resolve, 10); });
+    }
+  };
+  // onSpawn 回调注册在 runMonitoredFfmpeg 绑定 stdout data 监听之后，因此 waitStdout 返回时，
+  // 真实 stdout 字节已先经过 FfmpegProgressTracker.feed 与看门狗重装逻辑。
+  const createStdoutObserver = () => {
+    let buffer = "";
+    let pid: number | null = null;
+    const listeners = new Set<() => void>();
+    const onSpawn = (tracked: SpawnedTrack) => {
+      spawnedChildren.add(tracked);
+      if (typeof tracked.child.pid === "number") {
+        pid = tracked.child.pid;
+      }
+      tracked.child.stdout?.on("data", (chunk: Buffer | string) => {
+        buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        for (const fn of [...listeners]) fn();
+      });
+    };
+    const waitStdout = (pattern: RegExp, label: string, timeoutMs = 15_000): Promise<void> => {
+      if (pattern.test(buffer)) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        const timer = realSetTimeout(() => {
+          listeners.delete(check);
+          reject(new Error(`等待子进程 stdout 阶段输出超时（${timeoutMs}ms，${label}），当前累计输出：${JSON.stringify(buffer)}`));
+        }, timeoutMs);
+        const check = () => {
+          if (!pattern.test(buffer)) return;
+          realClearTimeout(timer);
+          listeners.delete(check);
+          resolve();
+        };
+        listeners.add(check);
+      });
+    };
+    return { onSpawn, waitStdout, pid: () => pid };
+  };
 
-  // A) 持续有真实 frame/out_time 推进，总时长 ~2000ms > 700ms 停滞门槛（留足 macOS 新脚本首次 execve 余量），必须顺利完成
-  // 注意使用外部 /usr/bin/printf 避免 macOS /bin/sh 在管道模式下 4KiB 块缓冲（真实 ffmpeg 每块都会 avio_flush）。
-  const advancing = writeShScript("advancing.sh", `
-    has_prog=0
-    for arg in "$@"; do
-      if [ "$arg" = "-progress" ]; then has_prog=1; fi
-    done
-    if [ "$has_prog" -ne 1 ]; then exit 2; fi
-    step=1
-    while [ "$step" -le 10 ]; do
-      us=$((step * 100000))
-      /usr/bin/printf 'frame=%s\\nout_time_us=%s\\nprogress=continue\\n' "$step" "$us"
-      step=$((step + 1))
-      sleep 0.16
-    done
-    /usr/bin/printf 'progress=end\\n'
-    exit 0
-  `);
-  const okStart = Date.now();
-  const okRes = await runMonitoredFfmpeg(advancing, ["-y", "dummy.mp4"], { stallTimeoutMs: 700 });
-  const okElapsed = Date.now() - okStart;
-  assert.equal(okRes.kind, "completed", `有持续真实进展超过短停滞门槛时应顺利完成: ${JSON.stringify(okRes)}`);
-  assert.ok(okElapsed >= 1200, `总执行时长(${okElapsed}ms)应明显超过停滞门槛 700ms 仍持续运行至完成`);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    // A) 持续有真实 frame/out_time 推进：每步推进 500ms（< 700ms 停滞门槛），累计 1500ms（> 700ms），必须顺利完成
+    const step2Go = path.join(dir, "adv-step2.go");
+    const step3Go = path.join(dir, "adv-step3.go");
+    const step4Go = path.join(dir, "adv-step4.go");
+    const advancing = writeNodeScript("advancing.cjs", `
+      const fs = require("node:fs");
+      const args = process.argv.slice(2);
+      if (!args.includes("-progress")) process.exit(2);
+      const emit = (step) => process.stdout.write("frame=" + step + "\\nout_time_us=" + (step * 100000) + "\\nprogress=continue\\n");
+      emit(1);
+      let stage = 1;
+      const gates = [null, null, ${JSON.stringify(step2Go)}, ${JSON.stringify(step3Go)}, ${JSON.stringify(step4Go)}];
+      const timer = setInterval(() => {
+        const next = stage + 1;
+        if (!fs.existsSync(gates[next])) return;
+        stage = next;
+        if (stage < 4) {
+          emit(stage);
+        } else {
+          clearInterval(timer);
+          process.stdout.write("frame=4\\nout_time_us=400000\\nprogress=end\\n");
+          process.exit(0);
+        }
+      }, 10);
+    `);
+    const advObs = createStdoutObserver();
+    const okPromise = runMonitoredFfmpeg(advancing, ["-y", "dummy.mp4"], { stallTimeoutMs: 700, onSpawn: advObs.onSpawn });
+    await advObs.waitStdout(/frame=1\nout_time_us=100000\nprogress=continue\n/, "advancing step 1");
+    const advPid = advObs.pid();
+    assert.ok(advPid !== null && isPidAlive(advPid), "阶段 1 真实子进程应存活");
+    let simulatedElapsedMs = 0;
+    t.mock.timers.tick(500);
+    simulatedElapsedMs += 500;
+    assert.equal(isPidAlive(advPid), true, "阶段 1 推进 500ms（< 700ms）后子进程必须仍存活");
+    signalGo(step2Go);
+    await advObs.waitStdout(/frame=2\nout_time_us=200000\nprogress=continue\n/, "advancing step 2");
+    t.mock.timers.tick(500);
+    simulatedElapsedMs += 500;
+    assert.equal(isPidAlive(advPid), true, "阶段 2 累计 1000ms（> 700ms）因真实进展重置看门狗后仍须存活");
+    signalGo(step3Go);
+    await advObs.waitStdout(/frame=3\nout_time_us=300000\nprogress=continue\n/, "advancing step 3");
+    t.mock.timers.tick(500);
+    simulatedElapsedMs += 500;
+    assert.equal(isPidAlive(advPid), true, "阶段 3 累计 1500ms（> 700ms）因真实进展重置看门狗后仍须存活");
+    signalGo(step4Go);
+    const okRes = await okPromise;
+    assert.equal(okRes.kind, "completed", `有持续真实进展超过短停滞门槛时应顺利完成: ${JSON.stringify(okRes)}`);
+    assert.ok(simulatedElapsedMs >= 1200, `模拟执行时长(${simulatedElapsedMs}ms)应明显超过停滞门槛 700ms 仍持续运行至完成`);
+    assert.equal(isPidAlive(advPid), false, "完成后的子进程必须已退出");
 
-  // B) 重复心跳伪进展：每隔 60ms 重复输出相同的 frame=1 / out_time_us=100000 / progress=continue，必须在 ~700ms 被停滞超时杀死
-  const fakeHeartbeatPidFile = path.join(dir, "fake.pid");
-  const fakeHeartbeat = writeShScript("fake-heartbeat.sh", `
-    /usr/bin/printf '%s' "$$" > ${JSON.stringify(fakeHeartbeatPidFile)}
-    /usr/bin/printf 'frame=1\\nout_time_us=100000\\nprogress=continue\\n'
-    bytes=1000
-    while true; do
-      bytes=$((bytes + 500))
-      /usr/bin/printf 'frame=1\\nout_time_us=100000\\nout_time_ms=100000\\nout_time=00:00:00.100000\\ntotal_size=%s\\nfps=24.0\\nprogress=continue\\n' "$bytes"
-      sleep 0.06
-    done
-  `);
-  const fakeStart = Date.now();
-  const fakeRes = await runMonitoredFfmpeg(fakeHeartbeat, ["-y", "dummy.mp4"], { stallTimeoutMs: 700 });
-  const fakeElapsed = Date.now() - fakeStart;
-  assert.equal(fakeRes.kind, "failed", "重复心跳停滞应记 failed");
-  assert.match(fakeRes.detail ?? "", /无真实进展.*frame=1.*out_time=0\.10s/);
-  assert.ok(fakeElapsed < 3500, `重复心跳停滞应按门槛及时终止，实际耗时 ${fakeElapsed}ms`);
-  assert.equal(isPidAlive(Number(readFileSync(fakeHeartbeatPidFile, "utf8"))), false, "停滞子进程必须已彻底终止");
+    // B) 重复心跳伪进展：先后收到两条仅增长 total_size、但 frame=1 / out_time_us=100000 不变的心跳，
+    //    在 650ms 仍存活，到达 700ms 停滞门槛时必须被 SIGKILL（证明伪心跳未重置看门狗）
+    const hb1Go = path.join(dir, "hb1.go");
+    const hb2Go = path.join(dir, "hb2.go");
+    const fakeHeartbeat = writeNodeScript("fake-heartbeat.cjs", `
+      const fs = require("node:fs");
+      process.stdout.write("frame=1\\nout_time_us=100000\\nprogress=continue\\n");
+      let sent1 = false;
+      let sent2 = false;
+      setInterval(() => {
+        if (!sent1 && fs.existsSync(${JSON.stringify(hb1Go)})) {
+          sent1 = true;
+          process.stdout.write("frame=1\\nout_time_us=100000\\nout_time_ms=100000\\nout_time=00:00:00.100000\\ntotal_size=1500\\nfps=24.0\\nprogress=continue\\n");
+        }
+        if (!sent2 && fs.existsSync(${JSON.stringify(hb2Go)})) {
+          sent2 = true;
+          process.stdout.write("frame=1\\nout_time_us=100000\\nout_time_ms=100000\\nout_time=00:00:00.100000\\ntotal_size=2000\\nfps=24.0\\nprogress=continue\\n");
+        }
+      }, 10);
+    `);
+    const fakeObs = createStdoutObserver();
+    const fakePromise = runMonitoredFfmpeg(fakeHeartbeat, ["-y", "dummy.mp4"], { stallTimeoutMs: 700, onSpawn: fakeObs.onSpawn });
+    await fakeObs.waitStdout(/frame=1\nout_time_us=100000\nprogress=continue\n/, "fake-heartbeat initial progress");
+    const fakePid = fakeObs.pid();
+    assert.ok(fakePid !== null && isPidAlive(fakePid));
+    t.mock.timers.tick(350);
+    signalGo(hb1Go);
+    await fakeObs.waitStdout(/total_size=1500\nfps=24\.0\nprogress=continue\n/, "fake-heartbeat duplicate #1");
+    t.mock.timers.tick(300);
+    assert.equal(isPidAlive(fakePid), true, "到达 650ms（< 700ms）时不应提前终止");
+    signalGo(hb2Go);
+    await fakeObs.waitStdout(/total_size=2000\nfps=24\.0\nprogress=continue\n/, "fake-heartbeat duplicate #2");
+    t.mock.timers.tick(50);
+    const fakeRes = await fakePromise;
+    assert.equal(fakeRes.kind, "failed", "重复心跳停滞应记 failed");
+    assert.match(fakeRes.detail ?? "", /无真实进展.*frame=1.*out_time=0\.10s/);
+    assert.equal(isPidAlive(fakePid), false, "停滞子进程必须已彻底终止");
 
-  // C) 静默挂死：无任何输出，必须在停滞门槛内被终止
-  const silentHang = writeShScript("silent-hang.sh", `while true; do sleep 1; done`);
-  const silentRes = await runMonitoredFfmpeg(silentHang, ["-y", "dummy.mp4"], { stallTimeoutMs: 500 });
-  assert.equal(silentRes.kind, "failed");
-  assert.match(silentRes.detail ?? "", /无真实进展.*frame=0/);
+    // C) 静默挂死：无任何 stdout 输出，499ms 仍存活，到达 500ms 停滞门槛必须被终止
+    const silentReady = path.join(dir, "silent.ready");
+    const silentHang = writeNodeScript("silent-hang.cjs", `
+      const fs = require("node:fs");
+      const tmp = ${JSON.stringify(`${silentReady}.tmp`)};
+      fs.writeFileSync(tmp, String(process.pid), "utf8");
+      fs.renameSync(tmp, ${JSON.stringify(silentReady)});
+      setInterval(() => {}, 1000);
+    `);
+    const silentObs = createStdoutObserver();
+    const silentPromise = runMonitoredFfmpeg(silentHang, ["-y", "dummy.mp4"], { stallTimeoutMs: 500, onSpawn: silentObs.onSpawn });
+    await waitFile(silentReady);
+    const silentPid = Number(readFileSync(silentReady, "utf8"));
+    assert.equal(isPidAlive(silentPid), true);
+    t.mock.timers.tick(499);
+    assert.equal(isPidAlive(silentPid), true, "静默挂死在 499ms（< 500ms）不应提前终止");
+    t.mock.timers.tick(1);
+    const silentRes = await silentPromise;
+    assert.equal(silentRes.kind, "failed");
+    assert.match(silentRes.detail ?? "", /无真实进展.*frame=0/);
+    assert.equal(isPidAlive(silentPid), false, "静默停滞子进程必须已彻底终止");
 
-  // D) 显式 hardTimeoutMs 保留：即使持续真实增长，到达显式硬上限仍必须终止
-  const hardAdvancing = writeShScript("hard-advancing.sh", `
-    step=1
-    while true; do
-      us=$((step * 100000))
-      /usr/bin/printf 'frame=%s\\nout_time_us=%s\\nprogress=continue\\n' "$step" "$us"
-      step=$((step + 1))
-      sleep 0.08
-    done
-  `);
-  const hardRes = await runMonitoredFfmpeg(hardAdvancing, ["-y", "dummy.mp4"], { hardTimeoutMs: 650 });
-  assert.equal(hardRes.kind, "failed", "显式 hardTimeoutMs 必须保持总时长硬上限");
-  assert.match(hardRes.detail ?? "", /超过显式超时上限/);
+    // D) 显式 hardTimeoutMs=650 保留：即使在 0ms/300ms/600ms 持续收到真实增长进度，到达 650ms 硬上限仍必须终止
+    const hardStep2Go = path.join(dir, "hard-step2.go");
+    const hardStep3Go = path.join(dir, "hard-step3.go");
+    const hardAdvancing = writeNodeScript("hard-advancing.cjs", `
+      const fs = require("node:fs");
+      process.stdout.write("frame=1\\nout_time_us=100000\\nprogress=continue\\n");
+      let sent2 = false;
+      let sent3 = false;
+      setInterval(() => {
+        if (!sent2 && fs.existsSync(${JSON.stringify(hardStep2Go)})) {
+          sent2 = true;
+          process.stdout.write("frame=2\\nout_time_us=200000\\nprogress=continue\\n");
+        }
+        if (!sent3 && fs.existsSync(${JSON.stringify(hardStep3Go)})) {
+          sent3 = true;
+          process.stdout.write("frame=3\\nout_time_us=300000\\nprogress=continue\\n");
+        }
+      }, 10);
+    `);
+    const hardObs = createStdoutObserver();
+    const hardPromise = runMonitoredFfmpeg(hardAdvancing, ["-y", "dummy.mp4"], { hardTimeoutMs: 650, onSpawn: hardObs.onSpawn });
+    await hardObs.waitStdout(/frame=1\nout_time_us=100000\nprogress=continue\n/, "hard-advancing frame 1");
+    const hardPid = hardObs.pid();
+    assert.ok(hardPid !== null && isPidAlive(hardPid));
+    t.mock.timers.tick(300);
+    signalGo(hardStep2Go);
+    await hardObs.waitStdout(/frame=2\nout_time_us=200000\nprogress=continue\n/, "hard-advancing frame 2");
+    t.mock.timers.tick(300);
+    assert.equal(isPidAlive(hardPid), true, "到达 600ms（< 650ms）时不应提前终止");
+    signalGo(hardStep3Go);
+    await hardObs.waitStdout(/frame=3\nout_time_us=300000\nprogress=continue\n/, "hard-advancing frame 3");
+    t.mock.timers.tick(50);
+    const hardRes = await hardPromise;
+    assert.equal(hardRes.kind, "failed", "显式 hardTimeoutMs 必须保持总时长硬上限");
+    assert.match(hardRes.detail ?? "", /超过显式超时上限/);
+    assert.equal(isPidAlive(hardPid), false, "硬超时子进程必须已彻底终止");
+  } finally {
+    t.mock.timers.reset();
+  }
 
-  // E) AbortSignal 取消：立即终止并归类 terminated，且子进程被回收
+  // E) AbortSignal 取消（真实时钟下）：立即终止并归类 terminated，且子进程被回收
   const cancelPidFile = path.join(dir, "cancel.pid");
-  const cancellable = writeShScript("cancellable.sh", `
-    printf '%s' "$$" > ${JSON.stringify(cancelPidFile)}
-    while true; do sleep 1; done
+  const cancellable = writeNodeScript("cancellable.cjs", `
+    const fs = require("node:fs");
+    const tmp = ${JSON.stringify(`${cancelPidFile}.tmp`)};
+    fs.writeFileSync(tmp, String(process.pid), "utf8");
+    fs.renameSync(tmp, ${JSON.stringify(cancelPidFile)});
+    setInterval(() => {}, 1000);
   `);
+  const cancelObs = createStdoutObserver();
   const ac = new AbortController();
-  const cancelPromise = runMonitoredFfmpeg(cancellable, ["-y", "dummy.mp4"], { stallTimeoutMs: 5_000, signal: ac.signal });
-  for (let i = 0; i < 100 && !existsSync(cancelPidFile); i++) await new Promise(r => setTimeout(r, 15));
-  assert.equal(existsSync(cancelPidFile), true);
+  const cancelPromise = runMonitoredFfmpeg(cancellable, ["-y", "dummy.mp4"], { stallTimeoutMs: 5_000, signal: ac.signal, onSpawn: cancelObs.onSpawn });
+  await waitFile(cancelPidFile);
   const cancelPid = Number(readFileSync(cancelPidFile, "utf8"));
+  assert.equal(isPidAlive(cancelPid), true);
   ac.abort();
   const cancelRes = await cancelPromise;
   assert.equal(cancelRes.kind, "terminated");
