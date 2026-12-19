@@ -1516,6 +1516,15 @@ export const agentApi = {
     requestJson<RequestReceipt>("POST", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/messages`, input,
       undefined, undefined, { [DRAFT_SEND_HEADER]: DRAFT_SEND_VERSION }),
 
+  readMessageCommandReceipt: (conversationId: string, commandId: string, signal?: AbortSignal) =>
+    requestJson<RequestReceipt>(
+      "GET",
+      `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/messages/commands/${encodeURIComponent(commandId)}`,
+      undefined,
+      "no-store",
+      signal,
+    ),
+
   stopRequest: (requestId: string) =>
     requestJson<RequestReceipt>("POST", `/api/agent/v1/requests/${encodeURIComponent(requestId)}/stop`, { commandId: newCommandId() }),
 

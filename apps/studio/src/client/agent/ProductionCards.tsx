@@ -9,7 +9,9 @@ import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
 import {
   describeAutoEditHint,
   getProposalAutoEdit,
+  getProposalAutoEditReason,
   resolveUniqueRunningUnknownVideo,
+  type ProposalAutoEditReason,
   type ProposalAutoEditState,
   type ProposalWithAutoEdit,
 } from "./work-workbench-model.js";
@@ -208,6 +210,7 @@ function FlowOriginalSummary({
   count,
   showHint = true,
   autoEdit = null,
+  autoEditReason = null,
   context = "proposal",
   proposalAccepted = false,
   hasSucceededOriginals = false,
@@ -220,6 +223,7 @@ function FlowOriginalSummary({
   count: number;
   showHint?: boolean;
   autoEdit?: ProposalAutoEditState | null;
+  autoEditReason?: ProposalAutoEditReason | null;
   context?: "proposal" | "run";
   proposalAccepted?: boolean;
   hasSucceededOriginals?: boolean;
@@ -249,7 +253,7 @@ function FlowOriginalSummary({
   }
   return <>
     <p className="agent-proposal-final">{headline}</p>
-    {showHint ? <p className="agent-operation-order">{describeAutoEditHint(autoEdit, context, { proposalAccepted, hasSucceededOriginals })}</p> : null}
+    {showHint ? <p className="agent-operation-order">{describeAutoEditHint(autoEdit, context, { proposalAccepted, hasSucceededOriginals, reason: autoEditReason })}</p> : null}
   </>;
 }
 
@@ -1045,6 +1049,7 @@ export const ProposalCard = memo(function ProposalCard({
   };
 
   const proposalAutoEdit = getProposalAutoEdit(proposal);
+  const proposalAutoEditReason = getProposalAutoEditReason(proposal);
   const hasPlannedAutoEdit = proposalAutoEdit === "planned" || proposalAutoEdit === "waiting" || proposalAutoEdit === "processing";
   const blockingRun = ready ? proposal.blockingRun : undefined;
   const recordId = proposal.acceptedRunId ?? blockingRun?.id;
@@ -1057,8 +1062,16 @@ export const ProposalCard = memo(function ProposalCard({
       ? "已受理 · 正在自动剪合"
       : proposalAutoEdit === "submitted"
       ? "已受理 · 已交本地剪合"
+      : proposalAutoEdit === "completed"
+      ? "已受理 · 接续已结束"
+      : proposalAutoEdit === "failed"
+      ? "已受理 · 自动剪合未完成"
       : proposalAutoEdit === "stopped"
-      ? "已受理 · 自动剪合已取消"
+      ? (proposalAutoEditReason === "instruction_changed"
+        ? "已受理 · 要求已变更"
+        : proposalAutoEditReason === "proposal_expired"
+        ? "已受理 · 自动剪合已停止"
+        : "已受理 · 自动剪合已取消")
       : "已受理")
     : rebinding
     ? "正在更新报价…"
@@ -1104,6 +1117,7 @@ export const ProposalCard = memo(function ProposalCard({
           sourceSeconds={candidatePlan.sourceVideoMode ? candidatePlan.shotSeconds : null}
           showHint={isFlowOriginalPlan(proposal.spec)}
           autoEdit={proposalAutoEdit}
+          autoEditReason={proposalAutoEditReason}
           context="proposal"
           proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null}
         />;
@@ -1114,15 +1128,16 @@ export const ProposalCard = memo(function ProposalCard({
           sourceVideoMode={srcVideoPlan.mode}
           sourceSeconds={srcVideoPlan.sourceSeconds}
           autoEdit={proposalAutoEdit}
+          autoEditReason={proposalAutoEditReason}
           context="proposal"
           proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null}
         />;
       }
       if (isFlowOriginalPlan(proposal.spec)) {
-        return <FlowOriginalSummary count={proposal.spec.operations.length} autoEdit={proposalAutoEdit} context="proposal" proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null} />;
+        return <FlowOriginalSummary count={proposal.spec.operations.length} autoEdit={proposalAutoEdit} autoEditReason={proposalAutoEditReason} context="proposal" proposalAccepted={proposal.state === "accepted" || proposal.acceptedRunId !== null} />;
       }
       if (proposalAutoEdit !== null) {
-        return <p className="agent-model-note" role="note">{describeAutoEditHint(proposalAutoEdit, "proposal", { proposalAccepted: proposal.state === "accepted" || proposal.acceptedRunId !== null })}</p>;
+        return <p className="agent-model-note" role="note">{describeAutoEditHint(proposalAutoEdit, "proposal", { proposalAccepted: proposal.state === "accepted" || proposal.acceptedRunId !== null, reason: proposalAutoEditReason })}</p>;
       }
       return null;
     })()}
@@ -1715,6 +1730,8 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
     <header><strong>{run.title}</strong><span>{runHeaderStateLabel}</span></header>
     {unknownNote ? <p className="agent-run-unknown-note" role="status">{unknownNote}</p> : null}
     {(() => {
+      const runAutoEdit = getProposalAutoEdit(proposal as ProposalWithAutoEdit);
+      const runAutoEditReason = getProposalAutoEditReason(proposal as ProposalWithAutoEdit);
       if (candidateRun) {
         return <FlowOriginalSummary
           count={candidateRun.count}
@@ -1722,8 +1739,9 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
           candidateSeconds={candidateRun.sourceVideoMode ? null : candidateRun.shotSeconds}
           sourceVideoMode={candidateRun.sourceVideoMode}
           sourceSeconds={candidateRun.sourceVideoMode ? candidateRun.shotSeconds : null}
-          showHint={originals && (!ended || finished > 0 || getProposalAutoEdit(proposal as ProposalWithAutoEdit) !== null)}
-          autoEdit={getProposalAutoEdit(proposal as ProposalWithAutoEdit)}
+          showHint={originals && (!ended || finished > 0 || runAutoEdit !== null)}
+          autoEdit={runAutoEdit}
+          autoEditReason={runAutoEditReason}
           context="run"
           hasSucceededOriginals={finished > 0}
         />;
@@ -1733,8 +1751,9 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
           count={srcVideoRun.count}
           sourceVideoMode={srcVideoRun.mode}
           sourceSeconds={srcVideoRun.sourceSeconds}
-          showHint={!ended || finished > 0 || getProposalAutoEdit(proposal as ProposalWithAutoEdit) !== null}
-          autoEdit={getProposalAutoEdit(proposal as ProposalWithAutoEdit)}
+          showHint={!ended || finished > 0 || runAutoEdit !== null}
+          autoEdit={runAutoEdit}
+          autoEditReason={runAutoEditReason}
           context="run"
           hasSucceededOriginals={finished > 0}
         />;
@@ -1743,8 +1762,9 @@ export function RunCard({ run, onCancel, onOpen, simulated, proposals = [], arti
         return <FlowOriginalSummary
           count={run.operations.length}
           actualDurationOnly={hasExtendedOriginal}
-          showHint={!ended || finished > 0 || getProposalAutoEdit(proposal as ProposalWithAutoEdit) !== null}
-          autoEdit={getProposalAutoEdit(proposal as ProposalWithAutoEdit)}
+          showHint={!ended || finished > 0 || runAutoEdit !== null}
+          autoEdit={runAutoEdit}
+          autoEditReason={runAutoEditReason}
           context="run"
           hasSucceededOriginals={finished > 0}
         />;
@@ -1965,7 +1985,7 @@ export function RevisionBody({ title, revision, simulated, onTimeUpdate, onPlayb
   onTimeUpdate?: ((seconds: number) => void) | undefined;
   onPlaybackChange?: ((state: MediaPlaybackState) => void) | undefined;
   onDimensionsChange?: ((dims: { width: number; height: number; durationSec: number | null }) => void) | undefined;
-  initialTime?: number | undefined; subtitleEditor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void; onBufferChange?: (() => void) | undefined } | undefined;
+  initialTime?: number | undefined; subtitleEditor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void; onBufferChange?: (() => void) | undefined; autoEdit?: boolean | undefined } | undefined;
   hideDirectDownload?: boolean | undefined;
 }) {
   const { content, archivedAt } = revision;

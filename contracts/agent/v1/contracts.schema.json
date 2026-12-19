@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.67",
+  "title": "Frame contract payloads 0.1.68",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -1161,7 +1161,7 @@
     },
     "ReviewContext": {
       "type": "object",
-      "description": "本条消息指向的视频创作与审阅组；只表达该消息的归属，不是全局活动作品状态。",
+      "description": "本条消息指向的视频创作与审阅组；只表达该消息的归属，不是全局活动作品状态。明确继续按钮额外携带 itemId 与 source 绑定当前已认可的准确来源。",
       "properties": {
         "workId": {
           "$ref": "#/$defs/Id"
@@ -1172,13 +1172,40 @@
         "intent": {
           "type": "string",
           "const": "continue",
-          "description": "仅明确继续按钮设置；同一组已有排队或执行中的继续请求时返回原请求，不吞并普通的新指令。"
+          "description": "仅明确继续按钮设置；携带准确 itemId 与 source 时按实际来源校验与合并，不吞并异版或普通新指令。"
+        },
+        "itemId": {
+          "$ref": "#/$defs/Id",
+          "description": "明确继续按钮绑定的审阅事项 ID，必须与 intent=continue 及 source 同进同出。"
+        },
+        "source": {
+          "$ref": "#/$defs/ContentSourceInput",
+          "description": "明确继续按钮绑定的当前已认可准确来源（修订或原消息），服务端在受理、领取及产生副作用前核对。"
+        },
+        "supersedesCommandId": {
+          "$ref": "#/$defs/Id",
+          "description": "可选：经只读核对未查到回执后，由新版继续请求在同一事务内宣告取代的旧继续命令 ID，防止旧 POST 迟到造成重复受理。"
         }
       },
       "required": [
         "workId",
         "groupId"
       ],
+      "dependentRequired": {
+        "itemId": [
+          "intent",
+          "source"
+        ],
+        "source": [
+          "intent",
+          "itemId"
+        ],
+        "supersedesCommandId": [
+          "intent",
+          "itemId",
+          "source"
+        ]
+      },
       "additionalProperties": false
     },
     "MessageInput": {
@@ -3964,9 +3991,20 @@
         "waiting",
         "processing",
         "submitted",
+        "completed",
+        "failed",
         "stopped"
       ],
       "description": "明确委托完整成片后的结构化自动剪合接续状态；无委托的普通提案省略此字段。"
+    },
+    "ProposalAutoEditReason": {
+      "type": "string",
+      "enum": [
+        "user_stopped",
+        "instruction_changed",
+        "proposal_expired"
+      ],
+      "description": "自动剪合停止（stopped）的结构化原因；进行中、已提交、已结束、失败或无委托的提案省略此字段。"
     },
     "Proposal": {
       "type": "object",
@@ -4020,6 +4058,9 @@
         },
         "autoEdit": {
           "$ref": "#/$defs/ProposalAutoEditState"
+        },
+        "autoEditReason": {
+          "$ref": "#/$defs/ProposalAutoEditReason"
         },
         "acceptanceBlocker": {
           "anyOf": [
@@ -13470,6 +13511,11 @@
               "type": "null"
             }
           ]
+        },
+        "cueCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
         }
       },
       "required": [

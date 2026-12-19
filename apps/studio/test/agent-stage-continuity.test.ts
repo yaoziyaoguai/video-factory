@@ -208,21 +208,39 @@ async function holdRequest(f: Fixture, text: string) {
       executionEpoch: row.execution_epoch, target: null, toolCallId: "call-r1", actionSourceMessageId: sent.receipt.messageId } };
 }
 
-it("PC 继续防重：排队与执行中复用同组请求，其他作品和明确修改仍独立受理", async () => {
+it("PC 继续防重：排队与执行中仅同源复用请求，缺来源旧继续拒绝，其他作品和明确修改独立受理", async () => {
   const f = await setup(); let release = () => {};
   try {
-    const scope = { ownerId: "local-owner", conversationId: f.conversation.id };
-    const a = seedEmptyContentItem(f.app.database, new Date().toISOString(), scope, "作品 A");
-    const b = seedEmptyContentItem(f.app.database, new Date().toISOString(), scope, "作品 B");
+    await turn(f, [startWorkStep("作品 A"), fauxAssistantMessage("A 已开始。")]);
+    const workA = works(f)[0]!;
+    await turn(f, [deliverStep([scriptItem("A 内容", "A 第一版。")], [newGroupDelivery(workA.id)]), fauxAssistantMessage("A 已交付。")]);
+    const itemA = contentItemOf(f, workA.id), sourceA = revisionDraftOf(itemA.item);
+    assert.equal((await postMessage(f, {
+      ...chatInput("认可 A"),
+      reviewConfirmation: { workId: workA.id, groupId: itemA.group.id, items: [{ itemId: itemA.item.id, source: sourceA }], action: "approve" },
+    })).statusCode, 202);
+
+    await turn(f, [startWorkStep("作品 B"), fauxAssistantMessage("B 已开始。")]);
+    const workB = works(f).find(w => w.id !== workA.id)!;
+    await turn(f, [deliverStep([scriptItem("B 内容", "B 第一版。")], [newGroupDelivery(workB.id)]), fauxAssistantMessage("B 已交付。")]);
+    const itemB = contentItemOf(f, workB.id), sourceB = revisionDraftOf(itemB.item);
+    assert.equal((await postMessage(f, {
+      ...chatInput("认可 B"),
+      reviewConfirmation: { workId: workB.id, groupId: itemB.group.id, items: [{ itemId: itemB.item.id, source: sourceB }], action: "approve" },
+    })).statusCode, 202);
+
     const held = await holdRequest(f, "先处理前一轮"); release = held.release;
-    const context = { workId: a.workId, groupId: a.groupId, intent: "continue" };
+    const legacyUnbound = await postMessage(f, { ...chatInput("旧继续"), reviewContext: { workId: workA.id, groupId: itemA.group.id, intent: "continue" } });
+    assert.equal(legacyUnbound.statusCode, 409); assert.equal(legacyUnbound.json().code, "STALE_REVISION");
+
+    const context = { workId: workA.id, groupId: itemA.group.id, intent: "continue" as const, itemId: itemA.item.id, source: sourceA };
     const first = await postMessage(f, { ...chatInput("继续"), reviewContext: context });
     assert.equal(first.statusCode, 202); assert.equal(first.json().state, "queued");
     const duplicate = await postMessage(f, { ...chatInput("继续"), reviewContext: context });
     assert.equal(duplicate.json().requestId, first.json().requestId); assert.equal(duplicate.json().replayed, true);
-    const other = await postMessage(f, { ...chatInput("继续 B"), reviewContext: { workId: b.workId, groupId: b.groupId, intent: "continue" } });
+    const other = await postMessage(f, { ...chatInput("继续 B"), reviewContext: { workId: workB.id, groupId: itemB.group.id, intent: "continue", itemId: itemB.item.id, source: sourceB } });
     assert.equal(other.statusCode, 202); assert.notEqual(other.json().requestId, first.json().requestId);
-    const edit = await postMessage(f, { ...chatInput("把开头缩短"), reviewContext: { workId: a.workId, groupId: a.groupId } });
+    const edit = await postMessage(f, { ...chatInput("把开头缩短"), reviewContext: { workId: workA.id, groupId: itemA.group.id } });
     assert.equal(edit.statusCode, 202); assert.notEqual(edit.json().requestId, first.json().requestId);
     let entered!: () => void, finish!: () => void;
     const ready = new Promise<void>(resolve => { entered = resolve; });
@@ -259,8 +277,14 @@ it("PC 认可并继续：新 commandId 不重复认可或排队，变更来源�
     assert.equal(changed.statusCode, 409); assert.equal(changed.json().code, "RUN_BUSY");
     const onlyApprove = await postMessage(f, { ...chatInput("只认可"), reviewConfirmation: { ...confirmation, action: "approve" } });
     assert.equal(onlyApprove.statusCode, 202); assert.equal(onlyApprove.json().state, "completed");
-    const plainContinue = await postMessage(f, { ...chatInput("继续"), reviewContext: { workId: work.id, groupId: content.group.id, intent: "continue" } });
-    assert.equal(plainContinue.json().requestId, first.json().requestId);
+    const legacyPlainContinue = await postMessage(f, { ...chatInput("继续"), reviewContext: { workId: work.id, groupId: content.group.id, intent: "continue" } });
+    assert.equal(legacyPlainContinue.statusCode, 409); assert.equal(legacyPlainContinue.json().code, "STALE_REVISION");
+    const boundContinueCmd = chatInput("继续");
+    const boundContinue = await postMessage(f, { ...boundContinueCmd, reviewContext: { workId: work.id, groupId: content.group.id, intent: "continue", itemId: content.item.id, source } });
+    assert.equal(boundContinue.statusCode, 409); assert.equal(boundContinue.json().code, "RUN_BUSY");
+    assert.equal(boundContinue.json().requestId, first.json().requestId);
+    const lookupRejected = await f.app.app.inject({ method: "GET", url: `/api/agent/v1/conversations/${f.conversation.id}/messages/commands/${boundContinueCmd.commandId}` });
+    assert.equal(lookupRejected.statusCode, 404);
     f.app.faux!.setResponses([fauxAssistantMessage("继续完成。")]); release();
     await waitRequestDone(f, first.json().requestId);
   } finally { release(); await f.close(); }

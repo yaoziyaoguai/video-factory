@@ -2632,6 +2632,12 @@ function route(method: string, url: string, body: unknown): RouteResult | null {
     }
     return ok(query.has("revision") ? { ...job, decision: previewVersions[Number(query.get("revision")) - 1] } : job);
   }
+  const msgCommandMatch = /^\/api\/agent\/v1\/conversations\/([^/]+)\/messages\/commands\/([^/]+)$/.exec(path);
+  if (msgCommandMatch && method === "GET") {
+    const id = decodeURIComponent(msgCommandMatch[1]!);
+    if (!stateOf(id)) return notFound();
+    return notFound();
+  }
   // Conversation sub-resources
   const subMatch = /^\/api\/agent\/v1\/conversations\/([^/]+)\/(snapshot|messages|events|runs|artifacts|proposals|works|feedback)$/.exec(path);
   if (subMatch) {

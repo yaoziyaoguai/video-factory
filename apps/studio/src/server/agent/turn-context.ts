@@ -7,7 +7,7 @@ import type { MaterialBatchIndexItem, ProductionSpec } from "../../shared/agent/
 import { contextIndexColumns, contextProductionIndex, type ContextIndexRow } from "./production-index.js";
 import { enabledStockServices } from "./stock-providers.js";
 import { readDirectorContextForTurn, type DirectorWorkView } from "./director/work-memory.js";
-import { batchReadProposalAutoEdits } from "./director/continuation.js";
+import { batchReadProposalAutoEditDetails } from "./director/continuation.js";
 
 export const confirmationWorkQuery = `SELECT work_id FROM (
   SELECT work_id FROM work_review_confirmations WHERE subject_scope='work_item' AND source_kind='user_message' AND source_id=@sourceId
@@ -128,7 +128,7 @@ export function referencedTurnProposals(db: AgentDatabase, ownerId: string, conv
   });
   const mixedIds = proposals.filter(p => p.mixed).map(p => p.row.id);
   const audio = mixedIds.length ? batchAudioInputs(db, ownerId, conversationId, mixedIds) : undefined;
-  const autoEdits = batchReadProposalAutoEdits(db, proposals.map(p => ({ id: p.row.id, state: p.row.state })));
+  const autoEdits = batchReadProposalAutoEditDetails(db, proposals.map(p => ({ id: p.row.id, state: p.row.state })));
   return proposals.map(({ row, spec, mixed }) => projectProposal(row, spec,
     mixed ? productionAudioFacts(db, spec, row.accepted_ordinal ?? Number.MAX_SAFE_INTEGER, audio).audioSummary : undefined, null, autoEdits.get(row.id)));
 }

@@ -321,3 +321,21 @@ export const retimedPatchedEdit = {
 // @ts-expect-error 图片贴片只能引用本会话 RevisionRef，不能传裸路径。
 const illegalImagePatchPath: ToolEditVideo = { ...retimedPatchedEdit, visualPatches: [{ kind: "image_patch", startMs: 0, endMs: 1000, keyframes: [{ timeMs: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.1 }], path: "/tmp/x.png" }] };
 void illegalImagePatchPath;
+
+export const sourceBoundContinueMessage = {
+  ...requestPrompts,
+  commandId: "cmd_continue_bound",
+  text: "已认可「人物」v1，请继续制作。",
+  reviewContext: {
+    workId: "work_1",
+    groupId: "visual_1",
+    intent: "continue",
+    itemId: "character_item",
+    source: character,
+    supersedesCommandId: "cmd_continue_prev",
+  },
+} satisfies MessageInput;
+
+// @ts-expect-error 明确继续绑定的 source 复用 ContentSourceInput，不能省略 digest。
+const continueWithoutDigest: MessageInput = { ...requestPrompts, reviewContext: { workId: "work_1", groupId: "visual_1", intent: "continue", itemId: "character_item", source: { kind: "artifact_revision", artifactId: "character_1", revisionId: "character_v1" } } };
+void continueWithoutDigest;

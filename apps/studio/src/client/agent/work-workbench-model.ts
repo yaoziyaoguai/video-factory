@@ -6,6 +6,7 @@ import type {
   MediaContent,
   MediaProvenance,
   Proposal,
+  ProposalAutoEditReason,
   ProposalAutoEditState,
   RequestProgress,
   ReviewGroup,
@@ -108,7 +109,7 @@ export interface WorkStageShot {
   startMs: number | null;
 }
 
-export type { ProposalAutoEditState };
+export type { ProposalAutoEditReason, ProposalAutoEditState };
 export type ProposalWithAutoEdit = Proposal;
 
 export interface LatestVideoDeliveryTarget {
@@ -121,6 +122,17 @@ export interface LatestVideoDeliveryTarget {
   revisionNumber: number | null;
   blobId: string | null;
   mimeType: string | null;
+}
+
+export interface ReadySubtitleDeliveryTarget {
+  workId: string;
+  groupId: string;
+  itemId: string;
+  artifactId: string;
+  revisionId: string;
+  revisionNumber: number;
+  cueCount: number;
+  approved: boolean;
 }
 
 export interface DiscoveredWorkOutput {
@@ -164,12 +176,16 @@ export interface WorkStageStatusSummary {
   hasRenderedFinal: boolean;
   /** 结构化委托自动剪合状态（来自 Proposal.autoEdit；普通无委托提案为 null）。 */
   autoEdit: ProposalAutoEditState | null;
+  /** 结构化停止细分原因（来自 Proposal.autoEditReason；无停止原因时为 null）。 */
+  autoEditReason: ProposalAutoEditReason | null;
   /** 按真实最新变动与有效性统一排序后的视频审阅项（WorkCenter / WorkStagePanel / 进度条共用单一来源）。 */
   rankedVideos: RankedVideoDelivery[];
   /** 最新有效已渲染/可审阅成片入口（供首页直接预览最新成片与一键下载；归档/失败绝不返回）。 */
   latestVideoTarget: LatestVideoDeliveryTarget | null;
   /** 仅当本次进行中的请求（activeRequestId）对应的本地 render run 已成功且成片可播可审阅时有值。 */
   requestRenderedVideoTarget: LatestVideoDeliveryTarget | null;
+  /** 本作品已载入的实时字幕草稿目标（严格按当前 draft 修订读取真实版本与条数，绝不混同成片渲染或覆盖新版）。 */
+  readySubtitleTarget: ReadySubtitleDeliveryTarget | null;
   discoveredOutputs: DiscoveredWorkOutput[];
 }
 
@@ -596,7 +612,15 @@ const VALID_AUTO_EDIT_STATES: ReadonlySet<string> = new Set<ProposalAutoEditStat
   "waiting",
   "processing",
   "submitted",
+  "completed",
+  "failed",
   "stopped",
+]);
+
+const VALID_AUTO_EDIT_REASONS: ReadonlySet<string> = new Set<ProposalAutoEditReason>([
+  "user_stopped",
+  "instruction_changed",
+  "proposal_expired",
 ]);
 
 /**
@@ -608,12 +632,30 @@ export function getProposalAutoEdit(proposal: ProposalWithAutoEdit | null | unde
   return typeof raw === "string" && VALID_AUTO_EDIT_STATES.has(raw) ? raw as ProposalAutoEditState : null;
 }
 
+export function getProposalAutoEditReason(proposal: ProposalWithAutoEdit | null | undefined): ProposalAutoEditReason | null {
+  const raw = proposal?.autoEditReason;
+  return typeof raw === "string" && VALID_AUTO_EDIT_REASONS.has(raw) ? raw as ProposalAutoEditReason : null;
+}
+
+/** 只有无委托、用户停手、执行失败或中性结束（未自动提交成片）时允许展示“按原目标剪合”；要求变更或提案更新时绝不推荐按旧目标剪合。 */
+export function canManualCutToOriginalGoal(
+  state: ProposalAutoEditState | null,
+  reason?: ProposalAutoEditReason | null,
+): boolean {
+  if (state === null || state === "failed" || state === "completed") return true;
+  if (state === "stopped") {
+    return reason !== "instruction_changed" && reason !== "proposal_expired";
+  }
+  return false;
+}
+
 export function describeAutoEditHint(
   state: ProposalAutoEditState | null,
   context: "proposal" | "run" | "original_preview",
   options?: {
     proposalAccepted?: boolean;
     hasSucceededOriginals?: boolean;
+    reason?: ProposalAutoEditReason | null;
   },
 ): string {
   switch (state) {
@@ -631,7 +673,48 @@ export function describeAutoEditHint(
       return context === "original_preview"
         ? "已提交本地剪合渲染，本次自动接续已完成，不会重复剪合。"
         : "已提交本地剪合渲染，本次自动接续已完成，不会重复剪合";
-    case "stopped":
+    case "completed":
+      if (context === "original_preview") {
+        return "自动接续已结束，当前原片已保留；请按当前稿件状态核对或手动剪辑。";
+      }
+      if (context === "proposal") {
+        return "自动接续已结束，请按当前工作台稿件状态核对或继续";
+      }
+      return options?.hasSucceededOriginals
+        ? "自动接续已结束，已生成的原片已保留；请按当前工作台状态核对或继续，不会自动重新付费"
+        : "自动接续已结束，请查看当前对话与工作台状态";
+    case "failed":
+      if (context === "original_preview") {
+        return "自动剪合未完成，当前原片已保留；查看后可手动本地剪辑或合并，不会自动重新付费。";
+      }
+      if (context === "proposal") {
+        return options?.proposalAccepted
+          ? "自动剪合未完成，生成进度请看制作记录，不会自动重新付费"
+          : "自动剪合未完成，确认后只生成原片";
+      }
+      return options?.hasSucceededOriginals
+        ? "自动剪合未完成，已生成的原片已保留；查看后可手动要求本地剪辑或合并，不会自动重新付费"
+        : "自动剪合未完成，生成进度请看制作记录，不会自动重新付费";
+    case "stopped": {
+      if (options?.reason === "instruction_changed") {
+        if (context === "original_preview") {
+          return "已按新要求停止原自动剪合，当前原片已保留；请在对话中按最新要求剪辑或合并。";
+        }
+        if (context === "proposal") {
+          return options.proposalAccepted
+            ? "已按新要求停止原自动剪合，生成进度请看制作记录"
+            : "已按新要求停止原自动剪合，确认后只生成原片";
+        }
+        return options.hasSucceededOriginals
+          ? "已按新要求停止原自动剪合，已生成的原片已保留；请在对话中按最新要求继续"
+          : "已按新要求停止原自动剪合，生成进度请看制作记录";
+      }
+      if (options?.reason === "proposal_expired") {
+        if (context === "proposal") {
+          return "原提案已更新或失效，原自动剪合已停止";
+        }
+        return "原提案已更新，当前原片已保留；需要剪合时请按最新稿发起。";
+      }
       if (context === "original_preview") {
         return "自动剪合已取消，当前原片已保留；看完后可手动剪辑或合并。";
       }
@@ -643,6 +726,7 @@ export function describeAutoEditHint(
       return options?.hasSucceededOriginals
         ? "自动剪合已取消，已生成的原片已保留；查看后可手动要求剪辑或合并"
         : "已取消自动剪合，生成进度请看制作记录";
+    }
     default:
       return context === "original_preview"
         ? "看完原片后，回到对话告诉我怎么剪辑或合并。"
@@ -957,6 +1041,7 @@ export function summarizeWorkStageStatus(params: {
     ? proposals.find(item => item.id === primaryProposalId)
     : workProposals.find(item => getProposalAutoEdit(item) !== null) ?? workProposals[0]) as ProposalWithAutoEdit | undefined ?? null;
   const autoEdit = getProposalAutoEdit(proposal);
+  const autoEditReason = getProposalAutoEditReason(proposal);
   const hasFlowOriginals = primaryRun ? isFlowOriginalsRunForWork(primaryRun, proposal) : false;
   // 判定作品是否已有剪合/渲染出的有效成片：基于统一排序的有效视频集合，绝不把归档或失败产出当作有效最新成片。
   const hasSucceededRenderRun = workRuns.some(
@@ -1091,6 +1176,28 @@ export function summarizeWorkStageStatus(params: {
   const finalizedVideo = videoItems.some(item => item.draft !== null && sameSource(item.finalizedSource, item.draft));
   const approvedVideo = videoItems.some(item => item.draft !== null && sameSource(item.approved, item.draft));
 
+  let readySubtitleTarget: ReadySubtitleDeliveryTarget | null = null;
+  for (const group of work.reviewGroups) {
+    for (const item of group.items) {
+      if (item.role !== "subtitle" || item.draft?.kind !== "artifact_revision") continue;
+      const rev = revisions[`${item.draft.artifactId}:${item.draft.revisionId}`];
+      if (!rev || rev.archivedAt || rev.content.format !== "subtitles") continue;
+      const candidate: ReadySubtitleDeliveryTarget = {
+        workId: work.id,
+        groupId: group.id,
+        itemId: item.id,
+        artifactId: rev.artifactId,
+        revisionId: rev.revisionId,
+        revisionNumber: rev.revisionNumber,
+        cueCount: rev.content.cues.length,
+        approved: sameSource(item.approved, item.draft),
+      };
+      if (!readySubtitleTarget || (readySubtitleTarget.approved && !candidate.approved)) {
+        readySubtitleTarget = candidate;
+      }
+    }
+  }
+
   const activeEdit = editJobs.find(job => job.workId === work.id && (job.state === "running" || job.state === "queued" || job.state === "ready")) ?? null;
 
   // 仅核实本次进行中请求（activeRequestId）针对本作品发起的本地 render run，
@@ -1196,10 +1303,15 @@ export function summarizeWorkStageStatus(params: {
     stepTone = "active";
     stepLabel = "原片已取回 · 正在自动接续剪合成片";
   } else if (activeRequestId && (requestProgress?.workId === work.id || activeWorkId === work.id)) {
-    stepTone = "active";
-    stepLabel = requestProgress?.label
-      ? (requestProgress.phase === "tool_failed" ? `${requestProgress.label}未完成，正在处理` : `正在${requestProgress.label}`)
-      : "正在处理请求";
+    if (requestProgress?.phase === "tool_completed" && readySubtitleTarget && !readySubtitleTarget.approved) {
+      stepTone = "ready";
+      stepLabel = `字幕 v${readySubtitleTarget.revisionNumber} 已生成，共 ${readySubtitleTarget.cueCount} 条。`;
+    } else {
+      stepTone = "active";
+      stepLabel = requestProgress?.label
+        ? (requestProgress.phase === "tool_failed" ? `${requestProgress.label}未完成，正在处理` : `正在${requestProgress.label}`)
+        : "正在处理请求";
+    }
   } else if (activeEdit) {
     stepTone = activeEdit.state === "ready" ? "warning" : "active";
     stepLabel = activeEdit.state === "queued"
@@ -1214,8 +1326,13 @@ export function summarizeWorkStageStatus(params: {
     stepTone = "warning";
     stepLabel = "制作已停止";
   } else if (pendingReviewCount > 0) {
-    stepTone = "warning";
-    stepLabel = `待审阅确认（${pendingReviewCount} 项）`;
+    if (readySubtitleTarget && !readySubtitleTarget.approved && pendingReviewCount === 1) {
+      stepTone = "ready";
+      stepLabel = `字幕 v${readySubtitleTarget.revisionNumber} 已生成，共 ${readySubtitleTarget.cueCount} 条。`;
+    } else {
+      stepTone = "warning";
+      stepLabel = `待审阅确认（${pendingReviewCount} 项）`;
+    }
   } else if (finalizedVideo) {
     stepTone = "ready";
     stepLabel = "已定稿入库";
@@ -1226,15 +1343,23 @@ export function summarizeWorkStageStatus(params: {
     stepTone = "idle";
     stepLabel = `等待产出（${waitingReviewCount} 项）`;
   } else if (primaryRun && primaryRun.state === "succeeded") {
-    stepTone = "ready";
+    stepTone = hasFlowOriginals && !hasRenderedFinal && autoEdit === "failed" ? "warning" : "ready";
     stepLabel = hasFlowOriginals && !hasRenderedFinal
       ? autoEdit === "waiting"
         ? "原片已取回 · 等待自动剪合"
         : autoEdit === "submitted"
           ? "已提交本地剪合渲染"
-          : autoEdit === "stopped"
-            ? "原片已保留 · 自动剪合已取消"
-            : "原片已就绪"
+          : autoEdit === "completed"
+            ? "原片已保留 · 自动接续已结束"
+            : autoEdit === "failed"
+              ? "原片已保留 · 自动剪合未完成"
+              : autoEdit === "stopped"
+                ? autoEditReason === "instruction_changed"
+                  ? "原片已保留 · 要求已变更"
+                  : autoEditReason === "proposal_expired"
+                    ? "原片已保留 · 原自动剪合已停止"
+                    : "原片已保留 · 自动剪合已取消"
+                : "原片已就绪"
       : "制作已完成";
   } else if (autoEdit === "planned" && proposal?.state === "ready") {
     stepTone = "warning";
@@ -1272,9 +1397,11 @@ export function summarizeWorkStageStatus(params: {
     hasFlowOriginals,
     hasRenderedFinal,
     autoEdit,
+    autoEditReason,
     rankedVideos,
     latestVideoTarget,
     requestRenderedVideoTarget,
+    readySubtitleTarget,
     discoveredOutputs: [...discoveredMap.values()],
   };
 }

@@ -295,7 +295,7 @@ test("Oracle 原生适配器上下文与进展归属一致：明确继续、只�
   app.host.faux!.setResponses([write("write-a"), fauxAssistantMessage([fauxToolCall("read_work", { workId: b.id })]), write("write-a-again"),
     fauxAssistantMessage([fauxToolCall("read_work", { workId: b.id, activate: true })]), write("write-b"), fauxAssistantMessage("已完成上下文核对。")]);
   await app.service.sendMessage("local-owner", id, { commandId: "continue-a", text: "继续 A", target: null, skillId: null, proposalRef: null, mode: "new", steerRequestId: null,
-    reviewContext: { workId: a.id, groupId: "group-a", intent: "continue" } });
+    reviewContext: { workId: a.id, groupId: "group-a" } });
   for (let index = 0; index < 300 && app.service.snapshot("local-owner", id).activeRequestId; index++) await sleep(10);
   assert.equal(app.service.snapshot("local-owner", id).activeRequestId, null);
   assert.deepEqual(contexts, [a.id, a.id, b.id]);

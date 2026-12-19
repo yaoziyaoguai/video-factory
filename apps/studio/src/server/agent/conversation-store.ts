@@ -3,7 +3,12 @@ import { AgentError } from "./errors.js";
 import { insertEvent, type EventHub } from "./event-log.js";
 import { canonicalJson, digestOf, newAgentId } from "./util.js";
 import type { Conversation, Message, MessageReferences, RequestExecution, RequestProgress, RequestReceipt, ReviewConfirmation, Target } from "../../shared/agent/generated/contracts.js";
-import { handleRequestStopForContinuations, handleUserMessageForContinuations } from "./director/continuation.js";
+import {
+  handleRequestStopForContinuations,
+  handleUserMessageForContinuations,
+  recheckContinuationsAfterRequestTerminal,
+  resolveQueuedContinuationForClaim,
+} from "./director/continuation.js";
 
 // 会话、请求队列与消息的持久操作。全部为短事务内可调用的同步函数；
 // 策略（确认短句、目标绑定、限额）在 AgentService，不在这里。
@@ -260,10 +265,30 @@ export interface ClaimedRequest {
 }
 
 export function claimNextRequest(db: AgentDatabase, now: string, conversationId: string): ClaimedRequest | null {
-  const next = stmt(db,
-    "SELECT * FROM requests WHERE conversation_id = ? AND state = 'queued' ORDER BY queue_seq ASC LIMIT 1",
-  ).get(conversationId) as RequestRow | undefined;
-  if (!next) return null;
+  const visited = new Set<string>();
+  let next: RequestRow | undefined;
+  for (;;) {
+    const queued = stmt(db,
+      "SELECT * FROM requests WHERE conversation_id = ? AND state = 'queued' ORDER BY queue_seq ASC",
+    ).all(conversationId) as RequestRow[];
+    const candidate = queued.find(row => !visited.has(row.id));
+    if (!candidate) return null;
+    visited.add(candidate.id);
+    const verdict = resolveQueuedContinuationForClaim(db, now, candidate.id);
+    if (verdict === "cancelled") continue;
+    if (verdict === "defer") {
+      // 仍有未执行完的待观察普通用户请求：若队里还有其他待执行请求，将接续顺延至队尾先跑用户请求，彻底避免死锁。
+      if (queued.some(row => row.id !== candidate.id && !visited.has(row.id))) {
+        const tailSeq = nextQueueSeq(db, conversationId);
+        stmt(db, "UPDATE requests SET queue_seq = ?, updated_at = ? WHERE id = ? AND state = 'queued'")
+          .run(tailSeq, now, candidate.id);
+        continue;
+      }
+      return null;
+    }
+    next = candidate;
+    break;
+  }
   const epoch = bumpEpoch(db, conversationId);
   stmt(db, "UPDATE requests SET state = 'running', execution_epoch = ?, updated_at = ? WHERE id = ? AND state = 'queued'")
     .run(epoch, now, next.id);
@@ -303,7 +328,12 @@ export function markStopRequested(db: AgentDatabase, now: string, requestId: str
   handleRequestStopForContinuations(db, now, requestId);
 }
 
-export function stopQueuedRequest(db: AgentDatabase, now: string, request: RequestRow): void {
+export function stopQueuedRequest(
+  db: AgentDatabase,
+  now: string,
+  request: RequestRow,
+  recheckContinuations = true,
+): boolean {
   stmt(db, "UPDATE requests SET state = 'stopped', updated_at = ? WHERE id = ?").run(now, request.id);
   stmt(db, "UPDATE messages SET state = 'stopped', revision = revision + 1, updated_at = ? WHERE id = ?").run(now, request.message_id);
   handleRequestStopForContinuations(db, now, request.id);
@@ -311,6 +341,9 @@ export function stopQueuedRequest(db: AgentDatabase, now: string, request: Reque
     conversationId: request.conversation_id, ownerId: request.owner_id, kind: "message.changed",
     entityId: request.message_id, entityVersion: messageRevision(db, request.message_id),
   });
+  return recheckContinuations
+    ? recheckContinuationsAfterRequestTerminal(db, now, request.conversation_id, request.owner_id, request.id)
+    : false;
 }
 
 export function interruptedRunningRequests(db: AgentDatabase): RequestRow[] {
@@ -378,8 +411,13 @@ export function insertMessage(
       text: input.text,
       target: input.target,
       references: { proposalIds: input.references.proposalIds, runIds: input.references.runIds },
+      requestId: input.requestId,
+      state: input.state,
+      feedback: input.feedback && "workId" in input.feedback ? { workId: (input.feedback as { workId?: string | null }).workId ?? null } : null,
+      uploads: input.uploads ?? null,
+      librarySelections: input.librarySelections ?? null,
       reviewContext: input.reviewContext ?? null,
-      reviewConfirmation: input.reviewConfirmation && !("kind" in input.reviewConfirmation) ? input.reviewConfirmation : null,
+      reviewConfirmation: input.reviewConfirmation ?? null,
     });
   }
 }
@@ -441,22 +479,49 @@ export function afterCommit(hub: EventHub, conversationIds: Iterable<string>): v
 
 // —— 命令回执：唯一键 (owner, operation, target, commandId)，正文为规范化摘要 ——
 
+export const SUPERSEDED_COMMAND_DIGEST = "superseded";
+
 export type ReplayOutcome<T> = { kind: "replay"; receipt: T } | { kind: "new" };
 
-// 在事务内调用：相同键相同正文回放原回执；不同正文返回幂等冲突。
+export type CommandReceiptLookup<T> =
+  | { kind: "none" }
+  | { kind: "superseded"; supersededByCommandId: string | null; supersededByRequestId: string | null }
+  | { kind: "accepted"; bodyDigest: string; receipt: T };
+
+export function lookupCommandReceipt<T>(
+  db: AgentDatabase,
+  key: { ownerId: string; operation: string; targetId: string; commandId: string },
+): CommandReceiptLookup<T> {
+  const row = stmt(db,
+    "SELECT body_digest, receipt_json FROM command_receipts WHERE owner_id = ? AND operation = ? AND target_id = ? AND command_id = ?",
+  ).get(key.ownerId, key.operation, key.targetId, key.commandId) as { body_digest: string; receipt_json: string } | undefined;
+  if (!row) return { kind: "none" };
+  if (row.body_digest === SUPERSEDED_COMMAND_DIGEST) {
+    const meta = JSON.parse(row.receipt_json) as { supersededByCommandId?: string; supersededByRequestId?: string };
+    return {
+      kind: "superseded",
+      supersededByCommandId: meta.supersededByCommandId ?? null,
+      supersededByRequestId: meta.supersededByRequestId ?? null,
+    };
+  }
+  return { kind: "accepted", bodyDigest: row.body_digest, receipt: JSON.parse(row.receipt_json) as T };
+}
+
+// 在事务内调用：相同键相同正文回放原回执；不同正文返回幂等冲突；已被新版取代则拒绝迟到命令。
 export function checkCommandReceipt<T>(
   db: AgentDatabase,
   key: { ownerId: string; operation: string; targetId: string; commandId: string },
   body: unknown,
 ): ReplayOutcome<T> {
-  const row = stmt(db,
-    "SELECT body_digest, receipt_json FROM command_receipts WHERE owner_id = ? AND operation = ? AND target_id = ? AND command_id = ?",
-  ).get(key.ownerId, key.operation, key.targetId, key.commandId) as { body_digest: string; receipt_json: string } | undefined;
-  if (!row) return { kind: "new" };
-  if (row.body_digest !== digestOf(body)) {
+  const found = lookupCommandReceipt<T>(db, key);
+  if (found.kind === "none") return { kind: "new" };
+  if (found.kind === "superseded") {
+    throw new AgentError("STALE_REVISION", "上次继续命令已被新版请求取代，未重复执行。", { retryAction: "reload" });
+  }
+  if (found.bodyDigest !== digestOf(body)) {
     throw new AgentError("IDEMPOTENCY_CONFLICT", "同一命令 ID 已绑定不同请求内容。");
   }
-  return { kind: "replay", receipt: JSON.parse(row.receipt_json) as T };
+  return { kind: "replay", receipt: found.receipt };
 }
 
 export function storeCommandReceipt(
@@ -470,6 +535,19 @@ export function storeCommandReceipt(
     `INSERT INTO command_receipts(owner_id, operation, target_id, command_id, body_digest, receipt_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
   ).run(key.ownerId, key.operation, key.targetId, key.commandId, digestOf(body), canonicalJson(receipt), now);
+}
+
+// 在同一事务内标记旧的未受理继续命令已被新版取代，防止旧 POST 迟到后被再次受理。
+export function storeSupersededCommand(
+  db: AgentDatabase,
+  now: string,
+  key: { ownerId: string; operation: string; targetId: string; commandId: string },
+  meta: { supersededByCommandId: string; supersededByRequestId: string },
+): void {
+  stmt(db,
+    `INSERT OR IGNORE INTO command_receipts(owner_id, operation, target_id, command_id, body_digest, receipt_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(key.ownerId, key.operation, key.targetId, key.commandId, SUPERSEDED_COMMAND_DIGEST, canonicalJson({ superseded: true, ...meta }), now);
 }
 
 // 与交付/提案回执共用事务：即使 Pi 尚未收到 toolResult，网页也能找到正式成果。

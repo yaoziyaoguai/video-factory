@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
+import { clearInMemoryContinueCommands } from "../src/client/agent/review-continue.js";
 import { agentApi, AgentApiError } from "../src/client/agent/api.js";
 import { TurnClientTimingTracker, reportClientTurnTiming, type ClientFirstDisplayTiming } from "../src/client/agent/turn-timing.js";
 import { MarkdownText } from "../src/client/agent/markdown.js";
@@ -518,15 +519,17 @@ beforeEach(() => {
   FakeEventSource.instances = [];
   vi.stubGlobal("EventSource", FakeEventSource);
   window.localStorage.clear();
+  clearInMemoryContinueCommands();
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   window.localStorage.clear();
+  clearInMemoryContinueCommands();
 });
 
-it("R45-CLOSE-1 旧继续缓存缺少组目标时不发送，保留原命令并提示核对", async () => {
+it("R45-CLOSE-1 旧继续缓存缺少组目标时不发送，先只读 GET 核对，核对失败保留原缓存并清晰提示", async () => {
   const conversation = conversationFixture("legacy-continue", "创作对话");
   const snapshot = snapshotFixture(conversation);
   const source = { kind: "artifact_revision" as const, artifactId: "art-1", revisionId: "rev-1", digest: "sha256:fixture" };
@@ -537,7 +540,12 @@ it("R45-CLOSE-1 旧继续缓存缺少组目标时不发送，保留原命令并�
       items: [{ id: "item-content", label: "脚本", role: "content", required: true,
         draft: source, approved: source, finalizedSource: null, confirmationId: "conf-b", approvedAt: "2026-01-01T00:00:00Z" }] }],
   }];
+  let receiptChecks = 0;
   const calls = installWorkbenchRoutes({ conversations: [conversation], snapshots: { [conversation.id]: snapshot }, onRequest: (url, call) => {
+    if (call.method === "GET" && url.endsWith("/messages/commands/pre-r45-pending-continue")) {
+      receiptChecks += 1;
+      return { status: 503, body: { code: "UNAVAILABLE", message: "服务暂不可用" } };
+    }
     if (call.method === "POST" && url.endsWith("/messages")) {
       return { status: 202, body: { requestId: "req-continue", messageId: "msg-continue", state: "completed", replayed: false, runId: null } };
     }
@@ -549,12 +557,17 @@ it("R45-CLOSE-1 旧继续缓存缺少组目标时不发送，保留原命令并�
   localStorage.setItem(storageKey, saved);
   renderAt(`/agent/${conversation.id}`);
   await userEvent.click(await screen.findByRole("button", { name: `审阅${snapshot.works[0]!.title}` }));
-  await screen.findByRole("button", { name: "用这版脚本继续制作" });
-  await userEvent.click(screen.getByRole("button", { name: "用这版脚本继续制作" }));
+  const retryCheck = await screen.findByRole("button", { name: "重新核对" });
+  expect(receiptChecks).toBe(1);
+  expect(calls.some(call => call.method === "GET" && call.url.endsWith("/messages/commands/pre-r45-pending-continue"))).toBe(true);
   expect(calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(0);
   expect(localStorage.getItem(storageKey)).toBe(saved);
-  expect(await screen.findByRole("alert")).toHaveTextContent("这是旧版留下的继续操作");
-  expect(screen.getByRole("button", { name: "用这版脚本继续制作" })).toBeEnabled();
+  expect(await screen.findByText(/这是旧版留下的继续操作.*核对受理状态失败.*暂不重发/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "用这版脚本继续制作" })).toBeNull();
+  await userEvent.click(retryCheck);
+  await waitFor(() => expect(receiptChecks).toBe(2));
+  expect(calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(0);
+  expect(localStorage.getItem(storageKey)).toBe(saved);
 });
 
 // —— 纯逻辑 ——

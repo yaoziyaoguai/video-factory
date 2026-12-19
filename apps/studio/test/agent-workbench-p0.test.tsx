@@ -6,11 +6,13 @@ import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
 import { TaskProgress } from "../src/client/agent/TaskProgress.js";
 import {
+  canManualCutToOriginalGoal,
   classifyRevisionSources,
   describeDeliveryFacts,
   findCoSourcedTtsPair,
   formatPlaybackTimestamp,
   getProposalAutoEdit,
+  getProposalAutoEditReason,
   rankWorkVideoDeliveries,
   summarizeWorkStageStatus,
 } from "../src/client/agent/work-workbench-model.js";
@@ -24,6 +26,7 @@ import type {
   Message,
   MessageInput,
   Proposal,
+  ProposalAutoEditReason,
   ProposalAutoEditState,
   Run,
   Snapshot,
@@ -147,6 +150,7 @@ function flowProposalFixture(options: {
   acceptedRunId?: string | null;
   priceDisclosure?: string;
   autoEdit?: ProposalAutoEditState | undefined;
+  autoEditReason?: ProposalAutoEditReason | undefined;
 }): Proposal {
   const count = options.count ?? 1;
   const operations = Array.from({ length: count }, (_, idx) => ({
@@ -181,6 +185,7 @@ function flowProposalFixture(options: {
     acceptedRunId: options.acceptedRunId ?? "run-1",
     acceptanceBlocker: null,
     ...(options.autoEdit !== undefined ? { autoEdit: options.autoEdit } : {}),
+    ...(options.autoEditReason !== undefined ? { autoEditReason: options.autoEditReason } : {}),
     priceDisclosure: options.priceDisclosure ?? "本次生成 1 条 Flow 原片，核价 10 Flow 视频积分。",
     spec: {
       type: "paid_production",
@@ -550,6 +555,61 @@ describe("EXEC2 P0 工作台体验验收", () => {
       <RunCard run={runWithMutedMedia} proposals={[{ ...plannedProposal, autoEdit: "stopped" }]} onCancel={() => {}} onOpen={() => {}} simulated={false} />,
     );
     expect(screen.getByText(/自动剪合已取消，已生成的原片已保留；查看后可手动要求剪辑或合并/)).toBeVisible();
+
+    // 4. 细分反馈区分用户停手、要求变更、执行失败与中性结束（不统一报“自动剪合已取消”，也不虚构已交付草稿）
+    const changedProposal = { ...plannedProposal, state: "accepted" as const, acceptedRunId: "run-dur", autoEdit: "stopped" as const, autoEditReason: "instruction_changed" as const };
+    expect(getProposalAutoEditReason(changedProposal)).toBe("instruction_changed");
+    expect(canManualCutToOriginalGoal("stopped", "instruction_changed")).toBe(false);
+    expect(canManualCutToOriginalGoal("stopped", "user_stopped")).toBe(true);
+    expect(canManualCutToOriginalGoal("failed", null)).toBe(true);
+    expect(canManualCutToOriginalGoal("completed", null)).toBe(true);
+
+    rerender(
+      <ProposalCard proposal={changedProposal} onAccept={() => {}} onReply={() => {}} busy={false} onOpen={() => {}} onOpenRun={() => {}} />,
+    );
+    expect(screen.getByRole("button", { name: "已受理 · 要求已变更" })).toBeDisabled();
+    expect(screen.getByText("已按新要求停止原自动剪合，生成进度请看制作记录")).toBeVisible();
+
+    rerender(
+      <RunCard run={runWithMutedMedia} proposals={[changedProposal]} onCancel={() => {}} onOpen={() => {}} simulated={false} />,
+    );
+    expect(screen.getByText(/已按新要求停止原自动剪合，已生成的原片已保留/)).toBeVisible();
+
+    const failedProposal = { ...plannedProposal, state: "accepted" as const, acceptedRunId: "run-dur", autoEdit: "failed" as const };
+    rerender(
+      <ProposalCard proposal={failedProposal} onAccept={() => {}} onReply={() => {}} busy={false} onOpen={() => {}} onOpenRun={() => {}} />,
+    );
+    expect(screen.getByRole("button", { name: "已受理 · 自动剪合未完成" })).toBeDisabled();
+    expect(screen.getByText(/自动剪合未完成.*不会自动重新付费/)).toBeVisible();
+
+    rerender(
+      <RunCard run={runWithMutedMedia} proposals={[failedProposal]} onCancel={() => {}} onOpen={() => {}} simulated={false} />,
+    );
+    expect(screen.getByText(/自动剪合未完成，已生成的原片已保留.*不会自动重新付费/)).toBeVisible();
+
+    const completedProposal = { ...plannedProposal, state: "accepted" as const, acceptedRunId: "run-dur", autoEdit: "completed" as const };
+    rerender(
+      <ProposalCard proposal={completedProposal} onAccept={() => {}} onReply={() => {}} busy={false} onOpen={() => {}} onOpenRun={() => {}} />,
+    );
+    expect(screen.getByRole("button", { name: "已受理 · 接续已结束" })).toBeDisabled();
+    expect(screen.queryByText(/自动剪合已取消/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已交付草稿/)).not.toBeInTheDocument();
+
+    const baseWork: Work = {
+      id: "work-auto",
+      title: "海湾 20 秒",
+      revision: 1,
+      reviewGroups: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const statusChanged = summarizeWorkStageStatus({ work: baseWork, runs: [runWithMutedMedia], proposals: [changedProposal], artifacts: [], revisions: {} });
+    expect(statusChanged.stepLabel).toBe("原片已保留 · 要求已变更");
+    const statusFailed = summarizeWorkStageStatus({ work: baseWork, runs: [runWithMutedMedia], proposals: [failedProposal], artifacts: [], revisions: {} });
+    expect(statusFailed.stepLabel).toBe("原片已保留 · 自动剪合未完成");
+    expect(statusFailed.stepTone).toBe("warning");
+    const statusCompleted = summarizeWorkStageStatus({ work: baseWork, runs: [runWithMutedMedia], proposals: [completedProposal], artifacts: [], revisions: {} });
+    expect(statusCompleted.stepLabel).toBe("原片已保留 · 自动接续已结束");
   });
 
   it("多镜部分就绪可点内联预览 + 换/补一镜与按原目标剪合进入可编辑对话且零 POST", async () => {

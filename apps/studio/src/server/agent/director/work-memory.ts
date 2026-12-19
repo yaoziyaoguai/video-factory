@@ -63,6 +63,16 @@ export interface DirectorReferenceSample {
   status: "pending_sample" | "sample_ready" | "approved";
 }
 
+export interface DirectorSubtitleDeliveryMemory {
+  artifactId: string;
+  revisionId: string;
+  revisionNumber: number;
+  cueCount: number;
+  alignment?: "tts_word" | "local_asr" | null;
+  sourceArtifactId?: string | null;
+  sourceRevisionId?: string | null;
+}
+
 export interface DirectorWorkMemory {
   goal?: {
     targetDurationSeconds?: number | null;
@@ -75,6 +85,7 @@ export interface DirectorWorkMemory {
   shots: DirectorShotNote[];
   constraints: string[];
   referenceSamples: DirectorReferenceSample[];
+  latestSubtitle?: DirectorSubtitleDeliveryMemory;
   lastSourceMessageId?: string | null;
 }
 
@@ -269,6 +280,27 @@ function sanitizeMemory(raw: Partial<DirectorWorkMemory>): DirectorWorkMemory {
         ...(r.sampleRunId !== undefined ? { sampleRunId: r.sampleRunId ? trimText(r.sampleRunId) : null } : {}),
         status: r.status,
       })),
+    ...(raw.latestSubtitle
+      && trimText(raw.latestSubtitle.artifactId)
+      && trimText(raw.latestSubtitle.revisionId)
+      && Number.isInteger(raw.latestSubtitle.revisionNumber)
+      && raw.latestSubtitle.revisionNumber >= 1
+      && Number.isInteger(raw.latestSubtitle.cueCount)
+      && raw.latestSubtitle.cueCount >= 0
+      ? {
+          latestSubtitle: {
+            artifactId: trimText(raw.latestSubtitle.artifactId),
+            revisionId: trimText(raw.latestSubtitle.revisionId),
+            revisionNumber: raw.latestSubtitle.revisionNumber,
+            cueCount: raw.latestSubtitle.cueCount,
+            ...(raw.latestSubtitle.alignment === "tts_word" || raw.latestSubtitle.alignment === "local_asr"
+              ? { alignment: raw.latestSubtitle.alignment }
+              : {}),
+            ...(trimText(raw.latestSubtitle.sourceArtifactId) ? { sourceArtifactId: trimText(raw.latestSubtitle.sourceArtifactId) } : {}),
+            ...(trimText(raw.latestSubtitle.sourceRevisionId) ? { sourceRevisionId: trimText(raw.latestSubtitle.sourceRevisionId) } : {}),
+          },
+        }
+      : {}),
     lastSourceMessageId: raw.lastSourceMessageId ?? null,
   };
 }
@@ -292,6 +324,7 @@ function projectMemoryForProactiveContext(
     shots: memory.shots,
     constraints: memory.constraints,
     referenceSamples: memory.referenceSamples,
+    ...(memory.latestSubtitle ? { latestSubtitle: memory.latestSubtitle } : {}),
     lastSourceMessageId: memory.lastSourceMessageId ?? null,
   };
   const omittedSections: DirectorMemoryOmissionSummary["omittedSections"] = {};
@@ -584,6 +617,7 @@ export function upsertWorkDirectorMemory(
       shots: [...shotsByLabel.values()],
       constraints: [...base.constraints, ...normalizedIncomingConstraints],
       referenceSamples: [...samplesByKey.values()],
+      ...(base.latestSubtitle ? { latestSubtitle: base.latestSubtitle } : {}),
       lastSourceMessageId: sourceMessageId ?? base.lastSourceMessageId ?? null,
     });
   }
@@ -621,6 +655,46 @@ export function syncReferenceSampleOnRunSucceeded(
   if (!changed) return;
   stmt(db, "UPDATE director_work_memory SET revision = revision + 1, memory_json = ?, updated_at = ? WHERE work_id = ?")
     .run(canonicalJson(sanitizeMemory({ ...existing.memory, referenceSamples: updated })), now, scope.workId);
+}
+
+/**
+ * 仅在当前作品已存在导演记忆行时，按字幕确切修订（artifactId + revisionId）去重同步非正文派生元数据；
+ * 同一修订重复调用不递增版本，异常不静默吞没以便上层保留失败可见性。
+ */
+export function syncSubtitleDeliveryMemory(
+  db: AgentDatabase,
+  now: string,
+  scope: { ownerId: string; conversationId: string; workId: string },
+  delivery: DirectorSubtitleDeliveryMemory,
+): { updated: boolean; deduplicated: boolean; revision: number | null } {
+  if (!hasDirectorWorkMemoryTable(db)) {
+    return { updated: false, deduplicated: false, revision: null };
+  }
+  const existing = readWorkDirectorMemoryRow(db, scope.ownerId, scope.conversationId, scope.workId);
+  if (!existing) {
+    return { updated: false, deduplicated: false, revision: null };
+  }
+  const prev = existing.memory.latestSubtitle;
+  if (
+    prev
+    && prev.artifactId === delivery.artifactId
+    && prev.revisionId === delivery.revisionId
+    && prev.revisionNumber === delivery.revisionNumber
+    && prev.cueCount === delivery.cueCount
+  ) {
+    return { updated: false, deduplicated: true, revision: existing.revision };
+  }
+  const next = sanitizeMemory({
+    ...existing.memory,
+    latestSubtitle: delivery,
+  });
+  const nextRevision = existing.revision + 1;
+  stmt(db, `
+    UPDATE director_work_memory
+    SET revision = ?, memory_json = ?, updated_at = ?
+    WHERE work_id = ? AND owner_id = ? AND conversation_id = ?
+  `).run(nextRevision, canonicalJson(next), now, scope.workId, scope.ownerId, scope.conversationId);
+  return { updated: true, deduplicated: false, revision: nextRevision };
 }
 
 export function readWorkDirectorView(

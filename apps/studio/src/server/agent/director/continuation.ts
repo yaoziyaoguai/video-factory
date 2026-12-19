@@ -1,10 +1,15 @@
 import type {
+  Message,
   ProductionSpec,
+  ProposalAutoEditReason,
   ProposalAutoEditState,
+  ReviewConfirmation,
   RevisionRef,
   Target,
-  ToolProductionIntent,
+  WorkReviewConfirmation,
+  StandaloneArtifactConfirmation,
 } from "../../../shared/agent/generated/contracts.js";
+import { sameContentSource } from "../creative-work.js";
 import { stmt, type AgentDatabase } from "../db.js";
 import { insertEvent } from "../event-log.js";
 import {
@@ -30,6 +35,7 @@ import {
   hasExplicitRecentUploadBackReference,
   hasExplicitSubtitleDelegation,
   isContinuationCancelOrDefer,
+  isExplicitInstructionChange,
   isPureStatusInquiry,
 } from "./delegation-intent.js";
 
@@ -526,48 +532,382 @@ export function armProposalContinuation(
   return { armed: true, updatedDisclosure, continuationId };
 }
 
-/** 检查自原委托消息之后是否已有取消/延后/新指令，若有返回取消原因。 */
-function supersedingReasonAfter(
+/** 写入时与回查时共用的统一用户消息事实（零字段截断，保证两处判定永远一致）。 */
+export interface ContinuationUserMessageFact {
+  kind: MessageRow["kind"];
+  text: string;
+  target: Target | null;
+  references: { proposalIds: string[]; runIds: string[] };
+  requestId?: string | null;
+  state?: MessageRow["state"];
+  feedback?: { workId?: string | null } | null;
+  uploads?: readonly unknown[] | null;
+  librarySelections?: readonly unknown[] | null;
+  reviewContext?: Message["reviewContext"] | null;
+  reviewConfirmation?: ReviewConfirmation | null;
+}
+
+export interface ProposalAutoEditProjection {
+  autoEdit: ProposalAutoEditState;
+  autoEditReason?: ProposalAutoEditReason;
+}
+
+export type ContinuationMessageDecision =
+  | { effect: "preserve" }
+  | { effect: "defer"; requestId: string }
+  | { effect: "cancel"; reason: "user_cancelled_or_deferred" | "superseded_by_new_instruction" };
+
+interface ContinuationFrozenInputs {
+  revisionsByArtifact: Map<string, Set<string>>;
+  reviewInputByKey: Map<string, ProductionSpec["reviewInputs"][number]>;
+  targetGroupId: string | null;
+  targetItemId: string | null;
+  runOutputRevisions: Set<string>;
+}
+
+function explicitWorkIdFromFact(fact: ContinuationUserMessageFact): string | null {
+  if (fact.target?.workId) return fact.target.workId;
+  if (fact.reviewContext?.workId) return fact.reviewContext.workId;
+  if (fact.feedback?.workId) return fact.feedback.workId;
+  if (fact.reviewConfirmation && "workId" in fact.reviewConfirmation && fact.reviewConfirmation.workId) {
+    return fact.reviewConfirmation.workId;
+  }
+  return null;
+}
+
+function messageRowToContinuationFact(msg: MessageRow): ContinuationUserMessageFact {
+  const refs = msg.references_json
+    ? (JSON.parse(msg.references_json) as { proposalIds?: string[]; runIds?: string[] })
+    : {};
+  return {
+    kind: msg.kind,
+    text: msg.text,
+    target: msg.target_json ? (JSON.parse(msg.target_json) as Target) : null,
+    references: {
+      proposalIds: Array.isArray(refs.proposalIds) ? refs.proposalIds : [],
+      runIds: Array.isArray(refs.runIds) ? refs.runIds : [],
+    },
+    requestId: msg.request_id,
+    state: msg.state,
+    feedback: msg.feedback_json ? (JSON.parse(msg.feedback_json) as { workId?: string | null }) : null,
+    uploads: msg.uploads_json ? (JSON.parse(msg.uploads_json) as unknown[]) : null,
+    librarySelections: msg.library_selections_json ? (JSON.parse(msg.library_selections_json) as unknown[]) : null,
+    reviewContext: msg.review_context_json ? (JSON.parse(msg.review_context_json) as Message["reviewContext"]) : null,
+    reviewConfirmation: msg.review_confirmation_json
+      ? (JSON.parse(msg.review_confirmation_json) as ReviewConfirmation)
+      : null,
+  };
+}
+
+/** 按需加载一次本接续冻结的输入与交付目标，在同次消息回查中跨多条消息复用。 */
+function loadContinuationFrozenInputs(
   db: AgentDatabase,
-  cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "proposal_id" | "run_id" | "source_message_seq">,
-): string | null {
+  cont: Pick<ContinuationRow, "proposal_id" | "run_id" | "delegation_json">,
+): ContinuationFrozenInputs {
+  const revisionsByArtifact = new Map<string, Set<string>>();
+  const registerRevision = (artifactId: string, revisionId: string) => {
+    let set = revisionsByArtifact.get(artifactId);
+    if (!set) {
+      set = new Set<string>();
+      revisionsByArtifact.set(artifactId, set);
+    }
+    set.add(revisionId);
+  };
+
+  const revisionIdsToResolve = new Set<string>();
+  if (cont.delegation_json) {
+    const delegation = JSON.parse(cont.delegation_json) as Partial<ContinuationDelegationPayload>;
+    for (const revId of delegation.allowedRevisionIds ?? []) revisionIdsToResolve.add(revId);
+  }
+
+  const pRow = stmt(db, "SELECT spec_json FROM proposals WHERE id = ?")
+    .get(cont.proposal_id) as { spec_json?: string | null } | undefined;
+  const proposalSpec = pRow?.spec_json ? (JSON.parse(pRow.spec_json) as ProductionSpec) : null;
+
+  const reviewInputByKey = new Map<string, ProductionSpec["reviewInputs"][number]>();
+  if (proposalSpec) {
+    for (const src of proposalSpec.inputSources ?? []) {
+      if (src.kind === "artifact_revision") registerRevision(src.artifactId, src.revisionId);
+    }
+    for (const op of proposalSpec.operations ?? []) {
+      for (const inp of op.inputs ?? []) {
+        if (inp.kind === "artifact_revision") registerRevision(inp.artifactId, inp.revisionId);
+        else if (inp.kind === "project_revision") {
+          registerRevision(inp.projectRevision.artifactId, inp.projectRevision.revisionId);
+        }
+      }
+    }
+    for (const ri of proposalSpec.reviewInputs ?? []) {
+      reviewInputByKey.set(`${ri.groupId}:${ri.itemId}`, ri);
+      if (ri.source.kind === "artifact_revision") registerRevision(ri.source.artifactId, ri.source.revisionId);
+    }
+  }
+
+  const runOutputRevisions = new Set<string>();
+  if (cont.run_id) {
+    const outs = stmt(db, `
+      SELECT output_revision_id FROM production_operations
+      WHERE run_id = ? AND state = 'succeeded' AND output_revision_id IS NOT NULL
+    `).pluck().all(cont.run_id) as string[];
+    for (const revId of outs) {
+      runOutputRevisions.add(revId);
+      revisionIdsToResolve.add(revId);
+    }
+  }
+
+  if (revisionIdsToResolve.size > 0) {
+    const rows = stmt(db, `
+      SELECT id, artifact_id FROM artifact_revisions
+      WHERE id IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify([...revisionIdsToResolve])) as Array<{ id: string; artifact_id: string }>;
+    for (const row of rows) registerRevision(row.artifact_id, row.id);
+  }
+
+  return {
+    revisionsByArtifact,
+    reviewInputByKey,
+    targetGroupId: proposalSpec?.outputTarget?.group.mode === "existing" ? proposalSpec.outputTarget.group.groupId : null,
+    targetItemId: proposalSpec?.outputTarget?.item.mode === "existing" ? proposalSpec.outputTarget.item.itemId : null,
+    runOutputRevisions,
+  };
+}
+
+/**
+ * 核实一次纯认可（action === "approve"）是否变更了本接续冻结/依赖的输入或交付目标：
+ * 复用已有来源比较（sameContentSource）与冻结修订集合，不重复扫描提案。
+ */
+function doesPlainApprovalChangeContinuationInputs(
+  frozen: ContinuationFrozenInputs,
+  confirmation: WorkReviewConfirmation | StandaloneArtifactConfirmation,
+): boolean {
+  if ("kind" in confirmation) {
+    const known = frozen.revisionsByArtifact.get(confirmation.artifactId);
+    return Boolean(known && !known.has(confirmation.revisionId));
+  }
+
+  for (const item of confirmation.items) {
+    if (
+      frozen.targetGroupId
+      && frozen.targetItemId
+      && confirmation.groupId === frozen.targetGroupId
+      && item.itemId === frozen.targetItemId
+    ) {
+      if (item.source.kind !== "artifact_revision" || !frozen.runOutputRevisions.has(item.source.revisionId)) {
+        return true;
+      }
+    }
+    const matchedReviewInput = frozen.reviewInputByKey.get(`${confirmation.groupId}:${item.itemId}`);
+    if (matchedReviewInput) {
+      if (matchedReviewInput.source.kind !== item.source.kind) return true;
+      if (matchedReviewInput.source.kind === "artifact_revision" && item.source.kind === "artifact_revision") {
+        if (!sameContentSource(matchedReviewInput.source, item.source)) return true;
+      } else if (matchedReviewInput.source.kind === "message_text" && item.source.kind === "message_text") {
+        if (matchedReviewInput.source.messageId !== item.source.messageId) return true;
+      }
+    }
+    if (item.source.kind === "artifact_revision") {
+      const known = frozen.revisionsByArtifact.get(item.source.artifactId);
+      if (known && !known.has(item.source.revisionId)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 核实某条后到用户请求是否为本接续绑定的作品新建了实质替代产出（提案、修订、生产单或剪辑建议任务）：
+ * - 全部走 request_id / source_request_id 索引，避免全库扫描；
+ * - 同一作品纯认可、纯只读工具、纯文本回复、独立无作品文稿及其他作品的产出均不命中。
+ */
+function hasWorkSubstantiveOutputForRequest(
+  db: AgentDatabase,
+  cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "proposal_id" | "run_id">,
+  requestId: string,
+): boolean {
+  const newProposal = stmt(db, `
+    SELECT 1
+    FROM tool_invocations ti
+    JOIN proposals p ON p.id = ti.proposal_id
+    WHERE ti.owner_id = ? AND ti.request_id = ?
+      AND p.conversation_id = ? AND p.id <> ?
+      AND json_extract(p.spec_json, '$.workId') = ?
+    LIMIT 1
+  `).get(cont.owner_id, requestId, cont.conversation_id, cont.proposal_id, cont.work_id);
+  if (newProposal) return true;
+
+  const newRevision = stmt(db, `
+    SELECT 1
+    FROM artifact_revisions r
+    JOIN artifacts a ON a.id = r.artifact_id
+    WHERE r.request_id = ?
+      AND a.owner_id = ? AND a.conversation_id = ?
+      AND (a.work_id = ? OR json_extract(r.creation_binding_json, '$.workId') = ?)
+    LIMIT 1
+  `).get(requestId, cont.owner_id, cont.conversation_id, cont.work_id, cont.work_id);
+  if (newRevision) return true;
+
+  const newRun = stmt(db, `
+    SELECT 1
+    FROM production_runs
+    WHERE owner_id = ? AND conversation_id = ? AND source_request_id = ? AND work_id = ?
+      AND id <> COALESCE(?, '')
+    LIMIT 1
+  `).get(cont.owner_id, cont.conversation_id, requestId, cont.work_id, cont.run_id);
+  if (newRun) return true;
+
+  const newEditJob = stmt(db, `
+    SELECT 1
+    FROM edit_jobs
+    WHERE owner_id = ? AND conversation_id = ? AND request_id = ? AND work_id = ?
+    LIMIT 1
+  `).get(cont.owner_id, cont.conversation_id, requestId, cont.work_id);
+  return Boolean(newEditJob);
+}
+
+type ContinuationScopeRow = Pick<
+  ContinuationRow,
+  "owner_id" | "conversation_id" | "work_id" | "source_request_id" | "continuation_request_id" | "proposal_id" | "run_id" | "source_message_seq" | "delegation_json"
+>;
+
+/**
+ * 统一的用户消息对在途接续影响判定（入库、绑定、排队、队列领取、启动、执行前、请求结束复核与重启回查共用唯一真相）：
+ * - 显式指向其他作品的消息跨作品隔离（preserve）；
+ * - 结构化审阅确认按按钮动作与实际来源判定（同作品纯认可且未改冻结输入 -> preserve；纯认可文案中的自定义标题不触发停手扫描）；
+ * - 精确绑定本单的确认消息豁免（preserve）；
+ * - 明确停手/取消/延后 -> cancel(user_cancelled_or_deferred)；
+ * - 结构化明确变更（continue/uploads/librarySelections/feedback）与自由文本明确撤回旧素材授权/改指令 -> cancel(superseded_by_new_instruction)；
+ * - 其他非明确冲突的自由文本聊天（不再靠白名单枚举）：
+ *   关联请求仍在 queued/running 时返回 defer 延后判断；
+ *   请求执行完后，仅当该请求为本作品新建了提案、修订或生产单（含剪辑建议）才判 cancel(superseded_by_new_instruction)，否则 preserve。
+ */
+export function classifyUserMessageForContinuation(
+  db: AgentDatabase,
+  cont: ContinuationScopeRow,
+  fact: ContinuationUserMessageFact,
+  getFrozenInputs?: () => ContinuationFrozenInputs,
+): ContinuationMessageDecision {
+  const explicitWorkId = explicitWorkIdFromFact(fact);
+  if (explicitWorkId !== null && explicitWorkId !== cont.work_id) {
+    return { effect: "preserve" };
+  }
+
+  // 结构化审阅按钮动作直接以结构化字段与实际来源为准，不对其模板文案（可能含自定义标题如“先别剪”）做自由文本取消扫描。
+  if (fact.reviewConfirmation) {
+    const conf = fact.reviewConfirmation;
+    if ("kind" in conf) {
+      if (conf.kind === "adopt_preview") {
+        return { effect: "cancel", reason: "superseded_by_new_instruction" };
+      }
+      const frozen = getFrozenInputs ? getFrozenInputs() : loadContinuationFrozenInputs(db, cont);
+      return doesPlainApprovalChangeContinuationInputs(frozen, conf)
+        ? { effect: "cancel", reason: "superseded_by_new_instruction" }
+        : { effect: "preserve" };
+    }
+    if (conf.action === "approve_and_continue" || conf.action === "finalize_video") {
+      return { effect: "cancel", reason: "superseded_by_new_instruction" };
+    }
+    const frozen = getFrozenInputs ? getFrozenInputs() : loadContinuationFrozenInputs(db, cont);
+    return doesPlainApprovalChangeContinuationInputs(frozen, conf)
+      ? { effect: "cancel", reason: "superseded_by_new_instruction" }
+      : { effect: "preserve" };
+  }
+
+  const isCancelOrDefer = isContinuationCancelOrDefer(fact.text);
+  // 豁免仅限已绑定 run 且同时引用该 proposalId + runId 的非取消绑定确认消息（acceptMessage 落库产物）。
+  if (
+    !isCancelOrDefer
+    && cont.run_id !== null
+    && fact.references.proposalIds.includes(cont.proposal_id)
+    && fact.references.runIds.includes(cont.run_id)
+  ) {
+    return { effect: "preserve" };
+  }
+
+  if (isCancelOrDefer) {
+    return { effect: "cancel", reason: "user_cancelled_or_deferred" };
+  }
+
+  if (
+    fact.reviewContext?.intent === "continue"
+    || (fact.uploads && fact.uploads.length > 0)
+    || (fact.librarySelections && fact.librarySelections.length > 0)
+    || fact.kind === "feedback"
+  ) {
+    return { effect: "cancel", reason: "superseded_by_new_instruction" };
+  }
+
+  if (isExplicitInstructionChange(fact.text)) {
+    return { effect: "cancel", reason: "superseded_by_new_instruction" };
+  }
+
+  const reqId = fact.requestId ?? null;
+  if (!reqId || reqId === cont.source_request_id || reqId === cont.continuation_request_id) {
+    return { effect: "preserve" };
+  }
+  const req = stmt(db, "SELECT state FROM requests WHERE id = ? AND owner_id = ?")
+    .get(reqId, cont.owner_id) as { state: RequestRow["state"] } | undefined;
+  if (!req) {
+    // sendNew/sendReviewConfirmation 事务内先写 messages 再写 requests；未落 requests 行时按消息入库态判断。
+    return fact.state === "queued" || fact.state === "running"
+      ? { effect: "defer", requestId: reqId }
+      : { effect: "preserve" };
+  }
+  if (req.state === "queued") {
+    return { effect: "defer", requestId: reqId };
+  }
+  if (hasWorkSubstantiveOutputForRequest(db, cont, reqId)) {
+    return { effect: "cancel", reason: "superseded_by_new_instruction" };
+  }
+  if (req.state === "running") {
+    return { effect: "defer", requestId: reqId };
+  }
+  return { effect: "preserve" };
+}
+
+/**
+ * 统一评估自原委托消息之后的所有用户消息：
+ * - 任一消息触发 cancel 时立即返回 cancel（显式停手/改指令/已有同作品产出优先级最高）；
+ * - 否则若存在仍在途的待观察普通聊天请求返回 defer（可按 queue_seq 排除排在已运行接续之后的普通排队聊天，防止自锁）；
+ * - 全部清白返回 preserve。
+ */
+export function evaluateLaterUserMessages(
+  db: AgentDatabase,
+  cont: ContinuationScopeRow,
+  options?: { ignoreQueuedAfterSeq?: number },
+): ContinuationMessageDecision {
   const laterUserMessages = stmt(db, `
     SELECT * FROM messages
     WHERE conversation_id = ? AND owner_id = ? AND role = 'user' AND created_seq > ?
     ORDER BY created_seq ASC
   `).all(cont.conversation_id, cont.owner_id, cont.source_message_seq) as MessageRow[];
 
+  let frozenCache: ContinuationFrozenInputs | null = null;
+  const getFrozenInputs = () => {
+    if (!frozenCache) frozenCache = loadContinuationFrozenInputs(db, cont);
+    return frozenCache;
+  };
+  let deferredRequestId: string | null = null;
   for (const msg of laterUserMessages) {
-    // 豁免仅限已绑定 run 且同时引用该 proposalId + runId 的非取消绑定确认消息（acceptMessage 落库产物）。
-    if (isBoundConfirmationForProposal(msg, cont.proposal_id, cont.run_id)) continue;
-    const msgWorkId = explicitWorkIdFromMessageRow(msg);
-    if (isContinuationCancelOrDefer(msg.text)) {
-      if (msgWorkId === null || msgWorkId === cont.work_id) {
-        return "user_cancelled_or_deferred";
+    const decision = classifyUserMessageForContinuation(db, cont, messageRowToContinuationFact(msg), getFrozenInputs);
+    if (decision.effect === "cancel") return decision;
+    if (decision.effect === "defer" && deferredRequestId === null) {
+      if (options?.ignoreQueuedAfterSeq !== undefined) {
+        const req = stmt(db, "SELECT state, queue_seq FROM requests WHERE id = ? AND owner_id = ?")
+          .get(decision.requestId, cont.owner_id) as { state: RequestRow["state"]; queue_seq: number } | undefined;
+        if (req && req.state === "queued" && req.queue_seq > options.ignoreQueuedAfterSeq) {
+          continue;
+        }
       }
-      continue;
+      deferredRequestId = decision.requestId;
     }
-    if (msgWorkId !== null && msgWorkId !== cont.work_id) {
-      // 显式指向其他作品的对话不干扰当前作品。
-      continue;
-    }
-    if (msg.kind === "chat" && !msg.review_confirmation_json && isPureStatusInquiry(msg.text)) {
-      // 纯只读进度询问既不触发编辑，也不取消等待中的接续。
-      continue;
-    }
-    return "superseded_by_new_instruction";
   }
-  return null;
+  return deferredRequestId !== null ? { effect: "defer", requestId: deferredRequestId } : { effect: "preserve" };
 }
 
-function isBoundConfirmationForProposal(
-  msg: Pick<MessageRow, "references_json" | "text">,
-  proposalId: string,
-  runId: string | null,
-): boolean {
-  if (!runId || isContinuationCancelOrDefer(msg.text)) return false;
-  const refs = JSON.parse(msg.references_json) as { proposalIds?: string[]; runIds?: string[] };
-  return Boolean(refs.proposalIds?.includes(proposalId) && refs.runIds?.includes(runId));
+function continuationRequestQueueSeq(db: AgentDatabase, cont: Pick<ContinuationRow, "owner_id" | "continuation_request_id">): number | undefined {
+  if (!cont.continuation_request_id) return undefined;
+  const row = stmt(db, "SELECT queue_seq FROM requests WHERE id = ? AND owner_id = ?")
+    .get(cont.continuation_request_id, cont.owner_id) as { queue_seq: number } | undefined;
+  return row?.queue_seq;
 }
 
 /**
@@ -601,10 +941,10 @@ export function bindContinuationToRun(
       .run(now, row.id);
     return { bound: false };
   }
-  const superseded = supersedingReasonAfter(db, row);
-  if (superseded) {
+  const evaluation = evaluateLaterUserMessages(db, row);
+  if (evaluation.effect === "cancel") {
     stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
-      .run(superseded, now, row.id);
+      .run(evaluation.reason, now, row.id);
     return { bound: false };
   }
   const changed = stmt(db, `
@@ -617,23 +957,74 @@ export function bindContinuationToRun(
 
 function hasContinuationTable(db: AgentDatabase): boolean {
   // 历史库迁移测试（如 v39 -> v40）在尚未执行 v43 前也会调用 insertMessage 等通用写入口；
-  // 仅在建表前显式跳过接续钩子，不吞运行时正常 SQL 异常。
+  // 仅保留此处建表前跳过检查，不吞运行时正常 SQL 异常。
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'director_continuations'").get());
 }
 
-/** 将持久化的接续状态映射为对外结构化字段 Proposal.autoEdit（取消/失败/未交付统一映射为 stopped）。 */
+function sameAutoEditProjection(a: ProposalAutoEditProjection, b: ProposalAutoEditProjection): boolean {
+  return a.autoEdit === b.autoEdit && a.autoEditReason === b.autoEditReason;
+}
+
+/** 将持久化的接续状态与已存原因映射为对外结构化字段（零额外表扫描；无交付单的 completed 映射为中性 completed）。 */
+export function mapContinuationToAutoEditDetail(
+  row: Pick<ContinuationRow, "state" | "delivery_run_id"> & { cancel_reason?: string | null },
+  proposalState?: "ready" | "stale" | "expired" | "accepted",
+): ProposalAutoEditProjection {
+  if (row.delivery_run_id) return { autoEdit: "submitted" };
+  if (row.state === "armed_on_proposal") {
+    if (proposalState === "expired" || proposalState === "stale") {
+      return { autoEdit: "stopped", autoEditReason: "proposal_expired" };
+    }
+    return { autoEdit: "planned" };
+  }
+  if (row.state === "waiting_for_run") return { autoEdit: "waiting" };
+  if (row.state === "enqueued" || row.state === "running") return { autoEdit: "processing" };
+  if (row.state === "completed") return { autoEdit: "completed" };
+  if (row.state === "failed") return { autoEdit: "failed" };
+  if (row.state === "expired") return { autoEdit: "stopped", autoEditReason: "proposal_expired" };
+  const reason = row.cancel_reason ?? null;
+  if (reason === "superseded_by_new_instruction") {
+    return { autoEdit: "stopped", autoEditReason: "instruction_changed" };
+  }
+  if (
+    reason === "user_cancelled_or_deferred"
+    || reason === "user_stopped"
+    || reason === "source_request_stopped"
+    || reason === "run_cancelled"
+  ) {
+    return { autoEdit: "stopped", autoEditReason: "user_stopped" };
+  }
+  if (
+    reason === "run_failed"
+    || reason === "run_has_unknown_attempt"
+    || reason === "missing_model_binding"
+  ) {
+    return { autoEdit: "failed" };
+  }
+  if (reason === "proposal_replaced" || reason === "proposal_not_ready") {
+    return { autoEdit: "stopped", autoEditReason: "proposal_expired" };
+  }
+  return { autoEdit: "stopped" };
+}
+
+/** 将持久化的接续状态映射为对外结构化字段 Proposal.autoEdit。 */
 export function mapContinuationToAutoEdit(
-  row: Pick<ContinuationRow, "state" | "delivery_run_id">,
+  row: Pick<ContinuationRow, "state" | "delivery_run_id"> & { cancel_reason?: string | null },
   proposalState?: "ready" | "stale" | "expired" | "accepted",
 ): ProposalAutoEditState {
-  if (row.delivery_run_id) return "submitted";
-  if (row.state === "armed_on_proposal") {
-    if (proposalState === "expired" || proposalState === "stale") return "stopped";
-    return "planned";
-  }
-  if (row.state === "waiting_for_run") return "waiting";
-  if (row.state === "enqueued" || row.state === "running") return "processing";
-  return "stopped";
+  return mapContinuationToAutoEditDetail(row, proposalState).autoEdit;
+}
+
+/** 单次读取某提案的 autoEdit + autoEditReason 结构化投影（无绑定委托时返回 undefined）。 */
+export function readProposalAutoEditDetail(
+  db: AgentDatabase,
+  proposalId: string,
+  proposalState?: "ready" | "stale" | "expired" | "accepted",
+): ProposalAutoEditProjection | undefined {
+  if (!hasContinuationTable(db)) return undefined;
+  const row = stmt(db, "SELECT state, delivery_run_id, cancel_reason FROM director_continuations WHERE proposal_id = ?")
+    .get(proposalId) as Pick<ContinuationRow, "state" | "delivery_run_id" | "cancel_reason"> | undefined;
+  return row ? mapContinuationToAutoEditDetail(row, proposalState) : undefined;
 }
 
 /** 单次读取某提案的 autoEdit 结构化状态（无绑定委托时返回 undefined，不写字段）。 */
@@ -642,10 +1033,31 @@ export function readProposalAutoEdit(
   proposalId: string,
   proposalState?: "ready" | "stale" | "expired" | "accepted",
 ): ProposalAutoEditState | undefined {
-  if (!hasContinuationTable(db)) return undefined;
-  const row = stmt(db, "SELECT state, delivery_run_id FROM director_continuations WHERE proposal_id = ?")
-    .get(proposalId) as Pick<ContinuationRow, "state" | "delivery_run_id"> | undefined;
-  return row ? mapContinuationToAutoEdit(row, proposalState) : undefined;
+  return readProposalAutoEditDetail(db, proposalId, proposalState)?.autoEdit;
+}
+
+/** 批量读取整页/多条提案的 autoEdit + autoEditReason 结构化投影（单条查询，避免 N+1）。 */
+export function batchReadProposalAutoEditDetails(
+  db: AgentDatabase,
+  proposals: readonly { id: string; state?: "ready" | "stale" | "expired" | "accepted" }[],
+): Map<string, ProposalAutoEditProjection> {
+  const result = new Map<string, ProposalAutoEditProjection>();
+  if (proposals.length === 0 || !hasContinuationTable(db)) return result;
+  const stateById = new Map(proposals.map(p => [p.id, p.state]));
+  const rows = stmt(db, `
+    SELECT proposal_id, state, delivery_run_id, cancel_reason
+    FROM director_continuations
+    WHERE proposal_id IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify([...stateById.keys()])) as {
+    proposal_id: string;
+    state: ContinuationState;
+    delivery_run_id: string | null;
+    cancel_reason: string | null;
+  }[];
+  for (const row of rows) {
+    result.set(row.proposal_id, mapContinuationToAutoEditDetail(row, stateById.get(row.proposal_id)));
+  }
+  return result;
 }
 
 /** 批量读取整页/多条提案的 autoEdit 结构化状态（单条查询，避免 N+1）。 */
@@ -654,19 +1066,8 @@ export function batchReadProposalAutoEdits(
   proposals: readonly { id: string; state?: "ready" | "stale" | "expired" | "accepted" }[],
 ): Map<string, ProposalAutoEditState> {
   const result = new Map<string, ProposalAutoEditState>();
-  if (proposals.length === 0 || !hasContinuationTable(db)) return result;
-  const stateById = new Map(proposals.map(p => [p.id, p.state]));
-  const rows = stmt(db, `
-    SELECT proposal_id, state, delivery_run_id
-    FROM director_continuations
-    WHERE proposal_id IN (SELECT value FROM json_each(?))
-  `).all(JSON.stringify([...stateById.keys()])) as {
-    proposal_id: string;
-    state: ContinuationState;
-    delivery_run_id: string | null;
-  }[];
-  for (const row of rows) {
-    result.set(row.proposal_id, mapContinuationToAutoEdit(row, stateById.get(row.proposal_id)));
+  for (const [id, detail] of batchReadProposalAutoEditDetails(db, proposals)) {
+    result.set(id, detail.autoEdit);
   }
   return result;
 }
@@ -686,6 +1087,31 @@ function emitProposalAutoEditChanged(db: AgentDatabase, now: string, proposalId:
   });
 }
 
+function cancelContinuationRowAndNotify(
+  db: AgentDatabase,
+  now: string,
+  row: Pick<ContinuationRow, "id" | "owner_id" | "proposal_id" | "state" | "delivery_run_id" | "cancel_reason" | "continuation_request_id">,
+  reason: string,
+): void {
+  const prev = mapContinuationToAutoEditDetail(row);
+  stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
+    .run(reason, now, row.id);
+  const next = mapContinuationToAutoEditDetail({
+    state: "cancelled",
+    delivery_run_id: row.delivery_run_id,
+    cancel_reason: reason,
+  });
+  if (!sameAutoEditProjection(prev, next)) {
+    emitProposalAutoEditChanged(db, now, row.proposal_id);
+  }
+  if (row.continuation_request_id) {
+    const req = getRequestRow(db, row.owner_id, row.continuation_request_id);
+    if (req && req.state === "queued") {
+      stopQueuedRequest(db, now, req, false);
+    }
+  }
+}
+
 export function hasWaitingContinuationForRun(db: AgentDatabase, runId: string): boolean {
   if (!hasContinuationTable(db)) return false;
   return Boolean(
@@ -701,25 +1127,13 @@ export function cancelContinuationForRun(db: AgentDatabase, now: string, runId: 
     WHERE run_id = ? AND state IN ('waiting_for_run', 'enqueued', 'running')
   `).get(runId) as ContinuationRow | undefined;
   if (!row) return false;
-  const prevAutoEdit = mapContinuationToAutoEdit(row);
-  stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
-    .run(reason, now, row.id);
-  const nextAutoEdit = mapContinuationToAutoEdit({ state: "cancelled", delivery_run_id: row.delivery_run_id });
-  if (nextAutoEdit !== prevAutoEdit) {
-    emitProposalAutoEditChanged(db, now, row.proposal_id);
-  }
-  if (row.continuation_request_id) {
-    const req = getRequestRow(db, row.owner_id, row.continuation_request_id);
-    if (req && req.state === "queued") {
-      stopQueuedRequest(db, now, req);
-    }
-  }
+  cancelContinuationRowAndNotify(db, now, row, reason);
   return true;
 }
 
 /**
  * 新用户消息落库时（conversation-store.insertMessage 同事务内）调用：
- * 保护取消、延后、新指令，不误伤跨作品对话、绑定确认消息与纯只读进度查询。
+ * 与绑定/排队/启动/执行前/重启回查共用同一份消息事实与 classifyUserMessageForContinuation 判定。
  */
 export function handleUserMessageForContinuations(
   db: AgentDatabase,
@@ -727,13 +1141,7 @@ export function handleUserMessageForContinuations(
   input: {
     ownerId: string;
     conversationId: string;
-    kind: MessageRow["kind"];
-    text: string;
-    target: Target | null;
-    references: { proposalIds: string[]; runIds: string[] };
-    reviewContext?: { workId?: string | null } | null;
-    reviewConfirmation?: { workId?: string | null } | null;
-  },
+  } & ContinuationUserMessageFact,
 ): void {
   if (!hasContinuationTable(db)) return;
   const active = stmt(db, `
@@ -743,41 +1151,10 @@ export function handleUserMessageForContinuations(
   `).all(input.conversationId, input.ownerId) as ContinuationRow[];
   if (active.length === 0) return;
 
-  const explicitWorkId = input.target?.workId ?? input.reviewContext?.workId ?? input.reviewConfirmation?.workId ?? null;
-  const isCancelOrDefer = isContinuationCancelOrDefer(input.text);
-  const isStatusOnly = !isCancelOrDefer && input.kind === "chat" && !input.reviewConfirmation && isPureStatusInquiry(input.text);
-
   for (const cont of active) {
-    // 豁免仅限已绑定 run 且同时引用该 proposalId + runId 的非取消绑定确认消息：
-    // ProductionService.acceptMessage 会先 admit/bindContinuationToRun 写入 cont.run_id，
-    // 再落库同时携带 proposalIds + runIds 的确认消息；只带 proposalId 的回复消息（如“不要自动剪只要原片/改提示词”）绝不豁免。
-    if (
-      !isCancelOrDefer
-      && cont.run_id !== null
-      && input.references.proposalIds.includes(cont.proposal_id)
-      && input.references.runIds.includes(cont.run_id)
-    ) {
-      continue;
-    }
-    if (explicitWorkId !== null && explicitWorkId !== cont.work_id) {
-      // 跨作品隔离：针对其他作品的消息不影响本作品。
-      continue;
-    }
-    if (isStatusOnly) continue;
-
-    const prevAutoEdit = mapContinuationToAutoEdit(cont);
-    const reason = isCancelOrDefer ? "user_cancelled_or_deferred" : "superseded_by_new_instruction";
-    stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
-      .run(reason, now, cont.id);
-    if (mapContinuationToAutoEdit({ state: "cancelled", delivery_run_id: cont.delivery_run_id }) !== prevAutoEdit) {
-      emitProposalAutoEditChanged(db, now, cont.proposal_id);
-    }
-    if (cont.continuation_request_id) {
-      const req = getRequestRow(db, cont.owner_id, cont.continuation_request_id);
-      if (req && req.state === "queued") {
-        stopQueuedRequest(db, now, req);
-      }
-    }
+    const decision = classifyUserMessageForContinuation(db, cont, input);
+    if (decision.effect !== "cancel") continue;
+    cancelContinuationRowAndNotify(db, now, cont, decision.reason);
   }
 }
 
@@ -785,10 +1162,14 @@ export function handleUserMessageForContinuations(
 export function handleRequestStopForContinuations(db: AgentDatabase, now: string, requestId: string): void {
   if (!hasContinuationTable(db)) return;
   const affected = stmt(db, `
-    SELECT id, proposal_id, state, delivery_run_id FROM director_continuations
+    SELECT id, proposal_id, state, delivery_run_id, cancel_reason, source_request_id, continuation_request_id
+    FROM director_continuations
     WHERE (source_request_id = ? AND state = 'armed_on_proposal')
        OR (continuation_request_id = ? AND state IN ('enqueued', 'running'))
-  `).all(requestId, requestId) as Pick<ContinuationRow, "id" | "proposal_id" | "state" | "delivery_run_id">[];
+  `).all(requestId, requestId) as Pick<
+    ContinuationRow,
+    "id" | "proposal_id" | "state" | "delivery_run_id" | "cancel_reason" | "source_request_id" | "continuation_request_id"
+  >[];
   if (affected.length === 0) return;
   stmt(db, `
     UPDATE director_continuations
@@ -801,7 +1182,13 @@ export function handleRequestStopForContinuations(db: AgentDatabase, now: string
     WHERE continuation_request_id = ? AND state IN ('enqueued', 'running')
   `).run(now, requestId);
   for (const row of affected) {
-    if (mapContinuationToAutoEdit(row) !== mapContinuationToAutoEdit({ state: "cancelled", delivery_run_id: row.delivery_run_id })) {
+    const reason = row.source_request_id === requestId && row.state === "armed_on_proposal"
+      ? "source_request_stopped"
+      : "user_stopped";
+    if (!sameAutoEditProjection(
+      mapContinuationToAutoEditDetail(row),
+      mapContinuationToAutoEditDetail({ state: "cancelled", delivery_run_id: row.delivery_run_id, cancel_reason: reason }),
+    )) {
       emitProposalAutoEditChanged(db, now, row.proposal_id);
     }
   }
@@ -936,8 +1323,10 @@ export function enqueueContinuationOnRunTerminal(
   `).get(cont.work_id);
   if (pendingEditJob) return failGuard("edit_job_pending");
 
-  const superseded = supersedingReasonAfter(db, cont);
-  if (superseded) return failGuard(superseded);
+  const evaluation = evaluateLaterUserMessages(db, cont);
+  if (evaluation.effect === "cancel") return failGuard(evaluation.reason);
+  // 存在仍在执行的非明确冲突后到普通消息：延后判断，保持 waiting_for_run，待该请求结束后统一复核有无同作品替代产出。
+  if (evaluation.effect === "defer") return null;
 
   const speechSubtitleHandoff = !isPartialFailureRecovery
     ? resolveContinuationSpeechSubtitleTarget(db, cont, { allowWaitingOrEnqueued: true })
@@ -1021,7 +1410,99 @@ export function enqueueContinuationOnRunTerminal(
   return { conversationId: cont.conversation_id, continuationId: cont.id, requestId };
 }
 
-/** 启动/重启恢复：清理过期/已终结运行的接续，并补唤醒在崩溃窗口内尚未入队的已完成运行。 */
+/** 检查绑定到已终结运行的 waiting_for_run 接续，满足条件时原子入队，返回是否成功入队。 */
+function tryEnqueueTerminalWaitingContinuation(
+  db: AgentDatabase,
+  now: string,
+  cont: ContinuationRow,
+): EnqueuedContinuation | null {
+  if (cont.state !== "waiting_for_run" || !cont.run_id) return null;
+  const run = stmt(db, "SELECT * FROM production_runs WHERE id = ?").get(cont.run_id) as RunRow | undefined;
+  if (!run) return null;
+  if (run.state === "succeeded" || run.state === "failed") {
+    const outputs = stmt(db, `
+      SELECT r.artifact_id AS artifactId, r.id AS revisionId
+      FROM production_operations o
+      JOIN artifact_revisions r ON r.id = o.output_revision_id
+      WHERE o.run_id = ? AND o.state = 'succeeded'
+      ORDER BY o.rowid ASC
+    `).all(run.id) as RevisionRef[];
+    return enqueueContinuationOnRunTerminal(db, now, run, outputs);
+  }
+  if (run.state === "cancelled") {
+    cancelContinuationForRun(db, now, run.id, "run_cancelled");
+  }
+  return null;
+}
+
+/**
+ * 队列领取（claimNextRequest）前复核接续请求：
+ * - 非接续请求直接返回 "not_continuation"；
+ * - 若已触发取消（停手/改指令/同作品替代产出），同步取消接续并停止该排队请求，返回 "cancelled"；
+ * - 若仍有未执行完的待观察普通用户请求，返回 "defer"，由队列将其顺延到队尾先执行用户消息，彻底避免死锁；
+ * - 无冲突返回 "ready"。
+ */
+export function resolveQueuedContinuationForClaim(
+  db: AgentDatabase,
+  now: string,
+  requestId: string,
+): "not_continuation" | "ready" | "defer" | "cancelled" {
+  const cont = getContinuationForRequest(db, requestId);
+  if (!cont) return "not_continuation";
+  if (cont.state !== "enqueued") {
+    const req = getRequestRow(db, cont.owner_id, requestId);
+    if (req && req.state === "queued") stopQueuedRequest(db, now, req, false);
+    return "cancelled";
+  }
+  const evaluation = evaluateLaterUserMessages(db, cont);
+  if (evaluation.effect === "cancel") {
+    cancelContinuationRowAndNotify(db, now, cont, evaluation.reason);
+    return "cancelled";
+  }
+  if (evaluation.effect === "defer") {
+    return "defer";
+  }
+  return "ready";
+}
+
+/**
+ * 在任一普通请求进入终态（finalizeTurn / stopQueuedRequest）同一事务内复核同会话活跃接续：
+ * - 若该请求给某接续绑定的作品新建了提案、修订或生产单（或存在更早取消信号），立即撤销该接续并推 proposal.changed；
+ * - 若该请求无同作品产出、且队列中已无其他待观察普通用户请求，且某 waiting_for_run 接续的触发运行已终结，立即补入队；
+ * - 返回是否新入队了接续请求（便于调用方在循环外按需唤醒 runner）。
+ */
+export function recheckContinuationsAfterRequestTerminal(
+  db: AgentDatabase,
+  now: string,
+  conversationId: string,
+  ownerId: string,
+  finishedRequestId: string,
+): boolean {
+  if (!hasContinuationTable(db)) return false;
+  const rows = stmt(db, `
+    SELECT * FROM director_continuations
+    WHERE conversation_id = ? AND owner_id = ?
+      AND state IN ('armed_on_proposal', 'waiting_for_run', 'enqueued')
+      AND COALESCE(continuation_request_id, '') <> ?
+  `).all(conversationId, ownerId, finishedRequestId) as ContinuationRow[];
+  let enqueuedAny = false;
+  for (const cont of rows) {
+    const evaluation = evaluateLaterUserMessages(db, cont);
+    if (evaluation.effect === "cancel") {
+      cancelContinuationRowAndNotify(db, now, cont, evaluation.reason);
+      continue;
+    }
+    if (evaluation.effect === "defer") continue;
+    if (cont.state === "waiting_for_run") {
+      if (tryEnqueueTerminalWaitingContinuation(db, now, cont)) {
+        enqueuedAny = true;
+      }
+    }
+  }
+  return enqueuedAny;
+}
+
+/** 启动/重启恢复：清理过期/已终结运行的接续，回查在途消息，并补唤醒崩溃窗口内尚未入队的已完成运行。 */
 export function reconcileDirectorContinuations(db: AgentDatabase, clock: AgentClock): string[] {
   if (!hasContinuationTable(db)) return [];
   const toKick = new Set<string>();
@@ -1042,33 +1523,42 @@ export function reconcileDirectorContinuations(db: AgentDatabase, clock: AgentCl
       for (const row of expiring) emitProposalAutoEditChanged(db, now, row.proposal_id);
     }
 
+    const armed = stmt(db, "SELECT * FROM director_continuations WHERE state = 'armed_on_proposal'")
+      .all() as ContinuationRow[];
+    for (const cont of armed) {
+      const evaluation = evaluateLaterUserMessages(db, cont);
+      if (evaluation.effect === "cancel") cancelContinuationRowAndNotify(db, now, cont, evaluation.reason);
+    }
+
     const waiting = stmt(db, "SELECT * FROM director_continuations WHERE state = 'waiting_for_run' AND run_id IS NOT NULL")
       .all() as ContinuationRow[];
     for (const cont of waiting) {
-      const run = stmt(db, "SELECT * FROM production_runs WHERE id = ?").get(cont.run_id!) as RunRow | undefined;
-      if (!run) continue;
-      if (run.state === "succeeded" || run.state === "failed") {
-        const outputs = stmt(db, `
-          SELECT r.artifact_id AS artifactId, r.id AS revisionId
-          FROM production_operations o
-          JOIN artifact_revisions r ON r.id = o.output_revision_id
-          WHERE o.run_id = ? AND o.state = 'succeeded'
-          ORDER BY o.rowid ASC
-        `).all(run.id) as RevisionRef[];
-        const enqueued = enqueueContinuationOnRunTerminal(db, now, run, outputs);
-        if (enqueued) toKick.add(enqueued.conversationId);
-      } else if (run.state === "cancelled") {
-        cancelContinuationForRun(db, now, run.id, "run_cancelled");
+      const evaluation = evaluateLaterUserMessages(db, cont);
+      if (evaluation.effect === "cancel") {
+        cancelContinuationRowAndNotify(db, now, cont, evaluation.reason);
+        continue;
       }
+      // 存在排队中的普通聊天请求时暂不抢跑入队，待该请求跑完由 finalizeTurn 统一复核并唤醒。
+      if (evaluation.effect === "defer") continue;
+      const enqueued = tryEnqueueTerminalWaitingContinuation(db, now, cont);
+      if (enqueued) toKick.add(enqueued.conversationId);
     }
 
     const queued = stmt(db, `
-      SELECT c.conversation_id
+      SELECT c.*
       FROM director_continuations c
       JOIN requests r ON r.id = c.continuation_request_id
       WHERE c.state = 'enqueued' AND r.state = 'queued'
-    `).all() as { conversation_id: string }[];
-    for (const row of queued) toKick.add(row.conversation_id);
+    `).all() as ContinuationRow[];
+    for (const cont of queued) {
+      const evaluation = evaluateLaterUserMessages(db, cont);
+      if (evaluation.effect === "cancel") {
+        cancelContinuationRowAndNotify(db, now, cont, evaluation.reason);
+        continue;
+      }
+      // 即便存在 defer，也唤醒队列：claimNextRequest 会把该接续顺延到待执行普通用户请求之后，绝不死锁。
+      toKick.add(cont.conversation_id);
+    }
   }).immediate();
   return [...toKick];
 }
@@ -1091,16 +1581,20 @@ export function toActiveContinuationContext(row: ContinuationRow): ActiveContinu
   };
 }
 
-/** ConversationRunner 领取接续请求后进入 running；若期间已被取消则拒绝执行。 */
+/** ConversationRunner 领取接续请求后进入 running；若期间已被取消则拒绝执行，若存在更早的在途待观察用户请求则保持 enqueued 延后。 */
 export function startContinuationTurn(db: AgentDatabase, now: string, requestId: string): ContinuationRow | null {
   const row = getContinuationForRequest(db, requestId);
   if (!row) return null;
   if (row.state !== "enqueued") return null;
-  const superseded = supersedingReasonAfter(db, row);
-  if (superseded) {
+  const contSeq = continuationRequestQueueSeq(db, row);
+  const evaluation = evaluateLaterUserMessages(db, row, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined);
+  if (evaluation.effect === "cancel") {
     const changed = stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=? AND state='enqueued'")
-      .run(superseded, now, row.id);
+      .run(evaluation.reason, now, row.id);
     if (changed.changes === 1) emitProposalAutoEditChanged(db, now, row.proposal_id);
+    return null;
+  }
+  if (evaluation.effect === "defer") {
     return null;
   }
   const changed = stmt(db, `
@@ -1121,17 +1615,29 @@ export function finishContinuationTurn(
   const row = getContinuationForRequest(db, requestId);
   if (!row) return;
   if (row.state !== "running" && row.state !== "enqueued") return;
-  const prevAutoEdit = mapContinuationToAutoEdit(row);
-  const nextState: ContinuationState = outcome === "completed" ? "completed" : outcome === "stopped" ? "cancelled" : "failed";
-  const cancelReason = outcome === "completed" ? null : (reason ?? (outcome === "stopped" ? "user_stopped" : "turn_failed"));
+  const prev = mapContinuationToAutoEditDetail(row);
+  let nextState: ContinuationState = outcome === "completed" ? "completed" : outcome === "stopped" ? "cancelled" : "failed";
+  let cancelReason: string | null = outcome === "completed" ? null : (reason ?? (outcome === "stopped" ? "user_stopped" : "turn_failed"));
+  if (outcome === "completed" && row.delivery_run_id === null) {
+    const contSeq = continuationRequestQueueSeq(db, row);
+    const evaluation = evaluateLaterUserMessages(db, row, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined);
+    if (evaluation.effect === "cancel") {
+      nextState = "cancelled";
+      cancelReason = evaluation.reason;
+    }
+  }
   const changed = stmt(db, `
     UPDATE director_continuations
     SET state = ?, cancel_reason = COALESCE(cancel_reason, ?), updated_at = ?
     WHERE id = ? AND state IN ('enqueued', 'running')
   `).run(nextState, cancelReason, now, row.id);
   if (changed.changes === 1) {
-    const nextAutoEdit = mapContinuationToAutoEdit({ state: nextState, delivery_run_id: row.delivery_run_id });
-    if (nextAutoEdit !== prevAutoEdit) {
+    const next = mapContinuationToAutoEditDetail({
+      state: nextState,
+      delivery_run_id: row.delivery_run_id,
+      cancel_reason: row.cancel_reason ?? cancelReason,
+    });
+    if (!sameAutoEditProjection(prev, next)) {
       emitProposalAutoEditChanged(db, now, row.proposal_id);
     }
   }
@@ -1140,19 +1646,23 @@ export function finishContinuationTurn(
 export function markInterruptedContinuation(db: AgentDatabase, now: string, requestId: string): void {
   if (!hasContinuationTable(db)) return;
   const row = stmt(db, `
-    SELECT id, proposal_id, state, delivery_run_id FROM director_continuations
+    SELECT id, proposal_id, state, delivery_run_id, cancel_reason FROM director_continuations
     WHERE continuation_request_id = ? AND state IN ('enqueued', 'running')
-  `).get(requestId) as Pick<ContinuationRow, "id" | "proposal_id" | "state" | "delivery_run_id"> | undefined;
+  `).get(requestId) as Pick<ContinuationRow, "id" | "proposal_id" | "state" | "delivery_run_id" | "cancel_reason"> | undefined;
   if (!row) return;
-  const prevAutoEdit = mapContinuationToAutoEdit(row);
+  const prev = mapContinuationToAutoEditDetail(row);
   const changed = stmt(db, `
     UPDATE director_continuations
     SET state = 'failed', cancel_reason = 'interrupted_on_restart', updated_at = ?
     WHERE id = ? AND state IN ('enqueued', 'running')
   `).run(now, row.id);
   if (changed.changes === 1) {
-    const nextAutoEdit = mapContinuationToAutoEdit({ state: "failed", delivery_run_id: row.delivery_run_id });
-    if (nextAutoEdit !== prevAutoEdit) {
+    const next = mapContinuationToAutoEditDetail({
+      state: "failed",
+      delivery_run_id: row.delivery_run_id,
+      cancel_reason: "interrupted_on_restart",
+    });
+    if (!sameAutoEditProjection(prev, next)) {
       emitProposalAutoEditChanged(db, now, row.proposal_id);
     }
   }
@@ -1214,10 +1724,11 @@ export function requireLiveContinuation(
   if (row.state !== "running") {
     throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续已被取消或已结束，不能继续执行。");
   }
-  const superseded = supersedingReasonAfter(db, row);
-  if (superseded) {
+  const contSeq = continuationRequestQueueSeq(db, row);
+  const evaluation = evaluateLaterUserMessages(db, row, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined);
+  if (evaluation.effect === "cancel") {
     stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=? WHERE id=? AND state='running'")
-      .run(superseded, row.id);
+      .run(evaluation.reason, row.id);
     throw new AgentToolError("AUTHORIZATION_REQUIRED", "用户已发出取消或新指令，自动接续已中止。");
   }
   return row;
@@ -1377,7 +1888,7 @@ export function resolveContinuationSpeechSubtitleTarget(
   db: AgentDatabase,
   cont: Pick<
     ContinuationRow,
-    "id" | "owner_id" | "conversation_id" | "work_id" | "source_message_id" | "source_message_seq" | "proposal_id" | "run_id" | "delivery_run_id" | "state" | "delegation_json"
+    "id" | "owner_id" | "conversation_id" | "work_id" | "source_request_id" | "continuation_request_id" | "source_message_id" | "source_message_seq" | "proposal_id" | "run_id" | "delivery_run_id" | "state" | "delegation_json"
   >,
   options?: { allowWaitingOrEnqueued?: boolean },
 ): ContinuationSpeechSubtitleHandoff | null {
@@ -1385,7 +1896,9 @@ export function resolveContinuationSpeechSubtitleTarget(
     ? cont.state === "waiting_for_run" || cont.state === "enqueued" || cont.state === "running"
     : cont.state === "running";
   if (!validState || !cont.run_id || cont.delivery_run_id !== null) return null;
-  if (supersedingReasonAfter(db, cont)) return null;
+  const contSeq = continuationRequestQueueSeq(db, cont);
+  const evaluation = evaluateLaterUserMessages(db, cont, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined);
+  if (evaluation.effect === "cancel") return null;
 
   const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
   const sourceMessage = getMessageRow(db, cont.owner_id, cont.source_message_id);
@@ -1787,7 +2300,10 @@ export function isFlowRunAuthorizedByContinuation(
   const cont = getContinuationForRequest(db, request.id);
   if (!cont || cont.state !== "running" || !cont.run_id) return false;
   if (cont.owner_id !== request.owner_id || cont.conversation_id !== request.conversation_id) return false;
-  if (supersedingReasonAfter(db, cont)) return false;
+  const contSeq = continuationRequestQueueSeq(db, cont);
+  if (evaluateLaterUserMessages(db, cont, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined).effect === "cancel") {
+    return false;
+  }
 
   const sourceMessage = getMessageRow(db, cont.owner_id, cont.source_message_id);
   if (!sourceMessage || sourceMessage.role !== "user" || !detectFullFilmDelegation(sourceMessage.text).delegated) {

@@ -1,6 +1,14 @@
 # Frame v1 的行为约定
 
-本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.67**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.68**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+
+**0.1.68 继续制作、自动剪合和字幕回执**
+
+- 工作台发送“用这版继续”时，`ReviewContext` 除 `workId`、`groupId` 和 `intent=continue` 外，还需提供 `itemId` 和 `source`。修订按 `artifactId`、`revisionId`、`digest` 核验。消息稿按 `messageId` 和原文核验。普通聊天仍可只带组信息。
+- 先验证身份、会话归属并处理同命令同正文的合法重放，重放返回请求的当前状态。新请求缺少准确绑定或已偏离当前认可稿时，返回 409 `STALE_REVISION`。同组在途时只合并动作及来源一致的请求，发生冲突则返回 409 `RUN_BUSY`，不写新回执。领取及执行前再次检查来源。
+- 回执丢失时，浏览器按账号和会话核对 `GET /conversations/{conversationId}/messages/commands/{commandId}`。未查到时，替代请求可带 `supersedesCommandId`。旧命令已受理则返回 409 `RUN_BUSY`，否则新命令受理与旧命令作废在同一事务完成，迟到的旧请求无法再次受理。
+- `Proposal.autoEdit` 新增 `completed` 和 `failed`。仅 `stopped` 时按实际情况提供 `autoEditReason`，区分用户停手、要求变更及提案到期。接续结束不保证已有成片，播放和下载以真实交付为准。
+- `SubtitleReceipt.cueCount` 表示回执所指修订的字幕条数。旧回执可能缺少该字段，需按指定修订读取。展示当前审阅状态时另行核对最新稿，不能把用户后来保存的新稿算作原始交付。
 
 **0.1.67 实拍对话衔接。** 只有整版实拍按 `visual_and_dialogue` 授权精选时才安排自动衔接。模型可提出画面建议，本地根据选段顺序、词界、声音强度、画幅、锁定和预算核验，实际采纳的处理保存到本次不可变的 `EditDecision.assembly`。仅画面、口播和局部授权不触发整版处理。旧版没有此字段时沿用原剪点。
 

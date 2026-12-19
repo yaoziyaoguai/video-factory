@@ -744,6 +744,7 @@ function findManualUnapprovedSubtitleForSource(
           artifact: { artifactId: art.id, revisionId: rev.id },
           revisionNumber: rev.revision_number,
           workId: work.id,
+          cueCount: parsed.cues.length,
         };
       }
     }
@@ -1260,6 +1261,7 @@ export function registerTtsVoiceAndSubtitle(
     artifact: { artifactId: subtitleArtifactId, revisionId: subtitleRevision.id },
     revisionNumber: subtitleRevision.revision_number,
     workId: input.work.id,
+    cueCount: input.track.cues.length,
   };
 }
 
@@ -1309,7 +1311,13 @@ export function registerSubtitle(
       const existingRev = getRevisionRow(db, reusable.draft.artifactId, reusable.draft.revisionId)!;
       // 后续校对是用户的明确文字决定，新的识音请求不能把它换回机器稿。
       if (isManualSubtitleRevision(db, existingRev)) {
-        return { artifact: { artifactId: existingArt.id, revisionId: existingRev.id }, revisionNumber: existingRev.revision_number, workId: work.id };
+        const existingContent = rowToArtifactRevision(existingRev).content;
+        return {
+          artifact: { artifactId: existingArt.id, revisionId: existingRev.id },
+          revisionNumber: existingRev.revision_number,
+          workId: work.id,
+          ...(existingContent.format === "subtitles" ? { cueCount: existingContent.cues.length } : {}),
+        };
       }
       const reuseBinding: CreationBinding = {
         workId: work.id,
@@ -1352,6 +1360,7 @@ export function registerSubtitle(
         artifact: { artifactId: existingArt.id, revisionId: nextRev.id },
         revisionNumber: nextRev.revision_number,
         workId: work.id,
+        cueCount: track.cues.length,
       };
     }
   }
@@ -1449,7 +1458,264 @@ export function registerSubtitle(
     artifact: { artifactId: id, revisionId: revision.id },
     revisionNumber: revision.revision_number,
     workId: work?.id ?? null,
+    cueCount: track.cues.length,
   };
+}
+
+/**
+ * 仅从指定修订本身补齐缺失的 cueCount（兼容旧版 command_receipts 回执）；
+ * 严禁猜数或跨修订读取，无法核实时保持缺省。
+ */
+export function hydrateSubtitleReceiptCueCount(
+  db: AgentDatabase,
+  scope: Scope,
+  receipt: SubtitleReceipt,
+): SubtitleReceipt {
+  if (typeof receipt.cueCount === "number" && Number.isInteger(receipt.cueCount) && receipt.cueCount >= 0) {
+    return receipt;
+  }
+  const art = getArtifactRow(db, scope.ownerId, receipt.artifact.artifactId);
+  if (!art || art.conversation_id !== scope.conversationId) return receipt;
+  const rev = getRevisionRow(db, receipt.artifact.artifactId, receipt.artifact.revisionId);
+  if (!rev) return receipt;
+  const content = rowToArtifactRevision(rev).content;
+  if (content.format !== "subtitles") return receipt;
+  return { ...receipt, cueCount: content.cues.length };
+}
+
+export interface SubtitleDeliveryStatus {
+  artifactId: string;
+  revisionId: string;
+  revisionNumber: number;
+  workId: string | null;
+  /** 本次提交所指确切修订的真实字幕条数；绝不猜数、绝不跨修订读取。 */
+  cueCount: number | null;
+  alignment: "tts_word" | "local_asr" | null;
+  source: RevisionRef | null;
+  /** 本次直接沿用了用户已手改的未认可字幕稿。 */
+  manualPreserved: boolean;
+  /** 工作台当前最新头修订（捕获收尾前用户已保存 v2 等并发改动）。 */
+  currentRevisionId: string;
+  currentRevisionNumber: number;
+  currentCueCount: number | null;
+  supersededByNewerDraft: boolean;
+  reviewState: "pending_review" | "approved" | "superseded_pending" | "superseded_approved" | "standalone";
+  approvedRevisionNumber: number | null;
+  /** 当前未认可且仍生效的配音字幕校对提示（不泄漏整份字幕正文）；已认可或用户手改清除后为 null。 */
+  reviewNotice: string | null;
+  /** 同作品内其他尚未认可的待审项数量（不含本字幕项）。 */
+  otherPendingCount: number;
+}
+
+function hasSubtitleRevisionApproval(
+  db: AgentDatabase,
+  scope: Scope,
+  workId: string,
+  ref: RevisionRef,
+): boolean {
+  return Boolean(
+    db.prepare(`
+      SELECT 1 FROM work_review_confirmations
+      WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
+        AND action IN ('approve', 'approve_and_continue')
+        AND json_extract(subject_json, '$.kind') = 'artifact_revision'
+        AND json_extract(subject_json, '$.artifactId') = ?
+        AND json_extract(subject_json, '$.revisionId') = ?
+      LIMIT 1
+    `).get(scope.ownerId, scope.conversationId, workId, ref.artifactId, ref.revisionId),
+  );
+}
+
+/**
+ * 基于数据库实时状态核对已提交字幕修订的真实条数、最新草稿版本与审阅状态；
+ * 不读取、不返回任何字幕正文，不扩大回读授权。
+ */
+export function inspectSubtitleDeliveryStatus(
+  db: AgentDatabase,
+  scope: Scope,
+  receipt: SubtitleReceipt,
+): SubtitleDeliveryStatus {
+  const art = getArtifactRow(db, scope.ownerId, receipt.artifact.artifactId);
+  const scopedArt = art && art.conversation_id === scope.conversationId ? art : undefined;
+  const committedRev = scopedArt
+    ? getRevisionRow(db, receipt.artifact.artifactId, receipt.artifact.revisionId)
+    : undefined;
+  const committedContent = committedRev ? rowToArtifactRevision(committedRev).content : null;
+  const committedTrack = committedContent?.format === "subtitles" ? committedContent : null;
+
+  const committedCueCount = committedTrack
+    ? committedTrack.cues.length
+    : (typeof receipt.cueCount === "number" && Number.isInteger(receipt.cueCount) && receipt.cueCount >= 0
+      ? receipt.cueCount
+      : null);
+  const committedRevisionNumber = committedRev?.revision_number ?? receipt.revisionNumber;
+  const manualPreserved = committedRev ? isManualSubtitleRevision(db, committedRev) : false;
+
+  const base: SubtitleDeliveryStatus = {
+    artifactId: receipt.artifact.artifactId,
+    revisionId: receipt.artifact.revisionId,
+    revisionNumber: committedRevisionNumber,
+    workId: receipt.workId,
+    cueCount: committedCueCount,
+    alignment: committedTrack?.alignment ?? null,
+    source: committedTrack?.source ?? null,
+    manualPreserved,
+    currentRevisionId: receipt.artifact.revisionId,
+    currentRevisionNumber: committedRevisionNumber,
+    currentCueCount: committedCueCount,
+    supersededByNewerDraft: false,
+    reviewState: "standalone",
+    approvedRevisionNumber: null,
+    reviewNotice: null,
+    otherPendingCount: 0,
+  };
+
+  if (!receipt.workId || !scopedArt) return base;
+  const work = getWorkRow(db, scope.ownerId, receipt.workId);
+  if (!work || work.conversation_id !== scope.conversationId) return base;
+  const state = parseCreationState(work);
+  const binding = committedRev?.creation_binding_json
+    ? (JSON.parse(committedRev.creation_binding_json) as CreationBinding)
+    : null;
+
+  let boundGroup: StoredReviewGroup | undefined;
+  let boundItem: StoredReviewItem | undefined;
+  if (binding) {
+    boundGroup = state.groups.find((g) => g.id === binding.groupId);
+    boundItem = boundGroup?.items.find((i) => i.id === binding.itemId);
+  }
+  if (!boundItem) {
+    for (const candidateGroup of state.groups) {
+      const hit = candidateGroup.items.find((i) =>
+        i.role === "subtitle" && (
+          (i.draft?.kind === "artifact_revision" && i.draft.artifactId === receipt.artifact.artifactId)
+          || (i.approved?.kind === "artifact_revision" && i.approved.artifactId === receipt.artifact.artifactId)
+        ),
+      );
+      if (hit) {
+        boundGroup = candidateGroup;
+        boundItem = hit;
+        break;
+      }
+    }
+  }
+  if (!boundGroup || !boundItem) return base;
+
+  const otherPendingCount = state.groups
+    .flatMap((g) => g.items)
+    .filter((item) => item.id !== boundItem.id && item.draft !== null && !sameContentSource(item.approved, item.draft))
+    .length;
+
+  const liveDraftRef: RevisionRef | null =
+    boundItem.draft?.kind === "artifact_revision" && boundItem.draft.artifactId === receipt.artifact.artifactId
+      ? { artifactId: boundItem.draft.artifactId, revisionId: boundItem.draft.revisionId }
+      : scopedArt.head_revision_id
+        ? { artifactId: scopedArt.id, revisionId: scopedArt.head_revision_id }
+        : null;
+
+  let currentRevisionId = receipt.artifact.revisionId;
+  let currentRevisionNumber = committedRevisionNumber;
+  let currentCueCount = committedCueCount;
+  let supersededByNewerDraft = false;
+
+  if (liveDraftRef && liveDraftRef.revisionId !== receipt.artifact.revisionId) {
+    const liveRev = getRevisionRow(db, liveDraftRef.artifactId, liveDraftRef.revisionId);
+    const liveContent = liveRev ? rowToArtifactRevision(liveRev).content : null;
+    if (liveRev && liveContent?.format === "subtitles") {
+      currentRevisionId = liveRev.id;
+      currentRevisionNumber = liveRev.revision_number;
+      currentCueCount = liveContent.cues.length;
+      supersededByNewerDraft = true;
+    }
+  }
+
+  const liveTargetRef: RevisionRef = { artifactId: receipt.artifact.artifactId, revisionId: currentRevisionId };
+  const liveApproved =
+    (boundItem.draft !== null && sameContentSource(boundItem.approved, boundItem.draft))
+    || hasSubtitleRevisionApproval(db, scope, work.id, liveTargetRef);
+
+  let approvedRevisionNumber: number | null = null;
+  if (boundItem.approved?.kind === "artifact_revision") {
+    const approvedRev = getRevisionRow(db, boundItem.approved.artifactId, boundItem.approved.revisionId);
+    approvedRevisionNumber = approvedRev?.revision_number ?? (liveApproved ? currentRevisionNumber : null);
+  } else if (liveApproved) {
+    approvedRevisionNumber = currentRevisionNumber;
+  }
+
+  const reviewState: SubtitleDeliveryStatus["reviewState"] = supersededByNewerDraft
+    ? (liveApproved ? "superseded_approved" : "superseded_pending")
+    : (liveApproved ? "approved" : "pending_review");
+
+  const reviewNotice = !liveApproved && boundGroup.nextIntent?.startsWith(SPEECH_CALIBRATION_NOTICE_PREFIX)
+    ? boundGroup.nextIntent
+    : null;
+
+  return {
+    ...base,
+    currentRevisionId,
+    currentRevisionNumber,
+    currentCueCount,
+    supersededByNewerDraft,
+    reviewState,
+    approvedRevisionNumber,
+    reviewNotice,
+    otherPendingCount,
+  };
+}
+
+/**
+ * 基于数据库实时状态生成确定性字幕交付说明（普通单目标快收尾与原生配音接续共用）；
+ * 严禁编造条数、暴露正文或提示不存在的按钮。
+ * includeReviewNotice=false 供写入 Pi 历史消息使用，避免把可能含转写摘录的校对提示带入模型上下文。
+ */
+export function formatSubtitleDeliveryReply(
+  status: SubtitleDeliveryStatus,
+  options: { mode: "direct" | "continuation"; existingDraft?: boolean; includeReviewNotice?: boolean } = { mode: "direct" },
+): string {
+  const countText = (count: number | null) => (count !== null ? `，共 ${count} 条` : "");
+  const includeNotice = options.includeReviewNotice !== false;
+  const noticeLine = status.reviewNotice
+    ? (includeNotice ? `\n${status.reviewNotice}` : "\n工作台附有配音字幕校对提示，请以工作台审阅为准。")
+    : "";
+
+  if (options.mode === "continuation") {
+    const pendingClause = status.otherPendingCount > 0
+      ? `本作品还有 ${status.otherPendingCount} 个其他待审项请先完成审阅，`
+      : "如本作品还有其他待审项请先完成审阅，";
+    if (status.reviewState === "superseded_approved") {
+      return `配音已完成，工作台当前字幕已更新并认可为 v${status.currentRevisionNumber}${countText(status.currentCueCount)}（早先生成的 v${status.revisionNumber}${countText(status.cueCount)} 已被替代），无需重复认可。${pendingClause}全部确认且空闲后可点「用这版字幕继续制作」或在对话中明确要求出片。`;
+    }
+    if (status.reviewState === "superseded_pending") {
+      return `配音已完成，工作台当前已是更新后的字幕草稿 v${status.currentRevisionNumber}${countText(status.currentCueCount)}（已替代刚生成的 v${status.revisionNumber}${countText(status.cueCount)}）。${noticeLine}请在工作台以 v${status.currentRevisionNumber} 为准按需点击「校对字幕」修改保存，再点击「认可 v${status.currentRevisionNumber}」；${pendingClause}处理中无需重复提交，全部确认且空闲后可点「用这版字幕继续制作」或在对话中明确要求出片。`;
+    }
+    if (status.reviewState === "approved") {
+      return `配音已完成，同步字幕 v${status.currentRevisionNumber}${countText(status.currentCueCount)} 已在工作台认可，无需重复认可。${pendingClause}全部确认且空闲后可点「用这版字幕继续制作」或在对话中明确要求出片。`;
+    }
+    const headline = status.manualPreserved
+      ? `配音已完成，已保留你校对过的字幕草稿 v${status.currentRevisionNumber}${countText(status.currentCueCount)}，未覆盖人工修改。`
+      : options.existingDraft
+        ? `配音已完成，同步字幕草稿 v${status.currentRevisionNumber}${countText(status.currentCueCount)} 已就绪。`
+        : `配音已完成，已基于本次配音生成同步字幕草稿 v${status.currentRevisionNumber}${countText(status.currentCueCount)}。`;
+    return `${headline}${noticeLine}请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${status.currentRevisionNumber}」；${pendingClause}处理中无需重复提交，全部确认且空闲后可点「用这版字幕继续制作」或在对话中明确要求出片。`;
+  }
+
+  const extraPending = status.otherPendingCount > 0 ? `本作品另有 ${status.otherPendingCount} 项待审内容。` : "";
+  if (status.reviewState === "superseded_approved") {
+    return `工作台当前字幕已更新并认可为 v${status.currentRevisionNumber}${countText(status.currentCueCount)}（早先生成的 v${status.revisionNumber}${countText(status.cueCount)} 已被替代），无需重复认可。${extraPending}`;
+  }
+  if (status.reviewState === "superseded_pending") {
+    return `工作台当前已是更新后的字幕草稿 v${status.currentRevisionNumber}${countText(status.currentCueCount)}（已替代刚生成的 v${status.revisionNumber}${countText(status.cueCount)}）。可在工作台以 v${status.currentRevisionNumber} 为准点击「校对字幕」并认可 v${status.currentRevisionNumber}。${extraPending}${noticeLine}`;
+  }
+  if (status.reviewState === "approved") {
+    return `字幕 v${status.currentRevisionNumber}${countText(status.currentCueCount)} 已在工作台认可，无需重复认可。${extraPending}`;
+  }
+  if (status.reviewState === "standalone") {
+    return `字幕 v${status.currentRevisionNumber} 已生成${countText(status.currentCueCount)}。可在工作台校对。`;
+  }
+  if (status.manualPreserved) {
+    return `已保留你校对过的字幕草稿 v${status.currentRevisionNumber}${countText(status.currentCueCount)}，未覆盖人工修改。可在工作台继续点击「校对字幕」或认可 v${status.currentRevisionNumber}。${extraPending}${noticeLine}`;
+  }
+  return `字幕 v${status.currentRevisionNumber} 已生成${countText(status.currentCueCount)}。可在工作台点击「校对字幕」校对并认可 v${status.currentRevisionNumber}。${extraPending}${noticeLine}`;
 }
 
 export async function createSubtitle(
@@ -1481,7 +1747,7 @@ export async function createSubtitle(
       }
     : input;
   const prior = checkCommandReceipt<SubtitleReceipt>(db, key, commandBody);
-  if (prior.kind === "replay") return prior.receipt;
+  if (prior.kind === "replay") return hydrateSubtitleReceiptCueCount(db, scope, prior.receipt);
   const current = () => {
     requireActiveConversation(db, ownerId, work.conversation_id);
     const live = requireWork(db, ownerId, work.conversation_id, workId);
@@ -1516,7 +1782,7 @@ export async function createSubtitle(
   if (verifiedPaidSpeech && findManualUnapprovedSubtitleForSource(db, scope, work, input.source)) {
     return db.transaction(() => {
       const again = checkCommandReceipt<SubtitleReceipt>(db, key, commandBody);
-      if (again.kind === "replay") return again.receipt;
+      if (again.kind === "replay") return hydrateSubtitleReceiptCueCount(db, scope, again.receipt);
       request?.check();
       const liveWork = current();
       const existing = findManualUnapprovedSubtitleForSource(db, scope, liveWork, input.source);
@@ -1551,7 +1817,7 @@ export async function createSubtitle(
   };
   return db.transaction(() => {
     const again = checkCommandReceipt<SubtitleReceipt>(db, key, commandBody);
-    if (again.kind === "replay") return again.receipt;
+    if (again.kind === "replay") return hydrateSubtitleReceiptCueCount(db, scope, again.receipt);
     request?.check();
     const liveWork = current();
     const now = clock();
@@ -1649,7 +1915,7 @@ export function editSubtitles(
   };
   return db.transaction(() => {
     const replay = checkCommandReceipt<SubtitleReceipt>(db, key, input);
-    if (replay.kind === "replay") return replay.receipt;
+    if (replay.kind === "replay") return hydrateSubtitleReceiptCueCount(db, scope, replay.receipt);
     // 在写事务内重读最新 artifact 头修订并校验活跃会话，避免跨并发编辑使用事务前过期快照破坏 CAS。
     const currentArtifact = getArtifactRow(db, scope.ownerId, artifact.id);
     if (!currentArtifact) throw new AgentError("NOT_FOUND", "没有找到字幕稿。");
@@ -1719,10 +1985,11 @@ export function editSubtitles(
       entityVersion: revision.revision_number,
       notification: "new_output",
     });
-    const receipt = {
+    const receipt: SubtitleReceipt = {
       artifact: { artifactId: currentArtifact.id, revisionId: revision.id },
       revisionNumber: revision.revision_number,
       workId: currentArtifact.work_id,
+      cueCount: input.cues.length,
     };
     storeCommandReceipt(db, now, key, input, receipt);
     return receipt;

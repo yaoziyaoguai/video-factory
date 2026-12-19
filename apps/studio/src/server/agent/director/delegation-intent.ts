@@ -69,13 +69,40 @@ const ZH_END_TO_END_DELEGATION = /(?:全权(?:委托|托给|交给|负责|交由
 
 const EN_FULL_FILM_DELEGATION = /\b(?:fully\s+delegate|full\s+delegation|handle\s+everything|end[- ]to[- ]end|from\s+generation\s+to\s+editing|authorize\s+you\s+to\s+automatically)\b[^.!?\n]{0,90}\b(?:complete\s+(?:film|video)|final\s+(?:film|cut|video)|assemble|merge|edit|deliver)\b|\b(?:once|after)\s+(?:the\s+)?(?:clips?|shots?|run|generation)\s+(?:finish(?:es)?|complete(?:s)?|are\s+ready)\b[^.!?\n]{0,40}\b(?:automatically|directly)\s+(?:continue|assemble|merge|edit|cut|stitch|deliver)\b[^.!?\n]{0,40}\b(?:final|complete|cut|film|video|deliver)\b/i;
 
-// 显式取消或延后既有自动接续的表达（命中即立刻撤销待接续项）。
-const ZH_EXPLICIT_CANCEL_CONTINUATION = /(?:取消|停止|中止|撤回|放弃|关掉|关闭|别再|不要再?|先别(?:着急|急着?|忙着?)?|暂不|先不|别)[^,。!?;；\n]{0,6}(?:自动|接续|继续(?:剪|合|拼|混剪|成片)|剪辑|剪(?!掉(?:原声|声音|音频|人声|对白|旁白|配乐|音乐))|合并|拼接|混剪|合成)|(?:等(?:我|用户)?(?:看完|看过|确认|说|决定)|先看看?原片|先预览|只看原片|只要[^,。!?;；\n]{0,6}原片|改主意了?|不用自动|别自动|不要自动|暂缓|暂停|稍后再?(?:剪|合|拼)|之后(?:再|全权|剪|合|拼))/;
-const EN_EXPLICIT_CANCEL_CONTINUATION = /\b(?:cancel|stop|abort|pause|hold\s+off(?:\s+on)?|don'?t|do\s+not|never|skip)\b[^.!?\n]{0,32}\b(?:auto(?:matic(?:ally)?)?|continu(?:e|ation)|edit(?:ing)?|cut(?:ting)?|merg(?:e|ing)|assembl(?:e|y|ing)|stitch(?:ing)?)\b|\b(?:wait\s+(?:for\s+me|until)|preview\s+only|just\s+preview|raw\s+clips?\s+only|changed\s+my\s+mind)\b/i;
+// 显式取消、停手、等待或撤销委托授权的表达（命中即明确记为 user_cancelled_or_deferred）。
+const ZH_EXPLICIT_CANCEL_CONTINUATION = /(?:取消|停止|中止|撤[回销]|收回|放弃|关掉|关闭|别再|不要再?|先别(?:着急|急着?|忙着?)?|暂不|先不|别)[^,，。!！?？;；\n]{0,6}(?:自动|接续|继续(?:剪|合|拼|混剪|成片)|剪辑|剪(?!掉(?:原声|声音|音频|人声|对白|旁白|配乐|音乐))|合并|拼接|混剪|合成)|(?:等(?:我|用户)?(?:看完|看过|确认|说|决定)|先看看?原片|先预览|只看原片|只要[^,，。!！?？;；\n]{0,6}原片|改主意了?|不用自动|别自动|不要自动|暂缓|暂停|稍后再?(?:剪|合|拼)|之后(?:再|全权|剪|合|拼)|(?:撤销|撤回|取消|收回)(?:委托|授权))|(?:^|[,，。!！?？;；\s])(?:先|请先?|麻烦先?|还是先?|快|赶紧|立刻|马上)?(?:停|停手|停一?下|停住|停吧|停止(?:制作|处理|任务|当前)?|先停(?:着|一?下|一会儿?)?|中止(?:当前|任务)?|取消(?:委托|任务|当前|掉)?|撤[回销](?:委托|授权|当前)?|放弃(?:当前)?|等一?下|等一?等|先?等等|先?等一?会(?:儿)?|先?别动|不要动|别再动|别(?:做了|弄了|搞了|跑了|动了|继续了?)|(?:不要|不用)(?:做了|弄了|搞了|继续了?)|先不(?:做了|弄了|搞了|继续了?)|先?算了|先放着|先放一放)(?:吧|哈|呀|啊|哦|啦|呢|了)?(?=$|[,，。!！?？;；\s])/;
+const EN_EXPLICIT_CANCEL_CONTINUATION = /\b(?:cancel|stop|abort|pause|hold\s+off(?:\s+on)?|don'?t|do\s+not|never|skip)\b[^.!?\n]{0,32}\b(?:auto(?:matic(?:ally)?)?|continu(?:e|ation)|edit(?:ing)?|cut(?:ting)?|merg(?:e|ing)|assembl(?:e|y|ing)|stitch(?:ing)?)\b|\b(?:wait\s+(?:for\s+me|until|a\s+(?:sec|second|moment|minute))|preview\s+only|just\s+preview|raw\s+clips?\s+only|changed\s+my\s+mind|revoke\s+(?:the\s+)?(?:delegation|authorization|permission|consent))\b|(?:^|[.!?;,\n]\s*)(?:please\s+)?(?:stop(?:\s+(?:now|here|this|it|working))?|wait(?:\s+(?:up|please))?|hold\s+(?:on|off|everything)|pause(?:\s+(?:now|this|it))?|cancel(?:\s+(?:this|it|everything))?|abort(?:\s+(?:this|it))?|don'?t\s+(?:move|touch\s+anything)|never\s*mind)(?=$|[.!?;,\n\s])/i;
 
-// 纯只读进度/状态询问：不含取消/延后/新创作改动，不撤销在途接续，也绝不触发本轮剪辑。
-const ZH_PURE_STATUS_INQUIRY = /^(?:(?:帮我|请你?|麻烦)?(?:看看?|查一下?|查看|查查|问一下?|询问)?(?:一下)?(?:现在|目前|当前)?(?:的)?(?:制作|生成|出片|渲染|任务|原片)?(?:进度|状态|情况|结果)(?:怎么样|如何|到哪一步)?(?:了)?|(?:\S{0,8})?(?:好|完|完成|出片|出来|结束|成功)了?吗|(?:\S{0,8})?(?:好|完|完成|出片|出来|结束|成功)了?没(?:有)?|现在到哪一步了|还要多久|进度如何)[？?。!！\s]*$/;
-const EN_PURE_STATUS_INQUIRY = /^(?:(?:please\s+)?(?:check|show|what(?:'s|\s+is))\s+(?:the\s+)?(?:status|progress)|(?:is\s+it|are\s+(?:they|the\s+clips?))\s+(?:done|ready|finished)|how\s+long(?:\s+left)?|any\s+update|status|progress)[?!.\s]*$/i;
+// 纯只读进度/状态/耗时/结果/卡顿询问（先剥句尾纯语气助词再统一匹配，供跨供应商上传回指跳过只读询问）。
+const TRAILING_PARTICLES = /[啊呀呢哦哈啦嘛咯呗~～]+$/;
+const ZH_STATUS_QUERY_CLAUSE = /^(?:(?:帮我|请你?|麻烦)?(?:看看?|查一下?|查看|查查|问一下?|询问)?(?:一下)?(?:现在|目前|当前)?(?:的)?(?:制作|生成|出片|渲染|任务|原片)?(?:进度|状态|情况|结果)(?:怎么样|咋样|如何|到哪一步|进展如何)?(?:了)?|(?:现在|目前|当前)(?:进展|进度|状态|情况)?(?:怎么样|咋样|如何|到哪一步)(?:了)?|(?:大概|大约|预计|估计)?(?:还)?(?:要|需|需要)?(?:多久|多长时间|几(?:分钟|秒钟?)|什么时候|啥时候)(?:能|可以|会)?(?:好|完|完成|出片|出来|结束)?|(?:现在|目前|当前)?(?:\S{0,8})?(?:(?:好|完|完成|出片|出来|结束|成功|有结果|出结果)了?(?:吗|么|没(?:有)?)|(?:怎么|为啥|为什么)(?:卡住了?|不动了?|没动静了?|一直转圈|还没好|这么慢)|(?:是不是)?卡住(?:了)?(?:吗|么)?|卡在哪(?:里|儿)?(?:了)?|还在(?:跑|生成|制作|渲染|处理)(?:吗|么)?|有(?:没有)?(?:报错|出错|失败)(?:吗|么)?|出什么问题了(?:吗|么)?|(?:还有几|完成了几|出了几)(?:镜|条|个)(?:了)?))$/;
+const EN_PURE_STATUS_INQUIRY = /^(?:(?:please\s+)?(?:check|show|what(?:'s|\s+is))\s+(?:the\s+)?(?:status|progress)|(?:is\s+it|are\s+(?:they|the\s+clips?))\s+(?:done|ready|finished|stuck|still\s+running)|(?:why\s+is\s+it\s+stuck|how\s+long(?:\s+(?:left|will\s+it\s+take|until\s+it(?:'s|\s+is)\s+(?:done|ready)))?|how\s+much\s+longer|any\s+(?:update|progress|result|results|error)|what\s+step\s+is\s+it\s+on|still\s+running|status|progress))[?!.\s]*$/i;
+
+// 明确撤回外发/旧素材授权或明确改指令的黑名单：
+// 仅拦截确凿的改/换/删/重做/禁用旧素材或外发授权撤回；绝不把孤立礼貌前缀（帮我/请/麻烦）或能力询问（“配乐能换吗”）当成改指令，
+// 也不靠白名单封杀未枚举普通聊天（“还在吗”“可以了没”等延后到请求结束后按同作品实际产出判定）。
+const ZH_ASSET_OR_PERSONAL_OBJ =
+  "(?:素材|原片|片段|镜头|配音|旁白|人声|声音|语音|音频|配乐|音乐|字幕|原声|参考图|照片|图片|图|附图|肖像|人脸|脸|视频|脚本|文案|版本|方案|文件)";
+const ZH_EXPLICIT_INSTRUCTION_CHANGE = new RegExp(
+  [
+    // 1) 明确撤回外发/隐私授权（如“不要再外发”“不允许外发了”“禁止外发画面”）
+    "(?:不要|别|不用|不必|无须|无需|勿|不能|不可|不可以|不允许|不许|不得|禁止|停止|取消|撤[回销])[^,，。!！?？;；\\n]{0,6}(?:再)?(?:外发|(?:传|发)给(?:外部|第三方|模型)|上传到外部)",
+    // 2) 正序撤回/禁用旧素材、原片、照片、个人声音或核心轨道（如“别用我的声音”“不要用旧素材”“继续但不要用原片”）
+    `(?:不要|别|不用|不必|无须|无需|勿|不能|不可|不可以|不允许|不许|不得|禁止|取消|撤[回销]|放弃)(?:再)?(?:使用|采用|沿用|保留|加上|带上|生成|包含|放进|用到|[用加带放配])(?:我的?|我们的?|本人的?|旧的?|原|原来的?|原本的?|之前的?|刚才的?|这|那)?(?:[个张条段版套首份批镜些])?${ZH_ASSET_OR_PERSONAL_OBJ}`,
+    `(?:不要|别|不用|禁止|取消|撤[回销]|放弃)(?:再)?(?:我的?|我们的?|本人的?|旧的?|原|原来的?|原本的?|之前的?|刚才的?|这|那)(?:[个张条段版套首份批镜些])?${ZH_ASSET_OR_PERSONAL_OBJ}`,
+    "(?:不要|别|不用|禁止|取消|撤[回销]|放弃)(?:配乐|背景音乐|配音|旁白|字幕|原声)",
+    // 3) 主宾倒装撤回/禁用素材或个人资产（如“这张照片不许再用”“我的声音不要再用了”“旧素材不能用”）
+    `(?:我的?|我们的?|本人的?|旧的?|原|原来的?|原本的?|之前的?|刚才的?|这|那)(?:[个张条段版套首份批镜些])?${ZH_ASSET_OR_PERSONAL_OBJ}[^,，。!！?？;；\\n]{0,4}(?:不要|别|不用|不能|不可|不可以|不允许|不许|不得|禁止|停止|取消)(?:再)?(?:使用|采用|沿用|保留|外发|放进|用到|用)`,
+    // 4) 明确把/将某元素改/换/替/删/去/调/裁/重做（覆盖“能把配乐换成钢琴吗”“把第二镜提示词改成金色晚霞”“把配乐换掉”）
+    "(?:把|将)[^,，。!！?？;；\\n]{1,18}(?:改|换|替|删|去|调|裁|重做|重写|重配|重拍|重生成|重剪|剪掉)",
+    // 5) 明确结果态修改或重做（覆盖“改成10秒竖屏”“改用新授权的片段”“去掉配乐”“重新生成”）
+    "(?:改|换|替)(?:成|为|用|掉)|改用|替换成?|去掉|删掉|删除|移除|重做|重写|重拍|重剪|重配|重新(?:生成|制作|剪辑?|配音|拍|做|选|写|渲染)",
+    // 6) 带量词/程度补语的修改操作（覆盖“换个轻快的配乐行不行”“加一段旁白”“改一下节奏”）
+    "(?:换|改|加|删|减|插|补|调)(?:一?[个首条段镜版份种套句]|一下|下|点|些)[^,，。!！?？;；\\n]{0,12}(?:配乐|音乐|配音|旁白|字幕|原声|镜头|片段|素材|画面|风格|节奏|时长|比例|竖屏|横屏|提示词|脚本|文案|版本|方案|模型|声音|人声|特效|转场|标题)",
+  ].join("|"),
+);
+const EN_EXPLICIT_INSTRUCTION_CHANGE =
+  /\b(?:change\s+(?:it|this|the\s+\w+(?:\s+\w+)?)\s+to|replace\s+.+\s+with|switch\s+(?:it|this)?\s*to|use\s+.+\s+instead|(?:don'?t|do\s+not|stop|never|no\s+longer)\s+(?:use\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:old|previous|original|raw|current|voice|photo|image|face|clip|shot|audio|material|asset)|(?:send|share|upload|transmit)\b[^.!?\n]{0,24}\b(?:externally|outside|model|third[- ]party))|(?:remove|delete)\s+the\s+(?:music|bgm|audio|voice|subtitles?|clip|shot|narration)\b|redo\b|regenerate\b)/i;
 
 export interface FullFilmDelegationMatch {
   delegated: boolean;
@@ -237,11 +264,49 @@ export function isContinuationCancelOrDefer(text: string): boolean {
   return ZH_EXPLICIT_CANCEL_CONTINUATION.test(cleaned) || EN_EXPLICIT_CANCEL_CONTINUATION.test(cleaned);
 }
 
+function normalizeQueryClause(clause: string): string {
+  return clause
+    .replace(/[？?。!！\s]+$/g, "")
+    .replace(TRAILING_PARTICLES, "")
+    .trim();
+}
+
+function isStatusQueryClause(clause: string): boolean {
+  const core = normalizeQueryClause(clause);
+  if (!core) return false;
+  return ZH_STATUS_QUERY_CLAUSE.test(core) || EN_PURE_STATUS_INQUIRY.test(clause);
+}
+
 export function isPureStatusInquiry(text: string): boolean {
   const cleaned = stripQuoted(text);
   if (!cleaned) return false;
   if (isContinuationCancelOrDefer(text)) return false;
-  return ZH_PURE_STATUS_INQUIRY.test(cleaned) || EN_PURE_STATUS_INQUIRY.test(cleaned);
+  return isStatusQueryClause(cleaned);
+}
+
+/**
+ * 判断自由文本后到消息是否包含明确撤回旧素材授权或明确修改制作指令：
+ * 命中时落库即撤销既有自动接续（即使新指令回合后续失败也不得沿旧授权续剪）；
+ * 未命中的普通自由文本聊天交由请求队列与同作品实际产出判定，不再靠白名单枚举。
+ */
+export function isExplicitInstructionChange(text: string): boolean {
+  const cleaned = stripQuoted(text)
+    .replace(ZH_NO_WAIT_PERMISSION, " ")
+    .replace(EN_NO_WAIT_PERMISSION, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return false;
+  return ZH_EXPLICIT_INSTRUCTION_CHANGE.test(cleaned) || EN_EXPLICIT_INSTRUCTION_CHANGE.test(cleaned);
+}
+
+/**
+ * 判断自由文本后到消息在文本层面是否不含明确停手/延后与明确改指令（不再依赖封闭白名单）：
+ * 返回 true 表示入库时不立刻取消原委托，交由对应请求的执行结果（是否给该作品新建提案/修订/生产单）做最终判定。
+ */
+export function isNonInterferingFollowUpMessage(text: string): boolean {
+  const normalized = text.normalize("NFKC").trim();
+  if (!normalized) return false;
+  return !isContinuationCancelOrDefer(normalized) && !isExplicitInstructionChange(normalized);
 }
 
 // 明确回指本会话最近一次用户上传批次：仅当指令区显式回指刚才/前面上传或备好的这批素材时返回 true，不隐式放开全会话素材。

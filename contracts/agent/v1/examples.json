@@ -10900,6 +10900,122 @@
     }
   },
   {
+    "name": "source-bound continue with artifact revision and superseded command",
+    "schema": "MessageInput",
+    "valid": true,
+    "value": {
+      "commandId": "continue-v2-1",
+      "text": "已认可「同步字幕」v2 这版字幕，请用这版字幕继续制作。",
+      "target": null,
+      "skillId": null,
+      "proposalRef": null,
+      "mode": "new",
+      "steerRequestId": null,
+      "reviewContext": {
+        "workId": "work-1",
+        "groupId": "group-1",
+        "intent": "continue",
+        "itemId": "item-1",
+        "source": {
+          "kind": "artifact_revision",
+          "artifactId": "art-sub-1",
+          "revisionId": "rev-sub-2",
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "supersedesCommandId": "continue-v1-1"
+      }
+    }
+  },
+  {
+    "name": "source-bound continue with message_text source",
+    "schema": "MessageInput",
+    "valid": true,
+    "value": {
+      "commandId": "continue-msg-1",
+      "text": "已认可「脚本」这版脚本，请继续制作。",
+      "target": null,
+      "skillId": null,
+      "proposalRef": null,
+      "mode": "new",
+      "steerRequestId": null,
+      "reviewContext": {
+        "workId": "work-1",
+        "groupId": "group-1",
+        "intent": "continue",
+        "itemId": "item-script",
+        "source": {
+          "kind": "message_text",
+          "messageId": "msg-script-1",
+          "text": "清晨沿着山路出发。"
+        }
+      }
+    }
+  },
+  {
+    "name": "reviewContext itemId requires intent=continue and source",
+    "schema": "MessageInput",
+    "valid": false,
+    "value": {
+      "commandId": "continue-bad-1",
+      "text": "继续这一组",
+      "target": null,
+      "skillId": null,
+      "proposalRef": null,
+      "mode": "new",
+      "steerRequestId": null,
+      "reviewContext": {
+        "workId": "work-1",
+        "groupId": "group-1",
+        "itemId": "item-1"
+      }
+    }
+  },
+  {
+    "name": "reviewContext itemId and source require intent=continue",
+    "schema": "MessageInput",
+    "valid": false,
+    "value": {
+      "commandId": "continue-bad-2",
+      "text": "修改这一组",
+      "target": null,
+      "skillId": null,
+      "proposalRef": null,
+      "mode": "new",
+      "steerRequestId": null,
+      "reviewContext": {
+        "workId": "work-1",
+        "groupId": "group-1",
+        "itemId": "item-1",
+        "source": {
+          "kind": "artifact_revision",
+          "artifactId": "art-1",
+          "revisionId": "rev-1",
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    }
+  },
+  {
+    "name": "reviewContext supersedesCommandId requires bound itemId and source",
+    "schema": "MessageInput",
+    "valid": false,
+    "value": {
+      "commandId": "continue-bad-3",
+      "text": "继续这一组",
+      "target": null,
+      "skillId": null,
+      "proposalRef": null,
+      "mode": "new",
+      "steerRequestId": null,
+      "reviewContext": {
+        "workId": "work-1",
+        "groupId": "group-1",
+        "intent": "continue",
+        "supersedesCommandId": "continue-old-1"
+      }
+    }
+  },
+  {
     "name": "transient actual tool progress",
     "schema": "RequestProgress",
     "valid": true,

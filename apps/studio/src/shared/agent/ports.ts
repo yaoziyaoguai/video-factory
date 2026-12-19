@@ -83,6 +83,24 @@ export interface PiBusinessTools {
   recordWorkFeedback(context: RequestContext, input: ToolRecordWorkFeedback): Promise<FeedbackReceipt>;
   // 免费配音（edge-tts 维护版客户端）：在线免费服务，不占用付费 speech 型号；失败原因原样透传。
   createSubtitles(context:RequestContext,input:ToolCreateSubtitles,signal?:AbortSignal):Promise<SubtitleReceipt>;
+  /** 仅返回非正文字幕交付条数与工作台实时审阅状态，不扩大回读授权。 */
+  inspectSubtitleDeliveryStatus?(context: RequestContext, receipt: SubtitleReceipt): {
+    artifactId: string;
+    revisionId: string;
+    revisionNumber: number;
+    workId: string | null;
+    cueCount: number | null;
+    alignment: "tts_word" | "local_asr" | null;
+    manualPreserved: boolean;
+    currentRevisionId: string;
+    currentRevisionNumber: number;
+    currentCueCount: number | null;
+    supersededByNewerDraft: boolean;
+    reviewState: "pending_review" | "approved" | "superseded_pending" | "superseded_approved" | "standalone";
+    approvedRevisionNumber: number | null;
+    reviewNotice: string | null;
+    otherPendingCount: number;
+  };
   dubFree(context: RequestContext, input: ToolDubFree, signal?: AbortSignal): Promise<DubFreeResult>;
 }
 

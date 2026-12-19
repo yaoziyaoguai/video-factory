@@ -26,7 +26,15 @@ import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, mov
 import { createUploadRecoveryManager, type UploadRecoveryStatus } from "./upload-recovery.js";
 import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
 import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
-import type { AdoptPreview, ReviewAction, ReviewEntry, ReviewNavigation } from "./WorkStagePanel.js";
+import type { AdoptPreview, ContinueReconciliationState, ContinueReviewTarget, ReviewAction, ReviewEntry, ReviewNavigation, StoredContinueCommand } from "./WorkStagePanel.js";
+import {
+  continueStorageKey,
+  isContinueStorageEvent,
+  matchesContinueTarget,
+  readStoredContinueCommand,
+  removeStoredContinueCommandIfMatches,
+  writeStoredContinueCommand,
+} from "./review-continue.js";
 import { resolveRunFinishedVideo, type FinishedVideoResolution } from "../../shared/agent/edit-presentation.js";
 import { useEditSession } from "./useEditSession.js";
 import type { FinishedVideoFeedback } from "./EditSuggestions.js";
@@ -385,6 +393,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [reviewBusyKeys, setReviewBusyKeys] = useState<string[]>([]);
   const reviewInFlight = useRef(new Set<string>());
   const [reviewReceipts, setReviewReceipts] = useState<Record<string, string>>({});
+  const [continueReconciliations, setContinueReconciliations] = useState<Record<string, ContinueReconciliationState>>({});
+  const [continueStorageVersion, setContinueStorageVersion] = useState(0);
+  const continueReconInFlight = useRef(new Map<string, { commandId: string; controller: AbortController }>());
   const [playbackAnchor, setPlaybackAnchor] = useState<PlaybackAnchor | null>(null);
   const terminalRequestIds = useMemo(
     () => resolveTerminalRequestIds([...view.requestMessages, ...view.messages]),
@@ -437,6 +448,41 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       return entries.length === Object.keys(current).length ? current : Object.fromEntries(entries);
     });
   }, [terminalRequestIds]);
+  useEffect(() => {
+    for (const entry of continueReconInFlight.current.values()) entry.controller.abort();
+    continueReconInFlight.current.clear();
+    setContinueReconciliations({});
+    setContinueStorageVersion(v => v + 1);
+  }, [conversationId, storageOwner]);
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (isContinueStorageEvent(event.key, storageOwner)) {
+        setContinueStorageVersion(v => v + 1);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [storageOwner]);
+  const effectiveContinueReconciliations = useMemo(() => {
+    const next: Record<string, ContinueReconciliationState> = {};
+    for (const [key, item] of Object.entries(continueReconciliations)) {
+      if (item.status === "accepted_active" && terminalRequestIds.has(item.requestId)) {
+        const msg = [...view.requestMessages, ...view.messages].find(entry => entry.requestId === item.requestId && (entry.state === "completed" || entry.state === "stopped" || entry.state === "failed"));
+        next[key] = {
+          status: "accepted_terminal",
+          commandId: item.commandId,
+          requestId: item.requestId,
+          messageId: item.messageId,
+          state: msg?.state === "stopped" || msg?.state === "failed" ? msg.state : "completed",
+          previousVersionLabel: item.previousVersionLabel,
+          previousItemLabel: item.previousItemLabel,
+        };
+      } else {
+        next[key] = item;
+      }
+    }
+    return next;
+  }, [continueReconciliations, terminalRequestIds, view.requestMessages, view.messages]);
   useEffect(() => {
     if (bootstrap && skillId && !bootstrap.skills.some(skill => skill.id === skillId)) {
       setSkillId(null);
@@ -1886,9 +1932,301 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       { workId: work.id, groupId: group.id, action, items: [confirmationItems[0]!, ...confirmationItems.slice(1)] },
       "认可结果未确认，可重试。");
   };
-  // 必选项全部认可后的普通继续：一条不带 reviewConfirmation 的普通消息，不补确认、不定稿。
-  const continueReview = (work: Work, group: ReviewGroup, label: string): Promise<boolean> =>
-    sendPanelCommand({ workId: work.id, groupId: group.id }, label, "continue", null, "继续结果未确认，可重试。");
+  const reconcilePendingContinue = useCallback((workId: string, groupId: string, stored: StoredContinueCommand, force = false) => {
+    const id = activeId.current;
+    if (!id) return;
+    const busy = `${workId}:${groupId}`;
+    if (!stored.commandId) {
+      setContinueReconciliations(current => ({
+        ...current,
+        [busy]: {
+          status: "check_failed",
+          commandId: "",
+          previousVersionLabel: stored.versionLabel,
+          previousItemLabel: stored.itemLabel,
+          legacy: true,
+          error: "这是旧版留下的继续记录，缺少命令编号；请先查看原对话确认是否已经继续，再在聊天中说明要继续的版本。",
+        },
+      }));
+      return;
+    }
+    const inFlight = continueReconInFlight.current.get(busy);
+    if (!force && inFlight && inFlight.commandId === stored.commandId) return;
+    inFlight?.controller.abort();
+    const controller = new AbortController();
+    continueReconInFlight.current.set(busy, { commandId: stored.commandId, controller });
+    setContinueReconciliations(current => ({
+      ...current,
+      [busy]: {
+        status: "checking",
+        commandId: stored.commandId,
+        previousVersionLabel: stored.versionLabel,
+        previousItemLabel: stored.itemLabel,
+        legacy: stored.legacyFormat,
+      },
+    }));
+    const storageKey = continueStorageKey(id, workId, groupId, storageOwner);
+    void agentApi.readMessageCommandReceipt(id, stored.commandId, controller.signal)
+      .then(receipt => {
+        if (controller.signal.aborted || activeId.current !== id) return;
+        const cas = removeStoredContinueCommandIfMatches(storageKey, stored.commandId, { workId, groupId });
+        setContinueStorageVersion(v => v + 1);
+        if (cas.current && cas.current.commandId !== stored.commandId) {
+          // 另一页已写入新继续命令：保留新命令缓存，仅清理已过时的旧核对条目。
+          setContinueReconciliations(current => {
+            if (current[busy]?.commandId !== stored.commandId) return current;
+            const next = { ...current };
+            delete next[busy];
+            return next;
+          });
+          void readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
+          void refreshSnapshot(id);
+          return;
+        }
+        if (receipt.state === "queued" || receipt.state === "running") {
+          const activeState = receipt.state;
+          setReviewReceipts(current => ({ ...current, [busy]: receipt.requestId }));
+          setContinueReconciliations(current => {
+            if (current[busy] && current[busy].commandId !== stored.commandId) return current;
+            return {
+              ...current,
+              [busy]: {
+                status: "accepted_active",
+                commandId: stored.commandId,
+                requestId: receipt.requestId,
+                messageId: receipt.messageId,
+                state: activeState,
+                previousVersionLabel: stored.versionLabel,
+                previousItemLabel: stored.itemLabel,
+              },
+            };
+          });
+        } else {
+          const terminalState = receipt.state;
+          setContinueReconciliations(current => {
+            if (current[busy] && current[busy].commandId !== stored.commandId) return current;
+            return {
+              ...current,
+              [busy]: {
+                status: "accepted_terminal",
+                commandId: stored.commandId,
+                requestId: receipt.requestId,
+                messageId: receipt.messageId,
+                state: terminalState,
+                previousVersionLabel: stored.versionLabel,
+                previousItemLabel: stored.itemLabel,
+              },
+            };
+          });
+        }
+        void readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
+        void refreshSnapshot(id);
+      })
+      .catch(error => {
+        if (controller.signal.aborted || activeId.current !== id) return;
+        const latestStored = readStoredContinueCommand(storageKey, { workId, groupId });
+        if (!latestStored || latestStored.commandId !== stored.commandId) {
+          setContinueStorageVersion(v => v + 1);
+          setContinueReconciliations(current => {
+            if (current[busy]?.commandId !== stored.commandId) return current;
+            const next = { ...current };
+            delete next[busy];
+            return next;
+          });
+          return;
+        }
+        if (error instanceof AgentApiError && error.payload.status === 404) {
+          // 404 时暂不删除本地缓存，待新版继续携带 supersedesCommandId 受理后再清理，防止迟到 POST 双受理。
+          setContinueReconciliations(current => {
+            if (current[busy] && current[busy].commandId !== stored.commandId) return current;
+            return {
+              ...current,
+              [busy]: {
+                status: "not_found",
+                commandId: stored.commandId,
+                previousVersionLabel: stored.versionLabel,
+                previousItemLabel: stored.itemLabel,
+                legacy: stored.legacyFormat,
+              },
+            };
+          });
+          return;
+        }
+        setContinueReconciliations(current => {
+          if (current[busy] && current[busy].commandId !== stored.commandId) return current;
+          return {
+            ...current,
+            [busy]: {
+              status: "check_failed",
+              commandId: stored.commandId,
+              previousVersionLabel: stored.versionLabel,
+              previousItemLabel: stored.itemLabel,
+              legacy: stored.legacyFormat,
+              error: error instanceof Error ? error.message : "核对上次继续请求失败，请恢复连接后重新核对。",
+            },
+          };
+        });
+      })
+      .finally(() => {
+        if (continueReconInFlight.current.get(busy)?.controller === controller) {
+          continueReconInFlight.current.delete(busy);
+        }
+      });
+  }, [storageOwner]);
+
+  const viewContinueProgress = (messageId: string, _requestId: string) => {
+    const id = activeId.current;
+    showChat();
+    setActionError("");
+    if (id && !view.messages.some(item => item.id === messageId)) {
+      void readEventEntity(id, { kind: "message.changed", entityId: messageId });
+    }
+    requestAnimationFrame(() => {
+      const target = chatScroll.current?.querySelector<HTMLElement>(`[data-message-id="${messageId.replace(/"/g, '\\"')}"]`);
+      target?.scrollIntoView?.({ block: "nearest" });
+    });
+  };
+
+  // 必选项全部认可后的“用这版继续”：显式绑定作品、组、事项与准确来源；同版重试沿用原 commandId/正文，异版或旧缓存先核对不盲发。
+  const continueReview = async (
+    work: Work,
+    group: ReviewGroup,
+    target: ContinueReviewTarget,
+    label: string,
+    options?: { supersedesCommandId?: string | undefined },
+  ): Promise<boolean> => {
+    const id = view.conversation.id;
+    const busy = `${work.id}:${group.id}`;
+    const sameWorkBusyForContinue = Boolean(workRequests[work.id])
+      || activeRuns.some(run => run.workId === work.id)
+      || view.proposals.some(proposal => proposal.spec.workId === work.id && proposal.state === "ready")
+      || editJobsRef.current.some(job => job.workId === work.id && (job.state === "queued" || job.state === "running" || job.state === "ready"));
+    if (!id || reviewInFlight.current.has(busy) || reviewRequests[busy] || sameWorkBusyForContinue) return false;
+
+    const storageKey = continueStorageKey(id, work.id, group.id, storageOwner);
+    const stored = readStoredContinueCommand(storageKey, { workId: work.id, groupId: group.id });
+    let command: MessageInput;
+    if (stored && matchesContinueTarget(stored, work.id, group.id, target)) {
+      // 同版重试：保持完全相同的 commandId 与请求体，确保服务端幂等重放。
+      command = stored.command!;
+    } else if (stored) {
+      if (!options?.supersedesCommandId || options.supersedesCommandId !== stored.commandId) {
+        // 发现未核对的异版或旧缓存继续命令：先只读核对，绝不静默重发旧稿或覆盖旧命令。
+        reconcilePendingContinue(work.id, group.id, stored, true);
+        return false;
+      }
+      command = {
+        commandId: agentApi.newCommandId(),
+        text: label,
+        target: null,
+        skillId: null,
+        proposalRef: null,
+        mode: "new",
+        steerRequestId: null,
+        reviewConfirmation: null,
+        reviewContext: {
+          workId: work.id,
+          groupId: group.id,
+          intent: "continue",
+          itemId: target.item.id,
+          source: target.source,
+          supersedesCommandId: options.supersedesCommandId,
+        },
+      };
+      try {
+        writeStoredContinueCommand(storageKey, command, { versionLabel: target.versionLabel, itemLabel: target.item.label });
+        setContinueStorageVersion(v => v + 1);
+      } catch (error) {
+        if (!(error instanceof DOMException)) throw error;
+      }
+    } else {
+      command = {
+        commandId: agentApi.newCommandId(),
+        text: label,
+        target: null,
+        skillId: null,
+        proposalRef: null,
+        mode: "new",
+        steerRequestId: null,
+        reviewConfirmation: null,
+        reviewContext: {
+          workId: work.id,
+          groupId: group.id,
+          intent: "continue",
+          itemId: target.item.id,
+          source: target.source,
+        },
+      };
+      try {
+        writeStoredContinueCommand(storageKey, command, { versionLabel: target.versionLabel, itemLabel: target.item.label });
+        setContinueStorageVersion(v => v + 1);
+      } catch (error) {
+        if (!(error instanceof DOMException)) throw error;
+      }
+    }
+
+    reviewInFlight.current.add(busy);
+    setReviewBusyKeys(current => [...current, busy]);
+    const replacedCommandId = options?.supersedesCommandId ?? null;
+    try {
+      timingTracker.markSubmitStart(command.commandId, id);
+      const receipt = await agentApi.sendMessages(id, command);
+      bindSubmittedTurnTiming(command.commandId, id, receipt);
+      const cas = removeStoredContinueCommandIfMatches(storageKey, command.commandId, { workId: work.id, groupId: group.id });
+      if (activeId.current === id) {
+        if (receipt.state === "queued" || receipt.state === "running") {
+          setReviewReceipts(current => ({ ...current, [busy]: receipt.requestId }));
+        }
+        setContinueStorageVersion(v => v + 1);
+        setContinueReconciliations(current => {
+          const existing = current[busy];
+          if (!existing) return current;
+          const belongsToThis = existing.commandId === command.commandId
+            || (replacedCommandId !== null && existing.commandId === replacedCommandId);
+          if (!belongsToThis || (cas.current && cas.current.commandId !== command.commandId)) return current;
+          const next = { ...current };
+          delete next[busy];
+          return next;
+        });
+      }
+      await Promise.all([
+        readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId }),
+        readEventEntity(id, { kind: "work.changed", entityId: work.id }),
+      ]);
+      return true;
+    } catch (error) {
+      timingTracker.forgetCommand(command.commandId);
+      if (error instanceof AgentApiError && error.payload.status < 500) {
+        const cas = removeStoredContinueCommandIfMatches(storageKey, command.commandId, { workId: work.id, groupId: group.id });
+        if (activeId.current === id) {
+          setContinueStorageVersion(v => v + 1);
+          setContinueReconciliations(current => {
+            const existing = current[busy];
+            if (!existing || existing.commandId !== command.commandId) return current;
+            const next = { ...current };
+            delete next[busy];
+            return next;
+          });
+          void refreshSnapshot(id);
+          if (
+            error.payload.status === 409
+            && error.payload.code === "RUN_BUSY"
+            && stored
+            && replacedCommandId === stored.commandId
+            && !cas.current
+          ) {
+            // 竞态中旧继续命令刚好已受理且无新标签页覆盖：切回只读核对拉取原回执并展示“查看上次进度”。
+            reconcilePendingContinue(work.id, group.id, stored, true);
+          }
+        }
+      }
+      if (activeId.current === id) setActionError(error instanceof Error ? error.message : "继续结果未确认，可重试。");
+      return false;
+    } finally {
+      reviewInFlight.current.delete(busy);
+      setReviewBusyKeys(current => current.filter(key => key !== busy));
+    }
+  };
   const adoptPreview: AdoptPreview = (work, group, item, source) =>
     sendPanelCommand({ workId: work.id, groupId: group.id }, `以这版「${item.label}」定稿并入库。`, `adopt_preview:${item.id}:${source.artifactId}:${source.revisionId}`,
       { kind: "adopt_preview", workId: work.id, groupId: group.id, itemId: item.id, source, action: "finalize_video" },
@@ -2191,11 +2529,17 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (!id || !failedRequestId || !canSend || sendingNow || sending.current.has(id) || view.activeRequestId || pendingForComposer) return;
     const failedUserMsg = [...view.messages].reverse().find(item => item.role === "user" && item.requestId === failedRequestId);
     if (!failedUserMsg) return;
+    const retryReviewContext = failedUserMsg.reviewContext
+      ? (() => {
+          const { supersedesCommandId: _superseded, ...rest } = failedUserMsg.reviewContext;
+          return rest;
+        })()
+      : null;
     const command: MessageInput = {
       ...messageInput(failedUserMsg.text, failedUserMsg.target ?? null),
       ...(failedUserMsg.librarySelections.length ? { librarySelections: failedUserMsg.librarySelections } : {}),
       ...(failedUserMsg.uploads?.length ? { uploads: failedUserMsg.uploads.map(item => item.source) } : {}),
-      ...(!failedUserMsg.target && failedUserMsg.reviewContext != null ? { reviewContext: failedUserMsg.reviewContext } : {}),
+      ...(!failedUserMsg.target && retryReviewContext != null ? { reviewContext: retryReviewContext } : {}),
       skillId: null,
       mode: "new",
       steerRequestId: null,
@@ -3450,7 +3794,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onCacheRevision={cacheRevision}
               onBindStageTarget={bindStageTarget}
               onConfirmReview={(work, group, action, entries, label) => confirmReview(work, group, action, entries, label)}
-              onContinueReview={(work, group, label) => continueReview(work, group, label)}
+              onContinueReview={(work, group, target, label, options) => continueReview(work, group, target, label, options)}
+              continueReconciliations={effectiveContinueReconciliations}
+              continueStorageVersion={continueStorageVersion}
+              onReconcilePendingContinue={reconcilePendingContinue}
+              onViewContinueProgress={viewContinueProgress}
               onAdoptPreview={adoptPreview}
               onEnsureRun={runId => void ensureRun(runId)}
               onRetryReferences={() => void retryReferences()}

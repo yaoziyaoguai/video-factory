@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Captions, Scissors } from "lucide-react";
 import type { ArtifactRevision, RevisionRef, SubtitleCue, SubtitleCues, SubtitleReceipt, SubtitleStyle, SubtitleTrack } from "../../shared/agent/generated/contracts.js";
 import { agentApi } from "./api.js";
@@ -20,9 +20,15 @@ type CueEdit = Omit<SubtitleCue, "startMs" | "endMs"> & { startMs: string; endMs
 const PAGE = 12;
 const toDraft = (cue: SubtitleCue): CueEdit => ({ ...cue, startMs: String(cue.startMs), endMs: String(cue.endMs) });
 export function SubtitleTrackPanel({ revision, track, editor }: { revision: ArtifactRevision; track: SubtitleTrack;
-  editor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void; onBufferChange?: (() => void) | undefined } | undefined;
+  editor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void; onBufferChange?: (() => void) | undefined; autoEdit?: boolean | undefined } | undefined;
 }) {
-  const [editing, setEditing] = useState(false), [page, setPage] = useState(0);
+  const [editing, setEditing] = useState(() => Boolean(editor?.autoEdit)), [page, setPage] = useState(0);
+  useEffect(() => {
+    if (editor?.autoEdit) {
+      setPage(0);
+      setEditing(true);
+    }
+  }, [editor?.autoEdit]);
   const [localBuffers] = useState<ReviewBuffers>(() => new Map());
   const key = `captions:${revision.artifactId}:${revision.revisionId}`;
   const edits = useReviewEdit(editor?.buffers ?? localBuffers, key, { stylePreset: track.stylePreset, cues: track.cues.map(toDraft) });
@@ -59,7 +65,7 @@ export function SubtitleTrackPanel({ revision, track, editor }: { revision: Arti
     if (receipt) { edits.clear(); editor?.onBufferChange?.(); setEditing(false); editor?.onSaved(receipt.artifact); }
   };
   return <section className="frame-caption-track" aria-label="字幕轨道">
-    <header><span><Captions /> {track.cues.length} 句 · {track.alignment === "tts_word" ? "配音词边界" : "本地语音转写"}</span><SubtitleDownloads source={revision} /></header>
+    <header><span><Captions /> {editor ? `字幕 v${revision.revisionNumber} 已生成，共 ${track.cues.length} 条。` : `字幕 v${revision.revisionNumber} · 共 ${track.cues.length} 条`} · {track.alignment === "tts_word" ? "配音词边界" : "本地语音转写"}</span><SubtitleDownloads source={revision} /></header>
     {active ? <form onSubmit={e => { e.preventDefault(); void save(); }}>
       <fieldset disabled={command.busy}><StylePicker value={edits.value.stylePreset} onChange={stylePreset => { edits.change({ ...edits.value, stylePreset }); editor?.onBufferChange?.(); }} />
         <ol className="frame-caption-cues" start={page * PAGE + 1}>{edits.value.cues.slice(page * PAGE, (page + 1) * PAGE).map((cue, offset) => {
@@ -75,7 +81,7 @@ export function SubtitleTrackPanel({ revision, track, editor }: { revision: Arti
           <button type="button" className="frame-caption-cancel" onClick={() => { setEditing(false); setPage(0); setProblem(""); }}>收起校对</button></div>
       </fieldset>
       {problem || command.error ? <p role="alert">{problem || command.error}</p> : null}
-    </form> : <><div className="frame-caption-meta"><span>{subtitleStyles[track.stylePreset]}</span>{editor ? <button type="button" onClick={() => { setPage(0); setEditing(true); }}>{edits.dirty ? "继续校对字幕" : "校对字幕"}</button> : null}</div>
+    </form> : <><div className="frame-caption-meta"><span>{subtitleStyles[track.stylePreset]}</span>{editor ? <button type="button" className="frame-edit-primary" onClick={() => { setPage(0); setEditing(true); }}>{edits.dirty ? "继续校对字幕" : "校对字幕"}</button> : null}</div>
       <ol className="frame-caption-read">{track.cues.slice(page * PAGE, (page + 1) * PAGE).map(cue => <li key={cue.id}><time>{time(cue.startMs)}–{time(cue.endMs)}</time><span>{cue.speaker ? <small>{cue.speaker} · </small> : null}{cue.text}</span></li>)}</ol></>}
     {cues.length > PAGE ? <nav aria-label="字幕分页"><button type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button><span>{page + 1} / {Math.ceil(cues.length / PAGE)}</span><button type="button" disabled={(page + 1) * PAGE >= cues.length} onClick={() => setPage(page + 1)}>下一页</button></nav> : null}
   </section>;

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
+import { clearInMemoryContinueCommands, continueStorageKey } from "../src/client/agent/review-continue.js";
 import { loadReadingView, saveReadingView } from "../src/client/agent/workspace-state.js";
 import { MarkdownBody, MarkdownText } from "../src/client/agent/markdown.js";
 import { ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
@@ -275,6 +276,9 @@ function installStageRoutes(options: {
     }
     const headMatch = /\/api\/agent\/v1\/artifacts\/([^/]+)$/.exec(url);
     if (call.method === "GET" && headMatch) return { status: 200, body: artifactFixture(headMatch[1]!, `作品 ${headMatch[1]!}`, `${headMatch[1]!}-rev-2`, 2) };
+    if (call.method === "GET" && url.includes("/messages/commands/")) {
+      return { status: 404, body: { code: "NOT_FOUND", message: "尚未查到该命令的受理记录。", requestId: "req-404", retryAction: "none", currentRevisionId: null } };
+    }
     if (call.method === "GET" && url.endsWith("/messages/msg-search")) return { status: 200, body: options.messages?.find(item => item.id === "msg-search") ?? null };
     if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { requestId: "req-confirm", messageId: "msg-confirm", state: "completed", replayed: false, runId: null } };
     return null;
@@ -302,12 +306,14 @@ beforeEach(() => {
   FakeEventSource.instances = [];
   vi.stubGlobal("EventSource", FakeEventSource);
   window.localStorage.clear();
+  clearInMemoryContinueCommands();
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   window.localStorage.clear();
+  clearInMemoryContinueCommands();
 });
 
 const workPane = () => document.querySelector(".agent-work") as HTMLElement;
@@ -935,7 +941,9 @@ describe("R2 组审阅工作台", () => {
     await userEvent.click(continuePlan);
     const continued = harness.calls.filter(call => call.method === "POST").at(-1)!.body as MessageInput;
     expect(continued.reviewConfirmation).toBeNull();
-    expect(continued.reviewContext).toEqual({ workId: "work-1", groupId: "group-plan", intent: "continue" });
+    expect(continued.reviewContext).toEqual({
+      workId: "work-1", groupId: "group-plan", intent: "continue", itemId: "item-plan", source: planSource,
+    });
     expect(window.localStorage.getItem("vf:agent-review:conv-w:work-1:group-content:approve_and_continue:art-script:art-script-rev-2")).toBeNull();
   });
 
@@ -1149,7 +1157,9 @@ describe("R2 组审阅工作台", () => {
     const continued = harness.calls.filter(call => call.method === "POST").at(-1)!.body as MessageInput;
     expect(continued.commandId).not.toBe(first.commandId);
     expect(continued.reviewConfirmation).toBeNull();
-    expect(continued.reviewContext).toEqual({ workId: "work-1", groupId: "group-plan", intent: "continue" });
+    expect(continued.reviewContext).toEqual({
+      workId: "work-1", groupId: "group-plan", intent: "continue", itemId: "item-plan", source: plan,
+    });
     expect(postCount).toBe(4);
   });
 
@@ -1887,7 +1897,9 @@ describe("E1 片段阅读身份（AUD-01）", () => {
     await screen.findByRole("button", { name: "用这版脚本继续制作" });
     await userEvent.click(screen.getByRole("button", { name: "用这版脚本继续制作" }));
     const continued = harness.calls.filter(call => call.method === "POST" && call.url.endsWith("/messages")).at(-1)!.body as Record<string, unknown>;
-    expect(continued.reviewContext).toEqual({ workId: "work-b", groupId: "group-content", intent: "continue" });
+    expect(continued.reviewContext).toEqual({
+      workId: "work-b", groupId: "group-content", intent: "continue", itemId: "item-content", source,
+    });
     expect(continued.reviewConfirmation).toBeNull();
     // 认可命令走互斥的另一侧：带确认、不带 reviewContext。
     await switchWork("山路短片");
@@ -3167,7 +3179,9 @@ describe("审阅认可与后续动作收敛回归", () => {
     expect(continueB).toBeEnabled();
     await userEvent.click(continueB);
     const post = harness.calls.find(call => call.method === "POST" && call.url.endsWith("/messages"))!.body as MessageInput;
-    expect(post.reviewContext).toEqual({ workId: workB.id, groupId: "group-content", intent: "continue" });
+    expect(post.reviewContext).toEqual({
+      workId: workB.id, groupId: "group-content", intent: "continue", itemId: "item-content", source: sourceB,
+    });
     expect(post.reviewConfirmation).toBeNull();
   });
 
@@ -3418,7 +3432,9 @@ describe("审阅认可与后续动作收敛回归", () => {
     const posts = harness.calls.filter(call => call.method === "POST").map(call => call.body as MessageInput);
     expect(posts).toHaveLength(2);
     expect(posts[1]!.reviewConfirmation).toBeNull();
-    expect(posts[1]!.reviewContext).toEqual({ workId: "work-vs", groupId: "grp-sub", intent: "continue" });
+    expect(posts[1]!.reviewContext).toEqual({
+      workId: "work-vs", groupId: "grp-sub", intent: "continue", itemId: "item-sub", source: subSource,
+    });
 
     // 下游成片到达并认可后：字幕与配音均不再显示继续按钮；成片仅保留唯一主操作「定稿并入库」。
     harness.snapshot.works = [makeWork({ subApproved: true, withVideo: true, revision: 3 })];
@@ -3786,7 +3802,9 @@ describe("审阅认可与后续动作收敛回归", () => {
 
     const post = harness.calls.find(call => call.method === "POST" && call.url.endsWith("/messages"))!.body as MessageInput;
     expect(post.reviewConfirmation).toBeNull();
-    expect(post.reviewContext).toEqual({ workId: work.id, groupId: "grp-sub-cur", intent: "continue" });
+    expect(post.reviewContext).toEqual({
+      workId: work.id, groupId: "grp-sub-cur", intent: "continue", itemId: "item-sub-cur", source: subV2Src,
+    });
     expect(post.text).toMatch(/同步字幕.*v2.*用这版字幕继续制作/);
 
     // 3) 侧栏「未确认」仍保留旧视频入口且可点击查看
@@ -3893,5 +3911,428 @@ describe("审阅认可与后续动作收敛回归", () => {
       expect(screen.queryByRole("button", { name: "用这版字幕继续制作" }), scenario.label).toBeNull();
       view.unmount();
     }
+  });
+});
+
+describe("修复 A：用这版继续的来源绑定、仅存 commandId、跨刷新与跨标签页核对", () => {
+  const makeSubtitleWork = (version: 1 | 2): { work: Work; source: ContentSource; rev: ArtifactRevision } => {
+    const source: ContentSource = {
+      kind: "artifact_revision",
+      artifactId: "art-sub-a",
+      revisionId: `sub-rev-${version}`,
+      digest: `sha256:sub-a-${version}`,
+    };
+    const work: Work = {
+      id: "work-a",
+      title: "导览字幕",
+      revision: version,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: `2026-01-01T01:0${version}:00.000Z`,
+      reviewGroups: [{
+        id: "grp-sub-a",
+        title: "字幕",
+        revision: version,
+        nextIntent: null,
+        items: [{
+          id: "item-sub-a",
+          label: "同步字幕",
+          role: "subtitle",
+          required: true,
+          draft: source,
+          approved: source,
+          finalizedSource: null,
+          confirmationId: `conf-sub-${version}`,
+          approvedAt: `2026-01-01T01:0${version}:00.000Z`,
+        }],
+      }],
+    };
+    const rev: ArtifactRevision = {
+      ...revisionFixture("art-sub-a", `sub-rev-${version}`, version, "", version === 2 ? "sub-rev-1" : null),
+      content: {
+        format: "subtitles",
+        source: { artifactId: "art-voice-a", revisionId: "voice-rev-1" },
+        alignment: "local_asr",
+        stylePreset: "clean_bottom",
+        cues: [{ id: "c1", startMs: 0, endMs: 2000, text: `校对字幕正文 v${version}。` }],
+      },
+    };
+    return { work, source, rev };
+  };
+
+  it("localStorage 仅存 commandId：message_text 私密稿件、文案与标题绝不落盘，断网仍保 commandId", async () => {
+    const secretText = "内部保密脚本台词——绝不能写入浏览器持久化存储";
+    const msgSource: ContentSource = { kind: "message_text", messageId: "msg-script-1", text: secretText, author: "assistant" };
+    const work: Work = {
+      id: "work-msg",
+      title: "私密脚本作品",
+      revision: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T01:00:00.000Z",
+      reviewGroups: [{
+        id: "grp-script",
+        title: "脚本文稿",
+        revision: 1,
+        nextIntent: null,
+        items: [{
+          id: "item-script",
+          label: "保密讲解稿",
+          role: "content",
+          required: true,
+          draft: msgSource,
+          approved: msgSource,
+          finalizedSource: null,
+          confirmationId: "conf-msg-1",
+          approvedAt: "2026-01-01T01:00:00.000Z",
+        }],
+      }],
+    };
+    const storageKey = continueStorageKey("conv-w", work.id, "grp-script");
+    const harness = installStageRoutes({
+      works: [work],
+      onRequest: (url, call) => {
+        if (call.method === "GET" && url.includes("/approvals")) {
+          if (url.includes("cursor=page-2")) {
+            return { status: 200, body: { items: [{ confirmationId: "conf-page-2", source: { kind: "message_text", messageId: "msg-history-p2", text: "第2页认可历史原文", author: "user" }, revisionNumber: null, action: "approve", approvedAt: "2026-01-01T00:00:00.000Z" }], nextCursor: null } };
+          }
+          return { status: 200, body: { items: [{ confirmationId: "conf-msg-1", source: msgSource, revisionNumber: null, action: "approve", approvedAt: "2026-01-01T01:00:00.000Z" }], nextCursor: "page-2" } };
+        }
+        if (call.method === "POST" && url.endsWith("/messages")) {
+          return { status: 502, body: { code: "UNAVAILABLE", message: "网络中断" } };
+        }
+        return null;
+      },
+    });
+    const view = renderAt("/agent/conv-w");
+    await findCanvasText(secretText);
+    const btn = await screen.findByRole("button", { name: "用这版脚本继续制作" });
+    await userEvent.click(btn);
+    await screen.findByRole("alert");
+
+    const posted = harness.calls.filter(c => c.method === "POST" && c.url.endsWith("/messages")).at(-1)!.body as MessageInput;
+    expect(posted.reviewContext).toEqual({
+      workId: work.id,
+      groupId: "grp-script",
+      intent: "continue",
+      itemId: "item-script",
+      source: { kind: "message_text", messageId: "msg-script-1", text: secretText },
+    });
+    const persisted = window.localStorage.getItem(storageKey);
+    expect(persisted).toBe(posted.commandId);
+    for (const key of Object.keys(window.localStorage)) {
+      const value = window.localStorage.getItem(key) ?? "";
+      expect(value).not.toContain(secretText);
+      expect(value).not.toContain("保密讲解稿");
+      expect(value).not.toContain("reviewContext");
+    }
+
+    // 刷新后：stage-reading 仅凭消息 ID 从服务端当前稿恢复正文；跨页历史认可从 /approvals 分页恢复；查无此项时给安全提示并可回到最新稿。
+    view.unmount();
+    const viewReloaded = renderAt("/agent/conv-w");
+    await findCanvasText(secretText);
+    viewReloaded.unmount();
+
+    const readingKey = "vf:agent-stage-reading:conv-w";
+    const readingObj = JSON.parse(window.localStorage.getItem(readingKey)!) as { revisionByItem: Record<string, unknown> };
+    readingObj.revisionByItem[`${work.id}:grp-script:item-script`] = { kind: "message_text", messageId: "msg-history-p2" };
+    window.localStorage.setItem(readingKey, JSON.stringify(readingObj));
+    const viewPaged = renderAt("/agent/conv-w");
+    await findCanvasText("第2页认可历史原文");
+    viewPaged.unmount();
+
+    readingObj.revisionByItem[`${work.id}:grp-script:item-script`] = { kind: "message_text", messageId: "msg-archived-old" };
+    window.localStorage.setItem(readingKey, JSON.stringify(readingObj));
+    const viewHistorical = renderAt("/agent/conv-w");
+    expect(await screen.findByText(/这条历史聊天原文未能从认可记录恢复/)).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: "查看最新稿" }));
+    await findCanvasText(secretText);
+    viewHistorical.unmount();
+  });
+
+  it("同页断网后同版重试复用原 commandId；切到 v2 先只读核对再按 404 带 supersedesCommandId 用 v2 继续", async () => {
+    const v1 = makeSubtitleWork(1);
+    const v2 = makeSubtitleWork(2);
+    const storageKey = continueStorageKey("conv-w", v1.work.id, "grp-sub-a");
+    let resolveCheck!: (result: RouteResult) => void;
+    let checkStarted = false;
+    const harness = installStageRoutes({
+      works: [v1.work],
+      artifacts: [artifactFixture("art-sub-a", "同步字幕", "sub-rev-1", 1, "file", v1.work.id)],
+      onRequest: (url, call) => {
+        if (url.endsWith("/revisions/sub-rev-1")) return { status: 200, body: v1.rev };
+        if (url.endsWith("/revisions/sub-rev-2")) return { status: 200, body: v2.rev };
+        if (call.method === "POST" && url.endsWith("/messages")) {
+          const body = call.body as MessageInput;
+          if (body.reviewContext?.source?.kind === "artifact_revision" && body.reviewContext.source.revisionId === "sub-rev-1") {
+            return { status: 502, body: { code: "UNAVAILABLE", message: "连接断开" } };
+          }
+          return { status: 202, body: { requestId: "req-v2", messageId: "msg-v2", state: "queued", replayed: false, runId: null } };
+        }
+        if (call.method === "GET" && url.includes("/messages/commands/")) {
+          checkStarted = true;
+          return new Promise<RouteResult>(resolve => { resolveCheck = resolve; });
+        }
+        return null;
+      },
+    });
+    renderAt("/agent/conv-w");
+    await waitFor(() => expect(screen.getAllByText("校对字幕正文 v1。").length).toBeGreaterThan(0));
+
+    // 1) v1 首次点击 502 -> 同页再次点击必须复用完全相同的 commandId 和 body
+    const v1Btn = await screen.findByRole("button", { name: "用这版字幕继续制作" });
+    await userEvent.click(v1Btn);
+    await screen.findByRole("alert");
+    const firstPost = harness.calls.filter(c => c.method === "POST").at(-1)!.body as MessageInput;
+    expect(window.localStorage.getItem(storageKey)).toBe(firstPost.commandId);
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "用这版字幕继续制作" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "用这版字幕继续制作" }));
+    await waitFor(() => expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(2));
+    const retryPost = harness.calls.filter(c => c.method === "POST").at(-1)!.body as MessageInput;
+    expect(retryPost.commandId).toBe(firstPost.commandId);
+    expect(retryPost.reviewContext).toEqual(firstPost.reviewContext);
+
+    // 2) 外部更新到已认可 v2 -> 不得静默重发 POST，只发 GET 核对并展示准确文案
+    harness.snapshot.works = [v2.work];
+    harness.snapshot.artifacts.items = [artifactFixture("art-sub-a", "同步字幕", "sub-rev-2", 2, "file", v2.work.id)];
+    FakeEventSource.instances.find(s => !s.closed)!.emit("business", { eventId: "e-v2", kind: "work.changed", entityId: v2.work.id, entityVersion: 2 });
+    await userEvent.click(await screen.findByRole("button", { name: "查看最新稿" }));
+    await waitFor(() => expect(checkStarted).toBe(true));
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(2);
+    expect(await screen.findByText("正在核对上次按 v1 继续的请求。当前选中 v2。")).toBeInTheDocument();
+
+    // 3) GET 404 -> 暂不删 localStorage；点击「用 v2 继续」发新 commandId + supersedesCommandId
+    resolveCheck({ status: 404, body: { code: "NOT_FOUND", message: "未查到", requestId: "req-404", retryAction: "none", currentRevisionId: null } });
+    const continueV2Btn = await screen.findByRole("button", { name: "用 v2 继续" });
+    expect(window.localStorage.getItem(storageKey)).toBe(firstPost.commandId);
+    await userEvent.click(continueV2Btn);
+    await waitFor(() => expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(3));
+    const v2Post = harness.calls.filter(c => c.method === "POST").at(-1)!.body as MessageInput;
+    expect(v2Post.commandId).not.toBe(firstPost.commandId);
+    expect(v2Post.reviewContext).toEqual({
+      workId: v2.work.id,
+      groupId: "grp-sub-a",
+      intent: "continue",
+      itemId: "item-sub-a",
+      source: v2.source,
+      supersedesCommandId: firstPost.commandId,
+    });
+    await waitFor(() => expect(window.localStorage.getItem(storageKey)).toBeNull());
+  });
+
+  it("跨页面刷新与旧格式 JSON 缓存绝不重放持久化请求体，一律走只读核对并按服务端事实响应", async () => {
+    const v1 = makeSubtitleWork(1);
+    const v2 = makeSubtitleWork(2);
+    const storageKey = continueStorageKey("conv-w", v1.work.id, "grp-sub-a");
+
+    // 场景 1：模拟刷新后（内存清空，localStorage 仅剩纯 commandId），GET 返回 200 running -> 只显「查看上次进度」，不出继续按钮
+    window.localStorage.setItem(storageKey, "cmd-after-reload");
+    clearInMemoryContinueCommands();
+    let harness = installStageRoutes({
+      works: [v1.work],
+      artifacts: [artifactFixture("art-sub-a", "同步字幕", "sub-rev-1", 1, "file", v1.work.id)],
+      onRequest: (url, call) => {
+        if (url.endsWith("/revisions/sub-rev-1")) return { status: 200, body: v1.rev };
+        if (call.method === "GET" && url.endsWith("/messages/commands/cmd-after-reload")) {
+          return { status: 200, body: { requestId: "req-running-1", messageId: "msg-running-1", state: "running", replayed: false, runId: null } };
+        }
+        return null;
+      },
+    });
+    let view = renderAt("/agent/conv-w");
+    await screen.findByRole("button", { name: "查看上次进度" });
+    expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(0);
+    await waitFor(() => expect(window.localStorage.getItem(storageKey)).toBeNull());
+    view.unmount();
+
+    // 场景 2：刷新后 GET 返回 200 completed -> 同时给「查看上次进度」和「用 v2 继续」
+    window.localStorage.clear();
+    window.localStorage.setItem(storageKey, "cmd-done-1");
+    clearInMemoryContinueCommands();
+    harness = installStageRoutes({
+      works: [v2.work],
+      artifacts: [artifactFixture("art-sub-a", "同步字幕", "sub-rev-2", 2, "file", v2.work.id)],
+      onRequest: (url, call) => {
+        if (url.endsWith("/revisions/sub-rev-2")) return { status: 200, body: v2.rev };
+        if (call.method === "GET" && url.endsWith("/messages/commands/cmd-done-1")) {
+          return { status: 200, body: { requestId: "req-done-1", messageId: "msg-done-1", state: "completed", replayed: false, runId: null } };
+        }
+        return null;
+      },
+    });
+    view = renderAt("/agent/conv-w");
+    expect(await screen.findByRole("button", { name: "查看上次进度" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "用 v2 继续" })).toBeInTheDocument();
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(0);
+    view.unmount();
+
+    // 场景 3：刷新后 GET 失败（503）-> 只给「重新核对」，不出继续按钮，不删缓存
+    window.localStorage.clear();
+    window.localStorage.setItem(storageKey, "cmd-offline-1");
+    clearInMemoryContinueCommands();
+    harness = installStageRoutes({
+      works: [v2.work],
+      artifacts: [artifactFixture("art-sub-a", "同步字幕", "sub-rev-2", 2, "file", v2.work.id)],
+      onRequest: (url, call) => {
+        if (url.endsWith("/revisions/sub-rev-2")) return { status: 200, body: v2.rev };
+        if (call.method === "GET" && url.endsWith("/messages/commands/cmd-offline-1")) {
+          return { status: 503, body: { code: "UNAVAILABLE", message: "服务暂不可用" } };
+        }
+        return null;
+      },
+    });
+    view = renderAt("/agent/conv-w");
+    expect(await screen.findByRole("button", { name: "重新核对" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /继续/ })).toBeNull();
+    expect(window.localStorage.getItem(storageKey)).toBe("cmd-offline-1");
+    view.unmount();
+
+    // 场景 4：旧版 JSON 格式缓存（即使包含完整旧字段）也绝不重放，仅提 commandId 走只读核对
+    window.localStorage.clear();
+    window.localStorage.setItem(storageKey, JSON.stringify({
+      commandId: "cmd-legacy-json",
+      text: "被篡改或旧版的请求体",
+      reviewContext: { workId: v2.work.id, groupId: "grp-sub-a", intent: "continue", itemId: "item-sub-a", source: v2.source },
+    }));
+    clearInMemoryContinueCommands();
+    harness = installStageRoutes({
+      works: [v2.work],
+      artifacts: [artifactFixture("art-sub-a", "同步字幕", "sub-rev-2", 2, "file", v2.work.id)],
+      onRequest: url => (url.endsWith("/revisions/sub-rev-2") ? { status: 200, body: v2.rev } : null),
+    });
+    view = renderAt("/agent/conv-w");
+    const continueAfterLegacy = await screen.findByRole("button", { name: "用 v2 继续" });
+    expect(harness.calls.some(c => c.method === "GET" && c.url.endsWith("/messages/commands/cmd-legacy-json"))).toBe(true);
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(0);
+    await userEvent.click(continueAfterLegacy);
+    await waitFor(() => expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(1));
+    const postAfterLegacy = harness.calls.filter(c => c.method === "POST")[0]!.body as MessageInput;
+    expect(postAfterLegacy.commandId).not.toBe("cmd-legacy-json");
+    expect(postAfterLegacy.text).not.toBe("被篡改或旧版的请求体");
+    expect(postAfterLegacy.reviewContext?.supersedesCommandId).toBe("cmd-legacy-json");
+    view.unmount();
+  });
+
+  it("跨标签页竞态：v1 的 409 / GET 200 响应迟到绝不能删掉另一页写入的 cmd-new-tab，且不同账号缓存严格隔离", async () => {
+    const v1 = makeSubtitleWork(1);
+    const storageKey = continueStorageKey("conv-w", v1.work.id, "grp-sub-a");
+
+    // 1) POST v1 在途期间，另一标签页写入 cmd-new-tab，随后 v1 返回 409 -> cmd-new-tab 必须完好保留
+    let postCount = 0;
+    const harness = installStageRoutes({
+      works: [v1.work],
+      artifacts: [artifactFixture("art-sub-a", "同步字幕", "sub-rev-1", 1, "file", v1.work.id)],
+      onRequest: (url, call) => {
+        if (url.endsWith("/revisions/sub-rev-1")) return { status: 200, body: v1.rev };
+        if (call.method === "POST" && url.endsWith("/messages")) {
+          postCount += 1;
+          const sent = call.body as MessageInput;
+          expect(window.localStorage.getItem(storageKey)).toBe(sent.commandId);
+          window.localStorage.setItem(storageKey, "cmd-new-tab");
+          return { status: 409, body: { code: "STALE_REVISION", message: "版本已更新", status: 409, retryAction: "reload" } };
+        }
+        return null;
+      },
+    });
+    const view1 = renderAt("/agent/conv-w");
+    await waitFor(() => expect(screen.getAllByText("校对字幕正文 v1。").length).toBeGreaterThan(0));
+    await userEvent.click(await screen.findByRole("button", { name: "用这版字幕继续制作" }));
+    await waitFor(() => expect(postCount).toBe(1));
+    await screen.findByRole("alert");
+    expect(window.localStorage.getItem(storageKey)).toBe("cmd-new-tab");
+    expect(harness.calls.some(c => c.method === "GET" && c.url.endsWith("/messages/commands/cmd-new-tab"))).toBe(true);
+    view1.unmount();
+
+    // 2) GET 核对 cmd-old-tab 在途期间，另一页覆写为 cmd-tab-2，随后 GET 返回 200 -> 不能删 cmd-tab-2
+    window.localStorage.setItem(storageKey, "cmd-old-tab");
+    clearInMemoryContinueCommands();
+    let finishGet!: (res: RouteResult) => void;
+    installStageRoutes({
+      works: [v1.work],
+      artifacts: [artifactFixture("art-sub-a", "同步字幕", "sub-rev-1", 1, "file", v1.work.id)],
+      onRequest: (url, call) => {
+        if (url.endsWith("/revisions/sub-rev-1")) return { status: 200, body: v1.rev };
+        if (call.method === "GET" && url.endsWith("/messages/commands/cmd-old-tab")) {
+          return new Promise<RouteResult>(resolve => { finishGet = resolve; });
+        }
+        return null;
+      },
+    });
+    const view2 = renderAt("/agent/conv-w");
+    await waitFor(() => expect(finishGet).toBeDefined());
+    window.localStorage.setItem(storageKey, "cmd-tab-2");
+    finishGet({ status: 200, body: { requestId: "req-old", messageId: "msg-old", state: "completed", replayed: false, runId: null } });
+    await waitFor(() => expect(window.localStorage.getItem(storageKey)).toBe("cmd-tab-2"));
+    view2.unmount();
+
+    // 3) 跨账号隔离：owner-1 的待核对命令不能干扰 owner-2 的工作台
+    window.localStorage.clear();
+    clearInMemoryContinueCommands();
+    window.localStorage.setItem(continueStorageKey("conv-w", v1.work.id, "grp-sub-a", "owner-1"), "cmd-owner-1");
+    saveReadingView("conv-w", { entry: "work", workId: v1.work.id, artifactId: null, revisionId: null, runId: null, batchId: null }, "owner-2");
+    const owner2Harness = installStageRoutes({
+      bootstrap: { ...BOOTSTRAP, ownerId: "owner-2" },
+      works: [v1.work],
+      artifacts: [artifactFixture("art-sub-a", "同步字幕", "sub-rev-1", 1, "file", v1.work.id)],
+      onRequest: url => (url.endsWith("/revisions/sub-rev-1") ? { status: 200, body: v1.rev } : null),
+    });
+    const view3 = render(
+      <MemoryRouter initialEntries={["/agent/conv-w"]}>
+        <Routes>
+          <Route path="/agent/:conversationId" element={<AgentWorkbench storageOwner="owner-2" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getAllByText("校对字幕正文 v1。").length).toBeGreaterThan(0));
+    expect(await screen.findByRole("button", { name: "用这版字幕继续制作" })).toBeEnabled();
+    expect(owner2Harness.calls.some(c => c.url.includes("/messages/commands/cmd-owner-1"))).toBe(false);
+    view3.unmount();
+  });
+
+  it("同组两项均叫 v1 互不串用；A 断网切到 B 时不盲发 A 的继续命令而走核对", async () => {
+    const srcA: ContentSource = { kind: "artifact_revision", artifactId: "art-a", revisionId: "art-a-rev-1", digest: "sha256:da1" };
+    const srcB: ContentSource = { kind: "artifact_revision", artifactId: "art-b", revisionId: "art-b-rev-1", digest: "sha256:db1" };
+    const work: Work = {
+      id: "work-dual-v1",
+      title: "双项同组作品",
+      revision: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T01:00:00.000Z",
+      reviewGroups: [{
+        id: "grp-dual",
+        title: "脚本组",
+        revision: 1,
+        nextIntent: null,
+        items: [
+          { id: "item-a", label: "脚本甲", role: "content", required: true, draft: srcA, approved: srcA, finalizedSource: null, confirmationId: "ca", approvedAt: "2026-01-01T01:00:00.000Z" },
+          { id: "item-b", label: "脚本乙", role: "content", required: true, draft: srcB, approved: srcB, finalizedSource: null, confirmationId: "cb", approvedAt: "2026-01-01T01:00:00.000Z" },
+        ],
+      }],
+    };
+    const harness = installStageRoutes({
+      works: [work],
+      artifacts: [
+        artifactFixture("art-a", "脚本甲", "art-a-rev-1", 1, "script", work.id),
+        artifactFixture("art-b", "脚本乙", "art-b-rev-1", 1, "script", work.id),
+      ],
+      onRequest: (url, call) => {
+        if (call.method === "POST" && url.endsWith("/messages")) {
+          return { status: 502, body: { code: "UNAVAILABLE", message: "请求超时" } };
+        }
+        return null;
+      },
+    });
+    renderAt("/agent/conv-w");
+    await findCanvasText("art-a 正文 art-a-rev-1");
+    await userEvent.click(await screen.findByRole("button", { name: "用这版脚本继续制作" }));
+    await screen.findByRole("alert");
+    const cmdA = (harness.calls.filter(c => c.method === "POST")[0]!.body as MessageInput).commandId;
+
+    // 切换到同组同样叫 v1 的脚本乙：必须触发 GET 核对 cmdA，绝不能把 cmdA 盲发给脚本乙
+    await userEvent.click(screen.getByRole("button", { name: /审阅已确认脚本乙/ }));
+    await findCanvasText("art-b 正文 art-b-rev-1");
+    await waitFor(() => expect(harness.calls.some(c => c.method === "GET" && c.url.endsWith(`/messages/commands/${cmdA}`))).toBe(true));
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(1);
+    expect(await screen.findByText(/未查到上次按「脚本甲」v1 继续的受理记录/)).toBeInTheDocument();
   });
 });

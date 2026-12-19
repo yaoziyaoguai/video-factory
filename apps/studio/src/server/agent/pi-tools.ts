@@ -31,11 +31,11 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { contractsSchema } from "../../shared/agent/generated/contracts-schema.js";
-import { registerSubtitle, createSubtitle, reviewedNarration, transcribeSource, verifyApprovedSubtitlesForRenderWaitUnlock } from "./subtitle-service.js";
+import { registerSubtitle, createSubtitle, inspectSubtitleDeliveryStatus, reviewedNarration, transcribeSource, verifyApprovedSubtitlesForRenderWaitUnlock, type SubtitleDeliveryStatus } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
 import type { ToolCreateSubtitles, SubtitleReceipt } from "../../shared/agent/generated/contracts.js";
 import type {
-  ArtifactRevision, ContentSource, DeliveryReceipt, MaterialBatch, MaterialImportResult, MaterialSearchResult, MediaContent, OperationRequest,
+  ArtifactRevision, ContentSource, ContentSourceInput, DeliveryReceipt, MaterialBatch, MaterialImportResult, MaterialSearchResult, MediaContent, OperationRequest,
   ProductionIntent, Proposal, Target, ToolConfirmReview, ToolDelivery, ToolImportMaterial, ToolPrepareProposal,
   ToolReadArtifact, ToolReadMaterialBatch, ToolReadProposal, ToolReadRun, ToolReadWork, ToolRecordWorkFeedback,
   ToolReadTrends, ToolSearchMaterials, ToolStartWork, ToolListProduction, ProductionIndexPage, Run, TrendReadResult,
@@ -62,8 +62,8 @@ import { captureEdgeTtsConfig, captureNewsNowConfig, captureStockConfigs, FREE_S
 import { insertEvent } from "./event-log.js";
 import { importMaterial, persistSearchBatch, readMaterialBatch } from "./material-store.js";
 import {
-  createWork, parseCreationState, recordReviewConfirmation, relatedWorkFeedback,
-  requireWork, withStandaloneApproval, workInFlight, workProjection, writeWorkState,
+  assertBoundContinueReferences, createWork, parseCreationState, recordReviewConfirmation, relatedWorkFeedback,
+  requireWork, verifyMessageContinueBindings, withStandaloneApproval, workInFlight, workProjection, writeWorkState,
 } from "./creative-work.js";
 import { adoptPreview } from "./preview-adoption.js";
 import type { CreativeRunner, CreativeWorkspace } from "./creative-runner.js";
@@ -901,7 +901,8 @@ export class BusinessTools implements PiBusinessTools {
     const title = input.title.trim();
     if (!title) throw new AgentToolError("INVALID_INPUT", "视频标题不能为空。");
     const write = this.db.transaction(() => {
-      this.requireRunningRequest(context);
+      const request = this.requireRunningRequest(context);
+      this.assertBoundContinueSourceActive(request, context, input.adoptContent ? { sources: [input.adoptContent] } : undefined);
       assertContinuationToolAllowed(this.db, context.requestId, "start_work");
       const scope = { ownerId: context.actorId, conversationId: context.conversationId }, now = this.clock();
       if (input.adoptContent?.kind === "artifact_revision") {
@@ -944,7 +945,8 @@ export class BusinessTools implements PiBusinessTools {
   // 普通认可只记录用户已经表达的事实；不推进未要求的下一组工作，也不能在这里受理制作。
   async confirmReview(context: RequestContext, input: ToolConfirmReview): Promise<ReviewConfirmationResult> {
     const write = this.db.transaction((): ReviewConfirmationResult => {
-      this.requireRunningRequest(context);
+      const request = this.requireRunningRequest(context);
+      this.assertBoundContinueSourceActive(request, context);
       assertContinuationToolAllowed(this.db, context.requestId, "confirm_review");
       const scope = { ownerId: context.actorId, conversationId: context.conversationId };
       const origin = { kind: "user_message" as const, messageId: context.actionSourceMessageId };
@@ -1069,6 +1071,7 @@ export class BusinessTools implements PiBusinessTools {
 
   async importMaterial(context: RequestContext, input: ToolImportMaterial, signal?: AbortSignal): Promise<MaterialImportResult> {
     const request = this.requireRunningRequest(context);
+    this.assertBoundContinueSourceActive(request, context);
     assertContinuationToolAllowed(this.db, context.requestId, "import_material", { workId: input.workId ?? null });
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续采用素材。");
     if (input.workId) requireWork(this.db, context.actorId, context.conversationId, input.workId);
@@ -1079,7 +1082,20 @@ export class BusinessTools implements PiBusinessTools {
   }
 
   async deliverArtifacts(context: RequestContext, input: ToolDelivery): Promise<DeliveryReceipt> {
-    this.requireRequest(context);
+    const reqBefore = this.requireRequest(context);
+    const deliveryRefs = {
+      revisions: input.items.flatMap(item => {
+        const refs: { artifactId: string; revisionId: string }[] = [];
+        if (item.mode === "revise") refs.push({ artifactId: item.artifactId, revisionId: item.baseRevisionId });
+        if (item.content.format === "local_output" && item.content.source.kind === "artifact_revision") {
+          refs.push({ artifactId: item.content.source.artifactId, revisionId: item.content.source.revisionId });
+        }
+        return refs;
+      }),
+      sources: (input.reviewGroups ?? []).flatMap(group => group.items.flatMap(entry => entry.inputSources ?? [])),
+      reviewInputs: (input.reviewGroups ?? []).flatMap(group => group.items.flatMap(entry => entry.reviewInputs ?? [])),
+    };
+    this.assertBoundContinueSourceActive(reqBefore, context, deliveryRefs);
     assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
     // 第一段短事务：调用登记（F7 回执窗口的起点）。
     const register = this.db.transaction(() =>
@@ -1105,7 +1121,8 @@ export class BusinessTools implements PiBusinessTools {
         commitInvocationResult(this.db, this.clock(), { ownerId: context.actorId, requestId: context.requestId, toolCallId: context.toolCallId }, receipt);
         return receipt;
       }
-      this.requireRunningRequest(context);
+      const running = this.requireRunningRequest(context);
+      this.assertBoundContinueSourceActive(running, context, deliveryRefs);
       assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
       const { receipt } = applyDelivery(this.db, this.clock(), { request, epoch: context.executionEpoch }, input);
       commitInvocationResult(this.db, this.clock(), {
@@ -1122,7 +1139,22 @@ export class BusinessTools implements PiBusinessTools {
 
   async prepareProduction(context: RequestContext, input: ToolPrepareProposal): Promise<Proposal> {
     const request = this.requireRequest(context);
+    const proposalRefs = {
+      revisions: [
+        ...input.spec.operations.flatMap(op => op.inputs.flatMap(ref => ref.kind === "artifact_revision" ? [{ artifactId: ref.artifactId, revisionId: ref.revisionId }] : [])),
+        ...input.spec.operations.flatMap(op => {
+          if (op.kind !== "render") return [];
+          const subs = op.parameters.assembly === "mixed_concat" || op.parameters.assembly === "timed_narrated_concat" ? op.parameters.subtitles : undefined;
+          return subs ? [subs.track, ...(subs.otherTracks ?? [])] : [];
+        }),
+      ],
+      sources: input.spec.inputSources,
+      reviewInputs: input.spec.reviewInputs,
+    };
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "prepare_production", { workId: input.spec.workId ?? null });
+    if (!activeContinuation) {
+      this.assertBoundContinueSourceActive(request, context, proposalRefs);
+    }
     if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
@@ -1221,6 +1253,9 @@ export class BusinessTools implements PiBusinessTools {
 
     const apply = this.db.transaction((): Proposal => {
       const request = this.requireRunningRequest(context);
+      if (!activeContinuation) {
+        this.assertBoundContinueSourceActive(request, context, proposalRefs);
+      }
       if (request.delivery_closed) {
         // A-18：交付关闭本请求的一切变更出口，提案也不例外。
         throw new AgentError("DELIVERY_CLOSED", "本请求已完成正式交付，不能在同一请求里再准备提案。");
@@ -1316,6 +1351,9 @@ export class BusinessTools implements PiBusinessTools {
 
     const checkInputs = (): ArtifactRow | undefined => {
       const request = this.requireRunningRequest(context);
+      if (!activeContinuation) {
+        this.assertBoundContinueSourceActive(request, context, { revisions: input.sourceRevisions });
+      }
       if (request.delivery_closed) throw new AgentError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再封存工程。");
       requireWork(this.db, context.actorId, context.conversationId, input.workId);
       for (const ref of input.sourceRevisions) {
@@ -1498,6 +1536,9 @@ export class BusinessTools implements PiBusinessTools {
       return this.edits.list(scope).items.map(item => summary(item));
     }
     if (input.action === "suggest") {
+      if (!activeContinuation) {
+        this.assertBoundContinueSourceActive(request, context, { revisions: input.sources });
+      }
       if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
         throw new AgentToolError(
           "AUTHORIZATION_REQUIRED",
@@ -1508,6 +1549,9 @@ export class BusinessTools implements PiBusinessTools {
       return summary(this.edits.suggest(scope, context.requestId, input));
     }
     if (input.action === "revise") {
+      if (!activeContinuation) {
+        this.assertBoundContinueSourceActive(request, context);
+      }
       if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
         throw new AgentToolError(
           "AUTHORIZATION_REQUIRED",
@@ -1516,6 +1560,20 @@ export class BusinessTools implements PiBusinessTools {
       }
       return summary(await this.edits.command(scope, input.jobId, { action: "revise", commandId: newAgentId("cmd"),
         expectedRevision: input.expectedRevision, order: input.order, locked: input.locked }));
+    }
+    if (!activeContinuation) {
+      const editRefs: { artifactId: string; revisionId: string }[] = [];
+      if (input.action === "direct") {
+        for (const clip of input.clips) editRefs.push(clip.source);
+      } else if (input.action === "patch") {
+        if (input.sourceVideo) editRefs.push(input.sourceVideo);
+        if (input.music?.source) editRefs.push(input.music.source);
+        for (const rep of input.pictureReplacements ?? []) editRefs.push(rep.source);
+        for (const patch of input.visualPatches ?? []) {
+          if (patch.kind === "image_patch" && patch.source) editRefs.push(patch.source);
+        }
+      }
+      this.assertBoundContinueSourceActive(request, context, editRefs.length ? { revisions: editRefs } : undefined);
     }
     if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
       throw new AgentToolError(
@@ -1894,6 +1952,20 @@ export class BusinessTools implements PiBusinessTools {
     } as const;
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
     const originals = this.requireFlowEditAuthorization(request, opRevisionIds, opBlobIds, activeContinuation);
+    const renderContinueRefs = {
+      revisions: [
+        ...opRefs.flatMap(ref => ref.kind === "artifact_revision" ? [{ artifactId: ref.artifactId, revisionId: ref.revisionId }] : []),
+        ...input.operations.flatMap(op => {
+          const subs = op.parameters.assembly === "mixed_concat" || op.parameters.assembly === "timed_narrated_concat" ? op.parameters.subtitles : undefined;
+          return subs ? [subs.track, ...(subs.otherTracks ?? [])] : [];
+        }),
+      ],
+      sources: input.inputSources,
+      reviewInputs: input.reviewInputs,
+    };
+    if (!activeContinuation) {
+      this.assertBoundContinueSourceActive(request, context, renderContinueRefs);
+    }
     if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
@@ -1909,7 +1981,8 @@ export class BusinessTools implements PiBusinessTools {
     if (activeContinuation) {
       assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
     } else {
-      // 探测期间可能发生字幕改版、新增待审字幕或新补充指令，落单前再核实一次防止竞态绕过。
+      // 探测期间可能发生字幕改版、新增待审字幕、绑定的继续来源变化或新补充指令，落单前再核实一次防止竞态绕过。
+      this.assertBoundContinueSourceActive(current, context, renderContinueRefs);
       if (this.hasWatchOnlyInstruction(current, context)) {
         throw new AgentToolError(
           "AUTHORIZATION_REQUIRED",
@@ -1934,6 +2007,7 @@ export class BusinessTools implements PiBusinessTools {
   // 不暗换付费 speech 型号、不换语音重试。
   async dubFree(context: RequestContext, input: ToolDubFree, signal?: AbortSignal): Promise<DubFreeResult> {
     const request = this.requireRunningRequest(context);
+    this.assertBoundContinueSourceActive(request, context);
     assertContinuationToolAllowed(this.db, context.requestId, "dub_free", { workId: input.workId ?? null });
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再生成免费配音。");
     if (this.requireSpeechConfirmation) {
@@ -1991,8 +2065,9 @@ export class BusinessTools implements PiBusinessTools {
       const granularity: DubbedSpeechMeta["granularity"] = boundaries.length ? "word" : "none";
       const title = input.text.replace(/\s+/g, " ").trim().slice(0, 40) || "免费配音";
       return blobs.withRegistration(context.actorId, context.conversationId, (register): DubFreeResult => {
-        // 网络往返与解码之后：落库前复核请求仍在运行、交付未关闭。
+        // 网络往返与解码之后：落库前复核请求仍在运行、交付未关闭、绑定继续来源未变化。
         const current = this.requireRunningRequest(context);
+        this.assertBoundContinueSourceActive(current, context);
         if (current.delivery_closed) throw new AgentError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再生成免费配音。");
         const now = this.clock();
         const blob = register(prepared, "audio/mpeg", durationMs);
@@ -2021,7 +2096,11 @@ export class BusinessTools implements PiBusinessTools {
   }
 
   async createSubtitles(context: RequestContext, input: ToolCreateSubtitles, signal?: AbortSignal): Promise<SubtitleReceipt> {
-    const check = () => { if (this.requireRunningRequest(context).delivery_closed) throw new AgentError("DELIVERY_CLOSED", "这次请求已完成交付。"); };
+    const check = () => {
+      const running = this.requireRunningRequest(context);
+      if (running.delivery_closed) throw new AgentError("DELIVERY_CLOSED", "这次请求已完成交付。");
+      this.assertBoundContinueSourceActive(running, context, { revisions: [input.source] });
+    };
     check();
     const cont = assertContinuationToolAllowed(this.db, context.requestId, "create_subtitles", {
       workId: input.workId,
@@ -2040,9 +2119,18 @@ export class BusinessTools implements PiBusinessTools {
     }, subtitleRequest, signal);
   }
 
+  inspectSubtitleDeliveryStatus(context: RequestContext, receipt: SubtitleReceipt): SubtitleDeliveryStatus {
+    return inspectSubtitleDeliveryStatus(
+      this.db,
+      { ownerId: context.actorId, conversationId: context.conversationId },
+      receipt,
+    );
+  }
+
   async updateWorkMemory(context: RequestContext, input: DirectorWorkMemoryPatch) {
     const write = this.db.transaction(() => {
       const request = this.requireRunningRequest(context);
+      this.assertBoundContinueSourceActive(request, context);
       if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成交付，不能再修改作品记忆。");
       assertContinuationToolAllowed(this.db, context.requestId, "update_work_memory", { workId: input.workId });
       return upsertWorkDirectorMemory(
@@ -2058,6 +2146,35 @@ export class BusinessTools implements PiBusinessTools {
 
   readWorkDirectorMemory(context: RequestContext, workId: string) {
     return readWorkDirectorMemoryRow(this.db, context.actorId, context.conversationId, workId);
+  }
+
+  private assertBoundContinueSourceActive(
+    request: RequestRow,
+    context: RequestContext,
+    refs?: {
+      revisions?: readonly { artifactId: string; revisionId: string }[];
+      sources?: readonly ContentSourceInput[];
+      reviewInputs?: readonly { groupId: string; itemId: string; source: ContentSourceInput }[];
+    },
+  ): void {
+    // 仅当本回合仍由原始继续消息驱动（未被后续 steer 改写指令）时，在产生副作用前复核绑定来源仍为当前已认可稿且未被串用。
+    if (context.actionSourceMessageId && context.actionSourceMessageId !== request.message_id) return;
+    const initial = getMessageRow(this.db, context.actorId, request.message_id);
+    try {
+      const bindings = verifyMessageContinueBindings(
+        this.db,
+        { ownerId: context.actorId, conversationId: context.conversationId },
+        initial,
+      );
+      if (bindings.length > 0 && refs) {
+        assertBoundContinueReferences(bindings, refs);
+      }
+    } catch (error) {
+      if (error instanceof AgentError) {
+        throw new AgentToolError(error.code, error.message, error.currentRevisionId);
+      }
+      throw error;
+    }
   }
 
   private requireRequest(context: RequestContext): RequestRow {
@@ -2636,9 +2753,67 @@ export function buildAgentTools(
     description: "从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可（自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本；勿用 deliver_artifacts 替代校对字幕）。引导用户以工作台当前审阅状态为准：按需点「校对字幕」修改保存并点「认可 vN」，不要点名旧版或催促重复认可；其他待审项优先，处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。",
     parameters: schemaOf("ToolCreateSubtitles"),
     async execute(toolCallId, args, signal) {
-      const result = await tools.createSubtitles(requireContext(holder, toolCallId), args as ToolCreateSubtitles, signal);
-      const nextStep = `请以工作台当前字幕审阅状态为准引导用户：可按需点「校对字幕」修改保存；若仍为刚生成的未认可版才点「认可 v${result.revisionNumber}」，已保存新版时只认对应的「认可 vN」；已认可则按当前工作台状态为准，不要点名旧版或催促重复认可，也勿用 deliver_artifacts 替代校对字幕；有其他待审项先审阅、处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。`;
-      return { content: [{ type: "text", text: JSON.stringify({ ...result, nextStep }) }], details: result };
+      const context = requireContext(holder, toolCallId);
+      const result = await tools.createSubtitles(context, args as ToolCreateSubtitles, signal);
+      const liveStatus = tools.inspectSubtitleDeliveryStatus?.(context, result) ?? null;
+      const committedCueCount = result.cueCount ?? liveStatus?.cueCount ?? null;
+      const hasCalibrationWarning = Boolean(liveStatus?.reviewNotice);
+      const versionFact = (revNo: number, count: number | null) =>
+        count !== null ? `v${revNo}（共 ${count} 条）` : `v${revNo} `;
+
+      let nextStep: string;
+      let currentCueCountForPayload: number | null = null;
+      if (!liveStatus) {
+        // 无实时审阅状态时仅陈述回执已知事实，不猜数也不重复工作台操作文案。
+        nextStep = `字幕 ${versionFact(result.revisionNumber, committedCueCount)}已提交。`;
+      } else {
+        // 已有新版草稿时严禁把旧版条数回填到新版；仅使用新版自身核实条数。
+        currentCueCountForPayload = liveStatus.supersededByNewerDraft
+          ? liveStatus.currentCueCount
+          : (liveStatus.currentCueCount ?? committedCueCount);
+        const currentLabel = versionFact(liveStatus.currentRevisionNumber, currentCueCountForPayload);
+        const stateText = liveStatus.reviewState === "superseded_approved"
+          ? `工作台当前字幕已更新并认可为 ${currentLabel.trimEnd()}，原 v${liveStatus.revisionNumber} 已被替代`
+          : liveStatus.reviewState === "superseded_pending"
+            ? `工作台当前已有更新版字幕草稿 ${currentLabel}待审，原 v${liveStatus.revisionNumber} 已被替代`
+            : liveStatus.reviewState === "approved"
+              ? `字幕 ${currentLabel}已在工作台认可`
+              : liveStatus.reviewState === "standalone"
+                ? `字幕 ${currentLabel}已生成`
+                : liveStatus.manualPreserved
+                  ? `已保留用户校对字幕草稿 ${currentLabel.trimEnd()}，当前待审`
+                  : `字幕 ${currentLabel}已生成，当前待审`;
+        const extraFacts: string[] = [];
+        if (liveStatus.otherPendingCount > 0) {
+          extraFacts.push(`同作品另有 ${liveStatus.otherPendingCount} 项待审`);
+        }
+        if (hasCalibrationWarning) {
+          extraFacts.push("附带配音字幕校对提示");
+        }
+        nextStep = extraFacts.length > 0 ? `${stateText}；${extraFacts.join("，")}。` : `${stateText}。`;
+      }
+
+      const payload = {
+        ...result,
+        ...(committedCueCount !== null && result.cueCount === undefined ? { cueCount: committedCueCount } : {}),
+        ...(liveStatus ? {
+          reviewStatus: {
+            reviewState: liveStatus.reviewState,
+            currentRevisionId: liveStatus.currentRevisionId,
+            currentRevisionNumber: liveStatus.currentRevisionNumber,
+            currentCueCount: currentCueCountForPayload,
+            supersededByNewerDraft: liveStatus.supersededByNewerDraft,
+            approvedRevisionNumber: liveStatus.approvedRevisionNumber,
+            manualPreserved: liveStatus.manualPreserved,
+            alignment: liveStatus.alignment,
+            // 仅传布尔风险标记，严禁将可能包含原声数字/转写摘录的 reviewNotice 原文泄漏给模型。
+            hasCalibrationWarning,
+            otherPendingCount: liveStatus.otherPendingCount,
+          },
+        } : {}),
+        nextStep,
+      };
+      return { content: [{ type: "text", text: JSON.stringify(payload) }], details: result };
     },
   };
   const dubFree: ToolDefinition = {

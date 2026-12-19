@@ -28,7 +28,7 @@ import type {
   AcceptProposal, RebindProposal, ArtifactHead, ArtifactRevision, Bootstrap, CancelRun, Conversation, ConversationPage,
   ContentSource, CreateConversation, FeedbackInput, FeedbackReceipt, LibraryAssetPage, LibrarySelection, LibraryVideo, LibraryVideoPage, Message,
   MessageInput, MessagePage, MessageReferences, ModelBinding, Proposal, ProposalPage, RenameConversation,
-  RequestReceipt, RevisionRef, RunPage, Snapshot, StopRequest, Target,
+  RequestReceipt, ReviewContext, RevisionRef, RunPage, Snapshot, StopRequest, Target,
   PrepareProposal, ProposalRef, SaveUserProfile, SaveUserProfileReceipt, UserProfile, Work, MaterialBatch, WorkPage,
   FreeServiceSettings, FreeServiceSettingsDirectory, SaveFreeServiceSettingsReceipt, ImportedSettings, ProductionSpec,
   CreationBinding, ReviewApprovalHistoryPage, ReviewApprovalHistoryItem,
@@ -42,9 +42,9 @@ import { canonicalJson, newAgentId, type AgentClock } from "./util.js";
 import {
   activeRequestId, archiveConversationRow, checkCommandReceipt, emptyReferences, getConversation, getMessageRow, getRequestRow,
   insertConversation, insertMessage, insertQueuedRequest, listConversations, listMessageRows, listMessageRowsThrough,
-  markStopRequested, maxConversationSeq, maxMessageSeq, nextQueueSeq, nextSeq, pendingRequestCount, pendingReviewRequest,
+  lookupCommandReceipt, markStopRequested, maxConversationSeq, maxMessageSeq, nextQueueSeq, nextSeq, pendingRequestCount, pendingReviewRequest,
   nameUntitledConversation, renameConversationRow, requestReceipt, requireActiveConversation, requireConversation, rowToConversation, rowToMessage,
-  saveAssistantMessage, stopQueuedRequest, storeCommandReceipt, touchConversation, type RequestRow,
+  saveAssistantMessage, stopQueuedRequest, storeCommandReceipt, storeSupersededCommand, touchConversation, type RequestRow,
 } from "./conversation-store.js";
 import { selectChatModel, type AccountCheck, type PendingAccountCheck } from "./chat-model-selection.js";
 import {
@@ -55,12 +55,16 @@ import {
 } from "./artifact-store.js";
 import { probeRenderInputs } from "./media-probe.js";
 import { quoteFlowOperations, reboundFlowVideoParameters, type FlowBrowserClient } from "./flow-browser-media.js";
-import { batchWorkProjections, getWorkRow, listWorkPageRows, listWorkRows, parseCreationState, recordReviewConfirmation, requireWork, withStandaloneApproval, withStandaloneApprovals, workInFlight, workProjection } from "./creative-work.js";
+import {
+  batchWorkProjections, getWorkRow, isSourceBoundContinueContext, listWorkPageRows, listWorkRows, parseCreationState,
+  recordReviewConfirmation, requireWork, verifyBoundContinueSource,
+  withStandaloneApproval, withStandaloneApprovals, workInFlight, workProjection,
+} from "./creative-work.js";
 import { adoptPreview } from "./preview-adoption.js";
 import { openCandidatePreview, listMaterialBatches, readMaterialBatch as readMaterialBatchRow } from "./material-store.js";
 import { listLibraryAssets as queryLibraryAssets, verifyLibraryAssetSelection, type LibraryAssetQueryOptions } from "./library-assets.js";
 import { ConversationRunnerRegistry, recoverInterruptedRequests } from "./executor.js";
-import { batchReadProposalAutoEdits } from "./director/continuation.js";
+import { batchReadProposalAutoEditDetails } from "./director/continuation.js";
 import {
   formatTurnDiagnostic,
   parseClientFirstDisplayTiming,
@@ -730,7 +734,7 @@ export class AgentService {
         runOrderById.set(entry.id, entry.ordinal);
       }
     }
-    const autoEditByProposalId = batchReadProposalAutoEdits(
+    const autoEditByProposalId = batchReadProposalAutoEditDetails(
       this.options.db,
       parsed.map(({ row }) => ({ id: row.id, state: row.state })),
     );
@@ -797,11 +801,28 @@ export class AgentService {
     });
   }
 
+  private refreshRequestReceiptState(ownerId: string, receipt: RequestReceipt): RequestReceipt {
+    // 已有回执仅用于定位 requestId，返回状态始终以当前 requests 实态为准，不回放过期的 queued 快照。
+    const live = getRequestRow(this.options.db, ownerId, receipt.requestId);
+    return { ...receipt, state: live?.state ?? receipt.state, replayed: true };
+  }
+
   private messageReplay(ownerId: string, conversationId: string, input: MessageInput): RequestReceipt | null {
     const replay = checkCommandReceipt<RequestReceipt>(this.options.db, {
       ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
     }, input);
-    return replay.kind === "replay" ? { ...replay.receipt, replayed: true } : null;
+    return replay.kind === "replay" ? this.refreshRequestReceiptState(ownerId, replay.receipt) : null;
+  }
+
+  // 只读核对某条 sendMessage 命令是否已受理及当前最新状态；严格按账号、会话、操作与命令 ID 隔离，绝不创建请求或写入回执。
+  readMessageCommandReceipt(ownerId: string, conversationId: string, commandId: string): RequestReceipt {
+    requireActiveConversation(this.options.db, ownerId, conversationId);
+    if (!validatorFor("Id")(commandId).ok) throw new AgentError("INVALID_INPUT", "命令 ID 格式无效。");
+    const found = lookupCommandReceipt<RequestReceipt>(this.options.db, {
+      ownerId, operation: "sendMessage", targetId: conversationId, commandId,
+    });
+    if (found.kind !== "accepted") throw new AgentError("NOT_FOUND", "尚未查到该命令的受理记录。");
+    return this.refreshRequestReceiptState(ownerId, found.receipt);
   }
 
   private receiveMessage(ownerId: string, conversationId: string, input: MessageInput, replayOnly: boolean, checked?: AccountCheck):
@@ -815,11 +836,23 @@ export class AgentService {
     if (replayOnly) throw new AgentError("STALE_REVISION", "工作台已更新。请刷新页面后继续，草稿仍然保留。", { retryAction: "reload" });
 
     // 消息明确指向的组审阅上下文（C2/F05）：与确认/提案/目标的互斥已由 MessageInput 契约
-    // 在上方校验一次；这里只核对指向真实存在，避免双作品会话里继续到错误对象。
+    // 在上方校验一次；普通组上下文不要求修订；明确继续必须绑定准确 itemId/source（旧版无来源新请求仅允许上方合法重放，绝不无条件派发模型）。
     if (input.reviewContext) {
-      const work = requireWork(this.options.db, ownerId, conversationId, input.reviewContext.workId);
-      if (!parseCreationState(work).groups.some(group => group.id === input.reviewContext!.groupId)) {
-        throw new AgentError("INVALID_INPUT", "消息指向的审阅组不存在。");
+      if (input.reviewContext.supersedesCommandId && input.reviewContext.supersedesCommandId === input.commandId) {
+        throw new AgentError("INVALID_INPUT", "取代的旧命令 ID 不能与当前命令相同。");
+      }
+      if (input.reviewContext.intent === "continue") {
+        if (!isSourceBoundContinueContext(input.reviewContext)) {
+          throw new AgentError("STALE_REVISION", "该继续请求缺少准确版本来源（旧版页面或旧缓存），不能直接发起制作；请刷新页面核对当前版本后再继续。", {
+            retryAction: "reload",
+          });
+        }
+        verifyBoundContinueSource(this.options.db, { ownerId, conversationId }, input.reviewContext);
+      } else {
+        const work = requireWork(this.options.db, ownerId, conversationId, input.reviewContext.workId);
+        if (!parseCreationState(work).groups.some(group => group.id === input.reviewContext!.groupId)) {
+          throw new AgentError("INVALID_INPUT", "消息指向的审阅组不存在。");
+        }
       }
     }
 
@@ -861,7 +894,7 @@ export class AgentService {
         if (pending) {
           const original = getMessageRow(this.options.db, ownerId, pending.message_id)!;
           if (canonicalJson(JSON.parse(original.review_confirmation_json ?? "null")) !== canonicalJson(confirmation)) {
-            throw new AgentError("RUN_BUSY", "这一组已经在继续处理。新稿可以先单独认可，等待当前请求完成后再继续。", { retryAction: "wait" });
+            throw new AgentError("RUN_BUSY", "这一组已经在继续处理。新稿可以先单独认可，等待当前请求完成后再继续。", { retryAction: "wait", requestId: pending.id });
           }
           const result = requestReceipt(pending, true);
           storeCommandReceipt(this.options.db, this.options.clock(), { ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId }, input, result);
@@ -931,10 +964,56 @@ export class AgentService {
       const replay = this.messageReplay(ownerId, conversationId, input);
       if (replay) return replay;
       if (input.reviewContext?.intent === "continue") {
-        const pending = pendingReviewRequest(this.options.db, ownerId, conversationId, input.reviewContext.workId, input.reviewContext.groupId);
+        const supersedesId = input.reviewContext.supersedesCommandId;
+        if (supersedesId) {
+          if (supersedesId === input.commandId) {
+            throw new AgentError("INVALID_INPUT", "取代的旧命令 ID 不能与当前命令相同。");
+          }
+          const prior = lookupCommandReceipt<RequestReceipt>(this.options.db, {
+            ownerId, operation: "sendMessage", targetId: conversationId, commandId: supersedesId,
+          });
+          if (prior.kind === "accepted") {
+            // 防止竞态双受理：在客户端只读核对之后、本次提交之前旧继续命令刚好到达并受理。
+            throw new AgentError("RUN_BUSY", "上次继续请求已经受理，未重复发起新版继续；请先查看上次进度。", {
+              retryAction: "wait",
+              requestId: prior.receipt.requestId,
+            });
+          }
+        }
+        if (!isSourceBoundContinueContext(input.reviewContext)) {
+          throw new AgentError("STALE_REVISION", "该继续请求缺少准确版本来源（旧版页面或旧缓存），不能直接发起制作；请刷新页面核对当前版本后再继续。", {
+            retryAction: "reload",
+          });
+        }
+        const bound = verifyBoundContinueSource(this.options.db, { ownerId, conversationId }, input.reviewContext);
+        const pending = pendingReviewRequest(this.options.db, ownerId, conversationId, bound.workId, bound.groupId);
         if (pending) {
+          const original = getMessageRow(this.options.db, ownerId, pending.message_id);
+          const originalContext = original?.review_context_json ? JSON.parse(original.review_context_json) as ReviewContext : null;
+          const sameSourceContinue = Boolean(
+            original
+            && !original.review_confirmation_json
+            && isSourceBoundContinueContext(originalContext)
+            && originalContext.workId === bound.workId
+            && originalContext.groupId === bound.groupId
+            && originalContext.itemId === bound.itemId
+            && canonicalJson(originalContext.source) === canonicalJson(input.reviewContext.source),
+          );
+          if (!sameSourceContinue) {
+            // 异版或不同动作在途时绝不合并，也不保存指向旧请求的新命令回执。
+            throw new AgentError("RUN_BUSY", "这一组已有另一项或另一版继续请求正在处理，请先查看当前进度，待完成后再按新版继续。", {
+              retryAction: "wait",
+              requestId: pending.id,
+            });
+          }
           const result = requestReceipt(pending, true);
-          storeCommandReceipt(this.options.db, this.options.clock(), { ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId }, input, result);
+          const now = this.options.clock();
+          storeCommandReceipt(this.options.db, now, { ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId }, input, result);
+          if (supersedesId) {
+            storeSupersededCommand(this.options.db, now, {
+              ownerId, operation: "sendMessage", targetId: conversationId, commandId: supersedesId,
+            }, { supersededByCommandId: input.commandId, supersededByRequestId: pending.id });
+          }
           return result;
         }
       }
@@ -961,6 +1040,12 @@ export class AgentService {
       if ((input.librarySelections?.length ?? 0) + uploads.length > 24) throw new AgentError("INVALID_INPUT", "每条消息最多携带 24 份素材。");
       references.artifacts.push(...uploads.map(upload => upload.source));
       if (libraryPlan) references.artifacts.push(...this.materializeLibrarySelections(ownerId, conversationId, now, requestId, libraryPlan));
+      if (isSourceBoundContinueContext(input.reviewContext) && input.reviewContext.source.kind === "artifact_revision") {
+        const ref = { artifactId: input.reviewContext.source.artifactId, revisionId: input.reviewContext.source.revisionId };
+        if (!references.artifacts.some(item => item.artifactId === ref.artifactId && item.revisionId === ref.revisionId)) {
+          references.artifacts.push(ref);
+        }
+      }
       insertMessage(this.options.db, now, {
         id: messageId, conversationId, ownerId, requestId,
         role: "user", kind: "chat", state: reply ? "completed" : "queued", text: input.text, target: input.target,
@@ -983,6 +1068,12 @@ export class AgentService {
       storeCommandReceipt(this.options.db, now, {
         ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
       }, input, receipt);
+      if (input.reviewContext?.supersedesCommandId) {
+        // 与本次受理同事务封死迟到的旧继续命令，即使后续换回原状态或新请求已完成也绝不再受理旧命令。
+        storeSupersededCommand(this.options.db, now, {
+          ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.reviewContext.supersedesCommandId,
+        }, { supersededByCommandId: input.commandId, supersededByRequestId: requestId });
+      }
       if (conversation.title === "新的会话" && nameUntitledConversation(this.options.db, ownerId, conversationId, input.text)) {
         // 首条文字和上传一样，必须让已订阅的页面看到新标题，不能依赖快照恰好后到。
         stmt(this.options.db, "UPDATE conversations SET revision=revision+1, updated_at=? WHERE id=?").run(now, conversationId);
@@ -1122,10 +1213,7 @@ export class AgentService {
   private async sendSteer(ownerId: string, conversationId: string, input: MessageInput): Promise<{ status: 202; receipt: RequestReceipt }> {
     const requestId = input.steerRequestId!;
     const key = { ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId };
-    const checkReplay = (): RequestReceipt | null => {
-      const replay = checkCommandReceipt<RequestReceipt>(this.options.db, key, input);
-      return replay.kind === "replay" ? { ...replay.receipt, replayed: true } : null;
-    };
+    const checkReplay = (): RequestReceipt | null => this.messageReplay(ownerId, conversationId, input);
     const requireRunning = () => {
       requireActiveConversation(this.options.db, ownerId, conversationId);
       const row = getRequestRow(this.options.db, ownerId, requestId);
@@ -1207,7 +1295,12 @@ export class AgentService {
     })();
     const row = getRequestRow(this.options.db, ownerId, requestId);
     if (row?.state === "running") this.options.registry.for(row.conversation_id).stopIfRunning(requestId);
-    if (row) this.options.hub.notifyCommitted(row.conversation_id);
+    if (row) {
+      this.options.hub.notifyCommitted(row.conversation_id);
+      if (pendingRequestCount(this.options.db, row.conversation_id) > 0) {
+        this.options.registry.kick(row.conversation_id);
+      }
+    }
     return receipt;
   }
 

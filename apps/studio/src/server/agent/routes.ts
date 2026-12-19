@@ -122,7 +122,7 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     if (isUploadStream && (request.raw.aborted || reply.raw.destroyed)) return reply.hijack();
     const requestId = newAgentId("req");
     if (error instanceof AgentError) {
-      return reply.code(error.statusCode).send({ ...error.toPayload(), requestId });
+      return reply.code(error.statusCode).send({ ...error.toPayload(), requestId: error.requestIdField ?? requestId });
     }
     const status = error instanceof Error && "statusCode" in error ? error.statusCode : undefined;
     if (status === 400 || status === 413 || status === 415) {
@@ -326,6 +326,18 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     const result = await service.sendMessage(requireOwner(request), params.conversationId, body(request), replayOnly);
     return reply.code(result.status).send(result.receipt);
   });
+
+  app.get<{ Params: { conversationId: string; commandId: string } }>(
+    "/conversations/:conversationId/messages/commands/:commandId",
+    async (request, reply) => {
+      reply.header("cache-control", "private, no-store");
+      return reply.send(service.readMessageCommandReceipt(
+        requireOwner(request),
+        request.params.conversationId,
+        request.params.commandId,
+      ));
+    },
+  );
 
   app.get("/conversations/:conversationId/messages", async request => {
     const params = request.params as { conversationId: string };

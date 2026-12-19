@@ -6,7 +6,7 @@ import { getMessageRow, type MessageRow } from "./conversation-store.js";
 import { canonicalJson, newAgentId } from "./util.js";
 import type { WorkFeedbackView } from "../../shared/agent/ports.js";
 import type {
-  ArtifactHead, ContentSource, ContentSourceInput, CreationBinding, ReviewConfirmation, ReviewRole, RevisionRef,
+  ArtifactHead, ContentSource, ContentSourceInput, CreationBinding, ReviewConfirmation, ReviewContext, ReviewRole, RevisionRef,
   StandaloneArtifactConfirmation, Target, Work, WorkReviewConfirmation,
 } from "../../shared/agent/generated/contracts.js";
 
@@ -106,6 +106,132 @@ export function writeWorkState(
 
 export function sameContentSource(left: ContentSource | null, right: ContentSource | null): boolean {
   return canonicalJson(left) === canonicalJson(right);
+}
+
+export interface VerifiedBoundContinue {
+  workId: string;
+  groupId: string;
+  itemId: string;
+  source: ContentSource;
+}
+
+export function isSourceBoundContinueContext(
+  ctx: ReviewContext | null | undefined,
+): ctx is ReviewContext & { intent: "continue"; itemId: string; source: ContentSourceInput } {
+  return Boolean(ctx && ctx.intent === "continue" && ctx.itemId && ctx.source);
+}
+
+// 统一核对“用这版继续”绑定的审阅事项与来源仍是当前已认可稿（受理、领取与产生副作用前共用同一事实判断）。
+export function verifyBoundContinueSource(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  ctx: { workId: string; groupId: string; itemId: string; source: ContentSourceInput },
+): VerifiedBoundContinue {
+  const work = requireWork(db, scope.ownerId, scope.conversationId, ctx.workId);
+  const state = parseCreationState(work);
+  const group = state.groups.find(candidate => candidate.id === ctx.groupId);
+  if (!group) throw new AgentError("NOT_FOUND", "没有找到这个审阅组。");
+  const item = group.items.find(candidate => candidate.id === ctx.itemId);
+  if (!item) throw new AgentError("NOT_FOUND", "没有找到这个审阅事项。");
+  const resolved = resolveContentSource(db, scope, ctx.source);
+  const currentRevisionId = item.draft?.kind === "artifact_revision" ? item.draft.revisionId : null;
+  if (!item.draft || !item.approved) {
+    throw new AgentError("STALE_REVISION", `「${item.label}」尚未完成当前版本认可，请刷新并核对后再继续。`, {
+      retryAction: "reload",
+      currentRevisionId,
+    });
+  }
+  if (!sameContentSource(item.draft, resolved) || !sameContentSource(item.approved, resolved)) {
+    throw new AgentError("STALE_REVISION", `「${item.label}」已更新或当前认可版本已变化，不能按旧版继续。请刷新页面核对最新版本。`, {
+      retryAction: "reload",
+      currentRevisionId,
+    });
+  }
+  return { workId: work.id, groupId: group.id, itemId: item.id, source: resolved };
+}
+
+export function verifyMessageContinueBindings(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  message: Pick<MessageRow, "review_context_json" | "review_confirmation_json"> | undefined,
+): VerifiedBoundContinue[] {
+  if (!message) return [];
+  const reviewContext = message.review_context_json ? JSON.parse(message.review_context_json) as ReviewContext : null;
+  if (isSourceBoundContinueContext(reviewContext)) {
+    return [verifyBoundContinueSource(db, scope, reviewContext)];
+  }
+  const confirmation = message.review_confirmation_json ? JSON.parse(message.review_confirmation_json) as ReviewConfirmation : null;
+  if (confirmation && !("kind" in confirmation) && confirmation.action === "approve_and_continue") {
+    return confirmation.items.map(entry => verifyBoundContinueSource(db, scope, {
+      workId: confirmation.workId,
+      groupId: confirmation.groupId,
+      itemId: entry.itemId,
+      source: entry.source,
+    }));
+  }
+  return [];
+}
+
+function sourceMatchesBound(bound: ContentSource, candidate: ContentSourceInput): boolean {
+  if (bound.kind !== candidate.kind) return false;
+  if (bound.kind === "artifact_revision" && candidate.kind === "artifact_revision") {
+    return bound.artifactId === candidate.artifactId
+      && bound.revisionId === candidate.revisionId
+      && bound.digest === candidate.digest;
+  }
+  if (bound.kind === "message_text" && candidate.kind === "message_text") {
+    return bound.messageId === candidate.messageId && bound.text === candidate.text;
+  }
+  return false;
+}
+
+// 产生副作用前核对：若本次工具引用了绑定继续所指的同一稿件或审阅事项，必须精确匹配绑定修订/来源，防止串用旧稿。
+export function assertBoundContinueReferences(
+  bindings: readonly VerifiedBoundContinue[],
+  refs: {
+    revisions?: readonly { artifactId: string; revisionId: string }[];
+    sources?: readonly ContentSourceInput[];
+    reviewInputs?: readonly { groupId: string; itemId: string; source: ContentSourceInput }[];
+  },
+): void {
+  if (bindings.length === 0) return;
+  for (const bound of bindings) {
+    if (bound.source.kind === "artifact_revision") {
+      const boundArt = bound.source;
+      for (const rev of refs.revisions ?? []) {
+        if (rev.artifactId === boundArt.artifactId && rev.revisionId !== boundArt.revisionId) {
+          throw new AgentError("STALE_REVISION", "本次继续制作已绑定指定版本，不能改用该稿件的其他修订。", {
+            retryAction: "reload",
+            currentRevisionId: boundArt.revisionId,
+          });
+        }
+      }
+      for (const src of refs.sources ?? []) {
+        if (src.kind === "artifact_revision" && src.artifactId === boundArt.artifactId
+          && (src.revisionId !== boundArt.revisionId || src.digest !== boundArt.digest)) {
+          throw new AgentError("STALE_REVISION", "本次继续制作已绑定指定版本，不能改用该稿件的其他修订。", {
+            retryAction: "reload",
+            currentRevisionId: boundArt.revisionId,
+          });
+        }
+      }
+    } else {
+      const boundMsg = bound.source;
+      for (const src of refs.sources ?? []) {
+        if (src.kind === "message_text" && src.messageId === boundMsg.messageId && src.text !== boundMsg.text) {
+          throw new AgentError("STALE_REVISION", "本次继续制作已绑定指定消息原文，来源内容不一致。", { retryAction: "reload" });
+        }
+      }
+    }
+    for (const ri of refs.reviewInputs ?? []) {
+      if (ri.groupId === bound.groupId && ri.itemId === bound.itemId && !sourceMatchesBound(bound.source, ri.source)) {
+        throw new AgentError("STALE_REVISION", "本次继续制作已绑定指定审阅版本，认可依据来源与绑定版本不一致。", {
+          retryAction: "reload",
+          currentRevisionId: bound.source.kind === "artifact_revision" ? bound.source.revisionId : null,
+        });
+      }
+    }
+  }
 }
 
 // 在途制作判定（queued 起即冻结，终结后放行）；与 production_runs 的在途唯一索引同一状态集合。

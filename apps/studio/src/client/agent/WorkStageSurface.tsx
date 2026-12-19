@@ -17,13 +17,15 @@ import { MediaPreview, ProposalCard, RevisionBody, RunCard, type MediaPlaybackSt
 import { WorkCenter } from "./WorkCenter.js";
 import {
   MaterialBatchCard, StandaloneScriptApproval, WorkStagePanel,
-  type AdoptPreview, type ReviewAction, type ReviewEntry, type ReviewNavigation,
+  type AdoptPreview, type ContinueReconciliationState, type ContinueReviewTarget, type ReviewAction, type ReviewEntry, type ReviewNavigation, type StoredContinueCommand,
 } from "./WorkStagePanel.js";
 import {
   buildNaturalChatAction,
+  canManualCutToOriginalGoal,
   describeAutoEditHint,
   describeDeliveryFacts,
   getProposalAutoEdit,
+  getProposalAutoEditReason,
   type PlaybackAnchor,
   type ProposalWithAutoEdit,
   type StageComposeAction,
@@ -116,7 +118,17 @@ export interface WorkStageSurfaceProps {
   onCacheRevision: (revision: ArtifactRevision) => void;
   onBindStageTarget: (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => void;
   onConfirmReview: (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string) => Promise<boolean>;
-  onContinueReview: (work: Work, group: ReviewGroup, label: string) => Promise<boolean>;
+  onContinueReview: (
+    work: Work,
+    group: ReviewGroup,
+    target: ContinueReviewTarget,
+    label: string,
+    options?: { supersedesCommandId?: string | undefined },
+  ) => Promise<boolean>;
+  continueReconciliations?: Readonly<Record<string, ContinueReconciliationState>> | undefined;
+  continueStorageVersion?: number | undefined;
+  onReconcilePendingContinue?: ((workId: string, groupId: string, stored: StoredContinueCommand, force?: boolean) => void) | undefined;
+  onViewContinueProgress?: ((messageId: string, requestId: string) => void) | undefined;
   onAdoptPreview: AdoptPreview;
   onEnsureRun: (runId: string) => void;
   onRetryReferences: () => void;
@@ -150,7 +162,7 @@ export function WorkStageSurface({
   onUpdateFeedback, onSaveFeedback, onOpenRun, onCloseRun, onRetryRunRead, onRetryRevisionRead, onCancelRun, onOpenArtifact,
   onLoadMoreOutputs, onLoadMoreWorks, onBackToWork, onDiscussArtifact, onApproveStandalone, onPrepareSimulatedProposal,
   onCloseBatch, onAdoptMaterial, onShowChat, onSelectWork, onOpenReview, onCacheRevision, onBindStageTarget,
-  onConfirmReview, onContinueReview, onAdoptPreview, onEnsureRun, onRetryReferences, onAcceptProposal,
+  onConfirmReview, onContinueReview, continueReconciliations, continueStorageVersion, onReconcilePendingContinue, onViewContinueProgress, onAdoptPreview, onEnsureRun, onRetryReferences, onAcceptProposal,
   onRebindProposal, onReplyProposal, onOpenModelsSettings,
   editSession, activeEditJob = null, finishedVideoFeedback = null, narrow = false, onCloseEdit, onOpenEditJob,
   onPlayEditFinished, onSelectFinishedCandidate, onContinueEditModify, onOpenFinishedRecut, autoExpandRemixRevisionId = null,
@@ -167,6 +179,7 @@ export function WorkStageSurface({
     ? (proposals.find(item => item.id === openProposalId) as ProposalWithAutoEdit | undefined) ?? null
     : null;
   const openAutoEdit = getProposalAutoEdit(openProposal);
+  const openAutoEditReason = getProposalAutoEditReason(openProposal);
   const openDeliveryFacts = openRevision
     ? describeDeliveryFacts(openRevision, { run: openRun, proposal: openProposal, revisions: revisionCache })
     : null;
@@ -272,8 +285,8 @@ export function WorkStageSurface({
             : <button type="button" className="agent-stage-secondary" disabled={reviewBusyKeys.includes(`standalone:${openArtifactHead.id}`)}
                 onClick={() => onApproveStandalone(openArtifactHead, openRevision)}>认可 v{openRevision.revisionNumber}</button> : null}
           {original ? <>
-            <span className="agent-stage-muted">{describeAutoEditHint(openAutoEdit, "original_preview")}</span>
-            {onComposeAction && openRevision && (openAutoEdit === null || openAutoEdit === "stopped") ? <button type="button" className="agent-inline-action-btn" onClick={() => onComposeAction(buildNaturalChatAction({
+            <span className="agent-stage-muted">{describeAutoEditHint(openAutoEdit, "original_preview", { reason: openAutoEditReason })}</span>
+            {onComposeAction && openRevision && canManualCutToOriginalGoal(openAutoEdit, openAutoEditReason) ? <button type="button" className="agent-inline-action-btn" onClick={() => onComposeAction(buildNaturalChatAction({
               kind: "cut_to_goal",
               workTitle: openWork?.title ?? openArtifactHead.title,
               workId: openArtifactHead.workId,
@@ -341,6 +354,10 @@ export function WorkStageSurface({
         onAdoptMaterial={onAdoptMaterial} adoptDisabled={materialAdoptDisabled}
         onConfirmReview={onConfirmReview}
         onContinueReview={onContinueReview}
+        continueReconciliations={continueReconciliations}
+        continueStorageVersion={continueStorageVersion}
+        onReconcilePendingContinue={onReconcilePendingContinue}
+        onViewContinueProgress={onViewContinueProgress}
         onAdoptPreview={onAdoptPreview}
         reviewBusyKeys={reviewBusyKeys} reviewRequests={reviewRequests} workRequests={workRequests} canContinueText={canSend}
         queueHint={activeRequestId && activeWorkId !== (selectedWorkId ?? lastSelectedWorkId)

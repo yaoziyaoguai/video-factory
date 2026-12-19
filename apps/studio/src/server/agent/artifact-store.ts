@@ -22,7 +22,7 @@ import type {
   ModelBinding, OperationRequest, OperationSpec, ProductionIntent, ProductionSpec, Proposal, ProposalAutoEditState, RequestSource, ReviewGroupDelivery, ReviewInput, ReviewInputInput, RenderParameters,
   Target, ToolDelivery, ToolProductionIntent, VideoParameters, RevisionRef, ProposalRef, InputRef,
 } from "../../shared/agent/generated/contracts.js";
-import { readProposalAutoEdit } from "./director/continuation.js";
+import { readProposalAutoEditDetail, type ProposalAutoEditProjection } from "./director/continuation.js";
 import { buildFlowQuotePayload, expectedUnitForChannel, flowQuoteInputDigest, reboundFlowVideoParameters } from "./flow-browser-media.js";
 import { isSingleShotCandidatePlan } from "./flow-video-plan.js";
 import { blobSources, mergeSources, resolveMediaReference, readAdoptedAudioSource } from "./material-store.js";
@@ -1238,7 +1238,7 @@ export function rowToProposal(row: ProposalRow, db: AgentDatabase, catalog?: Quo
   const spec = JSON.parse(row.spec_json) as ProductionSpec;
   const runOrder = row.accepted_run_id ? (db.prepare("SELECT rowid AS ordinal FROM production_runs WHERE id=?").get(row.accepted_run_id) as { ordinal: number }).ordinal : Number.MAX_SAFE_INTEGER;
   const audioSummary = productionAudioFacts(db, spec, runOrder).audioSummary;
-  const autoEdit = readProposalAutoEdit(db, row.id, row.state);
+  const autoEdit = readProposalAutoEditDetail(db, row.id, row.state);
   return projectProposal(row, spec, audioSummary, catalog ? acceptanceBlockerFor(db, row.owner_id, row, catalog, now) : null, autoEdit);
 }
 
@@ -1247,12 +1247,17 @@ export function projectProposal(
   spec: ProductionSpec,
   audioSummary: AudioSummary | undefined,
   acceptanceBlocker: AcceptanceBlocker | null,
-  autoEdit?: ProposalAutoEditState,
+  autoEdit?: ProposalAutoEditState | ProposalAutoEditProjection,
 ): Proposal {
+  const autoEditFields = typeof autoEdit === "string"
+    ? { autoEdit }
+    : autoEdit
+      ? { autoEdit: autoEdit.autoEdit, ...(autoEdit.autoEditReason ? { autoEditReason: autoEdit.autoEditReason } : {}) }
+      : {};
   return {
     id: row.id, conversationId: row.conversation_id, digest: row.digest,
     spec, state: row.state, ...(audioSummary ? { audioSummary } : {}),
-    ...(autoEdit ? { autoEdit } : {}),
+    ...autoEditFields,
     priceDisclosure: row.price_disclosure, expiresAt: row.expires_at,
     acceptedRunId: row.accepted_run_id, revision: row.revision,
     acceptanceBlocker,

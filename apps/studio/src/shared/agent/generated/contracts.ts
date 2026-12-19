@@ -88,6 +88,29 @@ export type ErrorCode =
   | "MEDIA_ARCHIVED"
   | "BUDGET_LIMIT_EXCEEDED";
 /**
+ * 明确继续按钮绑定的审阅事项 ID，必须与 intent=continue 及 source 同进同出。
+ */
+export type Id1 = string;
+/**
+ * 明确继续按钮绑定的当前已认可准确来源（修订或原消息），服务端在受理、领取及产生副作用前核对。
+ */
+export type ContentSourceInput =
+  | {
+      kind: "artifact_revision";
+      artifactId: Id;
+      revisionId: Id;
+      digest: Digest;
+    }
+  | {
+      kind: "message_text";
+      messageId: Id;
+      text: string;
+    };
+/**
+ * 可选：经只读核对未查到回执后，由新版继续请求在同一事务内宣告取代的旧继续命令 ID，防止旧 POST 迟到造成重复受理。
+ */
+export type Id2 = string;
+/**
  * 旧 work 认可形状不变；独立稿认可和预览采用由 kind 明确区分，三个分支互斥。来源消息/身份由宿主注入。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -98,7 +121,7 @@ export type ReviewConfirmation = WorkReviewConfirmation | StandaloneArtifactConf
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "ContentSourceInput".
  */
-export type ContentSourceInput =
+export type ContentSourceInput1 =
   | {
       kind: "artifact_revision";
       artifactId: Id;
@@ -541,7 +564,7 @@ export type VisualTimeAnchors = [VisualTimeAnchor, VisualTimeAnchor, ...VisualTi
 /**
  * 外部素材候选：仅在音乐来自素材库已采用文件时给出。本地已登记音频（如冻结工程渲染的程序音乐）作为音乐输入时不带本字段，也不得伪造外部候选 ID；来源事实由所引用的音频对象自身携带。
  */
-export type Id1 = string;
+export type Id3 = string;
 /**
  * @minItems 1
  * @maxItems 24
@@ -910,7 +933,15 @@ export type RenderInputParameters =
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "ProposalAutoEditState".
  */
-export type ProposalAutoEditState = "planned" | "waiting" | "processing" | "submitted" | "stopped";
+export type ProposalAutoEditState =
+  "planned" | "waiting" | "processing" | "submitted" | "completed" | "failed" | "stopped";
+/**
+ * 自动剪合停止（stopped）的结构化原因；进行中、已提交、已结束、失败或无委托的提案省略此字段。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ProposalAutoEditReason".
+ */
+export type ProposalAutoEditReason = "user_stopped" | "instruction_changed" | "proposal_expired";
 /**
  * 历史无 type 的快照只读解释为 paid_production，保持原 JSON 与 digest；新写必须为 ProductionSpec。
  *
@@ -968,7 +999,7 @@ export type FlowVideoDownloadOption =
 /**
  * 对应本 run 冻结方案 section 的 id。
  */
-export type Id2 = string;
+export type Id4 = string;
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "RunOrigin".
@@ -1197,7 +1228,7 @@ export type WorkStage = "content" | "plan" | "video";
 /**
  * 搜索时关联的创作；独立聊天找素材时省略。采用沿用原批次的归属。
  */
-export type Id3 = string;
+export type Id5 = string;
 /**
  * 仅旧交付历史读取；新交付使用 reviewGroups。
  *
@@ -1219,7 +1250,7 @@ export type StageDraft =
       /**
        * 指向这条视频采用的内容：既有内容修订/消息文本，或仅限本批交付的 delivery_item 临时引用（解析后不留 itemIndex）。
        */
-      source: ContentSourceInput | DeliveryItemSource;
+      source: ContentSourceInput1 | DeliveryItemSource;
       proposalRef: ProposalRef | null;
     };
 /**
@@ -1673,6 +1704,7 @@ export interface ContractPayloads {
   ProductionSpec: ProductionSpec;
   PrepareProposal: PrepareProposal;
   ProposalAutoEditState: ProposalAutoEditState;
+  ProposalAutoEditReason: ProposalAutoEditReason;
   Proposal: Proposal;
   AcceptProposal: AcceptProposal;
   ProposalDefaultsSnapshot: ProposalDefaultsSnapshot;
@@ -1737,7 +1769,7 @@ export interface ContractPayloads {
   ThinkingLevel: ThinkingLevel;
   WorkStage: WorkStage;
   ContentSource: ContentSource;
-  ContentSourceInput: ContentSourceInput;
+  ContentSourceInput: ContentSourceInput1;
   DeliveryItemSource: DeliveryItemSource;
   StageConfirmation: StageConfirmation;
   WorkStageView: WorkStageView;
@@ -2316,7 +2348,7 @@ export interface RenameConversation {
   expectedRevision: number;
 }
 /**
- * 本条消息指向的视频创作与审阅组；只表达该消息的归属，不是全局活动作品状态。
+ * 本条消息指向的视频创作与审阅组；只表达该消息的归属，不是全局活动作品状态。明确继续按钮额外携带 itemId 与 source 绑定当前已认可的准确来源。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "ReviewContext".
@@ -2325,9 +2357,12 @@ export interface ReviewContext {
   workId: Id;
   groupId: Id;
   /**
-   * 仅明确继续按钮设置；同一组已有排队或执行中的继续请求时返回原请求，不吞并普通的新指令。
+   * 仅明确继续按钮设置；携带准确 itemId 与 source 时按实际来源校验与合并，不吞并异版或普通新指令。
    */
   intent?: "continue";
+  itemId?: Id1;
+  source?: ContentSourceInput;
+  supersedesCommandId?: Id2;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2370,11 +2405,11 @@ export interface WorkReviewConfirmation {
   items: [
     {
       itemId: Id;
-      source: ContentSourceInput;
+      source: ContentSourceInput1;
     },
     ...{
       itemId: Id;
-      source: ContentSourceInput;
+      source: ContentSourceInput1;
     }[]
   ];
   action: "approve" | "approve_and_continue" | "finalize_video";
@@ -3249,7 +3284,7 @@ export interface VisualTimeAnchor {
  */
 export interface MixedConcatMusic {
   inputSlot: number;
-  candidateId?: Id1;
+  candidateId?: Id3;
   sourceStartMs: number;
   sourceDurationMs: number;
   timelineStartMs: number;
@@ -3533,7 +3568,7 @@ export interface ProductionIntent {
    * @minItems 0
    * @maxItems 64
    */
-  inputSources: ContentSourceInput[];
+  inputSources: ContentSourceInput1[];
   /**
    * @minItems 0
    * @maxItems 64
@@ -3552,7 +3587,7 @@ export interface ProductionIntent {
 export interface ReviewInputInput {
   groupId: Id;
   itemId: Id;
-  source: ContentSourceInput;
+  source: ContentSourceInput1;
   confirmationId: Id;
 }
 /**
@@ -3578,6 +3613,7 @@ export interface Proposal {
   revision: number;
   audioSummary?: AudioSummary;
   autoEdit?: ProposalAutoEditState;
+  autoEditReason?: ProposalAutoEditReason;
   acceptanceBlocker: AcceptanceBlocker | null;
 }
 /**
@@ -3840,7 +3876,7 @@ export interface Finance {
  * via the `definition` "RunSegment".
  */
 export interface RunSegment {
-  segmentId: Id2;
+  segmentId: Id4;
   title: string;
   plan: RevisionRef2;
   /**
@@ -4282,7 +4318,7 @@ export interface ReviewDeliveryItem {
    * @minItems 0
    * @maxItems 64
    */
-  inputSources: ContentSourceInput[];
+  inputSources: ContentSourceInput1[];
   /**
    * @minItems 0
    * @maxItems 64
@@ -4346,7 +4382,7 @@ export interface ToolProductionIntent {
    * @minItems 0
    * @maxItems 64
    */
-  inputSources: ContentSourceInput[];
+  inputSources: ContentSourceInput1[];
   /**
    * @minItems 0
    * @maxItems 64
@@ -4728,7 +4764,7 @@ export interface DeliveryItemSource {
 export interface StageConfirmation {
   workId: Id;
   action: "approve_content" | "approve_content_continue" | "approve_plan" | "finalize_video";
-  subject: ContentSourceInput;
+  subject: ContentSourceInput1;
   /**
    * 仅 approve_plan 可带：记录方案认可的同时，就这份准确方案排一次准备制作的请求；报价与授权仍由提案确认完成，不是本字段的许可。
    */
@@ -4755,7 +4791,7 @@ export interface WorkStageView {
  */
 export interface MaterialBatch {
   batchId: Id;
-  workId?: Id3;
+  workId?: Id5;
   revision: 1;
   requestId: Id;
   toolCallId: string;
@@ -4775,7 +4811,7 @@ export interface MaterialBatch {
  */
 export interface ToolStartWork {
   title: string;
-  adoptContent?: ContentSourceInput;
+  adoptContent?: ContentSourceInput1;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -4797,7 +4833,7 @@ export interface ToolReadWork {
 export interface ToolConfirmStage {
   workId: Id;
   action: "approve_content" | "approve_content_continue" | "approve_plan" | "finalize_video";
-  subject: ContentSourceInput;
+  subject: ContentSourceInput1;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -5181,7 +5217,7 @@ export interface ToolRenderProject {
    * @minItems 0
    * @maxItems 64
    */
-  inputSources: ContentSourceInput[];
+  inputSources: ContentSourceInput1[];
   /**
    * @minItems 0
    * @maxItems 64
@@ -5536,6 +5572,7 @@ export interface SubtitleReceipt {
   artifact: RevisionRef;
   revisionNumber: number;
   workId: Id | null;
+  cueCount?: number;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

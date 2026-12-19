@@ -8,15 +8,22 @@ import { splitUtf16Safe, type EventHub } from "./event-log.js";
 import type { PiModelSelection, PiRuntimeHost, ConversationSession } from "./pi-runtime.js";
 import type { ActiveRequestContext, CrashPointHook } from "./pi-tools.js";
 import type {
-  ContextStatus, RequestProgress, RequestProgressStep, Target, ModelBinding, ModelEntry, FeedbackNote, LibrarySelection, ReviewConfirmation, ReviewContext, UploadAttachment,
+  ContextStatus, RequestProgress, RequestProgressStep, SubtitleReceipt, Target, ModelBinding, ModelEntry, FeedbackNote, LibrarySelection, ReviewConfirmation, ReviewContext, UploadAttachment,
 } from "../../shared/agent/generated/contracts.js";
 import {
-  claimNextRequest, emptyReferences, finalizeRequestMessages, getConversation, insertMessage,
+  claimNextRequest, emptyReferences, finalizeRequestMessages, getConversation, getMessageRow, insertMessage,
   markRequestTerminal, nextSeq, touchConversation, saveAssistantMessage, recordRequestProgress, type RequestRow,
 } from "./conversation-store.js";
 import { batchReadRevisionDigests } from "./artifact-store.js";
-import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections, requireWork } from "./creative-work.js";
-import { createSubtitle } from "./subtitle-service.js";
+import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections, requireWork, verifyMessageContinueBindings } from "./creative-work.js";
+import {
+  createSubtitle,
+  formatSubtitleDeliveryReply,
+  inspectSubtitleDeliveryStatus,
+  type SubtitleDeliveryStatus,
+} from "./subtitle-service.js";
+import { syncSubtitleDeliveryMemory } from "./director/work-memory.js";
+import { isSingleTargetSubtitleOnlyDelegation } from "./subtitle-delivery-finish.js";
 import { CREATIVE_TOOL_NAMES, type CreativeSkill, type CreativeToolContext } from "./creative-runner.js";
 import { confirmationWorkQuery, readTurnDirectorContext, readTurnEnvelope, referencedTurnProposals } from "./turn-context.js";
 import {
@@ -26,6 +33,7 @@ import {
   listActiveContinuationsForConversation,
   markInterruptedContinuation,
   readContinuationAllowedAssets,
+  recheckContinuationsAfterRequestTerminal,
   requireLiveContinuation,
   resolveContinuationSpeechSubtitleTarget,
   startContinuationTurn,
@@ -78,11 +86,26 @@ export interface ExecutorOptions {
   crashPoint?: CrashPointHook;
 }
 
-type AbortReason = "timeout" | "tool_limit" | "tool_loop" | "stopped_pending" | null;
+type AbortReason = "timeout" | "tool_limit" | "tool_loop" | "stopped_pending" | "stale_continue" | null;
 
 // 同因无进展防重试保护：仅对“同一操作 + 同一实质参数 + 同一失败原因”反复达到 3 次且无新进展时中止，
 // 绝不限制正常长回合、轮询等待、参数/版本变化或有实际进展的调用。
 const SAME_CAUSE_RETRY_LIMIT = 3;
+
+// 同回合若已执行下列写入/制作/确认类工具，说明本轮属于复合工作流，create_subtitles 成功后不走单目标快收尾。
+const COMPOSITE_WORKFLOW_TOOLS = new Set([
+  "deliver_artifacts",
+  "prepare_production",
+  "edit_video",
+  "render_project",
+  "publish_project",
+  "confirm_review",
+  "record_work_feedback",
+  "dub_free",
+  "write",
+  "edit",
+  "bash",
+]);
 const DETERMINISTIC_LOOP_ERROR_CODES = new Set<AgentErrorCode>([
   "INVALID_INPUT",
   "AUTHORIZATION_REQUIRED",
@@ -564,6 +587,25 @@ export class ConversationRunner {
         };
         this.toolCallCounts.set(current.requestId, count + 1);
         try {
+          // 产生副作用前统一复核绑定继续来源：若外部已换稿，立即停止已过时请求，不让旧命令反复重试。
+          if (!pureRead) {
+            const liveReq = this.freshRequest(current.requestId);
+            if (liveReq && sourceMessageId === liveReq.message_id) {
+              const initialMsg = getMessageRow(this.options.db, liveReq.owner_id, liveReq.message_id);
+              try {
+                verifyMessageContinueBindings(this.options.db, {
+                  ownerId: liveReq.owner_id,
+                  conversationId: this.conversationId,
+                }, initialMsg);
+              } catch (error) {
+                if (error instanceof AgentError && (error.code === "STALE_REVISION" || error.code === "NOT_FOUND")) {
+                  this.endEarly("stale_continue");
+                  throw new AgentToolError(error.code, error.message, error.currentRevisionId);
+                }
+                throw error;
+              }
+            }
+          }
           const result = await tool.execute(...args);
           const resultError = extractToolResultErrorMessage(result);
           if (resultError !== null) {
@@ -596,6 +638,22 @@ export class ConversationRunner {
           }
           if (kind === "business") {
             this.options.hub.notifyCommitted(this.conversationId);
+          }
+          if (COMPOSITE_WORKFLOW_TOOLS.has(tool.name)) {
+            this.priorCompositeToolInTurn = true;
+          }
+          if (
+            kind === "business"
+            && tool.name === "create_subtitles"
+            && this.current?.requestId === current.requestId
+            && !this.current.abortReason
+          ) {
+            const candidate = this.resolveSubtitleFastFinishCandidate(current.requestId, current.epoch, toolCallId, result);
+            if (candidate) {
+              this.subtitleFastFinish = candidate;
+              // 复用 Pi 原生工具批终止语义：同批仅此工具且无后续 steer 时，持久化 toolResult 后直接结束，不再发起二次模型请求。
+              return { ...result, terminate: true };
+            }
           }
           return result;
         } catch (error) {
@@ -661,6 +719,7 @@ export class ConversationRunner {
       if (index !== -1) {
         const [entry] = this.pendingSteerSources.splice(index, 1);
         const messageId = entry!.accept();
+        this.subtitleFastFinish = null;
         this.holder.current.actionSourceMessageId = messageId;
         // 新消息带明确作品时按它重新明确：本回合先前的激活让位（§11.6 S7）；
         // 无明确指向时保留当前激活，也不经旧 request target 拉回旧目标。
@@ -678,6 +737,7 @@ export class ConversationRunner {
       this.reportModelProgress("等待模型响应");
     }
     if (event.type === "message_start" && event.message.role === "assistant") {
+      this.subtitleFastFinish = null;
       this.replaceDelta = true;
       this.stepStreamedText = false;
       this.stepToolCalls = 0;
@@ -689,6 +749,9 @@ export class ConversationRunner {
       if (delta.type === "toolcall_start") this.reportModelProgress("准备工具操作");
     }
     if (event.type === "tool_execution_start" && !current.abortReason && this.holder.current && event.toolCallId) {
+      if (this.subtitleFastFinish && event.toolCallId !== this.subtitleFastFinish.toolCallId) {
+        this.subtitleFastFinish = null;
+      }
       const sourceMessageId = this.holder.current.actionSourceMessageId;
       const guard = this.getOrCreateToolRetryGuard(requestId, sourceMessageId);
       // 仅记录去动态参数后的哈希供执行前 schema 校验失败复用同因计数；正常进入 wrapGuardedTool 后立即删除。
@@ -758,6 +821,7 @@ export class ConversationRunner {
       this.deltaSequences.set(requestId, seq);
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
+      this.lastAssistantToolCallCount = event.message.content.filter(block => block.type === "toolCall").length;
       const text = event.message.content.filter(block => block.type === "text").map(block => block.text).join("");
       // durationMs/timestamp 是 pi-ai 在消息体上原生携带的单次请求时长（单调钟）；缺失就不猜。
       const timing = event.message as { durationMs?: unknown };
@@ -807,6 +871,9 @@ export class ConversationRunner {
   private streamedText = false;
   private stepStreamedText = false;
   private stepToolCalls = 0;
+  private lastAssistantToolCallCount = 0;
+  private priorCompositeToolInTurn = false;
+  private subtitleFastFinish: { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null = null;
   private assistantEnd: { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null = null;
   /** 本回合最近一次原生边界事件（失败归因用；见 onSessionEvent 顶部说明）。 */
   private lastNativeBoundary: { type: string; at: number } | null = null;
@@ -1013,6 +1080,7 @@ export class ConversationRunner {
     this.current = { requestId: request.id, epoch, abortReason: null };
     this.assistantEnd = null; this.contextSequence = 0; this.compactionFailed = false; this.streamedText = false;
     this.stepStreamedText = false; this.stepToolCalls = 0;
+    this.lastAssistantToolCallCount = 0; this.priorCompositeToolInTurn = false; this.subtitleFastFinish = null;
     this.progressSequence = 0; this.progressSteps = []; this.replaceDelta = true;
     this.lastNativeBoundary = null;
     const timing = this.nativeTiming = new NativeTurnTiming(
@@ -1038,6 +1106,23 @@ export class ConversationRunner {
       if (pendingContinuation && !startedContinuation) {
         outcome = "stopped";
         return;
+      }
+      // 领取后再次核对明确继续绑定的审阅来源，防止排队期间换稿或改版后仍继续执行旧版。
+      if (!startedContinuation) {
+        const initialMessage = getMessageRow(this.options.db, request.owner_id, request.message_id);
+        try {
+          verifyMessageContinueBindings(this.options.db, {
+            ownerId: request.owner_id,
+            conversationId: this.conversationId,
+          }, initialMessage);
+        } catch (error) {
+          if (error instanceof AgentError && (error.code === "STALE_REVISION" || error.code === "NOT_FOUND")) {
+            outcome = "stopped";
+            failureNotice = "排队期间该审阅项已更新或认可版本已变化，已停止按旧版继续；请刷新工作台查看最新版本后再决定是否继续。";
+            return;
+          }
+          throw error;
+        }
       }
       this.holder.current = {
         actorId: request.owner_id,
@@ -1065,8 +1150,22 @@ export class ConversationRunner {
           return;
         }
         if (speechSubtitleHandoff.kind === "existing_unapproved_draft") {
-          const revNo = speechSubtitleHandoff.subtitle.revisionNumber;
-          assistantText = `配音已完成，同步字幕草稿 v${revNo} 已就绪。请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${revNo}」；如本作品还有其他待审项请先完成审阅，处理中无需重复提交，全部确认且空闲后可点「用这版字幕继续制作」或在对话中明确要求出片。`;
+          const existingReceipt: SubtitleReceipt = {
+            artifact: {
+              artifactId: speechSubtitleHandoff.subtitle.artifactId,
+              revisionId: speechSubtitleHandoff.subtitle.revisionId,
+            },
+            revisionNumber: speechSubtitleHandoff.subtitle.revisionNumber,
+            workId: speechSubtitleHandoff.workId,
+          };
+          const liveStatus = inspectSubtitleDeliveryStatus(
+            this.options.db,
+            { ownerId: request.owner_id, conversationId: this.conversationId },
+            existingReceipt,
+          );
+          const memoryNotice = this.syncSubtitleMemoryWithVisibility(request.owner_id, speechSubtitleHandoff.workId, liveStatus);
+          if (memoryNotice) failureNotice = memoryNotice;
+          assistantText = formatSubtitleDeliveryReply(liveStatus, { mode: "continuation", existingDraft: true });
           outcome = "completed";
           return;
         }
@@ -1110,7 +1209,19 @@ export class ConversationRunner {
             controller.signal,
           );
           this.reportProgress("tool_completed", "识别音轨并生成字幕", speechSubtitleHandoff.workId);
-          assistantText = `配音已完成，已基于本次配音生成同步字幕草稿 v${receipt.revisionNumber}。请在工作台按需点击「校对字幕」修改保存，再点击「认可 v${receipt.revisionNumber}」；如本作品还有其他待审项请先完成审阅，处理中无需重复提交，全部确认且空闲后可点「用这版字幕继续制作」或在对话中明确要求出片。`;
+          const afterNative = this.freshRequest(request.id);
+          if (!afterNative || afterNative.state !== "running" || afterNative.execution_epoch !== epoch || afterNative.stop_requested) {
+            outcome = "stopped";
+            return;
+          }
+          const liveStatus = inspectSubtitleDeliveryStatus(
+            this.options.db,
+            { ownerId: request.owner_id, conversationId: this.conversationId },
+            receipt,
+          );
+          const memoryNotice = this.syncSubtitleMemoryWithVisibility(request.owner_id, speechSubtitleHandoff.workId, liveStatus);
+          if (memoryNotice) failureNotice = memoryNotice;
+          assistantText = formatSubtitleDeliveryReply(liveStatus, { mode: "continuation", existingDraft: false });
           outcome = "completed";
           return;
         } catch (error) {
@@ -1383,7 +1494,51 @@ export class ConversationRunner {
           const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
           // 自身超限/停止引发的中止可能以 error stopReason 收尾，不算供应商失败；结局由下方 abortReason 归类。
           const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
-          if (preOutputRetryTimedOut) {
+          const fastFinish = this.subtitleFastFinish as { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null;
+          const liveBeforeFastFinish = fastFinish ? this.freshRequest(request.id) : undefined;
+          const canCommitSubtitleFastFinish = Boolean(
+            fastFinish
+            && !preOutputRetryTimedOut
+            && !selfAborted
+            && outcome === "completed"
+            && liveBeforeFastFinish?.state === "running"
+            && liveBeforeFastFinish.execution_epoch === epoch
+            && !liveBeforeFastFinish.stop_requested
+            && this.pendingSteerSources.length === 0
+            && session.pendingMessageCount === 0
+            && !session.agent.hasQueuedMessages(),
+          );
+          if (canCommitSubtitleFastFinish && fastFinish) {
+            // 收尾前重读数据库实时状态，捕获用户在收尾前刚保存 v2 或已认可等并发变化。
+            const liveStatus = inspectSubtitleDeliveryStatus(
+              this.options.db,
+              { ownerId: request.owner_id, conversationId: this.conversationId },
+              fastFinish.receipt,
+            );
+            const memoryNotice = this.syncSubtitleMemoryWithVisibility(request.owner_id, fastFinish.workId, liveStatus);
+            if (memoryNotice) failureNotice = memoryNotice;
+            assistantText = formatSubtitleDeliveryReply(liveStatus, { mode: "direct", includeReviewNotice: true });
+            const piHistoryText = formatSubtitleDeliveryReply(liveStatus, { mode: "direct", includeReviewNotice: false });
+            // 将不含转写摘录的确定性答复写入 Pi 会话树，保持 toolResult -> assistant -> 下轮 user 的跨供应商合法交替角色。
+            session.sessionManager.appendMessage({
+              role: "assistant",
+              content: [{ type: "text", text: piHistoryText }],
+              api: selection.model.api,
+              provider: selection.model.provider,
+              model: selection.model.id,
+              usage: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              stopReason: "stop",
+              timestamp: Date.now(),
+            });
+            session.agent.state.messages = session.sessionManager.buildSessionProjection().messages;
+          } else if (preOutputRetryTimedOut) {
             // 零输出瞬时上游失败后在回卷/退避窗口内触达超时：如实落 failed 并保留上游失败提示，不可误判 completed。
             outcome = "failed";
             finalRawError = preOutputRetryError;
@@ -1415,7 +1570,7 @@ export class ConversationRunner {
         }
         abortReason = this.current?.requestId === request.id ? this.current.abortReason : null;
         const after = this.freshRequest(request.id);
-        if (after?.stop_requested || abortReason === "stopped_pending") outcome = "stopped";
+        if (after?.stop_requested || abortReason === "stopped_pending" || abortReason === "stale_continue") outcome = "stopped";
         else if (abortReason === "tool_loop") outcome = "failed";
         else if (outcome !== "failed" && (abortReason === "timeout" || abortReason === "tool_limit")) {
           // 超限保存已发生事实并结束本回合；不自动新开回合补做。
@@ -1435,6 +1590,9 @@ export class ConversationRunner {
       this.session?.clearQueue();
       this.restoreNormalTools();
       this.pendingSteerSources.length = 0;
+      this.subtitleFastFinish = null;
+      this.priorCompositeToolInTurn = false;
+      this.lastAssistantToolCallCount = 0;
       // 同步摘除当前回合上下文：之后的 steer 不可能落进本回合，工具调用立刻失去上下文。
       if (this.current?.requestId === request.id) this.current = null;
       this.nativeTiming = null;
@@ -1477,6 +1635,81 @@ export class ConversationRunner {
     return this.options.db.prepare("SELECT * FROM requests WHERE id = ?").get(requestId) as RequestRow | undefined;
   }
 
+  private resolveSubtitleFastFinishCandidate(
+    requestId: string,
+    epoch: number,
+    toolCallId: string,
+    toolResult: unknown,
+  ): { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null {
+    if (this.holder.current?.continuation) return null;
+    if (this.priorCompositeToolInTurn) return null;
+    if (this.lastAssistantToolCallCount !== 1) return null;
+    if (this.pendingSteerSources.length > 0 || (this.session?.pendingMessageCount ?? 0) > 0 || this.session?.agent.hasQueuedMessages()) return null;
+    const liveReq = this.freshRequest(requestId);
+    if (
+      !liveReq
+      || liveReq.state !== "running"
+      || liveReq.execution_epoch !== epoch
+      || liveReq.stop_requested
+      || liveReq.delivery_closed
+      || liveReq.skill_id !== null
+    ) {
+      return null;
+    }
+    const details = (toolResult as { details?: unknown } | null)?.details as Partial<SubtitleReceipt> | undefined;
+    if (
+      !details
+      || typeof details.workId !== "string"
+      || !details.workId
+      || !details.artifact
+      || typeof details.artifact.artifactId !== "string"
+      || typeof details.artifact.revisionId !== "string"
+      || typeof details.revisionNumber !== "number"
+    ) {
+      return null;
+    }
+    const userRows = this.options.db.prepare(`
+      SELECT text FROM messages
+      WHERE conversation_id = ? AND owner_id = ? AND request_id = ? AND role = 'user' AND kind = 'chat'
+      ORDER BY created_seq ASC
+    `).all(this.conversationId, liveReq.owner_id, requestId) as Array<{ text: string }>;
+    const userTexts = userRows.map(row => row.text);
+    if (!isSingleTargetSubtitleOnlyDelegation(userTexts)) return null;
+    return {
+      receipt: details as SubtitleReceipt,
+      workId: details.workId,
+      toolCallId,
+    };
+  }
+
+  private syncSubtitleMemoryWithVisibility(
+    ownerId: string,
+    workId: string,
+    status: SubtitleDeliveryStatus,
+  ): string | null {
+    if (status.currentCueCount === null) return null;
+    try {
+      syncSubtitleDeliveryMemory(
+        this.options.db,
+        this.options.clock(),
+        { ownerId, conversationId: this.conversationId, workId },
+        {
+          artifactId: status.artifactId,
+          revisionId: status.currentRevisionId,
+          revisionNumber: status.currentRevisionNumber,
+          cueCount: status.currentCueCount,
+          ...(status.alignment ? { alignment: status.alignment } : {}),
+          ...(status.source ? { sourceArtifactId: status.source.artifactId, sourceRevisionId: status.source.revisionId } : {}),
+        },
+      );
+      return null;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      process.emitWarning(`agent turn 同步字幕派生记忆失败（work ${workId}, revision ${status.currentRevisionId}）: ${detail}`);
+      return "字幕草稿已保存，但同步作品派生记忆未完成；不影响当前字幕审阅与校对。";
+    }
+  }
+
   private finalizeTurn(
     request: RequestRow, epoch: number,
     outcome: "completed" | "stopped" | "failed", assistantText: string, abortReason: AbortReason,
@@ -1495,6 +1728,7 @@ export class ConversationRunner {
       markRequestTerminal(this.options.db, now, request, outcome, completionReason);
       finalizeRequestMessages(this.options.db, now, request, outcome);
       finishContinuationTurn(this.options.db, now, request.id, outcome, abortReason ?? undefined);
+      recheckContinuationsAfterRequestTerminal(this.options.db, now, this.conversationId, request.owner_id, request.id);
       const baseNotice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason, responseStatus, toolLoopContext) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
       const notice = baseNotice === PROVIDER_BALANCE_EXHAUSTED_NOTICE
         ? formatBalanceExhaustedNotice(this.options.db, fresh.model_binding_json)
@@ -1881,6 +2115,7 @@ export function noticeFor(
   responseStatus?: number | null,
   toolLoop?: ToolLoopAbortContext | null,
 ): string | null {
+  if (abortReason === "stale_continue") return "执行期间该审阅项已更新或认可版本已变化，已停止按旧版继续；请刷新工作台查看最新版本后再决定是否继续。";
   if (outcome === "stopped") return "本回合已停止；停止前已完成的事实保持不变。";
   if (abortReason === "tool_limit") return "本回合达到工具调用上限，已提前结束；已完成的交付与提案保持不变，可继续发起新请求。";
   if (abortReason === "timeout") return "本回合超过时间上限，已提前结束；已完成的交付与提案保持不变，可继续发起新请求。";

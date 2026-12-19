@@ -1,7 +1,7 @@
 import {queueUnsettled} from "./billing-statements.js";
 import type { MediaExecutionPort } from "../../shared/agent/ports.js";
 import type { ContentSource, CreationBinding, ExecutionInput, ExecutionObservation, FrozenReviewTarget, LocalRenderOperation, MediaContent, OperationSpec, RecoveryQuery, RevisionRef, Run, SubtitleTrack } from "../../shared/agent/generated/contracts.js";
-import type { AgentDatabase } from "./db.js";
+import { stmt, type AgentDatabase } from "./db.js";
 import { renderSlotRole } from "./render-inputs.js";
 import { type EventHub, insertEvent } from "./event-log.js";
 import { emptyReferences, insertMessage, nextSeq } from "./conversation-store.js";
@@ -42,11 +42,38 @@ interface FlowUnknownBackoffState {
 }
 
 const FLOW_UNKNOWN_BACKOFF_SCHEDULE_MS = [0, 0, 3_000, 6_000, 12_000, 20_000] as const;
+const CANDIDATE_BATCH_SIZE = 32;
+const LOCAL_CONCURRENCY = 1;
+const PROVIDER_CONCURRENCY = 2;
+
+type CandidateLane = "cancel" | "unapplied" | "fresh" | "recovery";
+type ChannelKind = "local" | "provider";
+interface CandidateCursor { time: string; seq: number; id: string }
+interface LaneScanner {
+  cursor: CandidateCursor | null;
+  batch: RunRow[];
+  index: number;
+  exhausted: boolean;
+}
+interface DispatchContext {
+  nowMs: number;
+  hasAnyUnapplied: boolean;
+  localHeldRuns: ReadonlySet<string>;
+  started: Promise<void>[];
+  noteDeferredAt: (atMs: number) => void;
+}
 
 export class ProductionWorker {
   private readonly identity = newAgentId("worker");
-  private readonly active = new Map<string, { kind: "provider" | "local"; promise: Promise<void>; stop: AbortController }>();
+  private readonly active = new Map<string, { kind: ChannelKind; promise: Promise<void>; stop: AbortController }>();
   private readonly flowUnknownBackoff = new Map<string, FlowUnknownBackoffState>();
+  // 同通道内新建/进行中（queued/running）与旧单恢复（unknown/终态对账）的统一轮换指针：
+  // local 无持有占用时先给已释放占用的待收敛旧单 1 次机会再轮换；provider 先给新单再交替，
+  // 单槽与双槽共用同一优先级与轮换循环，避免持续新单饿死旧单或旧单挤占新单。
+  private readonly nextRegularLane: Record<ChannelKind, "fresh" | "recovery"> = {
+    local: "recovery",
+    provider: "fresh",
+  };
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   private started = false;
@@ -103,93 +130,284 @@ export class ProductionWorker {
     for (const [runId, active] of this.active) {
       if (runRow(this.db, runId).state === "cancel_requested") active.stop.abort();
     }
-    // 有按冻结绑定分发的端口时，SQL 只做候选筛选。nextOperation 再判断是否真有查询渠道，不用网关全局值排除旧 Colab 尝试。
-    // 拆分 OR EXISTS 为走部分索引（idx_prod_runs_active / idx_ledger_obs_unapplied）的 UNION，避免扫描历史终态行。
-    const requiresIdForAll = this.port.queryRequiresProviderTaskId && !this.port.queryRequiresProviderTaskIdFor;
-    const idGate = requiresIdForAll ? "AND NOT (a.state='unknown' AND a.provider_task_id IS NULL)" : "";
-    const rawCandidates = this.db.prepare(`SELECT r.* FROM production_runs r WHERE r.id IN (
-      SELECT id FROM production_runs
-      WHERE state NOT IN ('succeeded','failed','cancelled') AND (lease_until IS NULL OR lease_until<=@now)
-      UNION
-      SELECT a.run_id FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id
-      WHERE l.applied=0
-      UNION
-      SELECT a.run_id FROM production_attempts a
-      WHERE a.phase<>'prepared'
-        AND (a.billing_final=0 OR a.billing_conflict=1)
-        ${this.reconcileTerminalBilling ? "" : "AND a.state NOT IN ('succeeded','failed','cancelled')"} ${idGate}
-        AND NOT (a.state='unknown' AND a.provider_task_id IS NULL AND COALESCE((SELECT json_extract(l.observation_json,'$.recoveryExhausted')
-          FROM ledger_observations l WHERE l.attempt_id=a.id AND l.applied=1 ORDER BY l.id DESC LIMIT 1),0)=1)
-    ) AND (r.lease_until IS NULL OR r.lease_until<=@now)
-    ORDER BY CASE
-      WHEN r.state = 'cancel_requested' THEN 0
-      WHEN r.state IN ('queued','running') THEN 1
-      WHEN r.state = 'unknown' THEN 2
-      ELSE 3
-    END, COALESCE(r.lease_until,r.created_at), r.created_seq LIMIT 32`).all({ now: this.clock() }) as RunRow[];
-    // 按冻结绑定过滤掉已终结且不再具备真实查询渠道的候选，避免多通道网关下对无解终态尝试触发 1Hz 空转与无效 epoch 递增。
-    const unappliedRunIds = rawCandidates.some(run => terminal(run.state)) || this.flowUnknownBackoff.size > 0
-      ? new Set(
-          this.db.prepare("SELECT DISTINCT a.run_id FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id WHERE l.applied=0")
-            .pluck().all() as string[],
-        )
-      : null;
-    const rawCandidateIds = new Set(rawCandidates.map(run => run.id));
-    for (const runId of this.flowUnknownBackoff.keys()) {
-      if (!rawCandidateIds.has(runId) && !this.active.has(runId)) this.flowUnknownBackoff.delete(runId);
+    const now = this.clock();
+    const nowMs = Date.parse(now);
+    // 单次轻量巡检：空队列只做 1 次 SQLite 读（兼顾活跃运行、未应用观测与仍具渠道的待对账尝试），
+    // 命中任意一项后再按通道分批调度，避免空闲巡检放大读次数。
+    const probe = this.probeDueWork(now);
+    const hasAnyUnapplied = probe.hasUnapplied === 1;
+    // 仅清理已离开 unknown 或收到未应用观测的退避状态，避免分页提前结束误删仍在退避中的 Flow 运行。
+    if (this.flowUnknownBackoff.size > 0) {
+      const trackedIds = [...this.flowUnknownBackoff.keys()];
+      const stillUnknown = new Set(
+        stmt(this.db, "SELECT id FROM production_runs WHERE state='unknown' AND id IN (SELECT value FROM json_each(?))")
+          .pluck().all(JSON.stringify(trackedIds)) as string[],
+      );
+      for (const runId of trackedIds) {
+        if ((!stillUnknown.has(runId) || (hasAnyUnapplied && this.hasUnappliedObservation(runId))) && !this.active.has(runId)) {
+          this.flowUnknownBackoff.delete(runId);
+        }
+      }
     }
-    const allCandidates = rawCandidates.filter(run =>
-      !terminal(run.state) || (unappliedRunIds?.has(run.id) ?? false) || this.nextOperation(run) !== undefined,
-    );
-    const nowMs = Date.parse(this.clock());
+    if (!probe.hasActive && !hasAnyUnapplied && !probe.hasBilling) {
+      if (this.started) this.schedule(this.active.size ? (this.options.pollMs ?? 1000) : 30_000);
+      await this.reconcileRunResources();
+      return;
+    }
+    // 本地并发1同时覆盖：本进程在途的渲染、以及跨重启尚未确认退出的本地尝试（收据缺失即占用）。
+    // 占用只计“其他 run”：run 自身的未决尝试必须继续被轮询查询，否则永远轮不到发现其退出证据。
+    const localHeldRuns = probe.hasActive
+      ? new Set(
+          heldLocalAttemptRuns(this.db)
+            .filter(row => !this.active.has(row.runId))
+            .map(row => row.runId),
+        )
+      : new Set<string>();
+    const started: Promise<void>[] = [];
     let earliestDeferredAtMs: number | null = null;
-    const candidates = allCandidates.filter(run => {
-      if (run.state !== "unknown" || (unappliedRunIds?.has(run.id) ?? false)) {
-        this.flowUnknownBackoff.delete(run.id);
-        return true;
+    const noteDeferredAt = (atMs: number) => {
+      if (!Number.isFinite(atMs)) return;
+      if (earliestDeferredAtMs === null || atMs < earliestDeferredAtMs) {
+        earliestDeferredAtMs = atMs;
       }
-      const backoff = this.flowUnknownBackoff.get(run.id);
-      if (!backoff || !Number.isFinite(nowMs) || nowMs >= backoff.nextAllowedAtMs) return true;
-      if (earliestDeferredAtMs === null || backoff.nextAllowedAtMs < earliestDeferredAtMs) {
-        earliestDeferredAtMs = backoff.nextAllowedAtMs;
-      }
-      return false;
-    });
+    };
+    const ctx: DispatchContext = { nowMs, hasAnyUnapplied, localHeldRuns, started, noteDeferredAt };
+
+    // 1) 本地渲染通道（并发 1）与 2) 供应商通道（并发 2）共用同一优先级与轮换规则；
+    //    存在本地持有占用时，本地通道仅放行取消、未应用观测与到期持有单核对，严禁启动新的本地渲染。
+    if (probe.hasActive) this.fillChannel("local", LOCAL_CONCURRENCY, now, ctx);
+    this.fillChannel("provider", PROVIDER_CONCURRENCY, now, ctx, probe.hasActive === 1, probe.hasBilling === 1);
+
     if (this.started) {
       const pollMs = this.options.pollMs ?? 1000;
-      const nextDelay = candidates.length || this.active.size
+      const nextDelay = started.length || this.active.size
         ? pollMs
         : earliestDeferredAtMs !== null && Number.isFinite(nowMs)
           ? Math.max(pollMs, Math.min(30_000, earliestDeferredAtMs - nowMs))
           : 30_000;
       this.schedule(nextDelay);
     }
-    if (!candidates.length) { await this.reconcileRunResources(); return; }
-    // 本地并发1同时覆盖：本进程在途的渲染、以及跨重启尚未确认退出的本地尝试（收据缺失即占用）。
-    // 占用只计“其他 run”：run 自身的未决尝试必须继续被轮询查询，否则永远轮不到发现其退出证据。
-    const localHeldRuns = new Set(heldLocalAttemptRuns(this.db).filter(row => !this.active.has(row.runId)).map(row => row.runId));
-    const started: Promise<void>[] = [];
-    for (const run of candidates) {
-      if (this.active.has(run.id)) continue;
-      const operation = this.nextOperation(run);
-      const kind = operation && (JSON.parse(operation.spec_json) as OperationSpec).kind === "render" ? "local" : "provider";
-      if (kind === "local"
-        ? [...this.active.values()].filter(a => a.kind === "local").length + [...localHeldRuns].filter(id => id !== run.id).length >= 1
-        : [...this.active.values()].filter(a => a.kind === kind).length >= 2) continue;
-      const lease = this.claim(run.id);
-      if (!lease) continue;
-      const stop = new AbortController();
-      const promise = this.execute(lease, stop.signal).finally(() => {
-        this.active.delete(run.id);
-        // 保留最近释放时间用于公平轮询，长期 unknown 不能一直抢在新运行前面。
-        this.db.prepare("UPDATE production_runs SET lease_owner=NULL,lease_until=? WHERE id=? AND lease_owner=? AND execution_epoch=?")
-          .run(this.clock(), run.id, this.identity, lease.epoch);
-      });
-      this.active.set(run.id, { kind, promise, stop });
-      started.push(promise);
-    }
-    await Promise.all(started);
+    if (started.length > 0) await Promise.all(started);
     await this.reconcileRunResources();
+  }
+  private billingCandidateFilter(): string {
+    const requiresIdForAll = this.port.queryRequiresProviderTaskId && !this.port.queryRequiresProviderTaskIdFor;
+    const idGate = requiresIdForAll ? "AND NOT (a.state='unknown' AND a.provider_task_id IS NULL)" : "";
+    return `a.phase<>'prepared' AND (a.billing_final=0 OR a.billing_conflict=1)
+      ${this.reconcileTerminalBilling ? "" : "AND a.state NOT IN ('succeeded','failed','cancelled')"} ${idGate}
+      AND NOT (a.state='unknown' AND a.provider_task_id IS NULL AND COALESCE((SELECT json_extract(l.observation_json,'$.recoveryExhausted')
+        FROM ledger_observations l WHERE l.attempt_id=a.id AND l.applied=1 ORDER BY l.id DESC LIMIT 1),0)=1)`;
+  }
+  private probeDueWork(now: string): { hasActive: number; hasUnapplied: number; hasBilling: number } {
+    return stmt(this.db, `SELECT
+      EXISTS(
+        SELECT 1 FROM production_runs
+        WHERE state NOT IN ('succeeded','failed','cancelled')
+          AND (lease_until IS NULL OR lease_until<=@now)
+      ) AS hasActive,
+      EXISTS(
+        SELECT 1 FROM ledger_observations l
+        JOIN production_attempts a ON a.id=l.attempt_id
+        JOIN production_runs r ON r.id=a.run_id
+        WHERE l.applied=0 AND (r.lease_until IS NULL OR r.lease_until<=@now)
+      ) AS hasUnapplied,
+      EXISTS(
+        SELECT 1 FROM production_attempts a
+        JOIN production_runs r ON r.id=a.run_id
+        WHERE ${this.billingCandidateFilter()}
+          AND (r.lease_until IS NULL OR r.lease_until<=@now)
+      ) AS hasBilling`).get({ now }) as { hasActive: number; hasUnapplied: number; hasBilling: number };
+  }
+  private fillChannel(
+    channel: ChannelKind,
+    limit: number,
+    now: string,
+    ctx: DispatchContext,
+    hasActive = true,
+    hasBilling = true,
+  ): void {
+    const remaining = () => limit - this.activeCount(channel);
+    if (remaining() <= 0) return;
+    if (hasActive) this.claimFromLane("cancel", channel, this.createLaneScanner(), remaining(), now, ctx);
+    if (remaining() > 0 && ctx.hasAnyUnapplied) {
+      this.claimFromLane("unapplied", channel, this.createLaneScanner(), remaining(), now, ctx);
+    }
+    if (remaining() <= 0) return;
+    if (channel === "local" && ctx.localHeldRuns.size > 0) {
+      const heldIdsJson = JSON.stringify([...ctx.localHeldRuns]);
+      const dueHeld = stmt(this.db, `SELECT r.* FROM production_runs r
+        WHERE r.id IN (SELECT value FROM json_each(@heldIds))
+          AND (r.lease_until IS NULL OR r.lease_until<=@now)
+        ORDER BY COALESCE(r.lease_until,r.created_at,''), r.created_seq, r.id`).all({ heldIds: heldIdsJson, now }) as RunRow[];
+      for (const run of dueHeld) {
+        if (this.tryStartCandidate(run, "local", ctx)) return;
+      }
+      const nextHeldLease = stmt(this.db, `SELECT MIN(r.lease_until) FROM production_runs r
+        WHERE r.id IN (SELECT value FROM json_each(@heldIds)) AND r.lease_until>@now`).pluck().get({ heldIds: heldIdsJson, now }) as string | null;
+      if (nextHeldLease) ctx.noteDeferredAt(Date.parse(nextHeldLease));
+      return;
+    }
+    if (!hasActive && !hasBilling) return;
+    const scanners: Record<"fresh" | "recovery", LaneScanner> = {
+      fresh: { ...this.createLaneScanner(), exhausted: !hasActive },
+      recovery: this.createLaneScanner(),
+    };
+    while (remaining() > 0) {
+      const primary = this.nextRegularLane[channel];
+      const fallback = primary === "fresh" ? "recovery" : "fresh";
+      if (this.claimFromLane(primary, channel, scanners[primary], 1, now, ctx) > 0) {
+        this.nextRegularLane[channel] = fallback;
+        continue;
+      }
+      if (this.claimFromLane(fallback, channel, scanners[fallback], 1, now, ctx) > 0) {
+        this.nextRegularLane[channel] = primary;
+        continue;
+      }
+      break;
+    }
+  }
+  private activeCount(kind: ChannelKind, excludeRunId?: string): number {
+    let count = 0;
+    for (const [runId, entry] of this.active) {
+      if (entry.kind === kind && runId !== excludeRunId) count++;
+    }
+    return count;
+  }
+  private hasUnappliedObservation(runId: string): boolean {
+    return Boolean(stmt(this.db, `SELECT 1 FROM ledger_observations l
+      JOIN production_attempts a ON a.id = l.attempt_id
+      WHERE a.run_id = ? AND l.applied = 0 LIMIT 1`).get(runId));
+  }
+  // 新建尝试或准备态提交前的最终并发与占用门禁：防止应用观测后同轮切换到 render/provider 越过本地持有占用或并发上限。
+  private canSubmitOnChannel(runId: string, spec: OperationSpec): boolean {
+    const targetKind: ChannelKind = spec.kind === "render" ? "local" : "provider";
+    const activeEntry = this.active.get(runId);
+    if (activeEntry && activeEntry.kind !== targetKind) return false;
+    if (targetKind === "local") {
+      return this.activeCount("local", runId) < LOCAL_CONCURRENCY
+        && heldLocalAttemptRuns(this.db).length === 0;
+    }
+    return this.activeCount("provider", runId) < PROVIDER_CONCURRENCY;
+  }
+  private createLaneScanner(): LaneScanner {
+    return { cursor: null, batch: [], index: 0, exhausted: false };
+  }
+  private fetchCandidateBatch(
+    lane: CandidateLane,
+    channel: ChannelKind,
+    now: string,
+    cursor: CandidateCursor | null,
+  ): RunRow[] {
+    // 通道预筛仅跳过不可能落入该通道的行（保留混合运行与异常收敛行），最终通道由 nextOperation 按真实下一操作确认。
+    const channelHint = channel === "local"
+      ? "AND EXISTS (SELECT 1 FROM production_operations o WHERE o.run_id=r.id AND json_extract(o.spec_json,'$.kind')='render')"
+      : lane === "cancel" || lane === "unapplied"
+        ? ""
+        : `AND (
+            EXISTS (SELECT 1 FROM production_operations o WHERE o.run_id=r.id AND json_extract(o.spec_json,'$.kind')<>'render')
+            OR NOT EXISTS (SELECT 1 FROM production_operations o WHERE o.run_id=r.id AND o.state NOT IN ('succeeded','failed','cancelled'))
+            OR EXISTS (SELECT 1 FROM production_operations o WHERE o.run_id=r.id AND o.state IN ('failed','cancelled'))
+          )`;
+    let laneFilter: string;
+    if (lane === "cancel") {
+      laneFilter = "r.state NOT IN ('succeeded','failed','cancelled') AND r.state='cancel_requested'";
+    } else if (lane === "unapplied") {
+      laneFilter = "r.id IN (SELECT a.run_id FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id WHERE l.applied=0)";
+    } else if (lane === "fresh") {
+      laneFilter = "r.state NOT IN ('succeeded','failed','cancelled') AND r.state IN ('queued','running')";
+    } else if (channel === "local") {
+      laneFilter = "r.state NOT IN ('succeeded','failed','cancelled') AND r.state='unknown'";
+    } else {
+      // 有按冻结绑定分发的端口时，SQL 只做候选筛选；nextOperation 再判断真实查询渠道，不用网关全局值排除旧 Colab 尝试。
+      laneFilter = `r.state IN ('unknown','succeeded','failed','cancelled') AND r.id IN (
+        SELECT id FROM production_runs
+        WHERE state NOT IN ('succeeded','failed','cancelled') AND state='unknown' AND (lease_until IS NULL OR lease_until<=@now)
+        UNION
+        SELECT a.run_id FROM production_attempts a WHERE ${this.billingCandidateFilter()}
+      )`;
+    }
+    const cursorClause = cursor
+      ? "AND (COALESCE(r.lease_until,r.created_at,''), r.created_seq, r.id) > (@cursorTime, @cursorSeq, @cursorId)"
+      : "";
+    const params = cursor
+      ? { now, cursorTime: cursor.time, cursorSeq: cursor.seq, cursorId: cursor.id, limit: CANDIDATE_BATCH_SIZE }
+      : { now, limit: CANDIDATE_BATCH_SIZE };
+    return stmt(this.db, `SELECT r.* FROM production_runs r
+      WHERE ${laneFilter}
+        AND (r.lease_until IS NULL OR r.lease_until<=@now)
+        ${channelHint}
+        ${cursorClause}
+      ORDER BY COALESCE(r.lease_until,r.created_at,''), r.created_seq, r.id LIMIT @limit`).all(params) as RunRow[];
+  }
+  private claimFromLane(
+    lane: CandidateLane,
+    channel: ChannelKind,
+    scanner: LaneScanner,
+    maxClaims: number,
+    now: string,
+    ctx: DispatchContext,
+  ): number {
+    let claimed = 0;
+    while (claimed < maxClaims) {
+      if (this.activeCount(channel) >= (channel === "local" ? LOCAL_CONCURRENCY : PROVIDER_CONCURRENCY)) break;
+      if (scanner.index >= scanner.batch.length) {
+        if (scanner.exhausted) break;
+        const nextBatch = this.fetchCandidateBatch(lane, channel, now, scanner.cursor);
+        scanner.batch = nextBatch;
+        scanner.index = 0;
+        if (nextBatch.length < CANDIDATE_BATCH_SIZE) scanner.exhausted = true;
+        if (nextBatch.length === 0) break;
+        const last = nextBatch[nextBatch.length - 1]!;
+        scanner.cursor = {
+          time: last.lease_until ?? last.created_at ?? "",
+          seq: last.created_seq,
+          id: last.id,
+        };
+      }
+      const run = scanner.batch[scanner.index++]!;
+      if (this.tryStartCandidate(run, channel, ctx)) claimed++;
+    }
+    return claimed;
+  }
+  private tryStartCandidate(run: RunRow, channel: ChannelKind, ctx: DispatchContext): boolean {
+    if (this.active.has(run.id)) return false;
+    const hasUnapplied = ctx.hasAnyUnapplied && this.hasUnappliedObservation(run.id);
+    const operation = this.nextOperation(run);
+    // 按冻结绑定过滤掉已终结且不再具备真实查询渠道的候选，避免多通道网关下对无解终态尝试触发 1Hz 空转与无效 epoch 递增。
+    if (terminal(run.state) && !hasUnapplied && !operation) return false;
+    const kind: ChannelKind = operation && (JSON.parse(operation.spec_json) as OperationSpec).kind === "render"
+      ? "local"
+      : "provider";
+    if (kind !== channel) return false;
+    if (run.state !== "unknown" || hasUnapplied) {
+      this.flowUnknownBackoff.delete(run.id);
+    } else {
+      const backoff = this.flowUnknownBackoff.get(run.id);
+      if (backoff && Number.isFinite(ctx.nowMs) && ctx.nowMs < backoff.nextAllowedAtMs) {
+        ctx.noteDeferredAt(backoff.nextAllowedAtMs);
+        return false;
+      }
+    }
+    if (kind === "local") {
+      if (this.activeCount("local") >= LOCAL_CONCURRENCY) return false;
+      if (ctx.localHeldRuns.size > 0 && !ctx.localHeldRuns.has(run.id) && run.state !== "cancel_requested" && !hasUnapplied) {
+        return false;
+      }
+    } else if (this.activeCount("provider") >= PROVIDER_CONCURRENCY) {
+      return false;
+    }
+    const lease = this.claim(run.id);
+    if (!lease) return false;
+    const stop = new AbortController();
+    const promise = this.execute(lease, stop.signal).finally(() => {
+      this.active.delete(run.id);
+      // 保留最近释放时间用于公平轮询，长期 unknown 不能一直抢在新运行前面。
+      stmt(this.db, "UPDATE production_runs SET lease_owner=NULL,lease_until=? WHERE id=? AND lease_owner=? AND execution_epoch=?")
+        .run(this.clock(), run.id, this.identity, lease.epoch);
+    });
+    this.active.set(run.id, { kind, promise, stop });
+    ctx.started.push(promise);
+    return true;
   }
   private async reconcileRunResources(): Promise<void> {
     if (this.stopped || !this.port.reconcileRunResources) return;
@@ -287,7 +505,7 @@ export class ProductionWorker {
       if (terminal(operation.state)) attempt = attemptsFor(this.db, run.id).find(a => a.operation_id === operation.id
         && this.billingQueryAlive(a, spec));
       if (!attempt) {
-        if (terminal(run.state) || run.state === "cancel_requested") return;
+        if (terminal(run.state) || run.state === "cancel_requested" || !this.canSubmitOnChannel(run.id, spec)) return;
         attempt = this.prepare(lease, spec);
         if (!attempt) return;
         this.crash("after-attempt-prepared");
@@ -295,6 +513,7 @@ export class ProductionWorker {
       run = runRow(this.db, lease.runId);
       if (attempt.phase === "prepared") {
         if (run.state === "cancel_requested") { await this.cancelSubmitted(lease); return; }
+        if (!this.canSubmitOnChannel(run.id, spec)) return;
         let input: ExecutionInput;
         try { input = this.executionInput(run, spec, attempt); }
         catch (error) {
@@ -306,6 +525,7 @@ export class ProductionWorker {
         }
         const permitted = this.db.transaction(() => {
           if (!this.owns(lease) || runRow(this.db, run.id).state === "cancel_requested") return false;
+          if (!this.canSubmitOnChannel(run.id, spec)) return false;
           // prepared 可能来自上次执行；迟到费用更正必须在真正提交前生效。
           if (!this.withinBudget(run)) return false;
           this.db.prepare("UPDATE production_attempts SET phase='submit_started',state='unknown' WHERE id=? AND phase='prepared'").run(attempt!.id);
@@ -423,7 +643,7 @@ export class ProductionWorker {
     return this.db.transaction(() => {
       if (!this.owns(lease)) return;
       const run = runRow(this.db, lease.runId), attempts = attemptsFor(this.db, run.id);
-      if (run.state === "cancel_requested" || terminal(run.state)) return;
+      if (run.state === "cancel_requested" || terminal(run.state) || !this.canSubmitOnChannel(run.id, op)) return;
       const previous = attempts.filter(a => a.operation_id === op.operationId);
       if (previous.some(a => !terminal(a.state) || !a.billing_final || a.billing_conflict) || previous.length >= op.maxCreateAttempts) return;
       // 本地免费运行没有报价与额度事实：预留记 0，不进预算门（§4.2.1 不造假账单）。

@@ -16,6 +16,7 @@ import { WorkRunProgressStrip } from "./WorkRunProgressStrip.js";
 import {
   buildDuplicateVideoReviewPrefixes,
   buildNaturalChatAction,
+  canManualCutToOriginalGoal,
   describeDeliveryFacts,
   findCoSourcedTtsPair,
   formatPlaybackTimestamp,
@@ -29,6 +30,16 @@ import {
 } from "./work-workbench-model.js";
 import { revisionFileName } from "../../shared/agent/download-name.js";
 import { loadStageReading, runEnded, saveStageReading, type StageRevisionRef } from "./workspace-state.js";
+import {
+  continueStorageKey,
+  formatContinueMismatchLabels,
+  matchesContinueTarget,
+  readStoredContinueCommand,
+  type ContinueReconciliationState,
+  type ContinueReviewTarget,
+  type StoredContinueCommand,
+} from "./review-continue.js";
+export type { ContinueReconciliationState, ContinueReviewTarget, StoredContinueCommand } from "./review-continue.js";
 import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
 import { describeEditFinishedVersion, formatFrozenPlanMarkdown, matchPendingEditPlan } from "../../shared/agent/edit-presentation.js";
 import type {
@@ -43,7 +54,7 @@ import type {
 import type { ReviewBuffers } from "./review-edits.js";
 const ReviewMediaTools = lazy(() => import("./ReviewMediaTools.js").then(module => ({ default: module.ReviewMediaTools })));
 
-export interface ReviewNavigation { workId: string; groupId: string; itemId: string; artifactId?: string; revisionId?: string; messageSource?: Extract<ContentSource, { kind: "message_text" }>; }
+export interface ReviewNavigation { workId: string; groupId: string; itemId: string; artifactId?: string; revisionId?: string; messageSource?: Extract<ContentSource, { kind: "message_text" }>; editSubtitle?: boolean; }
 
 export type ReviewAction = "approve" | "approve_and_continue" | "finalize_video";
 export interface ReviewEntry { itemId: string; source: ContentSourceInput; }
@@ -384,7 +395,7 @@ export function MaterialBatchCard({ batchId, summary, open, onToggle, onAdopt, a
 
 export const WorkStagePanel = memo(function WorkStagePanel({
   conversationId, storageOwner, works, selectedWorkId, revisions, runs, proposals = [], artifacts = [], materialBatches, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob,
-  onConfirmReview, onContinueReview, reviewBusyKeys, reviewRequests = {}, workRequests = {}, canContinueText, onOpenRun, onEnsureRun, onOpenArtifact, onOpenProposals, referenceErrors, feedback, simulated, openBatchId,
+  onConfirmReview, onContinueReview, continueReconciliations = {}, continueStorageVersion = 0, onReconcilePendingContinue, onViewContinueProgress, reviewBusyKeys, reviewRequests = {}, workRequests = {}, canContinueText, onOpenRun, onEnsureRun, onOpenArtifact, onOpenProposals, referenceErrors, feedback, simulated, openBatchId,
   navigation, onOpenReview, buffers, onOpenSource, active = true, onAdoptMaterial, adoptDisabled, onRevisionLoaded, onAdoptPreview, queueHint, onBindChatTarget,
   activeRequestId = null, requestProgress = null, activeWorkId = null, onComposeAction, onPlaybackAnchorChange,
 }: {
@@ -404,7 +415,17 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   onComposeAction?: ((action: StageComposeAction) => void) | undefined;
   onPlaybackAnchorChange?: ((anchor: PlaybackAnchor | null) => void) | undefined;
   onConfirmReview: (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string) => Promise<boolean>;
-  onContinueReview: (work: Work, group: ReviewGroup, label: string) => Promise<boolean>;
+  onContinueReview: (
+    work: Work,
+    group: ReviewGroup,
+    target: ContinueReviewTarget,
+    label: string,
+    options?: { supersedesCommandId?: string | undefined },
+  ) => Promise<boolean>;
+  continueReconciliations?: Readonly<Record<string, ContinueReconciliationState>> | undefined;
+  continueStorageVersion?: number | undefined;
+  onReconcilePendingContinue?: ((workId: string, groupId: string, stored: StoredContinueCommand, force?: boolean) => void) | undefined;
+  onViewContinueProgress?: ((messageId: string, requestId: string) => void) | undefined;
   reviewBusyKeys: readonly string[]; reviewRequests?: Readonly<Record<string, "queued" | "running">>;
   workRequests?: Readonly<Record<string, "queued" | "running">>;
   canContinueText: boolean; queueHint?: string | undefined;
@@ -419,6 +440,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   const [shownGroups, setShownGroups] = useState(storedReading.groupByWork);
   const [shownItems, setShownItems] = useState(storedReading.itemByGroup);
   const [shownRevisions, setShownRevisions] = useState(storedReading.revisionByItem);
+  const [autoEditSubtitleRef, setAutoEditSubtitleRef] = useState<{ itemKey: string; revisionId: string } | null>(null);
   const playbackPositions = useRef(new Map<string, number>());
   const [expandedBatch, setExpandedBatch] = useState<string | null>(storedReading.batchId);
   const [materialsOpen, setMaterialsOpen] = useState(() => Boolean(storedReading.batchId));
@@ -479,6 +501,11 @@ export const WorkStagePanel = memo(function WorkStagePanel({
     setShownItems(current => ({ ...current, [`${navigation.workId}:${navigation.groupId}`]: navigation.itemId }));
     setShownRevisions(current => ({ ...current, [`${navigation.workId}:${navigation.groupId}:${navigation.itemId}`]: navigation.artifactId && navigation.revisionId
       ? { artifactId: navigation.artifactId, revisionId: navigation.revisionId } : navigation.messageSource ?? null }));
+    if (navigation.editSubtitle && navigation.revisionId) {
+      setAutoEditSubtitleRef({ itemKey: `${navigation.workId}:${navigation.groupId}:${navigation.itemId}`, revisionId: navigation.revisionId });
+    } else {
+      setAutoEditSubtitleRef(null);
+    }
   }, [navigation]);
   useEffect(() => {
     saveStageReading(conversationId, { groupByWork: shownGroups, itemByGroup: shownItems, revisionByItem: shownRevisions, batchId: expandedBatch }, storageOwner);
@@ -607,14 +634,21 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   const groupPicker = work.reviewGroups.length > 1 ? <select className="agent-group-picker" aria-label="审阅组" title="切换审阅组" value={group?.id ?? ""} onChange={event => setShownGroups(current => ({ ...current, [work.id]: event.target.value }))}>
     {work.reviewGroups.map(option => <option key={option.id} value={option.id}>{option.title}</option>)}
   </select> : null;
-  // 详情区仅在存在进行中/待核实/失败制作，或尚无可审阅草稿时展示实时进度条；
-  // 已有已完成草稿时由 ReviewItemCard 严格按所看修订绑定呈现片段与制作记录，避免重复或跨版本串显。
+  const viewingReadySubtitleItem = Boolean(
+    workStatus.readySubtitleTarget
+    && !workStatus.readySubtitleTarget.approved
+    && selectedItem?.id === workStatus.readySubtitleTarget.itemId
+    && selectedDraftRef?.revisionId === workStatus.readySubtitleTarget.revisionId,
+  );
+  // 详情区仅在存在进行中/待核实/失败制作、尚无可审阅草稿，或切在别项时存在待校对字幕草稿时展示顶部条；
+  // 正在直接查看该字幕稿时由 SubtitleTrackPanel 原位展示版本/条数与「校对字幕」，避免重复按钮。
   const showDetailProgressStrip = Boolean(
     !selectedItem
     || !selectedItem.draft
     || workStatus.isUnknown
     || workStatus.stepTone === "active"
     || Boolean(workStatus.requestRenderedVideoTarget)
+    || Boolean(workStatus.readySubtitleTarget && !workStatus.readySubtitleTarget.approved && !viewingReadySubtitleItem)
     || (Boolean(activeRequestId) && workStatus.stepTone === "danger")
     || (workStatus.primaryRun && (!runEnded(workStatus.primaryRun.state) || workStatus.primaryRun.state === "failed")),
   );
@@ -631,16 +665,18 @@ export const WorkStagePanel = memo(function WorkStagePanel({
           onOpenArtifact={onOpenArtifact ?? (refId => onOpenSource({ artifactId: refId, revisionId: artifacts.find(a => a.id === refId)?.revisionId ?? "" }))}
           onComposeAction={onComposeAction}
           currentDraftRef={selectedDraftRef}
+          hideReadySubtitleAction={viewingReadySubtitleItem}
         /> : null}
-        {group && selectedItem ? <ReviewItemCard key={`${work.id}:${group.id}:${selectedItem.id}`} groupPicker={groupPicker} active={active} work={work} group={group} item={selectedItem}
+        {group && selectedItem ? <ReviewItemCard key={`${work.id}:${group.id}:${selectedItem.id}`} conversationId={conversationId} storageOwner={storageOwner} groupPicker={groupPicker} active={active} work={work} group={group} item={selectedItem}
           workStatus={workStatus} videoPrefixes={videoPrefixes} proposals={proposals}
+          autoEditSubtitleRevisionId={autoEditSubtitleRef?.itemKey === itemKey ? autoEditSubtitleRef.revisionId : null}
           revisions={revisions} runs={runs} editJobs={editJobs} editBusyJobId={editBusyJobId} editErrors={editErrors} autoExpandRemixRevisionId={autoExpandRemixRevisionId} onOpenEditJob={onOpenEditJob} onPlayEditFinished={onPlayEditFinished} onDeriveEditJob={onDeriveEditJob} simulated={simulated} feedback={feedback} playbackPositions={playbackPositions.current} buffers={buffers} onOpenSource={onOpenSource}
           feedbackSegment={feedbackSegments[itemKey]} onPickSegment={segment => setFeedbackSegments(current => ({ ...current, [itemKey]: segment }))}
           referenceErrors={referenceErrors} onEnsureRun={onEnsureRun} onOpenRun={onOpenRun}
           onConfirmReview={onConfirmReview} onAdoptPreview={onAdoptPreview} groupBusy={groupBusy} reviewBusyKeys={reviewBusyKeys}
           onRevisionLoaded={onRevisionLoaded} viewingRevision={shownRevisions[itemKey] ?? null}
           onViewingRevision={ref => setShownRevisions(current => ({ ...current, [itemKey]: ref }))}
-          onContinueReview={onContinueReview} canContinueText={canContinueText} workExecution={workExecution}
+          onContinueReview={onContinueReview} continueReconciliation={continueReconciliations[`${work.id}:${group.id}`] ?? null} continueStorageVersion={continueStorageVersion} onReconcilePendingContinue={onReconcilePendingContinue} onViewContinueProgress={onViewContinueProgress} canContinueText={canContinueText} workExecution={workExecution}
           onOpenProposals={onOpenProposals}
           queueHint={queueHint} groupComplete={groupComplete} workFinalized={workFinalized} nextPendingEntry={nextPendingEntry}
           groupUnread={groupUnread} hasGroupEntries={Boolean(groupEntries.length)} groupExcludedEditCount={groupExcludedEditItems.length} onBindChatTarget={onBindChatTarget}
@@ -697,14 +733,16 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   </section>;
 });
 
-function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposals = [], buffers, onOpenSource, groupPicker, revisions, runs, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob, simulated, feedback, active, playbackPositions,
+function ReviewItemCard({ conversationId, storageOwner, work, group, item, workStatus, videoPrefixes, proposals = [], autoEditSubtitleRevisionId = null, buffers, onOpenSource, groupPicker, revisions, runs, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob, simulated, feedback, active, playbackPositions,
   feedbackSegment: selectedSegment, onPickSegment, referenceErrors, onEnsureRun, onOpenRun, onConfirmReview, onAdoptPreview, groupBusy, reviewBusyKeys = [],
-  viewingRevision, onViewingRevision, onRevisionLoaded, onContinueReview, canContinueText, workExecution, onOpenProposals, queueHint, groupComplete, workFinalized, nextPendingEntry, onOpenItem, onOpenGroupItem, groupUnread, hasGroupEntries, groupExcludedEditCount = 0, onApproveGroup, onBindChatTarget, onComposeAction, onPlaybackAnchorChange }: {
+  viewingRevision, onViewingRevision, onRevisionLoaded, onContinueReview, continueReconciliation = null, continueStorageVersion = 0, onReconcilePendingContinue, onViewContinueProgress, canContinueText, workExecution, onOpenProposals, queueHint, groupComplete, workFinalized, nextPendingEntry, onOpenItem, onOpenGroupItem, groupUnread, hasGroupEntries, groupExcludedEditCount = 0, onApproveGroup, onBindChatTarget, onComposeAction, onPlaybackAnchorChange }: {
+  conversationId: string; storageOwner?: string | undefined;
   buffers: ReviewBuffers; onOpenSource: (ref: RevisionRef) => void;
   work: Work; group: ReviewGroup; item: ReviewItem;
   workStatus: WorkStageStatusSummary;
   videoPrefixes: ReadonlyMap<string, string>;
   proposals?: Proposal[];
+  autoEditSubtitleRevisionId?: string | null | undefined;
   active: boolean;
   groupPicker: ReactNode;
   playbackPositions: Map<string, number>;
@@ -723,7 +761,17 @@ function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposal
   onConfirmReview: (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string) => Promise<boolean>;
   groupBusy: boolean;
   reviewBusyKeys?: readonly string[];
-  onContinueReview: (work: Work, group: ReviewGroup, label: string) => Promise<boolean>;
+  onContinueReview: (
+    work: Work,
+    group: ReviewGroup,
+    target: ContinueReviewTarget,
+    label: string,
+    options?: { supersedesCommandId?: string | undefined },
+  ) => Promise<boolean>;
+  continueReconciliation?: ContinueReconciliationState | null | undefined;
+  continueStorageVersion?: number | undefined;
+  onReconcilePendingContinue?: ((workId: string, groupId: string, stored: StoredContinueCommand, force?: boolean) => void) | undefined;
+  onViewContinueProgress?: ((messageId: string, requestId: string) => void) | undefined;
   canContinueText: boolean; workExecution: WorkExecutionBlockers; onOpenProposals?: (() => void) | undefined;
   queueHint: string | undefined;
   groupComplete: boolean; workFinalized: boolean; nextPendingEntry: { group: ReviewGroup; item: ReviewItem } | null; onOpenItem: (item: ReviewItem) => void;
@@ -750,8 +798,68 @@ function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposal
   useEffect(() => {
     if (active && draft && !viewingRevision) onViewingRevision(draft.kind === "message_text" ? draft : { artifactId: draft.artifactId, revisionId: draft.revisionId });
   }, [draft, viewingRevision, active]);
+  const directMessageSource: Extract<ContentSource, { kind: "message_text" }> | null = (() => {
+    if (!viewingRevision || !("messageId" in viewingRevision)) return null;
+    if ("text" in viewingRevision) return viewingRevision;
+    for (const candidate of [item.draft, item.approved, item.finalizedSource]) {
+      if (candidate?.kind === "message_text" && candidate.messageId === viewingRevision.messageId) {
+        return candidate;
+      }
+    }
+    return null;
+  })();
+  const unresolvedMessageId = viewingRevision && "messageId" in viewingRevision && !directMessageSource
+    ? viewingRevision.messageId
+    : null;
+  const [restoredApprovalMessage, setRestoredApprovalMessage] = useState<{
+    messageId: string;
+    status: "loading" | "found" | "missing" | "error";
+    source: Extract<ContentSource, { kind: "message_text" }> | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!active || !unresolvedMessageId) return;
+    if (restoredApprovalMessage?.messageId === unresolvedMessageId && restoredApprovalMessage.status !== "loading") return;
+    let cancelled = false;
+    setRestoredApprovalMessage({ messageId: unresolvedMessageId, status: "loading", source: null });
+    void (async () => {
+      try {
+        let cursor: string | undefined;
+        const seenCursors = new Set<string>();
+        while (!cancelled) {
+          const page = await agentApi.reviewApprovalHistory(work.id, group.id, item.id, cursor);
+          if (cancelled) return;
+          const match = page.items.find(
+            entry => entry.source.kind === "message_text" && entry.source.messageId === unresolvedMessageId,
+          );
+          if (match && match.source.kind === "message_text") {
+            setRestoredApprovalMessage({ messageId: unresolvedMessageId, status: "found", source: match.source });
+            return;
+          }
+          if (!page.nextCursor || seenCursors.has(page.nextCursor)) {
+            setRestoredApprovalMessage({ messageId: unresolvedMessageId, status: "missing", source: null });
+            return;
+          }
+          seenCursors.add(page.nextCursor);
+          cursor = page.nextCursor;
+        }
+      } catch {
+        if (!cancelled) setRestoredApprovalMessage({ messageId: unresolvedMessageId, status: "error", source: null });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [active, unresolvedMessageId, work.id, group.id, item.id]);
+  const resolvedMessageSource = directMessageSource
+    ?? (unresolvedMessageId && restoredApprovalMessage?.messageId === unresolvedMessageId ? restoredApprovalMessage.source : null);
+  const unresolvedMessageLoading = Boolean(
+    unresolvedMessageId
+    && !resolvedMessageSource
+    && (restoredApprovalMessage?.messageId !== unresolvedMessageId || restoredApprovalMessage.status === "loading"),
+  );
+  const unresolvedMessageReading = Boolean(unresolvedMessageId && !resolvedMessageSource && !unresolvedMessageLoading);
   const displayedSource: ContentSource | null = viewingRevision
-    ? "artifactId" in viewingRevision ? { kind: "artifact_revision", ...viewingRevision, digest: "" } : viewingRevision
+    ? "artifactId" in viewingRevision
+      ? { kind: "artifact_revision", ...viewingRevision, digest: "" }
+      : resolvedMessageSource
     : draft;
   const read = useStageRevision(displayedSource, revisions, onRevisionLoaded, active);
   const revision = read.revision;
@@ -1254,16 +1362,12 @@ function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposal
   const shownIsFlowOriginal = Boolean(
     shown && (item.role === "clip" || (shownRun ? isFlowOriginalsRunForWork(shownRun, shownProposal) : false)),
   );
-  const autoEditHandlesCut = workStatus.autoEdit === "planned"
-    || workStatus.autoEdit === "waiting"
-    || workStatus.autoEdit === "processing"
-    || workStatus.autoEdit === "submitted";
-  // 原片动作只对原片显示；已渲染成片（如 v2）和已由自动剪合接管的原片不重复堆“按原目标剪合”。
+  // 原片动作只对原片显示；已渲染成片（如 v2）、自动剪合在途/已提交或要求已变更时不重复堆“按原目标剪合”。
   const canCutToGoalFromItem = Boolean(
     onComposeAction
     && shown
     && shownIsFlowOriginal
-    && !autoEditHandlesCut,
+    && canManualCutToOriginalGoal(workStatus.autoEdit, workStatus.autoEditReason),
   );
   const canTopDirectDownload = Boolean(shown && shownMedia && !shown.archivedAt);
   const hasVideoExportBar = Boolean(
@@ -1325,6 +1429,59 @@ function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposal
           onClick={event => { if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) openNextPending(); }}>审阅下一项</button>
     : null;
 
+  const approvedSource = item.approved && draftApproved ? contentSubjectInput(item.approved) : null;
+  const currentVersionNumber = item.approved?.kind === "artifact_revision"
+    ? (latestDraftRevision?.revisionNumber ?? revision?.revisionNumber ?? null)
+    : null;
+  const currentVersionLabel = currentVersionNumber !== null ? `v${currentVersionNumber}` : null;
+  const currentContinueTarget = useMemo<ContinueReviewTarget | null>(
+    () => (approvedSource ? { item, source: approvedSource, versionLabel: currentVersionLabel } : null),
+    [approvedSource, item, currentVersionLabel],
+  );
+  const storedContinue = useMemo(
+    () => readStoredContinueCommand(continueStorageKey(conversationId, work.id, group.id, storageOwner), { workId: work.id, groupId: group.id }),
+    [conversationId, work.id, group.id, storageOwner, continueStorageVersion],
+  );
+  const mismatchedStoredContinue = storedContinue && (!currentContinueTarget || !matchesContinueTarget(storedContinue, work.id, group.id, currentContinueTarget))
+    ? storedContinue
+    : null;
+  useEffect(() => {
+    if (!mismatchedStoredContinue || !onReconcilePendingContinue || !draftApproved || viewingOld || hearingPrevious) return;
+    if (continueReconciliation && continueReconciliation.commandId === mismatchedStoredContinue.commandId) return;
+    onReconcilePendingContinue(work.id, group.id, mismatchedStoredContinue);
+  }, [mismatchedStoredContinue, continueReconciliation, onReconcilePendingContinue, work.id, group.id, draftApproved, viewingOld, hearingPrevious]);
+
+  const buildContinueLabel = () => (
+    item.role === "subtitle"
+      ? (currentVersionLabel
+        ? `已认可「${item.label}」${currentVersionLabel} 这版字幕，请用这版字幕继续制作。`
+        : `已认可「${item.label}」这版字幕，请用这版字幕继续制作。`)
+      : (currentVersionLabel
+        ? `已认可「${item.label}」${currentVersionLabel} 这版${intermediateRoleObject}，请继续制作。`
+        : `已认可「${group.title}」这版${intermediateRoleObject}，请继续制作。`)
+  );
+  const submitCurrentContinue = (supersedesCommandId?: string) => {
+    if (!currentContinueTarget || !intermediateRoleObject) return;
+    void onContinueReview(
+      work,
+      group,
+      currentContinueTarget,
+      buildContinueLabel(),
+      supersedesCommandId ? { supersedesCommandId } : undefined,
+    );
+  };
+  const continueReconMatched = mismatchedStoredContinue
+    ? (continueReconciliation && continueReconciliation.commandId === mismatchedStoredContinue.commandId ? continueReconciliation : null)
+    : (!storedContinue && continueReconciliation && (continueReconciliation.status === "accepted_active" || continueReconciliation.status === "accepted_terminal")
+        ? continueReconciliation
+        : (continueReconciliation?.status === "accepted_active" ? continueReconciliation : null));
+  const mismatchLabels = formatContinueMismatchLabels({
+    previousVersionLabel: continueReconMatched?.previousVersionLabel ?? mismatchedStoredContinue?.versionLabel ?? null,
+    previousItemLabel: continueReconMatched?.previousItemLabel ?? mismatchedStoredContinue?.itemLabel ?? null,
+    currentVersionLabel,
+    currentItemLabel: item.label,
+  });
+
   // 单一决策树：确认前保留校对/预审提示，确认后不复读旧 nextIntent 且最多给出一个明确下一操作。
   let footerStatusText = "";
   let footerAction: ReactNode = null;
@@ -1362,6 +1519,11 @@ function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposal
         ? `本组还有「${nextPendingDisplayLabel}」待确认`
         : `还有「${nextPendingDisplayLabel}」待确认`;
     footerAction = nextPendingAction;
+  } else if (continueReconMatched?.status === "accepted_active") {
+    footerStatusText = `上次${mismatchLabels.previousDesc}的请求已受理，正在处理。当前选中 ${mismatchLabels.currentDesc}。`;
+    footerAction = onViewContinueProgress
+      ? <button type="button" className="agent-stage-secondary" onClick={() => onViewContinueProgress(continueReconMatched.messageId, continueReconMatched.requestId)}>查看上次进度</button>
+      : null;
   } else if (workExecution.activeRun || workExecution.autoEditActive) {
     const runToOpen = workExecution.activeRun ?? workStatus.primaryRun;
     footerStatusText = workStatus.stepLabel;
@@ -1396,24 +1558,59 @@ function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposal
     footerAction = <button type="button" className="agent-stage-primary" disabled>等待其余内容</button>;
   } else if (canFinalize) {
     footerAction = finalizeEntry;
-  } else if (canOfferIntermediateContinue && intermediateRoleObject) {
-    footerStatusText = !canContinueText
-      ? "继续需要可用的文本模型"
-      : queueHint
-        ? `继续「${work.title}」将排队`
-        : "";
-    footerAction = <button type="button" className="agent-stage-primary" disabled={groupBusy || approvalSettling || !canContinueText}
-      onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
-      onClick={event => {
-        if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) {
-          const continueLabel = item.role === "subtitle"
-            ? (revision
-              ? `已认可「${item.label}」v${revision.revisionNumber} 这版字幕，请用这版字幕继续制作。`
-              : `已认可「${item.label}」这版字幕，请用这版字幕继续制作。`)
-            : `已认可「${group.title}」这版${intermediateRoleObject}，请继续制作。`;
-          void onContinueReview(work, group, continueLabel);
-        }
-      }}>{`用这版${intermediateRoleObject}继续制作`}</button>;
+  } else if (canOfferIntermediateContinue && intermediateRoleObject && currentContinueTarget) {
+    if (mismatchedStoredContinue) {
+      if (!continueReconMatched || continueReconMatched.status === "checking") {
+        footerStatusText = `正在核对上次${mismatchLabels.previousDesc}的请求。当前选中 ${mismatchLabels.currentDesc}。`;
+        footerAction = <button type="button" className="agent-stage-secondary" disabled>正在核对…</button>;
+      } else if (continueReconMatched.status === "check_failed") {
+        footerStatusText = continueReconMatched.legacy && mismatchedStoredContinue.commandId
+          ? `这是旧版留下的继续操作，核对受理状态失败，暂不重发。请恢复连接后重新核对。`
+          : (continueReconMatched.error || `上次${mismatchLabels.previousDesc}的请求尚未核对成功。当前选中 ${mismatchLabels.currentDesc}。`);
+        footerAction = mismatchedStoredContinue.commandId && onReconcilePendingContinue
+          ? <button type="button" className="agent-stage-secondary" onClick={() => onReconcilePendingContinue(work.id, group.id, mismatchedStoredContinue, true)}>重新核对</button>
+          : null;
+      } else if (continueReconMatched.status === "not_found") {
+        footerStatusText = !canContinueText
+          ? "继续需要可用的文本模型"
+          : `未查到上次${mismatchLabels.previousDesc}的受理记录。当前选中 ${mismatchLabels.currentDesc}。`;
+        footerAction = <button type="button" className="agent-stage-primary" disabled={groupBusy || approvalSettling || !canContinueText}
+          onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
+          onClick={event => {
+            if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) {
+              submitCurrentContinue(mismatchedStoredContinue.commandId || undefined);
+            }
+          }}>{currentVersionLabel ? `用 ${currentVersionLabel} 继续` : `用这版${intermediateRoleObject}继续制作`}</button>;
+      }
+    } else if (continueReconMatched?.status === "accepted_terminal") {
+      const terminalText = continueReconMatched.state === "completed" ? "已完成" : continueReconMatched.state === "stopped" ? "已停止" : "未完成";
+      footerStatusText = !canContinueText
+        ? "继续需要可用的文本模型"
+        : `上次${mismatchLabels.previousDesc}的请求已受理（${terminalText}）。当前选中 ${mismatchLabels.currentDesc}。`;
+      footerAction = <>
+        {onViewContinueProgress ? <button type="button" className="agent-stage-secondary" onClick={() => onViewContinueProgress(continueReconMatched.messageId, continueReconMatched.requestId)}>查看上次进度</button> : null}
+        <button type="button" className="agent-stage-primary" disabled={groupBusy || approvalSettling || !canContinueText}
+          onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
+          onClick={event => {
+            if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) {
+              submitCurrentContinue();
+            }
+          }}>{currentVersionLabel ? `用 ${currentVersionLabel} 继续` : `用这版${intermediateRoleObject}继续制作`}</button>
+      </>;
+    } else {
+      footerStatusText = !canContinueText
+        ? "继续需要可用的文本模型"
+        : queueHint
+          ? `继续「${work.title}」将排队`
+          : "";
+      footerAction = <button type="button" className="agent-stage-primary" disabled={groupBusy || approvalSettling || !canContinueText}
+        onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
+        onClick={event => {
+          if (event.detail < 2 && !approvalSettling && performance.now() - approvalCompletedAt.current >= 500) {
+            submitCurrentContinue();
+          }
+        }}>{`用这版${intermediateRoleObject}继续制作`}</button>;
+    }
   } else if (workFinalized) {
     footerStatusText = "本作品已定稿并入库";
   }
@@ -1560,7 +1757,7 @@ function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposal
           onDimensionsChange={dims => { if (previous.revision) setMeasuredMedia({ revisionId: previous.revision.revisionId, ...dims }); }} />
       </div> : null}
       {displayedSource?.kind === "artifact_revision"
-        ? displayRevision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody title={work.title} key={displayRevision.revisionId} revision={displayRevision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision, onBufferChange: () => setSubtitleBufferTick(v => v + 1) } : undefined} simulated={simulated} hideDirectDownload={canTopDirectDownload} initialTime={playbackPositions.get(playbackKey)}
+        ? displayRevision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody title={work.title} key={displayRevision.revisionId} revision={displayRevision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision, onBufferChange: () => setSubtitleBufferTick(v => v + 1), autoEdit: Boolean(autoEditSubtitleRevisionId && autoEditSubtitleRevisionId === displayRevision.revisionId) } : undefined} simulated={simulated} hideDirectDownload={canTopDirectDownload} initialTime={playbackPositions.get(playbackKey)}
           onPlaybackChange={state => { if (!hearingPrevious) reportPlayback(revision, state); }}
           onDimensionsChange={dims => { if (revision) setMeasuredMedia({ revisionId: revision.revisionId, ...dims }); }}
           onTimeUpdate={time => {
@@ -1579,7 +1776,11 @@ function ReviewItemCard({ work, group, item, workStatus, videoPrefixes, proposal
           : read.error
             ? <div role="status">草稿读取失败。<button type="button" onClick={read.retry}>重试读取草稿</button></div>
             : <div className="agent-stage-loading">正在读取…</div>
-        : <div className="agent-stage-body"><MarkdownText text={displayedSource?.kind === "message_text" ? displayedSource.text : ""} /></div>}
+        : unresolvedMessageLoading
+          ? <div className="agent-stage-loading">正在读取历史聊天原文…</div>
+          : unresolvedMessageReading
+            ? <div className="agent-stage-empty" role="status">这条历史聊天原文未能从认可记录恢复，请点击「查看最新稿」或从对话重新打开。</div>
+            : <div className="agent-stage-body"><MarkdownText text={displayedSource?.kind === "message_text" ? displayedSource.text : ""} /></div>}
       </section></div>
 
       {ttsPair.kind === "paired" ? (

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Clock3, Download, Film, Play, Scissors, Sparkles, TriangleAlert, X } from "lucide-react";
+import { Captions, Check, Clock3, Download, Film, Play, Scissors, Sparkles, TriangleAlert, X } from "lucide-react";
 import type { ArtifactRevision, RevisionRef, Work } from "../../shared/agent/generated/contracts.js";
 import { formatDurationText } from "../../shared/agent/edit-presentation.js";
 import { revisionFileName } from "../../shared/agent/download-name.js";
@@ -7,6 +7,7 @@ import { blobUrl, useStageRevision } from "./review-content.js";
 import { runEnded } from "./workspace-state.js";
 import {
   buildNaturalChatAction,
+  canManualCutToOriginalGoal,
   type StageComposeAction,
   type WorkStageShot,
   type WorkStageStatusSummary,
@@ -125,6 +126,7 @@ export function WorkRunProgressStrip({
   onComposeAction,
   currentDraftRef,
   compact = false,
+  hideReadySubtitleAction = false,
 }: {
   work: Work;
   status: WorkStageStatusSummary;
@@ -136,13 +138,18 @@ export function WorkRunProgressStrip({
   onComposeAction?: ((action: StageComposeAction) => void) | undefined;
   currentDraftRef?: RevisionRef | null | undefined;
   compact?: boolean;
+  hideReadySubtitleAction?: boolean;
 }) {
   const [previewShotId, setPreviewShotId] = useState<string | null>(null);
+  const readyUnapprovedSubtitle = status.readySubtitleTarget && !status.readySubtitleTarget.approved
+    ? status.readySubtitleTarget
+    : null;
   const showStrip = Boolean(
     status.primaryRun
     || status.totalShots > 0
     || status.stepTone === "active"
     || status.isUnknown
+    || (readyUnapprovedSubtitle && !hideReadySubtitleAction)
     || (status.sources && !compact),
   );
   if (!showStrip) return null;
@@ -178,15 +185,11 @@ export function WorkRunProgressStrip({
         previewFinalMime,
       )
     : undefined;
-  const autoEditHandlesCut = status.autoEdit === "planned"
-    || status.autoEdit === "waiting"
-    || status.autoEdit === "processing"
-    || status.autoEdit === "submitted";
-  // 原片动作只对原片：已有成片或自动剪合在途/已提交时绝不显示“按原目标剪合”。
+  // 原片动作只对原片：已有成片、自动剪合在途/已提交、或要求已变更时不展示“按原目标剪合”。
   const canCutToGoal = Boolean(
     onComposeAction
     && !status.hasRenderedFinal
-    && !autoEditHandlesCut
+    && canManualCutToOriginalGoal(status.autoEdit, status.autoEditReason)
     && (status.playableShots > 0 || status.discoveredOutputs.length > 0)
     && (status.hasFlowOriginals || status.totalShots > 1),
   );
@@ -214,7 +217,7 @@ export function WorkRunProgressStrip({
             ) : (
               <Clock3 aria-hidden="true" />
             )}
-            <span>当前步骤：{status.stepLabel}</span>
+            <span>{status.stepLabel.startsWith("字幕 v") ? status.stepLabel : `当前步骤：${status.stepLabel}`}</span>
           </span>
         ) : null}
         {!settledFinalOverview && status.totalShots > 0 ? (
@@ -247,6 +250,22 @@ export function WorkRunProgressStrip({
             <a className="agent-inline-action-link" href={`${blobUrl(previewFinalTarget.blobId)}?download=1`} download={previewFinalDownloadName ?? true}>
               <Download aria-hidden="true" />下载成片
             </a>
+          ) : null}
+          {!previewFinalTarget && readyUnapprovedSubtitle && !hideReadySubtitleAction && onOpenReview ? (
+            <button
+              type="button"
+              className="agent-inline-action-btn agent-inline-primary"
+              onClick={() => onOpenReview({
+                workId: readyUnapprovedSubtitle.workId,
+                groupId: readyUnapprovedSubtitle.groupId,
+                itemId: readyUnapprovedSubtitle.itemId,
+                artifactId: readyUnapprovedSubtitle.artifactId,
+                revisionId: readyUnapprovedSubtitle.revisionId,
+                editSubtitle: true,
+              })}
+            >
+              <Captions aria-hidden="true" />校对字幕
+            </button>
           ) : null}
           {canCutToGoal ? (
             <button

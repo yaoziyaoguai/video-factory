@@ -1203,7 +1203,7 @@ export function readWorkAuthorizationDigests(
           id: row.cont_id,
           state: row.cont_state,
           autoEdit: mapContinuationToAutoEdit(
-            { state: row.cont_state, delivery_run_id: row.cont_delivery_run_id },
+            { state: row.cont_state, delivery_run_id: row.cont_delivery_run_id, cancel_reason: row.cont_cancel_reason },
             row.proposal_state ?? undefined,
           ),
           cancelReason: row.cont_cancel_reason,

@@ -353,7 +353,8 @@ export function clearReadingView(conversationId: string, ownerId?: string): void
 // 新一版制作输出是新产物，只记修订号会把它配到当前草稿产物上读错。
 // 旧固定阶段格式（stageByWork）不再解释：组的默认视图按当前快照回落。
 
-export type StageRevisionRef = RevisionRef | Extract<ContentSource, { kind: "message_text" }>;
+export type StageMessageRef = { kind: "message_text"; messageId: string };
+export type StageRevisionRef = RevisionRef | Extract<ContentSource, { kind: "message_text" }> | StageMessageRef;
 
 export interface StageReading {
   groupByWork: Record<string, string>;
@@ -378,9 +379,13 @@ export function loadStageReading(conversationId: string, ownerId?: string): Stag
     }
     const revisionByItem: Record<string, StageRevisionRef | null> = {};
     for (const [itemKey, ref] of Object.entries(parsed.revisionByItem ?? {})) {
-      if (ref === null || (typeof ref === "object" && "artifactId" in ref && typeof ref.artifactId === "string" && typeof ref.revisionId === "string")
-        || (typeof ref === "object" && "kind" in ref && ref.kind === "message_text" && typeof ref.messageId === "string" && typeof ref.text === "string" && (ref.author === "user" || ref.author === "assistant"))) {
-        revisionByItem[itemKey] = ref;
+      if (ref === null) {
+        revisionByItem[itemKey] = null;
+      } else if (typeof ref === "object" && "artifactId" in ref && typeof ref.artifactId === "string" && typeof ref.revisionId === "string") {
+        revisionByItem[itemKey] = { artifactId: ref.artifactId, revisionId: ref.revisionId };
+      } else if (typeof ref === "object" && "kind" in ref && ref.kind === "message_text" && typeof ref.messageId === "string" && ref.messageId.length > 0) {
+        // 仅恢复消息 ID 身份，不信任也不留存本地持久化正文，正文一律从服务端当前稿/认可稿恢复。
+        revisionByItem[itemKey] = { kind: "message_text", messageId: ref.messageId };
       }
     }
     return { groupByWork, itemByGroup, revisionByItem, batchId: typeof parsed.batchId === "string" ? parsed.batchId : null };
@@ -391,7 +396,21 @@ export function loadStageReading(conversationId: string, ownerId?: string): Stag
 
 export function saveStageReading(conversationId: string, reading: StageReading, ownerId?: string): void {
   try {
-    window.localStorage.setItem(agentStorageKey("stage-reading", conversationId, ownerId), JSON.stringify(reading));
+    // 持久化阅读位置时仅存产物修订引用或消息 ID，绝不把 message_text 原文写入 localStorage。
+    const revisionByItem: Record<string, RevisionRef | StageMessageRef | null> = {};
+    for (const [itemKey, ref] of Object.entries(reading.revisionByItem)) {
+      if (ref === null) {
+        revisionByItem[itemKey] = null;
+      } else if ("artifactId" in ref) {
+        revisionByItem[itemKey] = { artifactId: ref.artifactId, revisionId: ref.revisionId };
+      } else {
+        revisionByItem[itemKey] = { kind: "message_text", messageId: ref.messageId };
+      }
+    }
+    window.localStorage.setItem(
+      agentStorageKey("stage-reading", conversationId, ownerId),
+      JSON.stringify({ ...reading, revisionByItem }),
+    );
   } catch {
     // 同草稿：不可写时仅本次会话生效。
   }
