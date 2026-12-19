@@ -1,6 +1,7 @@
 import { stmt, type AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { insertEvent, type EventHub } from "./event-log.js";
+import { buildInstructionFacts, type InstructionFacts } from "./instruction-facts.js";
 import { canonicalJson, digestOf, newAgentId } from "./util.js";
 import type { Conversation, Message, MessageReferences, RequestExecution, RequestProgress, RequestReceipt, ReviewConfirmation, Target } from "../../shared/agent/generated/contracts.js";
 import {
@@ -67,6 +68,7 @@ export interface MessageRow {
   review_context_json: string | null;
   review_confirmation_json: string | null;
   execution_json: string | null;
+  instruction_facts_json: string | null;
   created_seq: number;
   created_at: string;
   updated_at: string;
@@ -389,16 +391,23 @@ export function insertMessage(
     reviewConfirmation?: ReviewConfirmation;
   },
 ): void {
+  // 用户消息入库同事务内一次性冻结授权事实，assistant/system_notice 恒为 NULL；
+  // 同一份对象直接交给续剪处理，避免重复解析，且绝不通过 rowToMessage 暴露给外部快照或事件。
+  const instructionFacts: InstructionFacts | null = input.role === "user" ? buildInstructionFacts(input.text) : null;
+  const instructionFactsJson = instructionFacts ? JSON.stringify(instructionFacts) : null;
   stmt(db,
     `INSERT INTO messages(id, conversation_id, owner_id, request_id, role, kind, state, revision, text, target_json,
-      references_json, feedback_json, library_selections_json, review_context_json, review_confirmation_json, uploads_json, created_seq, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      references_json, feedback_json, library_selections_json, review_context_json, review_confirmation_json, uploads_json, instruction_facts_json, created_seq, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(input.id, input.conversationId, input.ownerId, input.requestId, input.role, input.kind, input.state,
     input.text, input.target ? JSON.stringify(input.target) : null, JSON.stringify(input.references),
     input.feedback ? JSON.stringify(input.feedback) : null,
     input.librarySelections ? JSON.stringify(input.librarySelections) : null,
     input.reviewContext ? JSON.stringify(input.reviewContext) : null,
-    input.reviewConfirmation ? JSON.stringify(input.reviewConfirmation) : null, input.uploads ? JSON.stringify(input.uploads) : null, input.createdSeq, now, now);
+    input.reviewConfirmation ? JSON.stringify(input.reviewConfirmation) : null,
+    input.uploads ? JSON.stringify(input.uploads) : null,
+    instructionFactsJson,
+    input.createdSeq, now, now);
   insertEvent(db, now, {
     conversationId: input.conversationId, ownerId: input.ownerId, kind: "message.changed",
     entityId: input.id, entityVersion: 1,
@@ -408,7 +417,7 @@ export function insertMessage(
       ownerId: input.ownerId,
       conversationId: input.conversationId,
       kind: input.kind,
-      text: input.text,
+      instructionFacts,
       target: input.target,
       references: { proposalIds: input.references.proposalIds, runIds: input.references.runIds },
       requestId: input.requestId,

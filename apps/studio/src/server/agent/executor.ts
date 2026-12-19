@@ -23,7 +23,8 @@ import {
   type SubtitleDeliveryStatus,
 } from "./subtitle-service.js";
 import { syncSubtitleDeliveryMemory } from "./director/work-memory.js";
-import { isSingleTargetSubtitleOnlyDelegation } from "./subtitle-delivery-finish.js";
+import { readInstructionFacts } from "./instruction-facts.js";
+import { isSubtitleGoalSequenceEligible } from "./subtitle-delivery-finish.js";
 import { CREATIVE_TOOL_NAMES, type CreativeSkill, type CreativeToolContext } from "./creative-runner.js";
 import { confirmationWorkQuery, readTurnDirectorContext, readTurnEnvelope, referencedTurnProposals } from "./turn-context.js";
 import {
@@ -1641,13 +1642,24 @@ export class ConversationRunner {
     toolCallId: string,
     toolResult: unknown,
   ): { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null {
-    if (this.holder.current?.continuation) return null;
+    const active = this.holder.current;
+    if (
+      !active
+      || active.continuation
+      || active.conversationId !== this.conversationId
+      || active.requestId !== requestId
+      || active.executionEpoch !== epoch
+    ) {
+      return null;
+    }
     if (this.priorCompositeToolInTurn) return null;
     if (this.lastAssistantToolCallCount !== 1) return null;
     if (this.pendingSteerSources.length > 0 || (this.session?.pendingMessageCount ?? 0) > 0 || this.session?.agent.hasQueuedMessages()) return null;
     const liveReq = this.freshRequest(requestId);
     if (
       !liveReq
+      || liveReq.owner_id !== active.actorId
+      || liveReq.conversation_id !== this.conversationId
       || liveReq.state !== "running"
       || liveReq.execution_epoch !== epoch
       || liveReq.stop_requested
@@ -1668,13 +1680,20 @@ export class ConversationRunner {
     ) {
       return null;
     }
+    // 仅从本请求已入库 user/chat 消息读取冻结授权事实，绝不重算原文；
+    // 任一消息缺失、损坏、版本未知或摘要不符均交回 Pi 正常推进。
     const userRows = this.options.db.prepare(`
-      SELECT text FROM messages
+      SELECT id, text, instruction_facts_json FROM messages
       WHERE conversation_id = ? AND owner_id = ? AND request_id = ? AND role = 'user' AND kind = 'chat'
       ORDER BY created_seq ASC
-    `).all(this.conversationId, liveReq.owner_id, requestId) as Array<{ text: string }>;
-    const userTexts = userRows.map(row => row.text);
-    if (!isSingleTargetSubtitleOnlyDelegation(userTexts)) return null;
+    `).all(this.conversationId, liveReq.owner_id, requestId) as Array<{
+      id: string;
+      text: string;
+      instruction_facts_json: string | null;
+    }>;
+    if (userRows.length === 0 || !userRows.some(row => row.id === liveReq.message_id)) return null;
+    const goals = userRows.map(row => readInstructionFacts(row)?.subtitleGoal ?? null);
+    if (!isSubtitleGoalSequenceEligible(goals)) return null;
     return {
       receipt: details as SubtitleReceipt,
       workId: details.workId,

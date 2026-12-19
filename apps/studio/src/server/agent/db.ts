@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import { configureCredentialCipher } from "./credential-cipher.js";
+import { buildInstructionFacts } from "./instruction-facts.js";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 
@@ -1029,7 +1030,61 @@ export const MIGRATIONS: readonly {
     )`,
     `CREATE INDEX idx_director_work_memory_conv ON director_work_memory(conversation_id)`,
   ] },
+  { version: 44, statements: [], data: db => {
+    // 用户指令授权事实冻结列：仅 user 行有值，assistant/system_notice 恒为 NULL。
+    // 使用 PRAGMA 检查保证回滚后重跑幂等；部分索引仅覆盖待补录的 user 空值行，避免开库全表扫描。
+    const columns = db.prepare("PRAGMA table_info(messages)").all() as { name: string }[];
+    if (!columns.some(column => column.name === "instruction_facts_json")) {
+      db.exec("ALTER TABLE messages ADD COLUMN instruction_facts_json TEXT");
+    }
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_messages_user_missing_instruction_facts ON messages(id) WHERE role = 'user' AND instruction_facts_json IS NULL",
+    );
+    backfillMissingInstructionFacts(db);
+  } },
 ];
+
+const INSTRUCTION_FACTS_BACKFILL_BATCH_SIZE = 200;
+
+/**
+ * 显式分页补录缺失授权事实的 user 消息行：
+ * 配合部分索引 idx_messages_user_missing_instruction_facts 仅扫描 role='user' AND instruction_facts_json IS NULL，
+ * 更新后当前页自然离开部分索引，绝不覆盖已有冻结事实（含未知版本或自定义历史值），也不改写非 user 行。
+ */
+function backfillMissingInstructionFacts(db: AgentDatabase): void {
+  const selectPage = db.prepare(
+    `SELECT id, text FROM messages
+     WHERE role = 'user' AND instruction_facts_json IS NULL
+     ORDER BY id ASC LIMIT ?`,
+  );
+  const updateRow = db.prepare(
+    `UPDATE messages SET instruction_facts_json = ?
+     WHERE id = ? AND role = 'user' AND instruction_facts_json IS NULL`,
+  );
+
+  let backfilledCount = 0;
+  let batchCount = 0;
+  for (;;) {
+    const rows = selectPage.all(INSTRUCTION_FACTS_BACKFILL_BATCH_SIZE) as { id: string; text: string }[];
+    if (rows.length === 0) break;
+    const applyBatch = () => {
+      let updatedInBatch = 0;
+      for (const row of rows) {
+        updatedInBatch += updateRow.run(JSON.stringify(buildInstructionFacts(row.text)), row.id).changes;
+      }
+      return updatedInBatch;
+    };
+    const updated = db.inTransaction ? applyBatch() : db.transaction(applyBatch).immediate();
+    if (updated === 0) break;
+    backfilledCount += updated;
+    batchCount += 1;
+  }
+
+  if (backfilledCount > 0) {
+    // 仅向 stderr 输出脱敏计数，避免污染 CLI stdout，绝不含消息正文或解析字段。
+    console.error(`[agent-db] instruction_facts backfill: count=${backfilledCount} batches=${batchCount}`);
+  }
+}
 
 export function openAgentDatabase(dataDir: string): AgentDatabase {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -1045,6 +1100,8 @@ export function openAgentDatabase(dataDir: string): AgentDatabase {
   let opened = false;
   try {
     migrate(db);
+    // 重开或回滚到旧版写入后再升级：仅经部分索引补录新增且无值的 user 行，避免全表扫描。
+    backfillMissingInstructionFacts(db);
     configureCredentialCipher(db, process.env.FRAME_CREDENTIAL_SECRET);
     opened = true;
     return db;

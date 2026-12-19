@@ -30,14 +30,7 @@ import { AgentToolError } from "../errors.js";
 import { parseFinishingQcReceipt } from "../finishing-qc.js";
 import { attemptOutput, attemptsFor, type RunRow } from "../production-store.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "../util.js";
-import {
-  detectFullFilmDelegation,
-  hasExplicitRecentUploadBackReference,
-  hasExplicitSubtitleDelegation,
-  isContinuationCancelOrDefer,
-  isExplicitInstructionChange,
-  isPureStatusInquiry,
-} from "./delegation-intent.js";
+import { readInstructionFacts, type InstructionFacts } from "../instruction-facts.js";
 
 // 明确全权委托完整成片的持久主动接续状态机。
 // 原则：
@@ -162,6 +155,38 @@ export function isContinuationActiveToolName(name: string): boolean {
   return CONTINUATION_ACTIVE_TOOL_SET.has(name);
 }
 
+/**
+ * 核实源用户消息归属（owner、会话、role='user'）与冻结指令授权事实（含完整原文摘要绑定）。
+ * 归属不符返回 null；归属通过但事实缺失/损坏/摘要不符/未知版本时返回 facts: null，绝不退回原文重算。
+ */
+function readSourceMessageFacts(
+  db: AgentDatabase,
+  scope: Pick<ContinuationRow, "owner_id" | "conversation_id" | "source_message_id">,
+): { sourceMessage: MessageRow; facts: InstructionFacts | null } | null {
+  const sourceMessage = getMessageRow(db, scope.owner_id, scope.source_message_id);
+  if (
+    !sourceMessage
+    || sourceMessage.owner_id !== scope.owner_id
+    || sourceMessage.conversation_id !== scope.conversation_id
+    || sourceMessage.role !== "user"
+  ) {
+    return null;
+  }
+  return { sourceMessage, facts: readInstructionFacts(sourceMessage) };
+}
+
+function parseDelegationPayload(raw: string): Partial<ContinuationDelegationPayload> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  return parsed as Partial<ContinuationDelegationPayload>;
+}
+
 function explicitWorkIdFromMessageRow(message: Pick<MessageRow, "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json">): string | null {
   const target = message.target_json ? JSON.parse(message.target_json) as Target : null;
   if (target?.workId) return target.workId;
@@ -239,11 +264,11 @@ function collectRecentUserUploadBatch(
 ): Array<{ artifactId: string; revisionId: string; blobId: string | null }> {
   type PriorUserMsg = Pick<
     MessageRow,
-    "id" | "created_seq" | "kind" | "text" | "request_id" | "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json" | "uploads_json"
+    "id" | "created_seq" | "kind" | "text" | "instruction_facts_json" | "request_id" | "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json" | "uploads_json"
   > & { req_state: string | null; req_model_binding_json: string | null };
 
   const priorRows = stmt(db, `
-    SELECT m.id, m.created_seq, m.kind, m.text, m.request_id,
+    SELECT m.id, m.created_seq, m.kind, m.text, m.instruction_facts_json, m.request_id,
       m.target_json, m.feedback_json, m.review_context_json, m.review_confirmation_json, m.uploads_json,
       req.state AS req_state, req.model_binding_json AS req_model_binding_json
     FROM messages m
@@ -263,9 +288,11 @@ function collectRecentUserUploadBatch(
         && !msg.review_confirmation_json
         && msg.req_model_binding_json === null
         && msg.req_state === "completed";
+      // 冻结事实缺失/损坏时保守视作非纯进度查询，绝不越过不可读消息去抓更早上传。
+      const msgFacts = readInstructionFacts(msg);
       const isStatusOnly = msg.kind === "chat"
         && !msg.review_confirmation_json
-        && isPureStatusInquiry(msg.text);
+        && Boolean(msgFacts?.pureStatusInquiry);
       if (isPureLocalSetting || isStatusOnly) continue;
       // 遇到其他实质性用户指令立即停止，不跨过无关任务去抓取更早上传。
       break;
@@ -329,7 +356,8 @@ function collectAllowedWorkAssets(
   ownerId: string,
   conversationId: string,
   workId: string,
-  sourceMessage: Pick<MessageRow, "text" | "created_seq" | "references_json" | "uploads_json">,
+  sourceMessage: Pick<MessageRow, "created_seq" | "references_json" | "uploads_json">,
+  sourceFacts: InstructionFacts,
   spec: ProductionSpec,
 ): { allowedRevisionIds: string[]; allowedBlobIds: string[] } {
   const revisionIds = new Set<string>();
@@ -372,7 +400,7 @@ function collectAllowedWorkAssets(
     if (upload.source?.artifactId && upload.source?.revisionId) addRevision(upload.source.artifactId, upload.source.revisionId);
     if (upload.blobId) addBlob(upload.blobId);
   }
-  if (uploads.length === 0 && hasExplicitRecentUploadBackReference(sourceMessage.text)) {
+  if (uploads.length === 0 && sourceFacts.recentUploadBackReference) {
     for (const recent of collectRecentUserUploadBatch(db, ownerId, conversationId, workId, sourceMessage.created_seq)) {
       addRevision(recent.artifactId, recent.revisionId);
       if (recent.blobId) addBlob(recent.blobId);
@@ -459,12 +487,15 @@ export function armProposalContinuation(
   // 提案最终产出本身已是 render（例如已内联完整混剪）时无需再触发二次自动剪辑。
   if (!finalOp || finalOp.kind === "render") return { armed: false };
 
-  const sourceMessage = getMessageRow(db, params.ownerId, params.actionSourceMessageId);
-  if (!sourceMessage || sourceMessage.conversation_id !== params.conversationId || sourceMessage.role !== "user") {
+  const source = readSourceMessageFacts(db, {
+    owner_id: params.ownerId,
+    conversation_id: params.conversationId,
+    source_message_id: params.actionSourceMessageId,
+  });
+  if (!source?.facts?.delegated) {
     return { armed: false };
   }
-  const delegation = detectFullFilmDelegation(sourceMessage.text);
-  if (!delegation.delegated) return { armed: false };
+  const { sourceMessage, facts: sourceFacts } = source;
 
   // 跨作品保护：如果原消息显式指向另一个作品，绝不为当前提案作品绑定自动接续。
   const explicitMsgWork = explicitWorkIdFromMessageRow(sourceMessage);
@@ -472,17 +503,24 @@ export function armProposalContinuation(
     return { armed: false };
   }
 
-  const assets = collectAllowedWorkAssets(db, params.ownerId, params.conversationId, params.spec.workId, sourceMessage, params.spec);
-  // 保留完整用户原话（不截断尾部强约束）；极端超长时保留头尾两段并显式注明省略中间。
+  const assets = collectAllowedWorkAssets(
+    db,
+    params.ownerId,
+    params.conversationId,
+    params.spec.workId,
+    sourceMessage,
+    sourceFacts,
+    params.spec,
+  );
+  // 保留完整用户原话用于展示/上下文（极端超长时保留头尾）；所有授权判断一律读取冻结事实并核验源消息全文摘要，绝不依赖截断后的 originalText。
   const fullText = sourceMessage.text;
   const preservedOriginalText = fullText.length <= 8000
     ? fullText
     : `${fullText.slice(0, 4000)}\n…（中间省略）…\n${fullText.slice(-3600)}`;
-  const requiresSubtitles = hasExplicitSubtitleDelegation(sourceMessage.text);
   const payload: ContinuationDelegationPayload = {
     originalText: preservedOriginalText,
-    targetDurationSeconds: delegation.targetDurationSeconds,
-    ...(requiresSubtitles ? { requiresSubtitles: true } : {}),
+    targetDurationSeconds: sourceFacts.targetDurationSeconds,
+    requiresSubtitles: sourceFacts.requiresSubtitles,
     proposalTitle: params.spec.title,
     proposalPurpose: params.spec.purpose,
     sources: params.spec.operations.map(op => ({
@@ -532,10 +570,10 @@ export function armProposalContinuation(
   return { armed: true, updatedDisclosure, continuationId };
 }
 
-/** 写入时与回查时共用的统一用户消息事实（零字段截断，保证两处判定永远一致）。 */
+/** 写入时与回查时共用的统一用户消息事实（直接传递冻结指令事实，不再在消费侧重跑正文正则）。 */
 export interface ContinuationUserMessageFact {
   kind: MessageRow["kind"];
-  text: string;
+  instructionFacts: InstructionFacts | null;
   target: Target | null;
   references: { proposalIds: string[]; runIds: string[] };
   requestId?: string | null;
@@ -555,7 +593,15 @@ export interface ProposalAutoEditProjection {
 export type ContinuationMessageDecision =
   | { effect: "preserve" }
   | { effect: "defer"; requestId: string }
-  | { effect: "cancel"; reason: "user_cancelled_or_deferred" | "superseded_by_new_instruction" };
+  | {
+      effect: "cancel";
+      reason:
+        | "user_cancelled_or_deferred"
+        | "superseded_by_new_instruction"
+        | "invalid_instruction_facts"
+        | "invalid_source_message"
+        | "delegation_invalid";
+    };
 
 interface ContinuationFrozenInputs {
   revisionsByArtifact: Map<string, Set<string>>;
@@ -581,7 +627,7 @@ function messageRowToContinuationFact(msg: MessageRow): ContinuationUserMessageF
     : {};
   return {
     kind: msg.kind,
-    text: msg.text,
+    instructionFacts: readInstructionFacts(msg),
     target: msg.target_json ? (JSON.parse(msg.target_json) as Target) : null,
     references: {
       proposalIds: Array.isArray(refs.proposalIds) ? refs.proposalIds : [],
@@ -765,7 +811,7 @@ function hasWorkSubstantiveOutputForRequest(
 
 type ContinuationScopeRow = Pick<
   ContinuationRow,
-  "owner_id" | "conversation_id" | "work_id" | "source_request_id" | "continuation_request_id" | "proposal_id" | "run_id" | "source_message_seq" | "delegation_json"
+  "owner_id" | "conversation_id" | "work_id" | "source_request_id" | "source_message_id" | "continuation_request_id" | "proposal_id" | "run_id" | "source_message_seq" | "delegation_json"
 >;
 
 /**
@@ -811,10 +857,17 @@ export function classifyUserMessageForContinuation(
       : { effect: "preserve" };
   }
 
-  const isCancelOrDefer = isContinuationCancelOrDefer(fact.text);
-  // 豁免仅限已绑定 run 且同时引用该 proposalId + runId 的非取消绑定确认消息（acceptMessage 落库产物）。
+  const facts = fact.instructionFacts;
+  const isStructuredChange = fact.reviewContext?.intent === "continue"
+    || (fact.uploads && fact.uploads.length > 0)
+    || (fact.librarySelections && fact.librarySelections.length > 0)
+    || fact.kind === "feedback";
+
+  // 豁免仅限已绑定 run 且同时引用该 proposalId + runId 的非取消绑定确认消息（acceptMessage 落库产物）；
+  // 保持原 !cancelOrDefer 语义，仅在冻结事实有效时放行，避免缺失/坏事实绕过校验。
   if (
-    !isCancelOrDefer
+    facts !== null
+    && !facts.cancelOrDefer
     && cont.run_id !== null
     && fact.references.proposalIds.includes(cont.proposal_id)
     && fact.references.runIds.includes(cont.run_id)
@@ -822,21 +875,17 @@ export function classifyUserMessageForContinuation(
     return { effect: "preserve" };
   }
 
-  if (isCancelOrDefer) {
+  if (facts?.cancelOrDefer) {
     return { effect: "cancel", reason: "user_cancelled_or_deferred" };
   }
 
-  if (
-    fact.reviewContext?.intent === "continue"
-    || (fact.uploads && fact.uploads.length > 0)
-    || (fact.librarySelections && fact.librarySelections.length > 0)
-    || fact.kind === "feedback"
-  ) {
+  if (isStructuredChange || facts?.explicitInstructionChange) {
     return { effect: "cancel", reason: "superseded_by_new_instruction" };
   }
 
-  if (isExplicitInstructionChange(fact.text)) {
-    return { effect: "cancel", reason: "superseded_by_new_instruction" };
+  // 冻结事实缺失、损坏、原文摘要不符或版本未知时保守取消，绝不因解析失效放过真实停手或撤回授权。
+  if (!facts) {
+    return { effect: "cancel", reason: "invalid_instruction_facts" };
   }
 
   const reqId = fact.requestId ?? null;
@@ -874,6 +923,10 @@ export function evaluateLaterUserMessages(
   cont: ContinuationScopeRow,
   options?: { ignoreQueuedAfterSeq?: number },
 ): ContinuationMessageDecision {
+  const source = readSourceMessageFacts(db, cont);
+  if (!source) return { effect: "cancel", reason: "invalid_source_message" };
+  if (!source.facts?.delegated) return { effect: "cancel", reason: "delegation_invalid" };
+
   const laterUserMessages = stmt(db, `
     SELECT * FROM messages
     WHERE conversation_id = ? AND owner_id = ? AND role = 'user' AND created_seq > ?
@@ -1303,13 +1356,14 @@ export function enqueueContinuationOnRunTerminal(
   if (!sourceRequest || sourceRequest.stop_requested || !sourceRequest.model_binding_json) {
     return failGuard(!sourceRequest || sourceRequest.stop_requested ? "source_request_stopped" : "missing_model_binding");
   }
-  const sourceMessage = getMessageRow(db, cont.owner_id, cont.source_message_id);
-  if (!sourceMessage || sourceMessage.role !== "user" || sourceMessage.conversation_id !== cont.conversation_id) {
+  const source = readSourceMessageFacts(db, cont);
+  if (!source) {
     return failGuard("invalid_source_message");
   }
-  if (!detectFullFilmDelegation(sourceMessage.text).delegated) {
+  if (!source.facts?.delegated) {
     return failGuard("delegation_invalid");
   }
+  const { sourceMessage } = source;
   if (run.proposal_id) {
     const auth = stmt(db, "SELECT 1 FROM authorizations WHERE run_id = ? AND proposal_id = ? LIMIT 1")
       .get(run.id, cont.proposal_id);
@@ -1900,14 +1954,13 @@ export function resolveContinuationSpeechSubtitleTarget(
   const evaluation = evaluateLaterUserMessages(db, cont, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined);
   if (evaluation.effect === "cancel") return null;
 
-  const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
-  const sourceMessage = getMessageRow(db, cont.owner_id, cont.source_message_id);
-  if (!sourceMessage || sourceMessage.role !== "user" || sourceMessage.conversation_id !== cont.conversation_id) {
+  const delegation = parseDelegationPayload(cont.delegation_json);
+  // 历史未显式记录 requiresSubtitles 或显式为 false 一律保守拒绝，缺省绝不新增字幕授权。
+  if (!delegation || delegation.requiresSubtitles !== true) return null;
+  const sourceMsg = readSourceMessageFacts(db, cont);
+  if (!sourceMsg?.facts?.delegated || !sourceMsg.facts.requiresSubtitles) {
     return null;
   }
-  if (!detectFullFilmDelegation(sourceMessage.text).delegated) return null;
-  if (!hasExplicitSubtitleDelegation(sourceMessage.text)) return null;
-  if (delegation.requiresSubtitles === false) return null;
 
   const run = stmt(db, `
     SELECT id, owner_id, conversation_id, work_id, proposal_id, state
@@ -2305,10 +2358,7 @@ export function isFlowRunAuthorizedByContinuation(
     return false;
   }
 
-  const sourceMessage = getMessageRow(db, cont.owner_id, cont.source_message_id);
-  if (!sourceMessage || sourceMessage.role !== "user" || !detectFullFilmDelegation(sourceMessage.text).delegated) {
-    return false;
-  }
+  // evaluateLaterUserMessages 已核实源消息归属/原文摘要/原委托及全部后到消息。
   // 涉及的每一条 Flow 原片运行都必须精确等于本次接续绑定的已获授权 run，且同属绑定作品（允许部分失败批次中保留的已成功原片）。
   return flowRuns.every(run =>
     run.id === cont.run_id

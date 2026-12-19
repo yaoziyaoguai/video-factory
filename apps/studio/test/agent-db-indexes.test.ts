@@ -11,7 +11,7 @@ import { assembleOfflineAgent } from "../src/server/agent/offline.js";
 import { productionHarness } from "./helpers/production-harness.js";
 import { ProductionBlobs } from "../src/server/agent/production-blobs.js";
 import {
-  emptyReferences, getRequestRow, insertMessage, insertQueuedRequest, saveAssistantMessage, storeCommandReceipt,
+  emptyReferences, getRequestRow, insertQueuedRequest, saveAssistantMessage, storeCommandReceipt,
 } from "../src/server/agent/conversation-store.js";
 import { withStandaloneApproval } from "../src/server/agent/creative-work.js";
 import { StudioAccountsStore } from "../src/server/agent/studio-accounts.js";
@@ -419,8 +419,11 @@ test("v39 旧库升级 v40 后可为原请求保存回合诊断，重开仍可�
     old.prepare(`INSERT INTO conversations(id, owner_id, title, created_seq, pi_session_id, created_at, updated_at)
       VALUES ('conv-39', 'owner-39', '旧会话', 1, 'pi-39', ?, ?)`).run(now, now);
     const input = { conversationId: "conv-39", ownerId: "owner-39", text: "旧请求", target: null };
-    insertMessage(old, now, { ...input, id: "msg-39", requestId: "req-39", role: "user", kind: "chat",
-      state: "queued", createdSeq: 1, references: emptyReferences() });
+    // 按 v39 历史表形状直接写入消息（不含 v44 的 instruction_facts_json 列），不依赖新版 insertMessage。
+    old.prepare(`INSERT INTO messages(id, conversation_id, owner_id, request_id, role, kind, state, revision, text, target_json,
+      references_json, feedback_json, library_selections_json, review_context_json, review_confirmation_json, uploads_json, created_seq, created_at, updated_at)
+      VALUES ('msg-39', 'conv-39', 'owner-39', 'req-39', 'user', 'chat', 'queued', 1, '旧请求', NULL,
+        ?, NULL, NULL, NULL, NULL, NULL, 1, ?, ?)`).run(JSON.stringify(emptyReferences()), now, now);
     insertQueuedRequest(old, now, { ...input, id: "req-39", commandId: "cmd-39", messageId: "msg-39",
       skillId: null, modelId: null, queueSeq: 1 });
   } finally {

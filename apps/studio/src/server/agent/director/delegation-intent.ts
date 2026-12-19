@@ -250,10 +250,6 @@ export function detectFullFilmDelegation(text: string): FullFilmDelegationMatch 
   };
 }
 
-export function hasExplicitFullFilmDelegation(text: string): boolean {
-  return detectFullFilmDelegation(text).delegated;
-}
-
 export function isContinuationCancelOrDefer(text: string): boolean {
   const cleaned = stripQuoted(text)
     .replace(ZH_NO_WAIT_PERMISSION, " ")
@@ -297,16 +293,6 @@ export function isExplicitInstructionChange(text: string): boolean {
     .trim();
   if (!cleaned) return false;
   return ZH_EXPLICIT_INSTRUCTION_CHANGE.test(cleaned) || EN_EXPLICIT_INSTRUCTION_CHANGE.test(cleaned);
-}
-
-/**
- * 判断自由文本后到消息在文本层面是否不含明确停手/延后与明确改指令（不再依赖封闭白名单）：
- * 返回 true 表示入库时不立刻取消原委托，交由对应请求的执行结果（是否给该作品新建提案/修订/生产单）做最终判定。
- */
-export function isNonInterferingFollowUpMessage(text: string): boolean {
-  const normalized = text.normalize("NFKC").trim();
-  if (!normalized) return false;
-  return !isContinuationCancelOrDefer(normalized) && !isExplicitInstructionChange(normalized);
 }
 
 // 明确回指本会话最近一次用户上传批次：仅当指令区显式回指刚才/前面上传或备好的这批素材时返回 true，不隐式放开全会话素材。

@@ -15,6 +15,7 @@ import {
   readContinuationAllowedAssets,
   startContinuationTurn,
 } from "../src/server/agent/director/continuation.js";
+import { buildInstructionFacts } from "../src/server/agent/instruction-facts.js";
 import { createWork } from "../src/server/agent/creative-work.js";
 import { runRow } from "../src/server/agent/production-store.js";
 import type { CreativeRunner, CreativeWorkspace } from "../src/server/agent/creative-runner.js";
@@ -58,8 +59,8 @@ function seedUserTurn(
     ? JSON.stringify({ workId: opts.reviewContextWorkId, groupId: "grp-1", groupRevision: 1 })
     : null;
   db.prepare(
-    "INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,text,target_json,review_context_json,references_json,created_seq,created_at,updated_at) VALUES(?,?,?,?,'user','chat','running',?,?,?,?,?,?,?)",
-  ).run(messageId, conversationId, ownerId, requestId, text, targetJson, reviewContextJson, JSON.stringify({ artifacts: [], proposalIds: [], runIds: [], materialBatches: [] }), msgSeq, now, now);
+    "INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,text,target_json,review_context_json,references_json,instruction_facts_json,created_seq,created_at,updated_at) VALUES(?,?,?,?,'user','chat','running',?,?,?,?,?,?,?,?)",
+  ).run(messageId, conversationId, ownerId, requestId, text, targetJson, reviewContextJson, JSON.stringify({ artifacts: [], proposalIds: [], runIds: [], materialBatches: [] }), JSON.stringify(buildInstructionFacts(text)), msgSeq, now, now);
   db.prepare(
     "INSERT INTO requests(id,conversation_id,owner_id,command_id,message_id,mode,text,target_json,state,queue_seq,execution_epoch,model_binding_json,created_at,updated_at) VALUES(?,?,?,?,?,'new',?,?,'running',?,1,?,?,?)",
   ).run(requestId, conversationId, ownerId, nextId("cmd"), messageId, text, targetJson, qSeq, JSON.stringify({ providerId: "faux", modelId: "faux-1" }), now, now);

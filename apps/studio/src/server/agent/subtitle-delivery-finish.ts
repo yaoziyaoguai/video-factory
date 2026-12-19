@@ -73,72 +73,96 @@ function isAllowedPureNegationClause(clause: string): boolean {
   return true;
 }
 
+export type SubtitleGoal = "positive" | "compatible" | "blocked";
+
 /**
- * 判定当前回合的全部已消费用户消息是否严格构成“单目标仅交付字幕草稿”。
- * 采用逐子句正向证明：只要存在任何一条无法正向证明为单目标字幕交付或允许修饰语的子句，
- * 一律保守返回 false，交回 Pi 正常继续执行。
+ * 对单条用户消息按既有正向证明规则判定三态字幕交付目标：
+ * - "positive"：明确请求单目标字幕草稿交付，且其余子句均为允许修饰语；
+ * - "compatible"：不含正向字幕生成指令，但全部子句均为允许修饰语（如纯选源/纯用户校对说明/纯非字幕否定），可与同轮其他 "positive" 消息安全组合；
+ * - "blocked"：空消息、疑问句、双语、回读授权、多目标、否定字幕或存在任何无法正向证明的子句。
  */
-export function isSingleTargetSubtitleOnlyDelegation(userTexts: readonly string[]): boolean {
-  if (userTexts.length === 0) return false;
-  let hasPositiveSubtitleGoal = false;
+export function classifySubtitleGoal(text: string): SubtitleGoal {
+  const normalized = text.normalize("NFKC").trim();
+  if (!normalized) return "blocked";
 
-  for (const rawText of userTexts) {
-    const normalized = rawText.normalize("NFKC").trim();
-    if (!normalized) return false;
+  // 复用既有媒体回读意图门禁：用户明确要求模型查看/核对字幕或画面时必须交回模型。
+  if (assessMediaReadIntent(normalized, "subtitles").requested) return "blocked";
+  if (assessMediaReadIntent(normalized, "video").requested) return "blocked";
 
-    // 复用既有媒体回读意图门禁：用户明确要求模型查看/核对字幕或画面时必须交回模型。
-    if (assessMediaReadIntent(normalized, "subtitles").requested) return false;
-    if (assessMediaReadIntent(normalized, "video").requested) return false;
+  // 引号外的疑问句、双语/翻译一律不提前收尾（允许单句原文参考引号内含问号，如 原话是“你好吗？”）。
+  const unquotedForQuestion = normalized.replace(QUOTED_SPAN_RE, " ");
+  if (/[?？]/u.test(unquotedForQuestion)) return "blocked";
+  if (BILINGUAL_OR_TRANSLATE_RE.test(unquotedForQuestion)) return "blocked";
 
-    // 引号外的疑问句、双语/翻译一律不提前收尾（允许单句原文参考引号内含问号，如 原话是“你好吗？”）。
-    const unquotedForQuestion = normalized.replace(QUOTED_SPAN_RE, " ");
-    if (/[?？]/u.test(unquotedForQuestion)) return false;
-    if (BILINGUAL_OR_TRANSLATE_RE.test(unquotedForQuestion)) return false;
+  // 先保留引号内的标点不被句号/问号切碎，按引号外标点拆分真实子句。
+  const placeholders: string[] = [];
+  const masked = normalized
+    .replace(TITLE_BOOKMARK_RE, "")
+    .replace(/(?:“[^“”\n]{1,120}”|「[^「」\n]{1,120}」|"[^"\n]{1,120}")/gu, match => {
+      const token = `__Q${placeholders.length}__`;
+      placeholders.push(match);
+      return token;
+    })
+    .trim();
+  if (!masked) return "blocked";
 
-    // 先保留引号内的标点不被句号/问号切碎，按引号外标点拆分真实子句。
-    const placeholders: string[] = [];
-    const masked = normalized
-      .replace(TITLE_BOOKMARK_RE, "")
-      .replace(/(?:“[^“”\n]{1,120}”|「[^「」\n]{1,120}」|"[^"\n]{1,120}")/gu, match => {
-        const token = `__Q${placeholders.length}__`;
-        placeholders.push(match);
-        return token;
-      })
-      .trim();
-    if (!masked) return false;
+  const rawClauses = masked
+    .split(CLAUSE_SPLIT_RE)
+    .map(part => part.replace(/__Q(\d+)__/g, (_, i) => placeholders[Number(i)] ?? "").trim())
+    .filter(Boolean);
+  if (rawClauses.length === 0) return "blocked";
 
-    const rawClauses = masked
-      .split(CLAUSE_SPLIT_RE)
-      .map(part => part.replace(/__Q(\d+)__/g, (_, i) => placeholders[Number(i)] ?? "").trim())
+  let hasPositive = false;
+  for (const rawClause of rawClauses) {
+    const subClauses = rawClause
+      .split(PARALLEL_NEGATION_SPLIT_RE)
+      .map(part => part.trim())
       .filter(Boolean);
-    if (rawClauses.length === 0) return false;
+    if (subClauses.length === 0) return "blocked";
 
-    for (const rawClause of rawClauses) {
-      const subClauses = rawClause
-        .split(PARALLEL_NEGATION_SPLIT_RE)
-        .map(part => part.trim())
-        .filter(Boolean);
-      if (subClauses.length === 0) return false;
-
-      for (const clause of subClauses) {
-        if (ALLOWED_PURE_NEGATION_PREFIX_RE.test(clause)) {
-          // 明确以否定/暂缓开头的子句只能作为非字幕纯否定放行，绝不得落入正向字幕匹配（如“不要把这段音频转成字幕”）。
-          if (!isAllowedPureNegationClause(clause)) return false;
-          continue;
-        }
-        if (ALLOWED_QUOTED_REFERENCE_CLAUSE_RE.test(clause)) continue;
-        if (MULTI_TARGET_RE.test(clause)) return false;
-        if (ALLOWED_ZH_SUBTITLE_CREATE_RE.test(clause) || ALLOWED_EN_SUBTITLE_CREATE_RE.test(clause)) {
-          hasPositiveSubtitleGoal = true;
-          continue;
-        }
-        if (ALLOWED_SOURCE_CONTEXT_RE.test(clause)) continue;
-        if (ALLOWED_USER_REVIEW_MODIFIER_RE.test(clause)) continue;
-        // 任何无法正向证明的附加动作或子句，一律保守交回 Pi。
-        return false;
+    for (const clause of subClauses) {
+      if (ALLOWED_PURE_NEGATION_PREFIX_RE.test(clause)) {
+        // 明确以否定/暂缓开头的子句只能作为非字幕纯否定放行，绝不得落入正向字幕匹配（如“不要把这段音频转成字幕”）。
+        if (!isAllowedPureNegationClause(clause)) return "blocked";
+        continue;
       }
+      if (ALLOWED_QUOTED_REFERENCE_CLAUSE_RE.test(clause)) continue;
+      if (MULTI_TARGET_RE.test(clause)) return "blocked";
+      if (ALLOWED_ZH_SUBTITLE_CREATE_RE.test(clause) || ALLOWED_EN_SUBTITLE_CREATE_RE.test(clause)) {
+        hasPositive = true;
+        continue;
+      }
+      if (ALLOWED_SOURCE_CONTEXT_RE.test(clause)) continue;
+      if (ALLOWED_USER_REVIEW_MODIFIER_RE.test(clause)) continue;
+      // 任何无法正向证明的附加动作或子句，一律保守交回 Pi。
+      return "blocked";
     }
   }
 
-  return hasPositiveSubtitleGoal;
+  return hasPositive ? "positive" : "compatible";
+}
+
+/**
+ * 组合当前请求已消费的全部用户消息三态字幕目标：
+ * 至少一条为 "positive" 且全体非 "blocked" / 非空 / 非未知才允许快收尾。
+ */
+export function isSubtitleGoalSequenceEligible(goals: readonly (SubtitleGoal | null | undefined)[]): boolean {
+  if (goals.length === 0) return false;
+  let hasPositive = false;
+  for (const goal of goals) {
+    if (goal === "positive") {
+      hasPositive = true;
+    } else if (goal !== "compatible") {
+      return false;
+    }
+  }
+  return hasPositive;
+}
+
+/**
+ * 判定当前回合的全部已消费用户消息是否严格构成“单目标仅交付字幕草稿”。
+ * 保留薄组合入口，与冻结事实消费方共用同一三态组合判定。
+ */
+export function isSingleTargetSubtitleOnlyDelegation(userTexts: readonly string[]): boolean {
+  return isSubtitleGoalSequenceEligible(userTexts.map(classifySubtitleGoal));
 }

@@ -6,16 +6,28 @@ import path from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { getArtifactRow, insertRevision } from "../src/server/agent/artifact-store.js";
-import { nextSeq } from "../src/server/agent/conversation-store.js";
+import {
+  emptyReferences,
+  insertMessage,
+  insertQueuedRequest,
+  nextQueueSeq,
+  nextSeq,
+} from "../src/server/agent/conversation-store.js";
 import { parseCreationState, recordWorkReviewConfirmation, requireWork, writeWorkState } from "../src/server/agent/creative-work.js";
 import {
   readWorkDirectorMemoryRow,
   syncSubtitleDeliveryMemory,
   upsertWorkDirectorMemory,
 } from "../src/server/agent/director/work-memory.js";
+import { buildInstructionFacts } from "../src/server/agent/instruction-facts.js";
 import { assembleOfflineAgent, OFFLINE_QUOTE_CATALOG } from "../src/server/agent/offline.js";
 import { SPEECH_CALIBRATION_NOTICE_PREFIX } from "../src/server/agent/speech-subtitle-calibration.js";
-import { isSingleTargetSubtitleOnlyDelegation } from "../src/server/agent/subtitle-delivery-finish.js";
+import {
+  classifySubtitleGoal,
+  isSingleTargetSubtitleOnlyDelegation,
+  isSubtitleGoalSequenceEligible,
+  type SubtitleGoal,
+} from "../src/server/agent/subtitle-delivery-finish.js";
 import { createSubtitle, editSubtitles, hydrateSubtitleReceiptCueCount } from "../src/server/agent/subtitle-service.js";
 import type { MessageInput, SpeechBoundary, SubtitleCues, SubtitleReceipt } from "../src/shared/agent/generated/contracts.js";
 import { seedConfirmedWork } from "./helpers/creative-work-fixture.js";
@@ -25,6 +37,14 @@ const SENTINEL_PREFIX = "SENTINEL_CUE_TEXT_9941";
 const NOW = "2026-12-19T10:00:00.000Z";
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+function latch(): { ready: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  return { ready, release };
+}
 
 async function waitIdle(db: ReturnType<typeof Object>, conversationId: string): Promise<void> {
   const database = db as { prepare: (sql: string) => { pluck: () => { get: (id: string) => number } } };
@@ -831,5 +851,341 @@ describe("C 项端到端：字幕真实条数、实时审阅状态与零二次�
       "SELECT text FROM messages WHERE conversation_id = ? AND role = 'system_notice'",
     ).all(convMemFail) as Array<{ text: string }>;
     assert.ok(notices.some(n => /派生记忆未完成/.test(n.text)), "派生记忆失败必须通过可见系统提示披露，不得静默吞错");
+  });
+});
+
+describe("classifySubtitleGoal 与 isSubtitleGoalSequenceEligible：三态与组合判定", () => {
+  test("三态判定与序列组合规则（至少一个 positive 且全体非 blocked/空/未知）", () => {
+    const goalCases: Array<[string, SubtitleGoal]> = [
+      ["请用这段配音只生成字幕草稿给我校对，不要剪辑也不要重新生成配音。", "positive"],
+      ["把这段音频转成字幕", "positive"],
+      ["Create subtitles for this voiceover.", "positive"],
+      ["请给这段话生成字幕，原话是“你好吗？”", "positive"],
+      ["保留原话，不要剪辑", "compatible"],
+      ["不要剪辑也不要重新生成配音", "compatible"],
+      ["请从作品库复用《星夜解说》里的晓伊原声，我已听过", "compatible"],
+      ["做完给我校对", "compatible"],
+      ["原话是“你好吗？”", "compatible"],
+      ["for my review only", "compatible"],
+      ["", "blocked"],
+      ["   ", "blocked"],
+      ["不要生成字幕", "blocked"],
+      ["生成字幕并导出 SRT", "blocked"],
+      ["顺便帮我起三个短视频标题。", "blocked"],
+      ["生成字幕后帮我查看核对字幕内容有没有错", "blocked"],
+      ["能给这段配音生成字幕吗？", "blocked"],
+      ["给这段配音生成中英双语字幕", "blocked"],
+      ["给这两段配音分别生成字幕", "blocked"],
+      ["先生成字幕，等我确认后再剪成 60 秒成片", "blocked"],
+    ];
+    for (const [text, expected] of goalCases) {
+      assert.equal(classifySubtitleGoal(text), expected, `classifySubtitleGoal(${JSON.stringify(text)})`);
+    }
+
+    const seqCases: Array<[readonly (SubtitleGoal | null | undefined)[], boolean]> = [
+      [["positive"], true],
+      [["positive", "compatible"], true],
+      [["compatible", "positive"], true],
+      [["compatible", "positive", "compatible"], true],
+      [[], false],
+      [["compatible"], false],
+      [["positive", "blocked"], false],
+      [["blocked", "positive"], false],
+      [["positive", null], false],
+      [["positive", undefined], false],
+      [["positive", "unknown" as unknown as SubtitleGoal], false],
+    ];
+    for (const [goals, expected] of seqCases) {
+      assert.equal(isSubtitleGoalSequenceEligible(goals), expected, `sequence(${JSON.stringify(goals)})`);
+    }
+
+    assert.equal(isSingleTargetSubtitleOnlyDelegation(["用这段配音生成字幕草稿", "保留原话，不要剪辑"]), true);
+    assert.equal(isSingleTargetSubtitleOnlyDelegation(["保留原话，不要剪辑", "用这段配音生成字幕草稿"]), true);
+    assert.equal(isSingleTargetSubtitleOnlyDelegation(["保留原话，不要剪辑"]), false);
+    assert.equal(isSingleTargetSubtitleOnlyDelegation(["用这段配音生成字幕草稿", "顺便帮我起三个标题"]), false);
+  });
+});
+
+describe("冻结授权事实驱动 Pi 快收尾：实际读取、插话组合与重启执行", () => {
+  const POS_TEXT = "请用这段配音只生成字幕草稿给我校对。";
+  const COMP_TEXT = "保留原话，不要剪辑。";
+  const BLOCK_TEXT = "顺便帮我起三个短视频标题。";
+
+  test("按冻结事实判定快收尾、坏事实保守退回、已消费插话组合及跨请求隔离", async t => {
+    const root = await mkdtemp(path.join(tmpdir(), "frame-sub-facts-exec-"));
+    const { durationMs } = await setupStubAsr23(t, root);
+    const assembly = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://localhost:5173", media: {} });
+    t.after(async () => {
+      await assembly.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const latestAssistant = (convId: string) => (assembly.database.prepare(
+      "SELECT text FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY created_seq DESC LIMIT 1",
+    ).get(convId) as { text: string }).text;
+    const latestUserRow = (convId: string) => assembly.database.prepare(
+      "SELECT id, text FROM messages WHERE conversation_id = ? AND role = 'user' AND kind = 'chat' ORDER BY created_seq DESC LIMIT 1",
+    ).get(convId) as { id: string; text: string };
+    const subtitleCount = (convId: string) => assembly.database.prepare(`
+      SELECT COUNT(*) FROM artifact_revisions r
+      JOIN artifacts a ON a.id = r.artifact_id
+      WHERE a.conversation_id = ? AND json_extract(r.content_json, '$.format') = 'subtitles'
+    `).pluck().get(convId) as number;
+
+    const runDirectTurn = async (opts: {
+      tag: string;
+      text: string;
+      convId?: string;
+      mutate?: (msgId: string, origText: string) => void;
+      expectFastFinish: boolean;
+    }) => {
+      const convId = opts.convId ?? assembly.service.createConversation(OWNER_ID, {
+        commandId: `cmd-c-${opts.tag}`, title: opts.tag,
+      }).conversation.id;
+      const workId = seedConfirmedWork(assembly.database, NOW, { ownerId: OWNER_ID, conversationId: convId }).workId;
+      const audio = await seedAudioArtifact(assembly, root, convId, workId, durationMs);
+      const beforeSubs = subtitleCount(convId);
+      let modelRequests = 0;
+
+      assembly.faux!.setResponses([
+        () => {
+          modelRequests += 1;
+          if (opts.mutate) {
+            const row = latestUserRow(convId);
+            opts.mutate(row.id, row.text);
+          }
+          return fauxAssistantMessage([fauxToolCall("create_subtitles", { workId, source: audio, stylePreset: "clean_bottom" })]);
+        },
+        () => {
+          modelRequests += 1;
+          return fauxAssistantMessage(`fallback:${opts.tag}`);
+        },
+      ]);
+      await assembly.service.sendMessage(OWNER_ID, convId, {
+        commandId: `cmd-s-${opts.tag}`,
+        text: opts.text,
+        mode: "new",
+        target: { artifactId: audio.artifactId, revisionId: audio.revisionId, workId },
+        skillId: null,
+        proposalRef: null,
+        steerRequestId: null,
+      });
+      await waitIdle(assembly.database, convId);
+      assert.equal(subtitleCount(convId) - beforeSubs, 1, `${opts.tag} 应执行 1 次 create_subtitles`);
+      assert.equal(modelRequests, opts.expectFastFinish ? 1 : 2, `${opts.tag} 模型调用次数`);
+      if (opts.expectFastFinish) assert.match(latestAssistant(convId), /字幕 v1 已生成，共 23 条/);
+      else assert.equal(latestAssistant(convId), `fallback:${opts.tag}`);
+    };
+
+    // 1) 冻结事实 vs 今日规则 & 坏事实/篡改原文均保守交回 Pi
+    assert.equal(classifySubtitleGoal("请按旧版流程只出字幕稿"), "blocked");
+    const frozenCases: Array<{
+      tag: string;
+      text: string;
+      mutate: (id: string, orig: string) => void;
+      expectFastFinish: boolean;
+    }> = [
+      {
+        tag: "frozen-blocked",
+        text: POS_TEXT,
+        mutate: (id, orig) => {
+          assembly.database.prepare("UPDATE messages SET instruction_facts_json = ? WHERE id = ?")
+            .run(JSON.stringify({ ...buildInstructionFacts(orig), subtitleGoal: "blocked" }), id);
+        },
+        expectFastFinish: false,
+      },
+      {
+        tag: "frozen-historical-positive",
+        text: "请按旧版流程只出字幕稿",
+        mutate: (id, orig) => {
+          assembly.database.prepare("UPDATE messages SET instruction_facts_json = ? WHERE id = ?")
+            .run(JSON.stringify({ ...buildInstructionFacts(orig), subtitleGoal: "positive" }), id);
+        },
+        expectFastFinish: true,
+      },
+      {
+        tag: "tampered-text",
+        text: POS_TEXT,
+        mutate: id => {
+          assembly.database.prepare("UPDATE messages SET text = ? WHERE id = ?")
+            .run("请用这段配音生成字幕草稿，顺便导出 SRT。", id);
+        },
+        expectFastFinish: false,
+      },
+      {
+        tag: "null-facts",
+        text: POS_TEXT,
+        mutate: id => {
+          assembly.database.prepare("UPDATE messages SET instruction_facts_json = NULL WHERE id = ?").run(id);
+        },
+        expectFastFinish: false,
+      },
+      {
+        tag: "corrupt-or-unknown-facts",
+        text: POS_TEXT,
+        mutate: (id, orig) => {
+          assembly.database.prepare("UPDATE messages SET instruction_facts_json = ? WHERE id = ?")
+            .run(JSON.stringify({ ...buildInstructionFacts(orig), parserVersion: 99 }), id);
+        },
+        expectFastFinish: false,
+      },
+    ];
+    for (const tc of frozenCases) await runDirectTurn(tc);
+
+    // 2) 当前回合已消费插话（steer）三态组合
+    const steerCases = [
+      { tag: "pos-comp", initialText: POS_TEXT, steerText: COMP_TEXT, corruptSteer: false, fast: true },
+      { tag: "comp-pos", initialText: COMP_TEXT, steerText: POS_TEXT, corruptSteer: false, fast: true },
+      { tag: "pos-blocked", initialText: POS_TEXT, steerText: BLOCK_TEXT, corruptSteer: false, fast: false },
+      { tag: "pos-bad-steer", initialText: POS_TEXT, steerText: COMP_TEXT, corruptSteer: true, fast: false },
+    ] as const;
+    const convByTag = new Map<string, string>();
+    for (const tc of steerCases) {
+      const convId = assembly.service.createConversation(OWNER_ID, {
+        commandId: `cmd-st-c-${tc.tag}`, title: tc.tag,
+      }).conversation.id;
+      convByTag.set(tc.tag, convId);
+      const workId = seedConfirmedWork(assembly.database, NOW, { ownerId: OWNER_ID, conversationId: convId }).workId;
+      const audio = await seedAudioArtifact(assembly, root, convId, workId, durationMs);
+      const entered = latch();
+      const queued = latch();
+      let modelRequests = 0;
+      let sawSteer = false;
+
+      assembly.faux!.setResponses([
+        async () => {
+          modelRequests += 1;
+          entered.release();
+          await queued.ready;
+          return fauxAssistantMessage("先确认来源。");
+        },
+        ctx => {
+          modelRequests += 1;
+          sawSteer = ctx.messages.some(m => m.role === "user" && JSON.stringify(m).includes(tc.steerText));
+          if (tc.corruptSteer) {
+            assembly.database.prepare("UPDATE messages SET instruction_facts_json = '{bad' WHERE id = ?")
+              .run(latestUserRow(convId).id);
+          }
+          return fauxAssistantMessage([fauxToolCall("create_subtitles", { workId, source: audio, stylePreset: "clean_bottom" })]);
+        },
+        () => {
+          modelRequests += 1;
+          return fauxAssistantMessage(`steer-fallback:${tc.tag}`);
+        },
+      ]);
+      try {
+        const init = await assembly.service.sendMessage(OWNER_ID, convId, {
+          commandId: `cmd-st-i-${tc.tag}`,
+          text: tc.initialText,
+          mode: "new",
+          target: { artifactId: audio.artifactId, revisionId: audio.revisionId, workId },
+          skillId: null,
+          proposalRef: null,
+          steerRequestId: null,
+        });
+        await entered.ready;
+        const steered = await assembly.service.sendMessage(OWNER_ID, convId, {
+          commandId: `cmd-st-s-${tc.tag}`,
+          text: tc.steerText,
+          mode: "steer",
+          target: null,
+          skillId: null,
+          proposalRef: null,
+          steerRequestId: init.receipt.requestId,
+        });
+        assert.equal(steered.receipt.requestId, init.receipt.requestId);
+        queued.release();
+        await waitIdle(assembly.database, convId);
+      } finally {
+        queued.release();
+      }
+      assert.equal(sawSteer, true, `${tc.tag} 插话应被同请求消费`);
+      assert.equal(subtitleCount(convId), 1, `${tc.tag} 应执行 1 次 create_subtitles`);
+      assert.equal(modelRequests, tc.fast ? 2 : 3, `${tc.tag} 模型调用次数`);
+      if (tc.fast) assert.match(latestAssistant(convId), /字幕 v1 已生成，共 23 条/);
+      else assert.equal(latestAssistant(convId), `steer-fallback:${tc.tag}`);
+    }
+
+    // 3) 跨请求隔离：不借用前请求 positive，也不受前请求 blocked 插话污染
+    await runDirectTurn({ tag: "iso-comp-only", convId: convByTag.get("pos-comp")!, text: COMP_TEXT, expectFastFinish: false });
+    await runDirectTurn({ tag: "iso-pos-clean", convId: convByTag.get("pos-blocked")!, text: POS_TEXT, expectFastFinish: true });
+  });
+
+  test("重启恢复：重开后 Pi 按持久化冻结事实执行（冻结 positive 快收尾，冻结 blocked 交回模型）", async t => {
+    const root = await mkdtemp(path.join(tmpdir(), "frame-sub-facts-restart-"));
+    const { durationMs } = await setupStubAsr23(t, root);
+    let assembly1: Awaited<ReturnType<typeof assembleOfflineAgent>> | null = await assembleOfflineAgent({
+      dataDir: root, uiOrigin: "http://localhost:5173", media: {},
+    });
+    let assembly2: Awaited<ReturnType<typeof assembleOfflineAgent>> | null = null;
+    t.after(async () => {
+      if (assembly2) await assembly2.close();
+      if (assembly1) await assembly1.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const convId = assembly1.service.createConversation(OWNER_ID, { commandId: "cmd-rst-c", title: "重启执行" }).conversation.id;
+    assembly1.faux!.setResponses([() => fauxAssistantMessage("就绪。")]);
+    const warmup = await assembly1.service.sendMessage(OWNER_ID, convId, {
+      commandId: "cmd-rst-w", text: "你好", mode: "new", target: null, skillId: null, proposalRef: null, steerRequestId: null,
+    });
+    await waitIdle(assembly1.database, convId);
+    const binding = assembly1.database.prepare("SELECT model_id, model_binding_json FROM requests WHERE id = ?")
+      .get(warmup.receipt.requestId) as { model_id: string | null; model_binding_json: string | null };
+
+    const seedQueued = async (tag: string, frozenBlocked: boolean) => {
+      const workId = seedConfirmedWork(assembly1!.database, NOW, { ownerId: OWNER_ID, conversationId: convId }).workId;
+      const audio = await seedAudioArtifact(assembly1!, root, convId, workId, durationMs);
+      const reqId = `req-rst-${tag}`, msgId = `msg-user-rst-${tag}`;
+      const target = { artifactId: audio.artifactId, revisionId: audio.revisionId, workId };
+      insertMessage(assembly1!.database, NOW, {
+        id: msgId, conversationId: convId, ownerId: OWNER_ID, requestId: reqId, role: "user", kind: "chat",
+        state: "queued", text: POS_TEXT, target, createdSeq: nextSeq(assembly1!.database, "messages", convId), references: emptyReferences(),
+      });
+      insertQueuedRequest(assembly1!.database, NOW, {
+        id: reqId, conversationId: convId, ownerId: OWNER_ID, commandId: `cmd-rst-${tag}`, text: POS_TEXT,
+        target, skillId: null, modelId: binding.model_id, queueSeq: nextQueueSeq(assembly1!.database, convId), messageId: msgId,
+      });
+      assembly1!.database.prepare("UPDATE requests SET model_binding_json = ? WHERE id = ?").run(binding.model_binding_json, reqId);
+      if (frozenBlocked) {
+        assembly1!.database.prepare("UPDATE messages SET instruction_facts_json = ? WHERE id = ?")
+          .run(JSON.stringify({ ...buildInstructionFacts(POS_TEXT), subtitleGoal: "blocked" }), msgId);
+      }
+      return { reqId, workId, audio };
+    };
+
+    const qPos = await seedQueued("pos", false);
+    const qBlocked = await seedQueued("blocked", true);
+    await assembly1.close();
+    assembly1 = null;
+
+    let modelRequests = 0;
+    assembly2 = await assembleOfflineAgent({
+      dataDir: root,
+      uiOrigin: "http://localhost:5173",
+      media: {},
+      fauxResponses: [
+        () => {
+          modelRequests += 1;
+          return fauxAssistantMessage([fauxToolCall("create_subtitles", { workId: qPos.workId, source: qPos.audio, stylePreset: "clean_bottom" })]);
+        },
+        () => {
+          modelRequests += 1;
+          return fauxAssistantMessage([fauxToolCall("create_subtitles", { workId: qBlocked.workId, source: qBlocked.audio, stylePreset: "clean_bottom" })]);
+        },
+        () => {
+          modelRequests += 1;
+          return fauxAssistantMessage("restart-fallback-blocked");
+        },
+      ],
+    });
+    await waitIdle(assembly2.database, convId);
+
+    assert.equal(modelRequests, 3, "重启恢复两单：冻结 positive 1 次 + 冻结 blocked 2 次 = 3 次模型调用");
+    const assistantFor = (reqId: string) => (assembly2!.database.prepare(
+      "SELECT text FROM messages WHERE conversation_id = ? AND request_id = ? AND role = 'assistant' ORDER BY created_seq DESC LIMIT 1",
+    ).get(convId, reqId) as { text: string }).text;
+    assert.match(assistantFor(qPos.reqId), /字幕 v1 已生成，共 23 条/);
+    assert.equal(assistantFor(qBlocked.reqId), "restart-fallback-blocked");
   });
 });
