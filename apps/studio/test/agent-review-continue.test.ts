@@ -728,4 +728,95 @@ describe("修复 A：审阅继续来源强绑定、只读核对、防串版与�
       await f.close();
     }
   });
+
+  it("区分幂等重放、GET 实时核对与继续制作：普通消息与非继续组消息重放保留原 queued 快照，GET 与继续重放返回实时态", async () => {
+    const f = await setup();
+    try {
+      const seeded = await seedApprovedScriptV1(f);
+      const cases: Array<{
+        label: string;
+        commandId: string;
+        buildBody: () => Promise<Record<string, unknown>> | Record<string, unknown>;
+        expectedReplayState: "queued" | "completed";
+      }> = [
+        {
+          label: "普通消息",
+          commandId: cmd("normal-chat"),
+          buildBody: () => chatInput("普通聊天消息，完成后重放应回原快照"),
+          expectedReplayState: "queued",
+        },
+        {
+          label: "非继续组上下文",
+          commandId: cmd("group-discuss"),
+          buildBody: () => ({
+            ...chatInput("把第二段节奏调快一点"),
+            reviewContext: { workId: seeded.workId, groupId: seeded.groupId },
+          }),
+          expectedReplayState: "queued",
+        },
+        {
+          label: "带来源继续制作",
+          commandId: cmd("bound-continue"),
+          buildBody: () => ({
+            ...chatInput("用 v1 继续制作"),
+            reviewContext: { workId: seeded.workId, groupId: seeded.groupId, intent: "continue", itemId: seeded.itemId, source: seeded.v1 },
+          }),
+          expectedReplayState: "completed",
+        },
+        {
+          label: "认可并继续",
+          commandId: cmd("approve-continue"),
+          buildBody: async () => {
+            const v2 = await reviseAndApproveV2(f, seeded, false);
+            return {
+              ...chatInput("认可 v2 并继续"),
+              reviewConfirmation: { workId: seeded.workId, groupId: seeded.groupId, items: [{ itemId: seeded.itemId, source: v2 }], action: "approve_and_continue" },
+            };
+          },
+          expectedReplayState: "completed",
+        },
+      ];
+
+      const assertReplayAndGet = async (
+        entry: { label: string; commandId: string; body: Record<string, unknown>; requestId: string; expectedReplayState: "queued" | "completed" },
+        phase: string,
+      ) => {
+        const replay = await postMessage(f, entry.body);
+        assert.equal(replay.statusCode, 202, `${phase}/${entry.label} POST 重放应为 202`);
+        assert.equal(replay.json().replayed, true, `${phase}/${entry.label} POST 重放标记应为 true`);
+        assert.equal(replay.json().requestId, entry.requestId, `${phase}/${entry.label} POST 重放 requestId 应一致`);
+        assert.equal(replay.json().state, entry.expectedReplayState, `${phase}/${entry.label} POST 重放状态不符`);
+
+        const lookup = await getCommandReceipt(f, entry.commandId);
+        assert.equal(lookup.statusCode, 200, `${phase}/${entry.label} GET 核对应为 200`);
+        assert.equal(lookup.json().replayed, true, `${phase}/${entry.label} GET 回执标记应为 true`);
+        assert.equal(lookup.json().requestId, entry.requestId, `${phase}/${entry.label} GET requestId 应一致`);
+        assert.equal(lookup.json().state, "completed", `${phase}/${entry.label} GET 应返回实时 completed`);
+      };
+
+      const submitted: Array<{ label: string; commandId: string; body: Record<string, unknown>; requestId: string; expectedReplayState: "queued" | "completed" }> = [];
+      for (const item of cases) {
+        const body = { ...(await item.buildBody()), commandId: item.commandId };
+        f.app.faux!.setResponses([fauxAssistantMessage(`${item.label}完成。`)]);
+        const first = await postMessage(f, body);
+        assert.equal(first.statusCode, 202, `${item.label} 首次提交应为 202`);
+        assert.equal(first.json().replayed, false, `${item.label} 首次提交 replayed 应为 false`);
+        assert.equal(first.json().state, "queued", `${item.label} 首次提交状态应为 queued`);
+        const requestId = first.json().requestId as string;
+        await waitRequestState(f, requestId, ["completed"]);
+        const record = { label: item.label, commandId: item.commandId, body, requestId, expectedReplayState: item.expectedReplayState };
+        await assertReplayAndGet(record, "完成后");
+        submitted.push(record);
+      }
+
+      // 服务端重启后，四种场景的 POST 幂等重放与 GET 实时核对语义保持一致
+      await f.app.close();
+      f.app = await assembleOfflineAgent({ dataDir: f.directory, uiOrigin: origin, media: { autoStart: false, delayMs: 0 } });
+      for (const record of submitted) {
+        await assertReplayAndGet(record, "重启后");
+      }
+    } finally {
+      await f.close();
+    }
+  });
 });

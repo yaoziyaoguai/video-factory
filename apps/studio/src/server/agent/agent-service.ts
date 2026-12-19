@@ -807,11 +807,22 @@ export class AgentService {
     return { ...receipt, state: live?.state ?? receipt.state, replayed: true };
   }
 
+  private shouldRefreshReplayState(input: MessageInput): boolean {
+    if (input.reviewContext?.intent === "continue") return true;
+    const confirmation = input.reviewConfirmation;
+    return Boolean(confirmation && !("kind" in confirmation) && confirmation.action === "approve_and_continue");
+  }
+
   private messageReplay(ownerId: string, conversationId: string, input: MessageInput): RequestReceipt | null {
     const replay = checkCommandReceipt<RequestReceipt>(this.options.db, {
       ownerId, operation: "sendMessage", targetId: conversationId, commandId: input.commandId,
     }, input);
-    return replay.kind === "replay" ? this.refreshRequestReceiptState(ownerId, replay.receipt) : null;
+    if (replay.kind !== "replay") return null;
+    // 普通消息与非继续场景幂等重放保留原受理快照（仅标 replayed: true），符合崩溃恢复重放契约；
+    // 继续制作请求重放核实当前 requests 实态，避免把已结束请求回放为过时的 queued。
+    return this.shouldRefreshReplayState(input)
+      ? this.refreshRequestReceiptState(ownerId, replay.receipt)
+      : { ...replay.receipt, replayed: true };
   }
 
   // 只读核对某条 sendMessage 命令是否已受理及当前最新状态；严格按账号、会话、操作与命令 ID 隔离，绝不创建请求或写入回执。
