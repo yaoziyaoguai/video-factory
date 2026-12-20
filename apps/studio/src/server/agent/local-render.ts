@@ -1,5 +1,5 @@
 import { musicFilters } from "./music-timeline.js";
-import { cutClock } from "./cut-clock.js";
+import { cutClock, frame } from "./cut-clock.js";
 import { buildVisualNormalizeFilter } from "./visual-normalize.js";
 import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -32,10 +32,13 @@ import {
   buildVisualPatchOverlayFilters,
   clipCuesToWindows,
   collectVisualPatchSlots,
+  MIN_PATCH_BOX_PX,
+  type PrecomputedTrackedImageOverlay,
   validateSubtitleWindows,
   validateTimeAnchors,
   validateVisualPatches,
 } from "./finishing-transforms.js";
+import { prepareTrackedImagePatchOverlay } from "./region-tracker.js";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { withAttemptFiles } from "./media-port-support.js";
 import path from "node:path";
@@ -50,7 +53,7 @@ import { consumeSubmitPermit } from "./submit-permit.js";
 import { attemptOutput, recordAttemptOutput, runRow } from "./production-store.js";
 import {
   InvalidAudioOutput, InvalidImageFile, InvalidVideoFile, probeAudioOutputFile,
-  probeImageFile, probeVideoFile, type VideoFileFacts,
+  probeImageFile, probeVideoFile, type ImageFileFacts, type VideoFileFacts,
 } from "./media-probe.js";
 import { digestOf, type AgentClock } from "./util.js";
 
@@ -742,7 +745,7 @@ export class LocalRenderPort implements MediaExecutionPort {
   private async submitMixed(input: ExecutionInput, run: ReturnType<typeof runRow>,
     parameters: Extract<RenderParameters, { assembly: "mixed_concat" }>, signal?: AbortSignal): Promise<ExecutionObservation> {
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
-    const files = new Map<number, { index: number; isImage?: boolean; facts?: VideoFileFacts }>();
+    const files = new Map<number, { index: number; path: string; isImage?: boolean; imageFacts?: ImageFileFacts; facts?: VideoFileFacts }>();
     const patchImageSlots = collectVisualPatchSlots(parameters.visualPatches);
     let music: { index: number; durationMs: number } | null = null;
     let narration: { index: number; durationMs: number } | null = null;
@@ -771,8 +774,8 @@ export class LocalRenderPort implements MediaExecutionPort {
           if (segment?.kind === "image" || (!segment && !asPicture && asPatchImage)) {
             if (asPicture) return this.terminal(input.attemptId, "failed", "覆盖画面槽位只能引用视频输入，未生成成片。");
             role = segment?.kind === "image" ? "图片片段" : "图片贴片";
-            await probeImageFile(filePath, signal);
-            files.set(resolved.slot, { index, isImage: true });
+            const imageFacts = await probeImageFile(filePath, signal);
+            files.set(resolved.slot, { index, path: filePath, isImage: true, imageFacts });
             if (segment?.kind === "image") {
               inputArgs.push(["-threads", "1", "-loop", "1", "-framerate", String(parameters.fps), "-i", filePath]);
             } else {
@@ -781,7 +784,7 @@ export class LocalRenderPort implements MediaExecutionPort {
           } else {
             if (asPatchImage) return this.terminal(input.attemptId, "failed", "图片贴片槽位只能引用图片输入，未生成成片。");
             role = "视频片段";
-            files.set(resolved.slot, { index, isImage: false, facts: await probeVideoFile(filePath, this.options.ffprobePath, signal) });
+            files.set(resolved.slot, { index, path: filePath, isImage: false, facts: await probeVideoFile(filePath, this.options.ffprobePath, signal) });
             // 顺序拼接同一时刻只解码单路视频；各输入固定单线程解码可大幅压低多路 1080p H.264 参考帧池内存。
             inputArgs.push(["-threads", "1", "-i", filePath]);
           }
@@ -1025,6 +1028,7 @@ export class LocalRenderPort implements MediaExecutionPort {
     let subtitleBox: SubtitleSafeBox | undefined;
     let patchFilters: string[] = [];
     let cardFilters: string[] = [];
+    const trackedWarnings: string[] = [];
     const hasPatches = Boolean(parameters.visualPatches?.length);
     const hasCards = Boolean(parameters.dataCards?.length);
     try {
@@ -1037,6 +1041,140 @@ export class LocalRenderPort implements MediaExecutionPort {
           availableImageSlots,
           fps: parameters.fps,
         });
+        // 核验 sourceCrop 在绑定参考图上的真实像素尺寸，并为 trackRegion=true 的图片贴片预计算局部跟踪羽化叠层。
+        const trackedImageOverlays = new Map<number, PrecomputedTrackedImageOverlay | null>();
+        const runFrameBounds: Array<{ startFrame: number; endFrame: number }> = [];
+        let accFrames = 0;
+        for (const vr of videoRuns) {
+          runFrameBounds.push({ startFrame: accFrames, endFrame: accFrames + vr.frames });
+          accFrames += vr.frames;
+        }
+        for (const [patchIdx, patch] of parameters.visualPatches.entries()) {
+          if (patch.kind !== "image_patch") continue;
+          const refEntry = files.get(patch.inputSlot!);
+          if (!refEntry || !refEntry.isImage || !refEntry.imageFacts) {
+            throw new AgentError("INVALID_INPUT", `图片贴片槽位 ${patch.inputSlot} 不可用。`);
+          }
+          if (patch.sourceCrop) {
+            const cw = Math.round(patch.sourceCrop.width * refEntry.imageFacts.width);
+            const ch = Math.round(patch.sourceCrop.height * refEntry.imageFacts.height);
+            if (cw < MIN_PATCH_BOX_PX || ch < MIN_PATCH_BOX_PX) {
+              throw new AgentError(
+                "INVALID_INPUT",
+                `画面贴片 #${patchIdx + 1} 的参考图裁切区域（${cw}x${ch}px）过小，至少需 ${MIN_PATCH_BOX_PX}x${MIN_PATCH_BOX_PX}px。`,
+              );
+            }
+          }
+          if (!patch.trackRegion) continue;
+          if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
+
+          const patchStartFrame = frame(patch.startMs, parameters.fps);
+          const patchEndFrame = frame(patch.endMs, parameters.fps);
+          const activeFrames = patchEndFrame - patchStartFrame;
+          const firstKf = patch.keyframes[0]!;
+          const anchorOffset = Math.max(0, Math.min(activeFrames - 1, frame(firstKf.timeMs, parameters.fps) - patchStartFrame));
+
+          // 构造与主渲染完全同源的局部视频子滤镜链（仅覆盖与贴片区间重叠的 videoRuns），确保构图/镜像/重定时坐标零偏移。
+          const localInputArgs: string[] = [];
+          const slotToLocalIdx = new Map<number, number>();
+          const subFilters: string[] = [];
+          let firstCoveredStart = -1;
+          let selectedCount = 0;
+          for (let r = 0; r < videoRuns.length; r++) {
+            const bounds = runFrameBounds[r]!;
+            if (bounds.endFrame <= patchStartFrame || bounds.startFrame >= patchEndFrame) continue;
+            const vr = videoRuns[r]!;
+            if (firstCoveredStart < 0) firstCoveredStart = bounds.startFrame;
+            let localIdx = slotToLocalIdx.get(vr.inputSlot);
+            if (localIdx === undefined) {
+              const srcEntry = files.get(vr.inputSlot);
+              if (!srcEntry) throw new AgentError("INVALID_INPUT", "局部跟踪缺少对应的源画面输入。");
+              localIdx = slotToLocalIdx.size;
+              slotToLocalIdx.set(vr.inputSlot, localIdx);
+              if (vr.kind === "image") {
+                localInputArgs.push("-threads", "1", "-loop", "1", "-framerate", String(parameters.fps), "-i", srcEntry.path);
+              } else {
+                localInputArgs.push("-threads", "1", "-i", srcEntry.path);
+              }
+            }
+            const visualStart = vr.kind === "video" ? vr.startMs + vr.videoOffsetMs : 0;
+            const outLbl = `tv${selectedCount}`;
+            if (vr.kind === "video" && vr.timeAnchors && vr.subFrames) {
+              const retimedLbl = `tvr${selectedCount}`;
+              subFilters.push(buildRetimedSourceFilter(localIdx, retimedLbl, visualStart, vr.timeAnchors, vr.subFrames, parameters.fps));
+              subFilters.push(buildVisualNormalizeFilter(retimedLbl, outLbl, "", parameters, {
+                ...(vr.fitMode ? { fitMode: vr.fitMode } : {}),
+                ...(vr.framing ? { framing: vr.framing } : {}),
+                ...(vr.flipHorizontal ? { flipHorizontal: true } : {}),
+                frames: vr.frames,
+                durationMs: vr.durationMs,
+                preTimed: true,
+              }));
+            } else {
+              subFilters.push(cutVisualRange(localIdx, outLbl, visualStart, vr.durationMs, parameters, {
+                ...(vr.fitMode ? { fitMode: vr.fitMode } : {}),
+                ...(vr.kenBurns ? { kenBurns: vr.kenBurns } : {}),
+                ...(vr.framing ? { framing: vr.framing } : {}),
+                ...(vr.flipHorizontal ? { flipHorizontal: true } : {}),
+                frames: vr.frames,
+              }));
+            }
+            selectedCount++;
+          }
+          if (selectedCount === 0 || firstCoveredStart < 0) {
+            throw new AgentError("INVALID_INPUT", `画面贴片 #${patchIdx + 1} 未覆盖任何有效画面帧。`);
+          }
+          const trimStart = patchStartFrame - firstCoveredStart;
+          const trimEnd = trimStart + activeFrames;
+          const joinedInputs = Array.from({ length: selectedCount }, (_, k) => `[tv${k}]`).join("");
+          subFilters.push(
+            `${joinedInputs}concat=n=${selectedCount}:v=1:a=0,settb=1/${parameters.fps},setpts=N,trim=start_frame=${trimStart}:end_frame=${trimEnd},setpts=PTS-STARTPTS[track_src]`,
+          );
+
+          const prepared = await prepareTrackedImagePatchOverlay({
+            ffmpegPath: this.options.ffmpegPath ?? "ffmpeg",
+            videoInputArgs: localInputArgs,
+            videoFilterComplex: subFilters.join(";"),
+            frameWidth: parameters.width,
+            frameHeight: parameters.height,
+            fps: parameters.fps,
+            startFrame: patchStartFrame,
+            activeFrames,
+            anchorFrameOffset: anchorOffset,
+            referenceImagePath: refEntry.path,
+            referenceImageWidth: refEntry.imageFacts.width,
+            referenceImageHeight: refEntry.imageFacts.height,
+            ...(patch.sourceCrop ? { sourceCrop: patch.sourceCrop } : {}),
+            initialBox: {
+              cx: (firstKf.x + firstKf.width / 2) * parameters.width,
+              cy: (firstKf.y + firstKf.height / 2) * parameters.height,
+              width: firstKf.width * parameters.width,
+              height: firstKf.height * parameters.height,
+              rotationDeg: firstKf.rotationDeg ?? 0,
+            },
+            feather: patch.feather ?? 0.14,
+            opacity: patch.opacity ?? 1,
+            attemptDir,
+            patchIndex: patchIdx,
+            ...(signal ? { signal } : {}),
+          });
+
+          if (prepared.overlayFile) {
+            const overlayInputIdx = inputArgs.length;
+            inputArgs.push(["-threads", "1", "-i", prepared.overlayFile]);
+            trackedImageOverlays.set(patchIdx, {
+              inputIndex: overlayInputIdx,
+              roiX: prepared.roiX,
+              roiY: prepared.roiY,
+            });
+          } else {
+            trackedImageOverlays.set(patchIdx, null);
+            trackedWarnings.push(
+              `画面贴片 #${patchIdx + 1} 局部跟踪未达到还原置信门槛，已保守保留原画面：${prepared.trackResult.suppressedReason ?? "无有效跟踪帧。"}`,
+            );
+          }
+        }
+
         patchFilters = await buildVisualPatchOverlayFilters(
           "vconcat",
           parameters.visualPatches,
@@ -1060,6 +1198,7 @@ export class LocalRenderPort implements MediaExecutionPort {
               }
               return entry.index;
             },
+            ...(trackedImageOverlays.size > 0 ? { trackedImageOverlays } : {}),
           },
         );
       }
@@ -1225,7 +1364,10 @@ export class LocalRenderPort implements MediaExecutionPort {
     const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, "video/mp4", outputFacts.durationMs);
     this.db.transaction(() => recordAttemptOutput(this.db, this.clock(), input.attemptId,
       { blobId: blob.id, digest: blob.digest, exitKind: "completed", detail: serializeFinishingQcReceipt(qc) }))();
-    return this.succeeded(input.attemptId, blob.id, blob.digest, "video/mp4", qc.warnings.map(item => item.message));
+    return this.succeeded(input.attemptId, blob.id, blob.digest, "video/mp4", [
+      ...qc.warnings.map(item => item.message),
+      ...trackedWarnings,
+    ]);
   }
 
   // code_project：冻结工程逐文件恢复到本次 run+operation 的独立工作区执行；媒体输入按槽位落成

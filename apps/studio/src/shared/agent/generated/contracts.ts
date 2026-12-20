@@ -1956,6 +1956,7 @@ export interface ContractPayloads {
   VisualTimeAnchors: VisualTimeAnchors;
   NormalizedTrackKeyframe: NormalizedTrackKeyframe;
   VisualPatchFitMode: VisualPatchFitMode;
+  NormalizedCropBox: NormalizedCropBox;
   MixedConcatVisualPatch: MixedConcatVisualPatch;
   MixedConcatVisualPatches: MixedConcatVisualPatches;
   EditVisualPatch: EditVisualPatch;
@@ -3372,6 +3373,8 @@ export interface MixedConcatVisualPatch {
   fontWeight?: "regular" | "bold";
   fitMode?: VisualPatchFitMode;
   inputSlot?: number;
+  sourceCrop?: NormalizedCropBox;
+  trackRegion?: boolean;
   fontSize?: number;
   outlineColor?: HexColor;
   outlineWidth?: number;
@@ -3389,6 +3392,18 @@ export interface NormalizedTrackKeyframe {
   width: number;
   height: number;
   rotationDeg?: number;
+}
+/**
+ * 图片贴片的归一化源图裁切框（0–1 比例，x+width<=1 且 y+height<=1），用于只取已绑定参考图中的目标局部区域。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "NormalizedCropBox".
+ */
+export interface NormalizedCropBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 /**
  * 绑定提案摘要的网页会员报价。只有未标价的单次会员音乐可将报价和上限同时置空。
@@ -6078,6 +6093,8 @@ export interface EditVisualPatch {
   fontWeight?: "regular" | "bold";
   fitMode?: VisualPatchFitMode;
   source?: RevisionRef;
+  sourceCrop?: NormalizedCropBox;
+  trackRegion?: boolean;
   fontSize?: number;
   outlineColor?: HexColor;
   outlineWidth?: number;

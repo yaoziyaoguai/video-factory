@@ -5,6 +5,7 @@ import { deflateSync } from "node:zlib";
 import type {
   EditRange,
   MixedConcatVisualPatch,
+  NormalizedCropBox,
   NormalizedTrackKeyframe,
   SubtitleCue,
   VisualTimeAnchor,
@@ -305,6 +306,8 @@ export function validateVisualPatches(
         || patch.align !== undefined
         || patch.inputSlot !== undefined
         || patch.fitMode !== undefined
+        || patch.sourceCrop !== undefined
+        || patch.trackRegion !== undefined
       ) {
         throw new AgentError("INVALID_INPUT", `${label}为柔化遮罩（blur_mask），不接受文字或图片贴片专属字段。`);
       }
@@ -315,8 +318,14 @@ export function validateVisualPatches(
         throw new AgentError("INVALID_INPUT", `${label}羽化比例必须在 0 到 0.45 之间。`);
       }
     } else if (patch.kind === "text_patch") {
-      if (patch.blurStrength !== undefined || patch.inputSlot !== undefined || patch.fitMode !== undefined) {
-        throw new AgentError("INVALID_INPUT", `${label}为文字贴片（text_patch），不接受 blurStrength、inputSlot 或 fitMode（背景柔化请用 backdropBlur）。`);
+      if (
+        patch.blurStrength !== undefined
+        || patch.inputSlot !== undefined
+        || patch.fitMode !== undefined
+        || patch.sourceCrop !== undefined
+        || patch.trackRegion !== undefined
+      ) {
+        throw new AgentError("INVALID_INPUT", `${label}为文字贴片（text_patch），不接受 blurStrength、inputSlot、fitMode、sourceCrop 或 trackRegion（背景柔化请用 backdropBlur）。`);
       }
       if (typeof patch.text !== "string") {
         throw new AgentError("INVALID_INPUT", `${label}为文字贴片，必须提供 text。`);
@@ -379,6 +388,22 @@ export function validateVisualPatches(
       }
       if (patch.feather !== undefined && (!Number.isFinite(patch.feather) || patch.feather < 0 || patch.feather > 0.45)) {
         throw new AgentError("INVALID_INPUT", `${label}羽化比例必须在 0 到 0.45 之间。`);
+      }
+      if (patch.sourceCrop !== undefined) {
+        const sc: NormalizedCropBox = patch.sourceCrop;
+        const ok = [sc.x, sc.y, sc.width, sc.height].every(Number.isFinite)
+          && sc.x >= 0
+          && sc.y >= 0
+          && sc.width > 0
+          && sc.height > 0
+          && sc.x + sc.width <= 1 + 1e-6
+          && sc.y + sc.height <= 1 + 1e-6;
+        if (!ok) {
+          throw new AgentError("INVALID_INPUT", `${label}源图裁切框 sourceCrop 归一化坐标越界（须满足 0<=x,y、width,height>0 且 x+width<=1, y+height<=1）。`);
+        }
+      }
+      if (patch.trackRegion !== undefined && typeof patch.trackRegion !== "boolean") {
+        throw new AgentError("INVALID_INPUT", `${label}局部跟踪开关 trackRegion 必须为布尔值。`);
       }
     } else {
       throw new AgentError("INVALID_INPUT", `${label}类型不受支持。`);
@@ -576,18 +601,25 @@ function featherAlpha(x: number, y: number, w: number, h: number, feather: numbe
 }
 
 /** 写入 8-bit 灰度柔化遮罩 PNG（白色区域代表被模糊/遮挡权重，外缘平滑过渡至 0）。 */
-async function writeFeatheredMaskPng(filePath: string, feather: number, opacity: number): Promise<void> {
-  const size = 128;
-  const raw = Buffer.alloc(size * (size + 1));
-  for (let y = 0; y < size; y++) {
-    const rowOff = y * (size + 1);
+async function writeFeatheredMaskPng(
+  filePath: string,
+  feather: number,
+  opacity: number,
+  width = 128,
+  height = 128,
+): Promise<void> {
+  const w = Math.max(2, Math.round(width));
+  const h = Math.max(2, Math.round(height));
+  const raw = Buffer.alloc(h * (w + 1));
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * (w + 1);
     raw[rowOff] = 0; // filter None
-    for (let x = 0; x < size; x++) {
-      const a = featherAlpha(x, y, size, size, feather) * opacity;
+    for (let x = 0; x < w; x++) {
+      const a = featherAlpha(x, y, w, h, feather) * opacity;
       raw[rowOff + 1 + x] = Math.max(0, Math.min(255, Math.round(a * 255)));
     }
   }
-  await writeFile(filePath, encodePng(size, size, 0, raw));
+  await writeFile(filePath, encodePng(w, h, 0, raw));
 }
 
 function parseHexRgb(hex: string): [number, number, number] {
@@ -650,6 +682,12 @@ function evenCeil(value: number, minVal = 4): number {
   return n % 2 === 0 ? n : n + 1;
 }
 
+export interface PrecomputedTrackedImageOverlay {
+  inputIndex: number;
+  roiX: number;
+  roiY: number;
+}
+
 export interface VisualPatchRenderContext {
   width: number;
   height: number;
@@ -661,11 +699,15 @@ export interface VisualPatchRenderContext {
   addImageInput: (filePath: string) => number;
   /** 按槽位解析已绑定的会话图片输入索引。 */
   imageSlotToInputIndex: (inputSlot: number) => number;
+  /** 可选：已由本地跟踪器生成好的 trackRegion 逐帧局部羽化叠层（null 表示低置信度/全程遮挡保守跳过）。 */
+  trackedImageOverlays?: ReadonlyMap<number, PrecomputedTrackedImageOverlay | null>;
 }
 
 /**
  * 准备贴片辅助素材并构建在 concat 之后、dataCards/subtitles 之前执行的 FFmpeg 滤镜链。
  * 所有用户文字严格走 textfile + expansion=none，禁止任何滤镜表达式注入。
+ * 性能约束：局部 ROI 模糊、单帧静态贴片预转 yuva420p + eof_action=repeat（避免全长 loop 与重复 swscale），
+ * 动态贴片仅在生效帧区间生成局部遮罩/缩放，保持与旧渲染画质帧级一致。
  */
 export async function buildVisualPatchOverlayFilters(
   baseLabel: string,
@@ -678,7 +720,6 @@ export async function buildVisualPatchOverlayFilters(
   // 主视频流保持 yuv420p（3.1MB/帧）而非整片强转 rgba（8.3MB/帧），显著降低长片贴片内存与带宽开销。
   let current = `${baseLabel}_vp_in`;
   filters.push(`[${baseLabel}]format=yuv420p[${current}]`);
-  const durSec = (ctx.totalDurationMs / 1000).toFixed(4);
 
   for (const [index, patch] of patches.entries()) {
     // 严格复用 cutClock 帧序号边界（between(n, startFrame, endFrame - 1)），消除非整帧毫秒切点下的首尾 1 帧漏字或叠字错帧。
@@ -687,6 +728,8 @@ export async function buildVisualPatchOverlayFilters(
     if (endFrame <= startFrame) {
       throw new AgentError("INVALID_INPUT", `画面贴片 #${index + 1}（${patch.startMs}–${patch.endMs}ms）在 ${ctx.fps}fps 下不足 1 帧。`);
     }
+    const activeFrames = endFrame - startFrame;
+    const activeDurSec = (activeFrames / ctx.fps).toFixed(4);
     const enableExpr = `between(n,${startFrame},${endFrame - 1})`;
 
     const cxPoints = patch.keyframes.map(kf => ({ timeSec: kf.timeMs / 1000, value: (kf.x + kf.width / 2) * ctx.width }));
@@ -699,6 +742,8 @@ export async function buildVisualPatchOverlayFilters(
     const cyExpr = buildPiecewiseTrackExpr(cyPoints);
     const wExpr = buildPiecewiseTrackExpr(wPoints);
     const hExpr = buildPiecewiseTrackExpr(hPoints);
+    const hasMotion = cxPoints.some(p => Math.abs(p.value - cxPoints[0]!.value) > 0.5)
+      || cyPoints.some(p => Math.abs(p.value - cyPoints[0]!.value) > 0.5);
     const hasVariableSize = wPoints.some(p => Math.abs(p.value - wPoints[0]!.value) > 0.5)
       || hPoints.some(p => Math.abs(p.value - hPoints[0]!.value) > 0.5);
     const hasRotation = rotPoints.some(p => Math.abs(p.value) > 1e-4);
@@ -715,38 +760,110 @@ export async function buildVisualPatchOverlayFilters(
     const feather = patch.feather ?? (patch.kind === "blur_mask" ? 0.18 : patch.kind === "text_patch" ? 0.14 : 0.12);
 
     // 1. 柔化遮罩（blur_mask 主体，或 text_patch / image_patch 可选的 backdropBlur 背景去字遮罩）。
+    // 仅裁取含 3*sigma 边界缓冲的局部 ROI 执行 gblur 与遮罩合成，彻底消除全屏 1080p 模糊与非生效帧全长遮罩计算。
     if (blurSigma > 0) {
-      const maskFile = path.join(ctx.attemptDir, `vpatch-mask-${index}.png`);
-      const maskOpacity = patch.kind === "blur_mask" ? patchOpacity : 1;
-      await writeFeatheredMaskPng(maskFile, feather, maskOpacity);
-      const maskIdx = ctx.addImageInput(maskFile);
-
       const baseSplit = `vp_${index}_bbase`;
       const blurSrc = `vp_${index}_bsrc`;
       const blurred = `vp_${index}_blur`;
-      const acanvas = `vp_${index}_acanvas`;
-      const rmask = `vp_${index}_rmask`;
-      const amask = `vp_${index}_amask`;
-      const bmasked = `vp_${index}_bmasked`;
       const afterBlur = `vp_${index}_afterblur`;
+      const maskOpacity = patch.kind === "blur_mask" ? patchOpacity : 1;
+      // yuv420p 色度平面为 2x2 下采样，gblur 的 sigma 在色度平面等效 2 倍亮度半径，取 6*sigma 消除边缘截断误差且 ROI 仍远小于整帧。
+      const blurPad = evenCeil(Math.ceil(blurSigma * 6), 4);
 
-      const preLoopScale = !hasVariableSize ? `,scale=${constW}:${constH}` : "";
-      const postLoopScale = hasVariableSize
-        ? `,scale=w='max(4,trunc((${wExpr})/2)*2)':h='max(4,trunc((${hExpr})/2)*2)':eval=frame`
-        : "";
-      const rotateMask = hasRotation
-        ? `,rotate=a='${rotExpr}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=black@0`
-        : "";
+      if (!hasMotion && !hasVariableSize && !hasRotation) {
+        // 静态无旋转遮罩：仅在局部 ROI 做 gblur；起点按 yuv420p 2px 对齐并与旧 overlay 保持相同 constW×constH 覆盖尺寸（避免下/右边缘多拓或收缩）。
+        const rawX = Math.trunc(cxPoints[0]!.value - constW / 2);
+        const rawY = Math.trunc(cyPoints[0]!.value - constH / 2);
+        const alignedX = Math.floor(rawX / 2) * 2;
+        const alignedY = Math.floor(rawY / 2) * 2;
+        const bx0 = Math.max(0, Math.min(ctx.width - 2, alignedX));
+        const by0 = Math.max(0, Math.min(ctx.height - 2, alignedY));
+        const bx1 = Math.max(bx0 + 2, Math.min(ctx.width, alignedX + constW));
+        const by1 = Math.max(by0 + 2, Math.min(ctx.height, alignedY + constH));
+        const bw = bx1 - bx0;
+        const bh = by1 - by0;
+        const rx = Math.max(0, Math.floor((bx0 - blurPad) / 2) * 2);
+        const ry = Math.max(0, Math.floor((by0 - blurPad) / 2) * 2);
+        const rx2 = Math.min(ctx.width, evenCeil(bx1 + blurPad, 2));
+        const ry2 = Math.min(ctx.height, evenCeil(by1 + blurPad, 2));
+        const rw = Math.max(2, rx2 - rx);
+        const rh = Math.max(2, ry2 - ry);
+        const ox = bx0 - rx;
+        const oy = by0 - ry;
 
-      // 仅在贴片生效帧区间执行 gblur 与遮罩合成，非生效区间零高斯模糊计算；单通道 gray 遮罩画布避免 4 倍 RGBA 帧缓冲。
-      filters.push(`[${current}]split=2[${baseSplit}][${blurSrc}]`);
-      filters.push(`[${blurSrc}]gblur=sigma=${blurSigma.toFixed(2)}:enable='${enableExpr}',format=yuv420p[${blurred}]`);
-      filters.push(`color=c=black:s=${ctx.width}x${ctx.height}:r=${ctx.fps}:d=${durSec},settb=1/${ctx.fps},setpts=N,trim=end_frame=${ctx.totalFrames},format=gray[${acanvas}]`);
-      filters.push(`[${maskIdx}:v]trim=end_frame=1,format=rgba${preLoopScale},loop=-1:1:0,settb=1/${ctx.fps},setpts=N,trim=end_frame=${ctx.totalFrames}${postLoopScale}${rotateMask}[${rmask}]`);
-      filters.push(`[${acanvas}][${rmask}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':shortest=1:enable='${enableExpr}',format=gray[${amask}]`);
-      filters.push(`[${blurred}][${amask}]alphamerge[${bmasked}]`);
-      filters.push(`[${baseSplit}][${bmasked}]overlay=0:0:shortest=1:enable='${enableExpr}'[${afterBlur}]`);
-      current = afterBlur;
+        filters.push(`[${current}]split=2[${baseSplit}][${blurSrc}]`);
+        filters.push(
+          `[${blurSrc}]crop=${rw}:${rh}:${rx}:${ry},gblur=sigma=${blurSigma.toFixed(2)}:enable='${enableExpr}',crop=${bw}:${bh}:${ox}:${oy},format=yuv420p[${blurred}]`,
+        );
+        if (feather <= 1e-4 && maskOpacity >= 1 - 1e-4) {
+          filters.push(
+            `[${baseSplit}][${blurred}]overlay=x=${bx0}:y=${by0}:eval=init:shortest=1:enable='${enableExpr}'[${afterBlur}]`,
+          );
+        } else {
+          const maskFile = path.join(ctx.attemptDir, `vpatch-mask-${index}.png`);
+          await writeFeatheredMaskPng(maskFile, feather, maskOpacity, bw, bh);
+          const maskIdx = ctx.addImageInput(maskFile);
+          const amask = `vp_${index}_amask`;
+          const bmasked = `vp_${index}_bmasked`;
+          filters.push(`[${maskIdx}:v]trim=end_frame=1,format=gray[${amask}]`);
+          filters.push(`[${blurred}][${amask}]alphamerge=eof_action=repeat:enable='${enableExpr}'[${bmasked}]`);
+          filters.push(
+            `[${baseSplit}][${bmasked}]overlay=x=${bx0}:y=${by0}:eval=init:shortest=1:enable='${enableExpr}'[${afterBlur}]`,
+          );
+        }
+        current = afterBlur;
+      } else {
+        // 移动/缩放/旋转遮罩：只裁取全部关键帧包络的联合局部 ROI（含 3*sigma 边界），并仅在生效帧区间生成局部 gray 遮罩。
+        let minBoxX = ctx.width;
+        let minBoxY = ctx.height;
+        let maxBoxX = 0;
+        let maxBoxY = 0;
+        for (let i = 0; i < cxPoints.length; i++) {
+          const cx = cxPoints[i]!.value;
+          const cy = cyPoints[i]!.value;
+          const halfW = hasRotation ? Math.hypot(wPoints[i]!.value, hPoints[i]!.value) / 2 : wPoints[i]!.value / 2;
+          const halfH = hasRotation ? Math.hypot(wPoints[i]!.value, hPoints[i]!.value) / 2 : hPoints[i]!.value / 2;
+          minBoxX = Math.min(minBoxX, cx - halfW);
+          minBoxY = Math.min(minBoxY, cy - halfH);
+          maxBoxX = Math.max(maxBoxX, cx + halfW);
+          maxBoxY = Math.max(maxBoxY, cy + halfH);
+        }
+        const rx = Math.max(0, Math.floor((minBoxX - blurPad) / 2) * 2);
+        const ry = Math.max(0, Math.floor((minBoxY - blurPad) / 2) * 2);
+        const rx2 = Math.min(ctx.width, evenCeil(maxBoxX + blurPad, 2));
+        const ry2 = Math.min(ctx.height, evenCeil(maxBoxY + blurPad, 2));
+        const rw = Math.max(4, rx2 - rx);
+        const rh = Math.max(4, ry2 - ry);
+
+        const localCxExpr = buildPiecewiseTrackExpr(cxPoints.map(p => ({ timeSec: p.timeSec, value: p.value - rx })));
+        const localCyExpr = buildPiecewiseTrackExpr(cyPoints.map(p => ({ timeSec: p.timeSec, value: p.value - ry })));
+
+        const maskFile = path.join(ctx.attemptDir, `vpatch-mask-${index}.png`);
+        await writeFeatheredMaskPng(maskFile, feather, maskOpacity);
+        const maskIdx = ctx.addImageInput(maskFile);
+
+        const acanvas = `vp_${index}_acanvas`;
+        const rmask = `vp_${index}_rmask`;
+        const amask = `vp_${index}_amask`;
+        const bmasked = `vp_${index}_bmasked`;
+
+        const preLoopScale = !hasVariableSize ? `,scale=${constW}:${constH}` : "";
+        const postLoopScale = hasVariableSize
+          ? `,scale=w='max(4,trunc((${wExpr})/2)*2)':h='max(4,trunc((${hExpr})/2)*2)':eval=frame`
+          : "";
+        const rotateMask = hasRotation
+          ? `,rotate=a='${rotExpr}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=black@0`
+          : "";
+
+        filters.push(`[${current}]split=2[${baseSplit}][${blurSrc}]`);
+        filters.push(`[${blurSrc}]crop=${rw}:${rh}:${rx}:${ry},gblur=sigma=${blurSigma.toFixed(2)}:enable='${enableExpr}',format=yuv420p[${blurred}]`);
+        filters.push(`color=c=black:s=${rw}x${rh}:r=${ctx.fps}:d=${activeDurSec},settb=1/${ctx.fps},trim=end_frame=${activeFrames},setpts=N+${startFrame},format=gray[${acanvas}]`);
+        filters.push(`[${maskIdx}:v]trim=end_frame=1,format=rgba${preLoopScale},loop=-1:1:0,settb=1/${ctx.fps},trim=end_frame=${activeFrames},setpts=N+${startFrame}${postLoopScale}${rotateMask}[${rmask}]`);
+        filters.push(`[${acanvas}][${rmask}]overlay=x='(${localCxExpr})-overlay_w/2':y='(${localCyExpr})-overlay_h/2':shortest=1,format=gray[${amask}]`);
+        filters.push(`[${blurred}][${amask}]alphamerge=eof_action=pass:enable='${enableExpr}'[${bmasked}]`);
+        filters.push(`[${baseSplit}][${bmasked}]overlay=x=${rx}:y=${ry}:eval=init:eof_action=pass:enable='${enableExpr}'[${afterBlur}]`);
+        current = afterBlur;
+      }
     }
 
     // 2. 安全文字贴片或已绑定图片贴片。
@@ -790,23 +907,60 @@ export async function buildVisualPatchOverlayFilters(
         : "";
       const opacityStage = patchOpacity < 1 ? `,colorchannelmixer=aa=${patchOpacity.toFixed(4)}` : "";
       const preLoopScale = !hasVariableSize && renderScale > 1 ? `,scale=${constW}:${constH}` : "";
-      const postLoopScale = hasVariableSize
-        ? `,scale=w='max(4,trunc((${wExpr})/2)*2)':h='max(4,trunc((${hExpr})/2)*2)':eval=frame`
-        : "";
-      const rotateStage = hasRotation
-        ? `,rotate=a='${rotExpr}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=black@0`
-        : "";
       const tpatch = `vp_${index}_txt`;
       const afterText = `vp_${index}_aftertxt`;
-      filters.push(
-        `[${plateIdx}:v]trim=end_frame=1,format=rgba,drawtext=fontfile='${escapeFfmpegOptionPath(fontFile)}':textfile='${escapeFfmpegOptionPath(textFile)}':expansion=none:fontsize=${fontSize}:fontcolor=${textColor}${outlineOpts}${shadowOpts}:x=${alignX}:y=(h-text_h)/2${opacityStage}${preLoopScale},loop=-1:1:0,settb=1/${ctx.fps},setpts=N,trim=end_frame=${ctx.totalFrames}${postLoopScale}${rotateStage}[${tpatch}]`,
-      );
-      filters.push(
-        `[${current}][${tpatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':shortest=1:enable='${enableExpr}'[${afterText}]`,
-      );
+
+      if (!hasVariableSize && !hasRotation) {
+        // 固定尺寸无旋转文字贴片：单帧绘制并一次性预转 yuva420p，直接 eof_action=repeat 叠加（零全长 loop 与重复 swscale）。
+        filters.push(
+          `[${plateIdx}:v]trim=end_frame=1,format=rgba,drawtext=fontfile='${escapeFfmpegOptionPath(fontFile)}':textfile='${escapeFfmpegOptionPath(textFile)}':expansion=none:fontsize=${fontSize}:fontcolor=${textColor}${outlineOpts}${shadowOpts}:x=${alignX}:y=(h-text_h)/2${opacityStage}${preLoopScale},format=yuva420p[${tpatch}]`,
+        );
+        if (!hasMotion) {
+          const xInt = Math.trunc(cxPoints[0]!.value - constW / 2);
+          const yInt = Math.trunc(cyPoints[0]!.value - constH / 2);
+          filters.push(
+            `[${current}][${tpatch}]overlay=x=${xInt}:y=${yInt}:eval=init:eof_action=repeat:enable='${enableExpr}'[${afterText}]`,
+          );
+        } else {
+          filters.push(
+            `[${current}][${tpatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':eof_action=repeat:enable='${enableExpr}'[${afterText}]`,
+          );
+        }
+      } else {
+        const postLoopScale = hasVariableSize
+          ? `,scale=w='max(4,trunc((${wExpr})/2)*2)':h='max(4,trunc((${hExpr})/2)*2)':eval=frame`
+          : "";
+        const rotateStage = hasRotation
+          ? `,rotate=a='${rotExpr}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=black@0`
+          : "";
+        filters.push(
+          `[${plateIdx}:v]trim=end_frame=1,format=rgba,drawtext=fontfile='${escapeFfmpegOptionPath(fontFile)}':textfile='${escapeFfmpegOptionPath(textFile)}':expansion=none:fontsize=${fontSize}:fontcolor=${textColor}${outlineOpts}${shadowOpts}:x=${alignX}:y=(h-text_h)/2${opacityStage}${preLoopScale},loop=-1:1:0,settb=1/${ctx.fps},trim=end_frame=${activeFrames},setpts=N+${startFrame}${postLoopScale}${rotateStage},format=yuva420p[${tpatch}]`,
+        );
+        filters.push(
+          `[${current}][${tpatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':eof_action=pass:enable='${enableExpr}'[${afterText}]`,
+        );
+      }
       current = afterText;
     } else if (patch.kind === "image_patch") {
+      // 若由 local-render 已完成 trackRegion 局部跟踪渲染，直接叠加 ROI 逐帧羽化叠层（低置信度为 null 则保守跳过不误贴）。
+      if (patch.trackRegion && ctx.trackedImageOverlays?.has(index)) {
+        const tracked = ctx.trackedImageOverlays.get(index);
+        if (tracked) {
+          const tstream = `vp_${index}_trk`;
+          const afterImg = `vp_${index}_afterimg`;
+          filters.push(`[${tracked.inputIndex}:v]settb=1/${ctx.fps},setpts=N+${startFrame},format=yuva420p[${tstream}]`);
+          filters.push(
+            `[${current}][${tstream}]overlay=x=${tracked.roiX}:y=${tracked.roiY}:eval=init:eof_action=pass:enable='${enableExpr}'[${afterImg}]`,
+          );
+          current = afterImg;
+        }
+        continue;
+      }
+
       const imgIdx = ctx.imageSlotToInputIndex(patch.inputSlot!);
+      const sourceCropStage = patch.sourceCrop
+        ? `crop=w='max(2,round(iw*${patch.sourceCrop.width.toFixed(6)}))':h='max(2,round(ih*${patch.sourceCrop.height.toFixed(6)}))':x='min(iw-2,round(iw*${patch.sourceCrop.x.toFixed(6)}))':y='min(ih-2,round(ih*${patch.sourceCrop.y.toFixed(6)}))',`
+        : "";
       const fitMode = patch.fitMode ?? "contain";
       const fitStage = fitMode === "cover"
         ? `scale=${maxW}:${maxH}:force_original_aspect_ratio=increase,crop=${maxW}:${maxH}`
@@ -814,20 +968,51 @@ export async function buildVisualPatchOverlayFilters(
           ? `scale=${maxW}:${maxH}`
           : `scale=${maxW}:${maxH}:force_original_aspect_ratio=decrease,pad=${maxW}:${maxH}:(ow-iw)/2:(oh-ih)/2:color=black@0`;
       const opacityStage = patchOpacity < 1 ? `,colorchannelmixer=aa=${patchOpacity.toFixed(4)}` : "";
-      const scaleStage = hasVariableSize
-        ? `,scale=w='max(4,trunc((${wExpr})/2)*2)':h='max(4,trunc((${hExpr})/2)*2)':eval=frame`
-        : "";
-      const rotateStage = hasRotation
-        ? `,rotate=a='${rotExpr}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=black@0`
-        : "";
       const ipatch = `vp_${index}_img`;
       const afterImg = `vp_${index}_afterimg`;
-      filters.push(
-        `[${imgIdx}:v]trim=end_frame=1,format=rgba,${fitStage}${opacityStage},loop=-1:1:0,settb=1/${ctx.fps},setpts=N,trim=end_frame=${ctx.totalFrames}${scaleStage}${rotateStage}[${ipatch}]`,
-      );
-      filters.push(
-        `[${current}][${ipatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':shortest=1:enable='${enableExpr}'[${afterImg}]`,
-      );
+
+      // 保持旧 image_patch 默认硬边行为不变；仅当调用方显式指定 feather > 0 时应用边缘羽化遮罩。
+      const explicitImgFeather = patch.feather !== undefined && patch.feather > 1e-4 ? patch.feather : 0;
+      let preparedImgLabel = `vp_${index}_imgraw`;
+      if (explicitImgFeather > 0) {
+        const maskFile = path.join(ctx.attemptDir, `vpatch-imgmask-${index}.png`);
+        await writeFeatheredMaskPng(maskFile, explicitImgFeather, patchOpacity, maxW, maxH);
+        const maskIdx = ctx.addImageInput(maskFile);
+        const imask = `vp_${index}_imask`;
+        filters.push(`[${imgIdx}:v]trim=end_frame=1,format=rgba,${sourceCropStage}${fitStage}[${preparedImgLabel}_rgb]`);
+        filters.push(`[${maskIdx}:v]trim=end_frame=1,format=gray[${imask}]`);
+        filters.push(`[${preparedImgLabel}_rgb][${imask}]alphamerge=eof_action=repeat[${preparedImgLabel}]`);
+      } else {
+        filters.push(`[${imgIdx}:v]trim=end_frame=1,format=rgba,${sourceCropStage}${fitStage}${opacityStage}[${preparedImgLabel}]`);
+      }
+
+      if (!hasVariableSize && !hasRotation) {
+        filters.push(`[${preparedImgLabel}]format=yuva420p[${ipatch}]`);
+        if (!hasMotion) {
+          const xInt = Math.trunc(cxPoints[0]!.value - constW / 2);
+          const yInt = Math.trunc(cyPoints[0]!.value - constH / 2);
+          filters.push(
+            `[${current}][${ipatch}]overlay=x=${xInt}:y=${yInt}:eval=init:eof_action=repeat:enable='${enableExpr}'[${afterImg}]`,
+          );
+        } else {
+          filters.push(
+            `[${current}][${ipatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':eof_action=repeat:enable='${enableExpr}'[${afterImg}]`,
+          );
+        }
+      } else {
+        const scaleStage = hasVariableSize
+          ? `,scale=w='max(4,trunc((${wExpr})/2)*2)':h='max(4,trunc((${hExpr})/2)*2)':eval=frame`
+          : "";
+        const rotateStage = hasRotation
+          ? `,rotate=a='${rotExpr}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=black@0`
+          : "";
+        filters.push(
+          `[${preparedImgLabel}]loop=-1:1:0,settb=1/${ctx.fps},trim=end_frame=${activeFrames},setpts=N+${startFrame}${scaleStage}${rotateStage},format=yuva420p[${ipatch}]`,
+        );
+        filters.push(
+          `[${current}][${ipatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':eof_action=pass:enable='${enableExpr}'[${afterImg}]`,
+        );
+      }
       current = afterImg;
     }
   }
