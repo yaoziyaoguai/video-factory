@@ -119,7 +119,7 @@ export interface FullFilmDelegationMatch {
   reason: string;
 }
 
-function splitInstructionAndEmbeddedScript(text: string): { instruction: string; embeddedScript: string } {
+export function splitInstructionAndEmbeddedScript(text: string): { instruction: string; embeddedScript: string } {
   const normalized = text.normalize("NFKC").replace(/\r\n?/g, "\n");
   const embeddedChunks: string[] = [];
   const withoutFences = normalized.replace(/```[\s\S]*?```/g, match => {
@@ -152,7 +152,7 @@ function splitInstructionAndEmbeddedScript(text: string): { instruction: string;
   };
 }
 
-function stripQuoted(text: string): string {
+export function stripQuoted(text: string): string {
   return text.normalize("NFKC").trim().replace(QUOTED_SPAN, " ").replace(/\s+/g, " ").trim();
 }
 
@@ -161,7 +161,7 @@ function stripQuoted(text: string): string {
  * 若通篇只是回忆历史（或“本次”出现在历史标记之前，不是历史转折），返回空串以 fail-closed 拦截。
  * 使用等长占位屏蔽素材时间定语与“在……之前”事件状语，保证索引对齐且原句完整留给后续所有护栏校验。
  */
-function isolateCurrentTurnClause(cleaned: string): { current: string; hadHistoryWithoutCurrent: boolean } {
+export function isolateCurrentTurnClause(cleaned: string): { current: string; hadHistoryWithoutCurrent: boolean } {
   const maskLen = (match: string) => "口".repeat(match.length);
   const maskedForHistory = cleaned
     .replace(ZH_HISTORY_ASSET_REF, maskLen)
@@ -234,7 +234,7 @@ export function extractTargetDurationSeconds(text: string): number | null {
   return null;
 }
 
-function extractEmbeddedScriptTailFlowText(embeddedScript: string): string {
+export function extractEmbeddedScriptTailFlowText(embeddedScript: string): string {
   // 仅提取讲稿代码围栏之外、标题行之后的末尾独立流程句（末尾短行或最后一句），复用现有停止/延后保护且不误伤正文叙述。
   const lines = embeddedScript
     .replace(/```[\s\S]*?```/g, "\n")

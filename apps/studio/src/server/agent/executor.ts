@@ -28,18 +28,30 @@ import { isSubtitleGoalSequenceEligible } from "./subtitle-delivery-finish.js";
 import { CREATIVE_TOOL_NAMES, type CreativeSkill, type CreativeToolContext } from "./creative-runner.js";
 import { confirmationWorkQuery, readTurnDirectorContext, readTurnEnvelope, referencedTurnProposals } from "./turn-context.js";
 import {
+  assertContinuationToolAllowed,
   CONTINUATION_ACTIVE_TOOLS,
+  QC_CONTINUATION_ACTIVE_TOOLS,
   finishContinuationTurn,
   getContinuationForRequest,
+  isDeliveryQcContinuation,
   listActiveContinuationsForConversation,
   markInterruptedContinuation,
   readContinuationAllowedAssets,
   recheckContinuationsAfterRequestTerminal,
+  recordContinuationQcPatchAttempt,
   requireLiveContinuation,
+  resolveContinuationQcFrameAuth,
   resolveContinuationSpeechSubtitleTarget,
   startContinuationTurn,
   toActiveContinuationContext,
+  type ContinuationDelegationPayload,
 } from "./director/continuation.js";
+import { runLocalMediaReview, type ReviewMediaInput } from "./director/media-review.js";
+import { operationsFor } from "./production-store.js";
+import { extractTimelineSegmentsFromRenderOp, validateQcPatchRequest } from "./qc/delivery-qc.js";
+import { inspectAuthorizedQcArtifactAndRecord } from "./qc/frame-inspection.js";
+import type { OperationSpec } from "../../shared/agent/generated/contracts.js";
+import type { RequestContext } from "../../shared/agent/ports.js";
 import { digestOf, type AgentClock } from "./util.js";
 import { recommendCrossProviderTextModel, recommendRateLimitFallbackTextModel } from "./chat-model-selection.js";
 import {
@@ -200,6 +212,7 @@ const PURE_READ_TOOL_NAMES = new Set<string>([
   "list_library_assets",
   "search_materials",
   "review_media",
+  "inspect_shot_candidates",
 ]);
 
 const NATIVE_CREATIVE_TOOL_NAMES = new Set<string>(CREATIVE_TOOL_NAMES);
@@ -440,7 +453,7 @@ const TOOL_NAMES = [
   "read_proposal", "read_run", "list_production", "list_library_assets", "import_library_asset",
   "search_materials", "read_material_batch", "read_trends", "import_material", "dub_free", "create_subtitles",
   "subtitle_from_upload", "compose_subtitled_audio",
-  "start_work", "read_work", "confirm_review", "record_work_feedback", "update_work_memory", "capture_video_frame", "review_media", "read_skill_file",
+  "start_work", "read_work", "confirm_review", "record_work_feedback", "update_work_memory", "capture_video_frame", "review_media", "inspect_shot_candidates", "read_skill_file",
 ] as const;
 
 const TOOL_PROGRESS_LABELS: Record<string, string> = {
@@ -450,7 +463,7 @@ const TOOL_PROGRESS_LABELS: Record<string, string> = {
   read_run: "检查制作进展", list_production: "检查制作记录", list_library_assets: "查找作品库素材", import_library_asset: "本地复用作品库素材", read_proposal: "核对制作提案",
   dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕", subtitle_from_upload: "识别音轨并生成字幕", compose_subtitled_audio: "导入素材并合成成片",
   start_work: "准备作品", read_work: "核对作品版本",
-  confirm_review: "记录认可", record_work_feedback: "记录修改意见", update_work_memory: "更新作品创作记忆", capture_video_frame: "截取视频静态帧", review_media: "本机核对画面和声音", read_skill_file: "读取创作方法",
+  confirm_review: "记录认可", record_work_feedback: "记录修改意见", update_work_memory: "更新作品创作记忆", capture_video_frame: "截取视频静态帧", review_media: "本机核对画面和声音", inspect_shot_candidates: "实测选镜与核对关键帧", read_skill_file: "读取创作方法",
   read: "读取创作文件", write: "编写创作文件", edit: "修改创作文件", bash: "执行创作步骤",
 };
 
@@ -522,6 +535,7 @@ export class ConversationRunner {
     session: AgentSession,
     isContinuation: boolean,
     shortcut: SubtitleShortcutResolution | null = null,
+    isDeliveryQc = false,
   ): void {
     const baseline = (this.normalActiveToolNames ?? session.getActiveToolNames())
       .filter(name => !SHORTCUT_ONLY_TOOL_NAMES.has(name));
@@ -530,7 +544,9 @@ export class ConversationRunner {
 
     let target: readonly string[] = baseline;
     if (isContinuation) {
-      target = CONTINUATION_ACTIVE_TOOLS.filter(name => baseline.includes(name));
+      // 普通续剪严格保留原 6 工具白名单；仅交付前 QC 阶段额外开放本机 review_media。
+      const allowed = isDeliveryQc ? QC_CONTINUATION_ACTIVE_TOOLS : CONTINUATION_ACTIVE_TOOLS;
+      target = allowed.filter(name => baseline.includes(name));
     } else if (shortcut) {
       const registered = new Set(session.getAllTools().map(tool => tool.name));
       const required = SUBTITLE_SHORTCUT_TOOLS[shortcut.kind];
@@ -682,7 +698,105 @@ export class ConversationRunner {
               }
             }
           }
-          const result = await tool.execute(...args);
+          // 交付前 QC 阶段受控桥接（绝不放宽普通续剪或普通对话）：
+          // 1) read_artifact：走单一 helper inspectAuthorizedQcArtifactAndRecord，仅放行确切成片/参考图并按实际图片回执登记 inspectedTimesMs；
+          // 2) review_media：以真实源用户消息为权限依据执行本机审片诊断；
+          // 3) edit_video(patch)：在落入 pi-tools 前硬校验目标运行、原声保护、手工锁点、已认可字幕与同因重复补丁。
+          const activeQcCont = kind === "business" && this.holder.current?.continuation && isDeliveryQcContinuation(this.holder.current.continuation)
+            ? getContinuationForRequest(this.options.db, current.requestId)
+            : undefined;
+          let pendingQcPatchFingerprint: string | null = null;
+          let result: Awaited<ReturnType<ToolDefinition["execute"]>>;
+          if (activeQcCont && tool.name === "read_artifact" && this.options.blobs) {
+            const readArgs = (args[1] ?? {}) as { artifactId?: string; revisionId?: string; frameTimesMs?: number[] };
+            const sig = args[2] instanceof AbortSignal ? args[2] : undefined;
+            const qcFrame = readArgs.artifactId && readArgs.revisionId
+              ? await inspectAuthorizedQcArtifactAndRecord({
+                  db: this.options.db,
+                  blobs: this.options.blobs,
+                  clock: this.options.clock,
+                  requestId: current.requestId,
+                  artifactId: readArgs.artifactId,
+                  revisionId: readArgs.revisionId,
+                  ...(Array.isArray(readArgs.frameTimesMs) ? { frameTimesMs: readArgs.frameTimesMs } : {}),
+                  ...(sig ? { signal: sig } : {}),
+                })
+              : null;
+            if (qcFrame) {
+              result = {
+                content: qcFrame.content,
+                details: {
+                  privateEditMedia: qcFrame.privateEditMedia,
+                  artifactId: qcFrame.artifactId,
+                  revisionId: qcFrame.revisionId,
+                  inspectedTimesMs: qcFrame.inspectedTimesMs,
+                },
+              };
+            } else {
+              result = await tool.execute(...args);
+            }
+          } else if (activeQcCont && tool.name === "review_media" && this.options.blobs) {
+            const reviewArgs = (args[1] ?? {}) as ReviewMediaInput;
+            const sig = args[2] instanceof AbortSignal ? args[2] : undefined;
+            assertContinuationToolAllowed(this.options.db, current.requestId, "review_media", {
+              workId: reviewArgs.workId ?? null,
+              targetArtifactId: reviewArgs.artifactId,
+              targetRevisionId: reviewArgs.revisionId,
+            });
+            const reviewCtx = {
+              actorId: activeQcCont.owner_id,
+              conversationId: activeQcCont.conversation_id,
+              requestId: current.requestId,
+              executionEpoch: current.epoch,
+              toolCallId,
+              target: this.holder.current.target,
+              actionSourceMessageId: activeQcCont.source_message_id,
+            } as RequestContext;
+            const reviewed = await runLocalMediaReview(
+              this.options.db,
+              this.options.blobs,
+              reviewCtx,
+              { ...reviewArgs, workId: reviewArgs.workId ?? activeQcCont.work_id },
+              { ...(sig ? { signal: sig } : {}) },
+            );
+            result = {
+              content: [{ type: "text" as const, text: JSON.stringify(reviewed.result) }],
+              details: {
+                privateEditMedia: reviewed.privateEditMedia,
+                artifactId: reviewed.result.artifactId,
+                revisionId: reviewed.result.revisionId,
+              },
+            };
+          } else if (activeQcCont && tool.name === "edit_video" && (args[1] as { action?: string } | undefined)?.action === "patch") {
+            const patchArgs = (args[1] ?? {}) as Record<string, unknown>;
+            const delegation = JSON.parse(activeQcCont.delegation_json) as ContinuationDelegationPayload;
+            const qc = delegation.deliveryQc;
+            if (!qc) {
+              throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前接续缺少交付前 QC 状态，禁止局部修改。");
+            }
+            const frameAuth = resolveContinuationQcFrameAuth(this.options.db, activeQcCont);
+            const curOps = operationsFor(this.options.db, qc.currentRunId);
+            const renderOpRow = curOps.find(o => (JSON.parse(o.spec_json) as OperationSpec).kind === "render");
+            const timeline = renderOpRow
+              ? extractTimelineSegmentsFromRenderOp(this.options.db, JSON.parse(renderOpRow.spec_json) as OperationSpec)
+              : { segments: [], expectedTexts: [] };
+            const verdict = validateQcPatchRequest({
+              patchInput: patchArgs,
+              currentRunId: qc.currentRunId,
+              currentRevisionId: qc.currentRevisionId,
+              constraints: frameAuth.constraints,
+              timelineSegments: timeline.segments,
+              attemptedPatchFingerprints: qc.attemptedPatchFingerprints ?? [],
+              ...(timeline.subtitles ? { subtitlesApprovedOrManual: timeline.subtitles.approvedOrManual } : {}),
+            });
+            if (!verdict.ok) {
+              throw new AgentToolError(verdict.code, verdict.message);
+            }
+            pendingQcPatchFingerprint = verdict.patchFingerprint;
+            result = await tool.execute(...args);
+          } else {
+            result = await tool.execute(...args);
+          }
           const resultError = extractToolResultErrorMessage(result);
           if (resultError !== null) {
             if (!pureRead) this.priorWriteToolFailedInTurn = true;
@@ -691,6 +805,12 @@ export class ConversationRunner {
               throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合因同一操作反复以同一原因失败且无新进展已中止。");
             }
             return result;
+          }
+          if (pendingQcPatchFingerprint && activeQcCont) {
+            const freshCont = getContinuationForRequest(this.options.db, current.requestId);
+            if (freshCont) {
+              recordContinuationQcPatchAttempt(this.options.db, this.options.clock(), freshCont, pendingQcPatchFingerprint);
+            }
           }
           if (this.current?.requestId === current.requestId && !this.current.abortReason) {
             if (!pureRead) {
@@ -795,6 +915,7 @@ export class ConversationRunner {
         onProviderRequest: () => this.nativeTiming?.onProviderRequest(),
         onProviderResponse: status => this.nativeTiming?.onProviderResponse(status),
         isContinuationTurn: () => Boolean(this.holder.current?.continuation),
+        isDeliveryQcTurn: () => isDeliveryQcContinuation(this.holder.current?.continuation),
         activeShortcutKind: () => this.activeShortcut?.kind ?? null,
         wrapTool: tool => this.wrapGuardedTool(tool, "native"),
       },
@@ -1205,11 +1326,25 @@ export class ConversationRunner {
     const activeCont = this.holder.current.continuation;
     const contRow = activeCont ? getContinuationForRequest(this.options.db, request.id) : undefined;
     const allowedAssets = contRow ? readContinuationAllowedAssets(this.options.db, contRow) : undefined;
+    const qcConstraints = contRow && isDeliveryQcContinuation(contRow)
+      ? resolveContinuationQcFrameAuth(this.options.db, contRow).constraints
+      : undefined;
+    const liveDeliveryQc = contRow
+      ? (JSON.parse(contRow.delegation_json) as ContinuationDelegationPayload).deliveryQc
+      : activeCont?.deliveryQc;
     const allowedRevisionSet = allowedAssets ? new Set(allowedAssets.revisions.map(item => item.revisionId)) : null;
+    if (allowedRevisionSet && liveDeliveryQc?.currentRevisionId) {
+      allowedRevisionSet.add(liveDeliveryQc.currentRevisionId);
+    }
     const scopedWorks = activeCont ? works.filter(work => work.id === activeCont.workId) : works;
     const scopedArtifacts = activeCont && allowedRevisionSet
       ? artifacts.filter(artifact => artifact.headRevisionId !== null && allowedRevisionSet.has(artifact.headRevisionId))
       : artifacts;
+    const qcRunIds = new Set<string>([
+      ...(liveDeliveryQc?.checkedRunIds ?? []),
+      ...(liveDeliveryQc?.runHistory?.map(h => h.runId) ?? []),
+      ...(liveDeliveryQc?.currentRunId ? [liveDeliveryQc.currentRunId] : []),
+    ]);
     const scopedProductionIndex = activeCont
       ? {
           proposals: {
@@ -1219,7 +1354,8 @@ export class ConversationRunner {
           runs: {
             items: envelope.productionIndex.runs.items.filter(item =>
               item.id === activeCont.triggerRunId
-              || (contRow?.delivery_run_id !== null && item.id === contRow?.delivery_run_id)),
+              || (contRow?.delivery_run_id !== null && item.id === contRow?.delivery_run_id)
+              || qcRunIds.has(item.id)),
             nextCursor: null,
           },
         }
@@ -1260,7 +1396,16 @@ export class ConversationRunner {
       proposalsPreparedThisRequest: envelope.prepared,
       deliveryClosed: request.delivery_closed === 1,
       ...(currentRequestLocalRuns.length > 0 ? { currentRequestLocalRuns } : {}),
-      ...(activeCont ? { activeContinuation: allowedAssets ? { ...activeCont, allowedAssets } : activeCont } : {}),
+      ...(activeCont
+        ? {
+            activeContinuation: {
+              ...activeCont,
+              ...(liveDeliveryQc ? { deliveryQc: liveDeliveryQc } : {}),
+              ...(qcConstraints ? { qcConstraints } : {}),
+              ...(allowedAssets ? { allowedAssets } : {}),
+            },
+          }
+        : {}),
       ...(activeContinuations.length > 0 ? { activeContinuations } : {}),
       ...(directorContext ? { directorContext } : {}),
     };
@@ -1513,7 +1658,7 @@ export class ConversationRunner {
         && this.steering.size === 0
         ? resolveSubtitleShortcut(this.options.db, request.id, request.message_id)
         : null;
-      this.applyTurnToolPolicy(session, Boolean(startedContinuation), shortcut);
+      this.applyTurnToolPolicy(session, Boolean(startedContinuation), shortcut, isDeliveryQcContinuation(startedContinuation));
       const before = this.freshRequest(request.id);
       if (!before || before.state !== "running" || before.execution_epoch !== epoch || before.stop_requested) {
         outcome = "stopped";

@@ -1,4 +1,5 @@
 import { musicFilters } from "./music-timeline.js";
+import { inspectMixedMusicOutput } from "./music-qc.js";
 import { cutClock, frame } from "./cut-clock.js";
 import { buildVisualNormalizeFilter } from "./visual-normalize.js";
 import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
@@ -39,6 +40,15 @@ import {
   validateVisualPatches,
 } from "./finishing-transforms.js";
 import { prepareTrackedImagePatchOverlay } from "./region-tracker.js";
+import {
+  enrichFinishingQcReceiptJson,
+  planMixedConcatLipDirectives,
+  resolveAuthorizedSpeakerEvidence,
+  resolveRealUserLipAuthorization,
+  type PersistedLipSyncAudit,
+  type PersistedLipSyncSegmentAudit,
+} from "./lip-contract.js";
+import { buildLipSyncOverlayFilters, prepareLipSyncOverlay } from "./lip-sync.js";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { withAttemptFiles } from "./media-port-support.js";
 import path from "node:path";
@@ -747,8 +757,8 @@ export class LocalRenderPort implements MediaExecutionPort {
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     const files = new Map<number, { index: number; path: string; isImage?: boolean; imageFacts?: ImageFileFacts; facts?: VideoFileFacts }>();
     const patchImageSlots = collectVisualPatchSlots(parameters.visualPatches);
-    let music: { index: number; durationMs: number } | null = null;
-    let narration: { index: number; durationMs: number } | null = null;
+    let music: { index: number; durationMs: number; path: string } | null = null;
+    let narration: { index: number; durationMs: number; path: string } | null = null;
     const inputArgs: string[][] = [];
     for (const resolved of input.resolvedInputs) {
       const filePath = this.blobs.filePath(resolved.digest);
@@ -762,7 +772,7 @@ export class LocalRenderPort implements MediaExecutionPort {
           role = resolved.slot === parameters.music?.inputSlot ? "音乐" : "旁白";
           // 音乐/旁白输入来自已登记本地音频（素材 MP3 或程序生成 WAV），同一解码核验；
           // 不在此处区分来源，也不要求外部 candidateId。
-          const file = { index, durationMs: (await probeAudioOutputFile(filePath, signal)).durationMs };
+          const file = { index, durationMs: (await probeAudioOutputFile(filePath, signal)).durationMs, path: filePath };
           if (resolved.slot === parameters.music?.inputSlot) music = file;
           else narration = file;
           inputArgs.push(["-threads", "1", "-i", filePath]);
@@ -1026,12 +1036,195 @@ export class LocalRenderPort implements MediaExecutionPort {
 
     let captions: ReturnType<LocalRenderPort["resolveCaptions"]> = null;
     let subtitleBox: SubtitleSafeBox | undefined;
+    let lipFilters: string[] = [];
     let patchFilters: string[] = [];
     let cardFilters: string[] = [];
     const trackedWarnings: string[] = [];
+    let persistedLipAudit: PersistedLipSyncAudit | undefined;
     const hasPatches = Boolean(parameters.visualPatches?.length);
     const hasCards = Boolean(parameters.dataCards?.length);
     try {
+      const runFrameBounds: Array<{ startFrame: number; endFrame: number }> = [];
+      let accFrames = 0;
+      for (const vr of videoRuns) {
+        runFrameBounds.push({ startFrame: accFrames, endFrame: accFrames + vr.frames });
+        accFrames += vr.frames;
+      }
+
+      // 真口型仅对经宿主查库核实真实用户明确授权且满足同人身份证据约束的静音口播段启用；
+      // 缺证据、跨人分镜或触发保护一律回退原画，并将紧凑分段审查记录与告警持久化入 finishing_qc 回执。
+      const lipAuth = resolveRealUserLipAuthorization(this.db, run);
+      const videoFilePathsBySlot = new Map<number, string>();
+      const videoBlobIdsBySlot = new Map<number, string>();
+      const resolvedBySlot = new Map(input.resolvedInputs.map(r => [r.slot, r]));
+      const candidateSpeakerSlots: Array<{ slot: number; blobId: string; digest: string; filePath: string }> = [];
+      for (const [slot, entry] of files.entries()) {
+        if (!entry.isImage) {
+          videoFilePathsBySlot.set(slot, entry.path);
+          const resolved = resolvedBySlot.get(slot);
+          if (resolved) videoBlobIdsBySlot.set(slot, resolved.blobId);
+        }
+      }
+      if (lipAuth.authorized) {
+        for (const seg of parameters.segments) {
+          if (seg.kind !== "video" || seg.originalGain !== 0 || seg.pictureSource) continue;
+          const entry = files.get(seg.inputSlot);
+          const resolved = resolvedBySlot.get(seg.inputSlot);
+          if (entry && !entry.isImage && resolved) {
+            candidateSpeakerSlots.push({
+              slot: seg.inputSlot,
+              blobId: resolved.blobId,
+              digest: resolved.digest,
+              filePath: entry.path,
+            });
+          }
+        }
+      }
+      const speakerEvidence = lipAuth.authorized
+        ? resolveAuthorizedSpeakerEvidence({
+            db: this.db,
+            blobs: this.blobs,
+            run,
+            auth: lipAuth,
+            candidateSlots: candidateSpeakerSlots,
+          })
+        : undefined;
+      const lipPlan = planMixedConcatLipDirectives({
+        parameters,
+        auth: lipAuth,
+        videoFilePathsBySlot,
+        videoBlobIdsBySlot,
+        ...(speakerEvidence ? { speakerEvidence } : {}),
+        narrationFilePath: narration?.path ?? null,
+        narrationDurationMs: narration?.durationMs ?? 0,
+      });
+      trackedWarnings.push(...lipPlan.warnings);
+      const lipSegmentAudits: PersistedLipSyncSegmentAudit[] = lipPlan.skipped.map(s => ({
+        segmentIndex: s.segmentIndex,
+        status: "skipped",
+        startMs: s.startMs,
+        endMs: s.endMs,
+        activeFrames: 0,
+        protectedFrames: s.protectedFrames,
+        reasonCode: s.code,
+      }));
+      if (lipPlan.directives.length > 0) {
+        const appliedLipOverlays: Array<{
+          inputIndex: number;
+          startFrame: number;
+          endFrame: number;
+          roiX: number;
+          roiY: number;
+        }> = [];
+        for (const directive of lipPlan.directives) {
+          if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
+          const localInputArgs: string[] = [];
+          const slotToLocalIdx = new Map<number, number>();
+          const subFilters: string[] = [];
+          let firstCoveredStart = -1;
+          let selectedCount = 0;
+          for (let r = 0; r < videoRuns.length; r++) {
+            const bounds = runFrameBounds[r]!;
+            if (bounds.endFrame <= directive.startFrame || bounds.startFrame >= directive.endFrame) continue;
+            const vr = videoRuns[r]!;
+            if (firstCoveredStart < 0) firstCoveredStart = bounds.startFrame;
+            let localIdx = slotToLocalIdx.get(vr.inputSlot);
+            if (localIdx === undefined) {
+              const srcEntry = files.get(vr.inputSlot);
+              if (!srcEntry) break;
+              localIdx = slotToLocalIdx.size;
+              slotToLocalIdx.set(vr.inputSlot, localIdx);
+              localInputArgs.push("-threads", "1", "-i", srcEntry.path);
+            }
+            const visualStart = vr.kind === "video" ? vr.startMs + vr.videoOffsetMs : 0;
+            const outLbl = `lv${selectedCount}`;
+            // 与主渲染和 region-tracker 完全同源：支持 mixed-cut-planner 自动写入的 timeAnchors 重定时后最终帧。
+            if (vr.kind === "video" && vr.timeAnchors && vr.subFrames) {
+              const retimedLbl = `lvr${selectedCount}`;
+              subFilters.push(buildRetimedSourceFilter(localIdx, retimedLbl, visualStart, vr.timeAnchors, vr.subFrames, parameters.fps));
+              subFilters.push(buildVisualNormalizeFilter(retimedLbl, outLbl, "", parameters, {
+                ...(vr.fitMode ? { fitMode: vr.fitMode } : {}),
+                ...(vr.framing ? { framing: vr.framing } : {}),
+                ...(vr.flipHorizontal ? { flipHorizontal: true } : {}),
+                frames: vr.frames,
+                durationMs: vr.durationMs,
+                preTimed: true,
+              }));
+            } else {
+              subFilters.push(cutVisualRange(localIdx, outLbl, visualStart, vr.durationMs, parameters, {
+                ...(vr.fitMode ? { fitMode: vr.fitMode } : {}),
+                ...(vr.framing ? { framing: vr.framing } : {}),
+                ...(vr.flipHorizontal ? { flipHorizontal: true } : {}),
+                frames: vr.frames,
+              }));
+            }
+            selectedCount++;
+          }
+          if (selectedCount === 0 || firstCoveredStart < 0) {
+            trackedWarnings.push(`第 ${directive.segmentIndex + 1} 段真口型未匹配到有效最终时钟帧，已保留原画面。`);
+            lipSegmentAudits.push({
+              segmentIndex: directive.segmentIndex,
+              status: "fallback_original",
+              startMs: directive.startMs,
+              endMs: directive.endMs,
+              activeFrames: 0,
+              protectedFrames: directive.activeFrames,
+              reasonCode: "CLOCK_RANGE_EMPTY",
+            });
+            continue;
+          }
+          const trimStart = directive.startFrame - firstCoveredStart;
+          const trimEnd = trimStart + directive.activeFrames;
+          const joinedInputs = Array.from({ length: selectedCount }, (_, k) => `[lv${k}]`).join("");
+          subFilters.push(
+            `${joinedInputs}concat=n=${selectedCount}:v=1:a=0,settb=1/${parameters.fps},setpts=N,trim=start_frame=${trimStart}:end_frame=${trimEnd},setpts=PTS-STARTPTS[lip_src]`,
+          );
+          const lipRes = await prepareLipSyncOverlay({
+            directive,
+            ffmpegPath: this.options.ffmpegPath ?? "ffmpeg",
+            videoInputArgs: localInputArgs,
+            videoFilterComplex: subFilters.join(";"),
+            frameWidth: parameters.width,
+            frameHeight: parameters.height,
+            fps: parameters.fps,
+            attemptDir,
+            threads: resolveLocalRenderThreads(this.options.ffmpegThreads),
+            ...(signal ? { signal } : {}),
+          });
+          trackedWarnings.push(...lipRes.warnings);
+          lipSegmentAudits.push(lipRes.persistedAudit);
+          if (lipRes.applied && lipRes.overlayFile) {
+            const overlayInputIdx = inputArgs.length;
+            inputArgs.push(["-threads", "1", "-i", lipRes.overlayFile]);
+            appliedLipOverlays.push({
+              inputIndex: overlayInputIdx,
+              startFrame: lipRes.startFrame,
+              endFrame: lipRes.endFrame,
+              roiX: lipRes.roiX,
+              roiY: lipRes.roiY,
+            });
+          }
+        }
+        if (appliedLipOverlays.length > 0) {
+          lipFilters = buildLipSyncOverlayFilters(
+            "vlip_in",
+            appliedLipOverlays,
+            hasPatches ? "vconcat" : hasCards ? "vbase" : "vout",
+            parameters.fps,
+          );
+        }
+      }
+      if (lipAuth.authorized || lipAuth.blockedReason) {
+        lipSegmentAudits.sort((a, b) => a.segmentIndex - b.segmentIndex);
+        persistedLipAudit = {
+          authorized: lipAuth.authorized,
+          authMode: lipAuth.mode,
+          sourceMessageCount: lipAuth.sourceMessageIds.length,
+          identityConstraint: lipPlan.identityConstraint,
+          segments: lipSegmentAudits,
+        };
+      }
+
       if (hasPatches && parameters.visualPatches) {
         const availableImageSlots = new Set<number>();
         for (const [slot, entry] of files.entries()) {
@@ -1043,12 +1236,6 @@ export class LocalRenderPort implements MediaExecutionPort {
         });
         // 核验 sourceCrop 在绑定参考图上的真实像素尺寸，并为 trackRegion=true 的图片贴片预计算局部跟踪羽化叠层。
         const trackedImageOverlays = new Map<number, PrecomputedTrackedImageOverlay | null>();
-        const runFrameBounds: Array<{ startFrame: number; endFrame: number }> = [];
-        let accFrames = 0;
-        for (const vr of videoRuns) {
-          runFrameBounds.push({ startFrame: accFrames, endFrame: accFrames + vr.frames });
-          accFrames += vr.frames;
-        }
         for (const [patchIdx, patch] of parameters.visualPatches.entries()) {
           if (patch.kind !== "image_patch") continue;
           const refEntry = files.get(patch.inputSlot!);
@@ -1228,10 +1415,11 @@ export class LocalRenderPort implements MediaExecutionPort {
       return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
     }
 
-    // 合成顺序严格固定：段内重定时/归一化/镜像 -> concat -> 画面贴片 -> 数据字卡 -> 字幕（最后压）。
+    // 合成顺序严格固定：段内重定时/归一化/镜像 -> concat -> 真口型局部叠层 -> 画面贴片 -> 数据字卡 -> 字幕（最后压）。
     // 输入旋转已经应用到像素，部分 FFmpeg 版本的 concat 会把首段显示矩阵带回整片。
-    const concatVideoLabel = patchFilters.length ? "vconcat" : cardFilters.length ? "vbase" : "vout";
+    const concatVideoLabel = lipFilters.length ? "vlip_in" : patchFilters.length ? "vconcat" : cardFilters.length ? "vbase" : "vout";
     filter.push(`${videoRuns.map((_, index) => `[v${index}]`).join("")}concat=n=${videoRuns.length}:v=1:a=0,settb=1/${parameters.fps},setpts=N,sidedata=mode=delete:type=DISPLAYMATRIX[${concatVideoLabel}]`);
+    if (lipFilters.length) filter.push(...lipFilters);
     if (patchFilters.length) filter.push(...patchFilters);
     if (cardFilters.length) filter.push(...cardFilters);
 
@@ -1278,21 +1466,23 @@ export class LocalRenderPort implements MediaExecutionPort {
       const duckByNarration = Boolean(music && parameters.music?.duckUnderNarration && hasAudibleNarration);
       const duckByOriginal = Boolean(music && mixConfig.duckMusicUnderOriginal && hasAudibleOriginal);
       const sidechain = `sidechaincompress=threshold=${mixConfig.duckThreshold}:ratio=${mixConfig.duckRatio}:attack=${mixConfig.duckAttackMs}:release=${mixConfig.duckReleaseMs}:makeup=1`;
+      // 仅对侧链控制支路施加人声带通过滤，抑制低频风噪/底噪误压音乐，原声与旁白主轨保持原貌。
+      const voiceSidechainFilter = "highpass=f=140,lowpass=f=4500";
       const mix: string[] = [];
       if (duckByNarration && duckByOriginal) {
         filter.push("[original]asplit=2[originalMix][originalControl]");
         filter.push("[narration]asplit=2[narrationMix][narrationControl]");
-        filter.push(`[originalControl][narrationControl]amix=inputs=2:duration=first:normalize=0,${sidechainControlPad}[voiceControl]`);
+        filter.push(`[originalControl][narrationControl]amix=inputs=2:duration=first:normalize=0,${voiceSidechainFilter},${sidechainControlPad}[voiceControl]`);
         filter.push(`[music][voiceControl]${sidechain},${exactTrackTail}[duckedMusic]`);
         mix.push("[originalMix]", "[duckedMusic]", "[narrationMix]");
       } else if (duckByNarration) {
         filter.push("[narration]asplit=2[narrationMix][narrationControlRaw]");
-        filter.push(`[narrationControlRaw]${sidechainControlPad}[narrationControl]`);
+        filter.push(`[narrationControlRaw]${voiceSidechainFilter},${sidechainControlPad}[narrationControl]`);
         filter.push(`[music][narrationControl]${sidechain},${exactTrackTail}[duckedMusic]`);
         mix.push("[original]", "[duckedMusic]", "[narrationMix]");
       } else if (duckByOriginal) {
         filter.push("[original]asplit=2[originalMix][originalControlRaw]");
-        filter.push(`[originalControlRaw]${sidechainControlPad}[originalControl]`);
+        filter.push(`[originalControlRaw]${voiceSidechainFilter},${sidechainControlPad}[originalControl]`);
         filter.push(`[music][originalControl]${sidechain},${exactTrackTail}[duckedMusic]`);
         mix.push("[originalMix]", "[duckedMusic]");
         if (narration && parameters.narration) mix.push("[narration]");
@@ -1359,11 +1549,33 @@ export class LocalRenderPort implements MediaExecutionPort {
     if (!qc.ok || !qc.facts) {
       return this.terminal(input.attemptId, "failed", `混音输出终剪检查未通过：${qc.blockingIssues.map(issue => issue.message).join(" ")}`);
     }
+    if (hasAudibleMusic && parameters.music) {
+      const musicQc = await inspectMixedMusicOutput(
+        temporary,
+        {
+          music: parameters.music,
+          musicGain: parameters.music.gain,
+          hasDialogue: hasAudibleOriginal || hasAudibleNarration,
+          targetLufs: mixConfig.targetLufs,
+          expectedDurationMs: targetMs,
+        },
+        {
+          ...(this.options.ffmpegPath ? { ffmpegPath: this.options.ffmpegPath } : {}),
+          ...(signal ? { signal } : {}),
+        },
+      );
+      trackedWarnings.push(...musicQc.warnings);
+    }
     const outputFacts = qc.facts;
     await rename(temporary, finalFile);
     const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, "video/mp4", outputFacts.durationMs);
+    const persistedDetail = enrichFinishingQcReceiptJson(
+      serializeFinishingQcReceipt(qc),
+      trackedWarnings,
+      persistedLipAudit,
+    );
     this.db.transaction(() => recordAttemptOutput(this.db, this.clock(), input.attemptId,
-      { blobId: blob.id, digest: blob.digest, exitKind: "completed", detail: serializeFinishingQcReceipt(qc) }))();
+      { blobId: blob.id, digest: blob.digest, exitKind: "completed", detail: persistedDetail }))();
     return this.succeeded(input.attemptId, blob.id, blob.digest, "video/mp4", [
       ...qc.warnings.map(item => item.message),
       ...trackedWarnings,

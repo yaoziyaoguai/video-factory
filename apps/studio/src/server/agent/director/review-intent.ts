@@ -328,7 +328,7 @@ function stripQuoted(text: string): string {
   return text.normalize("NFKC").replace(QUOTED_SPAN_RE, " ").replace(/\s+/g, " ").trim();
 }
 
-function removeReportedClauses(text: string): string {
+export function removeReportedClauses(text: string): string {
   const sentences = text.split(/(?<=[。！？!?;；\n])/u);
   const kept: string[] = [];
   for (const sentence of sentences) {
