@@ -49,6 +49,18 @@ const MAX_CUE_MS = 5200;
 const MAX_CUE_CHARS = 66;
 const PAUSE_BREAK_MS = 420;
 const EDGE_SNAP_MS = 380;
+// 带原稿逐词字幕的适读断句阈值：
+// 1) 在逗号/分号/冒号/破折号/顿号伴随真实停顿（>=180ms）且整句较长、左右均饱满时按自然语意拆句，
+//    保护“每天，”“接下来，”等短引导语与末尾极短尾词；
+// 2) 无停顿超宽长句以 24 视觉单位（约 24 个汉字或 48 个拉丁字母数字）为单行适读上限均衡拆行。
+const SCRIPT_CLAUSE_PAUSE_GAP_MS = 180;
+const SCRIPT_SPLIT_MIN_SPAN_UNITS = 18;
+const SCRIPT_SPLIT_MIN_SPAN_MS = 3600;
+const SCRIPT_SPLIT_MIN_LEFT_UNITS = 5.5;
+const SCRIPT_SPLIT_MIN_LEFT_MS = 950;
+const SCRIPT_SPLIT_MIN_RIGHT_UNITS = 5.5;
+const SCRIPT_SPLIT_MIN_RIGHT_MS = 850;
+const SCRIPT_MAX_READABLE_UNITS = 24;
 // 无原稿子句标点处的停顿分句阈值：仅在逗号/分号/冒号/破折号伴随真实停顿时拆句，
 // 保护无停顿连读、首个短语（如时间/地点引入语）与末尾极短尾词。
 const CLAUSE_PAUSE_WORD_GAP_MS = 260;
@@ -61,6 +73,7 @@ const MIN_CLAUSE_TAIL_MS = 700;
 
 const HARD_END_RE = /[。！？.!?][”’"'）)》】」』]?\s*$/u;
 const CLAUSE_END_RE = /[，,；;：:—–][”’"'）)》】」』]?\s*$/u;
+const SCRIPT_PAUSE_CLAUSE_END_RE = /[，,；;：:—–、][”’"'）)》】」』]?\s*$/u;
 const ABBREV_END_RE =
   /(?:^|[\s(（“"'「『【《])(?:Mr|Ms|Mrs|Dr|Prof|Sr|Jr|St|vs|No|Fig|Inc|Ltd|Co|etc|e\.g|i\.e|a\.m|p\.m|(?:[A-Za-z]\.)+[A-Za-z])\.$/i;
 const INITIAL_DOT_RE = /(?:^|[\s(（“"'「『【《])[A-Za-z]\.$/;
@@ -92,6 +105,16 @@ function contentVisualUnits(text: string): number {
   let units = 0;
   for (const ch of text) {
     if (/[A-Za-z0-9]/.test(ch)) units += 0.5;
+    else if (/[\p{L}\p{N}]/u.test(ch)) units += 1;
+  }
+  return units;
+}
+
+// 仅用于带原稿单行适读宽度估算：全角表意文字计 1.0，拉丁/数字按比例字宽计 0.4（66 英文字符约 22–23 单位，24 汉字为 24 单位）。
+function readableLineUnits(text: string): number {
+  let units = 0;
+  for (const ch of text) {
+    if (/[A-Za-z0-9]/.test(ch)) units += 0.4;
     else if (/[\p{L}\p{N}]/u.test(ch)) units += 1;
   }
   return units;
@@ -295,6 +318,7 @@ function emitScriptSpan(
   const spaceBefore = new Uint8Array(count);
   const prefLen = new Int32Array(count + 1);
   const prefChars = new Int32Array(count + 1);
+  const prefVisual = new Float64Array(count + 1);
   const leadWs = new Int32Array(count);
   const trailWs = new Int32Array(count);
   for (let u = 0; u < count; u++) {
@@ -303,12 +327,14 @@ function emitScriptSpan(
     spaceBefore[u] = sp;
     prefLen[u + 1] = prefLen[u]! + sp + text.length;
     prefChars[u + 1] = prefChars[u]! + units[u]!.chars;
+    prefVisual[u + 1] = prefVisual[u]! + readableLineUnits(text);
     leadWs[u] = text.length - text.trimStart().length;
     trailWs[u] = text.length - text.trimEnd().length;
   }
   const spanLen = (a: number, b: number) =>
     prefLen[b + 1]! - prefLen[a]! - spaceBefore[a]! - leadWs[a]! - trailWs[b]!;
   const spanChars = (a: number, b: number) => prefChars[b + 1]! - prefChars[a]!;
+  const spanVisual = (a: number, b: number) => prefVisual[b + 1]! - prefVisual[a]!;
   const spanDur = (a: number, b: number) => units[b]!.endMs - units[a]!.offsetMs;
   const emitUnits = (a: number, b: number) => {
     let text = "";
@@ -319,58 +345,117 @@ function emitScriptSpan(
     emitCue(units[a]!.startIdx, units[b]!.endIdx, text);
   };
 
+  // 先按真实词界停顿 + 句内标点（逗号/分号/冒号/顿号等）拆出自然子句段；
+  // 仅当剩余跨度较长且左右两侧均有足够视觉宽度与时长时拆开，避免拆碎短引导词或极短尾词。
+  const subSpans: Array<[number, number]> = [];
+  let subStart = 0;
   const last = count - 1;
-  for (let cur = 0; cur <= last; ) {
-    const remDur = spanDur(cur, last), remLen = spanLen(cur, last);
-    if (cur === last || (remDur < MAX_CUE_MS && remLen < MAX_CUE_CHARS) || (spanChars(cur, last) <= 5 && remLen <= MAX_CUE_CHARS)) {
-      emitUnits(cur, last);
-      break;
+  for (let k = 0; k < last; k++) {
+    const remUnits = spanVisual(subStart, last);
+    const remDur = spanDur(subStart, last);
+    if (remUnits < SCRIPT_SPLIT_MIN_SPAN_UNITS && remDur < SCRIPT_SPLIT_MIN_SPAN_MS) break;
+    const leftUnit = units[k]!;
+    const rightUnit = units[k + 1]!;
+    const wordGapMs = rightUnit.offsetMs - leftUnit.endMs;
+    if (wordGapMs < SCRIPT_CLAUSE_PAUSE_GAP_MS) continue;
+    const leftText = leftUnit.text;
+    const rightText = rightUnit.text;
+    if (!SCRIPT_PAUSE_CLAUSE_END_RE.test(leftText)) continue;
+    if (/\d,\s*$/u.test(leftText) && /^\s*\d/u.test(rightText)) continue;
+    if (isAtomicBoundary(leftText, k > subStart ? units[k - 1]!.text : "", rightText)) continue;
+    const leftUnits = spanVisual(subStart, k);
+    const leftDur = spanDur(subStart, k);
+    const rightUnits = spanVisual(k + 1, last);
+    const rightDur = spanDur(k + 1, last);
+    if (
+      leftUnits >= SCRIPT_SPLIT_MIN_LEFT_UNITS
+      && leftDur >= SCRIPT_SPLIT_MIN_LEFT_MS
+      && rightUnits >= SCRIPT_SPLIT_MIN_RIGHT_UNITS
+      && rightDur >= SCRIPT_SPLIT_MIN_RIGHT_MS
+    ) {
+      subSpans.push([subStart, k]);
+      subStart = k + 1;
     }
-    let maxCut = cur - 1, strictMaxCut = cur - 1;
-    while (maxCut + 1 < last && spanDur(cur, maxCut + 1) < MAX_CUE_MS && spanLen(cur, maxCut + 1) <= MAX_CUE_CHARS) {
-      maxCut++;
-      if (spanLen(cur, maxCut) < MAX_CUE_CHARS) strictMaxCut = maxCut;
-    }
-    if (maxCut < cur) {
-      emitUnits(cur, cur);
-      cur++;
-      continue;
-    }
+  }
+  subSpans.push([subStart, last]);
 
-    const pieces = Math.max(2, Math.ceil(remDur / (MAX_CUE_MS - 1)), Math.ceil(remLen / (MAX_CUE_CHARS - 1)));
-    const byDur = remDur / MAX_CUE_MS >= remLen / MAX_CUE_CHARS;
-    const target = (byDur ? remDur : remLen) / pieces;
-    const curStartMs = units[cur]!.offsetMs;
-
-    let bestPunct = -1, bestPunctScore = Infinity;
-    let bestPlain = -1, bestPlainScore = Infinity;
-    let bestSafe = -1, bestSafeScore = Infinity;
-    for (let k = cur; k <= maxCut; k++) {
-      const nextUnit = units[k + 1]!;
-      if (nextUnit.offsetMs <= curStartMs) continue;
-      const leftText = units[k]!.text, rightText = nextUnit.text;
-      if (isAtomicBoundary(leftText, k > cur ? units[k - 1]!.text : "", rightText)) continue;
-
-      const leftLen = spanLen(cur, k);
-      const score = Math.abs((byDur ? spanDur(cur, k) : leftLen) - target);
-      if (leftLen < MAX_CUE_CHARS && score < bestSafeScore) { bestSafeScore = score; bestSafe = k; }
-
-      const leftChars = spanChars(cur, k), rightChars = spanChars(k + 1, last), rightDur = spanDur(k + 1, last);
-      if (leftChars < 3 || rightChars < 3 || (rightDur < 450 && rightChars <= 3)) continue;
-
-      const isClause = CLAUSE_END_RE.test(leftText) && !(/\d,\s*$/u.test(leftText) && /^\s*\d/u.test(rightText));
-      if (isClause) {
-        // 允许自然标点断点恰好落在 66 字符处，避免错过句内逗号。
-        if (score < bestPunctScore) { bestPunctScore = score; bestPunct = k; }
-      } else if (leftLen < MAX_CUE_CHARS && score < bestPlainScore) {
-        bestPlainScore = score;
-        bestPlain = k;
+  for (const [chunkStart, chunkEnd] of subSpans) {
+    for (let cur = chunkStart; cur <= chunkEnd; ) {
+      const remDur = spanDur(cur, chunkEnd);
+      const remLen = spanLen(cur, chunkEnd);
+      const remUnits = spanVisual(cur, chunkEnd);
+      if (
+        cur === chunkEnd
+        || (remDur < MAX_CUE_MS && remLen < MAX_CUE_CHARS && remUnits <= SCRIPT_MAX_READABLE_UNITS)
+        || (spanChars(cur, chunkEnd) <= 5 && remLen <= MAX_CUE_CHARS)
+      ) {
+        emitUnits(cur, chunkEnd);
+        break;
       }
+      let maxCut = cur - 1, strictMaxCut = cur - 1;
+      while (
+        maxCut + 1 < chunkEnd
+        && spanDur(cur, maxCut + 1) < MAX_CUE_MS
+        && spanLen(cur, maxCut + 1) <= MAX_CUE_CHARS
+        && (maxCut < cur || spanVisual(cur, maxCut + 1) <= SCRIPT_MAX_READABLE_UNITS)
+      ) {
+        maxCut++;
+        if (spanLen(cur, maxCut) < MAX_CUE_CHARS) strictMaxCut = maxCut;
+      }
+      if (maxCut < cur) {
+        emitUnits(cur, cur);
+        cur++;
+        continue;
+      }
+
+      const pieces = Math.max(
+        2,
+        Math.ceil(remDur / (MAX_CUE_MS - 1)),
+        Math.ceil(remLen / (MAX_CUE_CHARS - 1)),
+        Math.ceil(remUnits / SCRIPT_MAX_READABLE_UNITS),
+      );
+      const durRatio = remDur / MAX_CUE_MS;
+      const lenRatio = remLen / MAX_CUE_CHARS;
+      const unitRatio = remUnits / SCRIPT_MAX_READABLE_UNITS;
+      const mode: "dur" | "len" | "unit" = durRatio >= lenRatio && durRatio >= unitRatio
+        ? "dur"
+        : lenRatio >= unitRatio
+          ? "len"
+          : "unit";
+      const target = (mode === "dur" ? remDur : mode === "len" ? remLen : remUnits) / pieces;
+      const curStartMs = units[cur]!.offsetMs;
+
+      let bestPunct = -1, bestPunctScore = Infinity;
+      let bestPlain = -1, bestPlainScore = Infinity;
+      let bestSafe = -1, bestSafeScore = Infinity;
+      for (let k = cur; k <= maxCut; k++) {
+        const nextUnit = units[k + 1]!;
+        if (nextUnit.offsetMs <= curStartMs) continue;
+        const leftText = units[k]!.text, rightText = nextUnit.text;
+        if (isAtomicBoundary(leftText, k > cur ? units[k - 1]!.text : "", rightText)) continue;
+
+        const leftLen = spanLen(cur, k);
+        const metric = mode === "dur" ? spanDur(cur, k) : mode === "len" ? leftLen : spanVisual(cur, k);
+        const score = Math.abs(metric - target);
+        if (leftLen < MAX_CUE_CHARS && score < bestSafeScore) { bestSafeScore = score; bestSafe = k; }
+
+        const leftChars = spanChars(cur, k), rightChars = spanChars(k + 1, chunkEnd), rightDur = spanDur(k + 1, chunkEnd);
+        if (leftChars < 3 || rightChars < 3 || (rightDur < 450 && rightChars <= 3)) continue;
+
+        const isClause = CLAUSE_END_RE.test(leftText) && !(/\d,\s*$/u.test(leftText) && /^\s*\d/u.test(rightText));
+        if (isClause) {
+          // 允许自然标点断点恰好落在 66 字符处，避免错过句内逗号。
+          if (score < bestPunctScore) { bestPunctScore = score; bestPunct = k; }
+        } else if (leftLen < MAX_CUE_CHARS && score < bestPlainScore) {
+          bestPlainScore = score;
+          bestPlain = k;
+        }
+      }
+      const fallbackCut = strictMaxCut >= cur ? strictMaxCut : maxCut;
+      const chosen = bestPunct >= 0 ? bestPunct : bestPlain >= 0 ? bestPlain : bestSafe >= 0 ? bestSafe : fallbackCut;
+      emitUnits(cur, chosen);
+      cur = chosen + 1;
     }
-    const fallbackCut = strictMaxCut >= cur ? strictMaxCut : maxCut;
-    const chosen = bestPunct >= 0 ? bestPunct : bestPlain >= 0 ? bestPlain : bestSafe >= 0 ? bestSafe : fallbackCut;
-    emitUnits(cur, chosen);
-    cur = chosen + 1;
   }
 }
 
