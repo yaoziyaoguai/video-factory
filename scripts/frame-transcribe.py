@@ -10,7 +10,8 @@ from faster_whisper import WhisperModel
 RATE = 16000
 WINDOW = 30 * RATE
 MARGIN = RATE
-CHINESE_PROMPT = "以下是普通话简体中文字幕。今天，我们来聊聊镜头、画面、旁白和音乐。"
+# 简短中性的简体中文标签：避免完整句式/主题词诱导 Whisper 省略句末时间戳、回退到尾段静音产生幻觉，同时保持简体输出。
+CHINESE_PROMPT = "普通话简体中文"
 
 def speech_edges(pcm):
     frames = pcm[:len(pcm) // 160 * 160].reshape(-1, 160)
@@ -25,9 +26,8 @@ def speech_edges(pcm):
     return [int(v) * 10 for v in np.r_[voice[0],voice[splits+1]]], [int(v + 1) * 10 for v in np.r_[voice[splits],voice[-1]]]
 
 def transcribe_window(model, samples, language):
-    # 保留词边缘所需的短上下文。默认较长的补边在安静片尾可能重复上一次起词。
-    # 限制回退温度到 (0.0, 0.2) 且单次采样，避免默认 0.4–1.0×best_of=5 在重复句或安静片尾触发多轮采样卡顿与随机幻觉。
-    decode_options = dict(beam_size=3, best_of=1, temperature=(0.0, 0.2),
+    # 保留词边缘所需的短上下文；固定 temperature=0.0 单次确定性束搜索，避免随机回退采样在安静片尾或低可信片段叠加幻觉词。
+    decode_options = dict(beam_size=3, best_of=1, temperature=0.0,
                           word_timestamps=True, condition_on_previous_text=False,
                           vad_filter=True, vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 160})
     segments, info = model.transcribe(samples, language=language,
@@ -38,7 +38,7 @@ def transcribe_window(model, samples, language):
     if language is None:
         language = info.language
         if language == "zh":
-            # 解码是惰性的，首次检测到中文时也从简体提示词开始解码。
+            # 首次 language=None 返回的 segments 为惰性生成器，此处未消费前一次解码；检出中文后切到简体提示再消费。
             segments, _ = model.transcribe(samples, language=language,
                                            initial_prompt=CHINESE_PROMPT, **decode_options)
     return segments, language
