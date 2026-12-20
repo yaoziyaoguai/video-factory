@@ -14,8 +14,8 @@ import {
   claimNextRequest, emptyReferences, finalizeRequestMessages, getConversation, getMessageRow, insertMessage,
   markRequestTerminal, nextSeq, touchConversation, saveAssistantMessage, recordRequestProgress, type RequestRow,
 } from "./conversation-store.js";
-import { batchReadRevisionDigests } from "./artifact-store.js";
-import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections, requireWork, verifyMessageContinueBindings } from "./creative-work.js";
+import { batchReadRevisionDigests, getRevisionRow } from "./artifact-store.js";
+import { getWorkRow, isSourceBoundContinueContext, listWorkRows, parseCreationState, relatedWorkFeedback, batchWorkProjections, requireWork, sameContentSource, verifyMessageContinueBindings } from "./creative-work.js";
 import {
   createSubtitle,
   formatSubtitleDeliveryReply,
@@ -48,6 +48,26 @@ import {
   saveServerTurnDiagnostic,
   type ProviderFailureCategory,
 } from "./turn-diagnostics.js";
+import {
+  DOWNLOAD_PROGRESS_TOOL_NAMES,
+  formatDownloadProgressLabel,
+  formatRenderDeliveryReply,
+  inspectRenderDeliveryStatus,
+  inspectRequestLocalRenderStatuses,
+  parseVerifiedDownloadProgress,
+  SHORTCUT_ONLY_TOOL_NAMES,
+  shouldEmitDownloadProgress,
+  SUBTITLE_SHORTCUT_TOOLS,
+  verifyLocalRenderRunForFastFinish,
+  type DownloadProgressThrottleState,
+} from "./fast-turn-controls.js";
+import {
+  buildSubtitleContinueButtonText,
+  COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
+  resolveSubtitleShortcut,
+  SUBTITLE_FROM_UPLOAD_TOOL_NAME,
+  type SubtitleShortcutResolution,
+} from "./subtitle-shortcut.js";
 
 // 每会话一个 runner：串行领取队列（单前台写入者），持有一个 Pi 会话。
 // steer/stop 都先在事务里验证再作用到内存状态；current 在 prompt 返回后同步清空，
@@ -99,6 +119,7 @@ const COMPOSITE_WORKFLOW_TOOLS = new Set([
   "prepare_production",
   "edit_video",
   "render_project",
+  "compose_subtitled_audio",
   "publish_project",
   "confirm_review",
   "record_work_feedback",
@@ -107,6 +128,33 @@ const COMPOSITE_WORKFLOW_TOOLS = new Set([
   "edit",
   "bash",
 ]);
+
+// 同回合若已先执行下列其他交付/制作/确认/编辑类工具，说明本轮含多步骤或多任务，
+// 后续 render_project / compose_subtitled_audio 成功后不提前程序收尾，交回模型统一说明。
+const RENDER_INCOMPATIBLE_PRIOR_TOOLS = new Set([
+  "deliver_artifacts",
+  "prepare_production",
+  "edit_video",
+  "render_project",
+  "compose_subtitled_audio",
+  "confirm_review",
+  "record_work_feedback",
+  "dub_free",
+  "create_subtitles",
+  "subtitle_from_upload",
+]);
+
+function isRenderFastFinishBatch(toolNames: readonly string[]): boolean {
+  if (toolNames.length === 1) {
+    return toolNames[0] === "render_project" || toolNames[0] === "compose_subtitled_audio";
+  }
+  if (toolNames.length === 2) {
+    const renderCount = toolNames.filter(name => name === "render_project" || name === "compose_subtitled_audio").length;
+    const memoryCount = toolNames.filter(name => name === "update_work_memory").length;
+    return renderCount === 1 && memoryCount === 1;
+  }
+  return false;
+}
 const DETERMINISTIC_LOOP_ERROR_CODES = new Set<AgentErrorCode>([
   "INVALID_INPUT",
   "AUTHORIZATION_REQUIRED",
@@ -391,6 +439,7 @@ const TOOL_NAMES = [
   "read_artifact", "deliver_artifacts", "prepare_production", "publish_project", "render_project", "edit_video",
   "read_proposal", "read_run", "list_production", "list_library_assets", "import_library_asset",
   "search_materials", "read_material_batch", "read_trends", "import_material", "dub_free", "create_subtitles",
+  "subtitle_from_upload", "compose_subtitled_audio",
   "start_work", "read_work", "confirm_review", "record_work_feedback", "update_work_memory", "capture_video_frame", "review_media", "read_skill_file",
 ] as const;
 
@@ -399,7 +448,8 @@ const TOOL_PROGRESS_LABELS: Record<string, string> = {
   read_trends: "读取选题参考", read_artifact: "查看作品内容", deliver_artifacts: "交付新版本",
   edit_video: "处理剪辑请求", publish_project: "保存制作工程", render_project: "提交视频渲染", prepare_production: "准备制作提案",
   read_run: "检查制作进展", list_production: "检查制作记录", list_library_assets: "查找作品库素材", import_library_asset: "本地复用作品库素材", read_proposal: "核对制作提案",
-  dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕", start_work: "准备作品", read_work: "核对作品版本",
+  dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕", subtitle_from_upload: "识别音轨并生成字幕", compose_subtitled_audio: "导入素材并合成成片",
+  start_work: "准备作品", read_work: "核对作品版本",
   confirm_review: "记录认可", record_work_feedback: "记录修改意见", update_work_memory: "更新作品创作记忆", capture_video_frame: "截取视频静态帧", review_media: "本机核对画面和声音", read_skill_file: "读取创作方法",
   read: "读取创作文件", write: "编写创作文件", edit: "修改创作文件", bash: "执行创作步骤",
 };
@@ -468,15 +518,39 @@ export class ConversationRunner {
     this.subscribed = false;
   }
 
-  private applyTurnToolPolicy(session: AgentSession, isContinuation: boolean): void {
-    const baseline = this.normalActiveToolNames ?? session.getActiveToolNames();
+  private applyTurnToolPolicy(
+    session: AgentSession,
+    isContinuation: boolean,
+    shortcut: SubtitleShortcutResolution | null = null,
+  ): void {
+    const baseline = (this.normalActiveToolNames ?? session.getActiveToolNames())
+      .filter(name => !SHORTCUT_ONLY_TOOL_NAMES.has(name));
     this.normalActiveToolNames = baseline;
-    const target = isContinuation
-      ? CONTINUATION_ACTIVE_TOOLS.filter(name => baseline.includes(name))
-      : baseline;
+    this.activeShortcut = null;
+
+    let target: readonly string[] = baseline;
+    if (isContinuation) {
+      target = CONTINUATION_ACTIVE_TOOLS.filter(name => baseline.includes(name));
+    } else if (shortcut) {
+      const registered = new Set(session.getAllTools().map(tool => tool.name));
+      const required = SUBTITLE_SHORTCUT_TOOLS[shortcut.kind];
+      if (required.every(name => registered.has(name))) {
+        target = required;
+      }
+    }
+
     const current = session.getActiveToolNames();
     if (current.length !== target.length || current.some((name, index) => name !== target[index])) {
       session.setActiveToolsByName([...target]);
+    }
+    if (!isContinuation && shortcut && target !== baseline) {
+      const activeAfter = session.getActiveToolNames();
+      const matched = activeAfter.length === target.length && target.every((name, index) => activeAfter[index] === name);
+      if (matched) {
+        this.activeShortcut = shortcut;
+      } else {
+        session.setActiveToolsByName([...baseline]);
+      }
     }
   }
 
@@ -498,7 +572,8 @@ export class ConversationRunner {
     const selection = session.model ? { model: session.model, thinkingLevel: session.thinkingLevel } : null;
     await session.reload();
     if (selection) await this.options.host.applySessionModel(session, selection);
-    this.normalActiveToolNames = session.getActiveToolNames();
+    this.normalActiveToolNames = session.getActiveToolNames().filter(name => !SHORTCUT_ONLY_TOOL_NAMES.has(name));
+    this.restoreNormalTools();
   }
 
   private async applyDeferredSessionUpdates(): Promise<void> {
@@ -610,6 +685,7 @@ export class ConversationRunner {
           const result = await tool.execute(...args);
           const resultError = extractToolResultErrorMessage(result);
           if (resultError !== null) {
+            if (!pureRead) this.priorWriteToolFailedInTurn = true;
             // 如原生 bash 非零退出以 isError:true 返回：按失败计入同因守卫，绝不视作成功进展。
             if (recordDeterministicFailure(new Error(resultError))) {
               throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合因同一操作反复以同一原因失败且无新进展已中止。");
@@ -643,9 +719,10 @@ export class ConversationRunner {
           if (COMPOSITE_WORKFLOW_TOOLS.has(tool.name)) {
             this.priorCompositeToolInTurn = true;
           }
+          let terminateResult: typeof result | null = null;
           if (
             kind === "business"
-            && tool.name === "create_subtitles"
+            && (tool.name === "create_subtitles" || tool.name === SUBTITLE_FROM_UPLOAD_TOOL_NAME)
             && this.current?.requestId === current.requestId
             && !this.current.abortReason
           ) {
@@ -653,11 +730,42 @@ export class ConversationRunner {
             if (candidate) {
               this.subtitleFastFinish = candidate;
               // 复用 Pi 原生工具批终止语义：同批仅此工具且无后续 steer 时，持久化 toolResult 后直接结束，不再发起二次模型请求。
-              return { ...result, terminate: true };
+              terminateResult = { ...result, terminate: true };
             }
+          } else if (
+            kind === "business"
+            && (tool.name === "render_project" || tool.name === COMPOSE_SUBTITLED_AUDIO_TOOL_NAME)
+            && this.current?.requestId === current.requestId
+            && !this.current.abortReason
+          ) {
+            const runId = (result as { details?: { runId?: unknown } } | null)?.details?.runId;
+            if (typeof runId === "string" && runId) {
+              this.localRenderRunIdsInTurn.push(runId);
+            }
+            const candidate = this.resolveRenderFastFinishCandidate(current.requestId, current.epoch, toolCallId, tool.name, result);
+            if (candidate) {
+              this.renderFastFinish = candidate;
+              terminateResult = { ...result, terminate: true };
+            }
+          } else if (
+            kind === "business"
+            && tool.name === "update_work_memory"
+            && this.current?.requestId === current.requestId
+            && !this.current.abortReason
+            && this.lastAssistantToolCallNames.length === 2
+            && isRenderFastFinishBatch(this.lastAssistantToolCallNames)
+            && this.resolveRenderFastFinishWorkId(current.requestId, current.epoch) !== null
+          ) {
+            // Pi 的 shouldTerminateToolBatch 要求同批所有工具均返回 terminate:true；
+            // 同批配对的 render_project / compose_subtitled_audio 若失败、非 production、作品不一致或不满足条件则不设 terminate，绝不误停。
+            terminateResult = { ...result, terminate: true };
           }
-          return result;
+          if (RENDER_INCOMPATIBLE_PRIOR_TOOLS.has(tool.name) && toolCallId) {
+            this.completedRenderIncompatibleCallIds.add(toolCallId);
+          }
+          return terminateResult ?? result;
         } catch (error) {
+          if (!pureRead) this.priorWriteToolFailedInTurn = true;
           if (recordDeterministicFailure(error)) {
             throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合因同一操作反复以同一原因失败且无新进展已中止。");
           }
@@ -687,6 +795,7 @@ export class ConversationRunner {
         onProviderRequest: () => this.nativeTiming?.onProviderRequest(),
         onProviderResponse: status => this.nativeTiming?.onProviderResponse(status),
         isContinuationTurn: () => Boolean(this.holder.current?.continuation),
+        activeShortcutKind: () => this.activeShortcut?.kind ?? null,
         wrapTool: tool => this.wrapGuardedTool(tool, "native"),
       },
     );
@@ -695,7 +804,8 @@ export class ConversationRunner {
       this.subscribed = true;
     }
     this.sessionHandle = handle;
-    this.normalActiveToolNames = handle.session.getActiveToolNames();
+    this.normalActiveToolNames = handle.session.getActiveToolNames().filter(name => !SHORTCUT_ONLY_TOOL_NAMES.has(name));
+    this.restoreNormalTools();
     return handle.session;
   }
 
@@ -721,12 +831,19 @@ export class ConversationRunner {
         const [entry] = this.pendingSteerSources.splice(index, 1);
         const messageId = entry!.accept();
         this.subtitleFastFinish = null;
+        this.renderFastFinish = null;
+        if (this.activeShortcut) {
+          this.activeShortcut = null;
+          this.restoreNormalTools();
+        }
         this.holder.current.actionSourceMessageId = messageId;
         // 新消息带明确作品时按它重新明确：本回合先前的激活让位（§11.6 S7）；
         // 无明确指向时保留当前激活，也不经旧 request target 拉回旧目标。
         const request = this.freshRequest(current.requestId);
-        const message = this.options.db.prepare("SELECT target_json, feedback_json, review_context_json FROM messages WHERE id=?")
-          .get(messageId) as { target_json: string | null; feedback_json: string | null; review_context_json: string | null } | undefined;
+        const message = this.options.db.open
+          ? this.options.db.prepare("SELECT target_json, feedback_json, review_context_json FROM messages WHERE id=?")
+              .get(messageId) as { target_json: string | null; feedback_json: string | null; review_context_json: string | null } | undefined
+          : undefined;
         if (message && request && this.explicitWorkId(request, message, messageId) !== null) {
           delete this.holder.current.activatedWorkId;
         }
@@ -739,6 +856,7 @@ export class ConversationRunner {
     }
     if (event.type === "message_start" && event.message.role === "assistant") {
       this.subtitleFastFinish = null;
+      this.renderFastFinish = null;
       this.replaceDelta = true;
       this.stepStreamedText = false;
       this.stepToolCalls = 0;
@@ -753,6 +871,9 @@ export class ConversationRunner {
       if (this.subtitleFastFinish && event.toolCallId !== this.subtitleFastFinish.toolCallId) {
         this.subtitleFastFinish = null;
       }
+      if (this.renderFastFinish && !this.lastAssistantToolCallIds.has(event.toolCallId)) {
+        this.renderFastFinish = null;
+      }
       const sourceMessageId = this.holder.current.actionSourceMessageId;
       const guard = this.getOrCreateToolRetryGuard(requestId, sourceMessageId);
       // 仅记录去动态参数后的哈希供执行前 schema 校验失败复用同因计数；正常进入 wrapGuardedTool 后立即删除。
@@ -762,7 +883,43 @@ export class ConversationRunner {
         sourceMessageId,
       });
     }
+    if (
+      event.type === "tool_execution_update"
+      && !current.abortReason
+      && event.toolCallId
+      && DOWNLOAD_PROGRESS_TOOL_NAMES.has(event.toolName)
+    ) {
+      const parsed = parseVerifiedDownloadProgress(event.partialResult);
+      if (parsed) {
+        const prior = this.progressSteps.find(step => step.id === event.toolCallId);
+        if (prior && prior.state === "running") {
+          const label = formatDownloadProgressLabel(event.toolName, parsed);
+          const nowMs = performance.now();
+          const prevState = this.downloadProgressStates.get(event.toolCallId);
+          if (shouldEmitDownloadProgress(prevState, parsed, label, nowMs)) {
+            this.downloadProgressStates.set(event.toolCallId, {
+              lastEmittedAtMs: nowMs,
+              lastReceivedBytes: parsed.receivedBytes,
+              lastPercent: parsed.percent,
+              lastLabel: label,
+            });
+            const updatedStep: RequestProgressStep = {
+              ...prior,
+              label,
+              updatedAt: this.options.clock(),
+            };
+            this.progressSteps = [...this.progressSteps.filter(item => item.id !== event.toolCallId), updatedStep].slice(-8);
+            this.reportProgress("tool_running", label, prior.workId);
+          }
+        }
+      }
+    }
     if (event.type === "tool_execution_end" && event.toolCallId) {
+      this.downloadProgressStates.delete(event.toolCallId);
+      if (event.isError === true) {
+        this.subtitleFastFinish = null;
+        this.renderFastFinish = null;
+      }
       const existingGuard = this.toolRetryGuards.get(requestId);
       const pending = existingGuard?.pendingValidationCalls.get(event.toolCallId);
       if (pending) existingGuard!.pendingValidationCalls.delete(event.toolCallId);
@@ -788,9 +945,11 @@ export class ConversationRunner {
       const label = toolLabel!;
       const prior = this.progressSteps.find(step => step.id === event.toolCallId);
       const candidate: unknown = event.type === "tool_execution_start"
-        ? event.args?.workId ?? (["read", "write", "edit", "bash"].includes(event.toolName) ? this.currentCreativeContext()?.workId : undefined)
-        : prior?.workId ?? (event.toolName === "start_work" && !event.isError ? event.result?.details?.workId : undefined);
-      const work = typeof candidate === "string" && this.holder.current
+        ? event.args?.workId
+          ?? (["read", "write", "edit", "bash"].includes(event.toolName) ? this.currentCreativeContext()?.workId : undefined)
+          ?? (event.toolName === "compose_subtitled_audio" || event.toolName === "subtitle_from_upload" ? this.currentTurnWorkId() : undefined)
+        : prior?.workId ?? ((event.toolName === "start_work" || event.toolName === "subtitle_from_upload" || event.toolName === "compose_subtitled_audio") && !event.isError ? event.result?.details?.workId : undefined);
+      const work = typeof candidate === "string" && this.holder.current && this.options.db.open
         ? getWorkRow(this.options.db, this.holder.current.actorId, candidate) : undefined;
       const workId = work?.conversation_id === this.conversationId ? work.id : undefined;
       const step: RequestProgressStep = { id: event.toolCallId, label,
@@ -822,7 +981,10 @@ export class ConversationRunner {
       this.deltaSequences.set(requestId, seq);
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
-      this.lastAssistantToolCallCount = event.message.content.filter(block => block.type === "toolCall").length;
+      const toolCalls = event.message.content.filter(block => block.type === "toolCall");
+      this.lastAssistantToolCallCount = toolCalls.length;
+      this.lastAssistantToolCallNames = toolCalls.map(block => block.name);
+      this.lastAssistantToolCallIds = new Set(toolCalls.map(block => block.id));
       const text = event.message.content.filter(block => block.type === "text").map(block => block.text).join("");
       // durationMs/timestamp 是 pi-ai 在消息体上原生携带的单次请求时长（单调钟）；缺失就不猜。
       const timing = event.message as { durationMs?: unknown };
@@ -860,7 +1022,7 @@ export class ConversationRunner {
     this.reportProgress("thinking", label, this.currentCreativeContext()?.workId ?? undefined);
   }
   private reportProgress(phase: RequestProgress["phase"], label: string, workId?: string): void {
-    if (!this.current) return;
+    if (!this.current || !this.options.db.open) return;
     const progress: RequestProgress = {
       requestId: this.current.requestId, sequence: this.progressSequence++, phase, label, updatedAt: this.options.clock(),
       steps: this.progressSteps, ...(workId ? { workId } : {}),
@@ -873,8 +1035,16 @@ export class ConversationRunner {
   private stepStreamedText = false;
   private stepToolCalls = 0;
   private lastAssistantToolCallCount = 0;
+  private lastAssistantToolCallNames: string[] = [];
+  private lastAssistantToolCallIds = new Set<string>();
   private priorCompositeToolInTurn = false;
+  private readonly completedRenderIncompatibleCallIds = new Set<string>();
+  private readonly localRenderRunIdsInTurn: string[] = [];
+  private priorWriteToolFailedInTurn = false;
+  private activeShortcut: SubtitleShortcutResolution | null = null;
   private subtitleFastFinish: { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null = null;
+  private renderFastFinish: { runId: string; workId: string; toolCallId: string; toolName: "render_project" | "compose_subtitled_audio" } | null = null;
+  private readonly downloadProgressStates = new Map<string, DownloadProgressThrottleState>();
   private assistantEnd: { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null = null;
   /** 本回合最近一次原生边界事件（失败归因用；见 onSessionEvent 顶部说明）。 */
   private lastNativeBoundary: { type: string; at: number } | null = null;
@@ -958,9 +1128,22 @@ export class ConversationRunner {
   // 再次会话唯一作品。原消息 target 只负责初始化——成功激活后不能在每次
   // 原生调用时被它重新覆盖；不明确时只读 Skill 资源，不进入工程。每次原生
   // 调用重新解析，不捕获首次的作品闭包；无指向的后续调用不覆盖激活（§11.6 S7）。
+  private currentTurnWorkId(): string | undefined {
+    const current = this.current;
+    if (!current || !this.holder.current || !this.options.db.open) return undefined;
+    if (this.activeShortcut?.kind === "continue") return this.activeShortcut.workId;
+    if (this.holder.current.activatedWorkId) return this.holder.current.activatedWorkId;
+    const request = this.freshRequest(current.requestId);
+    if (!request) return undefined;
+    const message = this.options.db.prepare("SELECT target_json, feedback_json, review_context_json FROM messages WHERE id=?")
+      .get(this.holder.current.actionSourceMessageId) as { target_json: string | null; feedback_json: string | null; review_context_json: string | null } | undefined;
+    if (!message) return undefined;
+    return this.explicitWorkId(request, message, this.holder.current.actionSourceMessageId) ?? undefined;
+  }
+
   private currentCreativeContext(): CreativeToolContext | null {
     const current = this.current;
-    if (!current || current.abortReason || !this.holder.current || this.holder.current.continuation) return null;
+    if (!current || current.abortReason || !this.holder.current || this.holder.current.continuation || this.activeShortcut) return null;
     const request = this.freshRequest(current.requestId);
     if (!request || request.state !== "running" || request.execution_epoch !== current.epoch || request.stop_requested) return null;
     const message = this.options.db.prepare("SELECT target_json, feedback_json, review_context_json FROM messages WHERE id=?")
@@ -977,7 +1160,7 @@ export class ConversationRunner {
 
   private currentContext(): string | null {
     const current = this.current;
-    if (!current || current.abortReason || !this.holder.current) return null;
+    if (!current || current.abortReason || !this.holder.current || !this.options.db.open) return null;
     const sourceId = this.holder.current.actionSourceMessageId;
     const envelope = readTurnEnvelope(this.options.db, current.requestId, sourceId, current.epoch);
     if (!envelope) return null;
@@ -1041,6 +1224,13 @@ export class ConversationRunner {
           },
         }
       : envelope.productionIndex;
+    const currentRequestLocalRuns = !activeCont && this.localRenderRunIdsInTurn.length > 0
+      ? inspectRequestLocalRenderStatuses(this.options.db, {
+          ownerId: request.owner_id,
+          conversationId: this.conversationId,
+          requestId: request.id,
+        }, this.localRenderRunIdsInTurn)
+      : [];
     const context = {
       conversationId: this.conversationId,
       requestId: request.id,
@@ -1069,11 +1259,24 @@ export class ConversationRunner {
       artifacts: scopedArtifacts,
       proposalsPreparedThisRequest: envelope.prepared,
       deliveryClosed: request.delivery_closed === 1,
+      ...(currentRequestLocalRuns.length > 0 ? { currentRequestLocalRuns } : {}),
       ...(activeCont ? { activeContinuation: allowedAssets ? { ...activeCont, allowedAssets } : activeCont } : {}),
       ...(activeContinuations.length > 0 ? { activeContinuations } : {}),
       ...(directorContext ? { directorContext } : {}),
     };
-    return `[frame-current-state]${JSON.stringify(context)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。`;
+    const activeShortcut = this.activeShortcut
+      && !activeCont
+      && this.activeShortcut.requestId === request.id
+      && this.activeShortcut.messageId === this.holder.current.actionSourceMessageId
+      ? this.activeShortcut
+      : null;
+    const shortcutNotice = activeShortcut
+      ? `\n[frame-turn-guidance]\n${activeShortcut.hint}`
+      : "";
+    const localRunNotice = currentRequestLocalRuns.length > 0
+      ? "\n本请求已受理的本地渲染实时状态见 currentRequestLocalRuns；回复时请严格依据该实时状态与真实产物，未终结时仅陈述不含时态的已提交事实并引导查看工作台实时状态卡，不得凭旧 queued 回执催等或误称成功。"
+      : "";
+    return `[frame-current-state]${JSON.stringify(context)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。${shortcutNotice}${localRunNotice}`;
   }
 
   private async runTurn(request: RequestRow, epoch: number, claimedAt: string, claimPerfNow = performance.now()): Promise<void> {
@@ -1081,7 +1284,10 @@ export class ConversationRunner {
     this.current = { requestId: request.id, epoch, abortReason: null };
     this.assistantEnd = null; this.contextSequence = 0; this.compactionFailed = false; this.streamedText = false;
     this.stepStreamedText = false; this.stepToolCalls = 0;
-    this.lastAssistantToolCallCount = 0; this.priorCompositeToolInTurn = false; this.subtitleFastFinish = null;
+    this.lastAssistantToolCallCount = 0; this.lastAssistantToolCallNames = []; this.lastAssistantToolCallIds = new Set();
+    this.priorCompositeToolInTurn = false; this.completedRenderIncompatibleCallIds.clear(); this.localRenderRunIdsInTurn.length = 0; this.priorWriteToolFailedInTurn = false;
+    this.activeShortcut = null; this.subtitleFastFinish = null; this.renderFastFinish = null;
+    this.downloadProgressStates.clear();
     this.progressSequence = 0; this.progressSteps = []; this.replaceDelta = true;
     this.lastNativeBoundary = null;
     const timing = this.nativeTiming = new NativeTurnTiming(
@@ -1109,8 +1315,10 @@ export class ConversationRunner {
         return;
       }
       // 领取后再次核对明确继续绑定的审阅来源，防止排队期间换稿或改版后仍继续执行旧版。
+      let initialMessageForShortcut: ReturnType<typeof getMessageRow> | undefined;
       if (!startedContinuation) {
         const initialMessage = getMessageRow(this.options.db, request.owner_id, request.message_id);
+        initialMessageForShortcut = initialMessage;
         try {
           verifyMessageContinueBindings(this.options.db, {
             ownerId: request.owner_id,
@@ -1291,7 +1499,21 @@ export class ConversationRunner {
         recovery = conversation.pi_checkpoint_json;
       }
       const session = await this.ensureSession(conversation.pi_session_id, recovery, selection);
-      this.applyTurnToolPolicy(session, Boolean(startedContinuation));
+      const hasShortcutTrigger = Boolean(
+        initialMessageForShortcut
+        && (
+          (initialMessageForShortcut.uploads_json !== null && initialMessageForShortcut.uploads_json !== "[]")
+          || initialMessageForShortcut.review_context_json !== null
+        ),
+      );
+      const shortcut = !startedContinuation
+        && hasShortcutTrigger
+        && request.skill_id === null
+        && this.pendingSteerSources.length === 0
+        && this.steering.size === 0
+        ? resolveSubtitleShortcut(this.options.db, request.id, request.message_id)
+        : null;
+      this.applyTurnToolPolicy(session, Boolean(startedContinuation), shortcut);
       const before = this.freshRequest(request.id);
       if (!before || before.state !== "running" || before.execution_epoch !== epoch || before.stop_requested) {
         outcome = "stopped";
@@ -1496,9 +1718,10 @@ export class ConversationRunner {
           // 自身超限/停止引发的中止可能以 error stopReason 收尾，不算供应商失败；结局由下方 abortReason 归类。
           const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
           const fastFinish = this.subtitleFastFinish as { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null;
-          const liveBeforeFastFinish = fastFinish ? this.freshRequest(request.id) : undefined;
-          const canCommitSubtitleFastFinish = Boolean(
-            fastFinish
+          const renderFinish = this.renderFastFinish as { runId: string; workId: string; toolCallId: string; toolName: "render_project" | "compose_subtitled_audio" } | null;
+          const liveBeforeFastFinish = (fastFinish || renderFinish) ? this.freshRequest(request.id) : undefined;
+          const canCommitDeterministicFinish = Boolean(
+            this.options.db.open
             && !preOutputRetryTimedOut
             && !selfAborted
             && outcome === "completed"
@@ -1509,7 +1732,7 @@ export class ConversationRunner {
             && session.pendingMessageCount === 0
             && !session.agent.hasQueuedMessages(),
           );
-          if (canCommitSubtitleFastFinish && fastFinish) {
+          if (canCommitDeterministicFinish && fastFinish) {
             // 收尾前重读数据库实时状态，捕获用户在收尾前刚保存 v2 或已认可等并发变化。
             const liveStatus = inspectSubtitleDeliveryStatus(
               this.options.db,
@@ -1520,25 +1743,18 @@ export class ConversationRunner {
             if (memoryNotice) failureNotice = memoryNotice;
             assistantText = formatSubtitleDeliveryReply(liveStatus, { mode: "direct", includeReviewNotice: true });
             const piHistoryText = formatSubtitleDeliveryReply(liveStatus, { mode: "direct", includeReviewNotice: false });
-            // 将不含转写摘录的确定性答复写入 Pi 会话树，保持 toolResult -> assistant -> 下轮 user 的跨供应商合法交替角色。
-            session.sessionManager.appendMessage({
-              role: "assistant",
-              content: [{ type: "text", text: piHistoryText }],
-              api: selection.model.api,
-              provider: selection.model.provider,
-              model: selection.model.id,
-              usage: {
-                input: 0,
-                output: 0,
-                cacheRead: 0,
-                cacheWrite: 0,
-                totalTokens: 0,
-                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-              },
-              stopReason: "stop",
-              timestamp: Date.now(),
-            });
-            session.agent.state.messages = session.sessionManager.buildSessionProjection().messages;
+            this.appendDeterministicAssistantHistory(session, selection, piHistoryText);
+          } else if (canCommitDeterministicFinish && renderFinish) {
+            // 收尾前重读数据库实时 run 状态与真实产物，绝不凭旧 queued 工具回执催等或误称成功。
+            const liveRenderStatus = inspectRenderDeliveryStatus(
+              this.options.db,
+              { ownerId: request.owner_id, conversationId: this.conversationId },
+              renderFinish.runId,
+            );
+            assistantText = liveRenderStatus
+              ? formatRenderDeliveryReply(liveRenderStatus)
+              : "已提交本地渲染任务；实时进度与成片结果请以当前作品工作台状态卡为准。";
+            this.appendDeterministicAssistantHistory(session, selection, assistantText);
           } else if (preOutputRetryTimedOut) {
             // 零输出瞬时上游失败后在回卷/退避窗口内触达超时：如实落 failed 并保留上游失败提示，不可误判 completed。
             outcome = "failed";
@@ -1591,9 +1807,17 @@ export class ConversationRunner {
       this.session?.clearQueue();
       this.restoreNormalTools();
       this.pendingSteerSources.length = 0;
+      this.activeShortcut = null;
       this.subtitleFastFinish = null;
+      this.renderFastFinish = null;
       this.priorCompositeToolInTurn = false;
+      this.completedRenderIncompatibleCallIds.clear();
+      this.localRenderRunIdsInTurn.length = 0;
+      this.priorWriteToolFailedInTurn = false;
       this.lastAssistantToolCallCount = 0;
+      this.lastAssistantToolCallNames = [];
+      this.lastAssistantToolCallIds = new Set();
+      this.downloadProgressStates.clear();
       // 同步摘除当前回合上下文：之后的 steer 不可能落进本回合，工具调用立刻失去上下文。
       if (this.current?.requestId === request.id) this.current = null;
       this.nativeTiming = null;
@@ -1610,7 +1834,7 @@ export class ConversationRunner {
       const finalizedAt = this.finalizeTurn(request, epoch, outcome, assistantText, abortReason, failureNotice, timing.lastResponseStatus, toolLoopContext);
       if (!finalizedAt) {
         this.options.hub.clearDeltas(this.conversationId, request.id);
-      } else {
+      } else if (this.options.db.open) {
         const rawDiagnostic = timing.buildDiagnostic({
           requestId: request.id,
           conversationId: this.conversationId,
@@ -1633,7 +1857,141 @@ export class ConversationRunner {
   }
 
   private freshRequest(requestId: string): RequestRow | undefined {
+    if (!this.options.db.open) return undefined;
     return this.options.db.prepare("SELECT * FROM requests WHERE id = ?").get(requestId) as RequestRow | undefined;
+  }
+
+  private appendDeterministicAssistantHistory(session: AgentSession, selection: PiModelSelection, text: string): void {
+    // 将不含私密转写摘录的确定性答复写入 Pi 会话树，保持 toolResult -> assistant -> 下轮 user 的跨供应商合法交替角色。
+    session.sessionManager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text }],
+      api: selection.model.api,
+      provider: selection.model.provider,
+      model: selection.model.id,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      timestamp: Date.now(),
+    });
+    session.agent.state.messages = session.sessionManager.buildSessionProjection().messages;
+  }
+
+  private hasPriorRenderIncompatibleTool(): boolean {
+    for (const callId of this.completedRenderIncompatibleCallIds) {
+      if (!this.lastAssistantToolCallIds.has(callId)) return true;
+    }
+    return false;
+  }
+
+  private resolveRenderFastFinishWorkId(requestId: string, epoch: number): string | null {
+    if (!this.options.db.open) return null;
+    const active = this.holder.current;
+    if (
+      !active
+      || active.continuation
+      || active.conversationId !== this.conversationId
+      || active.requestId !== requestId
+      || active.executionEpoch !== epoch
+    ) {
+      return null;
+    }
+    if (this.hasPriorRenderIncompatibleTool() || this.priorWriteToolFailedInTurn) return null;
+    if (!isRenderFastFinishBatch(this.lastAssistantToolCallNames)) return null;
+    if (this.pendingSteerSources.length > 0 || (this.session?.pendingMessageCount ?? 0) > 0 || this.session?.agent.hasQueuedMessages()) return null;
+    const liveReq = this.freshRequest(requestId);
+    if (
+      !liveReq
+      || liveReq.owner_id !== active.actorId
+      || liveReq.conversation_id !== this.conversationId
+      || liveReq.state !== "running"
+      || liveReq.execution_epoch !== epoch
+      || liveReq.stop_requested
+      || liveReq.delivery_closed
+      || liveReq.skill_id !== null
+      || active.actionSourceMessageId !== liveReq.message_id
+    ) {
+      return null;
+    }
+    // 仅允许精确普通字幕继续按钮与契约对应的单目标续作触发 terminate；
+    // 任何夹带其他任务/自由文本或非字幕继续的请求均走完整 Pi + 实时状态投影。
+    if (
+      this.activeShortcut?.kind === "continue"
+      && this.activeShortcut.requestId === requestId
+      && this.activeShortcut.messageId === liveReq.message_id
+    ) {
+      return this.activeShortcut.workId;
+    }
+    const userRows = this.options.db.prepare(`
+      SELECT id, text, review_context_json FROM messages
+      WHERE conversation_id = ? AND owner_id = ? AND request_id = ? AND role = 'user' AND kind = 'chat'
+      ORDER BY created_seq ASC
+    `).all(this.conversationId, liveReq.owner_id, requestId) as Array<{
+      id: string;
+      text: string;
+      review_context_json: string | null;
+    }>;
+    if (userRows.length !== 1 || userRows[0]?.id !== liveReq.message_id) return null;
+    const rawReviewContext = userRows[0].review_context_json;
+    if (!rawReviewContext) return null;
+    const reviewContext = JSON.parse(rawReviewContext) as ReviewContext;
+    if (!isSourceBoundContinueContext(reviewContext) || reviewContext.intent !== "continue" || reviewContext.source.kind !== "artifact_revision") {
+      return null;
+    }
+    const work = getWorkRow(this.options.db, liveReq.owner_id, reviewContext.workId);
+    if (!work || work.conversation_id !== this.conversationId) return null;
+    const state = parseCreationState(work);
+    const group = state.groups.find(entry => entry.id === reviewContext.groupId);
+    const item = group?.items.find(entry => entry.id === reviewContext.itemId);
+    if (
+      !item
+      || item.role !== "subtitle"
+      || !item.draft
+      || !item.approved
+      || !sameContentSource(item.draft, reviewContext.source)
+      || !sameContentSource(item.approved, reviewContext.source)
+    ) {
+      return null;
+    }
+    const subRev = getRevisionRow(this.options.db, reviewContext.source.artifactId, reviewContext.source.revisionId);
+    if (!subRev || subRev.digest !== reviewContext.source.digest || subRev.revision_number < 1) return null;
+    const expectedText = buildSubtitleContinueButtonText(item.label, subRev.revision_number).normalize("NFKC").trim();
+    if (userRows[0].text.normalize("NFKC").trim() !== expectedText) return null;
+    return work.id;
+  }
+
+  private resolveRenderFastFinishCandidate(
+    requestId: string,
+    epoch: number,
+    toolCallId: string,
+    toolName: "render_project" | "compose_subtitled_audio",
+    toolResult: unknown,
+  ): { runId: string; workId: string; toolCallId: string; toolName: "render_project" | "compose_subtitled_audio" } | null {
+    const expectedWorkId = this.resolveRenderFastFinishWorkId(requestId, epoch);
+    if (!expectedWorkId) return null;
+    const active = this.holder.current;
+    if (!active) return null;
+    const details = (toolResult as { details?: unknown } | null)?.details as { runId?: unknown } | undefined;
+    if (!details || typeof details.runId !== "string" || !details.runId) return null;
+    const verified = verifyLocalRenderRunForFastFinish(
+      this.options.db,
+      { ownerId: active.actorId, conversationId: this.conversationId, requestId },
+      details.runId,
+      expectedWorkId,
+    );
+    if (!verified) return null;
+    return {
+      runId: verified.runId,
+      workId: verified.workId,
+      toolCallId,
+      toolName,
+    };
   }
 
   private resolveSubtitleFastFinishCandidate(
@@ -1642,6 +2000,7 @@ export class ConversationRunner {
     toolCallId: string,
     toolResult: unknown,
   ): { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null {
+    if (!this.options.db.open) return null;
     const active = this.holder.current;
     if (
       !active
@@ -1736,6 +2095,7 @@ export class ConversationRunner {
     responseStatus: number | null = null,
     toolLoopContext: ToolLoopAbortContext | null = null,
   ): string | undefined {
+    if (!this.options.db.open) return undefined;
     const now = this.options.clock();
     const committed = this.options.db.transaction(() => {
       const fresh = this.freshRequest(request.id);
@@ -1795,6 +2155,13 @@ export class ConversationRunner {
         if (disposition !== "queued" || (messageId === undefined && !live())) return "not_running";
         source.accept();
         accepted = true;
+        this.subtitleFastFinish = null;
+        this.renderFastFinish = null;
+        // 捷径收窄轮一旦受理中途插话，立刻恢复普通活动工具集，确保 Pi prepareNextTurn 向模型声明完整能力。
+        if (this.activeShortcut) {
+          this.activeShortcut = null;
+          this.restoreNormalTools();
+        }
         return "applied";
       } finally {
         const index = this.pendingSteerSources.indexOf(source);

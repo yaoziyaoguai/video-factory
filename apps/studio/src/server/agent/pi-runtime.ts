@@ -10,6 +10,7 @@ import { InMemoryCredentialStore, fauxProvider, type FauxProviderHandle, type Mo
 import { findNativeTextModel, thinkingCapabilityOf } from "./text-model.js";
 import { AgentError } from "./errors.js";
 import { isContinuationActiveToolName } from "./director/continuation.js";
+import { COMPOSE_SUBTITLED_AUDIO_TOOL_NAME, SUBTITLE_FROM_UPLOAD_TOOL_NAME } from "./subtitle-shortcut.js";
 import { HistoryImageCache } from "./image-projection.js";
 import {
   createAgentSession, DefaultResourceLoader, formatDimensionNote, formatSkillsForPrompt, ModelRuntime, SessionManager, SettingsManager,
@@ -79,6 +80,8 @@ export interface PiTurnDiagnosticHooks {
   onProviderResponse?: (status: number) => void;
   /** 宿主基于数据库真实活跃接续状态判断当前是否为受控续剪回合（绝不信任 prompt 文本）。 */
   isContinuationTurn?: () => boolean;
+  /** 宿主基于已验证捷径决定返回当前收窄通道类型，供托管工具跳过与 beforeToolCall 纵深防御复用。 */
+  activeShortcutKind?: () => "upload" | "continue" | null;
   /** 仅对 CreativeRunner 注入的原生工具（read/write/edit/bash）调用一次，复用宿主同一守卫且不重复包装业务工具。 */
   wrapTool?: (tool: ToolDefinition) => ToolDefinition;
 }
@@ -224,8 +227,8 @@ export class PiRuntimeHost {
         pi.on("before_provider_request", (event, ctx) => {
           turnHooks?.onProviderRequest?.();
           if (ctx.model?.api === "openai-responses") {
-            // 受控自动续剪仅限本地免费混剪，跳过联网搜索注入。
-            if (turnHooks?.isContinuationTurn?.()) return;
+            // 受控自动续剪与字幕捷径收窄轮仅限本地白名单工具，跳过托管联网搜索注入。
+            if (turnHooks?.isContinuationTurn?.() || turnHooks?.activeShortcutKind?.()) return;
             const payload = event.payload as { tools?: unknown[]; reasoning?: { effort?: string } };
             // OpenAI 的 GPT-5 在 minimal 档不接受联网工具，保留用户选择的推理档位。
             if (ctx.model.id === "gpt-5" && payload.reasoning?.effort === "minimal") return;
@@ -408,6 +411,13 @@ export class PiRuntimeHost {
     session.agent.beforeToolCall = async (context, signal) => {
       if (turnHooks?.isContinuationTurn?.() && !isContinuationActiveToolName(context.toolCall.name)) {
         return { block: true, reason: "自动接续阶段仅允许读取本次绑定运行/提案/作品与允许清单内素材并做本地免费混剪，禁止调用该工具。" };
+      }
+      const shortcutKind = turnHooks?.activeShortcutKind?.() ?? null;
+      if (context.toolCall.name === SUBTITLE_FROM_UPLOAD_TOOL_NAME && shortcutKind !== "upload") {
+        return { block: true, reason: "当前回合未开启上传直出字幕通道，请使用常规工具。" };
+      }
+      if (context.toolCall.name === COMPOSE_SUBTITLED_AUDIO_TOOL_NAME && shortcutKind !== "continue") {
+        return { block: true, reason: "当前回合未开启已认可字幕快捷合成通道，请使用常规工具。" };
       }
       if (businessToolNames.has(context.toolCall.name) && !isDeepStrictEqual(context.toolCall.arguments, context.args)) {
         return { block: true, reason: "工具参数不符合严格类型合同，不能隐式转换或删除字段。请按声明重新提供。" };
