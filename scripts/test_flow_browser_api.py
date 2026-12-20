@@ -2890,6 +2890,107 @@ class FlowBrowserApiTests(unittest.TestCase):
         self.assertIn("error context=http_dispatch exc=BrokenPipeError", err_media.getvalue())
         self.assertNotIn("response_disconnect", err_media.getvalue())
 
+    def test_first_frame_unavailable_capability_hint_allowlist_on_quote_and_pre_submit(self) -> None:
+        """UDS /quote and pre-submit /tasks forward ONLY allowlisted capabilityHint and strip arbitrary strings."""
+        sha = "a1b2c3d4" + "0" * 56
+        quote_body = {
+            "channel": "flow_video",
+            "modelId": "omni-flash-1.2",
+            "prompt": "首帧暂缺提示核价验证",
+            "parameters": {
+                "durationSeconds": 15,
+                "aspectRatio": "16:9",
+                "resolution": "720p",
+                "audioMode": "native",
+                "imageInputs": [{"role": "first_frame", "sha256": sha}],
+            },
+            "outputCount": 1,
+        }
+
+        def raise_hinted(hint: str | None) -> Any:
+            def _handler(_req: Any) -> Any:
+                err = api.UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if hint is not None:
+                    err.capability_hint = hint  # type: ignore[attr-defined]
+                raise err
+
+            return _handler
+
+        # 1) /quote 白名单提示透传
+        self.driver.quote_handler = raise_hinted("first_frame_slot_unavailable")
+        st_ok, _, raw_ok = uds_request(self.socket_path, "POST", "/quote", quote_body)
+        self.assertEqual(st_ok, 422)
+        body_ok = json.loads(raw_ok)
+        self.assertEqual(body_ok["code"], "CAPABILITY_UNAVAILABLE")
+        self.assertIs(body_ok["notSubmitted"], True)
+        self.assertEqual(body_ok.get("capabilityHint"), "first_frame_slot_unavailable")
+
+        # 2) /quote 非白名单提示严格剥离，零原文泄露
+        self.driver.quote_handler = raise_hinted("RAW_SECRET_PAGE_TEXT https://leak.example")
+        st_strip, _, raw_strip = uds_request(self.socket_path, "POST", "/quote", quote_body)
+        self.assertEqual(st_strip, 422)
+        body_strip = json.loads(raw_strip)
+        self.assertNotIn("capabilityHint", body_strip)
+        self.assertNotIn("RAW_SECRET_PAGE_TEXT", raw_strip.decode("utf-8"))
+
+        # 3) /tasks 提交前拒绝同样仅透传白名单提示，并过滤非法提示
+        self.driver.quote_handler = None
+        img_bytes = make_test_png(self.tmp / "ff_hint.png").read_bytes()
+        img_sha = sha256_bytes(img_bytes)
+        img_b64 = base64.b64encode(img_bytes).decode("ascii")
+        for tag, hint_val, expect_hint in (
+            ("allow", "first_frame_slot_unavailable", "first_frame_slot_unavailable"),
+            ("strip", "LEAK_UNEXPECTED_HINT", None),
+        ):
+            st_q, _, raw_q = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": f"提交前首帧提示-{tag}",
+                    "parameters": {
+                        "durationSeconds": 15,
+                        "aspectRatio": "16:9",
+                        "resolution": "720p",
+                        "audioMode": "native",
+                        "imageInputs": [{"role": "first_frame", "sha256": img_sha}],
+                    },
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st_q, 200)
+            q_json = json.loads(raw_q)
+            self.driver.submit_handler = raise_hinted(hint_val)
+            st_t, _, raw_t = uds_request(
+                self.socket_path,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": f"att-ff-hint-{tag}",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": f"提交前首帧提示-{tag}",
+                    "parameters": q_json["parameters"],
+                    "outputCount": 1,
+                    "quoteId": q_json["quoteId"],
+                    "maxCredits": 20,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                    "images": [{"role": "first_frame", "mimeType": "image/png", "dataBase64": img_b64}],
+                },
+            )
+            self.assertEqual(st_t, 422)
+            t_json = json.loads(raw_t)
+            self.assertEqual(t_json["code"], "CAPABILITY_UNAVAILABLE")
+            self.assertIs(t_json["notSubmitted"], True)
+            if expect_hint is not None:
+                self.assertEqual(t_json.get("capabilityHint"), expect_hint)
+            else:
+                self.assertNotIn("capabilityHint", t_json)
+                self.assertNotIn("LEAK_UNEXPECTED_HINT", raw_t.decode("utf-8"))
+        self.driver.submit_handler = None
+
 
 if __name__ == "__main__":
     unittest.main()

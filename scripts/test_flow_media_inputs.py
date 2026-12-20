@@ -4167,6 +4167,57 @@ class OfficialReferencePickerAndPromptBoxChipTests(unittest.TestCase):
                 if act == "cancel":
                     state["dialog_open"] = False
                     return {"ok": True, "found": True, "do_action": True}
+            if cmd == "picker_select_image_row":
+                want_proj, want_fn, want_st, sel_mode = args[1], args[2], args[3], args[4]
+                snap_now = build_snap()
+                if want_proj and state["project_id"] != want_proj:
+                    return {"ok": True, "do_action": False, "action_attempted": False, "ready_for_bbox_click": False, "reason": "PROJECT_MISMATCH"}
+                rows_info = ui._inspect_reference_picker_rows(snap_now, filename=want_fn, stem=want_st)
+                if len(rows_info["ready_rows"]) != 1 or rows_info["uploading_rows"] or rows_info["other_matching_rows"]:
+                    return {"ok": True, "do_action": False, "action_attempted": False, "ready_for_bbox_click": False, "reason": "AMBIGUOUS_OR_NOT_READY"}
+                picked_ctrl = rows_info["ready_rows"][0]
+                picked_name = picked_ctrl["name"]
+                if sel_mode == "bbox":
+                    if {"focused", "selected"} & set(picked_ctrl.get("states", ())):
+                        return {"ok": True, "ready_for_bbox_click": False, "reason": "ALREADY_FOCUSED"}
+                    state["row_clicks"] += 1
+                    return {"ok": True, "ready_for_bbox_click": True, "bbox": list(picked_ctrl["bbox"]), "in_viewport": True}
+                state["row_clicks"] += 1
+                cur_mode = image_specs[min(state["pending_upload_idx"], len(image_specs) - 1)][2]
+                if cur_mode == "path_b":
+                    # 现场路径 B：再次打开已有上次选中，点精确 list item 直接关弹层并挂 1 枚“素材”片
+                    attach_one_chip()
+                    return {"ok": True, "do_action": True, "action_attempted": True, "bbox": list(picked_ctrl["bbox"]), "in_viewport": True}
+                # 现场路径 A：首次点击仅让该精确行 focused（不加 selected），并启用唯一“添加到提示”
+                for r in state["library_rows"]:
+                    r["focused"] = False
+                    r["selected"] = False
+                for r in state["library_rows"]:
+                    if r["name"] == picked_name:
+                        if not no_focus_after_row_click:
+                            r["focused"] = True
+                        break
+                if ambiguous_other_selected:
+                    for r in state["library_rows"]:
+                        if r["name"] != picked_name:
+                            r["selected"] = True
+                            break
+                state["add_btn_enabled"] = not add_btn_stays_disabled
+                return {"ok": True, "do_action": True, "action_attempted": True, "bbox": list(picked_ctrl["bbox"]), "in_viewport": True}
+            if cmd == "picker_click_add_to_prompt":
+                want_proj, want_fn, want_st = args[1], args[2], args[3]
+                snap_now = build_snap()
+                if want_proj and state["project_id"] != want_proj:
+                    return {"ok": True, "do_action": False, "action_attempted": False, "reason": "PROJECT_MISMATCH"}
+                rows_info = ui._inspect_reference_picker_rows(snap_now, filename=want_fn, stem=want_st)
+                if len(rows_info["ready_rows"]) != 1 or not ({"focused", "selected"} & set(rows_info["ready_rows"][0].get("states", ()))):
+                    return {"ok": True, "do_action": False, "action_attempted": False, "reason": "NOT_FOCUSED"}
+                add_ctrl = ui._find_picker_add_to_prompt_button(snap_now, require_enabled=True)
+                if add_ctrl is None:
+                    return {"ok": True, "do_action": False, "action_attempted": False, "reason": "ADD_BUTTON_UNAVAILABLE"}
+                state["add_to_prompt_clicks"] += 1
+                attach_one_chip()
+                return {"ok": True, "do_action": True, "action_attempted": True, "bbox": list(add_ctrl["bbox"]), "in_viewport": True}
             if cmd == "act":
                 idx = int(args[1])
                 snap_now = build_snap()
@@ -4394,7 +4445,11 @@ class OfficialReferencePickerAndPromptBoxChipTests(unittest.TestCase):
                 if label in ("duplicate_same_name_picker_row", "wrong_media_type_video_row", "wrong_extension_row"):
                     self.assertEqual(out["state"]["row_clicks"], 0)
                     self.assertEqual(out["state"]["add_to_prompt_clicks"], 0)
-                if label in ("no_focus_after_row_click", "ambiguous_other_row_selected", "add_button_stays_disabled", "path_b_closes_without_chip"):
+                if label == "no_focus_after_row_click":
+                    # 证实未获焦点时允许至多 1 次安全重定位（初始 1 次 + 重定位 1 次 = 2），绝不继续重试或点击“添加到提示”
+                    self.assertEqual(out["state"]["row_clicks"], 2)
+                    self.assertEqual(out["state"]["add_to_prompt_clicks"], 0)
+                if label in ("ambiguous_other_row_selected", "add_button_stays_disabled", "path_b_closes_without_chip"):
                     self.assertEqual(out["state"]["row_clicks"], 1)
                     self.assertEqual(out["state"]["add_to_prompt_clicks"], 0)
                 if label == "project_route_switched_on_attach":
@@ -4473,6 +4528,730 @@ class OfficialReferencePickerAndPromptBoxChipTests(unittest.TestCase):
         self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
         mock_enter.assert_not_called()
         mock_click.assert_not_called()
+
+    def test_p0_global_upload_marker_in_grid_or_unrelated_row_does_not_stall_composer_slots(self) -> None:
+        """P0 root cause: grid tile / unrelated picker row / pasted prompt text containing upload words must not stall composer."""
+        # 1) 项目网格旧卡、无关选择器行、已粘贴提示词里含“正在上传/uploading”均不得把 composer 判成 uploading=True
+        scoped_snap = {
+            "controls": [
+                {
+                    "index": 0,
+                    "role": "entry",
+                    "name": "请描述视频内容",
+                    "text": "镜头里屏幕正在上传进度条",
+                    "description": "",
+                    "in_grid": False,
+                    "in_menu": False,
+                    "in_prompt_box": True,
+                    "states": ["enabled", "editable", "multi line", "sensitive", "showing", "visible"],
+                    "bbox": [420, 620, 500, 44],
+                },
+                {
+                    "index": 1,
+                    "role": "list item",
+                    "name": "正在上传 older_other_clip.mp4 视频",
+                    "text": "\ufffcolder_other_clip.mp4视频",
+                    "description": "",
+                    "in_grid": False,
+                    "in_menu": False,
+                    "states": ["focusable", "selectable", "sensitive", "showing", "visible"],
+                    "bbox": [100, 260, 260, 48],
+                },
+                {
+                    "index": 2,
+                    "role": "list item",
+                    "name": "00_reference_a1b2c3d4_8899aabb.jpg 图片",
+                    "text": "\ufffc00_reference_a1b2c3d4_8899aabb.jpg图片",
+                    "description": "",
+                    "in_grid": False,
+                    "in_menu": False,
+                    "states": ["enabled", "focusable", "selectable", "sensitive", "showing", "visible"],
+                    "bbox": [100, 200, 260, 48],
+                },
+            ],
+            "cards": [
+                {
+                    "card_id": "tile-old-grid-1",
+                    "name": "正在上传旧素材",
+                    "texts": ["正在上传旧素材", "uploading old asset"],
+                    "is_grid_tile": True,
+                    "video_thumbnail": False,
+                    "bbox": [40, 100, 220, 140],
+                }
+            ],
+            "texts": [
+                "正在上传旧素材",
+                "uploading old asset",
+                "正在上传 older_other_clip.mp4 视频",
+                "镜头里屏幕正在上传进度条",
+                "00_reference_a1b2c3d4_8899aabb.jpg 图片",
+            ],
+        }
+        slots = ui._inspect_composer_media_slots(scoped_snap)
+        self.assertFalse(slots["uploading"])
+        self.assertIsNone(slots["upload_error"])
+
+        # 2) 真正的提示框内上传状态（prompt_box_uploading 或独立非网格/非列表/非输入上传提示）仍必须判 uploading=True
+        real_uploading_snap = {
+            "controls": [],
+            "cards": [],
+            "texts": ["正在上传媒体"],
+        }
+        self.assertTrue(ui._inspect_composer_media_slots(real_uploading_snap)["uploading"])
+
+        # 3) 真实编译的 _ATSPI_HELPER_SCRIPT walk()：网格内“正在上传”不置 prompt_box_uploading，提示框内“正在上传”必置 True
+        desktop = _FakeAtspiDesktop(address_url="https://flow.google.com/project/proj-upload-scope", with_file_dialog=False)
+        grid_card = desktop._node(
+            "section",
+            attrs={"tag": "flow-grid-tile-container"},
+            children=[desktop._node("static", "正在上传旧卡片")],
+        )
+        prompt_box = desktop._node(
+            "section",
+            attrs={"tag": "flow-base-prompt-box"},
+            children=[desktop._node("entry", "请描述视频内容", text="", states=["enabled", "editable", "multi line", "sensitive", "showing", "visible"])],
+        )
+        desktop._extra_doc_children = [grid_card, prompt_box]
+        desktop._rebuild()
+        rc, snap_grid_only = desktop.run("snapshot")
+        self.assertEqual(rc, 0)
+        self.assertFalse(snap_grid_only.get("prompt_box_uploading", False))
+        self.assertFalse(ui._inspect_composer_media_slots(snap_grid_only)["uploading"])
+
+        prompt_box_busy = desktop._node(
+            "section",
+            attrs={"tag": "flow-base-prompt-box"},
+            children=[
+                desktop._node("static", "正在上传"),
+                desktop._node("entry", "请描述视频内容", text="", states=["enabled", "editable", "multi line", "sensitive", "showing", "visible"]),
+            ],
+        )
+        desktop._extra_doc_children = [grid_card, prompt_box_busy]
+        desktop._rebuild()
+        rc2, snap_pb_busy = desktop.run("snapshot")
+        self.assertEqual(rc2, 0)
+        self.assertTrue(snap_pb_busy.get("prompt_box_uploading"))
+        self.assertTrue(ui._inspect_composer_media_slots(snap_pb_busy)["uploading"])
+
+    def test_p0_real_atspi_picker_live_verified_select_and_add_resists_index_drift_and_rejects_ambiguity(self) -> None:
+        """P0 root cause: live AT-SPI picker commands verify exact filename+nonce+image type, project, focus, and viewport bbox."""
+        target_name = "00_reference_a1b2c3d4_ccdd1122.jpg"
+        target_stem = "00_reference_a1b2c3d4_ccdd1122"
+        desktop = _FakeAtspiDesktop(address_url="https://flow.google.com/project/proj-live-picker", with_file_dialog=False)
+
+        old_video = desktop._node(
+            "list item",
+            "legacy_clip.mp4 视频",
+            text="\ufffclegacy_clip.mp4视频",
+            states=["enabled", "focusable", "selectable", "focused", "sensitive", "showing", "visible"],
+            bbox=(100, 260, 260, 48),
+        )
+        top_new_img = desktop._node(
+            "list item",
+            f"{target_name} 图片",
+            text=f"\ufffc{target_name}图片",
+            states=["enabled", "focusable", "selectable", "sensitive", "showing", "visible"],
+            bbox=(100, 196, 260, 48),
+        )
+        add_btn = desktop._node(
+            "button",
+            "添加到提示",
+            states=["enabled", "sensitive", "showing", "visible"],
+            bbox=(260, 420, 110, 36),
+        )
+        extra_banner_btn = desktop._node("button", "新插入通知", bbox=(40, 60, 80, 30))
+
+        # 动态插入新按钮与顶行后，不靠旧 index，picker_select_image_row 现场定位到精确图片行而非旧视频行
+        desktop._frame_bbox = (0, 0, 1280, 900)
+        desktop._doc_bbox = (0, 80, 1280, 820)
+        desktop._extra_doc_children = [extra_banner_btn, top_new_img, old_video, add_btn]
+        desktop._rebuild()
+        desktop.action_log.clear()
+        rc, res_act = desktop.run("picker_select_image_row", "proj-live-picker", target_name, target_stem, "action")
+        self.assertEqual(rc, 0)
+        self.assertTrue(res_act["ok"])
+        self.assertTrue(res_act["do_action"])
+        self.assertEqual(res_act["bbox"], [100, 196, 260, 48])
+        self.assertEqual(desktop.action_log, [("click", f"{target_name} 图片")])
+
+        # 当焦点仍留在旧视频行（目标行未 focused/selected），bbox 模式现场复核通过并返回当前视口内 live bbox，且 0 doAction
+        desktop.action_log.clear()
+        rc_b, res_bbox = desktop.run("picker_select_image_row", "proj-live-picker", target_name, target_stem, "bbox")
+        self.assertEqual(rc_b, 0)
+        self.assertTrue(res_bbox["ok"])
+        self.assertTrue(res_bbox["ready_for_bbox_click"])
+        self.assertEqual(res_bbox["bbox"], [100, 196, 260, 48])
+        self.assertEqual(desktop.action_log, [])
+
+        # 目标行中心在视口外时，bbox 模式必须拒绝重定位点击
+        oob_img = desktop._node(
+            "list item",
+            f"{target_name} 图片",
+            text=f"\ufffc{target_name}图片",
+            states=["enabled", "focusable", "selectable", "sensitive", "showing", "visible"],
+            bbox=(100, 1200, 260, 48),
+        )
+        desktop._extra_doc_children = [extra_banner_btn, oob_img, old_video, add_btn]
+        desktop._rebuild()
+        rc_oob, res_oob = desktop.run("picker_select_image_row", "proj-live-picker", target_name, target_stem, "bbox")
+        self.assertEqual(rc_oob, 0)
+        self.assertFalse(res_oob["ready_for_bbox_click"])
+        self.assertEqual(res_oob["reason"], "OUT_OF_VIEWPORT")
+        desktop._extra_doc_children = [extra_banner_btn, top_new_img, old_video, add_btn]
+        desktop._rebuild()
+
+        # 目标行未获焦点时，picker_click_add_to_prompt 必须拒绝（0 点击）
+        rc_add_no, res_add_no = desktop.run("picker_click_add_to_prompt", "proj-live-picker", target_name, target_stem)
+        self.assertEqual(rc_add_no, 0)
+        self.assertFalse(res_add_no["do_action"])
+        self.assertEqual(desktop.action_log, [])
+
+        # 目标行仅有 focused（无 selected）且旧视频行失去焦点 -> picker_click_add_to_prompt 现场验证通过并点击“添加到提示”
+        old_video._states = ["enabled", "focusable", "selectable", "sensitive", "showing", "visible"]
+        top_new_img._states = ["enabled", "focusable", "selectable", "focused", "sensitive", "showing", "visible"]
+        rc_add_ok, res_add_ok = desktop.run("picker_click_add_to_prompt", "proj-live-picker", target_name, target_stem)
+        self.assertEqual(rc_add_ok, 0)
+        self.assertTrue(res_add_ok["do_action"])
+        self.assertEqual(desktop.action_log, [("click", "添加到提示")])
+
+        # 反例：项目漂移、双行歧义（旧视频同时 selected）、重复同名行 -> 均 0 点击拒绝
+        desktop.action_log.clear()
+        rc_proj, res_proj = desktop.run("picker_click_add_to_prompt", "proj-other", target_name, target_stem)
+        self.assertEqual(rc_proj, 0)
+        self.assertFalse(res_proj["do_action"])
+        old_video._states.append("selected")
+        rc_amb, res_amb = desktop.run("picker_click_add_to_prompt", "proj-live-picker", target_name, target_stem)
+        self.assertEqual(rc_amb, 0)
+        self.assertFalse(res_amb["do_action"])
+        self.assertEqual(desktop.action_log, [])
+
+    def test_p0_reference_picker_relocates_once_when_focus_stays_on_old_video_under_slow_snapshots(self) -> None:
+        """P0 live-incident repro: 35s upload + 4.5s AT-SPI snapshots + top new image while focus stays on old video + grid uploading text."""
+        attempt_id = "att-p0-repro-relocate"
+        input_dir = self.driver._media_root / attempt_id / "inputs"
+        input_dir.mkdir(parents=True, exist_ok=True)
+        tmp_img = _make_png(self.root / "p0_src_ref.png", color="navy")
+        digest = sha256_file(tmp_img)
+        staged = input_dir / f"00_reference_{digest[:8]}_deadbeef.jpg"
+        shutil.copy2(tmp_img, staged)
+
+        def run_case(
+            case_tag: str,
+            *,
+            relocate_fixes_focus: bool,
+            path_b_on_relocate: bool = False,
+            drift_project_on_upload: bool = False,
+            wipe_prior_chip_on_2nd: bool = False,
+        ) -> dict[str, Any]:
+            case_attempt_id = f"{attempt_id}-{case_tag}"
+            case_inputs_dir = self.driver._media_root / case_attempt_id / "inputs"
+            case_inputs_dir.mkdir(parents=True, exist_ok=True)
+            staged_files = [case_inputs_dir / f"00_reference_{digest[:8]}_deadbeef.jpg"]
+            if wipe_prior_chip_on_2nd:
+                staged_files.append(case_inputs_dir / f"01_reference_{digest[:8]}_cafe1234.jpg")
+            for sf in staged_files:
+                shutil.copy2(tmp_img, sf)
+            active_idx = {"i": 0}
+            st: dict[str, Any] = {
+                "clock": 0.0,
+                "project_id": "proj-p0-real",
+                "popover_open": False,
+                "settings_open": False,
+                "model_menu_open": False,
+                "dialog_open": False,
+                "dialog_path": "",
+                "prompt": "",
+                "chips": [],
+                "library_rows": [
+                    # 初始旧视频行处于 focused（模拟线上真实残留焦点）
+                    {"name": "old_take.mp4 视频", "text": "\ufffcold_take.mp4视频", "uploading": False, "focused": True, "selected": False, "bbox": [100, 260, 260, 48]},
+                    {"name": "unrelated_bg.jpg 图片", "text": "\ufffcunrelated_bg.jpg图片", "uploading": True, "focused": False, "selected": False, "bbox": [100, 320, 260, 48]},
+                ],
+                "uploading_countdown": 0,
+                "select_action_calls": 0,
+                "select_bbox_calls": 0,
+                "bbox_clicks": [],
+                "add_clicks": 0,
+                "generate_clicks": 0,
+                "cards": [
+                    {
+                        "card_id": "tile-old-grid-busy",
+                        "name": "旧片正在上传说明",
+                        "texts": ["旧片正在上传说明", "uploading"],
+                        "is_grid_tile": True,
+                        "video_thumbnail": False,
+                        "bbox": [40, 100, 220, 140],
+                    }
+                ],
+            }
+
+            def build_snap() -> dict[str, Any]:
+                ctrls: list[dict[str, Any]] = []
+                texts: list[str] = ["1,000 个 Google Flow 点数", "Omni 1.2 Flash", "旧片正在上传说明", "uploading"]
+
+                def add(role: str, name: str, *, text: str = "", states: list[str] | None = None, bbox: list[int] | None = None, in_prompt_box: bool = False, has_prompt_asset_image: bool = False, extra: dict[str, Any] | None = None) -> None:
+                    obj: dict[str, Any] = {
+                        "index": len(ctrls),
+                        "role": role,
+                        "name": name,
+                        "text": text,
+                        "description": "",
+                        "in_grid": False,
+                        "in_menu": False,
+                        "bbox": bbox if bbox is not None else [40, 40 + len(ctrls) * 10, 120, 32],
+                        "states": ["enabled", "sensitive", "showing", "visible"] if states is None else states,
+                    }
+                    if in_prompt_box:
+                        obj["in_prompt_box"] = True
+                    if has_prompt_asset_image:
+                        obj["has_prompt_asset_image"] = True
+                    if extra:
+                        obj.update(extra)
+                    ctrls.append(obj)
+                    if name:
+                        texts.append(name)
+                    if text:
+                        texts.append(text)
+
+                for ch in st["chips"]:
+                    add("button", "素材", text="\ufffc\ufffc", states=["enabled", "focusable", "sensitive", "showing", "visible"], bbox=[ch["x"], ch["y"], ch["w"], ch["h"]], in_prompt_box=True, has_prompt_asset_image=True)
+                p_extra = {"has_draft": bool(st["prompt"])}
+                if st["prompt"]:
+                    p_extra["draft_sha256"] = hashlib.sha256(st["prompt"].strip().encode("utf-8")).hexdigest()
+                add("entry", "请描述视频内容", text=st["prompt"], states=["enabled", "editable", "multi line", "sensitive", "showing", "visible"], bbox=[420, 620, 500, 44], in_prompt_box=True, extra=p_extra)
+                add("button", "移除命令", bbox=[420, 672, 80, 32], in_prompt_box=True)
+                trig_states = ["enabled", "sensitive", "showing", "visible"] + (["expanded"] if st["popover_open"] else [])
+                add("button", "在提示框中添加素材", states=trig_states, bbox=[510, 672, 40, 40], in_prompt_box=True)
+                add("button", "设置触发器", text="Omni 1.2 Flash 15 秒 x1", bbox=[560, 672, 160, 36])
+                if st["popover_open"]:
+                    add("button", "上传媒体", bbox=[100, 140, 120, 36])
+                    for row in st["library_rows"]:
+                        r_states = ["focusable", "selectable", "sensitive", "showing", "visible"]
+                        if not row["uploading"]:
+                            r_states.append("enabled")
+                        if row["focused"]:
+                            r_states.append("focused")
+                        if row["selected"]:
+                            r_states.append("selected")
+                        add("list item", row["name"], text=row["text"], states=r_states, bbox=row["bbox"])
+                    add_enabled = any(
+                        r["focused"] and r["name"].startswith(staged_files[min(active_idx["i"], len(staged_files) - 1)].name)
+                        for r in st["library_rows"]
+                    )
+                    add_states = ["sensitive", "showing", "visible"] + (["enabled"] if add_enabled else [])
+                    add("button", "添加到提示", states=add_states, bbox=[260, 420, 110, 36])
+                if st["settings_open"]:
+                    add("radio button", "16:9", states=["enabled", "checked", "showing", "visible"])
+                    add("radio button", "9:16", states=["enabled", "showing", "visible"])
+                    add("radio button", "720p", states=["enabled", "checked", "showing", "visible"])
+                    add("radio button", "x1", states=["enabled", "checked", "showing", "visible"])
+                    add("button", "选择模型系列", text="Omni 1.2 Flash")
+                    if st["model_menu_open"]:
+                        ctrls.append(
+                            {
+                                "index": len(ctrls),
+                                "role": "menu item",
+                                "name": "Omni 1.2 Flash",
+                                "text": "Omni 1.2 Flash",
+                                "description": "",
+                                "in_grid": False,
+                                "in_menu": True,
+                                "bbox": [600, 460, 180, 32],
+                                "states": ["enabled", "sensitive", "showing", "visible"],
+                            }
+                        )
+                    add("slider", "时长", text="15", states=["enabled", "focusable", "sensitive", "showing", "visible"], extra={"tag": "input", "duration_seconds": 15})
+                    texts.extend(["时长", "15 秒", "时长 15 秒 生成将消耗", "20 个点数"])
+                gen_states = ["enabled", "sensitive", "showing", "visible"] if st["prompt"] else ["showing", "visible"]
+                add("button", "开始生成", states=gen_states, bbox=[860, 672, 90, 36])
+                return {
+                    "ok": True,
+                    "address_url": f"https://flow.google.com/project/{st['project_id']}",
+                    "window_bbox": [0, 0, 1280, 900],
+                    "doc_bbox": [0, 80, 1280, 820],
+                    "has_document": True,
+                    "doc_busy": False,
+                    "file_dialogs": ["Open Files"] if st["dialog_open"] else [],
+                    "texts": texts,
+                    "controls": ctrls,
+                    "cards": list(st["cards"]),
+                    "history_texts": [],
+                }
+
+            def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+                cmd = args[0]
+                if cmd == "snapshot":
+                    # 模拟真实 4.5s AT-SPI 快照耗时
+                    st["clock"] += 4.5
+                    cur_sf = staged_files[min(active_idx["i"], len(staged_files) - 1)]
+                    if st["uploading_countdown"] > 0:
+                        st["uploading_countdown"] -= 1
+                        if drift_project_on_upload and st["uploading_countdown"] == 5:
+                            st["project_id"] = "proj-drifted-during-upload"
+                        if st["uploading_countdown"] == 0:
+                            for r in st["library_rows"]:
+                                if r["name"].startswith(f"正在上传 {cur_sf.name}"):
+                                    r["uploading"] = False
+                                    r["name"] = f"{cur_sf.name} 图片"
+                                    # 动态插入到顶部的最终坐标，旧视频行仍保持 focused=True
+                                    r["bbox"] = [100, 198, 260, 48]
+                            if wipe_prior_chip_on_2nd and active_idx["i"] == 1 and st["chips"]:
+                                st["chips"].clear()
+                    return build_snap()
+                if cmd == "inspect_file_dialog":
+                    if not st["dialog_open"]:
+                        return {"ok": True, "found": False}
+                    return {"ok": True, "found": True, "title": "Open Files", "location_entries": [{"text": st["dialog_path"], "bbox": [100, 100, 300, 30]}], "open_buttons": [{"name": "Open", "bbox": [420, 100, 80, 30]}], "cancel_buttons": [{"name": "Cancel", "bbox": [330, 100, 80, 30]}], "error_texts": []}
+                if cmd == "file_dialog_act":
+                    if args[1] == "set_path":
+                        st["dialog_path"] = args[2]
+                        return {"ok": True, "found": True, "has_entry": True, "set_ok": True, "text": args[2], "bbox": [100, 100, 300, 30]}
+                    if args[1] == "confirm":
+                        st["dialog_open"] = False
+                        picked_fn = pathlib.Path(st["dialog_path"]).name
+                        if wipe_prior_chip_on_2nd and picked_fn == staged_files[-1].name:
+                            active_idx["i"] = 1
+                        st["library_rows"].insert(0, {"name": f"正在上传 {picked_fn} 图片", "text": f"\ufffc{picked_fn}图片", "uploading": True, "focused": False, "selected": False, "bbox": [100, 210, 260, 48]})
+                        st["uploading_countdown"] = 2 if wipe_prior_chip_on_2nd else 7  # ~31.5s 上传
+                        return {"ok": True, "found": True, "do_action": True}
+                    return {"ok": True, "found": True, "do_action": True}
+                if cmd == "picker_select_image_row":
+                    st["clock"] += 4.5
+                    want_fn = args[2]
+                    mode = args[4]
+                    target_row = next((r for r in st["library_rows"] if r["name"] == f"{want_fn} 图片" and not r["uploading"]), None)
+                    if target_row is None:
+                        return {"ok": True, "do_action": False, "reason": "NOT_READY"}
+                    if mode == "action":
+                        st["select_action_calls"] += 1
+                        # 模拟真实 Chromium doAction(0) 返回 True 但焦点仍留在旧视频行！
+                        # 且同时行坐标微调，验证后续重定位使用新 live bbox 而非旧坐标
+                        target_row["bbox"] = [100, 188, 260, 48]
+                        return {"ok": True, "do_action": True, "action_attempted": True, "bbox": list(target_row["bbox"]), "in_viewport": True}
+                    if mode == "bbox":
+                        st["select_bbox_calls"] += 1
+                        if target_row["focused"] or target_row["selected"]:
+                            return {"ok": True, "ready_for_bbox_click": False, "reason": "ALREADY_FOCUSED"}
+                        return {"ok": True, "ready_for_bbox_click": True, "bbox": list(target_row["bbox"]), "in_viewport": True}
+                if cmd == "picker_click_add_to_prompt":
+                    st["clock"] += 4.5
+                    want_fn = args[2]
+                    target_row = next((r for r in st["library_rows"] if r["name"] == f"{want_fn} 图片" and r["focused"] and not r["uploading"]), None)
+                    if target_row is None:
+                        return {"ok": True, "do_action": False, "action_attempted": False, "reason": "NOT_FOCUSED"}
+                    st["add_clicks"] += 1
+                    st["chips"].append({"x": 420 + len(st["chips"]) * 58, "y": 560, "w": 50, "h": 50})
+                    st["popover_open"] = False
+                    return {"ok": True, "do_action": True, "action_attempted": True, "bbox": [260, 420, 110, 36], "in_viewport": True}
+                if cmd == "act":
+                    snap_now = build_snap()
+                    ctrl = snap_now["controls"][int(args[1])]
+                    name = ctrl["name"]
+                    if name == "在提示框中添加素材":
+                        st["popover_open"] = True
+                        return {"ok": True, "do_action": True}
+                    if name == "上传媒体":
+                        st["dialog_open"] = True
+                        return {"ok": True, "do_action": True}
+                    if name == "设置触发器":
+                        st["settings_open"] = not st["settings_open"]
+                        st["model_menu_open"] = False
+                        return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
+                    if name == "选择模型系列":
+                        st["model_menu_open"] = True
+                        return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
+                    if name == "Omni 1.2 Flash" and ctrl["role"] == "menu item":
+                        st["model_menu_open"] = False
+                        return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
+                    if name == "请描述视频内容":
+                        return {"ok": True, "focused": True, "has_draft": bool(st["prompt"]), "name": name, "bbox": ctrl["bbox"]}
+                    if name == "开始生成":
+                        st["generate_clicks"] += 1
+                        st["cards"].insert(0, {"card_id": ui._video_tile_id(st["prompt"]), "name": st["prompt"], "texts": [st["prompt"], "排队中"], "control_indices": [], "is_grid_tile": True, "video_thumbnail": False, "bbox": [100, 100, 240, 140]})
+                        return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
+                    return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
+                raise AssertionError(f"Unexpected atspi cmd: {args!r}")
+
+            def fake_click_bbox(bbox: Any, *, not_submitted: bool) -> None:
+                st["bbox_clicks"].append(list(bbox))
+                cur_sf = staged_files[min(active_idx["i"], len(staged_files) - 1)]
+                if st["popover_open"] and list(bbox) == [100, 188, 260, 48]:
+                    if path_b_on_relocate:
+                        st["chips"].append({"x": 420 + len(st["chips"]) * 58, "y": 560, "w": 50, "h": 50})
+                        st["popover_open"] = False
+                        return
+                    if relocate_fixes_focus:
+                        for r in st["library_rows"]:
+                            r["focused"] = False
+                            r["selected"] = False
+                        for r in st["library_rows"]:
+                            if r["name"] == f"{cur_sf.name} 图片":
+                                r["focused"] = True  # 实测仅 focused，无 selected
+                                break
+
+            req = UiSubmitRequest(
+                attempt_id=case_attempt_id,
+                channel="flow_video",
+                model_id="omni-flash-1.2",
+                prompt="测试安全重定位并挂图提交的新场景",
+                parameters={"aspectRatio": "16:9", "durationSeconds": 15, "imageInputs": [{"role": "reference", "sha256": digest} for _ in staged_files]},
+                output_count=1,
+                quote_id=f"q-{case_attempt_id}",
+                max_credits=20,
+                unit=VIDEO_CREDIT_UNIT,
+                image_paths=tuple(("reference", sf) for sf in staged_files),
+                output_dir=self.driver._media_root / case_attempt_id / "raw",
+            )
+            err_buf = io.StringIO()
+            err: UiDriverError | None = None
+            res: Any = None
+            with (
+                mock.patch("sys.stderr", new=err_buf),
+                mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(self.driver, "_navigate_to_channel", side_effect=lambda *a, **kw: build_snap()),
+                mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+                mock.patch.object(self.driver, "_click_bbox", side_effect=fake_click_bbox),
+                mock.patch.object(self.driver, "_press_key", return_value=None),
+                mock.patch.object(self.driver, "_paste_text", side_effect=lambda txt, *, not_submitted: st.__setitem__("prompt", txt)),
+                mock.patch.object(self.driver, "_press_escape", side_effect=lambda **kw: st.__setitem__("settings_open", False)),
+                mock.patch.object(self.driver, "_inspect_x11_file_dialog", return_value={"found": False}),
+                mock.patch.object(self.driver, "_get_active_x11_window_id", return_value=None),
+                mock.patch.object(ui.time, "monotonic", side_effect=lambda: st["clock"]),
+                mock.patch.object(ui.time, "sleep", side_effect=lambda s: st.__setitem__("clock", st["clock"] + s)),
+            ):
+                try:
+                    res = self.driver.submit(req)
+                except UiDriverError as exc:
+                    err = exc
+            return {"res": res, "err": err, "st": st, "stderr": err_buf.getvalue()}
+
+        # 正例 A：31.5s 上传 + 4.5s 快照 + 焦点留旧视频 -> 安全重定位至最新 live bbox [100,188,260,48] 一次 -> focused(无selected) -> 点添加到提示 -> 提交成功
+        ok_a = run_case("ok-a", relocate_fixes_focus=True)
+        self.assertIsNone(ok_a["err"])
+        self.assertEqual(ok_a["res"].state, "submitted")
+        self.assertEqual(ok_a["st"]["select_action_calls"], 1)
+        self.assertEqual(ok_a["st"]["select_bbox_calls"], 1)
+        self.assertIn([100, 188, 260, 48], ok_a["st"]["bbox_clicks"])
+        self.assertEqual(ok_a["st"]["add_clicks"], 1)
+        self.assertEqual(ok_a["st"]["generate_clicks"], 1)
+        self.assertIn("stage=picker_relocate", ok_a["stderr"])
+        self.assertNotIn(staged.name, ok_a["stderr"])
+        self.assertNotIn("测试安全重定位", ok_a["stderr"])
+
+        # 正例 B：重定位点击后弹层直接关闭并新增 1 枚 chip（路径 B）-> 0 次“添加到提示”，直接提交成功
+        ok_b = run_case("ok-b", relocate_fixes_focus=False, path_b_on_relocate=True)
+        self.assertIsNone(ok_b["err"])
+        self.assertEqual(ok_b["res"].state, "submitted")
+        self.assertEqual(ok_b["st"]["select_bbox_calls"], 1)
+        self.assertEqual(ok_b["st"]["add_clicks"], 0)
+        self.assertEqual(ok_b["st"]["generate_clicks"], 1)
+
+        # 反例 1：重定位 1 次后仍未获焦点 -> 严格止步于 CAPABILITY_UNAVAILABLE notSubmitted=True，绝不循环重试、0 次添加到提示、0 次生成
+        fail_still = run_case("neg-unfocused", relocate_fixes_focus=False)
+        self.assertIsNotNone(fail_still["err"])
+        self.assertEqual((fail_still["err"].code, fail_still["err"].not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(fail_still["st"]["select_action_calls"], 1)
+        self.assertEqual(fail_still["st"]["select_bbox_calls"], 1)
+        self.assertEqual(fail_still["st"]["add_clicks"], 0)
+        self.assertEqual(fail_still["st"]["generate_clicks"], 0)
+
+        # 反例 2：上传等待期间项目路由漂移 -> 0 次选图、0 次生成
+        fail_drift = run_case("neg-drift", relocate_fixes_focus=True, drift_project_on_upload=True)
+        self.assertIsNotNone(fail_drift["err"])
+        self.assertEqual((fail_drift["err"].code, fail_drift["err"].not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(fail_drift["st"]["select_action_calls"], 0)
+        self.assertEqual(fail_drift["st"]["generate_clicks"], 0)
+        self.assertIn("reason=project_drift_upload", fail_drift["stderr"])
+
+        # 反例 3：第 2 张上传就绪前前序 chip 被清空 -> 禁止继续选第 2 张，0 次生成
+        fail_chip = run_case("neg-chip-lost", relocate_fixes_focus=True, wipe_prior_chip_on_2nd=True)
+        self.assertIsNotNone(fail_chip["err"])
+        self.assertEqual((fail_chip["err"].code, fail_chip["err"].not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(fail_chip["st"]["select_action_calls"], 1)  # 仅第 1 张，第 2 张被拦在选图前
+        self.assertEqual(fail_chip["st"]["generate_clicks"], 0)
+        self.assertIn("reason=prior_chip_lost_before_select", fail_chip["stderr"])
+
+    def test_final_preclick_prompt_and_proposal_reverification_blocks_mismatch_and_drift(self) -> None:
+        """Final pre-click check must verify pasted prompt hash/text and settings-trigger summary before clicking Generate, and survive slow snapshots."""
+        prompt_multiline = "镜头一：缓慢推近玻璃展台。\n\n镜头二：自然光线切回走廊。"
+        expected_norm_sha = hashlib.sha256(" ".join(prompt_multiline.strip().split()).encode("utf-8")).hexdigest()
+
+        def run_submit(
+            tag: str,
+            *,
+            entry_after_paste: dict[str, Any],
+            trigger_summary: str = "Omni 1.2 Flash 15 秒 x1",
+            gen_delay_polls: int = 0,
+            snap_cost_s: float = 0.0,
+        ) -> tuple[Any, UiDriverError | None, int]:
+            st = {"clock": 0.0, "pasted": False, "gen_polls": 0, "gen_clicks": 0, "settings_open": False, "model_menu_open": False}
+
+            def build_snap() -> dict[str, Any]:
+                ctrls: list[dict[str, Any]] = []
+                texts: list[str] = ["1,000 个 Google Flow 点数", "Omni 1.2 Flash"]
+                if not st["pasted"]:
+                    e_obj = {
+                        "index": 0, "role": "entry", "name": "请描述视频内容", "text": "", "description": "",
+                        "in_grid": False, "in_menu": False, "in_prompt_box": True, "has_draft": False,
+                        "bbox": [420, 620, 500, 44], "states": ["enabled", "editable", "multi line", "sensitive", "showing", "visible"],
+                    }
+                else:
+                    e_obj = {
+                        "index": 0, "role": "entry", "name": "请描述视频内容", "text": "", "description": "",
+                        "in_grid": False, "in_menu": False, "in_prompt_box": True,
+                        "bbox": [420, 620, 500, 44], "states": ["enabled", "editable", "multi line", "sensitive", "showing", "visible"],
+                        **entry_after_paste,
+                    }
+                ctrls.append(e_obj)
+                ctrls.append({"index": 1, "role": "button", "name": "移除命令", "text": "", "description": "", "in_grid": False, "in_menu": False, "in_prompt_box": True, "bbox": [420, 672, 80, 32], "states": ["enabled", "sensitive", "showing", "visible"]})
+                ctrls.append({"index": 2, "role": "button", "name": "设置触发器", "text": trigger_summary, "description": "", "in_grid": False, "in_menu": False, "bbox": [560, 672, 160, 36], "states": ["enabled", "sensitive", "showing", "visible"]})
+                if st["settings_open"]:
+                    ctrls.extend([
+                        {"index": 3, "role": "radio button", "name": "16:9", "text": "", "description": "", "in_grid": False, "in_menu": False, "bbox": [600, 360, 60, 30], "states": ["enabled", "checked", "showing", "visible"]},
+                        {"index": 4, "role": "radio button", "name": "9:16", "text": "", "description": "", "in_grid": False, "in_menu": False, "bbox": [670, 360, 60, 30], "states": ["enabled", "showing", "visible"]},
+                        {"index": 5, "role": "radio button", "name": "720p", "text": "", "description": "", "in_grid": False, "in_menu": False, "bbox": [600, 400, 60, 30], "states": ["enabled", "checked", "showing", "visible"]},
+                        {"index": 6, "role": "radio button", "name": "x1", "text": "", "description": "", "in_grid": False, "in_menu": False, "bbox": [600, 430, 60, 30], "states": ["enabled", "checked", "showing", "visible"]},
+                        {"index": 7, "role": "button", "name": "选择模型系列", "text": "Omni 1.2 Flash", "description": "", "in_grid": False, "in_menu": False, "bbox": [600, 460, 160, 32], "states": ["enabled", "sensitive", "showing", "visible"]},
+                        {"index": 8, "role": "slider", "name": "时长", "text": "15", "description": "", "tag": "input", "duration_seconds": 15, "in_grid": False, "in_menu": False, "bbox": [600, 500, 120, 24], "states": ["enabled", "focusable", "sensitive", "showing", "visible"]},
+                    ])
+                    if st["model_menu_open"]:
+                        ctrls.append({"index": 9, "role": "menu item", "name": "Omni 1.2 Flash", "text": "Omni 1.2 Flash", "description": "", "in_grid": False, "in_menu": True, "bbox": [600, 460, 180, 32], "states": ["enabled", "sensitive", "showing", "visible"]})
+                    texts.extend(["时长", "15 秒", "时长 15 秒 生成将消耗", "20 个点数"])
+                gen_ready = st["pasted"] and st["gen_polls"] >= gen_delay_polls
+                ctrls.append({"index": len(ctrls), "role": "button", "name": "开始生成", "text": "", "description": "", "in_grid": False, "in_menu": False, "bbox": [860, 672, 90, 36], "states": (["enabled", "sensitive", "showing", "visible"] if gen_ready else ["showing", "visible"])})
+                return {"ok": True, "address_url": "https://flow.google.com/project/proj-precheck", "has_document": True, "doc_busy": False, "file_dialogs": [], "texts": texts, "controls": ctrls, "cards": [], "history_texts": []}
+
+            def fake_atspi(*args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+                if args[0] == "snapshot":
+                    st["clock"] += snap_cost_s
+                    if st["pasted"]:
+                        st["gen_polls"] += 1
+                    return build_snap()
+                if args[0] == "act":
+                    ctrl = build_snap()["controls"][int(args[1])]
+                    if ctrl["name"] == "设置触发器":
+                        st["settings_open"] = not st["settings_open"]
+                        st["model_menu_open"] = False
+                    elif ctrl["name"] == "选择模型系列":
+                        st["model_menu_open"] = True
+                    elif ctrl["name"] == "Omni 1.2 Flash" and ctrl["role"] == "menu item":
+                        st["model_menu_open"] = False
+                    elif ctrl["name"] == "请描述视频内容":
+                        return {"ok": True, "focused": True, "has_draft": st["pasted"], "name": ctrl["name"], "bbox": ctrl["bbox"]}
+                    elif ctrl["name"] == "开始生成":
+                        st["gen_clicks"] += 1
+                    return {"ok": True, "do_action": True, "bbox": ctrl["bbox"]}
+                raise AssertionError(f"Unexpected cmd: {args!r}")
+
+            req = UiSubmitRequest(
+                attempt_id=f"att-precheck-{tag}",
+                channel="flow_video",
+                model_id="omni-flash-1.2",
+                prompt=prompt_multiline,
+                parameters={"aspectRatio": "16:9", "durationSeconds": 15},
+                output_count=1,
+                quote_id=f"q-precheck-{tag}",
+                max_credits=20,
+                unit=VIDEO_CREDIT_UNIT,
+                image_paths=(),
+                output_dir=self.driver._media_root / f"att-precheck-{tag}" / "raw",
+            )
+            err: UiDriverError | None = None
+            res: Any = None
+            with (
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.object(self.driver, "_ensure_browser_alive", return_value=None),
+                mock.patch.object(self.driver, "_navigate_to_channel", side_effect=lambda *a, **kw: build_snap()),
+                mock.patch.object(self.driver, "_run_atspi", side_effect=fake_atspi),
+                mock.patch.object(self.driver, "_click_bbox", return_value=None),
+                mock.patch.object(self.driver, "_paste_text", side_effect=lambda t, *, not_submitted: st.__setitem__("pasted", True)),
+                mock.patch.object(self.driver, "_press_escape", side_effect=lambda **kw: st.__setitem__("settings_open", False)),
+                mock.patch.object(ui.time, "monotonic", side_effect=lambda: st["clock"]),
+                mock.patch.object(ui.time, "sleep", side_effect=lambda s: st.__setitem__("clock", st["clock"] + s)),
+            ):
+                try:
+                    res = self.driver.submit(req)
+                except UiDriverError as exc:
+                    err = exc
+            return res, err, st["gen_clicks"]
+
+        # 1) 粘贴后草稿为空或散列不符 -> 提交前拦截，0 次生成且无 meta
+        for tag, bad_entry in (
+            ("empty-after-paste", {"has_draft": False, "text": ""}),
+            ("hash-mismatch", {"has_draft": True, "draft_sha256": "f" * 64, "draft_norm_sha256": "e" * 64, "text": "错误提示词"}),
+            ("text-truncated", {"has_draft": True, "text": "镜头一：被截断"}),
+        ):
+            _, err, clicks = run_submit(tag, entry_after_paste=bad_entry)
+            self.assertIsNotNone(err, tag)
+            self.assertEqual((err.code, err.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            self.assertEqual(clicks, 0)
+            self.assertIsNone(self.driver._load_attempt_meta(f"att-precheck-{tag}"))
+
+        # 2) 点击前设置触发器摘要漂移（8 秒或 x2）-> 报 QUOTE_MISMATCH notSubmitted=True，0 次生成
+        for tag, bad_summary in (
+            ("drift-dur", "Omni 1.2 Flash 8 秒 x1"),
+            ("drift-count", "Omni 1.2 Flash 15 秒 x2"),
+            ("drift-aspect", "Omni 1.2 Flash 9:16 15 秒 x1"),
+        ):
+            _, err, clicks = run_submit(
+                tag,
+                entry_after_paste={"has_draft": True, "draft_norm_sha256": expected_norm_sha},
+                trigger_summary=bad_summary,
+            )
+            self.assertIsNotNone(err, tag)
+            self.assertEqual((err.code, err.not_submitted), ("QUOTE_MISMATCH", True))
+            self.assertEqual(clicks, 0)
+
+        # 3) 多行提示词经 draft_norm_sha256 核验一致 + 5.0s 慢快照延迟启用“开始生成” -> 正常通过
+        res_ok, err_ok, clicks_ok = run_submit(
+            "norm-ok-slow-gen",
+            entry_after_paste={"has_draft": True, "draft_norm_sha256": expected_norm_sha},
+            gen_delay_polls=2,
+            snap_cost_s=5.0,
+        )
+        self.assertIsNone(err_ok)
+        self.assertEqual(res_ok.state, "submitted")
+        self.assertEqual(clicks_ok, 1)
+
+    def test_first_frame_unavailable_sets_allowlisted_hint_only_when_reference_is_available(self) -> None:
+        """When first_frame slot/switcher is absent while reference picker trigger is visible, attach allowlisted hint."""
+        sha = "a1b2c3d4" + "0" * 56
+        ref_only_snap = {
+            "address_url": "https://flow.google.com/project/proj-ref-only",
+            "texts": ["1,000 个 Google Flow 点数", "Omni 1.2 Flash"],
+            "controls": [
+                {
+                    "index": 0,
+                    "role": "button",
+                    "name": "在提示框中添加素材",
+                    "text": "",
+                    "description": "",
+                    "in_grid": False,
+                    "in_menu": False,
+                    "in_prompt_box": True,
+                    "bbox": [510, 672, 40, 40],
+                    "states": ["enabled", "sensitive", "showing", "visible"],
+                },
+            ],
+            "cards": [],
+        }
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", new=err_buf):
+            with self.assertRaises(UiDriverError) as err_ff:
+                self.driver._ensure_image_composer_mode(ref_only_snap, [{"role": "first_frame", "sha256": sha}])
+        self.assertEqual((err_ff.exception.code, err_ff.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+        self.assertEqual(getattr(err_ff.exception, "capability_hint", None), ui.CAPABILITY_HINT_FIRST_FRAME_UNAVAILABLE)
+        self.assertIn("stage=image_mode_capability", err_buf.getvalue())
+        self.assertIn("hint=first_frame_slot_unavailable", err_buf.getvalue())
+
+        # 参考图入口同样不可用，或请求本身就是参考图但不可用 -> 不得挂首帧暂缺提示
+        empty_snap = {**ref_only_snap, "controls": []}
+        for role in ("first_frame", "reference"):
+            with mock.patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(UiDriverError) as err_none:
+                    self.driver._ensure_image_composer_mode(empty_snap, [{"role": role, "sha256": sha}])
+            self.assertEqual((err_none.exception.code, err_none.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+            self.assertIsNone(getattr(err_none.exception, "capability_hint", None))
 
 
 class FlowUnboundMultiCandidateHistoryAndBackButtonTests(unittest.TestCase):

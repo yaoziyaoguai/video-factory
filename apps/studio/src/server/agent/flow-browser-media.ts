@@ -198,7 +198,17 @@ const ALLOWED_VIDEO_DOWNLOAD_OPTIONS: ReadonlySet<FlowVideoDownloadOption> = new
   "1080p_included",
   "1080p_credits",
 ]);
+export type FlowCapabilityHint = "first_frame_slot_unavailable";
+const ALLOWED_CAPABILITY_HINTS: ReadonlySet<FlowCapabilityHint> = new Set([
+  "first_frame_slot_unavailable",
+]);
 const SHA256_RE = /^[a-f0-9]{64}$/;
+
+function parseCapabilityHint(value: unknown): FlowCapabilityHint | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim() as FlowCapabilityHint;
+  return ALLOWED_CAPABILITY_HINTS.has(trimmed) ? trimmed : undefined;
+}
 
 function parseDownloadOption(value: unknown, channel: FlowChannel): FlowVideoDownloadOption | undefined {
   if (channel !== "flow_video" || typeof value !== "string") return undefined;
@@ -206,7 +216,14 @@ function parseDownloadOption(value: unknown, channel: FlowChannel): FlowVideoDow
   return ALLOWED_VIDEO_DOWNLOAD_OPTIONS.has(trimmed) ? trimmed : undefined;
 }
 
-function capabilityUnavailableQuoteMessage(channel: FlowChannel, detail: string): string {
+function capabilityUnavailableQuoteMessage(
+  channel: FlowChannel,
+  detail: string,
+  capabilityHint?: FlowCapabilityHint,
+): string {
+  if (channel === "flow_video" && capabilityHint === "first_frame_slot_unavailable") {
+    return `Flow 视频侧车当前页面暂未暴露首帧/首尾帧槽位（但参考图入口可用），已保留页面草稿，未创建提案，无任何扣费或提交（${detail}）。请改用 referenceImageSlots 作为参考图传入后重新核价。`;
+  }
   if (channel === "flow_music") {
     return `Flow Music 侧车当前页面的创作入口未识别（可能停留在非 Flow Music / Producer 聊天或作曲视图，或存在未清空草稿）；已保留页面草稿，未创建提案，无任何扣费或提交（${detail}）。请在云端浏览器切回空白的 Flow Music Producer 聊天或作曲页后重试，或直接使用现有免费本地程序配乐 / 上传音频文件继续制作。`;
   }
@@ -264,6 +281,7 @@ export class FlowSidecarHttpError extends Error {
     readonly code: FlowSidecarCode | null,
     readonly state: string | null,
     readonly notSubmitted: boolean | undefined,
+    readonly capabilityHint?: FlowCapabilityHint,
   ) {
     super(describeCodeOrStatus(code, status) || `HTTP ${status}`);
   }
@@ -363,7 +381,8 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
         const state = ALLOWED_STATES.has(rawState) || ALLOWED_QUOTE_STATES.has(rawState) ? rawState
           : hasTaskContext ? "unknown" : null;
         const notSubmitted = typeof record.notSubmitted === "boolean" ? record.notSubmitted : undefined;
-        reject(new FlowSidecarHttpError(stage, status, code, state, notSubmitted));
+        const capabilityHint = code === "CAPABILITY_UNAVAILABLE" ? parseCapabilityHint(record.capabilityHint) : undefined;
+        reject(new FlowSidecarHttpError(stage, status, code, state, notSubmitted, capabilityHint));
         return;
       }
       resolve(record);
@@ -559,7 +578,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
         if (error.code === "CAPABILITY_UNAVAILABLE") {
           throw new AgentError(
             "CAPABILITY_UNAVAILABLE",
-            capabilityUnavailableQuoteMessage(req.channel, error.message),
+            capabilityUnavailableQuoteMessage(req.channel, error.message, error.capabilityHint),
           );
         }
         if (error.code === "RATE_LIMITED" || error.code === "BROWSER_UNAVAILABLE") {
@@ -608,7 +627,11 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     if (bodyCode === "CAPABILITY_UNAVAILABLE") {
       throw new AgentError(
         "CAPABILITY_UNAVAILABLE",
-        capabilityUnavailableQuoteMessage(req.channel, `${FLOW_CODE_MESSAGES.CAPABILITY_UNAVAILABLE}（CAPABILITY_UNAVAILABLE）`),
+        capabilityUnavailableQuoteMessage(
+          req.channel,
+          `${FLOW_CODE_MESSAGES.CAPABILITY_UNAVAILABLE}（CAPABILITY_UNAVAILABLE）`,
+          parseCapabilityHint(raw.capabilityHint),
+        ),
       );
     }
     if (bodyCode === "RATE_LIMITED" || bodyCode === "BROWSER_UNAVAILABLE") {
@@ -1646,6 +1669,12 @@ export class FlowMediaPort implements MediaExecutionPort {
           && (error.state === "auth_required" || (error.code !== null && PRE_SUBMIT_GATE_CODES.has(error.code))));
       if (isProvenPreSubmit) {
         if (error.code === "CAPABILITY_UNAVAILABLE" && error.notSubmitted === true) {
+          if (error.capabilityHint === "first_frame_slot_unavailable") {
+            return this.preRefusal(
+              attemptId,
+              "当前页面只能把图片作为外观参考，不能固定第一帧。尚未生成。可在对话中说‘改用参考图’。",
+            );
+          }
           return this.preRefusal(attemptId,
             "Flow 网页暂时无法按这组设置制作，尚未发起生成。可以在对话里要求重新核价，确认新提案后再制作。");
         }
