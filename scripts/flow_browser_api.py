@@ -180,6 +180,16 @@ CREATE INDEX IF NOT EXISTS idx_flow_quotes_channel_quoted
 # --- Validation & Helper Utilities ----------------------------------------------------------
 
 
+ALLOWED_CAPABILITY_HINTS = frozenset({"first_frame_slot_unavailable"})
+
+
+def _allowed_capability_hint(err: UiDriverError) -> str | None:
+    if err.code != "CAPABILITY_UNAVAILABLE":
+        return None
+    hint = getattr(err, "capability_hint", None)
+    return hint if isinstance(hint, str) and hint in ALLOWED_CAPABILITY_HINTS else None
+
+
 class ApiHttpError(Exception):
     """Structured UDS HTTP error carrying ONLY fixed codes and safe states (zero raw text)."""
 
@@ -526,7 +536,9 @@ class FlowBrowserApiService:
                     if err.code in ("QUOTE_UNAVAILABLE", "PRICE_UNAVAILABLE")
                     else None
                 )
-                raise ApiHttpError(status, err.code, state=state, not_submitted=True) from err
+                hint = _allowed_capability_hint(err)
+                extra = {"capabilityHint": hint} if hint is not None else None
+                raise ApiHttpError(status, err.code, state=state, not_submitted=True, extra=extra) from err
             except Exception as err:
                 _log_sanitized_exception("handle_quote", err)
                 raise ApiHttpError(503, "BROWSER_UNAVAILABLE", not_submitted=True) from err
@@ -897,12 +909,16 @@ class FlowBrowserApiService:
                     )
                     http_status = PRE_SUBMIT_ERROR_STATUS.get(err.code, 422)
                     state = "auth_required" if err.code == "AUTH_REQUIRED" else "failed"
+                    hint = _allowed_capability_hint(err)
+                    extra: dict[str, Any] = {"attemptId": attempt_id, "channel": channel, "unit": expected_unit}
+                    if hint is not None:
+                        extra["capabilityHint"] = hint
                     raise ApiHttpError(
                         http_status,
                         err.code,
                         state=state,
                         not_submitted=True,
-                        extra={"attemptId": attempt_id, "channel": channel, "unit": expected_unit},
+                        extra=extra,
                     ) from err
                 updated = self.ledger.update(
                     attempt_id,

@@ -89,6 +89,42 @@ PRODUCTION_CHANNEL_URLS: dict[str, str] = {
     "flow_music": FLOW_MUSIC_URL,
 }
 
+# 实测 Flow 页面单次 AT-SPI 快照约 3.9~7s：为上传后选图/挂图保留独立有界窗口，避免 8s 窗口被慢快照饿死。
+FLOW_IMAGE_PICKER_SELECT_WINDOW_S = 20.0
+FLOW_IMAGE_PICKER_ATTACH_WINDOW_S = 16.0
+# 实测详情页高清重塑菜单重读、详情标题载入、生成按钮启用与 1080p 下载等待需兼容 3.9~7s 慢快照与长视频导出。
+FLOW_VIDEO_DOWNLOAD_TIMEOUT_S = 90.0
+FLOW_VIDEO_HD_MENU_WAIT_S = 18.0
+FLOW_VIDEO_HD_MENU_MIN_SNAPSHOT_S = 8.0
+FLOW_VIDEO_DETAIL_LOAD_WAIT_S = 16.0
+FLOW_GENERATE_BUTTON_WAIT_S = 12.0
+CAPABILITY_HINT_FIRST_FRAME_UNAVAILABLE = "first_frame_slot_unavailable"
+
+_SETTINGS_TRIGGER_DURATION_RE = re.compile(r"(?<!\d)(\d{1,2})\s*(?:秒|s)\b", re.IGNORECASE)
+_SETTINGS_TRIGGER_ASPECT_RE = re.compile(r"\b(16:9|9:16|1:1)\b")
+
+_DIAG_SAFE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_DIAG_SAFE_VAL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
+
+
+def _emit_stage_diag(stage: str, **fields: Any) -> None:
+    """Emit strictly sanitized numeric/enum stage diagnostics to stderr (zero prompts/URLs/filenames/secrets)."""
+    if not _DIAG_SAFE_KEY_RE.fullmatch(stage):
+        return
+    parts = [f"stage={stage}"]
+    for key, val in fields.items():
+        if not _DIAG_SAFE_KEY_RE.fullmatch(key) or val is None:
+            continue
+        if isinstance(val, bool):
+            parts.append(f"{key}={int(val)}")
+        elif isinstance(val, int):
+            parts.append(f"{key}={val}")
+        elif isinstance(val, float) and math.isfinite(val):
+            parts.append(f"{key}={val:.2f}")
+        elif isinstance(val, str) and _DIAG_SAFE_VAL_RE.fullmatch(val):
+            parts.append(f"{key}={val}")
+    print("[flow-browser-ui] " + " ".join(parts), file=sys.stderr, flush=True)
+
 # 2026-12-05 起退役的旧视频模型（显式拒绝，禁止静默回退到其他模型或 Lite）
 _RETIRED_MODEL_PATTERNS: tuple[str, ...] = (
     "veo-3.1",
@@ -1682,6 +1718,19 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
             now_in_prompt_box
             and not in_grid
             and not in_menu
+            and not editable
+            and role not in ("entry", "text", "list item")
+            and any(
+                any(mk in piece.lower() for mk in ("正在上传", "上传中", "正在处理媒体", "uploading", "processing upload", "uploading media"))
+                for piece in (name, txt, desc)
+                if piece
+            )
+        ):
+            address_holder["prompt_box_uploading"] = True
+        if (
+            now_in_prompt_box
+            and not in_grid
+            and not in_menu
             and role == "image"
             and name.casefold() in ("素材图片", "asset image", "ingredient image", "reference image")
         ):
@@ -1756,7 +1805,9 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
                     if isinstance(draft_raw, str) and draft_raw.strip():
                         stripped_draft = draft_raw.strip()
                         draft_sha = hashlib.sha256(stripped_draft.encode("utf-8")).hexdigest()
+                        draft_norm_sha = hashlib.sha256(" ".join(stripped_draft.split()).encode("utf-8")).hexdigest()
                         ctrl_obj["draft_sha256"] = draft_sha
+                        ctrl_obj["draft_norm_sha256"] = draft_norm_sha
                         ctrl_obj["draft_tile_id"] = "tile-" + draft_sha[:16] + "-1"
                         ctrl_obj["draft_char_len"] = len(stripped_draft)
             if role == "slider" and name.casefold() in ("时长", "duration") and not in_grid:
@@ -2290,6 +2341,7 @@ def collect(live_controls=None, live_card_roots=None):
         live_controls=live_controls,
         thumbnail_count=0,
         prompt_asset_image_count=0,
+        prompt_box_uploading=False,
         has_open_dialog=False,
         history_texts=[],
         player_durations=[],
@@ -2321,6 +2373,7 @@ def collect(live_controls=None, live_card_roots=None):
         "address_bbox": holder["addr_bbox"],
         "file_dialogs": dialog_titles,
         "has_open_dialog": holder["has_open_dialog"],
+        "prompt_box_uploading": bool(holder.get("prompt_box_uploading", False)),
         "texts": texts,
         "controls": controls,
         "cards": cards,
@@ -3025,6 +3078,174 @@ def main():
             return 0
         print(json.dumps({"ok": False, "reason": "BAD_STEP_KIND"}))
         return 1
+    if cmd in ("picker_select_image_row", "picker_click_add_to_prompt"):
+        want_project = sys.argv[2] if len(sys.argv) >= 3 else ""
+        want_filename = (sys.argv[3] if len(sys.argv) >= 4 else "").strip()
+        want_stem = (sys.argv[4] if len(sys.argv) >= 5 else "").strip()
+        select_mode = sys.argv[5] if (cmd == "picker_select_image_row" and len(sys.argv) >= 6) else "action"
+        if not want_filename or not want_stem:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "BAD_ARGS"}))
+            return 0
+        live = []
+        page = collect(live)
+        if page is None:
+            print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
+            return 1
+        if page.get("file_dialogs"):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "ready_for_bbox_click": False, "reason": "FILE_DIALOG_OPEN"}))
+            return 0
+        addr_clean = re.split(r"[?#]", page.get("address_url", ""), maxsplit=1)[0].strip()
+        rm = re.match(r"^(?:https?://)?flow\.google\.com/project/([A-Za-z0-9._-]+)(?:/edit/([A-Za-z0-9._-]+))?/?$", addr_clean, re.I)
+        cur_route = (rm.group(1), rm.group(2)) if rm else None
+        same_proj = (
+            (cur_route is None or cur_route[1] is None)
+            and (not want_project or cur_route == (want_project, None))
+        )
+        if not same_proj:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "ready_for_bbox_click": False, "reason": "PROJECT_MISMATCH"}))
+            return 0
+
+        img_pat = re.compile(
+            r"(?<![A-Za-z0-9_.-])(?:" + re.escape(want_filename) + r"|" + re.escape(want_stem) + r")(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])",
+            re.I,
+        )
+        img_type_mks = ("图片", "image", "photo", "picture")
+        non_img_mks = ("视频", "video", "音频", "audio", "clip", "sound")
+        up_mks = ("正在上传", "上传中", "正在处理媒体", "uploading", "processing upload", "uploading media")
+        add_mks = ("添加到提示", "添加到提示词", "添加到提示框", "add to prompt", "add to prompt box")
+        fn_token_re = re.compile(r"\b[a-z0-9][a-z0-9_.-]{0,120}\.(?:png|jpe?g|webp|mp4|webm)\b", re.I)
+
+        ready_rows = []
+        uploading_rows = []
+        other_rows = []
+        all_items = []
+        add_btns = []
+        for ctrl in page.get("controls", []):
+            if ctrl.get("in_grid") or ctrl.get("in_menu"):
+                continue
+            states = set(ctrl.get("states", ()))
+            if {"hidden", "invisible"} & states:
+                continue
+            role = ctrl.get("role")
+            if role in ("button", "push button") and not ctrl.get("has_prompt_asset_image") and "enabled" in states:
+                nm_low = " ".join(str(ctrl.get("name") or "").strip().split()).lower()
+                if nm_low in add_mks:
+                    add_btns.append(ctrl)
+            if role != "list item":
+                continue
+            all_items.append(ctrl)
+            matched_rem = None
+            for k in ("name", "text"):
+                val = ctrl.get(k)
+                if isinstance(val, str) and val.strip():
+                    cleaned = " ".join(val.replace("\ufffc", " ").split())
+                    m = img_pat.search(cleaned)
+                    if m is not None:
+                        matched_rem = " ".join((cleaned[: m.start()] + " " + cleaned[m.end() :]).split()).lower()
+                        break
+            if matched_rem is None:
+                continue
+            if any(bad in matched_rem for bad in non_img_mks) or not any(mk in matched_rem for mk in img_type_mks):
+                continue
+            if any(mk in matched_rem for mk in up_mks) or "enabled" not in states:
+                uploading_rows.append(ctrl)
+            elif "selectable" in states or "focusable" in states:
+                ready_rows.append(ctrl)
+            else:
+                other_rows.append(ctrl)
+
+        total_matches = len(ready_rows) + len(uploading_rows) + len(other_rows)
+        if total_matches != 1 or len(ready_rows) != 1 or uploading_rows or other_rows:
+            print(json.dumps({
+                "ok": True, "do_action": False, "action_attempted": False,
+                "ready_for_bbox_click": False, "reason": "AMBIGUOUS_OR_NOT_READY",
+                "ready_count": len(ready_rows), "total_matches": total_matches,
+            }))
+            return 0
+        picked = ready_rows[0]
+        picked_idx = picked["index"]
+        picked_states = set(picked.get("states", ()))
+
+        def _bbox_in_vp(bb):
+            if not isinstance(bb, list) or len(bb) != 4 or bb[2] <= 0 or bb[3] <= 0 or bb[0] < 0 or bb[1] < 0:
+                return False
+            vps = [page.get(k) for k in ("doc_bbox", "window_bbox") if isinstance(page.get(k), list) and len(page.get(k)) == 4 and page.get(k)[2] > 0 and page.get(k)[3] > 0]
+            if not vps:
+                return True
+            left = max(v[0] for v in vps)
+            top = max(v[1] for v in vps)
+            right = min(v[0] + v[2] for v in vps)
+            bottom = min(v[1] + v[3] for v in vps)
+            if left >= right or top >= bottom:
+                return False
+            cx, cy = bb[0] + bb[2] // 2, bb[1] + bb[3] // 2
+            return left <= cx < right and top <= cy < bottom
+
+        if cmd == "picker_select_image_row":
+            acc = live[picked_idx] if 0 <= picked_idx < len(live) else None
+            if acc is None:
+                print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "ready_for_bbox_click": False, "reason": "INDEX_OUT_OF_RANGE"}))
+                return 0
+            bbox = node_bbox(acc)
+            in_vp = _bbox_in_vp(bbox)
+            if select_mode == "bbox":
+                if {"focused", "selected"} & picked_states:
+                    print(json.dumps({"ok": True, "ready_for_bbox_click": False, "reason": "ALREADY_FOCUSED", "bbox": bbox, "in_viewport": in_vp}))
+                    return 0
+                if not in_vp:
+                    print(json.dumps({"ok": True, "ready_for_bbox_click": False, "reason": "OUT_OF_VIEWPORT", "bbox": bbox, "in_viewport": False}))
+                    return 0
+                print(json.dumps({"ok": True, "ready_for_bbox_click": True, "bbox": bbox, "in_viewport": True, "live_index": picked_idx}))
+                return 0
+            acted = False
+            attempted = False
+            try:
+                act = acc.queryAction()
+                if act.nActions > 0:
+                    attempted = True
+                    acted = bool(act.doAction(0))
+            except Exception:
+                acted = False
+            print(json.dumps({"ok": True, "do_action": acted, "action_attempted": attempted, "bbox": bbox, "in_viewport": in_vp, "live_index": picked_idx}))
+            return 0
+
+        # picker_click_add_to_prompt：现场再次核验唯一目标行已获焦点、无其他歧义行、且“添加到提示”唯一可用
+        if not ({"focused", "selected"} & picked_states):
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "NOT_FOCUSED"}))
+            return 0
+        for other in all_items:
+            if other["index"] == picked_idx:
+                continue
+            ost = set(other.get("states", ()))
+            if "focused" in ost:
+                print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "AMBIGUOUS_FOCUS"}))
+                return 0
+            other_raw = f"{other.get('name') or ''} {other.get('text') or ''}".replace("\ufffc", " ").lower()
+            looks_media = any(mk in other_raw for mk in (*img_type_mks, *non_img_mks)) or fn_token_re.search(other_raw) is not None
+            if "selected" in ost and ("selectable" in ost or looks_media):
+                print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "AMBIGUOUS_SELECTED"}))
+                return 0
+        if len(add_btns) != 1:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "ADD_BUTTON_UNAVAILABLE"}))
+            return 0
+        add_ctrl = add_btns[0]
+        add_acc = live[add_ctrl["index"]] if 0 <= add_ctrl["index"] < len(live) else None
+        if add_acc is None:
+            print(json.dumps({"ok": True, "do_action": False, "action_attempted": False, "reason": "INDEX_OUT_OF_RANGE"}))
+            return 0
+        bbox = node_bbox(add_acc)
+        in_vp = _bbox_in_vp(bbox)
+        acted = False
+        attempted = False
+        try:
+            act = add_acc.queryAction()
+            if act.nActions > 0:
+                attempted = True
+                acted = bool(act.doAction(0))
+        except Exception:
+            acted = False
+        print(json.dumps({"ok": True, "do_action": acted, "action_attempted": attempted, "bbox": bbox, "in_viewport": in_vp}))
+        return 0
     if cmd == "act":
         idx = int(sys.argv[2])
         mode = sys.argv[3]
@@ -3165,9 +3386,12 @@ def main():
                     hd_policy["available_balance"] = min(live_bal, cur_bal) if cur_bal is not None else live_bal
             choice, _ = _video_download_options(page["controls"], **hd_policy) if policy_valid else (None, False)
             editor = re.split(r"[?#]", page["address_url"], maxsplit=1)[0].removeprefix("https://").rstrip("/") if page else ""
-            acc = live[idx] if (
+            # 级联弹出子菜单常伴随 DOM/坐标重排导致旧 index 漂移；现场 collect(live) 已按完整策略重选唯一合规项，故按现场 choice["index"] 定位。
+            live_choice_idx = choice.get("index") if choice else None
+            acc = live[live_choice_idx] if (
                 choice
-                and choice["index"] == idx
+                and isinstance(live_choice_idx, int)
+                and 0 <= live_choice_idx < len(live)
                 and choice["name"] == sys.argv[5]
                 and editor == sys.argv[6]
                 and (len(sys.argv) == 7 or str(page["video_duration_seconds"]) == sys.argv[7])
@@ -6121,11 +6345,56 @@ def _inspect_composer_media_slots(snap: Mapping[str, Any]) -> dict[str, Any]:
         else:
             ref_slots.append(slot_obj)
 
-    uploading = any(
-        any(mk in t.lower() for mk in _UPLOAD_IN_PROGRESS_MARKERS)
-        for t in texts
+    # 隔离网格旧卡、可编辑输入框正文、选择器 list item 行文案，避免全局扫描把无关旧卡/他人行/提示词正文误判成当前上传中。
+    grid_texts: set[str] = set()
+    for card in snap.get("cards", []):
+        if not isinstance(card, Mapping):
+            continue
+        cname = card.get("name")
+        if isinstance(cname, str) and cname:
+            grid_texts.add(cname)
+        for ct in card.get("texts") or ():
+            if isinstance(ct, str) and ct:
+                grid_texts.add(ct)
+    editable_entry_texts: set[str] = set()
+    picker_row_texts: set[str] = set()
+    uploading_ctrl = False
+    for ctrl in controls:
+        if ctrl.get("in_grid"):
+            for k in ("name", "text", "description"):
+                v = ctrl.get(k)
+                if isinstance(v, str) and v:
+                    grid_texts.add(v)
+            continue
+        states = set(ctrl.get("states", ()))
+        if {"hidden", "invisible"} & states:
+            continue
+        role = ctrl.get("role")
+        if role in ("entry", "text") and "editable" in states:
+            for k in ("name", "text"):
+                v = ctrl.get(k)
+                if isinstance(v, str) and v:
+                    editable_entry_texts.add(v)
+            continue
+        if not ctrl.get("in_menu") and role == "list item":
+            for k in ("name", "text", "description"):
+                v = ctrl.get(k)
+                if isinstance(v, str) and v:
+                    picker_row_texts.add(v)
+            continue
+        if not ctrl.get("in_menu"):
+            low = _ctrl_label_low(ctrl)
+            if low and any(mk in low for mk in _UPLOAD_IN_PROGRESS_MARKERS):
+                uploading_ctrl = True
+
+    composer_texts = [t for t in texts if t not in grid_texts and t not in editable_entry_texts]
+    uploading_texts = [t for t in composer_texts if t not in picker_row_texts]
+    uploading = (
+        bool(snap.get("prompt_box_uploading"))
+        or uploading_ctrl
+        or any(any(mk in t.lower() for mk in _UPLOAD_IN_PROGRESS_MARKERS) for t in uploading_texts)
     )
-    upload_error = _classify_upload_error(texts, controls)
+    upload_error = _classify_upload_error(composer_texts, controls)
     return {
         "first_frame_attached": bool(first_slots),
         "last_frame_attached": bool(last_slots),
@@ -6745,7 +7014,7 @@ class OfficialFlowUiDriver:
         channel_urls: Mapping[str, str] | None = None,
         atspi_python: str = "/usr/bin/python3",
         page_ready_timeout_s: float = 25.0,
-        download_timeout_s: float = 60.0,
+        download_timeout_s: float = FLOW_VIDEO_DOWNLOAD_TIMEOUT_S,
         atspi_timeout_s: float = 20.0,
         probe_timeout_s: float = FLOW_FFPROBE_TIMEOUT_S,
         hd_reload_wait_s: float | None = None,
@@ -8951,7 +9220,7 @@ class OfficialFlowUiDriver:
         return matched[0]
 
     def _wait_for_generate_button(
-        self, snap: dict[str, Any], *, timeout_s: float = 2.5
+        self, snap: dict[str, Any], *, timeout_s: float = FLOW_GENERATE_BUTTON_WAIT_S
     ) -> tuple[Mapping[str, Any], dict[str, Any]]:
         deadline = time.monotonic() + timeout_s
         first_poll = True
@@ -9812,6 +10081,93 @@ class OfficialFlowUiDriver:
             return refreshed
         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
+    def _verify_entered_prompt_matches(
+        self,
+        snap: Mapping[str, Any],
+        prompt: str,
+        *,
+        resolve_entry: Any = None,
+    ) -> None:
+        """Verify pasted prompt actually landed in the visible prompt entry before clicking Generate."""
+        entry_resolver = self._find_prompt_entry if resolve_entry is None else resolve_entry
+        entry = entry_resolver(snap)
+        stripped = prompt.strip()
+        expected_sha = hashlib.sha256(stripped.encode("utf-8")).hexdigest()
+        expected_norm = " ".join(stripped.split())
+        expected_norm_sha = hashlib.sha256(expected_norm.encode("utf-8")).hexdigest()
+
+        if "has_draft" in entry and entry.get("has_draft") is False:
+            _emit_stage_diag("submit_precheck_fail", reason="prompt_empty_after_paste")
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        draft_sha = entry.get("draft_sha256")
+        draft_norm_sha = entry.get("draft_norm_sha256")
+        if (isinstance(draft_sha, str) and draft_sha) or (isinstance(draft_norm_sha, str) and draft_norm_sha):
+            if draft_sha == expected_sha or draft_norm_sha == expected_norm_sha:
+                return
+            _emit_stage_diag("submit_precheck_fail", reason="prompt_hash_mismatch")
+            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        raw_text = entry.get("text")
+        if isinstance(raw_text, str):
+            cleaned = " ".join(raw_text.replace("\ufffc", " ").split())
+            placeholder = " ".join(str(entry.get("name") or "").strip().split())
+            if cleaned and cleaned != placeholder:
+                if len(expected_norm) <= 480:
+                    if cleaned != expected_norm:
+                        _emit_stage_diag("submit_precheck_fail", reason="prompt_text_mismatch")
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                elif not expected_norm.startswith(cleaned[:200]):
+                    _emit_stage_diag("submit_precheck_fail", reason="prompt_prefix_mismatch")
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+    @staticmethod
+    def _verify_settings_trigger_summary_matches(
+        snap: Mapping[str, Any],
+        *,
+        parameters: Mapping[str, Any],
+        output_count: int,
+    ) -> None:
+        """Re-check closed `设置触发器` summary against frozen proposal duration/outputCount/aspectRatio right before click."""
+        if _is_settings_popover_open(snap):
+            return
+        controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
+        triggers = [
+            c
+            for c in controls
+            if not c.get("in_grid")
+            and c.get("role") in ("button", "push button", "toggle button")
+            and (
+                "设置触发器" in str(c.get("name", "")).strip().casefold()
+                or "settings trigger" in str(c.get("name", "")).strip().casefold()
+            )
+        ]
+        if len(triggers) != 1:
+            return
+        summary = " ".join(
+            str(triggers[0].get(k) or "").strip()
+            for k in ("text", "description")
+            if isinstance(triggers[0].get(k), str) and str(triggers[0].get(k)).strip()
+        )
+        if not summary:
+            return
+        out_match = _TRIGGER_SUMMARY_OUTPUT_RE.search(summary)
+        if out_match is not None and int(out_match.group(1)) != output_count:
+            _emit_stage_diag("submit_precheck_fail", reason="settings_summary_output_drift")
+            raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+        req_dur = parameters.get("durationSeconds")
+        if isinstance(req_dur, int) and not isinstance(req_dur, bool):
+            dur_match = _SETTINGS_TRIGGER_DURATION_RE.search(summary)
+            if dur_match is not None and int(dur_match.group(1)) != req_dur:
+                _emit_stage_diag("submit_precheck_fail", reason="settings_summary_duration_drift")
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+        req_aspect = parameters.get("aspectRatio")
+        if isinstance(req_aspect, str) and req_aspect.strip():
+            aspect_match = _SETTINGS_TRIGGER_ASPECT_RE.search(summary)
+            if aspect_match is not None and aspect_match.group(1) != req_aspect.strip():
+                _emit_stage_diag("submit_precheck_fail", reason="settings_summary_aspect_drift")
+                raise UiDriverError("QUOTE_MISMATCH", not_submitted=True)
+
     def _enter_prompt(
         self,
         snap: Mapping[str, Any],
@@ -10339,6 +10695,128 @@ class OfficialFlowUiDriver:
             return False
         return (time.time() - started_at) >= self._hd_fallback_wait_s
 
+    @staticmethod
+    def _has_video_download_resolution_menu(snap: Mapping[str, Any]) -> bool:
+        """Return True when an open menu exposes concrete 720p/1080p/4K/original download items."""
+        for ctrl in snap.get("controls", []):
+            if not isinstance(ctrl, Mapping) or not ctrl.get("in_menu") or ctrl.get("role") != "menu item":
+                continue
+            low = " ".join(
+                str(ctrl.get(k) or "").strip() for k in ("name", "text", "description")
+            ).lower()
+            if any(tok in low for tok in ("720p", "1080p", "4k", "原始尺寸", "original", "高清重塑", "upscaled")):
+                return True
+        return False
+
+    def _open_video_download_menu(
+        self,
+        snap: dict[str, Any],
+        *,
+        route: tuple[str, str],
+        editor: str,
+        abort_check: Any = None,
+        retry_direct_open: bool = False,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Open video detail download resolution menu via direct button OR `更多 -> 悬停下载` cascading submenu."""
+        if self._has_video_download_resolution_menu(snap):
+            return True, snap
+        if abort_check is not None and not abort_check(snap):
+            return False, snap
+
+        def _find_unique_editor_btn(cur: Mapping[str, Any], names: tuple[str, ...]) -> dict[str, Any] | None:
+            matches = [
+                c
+                for c in cur.get("controls", [])
+                if isinstance(c, Mapping)
+                and not c.get("in_grid")
+                and not c.get("in_menu")
+                and c.get("role") in ("button", "push button")
+                and str(c.get("name", "")).strip().casefold() in names
+                and {"enabled", "sensitive"} <= set(c.get("states", ()))
+            ]
+            return {**matches[0], "verified_editor": editor} if len(matches) == 1 else None
+
+        def _find_unique_download_submenu_item(cur: Mapping[str, Any]) -> Mapping[str, Any] | None:
+            matches = [
+                c
+                for c in cur.get("controls", [])
+                if isinstance(c, Mapping)
+                and not c.get("in_grid")
+                and c.get("in_menu")
+                and c.get("role") == "menu item"
+                and str(c.get("name", "")).strip().casefold() in ("下载", "download")
+                and {"enabled", "sensitive"} <= set(c.get("states", ()))
+            ]
+            return matches[0] if len(matches) == 1 else None
+
+        # 路径 1：直达「下载媒体内容 / Download media」按钮
+        direct_btn = _find_unique_editor_btn(snap, ("下载媒体内容", "download media"))
+        if direct_btn is not None:
+            self._click_control(direct_btn, not_submitted=False)
+            snap = self._snapshot(not_submitted=False)
+            check_auth_and_region_gates(snap, not_submitted=False)
+            if _project_route(snap) != route or (abort_check is not None and not abort_check(snap)):
+                return False, snap
+            if retry_direct_open and not any(c.get("in_menu") for c in snap.get("controls", [])):
+                time.sleep(0.25)
+                snap = self._snapshot(not_submitted=False)
+                check_auth_and_region_gates(snap, not_submitted=False)
+                if _project_route(snap) != route or (abort_check is not None and not abort_check(snap)):
+                    return False, snap
+            if self._has_video_download_resolution_menu(snap):
+                _emit_stage_diag("video_menu_open", path="direct")
+                return True, snap
+            return True, snap
+
+        # 路径 2：先确认是否已在「更多」一级菜单内，否则点击唯一「更多 / 更多选项 / More」按钮
+        dl_item = _find_unique_download_submenu_item(snap)
+        if dl_item is None:
+            if any(c.get("in_menu") for c in snap.get("controls", [])):
+                return False, snap
+            more_btn = _find_unique_editor_btn(snap, ("更多", "更多选项", "more", "more options"))
+            if more_btn is None:
+                return False, snap
+            self._click_control(more_btn, not_submitted=False)
+            for poll_i in range(2):
+                if poll_i > 0:
+                    time.sleep(0.25)
+                snap = self._snapshot(not_submitted=False)
+                check_auth_and_region_gates(snap, not_submitted=False)
+                if _project_route(snap) != route or (abort_check is not None and not abort_check(snap)):
+                    return False, snap
+                if self._has_video_download_resolution_menu(snap):
+                    _emit_stage_diag("video_menu_open", path="more_direct")
+                    return True, snap
+                dl_item = _find_unique_download_submenu_item(snap)
+                if dl_item is not None:
+                    break
+            if dl_item is None:
+                _emit_stage_diag("video_menu_open", path="more_no_download_item")
+                return False, snap
+
+        # 悬停唯一「下载 / Download」菜单项展开 720p/1080p 子菜单；弹出坐标偏移时按新 live bbox 至多再悬停 1 次。
+        for hover_attempt in range(2):
+            live_bbox = _valid_positive_bbox(dl_item.get("bbox"))
+            if live_bbox is None or not _card_center_within_viewport(live_bbox, snap):
+                _emit_stage_diag("video_menu_open", path="more_hover_bad_bbox", attempt=hover_attempt)
+                return False, snap
+            hx = live_bbox[0] + live_bbox[2] // 2
+            hy = live_bbox[1] + live_bbox[3] // 2
+            self._move_mouse(hx, hy, not_submitted=False)
+            time.sleep(0.25)
+            snap = self._snapshot(not_submitted=False)
+            check_auth_and_region_gates(snap, not_submitted=False)
+            if _project_route(snap) != route or (abort_check is not None and not abort_check(snap)):
+                return False, snap
+            if self._has_video_download_resolution_menu(snap):
+                _emit_stage_diag("video_menu_open", path="more_hover", rehover=hover_attempt)
+                return True, snap
+            dl_item = _find_unique_download_submenu_item(snap)
+            if dl_item is None:
+                break
+        _emit_stage_diag("video_menu_open", path="more_hover_timeout")
+        return False, snap
+
     def _try_fallback_stalled_hd_to_720p(
         self,
         *,
@@ -10430,24 +10908,15 @@ class OfficialFlowUiDriver:
 
         fallback_bal = _valid_bal(_extract_observed_balance(snap))
 
-        if not any(c.get("in_menu") for c in snap.get("controls", [])):
-            dl_matches = [
-                ctrl for ctrl in snap.get("controls", [])
-                if not ctrl.get("in_grid")
-                and ctrl.get("role") in ("button", "push button")
-                and str(ctrl.get("name", "")).casefold() in ("下载媒体内容", "download media")
-                and {"enabled", "sensitive"} <= set(ctrl.get("states", ()))
-            ]
-            if len(dl_matches) != 1 or self._snapshot_browser_downloads() != before:
-                return None
-            self._click_control({**dl_matches[0], "verified_editor": editor}, not_submitted=False)
-            snap = self._snapshot(not_submitted=False)
-            check_auth_and_region_gates(snap, not_submitted=False)
-            if not any(c.get("in_menu") for c in snap.get("controls", [])):
-                time.sleep(0.25)
-                snap = self._snapshot(not_submitted=False)
-                check_auth_and_region_gates(snap, not_submitted=False)
-            if not _page_safe_for_fallback(snap) or self._snapshot_browser_downloads() != before:
+        if not self._has_video_download_resolution_menu(snap):
+            opened, snap = self._open_video_download_menu(
+                snap,
+                route=(project, asset),
+                editor=editor,
+                abort_check=lambda cur: _page_safe_for_fallback(cur) and self._snapshot_browser_downloads() == before,
+                retry_direct_open=True,
+            )
+            if not opened or not _page_safe_for_fallback(snap) or self._snapshot_browser_downloads() != before:
                 return None
             fresh_bal = _valid_bal(_extract_observed_balance(snap))
             if fresh_bal is not None:
@@ -11232,7 +11701,16 @@ class OfficialFlowUiDriver:
                 if refreshed is None or ({"checked", "selected", "pressed"} & set(refreshed.get("states", ()))):
                     break
         if not _has_image_mode_capability(snap, image_inputs):
-            raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            err = UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            if (
+                want_mode == "frames"
+                and _has_image_mode_capability(snap, [{"role": "reference", "sha256": "0" * 64}])
+            ):
+                err.capability_hint = CAPABILITY_HINT_FIRST_FRAME_UNAVAILABLE  # type: ignore[attr-defined]
+                _emit_stage_diag("image_mode_capability", want=want_mode, hint=CAPABILITY_HINT_FIRST_FRAME_UNAVAILABLE)
+            else:
+                _emit_stage_diag("image_mode_capability", want=want_mode, hint="none")
+            raise err
         return snap
 
     def _wait_for_picker_attach_confirmed(
@@ -11243,16 +11721,22 @@ class OfficialFlowUiDriver:
         img_path: pathlib.Path,
         initial_project_id: str | None,
         deadline: float,
+        step_idx: int = 0,
     ) -> tuple[dict[str, Any], dict[str, Any], list[tuple[int, int, int, int]]]:
         """Wait after clicking `添加到提示` until popover closes, project is unchanged, and prompt-box chips grow by +1."""
+        wait_start = time.monotonic()
+        polls = 0
         while True:
             time.sleep(0.15)
+            polls += 1
             snap = self._snapshot(not_submitted=True)
             check_auth_and_region_gates(snap, not_submitted=True)
             if snap.get("file_dialogs"):
+                _emit_stage_diag("picker_fail", reason="file_dialog_attach", step=step_idx, polls=polls)
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             after_slots = _inspect_composer_media_slots(snap)
             if after_slots["upload_error"] is not None:
+                _emit_stage_diag("picker_fail", reason="upload_error_attach", step=step_idx, polls=polls)
                 raise UiDriverError(after_slots["upload_error"], not_submitted=True)
             picker_open = _is_reference_picker_open(snap, filename=img_path.name, stem=img_path.stem)
             cur_route = _project_route(snap)
@@ -11260,9 +11744,11 @@ class OfficialFlowUiDriver:
                 (cur_route is None or cur_route[1] is None)
                 and (initial_project_id is None or cur_route == (initial_project_id, None))
             )
+            if not same_project:
+                _emit_stage_diag("picker_fail", reason="project_drift_attach", step=step_idx, polls=polls)
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             if (
                 not picker_open
-                and same_project
                 and not after_slots["uploading"]
                 and not after_slots["first_frame_slots"]
                 and not after_slots["last_frame_slots"]
@@ -11275,8 +11761,25 @@ class OfficialFlowUiDriver:
                     allow_extra_one=True,
                 )
                 if ok_cont and new_chip is not None:
+                    _emit_stage_diag(
+                        "picker_attach_confirmed",
+                        mode="path_a",
+                        step=step_idx,
+                        chips=len(after_slots["prompt_box_asset_chips"]),
+                        polls=polls,
+                        elapsed_s=max(0.0, time.monotonic() - wait_start),
+                    )
                     return snap, new_chip, updated_prior_bboxes
             if time.monotonic() >= deadline:
+                _emit_stage_diag(
+                    "picker_fail",
+                    reason="attach_confirm_timeout",
+                    step=step_idx,
+                    picker_open=picker_open,
+                    chips=len(after_slots["prompt_box_asset_chips"]),
+                    polls=polls,
+                    elapsed_s=max(0.0, time.monotonic() - wait_start),
+                )
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
     def _select_uploaded_reference_in_picker(
@@ -11287,26 +11790,57 @@ class OfficialFlowUiDriver:
         evidence: Sequence[Mapping[str, Any]],
         img_path: pathlib.Path,
         initial_project_id: str | None,
-        step_deadline: float,
+        total_deadline: float,
+        select_window_s: float = FLOW_IMAGE_PICKER_SELECT_WINDOW_S,
+        attach_window_s: float = FLOW_IMAGE_PICKER_ATTACH_WINDOW_S,
+        step_idx: int = 0,
     ) -> tuple[dict[str, Any], dict[str, Any], list[tuple[int, int, int, int]]]:
-        """Click the unique uploaded image row ONCE and handle both real Flow picker paths safely.
+        """Select the unique uploaded image row via live AT-SPI verification, handling both Flow picker paths safely.
 
-        - Path A (first selection / previous item previewed): row becomes uniquely `focused`/`selected`
-          with zero ambiguity on other picker rows and `添加到提示` becomes uniquely enabled -> click
-          `添加到提示` once, then verify popover closed, same project, and strictly +1 prompt-box chip.
-        - Path B (reopened picker with prior selection): clicking the exact row closes the popover
-          directly and adds +1 prompt-box chip -> verify strictly without clicking `添加到提示`.
+        - Uses fresh live AT-SPI matching (exact filename+nonce+image type, same project, viewport bbox) instead of
+          stale indices/bboxes from an earlier snapshot.
+        - Path A (first selection / focus moved): row becomes uniquely `focused` (without requiring `selected`) with
+          zero ambiguity on other picker rows and `添加到提示` becomes uniquely enabled -> live-verified click on
+          `添加到提示`, then verify popover closed, same project, and strictly +1 prompt-box chip.
+        - Path B (reopened picker with prior selection): clicking the exact row closes the popover directly and adds
+          +1 prompt-box chip -> verify strictly without clicking `添加到提示`.
+        - Safe single re-locate: ONLY when post-click snapshot proves the exact image row is uniquely ready,
+          project/prior chips unchanged, and target row is STILL provably unselected (e.g. focus remained on an old
+          video row), allow AT MOST 1 live-verified pointer click on its fresh in-viewport bbox. Ambiguity or unknown
+          immediately stops without clicking.
         """
-        self._click_control(target_row, not_submitted=True)
-        post_click_deadline = min(time.monotonic() + 8.0, step_deadline)
+        proj_arg = initial_project_id or ""
+        sel_res = self._run_atspi(
+            "picker_select_image_row", proj_arg, img_path.name, img_path.stem, "action", not_submitted=True
+        )
+        if not sel_res.get("do_action"):
+            if sel_res.get("action_attempted") is False and sel_res.get("reason") is None:
+                live_bb = sel_res.get("bbox")
+                if sel_res.get("in_viewport") is True and _valid_positive_bbox(live_bb) is not None:
+                    self._click_bbox(live_bb, not_submitted=True)
+                else:
+                    _emit_stage_diag("picker_fail", reason="initial_select_no_viewport_bbox", step=step_idx)
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            else:
+                _emit_stage_diag("picker_fail", reason="initial_select_rejected", step=step_idx)
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
+        click_started_at = time.monotonic()
+        post_click_deadline = min(click_started_at + select_window_s, total_deadline)
+        relocated = False
+        unselected_polls = 0
+        polls = 0
         while True:
             time.sleep(0.15)
+            polls += 1
             snap = self._snapshot(not_submitted=True)
             check_auth_and_region_gates(snap, not_submitted=True)
             if snap.get("file_dialogs"):
+                _emit_stage_diag("picker_fail", reason="file_dialog_select", step=step_idx, relocated=relocated, polls=polls)
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             after_slots = _inspect_composer_media_slots(snap)
             if after_slots["upload_error"] is not None:
+                _emit_stage_diag("picker_fail", reason="upload_error_select", step=step_idx, relocated=relocated, polls=polls)
                 raise UiDriverError(after_slots["upload_error"], not_submitted=True)
 
             picker_open = _is_reference_picker_open(snap, filename=img_path.name, stem=img_path.stem)
@@ -11315,11 +11849,13 @@ class OfficialFlowUiDriver:
                 (cur_route is None or cur_route[1] is None)
                 and (initial_project_id is None or cur_route == (initial_project_id, None))
             )
+            if not same_project:
+                _emit_stage_diag("picker_fail", reason="project_drift_select", step=step_idx, relocated=relocated, polls=polls)
+                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
             # 路径 B：点击精确 list item 后弹层已直接关闭且严格新增 1 枚提示框“素材”片 -> 绝不补点“添加到提示”。
             if (
                 not picker_open
-                and same_project
                 and not after_slots["uploading"]
                 and not after_slots["first_frame_slots"]
                 and not after_slots["last_frame_slots"]
@@ -11332,10 +11868,28 @@ class OfficialFlowUiDriver:
                     allow_extra_one=True,
                 )
                 if ok_cont and new_chip is not None:
+                    _emit_stage_diag(
+                        "picker_attach_confirmed",
+                        mode="path_b",
+                        step=step_idx,
+                        relocated=relocated,
+                        chips=len(after_slots["prompt_box_asset_chips"]),
+                        polls=polls,
+                    )
                     return snap, new_chip, updated_prior_bboxes
 
-            # 路径 A：弹层仍在且芯片数尚未变化 -> 复核仅此唯一匹配行处于 focused/selected、无其他歧义行且“添加到提示”唯一可用。
-            if picker_open and len(after_slots["prompt_box_asset_chips"]) == len(before_slots["prompt_box_asset_chips"]):
+            # 路径 A：弹层仍在且前序 chip 必须完整保持
+            if picker_open:
+                prior_ok, _, _ = _match_prompt_box_chips_continuity(
+                    after_slots["prompt_box_asset_chips"],
+                    evidence,
+                    entry_bbox=_find_prompt_box_entry_bbox(snap),
+                    allow_extra_one=False,
+                )
+                if not prior_ok or after_slots["first_frame_slots"] or after_slots["last_frame_slots"] or after_slots["reference_slots"] != before_slots["reference_slots"]:
+                    _emit_stage_diag("picker_fail", reason="prior_chip_changed", step=step_idx, relocated=relocated, polls=polls)
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+
                 post_rows = _inspect_reference_picker_rows(snap, filename=img_path.name, stem=img_path.stem)
                 total_matches = (
                     len(post_rows["ready_rows"])
@@ -11343,11 +11897,13 @@ class OfficialFlowUiDriver:
                     + len(post_rows["other_matching_rows"])
                 )
                 if total_matches > 1:
+                    _emit_stage_diag("picker_fail", reason="duplicate_match_select", step=step_idx, relocated=relocated, polls=polls)
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
                 if len(post_rows["ready_rows"]) == 1 and not post_rows["uploading_rows"] and not post_rows["other_matching_rows"]:
                     picked = post_rows["ready_rows"][0]
                     picked_states = set(picked.get("states", ()))
                     if {"focused", "selected"} & picked_states:
+                        unselected_polls = 0
                         ambiguous_other = False
                         for other in post_rows["all_picker_list_items"]:
                             if other.get("index") == picked.get("index"):
@@ -11364,18 +11920,77 @@ class OfficialFlowUiDriver:
                         if not ambiguous_other:
                             add_btn = _find_picker_add_to_prompt_button(snap, require_enabled=True)
                             if add_btn is not None:
-                                if not same_project:
-                                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-                                self._click_control(add_btn, not_submitted=True)
-                                return self._wait_for_picker_attach_confirmed(
-                                    before_slots=before_slots,
-                                    evidence=evidence,
-                                    img_path=img_path,
-                                    initial_project_id=initial_project_id,
-                                    deadline=min(time.monotonic() + 8.0, step_deadline),
+                                add_res = self._run_atspi(
+                                    "picker_click_add_to_prompt", proj_arg, img_path.name, img_path.stem, not_submitted=True
                                 )
+                                if not add_res.get("do_action"):
+                                    if add_res.get("reason") == "NOT_FOCUSED" and not relocated and time.monotonic() < total_deadline:
+                                        unselected_polls = 2
+                                    elif (
+                                        add_res.get("action_attempted") is False
+                                        and add_res.get("reason") is None
+                                        and add_res.get("in_viewport") is True
+                                        and _valid_positive_bbox(add_res.get("bbox")) is not None
+                                    ):
+                                        self._click_bbox(add_res["bbox"], not_submitted=True)
+                                    else:
+                                        _emit_stage_diag("picker_fail", reason="add_click_rejected", step=step_idx, relocated=relocated, polls=polls)
+                                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                                if add_res.get("do_action") or (
+                                    add_res.get("action_attempted") is False
+                                    and add_res.get("reason") is None
+                                    and add_res.get("in_viewport") is True
+                                ):
+                                    attach_deadline = min(time.monotonic() + attach_window_s, total_deadline)
+                                    return self._wait_for_picker_attach_confirmed(
+                                        before_slots=before_slots,
+                                        evidence=evidence,
+                                        img_path=img_path,
+                                        initial_project_id=initial_project_id,
+                                        deadline=attach_deadline,
+                                        step_idx=step_idx,
+                                    )
+                    else:
+                        # 仅当目标图片行明确就绪、项目与前序 chip 未变、且目标行仍证实未获 focused/selected（例如焦点停在旧视频行）时，允许至多一次安全重定位。
+                        unselected_polls += 1
+                        now_t = time.monotonic()
+                        elapsed_since_click = now_t - click_started_at
+                        can_relocate_now = (
+                            not relocated
+                            and not after_slots["uploading"]
+                            and now_t < total_deadline
+                            and (unselected_polls >= 2 or elapsed_since_click >= 1.0 or (post_click_deadline - now_t) < 0.3)
+                        )
+                        if can_relocate_now:
+                            bbox_res = self._run_atspi(
+                                "picker_select_image_row", proj_arg, img_path.name, img_path.stem, "bbox", not_submitted=True
+                            )
+                            live_bb = bbox_res.get("bbox")
+                            if (
+                                bbox_res.get("ready_for_bbox_click") is True
+                                and bbox_res.get("in_viewport") is True
+                                and _valid_positive_bbox(live_bb) is not None
+                            ):
+                                _emit_stage_diag("picker_relocate", reason="unselected_after_action", step=step_idx, polls=polls)
+                                self._click_bbox(live_bb, not_submitted=True)
+                                relocated = True
+                                unselected_polls = 0
+                                click_started_at = time.monotonic()
+                                post_click_deadline = min(click_started_at + select_window_s, total_deadline)
+                                continue
+                            if bbox_res.get("reason") != "ALREADY_FOCUSED":
+                                _emit_stage_diag("picker_fail", reason="relocate_verify_failed", step=step_idx, polls=polls)
+                                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
             if time.monotonic() >= post_click_deadline:
+                _emit_stage_diag(
+                    "picker_fail",
+                    reason="select_window_timeout",
+                    step=step_idx,
+                    relocated=relocated,
+                    picker_open=picker_open,
+                    polls=polls,
+                )
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
     def _attach_and_verify_images(
@@ -11424,13 +12039,21 @@ class OfficialFlowUiDriver:
         if total_timeout_s is not None:
             effective_total_s = total_timeout_s
         else:
-            per_step_overhead = min(10.0, max(0.0, upload_timeout_s))
-            effective_total_s = min((upload_timeout_s + per_step_overhead) * max(1, len(image_paths)), 165.0)
+            # 真实慢快照（3.9~7s）下需为选图/重定位/确认挂片保留足够余量，且总预算封顶 220s（低于 TS 3 图 275s 读超时）。
+            per_step_overhead = min(35.0, max(0.0, upload_timeout_s))
+            effective_total_s = min((upload_timeout_s + per_step_overhead) * max(1, len(image_paths)), 220.0)
         total_deadline = loop_start + effective_total_s
+        picker_select_window_s = (
+            FLOW_IMAGE_PICKER_SELECT_WINDOW_S if upload_timeout_s >= 8.0 else max(0.6, upload_timeout_s)
+        )
+        picker_attach_window_s = (
+            FLOW_IMAGE_PICKER_ATTACH_WINDOW_S if upload_timeout_s >= 8.0 else max(0.6, upload_timeout_s)
+        )
 
         evidence: list[dict[str, Any]] = []
         for idx, (role, img_path) in enumerate(image_paths):
             if time.monotonic() >= total_deadline:
+                _emit_stage_diag("picker_fail", reason="total_timeout_before_step", step=idx)
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             if idx > 0:
                 # 挂载第 2/3 张前复核前序已挂槽位/素材片仍在同一提示框中且未被清掉。
@@ -11442,8 +12065,8 @@ class OfficialFlowUiDriver:
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             snap = self._trigger_upload_and_select_file(snap, trigger, img_path, media_kind="image")
 
-            # 逐槽等待上传结束并核验真实可见槽位占用 + 文件身份对应证据（绝不假设对话框关闭或全局文案即绑定成功）。
-            step_deadline = min(time.monotonic() + upload_timeout_s, total_deadline)
+            # 逐槽等待上传结束并核验真实可见槽位占用 + 文件身份对应证据（上传超时与上传后选图确认窗口分开计，但同受总预算约束）。
+            upload_deadline = min(time.monotonic() + upload_timeout_s, total_deadline)
             matched_slot: dict[str, Any] | None = None
             updated_prior_bboxes: list[tuple[int, int, int, int]] | None = None
             first = True
@@ -11453,11 +12076,19 @@ class OfficialFlowUiDriver:
                     snap = self._snapshot(not_submitted=True)
                 first = False
                 check_auth_and_region_gates(snap, not_submitted=True)
+                cur_route = _project_route(snap)
+                same_project = (
+                    (cur_route is None or cur_route[1] is None)
+                    and (initial_project_id is None or cur_route == (initial_project_id, None))
+                )
+                if not same_project:
+                    _emit_stage_diag("picker_fail", reason="project_drift_upload", step=idx)
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
                 after_slots = _inspect_composer_media_slots(snap)
                 if after_slots["upload_error"] is not None:
                     raise UiDriverError(after_slots["upload_error"], not_submitted=True)
                 if snap.get("file_dialogs"):
-                    if time.monotonic() >= step_deadline:
+                    if time.monotonic() >= upload_deadline:
                         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
                     continue
                 if role == "reference":
@@ -11469,6 +12100,7 @@ class OfficialFlowUiDriver:
                     )
                     if total_picker_matches > 1:
                         # 存在多条同名匹配项时存在歧义，严格拒绝，绝不猜测。
+                        _emit_stage_diag("picker_fail", reason="duplicate_match_upload", step=idx)
                         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
                     picker_open = _is_reference_picker_open(snap, filename=img_path.name, stem=img_path.stem)
                     if picker_open or total_picker_matches > 0:
@@ -11478,20 +12110,36 @@ class OfficialFlowUiDriver:
                             and not picker_rows["other_matching_rows"]
                             and not after_slots["uploading"]
                         ):
+                            prior_ok, _, _ = _match_prompt_box_chips_continuity(
+                                after_slots["prompt_box_asset_chips"],
+                                evidence,
+                                entry_bbox=_find_prompt_box_entry_bbox(snap),
+                                allow_extra_one=False,
+                            )
+                            if not prior_ok:
+                                _emit_stage_diag("picker_fail", reason="prior_chip_lost_before_select", step=idx)
+                                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                            if time.monotonic() >= total_deadline:
+                                _emit_stage_diag("picker_fail", reason="total_timeout_before_select", step=idx)
+                                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
                             snap, matched_slot, updated_prior_bboxes = self._select_uploaded_reference_in_picker(
                                 picker_rows["ready_rows"][0],
                                 before_slots=before_slots,
                                 evidence=evidence,
                                 img_path=img_path,
                                 initial_project_id=initial_project_id,
-                                step_deadline=step_deadline,
+                                total_deadline=total_deadline,
+                                select_window_s=picker_select_window_s,
+                                attach_window_s=picker_attach_window_s,
+                                step_idx=idx,
                             )
                             break
-                        if time.monotonic() >= step_deadline:
+                        if time.monotonic() >= upload_deadline:
+                            _emit_stage_diag("picker_fail", reason="upload_wait_timeout", step=idx, matches=total_picker_matches)
                             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
                         continue
                 if after_slots["uploading"]:
-                    if time.monotonic() >= step_deadline:
+                    if time.monotonic() >= upload_deadline:
                         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
                     continue
                 if role == "first_frame":
@@ -11567,7 +12215,7 @@ class OfficialFlowUiDriver:
                                 matched_slot = cand
                 if matched_slot is not None:
                     break
-                if time.monotonic() >= step_deadline:
+                if time.monotonic() >= upload_deadline:
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
             if updated_prior_bboxes is not None:
@@ -11975,7 +12623,8 @@ class OfficialFlowUiDriver:
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             snap = self._enter_prompt(snap, req.prompt, resolve_entry=_resolve_editor_entry)
             _assert_same_bound_editor(snap)
-            gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=2.5)
+            gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=FLOW_GENERATE_BUTTON_WAIT_S)
+            self._verify_entered_prompt_matches(snap, req.prompt, resolve_entry=_resolve_editor_entry)
             _assert_same_bound_editor(snap)
             return snap, project_id, source_asset_id, gen_btn, live_quote, obs_before, pre_click_grid_card_ids
         except BaseException:
@@ -12450,8 +13099,14 @@ class OfficialFlowUiDriver:
         if req.channel == "flow_video" and image_inputs is not None:
             self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
 
-        gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=2.5)
+        gen_btn, snap = self._wait_for_generate_button(snap, timeout_s=FLOW_GENERATE_BUTTON_WAIT_S)
+        self._verify_entered_prompt_matches(snap, req.prompt)
         if req.channel == "flow_video":
+            self._verify_settings_trigger_summary_matches(
+                snap,
+                parameters=req.parameters,
+                output_count=req.output_count,
+            )
             if image_inputs is not None:
                 self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
             elif _inspect_composer_media_slots(snap)["prompt_box_asset_chips"]:
@@ -13054,12 +13709,12 @@ class OfficialFlowUiDriver:
                             return True
                 return False
 
-            # 点击前先移至安全空白角 (4, 4) 消除残留 hover 浮层自锁；若中心此前被遮挡则重采一次确认是否已退去。
+            # 点击前先移至安全空白角 (4, 4) 消除残留 hover 浮层自锁；若中心此前被遮挡则重采一次并刷新目标卡 live bbox。
             self._move_mouse(4, 4, not_submitted=False)
             if _center_covered(snap):
                 time.sleep(0.15)
                 snap = self._snapshot(not_submitted=False)
-                if _project_route(snap) != (project, None) or not _card_center_within_viewport(bbox, snap) or _center_covered(snap):
+                if _project_route(snap) != (project, None):
                     return None, snap
                 if used_same_title_anchor:
                     rematched_after_hover = self._match_same_title_top_grid_card(
@@ -13076,15 +13731,43 @@ class OfficialFlowUiDriver:
                         or rematched_after_hover[0].get("bbox") != bbox
                     ):
                         return None, snap
+                else:
+                    refreshed_after_hover = next(
+                        (
+                            c
+                            for c in snap.get("cards", [])
+                            if isinstance(c, Mapping)
+                            and c.get("card_id") == card["card_id"]
+                            and c.get("name") == title
+                            and c.get("is_grid_tile")
+                            and c.get("video_thumbnail")
+                        ),
+                        None,
+                    )
+                    if refreshed_after_hover is not None and _valid_positive_bbox(refreshed_after_hover.get("bbox")) is not None:
+                        bbox = refreshed_after_hover["bbox"]
+                        cx, cy = bbox[0] + bbox[2] // 2, bbox[1] + bbox[3] // 2
+                if not _card_center_within_viewport(bbox, snap) or _center_covered(snap):
+                    return None, snap
             self._click_bbox(bbox, not_submitted=False)
-            deadline = time.monotonic() + 8.0
+            deadline = time.monotonic() + FLOW_VIDEO_DETAIL_LOAD_WAIT_S
+            hydrating_polls = 0
             while True:
                 snap = self._snapshot(not_submitted=False)
                 route = _project_route(snap)
                 if not route or route[0] != project or time.monotonic() >= deadline:
                     break
                 if route[1] and snap["history_texts"] and not snap.get("doc_busy"):
-                    break
+                    cur_titles = [
+                        c["text"]
+                        for c in snap["controls"]
+                        if c.get("role") == "entry"
+                        and str(c.get("name", "")).casefold() in ("可编辑文本", "editable text")
+                    ]
+                    if cur_titles == [""] and hydrating_polls < 3:
+                        hydrating_polls += 1
+                    else:
+                        break
                 time.sleep(0.2)
             if not route or route[0] != project or not route[1]:
                 return None, snap
@@ -13092,6 +13775,7 @@ class OfficialFlowUiDriver:
             titles = [c["text"] for c in snap["controls"] if c["role"] == "entry"
                       and c["name"].casefold() in ("可编辑文本", "editable text")]
             if titles != [title]:
+                _emit_stage_diag("detail_title_wait", matched=False, hydrating_polls=hydrating_polls)
                 return None, snap
             selected_tile_id = card["card_id"]
             selected_title = title
@@ -13223,7 +13907,7 @@ class OfficialFlowUiDriver:
         pending = self._pending_video_download(req.attempt_id, editor)
         if pending:
             return {"verified_editor": editor, "name": pending["name"], "resume": True}, snap
-        if not any(c.get("in_menu") for c in snap["controls"]):
+        if not self._has_video_download_resolution_menu(snap):
             if pre_download_balance is None:
                 edit_bal, snap_after_bal = self._read_balance_from_account_panel(snap, not_submitted=False)
                 valid_edit_bal = _valid_balance(edit_bal)
@@ -13234,13 +13918,13 @@ class OfficialFlowUiDriver:
                     snap = snap_after_bal
                     if _project_route(snap) != route:
                         return None, snap
-            download = button(snap, ("下载媒体内容", "download media"))
-            if not download:
+            opened, snap = self._open_video_download_menu(snap, route=route, editor=editor)
+            if not opened:
                 return None, snap
-            self._click_control(download, not_submitted=False)
-            snap = self._snapshot(not_submitted=False)
-        # 高清项可能稍后才启用。只重读当前菜单，桥接器超时也计入等待预算。
-        deadline = time.monotonic() + 2.5
+        # 高清项可能稍后才启用。实测单次 AT-SPI 快照约 3.9~7s，等待窗口与单次快照下限须留足余量，避免 2.5s 提前杀掉慢快照。
+        menu_wait_s = min(FLOW_VIDEO_HD_MENU_WAIT_S, max(2.5, float(self._atspi_timeout_s)))
+        min_retry_s = min(FLOW_VIDEO_HD_MENU_MIN_SNAPSHOT_S, max(0.75, menu_wait_s * 0.4))
+        deadline = time.monotonic() + menu_wait_s
         effective_balance: int | float | None = None
         effective_download_duration = (
             observed_editor_duration
@@ -13283,12 +13967,15 @@ class OfficialFlowUiDriver:
                 video_mode=video_mode,
                 source_duration_seconds=duration if is_source_video_task else None,
             )
-            if not pending_hd or attempt == 4 or deadline - time.monotonic() < 0.75:
+            if not pending_hd or attempt == 4 or deadline - time.monotonic() < min_retry_s:
                 break
             time.sleep(0.3)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None, snap
+            if remaining < min_retry_s:
+                break
+            _emit_stage_diag("video_hd_menu", pending=True, attempt=attempt + 1, timeout_s=remaining)
             snap = self._snapshot(not_submitted=False, timeout_s=remaining)
             check_auth_and_region_gates(snap, not_submitted=False)
         if not choice:

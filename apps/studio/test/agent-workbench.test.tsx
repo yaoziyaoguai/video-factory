@@ -5576,4 +5576,167 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
     expect(screen.queryByRole("button", { name: "切换文本模型" })).toBeNull();
     view5.unmount();
   });
+
+  it("⑤ 429 独立恢复路径、同 requestId 已有受理/终态制作只看进度禁重发、重试未知仅存 commandId 只读核对", async () => {
+    const cfgAlphaPro = {
+      binding: { providerId: "cfg-aaaa11111111111111111111", modelId: "alpha-pro", connectionId: "conn-1", configurationRevisionId: "cfg-aaaa11111111111111111111" },
+      name: "Alpha Pro",
+      kind: "text" as const,
+      features: [],
+      availability: "configured" as const,
+      verificationNote: "",
+      isDefault: true,
+    };
+    const cfgBetaFlash = {
+      binding: { providerId: "cfg-bbbb11111111111111111111", modelId: "beta-flash", connectionId: "conn-2", configurationRevisionId: "cfg-bbbb11111111111111111111" },
+      name: "Beta Flash",
+      kind: "text" as const,
+      features: [],
+      availability: "configured" as const,
+      verificationNote: "",
+      isDefault: false,
+    };
+
+    // 1) 纯 429 限流（无同轮提案/制作）带「备选模型「beta-flash」。」：
+    //    展示「重试本轮」+ 单一「切到 Beta Flash」（不堆两个切换按钮），点击仅预填不发请求，不查管理员接口。
+    const conv429 = conversationFixture("conv-429-rec", "429 备选恢复", 1);
+    const snap429 = snapshotFixture(conv429, {
+      messages: [
+        messageFixture({ id: "msg-429-u1", requestId: "req-429-1", role: "user", text: "请把这段口播整理下", state: "failed" }),
+        messageFixture({
+          id: "ntc-429-1",
+          requestId: "req-429-1",
+          role: "system_notice",
+          kind: "notice",
+          text: "本回合执行失败（文本模型触发请求速率限制 HTTP 429），已提交的内容保持不变；请稍后重试，或在模型配置中切换备选模型。备选模型「beta-flash」。",
+        }),
+      ],
+    });
+    const calls429 = installWorkbenchRoutes({
+      conversations: [conv429],
+      snapshots: { [conv429.id]: snap429 },
+      onRequest: url => url.endsWith("/bootstrap")
+        ? { status: 200, body: { ...BOOTSTRAP, models: [cfgAlphaPro, cfgBetaFlash] } }
+        : null,
+    });
+    const view1 = renderTrackedAt(`/agent/${conv429.id}`);
+    expect(await screen.findByRole("button", { name: "重试本轮" })).toBeVisible();
+    const switchBtn = screen.getByRole("button", { name: "切到 Beta Flash" });
+    expect(screen.queryByRole("button", { name: "切换文本模型" })).toBeNull();
+    await userEvent.click(switchBtn);
+    expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("切换到 beta-flash");
+    expect(calls429.filter(c => c.method === "POST" || c.method === "PUT" || c.method === "PATCH")).toHaveLength(0);
+    view1.unmount();
+
+    // 2) 真实线上顺序回归（提案同轮生成并确认受理 → 模型 429 → 制作已转终态，刷新后 activeRuns 为空）：
+    //    按同一 requestId 关联已有受理单与终态制作记录，禁止出现「重试本轮」，首要动作仅「查看制作记录」。
+    const convOrder = conversationFixture("conv-order-429", "同轮已受理后 429", 1);
+    const prod = productionFixture(convOrder);
+    const acceptedProposal: Proposal = { ...prod.proposal, id: "prp-same-req", state: "accepted", revision: 2, acceptedRunId: "run-done-1" };
+    const terminalRun: Run = { ...prod.run, id: "run-done-1", state: "succeeded", revision: 3, origin: { kind: "proposal", proposalId: acceptedProposal.id } };
+    const snapOrder = snapshotFixture(convOrder, {
+      messages: [
+        messageFixture({ id: "msg-ord-u1", requestId: "req-same-1", role: "user", text: "先做配音并生成字幕", state: "failed" }),
+        messageFixture({
+          id: "msg-ord-a1",
+          requestId: "req-same-1",
+          role: "assistant",
+          text: "提案已准备好。",
+          references: { artifacts: [], proposalIds: [acceptedProposal.id], runIds: [], materialBatchIds: [] },
+        }),
+        messageFixture({
+          id: "ntc-ord-429",
+          requestId: "req-same-1",
+          role: "system_notice",
+          kind: "notice",
+          text: "本回合执行失败（文本模型触发请求速率限制 HTTP 429），已提交的内容保持不变；请稍后重试，或在模型配置中切换备选模型。备选模型「beta-flash」。",
+        }),
+      ],
+    });
+    snapOrder.proposals.items = [acceptedProposal];
+    snapOrder.runs.items = [terminalRun];
+    installWorkbenchRoutes({
+      conversations: [convOrder],
+      snapshots: { [convOrder.id]: snapOrder },
+      onRequest: url => {
+        if (url.endsWith("/bootstrap")) return { status: 200, body: { ...BOOTSTRAP, models: [cfgAlphaPro, cfgBetaFlash] } };
+        if (url.endsWith(`/runs/${terminalRun.id}`)) return { status: 200, body: terminalRun };
+        return null;
+      },
+    });
+    const view2 = renderTrackedAt(`/agent/${convOrder.id}`);
+    await screen.findByText("本轮已有制作记录，请查看结果。");
+    const noticeRow = document.querySelector<HTMLElement>('[data-message-id="ntc-ord-429"]')!;
+    expect(within(noticeRow).getByRole("button", { name: "查看制作记录" })).toBeVisible();
+    expect(within(noticeRow).queryByRole("button", { name: "重试本轮" })).toBeNull();
+    expect(within(noticeRow).queryByRole("button", { name: /切到 / })).toBeNull();
+    expect(within(noticeRow).queryByRole("button", { name: "切换文本模型" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
+    view2.unmount();
+
+    // 3) 重试本轮丢响应（结果未知）：localStorage 只存 commandId（绝不存私有正文），自动只读核对发现服务端已受理即同步进度、绝不重发。
+    localStorage.clear();
+    const convUnknown = conversationFixture("conv-retry-unknown", "重试核对", 1);
+    const secretBody = "私有口播稿内容-不可写入本地缓存";
+    let postCount = 0;
+    let checkCount = 0;
+    let capturedCommandId = "";
+    const snapUnknown = snapshotFixture(convUnknown, {
+      messages: [
+        messageFixture({ id: "msg-unk-u1", requestId: "req-unk-1", role: "user", text: secretBody, state: "failed" }),
+        messageFixture({
+          id: "ntc-unk-1",
+          requestId: "req-unk-1",
+          role: "system_notice",
+          kind: "notice",
+          text: "本回合执行失败（文本模型触发请求速率限制 HTTP 429），已提交的内容保持不变；请稍后重试，或在模型配置中切换备选模型。",
+        }),
+      ],
+    });
+    installWorkbenchRoutes({
+      conversations: [convUnknown],
+      snapshots: { [convUnknown.id]: snapUnknown },
+      onRequest: (url, call) => {
+        if (call.method === "POST" && url.endsWith(`/conversations/${convUnknown.id}/messages`)) {
+          postCount += 1;
+          capturedCommandId = String((call.body as { commandId?: string }).commandId ?? "");
+          throw new TypeError("network lost");
+        }
+        const cmdMatch = /\/messages\/commands\/([^/]+)$/.exec(url);
+        if (call.method === "GET" && cmdMatch) {
+          checkCount += 1;
+          // 第一次核对也失败（保持未知状态），验证 localStorage 不含私有正文且 UI 不误导重发；第二次核对返回已受理。
+          if (checkCount === 1) throw new TypeError("still offline");
+          const runningMsg = messageFixture({ id: "msg-unk-u2", requestId: "req-unk-2", role: "user", text: secretBody, state: "running" });
+          snapUnknown.messages.items = [...snapUnknown.messages.items, runningMsg];
+          snapUnknown.activeRequestId = "req-unk-2";
+          return {
+            status: 200,
+            body: { receiptId: "rcp-unk-2", requestId: "req-unk-2", messageId: runningMsg.id, state: "running", replayed: true, runId: null },
+          };
+        }
+        if (call.method === "GET" && url.endsWith("/messages/msg-unk-u2")) {
+          return { status: 200, body: messageFixture({ id: "msg-unk-u2", requestId: "req-unk-2", role: "user", text: secretBody, state: "running" }) };
+        }
+        return null;
+      },
+    });
+    const view3 = renderTrackedAt(`/agent/${convUnknown.id}`);
+    await userEvent.click(await screen.findByRole("button", { name: "重试本轮" }));
+    const checkBtn = await screen.findByRole("button", { name: "核对上次重试状态" });
+    expect(checkBtn).toBeVisible();
+    expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
+    // 核验 localStorage 仅保存 commandId，不含任何私有正文。
+    const dumpedStorage = Object.keys(localStorage).map(k => localStorage.getItem(k) ?? "").join("\n");
+    expect(dumpedStorage).toContain(capturedCommandId);
+    expect(dumpedStorage).not.toContain(secretBody);
+
+    // 再次点击「核对上次重试状态」查到 200 已受理 -> 同步进度、零二次 POST、按钮消失。
+    await userEvent.click(checkBtn);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "核对上次重试状态" })).toBeNull());
+    expect(postCount).toBe(1);
+    expect(checkCount).toBe(2);
+    expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
+    view3.unmount();
+  });
 });

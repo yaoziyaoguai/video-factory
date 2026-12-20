@@ -11,10 +11,12 @@ import { captureVideoFrameSnapshot, type CaptureVideoFrameInput, type CaptureVid
 import { planRangeRepresentativeFrames } from "./director/frame-sampling.js";
 import { runLocalMediaReview, type ReviewMediaInput, type ReviewMediaResult } from "./director/media-review.js";
 import {
+  allowsPureSpeechProposalDespiteRenderDeferral,
   assessCandidateReviewIntent,
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
   forbidsExtraPaidProduction,
+  isPurelyQuotedOrReportedText,
   isWatchOnlyInstruction,
   type TimeRangeMs,
 } from "./director/review-intent.js";
@@ -58,6 +60,13 @@ import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-medi
 import { hasExplicitFlowEditInstruction } from "./flow-edit-intent.js";
 import { classifyRenderWaitIntent, evaluateTurnRenderWait, type TurnWaitMessage } from "./render-wait-intent.js";
 import { alignFlowOriginals, expandFlowVideo, flowOriginalPlan, matchFlowOriginals, type ExpandFlowVideoOptions } from "./flow-video-plan.js";
+import {
+  mixedCutPlanSignature,
+  planMixedCut,
+  refineMixedConcatForRender,
+  type PlanMixedCutInput,
+  type PlanMixedCutResult,
+} from "./mixed-cut-planner.js";
 import { captureEdgeTtsConfig, captureNewsNowConfig, captureStockConfigs, FREE_SERVICE_LABELS, readFreeServiceSettings } from "./free-service-settings.js";
 import { insertEvent } from "./event-log.js";
 import { importMaterial, persistSearchBatch, readMaterialBatch } from "./material-store.js";
@@ -334,9 +343,15 @@ interface RequestImportedCandidate {
   mediaKind: LocalLibraryReuseResult["mediaKind"];
 }
 
+const HARD_FORBID_LOCAL_PLAN_RE =
+  /(?:禁止(?:读|看|检查|审片|诊断)|(?:不要|别|请勿|勿)(?:动|检查|审片|诊断)[^。！？!?\n，,；;]{0,8}(?:这个|这条|该)?(?:视频|素材|成片|原片))/u;
+const MAX_PLANNED_MIXED_CUT_KEYS = 128;
+
 export class BusinessTools implements PiBusinessTools {
   /** 本请求经 import_library_asset 真实成功的跨会话 library_import 有限候选集（生命周期严格绑定 actor+conversation+request）。 */
   private readonly requestImportedCandidates = new Map<string, Map<string, RequestImportedCandidate>>();
+  /** 本进程近期由 plan_mixed_cut 产出的推荐时间线签名，确保送入 render_project 时不重复修剪。 */
+  private readonly plannedMixedCutKeys = new Set<string>();
 
   constructor(
     private readonly db: AgentDatabase,
@@ -1196,7 +1211,7 @@ export class BusinessTools implements PiBusinessTools {
     if (!activeContinuation) {
       this.assertBoundContinueSourceActive(request, context, proposalRefs);
     }
-    if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
+    if (!activeContinuation && this.isBlockedByWatchOnlyForProposal(request, context, input.spec)) {
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
         "本轮用户明确要求只看、仅诊断或先别修改，不能准备制作提案。请先汇报审片结论并等待用户明确授权。",
@@ -1296,6 +1311,12 @@ export class BusinessTools implements PiBusinessTools {
       const request = this.requireRunningRequest(context);
       if (!activeContinuation) {
         this.assertBoundContinueSourceActive(request, context, proposalRefs);
+        if (this.isBlockedByWatchOnlyForProposal(request, context, input.spec)) {
+          throw new AgentToolError(
+            "AUTHORIZATION_REQUIRED",
+            "本轮用户明确要求只看、仅诊断、停止或禁止配音，已取消准备制作提案。请先汇报情况并等待用户明确授权。",
+          );
+        }
       }
       if (request.delivery_closed) {
         // A-18：交付关闭本请求的一切变更出口，提案也不例外。
@@ -1836,6 +1857,32 @@ export class BusinessTools implements PiBusinessTools {
     return this.collectTurnUserTexts(request, context).some(text => isWatchOnlyInstruction(text));
   }
 
+  // 仅当本轮因“先不渲染/暂不剪辑”触发 watchOnly、提案为纯 speech 且本轮（含后到未消费用户消息）无只看/禁配音/停止指令时放行提案准备（确认门仍保留）。
+  private isBlockedByWatchOnlyForProposal(
+    request: RequestRow,
+    context: RequestContext,
+    spec: ToolPrepareProposal["spec"],
+  ): boolean {
+    const turnMessages = this.collectTurnUserMessages(request, context);
+    const turnTexts = turnMessages.map(msg => msg.text);
+    const lastSeq = turnMessages.reduce((max, msg) => (msg.createdSeq < Number.MAX_SAFE_INTEGER ? Math.max(max, msg.createdSeq) : max), 0);
+    const newerTexts = lastSeq > 0
+      ? (this.db.prepare(
+          `SELECT text FROM messages
+           WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user' AND created_seq > ?
+           ORDER BY created_seq ASC, rowid ASC`,
+        ).all(request.id, context.actorId, context.conversationId, lastSeq) as { text: string }[]).map(row => row.text)
+      : [];
+    // 本轮全部内容均为引文或他人转述（无主动指令）时，不得借引文内容准备制作提案。
+    if (turnTexts.length > 0 && turnTexts.every(isPurelyQuotedOrReportedText)) return true;
+    const hasWatchOnly = turnTexts.some(text => isWatchOnlyInstruction(text))
+      || newerTexts.some(text => isWatchOnlyInstruction(text));
+    if (!hasWatchOnly) return false;
+    const isPureSpeechProposal = spec.operations.length > 0 && spec.operations.every(op => op.kind === "speech");
+    if (!isPureSpeechProposal) return true;
+    return !allowsPureSpeechProposalDespiteRenderDeferral(turnTexts, newerTexts);
+  }
+
   private assertEditTargetVersionMatches(
     request: RequestRow,
     context: RequestContext,
@@ -1964,6 +2011,7 @@ export class BusinessTools implements PiBusinessTools {
     input: ToolRenderProject,
     parent?: string,
     beforeAdmit?: () => void,
+    signal?: AbortSignal,
   ): Promise<LocalCreationReceipt> {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
@@ -1971,31 +2019,35 @@ export class BusinessTools implements PiBusinessTools {
     const opRefs = input.operations.flatMap(op => op.inputs);
     const opRevisionIds = opRefs.flatMap(ref => ref.kind === "artifact_revision" ? [ref.revisionId] : []);
     const opBlobIds = opRefs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : []);
-    const allRefs = [...input.inputSources, ...opRefs];
-    const subtitleRevisionIds = input.operations.flatMap(op => {
-      const subtitles = op.parameters.assembly === "mixed_concat" ? op.parameters.subtitles : undefined;
-      if (!subtitles) return [];
-      return [subtitles.track.revisionId, ...(subtitles.otherTracks?.map(track => track.revisionId) ?? [])];
-    });
-    const musicCandidateIds = input.operations.flatMap(op => {
-      const candidateId = op.parameters.assembly === "mixed_concat" ? op.parameters.music?.candidateId : undefined;
-      return candidateId ? [candidateId] : [];
-    });
-    const continuationCheck = {
-      workId: input.workId,
-      isLocalRenderAdmission: true,
-      renderPurpose: input.purpose,
-      hasReviewInputs: input.reviewInputs.length > 0,
-      hasCodeProject: input.operations.some(op => op.parameters.assembly === "code_project"),
-      overwritesExistingDraft: input.operations.some(op => op.target.item.mode === "existing" || op.baseRevisionId !== undefined),
-      hasParentRun: parent !== undefined,
-      inputRevisionIds: [...new Set([
-        ...allRefs.flatMap(ref => ref.kind === "artifact_revision" ? [ref.revisionId] : []),
-        ...subtitleRevisionIds,
-      ])],
-      inputBlobIds: [...new Set(allRefs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : []))],
-      musicCandidateIds,
-    } as const;
+    const buildContinuationCheck = (proj: ToolRenderProject) => {
+      const projOpRefs = proj.operations.flatMap(op => op.inputs);
+      const projAllRefs = [...proj.inputSources, ...projOpRefs];
+      const projSubtitleRevisionIds = proj.operations.flatMap(op => {
+        const subtitles = op.parameters.assembly === "mixed_concat" ? op.parameters.subtitles : undefined;
+        if (!subtitles) return [];
+        return [subtitles.track.revisionId, ...(subtitles.otherTracks?.map(track => track.revisionId) ?? [])];
+      });
+      const projMusicCandidateIds = proj.operations.flatMap(op => {
+        const candidateId = op.parameters.assembly === "mixed_concat" ? op.parameters.music?.candidateId : undefined;
+        return candidateId ? [candidateId] : [];
+      });
+      return {
+        workId: proj.workId,
+        isLocalRenderAdmission: true,
+        renderPurpose: proj.purpose,
+        hasReviewInputs: proj.reviewInputs.length > 0,
+        hasCodeProject: proj.operations.some(op => op.parameters.assembly === "code_project"),
+        overwritesExistingDraft: proj.operations.some(op => op.target.item.mode === "existing" || op.baseRevisionId !== undefined),
+        hasParentRun: parent !== undefined,
+        inputRevisionIds: [...new Set([
+          ...projAllRefs.flatMap(ref => ref.kind === "artifact_revision" ? [ref.revisionId] : []),
+          ...projSubtitleRevisionIds,
+        ])],
+        inputBlobIds: [...new Set(projAllRefs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : []))],
+        musicCandidateIds: projMusicCandidateIds,
+      } as const;
+    };
+    const continuationCheck = buildContinuationCheck(input);
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
     const originals = this.requireFlowEditAuthorization(request, opRevisionIds, opBlobIds, activeContinuation);
     const renderContinueRefs = {
@@ -2022,10 +2074,34 @@ export class BusinessTools implements PiBusinessTools {
       this.assertRenderWaitCleared(request, context, input);
     }
     const probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, input);
+    const batch = originals.length === 1 && !parent ? originals[0] : undefined;
+    const alignText = activeContinuation ? "按原目标" : request.text;
+    const flowAligned = batch ? alignFlowOriginals(input, alignText, batch.plan, operationsFor(this.db, batch.run.id), probes) : input;
+    const refineUserText = this.resolveRefineUserText(request, context, activeContinuation);
+    let allowedContinuationSubRevs: Set<string> | undefined;
+    if (activeContinuation) {
+      const delegation = JSON.parse(activeContinuation.delegation_json) as ContinuationDelegationPayload;
+      allowedContinuationSubRevs = new Set(delegation.allowedRevisionIds ?? []);
+    }
+    const project = await refineMixedConcatForRender(
+      this.db,
+      this.blobs,
+      { ownerId: context.actorId, conversationId: context.conversationId },
+      flowAligned,
+      probes,
+      {
+        ...(refineUserText !== undefined ? { requestText: refineUserText } : {}),
+        ...(parent ? { parent } : {}),
+        alreadyPlannedKeys: this.plannedMixedCutKeys,
+        ...(allowedContinuationSubRevs ? { allowedSubtitleRevisionIds: allowedContinuationSubRevs } : {}),
+        ...(signal ? { signal } : {}),
+      },
+    );
     const current = this.requireRunningRequest(context);
     if (current.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     if (activeContinuation) {
-      assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
+      // 最终优化后的 project 须再次核验精确允许清单与冻结边界，杜绝任何未冻结修订/字幕越权混入。
+      assertContinuationToolAllowed(this.db, context.requestId, "render_project", buildContinuationCheck(project));
     } else {
       // 探测期间可能发生字幕改版、新增待审字幕、绑定的继续来源变化或新补充指令，落单前再核实一次防止竞态绕过。
       this.assertBoundContinueSourceActive(current, context, renderContinueRefs);
@@ -2035,18 +2111,163 @@ export class BusinessTools implements PiBusinessTools {
           "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
         );
       }
-      this.assertRenderWaitCleared(current, context, input, probes);
+      this.assertRenderWaitCleared(current, context, project, probes);
     }
     beforeAdmit?.();
-    const batch = originals.length === 1 && !parent ? originals[0] : undefined;
-    const alignText = activeContinuation ? "按原目标" : request.text;
-    const project = batch ? alignFlowOriginals(input, alignText, batch.plan, operationsFor(this.db, batch.run.id), probes) : input;
     const receipt = this.production.admitLocalRender(context.actorId, context.conversationId,
       { requestId: context.requestId, messageId: context.actionSourceMessageId }, project, probes, parent);
     if (activeContinuation) {
       recordContinuationDeliveryRun(this.db, this.clock(), activeContinuation.id, receipt.run.id);
     }
     return receipt;
+  }
+
+  canUseMixedCutPlanner(): boolean {
+    return Boolean(this.blobs && this.production);
+  }
+
+  /**
+   * 仅提取本回合已核实的真实用户原话供混剪优化判定（绝不把自动续剪的系统唤醒文本或“按原目标”当成用户原话重算授权）：
+   * - activeContinuation 阶段只读已核实归属（同 owner、同会话、role='user'）的源用户消息；缺失时返回 undefined（保守关闭自动重定时）；
+   * - 普通回合汇总本回合全部已消费真实用户消息（含同轮补充插话），确保负向约束（保留切点/不要自动/不要字幕）与精确切点始终生效。
+   */
+  private resolveRefineUserText(
+    request: RequestRow,
+    context: RequestContext,
+    activeContinuation?: ContinuationRow | null,
+  ): string | undefined {
+    if (activeContinuation) {
+      const source = getMessageRow(this.db, activeContinuation.owner_id, activeContinuation.source_message_id);
+      if (
+        !source
+        || source.owner_id !== context.actorId
+        || source.conversation_id !== context.conversationId
+        || source.role !== "user"
+      ) {
+        return undefined;
+      }
+      return source.text;
+    }
+    const texts = this.collectTurnUserTexts(request, context).filter(t => t.trim().length > 0);
+    return texts.length ? texts.join("\n") : undefined;
+  }
+
+  /** 按与 assertMediaTargetScope 一致的失败关闭语义，核实当前回合绑定目标未指向其他作品。 */
+  private assertPlanWorkTargetScope(context: RequestContext, workId: string): void {
+    const parseStoredObject = <T,>(raw: string | null | undefined): T | null => {
+      if (raw === null || raw === undefined || raw === "") return null;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合的目标或作品范围记录损坏，无法核实混剪规划边界。");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合的目标或作品范围记录格式无效，无法核实混剪规划边界。");
+      }
+      return parsed as T;
+    };
+    const msg = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
+    const req = getRequestRow(this.db, context.actorId, context.requestId);
+    const msgTarget = parseStoredObject<Target>(msg?.target_json);
+    const reqTarget = req && (!msg || msg.id === req.message_id) ? parseStoredObject<Target>(req.target_json) : null;
+    const boundTarget = msgTarget ?? context.target ?? reqTarget;
+    const feedbackWorkId = parseStoredObject<{ workId?: string | null }>(msg?.feedback_json)?.workId ?? null;
+    const reviewContextWorkId = parseStoredObject<{ workId?: string | null }>(msg?.review_context_json)?.workId ?? null;
+    const reviewConfWorkId = parseStoredObject<{ workId?: string | null }>(msg?.review_confirmation_json)?.workId ?? null;
+    const activeWorkId = (context as { activatedWorkId?: string }).activatedWorkId ?? null;
+
+    let targetArtifactWorkId: string | null = null;
+    if (boundTarget?.artifactId) {
+      const row = this.db.prepare(
+        `SELECT a.work_id, r.run_id
+         FROM artifacts a
+         LEFT JOIN artifact_revisions r ON r.id = COALESCE(?, a.head_revision_id)
+         WHERE a.id = ? AND a.owner_id = ? AND a.conversation_id = ?`,
+      ).get(boundTarget.revisionId ?? null, boundTarget.artifactId, context.actorId, context.conversationId) as {
+        work_id: string | null;
+        run_id: string | null;
+      } | undefined;
+      targetArtifactWorkId = row?.work_id ?? null;
+      if (targetArtifactWorkId === null && row?.run_id) {
+        const runRow = this.db.prepare("SELECT work_id FROM production_runs WHERE id = ? AND owner_id = ?")
+          .get(row.run_id, context.actorId) as { work_id: string | null } | undefined;
+        targetArtifactWorkId = runRow?.work_id ?? null;
+      }
+    }
+
+    const boundWorkId = boundTarget?.workId
+      ?? targetArtifactWorkId
+      ?? feedbackWorkId
+      ?? reviewContextWorkId
+      ?? reviewConfWorkId
+      ?? activeWorkId
+      ?? null;
+    if (boundWorkId && boundWorkId !== workId) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合已绑定其他作品，不能跨作品执行混剪规划。");
+    }
+  }
+
+  private rememberPlannedMixedCut(scope: { ownerId: string; conversationId: string }, workId: string, result: PlanMixedCutResult): void {
+    const sig = mixedCutPlanSignature(result.recommendedInputs, {
+      fps: result.recommendedParameters.fps ?? 24,
+      segments: result.recommendedParameters.segments,
+      narration: result.recommendedParameters.narration,
+    });
+    const key = `${scope.ownerId}:${scope.conversationId}:${workId}:${sig}`;
+    this.plannedMixedCutKeys.delete(key);
+    this.plannedMixedCutKeys.add(key);
+    while (this.plannedMixedCutKeys.size > MAX_PLANNED_MIXED_CUT_KEYS) {
+      const oldest = this.plannedMixedCutKeys.values().next().value;
+      if (!oldest) break;
+      this.plannedMixedCutKeys.delete(oldest);
+    }
+  }
+
+  async planMixedCut(
+    context: RequestContext,
+    input: PlanMixedCutInput,
+    signal?: AbortSignal,
+  ): Promise<PlanMixedCutResult> {
+    const request = this.requireRunningRequest(context);
+    if (request.delivery_closed) {
+      throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续规划混剪。");
+    }
+    const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "plan_mixed_cut", { workId: input.workId });
+    if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "混剪规划所需的本地媒体存储未装配。");
+
+    const allRefs = [...input.inputs, ...(input.cutawayInputs ?? [])];
+    const planRevisionIds = allRefs.flatMap(ref => ref.kind === "artifact_revision" ? [ref.revisionId] : []);
+    const planBlobIds = allRefs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : []);
+    const planRevisions = [
+      ...allRefs.flatMap(ref => ref.kind === "artifact_revision" ? [{ artifactId: ref.artifactId, revisionId: ref.revisionId }] : []),
+      ...(input.subtitles ? [input.subtitles.track, ...(input.subtitles.otherTracks ?? [])] : []),
+    ];
+
+    if (!activeContinuation) {
+      this.assertPlanWorkTargetScope(context, input.workId);
+      this.assertBoundContinueSourceActive(request, context, planRevisions.length ? { revisions: planRevisions } : undefined);
+      if (this.collectTurnUserTexts(request, context).some(text => HARD_FORBID_LOCAL_PLAN_RE.test(text))) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "本轮用户明确禁止检查或改动该媒体素材，不能执行本地混剪规划。");
+      }
+    }
+    this.requireFlowEditAuthorization(request, planRevisionIds, planBlobIds, activeContinuation);
+
+    const scope = { ownerId: context.actorId, conversationId: context.conversationId };
+    const result = await planMixedCut(
+      this.db,
+      this.blobs,
+      scope,
+      input,
+      { requestText: activeContinuation ? "按原目标" : request.text, ...(signal ? { signal } : {}) },
+    );
+
+    const live = this.requireRunningRequest(context);
+    if (live.delivery_closed) {
+      throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续规划混剪。");
+    }
+    this.rememberPlannedMixedCut(scope, input.workId, result);
+    return result;
   }
 
   // 免费配音（dub_free）：edge-tts 维护版客户端产 mp3 与词级边界；时长按真实解码结果落库，
@@ -2135,7 +2356,7 @@ export class BusinessTools implements PiBusinessTools {
         const source={artifactId,revisionId:revision.id};
         const work=input.workId ? requireWork(this.db,context.actorId,context.conversationId,input.workId) : null;
         const subtitle=boundaries.length ? registerSubtitle(this.db,now,{ownerId:context.actorId,conversationId:context.conversationId},work,source,{
-          format:"subtitles",source,alignment:"tts_word",stylePreset:"clean_bottom",cues:speechCues({words:boundaries,starts:[],ends:[]},durationMs,reviewedNarration(this.db,work,input.text)),
+          format:"subtitles",source,alignment:"tts_word",stylePreset:"clean_bottom",words:boundaries,cues:speechCues({words:boundaries,starts:[],ends:[]},durationMs,reviewedNarration(this.db,work,input.text)),
         },context.requestId).artifact : undefined;
         return { ...source,durationMs,granularity,boundaryCount:boundaries.length,voice,rate,...(subtitle?{subtitle}:{}) };
       });
@@ -2830,7 +3051,7 @@ export function buildAgentTools(
   const deliverArtifacts: ToolDefinition = {
     name: "deliver_artifacts",
     label: "交付本轮草稿",
-    description: "交付 1-8 项草稿/修订到工作台（不等于确认，完成后停等）。revise 须先 read_artifact；视频用 reviewGroups 绑定事项与组，按需附 inputSources/reviewInputs/sections/local_output；采用原文用 confirm_review；字幕须经 create_subtitles 生成并在工作台校对，勿用本工具替代校对字幕。",
+    description: "交付 1-8 项草稿/修订到工作台（不等于确认，完成后停等）。revise 须先 read_artifact；视频用 reviewGroups 绑定事项与组，按需附 inputSources/reviewInputs/sections/local_output；采用原文用 confirm_review；字幕须经 create_subtitles 生成并在工作台校对，勿用本工具替代校对字幕；用户明确要求先做配音和同步字幕、先不渲染时，直接走 prepare_production(kind=speech)，勿先用本工具交文字稿关闭本轮。",
     parameters: schemaOf("ToolDelivery"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -2845,7 +3066,7 @@ export function buildAgentTools(
   const prepareProduction: ToolDefinition = {
     name: "prepare_production",
     label: "准备制作提案",
-    description: "创建待确认制作提案（付费生成或新配音；纯本地合成走 render_project）。模型取自 mediaModels，点名传 user_named 禁暗换；Flow 禁附 render，规则详见 flow-video 与 multi-source-director 技能；最终视频带 workId/outputTarget，正式整片带已认可 reviewInputs。",
+    description: "创建待确认制作提案（付费生成或新配音；纯本地合成走 render_project）。明确先做配音和同步字幕、先不渲染时直接提 kind=speech 提案（勿先交稿关闭本轮，“先不渲染”仅暂缓出片）。模型取自 mediaModels，点名传 user_named 禁暗换；Flow 禁附 render，规则详见 flow-video 与 multi-source-director 技能；最终视频带 workId/outputTarget，正式整片带已认可 reviewInputs。",
     parameters: schemaOf("ToolPrepareProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -2874,7 +3095,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑已有素材（Flow 原片须另获明确剪辑指令或 activeContinuation；等确认/先看方案禁调 direct/patch/recut）。先 read_run 核准修订与参数支持：返修已有剪辑稿优先 patch(runId+baseRevisionId) 继承切点，孤立 MP4/独立重剪才传 workId+sourceVideo；硬切 endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒（0 起）；有可见文字/商标勿直接 flipHorizontal 反字；audioProtection 仅护兼容音频直拷贝，视频仍全画面转码；direct 直剪；recut 裁切；suggest 取舍；read/revise 查看/调整选段。",
+    description: "剪辑已有素材（Flow 原片须另获明确剪辑指令或 activeContinuation；等确认/先看方案禁调 direct/patch/recut）。先 read_run 核准修订与参数支持：返修已有剪辑稿优先 patch(runId+baseRevisionId) 继承切点，孤立 MP4/独立重剪才传 workId+sourceVideo；硬切 endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒（0 起）；人物/物品一致性有清晰参考图时，优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪（首关键帧给目标局部区），少用粗暴模糊；有可见文字/商标勿直接 flipHorizontal 反字；audioProtection 仅护兼容音频直拷贝，视频仍全画面转码；direct 直剪；recut 裁切；suggest 取舍；read/revise 查看/调整选段。",
     parameters: schemaOf("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
@@ -2884,11 +3105,13 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。Flow 原片须另获剪辑指令或 activeContinuation；等确认时禁调；普通合并用 draft 勿覆原片；多段加配音直走 mixed_concat。",
+    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。Flow 原片须另获剪辑指令或 activeContinuation；等确认时禁调；普通合并用 draft 勿覆原片；多段加配音直走 mixed_concat，工具列表含 plan_mixed_cut 时对含口播/同源多段/空镜/字幕的方案先调 plan_mixed_cut 测算入点、timeAnchors、授权 B-roll 遮剪与字幕绑定（自动续剪阶段直接调本工具走服务端受控内部优化），全片配音字幕一律走 subtitles 轨（勿用多条底部 text_patch 手填字幕）；有清晰参考修人物/工牌/局部物件时善用 image_patch(sourceCrop+trackRegion:true)。",
     parameters: schemaOf("ToolRenderProject"),
-    async execute(toolCallId, args) {
+    async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
-      const receipt = await tools.renderProject(context, args as ToolRenderProject);
+      const receipt = tools instanceof BusinessTools
+        ? await tools.renderProject(context, args as ToolRenderProject, undefined, undefined, signal)
+        : await tools.renderProject(context, args as ToolRenderProject);
       return {
         content: [{ type: "text" as const, text: `本地渲染已受理：${JSON.stringify({ runId: receipt.run.id, state: receipt.run.state, reviewTargets: receipt.reviewTargets })}` }],
         details: { runId: receipt.run.id },
@@ -3399,8 +3622,116 @@ export function buildAgentTools(
     },
   };
 
+  const planMixedCutTool: ToolDefinition | null = tools instanceof BusinessTools && tools.canUseMixedCutPlanner()
+    ? {
+      name: "plan_mixed_cut",
+      label: "规划混剪口型与节奏",
+      description: "在 render_project(mixed_concat) 前只读测算本机源音与配音词界/包络：自动计算有证据的口播入点、timeAnchors 与起播留白，检测并仅用你显式选定的语义授权空镜（cutawayInputs）修复同源同机位硬跳剪，防不足 1 秒无意义尾镜（自动保护图片片尾/有声尾镜/锁定切点），核对已认可字幕轨与成片偏移（不改已校对轨、不裁配音、不造片、不外发帧或未授权转写、不声称音素同步）；缺证据时返回可执行替代方案，推荐结果送 render_project 时不重复修剪。",
+      parameters: Type.Object({
+        workId: Type.String({ minLength: 1, maxLength: 64 }),
+        inputs: Type.Array(
+          Type.Union([
+            Type.Object({
+              kind: stringEnum(["artifact_revision"]),
+              artifactId: Type.String({ minLength: 1, maxLength: 64 }),
+              revisionId: Type.String({ minLength: 1, maxLength: 64 }),
+              digest: Type.String({ minLength: 1, maxLength: 64 }),
+            }, { additionalProperties: false }),
+            Type.Object({
+              kind: stringEnum(["blob"]),
+              blobId: Type.String({ minLength: 1, maxLength: 64 }),
+              digest: Type.String({ minLength: 1, maxLength: 64 }),
+            }, { additionalProperties: false }),
+          ]),
+          { minItems: 1, maxItems: 24 },
+        ),
+        cutawayInputs: Type.Optional(Type.Array(
+          Type.Union([
+            Type.Object({
+              kind: stringEnum(["artifact_revision"]),
+              artifactId: Type.String({ minLength: 1, maxLength: 64 }),
+              revisionId: Type.String({ minLength: 1, maxLength: 64 }),
+              digest: Type.String({ minLength: 1, maxLength: 64 }),
+            }, { additionalProperties: false }),
+            Type.Object({
+              kind: stringEnum(["blob"]),
+              blobId: Type.String({ minLength: 1, maxLength: 64 }),
+              digest: Type.String({ minLength: 1, maxLength: 64 }),
+            }, { additionalProperties: false }),
+          ]),
+          { minItems: 1, maxItems: 12 },
+        )),
+        segments: Type.Array(
+          Type.Union([
+            Type.Object({
+              kind: stringEnum(["video"]),
+              inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
+              startMs: Type.Integer({ minimum: 0, maximum: 86_400_000 }),
+              durationMs: Type.Integer({ minimum: 1, maximum: 120_000 }),
+              originalGain: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
+              fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
+              pictureSource: Type.Optional(Type.Object({
+                inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
+                startMs: Type.Integer({ minimum: 0, maximum: 86_400_000 }),
+              }, { additionalProperties: false })),
+              framing: Type.Optional(stringEnum(["tight_upper", "tight_center", "tight_left", "tight_right"])),
+              timeAnchors: Type.Optional(Type.Array(Type.Object({
+                sourceMs: Type.Integer({ minimum: 0, maximum: 120_000 }),
+                targetMs: Type.Integer({ minimum: 0, maximum: 120_000 }),
+              }, { additionalProperties: false }), { minItems: 2, maxItems: 16 })),
+              flipHorizontal: Type.Optional(Type.Boolean()),
+              lockCut: Type.Optional(Type.Boolean()),
+            }, { additionalProperties: false }),
+            Type.Object({
+              kind: stringEnum(["image"]),
+              inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
+              durationMs: Type.Integer({ minimum: 1, maximum: 120_000 }),
+              fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
+              kenBurns: Type.Optional(stringEnum(["none", "zoom_in", "zoom_out", "pan"])),
+              flipHorizontal: Type.Optional(Type.Boolean()),
+              lockCut: Type.Optional(Type.Boolean()),
+            }, { additionalProperties: false }),
+          ]),
+          { minItems: 1, maxItems: 24 },
+        ),
+        segmentIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 24 })),
+        narration: Type.Optional(Type.Object({
+          inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
+          timelineStartMs: Type.Integer({ minimum: 0, maximum: 120_000 }),
+          gain: Type.Number({ minimum: 0, maximum: 1 }),
+        }, { additionalProperties: false })),
+        subtitles: Type.Optional(Type.Object({
+          track: Type.Object({
+            artifactId: Type.String({ minLength: 1, maxLength: 64 }),
+            revisionId: Type.String({ minLength: 1, maxLength: 64 }),
+          }, { additionalProperties: false }),
+          mode: stringEnum(["burn_in", "soft"]),
+        }, { additionalProperties: false })),
+        fps: Type.Optional(Type.Integer({ minimum: 1, maximum: 60 })),
+        width: Type.Optional(Type.Integer({ minimum: 64, maximum: 3840 })),
+        height: Type.Optional(Type.Integer({ minimum: 64, maximum: 3840 })),
+        fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
+      }, { additionalProperties: false }),
+      async execute(toolCallId, args, signal) {
+        const context = requireContext(holder, toolCallId);
+        const result = await tools.planMixedCut(context, args as PlanMixedCutInput, signal);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(result) }],
+          details: {
+            workId: result.workId,
+            alignedTalkingSegments: result.evidenceSummary.alignedTalkingSegments,
+            jumpCutsRepaired: result.evidenceSummary.jumpCutsRepaired,
+            shortTailRepaired: result.evidenceSummary.shortTailRepaired,
+            subtitleStatus: result.subtitlePlan.status,
+          },
+        };
+      },
+    }
+    : null;
+
   return [readArtifact, deliverArtifacts, prepareProduction, publishProject, renderProject, editVideo, readProposal, readRun, listProduction, listLibraryAssets, importLibraryAsset,
     searchMaterials, readMaterialBatch, readTrends, importMaterial, dubFree, createSubtitles, startWork, readWork, confirmReview, recordWorkFeedback, updateWorkMemory, captureVideoFrame, reviewMedia,
+    ...(planMixedCutTool ? [planMixedCutTool] : []),
     ...(subtitleFromUpload ? [subtitleFromUpload] : []),
     ...(composeSubtitledAudio ? [composeSubtitledAudio] : []),
     ...(readSkillFile ? [readSkillFile] : [])];

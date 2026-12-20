@@ -4628,4 +4628,145 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     }
     assert.equal(nonFlowQueries.length, 5, "非 Flow provider 的 unknown 不得进入 Flow 退避");
   });
+
+  it("Flow 首帧暂缺但参考图可用时在核价与提交前拒绝透传明确提示，非法 hint 不泄露原文", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-ff-hint-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const now = "2026-12-20T12:00:00.000Z";
+    const sidecar = await startFakeFlowSidecar(dir, sharedFixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new FlowBrowserUdsClient({ socketPath: sidecar.socketPath });
+    const sampleQuoteReq = {
+      channel: "flow_video" as const,
+      modelId: "omni-flash-1.2",
+      prompt: "测试首帧暂缺提示",
+      parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+      outputCount: 1,
+    };
+
+    // 1) HTTP 422 + capabilityHint="first_frame_slot_unavailable" -> 明确提示首帧槽位暂缺并引导使用 referenceImageSlots
+    sidecar.onQuote = () => ({
+      status: 422,
+      body: {
+        code: "CAPABILITY_UNAVAILABLE",
+        notSubmitted: true,
+        capabilityHint: "first_frame_slot_unavailable",
+      },
+    });
+    await assert.rejects(
+      () => client.quote(sampleQuoteReq),
+      (err: unknown) => err instanceof AgentError
+        && err.code === "CAPABILITY_UNAVAILABLE"
+        && /首帧/.test(err.message)
+        && /referenceImageSlots/.test(err.message),
+    );
+
+    // 2) HTTP 200 body code + capabilityHint="first_frame_slot_unavailable" -> 同样透传提示
+    sidecar.onQuote = () => ({
+      status: 200,
+      body: {
+        code: "CAPABILITY_UNAVAILABLE",
+        capabilityHint: "first_frame_slot_unavailable",
+      },
+    });
+    await assert.rejects(
+      () => client.quote(sampleQuoteReq),
+      (err: unknown) => err instanceof AgentError
+        && err.code === "CAPABILITY_UNAVAILABLE"
+        && /首帧/.test(err.message)
+        && /referenceImageSlots/.test(err.message),
+    );
+
+    // 3) 未知/非白名单 capabilityHint -> 走既有默认文案，绝不泄露原文
+    sidecar.onQuote = () => ({
+      status: 422,
+      body: {
+        code: "CAPABILITY_UNAVAILABLE",
+        notSubmitted: true,
+        capabilityHint: "RAW_SECRET_HINT_DO_NOT_LEAK",
+      },
+    });
+    await assert.rejects(
+      () => client.quote(sampleQuoteReq),
+      (err: unknown) => err instanceof AgentError
+        && err.code === "CAPABILITY_UNAVAILABLE"
+        && !/RAW_SECRET_HINT_DO_NOT_LEAK/.test(err.message)
+        && !/referenceImageSlots/.test(err.message),
+    );
+
+    // 4) POST /tasks 提交前拒绝（notSubmitted=true + capabilityHint）-> 0 元拒单并明确提示改用 referenceImageSlots
+    sidecar.onQuote = () => ({
+      status: 200,
+      body: {
+        channel: "flow_video",
+        quoteId: "qt-ff-submit-hint",
+        credits: 20,
+        unit: "flow_video_credits",
+        outputCount: 1,
+        parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", modelId: "omni-flash-1.2", outputCount: 1 },
+        observedBalance: 500,
+        expiresAt: "2026-12-20T12:15:00.000Z",
+      },
+    });
+    sidecar.onCreate = (_body, _req, res) => {
+      res.writeHead(422, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        code: "CAPABILITY_UNAVAILABLE",
+        state: "failed",
+        notSubmitted: true,
+        capabilityHint: "first_frame_slot_unavailable",
+      }));
+    };
+    const { runtime, flowVideoBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+    });
+    t.after(() => runtime.close());
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-ff-hint", title: "首帧提示" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "首帧提示测试");
+    const { proposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-p-ff-hint",
+      spec: {
+        workId: work.workId,
+        title: "首帧提交前提示",
+        purpose: "production",
+        scope: "1 条 15 秒视频",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("首帧提示成片"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "op-ff-hint",
+          kind: "video",
+          outputSlot: "video",
+          inputs: [{ kind: "text", text: "阳光下的展厅镜头" }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+        }],
+        finalOutput: { operationId: "op-ff-hint", outputSlot: "video" },
+      },
+    });
+    const admit = runtime.service.acceptProposal("owner-1", proposal.id, {
+      commandId: "cmd-admit-ff-hint",
+      proposalDigest: proposal.digest,
+    });
+    const run = await runUntilTerminal(runtime, admit.run.id);
+    assert.equal(run.state, "failed");
+    const userMsg = run.issue?.message ?? "";
+    assert.match(userMsg, /外观参考/);
+    assert.match(userMsg, /不能固定第一帧/);
+    assert.match(userMsg, /尚未生成/);
+    assert.match(userMsg, /改用参考图/);
+    assert.doesNotMatch(userMsg, /referenceImageSlots|first_frame_slot_unavailable|槽位/);
+  });
 });

@@ -490,6 +490,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     }
   }, [bootstrap, skillId]);
   const [pendingSend, setPendingSend] = useState<Record<string, PendingDraftSend>>({});
+  const [pendingTurnRetry, setPendingTurnRetry] = useState<PendingTurnRetry | null>(null);
   const sending = useRef(new Set<string>());
   const [sendingNow, setSendingNow] = useState(false);
   const [connectionState, setConnectionState] = useState("");
@@ -2451,7 +2452,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       }
       const message = missingTextModel
         ? `本次未选定文本模型。请在消息里直接点名，或${canManage ? "" : "请管理员"}设置默认文本模型。`
-        : error instanceof Error ? error.message : "发送结果未确认，请重试上次发送。";
+        : error instanceof Error ? error.message : "发送结果未确认，请先核对原请求状态。";
       if (draftNavigation.current?.id === id) draftNavigation.current.sendError = message;
       else if (activeId.current === id) setActionError(message);
     } finally { sending.current.delete(id); setSendingNow(false); }
@@ -2523,12 +2524,108 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     } finally { sending.current.delete(id); setSendingNow(false); }
   };
 
-  // 失败回合一键重试：按原 requestId 找到对应用户消息并重新发送，不改写当前输入框草稿。
+  // 仅保存轻量 commandId 用于只读查询核对，绝不在 localStorage 持久化私有正文、附件或重放载荷。
+  const readStoredRetryCommandId = (storageKey: string): string | null => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { commandId?: unknown };
+      return typeof parsed.commandId === "string" && parsed.commandId ? parsed.commandId : null;
+    } catch {
+      return null;
+    }
+  };
+  const writeStoredRetryCommandId = (storageKey: string, commandId: string) => {
+    try { localStorage.setItem(storageKey, JSON.stringify({ commandId })); } catch { /* 内存仍保留该 commandId。 */ }
+  };
+  const clearStoredRetryCommandId = (storageKey: string) => {
+    try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+  };
+
+  // 只读核对「重试本轮」的 commandId：服务端已受理则同步进度并清理；确认未送达则清除未知状态回到可重试；仍未知则禁止误导重发。
+  const reconcileTurnRetry = async (
+    id: string,
+    failedRequestId: string,
+    commandId: string,
+  ): Promise<"accepted" | "not_found" | "unknown"> => {
+    const storageKey = agentStorageKey("retry-turn", `${id}:${failedRequestId}`, storageOwner);
+    setPendingTurnRetry({
+      conversationId: id,
+      failedRequestId,
+      commandId,
+      status: "checking",
+      note: "正在核对上次重试状态…",
+    });
+    try {
+      const receipt = await agentApi.readMessageCommandReceipt(id, commandId);
+      clearStoredRetryCommandId(storageKey);
+      if (mounted.current && activeId.current === id) {
+        setPendingTurnRetry(current => (current?.commandId === commandId ? null : current));
+        setActionError("");
+      }
+      await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
+      await refreshSnapshot(id);
+      return "accepted";
+    } catch (error) {
+      if (!mounted.current || activeId.current !== id) return "unknown";
+      if (error instanceof AgentApiError && error.payload.status === 404) {
+        clearStoredRetryCommandId(storageKey);
+        setPendingTurnRetry(current => (current?.commandId === commandId ? null : current));
+        setActionError("上次重试尚未送达服务端，可重新点击「重试本轮」。");
+        return "not_found";
+      }
+      setPendingTurnRetry({
+        conversationId: id,
+        failedRequestId,
+        commandId,
+        status: "unknown",
+        note: "上次重试结果未确认，请先核对状态，勿重复发送。",
+      });
+      return "unknown";
+    }
+  };
+
+  const reconcilePendingTurnRetry = async () => {
+    if (!pendingTurnRetry || pendingTurnRetry.conversationId !== conversationId || pendingTurnRetry.status === "checking") return;
+    await reconcileTurnRetry(pendingTurnRetry.conversationId, pendingTurnRetry.failedRequestId, pendingTurnRetry.commandId);
+  };
+
+  // 失败回合一键重试：仅在同 requestId 无已有提案/制作/产出且会话无在途/未知状态时允许重发，且仅缓存 commandId 做只读核对。
   const retryFailedTurn = async (failedRequestId: string | null) => {
     const id = view.conversation.id;
     if (!id || !failedRequestId || !canSend || sendingNow || sending.current.has(id) || view.activeRequestId || pendingForComposer) return;
+    const hasQueued = view.requestMessages.some(
+      item => item.role === "user" && item.state === "queued" && item.requestId !== view.activeRequestId
+        && !(item.requestId && terminalRequestIds.has(item.requestId)),
+    );
+    if (hasQueued) return;
+    const activePending = pendingTurnRetry && pendingTurnRetry.conversationId === id ? pendingTurnRetry : null;
+    if (activePending) {
+      if (activePending.failedRequestId === failedRequestId && activePending.status === "unknown") {
+        await reconcileTurnRetry(id, failedRequestId, activePending.commandId);
+      }
+      return;
+    }
+    const existingProgress = resolveRequestProgressRecovery({
+      requestId: failedRequestId,
+      messages: view.messages,
+      proposals: view.proposals,
+      runs: view.runs,
+      activeRequestId: view.activeRequestId,
+      hasQueuedRequests: hasQueued,
+      hasPendingComposer: Boolean(pendingForComposer),
+      pendingTurnRetry: null,
+    });
+    if (existingProgress) return;
     const failedUserMsg = [...view.messages].reverse().find(item => item.role === "user" && item.requestId === failedRequestId);
     if (!failedUserMsg) return;
+    const storageKey = agentStorageKey("retry-turn", `${id}:${failedRequestId}`, storageOwner);
+    const storedCommandId = readStoredRetryCommandId(storageKey);
+    if (storedCommandId) {
+      // 存在上次遗留的 commandId：先只读核对服务端是否已受理，不盲发。
+      const checked = await reconcileTurnRetry(id, failedRequestId, storedCommandId);
+      if (checked !== "not_found") return;
+    }
     const retryReviewContext = failedUserMsg.reviewContext
       ? (() => {
           const { supersedesCommandId: _superseded, ...rest } = failedUserMsg.reviewContext;
@@ -2544,15 +2641,32 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       mode: "new",
       steerRequestId: null,
     };
+    writeStoredRetryCommandId(storageKey, command.commandId);
     setActionError(""); sending.current.add(id); setSendingNow(true);
     try {
       timingTracker.markSubmitStart(command.commandId, id);
       const receipt = await agentApi.sendMessages(id, command);
       bindSubmittedTurnTiming(command.commandId, id, receipt);
+      clearStoredRetryCommandId(storageKey);
+      if (mounted.current && activeId.current === id) {
+        setPendingTurnRetry(current => (current?.commandId === command.commandId ? null : current));
+      }
       await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
+      if (receipt.state === "queued" || receipt.state === "running") {
+        await refreshSnapshot(id);
+      }
     } catch (error) {
       timingTracker.forgetCommand(command.commandId);
-      if (activeId.current === id) setActionError(error instanceof Error ? error.message : "重试本轮失败，请稍后再试。");
+      if (error instanceof AgentApiError && error.payload.status < 500) {
+        clearStoredRetryCommandId(storageKey);
+        if (mounted.current && activeId.current === id) {
+          setPendingTurnRetry(current => (current?.commandId === command.commandId ? null : current));
+          setActionError(error.message);
+        }
+        return;
+      }
+      // 网络断开或 5xx 时结果未知：仅凭 commandId 只读核对回执，绝不误导用户重复发新单。
+      await reconcileTurnRetry(id, failedRequestId, command.commandId);
     } finally { sending.current.delete(id); setSendingNow(false); }
   };
 
@@ -3120,8 +3234,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     preloadFrameSettings();
     setPageRef.current("models");
   }, []);
-  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn, prefillSwitchTextModel });
-  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn, prefillSwitchTextModel };
+  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn, reconcilePendingTurnRetry, prefillSwitchTextModel });
+  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn, reconcilePendingTurnRetry, prefillSwitchTextModel };
   const messageActions = useMemo(() => ({
     onOpenArtifact: (id: string, rev?: string) => messageCallbacks.current.openArtifact(id, rev),
     onOpenRun: (id: string) => void messageCallbacks.current.openRun(id),
@@ -3132,15 +3246,60 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onReply: (proposal: Proposal) => { messageCallbacks.current.replyToProposal(proposal); composerInput.current?.focus(); },
     onRetry: () => void messageCallbacks.current.retryReferences(),
     onRetryTurn: (requestId: string | null) => void messageCallbacks.current.retryFailedTurn(requestId),
+    onReconcileTurnRetry: () => void messageCallbacks.current.reconcilePendingTurnRetry(),
     onPrefillSwitchModel: (modelId: string) => messageCallbacks.current.prefillSwitchTextModel(modelId),
   }), []);
-  const canRetryTurn = canSend && !sendingNow && !view.activeRequestId;
-  // 仅从服务端固定“供应商余额不足” system_notice 末尾解析「可改用「MODEL_ID」。」并对照当前可用文本模型唯一核实；绝不从历史/默认/上游文本猜测。
-  const providerBalanceHintsByMessageId = useMemo(() => {
-    const map = new Map<string, ProviderBalanceFallback>();
+  const hasQueuedRequests = useMemo(() => view.requestMessages.some(
+    message => message.role === "user"
+      && message.state === "queued"
+      && message.requestId !== view.activeRequestId
+      && !(message.requestId && terminalRequestIds.has(message.requestId)),
+  ), [view.requestMessages, view.activeRequestId, terminalRequestIds]);
+  const activePendingTurnRetry = pendingTurnRetry && pendingTurnRetry.conversationId === conversationId ? pendingTurnRetry : null;
+  const canRetryTurn = canSend && !sendingNow && !view.activeRequestId && !hasQueuedRequests && !pendingForComposer && !activePendingTurnRetry;
+  // 刷新/切回会话时若本地有上次重试留下的 commandId，仅发只读查询核对服务端状态，绝不重放缓存载荷。
+  const checkedTurnRetryKeys = useRef(new Set<string>());
+  useEffect(() => {
+    if (!conversationId || pendingTurnRetry?.conversationId === conversationId) return;
+    const noticeReqIds = sortedMessages
+      .filter(item => item.role === "system_notice" && TURN_FAILURE_NOTICE_PREFIX(item.text) && item.requestId)
+      .map(item => item.requestId!);
+    for (const failedRequestId of noticeReqIds) {
+      const storageKey = agentStorageKey("retry-turn", `${conversationId}:${failedRequestId}`, storageOwner);
+      if (checkedTurnRetryKeys.current.has(storageKey)) continue;
+      const storedCommandId = readStoredRetryCommandId(storageKey);
+      if (!storedCommandId) continue;
+      checkedTurnRetryKeys.current.add(storageKey);
+      void reconcileTurnRetry(conversationId, failedRequestId, storedCommandId);
+      break;
+    }
+  }, [conversationId, sortedMessages, storageOwner, pendingTurnRetry]);
+  // 按同一 requestId 关联本轮已产生的提案/受理单/制作记录（含已终态）/产出，防止模型报错后误导用户重复提交。
+  const requestRecoveryByMessageId = useMemo(() => {
+    const map = new Map<string, RequestProgressRecovery>();
     for (const msg of sortedMessages) {
-      if (!isProviderBalanceExhaustedNotice(msg)) continue;
-      map.set(msg.id, resolveNoticeBalanceFallback(msg, configuredTextModels));
+      if (msg.role !== "system_notice" || !TURN_FAILURE_NOTICE_PREFIX(msg.text)) continue;
+      const recovery = resolveRequestProgressRecovery({
+        requestId: msg.requestId,
+        messages: sortedMessages,
+        proposals: view.proposals,
+        runs: view.runs,
+        activeRequestId: view.activeRequestId,
+        hasQueuedRequests,
+        hasPendingComposer: Boolean(pendingForComposer),
+        pendingTurnRetry: activePendingTurnRetry,
+      });
+      if (recovery) map.set(msg.id, recovery);
+    }
+    return map;
+  }, [sortedMessages, view.proposals, view.runs, view.activeRequestId, hasQueuedRequests, pendingForComposer, activePendingTurnRetry]);
+  // 仅从服务端固定 system_notice 末尾解析余额不足「可改用「MODEL_ID」。」或 429「备选模型「MODEL_ID」。」并对照当前可用文本模型唯一核实；
+  // 绝不从历史/默认/非系统文本猜测，也不向非管理员发起连接查询。
+  const providerRecoveryHintsByMessageId = useMemo(() => {
+    const map = new Map<string, ProviderRecoveryHint>();
+    for (const msg of sortedMessages) {
+      const hint = resolveNoticeRecoveryHint(msg, configuredTextModels);
+      if (hint) map.set(msg.id, hint);
     }
     return map;
   }, [sortedMessages, configuredTextModels]);
@@ -3164,10 +3323,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       && message.requestId
       && terminalRequestIds.has(message.requestId),
     );
-    const providerBalanceHint = providerBalanceHintsByMessageId.get(message.id);
-    return <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} providerBalanceHint={providerBalanceHint} canManage={canManage} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
+    const providerRecoveryHint = providerRecoveryHintsByMessageId.get(message.id);
+    const requestRecovery = requestRecoveryByMessageId.get(message.id);
+    return <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} providerRecoveryHint={providerRecoveryHint} requestRecovery={requestRecovery} canManage={canManage} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
   }),
-    [sortedMessages, primaryProposalMessageById, terminalRequestIds, providerBalanceHintsByMessageId, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
+    [sortedMessages, primaryProposalMessageById, terminalRequestIds, providerRecoveryHintsByMessageId, requestRecoveryByMessageId, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
@@ -3844,7 +4004,104 @@ function formatConversationTime(iso: string): string {
   return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, "0")}`;
 }
 
-interface ProviderBalanceFallback {
+interface PendingTurnRetry {
+  conversationId: string;
+  failedRequestId: string;
+  commandId: string;
+  status: "unknown" | "checking";
+  note: string;
+}
+
+interface RequestProgressRecovery {
+  label: string;
+  runId?: string;
+  proposalId?: string;
+  artifact?: { artifactId: string; revisionId: string };
+  pendingRetryStatus?: PendingTurnRetry["status"];
+}
+
+// 按同一 requestId 关联已产生的提案、受理单、制作记录（含已转终态）或产出，以及当前会话在途/未决状态；
+// 不靠整个对话是否存在 activeRuns 猜测，避免同轮已有受理/产出时仍误导用户重复提交。
+function resolveRequestProgressRecovery(params: {
+  requestId: string | null;
+  messages: readonly Message[];
+  proposals: readonly Proposal[];
+  runs: readonly Run[];
+  activeRequestId: string | null;
+  hasQueuedRequests: boolean;
+  hasPendingComposer: boolean;
+  pendingTurnRetry: PendingTurnRetry | null;
+}): RequestProgressRecovery | null {
+  const { requestId, messages, proposals, runs, activeRequestId, hasQueuedRequests, hasPendingComposer, pendingTurnRetry } = params;
+  if (pendingTurnRetry && requestId && pendingTurnRetry.failedRequestId === requestId) {
+    return { label: pendingTurnRetry.note, pendingRetryStatus: pendingTurnRetry.status };
+  }
+  if (requestId) {
+    const turnMessages = messages.filter(item => item.requestId === requestId);
+    const proposalIds = new Set<string>();
+    const runIds = new Set<string>();
+    let firstArtifact: { artifactId: string; revisionId: string } | undefined;
+    for (const item of turnMessages) {
+      for (const pid of item.references.proposalIds) proposalIds.add(pid);
+      for (const rid of item.references.runIds) runIds.add(rid);
+      if (!firstArtifact && item.references.artifacts[0]) {
+        firstArtifact = { artifactId: item.references.artifacts[0].artifactId, revisionId: item.references.artifacts[0].revisionId };
+      }
+    }
+    const linkedProposals = [...proposalIds]
+      .map(id => proposals.find(item => item.id === id))
+      .filter((item): item is Proposal => Boolean(item));
+    for (const proposal of linkedProposals) {
+      if (proposal.acceptedRunId) runIds.add(proposal.acceptedRunId);
+    }
+    // 同提案后续独立受理通知（即使 requestId 不同）若携带了该提案关联的 runId，也一并纳入同一链路。
+    if (proposalIds.size > 0) {
+      for (const item of messages) {
+        if (item.references.proposalIds.some(pid => proposalIds.has(pid))) {
+          for (const rid of item.references.runIds) runIds.add(rid);
+        }
+      }
+    }
+    const linkedRuns = [...runIds]
+      .map(id => runs.find(item => item.id === id))
+      .filter((item): item is Run => Boolean(item));
+    const priorityRun = linkedRuns.find(run => run.state === "unknown")
+      ?? linkedRuns.find(run => !runEnded(run.state))
+      ?? linkedRuns[0];
+    if (priorityRun) {
+      const label = priorityRun.state === "unknown"
+        ? "本轮制作结果待核实，请查看制作记录。"
+        : !runEnded(priorityRun.state)
+          ? "本轮制作进行中，请查看制作记录。"
+          : "本轮已有制作记录，请查看结果。";
+      return { label, runId: priorityRun.id };
+    }
+    const fallbackRunId = [...runIds][0];
+    if (fallbackRunId) {
+      return { label: "本轮提案已受理，请查看制作记录。", runId: fallbackRunId };
+    }
+    const fallbackProposalId = [...proposalIds][0];
+    if (fallbackProposalId) {
+      return { label: "本轮已生成提案，请查看原提案。", proposalId: fallbackProposalId };
+    }
+    if (firstArtifact) {
+      return { label: "本轮已有产出，请查看结果。", artifact: firstArtifact };
+    }
+  }
+  if (pendingTurnRetry) {
+    return { label: pendingTurnRetry.note };
+  }
+  if (activeRequestId || hasQueuedRequests) {
+    return { label: "当前已有请求在处理中，请查看下方进展。" };
+  }
+  if (hasPendingComposer) {
+    return { label: "上次发送结果待确认，请先核对原请求。" };
+  }
+  return null;
+}
+
+interface ProviderRecoveryHint {
+  kind: "balance_exhausted" | "rate_limited" | "quota_429";
   recommended: Bootstrap["models"][number] | null;
 }
 
@@ -3854,6 +4111,7 @@ const TURN_FAILURE_NOTICE_PREFIX = (text: string): boolean =>
   || text.startsWith("暂时无法连接文本模型");
 
 const BALANCE_NOTICE_RECOMMEND_RE = /可改用「([A-Za-z0-9][A-Za-z0-9._-]{0,79})」。\s*$/u;
+const RATE_LIMIT_NOTICE_RECOMMEND_RE = /备选模型「([A-Za-z0-9][A-Za-z0-9._-]{0,79})」。\s*$/u;
 
 const normalizeModelKey = (raw: string): string => raw.normalize("NFKC").toLowerCase().replace(/[\s_-]+/gu, "");
 
@@ -3864,33 +4122,49 @@ function isProviderBalanceExhaustedNotice(message: Pick<Message, "role" | "text"
     && message.text.includes("余额不足");
 }
 
-// 仅解析服务端在余额不足 system_notice 末尾追加的固定推荐句「可改用「MODEL_ID」。」；
-// 结合当前可用文本模型列表做唯一核实（已停用/过期/重复同名均不建议），绝不从历史消息、当前默认或非系统文本猜测。
-function resolveNoticeBalanceFallback(
-  message: Pick<Message, "role" | "text">,
+// 核对服务端推荐 MODEL_ID 在当前可用文本模型中唯一可达（已停用/过期/规范化同名碰撞均拒绝）。
+function resolveVerifiedRecommendedModel(
+  recommendedId: string,
   configuredTextModels: readonly Bootstrap["models"][number][],
-): ProviderBalanceFallback {
-  if (!isProviderBalanceExhaustedNotice(message)) {
-    return { recommended: null };
-  }
-  const match = BALANCE_NOTICE_RECOMMEND_RE.exec(message.text.trimEnd());
-  if (!match) {
-    return { recommended: null };
-  }
-  const recommendedId = match[1]!;
+): Bootstrap["models"][number] | null {
   const exact = configuredTextModels.filter(item => item.binding.modelId === recommendedId);
-  if (exact.length !== 1) {
-    return { recommended: null };
-  }
-  // 同时确认该 MODEL_ID 在当前可用文本模型中不会与其它条目的规范化型号或显示名碰撞（保证“切换到 MODEL_ID”唯一可达）。
+  if (exact.length !== 1) return null;
   const reqKey = normalizeModelKey(recommendedId);
   const matchingLabels = configuredTextModels.filter(
     item => normalizeModelKey(item.binding.modelId) === reqKey || normalizeModelKey(item.name) === reqKey,
   );
-  if (matchingLabels.length !== 1) {
-    return { recommended: null };
+  if (matchingLabels.length !== 1) return null;
+  return exact[0]!;
+}
+
+// 仅解析服务端 system_notice 末尾追加的固定推荐尾句：
+// - 余额不足：仅解析「可改用「MODEL_ID」。」（后端已排除同 HTTP 服务域全部型号）
+// - HTTP 429（速率限制 / 配额受限）：仅解析「备选模型「MODEL_ID」。」
+// 绝不从历史消息、当前默认或非系统文本猜测。
+function resolveNoticeRecoveryHint(
+  message: Pick<Message, "role" | "text">,
+  configuredTextModels: readonly Bootstrap["models"][number][],
+): ProviderRecoveryHint | null {
+  if (message.role !== "system_notice" || !TURN_FAILURE_NOTICE_PREFIX(message.text)) {
+    return null;
   }
-  return { recommended: exact[0]! };
+  const trimmed = message.text.trimEnd();
+  if (isProviderBalanceExhaustedNotice(message)) {
+    const match = BALANCE_NOTICE_RECOMMEND_RE.exec(trimmed);
+    const recommended = match ? resolveVerifiedRecommendedModel(match[1]!, configuredTextModels) : null;
+    return { kind: "balance_exhausted", recommended };
+  }
+  if (message.text.includes("速率限制 HTTP 429")) {
+    const match = RATE_LIMIT_NOTICE_RECOMMEND_RE.exec(trimmed);
+    const recommended = match ? resolveVerifiedRecommendedModel(match[1]!, configuredTextModels) : null;
+    return { kind: "rate_limited", recommended };
+  }
+  if (message.text.includes("配额耗尽或仍处于免费层 HTTP 429")) {
+    const match = RATE_LIMIT_NOTICE_RECOMMEND_RE.exec(trimmed);
+    const recommended = match ? resolveVerifiedRecommendedModel(match[1]!, configuredTextModels) : null;
+    return { kind: "quota_429", recommended };
+  }
+  return null;
 }
 
 type MessageRowProps = {
@@ -3901,11 +4175,13 @@ type MessageRowProps = {
   poolModels?: Bootstrap["models"] | undefined;
   onRebind?: ((proposal: Proposal, changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"]) => Promise<Proposal>) | undefined;
   onOpenModelsSettings?: (() => void) | undefined;
-  providerBalanceHint?: ProviderBalanceFallback | undefined;
+  providerRecoveryHint?: ProviderRecoveryHint | undefined;
+  requestRecovery?: RequestProgressRecovery | undefined;
   canManage?: boolean | undefined;
   onPrefillSwitchModel?: ((modelId: string) => void) | undefined;
   canRetryTurn?: boolean | undefined;
   onRetryTurn?: ((requestId: string | null) => void) | undefined;
+  onReconcileTurnRetry?: (() => void) | undefined;
   onAccept?: ((proposal: Proposal) => void) | undefined; onReply: (proposal: Proposal) => void; accepting: string[];
   rebindingIds?: readonly string[] | undefined;
   revisions: Record<string, ArtifactRevision>; errors: Record<string, string>; onRetry: () => void;
@@ -3939,12 +4215,12 @@ function messageRowSignature({ works, message, artifacts, runs, materialBatches,
 }
 
 function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): boolean {
-  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.collapsedProposalKey !== next.collapsedProposalKey || prev.requestEnded !== next.requestEnded || prev.canRetryTurn !== next.canRetryTurn || prev.canManage !== next.canManage || prev.providerBalanceHint !== next.providerBalanceHint) return false;
+  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.collapsedProposalKey !== next.collapsedProposalKey || prev.requestEnded !== next.requestEnded || prev.canRetryTurn !== next.canRetryTurn || prev.canManage !== next.canManage || prev.providerRecoveryHint !== next.providerRecoveryHint || prev.requestRecovery !== next.requestRecovery) return false;
   // 回调经 messageActions 的 ref 转发是稳定引用，出现新引用即视为行为变化。
   if (prev.onOpenArtifact !== next.onOpenArtifact || prev.onOpenRun !== next.onOpenRun || prev.onOpenBatch !== next.onOpenBatch
     || prev.onAccept !== next.onAccept || prev.onRebind !== next.onRebind || prev.onOpenModelsSettings !== next.onOpenModelsSettings
     || prev.onPrefillSwitchModel !== next.onPrefillSwitchModel
-    || prev.onReply !== next.onReply || prev.onRetry !== next.onRetry || prev.onRetryTurn !== next.onRetryTurn) return false;
+    || prev.onReply !== next.onReply || prev.onRetry !== next.onRetry || prev.onRetryTurn !== next.onRetryTurn || prev.onReconcileTurnRetry !== next.onReconcileTurnRetry) return false;
   if (next.message.references.proposalIds.length) {
     for (const key of ["works", "artifacts", "proposals", "runs", "materialBatches", "revisions", "errors", "accepting", "rebindingIds", "budgetRemaining", "poolModels"] as const) if (prev[key] !== next[key]) return false;
     return true;
@@ -3952,11 +4228,12 @@ function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): 
   return messageRowSignature(prev) === messageRowSignature(next);
 }
 
-export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, providerBalanceHint, canManage, onPrefillSwitchModel, canRetryTurn, onRetryTurn, anchored, collapsedProposalKey = "", requestEnded = false, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
+export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, providerRecoveryHint, requestRecovery, canManage, onPrefillSwitchModel, canRetryTurn, onRetryTurn, onReconcileTurnRetry, anchored, collapsedProposalKey = "", requestEnded = false, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
   const isUser = message.role === "user", notice = message.role === "system_notice";
   const collapsedProposals = collapsedProposalKey ? new Set(collapsedProposalKey.split(",")) : null;
   const isTurnFailureNotice = notice && TURN_FAILURE_NOTICE_PREFIX(message.text);
-  const isProviderBalanceExhausted = Boolean(providerBalanceHint);
+  const isProviderBalanceExhausted = providerRecoveryHint?.kind === "balance_exhausted";
+  const recommendedModel = providerRecoveryHint?.recommended ?? null;
   const targetTitle = message.feedback?.workId ? works.find(work => work.id === message.feedback?.workId)?.title ?? "已选创作"
     : message.target ? artifacts.find(artifact => artifact.id === message.target?.artifactId)?.title ?? "已选作品" : null;
   // 片段针对（B1）：按 runId+segmentId 找回该次运行里的片段标题；找不到就说明段已不在，不猜。
@@ -3974,27 +4251,46 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
       {message.feedback ? <span className="agent-feedback-tag">{message.feedback.disposition === "next_version" ? "意见（留给下一版）" : "修改意见"}</span> : null}
       {targetTitle ? <span className="agent-message-target">针对：{targetTitle}{segment ? ` · 片段「${segmentTitle ?? "已不在当前版本"}」` : ""}</span> : null}
       <MarkdownText text={message.text} />
-      {isTurnFailureNotice && isProviderBalanceExhausted && providerBalanceHint ? <>
-        {providerBalanceHint.recommended ? <p className="agent-config-note">
-          当前供应商余额不足，可预填切换到服务端已核实的另一家供应商文本模型（不会自动发送或改动默认模型池）：
-        </p> : !canManage ? <p className="agent-config-note">
-          当前供应商余额不足；请在对话开头指定其他已配置供应商的文本模型，或联系管理员配置其他供应商后再继续。
-        </p> : null}
-        {(providerBalanceHint.recommended || onOpenModelsSettings) ? <div className="agent-notice-actions">
-          {providerBalanceHint.recommended ? (
-            <button
-              type="button"
-              title={`预填「切换到 ${providerBalanceHint.recommended.binding.modelId}」`}
-              onClick={() => onPrefillSwitchModel?.(providerBalanceHint.recommended!.binding.modelId)}
-            >
-              切到 {providerBalanceHint.recommended.name}
+      {isTurnFailureNotice && requestRecovery ? <>
+        <p className="agent-config-note" role="status">{requestRecovery.label}</p>
+        {(requestRecovery.runId || requestRecovery.proposalId || requestRecovery.artifact || requestRecovery.pendingRetryStatus) ? <div className="agent-notice-actions">
+          {requestRecovery.runId ? <button type="button" onClick={() => onOpenRun(requestRecovery.runId!)}>查看制作记录</button> : null}
+          {!requestRecovery.runId && requestRecovery.proposalId ? <button type="button" onClick={() => {
+            document.querySelector<HTMLElement>(`[data-proposal-primary="${CSS.escape(requestRecovery.proposalId!)}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }}>定位原提案</button> : null}
+          {!requestRecovery.runId && !requestRecovery.proposalId && requestRecovery.artifact ? (
+            <button type="button" onClick={() => onOpenArtifact(requestRecovery.artifact!.artifactId, requestRecovery.artifact!.revisionId)}>查看已有产出</button>
+          ) : null}
+          {requestRecovery.pendingRetryStatus && onReconcileTurnRetry ? (
+            <button type="button" disabled={requestRecovery.pendingRetryStatus === "checking"} onClick={() => onReconcileTurnRetry()}>
+              {requestRecovery.pendingRetryStatus === "checking" ? "正在核对状态…" : "核对上次重试状态"}
             </button>
           ) : null}
-          {onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
         </div> : null}
-      </> : isTurnFailureNotice && (onRetryTurn || onOpenModelsSettings) ? <div className="agent-notice-actions">
+      </> : isTurnFailureNotice && isProviderBalanceExhausted ? <>
+        {!recommendedModel && !canManage ? <p className="agent-config-note">请在对话开头指定其他供应商的文本模型，或联系管理员配置。</p> : null}
+        {(recommendedModel || onOpenModelsSettings) ? <div className="agent-notice-actions">
+          {recommendedModel ? (
+            <button
+              type="button"
+              title={`预填「切换到 ${recommendedModel.binding.modelId}」`}
+              onClick={() => onPrefillSwitchModel?.(recommendedModel.binding.modelId)}
+            >
+              切到 {recommendedModel.name}
+            </button>
+          ) : onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
+        </div> : null}
+      </> : isTurnFailureNotice && (onRetryTurn || recommendedModel || onOpenModelsSettings) ? <div className="agent-notice-actions">
         {onRetryTurn && message.requestId ? <button type="button" disabled={!canRetryTurn} onClick={() => onRetryTurn(message.requestId)}>重试本轮</button> : null}
-        {onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
+        {recommendedModel ? (
+          <button
+            type="button"
+            title={`预填「切换到 ${recommendedModel.binding.modelId}」`}
+            onClick={() => onPrefillSwitchModel?.(recommendedModel.binding.modelId)}
+          >
+            切到 {recommendedModel.name}
+          </button>
+        ) : onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
       </div> : null}
       {message.uploads?.length ? <Suspense fallback={null}><UploadChips attachments={message.uploads} onOpen={onOpenArtifact} /></Suspense> : null}
       {message.librarySelections.length ? <div className="agent-library-chips">

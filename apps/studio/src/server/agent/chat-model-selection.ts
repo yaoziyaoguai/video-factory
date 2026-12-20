@@ -1,7 +1,7 @@
 import type { MessageInput, ModelBinding, ModelEntry, ProviderConnection } from "../../shared/agent/generated/contracts.js";
 import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capabilities.js";
 import type { AgentServiceOptions } from "./agent-service.js";
-import { chatModelIntent, matchingModels, type ModelLabel } from "./chat-model-intent.js";
+import { chatModelIntent, isMediaTaskBody, matchingModels, type ModelLabel } from "./chat-model-intent.js";
 import { stmt, type AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { chatDirectoryConnection, freezeChatBinding, reuseChatBinding } from "./provider-connections.js";
@@ -227,14 +227,10 @@ const PROVIDER_SUFFIX = new RegExp(`^(?:这个|这家)?(?:文本)?${PROVIDER_NOU
 const PROVIDER_DISCUSSION = /^(?:吗|么|呢|好吗|好不好|行吗|行不行|可以|可不可以|能|会|有什么|有哪些|有啥|有没有|是|为什么|怎么|如何|怎样|区别|对比|比较|还是|或|和|与|跟|比|时|需要|支持|多少钱|到底|合适|而非|不|别|的)/;
 const PROVIDER_QUOTED_CONTENT = /^(?:一词|这(?:句话?|个(?:名字|词|词语|角色|标题)|.{1,3}个字)|作为|当作|做为|(?:做|当|作|为)(?:故事)?(?:主角|标题|题目?|名字|角色|片名|开头|结尾|例子))/;
 const PROVIDER_NON_TEXT_ACTION = /^(?:搜|搜索|查|找|打开|访问|登录|下载|上传|看|浏览器|账号|后台|官网)/;
-
-function isMediaTaskBody(body: string): boolean {
-  const task = body.replace(/^(?:来|给我|帮我|为我|请|直接|继续|先|\s)+/, "").split(/[,。!?\n]/, 1)[0]!;
-  if (/^(?:写|改写|分析|解释|总结|翻译|润色|构思|策划|设计|编写)/.test(task)) return false;
-  if (/^(?:生图|出图|做图|画|绘制|配音|朗读|文生|图生|视频生成|图片生成|语音合成|唱|配乐|(?:视频|语音|配音|生图|图片|音乐)模型)/.test(task)) return true;
-  if (!/^(?:生成|做|制作|渲染|合成|配|创建|出|给|为|把|将|录制)/.test(task)) return false;
-  return /(?:视频|短片|影片|镜头|图片|图像|封面|海报|插画|照片|配音|旁白|语音|音频|音乐|歌曲|配乐|张.{0,12}图)(?!的?(?:脚本|文案|提示词|方案|分镜|创意|台词|标题|大纲|描述|稿))/.test(task);
-}
+// 紧随厂商名之后的媒体产品/通道/积分词（如 Google Flow / Google Veo / OpenAI Sora / 火山 Seedance / Google 会员积分），
+// 属于媒体生产渠道指定而非聊天文本供应商切换。
+const MEDIA_CHANNEL_AFTER_PROVIDER_RE =
+  /^(?:flow(?:\s+(?:music|video))?|veo|lyria|imagen|colab|sora|dall[\s-]*e|tts|whisper|seedance|seedream|wanx?|kling|ltx|hailuo|midjourney|elevenlabs|海螺|万相|可灵|即梦|会员积分|积分|视频通道|视频渠道|音乐通道|音乐渠道|配音通道|生图通道)(?=$|[\s,，。.!?？;；0-9._-]|[\p{Script=Han}])/iu;
 
 function extractProviderToken(rest: string, connectionNames: readonly string[]): string | null {
   if (!rest || /^[“”"'‘’「『《(\[<>\x60]/.test(rest)) return null;
@@ -279,8 +275,10 @@ function parseProviderSwitchIntent(
     const rest = cursor.slice(objFirst[0].length);
     const token = extractProviderToken(rest, textNames);
     if (!token) return null;
+    const afterToken = rest.slice(token.length).trimStart();
+    if (MEDIA_CHANNEL_AFTER_PROVIDER_RE.test(afterToken)) return null;
     targetProvider = token;
-    tail = rest.slice(token.length).trimStart().replace(PROVIDER_SUFFIX, "");
+    tail = afterToken.replace(PROVIDER_SUFFIX, "");
   } else if (verbFirst) {
     explicitProviderWord = true;
     const afterNoun = cursor.slice(verbFirst[0].length);
@@ -289,8 +287,10 @@ function parseProviderSwitchIntent(
       const rest = afterNoun.slice(link[0].length);
       const token = extractProviderToken(rest, textNames);
       if (!token) return null;
+      const afterToken = rest.slice(token.length).trimStart();
+      if (MEDIA_CHANNEL_AFTER_PROVIDER_RE.test(afterToken)) return null;
       targetProvider = token;
-      tail = rest.slice(token.length).trimStart().replace(PROVIDER_SUFFIX, "");
+      tail = afterToken.replace(PROVIDER_SUFFIX, "");
     } else {
       tail = afterNoun;
     }
@@ -302,6 +302,7 @@ function parseProviderSwitchIntent(
     const token = extractProviderToken(rest, textNames);
     if (!token) return null;
     const suffix = rest.slice(token.length).trimStart();
+    if (MEDIA_CHANNEL_AFTER_PROVIDER_RE.test(suffix)) return null;
     const withoutNoun = suffix.replace(PROVIDER_SUFFIX, "");
     explicitProviderWord = withoutNoun !== suffix;
     if (!explicitProviderWord) {
@@ -312,8 +313,11 @@ function parseProviderSwitchIntent(
     tail = withoutNoun;
   }
 
-  const body = tail.trim().replace(/^[,，、;:。!.]+\s*/, "");
-  if (PROVIDER_DISCUSSION.test(body) || PROVIDER_QUOTED_CONTENT.test(body) || isMediaTaskBody(body)) return null;
+  const rawTail = tail.trim();
+  const hasClauseSeparator = /^[,，;；。\n]|^(?:然后|再|并|并且|接着|随后)\s*/u.test(rawTail);
+  const body = rawTail.replace(/^[,，、;:；。!.]+\s*/, "");
+  const explicitSwitchWithTask = explicitProviderWord || (switching && hasClauseSeparator);
+  if (PROVIDER_DISCUSSION.test(body) || PROVIDER_QUOTED_CONTENT.test(body) || (!explicitSwitchWithTask && isMediaTaskBody(body))) return null;
   if (!explicitProviderWord && !switching && !scope && PROVIDER_NON_TEXT_ACTION.test(body)) return null;
   const unquoted = body
     .replace(/“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|《[^《》]*》|"[^"]*"|'[^']*'/g, "")
@@ -383,12 +387,15 @@ interface ProjectedTextVersionRow {
 
 /**
  * 依据本次请求冻结的 model_binding_json（configurationRevisionId）与当前有效文本投影视图，
- * 在无需管理员权限、绝不读取或解密 apiKey 的前提下，推导出另一真实 HTTP 服务域的唯一可选文本型号。
- * 无法安全确认旧冻结归属、无其他真实 HTTP 域可用模型、存在同型号歧义或未通过白名单时一律返回 null。
+ * 在无需管理员权限、绝不读取或解密 apiKey 的前提下，推导可安全切换的备选文本型号：
+ * - excludeSameProviderDomain=true（余额不足）：严格排除同一真实 HTTP 服务域下的所有型号；
+ * - excludeSameProviderDomain=false（429 限流/免费层配额）：排除当前失败型号，优先其他真实 HTTP 服务域，其次同域其他可用型号。
+ * 无法安全确认旧冻结归属、无满足条件的可用模型、存在同型号歧义或未通过白名单时一律返回 null。
  */
-export function recommendCrossProviderTextModel(
+function recommendAlternativeTextModel(
   db: AgentDatabase,
   frozenBinding: ModelBinding | null | undefined,
+  options: { excludeSameProviderDomain: boolean },
 ): string | null {
   if (!frozenBinding
     || typeof frozenBinding.configurationRevisionId !== "string" || !frozenBinding.configurationRevisionId
@@ -507,23 +514,51 @@ export function recommendCrossProviderTextModel(
     });
   }
 
-  // 3) 仅保留其他真实 HTTP 服务域、通过白名单、且可凭 MODEL_ID 唯一选中的候选。
-  const eligible = active.filter(cand => {
-    if (cand.providerIdentity === failedIdentity) return false;
-    if (!isSafeRecommendedModelId(cand.modelId)) return false;
-    if (active.filter(item => item.modelId === cand.modelId).length !== 1) return false;
-    if (matchingModels(active, cand.modelId, true).length !== 1) return false;
-    if (matchingModels(nonTextLabels, cand.modelId, true).length > 0) return false;
-    return true;
-  });
-  if (!eligible.length) return null;
+  // 3) 仅保留通过白名单、且可凭 MODEL_ID 唯一选中的候选。
+  const safeUnique = (cand: { modelId: string }): boolean =>
+    isSafeRecommendedModelId(cand.modelId)
+    && active.filter(item => item.modelId === cand.modelId).length === 1
+    && matchingModels(active, cand.modelId, true).length === 1
+    && matchingModels(nonTextLabels, cand.modelId, true).length === 0;
 
-  // 异域首选当前已配置默认，否则按稳定投影顺序取首个。
-  if (settings.defaultEntryId) {
-    const preferred = eligible.find(item => item.entryId === settings.defaultEntryId);
-    if (preferred) return preferred.modelId;
+  const pickPreferred = (candidates: typeof active): string | null => {
+    if (!candidates.length) return null;
+    if (settings.defaultEntryId) {
+      const preferred = candidates.find(item => item.entryId === settings.defaultEntryId);
+      if (preferred) return preferred.modelId;
+    }
+    return candidates[0]!.modelId;
+  };
+
+  // 优先其他真实 HTTP 服务域的可用型号。
+  const crossDomain = active.filter(cand => cand.providerIdentity !== failedIdentity && safeUnique(cand));
+  if (crossDomain.length > 0 || options.excludeSameProviderDomain) {
+    return pickPreferred(crossDomain);
   }
-  return eligible[0]!.modelId;
+
+  // 仅限 429 场景且无其他服务域可用时，退而推荐同服务域下不同于失败型号的唯一可用型号。
+  const sameDomainOtherModel = active.filter(
+    cand => cand.providerIdentity === failedIdentity
+      && cand.modelId !== frozenBinding.modelId
+      && safeUnique(cand),
+  );
+  return pickPreferred(sameDomainOtherModel);
+}
+
+/** 余额不足恢复推荐：严格排除同一真实 HTTP 服务域下的所有型号。 */
+export function recommendCrossProviderTextModel(
+  db: AgentDatabase,
+  frozenBinding: ModelBinding | null | undefined,
+): string | null {
+  return recommendAlternativeTextModel(db, frozenBinding, { excludeSameProviderDomain: true });
+}
+
+/** HTTP 429（速率限制 / 免费层或单模型配额）恢复推荐：排除失败原型号，优先异域、其次同域其他可用型号。 */
+export function recommendRateLimitFallbackTextModel(
+  db: AgentDatabase,
+  frozenBinding: ModelBinding | null | undefined,
+): string | null {
+  return recommendAlternativeTextModel(db, frozenBinding, { excludeSameProviderDomain: false });
 }
 
 // 只在新请求的接收事务内调用。目录查询返回给调用方在事务外执行，返回后从头复核。

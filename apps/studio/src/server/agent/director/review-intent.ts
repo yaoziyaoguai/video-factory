@@ -59,6 +59,12 @@ const GLOBAL_MEDIA_RESTRICTED_RE = new RegExp(
   `${OUTBOUND_NEG_PREFIX}[^。！？!?\\n，,；;]{0,12}(?:外发|上传|发送|发[给到]?|传[给到]?|交[给到]?|提供给|云端|模型|出站)|(?:仅|只(?:要|在|能)?|留?在|请?在)本地|本地(?:粗剪|处理|查看|看看|剪辑|检查|审片|诊断)|不出站|禁止(?:读|看|抽帧)|\\blocal[\\s-]only\\b`,
   "iu",
 );
+// 极窄豁免：仅针对独立完整分句、明确要求“不要再给我发文字方案/计划/大纲”且不含任何外发目标或媒体词的表述。
+// 保留原否定门禁词表不变，确保“请别发出去”“不允许传出去”“不要发送”“别发给外人”“不要让模型处理”等全部继续拦截。
+const NON_OUTBOUND_TEXT_PLAN_FORBIDDEN_RE =
+  /(?:外发|上传|出站|云端|模型|外部|第三方|外网|远程|外人|别人|他人|视频|原片|成片|样片|短片|片子|片段|镜头|画面|帧|缩略图|图像|图片|音频|声音|原声|配音|旁白|人声|对白|台词|字幕|转写|素材|媒体|文件|录音|录屏|["'“”‘’「」『』《》])/iu;
+const NON_OUTBOUND_TEXT_PLAN_CLAUSE_RE =
+  /^(?:(?:请|就|也|都|并|而且)?(?:不(?:要|用|必|需|须)|(?:无|不)(?:需|须)|(?:请)?勿|别)(?:再|先|重复|反复|另外|单独|额外)?(?:给(?:我|用户))?(?:发|发送|发给(?:我|用户)|回复|提供)(?:给(?:我|用户))?(?:一份|一个|一版|任何)?(?:(?:文字|书面|文字版)(?:的)?(?:方案|计划|大纲|提纲|规划|说明|汇报|清单|确认)|(?:文字|书面|文字版)?(?:剪辑|制作|修改|分镜|执行)?方案|(?:大纲|提纲|确认消息))(?:给我|了|吧)?|\b(?:do\s+not|don'?t|no\s+need\s+to)\s+send\s+(?:me\s+)?(?:a\s+|any\s+)?(?:text\s+)?(?:plan|outline|proposal)\b)$/iu;
 const SUBTITLE_ONLY_OUTBOUND_NEG_CLAUSE_RE = new RegExp(
   `^(?:仅|只)?(?:字幕|转写|台词|对白|口播|旁白)(?:都|也|就)?${OUTBOUND_NEG_PREFIX}[^。！？!?\\n，,；;]{0,10}(?:外发|上传|发送|发[给到]?|传[给到]?|交[给到]?|提供给|给|看|读|输出|暴露)`,
   "iu",
@@ -82,7 +88,7 @@ const TIME_UNIT_SRC = String.raw`(?:毫秒|秒钟?|分钟?|ms(?![A-Za-z0-9_])|s(
 const TIMECODE_SRC = String.raw`\d{1,2}\s*[:：]\s*[0-5]\d(?:\s*[:：]\s*[0-5]\d)?(?:\.\d+)?`;
 const LIST_SEP_SRC = String.raw`\s*(?:[、,，/]|和|与|及)\s*`;
 const TIME_LIST_SRC = String.raw`(?:第\s*(${NUM_SRC}(?:${LIST_SEP_SRC}第?\s*${NUM_SRC})*)|(${NUM_SRC}(?:${LIST_SEP_SRC}${NUM_SRC})*))`;
-const MEDIA_NOUN_SRC = String.raw`(?:短?视频|样片|成片|原片|短片|片子|片段|镜头|素材|video(?![A-Za-z0-9_])|clip(?![A-Za-z0-9_]))`;
+const MEDIA_NOUN_SRC = String.raw`(?:短?视频|样片|成片|原片|短片|片子|片段|镜头|素材|mp4(?![A-Za-z0-9_])|mov(?![A-Za-z0-9_])|webm(?![A-Za-z0-9_])|video(?![A-Za-z0-9_])|clip(?![A-Za-z0-9_]))`;
 const VISUAL_SUBJECT_SRC = String.raw`(?:画面|帧|短?视频|镜头|片段|样片|成片|原片|角色|人物|主角|人像|人脸|脸部?|服装|衣服|衣着|穿搭|造型|发型|口型|嘴型|动作|穿帮|背景|场景|构图|色调|水印|出镜|字卡|画面文字)`;
 
 // 标准画幅比例先剥离；2 位右值（9:16 等无前导零）仅在比例/媒体语境或非时刻语境按画幅处理。
@@ -107,7 +113,7 @@ const EXPLICIT_DURATION_LABEL = new RegExp(
   "giu",
 );
 const TARGET_DURATION_CLAUSE_RE = new RegExp(
-  String.raw`((?:剪成|做成|剪到|裁成|裁到|合并成|合并到|拼成|拼到|合成|制作|生成|做完|完成|继续(?:做|剪|制作|完成)|接着(?:做|剪|制作|完成)|做|拍)\s*(?:${REF_CLASSIFIER_SRC}|一?[条段个部支])?)\s*(?:约|大约|大概|左右)?\s*${DURATION_VALUE_SRC}(?:\s*(?:长|左右))?(?!\s*(?:处|时|那?一?帧|的?\s*(?:画面|帧|角色|人物|主角|口型|嘴型|穿帮|字幕|台词|对白|配音|音频|旁白|声音)|[-–—~～]|到|至|\bto\b))`,
+  String.raw`((?:剪成|做成|剪到|裁成|裁到|合并成|合并到|拼成|拼到|合成|制作|生成|做完|完成|交付|导出|输出|渲染|继续(?:做|剪|制作|完成)|接着(?:做|剪|制作|完成)|做|拍)\s*(?:${REF_CLASSIFIER_SRC}|一?[条段个部支])?)\s*(?:约|大约|大概|左右)?\s*${DURATION_VALUE_SRC}(?:\s*(?:长|左右))?(?!\s*(?:处|时|那?一?帧|的?\s*(?:画面|帧|角色|人物|主角|口型|嘴型|穿帮|字幕|台词|对白|配音|音频|旁白|声音)|[-–—~～]|到|至|\bto\b))`,
   "giu",
 );
 // 同一短句前后强绑定：把/将 + 明确回指/指示量词 + 时长 + 的 + 有界短作品描述（≤16字、不含画面/帧/时间禁区）+ 明确完成/交付动词。
@@ -116,12 +122,57 @@ const DISPOSAL_TARGET_DURATION_RE = new RegExp(
   String.raw`((?:把|将)\s*${REF_CLASSIFIER_SRC})\s*(?:约|大约|大概)?\s*${DURATION_VALUE_SRC}(?:\s*(?:长|左右))?(\s*的\s*([^，,。！？!?;；\n]{1,16}?)\s*${COMPLETION_DELIVERY_VERB_SRC})`,
   "giu",
 );
+// 同一短句前后强绑定：以/按/基于/沿用 + 明确版本回指 + 时长 + 的 + 有界短作品描述（≤16字、不含画面/帧/时间禁区）+ 基线/底稿/续改谓语。
+const BASELINE_VERSION_DURATION_RE = new RegExp(
+  String.raw`((?:以|按|基于|沿用|参照|参考)\s*(?:前面|上面|上次|上回|之前|先前|原来|原本|最近)?\s*(?:最后|最新|上一?|那|这|该)?\s*一?版本?)\s*(?:约|大约|大概)?\s*${DURATION_VALUE_SRC}(?:\s*(?:长|左右))?(\s*的\s*([^，,。！？!?;；\n]{1,16}?)\s*(?:为(?:基线|基础|基准|底稿|母版|参考)|作为(?:基线|基础|基准|底稿|母版)|继续|改剪|重剪|压缩|修订))`,
+  "giu",
+);
 const WORK_DESC_FORBIDDEN_RE = /(?:画面|帧|角色|人物|主角|口型|嘴型|穿帮|字幕|台词|对白|配音|音频|旁白|声音|处|时|第\s*\d|[-–—~～]|到|至|\bto\b|\d\s*(?:毫秒|秒钟?|分钟?|ms(?![A-Za-z0-9_])|s(?![A-Za-z0-9_])|[:：]))/iu;
 const MEDIA_DURATION_PREFIX = new RegExp(
-  String.raw`(?<!\d)(?:约|大约|大概)?\s*${DURATION_VALUE_SRC}\s*(?:长|左右)?\s*(?:的\s*)?(?:(?:横屏|竖屏|方屏|高清|1080p|720p|4k|无声|原声|完整|整条|测试|参考|粗剪|混剪|合成|新|旧)\s*)*(${MEDIA_NOUN_SRC})`,
+  String.raw`(?<!\d)(?:约|大约|大概)?\s*${DURATION_VALUE_SRC}\s*(?:长|左右)?\s*(?:版(?:本)?\s*)?(?:的\s*)?(?:(?:横屏|竖屏|方屏|高清|1080p|720p|4k|无声|原声|完整|整条|测试|参考|粗剪|混剪|合成|新|旧)\s*)*(${MEDIA_NOUN_SRC})`,
+  "giu",
+);
+// 仅在非查看分句中剥离明确音频件后的括号时长附注（如“配音（59.856秒）”“配乐(1分30秒)”）或带“时长/片长”标志的括号元信息；
+// 绝不触碰查看分句中的视频/原片时点（如“请查看原片（4秒）这一帧”“请查看视频（4秒）那个点的画面”）。
+const PAREN_VIEW_CLAUSE_RE = /(?:看|查|检|审|核|读|抽帧|\b(?:watch|view|check|inspect|read|review)\b)/iu;
+const PAREN_POINT_AFTER_RE = /^\s*(?:这?一?帧|那?一?帧|那?个?点|处|时|的?\s*(?:画面|帧|角色|人物|镜头|位置|瞬间))/u;
+const AUDIO_DURATION_SUBJECT_SRC = String.raw`(?:配音|旁白|音频|声音|原声|人声|语音|录音|音乐|配乐|bgm|mp3(?![A-Za-z0-9_])|wav(?![A-Za-z0-9_])|audio(?![A-Za-z0-9_])|voiceover(?![A-Za-z0-9_])|narration(?![A-Za-z0-9_])|track(?![A-Za-z0-9_]))`;
+const AUDIO_PAREN_DURATION_RE = new RegExp(
+  String.raw`(${AUDIO_DURATION_SUBJECT_SRC})\s*[（(]\s*(?:总?时长\s*[:：]?\s*)?(?:约|大约|大概)?\s*${DURATION_VALUE_SRC}\s*(?:长|左右)?\s*[)）]`,
+  "giu",
+);
+const EXPLICIT_PAREN_DURATION_META_RE = new RegExp(
+  String.raw`[（(]\s*(?:总?时长|总长|片长|全长)\s*(?:为|是|约|大约|大概|[:：])?\s*${DURATION_VALUE_SRC}\s*(?:长|左右)?\s*[)）]`,
   "giu",
 );
 const NON_DURATION_BEFORE = /(?:第|在|从|到|至|前|后|最后|开头|结尾|开始|结束|每隔?|[-–—~～])\s*$/u;
+
+// 仅在消息存在独立且无模糊时间的查看授权分句时，消歧独立成片编排分句中的“前4秒用…/开头5秒放…/最后3秒淡出…”
+// 以及非查看改片分句中的来源与目标时长（如“把带入的90秒导览改成约1分钟的精剪成片”）；
+// 凡含查看/审片/限定范围词（如“只看前4秒”“先看前4秒”“看90秒处”）的分句绝不剥离，严格保持范围或 ambiguousTime 拦截。
+const EDIT_PLACEMENT_FORBIDDEN_RE =
+  /(?:看|查|检|审|核|读|抽帧|允许|准许|授权|仅|只(?:看|读|查|允许|准许|需)|外发|上传|发给|传给|模型|\b(?:watch|view|check|inspect|read|review|only|allow)\b)/iu;
+const EDIT_PLACEMENT_RELATIVE_TIME_RE = new RegExp(
+  String.raw`(^\s*|(?:成片|全片|片头|片尾|视频|主片|剪辑时)\s*)(?:前|后|最后|开头|结尾|末尾)\s*${NUM_SRC}\s*${TIME_UNIT_SRC}(?:\s*(?:左右|以内|内))?(?=\s*(?:用|采用|使用|放|摆|铺|垫|接|切|切入|切到|切换|配|加|压|留|保留|做|剪|剪进|剪出|安排|衔接|进|出|淡入|淡出|给|上|展示|呈现|走|落|收尾))`,
+  "giu",
+);
+const EDIT_RETIME_VERB_SRC =
+  String.raw`(?:改成|改到|改剪[成到]|精剪[成到]|重剪[成到]|压缩[成到]|缩[成到]|缩短[成到]|缩减[成到]|延长[成到]|拉长[成到]|剪辑[成到]|剪[成到]|裁[成到]|做成|合并[成到]|拼[成到])`;
+const EDIT_RETIME_DURATION_SRC = String.raw`(?:${DURATION_VALUE_SRC}|(?:一|两|二|半)\s*分钟)`;
+const EDIT_RETIME_AFTER_FORBIDDEN_SRC =
+  String.raw`(?!\s*(?:处|时|那?一?帧|这?一?帧|的?\s*(?:画面|帧|角色|人物|主角|口型|嘴型|穿帮|字幕|台词|对白|配音|音频|旁白|声音)|[-–—~～]|到|至|\bto\b))`;
+const EDIT_RETIME_SOURCE_DURATION_RE = new RegExp(
+  String.raw`((?:把|将)[^，,。！？!?;；\n]{0,24}?)(?<!\d)(?:约|大约|大概)?\s*(?<!\d)${EDIT_RETIME_DURATION_SRC}(?:\s*(?:长|左右))?${EDIT_RETIME_AFTER_FORBIDDEN_SRC}([^，,。！？!?;；\n]{0,16}?)(${EDIT_RETIME_VERB_SRC})`,
+  "giu",
+);
+const EDIT_RETIME_TARGET_FOLLOWS_RE = new RegExp(
+  String.raw`^\s*(?:${REF_CLASSIFIER_SRC}|一?[条段个部支])?\s*(?:约|大约|大概)?\s*${EDIT_RETIME_DURATION_SRC}(?:\s*(?:长|左右))?${EDIT_RETIME_AFTER_FORBIDDEN_SRC}`,
+  "iu",
+);
+const EDIT_RETIME_TARGET_DURATION_RE = new RegExp(
+  String.raw`(${EDIT_RETIME_VERB_SRC}\s*(?:${REF_CLASSIFIER_SRC}|一?[条段个部支])?)\s*(?:约|大约|大概)?\s*${EDIT_RETIME_DURATION_SRC}(?:\s*(?:长|左右))?${EDIT_RETIME_AFTER_FORBIDDEN_SRC}`,
+  "giu",
+);
 
 // 明确合法的时间区间（时间码区间、分秒区间、数值+单位区间，支持左端省略单位沿用右端单位）。
 const TIMECODE_RANGE_RE =
@@ -332,14 +383,112 @@ export function isWatchOnlyInstruction(text: string): boolean {
   return withoutPreserved ? ZH_WATCH_ONLY_RE.test(withoutPreserved) : false;
 }
 
+/** 判定整条消息是否全部属于引文或他人转述（去除后无任何主动用户指令）。 */
+export function isPurelyQuotedOrReportedText(text: string): boolean {
+  const normalized = text.normalize("NFKC").trim();
+  if (!normalized) return false;
+  return removeReportedClauses(stripQuoted(normalized)).length === 0;
+}
+
+// 仅匹配独立完整分句的纯渲染/剪辑/出片暂缓否定，绝不剥离含“只看/别改/别动”等混合否定。
+const RENDER_DEFERRAL_ONLY_CLAUSE_RE =
+  /^(?:(?:但|不过|且|目前)?(?:(?:先|暂|暂时)?(?:别|不要|不用|不必|无须|无需|勿|不)(?:再|去)?|暂(?:停|缓))(?:剪|剪辑|剪合|混剪|拼接|合成成片|合成视频|渲染|出片|导出成片|生成成片|做成片)(?:(?:[和与及、]|或)(?:剪|剪辑|渲染|出片|合成成片))?(?:了|吧)?|\b(?:but\s+)?(?:don'?t|do\s+not|no|skip|hold\s+off\s+on)\s+(?:editing|rendering|exporting)(?:\s+(?:yet|for\s+now|first))?)$/iu;
+
+// 明确禁止配音/旁白/语音制作（含后置与英文）。
+const FORBID_SPEECH_PRODUCTION_RE = new RegExp(
+  `(?:${OUTBOUND_NEG_PREFIX}|暂不|先不|先别)\\s*(?:再|去|额外|另行?|重新|重)?(?:(?:做|生成|制作|合成|录制?|配|加|输出|准备)[^。！？!?\\n，,；;]{0,12}(?:配音|旁白|人声|语音|口播(?:音频|配音)?|解说(?:音频|配音)?|tts)|(?:配音|旁白|人声|语音)(?=$|[\\s，,。！？!?;；]))`
+  + `|(?:配音|旁白|人声|语音)(?:都|也|先|暂)?\\s*(?:${OUTBOUND_NEG_PREFIX}|暂不|先不|先别)\\s*(?:再|去|重新|重)?(?:做|生成|制作|合成|录制?|配|改|动|换|重做|处理)`
+  + `|\\b(?:no|don'?t|do\\s+not|without|skip|forbid|never)\\b[^.!?\\n,;]{0,20}\\b(?:voiceover|narration|speech|tts|dubbing)\\b`,
+  "iu",
+);
+
+// 明确停止、取消或只给文字方案（绝不把配音描述里的“停顿”误判为停止）。
+const STOP_OR_TEXT_ONLY_PROPOSAL_RE =
+  /(?:(?:先)?(?:停(?:一下|下|止|掉)|暂停(?:制作|执行|任务|一下|下)?(?=$|[\s，,。！？!?;；])|取消(?:制作|执行|任务|吧)?|算了|先别做了|先不做(?:了)?|都先不做|别做了|不要做了|别做(?:了)?(?=$|[\s，,。！？!?;；])|停(?=$|[\s，,。！？!?;；])|停止(?:制作|执行|任务|生成)?|别继续|不要继续)|(?:只|仅|先只)(?:给|发|看|出|写|保留)(?:我|用户)?[^。！？!?\n，,；;]{0,8}(?:文字|文案|脚本|方案|大纲|建议|诊断|提纲)(?:吧|就行|即可)?(?=$|[\s，,。！？!?;；])|\b(?:stop|cancel|abort|never\s*mind|text\s+plan\s+only)\b)/iu;
+
+// 疑问、犹豫、条件或含混试探语句：一律保守拦截，绝不越权放行提案。
+const SPEECH_AMBIGUOUS_OR_CONDITIONAL_RE =
+  /(?:[?？]|吗|(?<![这那怎什多])么(?=$|[\s，,。！？!?;；])|呢(?=$|[\s，,。！？!?;；])|要不要|需不需要|用不用|是不是要|能不能|可不可以|可以吗|行吗|好不好|如果|假如|要是|万一|或者|还是|先看看|可以考虑|或许|也许|大概|要不|试试看|顺便)/u;
+
+// 极窄正向纯配音请求：锚定分句起首，动词与配音对象间仅允许受限数量/语种/音质修饰词，不跨任意文本，不误放配音文案/脚本或混合作业。
+const SPEECH_MODIFIER_SRC =
+  "(?:(?:一?[条段份个版]|完整|全部|整条|普通话|中文|英文|粤语|双语|女声|男声|清晰|自然|同步|新的?|单独|独立|纯|标准|正式|专业|的|\\s){0,8})";
+const EXPLICIT_SPEECH_REQUEST_CLAUSE_RE = new RegExp(
+  `^(?:(?:请|帮我|给我|麻烦|那就|就|然后|并|并且)?\\s*(?:先只|先|只|直接|来)?\\s*(?:做|生成|制作|合成|录制?|配)${SPEECH_MODIFIER_SRC}(?:(?:配音|旁白|人声|语音)(?!\\s*(?:文案|脚本|台词|稿件?|文字|大纲|方案|提示词))|(?:口播|解说)(?:音频|配音)|tts)|(?:please\\s+)?(?:only\\s+|just\\s+)?(?:generate|create|make|produce|record|synthesize)\\s+(?:a\\s+|an\\s+|one\\s+)?(?:(?:full|complete|clean|mandarin|chinese|english|standalone)\\s+){0,4}(?:voiceover|narration|speech|tts|dubbing)\\b(?!\\s+(?:script|copy|text|draft|plan|outline)))`,
+  "iu",
+);
+const SPEECH_NON_RENDER_FORBID_RE =
+  /(?:先|暂|暂时)?(?:别|不要|不用|不必|无须|无需|勿|不)(?:改|修|修复|修改|返修|动手|动刀|动|替换|重做)/u;
+
+/**
+ * 判定因“先不渲染/暂不剪辑”命中 watchOnly 时，是否仅对纯 speech 制作提案放行（仍严格保留用户确认门）：
+ * - 任一已消费或后到未消费消息剥离独立整句的“先不渲染/暂不剪辑”分句后，仍含只看、先确认、禁止配音或停止/取消意图，则一律拒绝；
+ * - 至少一条已消费消息经去引文与去转述后，非疑问/非条件/非含混，且存在明确纯配音制作请求；
+ * - 未消费消息仅用于收紧（拦截后到停止/禁配音/只看），绝不用于放宽。
+ */
+export function allowsPureSpeechProposalDespiteRenderDeferral(
+  turnUserTexts: readonly string[],
+  newerUnconsumedTexts: readonly string[] = [],
+): boolean {
+  const allTexts = [...turnUserTexts, ...newerUnconsumedTexts];
+  if (allTexts.length === 0) return false;
+
+  const stripRenderDeferralClauses = (active: string): string => {
+    const kept = active
+      .split(/[。！？!?\n；;，,]+/u)
+      .map(c => c.trim())
+      .filter(Boolean)
+      .filter(clause => !RENDER_DEFERRAL_ONLY_CLAUSE_RE.test(clause));
+    return kept.join("，");
+  };
+
+  for (const raw of allTexts) {
+    const active = removeReportedClauses(stripQuoted(raw));
+    if (!active) continue;
+    if (FORBID_SPEECH_PRODUCTION_RE.test(active)) return false;
+    const withoutRenderDeferral = stripRenderDeferralClauses(active);
+    if (withoutRenderDeferral && isWatchOnlyInstruction(withoutRenderDeferral)) return false;
+    const withoutPreserved = withoutRenderDeferral.replace(PRESERVED_TRACK_NEGATION_RE, " ").replace(/\s+/g, " ").trim();
+    if (withoutPreserved && SPEECH_NON_RENDER_FORBID_RE.test(withoutPreserved)) return false;
+    if (withoutRenderDeferral && ZH_CONFIRM_FIRST_RE.test(withoutRenderDeferral)) return false;
+    if (withoutRenderDeferral && STOP_OR_TEXT_ONLY_PROPOSAL_RE.test(withoutRenderDeferral)) return false;
+  }
+
+  // 正向配音请求只能来自已消费消息（去除引文与转述后的非含混主动指令分句）。
+  return turnUserTexts.some(raw => {
+    const active = removeReportedClauses(stripQuoted(raw));
+    if (!active) return false;
+    if (SPEECH_AMBIGUOUS_OR_CONDITIONAL_RE.test(active)) return false;
+    const clauses = active.split(/[。！？!?\n；;，,]+/u).map(c => c.trim()).filter(Boolean);
+    return clauses.some(clause =>
+      !RENDER_DEFERRAL_ONLY_CLAUSE_RE.test(clause)
+      && !FORBID_SPEECH_PRODUCTION_RE.test(clause)
+      && EXPLICIT_SPEECH_REQUEST_CLAUSE_RE.test(clause),
+    );
+  });
+}
+
+function isNonOutboundTextPlanClause(clause: string): boolean {
+  if (REPORTED_OR_META_PREFIX_RE.test(clause)) return false;
+  if (NON_OUTBOUND_TEXT_PLAN_FORBIDDEN_RE.test(clause)) return false;
+  return NON_OUTBOUND_TEXT_PLAN_CLAUSE_RE.test(clause);
+}
+
 function hasGlobalOutboundRestriction(normalized: string, stripped: string): boolean {
   const check = (source: string, re: RegExp): boolean => {
-    const clauses = source.split(/[。！？!?\n，,；;]+/u).map(c => c.trim()).filter(Boolean);
-    return clauses.some(clause => {
-      if (SUBTITLE_ONLY_OUTBOUND_NEG_CLAUSE_RE.test(clause) || VIDEO_ONLY_OUTBOUND_NEG_CLAUSE_RE.test(clause)) {
-        return false;
-      }
-      return re.test(clause);
+    const sentences = source.split(/(?<=[。！？!?;；\n])/u).map(s => s.trim()).filter(Boolean);
+    return sentences.some(sentence => {
+      const sentenceReported = REPORTED_OR_META_PREFIX_RE.test(sentence);
+      const clauses = sentence.split(/[。！？!?\n，,；;]+/u).map(c => c.trim()).filter(Boolean);
+      return clauses.some(clause => {
+        if (SUBTITLE_ONLY_OUTBOUND_NEG_CLAUSE_RE.test(clause) || VIDEO_ONLY_OUTBOUND_NEG_CLAUSE_RE.test(clause)) {
+          return false;
+        }
+        if (!sentenceReported && isNonOutboundTextPlanClause(clause)) {
+          return false;
+        }
+        return re.test(clause);
+      });
     });
   };
   return check(normalized, GLOBAL_OUTBOUND_HARD_RE) || check(stripped, GLOBAL_MEDIA_RESTRICTED_RE);
@@ -467,6 +616,70 @@ export function assessCandidateReviewIntent(text: string): CandidateReviewIntent
   return { restricted: false, visualAllowed, transcriptAllowed };
 }
 
+function hasStandaloneUnambiguousViewClause(cleaned: string, format: "video" | "subtitles"): boolean {
+  const clauses = cleaned.split(/[。！？!?\n；;，,]+/u).map(c => c.trim()).filter(Boolean);
+  return clauses.some(clause => {
+    if (AMBIGUOUS_TIME_EXPR.test(clause)) return false;
+    if (/(?:只|仅)(?:看|读|查|允许|准许)/u.test(clause)) return false;
+    if (format === "subtitles") {
+      return /(?:(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:查看|看(?:一下|下|看)?|读取|读出)|请?查看|请看(?:一下|下|看)?|读取|读出|看一下|看下|看看|核对|核查|检查|读一下|校对|帮(?:我)?看)[^。！？!?\n，,；;]{0,18}字幕/u.test(clause)
+        || MODEL_MEDIA_ALLOW_TRANSCRIPT_RE.test(clause)
+        || /\b(?:read|check|inspect|review|verify)\b[^.!?\n,;]{0,20}\b(?:subtitles?|captions?)\b/iu.test(clause);
+    }
+    return MODEL_MEDIA_ALLOW_VIDEO_RE.test(clause)
+      || ZH_VIEW_VIDEO_RE.test(clause)
+      || EN_VIEW_VIDEO_RE.test(clause);
+  });
+}
+
+function stripNonViewParenDurations(text: string): string {
+  return text
+    .split(/([。！？!?\n；;，,]+)/u)
+    .map(part => {
+      const trimmed = part.trim();
+      if (!trimmed || /^[。！？!?\n；;，,]+$/u.test(trimmed)) return part;
+      if (PAREN_VIEW_CLAUSE_RE.test(trimmed)) return part;
+      return part
+        .replace(AUDIO_PAREN_DURATION_RE, (match, subject: string, offset: number, full: string) => {
+          const after = full.slice(offset + match.length, offset + match.length + 12);
+          if (PAREN_POINT_AFTER_RE.test(after)) return match;
+          return subject;
+        })
+        .replace(EXPLICIT_PAREN_DURATION_META_RE, (match, offset: number, full: string) => {
+          const after = full.slice(offset + match.length, offset + match.length + 12);
+          if (PAREN_POINT_AFTER_RE.test(after)) return match;
+          return " ";
+        });
+    })
+    .join("");
+}
+
+function stripNonViewEditDurations(cleaned: string, format: "video" | "subtitles"): string {
+  if (!hasStandaloneUnambiguousViewClause(cleaned, format)) return cleaned;
+  return cleaned
+    .split(/([。！？!?\n；;，,]+)/u)
+    .map(part => {
+      const trimmed = part.trim();
+      if (!trimmed || /^[。！？!?\n；;，,]+$/u.test(trimmed)) return part;
+      if (EDIT_PLACEMENT_FORBIDDEN_RE.test(trimmed)) return part;
+      return part
+        .replace(
+          EDIT_RETIME_SOURCE_DURATION_RE,
+          (match, lead: string, desc: string, verb: string, offset: number, full: string) => {
+            if (NON_DURATION_BEFORE.test(lead) || WORK_DESC_FORBIDDEN_RE.test(lead.slice(1)) || WORK_DESC_FORBIDDEN_RE.test(desc)) {
+              return match;
+            }
+            const afterVerb = full.slice(offset + match.length);
+            if (!desc.trim() && !EDIT_RETIME_TARGET_FOLLOWS_RE.test(afterVerb)) return match;
+            return `${lead} ${desc}${verb}`;
+          },
+        )
+        .replace(EDIT_RETIME_TARGET_DURATION_RE, "$1 ")
+        .replace(EDIT_PLACEMENT_RELATIVE_TIME_RE, "$1 ");
+    })
+    .join("");
+}
+
 /**
  * 评估本轮用户消息对视频帧/字幕读取的授权、精确时刻或时间区间、对照上下文、版本号及只看/先确认/返修边界。
  * - 先剥离引文与他人转述，防止引文/转述误触发查看或修改；
@@ -521,11 +734,16 @@ export function assessMediaReadIntent(text: string, format: "video" | "subtitles
       if (WORK_DESC_FORBIDDEN_RE.test(desc)) return match;
       return `${lead}${tail}`;
     })
+    .replace(BASELINE_VERSION_DURATION_RE, (match, lead: string, tail: string, desc: string) => {
+      if (WORK_DESC_FORBIDDEN_RE.test(desc)) return match;
+      return `${lead}${tail}`;
+    })
     .replace(MEDIA_DURATION_PREFIX, (match, mediaNoun: string, offset: number, full: string) => {
       const before = full.slice(Math.max(0, offset - 12), offset);
       if (NON_DURATION_BEFORE.test(before)) return match;
       return ` ${mediaNoun}`;
     });
+  cleaned = stripNonViewParenDurations(cleaned);
 
   // 1) 先提取明确的时间码/数值区间，并将合法区间替换为 __RANGE__；倒序或空跨度区间记为歧义。
   const rawRanges: TimeRangeMs[] = [];
@@ -572,6 +790,10 @@ export function assessMediaReadIntent(text: string, format: "video" | "subtitles
       return " __RANGE__ ";
     },
   );
+
+  // 1b) 仅在已存在独立无歧义查看授权分句时，对非查看改片/成片编排分句（如“把带入的90秒导览改成约1分钟”“前4秒用新开场”）做时长消歧；
+  //     含“只看/先看/只允许读/看看”等限定或查看词的分句绝不剥离，继续由时码提取或 AMBIGUOUS_TIME_EXPR 保守拦截。
+  cleaned = stripNonViewEditDurations(cleaned, format);
 
   // 2) 检查剩余文本中是否存在无法精确界定的模糊/畸形时间表达。
   const ambiguousRemaining = AMBIGUOUS_TIME_EXPR.test(cleaned);

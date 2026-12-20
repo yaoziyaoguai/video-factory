@@ -2337,6 +2337,332 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
         self.assertTrue(r_ok_free_sibling["do_action"])
         self.assertEqual(harness.action_log, [("click", "720p 原始尺寸")])
 
+    def test_more_hover_download_1080p_submenu_coordinate_and_index_drift_and_hd_budget_preserved(self) -> None:
+        """Verify More -> hover Download -> 1080p cascading submenu with popup coordinate shift and live AT-SPI index drift."""
+        editor_path = "flow.google.com/project/proj-sub-1/edit/asset-sub-1"
+        editor_url = f"https://{editor_path}"
+        orig_label = "720p 原始尺寸"
+        hd_label = "1080p 已高清重塑 · 消耗 5 个点数"
+        four_k_label = "4K 已高清重塑 · 消耗 75 个点数"
+
+        # 1) 真实编译的 _ATSPI_HELPER_SCRIPT：弹出菜单导致 1080p 控件 live index 漂移时，只要 live 预算/时长/余额/名称全校验通过即点现场节点；4K/超预算仍拒点
+        harness = _FakeAtspiHarness(
+            address_url=editor_url,
+            duration_str="00:15:00",
+            balance_text="24,135 个 Google Flow 点数",
+            menu_items=[],
+        )
+        orig_acc = harness._make_node("menu item", orig_label, text=orig_label, states=["enabled", "focusable", "sensitive", "showing", "visible"])
+        hd_acc = harness._make_node("menu item", hd_label, text=hd_label, states=["enabled", "expandable", "focusable", "sensitive", "showing", "visible"])
+        four_k_acc = harness._make_node("menu item", four_k_label, text=four_k_label, states=["enabled", "expandable", "focusable", "sensitive", "showing", "visible"])
+        harness.menu_node._children = [orig_acc, hd_acc, four_k_acc]
+        rc, snap0 = harness.run("snapshot")
+        self.assertEqual(rc, 0)
+        stale_hd_idx = str(next(c["index"] for c in snap0["controls"] if c.get("name") == hd_label))
+
+        # 在菜单前插入两个新项使 1080p live index 后移 +2
+        extra_a = harness._make_node("menu item", "下载", text="下载", states=["enabled", "expandable", "showing", "visible"])
+        extra_b = harness._make_node("menu item", "添加到收藏", text="添加到收藏", states=["enabled", "showing", "visible"])
+        harness.menu_node._children = [extra_a, extra_b, orig_acc, hd_acc, four_k_acc]
+        full_policy = json.dumps(
+            {
+                "hd_max_credits": 5,
+                "model_id": "omni-flash-1.2",
+                "duration_seconds": 15,
+                "available_balance": 24135,
+                "download_option": "1080p_credits",
+                "expected_credits": 5,
+            },
+            separators=(",", ":"),
+        )
+        harness.action_log.clear()
+        _, res_drift_ok = harness.run("act", stale_hd_idx, "click", "menu item", hd_label, editor_path, "15", full_policy)
+        self.assertTrue(res_drift_ok["do_action"])
+        self.assertEqual(harness.action_log, [("click", hd_label)])
+
+        # 4K 即使带 stale/live 任意 index 也绝不点击
+        harness.action_log.clear()
+        _, res_4k_rej = harness.run("act", stale_hd_idx, "click", "menu item", four_k_label, editor_path, "15", full_policy)
+        self.assertFalse(res_4k_rej["do_action"])
+        self.assertEqual(harness.action_log, [])
+
+        # 2) 详情页无直接“下载媒体内容”按钮，走 更多 -> 悬停下载（首次弹出坐标偏移后自动按新 live bbox 再悬停一次）-> 1080p 子菜单
+        prompt = "Coastal sunrise timelapse over calm pier."
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        meta = {
+            "project_id": "proj-sub-1",
+            "verified_asset_id": "asset-sub-1",
+            "verified_tile_id": "clip-sub-1",
+            "duration_seconds": 15,
+            "hd_max_credits": 5,
+            "submitted": True,
+            "task_id": bound,
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": [],
+        }
+        req = UiQueryRequest(
+            attempt_id="att-sub-more-hover",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=bound,
+            output_dir=self.driver._media_root / "att-sub-more-hover" / "raw",
+            meta={},
+            prompt=prompt,
+        )
+        base_detail = {
+            "address_url": editor_url,
+            "window_bbox": [0, 0, 1280, 900],
+            "doc_bbox": [0, 80, 1280, 820],
+            "texts": ["24,135 个 Google Flow 点数"],
+            "history_texts": [prompt],
+            "video_duration_seconds": 15,
+            "cards": [],
+        }
+        more_btn = {
+            "index": 1,
+            "role": "button",
+            "name": "更多",
+            "text": "",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "bbox": [1120, 130, 36, 36],
+            "states": ["enabled", "sensitive", "showing", "visible"],
+        }
+        snap_closed = {**base_detail, "controls": [more_btn]}
+        dl_menu_v1 = {
+            "index": 5,
+            "role": "menu item",
+            "name": "下载",
+            "text": "下载",
+            "description": "",
+            "in_grid": False,
+            "in_menu": True,
+            "bbox": [880, 320, 120, 36],
+            "states": ["enabled", "expandable", "sensitive", "showing", "visible"],
+        }
+        dl_menu_v2_shifted = {**dl_menu_v1, "index": 7, "bbox": [840, 290, 120, 36]}
+        snap_menu_v1 = {**base_detail, "controls": [more_btn, dl_menu_v1]}
+        snap_menu_v2_shifted = {**base_detail, "controls": [more_btn, dl_menu_v2_shifted]}
+        snap_submenu_ready = {
+            **base_detail,
+            "controls": [
+                more_btn,
+                dl_menu_v2_shifted,
+                _menu_item(orig_label, index=10),
+                _menu_item(hd_label, index=11),
+                _menu_item(four_k_label, index=12),
+            ],
+        }
+        hovers: list[tuple[int, int]] = []
+        clicked: list[dict[str, Any]] = []
+        with (
+            mock.patch.object(self.driver, "_click_control", side_effect=lambda c, **kw: clicked.append(dict(c))),
+            mock.patch.object(self.driver, "_move_mouse", side_effect=lambda x, y, **kw: hovers.append((x, y))),
+            mock.patch.object(self.driver, "_snapshot", side_effect=[snap_menu_v1, snap_menu_v2_shifted, snap_submenu_ready]),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            choice, _ = self.driver._renamed_video_download(req, snap_closed, dict(meta), bound)
+        self.assertIsNotNone(choice)
+        self.assertEqual(choice["name"], hd_label)
+        self.assertEqual(choice["download_option"], "1080p_credits")
+        self.assertEqual(choice["download_expected_credits"], 5)
+        self.assertEqual([c["name"] for c in clicked], ["更多"])
+        self.assertEqual(clicked[0].get("verified_editor"), editor_path)
+        # 第一次悬停旧坐标 (940, 338) 后子菜单未展开且坐标偏移 -> 按新 live bbox 再悬停 (900, 308) 一次成功
+        self.assertEqual(hovers, [(940, 338), (900, 308)])
+
+        # 反例：多个“更多”按钮存在歧义，或“下载”菜单项在视口外 -> 零误点/零悬停并返回 None
+        dup_more_snap = {**base_detail, "controls": [more_btn, {**more_btn, "index": 2}]}
+        with (
+            mock.patch.object(self.driver, "_click_control") as click_dup,
+            mock.patch.object(self.driver, "_move_mouse") as hover_dup,
+        ):
+            c_dup, _ = self.driver._renamed_video_download(req, dup_more_snap, dict(meta), bound)
+        self.assertIsNone(c_dup)
+        click_dup.assert_not_called()
+        hover_dup.assert_not_called()
+
+        oob_dl_snap = {**base_detail, "controls": [more_btn, {**dl_menu_v1, "bbox": [880, 1200, 120, 36]}]}
+        with (
+            mock.patch.object(self.driver, "_click_control"),
+            mock.patch.object(self.driver, "_move_mouse") as hover_oob,
+            mock.patch.object(self.driver, "_snapshot", return_value=oob_dl_snap),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            c_oob, _ = self.driver._renamed_video_download(req, snap_closed, dict(meta), bound)
+        self.assertIsNone(c_oob)
+        hover_oob.assert_not_called()
+
+    def test_pending_hd_menu_wait_survives_slow_snapshots_and_default_download_timeout_is_90s(self) -> None:
+        """Verify default video download timeout is 90s and pending_hd retry window survives real 3.9~7s snapshots."""
+        default_driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "default-state",
+            media_root=self.root / "default-media",
+            home_override=str(self.root),
+        )
+        self.assertEqual(default_driver._download_timeout_s, 90.0)
+        self.assertEqual(default_driver._hd_reload_wait_s, 180.0)
+        self.assertEqual(default_driver._hd_fallback_wait_s, 300.0)
+
+        prompt = "Slow snapshot HD menu readiness check."
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        editor_path = "flow.google.com/project/proj-slow-hd/edit/asset-slow-hd"
+        meta = {
+            "project_id": "proj-slow-hd",
+            "verified_asset_id": "asset-slow-hd",
+            "verified_tile_id": "clip-slow-hd",
+            "duration_seconds": 15,
+            "hd_max_credits": 5,
+            "submitted": True,
+            "task_id": bound,
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": [],
+        }
+        req = UiQueryRequest(
+            attempt_id="att-slow-hd-menu",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=bound,
+            output_dir=default_driver._media_root / "att-slow-hd-menu" / "raw",
+            meta={},
+            prompt=prompt,
+        )
+        orig = _menu_item("720p 原始尺寸", index=1)
+        hd_disabled = {**_menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=2), "states": ["showing", "visible"]}
+        hd_ready = _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=2)
+        base = {
+            "address_url": f"https://{editor_path}",
+            "texts": ["24,000 个 Google Flow 点数"],
+            "history_texts": [prompt],
+            "video_duration_seconds": 15,
+        }
+        waiting = {**base, "controls": [orig, hd_disabled]}
+        ready = {**base, "controls": [orig, hd_ready]}
+
+        clock = {"t": 0.0}
+        seen_timeouts: list[float] = []
+
+        def slow_snapshot(*, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            assert timeout_s is not None
+            seen_timeouts.append(timeout_s)
+            if timeout_s < 5.0:
+                raise UiDriverError("BROWSER_UNAVAILABLE", state="unknown")
+            clock["t"] += 5.0
+            return waiting if len(seen_timeouts) == 1 else ready
+
+        with (
+            mock.patch.object(default_driver, "_snapshot", side_effect=slow_snapshot),
+            mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock["t"]),
+            mock.patch.object(ui.time, "sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)),
+        ):
+            choice, _ = default_driver._renamed_video_download(req, waiting, dict(meta), bound)
+
+        self.assertIsNotNone(choice)
+        self.assertEqual(choice["download_option"], "1080p_credits")
+        self.assertEqual(len(seen_timeouts), 2)
+        self.assertTrue(all(7.0 <= ts <= ui.FLOW_VIDEO_HD_MENU_WAIT_S for ts in seen_timeouts))
+
+    def test_dynamic_title_card_waits_for_editable_title_hydration_and_refreshes_hover_bbox(self) -> None:
+        """Dynamic title detail wait must survive >8s slow snapshots while 可编辑文本 hydrates and refresh card bbox after hover clear."""
+        prompt = "Dynamic card title hydration and hover bbox refresh test."
+        bound = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        title = "Studio glass atrium dolly shot"
+        project_id = "proj-dyn-title"
+        card_v1 = {
+            "card_id": "tile-" + hashlib.sha256(title.encode()).hexdigest()[:16] + "-1",
+            "name": title,
+            "is_grid_tile": True,
+            "video_thumbnail": True,
+            "bbox": [40, 120, 300, 180],
+            "texts": [title],
+        }
+        card_v2_shifted = {**card_v1, "bbox": [40, 148, 300, 180]}
+        # 首次快照中心 (190, 210) 被 grid 内 hover 浮层遮挡
+        hover_overlay = {"index": 0, "role": "button", "name": "操作浮层", "in_grid": True, "bbox": [120, 160, 140, 100], "states": ["enabled"]}
+        grid_covered = {
+            "address_url": f"https://flow.google.com/project/{project_id}",
+            "window_bbox": [0, 0, 1280, 900],
+            "doc_bbox": [0, 80, 1280, 820],
+            "texts": ["20,000 个 Google Flow 点数"],
+            "controls": [hover_overlay],
+            "cards": [card_v1],
+        }
+        grid_clear_shifted = {
+            **grid_covered,
+            "controls": [],
+            "cards": [card_v2_shifted],
+        }
+        detail_hydrating = {
+            "address_url": f"https://flow.google.com/project/{project_id}/edit/asset-dyn-1",
+            "texts": ["20,000 个 Google Flow 点数"],
+            "history_texts": [prompt],
+            "video_duration_seconds": 15,
+            "doc_busy": False,
+            "controls": [
+                {"index": 0, "role": "entry", "name": "可编辑文本", "text": "", "in_grid": False, "in_menu": False, "states": ["enabled", "editable"]},
+            ],
+            "cards": [],
+        }
+        orig = _menu_item("720p 原始尺寸", index=1)
+        detail_hydrated = {
+            **detail_hydrating,
+            "controls": [
+                {"index": 0, "role": "entry", "name": "可编辑文本", "text": title, "in_grid": False, "in_menu": False, "states": ["enabled", "editable"]},
+                orig,
+            ],
+        }
+        meta = {
+            "project_id": project_id,
+            "duration_seconds": 15,
+            "submitted": True,
+            "task_id": bound,
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": [],
+        }
+        req = UiQueryRequest(
+            attempt_id="att-dyn-title",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15},
+            task_id=bound,
+            output_dir=self.driver._media_root / "att-dyn-title" / "raw",
+            meta={},
+            prompt=prompt,
+        )
+        clock = {"t": 0.0}
+        snaps = [grid_clear_shifted, detail_hydrating, detail_hydrated]
+        snap_idx = {"i": 0}
+        clicked_boxes: list[list[int]] = []
+
+        def fake_snap(*, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
+            clock["t"] += 5.0
+            i = min(snap_idx["i"], len(snaps) - 1)
+            snap_idx["i"] += 1
+            return snaps[i]
+
+        with (
+            mock.patch.object(self.driver, "_move_mouse", return_value=None),
+            mock.patch.object(self.driver, "_click_bbox", side_effect=lambda b, **kw: clicked_boxes.append(list(b))),
+            mock.patch.object(self.driver, "_snapshot", side_effect=fake_snap),
+            mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock["t"]),
+            mock.patch.object(ui.time, "sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)),
+        ):
+            choice, _ = self.driver._renamed_video_download(req, grid_covered, dict(meta), bound)
+
+        self.assertIsNotNone(choice)
+        self.assertEqual(choice["download_option"], "720p_original")
+        # 悬停浮层退去后必须使用刷新后的新卡坐标 [40, 148, 300, 180] 而非旧坐标 [40, 120, 300, 180]
+        self.assertEqual(clicked_boxes, [[40, 148, 300, 180]])
+
 
 if __name__ == "__main__":
     unittest.main()

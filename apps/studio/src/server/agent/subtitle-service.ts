@@ -301,6 +301,102 @@ export function verifyApprovedSubtitlesForRenderWaitUnlock(
   return { ok: true };
 }
 
+export type WorkSourceSubtitleStatus =
+  | {
+      status: "approved";
+      trackRef: RevisionRef;
+      revisionNumber: number;
+      cueCount: number;
+      cues: SubtitleTrack["cues"];
+      words: SpeechBoundary[];
+      manualEdited: boolean;
+    }
+  | {
+      status: "draft_pending_approval";
+      trackRef: RevisionRef;
+      revisionNumber: number;
+      cueCount: number;
+      cues: SubtitleTrack["cues"];
+      manualEdited: boolean;
+    }
+  | { status: "none" };
+
+/**
+ * 仅在当前用户、当前会话、当前作品内只读查找绑定到指定音源 blob 的字幕审阅项状态：
+ * - 优先返回已认可的最新头版（经 resolvedSubtitle 核实真实认可行，绝不改动已校对轨）；
+ * - 若无已认可版但存在待审草稿（含用户手改稿），如实标明 draft_pending_approval；
+ * - 绝不跨作品/跨会话猜测或绕过审阅门。
+ */
+export function findWorkSubtitleStatusForSourceBlob(
+  db: AgentDatabase,
+  scope: Scope,
+  workId: string,
+  sourceBlobId: string,
+): WorkSourceSubtitleStatus {
+  const work = getWorkRow(db, scope.ownerId, workId);
+  if (!work || work.conversation_id !== scope.conversationId) return { status: "none" };
+  const state = parseCreationState(work);
+
+  let pendingDraft: Extract<WorkSourceSubtitleStatus, { status: "draft_pending_approval" }> | null = null;
+  for (const group of state.groups) {
+    for (const item of group.items) {
+      if (item.role !== "subtitle") continue;
+      // 1) 优先核对当前草稿与认可一致的已认可字幕项
+      if (
+        item.approved?.kind === "artifact_revision"
+        && item.draft?.kind === "artifact_revision"
+        && sameContentSource(item.approved, item.draft)
+      ) {
+        const ref: RevisionRef = { artifactId: item.approved.artifactId, revisionId: item.approved.revisionId };
+        try {
+          const resolved = resolvedSubtitle(db, scope, workId, { track: ref, mode: "burn_in" });
+          if (resolved.sourceBlob === sourceBlobId && resolved.artifact.head_revision_id === ref.revisionId) {
+            const rev = getRevisionRow(db, ref.artifactId, ref.revisionId)!;
+            const mediaContent = subtitleMedia(db, scope, resolved.track.source).content;
+            const words = resolved.track.words?.length
+              ? resolved.track.words
+              : (mediaContent.dub?.boundaries ?? []);
+            return {
+              status: "approved",
+              trackRef: ref,
+              revisionNumber: rev.revision_number,
+              cueCount: resolved.track.cues.length,
+              cues: resolved.track.cues,
+              words,
+              manualEdited: isManualSubtitleRevision(db, rev),
+            };
+          }
+        } catch (error) {
+          if (!(error instanceof AgentError)) throw error;
+        }
+      }
+      // 2) 记录同音源未认可草稿（保留人工手改标记）
+      if (!pendingDraft && item.draft?.kind === "artifact_revision") {
+        const ref: RevisionRef = { artifactId: item.draft.artifactId, revisionId: item.draft.revisionId };
+        try {
+          const { artifact, row, content } = scopedRevision(db, scope, ref);
+          if (artifact.work_id === workId && content.format === "subtitles") {
+            const media = subtitleMedia(db, scope, content.source);
+            if (media.content.blobId === sourceBlobId) {
+              pendingDraft = {
+                status: "draft_pending_approval",
+                trackRef: ref,
+                revisionNumber: row.revision_number,
+                cueCount: content.cues.length,
+                cues: content.cues,
+                manualEdited: isManualSubtitleRevision(db, row),
+              };
+            }
+          }
+        } catch (error) {
+          if (!(error instanceof AgentError)) throw error;
+        }
+      }
+    }
+  }
+  return pendingDraft ?? { status: "none" };
+}
+
 export function renderedCues(
   db: AgentDatabase,
   scope: Scope,
@@ -312,8 +408,13 @@ export function renderedCues(
     throw new AgentError("NOT_FOUND", "这版成片没有字幕轨。");
   const { track, otherTracks = [] } = parameters.subtitles;
   const tracks = [track, ...otherTracks].map(ref => resolvedSubtitle(db, scope, workId, { track: ref, mode: parameters.subtitles!.mode }));
-  const cues = tracks.flatMap(({ track, sourceBlob }, i) => projectCues(track.cues, sourceBlob, parameters, slots, track.words)
-    .map(cue => ({ ...cue, id: `${i}-${cue.id}` }))).sort((a, b) => a.startMs - b.startMs);
+  const cues = tracks.flatMap(({ track, sourceBlob }, i) => {
+    const words = track.words?.length
+      ? track.words
+      : (subtitleMedia(db, scope, track.source).content.dub?.boundaries ?? []);
+    return projectCues(track.cues, sourceBlob, parameters, slots, words)
+      .map(cue => ({ ...cue, id: `${i}-${cue.id}` }));
+  }).sort((a, b) => a.startMs - b.startMs);
   validateCues(cues, parameters.segments.reduce((sum, s) => sum + s.durationMs, 0));
   return { style: tracks[0]!.track.stylePreset, layout: parameters.subtitles.layout, cues };
 }

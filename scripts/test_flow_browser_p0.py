@@ -3851,9 +3851,10 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 query = UiQueryRequest(attempt, channel, req.unit, model, params, None, self.root, {})
                 state = ["enabled", "sensitive"]
                 generate = {"index": 0, "role": "button", "name": "Generate 8 credits", "states": state}
-                before = {"texts": [], "controls": [generate], "cards": [], "address_url": self.driver._urls[channel]}
+                prompt_entry = {"index": 2, "role": "entry", "name": "Prompt", "text": req.prompt, "states": ["enabled", "editable", "sensitive"]}
+                before = {"texts": [], "controls": [generate, prompt_entry], "cards": [], "address_url": self.driver._urls[channel]}
                 download = {**generate, "index": 1, "name": name, "text": text, "description": desc}
-                page = {**before, "controls": [generate, download],
+                page = {**before, "controls": [generate, download, prompt_entry],
                         "cards": [{"card_id": "vid-order", "control_indices": [1], "texts": ["Ready", *notices]}]}
                 media = self.root / f"{attempt}.{fmt}"
                 media.touch()
@@ -4065,7 +4066,8 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         from scripts.flow_browser_contract import UiDriverError, UiSubmitRequest
 
         button = {"index": 0, "role": "button", "name": "Create 8 credits", "states": []}
-        priced = {"texts": ["Model: Lyria 3 Pro", "Balance: 50 credits"], "controls": [button], "cards": []}
+        prompt_entry = {"index": 1, "role": "entry", "name": "Sound description", "text": "Quiet guitar", "states": ["enabled", "editable", "sensitive"]}
+        priced = {"texts": ["Model: Lyria 3 Pro", "Balance: 50 credits"], "controls": [button, prompt_entry], "cards": []}
         req = UiSubmitRequest(
             attempt_id="changed-button", channel="flow_music", model_id="flow-lyria", prompt="Quiet guitar",
             parameters={"format": "wav"}, output_count=1, quote_id="q-music", max_credits=8,
@@ -4082,7 +4084,7 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 self.subTest(fields=fields),
                 mock.patch.object(self.driver, "_navigate_to_channel", return_value=priced),
                 mock.patch.object(self.driver, "_enter_prompt", return_value=priced),
-                mock.patch.object(self.driver, "_snapshot", return_value={**priced, "controls": [enabled]}),
+                mock.patch.object(self.driver, "_snapshot", return_value={**priced, "controls": [enabled, prompt_entry]}),
                 mock.patch.object(self.driver, "_click_control") as click,
             ):
                 with self.assertRaises(UiDriverError) as error:
@@ -4097,7 +4099,9 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
 
         button = {"index": 0, "role": "button", "name": "Create 8 credits", "states": ["enabled", "sensitive"],
                   "bbox": [10, 10, 80, 30]}
-        before = {"texts": ["Model: Lyria 3 Pro", "Balance: 50 credits"], "controls": [button], "cards": []}
+        prompt_entry = {"index": 1, "role": "entry", "name": "Sound description", "text": "Quiet guitar",
+                        "states": ["enabled", "editable", "sensitive"]}
+        before = {"texts": ["Model: Lyria 3 Pro", "Balance: 50 credits"], "controls": [button, prompt_entry], "cards": []}
         pending_card = {"card_id": "new-track", "texts": ["Generating"], "control_indices": []}
         after = {**before, "cards": [pending_card]}
         service = api.FlowBrowserApiService(
@@ -4203,9 +4207,10 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
                 choice, _ = self.driver._renamed_video_download(req, waiting, meta, bound)
                 self.assertEqual(choice and choice["name"], expected and expected["name"])
                 self.assertEqual(read.call_count, 1)
-                self.assertLessEqual(read.call_args.kwargs["timeout_s"], 2.5)
+                self.assertLessEqual(read.call_args.kwargs["timeout_s"], ui.FLOW_VIDEO_HD_MENU_WAIT_S)
+                self.assertGreaterEqual(read.call_args.kwargs["timeout_s"], 7.0)
                 click.assert_not_called()
-        with (mock.patch.object(ui.time, "monotonic", side_effect=[0, 0, 3]), mock.patch.object(ui.time, "sleep"),
+        with (mock.patch.object(ui.time, "monotonic", side_effect=[0, 0, ui.FLOW_VIDEO_HD_MENU_WAIT_S + 1]), mock.patch.object(ui.time, "sleep"),
               mock.patch.object(self.driver, "_snapshot") as read):
             choice, _ = self.driver._renamed_video_download(req, waiting, meta, bound)
             self.assertIsNone(choice)
@@ -4542,11 +4547,12 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         # 1) 非 popover submit 缺失内联余额时回退账号面板读取 observed_balance_before
         acct_btn = {"index": 0, "role": "button", "name": "账号详情", "text": "", "states": ["enabled", "sensitive"]}
         gen_btn = {"index": 1, "role": "button", "name": "Create 8 credits", "text": "", "states": ["enabled", "sensitive"]}
+        prompt_entry = {"index": 2, "role": "entry", "name": "Sound description", "text": "Warm piano", "states": ["enabled", "editable", "sensitive"]}
         snap_no_bal = {
             "address_url": self.driver._urls["flow_music"],
             "has_document": True,
             "texts": ["Model: Lyria 3 Pro"],
-            "controls": [acct_btn, gen_btn],
+            "controls": [acct_btn, gen_btn, prompt_entry],
             "cards": [],
         }
         req_sub = UiSubmitRequest(
@@ -4703,11 +4709,12 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         from scripts.flow_browser_contract import UiQueryRequest, UiSubmitRequest
 
         gen_btn = {"index": 0, "role": "button", "name": "Generate 24 credits", "text": "", "states": ["enabled", "sensitive"]}
+        prompt_entry = {"index": 1, "role": "entry", "name": "请描述视频内容", "text": "Desert sunrise", "states": ["enabled", "editable", "sensitive"]}
         home_snap = {
             "address_url": "https://flow.google.com/",
             "has_document": True,
             "texts": ["Model: Omni 1.2 Flash", "Balance: 1000"],
-            "controls": [gen_btn],
+            "controls": [gen_btn, prompt_entry],
             "cards": [],
         }
         expected_tile = "tile-" + hashlib.sha256(b"Desert sunrise").hexdigest()[:16] + "-1"
@@ -4777,13 +4784,15 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         for channel, suffix in (("flow_video", "1"), ("flow_video", "12"), ("flow_video", "2"), ("flow_music", "1")):
             video = channel == "flow_video"
             button = {"index": 0, "role": "button", "name": "Generate 8 credits", "states": ["enabled", "sensitive"]}
+            req_prompt = "Desert\nsunrise" if suffix == "2" else prompt
+            prompt_entry = {"index": 1, "role": "entry", "name": "Prompt", "text": req_prompt, "states": ["enabled", "editable", "sensitive"]}
             old = {"card_id": prefix + suffix, "name": prompt, "is_grid_tile": True, "video_thumbnail": True}
             page = {"address_url": "flow.google.com/project/pier" if video else self.driver._urls[channel],
-                    "controls": [button], "texts": [], "cards": [old]}
+                    "controls": [button, prompt_entry], "texts": [], "cards": [old]}
             start = {**page, "cards": []} if suffix == "12" else page
             new = {"card_id": "track-new", "texts": ["Generating"], "control_indices": []}
             req = UiSubmitRequest("same-" + channel + suffix, channel, "omni-flash-1.2" if video else "flow-lyria",
-                                  "Desert\nsunrise" if suffix == "2" else prompt,
+                                  req_prompt,
                                   {"durationSeconds": 15} if video else {"format": "wav"}, 1, "q", 8,
                                   f"{channel}_credits", (), self.root)
             with (self.subTest(channel=channel, suffix=suffix),
@@ -4822,7 +4831,8 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
         prefix = "This same opening sentence is longer than the stored snippet. "
         old, current = tile(prefix + "Shot one"), tile(prefix + "Shot two")
         generate = {"index": 0, "role": "button", "name": "Generate 60 credits", "states": ["enabled", "sensitive"]}
-        project = {"address_url": "flow.google.com/project/desert", "controls": [generate], "cards": [],
+        prompt_entry = {"index": 1, "role": "entry", "name": "请描述视频内容", "text": current["name"], "states": ["enabled", "editable", "sensitive"]}
+        project = {"address_url": "flow.google.com/project/desert", "controls": [generate, prompt_entry], "cards": [],
                    "texts": ["Model: Omni 1.2 Flash", "15s", "Balance: 1000"]}
         req = UiSubmitRequest(
             attempt_id="att-late", channel="flow_video", model_id="omni-flash-1.2", prompt=current["name"],

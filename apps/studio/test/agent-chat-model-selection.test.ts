@@ -760,3 +760,66 @@ test("泛指换供应商按真实 HTTP 服务域区分：同 host 多连接不�
   assert.equal((await f.send("切换到中转站")).state, "completed");
   assert.equal((await f.send("继续")).model_id, relayModel.modelId);
 });
+
+test("④b 媒体渠道与积分表达不误触多文本模型切换，真实换模与组合指令均按预期生效", async t => {
+  const neon = text("neon", "gemini-4-neon", "Gemini 4 Neon");
+  const f = fixture(t);
+  // Google 连接下同时启用两个文本模型（复现线上多文本模型误报现场）。
+  f.save(google([carbon, neon]));
+
+  // 1) 媒体渠道名、品牌+媒体产品名、会员积分补原片：一律交原聊天模型，绝不触发“该供应商下匹配到多个文本模型”。
+  for (const mediaPrompt of [
+    "请用 Google Flow 会员积分补一个独立的开场口播原片",
+    "切换到 Google Flow，帮我补一个独立的开场口播原片",
+    "把渠道换成 Google Flow，补一个原片",
+    "用 Google Flow Music 做一段背景音乐",
+    "用 Google Veo 3 生成 15 秒开场视频",
+    "用 Google Colab LTX-2.5 生成 5 秒镜头",
+    "请用 Google 会员积分补一个独立的开场口播原片",
+    "用 OpenAI Sora 2 生成开场镜头",
+    "用 OpenAI 生成一张封面图",
+    "用 Luna 帮我做一个视频",
+  ]) {
+    const row = await f.send(mediaPrompt);
+    assert.equal(row.model_id, sol.modelId, `媒体渠道指令不得触发文本换模: ${mediaPrompt}`);
+    assert.equal(row.text, mediaPrompt);
+  }
+
+  // 2) 真实点名多型号供应商仍如实给出歧义选项；点名具体型号正常切换。
+  await assert.rejects(f.send("切换到 Google"), err => {
+    assert.equal((err as { code?: string }).code, "INVALID_INPUT");
+    assert.match((err as Error).message, /gemini-4-carbon/);
+    assert.match((err as Error).message, /gemini-4-neon/);
+    return true;
+  });
+  assert.equal((await f.send("切换到 gemini-4-neon")).state, "completed");
+  assert.equal((await f.send("继续")).model_id, neon.modelId);
+
+  // 3) 组合指令（明确换聊天模型 + 后续媒体创作/Flow 任务）：准确切换聊天模型并携完整任务入队。
+  const comboConv = f.create();
+  const comboFlow = await f.send("切换到 gemini-4-carbon，请用 Google Flow 会员积分补一个独立的开场口播原片", comboConv);
+  assert.equal(comboFlow.model_id, carbon.modelId);
+  assert.equal(comboFlow.text, "切换到 gemini-4-carbon，请用 Google Flow 会员积分补一个独立的开场口播原片");
+  assert.equal((await f.send("继续", comboConv)).model_id, carbon.modelId);
+
+  const comboVideo = await f.send("切换到 gemini-4-neon，帮我生成一条15秒开场视频", comboConv);
+  assert.equal(comboVideo.model_id, neon.modelId);
+  const comboSpeech = await f.send("换成 Carbon，帮我做一条配音并生成字幕", comboConv);
+  assert.equal(comboSpeech.model_id, carbon.modelId);
+  const comboOnceEdit = await f.send(
+    "这次用 gemini-4-neon 处理改片。现在直接剪辑、混音、渲染并交付 60 秒版 MP4。以前面最后一版 90 秒的导览为基线，旧版保留。附件是已听过、确认使用的新版完整配音（59.856秒）和同一人物的全新开场 Flow 原片。你可以查看本项目所需的原片画面、台词和字幕。前4秒用新开场挥手口播，再切展厅。请直接执行到成片，不用再发文字方案。",
+    comboConv,
+  );
+  assert.equal(comboOnceEdit.model_id, neon.modelId);
+  assert.equal((await f.send("继续", comboConv)).model_id, carbon.modelId);
+  const comboExplicit = await f.send("把文本模型切到 gemini-4-neon，生成一张封面图", comboConv);
+  assert.equal(comboExplicit.model_id, neon.modelId);
+
+  // 4) 单文本模型供应商 + 组合媒体任务：准确按供应商唯一文本模型执行。
+  f.save(google([carbon]));
+  await f.send("恢复默认", comboConv);
+  assert.equal((await f.send("继续", comboConv)).model_id, sol.modelId);
+  const comboProvider = await f.send("切换到 Google，请用 Google Flow 会员积分补一个独立的开场口播原片", comboConv);
+  assert.equal(comboProvider.model_id, carbon.modelId);
+  assert.equal((await f.send("继续", comboConv)).model_id, carbon.modelId);
+});

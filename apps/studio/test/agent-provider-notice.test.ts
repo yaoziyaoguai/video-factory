@@ -6,11 +6,21 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { AgentService, type AgentServiceOptions } from "../src/server/agent/agent-service.js";
 import { createAgentRuntime } from "../src/server/agent/assembly.js";
-import { isSafeRecommendedModelId, recommendCrossProviderTextModel } from "../src/server/agent/chat-model-selection.js";
+import {
+  isSafeRecommendedModelId,
+  recommendCrossProviderTextModel,
+  recommendRateLimitFallbackTextModel,
+} from "../src/server/agent/chat-model-selection.js";
 import { getRequestRow } from "../src/server/agent/conversation-store.js";
 import { openAgentDatabase } from "../src/server/agent/db.js";
 import { EventHub } from "../src/server/agent/event-log.js";
-import { ConversationRunner, classifyProviderFailure, formatBalanceExhaustedNotice, noticeFor } from "../src/server/agent/executor.js";
+import {
+  ConversationRunner,
+  classifyProviderFailure,
+  formatBalanceExhaustedNotice,
+  formatRateLimitedRecoveryNotice,
+  noticeFor,
+} from "../src/server/agent/executor.js";
 import type { PiRuntimeHost } from "../src/server/agent/pi-runtime.js";
 import { NativeTurnTiming } from "../src/server/agent/turn-diagnostics.js";
 import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
@@ -691,4 +701,49 @@ test("5. classifyProviderFailure 与 turn-diagnostics 严格收紧：孤立 402�
     assert.equal(diag.upstreamCalls[0]?.failureCategory, expectedCategory, `diagnostic upstream err=${errText}`);
     assert.equal(diag.failureCategory, expectedCategory, `diagnostic turn err=${errText}`);
   }
+});
+
+test("6. ⑤ 429 与余额不足分流恢复：余额不足严格排同域全型号，429 独立给备选且不静默跨厂、不泄密、不污染默认", async t => {
+  const { db, service, save } = setupDb(t);
+  const defaultBinding = () => defaultTextBindingOf(db);
+  const sol = textModel("openai-sol", "gpt-6.1-sol", "GPT 6.1 Sol", { isDefault: true });
+  const luna = textModel("openai-luna", "gpt-6-luna", "GPT 6 Luna");
+  const carbon = textModel("gemini-carbon", "gemini-4-carbon", "Gemini 4 Carbon");
+
+  // 仅配置同一服务域（api.openai.com）两个不同型号：
+  // - 余额不足（402）必须严格排除同域所有型号（返回 null，不推荐 gpt-6-luna）；
+  // - HTTP 429（速率限制 / 免费层限额）允许推荐同域另一可用型号 gpt-6-luna，并追加独立尾句「备选模型「gpt-6-luna」。」。
+  save(conn("provider-openai", "OpenAI", "openai", "https://api.openai.com/v1", [sol, luna]));
+  const solBinding = defaultBinding()!;
+  const solBindingJson = JSON.stringify(solBinding);
+
+  assert.equal(recommendCrossProviderTextModel(db, solBinding), null, "余额不足必须排除同域另一型号");
+  assert.equal(recommendRateLimitFallbackTextModel(db, solBinding), "gpt-6-luna", "单厂 429 可退选同域另一型号");
+  const rateBase = noticeFor("failed", null, "Rate limit 429", "error", 429)!;
+  const quota429Base = noticeFor("failed", null, "free tier model allowance: 额度已用完，请明天再试", "error", 429)!;
+  const rateSingle = formatRateLimitedRecoveryNotice(db, solBindingJson, rateBase);
+  const quotaSingle = formatRateLimitedRecoveryNotice(db, solBindingJson, quota429Base);
+  assert.ok(rateSingle.endsWith("。备选模型「gpt-6-luna」。"), rateSingle);
+  assert.ok(quotaSingle.endsWith("。备选模型「gpt-6-luna」。"), quotaSingle);
+  assert.doesNotMatch(rateSingle, /余额不足|可改用「|sk-test-|api\.openai\.com/);
+
+  // 增加异域供应商（Gemini）后：
+  // - 余额不足与 429 均优先推荐异域模型 gemini-4-carbon，但尾句语义严格区分（「可改用「...」。」vs「备选模型「...」。」）；
+  // - 全局默认条目始终保持 openai-sol 未被污染。
+  save(conn("provider-gemini", "Gemini", "openai-chat-completions", "https://generativelanguage.googleapis.com/v1beta/openai", [carbon]));
+  assert.equal(recommendCrossProviderTextModel(db, solBinding), "gemini-4-carbon");
+  assert.equal(recommendRateLimitFallbackTextModel(db, solBinding), "gemini-4-carbon");
+  assert.ok(formatBalanceExhaustedNotice(db, solBindingJson).endsWith("。可改用「gemini-4-carbon」。"));
+  assert.ok(formatRateLimitedRecoveryNotice(db, solBindingJson, rateBase).endsWith("。备选模型「gemini-4-carbon」。"));
+  assert.equal(defaultBinding()?.modelId, "gpt-6.1-sol", "生成恢复推荐绝不能修改全局默认模型");
+
+  // 端到端核实：429 失败绝不静默跨供应商；只有经正常聊天入口明确发出「切换到 gemini-4-carbon」后才切换本会话，且默认池不变。
+  const convId = service.createConversation(owner, { commandId: randomUUID(), title: "429 明确换模" }).conversation.id;
+  const beforeSwitch = await service.sendMessage(owner, convId, msg("继续处理任务"));
+  assert.equal(getRequestRow(db, owner, beforeSwitch.receipt.requestId)?.model_id, "gpt-6.1-sol");
+  const explicitSwitch = await service.sendMessage(owner, convId, msg("切换到 gemini-4-carbon"));
+  assert.equal(explicitSwitch.receipt.state, "completed");
+  const afterSwitch = await service.sendMessage(owner, convId, msg("继续处理任务"));
+  assert.equal(getRequestRow(db, owner, afterSwitch.receipt.requestId)?.model_id, "gemini-4-carbon");
+  assert.equal(defaultBinding()?.modelId, "gpt-6.1-sol", "会话明确换模不得污染全局默认模型");
 });

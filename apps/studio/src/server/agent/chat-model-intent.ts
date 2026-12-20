@@ -32,16 +32,17 @@ export function matchingModels<T extends ModelLabel>(labels: T[], name: string, 
 
 const frame = /^(?:请你?|麻烦你?|帮我|我想|我要)?\s*(?:(仅?这一?(?:次|回|条(?:消息)?|轮)|本(?:次|条|轮))|(后面|之后|以后|后续|接下来|今后|从现在(?:开始|起)|(?:本|这个|当前)(?:会话|对话)(?:里|中)?))(?:都|就|只)?\s*,?\s*/;
 const verb = /^(?:请你?|麻烦你?|我想|我要)?\s*(?:帮我)?(?:把|将)?\s*((?:文本|对话|聊天|语言|大)?模型)?\s*(切换到|切换为|切换成|切到|换到|换成|改为|改用|换用|换回|恢复|使用|用)\s*((?:文本|对话|聊天|语言|大)?模型)?\s*:?\s*/;
-const mediaName = /^(?:veo|sora|flow|wanx?|seedance|seedream|kling|ltx|lyria|nano[\s-]*banana|dall[\s-]*e|elevenlabs|midjourney)(?:$|[\d\s._-])|(?:^|[\s._-])(?:tts|speech|image|video|audio|music|flow)(?:$|[\s._-])/i;
+const mediaName = /^(?:veo|sora|flow|wanx?|seedance|seedream|kling|ltx|lyria|imagen|colab|hailuo|whisper|nano[\s-]*banana|dall[\s-]*e|elevenlabs|midjourney)(?:$|[\d\s._-])|(?:^|[\s._-])(?:tts|speech|image|video|audio|music|flow|veo|sora|lyria|imagen|colab|wanx?|seedance|seedream|kling|ltx|hailuo|whisper)(?:$|[\d\s._-])/i;
 const discussion = /^(?:吗|么|呢|好吗|好不好|行吗|行不行|可以|可不可以|能|会|有什么|有哪些|有啥|有没有|是|为什么|怎么|如何|怎样|区别|对比|比较|还是|或|和|与|跟|比|时|需要|支持|多少钱|到底|合适|而非|不|别|的)/;
 const quotedContent = /^(?:一词|这(?:句话?|个(?:名字|词|词语|角色|标题)|.{1,3}个字)|作为|当作|做为|(?:做|当|作|为)(?:故事)?(?:主角|标题|题目?|名字|角色|片名|开头|结尾|例子))/;
 
-function mediaTask(body: string): boolean {
-  const task = body.replace(/^(?:来|给我|帮我|为我|请|直接|继续|先|\s)+/, "").split(/[,。!?\n]/, 1)[0]!;
+// 统一媒体创作/补拍/剪辑任务正文判别，供文本模型选型与供应商切换意图共用。
+export function isMediaTaskBody(body: string): boolean {
+  const task = body.replace(/^(?:来|给我|帮我|为我|请|直接|继续|先|\s)+/, "").split(/[,，。!?\n]/, 1)[0]!;
   if (/^(?:写|改写|分析|解释|总结|翻译|润色|构思|策划|设计|编写)/.test(task)) return false;
-  if (/^(?:生图|出图|做图|画|绘制|配音|朗读|文生|图生|视频生成|图片生成|语音合成|唱|配乐|(?:视频|语音|配音|生图|图片|音乐)模型)/.test(task)) return true;
-  if (!/^(?:生成|做|制作|渲染|合成|配|创建|出|给|为|把|将|录制)/.test(task)) return false;
-  return /(?:视频|短片|影片|镜头|图片|图像|封面|海报|插画|照片|配音|旁白|语音|音频|音乐|歌曲|配乐|张.{0,12}图)(?!的?(?:脚本|文案|提示词|方案|分镜|创意|台词|标题|大纲|描述|稿))/.test(task);
+  if (/^(?:生图|出图|做图|画|绘制|配音|朗读|文生|图生|视频生成|图片生成|语音合成|唱|配乐|(?:视频|语音|配音|生图|图片|音乐)模型|会员积分|积分)/.test(task)) return true;
+  if (!/^(?:生成|做|制作|渲染|合成|配|创建|出|给|为|把|将|录制?|补|补拍|补录|重拍|续拍|延展|延伸|剪|剪辑|混剪|重剪)/.test(task)) return false;
+  return /(?:视频|短片|影片|原片|成片|样片|空镜|分镜|口播|镜头|图片|图像|封面|海报|插画|照片|配音|旁白|语音|人声|音频|音乐|歌曲|配乐|bgm|张.{0,12}图)(?!的?(?:脚本|文案|提示词|方案|分镜|创意|台词|标题|大纲|描述|稿))/i.test(task);
 }
 
 // 只解析本人消息开头的指令，不搜索正文、引文、素材或历史。保留原消息完整交给正常聊天路径。
@@ -86,8 +87,13 @@ export function chatModelIntent(text: string, models: () => (ModelLabel & Pick<M
       implicit = entries.filter(item => item.kind === "text");
     }
   }
-  const body = tail.trim().replace(/^[,、;:。!.]+\s*/, "");
-  if (discussion.test(body) || quotedContent.test(body) || mediaTask(body)) return null;
+  const rawTail = tail.trim();
+  const hasClauseSeparator = /^[,，;；。\n]|^(?:然后|再|并|并且|接着|随后)\s*/u.test(rawTail);
+  const body = rawTail.replace(/^[,，、;:；。!.]+\s*/, "");
+  // 显式点名文本模型或“切换到 X，……”明确分句组合指令，允许后续承接媒体创作任务；
+  // 隐式“用 X 生成视频/配音”仍交原聊天，绝不把媒体点名误当聊天换模。
+  const explicitSwitchWithTask = explicit || (switching && hasClauseSeparator);
+  if (discussion.test(body) || quotedContent.test(body) || (!explicitSwitchWithTask && isMediaTaskBody(body))) return null;
   // 选型否定和反问可以跨行。引文、冒号后的正文和明确委托的下一行不参与判断，保留 16:9 等比例。
   const unquoted = body.replace(/“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|《[^《》]*》|"[^"]*"|'[^']*'/g, "")
     .split(/(?<!\d):/, 1)[0]!;

@@ -17084,6 +17084,39 @@ export const contractsSchema: Record<string, unknown> = {
         "stretch"
       ]
     },
+    "NormalizedCropBox": {
+      "type": "object",
+      "description": "图片贴片的归一化源图裁切框（0–1 比例，x+width<=1 且 y+height<=1），用于只取已绑定参考图中的目标局部区域。",
+      "properties": {
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "height": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false
+    },
     "MixedConcatVisualPatch": {
       "type": "object",
       "properties": {
@@ -17156,6 +17189,12 @@ export const contractsSchema: Record<string, unknown> = {
           "type": "integer",
           "minimum": 0,
           "maximum": 23
+        },
+        "sourceCrop": {
+          "$ref": "#/$defs/NormalizedCropBox"
+        },
+        "trackRegion": {
+          "type": "boolean"
         },
         "fontSize": {
           "type": "integer",
@@ -17264,6 +17303,12 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "source": {
           "$ref": "#/$defs/RevisionRef"
+        },
+        "sourceCrop": {
+          "$ref": "#/$defs/NormalizedCropBox"
+        },
+        "trackRegion": {
+          "type": "boolean"
         },
         "fontSize": {
           "type": "integer",
