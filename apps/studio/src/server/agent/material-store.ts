@@ -333,7 +333,9 @@ function importResultOf(
 /** 下载选中 variant、探测真实文件、写入 blob 并同事务登记采用与来源；重放复用已存 blob。 */
 export async function importMaterial(
   db: AgentDatabase, clock: AgentClock, blobs: ProductionBlobs, workRoot: string,
-  client: StockClient, scope: MaterialScope, active: RequestStillActive, candidateId: string, signal?: AbortSignal, usage?: ToolImportMaterial["usage"],
+  client: StockClient, scope: MaterialScope, active: RequestStillActive, candidateId: string,
+  signal?: AbortSignal, usage?: ToolImportMaterial["usage"],
+  onProgress?: (receivedBytes: number, totalBytes?: number) => void,
 ): Promise<MaterialImportResult> {
   const requireActive = () => {
     if (!db.prepare(`SELECT 1 FROM requests WHERE id=? AND owner_id=? AND conversation_id=?
@@ -384,7 +386,11 @@ export async function importMaterial(
     }
     await client.download(provider, detail?.downloadUrl ?? row.download_url, maxBytes, async stream => {
       await pipeline(stream, createWriteStream(temporary, { mode: 0o600 }), { signal });
-    }, signal);
+    }, signal, {
+      // 仅对采用视频开启条件小并发 Range 加速；图片、音频和预览保持单流。
+      accelerateRange: row.kind === "video",
+      onProgress,
+    });
     const facts = row.kind === "image" ? await probeImageFile(temporary, signal)
       : row.kind === "audio" ? await probeAudioFile(temporary, signal) : await probeVideoFile(temporary, "ffprobe", signal);
     const prepared = await blobs.prepareFile(temporary);

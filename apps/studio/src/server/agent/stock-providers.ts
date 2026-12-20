@@ -5,7 +5,8 @@ import { PexelsClient, PEXELS_MEDIA_HOSTS } from "./pexels-client.js";
 import { orderedResults } from "./ordered-results.js";
 import { cachedPixabayResponse, incompetechCatalog } from "./stock-cache.js";
 import {
-  downloadWithinBounds, fetchApiJson, StockKindUnsupportedError, StockUnavailableError, stockValueHelpers, type HttpFetch,
+  downloadWithinBounds, fetchApiJson, StockKindUnsupportedError, StockUnavailableError, stockValueHelpers,
+  type HttpFetch, type StockDownloadOptions, type StockDownloadSink,
 } from "./stock-http.js";
 
 // 免费素材来源注册表：每个来源只声明自己真实适配的类型、固定媒体域名与解析事实；
@@ -52,6 +53,8 @@ export interface StockProviderAdapter {
   mediaHosts: ReadonlySet<string>;
   /** Internet Archive 的官方下载节点在 archive.org 子域上，另给固定判定规则。 */
   isAllowedHost?: (host: string) => boolean;
+  /** 仅对已知 CDN 明确版本化不可变视频路径声明放行条件，避免无 ETag 时凭通用路径猜测。 */
+  isImmutableMediaPath?: (url: URL) => boolean;
   search(req: { query: string; kind: StockKind; limit: number; newCandidateId: () => string }, ctx: StockAdapterContext, signal?: AbortSignal): Promise<StockCandidateInput[]>;
   /** 采用前核对详情或执行 Unsplash 追踪；失败则不下载媒体。 */
   prepareImport?(input: { providerAssetId: string; trackingUrl: string | undefined }, ctx: StockAdapterContext, signal?: AbortSignal): Promise<StockImportDetails | void>;
@@ -97,6 +100,12 @@ async function getJson(url: string, label: string, ctx: StockAdapterContext, hea
 
 // 图片的 largeImageURL/webformatURL 现由 pixabay.com 主域直出（官方 get 链接），视频与预览仍在 cdn。
 const PIXABAY_MEDIA_HOSTS = new Set(["cdn.pixabay.com", "pixabay.com"]);
+// Pixabay CDN 视频固定日期+复合数字资产 ID+档位路径且无查询串，配合 public 长缓存与每片头尾重叠比对可安全并发 Range。
+const PIXABAY_IMMUTABLE_VIDEO_PATH =
+  /^\/video\/(?:19|20)\d{2}\/(?:0[1-9]|1[0-2])\/(?:0[1-9]|[12]\d|3[01])\/\d+-\d+_[a-z0-9]+\.(?:mp4|webm)$/i;
+function isImmutablePixabayVideoUrl(url: URL): boolean {
+  return url.host === "cdn.pixabay.com" && url.search === "" && url.hash === "" && PIXABAY_IMMUTABLE_VIDEO_PATH.test(url.pathname);
+}
 
 async function searchPixabay(req: { query: string; kind: StockKind; limit: number; newCandidateId: () => string }, ctx: StockAdapterContext, signal?: AbortSignal): Promise<StockCandidateInput[]> {
   const params = new URLSearchParams({ key: ctx.apiKey!, q: req.query, per_page: String(Math.max(req.limit, 3)), safesearch: "true" });
@@ -938,7 +947,7 @@ async function searchPexels(req: { query: string; kind: StockKind; limit: number
 // 用 getter 延迟读取来自 free-service-settings / pexels-client 的常量，避免与 conversation-store/continuation 交叉导入时触发 ESM 顶层 TDZ。
 export const STOCK_PROVIDERS: Readonly<Record<MaterialProvider, StockProviderAdapter>> = {
   pexels: { id: "pexels", get label() { return FREE_SERVICE_LABELS.pexels; }, kinds: ["image", "video"], keyed: true, get mediaHosts() { return PEXELS_MEDIA_HOSTS; }, search: searchPexels },
-  pixabay: { id: "pixabay", get label() { return FREE_SERVICE_LABELS.pixabay; }, kinds: ["image", "video"], keyed: true, mediaHosts: PIXABAY_MEDIA_HOSTS, search: searchPixabay },
+  pixabay: { id: "pixabay", get label() { return FREE_SERVICE_LABELS.pixabay; }, kinds: ["image", "video"], keyed: true, mediaHosts: PIXABAY_MEDIA_HOSTS, isImmutableMediaPath: isImmutablePixabayVideoUrl, search: searchPixabay },
   unsplash: { id: "unsplash", get label() { return FREE_SERVICE_LABELS.unsplash; }, kinds: ["image"], keyed: true, mediaHosts: UNSPLASH_MEDIA_HOSTS, search: searchUnsplash, prepareImport: prepareUnsplashImport },
   coverr: { id: "coverr", get label() { return FREE_SERVICE_LABELS.coverr; }, kinds: ["video"], keyed: true, mediaHosts: COVERR_MEDIA_HOSTS, search: searchCoverr },
   incompetech: { id: "incompetech", get label() { return FREE_SERVICE_LABELS.incompetech; }, kinds: ["audio"], keyed: false, mediaHosts: new Set(["incompetech.com"]), search: searchIncompetech },
@@ -1071,8 +1080,15 @@ export class StockClient {
     }
   }
 
-  download(provider: MaterialProvider, url: string, maxBytes: number, sink: import("./stock-http.js").StockDownloadSink, signal?: AbortSignal): Promise<void> {
-    return downloadStockMedia(provider, url, maxBytes, sink, this.fetchImpl, signal);
+  download(
+    provider: MaterialProvider,
+    url: string,
+    maxBytes: number,
+    sink: StockDownloadSink,
+    signal?: AbortSignal,
+    options?: StockDownloadOptions,
+  ): Promise<void> {
+    return downloadStockMedia(provider, url, maxBytes, sink, this.fetchImpl, signal, options);
   }
 
   async prepareImport(provider: MaterialProvider, input: { providerAssetId: string; trackingUrl: string | undefined }, signal?: AbortSignal): Promise<StockImportDetails | void> {
@@ -1085,8 +1101,27 @@ export class StockClient {
   }
 }
 
-export function downloadStockMedia(provider: MaterialProvider, url: string, maxBytes: number, sink: import("./stock-http.js").StockDownloadSink,
-  fetchImpl: HttpFetch = fetch, signal?: AbortSignal): Promise<void> {
+export function downloadStockMedia(
+  provider: MaterialProvider,
+  url: string,
+  maxBytes: number,
+  sink: StockDownloadSink,
+  fetchImpl: HttpFetch = fetch,
+  signal?: AbortSignal,
+  options?: StockDownloadOptions,
+): Promise<void> {
   const adapter = STOCK_PROVIDERS[provider];
-  return downloadWithinBounds({ url, rules: { mediaHosts: adapter.mediaHosts, isAllowedHost: adapter.isAllowedHost }, maxBytes, fetchImpl, signal }, sink);
+  return downloadWithinBounds({
+    url,
+    rules: {
+      mediaHosts: adapter.mediaHosts,
+      isAllowedHost: adapter.isAllowedHost,
+      isImmutableMediaPath: adapter.isImmutableMediaPath,
+    },
+    maxBytes,
+    fetchImpl,
+    signal,
+    ...(options?.accelerateRange ? { accelerateRange: true } : {}),
+    ...(options?.onProgress ? { onProgress: options.onProgress } : {}),
+  }, sink);
 }
