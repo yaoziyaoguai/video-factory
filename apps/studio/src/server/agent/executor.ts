@@ -41,7 +41,7 @@ import {
   toActiveContinuationContext,
 } from "./director/continuation.js";
 import { digestOf, type AgentClock } from "./util.js";
-import { recommendCrossProviderTextModel } from "./chat-model-selection.js";
+import { recommendCrossProviderTextModel, recommendRateLimitFallbackTextModel } from "./chat-model-selection.js";
 import {
   publishTurnDiagnostic,
   NativeTurnTiming,
@@ -2111,7 +2111,9 @@ export class ConversationRunner {
       const baseNotice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason, responseStatus, toolLoopContext) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
       const notice = baseNotice === PROVIDER_BALANCE_EXHAUSTED_NOTICE
         ? formatBalanceExhaustedNotice(this.options.db, fresh.model_binding_json)
-        : baseNotice;
+        : (baseNotice === RATE_LIMITED_NOTICE || baseNotice === FREE_TIER_OR_QUOTA_429_NOTICE)
+          ? formatRateLimitedRecoveryNotice(this.options.db, fresh.model_binding_json, baseNotice)
+          : baseNotice;
       if (notice) {
         insertMessage(this.options.db, now, {
           id: `ntc-${request.id.slice(4)}`, conversationId: this.conversationId, ownerId: request.owner_id,
@@ -2380,6 +2382,28 @@ export function formatBalanceExhaustedNotice(db: AgentDatabase, modelBindingJson
     return `${PROVIDER_BALANCE_EXHAUSTED_NOTICE}可改用「${recommended}」。`;
   } catch {
     return PROVIDER_BALANCE_EXHAUSTED_NOTICE;
+  }
+}
+
+/**
+ * 针对 HTTP 429（速率限制与免费层/单模型配额）脱敏通知，按冻结绑定安全追加独立尾句「备选模型「MODEL_ID」。」；
+ * 与余额不足的跨供应商换家尾句严格区分，绝不泄露凭据/URL/别名或污染默认，异常时维持原固定报错。
+ */
+export function formatRateLimitedRecoveryNotice(
+  db: AgentDatabase,
+  modelBindingJson: string | null,
+  baseNotice: string,
+): string {
+  if (!modelBindingJson || (baseNotice !== RATE_LIMITED_NOTICE && baseNotice !== FREE_TIER_OR_QUOTA_429_NOTICE)) {
+    return baseNotice;
+  }
+  try {
+    const binding = JSON.parse(modelBindingJson) as ModelBinding;
+    const recommended = recommendRateLimitFallbackTextModel(db, binding);
+    if (!recommended) return baseNotice;
+    return `${baseNotice}备选模型「${recommended}」。`;
+  } catch {
+    return baseNotice;
   }
 }
 

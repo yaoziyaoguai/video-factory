@@ -9,11 +9,13 @@ import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type FauxResponseS
 import { createAgentRuntime, type AgentRuntime, type AgentRuntimeOptions } from "../src/server/agent/assembly.js";
 import { RealMediaGateway } from "../src/server/agent/ark-media.js";
 import { getArtifactRow, insertRevision, type QuoteCatalog } from "../src/server/agent/artifact-store.js";
-import { nextSeq } from "../src/server/agent/conversation-store.js";
+import { emptyReferences, insertMessage, nextSeq } from "../src/server/agent/conversation-store.js";
 import { requireWork } from "../src/server/agent/creative-work.js";
 import { getContinuationForProposal } from "../src/server/agent/director/continuation.js";
 import type { ReviewMediaResult } from "../src/server/agent/director/media-review.js";
 import {
+  allowsPureSpeechProposalDespiteRenderDeferral,
+  assessCandidateReviewIntent,
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
   forbidsExtraPaidProduction,
@@ -330,6 +332,117 @@ test("1. 自然审片/比较/返修与整片授权意图门控：正例、区间
   assert.deepEqual(extractExplicitVersionNumbers("LTX-2.5 生成的 v1.2 样片"), []);
   assert.deepEqual(extractExplicitVersionNumbers("核对第 3 版成片"), [3]);
   assert.equal(forbidsExtraPaidProduction("不要追加付费，用现有素材直接合成"), true);
+
+  // ④c 精准区分“不发文字方案”与“不外发”，并在独立明确查看授权下消歧纯成片编排时长；保留全部 9 种外发否定、“只看前4秒”等范围限制与跨会话边界。
+  const allowNoPlan = "你可以查看本项目所需的原片画面、台词和字幕。请直接执行到成片，不用再发文字方案。";
+  const allowNoPlanVideo = assessMediaReadIntent(allowNoPlan, "video");
+  const allowNoPlanSub = assessMediaReadIntent(allowNoPlan, "subtitles");
+  assert.equal(allowNoPlanVideo.globalOutboundRestricted, false);
+  assert.equal(allowNoPlanVideo.restricted, false);
+  assert.equal(allowNoPlanVideo.requested, true);
+  assert.equal(allowNoPlanVideo.ambiguousTime, false);
+  assert.equal(allowNoPlanSub.globalOutboundRestricted, false);
+  assert.equal(allowNoPlanSub.restricted, false);
+  assert.equal(allowNoPlanSub.requested, true);
+  assert.equal(allowNoPlanSub.ambiguousTime, false);
+  assert.equal(isTranscriptInspectionAuthorized(allowNoPlan).allowed, true);
+  // 真实完整试片指令（含临时换模、60秒版 MP4 交付、以前面最后一版 90 秒基线、配音（59.856秒）附注、独立查看授权、前4秒编排与不用再发文字方案）：
+  // 绝不把 60 秒/90 秒/59.856 秒/前4秒误判为采样时刻或 ambiguousTime。
+  const fullWithEditPlacement =
+    "这次用 gemini-4-neon 处理改片。现在直接剪辑、混音、渲染并交付 60 秒版 MP4。以前面最后一版 90 秒的导览为基线，旧版保留。附件是已听过、确认使用的新版完整配音（59.856秒）和同一人物的全新开场 Flow 原片。你可以查看本项目所需的原片画面、台词和字幕。前4秒用新开场挥手口播，再切展厅。请直接执行到成片，不用再发文字方案。";
+  const editPlaceVideo = assessMediaReadIntent(fullWithEditPlacement, "video");
+  assert.equal(editPlaceVideo.requested, true);
+  assert.equal(editPlaceVideo.restricted, false);
+  assert.equal(editPlaceVideo.globalOutboundRestricted, false);
+  assert.equal(editPlaceVideo.ambiguousTime, false);
+  assert.deepEqual(editPlaceVideo.allowedTimesMs, []);
+  assert.deepEqual(editPlaceVideo.allowedRangesMs, []);
+  assert.equal(assessMediaReadIntent(fullWithEditPlacement, "subtitles").ambiguousTime, false);
+  assert.deepEqual(assessMediaReadIntent(fullWithEditPlacement, "subtitles").allowedTimesMs, []);
+  assert.equal(isTranscriptInspectionAuthorized(fullWithEditPlacement).allowed, true);
+  // 缩短形式与配音时长括号附注均准确放行；但显式“请看第59.856秒”“视频（第59.856秒）”必须保留精确采样限制。
+  const shortEditPlacement =
+    "附件是已听过、确认使用的新版完整配音（59.856秒）和同一人物的全新开场 Flow 原片。你可以查看本项目所需的原片画面、台词和字幕。前4秒用新开场挥手口播，再切展厅。请直接执行到成片，不用再发文字方案。";
+  assert.equal(assessMediaReadIntent(shortEditPlacement, "video").ambiguousTime, false);
+  assert.deepEqual(assessMediaReadIntent(shortEditPlacement, "video").allowedTimesMs, []);
+  assert.deepEqual(assessMediaReadIntent("请看第59.856秒画面", "video").allowedTimesMs, [59_856]);
+  assert.deepEqual(assessMediaReadIntent("请查看视频（第59.856秒）画面", "video").allowedTimesMs, [59_856]);
+  assert.deepEqual(assessMediaReadIntent("请查看原片（4秒）这一帧，其他不看", "video").allowedTimesMs, [4_000]);
+  assert.deepEqual(assessMediaReadIntent("请查看视频（4秒）那个点的画面", "video").allowedTimesMs, [4_000]);
+  assert.deepEqual(assessMediaReadIntent("请查看配音（4秒）处的画面", "video").allowedTimesMs, [4_000]);
+  assert.deepEqual(assessMediaReadIntent("附件是原片（时长15秒），请查看原片画面", "video").allowedTimesMs, []);
+  // “只看前4秒”“只允许读前4秒”等范围限定或带精确时刻基线表达必须继续拒绝/限范围，绝不扩大外发。
+  assert.deepEqual(assessMediaReadIntent("以最后一版第 12 秒的画面为基线，看看画面", "video").allowedTimesMs, [12_000]);
+  for (const restrictedRelative of [
+    "只看前4秒",
+    "只允许读前4秒",
+    "你可以查看本项目所需的原片画面、台词和字幕。只看前4秒。",
+    "你可以查看本项目所需的原片画面、台词和字幕。只允许读前4秒。",
+    "你可以查看本项目所需的原片画面、台词和字幕。前4秒用新开场挥手口播，但只允许读前4秒。",
+    "你可以查看前4秒的画面。前4秒用新开场挥手口播，再切展厅。",
+    "前4秒用新开场挥手口播，再切展厅。",
+  ]) {
+    const gated = assessMediaReadIntent(restrictedRelative, "video");
+    assert.equal(gated.ambiguousTime || !gated.requested || gated.restricted, true, `必须继续限范围或拒绝: ${restrictedRelative}`);
+    if (gated.requested) {
+      assert.equal(gated.ambiguousTime, true, `相对范围限制必须保持 ambiguousTime 拦截: ${restrictedRelative}`);
+    }
+  }
+  // 跨会话备选授权绝不因不发文字方案被放大。
+  const candCheck = assessCandidateReviewIntent(allowNoPlan);
+  assert.equal(candCheck.visualAllowed, false);
+  assert.equal(candCheck.transcriptAllowed, false);
+  // 指定时间范围仍严格锁定。
+  const scopedNoPlan = assessMediaReadIntent("你可以查看 12 到 18 秒的原片画面，请直接执行到成片，不用再发文字方案。", "video");
+  assert.equal(scopedNoPlan.globalOutboundRestricted, false);
+  assert.deepEqual(scopedNoPlan.allowedRangesMs, [{ startMs: 12_000, endMs: 18_000 }]);
+
+  // 全部外发否定反例继续严格拦截（保留原否定门禁词表）。
+  const baseInspect = "你可以查看本项目所需的原片画面、台词和字幕。";
+  for (const forbiddenTail of [
+    "请别发出去",
+    "不允许传出去",
+    "不要发送",
+    "别发给外人",
+    "不要让模型处理",
+    "不用再发文字方案给模型",
+    "不用再发文字方案，请别发出去",
+    "不用再发文字方案和视频",
+    "他说不用再发文字方案，别发出去",
+  ]) {
+    const blocked = assessMediaReadIntent(`${baseInspect}${forbiddenTail}`, "video");
+    assert.equal(blocked.globalOutboundRestricted, true, `必须拦截外发否定: ${forbiddenTail}`);
+    assert.equal(blocked.restricted, true, `必须限制读帧: ${forbiddenTail}`);
+    assert.equal(isTranscriptInspectionAuthorized(`${baseInspect}${forbiddenTail}`).allowed, false, `必须拦截转写: ${forbiddenTail}`);
+  }
+
+  // ④a 纯配音提案放行收窄：仅明确非含混纯配音请求且仅暂缓渲染/剪辑时放行，只看/禁配音/含混条件/文案/引用/后到停止均拒绝。
+  assert.equal(allowsPureSpeechProposalDespiteRenderDeferral(["先只做一条完整普通话配音和配套的同步字幕供我校对，先不渲染。"]), true);
+  for (const deniedSpeech of [
+    ["只看 3 到 6 秒，别改也别渲染"],
+    ["先不渲染，请帮我准备配音文案"],
+    ["先不渲染，顺便做条配音"],
+    ["先不渲染，要不先做条配音"],
+    ["如果可以的话先做条配音，先不渲染"],
+    ["先做条配音还是先剪片，先不渲染"],
+    ["先给我方案确认后再做配音，先不渲染"],
+    ["先不渲染，先别改也先做条配音"],
+    ["先只做一条完整普通话配音，先不渲染，不要配音"],
+    ["先不渲染，无需重新生成原片或配音"],
+    ["他说“先只做一条完整普通话配音，先不渲染”"],
+  ]) {
+    assert.equal(allowsPureSpeechProposalDespiteRenderDeferral(deniedSpeech), false, `必须拒绝含混或禁止的配音请求: ${deniedSpeech.join(" | ")}`);
+  }
+  assert.equal(
+    allowsPureSpeechProposalDespiteRenderDeferral(["先只做一条完整普通话配音和配套的同步字幕供我校对，先不渲染。"], ["先停一下"]),
+    false,
+    "后到未消费停止消息必须收紧拒绝",
+  );
+  assert.equal(
+    allowsPureSpeechProposalDespiteRenderDeferral(["先只做一条完整普通话配音和配套的同步字幕供我校对，先不渲染。"], ["不要做配音了"]),
+    false,
+    "后到未消费禁止配音必须收紧拒绝",
+  );
 });
 
 test("2. read_artifact 合成多镜头视频：按区间自动抽最多 8 帧覆盖不同镜头、对照上下文帧、越界/版本/禁外发拒绝与跨轮裁剪", { timeout: 120_000 }, async (t: TestContext) => {
@@ -1324,4 +1437,218 @@ test("4. 只看/先确认拦截、独立局部返修、Flow patch/direct 权限�
     },
   ]);
   assert.ok(normalToolsAfter.includes("review_media"), "续剪结束后下一轮普通对话应恢复 review_media");
+});
+
+test("5. ④a 纯配音提案放行与确认门保留 + ④c 不发文字方案时 read_artifact 正常且外发反例仍拦截", { timeout: 120_000 }, async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-six-4ac-"));
+  let runtimeToClose: AgentRuntime | null = null;
+  t.after(async () => {
+    if (runtimeToClose) await runtimeToClose.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const clipFile = path.join(dir, "clip.mp4");
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "testsrc2=duration=3:size=160x90:rate=10",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+    clipFile,
+  ]);
+
+  const freeSpeechBinding = {
+    providerId: "edge-tts",
+    modelId: "zh-CN-XiaoyiNeural",
+    connectionId: "edge-free",
+    configurationRevisionId: "cfg-edge-six",
+  };
+  const runtime = await createAgentRuntime({
+    dataDir: path.join(dir, "data"),
+    skillsRoot: defaultSkillsRoot,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [FAUX_TEXT_ENTRY],
+    defaultModelId: FAUX_TEXT_MODEL,
+    clock,
+    catalog: () => ({
+      "render:mixed_concat": mixedRenderCatalogEntry(),
+      "speech:zh-CN-XiaoyiNeural": {
+        binding: freeSpeechBinding,
+        quoteMinor: 0,
+        priceKind: "bounded",
+        maxCreateAttempts: 1,
+      },
+    }),
+  } satisfies AgentRuntimeOptions);
+  runtimeToClose = runtime;
+  const db = runtime.database;
+  const conversationId = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "④a④c 回归" }).conversation.id;
+  const seeded = seedConfirmedWork(db, clock(), { ownerId, conversationId });
+  const videoRef = await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, clipFile, "video/mp4", 3000, {
+    title: "测试原片",
+    workId: seeded.workId,
+  });
+
+  const proposalCount = () => (db.prepare("SELECT COUNT(*) FROM proposals WHERE conversation_id = ?").pluck().get(conversationId) as number);
+  const runCount = () => (db.prepare("SELECT COUNT(*) FROM production_runs WHERE conversation_id = ?").pluck().get(conversationId) as number);
+
+  const pureSpeechSpec = () => ({
+    workId: seeded.workId,
+    title: "完整普通话配音提案",
+    purpose: "draft",
+    scope: "先生成完整普通话配音供校对，先不渲染",
+    maxSpend: { currency: "CNY", amountMinor: 0 },
+    inputSources: [seeded.content],
+    reviewInputs: [],
+    finalOutput: { operationId: "op_sp", outputSlot: "a1" },
+    operations: [{
+      operationId: "op_sp",
+      outputSlot: "a1",
+      kind: "speech",
+      model: freeSpeechBinding,
+      inputs: [seeded.content],
+      parameters: { voiceId: "zh-CN-XiaoyiNeural", format: "wav" },
+    }],
+  });
+
+  // ④a 正例：先只做纯配音供校对、先不渲染 -> 允许 prepare_production 创建待确认提案（state="ready"），不自动执行（0 run）。
+  let speechAllowedRes: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "先只做一条完整普通话配音和配套的同步字幕供我校对，先不渲染。", [
+    fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({ spec: pureSpeechSpec() }))]),
+    ctx => {
+      speechAllowedRes = lastToolResult(ctx);
+      return fauxAssistantMessage("已准备好纯配音提案，请确认制作。");
+    },
+  ]);
+  assert.equal(speechAllowedRes?.isError, false, `纯配音提案应放行: ${speechAllowedRes ? textsOf(speechAllowedRes.parts).join("\n") : ""}`);
+  assert.equal(proposalCount(), 1, "应成功登记 1 条待确认提案");
+  assert.equal(runCount(), 0, "必须保留用户确认门，不得自动开始制作");
+  const readyState = db.prepare("SELECT state FROM proposals WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1").pluck().get(conversationId);
+  assert.equal(readyState, "ready");
+
+  // ④a 混单反例：同句尝试 speech + render 混单 -> 必须拒绝，不新增提案。
+  let mixedRes: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "先只做一条完整普通话配音和配套的同步字幕供我校对，先不渲染。", [
+    fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+      spec: {
+        ...pureSpeechSpec(),
+        title: "混单渲染提案",
+        finalOutput: { operationId: "op_r", outputSlot: "v1" },
+        operations: [
+          ...pureSpeechSpec().operations,
+          {
+            operationId: "op_r",
+            outputSlot: "v1",
+            kind: "render",
+            model: null,
+            inputs: [{ kind: "blob", blobId: videoRef.blobId, digest: videoRef.digest }],
+            parameters: {
+              assembly: "mixed_concat",
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 1 }],
+              segmentIds: ["seg-1"],
+            },
+          },
+        ],
+      },
+    }))]),
+    ctx => {
+      mixedRes = lastToolResult(ctx);
+      return fauxAssistantMessage("已拒绝混单。");
+    },
+  ]);
+  assert.equal(mixedRes?.isError, true, "混单提案必须继续被只读/暂缓门拒绝");
+  assert.equal(proposalCount(), 1);
+
+  // ④a 反例：只看、禁止配音、引用/转述、含混试探 -> 均拒绝纯配音提案。
+  for (const blockedPrompt of [
+    "只看 3 到 6 秒，别改也别渲染",
+    "先不渲染，不要配音",
+    "他说“先只做一条完整普通话配音和配套的同步字幕供我校对，先不渲染。”",
+    "先不渲染，要不先做条配音",
+  ]) {
+    let res: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, blockedPrompt, [
+      fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({ spec: pureSpeechSpec() }))]),
+      ctx => {
+        res = lastToolResult(ctx);
+        return fauxAssistantMessage("已拦截。");
+      },
+    ]);
+    assert.equal(res?.isError, true, `${blockedPrompt} 必须拒绝 prepare_production`);
+  }
+  assert.equal(proposalCount(), 1);
+
+  // ④a 后到未消费停止反例：工具调用前同请求数据库落库一条更新的用户停止消息 -> 立即收紧拒绝。
+  let laterStopRes: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, "先只做一条完整普通话配音和配套的同步字幕供我校对，先不渲染。", [
+    () => {
+      const runningReq = db.prepare("SELECT id FROM requests WHERE conversation_id = ? AND state = 'running' LIMIT 1").get(conversationId) as { id: string };
+      insertMessage(db, clock(), {
+        id: newAgentId("msg"),
+        conversationId,
+        ownerId,
+        requestId: runningReq.id,
+        role: "user",
+        kind: "chat",
+        state: "queued",
+        text: "先停一下",
+        target: null,
+        references: emptyReferences(),
+        createdSeq: nextSeq(db, "messages", conversationId),
+      });
+      return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({ spec: pureSpeechSpec() }))]);
+    },
+    ctx => {
+      laterStopRes = lastToolResult(ctx);
+      return fauxAssistantMessage("收到停止，不准备提案。");
+    },
+  ]);
+  assert.equal(laterStopRes?.isError, true, "后到未消费停止必须拦截 prepare_production");
+  assert.equal(proposalCount(), 1);
+
+  // ④c 端到端 read_artifact：完整组合指令（含 60 秒版 MP4、90 秒基线、配音（59.856秒）附注、独立查看授权、前4秒编排与不用再发文字方案）放行真实视频帧；
+  // 追加全部外发否定或“只看前4秒/只允许读前4秒”全部拦截且 0 图像外发。
+  let okRead: CapturedToolResult | undefined;
+  await sendTurn(
+    runtime,
+    conversationId,
+    `这次用 ${FAUX_TEXT_MODEL} 处理改片。现在直接剪辑、混音、渲染并交付 60 秒版 MP4。以前面最后一版 90 秒的导览为基线，旧版保留。附件是已听过、确认使用的新版完整配音（59.856秒）和同一人物的全新开场 Flow 原片。你可以查看本项目所需的原片画面、台词和字幕。前4秒用新开场挥手口播，再切展厅。请直接执行到成片，不用再发文字方案。`,
+    [
+      fauxAssistantMessage([fauxToolCall("read_artifact", asJsonArgs({ artifactId: videoRef.artifactId, revisionId: videoRef.revisionId }))]),
+      ctx => {
+        okRead = lastToolResult(ctx);
+        return fauxAssistantMessage("已核对原片画面。");
+      },
+    ],
+  );
+  assert.equal(okRead?.isError, false, `完整组合指令应放行 read_artifact: ${okRead ? textsOf(okRead.parts).join("\n") : ""}`);
+  assert.equal(imagesOf(okRead!.parts).length, 3, "应返回 3 个真实代表帧");
+
+  // 对照：显式“请看第59.856秒”对 3 秒视频必须严格受限于该采样点并因越界拒绝，绝不放开为全片 3 帧。
+  let explicitTimeRead: CapturedToolResult | undefined;
+  await sendTurn(
+    runtime,
+    conversationId,
+    "你可以查看本项目所需的原片画面、台词和字幕。请看第59.856秒画面。",
+    [
+      fauxAssistantMessage([fauxToolCall("read_artifact", asJsonArgs({ artifactId: videoRef.artifactId, revisionId: videoRef.revisionId }))]),
+      ctx => {
+        explicitTimeRead = lastToolResult(ctx);
+        return fauxAssistantMessage("未放开全片代表帧。");
+      },
+    ],
+  );
+  assert.equal(explicitTimeRead?.isError, true, "指定第59.856秒时省略 frameTimesMs 必须继续拦截");
+  assert.equal(imagesOf(explicitTimeRead!.parts).length, 0);
+
+  for (const negTail of ["请别发出去", "不允许传出去", "不要发送", "别发给外人", "不要让模型处理", "只看前4秒", "只允许读前4秒"]) {
+    let blockedRead: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, `你可以查看本项目所需的原片画面、台词和字幕。${negTail}`, [
+      fauxAssistantMessage([fauxToolCall("read_artifact", asJsonArgs({ artifactId: videoRef.artifactId, revisionId: videoRef.revisionId }))]),
+      ctx => {
+        blockedRead = lastToolResult(ctx);
+        return fauxAssistantMessage("未外发画面。");
+      },
+    ]);
+    assert.equal(blockedRead?.isError, true, `追加「${negTail}」必须继续拦截 read_artifact`);
+    assert.equal(imagesOf(blockedRead!.parts).length, 0, `拦截「${negTail}」后不得外发图像`);
+  }
 });

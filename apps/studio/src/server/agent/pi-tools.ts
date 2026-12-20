@@ -11,10 +11,12 @@ import { captureVideoFrameSnapshot, type CaptureVideoFrameInput, type CaptureVid
 import { planRangeRepresentativeFrames } from "./director/frame-sampling.js";
 import { runLocalMediaReview, type ReviewMediaInput, type ReviewMediaResult } from "./director/media-review.js";
 import {
+  allowsPureSpeechProposalDespiteRenderDeferral,
   assessCandidateReviewIntent,
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
   forbidsExtraPaidProduction,
+  isPurelyQuotedOrReportedText,
   isWatchOnlyInstruction,
   type TimeRangeMs,
 } from "./director/review-intent.js";
@@ -1196,7 +1198,7 @@ export class BusinessTools implements PiBusinessTools {
     if (!activeContinuation) {
       this.assertBoundContinueSourceActive(request, context, proposalRefs);
     }
-    if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
+    if (!activeContinuation && this.isBlockedByWatchOnlyForProposal(request, context, input.spec)) {
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
         "本轮用户明确要求只看、仅诊断或先别修改，不能准备制作提案。请先汇报审片结论并等待用户明确授权。",
@@ -1296,6 +1298,12 @@ export class BusinessTools implements PiBusinessTools {
       const request = this.requireRunningRequest(context);
       if (!activeContinuation) {
         this.assertBoundContinueSourceActive(request, context, proposalRefs);
+        if (this.isBlockedByWatchOnlyForProposal(request, context, input.spec)) {
+          throw new AgentToolError(
+            "AUTHORIZATION_REQUIRED",
+            "本轮用户明确要求只看、仅诊断、停止或禁止配音，已取消准备制作提案。请先汇报情况并等待用户明确授权。",
+          );
+        }
       }
       if (request.delivery_closed) {
         // A-18：交付关闭本请求的一切变更出口，提案也不例外。
@@ -1834,6 +1842,32 @@ export class BusinessTools implements PiBusinessTools {
 
   private hasWatchOnlyInstruction(request: RequestRow, context: RequestContext): boolean {
     return this.collectTurnUserTexts(request, context).some(text => isWatchOnlyInstruction(text));
+  }
+
+  // 仅当本轮因“先不渲染/暂不剪辑”触发 watchOnly、提案为纯 speech 且本轮（含后到未消费用户消息）无只看/禁配音/停止指令时放行提案准备（确认门仍保留）。
+  private isBlockedByWatchOnlyForProposal(
+    request: RequestRow,
+    context: RequestContext,
+    spec: ToolPrepareProposal["spec"],
+  ): boolean {
+    const turnMessages = this.collectTurnUserMessages(request, context);
+    const turnTexts = turnMessages.map(msg => msg.text);
+    const lastSeq = turnMessages.reduce((max, msg) => (msg.createdSeq < Number.MAX_SAFE_INTEGER ? Math.max(max, msg.createdSeq) : max), 0);
+    const newerTexts = lastSeq > 0
+      ? (this.db.prepare(
+          `SELECT text FROM messages
+           WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user' AND created_seq > ?
+           ORDER BY created_seq ASC, rowid ASC`,
+        ).all(request.id, context.actorId, context.conversationId, lastSeq) as { text: string }[]).map(row => row.text)
+      : [];
+    // 本轮全部内容均为引文或他人转述（无主动指令）时，不得借引文内容准备制作提案。
+    if (turnTexts.length > 0 && turnTexts.every(isPurelyQuotedOrReportedText)) return true;
+    const hasWatchOnly = turnTexts.some(text => isWatchOnlyInstruction(text))
+      || newerTexts.some(text => isWatchOnlyInstruction(text));
+    if (!hasWatchOnly) return false;
+    const isPureSpeechProposal = spec.operations.length > 0 && spec.operations.every(op => op.kind === "speech");
+    if (!isPureSpeechProposal) return true;
+    return !allowsPureSpeechProposalDespiteRenderDeferral(turnTexts, newerTexts);
   }
 
   private assertEditTargetVersionMatches(
