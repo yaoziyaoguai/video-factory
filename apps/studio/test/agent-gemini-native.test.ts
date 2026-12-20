@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { Type } from "@earendil-works/pi-ai";
+import { Type, validateToolArguments } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { openAgentDatabase } from "../src/server/agent/db.js";
 import {
@@ -26,7 +26,7 @@ import {
   saveProviderConnection,
 } from "../src/server/agent/provider-connections.js";
 import { PiRuntimeHost, patchGoogleProviderPayload, sanitizeGeminiToolSchema } from "../src/server/agent/pi-runtime.js";
-import { inlineSchema } from "../src/server/agent/pi-tools.js";
+import { BusinessTools, buildAgentTools, inlineSchema } from "../src/server/agent/pi-tools.js";
 import type { ModelBinding, ProviderConnection } from "../src/shared/agent/generated/contracts.js";
 
 const TINY_PNG_BASE64 =
@@ -610,4 +610,140 @@ test("新会话首轮必须同时展示建作品、封存工程与渲染能力�
   assert.deepEqual(tools.map(tool => tool.name), ["start_work", "publish_project", "render_project"]);
   for (const tool of tools.slice(1)) assert.match(JSON.stringify(tool.parametersJsonSchema), /"workId"/);
   assert.equal(declarations.length, 3);
+});
+
+test("工具 Schema 跨轮局部 $defs 去重：严格无环、零悬空/孤立定义且 Ajv 严格约束与 Gemini 净化不变", () => {
+  const fakeTools = Object.create(BusinessTools.prototype) as BusinessTools;
+  fakeTools.canUseMixedCutPlanner = () => true;
+  fakeTools.canUseShotSelection = () => true;
+  const defs = buildAgentTools({ current: null }, fakeTools, { blobs: {} as never });
+
+  // 1) 校验每个工具的 $defs 图严格无环、所有 $ref 均存在且无孤立 $defs，且 Gemini 净化后无残留 $ref/$defs
+  const verifyAcyclicDefs = (schema: Record<string, unknown>, toolName: string) => {
+    const localDefs = (schema.$defs && typeof schema.$defs === "object" && !Array.isArray(schema.$defs)
+      ? schema.$defs
+      : {}) as Record<string, unknown>;
+    const reachable = new Set<string>();
+    let hasNestedDefRef = false;
+    const walk = (node: unknown, stack: readonly string[]) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) { node.forEach(item => walk(item, stack)); return; }
+      const rec = node as Record<string, unknown>;
+      if (typeof rec.$ref === "string") {
+        const m = /^#\/\$defs\/([A-Za-z0-9_]+)$/.exec(rec.$ref);
+        assert.ok(m, `${toolName} 出现非法 $ref: ${rec.$ref}`);
+        const target = m[1]!;
+        assert.equal(stack.includes(target), false, `${toolName} $defs 出现循环引用: ${[...stack, target].join(" -> ")}`);
+        assert.ok(Object.hasOwn(localDefs, target), `${toolName} 存在悬空 $ref: ${target}`);
+        if (stack.length > 0) hasNestedDefRef = true;
+        const firstVisit = !reachable.has(target);
+        reachable.add(target);
+        if (firstVisit) walk(localDefs[target], [...stack, target]);
+        return;
+      }
+      for (const [k, v] of Object.entries(rec)) {
+        if (k === "$defs" && stack.length === 0) continue;
+        walk(v, stack);
+      }
+    };
+    walk(schema, []);
+    assert.deepEqual(
+      [...reachable].sort(),
+      Object.keys(localDefs).sort(),
+      `${toolName} 不应存在未被引用的孤立 $defs`,
+    );
+    const sanitized = JSON.stringify(sanitizeGeminiToolSchema(schema));
+    assert.equal(sanitized.includes("\"$ref\""), false, `${toolName} Gemini 净化后不应残留 $ref`);
+    assert.equal(sanitized.includes("\"$defs\""), false, `${toolName} Gemini 净化后不应残留 $defs`);
+    return { defCount: Object.keys(localDefs).length, hasNestedDefRef };
+  };
+
+  const stats = new Map<string, { defCount: number; hasNestedDefRef: boolean }>();
+  for (const def of defs) {
+    stats.set(def.name, verifyAcyclicDefs(def.parameters as Record<string, unknown>, def.name));
+  }
+  // 跨轮去重生效：复合手写与契约工具均抽出跨层无环 $defs（外层联合引用内层标量）
+  for (const name of ["prepare_production", "render_project", "edit_video", "plan_mixed_cut", "inspect_shot_candidates"]) {
+    const info = stats.get(name)!;
+    assert.ok(info.defCount >= 2, `${name} 应提取局部 $defs`);
+    assert.equal(info.hasNestedDefRef, true, `${name} 应完成跨轮内层 $defs 引用且保持无环`);
+  }
+
+  // ToolDelivery 保留 MarkdownContent 内联，不抽入 $defs
+  const deliveryDef = defs.find(d => d.name === "deliver_artifacts")!;
+  const deliveryDefsJson = JSON.stringify((deliveryDef.parameters as Record<string, unknown>).$defs ?? {});
+  assert.equal(deliveryDefsJson.includes("\"const\":\"markdown\""), false, "deliver_artifacts 的 MarkdownContent 必须保持内联");
+
+  // 2) 真实 Ajv（validateToolArguments）严格约束回归：合法参数通过，越界/多余字段/坏类型必拒
+  const byName = (name: string) => defs.find(d => d.name === name)!;
+  const inspectTool = byName("inspect_shot_candidates");
+  const validInspect = validateToolArguments(inspectTool as never, {
+    type: "toolCall",
+    id: "tc-1",
+    name: inspectTool.name,
+    arguments: {
+      workId: "work-1",
+      candidates: [{ kind: "artifact_revision", artifactId: "a1", revisionId: "r1", digest: "dig1" }],
+      candidateOffset: 0,
+      candidateLimit: 6,
+    },
+  });
+  assert.equal((validInspect as { workId: string }).workId, "work-1");
+  assert.throws(() => validateToolArguments(inspectTool as never, {
+    type: "toolCall",
+    id: "tc-2",
+    name: inspectTool.name,
+    arguments: { workId: "work-1", candidateLimit: 99 },
+  }), "超出 candidateLimit 上限必须被 Ajv 拒绝");
+  assert.throws(() => validateToolArguments(inspectTool as never, {
+    type: "toolCall",
+    id: "tc-3",
+    name: inspectTool.name,
+    arguments: { workId: "work-1", unexpectedField: true },
+  }), "additionalProperties:false 多余字段必须被 Ajv 拒绝");
+  assert.throws(() => validateToolArguments(inspectTool as never, {
+    type: "toolCall",
+    id: "tc-4",
+    name: inspectTool.name,
+    arguments: { workId: "" },
+  }), "空 workId（minLength:1）必须被 Ajv 拒绝");
+
+  const planTool = byName("plan_mixed_cut");
+  const validPlan = validateToolArguments(planTool as never, {
+    type: "toolCall",
+    id: "tc-5",
+    name: planTool.name,
+    arguments: {
+      workId: "work-1",
+      inputs: [{ kind: "blob", blobId: "b1", digest: "d1" }],
+      segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000 }],
+    },
+  });
+  assert.equal((validPlan as { workId: string }).workId, "work-1");
+  assert.throws(() => validateToolArguments(planTool as never, {
+    type: "toolCall",
+    id: "tc-6",
+    name: planTool.name,
+    arguments: {
+      workId: "work-1",
+      inputs: [{ kind: "blob", blobId: "b1", digest: "d1" }],
+      segments: [{ kind: "video", inputSlot: 99, startMs: 0, durationMs: 2000 }],
+    },
+  }), "inputSlot 越界（maximum:23）必须被 Ajv 拒绝");
+
+  const validDelivery = validateToolArguments(deliveryDef as never, {
+    type: "toolCall",
+    id: "tc-7",
+    name: deliveryDef.name,
+    arguments: {
+      items: [{ mode: "create", title: "脚本", kind: "script", content: { format: "markdown", text: "正文" } }],
+    },
+  });
+  assert.equal(((validDelivery as { items: Array<{ title: string }> }).items)[0]!.title, "脚本");
+  assert.throws(() => validateToolArguments(deliveryDef as never, {
+    type: "toolCall",
+    id: "tc-8",
+    name: deliveryDef.name,
+    arguments: { items: [{ mode: "create", title: "", kind: "script", content: { format: "markdown", text: "正文" } }] },
+  }), "deliver_artifacts 空标题必须被 Ajv 拒绝");
 });

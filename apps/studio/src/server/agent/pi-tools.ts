@@ -3412,9 +3412,9 @@ export function buildAgentTools(
     })()
     : null;
 
-  // 仅对体积最大的 3 个复合制作/剪辑工具启用无损局部 $defs 去重与短名重命名，ToolDelivery 与小工具一律走原有路径以保零风险；
-  // 校验语义与 Ajv/Gemini 净化 100% 等价，同时保持 64k 上下文预算余量。
-  const COMPACT_REF_DEFS = new Set(["ToolPrepareProposal", "ToolRenderProject", "ToolEditVideo"]);
+  // 对大体积复合工具启用无损局部 $defs 去重与短名重命名（ToolDelivery 保持 MarkdownContent 内联与原分支，仅重命名局部 $defs），
+  // 保持 Ajv 与 Gemini 净化语义一致，为 64k 上下文预算留出余量。
+  const COMPACT_REF_DEFS = new Set(["ToolPrepareProposal", "ToolRenderProject", "ToolEditVideo", "ToolDelivery", "ToolPublishProject"]);
   const sharedDescriptions = new Set<string>();
   const schemaOf = (defName: string) => inlineSchema(defName, sharedDescriptions, {
     stripRootDescription: true,
@@ -3973,7 +3973,7 @@ export function buildAgentTools(
     name: "update_work_memory",
     label: "更新作品创作记忆",
     description: "按 workId 维护创作约束/衣着/对白/镜头来源与小样状态（默认 merge，禁跨作品）。",
-    parameters: Type.Object({
+    parameters: compactSchemaDefs(Type.Object({
       workId: Type.String({ minLength: 1, maxLength: 64 }),
       mode: Type.Optional(stringEnum(["merge", "replace"])),
       goal: Type.Optional(Type.Object({
@@ -4032,7 +4032,7 @@ export function buildAgentTools(
         endMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400_000 })),
         lockCut: Type.Optional(Type.Boolean()),
       }))),
-    }),
+    }), false),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       if (!(tools instanceof BusinessTools)) {
@@ -4109,7 +4109,7 @@ export function buildAgentTools(
       name: "plan_mixed_cut",
       label: "规划混剪口型与节奏",
       description: "在 render_project(mixed_concat) 前只读测算本机源音与配音词界/包络：自动计算有证据的口播入点、timeAnchors 与起播留白，检测并仅用你显式选定的语义授权空镜（cutawayInputs）修复同源同机位硬跳剪，防不足 1 秒无意义尾镜（自动保护图片片尾/有声尾镜/锁定切点），核对已认可字幕轨与成片偏移（不改已校对轨、不裁配音、不造片、不外发帧或未授权转写、不声称音素同步）；缺证据时返回可执行替代方案，推荐结果送 render_project 时不重复修剪。",
-      parameters: Type.Object({
+      parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         inputs: Type.Array(
           Type.Union([
@@ -4208,7 +4208,7 @@ export function buildAgentTools(
             "cut_point",
           ]), { maxItems: 6 })),
         }, { additionalProperties: false }), { minItems: 1, maxItems: 24 })),
-      }, { additionalProperties: false }),
+      }, { additionalProperties: false }), false),
       async execute(toolCallId, args, signal) {
         const context = requireContext(holder, toolCallId);
         const result = await tools.planMixedCut(
@@ -4250,7 +4250,7 @@ export function buildAgentTools(
       name: "inspect_shot_candidates",
       label: "导演选镜实测取帧",
       description: "按本作品已授权参考图、现行脚本/旧稿与候选素材实测去重低清关键帧（疑点加密）、对白匹配与跨镜连续性，颁发服务端取帧收据；缺省自动分批遍历本作品就绪候选并返回 candidatePagination（总数/已覆盖/剩余/nextOffset），有剩余时按 nextOffset 传 candidateOffset/candidateLimit 续取且不重发已看图片；绝不凭文件名或自称，无合格片引导原提案门 prepare_production 补缺或披露无法核验项。",
-      parameters: Type.Object({
+      parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         candidates: Type.Optional(Type.Array(shotSelectionInputRefSchema(), { minItems: 1, maxItems: 12 })),
         candidateOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000 })),
@@ -4272,7 +4272,7 @@ export function buildAgentTools(
         includeDialogue: Type.Optional(Type.Boolean()),
         maxFramesPerCandidate: Type.Optional(Type.Integer({ minimum: 1, maximum: 8 })),
         forceRefresh: Type.Optional(Type.Boolean()),
-      }, { additionalProperties: false }),
+      }, { additionalProperties: false }), false),
       async execute(toolCallId, args, signal) {
         const context = requireContext(holder, toolCallId);
         const { result, blocks, privateEditMedia } = await tools.inspectShotCandidates(
@@ -4416,8 +4416,8 @@ export function inlineSchema(
 }
 
 /**
- * 在单个工具 Schema 内部执行无损结构去重与局部 $defs 短名重命名（JSON Schema 严格等价，Ajv 与 Gemini 净化语义 100% 保持）：
- * 1) 仅在合法 Schema 位置（根/items/properties 子值/anyOf/oneOf/allOf/if/then/else/not）提取重复 ≥2 次且严格省字节的子 Schema；
+ * 在单个工具 Schema 内部执行局部 $defs 结构去重与短名重命名（保持 JSON Schema 结构语义与 Ajv/Gemini 净化兼容）：
+ * 1) 仅在合法 Schema 位置（根/items/properties 子值/anyOf/oneOf/allOf/if/then/else/not）提取重复 ≥2 次且净省字节的子 Schema；
  * 2) ToolDelivery 的 MarkdownContent 保持内联，确保 Ajv coerceTypes 与 beforeToolCall 拦截路径不变；
  * 3) 将局部 $defs 键按引用频次重命名为短标识 d0/d1/...，消除长类型名在 $ref 中的重复占位。
  */
@@ -4470,16 +4470,16 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
     return out;
   };
 
-  // 两轮自底向上结构提取：先抽重复叶子/中层对象，再抽重复外层复合数组/对象（如 ToolEditVideo 的 visualPatches/dataCards）。
+  // 多轮自底向上结构提取：支持抽取重复中/小标量与复合对象（含跨轮内层去重，保持严格无环 DAG）；
   // ToolDelivery 保留原始分支结构（仅做局部 $defs 短名重命名），确保 Ajv coerceTypes 与 beforeToolCall 严格类型拦截路径不变。
   let syntheticSeq = 0;
-  for (let round = 0; !keepMarkdownInline && round < 2; round++) {
+  for (let round = 0; !keepMarkdownInline && round < 3; round++) {
     const freq = new Map<string, { count: number; sample: Record<string, unknown> }>();
     const countNode = (sub: Record<string, unknown>): Record<string, unknown> => {
       mapSchemaChildren(sub, countNode);
       if (typeof sub.$ref !== "string" && !isMarkdownBranch(sub)) {
         const serialized = JSON.stringify(sub);
-        if (serialized.length >= 64) {
+        if (serialized.length >= 32) {
           const entry = freq.get(serialized);
           if (entry) entry.count += 1;
           else freq.set(serialized, { count: 1, sample: sub });
@@ -4495,11 +4495,12 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
     }
     // 选择不互相包含且净省字符最多的一批重复子 Schema 抽入 $defs。
     const candidates = [...freq.entries()]
-      .filter(([s, info]) => info.count >= 2 && info.count * s.length > (s.length + 12) + info.count * 24)
+      .filter(([s, info]) => info.count >= 2 && info.count * s.length > (s.length + 10) + info.count * 22)
       .sort((a, b) => b[0].length - a[0].length);
     if (candidates.length === 0) break;
 
     const extracted = new Map<string, string>();
+    const addedThisRound = new Set<string>();
     for (const [serialized, info] of candidates) {
       let alreadyCovered = false;
       for (const picked of extracted.keys()) {
@@ -4509,21 +4510,21 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
       const name = `_s${syntheticSeq++}`;
       defs[name] = structuredClone(info.sample);
       extracted.set(serialized, name);
+      addedThisRound.add(name);
     }
     if (extracted.size === 0) break;
 
     const replaceNode = (sub: Record<string, unknown>): Record<string, unknown> => {
-      if (typeof sub.$ref !== "string") {
-        const hit = extracted.get(JSON.stringify(sub));
-        if (hit) return { $ref: `#/$defs/${hit}` };
-      }
+      if (typeof sub.$ref === "string") return sub;
+      const hit = extracted.get(JSON.stringify(sub));
+      if (hit) return { $ref: `#/$defs/${hit}` };
       return mapSchemaChildren(sub, replaceNode) as Record<string, unknown>;
     };
     const nextRoot = mapSchemaChildren(root, replaceNode) as Record<string, unknown>;
     for (const key of Object.keys(root)) delete root[key];
     Object.assign(root, nextRoot);
     for (const [defName, defVal] of Object.entries(defs)) {
-      if (extracted.size > 0 && defName.startsWith("_s")) continue;
+      if (addedThisRound.has(defName)) continue;
       if (defVal && typeof defVal === "object" && !Array.isArray(defVal)) {
         defs[defName] = mapSchemaChildren(defVal, replaceNode);
       }
