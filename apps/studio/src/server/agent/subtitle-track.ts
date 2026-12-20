@@ -49,6 +49,15 @@ const MAX_CUE_MS = 5200;
 const MAX_CUE_CHARS = 66;
 const PAUSE_BREAK_MS = 420;
 const EDGE_SNAP_MS = 380;
+// 无原稿子句标点处的停顿分句阈值：仅在逗号/分号/冒号/破折号伴随真实停顿时拆句，
+// 保护无停顿连读、首个短语（如时间/地点引入语）与末尾极短尾词。
+const CLAUSE_PAUSE_WORD_GAP_MS = 260;
+const CLAUSE_PAUSE_BREATH_WORD_GAP_MS = 180;
+const CLAUSE_PAUSE_BREATH_SILENCE_MS = 180;
+const MIN_CLAUSE_CUE_UNITS = 7;
+const MIN_CLAUSE_CUE_MS = 1200;
+const MIN_CLAUSE_TAIL_UNITS = 3.5;
+const MIN_CLAUSE_TAIL_MS = 700;
 
 const HARD_END_RE = /[。！？.!?][”’"'）)》】」』]?\s*$/u;
 const CLAUSE_END_RE = /[，,；;：:—–][”’"'）)》】」』]?\s*$/u;
@@ -69,6 +78,76 @@ function isAbbrevEnd(piece: string, prev: string, next: string): boolean {
   if (!INITIAL_DOT_RE.test(t)) return false;
   const nt = next.trim();
   return /^[A-Za-z]\./.test(nt) || (INITIAL_DOT_RE.test(prev.trim()) && /^[a-z\p{Script=Han}]/u.test(nt));
+}
+
+function isHardSentenceEnd(piece: string, prev: string, next: string): boolean {
+  return (
+    HARD_END_RE.test(piece)
+    && !isAbbrevEnd(piece, prev, next)
+    && !(/\d\.\s*$/u.test(piece) && /^\s*\d/u.test(next))
+  );
+}
+
+function contentVisualUnits(text: string): number {
+  let units = 0;
+  for (const ch of text) {
+    if (/[A-Za-z0-9]/.test(ch)) units += 0.5;
+    else if (/[\p{L}\p{N}]/u.test(ch)) units += 1;
+  }
+  return units;
+}
+
+function hasAcousticPauseBetween(
+  endMs: number,
+  nextStartMs: number,
+  starts: readonly number[],
+  ends: readonly number[],
+): boolean {
+  if (!starts.length || !ends.length || nextStartMs <= endMs) return false;
+  let endEdge: number | null = null;
+  let bestEndDist = Infinity;
+  for (const e of ends) {
+    if (e > nextStartMs) continue;
+    const dist = Math.abs(e - endMs);
+    if (dist <= EDGE_SNAP_MS && dist < bestEndDist) {
+      bestEndDist = dist;
+      endEdge = e;
+    }
+  }
+  if (endEdge === null) return false;
+  let nextStartEdge: number | null = null;
+  for (const s of starts) {
+    if (s <= endEdge) continue;
+    if (nextStartEdge === null || s < nextStartEdge) nextStartEdge = s;
+  }
+  return (
+    nextStartEdge !== null
+    && nextStartEdge >= endMs
+    && Math.abs(nextStartEdge - nextStartMs) <= EDGE_SNAP_MS
+    && nextStartEdge - endEdge >= CLAUSE_PAUSE_BREATH_SILENCE_MS
+  );
+}
+
+function hasSufficientUnscriptedTail(
+  words: readonly SpeechBoundary[],
+  nextIndex: number,
+  duration: number,
+): boolean {
+  const tailStart = words[nextIndex]!.offsetMs;
+  let units = 0;
+  let prevNonEmpty = "";
+  for (let j = nextIndex; j < words.length; j++) {
+    const w = words[j]!;
+    const wEnd = Math.min(duration, w.offsetMs + w.durationMs);
+    units += contentVisualUnits(w.text);
+    if (units >= MIN_CLAUSE_TAIL_UNITS || wEnd - tailStart >= MIN_CLAUSE_TAIL_MS) return true;
+    const following = words[j + 1];
+    if (!following) break;
+    if (following.offsetMs - wEnd >= PAUSE_BREAK_MS) break;
+    if (isHardSentenceEnd(w.text, prevNonEmpty, following.text)) break;
+    if (w.text.trim()) prevNonEmpty = w.text;
+  }
+  return false;
 }
 
 function isAtomicBoundary(left: string, prev: string, right: string): boolean {
@@ -112,22 +191,49 @@ export function speechCues(
   };
 
   if (script === undefined) {
-    let from = 0, label = "";
+    let from = 0, label = "", prevNonEmpty = "";
     for (let i = 0; i < words.length; i++) {
       const word = words[i]!, next = words[i + 1], piece = word.text;
       if (needsJoinSpace(label, piece)) label += " ";
       label += piece;
       const end = Math.min(duration, word.offsetMs + word.durationMs);
+      const nextText = next?.text ?? "";
+      const wordGapMs = next ? next.offsetMs - end : Infinity;
+      const cueDurMs = end - words[from]!.offsetMs;
+      const hardEnd = next ? isHardSentenceEnd(piece, prevNonEmpty, nextText) : true;
+      const clausePauseBreak = Boolean(
+        next
+        && !hardEnd
+        && CLAUSE_END_RE.test(piece)
+        && !(/\d,\s*$/u.test(piece) && /^\s*\d/u.test(nextText))
+        && (
+          wordGapMs >= CLAUSE_PAUSE_WORD_GAP_MS
+          || (
+            wordGapMs >= CLAUSE_PAUSE_BREATH_WORD_GAP_MS
+            && hasAcousticPauseBetween(end, next.offsetMs, timing.starts, timing.ends)
+          )
+        )
+        && (() => {
+          const leftUnits = contentVisualUnits(label);
+          const leftReady = from === 0
+            ? leftUnits >= MIN_CLAUSE_CUE_UNITS
+            : leftUnits >= MIN_CLAUSE_CUE_UNITS || (leftUnits >= 4 && cueDurMs >= MIN_CLAUSE_CUE_MS);
+          return leftReady && hasSufficientUnscriptedTail(words, i + 1, duration);
+        })(),
+      );
+      if (piece.trim()) prevNonEmpty = piece;
       if (
         next &&
-        next.offsetMs - end < PAUSE_BREAK_MS &&
-        (!/[。！？.!?][”’"']?\s*$/u.test(piece) || /^(Mr|Ms|Mrs|Dr)\.$/i.test(piece.trim())) &&
+        wordGapMs < PAUSE_BREAK_MS &&
+        !hardEnd &&
+        !clausePauseBreak &&
         label.length < MAX_CUE_CHARS &&
-        end - words[from]!.offsetMs < MAX_CUE_MS
+        cueDurMs < MAX_CUE_MS
       )
         continue;
       emitCue(from, i, label);
       label = "";
+      prevNonEmpty = "";
       from = i + 1;
     }
     validateCues(cues, duration);
@@ -141,7 +247,7 @@ export function speechCues(
     const next = words[i + 1], piece = labels[i]!, nextPiece = labels[i + 1] ?? "";
     const end = Math.min(duration, words[i]!.offsetMs + words[i]!.durationMs);
     const realPause = Boolean(next && next.offsetMs - end >= PAUSE_BREAK_MS);
-    if (HARD_END_RE.test(piece) && !isAbbrevEnd(piece, prevNonEmpty, nextPiece) && !(/\d\.\s*$/u.test(piece) && /^\s*\d/u.test(nextPiece))) {
+    if (isHardSentenceEnd(piece, prevNonEmpty, nextPiece)) {
       pendingHardEnd = true;
     }
     if (piece.trim()) prevNonEmpty = piece;

@@ -33,6 +33,7 @@ import { reviewedNarration } from "../src/server/agent/subtitle-service.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { runRow, snapshotFor } from "../src/server/agent/production-store.js";
 import {
+  inspectSubtitleLayout,
   projectCues,
   speechCues,
   subtitleAss,
@@ -391,6 +392,138 @@ test("CAP-03 带原稿逐词字幕：长句优先自然标点均衡切分，保�
     assert.deepEqual(numEndCues.map((c) => c.text), ["本次检测共完成12。", "下一阶段立即启动。"]);
     assert.equal(numEndCues[0]!.endMs, numEndWords[5]!.offsetMs + numEndWords[5]!.durationMs);
     assert.equal(numEndCues[1]!.startMs, numEndWords[6]!.offsetMs);
+  }
+});
+
+test("CAP-03 无原稿 ASR 停顿与标点分句：不单拆首短语、三句自然换气、保护小数缩写与真实短尾", () => {
+  // 1) 首短语（4字 840ms）后有 380ms 逗号停顿，绝不单独拆出；后续两个 ~300ms 逗号+换气停顿拆为自然三句且不压字无重叠。
+  {
+    const words = [
+      { text: "清", offsetMs: 0, durationMs: 160 },
+      { text: "晨", offsetMs: 160, durationMs: 220 },
+      { text: "6", offsetMs: 380, durationMs: 180 },
+      { text: "点,", offsetMs: 560, durationMs: 280 },
+      { text: "山", offsetMs: 1220, durationMs: 160 },
+      { text: "间", offsetMs: 1380, durationMs: 200 },
+      { text: "的", offsetMs: 1580, durationMs: 160 },
+      { text: "小", offsetMs: 1740, durationMs: 200 },
+      { text: "店", offsetMs: 1940, durationMs: 180 },
+      { text: "打", offsetMs: 2120, durationMs: 260 },
+      { text: "开", offsetMs: 2380, durationMs: 200 },
+      { text: "了", offsetMs: 2580, durationMs: 200 },
+      { text: "木", offsetMs: 2780, durationMs: 160 },
+      { text: "窗,", offsetMs: 2940, durationMs: 260 },
+      { text: "第一", offsetMs: 3500, durationMs: 260 },
+      { text: "杯", offsetMs: 3760, durationMs: 180 },
+      { text: "咖", offsetMs: 3940, durationMs: 240 },
+      { text: "啡", offsetMs: 4180, durationMs: 180 },
+      { text: "刚", offsetMs: 4360, durationMs: 220 },
+      { text: "刚", offsetMs: 4580, durationMs: 240 },
+      { text: "冲", offsetMs: 4820, durationMs: 180 },
+      { text: "好,", offsetMs: 5000, durationMs: 320 },
+      { text: "街", offsetMs: 5640, durationMs: 140 },
+      { text: "上", offsetMs: 5780, durationMs: 200 },
+      { text: "的人", offsetMs: 5980, durationMs: 240 },
+      { text: "也", offsetMs: 6220, durationMs: 280 },
+      { text: "多", offsetMs: 6500, durationMs: 160 },
+      { text: "了", offsetMs: 6660, durationMs: 160 },
+      { text: "起", offsetMs: 6820, durationMs: 220 },
+      { text: "来。", offsetMs: 7040, durationMs: 160 },
+    ];
+    const cues = speechCues(
+      { words, starts: [20, 1230, 3540, 5680], ends: [930, 3310, 5380, 7320] },
+      7357,
+    );
+    assert.deepEqual(cues, [
+      { id: "cue-1", startMs: 20, endMs: 3310, text: "清晨6点,山间的小店打开了木窗," },
+      { id: "cue-2", startMs: 3540, endMs: 5380, text: "第一杯咖啡刚刚冲好," },
+      { id: "cue-3", startMs: 5680, endMs: 7320, text: "街上的人也多了起来。" },
+    ]);
+    assert.equal(inspectSubtitleLayout(cues, "clean_bottom", undefined, 1920, 1080, 7357).ok, true);
+    assert.equal(inspectSubtitleLayout(cues, "clean_bottom", { safeArea: "mobile_vertical" }, 720, 1280, 7357).ok, true);
+  }
+
+  // 2) 小数点（8. + 5）与千分位逗号（1, + 200）及缩写（Prof. / U.S.）绝不误断句，逗号停顿按意群分句。
+  {
+    const words = [
+      { text: "第一", offsetMs: 0, durationMs: 240 },
+      { text: "趟", offsetMs: 240, durationMs: 260 },
+      { text: "车", offsetMs: 500, durationMs: 260 },
+      { text: "8.", offsetMs: 760, durationMs: 200 },
+      { text: "5", offsetMs: 1220, durationMs: 180 },
+      { text: "发", offsetMs: 1400, durationMs: 300 },
+      { text: "车,", offsetMs: 1700, durationMs: 300 },
+      { text: "票", offsetMs: 2380, durationMs: 180 },
+      { text: "价", offsetMs: 2560, durationMs: 340 },
+      { text: "25", offsetMs: 2900, durationMs: 380 },
+      { text: "元,", offsetMs: 3280, durationMs: 420 },
+      { text: "请", offsetMs: 4020, durationMs: 240 },
+      { text: "提", offsetMs: 4260, durationMs: 200 },
+      { text: "前", offsetMs: 4460, durationMs: 320 },
+      { text: "10", offsetMs: 4780, durationMs: 240 },
+      { text: "分", offsetMs: 5020, durationMs: 240 },
+      { text: "钟", offsetMs: 5260, durationMs: 220 },
+      { text: "到", offsetMs: 5480, durationMs: 180 },
+      { text: "站。", offsetMs: 5660, durationMs: 260 },
+    ];
+    const cues = speechCues({ words, starts: [10, 2410, 4050], ends: [2100, 3790, 6010] }, 6065);
+    assert.deepEqual(cues, [
+      { id: "cue-1", startMs: 10, endMs: 2100, text: "第一趟车8.5发车," },
+      { id: "cue-2", startMs: 2410, endMs: 3790, text: "票价25元," },
+      { id: "cue-3", startMs: 4050, endMs: 6010, text: "请提前10分钟到站。" },
+    ]);
+
+    const enAbbrevWords = [
+      { text: " Prof.", offsetMs: 0, durationMs: 260 },
+      { text: " Chen", offsetMs: 270, durationMs: 260 },
+      { text: " checked", offsetMs: 540, durationMs: 280 },
+      { text: " 1,", offsetMs: 830, durationMs: 180 },
+      { text: "200", offsetMs: 1120, durationMs: 220 },
+      { text: " U.", offsetMs: 1360, durationMs: 160 },
+      { text: "S.", offsetMs: 1530, durationMs: 160 },
+      { text: " samples.", offsetMs: 1700, durationMs: 340 },
+    ];
+    assert.deepEqual(
+      speechCues({ words: enAbbrevWords, starts: [], ends: [] }, 2200).map((c) => c.text),
+      ["Prof. Chen checked 1,200 U.S. samples."],
+    );
+  }
+
+  // 3) 真实短尾答复保留为独立句；英文短句逗号后的极短尾词不孤立拆碎；较短换气静音窗（200ms）配合逗号亦可分句。
+  {
+    const answerWords = [
+      { text: "会议结束以后,", offsetMs: 0, durationMs: 900 },
+      { text: "请把资料发给我。", offsetMs: 1200, durationMs: 1140 },
+      { text: "好。", offsetMs: 2760, durationMs: 360 },
+    ];
+    const answerCues = speechCues({ words: answerWords, starts: [40, 1220, 3030], ends: [970, 2470, 3210] }, 3247);
+    assert.deepEqual(answerCues, [
+      { id: "cue-1", startMs: 40, endMs: 2470, text: "会议结束以后,请把资料发给我。" },
+      { id: "cue-2", startMs: 3030, endMs: 3210, text: "好。" },
+    ]);
+
+    const enWords = [
+      { text: " The", offsetMs: 0, durationMs: 100 },
+      { text: " shop", offsetMs: 100, durationMs: 220 },
+      { text: " opens", offsetMs: 320, durationMs: 360 },
+      { text: " at", offsetMs: 680, durationMs: 220 },
+      { text: " 8,", offsetMs: 900, durationMs: 260 },
+      { text: " yes.", offsetMs: 1440, durationMs: 240 },
+    ];
+    assert.deepEqual(
+      speechCues({ words: enWords, starts: [10, 1480], ends: [1180, 1820] }, 1963),
+      [{ id: "cue-1", startMs: 10, endMs: 1820, text: "The shop opens at 8, yes." }],
+    );
+
+    const breathWords = [
+      { text: "今天我们整理完第一批素材，", offsetMs: 0, durationMs: 1800 },
+      { text: "接下来继续看第二段画面。", offsetMs: 2010, durationMs: 1700 },
+    ];
+    const breathCues = speechCues({ words: breathWords, starts: [20, 2020], ends: [1810, 3720] }, 3800);
+    assert.deepEqual(breathCues.map((c) => c.text), [
+      "今天我们整理完第一批素材，",
+      "接下来继续看第二段画面。",
+    ]);
   }
 });
 
