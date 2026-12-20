@@ -33,7 +33,7 @@ import { promisify } from "node:util";
 import { contractsSchema } from "../../shared/agent/generated/contracts-schema.js";
 import { registerSubtitle, createSubtitle, inspectSubtitleDeliveryStatus, reviewedNarration, transcribeSource, verifyApprovedSubtitlesForRenderWaitUnlock, type SubtitleDeliveryStatus } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
-import type { ToolCreateSubtitles, SubtitleReceipt } from "../../shared/agent/generated/contracts.js";
+import type { ToolCreateSubtitles, SubtitleReceipt, SubtitleStyle, RenderFitMode, MixedConcatSegments, MaterialProvider } from "../../shared/agent/generated/contracts.js";
 import type {
   ArtifactRevision, ContentSource, ContentSourceInput, DeliveryReceipt, MaterialBatch, MaterialImportResult, MaterialSearchResult, MediaContent, OperationRequest,
   ProductionIntent, Proposal, Target, ToolConfirmReview, ToolDelivery, ToolImportMaterial, ToolPrepareProposal,
@@ -53,7 +53,7 @@ import {
   MIXED_CATALOG_KEY, NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
   type ArtifactRow, type ProposalRow, type QuoteCatalog, type RenderFileProbe,
 } from "./artifact-store.js";
-import { extractVideoFrames, probeAudioFile, probeRenderInputs, probeVideoFile, InvalidAudioFile } from "./media-probe.js";
+import { extractVideoFrames, InvalidAudioFile, InvalidAudioOutput, probeAudioFile, probeAudioOutputFile, probeRenderInputs, probeVideoFile } from "./media-probe.js";
 import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
 import { hasExplicitFlowEditInstruction } from "./flow-edit-intent.js";
 import { classifyRenderWaitIntent, evaluateTurnRenderWait, type TurnWaitMessage } from "./render-wait-intent.js";
@@ -70,7 +70,7 @@ import type { CreativeRunner, CreativeWorkspace } from "./creative-runner.js";
 import type { ProductionService } from "./production-service.js";
 import { readMusicChart } from "./music-charts.js";
 import { NewsNowClient } from "./newsnow-client.js";
-import { StockClient, type StockCandidateInput } from "./stock-providers.js";
+import { StockClient, STOCK_PROVIDERS, type StockCandidateInput } from "./stock-providers.js";
 import { StockKindUnsupportedError, StockUnavailableError } from "./stock-http.js";
 import { getScopedProposal, getScopedRunRow, listProductionIndex } from "./production-index.js";
 import { searchLibraryAssetMetadata } from "./library-assets.js";
@@ -82,7 +82,7 @@ import {
   type LocalLibraryReuseResult,
 } from "./library-reuse.js";
 import { operationsFor, specFor, toRun, runSegments, type RunRow } from "./production-store.js";
-import { getMessageRow, getRequestRow, nextSeq, saveAssistantMessage, type MessageRow, type RequestRow } from "./conversation-store.js";
+import { getMessageRow, getRequestRow, lookupCommandReceipt, nextSeq, saveAssistantMessage, storeCommandReceipt, type MessageRow, type RequestRow } from "./conversation-store.js";
 import {
   armProposalContinuation,
   assertContinuationToolAllowed,
@@ -102,6 +102,42 @@ import {
   type DirectorWorkMemoryPatch,
 } from "./director/work-memory.js";
 import { digestOf, newAgentId, type AgentClock } from "./util.js";
+import {
+  allocateUniformVideoSegments,
+  COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
+  MAX_COMPOSE_SUBTITLED_AUDIO_CANDIDATES,
+  MAX_SUBTITLE_SHORTCUT_RENDER_MS,
+  resolveSubtitleShortcut,
+  resolveSubtitleUploadShortcut,
+  SUBTITLE_FROM_UPLOAD_TOOL_NAME,
+} from "./subtitle-shortcut.js";
+
+export interface ToolSubtitleFromUpload {
+  title?: string;
+  stylePreset?: SubtitleStyle;
+}
+
+export interface ToolComposeSubtitledAudio {
+  candidateIds: [string, ...string[]];
+  title?: string;
+  fitMode?: RenderFitMode;
+  subtitleMode?: "burn_in" | "soft";
+}
+
+function selectRenderFps(frameRate: number | null | undefined): 24 | 25 | 30 | 60 {
+  if (typeof frameRate !== "number" || !Number.isFinite(frameRate) || frameRate <= 0) return 24;
+  const supported = [24, 25, 30, 60] as const;
+  let best: 24 | 25 | 30 | 60 = 24;
+  let bestDiff = Math.abs(frameRate - best);
+  for (const candidate of supported) {
+    const diff = Math.abs(frameRate - candidate);
+    if (diff < bestDiff) {
+      best = candidate;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
 
 // Pi 工具层：业务函数实现 ports.PiBusinessTools（可直接被测试重放），
 // Pi SDK 按 ToolDefinition 的 canonical Schema 校验参数；包装器只注入当前请求上下文。
@@ -1069,7 +1105,12 @@ export class BusinessTools implements PiBusinessTools {
     return { sources: sources as [TrendSnapshot, ...TrendSnapshot[]], retrievedAt: this.clock(), topics: config.topics };
   }
 
-  async importMaterial(context: RequestContext, input: ToolImportMaterial, signal?: AbortSignal): Promise<MaterialImportResult> {
+  async importMaterial(
+    context: RequestContext,
+    input: ToolImportMaterial,
+    signal?: AbortSignal,
+    onProgress?: (receivedBytes: number, totalBytes?: number) => void,
+  ): Promise<MaterialImportResult> {
     const request = this.requireRunningRequest(context);
     this.assertBoundContinueSourceActive(request, context);
     assertContinuationToolAllowed(this.db, context.requestId, "import_material", { workId: input.workId ?? null });
@@ -1078,7 +1119,7 @@ export class BusinessTools implements PiBusinessTools {
     if (!this.materials || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "素材下载通道未装配。");
     return importMaterial(this.db, this.clock, this.blobs, this.materials.workRoot, this.stockClient(), {
       ownerId: context.actorId, conversationId: context.conversationId, requestId: context.requestId,
-    }, { executionEpoch: context.executionEpoch }, input.candidateId, signal, input.usage);
+    }, { executionEpoch: context.executionEpoch }, input.candidateId, signal, input.usage, onProgress);
   }
 
   async deliverArtifacts(context: RequestContext, input: ToolDelivery): Promise<DeliveryReceipt> {
@@ -1918,7 +1959,12 @@ export class BusinessTools implements PiBusinessTools {
     return originals;
   }
 
-  async renderProject(context: RequestContext, input: ToolRenderProject, parent?: string): Promise<LocalCreationReceipt> {
+  async renderProject(
+    context: RequestContext,
+    input: ToolRenderProject,
+    parent?: string,
+    beforeAdmit?: () => void,
+  ): Promise<LocalCreationReceipt> {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     if (!this.production || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "免费本地渲染通道未装配。");
@@ -1991,6 +2037,7 @@ export class BusinessTools implements PiBusinessTools {
       }
       this.assertRenderWaitCleared(current, context, input, probes);
     }
+    beforeAdmit?.();
     const batch = originals.length === 1 && !parent ? originals[0] : undefined;
     const alignText = activeContinuation ? "按原目标" : request.text;
     const project = batch ? alignFlowOriginals(input, alignText, batch.plan, operationsFor(this.db, batch.run.id), probes) : input;
@@ -2117,6 +2164,340 @@ export class BusinessTools implements PiBusinessTools {
       commandId, expectedRevision: work.revision,
       source: input.source, stylePreset: input.stylePreset ?? "clean_bottom",
     }, subtitleRequest, signal);
+  }
+
+  canUseSubtitleFromUpload(): boolean {
+    return Boolean(this.blobs);
+  }
+
+  canUseComposeSubtitledAudio(): boolean {
+    return Boolean(this.materials && this.blobs && this.production);
+  }
+
+  async subtitleFromUpload(
+    context: RequestContext,
+    input: ToolSubtitleFromUpload = {},
+    signal?: AbortSignal,
+  ): Promise<SubtitleReceipt> {
+    if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "字幕素材存储未装配。");
+    const request = this.requireRunningRequest(context);
+    if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续生成字幕。");
+    assertContinuationToolAllowed(this.db, context.requestId, "create_subtitles");
+    if (context.actionSourceMessageId !== request.message_id) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "本回合已收到新消息，不再满足单上传纯字幕快捷条件。");
+    }
+    // 同请求已成功落库时直接幂等回放，防止重复建作品。
+    const existing = lookupCommandReceipt<SubtitleReceipt>(this.db, {
+      ownerId: context.actorId,
+      operation: "subtitleFromUpload",
+      targetId: context.requestId,
+      commandId: context.requestId,
+    });
+    if (existing.kind === "accepted") {
+      const stored = existing.receipt;
+      const status = this.inspectSubtitleDeliveryStatus(context, stored);
+      return status.cueCount !== null && stored.cueCount === undefined ? { ...stored, cueCount: status.cueCount } : stored;
+    }
+
+    // 若本请求先前已建好唯一正常作品但识音失败，同请求重试直接复用该作品，不删作品/事件也不重复堆空作品。
+    const priorWorkReceipt = lookupCommandReceipt<{ workId: string }>(this.db, {
+      ownerId: context.actorId,
+      operation: "subtitleFromUploadWork",
+      targetId: context.requestId,
+      commandId: context.requestId,
+    });
+    const reusableWorkId = priorWorkReceipt.kind === "accepted" ? priorWorkReceipt.receipt.workId : undefined;
+    const shortcut = resolveSubtitleUploadShortcut(
+      this.db,
+      context.requestId,
+      context.actionSourceMessageId,
+      reusableWorkId ? { reusableWorkId } : undefined,
+    );
+    if (!shortcut) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前回合不再满足单上传纯字幕快捷条件，请回退常规流程处理。");
+    }
+
+    const title = input.title?.trim() || shortcut.defaultTitle;
+    const stylePreset: SubtitleStyle = input.stylePreset ?? "clean_bottom";
+    let workId = reusableWorkId;
+    if (!workId) {
+      const work = await this.startWork(context, { title });
+      workId = work.id;
+      this.db.transaction(() => {
+        storeCommandReceipt(this.db, this.clock(), {
+          ownerId: context.actorId,
+          operation: "subtitleFromUploadWork",
+          targetId: context.requestId,
+          commandId: context.requestId,
+        }, { source: shortcut.source }, { workId });
+      })();
+    }
+
+    const receipt = await this.createSubtitles(context, {
+      workId,
+      source: shortcut.source,
+      stylePreset,
+    }, signal);
+    this.db.transaction(() => {
+      storeCommandReceipt(this.db, this.clock(), {
+        ownerId: context.actorId,
+        operation: "subtitleFromUpload",
+        targetId: context.requestId,
+        commandId: context.requestId,
+      }, { source: shortcut.source, stylePreset }, receipt);
+    })();
+    return receipt;
+  }
+
+  async composeSubtitledAudio(
+    context: RequestContext,
+    input: ToolComposeSubtitledAudio,
+    signal?: AbortSignal,
+    onProgress?: (receivedBytes: number, totalBytes?: number) => void,
+  ): Promise<LocalCreationReceipt> {
+    if (!this.materials || !this.blobs || !this.production) {
+      throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地素材导入或渲染通道未装配。");
+    }
+    const request = this.requireRunningRequest(context);
+    if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续合成视频。");
+    assertContinuationToolAllowed(this.db, context.requestId, "render_project");
+    if (context.actionSourceMessageId !== request.message_id) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "本回合已收到新消息，不再满足字幕继续制作快捷条件。");
+    }
+    const shortcut = resolveSubtitleShortcut(this.db, context.requestId, context.actionSourceMessageId);
+    if (!shortcut || shortcut.kind !== "continue") {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前回合不再满足字幕继续制作快捷条件（版本已变化、存在其他任务或授权失效），请刷新并回退常规流程。");
+    }
+    this.assertBoundContinueSourceActive(request, context, {
+      revisions: [{ artifactId: shortcut.subtitleSource.artifactId, revisionId: shortcut.subtitleSource.revisionId }],
+      sources: [shortcut.subtitleSource, shortcut.audioSource],
+      reviewInputs: [{ groupId: shortcut.groupId, itemId: shortcut.itemId, source: shortcut.subtitleSource }],
+    });
+
+    const reverifyContinueShortcut = (stageNote: string): void => {
+      const liveRequest = this.requireRunningRequest(context);
+      if (liveRequest.delivery_closed) {
+        throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续合成视频。");
+      }
+      if (context.actionSourceMessageId !== liveRequest.message_id) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", `${stageNote}收到新插话，已阻止本次自动合成，请按最新指令处理。`);
+      }
+      const rechecked = resolveSubtitleShortcut(this.db, context.requestId, context.actionSourceMessageId);
+      if (
+        !rechecked
+        || rechecked.kind !== "continue"
+        || rechecked.workId !== shortcut.workId
+        || rechecked.groupId !== shortcut.groupId
+        || rechecked.itemId !== shortcut.itemId
+        || rechecked.subtitleSource.artifactId !== shortcut.subtitleSource.artifactId
+        || rechecked.subtitleSource.revisionId !== shortcut.subtitleSource.revisionId
+        || rechecked.subtitleSource.digest !== shortcut.subtitleSource.digest
+        || rechecked.audioBlobId !== shortcut.audioBlobId
+      ) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", `${stageNote}会话出现新插话、字幕换稿或状态变化，已阻止继续合成，请刷新核对最新状态。`);
+      }
+      this.assertBoundContinueSourceActive(liveRequest, context, {
+        revisions: [{ artifactId: shortcut.subtitleSource.artifactId, revisionId: shortcut.subtitleSource.revisionId }],
+        sources: [shortcut.subtitleSource, shortcut.audioSource],
+        reviewInputs: [{ groupId: shortcut.groupId, itemId: shortcut.itemId, source: shortcut.subtitleSource }],
+      });
+    };
+
+    const candidateIds = Array.isArray(input.candidateIds) ? input.candidateIds : [];
+    if (candidateIds.length < 1 || candidateIds.length > MAX_COMPOSE_SUBTITLED_AUDIO_CANDIDATES) {
+      throw new AgentToolError("INVALID_INPUT", `请选择 1 到 ${MAX_COMPOSE_SUBTITLED_AUDIO_CANDIDATES} 个本轮搜索返回的免费视频候选 candidateId。`);
+    }
+    if (new Set(candidateIds).size !== candidateIds.length) {
+      throw new AgentToolError("INVALID_INPUT", "candidateIds 不能重复传入同一候选，请选择足够时长或不同的免费视频素材。");
+    }
+
+    // 严格核对每个 candidateId 均来自本回合 search_materials 的免费视频候选，阻断跨轮/跨作品/非视频/任意地址注入。
+    const candidateQuery = this.db.prepare(`
+      SELECT c.id, c.kind, c.request_id, c.metadata_json, b.work_id
+      FROM material_candidates c
+      LEFT JOIN material_search_batches b ON b.id = c.batch_id
+      WHERE c.id = ? AND c.owner_id = ? AND c.conversation_id = ?
+    `);
+    for (const candidateId of candidateIds) {
+      const row = candidateQuery.get(candidateId, context.actorId, context.conversationId) as {
+        id: string;
+        kind: string;
+        request_id: string;
+        metadata_json: string;
+        work_id: string | null;
+      } | undefined;
+      if (!row || row.request_id !== context.requestId) {
+        throw new AgentToolError("INVALID_INPUT", `候选 ${candidateId} 不是本回合免费素材搜索的结果，请先调用 search_materials 再选择本轮 candidateId。`);
+      }
+      if (row.kind !== "video") {
+        throw new AgentToolError("INVALID_INPUT", `候选 ${candidateId} 不是视频素材，请从免费视频搜索结果中选择。`);
+      }
+      if (row.work_id !== null && row.work_id !== shortcut.workId) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", `候选 ${candidateId} 归属其他作品批次，不能用于当前作品合成。`);
+      }
+      const metadata = JSON.parse(row.metadata_json) as { provider?: MaterialProvider };
+      const provider = metadata.provider ?? "pexels";
+      const adapter = STOCK_PROVIDERS[provider];
+      if (!adapter || !adapter.kinds.includes("video")) {
+        throw new AgentToolError("INVALID_INPUT", `候选 ${candidateId} 来源不支持免费视频采用。`);
+      }
+    }
+
+    // 复用标准 importMaterial（含域名白名单、体积上限、ffprobe 与来源登记），单候选直传 (received, total)，多候选累加已下载字节。
+    const importedClips: Array<{
+      candidateId: string;
+      blobId: string;
+      digest: string;
+      videoDurationMs: number;
+      frameRate: number | null;
+      displayWidth: number;
+      displayHeight: number;
+    }> = [];
+    let completedBytes = 0;
+    const singleCandidate = candidateIds.length === 1;
+    for (const [index, candidateId] of candidateIds.entries()) {
+      // 多片导入之间复核停手、插话或字幕换稿，命中即刻中止，不再发起后续片段下载。
+      if (index > 0) reverifyContinueShortcut("多段素材下载期间");
+      const imported = await this.importMaterial(
+        context,
+        { candidateId, workId: shortcut.workId },
+        signal,
+        onProgress
+          ? (receivedBytes, totalBytes) => {
+            if (singleCandidate) onProgress(receivedBytes, totalBytes);
+            else onProgress(completedBytes + receivedBytes, undefined);
+          }
+          : undefined,
+      );
+      const blob = this.blobs.get(context.actorId, imported.blobId);
+      this.blobs.verify(blob);
+      completedBytes += blob.size_bytes;
+      const videoProbe = await probeVideoFile(this.blobs.filePath(blob.digest), "ffprobe", signal);
+      const displayWidth = videoProbe.displayWidth ?? videoProbe.width;
+      const displayHeight = videoProbe.displayHeight ?? videoProbe.height;
+      if (videoProbe.videoDurationMs <= 0 || Math.min(displayWidth, displayHeight) < 360) {
+        throw new AgentToolError("INVALID_INPUT", `候选 ${candidateId} 的视频有效时长或分辨率（${displayWidth}×${displayHeight}）不满足成片要求，请重新选择清晰的免费视频候选。`);
+      }
+      importedClips.push({
+        candidateId,
+        blobId: imported.blobId,
+        digest: imported.digest,
+        videoDurationMs: videoProbe.videoDurationMs,
+        frameRate: videoProbe.frameRate ?? null,
+        displayWidth,
+        displayHeight,
+      });
+    }
+
+    // 音频探测前先做一次复核，避免已停手/换稿/插话仍继续解码音频。
+    reverifyContinueShortcut("素材下载期间");
+    const audioBlob = this.blobs.get(context.actorId, shortcut.audioBlobId);
+    this.blobs.verify(audioBlob);
+    let audioDurationProbedMs: number;
+    try {
+      audioDurationProbedMs = (await probeAudioOutputFile(this.blobs.filePath(audioBlob.digest), signal)).durationMs;
+    } catch (error) {
+      if (error instanceof InvalidAudioOutput) {
+        throw new AgentToolError("INVALID_INPUT", `原上传音频无法作为合成旁白解码：${error.message}`);
+      }
+      throw error;
+    }
+    // 最后一次异步探测 await 返回后、提交渲染前同步复核，消除探测等待期间的新插话/停手/换稿时间窗。
+    reverifyContinueShortcut("音频探测期间");
+    const targetDurationMs = Math.max(audioDurationProbedMs, shortcut.audioDurationMs);
+    if (targetDurationMs <= 0 || targetDurationMs > MAX_SUBTITLE_SHORTCUT_RENDER_MS) {
+      throw new AgentToolError("INVALID_INPUT", `原上传音频时长 ${(targetDurationMs / 1000).toFixed(1)}s 超出本地混剪 120s 上限。`);
+    }
+
+    const allocation = allocateUniformVideoSegments(
+      importedClips.map((clip, index) => ({ inputSlot: index, videoDurationMs: clip.videoDurationMs })),
+      targetDurationMs,
+    );
+    if (!allocation.ok) {
+      if (allocation.reason === "too_many_clips") {
+        throw new AgentToolError(
+          "INVALID_INPUT",
+          `所选免费视频段数过多（${importedClips.length} 段），按原上传音频总长 ${(allocation.targetDurationMs / 1000).toFixed(1)}s 均分后单段过短，请减少 candidateIds 数量后重试。`,
+        );
+      }
+      const deficitSec = ((allocation.targetDurationMs - allocation.totalAvailableMs) / 1000).toFixed(1);
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `所选免费视频素材总可用时长为 ${(allocation.totalAvailableMs / 1000).toFixed(1)}s，短于原上传音频时长 ${(allocation.targetDurationMs / 1000).toFixed(1)}s，无法按正常 1x 匀速完整覆盖全段（本工具不加速、不循环拉伸、不截断原声）。请重新搜索更长的免费视频，或一次传入多段本轮 candidateIds 补足至少 ${deficitSec}s 后重试。`,
+      );
+    }
+
+    // 省略 width/height 由 resolveRenderCanvas 按素材原始画幅与最高 720p/1080p 档位自动决定，绝不静默降清晰度。
+    const fps = selectRenderFps(importedClips[0]?.frameRate);
+    const narrationSlot = importedClips.length;
+    const segments = allocation.segments.map(seg => ({
+      kind: "video" as const,
+      inputSlot: seg.inputSlot,
+      startMs: seg.startMs,
+      durationMs: seg.durationMs,
+      originalGain: 0,
+    })) as MixedConcatSegments;
+    const segmentIds = allocation.segments.map((_, index) => `seg_${index + 1}`) as [string, ...string[]];
+    const renderTitle = (input.title?.trim() || `${shortcut.workTitle} · 字幕成片`).slice(0, 80);
+
+    const project: ToolRenderProject = {
+      workId: shortcut.workId,
+      title: renderTitle,
+      scope: `使用已认可字幕 v${shortcut.subtitleRevisionNumber}、原上传音频与本轮免费视频素材本地混剪成片`,
+      purpose: "production",
+      inputSources: [shortcut.audioSource, shortcut.subtitleSource],
+      reviewInputs: [{
+        groupId: shortcut.groupId,
+        itemId: shortcut.itemId,
+        source: shortcut.subtitleSource,
+        confirmationId: shortcut.confirmationId,
+      }],
+      operations: [{
+        operationId: "compose_subtitled_video",
+        outputSlot: "final_video",
+        inputs: [
+          ...importedClips.map(clip => ({ kind: "blob" as const, blobId: clip.blobId, digest: clip.digest })),
+          shortcut.audioSource,
+        ],
+        parameters: {
+          format: "mp4",
+          assembly: "mixed_concat",
+          fps,
+          fitMode: input.fitMode ?? "cover_crop",
+          segments,
+          segmentIds,
+          narration: {
+            inputSlot: narrationSlot,
+            timelineStartMs: 0,
+            gain: 1,
+          },
+          subtitles: {
+            track: {
+              artifactId: shortcut.subtitleSource.artifactId,
+              revisionId: shortcut.subtitleSource.revisionId,
+            },
+            mode: input.subtitleMode ?? "burn_in",
+          },
+        },
+        target: {
+          group: {
+            mode: "create",
+            key: "final_video_group",
+            title: "成片视频",
+            nextIntent: null,
+          },
+          item: {
+            mode: "create",
+            key: "final_video_item",
+            label: "字幕成片",
+            role: "video",
+            required: true,
+          },
+        },
+      }],
+    };
+    // 在 renderProject 完成全部异步 probeRenderInputs 之后、admitLocalRender 事务提交前同步复核，彻底关闭最后一段异步等待窗口。
+    return this.renderProject(context, project, undefined, () => reverifyContinueShortcut("渲染准备期间"));
   }
 
   inspectSubtitleDeliveryStatus(context: RequestContext, receipt: SubtitleReceipt): SubtitleDeliveryStatus {
@@ -2732,14 +3113,96 @@ export function buildAgentTools(
     },
   };
 
+  const emitDownloadProgress = (
+    onUpdate: ((partialResult: { content: []; details: { downloadProgress: { receivedBytes: number; totalBytes?: number } } }) => void) | undefined,
+    receivedBytes: number,
+    totalBytes?: number,
+  ): void => {
+    if (!onUpdate) return;
+    const received = Math.max(0, Math.floor(receivedBytes));
+    const hasTotal = typeof totalBytes === "number" && Number.isFinite(totalBytes) && totalBytes > 0;
+    onUpdate({
+      content: [],
+      details: {
+        downloadProgress: hasTotal
+          ? { receivedBytes: received, totalBytes: Math.floor(totalBytes) }
+          : { receivedBytes: received },
+      },
+    });
+  };
+
+  const formatSubtitleToolResult = (context: RequestContext, result: SubtitleReceipt) => {
+    const liveStatus = tools.inspectSubtitleDeliveryStatus?.(context, result) ?? null;
+    const committedCueCount = result.cueCount ?? liveStatus?.cueCount ?? null;
+    const hasCalibrationWarning = Boolean(liveStatus?.reviewNotice);
+    const versionFact = (revNo: number, count: number | null) =>
+      count !== null ? `v${revNo}（共 ${count} 条）` : `v${revNo} `;
+
+    let nextStep: string;
+    let currentCueCountForPayload: number | null = null;
+    if (!liveStatus) {
+      // 无实时审阅状态时仅陈述回执已知事实，不猜数也不重复工作台操作文案。
+      nextStep = `字幕 ${versionFact(result.revisionNumber, committedCueCount)}已提交。`;
+    } else {
+      // 已有新版草稿时严禁把旧版条数回填到新版；仅使用新版自身核实条数。
+      currentCueCountForPayload = liveStatus.supersededByNewerDraft
+        ? liveStatus.currentCueCount
+        : (liveStatus.currentCueCount ?? committedCueCount);
+      const currentLabel = versionFact(liveStatus.currentRevisionNumber, currentCueCountForPayload);
+      const stateText = liveStatus.reviewState === "superseded_approved"
+        ? `工作台当前字幕已更新并认可为 ${currentLabel.trimEnd()}，原 v${liveStatus.revisionNumber} 已被替代`
+        : liveStatus.reviewState === "superseded_pending"
+          ? `工作台当前已有更新版字幕草稿 ${currentLabel}待审，原 v${liveStatus.revisionNumber} 已被替代`
+          : liveStatus.reviewState === "approved"
+            ? `字幕 ${currentLabel}已在工作台认可`
+            : liveStatus.reviewState === "standalone"
+              ? `字幕 ${currentLabel}已生成`
+              : liveStatus.manualPreserved
+                ? `已保留用户校对字幕草稿 ${currentLabel.trimEnd()}，当前待审`
+                : `字幕 ${currentLabel}已生成，当前待审`;
+      const extraFacts: string[] = [];
+      if (liveStatus.otherPendingCount > 0) {
+        extraFacts.push(`同作品另有 ${liveStatus.otherPendingCount} 项待审`);
+      }
+      if (hasCalibrationWarning) {
+        extraFacts.push("附带配音字幕校对提示");
+      }
+      nextStep = extraFacts.length > 0 ? `${stateText}；${extraFacts.join("，")}。` : `${stateText}。`;
+    }
+
+    const payload = {
+      ...result,
+      ...(committedCueCount !== null && result.cueCount === undefined ? { cueCount: committedCueCount } : {}),
+      ...(liveStatus ? {
+        reviewStatus: {
+          reviewState: liveStatus.reviewState,
+          currentRevisionId: liveStatus.currentRevisionId,
+          currentRevisionNumber: liveStatus.currentRevisionNumber,
+          currentCueCount: currentCueCountForPayload,
+          supersededByNewerDraft: liveStatus.supersededByNewerDraft,
+          approvedRevisionNumber: liveStatus.approvedRevisionNumber,
+          manualPreserved: liveStatus.manualPreserved,
+          alignment: liveStatus.alignment,
+          // 仅传布尔风险标记，严禁将可能包含原声数字/转写摘录的 reviewNotice 原文泄漏给模型。
+          hasCalibrationWarning,
+          otherPendingCount: liveStatus.otherPendingCount,
+        },
+      } : {}),
+      nextStep,
+    };
+    return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], details: result };
+  };
+
   const importMaterial: ToolDefinition = {
     name: "import_material",
     label: "采用候选素材",
     description: "采用本会话原批次 candidateId 并登记来源（重复复用原文件；为视频采用带 workId；FreeToUse 仅个人 UGC 传 personal_social_ugc）。",
     parameters: schemaOf("ToolImportMaterial"),
-    async execute(toolCallId, args, signal) {
+    async execute(toolCallId, args, signal, onUpdate) {
       const context = requireContext(holder, toolCallId);
-      const result = await tools.importMaterial(context, args as ToolImportMaterial, signal);
+      const result = await tools.importMaterial(context, args as ToolImportMaterial, signal, (receivedBytes, totalBytes) => {
+        emitDownloadProgress(onUpdate, receivedBytes, totalBytes);
+      });
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result) }],
         details: { blobId: result.blobId, provenance: result.provenance },
@@ -2755,67 +3218,61 @@ export function buildAgentTools(
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       const result = await tools.createSubtitles(context, args as ToolCreateSubtitles, signal);
-      const liveStatus = tools.inspectSubtitleDeliveryStatus?.(context, result) ?? null;
-      const committedCueCount = result.cueCount ?? liveStatus?.cueCount ?? null;
-      const hasCalibrationWarning = Boolean(liveStatus?.reviewNotice);
-      const versionFact = (revNo: number, count: number | null) =>
-        count !== null ? `v${revNo}（共 ${count} 条）` : `v${revNo} `;
-
-      let nextStep: string;
-      let currentCueCountForPayload: number | null = null;
-      if (!liveStatus) {
-        // 无实时审阅状态时仅陈述回执已知事实，不猜数也不重复工作台操作文案。
-        nextStep = `字幕 ${versionFact(result.revisionNumber, committedCueCount)}已提交。`;
-      } else {
-        // 已有新版草稿时严禁把旧版条数回填到新版；仅使用新版自身核实条数。
-        currentCueCountForPayload = liveStatus.supersededByNewerDraft
-          ? liveStatus.currentCueCount
-          : (liveStatus.currentCueCount ?? committedCueCount);
-        const currentLabel = versionFact(liveStatus.currentRevisionNumber, currentCueCountForPayload);
-        const stateText = liveStatus.reviewState === "superseded_approved"
-          ? `工作台当前字幕已更新并认可为 ${currentLabel.trimEnd()}，原 v${liveStatus.revisionNumber} 已被替代`
-          : liveStatus.reviewState === "superseded_pending"
-            ? `工作台当前已有更新版字幕草稿 ${currentLabel}待审，原 v${liveStatus.revisionNumber} 已被替代`
-            : liveStatus.reviewState === "approved"
-              ? `字幕 ${currentLabel}已在工作台认可`
-              : liveStatus.reviewState === "standalone"
-                ? `字幕 ${currentLabel}已生成`
-                : liveStatus.manualPreserved
-                  ? `已保留用户校对字幕草稿 ${currentLabel.trimEnd()}，当前待审`
-                  : `字幕 ${currentLabel}已生成，当前待审`;
-        const extraFacts: string[] = [];
-        if (liveStatus.otherPendingCount > 0) {
-          extraFacts.push(`同作品另有 ${liveStatus.otherPendingCount} 项待审`);
-        }
-        if (hasCalibrationWarning) {
-          extraFacts.push("附带配音字幕校对提示");
-        }
-        nextStep = extraFacts.length > 0 ? `${stateText}；${extraFacts.join("，")}。` : `${stateText}。`;
-      }
-
-      const payload = {
-        ...result,
-        ...(committedCueCount !== null && result.cueCount === undefined ? { cueCount: committedCueCount } : {}),
-        ...(liveStatus ? {
-          reviewStatus: {
-            reviewState: liveStatus.reviewState,
-            currentRevisionId: liveStatus.currentRevisionId,
-            currentRevisionNumber: liveStatus.currentRevisionNumber,
-            currentCueCount: currentCueCountForPayload,
-            supersededByNewerDraft: liveStatus.supersededByNewerDraft,
-            approvedRevisionNumber: liveStatus.approvedRevisionNumber,
-            manualPreserved: liveStatus.manualPreserved,
-            alignment: liveStatus.alignment,
-            // 仅传布尔风险标记，严禁将可能包含原声数字/转写摘录的 reviewNotice 原文泄漏给模型。
-            hasCalibrationWarning,
-            otherPendingCount: liveStatus.otherPendingCount,
-          },
-        } : {}),
-        nextStep,
-      };
-      return { content: [{ type: "text", text: JSON.stringify(payload) }], details: result };
+      return formatSubtitleToolResult(context, result);
     },
   };
+
+  // 按真实装配条件注册两个收窄快捷内部工具（默认非活跃，仅在对应快捷轮由 executor 激活）。
+  const subtitleFromUpload: ToolDefinition | null = tools instanceof BusinessTools && tools.canUseSubtitleFromUpload()
+    ? {
+      name: SUBTITLE_FROM_UPLOAD_TOOL_NAME,
+      label: "单上传生成字幕",
+      description: "基于本轮已验证的唯一上传音频或有声视频创建新作品并生成带时间码字幕草稿交给用户校对（来源由服务端绑定，不接受任意 workId 或资源引用）。",
+      defaultActive: false,
+      parameters: Type.Object({
+        title: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+        stylePreset: Type.Optional(stringEnum(["clean_bottom", "social_pop_center", "cinema_bilingual"])),
+      }, { additionalProperties: false }),
+      async execute(toolCallId, args, signal) {
+        const context = requireContext(holder, toolCallId);
+        const result = await tools.subtitleFromUpload(context, (args ?? {}) as ToolSubtitleFromUpload, signal);
+        if (holder.current && result.workId) holder.current.activatedWorkId = result.workId;
+        if (libraryInputs && result.workId) await libraryInputs.ensure(context.actorId, context.conversationId, result.workId);
+        return formatSubtitleToolResult(context, result);
+      },
+    }
+    : null;
+
+  const composeSubtitledAudio: ToolDefinition | null = tools instanceof BusinessTools && tools.canUseComposeSubtitledAudio()
+    ? {
+      name: COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
+      label: "导入免费素材并合成字幕成片",
+      description: `导入本轮 search_materials 返回的 1–${MAX_COMPOSE_SUBTITLED_AUDIO_CANDIDATES} 个免费视频 candidateIds，并与当前已认可精确版本字幕及原上传音频按 1x 匀速本地混剪成片（受原渲染 24 输入槽限制，原声音轨占 1 槽；来源与修订由服务端实时核验，不接受任意 workId/修订/URL；时长不足时明确报错供重选）。`,
+      defaultActive: false,
+      parameters: Type.Object({
+        candidateIds: Type.Array(Type.String({ minLength: 1, maxLength: 64 }), {
+          minItems: 1,
+          maxItems: MAX_COMPOSE_SUBTITLED_AUDIO_CANDIDATES,
+        }),
+        title: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+        fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
+        subtitleMode: Type.Optional(stringEnum(["burn_in", "soft"])),
+      }, { additionalProperties: false }),
+      async execute(toolCallId, args, signal, onUpdate) {
+        const context = requireContext(holder, toolCallId);
+        const receipt = await tools.composeSubtitledAudio(
+          context,
+          args as ToolComposeSubtitledAudio,
+          signal,
+          (receivedBytes, totalBytes) => emitDownloadProgress(onUpdate, receivedBytes, totalBytes),
+        );
+        return {
+          content: [{ type: "text" as const, text: `本地渲染已受理：${JSON.stringify({ runId: receipt.run.id, state: receipt.run.state, reviewTargets: receipt.reviewTargets })}` }],
+          details: { runId: receipt.run.id },
+        };
+      },
+    }
+    : null;
   const dubFree: ToolDefinition = {
     name: "dub_free",
     label: "免费配音",
@@ -2944,6 +3401,8 @@ export function buildAgentTools(
 
   return [readArtifact, deliverArtifacts, prepareProduction, publishProject, renderProject, editVideo, readProposal, readRun, listProduction, listLibraryAssets, importLibraryAsset,
     searchMaterials, readMaterialBatch, readTrends, importMaterial, dubFree, createSubtitles, startWork, readWork, confirmReview, recordWorkFeedback, updateWorkMemory, captureVideoFrame, reviewMedia,
+    ...(subtitleFromUpload ? [subtitleFromUpload] : []),
+    ...(composeSubtitledAudio ? [composeSubtitledAudio] : []),
     ...(readSkillFile ? [readSkillFile] : [])];
 }
 

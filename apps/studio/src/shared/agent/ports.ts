@@ -71,7 +71,12 @@ export interface PiBusinessTools {
   // T3 免费素材/资讯三工具：signal 接 Pi 回合中止（用户停止或回合超时取消网络流）。
   searchMaterials(context: RequestContext, input: ToolSearchMaterials, signal?: AbortSignal): Promise<MaterialSearchResult>;
   readTrends(context: RequestContext, input: ToolReadTrends, signal?: AbortSignal): Promise<TrendReadResult>;
-  importMaterial(context: RequestContext, input: ToolImportMaterial, signal?: AbortSignal): Promise<MaterialImportResult>;
+  importMaterial(
+    context: RequestContext,
+    input: ToolImportMaterial,
+    signal?: AbortSignal,
+    onProgress?: (receivedBytes: number, totalBytes?: number) => void,
+  ): Promise<MaterialImportResult>;
   // 视频创作事项：只在用户正式开始一条视频后建立；确认只记录普通认可，不能受理制作。
   startWork(context: RequestContext, input: ToolStartWork): Promise<Work>;
   readWork(context: RequestContext, input: ToolReadWork): Promise<WorkWithFeedback>;
