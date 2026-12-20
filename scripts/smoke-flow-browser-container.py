@@ -428,9 +428,11 @@ env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/flow-browser/bus"
 
 def run_atspi(*args):
     proc = subprocess.run(
-        ["/usr/bin/python3", "-c", _ATSPI_HELPER_SCRIPT, *args],
+        ["/usr/bin/python3", "-", *args],
+        input=_ATSPI_HELPER_SCRIPT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=env,
         timeout=20,
         check=False,

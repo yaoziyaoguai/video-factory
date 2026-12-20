@@ -7380,9 +7380,11 @@ class OfficialFlowUiDriver:
     def _run_atspi(self, *args: str, not_submitted: bool, timeout_s: float | None = None) -> dict[str, Any]:
         try:
             proc = subprocess.run(
-                [self._atspi_python, "-c", _ATSPI_HELPER_SCRIPT, *args],
+                [self._atspi_python, "-", *args],
+                input=_ATSPI_HELPER_SCRIPT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 env=self._ui_env(),
                 timeout=self._atspi_timeout_s if timeout_s is None else min(timeout_s, self._atspi_timeout_s),
                 check=False,

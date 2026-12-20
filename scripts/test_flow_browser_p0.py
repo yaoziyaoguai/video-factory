@@ -4935,6 +4935,79 @@ class FlowBrowserUiRegressionTest(unittest.TestCase):
             self.driver._ensure_browser_alive(not_submitted=True)
             self.assertEqual(scan_pids.call_count, 2)
 
+    def test_run_atspi_pipes_oversized_helper_script_via_stdin_and_preserves_argv_and_smoke_parity(self) -> None:
+        """_ATSPI_HELPER_SCRIPT exceeds Linux MAX_ARG_STRLEN (128 KiB): must launch python3 via stdin (`-`) with intact sys.argv."""
+        import importlib.util
+
+        from scripts import flow_browser_ui as ui
+
+        # 构造超过 Linux 单参数 128 KiB（MAX_ARG_STRLEN）的合成脚本（含中文以覆盖 UTF-8 stdin 传递），验证真实子进程启动与 argv 完整保留
+        oversized_script = (
+            "import json, sys\n"
+            "# 中文注释用于覆盖 UTF-8 stdin 管道\n"
+            + ("# " + ("x" * 1000) + "\n") * 220
+            + 'print(json.dumps({"ok": True, "argv0": sys.argv[0], "args": sys.argv[1:]}))\n'
+        )
+        self.assertGreater(len(oversized_script.encode("utf-8")), 200_000)
+
+        drv = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "stdin-state",
+            media_root=self.root / "stdin-media",
+            home_override=str(self.root),
+            atspi_python=sys.executable,
+            atspi_timeout_s=15.0,
+        )
+        captured: list[tuple[list[str], dict[str, Any]]] = []
+        real_run = subprocess.run
+
+        def spy_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            captured.append((list(cmd), dict(kwargs)))
+            return real_run(cmd, **kwargs)
+
+        sample_args = ("picker_select_image_row", "proj-1", "00_ref_abcd1234_99887766.jpg", "00_ref_abcd1234_99887766", "action")
+        with (
+            mock.patch.object(ui, "_ATSPI_HELPER_SCRIPT", oversized_script),
+            mock.patch.object(ui.subprocess, "run", side_effect=spy_run),
+        ):
+            res = drv._run_atspi(*sample_args, not_submitted=True, timeout_s=9.5)
+
+        self.assertEqual(res, {"ok": True, "argv0": "-", "args": list(sample_args)})
+        self.assertEqual(len(captured), 1)
+        cmd, kwargs = captured[0]
+        self.assertEqual(cmd, [sys.executable, "-", *sample_args])
+        self.assertNotIn("-c", cmd)
+        self.assertTrue(all(len(a.encode("utf-8")) <= 4096 for a in cmd))
+        self.assertEqual(kwargs.get("input"), oversized_script)
+        self.assertIs(kwargs.get("text"), True)
+        self.assertIs(kwargs.get("capture_output"), True)
+        self.assertEqual(kwargs.get("timeout"), 9.5)
+
+        # 验证 scripts/smoke-flow-browser-container.py 的 INSPECT_SIGNIN_INTERNALS 同步改用 stdin `-` 启动且 argv 一致
+        smoke_path = pathlib.Path(__file__).resolve().parent / "smoke-flow-browser-container.py"
+        spec = importlib.util.spec_from_file_location("_smoke_atspi_check", smoke_path)
+        assert spec is not None and spec.loader is not None
+        smoke_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(smoke_mod)
+        inspect_src = smoke_mod.INSPECT_SIGNIN_INTERNALS
+        self.assertIn('["/usr/bin/python3", "-", *args]', inspect_src)
+        self.assertIn("input=_ATSPI_HELPER_SCRIPT", inspect_src)
+        self.assertNotIn('["/usr/bin/python3", "-c", _ATSPI_HELPER_SCRIPT', inspect_src)
+
+        # 真实子进程执行提取出的 smoke run_atspi 函数（替换解释器为 sys.executable），验证 >200 KiB 脚本正常通过 stdin 启动并保留 argv
+        ns: dict[str, Any] = {
+            "json": json,
+            "os": os,
+            "subprocess": subprocess,
+            "env": dict(os.environ),
+            "_ATSPI_HELPER_SCRIPT": oversized_script,
+        }
+        fn_start = inspect_src.index("def run_atspi(")
+        fn_end = inspect_src.index("\ndef parse_kv(")
+        smoke_fn_src = inspect_src[fn_start:fn_end].replace('"/usr/bin/python3"', repr(sys.executable))
+        exec(compile(smoke_fn_src, "<smoke_run_atspi>", "exec"), ns)
+        smoke_res = ns["run_atspi"]("focus_address", "extra-arg")
+        self.assertEqual(smoke_res, {"ok": True, "argv0": "-", "args": ["focus_address", "extra-arg"]})
+
     def test_hydrated_doc_busy_spa_and_whats_new_modal_dismissal(self) -> None:
         from scripts import flow_browser_ui as ui
 
