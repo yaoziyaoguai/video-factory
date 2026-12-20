@@ -46,6 +46,13 @@ import {
   type WorkSourceSubtitleStatus,
 } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
+import {
+  applyMusicArrangementPlan,
+  analyzeMusicStructure,
+  planMusicArrangement,
+  type MusicArrangementPlan,
+} from "./music-structure.js";
+import { validateMusicTiming } from "./music-timeline.js";
 import { digestOf } from "./util.js";
 
 /**
@@ -254,6 +261,7 @@ export interface PlanMixedCutResult {
   jumpCuts: JumpCutReport[];
   tailShot: TailShotReport;
   subtitlePlan: SubtitlePlanReport;
+  musicPlan?: MusicArrangementPlan;
   evidenceSummary: {
     alignedTalkingSegments: number;
     insufficientEvidenceSegments: number;
@@ -315,6 +323,47 @@ function userForbidsSubtitles(text: string | undefined): boolean {
 function userRequestsSubtitles(text: string | undefined): boolean {
   if (!text?.trim() || userForbidsSubtitles(text)) return false;
   return /(?:加[上]?|配[上]?|带[上]?|附[上]?|烧录|压[上]?|保留|同步|显示|套用)[^。！？!?\n]{0,8}字幕/u.test(text);
+}
+
+/** 识别用户是否明确禁止自动编剪/缩编配乐或明确要求仅做机械原样拼接。 */
+export function userForbidsMusicArrangement(text: string | undefined): boolean {
+  if (!text?.trim()) return false;
+  const normalized = text.normalize("NFKC");
+  return (
+    /(?:不要|不用|别|勿|无需|无须|禁止).{0,8}(?:自动)?(?:编剪|缩编|裁[剪切]?|剪[辑切]?|改动?|调整|截短).{0,6}(?:音乐|配乐|背景音乐|主题曲|bgm)/iu.test(normalized)
+    || /(?:音乐|配乐|背景音乐|主题曲|bgm).{0,10}(?:原样|别动|不要剪|不要改|不要缩编|不缩编|直接从头截|从头直接截|只截前|原封不动)/iu.test(normalized)
+    || /(?:原样(?:直接)?(?:拼接|合并)|仅(?:做)?(?:机械|简单)?拼接|(?:不要|不用|别|勿)自动(?:精剪|对齐|修剪|剪辑|编剪))/u.test(normalized)
+    || /\b(?:don'?t|do\s+not|never|no)\s+(?:auto[- ]?)?(?:edit|trim|arrange|cut|shorten)\s+(?:the\s+)?(?:music|bgm|theme|soundtrack)\b/iu.test(normalized)
+  );
+}
+
+/** 识别用户原文是否对音乐指定了精确选区（如起止秒数或“只取前 N 秒”），避免覆盖用户选区。 */
+export function hasUserExplicitMusicSelection(text: string | undefined): boolean {
+  if (!text?.trim()) return false;
+  const normalized = text.normalize("NFKC");
+  const timeToken = "(?:\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?|\\d+(?:\\.\\d{1,3})?\\s*(?:秒|s|ms|毫秒))";
+  return (
+    new RegExp(
+      `(?:音乐|配乐|背景音乐|主题曲|bgm)[^。！？!?\\n]{0,18}(?:从\\s*${timeToken}|只取前\\s*\\d+|截取?前\\s*\\d+|${timeToken}\\s*(?:到|至|-|~|—|–|to)\\s*${timeToken})`,
+      "iu",
+    ).test(normalized)
+    || new RegExp(
+      `(?:从\\s*${timeToken}|${timeToken}\\s*(?:到|至|-|~|—|–|to)\\s*${timeToken})[^。！？!?\\n]{0,12}(?:截取?|裁[剪切]?|取用?|播[放]?)(?:音乐|配乐|背景音乐|主题曲|bgm)`,
+      "iu",
+    ).test(normalized)
+    || /\bsourceStartMs\b|\bsourceDurationMs\b/.test(normalized)
+  );
+}
+
+/** 识别用户是否明确禁止配乐对白避让（ducking）。 */
+export function userForbidsMusicDucking(text: string | undefined): boolean {
+  if (!text?.trim()) return false;
+  const normalized = text.normalize("NFKC");
+  return (
+    /(?:不要|不用|别|勿|无需|禁止).{0,8}(?:压低|降低|避让|避开|duck).{0,8}(?:音乐|配乐|背景音乐|主题曲|bgm)/iu.test(normalized)
+    || /(?:音乐|配乐|背景音乐|主题曲|bgm).{0,8}(?:(?:不要|不用|别|勿)(?:压低|降低|避让|duck)|保持原音量|不避让)/iu.test(normalized)
+    || /\b(?:no|don'?t|do\s+not)\s+duck(?:ing)?\b/iu.test(normalized)
+  );
 }
 
 /**
@@ -1114,6 +1163,8 @@ export function detectBulkSubtitleTextPatches(
 interface VerifiedSlotRef {
   slot: number;
   blobId: string;
+  digest: string;
+  contentVersionKey: string;
   mimeType: string;
   filePath: string;
   dub?: { text: string; boundaries: SpeechBoundary[] };
@@ -1182,6 +1233,8 @@ function verifyInputSlots(
       verified.set(slot, {
         slot,
         blobId,
+        digest: blob.digest,
+        contentVersionKey: `blob:${blobId}:${blob.digest}`,
         mimeType: blob.mime_type,
         filePath: blobs.filePath(blob.digest),
       });
@@ -1222,6 +1275,8 @@ function verifyInputSlots(
       verified.set(slot, {
         slot,
         blobId,
+        digest: blob.digest,
+        contentVersionKey: `rev:${ref.artifactId}:${ref.revisionId}:${blob.digest}`,
         mimeType: blob.mime_type,
         filePath: blobs.filePath(blob.digest),
         ...(dub ? { dub } : {}),
@@ -1516,6 +1571,7 @@ interface CorePlanContext {
   fitMode?: "cover_crop" | "contain_pad" | "blur_backdrop";
   probes?: ReadonlyMap<string, RenderFileProbe>;
   allowSegmentOptimization: boolean;
+  allowMusicOptimization?: boolean;
   enforceBulkTextPatchGuard: boolean;
   /** 自动续剪阶段传入允许自动绑定的已冻结字幕修订集合；未传表示普通回合不额外受冻结白名单限制。 */
   allowedSubtitleRevisionIds?: ReadonlySet<string>;
@@ -1527,6 +1583,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
   segments: MixedSegment[];
   segmentIds: string[];
   narration?: MixedConcatNarration;
+  music?: Extract<RenderParameters, { assembly: "mixed_concat" }>["music"];
   audioMix?: MixedConcatAudioMix;
   subtitles?: RenderSubtitles;
   visualPatches?: MixedConcatVisualPatches;
@@ -1534,6 +1591,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
   jumpCuts: JumpCutReport[];
   tailShot: TailShotReport;
   subtitlePlan: SubtitlePlanReport;
+  musicPlan?: MusicArrangementPlan;
   narrationDurationMs: number | null;
   changed: boolean;
 }> {
@@ -1551,7 +1609,9 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
   let segments: MixedSegment[] = ctx.segments.map(seg => structuredClone(seg));
   let segmentIds: string[] = [...ctx.segmentIds];
   let narration = ctx.narration ? { ...ctx.narration } : undefined;
+  let music = ctx.music ? structuredClone(ctx.music) : undefined;
   let audioMix = ctx.audioMix ? { ...ctx.audioMix } : undefined;
+  let musicPlan: MusicArrangementPlan | undefined;
   let subtitles = ctx.subtitles ? structuredClone(ctx.subtitles) : undefined;
   let visualPatches = ctx.visualPatches ? structuredClone(ctx.visualPatches) : undefined;
 
@@ -2255,6 +2315,106 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
     }
   }
 
+  // 6) 纯本地自动配乐编剪（保首尾、中段乐句缩编、等功率交叉淡化）与真实对白避让
+  if (
+    ctx.allowMusicOptimization
+    && music
+    && music.gain > 0
+    && ctx.audioProtection !== "copy_if_compatible"
+  ) {
+    const remainingTimelineMs = Math.max(0, totalDurationMs - music.timelineStartMs);
+    const eligibleForArrange =
+      !music.windows
+      && !music.repeat
+      && music.sourceStartMs === 0
+      && !userForbidsMusicArrangement(ctx.requestText)
+      && !hasUserExplicitMusicSelection(ctx.requestText)
+      && Math.abs(music.playDurationMs - remainingTimelineMs) <= 250
+      && music.sourceDurationMs >= music.playDurationMs - 250;
+
+    if (eligibleForArrange) {
+      const musicMedia = await getSlotMedia(music.inputSlot);
+      if (musicMedia && musicMedia.kind === "audio") {
+        // 识别截头默认选区（sourceDurationMs≈playDurationMs）或整曲选区，从完整授权曲目保首尾缩编；
+        // 若用户显式限定了介于两者之间的片段，仅在该片段内部评估而不越界。
+        const looksLikeFullTrackOrHeadCrop =
+          Math.abs(music.sourceDurationMs - music.playDurationMs) <= 250
+          || music.sourceDurationMs >= musicMedia.durationMs - 500;
+        const effectiveSourceDurationMs = looksLikeFullTrackOrHeadCrop
+          ? musicMedia.durationMs
+          : Math.min(musicMedia.durationMs, music.sourceDurationMs);
+
+        if (effectiveSourceDurationMs > music.playDurationMs + 1000) {
+          const structure = await analyzeMusicStructure(musicMedia.filePath, {
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
+            durationMs: musicMedia.durationMs,
+            targetDurationMs: music.playDurationMs,
+            cacheKey: {
+              ownerId: ctx.scope.ownerId,
+              conversationId: ctx.scope.conversationId,
+              workId: ctx.workId,
+              contentDigest: musicMedia.digest,
+              contentVersionKey: musicMedia.contentVersionKey,
+            },
+          });
+          const plan = planMusicArrangement(structure, {
+            targetDurationMs: music.playDurationMs,
+            timelineStartMs: music.timelineStartMs,
+            sourceStartMs: music.sourceStartMs,
+            sourceDurationMs: effectiveSourceDurationMs,
+            fadeInMs: music.fadeInMs,
+            fadeOutMs: music.fadeOutMs,
+            repeat: music.repeat,
+            ...(music.windows ? { existingWindows: music.windows } : {}),
+          });
+          musicPlan = plan;
+          if (plan.changed && plan.windows) {
+            const arranged = applyMusicArrangementPlan(music, plan);
+            validateMusicTiming(arranged, totalDurationMs);
+            music = arranged;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // 按真实对白信号启用配乐避让（不改变用户显式禁用项或负向指令）
+    if (!userForbidsMusicDucking(ctx.requestText)) {
+      if (narration && narration.gain > 0 && !music.duckUnderNarration) {
+        const profile = await ensureDubProfile();
+        if (profile.confidence !== "silent" || profile.phrases.length > 0) {
+          music = { ...music, duckUnderNarration: true };
+          changed = true;
+        }
+      }
+      if (audioMix?.duckMusicUnderOriginal === undefined) {
+        let detectedOriginalDialogue = false;
+        for (const seg of segments) {
+          if (seg.kind !== "video" || (seg.originalGain ?? 1) <= 0) continue;
+          const vis = await getSlotMedia(seg.inputSlot);
+          if (!vis || vis.kind !== "video" || !vis.hasAudio) continue;
+          const act = await ensureActivity(vis, activityCache, ctx.signal);
+          if (act.speechConfidence !== "high" && act.speechConfidence !== "medium") continue;
+          const segStart = seg.startMs;
+          const segEnd = seg.startMs + seg.durationMs;
+          let speechOverlapMs = 0;
+          for (const interval of act.intervals) {
+            const overlap = Math.min(segEnd, interval.endMs) - Math.max(segStart, interval.startMs);
+            if (overlap > 0) speechOverlapMs += overlap;
+          }
+          if (speechOverlapMs >= 300) {
+            detectedOriginalDialogue = true;
+            break;
+          }
+        }
+        if (detectedOriginalDialogue) {
+          audioMix = { ...audioMix, duckMusicUnderOriginal: true };
+          changed = true;
+        }
+      }
+    }
+  }
+
   // 保障 segmentIds 唯一且长度与 segments 严格一致
   const finalIds = segmentIds.map((id, idx) => id || `seg-${idx + 1}`);
   const seenIds = new Set<string>();
@@ -2295,6 +2455,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
     segments,
     segmentIds: uniqueIds,
     ...(narration ? { narration } : {}),
+    ...(music ? { music } : {}),
     ...(audioMix ? { audioMix } : {}),
     ...(subtitles ? { subtitles } : {}),
     ...(visualPatches ? { visualPatches } : {}),
@@ -2302,6 +2463,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
     jumpCuts,
     tailShot,
     subtitlePlan,
+    ...(musicPlan ? { musicPlan } : {}),
     narrationDurationMs,
     changed,
   };
@@ -2476,6 +2638,7 @@ export async function planMixedCut(
     height,
     ...(input.fitMode ? { fitMode: input.fitMode } : {}),
     allowSegmentOptimization: true,
+    allowMusicOptimization: true,
     enforceBulkTextPatchGuard: false,
     ...(options.signal ? { signal: options.signal } : {}),
   });
@@ -2485,7 +2648,7 @@ export async function planMixedCut(
     inputs: result.inputs,
     segments: result.segments,
     narration: result.narration,
-    music: input.music,
+    music: result.music ?? input.music,
     visualPatches: result.visualPatches,
   });
 
@@ -2527,6 +2690,7 @@ export async function planMixedCut(
     jumpCuts: result.jumpCuts,
     tailShot: result.tailShot,
     subtitlePlan: result.subtitlePlan,
+    ...(result.musicPlan ? { musicPlan: result.musicPlan } : {}),
     evidenceSummary: {
       alignedTalkingSegments: result.segmentAlignments.filter(r => r.status === "aligned_with_anchors" || r.status === "aligned_inpoint").length,
       insufficientEvidenceSegments: result.segmentAlignments.filter(r => r.status === "insufficient_evidence").length,
@@ -2598,11 +2762,61 @@ export async function refineMixedConcatForRender(
       && wantsNarratedAutoPolish(options.requestText)
       && !hasUserExplicitCutPoints(options.requestText);
 
-    // 零成本快路径：不需要自动段级精修、且不存在潜在批量底部 text_patch（须同时有实际配音）时直接原样放行（零解音、零改写）
+    // 零成本快路径：同时检查段级精修、批量底部 text_patch 与可自动编剪/避让的配乐
     const bottomCandidateCount = hasAudibleNarration && params.visualPatches
       ? params.visualPatches.filter(isSubtitleLikeBottomTextPatch).length
       : 0;
-    if (!allowSegmentOptimization && bottomCandidateCount < BULK_SUBTITLE_TEXT_PATCH_MIN_COUNT) {
+    const allowMusicOptimization = (() => {
+      const m = params.music;
+      if (!m || m.gain <= 0) return false;
+      const musicRef = op.inputs[m.inputSlot];
+      const musicBlobId = musicRef?.kind === "blob"
+        ? musicRef.blobId
+        : musicRef?.kind === "artifact_revision"
+          ? (() => {
+              const rev = getRevisionRow(db, musicRef.artifactId, musicRef.revisionId);
+              const content = rev ? rowToArtifactRevision(rev).content : null;
+              return content?.format === "media" ? content.blobId : null;
+            })()
+          : null;
+      const musicProbe = musicBlobId ? probes.get(musicBlobId) : undefined;
+      const probedMusicMs = musicProbe && musicProbe.ok && musicProbe.kind === "audio" ? musicProbe.durationMs : null;
+      const remainingTimelineMs = Math.max(0, totalDurationMs - m.timelineStartMs);
+      const canArrangeMusic =
+        !m.windows
+        && !m.repeat
+        && m.sourceStartMs === 0
+        && !userForbidsMusicArrangement(options.requestText)
+        && !hasUserExplicitMusicSelection(options.requestText)
+        && Math.abs(m.playDurationMs - remainingTimelineMs) <= 250
+        && m.sourceDurationMs >= m.playDurationMs - 250
+        && (probedMusicMs === null || probedMusicMs > m.playDurationMs + 1000);
+
+      const hasAudibleOriginalCandidate = params.segments.some(seg => {
+        if (seg.kind !== "video" || (seg.originalGain ?? 1) <= 0) return false;
+        const ref = op.inputs[seg.inputSlot];
+        if (!ref) return false;
+        const blobId = ref.kind === "blob"
+          ? ref.blobId
+          : ref.kind === "artifact_revision"
+            ? (() => {
+                const rev = getRevisionRow(db, ref.artifactId, ref.revisionId);
+                const content = rev ? rowToArtifactRevision(rev).content : null;
+                return content?.format === "media" ? content.blobId : null;
+              })()
+            : null;
+        const probe = blobId ? probes.get(blobId) : undefined;
+        return !probe || (probe.ok && probe.kind === "video" && probe.hasAudio);
+      });
+      const canDuckMusic =
+        !userForbidsMusicDucking(options.requestText)
+        && (
+          (hasAudibleNarration && !m.duckUnderNarration)
+          || (hasAudibleOriginalCandidate && params.audioMix?.duckMusicUnderOriginal === undefined)
+        );
+      return canArrangeMusic || canDuckMusic;
+    })();
+    if (!allowSegmentOptimization && !allowMusicOptimization && bottomCandidateCount < BULK_SUBTITLE_TEXT_PATCH_MIN_COUNT) {
       nextOps.push(op);
       continue;
     }
@@ -2630,6 +2844,7 @@ export async function refineMixedConcatForRender(
       ...(params.fitMode ? { fitMode: params.fitMode } : {}),
       probes,
       allowSegmentOptimization,
+      allowMusicOptimization,
       enforceBulkTextPatchGuard: true,
       ...(options.allowedSubtitleRevisionIds ? { allowedSubtitleRevisionIds: options.allowedSubtitleRevisionIds } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -2644,7 +2859,7 @@ export async function refineMixedConcatForRender(
       inputs: optimized.inputs,
       segments: optimized.segments,
       narration: optimized.narration,
-      music: params.music,
+      music: optimized.music ?? params.music,
       visualPatches: optimized.visualPatches,
     });
     const {

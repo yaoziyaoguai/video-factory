@@ -11,15 +11,25 @@ import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js"
 import { ProductionBlobs, type BlobRow } from "./production-blobs.js";
 import type { ProductionCrashHook } from "./production-service.js";
 import { aggregateSources, mergeSources, recordBlobSources } from "./material-store.js";
-import { attemptOutput, attemptsFor, finances, heldLocalAttemptRuns, mergeAttemptUsage, mergeBilling, operationsFor, operationOutputRevision, quoteMinor, runRow, snapshotFor, terminal, toRun, type AttemptRow, type OperationRow, type RunRow } from "./production-store.js";
+import { attemptOutput, attemptsFor, finances, heldLocalAttemptRuns, mergeAttemptUsage, mergeBilling, operationsFor, operationOutputRevision, quoteMinor, recordAttemptOutput, runRow, snapshotFor, terminal, toRun, type AttemptRow, type OperationRow, type RunRow } from "./production-store.js";
 import { issueSubmitPermit } from "./submit-permit.js";
 import { getWorkRow, parseCreationState, setReviewItemDraft, setVideoOutput, type WorkRow } from "./creative-work.js";
 import { parseEdgeAttemptDub } from "./edge-speech.js";
-import { parseFinishingQcReceipt } from "./finishing-qc.js";
+import { mergeDeliveryQcIntoReceipt, parseFinishingQcReceipt } from "./finishing-qc.js";
+import { resolveRealUserLipAuthorization } from "./lip-contract.js";
 import { isSingleShotCandidatePlan } from "./flow-video-plan.js";
+import { inspectMediaSignals, inspectMp4Faststart, probeVideoFile } from "./media-probe.js";
 import { registerSubtitle, registerTtsVoiceAndSubtitle, reviewedNarration } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
-import { enqueueContinuationOnRunTerminal, hasWaitingContinuationForRun } from "./director/continuation.js";
+import {
+  enqueueContinuationOnRunTerminal,
+  enqueueDeliveryQcOnRunTerminal,
+  findDeliveryQcContinuationForRun,
+  hasWaitingContinuationForRun,
+  resolveContinuationQcFrameAuth,
+  type ContinuationDelegationPayload,
+} from "./director/continuation.js";
+import { extractTimelineSegmentsFromRenderOp, inspectDecodedFinalCut } from "./qc/delivery-qc.js";
 import { syncReferenceSampleOnRunSucceeded } from "./director/work-memory.js";
 
 interface Lease { runId: string; epoch: number }
@@ -489,7 +499,11 @@ export class ProductionWorker {
     try {
       // 旧 epoch 的迟到结果先作为观测保留，新持有者负责应用。
       const saved = this.db.prepare("SELECT id, observation_json FROM ledger_observations WHERE applied=0 AND attempt_id IN (SELECT id FROM production_attempts WHERE run_id=?) ORDER BY id").all(lease.runId) as { id: number; observation_json: string }[];
-      for (const row of saved) this.observe(lease, JSON.parse(row.observation_json) as ExecutionObservation, false, row.id);
+      for (const row of saved) {
+        const savedObs = JSON.parse(row.observation_json) as ExecutionObservation;
+        await this.enrichDeliveryQcBeforeObserve(lease.runId, savedObs, signal);
+        this.observe(lease, savedObs, false, row.id);
+      }
       if (!this.owns(lease)) return;
       if (runRow(this.db, lease.runId).state === "cancel_requested") {
         await this.cancelSubmitted(lease);
@@ -537,12 +551,14 @@ export class ProductionWorker {
         this.hub.notifyCommitted(run.conversation_id);
         this.crash("after-submit-started");
         const observation = await this.call(attempt.id, () => this.port.submit(input, issueSubmitPermit(attempt!.id, lease.epoch), signal));
+        await this.enrichDeliveryQcBeforeObserve(run.id, observation, signal);
         this.observe(lease, observation);
       } else {
         const query = this.recoveryQuery(run.id, spec, attempt);
         const releaseStoppedRun = (run.state === "cancelled" || run.state === "failed")
           && !terminal(attempt.state) && this.canRecoverByAttemptId(spec);
         const observation = await this.call(attempt.id, () => releaseStoppedRun ? this.port.cancel(query) : this.port.query(query));
+        if (!releaseStoppedRun) await this.enrichDeliveryQcBeforeObserve(run.id, observation, signal);
         this.observe(lease, observation, releaseStoppedRun);
         this.updateFlowUnknownBackoff(run.id, spec, attempt.id, observation, releaseStoppedRun);
       }
@@ -709,6 +725,162 @@ export class ProductionWorker {
   private recoveryQuery(runId: string, op: OperationSpec, a: AttemptRow): RecoveryQuery {
     const base = { runId, operationId: op.operationId, attemptId: a.id, requestIdentity: a.request_identity };
     return op.kind === "render" ? { ...base, kind: "local" } : { ...base, kind: "provider", providerTaskId: a.provider_task_id, accountBinding: op.model };
+  }
+
+  /**
+   * 交付前真实成片解码回看：
+   * 仅对已获明确完整自动剪片委托的本地视频渲染成功产出执行真实解码回看（损坏帧/黑闪/冻结/跳剪/闪尾/音画与口型信号/字幕数字/音乐削波与压人声），
+   * 将结构化 DeliveryQcReport 合并写回 production_attempt_outputs.detail，供 observe/refresh 与 read_run 共享。
+   */
+  private async enrichDeliveryQcBeforeObserve(
+    runId: string,
+    observation: ExecutionObservation,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (observation.state !== "succeeded" || !observation.blob?.mimeType.startsWith("video/")) return;
+    try {
+      const run = runRow(this.db, runId);
+      const attempt = attemptsFor(this.db, run.id).find(a => a.id === observation.attemptId);
+      if (!attempt || terminal(attempt.state)) return;
+      const opRow = operationsFor(this.db, run.id).find(o => o.id === attempt.operation_id);
+      if (!opRow) return;
+      const op = JSON.parse(opRow.spec_json) as OperationSpec;
+      if (op.kind !== "render") return;
+      const cont = findDeliveryQcContinuationForRun(this.db, run.id);
+      if (!cont) return;
+
+      const existingOutput = attemptOutput(this.db, attempt.id);
+      const baseReceipt = parseFinishingQcReceipt(existingOutput?.detail);
+      if (baseReceipt?.deliveryQc?.runId === run.id) return;
+
+      const blob = this.blobs.get(run.owner_id, observation.blob.id);
+      if (blob.conversation_id !== run.conversation_id || blob.digest !== observation.blob.digest) return;
+      this.blobs.verify(blob);
+      const filePath = this.blobs.filePath(blob.digest);
+      const facts = await probeVideoFile(filePath, undefined, signal);
+      const frameAuth = resolveContinuationQcFrameAuth(this.db, cont);
+      const lipAuth = resolveRealUserLipAuthorization(this.db, run);
+      const qcConstraints = {
+        ...frameAuth.constraints,
+        explicitLipSyncRequested: !frameAuth.constraints.forbidsLocalCheck && lipAuth.authorized,
+        ...(lipAuth.blockedReason ? { lipSyncBlockedReason: lipAuth.blockedReason } : {}),
+      };
+      const timeline = extractTimelineSegmentsFromRenderOp(this.db, op);
+
+      // 补充同作品已认可脚本与参考视觉资产线索（仅本地核对，不外发）。
+      const expectedTexts = [...timeline.expectedTexts];
+      const work = getWorkRow(this.db, run.owner_id, run.work_id);
+      if (work) {
+        const state = parseCreationState(work);
+        for (const group of state.groups) {
+          for (const item of group.items) {
+            if ((item.role !== "content" && item.role !== "plan") || item.approved?.kind !== "artifact_revision") continue;
+            const rev = getRevisionRow(this.db, item.approved.artifactId, item.approved.revisionId);
+            if (!rev) continue;
+            const content = JSON.parse(rev.content_json) as { format?: string; text?: string };
+            if (content.format === "markdown" && content.text?.trim()) {
+              expectedTexts.push({ kind: "approved_script", text: content.text });
+            }
+          }
+        }
+      }
+      const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
+      const hasReferenceVisuals = (delegation.allowedRevisionIds ?? []).some(revId => {
+        const row = this.db.prepare("SELECT json_extract(content_json, '$.mimeType') AS m FROM artifact_revisions WHERE id = ?")
+          .get(revId) as { m: string | null } | undefined;
+        return Boolean(row?.m?.startsWith("image/"));
+      });
+
+      const expectAudio = op.parameters.assembly === "mixed_concat"
+        ? Boolean(
+            op.parameters.segments.some(s => s.kind === "video" && (s.originalGain ?? 1) > 0)
+            || (op.parameters.narration && op.parameters.narration.gain > 0)
+            || isAudibleMixedMusic(op.parameters.music),
+          )
+        : op.parameters.assembly === "narrated_concat" || op.parameters.assembly === "timed_narrated_concat"
+          ? true
+          : facts.hasAudio;
+      const expectAudibleAudio = expectAudio && (
+        op.parameters.assembly === "narrated_concat"
+        || op.parameters.assembly === "timed_narrated_concat"
+        || (op.parameters.assembly === "mixed_concat" && (
+          Boolean(op.parameters.narration && op.parameters.narration.gain > 0)
+          || isAudibleMixedMusic(op.parameters.music)
+          || timeline.segments.some(s => s.kind === "video" && s.originalGain > 0 && s.sourceHasAudio !== false)
+        ))
+      );
+
+      // 若缺少既有 finishing_qc 基础回执（如测试/外部端口），补测真实 faststart 与静音比例，绝不伪造默认值。
+      let measuredFallback: Parameters<typeof mergeDeliveryQcIntoReceipt>[2];
+      let baseBlackIntervals: import("./media-probe.js").SignalInterval[] = [];
+      let baseSilenceIntervals: import("./media-probe.js").SignalInterval[] = [];
+      let baseAllSilent = Boolean(baseReceipt?.warningCodes.includes("ALL_SILENT_AUDIO") || baseReceipt?.blockingCodes.includes("ALL_SILENT_AUDIO"));
+      if (!baseReceipt) {
+        const faststartFacts = await inspectMp4Faststart(filePath).catch(() => null);
+        const signals = await inspectMediaSignals(filePath, facts.videoDurationMs, {
+          hasAudio: facts.hasAudio,
+          ...(signal ? { signal } : {}),
+        }).catch(() => null);
+        baseBlackIntervals = signals?.blackIntervals ?? [];
+        baseSilenceIntervals = signals?.silenceIntervals ?? [];
+        const silentMs = baseSilenceIntervals.reduce((sum, item) => sum + item.durationMs, 0);
+        const audioTotalMs = Math.max(1, facts.audioDurationMs ?? facts.videoDurationMs);
+        const measuredSilentRatio = facts.hasAudio
+          ? (signals ? Math.min(1, Number((silentMs / audioTotalMs).toFixed(3))) : 1)
+          : 1;
+        baseAllSilent = facts.hasAudio && Boolean(signals) && measuredSilentRatio >= 0.98;
+        measuredFallback = {
+          width: facts.displayWidth ?? facts.width,
+          height: facts.displayHeight ?? facts.height,
+          fps: facts.frameRate,
+          ...(facts.frameCount !== undefined ? { frameCount: facts.frameCount } : {}),
+          durationMs: facts.videoDurationMs,
+          hasAudio: facts.hasAudio,
+          faststart: Boolean(faststartFacts?.validMp4 && faststartFacts.faststart),
+          silentRatio: measuredSilentRatio,
+          blackCount: baseBlackIntervals.length,
+        };
+      }
+
+      const report = await inspectDecodedFinalCut({
+        filePath,
+        runId: run.id,
+        facts,
+        blackIntervals: baseBlackIntervals,
+        silenceIntervals: baseSilenceIntervals,
+        allSilent: baseAllSilent,
+        expectAudio,
+        expectAudibleAudio,
+        timelineSegments: timeline.segments,
+        ...(timeline.subtitles ? { subtitles: timeline.subtitles } : {}),
+        ...(timeline.dataCards ? { dataCards: timeline.dataCards } : {}),
+        ...(timeline.music ? { music: timeline.music } : {}),
+        ...(timeline.narration ? { narration: timeline.narration } : {}),
+        ...(timeline.speechWords?.length ? { speechWords: timeline.speechWords } : {}),
+        ...(baseReceipt?.lipSync ? { lipSync: baseReceipt.lipSync } : {}),
+        expectedTexts,
+        constraints: qcConstraints,
+        hasReferenceVisuals,
+        ...(signal ? { signal } : {}),
+      });
+
+      const mergedDetail = mergeDeliveryQcIntoReceipt(baseReceipt, report, measuredFallback);
+      if (existingOutput) {
+        this.db.prepare("UPDATE production_attempt_outputs SET detail = ? WHERE attempt_id = ?")
+          .run(mergedDetail, attempt.id);
+      } else {
+        recordAttemptOutput(this.db, this.clock(), attempt.id, {
+          blobId: blob.id,
+          digest: blob.digest,
+          exitKind: "completed",
+          detail: mergedDetail,
+        });
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // 核实异常不得卡住已成功渲染的真实成片发布：记录告警并放行原成功产物，由后续如实披露未核。
+      process.emitWarning(`production-worker 交付前解码核实异常（run ${runId}，已保留成功成片）: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   // 可供接收迟到的适配器观测；epoch 不匹配只登记证据，不能改运行或再提交。
@@ -1058,14 +1230,6 @@ export class ProductionWorker {
         : attempts.some(a => this.billingQueryAlive(a, specByOpId.get(a.operation_id))) ? "费用仍在核对。" : "实际费用未取得。";
       const qcNote = state === "succeeded" ? formatFinishingQcWarningNotice(this.db, attempts, specByOpId) : "";
       const willAutoContinue = state === "succeeded" && hasWaitingContinuationForRun(this.db, runId);
-      insertMessage(this.db, this.clock(), {
-        id: newAgentId("msg"), ownerId: run.owner_id, conversationId: run.conversation_id, requestId: null,
-        role: "system_notice", kind: "notice", state: "completed",
-        text: willAutoContinue
-          ? `“${run.title}”原片已完成。${feeNote}${qcNote}将自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`
-          : `“${run.title}”${state === "succeeded" ? "已完成" : state === "cancelled" ? "已停止" : "未完成"}。${feeNote}${qcNote}反馈保留，不会自动改稿或重做。`,
-        target: null, createdSeq: nextSeq(this.db, "messages", run.conversation_id), references: { ...emptyReferences(), runIds: [runId], artifacts: after.outputRevisions },
-      });
       if (state === "succeeded") {
         syncReferenceSampleOnRunSucceeded(
           this.db,
@@ -1075,8 +1239,35 @@ export class ProductionWorker {
           run.id,
         );
       }
-      const enqueued = enqueueContinuationOnRunTerminal(this.db, this.clock(), run, after.outputRevisions);
-      if (enqueued) this.pendingContinuationWakeups.add(enqueued.conversationId);
+      if (willAutoContinue) {
+        insertMessage(this.db, this.clock(), {
+          id: newAgentId("msg"), ownerId: run.owner_id, conversationId: run.conversation_id, requestId: null,
+          role: "system_notice", kind: "notice", state: "completed",
+          text: `“${run.title}”原片已完成。${feeNote}${qcNote}将自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`,
+          target: null, createdSeq: nextSeq(this.db, "messages", run.conversation_id), references: { ...emptyReferences(), runIds: [runId], artifacts: after.outputRevisions },
+        });
+        const enqueued = enqueueContinuationOnRunTerminal(this.db, this.clock(), run, after.outputRevisions);
+        if (enqueued) this.pendingContinuationWakeups.add(enqueued.conversationId);
+      } else {
+        const enqueued = enqueueContinuationOnRunTerminal(this.db, this.clock(), run, after.outputRevisions);
+        const deliveryQcOutcome = enqueued
+          ? { enqueued: null }
+          : enqueueDeliveryQcOnRunTerminal(this.db, this.clock(), run, after.outputRevisions);
+        const finalEnqueued = enqueued ?? deliveryQcOutcome.enqueued;
+        if (finalEnqueued) this.pendingContinuationWakeups.add(finalEnqueued.conversationId);
+        // 若交付前 QC 已入队复查请求（enqueueQcTurnRequest 已写入带 run/artifact 引用的 system_notice），避免重复刷屏；
+        // 若复校通过/同因停止/受约束停止，写入明确披露；否则保持原有完成通知。
+        if (!deliveryQcOutcome.enqueued) {
+          const noticeText = deliveryQcOutcome.deliveryNotice
+            ?? `“${run.title}”${state === "succeeded" ? "已完成" : state === "cancelled" ? "已停止" : "未完成"}。${feeNote}${qcNote}反馈保留，不会自动改稿或重做。`;
+          insertMessage(this.db, this.clock(), {
+            id: newAgentId("msg"), ownerId: run.owner_id, conversationId: run.conversation_id, requestId: null,
+            role: "system_notice", kind: "notice", state: "completed",
+            text: noticeText,
+            target: null, createdSeq: nextSeq(this.db, "messages", run.conversation_id), references: { ...emptyReferences(), runIds: [runId], artifacts: after.outputRevisions },
+          });
+        }
+      }
     }
   }
 }

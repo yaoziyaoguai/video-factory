@@ -73,6 +73,63 @@ export interface DirectorSubtitleDeliveryMemory {
   sourceRevisionId?: string | null;
 }
 
+export type DirectorShotDecisionVerdict = "selected" | "rejected" | "needs_replenishment" | "unverifiable";
+
+export type DirectorShotIssueCode =
+  | "wrong_person"
+  | "wrong_wardrobe"
+  | "motion_discontinuity"
+  | "stale_dialogue"
+  | "missing_shot"
+  | "visual_defect"
+  | "unverifiable";
+
+export interface DirectorShotDecisionMemory {
+  shotLabel: string;
+  receiptId: string;
+  artifactId?: string;
+  revisionId?: string;
+  blobId?: string;
+  digest: string;
+  checkedTimesMs: number[];
+  verdict: DirectorShotDecisionVerdict;
+  issues?: DirectorShotIssueCode[];
+  rationale: string;
+  replacedFromRevisionId?: string;
+  startMs?: number;
+  endMs?: number;
+  lockCut?: boolean;
+  /** 仅由服务端按真实取帧收据回填，严禁凭模型自称伪造。 */
+  visualVerified?: boolean;
+  scriptDigest?: string | null;
+  referenceDigests?: string[];
+  decidedAt?: string;
+}
+
+export interface DirectorShotEvidenceReceiptSummary {
+  receiptId: string;
+  artifactId: string | null;
+  revisionId: string | null;
+  blobId: string;
+  blobDigest: string;
+  mediaKind: "video" | "image";
+  sampledTimesMs: number[];
+  frameDigests: string[];
+  visualSentToModel: boolean;
+  transcriptExposed: boolean;
+  dialogueStatus:
+    | "verified_match"
+    | "stale_script_match"
+    | "mismatch"
+    | "no_speech"
+    | "not_authorized"
+    | "unavailable"
+    | "skipped";
+  referenceDigests: string[];
+  scriptDigest: string | null;
+  inspectedAt: string;
+}
+
 export interface DirectorWorkMemory {
   goal?: {
     targetDurationSeconds?: number | null;
@@ -86,6 +143,10 @@ export interface DirectorWorkMemory {
   constraints: string[];
   referenceSamples: DirectorReferenceSample[];
   latestSubtitle?: DirectorSubtitleDeliveryMemory;
+  /** 关联真实取帧收据与时刻的选镜判定记录（按作品与素材版本/digest 持久化复用）。 */
+  shotDecisions?: DirectorShotDecisionMemory[];
+  /** 服务端颁发的版本化取帧/对白核验实测收据摘要（只读于模型，不含图像像素）。 */
+  evidenceReceipts?: DirectorShotEvidenceReceiptSummary[];
   lastSourceMessageId?: string | null;
 }
 
@@ -98,6 +159,7 @@ export interface DirectorWorkMemoryPatch {
   shots?: DirectorShotNote[];
   constraints?: string[];
   referenceSamples?: DirectorReferenceSample[];
+  shotDecisions?: DirectorShotDecisionMemory[];
 }
 
 export type DirectorReadySource = WorkReadySourceItem;
@@ -127,6 +189,8 @@ export interface DirectorMemoryOmissionSummary {
     dialogues?: number;
     shots?: number;
     constraints?: number;
+    shotDecisions?: number;
+    evidenceReceipts?: number;
   };
   restoreTool: "read_work";
 }
@@ -183,6 +247,32 @@ export function proactiveMemoryBudgetChars(contextWindow?: number): number {
 const VALID_ASPECT_RATIOS = new Set<string>(["16:9", "9:16", "1:1"]);
 const VALID_SHOT_SOURCE_KINDS = new Set<DirectorShotNote["sourceKind"]>(["existing", "free_stock", "generated", "gap"]);
 const VALID_SAMPLE_STATUSES = new Set<DirectorReferenceSample["status"]>(["pending_sample", "sample_ready", "approved"]);
+const VALID_SHOT_DECISION_VERDICTS = new Set<DirectorShotDecisionVerdict>([
+  "selected",
+  "rejected",
+  "needs_replenishment",
+  "unverifiable",
+]);
+const VALID_SHOT_ISSUE_CODES = new Set<DirectorShotIssueCode>([
+  "wrong_person",
+  "wrong_wardrobe",
+  "motion_discontinuity",
+  "stale_dialogue",
+  "missing_shot",
+  "visual_defect",
+  "unverifiable",
+]);
+const VALID_DIALOGUE_STATUSES = new Set<DirectorShotEvidenceReceiptSummary["dialogueStatus"]>([
+  "verified_match",
+  "stale_script_match",
+  "mismatch",
+  "no_speech",
+  "not_authorized",
+  "unavailable",
+  "skipped",
+]);
+const MAX_STORED_SHOT_DECISIONS = 32;
+const MAX_STORED_EVIDENCE_RECEIPTS = 32;
 
 const trimText = (value: string | undefined | null): string => (value ?? "").trim();
 
@@ -301,6 +391,77 @@ function sanitizeMemory(raw: Partial<DirectorWorkMemory>): DirectorWorkMemory {
           },
         }
       : {}),
+    ...(Array.isArray(raw.shotDecisions) && raw.shotDecisions.length > 0
+      ? {
+          shotDecisions: raw.shotDecisions
+            .filter(d => d && trimText(d.shotLabel) && trimText(d.receiptId) && trimText(d.digest) && VALID_SHOT_DECISION_VERDICTS.has(d.verdict) && trimText(d.rationale))
+            .slice(-MAX_STORED_SHOT_DECISIONS)
+            .map(d => {
+              const artifactId = trimText(d.artifactId);
+              const revisionId = trimText(d.revisionId);
+              const blobId = trimText(d.blobId);
+              const replacedFromRevisionId = trimText(d.replacedFromRevisionId);
+              const issues = Array.isArray(d.issues)
+                ? [...new Set(d.issues.filter((i): i is DirectorShotIssueCode => VALID_SHOT_ISSUE_CODES.has(i)))]
+                : [];
+              const checkedTimesMs = Array.isArray(d.checkedTimesMs)
+                ? [...new Set(d.checkedTimesMs.filter(t => typeof t === "number" && Number.isInteger(t) && t >= 0))].sort((a, b) => a - b)
+                : [];
+              const referenceDigests = Array.isArray(d.referenceDigests)
+                ? [...new Set(d.referenceDigests.map(x => trimText(x)).filter(Boolean))].sort()
+                : undefined;
+              return {
+                shotLabel: trimText(d.shotLabel),
+                receiptId: trimText(d.receiptId),
+                ...(artifactId ? { artifactId } : {}),
+                ...(revisionId ? { revisionId } : {}),
+                ...(blobId ? { blobId } : {}),
+                digest: trimText(d.digest),
+                checkedTimesMs,
+                verdict: d.verdict,
+                ...(issues.length ? { issues } : {}),
+                rationale: trimText(d.rationale),
+                ...(replacedFromRevisionId ? { replacedFromRevisionId } : {}),
+                ...(typeof d.startMs === "number" && Number.isInteger(d.startMs) && d.startMs >= 0 ? { startMs: d.startMs } : {}),
+                ...(typeof d.endMs === "number" && Number.isInteger(d.endMs) && d.endMs > 0 ? { endMs: d.endMs } : {}),
+                ...(d.lockCut === true ? { lockCut: true } : {}),
+                ...(typeof d.visualVerified === "boolean" ? { visualVerified: d.visualVerified } : {}),
+                ...(d.scriptDigest !== undefined ? { scriptDigest: d.scriptDigest ? trimText(d.scriptDigest) : null } : {}),
+                ...(referenceDigests ? { referenceDigests } : {}),
+                ...(trimText(d.decidedAt) ? { decidedAt: trimText(d.decidedAt) } : {}),
+              };
+            }),
+        }
+      : {}),
+    ...(Array.isArray(raw.evidenceReceipts) && raw.evidenceReceipts.length > 0
+      ? {
+          evidenceReceipts: raw.evidenceReceipts
+            .filter(r => r && trimText(r.receiptId) && trimText(r.blobId) && trimText(r.blobDigest) && (r.mediaKind === "video" || r.mediaKind === "image") && VALID_DIALOGUE_STATUSES.has(r.dialogueStatus))
+            .slice(-MAX_STORED_EVIDENCE_RECEIPTS)
+            .map(r => ({
+              receiptId: trimText(r.receiptId),
+              artifactId: r.artifactId ? trimText(r.artifactId) : null,
+              revisionId: r.revisionId ? trimText(r.revisionId) : null,
+              blobId: trimText(r.blobId),
+              blobDigest: trimText(r.blobDigest),
+              mediaKind: r.mediaKind,
+              sampledTimesMs: Array.isArray(r.sampledTimesMs)
+                ? [...new Set(r.sampledTimesMs.filter(t => typeof t === "number" && Number.isInteger(t) && t >= 0))].sort((a, b) => a - b)
+                : [],
+              frameDigests: Array.isArray(r.frameDigests)
+                ? r.frameDigests.map(x => trimText(x)).filter(Boolean).slice(0, 16)
+                : [],
+              visualSentToModel: Boolean(r.visualSentToModel),
+              transcriptExposed: Boolean(r.transcriptExposed),
+              dialogueStatus: r.dialogueStatus,
+              referenceDigests: Array.isArray(r.referenceDigests)
+                ? [...new Set(r.referenceDigests.map(x => trimText(x)).filter(Boolean))].sort()
+                : [],
+              scriptDigest: r.scriptDigest ? trimText(r.scriptDigest) : null,
+              inspectedAt: trimText(r.inspectedAt),
+            })),
+        }
+      : {}),
     lastSourceMessageId: raw.lastSourceMessageId ?? null,
   };
 }
@@ -325,9 +486,19 @@ function projectMemoryForProactiveContext(
     constraints: memory.constraints,
     referenceSamples: memory.referenceSamples,
     ...(memory.latestSubtitle ? { latestSubtitle: memory.latestSubtitle } : {}),
+    ...(memory.shotDecisions?.length ? { shotDecisions: memory.shotDecisions } : {}),
+    ...(memory.evidenceReceipts?.length ? { evidenceReceipts: memory.evidenceReceipts } : {}),
     lastSourceMessageId: memory.lastSourceMessageId ?? null,
   };
   const omittedSections: DirectorMemoryOmissionSummary["omittedSections"] = {};
+  if (JSON.stringify(projected).length > budgetChars && projected.evidenceReceipts?.length) {
+    omittedSections.evidenceReceipts = projected.evidenceReceipts.length;
+    delete projected.evidenceReceipts;
+  }
+  if (JSON.stringify(projected).length > budgetChars && projected.shotDecisions?.length) {
+    omittedSections.shotDecisions = projected.shotDecisions.length;
+    delete projected.shotDecisions;
+  }
   for (const key of ["shots", "dialogues", "constraints", "characters"] as const) {
     if (JSON.stringify(projected).length <= budgetChars) break;
     if (projected[key].length === 0) continue;
@@ -582,7 +753,68 @@ export function upsertWorkDirectorMemory(
     }
   }
 
+  const normalizedIncomingDecisions: DirectorShotDecisionMemory[] = [];
+  for (const rawDecision of patch.shotDecisions ?? []) {
+    const shotLabel = trimText(rawDecision?.shotLabel);
+    const receiptId = trimText(rawDecision?.receiptId);
+    const digest = trimText(rawDecision?.digest);
+    const rationale = trimText(rawDecision?.rationale);
+    if (!shotLabel) throw new AgentToolError("INVALID_INPUT", "shotDecisions.shotLabel 不能为空。");
+    if (!receiptId || receiptId.length > 96) throw new AgentToolError("INVALID_INPUT", "shotDecisions.receiptId 必须为合法的服务端取帧收据标识。");
+    if (!digest || digest.length > 128) throw new AgentToolError("INVALID_INPUT", "shotDecisions.digest 必须为合法素材摘要。");
+    if (!VALID_SHOT_DECISION_VERDICTS.has(rawDecision.verdict)) {
+      throw new AgentToolError("INVALID_INPUT", "shotDecisions.verdict 仅支持 selected、rejected、needs_replenishment 或 unverifiable。");
+    }
+    if (!rationale) throw new AgentToolError("INVALID_INPUT", "shotDecisions.rationale 不能为空。");
+    const artifactId = validateOptionalId(rawDecision.artifactId, "shotDecisions.artifactId");
+    const revisionId = validateOptionalId(rawDecision.revisionId, "shotDecisions.revisionId");
+    const blobId = validateOptionalId(rawDecision.blobId, "shotDecisions.blobId");
+    const replacedFromRevisionId = validateOptionalId(rawDecision.replacedFromRevisionId, "shotDecisions.replacedFromRevisionId");
+    const checkedTimesMs = Array.isArray(rawDecision.checkedTimesMs)
+      ? [...new Set(rawDecision.checkedTimesMs.map(t => {
+          if (typeof t !== "number" || !Number.isInteger(t) || t < 0) {
+            throw new AgentToolError("INVALID_INPUT", "shotDecisions.checkedTimesMs 必须是非负整数毫秒数组。");
+          }
+          return t;
+        }))].sort((a, b) => a - b)
+      : [];
+    const issues: DirectorShotIssueCode[] = [];
+    for (const issue of rawDecision.issues ?? []) {
+      if (!VALID_SHOT_ISSUE_CODES.has(issue)) {
+        throw new AgentToolError("INVALID_INPUT", `shotDecisions.issues 包含不支持的类型：${String(issue)}。`);
+      }
+      if (!issues.includes(issue)) issues.push(issue);
+    }
+    if (rawDecision.startMs !== undefined && (!Number.isInteger(rawDecision.startMs) || rawDecision.startMs < 0)) {
+      throw new AgentToolError("INVALID_INPUT", "shotDecisions.startMs 必须是非负整数毫秒。");
+    }
+    if (rawDecision.endMs !== undefined && (!Number.isInteger(rawDecision.endMs) || rawDecision.endMs <= (rawDecision.startMs ?? 0))) {
+      throw new AgentToolError("INVALID_INPUT", "shotDecisions.endMs 必须是大于 startMs 的整数毫秒。");
+    }
+    normalizedIncomingDecisions.push({
+      shotLabel,
+      receiptId,
+      ...(artifactId ? { artifactId } : {}),
+      ...(revisionId ? { revisionId } : {}),
+      ...(blobId ? { blobId } : {}),
+      digest,
+      checkedTimesMs,
+      verdict: rawDecision.verdict,
+      ...(issues.length ? { issues } : {}),
+      rationale,
+      ...(replacedFromRevisionId ? { replacedFromRevisionId } : {}),
+      ...(rawDecision.startMs !== undefined ? { startMs: rawDecision.startMs } : {}),
+      ...(rawDecision.endMs !== undefined ? { endMs: rawDecision.endMs } : {}),
+      ...(rawDecision.lockCut === true ? { lockCut: true } : {}),
+      ...(typeof rawDecision.visualVerified === "boolean" ? { visualVerified: rawDecision.visualVerified } : {}),
+      ...(rawDecision.scriptDigest !== undefined ? { scriptDigest: rawDecision.scriptDigest } : {}),
+      ...(Array.isArray(rawDecision.referenceDigests) ? { referenceDigests: [...new Set(rawDecision.referenceDigests)].sort() } : {}),
+      decidedAt: rawDecision.decidedAt ?? now,
+    });
+  }
+
   let next: DirectorWorkMemory;
+  const preservedReceipts = existing?.memory.evidenceReceipts ?? [];
   if (mode === "replace" || !existing) {
     next = sanitizeMemory({
       ...(normalizedGoalPatch ? { goal: normalizedGoalPatch } : {}),
@@ -591,6 +823,9 @@ export function upsertWorkDirectorMemory(
       shots: normalizedIncomingShots,
       constraints: normalizedIncomingConstraints,
       referenceSamples: validatedIncomingSamples,
+      ...(existing?.memory.latestSubtitle ? { latestSubtitle: existing.memory.latestSubtitle } : {}),
+      ...(normalizedIncomingDecisions.length ? { shotDecisions: normalizedIncomingDecisions } : {}),
+      ...(preservedReceipts.length ? { evidenceReceipts: preservedReceipts } : {}),
       lastSourceMessageId: sourceMessageId ?? existing?.memory.lastSourceMessageId ?? null,
     });
   } else {
@@ -609,6 +844,13 @@ export function upsertWorkDirectorMemory(
     for (const r of validatedIncomingSamples) {
       samplesByKey.set(r.referenceKey, r);
     }
+    const decisionsByKey = new Map(
+      (base.shotDecisions ?? []).map(d => [`${d.shotLabel}\0${d.revisionId ?? d.blobId ?? d.digest}`, d]),
+    );
+    for (const d of normalizedIncomingDecisions) {
+      decisionsByKey.set(`${d.shotLabel}\0${d.revisionId ?? d.blobId ?? d.digest}`, d);
+    }
+    const mergedDecisions = [...decisionsByKey.values()].slice(-MAX_STORED_SHOT_DECISIONS);
     const mergedGoal = normalizedGoalPatch ? { ...(base.goal ?? {}), ...normalizedGoalPatch } : base.goal;
     next = sanitizeMemory({
       ...(mergedGoal ? { goal: mergedGoal } : {}),
@@ -618,6 +860,8 @@ export function upsertWorkDirectorMemory(
       constraints: [...base.constraints, ...normalizedIncomingConstraints],
       referenceSamples: [...samplesByKey.values()],
       ...(base.latestSubtitle ? { latestSubtitle: base.latestSubtitle } : {}),
+      ...(mergedDecisions.length ? { shotDecisions: mergedDecisions } : {}),
+      ...(preservedReceipts.length ? { evidenceReceipts: preservedReceipts } : {}),
       lastSourceMessageId: sourceMessageId ?? base.lastSourceMessageId ?? null,
     });
   }
@@ -695,6 +939,59 @@ export function syncSubtitleDeliveryMemory(
     WHERE work_id = ? AND owner_id = ? AND conversation_id = ?
   `).run(nextRevision, canonicalJson(next), now, scope.workId, scope.ownerId, scope.conversationId);
   return { updated: true, deduplicated: false, revision: nextRevision };
+}
+
+/**
+ * 仅由服务端在真实取帧或本地实测后同步写入版本化选镜收据摘要（按 receiptId 幂等，不含图像字节），
+ * 供跨轮与授权续剪复用上下文并防范伪造或过期收据。
+ */
+export function syncShotEvidenceReceipt(
+  db: AgentDatabase,
+  now: string,
+  scope: { ownerId: string; conversationId: string; workId: string },
+  receipt: DirectorShotEvidenceReceiptSummary,
+): { updated: boolean; deduplicated: boolean } {
+  if (!hasDirectorWorkMemoryTable(db)) return { updated: false, deduplicated: false };
+  const workExists = stmt(db, `
+    SELECT 1 FROM works WHERE id = ? AND owner_id = ? AND conversation_id = ? LIMIT 1
+  `).get(scope.workId, scope.ownerId, scope.conversationId);
+  if (!workExists) return { updated: false, deduplicated: false };
+
+  const existing = readWorkDirectorMemoryRow(db, scope.ownerId, scope.conversationId, scope.workId);
+  const base = existing?.memory ?? emptyMemory();
+  const list = [...(base.evidenceReceipts ?? [])];
+  const idx = list.findIndex(item => item.receiptId === receipt.receiptId);
+  if (idx >= 0) {
+    const prev = list[idx]!;
+    if (
+      prev.visualSentToModel === receipt.visualSentToModel
+      && prev.transcriptExposed === receipt.transcriptExposed
+      && prev.dialogueStatus === receipt.dialogueStatus
+      && prev.scriptDigest === receipt.scriptDigest
+      && prev.blobDigest === receipt.blobDigest
+      && prev.sampledTimesMs.join(",") === receipt.sampledTimesMs.join(",")
+      && prev.referenceDigests.join(",") === receipt.referenceDigests.join(",")
+    ) {
+      return { updated: false, deduplicated: true };
+    }
+    list[idx] = receipt;
+  } else {
+    list.push(receipt);
+  }
+  const next = sanitizeMemory({
+    ...base,
+    evidenceReceipts: list.slice(-MAX_STORED_EVIDENCE_RECEIPTS),
+  });
+  const nextRevision = (existing?.revision ?? 0) + 1;
+  stmt(db, `
+    INSERT INTO director_work_memory(work_id, owner_id, conversation_id, revision, memory_json, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(work_id) DO UPDATE SET
+      revision = excluded.revision,
+      memory_json = excluded.memory_json,
+      updated_at = excluded.updated_at
+  `).run(scope.workId, scope.ownerId, scope.conversationId, nextRevision, canonicalJson(next), now);
+  return { updated: true, deduplicated: false };
 }
 
 export function readWorkDirectorView(

@@ -22,6 +22,8 @@ import {
   type SubtitleLayoutReport,
   type SubtitleSafeBox,
 } from "./subtitle-track.js";
+import type { PersistedLipSyncAudit } from "./lip-contract.js";
+import { extractCanonicalNumbers, type DeliveryQcReport } from "./qc/delivery-qc.js";
 
 export type FinalCutQcIssueCode =
   | "DECODE_FAILED"
@@ -40,7 +42,8 @@ export type FinalCutQcIssueCode =
   | "BLACK_FRAMES"
   | "ALL_SILENT_AUDIO"
   | "LONG_SILENCE_GAP"
-  | "AUDIO_STREAM_COPY_FALLBACK";
+  | "AUDIO_STREAM_COPY_FALLBACK"
+  | "SUBTITLE_NUMBER_MISMATCH";
 
 export type FinishingAudioMode = "reencoded" | "stream_copy" | "reencoded_fallback";
 
@@ -74,6 +77,8 @@ export interface FinalCutExpectation {
     style: SubtitleStyle;
     layout?: SubtitleLayout;
     cues: SubtitleCue[];
+    /** 可选对照原稿/配音原文；提供时核对字幕数字一致性并定位偏差时段。 */
+    referenceText?: string;
   };
   dataCards?: readonly TimedDataCard[];
 }
@@ -127,6 +132,12 @@ export interface FinishingQcReceipt {
   warningCodes: FinalCutQcIssueCode[];
   blockingCodes: FinalCutQcIssueCode[];
   warnings: string[];
+  /** 由 lip-contract.enrichFinishingQcReceiptJson 持久化的实际口型分段审查摘要。 */
+  lipSync?: PersistedLipSyncAudit;
+  /** 交付前真实解码回看的结构化结论（含缺陷时段、指纹与未核项披露），向后兼容旧回执。 */
+  deliveryQc?: DeliveryQcReport;
+  /** 无付费提案的纯本地自动剪片交付 QC 接续状态（与 director_continuations 共享同套状态机，不改表结构）。 */
+  localQcContinuation?: Record<string, unknown>;
 }
 
 function isMatchingFps(facts: Pick<VideoFileFacts, "nominalFrameRate" | "frameRate">, target: number): boolean {
@@ -350,6 +361,24 @@ export async function inspectFinalCut(
     if (mode === "soft" && (facts.subtitleStreamCount ?? 0) < 1) {
       pushIssue("SUBTITLE_STREAM_MISSING", "blocking", "已选择软字幕封装，但成片 MP4 中未检测到字幕轨道。");
     }
+    if (expectation.subtitles.referenceText) {
+      const refTokens = extractCanonicalNumbers(expectation.subtitles.referenceText);
+      if (refTokens.length > 0) {
+        const refSet = new Set(refTokens.map(t => t.canonical));
+        const refVals = new Set(refTokens.map(t => t.numericValue));
+        for (const cue of cues) {
+          const cueNums = extractCanonicalNumbers(cue.text);
+          const mismatched = cueNums.filter(n => !refSet.has(n.canonical) && !refVals.has(n.numericValue));
+          if (mismatched.length > 0) {
+            pushIssue(
+              "SUBTITLE_NUMBER_MISMATCH",
+              "warning",
+              `字幕 ${(cue.startMs / 1000).toFixed(1)}–${(cue.endMs / 1000).toFixed(1)}s 出现与原稿不一致的数字（${mismatched.map(m => m.canonical).join("、")}）。`,
+            );
+          }
+        }
+      }
+    }
   }
 
   // 6) 数据字卡边界及与字幕安全区不重叠校验。
@@ -435,4 +464,61 @@ export function parseFinishingQcReceipt(detail: string | null | undefined): Fini
   } catch {
     return null;
   }
+}
+
+/** 将真实解码交付质检报告合并进既有 FinishingQcReceipt（保留真实实测字段，绝不伪造 faststart/silentRatio；新阻断项必同步降级 ok=false）。 */
+export function mergeDeliveryQcIntoReceipt(
+  base: FinishingQcReceipt | null,
+  deliveryQc: DeliveryQcReport,
+  measuredFallback?: {
+    width: number | null;
+    height: number | null;
+    fps: number | null;
+    frameCount?: number | null;
+    durationMs: number | null;
+    hasAudio: boolean;
+    faststart: boolean;
+    silentRatio: number;
+    blackCount?: number;
+  },
+): string {
+  const existingWarnings = base?.warnings ?? [];
+  const warningSet = new Set(existingWarnings);
+  const mergedWarnings = [...existingWarnings];
+  for (const defect of deliveryQc.defects) {
+    if (!warningSet.has(defect.message)) {
+      warningSet.add(defect.message);
+      mergedWarnings.push(defect.message);
+    }
+  }
+  const hasNewBlocking = deliveryQc.actionableDefects.some(d => d.severity === "blocking");
+  const baseOk = base ? base.ok : Boolean(measuredFallback?.faststart);
+  const effectiveOk = baseOk && !hasNewBlocking;
+  const receipt: FinishingQcReceipt = base
+    ? {
+        ...base,
+        ok: effectiveOk,
+        warnings: mergedWarnings,
+        deliveryQc,
+      }
+    : {
+        kind: "finishing_qc",
+        ok: effectiveOk,
+        checkedAt: deliveryQc.checkedAt,
+        width: measuredFallback?.width ?? null,
+        height: measuredFallback?.height ?? null,
+        fps: measuredFallback?.fps ?? null,
+        ...(measuredFallback?.frameCount !== undefined ? { frameCount: measuredFallback.frameCount } : {}),
+        durationMs: measuredFallback?.durationMs ?? deliveryQc.durationMs,
+        hasAudio: measuredFallback?.hasAudio ?? false,
+        // 无基础回执且未实测时绝不伪造 faststart=true 或 silentRatio=0；缺失按保守未证实落库。
+        faststart: measuredFallback ? measuredFallback.faststart : false,
+        blackCount: measuredFallback?.blackCount ?? deliveryQc.defects.filter(d => d.code === "black_frame").length,
+        silentRatio: measuredFallback ? measuredFallback.silentRatio : 1,
+        warningCodes: [],
+        blockingCodes: [],
+        warnings: mergedWarnings,
+        deliveryQc,
+      };
+  return JSON.stringify(receipt);
 }

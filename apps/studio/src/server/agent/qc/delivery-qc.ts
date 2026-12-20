@@ -1,0 +1,3052 @@
+import { spawn } from "node:child_process";
+import type {
+  OperationSpec,
+  SubtitleCue,
+  SubtitleTrack,
+  TimedDataCard,
+} from "../../../shared/agent/generated/contracts.js";
+import type { AgentDatabase } from "../db.js";
+import { stmt } from "../db.js";
+import { AgentToolError } from "../errors.js";
+import {
+  createAbortError,
+  createExecutionSignal,
+  LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+  LOCAL_AV_MEDIA_FORMATS,
+  runInMediaLane,
+} from "../local-media-scheduler.js";
+import {
+  parseBlackIntervals,
+  parseSilenceIntervals,
+  type SignalInterval,
+  type VideoFileFacts,
+} from "../media-probe.js";
+import { grayFrameMad } from "../director/cut-boundaries.js";
+import {
+  assessMediaReadIntent,
+  isTranscriptInspectionAuthorized,
+  isWatchOnlyInstruction,
+  type TimeRangeMs,
+} from "../director/review-intent.js";
+import {
+  evaluateLipSyncUserTexts,
+  sanitizePersistedMouthRoi,
+  type PersistedLipMouthRoi,
+  type PersistedLipSyncAudit,
+  type PersistedLipSyncSegmentAudit,
+} from "../lip-contract.js";
+import { digestOf } from "../util.js";
+
+// 交付前真实成片解码回看、缺陷定位、用户约束（保原声/手工锁点/禁外发）与同因无进展判定。
+// 所有检测均基于真实解码字节、冻结时间线与已存字幕/文稿，绝不凭文件名或占位符猜测合格。
+
+export type DeliveryQcDefectCode =
+  | "decode_failed"
+  | "corrupted_frame"
+  | "black_frame"
+  | "frozen_frame"
+  | "jump_cut"
+  | "flash_tail"
+  | "repeated_visual"
+  | "av_sync_drift"
+  | "lip_sync_risk"
+  | "lip_sync_visual_review"
+  | "subtitle_number_mismatch"
+  | "subtitle_text_defect"
+  | "subtitle_timing_defect"
+  | "subtitle_burnin_missing"
+  | "subtitle_out_of_bounds"
+  | "data_card_number_mismatch"
+  | "music_missing"
+  | "music_clipping"
+  | "music_drowning_voice"
+  | "audio_all_silent"
+  | "audio_silence_gap"
+  | "original_audio_muted"
+  | "subject_identity_review";
+
+export interface DeliveryQcSpeechWord {
+  startMs: number;
+  endMs: number;
+  text?: string;
+}
+
+export interface DeliveryQcLipSyncTarget {
+  segmentIndex: number;
+  startMs: number;
+  endMs: number;
+  status: PersistedLipSyncSegmentAudit["status"] | "uncovered" | "missing_receipt";
+  mouthRoi?: PersistedLipMouthRoi;
+  mouthRoiMissing?: boolean;
+  voicedTimeMs: number | null;
+  silentTimeMs: number | null;
+  voicedWindows: TimeRangeMs[];
+  silentWindows: TimeRangeMs[];
+  requiresSilentFrame: boolean;
+  blockedByFrameWindow?: boolean;
+  localMouthVoicedVsSilentMad?: number | null;
+  localMouthVoicedDynamicMad?: number | null;
+  localMouthCorrupted?: boolean;
+  localVoicedAudioRms?: number | null;
+  localSilentAudioRms?: number | null;
+}
+
+export interface DeliveryQcLipSyncAudit {
+  active: boolean;
+  explicitlyRequested: boolean;
+  receiptPresent: boolean;
+  receiptAuthorized: boolean;
+  status:
+    | "ready_for_visual_review"
+    | "local_only_no_visual_auth"
+    | "missing_or_unenabled"
+    | "mouth_roi_missing"
+    | "fallback_or_partial"
+    | "coverage_gap"
+    | "local_mouth_defect"
+    | "blocked_by_frame_window";
+  canVerifyWithFrames: boolean;
+  totalSegments: number;
+  appliedSegments: number;
+  fallbackRanges: TimeRangeMs[];
+  uncoveredRanges: TimeRangeMs[];
+  targets: DeliveryQcLipSyncTarget[];
+  disclosureNote: string;
+}
+
+export type DeliveryQcConfidence = "high" | "medium" | "low";
+
+export type DeliveryQcFixability =
+  | "free_patch"
+  | "visual_review_needed"
+  | "blocked_by_user_constraint"
+  | "requires_user_confirmation";
+
+export interface DeliveryQcDefect {
+  code: DeliveryQcDefectCode;
+  severity: "blocking" | "warning";
+  confidence: DeliveryQcConfidence;
+  fixability: DeliveryQcFixability;
+  startMs: number;
+  endMs: number;
+  shotIndex?: number;
+  segmentId?: string;
+  message: string;
+  evidence: string;
+  suggestedAction?: string;
+  blockedReason?: string;
+}
+
+export type DeliveryQcUnverifiedItem =
+  | "subject_identity"
+  | "lip_sync_visual"
+  | "audio_phoneme_audit"
+  | "subtitle_visual_ocr"
+  | "visual_semantics";
+
+export interface DeliveryQcUnverifiedCheck {
+  item: DeliveryQcUnverifiedItem;
+  reason: string;
+}
+
+export interface DeliveryQcLockedRange {
+  startMs: number;
+  endMs: number;
+  reason: string;
+}
+
+export interface DeliveryQcConstraints {
+  visualFramesAllowed: boolean;
+  transcriptAllowed: boolean;
+  outboundRestricted: boolean;
+  explicitVisualReviewRequested: boolean;
+  /** 复用 lip-contract 唯一授权判定的真口型授权标记（严禁另造词表）。 */
+  explicitLipSyncRequested?: boolean;
+  /** 复用 lip-contract 返回的口型拒止说明（如有）。 */
+  lipSyncBlockedReason?: string;
+  ambiguousVisualTime: boolean;
+  allowedFrameTimesMs: number[];
+  allowedFrameRangesMs: TimeRangeMs[];
+  forbidsLocalCheck: boolean;
+  watchOnly: boolean;
+  confirmFirst: boolean;
+  preserveOriginalAudio: boolean;
+  lockedShotIndices: number[];
+  lockedRangesMs: DeliveryQcLockedRange[];
+  lockedSegmentIds: string[];
+  reason: string;
+}
+
+export interface DeliveryQcVerificationBoundary {
+  decodedLocally: boolean;
+  framesSentToModel: boolean;
+  inspectedFrameTimesMs: number[];
+  audioAuditedByModel: false;
+  lipSyncCertified: false;
+  canClaimFullyVerified: boolean;
+  note: string;
+}
+
+export interface DeliveryQcReport {
+  version: 1;
+  checkedAt: string;
+  runId: string;
+  durationMs: number;
+  defects: DeliveryQcDefect[];
+  actionableDefects: DeliveryQcDefect[];
+  blockedDefects: DeliveryQcDefect[];
+  defectSignature: string;
+  unverifiedChecks: DeliveryQcUnverifiedCheck[];
+  verificationBoundary: DeliveryQcVerificationBoundary;
+  suggestedInspectTimesMs: number[];
+  lipSyncAudit?: DeliveryQcLipSyncAudit;
+  summary: string;
+}
+
+export interface DeliveryQcTimelineSegment {
+  shotIndex: number;
+  segmentId: string;
+  kind: "video" | "image";
+  timelineStartMs: number;
+  timelineEndMs: number;
+  durationMs: number;
+  inputSlot: number;
+  sourceStartMs: number;
+  sourceBlobDigest?: string;
+  originalGain: number;
+  sourceHasAudio?: boolean;
+}
+
+export interface DeliveryQcExpectedTextSource {
+  kind: "dub_text" | "approved_script" | "user_prompt";
+  text: string;
+}
+
+export interface InspectDecodedFinalCutInput {
+  filePath: string;
+  runId: string;
+  facts: VideoFileFacts;
+  blackIntervals: readonly SignalInterval[];
+  silenceIntervals: readonly SignalInterval[];
+  allSilent: boolean;
+  expectAudio: boolean;
+  expectAudibleAudio?: boolean;
+  audioDurationDriftMs?: number;
+  timelineSegments?: readonly DeliveryQcTimelineSegment[];
+  subtitles?: {
+    mode: "soft" | "burn_in";
+    cues: readonly SubtitleCue[];
+    approvedOrManual?: boolean;
+    layoutIssueMessages?: readonly string[];
+  };
+  dataCards?: readonly TimedDataCard[];
+  music?: {
+    gain: number;
+    windows?: readonly { startMs: number; durationMs: number }[];
+    duckingDb?: number;
+  };
+  narration?: {
+    timelineStartMs: number;
+    gain: number;
+    durationMs?: number;
+  };
+  expectedTexts?: readonly DeliveryQcExpectedTextSource[];
+  /** 来自 finishing_qc.lipSync 的实际口型执行回执（含实际像素 mouthRoi）。 */
+  lipSync?: PersistedLipSyncAudit;
+  /** 可用词界（优先来自配音 dub.boundaries 叠加 timelineStartMs，其次来自字幕轨 words）。 */
+  speechWords?: readonly DeliveryQcSpeechWord[];
+  constraints: DeliveryQcConstraints;
+  hasReferenceVisuals?: boolean;
+  ffmpegPath?: string;
+  signal?: AbortSignal;
+}
+
+const QC_FFMPEG_TIMEOUT_MS = 90_000;
+export const MAX_QC_INSPECT_FRAMES = 6;
+const SAMPLE_W = 64;
+const SAMPLE_H = 36;
+const SAMPLE_FRAME_BYTES = SAMPLE_W * SAMPLE_H * 3;
+const AUDIO_BUCKET_MS = 250;
+const AUDIO_SAMPLE_RATE = 8000;
+const AUDIO_BUCKET_SAMPLES = Math.round((AUDIO_SAMPLE_RATE * AUDIO_BUCKET_MS) / 1000);
+// 立体声 s16le（2 声道 × 2 字节 = 4 字节/采样点），避免 -ac 1 混音衰减 0.707 掩盖真实 0dBFS 削波峰值。
+const AUDIO_BUCKET_BYTES = AUDIO_BUCKET_SAMPLES * 4;
+
+const HARD_FORBID_LOCAL_CHECK_RE =
+  /(?:禁止(?:读|看|检查|审片|诊断)|(?:不要|别|请勿|勿)(?:动|检查|审片|诊断)[^。！？!?\n，,；;]{0,8}(?:这个|这条|该)?(?:视频|素材|成片|原片))/u;
+const PRESERVE_ORIGINAL_AUDIO_RE =
+  /(?:保(?:留)?原声|保原音|原声保留|(?:不要|别|切勿|不能|禁止)(?:消|静音|去掉|删掉|替换|盖掉)原声|原声(?:不要|别)(?:动|静音|去掉))/u;
+const EXPLICIT_VISUAL_QC_RE =
+  /(?:错人|换人|脸不对|人物一致|主体一致|看(?:一下|看)?画面|核(?:对|查)画面|检查(?:成片)?画面|抽帧(?:核|看|查)|视觉(?:核|查|自检)|复查画面|交付前.{0,20}(?:自己)?(?:回看|复看|自检|复查|复校|核对|质检).{0,20}(?:画面|错人|人脸|人物|口型|帧))/u;
+const PRE_DELIVERY_REVIEW_RE =
+  /(?:交付前.{0,16}(?:自己)?(?:回看|复看|自检|复查|复校|核查|核对|检查)|(?:自己)?回看.{0,16}(?:修好|修复|局改|复校|再给我|再交付))/u;
+const CONFIRM_FIRST_RE =
+  /(?:先看方案|先(?:给我|让我)看|确认后再(?:出片|渲染|剪)|先别(?:渲染|出片|改)|暂不出片)/u;
+const LOCK_SHOT_RE =
+  /(?:锁定|不要动|别动|别改|不要改|保留不动)[^。！？!?\n，,；;]{0,12}第\s*(\d{1,2})\s*(?:段|镜|个镜头)|第\s*(\d{1,2})\s*(?:段|镜|个镜头)[^。！？!?\n，,；;]{0,10}(?:锁定|不要动|别动|别改|不要改|保留不动)/gu;
+const LOCK_TIME_RANGE_RE =
+  /(?:锁定|不要动|别动|别改|不要改|保留)[^。！？!?\n，,；;]{0,10}(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:秒|s))\s*(?:[-–—~～到至])\s*(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:秒|s))|(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:秒|s))\s*(?:[-–—~～到至])\s*(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:秒|s))[^。！？!?\n，,；;]{0,10}(?:锁定|不要动|别动|别改|不要改|保留不动)/gu;
+
+const GARBLED_SUBTITLE_RE =
+  /(?:\?\?\?|undefined|NaN|\[TODO\]|\[PLACEHOLDER\]|占位字幕|测试字幕占位)/iu;
+
+function parseTimePointMs(minStr?: string, secFromClock?: string, rawSec?: string): number | null {
+  if (minStr !== undefined && secFromClock !== undefined) {
+    const mins = Number(minStr);
+    const secs = Number(secFromClock);
+    if (!Number.isFinite(mins) || !Number.isFinite(secs) || secs >= 60) return null;
+    return Math.round((mins * 60 + secs) * 1000);
+  }
+  if (rawSec !== undefined) {
+    const secs = Number(rawSec);
+    if (!Number.isFinite(secs) || secs < 0) return null;
+    return Math.round(secs * 1000);
+  }
+  return null;
+}
+
+/** 从源用户指令与同作品 edit_jobs 锁定记录中提取交付前 QC 权限、原声保护与手工锁点。 */
+export function resolveDeliveryQcConstraints(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string; workId: string },
+  sourceMessageText: string,
+): DeliveryQcConstraints {
+  const text = sourceMessageText.normalize("NFKC");
+  const videoGate = assessMediaReadIntent(text, "video");
+  const subtitleGate = assessMediaReadIntent(text, "subtitles");
+  const transcriptAuth = isTranscriptInspectionAuthorized(text);
+  const outboundRestricted = videoGate.restricted || videoGate.globalOutboundRestricted;
+  const forbidsLocalCheck = HARD_FORBID_LOCAL_CHECK_RE.test(text);
+  const explicitVisualReviewRequested = EXPLICIT_VISUAL_QC_RE.test(text)
+    || (PRE_DELIVERY_REVIEW_RE.test(text) && videoGate.requested);
+  // 视觉抽帧外发仅在未禁外发、未禁检查、非模糊时间且用户明确授权查看画面/错人/视觉核查时开放，绝不擅自扩大外发授权。
+  const ambiguousVisualTime = videoGate.ambiguousTime;
+  const allowedFrameTimesMs = [...videoGate.allowedTimesMs];
+  const allowedFrameRangesMs = videoGate.allowedRangesMs.map(r => ({ startMs: r.startMs, endMs: r.endMs }));
+  const visualFramesAllowed = !outboundRestricted
+    && !forbidsLocalCheck
+    && !ambiguousVisualTime
+    && (videoGate.requested || explicitVisualReviewRequested);
+  const transcriptAllowed = !subtitleGate.restricted
+    && !videoGate.globalOutboundRestricted
+    && !forbidsLocalCheck
+    && transcriptAuth.allowed;
+  const preserveOriginalAudio = PRESERVE_ORIGINAL_AUDIO_RE.test(text);
+  const watchOnly = isWatchOnlyInstruction(text);
+  const confirmFirst = CONFIRM_FIRST_RE.test(text);
+  // 直接复用 lip-contract.evaluateLipSyncUserTexts 作为唯一口型授权口径，严禁复制词表或另造判定。
+  const lipDecision = evaluateLipSyncUserTexts([sourceMessageText]);
+  const explicitLipSyncRequested = !forbidsLocalCheck && lipDecision.authorized;
+  const lipSyncBlockedReason = lipDecision.blockedReason;
+
+  const lockedShotSet = new Set<number>();
+  LOCK_SHOT_RE.lastIndex = 0;
+  for (const m of text.matchAll(LOCK_SHOT_RE)) {
+    const idx = Number(m[1] ?? m[2]);
+    if (Number.isInteger(idx) && idx >= 1 && idx <= 99) lockedShotSet.add(idx);
+  }
+
+  const lockedRangesMs: DeliveryQcLockedRange[] = [];
+  LOCK_TIME_RANGE_RE.lastIndex = 0;
+  for (const m of text.matchAll(LOCK_TIME_RANGE_RE)) {
+    const startMs = parseTimePointMs(m[1] ?? m[7], m[2] ?? m[8], m[3] ?? m[9]);
+    const endMs = parseTimePointMs(m[4] ?? m[10], m[5] ?? m[11], m[6] ?? m[12]);
+    if (startMs !== null && endMs !== null && endMs > startMs) {
+      lockedRangesMs.push({ startMs, endMs, reason: "用户指令明确锁定的时段" });
+    }
+  }
+
+  // 继承同作品最近 edit_jobs / edit_decisions 中的手工锁定段（locked / requiredRange）与 mustKeep 必留约束；
+  // 仅在历史旧库尚未建表时跳过；表存在而存储 JSON 损坏时严格 fail-closed 抛错，绝不吞错放宽锁点保护。
+  const lockedSegmentIds: string[] = [];
+  const hasEditJobsTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edit_jobs'").get(),
+  );
+  if (hasEditJobsTable) {
+    // 仅纳入仍有效/已完成的剪辑锁点记录；历史 failed/cancelled 失败记录不构成有效锁点。
+    const jobRow = stmt(db, `
+      SELECT id, job_json, constraints_json FROM edit_jobs
+      WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
+        AND state NOT IN ('failed', 'cancelled')
+      ORDER BY rowid DESC LIMIT 1
+    `).get(scope.ownerId, scope.conversationId, scope.workId) as {
+      id: string;
+      job_json: string;
+      constraints_json: string;
+    } | undefined;
+    if (jobRow) {
+      let parsedJob: unknown;
+      let parsedConstraints: unknown;
+      try {
+        parsedJob = JSON.parse(jobRow.job_json);
+        parsedConstraints = JSON.parse(jobRow.constraints_json);
+      } catch {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "作品剪辑锁点记录（edit_jobs）JSON 损坏，无法核实手工锁点边界，已拒绝放宽锁定保护。");
+      }
+      if (!parsedJob || typeof parsedJob !== "object" || Array.isArray(parsedJob) || !Array.isArray(parsedConstraints)) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "作品剪辑锁点记录（edit_jobs）格式无效，无法核实手工锁点边界，已拒绝放宽锁定保护。");
+      }
+      const hasEditDecisionsTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edit_decisions'").get(),
+      );
+      let decisionObj: {
+        order?: unknown;
+        items?: unknown;
+      } | undefined;
+      if (hasEditDecisionsTable) {
+        const decRow = stmt(db, `
+          SELECT decision_json FROM edit_decisions
+          WHERE job_id = ?
+          ORDER BY version DESC LIMIT 1
+        `).get(jobRow.id) as { decision_json: string } | undefined;
+        if (decRow) {
+          let parsedDec: unknown;
+          try {
+            parsedDec = JSON.parse(decRow.decision_json);
+          } catch {
+            throw new AgentToolError("TARGET_SCOPE_MISMATCH", "作品选段锁点记录（edit_decisions）JSON 损坏，无法核实手工锁点边界，已拒绝放宽锁定保护。");
+          }
+          if (!parsedDec || typeof parsedDec !== "object" || Array.isArray(parsedDec)) {
+            throw new AgentToolError("TARGET_SCOPE_MISMATCH", "作品选段锁点记录（edit_decisions）格式无效，无法核实手工锁点边界，已拒绝放宽锁定保护。");
+          }
+          decisionObj = parsedDec as { order?: unknown; items?: unknown };
+        }
+      }
+      const jobDecision = (parsedJob as { decision?: { order?: unknown; items?: unknown } }).decision;
+      const effectiveDecision = decisionObj ?? jobDecision;
+      if (effectiveDecision) {
+        if (!Array.isArray(effectiveDecision.items) || !Array.isArray(effectiveDecision.order)) {
+          throw new AgentToolError("TARGET_SCOPE_MISMATCH", "作品选段决策结构缺失 items/order，无法核实手工锁点边界，已拒绝放宽锁定保护。");
+        }
+        const items = effectiveDecision.items as Array<{
+          id: string;
+          startMs: number;
+          endMs: number;
+          locked?: boolean;
+          requiredRange?: boolean;
+        }>;
+        const order = effectiveDecision.order as string[];
+        const byId = new Map(items.map(item => [item.id, item]));
+        let cursorMs = 0;
+        for (const id of order) {
+          const item = byId.get(id);
+          if (!item) continue;
+          const dur = Math.max(0, item.endMs - item.startMs);
+          if (item.locked || item.requiredRange) {
+            lockedSegmentIds.push(item.id);
+            lockedRangesMs.push({
+              startMs: cursorMs,
+              endMs: cursorMs + dur,
+              reason: item.locked ? "工作台手工锁定片段" : "工作台必留片段",
+            });
+          }
+          cursorMs += dur;
+        }
+      }
+      // 同步纳入 edit_jobs.constraints_json（mustKeep 区间）
+      for (const rawRange of parsedConstraints as Array<{ startMs?: unknown; endMs?: unknown }>) {
+        if (
+          rawRange
+          && typeof rawRange === "object"
+          && typeof rawRange.startMs === "number"
+          && typeof rawRange.endMs === "number"
+          && rawRange.endMs > rawRange.startMs
+        ) {
+          lockedRangesMs.push({
+            startMs: rawRange.startMs,
+            endMs: rawRange.endMs,
+            reason: "工作台必留区间约束",
+          });
+        }
+      }
+    }
+  }
+
+  const reason = outboundRestricted
+    ? "用户已限制仅本地处理或禁止外发画面，交付前仅执行本机解码核验。"
+    : ambiguousVisualTime
+      ? "原委托中的画面查看时间表述模糊，按安全策略禁止自动外发视频帧，仅执行本机解码核验。"
+      : visualFramesAllowed
+        ? "原委托已明确允许查看/核查画面，交付前可在允许清单与允许时码范围内抽取疑点帧供模型复核。"
+        : "原委托未显式授权向模型外发画面帧，交付前仅执行本机解码核验，并如实披露未核视觉项。";
+
+  return {
+    visualFramesAllowed,
+    transcriptAllowed,
+    outboundRestricted,
+    explicitVisualReviewRequested,
+    explicitLipSyncRequested,
+    ...(lipSyncBlockedReason ? { lipSyncBlockedReason } : {}),
+    ambiguousVisualTime,
+    allowedFrameTimesMs,
+    allowedFrameRangesMs,
+    forbidsLocalCheck,
+    watchOnly,
+    confirmFirst,
+    preserveOriginalAudio,
+    lockedShotIndices: [...lockedShotSet].sort((a, b) => a - b),
+    lockedRangesMs,
+    lockedSegmentIds,
+    reason,
+  };
+}
+
+const ZH_DIGITS: Record<string, number> = {
+  零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+};
+const ZH_SMALL_UNITS: Record<string, number> = { 十: 10, 百: 100, 千: 1000 };
+
+function parseChineseInt(raw: string): number | null {
+  if (!raw) return null;
+  if (/^[零〇一二两三四五六七八九]+$/u.test(raw) && raw.length >= 2) {
+    // 年份或逐位读法（如 二零二六 -> 2026）
+    let out = "";
+    for (const ch of raw) out += String(ZH_DIGITS[ch] ?? "");
+    return Number(out);
+  }
+  let total = 0;
+  let section = 0;
+  let number = 0;
+  let seen = false;
+  for (const ch of raw) {
+    if (ch in ZH_DIGITS) {
+      number = ZH_DIGITS[ch]!;
+      seen = true;
+    } else if (ch in ZH_SMALL_UNITS) {
+      const unit = ZH_SMALL_UNITS[ch]!;
+      if (!seen && unit === 10) number = 1;
+      section += number * unit;
+      number = 0;
+      seen = true;
+    } else if (ch === "万" || ch === "亿") {
+      section += number;
+      if (section === 0) section = 1;
+      total += section * (ch === "亿" ? 100_000_000 : 10_000);
+      section = 0;
+      number = 0;
+      seen = true;
+    } else {
+      return null;
+    }
+  }
+  if (!seen) return null;
+  return total + section + number;
+}
+
+export interface ExtractedNumberToken {
+  raw: string;
+  canonical: string;
+  numericValue: number;
+  unit: string;
+}
+
+/** 提取文本中的数字与百分比/量级（兼容阿拉伯数字与中文数字），用于核对字幕/字卡与旁白数字一致性。 */
+export function extractCanonicalNumbers(text: string): ExtractedNumberToken[] {
+  const normalized = text.normalize("NFKC");
+  const out: ExtractedNumberToken[] = [];
+
+  // 1) 百分之X
+  const zhPercentRe = /百分之([零〇一二两三四五六七八九十百千]+(?:点[零〇一二两三四五六七八九]+)?|\d+(?:\.\d+)?)/gu;
+  let scrubbed = normalized.replace(zhPercentRe, (match, numPart: string) => {
+    let val: number | null = null;
+    if (/^\d/.test(numPart)) {
+      val = Number(numPart);
+    } else if (numPart.includes("点")) {
+      const [intP, decP] = numPart.split("点");
+      const iVal = parseChineseInt(intP ?? "");
+      const decStr = [...(decP ?? "")].map(c => ZH_DIGITS[c]).join("");
+      if (iVal !== null && decStr.length === (decP?.length ?? 0)) val = Number(`${iVal}.${decStr}`);
+    } else {
+      val = parseChineseInt(numPart);
+    }
+    if (val !== null && Number.isFinite(val)) {
+      out.push({ raw: match, canonical: `${val}%`, numericValue: val, unit: "%" });
+    }
+    return " ";
+  });
+
+  // 2) 阿拉伯数字（忽略形如 00:05 时间码）
+  const arabicRe = /(?<![:\d])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%|万|亿|元|块|秒|分钟|小时|天|年|次|倍|人|件|台|kg|km|ml|ms)?(?![:\d])/giu;
+  scrubbed = scrubbed.replace(arabicRe, (match, digits: string, unitRaw?: string) => {
+    const cleanNum = Number(digits.replace(/,/g, ""));
+    if (!Number.isFinite(cleanNum)) return match;
+    const unit = (unitRaw ?? "").toLowerCase();
+    let scaled = cleanNum;
+    let normUnit = unit;
+    if (unit === "万") {
+      scaled = cleanNum * 10_000;
+      normUnit = "";
+    } else if (unit === "亿") {
+      scaled = cleanNum * 100_000_000;
+      normUnit = "";
+    }
+    out.push({
+      raw: match.trim(),
+      canonical: `${scaled}${normUnit}`,
+      numericValue: scaled,
+      unit: normUnit,
+    });
+    return " ";
+  });
+
+  // 3) 独立中文数字（至少两位或带明确量词/单位，避免把“一个/一般/一起”误判为数值）
+  const zhNumRe = /([零〇一二两三四五六七八九十百千万亿]{2,})(?:点([零〇一二两三四五六七八九]+))?\s*(%|元|块|秒|分钟|小时|天|年|次|倍|人|件|台)?/gu;
+  for (const m of scrubbed.matchAll(zhNumRe)) {
+    const intPart = m[1]!;
+    if (/^(?:一个|一起|一般|一下|一定|一直|一样|一点|一些|一切|一半|二次)$/u.test(m[0])) continue;
+    const intVal = parseChineseInt(intPart);
+    if (intVal === null || !Number.isFinite(intVal)) continue;
+    let val = intVal;
+    if (m[2]) {
+      const decStr = [...m[2]].map(c => ZH_DIGITS[c]).join("");
+      if (decStr.length === m[2].length) val = Number(`${intVal}.${decStr}`);
+    }
+    const unit = (m[3] ?? "").toLowerCase();
+    out.push({ raw: m[0].trim(), canonical: `${val}${unit}`, numericValue: val, unit });
+  }
+
+  return out;
+}
+
+interface SampledFrameMetrics {
+  timeMs: number;
+  meanR: number;
+  meanG: number;
+  meanB: number;
+  meanLuma: number;
+  lumaStd: number;
+  greenDominanceRatio: number;
+  magentaDominanceRatio: number;
+  gray: Buffer;
+}
+
+interface DecodedScanResult {
+  frames: SampledFrameMetrics[];
+  audioBuckets: Array<{ startMs: number; endMs: number; rms: number; peak: number; clippedRatio: number }>;
+  fineAudioBuckets: Array<{ startMs: number; endMs: number; rms: number }>;
+  freezeIntervals: SignalInterval[];
+  extraBlackIntervals: SignalInterval[];
+}
+
+function parseFreezeIntervals(stderr: string, durationMs: number): SignalInterval[] {
+  const intervals: SignalInterval[] = [];
+  let pendingStart: number | null = null;
+  for (const line of stderr.split(/\r?\n/)) {
+    const startMatch = line.match(/freeze_start:\s*([0-9.]+)/);
+    if (startMatch) {
+      pendingStart = Math.round(Number(startMatch[1]) * 1000);
+      continue;
+    }
+    const endMatch = line.match(/freeze_end:\s*([0-9.]+)/);
+    if (endMatch && pendingStart !== null) {
+      const endMs = Math.min(durationMs, Math.round(Number(endMatch[1]) * 1000));
+      if (endMs > pendingStart) {
+        intervals.push({ startMs: pendingStart, endMs, durationMs: endMs - pendingStart });
+      }
+      pendingStart = null;
+    }
+  }
+  if (pendingStart !== null && durationMs > pendingStart) {
+    intervals.push({ startMs: pendingStart, endMs: durationMs, durationMs: durationMs - pendingStart });
+  }
+  return intervals;
+}
+
+async function scanDecodedRgbFrames(
+  filePath: string,
+  durationMs: number,
+  sampleFps: number,
+  ffmpegPath: string,
+  signal?: AbortSignal,
+): Promise<SampledFrameMetrics[]> {
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, QC_FFMPEG_TIMEOUT_MS);
+    const child = spawn(ffmpegPath, [
+      "-nostdin",
+      "-v", "error",
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      "-i", filePath,
+      "-an",
+      "-vf", `fps=${sampleFps},scale=${SAMPLE_W}:${SAMPLE_H}:flags=fast_bilinear,format=rgb24`,
+      "-f", "rawvideo",
+      "-pix_fmt", "rgb24",
+      "pipe:1",
+    ], { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
+
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+
+    const frames: SampledFrameMetrics[] = [];
+    let pending = Buffer.alloc(0);
+    const pixelCount = SAMPLE_W * SAMPLE_H;
+
+    const consumeFrame = (buf: Buffer, offset: number, frameIdx: number) => {
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumY = 0;
+      let sumY2 = 0;
+      let greenDom = 0;
+      let magentaDom = 0;
+      const gray = Buffer.allocUnsafe(pixelCount);
+      for (let i = 0; i < pixelCount; i++) {
+        const p = offset + i * 3;
+        const r = buf[p]!;
+        const g = buf[p + 1]!;
+        const b = buf[p + 2]!;
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        const y = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+        gray[i] = y;
+        sumY += y;
+        sumY2 += y * y;
+        if (g >= 180 && g - Math.max(r, b) >= 85) greenDom += 1;
+        if (r >= 180 && b >= 180 && Math.min(r, b) - g >= 85) magentaDom += 1;
+      }
+      const meanY = sumY / pixelCount;
+      const variance = Math.max(0, sumY2 / pixelCount - meanY * meanY);
+      const timeMs = Math.min(durationMs, Math.round((frameIdx * 1000) / sampleFps));
+      frames.push({
+        timeMs,
+        meanR: sumR / pixelCount,
+        meanG: sumG / pixelCount,
+        meanB: sumB / pixelCount,
+        meanLuma: meanY,
+        lumaStd: Math.sqrt(variance),
+        greenDominanceRatio: greenDom / pixelCount,
+        magentaDominanceRatio: magentaDom / pixelCount,
+        gray,
+      });
+    };
+
+    const readStdout = async () => {
+      for await (const chunk of child.stdout) {
+        pending = pending.length ? Buffer.concat([pending, chunk]) : Buffer.from(chunk);
+        let offset = 0;
+        while (offset + SAMPLE_FRAME_BYTES <= pending.length) {
+          consumeFrame(pending, offset, frames.length);
+          offset += SAMPLE_FRAME_BYTES;
+        }
+        if (offset > 0) pending = pending.subarray(offset);
+      }
+    };
+
+    try {
+      const [code] = await Promise.all([closed, readStdout()]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (code !== 0) return [];
+      return frames;
+    } finally {
+      execScope.cleanup();
+    }
+  }, signal);
+}
+
+const FINE_AUDIO_BUCKET_MS = 50;
+const FINE_AUDIO_BUCKET_SAMPLES = Math.round((AUDIO_SAMPLE_RATE * FINE_AUDIO_BUCKET_MS) / 1000);
+
+async function scanDecodedAudioBuckets(
+  filePath: string,
+  ffmpegPath: string,
+  signal?: AbortSignal,
+): Promise<{
+  buckets: Array<{ startMs: number; endMs: number; rms: number; peak: number; clippedRatio: number }>;
+  fineBuckets: Array<{ startMs: number; endMs: number; rms: number }>;
+}> {
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, QC_FFMPEG_TIMEOUT_MS);
+    const child = spawn(ffmpegPath, [
+      "-nostdin",
+      "-v", "error",
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      "-i", filePath,
+      "-vn",
+      "-map", "0:a:0?",
+      "-ac", "2",
+      "-ar", String(AUDIO_SAMPLE_RATE),
+      "-f", "s16le",
+      "pipe:1",
+    ], { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
+
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+
+    const buckets: Array<{ startMs: number; endMs: number; rms: number; peak: number; clippedRatio: number }> = [];
+    const fineBuckets: Array<{ startMs: number; endMs: number; rms: number }> = [];
+    let pending = Buffer.alloc(0);
+
+    const pushBucket = (buf: Buffer, offset: number, sampleCount: number) => {
+      if (sampleCount <= 0) return;
+      let sumSq = 0;
+      let peak = 0;
+      let clipped = 0;
+      const idx = buckets.length;
+      const baseStartMs = idx * AUDIO_BUCKET_MS;
+      for (let subStart = 0; subStart < sampleCount; subStart += FINE_AUDIO_BUCKET_SAMPLES) {
+        const subEnd = Math.min(sampleCount, subStart + FINE_AUDIO_BUCKET_SAMPLES);
+        const subCount = subEnd - subStart;
+        let subSumSq = 0;
+        for (let i = subStart; i < subEnd; i++) {
+          const l = buf.readInt16LE(offset + i * 4);
+          const r = buf.readInt16LE(offset + i * 4 + 2);
+          const normL = l / 32768;
+          const normR = r / 32768;
+          const sq = 0.5 * (normL * normL + normR * normR);
+          sumSq += sq;
+          subSumSq += sq;
+          const m = Math.max(Math.abs(l), Math.abs(r));
+          if (m > peak) peak = m;
+          // 仅统计真正贴顶削波（>= 0.995 满幅），避免纯净满幅正弦波自然波峰误判。
+          if (m >= 32600) clipped += 1;
+        }
+        if (subCount >= Math.floor(FINE_AUDIO_BUCKET_SAMPLES / 2)) {
+          const fineStartMs = baseStartMs + Math.round((subStart * 1000) / AUDIO_SAMPLE_RATE);
+          const fineEndMs = baseStartMs + Math.round((subEnd * 1000) / AUDIO_SAMPLE_RATE);
+          fineBuckets.push({
+            startMs: fineStartMs,
+            endMs: fineEndMs,
+            rms: Math.sqrt(subSumSq / subCount),
+          });
+        }
+      }
+      buckets.push({
+        startMs: baseStartMs,
+        endMs: (idx + 1) * AUDIO_BUCKET_MS,
+        rms: Math.sqrt(sumSq / sampleCount),
+        peak: peak / 32768,
+        clippedRatio: clipped / sampleCount,
+      });
+    };
+
+    const readStdout = async () => {
+      for await (const chunk of child.stdout) {
+        pending = pending.length ? Buffer.concat([pending, chunk]) : Buffer.from(chunk);
+        let offset = 0;
+        while (offset + AUDIO_BUCKET_BYTES <= pending.length) {
+          pushBucket(pending, offset, AUDIO_BUCKET_SAMPLES);
+          offset += AUDIO_BUCKET_BYTES;
+        }
+        if (offset > 0) pending = pending.subarray(offset);
+      }
+      if (pending.length >= AUDIO_BUCKET_BYTES / 2) {
+        pushBucket(pending, 0, Math.floor(pending.length / 4));
+      }
+    };
+
+    try {
+      const [code] = await Promise.all([closed, readStdout()]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (code !== 0) return { buckets: [], fineBuckets: [] };
+      return { buckets, fineBuckets };
+    } finally {
+      execScope.cleanup();
+    }
+  }, signal);
+}
+
+const MOUTH_PROBE_W = 64;
+const MOUTH_PROBE_H = 48;
+const MOUTH_PROBE_BYTES = MOUTH_PROBE_W * MOUTH_PROBE_H * 3;
+
+/**
+ * 复用 lip-contract.sanitizePersistedMouthRoi 校验实际成片像素坐标，并拒绝退化极小/整帧占位框；
+ * 严禁兜底或回退到画面中央固定框，缺框/越界/非整数一律返回 null。
+ */
+export function normalizeAuthorizedMouthRoi(
+  raw: unknown,
+  frameWidth: number,
+  frameHeight: number,
+): PersistedLipMouthRoi | null {
+  if (!Number.isFinite(frameWidth) || !Number.isFinite(frameHeight) || frameWidth < 16 || frameHeight < 16) {
+    return null;
+  }
+  const roi = sanitizePersistedMouthRoi(raw, Math.floor(frameWidth), Math.floor(frameHeight));
+  if (!roi) return null;
+  if (roi.width < 8 || roi.height < 8) return null;
+  if (roi.width >= frameWidth * 0.95 && roi.height >= frameHeight * 0.95) return null;
+  return roi;
+}
+
+interface DecodedMouthFrameSample {
+  timeMs: number;
+  mouthGray: Buffer;
+  mouthLumaStd: number;
+  mouthMeanLuma: number;
+  mouthGreenDom: number;
+  mouthMagentaDom: number;
+  mouthMeanR: number;
+  mouthMeanG: number;
+  mouthMeanB: number;
+}
+
+/** 严格按已校验实际成片像素坐标 mouthRoi 裁切解码嘴部区域，严禁使用固定中央框冒充嘴部证据。 */
+async function decodeSingleMouthProbeFrame(
+  filePath: string,
+  timeMs: number,
+  mouthRoi: PersistedLipMouthRoi,
+  ffmpegPath: string,
+  signal?: AbortSignal,
+): Promise<DecodedMouthFrameSample | null> {
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, 30_000);
+    const child = spawn(ffmpegPath, [
+      "-nostdin",
+      "-v", "error",
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      "-ss", (Math.max(0, timeMs) / 1000).toFixed(3),
+      "-i", filePath,
+      "-an",
+      "-frames:v", "1",
+      "-vf", `crop=${mouthRoi.width}:${mouthRoi.height}:${mouthRoi.x}:${mouthRoi.y},scale=${MOUTH_PROBE_W}:${MOUTH_PROBE_H}:flags=fast_bilinear,format=rgb24`,
+      "-f", "rawvideo",
+      "-pix_fmt", "rgb24",
+      "pipe:1",
+    ], { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
+
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const chunks: Buffer[] = [];
+    const readStdout = async () => {
+      for await (const chunk of child.stdout) chunks.push(Buffer.from(chunk));
+    };
+    try {
+      const [code] = await Promise.all([closed, readStdout()]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (code !== 0) return null;
+      const buf = Buffer.concat(chunks);
+      if (buf.length < MOUTH_PROBE_BYTES) return null;
+
+      const mouthCount = MOUTH_PROBE_W * MOUTH_PROBE_H;
+      const mouthGray = Buffer.allocUnsafe(mouthCount);
+      let mSumY = 0;
+      let mSumY2 = 0;
+      let mSumR = 0;
+      let mSumG = 0;
+      let mSumB = 0;
+      let mGreen = 0;
+      let mMagenta = 0;
+
+      for (let i = 0; i < mouthCount; i++) {
+        const p = i * 3;
+        const r = buf[p]!;
+        const g = buf[p + 1]!;
+        const b = buf[p + 2]!;
+        const luma = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+        mouthGray[i] = luma;
+        mSumY += luma;
+        mSumY2 += luma * luma;
+        mSumR += r;
+        mSumG += g;
+        mSumB += b;
+        if (g >= 180 && g - Math.max(r, b) >= 85) mGreen += 1;
+        if (r >= 180 && b >= 180 && Math.min(r, b) - g >= 85) mMagenta += 1;
+      }
+      const mouthMeanY = mSumY / mouthCount;
+      return {
+        timeMs,
+        mouthGray,
+        mouthMeanLuma: mouthMeanY,
+        mouthLumaStd: Math.sqrt(Math.max(0, mSumY2 / mouthCount - mouthMeanY * mouthMeanY)),
+        mouthGreenDom: mGreen / mouthCount,
+        mouthMagentaDom: mMagenta / mouthCount,
+        mouthMeanR: mSumR / mouthCount,
+        mouthMeanG: mSumG / mouthCount,
+        mouthMeanB: mSumB / mouthCount,
+      };
+    } finally {
+      execScope.cleanup();
+    }
+  }, signal);
+}
+
+function isMouthSampleCorrupted(sample: DecodedMouthFrameSample, frameHasRealTexture: boolean): boolean {
+  const neonGreen = sample.mouthGreenDom >= 0.85
+    && sample.mouthLumaStd < 5
+    && sample.mouthMeanG >= 210
+    && sample.mouthMeanR <= 30
+    && sample.mouthMeanB <= 30;
+  const neonMagenta = sample.mouthMagentaDom >= 0.85
+    && sample.mouthLumaStd < 5
+    && sample.mouthMeanR >= 200
+    && sample.mouthMeanB >= 200
+    && sample.mouthMeanG <= 30;
+  const flatPatchInTexturedFrame = frameHasRealTexture
+    && sample.mouthLumaStd < 1.2
+    && sample.mouthMeanLuma > 25
+    && sample.mouthMeanLuma < 235;
+  return neonGreen || neonMagenta || flatPatchInTexturedFrame;
+}
+
+async function scanFreezeAndShortBlack(
+  filePath: string,
+  durationMs: number,
+  ffmpegPath: string,
+  signal?: AbortSignal,
+): Promise<{ freezeIntervals: SignalInterval[]; shortBlackIntervals: SignalInterval[] }> {
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, QC_FFMPEG_TIMEOUT_MS);
+    const child = spawn(ffmpegPath, [
+      "-nostdin",
+      "-hide_banner",
+      "-v", "info",
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      "-i", filePath,
+      "-an",
+      "-vf", "blackdetect=d=0.15:pic_th=0.98:pix_th=0.05,freezedetect=n=-60dB:d=1.2",
+      "-f", "null",
+      "-",
+    ], { signal: execScope.signal, stdio: ["ignore", "ignore", "pipe"] });
+
+    let stderr = "";
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const readStderr = async () => {
+      for await (const chunk of child.stderr) {
+        if (stderr.length < 512 * 1024) stderr += chunk.toString("utf8");
+      }
+    };
+    try {
+      const [code] = await Promise.all([closed, readStderr()]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (code !== 0) return { freezeIntervals: [], shortBlackIntervals: [] };
+      return {
+        freezeIntervals: parseFreezeIntervals(stderr, durationMs),
+        shortBlackIntervals: parseBlackIntervals(stderr, durationMs),
+      };
+    } finally {
+      execScope.cleanup();
+    }
+  }, signal);
+}
+
+function overlaps(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart < bEnd && bStart < aEnd;
+}
+
+function locateSegment(
+  segments: readonly DeliveryQcTimelineSegment[] | undefined,
+  startMs: number,
+  endMs: number,
+): DeliveryQcTimelineSegment | undefined {
+  if (!segments?.length) return undefined;
+  const mid = Math.round((startMs + endMs) / 2);
+  return segments.find(seg => mid >= seg.timelineStartMs && mid < seg.timelineEndMs)
+    ?? segments.find(seg => overlaps(seg.timelineStartMs, seg.timelineEndMs, startMs, endMs));
+}
+
+function isLockedByUserConstraint(
+  constraints: DeliveryQcConstraints,
+  startMs: number,
+  endMs: number,
+  segment?: DeliveryQcTimelineSegment,
+): string | null {
+  if (segment && constraints.lockedShotIndices.includes(segment.shotIndex)) {
+    return `第 ${segment.shotIndex} 镜已被用户锁定，不得自动改动。`;
+  }
+  if (segment && constraints.lockedSegmentIds.includes(segment.segmentId)) {
+    return `片段 ${segment.segmentId} 为用户手工锁定片段，不得自动改动。`;
+  }
+  const hitRange = constraints.lockedRangesMs.find(r => overlaps(r.startMs, r.endMs, startMs, endMs));
+  if (hitRange) {
+    return `${(hitRange.startMs / 1000).toFixed(1)}–${(hitRange.endMs / 1000).toFixed(1)}s ${hitRange.reason}，不得自动改动。`;
+  }
+  return null;
+}
+
+function mergeContiguousRanges(ranges: readonly TimeRangeMs[], gapMs = 450): TimeRangeMs[] {
+  if (ranges.length === 0) return [];
+  const sorted = [...ranges].sort((a, b) => a.startMs - b.startMs);
+  const merged: TimeRangeMs[] = [{ ...sorted[0]! }];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const last = merged[merged.length - 1]!;
+    if (cur.startMs <= last.endMs + gapMs) {
+      last.endMs = Math.max(last.endMs, cur.endMs);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged;
+}
+
+/**
+ * 计算结构化缺陷指纹：用于判定连续局改是否有真实进展（同因无进展/振荡立即停止）。
+ * 注意：subject_identity_review 属于待模型抽帧核查的“待核事项”而非固定客观缺陷，严禁计入同因指纹，
+ * 避免修复错人后的新版尚未看帧就被误判为同因无进展而提前中止。
+ */
+export function computeDeliveryQcDefectSignature(defects: readonly DeliveryQcDefect[]): string {
+  const actionable = defects.filter(
+    d => d.code !== "subject_identity_review"
+      && d.code !== "lip_sync_visual_review"
+      && (d.fixability === "free_patch" || d.fixability === "visual_review_needed"),
+  );
+  if (actionable.length === 0) return "";
+  const canonical = actionable
+    .map(d => ({
+      code: d.code,
+      shotIndex: d.shotIndex ?? null,
+      segmentId: d.segmentId ?? null,
+      // 按 1 秒桶聚合时码，避免重编码 1-2 帧微移被误判成“新进展”导致死循环。
+      startBucket: Math.floor(d.startMs / 1000),
+      endBucket: Math.ceil(d.endMs / 1000),
+    }))
+    .sort((a, b) =>
+      a.code.localeCompare(b.code)
+      || (a.startBucket - b.startBucket)
+      || (a.endBucket - b.endBucket)
+      || ((a.shotIndex ?? -1) - (b.shotIndex ?? -1)),
+    );
+  return digestOf(canonical);
+}
+
+/**
+ * 交付前真实成片解码回看：
+ * 1) 基于真实解码帧与 PCM 波形定位损坏画面/绿屏/黑闪、冻结、跳剪、闪尾、重复画面、音画错位/口型风险、音乐削波/缺失/盖人声；
+ * 2) 核对字幕与数据字卡数字、乱码占位、时序边界及原声保护违背；
+ * 3) 结合用户锁点/保原声/外发授权划分可自动免费局改项、需有权视觉复核项与受限项；
+ * 4) 严格披露未核项目（绝不虚称已听音或已做唇音/错人认证）。
+ */
+export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput): Promise<DeliveryQcReport> {
+  const checkedAt = new Date().toISOString();
+  const durationMs = Math.max(1, input.facts.videoDurationMs);
+  const ffmpegPath = input.ffmpegPath ?? "ffmpeg";
+  const defects: DeliveryQcDefect[] = [];
+  const unverifiedChecks: DeliveryQcUnverifiedCheck[] = [];
+
+  if (input.constraints.forbidsLocalCheck) {
+    return {
+      version: 1,
+      checkedAt,
+      runId: input.runId,
+      durationMs,
+      defects: [],
+      actionableDefects: [],
+      blockedDefects: [],
+      defectSignature: "",
+      unverifiedChecks: [
+        { item: "visual_semantics", reason: "用户明确禁止检查该视频，未执行交付前自动回看。" },
+        { item: "subject_identity", reason: "用户明确禁止检查该视频，未核对人物一致性。" },
+        { item: "lip_sync_visual", reason: "用户明确禁止检查该视频，未核对音画口型。" },
+        { item: "audio_phoneme_audit", reason: "模型未直接听审音频逐词发音。" },
+      ],
+      verificationBoundary: {
+        decodedLocally: false,
+        framesSentToModel: false,
+        inspectedFrameTimesMs: [],
+        audioAuditedByModel: false,
+        lipSyncCertified: false,
+        canClaimFullyVerified: false,
+        note: "用户已禁止检查该媒体，未执行自动回看与局改。",
+      },
+      suggestedInspectTimesMs: [],
+      summary: "用户已明确禁止检查该媒体，已跳过交付前自动回看与局改。",
+    };
+  }
+
+  const pushDefect = (raw: Omit<DeliveryQcDefect, "shotIndex" | "segmentId" | "blockedReason"> & {
+    shotIndex?: number;
+    segmentId?: string;
+    respectUserLocks?: boolean;
+  }) => {
+    const seg = raw.shotIndex !== undefined
+      ? input.timelineSegments?.find(s => s.shotIndex === raw.shotIndex)
+      : locateSegment(input.timelineSegments, raw.startMs, raw.endMs);
+    const lockReason = raw.respectUserLocks === false
+      ? null
+      : isLockedByUserConstraint(input.constraints, raw.startMs, raw.endMs, seg);
+    const fixability: DeliveryQcFixability = lockReason ? "blocked_by_user_constraint" : raw.fixability;
+    defects.push({
+      code: raw.code,
+      severity: raw.severity,
+      confidence: raw.confidence,
+      fixability,
+      startMs: Math.max(0, Math.round(raw.startMs)),
+      endMs: Math.min(durationMs, Math.max(Math.round(raw.startMs), Math.round(raw.endMs))),
+      ...(seg ? { shotIndex: seg.shotIndex, segmentId: seg.segmentId } : (raw.shotIndex !== undefined ? { shotIndex: raw.shotIndex } : {})),
+      message: raw.message,
+      evidence: raw.evidence,
+      ...(raw.suggestedAction ? { suggestedAction: raw.suggestedAction } : {}),
+      ...(lockReason ? { blockedReason: lockReason } : {}),
+    });
+  };
+
+  // —— 1) 真实解码采样（帧像素 + 音频波形 + 冻结/短黑帧） ——
+  const sampleFps = durationMs <= 30_000 ? 4 : durationMs <= 90_000 ? 2 : 1;
+  const [frames, audioScan, extraSignals] = await Promise.all([
+    scanDecodedRgbFrames(input.filePath, durationMs, sampleFps, ffmpegPath, input.signal),
+    input.facts.hasAudio
+      ? scanDecodedAudioBuckets(input.filePath, ffmpegPath, input.signal)
+      : Promise.resolve({ buckets: [], fineBuckets: [] }),
+    scanFreezeAndShortBlack(input.filePath, durationMs, ffmpegPath, input.signal),
+  ]);
+  const scan: DecodedScanResult = {
+    frames,
+    audioBuckets: audioScan.buckets,
+    fineAudioBuckets: audioScan.fineBuckets,
+    freezeIntervals: extraSignals.freezeIntervals,
+    extraBlackIntervals: extraSignals.shortBlackIntervals,
+  };
+
+  // 判断全片是否含真实纹理/动态（用于区分“真实画面中出现单色绿屏/损坏帧/冻结”与“全片纯色测试桩”）。
+  const texturedFrameCount = scan.frames.filter(f => f.lumaStd >= 8).length;
+  const hasRealTexture = texturedFrameCount >= Math.max(2, Math.floor(scan.frames.length * 0.15));
+  let movingPairCount = 0;
+  const frameDiffs: number[] = [];
+  for (let i = 1; i < scan.frames.length; i++) {
+    const mad = grayFrameMad(scan.frames[i - 1]!.gray, scan.frames[i]!.gray);
+    frameDiffs.push(mad);
+    if (mad >= 2.5) movingPairCount += 1;
+  }
+  const hasRealMotion = movingPairCount >= Math.max(2, Math.floor(frameDiffs.length * 0.12));
+
+  // —— 2) 黑帧与短黑闪 ——
+  const allBlack = mergeContiguousRanges([
+    ...input.blackIntervals.map(b => ({ startMs: b.startMs, endMs: b.endMs })),
+    ...scan.extraBlackIntervals.map(b => ({ startMs: b.startMs, endMs: b.endMs })),
+  ], 150);
+  for (const b of allBlack) {
+    const dur = b.endMs - b.startMs;
+    const isNearTail = b.endMs >= durationMs - 400;
+    const isNearCut = Boolean(input.timelineSegments?.some(
+      seg => Math.abs(b.startMs - seg.timelineStartMs) <= 250 || Math.abs(b.endMs - seg.timelineEndMs) <= 250,
+    ));
+    if (dur >= 300 || (dur >= 150 && (isNearTail || isNearCut))) {
+      pushDefect({
+        code: isNearTail && dur < 1000 ? "flash_tail" : "black_frame",
+        severity: "blocking",
+        confidence: "high",
+        fixability: "free_patch",
+        startMs: b.startMs,
+        endMs: b.endMs,
+        message: isNearTail && dur < 1000
+          ? `片尾 ${(b.startMs / 1000).toFixed(2)}–${(b.endMs / 1000).toFixed(2)}s 出现黑屏闪尾（${dur}ms）。`
+          : `画面 ${(b.startMs / 1000).toFixed(2)}–${(b.endMs / 1000).toFixed(2)}s 出现连续黑帧（${dur}ms）。`,
+        evidence: `decoded_blackdetect:${b.startMs}-${b.endMs}ms`,
+        suggestedAction: "仅对该问题时段通过 edit_video(patch) 替换有效画面或微调切点，保留其余镜头与原声。",
+      });
+    }
+  }
+
+  // —— 3) 损坏画面（绿屏/洋红解码花屏/真实成片中的纯色异常帧） ——
+  if (scan.frames.length > 0) {
+    const stepMs = Math.round(1000 / sampleFps);
+    const corruptedRanges: Array<{ startMs: number; endMs: number; kind: string }> = [];
+    for (const frame of scan.frames) {
+      const seg = locateSegment(input.timelineSegments, frame.timeMs, frame.timeMs + stepMs);
+      if (seg?.kind === "image") continue;
+      // 极高饱和纯绿/纯洋红解码损坏（真实视频常见 YUV 零块/花屏表现）：
+      // 当全片具备真实纹理，或当前帧为极纯霓虹绿/洋红（G>=220且R,B<=20 或 R,B>=220且G<=20）且并非全片唯一单色时检出。
+      const neonGreen = frame.greenDominanceRatio >= 0.92 && frame.lumaStd < 4 && frame.meanG >= 220 && frame.meanR <= 25 && frame.meanB <= 25;
+      const neonMagenta = frame.magentaDominanceRatio >= 0.92 && frame.lumaStd < 4 && frame.meanR >= 210 && frame.meanB >= 210 && frame.meanG <= 25;
+      const flatAnomalyInTexturedVideo = hasRealTexture && frame.lumaStd < 3.0 && frame.meanLuma > 28;
+      if ((hasRealTexture && (neonGreen || neonMagenta || flatAnomalyInTexturedVideo)) || (neonMagenta && scan.frames.some(other => other.magentaDominanceRatio < 0.2))) {
+        corruptedRanges.push({
+          startMs: frame.timeMs,
+          endMs: Math.min(durationMs, frame.timeMs + stepMs),
+          kind: neonGreen ? "纯绿异常帧" : neonMagenta ? "洋红花屏异常帧" : "无纹理纯色损坏帧",
+        });
+      }
+    }
+    const mergedCorrupted = mergeContiguousRanges(corruptedRanges, stepMs + 100);
+    for (const rng of mergedCorrupted) {
+      if (rng.endMs - rng.startMs < Math.min(250, stepMs)) continue;
+      const matchedKind = corruptedRanges.find(c => overlaps(c.startMs, c.endMs, rng.startMs, rng.endMs))?.kind ?? "异常损坏帧";
+      pushDefect({
+        code: "corrupted_frame",
+        severity: "blocking",
+        confidence: "high",
+        fixability: "free_patch",
+        startMs: rng.startMs,
+        endMs: rng.endMs,
+        message: `画面 ${(rng.startMs / 1000).toFixed(2)}–${(rng.endMs / 1000).toFixed(2)}s 检测到${matchedKind}。`,
+        evidence: `decoded_rgb_corruption:${rng.startMs}-${rng.endMs}ms`,
+        suggestedAction: "仅对该异常时段通过 edit_video(patch) 替换为允许清单内的清晰画面，不改动正常段。",
+      });
+    }
+  }
+
+  // —— 4) 画面冻结（仅在含真实动态的视频里检出，排除图片镜与全片静态测试桩） ——
+  if (hasRealMotion) {
+    for (const f of scan.freezeIntervals) {
+      const seg = locateSegment(input.timelineSegments, f.startMs, f.endMs);
+      if (seg?.kind === "image") continue;
+      if (f.durationMs < 1400) continue;
+      // 如果已经命中黑帧或损坏帧，不重复报冻结
+      if (defects.some(d => (d.code === "black_frame" || d.code === "corrupted_frame") && overlaps(d.startMs, d.endMs, f.startMs, f.endMs))) {
+        continue;
+      }
+      pushDefect({
+        code: "frozen_frame",
+        severity: "warning",
+        confidence: "medium",
+        fixability: "free_patch",
+        startMs: f.startMs,
+        endMs: f.endMs,
+        message: `视频段 ${(f.startMs / 1000).toFixed(2)}–${(f.endMs / 1000).toFixed(2)}s 出现长时间画面静止/卡顿（${f.durationMs}ms）。`,
+        evidence: `decoded_freezedetect:${f.startMs}-${f.endMs}ms`,
+        suggestedAction: "检查该冻结区间并用允许清单内有效动态片段局部换画或调整入点。",
+      });
+    }
+  }
+
+  // —— 5) 闪尾（<800ms 短尾镜）与同源跳剪 ——
+  if (input.timelineSegments && input.timelineSegments.length > 0) {
+    const lastSeg = input.timelineSegments[input.timelineSegments.length - 1]!;
+    if (
+      input.timelineSegments.length >= 2
+      && lastSeg.kind === "video"
+      && lastSeg.durationMs > 0
+      && lastSeg.durationMs < 800
+    ) {
+      pushDefect({
+        code: "flash_tail",
+        severity: "blocking",
+        confidence: "high",
+        fixability: "free_patch",
+        startMs: lastSeg.timelineStartMs,
+        endMs: lastSeg.timelineEndMs,
+        shotIndex: lastSeg.shotIndex,
+        message: `片尾第 ${lastSeg.shotIndex} 镜仅 ${lastSeg.durationMs}ms（${(lastSeg.timelineStartMs / 1000).toFixed(2)}–${(lastSeg.timelineEndMs / 1000).toFixed(2)}s），存在明显短尾闪帧。`,
+        evidence: `timeline_short_tail:shot=${lastSeg.shotIndex},dur=${lastSeg.durationMs}ms`,
+        suggestedAction: "在保持音画总时长与锁点前提下，局部延长或替换为完整尾镜/延展前镜覆盖闪尾。",
+      });
+    }
+
+    for (let i = 1; i < input.timelineSegments.length; i++) {
+      const prev = input.timelineSegments[i - 1]!;
+      const cur = input.timelineSegments[i]!;
+      if (prev.kind !== "video" || cur.kind !== "video") continue;
+      const sameSource = (prev.sourceBlobDigest && cur.sourceBlobDigest && prev.sourceBlobDigest === cur.sourceBlobDigest)
+        || prev.inputSlot === cur.inputSlot;
+      if (!sameSource) continue;
+      const expectedContiguous = prev.sourceStartMs + prev.durationMs;
+      const jumpGapMs = Math.abs(cur.sourceStartMs - expectedContiguous);
+      if (jumpGapMs >= 250) {
+        const cutMs = cur.timelineStartMs;
+        pushDefect({
+          code: "jump_cut",
+          severity: "warning",
+          confidence: "high",
+          fixability: "free_patch",
+          startMs: Math.max(0, cutMs - 250),
+          endMs: Math.min(durationMs, cutMs + 250),
+          shotIndex: cur.shotIndex,
+          message: `第 ${prev.shotIndex} 镜与第 ${cur.shotIndex} 镜衔接处（${(cutMs / 1000).toFixed(2)}s）为同源非连续跳剪（源时间跳变 ${jumpGapMs}ms，缺少过渡空镜）。`,
+          evidence: `timeline_same_source_jump:slot=${cur.inputSlot},gap=${jumpGapMs}ms`,
+          suggestedAction: "可在该切点附近通过 edit_video(patch) 局部插入允许清单内授权空镜遮剪或微调入点。",
+        });
+      }
+    }
+
+    // 保原声核查：若用户要求保原声，任何含源音频的视频段不得被静音（originalGain === 0）。
+    if (input.constraints.preserveOriginalAudio) {
+      for (const seg of input.timelineSegments) {
+        if (seg.kind === "video" && seg.sourceHasAudio !== false && seg.originalGain <= 0) {
+          pushDefect({
+            code: "original_audio_muted",
+            severity: "blocking",
+            confidence: "high",
+            fixability: "free_patch",
+            startMs: seg.timelineStartMs,
+            endMs: seg.timelineEndMs,
+            shotIndex: seg.shotIndex,
+            respectUserLocks: false,
+            message: `用户要求保留原声，但第 ${seg.shotIndex} 镜（${(seg.timelineStartMs / 1000).toFixed(2)}–${(seg.timelineEndMs / 1000).toFixed(2)}s）原声增益为 0。`,
+            evidence: `original_gain_zero:shot=${seg.shotIndex}`,
+            suggestedAction: "通过 edit_video(patch) 恢复该段原声增益（originalGain / segmentGains），勿破坏画面与锁点。",
+          });
+        }
+      }
+    }
+  }
+
+  // —— 6) 音画时长偏差与声画/口型脱节风险 ——
+  const avDriftMs = input.audioDurationDriftMs
+    ?? (input.facts.hasAudio && input.facts.audioDurationMs !== undefined
+      ? Math.abs(input.facts.audioDurationMs - input.facts.videoDurationMs)
+      : 0);
+  if (input.expectAudio && avDriftMs >= 150) {
+    const minEnd = Math.min(input.facts.audioDurationMs ?? durationMs, durationMs);
+    pushDefect({
+      code: "av_sync_drift",
+      severity: "blocking",
+      confidence: "high",
+      fixability: "free_patch",
+      startMs: minEnd,
+      endMs: durationMs,
+      message: `音轨与画轨时长偏差达 ${avDriftMs}ms，存在声画错位风险。`,
+      evidence: `av_duration_drift:${avDriftMs}ms`,
+      suggestedAction: "核对音画对齐参数并重新封装对齐音轨与画面时长。",
+    });
+  }
+
+  if (hasRealMotion && input.facts.hasAudio && scan.audioBuckets.length > 0 && scan.frames.length > 2) {
+    // 检测“声音活跃但视频段长时间冻结”与“画面持续明显运动但预期有声时段全程静音”的局部脱节风险。
+    for (const freeze of scan.freezeIntervals) {
+      const seg = locateSegment(input.timelineSegments, freeze.startMs, freeze.endMs);
+      if (seg?.kind === "image" || freeze.durationMs < 1400) continue;
+      const activeAudio = scan.audioBuckets.filter(b => overlaps(b.startMs, b.endMs, freeze.startMs, freeze.endMs) && b.rms >= 0.025);
+      if (activeAudio.length >= 4) {
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "warning",
+          confidence: "medium",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: freeze.startMs,
+          endMs: freeze.endMs,
+          message: `${(freeze.startMs / 1000).toFixed(2)}–${(freeze.endMs / 1000).toFixed(2)}s 音轨持续有声但视频画面静止，存在口型/声画脱节风险（仅本机信号判断，非唇音认证）。`,
+          evidence: `audio_active_on_frozen_video:activeBuckets=${activeAudio.length}`,
+          suggestedAction: "核查该时段画面与音轨对齐情况，必要时局部换画或调整 timeAnchors。",
+        });
+      }
+    }
+  }
+
+  // —— 7) 音乐与音频质量（全程静音 / 持续削波失真 / 预期配乐窗无声 / 配乐盖过人声） ——
+  if (input.facts.hasAudio && input.expectAudibleAudio && input.allSilent) {
+    pushDefect({
+      code: "audio_all_silent",
+      severity: "blocking",
+      confidence: "high",
+      fixability: "free_patch",
+      startMs: 0,
+      endMs: durationMs,
+      message: "预期存在可听声音，但成片音轨全程接近静音。",
+      evidence: "decoded_all_silent_audio",
+      suggestedAction: "检查原声/旁白/音乐增益配置，通过 edit_video(patch) 恢复可听音轨。",
+    });
+  }
+
+  if (scan.audioBuckets.length > 0) {
+    // 持续削波失真检测：区分真正削顶失真（低波峰因数 peak/rms <= 1.25 且高响度，或贴顶 >= 0.995 比例 >= 25%）与纯净满幅正弦波（波峰因数 1.414、贴顶比例仅 6.3%）。
+    const clippedRanges: TimeRangeMs[] = [];
+    for (let i = 0; i < scan.audioBuckets.length; i++) {
+      const b = scan.audioBuckets[i]!;
+      const crest = b.rms > 0.01 ? b.peak / b.rms : 99;
+      if (b.clippedRatio >= 0.25 || (b.rms >= 0.55 && crest <= 1.25)) {
+        clippedRanges.push({ startMs: b.startMs, endMs: Math.min(durationMs, b.endMs) });
+      }
+    }
+    for (const rng of mergeContiguousRanges(clippedRanges, AUDIO_BUCKET_MS)) {
+      if (rng.endMs - rng.startMs >= 500) {
+        pushDefect({
+          code: "music_clipping",
+          severity: "warning",
+          confidence: "high",
+          fixability: "free_patch",
+          startMs: rng.startMs,
+          endMs: rng.endMs,
+          message: `音频 ${(rng.startMs / 1000).toFixed(2)}–${(rng.endMs / 1000).toFixed(2)}s 出现持续数字削波失真风险。`,
+          evidence: `decoded_pcm_clipping:${rng.startMs}-${rng.endMs}ms`,
+          suggestedAction: "通过 edit_video(patch) 降低配乐或混音增益并启用响度归一化。",
+        });
+      }
+    }
+
+    // 预期配乐窗缺失/全静音
+    if (input.music && input.music.gain > 0) {
+      const musicWindows = input.music.windows?.length
+        ? input.music.windows.filter(w => w.durationMs > 0).map(w => ({ startMs: w.startMs, endMs: Math.min(durationMs, w.startMs + w.durationMs) }))
+        : [{ startMs: 0, endMs: durationMs }];
+      for (const win of musicWindows) {
+        const winBuckets = scan.audioBuckets.filter(b => overlaps(b.startMs, b.endMs, win.startMs, win.endMs));
+        if (winBuckets.length >= 4 && winBuckets.every(b => b.rms < 0.002)) {
+          pushDefect({
+            code: "music_missing",
+            severity: "blocking",
+            confidence: "high",
+            fixability: "free_patch",
+            startMs: win.startMs,
+            endMs: win.endMs,
+            message: `预期配乐区间 ${(win.startMs / 1000).toFixed(2)}–${(win.endMs / 1000).toFixed(2)}s 解码后无有效音频信号。`,
+            evidence: `music_window_silent:${win.startMs}-${win.endMs}ms`,
+            suggestedAction: "核对配乐输入槽位与增益配置，仅修复音频混音不改动已合格画面。",
+          });
+        }
+      }
+
+      // 配乐盖过人声风险：存在人声（旁白或可听原声）且 music.gain 偏高且未设避让或避让不足
+      const hasVoice = Boolean(
+        (input.narration && input.narration.gain > 0)
+        || input.timelineSegments?.some(s => s.kind === "video" && s.originalGain > 0 && s.sourceHasAudio !== false),
+      );
+      const voiceGain = input.narration?.gain ?? 1;
+      if (hasVoice && input.music.gain >= 0.75 * voiceGain && Math.abs(input.music.duckingDb ?? 0) < 3) {
+        const startMs = input.narration?.timelineStartMs ?? 0;
+        const endMs = input.narration?.durationMs ? Math.min(durationMs, startMs + input.narration.durationMs) : durationMs;
+        pushDefect({
+          code: "music_drowning_voice",
+          severity: "warning",
+          confidence: "medium",
+          fixability: "free_patch",
+          startMs,
+          endMs,
+          message: `配乐增益（${input.music.gain}）接近或超过人声增益且未设足够对白避让，存在背景音乐压过人声风险。`,
+          evidence: `music_gain=${input.music.gain},voice_gain=${voiceGain},duckingDb=${input.music.duckingDb ?? 0}`,
+          suggestedAction: "通过 edit_video(patch) 调低 music.gain 并配置 audioMix.musicDuckingDb（如 -8~-12dB），保持画面不变。",
+        });
+      }
+    }
+  }
+
+  // —— 8) 字幕与数据字卡数字、乱码占位、时序边界校验 ——
+  const referenceNumbers = new Set<string>();
+  const referenceValues: number[] = [];
+  for (const src of input.expectedTexts ?? []) {
+    for (const tok of extractCanonicalNumbers(src.text)) {
+      referenceNumbers.add(tok.canonical);
+      referenceValues.push(tok.numericValue);
+    }
+  }
+
+  if (input.subtitles) {
+    const subFixability: DeliveryQcFixability = input.subtitles.approvedOrManual
+      ? "requires_user_confirmation"
+      : "free_patch";
+    for (const msg of input.subtitles.layoutIssueMessages ?? []) {
+      pushDefect({
+        code: "subtitle_out_of_bounds",
+        severity: "blocking",
+        confidence: "high",
+        fixability: subFixability,
+        startMs: 0,
+        endMs: durationMs,
+        message: `字幕布局存在越界/重叠问题：${msg}`,
+        evidence: "subtitle_layout_issue",
+        suggestedAction: input.subtitles.approvedOrManual
+          ? "该字幕轨已认可或经手改，不擅自修改，请提示用户在工作台调整布局。"
+          : "通过 edit_video(patch) 调整字幕安全区布局，不改动已认可文案。",
+      });
+    }
+
+    let prevEnd = -1;
+    for (const cue of input.subtitles.cues) {
+      const cueText = cue.text.trim();
+      if (!cueText || GARBLED_SUBTITLE_RE.test(cueText)) {
+        pushDefect({
+          code: "subtitle_text_defect",
+          severity: "blocking",
+          confidence: "high",
+          fixability: subFixability,
+          startMs: cue.startMs,
+          endMs: cue.endMs,
+          message: `字幕 ${(cue.startMs / 1000).toFixed(2)}–${(cue.endMs / 1000).toFixed(2)}s 含空内容或乱码/占位符。`,
+          evidence: `subtitle_garbled_cue:${cue.startMs}-${cue.endMs}ms`,
+          suggestedAction: input.subtitles.approvedOrManual
+            ? "该字幕轨已认可/手改，禁止静默覆盖，请如实向用户报告问题时段。"
+            : "修正或重对齐该问题字幕条目后再复校。",
+        });
+      }
+      if (cue.endMs <= cue.startMs || cue.endMs > durationMs + 120 || cue.startMs < prevEnd - 20) {
+        pushDefect({
+          code: "subtitle_timing_defect",
+          severity: "blocking",
+          confidence: "high",
+          fixability: subFixability,
+          startMs: Math.max(0, cue.startMs),
+          endMs: Math.min(durationMs, Math.max(cue.startMs, cue.endMs)),
+          message: `字幕时码异常（${(cue.startMs / 1000).toFixed(2)}–${(cue.endMs / 1000).toFixed(2)}s 越界或与前条重叠）。`,
+          evidence: `subtitle_timing_invalid:${cue.startMs}-${cue.endMs}ms,prevEnd=${prevEnd}ms`,
+          suggestedAction: input.subtitles.approvedOrManual
+            ? "该字幕轨已认可/手改，请向用户报告重叠或越界时码，不擅自覆盖。"
+            : "调整字幕时间偏移或裁齐时码后复校。",
+        });
+      }
+      prevEnd = Math.max(prevEnd, cue.endMs);
+
+      // 与旁白/已认可文稿核对数字一致性（仅当存在明确对照数字时比对，避免无对照瞎报）
+      if (referenceNumbers.size > 0) {
+        const cueNums = extractCanonicalNumbers(cueText);
+        const mismatched = cueNums.filter(n => !referenceNumbers.has(n.canonical) && !referenceValues.includes(n.numericValue));
+        if (mismatched.length > 0) {
+          pushDefect({
+            code: "subtitle_number_mismatch",
+            severity: "blocking",
+            confidence: "high",
+            fixability: subFixability,
+            startMs: cue.startMs,
+            endMs: cue.endMs,
+            message: `字幕 ${(cue.startMs / 1000).toFixed(2)}–${(cue.endMs / 1000).toFixed(2)}s 出现与旁白/原稿不一致的数字（共 ${mismatched.length} 处数值差异）。`,
+            evidence: `subtitle_number_mismatch:${cue.startMs}-${cue.endMs}ms,values=${mismatched.map(m => m.canonical).join(",")}`,
+            suggestedAction: input.subtitles.approvedOrManual
+              ? "字幕轨已认可或经手改，不擅自改动原文；如实披露数字不一致的时段供用户核对。"
+              : "核对原稿数字并修正字幕/数据字卡后复校成片。",
+          });
+        }
+      }
+    }
+  }
+
+  // 数据字卡数字与越界核对
+  if (input.dataCards?.length) {
+    for (const card of input.dataCards) {
+      const cardText = [card.label, card.value, card.unit].filter(Boolean).join(" ");
+      if (GARBLED_SUBTITLE_RE.test(cardText)) {
+        pushDefect({
+          code: "data_card_number_mismatch",
+          severity: "blocking",
+          confidence: "high",
+          fixability: "free_patch",
+          startMs: card.startMs,
+          endMs: card.endMs,
+          message: `数据字卡 ${(card.startMs / 1000).toFixed(2)}–${(card.endMs / 1000).toFixed(2)}s 含异常占位符/乱码。`,
+          evidence: `data_card_garbled:${card.startMs}-${card.endMs}ms`,
+          suggestedAction: "通过 edit_video(patch) 仅修正该数据字卡数值或移除占位字卡，不改动已合格画面。",
+        });
+      } else if (referenceNumbers.size > 0) {
+        const cardNums = extractCanonicalNumbers(cardText);
+        const mismatched = cardNums.filter(n => !referenceNumbers.has(n.canonical) && !referenceValues.includes(n.numericValue));
+        if (mismatched.length > 0) {
+          pushDefect({
+            code: "data_card_number_mismatch",
+            severity: "blocking",
+            confidence: "high",
+            fixability: "free_patch",
+            startMs: card.startMs,
+            endMs: card.endMs,
+            message: `数据字卡 ${(card.startMs / 1000).toFixed(2)}–${(card.endMs / 1000).toFixed(2)}s 数值与旁白/原稿不一致（检测到 ${mismatched.map(m => m.canonical).join("、")}）。`,
+            evidence: `data_card_number_mismatch:${card.startMs}-${card.endMs}ms,values=${mismatched.map(m => m.canonical).join(",")}`,
+            suggestedAction: "通过 edit_video(patch) 局部修正该数据字卡数字并复校。",
+          });
+        }
+      }
+    }
+  }
+
+  // —— 8.5) 真实授权口型回执、覆盖度、词界/发声停顿代表时点与本机嘴部真帧核验 ——
+  // 仅当源指令明确委托真口型或 finishing_qc.lipSync 已记录授权口型执行时启用，绝不影响普通无口型任务。
+  const clampTime = (ms: number) => Math.max(0, Math.min(Math.max(0, durationMs - 40), Math.round(ms)));
+  const hasPointLimit = input.constraints.allowedFrameTimesMs.length > 0;
+  const hasRangeLimit = input.constraints.allowedFrameRangesMs.length > 0;
+  const inAllowedLimit = (ms: number): boolean => {
+    if (!hasPointLimit && !hasRangeLimit) return true;
+    if (input.constraints.allowedFrameTimesMs.includes(ms)) return true;
+    return input.constraints.allowedFrameRangesMs.some(r => ms >= r.startMs && ms <= r.endMs);
+  };
+
+  let lipSyncAudit: DeliveryQcLipSyncAudit | undefined;
+  const lipSyncCheckActive = Boolean(input.constraints.explicitLipSyncRequested) || Boolean(input.lipSync?.authorized);
+  if (lipSyncCheckActive) {
+    const fineBuckets = scan.fineAudioBuckets;
+    const audioRmsAt = (ms: number): number | null => {
+      if (fineBuckets.length === 0) return null;
+      let best: { startMs: number; endMs: number; rms: number } | undefined;
+      let bestDist = Infinity;
+      for (const b of fineBuckets) {
+        if (ms >= b.startMs && ms <= b.endMs) return b.rms;
+        const mid = (b.startMs + b.endMs) / 2;
+        const d = Math.abs(mid - ms);
+        if (d < bestDist) {
+          bestDist = d;
+          best = b;
+        }
+      }
+      return best && bestDist <= 150 ? best.rms : null;
+    };
+
+    // 构建发声与相邻停顿区间：优先词界 -> 字幕条 -> 本机 50ms PCM 能量与静音区间。
+    const wordPunctOnlyRe = /^[\s\p{P}\p{S}]+$/u;
+    const rawWordRanges: TimeRangeMs[] = (input.speechWords ?? [])
+      .filter(w =>
+        Number.isFinite(w.startMs)
+        && Number.isFinite(w.endMs)
+        && w.endMs > w.startMs
+        && w.startMs < durationMs
+        && (!w.text || !wordPunctOnlyRe.test(w.text)),
+      )
+      .map(w => ({ startMs: Math.max(0, Math.round(w.startMs)), endMs: Math.min(durationMs, Math.round(w.endMs)) }))
+      .filter(w => w.endMs > w.startMs)
+      .sort((a, b) => a.startMs - b.startMs);
+
+    const rawCueRanges: TimeRangeMs[] = (input.subtitles?.cues ?? [])
+      .filter(c => c.text.trim().length > 0 && c.endMs > c.startMs && c.startMs < durationMs)
+      .map(c => ({ startMs: Math.max(0, Math.round(c.startMs)), endMs: Math.min(durationMs, Math.round(c.endMs)) }))
+      .filter(c => c.endMs > c.startMs)
+      .sort((a, b) => a.startMs - b.startMs);
+
+    const sortedRms = fineBuckets.map(b => b.rms).filter(r => r > 0.005).sort((a, b) => a - b);
+    const p80Rms = sortedRms.length > 0 ? sortedRms[Math.min(sortedRms.length - 1, Math.floor(sortedRms.length * 0.8))]! : 0;
+    const voicedRmsThreshold = Math.max(0.02, p80Rms * 0.35);
+    const silentRmsThreshold = Math.max(0.012, p80Rms * 0.22);
+
+    const decodedVoicedRanges = mergeContiguousRanges(
+      fineBuckets
+        .filter(b => b.rms >= voicedRmsThreshold)
+        .map(b => ({ startMs: b.startMs, endMs: Math.min(durationMs, b.endMs) })),
+      120,
+    );
+    const decodedSilentRanges = mergeContiguousRanges([
+      ...input.silenceIntervals.map(s => ({ startMs: s.startMs, endMs: Math.min(durationMs, s.endMs) })),
+      ...fineBuckets
+        .filter(b => b.rms <= silentRmsThreshold)
+        .map(b => ({ startMs: b.startMs, endMs: Math.min(durationMs, b.endMs) })),
+    ], 80).filter(r => r.endMs - r.startMs >= 120);
+
+    const voicedAtomRanges: TimeRangeMs[] = rawWordRanges.length > 0
+      ? rawWordRanges
+      : rawCueRanges.length > 0
+        ? rawCueRanges
+        : decodedVoicedRanges;
+
+    const pauseRangesFromBoundaries = (atoms: readonly TimeRangeMs[]): TimeRangeMs[] => {
+      if (atoms.length === 0) return [];
+      const gaps: TimeRangeMs[] = [];
+      if (atoms[0]!.startMs >= 160) gaps.push({ startMs: 0, endMs: atoms[0]!.startMs });
+      for (let i = 1; i < atoms.length; i++) {
+        const prevEnd = atoms[i - 1]!.endMs;
+        const curStart = atoms[i]!.startMs;
+        if (curStart - prevEnd >= 160) {
+          gaps.push({ startMs: prevEnd, endMs: curStart });
+        }
+      }
+      const tailStart = atoms[atoms.length - 1]!.endMs;
+      if (durationMs - tailStart >= 160) gaps.push({ startMs: tailStart, endMs: durationMs });
+      return gaps;
+    };
+
+    const boundaryPauseRanges = rawWordRanges.length > 0
+      ? pauseRangesFromBoundaries(rawWordRanges)
+      : rawCueRanges.length > 0
+        ? pauseRangesFromBoundaries(rawCueRanges)
+        : [];
+    const allPauseRanges = mergeContiguousRanges([...boundaryPauseRanges, ...decodedSilentRanges], 80)
+      .filter(r => r.endMs - r.startMs >= 120);
+
+    const receipt = input.lipSync ?? null;
+    const receiptSegments: readonly PersistedLipSyncSegmentAudit[] = Array.isArray(receipt?.segments)
+      ? receipt.segments
+      : [];
+    const receiptPresent = receipt !== null && Array.isArray(receipt.segments);
+    const receiptAuthorized = Boolean(receiptPresent && receipt.authorized === true);
+    const frameW = input.facts.displayWidth ?? input.facts.width;
+    const frameH = input.facts.displayHeight ?? input.facts.height;
+    const fallbackRanges: TimeRangeMs[] = [];
+    const uncoveredRanges: TimeRangeMs[] = [];
+    let hasReceiptMissingDefect = false;
+    let hasFallbackDefect = false;
+    let hasCoverageDefect = false;
+    let hasMouthRoiMissingDefect = false;
+    let hasLocalMouthDefect = false;
+
+    const formatSpan = (s: number, e: number) => `${(s / 1000).toFixed(2)}–${(e / 1000).toFixed(2)}s`;
+
+    // 1) 回执缺失 / 未启用 / 空分段（明确委托真口型时严禁放行或假通过）
+    if (!receiptPresent || !receiptAuthorized || receiptSegments.length === 0) {
+      hasReceiptMissingDefect = true;
+      const defaultSpan: TimeRangeMs = voicedAtomRanges.length > 0
+        ? { startMs: voicedAtomRanges[0]!.startMs, endMs: voicedAtomRanges[voicedAtomRanges.length - 1]!.endMs }
+        : { startMs: 0, endMs: durationMs };
+      const reasonDesc = !receiptPresent
+        ? "已明确委托真口型，但成片缺少 finishing_qc.lipSync 实际口型执行回执（未启用或未落盘证据）"
+        : !receiptAuthorized
+          ? "已明确委托真口型，但实际渲染口型回执标记 authorized=false（口型管线未启用或未放行）"
+          : "已明确委托真口型，但 finishing_qc.lipSync 未记录任何有效口型处理分段";
+      pushDefect({
+        code: "lip_sync_risk",
+        severity: "blocking",
+        confidence: "high",
+        fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+        startMs: defaultSpan.startMs,
+        endMs: defaultSpan.endMs,
+        message: `${formatSpan(defaultSpan.startMs, defaultSpan.endMs)} ${reasonDesc}，不得宣称口型已验证。`,
+        evidence: !receiptPresent
+          ? "lip_sync_receipt_missing"
+          : !receiptAuthorized
+            ? "lip_sync_receipt_unauthorized"
+            : "lip_sync_receipt_empty_segments",
+        suggestedAction: "如实披露口型未启用或回执缺失的时段，勿仅凭元数据或单帧宣称口型合格。",
+      });
+    }
+
+    // 2) 分段回执逐段审计（applied / partial_fallback / fallback_original / skipped 及零生效帧/接缝/张合/mouthRoi 校验）
+    const appliedSegments: PersistedLipSyncSegmentAudit[] = [];
+    const validMouthRoiBySeg = new Map<number, PersistedLipMouthRoi>();
+    for (const seg of receiptSegments) {
+      const sMs = Math.max(0, Math.min(durationMs, Math.round(seg.startMs)));
+      const eMs = Math.max(sMs, Math.min(durationMs, Math.round(seg.endMs)));
+      const reasonSuffix = seg.reasonCode ? `（原因码：${seg.reasonCode}）` : "";
+      if (eMs <= sMs || seg.startMs >= durationMs) {
+        hasCoverageDefect = true;
+        uncoveredRanges.push({ startMs: sMs, endMs: Math.min(durationMs, Math.max(eMs, sMs + 1)) });
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: Math.min(durationMs, Math.max(eMs, sMs + 1)),
+          message: `口型分段 #${seg.segmentIndex} 时码范围无效或超出成片时长（${seg.startMs}-${seg.endMs}ms），缺少有效证据。`,
+          evidence: `lip_sync_segment_invalid_range:seg=${seg.segmentIndex}`,
+        });
+        continue;
+      }
+      if (seg.status === "fallback_original") {
+        hasFallbackDefect = true;
+        fallbackRanges.push({ startMs: sMs, endMs: eMs });
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: eMs,
+          message: `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）已整段回退原画面（fallback_original，activeFrames=${seg.activeFrames}，protectedFrames=${seg.protectedFrames}）${reasonSuffix}，未完成真口型同步。`,
+          evidence: `lip_sync_receipt_fallback_original:seg=${seg.segmentIndex},active=${seg.activeFrames},protected=${seg.protectedFrames}${seg.reasonCode ? `,reason=${seg.reasonCode}` : ""}`,
+          suggestedAction: "如实披露该回退时段及原因，勿宣称该段口型已通过；如允许清单内有清晰正面备选镜可局部替换。",
+        });
+        continue;
+      }
+      if (seg.status === "skipped") {
+        hasFallbackDefect = true;
+        fallbackRanges.push({ startMs: sMs, endMs: eMs });
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: eMs,
+          message: `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）被跳过未执行口型同步（skipped）${reasonSuffix}。`,
+          evidence: `lip_sync_receipt_skipped:seg=${seg.segmentIndex}${seg.reasonCode ? `,reason=${seg.reasonCode}` : ""}`,
+          suggestedAction: "如实披露跳过时段及原因，不得标为口型已核验。",
+        });
+        continue;
+      }
+      if (seg.status === "partial_fallback") {
+        hasFallbackDefect = true;
+        fallbackRanges.push({ startMs: sMs, endMs: eMs });
+        const detailParts = [
+          `activeFrames=${seg.activeFrames}`,
+          `protectedFrames=${seg.protectedFrames}`,
+          ...(seg.multiFaceFrames !== undefined && seg.multiFaceFrames > 0 ? [`multiFaceFrames=${seg.multiFaceFrames}`] : []),
+          ...(seg.occludedFrames !== undefined && seg.occludedFrames > 0 ? [`occludedFrames=${seg.occludedFrames}`] : []),
+        ];
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: eMs,
+          message: `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）仅部分帧生效并触发保护回退（partial_fallback，${detailParts.join("，")}）${reasonSuffix}，不得宣称全段合格。`,
+          evidence: `lip_sync_receipt_partial_fallback:seg=${seg.segmentIndex},${detailParts.join(",")}${seg.reasonCode ? `,reason=${seg.reasonCode}` : ""}`,
+          suggestedAction: "抽取该段代表帧核查回退衔接处，并如实向用户披露回退时段与受保护帧情况。",
+        });
+        continue;
+      }
+      if (seg.status !== "applied") {
+        hasFallbackDefect = true;
+        fallbackRanges.push({ startMs: sMs, endMs: eMs });
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: eMs,
+          message: `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）口型回执状态异常（${String(seg.status)}），无法确认已生效。`,
+          evidence: `lip_sync_receipt_unexpected_status:seg=${seg.segmentIndex}`,
+        });
+        continue;
+      }
+      if (!Number.isFinite(seg.activeFrames) || seg.activeFrames <= 0) {
+        hasFallbackDefect = true;
+        fallbackRanges.push({ startMs: sMs, endMs: eMs });
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: eMs,
+          message: `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）虽标 applied 但有效改写帧数为 0（activeFrames=0），缺少实际口型改写证据。`,
+          evidence: `lip_sync_receipt_zero_active_frames:seg=${seg.segmentIndex}`,
+        });
+        continue;
+      }
+      appliedSegments.push(seg);
+      // 校验实际成片像素坐标 mouthRoi：缺框或非法越界框严禁回退中央框或假装看过嘴部。
+      const validatedMouthRoi = normalizeAuthorizedMouthRoi(seg.mouthRoi, frameW, frameH);
+      if (validatedMouthRoi) {
+        validMouthRoiBySeg.set(seg.segmentIndex, validatedMouthRoi);
+      } else {
+        hasMouthRoiMissingDefect = true;
+        const invalidProvided = seg.mouthRoi !== undefined && seg.mouthRoi !== null;
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: eMs,
+          message: invalidProvided
+            ? `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）回执中的嘴部像素区域 mouthRoi 越界或格式非法（画幅 ${frameW}x${frameH}），无法定位嘴部真帧，严禁假装已核嘴部。`
+            : `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）回执缺少实际成片嘴部像素区域 mouthRoi，无法定位嘴部真帧证据，严禁假装已核嘴部。`,
+          evidence: invalidProvided
+            ? `lip_sync_mouth_roi_invalid:seg=${seg.segmentIndex},frame=${frameW}x${frameH}`
+            : `lip_sync_mouth_roi_missing:seg=${seg.segmentIndex}`,
+          suggestedAction: "如实披露该段缺少合法 mouthRoi 嘴部区域证据，不得仅凭画面中央或元数据标为已验证。",
+        });
+      }
+      if (seg.meanSeamL1 !== undefined && seg.meanSeamL1 >= 28) {
+        hasLocalMouthDefect = true;
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: seg.meanSeamL1 >= 40 ? "blocking" : "warning",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: eMs,
+          message: `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）嘴周接缝误差偏高（meanSeamL1=${seg.meanSeamL1.toFixed(1)}），存在明显贴片痕迹风险。`,
+          evidence: `lip_sync_receipt_high_seam_l1:seg=${seg.segmentIndex},meanSeamL1=${seg.meanSeamL1.toFixed(2)}`,
+          suggestedAction: "抽帧重点核查嘴周边缘贴合度；若存在明显接缝断层须如实披露或替换问题镜。",
+        });
+      }
+      if (
+        seg.meanOpenVoicedPx !== undefined
+        && seg.meanOpenSilentPx !== undefined
+        && seg.meanOpenVoicedPx <= seg.meanOpenSilentPx + 0.15
+      ) {
+        hasLocalMouthDefect = true;
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "warning",
+          confidence: "medium",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: sMs,
+          endMs: eMs,
+          message: `${formatSpan(sMs, eMs)}（口型段 #${seg.segmentIndex}）回执显示发声期张口度（${seg.meanOpenVoicedPx.toFixed(2)}px）未高于停顿期（${seg.meanOpenSilentPx.toFixed(2)}px），存在开合不足或反相风险。`,
+          evidence: `lip_sync_receipt_flat_mouth_opening:seg=${seg.segmentIndex},voiced=${seg.meanOpenVoicedPx.toFixed(2)},silent=${seg.meanOpenSilentPx.toFixed(2)}`,
+          suggestedAction: "核对发声与停顿相邻真帧的嘴部开合对比，未解决前不得宣称口型已验证。",
+        });
+      }
+    }
+
+    // 3) 片段覆盖缺口审计：已明确委托真口型时，检查非锁定有声视频镜头/发声块是否被有效口型段覆盖。
+    if (receiptPresent && receiptAuthorized && receiptSegments.length > 0 && voicedAtomRanges.length > 0) {
+      const coveredSpanMs = (spanStart: number, spanEnd: number, segs: readonly PersistedLipSyncSegmentAudit[]): number => {
+        const overlapsList: TimeRangeMs[] = [];
+        for (const s of segs) {
+          const lo = Math.max(spanStart, Math.round(s.startMs));
+          const hi = Math.min(spanEnd, Math.round(s.endMs));
+          if (hi > lo) overlapsList.push({ startMs: lo, endMs: hi });
+        }
+        return mergeContiguousRanges(overlapsList, 0).reduce((acc, r) => acc + (r.endMs - r.startMs), 0);
+      };
+      const voicedDurationIn = (spanStart: number, spanEnd: number): number => {
+        const clipped: TimeRangeMs[] = [];
+        for (const v of voicedAtomRanges) {
+          const lo = Math.max(spanStart, v.startMs);
+          const hi = Math.min(spanEnd, v.endMs);
+          if (hi > lo) clipped.push({ startMs: lo, endMs: hi });
+        }
+        return mergeContiguousRanges(clipped, 0).reduce((acc, r) => acc + (r.endMs - r.startMs), 0);
+      };
+
+      const candidateSpans: Array<{ startMs: number; endMs: number; shotIndex?: number; segmentId?: string }> = [];
+      if (input.timelineSegments && input.timelineSegments.length > 0) {
+        for (const tSeg of input.timelineSegments) {
+          if (tSeg.kind !== "video") continue;
+          if (isLockedByUserConstraint(input.constraints, tSeg.timelineStartMs, tSeg.timelineEndMs, tSeg)) continue;
+          const voicedMs = voicedDurationIn(tSeg.timelineStartMs, tSeg.timelineEndMs);
+          if (voicedMs >= 500) {
+            candidateSpans.push({
+              startMs: tSeg.timelineStartMs,
+              endMs: tSeg.timelineEndMs,
+              shotIndex: tSeg.shotIndex,
+              segmentId: tSeg.segmentId,
+            });
+          }
+        }
+      } else {
+        for (const block of mergeContiguousRanges(voicedAtomRanges, 700)) {
+          if (block.endMs - block.startMs < 600) continue;
+          if (isLockedByUserConstraint(input.constraints, block.startMs, block.endMs)) continue;
+          candidateSpans.push({ startMs: block.startMs, endMs: block.endMs });
+        }
+      }
+
+      for (const span of candidateSpans) {
+        const spanLen = Math.max(1, span.endMs - span.startMs);
+        // 若已被任一已报告的回退/跳过段覆盖，则避免重复报缺覆盖
+        const coveredByAnyReceiptSeg = coveredSpanMs(span.startMs, span.endMs, receiptSegments);
+        const coveredByApplied = coveredSpanMs(span.startMs, span.endMs, appliedSegments);
+        if (coveredByAnyReceiptSeg < spanLen * 0.5 && coveredByApplied < spanLen * 0.5) {
+          hasCoverageDefect = true;
+          uncoveredRanges.push({ startMs: span.startMs, endMs: span.endMs });
+          pushDefect({
+            code: "lip_sync_risk",
+            severity: "blocking",
+            confidence: "high",
+            fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+            startMs: span.startMs,
+            endMs: span.endMs,
+            ...(span.shotIndex !== undefined ? { shotIndex: span.shotIndex } : {}),
+            ...(span.segmentId !== undefined ? { segmentId: span.segmentId } : {}),
+            message: `${formatSpan(span.startMs, span.endMs)}${span.shotIndex ? `（第 ${span.shotIndex} 镜）` : ""}存在持续发声但未被口型执行回执覆盖，存在片段缺漏。`,
+            evidence: `lip_sync_segment_uncovered:${span.startMs}-${span.endMs}ms,coveredMs=${coveredByAnyReceiptSeg}`,
+            suggestedAction: "如实披露未被口型处理覆盖的发声时段，不得标记全片口型已验证。",
+          });
+        }
+      }
+    }
+
+    // 4) 按可用词界和发声时段选少量代表时点（每代表段 1 发声 + 1 相邻停顿，最多 3 代表段，不重复全片）
+    const pickRepresentativeSegments = (
+      segs: readonly PersistedLipSyncSegmentAudit[],
+    ): PersistedLipSyncSegmentAudit[] => {
+      if (segs.length <= 3) return [...segs];
+      const out: PersistedLipSyncSegmentAudit[] = [];
+      const add = (s: PersistedLipSyncSegmentAudit | undefined) => {
+        if (s && !out.some(x => x.segmentIndex === s.segmentIndex)) out.push(s);
+      };
+      add(segs[0]);
+      add(segs[Math.floor(segs.length / 2)]);
+      add(segs[segs.length - 1]);
+      return out.sort((a, b) => a.startMs - b.startMs);
+    };
+
+    const targetBasisSegments: Array<{
+      segmentIndex: number;
+      startMs: number;
+      endMs: number;
+      status: DeliveryQcLipSyncTarget["status"];
+      mouthRoi?: PersistedLipMouthRoi;
+    }> = appliedSegments.length > 0
+      ? pickRepresentativeSegments(appliedSegments).map(s => {
+          const roi = validMouthRoiBySeg.get(s.segmentIndex);
+          return {
+            segmentIndex: s.segmentIndex,
+            startMs: Math.max(0, Math.min(durationMs, Math.round(s.startMs))),
+            endMs: Math.max(0, Math.min(durationMs, Math.round(s.endMs))),
+            status: s.status,
+            ...(roi ? { mouthRoi: roi } : {}),
+          };
+        })
+      : receiptSegments.length > 0
+        ? pickRepresentativeSegments(receiptSegments).map(s => {
+            const roi = normalizeAuthorizedMouthRoi(s.mouthRoi, frameW, frameH);
+            return {
+              segmentIndex: s.segmentIndex,
+              startMs: Math.max(0, Math.min(durationMs, Math.round(s.startMs))),
+              endMs: Math.max(0, Math.min(durationMs, Math.round(s.endMs))),
+              status: s.status,
+              ...(roi ? { mouthRoi: roi } : {}),
+            };
+          })
+        : [{
+            segmentIndex: 0,
+            startMs: voicedAtomRanges[0]?.startMs ?? 0,
+            endMs: voicedAtomRanges[voicedAtomRanges.length - 1]?.endMs ?? durationMs,
+            status: "missing_receipt",
+          }];
+
+    const targets: DeliveryQcLipSyncTarget[] = [];
+    for (const seg of targetBasisSegments) {
+      if (seg.endMs <= seg.startMs) continue;
+      const segVoiced = voicedAtomRanges
+        .map(w => ({ startMs: Math.max(seg.startMs, w.startMs), endMs: Math.min(seg.endMs, w.endMs) }))
+        .filter(w => w.endMs - w.startMs >= 80);
+
+      // 优先选择能量较高且靠近段中部的词界中心作为发声代表时点（同时遵守外发时窗限制）
+      const segMid = (seg.startMs + seg.endMs) / 2;
+      const voicedCandidates: Array<{ ms: number; score: number }> = [];
+      for (const w of segVoiced) {
+        const mid = clampTime((w.startMs + w.endMs) / 2);
+        const rms = audioRmsAt(mid) ?? 0.05;
+        const distPenalty = Math.abs(mid - segMid) / Math.max(1, seg.endMs - seg.startMs);
+        voicedCandidates.push({ ms: mid, score: rms * 2 - distPenalty * 0.25 + Math.min(0.4, (w.endMs - w.startMs) / 1000) });
+      }
+      if (voicedCandidates.length === 0) {
+        // 无词界与字幕时，从段内最高音频能量点或中点取 1 点
+        let bestMs = clampTime(segMid);
+        let bestRms = -1;
+        for (const b of fineBuckets) {
+          if (b.endMs <= seg.startMs || b.startMs >= seg.endMs) continue;
+          if (b.rms > bestRms) {
+            bestRms = b.rms;
+            bestMs = clampTime((b.startMs + b.endMs) / 2);
+          }
+        }
+        voicedCandidates.push({ ms: bestMs, score: Math.max(0, bestRms) });
+      }
+      voicedCandidates.sort((a, b) => b.score - a.score);
+      const bestUnconstrainedVoiced = voicedCandidates[0]?.ms ?? clampTime(segMid);
+      const allowedVoicedCandidate = voicedCandidates.find(c => inAllowedLimit(c.ms))?.ms ?? null;
+
+      // 在段内或紧邻段边界（±600ms）内查找相邻停顿/静音窗（要求与发声时点相隔 >= 120ms）
+      const segSilent = allPauseRanges
+        .map(p => ({
+          startMs: Math.max(Math.max(0, seg.startMs - 600), p.startMs),
+          endMs: Math.min(Math.min(durationMs, seg.endMs + 600), p.endMs),
+        }))
+        .filter(p => p.endMs - p.startMs >= 120);
+
+      const refVoiced = allowedVoicedCandidate ?? bestUnconstrainedVoiced;
+      const silentCandidates: Array<{ ms: number; dist: number; rms: number }> = [];
+      for (const p of segSilent) {
+        const mid = clampTime((p.startMs + p.endMs) / 2);
+        const dist = Math.abs(mid - refVoiced);
+        if (dist < 120) continue;
+        silentCandidates.push({ ms: mid, dist, rms: audioRmsAt(mid) ?? 0 });
+      }
+      silentCandidates.sort((a, b) => (a.dist - b.dist) || (a.rms - b.rms));
+      const bestUnconstrainedSilent = silentCandidates[0]?.ms ?? null;
+      const allowedSilentCandidate = silentCandidates.find(c => inAllowedLimit(c.ms))?.ms ?? null;
+
+      const requiresSilentFrame = bestUnconstrainedSilent !== null;
+      const blockedByFrameWindow = input.constraints.visualFramesAllowed && (
+        allowedVoicedCandidate === null || (requiresSilentFrame && allowedSilentCandidate === null)
+      );
+
+      targets.push({
+        segmentIndex: seg.segmentIndex,
+        startMs: seg.startMs,
+        endMs: seg.endMs,
+        status: seg.status,
+        ...(seg.mouthRoi ? { mouthRoi: seg.mouthRoi } : { mouthRoiMissing: true }),
+        voicedTimeMs: allowedVoicedCandidate ?? bestUnconstrainedVoiced,
+        silentTimeMs: allowedSilentCandidate ?? bestUnconstrainedSilent,
+        voicedWindows: segVoiced.length > 0 ? segVoiced.slice(0, 12) : [{ startMs: seg.startMs, endMs: seg.endMs }],
+        silentWindows: segSilent.slice(0, 8),
+        requiresSilentFrame,
+        ...(blockedByFrameWindow ? { blockedByFrameWindow: true } : {}),
+        localVoicedAudioRms: audioRmsAt(bestUnconstrainedVoiced),
+        localSilentAudioRms: bestUnconstrainedSilent !== null ? audioRmsAt(bestUnconstrainedSilent) : null,
+      });
+    }
+
+    // 5) 本机真实成片嘴部区域解码回看：严格仅按各段合法 mouthRoi 实际像素坐标裁切解码；
+    //    缺框时严禁回退中央框或假装看过嘴部，只对具备合法 mouthRoi 的代表段解少量发声/停顿真帧。
+    const nearestFullFrame = (ms: number): SampledFrameMetrics | undefined => {
+      let best: SampledFrameMetrics | undefined;
+      let bestDist = Infinity;
+      for (const f of scan.frames) {
+        const d = Math.abs(f.timeMs - ms);
+        if (d < bestDist) {
+          bestDist = d;
+          best = f;
+        }
+      }
+      return best && bestDist <= 600 ? best : undefined;
+    };
+    const isSameShot = (t1: number, t2: number): boolean => {
+      if (input.timelineSegments && input.timelineSegments.length > 0) {
+        const s1 = locateSegment(input.timelineSegments, t1, t1 + 1);
+        const s2 = locateSegment(input.timelineSegments, t2, t2 + 1);
+        if (s1 && s2) return s1.shotIndex === s2.shotIndex;
+      }
+      const f1 = nearestFullFrame(t1);
+      const f2 = nearestFullFrame(t2);
+      if (f1 && f2) return grayFrameMad(f1.gray, f2.gray) < 30;
+      return true;
+    };
+
+    const probeJobs: Array<{ key: string; timeMs: number; mouthRoi: PersistedLipMouthRoi }> = [];
+    const seenProbeKeys = new Set<string>();
+    const altTimeByTarget = new Map<number, number | null>();
+    const probeKey = (roi: PersistedLipMouthRoi, tMs: number) => `${roi.x},${roi.y},${roi.width},${roi.height}@${tMs}`;
+    const enqueueProbe = (roi: PersistedLipMouthRoi, tMs: number) => {
+      const k = probeKey(roi, tMs);
+      if (seenProbeKeys.has(k) || probeJobs.length >= 9) return;
+      seenProbeKeys.add(k);
+      probeJobs.push({ key: k, timeMs: tMs, mouthRoi: roi });
+    };
+
+    for (const target of targets) {
+      if (!target.mouthRoi) continue;
+      if (target.voicedTimeMs !== null) {
+        enqueueProbe(target.mouthRoi, target.voicedTimeMs);
+        // 在同一发声窗内再取 +140ms（或 -140ms）以测真实发声期嘴部动态
+        const altForward = clampTime(target.voicedTimeMs + 140);
+        const altBackward = clampTime(target.voicedTimeMs - 140);
+        const altMs = altForward <= target.endMs && Math.abs(altForward - target.voicedTimeMs) >= 80
+          ? altForward
+          : altBackward >= target.startMs && Math.abs(altBackward - target.voicedTimeMs) >= 80
+            ? altBackward
+            : null;
+        altTimeByTarget.set(target.segmentIndex, altMs);
+        if (altMs !== null) enqueueProbe(target.mouthRoi, altMs);
+      }
+      if (target.silentTimeMs !== null) {
+        enqueueProbe(target.mouthRoi, target.silentTimeMs);
+      }
+    }
+
+    const mouthSamples = new Map<string, DecodedMouthFrameSample>();
+    for (const job of probeJobs) {
+      const sample = await decodeSingleMouthProbeFrame(input.filePath, job.timeMs, job.mouthRoi, ffmpegPath, input.signal);
+      if (sample) mouthSamples.set(job.key, sample);
+    }
+
+    for (const target of targets) {
+      if (!target.mouthRoi) {
+        target.localMouthVoicedVsSilentMad = null;
+        target.localMouthVoicedDynamicMad = null;
+        continue;
+      }
+      const vSample = target.voicedTimeMs !== null
+        ? mouthSamples.get(probeKey(target.mouthRoi, target.voicedTimeMs))
+        : undefined;
+      const sSample = target.silentTimeMs !== null
+        ? mouthSamples.get(probeKey(target.mouthRoi, target.silentTimeMs))
+        : undefined;
+      const altMs = altTimeByTarget.get(target.segmentIndex) ?? null;
+      const altSample = altMs !== null
+        ? mouthSamples.get(probeKey(target.mouthRoi, altMs))
+        : undefined;
+
+      const corrupted = Boolean(
+        (vSample && isMouthSampleCorrupted(vSample, hasRealTexture))
+        || (sSample && isMouthSampleCorrupted(sSample, hasRealTexture)),
+      );
+      target.localMouthCorrupted = corrupted;
+      if (corrupted) {
+        hasLocalMouthDefect = true;
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: target.startMs,
+          endMs: target.endMs,
+          message: `${formatSpan(target.startMs, target.endMs)}（口型段 #${target.segmentIndex}）本机按 mouthRoi 解码真帧检测到嘴部区域异常色块/花屏损坏。`,
+          evidence: `decoded_mouth_roi_corrupted:seg=${target.segmentIndex},voicedMs=${target.voicedTimeMs ?? -1}`,
+          suggestedAction: "抽帧复查该段嘴部画质并局部修复或回退至可用版本。",
+        });
+        continue;
+      }
+
+      let voicedVsSilentMad: number | null = null;
+      let sameShotSilent = false;
+      if (vSample && sSample && target.voicedTimeMs !== null && target.silentTimeMs !== null) {
+        voicedVsSilentMad = Number(grayFrameMad(vSample.mouthGray, sSample.mouthGray).toFixed(2));
+        sameShotSilent = isSameShot(target.voicedTimeMs, target.silentTimeMs);
+      }
+      let voicedDynamicMad: number | null = null;
+      let sameShotDynamic = false;
+      if (vSample && altSample && target.voicedTimeMs !== null && altMs !== null) {
+        voicedDynamicMad = Number(grayFrameMad(vSample.mouthGray, altSample.mouthGray).toFixed(2));
+        sameShotDynamic = isSameShot(target.voicedTimeMs, altMs);
+      }
+      target.localMouthVoicedVsSilentMad = voicedVsSilentMad;
+      target.localMouthVoicedDynamicMad = voicedDynamicMad;
+
+      const voicedAudioRms = target.localVoicedAudioRms ?? 0;
+      const hasMouthTexture = Boolean(vSample && (hasRealTexture || vSample.mouthLumaStd >= 4));
+      const staticAcrossVoiced = sameShotDynamic && voicedDynamicMad !== null && voicedDynamicMad < 0.8;
+      const staticAcrossPause = !sameShotSilent || (voicedVsSilentMad !== null && voicedVsSilentMad < 0.8);
+      if (
+        hasMouthTexture
+        && voicedAudioRms >= 0.025
+        && staticAcrossVoiced
+        && staticAcrossPause
+        && (sameShotDynamic || sameShotSilent)
+      ) {
+        hasLocalMouthDefect = true;
+        pushDefect({
+          code: "lip_sync_risk",
+          severity: "blocking",
+          confidence: "high",
+          fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+          startMs: target.startMs,
+          endMs: target.endMs,
+          message: `${formatSpan(target.startMs, target.endMs)}（口型段 #${target.segmentIndex}）音轨持续发声（RMS=${voicedAudioRms.toFixed(3)}），但本机按 mouthRoi 解码真帧显示嘴部区域在发声与相邻停顿帧间几乎静止（mouthMad=${voicedVsSilentMad ?? voicedDynamicMad ?? 0}），存在未真实对口型或静态嘴部风险。`,
+          evidence: `decoded_mouth_static_during_speech:seg=${target.segmentIndex},voicedMs=${target.voicedTimeMs ?? -1},silentMs=${target.silentTimeMs ?? -1},voicedVsSilentMad=${voicedVsSilentMad ?? "na"},voicedDynamicMad=${voicedDynamicMad ?? "na"}`,
+          suggestedAction: "不要轻信元数据自称 applied；核查该段 mouthRoi 嘴部真帧并如实披露未形成有效口型同步的时段。",
+        });
+      }
+    }
+
+    const anyBlockedByFrameWindow = targets.some(t => t.blockedByFrameWindow);
+    const anyTargetMissingMouthRoi = hasMouthRoiMissingDefect || targets.some(t => !t.mouthRoi || t.mouthRoiMissing);
+    const hasAnyLipDefect = hasReceiptMissingDefect
+      || hasFallbackDefect
+      || hasCoverageDefect
+      || anyTargetMissingMouthRoi
+      || hasLocalMouthDefect;
+
+    let auditStatus: DeliveryQcLipSyncAudit["status"];
+    let canVerifyWithFrames = false;
+    let disclosureNote = "";
+
+    if (hasReceiptMissingDefect) {
+      auditStatus = "missing_or_unenabled";
+      disclosureNote = "已明确委托真口型，但缺少有效口型执行回执或管线未启用，不得标记口型已验证。";
+    } else if (hasFallbackDefect) {
+      auditStatus = "fallback_or_partial";
+      const spans = fallbackRanges.slice(0, 4).map(r => formatSpan(r.startMs, r.endMs)).join("、");
+      disclosureNote = `口型分段在 ${spans} 发生回退或跳过，须如实披露时段，不得标记口型已验证。`;
+    } else if (hasCoverageDefect) {
+      auditStatus = "coverage_gap";
+      const spans = uncoveredRanges.slice(0, 4).map(r => formatSpan(r.startMs, r.endMs)).join("、");
+      disclosureNote = `发声时段 ${spans} 缺少有效口型分段覆盖，须如实披露，不得标记口型已验证。`;
+    } else if (anyTargetMissingMouthRoi) {
+      auditStatus = "mouth_roi_missing";
+      const missingSpans = targets.filter(t => !t.mouthRoi || t.mouthRoiMissing).map(t => formatSpan(t.startMs, t.endMs)).join("、");
+      disclosureNote = `口型分段${missingSpans ? `（${missingSpans}）` : ""}缺少合法实际像素区域 mouthRoi，未定位到嘴部真帧证据，严禁假装看过嘴部或标为已验证。`;
+    } else if (hasLocalMouthDefect) {
+      auditStatus = "local_mouth_defect";
+      disclosureNote = "本机按 mouthRoi 解码嘴部真帧或回执指标检测到静态嘴部/损坏/接缝异常，未解决前不得标记已验证。";
+    } else if (!input.constraints.visualFramesAllowed || input.constraints.outboundRestricted) {
+      auditStatus = "local_only_no_visual_auth";
+      disclosureNote = input.constraints.outboundRestricted
+        ? `已核本机口型回执（${appliedSegments.length}/${receiptSegments.length} 段 applied）与 mouthRoi 解码嘴部动态；因用户禁外发未送审视频帧，未做视觉确认亦未做音素认证。`
+        : `已核本机口型回执（${appliedSegments.length}/${receiptSegments.length} 段 applied）与 mouthRoi 解码嘴部动态；因未获外发看帧授权未送审嘴部真帧，未做视觉确认亦未做音素认证。`;
+    } else if (anyBlockedByFrameWindow) {
+      auditStatus = "blocked_by_frame_window";
+      const blockedSpans = targets.filter(t => t.blockedByFrameWindow).map(t => formatSpan(t.startMs, t.endMs)).join("、");
+      disclosureNote = `口型代表时段（${blockedSpans}）落在用户允许看帧时码范围之外，已严守禁外发时窗不越界抽帧，不得宣称该段视觉已核验。`;
+    } else {
+      auditStatus = "ready_for_visual_review";
+      canVerifyWithFrames = targets.length > 0 && !hasAnyLipDefect;
+      disclosureNote = `本机已核口型回执（${appliedSegments.length}/${receiptSegments.length} 段 applied）及 mouthRoi 嘴部解码动态，仍须经授权抽取各段发声与相邻停顿嘴部真帧复核（绝不承诺音素认证）。`;
+      const firstTarget = targets[0];
+      const lastTarget = targets[targets.length - 1];
+      pushDefect({
+        code: "lip_sync_visual_review",
+        severity: "warning",
+        confidence: "low",
+        fixability: "visual_review_needed",
+        startMs: firstTarget?.startMs ?? 0,
+        endMs: lastTarget?.endMs ?? durationMs,
+        respectUserLocks: false,
+        message: `已获画面核查授权且存在实际口型回执与 mouthRoi（${appliedSegments.length} 段 applied），须抽取各代表段发声与相邻停顿嘴部真帧复核后再决定交付结论（不承诺音素认证）。`,
+        evidence: `authorized_lip_sync_visual_review:segments=${targets.map(t => t.segmentIndex).join(",")}`,
+        suggestedAction: "调用 read_artifact(frameTimesMs=...) 查看建议的发声/停顿相邻真帧与 mouthRoi 嘴部特写，核对嘴部开合与接缝自然度；勿仅凭元数据宣称通过。",
+      });
+    }
+
+    lipSyncAudit = {
+      active: true,
+      explicitlyRequested: Boolean(input.constraints.explicitLipSyncRequested),
+      receiptPresent,
+      receiptAuthorized,
+      status: auditStatus,
+      canVerifyWithFrames,
+      totalSegments: receiptSegments.length,
+      appliedSegments: appliedSegments.length,
+      fallbackRanges,
+      uncoveredRanges,
+      targets,
+      disclosureNote,
+    };
+  }
+
+  // —— 9) 人物/视觉语义（错人）与未核项诚实披露 ——
+  if (input.constraints.explicitVisualReviewRequested) {
+    if (input.constraints.visualFramesAllowed && !input.constraints.outboundRestricted) {
+      const inspectWindow = input.timelineSegments?.[0];
+      pushDefect({
+        code: "subject_identity_review",
+        severity: "warning",
+        confidence: "low",
+        fixability: "visual_review_needed",
+        startMs: inspectWindow?.timelineStartMs ?? 0,
+        endMs: inspectWindow?.timelineEndMs ?? Math.min(durationMs, 3000),
+        respectUserLocks: false,
+        message: input.hasReferenceVisuals
+          ? "已获画面核查授权，需由模型抽取关键镜头与参考图帧核对人物是否错人及画面语义。"
+          : "已获画面核查授权，需由模型抽取关键镜头帧复核画面内容与主体一致性。",
+        evidence: "authorized_visual_identity_review_required",
+        suggestedAction: "调用 read_artifact(frameTimesMs=...) 查看疑点及各镜代表帧，确认无错人或仅对错镜执行 edit_video(patch)。",
+      });
+    } else {
+      unverifiedChecks.push({
+        item: "subject_identity",
+        reason: input.constraints.outboundRestricted
+          ? "用户已禁止向模型外发画面（仅本地处理），未由模型视觉核对错人/主体外观。"
+          : "未获得画面外发看帧授权，未由模型视觉核对错人/主体外观。",
+      });
+    }
+  } else if (!input.constraints.visualFramesAllowed) {
+    unverifiedChecks.push({
+      item: "subject_identity",
+      reason: input.constraints.outboundRestricted
+        ? "用户限制仅本地处理，未向模型外发视频帧，未视觉核对错人或画面语义。"
+        : "未获画面外发看帧授权，未视觉核对错人或画面语义。",
+    });
+  }
+
+  unverifiedChecks.push({
+    item: "audio_phoneme_audit",
+    reason: "模型未直接听审音频波形，未核听多音字、逐音素对齐精度、口播停顿语感或背景音乐审美（不承诺音素认证）。",
+  });
+  unverifiedChecks.push({
+    item: "lip_sync_visual",
+    reason: lipSyncAudit
+      ? lipSyncAudit.disclosureNote
+      : input.constraints.visualFramesAllowed
+        ? "本机仅完成音画时长与声画活跃度信号检测，尚未经模型视觉抽帧认证唇音同步。"
+        : "未获外发看帧授权且未听音，仅完成本机音画时长与活跃度信号核对，未认证唇音同步。",
+  });
+  if (input.subtitles?.mode === "burn_in" && !input.constraints.visualFramesAllowed) {
+    unverifiedChecks.push({
+      item: "subtitle_visual_ocr",
+      reason: "硬字幕已校验轨数据与布局安全区，因未获看帧授权未做画面逐帧视觉 OCR 核对。",
+    });
+  }
+
+  // 计算建议抽帧时码（最多 MAX_QC_INSPECT_FRAMES 帧）：
+  // 1) 受原委托允许时码/区间严格优先约束（若有受限点/区间，仅落入受限范围内）；
+  // 2) 若启用真口型核查，优先按可用词界和发声时段放入各代表段的发声 + 相邻停顿少量代表时点（不重复全片）；
+  // 3) 再覆盖阻断/重要疑点中点（跳过泛化待核项 subject_identity_review / lip_sync_visual_review）；
+  // 4) 剩余配额按首、尾、中及全片镜头均匀采样分布，绝不只取前 6 镜而遗漏后半段和片尾。
+  const suggested: number[] = [];
+  const pushSuggested = (rawMs: number) => {
+    if (suggested.length >= MAX_QC_INSPECT_FRAMES) return;
+    const t = clampTime(rawMs);
+    if (!inAllowedLimit(t)) return;
+    if (!suggested.includes(t)) suggested.push(t);
+  };
+
+  if (hasPointLimit && !hasRangeLimit) {
+    for (const pt of input.constraints.allowedFrameTimesMs) pushSuggested(pt);
+  } else {
+    // (a0) 真实口型代表时点：每代表段成对加入发声时点 + 相邻停顿时点
+    if (lipSyncAudit?.active && lipSyncAudit.targets.length > 0) {
+      for (const target of lipSyncAudit.targets) {
+        if (target.voicedTimeMs !== null) pushSuggested(target.voicedTimeMs);
+        if (target.silentTimeMs !== null) pushSuggested(target.silentTimeMs);
+      }
+    }
+
+    // (a) 重要客观疑点中点（阻断优先，再告警）
+    const realDefects = defects
+      .filter(d => d.code !== "subject_identity_review" && d.code !== "lip_sync_visual_review")
+      .sort((a, b) => (a.severity === b.severity ? a.startMs - b.startMs : a.severity === "blocking" ? -1 : 1));
+    for (const d of realDefects) {
+      pushSuggested((d.startMs + d.endMs) / 2);
+    }
+
+    // (b) 镜头覆盖：先首、尾、中，再按全片镜头均匀步长覆盖后段，不局限前 6 镜
+    const segs = input.timelineSegments ?? [];
+    if (segs.length > 0) {
+      const segMid = (idx: number) => (segs[idx]!.timelineStartMs + segs[idx]!.timelineEndMs) / 2;
+      const orderedIndices: number[] = [];
+      const addIdx = (idx: number) => {
+        if (idx >= 0 && idx < segs.length && !orderedIndices.includes(idx)) orderedIndices.push(idx);
+      };
+      addIdx(0);
+      addIdx(segs.length - 1);
+      addIdx(Math.floor(segs.length / 2));
+      const remainingSlots = Math.max(0, MAX_QC_INSPECT_FRAMES - suggested.length);
+      if (remainingSlots > 0 && segs.length > 3) {
+        const steps = Math.min(segs.length - 1, Math.max(remainingSlots + 2, 4));
+        for (let k = 1; k < steps; k++) {
+          addIdx(Math.round((k * (segs.length - 1)) / steps));
+        }
+      }
+      for (const idx of orderedIndices) pushSuggested(segMid(idx));
+    } else if (hasRangeLimit) {
+      for (const r of input.constraints.allowedFrameRangesMs) {
+        const lo = Math.max(0, r.startMs);
+        const hi = Math.min(durationMs, r.endMs);
+        if (hi <= lo) continue;
+        pushSuggested(lo + Math.min(200, (hi - lo) * 0.15));
+        pushSuggested((lo + hi) / 2);
+        pushSuggested(hi - Math.min(200, (hi - lo) * 0.15));
+      }
+    } else if (durationMs > 0) {
+      pushSuggested(Math.min(500, durationMs * 0.1));
+      if (durationMs > 1500) pushSuggested(durationMs * 0.5);
+      if (durationMs > 2500) pushSuggested(durationMs - Math.min(500, durationMs * 0.1));
+    }
+  }
+  const suggestedInspectTimesMs = suggested.sort((a, b) => a - b).slice(0, MAX_QC_INSPECT_FRAMES);
+
+  const actionableDefects = defects.filter(
+    d => d.fixability === "free_patch" || d.fixability === "visual_review_needed",
+  );
+  const blockedDefects = defects.filter(
+    d => d.fixability === "blocked_by_user_constraint" || d.fixability === "requires_user_confirmation",
+  );
+  const defectSignature = computeDeliveryQcDefectSignature(defects);
+
+  const canClaimFullyVerified = actionableDefects.length === 0
+    && blockedDefects.length === 0
+    && unverifiedChecks.length === 0;
+
+  const summaryParts: string[] = [];
+  if (actionableDefects.length > 0) {
+    summaryParts.push(`发现 ${actionableDefects.length} 项待核查/可局改疑点：${actionableDefects.slice(0, 3).map(d => d.message).join("；")}`);
+  } else {
+    summaryParts.push("本机解码回看未检出可自动修复的阻断或剪辑缺陷。");
+  }
+  if (blockedDefects.length > 0) {
+    summaryParts.push(`另有 ${blockedDefects.length} 项受用户锁点/已认可轨限制未自动改动。`);
+  }
+  if (unverifiedChecks.length > 0) {
+    summaryParts.push(`未核项目：${unverifiedChecks.map(u => u.item).join("、")}。`);
+  }
+
+  return {
+    version: 1,
+    checkedAt,
+    runId: input.runId,
+    durationMs,
+    defects,
+    actionableDefects,
+    blockedDefects,
+    defectSignature,
+    unverifiedChecks,
+    verificationBoundary: {
+      decodedLocally: true,
+      framesSentToModel: false,
+      inspectedFrameTimesMs: [],
+      audioAuditedByModel: false,
+      lipSyncCertified: false,
+      canClaimFullyVerified,
+      note: lipSyncAudit?.active
+        ? (input.constraints.visualFramesAllowed
+            ? "已完成本机真实解码与口型回执核查；须经有权抽取代表发声/停顿嘴部真帧复查后方可给出帧核验结论，且绝不承诺音素认证。"
+            : "已完成本机真实解码与口型回执核查（未外发视频帧、未听审音频），必须如实披露未核视觉项与未做音素认证。")
+        : input.constraints.visualFramesAllowed
+          ? "已完成本机真实解码核查；若需视觉/错人核对，须先经有权抽帧复查后再给出结论。"
+          : "已完成本机真实解码核查（未外发视频帧、未听审音频），仅能按本机已核证据结论，必须披露未核项目。",
+    },
+    suggestedInspectTimesMs,
+    ...(lipSyncAudit ? { lipSyncAudit } : {}),
+    summary: summaryParts.join(""),
+  };
+}
+
+/** 从 render OperationSpec（mixed_concat / timed_narrated_concat 等）提取结构化镜头时间线供解码 QC 定位段号与锁点。 */
+export function extractTimelineSegmentsFromRenderOp(
+  db: AgentDatabase,
+  op: OperationSpec,
+): {
+  segments: DeliveryQcTimelineSegment[];
+  subtitles?: {
+    mode: "soft" | "burn_in";
+    cues: SubtitleCue[];
+    words?: DeliveryQcSpeechWord[];
+    approvedOrManual: boolean;
+  };
+  dataCards?: TimedDataCard[];
+  music?: {
+    gain: number;
+    windows?: Array<{ startMs: number; durationMs: number }>;
+    duckingDb?: number;
+  };
+  narration?: {
+    timelineStartMs: number;
+    gain: number;
+    durationMs?: number;
+  };
+  speechWords?: DeliveryQcSpeechWord[];
+  expectedTexts: DeliveryQcExpectedTextSource[];
+} {
+  if (op.kind !== "render") return { segments: [], expectedTexts: [] };
+
+  const slotDigest = new Map<number, string>();
+  const slotHasAudio = new Map<number, boolean>();
+  const slotDurationMs = new Map<number, number>();
+  const slotDubBoundaries = new Map<number, Array<{ text?: string; offsetMs: number; durationMs: number }>>();
+  const expectedTexts: DeliveryQcExpectedTextSource[] = [];
+
+  for (const [slot, inp] of op.inputs.entries()) {
+    if (inp.kind === "blob") {
+      const row = stmt(db, "SELECT digest, mime_type FROM production_blobs WHERE id = ?").get(inp.blobId) as {
+        digest: string;
+        mime_type: string;
+      } | undefined;
+      if (row) slotDigest.set(slot, row.digest);
+    } else if (inp.kind === "artifact_revision") {
+      const row = stmt(db, "SELECT content_json FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
+        .get(inp.artifactId, inp.revisionId) as { content_json: string } | undefined;
+      if (row) {
+        const content = JSON.parse(row.content_json) as {
+          format?: string;
+          blobId?: string;
+          hasAudio?: boolean;
+          durationMs?: number | null;
+          dub?: {
+            text?: string;
+            boundaries?: Array<{ text?: string; offsetMs?: number; durationMs?: number }>;
+          };
+        };
+        if (content.format === "media" && content.blobId) {
+          const blob = stmt(db, "SELECT digest FROM production_blobs WHERE id = ?").get(content.blobId) as { digest: string } | undefined;
+          if (blob) slotDigest.set(slot, blob.digest);
+          if (typeof content.hasAudio === "boolean") slotHasAudio.set(slot, content.hasAudio);
+          if (typeof content.durationMs === "number" && Number.isFinite(content.durationMs) && content.durationMs > 0) {
+            slotDurationMs.set(slot, content.durationMs);
+          }
+          if (content.dub?.text && content.dub.text.trim()) {
+            expectedTexts.push({ kind: "dub_text", text: content.dub.text });
+          }
+          if (Array.isArray(content.dub?.boundaries)) {
+            const validBoundaries = content.dub.boundaries
+              .filter(b =>
+                b
+                && typeof b.offsetMs === "number"
+                && Number.isFinite(b.offsetMs)
+                && typeof b.durationMs === "number"
+                && Number.isFinite(b.durationMs)
+                && b.durationMs > 0,
+              )
+              .map(b => ({
+                offsetMs: b.offsetMs!,
+                durationMs: b.durationMs!,
+                ...(typeof b.text === "string" ? { text: b.text } : {}),
+              }));
+            if (validBoundaries.length > 0) slotDubBoundaries.set(slot, validBoundaries);
+          }
+        }
+      }
+    }
+  }
+
+  const readSubtitles = (
+    sub: { mode: "soft" | "burn_in"; track: { artifactId: string; revisionId: string } } | undefined,
+  ) => {
+    if (!sub) return undefined;
+    const revRow = stmt(db, `
+      SELECT r.content_json, r.request_id, r.base_revision_id,
+        EXISTS(
+          SELECT 1 FROM work_review_confirmations wrc
+          WHERE wrc.action IN ('approve','approve_and_continue')
+            AND json_extract(wrc.subject_json, '$.kind') = 'artifact_revision'
+            AND json_extract(wrc.subject_json, '$.artifactId') = r.artifact_id
+            AND json_extract(wrc.subject_json, '$.revisionId') = r.id
+        ) AS approved
+      FROM artifact_revisions r
+      WHERE r.artifact_id = ? AND r.id = ?
+    `).get(sub.track.artifactId, sub.track.revisionId) as {
+      content_json: string;
+      request_id: string | null;
+      base_revision_id: string | null;
+      approved: number;
+    } | undefined;
+    if (!revRow) return undefined;
+    const track = JSON.parse(revRow.content_json) as Partial<SubtitleTrack>;
+    if (track.format !== "subtitles" || !Array.isArray(track.cues)) return undefined;
+    const manualEdit = revRow.base_revision_id !== null && revRow.request_id === null;
+    const words: DeliveryQcSpeechWord[] | undefined = Array.isArray(track.words)
+      ? track.words
+          .filter(w =>
+            w
+            && typeof w.offsetMs === "number"
+            && Number.isFinite(w.offsetMs)
+            && typeof w.durationMs === "number"
+            && Number.isFinite(w.durationMs)
+            && w.durationMs > 0,
+          )
+          .map(w => ({
+            startMs: w.offsetMs,
+            endMs: w.offsetMs + w.durationMs,
+            ...(typeof w.text === "string" ? { text: w.text } : {}),
+          }))
+      : undefined;
+    return {
+      mode: sub.mode,
+      cues: track.cues,
+      ...(words?.length ? { words } : {}),
+      approvedOrManual: Boolean(revRow.approved) || manualEdit,
+    };
+  };
+
+  const toShiftedWords = (slot: number | undefined, timelineStartMs: number): DeliveryQcSpeechWord[] => {
+    if (slot === undefined) return [];
+    const bounds = slotDubBoundaries.get(slot);
+    if (!bounds?.length) return [];
+    return bounds.map(b => ({
+      startMs: Math.max(0, Math.round(timelineStartMs + b.offsetMs)),
+      endMs: Math.max(0, Math.round(timelineStartMs + b.offsetMs + b.durationMs)),
+      ...(b.text !== undefined ? { text: b.text } : {}),
+    }));
+  };
+
+  if (op.parameters.assembly === "mixed_concat") {
+    const params = op.parameters;
+    const segments: DeliveryQcTimelineSegment[] = [];
+    let cursorMs = 0;
+    for (let i = 0; i < params.segments.length; i++) {
+      const seg = params.segments[i]!;
+      if (seg.durationMs <= 0) continue;
+      const effectiveSlot = seg.kind === "video" && seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
+      const effectiveStart = seg.kind === "video" && seg.pictureSource ? seg.pictureSource.startMs : (seg.kind === "video" ? seg.startMs : 0);
+      segments.push({
+        shotIndex: segments.length + 1,
+        segmentId: params.segmentIds?.[i] ?? `seg-${i + 1}`,
+        kind: seg.kind,
+        timelineStartMs: cursorMs,
+        timelineEndMs: cursorMs + seg.durationMs,
+        durationMs: seg.durationMs,
+        inputSlot: effectiveSlot,
+        sourceStartMs: effectiveStart,
+        ...(slotDigest.get(effectiveSlot) ? { sourceBlobDigest: slotDigest.get(effectiveSlot)! } : {}),
+        originalGain: seg.kind === "video" ? (seg.originalGain ?? 1) : 0,
+        ...(slotHasAudio.has(seg.inputSlot) ? { sourceHasAudio: slotHasAudio.get(seg.inputSlot)! } : {}),
+      });
+      cursorMs += seg.durationMs;
+    }
+    const subtitles = readSubtitles(params.subtitles);
+    const music = params.music
+      ? {
+          gain: params.music.gain,
+          ...(params.music.windows ? { windows: params.music.windows.map(w => ({ startMs: w.timelineStartMs, durationMs: w.durationMs })) } : {}),
+          ...(params.audioMix?.duckDepthDb !== undefined ? { duckingDb: params.audioMix.duckDepthDb } : {}),
+        }
+      : undefined;
+    const narrationStartMs = params.narration?.timelineStartMs ?? 0;
+    const narrationDur = params.narration ? slotDurationMs.get(params.narration.inputSlot) : undefined;
+    const narration = params.narration
+      ? {
+          timelineStartMs: narrationStartMs,
+          gain: params.narration.gain,
+          ...(narrationDur !== undefined ? { durationMs: narrationDur } : {}),
+        }
+      : undefined;
+    const dubWords = params.narration ? toShiftedWords(params.narration.inputSlot, narrationStartMs) : [];
+    const speechWords = dubWords.length > 0 ? dubWords : (subtitles?.words ?? []);
+    return {
+      segments,
+      ...(subtitles ? { subtitles } : {}),
+      ...(params.dataCards?.length ? { dataCards: params.dataCards } : {}),
+      ...(music ? { music } : {}),
+      ...(narration ? { narration } : {}),
+      ...(speechWords.length > 0 ? { speechWords } : {}),
+      expectedTexts,
+    };
+  }
+
+  if (op.parameters.assembly === "timed_narrated_concat") {
+    const params = op.parameters;
+    const segments: DeliveryQcTimelineSegment[] = [];
+    let cursorMs = 0;
+    for (let i = 0; i < params.segments.length; i++) {
+      const seg = params.segments[i]!;
+      if (seg.durationMs <= 0) continue;
+      segments.push({
+        shotIndex: segments.length + 1,
+        segmentId: `seg-${i + 1}`,
+        kind: seg.kind,
+        timelineStartMs: cursorMs,
+        timelineEndMs: cursorMs + seg.durationMs,
+        durationMs: seg.durationMs,
+        inputSlot: seg.inputSlot,
+        sourceStartMs: seg.kind === "video" ? seg.startMs : 0,
+        ...(slotDigest.get(seg.inputSlot) ? { sourceBlobDigest: slotDigest.get(seg.inputSlot)! } : {}),
+        originalGain: 0,
+      });
+      cursorMs += seg.durationMs;
+    }
+    const subtitles = readSubtitles(params.subtitles);
+    const narrationDur = slotDurationMs.get(params.narrationInputSlot);
+    const dubWords = toShiftedWords(params.narrationInputSlot, 0);
+    const speechWords = dubWords.length > 0 ? dubWords : (subtitles?.words ?? []);
+    return {
+      segments,
+      ...(subtitles ? { subtitles } : {}),
+      narration: {
+        timelineStartMs: 0,
+        gain: 1,
+        ...(narrationDur !== undefined ? { durationMs: narrationDur } : {}),
+      },
+      ...(speechWords.length > 0 ? { speechWords } : {}),
+      expectedTexts,
+    };
+  }
+
+  const firstDubSlot = [...slotDubBoundaries.keys()][0];
+  const fallbackWords = firstDubSlot !== undefined ? toShiftedWords(firstDubSlot, 0) : [];
+  return {
+    segments: [],
+    ...(fallbackWords.length > 0 ? { speechWords: fallbackWords } : {}),
+    expectedTexts,
+  };
+}
+
+/** 对交付前 QC 回合发起的 edit_video(patch) 做原声保护、手工锁点、目标版本与同因重复补丁强校验。 */
+export function validateQcPatchRequest(params: {
+  patchInput: Record<string, unknown>;
+  currentRunId: string;
+  currentRevisionId: string | null;
+  constraints: DeliveryQcConstraints;
+  timelineSegments: readonly DeliveryQcTimelineSegment[];
+  attemptedPatchFingerprints: readonly string[];
+  subtitlesApprovedOrManual?: boolean;
+}): { ok: true; patchFingerprint: string } | { ok: false; code: "AUTHORIZATION_REQUIRED" | "TARGET_SCOPE_MISMATCH" | "INVALID_INPUT"; message: string } {
+  const { patchInput, currentRunId, currentRevisionId, constraints, timelineSegments, attemptedPatchFingerprints } = params;
+  if (constraints.watchOnly || constraints.confirmFirst) {
+    return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "用户要求只看/先确认方案，交付前 QC 禁止自动执行局部修改。" };
+  }
+  const runId = typeof patchInput.runId === "string" ? patchInput.runId : undefined;
+  const baseRevisionId = typeof patchInput.baseRevisionId === "string" ? patchInput.baseRevisionId : undefined;
+  const sourceVideo = patchInput.sourceVideo as { artifactId?: string; revisionId?: string } | undefined;
+
+  if (runId !== undefined) {
+    if (runId !== currentRunId) {
+      return { ok: false, code: "TARGET_SCOPE_MISMATCH", message: "交付前 QC 局改只能基于当前待复校成片运行，不能修改其他无关运行。" };
+    }
+    if (currentRevisionId && baseRevisionId && baseRevisionId !== currentRevisionId) {
+      return { ok: false, code: "TARGET_SCOPE_MISMATCH", message: "交付前 QC 局改必须基于当前待复校修订版本续版，不能改写其他修订。" };
+    }
+  } else if (sourceVideo?.revisionId) {
+    if (currentRevisionId && sourceVideo.revisionId !== currentRevisionId) {
+      return { ok: false, code: "TARGET_SCOPE_MISMATCH", message: "交付前 QC 独立视频局改仅允许作用于当前待复校成片，禁止改写其他素材。" };
+    }
+  } else {
+    return { ok: false, code: "INVALID_INPUT", message: "交付前 QC 局改必须明确指向当前待复校成片。" };
+  }
+
+  // 保原声校验
+  if (constraints.preserveOriginalAudio) {
+    if (typeof patchInput.originalGain === "number" && patchInput.originalGain <= 0) {
+      return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "用户明确要求保留原声，交付前 QC 局改禁止将原声增益设为 0。" };
+    }
+    const segGains = Array.isArray(patchInput.segmentGains) ? patchInput.segmentGains as Array<{ originalGain?: number }> : [];
+    if (segGains.some(g => typeof g.originalGain === "number" && g.originalGain <= 0)) {
+      return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "用户明确要求保留原声，交付前 QC 局改禁止静音任何原声片段。" };
+    }
+  }
+
+  // 已认可/手改字幕保护
+  if (params.subtitlesApprovedOrManual && patchInput.subtitles !== undefined) {
+    return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "当前字幕轨已经用户认可或手改，交付前 QC 禁止自动覆盖字幕配置。" };
+  }
+
+  // 手工锁点校验：禁止对锁定镜或锁定时段做换画、变换或贴片覆盖。
+  const checkSegmentLock = (segId?: string, startMs?: number, endMs?: number): string | null => {
+    const seg = segId
+      ? timelineSegments.find(s => s.segmentId === segId)
+      : (startMs !== undefined && endMs !== undefined ? locateSegment(timelineSegments, startMs, endMs) : undefined);
+    const s = startMs ?? seg?.timelineStartMs ?? 0;
+    const e = endMs ?? seg?.timelineEndMs ?? s;
+    return isLockedByUserConstraint(constraints, s, e, seg);
+  };
+
+  const picReps = Array.isArray(patchInput.pictureReplacements)
+    ? patchInput.pictureReplacements as Array<{ segmentId?: string; startMs?: number; endMs?: number }>
+    : [];
+  for (const rep of picReps) {
+    const locked = checkSegmentLock(rep.segmentId, rep.startMs, rep.endMs);
+    if (locked) {
+      return { ok: false, code: "AUTHORIZATION_REQUIRED", message: `交付前 QC 局改命中用户锁点：${locked}` };
+    }
+  }
+  const transforms = Array.isArray(patchInput.segmentTransforms)
+    ? patchInput.segmentTransforms as Array<{ segmentId?: string }>
+    : [];
+  for (const tr of transforms) {
+    const locked = checkSegmentLock(tr.segmentId);
+    if (locked) {
+      return { ok: false, code: "AUTHORIZATION_REQUIRED", message: `交付前 QC 画面变换命中用户锁点：${locked}` };
+    }
+  }
+  const visualPatches = Array.isArray(patchInput.visualPatches)
+    ? patchInput.visualPatches as Array<{ startMs?: number; endMs?: number }>
+    : [];
+  for (const vp of visualPatches) {
+    if (typeof vp.startMs === "number" && typeof vp.endMs === "number") {
+      const locked = checkSegmentLock(undefined, vp.startMs, vp.endMs);
+      if (locked) {
+        return { ok: false, code: "AUTHORIZATION_REQUIRED", message: `交付前 QC 视觉贴片命中用户锁点：${locked}` };
+      }
+    }
+  }
+
+  // 计算实质改动指纹（排除 runId / baseRevisionId），拦截重复提交同一无进展局改。
+  const { runId: _r, baseRevisionId: _b, ...substantivePatch } = patchInput;
+  const patchFingerprint = digestOf(substantivePatch);
+  if (attemptedPatchFingerprints.includes(patchFingerprint)) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "该局部修改方案此前已尝试且未消除同因缺陷，已停止重复提交；请更换修复方式或如实向用户汇报保留版本与剩余疑点。",
+    };
+  }
+
+  return { ok: true, patchFingerprint };
+}
+
+export interface DeliveryQcFrameVerificationResult {
+  verified: boolean;
+  reason?:
+    | "missing_frame_receipt"
+    | "missing_qc_report"
+    | "outbound_or_visual_not_allowed"
+    | "unresolved_defects"
+    | "unresolved_blocked_defects"
+    | "lip_sync_audit_missing"
+    | "lip_sync_not_verifiable"
+    | "lip_sync_frame_coverage_incomplete"
+    | "patched_defect_frame_coverage_incomplete"
+    | "frame_out_of_video_bounds";
+  detail?: string;
+  missingSegments?: number[];
+  missingRanges?: TimeRangeMs[];
+}
+
+/**
+ * 严格核验交付前 QC 回合是否具备标注 verified_with_frames 的真实帧与缺陷清零证据：
+ * - 绝不因 inspectedFrameTimesMs.length > 0 就放行（禁止看 1 张无关帧或回退/未启用/未解决缺陷假通过）；
+ * - 禁外发或未授权看帧、存在未解决客观缺陷/受限缺陷一律拒绝；
+ * - 明确委托真口型或存在授权口型回执时，要求口型回执完整生效、无回退/缺覆盖/本机静态嘴部缺陷，且实际抽取帧覆盖每个代表段的发声与相邻停顿窗口。
+ */
+export function evaluateDeliveryQcFrameVerification(params: {
+  report: DeliveryQcReport | null | undefined;
+  currentRunId: string;
+  visualInspectedRunIds: readonly string[] | undefined;
+  inspectedFrameTimesMs: readonly number[] | undefined;
+  constraints: DeliveryQcConstraints;
+  priorPatchedDefectRanges?: readonly TimeRangeMs[];
+}): DeliveryQcFrameVerificationResult {
+  const { report, currentRunId, visualInspectedRunIds, inspectedFrameTimesMs, constraints, priorPatchedDefectRanges } = params;
+  const inspected = (inspectedFrameTimesMs ?? []).filter(t => typeof t === "number" && Number.isFinite(t));
+  const hasFrameReceipt = Boolean(
+    currentRunId
+    && (visualInspectedRunIds ?? []).includes(currentRunId)
+    && inspected.length > 0,
+  );
+  if (!hasFrameReceipt) {
+    return { verified: false, reason: "missing_frame_receipt", detail: "当前修订版本缺少真实抽帧回执。" };
+  }
+  if (constraints.outboundRestricted || !constraints.visualFramesAllowed || constraints.ambiguousVisualTime) {
+    return {
+      verified: false,
+      reason: "outbound_or_visual_not_allowed",
+      detail: "当前约束禁止外发或未授权看帧，不得标为 verified_with_frames。",
+    };
+  }
+  if (!report || report.runId !== currentRunId) {
+    return { verified: false, reason: "missing_qc_report", detail: "缺少当前修订版本的真实解码 QC 报告。" };
+  }
+  if (report.blockedDefects.length > 0) {
+    return {
+      verified: false,
+      reason: "unresolved_blocked_defects",
+      detail: `仍有 ${report.blockedDefects.length} 项受用户锁点/已认可约束未解决的问题。`,
+    };
+  }
+  const unresolvedObjective = report.actionableDefects.filter(
+    d => d.code !== "subject_identity_review" && d.code !== "lip_sync_visual_review",
+  );
+  if (unresolvedObjective.length > 0) {
+    return {
+      verified: false,
+      reason: "unresolved_defects",
+      detail: `仍有 ${unresolvedObjective.length} 项未解决缺陷（${unresolvedObjective.slice(0, 3).map(d => d.code).join("、")}），不得标为已验证。`,
+    };
+  }
+
+  const inBounds = inspected.filter(t => t >= 0 && t <= report.durationMs + 50);
+  if (inBounds.length === 0) {
+    return { verified: false, reason: "frame_out_of_video_bounds", detail: "抽取帧时码均超出当前成片时长范围。" };
+  }
+
+  // 真实授权口型或含口型回执的成片：必须逐段校验回执状态与发声/停顿相邻帧覆盖。
+  const requiresLipSyncGate = Boolean(constraints.explicitLipSyncRequested) || Boolean(report.lipSyncAudit?.active);
+  if (requiresLipSyncGate) {
+    const audit = report.lipSyncAudit;
+    if (!audit || !audit.active) {
+      return {
+        verified: false,
+        reason: "lip_sync_audit_missing",
+        detail: "源委托明确要求真口型，但当前报告缺少实际口型回执与嘴部核验记录。",
+      };
+    }
+    if (!audit.canVerifyWithFrames || audit.targets.length === 0) {
+      return {
+        verified: false,
+        reason: "lip_sync_not_verifiable",
+        detail: audit.disclosureNote || "口型存在回退、未启用、缺覆盖或嘴部解码异常，不得标为已验证。",
+      };
+    }
+    const missingSegments: number[] = [];
+    const missingRanges: TimeRangeMs[] = [];
+    for (const target of audit.targets) {
+      if (!target.mouthRoi || target.mouthRoiMissing) {
+        return {
+          verified: false,
+          reason: "lip_sync_not_verifiable",
+          detail: `口型段 #${target.segmentIndex} 缺少合法嘴部像素区域 mouthRoi，不得冒充已核嘴部。`,
+          missingSegments: [target.segmentIndex],
+          missingRanges: [{ startMs: target.startMs, endMs: target.endMs }],
+        };
+      }
+      if (target.blockedByFrameWindow) {
+        missingSegments.push(target.segmentIndex);
+        missingRanges.push({ startMs: target.startMs, endMs: target.endMs });
+        continue;
+      }
+      const voicedHits = inBounds.filter(t => {
+        if (t < Math.max(0, target.startMs - 150) || t > Math.min(report.durationMs, target.endMs + 150)) {
+          return false;
+        }
+        if (target.voicedWindows.some(w => t >= w.startMs - 200 && t <= w.endMs + 200)) return true;
+        if (target.voicedTimeMs !== null && Math.abs(t - target.voicedTimeMs) <= 350) return true;
+        return target.voicedWindows.length === 0 && target.voicedTimeMs === null;
+      });
+      if (voicedHits.length === 0) {
+        missingSegments.push(target.segmentIndex);
+        missingRanges.push({ startMs: target.startMs, endMs: target.endMs });
+        continue;
+      }
+      if (target.requiresSilentFrame) {
+        const silentHits = inBounds.filter(t =>
+          target.silentWindows.some(w => t >= w.startMs - 200 && t <= w.endMs + 200)
+          || (target.silentTimeMs !== null && Math.abs(t - target.silentTimeMs) <= 350),
+        );
+        // 要求存在相隔至少 100ms 的真实发声帧与停顿帧对，避免边界单帧同时冒充发声与停顿。
+        const hasDistinctPair = voicedHits.some(tv => silentHits.some(ts => Math.abs(ts - tv) >= 100));
+        if (!hasDistinctPair) {
+          missingSegments.push(target.segmentIndex);
+          missingRanges.push({ startMs: target.startMs, endMs: target.endMs });
+        }
+      }
+    }
+    if (missingSegments.length > 0) {
+      return {
+        verified: false,
+        reason: "lip_sync_frame_coverage_incomplete",
+        detail: `已抽取帧未覆盖全部口型代表段的发声及相邻停顿证据（缺失分段：${missingSegments.join("、")}）。`,
+        missingSegments,
+        missingRanges,
+      };
+    }
+    return { verified: true };
+  }
+
+  // 非口型任务：局改后复查至少须覆盖受允许时窗内的前轮缺陷时段，避免仅看完全无关帧就标通过。
+  if (priorPatchedDefectRanges && priorPatchedDefectRanges.length > 0) {
+    const hasPointLimit = constraints.allowedFrameTimesMs.length > 0;
+    const hasRangeLimit = constraints.allowedFrameRangesMs.length > 0;
+    const rangeIsInspectable = (r: TimeRangeMs): boolean => {
+      if (!hasPointLimit && !hasRangeLimit) return true;
+      if (constraints.allowedFrameTimesMs.some(pt => pt >= r.startMs - 500 && pt <= r.endMs + 500)) return true;
+      return constraints.allowedFrameRangesMs.some(ar => ar.startMs <= r.endMs + 500 && r.startMs - 500 <= ar.endMs);
+    };
+    const missingRanges: TimeRangeMs[] = [];
+    for (const r of priorPatchedDefectRanges) {
+      if (!rangeIsInspectable(r)) continue;
+      const covered = inBounds.some(t => t >= r.startMs - 500 && t <= r.endMs + 500);
+      if (!covered) missingRanges.push(r);
+    }
+    if (missingRanges.length > 0) {
+      return {
+        verified: false,
+        reason: "patched_defect_frame_coverage_incomplete",
+        detail: `局改复查抽取帧未覆盖此前修复的问题时段（${missingRanges.map(r => `${(r.startMs / 1000).toFixed(2)}–${(r.endMs / 1000).toFixed(2)}s`).join("、")}）。`,
+        missingRanges,
+      };
+    }
+  }
+
+  return { verified: true };
+}

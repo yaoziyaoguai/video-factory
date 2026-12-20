@@ -42,6 +42,8 @@ COPY --from=build --chown=frame:frame /app/apps/studio/dist apps/studio/dist
 COPY --chown=frame:frame apps/studio/skills apps/studio/skills
 COPY --chown=frame:frame .agents/skills/colab-ltx-video .agents/skills/colab-ltx-video
 COPY --chown=frame:frame scripts/ultra_media_common.py scripts/ultra_config.py scripts/
+COPY --chown=frame:frame scripts/frame-lip-phonetics.py scripts/frame-lip-vision.py scripts/frame-lip-sync.py scripts/
+COPY --chown=frame:frame scripts/frame-lip-models scripts/frame-lip-models
 COPY --chown=frame:frame scripts/rotate-frame-credentials.mjs scripts/rotate-frame-credentials.mjs
 USER frame
 EXPOSE 4317

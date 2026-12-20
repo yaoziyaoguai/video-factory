@@ -42,14 +42,14 @@ import { readRunContinuityDetail } from "./run-continuity.js";
 export type { CutBoundaryConfidence, CutBoundaryDetail, RefinedPatchWindow, ShotBoundaryAnalysis };
 
 const runExec = promisify(execFile);
-const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
-const ALLOWED_AUDIO_MIMES = new Set(["audio/mpeg", "audio/wav"]);
+export const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
+export const ALLOWED_AUDIO_MIMES = new Set(["audio/mpeg", "audio/wav"]);
 const SIGNAL_BOUNDARY_PAD_MS = 1000;
 const AUDIO_BUCKET_MS = 250;
 const AUDIO_BUCKET_SAMPLES = 2000; // 8 kHz × 250 ms
 const AUDIO_BUCKET_BYTES = AUDIO_BUCKET_SAMPLES * 2;
 const REVIEW_FFMPEG_TIMEOUT_MS = 120_000;
-const HARD_FORBID_LOCAL_CHECK_RE =
+export const HARD_FORBID_LOCAL_CHECK_RE =
   /(?:禁止(?:读|看|检查|审片|诊断)|(?:不要|别|请勿|勿)(?:动|检查|审片|诊断)[^。！？!?\n，,；;]{0,8}(?:这个|这条|该)?(?:视频|素材|成片|原片))/u;
 
 export interface ReviewMediaInput {
@@ -154,6 +154,8 @@ export interface ReviewMediaResult {
     wordAnchorsTruncated?: boolean;
   };
   issues: ReviewDiagnosticIssue[];
+  /** 由本机异常信号汇总出的疑点区间，供后续 read_artifact / 选镜疑点加密抽帧直接复用。 */
+  suspectRangesMs?: TimeRangeMs[];
   editableDraft: {
     available: boolean;
     runId: string | null;
@@ -472,7 +474,7 @@ async function scanVisualAndAvRisks(
 const NUMERIC_TOKEN_RE = /(?:[+\-\u2212]|负)\s*\d+(?:\.\d+)?%?|负\s*[零〇一二两三四五六七八九十百千万亿]+|\d+(?:\.\d+)?%?|[零〇一二两三四五六七八九十百千万亿]+/gu;
 const ZH_PLAIN_DIGITS = "零一二三四五六七八九";
 
-function normalizeSpeechChars(text: string): string {
+export function normalizeSpeechChars(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, "");
 }
 
@@ -496,7 +498,7 @@ function extractNumericTokens(text: string): string[] {
   return out;
 }
 
-function charBigramOverlap(needle: string, haystack: string): number {
+export function charBigramOverlap(needle: string, haystack: string): number {
   if (!needle || !haystack) return 0;
   if (haystack.includes(needle)) return 1;
   const nChars = Array.from(needle);
@@ -523,7 +525,7 @@ function truncateChars(text: string, maxChars: number): string {
   return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
 }
 
-function joinSpeechWords(words: readonly SpeechBoundary[]): string {
+export function joinSpeechWords(words: readonly SpeechBoundary[]): string {
   let out = "";
   for (const w of words) {
     const piece = w.text.trim();
@@ -534,7 +536,7 @@ function joinSpeechWords(words: readonly SpeechBoundary[]): string {
   return out;
 }
 
-function intersectRanges(base: TimeRangeMs, allowed: readonly TimeRangeMs[]): TimeRangeMs[] {
+export function intersectRanges(base: TimeRangeMs, allowed: readonly TimeRangeMs[]): TimeRangeMs[] {
   const out: TimeRangeMs[] = [];
   for (const r of allowed) {
     const startMs = Math.max(base.startMs, r.startMs);
@@ -544,11 +546,11 @@ function intersectRanges(base: TimeRangeMs, allowed: readonly TimeRangeMs[]): Ti
   return out;
 }
 
-function overlapsAnyRange(startMs: number, endMs: number, ranges: readonly TimeRangeMs[]): boolean {
+export function overlapsAnyRange(startMs: number, endMs: number, ranges: readonly TimeRangeMs[]): boolean {
   return ranges.some(r => endMs > r.startMs && startMs < r.endMs);
 }
 
-function buildBoundedSpeechSummaries(inScope: readonly SpeechBoundary[]): {
+export function buildBoundedSpeechSummaries(inScope: readonly SpeechBoundary[]): {
   segments: ReviewSpeechSegment[];
   segmentsTruncated: boolean;
   wordAnchors: ReviewWordAnchor[];
@@ -639,7 +641,7 @@ function buildBoundedSpeechSummaries(inScope: readonly SpeechBoundary[]): {
   return { segments, segmentsTruncated, wordAnchors, wordAnchorsTruncated };
 }
 
-function resolveTrustedReferenceText(
+export function resolveTrustedReferenceText(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string },
   workId: string | null,
@@ -684,7 +686,7 @@ function resolveTrustedReferenceText(
   return undefined;
 }
 
-function findExistingAlignedWords(
+export function findExistingAlignedWords(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string },
   effectiveWorkId: string | null,
@@ -997,6 +999,101 @@ function listExistingCandidateAnchors(
   return anchors;
 }
 
+export interface CachedLocalMediaSignals {
+  blackIntervals: SignalInterval[];
+  freezeIntervals: SignalInterval[];
+  silenceIntervals: SignalInterval[];
+  shotSegments: Array<{ startMs: number; endMs: number; midLuma: number }>;
+  repeatedPairs: Array<{ first: TimeRangeMs; second: TimeRangeMs; similarityDiff: number }>;
+  audioOnFrozen: SignalInterval[];
+  silentActiveMotion: SignalInterval[];
+  shotBoundaryAnalysis?: ShotBoundaryAnalysis;
+}
+
+const MAX_SIGNAL_CACHE_ENTRIES = 96;
+const localSignalCache = new Map<string, CachedLocalMediaSignals>();
+
+/**
+ * 按不可变 blobDigest + 区间缓存本机 FFmpeg 信号扫描（黑帧/冻结/静音/重复/切点/声画动作风险），
+ * 让 review_media 与选镜模块复用同一轮实测信号，避免重复解码同一素材版本；绝不缓存未授权转写或鉴权结果。
+ */
+export async function scanLocalMediaSignalsCached(
+  blobDigest: string,
+  file: string,
+  durationMs: number,
+  options: {
+    isVideo: boolean;
+    hasAudio: boolean;
+    scope: TimeRangeMs;
+    isScoped: boolean;
+    frameRate: number | null;
+    forceRefresh?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ signals: CachedLocalMediaSignals; cacheHit: boolean }> {
+  const key = `${blobDigest}:${options.isVideo ? 1 : 0}:${options.hasAudio ? 1 : 0}:${options.scope.startMs}-${options.scope.endMs}:${options.isScoped ? 1 : 0}`;
+  if (!options.forceRefresh) {
+    const hit = localSignalCache.get(key);
+    if (hit) {
+      localSignalCache.delete(key);
+      localSignalCache.set(key, hit);
+      return { signals: structuredClone(hit), cacheHit: true };
+    }
+  }
+  const rawSignals = await scanBlackFreezeSilence(file, durationMs, {
+    isVideo: options.isVideo,
+    hasAudio: options.hasAudio,
+    scope: options.scope,
+    isScoped: options.isScoped,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const blackIntervals = clipIntervals(rawSignals.blackIntervals, options.scope);
+  const freezeIntervals = clipIntervals(rawSignals.freezeIntervals, options.scope);
+  const silenceIntervals = clipIntervals(rawSignals.silenceIntervals, options.scope);
+  const visualScan = options.isVideo
+    ? await scanVisualAndAvRisks(file, options.scope, durationMs, options.hasAudio, freezeIntervals, silenceIntervals, {
+        isScoped: options.isScoped,
+        frameRate: options.frameRate,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+    : { shotSegments: [], repeatedPairs: [], audioOnFrozen: [], silentActiveMotion: [] };
+  const entry: CachedLocalMediaSignals = {
+    blackIntervals,
+    freezeIntervals,
+    silenceIntervals,
+    shotSegments: visualScan.shotSegments,
+    repeatedPairs: visualScan.repeatedPairs,
+    audioOnFrozen: visualScan.audioOnFrozen,
+    silentActiveMotion: visualScan.silentActiveMotion,
+    ...(visualScan.shotBoundaryAnalysis ? { shotBoundaryAnalysis: visualScan.shotBoundaryAnalysis } : {}),
+  };
+  localSignalCache.set(key, entry);
+  while (localSignalCache.size > MAX_SIGNAL_CACHE_ENTRIES) {
+    const oldest = localSignalCache.keys().next().value;
+    if (!oldest) break;
+    localSignalCache.delete(oldest);
+  }
+  return { signals: structuredClone(entry), cacheHit: false };
+}
+
+/** 从本机诊断问题中归并出疑点区间（黑帧/冻结/重复/声画脱节/口播重复或偏差），供关键帧疑点加密采样使用。 */
+export function extractSuspectRangesFromIssues(issues: readonly ReviewDiagnosticIssue[]): TimeRangeMs[] {
+  const raw = issues
+    .filter(issue => issue.kind !== "silence_gap" && issue.kind !== "speech_number_review" && issue.endMs > issue.startMs)
+    .map(issue => ({ startMs: issue.startMs, endMs: issue.endMs }))
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const merged: TimeRangeMs[] = [];
+  for (const item of raw) {
+    const last = merged.at(-1);
+    if (last && item.startMs <= last.endMs + 250) {
+      last.endMs = Math.max(last.endMs, item.endMs);
+    } else {
+      merged.push({ ...item });
+    }
+  }
+  return merged;
+}
+
 /**
  * 执行受控本机审片诊断：
  * - 使用本机 FFmpeg 检测黑帧、静音、画面冻结、重复画面与声画动作脱节风险，并输出带时码问题与备选替换锚点；
@@ -1098,24 +1195,24 @@ export async function runLocalMediaReview(
     : { startMs: 0, endMs: durationMs };
 
   const isScoped = Boolean(input.rangeMs);
-  const rawSignals = await scanBlackFreezeSilence(file, durationMs, {
+  const { signals: scanned } = await scanLocalMediaSignalsCached(blob.digest, file, durationMs, {
     isVideo,
     hasAudio,
     scope: scopeRangeMs,
     isScoped,
+    frameRate: videoFacts ? (videoFacts.nominalFrameRate ?? videoFacts.frameRate) : null,
     ...(options.signal ? { signal: options.signal } : {}),
   });
-  const blackIntervals = clipIntervals(rawSignals.blackIntervals, scopeRangeMs);
-  const freezeIntervals = clipIntervals(rawSignals.freezeIntervals, scopeRangeMs);
-  const silenceIntervals = clipIntervals(rawSignals.silenceIntervals, scopeRangeMs);
-
-  const visualScan = isVideo
-    ? await scanVisualAndAvRisks(file, scopeRangeMs, durationMs, hasAudio, freezeIntervals, silenceIntervals, {
-        isScoped,
-        frameRate: videoFacts ? (videoFacts.nominalFrameRate ?? videoFacts.frameRate) : null,
-        ...(options.signal ? { signal: options.signal } : {}),
-      })
-    : { shotSegments: [], repeatedPairs: [], audioOnFrozen: [], silentActiveMotion: [] };
+  const blackIntervals = scanned.blackIntervals;
+  const freezeIntervals = scanned.freezeIntervals;
+  const silenceIntervals = scanned.silenceIntervals;
+  const visualScan = {
+    shotSegments: scanned.shotSegments,
+    repeatedPairs: scanned.repeatedPairs,
+    audioOnFrozen: scanned.audioOnFrozen,
+    silentActiveMotion: scanned.silentActiveMotion,
+    shotBoundaryAnalysis: scanned.shotBoundaryAnalysis,
+  };
 
   const issues: ReviewDiagnosticIssue[] = [];
 
@@ -1369,6 +1466,7 @@ export async function runLocalMediaReview(
   candidateAnchors.push(...listExistingCandidateAnchors(db, scope, effectiveWorkId, sourceRow.id, readGate.globalOutboundRestricted));
 
   issues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const suspectRangesMs = extractSuspectRangesFromIssues(issues);
 
   // 摘要只汇总计数与时间跨度，绝不夹带未许可转写文本或私密内容。
   const boundarySummary = visualScan.shotBoundaryAnalysis
@@ -1428,6 +1526,7 @@ export async function runLocalMediaReview(
         ...(wordAnchors !== undefined ? { wordAnchors, wordAnchorsTruncated: Boolean(wordAnchorsTruncated) } : {}),
       },
       issues,
+      ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
       editableDraft,
       candidateAnchors,
       summary: `${summaryParts.join("；")}。`,

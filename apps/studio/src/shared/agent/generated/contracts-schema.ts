@@ -8593,7 +8593,7 @@ export const contractsSchema: Record<string, unknown> = {
                 "playDurationMs": {
                   "type": "integer",
                   "minimum": 1,
-                  "maximum": 120000
+                  "maximum": 1200000
                 },
                 "repeat": {
                   "type": "boolean"
@@ -8624,7 +8624,7 @@ export const contractsSchema: Record<string, unknown> = {
                       "offsetMs": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 119999
+                        "maximum": 1199999
                       },
                       "durationMs": {
                         "type": "integer",
@@ -12737,7 +12737,7 @@ export const contractsSchema: Record<string, unknown> = {
         "playDurationMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1200000
         },
         "repeat": {
           "type": "boolean"
@@ -12768,7 +12768,7 @@ export const contractsSchema: Record<string, unknown> = {
               "offsetMs": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 119999
+                "maximum": 1199999
               },
               "durationMs": {
                 "type": "integer",

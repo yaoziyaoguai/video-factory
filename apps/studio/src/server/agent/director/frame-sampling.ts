@@ -1,7 +1,13 @@
 import { AgentError } from "../errors.js";
 import { createAbortError } from "../local-media-scheduler.js";
 import type { VideoFileFacts } from "../media-probe.js";
-import { scanShotBoundaries } from "./cut-boundaries.js";
+import {
+  computeVisualDelta,
+  grayFrameMad,
+  grayMeanLuma,
+  scanShotBoundaries,
+  type DecodedScanFrame,
+} from "./cut-boundaries.js";
 import type { TimeRangeMs } from "./review-intent.js";
 
 // 基于本机真实帧差与精确 PTS 对授权区间进行镜头边界检测与代表帧选点（上限 8 帧）：
@@ -276,5 +282,416 @@ export async function planRangeRepresentativeFrames(
     clampedRanges,
     detectedShotCount: allShots.length,
     comparisonCount: chosen.filter(f => f.role === "comparison_context").length,
+  };
+}
+
+export type ShotSelectionFrameRole = "shot_anchor" | "suspect" | "boundary" | "explicit";
+
+export interface PlannedShotSelectionFrame {
+  timeMs: number;
+  role: ShotSelectionFrameRole;
+  reason: string;
+  shotIndex?: number;
+  luma: number;
+  visualDeltaFromPrev?: number;
+}
+
+export interface EdgeVisualSummary {
+  firstTimeMs: number;
+  firstRgbBase64: string;
+  firstLuma: number;
+  lastTimeMs: number;
+  lastRgbBase64: string;
+  lastLuma: number;
+  internalCutCount: number;
+  maxInternalDelta: number;
+}
+
+export interface ShotSelectionFramePlan {
+  frames: PlannedShotSelectionFrame[];
+  clampedRanges: TimeRangeMs[];
+  detectedShotCount: number;
+  suspectCount: number;
+  deduplicatedCount: number;
+  scannedFrameCount: number;
+  edgeVisuals?: EdgeVisualSummary;
+}
+
+export interface ShotSelectionFrameOptions {
+  authorizedRanges?: readonly TimeRangeMs[];
+  suspectRangesMs?: readonly TimeRangeMs[];
+  suspectTimesMs?: readonly number[];
+  explicitTimesMs?: readonly number[];
+  maxFrames?: number;
+  minSpacingMs?: number;
+  suspectSpacingMs?: number;
+  dedupeDeltaThreshold?: number;
+  dedupeLumaThreshold?: number;
+  signal?: AbortSignal;
+}
+
+const DEFAULT_SHOT_SELECTION_MAX_FRAMES = 6;
+const DEFAULT_SUSPECT_SPACING_MS = 150;
+const DEFAULT_DEDUPE_DELTA_THRESHOLD = 5.5;
+const DEFAULT_DEDUPE_LUMA_THRESHOLD = 4.0;
+
+function nearestDecodedFrame(frames: readonly DecodedScanFrame[], targetMs: number): DecodedScanFrame | null {
+  if (frames.length === 0) return null;
+  let best = frames[0]!;
+  let bestDist = Math.abs(best.timeMs - targetMs);
+  for (let i = 1; i < frames.length; i++) {
+    const cur = frames[i]!;
+    const dist = Math.abs(cur.timeMs - targetMs);
+    if (dist < bestDist) {
+      best = cur;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+function isInsideRanges(timeMs: number, ranges: readonly TimeRangeMs[]): boolean {
+  return ranges.some(r => timeMs >= r.startMs && timeMs <= r.endMs);
+}
+
+/**
+ * 为导演自主选镜与候选取帧规划「去重 + 疑点加密」的低清代表帧时间点（严格 ≤ 8 帧且严格限授权区间内）：
+ * - 常规平稳段低频抽锚点并基于真实 32×18 RGB/亮度帧差去重，消除重复静态帧以节省多模态 token；
+ * - 对疑点区间（黑帧/冻结/重复/声画脱节/旧台词边界/内部硬切/高帧间视觉突变）按更密间距加密取帧；
+ * - 同步返回首尾 32×18 RGB 摘要，供跨镜头动作/画面连续性本机比对复用（绝不外发原始扫描帧）。
+ */
+export async function planShotSelectionFrames(
+  file: string,
+  facts: Pick<VideoFileFacts, "videoDurationMs" | "frameRate">,
+  options: ShotSelectionFrameOptions = {},
+): Promise<ShotSelectionFramePlan> {
+  if (options.signal?.aborted) throw createAbortError(options.signal);
+  const maxFrames = Math.max(1, Math.min(MAX_RANGE_SAMPLE_FRAMES, options.maxFrames ?? DEFAULT_SHOT_SELECTION_MAX_FRAMES));
+  const minSpacingMs = Math.max(100, options.minSpacingMs ?? MIN_SAMPLE_SPACING_MS);
+  const suspectSpacingMs = Math.max(80, Math.min(minSpacingMs, options.suspectSpacingMs ?? DEFAULT_SUSPECT_SPACING_MS));
+  const dedupeDeltaThreshold = options.dedupeDeltaThreshold ?? DEFAULT_DEDUPE_DELTA_THRESHOLD;
+  const dedupeLumaThreshold = options.dedupeLumaThreshold ?? DEFAULT_DEDUPE_LUMA_THRESHOLD;
+
+  const lastFrameMs = facts.frameRate
+    ? Math.max(0, Math.floor((Math.round((facts.videoDurationMs * facts.frameRate) / 1000) - 1) * 1000 / facts.frameRate))
+    : Math.max(0, facts.videoDurationMs - 40);
+
+  const sourceRanges: readonly TimeRangeMs[] = options.authorizedRanges?.length
+    ? options.authorizedRanges
+    : [{ startMs: 0, endMs: lastFrameMs }];
+
+  const clampedRanges: TimeRangeMs[] = [];
+  for (const r of sourceRanges) {
+    if (r.startMs >= facts.videoDurationMs) continue;
+    const startMs = Math.max(0, Math.min(r.startMs, lastFrameMs));
+    const endMs = Math.max(startMs, Math.min(r.endMs, lastFrameMs));
+    clampedRanges.push({ startMs, endMs });
+  }
+  if (clampedRanges.length === 0) {
+    throw new AgentError(
+      "INVALID_INPUT",
+      `指定区间超出视频实际时长（${facts.videoDurationMs}ms），没有可抽取的画面。`,
+    );
+  }
+
+  interface CandidatePoint {
+    timeMs: number;
+    role: ShotSelectionFrameRole;
+    reason: string;
+    priority: number;
+    shotIndex?: number;
+    frame: DecodedScanFrame | null;
+    preserveContrast?: boolean;
+  }
+
+  const allDecoded: DecodedScanFrame[] = [];
+  const candidates: CandidatePoint[] = [];
+  let detectedShotCount = 0;
+  let internalCutCount = 0;
+  let maxInternalDelta = 0;
+
+  // 1) 保留用户或调用方显式指定时刻（严格校验在授权区间内）。
+  for (const pt of options.explicitTimesMs ?? []) {
+    if (pt < 0 || pt >= facts.videoDurationMs) {
+      throw new AgentError("INVALID_INPUT", `指定时间点 ${pt}ms 超出视频实际时长（${facts.videoDurationMs}ms）。`);
+    }
+    const safePt = Math.min(pt, lastFrameMs);
+    if (!isInsideRanges(safePt, clampedRanges)) {
+      throw new AgentError("INVALID_INPUT", `指定时间点 ${pt}ms 超出本轮授权查看区间。`);
+    }
+    candidates.push({ timeMs: safePt, role: "explicit", reason: "显式指定时刻", priority: 100, frame: null });
+  }
+
+  // 2) 对每个授权区间执行真实 FFmpeg 低清扫描，识别镜头、硬切与帧间突变疑点。
+  for (const range of clampedRanges) {
+    if (options.signal?.aborted) throw createAbortError(options.signal);
+    const spanMs = range.endMs - range.startMs;
+    if (spanMs < 200) {
+      detectedShotCount += 1;
+      candidates.push({
+        timeMs: Math.round((range.startMs + range.endMs) / 2),
+        role: "shot_anchor",
+        reason: "短片段代表帧",
+        priority: 80,
+        shotIndex: detectedShotCount,
+        frame: null,
+      });
+      continue;
+    }
+
+    const { frames, analysis } = await scanShotBoundaries(file, range, facts.videoDurationMs, {
+      isScoped: false,
+      frameRate: facts.frameRate,
+      padOutsideScope: false,
+      maxCoarseFrames: 180,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const inRange = frames.filter(f => f.timeMs >= range.startMs && f.timeMs <= range.endMs);
+    allDecoded.push(...inRange);
+
+    const insideCuts = analysis.cuts.filter(c => c.relation === "inside" && c.atMs > range.startMs && c.atMs < range.endMs);
+    internalCutCount += insideCuts.length;
+
+    // 切分镜头并为每镜挑 1 个清晰代表锚点（避开近黑帧），同时记录起止边界。
+    for (let s = 0; s <= insideCuts.length; s++) {
+      detectedShotCount += 1;
+      const shotStartMs = s === 0 ? range.startMs : Math.max(range.startMs, Math.min(range.endMs, insideCuts[s - 1]!.atMs));
+      const rawEndMs = s < insideCuts.length ? insideCuts[s]!.beforeMs : range.endMs;
+      const shotEndMs = Math.max(shotStartMs, Math.min(range.endMs, rawEndMs));
+      const segFrames = inRange.filter(f => f.timeMs >= shotStartMs && f.timeMs <= shotEndMs);
+      if (segFrames.length > 0) {
+        const midIdx = Math.floor(segFrames.length / 2);
+        let anchor = segFrames[midIdx]!;
+        if (grayMeanLuma(anchor.luma) < 16) {
+          const brighter = segFrames.reduce((best, cur) => (grayMeanLuma(cur.luma) > grayMeanLuma(best.luma) ? cur : best), anchor);
+          anchor = brighter;
+        }
+        candidates.push({
+          timeMs: anchor.timeMs,
+          role: "shot_anchor",
+          reason: `镜头 #${detectedShotCount} 代表帧`,
+          priority: 85,
+          shotIndex: detectedShotCount,
+          frame: anchor,
+        });
+        const first = segFrames[0]!;
+        const last = segFrames.at(-1)!;
+        candidates.push({
+          timeMs: first.timeMs,
+          role: "boundary",
+          reason: `镜头 #${detectedShotCount} 入点边界`,
+          priority: 40,
+          shotIndex: detectedShotCount,
+          frame: first,
+        });
+        candidates.push({
+          timeMs: last.timeMs,
+          role: "boundary",
+          reason: `镜头 #${detectedShotCount} 出点边界`,
+          priority: 38,
+          shotIndex: detectedShotCount,
+          frame: last,
+        });
+      } else {
+        candidates.push({
+          timeMs: Math.round((shotStartMs + shotEndMs) / 2),
+          role: "shot_anchor",
+          reason: `镜头 #${detectedShotCount} 中点帧`,
+          priority: 80,
+          shotIndex: detectedShotCount,
+          frame: null,
+        });
+      }
+    }
+
+    // 2a) 内部硬切前后加密（疑点：换人/换衣/场景跳变）。
+    for (const cut of insideCuts) {
+      const before = nearestDecodedFrame(inRange, cut.beforeMs);
+      const after = nearestDecodedFrame(inRange, cut.atMs);
+      if (before) {
+        candidates.push({
+          timeMs: before.timeMs,
+          role: "suspect",
+          reason: `硬切前帧（${cut.atMs}ms 切点）`,
+          priority: 76,
+          frame: before,
+          preserveContrast: true,
+        });
+      }
+      if (after) {
+        candidates.push({
+          timeMs: after.timeMs,
+          role: "suspect",
+          reason: `硬切后帧（${cut.atMs}ms 切点）`,
+          priority: 77,
+          frame: after,
+          preserveContrast: true,
+        });
+      }
+    }
+
+    // 2b) 检测非硬切但帧间视觉突变显著的时刻（如局部人物进出、衣着/道具变化、动作跳变）。
+    const spikes: Array<{ frame: DecodedScanFrame; score: number }> = [];
+    for (let i = 1; i < inRange.length; i++) {
+      const prev = inRange[i - 1]!;
+      const cur = inRange[i]!;
+      const delta = computeVisualDelta(prev.rgb, cur.rgb);
+      if (delta.score > maxInternalDelta) maxInternalDelta = delta.score;
+      if (delta.score >= 16) {
+        spikes.push({ frame: cur, score: delta.score });
+      }
+    }
+    spikes.sort((a, b) => b.score - a.score);
+    for (const spike of spikes.slice(0, 3)) {
+      candidates.push({
+        timeMs: spike.frame.timeMs,
+        role: "suspect",
+        reason: `画面突变疑点（视觉差 ${spike.score.toFixed(1)}）`,
+        priority: 74,
+        frame: spike.frame,
+        preserveContrast: true,
+      });
+    }
+  }
+
+  // 3) 外部诊断疑点时刻与区间加密（严格裁剪在授权区间内）。
+  for (const t of options.suspectTimesMs ?? []) {
+    const clamped = Math.max(0, Math.min(lastFrameMs, Math.round(t)));
+    if (!isInsideRanges(clamped, clampedRanges)) continue;
+    candidates.push({
+      timeMs: clamped,
+      role: "suspect",
+      reason: "指定疑点时刻加密",
+      priority: 82,
+      frame: nearestDecodedFrame(allDecoded, clamped),
+      preserveContrast: true,
+    });
+  }
+  for (const sRange of options.suspectRangesMs ?? []) {
+    for (const auth of clampedRanges) {
+      const startMs = Math.max(auth.startMs, Math.min(lastFrameMs, sRange.startMs));
+      const endMs = Math.min(auth.endMs, lastFrameMs, sRange.endMs);
+      if (endMs <= startMs) continue;
+      const midMs = Math.round((startMs + endMs) / 2);
+      const pts: Array<[number, string, number]> = [
+        [midMs, "疑点区间中点加密", 81],
+        [startMs, "疑点区间起点加密", 72],
+        [endMs, "疑点区间终点加密", 71],
+      ];
+      for (const [t, reason, priority] of pts) {
+        candidates.push({
+          timeMs: t,
+          role: "suspect",
+          reason,
+          priority,
+          frame: nearestDecodedFrame(allDecoded, t),
+          preserveContrast: true,
+        });
+      }
+    }
+  }
+
+  // 为尚未绑定扫描帧的候选补齐最近扫描帧引用。
+  for (const cand of candidates) {
+    if (!cand.frame && allDecoded.length > 0) {
+      cand.frame = nearestDecodedFrame(allDecoded, cand.timeMs);
+    }
+  }
+
+  // 4) 按优先级挑选帧并执行真实 RGB/亮度去重（疑点与硬切前后对照使用更紧凑时间间距）。
+  candidates.sort((a, b) => b.priority - a.priority || a.timeMs - b.timeMs);
+  const kept: Array<{ point: CandidatePoint; frame: DecodedScanFrame | null }> = [];
+  let deduplicatedCount = 0;
+
+  for (const cand of candidates) {
+    if (kept.length >= maxFrames) break;
+    const spacing = cand.role === "explicit"
+      ? 1
+      : cand.role === "suspect"
+        ? suspectSpacingMs
+        : minSpacingMs;
+    if (kept.some(item => Math.abs(item.point.timeMs - cand.timeMs) < spacing)) {
+      continue;
+    }
+
+    if (cand.role !== "explicit" && cand.frame && kept.length > 0) {
+      const isDuplicate = kept.some(item => {
+        if (!item.frame) return false;
+        // 疑点加密帧（硬切前后/异常区间/高突变点）只要附近尚未取过帧，即使静态色块相似也须保留切点对照，只对邻近同质重复帧去重。
+        if (cand.role === "suspect" && Math.abs(item.point.timeMs - cand.timeMs) >= minSpacingMs * 2) {
+          return false;
+        }
+        const delta = computeVisualDelta(cand.frame!.rgb, item.frame.rgb);
+        const lumaMad = grayFrameMad(cand.frame!.luma, item.frame.luma);
+        const deltaLimit = cand.preserveContrast ? dedupeDeltaThreshold * 0.75 : dedupeDeltaThreshold;
+        const lumaLimit = cand.preserveContrast ? dedupeLumaThreshold * 0.75 : dedupeLumaThreshold;
+        return delta.score < deltaLimit && lumaMad < lumaLimit;
+      });
+      if (isDuplicate) {
+        deduplicatedCount += 1;
+        continue;
+      }
+    }
+
+    kept.push({ point: cand, frame: cand.frame });
+  }
+
+  // 兜底：至少保留 1 帧有效授权画面（静态单色/低变化素材绝不返回空帧列表）。
+  if (kept.length === 0) {
+    const firstRange = clampedRanges[0]!;
+    const fallbackFrame = allDecoded[0] ?? null;
+    kept.push({
+      point: {
+        timeMs: fallbackFrame ? fallbackFrame.timeMs : firstRange.startMs,
+        role: "shot_anchor",
+        reason: "兜底代表帧",
+        priority: 1,
+        shotIndex: 1,
+        frame: fallbackFrame,
+      },
+      frame: fallbackFrame,
+    });
+  }
+
+  kept.sort((a, b) => a.point.timeMs - b.point.timeMs);
+  const plannedFrames: PlannedShotSelectionFrame[] = kept.map((entry, idx) => {
+    const prev = idx > 0 ? kept[idx - 1]!.frame : null;
+    const deltaFromPrev = prev && entry.frame
+      ? Number(computeVisualDelta(prev.rgb, entry.frame.rgb).score.toFixed(2))
+      : undefined;
+    return {
+      timeMs: entry.point.timeMs,
+      role: entry.point.role,
+      reason: entry.point.reason,
+      ...(entry.point.shotIndex !== undefined ? { shotIndex: entry.point.shotIndex } : {}),
+      luma: entry.frame ? Number(grayMeanLuma(entry.frame.luma).toFixed(1)) : 0,
+      ...(deltaFromPrev !== undefined ? { visualDeltaFromPrev: deltaFromPrev } : {}),
+    };
+  });
+
+  const sortedDecoded = [...allDecoded].sort((a, b) => a.timeMs - b.timeMs);
+  const firstDecoded = sortedDecoded[0];
+  const lastDecoded = sortedDecoded.at(-1);
+  const edgeVisuals: EdgeVisualSummary | undefined = firstDecoded && lastDecoded
+    ? {
+        firstTimeMs: firstDecoded.timeMs,
+        firstRgbBase64: firstDecoded.rgb.toString("base64"),
+        firstLuma: Number(grayMeanLuma(firstDecoded.luma).toFixed(1)),
+        lastTimeMs: lastDecoded.timeMs,
+        lastRgbBase64: lastDecoded.rgb.toString("base64"),
+        lastLuma: Number(grayMeanLuma(lastDecoded.luma).toFixed(1)),
+        internalCutCount,
+        maxInternalDelta: Number(maxInternalDelta.toFixed(2)),
+      }
+    : undefined;
+
+  return {
+    frames: plannedFrames,
+    clampedRanges,
+    detectedShotCount: Math.max(1, detectedShotCount),
+    suspectCount: plannedFrames.filter(f => f.role === "suspect").length,
+    deduplicatedCount,
+    scannedFrameCount: allDecoded.length,
+    ...(edgeVisuals ? { edgeVisuals } : {}),
   };
 }
