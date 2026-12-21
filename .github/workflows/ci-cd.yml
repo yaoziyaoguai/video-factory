@@ -101,6 +101,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - name: Prepare runner disk space for multi-image build
         # 仅当 GitHub 托管 Linux Runner 根目录可用空间 < 32GiB 时清理 3 个预装大目录；>= 32GiB 早退。
         if: runner.os == 'Linux'
