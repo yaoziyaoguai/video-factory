@@ -163,13 +163,31 @@ report status=passed "oldImageId=$old_image_id" "sourceDirectory=$legacy_source"
 # TLS、信任和 hosts 只安装在这台一次性 VM；nginx 的每个正常响应都来自真实 app。
 cert_dir=/etc/nginx/frame-release-ci
 install -d -m 700 "$cert_dir"
+cat > "$work/ca.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+[dn]
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
 openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 -subj /CN=Frame-CI-Temporary-CA \
-  -keyout "$work/ca.key" -out "$work/ca.crt" > "$evidence/tls-setup.log" 2>&1
+  -config "$work/ca.cnf" -keyout "$work/ca.key" -out "$work/ca.crt" > "$evidence/tls-setup.log" 2>&1
 openssl req -new -newkey rsa:2048 -nodes -subj /CN=frame-ci.example \
   -keyout "$cert_dir/server.key" -out "$work/server.csr" >> "$evidence/tls-setup.log" 2>&1
-printf '%s\n' 'subjectAltName=DNS:frame-ci.example' 'extendedKeyUsage=serverAuth' 'keyUsage=digitalSignature,keyEncipherment' > "$work/server.ext"
+cat > "$work/server.ext" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:frame-ci.example
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid,issuer
+EOF
 openssl x509 -req -in "$work/server.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
   -days 1 -sha256 -extfile "$work/server.ext" -out "$cert_dir/server.crt" >> "$evidence/tls-setup.log" 2>&1
+openssl verify -x509_strict -purpose sslserver -verify_hostname frame-ci.example -CAfile "$work/ca.crt" "$cert_dir/server.crt" >> "$evidence/tls-setup.log" 2>&1
 install -m 644 "$work/ca.crt" /usr/local/share/ca-certificates/frame-release-ci.crt
 update-ca-certificates >> "$evidence/tls-setup.log" 2>&1
 if getent hosts frame-ci.example >/dev/null; then
@@ -178,10 +196,11 @@ if getent hosts frame-ci.example >/dev/null; then
 fi
 printf '\n127.0.0.1 frame-ci.example\n' >> /etc/hosts
 
-python3 -I -u - "$work" "$evidence" "$RELEASE_SHA" "$app_id" "$candidate_schema" <<'PY' > "$evidence/https-proxy.jsonl" 2>&1 &
-import http.client,http.server,json,pathlib,subprocess,sys,threading,time,urllib.error,urllib.request
+SSL_CERT_FILE="$work/ca.crt" python3 -I -u - "$work" "$evidence" "$RELEASE_SHA" "$app_id" "$candidate_schema" <<'PY' > "$evidence/https-proxy.jsonl" 2>&1 &
+import http.client,http.server,json,pathlib,ssl,subprocess,sys,threading,time,urllib.error,urllib.request
 work,evidence=map(pathlib.Path,sys.argv[1:3]); sha,app_id=sys.argv[3:5]
 candidate_schema=int(sys.argv[5])
+tls_context=ssl.create_default_context(cafile=str(work/'ca.crt'))
 lock=threading.Lock()
 hop={'connection','keep-alive','proxy-authenticate','proxy-authorization','te','trailer','transfer-encoding','upgrade'}
 metadata="const D=require('better-sqlite3'),d=new D('/data/factory/agent/agent.db',{readonly:true});console.log(d.prepare('SELECT MAX(version) AS version FROM agent_schema_migrations').get().version);d.close()"
@@ -206,7 +225,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                         if info['Id']!=fault['oldContainerId'] and info['State']['Running'] and info['Image']==app_id and (health.get('status'),health.get('product'),health.get('release'))==('ok','frame',sha):
                             schema=int(subprocess.check_output(['docker','exec','video_factory_prod','node','-e',metadata],timeout=15))
                             if schema==candidate_schema:
-                                opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                                opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=tls_context))
                                 request=urllib.request.Request('https://frame-ci.example/api/auth/login',data=b'{}',headers={'Content-Type':'application/json'},method='POST')
                                 try:
                                     with opener.open(request,timeout=10) as check: write_status=check.status
@@ -228,7 +247,15 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             if self.command!='HEAD': self.wfile.write(data)
             print(json.dumps({'event':'forward','method':self.command,'path':self.path,'status':status}),flush=True)
         except Exception as error:
-            print(json.dumps({'event':'proxy-error','type':type(error).__name__}),flush=True)
+            info={'event':'proxy-error','type':type(error).__name__}
+            reason=getattr(error,'reason',None)
+            if reason is not None:
+                info['reasonType']=type(reason).__name__
+                reason_code=getattr(reason,'verify_code',None)
+                if reason_code is not None: info['verifyCode']=reason_code
+            err_code=getattr(error,'verify_code',None)
+            if err_code is not None and 'verifyCode' not in info: info['verifyCode']=err_code
+            print(json.dumps(info,sort_keys=True),flush=True)
             self.close_connection=True
             self.send_error(502,'CI upstream forwarding failed')
         finally:
