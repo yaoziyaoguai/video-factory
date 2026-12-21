@@ -6,6 +6,8 @@
 
 [CI/CD 工作流](../../.github/workflows/ci-cd.yml)在功能分支手动触发或面向 main 的 PR 中验证完整候选，合入 main 后对最终 SHA 再验证并部署。原有契约、测试、依赖检查保留；系统与字体依赖收敛为按内容哈希标签的[稳定基础镜像](../../docker/base.Dockerfile)，CI 命中远端标签时直接拉取复用，保证层摘要稳定。同一 SHA 在其上构建 `video-factory:release-<SHA>` 和 `frame-creative:release-<SHA>` 两个 Linux amd64 镜像，记录实际 image ID，运行正式应用、原生 UDS 和恢复预演。
 
+CI 测试拆为 1 个 `core` runner 与 4 个独立分片 runner 并行。`verify` 需等待全部五路通过，并下载四份回执核对同一 SHA 与当前树完整测试全集后，才进入构建与演练。本机执行 `npm test` 仍默认全量按原顺序串行，不放宽时限，也不预设未实测提速倍数。
+
 配置 `ACR_REGISTRY`、`ACR_NAMESPACE`、`ACR_USERNAME`、`ACR_PASSWORD` 四个 secret 后启用[阿里云 ACR](https://www.alibabacloud.com/product/container-registry) 分层运输：验证通过即推送基础（仅新哈希时）、app 与 creative 镜像，ECS 用[拉取脚本](../../scripts/acr-pull-frame.sh)从同区域 ACR 按层增量拉取并还原本地发布标签，常规发布只传输业务层；随后照旧执行发布脚本完成原子切换，镜像 ID 仍对照 `frame-release.json` 清单核对。密码不进部署命令行：CI 以 0600 文件经 scp 送达 ECS，拉取脚本从文件读取并在结束时清理。四个 secret 缺任一个时自动退回原路径：双镜像 tar 与清单、同 SHA Git bundle 经 scp 传至 ECS 后 `docker load`。两种运输都不在 ECS 重新安装 npm 或构建；运输内容只含两个明确的 release 标签，不携带创作固定别名，避免提前影响运行中的 runner。
 
 GitHub 的 `production` 环境使用既有 `SERVER_HOST`、`SERVER_USER`、`SSH_PRIVATE_KEY`、`PROJECT_PATH` 和 `PUBLIC_HEALTH_URL`。健康地址应为站点的公开 HTTPS 地址，例如 `https://video.example.com/api/health`。服务器已有 Git 工作副本、Docker Compose、反向代理和站点证书；首次安装另需创建 `video-factory_video_factory_workspace` 卷和 `video-factory-trends` 外部网络，卷根应可由 uid/gid 1001 写入。外部只暴露反向代理，应用端口绑定 127.0.0.1:4317。代理需要对 SSE 禁用响应缓冲。

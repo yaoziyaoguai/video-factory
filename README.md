@@ -113,7 +113,7 @@ STUDIO_HOST=127.0.0.1 STUDIO_PORT=4478 STUDIO_DEV=1 npm run studio:start
 | 命令 | 用途 |
 | --- | --- |
 | `npm run contracts:check` | 核对接口契约、样例与生成类型 |
-| `npm test` | 类型检查、Python 执行器、前后端测试与构建 |
+| `npm test` | 本机默认串行执行类型检查、Python 执行器、前后端测试与构建（CI 按五路矩阵并行并核验同 SHA 全集） |
 | `npm run perf:frame` | 构建后在本机采样首屏加载和发送耗时 |
 
 [工作台手册](docs/guides/workbench.md) · [产品设计](docs/agent/product-design.md) · [界面规范](DESIGN.md) · [架构设计](docs/agent/architecture.md) · [数据模型](docs/guides/workbench.md#数据模型) · [OpenAPI](contracts/agent/v1/openapi.json) · [JSON Schema](contracts/agent/v1/contracts.schema.json)
