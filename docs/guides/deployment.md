@@ -4,11 +4,11 @@
 
 ## 从 main 到线上
 
-[CI/CD 工作流](../../.github/workflows/ci-cd.yml)在功能分支手动触发或面向 main 的 PR 中验证完整候选，合入 main 后对最终 SHA 再验证并部署。原有契约、测试、依赖检查保留；系统与字体依赖收敛为按内容哈希标签的[稳定基础镜像](../../docker/base.Dockerfile)，CI 命中远端标签时直接拉取复用，保证层摘要稳定。同一 SHA 在其上构建 `video-factory:release-<SHA>` 和 `frame-creative:release-<SHA>` 两个 Linux amd64 镜像，记录实际 image ID，运行正式应用、原生 UDS 和恢复预演。
+[CI/CD 工作流](../../.github/workflows/ci-cd.yml)在功能分支手动触发或面向 main 的 PR 中验证完整候选，合入 main 后对最终 SHA 再验证并部署。原有契约、测试与依赖检查保留；系统与字体依赖收敛为按内容哈希标签的[稳定基础镜像](../../docker/base.Dockerfile)，仅可信 `main` 在配置 ACR 时只读拉取远端已有标签复用，PR 全程不接触部署或 ACR 凭据。`images` 作业在其上构建 `video-factory:release-<SHA>` 与 `frame-creative:release-<SHA>` 两个 Linux amd64 镜像，写入 `frame-release.json`，完成正式应用、原生 UDS 与恢复预演，并经[镜像归档脚本](../../scripts/frame-image-archive.sh)以 `docker save | zstd -T2 -3` 原子产出 `frame-images.tar.zst`（仅可信 `main` 启用 ACR 且本地新建基础镜像时一并打入 `frame-base:<hash>`，不携带创作固定别名）。
 
-CI 测试拆为 1 个 `core` runner 与 4 个独立分片 runner 并行。`verify` 需等待全部五路通过，并下载四份回执核对同一 SHA 与当前树完整测试全集后，才进入构建与演练。本机执行 `npm test` 仍默认全量按原顺序串行，不放宽时限，也不预设未实测提速倍数。
+CI 将五路测试矩阵（1 个 `core` runner 与 4 个独立分片 runner，`core` 同时执行审计、契约、含 `scripts/test-frame-image-archive.sh` 的脚本检查与构建）与 `images` 并行运行。`verify` 汇总门禁需等待全部通过，核对四份分片回执的同一 SHA 与测试全集，并核对镜像清单 `frame-release.json` 的 SHA-256、架构与双镜像 ID 后，才放行 ACR 推送与生产部署。本机 `npm test` 仍按原顺序全量串行，不放宽时限。
 
-配置 `ACR_REGISTRY`、`ACR_NAMESPACE`、`ACR_USERNAME`、`ACR_PASSWORD` 四个 secret 后启用[阿里云 ACR](https://www.alibabacloud.com/product/container-registry) 分层运输：验证通过即推送基础（仅新哈希时）、app 与 creative 镜像，ECS 用[拉取脚本](../../scripts/acr-pull-frame.sh)从同区域 ACR 按层增量拉取并还原本地发布标签，常规发布只传输业务层；随后照旧执行发布脚本完成原子切换，镜像 ID 仍对照 `frame-release.json` 清单核对。密码不进部署命令行：CI 以 0600 文件经 scp 送达 ECS，拉取脚本从文件读取并在结束时清理。四个 secret 缺任一个时自动退回原路径：双镜像 tar 与清单、同 SHA Git bundle 经 scp 传至 ECS 后 `docker load`。两种运输都不在 ECS 重新安装 npm 或构建；运输内容只含两个明确的 release 标签，不携带创作固定别名，避免提前影响运行中的 runner。
+配置 `ACR_REGISTRY`、`ACR_NAMESPACE`、`ACR_USERNAME`、`ACR_PASSWORD` 四个 secret 后启用[阿里云 ACR](https://www.alibabacloud.com/product/container-registry) 分层运输：`verify` 门禁通过后先按摘要经 `scripts/frame-image-archive.sh load` 导入 `frame-images.tar.zst` 并复核镜像 ID、标签与 `revision`，再推送基础（仅本地新建时）、app 与 creative 镜像；`deploy` 仅经 scp 传同 SHA Git bundle、清单与 0600 密码文件到 ECS，由[拉取脚本](../../scripts/acr-pull-frame.sh)按层拉取并还原本地发布标签，密码不进命令行且结束即清理。四个 secret 缺任一个时退回归档模式（ECS 需预先安装 `zstd`）：`deploy` 核对清单与归档摘要后，将 bundle、清单与 `.tar.zst` 合并为一次 scp 传至 ECS（不含密码文件），远端按摘要执行 `scripts/frame-image-archive.sh load` 解压导入。两种方式均不在 ECS 安装 npm 或构建，随后照旧核对 `frame-release.json` 镜像 ID 并完成原子切换。
 
 GitHub 的 `production` 环境使用既有 `SERVER_HOST`、`SERVER_USER`、`SSH_PRIVATE_KEY`、`PROJECT_PATH` 和 `PUBLIC_HEALTH_URL`。健康地址应为站点的公开 HTTPS 地址，例如 `https://video.example.com/api/health`。服务器已有 Git 工作副本、Docker Compose、反向代理和站点证书；首次安装另需创建 `video-factory_video_factory_workspace` 卷和 `video-factory-trends` 外部网络，卷根应可由 uid/gid 1001 写入。外部只暴露反向代理，应用端口绑定 127.0.0.1:4317。代理需要对 SSE 禁用响应缓冲。
 
@@ -107,7 +107,7 @@ python3 -m venv .local/edge-tts
 
 生产环境在宿主的 `.env.docker.prod` 设置 `FRAME_CREDENTIAL_SECRET`，可用 `openssl rand -hex 32` 生成。首次启动会事务化迁移五类已有设置，擦除旧数据库页并截短 WAL。请在密码管理器中保管主密钥。轮换时先停止所有访问该库的服务，向同一版本构建的 `node scripts/rotate-frame-credentials.mjs` 提供 `AGENT_DATA_DIR`、旧主密钥和 `FRAME_NEXT_CREDENTIAL_SECRET`，成功后更新服务环境再启动。历史备份使用备份当时的数据库主密钥。
 
-发布脚本直接将数据卷的压缩流写入加密归档，目录权限 0700，归档和应用环境文件 0600。默认用 OpenSSL CMS AES-256-GCM，首次发布在应用宿主目录的 `.frame-backup-keys/` 创建独立恢复身份。请离线保管该目录，移机恢复需要它与目标版本的数据库主密钥。已有恢复身份可通过部署环境的 `FRAME_BACKUP_OPENSSL_CERT` 和 `FRAME_BACKUP_OPENSSL_KEY` 指定。也可提供 `FRAME_BACKUP_AGE_RECIPIENT` 与 `FRAME_BACKUP_AGE_IDENTITY` 使用 age。脚本以相应身份实际解密并校验 tar 后才切换应用，回滚读取同一归档。
+发布脚本直接将数据卷的压缩流写入加密归档，目录权限 0700，归档和应用环境文件 0600。备份压缩仅把 `pigz` 作为可选加速依赖：宿主机存在 `pigz` 时使用 `pigz -p 2 -1`（回读校验用 `pigz -dc -p 2`），缺少时自动退回 `gzip -1`（回读用 `gzip -dc`）；已选用 `pigz` 后运行期失败即中止，不静默降级。产出仍为标准 gzip 流封装的加密归档，默认用 OpenSSL CMS AES-256-GCM，首次发布在应用宿主目录的 `.frame-backup-keys/` 创建独立恢复身份（请离线保管，移机恢复需配合对应数据库主密钥），也可通过 `FRAME_BACKUP_OPENSSL_CERT`、`FRAME_BACKUP_OPENSSL_KEY` 指定已有身份或通过 `FRAME_BACKUP_AGE_RECIPIENT`、`FRAME_BACKUP_AGE_IDENTITY` 使用 age。归档格式、解密与 `tar` 双验及回滚流程不变：实际解密并校验 tar 后才切换应用，回滚读取同一归档。
 
 使用 CMS 时，发布和恢复主机需要 Python 3.10 或更高版本以及支持 AES-256-GCM 的 OpenSSL。新版 `workspace.tar.gz.cms` 仍是一个文件。压缩流每 8 MiB 交给 OpenSSL 独立加密。恢复时先核对整份密文的顺序、长度和摘要，再逐块认证解密。这样发布所需的校验内存随分块大小变化，素材增多只会增加块数。解密入口同时支持旧版单个 CMS 文件，读取旧文件仍需按整份归档大小预留内存。`age` 归档保持原格式。
 

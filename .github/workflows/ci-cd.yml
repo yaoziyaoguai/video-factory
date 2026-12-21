@@ -44,17 +44,22 @@ jobs:
         run: |
           sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
           sudo apt-get -o Acquire::Retries=2 update
-          sudo apt-get install -y ffmpeg fonts-noto-cjk python3-pil
+          sudo apt-get install -y ffmpeg fonts-noto-cjk python3-pil zstd
           /usr/bin/python3 -I -c 'from PIL import Image, ImageDraw, ImageFont'
           python -m pip install jsonschema==4.25.1 numpy==2.2.6
       - run: npm ci
-      - name: Run core checks, unit tests and build
+      - name: Run core checks, audits, contracts, unit tests and build
         if: matrix.lane == 'core'
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          npm audit --omit=dev --audit-level=high
+          npm run contracts:check && python contracts/agent/v1/verify-openapi.py
+          bash -n scripts/deploy-frame.sh && bash -n scripts/smoke-frame-release.sh && bash -n scripts/acr-pull-frame.sh && bash -n scripts/frame-image-archive.sh && bash -n scripts/prepare-frame-runner-disk.sh && bash -n docker/flow-browser-entrypoint.sh && bash -n scripts/flow_browser_login.sh && node --check scripts/smoke-creative-container.mjs
           npm run typecheck
           npm run test:ultra
           node --test scripts/test-agent-test-shards.mjs
+          node --test scripts/test-release-workflow.mjs
+          bash scripts/test-frame-image-archive.sh
           npm run test:core --workspace @video-factory/studio
           npm run build
       - name: Run agent test shard ${{ matrix.shard }}/4
@@ -75,99 +80,94 @@ jobs:
           compression-level: 0
           retention-days: 3
 
-  verify:
-    name: Test and build Frame
-    needs: test
-    # 运输方式在本作业解析一次，deploy 只引用非敏感输出；secrets 不允许出现在 if 条件里
-    #（候选运行的作业数为 0、四个步骤被拒即由此而来）。
-    outputs:
-      transport: ${{ steps.transport.outputs.mode }}
+  images:
+    name: Build and rehearse images
+    # 与五路测试并行启动；绝不接触生产部署凭据，也绝不外推镜像。
+    # 仅可信 main 的单独基底拉取步骤可按原 ACR 配置只读 pull；PR 全程不接触任何凭据。
     concurrency:
-      group: video-factory-verify-${{ github.ref }}
+      group: video-factory-images-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
+    outputs:
+      manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
+      archive_sha256: ${{ steps.pack.outputs.archive_sha256 }}
+      base_tag: ${{ steps.base.outputs.base_tag }}
+      base_origin: ${{ steps.base.outputs.base_origin }}
+      base_id: ${{ steps.base.outputs.base_id }}
+      archive_includes_base: ${{ steps.pack.outputs.includes_base }}
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}
-      - name: Resolve the registry transport mode
-        id: transport
-        env:
-          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
-          ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-        run: |
-          if [[ -n "$ACR_REGISTRY" && -n "$ACR_NAMESPACE" && -n "$ACR_USERNAME" && -n "$ACR_PASSWORD" ]]; then
-            echo "mode=acr" >> "$GITHUB_OUTPUT"
-          else
-            echo "mode=archive" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install OpenAPI contract validator
-        run: python -m pip install jsonschema==4.25.1
-      - name: Prepare shard receipt directory
-        run: |
-          rm -rf "$RUNNER_TEMP/agent-test-shards"
-          mkdir -p "$RUNNER_TEMP/agent-test-shards"
-      - name: Download agent test shard receipts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: agent-test-shard-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/agent-test-shards
-      - name: Verify agent test shard completeness and SHA
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node scripts/agent-test-shards.mjs verify 4 "$RUNNER_TEMP/agent-test-shards" "$GITHUB_SHA"
-      - run: npm ci
-      - run: npm audit --omit=dev --audit-level=high
-      - run: npm run contracts:check && python contracts/agent/v1/verify-openapi.py
-      - run: bash -n scripts/deploy-frame.sh && bash -n scripts/smoke-frame-release.sh && bash -n scripts/acr-pull-frame.sh && bash -n docker/flow-browser-entrypoint.sh && bash -n scripts/flow_browser_login.sh && node --check scripts/smoke-creative-container.mjs
-      - name: Free runner disk space for multi-image build
-        # GitHub 官方托管 Runner 惯例：移除预装但本流水线用不到的大目录，为首次
-        # 冷构建 3GB frame-base + 双发布镜像 + 演练旧镜像腾出 ~18GB，不影响构建工具链。
+      - name: Prepare runner disk space for multi-image build
+        # 仅当 GitHub 托管 Linux Runner 根目录可用空间 < 32GiB 时清理 3 个预装大目录；>= 32GiB 早退。
         if: runner.os == 'Linux'
         run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          df -h /
-      - name: Reuse or build the stable system-and-font base image
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/prepare-frame-runner-disk.sh
+      - name: Ensure zstd is available
+        run: |
+          command -v zstd >/dev/null 2>&1 || (sudo apt-get -o Acquire::Retries=2 update && sudo apt-get install -y zstd)
+      - name: Compute stable base image tag
+        run: |
+          base_hash="$(cat docker/base.Dockerfile docker/edge-tts-requirements.txt scripts/install-frame-asr.sh scripts/frame-transcribe.py | sha256sum | cut -c1-16)"
+          echo "BASE_TAG=frame-base:$base_hash" >> "$GITHUB_ENV"
+      - name: Pull reusable base image from Alibaba ACR (trusted main only)
+        id: acr_base
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
           ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
-          base_hash="$(cat docker/base.Dockerfile docker/edge-tts-requirements.txt scripts/install-frame-asr.sh scripts/frame-transcribe.py | sha256sum | cut -c1-16)"
-          base_tag="frame-base:$base_hash"
           origin=built
+          acr_configured=false
           if [[ -n "$ACR_REGISTRY" && -n "$ACR_NAMESPACE" && -n "$ACR_USERNAME" && -n "$ACR_PASSWORD" ]]; then
+            acr_configured=true
             printf '%s' "$ACR_PASSWORD" | docker login --username "$ACR_USERNAME" --password-stdin "$ACR_REGISTRY"
-            remote_base="$ACR_REGISTRY/$ACR_NAMESPACE/$base_tag"
-            # 命中即拉取复用：层摘要与远端一致，后续应用镜像只推业务层。
+            trap 'docker logout "$ACR_REGISTRY" >/dev/null 2>&1 || true' EXIT
+            remote_base="$ACR_REGISTRY/$ACR_NAMESPACE/$BASE_TAG"
+            # 命中即只读拉取复用：层摘要与远端一致，后续门禁通过后仅推业务层。
             if docker manifest inspect "$remote_base" >/dev/null 2>&1; then
               docker pull "$remote_base"
-              docker tag "$remote_base" "$base_tag"
+              docker tag "$remote_base" "$BASE_TAG"
               origin=pulled
             fi
-            docker logout "$ACR_REGISTRY" >/dev/null 2>&1 || true
           fi
-          if [[ "$origin" == built ]]; then
-            docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -f docker/base.Dockerfile -t "$base_tag" .
+          echo "origin=$origin" >> "$GITHUB_OUTPUT"
+          echo "acr_configured=$acr_configured" >> "$GITHUB_OUTPUT"
+      - name: Build stable base image when not pulled
+        id: base
+        env:
+          PULLED_ORIGIN: ${{ steps.acr_base.outputs.origin }}
+          ACR_CONFIGURED: ${{ steps.acr_base.outputs.acr_configured }}
+        run: |
+          origin=built
+          if [[ "$PULLED_ORIGIN" == pulled ]]; then
+            origin=pulled
+          else
+            docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -f docker/base.Dockerfile -t "$BASE_TAG" .
           fi
-          echo "BASE_TAG=$base_tag" >> "$GITHUB_ENV"
+          acr_configured=false
+          if [[ "$ACR_CONFIGURED" == true ]]; then
+            acr_configured=true
+          fi
+          base_id="$(docker image inspect --format '{{.Id}}' "$BASE_TAG")"
+          [[ "$base_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid base image ID: $base_id" >&2; exit 1; }
           echo "BASE_ORIGIN=$origin" >> "$GITHUB_ENV"
+          echo "ACR_CONFIGURED=$acr_configured" >> "$GITHUB_ENV"
+          echo "base_tag=$BASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "base_origin=$origin" >> "$GITHUB_OUTPUT"
+          echo "base_id=$base_id" >> "$GITHUB_OUTPUT"
       - name: Build the same-SHA app and creative images
+        id: build
         run: |
           docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" --build-arg "BASE_IMAGE=$BASE_TAG" -f docker/Dockerfile -t "video-factory:release-$GITHUB_SHA" .
           docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" --build-arg "BASE_IMAGE=$BASE_TAG" -f docker/creative.Dockerfile -t "frame-creative:release-$GITHUB_SHA" .
-          python - <<'PY'
+          python3 - <<'PY'
           import json,os,subprocess
           sha=os.environ['GITHUB_SHA']
           manifest={'sha':sha,'platform':'linux/amd64'}
@@ -179,6 +179,9 @@ jobs:
           with open('frame-release.json','w') as f: json.dump(manifest,f,indent=2)
           print(json.dumps(manifest))
           PY
+          manifest_sha256="$(sha256sum frame-release.json | awk '{print $1}')"
+          [[ "$manifest_sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid manifest sha256: $manifest_sha256" >&2; exit 1; }
+          echo "manifest_sha256=$manifest_sha256" >> "$GITHUB_OUTPUT"
       - name: Boot the production app without network or credentials
         run: |
           docker run --rm --read-only --tmpfs /tmp:rw,mode=1777 --network none \
@@ -188,19 +191,169 @@ jobs:
         run: |
           bash scripts/smoke-frame-release.sh
       - name: Reclaim the rehearsal baseline image
-        # 演练从零构建的历史基线镜像不再需要；保留待推送的 $BASE_TAG 与两个 release-$GITHUB_SHA。
+        # 演练从零构建的历史基线镜像不再需要；保留待打包的 $BASE_TAG 与两个 release-$GITHUB_SHA。
         run: |
           docker image rm -f "video-factory:release-c1b54c68f3fb7336496d8748d33171c67c062660" >/dev/null 2>&1 || true
-      - name: Publish verified images to Alibaba ACR
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.transport.outputs.mode == 'acr'
+      - name: Package verified images into zstd archive
+        id: pack
+        run: |
+          if [[ "$BASE_ORIGIN" == built && "$ACR_CONFIGURED" == true ]]; then
+            bash scripts/frame-image-archive.sh pack frame-images.tar.zst "video-factory:release-$GITHUB_SHA" "frame-creative:release-$GITHUB_SHA" "$BASE_TAG"
+            echo "includes_base=true" >> "$GITHUB_OUTPUT"
+          else
+            bash scripts/frame-image-archive.sh pack frame-images.tar.zst "video-factory:release-$GITHUB_SHA" "frame-creative:release-$GITHUB_SHA"
+            echo "includes_base=false" >> "$GITHUB_OUTPUT"
+          fi
+          archive_sha256="$(sha256sum frame-images.tar.zst | awk '{print $1}')"
+          [[ "$archive_sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid archive sha256: $archive_sha256" >&2; exit 1; }
+          echo "archive_sha256=$archive_sha256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-release-manifest
+          path: frame-release.json
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-release-images
+          path: frame-images.tar.zst
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frame-release-rehearsal
+          path: ${{ runner.temp }}/frame-release-evidence/
+          overwrite: true
+          retention-days: 7
+
+  verify:
+    name: Test and build Frame
+    needs: [test, images]
+    # 轻量汇总门禁：全部分片测试与镜像演练通过并完成 SHA/摘要核验前，绝不对外发布镜像。
+    outputs:
+      transport: ${{ steps.transport.outputs.mode }}
+      manifest_sha256: ${{ needs.images.outputs.manifest_sha256 }}
+      archive_sha256: ${{ needs.images.outputs.archive_sha256 }}
+    concurrency:
+      group: video-factory-verify-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve the registry transport mode
+        id: transport
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
           ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
+          if [[ -n "$ACR_REGISTRY" && -n "$ACR_NAMESPACE" && -n "$ACR_USERNAME" && -n "$ACR_PASSWORD" ]]; then
+            echo "mode=acr" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=archive" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare gate verification directories
+        run: |
+          rm -rf "$RUNNER_TEMP/agent-test-shards" "$RUNNER_TEMP/frame-release-gate"
+          mkdir -p "$RUNNER_TEMP/agent-test-shards" "$RUNNER_TEMP/frame-release-gate"
+      - name: Download agent test shard receipts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: agent-test-shard-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/agent-test-shards
+      - name: Verify agent test shard completeness and SHA
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/agent-test-shards.mjs verify 4 "$RUNNER_TEMP/agent-test-shards" "$GITHUB_SHA"
+      - name: Download release manifest artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frame-release-manifest
+          path: ${{ runner.temp }}/frame-release-gate
+      - name: Verify release manifest SHA and digests
+        env:
+          MANIFEST_SHA256: ${{ needs.images.outputs.manifest_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.images.outputs.archive_sha256 }}
+        run: |
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ && "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "Missing or invalid manifest/archive sha256 output" >&2; exit 1; }
+          manifest_file="$RUNNER_TEMP/frame-release-gate/frame-release.json"
+          actual_manifest_sha256="$(sha256sum "$manifest_file" | awk '{print $1}')"
+          test "$actual_manifest_sha256" = "$MANIFEST_SHA256" || { echo "Manifest sha256 mismatch: $actual_manifest_sha256 != $MANIFEST_SHA256" >&2; exit 1; }
+          node - "$manifest_file" "$GITHUB_SHA" <<'JS'
+          const fs = require('node:fs');
+          const [manifestFile, sha] = process.argv.slice(2);
+          const m = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+          if (m.sha !== sha || m.platform !== 'linux/amd64') {
+            throw new Error(`Manifest SHA/platform mismatch: ${JSON.stringify(m)}`);
+          }
+          for (const [key, prefix] of [['app', 'video-factory'], ['creative', 'frame-creative']]) {
+            const entry = m[key];
+            if (!entry || entry.tag !== `${prefix}:release-${sha}` || !/^sha256:[0-9a-f]{64}$/.test(entry.id)) {
+              throw new Error(`Invalid manifest entry for ${key}: ${JSON.stringify(entry)}`);
+            }
+          }
+          JS
+      - name: Prepare runner disk space for ACR image load
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.transport.outputs.mode == 'acr'
+        run: bash scripts/prepare-frame-runner-disk.sh
+      - name: Download verified image archive for ACR publish
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.transport.outputs.mode == 'acr'
+        uses: actions/download-artifact@v4
+        with:
+          name: frame-release-images
+          path: ${{ runner.temp }}/frame-release-gate
+      - name: Load verified archive, inspect IDs/tags, and publish to Alibaba ACR
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.transport.outputs.mode == 'acr'
+        env:
+          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+          ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          ARCHIVE_SHA256: ${{ needs.images.outputs.archive_sha256 }}
+          BASE_TAG: ${{ needs.images.outputs.base_tag }}
+          BASE_ORIGIN: ${{ needs.images.outputs.base_origin }}
+          BASE_ID: ${{ needs.images.outputs.base_id }}
+          ARCHIVE_INCLUDES_BASE: ${{ needs.images.outputs.archive_includes_base }}
+        run: |
+          command -v zstd >/dev/null 2>&1 || (sudo apt-get -o Acquire::Retries=2 update && sudo apt-get install -y zstd)
+          bash scripts/frame-image-archive.sh load "$RUNNER_TEMP/frame-release-gate/frame-images.tar.zst" "$ARCHIVE_SHA256"
+          node - "$RUNNER_TEMP/frame-release-gate/frame-release.json" "$GITHUB_SHA" "$BASE_ORIGIN" "$ARCHIVE_INCLUDES_BASE" "$BASE_TAG" "$BASE_ID" <<'JS'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+          const [manifestFile, sha, baseOrigin, includesBase, baseTag, baseId] = process.argv.slice(2);
+          const m = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+          const inspect = (tag) => JSON.parse(execFileSync('docker', ['image', 'inspect', tag], { encoding: 'utf8' }))[0];
+          for (const [key, prefix] of [['app', 'video-factory'], ['creative', 'frame-creative']]) {
+            const expectedTag = `${prefix}:release-${sha}`;
+            const img = inspect(expectedTag);
+            if (img.Id !== m[key].id || `${img.Os}/${img.Architecture}` !== m.platform || img.Config?.Labels?.['org.opencontainers.image.revision'] !== sha) {
+              throw new Error(`Loaded image verification failed for ${expectedTag}`);
+            }
+          }
+          if (baseOrigin === 'built') {
+            if (includesBase !== 'true' || !/^frame-base:[0-9a-f]{16}$/.test(baseTag) || !/^sha256:[0-9a-f]{64}$/.test(baseId)) {
+              throw new Error(`Expected built base tag inside archive: origin=${baseOrigin} includes=${includesBase} tag=${baseTag}`);
+            }
+            const baseImg = inspect(baseTag);
+            if (baseImg.Id !== baseId || `${baseImg.Os}/${baseImg.Architecture}` !== m.platform || baseImg.Config?.Labels?.['org.opencontainers.image.revision'] !== sha) {
+              throw new Error(`Loaded base image verification failed for ${baseTag}`);
+            }
+          }
+          JS
           printf '%s' "$ACR_PASSWORD" | docker login --username "$ACR_USERNAME" --password-stdin "$ACR_REGISTRY"
-          # 本地只建了短名标签，推送前先补注册中心全名标签；基础镜像按需同样补齐。
+          trap 'docker logout "$ACR_REGISTRY" >/dev/null 2>&1 || true' EXIT
+          # 本地仅含短名标签，核对镜像 ID 与标签无误后再补全远端名推送；新建基础镜像同步补推。
           if [[ "$BASE_ORIGIN" == built ]]; then
             docker tag "$BASE_TAG" "$ACR_REGISTRY/$ACR_NAMESPACE/$BASE_TAG"
             docker push "$ACR_REGISTRY/$ACR_NAMESPACE/$BASE_TAG"
@@ -209,30 +362,6 @@ jobs:
           docker push "$ACR_REGISTRY/$ACR_NAMESPACE/video-factory:release-$GITHUB_SHA"
           docker tag "frame-creative:release-$GITHUB_SHA" "$ACR_REGISTRY/$ACR_NAMESPACE/frame-creative:release-$GITHUB_SHA"
           docker push "$ACR_REGISTRY/$ACR_NAMESPACE/frame-creative:release-$GITHUB_SHA"
-          docker logout "$ACR_REGISTRY" >/dev/null 2>&1 || true
-      - name: Package only the verified release tags
-        if: steps.transport.outputs.mode == 'archive'
-        run: |
-          docker save "video-factory:release-$GITHUB_SHA" "frame-creative:release-$GITHUB_SHA" | gzip -1 > frame-images.tar.gz
-      - uses: actions/upload-artifact@v4
-        with:
-          name: frame-release-manifest
-          path: frame-release.json
-          compression-level: 0
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        if: steps.transport.outputs.mode == 'archive'
-        with:
-          name: frame-release-images
-          path: frame-images.tar.gz
-          compression-level: 0
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: frame-release-rehearsal
-          path: ${{ runner.temp }}/frame-release-evidence/
-          retention-days: 7
 
   deploy:
     name: Deploy to Alibaba ECS
@@ -259,15 +388,24 @@ jobs:
         with: {name: frame-release-images}
       - name: Package the tested release
         if: steps.latest.outputs.current == 'true'
+        env:
+          TRANSPORT: ${{ needs.verify.outputs.transport }}
+          MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
         run: |
+          [[ "$TRANSPORT" == acr || "$TRANSPORT" == archive ]] || { echo "Unsupported deploy transport: ${TRANSPORT:-<empty>}" >&2; exit 1; }
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid MANIFEST_SHA256: ${MANIFEST_SHA256:-<empty>}" >&2; exit 1; }
+          test "$(sha256sum frame-release.json | awk '{print $1}')" = "$MANIFEST_SHA256" || { echo "Manifest sha256 mismatch before transfer" >&2; exit 1; }
           git bundle create "video-factory-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.bundle" HEAD
           mv frame-release.json "frame-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
-          if [[ "${{ needs.verify.outputs.transport }}" == archive ]]; then
-            mv frame-images.tar.gz "frame-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
+          if [[ "$TRANSPORT" == archive ]]; then
+            [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid ARCHIVE_SHA256: ${ARCHIVE_SHA256:-<empty>}" >&2; exit 1; }
+            test "$(sha256sum frame-images.tar.zst | awk '{print $1}')" = "$ARCHIVE_SHA256" || { echo "Archive sha256 mismatch before transfer" >&2; exit 1; }
+            mv frame-images.tar.zst "frame-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.zst"
           fi
       # 密码不进入 ssh-action 的 envs（会以 export 形式落进远端命令行 argv）：
       # 先在工作目录落 0600 唯一名文件（scp 的 source 相对工作目录选取），经 scp 传到 ECS，
-      # 远端脚本以 /tmp/frame-acr-password-${DEPLOY_RUN} 引用并在 trap 中清理；绝不进入 artifact、控制台或命令参数。
+      # 远端脚本以 /tmp/frame-acr-password-${DEPLOY_RUN} 引用并在 trap 中清理；绝不进入 artifact、归档、控制台或命令参数。
       - name: Stage the registry password file
         if: steps.latest.outputs.current == 'true' && needs.verify.outputs.transport == 'acr'
         env:
@@ -276,27 +414,30 @@ jobs:
           pw_file="frame-acr-password-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           install -m 600 /dev/null "$pw_file"
           printf '%s' "$ACR_PASSWORD" > "$pw_file"
-      - uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
-        if: steps.latest.outputs.current == 'true'
-        with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: "video-factory-release-*.bundle,frame-release-*.json"
-          target: /tmp
-          command_timeout: 35m
-      # 与远端分支条件对称：只有 ACR 四项齐备才走分层拉取，任何缺失（含部分配置）
-      # 都必须保留 tar+scp 运输，否则远端 docker load 必然缺文件。
-      - uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
+      # archive 路径将 bundle + manifest + tar.zst 合并为一次 scp 传输；绝不包含任何密码文件。
+      - name: Transfer release bundle, manifest and image archive
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
         if: steps.latest.outputs.current == 'true' && needs.verify.outputs.transport == 'archive'
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: "frame-*.tar.gz"
+          source: "video-factory-release-${{ github.run_id }}-${{ github.run_attempt }}.bundle,frame-release-${{ github.run_id }}-${{ github.run_attempt }}.json,frame-${{ github.run_id }}-${{ github.run_attempt }}.tar.zst"
           target: /tmp
           command_timeout: 35m
-      - uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
+      # ACR 路径仅传 bundle + manifest 与独立的 0600 密码文件。
+      - name: Transfer release bundle and manifest for ACR deploy
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
+        if: steps.latest.outputs.current == 'true' && needs.verify.outputs.transport == 'acr'
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "video-factory-release-${{ github.run_id }}-${{ github.run_attempt }}.bundle,frame-release-${{ github.run_id }}-${{ github.run_attempt }}.json"
+          target: /tmp
+          command_timeout: 35m
+      - name: Transfer 0600 ACR password file
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
         if: steps.latest.outputs.current == 'true' && needs.verify.outputs.transport == 'acr'
         with:
           host: ${{ secrets.SERVER_HOST }}
@@ -316,17 +457,21 @@ jobs:
           ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD_FILE: /tmp/frame-acr-password-${{ github.run_id }}-${{ github.run_attempt }}
+          TRANSPORT: ${{ needs.verify.outputs.transport }}
+          MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           command_timeout: 40m
-          envs: PROJECT_PATH,PUBLIC_HEALTH_URL,RELEASE_SHA,DEPLOY_RUN,ACR_REGISTRY,ACR_NAMESPACE,ACR_USERNAME,ACR_PASSWORD_FILE
+          envs: PROJECT_PATH,PUBLIC_HEALTH_URL,RELEASE_SHA,DEPLOY_RUN,ACR_REGISTRY,ACR_NAMESPACE,ACR_USERNAME,ACR_PASSWORD_FILE,TRANSPORT,MANIFEST_SHA256,ARCHIVE_SHA256
           script: |
             set -euo pipefail
             umask 077
+            [[ "${TRANSPORT:-}" == acr || "${TRANSPORT:-}" == archive ]] || { echo "Unsupported transport mode: ${TRANSPORT:-<empty>}" >&2; exit 1; }
             bundle_path="/tmp/video-factory-release-${DEPLOY_RUN}.bundle"
-            image="/tmp/frame-${DEPLOY_RUN}.tar.gz"
+            image="/tmp/frame-${DEPLOY_RUN}.tar.zst"
             export RELEASE_MANIFEST="/tmp/frame-release-${DEPLOY_RUN}.json"
             acr_password_file="${ACR_PASSWORD_FILE:-/tmp/frame-acr-password-${DEPLOY_RUN}}"
             trap 'rm -f "$bundle_path" "$image" "$RELEASE_MANIFEST" "$acr_password_file"' EXIT
@@ -344,12 +489,19 @@ jobs:
             else
               git worktree add --detach "$release_path" "$RELEASE_SHA"
             fi
-            if [[ -n "${ACR_REGISTRY:-}" && -n "${ACR_NAMESPACE:-}" && -n "${ACR_USERNAME:-}" && -s "$acr_password_file" ]]; then
+            [[ "${MANIFEST_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid MANIFEST_SHA256 on ECS" >&2; exit 1; }
+            test "$(sha256sum "$RELEASE_MANIFEST" | awk '{print $1}')" = "$MANIFEST_SHA256" || { echo "Manifest sha256 mismatch on ECS" >&2; exit 1; }
+            if [[ "$TRANSPORT" == acr ]]; then
+              [[ -n "${ACR_REGISTRY:-}" && -n "${ACR_NAMESPACE:-}" && -n "${ACR_USERNAME:-}" && -s "$acr_password_file" ]] || { echo "Incomplete ACR credentials or password file on ECS" >&2; exit 1; }
               chmod 600 "$acr_password_file"
               export RELEASE_SHA
               export ACR_REGISTRY ACR_NAMESPACE ACR_USERNAME ACR_PASSWORD_FILE
               bash "$release_path/scripts/acr-pull-frame.sh"
+            elif [[ "$TRANSPORT" == archive ]]; then
+              [[ "${ARCHIVE_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid ARCHIVE_SHA256 on ECS" >&2; exit 1; }
+              bash "$release_path/scripts/frame-image-archive.sh" load "$image" "$ARCHIVE_SHA256"
             else
-              docker load -i "$image"
+              echo "Unsupported transport mode: ${TRANSPORT:-<empty>}" >&2
+              exit 1
             fi
             FRAME_KEEP_BEFORE_CONTAINERS=2 FRAME_KEEP_BACKUPS=5 FRAME_KEEP_RELEASE_IMAGES=3 bash "$release_path/scripts/deploy-frame.sh"

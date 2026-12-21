@@ -525,10 +525,14 @@ cp "$RELEASE_MANIFEST" "$backup/release.json"
 [[ ! -e "$PROJECT_PATH/.last-successful-release" ]] || cp -a "$PROJECT_PATH/.last-successful-release" "$backup/success-marker"
 docker volume ls --format '{{.Name}}' --filter "name=$namespace-" | sort > "$backup/original-creative-volumes.txt"
 printf '%s\n' "old_container=$old_container" "old_image=$old_image" "old_release=$old_release" "old_runner=$old_runner" "old_alias=$old_alias" "old_active=$old_active" "old_enabled=$old_enabled" "old_write_status=$old_write_status" "workspace_root=$workspace_root" "namespace=$namespace" > "$backup/original-state.txt"
-entry_changed=0; stopped=0; renamed=0; backed_up=0; runner_stopped=0; runner_changed=0; candidate_started=0; committed=0
+entry_changed=0; stopped=0; renamed=0; backed_up=0; runner_stopped=0; runner_changed=0; candidate_started=0; committed=0; maintenance_closed_sec=""
 restore_entry() {
   sh "$repo/scripts/frame-release-entry.sh" open
   wait_entry_status "$old_write_status"
+  if [[ -n ${maintenance_closed_sec:-} ]]; then
+    printf 'Frame maintenance window timing: closed_to_restored=%ss.\n' "$((SECONDS - maintenance_closed_sec))" >&2
+    maintenance_closed_sec=""
+  fi
 }
 record_probe_volumes() {
   [[ -e "$backup/before-probe-volumes.txt" ]] || return 0
@@ -603,6 +607,7 @@ trap restore EXIT
 docker exec "$container" node -e "$queue_check"
 
 # 正式配置长期监听同一文件。先装好恢复 trap，再切换入口。
+maintenance_closed_sec=$SECONDS
 sh "$repo/scripts/frame-release-entry.sh" close
 entry_changed=1
 wait_entry_status 503

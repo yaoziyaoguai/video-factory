@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
 const BACKUP_SCRIPT = path.resolve(import.meta.dirname, "../../../scripts/frame-workspace-backup.sh");
+const DEPLOY_SCRIPT = path.resolve(import.meta.dirname, "../../../scripts/deploy-frame.sh");
 const MAGIC = Buffer.from("FRAME-CMS-1\n", "ascii");
 const MAX_CHUNK = 8 * 1024 * 1024 + 64 * 1024;
 const MAX_TRAILER = 64 * 1024;
@@ -283,5 +284,298 @@ test("workspace backup：FRAME-CMS-1 跨块备份、旧单 CMS 兼容、篡改�
       await assertMissing(path.join(emptyDir, "workspace.tar.gz.cms"));
       await assertMissing(path.join(emptyDir, "workspace.tar.gz.cms.partial"));
     });
+  });
+});
+
+function resolveSystemBin(name: string): string {
+  const res = spawnSync("bash", ["-c", `command -v "$1"`, "find-bin", name], {
+    env: { PATH: process.env.PATH ?? "" },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, `required binary missing in PATH: ${name}`);
+  return res.stdout.trim();
+}
+
+async function createIsolatedBinDir(
+  root: string,
+  name: string,
+  overrides: Record<string, string>,
+): Promise<string> {
+  const binDir = path.join(root, name);
+  await mkdir(binDir, { recursive: true });
+  const baseBins = ["bash", "cat", "chmod", "dirname", "gzip", "head", "mktemp", "mv", "openssl", "python3", "rm", "tar"];
+  for (const tool of baseBins) {
+    if (Object.prototype.hasOwnProperty.call(overrides, tool)) continue;
+    await symlink(resolveSystemBin(tool), path.join(binDir, tool));
+  }
+  for (const [tool, scriptBody] of Object.entries(overrides)) {
+    const target = path.join(binDir, tool);
+    await writeFile(target, scriptBody, "utf8");
+    await chmod(target, 0o755);
+  }
+  return binDir;
+}
+
+test("workspace backup：pigz 可用/缺失/中途失败、新旧双向还原与脱敏耗时", async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), "frame-backup-pigz-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+
+  const realGzip = resolveSystemBin("gzip");
+  const srcDir = path.join(temp, "workspace");
+  const keysDir = path.join(temp, "keys");
+  await mkdir(path.join(srcDir, "agent"), { recursive: true });
+
+  const secretMarker = `secret-workspace-marker-${randomBytes(12).toString("hex")}`;
+  const sampleData = Buffer.concat([Buffer.from("frame-compressible-header\n".repeat(400)), randomBytes(2 * 1024 * 1024)]);
+  const sampleHash = sha256(sampleData);
+  await Promise.all([
+    writeFile(path.join(srcDir, "agent", "media.bin"), sampleData),
+    writeFile(path.join(srcDir, "agent", "marker.txt"), secretMarker, "utf8"),
+  ]);
+  assertOk(runBash(`source "$1"; frame_backup_prepare "$2"`, [keysDir]), "prepare keys");
+
+  const timingRe = /^Frame workspace backup timing: compressor=(pigz|gzip) write=\d+s readback=\d+s total=\d+s\.$/m;
+
+  await t.test("pigz 可用时调用 pigz -p 2 -1 与 -dc -p 2，产出标准 tar.gz 且不含敏感计时信息", async () => {
+    const pigzLog = path.join(temp, "pigz-ok.log");
+    const gzipLog = path.join(temp, "gzip-unused.log");
+    const binDir = await createIsolatedBinDir(temp, "bin-pigz-ok", {
+      pigz: `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> ${JSON.stringify(pigzLog)}
+if [[ "$*" == "-p 2 -1" ]]; then
+  exec ${JSON.stringify(realGzip)} -1
+elif [[ "$*" == "-dc -p 2" ]]; then
+  exec ${JSON.stringify(realGzip)} -dc
+else
+  echo "unexpected pigz args: $*" >&2
+  exit 2
+fi
+`,
+      gzip: `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(gzipLog)}
+exec ${JSON.stringify(realGzip)} "$@"
+`,
+    });
+    const outDir = path.join(temp, "backup-pigz");
+    const restoreDir = path.join(temp, "restore-pigz");
+    await Promise.all([mkdir(outDir, { mode: 0o700 }), mkdir(restoreDir)]);
+
+    const res = runBash(
+      `umask 077; source "$1"; frame_backup_prepare "$2"; frame_backup_write "$3" "$4"`,
+      [keysDir, srcDir, outDir],
+      { PATH: binDir },
+    );
+    assertOk(res, "frame_backup_write with pigz");
+    assert.equal(res.stdout.length, 0, "frame_backup_write stdout must stay clean");
+    const stderrText = res.stderr.toString("utf8");
+    const match = timingRe.exec(stderrText);
+    assert.ok(match && match[1] === "pigz", `expected pigz timing line, got: ${stderrText}`);
+    assert.equal(stderrText.includes(secretMarker), false, "timing stderr must not leak workspace content");
+    assert.equal(stderrText.includes(outDir), false, "timing stderr must not leak backup path");
+    assert.equal(stderrText.includes(keysDir), false, "timing stderr must not leak key path");
+
+    const pigzCalls = (await readFile(pigzLog, "utf8")).trim().split("\n");
+    assert.deepEqual(pigzCalls, ["-p 2 -1", "-dc -p 2"]);
+    await assertMissing(gzipLog);
+
+    const archivePath = path.join(outDir, "workspace.tar.gz.cms");
+    assert.equal((await stat(archivePath)).mode & 0o777, 0o600);
+    await assertMissing(`${archivePath}.partial`);
+    await assertMissing(path.join(outDir, "workspace-files.txt.partial"));
+
+    // 不依赖 pigz，用原 tar xzf - 完整还原（验证标准 tar.gz 格式双向兼容）
+    const noPigzBin = await createIsolatedBinDir(temp, "bin-restore-no-pigz", {});
+    assertOk(
+      runBash(
+        `source "$1"; frame_backup_prepare "$2"; frame_backup_decode "$3" | tar xzf - -C "$4"`,
+        [keysDir, archivePath, restoreDir],
+        { PATH: noPigzBin },
+      ),
+      "restore pigz-written archive without pigz",
+    );
+    assert.equal(sha256(await readFile(path.join(restoreDir, "agent", "media.bin"))), sampleHash);
+    assert.equal(await readFile(path.join(restoreDir, "agent", "marker.txt"), "utf8"), secretMarker);
+  });
+
+  await t.test("pigz 缺失时回退 gzip -1 与 gzip -dc，且旧 tar czf 归档与新归档均可还原", async () => {
+    const gzipLog = path.join(temp, "gzip-fallback.log");
+    const binDir = await createIsolatedBinDir(temp, "bin-no-pigz", {
+      gzip: `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(gzipLog)}
+exec ${JSON.stringify(realGzip)} "$@"
+`,
+    });
+    const outDir = path.join(temp, "backup-gzip");
+    const restoreNewDir = path.join(temp, "restore-gzip-new");
+    const restoreOldDir = path.join(temp, "restore-gzip-old");
+    await Promise.all([mkdir(outDir, { mode: 0o700 }), mkdir(restoreNewDir), mkdir(restoreOldDir)]);
+
+    const res = runBash(
+      `umask 077; source "$1"; frame_backup_prepare "$2"; frame_backup_write "$3" "$4"`,
+      [keysDir, srcDir, outDir],
+      { PATH: binDir },
+    );
+    assertOk(res, "frame_backup_write without pigz");
+    const stderrText = res.stderr.toString("utf8");
+    const match = timingRe.exec(stderrText);
+    assert.ok(match && match[1] === "gzip", `expected gzip timing line, got: ${stderrText}`);
+    const gzipCalls = (await readFile(gzipLog, "utf8")).trim().split("\n");
+    assert.deepEqual(gzipCalls, ["-1", "-dc"]);
+
+    const newArchive = path.join(outDir, "workspace.tar.gz.cms");
+    assert.equal((await stat(newArchive)).mode & 0o777, 0o600);
+    assertOk(
+      runBash(
+        `source "$1"; frame_backup_prepare "$2"; frame_backup_decode "$3" | tar xzf - -C "$4"`,
+        [keysDir, newArchive, restoreNewDir],
+        { PATH: binDir },
+      ),
+      "restore gzip -1 archive",
+    );
+    assert.equal(sha256(await readFile(path.join(restoreNewDir, "agent", "media.bin"))), sampleHash);
+
+    // 旧版 tar czf（默认 gzip -6）生成的 FRAME-CMS-1 归档同样可经原路径和 frame_backup_decompress 还原
+    const oldArchive = path.join(temp, "legacy-gzip6.tar.gz.cms");
+    assertOk(
+      runBash(
+        `source "$1"; frame_backup_prepare "$2"; tar czf - -C "$3" . | frame_backup_encode > "$4"`,
+        [keysDir, srcDir, oldArchive],
+        { PATH: binDir },
+      ),
+      "create old gzip -6 archive",
+    );
+    assertOk(
+      runBash(
+        `source "$1"; frame_backup_prepare "$2"; frame_backup_decode "$3" | tar xzf - -C "$4"`,
+        [keysDir, oldArchive, restoreOldDir],
+        { PATH: binDir },
+      ),
+      "restore old gzip -6 archive",
+    );
+    assert.equal(sha256(await readFile(path.join(restoreOldDir, "agent", "media.bin"))), sampleHash);
+    assert.equal(await readFile(path.join(restoreOldDir, "agent", "marker.txt"), "utf8"), secretMarker);
+  });
+
+  await t.test("pigz 写入中途失败绝不吞错或回退 gzip，不留原档/清单/partial，也不破坏已有原档", async (st) => {
+    const gzipSpyLog = path.join(temp, "gzip-must-not-run.log");
+    const binFailWrite = await createIsolatedBinDir(temp, "bin-pigz-fail-write", {
+      pigz: `#!/usr/bin/env bash
+set -euo pipefail
+# 写入部分压缩字节后中途异常退出，验证 pipefail + && 链不会生成假成功或回退 gzip。
+${JSON.stringify(realGzip)} -1 | head -c 4096 || true
+echo "simulated pigz mid-stream crash" >&2
+exit 1
+`,
+      gzip: `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(gzipSpyLog)}
+exec ${JSON.stringify(realGzip)} "$@"
+`,
+    });
+
+    await st.test("新目录与 if 条件调用均拒绝并零残留", async () => {
+      const failDir = path.join(temp, "backup-fail-mid");
+      await mkdir(failDir, { mode: 0o700 });
+      const res = runBash(
+        `source "$1"; frame_backup_prepare "$2"; if frame_backup_write "$3" "$4"; then echo FAKE_SUCCESS; exit 0; else exit 42; fi`,
+        [keysDir, srcDir, failDir],
+        { PATH: binFailWrite },
+      );
+      assert.equal(res.status, 42, `expected failure branch (42), got ${res.status}: ${res.stderr.toString("utf8")}`);
+      assert.equal(res.stdout.toString("utf8").includes("FAKE_SUCCESS"), false);
+      assert.equal(timingRe.test(res.stderr.toString("utf8")), false, "failed write must not emit success timing");
+      await assertMissing(path.join(failDir, "workspace.tar.gz.cms"));
+      await assertMissing(path.join(failDir, "workspace.tar.gz.cms.partial"));
+      await assertMissing(path.join(failDir, "workspace-files.txt"));
+      await assertMissing(path.join(failDir, "workspace-files.txt.partial"));
+      await assertMissing(gzipSpyLog);
+    });
+
+    await st.test("已有原档目录在 pigz 中途失败时原档与清单完整不变", async () => {
+      const keepDir = path.join(temp, "backup-keep-existing");
+      await mkdir(keepDir, { mode: 0o700 });
+      const noPigzBin = await createIsolatedBinDir(temp, "bin-seed-existing", {});
+      assertOk(
+        runBash(
+          `umask 077; source "$1"; frame_backup_prepare "$2"; frame_backup_write "$3" "$4"`,
+          [keysDir, srcDir, keepDir],
+          { PATH: noPigzBin },
+        ),
+        "seed existing backup",
+      );
+      const beforeArchiveHash = sha256(await readFile(path.join(keepDir, "workspace.tar.gz.cms")));
+      const beforeList = await readFile(path.join(keepDir, "workspace-files.txt"), "utf8");
+
+      const res = runBash(
+        `umask 077; source "$1"; frame_backup_prepare "$2"; frame_backup_write "$3" "$4"`,
+        [keysDir, srcDir, keepDir],
+        { PATH: binFailWrite },
+      );
+      assertRejected(res, "pigz mid-stream fail over existing", { requireZeroStdout: true });
+      assert.equal(sha256(await readFile(path.join(keepDir, "workspace.tar.gz.cms"))), beforeArchiveHash);
+      assert.equal(await readFile(path.join(keepDir, "workspace-files.txt"), "utf8"), beforeList);
+      await assertMissing(path.join(keepDir, "workspace.tar.gz.cms.partial"));
+      await assertMissing(path.join(keepDir, "workspace-files.txt.partial"));
+      await assertMissing(gzipSpyLog);
+    });
+
+    await st.test("回读阶段 pigz -dc -p 2 中途失败同样中止并不发布原档", async () => {
+      const binFailReadback = await createIsolatedBinDir(temp, "bin-pigz-fail-readback", {
+        pigz: `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == "-p 2 -1" ]]; then
+  exec ${JSON.stringify(realGzip)} -1
+fi
+echo "simulated pigz readback crash" >&2
+exit 1
+`,
+        gzip: `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(gzipSpyLog)}
+exec ${JSON.stringify(realGzip)} "$@"
+`,
+      });
+      const failRbDir = path.join(temp, "backup-fail-readback");
+      await mkdir(failRbDir, { mode: 0o700 });
+      const res = runBash(
+        `umask 077; source "$1"; frame_backup_prepare "$2"; frame_backup_write "$3" "$4"`,
+        [keysDir, srcDir, failRbDir],
+        { PATH: binFailReadback },
+      );
+      assertRejected(res, "pigz readback failure", { requireZeroStdout: true });
+      assert.equal(timingRe.test(res.stderr.toString("utf8")), false);
+      await assertMissing(path.join(failRbDir, "workspace.tar.gz.cms"));
+      await assertMissing(path.join(failRbDir, "workspace.tar.gz.cms.partial"));
+      await assertMissing(path.join(failRbDir, "workspace-files.txt"));
+      await assertMissing(path.join(failRbDir, "workspace-files.txt.partial"));
+      await assertMissing(gzipSpyLog);
+    });
+  });
+
+  await t.test("deploy-frame.sh 维护窗口计时点在正常恢复与失败恢复路径均保留脱敏秒差日志", async () => {
+    const deployText = await readFile(DEPLOY_SCRIPT, "utf8");
+    assert.ok(deployText.includes("maintenance_closed_sec=$SECONDS"));
+    assert.ok(deployText.includes('Frame maintenance window timing: closed_to_restored=%ss.'));
+    assert.ok(deployText.includes("if ((entry_changed)); then restore_entry; fi"));
+
+    // 校验正常恢复与失败回滚子壳内均继承 SECONDS 起点并仅输出脱敏整数秒差
+    const res = runBash(
+      `maintenance_closed_sec=$SECONDS
+       restore_entry() {
+         if [[ -n \${maintenance_closed_sec:-} ]]; then
+           printf 'Frame maintenance window timing: closed_to_restored=%ss.\\n' "$((SECONDS - maintenance_closed_sec))" >&2
+           maintenance_closed_sec=""
+         fi
+       }
+       ( set -e; restore_entry )
+       restore_entry`,
+      [],
+    );
+    assertOk(res, "maintenance timing normal and rollback subshell");
+    assert.equal(res.stdout.length, 0);
+    const lines = res.stderr.toString("utf8").trim().split("\n");
+    assert.equal(lines.length, 2);
+    for (const line of lines) {
+      assert.match(line, /^Frame maintenance window timing: closed_to_restored=\d+s\.$/);
+    }
   });
 });
