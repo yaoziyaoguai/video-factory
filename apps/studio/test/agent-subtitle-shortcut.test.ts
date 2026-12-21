@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import type {
   LocalCreationSpec,
   MediaContent,
+  ReviewConfirmation,
   ReviewContext,
   RevisionRef,
   SubtitleCues,
@@ -18,10 +19,12 @@ import { getArtifactRow, getRevisionRow, insertRevision } from "../src/server/ag
 import {
   claimNextRequest,
   emptyReferences,
+  getMessageRow,
   insertMessage,
   insertQueuedRequest,
   nextQueueSeq,
   nextSeq,
+  rowToMessage,
 } from "../src/server/agent/conversation-store.js";
 import {
   createWork,
@@ -44,11 +47,13 @@ import {
 import { runRow, snapshotFor } from "../src/server/agent/production-store.js";
 import {
   allocateUniformVideoSegments,
+  buildSubtitleApproveAndContinueButtonText,
   buildSubtitleContinueButtonText,
   COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
   MAX_COMPOSE_SUBTITLED_AUDIO_CANDIDATES,
   MAX_RENDER_OPERATION_INPUTS,
   resolveSubtitleShortcut,
+  resolveSubtitleUploadShortcut,
   SUBTITLE_FROM_UPLOAD_TOOL_NAME,
 } from "../src/server/agent/subtitle-shortcut.js";
 import { editSubtitles } from "../src/server/agent/subtitle-service.js";
@@ -309,6 +314,7 @@ async function setupEnv(t: TestContext, options?: { stockAssets?: readonly Stock
     text: string;
     uploads?: UploadAttachment[];
     reviewContext?: ReviewContext | null;
+    reviewConfirmation?: ReviewConfirmation | null;
     skillId?: string | null;
     claim?: boolean;
   }) => {
@@ -325,6 +331,16 @@ async function setupEnv(t: TestContext, options?: { stockAssets?: readonly Stock
         revisionId: input.reviewContext.source.revisionId,
       });
     }
+    if (input.reviewConfirmation && !("kind" in input.reviewConfirmation)) {
+      for (const item of input.reviewConfirmation.items) {
+        if (item.source.kind === "artifact_revision") {
+          references.artifacts.push({
+            artifactId: item.source.artifactId,
+            revisionId: item.source.revisionId,
+          });
+        }
+      }
+    }
     insertMessage(db, now, {
       id: messageId,
       conversationId,
@@ -339,6 +355,7 @@ async function setupEnv(t: TestContext, options?: { stockAssets?: readonly Stock
       references,
       ...(input.uploads?.length ? { uploads: input.uploads } : {}),
       reviewContext: input.reviewContext ?? null,
+      ...(input.reviewConfirmation ? { reviewConfirmation: input.reviewConfirmation } : {}),
     });
     insertQueuedRequest(db, now, {
       id: requestId,
@@ -1583,4 +1600,272 @@ test("compose_subtitled_audio honors full 23-clip render contract limit (>8 allo
   );
   assert.equal(steerInjected, true);
   assert.equal((envProbeRace.db.prepare("SELECT COUNT(*) AS cnt FROM production_runs WHERE work_id = ?").get(workPR.id) as { cnt: number }).cnt, 0);
+});
+
+test("resolveSubtitleShortcut & compose_subtitled_audio support one-step single-item approve_and_continue and keep strict guards", async t => {
+  const tmpMedia = await mkdtemp(path.join(tmpdir(), "frame-shortcut-ac-"));
+  t.after(() => rm(tmpMedia, { recursive: true, force: true }));
+  const clipPath = path.join(tmpMedia, "ac-1080p.mp4");
+  await makeMp4File(clipPath, 1920, 1080, 5, 30);
+  const clipBytes = await readFile(clipPath);
+
+  const env = await setupEnv(t, {
+    stockAssets: [{
+      id: 8001,
+      url: "https://videos.pexels.com/video-files/8001/ac-1080p.mp4",
+      width: 1920,
+      height: 1080,
+      durationSec: 5,
+      bytes: clipBytes,
+    }],
+  });
+  const audio = await env.seedUploadedMedia("morning-ac.wav", "audio", 3);
+
+  // 1) 单上传音频生成字幕 v1，再校对编辑为 v2（保持未认可状态）
+  const upReq = env.enqueueAndClaim({
+    text: "请给这段音频生成一版中文字幕草稿，保留原话，给我校对。",
+    uploads: [audio.attachment],
+  });
+  const v1Receipt = (await env.toolByName(SUBTITLE_FROM_UPLOAD_TOOL_NAME).execute("c-ac-up", {}, undefined, undefined, undefined as never)).details as SubtitleReceipt;
+  assert.ok(v1Receipt.workId);
+  env.finishRequest(upReq.requestId);
+
+  const subArt = getArtifactRow(env.db, env.owner, v1Receipt.artifact.artifactId)!;
+  const v2Receipt = editSubtitles(env.db, env.clock, subArt, {
+    commandId: "cmd-ac-edit-v2",
+    expectedRevision: 1,
+    baseRevisionId: v1Receipt.artifact.revisionId,
+    stylePreset: "clean_bottom",
+    cues: [
+      { id: "cue-1", startMs: 100, endMs: 1400, text: "一步认可并继续字幕" },
+      { id: "cue-2", startMs: 1500, endMs: 2800, text: "机密文本严禁拼入hint" },
+    ],
+  });
+  const work = requireWork(env.db, env.owner, env.conversationId, v1Receipt.workId);
+  const group = parseCreationState(work).groups[0]!;
+  const item = group.items[0]!;
+  const v1Rev = getRevisionRow(env.db, v1Receipt.artifact.artifactId, v1Receipt.artifact.revisionId)!;
+  const v2Rev = getRevisionRow(env.db, v2Receipt.artifact.artifactId, v2Receipt.artifact.revisionId)!;
+  const v1Source = { kind: "artifact_revision" as const, artifactId: v1Receipt.artifact.artifactId, revisionId: v1Receipt.artifact.revisionId, digest: v1Rev.digest };
+  const v2Source = { kind: "artifact_revision" as const, artifactId: v2Receipt.artifact.artifactId, revisionId: v2Receipt.artifact.revisionId, digest: v2Rev.digest };
+  const oneStepText = buildSubtitleApproveAndContinueButtonText(item.label, 2);
+
+  // 2) 未落认可事实前：即使带着 review_confirmation_json.approve_and_continue 也被 verifyBoundContinueSource / resolvedSubtitle 拒绝
+  const unapprovedAc = env.enqueueAndClaim({
+    text: oneStepText,
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: v2Source }],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, unapprovedAc.requestId, unapprovedAc.messageId), null);
+  env.finishRequest(unapprovedAc.requestId);
+
+  // 3) 真实一步认可并继续（先写入消息 + 记录真实认可事实，模拟 agent-service.ts sendReviewConfirmation 事务结果）
+  const oneStepReq = env.enqueueAndClaim({
+    text: oneStepText,
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: v2Source }],
+    },
+    claim: false,
+  });
+  recordWorkReviewConfirmation(env.db, env.clock(), env.scope, {
+    workId: work.id,
+    groupId: group.id,
+    action: "approve_and_continue",
+    items: [{ itemId: item.id, source: v2Source }],
+  }, { kind: "user_message", messageId: oneStepReq.messageId });
+
+  // 负例 A：纯认可（action=approve）绝不命中快捷继续
+  const pureApprove = env.enqueueAndClaim({
+    text: oneStepText,
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve",
+      items: [{ itemId: item.id, source: v2Source }],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, pureApprove.requestId, pureApprove.messageId), null);
+  env.finishRequest(pureApprove.requestId);
+
+  // 负例 B：多项 approve_and_continue 绝不命中快捷继续
+  const multiItemsAc = env.enqueueAndClaim({
+    text: oneStepText,
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [
+        { itemId: item.id, source: v2Source },
+        { itemId: "item-extra", source: v2Source },
+      ],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, multiItemsAc.requestId, multiItemsAc.messageId), null);
+  env.finishRequest(multiItemsAc.requestId);
+
+  // 负例 C：过时 v1、错作品、自由改写文案、误用两步旧文案、旧版无来源 continue、互斥字段并存、上传+确认并存均拒绝
+  const staleV1Ac = env.enqueueAndClaim({
+    text: buildSubtitleApproveAndContinueButtonText(item.label, 1),
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: v1Source }],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, staleV1Ac.requestId, staleV1Ac.messageId), null);
+  env.finishRequest(staleV1Ac.requestId);
+
+  const wrongWorkAc = env.enqueueAndClaim({
+    text: oneStepText,
+    reviewConfirmation: {
+      workId: "work-other",
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: v2Source }],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, wrongWorkAc.requestId, wrongWorkAc.messageId), null);
+  env.finishRequest(wrongWorkAc.requestId);
+
+  const extraPrefAc = env.enqueueAndClaim({
+    text: `${oneStepText}请顺便配一首付费BGM并改成竖屏。`,
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: v2Source }],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, extraPrefAc.requestId, extraPrefAc.messageId), null);
+  env.finishRequest(extraPrefAc.requestId);
+
+  const mismatchedOldTextAc = env.enqueueAndClaim({
+    text: buildSubtitleContinueButtonText(item.label, 2),
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: v2Source }],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, mismatchedOldTextAc.requestId, mismatchedOldTextAc.messageId), null);
+  env.finishRequest(mismatchedOldTextAc.requestId);
+
+  const legacyUnboundContinue = env.enqueueAndClaim({
+    text: buildSubtitleContinueButtonText(item.label, 2),
+    reviewContext: { workId: work.id, groupId: group.id, intent: "continue" },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, legacyUnboundContinue.requestId, legacyUnboundContinue.messageId), null);
+  env.finishRequest(legacyUnboundContinue.requestId);
+
+  const bothFieldsReq = env.enqueueAndClaim({
+    text: oneStepText,
+    reviewContext: { workId: work.id, groupId: group.id, intent: "continue", itemId: item.id, source: v2Source },
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: v2Source }],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleShortcut(env.db, bothFieldsReq.requestId, bothFieldsReq.messageId), null);
+  env.finishRequest(bothFieldsReq.requestId);
+
+  const uploadPlusConfReq = env.enqueueAndClaim({
+    text: "请给这段音频生成一版中文字幕草稿，给我校对。",
+    uploads: [audio.attachment],
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: v2Source }],
+    },
+    claim: false,
+  });
+  assert.equal(resolveSubtitleUploadShortcut(env.db, uploadPlusConfReq.requestId, uploadPlusConfReq.messageId), null);
+  assert.equal(resolveSubtitleShortcut(env.db, uploadPlusConfReq.requestId, uploadPlusConfReq.messageId), null);
+  env.finishRequest(uploadPlusConfReq.requestId);
+
+  // 4) 失败重试场景：由 rowToMessage 投影一步消息得到的精确 reviewContext 发起重试（review_context_json + 一步原按钮文案）同样命中快捷继续
+  const projectedOneStep = rowToMessage(getMessageRow(env.db, env.owner, oneStepReq.messageId)!);
+  assert.deepEqual(projectedOneStep.reviewContext, {
+    workId: work.id,
+    groupId: group.id,
+    intent: "continue",
+    itemId: item.id,
+    source: v2Source,
+  });
+  const retryFromOneStep = env.enqueueAndClaim({
+    text: projectedOneStep.text,
+    reviewContext: projectedOneStep.reviewContext,
+    claim: false,
+  });
+  const retryShortcut = resolveSubtitleShortcut(env.db, retryFromOneStep.requestId, retryFromOneStep.messageId);
+  assert.ok(retryShortcut && retryShortcut.kind === "continue");
+  assert.equal(retryShortcut.subtitleSource.revisionId, v2Receipt.artifact.revisionId);
+  env.finishRequest(retryFromOneStep.requestId);
+
+  // 5) 正例主链路：领取一步 approve_and_continue 请求 -> 命中 resolveSubtitleShortcut -> search_materials -> compose_subtitled_audio 完整落地
+  const claimed = claimNextRequest(env.db, env.clock(), env.conversationId);
+  assert.ok(claimed && claimed.row.id === oneStepReq.requestId);
+  env.holder.current = {
+    actorId: env.owner,
+    conversationId: env.conversationId,
+    requestId: oneStepReq.requestId,
+    executionEpoch: claimed.epoch,
+    target: null,
+    actionSourceMessageId: oneStepReq.messageId,
+  };
+
+  const shortcut = resolveSubtitleShortcut(env.db, oneStepReq.requestId, oneStepReq.messageId);
+  assert.ok(shortcut && shortcut.kind === "continue");
+  assert.equal(shortcut.workId, work.id);
+  assert.equal(shortcut.subtitleRevisionNumber, 2);
+  assert.equal(shortcut.subtitleSource.revisionId, v2Receipt.artifact.revisionId);
+  assert.doesNotMatch(shortcut.hint, /机密文本|morning-ac\.wav|一步认可并继续字幕/);
+
+  const searchRes = await env.toolByName("search_materials").execute(
+    "c-ac-search",
+    { kind: "video", query: "morning", limit: 1, workId: work.id },
+    undefined,
+    undefined,
+    undefined as never,
+  );
+  const candId = (JSON.parse((searchRes.content[0] as { text: string }).text) as { results: Array<{ candidateId: string }> }).results[0]!.candidateId;
+  const composeRes = await env.toolByName(COMPOSE_SUBTITLED_AUDIO_TOOL_NAME).execute(
+    "c-ac-compose",
+    { candidateIds: [candId] },
+    undefined,
+    undefined,
+    undefined as never,
+  );
+  const runId = (composeRes.details as { runId?: string })?.runId;
+  assert.ok(typeof runId === "string" && runId.startsWith("run-"));
+  const snap = snapshotFor(env.db, runRow(env.db, runId));
+  assert.equal(snap.kind, "local");
+  const spec = snap.spec as LocalCreationSpec;
+  assert.equal(spec.purpose, "production");
+  assert.equal(spec.reviewInputs.length, 1);
+  if (spec.reviewInputs[0]!.source.kind === "artifact_revision") {
+    assert.equal(spec.reviewInputs[0]!.source.revisionId, v2Receipt.artifact.revisionId);
+  }
+  assert.equal(resolveSubtitleShortcut(env.db, oneStepReq.requestId, oneStepReq.messageId), null, "在途制作冻结后应退出快捷路径");
+  env.finishRequest(oneStepReq.requestId);
 });

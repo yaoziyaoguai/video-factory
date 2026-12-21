@@ -10,7 +10,7 @@ import { fauxAssistantMessage, fauxToolCall, getCurrentTools, getSystemMessageTe
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { AgentService } from "../src/server/agent/agent-service.js";
 import { getArtifactRow, insertRevision } from "../src/server/agent/artifact-store.js";
-import { nextSeq } from "../src/server/agent/conversation-store.js";
+import { getMessageRow, nextSeq, rowToMessage } from "../src/server/agent/conversation-store.js";
 import { createWork, parseCreationState, recordWorkReviewConfirmation, requireWork, setReviewItemDraft } from "../src/server/agent/creative-work.js";
 import { openAgentDatabase, type AgentDatabase } from "../src/server/agent/db.js";
 import { readWorkDirectorMemoryRow, upsertWorkDirectorMemory } from "../src/server/agent/director/work-memory.js";
@@ -37,6 +37,7 @@ import { ProductionService } from "../src/server/agent/production-service.js";
 import { ProductionWorker } from "../src/server/agent/production-worker.js";
 import { SkillPackages } from "../src/server/agent/skill-packages.js";
 import {
+  buildSubtitleApproveAndContinueButtonText,
   buildSubtitleContinueButtonText,
   COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
   SUBTITLE_FROM_UPLOAD_TOOL_NAME,
@@ -469,6 +470,7 @@ async function seedApprovedSubtitleContinueState(
   conversationId: string,
   durationMs: number,
   mp4Path: string,
+  options?: { approve?: boolean },
 ): Promise<{
   workId: string;
   groupId: string;
@@ -479,6 +481,7 @@ async function seedApprovedSubtitleContinueState(
   subV2: { artifactId: string; revisionId: string; digest: string; revisionNumber: number };
   videoBlob: { id: string; digest: string };
   continueInput: MessageInput;
+  approveAndContinueInput: MessageInput;
 }> {
   const pexelsConfigured = harness.db.prepare("SELECT revision FROM free_service_settings WHERE service_id = 'pexels'").get() as { revision: number } | undefined;
   if (!pexelsConfigured) {
@@ -530,26 +533,35 @@ async function seedApprovedSubtitleContinueState(
     { groupId: group.id, itemId: item.id },
     { kind: "artifact_revision", artifactId: v2.artifact.artifactId, revisionId: v2.artifact.revisionId, digest: v2Row.digest },
   );
-  recordWorkReviewConfirmation(
-    harness.db,
-    "2026-12-20T09:01:30.000Z",
-    { ownerId: OWNER_ID, conversationId },
-    {
-      workId: work.id,
-      groupId: group.id,
-      action: "approve",
-      items: [{
-        itemId: item.id,
-        source: { kind: "artifact_revision", artifactId: v2.artifact.artifactId, revisionId: v2.artifact.revisionId, digest: v2Row.digest },
-      }],
-    },
-    { kind: "user_message", messageId: `msg-approve-${randomUUID().slice(0, 6)}` },
-  );
-  const confirmedState = parseCreationState(requireWork(harness.db, OWNER_ID, conversationId, work.id));
-  const confirmationId = confirmedState.groups[0]!.items[0]!.confirmationId!;
-  assert.ok(confirmationId, "应落库真实 confirmationId");
+  let confirmationId = "";
+  if (options?.approve !== false) {
+    recordWorkReviewConfirmation(
+      harness.db,
+      "2026-12-20T09:01:30.000Z",
+      { ownerId: OWNER_ID, conversationId },
+      {
+        workId: work.id,
+        groupId: group.id,
+        action: "approve",
+        items: [{
+          itemId: item.id,
+          source: { kind: "artifact_revision", artifactId: v2.artifact.artifactId, revisionId: v2.artifact.revisionId, digest: v2Row.digest },
+        }],
+      },
+      { kind: "user_message", messageId: `msg-approve-${randomUUID().slice(0, 6)}` },
+    );
+    const confirmedState = parseCreationState(requireWork(harness.db, OWNER_ID, conversationId, work.id));
+    confirmationId = confirmedState.groups[0]!.items[0]!.confirmationId!;
+    assert.ok(confirmationId, "应落库真实 confirmationId");
+  }
 
   const videoBlob = await harness.blobs.persistFromFileAsync(OWNER_ID, conversationId, mp4Path, "video/mp4", 7000);
+  const subV2Source = {
+    kind: "artifact_revision" as const,
+    artifactId: v2.artifact.artifactId,
+    revisionId: v2.artifact.revisionId,
+    digest: v2Row.digest,
+  };
   const continueText = buildSubtitleContinueButtonText(item.label, v2.revisionNumber);
   const continueInput: MessageInput = {
     commandId: `cmd-continue-${randomUUID().slice(0, 6)}`,
@@ -564,13 +576,24 @@ async function seedApprovedSubtitleContinueState(
       groupId: group.id,
       itemId: item.id,
       intent: "continue",
-      source: {
-        kind: "artifact_revision",
-        artifactId: v2.artifact.artifactId,
-        revisionId: v2.artifact.revisionId,
-        digest: v2Row.digest,
-      },
+      source: subV2Source,
     },
+  };
+  const approveAndContinueInput: MessageInput = {
+    commandId: `cmd-approve-continue-${randomUUID().slice(0, 6)}`,
+    text: buildSubtitleApproveAndContinueButtonText(item.label, v2.revisionNumber),
+    mode: "new",
+    target: null,
+    skillId: null,
+    proposalRef: null,
+    steerRequestId: null,
+    reviewConfirmation: {
+      workId: work.id,
+      groupId: group.id,
+      action: "approve_and_continue",
+      items: [{ itemId: item.id, source: subV2Source }],
+    },
+    reviewContext: null,
   };
   return {
     workId: work.id,
@@ -582,13 +605,14 @@ async function seedApprovedSubtitleContinueState(
     subV2: { artifactId: v2.artifact.artifactId, revisionId: v2.artifact.revisionId, digest: v2Row.digest, revisionNumber: v2.revisionNumber },
     videoBlob: { id: videoBlob.id, digest: videoBlob.digest },
     continueInput,
+    approveAndContinueInput,
   };
 }
 
 function makeSubtitledRenderProjectArgs(
   seeded: Awaited<ReturnType<typeof seedApprovedSubtitleContinueState>>,
   durationMs: number,
-  options: { title: string; purpose: "production" | "draft"; workId?: string } = { title: "清晨口播成片", purpose: "production" },
+  options: { title: string; purpose: "production" | "draft"; workId?: string; confirmationId?: string } = { title: "清晨口播成片", purpose: "production" },
 ): ToolRenderProject {
   const subtitleSource = {
     kind: "artifact_revision" as const,
@@ -603,6 +627,7 @@ function makeSubtitledRenderProjectArgs(
     digest: seeded.audio.digest,
   };
   const sameWork = (options.workId ?? seeded.workId) === seeded.workId;
+  const confirmationId = options.confirmationId ?? seeded.confirmationId;
   return {
     workId: options.workId ?? seeded.workId,
     title: options.title,
@@ -610,7 +635,7 @@ function makeSubtitledRenderProjectArgs(
     purpose: options.purpose,
     inputSources: sameWork ? [audioSource, subtitleSource] : [audioSource],
     reviewInputs: options.purpose === "production" && sameWork
-      ? [{ groupId: seeded.groupId, itemId: seeded.itemId, source: subtitleSource, confirmationId: seeded.confirmationId }]
+      ? [{ groupId: seeded.groupId, itemId: seeded.itemId, source: subtitleSource, confirmationId }]
       : [],
     operations: [{
       operationId: "mix",
@@ -1408,5 +1433,218 @@ describe("Pi 原生工具收窄、下载进度与渲染快收尾受控集成回�
       harnessFallback.progressEvents.some(ev => ev.label === "导入素材（50%，3.0 MB / 6.0 MB）"),
       `import_material 应通过 onUpdate 上报格式化下载进度，实得: ${JSON.stringify(harnessFallback.progressEvents.map(e => e.label))}`,
     );
+  });
+
+  test("5. 一步「认可并继续」经真实 AgentExecutor 入口：命中 activeShortcut 与后备快收尾；带其他要求不抢先收尾；失败重试续走快路径；纯认可零调用", async t => {
+    const root = await mkdtemp(path.join(tmpdir(), "frame-fast-approve-continue-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { durationMs } = await setupStubAsr(t, root);
+    const mp4Path = path.join(root, "bg-ac.mp4");
+    const videoBytes = await makeSyntheticMp4(mp4Path, 7);
+
+    const harness = await buildFastTurnHarness(t, root, {
+      videoBytes,
+      onComposeSubtitledAudio: async ({ realExecute }) => {
+        const realResult = await realExecute();
+        return { useReal: true, realResult };
+      },
+    });
+
+    // 5a) 单音频字幕一步 approve_and_continue 经真实 executor 入口：触发 hasShortcutTrigger -> activeShortcut 收窄工具 -> 2 次请求快收尾
+    const convShortcut = harness.service.createConversation(OWNER_ID, { commandId: "cmd-ac-sc-conv", title: "一步快路径" }).conversation.id;
+    const seededSc = await seedApprovedSubtitleContinueState(harness, root, convShortcut, durationMs, mp4Path, { approve: false });
+    let scTools: string[] = [];
+    let scGuidance = "";
+    let scCalls = 0;
+    let scNextTools: string[] = [];
+    harness.host.faux!.setResponses([
+      ctx => {
+        scCalls += 1;
+        scTools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
+        scGuidance = systemGuidanceOf(ctx);
+        return fauxAssistantMessage([fauxToolCall("search_materials", { query: "sunrise", kind: "video", limit: 3, workId: seededSc.workId })]);
+      },
+      ctx => {
+        scCalls += 1;
+        return fauxAssistantMessage([fauxToolCall(COMPOSE_SUBTITLED_AUDIO_TOOL_NAME, { candidateIds: [latestSearchCandidateId(ctx)] })]);
+      },
+      ctx => {
+        scCalls += 1;
+        scNextTools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
+        return fauxAssistantMessage("后续普通对话已恢复完整工具集。");
+      },
+    ]);
+    await harness.service.sendMessage(OWNER_ID, convShortcut, seededSc.approveAndContinueInput);
+    await waitIdle(harness.db, convShortcut);
+    assert.equal(scCalls, 2, "一步认可并继续经真实 executor 入口命中 activeShortcut 后，应在 compose_subtitled_audio 后零额外回合快收尾");
+    assert.deepEqual(scTools, [COMPOSE_SUBTITLED_AUDIO_TOOL_NAME, "search_materials"]);
+    assert.match(scGuidance, /\[frame-turn-guidance\]/);
+    assert.match(scGuidance, /compose_subtitled_audio/);
+    const scReply = harness.db.prepare(
+      "SELECT text FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY created_seq DESC LIMIT 1",
+    ).get(convShortcut) as { text: string };
+    assert.match(scReply.text, /已提交本地渲染任务/);
+    assert.match(scReply.text, /工作台状态卡为准/);
+
+    // 下一普通回合恢复完整工具，无快捷工具残留
+    await harness.service.sendMessage(OWNER_ID, convShortcut, {
+      commandId: "cmd-ac-sc-next",
+      text: "成片出来后提醒我。",
+      mode: "new",
+      target: null,
+      skillId: null,
+      proposalRef: null,
+      steerRequestId: null,
+    });
+    await waitIdle(harness.db, convShortcut);
+    assert.equal(scCalls, 3);
+    assert.ok(scNextTools.includes("read_work") && scNextTools.includes("render_project"));
+    assert.equal(scNextTools.includes(COMPOSE_SUBTITLED_AUDIO_TOOL_NAME), false);
+
+    // 5b) 导演记忆存在约束（activeShortcut 未命中）时，一步 approve_and_continue 经后备分支 resolveRenderFastFinishWorkId 快收尾
+    const convFallback = harness.service.createConversation(OWNER_ID, { commandId: "cmd-ac-fb-conv", title: "一步后备快收尾" }).conversation.id;
+    const seededFb = await seedApprovedSubtitleContinueState(harness, root, convFallback, durationMs, mp4Path, { approve: false });
+    upsertWorkDirectorMemory(harness.db, NOW, { ownerId: OWNER_ID, conversationId: convFallback }, {
+      workId: seededFb.workId,
+      constraints: ["保持明亮自然色温"],
+    });
+    let fbTools: string[] = [];
+    let fbCalls = 0;
+    harness.host.faux!.setResponses([
+      ctx => {
+        fbCalls += 1;
+        fbTools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
+        const liveConfId = parseCreationState(requireWork(harness.db, OWNER_ID, convFallback, seededFb.workId)).groups[0]!.items[0]!.confirmationId!;
+        assert.ok(liveConfId, "一步认可并继续应已在接收事务内写入真实 confirmationId");
+        return fauxAssistantMessage([
+          fauxToolCall("update_work_memory", { workId: seededFb.workId, constraints: ["片尾留白 0.5 秒"] }),
+          fauxToolCall("render_project", makeSubtitledRenderProjectArgs(seededFb, durationMs, {
+            title: "一步后备成片",
+            purpose: "production",
+            confirmationId: liveConfId,
+          }) as never),
+        ]);
+      },
+    ]);
+    await harness.service.sendMessage(OWNER_ID, convFallback, seededFb.approveAndContinueInput);
+    await waitIdle(harness.db, convFallback);
+    assert.equal(fbCalls, 1, "一步认可并继续在无 activeShortcut 时经后备分支也应 1 次请求快收尾");
+    assert.ok(fbTools.includes("render_project") && !fbTools.includes(COMPOSE_SUBTITLED_AUDIO_TOOL_NAME), "存在记忆约束时应走完整 Pi 工具集而非捷径工具");
+    assert.ok(readWorkDirectorMemoryRow(harness.db, OWNER_ID, convFallback, seededFb.workId)!.memory.constraints.includes("片尾留白 0.5 秒"));
+
+    // 5c) 反例：一步 approve_and_continue 夹带其他要求 -> 既不进 activeShortcut，也绝不在 render_project 后抢先收尾，完整 Pi 兜底
+    const convExtra = harness.service.createConversation(OWNER_ID, { commandId: "cmd-ac-extra-conv", title: "一步带其他要求不截断" }).conversation.id;
+    const seededExtra = await seedApprovedSubtitleContinueState(harness, root, convExtra, durationMs, mp4Path, { approve: false });
+    let extraTools: string[] = [];
+    let extraGuidance = "";
+    let extraCalls = 0;
+    let extraLocalRuns: Array<{ state: string; title: string }> | undefined;
+    harness.host.faux!.setResponses([
+      ctx => {
+        extraCalls += 1;
+        extraTools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
+        extraGuidance = systemGuidanceOf(ctx);
+        const liveConfId = parseCreationState(requireWork(harness.db, OWNER_ID, convExtra, seededExtra.workId)).groups[0]!.items[0]!.confirmationId!;
+        return fauxAssistantMessage([
+          fauxToolCall("render_project", makeSubtitledRenderProjectArgs(seededExtra, durationMs, {
+            title: "主片成片",
+            purpose: "production",
+            confirmationId: liveConfId,
+          }) as never),
+        ]);
+      },
+      ctx => {
+        extraCalls += 1;
+        extraLocalRuns = currentFrameStateOf(ctx)?.currentRequestLocalRuns as Array<{ state: string; title: string }> | undefined;
+        return fauxAssistantMessage("主片已提交，下面继续为你准备预告方案与清单。");
+      },
+    ]);
+    await harness.service.sendMessage(OWNER_ID, convExtra, {
+      ...seededExtra.approveAndContinueInput,
+      commandId: "cmd-ac-extra-send",
+      text: `${seededExtra.approveAndContinueInput.text} 做完另出一条预告并整理清单。`,
+    });
+    await waitIdle(harness.db, convExtra);
+    assert.equal(extraCalls, 2, "带额外要求的一步认可并继续绝不得抢先收尾");
+    assert.ok(extraTools.includes("render_project") && !extraTools.includes(COMPOSE_SUBTITLED_AUDIO_TOOL_NAME));
+    assert.doesNotMatch(extraGuidance, /\[frame-turn-guidance\]/);
+    assert.equal(extraLocalRuns?.length, 1);
+    assert.equal(extraLocalRuns?.[0]?.title, "主片成片");
+
+    // 5d) 一步 approve_and_continue 失败后用 rowToMessage 投影重试（review_context_json + 一步原按钮文案）经真实 executor 入口仍命中 activeShortcut；
+    //     且纯认可（action=approve）绝不触发继续或任何模型调用。
+    const convRetry = harness.service.createConversation(OWNER_ID, { commandId: "cmd-ac-retry-conv", title: "一步失败重试快路径" }).conversation.id;
+    const seededRetry = await seedApprovedSubtitleContinueState(harness, root, convRetry, durationMs, mp4Path, { approve: false });
+    let retryCalls = 0;
+    let retryTools: string[] = [];
+    harness.host.faux!.setResponses([
+      () => {
+        retryCalls += 1;
+        throw new Error("simulated provider error on first attempt");
+      },
+      ctx => {
+        retryCalls += 1;
+        retryTools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
+        return fauxAssistantMessage([fauxToolCall("search_materials", { query: "ocean", kind: "video", limit: 3, workId: seededRetry.workId })]);
+      },
+      ctx => {
+        retryCalls += 1;
+        return fauxAssistantMessage([fauxToolCall(COMPOSE_SUBTITLED_AUDIO_TOOL_NAME, { candidateIds: [latestSearchCandidateId(ctx)] })]);
+      },
+    ]);
+    const firstAttempt = await harness.service.sendMessage(OWNER_ID, convRetry, seededRetry.approveAndContinueInput);
+    await waitIdle(harness.db, convRetry);
+    assert.equal(retryCalls, 1);
+    const failedRow = getMessageRow(harness.db, OWNER_ID, firstAttempt.receipt.messageId)!;
+    const projectedFailed = rowToMessage(failedRow);
+    assert.equal(projectedFailed.reviewContext?.intent, "continue");
+    assert.equal(projectedFailed.reviewContext?.itemId, seededRetry.itemId);
+
+    // 模拟前端 useTurnRetry 重试（只带 projected reviewContext + 原文本，无 reviewConfirmation）
+    await harness.service.sendMessage(OWNER_ID, convRetry, {
+      commandId: "cmd-ac-retry-2",
+      text: projectedFailed.text,
+      mode: "new",
+      target: null,
+      skillId: null,
+      proposalRef: null,
+      steerRequestId: null,
+      reviewContext: projectedFailed.reviewContext,
+    });
+    await waitIdle(harness.db, convRetry);
+    assert.equal(retryCalls, 3, "失败重试转成精确 continue 后经真实入口命中 activeShortcut 并在 2 步内快收尾");
+    assert.deepEqual(retryTools, [COMPOSE_SUBTITLED_AUDIO_TOOL_NAME, "search_materials"]);
+
+    // 纯认可（action=approve）零模型调用，不触发继续
+    const convApproveOnly = harness.service.createConversation(OWNER_ID, { commandId: "cmd-ao-conv", title: "纯认可不触发继续" }).conversation.id;
+    const seededAo = await seedApprovedSubtitleContinueState(harness, root, convApproveOnly, durationMs, mp4Path, { approve: false });
+    let approveOnlyCalls = 0;
+    harness.host.faux!.setResponses([
+      () => {
+        approveOnlyCalls += 1;
+        return fauxAssistantMessage("纯认可绝不应触发模型调用。");
+      },
+    ]);
+    const aoRes = await harness.service.sendMessage(OWNER_ID, convApproveOnly, {
+      ...seededAo.approveAndContinueInput,
+      commandId: "cmd-ao-send",
+      reviewConfirmation: {
+        workId: seededAo.workId,
+        groupId: seededAo.groupId,
+        action: "approve",
+        items: [{
+          itemId: seededAo.itemId,
+          source: {
+            kind: "artifact_revision",
+            artifactId: seededAo.subV2.artifactId,
+            revisionId: seededAo.subV2.revisionId,
+            digest: seededAo.subV2.digest,
+          },
+        }],
+      },
+    });
+    await waitIdle(harness.db, convApproveOnly);
+    assert.equal(aoRes.receipt.state, "completed");
+    assert.equal(approveOnlyCalls, 0, "纯认可绝不得排队或调用模型");
   });
 });

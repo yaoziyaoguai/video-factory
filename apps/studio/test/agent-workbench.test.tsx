@@ -5961,4 +5961,93 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
     expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
     view3.unmount();
   });
+
+  it("S22 回归：单项一步认可并继续回合失败后，点「重试本轮」携带服务端投影的精确 itemId/source 继续且不伪造或重发认可", async () => {
+    localStorage.clear();
+    const conv = conversationFixture("conv-retry-ac-bound", "一步继续失败重试", 1);
+    const boundSource = {
+      kind: "artifact_revision" as const,
+      artifactId: "art-sub-1",
+      revisionId: "art-sub-1-rev-2",
+      digest: "sha256:sub2digest",
+    };
+    const projectedReviewContext = {
+      workId: "work-sub-1",
+      groupId: "grp-sub-1",
+      intent: "continue" as const,
+      itemId: "item-sub-1",
+      source: boundSource,
+    };
+    const originalText = "认可「字幕」v2 这版字幕并继续制作。";
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const snap = snapshotFixture(conv, {
+      messages: [
+        messageFixture({
+          id: "msg-ac-fail-1",
+          requestId: "req-ac-fail-1",
+          role: "user",
+          text: originalText,
+          state: "failed",
+          reviewContext: projectedReviewContext,
+        }),
+        messageFixture({
+          id: "ntc-ac-fail-1",
+          requestId: "req-ac-fail-1",
+          role: "system_notice",
+          kind: "notice",
+          text: "文本模型请求超时，已提交的内容保持不变；请稍后重试。",
+        }),
+      ],
+    });
+    installWorkbenchRoutes({
+      conversations: [conv],
+      snapshots: { [conv.id]: snap },
+      onRequest: (url, call) => {
+        if (call.method === "POST" && url.endsWith(`/conversations/${conv.id}/messages`)) {
+          sentBodies.push(call.body as Record<string, unknown>);
+          const queuedMsg = messageFixture({
+            id: "msg-ac-retry-2",
+            requestId: "req-ac-retry-2",
+            role: "user",
+            text: originalText,
+            state: "queued",
+            reviewContext: projectedReviewContext,
+          });
+          snap.messages.items = [...snap.messages.items, queuedMsg];
+          return {
+            status: 202,
+            body: {
+              receiptId: "rcp-ac-retry-2",
+              requestId: "req-ac-retry-2",
+              messageId: queuedMsg.id,
+              state: "queued",
+              replayed: false,
+              runId: null,
+            },
+          };
+        }
+        if (call.method === "GET" && url.endsWith("/messages/msg-ac-retry-2")) {
+          return {
+            status: 200,
+            body: messageFixture({
+              id: "msg-ac-retry-2",
+              requestId: "req-ac-retry-2",
+              role: "user",
+              text: originalText,
+              state: "queued",
+              reviewContext: projectedReviewContext,
+            }),
+          };
+        }
+        return null;
+      },
+    });
+    const view = renderTrackedAt(`/agent/${conv.id}`);
+    await userEvent.click(await screen.findByRole("button", { name: "重试本轮" }));
+    await waitFor(() => expect(sentBodies).toHaveLength(1));
+    expect(sentBodies[0]!.text).toBe(originalText);
+    expect(sentBodies[0]!.reviewContext).toEqual(projectedReviewContext);
+    expect(sentBodies[0]!.reviewConfirmation).toBeUndefined();
+    view.unmount();
+  });
 });

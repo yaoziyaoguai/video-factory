@@ -69,18 +69,37 @@ const EN_DISQUALIFIER = /(?:^|[.!?;,\n]\s*)(?:how|what|why|when|where|which|who|
 
 // —— 简明双轴正向意图 ——
 // 轴 1：明确指向最终完整成片/合并成片终点（允许自然形容词与常见量词，如“完整横屏成片”“一部60秒广告成片”“直接交可继续修改的成片”“从素材到成片”“原片生成后直接帮我剪到10秒”）。
-const ZH_COMPLETE_DELIVERABLE = /(?:完整(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|广告片|专题片|微电影|vlog|短片|视频|成片|作品|片子)|最终(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|短片|视频|成片|作品)|(?:合并|拼|剪|混剪|合成)成片|(?:做|制作|改|剪|拼|合成|产出|交付)成?(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?(?:\d+(?:\.\d+)?\s*(?:秒钟?|分钟|s)|[一二两半]\s*分钟)\s*(?:的)?)?(?:完整的?|最终的?)?(?:[^\n,，。!！?？;；]{0,10})?成片|(?:直接|最后|一步到位)(?:交|交付|给|交给|发|发给|产出|输出|要)(?:我)?(?:一条|一段|一个|一部|一支)?(?:(?:完整的?|最终的?)(?:[^\n,，。!！?？;；]{0,12})?(?:成片|视频|短片|宣传片|广告片|专题片|作品|片子)|(?:[^\n,，。!！?？;；]{0,12})?成片)|(?:直接|一口气|全程|从头到尾)(?:做|制作|产出|交付)(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?\d{1,3}\s*(?:秒钟?|s)\s*(?:的)?)?(?:完整的?)?(?:[^\n,，。!！?？;；]{0,10})?(?:成片|宣传片|广告片|短片|视频)|从(?:生成|素材|脚本|零|头)到(?:成片|交付)|(?:(?:原片|素材|镜头|视频|生产|制作)?(?:生成|出片|出好|跑|制作)(?:完|完成|结束|好)?(?:原片|素材|镜头|视频)?了?(?:之?后)?)[^。!！?？;；\n]{0,14}(?:直接|自动)?(?:帮我?|给我?)?(?:剪到|剪成|裁到|裁成|合并到|合并成|拼到|拼成|剪辑到|剪辑成)\s*\d{1,3}\s*(?:秒钟?|s\b))/i;
+const ZH_DELEGATION_DURATION_SRC =
+  String.raw`(?:\d{1,2}\s*分(?:钟)?\s*(?:\d{1,2}\s*秒钟?|半)|\d{1,4}(?:\.\d+)?\s*(?:秒钟?|分钟|s\b)|[一二两三四五六七八九十半]\s*分钟)`;
+const ZH_COMPLETE_DELIVERABLE = new RegExp(
+  String.raw`(?:完整(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|广告片|专题片|微电影|vlog|短片|视频|成片|作品|片子|导览片?)|最终(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|短片|视频|成片|作品|导览片?)|(?:合并|拼|剪|混剪|合成)成片|(?:做|制作|改|剪|拼|合成|产出|交付)成?(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?${ZH_DELEGATION_DURATION_SRC}\s*(?:的)?)?(?:完整的?|最终的?)?(?:[^\n,，。!！?？;；]{0,10})?成片|(?:直接|最后|一步到位)(?:交|交付|给|交给|发|发给|产出|输出|要)(?:我)?(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?${ZH_DELEGATION_DURATION_SRC}\s*(?:的)?)?(?:(?:完整的?|最终的?)(?:[^\n,，。!！?？;；]{0,12})?(?:成片|视频|短片|宣传片|广告片|专题片|作品|片子|导览片?)|(?:[^\n,，。!！?？;；]{0,12})?成片)|(?:直接|一口气|全程|从头到尾)(?:做|制作|产出|交付)(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?${ZH_DELEGATION_DURATION_SRC}\s*(?:的)?)?(?:完整的?)?(?:[^\n,，。!！?？;；]{0,10})?(?:成片|宣传片|广告片|短片|视频|导览片?)|从(?:生成|素材|脚本|零|头)到(?:成片|交付)|(?:(?:原片|素材|镜头|视频|生产|制作)?(?:生成|出片|出好|跑|制作)(?:完|完成|结束|好)?(?:原片|素材|镜头|视频)?了?(?:之?后)?)[^。!！?？;；\n]{0,14}(?:直接|自动)?(?:帮我?|给我?)?(?:剪到|剪成|裁到|裁成|合并到|合并成|拼到|拼成|剪辑到|剪辑成)\s*${ZH_DELEGATION_DURATION_SRC})`,
+  "i",
+);
 
 // 轴 2：明确授予端到端全权/全流程/生成与剪辑双托付/出片后自动接续，或明确要求直接交付成片/按批素材剪完完整成片。
-const ZH_END_TO_END_DELEGATION = /(?:全权(?:委托|托给|交给|负责|交由|授权)?|完全(?:委托|交给你?)|授权你?(?:直接|自动|全程)?|全程(?:委托|交给|自动|搞定|负责)|从头到尾|(?:都|全部|全都|全)?(?:交给你|托给你|包了|全包)|(?:都|全部|全都|全)(?:由你(?:来(?:做|弄|搞|处理|负责|完成|选|定)?|决定|安排|处理|搞定|来选|负责|包办|完成)?|搞定|包办)|(?:生成|制作|拍摄|出片)[^,，。!！?？;；\n]{0,6}(?:和|与|及|、|跟|加|以及)[^,，。!！?？;；\n]{0,6}(?:剪辑|混剪|合并|拼接|后期|合成)[^,，。!！?？;；\n]{0,10}(?:都|全|全部)?(?:由你|交给你?|你(?:来|都))|你(?:都|来|自己)(?:搞定|选|决定|考虑|安排|负责|处理|包了)|从(?:生成|素材|脚本|零)到(?:剪辑|渲染|成片|交付)|(?:剪辑|配音|字幕|音乐|渲染)[^。!！?？;；\n]{0,16}(?:都|全|全部)?(?:交给你?|由你(?:来|负责|搞定|决定|安排|处理)?|你(?:都|来)?(?:搞定|选|配|处理))|(?:(?:原片|素材|镜头|视频|生产|制作)?(?:生成|出片|出好|跑|制作|做|剪|合成)(?:完|完成|结束|好)?(?:原片|素材|镜头|视频)?了?(?:之?后)?|确认(?:制作|提案)?(?:并?出片|后))[^。!！?？;；\n]{0,14}(?:直接|自动)?(?:帮我?|给我?)?(?:自动)?(?:接续|继续|合并|拼接|拼成|拼到|混剪|剪辑|剪成|剪好|剪完|剪到|裁成|裁到|合成)|先(?:做|生成|出|配|录|准备|跑)[^。!！?？;；\n]{0,28}(?:配音|旁白|人声|语音|音频|字幕|音乐|配乐|原片|镜头|素材)[^。!！?？;；\n]{0,16}(?:然后|再|并|接着|随后|完成后|好了后?)[^。!！?？;；\n]{0,10}(?:直接|自动)?(?:接着|继续|顺手)?(?:剪完|剪成|剪好|混剪|合并|拼完|拼成|合成|做完|交付)|自动(?:接续|继续(?:本地)?(?:剪|合|拼|混剪|成片))|(?:直接|一步到位)(?:交|交付|给|给我|交给|交给我|发|发我|发给|发给我|出|产出|输出|做|做成|制作|剪|剪成|剪好|合并|合并成|拼|拼成|混剪|合成)(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?\d{1,3}\s*(?:秒钟?|s)\s*(?:的)?)?(?:(?:完整|最终)(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|广告片|专题片|微电影|vlog|短片|视频|成片|作品|片子)|(?:[^\n,，。!！?？;；]{0,12})?成片)|把(?:这批|这些|已有|已备好|备好|上传|前面|刚才)[^。!！?？;；\n]{0,16}(?:素材|原片|镜头|片子|片段)[^。!！?？;；\n]{0,12}(?:剪成|剪好|剪辑成|合并成|拼成|混剪成|合成|做成)(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?\d{1,3}\s*(?:秒钟?|s)\s*(?:的)?)?(?:[^\n,，。!！?？;；]{0,12})?(?:完整|最终)(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|广告片|专题片|微电影|vlog|短片|视频|成片|作品|片子)|(?:剪成|剪好|剪辑成|合并成|拼成|混剪成|合成)(?:一条|一段|一个|一部|一支)?(?:[^\n,，。!！?？;；]{0,12})?(?:完整|最终)(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|广告片|专题片|微电影|vlog|短片|视频|成片|作品|片子)(?:[^,，。!！?？;；\n]{0,6})(?:再?(?:给|发)我|交给我|交付|发给我)|__NO_WAIT_PERMISSION__)/i;
+const ZH_END_TO_END_DELEGATION = new RegExp(
+  String.raw`(?:全权(?:委托|托给|交给|负责|交由|授权)?|完全(?:委托|交给你?)|授权你?(?:直接|自动|全程)?|全程(?:委托|交给|自动|搞定|负责)|从头到尾|(?:都|全部|全都|全)?(?:交给你|托给你|包了|全包)|(?:都|全部|全都|全)(?:由你(?:来(?:做|弄|搞|处理|负责|完成|选|定)?|决定|安排|处理|搞定|来选|负责|包办|完成)?|搞定|包办)|(?:生成|制作|拍摄|出片)[^,，。!！?？;；\n]{0,6}(?:和|与|及|、|跟|加|以及)[^,，。!！?？;；\n]{0,6}(?:剪辑|混剪|合并|拼接|后期|合成)[^,，。!！?？;；\n]{0,10}(?:都|全|全部)?(?:由你|交给你?|你(?:来|都))|你(?:都|来|自己)(?:搞定|选|决定|考虑|安排|负责|处理|包了)|从(?:生成|素材|脚本|零)到(?:剪辑|渲染|成片|交付)|(?:剪辑|配音|字幕|音乐|渲染)[^。!！?？;；\n]{0,16}(?:都|全|全部)?(?:交给你?|由你(?:来|负责|搞定|决定|安排|处理)?|你(?:都|来)?(?:搞定|选|配|处理))|(?:(?:原片|素材|镜头|视频|生产|制作)?(?:生成|出片|出好|跑|制作|做|剪|合成)(?:完|完成|结束|好)?(?:原片|素材|镜头|视频)?了?(?:之?后)?|确认(?:制作|提案)?(?:并?出片|后))[^。!！?？;；\n]{0,14}(?:直接|自动)?(?:帮我?|给我?)?(?:自动)?(?:接续|继续|合并|拼接|拼成|拼到|混剪|剪辑|剪成|剪好|剪完|剪到|裁成|裁到|合成)|先(?:做|生成|出|配|录|准备|跑)[^。!！?？;；\n]{0,28}(?:配音|旁白|人声|语音|音频|字幕|音乐|配乐|原片|镜头|素材)[^。!！?？;；\n]{0,16}(?:然后|再|并|接着|随后|完成后|好了后?)[^。!！?？;；\n]{0,10}(?:直接|自动)?(?:接着|继续|顺手)?(?:剪完|剪成|剪好|混剪|合并|拼完|拼成|合成|做完|交付)|自动(?:接续|继续(?:本地)?(?:剪|合|拼|混剪|成片))|(?:直接|一步到位)(?:交|交付|给|给我|交给|交给我|发|发我|发给|发给我|出|产出|输出|做|做成|制作|剪|剪成|剪好|合并|合并成|拼|拼成|混剪|合成)(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?${ZH_DELEGATION_DURATION_SRC}\s*(?:的)?)?(?:(?:完整|最终)(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|广告片|专题片|微电影|vlog|短片|视频|成片|作品|片子|导览片?)|(?:[^\n,，。!！?？;；]{0,12})?成片)|把(?:这批|这些|已有|已备好|备好|上传|前面|刚才)[^。!！?？;；\n]{0,16}(?:素材|原片|镜头|片子|片段)[^。!！?？;；\n]{0,12}(?:剪成|剪好|剪辑成|合并成|拼成|混剪成|合成|做成)(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?${ZH_DELEGATION_DURATION_SRC}\s*(?:的)?)?(?:[^\n,，。!！?？;；]{0,12})?(?:完整|最终)(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|广告片|专题片|微电影|vlog|短片|视频|成片|作品|片子|导览片?)|(?:剪成|剪好|剪辑成|合并成|拼成|混剪成|合成)(?:一条|一段|一个|一部|一支)?(?:(?:约|大约|大概)?${ZH_DELEGATION_DURATION_SRC}\s*(?:的)?)?(?:[^\n,，。!！?？;；]{0,12})?(?:完整|最终)(?:的)?(?:[^\n,，。!！?？;；]{0,12})?(?:宣传片|广告片|专题片|微电影|vlog|短片|视频|成片|作品|片子|导览片?)(?:[^,，。!！?？;；\n]{0,6})(?:再?(?:给|发)我|交给我|交付|发给我)|__NO_WAIT_PERMISSION__)`,
+  "i",
+);
 
 const EN_FULL_FILM_DELEGATION = /\b(?:fully\s+delegate|full\s+delegation|handle\s+everything|end[- ]to[- ]end|from\s+generation\s+to\s+editing|authorize\s+you\s+to\s+automatically)\b[^.!?\n]{0,90}\b(?:complete\s+(?:film|video)|final\s+(?:film|cut|video)|assemble|merge|edit|deliver)\b|\b(?:once|after)\s+(?:the\s+)?(?:clips?|shots?|run|generation)\s+(?:finish(?:es)?|complete(?:s)?|are\s+ready)\b[^.!?\n]{0,40}\b(?:automatically|directly)\s+(?:continue|assemble|merge|edit|cut|stitch|deliver)\b[^.!?\n]{0,40}\b(?:final|complete|cut|film|video|deliver)\b/i;
 
+// 明确全面停手/取消当前制作（区别于“仅暂缓剪辑/只要原片/取消自动续剪/等一下先看字幕”）。
+const ZH_EXPLICIT_STOP_OR_CANCEL =
+  /(?:^|[,，。!！?？;；\s])(?:现在|先|请(?:先)?|麻烦(?:先)?|帮我(?:先)?|还是(?:先)?|快|赶紧|立刻|马上)?(?:停|停手|停一?下|停住|停吧|停掉|停止(?:制作|执行|处理|任务|当前|生成)?|先停(?:着|一?下|住|一会儿?)?|暂停(?:制作|执行|处理|任务|当前|一?下)?|中止(?:当前|任务|制作|执行)?|取消(?:制作|执行|任务|当前|掉)?|放弃(?:当前|制作|任务)?|先?别动|不要动|别再动|都先?不做(?:了)?|别(?:做了|弄了|搞了|跑了|动了|继续了?)|(?:不要|不用)(?:做了|弄了|搞了|继续了?)|先不(?:做了|弄了|搞了|继续了?)|先别(?:做了|弄了|搞了|继续了?)|先?算了|先放着|先放一放)(?:再说|再看|再定|再决定|吧|哈|呀|啊|哦|啦|呢|了)?(?=$|[,，。!！?？;；\s])/;
+const EN_EXPLICIT_STOP_OR_CANCEL =
+  /(?:^|[.!?;,\n]\s*)(?:please\s+)?(?:stop(?:\s+(?:now|here|this|it|working|generating|making|everything))?|hold\s+(?:on|off|everything)|pause(?:\s+(?:now|this|it|everything))?|cancel(?:\s+(?:this|it|everything))?|abort(?:\s+(?:this|it|everything))?|don'?t\s+(?:move|touch\s+anything)|never\s*mind)(?=$|[.!?;,\n\s])/i;
+const REPORTED_STOP_CLAUSE_PREFIX =
+  /^(?:(?:他|她|他们|她们|别人|同事|老板|客户|朋友|导演|产品|文档里?|系统里?|上面|前面)(?:刚才|刚刚|之前|上次|上轮|有|曾)?(?:说|提到|提过|写着|写道|让|叫|建议|要求)|原话是|举例(?:来说|说)?|比如(?:说)?|(?:he|she|they|someone|boss|client|colleague|the\s+doc)\s+(?:said|told|asked|mentioned|wrote|suggested)\b)/iu;
+
 // 显式取消、停手、等待或撤销委托授权的表达（命中即明确记为 user_cancelled_or_deferred）。
 const ZH_EXPLICIT_CANCEL_CONTINUATION = new RegExp(
-  `(?:取消|停止|中止|撤[回销]|收回|放弃|关掉|关闭|别再|不要再?|不需要再?|先别(?:着急|急着?|忙着?)?|暂不|先不|别)[^,，。!！?？;；\\n]{0,6}(?:自动|接续|继续(?:剪|合|拼|混剪|成片)|剪辑|(?<!跳)剪(?!掉(?:原声|声音|音频|人声|对白|旁白|配乐|音乐))|合并|拼接|混剪|合成|渲染|出片)|(?:等(?:我|用户)?(?:看完|看过|确认|说|决定)|先看看?原片|先预览|只看原片|只要[^,，。!！?？;；\\n]{0,6}原片|${ZH_PARTIAL_ONLY_ACTION_SRC}|改主意了?|不用自动|别自动|不要自动|不需要自动|暂缓|暂停|稍后再?(?:剪|合|拼)|之后(?:再|全权|剪|合|拼)|(?:撤销|撤回|取消|收回)(?:委托|授权))|(?:^|[,，。!！?？;；\\s])(?:先|请先?|麻烦先?|还是先?|快|赶紧|立刻|马上)?(?:停|停手|停一?下|停住|停吧|停止(?:制作|处理|任务|当前)?|先停(?:着|一?下|住|一会儿?)?|中止(?:当前|任务)?|取消(?:委托|任务|当前|掉)?|撤[回销](?:委托|授权|当前)?|放弃(?:当前)?|等一?下|等一?等|先?等等|先?等一?会(?:儿)?|先?别动|不要动|别再动|别(?:做了|弄了|搞了|跑了|动了|继续了?)|(?:不要|不用)(?:做了|弄了|搞了|继续了?)|先不(?:做了|弄了|搞了|继续了?)|先?算了|先放着|先放一放)(?:再说|再看|再定|再决定|吧|哈|呀|啊|哦|啦|呢|了)?(?=$|[,，。!！?？;；\\s])`,
+  `(?:取消|停止|中止|撤[回销]|收回|放弃|关掉|关闭|别再|不要再?|不需要再?|先别(?:着急|急着?|忙着?)?|暂不|先不|别)[^,，。!！?？;；\\n]{0,6}(?:自动|接续|继续(?:剪|合|拼|混剪|成片)|剪辑|(?<!跳)剪(?!掉(?:原声|声音|音频|人声|对白|旁白|配乐|音乐))|合并|拼接|混剪|合成|渲染|出片)|(?:等(?:我|用户)?(?:看完|看过|确认|说|决定)|先看看?原片|先预览|只看原片|只要[^,，。!！?？;；\\n]{0,6}原片|${ZH_PARTIAL_ONLY_ACTION_SRC}|改主意了?|不用自动|别自动|不要自动|不需要自动|暂缓|暂停|稍后再?(?:剪|合|拼)|之后(?:再|全权|剪|合|拼)|(?:撤销|撤回|取消|收回)(?:委托|授权))|(?:^|[,，。!！?？;；\\s])(?:先|请先?|麻烦先?|还是先?|快|赶紧|立刻|马上)?(?:取消(?:委托|掉)?|撤[回销](?:委托|授权|当前)?|等一?下|等一?等|先?等等|先?等一?会(?:儿)?)(?:再说|再看|再定|再决定|吧|哈|呀|啊|哦|啦|呢|了)?(?=$|[,，。!！?？;；\\s])|${ZH_EXPLICIT_STOP_OR_CANCEL.source}`,
 );
-const EN_EXPLICIT_CANCEL_CONTINUATION = /\b(?:cancel|stop|abort|pause|hold\s+off(?:\s+on)?|don'?t|do\s+not|never|skip)\b[^.!?\n]{0,32}\b(?:auto(?:matic(?:ally)?)?|continu(?:e|ation)|edit(?:ing)?|cut(?:ting)?|merg(?:e|ing)|assembl(?:e|y|ing)|stitch(?:ing)?)\b|\b(?:wait\s+(?:for\s+me|until|a\s+(?:sec|second|moment|minute))|preview\s+only|just\s+preview|raw\s+clips?\s+only|changed\s+my\s+mind|revoke\s+(?:the\s+)?(?:delegation|authorization|permission|consent))\b|(?:^|[.!?;,\n]\s*)(?:please\s+)?(?:stop(?:\s+(?:now|here|this|it|working))?|wait(?:\s+(?:up|please))?|hold\s+(?:on|off|everything)|pause(?:\s+(?:now|this|it))?|cancel(?:\s+(?:this|it|everything))?|abort(?:\s+(?:this|it))?|don'?t\s+(?:move|touch\s+anything)|never\s*mind)(?=$|[.!?;,\n\s])/i;
+const EN_EXPLICIT_CANCEL_CONTINUATION = new RegExp(
+  String.raw`\b(?:cancel|stop|abort|pause|hold\s+off(?:\s+on)?|don'?t|do\s+not|never|skip)\b[^.!?\n]{0,32}\b(?:auto(?:matic(?:ally)?)?|continu(?:e|ation)|edit(?:ing)?|cut(?:ting)?|merg(?:e|ing)|assembl(?:e|y|ing)|stitch(?:ing)?)\b|\b(?:wait\s+(?:for\s+me|until|a\s+(?:sec|second|moment|minute))|preview\s+only|just\s+preview|raw\s+clips?\s+only|changed\s+my\s+mind|revoke\s+(?:the\s+)?(?:delegation|authorization|permission|consent))\b|(?:^|[.!?;,\n]\s*)(?:please\s+)?wait(?:\s+(?:up|please))?(?=$|[.!?;,\n\s])|${EN_EXPLICIT_STOP_OR_CANCEL.source}`,
+  "i",
+);
 
 // 纯只读进度/状态/耗时/结果/卡顿询问（先剥句尾纯语气助词再统一匹配，供跨供应商上传回指跳过只读询问）。
 const TRAILING_PARTICLES = /[啊呀呢哦哈啦嘛咯呗~～]+$/;
@@ -113,9 +132,14 @@ const ZH_EXPLICIT_INSTRUCTION_CHANGE = new RegExp(
 const EN_EXPLICIT_INSTRUCTION_CHANGE =
   /\b(?:change\s+(?:it|this|the\s+\w+(?:\s+\w+)?)\s+to|replace\s+.+\s+with|switch\s+(?:it|this)?\s*to|use\s+.+\s+instead|(?:don'?t|do\s+not|stop|never|no\s+longer)\s+(?:use\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:old|previous|original|raw|current|voice|photo|image|face|clip|shot|audio|material|asset)|(?:send|share|upload|transmit)\b[^.!?\n]{0,24}\b(?:externally|outside|model|third[- ]party))|(?:remove|delete)\s+the\s+(?:music|bgm|audio|voice|subtitles?|clip|shot|narration)\b|redo\b|regenerate\b)/i;
 
+export const MAX_SINGLE_RENDER_DURATION_SECONDS = 120;
+
 export interface FullFilmDelegationMatch {
   delegated: boolean;
+  /** v1 兼容目标时长（仅 <=120s 时填充，超过 120s 为 null）。 */
   targetDurationSeconds: number | null;
+  /** 真实明确目标总长（正安全整数秒，支持 >120s 如 121/180，不丢长目标）。 */
+  requestedDurationSeconds: number | null;
   reason: string;
 }
 
@@ -182,56 +206,103 @@ export function isolateCurrentTurnClause(cleaned: string): { current: string; ha
   return { current: tail, hadHistoryWithoutCurrent: tail.length === 0 };
 }
 
+const ZH_MINUTE_NUMERALS: Record<string, number> = {
+  半: 30,
+  一: 60,
+  二: 120,
+  两: 120,
+  三: 180,
+  四: 240,
+  五: 300,
+  六: 360,
+  七: 420,
+  八: 480,
+  九: 540,
+  十: 600,
+};
+
 const ZH_DURATION_TOKEN_SRC =
-  String.raw`(?:\d{1,2}\s*分(?:钟)?\s*(?:\d{1,2}\s*秒钟?|半)|\d{1,3}(?:\.\d+)?\s*(?:分钟|秒钟?|s\b)|(?:一|二|两|半)\s*分钟)`;
+  String.raw`(?:(?:\d+|[一二两三四五六七八九十])\s*分(?:钟)?\s*(?:\d{1,2}\s*秒钟?|半)|\d+(?:\.\d+)?\s*(?:分钟|秒钟?|s\b)|[一二两三四五六七八九十半]\s*分钟)`;
 const ZH_EXPLICIT_TARGET_DURATION_RE = new RegExp(
   String.raw`(?:做成|改成|改到|改剪[成到]|剪[成到]|剪辑[成到]|精剪[成到]|重剪[成到]|裁[成到]|压缩[成到]|缩[成到]|缩短[成到]|缩减[成到]|延长[成到]|拉长[成到]|合并[成到]|拼[成到])\s*(?:一?[条段个部支])?\s*(?:约|大约|大概)?\s*(${ZH_DURATION_TOKEN_SRC})|(?:目标(?:时长)?|成片(?:时长)?)\s*(?:为|是|[:：])?\s*(?:约|大约|大概)?\s*(${ZH_DURATION_TOKEN_SRC})`,
   "i",
 );
 const ZH_GENERAL_TARGET_DURATION_RE = new RegExp(
-  String.raw`(?:一条|完整|短片|视频|宣传片|横屏|竖屏|做|拍)\s*(?:约|大约|大概)?\s*(${ZH_DURATION_TOKEN_SRC})|(?:约|大约|大概)?\s*(${ZH_DURATION_TOKEN_SRC})\s*(?:的)?(?:完整|最终|企业|高清|精剪)?(?:宣传片|成片|短片|视频|Flow|横屏|竖屏)`,
+  String.raw`(?:一[条段个部支]|完整|短片|视频|宣传片|导览片?|横屏|竖屏|做|拍)\s*(?:约|大约|大概)?\s*(${ZH_DURATION_TOKEN_SRC})|(?:约|大约|大概)?\s*(${ZH_DURATION_TOKEN_SRC})\s*(?:的)?(?:完整|最终|企业|高清|精剪)?(?:宣传片|广告片|导览片?|成片|短片|微电影|视频|片子|作品|Flow|横屏|竖屏)`,
   "i",
 );
 
-function parseDurationTokenSeconds(token: string): number | null {
+function parseDurationTokenSeconds(token: string, maxSeconds?: number): number | null {
   const s = token.trim();
-  const minSec = /^(\d{1,2})\s*分(?:钟)?\s*(?:(\d{1,2})\s*秒钟?|(半))$/.exec(s);
+  const minSec = /^(\d+|[一二两三四五六七八九十])\s*分(?:钟)?\s*(?:(\d{1,2})\s*秒钟?|(半))$/.exec(s);
   if (minSec) {
-    const total = Number(minSec[1]) * 60 + (minSec[3] ? 30 : Number(minSec[2]));
-    return Number.isInteger(total) && total >= 1 && total <= 120 ? total : null;
+    const mins = /^\d+$/.test(minSec[1]!) ? Number(minSec[1]) : (ZH_MINUTE_NUMERALS[minSec[1]!] ?? 0) / 60;
+    const total = mins * 60 + (minSec[3] ? 30 : Number(minSec[2]));
+    return Number.isSafeInteger(total) && total >= 1 && (maxSeconds === undefined || total <= maxSeconds) ? total : null;
   }
-  const zhMin = /^(一|二|两|半)\s*分钟$/.exec(s);
+  const zhMin = /^([一二两三四五六七八九十半])\s*分钟$/.exec(s);
   if (zhMin) {
-    return zhMin[1] === "半" ? 30 : zhMin[1] === "一" ? 60 : 120;
+    const total = ZH_MINUTE_NUMERALS[zhMin[1]!];
+    return total !== undefined && (maxSeconds === undefined || total <= maxSeconds) ? total : null;
   }
-  const numUnit = /^(\d{1,3}(?:\.\d+)?)\s*(分钟?|秒钟?|s)$/i.exec(s);
+  const numUnit = /^(\d+(?:\.\d+)?)\s*(分钟|秒钟?|s)$/i.exec(s);
   if (!numUnit) return null;
   const raw = Number(numUnit[1]) * (numUnit[2]!.startsWith("分") ? 60 : 1);
   const rounded = Math.round(raw);
-  if (Math.abs(raw - rounded) > 1e-6 || rounded < 1 || rounded > 120) return null;
+  if (Math.abs(raw - rounded) > 1e-6 || !Number.isSafeInteger(rounded) || rounded < 1) return null;
+  if (maxSeconds !== undefined && rounded > maxSeconds) return null;
   return rounded;
 }
 
-export function extractTargetDurationSeconds(text: string): number | null {
+/** 提取用户明确要求的目标总长（正安全整数秒，支持 >120s 如 121/180；隔离引文、内嵌讲稿与纯历史回忆）。 */
+export function extractRequestedDurationSeconds(text: string): number | null {
   const { instruction } = splitInstructionAndEmbeddedScript(text);
-  const normalized = instruction.normalize("NFKC");
+  const cleaned = stripQuoted(instruction);
+  if (!cleaned) return null;
+  const { current, hadHistoryWithoutCurrent } = isolateCurrentTurnClause(cleaned);
+  if (hadHistoryWithoutCurrent || !current) return null;
   for (const regex of [ZH_EXPLICIT_TARGET_DURATION_RE, ZH_GENERAL_TARGET_DURATION_RE]) {
-    const zhMatch = regex.exec(normalized);
+    const zhMatch = regex.exec(current);
     const token = zhMatch?.[1] ?? zhMatch?.[2];
     if (token) {
       const value = parseDurationTokenSeconds(token);
       if (value !== null) return value;
     }
   }
-  const enMatch = /\b(\d{1,3}(?:\.\d+)?)\s*(s|sec|secs|seconds?|min|mins|minutes?)\s+(?:complete|final|film|cut|video|clip|promo)\b/i.exec(normalized)
-    ?? /\b(?:final|complete|target)\s+(?:film|cut|video)\s+(?:of|to)\s+(\d{1,3}(?:\.\d+)?)\s*(s|sec|secs|seconds?|min|mins|minutes?)\b/i.exec(normalized);
+  const enMatch = /\b(\d+(?:\.\d+)?)(?:\s+|-)(s|sec|secs|seconds?|min|mins|minutes?)\s+(?:complete|final|film|cut|video|clip|promo)\b/i.exec(current)
+    ?? /\b(?:final|complete|target)\s+(?:film|cut|video)\s+(?:of|to)\s+(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|min|mins|minutes?)\b/i.exec(current);
   if (enMatch) {
     const scale = /^m/i.test(enMatch[2]!) ? 60 : 1;
     const raw = Number(enMatch[1]) * scale;
     const value = Math.round(raw);
-    if (Math.abs(raw - value) <= 1e-6 && value >= 1 && value <= 120) return value;
+    if (Math.abs(raw - value) <= 1e-6 && Number.isSafeInteger(value) && value >= 1) {
+      return value;
+    }
   }
   return null;
+}
+
+/** v1 兼容单次渲染目标时长（严格限 1..120s，超过 120s 返回 null；总长请使用 extractRequestedDurationSeconds）。 */
+export function extractTargetDurationSeconds(text: string): number | null {
+  const requested = extractRequestedDurationSeconds(text);
+  return requested !== null && requested <= MAX_SINGLE_RENDER_DURATION_SECONDS ? requested : null;
+}
+
+const ZH_RAW_CLIPS_ONLY_RE =
+  /(?:(?:只|仅)(?:要|需|需要|交|出|生成|给|留|保留)(?:几|两|一|三|四|五|六|七|八|\d+)?(?:条|段|镜|个)?原片|先(?:(?:交付|交|出|给|发)(?:(?:我|用户)(?:看(?:一?下|看)?|过目)?)?|让我(?:看(?:一?下|看)?|过目))(?:全部|这[几两一三四五\d]?条?)?原片(?![的\s]*(?:第?\s*\d|画面|帧|角色|人物|口型|字幕|对白|声音|原声|时长|问题))|\b(?:raw\s+clips?\s+only|only\s+(?:the\s+)?raw\s+clips?)\b)/i;
+
+/** 判定本轮是否明确要求“只出原片/先出原片（不做自动剪辑成片）”。 */
+export function isRawClipsOnlyIntent(text: string): boolean {
+  const { instruction, embeddedScript } = splitInstructionAndEmbeddedScript(text);
+  const rawCleaned = stripQuoted(instruction);
+  if (embeddedScript) {
+    const tail = stripQuoted(extractEmbeddedScriptTailFlowText(embeddedScript));
+    if (tail && ZH_RAW_CLIPS_ONLY_RE.test(tail)) return true;
+  }
+  if (!rawCleaned) return false;
+  const { current, hadHistoryWithoutCurrent } = isolateCurrentTurnClause(rawCleaned);
+  if (hadHistoryWithoutCurrent || !current) return false;
+  return ZH_RAW_CLIPS_ONLY_RE.test(current);
 }
 
 export function extractEmbeddedScriptTailFlowText(embeddedScript: string): string {
@@ -251,9 +322,15 @@ export function extractEmbeddedScriptTailFlowText(embeddedScript: string): strin
 }
 
 export function detectFullFilmDelegation(text: string): FullFilmDelegationMatch {
+  const deny = (reason: string): FullFilmDelegationMatch => ({
+    delegated: false,
+    targetDurationSeconds: null,
+    requestedDurationSeconds: null,
+    reason,
+  });
   const { instruction, embeddedScript } = splitInstructionAndEmbeddedScript(text);
   const rawCleaned = stripQuoted(instruction);
-  if (!rawCleaned) return { delegated: false, targetDurationSeconds: null, reason: "empty" };
+  if (!rawCleaned) return deny("empty");
   if (embeddedScript) {
     const cleanedScript = stripQuoted(embeddedScript)
       .replace(ZH_NO_WAIT_PERMISSION, " ")
@@ -266,17 +343,17 @@ export function detectFullFilmDelegation(text: string): FullFilmDelegationMatch 
       || EN_EXPLICIT_CANCEL_CONTINUATION.test(cleanedScript)
       || (tailFlow && (ZH_RAW_ONLY_OR_NEGATION.test(tailFlow) || ZH_EXPLICIT_CANCEL_CONTINUATION.test(tailFlow)))
     ) {
-      return { delegated: false, targetDurationSeconds: null, reason: "defer_or_negation_in_tail" };
+      return deny("defer_or_negation_in_tail");
     }
   }
   if (rawCleaned.includes("?") || rawCleaned.includes("？")) {
-    return { delegated: false, targetDurationSeconds: null, reason: "question_mark" };
+    return deny("question_mark");
   }
 
   // 历史对比先隔离：如“上次全权委托你做成片，这次只要两段原片”只按“这次...”判定，绝不误放。
   const { current, hadHistoryWithoutCurrent } = isolateCurrentTurnClause(rawCleaned);
   if (hadHistoryWithoutCurrent) {
-    return { delegated: false, targetDurationSeconds: null, reason: "history_only" };
+    return deny("history_only");
   }
 
   // 将“不用等我/无需再问”替换为显式放行标记，防止被后续“不用/等我”否定与延后护栏误伤。
@@ -287,34 +364,78 @@ export function detectFullFilmDelegation(text: string): FullFilmDelegationMatch 
     .trim();
 
   if (ZH_QUESTION_OR_STATUS.test(guarded)) {
-    return { delegated: false, targetDurationSeconds: null, reason: "question_or_status" };
+    return deny("question_or_status");
+  }
+  if (ZH_EXPLICIT_STOP_OR_CANCEL.test(guarded) || EN_EXPLICIT_STOP_OR_CANCEL.test(guarded)) {
+    return deny("explicit_stop_or_cancel");
   }
   if (ZH_RAW_ONLY_OR_NEGATION.test(guarded)) {
-    return { delegated: false, targetDurationSeconds: null, reason: "negation_or_raw_only" };
+    return deny("negation_or_raw_only");
   }
   if (ZH_DEFER_OR_CONDITION.test(guarded)) {
-    return { delegated: false, targetDurationSeconds: null, reason: "defer_or_condition" };
+    return deny("defer_or_condition");
   }
   if (ZH_META_OR_REPORTED.test(guarded)) {
-    return { delegated: false, targetDurationSeconds: null, reason: "meta_or_reported" };
+    return deny("meta_or_reported");
   }
   if (EN_DISQUALIFIER.test(guarded)) {
-    return { delegated: false, targetDurationSeconds: null, reason: "en_disqualifier" };
+    return deny("en_disqualifier");
   }
   if (/(?:先(?:出|跑|做|给)(?:个|一条|一段)?小样|参考图风险先小样|先验证小样)/.test(guarded)) {
-    return { delegated: false, targetDurationSeconds: null, reason: "sample_first" };
+    return deny("sample_first");
   }
 
   const matchedZh = ZH_COMPLETE_DELIVERABLE.test(guarded) && ZH_END_TO_END_DELEGATION.test(guarded);
   const matchedEn = EN_FULL_FILM_DELEGATION.test(guarded);
   if (!matchedZh && !matchedEn) {
-    return { delegated: false, targetDurationSeconds: null, reason: "no_explicit_delegation" };
+    return deny("no_explicit_delegation");
   }
+  const requestedDurationSeconds = extractRequestedDurationSeconds(current);
   return {
     delegated: true,
-    targetDurationSeconds: extractTargetDurationSeconds(current),
+    targetDurationSeconds:
+      requestedDurationSeconds !== null && requestedDurationSeconds <= MAX_SINGLE_RENDER_DURATION_SECONDS
+        ? requestedDurationSeconds
+        : null,
+    requestedDurationSeconds,
     reason: "explicit_full_film_delegation",
   };
+}
+
+function stripReportedStopSentences(text: string): string {
+  return text
+    .split(/(?<=[。！？!?;；\n])/u)
+    .map(part => part.trim())
+    .filter(part => part.length > 0 && !REPORTED_STOP_CLAUSE_PREFIX.test(part))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * 判定本轮用户是否下达明确全面停手/取消指令（与“仅暂缓剪辑/只要原片/仅等确认”分离）。
+ * 复用现有停止正则，隔离引文、免等待短语、内嵌讲稿正文、他人转述与历史对比，供冻结事实与多消息聚合共用。
+ */
+export function isExplicitStopOrCancel(text: string): boolean {
+  const { instruction, embeddedScript } = splitInstructionAndEmbeddedScript(text);
+  const check = (segment: string): boolean => {
+    const cleaned = stripReportedStopSentences(
+      stripQuoted(segment)
+        .replace(ZH_NO_WAIT_PERMISSION, " ")
+        .replace(EN_NO_WAIT_PERMISSION, " ")
+        .replace(/\s+/g, " ")
+        .trim(),
+    );
+    if (!cleaned) return false;
+    const { current, hadHistoryWithoutCurrent } = isolateCurrentTurnClause(cleaned);
+    if (hadHistoryWithoutCurrent || !current) return false;
+    return ZH_EXPLICIT_STOP_OR_CANCEL.test(current) || EN_EXPLICIT_STOP_OR_CANCEL.test(current);
+  };
+  if (embeddedScript) {
+    const tail = extractEmbeddedScriptTailFlowText(embeddedScript);
+    if (tail && check(tail)) return true;
+  }
+  return check(instruction);
 }
 
 export function isContinuationCancelOrDefer(text: string): boolean {

@@ -19,7 +19,7 @@ export type { ProposalFocusTarget };
 import { WorkCenter } from "./WorkCenter.js";
 import {
   MaterialBatchCard, StandaloneScriptApproval, WorkStagePanel,
-  type AdoptPreview, type ContinueReconciliationState, type ContinueReviewTarget, type ReviewAction, type ReviewEntry, type ReviewNavigation, type StageChatTarget, type StoredContinueCommand,
+  type AdoptPreview, type ConfirmReviewOptions, type ContinueReconciliationState, type ContinueReviewTarget, type ReviewAction, type ReviewEntry, type ReviewNavigation, type StageChatTarget, type StoredContinueCommand,
 } from "./WorkStagePanel.js";
 import {
   buildNaturalChatAction,
@@ -123,7 +123,14 @@ export interface WorkStageSurfaceProps {
   onOpenReview: (target: ReviewNavigation) => void;
   onCacheRevision: (revision: ArtifactRevision) => void;
   onBindStageTarget: (target: StageChatTarget) => void;
-  onConfirmReview: (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string) => Promise<boolean>;
+  onConfirmReview: (
+    work: Work,
+    group: ReviewGroup,
+    action: ReviewAction,
+    entries: readonly ReviewEntry[],
+    label: string,
+    options?: ConfirmReviewOptions,
+  ) => Promise<boolean>;
   onContinueReview: (
     work: Work,
     group: ReviewGroup,
@@ -357,7 +364,7 @@ export function WorkStageSurface({
         hasMoreArtifacts={Boolean(artifactCursor)} onMoreArtifacts={() => onLoadMoreOutputs("artifacts")}
         hasMoreWorks={Boolean(workCursor)} onMoreWorks={onLoadMoreWorks}>
       <WorkStagePanel key={conversationId} storageOwner={storageOwner}
-        active={page === "chat" && workMode && selectedWorkId !== null} onOpenReview={onOpenReview}
+        active={page === "chat" && workMode && selectedWorkId !== null} narrow={narrow} onOpenReview={onOpenReview}
         onBindChatTarget={onBindStageTarget}
         onComposeAction={onComposeAction}
         onPlaybackAnchorChange={onPlaybackAnchorChange}
@@ -401,7 +408,7 @@ export function WorkStageSurface({
         simulated={isSimulated} openBatchId={openBatchId}
         onRevisionLoaded={onCacheRevision}
       /></WorkCenter></div> : null}
-      {proposals.length || proposalCursor ? <details className="agent-proposals-list" open={proposalsOpen} onToggle={event => { if (event.target !== event.currentTarget) return; onProposalsOpenChange(event.currentTarget.open); }}><summary>制作提案 · {proposals.length}</summary>{showProposalCards ? <>{proposals.map(proposal => {
+      {proposals.length || proposalCursor ? <details className="agent-proposals-list" open={proposalsOpen} onToggle={event => { if (event.target !== event.currentTarget) return; onProposalsOpenChange(event.currentTarget.open); }}><summary>制作提案 · {proposals.length}</summary>{showProposalCards ? <>{narrow && workMode ? <div className="agent-proposals-mobile-return"><button type="button" className="agent-text-link" onClick={() => onProposalsOpenChange(false)}>← 收起提案，返回当前稿</button></div> : null}{proposals.map(proposal => {
         const targeted = matchedProposalTargetId === proposal.id;
         const proposalWork = proposal.spec.workId ? works.find(item => item.id === proposal.spec.workId) : null;
         return <div

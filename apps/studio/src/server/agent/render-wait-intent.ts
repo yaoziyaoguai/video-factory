@@ -9,7 +9,7 @@ const QUOTED_SPAN =
 
 // 仅跳过明确作为历史转述的子句（如“刚才让你确认后再出片，现在我确认了”），绝不盲目切丢其他子句。
 const HISTORY_REPORTED_CLAUSE =
-  /^(?:(?:上次|上回|上轮|以前|先前|过去|曾经|之前|刚才|刚刚)(?:我|你)?(?:说|提到|提过|让|叫|要求|写)|(?:earlier|previously|last\s+time)\s+(?:i|we|you)\s+(?:said|asked|told|mentioned)\b)/i;
+  /^(?:(?:我|你)?(?:上次|上回|上轮|以前|先前|过去|曾经|之前|刚才|刚刚)(?:我|你)?(?:说|提到|提过|让|叫|要求|写)|(?:earlier|previously|last\s+time)\s+(?:i|we|you)\s+(?:said|asked|told|mentioned)\b)/i;
 
 // 免等待短语：覆盖“不用/不需要/无需 [我/用户] 确认/等我”，绝不误剥“不要确认前就出片”或“don't render without confirmation”。
 const ZH_NO_WAIT_PHRASE =
@@ -50,6 +50,15 @@ const ZH_HOLD_PREFIX =
 const ZH_BEFORE_CONFIRM_HOLD =
   "(?:(?:未经|没有经?过?)(?:我|用户)?(?:确认|同意|认可|批准|过目)[^,。!?;；\\n]{0,12}(?:前|之前)?|(?:我|用户)?(?:确认|同意|认可|批准|过目)[^,。!?;；\\n]{0,12}(?:前|之前)|(?:别|不要|不得|不可|不能)(?:在)?(?:我|用户)?(?:确认|同意|认可|批准|过目)[^,。!?;；\\n]{0,12}(?:前|之前)(?:就)?)(?:先)?(?:别|不要|不得|不可|不能|暂不|先不|勿|不要直接|别直接|别急着|就?别)?";
 const ZH_HOLD_RENDER = new RegExp(`(?:${ZH_HOLD_PREFIX}|${ZH_BEFORE_CONFIRM_HOLD})\\s*${ZH_RENDER_ACTION}`);
+// 覆盖整版/整片“先别做/暂不做”（锚定整分句与版本/成片主语，绝不误拦“配乐先别做/先别做字幕”等单轨排除）。
+const ZH_WORK_OR_VERSION_SUBJECT =
+  "(?:(?:这(?:一)?(?:个)?(?:版本|版|条|段|份|个)|该|当前(?:这[个版]?)?|新版?|它)(?:(?:的)?(?:版本|成片|视频|片子|短片|导览片|作品))?|(?:整条|整个|完整|最终)?(?:版本|成片|视频|片子|短片|导览片|作品))";
+const ZH_HOLD_DO_WORK = new RegExp(
+  `^(?:(?:请|麻烦|那|那就|还是|目前|现在|这里|这边)\\s*)*(?:`
+    + `${ZH_WORK_OR_VERSION_SUBJECT}(?:也|都|还)?\\s*(?:${ZH_HOLD_PREFIX}|${ZH_BEFORE_CONFIRM_HOLD})\\s*(?:做|制作)(?:了|吧|啊|哈)?`
+    + `|(?:${ZH_HOLD_PREFIX}|${ZH_BEFORE_CONFIRM_HOLD})\\s*(?:做|制作)(?:${ZH_WORK_OR_VERSION_SUBJECT}|它)?(?:了|吧|啊|哈)?`
+    + `)$`,
+);
 const ZH_NO_RENDER_NOW = /(?:^|\s)(?:别|不要|不|勿)(?:去|先|直接|立刻|马上)?(?:出片|渲染|导出)(?:了|吧|啊|哈|$|\s)/;
 
 const ZH_PLAN_NOUN =
@@ -58,8 +67,14 @@ const ZH_REPORT_VERB =
   "(?:给(?:我|用户)?(?:看(?:一?下|看)?)?|列(?:出|一?下)?|报(?:一?下|给(?:我|用户)?)?|发(?:给(?:我|用户)?)?|汇报|展示|提供|说(?:一?下)?|写(?:出|个|一份)|出(?:个|一份))";
 const ZH_SHOW_USER =
   "(?:(?:发|报|列|递|交|展示)给?(?:我|用户)|(?:发|报|递|交|展示)?给?(?:我|用户)(?:看|过目|确认|核对)|让我?(?:看|过目|确认|核对))";
+// 含“只要/只想/只需”看方案或要方案时要求分句收尾，避免条件句“只要看方案没问题就直接剪”或前置否定“不是只要看方案”误拦。
+const ZH_ONLY_PLAN_END = `(?:[和与及、]${ZH_PLAN_NOUN})?(?:就行|即可|就好|就行了|就可以了|就行啦|而已|罢了|吧|啊|呀|哦|哈|呢|了)?$`;
 const ZH_ONLY_PLAN = new RegExp(
-  `(?:只|仅|光)(?:先)?(?:${ZH_REPORT_VERB}|看(?:一?下|看)?|做(?:个|一份))[^,\\n]{0,8}${ZH_PLAN_NOUN}`,
+  `(?<!(?:不|不是|不要|别|非|并非))(?:`
+    + `(?:只|仅|光)(?:先)?(?:${ZH_REPORT_VERB}|看(?:一?下|看|一眼)?|做(?:个|一份))[^,\\n]{0,8}${ZH_PLAN_NOUN}`
+    + `|(?:只|仅|光)(?:是)?(?:要|想|需|需要)(?:先)?(?:${ZH_REPORT_VERB}|看(?:一?下|看|一眼)?|做(?:个|一份))[^,\\n]{0,8}${ZH_PLAN_NOUN}${ZH_ONLY_PLAN_END}`
+    + `|(?:只|仅)(?:要|需|需要)(?:个|一份|一版|一下|这[个份版])?${ZH_PLAN_NOUN}${ZH_ONLY_PLAN_END}`
+    + `)`,
 );
 // 必须具备明确“先汇报/发给我看/再决定”语义，绝不误拦“先把参数改成 16:9 再渲染”“先按这个方案把片头剪了再出片”。
 const ZH_PLAN_FIRST = new RegExp(
@@ -109,7 +124,7 @@ function preprocess(text: string): string {
 }
 
 function matchesZhWaitClause(clause: string): boolean {
-  if (ZH_HOLD_RENDER.test(clause) || ZH_NO_RENDER_NOW.test(clause)) return true;
+  if (ZH_HOLD_RENDER.test(clause) || ZH_HOLD_DO_WORK.test(clause) || ZH_NO_RENDER_NOW.test(clause)) return true;
   if (ZH_BEFORE_RENDER_CONFIRM.test(clause)) return true;
   if (ZH_ONLY_PLAN.test(clause) || ZH_PLAN_FIRST.test(clause) || ZH_SHORT_PLAN_FIRST.test(clause)) return true;
   // 仅约束后置发布/定稿（如“等我确认后再发布”）不阻止本次本地渲染。
@@ -163,6 +178,10 @@ export interface TurnWaitMessage {
   createdSeq: number;
   /** 是否为面板普通「认可」（approve）结构化消息；普通认可不新增渲染授权。 */
   plainReviewApprovalOnly?: boolean;
+  /** 冻结的等待分类（优先于重跑原文解析，确保工具与 Pi 共享统一冻结事实）。 */
+  renderWait?: RenderWaitClassification;
+  /** 冻结的字幕确认后恢复直接渲染授权标记。 */
+  explicitResumeRenderAfterSubtitle?: boolean;
 }
 
 export type TurnRenderWaitDecision =
@@ -321,7 +340,7 @@ export function isExplicitResumeRenderAfterSubtitle(text: string): boolean {
 export function evaluateTurnRenderWait(messages: readonly TurnWaitMessage[]): TurnRenderWaitDecision {
   let state: TurnRenderWaitDecision = { kind: "none" };
   for (const msg of messages) {
-    const wait = classifyRenderWaitIntent(msg.text);
+    const wait = msg.renderWait ?? classifyRenderWaitIntent(msg.text);
     if (wait.kind === "general") {
       state = { kind: "general" };
       continue;
@@ -337,7 +356,8 @@ export function evaluateTurnRenderWait(messages: readonly TurnWaitMessage[]): Tu
       };
       continue;
     }
-    if (state.kind === "subtitle_only" && !msg.plainReviewApprovalOnly && isExplicitResumeRenderAfterSubtitle(msg.text)) {
+    const resumesAfterSubtitle = msg.explicitResumeRenderAfterSubtitle ?? isExplicitResumeRenderAfterSubtitle(msg.text);
+    if (state.kind === "subtitle_only" && !msg.plainReviewApprovalOnly && resumesAfterSubtitle) {
       state = {
         ...state,
         renderContinuationAuthorized: true,

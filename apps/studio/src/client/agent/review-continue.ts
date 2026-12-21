@@ -8,12 +8,15 @@ export interface ContinueReviewTarget {
   versionLabel: string | null;
 }
 
+export type ContinueCommandAction = "continue" | "approve_and_continue";
+
 export interface StoredContinueCommand {
   /**
    * - `in_memory`: 当前页面内存持有本次不可变请求体，且与 localStorage 中的 commandId 一致，允许同版同体幂等重试；
    * - `persisted_only`: 跨刷新、跨标签页或旧格式缓存，仅有持久化 commandId，绝不重放持久化请求体，必须先只读核对。
    */
   kind: "in_memory" | "persisted_only";
+  action?: ContinueCommandAction | undefined;
   legacyFormat: boolean;
   commandId: string;
   /** 仅当前页内存缓存保留当次不可变请求体；localStorage 绝不存储 MessageInput、正文、文案或标题。 */
@@ -30,6 +33,7 @@ export type ContinueReconciliationState =
   | {
       status: "checking";
       commandId: string;
+      previousAction?: ContinueCommandAction | undefined;
       previousVersionLabel: string | null;
       previousItemLabel: string | null;
       legacy: boolean;
@@ -40,6 +44,7 @@ export type ContinueReconciliationState =
       requestId: string;
       messageId: string;
       state: "queued" | "running";
+      previousAction?: ContinueCommandAction | undefined;
       previousVersionLabel: string | null;
       previousItemLabel: string | null;
     }
@@ -49,12 +54,14 @@ export type ContinueReconciliationState =
       requestId: string;
       messageId: string;
       state: "completed" | "stopped" | "failed";
+      previousAction?: ContinueCommandAction | undefined;
       previousVersionLabel: string | null;
       previousItemLabel: string | null;
     }
   | {
       status: "not_found";
       commandId: string;
+      previousAction?: ContinueCommandAction | undefined;
       previousVersionLabel: string | null;
       previousItemLabel: string | null;
       legacy: boolean;
@@ -62,6 +69,7 @@ export type ContinueReconciliationState =
   | {
       status: "check_failed";
       commandId: string;
+      previousAction?: ContinueCommandAction | undefined;
       previousVersionLabel: string | null;
       previousItemLabel: string | null;
       legacy: boolean;
@@ -69,6 +77,7 @@ export type ContinueReconciliationState =
     };
 
 interface InMemoryContinueEntry {
+  action: ContinueCommandAction;
   commandId: string;
   command: MessageInput;
   workId: string;
@@ -120,8 +129,10 @@ export function matchesContinueTarget(
   workId: string,
   groupId: string,
   target: ContinueReviewTarget,
+  expectedAction: ContinueCommandAction = "continue",
 ): boolean {
   return stored.kind === "in_memory"
+    && (stored.action ?? "continue") === expectedAction
     && stored.command !== null
     && stored.workId === workId
     && stored.groupId === groupId
@@ -130,27 +141,47 @@ export function matchesContinueTarget(
     && sameContinueSourceInput(stored.source, target.source);
 }
 
+function extractTrackedContinueTarget(command: MessageInput): {
+  action: ContinueCommandAction;
+  workId: string;
+  groupId: string;
+  itemId: string;
+  source: ContentSourceInput;
+} | null {
+  const ctx = command.reviewContext;
+  if (ctx && ctx.intent === "continue" && ctx.itemId && ctx.source) {
+    return { action: "continue", workId: ctx.workId, groupId: ctx.groupId, itemId: ctx.itemId, source: ctx.source };
+  }
+  const conf = command.reviewConfirmation;
+  if (conf && !("kind" in conf) && conf.action === "approve_and_continue" && conf.items.length === 1) {
+    const entry = conf.items[0]!;
+    return { action: "approve_and_continue", workId: conf.workId, groupId: conf.groupId, itemId: entry.itemId, source: entry.source };
+  }
+  return null;
+}
+
 /**
  * 持久化作用域键下只保存 commandId 纯字符串，绝不落盘整份 MessageInput、message_text 正文、文案或标题；
- * 当次不可变请求体与版本提示仅保存在当前页面内存中。
+ * 当次不可变请求体与版本提示仅保存在当前页面内存中（普通继续与一步「认可并继续」共用写入）。
  */
 export function writeStoredContinueCommand(
   storageKey: string,
   command: MessageInput,
   meta: { versionLabel: string | null; itemLabel: string },
 ): void {
-  const ctx = command.reviewContext;
-  if (!ctx || ctx.intent !== "continue" || !ctx.itemId || !ctx.source) {
+  const tracked = extractTrackedContinueTarget(command);
+  if (!tracked) {
     throw new Error("继续命令必须绑定完整的作品、分组、事项与来源。");
   }
   localStorage.setItem(storageKey, command.commandId);
   inMemoryContinueCommands.set(storageKey, {
+    action: tracked.action,
     commandId: command.commandId,
     command: structuredClone(command),
-    workId: ctx.workId,
-    groupId: ctx.groupId,
-    itemId: ctx.itemId,
-    source: structuredClone(ctx.source),
+    workId: tracked.workId,
+    groupId: tracked.groupId,
+    itemId: tracked.itemId,
+    source: structuredClone(tracked.source),
     versionLabel: meta.versionLabel,
     itemLabel: meta.itemLabel,
   });
@@ -226,6 +257,7 @@ export function readStoredContinueCommand(
   if (!legacyFormat && commandId && inMemory && inMemory.commandId === commandId) {
     return {
       kind: "in_memory",
+      action: inMemory.action,
       legacyFormat: false,
       commandId,
       command: inMemory.command,
@@ -255,25 +287,27 @@ export function readStoredContinueCommand(
 }
 
 export function formatContinueMismatchLabels(params: {
+  previousAction?: ContinueCommandAction | undefined;
   previousVersionLabel: string | null;
   previousItemLabel: string | null;
   currentVersionLabel: string | null;
   currentItemLabel: string;
 }): { previousDesc: string; currentDesc: string } {
+  const verb = params.previousAction === "approve_and_continue" ? "认可并继续" : "继续";
   const sameItem = !params.previousItemLabel || params.previousItemLabel === params.currentItemLabel;
   if (sameItem && params.previousVersionLabel && params.currentVersionLabel && params.previousVersionLabel !== params.currentVersionLabel) {
     return {
-      previousDesc: `按 ${params.previousVersionLabel} 继续`,
+      previousDesc: `按 ${params.previousVersionLabel} ${verb}`,
       currentDesc: params.currentVersionLabel,
     };
   }
   const previousDesc = params.previousItemLabel && params.previousVersionLabel
-    ? `按「${params.previousItemLabel}」${params.previousVersionLabel} 继续`
+    ? `按「${params.previousItemLabel}」${params.previousVersionLabel} ${verb}`
     : params.previousVersionLabel
-      ? `按 ${params.previousVersionLabel} 继续`
+      ? `按 ${params.previousVersionLabel} ${verb}`
       : params.previousItemLabel
-        ? `按「${params.previousItemLabel}」继续`
-        : "继续";
+        ? `按「${params.previousItemLabel}」${verb}`
+        : verb;
   const currentDesc = params.currentVersionLabel
     ? (sameItem ? params.currentVersionLabel : `「${params.currentItemLabel}」${params.currentVersionLabel}`)
     : `「${params.currentItemLabel}」`;

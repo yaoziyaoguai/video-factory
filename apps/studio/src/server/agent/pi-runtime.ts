@@ -3,6 +3,7 @@ import { TIKTOK_CREATIVE_CENTER, GOOGLE_TRENDS } from "../../shared/agent/video-
 import type { ModelBinding, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
 import type { SkillPackages } from "./skill-packages.js";
 import { CREATIVE_CWD, CREATIVE_TOOL_NAMES, creativeSkillDirectory, type CreativeRunner, type CreativeToolContext } from "./creative-runner.js";
+import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -43,7 +44,7 @@ export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
 - 审阅组与认可：用 read_work 查各组与主稿；必选依据须经用户认可才进正式制作，用户要先看局部预览可直接做预览。confirm_review 只记录用户真实表达的动作（approve/approve_and_continue/finalize_video/standalone_artifact/adopt_preview）；frame-current-state.reviewConfirmation 为按钮宿主事实，不可换目标或升级定稿，仅认可就暂停，初始委托不提前认可未交付视频。暂停期可按原基准改稿但不能绕过失败。
 - 引用已有方案制作时，已认可修订放 inputSources、精确 confirmationId 放 reviewInputs，不复制同稿、不重复索要认可或往正文塞费用；已有有效提案直接指其确认入口。独立配音原句放 narrationText，换词须交新方案。明确替换旧报价传 replacesProposal；对稿件提具体意见用 record_work_feedback；改已有稿先核对 target 或 read_artifact 再 revise，目标不明只问一次。
 - 生成与剪辑是两个独立动作，上传不等于开剪。只剪辑/合并已有素材或失败重剪时，先 read_run 核实原片并复用，目标唯一直接执行，不索要脚本或零元确认；本轮明确要求确认后再出片/先看方案/先别渲染时，禁调 edit_video(direct/patch/recut) 或 render_project，精确指令先报切点与音画设定等确认，仅需代为取舍时才用 suggest。
-- 本地剪辑与拼接：多段素材混剪或独立配音合片直接用 render_project（如 mixed_concat）或 edit_video，不为常规拼合搭临时 code_project，也不建零元确认卡；仅改音轨优先保画/直拷贝。存在参考图、脚本文稿或多候选且获本轮授权看帧/核对对白时，先用 inspect_shot_candidates 按版本/digest 实测去重低清关键帧（疑点加密）、对白与连续性，依据真实画面与服务端取帧收据判断错人/错衣/动作不连续/旧台词与同人替换（严禁靠文件名或自称），用 update_work_memory(shotDecisions) 落库收据结论；无合格片先经原提案门 prepare_production 补缺（禁追加付费或无法核验时如实披露缺项）。含口播镜头、独立配音、同源多段或字幕的 mixed_concat，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut（可附 shotSelections 收据）测算入点、timeAnchors、授权 B-roll 同源跳剪遮剪、防不足 1s 短尾镜及字幕偏移，由你决定镜头与遮剪选材再传入 render_project。全片配音字幕一律经 create_subtitles 校对认可后绑定 parameters.subtitles（严禁手填多条底部 text_patch 模拟字幕，绝不改动已认可或手改字幕轨）。人/物局部一致性（如工牌、徽标、道具）有清晰参考图时，优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪（首关键帧给目标局部区），少用粗暴模糊。精确区间用 direct；局部修改先 read_run 读 continuity.editableTimeline，有工程用 patch(runId+baseRevisionId)，孤立 MP4 无工程须明说无底稿并用 patch(workId+sourceVideo) 区间换画保声；裁切用 recut；截静态帧存参考图用 capture_video_frame（仅本地不外发）；取舍去停顿用 suggest（短剧/实拍用 highlights，口播逐字稿/字幕用 speech，先 read 再 revise，不输出内部编号，找回原片指引点「回到原片调整」）。
+- 本地剪辑与拼接：多段素材混剪或独立配音合片直接用 render_project（如 mixed_concat）或 edit_video，不为常规拼合搭临时 code_project，也不建零元确认卡；仅改音轨优先保画/直拷贝。存在参考图、脚本文稿或多候选且获本轮授权看帧/核对对白时，先用 inspect_shot_candidates 按版本/digest 实测去重低清关键帧（疑点加密）、对白与连续性，服务端会自动记录取帧收据，依据真实画面判断错人/错衣/动作不连续/旧台词与同人替换（严禁靠文件名或自称，也勿把看过冒充选好）；仅在做真实淘汰/补镜缺口/改判或锁点需跨轮留痕时用 update_work_memory(shotDecisions) 显式记录，普通直剪无需机械抄收据；无合格片先经原提案门 prepare_production 补缺（禁追加付费或无法核验时如实披露缺项）。普通授权混剪看到真实画面后可直接调 render_project（服务端自动复核选镜收据并完成受控入点/timeAnchors/静音空镜有效窗/短尾/配乐/已认可字幕优化，与自动续剪一致，不强制为搬时间线先调 plan_mixed_cut）；仅当用户要求先给方案/确认后再渲染、需显式 cutawayInputs 遮剪同源多段硬跳剪或渲染前需只读测算替代方案时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut（可附 shotSelections 收据）测算入点、timeAnchors、授权 B-roll 同源跳剪遮剪、防不足 1s 短尾镜及字幕偏移。全片配音字幕一律经 create_subtitles 校对认可后绑定 parameters.subtitles（严禁手填多条底部 text_patch 模拟字幕，绝不改动已认可或手改字幕轨）。人/物局部一致性（如工牌、徽标、道具）有清晰参考图时，优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪（首关键帧给目标局部区），少用粗暴模糊。精确区间用 direct；局部修改先 read_run 读 continuity.editableTimeline，有工程用 patch(runId+baseRevisionId)，孤立 MP4 无工程须明说无底稿并用 patch(workId+sourceVideo) 区间换画保声；裁切用 recut；截静态帧存参考图用 capture_video_frame（仅本地不外发）；取舍去停顿用 suggest（短剧/实拍用 highlights，口播逐字稿/字幕用 speech，先 read 再 revise，不输出内部编号，找回原片指引点「回到原片调整」）。
 - 附件与媒体模型：本条上传附件为已授权素材（图片原生视觉发送，视频首帧可作参考图）。可用模型与状态以 frame-current-state 为准；点名通道/模型只绑精确 mediaModels 并标 modelSource="user_named"，不可用或超限如实列出真实选项，绝不暗换厂商或丢图。询问默认模型时区分「当前配置默认」与历史冻结默认。
 - 付费制作与新配音（含 Edge 免费配音）一律走 prepare_production 提交提案（不拆批绕过授权，不能在对话中自签授权）；明确要求“先做配音和同步字幕，先不渲染”时，“先不渲染”仅暂缓出片，直接提交 kind="speech" 配音提案（必要时先 start_work 建事项，原文经 message_text 或已认可脚本传入），切勿先调用 deliver_artifacts 交文字稿关闭本轮。查状态、失败原因（以 issue 为准）或费用（pending_reconciliation 非未确认）先读 read_proposal/read_run/list_production。选中聊天文字可经 message_text 随提案冻结。提案就绪指引点「确认制作」或回复提案发「确认制作」，不虚称已开始。
 - Flow 视频（flow-browser/omni-flash-1.2，点名传 user_named）原生 720p、默认 outputCount=1；纯文或 1–3 参考图支持单 video 分镜，首尾帧/单镜 2–4 候选/单条 ≤15.1s 源视频 edit|extend（禁混图，保原素材）仅单镜；普通原片 purpose="draft"、禁附 render，取回后停等剪辑指令；高清积分与生成报价分开披露、禁现金/4K（详见 flow-video 技能）。
@@ -130,6 +131,110 @@ export interface PiTurnDiagnosticHooks {
 export interface PiModelSelection {
   model: Model<string>;
   thinkingLevel: ThinkingLevel;
+}
+
+/** 随单次 toolResult.details 挂载的不可逆短哈希证据标签（不含路径/文件名/正文/像素，绝无跨会话全局状态）。 */
+export interface ToolVisualEvidenceTag {
+  /** 单向短哈希键（绑定同请求+同会话+同授权+同版本/基线+同时间+同分辨率+同裁剪）。 */
+  k: string;
+  /** 对应图像块字节的单向短摘要，用于校验真实图像块是否仍存活于当前 Pi 上下文。 */
+  d: string;
+}
+
+export function visualImageBlockDigest(block: { data: string; mimeType: string }): string {
+  return createHash("sha256")
+    .update(block.mimeType)
+    .update("\0")
+    .update(String(block.data.length))
+    .update("\0")
+    .update(block.data)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function readToolVisualEvidenceDetails(details: unknown): {
+  entries: ToolVisualEvidenceTag[];
+  forceRefresh: boolean;
+} | null {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
+  const raw = (details as { visualEvidence?: unknown; visualForceRefresh?: unknown }).visualEvidence;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const entries: ToolVisualEvidenceTag[] = [];
+  for (const item of raw) {
+    if (
+      item
+      && typeof item === "object"
+      && typeof (item as { k?: unknown }).k === "string"
+      && typeof (item as { d?: unknown }).d === "string"
+    ) {
+      entries.push({ k: (item as { k: string }).k, d: (item as { d: string }).d });
+    }
+  }
+  if (entries.length === 0) return null;
+  return {
+    entries,
+    forceRefresh: Boolean((details as { visualForceRefresh?: unknown }).visualForceRefresh),
+  };
+}
+
+export function findCurrentTurnStartIndex(
+  messages: readonly { role?: string; customType?: string }[],
+): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role === "user" || (msg?.role === "custom" && msg.customType === "frame_continuation")) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 直接从当前活跃 Pi 上下文收集仍真实存活的画面证据键（不依赖任何全局跨用户/跨会话 Map）：
+ * 仅扫描 currentTurn 起未出错的 toolResult，且仅当 details.visualEvidence 中的短摘要 d
+ * 真实匹配当前消息 content 中仍保留的 image 块时才认定可复用；缺失、裁剪或摘要后保守返回空集以重新送图。
+ */
+export function collectLiveContextVisualKeys(
+  messages: readonly unknown[],
+  currentTurnStartIndex?: number,
+): Set<string> {
+  const start = currentTurnStartIndex ?? findCurrentTurnStartIndex(
+    messages as readonly { role?: string; customType?: string }[],
+  );
+  const liveKeys = new Set<string>();
+  if (start < 0) return liveKeys;
+  for (let i = start; i < messages.length; i++) {
+    const msg = messages[i] as {
+      role?: string;
+      isError?: boolean;
+      details?: unknown;
+      content?: unknown;
+    } | undefined;
+    if (!msg || msg.role !== "toolResult" || msg.isError || !Array.isArray(msg.content)) {
+      continue;
+    }
+    const recorded = readToolVisualEvidenceDetails(msg.details);
+    if (!recorded) continue;
+    const presentDigests = new Set<string>();
+    for (const block of msg.content) {
+      if (
+        block
+        && typeof block === "object"
+        && (block as { type?: unknown }).type === "image"
+        && typeof (block as { data?: unknown }).data === "string"
+        && typeof (block as { mimeType?: unknown }).mimeType === "string"
+      ) {
+        presentDigests.add(visualImageBlockDigest(block as { data: string; mimeType: string }));
+      }
+    }
+    if (presentDigests.size === 0) continue;
+    for (const entry of recorded.entries) {
+      if (presentDigests.has(entry.d)) {
+        liveKeys.add(entry.k);
+      }
+    }
+  }
+  return liveKeys;
 }
 
 export class PiRuntimeHost {
@@ -283,14 +388,10 @@ export class PiRuntimeHost {
         });
         pi.on("context", async event => {
           const messages: typeof event.messages = [];
-          let currentTurn = -1;
-          for (let i = event.messages.length - 1; i >= 0; i--) {
-            const msg = event.messages[i]!;
-            if (msg.role === "user" || (msg.role === "custom" && (msg as { customType?: string }).customType === "frame_continuation")) {
-              currentTurn = i;
-              break;
-            }
-          }
+          const currentTurn = findCurrentTurnStartIndex(
+            event.messages as readonly { role?: string; customType?: string }[],
+          );
+          const seenLiveEvidenceInTurn = new Set<string>();
           for (const [index, original] of event.messages.entries()) {
             if (
               index < currentTurn
@@ -322,7 +423,49 @@ export class PiRuntimeHost {
               messages.push(original);
               continue;
             }
-            const content = [...original.content];
+            let content = [...original.content];
+            // 同请求当前轮（含同批并行工具调用）投影去重：仅读取挂在 toolResult.details 上的单向短哈希，
+            // 当同请求、同会话、同版本/基线、同授权、同时间、同分辨率、同裁剪的真实图像块已在本轮前文存活
+            // 且当前结果未标主动重看时，在本次投影副本中省去重复图像块，绝不改持久 JSONL。
+            if (
+              index >= currentTurn
+              && currentTurn >= 0
+              && original.role === "toolResult"
+              && !original.isError
+            ) {
+              const recorded = readToolVisualEvidenceDetails(original.details);
+              if (recorded) {
+                const entryByDigest = new Map<string, string[]>();
+                for (const entry of recorded.entries) {
+                  const list = entryByDigest.get(entry.d) ?? [];
+                  list.push(entry.k);
+                  entryByDigest.set(entry.d, list);
+                }
+                const nextContent: typeof content = [];
+                const dimensionNoteRe = /^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [\d.]+ to map to original image\.\]$/;
+                for (const block of content) {
+                  if (block.type === "image") {
+                    const digest = visualImageBlockDigest(block);
+                    const queue = entryByDigest.get(digest);
+                    const evidenceKey = queue?.length ? (queue.length > 1 ? queue.shift() : queue[0]) : undefined;
+                    if (evidenceKey && !recorded.forceRefresh && seenLiveEvidenceInTurn.has(evidenceKey)) {
+                      const prev = nextContent.at(-1);
+                      if (prev?.type === "text" && dimensionNoteRe.test(prev.text)) {
+                        nextContent.pop();
+                      }
+                      nextContent.push({
+                        type: "text",
+                        text: "[同版本同分辨率画面已在本请求当前上下文中，直接复用]",
+                      });
+                      continue;
+                    }
+                    if (evidenceKey) seenLiveEvidenceInTurn.add(evidenceKey);
+                  }
+                  nextContent.push(block);
+                }
+                content = nextContent;
+              }
+            }
             const imagePositions: number[] = [];
             for (let pos = 0; pos < content.length; pos++) {
               if (content[pos]!.type === "image") imagePositions.push(pos);

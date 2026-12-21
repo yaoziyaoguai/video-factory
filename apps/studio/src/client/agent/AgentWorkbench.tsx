@@ -11,50 +11,22 @@ import { useFeedbackDrafts } from "./useFeedbackDrafts.js";
 import { useComposerUploads } from "./useComposerUploads.js";
 import { hasReadableMarkdownText, MarkdownText } from "./markdown.js";
 import {
-  agentStorageKey, appendNotice, clearDraft, clearReadingView, loadDraftText, loadEditableDraft, loadPanelLayout, loadReadingView, mergeArtifacts, mergeConversations, mergeLibraryPicks, mergeMaterialBatches, mergeMessages, mergeProposals, mergeRuns, mergeWorks,
-  mergeDraftFrames, resolveTerminalRequestIds, runEnded, saveComposerDraft, savePanelLayout, saveReadingView, type DraftState, type LibraryPick, type OutputNotices, type PanelLayout, type ReadingView,
+  agentStorageKey, appendNotice, clearReadingView, loadDraftText, loadEditableDraft, loadPanelLayout, loadReadingView, mergeArtifacts, mergeConversations, mergeMaterialBatches, mergeMessages, mergeProposals, mergeRuns, mergeWorks,
+  mergeDraftFrames, resolveTerminalRequestIds, runEnded, saveComposerDraft, savePanelLayout, saveReadingView, type PanelLayout, type ReadingView,
 } from "./workspace-state.js";
 import {
-  applyPausedAnchorQuoteToDraft,
-  formatScopedItemLabel,
   isRevisionCurrentHead,
   resolvePausedAnchorChipState,
   resolvePausedAnchorOnSend,
-  type PlaybackAnchor,
-  type StageComposeAction,
 } from "./work-workbench-model.js";
-import {
-  EMPTY_DRAFT_TARGET,
-  evaluateComposerBind,
-  extractInlinePausedRef,
-  hasUserDraftContent,
-  isConflictSnapshotCurrent,
-  normalizeTargetTimeClock,
-  proposalReplyBind,
-  stageComposeBind,
-  stageTargetBind,
-  type ComposerBindConflictSnapshot,
-  type ComposerBindPrefillFact,
-  type DraftTargetFields,
-  type NormalizedComposerBind,
-} from "./composer-bind.js";
 import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, moveDraftUploads, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch, type HashedUploadIntent, type PendingUploadIntent } from "./draft-uploads.js";
 import { createUploadRecoveryManager, type UploadRecoveryStatus } from "./upload-recovery.js";
 import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
-import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
-import type { AdoptPreview, ContinueReconciliationState, ContinueReviewTarget, ReviewAction, ReviewEntry, ReviewNavigation, StageChatTarget, StoredContinueCommand } from "./WorkStagePanel.js";
-import {
-  continueStorageKey,
-  isContinueStorageEvent,
-  matchesContinueTarget,
-  readStoredContinueCommand,
-  removeStoredContinueCommandIfMatches,
-  writeStoredContinueCommand,
-} from "./review-continue.js";
+import type { MessageInput, RequestReceipt, Run, CancelRun, SkillPackageMutation, Work, MaterialBatch, MaterialBatchIndexItem, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
+import type { ReviewNavigation } from "./WorkStagePanel.js";
 import { resolveRunFinishedVideo, type FinishedVideoResolution } from "../../shared/agent/edit-presentation.js";
 import { useEditSession } from "./useEditSession.js";
 import type { FinishedVideoFeedback } from "./EditSuggestions.js";
-import { MATERIAL_DEFAULT_TITLES, MATERIAL_UNITS } from "./material-labels.js";
 import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, Moon, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Sparkles, Sun, Trash2, UserRound, X } from "lucide-react";
 import { useStudioTheme } from "../theme.js";
 import { subscribeToAuthenticationLoss } from "../auth-api.js";
@@ -65,16 +37,20 @@ import { loadWorkLibrary, preloadFrameSettings, preloadWorkLibrary } from "./set
 import { invalidateAllSettingsReads } from "./settings-reads.js";
 import { hydrateReferences } from "./references.js";
 import {
-  describeReplyProposalBlock,
   isExactProposalConfirmationText,
-  isRetryableRebindError,
   proposalRuntimeMeta,
-  useProposalClock,
   type ProposalCardData,
-  type ProposalFocusTarget,
-  type ProposalRebindBlockKind,
   type ProposalUiDraftStore,
 } from "./proposal-state.js";
+import { useComposerDraft } from "./useComposerDraft.js";
+import { useProposalController } from "./useProposalController.js";
+import { useReviewActions } from "./useReviewActions.js";
+import {
+  TURN_FAILURE_NOTICE_PREFIX,
+  useTurnRetry,
+  type ProviderRecoveryHint,
+  type RequestProgressRecovery,
+} from "./useTurnRetry.js";
 import { ExecutionRecord, TaskProgress } from "./TaskProgress.js";
 import { TurnClientTimingTracker } from "./turn-timing.js";
 import "./agent.css";
@@ -256,22 +232,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [inspectedRun, setInspectedRun] = useState<string | null>(null);
   const [runReadAttempt, setRunReadAttempt] = useState(0);
-  const [proposalsOpen, setProposalsOpen] = useState(false);
-  const [proposalTarget, setProposalTarget] = useState<ProposalFocusTarget | null>(null);
-  const proposalDraftsRef = useRef<ProposalUiDraftStore>(new Map());
-  const handleProposalsOpenChange = useCallback((open: boolean) => {
-    setProposalsOpen(open);
-    if (!open) setProposalTarget(null);
-  }, []);
-  const openProposalTarget = useCallback((target: ProposalFocusTarget) => {
-    setProposalsOpen(true);
-    setProposalTarget({ workId: target.workId, proposalId: target.proposalId });
-  }, []);
-  const [slashIndex, setSlashIndex] = useState(0);
-  const [slashDismissedText, setSlashDismissedText] = useState<string | null>(null);
-  // 部分浏览器/合成按键在 keydown preventDefault 后仍会紧跟触发一次 Enter 换行输入，确认斜杠项后屏蔽该次残留换行。
-  const suppressNextNewline = useRef(false);
-  const composerInput = useRef<HTMLTextAreaElement>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const recoveryFilePicker = useRef<HTMLInputElement>(null);
   const recoveryIntentRef = useRef<{ draftId: string; intent: PendingUploadIntent } | null>(null);
@@ -309,36 +269,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [storedView, setView] = useState<ConversationView>(EMPTY_VIEW);
   const view = storedView.conversation.id === conversationId ? storedView : EMPTY_VIEW;
   const conversationLoading = Boolean(conversationId && view.conversation.id !== conversationId);
-  const needsBudget = page === "profile" || view.proposals.some(proposal =>
-    proposal.state === "ready" && proposal.spec.maxSpend.amountMinor > 0);
-  const [budgetRead, setBudgetRead] = useState<{ id: string | null; value: BudgetSummary | null; issue: string } | null>(null);
-  const [budgetAttempt, setBudgetAttempt] = useState(0);
-  const budget = budgetRead && budgetRead.id === conversationId ? budgetRead : null;
-  const budgetRemaining = budget?.value?.effectiveRemainingMinor;
-  // 预算读取只关心财务终态摘要：runs 数组每次快照都是新引用，直接进依赖会让挂载后的每轮快照都重读预算。
-  const runsFinanceKey = view.runs.map(run =>
-    `${run.id}:${run.finance?.state ?? "-"}:${run.finance?.reservedMinor ?? 0}:${run.finance?.pendingUnknownMinor ?? 0}:${run.finance?.settledMinor ?? 0}`).join("|");
-  useEffect(() => {
-    if (!needsBudget) return;
-    let current = true;
-    agentApi.readBudgetSummary(conversationId).then(
-      value => { if (current) setBudgetRead({ id: conversationId, value, issue: "" }); },
-      (error: Error) => { if (current) setBudgetRead({ id: conversationId, value: null, issue: error.message }); },
-    );
-    return () => { current = false; };
-  }, [needsBudget, conversationId, runsFinanceKey, budgetAttempt, page]);
   const [revisionStore] = useState(() => new RevisionCache());
   const [revisionCache, setRevisionCache] = useState(revisionStore.values);
   const rememberRevisions = useCallback((id: string, revisions: Record<string, ArtifactRevision>) => {
     setRevisionCache(revisionStore.remember(id, revisions));
   }, [revisionStore]);
-  const [drafts, setDrafts] = useState<Record<string, DraftState> & { new: DraftState }>(() => ({ new: loadEditableDraft("new", storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
-  const prefilledDraftRef = useRef<ComposerBindPrefillFact | null>(null);
-  const [pendingBindConflict, setPendingBindConflict] = useState<{
-    snapshot: ComposerBindConflictSnapshot;
-    bind: NormalizedComposerBind;
-    message: string;
-  } | null>(null);
   // 预约按会话隔离。离页或断流后仍可履行预约，null 表示原点击已不能用于本页计时。
   const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, { timing: UploadSendReservation | null; selectionKeys: string[] }>>({});
   const forgetAutoSendTiming = useCallback((id: string) => {
@@ -382,7 +317,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [referenceErrors, setReferenceErrors] = useState<Record<string, string>>({});
   const [contextNote, setContextNote] = useState<ContextStatus | null>(null);
   const [requestProgress, setRequestProgress] = useState<RequestProgress | null>(null);
-  const [notices, setNotices] = useState<OutputNotices>({ byConversation: new Map() });
+  const [notices, setNotices] = useState<{ byConversation: Map<string, string[]> }>({ byConversation: new Map() });
   const [actionError, setActionError] = useState("");
   const [renaming, setRenaming] = useState<{ id: string; title: string; location: "side" | "topbar" } | null>(null);
   const [conversationQuery, setConversationQuery] = useState("");
@@ -432,99 +367,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [selectedWorkId, setSelectedWorkId] = useState<string | null>(null);
   const [reviewNavigation, setReviewNavigation] = useState<ReviewNavigation | null>(null);
   const [openBatchId, setOpenBatchId] = useState<string | null>(null);
-  const [reviewBusyKeys, setReviewBusyKeys] = useState<string[]>([]);
-  const reviewInFlight = useRef(new Set<string>());
-  const [reviewReceipts, setReviewReceipts] = useState<Record<string, string>>({});
-  const [continueReconciliations, setContinueReconciliations] = useState<Record<string, ContinueReconciliationState>>({});
-  const [continueStorageVersion, setContinueStorageVersion] = useState(0);
-  const continueReconInFlight = useRef(new Map<string, { commandId: string; controller: AbortController }>());
-  const [playbackAnchor, setPlaybackAnchor] = useState<PlaybackAnchor | null>(null);
   const terminalRequestIds = useMemo(
     () => resolveTerminalRequestIds([...view.requestMessages, ...view.messages]),
     [view.requestMessages, view.messages],
   );
-  const reviewRequests = useMemo(() => {
-    const result: Record<string, "queued" | "running"> = {};
-    for (const [key, requestId] of Object.entries(reviewReceipts)) {
-      if (terminalRequestIds.has(requestId)) continue;
-      const message = view.requestMessages.find(item => item.role === "user" && item.requestId === requestId);
-      if (!message || message.state === "queued" || message.state === "running") result[key] = message?.state === "running" ? "running" : "queued";
-    }
-    for (const message of view.requestMessages) if (message.role === "user" && message.reviewContext?.intent === "continue"
-      && (message.state === "queued" || message.state === "running")
-      && !(message.requestId && terminalRequestIds.has(message.requestId))) {
-      result[`${message.reviewContext.workId}:${message.reviewContext.groupId}`] = message.state;
-    }
-    return result;
-  }, [reviewReceipts, view.requestMessages, terminalRequestIds]);
-  // 仅依据结构化 workId 关联汇总各作品的排队/执行中请求，不按标题或自由文本猜测，避免误伤其他作品。
-  const workRequests = useMemo(() => {
-    const result: Record<string, "queued" | "running"> = {};
-    const record = (workId: string | null | undefined, state: "queued" | "running") => {
-      if (!workId || result[workId] === "running") return;
-      result[workId] = state;
-    };
-    for (const [key, state] of Object.entries(reviewRequests)) {
-      if (key.startsWith("standalone:")) continue;
-      const separator = key.indexOf(":");
-      if (separator > 0) record(key.slice(0, separator), state);
-    }
-    for (const message of view.requestMessages) {
-      if (message.role !== "user" || (message.state !== "queued" && message.state !== "running")) continue;
-      if (message.requestId && terminalRequestIds.has(message.requestId)) continue;
-      const scopedWorkId = message.reviewContext?.workId
-        ?? message.target?.workId
-        ?? message.execution?.progress?.workId
-        ?? null;
-      record(scopedWorkId, message.state);
-    }
-    if (view.activeRequestId && requestProgress?.requestId === view.activeRequestId) {
-      record(requestProgress.workId ?? requestProgress.steps?.find(step => step.workId)?.workId, "running");
-    }
-    return result;
-  }, [reviewRequests, view.requestMessages, terminalRequestIds, view.activeRequestId, requestProgress]);
   const editJobsRef = useRef<readonly EditJob[]>([]);
-  useEffect(() => {
-    setReviewReceipts(current => {
-      const entries = Object.entries(current).filter(([, id]) => !terminalRequestIds.has(id));
-      return entries.length === Object.keys(current).length ? current : Object.fromEntries(entries);
-    });
-  }, [terminalRequestIds]);
-  useEffect(() => {
-    for (const entry of continueReconInFlight.current.values()) entry.controller.abort();
-    continueReconInFlight.current.clear();
-    setContinueReconciliations({});
-    setContinueStorageVersion(v => v + 1);
-  }, [conversationId, storageOwner]);
-  useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (isContinueStorageEvent(event.key, storageOwner)) {
-        setContinueStorageVersion(v => v + 1);
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [storageOwner]);
-  const effectiveContinueReconciliations = useMemo(() => {
-    const next: Record<string, ContinueReconciliationState> = {};
-    for (const [key, item] of Object.entries(continueReconciliations)) {
-      if (item.status === "accepted_active" && terminalRequestIds.has(item.requestId)) {
-        const msg = [...view.requestMessages, ...view.messages].find(entry => entry.requestId === item.requestId && (entry.state === "completed" || entry.state === "stopped" || entry.state === "failed"));
-        next[key] = {
-          status: "accepted_terminal",
-          commandId: item.commandId,
-          requestId: item.requestId,
-          messageId: item.messageId,
-          state: msg?.state === "stopped" || msg?.state === "failed" ? msg.state : "completed",
-          previousVersionLabel: item.previousVersionLabel,
-          previousItemLabel: item.previousItemLabel,
-        };
-      } else {
-        next[key] = item;
-      }
-    }
-    return next;
-  }, [continueReconciliations, terminalRequestIds, view.requestMessages, view.messages]);
   useEffect(() => {
     if (bootstrap && skillId && !bootstrap.skills.some(skill => skill.id === skillId)) {
       setSkillId(null);
@@ -532,88 +379,14 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     }
   }, [bootstrap, skillId]);
   const [pendingSend, setPendingSend] = useState<Record<string, PendingDraftSend>>({});
-  const [pendingTurnRetry, setPendingTurnRetry] = useState<PendingTurnRetry | null>(null);
   const sending = useRef(new Set<string>());
   const [sendingNow, setSendingNow] = useState(false);
   const [connectionState, setConnectionState] = useState("");
   const [streamDisconnected, setStreamDisconnected] = useState(false);
-  const [accepting, setAccepting] = useState<string[]>([]);
-  const acceptanceInFlight = useRef(new Set<string>());
-  const [rebindingIds, setRebindingIds] = useState<string[]>([]);
-  const [rebindBlockedByProposal, setRebindBlockedByProposal] = useState<Record<string, { digest: string; kind: ProposalRebindBlockKind }>>({});
-  const rebindInFlight = useRef(new Set<string>());
-  const rebindCommands = useRef(new Map<string, string>());
   const cancelCommands = useRef(new Map<string, CancelRun>());
-  const pendingDraftSaves = useRef(new Map<string, { draft: DraftState; ownerId: string | undefined; timer: number }>());
   const authLostRef = useRef(false);
   const archivedIds = useRef(new Set<string>());
   const [revisionReadAttempt, setRevisionReadAttempt] = useState(0);
-  const cancelAllDraftSaves = useCallback(() => {
-    for (const pending of pendingDraftSaves.current.values()) {
-      window.clearTimeout(pending.timer);
-    }
-    pendingDraftSaves.current.clear();
-  }, []);
-  const flushDraftSaves = useCallback((targetId?: string) => {
-    if (authLostRef.current) {
-      cancelAllDraftSaves();
-      return;
-    }
-    if (targetId !== undefined) {
-      const pending = pendingDraftSaves.current.get(targetId);
-      if (!pending) return;
-      window.clearTimeout(pending.timer);
-      pendingDraftSaves.current.delete(targetId);
-      saveComposerDraft(targetId, pending.draft, pending.ownerId);
-      return;
-    }
-    for (const [id, pending] of pendingDraftSaves.current) {
-      window.clearTimeout(pending.timer);
-      saveComposerDraft(id, pending.draft, pending.ownerId);
-    }
-    pendingDraftSaves.current.clear();
-  }, [cancelAllDraftSaves]);
-  useEffect(() => subscribeToAuthenticationLoss(() => {
-    authLostRef.current = true;
-    cancelAllDraftSaves();
-  }), [cancelAllDraftSaves]);
-  const handleLogout = useMemo(() => (
-    onLogout
-      ? async () => {
-          authLostRef.current = true;
-          invalidateAllSettingsReads();
-          cancelAllDraftSaves();
-          await onLogout();
-        }
-      : undefined
-  ), [onLogout, cancelAllDraftSaves]);
-  const cancelDraftSave = useCallback((id: string) => {
-    const pending = pendingDraftSaves.current.get(id);
-    if (!pending) return;
-    window.clearTimeout(pending.timer);
-    pendingDraftSaves.current.delete(id);
-  }, []);
-  const scheduleDraftSave = useCallback((id: string, draft: DraftState) => {
-    cancelDraftSave(id);
-    const timer = window.setTimeout(() => {
-      pendingDraftSaves.current.delete(id);
-      saveComposerDraft(id, draft, storageOwner);
-    }, 300);
-    pendingDraftSaves.current.set(id, { draft, ownerId: storageOwner, timer });
-  }, [cancelDraftSave, storageOwner]);
-  useEffect(() => {
-    if (page !== "chat") flushDraftSaves();
-  }, [page, flushDraftSaves]);
-  useEffect(() => {
-    const flushAll = () => flushDraftSaves();
-    window.addEventListener("beforeunload", flushAll);
-    window.addEventListener("pagehide", flushAll);
-    return () => {
-      window.removeEventListener("beforeunload", flushAll);
-      window.removeEventListener("pagehide", flushAll);
-      flushDraftSaves();
-    };
-  }, [flushDraftSaves]);
   const chatScroll = useRef<HTMLDivElement | null>(null);
   const pinnedBottom = useRef(true);
   const [unseenMessages, setUnseenMessages] = useState(false);
@@ -637,9 +410,75 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (chatFocusFrame.current !== null) { cancelAnimationFrame(chatFocusFrame.current); chatFocusFrame.current = null; }
     };
   }, [timingTracker, forgetAutoSendTiming]);
-  const draftId = conversationId ?? "new";
-  const currentDraft = drafts[draftId] ?? { text: "", targetArtifactId: null, targetRevisionId: null };
-  const visibleDraftSendId = currentDraft.draftSendId ?? legacyDraftSendId;
+  const uploadsEntriesRef = useRef(uploads.entries);
+  uploadsEntriesRef.current = uploads.entries;
+  const uiBridgeRef = useRef<{
+    ownsComposer: () => boolean;
+    isCompactWork: () => boolean;
+    showChat: () => void;
+    scheduleComposerFocus: () => void;
+    resetControllers: () => void;
+  }>({
+    ownsComposer: () => false,
+    isCompactWork: () => false,
+    showChat: () => {},
+    scheduleComposerFocus: () => {},
+    resetControllers: () => {},
+  });
+  const draftCtrl = useComposerDraft({
+    conversationId,
+    storageOwner,
+    page,
+    works: view.works,
+    artifacts: view.artifacts,
+    proposals: view.proposals,
+    runs: view.runs,
+    revisionCache,
+    skills: bootstrap?.skills ?? [],
+    skillMutationActive: Boolean(skillMutation),
+    authLostRef,
+    ownsComposer: () => uiBridgeRef.current.ownsComposer(),
+    hasQueuedWelcomeUpload: () => uploadsEntriesRef.current.some(
+      job => job.owner === "new" && job.phase === "queued" && !job.controller.signal.aborted,
+    ),
+    isCompactWork: () => uiBridgeRef.current.isCompactWork(),
+    isChatHidden: () => chatHiddenRef.current,
+    onShowChat: () => uiBridgeRef.current.showChat(),
+    onScheduleComposerFocus: () => uiBridgeRef.current.scheduleComposerFocus(),
+    onSetPage: setPage,
+    onSelectSkill: setSkillId,
+    onClearSkillNotice: () => setSkillNotice(""),
+    onSetActionError: setActionError,
+  });
+  const {
+    draftId,
+    draft: currentDraft,
+    draftsRef,
+    visibleDraftSendId,
+    playbackAnchor,
+    setPlaybackAnchor,
+    composerInput,
+    flushDraftSaves,
+    cancelDraftSave,
+    cancelAllDraftSaves,
+    updateDraftFor,
+    updateDraft,
+    updateDraftText,
+  } = draftCtrl;
+  useEffect(() => subscribeToAuthenticationLoss(() => {
+    authLostRef.current = true;
+    cancelAllDraftSaves();
+  }), [cancelAllDraftSaves]);
+  const handleLogout = useMemo(() => (
+    onLogout
+      ? async () => {
+          authLostRef.current = true;
+          invalidateAllSettingsReads();
+          cancelAllDraftSaves();
+          await onLogout();
+        }
+      : undefined
+  ), [onLogout, cancelAllDraftSaves]);
   const observedSends = useMemo(() => {
     try {
       const scope = draftSendScope(draftId, visibleDraftSendId, storageOwner);
@@ -658,13 +497,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (current[id]?.draftSendId !== submittedId) return current;
       const next = { ...current }; delete next[id]; return next;
     });
-    setDrafts(current => {
-      const local = current[id];
-      if (!local || (local.draftSendId ?? legacyDraftSendId) !== submittedId) return current;
-      cancelDraftSave(id);
-      return { ...current, [id]: loadEditableDraft(id, storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null } };
-    });
-  }, [cancelDraftSave, storageOwner]);
+    draftCtrl.reloadAcceptedDraft(id, submittedId);
+  }, [draftCtrl.reloadAcceptedDraft]);
   useEffect(() => {
     if (observedSends.current?.state === "accepted") consumeAcceptedDraft(draftId, visibleDraftSendId);
   }, [draftId, observedSends.current?.state, visibleDraftSendId, consumeAcceptedDraft]);
@@ -683,10 +517,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     catch { setActionError("无法保存旧版附件的核对状态，请恢复浏览器本地存储后重试。"); }
   }, [choices, refreshDraftUploads]);
   const readyUploads = choices?.flatMap(choice => choice.attachment ? [choice.attachment] : []) ?? [];
-  const draftsRef = useRef(drafts);
-  draftsRef.current = drafts;
-  const uploadsEntriesRef = useRef(uploads.entries);
-  uploadsEntriesRef.current = uploads.entries;
 
 
   const refreshConversations = useCallback(async () => {
@@ -1085,10 +915,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setView(conversationId ? cache.current.get(conversationId) ?? EMPTY_VIEW : EMPTY_VIEW);
     openIntent.current++;
     userArtifactOpens.current = 0;
-    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setProposalsOpen(false); setProposalTarget(null); setRebindBlockedByProposal({}); proposalDraftsRef.current.clear(); setFinishedVideoFeedback(null); setPlaybackAnchor(null); setStreamingRequest(null); setStreamCursor(null);
+    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); uiBridgeRef.current.resetControllers(); setFinishedVideoFeedback(null); setPlaybackAnchor(null); setStreamingRequest(null); setStreamCursor(null);
     disconnectedStream.current = null;
     activeRecoveryStop.current?.();
-    setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setReviewReceipts({}); setConnectionState(""); setStreamDisconnected(false);
+    setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setConnectionState(""); setStreamDisconnected(false);
     const navigation = draftNavigation.current;
     draftNavigation.current = null;
     setActionError(navigation?.id === conversationId ? navigation.sendError ?? "" : "");
@@ -1097,8 +927,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setSelectedWorkId(null); lastSelectedWork.current = null; setOpenBatchId(null);
     if (!conversationId) return;
     preloadWorkStageSurface();
-    const stored = loadEditableDraft(conversationId, storageOwner);
-    setDrafts(current => ({ ...current, [conversationId]: current[conversationId] ?? stored ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
+    draftCtrl.ensureConversationDraftLoaded(conversationId);
     try {
       // 恢复上次真实视图（阶段工作台/独立产物/素材详情/制作记录）；旧格式只有产物选择，按产物视图解释。
       const reading = loadReadingView(conversationId, storageOwner);
@@ -1406,11 +1235,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       cancelDraftSave("new");
       moveDraftUploads("new", id, storageOwner);
       uploads.bindSelection("new", id);
-      clearDraft("new", storageOwner);
+      draftCtrl.clearConversationDraft("new");
       refreshDraftUploads();
     }
-    saveComposerDraft(id, draft, storageOwner);
-    setDrafts(current => ({ ...current, [id]: draft, ...(welcome ? { new: { text: "", targetArtifactId: null, targetRevisionId: null } } : {}) }));
+    draftCtrl.replaceConversationDraft(id, draft, { clearWelcome: welcome, persist: true });
     uploads.stage(id, pending.files);
     forgetTransfer();
     creatingConversation.current = null;
@@ -1469,14 +1297,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       cancelDraftSave(id);
       const storedUploads = readDraftUploads(id);
       if (storedUploads) retireUploadRecords(storedUploads);
-      clearDraft(id, storageOwner);
+      draftCtrl.clearConversationDraft(id);
       refreshDraftUploads();
-      setDrafts(current => {
-        if (!(id in current)) return current;
-        const next = { ...current };
-        delete next[id];
-        return next;
-      });
       clearReadingView(id, storageOwner);
       if (activeId.current === id) {
         setSidebarHidden(true);
@@ -1508,32 +1330,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     finally { renameBusy.current = false; }
   };
 
-  const updateDraftFor = useCallback((
-    id: string,
-    update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null),
-    immediate = true,
-  ) => {
-    const draftSendId = agentApi.newCommandId();
-    setDrafts(current => {
-      const base = current[id] ?? loadDraftText(id, storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null };
-      const patch = typeof update === "function" ? update(base) : update;
-      if (patch === null) return current;
-      // 首页已确认的上传用草稿 ID 建会话。绑定前还没有发送命令，继续打字应沿用这次创建身份。
-      const bindingId = id === "new" && uploadsEntriesRef.current.some(
-        job => job.owner === "new" && job.phase === "queued" && !job.controller.signal.aborted,
-      ) ? base.draftSendId : undefined;
-      const next = { ...base, ...patch, draftSendId: bindingId ?? draftSendId };
-      if (immediate) {
-        cancelDraftSave(id);
-        saveComposerDraft(id, next, storageOwner);
-      } else {
-        scheduleDraftSave(id, next);
-      }
-      return { ...current, [id]: next };
-    });
-  }, [cancelDraftSave, scheduleDraftSave, storageOwner]);
-  const updateDraft = (update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null), immediate = true) =>
-    ownsComposer() && updateDraftFor(draftId, update, immediate);
   const pendingFiles = uploads.entries.filter(job => job.owner === draftId && (job.confirmedAt === null || choices === null
     || choices.some(choice => choice.intent?.commandId === job.id)));
   const onlyUploadingPending = pendingFiles.length > 0 && pendingFiles.every(job => job.phase === "uploading" || job.phase === "queued");
@@ -1633,8 +1429,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       const draft = { ...draftsRef.current.new, draftSendId: sendId };
       const existing = loadEditableDraft(created.id, storageOwner);
       if (!existing && readDraftSend("new", sendId, storageOwner)?.state !== "accepted") saveComposerDraft(created.id, draft, storageOwner);
-      setDrafts(current => ({ ...current, [created.id]: current[created.id] ?? existing ?? draft,
-        new: { text: "", targetArtifactId: null, targetRevisionId: null } }));
+      draftCtrl.replaceConversationDraft(created.id, existing ?? draft, { clearWelcome: true, preserveExisting: true });
       setAutoSendDrafts(current => {
         if (current.new === undefined) return current;
         const next = { ...current, [created.id]: current.new };
@@ -1780,93 +1575,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     disarmAutoSend(draftId);
     if (intent.uploadId && conversationId) agentApi.cancelUploadSession(conversationId, intent.uploadId);
   };
-  const updateDraftText = (text: string) => {
-    prefilledDraftRef.current = null;
-    if (pendingBindConflict) setPendingBindConflict(null);
-    updateDraft({ text }, false);
-  };
-  const unbindTarget = () => {
-    setPendingBindConflict(null);
-    updateDraft({ ...EMPTY_DRAFT_TARGET, proposalId: currentDraft.proposalId ?? null, proposalDigest: currentDraft.proposalDigest ?? null });
-  };
-  const removeLibrarySelection = (index: number) => updateDraft({ librarySelections: currentDraft.librarySelections?.filter((_, i) => i !== index) ?? [] });
-  // §11.7 来源9：库选材并入当前会话草稿后回该会话；无当前会话时并入“新对话”草稿
-  // （下一条消息发送时沿用现有建会话流程携带），不猜最近会话、不导航到来源对话。
-  const bringLibraryPicks = (picks: LibraryPick[]) => {
-    if (!ownsComposer() || !picks.length) return;
-    updateDraft(draft => ({ librarySelections: mergeLibraryPicks(draft.librarySelections, picks) }));
-    setPage("chat");
-  };
-  const formatSegmentSuffix = (segment: { runId: string; segmentId: string } | null | undefined) => {
-    if (!segment) return "";
-    const run = view.runs.find(item => item.id === segment.runId);
-    const segTitle = run?.segments.find(item => item.segmentId === segment.segmentId)?.title?.trim();
-    return segTitle ? ` · 片段「${segTitle}」` : " · 片段";
-  };
-  const describeTargetFields = (fields: DraftTargetFields, fallbackText = ""): string => {
-    if (fields.proposalId) {
-      const proposal = view.proposals.find(item => item.id === fields.proposalId);
-      return proposal ? `提案《${proposal.spec.title}》` : "已选提案";
-    }
-    if (fields.targetLabel) return fields.targetLabel;
-    if (fields.targetArtifactId) {
-      const workTitle = fields.targetWorkId ? view.works.find(work => work.id === fields.targetWorkId)?.title ?? null : null;
-      const artifact = view.artifacts.find(item => item.id === fields.targetArtifactId);
-      const base = formatScopedItemLabel(workTitle, artifact?.title ?? "已选作品");
-      const rev = fields.targetRevisionId ? revisionCache[`${fields.targetArtifactId}:${fields.targetRevisionId}`] : undefined;
-      const ver = rev ? ` v${rev.revisionNumber}` : "";
-      const clock = normalizeTargetTimeClock(fields.targetTimeSec);
-      return `${base}${ver}${clock ? ` · ${clock}` : ""}${formatSegmentSuffix(fields.targetSegment)}`;
-    }
-    return extractInlinePausedRef(fallbackText) ?? "";
-  };
-  // 统一舞台/卡片到聊天草稿的显式引用入口：先转完整目标 patch，走同一范围与 digest 校验；
-  // 冲突时仅提示并绑定当前草稿快照，绝不暗换、拼错或误清附件/提案/Skill。
-  const applyComposerBind = (
-    bind: NormalizedComposerBind,
-    options?: { forceReplace?: boolean; openChat?: boolean; focusComposer?: boolean },
-  ) => {
-    if (!ownsComposer()) return;
-    const activeDraft = draftsRef.current[draftId] ?? currentDraft;
-    const result = evaluateComposerBind({
-      draft: activeDraft,
-      draftId,
-      bind,
-      prefillFact: prefilledDraftRef.current,
-      forceReplace: Boolean(options?.forceReplace),
-    });
-    if (result.outcome === "conflict") {
-      const currentSummary = describeTargetFields(activeDraft, activeDraft.text);
-      const nextSummary = describeTargetFields(bind.target) || bind.incomingText.slice(0, 24);
-      setPendingBindConflict({
-        snapshot: { draftId, text: activeDraft.text, draftSendId: activeDraft.draftSendId },
-        bind,
-        message: currentSummary
-          ? `输入框已有「${currentSummary}」的草稿，未切换到「${nextSummary}」。`
-          : `输入框已有未发送草稿，未切换到「${nextSummary}」。`,
-      });
-      showChat();
-      return;
-    }
-    setPendingBindConflict(null);
-    prefilledDraftRef.current = result.nextPrefillText !== null ? { draftId, text: result.nextPrefillText } : null;
-    if (Object.keys(result.patch).length > 0) updateDraft(result.patch);
-    if (result.clearSkill) setSkillId(null);
-    if (options?.openChat) showChat();
-    if (options?.focusComposer) {
-      if (chatHidden) scheduleComposerFocus();
-      else composerInput.current?.focus();
-    }
-  };
-  const bindTarget = (artifact: ArtifactHead, feedbackText?: string | null) => applyComposerBind(
-    stageTargetBind({
-      artifactId: artifact.id,
-      revisionId: selection?.revisionId ?? artifact.revisionId,
-      workId: artifact.workId ?? null,
-      feedbackText: feedbackText ?? null,
-    }),
-    { openChat: true, focusComposer: !compactWork },
-  );
   const configuredTextModels = useMemo(
     () => (bootstrap?.models ?? []).filter(entry => entry.kind === "text" && entry.availability === "configured"),
     [bootstrap?.models],
@@ -1886,149 +1594,139 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const isSimulated = bootstrap?.models.some(model => model.kind !== "text" && model.features.includes("offline-fixture")) ?? false;
   const activeRuns = useMemo(() => view.runs.filter(run => !runEnded(run.state)), [view.runs]);
   const lockedArtifacts = new Set(activeRuns.flatMap(run => run.inputRevisions.map(ref => ref.artifactId)));
-  // 对话和作品中心共用本次渲染的在途状态，不写入提案缓存或改变服务端受理条件。
-  const cardProposals = useMemo(() => {
-    const byWork = new Map(activeRuns.map(run => [run.workId, run]));
-    return view.proposals.map((proposal): ProposalCardData => {
-      const blockingRun = proposalRuntimeMeta(proposal).ready && proposal.spec.workId !== null ? byWork.get(proposal.spec.workId) : undefined;
-      return blockingRun ? { ...proposal, blockingRun } : proposal;
-    });
-  }, [view.proposals, activeRuns]);
-  const replyProposal = currentDraft.proposalId ? cardProposals.find(p => p.id === currentDraft.proposalId) : undefined;
-  const replyProposalNow = useProposalClock(replyProposal);
-  const replyProposalRebinding = Boolean(currentDraft.proposalId && rebindingIds.includes(currentDraft.proposalId));
-  const replyProposalRebindBlock = replyProposal ? rebindBlockedByProposal[replyProposal.id] : undefined;
-  const replyProposalRebindBlockKind = replyProposal && replyProposalRebindBlock?.digest === replyProposal.digest
-    ? replyProposalRebindBlock.kind
-    : null;
-  const replyProposalBlock = describeReplyProposalBlock({
-    proposalId: currentDraft.proposalId,
-    proposalDigest: currentDraft.proposalDigest,
-    proposal: replyProposal,
-    rebinding: replyProposalRebinding,
-    rebindBlockKind: replyProposalRebindBlockKind,
-    now: replyProposalNow,
+  const hasEditWorks = view.works.some(work => work.editJobId);
+  const editWorksRevisionKey = `${view.works.filter(work => work.editJobId).map(work => `${work.id}:${work.revision}`).join(",")}|${streamCursor?.generation ?? 0}`;
+  const deepLinkEditJob = params.get("editJob");
+  const deepLinkEditRevRaw = Number(params.get("editRev"));
+  const deepLinkEditRev = Number.isInteger(deepLinkEditRevRaw) && deepLinkEditRevRaw >= 1 ? deepLinkEditRevRaw : null;
+  const editSession = useEditSession({
+    conversationId,
+    enabled: Boolean(conversationId && hasEditWorks && !view.windowAnchor),
+    revisionKey: editWorksRevisionKey,
+    works: view.works,
+    runs: view.runs,
+    artifacts: view.artifacts,
+    revisions: revisionCache,
+    storageOwner,
+    persistTarget: !view.windowAnchor,
+    deepLinkJobId: deepLinkEditJob,
+    deepLinkRevision: deepLinkEditRev,
   });
-  // 与服务端 visibleProposal + isExactConfirmation 对齐：已知 digest 变更时所有附带旧 digest 的消息均不可直接发送；
-  // 其余阻断只拦明确确认，保留普通讨论与改稿。
-  const confirmationBlocked = Boolean(
-    currentDraft.proposalId
-    && replyProposalBlock.notice
-    && (replyProposalBlock.blocksAllSend || isExactProposalConfirmationText(currentDraft.text)),
-  );
-  // 显式切到当前版提案引用（绝不代发）：普通讨论保留原文，旧版明确确认清空正文防误发到新报价。
-  const adoptCurrentReplyProposal = (proposal: Proposal) => {
-    updateDraft(draft => {
-      if (draft.proposalId !== proposal.id) return null;
-      return {
-        proposalDigest: proposal.digest,
-        ...(isExactProposalConfirmationText(draft.text) ? { text: "" } : {}),
-      };
-    });
-    composerInput.current?.focus();
-  };
-  const replyToProposal = (proposal: Proposal) => {
-    applyComposerBind(proposalReplyBind(proposal), { openChat: true, focusComposer: !compactWork });
-  };
-  const acceptProposal = async (proposal: Proposal) => {
-    if (acceptanceInFlight.current.has(proposal.id)) return;
-    acceptanceInFlight.current.add(proposal.id); setAccepting([...acceptanceInFlight.current]);
-    const key = agentStorageKey("accept", proposal.id, storageOwner);
-    let command: AcceptProposal = { commandId: agentApi.newCommandId(), proposalDigest: proposal.digest };
-    try {
-      const saved = localStorage.getItem(key);
-      if (saved) {
-        const parsed = JSON.parse(saved) as AcceptProposal;
-        if (parsed.proposalDigest === proposal.digest) command = parsed;
-        else localStorage.setItem(key, JSON.stringify(command));
-      } else {
-        localStorage.setItem(key, JSON.stringify(command));
-      }
-    } catch { /* 本次内存请求仍有身份。 */ }
-    try {
-      await agentApi.acceptProposal(proposal.id, command);
-      localStorage.removeItem(key);
-      await refreshSnapshot(proposal.conversationId);
-    } catch (error) {
-      if (error instanceof AgentApiError && error.payload.status < 500) {
-        localStorage.removeItem(key);
-        if (error.payload.status === 409 && error.payload.code === "RUN_BUSY") {
-          if (activeId.current === proposal.conversationId) setActionError("这次确认未受理。提交时同一作品还有制作未结束，请先查看制作记录。");
-          await refreshSnapshot(proposal.conversationId);
-          return;
-        }
-        void refreshSnapshot(proposal.conversationId);
-      }
-      if (activeId.current === proposal.conversationId) setActionError(error instanceof Error ? error.message : "确认结果未返回，可用原请求重试。");
-    } finally { acceptanceInFlight.current.delete(proposal.id); setAccepting([...acceptanceInFlight.current]); }
-  };
-  const rebindProposal = async (proposal: Proposal, changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"]): Promise<Proposal> => {
-    if (rebindInFlight.current.has(proposal.id)) {
-      throw new Error("正在更新该提案的报价，请稍候。");
-    }
-    const changesKey = JSON.stringify(changes);
-    const cmdKey = `${proposal.id}:${proposal.digest}:${changesKey}`;
-    const commandId = rebindCommands.current.get(cmdKey) ?? agentApi.newCommandId();
-    rebindCommands.current.set(cmdKey, commandId);
-    rebindInFlight.current.add(proposal.id);
-    setRebindingIds([...rebindInFlight.current]);
-    setRebindBlockedByProposal(current => {
-      if (!(proposal.id in current)) return current;
-      const next = { ...current };
-      delete next[proposal.id];
-      return next;
-    });
-    try {
-      const updated = await agentApi.rebindProposal(proposal.id, {
-        commandId,
-        expectedDigest: proposal.digest,
-        changes,
+  editJobsRef.current = editSession.jobs;
+  // 正式审阅组的卡片仍在组面板双区阅读，不能绕进独立查看器。
+  const selectedReview = useMemo(() => {
+    if (!selection) return null;
+    const related = view.works.flatMap(work => work.reviewGroups.flatMap(group => group.items.flatMap(item => {
+      const sources = [item.draft, item.approved, item.finalizedSource].filter(source => source?.kind === "artifact_revision" && source.artifactId === selection.artifactId);
+      return sources.length ? [{ workId: work.id, groupId: group.id, itemId: item.id,
+        exact: sources.some(source => source?.kind === "artifact_revision" && source.revisionId === selection.revisionId) }] : [];
+    })));
+    const exact = related.filter(item => item.exact);
+    const matches = exact.length ? exact : related;
+    // 来源不唯一或已经脱离当前事项时保留准确修订只读，不猜测某个视频事项。
+    const match = matches.length === 1 ? matches[0]! : null;
+    return match ? { ...selection, workId: match.workId, groupId: match.groupId, itemId: match.itemId } : null;
+  }, [selection, view.works]);
+  const openArtifactHead = selection && !selectedReview ? view.artifacts.find(item => item.id === selection.artifactId) ?? null : null;
+  const activeEditJob = editSession.activeJob;
+  if (selectedWorkId) lastSelectedWork.current = selectedWorkId;
+  const workMode = view.works.length > 0 && !inspectedRun && !openArtifactHead && !openBatchId && !activeEditJob;
+  // 窄屏下任何"单件内容占据工作区"的形态（总览、单产物、制作记录、素材批次、剪辑审片）都收进抽屉式对话，保证右侧内容不与输入框抢高度。
+  const compactWork = narrow && (workMode || Boolean(openArtifactHead) || Boolean(inspectedRun) || Boolean(openBatchId) || Boolean(activeEditJob));
+  const needsWorkStage = conversationId !== null
+    || view.works.length > 0
+    || view.artifacts.length > 0
+    || view.materialBatches.length > 0
+    || view.runs.length > 0
+    || view.proposals.length > 0
+    || Object.keys(draftPanels).length > 0
+    || sendingNow
+    || Boolean(openBatchId)
+    || Boolean(inspectedRun)
+    || Boolean(selection)
+    || Boolean(activeEditJob);
+  const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(pendingForComposer) || Boolean(view.activeRequestId);
+
+  const proposalCtrl = useProposalController({
+    conversationId,
+    storageOwner,
+    page,
+    proposals: view.proposals,
+    runs: view.runs,
+    activeRuns,
+    selectedWorkId,
+    currentDraft,
+    needsWorkStage,
+    narrow,
+    compactWork,
+    chatDrawer,
+    activeIdRef: activeId,
+    onProposalUpdated: (convId, updated) => {
+      const prior = cache.current.get(convId);
+      if (!prior) return;
+      const next = { ...prior, proposals: mergeProposals(prior.proposals, [updated]) };
+      cache.current.set(convId, next);
+      if (activeId.current === convId) setView(next);
+    },
+    onSyncEmptyProposalDigest: draftCtrl.syncEmptyProposalDigest,
+    onRefreshSnapshot: refreshSnapshot,
+    onActionError: setActionError,
+  });
+  const reviewCtrl = useReviewActions({
+    conversationId,
+    viewConversationId: view.conversation.id,
+    storageOwner,
+    works: view.works,
+    proposals: view.proposals,
+    activeRuns,
+    requestMessages: view.requestMessages,
+    messages: view.messages,
+    activeRequestId: view.activeRequestId,
+    requestProgress,
+    terminalRequestIds,
+    editJobsRef,
+    activeIdRef: activeId,
+    sendingRef: sending,
+    materialAdoptDisabled,
+    timingTracker,
+    onBindSubmittedTurnTiming: bindSubmittedTurnTiming,
+    onReadEventEntity: readEventEntity,
+    onRefreshSnapshot: refreshSnapshot,
+    onSetActionError: setActionError,
+    onSetSendingNow: setSendingNow,
+    onShowChatAndScrollMessage: messageId => {
+      uiBridgeRef.current.showChat();
+      requestAnimationFrame(() => {
+        const target = chatScroll.current?.querySelector<HTMLElement>(`[data-message-id="${messageId.replace(/"/g, '\\"')}"]`);
+        target?.scrollIntoView?.({ block: "nearest" });
       });
-      for (const key of [...rebindCommands.current.keys()]) {
-        if (key.startsWith(`${proposal.id}:`)) rebindCommands.current.delete(key);
-      }
-      const prior = cache.current.get(proposal.conversationId);
-      if (prior) {
-        const next = { ...prior, proposals: mergeProposals(prior.proposals, [updated]) };
-        cache.current.set(proposal.conversationId, next);
-        if (activeId.current === proposal.conversationId) setView(next);
-      }
-      // 非空草稿保留原绑定 digest，避免未发送的「确认制作」被静默套用到新模型与新报价；空草稿可安全同步。
-      updateDraftFor(
-        proposal.conversationId,
-        draft => (draft.proposalId === proposal.id && !draft.text.trim() ? { proposalDigest: updated.digest } : null),
-        true,
-      );
-      setBudgetAttempt(n => n + 1);
-      return updated;
-    } catch (error) {
-      if (activeId.current === proposal.conversationId) {
-        const kind: ProposalRebindBlockKind = isRetryableRebindError(error) ? "unknown" : "rejected";
-        setRebindBlockedByProposal(current => ({ ...current, [proposal.id]: { digest: proposal.digest, kind } }));
-      }
-      if (error instanceof AgentApiError && error.payload.status < 500) {
-        rebindCommands.current.delete(cmdKey);
-        void refreshSnapshot(proposal.conversationId);
-      }
-      throw error;
-    } finally {
-      rebindInFlight.current.delete(proposal.id);
-      setRebindingIds([...rebindInFlight.current]);
-    }
-  };
-  const clearProposalRebindError = useCallback((proposalId: string) => {
-    setRebindBlockedByProposal(current => {
-      if (!(proposalId in current)) return current;
-      const next = { ...current };
-      delete next[proposalId];
-      return next;
-    });
-  }, []);
-  const reconcileProposalRebind = useCallback(async (proposal: Proposal): Promise<boolean> => {
-    const ok = await refreshSnapshot(proposal.conversationId);
-    if (ok) clearProposalRebindError(proposal.id);
-    return ok;
-  }, [refreshSnapshot, clearProposalRebindError]);
+    },
+  });
+  const turnRetryCtrl = useTurnRetry({
+    conversationId,
+    viewConversationId: view.conversation.id,
+    storageOwner,
+    messages: view.messages,
+    requestMessages: view.requestMessages,
+    proposals: view.proposals,
+    runs: view.runs,
+    activeRequestId: view.activeRequestId,
+    terminalRequestIds,
+    configuredTextModels,
+    canSend,
+    sendingNow,
+    hasPendingComposer: Boolean(pendingForComposer),
+    mountedRef: mounted,
+    activeIdRef: activeId,
+    sendingRef: sending,
+    timingTracker,
+    onBindSubmittedTurnTiming: bindSubmittedTurnTiming,
+    onReadEventEntity: readEventEntity,
+    onRefreshSnapshot: refreshSnapshot,
+    onSetActionError: setActionError,
+    onSetSendingNow: setSendingNow,
+  });
+
   const cancelProduction = async (run: Run) => {
     const command = cancelCommands.current.get(run.id) ?? { commandId: agentApi.newCommandId(), expectedRevision: run.revision };
     cancelCommands.current.set(run.id, command);
@@ -2039,374 +1737,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       await refreshSnapshot(run.conversationId);
     }
   };
-  // 面板命令按组或独立稿保存 commandId，结果未知时原请求重试；不动未发送的聊天草稿。
-  const sendPanelCommand = async (scope: { workId: string; groupId: string } | { artifactId: string }, label: string, keySuffix: string,
-    reviewConfirmation: ReviewConfirmation | null, failureHint: string): Promise<boolean> => {
-    const id = view.conversation.id;
-    // 组内任一认可在途时整组禁用；独立稿各自拥有忙态。
-    const busy = "workId" in scope ? `${scope.workId}:${scope.groupId}` : `standalone:${scope.artifactId}`;
-    const continues = !reviewConfirmation || reviewConfirmation.action === "approve_and_continue";
-    const sameWorkBusyForContinue = continues && "workId" in scope && (
-      Boolean(workRequests[scope.workId])
-      || activeRuns.some(run => run.workId === scope.workId)
-      || view.proposals.some(proposal => proposal.spec.workId === scope.workId && proposalRuntimeMeta(proposal).ready)
-      || editJobsRef.current.some(job => job.workId === scope.workId && (job.state === "queued" || job.state === "running" || job.state === "ready"))
-    );
-    if (!id || reviewInFlight.current.has(busy) || (continues && reviewRequests[busy]) || sameWorkBusyForContinue) return false;
-    const storageKey = agentStorageKey("review", `${id}:${busy}:${keySuffix}`, storageOwner);
-    const buildCommand = (): MessageInput => ({
-      commandId: agentApi.newCommandId(), text: label, target: null, skillId: null, proposalRef: null, mode: "new", steerRequestId: null,
-      reviewConfirmation,
-      // 普通继续附本条消息指向的组（F05）：不带确认时不靠服务端猜当前作品；
-      // 与 reviewConfirmation/proposalRef/target 互斥；已有缓存保持原 body，缺目标的旧继续命令提示核对。
-      reviewContext: !reviewConfirmation && "workId" in scope ? { ...scope, intent: "continue" } : null,
-    });
-    let command: MessageInput;
-    try {
-      const saved = localStorage.getItem(storageKey);
-      command = saved ? JSON.parse(saved) as MessageInput : buildCommand();
-      if (saved && keySuffix === "continue" && command.reviewConfirmation == null && command.reviewContext == null) {
-        setActionError("这是旧版留下的继续操作。请先查看原对话，确认是否已经继续；需要接着做时，可在聊天中说明要继续的作品和分组。");
-        return false;
-      }
-      if (!saved) localStorage.setItem(storageKey, JSON.stringify(command));
-    } catch {
-      command = buildCommand();
-    }
-    reviewInFlight.current.add(busy);
-    setReviewBusyKeys(current => [...current, busy]);
-    try {
-      timingTracker.markSubmitStart(command.commandId, id);
-      const receipt = await agentApi.sendMessages(id, command);
-      bindSubmittedTurnTiming(command.commandId, id, receipt);
-      if (receipt.state === "queued" || receipt.state === "running") {
-        setReviewReceipts(current => ({ ...current, [busy]: receipt.requestId }));
-      }
-      try { localStorage.removeItem(storageKey); } catch { /* 受理成功不因存储不可用变成发送失败。 */ }
-      await Promise.all([
-        readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId }),
-        readEventEntity(id, "workId" in scope ? { kind: "work.changed", entityId: scope.workId } : { kind: "artifact.delivered", entityId: scope.artifactId }),
-      ]);
-      return true;
-    } catch (error) {
-      timingTracker.forgetCommand(command.commandId);
-      // 4xx 说明请求本身被拒（稿已前进/条目状态变化等），丢弃原命令；结果未知时保留以便原请求重试。
-      if (error instanceof AgentApiError && error.payload.status < 500) localStorage.removeItem(storageKey);
-      if (activeId.current === id) setActionError(error instanceof Error ? error.message : failureHint);
-      return false;
-    } finally { reviewInFlight.current.delete(busy); setReviewBusyKeys(current => current.filter(key => key !== busy)); }
-  };
-  const confirmReview = (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string): Promise<boolean> => {
-    const subjectKey = entries.map(entry => entry.source.kind === "artifact_revision"
-      ? `${entry.source.artifactId}:${entry.source.revisionId}` : `msg:${entry.source.messageId}`).join("|");
-    const confirmationItems = entries.map(entry => ({ itemId: entry.itemId, source: entry.source }));
-    return sendPanelCommand({ workId: work.id, groupId: group.id }, label, `${action}:${subjectKey}`,
-      { workId: work.id, groupId: group.id, action, items: [confirmationItems[0]!, ...confirmationItems.slice(1)] },
-      "认可结果未确认，可重试。");
-  };
-  const reconcilePendingContinue = useCallback((workId: string, groupId: string, stored: StoredContinueCommand, force = false) => {
-    const id = activeId.current;
-    if (!id) return;
-    const busy = `${workId}:${groupId}`;
-    if (!stored.commandId) {
-      setContinueReconciliations(current => ({
-        ...current,
-        [busy]: {
-          status: "check_failed",
-          commandId: "",
-          previousVersionLabel: stored.versionLabel,
-          previousItemLabel: stored.itemLabel,
-          legacy: true,
-          error: "这是旧版留下的继续记录，缺少命令编号；请先查看原对话确认是否已经继续，再在聊天中说明要继续的版本。",
-        },
-      }));
-      return;
-    }
-    const inFlight = continueReconInFlight.current.get(busy);
-    if (!force && inFlight && inFlight.commandId === stored.commandId) return;
-    inFlight?.controller.abort();
-    const controller = new AbortController();
-    continueReconInFlight.current.set(busy, { commandId: stored.commandId, controller });
-    setContinueReconciliations(current => ({
-      ...current,
-      [busy]: {
-        status: "checking",
-        commandId: stored.commandId,
-        previousVersionLabel: stored.versionLabel,
-        previousItemLabel: stored.itemLabel,
-        legacy: stored.legacyFormat,
-      },
-    }));
-    const storageKey = continueStorageKey(id, workId, groupId, storageOwner);
-    void agentApi.readMessageCommandReceipt(id, stored.commandId, controller.signal)
-      .then(receipt => {
-        if (controller.signal.aborted || activeId.current !== id) return;
-        const cas = removeStoredContinueCommandIfMatches(storageKey, stored.commandId, { workId, groupId });
-        setContinueStorageVersion(v => v + 1);
-        if (cas.current && cas.current.commandId !== stored.commandId) {
-          // 另一页已写入新继续命令：保留新命令缓存，仅清理已过时的旧核对条目。
-          setContinueReconciliations(current => {
-            if (current[busy]?.commandId !== stored.commandId) return current;
-            const next = { ...current };
-            delete next[busy];
-            return next;
-          });
-          void readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
-          void refreshSnapshot(id);
-          return;
-        }
-        if (receipt.state === "queued" || receipt.state === "running") {
-          const activeState = receipt.state;
-          setReviewReceipts(current => ({ ...current, [busy]: receipt.requestId }));
-          setContinueReconciliations(current => {
-            if (current[busy] && current[busy].commandId !== stored.commandId) return current;
-            return {
-              ...current,
-              [busy]: {
-                status: "accepted_active",
-                commandId: stored.commandId,
-                requestId: receipt.requestId,
-                messageId: receipt.messageId,
-                state: activeState,
-                previousVersionLabel: stored.versionLabel,
-                previousItemLabel: stored.itemLabel,
-              },
-            };
-          });
-        } else {
-          const terminalState = receipt.state;
-          setContinueReconciliations(current => {
-            if (current[busy] && current[busy].commandId !== stored.commandId) return current;
-            return {
-              ...current,
-              [busy]: {
-                status: "accepted_terminal",
-                commandId: stored.commandId,
-                requestId: receipt.requestId,
-                messageId: receipt.messageId,
-                state: terminalState,
-                previousVersionLabel: stored.versionLabel,
-                previousItemLabel: stored.itemLabel,
-              },
-            };
-          });
-        }
-        void readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
-        void refreshSnapshot(id);
-      })
-      .catch(error => {
-        if (controller.signal.aborted || activeId.current !== id) return;
-        const latestStored = readStoredContinueCommand(storageKey, { workId, groupId });
-        if (!latestStored || latestStored.commandId !== stored.commandId) {
-          setContinueStorageVersion(v => v + 1);
-          setContinueReconciliations(current => {
-            if (current[busy]?.commandId !== stored.commandId) return current;
-            const next = { ...current };
-            delete next[busy];
-            return next;
-          });
-          return;
-        }
-        if (error instanceof AgentApiError && error.payload.status === 404) {
-          // 404 时暂不删除本地缓存，待新版继续携带 supersedesCommandId 受理后再清理，防止迟到 POST 双受理。
-          setContinueReconciliations(current => {
-            if (current[busy] && current[busy].commandId !== stored.commandId) return current;
-            return {
-              ...current,
-              [busy]: {
-                status: "not_found",
-                commandId: stored.commandId,
-                previousVersionLabel: stored.versionLabel,
-                previousItemLabel: stored.itemLabel,
-                legacy: stored.legacyFormat,
-              },
-            };
-          });
-          return;
-        }
-        setContinueReconciliations(current => {
-          if (current[busy] && current[busy].commandId !== stored.commandId) return current;
-          return {
-            ...current,
-            [busy]: {
-              status: "check_failed",
-              commandId: stored.commandId,
-              previousVersionLabel: stored.versionLabel,
-              previousItemLabel: stored.itemLabel,
-              legacy: stored.legacyFormat,
-              error: error instanceof Error ? error.message : "核对上次继续请求失败，请恢复连接后重新核对。",
-            },
-          };
-        });
-      })
-      .finally(() => {
-        if (continueReconInFlight.current.get(busy)?.controller === controller) {
-          continueReconInFlight.current.delete(busy);
-        }
-      });
-  }, [storageOwner]);
-
-  const viewContinueProgress = (messageId: string, _requestId: string) => {
-    const id = activeId.current;
-    showChat();
-    setActionError("");
-    if (id && !view.messages.some(item => item.id === messageId)) {
-      void readEventEntity(id, { kind: "message.changed", entityId: messageId });
-    }
-    requestAnimationFrame(() => {
-      const target = chatScroll.current?.querySelector<HTMLElement>(`[data-message-id="${messageId.replace(/"/g, '\\"')}"]`);
-      target?.scrollIntoView?.({ block: "nearest" });
-    });
-  };
-
-  // 必选项全部认可后的“用这版继续”：显式绑定作品、组、事项与准确来源；同版重试沿用原 commandId/正文，异版或旧缓存先核对不盲发。
-  const continueReview = async (
-    work: Work,
-    group: ReviewGroup,
-    target: ContinueReviewTarget,
-    label: string,
-    options?: { supersedesCommandId?: string | undefined },
-  ): Promise<boolean> => {
-    const id = view.conversation.id;
-    const busy = `${work.id}:${group.id}`;
-    const sameWorkBusyForContinue = Boolean(workRequests[work.id])
-      || activeRuns.some(run => run.workId === work.id)
-      || view.proposals.some(proposal => proposal.spec.workId === work.id && proposalRuntimeMeta(proposal).ready)
-      || editJobsRef.current.some(job => job.workId === work.id && (job.state === "queued" || job.state === "running" || job.state === "ready"));
-    if (!id || reviewInFlight.current.has(busy) || reviewRequests[busy] || sameWorkBusyForContinue) return false;
-
-    const storageKey = continueStorageKey(id, work.id, group.id, storageOwner);
-    const stored = readStoredContinueCommand(storageKey, { workId: work.id, groupId: group.id });
-    let command: MessageInput;
-    if (stored && matchesContinueTarget(stored, work.id, group.id, target)) {
-      // 同版重试：保持完全相同的 commandId 与请求体，确保服务端幂等重放。
-      command = stored.command!;
-    } else if (stored) {
-      if (!options?.supersedesCommandId || options.supersedesCommandId !== stored.commandId) {
-        // 发现未核对的异版或旧缓存继续命令：先只读核对，绝不静默重发旧稿或覆盖旧命令。
-        reconcilePendingContinue(work.id, group.id, stored, true);
-        return false;
-      }
-      command = {
-        commandId: agentApi.newCommandId(),
-        text: label,
-        target: null,
-        skillId: null,
-        proposalRef: null,
-        mode: "new",
-        steerRequestId: null,
-        reviewConfirmation: null,
-        reviewContext: {
-          workId: work.id,
-          groupId: group.id,
-          intent: "continue",
-          itemId: target.item.id,
-          source: target.source,
-          supersedesCommandId: options.supersedesCommandId,
-        },
-      };
-      try {
-        writeStoredContinueCommand(storageKey, command, { versionLabel: target.versionLabel, itemLabel: target.item.label });
-        setContinueStorageVersion(v => v + 1);
-      } catch (error) {
-        if (!(error instanceof DOMException)) throw error;
-      }
-    } else {
-      command = {
-        commandId: agentApi.newCommandId(),
-        text: label,
-        target: null,
-        skillId: null,
-        proposalRef: null,
-        mode: "new",
-        steerRequestId: null,
-        reviewConfirmation: null,
-        reviewContext: {
-          workId: work.id,
-          groupId: group.id,
-          intent: "continue",
-          itemId: target.item.id,
-          source: target.source,
-        },
-      };
-      try {
-        writeStoredContinueCommand(storageKey, command, { versionLabel: target.versionLabel, itemLabel: target.item.label });
-        setContinueStorageVersion(v => v + 1);
-      } catch (error) {
-        if (!(error instanceof DOMException)) throw error;
-      }
-    }
-
-    reviewInFlight.current.add(busy);
-    setReviewBusyKeys(current => [...current, busy]);
-    const replacedCommandId = options?.supersedesCommandId ?? null;
-    try {
-      timingTracker.markSubmitStart(command.commandId, id);
-      const receipt = await agentApi.sendMessages(id, command);
-      bindSubmittedTurnTiming(command.commandId, id, receipt);
-      const cas = removeStoredContinueCommandIfMatches(storageKey, command.commandId, { workId: work.id, groupId: group.id });
-      if (activeId.current === id) {
-        if (receipt.state === "queued" || receipt.state === "running") {
-          setReviewReceipts(current => ({ ...current, [busy]: receipt.requestId }));
-        }
-        setContinueStorageVersion(v => v + 1);
-        setContinueReconciliations(current => {
-          const existing = current[busy];
-          if (!existing) return current;
-          const belongsToThis = existing.commandId === command.commandId
-            || (replacedCommandId !== null && existing.commandId === replacedCommandId);
-          if (!belongsToThis || (cas.current && cas.current.commandId !== command.commandId)) return current;
-          const next = { ...current };
-          delete next[busy];
-          return next;
-        });
-      }
-      await Promise.all([
-        readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId }),
-        readEventEntity(id, { kind: "work.changed", entityId: work.id }),
-      ]);
-      return true;
-    } catch (error) {
-      timingTracker.forgetCommand(command.commandId);
-      if (error instanceof AgentApiError && error.payload.status < 500) {
-        const cas = removeStoredContinueCommandIfMatches(storageKey, command.commandId, { workId: work.id, groupId: group.id });
-        if (activeId.current === id) {
-          setContinueStorageVersion(v => v + 1);
-          setContinueReconciliations(current => {
-            const existing = current[busy];
-            if (!existing || existing.commandId !== command.commandId) return current;
-            const next = { ...current };
-            delete next[busy];
-            return next;
-          });
-          void refreshSnapshot(id);
-          if (
-            error.payload.status === 409
-            && error.payload.code === "RUN_BUSY"
-            && stored
-            && replacedCommandId === stored.commandId
-            && !cas.current
-          ) {
-            // 竞态中旧继续命令刚好已受理且无新标签页覆盖：切回只读核对拉取原回执并展示“查看上次进度”。
-            reconcilePendingContinue(work.id, group.id, stored, true);
-          }
-        }
-      }
-      if (activeId.current === id) setActionError(error instanceof Error ? error.message : "继续结果未确认，可重试。");
-      return false;
-    } finally {
-      reviewInFlight.current.delete(busy);
-      setReviewBusyKeys(current => current.filter(key => key !== busy));
-    }
-  };
-  const adoptPreview: AdoptPreview = (work, group, item, source) =>
-    sendPanelCommand({ workId: work.id, groupId: group.id }, `以这版「${item.label}」定稿并入库。`, `adopt_preview:${item.id}:${source.artifactId}:${source.revisionId}`,
-      { kind: "adopt_preview", workId: work.id, groupId: group.id, itemId: item.id, source, action: "finalize_video" },
-      "定稿结果未确认，可重试。");
-  const approveStandalone = (artifact: ArtifactHead, revision: ArtifactRevision): Promise<boolean> =>
-    sendPanelCommand({ artifactId: artifact.id }, `认可「${artifact.title}」这一版。`, `approve:${revision.revisionId}`,
-      { kind: "standalone_artifact", artifactId: artifact.id, revisionId: revision.revisionId, action: "approve" },
-      "认可结果未确认，可重试。");
 
   const matchesReservation = (records: readonly { key: string }[], selectionKeys: readonly string[]) =>
     records.length === selectionKeys.length && records.every((record, index) => record.key === selectionKeys[index]);
@@ -2437,21 +1767,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const reusing = previous !== undefined;
     let selectedUploads: UploadAttachment[] = [];
     if (!reusing && mode === "new") {
-      if (confirmationBlocked) return;
-      // 实际发送前按当前时刻复核绑定提案是否已变更/到期/报价过期/受阻，防止发出必败旧 digest 或过期确认。
+      if (proposalCtrl.confirmationBlocked) return;
+      // 实际发送前按当前时刻复核绑定提案是否已变更/到期/报价过期/受阻，与渲染期共用同一单源判定。
       if (draft.proposalId) {
-        const liveProposal = cardProposals.find(item => item.id === draft.proposalId);
-        const liveRebind = liveProposal ? rebindBlockedByProposal[liveProposal.id] : undefined;
-        const liveBlock = describeReplyProposalBlock({
-          proposalId: draft.proposalId,
-          proposalDigest: draft.proposalDigest,
-          proposal: liveProposal,
-          rebinding: rebindingIds.includes(draft.proposalId),
-          rebindBlockKind: liveProposal && liveRebind?.digest === liveProposal.digest ? liveRebind.kind : null,
-          now: Date.now(),
-        });
-        if (liveBlock.notice && (liveBlock.blocksAllSend || isExactProposalConfirmationText(draft.text))) {
-          setActionError(liveBlock.notice);
+        const live = proposalCtrl.evaluateReplyProposalBlock(draft, Date.now());
+        if (live.blocked && live.block.notice) {
+          setActionError(live.block.notice);
           return;
         }
       }
@@ -2598,28 +1919,17 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         }
       }
       if (sharedId !== undefined) consumeAcceptedDraft(id, sharedId);
-      else setDrafts(current => {
-        const pending = current[id];
-        const saved = loadDraftText(id, storageOwner);
-        // 旧命令没有草稿身份，不消费其他页后来保存的带版本草稿。
-        if (reusing && command.mode === "new" && saved?.draftSendId !== undefined) return current;
-        // 首次干预可继承正在执行的目标；旧格式重试只能依据原 command。
-        const submittedTarget = reusing ? command.target : target;
-        if ((pending?.text.trim() !== command.text && pending?.text.trim() !== draft.text.trim())
-          || pending.targetArtifactId !== (submittedTarget?.artifactId ?? null)
-          || pending.targetRevisionId !== (submittedTarget?.revisionId ?? null)
-          || (pending.targetWorkId ?? null) !== (submittedTarget?.workId ?? null)
-          || JSON.stringify(pending.targetSegment ?? null) !== JSON.stringify(submittedTarget?.segment ?? null)
-          || (pending.proposalId ?? null) !== (command.proposalRef?.proposalId ?? null)
-          || (pending.proposalDigest ?? null) !== (command.proposalRef?.digest ?? null)
-          || JSON.stringify(pending.librarySelections ?? []) !== JSON.stringify(draft.librarySelections ?? [])) return current;
-        // 上传选择分开消费；steer 只发文本，不修改下一条消息的附件或库选材。
-        const keepPicks = command.mode === "new" ? [] : pending.librarySelections ?? [];
-        const reset: DraftState = { text: "", targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null, librarySelections: keepPicks };
-        cancelDraftSave(id);
-        if (saved && saved.text !== storedTextAtSubmit && saved.text.trim() !== command.text) return { ...current, [id]: saved };
-        if (keepPicks.length || readDraftUploads(id)?.length) saveComposerDraft(id, reset, storageOwner); else clearDraft(id, storageOwner);
-        return { ...current, [id]: reset };
+      else draftCtrl.consumeLegacySentDraft({
+        id,
+        mode: command.mode,
+        reusing,
+        commandText: command.text,
+        draftText: draft.text,
+        submittedTarget: reusing ? command.target : target,
+        commandProposalRef: command.proposalRef ?? null,
+        draftLibrarySelections: draft.librarySelections,
+        storedTextAtSubmit,
+        hasRemainingUploads: Boolean(readDraftUploads(id)?.length),
       });
       await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
       // 从定位窗口发出的新消息晚于锚点，不进当前窗口；发完即回到最新窗口看到自己的消息。
@@ -2671,218 +1981,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     });
   }, [uploads.entries, attachmentVersion, readDraftUploads]);
 
-  // 候选采用沿用普通会话请求；准确引用藏在可读链接里，独立命令不消费输入框或 Skill 草稿。
-  const adoptMaterial = async (batch: MaterialBatch, candidate: MaterialBatch["results"][number], index: number): Promise<boolean> => {
-    const id = view.conversation.id;
-    if (!id || materialAdoptDisabled || sending.current.has(id)) return false;
-    const work = view.works.find(item => item.id === batch.workId);
-    // 采用素材的默认对象：优先方案稿，其次内容稿（与旧阶段语义一致，来源改为审阅组事项）。
-    const workItems = work ? work.reviewGroups.flatMap(group => group.items) : [];
-    const source = workItems.find(item => item.role === "plan" && item.draft != null)?.draft
-      ?? workItems.find(item => item.role === "content" && item.draft != null)?.draft ?? null;
-    const target = work && source?.kind === "artifact_revision" ? { artifactId: source.artifactId, revisionId: source.revisionId, workId: work.id } : null;
-    const linkLabel = (text: string) => text.replaceAll("[", "［").replaceAll("]", "］").replace(/\s+/g, " ");
-    const batchUrl = new URL(`/api/agent/v1/material-batches/${encodeURIComponent(batch.batchId)}`, window.location.origin);
-    batchUrl.hash = `candidate=${encodeURIComponent(candidate.candidateId)}`;
-    const label = linkLabel(`「${batch.query.query || "素材搜索"}」原批次第 ${index + 1} ${MATERIAL_UNITS[candidate.kind]}「${candidate.title || MATERIAL_DEFAULT_TITLES[candidate.kind]}」`);
-    const workRef = batch.workId ? `，用于[${linkLabel(work?.title ?? "原创作")}](${new URL(`/api/agent/v1/works/${encodeURIComponent(batch.workId)}`, window.location.origin).href})` : "，只作为本次对话的独立素材";
-    const text = `请采用[${label}](${batchUrl.href})${workRef}。请先读回这个原始批次核对，不重新搜索。${candidate.provider === "freetouse" ? "用途不明且影响许可时请先向我澄清，不代填用途。" : ""}本次仅采用素材，不新建视频事项、不认可方案或开始制作。`;
-    const storageKey = agentStorageKey("material", `${id}:${batch.batchId}:${candidate.candidateId}`, storageOwner);
-    let command = messageInput(text, target);
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) command = JSON.parse(saved) as MessageInput;
-      else localStorage.setItem(storageKey, JSON.stringify(command));
-    } catch { /* 存储不可用时仍可发送本次请求。 */ }
-    setActionError(""); sending.current.add(id); setSendingNow(true);
-    try {
-      timingTracker.markSubmitStart(command.commandId, id);
-      const receipt = await agentApi.sendMessages(id, command);
-      bindSubmittedTurnTiming(command.commandId, id, receipt);
-      try { localStorage.removeItem(storageKey); } catch { /* 回执已明确，不改变用户草稿。 */ }
-      await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
-      return true;
-    } catch (error) {
-      timingTracker.forgetCommand(command.commandId);
-      if (error instanceof AgentApiError && error.payload.status < 500) {
-        try { localStorage.removeItem(storageKey); } catch { /* 拒绝原因仍按原样显示。 */ }
-      }
-      if (activeId.current === id) setActionError(error instanceof Error ? error.message : "采用请求结果未确认，可再次点击同一候选重试。");
-      return false;
-    } finally { sending.current.delete(id); setSendingNow(false); }
-  };
-
-  // 仅保存轻量 commandId 用于只读查询核对，绝不在 localStorage 持久化私有正文、附件或重放载荷。
-  const readStoredRetryCommandId = (storageKey: string): string | null => {
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as { commandId?: unknown };
-      return typeof parsed.commandId === "string" && parsed.commandId ? parsed.commandId : null;
-    } catch {
-      return null;
-    }
-  };
-  const writeStoredRetryCommandId = (storageKey: string, commandId: string) => {
-    try { localStorage.setItem(storageKey, JSON.stringify({ commandId })); } catch { /* 内存仍保留该 commandId。 */ }
-  };
-  const clearStoredRetryCommandId = (storageKey: string) => {
-    try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
-  };
-
-  // 只读核对「重试本轮」的 commandId：服务端已受理则同步进度并清理；确认未送达则清除未知状态回到可重试；仍未知则禁止误导重发。
-  const reconcileTurnRetry = async (
-    id: string,
-    failedRequestId: string,
-    commandId: string,
-  ): Promise<"accepted" | "not_found" | "unknown"> => {
-    const storageKey = agentStorageKey("retry-turn", `${id}:${failedRequestId}`, storageOwner);
-    setPendingTurnRetry({
-      conversationId: id,
-      failedRequestId,
-      commandId,
-      status: "checking",
-      note: "正在核对上次重试状态…",
-    });
-    try {
-      const receipt = await agentApi.readMessageCommandReceipt(id, commandId);
-      clearStoredRetryCommandId(storageKey);
-      if (mounted.current && activeId.current === id) {
-        setPendingTurnRetry(current => (current?.commandId === commandId ? null : current));
-        setActionError("");
-      }
-      await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
-      await refreshSnapshot(id);
-      return "accepted";
-    } catch (error) {
-      if (!mounted.current || activeId.current !== id) return "unknown";
-      if (error instanceof AgentApiError && error.payload.status === 404) {
-        clearStoredRetryCommandId(storageKey);
-        setPendingTurnRetry(current => (current?.commandId === commandId ? null : current));
-        setActionError("上次重试尚未送达服务端，可重新点击「重试本轮」。");
-        return "not_found";
-      }
-      setPendingTurnRetry({
-        conversationId: id,
-        failedRequestId,
-        commandId,
-        status: "unknown",
-        note: "上次重试结果未确认，请先核对状态，勿重复发送。",
-      });
-      return "unknown";
-    }
-  };
-
-  const reconcilePendingTurnRetry = async () => {
-    if (!pendingTurnRetry || pendingTurnRetry.conversationId !== conversationId || pendingTurnRetry.status === "checking") return;
-    await reconcileTurnRetry(pendingTurnRetry.conversationId, pendingTurnRetry.failedRequestId, pendingTurnRetry.commandId);
-  };
-
-  // 失败回合一键重试：仅在同 requestId 无已有提案/制作/产出且会话无在途/未知状态时允许重发，且仅缓存 commandId 做只读核对。
-  const retryFailedTurn = async (failedRequestId: string | null) => {
-    const id = view.conversation.id;
-    if (!id || !failedRequestId || !canSend || sendingNow || sending.current.has(id) || view.activeRequestId || pendingForComposer) return;
-    const hasQueued = view.requestMessages.some(
-      item => item.role === "user" && item.state === "queued" && item.requestId !== view.activeRequestId
-        && !(item.requestId && terminalRequestIds.has(item.requestId)),
-    );
-    if (hasQueued) return;
-    const activePending = pendingTurnRetry && pendingTurnRetry.conversationId === id ? pendingTurnRetry : null;
-    if (activePending) {
-      if (activePending.failedRequestId === failedRequestId && activePending.status === "unknown") {
-        await reconcileTurnRetry(id, failedRequestId, activePending.commandId);
-      }
-      return;
-    }
-    const existingProgress = resolveRequestProgressRecovery({
-      requestId: failedRequestId,
-      messages: view.messages,
-      proposals: view.proposals,
-      runs: view.runs,
-      activeRequestId: view.activeRequestId,
-      hasQueuedRequests: hasQueued,
-      hasPendingComposer: Boolean(pendingForComposer),
-      pendingTurnRetry: null,
-    });
-    if (existingProgress) return;
-    const failedUserMsg = [...view.messages].reverse().find(item => item.role === "user" && item.requestId === failedRequestId);
-    if (!failedUserMsg) return;
-    const storageKey = agentStorageKey("retry-turn", `${id}:${failedRequestId}`, storageOwner);
-    const storedCommandId = readStoredRetryCommandId(storageKey);
-    if (storedCommandId) {
-      // 存在上次遗留的 commandId：先只读核对服务端是否已受理，不盲发。
-      const checked = await reconcileTurnRetry(id, failedRequestId, storedCommandId);
-      if (checked !== "not_found") return;
-    }
-    const retryReviewContext = failedUserMsg.reviewContext
-      ? (() => {
-          const { supersedesCommandId: _superseded, ...rest } = failedUserMsg.reviewContext;
-          return rest;
-        })()
-      : null;
-    const command: MessageInput = {
-      ...messageInput(failedUserMsg.text, failedUserMsg.target ?? null),
-      ...(failedUserMsg.librarySelections.length ? { librarySelections: failedUserMsg.librarySelections } : {}),
-      ...(failedUserMsg.uploads?.length ? { uploads: failedUserMsg.uploads.map(item => item.source) } : {}),
-      ...(!failedUserMsg.target && retryReviewContext != null ? { reviewContext: retryReviewContext } : {}),
-      skillId: null,
-      mode: "new",
-      steerRequestId: null,
-    };
-    writeStoredRetryCommandId(storageKey, command.commandId);
-    setActionError(""); sending.current.add(id); setSendingNow(true);
-    try {
-      timingTracker.markSubmitStart(command.commandId, id);
-      const receipt = await agentApi.sendMessages(id, command);
-      bindSubmittedTurnTiming(command.commandId, id, receipt);
-      clearStoredRetryCommandId(storageKey);
-      if (mounted.current && activeId.current === id) {
-        setPendingTurnRetry(current => (current?.commandId === command.commandId ? null : current));
-      }
-      await readEventEntity(id, { kind: "message.changed", entityId: receipt.messageId });
-      if (receipt.state === "queued" || receipt.state === "running") {
-        await refreshSnapshot(id);
-      }
-    } catch (error) {
-      timingTracker.forgetCommand(command.commandId);
-      if (error instanceof AgentApiError && error.payload.status < 500) {
-        clearStoredRetryCommandId(storageKey);
-        if (mounted.current && activeId.current === id) {
-          setPendingTurnRetry(current => (current?.commandId === command.commandId ? null : current));
-          setActionError(error.message);
-        }
-        return;
-      }
-      // 网络断开或 5xx 时结果未知：仅凭 commandId 只读核对回执，绝不误导用户重复发新单。
-      await reconcileTurnRetry(id, failedRequestId, command.commandId);
-    } finally { sending.current.delete(id); setSendingNow(false); }
-  };
-
   const stopActive = async () => {
     if (!conversationId || !view.activeRequestId) return true;
     const id = conversationId;
     try { await agentApi.stopRequest(view.activeRequestId); await refreshSnapshot(id); return true; }
     catch (error) { if (activeId.current === id) setActionError(error instanceof Error ? error.message : "停止失败。"); return false; }
   };
-  const hasEditWorks = view.works.some(work => work.editJobId);
-  const editWorksRevisionKey = `${view.works.filter(work => work.editJobId).map(work => `${work.id}:${work.revision}`).join(",")}|${streamCursor?.generation ?? 0}`;
-  const deepLinkEditJob = params.get("editJob");
-  const deepLinkEditRevRaw = Number(params.get("editRev"));
-  const deepLinkEditRev = Number.isInteger(deepLinkEditRevRaw) && deepLinkEditRevRaw >= 1 ? deepLinkEditRevRaw : null;
-  const editSession = useEditSession({
-    conversationId,
-    enabled: Boolean(conversationId && hasEditWorks && !view.windowAnchor),
-    revisionKey: editWorksRevisionKey,
-    works: view.works,
-    runs: view.runs,
-    artifacts: view.artifacts,
-    revisions: revisionCache,
-    storageOwner,
-    persistTarget: !view.windowAnchor,
-    deepLinkJobId: deepLinkEditJob,
-    deepLinkRevision: deepLinkEditRev,
-  });
-  editJobsRef.current = editSession.jobs;
   const [autoExpandRemixRevisionId, setAutoExpandRemixRevisionId] = useState<string | null>(null);
 
   const dismissMobileChatDrawer = () => {
@@ -3170,38 +2274,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const updateFeedback = (text: string) => { if (feedbackTarget) feedback.edit(feedbackTarget, text); };
   const saveFeedback = () => { if (feedbackTarget) return feedback.submit(feedbackTarget); };
 
-  // 零多余回流的输入区自适应高度：文本/行数未变化或短单行未曾撑高时不读 scrollHeight、不写 style.height。
-  const composerMetrics = useRef<{ text: string; lineCount: number; height: number }>({ text: "", lineCount: 1, height: 0 });
-  useEffect(() => {
-    const element = composerInput.current;
-    const text = currentDraft.text;
-    const prev = composerMetrics.current;
-    if (!element || text === prev.text) return;
-    const lineCount = text.length === 0 ? 1 : text.split("\n").length;
-    if (text.length === 0) {
-      if (prev.height !== 0) element.style.height = "";
-      composerMetrics.current = { text: "", lineCount: 1, height: 0 };
-      return;
-    }
-    if (lineCount === 1 && text.length < 48 && prev.height === 0) {
-      composerMetrics.current = { text, lineCount: 1, height: 0 };
-      return;
-    }
-    const shrinking = lineCount < prev.lineCount || text.length < prev.text.length;
-    if (!shrinking && lineCount === prev.lineCount && prev.height > 0 && Math.abs(text.length - prev.text.length) < 12) {
-      composerMetrics.current = { text, lineCount, height: prev.height };
-      return;
-    }
-    if (shrinking) element.style.height = "auto";
-    const scrollHeight = element.scrollHeight;
-    const nextHeight = scrollHeight > 62 ? Math.min(160, scrollHeight) : 0;
-    if (nextHeight !== prev.height || shrinking) {
-      const nextStyle = nextHeight === 0 ? "" : `${nextHeight}px`;
-      if (element.style.height !== nextStyle) element.style.height = nextStyle;
-    }
-    composerMetrics.current = { text, lineCount, height: nextHeight };
-  }, [currentDraft.text]);
-
   // 钉底滚动：消息列表变化在父级处理；流式文本增长由子组件经 onGrow 通知（状态已下沉）。
   // 空会话钉顶不滚底：480px 矮窗下滚到底会把欢迎标题与选题签切出视口（B13-POLISH-05）。
   const messageCount = view.messages.length;
@@ -3306,27 +2378,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
 
   const originalLabels = useMemo(() => flowOriginalLabels(view.runs, view.proposals, view.artifacts, revisionCache),
     [view.runs, view.proposals, view.artifacts, revisionCache]);
-  // 正式审阅组的卡片仍在组面板双区阅读，不能绕进独立查看器。
-  const selectedReview = useMemo(() => {
-    if (!selection) return null;
-    const related = view.works.flatMap(work => work.reviewGroups.flatMap(group => group.items.flatMap(item => {
-      const sources = [item.draft, item.approved, item.finalizedSource].filter(source => source?.kind === "artifact_revision" && source.artifactId === selection.artifactId);
-      return sources.length ? [{ workId: work.id, groupId: group.id, itemId: item.id,
-        exact: sources.some(source => source?.kind === "artifact_revision" && source.revisionId === selection.revisionId) }] : [];
-    })));
-    const exact = related.filter(item => item.exact);
-    const matches = exact.length ? exact : related;
-    // 来源不唯一或已经脱离当前事项时保留准确修订只读，不猜测某个视频事项。
-    const match = matches.length === 1 ? matches[0]! : null;
-    return match ? { ...selection, workId: match.workId, groupId: match.groupId, itemId: match.itemId } : null;
-  }, [selection, view.works]);
   useEffect(() => {
     if (!selectedReview) return;
     setSelectedWorkId(selectedReview.workId);
     setReviewNavigation(selectedReview);
     setSelection(null);
   }, [selectedReview]);
-  const openArtifactHead = selection && !selectedReview ? view.artifacts.find(item => item.id === selection.artifactId) ?? null : null;
   const openRevision = selectedRevision ?? null;
   // 独立查看器与阶段面板一致：历史修订只读，意见/修改只针对最新稿（服务端合同只接受 head）。
   const viewingOldRevision = Boolean(selection && openArtifactHead && openArtifactHead.revisionId !== selection.revisionId);
@@ -3362,7 +2419,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       void sendMessage("new", false, page === "chat" ? attachmentTiming : null, selectionKeys);
     }
   }, [transition, autoSendReservation, pendingFiles.length, hasPendingRecovery, draftId, canSendChat, skillMutation, sendingNow, conversationId, pendingForComposer, currentDraft.text, readyUploads.length, page]);
-  const materialAdoptDisabled = !canSend || Boolean(skillMutation) || sendingNow || Boolean(pendingForComposer) || Boolean(view.activeRequestId);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
   const openConversation = (id: string) => { abandonTransfer(); preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
@@ -3376,9 +2432,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     ?? null;
   const activeWork = view.works.find(work => work.id === activeWorkId);
   const selectedRun = view.runs.find(run => run.id === inspectedRun);
-  const activeEditJob = editSession.activeJob;
-  if (selectedWorkId) lastSelectedWork.current = selectedWorkId;
-  const workMode = view.works.length > 0 && !inspectedRun && !openArtifactHead && !openBatchId && !activeEditJob;
   useEffect(() => {
     // 隐藏视图保留输入与阅读位置，但不能继续在后台播放声音或解码视频。
     chatWorkspace.current?.querySelectorAll<HTMLMediaElement>("video, audio").forEach(media => {
@@ -3402,69 +2455,40 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   };
   const selectWork = (id: string | null) => { backToWork(); setReviewNavigation(null); setSelectedWorkId(id); };
   const openReview = (target: ReviewNavigation) => { dismissMobileChatDrawer(); backToWork(); setSelectedWorkId(target.workId); setReviewNavigation(target); };
-  const prefillSwitchTextModel = (modelId: string) => {
-    const cleanId = modelId.trim();
-    if (!cleanId) return;
-    // 仅预填“切换到 MODEL_ID”，绝不自动发送、不改模型池，并完整保留用户已有草稿。
-    updateDraft(draft => {
-      const existing = draft.text;
-      const trimmed = existing.trim();
-      if (!trimmed || /^切换到\s+[A-Za-z0-9][A-Za-z0-9._-]{0,79}\s*$/u.test(trimmed)) {
-        return { text: `切换到 ${cleanId}` };
-      }
-      const prefixed = /^切换到\s+[A-Za-z0-9][A-Za-z0-9._-]{0,79}，请继续处理：\n([\s\S]*)$/u.exec(existing);
-      if (prefixed) {
-        return { text: `切换到 ${cleanId}，请继续处理：\n${prefixed[1]}` };
-      }
-      return { text: `切换到 ${cleanId}，请继续处理：\n${existing}` };
-    }, false);
-    composerInput.current?.focus();
-  };
   const openModelsSettings = useCallback(() => {
     preloadFrameSettings();
     setPageRef.current("models");
   }, []);
-  // 切作品时清理右栏提案定位高亮，避免沿用上一作品的焦点目标。
-  useEffect(() => { setProposalTarget(null); }, [selectedWorkId]);
-  // 窄屏下任何"单件内容占据工作区"的形态（总览、单产物、制作记录、素材批次、剪辑审片）都收进抽屉式对话，保证右侧内容不与输入框抢高度。
-  const compactWork = narrow && (workMode || Boolean(openArtifactHead) || Boolean(inspectedRun) || Boolean(openBatchId) || Boolean(activeEditJob));
-  const needsWorkStage = conversationId !== null
-    || view.works.length > 0
-    || view.artifacts.length > 0
-    || view.materialBatches.length > 0
-    || view.runs.length > 0
-    || view.proposals.length > 0
-    || Object.keys(draftPanels).length > 0
-    || sendingNow
-    || Boolean(openBatchId)
-    || Boolean(inspectedRun)
-    || Boolean(selection)
-    || Boolean(activeEditJob);
-  // 同一提案只在右栏提案区可见展开时由右栏承载唯一完整卡；窄屏纯对话或抽屉覆盖舞台时交回对话流，绝不两处失联。
-  const stageProposalsActive = page === "chat"
-    && needsWorkStage
-    && proposalsOpen
-    && !(narrow && !compactWork)
-    && !(compactWork && chatDrawer);
-  const stageHostedProposalIds = useMemo(
-    () => stageProposalsActive ? new Set(cardProposals.map(proposal => proposal.id)) : new Set<string>(),
-    [stageProposalsActive, cardProposals],
-  );
-  const locateProposalRef = useRef({ stageProposalsActive, cardProposals });
-  locateProposalRef.current = { stageProposalsActive, cardProposals };
-  const locateProposal = useCallback((proposalId: string) => {
-    const { stageProposalsActive: active, cardProposals: current } = locateProposalRef.current;
-    const matched = active ? current.find(item => item.id === proposalId) : undefined;
-    if (matched) {
-      setProposalTarget({ workId: matched.spec.workId, proposalId: matched.id });
-      return;
-    }
-    const node = document.querySelector<HTMLElement>(`[data-proposal-primary="${CSS.escape(proposalId)}"]`);
-    node?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-    node?.focus?.({ preventScroll: true });
-  }, []);
-  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, clearProposalRebindError, reconcileProposalRebind, replyToProposal, locateProposal, retryReferences, retryFailedTurn, reconcilePendingTurnRetry, prefillSwitchTextModel });
-  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, clearProposalRebindError, reconcileProposalRebind, replyToProposal, locateProposal, retryReferences, retryFailedTurn, reconcilePendingTurnRetry, prefillSwitchTextModel };
+  const messageCallbacks = useRef({
+    openArtifact,
+    openRun,
+    openBatch,
+    acceptProposal: proposalCtrl.acceptProposal,
+    rebindProposal: proposalCtrl.rebindProposal,
+    clearProposalRebindError: proposalCtrl.clearRebindError,
+    reconcileProposalRebind: proposalCtrl.reconcileRebind,
+    replyToProposal: draftCtrl.replyToProposal,
+    locateProposal: proposalCtrl.locateProposal,
+    retryReferences,
+    retryFailedTurn: turnRetryCtrl.retryFailedTurn,
+    reconcilePendingTurnRetry: turnRetryCtrl.reconcilePendingTurnRetry,
+    prefillSwitchTextModel: draftCtrl.prefillSwitchTextModel,
+  });
+  messageCallbacks.current = {
+    openArtifact,
+    openRun,
+    openBatch,
+    acceptProposal: proposalCtrl.acceptProposal,
+    rebindProposal: proposalCtrl.rebindProposal,
+    clearProposalRebindError: proposalCtrl.clearRebindError,
+    reconcileProposalRebind: proposalCtrl.reconcileRebind,
+    replyToProposal: draftCtrl.replyToProposal,
+    locateProposal: proposalCtrl.locateProposal,
+    retryReferences,
+    retryFailedTurn: turnRetryCtrl.retryFailedTurn,
+    reconcilePendingTurnRetry: turnRetryCtrl.reconcilePendingTurnRetry,
+    prefillSwitchTextModel: draftCtrl.prefillSwitchTextModel,
+  };
   const messageActions = useMemo(() => ({
     onOpenArtifact: (id: string, rev?: string) => messageCallbacks.current.openArtifact(id, rev),
     onOpenRun: (id: string) => void messageCallbacks.current.openRun(id),
@@ -3481,60 +2505,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onReconcileTurnRetry: () => void messageCallbacks.current.reconcilePendingTurnRetry(),
     onPrefillSwitchModel: (modelId: string) => messageCallbacks.current.prefillSwitchTextModel(modelId),
   }), []);
-  const hasQueuedRequests = useMemo(() => view.requestMessages.some(
-    message => message.role === "user"
-      && message.state === "queued"
-      && message.requestId !== view.activeRequestId
-      && !(message.requestId && terminalRequestIds.has(message.requestId)),
-  ), [view.requestMessages, view.activeRequestId, terminalRequestIds]);
-  const activePendingTurnRetry = pendingTurnRetry && pendingTurnRetry.conversationId === conversationId ? pendingTurnRetry : null;
-  const canRetryTurn = canSend && !sendingNow && !view.activeRequestId && !hasQueuedRequests && !pendingForComposer && !activePendingTurnRetry;
-  // 刷新/切回会话时若本地有上次重试留下的 commandId，仅发只读查询核对服务端状态，绝不重放缓存载荷。
-  const checkedTurnRetryKeys = useRef(new Set<string>());
-  useEffect(() => {
-    if (!conversationId || pendingTurnRetry?.conversationId === conversationId) return;
-    const noticeReqIds = sortedMessages
-      .filter(item => item.role === "system_notice" && TURN_FAILURE_NOTICE_PREFIX(item.text) && item.requestId)
-      .map(item => item.requestId!);
-    for (const failedRequestId of noticeReqIds) {
-      const storageKey = agentStorageKey("retry-turn", `${conversationId}:${failedRequestId}`, storageOwner);
-      if (checkedTurnRetryKeys.current.has(storageKey)) continue;
-      const storedCommandId = readStoredRetryCommandId(storageKey);
-      if (!storedCommandId) continue;
-      checkedTurnRetryKeys.current.add(storageKey);
-      void reconcileTurnRetry(conversationId, failedRequestId, storedCommandId);
-      break;
-    }
-  }, [conversationId, sortedMessages, storageOwner, pendingTurnRetry]);
-  // 按同一 requestId 关联本轮已产生的提案/受理单/制作记录（含已终态）/产出，防止模型报错后误导用户重复提交。
-  const requestRecoveryByMessageId = useMemo(() => {
-    const map = new Map<string, RequestProgressRecovery>();
-    for (const msg of sortedMessages) {
-      if (msg.role !== "system_notice" || !TURN_FAILURE_NOTICE_PREFIX(msg.text)) continue;
-      const recovery = resolveRequestProgressRecovery({
-        requestId: msg.requestId,
-        messages: sortedMessages,
-        proposals: view.proposals,
-        runs: view.runs,
-        activeRequestId: view.activeRequestId,
-        hasQueuedRequests,
-        hasPendingComposer: Boolean(pendingForComposer),
-        pendingTurnRetry: activePendingTurnRetry,
-      });
-      if (recovery) map.set(msg.id, recovery);
-    }
-    return map;
-  }, [sortedMessages, view.proposals, view.runs, view.activeRequestId, hasQueuedRequests, pendingForComposer, activePendingTurnRetry]);
-  // 仅从服务端固定 system_notice 末尾解析余额不足「可改用「MODEL_ID」。」或 429「备选模型「MODEL_ID」。」并对照当前可用文本模型唯一核实；
-  // 绝不从历史/默认/非系统文本猜测，也不向非管理员发起连接查询。
-  const providerRecoveryHintsByMessageId = useMemo(() => {
-    const map = new Map<string, ProviderRecoveryHint>();
-    for (const msg of sortedMessages) {
-      const hint = resolveNoticeRecoveryHint(msg, configuredTextModels);
-      if (hint) map.set(msg.id, hint);
-    }
-    return map;
-  }, [sortedMessages, configuredTextModels]);
   // 同一提案在原提案消息与受理通知中重复引用时，只在首条消息展开完整提案卡，后续引用显示单行关联条。
   const primaryProposalMessageById = useMemo(() => {
     const firstByProposal = new Map<string, string>();
@@ -3548,10 +2518,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const historyRows = useMemo(() => sortedMessages.map(message => {
     const uniqueProposalIds = message.references.proposalIds.length ? [...new Set(message.references.proposalIds)] : [];
     const collapsedProposalKey = uniqueProposalIds.length
-      ? uniqueProposalIds.filter(id => stageHostedProposalIds.has(id) || primaryProposalMessageById.get(id) !== message.id).join(",")
+      ? uniqueProposalIds.filter(id => proposalCtrl.stageHostedProposalIds.has(id) || primaryProposalMessageById.get(id) !== message.id).join(",")
       : "";
-    const stageProposalKey = uniqueProposalIds.length && stageHostedProposalIds.size
-      ? uniqueProposalIds.filter(id => stageHostedProposalIds.has(id)).join(",")
+    const stageProposalKey = uniqueProposalIds.length && proposalCtrl.stageHostedProposalIds.size
+      ? uniqueProposalIds.filter(id => proposalCtrl.stageHostedProposalIds.has(id)).join(",")
       : "";
     const requestEnded = Boolean(
       message.role === "user"
@@ -3559,11 +2529,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       && message.requestId
       && terminalRequestIds.has(message.requestId),
     );
-    const providerRecoveryHint = providerRecoveryHintsByMessageId.get(message.id);
-    const requestRecovery = requestRecoveryByMessageId.get(message.id);
-    return <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} providerRecoveryHint={providerRecoveryHint} requestRecovery={requestRecovery} canManage={canManage} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} stageProposalKey={stageProposalKey} proposalDrafts={proposalDraftsRef.current} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
+    const providerRecoveryHint = turnRetryCtrl.providerRecoveryHintsByMessageId.get(message.id);
+    const requestRecovery = turnRetryCtrl.requestRecoveryByMessageId.get(message.id);
+    return <Fragment key={message.id}><MessageRow budgetRemaining={proposalCtrl.budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} providerRecoveryHint={providerRecoveryHint} requestRecovery={requestRecovery} canManage={canManage} canRetryTurn={turnRetryCtrl.canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} stageProposalKey={stageProposalKey} proposalDrafts={proposalCtrl.proposalDrafts} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={proposalCtrl.cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={proposalCtrl.accepting} rebindingIds={proposalCtrl.rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
   }),
-    [sortedMessages, primaryProposalMessageById, stageHostedProposalIds, terminalRequestIds, providerRecoveryHintsByMessageId, requestRecoveryByMessageId, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
+    [sortedMessages, primaryProposalMessageById, proposalCtrl.stageHostedProposalIds, terminalRequestIds, turnRetryCtrl.providerRecoveryHintsByMessageId, turnRetryCtrl.requestRecoveryByMessageId, view.works, view.windowAnchor, messageActions, view.artifacts, proposalCtrl.cardProposals, view.runs, view.materialBatches, proposalCtrl.accepting, proposalCtrl.rebindingIds, proposalCtrl.proposalDrafts, revisionCache, originalLabels, referenceErrors, proposalCtrl.budgetRemaining, mediaPoolModels, canManage, openModelsSettings, turnRetryCtrl.canRetryTurn]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
@@ -3602,6 +2572,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setChatUnread(false);
     if (compactWork) { chatDrawerRef.current = true; setChatDrawer(true); scheduleComposerFocus(); }
     else { chatPanel.current?.expand(); setFocusPreview(false); }
+  };
+  uiBridgeRef.current = {
+    ownsComposer,
+    isCompactWork: () => compactWork,
+    showChat,
+    scheduleComposerFocus,
+    resetControllers: () => {
+      proposalCtrl.resetForConversation();
+      reviewCtrl.resetForConversation();
+    },
   };
   const emptyStage = <FrameEmptyPreview
     files={readyUploads.length + pendingFiles.length + orphanIntents.length}
@@ -3681,7 +2661,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   }, []);
   const submission = sendingNow && sending.current.has(conversationId ?? "new")
     ? conversationId ? "正在提交请求" : "正在创建会话"
-    : reviewBusyKeys.some(key => (selectedWorkId && key.startsWith(`${selectedWorkId}:`)) || (openArtifactHead && key === `standalone:${openArtifactHead.id}`))
+    : reviewCtrl.reviewBusyKeys.some(key => (selectedWorkId && key.startsWith(`${selectedWorkId}:`)) || (openArtifactHead && key === `standalone:${openArtifactHead.id}`))
       ? "正在提交审阅操作" : null;
   const progressCard = (compact = false) => <TaskProgress submission={submission} activeRequestId={view.activeRequestId} messages={view.requestMessages} progress={requestProgress} runs={activeRuns} editStatus={editSession.statusLabel} editEntries={editSession.taskEntries}
     contextStatus={contextNote} works={view.works} artifacts={view.artifacts} revisions={revisionCache} disconnected={streamDisconnected} compact={compact} onStop={stopActive} onOpenRun={runId => void openRun(runId)} onOpenWork={selectWork} onOpenArtifact={openArtifact}
@@ -3706,48 +2686,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const title = view.conversation.title || listedTitle || (conversationId ? "…" : "新的对话");
   const discussArtifact = () => {
     if (!openArtifactHead || previewReadOnly || lockedArtifacts.has(openArtifactHead.id)) return;
-    bindTarget(openArtifactHead, feedbackDraft.trim() ? feedbackDraft.trim() : null);
+    draftCtrl.bindArtifactTarget(
+      openArtifactHead,
+      selection?.revisionId ?? openArtifactHead.revisionId,
+      feedbackDraft.trim() ? feedbackDraft.trim() : null,
+    );
   };
-  // DECISION-01：舞台「在对话中改这版 / 带意见到对话」把当前稿（及可编辑意见与片段）绑进聊天草稿。
-  // 只预填目标与草稿、绝不代发：舞台意见与聊天文字都留给用户自己决定是否发送。
-  const bindStageTarget = (target: StageChatTarget) => {
-    applyComposerBind(stageTargetBind(target), { openChat: true, focusComposer: !compactWork });
-  };
-  // 舞台与作品总览自然操作（换/补一镜、换素材、按原目标剪合、局部修改、恢复旧版）：
-  // 仅写入可编辑聊天草稿（带准确引用与时点），绝不自动发送、绝不触发任何扣费。
-  const composeFromStage = (action: StageComposeAction) => {
-    applyComposerBind(stageComposeBind(action), { openChat: true, focusComposer: !compactWork });
-  };
-  const visibleBindConflict = pendingBindConflict
-    && isConflictSnapshotCurrent(pendingBindConflict.snapshot, draftId, currentDraft)
-    && hasUserDraftContent(currentDraft, draftId, prefilledDraftRef.current)
-    ? pendingBindConflict
-    : null;
-  useEffect(() => {
-    setPendingBindConflict(null);
-    if (prefilledDraftRef.current && prefilledDraftRef.current.draftId !== draftId) {
-      prefilledDraftRef.current = null;
-    }
-  }, [draftId]);
-  useEffect(() => {
-    if (pendingBindConflict && !isConflictSnapshotCurrent(pendingBindConflict.snapshot, draftId, currentDraft)) {
-      setPendingBindConflict(null);
-    }
-  }, [pendingBindConflict, draftId, currentDraft]);
-  const confirmPendingBind = () => {
-    if (!pendingBindConflict) return;
-    const liveDraft = draftsRef.current[draftId] ?? currentDraft;
-    if (!isConflictSnapshotCurrent(pendingBindConflict.snapshot, draftId, liveDraft)) {
-      setPendingBindConflict(null);
-      return;
-    }
-    const { bind } = pendingBindConflict;
-    setPendingBindConflict(null);
-    applyComposerBind(bind, { forceReplace: true, openChat: true, focusComposer: !compactWork });
-  };
-  const dismissPendingBind = () => setPendingBindConflict(null);
-  const targetWorkTitle = currentDraft.targetWorkId ? view.works.find(work => work.id === currentDraft.targetWorkId)?.title ?? null : null;
-  const targetSegmentLabel = formatSegmentSuffix(currentDraft.targetSegment);
   // 暂态事件只在本回合仍在进行时展示；回合结束即让位于正式事实。
   const turnLive = (requestId: string | null) => requestId !== null && (view.activeRequestId === requestId || streamingRequestId === requestId);
   const visibleDrafts = Object.values(draftPanels).filter(draft => draft.state === "streaming" && turnLive(draft.requestId));
@@ -3758,34 +2702,6 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     failed: "上下文整理未完成，已提交的内容保留。",
     cancelled: "上下文压缩已取消。",
   } as const)[visibleContextNote.phase] : null;
-
-  const prepareSimulatedProposal = (artifact: ArtifactHead, revisionId: string) => {
-    if (currentDraft.text.trim()) { setActionError("输入框还有草稿，请先处理这条消息，再准备制作提案。"); return; }
-    setPendingBindConflict(null);
-    prefilledDraftRef.current = null;
-    updateDraft({ ...EMPTY_DRAFT_TARGET, text: "按这份准备制作提案，先不要开始", targetArtifactId: artifact.id, targetRevisionId: revisionId });
-    composerInput.current?.focus();
-  };
-
-  const slashMatch = !currentDraft.proposalId && !skillMutation && bootstrap?.skills.length
-    ? /^\/([^\s]*)$/.exec(currentDraft.text)
-    : null;
-  const slashQuery = slashMatch ? slashMatch[1]!.toLowerCase() : null;
-  const matchedSlashSkills = slashQuery !== null && slashDismissedText !== currentDraft.text
-    ? bootstrap!.skills
-        .filter(skill => !slashQuery || skill.name.toLowerCase().includes(slashQuery) || skill.id.toLowerCase().includes(slashQuery))
-        .slice(0, 6)
-    : [];
-  const activeSlashIndex = matchedSlashSkills.length ? Math.min(slashIndex, matchedSlashSkills.length - 1) : 0;
-  const selectSlashSkill = (selectedSkillId: string, viaEnterKey = false) => {
-    suppressNextNewline.current = viaEnterKey;
-    setSkillId(selectedSkillId);
-    setSkillNotice("");
-    setSlashIndex(0);
-    setSlashDismissedText(null);
-    updateDraftText("");
-    composerInput.current?.focus();
-  };
 
   return <div ref={rootRef} className={`agent-root${sidebarHidden || focusPreview ? " sidebar-hidden" : ""}${focusPreview ? " review-focused" : ""}`}
     data-compact-workspace={compactWork || undefined} data-narrow-chat={narrow && !compactWork || undefined} data-chat-drawer={compactWork && chatDrawer || undefined}
@@ -3852,9 +2768,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         page={page}
         canManage={canManage}
         storageOwner={storageOwner}
-        budget={budget?.value ?? null}
-        budgetIssue={budget?.issue ?? ""}
-        onBudgetRetry={() => setBudgetAttempt(n => n + 1)}
+        budget={proposalCtrl.budget?.value ?? null}
+        budgetIssue={proposalCtrl.budget?.issue ?? ""}
+        onBudgetRetry={proposalCtrl.retryBudget}
         onStorageCleaned={invalidateArchivedMedia}
         bootstrap={bootstrap}
         bootstrapError={bootError}
@@ -3870,7 +2786,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         onLogout={handleLogout}
         onCatalogRefresh={refreshBootstrap}
         onSkillMutationChange={setSkillMutation}
-        onLibraryBringIn={bringLibraryPicks}
+        onLibraryBringIn={draftCtrl.bringLibraryPicks}
         libraryBringTarget={conversationId ? "current" : "new"}
       />
       <div ref={chatWorkspace} className="agent-chat-workspace" hidden={page !== "chat"}>
@@ -3950,12 +2866,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {skillNotice ? <p className="agent-config-note" role="status">{skillNotice}</p> : null}
               {skillMutation && canManage ? <p className="agent-config-note" role="status">Skill 目录正在更新，聊天草稿已保留。<button type="button" className="agent-text-link" onClick={() => setPage("skills")}>查看进度</button></p> : null}
               {!transition && <>
-              {currentDraft.proposalId ? <div className="agent-target-chip" data-has-actions={Boolean(replyProposal && replyProposalBlock.needsReview) || undefined}><span>回复《{replyProposal?.spec.title ?? "已选提案"}》 · {replyProposalBlock.notice ?? "制作请发送「确认制作」，也可继续讨论"}</span><button type="button" onClick={() => { setPendingBindConflict(null); updateDraft({ proposalId: null, proposalDigest: null }); }} aria-label="清除提案引用"><X /></button>{replyProposal && replyProposalBlock.needsReview ? <div className="agent-target-chip-actions"><button type="button" className="agent-text-link" onClick={() => locateProposal(replyProposal.id)}>核对当前提案</button>{replyProposalBlock.digestChanged ? <button type="button" className="agent-text-link" onClick={() => adoptCurrentReplyProposal(replyProposal)}>改为回复当前版</button> : null}</div> : null}</div> : null}
-              {currentDraft.targetArtifactId || currentDraft.targetLabel ? <div className="agent-target-chip"><span>针对：{currentDraft.targetLabel ?? `${targetWorkTitle ? `${targetWorkTitle} · ` : ""}${view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}${targetSegmentLabel}`}</span><button type="button" onClick={unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
-              {visibleBindConflict ? <div className="agent-paused-anchor-chip" role="status" data-testid="draft-target-conflict">
-                <span>{visibleBindConflict.message}</span>
-                <button type="button" onClick={confirmPendingBind}>切换并替换草稿</button>
-                <button type="button" onClick={dismissPendingBind}>保留当前草稿</button>
+              {currentDraft.proposalId ? <div className="agent-target-chip" data-has-actions={Boolean(proposalCtrl.replyProposal && proposalCtrl.replyProposalBlock.needsReview) || undefined}><span>回复《{proposalCtrl.replyProposal?.spec.title ?? "已选提案"}》 · {proposalCtrl.replyProposalBlock.notice ?? "制作请发送「确认制作」，也可继续讨论"}</span><button type="button" onClick={draftCtrl.clearProposalRef} aria-label="清除提案引用"><X /></button>{proposalCtrl.replyProposal && proposalCtrl.replyProposalBlock.needsReview ? <div className="agent-target-chip-actions"><button type="button" className="agent-text-link" onClick={() => proposalCtrl.locateProposal(proposalCtrl.replyProposal!.id)}>核对当前提案</button>{proposalCtrl.replyProposalBlock.digestChanged ? <button type="button" className="agent-text-link" onClick={() => draftCtrl.adoptCurrentReplyProposal(proposalCtrl.replyProposal!, isExactProposalConfirmationText(currentDraft.text))}>改为回复当前版</button> : null}</div> : null}</div> : null}
+              {currentDraft.targetArtifactId || currentDraft.targetLabel ? <div className="agent-target-chip"><span>针对：{currentDraft.targetLabel ?? `${draftCtrl.targetWorkTitle ? `${draftCtrl.targetWorkTitle} · ` : ""}${view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}${draftCtrl.targetSegmentLabel}`}</span><button type="button" onClick={draftCtrl.unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
+              {draftCtrl.visibleBindConflict ? <div className="agent-paused-anchor-chip" role="status" data-testid="draft-target-conflict">
+                <span>{draftCtrl.visibleBindConflict.message}</span>
+                <button type="button" onClick={draftCtrl.confirmPendingBind}>切换并替换草稿</button>
+                <button type="button" onClick={draftCtrl.dismissPendingBind}>保留当前草稿</button>
               </div> : null}
               {(() => {
                 const anchorContext = { artifacts: view.artifacts, works: view.works, runs: view.runs };
@@ -3963,22 +2879,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 if (!chip?.visible) return null;
                 return <div className="agent-paused-anchor-chip" data-testid="paused-anchor-chip">
                   <span>暂停位置：{chip.resolved.summary}{chip.autoAttachOnSend ? " · 发送自动附带" : ""}</span>
-                  <button type="button" onClick={() => {
-                    setPendingBindConflict(null);
-                    const before = draftsRef.current[draftId] ?? currentDraft;
-                    const wasEmptyOrPrefill = !hasUserDraftContent(before, draftId, prefilledDraftRef.current);
-                    const patch = applyPausedAnchorQuoteToDraft(before, playbackAnchor, anchorContext);
-                    if (!patch) return;
-                    prefilledDraftRef.current = wasEmptyOrPrefill && typeof patch.text === "string"
-                      ? { draftId, text: patch.text }
-                      : null;
-                    updateDraft(patch);
-                  }}>引用</button>
+                  <button type="button" onClick={() => draftCtrl.quotePausedAnchor(anchorContext)}>引用</button>
                   <button type="button" onClick={() => setPlaybackAnchor(null)} aria-label="清除暂停定位"><X /></button>
                 </div>;
               })()}
               {currentDraft.librarySelections?.length ? <div className="agent-library-chips">
-                {currentDraft.librarySelections.map((pick, index) => <span className="agent-library-chip" key={index}>作品库 · {pick.label}<button type="button" onClick={() => removeLibrarySelection(index)} aria-label={`移除 ${pick.label}`}><X /></button></span>)}
+                {currentDraft.librarySelections.map((pick, index) => <span className="agent-library-chip" key={index}>作品库 · {pick.label}<button type="button" onClick={() => draftCtrl.removeLibrarySelection(index)} aria-label={`移除 ${pick.label}`}><X /></button></span>)}
               </div> : null}
               {readyUploads.length || pendingFiles.length || orphanIntents.length ? <Suspense fallback={null}>
                 <UploadChips attachments={readyUploads} pending={pendingFiles} recovering={orphanIntents}
@@ -4008,9 +2914,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 <span>已预约：素材上传完成后自动发送本条消息。</span>
                 <button type="button" className="agent-text-link" onClick={() => disarmAutoSend(draftId)}>取消自动发送</button>
               </div> : null}
-              {matchedSlashSkills.length ? <div className="agent-slash-menu" role="listbox" aria-label="快捷选择 Skill">
+              {draftCtrl.matchedSlashSkills.length ? <div className="agent-slash-menu" role="listbox" aria-label="快捷选择 Skill">
                 <div className="agent-slash-header"><span>指定本轮 Skill</span><small>↑↓ 选择 · Enter 确认 · Esc 关闭</small></div>
-                {matchedSlashSkills.map((skill, index) => <button key={skill.id} type="button" role="option" aria-selected={index === activeSlashIndex} className={`agent-slash-option${skillId === skill.id ? " active" : ""}${index === activeSlashIndex ? " highlighted" : ""}`} onMouseEnter={() => setSlashIndex(index)} onMouseDown={event => event.preventDefault()} onClick={() => selectSlashSkill(skill.id)}>
+                {draftCtrl.matchedSlashSkills.map((skill, index) => <button key={skill.id} type="button" role="option" aria-selected={index === draftCtrl.activeSlashIndex} className={`agent-slash-option${skillId === skill.id ? " active" : ""}${index === draftCtrl.activeSlashIndex ? " highlighted" : ""}`} onMouseEnter={() => draftCtrl.setSlashIndex(index)} onMouseDown={event => event.preventDefault()} onClick={() => draftCtrl.selectSlashSkill(skill.id)}>
                   <Sparkles aria-hidden="true" /><strong>{skill.name}</strong><small>{skill.id}</small>
                 </button>)}
               </div> : null}
@@ -4022,23 +2928,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     if (pending && event.data) rememberTransfer({ ...pending, text: pending.text + event.data });
                   }} onBeforeInput={event => {
                   const native = event.nativeEvent as InputEvent;
-                  if (suppressNextNewline.current && (native.inputType === "insertLineBreak" || native.data === "\n" || native.data === "\r")) {
+                  if (draftCtrl.suppressNextNewline.current && (native.inputType === "insertLineBreak" || native.data === "\n" || native.data === "\r")) {
                     event.preventDefault();
-                    suppressNextNewline.current = false;
+                    draftCtrl.suppressNextNewline.current = false;
                   }
                 }} onChange={event => {
-                  if (suppressNextNewline.current && event.target.value === "\n") {
-                    suppressNextNewline.current = false;
+                  if (draftCtrl.suppressNextNewline.current && event.target.value === "\n") {
+                    draftCtrl.suppressNextNewline.current = false;
                     return;
                   }
-                  suppressNextNewline.current = false;
-                  setSlashIndex(0);
-                  setSlashDismissedText(null);
+                  draftCtrl.suppressNextNewline.current = false;
+                  draftCtrl.resetSlashMenu();
                   const pending = creatingConversation.current;
                   if (pending) rememberTransfer({ ...pending, text: event.target.value });
                   else updateDraftText(event.target.value);
                 }} onKeyDown={event => {
-                  suppressNextNewline.current = false;
+                  draftCtrl.suppressNextNewline.current = false;
                   if (event.nativeEvent.isComposing) return;
                   const pending = creatingConversation.current;
                   if (pending) {
@@ -4049,11 +2954,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     }
                     return;
                   }
-                  if (matchedSlashSkills.length > 0) {
-                    if (event.key === "ArrowDown") { event.preventDefault(); setSlashIndex((activeSlashIndex + 1) % matchedSlashSkills.length); return; }
-                    if (event.key === "ArrowUp") { event.preventDefault(); setSlashIndex((activeSlashIndex - 1 + matchedSlashSkills.length) % matchedSlashSkills.length); return; }
-                    if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") { event.preventDefault(); selectSlashSkill(matchedSlashSkills[activeSlashIndex]!.id, event.key === "Enter"); return; }
-                    if (event.key === "Escape") { event.preventDefault(); setSlashDismissedText(currentDraft.text); return; }
+                  if (draftCtrl.matchedSlashSkills.length > 0) {
+                    if (event.key === "ArrowDown") { event.preventDefault(); draftCtrl.setSlashIndex((draftCtrl.activeSlashIndex + 1) % draftCtrl.matchedSlashSkills.length); return; }
+                    if (event.key === "ArrowUp") { event.preventDefault(); draftCtrl.setSlashIndex((draftCtrl.activeSlashIndex - 1 + draftCtrl.matchedSlashSkills.length) % draftCtrl.matchedSlashSkills.length); return; }
+                    if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") { event.preventDefault(); draftCtrl.selectSlashSkill(draftCtrl.matchedSlashSkills[draftCtrl.activeSlashIndex]!.id, event.key === "Enter"); return; }
+                    if (event.key === "Escape") { event.preventDefault(); draftCtrl.setSlashDismissedText(currentDraft.text); return; }
                   }
                   if (canSendChat && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
                 }} placeholder="输入创作想法，或键入 / 快速指定 Skill…" aria-label="消息输入" aria-describedby="agent-composer-hint" />
@@ -4073,7 +2978,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                     const sendTitle = canAutoSendWhileUploading
                       ? (autoSendArmed ? "素材上传完成后将自动发送" : "先预约，素材上传完成后自动发送")
                       : view.activeRequestId ? "等待当前请求完成后处理" : "发送";
-                    const sendDisabled = !!transition || !canSendChat || confirmationBlocked
+                    const sendDisabled = !!transition || !canSendChat || proposalCtrl.confirmationBlocked
                       || Boolean(skillMutation)
                       || choices === null
                       || hasPendingRecovery
@@ -4126,7 +3031,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               works={view.works}
               artifacts={view.artifacts}
               runs={view.runs}
-              proposals={cardProposals}
+              proposals={proposalCtrl.cardProposals}
               materialBatches={view.materialBatches}
               artifactCursor={view.artifactCursor}
               proposalCursor={view.proposalCursor}
@@ -4155,22 +3060,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               revisionCache={revisionCache}
               referenceErrors={referenceErrors}
               unreadArtifactIds={notices.byConversation.get(conversationId ?? "")}
-              proposalsOpen={proposalsOpen}
-              proposalsActive={stageProposalsActive}
-              proposalTarget={proposalTarget}
-              proposalDrafts={proposalDraftsRef.current}
-              onProposalsOpenChange={handleProposalsOpenChange}
-              onOpenProposalTarget={openProposalTarget}
-              budgetRemaining={budgetRemaining}
+              proposalsOpen={proposalCtrl.proposalsOpen}
+              proposalsActive={proposalCtrl.stageProposalsActive}
+              proposalTarget={proposalCtrl.proposalTarget}
+              proposalDrafts={proposalCtrl.proposalDrafts}
+              onProposalsOpenChange={proposalCtrl.setProposalsOpen}
+              onOpenProposalTarget={proposalCtrl.openProposalTarget}
+              budgetRemaining={proposalCtrl.budgetRemaining}
               mediaPoolModels={mediaPoolModels}
-              accepting={accepting}
-              rebindingIds={rebindingIds}
+              accepting={proposalCtrl.accepting}
+              rebindingIds={proposalCtrl.rebindingIds}
               canSend={canSend}
               isSimulated={isSimulated}
               materialAdoptDisabled={materialAdoptDisabled}
-              reviewBusyKeys={reviewBusyKeys}
-              reviewRequests={reviewRequests}
-              workRequests={workRequests}
+              reviewBusyKeys={reviewCtrl.reviewBusyKeys}
+              reviewRequests={reviewCtrl.reviewRequests}
+              workRequests={reviewCtrl.workRequests}
               feedback={feedback}
               feedbackOpen={feedbackOpen}
               onToggleFeedbackOpen={() => setFeedbackOpen(value => !value)}
@@ -4189,29 +3094,29 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onLoadMoreWorks={() => void loadMoreWorks()}
               onBackToWork={backToWork}
               onDiscussArtifact={discussArtifact}
-              onApproveStandalone={(artifact, revision) => void approveStandalone(artifact, revision)}
-              onPrepareSimulatedProposal={prepareSimulatedProposal}
+              onApproveStandalone={(artifact, revision) => void reviewCtrl.approveStandalone(artifact, revision)}
+              onPrepareSimulatedProposal={draftCtrl.prepareSimulatedProposal}
               onCloseBatch={() => { openIntent.current++; setOpenBatchId(null); }}
-              onAdoptMaterial={adoptMaterial}
+              onAdoptMaterial={reviewCtrl.adoptMaterial}
               onShowChat={showChat}
               onSelectWork={selectWork}
               onOpenReview={openReview}
               onCacheRevision={cacheRevision}
-              onBindStageTarget={bindStageTarget}
-              onConfirmReview={(work, group, action, entries, label) => confirmReview(work, group, action, entries, label)}
-              onContinueReview={(work, group, target, label, options) => continueReview(work, group, target, label, options)}
-              continueReconciliations={effectiveContinueReconciliations}
-              continueStorageVersion={continueStorageVersion}
-              onReconcilePendingContinue={reconcilePendingContinue}
-              onViewContinueProgress={viewContinueProgress}
-              onAdoptPreview={adoptPreview}
+              onBindStageTarget={draftCtrl.bindStageTarget}
+              onConfirmReview={reviewCtrl.confirmReview}
+              onContinueReview={reviewCtrl.continueReview}
+              continueReconciliations={reviewCtrl.continueReconciliations}
+              continueStorageVersion={reviewCtrl.continueStorageVersion}
+              onReconcilePendingContinue={reviewCtrl.reconcilePendingContinue}
+              onViewContinueProgress={reviewCtrl.viewContinueProgress}
+              onAdoptPreview={reviewCtrl.adoptPreview}
               onEnsureRun={runId => void ensureRun(runId)}
               onRetryReferences={() => void retryReferences()}
-              onAcceptProposal={p => void acceptProposal(p)}
-              onRebindProposal={rebindProposal}
-              onClearRebindError={clearProposalRebindError}
-              onReconcileRebind={reconcileProposalRebind}
-              onReplyProposal={replyToProposal}
+              onAcceptProposal={p => void proposalCtrl.acceptProposal(p)}
+              onRebindProposal={proposalCtrl.rebindProposal}
+              onClearRebindError={proposalCtrl.clearRebindError}
+              onReconcileRebind={proposalCtrl.reconcileRebind}
+              onReplyProposal={draftCtrl.replyToProposal}
               onOpenModelsSettings={canManage ? openModelsSettings : undefined}
               editSession={editSession}
               activeEditJob={activeEditJob}
@@ -4224,7 +3129,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onContinueEditModify={job => void continueEditModify(job)}
               onOpenFinishedRecut={job => void openFinishedRecut(job)}
               autoExpandRemixRevisionId={autoExpandRemixRevisionId}
-              onComposeAction={composeFromStage}
+              onComposeAction={draftCtrl.composeFromStage}
               onPlaybackAnchorChange={setPlaybackAnchor}
             /></Suspense> : <>
               <div className="agent-workspace-status"><Film /><strong>{focusPreview ? "聚焦审片" : "作品中心"}</strong>{focusButton}</div>
@@ -4237,7 +3142,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     </main>
     {libraryPickerOpen ? <Suspense fallback={null}><LibraryPickerDialog
       onClose={() => { setLibraryPickerOpen(false); libraryPickerTrigger.current?.focus(); }}
-      onConfirm={picks => updateDraft(draft => ({ librarySelections: mergeLibraryPicks(draft.librarySelections, picks) }))} /></Suspense> : null}
+      onConfirm={draftCtrl.mergeDraftLibraryPicks} /></Suspense> : null}
   </div>;
 }
 
@@ -4249,169 +3154,6 @@ function formatConversationTime(iso: string): string {
   if (sameDay) return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
   if (date.getFullYear() === now.getFullYear()) return `${String(date.getMonth() + 1).padStart(2, "0")}/${String(date.getDate()).padStart(2, "0")}`;
   return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, "0")}`;
-}
-
-interface PendingTurnRetry {
-  conversationId: string;
-  failedRequestId: string;
-  commandId: string;
-  status: "unknown" | "checking";
-  note: string;
-}
-
-interface RequestProgressRecovery {
-  label: string;
-  runId?: string;
-  proposalId?: string;
-  artifact?: { artifactId: string; revisionId: string };
-  pendingRetryStatus?: PendingTurnRetry["status"];
-}
-
-// 按同一 requestId 关联已产生的提案、受理单、制作记录（含已转终态）或产出，以及当前会话在途/未决状态；
-// 不靠整个对话是否存在 activeRuns 猜测，避免同轮已有受理/产出时仍误导用户重复提交。
-function resolveRequestProgressRecovery(params: {
-  requestId: string | null;
-  messages: readonly Message[];
-  proposals: readonly Proposal[];
-  runs: readonly Run[];
-  activeRequestId: string | null;
-  hasQueuedRequests: boolean;
-  hasPendingComposer: boolean;
-  pendingTurnRetry: PendingTurnRetry | null;
-}): RequestProgressRecovery | null {
-  const { requestId, messages, proposals, runs, activeRequestId, hasQueuedRequests, hasPendingComposer, pendingTurnRetry } = params;
-  if (pendingTurnRetry && requestId && pendingTurnRetry.failedRequestId === requestId) {
-    return { label: pendingTurnRetry.note, pendingRetryStatus: pendingTurnRetry.status };
-  }
-  if (requestId) {
-    const turnMessages = messages.filter(item => item.requestId === requestId);
-    const proposalIds = new Set<string>();
-    const runIds = new Set<string>();
-    let firstArtifact: { artifactId: string; revisionId: string } | undefined;
-    for (const item of turnMessages) {
-      for (const pid of item.references.proposalIds) proposalIds.add(pid);
-      for (const rid of item.references.runIds) runIds.add(rid);
-      if (!firstArtifact && item.references.artifacts[0]) {
-        firstArtifact = { artifactId: item.references.artifacts[0].artifactId, revisionId: item.references.artifacts[0].revisionId };
-      }
-    }
-    const linkedProposals = [...proposalIds]
-      .map(id => proposals.find(item => item.id === id))
-      .filter((item): item is Proposal => Boolean(item));
-    for (const proposal of linkedProposals) {
-      if (proposal.acceptedRunId) runIds.add(proposal.acceptedRunId);
-    }
-    // 同提案后续独立受理通知（即使 requestId 不同）若携带了该提案关联的 runId，也一并纳入同一链路。
-    if (proposalIds.size > 0) {
-      for (const item of messages) {
-        if (item.references.proposalIds.some(pid => proposalIds.has(pid))) {
-          for (const rid of item.references.runIds) runIds.add(rid);
-        }
-      }
-    }
-    const linkedRuns = [...runIds]
-      .map(id => runs.find(item => item.id === id))
-      .filter((item): item is Run => Boolean(item));
-    const priorityRun = linkedRuns.find(run => run.state === "unknown")
-      ?? linkedRuns.find(run => !runEnded(run.state))
-      ?? linkedRuns[0];
-    if (priorityRun) {
-      const label = priorityRun.state === "unknown"
-        ? "本轮制作结果待核实，请查看制作记录。"
-        : !runEnded(priorityRun.state)
-          ? "本轮制作进行中，请查看制作记录。"
-          : "本轮已有制作记录，请查看结果。";
-      return { label, runId: priorityRun.id };
-    }
-    const fallbackRunId = [...runIds][0];
-    if (fallbackRunId) {
-      return { label: "本轮提案已受理，请查看制作记录。", runId: fallbackRunId };
-    }
-    const fallbackProposalId = [...proposalIds][0];
-    if (fallbackProposalId) {
-      return { label: "本轮已生成提案，请查看原提案。", proposalId: fallbackProposalId };
-    }
-    if (firstArtifact) {
-      return { label: "本轮已有产出，请查看结果。", artifact: firstArtifact };
-    }
-  }
-  if (pendingTurnRetry) {
-    return { label: pendingTurnRetry.note };
-  }
-  if (activeRequestId || hasQueuedRequests) {
-    return { label: "当前已有请求在处理中，请查看下方进展。" };
-  }
-  if (hasPendingComposer) {
-    return { label: "上次发送结果待确认，请先核对原请求。" };
-  }
-  return null;
-}
-
-interface ProviderRecoveryHint {
-  kind: "balance_exhausted" | "rate_limited" | "quota_429";
-  recommended: Bootstrap["models"][number] | null;
-}
-
-const TURN_FAILURE_NOTICE_PREFIX = (text: string): boolean =>
-  text.startsWith("本回合执行失败")
-  || text.startsWith("文本模型请求超时")
-  || text.startsWith("暂时无法连接文本模型");
-
-const BALANCE_NOTICE_RECOMMEND_RE = /可改用「([A-Za-z0-9][A-Za-z0-9._-]{0,79})」。\s*$/u;
-const RATE_LIMIT_NOTICE_RECOMMEND_RE = /备选模型「([A-Za-z0-9][A-Za-z0-9._-]{0,79})」。\s*$/u;
-
-const normalizeModelKey = (raw: string): string => raw.normalize("NFKC").toLowerCase().replace(/[\s_-]+/gu, "");
-
-function isProviderBalanceExhaustedNotice(message: Pick<Message, "role" | "text">): boolean {
-  return message.role === "system_notice"
-    && TURN_FAILURE_NOTICE_PREFIX(message.text)
-    && message.text.includes("供应商")
-    && message.text.includes("余额不足");
-}
-
-// 核对服务端推荐 MODEL_ID 在当前可用文本模型中唯一可达（已停用/过期/规范化同名碰撞均拒绝）。
-function resolveVerifiedRecommendedModel(
-  recommendedId: string,
-  configuredTextModels: readonly Bootstrap["models"][number][],
-): Bootstrap["models"][number] | null {
-  const exact = configuredTextModels.filter(item => item.binding.modelId === recommendedId);
-  if (exact.length !== 1) return null;
-  const reqKey = normalizeModelKey(recommendedId);
-  const matchingLabels = configuredTextModels.filter(
-    item => normalizeModelKey(item.binding.modelId) === reqKey || normalizeModelKey(item.name) === reqKey,
-  );
-  if (matchingLabels.length !== 1) return null;
-  return exact[0]!;
-}
-
-// 仅解析服务端 system_notice 末尾追加的固定推荐尾句：
-// - 余额不足：仅解析「可改用「MODEL_ID」。」（后端已排除同 HTTP 服务域全部型号）
-// - HTTP 429（速率限制 / 配额受限）：仅解析「备选模型「MODEL_ID」。」
-// 绝不从历史消息、当前默认或非系统文本猜测。
-function resolveNoticeRecoveryHint(
-  message: Pick<Message, "role" | "text">,
-  configuredTextModels: readonly Bootstrap["models"][number][],
-): ProviderRecoveryHint | null {
-  if (message.role !== "system_notice" || !TURN_FAILURE_NOTICE_PREFIX(message.text)) {
-    return null;
-  }
-  const trimmed = message.text.trimEnd();
-  if (isProviderBalanceExhaustedNotice(message)) {
-    const match = BALANCE_NOTICE_RECOMMEND_RE.exec(trimmed);
-    const recommended = match ? resolveVerifiedRecommendedModel(match[1]!, configuredTextModels) : null;
-    return { kind: "balance_exhausted", recommended };
-  }
-  if (message.text.includes("速率限制 HTTP 429")) {
-    const match = RATE_LIMIT_NOTICE_RECOMMEND_RE.exec(trimmed);
-    const recommended = match ? resolveVerifiedRecommendedModel(match[1]!, configuredTextModels) : null;
-    return { kind: "rate_limited", recommended };
-  }
-  if (message.text.includes("配额耗尽或仍处于免费层 HTTP 429")) {
-    const match = RATE_LIMIT_NOTICE_RECOMMEND_RE.exec(trimmed);
-    const recommended = match ? resolveVerifiedRecommendedModel(match[1]!, configuredTextModels) : null;
-    return { kind: "quota_429", recommended };
-  }
-  return null;
 }
 
 type MessageRowProps = {

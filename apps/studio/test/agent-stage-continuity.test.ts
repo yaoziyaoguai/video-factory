@@ -272,7 +272,7 @@ it("PC 认可并继续：新 commandId 不重复认可或排队，变更来源�
     assert.equal(repeated.json().replayed, true);
     assert.equal(countIn(f, "FROM work_review_confirmations WHERE work_id=?", work.id), 1);
     assert.deepEqual(f.app.service.readMessage("local-owner", first.json().messageId).reviewContext,
-      { workId: work.id, groupId: content.group.id, intent: "continue" });
+      { workId: work.id, groupId: content.group.id, intent: "continue", itemId: content.item.id, source });
     const changed = await postMessage(f, { ...chatInput("认可新稿并继续"), reviewConfirmation: { ...confirmation, items: [{ itemId: content.item.id, source: { ...source, revisionId: "different-revision" } }] } });
     assert.equal(changed.statusCode, 409); assert.equal(changed.json().code, "RUN_BUSY");
     const onlyApprove = await postMessage(f, { ...chatInput("只认可"), reviewConfirmation: { ...confirmation, action: "approve" } });

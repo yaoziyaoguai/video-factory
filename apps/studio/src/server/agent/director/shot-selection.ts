@@ -396,6 +396,64 @@ const MAX_MEM_RECEIPTS = 256;
 const SHOT_SELECTION_INTENT_RE =
   /(?:选镜|挑镜头|选镜头|选最像|选对人|别选错|错人|错衣|换人|换衣|人物一致|角色一致|服装一致|衣着一致|造型一致|动作连续|旧台词|旧稿|看画面选|看帧选|对比候选|逐项比选|同人替换|补镜)/u;
 const EXPLICIT_OLD_VERSION_RE = /(?:就用旧版|保留旧版|用旧稿|按旧台词|用旧台词|保留原镜|就用这条原片)/u;
+const EXPLICIT_REINSPECT_RE =
+  /(?:重新(?:查看|看|检查|核对|抽帧|比对|审看)|再(?:看一遍|查看一遍|看一次|核对一遍|抽帧|检查一遍)|重看(?:一下|一遍|画面|帧)?|刷新画面)/u;
+
+export type VisualEvidenceResolutionTier = "low_512" | "standard_1280" | "qc_raw";
+
+export interface VisualEvidenceDescriptor {
+  actorId: string;
+  conversationId: string;
+  requestId: string;
+  executionEpoch: number;
+  sessionId?: string | null;
+  actionSourceMessageId: string;
+  authScope: string;
+  artifactId?: string | null;
+  revisionId?: string | null;
+  blobId?: string | null;
+  blobDigest: string;
+  baselineFingerprint?: string | null;
+  timeMs: number;
+  resolutionTier: VisualEvidenceResolutionTier;
+  cropKey?: string;
+}
+
+export interface VisualContextEvidenceTag {
+  k: string;
+  d: string;
+}
+
+/** 唯一画面证据多维哈希键构造器：绑定同请求+同会话+同授权+同版本/基线+同时间+同分辨率+同裁剪，单向不可逆。 */
+export function hashVisualEvidenceKey(desc: VisualEvidenceDescriptor): string {
+  return sha256Hex(JSON.stringify([
+    "v1",
+    desc.actorId,
+    desc.conversationId,
+    desc.requestId,
+    desc.executionEpoch,
+    desc.sessionId ?? "",
+    desc.actionSourceMessageId,
+    desc.authScope,
+    desc.artifactId ?? "",
+    desc.revisionId ?? "",
+    desc.blobId ?? "",
+    desc.blobDigest,
+    desc.baselineFingerprint ?? "",
+    desc.timeMs,
+    desc.resolutionTier,
+    desc.cropKey ?? "full",
+  ])).slice(0, 24);
+}
+
+function shotImageBlockDigest(block: { data: string; mimeType: string }): string {
+  return sha256Hex(`${block.mimeType}\0${block.data.length}\0${block.data}`).slice(0, 16);
+}
+
+export function isExplicitVisualReinspectText(text: string | undefined): boolean {
+  if (!text?.trim()) return false;
+  return EXPLICIT_REINSPECT_RE.test(text.normalize("NFKC"));
+}
 
 const memoryKeyframeCache = new Map<string, CachedKeyframePayload>();
 const memoryAsrCache = new Map<string, CachedAsrPayload>();
@@ -1856,12 +1914,18 @@ export async function inspectShotCandidates(
     flowAuthorizedIds?: ReadonlySet<string>;
     transcribe?: typeof transcribeSource;
     deliveredFrameKeys?: Set<string>;
+    sessionId?: string | null;
+    /** 仅当运行于真实 Pi 会话中时由当下 sessionManager.buildSessionProjection() 算出：仅此集合中真实存活的画面允许去重。 */
+    liveContextVisualKeys?: ReadonlySet<string>;
+    forceVisualRefresh?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<{
   result: ShotSelectionInspectionResult;
   blocks: ShotToolContentBlock[];
   privateEditMedia: boolean;
+  emittedVisualEvidence: VisualContextEvidenceTag[];
+  forceRefreshApplied: boolean;
 }> {
   if (options.signal?.aborted) throw createAbortError(options.signal);
   const scope = { ownerId: context.actorId, conversationId: context.conversationId };
@@ -2046,6 +2110,20 @@ export async function inspectShotCandidates(
 
   const maxFrames = Math.max(1, Math.min(8, input.maxFramesPerCandidate ?? 4));
   const deliveredFrameKeys = options.deliveredFrameKeys ?? new Set<string>();
+  const forceRefreshApplied = Boolean(
+    input.forceRefresh
+    || options.forceVisualRefresh
+    || isExplicitVisualReinspectText(options.userText),
+  );
+  const canDedupEvidenceKey = (evidenceKey: string): boolean => {
+    if (forceRefreshApplied) return false;
+    if (options.liveContextVisualKeys) {
+      return options.liveContextVisualKeys.has(evidenceKey);
+    }
+    return deliveredFrameKeys.has(evidenceKey);
+  };
+  const emittedVisualEvidence: VisualContextEvidenceTag[] = [];
+  const executionDomainTag = options.activeContinuation ? "continuation" : "normal";
   const cacheStats = { signalCacheHits: 0, keyframeCacheHits: 0, asrCacheHits: 0, turnImageDeduped: 0 };
   const mediaBlocks: ShotToolContentBlock[] = [];
   let anyVisualSent = false;
@@ -2074,27 +2152,48 @@ export async function inspectShotCandidates(
     let bytes = 0;
 
     if (allowRefVisual) {
-      const refBlob = blobs.get(scope.ownerId, ref.blobId);
-      const { bytes: rawImg, mimeType } = await readModelImage(refFile, ref.mimeType, refBlob.size_bytes, options.signal);
-      const compact = await compressLowResJpeg(rawImg, mimeType);
-      frameDigest = sha256Hex(Buffer.from(compact.dataBase64, "base64")).slice(0, 16);
-      width = compact.width;
-      height = compact.height;
-      bytes = compact.bytes;
-      const dedupeKey = `ref:${ref.blobDigest}:${frameDigest}`;
-      if (deliveredFrameKeys.has(dedupeKey)) {
+      const refEvidenceKey = hashVisualEvidenceKey({
+        actorId: scope.ownerId,
+        conversationId: scope.conversationId,
+        requestId: context.requestId,
+        executionEpoch: context.executionEpoch,
+        sessionId: options.sessionId ?? null,
+        actionSourceMessageId: context.actionSourceMessageId,
+        authScope: `inspect:ref:${executionDomainTag}:${ref.isLibraryImport ? "lib" : "work"}:${refAttachedViaPicker ? "picker" : "std"}`,
+        artifactId: ref.artifactId || null,
+        revisionId: ref.revisionId || null,
+        blobId: ref.blobId,
+        blobDigest: ref.blobDigest,
+        baselineFingerprint: baseline.baselineFingerprint,
+        timeMs: 0,
+        resolutionTier: "low_512",
+        cropKey: "full",
+      });
+      if (canDedupEvidenceKey(refEvidenceKey)) {
         cacheStats.turnImageDeduped += 1;
         mediaBlocks.push({
           type: "text",
-          text: `[参考图 ${ref.referenceKey}${ref.characterName ? ` 角色:${ref.characterName}` : ""}${ref.wardrobe ? ` 服装:${ref.wardrobe}` : ""} digest=${ref.blobDigest.slice(0, 12)} 已在本轮上下文发送过，复用已看参考图]`,
+          text: `[参考图 ${ref.referenceKey}${ref.characterName ? ` 角色:${ref.characterName}` : ""}${ref.wardrobe ? ` 服装:${ref.wardrobe}` : ""} digest=${ref.blobDigest.slice(0, 12)} 已在本轮当前上下文展示，直接复用]`,
         });
       } else {
-        deliveredFrameKeys.add(dedupeKey);
+        const refBlob = blobs.get(scope.ownerId, ref.blobId);
+        const { bytes: rawImg, mimeType } = await readModelImage(refFile, ref.mimeType, refBlob.size_bytes, options.signal);
+        const compact = await compressLowResJpeg(rawImg, mimeType);
+        frameDigest = sha256Hex(Buffer.from(compact.dataBase64, "base64")).slice(0, 16);
+        width = compact.width;
+        height = compact.height;
+        bytes = compact.bytes;
+        if (!options.liveContextVisualKeys) deliveredFrameKeys.add(refEvidenceKey);
+        const imgBlock = { type: "image" as const, data: compact.dataBase64, mimeType: compact.mimeType };
+        emittedVisualEvidence.push({
+          k: refEvidenceKey,
+          d: shotImageBlockDigest(imgBlock),
+        });
         mediaBlocks.push({
           type: "text",
           text: `[参考图 ${ref.referenceKey}${ref.characterName ? ` 角色:${ref.characterName}` : ""}${ref.wardrobe ? ` 服装:${ref.wardrobe}` : ""} rev=${ref.revisionId || ref.blobId} digest=${ref.blobDigest.slice(0, 12)}]`,
         });
-        mediaBlocks.push({ type: "image", data: compact.dataBase64, mimeType: compact.mimeType });
+        mediaBlocks.push(imgBlock);
       }
       visualSent = true;
       anyVisualSent = true;
@@ -2239,26 +2338,56 @@ export async function inspectShotCandidates(
       let visualSent = false;
       let sampledFrames: SampledKeyframeReceiptEntry[] = [];
       if (allowCandVisual) {
-        const { bytes: rawImg, mimeType } = await readModelImage(file, cand.mimeType, cand.blob.size_bytes, options.signal);
-        const compact = await compressLowResJpeg(rawImg, mimeType);
-        const frameDigest = sha256Hex(Buffer.from(compact.dataBase64, "base64")).slice(0, 16);
-        sampledFrames = [{
+        const stillEvidenceKey = hashVisualEvidenceKey({
+          actorId: scope.ownerId,
+          conversationId: scope.conversationId,
+          requestId: context.requestId,
+          executionEpoch: context.executionEpoch,
+          sessionId: options.sessionId ?? null,
+          actionSourceMessageId: context.actionSourceMessageId,
+          authScope: `inspect:img:${executionDomainTag}:${cand.isLibraryImport ? "lib" : "work"}:${isPickerVisualAuthorized ? "picker" : isApprovedVisualCandidate ? "cand" : "std"}`,
+          artifactId: cand.artifactId,
+          revisionId: cand.revisionId,
+          blobId: cand.blob.id,
+          blobDigest: cand.blob.digest,
+          baselineFingerprint: baseline.baselineFingerprint,
           timeMs: 0,
-          role: "still",
-          reason: "静态图候选",
-          frameDigest,
-          width: compact.width,
-          height: compact.height,
-          bytes: compact.bytes,
-        }];
-        const dedupeKey = `frame:${cand.blob.digest}:0:${frameDigest}`;
-        if (deliveredFrameKeys.has(dedupeKey)) {
+          resolutionTier: "low_512",
+          cropKey: "full",
+        });
+        if (canDedupEvidenceKey(stillEvidenceKey)) {
+          sampledFrames = [{
+            timeMs: 0,
+            role: "still",
+            reason: "静态图候选",
+            frameDigest: cand.blob.digest.slice(0, 16),
+            width: 0,
+            height: 0,
+            bytes: 0,
+          }];
           cacheStats.turnImageDeduped += 1;
-          mediaBlocks.push({ type: "text", text: `[候选 ${candidateKey} 静态图 digest=${cand.blob.digest.slice(0, 12)} 已在本轮展示过，复用上下文]` });
+          mediaBlocks.push({ type: "text", text: `[候选 ${candidateKey} 静态图 digest=${cand.blob.digest.slice(0, 12)} 已在本轮当前上下文展示，直接复用]` });
         } else {
-          deliveredFrameKeys.add(dedupeKey);
+          const { bytes: rawImg, mimeType } = await readModelImage(file, cand.mimeType, cand.blob.size_bytes, options.signal);
+          const compact = await compressLowResJpeg(rawImg, mimeType);
+          const frameDigest = sha256Hex(Buffer.from(compact.dataBase64, "base64")).slice(0, 16);
+          sampledFrames = [{
+            timeMs: 0,
+            role: "still",
+            reason: "静态图候选",
+            frameDigest,
+            width: compact.width,
+            height: compact.height,
+            bytes: compact.bytes,
+          }];
+          if (!options.liveContextVisualKeys) deliveredFrameKeys.add(stillEvidenceKey);
+          const imgBlock = { type: "image" as const, data: compact.dataBase64, mimeType: compact.mimeType };
+          emittedVisualEvidence.push({
+            k: stillEvidenceKey,
+            d: shotImageBlockDigest(imgBlock),
+          });
           mediaBlocks.push({ type: "text", text: `[候选 ${candidateKey} 静态图 source=${cand.sourceChannel} digest=${cand.blob.digest.slice(0, 12)}]` });
-          mediaBlocks.push({ type: "image", data: compact.dataBase64, mimeType: compact.mimeType });
+          mediaBlocks.push(imgBlock);
         }
         visualSent = true;
         anyVisualSent = true;
@@ -2601,21 +2730,52 @@ export async function inspectShotCandidates(
         referenceDigests: baseline.referenceDigests,
       });
 
+      const candAuthScope = JSON.stringify([
+        "inspect:video",
+        executionDomainTag,
+        cand.isLibraryImport ? "lib" : "work",
+        isPickerVisualAuthorized ? "picker" : isApprovedVisualCandidate ? "cand" : "std",
+        applyPointOnly ? "point" : authorizedRanges?.length ? "range" : "full",
+        authorizedRanges ?? null,
+        applyMainTimeConstraint ? effectiveVisualTimesMs : [],
+      ]);
+
       for (const frame of kfPayload.frames) {
-        const dedupeKey = `frame:${cand.blob.digest}:${frame.timeMs}:${frame.frameDigest}`;
-        if (deliveredFrameKeys.has(dedupeKey)) {
+        const frameEvidenceKey = hashVisualEvidenceKey({
+          actorId: scope.ownerId,
+          conversationId: scope.conversationId,
+          requestId: context.requestId,
+          executionEpoch: context.executionEpoch,
+          sessionId: options.sessionId ?? null,
+          actionSourceMessageId: context.actionSourceMessageId,
+          authScope: candAuthScope,
+          artifactId: cand.artifactId,
+          revisionId: cand.revisionId,
+          blobId: cand.blob.id,
+          blobDigest: cand.blob.digest,
+          baselineFingerprint: baseline.baselineFingerprint,
+          timeMs: frame.timeMs,
+          resolutionTier: "low_512",
+          cropKey: "full",
+        });
+        if (canDedupEvidenceKey(frameEvidenceKey)) {
           cacheStats.turnImageDeduped += 1;
           mediaBlocks.push({
             type: "text",
-            text: `[${candidateKey} receipt=${tempReceiptId} t=${frame.timeMs}ms role=${frame.role} 已在本轮发送过，直接复用上下文画面]`,
+            text: `[${candidateKey} receipt=${tempReceiptId} t=${frame.timeMs}ms role=${frame.role} 已在本轮当前上下文展示，直接复用]`,
           });
         } else {
-          deliveredFrameKeys.add(dedupeKey);
+          if (!options.liveContextVisualKeys) deliveredFrameKeys.add(frameEvidenceKey);
+          const imgBlock = { type: "image" as const, data: frame.dataBase64, mimeType: frame.mimeType };
+          emittedVisualEvidence.push({
+            k: frameEvidenceKey,
+            d: shotImageBlockDigest(imgBlock),
+          });
           mediaBlocks.push({
             type: "text",
             text: `[${candidateKey} receipt=${tempReceiptId} source=${cand.sourceChannel} t=${frame.timeMs}ms role=${frame.role} ${frame.reason} ${frame.width}x${frame.height}]`,
           });
-          mediaBlocks.push({ type: "image", data: frame.dataBase64, mimeType: frame.mimeType });
+          mediaBlocks.push(imgBlock);
         }
       }
     } else {
@@ -2838,8 +2998,8 @@ export async function inspectShotCandidates(
       recommendedTool: null,
       missingReasons: [],
       note: hasMore
-        ? `已检出本批部分候选存在旧台词或画面异常；本作品共 ${totalCandidates} 条候选，当前已覆盖至第 ${coveredThrough} 条、尚余 ${remainingCount} 条，请按需传 candidateOffset=${nextOffset} 续取下一批后再择优替换并用 update_work_memory(shotDecisions) 登记收据。`
-        : "已检出部分候选存在旧台词或画面异常；请结合附带的低清关键帧与参考图完成角色/服装/动作判断，优先从其余合格候选中替换，并用 update_work_memory(shotDecisions) 绑定真实 receiptId 与 checkedTimesMs 记录判定。",
+        ? `已检出本批部分候选存在旧台词或画面异常；服务端已自动记录取帧收据。本作品共 ${totalCandidates} 条候选，当前已覆盖至第 ${coveredThrough} 条、尚余 ${remainingCount} 条，请按需传 candidateOffset=${nextOffset} 续取下一批后再择优替换；仅需跨轮留痕淘汰/补镜/改判或锁点时再用 update_work_memory(shotDecisions)。`
+        : "已检出部分候选存在旧台词或画面异常；服务端已自动记录取帧收据，请结合附带的低清关键帧与参考图自主判断并优先选用合格候选（勿把看过冒充选好）。普通授权直剪可直接调 render_project（服务端自动复核收据并完成受控混剪优化，无需机械抄收据或先搬 plan_mixed_cut）；仅在做真实淘汰/补镜/改判或锁点需跨轮留痕时再调 update_work_memory(shotDecisions)。",
     };
   } else {
     replenishmentGuidance = {
@@ -2849,8 +3009,8 @@ export async function inspectShotCandidates(
       recommendedTool: null,
       missingReasons: [],
       note: hasMore
-        ? `本批候选基础实测完成（覆盖第 ${candidateOffset + 1}-${coveredThrough}/${totalCandidates} 条，尚余 ${remainingCount} 条）；请传 candidateOffset=${nextOffset} 续取下一批（已看参考图与帧自动去重不重发），严禁凭文件名或自称选镜。`
-        : "候选基础实测完成；请依据真实关键帧与参考图自主判定角色、服装与动作连续性，严禁凭文件名或自称选镜。",
+        ? `本批候选基础实测完成并已自动记录取帧收据（覆盖第 ${candidateOffset + 1}-${coveredThrough}/${totalCandidates} 条，尚余 ${remainingCount} 条）；请传 candidateOffset=${nextOffset} 续取下一批（同上下文已看图自动去重不重发），严禁凭文件名或自称选镜。`
+        : "候选基础实测完成，服务端已自动记录取帧收据；请依据真实关键帧与参考图自主判定角色、服装与动作连续性（严禁凭文件名或自称选镜，勿把看过冒充选好）。若已获授权出片且选定合格镜头，可直接调 render_project（无需机械抄收据或先搬 plan_mixed_cut）；用户要求先看方案或需显式 cutawayInputs 遮剪同源跳剪时再用 plan_mixed_cut，需留痕淘汰/补镜/改判或锁点时再用 update_work_memory(shotDecisions)。",
     };
   }
 
@@ -2893,6 +3053,8 @@ export async function inspectShotCandidates(
     result,
     blocks,
     privateEditMedia: anyVisualSent || anyTranscriptExposed,
+    emittedVisualEvidence,
+    forceRefreshApplied,
   };
 }
 
@@ -3204,22 +3366,36 @@ export function auditMixedCutSelection(
     citationBySeg.set(cite.segmentIndex, cite);
   }
 
-  // 汇总当前有效（非过期）的 rejected 决策与 needs_replenishment 决策。
+  // 汇总当前有效（非过期）的 rejected 决策与改判状态：按时序以该 digest 最新有效判定为准，
+  // 既支持模型真实改判（先 rejected 后显式 selected，或先 selected 后显式 rejected），又绝不把仅看过（evidenceReceipts）冒充为 selected。
   const liveRejectedByDigest = new Map<string, DirectorShotDecisionMemory>();
   const rejectedDigests = new Set<string>();
   const liveSelectedDigests = new Set<string>();
-  for (const d of mem?.shotDecisions ?? []) {
-    const staleScript = Boolean(baseline.script.scriptDigest && d.scriptDigest && d.scriptDigest !== baseline.script.scriptDigest);
-    const staleRefs = Boolean(
-      baseline.referenceDigests.length > 0
-      && d.referenceDigests?.length
-      && d.referenceDigests.join(",") !== baseline.referenceDigests.join(","),
-    );
-    if (staleScript || staleRefs) continue;
+  const orderedLiveDecisions = (mem?.shotDecisions ?? [])
+    .map((decision, idx) => ({ decision, idx }))
+    .filter(({ decision }) => {
+      const staleScript = Boolean(baseline.script.scriptDigest && decision.scriptDigest && decision.scriptDigest !== baseline.script.scriptDigest);
+      const staleRefs = Boolean(
+        baseline.referenceDigests.length > 0
+        && decision.referenceDigests?.length
+        && decision.referenceDigests.join(",") !== baseline.referenceDigests.join(","),
+      );
+      return !staleScript && !staleRefs;
+    })
+    .sort((a, b) => {
+      const ta = a.decision.decidedAt ?? "";
+      const tb = b.decision.decidedAt ?? "";
+      if (ta !== tb) return ta.localeCompare(tb);
+      return a.idx - b.idx;
+    });
+  for (const { decision: d } of orderedLiveDecisions) {
     if (d.verdict === "rejected") {
+      liveSelectedDigests.delete(d.digest);
       liveRejectedByDigest.set(d.digest, d);
       rejectedDigests.add(d.digest);
     } else if (d.verdict === "selected") {
+      liveRejectedByDigest.delete(d.digest);
+      rejectedDigests.delete(d.digest);
       liveSelectedDigests.add(d.digest);
     }
   }
@@ -3544,7 +3720,17 @@ export async function presentLowResContinuationMedia(
   },
   frameTimesMs: readonly number[] | undefined,
   signal?: AbortSignal,
-): Promise<{ blocks: ShotToolContentBlock[]; receipt: ShotEvidenceReceipt } | null> {
+  dedup?: {
+    sessionId?: string | null;
+    liveContextVisualKeys?: ReadonlySet<string>;
+    forceVisualRefresh?: boolean;
+  },
+): Promise<{
+  blocks: ShotToolContentBlock[];
+  receipt: ShotEvidenceReceipt;
+  emittedVisualEvidence: VisualContextEvidenceTag[];
+  forceRefreshApplied: boolean;
+} | null> {
   const auth = resolveContinuationVisualAuth(db, context, activeContinuation);
   if (!auth.visualAuthorized) return null;
   if (auth.mentionedVersions.length > 0 && !auth.mentionedVersions.includes(revision.revisionNumber)) {
@@ -3557,8 +3743,70 @@ export async function presentLowResContinuationMedia(
   const blob = blobs.get(context.actorId, revision.content.blobId);
   blobs.verify(blob);
   const file = blobs.filePath(blob.digest);
+  const forceRefreshApplied = Boolean(
+    dedup?.forceVisualRefresh || isExplicitVisualReinspectText(auth.sourceUserText),
+  );
+  const baseline = resolveWorkSelectionBaseline(
+    db,
+    blobs,
+    { ownerId: context.actorId, conversationId: context.conversationId },
+    activeContinuation.work_id,
+    { activeContinuation },
+  );
+  const emittedVisualEvidence: VisualContextEvidenceTag[] = [];
+  const canDedupKey = (evidenceKey: string): boolean =>
+    !forceRefreshApplied && Boolean(dedup?.liveContextVisualKeys?.has(evidenceKey));
 
   if (revision.content.mimeType.startsWith("image/")) {
+    const imgEvidenceKey = hashVisualEvidenceKey({
+      actorId: context.actorId,
+      conversationId: context.conversationId,
+      requestId: context.requestId,
+      executionEpoch: context.executionEpoch,
+      sessionId: dedup?.sessionId ?? null,
+      actionSourceMessageId: context.actionSourceMessageId,
+      authScope: `cont:img:${activeContinuation.id}:${activeContinuation.source_message_id}`,
+      artifactId: revision.artifactId,
+      revisionId: revision.revisionId,
+      blobId: blob.id,
+      blobDigest: blob.digest,
+      baselineFingerprint: baseline.baselineFingerprint,
+      timeMs: 0,
+      resolutionTier: "low_512",
+      cropKey: "full",
+    });
+    if (canDedupKey(imgEvidenceKey)) {
+      const sampled: SampledKeyframeReceiptEntry[] = [{
+        timeMs: 0,
+        role: "reference",
+        reason: "授权续剪参考图",
+        frameDigest: blob.digest.slice(0, 16),
+        width: 0,
+        height: 0,
+        bytes: 0,
+      }];
+      const receipt = recordVisualReadReceipt(db, blobs, now, context, {
+        workId: activeContinuation.work_id,
+        artifactId: revision.artifactId,
+        revisionId: revision.revisionId,
+        revisionNumber: revision.revisionNumber,
+        blobId: blob.id,
+        blobDigest: blob.digest,
+        mediaKind: "image",
+        sampledFrames: sampled,
+        authorizedRangesMs: null,
+        durationMs: null,
+        activeContinuation,
+      });
+      return {
+        receipt,
+        emittedVisualEvidence,
+        forceRefreshApplied,
+        blocks: [
+          { type: "text", text: `[授权续剪参考图 receipt=${receipt.receiptId} rev=${revision.revisionId} digest=${blob.digest.slice(0, 12)} 已在本轮当前上下文展示，直接复用]` },
+        ],
+      };
+    }
     const { bytes: rawImg, mimeType } = await readModelImage(file, revision.content.mimeType, blob.size_bytes, signal);
     const compact = await compressLowResJpeg(rawImg, mimeType);
     const frameDigest = sha256Hex(Buffer.from(compact.dataBase64, "base64")).slice(0, 16);
@@ -3584,11 +3832,18 @@ export async function presentLowResContinuationMedia(
       durationMs: null,
       activeContinuation,
     });
+    const imgBlock = { type: "image" as const, data: compact.dataBase64, mimeType: compact.mimeType };
+    emittedVisualEvidence.push({
+      k: imgEvidenceKey,
+      d: shotImageBlockDigest(imgBlock),
+    });
     return {
       receipt,
+      emittedVisualEvidence,
+      forceRefreshApplied,
       blocks: [
         { type: "text", text: `[授权续剪参考图 receipt=${receipt.receiptId} rev=${revision.revisionId} digest=${blob.digest.slice(0, 12)}]` },
-        { type: "image", data: compact.dataBase64, mimeType: compact.mimeType },
+        imgBlock,
       ],
     };
   }
@@ -3611,6 +3866,13 @@ export async function presentLowResContinuationMedia(
     if (hasRangeConstraint && (!authorizedRanges || authorizedRanges.length === 0)) {
       throw new AgentToolError("INVALID_INPUT", "请求查看的视频超出源委托授权的时间区间。");
     }
+    const videoAuthScope = JSON.stringify([
+      "cont:video",
+      activeContinuation.id,
+      activeContinuation.source_message_id,
+      authorizedRanges ?? null,
+      auth.allowedTimesMs,
+    ]);
     if (frameTimesMs?.length) {
       if ((hasPointConstraint || hasRangeConstraint) && frameTimesMs.some(t => !timeAllowed(t))) {
         throw new AgentToolError("INVALID_INPUT", "请求的 frameTimesMs 超出源委托明确授权的时间点或区间。");
@@ -3618,14 +3880,55 @@ export async function presentLowResContinuationMedia(
       if (frameTimesMs.some(t => t < 0 || t >= facts.videoDurationMs)) {
         throw new AgentToolError("INVALID_INPUT", `请求的 frameTimesMs 超出视频实际时长（${facts.videoDurationMs}ms）。`);
       }
-      const rawFrames = await extractVideoFrames(file, frameTimesMs, signal, "poster");
+      const keyByTime = new Map<number, string>();
+      const missingTimes: number[] = [];
+      for (const t of frameTimesMs) {
+        const key = hashVisualEvidenceKey({
+          actorId: context.actorId,
+          conversationId: context.conversationId,
+          requestId: context.requestId,
+          executionEpoch: context.executionEpoch,
+          sessionId: dedup?.sessionId ?? null,
+          actionSourceMessageId: context.actionSourceMessageId,
+          authScope: videoAuthScope,
+          artifactId: revision.artifactId,
+          revisionId: revision.revisionId,
+          blobId: blob.id,
+          blobDigest: blob.digest,
+          baselineFingerprint: baseline.baselineFingerprint,
+          timeMs: t,
+          resolutionTier: "low_512",
+          cropKey: "full",
+        });
+        keyByTime.set(t, key);
+        if (!canDedupKey(key)) missingTimes.push(t);
+      }
+      const rawFrames = missingTimes.length > 0 ? await extractVideoFrames(file, missingTimes, signal, "poster") : [];
+      const rawByTime = new Map<number, Buffer>();
+      for (let i = 0; i < missingTimes.length; i++) rawByTime.set(missingTimes[i]!, rawFrames[i]!);
+
       const sampled: SampledKeyframeReceiptEntry[] = [];
       const blocks: ShotToolContentBlock[] = [];
-      for (let i = 0; i < rawFrames.length; i++) {
-        const compact = await compressLowResJpeg(rawFrames[i]!, "image/jpeg");
+      for (const t of frameTimesMs) {
+        const key = keyByTime.get(t)!;
+        const raw = rawByTime.get(t);
+        if (!raw) {
+          sampled.push({
+            timeMs: t,
+            role: "explicit",
+            reason: "授权续剪指定时刻（复用当前上下文）",
+            frameDigest: sha256Hex(`${blob.digest}:${t}`).slice(0, 16),
+            width: 0,
+            height: 0,
+            bytes: 0,
+          });
+          blocks.push({ type: "text", text: `t=${t}ms（已在本轮当前上下文展示，直接复用）` });
+          continue;
+        }
+        const compact = await compressLowResJpeg(raw, "image/jpeg");
         const frameDigest = sha256Hex(Buffer.from(compact.dataBase64, "base64")).slice(0, 16);
         sampled.push({
-          timeMs: frameTimesMs[i]!,
+          timeMs: t,
           role: "explicit",
           reason: "授权续剪指定时刻",
           frameDigest,
@@ -3633,8 +3936,13 @@ export async function presentLowResContinuationMedia(
           height: compact.height,
           bytes: compact.bytes,
         });
-        blocks.push({ type: "text", text: `t=${frameTimesMs[i]}ms` });
-        blocks.push({ type: "image", data: compact.dataBase64, mimeType: compact.mimeType });
+        const imgBlock = { type: "image" as const, data: compact.dataBase64, mimeType: compact.mimeType };
+        emittedVisualEvidence.push({
+          k: key,
+          d: shotImageBlockDigest(imgBlock),
+        });
+        blocks.push({ type: "text", text: `t=${t}ms` });
+        blocks.push(imgBlock);
       }
       const receipt = recordVisualReadReceipt(db, blobs, now, context, {
         workId: activeContinuation.work_id,
@@ -3654,13 +3962,14 @@ export async function presentLowResContinuationMedia(
         type: "text",
         text: `[授权续剪取帧收据 receipt=${receipt.receiptId} rev=${revision.revisionId} digest=${blob.digest.slice(0, 12)} sampledTimesMs=${frameTimesMs.join(",")}]`,
       });
-      return { receipt, blocks };
+      return { receipt, blocks, emittedVisualEvidence, forceRefreshApplied };
     }
 
     const { payload } = await extractLowResKeyframesCached(blobs, blob.digest, file, facts, {
       ...(authorizedRanges?.length ? { authorizedRanges } : {}),
       ...(hasPointConstraint ? { explicitTimesMs: auth.allowedTimesMs } : {}),
       maxFrames: 4,
+      ...(forceRefreshApplied ? { forceRefresh: true } : {}),
       ...(signal ? { signal } : {}),
     });
     const sampled: SampledKeyframeReceiptEntry[] = payload.frames.map(f => ({
@@ -3693,10 +4002,36 @@ export async function presentLowResContinuationMedia(
       text: `[授权续剪去重低清关键帧 receipt=${receipt.receiptId} rev=${revision.revisionId} digest=${blob.digest.slice(0, 12)} sampled=${sampled.map(f => f.timeMs).join(",")}ms dedup=${payload.plan.deduplicatedCount}]`,
     }];
     for (const frame of payload.frames) {
-      blocks.push({ type: "text", text: `t=${frame.timeMs}ms（${frame.role}：${frame.reason}）` });
-      blocks.push({ type: "image", data: frame.dataBase64, mimeType: frame.mimeType });
+      const key = hashVisualEvidenceKey({
+        actorId: context.actorId,
+        conversationId: context.conversationId,
+        requestId: context.requestId,
+        executionEpoch: context.executionEpoch,
+        sessionId: dedup?.sessionId ?? null,
+        actionSourceMessageId: context.actionSourceMessageId,
+        authScope: videoAuthScope,
+        artifactId: revision.artifactId,
+        revisionId: revision.revisionId,
+        blobId: blob.id,
+        blobDigest: blob.digest,
+        baselineFingerprint: baseline.baselineFingerprint,
+        timeMs: frame.timeMs,
+        resolutionTier: "low_512",
+        cropKey: "full",
+      });
+      if (canDedupKey(key)) {
+        blocks.push({ type: "text", text: `t=${frame.timeMs}ms（${frame.role}：已在本轮当前上下文展示，直接复用）` });
+      } else {
+        const imgBlock = { type: "image" as const, data: frame.dataBase64, mimeType: frame.mimeType };
+        emittedVisualEvidence.push({
+          k: key,
+          d: shotImageBlockDigest(imgBlock),
+        });
+        blocks.push({ type: "text", text: `t=${frame.timeMs}ms（${frame.role}：${frame.reason}）` });
+        blocks.push(imgBlock);
+      }
     }
-    return { receipt, blocks };
+    return { receipt, blocks, emittedVisualEvidence, forceRefreshApplied };
   }
 
   return null;

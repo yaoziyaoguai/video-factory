@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
 import { assembleOfflineAgent, OFFLINE_QUOTE_CATALOG } from "../src/server/agent/offline.js";
-import { storeCommandReceipt } from "../src/server/agent/conversation-store.js";
+import { getMessageRow, projectBoundContinueContext, rowToMessage, storeCommandReceipt } from "../src/server/agent/conversation-store.js";
 import { canonicalJson, digestOf } from "../src/server/agent/util.js";
 import { toolIntentOf } from "./helpers/tool-args.js";
 import type { ContentSource, ContentSourceInput, DeliveryItem, ProductionIntent, Work } from "../src/shared/agent/generated/contracts.js";
@@ -815,6 +815,215 @@ describe("修复 A：审阅继续来源强绑定、只读核对、防串版与�
       for (const record of submitted) {
         await assertReplayAndGet(record, "重启后");
       }
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("单项 approve_and_continue 共用精确投影：失败回合重试过 855 且仅续已认可版；多项/纯认可/无效/旧版不越权", async () => {
+    const f = await setup();
+    try {
+      const seeded = await seedApprovedScriptV1(f, "一步重试验证");
+      const v2 = await reviseAndApproveV2(f, seeded, false);
+
+      // 1) 单项 approve_and_continue 入库后执行失败：认可已在受理事务提交，rowToMessage 投影带准确 itemId/source
+      f.app.faux!.setResponses([() => { throw new Error("simulated provider timeout"); }]);
+      const failedApproveContinue = await postMessage(f, {
+        ...chatInput("认可「脚本」v2 这版脚本并继续制作。"),
+        reviewConfirmation: {
+          workId: seeded.workId,
+          groupId: seeded.groupId,
+          items: [{ itemId: seeded.itemId, source: v2 }],
+          action: "approve_and_continue",
+        },
+      });
+      assert.equal(failedApproveContinue.statusCode, 202);
+      const failedReqId = failedApproveContinue.json().requestId as string;
+      const failedMsgId = failedApproveContinue.json().messageId as string;
+      await waitRequestState(f, failedReqId, ["failed"]);
+
+      const failedRow = getMessageRow(f.app.database, "local-owner", failedMsgId)!;
+      const expectedBound = {
+        workId: seeded.workId,
+        groupId: seeded.groupId,
+        intent: "continue" as const,
+        itemId: seeded.itemId,
+        source: v2,
+      };
+      assert.deepEqual(projectBoundContinueContext(failedRow), expectedBound);
+      assert.deepEqual(rowToMessage(failedRow).reviewContext, expectedBound);
+      const projectedFromSnap = f.app.service.snapshot("local-owner", f.conversation.id).messages.items.find(m => m.id === failedMsgId);
+      assert.deepEqual(projectedFromSnap?.reviewContext, expectedBound);
+
+      // 模拟前端 useTurnRetry.ts:334 重试：沿用服务端投影的 reviewContext（无 reviewConfirmation），不得被 agent-service:855 409 拒绝
+      f.app.faux!.setResponses([fauxAssistantMessage("已按已认可的 v2 续作完成。")]);
+      const retriedV2 = await postMessage(f, {
+        ...chatInput(projectedFromSnap!.text),
+        reviewContext: projectedFromSnap!.reviewContext,
+      });
+      assert.equal(retriedV2.statusCode, 202);
+      await waitRequestState(f, retriedV2.json().requestId, ["completed"]);
+
+      // 2) 草稿更新为未认可 v3 后，再拿旧失败消息投影的 v2 重试 -> 必须 409 STALE_REVISION，绝不续未认可新版或旧版
+      const v3Unapproved = await reviseAndApproveV2(f, { ...seeded, v1: v2 }, false);
+      assert.notEqual(v3Unapproved.revisionId, v2.revisionId);
+      const staleRetry = await postMessage(f, {
+        ...chatInput(projectedFromSnap!.text),
+        reviewContext: projectedFromSnap!.reviewContext,
+      });
+      assert.equal(staleRetry.statusCode, 409);
+      assert.equal(staleRetry.json().code, "STALE_REVISION");
+
+      // 3) 纯认可（action=approve）绝不投影 reviewContext，也绝不触发继续
+      const approveOnly = await postMessage(f, {
+        ...chatInput("仅认可 v3"),
+        reviewConfirmation: {
+          workId: seeded.workId,
+          groupId: seeded.groupId,
+          items: [{ itemId: seeded.itemId, source: v3Unapproved }],
+          action: "approve",
+        },
+      });
+      assert.equal(approveOnly.statusCode, 202);
+      const approveOnlyRow = getMessageRow(f.app.database, "local-owner", approveOnly.json().messageId as string)!;
+      assert.equal(projectBoundContinueContext(approveOnlyRow), null);
+      assert.equal(rowToMessage(approveOnlyRow).reviewContext, null);
+
+      // 4) message_text 来源单项 approve_and_continue 同样准确投影且失败重试成功
+      await turn(f, [
+        fauxAssistantMessage([fauxToolCall("start_work", { title: "消息稿一步重试" })]),
+        fauxAssistantMessage("这是一版待一步认可并继续的口播脚本。"),
+      ]);
+      const msgWork = f.app.service.snapshot("local-owner", f.conversation.id).works.find(w => w.title === "消息稿一步重试")!;
+      const draftMsg = f.app.service.snapshot("local-owner", f.conversation.id).messages.items.find(m => m.text === "这是一版待一步认可并继续的口播脚本。")!;
+      const msgSource: ContentSourceInput = { kind: "message_text", messageId: draftMsg.id, text: draftMsg.text };
+      const now = new Date().toISOString();
+      f.app.database.prepare("UPDATE works SET creation_state_json=?, revision=revision+1, updated_at=? WHERE id=?")
+        .run(JSON.stringify({
+          groups: [{
+            id: "grp-msg-ac",
+            title: "脚本",
+            revision: 1,
+            nextIntent: null,
+            items: [{
+              id: "item-msg-ac",
+              label: "口播稿",
+              role: "content",
+              required: true,
+              draft: { ...msgSource, author: "assistant" },
+              approved: null,
+              confirmationId: null,
+              approvedAt: null,
+            }],
+          }],
+        }), now, msgWork.id);
+      f.app.faux!.setResponses([() => { throw new Error("simulated timeout on message_text"); }]);
+      const failedMsgAc = await postMessage(f, {
+        ...chatInput("认可「口播稿」这版脚本并继续制作。"),
+        reviewConfirmation: {
+          workId: msgWork.id,
+          groupId: "grp-msg-ac",
+          items: [{ itemId: "item-msg-ac", source: msgSource }],
+          action: "approve_and_continue",
+        },
+      });
+      assert.equal(failedMsgAc.statusCode, 202);
+      await waitRequestState(f, failedMsgAc.json().requestId, ["failed"]);
+      const msgAcRow = getMessageRow(f.app.database, "local-owner", failedMsgAc.json().messageId as string)!;
+      const expectedMsgBound = {
+        workId: msgWork.id,
+        groupId: "grp-msg-ac",
+        intent: "continue" as const,
+        itemId: "item-msg-ac",
+        source: msgSource,
+      };
+      assert.deepEqual(projectBoundContinueContext(msgAcRow), expectedMsgBound);
+      assert.deepEqual(rowToMessage(msgAcRow).reviewContext, expectedMsgBound);
+      f.app.faux!.setResponses([fauxAssistantMessage("消息稿重试续作完成。")]);
+      const retriedMsgAc = await postMessage(f, {
+        ...chatInput("认可「口播稿」这版脚本并继续制作。"),
+        reviewContext: rowToMessage(msgAcRow).reviewContext,
+      });
+      assert.equal(retriedMsgAc.statusCode, 202);
+      await waitRequestState(f, retriedMsgAc.json().requestId, ["completed"]);
+
+      // 5) 多项整组 approve_and_continue 不投影 itemId/source，projectBoundContinueContext 返回 null，重试不得越权
+      await turn(f, [
+        fauxAssistantMessage([fauxToolCall("start_work", { title: "多项整组不越权" })]),
+        fauxAssistantMessage("已建多项目作品。"),
+      ]);
+      const multiWorkId = f.app.service.snapshot("local-owner", f.conversation.id).works.find(w => w.title === "多项整组不越权")!.id;
+      await turn(f, [
+        fauxAssistantMessage([fauxToolCall("deliver_artifacts", {
+          items: [
+            { mode: "create", title: "分镜 A", kind: "script", content: { format: "markdown", text: "A" } },
+            { mode: "create", title: "台词 B", kind: "script", content: { format: "markdown", text: "B" } },
+          ],
+          reviewGroups: [{
+            workId: multiWorkId,
+            group: { mode: "create", key: "grp-multi", title: "双项组", nextIntent: null },
+            items: [
+              { item: { mode: "create", key: "ma", label: "分镜 A", role: "content", required: true }, itemIndex: 0, inputSources: [], reviewInputs: [], purpose: "draft" },
+              { item: { mode: "create", key: "mb", label: "台词 B", role: "content", required: true }, itemIndex: 1, inputSources: [], reviewInputs: [], purpose: "draft" },
+            ],
+          }],
+        } as never)]),
+        fauxAssistantMessage("双项已交付。"),
+      ]);
+      const multiGroup = workOf(f, multiWorkId).reviewGroups[0]!;
+      const multiItemA = multiGroup.items[0]!;
+      const multiItemB = multiGroup.items[1]!;
+      f.app.faux!.setResponses([() => { throw new Error("simulated failure on multi"); }]);
+      const failedMulti = await postMessage(f, {
+        ...chatInput("整组认可并继续"),
+        reviewConfirmation: {
+          workId: multiWorkId,
+          groupId: multiGroup.id,
+          items: [
+            { itemId: multiItemA.id, source: multiItemA.draft as ContentSourceInput },
+            { itemId: multiItemB.id, source: multiItemB.draft as ContentSourceInput },
+          ],
+          action: "approve_and_continue",
+        },
+      });
+      assert.equal(failedMulti.statusCode, 202);
+      await waitRequestState(f, failedMulti.json().requestId, ["failed"]);
+      const multiRow = getMessageRow(f.app.database, "local-owner", failedMulti.json().messageId as string)!;
+      assert.equal(projectBoundContinueContext(multiRow), null);
+      assert.deepEqual(rowToMessage(multiRow).reviewContext, {
+        workId: multiWorkId,
+        groupId: multiGroup.id,
+        intent: "continue",
+      });
+      const multiRetry = await postMessage(f, {
+        ...chatInput("整组认可并继续"),
+        reviewContext: rowToMessage(multiRow).reviewContext,
+      });
+      assert.equal(multiRetry.statusCode, 409);
+      assert.equal(multiRetry.json().code, "STALE_REVISION");
+
+      // 6) 损坏/互斥/旧版行不越权投影（旧版保留只读可见但不进绑定继续；未过 strict 校验的 review_context_json 不得绕过）
+      const legacyRow = { ...failedRow, review_context_json: JSON.stringify({ workId: seeded.workId, groupId: seeded.groupId, intent: "continue" }), review_confirmation_json: null };
+      assert.equal(projectBoundContinueContext(legacyRow), null);
+      assert.deepEqual(rowToMessage(legacyRow).reviewContext, { workId: seeded.workId, groupId: seeded.groupId, intent: "continue" });
+
+      const invalidContextRow = { ...failedRow, review_context_json: JSON.stringify({ workId: seeded.workId, groupId: seeded.groupId, intent: "continue", itemId: seeded.itemId }), review_confirmation_json: null };
+      assert.equal(projectBoundContinueContext(invalidContextRow), null);
+      assert.equal(rowToMessage(invalidContextRow).reviewContext, null);
+
+      assert.equal(projectBoundContinueContext({
+        review_context_json: JSON.stringify(expectedBound),
+        review_confirmation_json: failedRow.review_confirmation_json,
+      }), null);
+      assert.equal(projectBoundContinueContext({
+        review_context_json: null,
+        review_confirmation_json: JSON.stringify({
+          workId: seeded.workId,
+          groupId: seeded.groupId,
+          action: "approve_and_continue",
+          items: [{ itemId: seeded.itemId, source: { kind: "artifact_revision", artifactId: v2.artifactId, revisionId: v2.revisionId } }],
+        }),
+      }), null);
     } finally {
       await f.close();
     }

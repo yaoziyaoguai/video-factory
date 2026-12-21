@@ -12,7 +12,9 @@ import { planRangeRepresentativeFrames } from "./director/frame-sampling.js";
 import { runLocalMediaReview, type ReviewMediaInput, type ReviewMediaResult } from "./director/media-review.js";
 import {
   auditMixedCutSelection,
+  hashVisualEvidenceKey,
   inspectShotCandidates as runInspectShotCandidates,
+  isExplicitVisualReinspectText,
   presentLowResContinuationMedia,
   recordVisualReadReceipt,
   resolveContinuationVisualAuth,
@@ -25,23 +27,25 @@ import {
   type ShotSelectionInspectionResult,
   type ShotToolContentBlock,
 } from "./director/shot-selection.js";
+import {
+  collectLiveContextVisualKeys,
+  visualImageBlockDigest,
+  type ToolVisualEvidenceTag,
+} from "./pi-runtime.js";
 import { createHash } from "node:crypto";
 import {
-  allowsPureSpeechProposalDespiteRenderDeferral,
   allowsPureTextNewVideoProposalDespitePreservedShotNoRedo,
   assessCandidateReviewIntent,
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
-  forbidsExtraPaidProduction,
   isPurelyQuotedOrReportedText,
-  isWatchOnlyInstruction,
   type TimeRangeMs,
 } from "./director/review-intent.js";
 import { readRunContinuityDetail, type RunContinuityDetail } from "./director/run-continuity.js";
 import { FLOW_MAX_SOURCE_VIDEO_MS, flowSourceVideoSeconds, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { projectMimeForExtension } from "../../shared/agent/project-files.js";
 import { VIDEO_TOPIC_CHARTS } from "../../shared/agent/video-topics.js";
-import { formatDimensionNote, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { formatDimensionNote, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { readModelImage, resizeImageForModel } from "./image-projection.js";
 import { Type, type TSchema } from "@earendil-works/pi-ai";
 import { execFile } from "node:child_process";
@@ -75,7 +79,8 @@ import {
 import { extractVideoFrames, InvalidAudioFile, InvalidAudioOutput, probeAudioFile, probeAudioOutputFile, probeRenderInputs, probeVideoFile } from "./media-probe.js";
 import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
 import { hasExplicitFlowEditInstruction } from "./flow-edit-intent.js";
-import { classifyRenderWaitIntent, evaluateTurnRenderWait, type TurnWaitMessage } from "./render-wait-intent.js";
+import type { GenerationExclusionTrack } from "./instruction-facts.js";
+import { collectTurnAuthorizationState, type TurnAuthorizationState } from "./turn-context.js";
 import { alignFlowOriginals, expandFlowVideo, flowOriginalPlan, matchFlowOriginals, type ExpandFlowVideoOptions } from "./flow-video-plan.js";
 import {
   mixedCutPlanSignature,
@@ -1222,7 +1227,15 @@ export class BusinessTools implements PiBusinessTools {
       reviewInputs: (input.reviewGroups ?? []).flatMap(group => group.items.flatMap(entry => entry.reviewInputs ?? [])),
     };
     this.assertBoundContinueSourceActive(reqBefore, context, deliveryRefs);
-    assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
+    const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
+    // 同 toolCallId 已提交过：直接回放原回执，不第二次交付（F7 幂等窗口先于停手校验）。
+    const existingInvocation = getInvocation(this.db, context.actorId, context.requestId, context.toolCallId);
+    if (existingInvocation?.state === "committed") {
+      return { ...JSON.parse(existingInvocation.result_json!) as DeliveryReceipt, replayed: true };
+    }
+    if (!activeContinuation) {
+      this.assertTurnNotExplicitlyStopped(reqBefore, context, "正式交付产物");
+    }
     // 第一段短事务：调用登记（F7 回执窗口的起点）。
     const register = this.db.transaction(() =>
       registerInvocation(this.db, this.clock(), {
@@ -1249,7 +1262,10 @@ export class BusinessTools implements PiBusinessTools {
       }
       const running = this.requireRunningRequest(context);
       this.assertBoundContinueSourceActive(running, context, deliveryRefs);
-      assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
+      const runningCont = assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
+      if (!runningCont) {
+        this.assertTurnNotExplicitlyStopped(running, context, "正式交付产物");
+      }
       const { receipt } = applyDelivery(this.db, this.clock(), { request, epoch: context.executionEpoch }, input);
       commitInvocationResult(this.db, this.clock(), {
         ownerId: context.actorId, requestId: context.requestId, toolCallId: context.toolCallId,
@@ -1281,11 +1297,32 @@ export class BusinessTools implements PiBusinessTools {
     if (!activeContinuation) {
       this.assertBoundContinueSourceActive(request, context, proposalRefs);
     }
-    if (!activeContinuation && this.isBlockedByWatchOnlyForProposal(request, context, input.spec)) {
-      throw new AgentToolError(
-        "AUTHORIZATION_REQUIRED",
-        "本轮用户明确要求只看、仅诊断或先别修改，不能准备制作提案。请先汇报审片结论并等待用户明确授权。",
-      );
+    if (!activeContinuation) {
+      const entryAuth = this.collectTurnAuth(request, context, true);
+      if (this.isBlockedByWatchOnlyForProposal(request, context, input.spec, entryAuth)) {
+        if (entryAuth.factsCorrupt) {
+          throw new AgentToolError(
+            "AUTHORIZATION_REQUIRED",
+            "本轮用户指令授权事实损坏或不可验证，已保守取消准备制作提案。请重新发送清晰指令。",
+          );
+        }
+        if (entryAuth.newerTightenReason === "stop_or_cancel") {
+          throw new AgentToolError(
+            "AUTHORIZATION_REQUIRED",
+            "本轮用户刚刚补充要求停止、取消或暂缓操作，已取消准备制作提案。",
+          );
+        }
+        if (entryAuth.explicitStopOrCancel) {
+          throw new AgentToolError(
+            "AUTHORIZATION_REQUIRED",
+            "本轮用户明确要求停止、取消或暂缓当前操作，已取消准备制作提案。",
+          );
+        }
+        throw new AgentToolError(
+          "AUTHORIZATION_REQUIRED",
+          "本轮用户明确要求只看、仅诊断或先别修改，不能准备制作提案。请先汇报审片结论并等待用户明确授权。",
+        );
+      }
     }
     requirePaidProduction(input.spec);
     if (
@@ -1368,20 +1405,36 @@ export class BusinessTools implements PiBusinessTools {
       if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
       probes = await probeRenderInputs(this.db, this.blobs, scope, intent);
     }
-    const forbidPaidBeforeQuote = this.collectTurnUserTexts(request, context).some(text => forbidsExtraPaidProduction(text));
-    if (forbidPaidBeforeQuote && intent.operations.some(op => op.model?.providerId === "flow-browser")) {
-      throw new AgentToolError(
-        "AUTHORIZATION_REQUIRED",
-        "本轮用户明确禁止追加付费或消耗额外积分，不能提交新的付费或积分制作提案。请优先复用已有原片、作品库/免费素材或本地免费混剪。",
-      );
+    const authBeforeQuote = !activeContinuation ? this.collectTurnAuth(request, context, true) : null;
+    if (authBeforeQuote) {
+      this.assertGenerationProhibitionsCleared(authBeforeQuote, input.spec, "pre_quote");
     }
     const flowQuotes = await quoteFlowOperations(this.db, scope, intent, this.flowClient, this.clock, probes);
 
     const apply = this.db.transaction((): Proposal => {
       const request = this.requireRunningRequest(context);
+      const authInTx = !activeContinuation ? this.collectTurnAuth(request, context, true) : null;
       if (!activeContinuation) {
         this.assertBoundContinueSourceActive(request, context, proposalRefs);
-        if (this.isBlockedByWatchOnlyForProposal(request, context, input.spec)) {
+        if (this.isBlockedByWatchOnlyForProposal(request, context, input.spec, authInTx ?? undefined)) {
+          if (authInTx?.factsCorrupt) {
+            throw new AgentToolError(
+              "AUTHORIZATION_REQUIRED",
+              "本轮用户指令授权事实损坏或不可验证，已保守取消准备制作提案。请重新发送清晰指令。",
+            );
+          }
+          if (authInTx?.newerTightenReason === "stop_or_cancel") {
+            throw new AgentToolError(
+              "AUTHORIZATION_REQUIRED",
+              "本轮用户刚刚补充要求停止、取消或暂缓操作，已取消准备制作提案。",
+            );
+          }
+          if (authInTx?.explicitStopOrCancel) {
+            throw new AgentToolError(
+              "AUTHORIZATION_REQUIRED",
+              "本轮用户明确要求停止、取消或暂缓当前操作，已取消准备制作提案。",
+            );
+          }
           throw new AgentToolError(
             "AUTHORIZATION_REQUIRED",
             "本轮用户明确要求只看、仅诊断、停止或禁止配音，已取消准备制作提案。请先汇报情况并等待用户明确授权。",
@@ -1396,27 +1449,9 @@ export class BusinessTools implements PiBusinessTools {
       const { proposal } = applyPrepareProposal(this.db, now, {
         ownerId: context.actorId, conversationId: context.conversationId,
       }, intent, catalog, { requestId: context.requestId, messageId: context.actionSourceMessageId }, probes, input.replacesProposal, request.skill_id, flowQuotes);
-      const forbidPaid = this.collectTurnUserTexts(request, context).some(text => forbidsExtraPaidProduction(text));
       const proposalSpec = JSON.parse(proposal.spec_json) as import("../../shared/agent/generated/contracts.js").ProductionSpec;
-      if (forbidPaid) {
-        const hasMoneyCharge = proposalSpec.maxSpend.amountMinor > 0
-          || proposalSpec.operations.some(op => (op.quotePerAttempt.amountMinor ?? 0) > 0);
-        const hasFlowCharge = proposalSpec.operations.some(op =>
-          (op.kind !== "render" && op.model.providerId === "flow-browser")
-          || ("externalQuote" in op && Boolean(op.externalQuote) && (
-            op.externalQuote!.credits === null
-            || op.externalQuote!.credits > 0
-            || op.externalQuote!.maxCredits === null
-            || op.externalQuote!.maxCredits > 0
-          ))
-          || (op.kind === "video" && (op.parameters.hdMaxCredits ?? 0) > 0),
-        );
-        if (hasMoneyCharge || hasFlowCharge) {
-          throw new AgentToolError(
-            "AUTHORIZATION_REQUIRED",
-            "本轮用户明确禁止追加付费或消耗额外积分，不能提交新的付费制作提案。请优先复用已有原片、作品库/免费素材或本地免费混剪。",
-          );
-        }
+      if (authInTx) {
+        this.assertGenerationProhibitionsCleared(authInTx, proposalSpec, "post_quote");
       }
       if (directorGuard.isSmallSample && intent.workId) {
         recordReferenceSampleProposal(
@@ -1438,6 +1473,7 @@ export class BusinessTools implements PiBusinessTools {
         priceDisclosure: proposal.price_disclosure,
         spec: JSON.parse(proposal.spec_json) as import("../../shared/agent/generated/contracts.js").ProductionSpec,
         replacesProposalId: input.replacesProposal?.proposalId ?? null,
+        allowArm: !authInTx || (authInTx.guidance.delegatedFullFilm && !authInTx.rawClipsOnly && !authInTx.explicitStopOrCancel),
       });
       const projectedRow = armed.updatedDisclosure && armed.updatedDisclosure !== proposal.price_disclosure
         ? { ...proposal, price_disclosure: armed.updatedDisclosure }
@@ -1459,10 +1495,12 @@ export class BusinessTools implements PiBusinessTools {
   async publishProject(context: RequestContext, input: ToolPublishProject): Promise<ArtifactRevision> {
     const request = this.requireRunningRequest(context);
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "publish_project", { workId: input.workId });
-    if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
-      throw new AgentToolError(
-        "AUTHORIZATION_REQUIRED",
+    if (!activeContinuation) {
+      this.assertTurnAllowsLocalEdit(
+        request,
+        context,
         "本轮用户明确要求只看、仅诊断或先别修改，不能封存代码工程。",
+        "封存代码工程",
       );
     }
     if (!this.creative || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "工程封存通道未装配。");
@@ -1673,23 +1711,27 @@ export class BusinessTools implements PiBusinessTools {
       if (!activeContinuation) {
         this.assertBoundContinueSourceActive(request, context, { revisions: input.sources });
       }
-      if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
-        throw new AgentToolError(
-          "AUTHORIZATION_REQUIRED",
+      if (!activeContinuation) {
+        this.assertTurnAllowsLocalEdit(
+          request,
+          context,
           "本轮用户明确要求只看、仅诊断或先别修改，不能发起剪辑选段任务。请先汇报本机诊断与审片结论。",
+          "发起剪辑选段任务",
         );
       }
-      this.requireFlowEditAuthorization(request, input.sources.map(source => source.revisionId));
+      this.requireFlowEditAuthorization(request, input.sources.map(source => source.revisionId), [], undefined, context);
       return summary(this.edits.suggest(scope, context.requestId, input));
     }
     if (input.action === "revise") {
       if (!activeContinuation) {
         this.assertBoundContinueSourceActive(request, context);
       }
-      if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
-        throw new AgentToolError(
-          "AUTHORIZATION_REQUIRED",
+      if (!activeContinuation) {
+        this.assertTurnAllowsLocalEdit(
+          request,
+          context,
           "本轮用户明确要求只看、仅诊断或先别修改，不能修改剪辑选段版本。",
+          "修改剪辑选段版本",
         );
       }
       return summary(await this.edits.command(scope, input.jobId, { action: "revise", commandId: newAgentId("cmd"),
@@ -1709,10 +1751,12 @@ export class BusinessTools implements PiBusinessTools {
       }
       this.assertBoundContinueSourceActive(request, context, editRefs.length ? { revisions: editRefs } : undefined);
     }
-    if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
-      throw new AgentToolError(
-        "AUTHORIZATION_REQUIRED",
+    if (!activeContinuation) {
+      this.assertTurnAllowsLocalEdit(
+        request,
+        context,
         "本轮用户明确要求只看、仅诊断或先别修改，不能创建剪辑草稿或执行局部替换。请先汇报本机诊断与审片结论，等待用户明确授权后再修改。",
+        "创建剪辑草稿或执行局部替换",
       );
     }
     let validatedQcPatchFingerprint: string | null = null;
@@ -1724,7 +1768,7 @@ export class BusinessTools implements PiBusinessTools {
       const directBlobIds = [...new Set(
         project.operations.flatMap(op => op.inputs.flatMap(ref => ref.kind === "blob" ? [ref.blobId] : [])),
       )];
-      const originals = this.requireFlowEditAuthorization(request, [...directRevIds], directBlobIds, activeContinuation);
+      const originals = this.requireFlowEditAuthorization(request, [...directRevIds], directBlobIds, activeContinuation, context);
       const batch = originals.length === 1 ? originals[0] : undefined;
       return !!batch && !!matchFlowOriginals(project, activeContinuation ? "按原目标" : request.text, batch.plan, operationsFor(this.db, batch.run.id));
     }) : input.action === "patch" ? (() => {
@@ -1759,7 +1803,7 @@ export class BusinessTools implements PiBusinessTools {
       // patch 替换画面、独立源视频、配乐或图像补丁若引用 Flow 原片，统一经 patchSourceRevisionIds 走 Flow 权限门。
       const flowCheckRevisions = patchSourceRevisionIds(input);
       if (flowCheckRevisions.length > 0) {
-        this.requireFlowEditAuthorization(request, flowCheckRevisions, [], activeContinuation);
+        this.requireFlowEditAuthorization(request, flowCheckRevisions, [], activeContinuation, context);
       }
       return patchEdit(this.db, this.blobs!, scope, input);
     })() : (() => {
@@ -1819,66 +1863,102 @@ export class BusinessTools implements PiBusinessTools {
       ?? null;
   }
 
-  private isPlainApproveMessage(reviewConfirmationJson: string | null | undefined): boolean {
-    if (!reviewConfirmationJson) return false;
-    try {
-      const parsed = JSON.parse(reviewConfirmationJson) as { action?: unknown };
-      return parsed?.action === "approve";
-    } catch {
-      return false;
-    }
-  }
-
-  private collectTurnUserMessages(
+  private collectTurnAuth(
     request: RequestRow,
     context: RequestContext,
-  ): Array<TurnWaitMessage & { explicitWorkId: string | null }> {
-    const scope = { ownerId: context.actorId, conversationId: context.conversationId };
-    const initialRow = getMessageRow(this.db, context.actorId, request.message_id);
-    const messages: Array<TurnWaitMessage & { explicitWorkId: string | null }> = [{
-      id: request.message_id,
-      text: request.text,
-      // 缺失原始消息行时保守取最大顺序号，确保无法借任意历史认可绕过等待门。
-      createdSeq: initialRow?.conversation_id === context.conversationId ? initialRow.created_seq : Number.MAX_SAFE_INTEGER,
-      plainReviewApprovalOnly: this.isPlainApproveMessage(initialRow?.review_confirmation_json),
-      explicitWorkId: this.explicitWorkIdOfMessage(initialRow, request.target_json, scope),
-    }];
-    // 无 steer 变更来源时不额外查库；仅在 Pi 实际消费后续同会话用户消息时，收集截至当前已消费来源的全部本轮有效用户消息。
-    if (!context.actionSourceMessageId || context.actionSourceMessageId === request.message_id) return messages;
-    const source = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
-    if (!source || source.conversation_id !== context.conversationId || source.request_id !== request.id || source.role !== "user") {
-      return messages;
-    }
-    const priorSteers = this.db.prepare(
-      `SELECT id, text, created_seq, target_json, feedback_json, review_context_json, review_confirmation_json
-       FROM messages
-       WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
-         AND id <> ? AND id <> ? AND created_seq <= ?
-       ORDER BY created_seq ASC, rowid ASC`,
-    ).all(request.id, context.actorId, context.conversationId, request.message_id, source.id, source.created_seq) as Array<
-      Pick<MessageRow, "id" | "text" | "created_seq" | "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json">
-    >;
-    for (const row of priorSteers) {
-      messages.push({
-        id: row.id,
-        text: row.text,
-        createdSeq: row.created_seq,
-        plainReviewApprovalOnly: this.isPlainApproveMessage(row.review_confirmation_json),
-        explicitWorkId: this.explicitWorkIdOfMessage(row, null, scope),
-      });
-    }
-    messages.push({
-      id: source.id,
-      text: source.text,
-      createdSeq: source.created_seq,
-      plainReviewApprovalOnly: this.isPlainApproveMessage(source.review_confirmation_json),
-      explicitWorkId: this.explicitWorkIdOfMessage(source, null, scope),
+    includeNewerUnconsumed = true,
+  ): TurnAuthorizationState {
+    return collectTurnAuthorizationState(this.db, request, context.actionSourceMessageId, {
+      includeNewerUnconsumed,
     });
-    return messages;
   }
 
   private collectTurnUserTexts(request: RequestRow, context: RequestContext): string[] {
-    return this.collectTurnUserMessages(request, context).map(msg => msg.text);
+    return this.collectTurnAuth(request, context, false).consumedTexts;
+  }
+
+  private assertGenerationProhibitionsCleared(
+    auth: TurnAuthorizationState,
+    spec: ToolPrepareProposal["spec"] | import("../../shared/agent/generated/contracts.js").ProductionSpec,
+    stage: "pre_quote" | "post_quote",
+  ): void {
+    if (auth.factsCorrupt) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户指令授权事实损坏或不可验证，已保守取消准备制作提案。请重新发送清晰指令。",
+      );
+    }
+    if (auth.newerTightenReason === "stop_or_cancel") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户刚刚补充要求停止、取消或暂缓操作，已取消准备制作提案。",
+      );
+    }
+    if (auth.explicitStopOrCancel) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户明确要求停止、取消或暂缓当前操作，已取消准备制作提案。",
+      );
+    }
+    // 1) 单轨排除：仅拦截被明确排除的轨道，绝不扩大拦截其他已授权轨道。
+    if (auth.excludedGenerationTracks.length > 0) {
+      const trackLabels: Record<GenerationExclusionTrack, string> = {
+        video: "视频",
+        image: "图片",
+        speech: "配音",
+        music: "配乐",
+      };
+      const blockedOp = spec.operations.find(
+        op => op.kind !== "render" && auth.excludedGenerationTracks.includes(op.kind),
+      );
+      if (blockedOp && blockedOp.kind !== "render") {
+        throw new AgentToolError(
+          "AUTHORIZATION_REQUIRED",
+          `本轮用户明确排除生成${trackLabels[blockedOp.kind]}，不能提交包含该轨道的制作提案。`,
+        );
+      }
+    }
+    // 2) 全局禁止新生成或仅剪旧片：拦截一切新生成操作（含付费/Flow/新生成音视频）。
+    if (auth.forbidNewGeneration) {
+      const hasGenerationOp = spec.operations.some(op => op.kind !== "render");
+      if (hasGenerationOp) {
+        throw new AgentToolError(
+          "AUTHORIZATION_REQUIRED",
+          "本轮用户明确要求仅剪旧片或禁止追加付费或消耗额外积分重新生成素材，不能提交新的生成制作提案。请优先复用已有原片、作品库/免费素材或本地免费混剪。",
+        );
+      }
+    }
+    // 3) 明确禁止追加付费或消耗积分：保留 0 元免费配音提案放行，仅拦截真实费用或积分消耗。
+    if (auth.forbidPaid) {
+      if (stage === "pre_quote") {
+        if (spec.operations.some(op => op.kind !== "render" && op.model?.providerId === "flow-browser")) {
+          throw new AgentToolError(
+            "AUTHORIZATION_REQUIRED",
+            "本轮用户明确禁止追加付费或消耗额外积分，不能提交新的付费或积分制作提案。请优先复用已有原片、作品库/免费素材或本地免费混剪。",
+          );
+        }
+        return;
+      }
+      const quotedSpec = spec as import("../../shared/agent/generated/contracts.js").ProductionSpec;
+      const hasMoneyCharge = quotedSpec.maxSpend.amountMinor > 0
+        || quotedSpec.operations.some(op => (op.quotePerAttempt.amountMinor ?? 0) > 0);
+      const hasFlowCharge = quotedSpec.operations.some(op =>
+        (op.kind !== "render" && op.model.providerId === "flow-browser")
+        || ("externalQuote" in op && Boolean(op.externalQuote) && (
+          op.externalQuote!.credits === null
+          || op.externalQuote!.credits > 0
+          || op.externalQuote!.maxCredits === null
+          || op.externalQuote!.maxCredits > 0
+        ))
+        || (op.kind === "video" && (op.parameters.hdMaxCredits ?? 0) > 0),
+      );
+      if (hasMoneyCharge || hasFlowCharge) {
+        throw new AgentToolError(
+          "AUTHORIZATION_REQUIRED",
+          "本轮用户明确禁止追加付费或消耗额外积分，不能提交新的付费制作提案。请优先复用已有原片、作品库/免费素材或本地免费混剪。",
+        );
+      }
+    }
   }
 
   private assertRenderWaitCleared(
@@ -1887,42 +1967,58 @@ export class BusinessTools implements PiBusinessTools {
     input: ToolRenderProject,
     probes?: ReadonlyMap<string, RenderFileProbe>,
   ): void {
-    const turnMessages = this.collectTurnUserMessages(request, context);
-    const decision = evaluateTurnRenderWait(turnMessages);
-
-    // 探测后落单前复核：若同请求期间落库了新的等待/只看补充消息，只收紧不放宽（未消费补充绝不用于解锁）。
-    if (probes) {
-      const lastSeq = turnMessages.reduce((max, msg) => (msg.createdSeq < Number.MAX_SAFE_INTEGER ? Math.max(max, msg.createdSeq) : max), 0);
-      if (lastSeq > 0) {
-        const newerRows = this.db.prepare(
-          `SELECT text FROM messages
-           WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user' AND created_seq > ?
-           ORDER BY created_seq ASC, rowid ASC`,
-        ).all(request.id, context.actorId, context.conversationId, lastSeq) as { text: string }[];
-        for (const row of newerRows) {
-          if (isWatchOnlyInstruction(row.text)) {
-            throw new AgentToolError(
-              "AUTHORIZATION_REQUIRED",
-              "本轮用户刚刚补充要求只看、仅诊断或先别修改，已取消本次本地渲染。请先汇报审片结论并等待用户明确授权。",
-            );
-          }
-          const newerWait = classifyRenderWaitIntent(row.text);
-          if (newerWait.kind === "general") {
-            throw new AgentToolError(
-              "AUTHORIZATION_REQUIRED",
-              "本轮用户明确要求先确认方案或暂不出片，不能立即渲染或生成剪辑草稿。请按用户原参数直接在对话中先报切点、保留区间与音画设定，等待用户确认后再渲染；不要擅自改走 suggest 挑选（仅需代为取舍选段时才用 suggest）。",
-            );
-          }
-          if (newerWait.kind === "subtitle_only") {
-            throw new AgentToolError(
-              "AUTHORIZATION_REQUIRED",
-              "本轮用户刚刚补充要求先确认字幕，请先向用户展示最新字幕并等待重新确认后再渲染。",
-            );
-          }
-        }
-      }
+    const auth = this.collectTurnAuth(request, context, true);
+    if (auth.factsCorrupt) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户指令授权事实损坏或不可验证，已保守取消本次本地渲染。请重新发送清晰指令。",
+      );
+    }
+    // 新到未消费补充消息按时序复核，只收紧不放宽（未消费补充绝不用于解锁）。
+    if (auth.newerTightenReason === "watch_only") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户刚刚补充要求只看、仅诊断或先别修改，已取消本次本地渲染。请先汇报审片结论并等待用户明确授权。",
+      );
+    }
+    if (auth.newerTightenReason === "wait_general") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户明确要求先确认方案或暂不出片，不能立即渲染或生成剪辑草稿。请按用户原参数直接在对话中先报切点、保留区间与音画设定，等待用户确认后再渲染；不要擅自改走 suggest 挑选（仅需代为取舍选段时才用 suggest）。",
+      );
+    }
+    if (auth.newerTightenReason === "wait_subtitle") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户刚刚补充要求先确认字幕，请先向用户展示最新字幕并等待重新确认后再渲染。",
+      );
+    }
+    if (auth.newerTightenReason === "stop_or_cancel") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户刚刚补充要求停止、取消或暂缓制作，已取消本次本地渲染。",
+      );
+    }
+    if (auth.explicitStopOrCancel) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户明确要求停止、取消或暂缓当前操作，已取消本次本地渲染。",
+      );
+    }
+    if (auth.newerTightenReason === "raw_clips_only") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户刚刚补充要求只出原片、不做自动剪辑成片，已取消本次本地渲染。",
+      );
+    }
+    if (auth.rawClipsOnly) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        "本轮用户明确要求只出原片、不做自动剪辑成片，已取消本次本地渲染。请仅准备或交付原片后等待后续剪辑指令。",
+      );
     }
 
+    const decision = auth.renderWaitDecision;
     if (decision.kind === "none") return;
     if (decision.kind === "general") {
       throw new AgentToolError(
@@ -1932,8 +2028,8 @@ export class BusinessTools implements PiBusinessTools {
     }
 
     // 本轮发送记录显式绑定了作品时，必须与本次渲染目标作品一致，防止跨作品借用他作的已认可字幕解锁。
-    const mismatchedWork = turnMessages.some(
-      msg => msg.explicitWorkId !== null && msg.explicitWorkId !== input.workId,
+    const mismatchedWork = auth.consumedExplicitWorkIds.some(
+      workId => workId !== null && workId !== input.workId,
     );
     if (mismatchedWork) {
       throw new AgentToolError(
@@ -1966,8 +2062,73 @@ export class BusinessTools implements PiBusinessTools {
     }
   }
 
-  private hasWatchOnlyInstruction(request: RequestRow, context: RequestContext): boolean {
-    return this.collectTurnUserTexts(request, context).some(text => isWatchOnlyInstruction(text));
+  private assertTurnNotExplicitlyStopped(
+    request: RequestRow,
+    context: RequestContext,
+    actionLabel: string,
+    options?: { allowCorruptFactsWithoutStop?: boolean },
+  ): void {
+    const auth = this.collectTurnAuth(request, context, true);
+    if (auth.newerTightenReason === "stop_or_cancel") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮用户刚刚补充要求停止、取消或暂缓制作，已取消${actionLabel}。`,
+      );
+    }
+    if (auth.explicitStopOrCancel) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮用户明确要求停止、取消或暂缓当前操作，不能执行${actionLabel}。`,
+      );
+    }
+    if (auth.factsCorrupt && !options?.allowCorruptFactsWithoutStop) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮用户指令授权事实损坏或不可验证，已保守取消${actionLabel}。请重新发送清晰指令。`,
+      );
+    }
+  }
+
+  private assertTurnAllowsLocalEdit(
+    request: RequestRow,
+    context: RequestContext,
+    watchOnlyMessage: string,
+    actionLabel: string,
+  ): void {
+    const auth = this.collectTurnAuth(request, context, true);
+    if (auth.factsCorrupt) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮用户指令授权事实损坏或不可验证，已保守取消${actionLabel}。请重新发送清晰指令。`,
+      );
+    }
+    if (auth.newerTightenReason === "stop_or_cancel") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮用户刚刚补充要求停止、取消或暂缓制作，已取消${actionLabel}。`,
+      );
+    }
+    if (auth.explicitStopOrCancel) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮用户明确要求停止、取消或暂缓当前操作，不能执行${actionLabel}。`,
+      );
+    }
+    if (auth.watchOnly || auth.newerTightenReason === "watch_only") {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", watchOnlyMessage);
+    }
+    if (auth.newerTightenReason === "raw_clips_only") {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮用户刚刚补充要求只出原片、不做自动剪辑成片，已取消${actionLabel}。`,
+      );
+    }
+    if (auth.rawClipsOnly) {
+      throw new AgentToolError(
+        "AUTHORIZATION_REQUIRED",
+        `本轮用户明确要求只出原片、不做自动剪辑成片，不能执行${actionLabel}。请仅准备或交付原片后等待后续剪辑指令。`,
+      );
+    }
   }
 
   // 仅当本轮因“先不渲染/暂不剪辑”触发 watchOnly、提案为纯 speech 且本轮（含后到未消费用户消息）无只看/禁配音/停止指令时放行提案准备（确认门仍保留）。
@@ -1975,25 +2136,16 @@ export class BusinessTools implements PiBusinessTools {
     request: RequestRow,
     context: RequestContext,
     spec: ToolPrepareProposal["spec"],
+    precomputed?: TurnAuthorizationState,
   ): boolean {
-    const turnMessages = this.collectTurnUserMessages(request, context);
-    const turnTexts = turnMessages.map(msg => msg.text);
-    const lastSeq = turnMessages.reduce((max, msg) => (msg.createdSeq < Number.MAX_SAFE_INTEGER ? Math.max(max, msg.createdSeq) : max), 0);
-    const newerTexts = lastSeq > 0
-      ? (this.db.prepare(
-          `SELECT text FROM messages
-           WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user' AND created_seq > ?
-           ORDER BY created_seq ASC, rowid ASC`,
-        ).all(request.id, context.actorId, context.conversationId, lastSeq) as { text: string }[]).map(row => row.text)
-      : [];
+    const auth = precomputed ?? this.collectTurnAuth(request, context, true);
+    if (auth.factsCorrupt || auth.explicitStopOrCancel || auth.newerTightenReason === "stop_or_cancel") return true;
     // 本轮全部内容均为引文或他人转述（无主动指令）时，不得借引文内容准备制作提案。
-    if (turnTexts.length > 0 && turnTexts.every(isPurelyQuotedOrReportedText)) return true;
-    const hasWatchOnly = turnTexts.some(text => isWatchOnlyInstruction(text))
-      || newerTexts.some(text => isWatchOnlyInstruction(text));
-    if (!hasWatchOnly) return false;
+    if (auth.consumedTexts.length > 0 && auth.consumedTexts.every(isPurelyQuotedOrReportedText)) return true;
+    if (!auth.watchOnly) return false;
     const isPureSpeechProposal = spec.operations.length > 0 && spec.operations.every(op => op.kind === "speech");
     if (isPureSpeechProposal) {
-      return !allowsPureSpeechProposalDespiteRenderDeferral(turnTexts, newerTexts);
+      return !auth.allowPureSpeechProposal;
     }
     const hasOldVideoOrImageInputSource = spec.inputSources.some(src => {
       if (src.kind !== "artifact_revision") return false;
@@ -2017,7 +2169,7 @@ export class BusinessTools implements PiBusinessTools {
         && op.inputs[0]!.kind === "text",
       );
     if (isPureTextNewVideoDraftProposal) {
-      return !allowsPureTextNewVideoProposalDespitePreservedShotNoRedo(turnTexts, newerTexts);
+      return !allowsPureTextNewVideoProposalDespitePreservedShotNoRedo(auth.consumedTexts, auth.newerUnconsumedTexts);
     }
     return true;
   }
@@ -2047,12 +2199,13 @@ export class BusinessTools implements PiBusinessTools {
     }
   }
 
-  // 建议分析和渲染都按实际输入追溯生成请求（含跨会话 library_import 引入的历史 Flow 原片），重开会话后仍只认本轮用户原文。
+  // 建议分析和渲染都按实际输入追溯生成请求（含跨会话 library_import 引入的历史 Flow 原片），重开会话后仍只认本轮已冻结授权事实。
   private requireFlowEditAuthorization(
     request: RequestRow,
     revisionIds: string[],
     blobIds: string[] = [],
     activeContinuation?: ContinuationRow | null,
+    context?: RequestContext,
   ) {
     const sources = this.db.prepare(`SELECT DISTINCT r.* FROM production_runs r
       JOIN production_operations o ON o.run_id = r.id
@@ -2139,8 +2292,16 @@ export class BusinessTools implements PiBusinessTools {
     if (sameTurn) {
       throw new AgentToolError("AUTHORIZATION_REQUIRED", "请先交付本次生成的 Flow 原片，等用户另发消息明确要求剪辑或合并。");
     }
-    if ((originals.length > 0 || crossFlowBlobs.length > 0) && !hasExplicitFlowEditInstruction(request.text)) {
-      throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前已有 Flow 原片，但本轮尚未获得剪辑或合并授权；请等用户另发消息明确说明剪辑、合并或局部修改要求后再执行。");
+    if (originals.length > 0 || crossFlowBlobs.length > 0) {
+      const auth = collectTurnAuthorizationState(this.db, request, context?.actionSourceMessageId ?? request.message_id, {
+        includeNewerUnconsumed: true,
+      });
+      if (auth.factsCorrupt) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "本轮用户指令授权事实损坏或不可验证，已保守拒绝剪辑或合并 Flow 原片。");
+      }
+      if (!auth.explicitFlowEdit) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前已有 Flow 原片，但本轮尚未获得剪辑或合并授权；请等用户另发消息明确说明剪辑、合并或局部修改要求后再执行。");
+      }
     }
     return originals;
   }
@@ -2189,7 +2350,7 @@ export class BusinessTools implements PiBusinessTools {
     };
     const continuationCheck = buildContinuationCheck(input);
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "render_project", continuationCheck);
-    const originals = this.requireFlowEditAuthorization(request, opRevisionIds, opBlobIds, activeContinuation);
+    const originals = this.requireFlowEditAuthorization(request, opRevisionIds, opBlobIds, activeContinuation, context);
     const renderContinueRefs = {
       revisions: [
         ...opRefs.flatMap(ref => ref.kind === "artifact_revision" ? [{ artifactId: ref.artifactId, revisionId: ref.revisionId }] : []),
@@ -2204,13 +2365,13 @@ export class BusinessTools implements PiBusinessTools {
     if (!activeContinuation) {
       this.assertBoundContinueSourceActive(request, context, renderContinueRefs);
     }
-    if (!activeContinuation && this.hasWatchOnlyInstruction(request, context)) {
-      throw new AgentToolError(
-        "AUTHORIZATION_REQUIRED",
-        "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
-      );
-    }
     if (!activeContinuation) {
+      this.assertTurnAllowsLocalEdit(
+        request,
+        context,
+        "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
+        "本次本地渲染",
+      );
       this.assertRenderWaitCleared(request, context, input);
     }
     const probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, input);
@@ -2261,12 +2422,12 @@ export class BusinessTools implements PiBusinessTools {
     } else {
       // 探测期间可能发生字幕改版、新增待审字幕、绑定的继续来源变化或新补充指令，落单前再核实一次防止竞态绕过。
       this.assertBoundContinueSourceActive(current, context, renderContinueRefs);
-      if (this.hasWatchOnlyInstruction(current, context)) {
-        throw new AgentToolError(
-          "AUTHORIZATION_REQUIRED",
-          "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
-        );
-      }
+      this.assertTurnAllowsLocalEdit(
+        current,
+        context,
+        "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
+        "本次本地渲染",
+      );
       this.assertRenderWaitCleared(current, context, project, probes);
     }
     beforeAdmit?.();
@@ -2304,7 +2465,14 @@ export class BusinessTools implements PiBusinessTools {
     context: RequestContext,
     input: InspectShotCandidatesInput,
     signal?: AbortSignal,
-  ): Promise<{ result: ShotSelectionInspectionResult; blocks: ShotToolContentBlock[]; privateEditMedia: boolean }> {
+    sessionContext?: { sessionId?: string | null; liveContextVisualKeys?: ReadonlySet<string> },
+  ): Promise<{
+    result: ShotSelectionInspectionResult;
+    blocks: ShotToolContentBlock[];
+    privateEditMedia: boolean;
+    emittedVisualEvidence: ToolVisualEvidenceTag[];
+    forceRefreshApplied: boolean;
+  }> {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) {
       throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续执行选镜核验。");
@@ -2397,17 +2565,26 @@ export class BusinessTools implements PiBusinessTools {
         flowAuthorizedIds,
         transcribe: this.transcribe,
         deliveredFrameKeys: this.getTurnDeliveredFrames(context),
+        ...(sessionContext?.sessionId !== undefined ? { sessionId: sessionContext.sessionId } : {}),
+        ...(sessionContext?.liveContextVisualKeys ? { liveContextVisualKeys: sessionContext.liveContextVisualKeys } : {}),
         ...(signal ? { signal } : {}),
       },
     );
   }
 
-  /** 将 read_artifact 真实返回给模型的视频关键帧或参考图登记为版本化取帧收据，供选镜与渲染前校验复用。 */
+  /** 读取当前受理消息原文用于识别用户显式重看意图（只读不改授权）。 */
+  readActionSourceMessageText(context: RequestContext): string {
+    const msg = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
+    return msg && msg.conversation_id === context.conversationId && msg.role === "user" ? msg.text : "";
+  }
+
+  /** 将 read_artifact 真实返回（或经当前 Pi 上下文核实复用的）视频关键帧或参考图登记为版本化取帧收据，供选镜与渲染前校验复用。 */
   recordReadArtifactVisualReceipt(
     context: RequestContext,
     revision: ArtifactRevision,
     blocks: readonly ToolContentBlock[],
     rangePlan?: { ranges: TimeRangeMs[]; allowComparisonContext: boolean },
+    reusedFrames?: readonly SampledKeyframeReceiptEntry[],
   ): string | null {
     if (!this.blobs || revision.content.format !== "media") return null;
     const isVideo = revision.content.mimeType.startsWith("video/");
@@ -2454,6 +2631,14 @@ export class BusinessTools implements PiBusinessTools {
         });
       }
     }
+    if (reusedFrames?.length) {
+      for (const reused of reusedFrames) {
+        if (!sampled.some(item => item.timeMs === reused.timeMs)) {
+          sampled.push(reused);
+        }
+      }
+      sampled.sort((a, b) => a.timeMs - b.timeMs);
+    }
     if (sampled.length === 0) return null;
     const receipt = recordVisualReadReceipt(this.db, this.blobs, this.clock(), context, {
       workId,
@@ -2493,7 +2678,13 @@ export class BusinessTools implements PiBusinessTools {
     revision: ArtifactRevision,
     frameTimesMs: readonly number[] | undefined,
     signal?: AbortSignal,
-  ): Promise<{ blocks: ToolContentBlock[]; receiptId: string } | null> {
+    dedup?: { sessionId?: string | null; liveContextVisualKeys?: ReadonlySet<string>; forceVisualRefresh?: boolean },
+  ): Promise<{
+    blocks: ToolContentBlock[];
+    receiptId: string;
+    emittedVisualEvidence: ToolVisualEvidenceTag[];
+    forceRefreshApplied: boolean;
+  } | null> {
     if (!this.blobs || revision.content.format !== "media") return null;
     const cont = assertContinuationToolAllowed(this.db, context.requestId, "read_artifact", {
       artifactId: revision.artifactId,
@@ -2514,9 +2705,15 @@ export class BusinessTools implements PiBusinessTools {
       },
       frameTimesMs,
       signal,
+      dedup,
     );
     if (!presented) return null;
-    return { blocks: presented.blocks, receiptId: presented.receipt.receiptId };
+    return {
+      blocks: presented.blocks,
+      receiptId: presented.receipt.receiptId,
+      emittedVisualEvidence: presented.emittedVisualEvidence,
+      forceRefreshApplied: presented.forceRefreshApplied,
+    };
   }
 
   /**
@@ -2640,11 +2837,12 @@ export class BusinessTools implements PiBusinessTools {
     if (!activeContinuation) {
       this.assertPlanWorkTargetScope(context, input.workId);
       this.assertBoundContinueSourceActive(request, context, planRevisions.length ? { revisions: planRevisions } : undefined);
+      this.assertTurnNotExplicitlyStopped(request, context, "本地混剪规划");
       if (this.collectTurnUserTexts(request, context).some(text => HARD_FORBID_LOCAL_PLAN_RE.test(text))) {
         throw new AgentToolError("AUTHORIZATION_REQUIRED", "本轮用户明确禁止检查或改动该媒体素材，不能执行本地混剪规划。");
       }
     }
-    this.requireFlowEditAuthorization(request, planRevisionIds, planBlobIds, activeContinuation);
+    this.requireFlowEditAuthorization(request, planRevisionIds, planBlobIds, activeContinuation, context);
 
     const scope = { ownerId: context.actorId, conversationId: context.conversationId };
     const { shotSelections, ...plannerInput } = input;
@@ -2707,6 +2905,17 @@ export class BusinessTools implements PiBusinessTools {
     this.assertBoundContinueSourceActive(request, context);
     assertContinuationToolAllowed(this.db, context.requestId, "dub_free", { workId: input.workId ?? null });
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再生成免费配音。");
+    const auth = this.collectTurnAuth(request, context, true);
+    if (
+      auth.factsCorrupt
+      || auth.explicitStopOrCancel
+      || auth.newerTightenReason === "stop_or_cancel"
+      || auth.forbidNewGeneration
+      || auth.excludedGenerationTracks.includes("speech")
+      || (auth.watchOnly && !auth.allowPureSpeechProposal)
+    ) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "本轮用户明确要求只看、停止、仅剪旧片或排除配音生成，不能生成免费配音。");
+    }
     if (this.requireSpeechConfirmation) {
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
@@ -2793,16 +3002,21 @@ export class BusinessTools implements PiBusinessTools {
   }
 
   async createSubtitles(context: RequestContext, input: ToolCreateSubtitles, signal?: AbortSignal): Promise<SubtitleReceipt> {
-    const check = () => {
-      const running = this.requireRunningRequest(context);
-      if (running.delivery_closed) throw new AgentError("DELIVERY_CLOSED", "这次请求已完成交付。");
-      this.assertBoundContinueSourceActive(running, context, { revisions: [input.source] });
-    };
-    check();
     const cont = assertContinuationToolAllowed(this.db, context.requestId, "create_subtitles", {
       workId: input.workId,
       subtitleSource: input.source,
     });
+    const check = () => {
+      const running = this.requireRunningRequest(context);
+      if (running.delivery_closed) throw new AgentError("DELIVERY_CLOSED", "这次请求已完成交付。");
+      this.assertBoundContinueSourceActive(running, context, { revisions: [input.source] });
+      if (!cont) {
+        // 普通本地字幕草稿在事实损坏/旧记录时仍按原流程创建（快捷收尾、渲染、外发、付费与续剪由各自门禁保守拦截），
+        // 但明确停手（含同轮另有坏事实）必须拦截。
+        this.assertTurnNotExplicitlyStopped(running, context, "生成字幕", { allowCorruptFactsWithoutStop: true });
+      }
+    };
+    check();
     if (!this.blobs) throw new AgentError("CAPABILITY_UNAVAILABLE", "字幕素材存储未装配。");
     const work = requireWork(this.db, context.actorId, context.conversationId, input.workId);
     const subtitleReference = cont ? undefined : resolveTrustedSubtitleReference(this.db, context);
@@ -3291,8 +3505,25 @@ async function resizedImageBlocks(bytes: Buffer, mimeType: string, video?: { wid
   ];
 }
 
+interface PresentMediaDedupContext {
+  context: RequestContext;
+  artifactId: string;
+  revisionId: string;
+  sessionId: string | null;
+  authScope: string;
+  liveContextVisualKeys: ReadonlySet<string> | null;
+  forceRefresh: boolean;
+}
+
+interface PresentMediaResult {
+  blocks: ToolContentBlock[];
+  emittedVisualEvidence: ToolVisualEvidenceTag[];
+  reusedFrames: SampledKeyframeReceiptEntry[];
+}
+
 // read_artifact 的媒体呈现：图片返回真实图像块；仅本轮用户明确要求查看时读取视频帧或字幕，粗剪请直接用 edit_video。视频按 frameTimesMs 抽帧并带时间标注，
 // 未给时间点时若本轮授权了明确区间则自动在区间内选最多 8 个代表帧（优先覆盖不同镜头，明确对照上下文时附受限相邻对照帧），否则退回头/中/尾三个代表帧；
+// 同请求内若同版本、同授权、同时间、同分辨率（standard_1280）画面真实仍在当前 Pi 上下文中且非主动重看，跳过重复解码与重传；
 // 音频返回 null 由调用方回退事实文本——没有独立听音能力，不假装听过。
 async function presentMedia(
   blobs: import("./production-blobs.js").ProductionBlobs,
@@ -3301,12 +3532,65 @@ async function presentMedia(
   frameTimesMs: readonly number[] | undefined,
   signal?: AbortSignal,
   rangePlan?: { ranges: TimeRangeMs[]; allowComparisonContext: boolean },
-): Promise<ToolContentBlock[] | null> {
+  dedup?: PresentMediaDedupContext,
+): Promise<PresentMediaResult | null> {
   const blob = blobs.get(ownerId, content.blobId);
   const file = blobs.filePath(blob.digest);
+  const emittedVisualEvidence: ToolVisualEvidenceTag[] = [];
+  const reusedFrames: SampledKeyframeReceiptEntry[] = [];
+  const evidenceKeyFor = (timeMs: number): string | null => {
+    if (!dedup) return null;
+    return hashVisualEvidenceKey({
+      actorId: dedup.context.actorId,
+      conversationId: dedup.context.conversationId,
+      requestId: dedup.context.requestId,
+      executionEpoch: dedup.context.executionEpoch,
+      sessionId: dedup.sessionId,
+      actionSourceMessageId: dedup.context.actionSourceMessageId,
+      authScope: dedup.authScope,
+      artifactId: dedup.artifactId,
+      revisionId: dedup.revisionId,
+      blobId: blob.id,
+      blobDigest: blob.digest,
+      baselineFingerprint: null,
+      timeMs,
+      resolutionTier: "standard_1280",
+      cropKey: "full",
+    });
+  };
+  const canDedup = (key: string | null): boolean =>
+    Boolean(key && dedup && !dedup.forceRefresh && dedup.liveContextVisualKeys?.has(key));
+  const trackEmitted = (blocks: readonly ToolContentBlock[], key: string | null): void => {
+    if (!key) return;
+    for (const block of blocks) {
+      if (block.type === "image") {
+        emittedVisualEvidence.push({ k: key, d: visualImageBlockDigest(block) });
+      }
+    }
+  };
+
   if (content.mimeType.startsWith("image/")) {
+    const key = evidenceKeyFor(0);
+    if (canDedup(key)) {
+      reusedFrames.push({
+        timeMs: 0,
+        role: "reference",
+        reason: "read_artifact 复用当前上下文图片",
+        frameDigest: blob.digest.slice(0, 16),
+        width: 0,
+        height: 0,
+        bytes: 0,
+      });
+      return {
+        blocks: [{ type: "text", text: `图片（rev=${dedup!.revisionId} digest=${blob.digest.slice(0, 12)}）已在本请求当前上下文展示（同版本同分辨率），直接复用。` }],
+        emittedVisualEvidence,
+        reusedFrames,
+      };
+    }
     const { bytes, mimeType } = await readModelImage(file, content.mimeType, blob.size_bytes, signal);
-    return resizedImageBlocks(bytes, mimeType);
+    const blocks = await resizedImageBlocks(bytes, mimeType);
+    trackEmitted(blocks, key);
+    return { blocks, emittedVisualEvidence, reusedFrames };
   }
   if (content.mimeType === "video/mp4" || content.mimeType === "video/webm" || content.mimeType === "video/quicktime") {
     const explicit = frameTimesMs?.length ? frameTimesMs : undefined;
@@ -3319,6 +3603,27 @@ async function presentMedia(
     const clampToLastFrame = (time: number) =>
       lastFrameMs !== null && time < facts.videoDurationMs ? Math.min(time, lastFrameMs) : time;
 
+    const extractMissingFrames = async (times: readonly number[]): Promise<{
+      keys: Array<string | null>;
+      frameByIndex: Map<number, Buffer>;
+    }> => {
+      const keys = times.map(t => evidenceKeyFor(t));
+      const missingIndices: number[] = [];
+      const missingTimes: number[] = [];
+      for (let i = 0; i < times.length; i++) {
+        if (!canDedup(keys[i]!)) {
+          missingIndices.push(i);
+          missingTimes.push(times[i]!);
+        }
+      }
+      const extracted = missingTimes.length > 0 ? await extractVideoFrames(file, missingTimes, signal) : [];
+      const frameByIndex = new Map<number, Buffer>();
+      for (let i = 0; i < missingIndices.length; i++) {
+        frameByIndex.set(missingIndices[i]!, extracted[i]!);
+      }
+      return { keys, frameByIndex };
+    };
+
     if (!explicit && rangePlan && rangePlan.ranges.length > 0) {
       const planned = await planRangeRepresentativeFrames(file, facts, rangePlan.ranges, {
         maxFrames: 8,
@@ -3326,37 +3631,69 @@ async function presentMedia(
         ...(signal ? { signal } : {}),
       });
       const times = planned.frames.map(frame => clampToLastFrame(frame.timeMs));
-      const frames = await extractVideoFrames(file, times, signal);
+      const { keys, frameByIndex } = await extractMissingFrames(times);
       const rangeSummary = planned.clampedRanges
         .map(r => `${(r.startMs / 1000).toFixed(1)}–${(r.endMs / 1000).toFixed(1)}s`)
         .join("、");
       const comparisonCount = planned.frames.filter(f => f.role === "comparison_context").length;
       const blocks: ToolContentBlock[] = [{
         type: "text",
-        text: `已看范围：授权区间 ${rangeSummary} 自动抽取 ${frames.length} 个代表帧（区间内覆盖 ${planned.detectedShotCount} 个镜头${comparisonCount > 0 ? `，含 ${comparisonCount} 帧受限相邻对照上下文` : ""}；总时长 ${duration}ms）。`,
+        text: `已看范围：授权区间 ${rangeSummary} 自动抽取 ${times.length} 个代表帧（区间内覆盖 ${planned.detectedShotCount} 个镜头${comparisonCount > 0 ? `，含 ${comparisonCount} 帧受限相邻对照上下文` : ""}；总时长 ${duration}ms）。`,
       }];
-      for (const [index, frame] of frames.entries()) {
+      for (let index = 0; index < times.length; index++) {
         const meta = planned.frames[index]!;
         const tag = meta.role === "comparison_context" ? "（对照上下文帧）" : "（区间代表帧）";
+        const frame = frameByIndex.get(index);
+        if (!frame) {
+          reusedFrames.push({
+            timeMs: times[index]!,
+            role: "read_artifact",
+            reason: "read_artifact 复用当前上下文帧",
+            frameDigest: createHash("sha256").update(`${blob.digest}:${times[index]}`).digest("hex").slice(0, 16),
+            width: 0,
+            height: 0,
+            bytes: 0,
+          });
+          blocks.push({ type: "text", text: `t=${times[index]}ms${tag}（已在本请求当前上下文展示同版本同分辨率画面，直接复用）` });
+          continue;
+        }
         blocks.push({ type: "text", text: `t=${times[index]}ms${tag}` });
-        blocks.push(...await resizedImageBlocks(frame, "image/png", facts));
+        const imgBlocks = await resizedImageBlocks(frame, "image/png", facts);
+        trackEmitted(imgBlocks, keys[index]!);
+        blocks.push(...imgBlocks);
       }
-      return blocks;
+      return { blocks, emittedVisualEvidence, reusedFrames };
     }
 
     const times = (explicit ?? [Math.round(facts.videoDurationMs * 0.1), Math.round(facts.videoDurationMs * 0.5),
       lastFrameMs ?? Math.round(facts.videoDurationMs * 0.9)])
       // 末帧展示期间仍应看到末帧；超出画面时长的请求不截断，继续按实际抽帧失败返回。
       .map(clampToLastFrame);
-    const frames = await extractVideoFrames(file, times, signal);
+    const { keys, frameByIndex } = await extractMissingFrames(times);
     const blocks: ToolContentBlock[] = explicit ? [] : [{
       type: "text", text: `已看范围：头/中/尾 3 个代表帧（总时长 ${duration}ms）；要核对具体画面时用 frameTimesMs 指定毫秒时间点。`,
     }];
-    for (const [index, frame] of frames.entries()) {
+    for (let index = 0; index < times.length; index++) {
+      const frame = frameByIndex.get(index);
+      if (!frame) {
+        reusedFrames.push({
+          timeMs: times[index]!,
+          role: "read_artifact",
+          reason: "read_artifact 复用当前上下文帧",
+          frameDigest: createHash("sha256").update(`${blob.digest}:${times[index]}`).digest("hex").slice(0, 16),
+          width: 0,
+          height: 0,
+          bytes: 0,
+        });
+        blocks.push({ type: "text", text: `t=${times[index]}ms${explicit ? "" : "（代表帧）"}（已在本请求当前上下文展示同版本同分辨率画面，直接复用）` });
+        continue;
+      }
       blocks.push({ type: "text", text: `t=${times[index]}ms${explicit ? "" : "（代表帧）"}` });
-      blocks.push(...await resizedImageBlocks(frame, "image/png", facts));
+      const imgBlocks = await resizedImageBlocks(frame, "image/png", facts);
+      trackEmitted(imgBlocks, keys[index]!);
+      blocks.push(...imgBlocks);
     }
-    return blocks;
+    return { blocks, emittedVisualEvidence, reusedFrames };
   }
   return null;
 }
@@ -3451,12 +3788,29 @@ export function buildAgentTools(
   const stringEnum = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: [...values] });
   const nullableStringEnum = <T extends string>(values: readonly T[]) => Type.Unsafe<T | null>({ anyOf: [{ type: "string", enum: [...values] }, { type: "null" }] });
 
+  const resolveLivePiSessionVisuals = (extCtx?: ExtensionToolContext): {
+    sessionId: string | null;
+    liveContextVisualKeys: Set<string> | null;
+  } => {
+    const sm = extCtx?.sessionManager;
+    if (!sm) return { sessionId: null, liveContextVisualKeys: null };
+    try {
+      const projection = sm.buildSessionProjection();
+      return {
+        sessionId: sm.getSessionId(),
+        liveContextVisualKeys: collectLiveContextVisualKeys(projection.messages),
+      };
+    } catch {
+      return { sessionId: sm.getSessionId(), liveContextVisualKeys: null };
+    }
+  };
+
   const readArtifact: ToolDefinition = {
     name: "read_artifact",
     label: "读取产物修订",
-    description: "读取当前会话指定修订：文本/工程直读，图片返原图，视频按本轮授权范围或 frameTimesMs（≤8帧）抽帧，音频只返事实。改前先读基准；严守本轮绑定作品/目标与外发授权。",
+    description: "读取当前会话指定修订：文本/工程直读，图片返原图，视频按本轮授权范围或 frameTimesMs（≤8帧）抽高清/标准帧（自动登记取帧收据；同请求当前上下文已有同版本同授权同时间同分辨率画面时自动去重复用，高清补采与主动重看始终重发），音频只返事实。改前先读基准；严守本轮绑定作品/目标与外发授权。",
     parameters: schemaOf("ToolReadArtifact"),
-    async execute(toolCallId, args, signal) {
+    async execute(toolCallId, args, signal, _onUpdate, extCtx) {
       const context = requireContext(holder, toolCallId);
       const input = args as ToolReadArtifact;
       const isContinuation = Boolean(holder.current?.continuation);
@@ -3478,9 +3832,13 @@ export function buildAgentTools(
       }
       const revision = await tools.readArtifact(context, input);
       const content = revision.content;
+      const livePi = resolveLivePiSessionVisuals(extCtx);
       // 普通授权续剪回合：仅当源用户消息明确授权看画且修订在允许清单内时返回去重低清关键帧与实测收据；否则仅返回结构化元数据。
       if (isContinuation && !isDeliveryQc && media && content.format === "media" && tools instanceof BusinessTools) {
-        const contMedia = await tools.presentContinuationArtifactMedia(context, revision, input.frameTimesMs, signal);
+        const contMedia = await tools.presentContinuationArtifactMedia(context, revision, input.frameTimesMs, signal, {
+          sessionId: livePi.sessionId,
+          ...(livePi.liveContextVisualKeys ? { liveContextVisualKeys: livePi.liveContextVisualKeys } : {}),
+        });
         if (contMedia) {
           return {
             content: contMedia.blocks,
@@ -3489,6 +3847,8 @@ export function buildAgentTools(
               artifactId: revision.artifactId,
               revisionId: revision.revisionId,
               receiptId: contMedia.receiptId,
+              ...(contMedia.emittedVisualEvidence.length ? { visualEvidence: contMedia.emittedVisualEvidence } : {}),
+              ...(contMedia.forceRefreshApplied ? { visualForceRefresh: true } : {}),
             },
           };
         }
@@ -3496,24 +3856,44 @@ export function buildAgentTools(
       const rangePlan = !isContinuation && content.format === "media" && content.mimeType.startsWith("video/") && !input.frameTimesMs?.length && tools instanceof BusinessTools
         ? tools.resolveVideoRangePlan(context, input.artifactId, input.revisionId)
         : undefined;
+      const isLibraryImport = tools instanceof BusinessTools && tools.isLibraryImportRevision(revision.revisionId);
+      const forceReinspect = tools instanceof BusinessTools
+        ? isExplicitVisualReinspectText(tools.readActionSourceMessageText(context))
+        : false;
+      const readAuthScope = JSON.stringify([
+        "read_artifact:normal",
+        isLibraryImport ? "lib" : "work",
+        input.frameTimesMs?.length ? "explicit" : rangePlan ? "range" : "default",
+        rangePlan ?? null,
+      ]);
       const mediaPresentation = !isContinuation && media && content.format === "media"
-        ? await presentMedia(media.blobs, context.actorId, content, input.frameTimesMs, signal, rangePlan)
+        ? await presentMedia(media.blobs, context.actorId, content, input.frameTimesMs, signal, rangePlan, {
+            context,
+            artifactId: revision.artifactId,
+            revisionId: revision.revisionId,
+            sessionId: livePi.sessionId,
+            authScope: readAuthScope,
+            liveContextVisualKeys: livePi.liveContextVisualKeys,
+            forceRefresh: forceReinspect,
+          })
         : null;
       if (mediaPresentation) {
         const isPrivateMedia = content.format === "media" && (
           content.mimeType.startsWith("video/")
-          || (content.mimeType.startsWith("image/") && tools instanceof BusinessTools && tools.isLibraryImportRevision(revision.revisionId))
+          || (content.mimeType.startsWith("image/") && isLibraryImport)
         );
         const receiptId = tools instanceof BusinessTools
-          ? tools.recordReadArtifactVisualReceipt(context, revision, mediaPresentation, rangePlan)
+          ? tools.recordReadArtifactVisualReceipt(context, revision, mediaPresentation.blocks, rangePlan, mediaPresentation.reusedFrames)
           : null;
         return {
-          content: mediaPresentation,
+          content: mediaPresentation.blocks,
           details: {
             privateEditMedia: isPrivateMedia,
             artifactId: revision.artifactId,
             revisionId: revision.revisionId,
             ...(receiptId ? { receiptId } : {}),
+            ...(mediaPresentation.emittedVisualEvidence.length ? { visualEvidence: mediaPresentation.emittedVisualEvidence } : {}),
+            ...(forceReinspect ? { visualForceRefresh: true } : {}),
           },
         };
       }
@@ -3590,7 +3970,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。Flow 原片须另获剪辑指令或 activeContinuation；等确认时禁调；普通合并用 draft 勿覆原片；多段加配音直走 mixed_concat，工具列表含 plan_mixed_cut 时对含口播/同源多段/空镜/字幕的方案先调 plan_mixed_cut 测算入点、timeAnchors、授权 B-roll 遮剪与字幕绑定（自动续剪阶段直接调本工具走服务端受控内部优化），全片配音字幕一律走 subtitles 轨（勿用多条底部 text_patch 手填字幕）；有清晰参考修人物/工牌/局部物件时善用 image_patch(sourceCrop+trackRegion:true)。",
+    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。Flow 原片须另获剪辑指令或 activeContinuation；等确认/先看方案时禁调；普通合并用 draft 勿覆原片；普通授权混剪可见真实画面后可直接调用本工具走 mixed_concat（服务端自动复核选镜收据并完成受控入点/timeAnchors/静音空镜有效窗/短尾/配乐/已认可字幕优化，与自动续剪一致，无需机械抄收据或先搬 plan_mixed_cut）；仅当用户要先看方案、需显式 cutawayInputs 遮剪同源跳剪或渲染前需只读测算替代方案时先调 plan_mixed_cut；全片配音字幕一律走 subtitles 轨（勿用多条底部 text_patch 手填字幕）；有清晰参考修人物/工牌/局部物件时善用 image_patch(sourceCrop+trackRegion:true)。",
     parameters: schemaOf("ToolRenderProject"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -3999,7 +4379,7 @@ export function buildAgentTools(
   const updateWorkMemory: ToolDefinition = {
     name: "update_work_memory",
     label: "更新作品创作记忆",
-    description: "按 workId 维护创作约束/衣着/对白/镜头来源与小样状态（默认 merge，禁跨作品）。",
+    description: "按 workId 维护创作约束/衣着/对白/镜头来源与小样状态，以及需跨轮留痕的真实淘汰/补镜缺口/改判/锁点（shotDecisions，默认 merge，禁跨作品）；普通授权直剪服务端已自动记录取帧收据，无需为抄收据机械调用。",
     parameters: compactSchemaDefs(Type.Object({
       workId: Type.String({ minLength: 1, maxLength: 64 }),
       mode: Type.Optional(stringEnum(["merge", "replace"])),
@@ -4135,7 +4515,7 @@ export function buildAgentTools(
     ? {
       name: "plan_mixed_cut",
       label: "规划混剪口型与节奏",
-      description: "在 render_project(mixed_concat) 前只读测算本机源音与配音词界/包络：自动计算有证据的口播入点、timeAnchors 与起播留白，检测并仅用你显式选定的语义授权空镜（cutawayInputs）修复同源同机位硬跳剪，防不足 1 秒无意义尾镜（自动保护图片片尾/有声尾镜/锁定切点），核对已认可字幕轨与成片偏移（不改已校对轨、不裁配音、不造片、不外发帧或未授权转写、不声称音素同步）；缺证据时返回可执行替代方案，推荐结果送 render_project 时不重复修剪。",
+      description: "只读测算本机源音与配音词界/包络、同源同机位硬跳剪（仅用你显式选定的语义授权空镜 cutawayInputs 遮剪）、不足 1 秒无意义尾镜防护、静音空镜有效窗与已认可字幕轨偏移（不改已校对轨、不裁配音、不造片、不外发帧或未授权转写、不声称音素同步）。普通授权混剪可见真实画面后可直接调 render_project 由服务端自动精修，无需机械搬时间线；仅在用户要先看方案/建议、需显式 cutawayInputs 遮剪同源跳剪或渲染前需只读核查替代方案时调用，推荐结果送 render_project 时不重复修剪。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         inputs: Type.Array(
@@ -4276,7 +4656,7 @@ export function buildAgentTools(
     ? {
       name: "inspect_shot_candidates",
       label: "导演选镜实测取帧",
-      description: "按本作品已授权参考图、现行脚本/旧稿与候选素材实测去重低清关键帧（疑点加密）、对白匹配与跨镜连续性，颁发服务端取帧收据；缺省自动分批遍历本作品就绪候选并返回 candidatePagination（总数/已覆盖/剩余/nextOffset），有剩余时按 nextOffset 传 candidateOffset/candidateLimit 续取且不重发已看图片；绝不凭文件名或自称，无合格片引导原提案门 prepare_production 补缺或披露无法核验项。",
+      description: "按本作品已授权参考图、现行脚本/旧稿与候选素材实测去重低清关键帧（疑点加密）、对白匹配与跨镜连续性，服务端自动落库取帧收据；普通授权混剪看清画面后可直接调 render_project，无需机械抄收据（仅真实淘汰/补镜/改判/锁点时调 update_work_memory，严禁把看过冒充选好）。缺省自动分批遍历就绪候选并返回 candidatePagination，同请求当前上下文已有同版本同授权同时间低清帧时自动去重不重发（传 forceRefresh:true 可主动重看）；绝不凭文件名或自称，无合格片引导 prepare_production 补缺或披露无法核验项。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         candidates: Type.Optional(Type.Array(shotSelectionInputRefSchema(), { minItems: 1, maxItems: 12 })),
@@ -4300,12 +4680,17 @@ export function buildAgentTools(
         maxFramesPerCandidate: Type.Optional(Type.Integer({ minimum: 1, maximum: 8 })),
         forceRefresh: Type.Optional(Type.Boolean()),
       }, { additionalProperties: false }), false),
-      async execute(toolCallId, args, signal) {
+      async execute(toolCallId, args, signal, _onUpdate, extCtx) {
         const context = requireContext(holder, toolCallId);
-        const { result, blocks, privateEditMedia } = await tools.inspectShotCandidates(
+        const livePi = resolveLivePiSessionVisuals(extCtx);
+        const { result, blocks, privateEditMedia, emittedVisualEvidence, forceRefreshApplied } = await tools.inspectShotCandidates(
           context,
           args as InspectShotCandidatesInput,
           signal,
+          {
+            sessionId: livePi.sessionId,
+            ...(livePi.liveContextVisualKeys ? { liveContextVisualKeys: livePi.liveContextVisualKeys } : {}),
+          },
         );
         return {
           content: blocks,
@@ -4319,6 +4704,8 @@ export function buildAgentTools(
             visualAuthorized: result.visualAuthorized,
             transcriptAuthorized: result.transcriptAuthorized,
             receiptIds: result.candidates.map(c => c.receiptId),
+            ...(emittedVisualEvidence.length ? { visualEvidence: emittedVisualEvidence } : {}),
+            ...(forceRefreshApplied ? { visualForceRefresh: true } : {}),
           },
         };
       },

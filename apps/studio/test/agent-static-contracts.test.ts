@@ -161,10 +161,23 @@ test("UIUX-03 FrameSettings 免费服务图标换用 PlugZap，不再复用文�
 });
 
 test("UIUX-10 预算读取依赖是财务摘要键，不再是 runs 数组引用", () => {
-  // view.runs 每轮快照都是新引用，进依赖会让挂载后的每轮快照都重读预算。
-  assert.ok(workbenchSource.includes("runsFinanceKey"));
-  assert.ok(workbenchSource.includes("runsFinanceKey, budgetAttempt, page]"), "依赖数组应使用 runsFinanceKey");
-  assert.ok(!workbenchSource.includes("view.runs, budgetAttempt"), "依赖数组不应直接引用 view.runs");
+  // 预算读取已归属 useProposalController，经 AgentWorkbench 装配；
+  // runs 每轮快照都是新引用，进依赖会让挂载后的每轮快照都重读预算。
+  const proposalControllerSource = read("../src/client/agent/useProposalController.ts");
+  assert.ok(workbenchSource.includes('from "./useProposalController.js"'), "AgentWorkbench 应引入 useProposalController");
+  assert.ok(workbenchSource.includes("useProposalController("), "AgentWorkbench 应装配 useProposalController");
+  assert.ok(!workbenchSource.includes("readBudgetSummary("), "AgentWorkbench 不应保留重复的预算读取路径");
+  assert.ok(!workbenchSource.includes("view.runs, budgetAttempt"), "AgentWorkbench 不应直接将 view.runs 放入预算依赖");
+  assert.ok(proposalControllerSource.includes("readBudgetSummary("), "useProposalController 应实际拥有预算读取");
+  assert.ok(proposalControllerSource.includes("runsFinanceKey"), "useProposalController 应构造 runsFinanceKey 财务摘要键");
+  assert.ok(
+    proposalControllerSource.includes("runsFinanceKey, budgetAttempt, page]"),
+    "预算读取依赖数组应使用 runsFinanceKey",
+  );
+  assert.ok(
+    !proposalControllerSource.includes("runs, budgetAttempt") && !proposalControllerSource.includes("view.runs, budgetAttempt"),
+    "预算读取依赖数组不应直接引用 runs 数组",
+  );
 });
 
 test("UIUX-12 归档导出是纯 TS 流式实现：无子进程，crc32 在进程内计算", () => {

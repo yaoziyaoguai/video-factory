@@ -31,7 +31,7 @@ import { AgentToolError } from "../errors.js";
 import { parseFinishingQcReceipt, type FinishingQcReceipt } from "../finishing-qc.js";
 import { attemptOutput, attemptsFor, operationsFor, snapshotFor, type RunRow } from "../production-store.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "../util.js";
-import { readInstructionFacts, type InstructionFacts } from "../instruction-facts.js";
+import { effectiveRequestedDurationSeconds, readInstructionFacts, type InstructionFacts } from "../instruction-facts.js";
 import { resolveRealUserLipAuthorization } from "../lip-contract.js";
 import {
   evaluateDeliveryQcFrameVerification,
@@ -131,7 +131,10 @@ export interface ContinuationDeliveryQcState {
 
 export interface ContinuationDelegationPayload {
   originalText: string;
+  /** v1 兼容单次目标时长（<=120 或 null）。 */
   targetDurationSeconds: number | null;
+  /** 真实明确目标总长（秒，支持 >120s 如 121/180；旧记录缺省时回退 targetDurationSeconds）。 */
+  requestedDurationSeconds?: number | null;
   requiresSubtitles?: boolean;
   proposalTitle: string;
   proposalPurpose: ProductionSpec["purpose"];
@@ -595,6 +598,8 @@ export function armProposalContinuation(
     priceDisclosure: string;
     spec: ProductionSpec;
     replacesProposalId?: string | null;
+    /** 聚合回合授权结果（含后到未消费收紧）：为 false 时仅清理被替换提案的旧续剪，绝不再为新提案挂载自动续剪。 */
+    allowArm?: boolean;
   },
 ): { armed: boolean; updatedDisclosure?: string; continuationId?: string } {
   if (params.replacesProposalId) {
@@ -604,6 +609,7 @@ export function armProposalContinuation(
       WHERE proposal_id = ? AND state = 'armed_on_proposal'
     `).run(now, params.replacesProposalId);
   }
+  if (params.allowArm === false) return { armed: false };
   if (params.proposalState !== "ready" || !params.spec.workId) return { armed: false };
   const finalOp = params.spec.operations.find(
     op => op.operationId === params.spec.finalOutput.operationId && op.outputSlot === params.spec.finalOutput.outputSlot,
@@ -644,6 +650,7 @@ export function armProposalContinuation(
   const payload: ContinuationDelegationPayload = {
     originalText: preservedOriginalText,
     targetDurationSeconds: sourceFacts.targetDurationSeconds,
+    requestedDurationSeconds: effectiveRequestedDurationSeconds(sourceFacts),
     requiresSubtitles: sourceFacts.requiresSubtitles,
     proposalTitle: params.spec.title,
     proposalPurpose: params.spec.purpose,
@@ -1551,12 +1558,21 @@ export function enqueueContinuationOnRunTerminal(
       : speechSubtitleHandoff?.kind === "existing_unapproved_draft"
         ? `“${run.title}”配音与同步字幕草稿已就绪，请核对并认可后继续完成成片。`
         : `“${run.title}”原片已取回，正在自动本地剪成成片（不再重新生成素材，本地剪辑免费，对话模型调用按正常计费）。`;
-  // 直接读真实原消息全文，确保尾部强约束不被截断。
+  // 直接读真实原消息全文，确保尾部强约束不被截断；长目标显式传递真实总长并如实披露单次本地渲染 120s 硬边界。
   const originalRequestText = sourceMessage.text;
+  const requestedDurationSeconds = effectiveRequestedDurationSeconds(source.facts);
+  const durationGuidanceLines = requestedDurationSeconds === null
+    ? []
+    : requestedDurationSeconds > 120
+      ? [
+          `原委托明确目标总长：${requestedDurationSeconds} 秒（注意：单次本地渲染硬上限为 120 秒，单次 render_project 不能超过 120 秒，严禁虚称单次渲染可产出超 120 秒成片；请如实披露单次 120 秒硬边界，按分段产出或待用户确认缩短至 ≤120 秒后再渲染）。`,
+        ]
+      : [`原委托明确目标总长：${requestedDurationSeconds} 秒。`];
   const promptText = isPartialFailureRecovery
     ? [
         `[frame-system-continuation] 批次运行部分失败/拒单后的受控恢复接续（非用户新发言，不代表新的付费、隐私或内容认可）。`,
         `绑定作品 workId=${cont.work_id}，触发运行 runId=${run.id}（state=failed，已保留 ${recoveryFacts.succeededCount} 项成功产出，${recoveryFacts.failedCount} 项失败，${recoveryFacts.unsubmittedCount} 项未提交），原提案 proposalId=${cont.proposal_id}，原委托消息 sourceMessageId=${cont.source_message_id}。`,
+        ...durationGuidanceLines,
         `原委托全文：${originalRequestText}`,
         `请先调用 read_run(runId="${run.id}") 核对 continuity.preservedOutputs、continuity.replaceableGaps（含失败/未提交原因与 sameWorkAlternatives）和本次允许清单 allowedAssets：`,
         `1) 严禁悄悄重发付费生成、严禁调 prepare_production/换源/跨作品，严禁用黑屏或空白画面填补缺口。`,
@@ -1566,6 +1582,7 @@ export function enqueueContinuationOnRunTerminal(
     : [
         `[frame-system-continuation] 原片获授权完成后由系统发起的受控续剪（非用户新发言，不代表新的付费、隐私或内容认可）。`,
         `绑定作品 workId=${cont.work_id}，触发运行 runId=${run.id}，原提案 proposalId=${cont.proposal_id}，原委托消息 sourceMessageId=${cont.source_message_id}。`,
+        ...durationGuidanceLines,
         `原委托全文：${originalRequestText}`,
         `请先调用 read_run(runId="${run.id}")（必要时配合 read_proposal / read_work）核对已产出的真实媒体、准确时长与 continuity.qualityWarnings，仅使用本次运行产出与本委托冻结的合法素材，调用免费本地 render_project 或 edit_video(action="direct") 完成混剪并简短交付。`,
         ...(recoveryFacts.qcWarningCount > 0
@@ -1815,7 +1832,11 @@ export function getContinuationForRequest(db: AgentDatabase, requestId: string):
 }
 
 export function toActiveContinuationContext(row: ContinuationRow): ActiveContinuationContext {
-  const delegation = JSON.parse(row.delegation_json) as ContinuationDelegationPayload;
+  const rawDelegation = JSON.parse(row.delegation_json) as ContinuationDelegationPayload;
+  const delegation: ContinuationDelegationPayload = {
+    ...rawDelegation,
+    requestedDurationSeconds: rawDelegation.requestedDurationSeconds ?? rawDelegation.targetDurationSeconds ?? null,
+  };
   return {
     continuationId: row.id,
     workId: row.work_id,
@@ -2086,6 +2107,7 @@ export function listActiveContinuationsForConversation(db: AgentDatabase, ownerI
   runId: string | null;
   state: ContinuationState;
   targetDurationSeconds: number | null;
+  requestedDurationSeconds: number | null;
 }[] {
   if (!hasContinuationTable(db)) return [];
   const rows = stmt(db, `
@@ -2096,14 +2118,19 @@ export function listActiveContinuationsForConversation(db: AgentDatabase, ownerI
     ORDER BY created_at DESC
     LIMIT 10
   `).all(ownerId, conversationId) as Pick<ContinuationRow, "id" | "work_id" | "proposal_id" | "run_id" | "state" | "delegation_json">[];
-  return rows.map(row => ({
-    id: row.id,
-    workId: row.work_id,
-    proposalId: row.proposal_id,
-    runId: row.run_id,
-    state: row.state,
-    targetDurationSeconds: (JSON.parse(row.delegation_json) as ContinuationDelegationPayload).targetDurationSeconds,
-  }));
+  return rows.map(row => {
+    const delegation = JSON.parse(row.delegation_json) as ContinuationDelegationPayload;
+    const targetDurationSeconds = delegation.targetDurationSeconds ?? null;
+    return {
+      id: row.id,
+      workId: row.work_id,
+      proposalId: row.proposal_id,
+      runId: row.run_id,
+      state: row.state,
+      targetDurationSeconds,
+      requestedDurationSeconds: delegation.requestedDurationSeconds ?? targetDurationSeconds,
+    };
+  });
 }
 
 /**
@@ -3030,6 +3057,7 @@ export function findDeliveryQcContinuationForRun(
   const payload: ContinuationDelegationPayload = {
     originalText: source.sourceMessage.text.slice(0, 8000),
     targetDurationSeconds: source.facts.targetDurationSeconds,
+    requestedDurationSeconds: effectiveRequestedDurationSeconds(source.facts),
     requiresSubtitles: source.facts.requiresSubtitles,
     proposalTitle: rootRun.title,
     proposalPurpose: "draft",

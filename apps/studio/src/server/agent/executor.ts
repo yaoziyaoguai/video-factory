@@ -12,10 +12,10 @@ import type {
 } from "../../shared/agent/generated/contracts.js";
 import {
   claimNextRequest, emptyReferences, finalizeRequestMessages, getConversation, getMessageRow, insertMessage,
-  markRequestTerminal, nextSeq, touchConversation, saveAssistantMessage, recordRequestProgress, type RequestRow,
+  markRequestTerminal, nextSeq, projectBoundContinueContext, touchConversation, saveAssistantMessage, recordRequestProgress, type RequestRow,
 } from "./conversation-store.js";
-import { batchReadRevisionDigests, getRevisionRow } from "./artifact-store.js";
-import { getWorkRow, isSourceBoundContinueContext, listWorkRows, parseCreationState, relatedWorkFeedback, batchWorkProjections, requireWork, sameContentSource, verifyMessageContinueBindings } from "./creative-work.js";
+import { batchReadRevisionDigests } from "./artifact-store.js";
+import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections, requireWork, verifyMessageContinueBindings } from "./creative-work.js";
 import {
   createSubtitle,
   formatSubtitleDeliveryReply,
@@ -74,8 +74,8 @@ import {
   type DownloadProgressThrottleState,
 } from "./fast-turn-controls.js";
 import {
-  buildSubtitleContinueButtonText,
   COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
+  resolveApprovedSubtitleContinueButton,
   resolveSubtitleShortcut,
   SUBTITLE_FROM_UPLOAD_TOOL_NAME,
   type SubtitleShortcutResolution,
@@ -1395,6 +1395,7 @@ export class ConversationRunner {
       artifacts: scopedArtifacts,
       proposalsPreparedThisRequest: envelope.prepared,
       deliveryClosed: request.delivery_closed === 1,
+      ...(!activeCont ? { turnAuthorization: envelope.turnAuthorization.guidance } : {}),
       ...(currentRequestLocalRuns.length > 0 ? { currentRequestLocalRuns } : {}),
       ...(activeCont
         ? {
@@ -1418,10 +1419,20 @@ export class ConversationRunner {
     const shortcutNotice = activeShortcut
       ? `\n[frame-turn-guidance]\n${activeShortcut.hint}`
       : "";
+    const turnAuthGuidance = !activeCont ? envelope.turnAuthorization.guidance : null;
+    const turnAuthNotice = turnAuthGuidance?.reason
+      ? `\n[frame-turn-authorization] stopPoint=${turnAuthGuidance.stopPoint}：${turnAuthGuidance.reason}`
+      : "";
+    const contRequestedDurationSeconds = activeCont
+      ? (activeCont.delegation.requestedDurationSeconds ?? activeCont.delegation.targetDurationSeconds ?? null)
+      : null;
+    const contDurationNotice = contRequestedDurationSeconds !== null && contRequestedDurationSeconds > 120
+      ? `\n[frame-duration-boundary] 原委托明确目标总长 ${contRequestedDurationSeconds} 秒，超出单次本地渲染 120 秒硬上限；严禁虚称单次渲染可超过 120 秒，请如实披露硬边界并分段产出或待用户确认缩短至 ≤120 秒。`
+      : "";
     const localRunNotice = currentRequestLocalRuns.length > 0
       ? "\n本请求已受理的本地渲染实时状态见 currentRequestLocalRuns；回复时请严格依据该实时状态与真实产物，未终结时仅陈述不含时态的已提交事实并引导查看工作台实时状态卡，不得凭旧 queued 回执催等或误称成功。"
       : "";
-    return `[frame-current-state]${JSON.stringify(context)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。${shortcutNotice}${localRunNotice}`;
+    return `[frame-current-state]${JSON.stringify(context)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。${turnAuthNotice}${contDurationNotice}${shortcutNotice}${localRunNotice}`;
   }
 
   private async runTurn(request: RequestRow, epoch: number, claimedAt: string, claimPerfNow = performance.now()): Promise<void> {
@@ -1648,7 +1659,7 @@ export class ConversationRunner {
         initialMessageForShortcut
         && (
           (initialMessageForShortcut.uploads_json !== null && initialMessageForShortcut.uploads_json !== "[]")
-          || initialMessageForShortcut.review_context_json !== null
+          || projectBoundContinueContext(initialMessageForShortcut) !== null
         ),
       );
       const shortcut = !startedContinuation
@@ -2064,7 +2075,7 @@ export class ConversationRunner {
     ) {
       return null;
     }
-    // 仅允许精确普通字幕继续按钮与契约对应的单目标续作触发 terminate；
+    // 仅允许精确字幕继续按钮（含一步「认可并继续」与原两步继续）对应的单目标续作触发 terminate；
     // 任何夹带其他任务/自由文本或非字幕继续的请求均走完整 Pi + 实时状态投影。
     if (
       this.activeShortcut?.kind === "continue"
@@ -2073,42 +2084,32 @@ export class ConversationRunner {
     ) {
       return this.activeShortcut.workId;
     }
-    const userRows = this.options.db.prepare(`
-      SELECT id, text, review_context_json FROM messages
-      WHERE conversation_id = ? AND owner_id = ? AND request_id = ? AND role = 'user' AND kind = 'chat'
-      ORDER BY created_seq ASC
-    `).all(this.conversationId, liveReq.owner_id, requestId) as Array<{
-      id: string;
-      text: string;
-      review_context_json: string | null;
-    }>;
-    if (userRows.length !== 1 || userRows[0]?.id !== liveReq.message_id) return null;
-    const rawReviewContext = userRows[0].review_context_json;
-    if (!rawReviewContext) return null;
-    const reviewContext = JSON.parse(rawReviewContext) as ReviewContext;
-    if (!isSourceBoundContinueContext(reviewContext) || reviewContext.intent !== "continue" || reviewContext.source.kind !== "artifact_revision") {
-      return null;
-    }
-    const work = getWorkRow(this.options.db, liveReq.owner_id, reviewContext.workId);
-    if (!work || work.conversation_id !== this.conversationId) return null;
-    const state = parseCreationState(work);
-    const group = state.groups.find(entry => entry.id === reviewContext.groupId);
-    const item = group?.items.find(entry => entry.id === reviewContext.itemId);
+    const userRowIds = this.options.db.prepare(`
+      SELECT id FROM messages
+      WHERE conversation_id = ? AND owner_id = ? AND request_id = ? AND role = 'user'
+      ORDER BY created_seq ASC, rowid ASC
+    `).all(this.conversationId, liveReq.owner_id, requestId) as Array<{ id: string }>;
+    if (userRowIds.length !== 1 || userRowIds[0]?.id !== liveReq.message_id) return null;
+    const userRow = getMessageRow(this.options.db, liveReq.owner_id, liveReq.message_id);
     if (
-      !item
-      || item.role !== "subtitle"
-      || !item.draft
-      || !item.approved
-      || !sameContentSource(item.draft, reviewContext.source)
-      || !sameContentSource(item.approved, reviewContext.source)
+      !userRow
+      || userRow.conversation_id !== this.conversationId
+      || userRow.request_id !== requestId
+      || userRow.role !== "user"
+      || userRow.kind !== "chat"
+      || userRow.target_json !== null
+      || userRow.feedback_json !== null
+      || (userRow.library_selections_json !== null && userRow.library_selections_json !== "[]")
+      || (userRow.uploads_json !== null && userRow.uploads_json !== "[]")
     ) {
       return null;
     }
-    const subRev = getRevisionRow(this.options.db, reviewContext.source.artifactId, reviewContext.source.revisionId);
-    if (!subRev || subRev.digest !== reviewContext.source.digest || subRev.revision_number < 1) return null;
-    const expectedText = buildSubtitleContinueButtonText(item.label, subRev.revision_number).normalize("NFKC").trim();
-    if (userRows[0].text.normalize("NFKC").trim() !== expectedText) return null;
-    return work.id;
+    const approved = resolveApprovedSubtitleContinueButton(
+      this.options.db,
+      { ownerId: liveReq.owner_id, conversationId: this.conversationId },
+      userRow,
+    );
+    return approved ? approved.work.id : null;
   }
 
   private resolveRenderFastFinishCandidate(

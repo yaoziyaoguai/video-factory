@@ -3,7 +3,8 @@ import { AgentError } from "./errors.js";
 import { insertEvent, type EventHub } from "./event-log.js";
 import { buildInstructionFacts, type InstructionFacts } from "./instruction-facts.js";
 import { canonicalJson, digestOf, newAgentId } from "./util.js";
-import type { Conversation, Message, MessageReferences, RequestExecution, RequestProgress, RequestReceipt, ReviewConfirmation, Target } from "../../shared/agent/generated/contracts.js";
+import { validatorFor } from "./validate.js";
+import type { ContentSourceInput, Conversation, Message, MessageReferences, RequestExecution, RequestProgress, RequestReceipt, ReviewConfirmation, ReviewContext, Target } from "../../shared/agent/generated/contracts.js";
 import {
   handleRequestStopForContinuations,
   handleUserMessageForContinuations,
@@ -78,8 +79,53 @@ export function rowToConversation(row: ConversationRow): Conversation {
   return { id: row.id, title: row.title, revision: row.revision, updatedAt: row.updated_at };
 }
 
+export type BoundContinueReviewContext = ReviewContext & {
+  intent: "continue";
+  itemId: string;
+  source: ContentSourceInput;
+};
+
+// 唯一消息审阅上下文投影（只解析并用契约 strict 校验一次）：
+// - review_context_json 与 review_confirmation_json 互斥，并存或未通过 strict 校验一律返回 null；
+// - 合法 review_context_json 原样保留（含普通组上下文、旧版无来源 continue 的只读可见性及精确绑定 continue）；
+// - 合法 WorkReviewConfirmation.approve_and_continue：单项投影精确 itemId/source，多项仅留组级 continue；
+// - 纯 approve / finalize_video / standalone_artifact / adopt_preview 均返回 null。
+function projectMessageReviewContext(
+  row: Pick<MessageRow, "review_context_json" | "review_confirmation_json">,
+): Exclude<Message["reviewContext"], undefined> {
+  if (row.review_context_json && row.review_confirmation_json) return null;
+  if (row.review_context_json) {
+    const ctx = JSON.parse(row.review_context_json) as unknown;
+    return validatorFor("ReviewContext")(ctx).ok ? (ctx as ReviewContext) : null;
+  }
+  if (!row.review_confirmation_json) return null;
+  const confirmation = JSON.parse(row.review_confirmation_json) as unknown;
+  if (!validatorFor("ReviewConfirmation")(confirmation).ok) return null;
+  const valid = confirmation as ReviewConfirmation;
+  if ("kind" in valid || valid.action !== "approve_and_continue") return null;
+  if (valid.items.length === 1) {
+    const entry = valid.items[0]!;
+    return {
+      workId: valid.workId,
+      groupId: valid.groupId,
+      intent: "continue",
+      itemId: entry.itemId,
+      source: entry.source,
+    };
+  }
+  return { workId: valid.workId, groupId: valid.groupId, intent: "continue" };
+}
+
+// 共用单项绑定继续上下文投影：直接基于唯一合法消息投影提取带精确 itemId/source 的 continue。
+export function projectBoundContinueContext(
+  row: Pick<MessageRow, "review_context_json" | "review_confirmation_json">,
+): BoundContinueReviewContext | null {
+  const ctx = projectMessageReviewContext(row);
+  if (!ctx || ctx.intent !== "continue" || !ctx.itemId || !ctx.source) return null;
+  return ctx as BoundContinueReviewContext;
+}
+
 export function rowToMessage(row: MessageRow): Message {
-  const confirmation = row.review_confirmation_json ? JSON.parse(row.review_confirmation_json) as ReviewConfirmation : null;
   return {
     id: row.id,
     requestId: row.request_id,
@@ -96,9 +142,7 @@ export function rowToMessage(row: MessageRow): Message {
     execution: row.execution_json ? JSON.parse(row.execution_json) as Exclude<Message["execution"], undefined> : null,
     feedback: row.feedback_json ? (JSON.parse(row.feedback_json) as Message["feedback"]) : null,
     librarySelections: row.library_selections_json ? (JSON.parse(row.library_selections_json) as Message["librarySelections"]) : [],
-    reviewContext: row.review_context_json ? (JSON.parse(row.review_context_json) as Exclude<Message["reviewContext"], undefined>)
-      : confirmation && !("kind" in confirmation) && confirmation.action === "approve_and_continue"
-        ? { workId: confirmation.workId, groupId: confirmation.groupId, intent: "continue" } : null,
+    reviewContext: projectMessageReviewContext(row),
   };
 }
 

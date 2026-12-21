@@ -3,14 +3,14 @@ import type {
   MaterialProvider,
   MediaContent,
   MessageReferences,
-  ReviewContext,
   RevisionRef,
   SubtitleStyle,
   UploadAttachment,
 } from "../../shared/agent/generated/contracts.js";
 import { getArtifactRow, getRevisionRow, rowToArtifactRevision } from "./artifact-store.js";
-import { getConversation, type MessageRow, type RequestRow } from "./conversation-store.js";
+import { getConversation, projectBoundContinueContext, type MessageRow, type RequestRow } from "./conversation-store.js";
 import {
+  getWorkRow,
   isSourceBoundContinueContext,
   listWorkRows,
   parseCreationState,
@@ -25,7 +25,7 @@ import { isWatchOnlyInstruction } from "./director/review-intent.js";
 import { readWorkDirectorMemoryRow, type DirectorWorkMemory } from "./director/work-memory.js";
 import { AgentError } from "./errors.js";
 import { captureStockConfigs } from "./free-service-settings.js";
-import { readInstructionFacts } from "./instruction-facts.js";
+import { hasExtendedInstructionFacts, readInstructionFacts } from "./instruction-facts.js";
 import { StockClient } from "./stock-providers.js";
 import { resolvedSubtitle } from "./subtitle-service.js";
 
@@ -411,7 +411,7 @@ function loadCommonShortcutBase(db: AgentDatabase, requestId: string, messageId:
     || message.kind !== "chat"
     || message.target_json !== null
     || message.feedback_json !== null
-    || message.review_confirmation_json !== null
+    || (message.review_context_json !== null && message.review_confirmation_json !== null)
   ) {
     return null;
   }
@@ -434,7 +434,7 @@ function loadCommonShortcutBase(db: AgentDatabase, requestId: string, messageId:
   // 严格读取入库冻结事实，绝不按原文补算缺失/篡改的授权。
   const facts = readInstructionFacts(message);
   if (!facts || facts.delegated || facts.pureStatusInquiry) return null;
-  if (isWatchOnlyInstruction(message.text)) return null;
+  if (hasExtendedInstructionFacts(facts) ? facts.watchOnly : isWatchOnlyInstruction(message.text)) return null;
 
   const uploads = message.uploads_json ? (JSON.parse(message.uploads_json) as UploadAttachment[]) : [];
   if (!Array.isArray(uploads)) return null;
@@ -450,7 +450,14 @@ export function resolveSubtitleUploadShortcut(
   options?: { reusableWorkId?: string },
 ): SubtitleUploadShortcut | null {
   const base = loadCommonShortcutBase(db, requestId, messageId);
-  if (!base || base.uploads.length === 0 || base.message.review_context_json !== null) return null;
+  if (
+    !base
+    || base.uploads.length === 0
+    || base.message.review_context_json !== null
+    || base.message.review_confirmation_json !== null
+  ) {
+    return null;
+  }
   return resolveUploadBranch(
     db,
     base.scope,
@@ -479,91 +486,31 @@ export function resolveSubtitleShortcut(
   const { request, scope, message, refArtifacts, facts, uploads } = base;
 
   // 分支 1：纯上传生成字幕草稿
-  if (uploads.length > 0 && message.review_context_json === null) {
+  if (uploads.length > 0 && message.review_context_json === null && message.review_confirmation_json === null) {
     return resolveUploadBranch(db, scope, request, message, refArtifacts, facts, uploads);
   }
 
-  // 分支 2：已认可精确 vN 字幕 + 唯一原上传音频 + 明确普通「用这版字幕继续制作」按钮
-  if (uploads.length === 0 && message.review_context_json !== null) {
+  // 分支 2：已认可精确 vN 字幕 + 唯一原上传音频 + 明确「用这版字幕继续制作」或一步「认可并继续」按钮
+  if (uploads.length === 0 && (message.review_context_json !== null || message.review_confirmation_json !== null)) {
     if (facts.cancelOrDefer || facts.explicitInstructionChange) return null;
-    if (classifyRenderWaitIntent(message.text).kind !== "none") return null;
+    if ((hasExtendedInstructionFacts(facts) ? facts.renderWaitKind : classifyRenderWaitIntent(message.text).kind) !== "none") return null;
 
-    const reviewContext = JSON.parse(message.review_context_json) as ReviewContext;
-    if (!isSourceBoundContinueContext(reviewContext) || reviewContext.source.kind !== "artifact_revision") {
-      return null;
-    }
-    const contextSource = reviewContext.source;
+    const approved = resolveApprovedSubtitleContinueButton(db, scope, message);
+    if (!approved) return null;
+    const { work, state, group, item, confirmationId, subtitleSource, subArtifact, subRev, subContent } = approved;
     if (
       refArtifacts.some(
-        ref => ref.artifactId !== contextSource.artifactId || ref.revisionId !== contextSource.revisionId,
+        ref => ref.artifactId !== subtitleSource.artifactId || ref.revisionId !== subtitleSource.revisionId,
       )
     ) {
       return null;
     }
 
-    let bound: ReturnType<typeof verifyBoundContinueSource>;
-    try {
-      bound = verifyBoundContinueSource(db, scope, reviewContext);
-    } catch (error) {
-      if (error instanceof AgentError) return null;
-      throw error;
-    }
-    if (bound.source.kind !== "artifact_revision") return null;
-
     // 当前会话只存在这一件作品，无在途制作，且作品内只有这一组这一项已认可字幕。
     const works = listWorkRows(db, scope.conversationId, 2);
-    if (works.length !== 1 || works[0]!.id !== bound.workId) return null;
-    const work = works[0]!;
+    if (works.length !== 1 || works[0]!.id !== work.id) return null;
     if (workInFlight(db, work.id)) return null;
-    const state = parseCreationState(work);
-    if (state.editJobId || state.groups.length !== 1) return null;
-    const group = state.groups[0]!;
-    if (group.id !== bound.groupId || group.items.length !== 1) return null;
-    const item = group.items[0]!;
-    if (
-      item.id !== bound.itemId
-      || item.role !== "subtitle"
-      || !item.draft
-      || !item.approved
-      || !item.confirmationId
-      || !sameContentSource(item.draft, bound.source)
-      || !sameContentSource(item.approved, bound.source)
-    ) {
-      return null;
-    }
-
-    const subArtifact = getArtifactRow(db, scope.ownerId, bound.source.artifactId);
-    const subRev = subArtifact && subArtifact.conversation_id === scope.conversationId
-      ? getRevisionRow(db, bound.source.artifactId, bound.source.revisionId)
-      : undefined;
-    if (
-      !subArtifact
-      || !subRev
-      || subArtifact.work_id !== work.id
-      || subArtifact.head_revision_id !== subRev.id
-      || subRev.digest !== bound.source.digest
-      || subRev.revision_number < 1
-    ) {
-      return null;
-    }
-
-    const subContent = rowToArtifactRevision(subRev).content;
-    if (subContent.format !== "subtitles" || subContent.cues.length === 0) return null;
-
-    // 精确核对真实 work_review_confirmations 认可记录。
-    try {
-      resolvedSubtitle(db, scope, work.id, {
-        track: { artifactId: subArtifact.id, revisionId: subRev.id },
-        mode: "burn_in",
-      });
-    } catch (error) {
-      if (error instanceof AgentError) return null;
-      throw error;
-    }
-
-    // 严格核对普通「用这版字幕继续制作」按钮精确 vN 文本，不接受夹带额外偏好/条件的自由改写。
-    const expectedText = buildSubtitleContinueButtonText(item.label, subRev.revision_number).normalize("NFKC").trim();
-    if (message.text.normalize("NFKC").trim() !== expectedText) return null;
+    if (state.editJobId || state.groups.length !== 1 || group.items.length !== 1) return null;
 
     // 核对字幕指向唯一原始上传音频（非配音、非视频、未清理、时长在本地合成上限内）。
     const audioRef = subContent.source;
@@ -657,8 +604,8 @@ export function resolveSubtitleShortcut(
       groupId: group.id,
       itemId: item.id,
       itemLabel: item.label,
-      confirmationId: item.confirmationId,
-      subtitleSource: bound.source,
+      confirmationId,
+      subtitleSource,
       subtitleRevisionNumber: subRev.revision_number,
       subtitleCueCount: subContent.cues.length,
       subtitleStylePreset: subContent.stylePreset,
@@ -677,4 +624,117 @@ export function resolveSubtitleShortcut(
   }
 
   return null;
+}
+
+/** 与前端 WorkStagePanel 字幕一步「认可并继续」按钮文案精确对齐，不引入自由文本分类器。 */
+export function buildSubtitleApproveAndContinueButtonText(itemLabel: string, revisionNumber: number): string {
+  return `认可「${itemLabel}」v${revisionNumber} 这版字幕并继续制作。`;
+}
+
+/**
+ * 核对字幕继续按钮精确 vN 文本，不接受夹带额外偏好/条件的自由改写：
+ * - 一步 approve_and_continue 仅匹配一步按钮文案；
+ * - 显式 continue（含一步失败回合重试转成的继续消息）匹配原两步或一步精确按钮文案。
+ */
+export function matchesSubtitleContinueButtonText(
+  message: Pick<MessageRow, "text" | "review_confirmation_json">,
+  itemLabel: string,
+  revisionNumber: number,
+): boolean {
+  const normalizedText = message.text.normalize("NFKC").trim();
+  const expectedApproveContinueText = buildSubtitleApproveAndContinueButtonText(itemLabel, revisionNumber)
+    .normalize("NFKC")
+    .trim();
+  if (message.review_confirmation_json !== null) {
+    return normalizedText === expectedApproveContinueText;
+  }
+  const expectedContinueText = buildSubtitleContinueButtonText(itemLabel, revisionNumber)
+    .normalize("NFKC")
+    .trim();
+  return normalizedText === expectedContinueText || normalizedText === expectedApproveContinueText;
+}
+
+/**
+ * 共用的已认可单字幕稿继续按钮核验（resolveSubtitleShortcut 入口与 executor 渲染快收尾后备分支共享）：
+ * 仅接受严格投影出的单项绑定 continue（含一步 approve_and_continue 及原两步 continue），
+ * 核对当前作品、审阅组/事项、当前草稿与已认可版本一致、头修订摘要一致、真实认可记录与精确按钮文案。
+ */
+export function resolveApprovedSubtitleContinueButton(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  message: Pick<MessageRow, "text" | "review_context_json" | "review_confirmation_json">,
+) {
+  const reviewContext = projectBoundContinueContext(message);
+  if (!reviewContext || !isSourceBoundContinueContext(reviewContext) || reviewContext.source.kind !== "artifact_revision") {
+    return null;
+  }
+
+  let bound: ReturnType<typeof verifyBoundContinueSource>;
+  try {
+    bound = verifyBoundContinueSource(db, scope, reviewContext);
+  } catch (error) {
+    if (error instanceof AgentError) return null;
+    throw error;
+  }
+  if (bound.source.kind !== "artifact_revision") return null;
+
+  const work = getWorkRow(db, scope.ownerId, bound.workId);
+  if (!work || work.conversation_id !== scope.conversationId) return null;
+  const state = parseCreationState(work);
+  const group = state.groups.find(entry => entry.id === bound.groupId);
+  const item = group?.items.find(entry => entry.id === bound.itemId);
+  if (
+    !item
+    || item.role !== "subtitle"
+    || !item.draft
+    || !item.approved
+    || !item.confirmationId
+    || !sameContentSource(item.draft, bound.source)
+    || !sameContentSource(item.approved, bound.source)
+  ) {
+    return null;
+  }
+
+  const subArtifact = getArtifactRow(db, scope.ownerId, bound.source.artifactId);
+  const subRev = subArtifact && subArtifact.conversation_id === scope.conversationId
+    ? getRevisionRow(db, bound.source.artifactId, bound.source.revisionId)
+    : undefined;
+  if (
+    !subArtifact
+    || !subRev
+    || subArtifact.work_id !== work.id
+    || subArtifact.head_revision_id !== subRev.id
+    || subRev.digest !== bound.source.digest
+    || subRev.revision_number < 1
+  ) {
+    return null;
+  }
+
+  const subContent = rowToArtifactRevision(subRev).content;
+  if (subContent.format !== "subtitles" || subContent.cues.length === 0) return null;
+
+  // 精确核对真实 work_review_confirmations 认可记录。
+  try {
+    resolvedSubtitle(db, scope, work.id, {
+      track: { artifactId: subArtifact.id, revisionId: subRev.id },
+      mode: "burn_in",
+    });
+  } catch (error) {
+    if (error instanceof AgentError) return null;
+    throw error;
+  }
+
+  if (!matchesSubtitleContinueButtonText(message, item.label, subRev.revision_number)) return null;
+
+  return {
+    work,
+    state,
+    group: group!,
+    item,
+    confirmationId: item.confirmationId,
+    subtitleSource: bound.source,
+    subArtifact,
+    subRev,
+    subContent,
+  };
 }
